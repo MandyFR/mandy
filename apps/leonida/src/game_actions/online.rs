@@ -1,12 +1,12 @@
 //! The online session's place in the title's update (`leonida_hle::online`): the one of the game
-//! actions, inside the title's own deferred call, after its cheat input function.
+//! actions, inside the title's own deferred call, at the end of its cheat input function.
 //!
 //! With the game actions on (the trainer menu, on at the start) their hook runs the session's step
 //! too ([`super::frame_hook`]). Without them the title's call is untouched until the player hosts
 //! or joins in F1; it is then made a call of [`update_hook`] while the title runs, in one exchange
-//! of the 16 bytes that hold it (`leonida_loader::game_actions::install_live`). The other players'
-//! characters are made there as with the menu, by the title's own asynchronous creation: it is
-//! looked for then ([`MAKES`]).
+//! of the 16 bytes that hold it (`leonida_loader::game_actions::install_live`), also where a mod has
+//! put its own turn there before. The other players' characters are made there as with the menu, by
+//! the title's own asynchronous creation: it is looked for then ([`MAKES`]).
 //!
 //! What else a session has the title do goes the same two ways, at the same place of the same call: the
 //! doors and the indicators ([`known`]), what a friend gives and the menu's Together page
@@ -18,9 +18,9 @@ use leonida_loader::LoadedImage;
 
 use super::*;
 
-/// The title's cheat input function and its deferred call, once this hook is in.
+/// What the title's call named that is ours now, and its deferred call, once this hook is in.
 struct Update {
-    cheats_update: unsafe extern "win64" fn(),
+    pressed: places::Pressed,
     defer: unsafe extern "win64" fn(u32, *const Closure),
 }
 
@@ -331,14 +331,9 @@ fn hook(mapped: &Weak<LoadedImage>) -> Result<(), String> {
     }
     let image = mapped.upgrade().ok_or("the title is gone")?;
     // Before the call changes, so that no update finds the hook without the title's functions.
-    let keep = |update: usize, defer: usize| {
-        // SAFETY: the addresses of the title's functions, found by their patterns.
-        let (cheats_update, defer) = unsafe {
-            (
-                std::mem::transmute::<usize, unsafe extern "win64" fn()>(update),
-                std::mem::transmute::<usize, unsafe extern "win64" fn(u32, *const Closure)>(defer),
-            )
-        };
+    let keep = |pressed: places::Pressed, defer: usize| {
+        // SAFETY: the address of the title's function, found by its pattern.
+        let defer = unsafe { std::mem::transmute::<usize, unsafe extern "win64" fn(u32, *const Closure)>(defer) };
         let started = std::time::Instant::now();
         let sites = if leonida_hle::online::without_menu() {
             // SAFETY: the mapped image; the title does not write its code, and the one change of ours comes after this.
@@ -350,18 +345,17 @@ fn hook(mapped: &Weak<LoadedImage>) -> Result<(), String> {
             base: image.base(),
             size: image.info().size_of_image as usize,
             sites,
-            cheats_update,
+            pressed,
             defer,
             // SAFETY: as above.
             natives: unsafe { leonida_loader::natives::find(image.base(), image.info()) },
         });
         say_what_is_there(game, started.elapsed().as_millis());
-        let _ = UPDATE.set(Update { cheats_update, defer });
+        let _ = UPDATE.set(Update { pressed, defer });
     };
-    let to = update_hook as extern "win64" fn() as usize;
     // SAFETY: the mapped title image; the runtime's own hooks went into its code before it ran,
     // and `update_hook` is a function of this program, callable from any thread.
-    unsafe { places::install_live(image.base(), image.info(), to, keep)? };
+    unsafe { places::install_live(image.base(), image.info(), update_hook, keep)? };
     say!("online         the title's update calls the session's step");
     if leonida_hle::online::without_menu() {
         // (The trainer turned on in F1 from now on has its Together page work at once.)
@@ -376,11 +370,11 @@ fn waits(update: u64) -> bool {
     leonida_hle::online::without_menu() && (weapons::waits(update) || together::waits(update))
 }
 
-/// The title's update step calls this in place of its cheat input function.
-extern "win64" fn update_hook() {
-    let Some(title) = UPDATE.get() else { return };
-    // SAFETY: the title's own function, called where the title called it, with what it takes: nothing.
-    unsafe { (title.cheats_update)() };
+/// As [`super::frame_hook`], without the menu.
+extern "win64" fn update_hook(button: u64, kind: u32, least: f32, options: u32) -> u8 {
+    let Some(title) = UPDATE.get() else { return 0 };
+    // SAFETY: what the title called here, with what it gave.
+    let pressed = unsafe { (title.pressed)(button, kind, least, options) };
     let update = UPDATES.fetch_add(1, Ordering::Relaxed) + 1;
     leonida_loader::last_steps::update(update);
     leonida_hle::online::each_update();
@@ -395,6 +389,7 @@ extern "win64" fn update_hook() {
         // closure of four words it copies before it returns.
         unsafe { (title.defer)(places::CHEAT_QUEUE, &closure) };
     }
+    pressed
 }
 
 unsafe extern "win64" fn step(_ticket: *mut u32) {
@@ -464,7 +459,9 @@ pub(super) mod tests {
 
     const CAR: [u64; 2] = [7, 9];
 
-    unsafe extern "win64" fn no_update() {}
+    extern "win64" fn no_button(_: u64, _: u32, _: f32, _: u32) -> u8 {
+        0
+    }
     unsafe extern "win64" fn no_defer(_: u32, _: *const Closure) {}
 
     // ---- A title of these tests, without the trainer menu ----
@@ -542,7 +539,7 @@ pub(super) mod tests {
             base,
             size: 1 << 32,
             sites: places::Sites::of(&sites),
-            cheats_update: no_update,
+            pressed: no_button,
             defer: no_defer,
             natives: leonida_loader::natives::Natives::of(
                 handlers.into_iter().map(|(hash, at)| (hash, u32::try_from(at - base).unwrap())).collect(),
@@ -590,6 +587,22 @@ pub(super) mod tests {
         assert!(one_of(Some(&whole), None, Part::Doors).is_some_and(|game| std::ptr::eq(game, &whole)));
     }
 
+    /// The title's last look at a button is answered by its own function, with what it gave, and our turn is after that.
+    #[test]
+    fn without_the_menu_the_title_is_answered_by_its_own_function() {
+        static ASKED: Mutex<Vec<(u64, u32, f32, u32, u64)>> = Mutex::new(Vec::new());
+        extern "win64" fn answers(button: u64, kind: u32, least: f32, options: u32) -> u8 {
+            ASKED.lock().unwrap().push((button, kind, least, options, UPDATES.load(Ordering::Relaxed)));
+            u8::from(button == 7)
+        }
+        let _alone = alone();
+        assert!(UPDATE.set(Update { pressed: answers, defer: no_defer }).is_ok(), "no other test sets it");
+        UPDATES.store(20, Ordering::Relaxed);
+        assert_eq!((update_hook(7, 0, 0.5, 9), update_hook(8, 1, 0.25, 3)), (1, 0));
+        assert_eq!(*ASKED.lock().unwrap(), [(7, 0, 0.5, 9, 20), (8, 1, 0.25, 3, 21)], "once each, before our turn");
+        assert_eq!(UPDATES.load(Ordering::Relaxed), 22, "and our turn once each");
+    }
+
     /// The gifts and the page have their turn in the session's own call, and a last one after the session.
     #[test]
     fn without_the_menu_the_gifts_have_their_turn_in_the_same_call() {
@@ -622,7 +635,7 @@ pub(super) mod tests {
         let natives = natives::scan(&[code], &natives::functions_of(table.1));
         println!("and the natives: {} ms", started.elapsed().as_millis());
         let (base, size) = (0, info.size_of_image as usize);
-        let game = Game { base, size, sites, cheats_update: no_update, defer: no_defer, natives };
+        let game = Game { base, size, sites, pressed: no_button, defer: no_defer, natives };
         for part in Part::ALL {
             assert!(part.missing(&game).is_empty(), "{part:?}: {:?}", part.missing(&game));
         }

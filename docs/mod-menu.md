@@ -15,7 +15,10 @@ Its items that need the title's own code (the game actions, below: teleports, ve
 time, weather) start with the game: they are on when the option is on at the start, with no variable to set (the
 launcher clears every `LEONIDA_` variable before it starts the game). They hook the title's cheat update before the
 title runs, so the option turned on in F1 while the game runs gives the menu at once and these items from the next
-start; until then they say so. A run with the option off keeps the title's code untouched. Mandy's menu: its pages, backend and input thread
+start; until then they say so. A run with the option off keeps the title's code untouched. A mod with a trainer of its own
+can run beside them: what is hooked is one call near the end of the title's cheat input function, and the code such a mod
+looks for to have its turn there (ViceX does) stays as the title has it, so both are called once in each update.
+Mandy's menu: its pages, backend and input thread
 are `crates/leonida-menu`, the game's side `apps/leonida/src/game_actions.rs`; this document is a short form of
 Mandy's `docs/mod-menu.md` (on `main`, with the history of how the title's functions and natives were found).
 

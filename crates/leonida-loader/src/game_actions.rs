@@ -4,9 +4,15 @@
 //!
 //! The title has a cheat system of its own: a function reads the pad once a frame (a step of the title's update
 //! graph), and a typed cheat is run through a table of sixteen handlers that take no argument. That function is
-//! where our work is done: its one call site becomes a call of ours, which calls it and then hands the title's own
-//! deferred-call queue (the one its cheats go through) the work the menu asked for. So an action runs where the
-//! title runs its own cheats, never on a thread of ours.
+//! where our work is done: the last call in it, which asks whether the last of the cheats' buttons was pressed,
+//! becomes a call of ours, which asks the same and then hands the title's own deferred-call queue (the one its cheats
+//! go through) the work the menu asked for. So an action runs where the title runs its own cheats, never on a thread
+//! of ours.
+//!
+//! A mod may want its turn there too. ViceX finds the place by the bytes of the update step that calls the function
+//! and of how the function begins, and makes the step's call its own. Those bytes stay the title's: our own call was
+//! that one once, and with the trainer on such a mod found nothing and its cheats did nothing. The one we have now is
+//! about a thousand bytes behind them. Whoever comes first, both have their turn once in an update.
 //!
 //! Every place is named by a short pattern of its bytes (`??`: any byte, for what another build changes) that
 //! must be in the image's code exactly once, never by an address. What a place gives (a function, a global a
@@ -14,7 +20,7 @@
 //! those patterns; a place added since is a [`Shape`] instead ([`SHAPED`]), which keeps no byte of it.
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use leonida_core::title_code::{Shape, call_bytes};
+use leonida_core::title_code::Shape;
 
 use crate::pattern::Pattern;
 
@@ -42,10 +48,10 @@ pub fn wanted_with(env: Option<&std::ffi::OsStr>, trainer: bool) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub enum Site {
-    /// The `call` (its first byte) of the cheat input function, in the update step that wraps it.
+    /// The last `call` (its first byte) of the cheat input function, a [`Pressed`]: whatever was pressed before, the
+    /// title comes by there once in each update. A press of that last button it handles after our turn, one of the
+    /// other eleven before.
     HookCall,
-    /// The cheat input function: reads the pad, once a frame.
-    CheatsUpdate,
     /// The title's deferred call: `(queue, closure)`; runs the closure now, or at the queue's next point of
     /// rest when the thread is inside a parallel update.
     Defer,
@@ -135,16 +141,6 @@ struct Place {
 /// The places. The comments read the patterns, which are no longer than they must be to be in the code once
 /// and to hold what is taken.
 const PLACES: &[Place] = &[
-    Place {
-        what: "the update step that reads the cheat buttons",
-        // sub rsp, 28h; call +7 (the function right after); mov al, 1; add rsp, 28h; ret;
-        // push rsi; push rdi; push rbx; sub rsp, 30h; mov esi, [...
-        pattern: "48 83 EC 28 E8 07 00 00 00 B0 01 48 83 C4 28 C3 56 57 53 48 83 EC 30 8B 35",
-        takes: &[
-            (Site::HookCall, Take::At(4)),
-            (Site::CheatsUpdate, Take::At(16)),
-        ],
-    },
     Place {
         what: "the deferred call of a typed cheat",
         // mov ecx, 4; lea r9, [copy]; mov byte [x], 1; mov [rdx], rax; mov [rdx + 8], r8; lea r8, [nothing];
@@ -251,6 +247,10 @@ struct Shaped {
 /// getters of the other components and kinds of entity share is left open.
 const GETTER_FIXED: &[(usize, usize)] = &[(0, 14), (34, 7), (47, 2), (56, 16)];
 
+/// Where the fixed bytes of the end of the cheat input function are: what it asks about its last button, the call (whose
+/// distance is left open: a mod may have made it its own), and what follows an answer of yes and of no.
+const LAST_LOOK_FIXED: &[(usize, usize)] = &[(0, 9), (13, 14), (31, 9)];
+
 /// The places known by their shapes. The two getters differ by the component's slot and by where its array is.
 const SHAPED: &[Shaped] = &[
     Shaped {
@@ -264,6 +264,11 @@ const SHAPED: &[Shaped] = &[
         what: "the getter of a vehicle's drive component",
         shape: Shape::new(72, GETTER_FIXED, 0x0131_4132_54f8_c4de, (56, 0x9cce)),
         takes: &[(Site::VehDrive, Take::At(0))],
+    },
+    Shaped {
+        what: "the last look at a button of the cheat input function",
+        shape: Shape::new(40, LAST_LOOK_FIXED, 0xe5ae_d715_d85b_18cc, (15, 0x6b6d)),
+        takes: &[(Site::HookCall, Take::At(8))],
     },
 ];
 
@@ -410,6 +415,15 @@ fn take(
 /// # Safety
 /// `base` is the mapped image `info` describes, and nothing writes its code meanwhile (none of it runs yet).
 pub unsafe fn find(base: usize, info: &leonida_pe::ImageInfo, wanted: Option<&[Site]>) -> Sites {
+    // SAFETY: this function's contract.
+    unsafe { find_in(SHAPED, base, info, wanted) }
+}
+
+/// [`find`] with `shaped` for the places known by their shapes.
+///
+/// # Safety
+/// As [`find`].
+unsafe fn find_in(shaped: &[Shaped], base: usize, info: &leonida_pe::ImageInfo, wanted: Option<&[Site]>) -> Sites {
     let code: Vec<(usize, &[u8])> = info
         .sections
         .iter()
@@ -423,50 +437,53 @@ pub unsafe fn find(base: usize, info: &leonida_pe::ImageInfo, wanted: Option<&[S
             })
         })
         .collect();
-    resolve_some(&code, info.size_of_image as usize, wanted)
+    resolve_in(shaped, &code, info.size_of_image as usize, wanted)
 }
 
-/// Finds the sites in the image mapped at `base` and makes the title's call of its cheat input function a call
-/// of `hook` (the address of a function without arguments in the title's calling convention, which calls
-/// [`Site::CheatsUpdate`] itself). `Err` says why nothing was changed; the sites are returned either way they
-/// were found.
+/// How the title asks whether a button was pressed: `(button, 0, how far down at least, options) -> 1 or 0`. The call at
+/// [`Site::HookCall`] is one.
+pub type Pressed = unsafe extern "win64" fn(u64, u32, f32, u32) -> u8;
+
+const NOT_FOUND: &str = "the title's cheat update or its deferred call was not found";
+
+/// Finds the sites in the image mapped at `base` and makes the title's call at [`Site::HookCall`] a call of `hook`, which
+/// is to ask what the call named, given here, and to answer the same. `Err` says why nothing was changed; the sites
+/// are returned either way they were found.
 ///
 /// # Safety
 /// `base` is the mapped image `info` describes, no title code runs yet, and `hook` stays valid for the process.
 #[cfg(windows)]
-pub unsafe fn install(
-    base: usize,
-    info: &leonida_pe::ImageInfo,
-    hook: usize,
-) -> (Sites, Result<(), String>) {
-    // SAFETY: forwarded from this function's contract; the slices end with the call, before anything is written.
-    let sites = unsafe { find(base, info, None) };
-    let (Some(call), Some(_), Some(_)) = (
-        sites.get(Site::HookCall),
-        sites.get(Site::CheatsUpdate),
-        sites.get(Site::Defer),
-    ) else {
-        return (
-            sites,
-            Err("the title's cheat update or its deferred call was not found".into()),
-        );
-    };
-    // The pattern's own bytes: `call` to the function right after it. The loader's call-site detour puts a
-    // jump to `hook` in reach when `hook` is far.
-    const CALL: [u8; 5] = [0xE8, 0x07, 0, 0, 0];
-    // SAFETY: forwarded from this function's contract; the place is a direct call in the image's code.
-    match unsafe { crate::detour::call_site(base + call, &CALL, hook) } {
-        Ok(()) => (sites, Ok(())),
-        Err(e) => (
-            sites,
-            Err(format!("the call could not be rewritten: {e:?}")),
-        ),
-    }
+pub unsafe fn install(base: usize, info: &leonida_pe::ImageInfo, hook: Pressed) -> (Sites, Result<Pressed, String>) {
+    // SAFETY: this function's contract.
+    unsafe { install_in(SHAPED, base, info, hook) }
 }
 
-/// [`install`] while the title runs, for a hook asked for by the player (F1, Online): only the
-/// cheat update and the deferred call are looked for, and the call changes in one exchange
-/// ([`crate::detour::call_site_live`]). `found` gets where the two functions are, before it does.
+/// [`install`] with `shaped` for the places known by their shapes.
+///
+/// # Safety
+/// As [`install`].
+#[cfg(windows)]
+unsafe fn install_in(
+    shaped: &[Shaped],
+    base: usize,
+    info: &leonida_pe::ImageInfo,
+    hook: Pressed,
+) -> (Sites, Result<Pressed, String>) {
+    // SAFETY: forwarded from this function's contract; the slices end with the call, before anything is written.
+    let sites = unsafe { find_in(shaped, base, info, None) };
+    let (Some(call), Some(_)) = (sites.get(Site::HookCall), sites.get(Site::Defer)) else {
+        return (sites, Err(NOT_FOUND.into()));
+    };
+    let at = base + call;
+    // The loader's call-site detour puts a jump to `hook` in reach when `hook` is far.
+    // SAFETY: forwarded from this function's contract; the place is a direct call in the image's code.
+    let done = unsafe { stand_in(at, hook, |_| (), |old, hook| crate::detour::call_site(at, old, hook)) };
+    (sites, done)
+}
+
+/// [`install`] while the title runs, for a hook asked for by the player (F1, Online): only the call and the deferred
+/// call are looked for, and the call changes in one exchange ([`crate::detour::call_site_live`]). `found` gets what
+/// the call names and where the deferred call is, before it does.
 ///
 /// # Safety
 /// `base` is the mapped image `info` describes, no other thread writes its code now, and `hook`
@@ -475,29 +492,101 @@ pub unsafe fn install(
 pub unsafe fn install_live(
     base: usize,
     info: &leonida_pe::ImageInfo,
-    hook: usize,
-    found: impl FnOnce(usize, usize),
+    hook: Pressed,
+    found: impl FnOnce(Pressed, usize),
+) -> Result<(), String> {
+    // SAFETY: this function's contract.
+    unsafe { install_live_in(SHAPED, base, info, hook, found) }
+}
+
+/// [`install_live`] with `shaped` for the places known by their shapes.
+///
+/// # Safety
+/// As [`install_live`].
+#[cfg(windows)]
+unsafe fn install_live_in(
+    shaped: &[Shaped],
+    base: usize,
+    info: &leonida_pe::ImageInfo,
+    hook: Pressed,
+    found: impl FnOnce(Pressed, usize),
 ) -> Result<(), String> {
     // SAFETY: forwarded from this function's contract.
-    let sites = unsafe { find(base, info, Some(&[Site::HookCall, Site::Defer])) };
-    let (Some(call), Some(update), Some(defer)) =
-        (sites.get(Site::HookCall), sites.get(Site::CheatsUpdate), sites.get(Site::Defer))
-    else {
-        return Err("the title's cheat update or its deferred call was not found".into());
+    let sites = unsafe { find_in(shaped, base, info, Some(&[Site::HookCall, Site::Defer])) };
+    let (Some(call), Some(defer)) = (sites.get(Site::HookCall), sites.get(Site::Defer)) else {
+        return Err(NOT_FOUND.into());
     };
-    found(base + update, base + defer);
-    // SAFETY: forwarded from this function's contract; the call is the one to the update, as in `install`.
-    unsafe { crate::detour::call_site_live(base + call, &call_bytes(call, update), hook) }
-        .map_err(|e| format!("the call could not be rewritten: {e:?}"))
+    let at = base + call;
+    let named = |function| found(function, base + defer);
+    // SAFETY: forwarded from this function's contract; the place is a direct call in the image's code.
+    unsafe { stand_in(at, hook, named, |old, hook| crate::detour::call_site_live(at, old, hook)) }.map(|_| ())
+}
+
+/// Has `write` make the call at `at` one of `hook` (it gets the call's five bytes and where `hook` is), and gives what the
+/// call named: `named` gets that first, before anything is changed. It is read from the call itself, for a mod may have
+/// made it its own before us, and is to be called then.
+///
+/// # Safety
+/// `at` is the direct call of [`Site::HookCall`], in mapped code.
+#[cfg(windows)]
+unsafe fn stand_in(
+    at: usize,
+    hook: Pressed,
+    named: impl FnOnce(Pressed),
+    write: impl FnOnce(&[u8; 5], usize) -> Result<(), crate::detour::DetourError>,
+) -> Result<Pressed, String> {
+    /// The calls that are ours: one that became ours a second time would have `hook` ask itself, without end.
+    static OURS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    let mut ours = OURS.lock().unwrap_or_else(|e| e.into_inner());
+    if ours.contains(&at) {
+        return Err("the title's update calls us already".into());
+    }
+    // SAFETY: five bytes of mapped code, by contract.
+    let call = unsafe { *(at as *const [u8; 5]) };
+    let [_, distance @ ..] = call;
+    let function = (at + call.len()).wrapping_add_signed(i32::from_le_bytes(distance) as isize);
+    // SAFETY: by contract that call is the title's, of a function it asks as [`Pressed`] says, or a mod's in its place.
+    let function = unsafe { std::mem::transmute::<usize, Pressed>(function) };
+    named(function);
+    write(&call, hook as usize).map_err(|e| format!("the call could not be rewritten: {e:?}"))?;
+    ours.push(at);
+    Ok(function)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// What a mod looks for to have its turn in the title's update (ViceX 2.2.0): the update step whole, and how the
+    /// cheat input function right after it begins.
+    const A_MOD_LOOKS_FOR: &str = "48 83 EC 28 E8 07 00 00 00 B0 01 48 83 C4 28 C3 56 57 53 48 83 EC 30 8B 35";
+
+    /// The cheat input function of [`image`] up to its last look at a button: push rsi, rdi, rbx; sub rsp, 30h;
+    /// mov esi, [rip]; mov eax, 0.5; movd xmm2, eax; mov r9d, 9; and nops.
+    const FUNCTION: [u8; 28] = [
+        0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x8B, 0x35, 0, 0, 0, 0, 0xB8, 0, 0, 0, 0x3F, 0x66, 0x0F, 0x6E, 0xD0, 0x41,
+        0xB9, 9, 0, 0, 0,
+    ];
+    /// How far before its last look the update step is there, and how far behind it what the look calls.
+    const STEP: usize = 0x40;
+    const ASKED_AT: usize = 0x40;
+
+    /// The last look at a button, of ours, that can be run: mov ecx, 42; xor edx, edx; nop; call; add rsp, 30h; pop rbx,
+    /// rdi, rsi; ret.
+    fn last_look() -> Vec<u8> {
+        let mut code = vec![0xCC; 40];
+        code[..9].copy_from_slice(&[0xB9, 42, 0, 0, 0, 0x31, 0xD2, 0x90, 0xE8]);
+        code[9..13].copy_from_slice(&(ASKED_AT as u32 - 13).to_le_bytes());
+        code[13..21].copy_from_slice(&[0x48, 0x83, 0xC4, 0x30, 0x5B, 0x5F, 0x5E, 0xC3]);
+        code
+    }
+
     /// Code of ours for the shaped place `i`: as long as the title's, its fixed bytes where they are there.
-    /// Those that may be anything are zero.
+    /// Those that may be anything are zero, but in [`last_look`].
     fn ours(i: usize) -> Vec<u8> {
+        if SHAPED[i].takes[0].0 == Site::HookCall {
+            return last_look();
+        }
         let shape = SHAPED[i].shape;
         let mut code = vec![0; shape.length()];
         for &(at, many) in shape.fixed() {
@@ -575,6 +664,12 @@ mod tests {
             let bytes = bytes_at(i);
             code[place_at(i)..][..bytes.len()].copy_from_slice(&bytes);
         }
+        // Before the last look: the update step, and the function it calls.
+        let step = place_at(place_of(Site::HookCall)) - STEP;
+        code[step..step + STEP].fill(0x90);
+        let looked_for = bytes_of(A_MOD_LOOKS_FOR, &[]);
+        code[step..][..looked_for.len()].copy_from_slice(&looked_for);
+        code[step + 16..][..FUNCTION.len()].copy_from_slice(&FUNCTION);
         code
     }
 
@@ -666,8 +761,6 @@ mod tests {
         has(Site::PlayerPed, "C5 F8 28 40 70");
         assert_eq!(WEATHER_TYPE_STRIDE, 0x38);
         has(Site::WeatherTypes, "48 6B C0 38 8B 04 01");
-        // The call the hook takes is to the function 7 bytes on, which is 16 bytes into the pattern.
-        has(Site::HookCall, "E8 07 00 00 00");
     }
 
     #[test]
@@ -677,8 +770,7 @@ mod tests {
         // A zero displacement points at the end of its instruction, inside the image.
         assert!(sites.missing.is_empty(), "{:?}", sites.missing);
         let at = |site: Site| 0x1000 + place_at(place_of(site));
-        assert_eq!(sites.get(Site::HookCall), Some(at(Site::HookCall) + 4));
-        assert_eq!(sites.get(Site::CheatsUpdate), Some(at(Site::HookCall) + 16));
+        assert_eq!(sites.get(Site::HookCall), Some(at(Site::HookCall) + 8));
         assert_eq!(
             sites.get(Site::CheatDispatch),
             Some(at(Site::CheatDispatch))
@@ -699,17 +791,18 @@ mod tests {
 
     #[test]
     fn a_shaped_place_is_found_by_its_fixed_bytes_only() {
-        let sites = [Site::VehTransmission, Site::VehDrive];
+        let sites = [Site::VehTransmission, Site::VehDrive, Site::HookCall];
         for (i, site) in sites.into_iter().enumerate() {
             let at = place_at(place_of(site));
+            let Take::At(inside) = SHAPED[i].takes[0].1 else { panic!("{site:?}") };
             for byte in 0..SHAPED[i].shape.length() {
                 let fixed = SHAPED[i].shape.fixed().iter().any(|&(from, many)| (from..from + many).contains(&byte));
                 let mut code = image();
                 code[at + byte] ^= 0x41;
                 let found = resolve_some(&[(0x1000, &code[..])], 0x10_0000, Some(&sites));
-                assert_eq!(found.get(site), (!fixed).then_some(0x1000 + at), "{site:?}, byte {byte}");
+                assert_eq!(found.get(site), (!fixed).then_some(0x1000 + at + inside), "{site:?}, byte {byte}");
                 assert_eq!(found.missing.len(), usize::from(fixed), "{:?}", found.missing);
-                assert!(found.get(sites[1 - i]).is_some());
+                assert!(sites.iter().all(|other| *other == site || found.get(*other).is_some()));
             }
             // Twice in the code, it names neither.
             let mut code = image();
@@ -720,7 +813,7 @@ mod tests {
         // The title's own are not in code of ours.
         let code = image();
         let found = super::resolve_some(&[(0x1000, &code[..])], 0x10_0000, Some(&sites));
-        assert_eq!((found.count(), found.missing.len()), (0, 2), "{:?}", found.missing);
+        assert_eq!((found.count(), found.missing.len()), (0, 3), "{:?}", found.missing);
     }
 
     #[test]
@@ -829,75 +922,287 @@ mod tests {
         );
     }
 
-    /// The hook on made-up code that runs: the update step's `call` reaches a function of ours and the step
-    /// returns as before.
+    /// Our turn in the title's update, and a mod's, on made-up code that runs. What was called is noted by the thread, one
+    /// of its own for each test.
     #[cfg(windows)]
-    #[test]
-    fn the_update_step_calls_the_hook() {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc,
-        };
-        static CALLS: AtomicU32 = AtomicU32::new(0);
-        extern "win64" fn hook() {
-            CALLS.fetch_add(1, Ordering::Relaxed);
+    mod turns {
+        use std::cell::{Cell, RefCell};
+
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+
+        use super::*;
+
+        const TITLE: &str = "the title";
+        const OURS: &str = "ours";
+        const MOD: &str = "a mod";
+        const OTHER: &str = "another mod";
+
+        thread_local! {
+            static CALLED: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+            /// What the title's function was asked last, and what it answers.
+            static ASKED: Cell<(u64, u32, f32, u32)> = const { Cell::new((0, 0, 0.0, 0)) };
+            static ANSWER: Cell<u8> = const { Cell::new(0) };
+            /// What the call named that is ours now, and those that are the mods'.
+            static NAMED: Cell<Option<Pressed>> = const { Cell::new(None) };
+            static OF_THE_MOD: Cell<Option<extern "win64" fn()>> = const { Cell::new(None) };
+            static OF_THE_OTHER: Cell<Option<Pressed>> = const { Cell::new(None) };
         }
-        let code = image();
-        // SAFETY: fresh memory of ours that may be run.
-        let base = unsafe {
-            VirtualAlloc(
-                std::ptr::null(),
-                0x10000,
-                MEM_COMMIT | MEM_RESERVE,
-                PAGE_EXECUTE_READWRITE,
-            )
-        } as usize;
-        assert_ne!(base, 0);
-        // SAFETY: the allocation holds the code at 0x1000.
-        unsafe {
-            std::ptr::copy_nonoverlapping(code.as_ptr(), (base + 0x1000) as *mut u8, code.len())
-        };
-        let info = leonida_pe::ImageInfo {
-            machine: leonida_pe::MACHINE_AMD64,
-            characteristics: 0,
-            timestamp: 0,
-            subsystem: 0,
-            dll_characteristics: 0,
-            image_base: 0,
-            size_of_image: 0x10000,
-            entry_rva: 0,
-            stack_reserve: 0,
-            stack_commit: 0,
-            sections: vec![leonida_pe::SectionInfo {
-                name: ".text".to_owned(),
-                rva: 0x1000,
-                virtual_size: code.len() as u32,
-                file_offset: 0,
-                file_size: 0,
-                characteristics: crate::pattern::SCN_MEM_EXECUTE,
-            }],
-            imports: Vec::new(),
-            delay_imports: Vec::new(),
-            exports: Vec::new(),
-            tls: None,
-            has_relocations: false,
-            has_exception_table: false,
-            has_load_config: false,
-            codeview: None,
-        };
-        // SAFETY: the made-up image is mapped at `base`, nothing runs in it, and `hook` is a static function.
-        let (sites, done) = unsafe { install(base, &info, hook as extern "win64" fn() as usize) };
-        assert_eq!(done, Ok(()));
-        let step = sites.get(Site::HookCall).unwrap() - 4;
-        // SAFETY: the step is `sub rsp, 28h; call hook; mov al, 1; add rsp, 28h; ret`.
-        let step: extern "win64" fn() -> u8 = unsafe { std::mem::transmute(base + step) };
-        assert_eq!(step(), 1);
-        assert_eq!(step(), 1);
-        assert_eq!(CALLS.load(Ordering::Relaxed), 2);
-        // A second install finds the call changed and leaves it.
-        // SAFETY: as above.
-        let (_, again) = unsafe { install(base, &info, hook as extern "win64" fn() as usize) };
-        assert!(again.is_err());
+
+        fn called(who: &'static str) {
+            CALLED.with_borrow_mut(|all| all.push(who));
+        }
+
+        extern "win64" fn pressed(button: u64, kind: u32, least: f32, options: u32) -> u8 {
+            called(TITLE);
+            ASKED.set((button, kind, least, options));
+            ANSWER.get()
+        }
+
+        extern "win64" fn hook(button: u64, kind: u32, least: f32, options: u32) -> u8 {
+            let named = NAMED.get().expect("known before the first call");
+            // SAFETY: what the title's call named, asked as the title asks.
+            let answer = unsafe { named(button, kind, least, options) };
+            called(OURS);
+            answer
+        }
+
+        extern "win64" fn a_mod() {
+            called(MOD);
+            OF_THE_MOD.get().expect("known before the first call")();
+        }
+
+        extern "win64" fn another_mod(button: u64, kind: u32, least: f32, options: u32) -> u8 {
+            called(OTHER);
+            let named = OF_THE_OTHER.get().expect("known before the first call");
+            // SAFETY: as in `hook`.
+            unsafe { named(button, kind, least, options) }
+        }
+
+        /// [`image`], mapped so that it runs; never given back.
+        struct Title {
+            base: usize,
+            info: leonida_pe::ImageInfo,
+            /// Where its last look at a button is.
+            look: usize,
+        }
+
+        impl Title {
+            fn new() -> Title {
+                Title::of(&image())
+            }
+
+            fn of(code: &[u8]) -> Title {
+                // SAFETY: fresh memory of ours that may be run, larger than the code.
+                let base = unsafe {
+                    let base =
+                        VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+                    assert_ne!(base, 0);
+                    std::ptr::copy_nonoverlapping(code.as_ptr(), (base + 0x1000) as *mut u8, code.len());
+                    base
+                };
+                let info = leonida_pe::ImageInfo {
+                    machine: leonida_pe::MACHINE_AMD64,
+                    characteristics: 0,
+                    timestamp: 0,
+                    subsystem: 0,
+                    dll_characteristics: 0,
+                    image_base: 0,
+                    size_of_image: 0x10000,
+                    entry_rva: 0,
+                    stack_reserve: 0,
+                    stack_commit: 0,
+                    sections: vec![leonida_pe::SectionInfo {
+                        name: ".text".to_owned(),
+                        rva: 0x1000,
+                        virtual_size: code.len() as u32,
+                        file_offset: 0,
+                        file_size: 0,
+                        characteristics: crate::pattern::SCN_MEM_EXECUTE,
+                    }],
+                    imports: Vec::new(),
+                    delay_imports: Vec::new(),
+                    exports: Vec::new(),
+                    tls: None,
+                    has_relocations: false,
+                    has_exception_table: false,
+                    has_load_config: false,
+                    codeview: None,
+                };
+                let title = Title { base, info, look: base + 0x1000 + place_at(place_of(Site::HookCall)) };
+                title.jump(title.look + ASKED_AT, pressed as Pressed as usize);
+                title
+            }
+
+            /// mov rax, `to`; jmp rax.
+            fn jump(&self, at: usize, to: usize) {
+                let mut code = [0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0];
+                code[2..10].copy_from_slice(&to.to_le_bytes());
+                // SAFETY: inside the image, where it holds nothing else.
+                unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len()) };
+            }
+
+            fn call(&self) -> usize {
+                self.look + 8
+            }
+
+            fn code(&self) -> Vec<u8> {
+                let len = self.info.sections[0].virtual_size as usize;
+                // SAFETY: the code copied there.
+                unsafe { std::slice::from_raw_parts((self.base + 0x1000) as *const u8, len) }.to_vec()
+            }
+
+            /// One update of the title: what its step gives back, and who was called on the way.
+            fn update(&self) -> (u8, Vec<&'static str>) {
+                // SAFETY: the step of the made-up title, a function without arguments.
+                let step = unsafe { std::mem::transmute::<usize, extern "win64" fn() -> u8>(self.look - STEP) };
+                (step(), CALLED.take())
+            }
+
+            /// We come: at the start, or while the title runs.
+            fn we_come(&self, live: bool) -> Result<(), String> {
+                let named = |function| NAMED.set(Some(function));
+                // SAFETY: the made-up title, in which nothing runs now.
+                unsafe {
+                    if live {
+                        install_live_in(&shaped(), self.base, &self.info, hook, |function, _| named(function))
+                    } else {
+                        install_in(&shaped(), self.base, &self.info, hook).1.map(named)
+                    }
+                }
+            }
+
+            /// A mod comes, as ViceX does: the bytes it looks for are there once, and the call in them becomes its own.
+            fn a_mod_comes(&self) -> bool {
+                let looked_for = Pattern::parse(A_MOD_LOOKS_FOR).unwrap();
+                let [step] = looked_for.find(&self.code(), 2)[..] else { return false };
+                let step = self.base + 0x1000 + step;
+                let its = self.look + 0x80;
+                self.jump(its, a_mod as extern "win64" fn() as usize);
+                // SAFETY: the function right after the step, and the distance of the step's call.
+                unsafe {
+                    OF_THE_MOD.set(Some(std::mem::transmute::<usize, extern "win64" fn()>(step + 16)));
+                    ((step + 5) as *mut i32).write_unaligned((its - (step + 9)) as i32);
+                }
+                true
+            }
+
+            /// Another mod takes the very call that is ours.
+            fn another_mod_comes(&self) {
+                let at = self.call();
+                // SAFETY: the call, a direct one, which nothing runs now.
+                unsafe {
+                    let old = *(at as *const [u8; 5]);
+                    let named = at + 5;
+                    let named = named.wrapping_add_signed(i32::from_le_bytes(old[1..].try_into().unwrap()) as isize);
+                    OF_THE_OTHER.set(Some(std::mem::transmute::<usize, Pressed>(named)));
+                    crate::detour::call_site(at, &old, another_mod as Pressed as usize).unwrap();
+                }
+            }
+        }
+
+        #[test]
+        fn a_mod_finds_its_place_after_us_and_both_have_their_turn() {
+            for live in [false, true] {
+                let title = Title::new();
+                let before = title.code();
+                assert_eq!(title.we_come(live), Ok(()));
+                // Nothing is changed but where our call goes.
+                let goes = title.call() - title.base - 0x1000 + 1;
+                let after = title.code();
+                let changed: Vec<usize> = (0..before.len()).filter(|&at| before[at] != after[at]).collect();
+                assert!(!changed.is_empty() && changed.iter().all(|at| (goes..goes + 4).contains(at)), "{changed:x?}");
+                assert_eq!(title.update(), (1, vec![TITLE, OURS]));
+                assert!(title.a_mod_comes(), "what it looks for is not there after us");
+                for _ in 0..2 {
+                    assert_eq!(title.update(), (1, vec![MOD, TITLE, OURS]));
+                }
+            }
+        }
+
+        #[test]
+        fn a_mod_that_was_there_before_us_keeps_its_turn_and_we_have_ours() {
+            for live in [false, true] {
+                let title = Title::new();
+                assert!(title.a_mod_comes());
+                assert_eq!(title.update(), (1, vec![MOD, TITLE]));
+                assert_eq!(title.we_come(live), Ok(()));
+                for _ in 0..2 {
+                    assert_eq!(title.update(), (1, vec![MOD, TITLE, OURS]));
+                }
+            }
+        }
+
+        #[test]
+        fn a_mod_that_has_the_same_call_is_called_too() {
+            for live in [false, true] {
+                // Before us.
+                let title = Title::new();
+                title.another_mod_comes();
+                assert_eq!(title.we_come(live), Ok(()));
+                assert_eq!(title.update(), (1, vec![OTHER, TITLE, OURS]));
+                // After us.
+                let title = Title::new();
+                assert_eq!(title.we_come(live), Ok(()));
+                title.another_mod_comes();
+                assert_eq!(title.update(), (1, vec![OTHER, TITLE, OURS]));
+            }
+        }
+
+        #[test]
+        fn the_title_asks_and_is_answered_as_before() {
+            let title = Title::new();
+            assert_eq!(title.we_come(false), Ok(()));
+            // SAFETY: the cheat input function of the made-up title: no arguments, and it leaves the last answer in al.
+            let function = unsafe { std::mem::transmute::<usize, extern "win64" fn() -> u8>(title.look - STEP + 16) };
+            for answer in [0, 1] {
+                ANSWER.set(answer);
+                ASKED.set((0, 0, 0.0, 0));
+                assert_eq!((function(), ASKED.get()), (answer, (42, 0, 0.5, 9)));
+            }
+        }
+
+        #[test]
+        fn our_turn_is_never_there_twice() {
+            for (first, second) in [(false, false), (false, true), (true, false), (true, true)] {
+                let title = Title::new();
+                assert_eq!(title.we_come(first), Ok(()));
+                let once = title.code();
+                assert!(title.we_come(second).is_err());
+                assert_eq!(title.code(), once);
+                assert_eq!(title.update(), (1, vec![TITLE, OURS]));
+            }
+        }
+
+        #[test]
+        fn what_our_turn_goes_by_is_said_before_the_title_can_come_by() {
+            let title = Title::new();
+            let mut defer = 0;
+            // SAFETY: the made-up title, in which nothing runs but what this test runs.
+            let done = unsafe {
+                install_live_in(&shaped(), title.base, &title.info, hook, |function, at| {
+                    NAMED.set(Some(function));
+                    defer = at;
+                    assert_eq!(title.update(), (1, vec![TITLE]), "the call is not ours yet");
+                })
+            };
+            assert_eq!(done, Ok(()));
+            assert_eq!(defer, title.base + 0x1000 + place_at(place_of(Site::Defer)) + 52);
+            assert_eq!(title.update(), (1, vec![TITLE, OURS]));
+        }
+
+        #[test]
+        fn a_title_without_the_place_or_the_deferred_call_stays_as_it_is() {
+            for site in [Site::HookCall, Site::Defer] {
+                for live in [false, true] {
+                    let mut code = image();
+                    code[place_at(place_of(site))] ^= 0x41;
+                    let title = Title::of(&code);
+                    let before = title.code();
+                    assert!(title.we_come(live).is_err(), "{site:?}");
+                    assert_eq!(title.code(), before);
+                }
+            }
+        }
     }
 
     /// With `LEONIDA_GAME_DIR` set to the folder of the Xbox package: every place is in the code of
@@ -934,7 +1239,7 @@ mod tests {
                 .any(|&(start, bytes)| (start..start + bytes.len()).contains(&rva))
         };
         for site in [
-            Site::CheatsUpdate,
+            Site::HookCall,
             Site::Defer,
             Site::CheatDispatch,
             Site::WantedSet,
@@ -961,6 +1266,17 @@ mod tests {
         ] {
             assert!(!in_code(sites.get(site).unwrap()), "{site:?}");
         }
+        // What a mod looks for is there once. Our call is behind it, in the function that the step before it calls, and in
+        // one 16-byte line, as a call that changes while the title runs has to be.
+        let looked_for = Pattern::parse(A_MOD_LOOKS_FOR).unwrap();
+        let (_, step) = once(|bytes, limit| looked_for.find(bytes, limit), &code).unwrap();
+        let unwind = info.sections.iter().find(|s| s.name == ".pdata").expect("an unwind table");
+        let unwind = &data[unwind.file_offset as usize..][..unwind.file_size.min(unwind.virtual_size) as usize];
+        let call = sites.get(Site::HookCall).unwrap();
+        let holds = |f: &(u32, u32)| (f.0 as usize..f.1 as usize).contains(&call);
+        let function = crate::natives::functions_of(unwind).into_iter().find(holds).expect("a function");
+        assert_eq!(function.0 as usize, step + 16);
+        assert!(call >= step + A_MOD_LOOKS_FOR.split_ascii_whitespace().count() && call % 16 + 5 <= 16, "{call:#x}");
         // The weather's indices lie in the weather state, after its count.
         let weather = sites.get(Site::Weather).unwrap();
         for site in [
