@@ -13,7 +13,8 @@ use super::*;
 
 /// The folder of such a precompile: with it set this program is one of its processes.
 const CARD: &str = "LEONIDA_TEST_FALSE_CARD";
-/// `<what>:<number>`, with commas between them: `lose`, `crash`, `short` (no memory for it), `stop` (the player stops it all there), `crash-kept` and `lose-kept` (only while its blob is kept, the
+/// `<what>:<number>`, with commas between them: `lose`, `crash`, `short` (no memory for it), `stop` (the player stops it all there), `cut` (the same once
+/// it is said to be made, and before its blob is on the drive), `short-kept` (no memory in the last step, as it comes to that one), `crash-kept` and `lose-kept` (only while its blob is kept, the
 /// latter twice), `lose-kept-always`; `gone:<n>`: the card is gone for good once so many are made; `dry`: no memory again and again, behind one that was made;
 /// `low:<n>`: once so many are made there is memory for one process alone; `hangs`; `takes-long`: nothing, but the time in which one has to be finished is short.
 const GOES_WRONG: &str = "LEONIDA_TEST_FALSE_CARD_WRONG";
@@ -115,10 +116,20 @@ fn a_process() {
             if four.iter().any(|&n| is("lose-kept-always", n) || is("lose-kept", n) && size(at.join("stores")) < 3) {
                 unanswered(NoAnswer::CardLost)
             }
+            if four.iter().any(|&n| is("short-kept", n)) {
+                unanswered(NoAnswer::NoMemory)
+            }
             if four.iter().any(|&n| is("crash-kept", n)) {
                 crash()
             }
-            four.iter().for_each(|n| say(format!("made {n} 0.10 1")));
+            // (Those that are kept already are passed over.)
+            let kept = std::fs::read_to_string(at.join("kept")).unwrap_or_default();
+            for n in four {
+                if !kept.lines().any(|line| line.parse() == Ok(*n)) {
+                    grows(at.join("kept"), &format!("{n:04}\n"));
+                }
+                say(format!("made {n} 0.10 1"));
+            }
         }
         ends();
         std::process::exit(0)
@@ -133,6 +144,9 @@ fn a_process() {
         say(format!("at {n}"));
         while hangs {
             std::thread::park();
+        }
+        if wrong("bone-dry").is_some() {
+            unanswered(NoAnswer::NoMemory)
         }
         if nth > 0 && wrong("dry").is_some() {
             std::thread::sleep(Duration::from_millis(250));
@@ -158,6 +172,11 @@ fn a_process() {
         }
         grows(at.join("made"), &format!("{n:04}\n"));
         say(format!("made {n} 1.00 1"));
+        if is("cut", n) {
+            ends();
+            std::process::exit(0xC000_013A_u32 as i32)
+        }
+        grows(at.join("kept"), &format!("{n:04}\n"));
         if low_from.is_some_and(|from| size(at.join("made")) >= from * 5) {
             std::fs::write(at.join("low"), "").unwrap();
         }
@@ -216,8 +235,9 @@ struct Came {
     /// What the next start does (`Make`, `Done`, `GaveUp`), and how this one ended.
     next: String,
     why: String,
-    /// So many were really made, in all starts so far.
+    /// So many were really made, in all starts so far, and of so many the blob is on the drive.
     made: usize,
+    kept: usize,
 }
 
 /// A few starts one behind the other, of a book with `count` pipelines: in each, what goes wrong and when somebody else brings the card down.
@@ -246,8 +266,8 @@ fn starts(name: &str, count: usize, each: &[(&str, &str)]) -> Vec<Came> {
         };
         let part: Vec<&str> = line.splitn(7, '|').collect();
         let bad = part[1].split(';').filter_map(|one| one.split_once('=')).map(|(n, why)| (n.parse().unwrap(), why.to_owned())).collect();
-        let made: HashSet<String> = std::fs::read_to_string(at.join("made")).unwrap_or_default().lines().map(str::to_owned).collect();
-        Came { done: part[0].parse().unwrap(), bad, lost: part[2].parse().unwrap(), shortages: part[3].parse().unwrap(), stores: part[4].parse().unwrap(), next: part[5].to_owned(), why: part[6].to_owned(), made: made.len() }
+        let [made, kept] = ["made", "kept"].map(|file| std::fs::read_to_string(at.join(file)).unwrap_or_default().lines().collect::<HashSet<_>>().len());
+        Came { done: part[0].parse().unwrap(), bad, lost: part[2].parse().unwrap(), shortages: part[3].parse().unwrap(), stores: part[4].parse().unwrap(), next: part[5].to_owned(), why: part[6].to_owned(), made, kept }
     });
     let came = came.collect();
     let _ = std::fs::remove_dir_all(&at);
@@ -262,7 +282,7 @@ const ALL: usize = 160;
 fn well(came: &Came, bad: &[(usize, &str)]) -> bool {
     let mut is: Vec<(usize, &str)> = came.bad.iter().map(|(n, why)| (*n, why.as_str())).collect();
     is.sort_unstable();
-    came.why == "well" && came.next == "Done" && is == bad && came.done == ALL - bad.len() && came.made == came.done
+    came.why == "well" && came.next == "Done" && is == bad && came.done == ALL - bad.len() && came.made == came.done && came.kept == came.done
 }
 
 /// It ended early: nobody is blamed for it, and nothing that was not made is noted as made.
@@ -300,6 +320,17 @@ const SCENES: &[Scene] = &[
     ("no-memory-at-two-starts", 900, &[("dry", ""), ("dry", ""), ("", "")], |c| {
         c[..2].iter().all(|c| early(c) && c.next == "Make" && c.why.contains("close other programs")) && c[1].done * 5 < 900 && c[2].why == "well" && c[2].done == 900
     }),
+    // The same for good, and not one is made: after three starts the game begins without them, or each start would take its time for nothing. That is not for
+    // good: with more memory it is tried again, and here it is.
+    ("no-memory-at-all", ALL, &[("bone-dry", ""), ("bone-dry", ""), ("bone-dry", ""), ("", "")], |c| {
+        c[..3].iter().all(|c| early(c) && c.done == 0) && c[..2].iter().all(|c| c.next == "Make") && c[2].next.starts_with("Dry") && well(&c[3], &[])
+    }),
+    // All are made, and only the last step never finds the memory: that step is given up after the second time, and nothing is due any more.
+    ("no-memory-while-kept", ALL, &[("short-kept:33", ""), ("short-kept:33", ""), ("short-kept:33", ""), ("short-kept:33", "")], |c| {
+        c[0].done == ALL && c[0].why.contains("close other programs") && c[2..].iter().all(|c| well(c, &[]))
+    }),
+    // It is all cut off between the word that one is made and its blob: the next start finds that one without, and keeps it.
+    ("cut-off-before-its-blob", ALL, &[("cut:57", ""), ("", "")], |c| stopped(&c[0]) && c[0].kept < c[0].done && well(&c[1], &[])),
     // It runs short in the middle: one goes on, and the others wait for it. (Else each finds none, again and again: some forty times.)
     ("memory-for-one", ALL, &[("low:24", "")], |c| well(&c[0], &[]) && (1..=16).contains(&c[0].shortages)),
     // From the start: the others do not even begin.

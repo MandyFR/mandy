@@ -105,6 +105,11 @@ fn was_short_by(since: Instant, seen: Option<Instant>, now: Option<Sample>) -> b
     now.is_none_or(is_short) || seen.is_some_and(|at| at >= since)
 }
 
+/// How much memory the PC has left, in bytes: what Windows can still promise or the RAM, whichever is less. `None`: nobody knows.
+pub fn memory_left() -> Option<u64> {
+    headroom::sample(Duration::ZERO).map(|(commit, phys, _)| commit.min(phys))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
