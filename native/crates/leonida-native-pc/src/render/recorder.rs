@@ -148,6 +148,24 @@ impl Inbox {
     }
 }
 
+/// The accesses that only read a buffer (`D3D12_BARRIER_ACCESS`): as vertices, constants, indices, by shaders, as arguments, by a copy, as a ray structure.
+const READS: u32 = 0x1 | 0x2 | 0x4 | 0x80 | 0x200 | 0x800 | 0x4000;
+/// Half of a barrier (`D3D12_BARRIER_SYNC_SPLIT`).
+const HALF: u32 = 0x8000_0000;
+
+/// Whether something has to wait between these uses of a buffer (`D3D12_BUFFER_BARRIER`: who and what, before and after). Not between two that read:
+/// what was written before the first of them was waited for by a barrier of ours, and each of those is for everything that comes behind it, whoever
+/// reads it. So the second has nothing left to wait for.
+fn waits_between([before, after, did, does]: [u32; 4]) -> bool {
+    let reads = |access: u32| access != 0 && access & !READS == 0;
+    before == HALF || after == HALF || !reads(did) || !reads(does)
+}
+
+/// Groups of the engine's barriers of buffers in which everything only reads, before and after: nothing waits for those.
+static ONLY_READ: AtomicU64 = AtomicU64::new(0);
+/// Bytes of a `D3D12_BUFFER_BARRIER`.
+const OF_A_BUFFER: usize = 40;
+
 /// The barriers that wait in the engine's block at `b`: they are taken out of it and come behind what is in `said`.
 ///
 /// # Safety
@@ -163,6 +181,10 @@ pub(crate) unsafe fn waiting(b: usize, said: &mut Vec<Said>) {
             let group = b + block::GROUPS + 16 * g;
             let (kind, count, records) = (get::<u32>(group), get::<u32>(group + 4), get::<usize>(group + 8));
             if kind != 1 {
+                if kind == 2 && records != 0 && count != 0 && !(0..count as usize).any(|i| waits_between(get(records + OF_A_BUFFER * i))) {
+                    ONLY_READ.fetch_add(1, Relaxed);
+                    continue;
+                }
                 said.push(Said::Memory);
                 continue;
             }
@@ -532,11 +554,12 @@ impl Renderer {
             n(&self.pieces.most),
             n(&self.pieces.over),
         ) + &format!(
-            "; {} barriers with {} changes of layouts ({} at the beginning of a list, {} by a copy)",
+            "; {} barriers with {} changes of layouts ({} at the beginning of a list, {} by a copy), {} groups of the engine's left out in which everything only reads",
             n(&c.barriers),
             n(&c.changes),
             n(&c.entered),
-            n(&c.handed)
+            n(&c.handed),
+            n(&ONLY_READ)
         ) + &format!("; {} constants of programs, {} of them where the list had them", n(&c.constants), n(&c.constants_kept))
             + &format!("; {} views of buffers made for one draw, {} of them copied into a run", n(&c.own_views), n(&c.own_copied))
     }

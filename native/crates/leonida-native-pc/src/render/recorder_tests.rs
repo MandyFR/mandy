@@ -2784,3 +2784,52 @@ fn a_vertex_programs_list_in_the_titles_memory_comes_near_the_card() {
     assert_eq!((0..8).flat_map(|y| said[64 * y..64 * y + 8].to_vec()).collect::<Vec<u32>>(), [RED; 64], "{}", d.r.line());
     d.quiet();
 }
+
+/// The engine's barriers of buffers: nothing waits between two that only read, everything else does as before.
+#[test]
+fn only_what_writes_a_buffer_is_waited_for() {
+    let [compute, pixels, copies, half] = [0x80u32, 0x10, 0x200, 0x8000_0000];
+    let [seen, arguments, written, copied_to, none] = [0x80u32, 0x200, 0x10, 0x400, 0x8000_0000];
+    let mut block = vec![0u64; 0x1b200 / 8];
+    let b = block.as_mut_ptr() as usize;
+    let said = |groups: &[(u32, &[[u32; 4]])]| {
+        let records: Vec<Vec<[u32; 10]>> = groups.iter().map(|(_, all)| all.iter().map(|w| [w[0], w[1], w[2], w[3], 0, 0, 0, 0, 0, 0]).collect()).collect();
+        for (g, (kind, all)) in groups.iter().enumerate() {
+            put(b + block::GROUPS + 16 * g, [*kind, all.len() as u32]);
+            put(b + block::GROUPS + 16 * g + 8, if all.is_empty() { 0 } else { records[g].as_ptr() as usize });
+        }
+        put(b + block::GROUP_COUNT, groups.len() as u32);
+        let mut said = Vec::new();
+        // SAFETY: a block of the test's, and its records live for the call.
+        unsafe { waiting(b, &mut said) };
+        // SAFETY: as above.
+        assert_eq!(unsafe { get::<u32>(b + block::GROUP_COUNT) }, 0, "they are taken out");
+        said.len()
+    };
+    let reads = [compute, pixels, seen, seen | arguments];
+    assert_eq!(said(&[(2, &[reads])]), 0);
+    assert_eq!(said(&[(2, &[reads, [pixels, copies, arguments, 0x800]])]), 0);
+    for waits in [
+        [compute, pixels, written, seen],
+        [pixels, compute, seen, written],
+        [compute, compute, written, written],
+        [compute, compute, seen | written, seen],
+        [copies, compute, copied_to, seen],
+        // Any access, on one side or both.
+        [1, 1, 0, 0],
+        [compute, compute, 0, seen],
+        [compute, compute, seen, 0],
+        // Nobody before or after: its memory may have been another's.
+        [0, compute, none, seen],
+        [compute, 0, seen, none],
+        // One half of a barrier.
+        [compute, half, seen, seen],
+        [half, compute, seen, seen],
+    ] {
+        assert_eq!(said(&[(2, &[waits])]), 1, "{waits:x?}");
+        assert_eq!(said(&[(2, &[reads, waits, reads])]), 1, "{waits:x?} among others");
+        assert_eq!(said(&[(2, &[reads]), (2, &[waits])]), 1, "{waits:x?} in the second group");
+    }
+    // A group for all memory, and one that says nothing of itself.
+    assert_eq!((said(&[(0, &[reads])]), said(&[(2, &[])])), (1, 1));
+}
