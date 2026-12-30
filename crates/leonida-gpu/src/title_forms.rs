@@ -27,7 +27,7 @@ const ASKED_FORMS: &[(&str, &str)] = &[
 /// `fast` flag, which lets the card's compiler suppose that no number is ever infinite or not a number and take the
 /// guards against them out ("0 times anything is 0", "is it finite"). AMD's does. In it, the folder's own replacements
 /// and, in a folder of the same name, those of the switches of [`TITLE_FORMS`] that are not an Intel card's; for the view
-/// heap every Radeon has alone (1,000,000 slots). Every other card, and Wine, keeps the builds beside it.
+/// heap every Radeon has alone (1,000,000 slots). Every other card, and Wine, keeps the builds beside it or in [`SOUND`].
 const EXACT: &str = "exact";
 
 /// The replacements no Radeon runs under Windows (`shader_replace::host_allows`), which have no build in [`EXACT`]: the

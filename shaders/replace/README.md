@@ -50,7 +50,7 @@ the descriptor heap layout.
 
 A Radeon under Windows takes a build of its own, compiled with `-Gis` into `exact/`: no operation has the `fast` flag, which
 lets AMD's compiler take out a guard against an infinite number or one that is none ("0 times anything is 0", `isfinite`).
-NVIDIA, Intel and Wine take the builds beside it, and `made-files` names those of `exact/` for no other card, so a change of
+Every other card, and Wine, takes the builds beside it or those of the next section, and `made-files` names those of `exact/` for no other card, so a change of
 the option alone makes nobody else prepare anything again. The programs no Radeon runs have none (`NOT_ON_A_RADEON`).
 
 A source that traces is compiled behind `sound_rays.hlsli` there: a ray that comes from or goes to infinity, or goes nowhere,

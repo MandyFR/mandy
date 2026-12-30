@@ -1032,8 +1032,12 @@ fn with_sound_rays<'a>(file: &'a File, host: &Host) -> &'a File {
 const LARGE_HEAPS_NULL_SLOT: u32 = (1 << 21) - 1;
 
 fn pick_heap_variant(file: &File) -> Option<&File> {
-    let host = Host::now();
-    pick_heap_variant_for(with_sound_rays(file, &host), host.null_slot, takes_exact(&host))
+    build_for(file, &Host::now())
+}
+
+/// The build of `file` that `host` takes: with sound rays alone where it takes those, for its view heap, and exact.
+fn build_for<'a>(file: &'a File, host: &Host) -> Option<&'a File> {
+    pick_heap_variant_for(with_sound_rays(file, host), host.null_slot, takes_exact(host))
 }
 
 /// The build of `file` for a view heap whose null slot is `null_slot`, and without the `fast` flag where `exact` asks for
@@ -3557,8 +3561,8 @@ mod tests {
         let taken = |hash: &str, host: &Host| {
             let own = &files[&(hash.to_owned(), "compute")];
             // (Its atomics are typed on an Intel card alone: `steady`.)
-            let file = super::with_sound_rays(super::pick_title_form(own, |switch| switch != super::RAW_ATOMICS || !host.intel), host);
-            let file = super::pick_heap_variant_for(file, host.null_slot, super::takes_exact(host)).expect("a build");
+            let file = super::pick_title_form(own, |switch| switch != super::RAW_ATOMICS || !host.intel);
+            let file = super::build_for(file, host).expect("a build");
             assert_eq!((file.views.is_empty(), file.heap), (hash != traces, hash == traces), "the files beside it are its too");
             file.path.parent().unwrap().strip_prefix(dir.path()).unwrap().to_str().unwrap().replace('\\', "/")
         };
