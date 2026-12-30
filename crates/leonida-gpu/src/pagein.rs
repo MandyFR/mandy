@@ -426,7 +426,12 @@ pub(crate) mod tests {
                     }
                     if let Some(item) = lines.get(j) {
                         if let Some(name) = declared_module(item) {
-                            test_modules.push(module_dir.join(name));
+                            // (`#[path = "..."]` names a file beside this one.)
+                            let named = lines[i..j].iter().find_map(|l| l.trim().strip_prefix("#[path = \"")?.strip_suffix("\"]"));
+                            test_modules.push(match named {
+                                Some(file) => path.with_file_name(file).with_extension(""),
+                                None => module_dir.join(name),
+                            });
                             i = j + 1;
                             continue;
                         }
