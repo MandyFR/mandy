@@ -18,5 +18,5 @@ mod trackpad;
 
 pub use capture::{capturing, push, ready};
 pub use feedback::set_generation as set_feedback_generation;
-pub use runtime::{Rumble, begin, closed, has_pad, is_one, opened, rumble, stop, trigger_positions};
+pub use runtime::{Rumble, begin, closed, has_pad, is_one, opened, rumble, rumble_handbacks, stop, trigger_positions};
 pub use trackpad::TriggerVibration;
