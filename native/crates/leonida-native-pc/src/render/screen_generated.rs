@@ -145,6 +145,11 @@ pub(super) struct Generated {
 }
 
 impl Generated {
+    /// The engine's next frame has none before it: nothing is made between the two.
+    pub(super) fn breaks_off(&mut self) {
+        self.earlier = None;
+    }
+
     /// `queue`, which has just been given the list that makes a frame's pictures, says so: the number.
     fn is_made(&mut self, device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<u64, String> {
         let fence = match &self.ready {

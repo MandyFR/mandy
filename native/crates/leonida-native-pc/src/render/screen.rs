@@ -119,6 +119,8 @@ struct State {
     /// How large the window is inside.
     inside: Option<[u32; 2]>,
     warp: warp::Warp,
+    /// Whether the engine's frame of this number is one it makes with half of its targets still empty ([`upscaler::torn`]).
+    torn: fn(u64) -> bool,
     /// The window is gone, and the run ends.
     lost: bool,
     shown: u64,
@@ -176,6 +178,8 @@ impl Screen {
             gathered: false,
             inside: None,
             warp: warp::Warp::default(),
+            // (Seen on a Mac. Elsewhere nobody has looked yet.)
+            torn: if apart { super::upscaler::torn } else { |_| false },
             lost: false,
             shown: 0,
             covered: 0,
@@ -334,7 +338,8 @@ impl State {
             system::end("its window is gone");
             return Ok(());
         }
-        if self.chain.as_ref().is_some_and(|c| (c.size, c.format) != (size, shown)) {
+        let changes = self.chain.as_ref().is_some_and(|c| (c.size, c.format) != (size, shown));
+        if changes {
             self.catch_up()?;
             let _its = lock(&turn);
             self.settle()?;
@@ -356,6 +361,17 @@ impl State {
         }
         // (Streamline makes them at the present, or we do, never both.)
         let through = self.chain.as_ref().is_some_and(|c| c.through);
+        // (Nothing is to be kept in new buffers, nor before the first picture. Whoever makes pictures at the present is to have every one.)
+        let keeps = !through && !changes && self.shown > 0 && self.chain.as_ref().is_some_and(|c| !c.intels);
+        if keeps && (self.torn)(frame) {
+            // (No picture is made between the one before all this and the one after.)
+            self.generated.breaks_off();
+            let marked = reflex::present_begin();
+            reflex::present_end(marked);
+            super::lead::whole(marked);
+            frames::shown();
+            return Ok(());
+        }
         let panes = (self.over)(size);
         let engines = Engines { picture: &picture, bright: planes[under].colours == BRIGHT, over: over.as_ref(), size: picture_is, canvas, format, panes: &panes };
         let intels = self.chain.as_ref().is_some_and(|c| c.intels);

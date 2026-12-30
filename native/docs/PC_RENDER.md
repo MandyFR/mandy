@@ -1332,7 +1332,9 @@ What this brought: the frames of a still camera follow each other within 0.1 ms 
 draws a triangle into the next buffer of the window: the engine's picture, its interface over it, the panels, and for a test scene a copy to read back.
 Then the window's present (`screen.rs`; the window itself is `system/window.rs`). The picture's
 buffers are ours, three of them. On a Mac these lists go by a queue of the window's own, as they do everywhere while we make pictures between the engine's: there macOS may shut
-the engine's queue, and the whole screen may wait for a buffer of the window's that is never finished ([macos.md](../../docs/macos.md), "When the card gives up"). HDR is the player's setting and changes the buffers' format and the last step of the shader (`shaders/screen.hlsl`).
+the engine's queue, and the whole screen may wait for a buffer of the window's that is never finished ([macos.md](../../docs/macos.md), "When the card gives up").
+After a frame reset ([Upscalers](#upscalers)) the engine's first frame is white and its fourth and fifth are without the sun's light: on a Mac the window keeps the picture it had
+for those five (`upscaler.rs`, `Torn`; not where Streamline or Intel's library present). Elsewhere nobody has looked yet. HDR is the player's setting and changes the buffers' format and the last step of the shader (`shaders/screen.hlsl`).
 
 `canvas.rs` says where the picture lies in them. If the window has another shape there is black beside it (`stretch`: it is stretched instead). If
 the engine draws a larger picture than the window is for (`supersampling`), or than the screen the window is on, a pixel is the mean of what is under it, as
