@@ -354,6 +354,11 @@ const WIDE: [u64; 14] = [
     0x46cb_8297_277a_177f, 0x4763_1473_3171_7b20,
 ];
 
+/// Ours of the lamps' shadows and the indirect light that were put right with number 6 of the pack, as the usual engine has had them: the traces at a
+/// quarter and at an eighth of the rays, whose tiles take their figures from all their lanes. (The renderer has these two of its own as well,
+/// `render/renewed.rs`; a pack's run where the player wants those.)
+const LIGHTS: [u64; 2] = [0x0e64_f14f_ae06_0d04, 0x96cc_b14e_f981_fd85];
+
 /// The programs the converter makes otherwise with each number of the pack, the oldest first (`PACK_IS` of `apps/game/src/play.rs`, where each number says
 /// why). A pack of an earlier number has all others as they are now, and the next one takes them from it ([`Before`]): so a number may stand here only if
 /// a whole pack was held against the one before it, and nothing else had changed. `|_| true` for one that changes them all, or where nobody looked.
@@ -361,7 +366,7 @@ const CHANGED: &[(u32, fn(u64) -> bool)] = &[
     (4, |h| emit::fences_its_group(h) || emit::halves_meet(h) || emit::draws_cables(h) || WAITS.contains(&h) || SKIN.contains(&h)),
     (5, |h| emit::has_thirds(h) || emit::halves_meet(h) || h == PANES || WHOLE_WAVES.contains(&h) || WIDE.contains(&h)),
     // (On NVIDIA's cards the mesh programs, too: told from the program, [`meshes`].)
-    (6, |h| h == RAIN),
+    (6, |h| h == RAIN || LIGHTS.contains(&h)),
 ];
 
 /// Whether what changed since number `since` is known: every number behind it is in [`CHANGED`], and it is none of a later version.
@@ -1396,6 +1401,7 @@ mod tests {
         assert!(anew(FENCED, 3) && !anew(FENCED, 4) && !anew(1, 3));
         assert!(WAITS.into_iter().chain(SKIN).all(|h| anew(h, 3) && !anew(h, 4)));
         assert!(WIDE.into_iter().all(|h| anew(h, 4) && !anew(h, 5)));
+        assert!(LIGHTS.into_iter().all(|h| anew(h, 5) && !anew(h, 6) && ours::has_for(h, true, true)));
     }
 
     #[test]
