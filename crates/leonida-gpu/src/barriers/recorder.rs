@@ -564,13 +564,13 @@ pub(crate) mod weight {
     pub(crate) const WORK: u32 = 4;
     /// A copy, a clear or a resolve, and what the work behind it says anew.
     pub(crate) const COPY: u32 = 10;
-    /// A mesh dispatch. More than was measured of one behind another with the same pipeline: counted as [`WORK`] a B570 was lost
+    /// A mesh dispatch. More than was measured of one behind another with the same pipeline: counted as [`WORK`] (in 2.2.5) a B570 was lost
     /// in lists of such alone, in two routes of five where 40 went into one, and in none of fifteen where 20 did.
     pub(crate) const MESH: u32 = 12;
     /// A mesh pipeline put on the list.
     pub(crate) const MESH_PIPELINE: u32 = 4;
 
-    /// That of a mesh dispatch, [`MESH`] or what `LEONIDA_LIST_CUT_MESH_AGAIN` says: 4 is what it was up to 2.2.5, for a run beside one with the new weight.
+    /// That of a mesh dispatch, [`MESH`] or what `LEONIDA_LIST_CUT_MESH_AGAIN` says: 4 is what it was in 2.2.5, for a run beside one with the new weight.
     pub(crate) fn mesh() -> u32 {
         static UNITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
         *UNITS.get_or_init(|| mesh_for(std::env::var("LEONIDA_LIST_CUT_MESH_AGAIN").ok().as_deref()))
@@ -1054,10 +1054,12 @@ impl Recorder {
 
     /// Ahead of an indirect execution of mesh dispatches, which looks to
     /// [`Recorder::ExecuteIndirect`] as any other: what is owed is recorded, and
-    /// the mesh pipeline is on the list.
+    /// the mesh pipeline is on the list. That one counts it as a plain dispatch: what a mesh dispatch takes
+    /// more ([`weight::mesh`]) is counted here.
     #[inline]
     pub(crate) fn before_mesh_indirect(&self) {
         self.before_mesh();
+        self.weighs(weight::mesh() - weight::WORK);
     }
 
     /// With a mesh pipeline on the list ([`Recorder::before_mesh_indirect`]) it
