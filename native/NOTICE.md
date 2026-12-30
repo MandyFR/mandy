@@ -948,6 +948,7 @@ The lines of the first commit that named somebody, with their numbers there. The
 
 `crates/leonida-native-pc/src/render/streamline.rs`
 
+- Off first and its memory some presents later (`rested`): after hustler-pc's `render/streamline.rs` (Anachronic 1.0.4, `bc57069`, GPL-3.0-or-later).
 - 8: From Darner's `darner-gpu/src/slfg.rs` (GPL-3.0-or-later). What Streamline's functions and structures are like is that crate's `slfg/abi.rs` itself,
 - 33: (The project's name for NGX, the same as Darner's: an engine of nobody's.)
 

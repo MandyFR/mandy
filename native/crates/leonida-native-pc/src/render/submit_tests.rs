@@ -371,28 +371,41 @@ fn lists_are_used_again_when_their_batch_is_through() {
 #[test]
 fn who_sleeps_on_a_word_is_woken() {
     let waits = || super::WAITS.iter().map(|n| n.load(Relaxed)).collect::<Vec<_>>();
-    let word: Arc<Word> = Arc::default();
-    // (It counts in 56 bits: this is one before the count begins anew.)
-    word.reached((1 << 56) - 1);
-    let before = waits();
-    word.wait((1 << 56) - 3);
-    let sleeper = {
-        let word = word.clone();
-        std::thread::spawn(move || {
-            let began = Instant::now();
-            word.wait(1);
-            began.elapsed()
-        })
-    };
-    // (Not so long that it looks by itself.)
-    std::thread::sleep(Duration::from_millis(10));
-    word.reached(1 << 56);
-    std::thread::sleep(Duration::from_millis(5));
-    word.reached(1 << 56 | 1);
-    let slept = sleeper.join().unwrap();
-    assert!((Duration::from_millis(10)..Duration::from_millis(1000)).contains(&slept), "{slept:?}");
-    let new: Vec<_> = waits().iter().zip(before).map(|(a, b)| a - b).collect();
-    assert_eq!((new[0], new[1], new[2] + new[3]), (1, 0, 1), "{new:?}");
+    // (On a busy PC a thread may come to its word only when that is reached already, and does not sleep, or look by itself before it hears our call: another
+    // one, then. One of them is woken by the call.)
+    let slept = (0..30).find_map(|_| {
+        let word: Arc<Word> = Arc::default();
+        // (It counts in 56 bits: this is one before the count begins anew.)
+        word.reached((1 << 56) - 1);
+        let before = waits();
+        word.wait((1 << 56) - 3);
+        let (says, hears) = std::sync::mpsc::channel();
+        let sleeper = {
+            let word = word.clone();
+            std::thread::spawn(move || {
+                says.send(()).unwrap();
+                word.wait(1);
+                Instant::now()
+            })
+        };
+        // (Its sleep is counted from when it is there, and by who wakes it: a thread may begin some milliseconds late, too.)
+        hears.recv().unwrap();
+        let began = Instant::now();
+        // (Not so long that it looks by itself.)
+        std::thread::sleep(Duration::from_millis(10));
+        word.reached(1 << 56);
+        std::thread::sleep(Duration::from_millis(5));
+        let last = Instant::now();
+        word.reached(1 << 56 | 1);
+        let woke = sleeper.join().unwrap();
+        let new: Vec<_> = waits().iter().zip(before).map(|(a, b)| a - b).collect();
+        assert!(new[0] >= 1 && new.iter().sum::<u64>() == 2, "{new:?}");
+        assert!(new[2] + new[3] == 0 || woke >= last, "it slept until {:?} only, and its word was reached after {:?}", woke - began, last - began);
+        (new[2] == 1).then(|| woke - began)
+    });
+    let slept = slept.expect("one that is woken");
+    // (How long it takes until a thread that was woken runs is Windows' affair: a second was not enough where 56 of them waited for a processor.)
+    assert!(slept < Duration::from_secs(20), "{slept:?}");
 }
 
 /// What lists use may go when none is begun that the card is not through with, and none is begun meanwhile.
