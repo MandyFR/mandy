@@ -1863,3 +1863,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-pc/src/render/recorder.rs` (`fixed_state`, `put_waiting`), `transfer.rs` (`clear`)
 
 - After vodka-continued 1.1.6-beta.1 (`cc9e13ae`, `42230667`, lixonik, GPL-3.0-or-later): what a draw, a clear and a barrier need not do.
+
+`crates/leonida-native-pc/src/render/transfer.rs` (`Uploads::take`)
+
+- After vodka-continued 1.1.6-beta.1 (`42230667`, lixonik, GPL-3.0-or-later): new room for uploads is made under no lock.
