@@ -5170,8 +5170,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // batch. When the title supplies overlapping scratch ranges (or two builds in one batch
         // target overlapping destinations), insert a UAV barrier so back-to-back AS builds do not
         // race on shared scratch or BVH memory. Disjoint builds emit zero extra barriers.
-        let mut active_scratch: Vec<(u64, u64)> = Vec::new();
-        let mut active_dest: Vec<(u64, u64)> = Vec::new();
+        let ends = crate::perf_flags::rt_range_ends();
+        let (mut active_scratch, mut active_dest) = (Ranges::new(ends), Ranges::new(ends));
         let cross = uav_barriers();
         let mut level = None;
         for ((desc, k, slot), &(at, need, dest_size)) in descs.iter_mut().zip(&scratch_at) {
@@ -5582,24 +5582,55 @@ fn ranges_overlap((a0, a1): (u64, u64), (b0, b1): (u64, u64)) -> bool {
     a0 < b1 && b0 < a1
 }
 
+/// The scratch ranges, or the destinations, of the builds since the last barrier. The title's
+/// builds mostly go forward through its buffers: with `ends` a range that starts at or behind
+/// the furthest end of those kept meets none of them, and they are not looked through.
+/// (Adapted from a GPL-3.0-or-later port, native/NOTICE.md.)
+struct Ranges {
+    ends: bool,
+    end: u64,
+    all: Vec<(u64, u64)>,
+}
+
+impl Ranges {
+    fn new(ends: bool) -> Ranges {
+        Ranges { ends, end: 0, all: Vec::new() }
+    }
+
+    /// Those that `range` may meet.
+    fn near(&self, range: (u64, u64)) -> &[(u64, u64)] {
+        if self.ends && range.0 >= self.end { &[] } else { &self.all }
+    }
+
+    fn meets(&self, range: (u64, u64)) -> bool {
+        self.near(range).iter().any(|&r| ranges_overlap(range, r))
+    }
+
+    fn clear(&mut self) {
+        self.all.clear();
+        self.end = 0;
+    }
+
+    fn push(&mut self, range: (u64, u64)) {
+        self.all.push(range);
+        self.end = self.end.max(range.1);
+    }
+}
+
 /// Returns `true` when the next acceleration-structure build in a batch overlaps any scratch or
 /// destination interval written since the previous UAV barrier, resetting the active sets to this
 /// build so callers emit a `uav_barrier()` before recording it. With `cross` ([`uav_barriers`])
 /// a scratch that meets an earlier build's result, or a result that meets an earlier scratch,
 /// counts too (the title's scratch and results may share one buffer).
 fn batch_needs_barrier(
-    active_scratch: &mut Vec<(u64, u64)>,
-    active_dest: &mut Vec<(u64, u64)>,
+    active_scratch: &mut Ranges,
+    active_dest: &mut Ranges,
     scratch: (u64, u64),
     dest: (u64, u64),
     cross: bool,
 ) -> BatchBarrier {
-    let same = active_scratch.iter().any(|&r| ranges_overlap(scratch, r))
-        || active_dest.iter().any(|&r| ranges_overlap(dest, r));
-    let crossed = cross
-        && !same
-        && (active_dest.iter().any(|&r| ranges_overlap(scratch, r))
-            || active_scratch.iter().any(|&r| ranges_overlap(dest, r)));
+    let same = active_scratch.meets(scratch) || active_dest.meets(dest);
+    let crossed = cross && !same && (active_dest.meets(scratch) || active_scratch.meets(dest));
     let barrier = if same {
         BatchBarrier::Overlap
     } else if crossed {
@@ -7367,15 +7398,15 @@ mod stability_tests {
 
     #[test]
     fn a_scratch_meeting_an_earlier_result_ends_the_batch_only_when_crossed() {
-        use super::{BatchBarrier, batch_needs_barrier};
+        use super::{BatchBarrier, Ranges, batch_needs_barrier};
         for cross in [false, true] {
             let met = if cross { BatchBarrier::Crossed } else { BatchBarrier::None };
-            let (mut scratch, mut dest) = (Vec::new(), Vec::new());
+            let (mut scratch, mut dest) = (Ranges::new(true), Ranges::new(true));
             assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x1000, 0x1200), (0x8000, 0x8200), cross).needed());
             // Its scratch lies in the first build's result.
             assert_eq!(batch_needs_barrier(&mut scratch, &mut dest, (0x8100, 0x8300), (0x9000, 0x9200), cross), met);
             // Its result lies in a scratch written before.
-            let (mut scratch, mut dest) = (Vec::new(), Vec::new());
+            let (mut scratch, mut dest) = (Ranges::new(true), Ranges::new(true));
             assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x1000, 0x1200), (0x8000, 0x8200), cross).needed());
             assert_eq!(batch_needs_barrier(&mut scratch, &mut dest, (0x6000, 0x6200), (0x1100, 0x1300), cross), met);
         }
@@ -7610,30 +7641,60 @@ mod live_parts_tests {
     }
 
     #[test]
-    fn batch_needs_barrier_only_on_scratch_or_dest_overlap() {
-        use super::batch_needs_barrier;
+    fn the_furthest_end_spares_the_look_through_the_ranges_and_changes_no_barrier() {
+        use super::{Ranges, batch_needs_barrier};
+        // Forward, back between two, onto an earlier one, into another's result: every kind there is.
+        let builds: Vec<_> = (0..400u64)
+            .map(|i| {
+                let at = if i % 7 == 3 { (i * 37) % 50 } else { i };
+                let result = if i % 11 == 5 { at } else { 1000 + (i * 13) % 300 };
+                ((at * 256, at * 256 + 200 + (i % 3) * 100), (result * 256, result * 256 + 256))
+            })
+            .collect();
+        for cross in [false, true] {
+            let through = |ends| {
+                let (mut scratch, mut dest) = (Ranges::new(ends), Ranges::new(ends));
+                builds.iter().map(|&(s, d)| batch_needs_barrier(&mut scratch, &mut dest, s, d, cross)).collect::<Vec<_>>()
+            };
+            let every = through(false);
+            assert!(every.iter().any(|b| b.needed()) && every.iter().any(|b| !b.needed()));
+            assert_eq!(through(true), every);
+        }
+        let mut ranges = Ranges::new(true);
+        ranges.push((40, 60));
+        ranges.push((10, 20));
+        assert!(ranges.near((60, 70)).is_empty());
+        assert_eq!(ranges.near((59, 70)).len(), 2);
+        ranges.clear();
+        ranges.push((0, 5));
+        assert!(ranges.near((5, 6)).is_empty(), "the end goes with the ranges");
+    }
 
-        let mut scratch = Vec::new();
-        let mut dest = Vec::new();
+    #[test]
+    fn batch_needs_barrier_only_on_scratch_or_dest_overlap() {
+        use super::{Ranges, batch_needs_barrier};
+
+        let mut scratch = Ranges::new(true);
+        let mut dest = Ranges::new(true);
 
         // Disjoint scratch and destination ranges emit zero barriers.
         assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x1000, 0x2000), (0x10000, 0x11000), false).needed());
         assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x2000, 0x3000), (0x11000, 0x12000), false).needed());
-        assert_eq!(scratch.len(), 2);
-        assert_eq!(dest.len(), 2);
+        assert_eq!(scratch.all.len(), 2);
+        assert_eq!(dest.all.len(), 2);
 
         // Overlapping title-supplied scratch range triggers a barrier and resets active sets.
         assert!(batch_needs_barrier(&mut scratch, &mut dest, (0x1800, 0x2800), (0x12000, 0x13000), false).needed());
-        assert_eq!(scratch, vec![(0x1800, 0x2800)]);
-        assert_eq!(dest, vec![(0x12000, 0x13000)]);
+        assert_eq!(scratch.all, vec![(0x1800, 0x2800)]);
+        assert_eq!(dest.all, vec![(0x12000, 0x13000)]);
 
         // Previous ranges before the barrier no longer collide.
         assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x1000, 0x1800), (0x10000, 0x11000), false).needed());
 
         // Overlapping destination range (e.g. build + update on same AS) triggers a barrier.
         assert!(batch_needs_barrier(&mut scratch, &mut dest, (0x4000, 0x5000), (0x12800, 0x13800), false).needed());
-        assert_eq!(scratch, vec![(0x4000, 0x5000)]);
-        assert_eq!(dest, vec![(0x12800, 0x13800)]);
+        assert_eq!(scratch.all, vec![(0x4000, 0x5000)]);
+        assert_eq!(dest.all, vec![(0x12800, 0x13800)]);
     }
 
     #[test]
