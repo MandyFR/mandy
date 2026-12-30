@@ -2347,7 +2347,10 @@ fn eval_pad(
     // while keeping steering, throttle and brake available.
     let driving_buttons = driving && !radial_wheel;
     let driving_shortcuts = driving_buttons && !cinematic && !quick_nav_held;
-    let horn_active = driving_shortcuts && b.horn != 0;
+    let horn_active = driving_buttons && !quick_nav_held && b.horn != 0;
+    // The cinematic camera asks to hold B (Auto Drive): a Ctrl that is B keeps its button there, and leans only on the road. (The usual engine's rule.)
+    let is_ctrl = |vk: u8| matches!(vk, 0x11 | 0xA2 | 0xA3);
+    let ctrl_goes_back = cinematic && b.buttons.iter().any(|&(vk, bit)| is_ctrl(vk) && bit == B);
     let handbrake_active = driving_shortcuts && seat == Seat::Driver && b.handbrake != 0;
     let piloting = flying && !quick_nav_held && !wheel_in_flight;
     let yaw_left_vk = if piloting { b.aircraft_yaw_left } else { 0 };
@@ -2384,7 +2387,7 @@ fn eval_pad(
         .buttons
         .iter()
         .filter(|&&(vk, bit)| {
-            !(driving_buttons && lean_key(vk))
+            !(driving_buttons && lean_key(vk) && !(ctrl_goes_back && is_ctrl(vk)))
                 && !(horn_active && vk == b.horn)
                 && !(handbrake_active && vk == b.handbrake)
                 && !(yaw_left_vk != 0 && vk == yaw_left_vk)
@@ -2469,6 +2472,8 @@ fn eval_pad(
         if cinematic {
             left_trigger = left_trigger.max(move_down);
             right_trigger = right_trigger.max(move_up);
+            // (The horn: nothing else is one of these there.)
+            buttons |= vehicle_actions;
         } else {
             let aim = b.native_actions.vehicle_aim;
             let vehicle_held = |vk| !driving_key(vk) && held(vk);
@@ -2502,7 +2507,7 @@ fn eval_pad(
                 && [left, right].into_iter().any(|vk| !driving_key(vk) && key_held(keys, vk))
         };
         let lean_fwd = u8::from(lean_held(0x10, 0xA0, 0xA1)) as f32;
-        let lean_back = u8::from(lean_held(0x11, 0xA2, 0xA3)) as f32;
+        let lean_back = u8::from(!ctrl_goes_back && lean_held(0x11, 0xA2, 0xA3)) as f32;
         let lean = lean_fwd - lean_back;
         // In Cinematic / scripted vehicle cameras, let W/S also drive left_y when
         // Shift/Ctrl are not held so scripted vehicle minigames keep W/S on Left Stick.
@@ -3252,6 +3257,28 @@ mod tests {
         assert_eq!([pad(b'W', true).right_trigger > 0.0, pad(b'S', true).left_trigger > 0.0, pad(b'A', true).left_x < 0.0], [true; 3]);
         assert_eq!([pad(0x11, true).buttons, pad(0x20, true).buttons], [B, A], "back and select");
         assert_eq!(pad(0x11, false).buttons, 0, "it leans without the phone");
+    }
+
+    /// The game's cinematic camera asks to hold B (Auto Drive), which Classic has on Ctrl: it is B there and leans nobody, and the horn sounds as on the road.
+    /// A Ctrl that is no B leans on.
+    #[test]
+    fn in_the_cinematic_camera_ctrl_goes_back_and_the_horn_sounds() {
+        let does = |b: &Bindings, vks: &[u8], seat, cinematic, wheel| {
+            let keys = ks(vks);
+            let pad = eval_pad(b, |vk| key_held(keys, vk), keys, seat, cinematic, wheel, UiMode::None, PadState::default(), 0, [0.0; 2], GameplayControls::default());
+            (pad.buttons, pad.left_y)
+        };
+        let classic = parse("MoveUp = W\nMoveDown = S\nA = Space, Enter\nB = Ctrl, Backspace\nLS = Shift\nHorn = G\nHandbrake = Space\n").unwrap();
+        for seat in [Seat::Driver, Seat::BoatDriver] {
+            assert_eq!(does(&classic, &[0xA2], seat, true, false), (B, 0.0), "{seat:?}");
+            assert_eq!(does(&classic, &[0xA3, b'W'], seat, true, false), (B, 1.0), "{seat:?}: the gas goes with it");
+            assert_eq!(does(&classic, &[0xA0], seat, true, false), (0, 1.0), "{seat:?}: Shift leans");
+            assert_eq!([b'G', 0x20].map(|vk| does(&classic, &[vk], seat, true, false).0), [LEFT_STICK, A], "{seat:?}: the horn, and Space");
+            assert_eq!([0xA2, b'G'].map(|vk| does(&classic, &[vk], seat, false, false)), [(0, -1.0), (LEFT_STICK, 0.0)], "{seat:?}: on the road as before");
+            assert_eq!(does(&classic, b"G", seat, true, true).0, 0, "{seat:?}: a wheel has its own buttons");
+        }
+        let modern = parse("MoveUp = W\nMoveDown = S\nA = Shift, Enter\nB = R, Backspace\nLS = Ctrl\nHorn = none\n").unwrap();
+        assert_eq!(does(&modern, &[0xA2], Seat::Driver, true, false), (0, -1.0));
     }
 
     #[test]
