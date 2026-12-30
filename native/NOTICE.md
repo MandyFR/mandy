@@ -1789,3 +1789,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `../crates/leonida-loader/src/title_faults.rs` (`none_is_an_answer`)
 
 - That the pack itself must not be told "none" is after clancy-larp v3.1.11 (`4dd41feb`, ka1qux, GPL-3.0-or-later), its `engine/entry_type.rs`; how that caller is known is ours.
+
+`crates/leonida-native-input/src/mnk.rs` (`sideways`), `actions.rs` (`rolls`)
+
+- After Darner (`acb8673ed`, `25766ae59`, GPL-3.0-or-later): a key that turns an aircraft does not roll it too where another key does.

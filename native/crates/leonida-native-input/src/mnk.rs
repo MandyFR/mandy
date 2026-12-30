@@ -2279,6 +2279,8 @@ struct GameplayControls {
     shoulder_bound: bool,
     blocked_triggers: [bool; 2],
     sprint_tap_release: bool,
+    /// Other keys than those here roll the aircraft to the left, to the right ([`crate::actions`]).
+    rolls: [bool; 2],
     /// What [`eval_pad`] is told of as a wheel is the phone.
     phone: bool,
 }
@@ -2434,8 +2436,12 @@ fn eval_pad(
     };
     let lt_base = trigger(0);
     let rt_base = trigger(1);
-    let move_left = axis_any(&b.axes[2], &[]);
-    let move_right = axis_any(&b.axes[3], &[]);
+    // A player who turns the aircraft with A or D does not want it to roll with them too, where another key rolls it that way.
+    let sideways = |i: usize| {
+        let another = || gameplay_controls.rolls[i - 2] || b.axes[i].iter().any(|&vk| !yaw_skip.contains(&vk) && b.flight.remaining(vk) != 0);
+        axis_any(&b.axes[i], if piloting && another() { &yaw_skip } else { &[] })
+    };
+    let (move_left, move_right) = (sideways(2), sideways(3));
     let axis = |vks: &[u8]| f32::from(u8::from(vks.iter().copied().any(&held)));
     let move_down = axis(&b.axes[4]);
     let move_up = axis(&b.axes[5]);
@@ -2884,6 +2890,7 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
         gameplay_controls.blocked_triggers = m.triggers.held_over;
     }
     gameplay_controls.phone = phone_up;
+    gameplay_controls.rolls = took.rolls;
     let mut pad = eval_pad(
         b,
         held,
@@ -5560,6 +5567,31 @@ mod tests {
             GameplayControls::default(),
         );
         assert_eq!(air_qnav.buttons, DOWN | X | RIGHT_SHOULDER);
+    }
+
+    #[test]
+    fn a_key_that_turns_an_aircraft_does_not_roll_it_too() {
+        const TURNS: &str = "AircraftYawLeft = A\nAircraftYawRight = D";
+        let does = |b: &Bindings, vks: &[u8], seat, rolls| {
+            let (keys, controls) = (ks(vks), GameplayControls { rolls, ..GameplayControls::default() });
+            let pad = eval_pad(b, |vk| key_held(keys, vk), keys, seat, false, false, UiMode::None, PadState::default(), 0, [0.0; 2], controls);
+            (pad.left_x, pad.buttons)
+        };
+        let (pilot, none) = (Seat::AircraftPilot, [false; 2]);
+        let b = parse(&format!("MoveLeft = A, Num4\nMoveRight = D, Num6\nDpadDown = Down\n{TURNS}")).unwrap();
+        assert_eq!([b"A", b"D"].map(|keys| does(&b, keys, pilot, none)), [(0.0, X), (0.0, B)]);
+        assert_eq!([[0x64], [0x66]].map(|keys| does(&b, &keys, pilot, none)), [(-1.0, 0), (1.0, 0)]);
+        assert_eq!((does(&b, b"A", Seat::Driver, none).0, does(&b, b"D", Seat::None, none).0), (-1.0, 1.0));
+        assert_eq!(does(&b, &[40, b'A'], pilot, none).0, -1.0, "nothing turns under the quick menu");
+        // With no other key to roll with, one key does both; with one of `controls.ini`'s it does not.
+        let b = parse(&format!("MoveLeft = A\nMoveRight = D\n{TURNS}")).unwrap();
+        assert_eq!([b"A", b"D"].map(|keys| does(&b, keys, pilot, none)), [(-1.0, X), (1.0, B)]);
+        assert_eq!([b"A", b"D"].map(|keys| does(&b, keys, pilot, [true, false])), [(0.0, X), (1.0, B)]);
+        // The usual keys: A and D roll, Q and E turn, whoever else rolls.
+        let b = stock_bindings();
+        for rolls in [none, [true; 2]] {
+            assert_eq!([b"A", b"D", b"Q", b"E"].map(|keys| does(&b, keys, pilot, rolls)), [(-1.0, 0), (1.0, 0), (0.0, X), (0.0, B)]);
+        }
     }
 
     #[test]
