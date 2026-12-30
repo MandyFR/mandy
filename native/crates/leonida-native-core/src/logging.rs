@@ -186,13 +186,18 @@ mod tests {
     }
 
     #[test]
-    fn blocked_rotation_leaves_the_current_game_log_intact() {
+    fn blocked_rotation_still_allows_a_new_game_log() {
         let dir = Scratch::new("log-rotate-blocked");
         let path = dir.0.join("native.log");
         fs::write(&path, "keep").unwrap();
         fs::create_dir(path.with_extension("1.log")).unwrap();
         assert!(rotate(&path).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "keep");
+        let sub = subscriber(EnvFilter::new("info"), Some(&path));
+        tracing::subscriber::with_default(sub, || tracing::info!("current run"));
+        let log = fs::read_to_string(&path).unwrap();
+        assert!(log.contains("current run"));
+        assert!(!log.contains("keep"));
     }
 
     #[test]
