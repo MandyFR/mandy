@@ -275,6 +275,11 @@ impl Carrier {
         unsafe { self.fence.GetCompletedValue() }
     }
 
+    /// How many times the queue was asked for copies, and after how many of them it is.
+    pub(super) fn how_far(&self) -> [u64; 2] {
+        [self.told.load(Acquire), self.done()]
+    }
+
     /// What the card is through with is there for the next ones.
     fn land(&self, u: &mut Under) {
         let done = self.done();

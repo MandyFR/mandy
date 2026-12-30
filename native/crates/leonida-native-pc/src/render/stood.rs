@@ -68,6 +68,8 @@ struct Marks {
     /// By the lists' numbers.
     sent: Mutex<Vec<Option<Sent>>>,
     next: AtomicU32,
+    /// Lists the driver takes no such writes in, or for which there was no place.
+    unmarked: AtomicU32,
 }
 // SAFETY: the words are atomics in memory that stays as long as the process; D3D12's objects are free-threaded.
 unsafe impl Send for Marks {}
@@ -137,6 +139,7 @@ impl Marks {
             kinds: options.WriteBufferImmediateSupportFlags.0,
             sent: Mutex::default(),
             next: AtomicU32::new(0),
+            unmarked: AtomicU32::new(0),
         })
     }
 
@@ -164,6 +167,7 @@ impl Marks {
 
     fn sent(&self, open: &mut Open) {
         if open.stood.at == 0 {
+            self.unmarked.fetch_add(1, Relaxed);
             return;
         }
         // SAFETY: a plain question.
@@ -211,12 +215,19 @@ impl Marks {
         }
         stood.sort_by_key(|(s, _)| s.number);
         let mut text = format!("; of the lists it had, the card had finished {done}, begun and not finished {}, and not begun {not_begun}", stood.len());
+        let unmarked = self.unmarked.load(Relaxed);
         if stood.is_empty() && not_begun == 0 {
-            text += ": it was not at our work";
+            text += if unmarked == 0 { ": it was not at our work" } else { ": it was at none of them" };
         } else if stood.is_empty() {
             // (A list is noted as it is closed. Who gives it to a queue comes later.)
             text += ": it is in none of them. Those not begun may wait behind something, or no queue was given them yet; or the card is at work that has no marks (the \
                      window's, textures, copies)";
+        }
+        if unmarked != 0 {
+            let _ = write!(text, "; lists without marks: {unmarked}, where the card stands to them is not known");
+        }
+        if stood.len() > 1 {
+            text += "; in the order they were recorded";
         }
         for (s, last) in stood.iter().take(TOLD) {
             let queue = if s.queue == D3D12_COMMAND_LIST_TYPE_COMPUTE { "compute" } else { "graphics" };
@@ -330,7 +341,11 @@ const NO_MARKS: &str = "; none of its lists has marks: where it stands is not kn
 
 /// For the report on a lost card.
 pub(super) fn told() -> String {
-    MARKS.get().and_then(Option::as_ref).map_or_else(String::new, Marks::told)
+    told_of(MARKS.get().and_then(Option::as_ref))
+}
+
+fn told_of(marks: Option<&Marks>) -> String {
+    marks.map_or_else(|| NO_MARKS.into(), Marks::told)
 }
 
 #[cfg(test)]
@@ -370,8 +385,20 @@ pub(crate) mod tests {
         ends(&l);
         marks.sent(&mut l);
         assert_eq!((marks.told(), marks.told_at_once()), (NO_MARKS.into(), NO_MARKS.into()));
-        // SAFETY: the list is ours and complete.
-        unsafe { l.list.Close() }.unwrap();
+        // It takes them in some kinds of lists alone: those it takes none in are counted.
+        let marks = Marks { kinds: 1 << D3D12_COMMAND_LIST_TYPE_DIRECT.0, ..marks };
+        let (_other, mut marked) = open(&gpu, 1);
+        marks.begins(&mut marked);
+        ends(&marked);
+        marks.sent(&mut marked);
+        // SAFETY: the lists are ours and complete.
+        unsafe { l.list.Close().and_then(|()| marked.list.Close()) }.unwrap();
+        gpu.execute(&marked.list);
+        let one = "; of the lists it had, the card had finished 1, begun and not finished 0, and not begun 0: it was at none of them; lists without marks: 1, where the \
+                   card stands to them is not known";
+        assert_eq!(marks.told(), one);
+        // (There may be no memory for marks, or they are off.)
+        assert_eq!(told_of(None), NO_MARKS);
     }
 
     /// One list the card ran whole, one it began and never ended (its last mark left out: a card cannot be made to stand in one here), and one that waits.

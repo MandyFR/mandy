@@ -1435,6 +1435,20 @@ may make the same one at once; the first in stays), and each of the engine's sha
   there. A list is noted as it is closed: one that is not begun may wait behind another, or no queue was given it yet, and the card may be at work that has no
   marks (the window's list, textures, copies). Where the driver takes no marks, or they are off, the line says that the place is not known. (No lock is waited for
   there: if a thread that stands has these notes, the line says that.)
+
+  How to read that line of a game that stood still. (It names the lists in the order they were recorded; the four compute queues are told apart by number where
+  a word is waited for, not among the lists. A card that Windows can stop in the middle of a program may stand in one without being lost.)
+
+  | The queue's part | The lists' part | What it means |
+  |---|---|---|
+  | at a word "nobody has written yet", the last by the processor | begun and not finished 0 | The card is well. A thread of the game's or ours does not come to write that word: look at the stacks. |
+  | at a word "nobody was seen to write" | begun and not finished 0 | The same; and if the memory has the value already, our thread that looks at such words stands. |
+  | at a word "the processor has written, and the card is still to hear of it" | begun and not finished 0 | What the processor wrote does not get through: see "copies of what the processor wrote". |
+  | at a word that another queue writes behind a signal | begun and not finished 0 | Read that queue's own part next. |
+  | any | one list BEGUN AND NOT FINISHED | The card stands in that list, at the first program named, or at the second or the third. |
+  | "waits for no word" | begun and not finished 0, memory "asked for 4867 times, there after 4866" | The queue waits for memory behind addresses. "Our own thread has handed over" fewer: that thread stands in the driver. |
+  | "waits for no word" | begun and not finished 0, all memory there | The window's picture or a generated one, or work without marks. |
+
 * `LEONIDA_NATIVE_D3D12_DRED=1` (by itself in the one start after a lost card, where a frame takes the card about a fifth longer, without the slow look at ray lists, not under Wine, where the record stays empty and each draw takes four times as long; `0`: never): when the card is lost, the host's failure line says which command of which of our lists it was at, by name (an indirect one with the size the card read for it), what other list (the window's, Streamline's) it stopped in, and where it stood in none the end of the last list it finished and the beginning of the first it did not; and which textures' memory went in the 8 s before (`crash.rs`:
   a marker in front of every draw, dispatch and build), and the address it could not read, if it kept one, with what lies there and what went
   lately. (Windows' system log has the driver's own record beside it, source `nvlddmkm`: the same `ESR` address in two losses is the same
