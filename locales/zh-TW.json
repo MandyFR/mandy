@@ -65,7 +65,7 @@
         "leave.cancel": "取消",
         "leave.cannot": "無法從這裡儲存：請先使用遊戲自己的選單。",
         "leave.closing": "正在關閉遊戲…",
-        "leave.entry": "離開遊戲",
+        "leave.entry": "儲存並離開",
         "leave.no_answer": "遊戲沒有回應。請在遊戲選單中儲存。",
         "leave.not_saved": "遊戲沒有儲存",
         "leave.not_written": "存檔無法寫入磁碟。",

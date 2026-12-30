@@ -1635,6 +1635,11 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 - From Darner (`529881de`, GPL-3.0-or-later; found, made and measured by Baphomet's agent): heaps for textures get their memory in the background. That the
   files' thread waits for it and not the card's queue, the counts and the switch are ours.
 
+`crates/leonida-native-pc/src/render/limit.rs` (`Fullness`), `render/files_card.rs` (`place`, `choose`)
+
+- That textures leave a card by themselves once it has been over its limit for a while, sooner and more at a time far over it, that they leave the card
+  and not only their heap, and come back with little room to spare: clancy-larp by ka1qux (`4732d06a`, `8706ae06`, `14f879f6`, GPL-3.0-or-later).
+
 `crates/leonida-native-pc/src/render/files_card.rs` (`Heap::goes`, `Moves`)
 
 - From Darner (`738fa445`, trustno1-coder, GPL-3.0-or-later): one empty heap stays for five seconds on a full card, and what moves together does not go into

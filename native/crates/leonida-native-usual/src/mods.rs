@@ -21,7 +21,7 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 
 use crate::mod_files;
-pub(crate) use crate::mod_files::fills_the_pause_menu;
+pub(crate) use crate::mod_files::{adds_to_the_pause_menu, fills_the_pause_menu};
 use crate::player::mem;
 
 mod tools {
@@ -72,7 +72,7 @@ fn files(base: usize, size: u32, entry: u32) {
             Some(is) => tracing::warn!("mods: {} is {:?}, which works with the usual engine only: it is not loaded", proxy.display(), is.tool),
         }
     }
-    let menu = mod_files::menu_host();
+    let menu = mod_files::fills_the_pause_menu();
     if names.is_empty() && loaders.is_empty() && menu.is_none() {
         return;
     }

@@ -63,7 +63,7 @@
         "leave.cancel": "Cancel",
         "leave.cannot": "No save can be made from here: use the game's own menu first.",
         "leave.closing": "Closing the game…",
-        "leave.entry": "Quit game",
+        "leave.entry": "Save & quit",
         "leave.no_answer": "The game did not answer. Save from its own menu.",
         "leave.not_saved": "The game was not saved",
         "leave.not_written": "The save could not be written to the disk.",

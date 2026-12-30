@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::mod_files::*;
-pub(crate) use crate::mod_files::fills_the_pause_menu;
+pub(crate) use crate::mod_files::{adds_to_the_pause_menu, fills_the_pause_menu};
 
 /// Non-system `winmm.dll` proxy loaded beside `leonida.exe` by [`load_winmm`].
 static WINMM_PROXY: OnceLock<PathBuf> = OnceLock::new();
@@ -707,34 +707,34 @@ mod load_folders_tests {
         assert_eq!(found, [dirs[2].join("vise"), dirs[3].join("vise")]);
     }
 
-    /// A mod that puts rows of its own into the title's menu does not start where that menu is changed already: ours gives way where its file is loaded,
-    /// and nowhere else. (Asked in processes of their own: the folders and the switch are variables.)
+    /// The title's menu is all a mod loader's, or a mod has rows in it beside ours: each is known by its file where it is loaded, and nowhere else.
+    /// (Asked in processes of their own: the folders and the switch are variables.)
     #[test]
-    fn our_row_gives_way_to_a_mod_with_rows_of_its_own() {
+    fn who_else_is_in_the_pause_menu_is_known_by_the_file() {
         const ASKED: &str = "LEONIDA_TEST_MENU_MOD";
         if std::env::var_os(ASKED).is_some() {
-            println!("the menu is {}'s", fills_the_pause_menu().unwrap_or("nobody"));
+            println!("the menu is {}'s, with rows of {}", fills_the_pause_menu().unwrap_or("nobody"), adds_to_the_pause_menu().unwrap_or("nobody"));
             return;
         }
         let root = std::env::temp_dir().join(format!("leonida-menu-mod-{}", std::process::id()));
         let cases = [
-            ("mods/bbc_mods.dll", "0", "bbc_mods.dll"),
-            ("bin/mods/bbc_mods.dll", "0", "bbc_mods.dll"),
-            ("local/leonida/mods/BBC_Mods.dll", "0", "bbc_mods.dll"),
-            ("bin/bbc_mods.dll", "0", "bbc_mods.dll"),
-            ("mods/vise/vise_core.dll", "0", "vise_core.dll"),
+            ("mods/bbc_mods.dll", "0", "the menu is nobody's, with rows of bbc_mods.dll"),
+            ("bin/mods/bbc_mods.dll", "0", "the menu is nobody's, with rows of bbc_mods.dll"),
+            ("local/leonida/mods/BBC_Mods.dll", "0", "the menu is nobody's, with rows of bbc_mods.dll"),
+            ("bin/bbc_mods.dll", "0", "the menu is nobody's, with rows of bbc_mods.dll"),
+            ("mods/vise/vise_core.dll", "0", "the menu is vise_core.dll's, with rows of nobody"),
             // Another mod, one that is switched off, and none are to be loaded.
-            ("mods/trainer.dll", "0", "nobody"),
-            ("mods/bbc_mods.dll.disabled", "0", "nobody"),
-            ("mods/bbc_mods.dll", "1", "nobody"),
-            ("bin/bbc_mods.dll", "1", "nobody"),
+            ("mods/trainer.dll", "0", "the menu is nobody's, with rows of nobody"),
+            ("mods/bbc_mods.dll.disabled", "0", "the menu is nobody's, with rows of nobody"),
+            ("mods/bbc_mods.dll", "1", "the menu is nobody's, with rows of nobody"),
+            ("bin/bbc_mods.dll", "1", "the menu is nobody's, with rows of nobody"),
         ];
         let said = cases.map(|(file, no_mods, _)| {
             let file = root.join(file);
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(&file, b"a mod").unwrap();
             let run = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "mods::load_folders_tests::our_row_gives_way_to_a_mod_with_rows_of_its_own", "--nocapture"])
+                .args(["--exact", "mods::load_folders_tests::who_else_is_in_the_pause_menu_is_known_by_the_file", "--nocapture"])
                 .env(ASKED, "1")
                 .env("LEONIDA_PROGRAM_DIR", root.join("bin"))
                 .env("LOCALAPPDATA", root.join("local"))
@@ -744,8 +744,8 @@ mod load_folders_tests {
             std::fs::remove_dir_all(&root).unwrap();
             String::from_utf8_lossy(&run.stdout).into_owned()
         });
-        for ((file, no_mods, whose), said) in cases.into_iter().zip(said) {
-            assert!(said.contains(&format!("the menu is {whose}'s")), "{file}, LEONIDA_NO_MODS={no_mods}: {said}");
+        for ((file, no_mods, who), said) in cases.into_iter().zip(said) {
+            assert!(said.contains(who), "{file}, LEONIDA_NO_MODS={no_mods}: {said}");
         }
     }
 
