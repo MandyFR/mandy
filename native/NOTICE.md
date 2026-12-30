@@ -1834,3 +1834,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-pc/src/engine/jobs.rs` (`WOKEN`)
 
 - After vodka-continued 1.1.6-beta.1 (`791cfcd9`, lixonik, GPL-3.0-or-later): a line of its own for each worker's event.
+
+`crates/leonida-native-pc/src/render/pipelines.rs` (`Making`, the list of what is there)
+
+- After vodka-continued 1.1.6-beta.1 (`d0fbd882`, hombx, GPL-3.0-or-later): a finished state is in the list before those who wait for it are woken.

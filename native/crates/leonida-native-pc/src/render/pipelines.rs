@@ -1018,10 +1018,11 @@ impl Shared {
         self.longest_micros.fetch_max(micros, Ordering::AcqRel);
         let there = result.is_ok();
         if there { &self.made } else { &self.failed }.fetch_add(1, Ordering::AcqRel);
-        made.finish(result);
+        // (Before whoever waits for it is woken: with too many states [`Pipelines::turn`] goes by this list, and a waiter may end a turn at once.)
         if there {
             lock(&self.there).push(made.clone());
         }
+        made.finish(result);
         // (The draw has it by now: this may write a file.)
         work.into_iter().for_each(super::finished::loaded);
     }
@@ -2342,6 +2343,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_state_is_among_those_that_are_there_before_anybody_has_it() {
+        let (Some(device), Some(pack)) = (device(), small_pack("listed")) else { return };
+        let pipelines = Pipelines::new(&device, pack, 1).unwrap();
+        let long = Duration::from_secs(20);
+        // As long as the test has the list the thread cannot put it there.
+        let list = lock(&pipelines.shared.there);
+        let made = pipelines.prepare(&described(V_TRIANGLE, None, depth_alone()), false);
+        let began = Instant::now();
+        while pipelines.stats().made == 0 {
+            assert!(began.elapsed() < long, "nobody makes it");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(made.wait(Duration::from_millis(100)).is_none(), "who waits has it, and the list does not");
+        drop(list);
+        assert!(made.wait(long).is_some());
+        assert_eq!(lock(&pipelines.shared.there).len(), 1);
+    }
+
+    #[test]
     fn what_nobody_wanted_for_long_goes_and_comes_again() {
         let (Some(device), Some(pack)) = (device(), small_pack("idle")) else { return };
         // (One thread makes them in their order. Of those wanted at the same time the first made goes first.)
@@ -2350,11 +2370,6 @@ pub(crate) mod tests {
         let long = Duration::from_secs(20);
         let all: Vec<_> = (0..6).map(|n| pipelines.prepare(&with_mask(n), false)).collect();
         assert!(all.iter().all(|m| m.wait(long).is_some()));
-        // (The last is done a moment before it is among those that are there.)
-        let began = Instant::now();
-        while lock(&pipelines.shared.there).len() < all.len() && began.elapsed() < long {
-            std::thread::sleep(Duration::from_millis(1));
-        }
         let there = || all.iter().map(|m| u32::from(m.state().is_some())).collect::<Vec<_>>();
         let going = || lock(&pipelines.shared.going).iter().map(|g| g.1.len()).sum::<usize>();
         // SAFETY: nothing here has a state in a list.
