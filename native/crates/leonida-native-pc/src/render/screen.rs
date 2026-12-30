@@ -851,7 +851,7 @@ impl Air {
     fn mark(&mut self, queue: &ID3D12CommandQueue) -> Result<u64, String> {
         self.n += 1;
         // SAFETY: a fence of ours.
-        unsafe { queue.Signal(&self.fence, self.n) }.map_err(err("a present"))?;
+        unsafe { crate::d3d::signal(queue, &self.fence, self.n) }.map_err(err("a present"))?;
         Ok(self.n)
     }
 

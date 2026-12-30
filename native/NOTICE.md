@@ -1798,3 +1798,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-input/src/mnk.rs` (`sideways`), `actions.rs` (`rolls`)
 
 - After Darner (`acb8673ed`, `25766ae59`, GPL-3.0-or-later): a key that turns an aircraft does not roll it too where another key does.
+
+`crates/leonida-native-pc/src/d3d.rs` (`signal`), `render/rays.rs` (`of_geometry`)
+
+- After LarpCity 1.4.2 (`github.com/larpcity/larp`, gamingwithhomie, GPL-3.0-or-later): a failed signal is tried once more while the card is there; a structure the
+  driver gives no size is not built. That such a one is the engine's own "none" is ours.

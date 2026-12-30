@@ -372,7 +372,7 @@ impl Carrier {
     fn signal(&self, u: &mut Under) -> Result<(), String> {
         u.value += 1;
         // SAFETY: our queue and fence.
-        unsafe { self.queue.Signal(&self.fence, u.value) }.map_err(err("the copies' signal"))?;
+        unsafe { crate::d3d::signal(&self.queue, &self.fence, u.value) }.map_err(err("the copies' signal"))?;
         self.told.store(u.value, Release);
         Ok(())
     }
@@ -429,7 +429,7 @@ impl Carrier {
             return Ok(false);
         }
         // SAFETY: our queue, and a fence of the same device that lives as long as the engine's words.
-        unsafe { self.queue.Signal(word, value) }.map_err(err("a word behind copies"))?;
+        unsafe { crate::d3d::signal(&self.queue, word, value) }.map_err(err("a word behind copies"))?;
         // (Our own signal behind it: else the next word could be said by the processor, and be overtaken by this one.)
         self.signal(&mut u)?;
         Ok(true)
