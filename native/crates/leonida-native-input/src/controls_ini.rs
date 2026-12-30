@@ -199,6 +199,17 @@ mod tests {
         assert_eq!(taken_over(whole, &text), (text.clone(), 0));
     }
 
+    /// What `bindings.ini` said of the aircraft goes with the first start, as all its keys do: one set of keys flies and not two. The rest of the file stays.
+    #[test]
+    fn nothing_that_flies_is_left_in_bindings_ini() {
+        let old = "# mine\nMoveUp = Z\nAircraftPitchForward = O\nAircraftPitchBack = N\nYawLeft = J\nLandingGear = P\nInvertY = 1\n";
+        let whole = "profile = custom\nmove_up = W\nflight_pitch_down = W, Num8\nflight_pitch_up = S, Num5\nflight_yaw_left = Q, Num7\nflight_gear = G\n";
+        let (text, _) = taken_over(whole, &with_lines(old, crate::layouts::Layout::Usual.lines()));
+        assert_eq!(["AircraftPitchForward", "AircraftPitchBack", "AircraftYawLeft", "AircraftYawRight", "AircraftGear"].map(|n| line(&text, n)), ["none"; 5]);
+        assert_eq!((line(&text, "MoveUp"), line(&text, "InvertY")), ("W", "1"));
+        assert!(text.starts_with("# mine\n") && !text.contains("YawLeft = J") && !text.contains("LandingGear"), "{text}");
+    }
+
     #[test]
     fn mandys_own_layout_changes_nothing_but_what_the_player_did() {
         let (text, changed) = taken_over("profile = mandy\nlook_behind = Mouse3\nfocus = none\nsprint = SHIFT\n", USUAL);

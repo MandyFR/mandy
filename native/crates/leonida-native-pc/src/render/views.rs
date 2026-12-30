@@ -673,12 +673,21 @@ impl Views {
     fn nothing_described(&self, slot: u32, unordered: bool, words: Option<&[u32; 10]>, dimension: u32) {
         if unordered && !self.texture_uavs.is_empty()
             && let Some(w) = words.filter(|w| matches!(w[1], 2..=8))
+            && let Some(format) = self.empty_texture_uav_format(w[0])
         {
-            let format = decode::pc_format(w[0]);
-            self.empty_uav(slot, w[1], Some(if format == 0 { 28 } else { format }));
+            self.empty_uav(slot, w[1], Some(format));
         } else {
             self.nothing(slot, unordered, dimension);
         }
+    }
+
+    fn empty_texture_uav_format(&self, asked: u32) -> Option<u32> {
+        let format = if asked == 0 { DXGI_FORMAT_R8G8B8A8_UNORM } else { DXGI_FORMAT(decode::pc_format(asked) as i32) };
+        let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
+        // SAFETY: the query writes to our structure, of the size passed.
+        unsafe { self.device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut support).cast(), size_of_val(&support) as u32) }.ok()?;
+        (support.Support1.contains(D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW)
+            && support.Support2.contains(D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE)).then_some(format.0 as u32)
     }
 
     fn empty_uav(&self, slot: u32, dimension: u32, texture_format: Option<u32>) {
@@ -2403,8 +2412,9 @@ mod tests {
     /// place of a depth texture's stencil took the card down, a buffer in place of a buffer would be shown as it.
     #[test]
     fn a_record_shows_nothing_of_what_came_after_its_object() {
-        use crate::render::resources::tests::{another_at, buffer, plain};
+        use crate::render::resources::tests::{another_at, buffer, plain, with_the_places};
         let Some(gpu) = Gpu::get() else { return };
+        let _alone = with_the_places();
         let space = Arc::new(Space::new(&gpu.device).expect("space"));
         let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
         let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
@@ -2511,6 +2521,17 @@ mod tests {
         assert!(v.shown(slot).is_none());
         assert_eq!(v.texture_uavs[slot as usize].load(Relaxed), kind);
         assert_eq!(v.counts.empty_uavs_kept.load(Relaxed), 1);
+
+        let mut words = empty_uav_words(dimension, Some(format));
+        v.nothing_described(slot, true, Some(&words), dimension);
+        assert_eq!(v.texture_uavs[slot as usize].load(Relaxed), kind);
+        assert_eq!(v.empty_texture_uav_format(0), Some(DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32));
+        for unsupported in [118, 119, 120, DXGI_FORMAT_R32_TYPELESS.0 as u32, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB.0 as u32, DXGI_FORMAT_BC1_UNORM.0 as u32] {
+            words[0] = unsupported;
+            v.nothing_described(slot, true, Some(&words), dimension);
+            assert_eq!(v.texture_uavs[slot as usize].load(Relaxed), 0, "format {unsupported}");
+        }
+        assert_eq!(v.counts.empty_uavs_kept.load(Relaxed), 2);
     }
 
     /// The engine gives up all its pictures and makes others in one frame: the old ones go first, though places still show them and frames would

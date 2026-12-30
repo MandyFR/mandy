@@ -292,6 +292,7 @@ extern "system" fn heap(this: &Resource, properties: *mut [u32; 5], flags: *mut 
 pub(super) mod tests {
     use super::super::objects::tests::call;
     use super::*;
+    use std::sync::MutexGuard;
     use std::sync::atomic::AtomicU64;
 
     /// An object that nobody hears of.
@@ -367,24 +368,54 @@ pub(super) mod tests {
         assert_eq!((call!(o, 0x8), call!(o, 0x10), what(o).is_some(), GIVEN.load(Relaxed)), (2, 1, true, 0));
         assert_eq!((call!(o, 0x10), what(o), GIVEN.load(Relaxed)), (0, None, 1));
         assert_eq!(said(), [format!("gone {address:#x} false")]);
-        // Its place is used again after all the others. (Other tests take places meanwhile, thousands at a time: then it comes sooner, but not every time.)
-        let mut others = Vec::new();
+        // Its place is used again after all the others. (Other tests take some places meanwhile: then it comes sooner, but not every time.)
+        let _alone = with_the_places();
+        let mut taken = Vec::new();
         let rests = (0..50).any(|_| {
             let o = plain(TEXTURE, 0x7000);
             assert_eq!(call!(o, 0x10), 0);
-            others = (0..AT_ONCE - 1).map(|n| buffer(n as u64, 16)).collect();
-            !others.contains(&o)
+            let others: Vec<usize> = (0..AT_ONCE - 1).map(|n| buffer(n as u64, 16)).collect();
+            assert_eq!(what(others[5]), Some(What::Buffer { address: 5, bytes: 16 }));
+            let again = others.contains(&o);
+            taken.extend(others);
+            !again
         });
+        // (All of them go back, for a place that is kept is lost to who waits for it; but only now: before another try they would stand in front of its place.)
+        taken.iter().for_each(|&other| assert_eq!(call!(other, 0x10), 0));
         assert!(rests, "a place is used again at once");
-        assert_eq!(what(others[5]), Some(What::Buffer { address: 5, bytes: 16 }));
         assert!(what(0).is_none() && Name::default().what().is_none());
     }
 
-    /// Makes objects until one has the place of `gone`, as buffers of `bytes` at `address`.
+    /// For a test that takes places by the thousand, and for one that follows a single place: one of them at a time. Beside each other the first had the place the
+    /// second waited for.
+    pub(in super::super) fn with_the_places() -> MutexGuard<'static, ()> {
+        static ONE: Mutex<()> = Mutex::new(());
+        ONE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Makes an object in the place of `gone`, a buffer of `bytes` at `address`. For who is [`with_the_places`] since before that one went.
     pub(in super::super) fn another_at(gone: usize, address: u64, bytes: u64) {
         assert!(what(gone).is_none());
-        // (Other tests make some meanwhile, but none of them for good, nor so many.)
-        assert!((0..1 << 20).any(|_| buffer(address, bytes) == gone), "the place is never used again");
+        // (Other tests make an object now and then: the place goes before all others here, and whoever takes it in that moment is waited for.)
+        let first = || {
+            let mut places = PLACES.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(at) = places.0.iter().position(|&place| place == gone) else { return false };
+            places.0.remove(at);
+            places.0.push_front(gone);
+            true
+        };
+        let there = (0..1000).any(|_| {
+            if !first() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                return false;
+            }
+            let object = buffer(address, bytes);
+            if object != gone {
+                call!(object, 0x10);
+            }
+            object == gone
+        });
+        assert!(there, "the place is never used again");
     }
 
     /// Many threads at once: no place is given out twice, and none is used again before as many rest as there should.
@@ -406,6 +437,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_name_is_not_that_of_the_next_in_its_place() {
+        let _alone = with_the_places();
         let o = plain(TEXTURE, 0x7000);
         let name = Name::of(o);
         assert_eq!((name.object, name.what()), (o, Some(What::Texture { desc: TEXTURE, address: 0x7000 })));

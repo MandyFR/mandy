@@ -57,6 +57,10 @@ pub(crate) fn keep_awake(on: bool) {
     }
 }
 
+pub(super) fn keeping_awake() -> bool {
+    *lock(&AWAKE) != 0
+}
+
 fn asks_for_it() -> std::io::Result<HANDLE> {
     // (`powercfg /requests` shows this.)
     let mut reason: Vec<u16> = "The game is running".encode_utf16().chain([0]).collect();

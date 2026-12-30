@@ -576,21 +576,29 @@ impl Menu {
             self.change(&picks);
             self.place.note = Some(t("look.preset.performance.applied").to_owned());
         } else {
-            // Deactivation: restore only options that are not pinned
+            // Deactivation: restore what is not pinned. A pinned one gets its old value in the file only: the pin says
+            // what runs, and when it is gone the player finds their own choice there, not the performance one.
             let mut picks = Vec::new();
+            let mut written = Vec::new();
             for (o, key, _value) in these {
                 let aside = performance_backup_key(key);
-                // Only restore if the option is not pinned
+                let was = self.style.get(&aside).and_then(|was| crate::files::choice(&SETTINGS[o], was));
                 if self.fixed(Item::Opt(o)).is_none() {
-                    if let Some(was) = self.style.get(&aside).and_then(|was| crate::files::choice(&SETTINGS[o], was)) {
+                    if let Some(was) = was {
                         picks.push((o, was));
                     }
+                } else if let Some(was) = was {
+                    written.push((&SETTINGS[o], was));
                 }
                 // Always clean up the backup
                 self.set_style(&aside, None);
             }
             self.set_style(PERFORMANCE_BACKUP_MARKER, None);
             self.change(&picks);
+            if !written.is_empty() {
+                let kept = self.options.keep(&written);
+                self.kept_in("settings.ini", kept);
+            }
             self.place.note = Some(t("look.preset.performance.restored").to_owned());
         }
     }

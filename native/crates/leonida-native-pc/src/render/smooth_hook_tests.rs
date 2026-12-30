@@ -128,10 +128,11 @@ fn fog_is_evened_out_behind_the_step_that_makes_it() {
 
 #[test]
 fn water_is_gathered_behind_the_step_that_resolves_it() {
+    // (Before the card, as the other tests take it: `testgpu::software_turn`.)
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     if Gpu::seen().is_none() {
         return;
     }
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let textures = [
         (42, 4, 30, Some(6)),
         (34, 4, 31, Some(2)),

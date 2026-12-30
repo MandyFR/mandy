@@ -174,18 +174,21 @@ impl Recorder {
             // (Nothing is shown there, or nobody built it. While a world loads the engine's programs name structures it has memory for and has never
             // had built: there is nothing in them.)
             other => {
-                if let Some(at) = other
-                    && r.rays.on()
-                {
-                    if r.rays.at(at).is_some() {
-                        r.rays.counts.early.fetch_add(1, Relaxed);
-                    } else {
-                        r.why_of("a structure for rays where none has memory", || format!("{at:#x}"));
-                    }
+                match other {
+                    // (All get this one then.)
+                    _ if !r.rays.on() => {}
+                    Some(at) if r.rays.at(at).is_some() => _ = r.rays.counts.early.fetch_add(1, Relaxed),
+                    Some(at) => r.why_of("a structure for rays where none has memory", || format!("{at:#x}")),
+                    None => r.rays.nameless(|| self.traces(entry)),
                 }
                 r.rays.nothing
             }
         }
+    }
+
+    /// For the log: which program traces, by which entry of its table, and in which frame, to be compared with when a card was lost.
+    pub(super) fn traces(&self, entry: u32) -> String {
+        format!("{}, entry {entry}, frame {}", self.program.as_ref().map(|(_, p)| p.names()).unwrap_or_default(), self.r.ends.all())
     }
 
     /// Whether a program of `plan` would trace a structure that is named but not built. (Where none is named it gets the empty one, or on RDNA 2 waits
@@ -199,13 +202,13 @@ impl Recorder {
             // SAFETY: the caller's.
             let Some(at) = roots.table_at(v.slot).and_then(|i| unsafe { self.structure_named(n, i, v.entry) }) else {
                 if r.rays.unnamed() {
-                    r.why_of("work left out: no structure for rays is named for it", || format!("slot {} entry {}", v.slot, v.entry));
+                    r.why_of("work left out: no structure for rays is named for it", || format!("slot {}, {}", v.slot, self.traces(v.entry)));
                     return true;
                 }
                 continue;
             };
             if r.rays.at(at).is_none_or(|(_, built)| built.is_none()) {
-                r.why_of("work left out: its structure for rays is not built yet", || format!("{at:#x}"));
+                r.why_of("work left out: its structure for rays is not built yet", || format!("{at:#x}, {}", self.traces(v.entry)));
                 return true;
             }
         }

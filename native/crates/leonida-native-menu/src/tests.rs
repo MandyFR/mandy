@@ -607,7 +607,7 @@ impl Engine for HeardWithPin {
 }
 
 #[test]
-fn performance_mode_does_not_restore_a_pinned_option() {
+fn performance_mode_keeps_a_pinned_option_s_old_value_for_later() {
     let _one = one();
     let at = Folder::new("performance-pinned");
     std::fs::write(at.0.join("settings.ini"), "upscaler_mode = quality\n").unwrap();
@@ -633,12 +633,13 @@ fn performance_mode_does_not_restore_a_pinned_option() {
     menu.set_to(item, 0);
     let said = heard.take();
 
-    // The pinned option should NOT be restored
-    assert!(!said.contains(&"upscaler_mode = quality".to_owned()), "pinned option should not be restored: {said:?}");
+    // The pinned option is not applied: the pin says what runs
+    assert!(!said.contains(&"upscaler_mode = quality".to_owned()), "pinned option should not be applied: {said:?}");
 
-    // settings.ini should still have ultra performance (the pinned value)
+    // But its old value is written in settings.ini, so it is there once the pin is gone
     let [settings, style, _] = files(&at);
-    assert!(settings.contains("upscaler_mode = ultra performance"), "pinned value kept in settings.ini: {settings}");
+    assert!(settings.contains("upscaler_mode = quality"), "old value kept in settings.ini for after the pin: {settings}");
+    assert!(!settings.contains("upscaler_mode = ultra performance"), "the performance value does not stay: {settings}");
 
     // The backup should be cleaned up
     assert!(!style.contains("performance_preset_backup_upscaler_mode"), "backup removed: {style}");

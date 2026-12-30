@@ -878,6 +878,8 @@ pub(crate) fn tag(list: &ID3D12GraphicsCommandList, hudless: Option<Hudless>, si
     }
     let (interpolated, _) = interpolated_for(asked_now, r.vendor, r.sdk_most);
     if interpolated != r.interpolated {
+        // (Paused first: its history starts anew with the other count.)
+        set_enabled(api, r, false);
         r.interpolated = set_multiplier(api, r.fg, asked_now, r.vendor, r.sdk_most);
     }
     let Some(input) = input else {

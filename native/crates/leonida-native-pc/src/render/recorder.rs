@@ -2829,8 +2829,17 @@ impl Recorder {
     unsafe fn more(&mut self, list: &ID3D12GraphicsCommandList7, n: usize, roots: &Roots, stage: &StagePlan) {
         let r = self.shared();
         for v in &stage.structures {
-            // SAFETY: the caller's.
-            let at = roots.table_at(v.slot).map_or(r.rays.nothing, |i| unsafe { self.structure_of(n, i, v.entry) });
+            let at = match roots.table_at(v.slot) {
+                // SAFETY: the caller's.
+                Some(i) => unsafe { self.structure_of(n, i, v.entry) },
+                None => {
+                    // (With ray tracing off all programs get this one.)
+                    if r.rays.on() {
+                        r.rays.nameless(|| format!("no table, {}", self.traces(v.entry)));
+                    }
+                    r.rays.nothing
+                }
+            };
             self.set(list, n, v.param, Kind::Shader, at);
             if let Some(param) = v.places {
                 let places = r.rays.beside(at).map_or(r.nothing.va, |place| r.rays.pool() + place);
