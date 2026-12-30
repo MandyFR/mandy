@@ -242,6 +242,8 @@ unsafe fn text(s: *const c_char) -> String {
 /// A slot's pad as the poll reads it.
 #[derive(Clone, Copy)]
 struct Snapshot {
+    /// SDL's number for the pad: another pad in the slot has another.
+    id: u32,
     state: PadState,
     /// What is down, in [`Packets`]' layout.
     down: u32,
@@ -261,7 +263,7 @@ pub(super) struct Shared {
 
 impl Shared {
     pub(super) fn source(self: &Arc<Self>) -> Box<dyn Source> {
-        Box::new(Sdl { shared: self.clone(), packets: Packets::default() })
+        Box::new(Sdl { shared: self.clone(), packets: Packets::default(), ids: [None; PADS] })
     }
 
     pub(super) fn prompt_pad(&self) -> Option<super::LastInput> {
@@ -282,11 +284,20 @@ impl Shared {
 pub(super) struct Sdl {
     shared: Arc<Shared>,
     packets: Packets,
+    /// The pad last read in each slot.
+    ids: [Option<u32>; PADS],
 }
 
 impl Source for Sdl {
+    /// One turn of the thread can close a pad and open another in its slot,
+    /// and no reading would see the slot empty: the new pad's stick, off its
+    /// middle, would be a move of the old one. The first reading after that
+    /// says that the pad there was is gone, as if it had come in time.
+    /// (Adapted from a GPL-3.0-or-later port, native/NOTICE.md.)
     fn pad(&mut self, slot: usize) -> Option<PadState> {
-        let Some(pad) = lock(&self.shared.pads)[slot] else {
+        let there = lock(&self.shared.pads)[slot];
+        let before = std::mem::replace(&mut self.ids[slot], there.map(|pad| pad.id));
+        let Some(pad) = there.filter(|pad| before.is_none_or(|id| id == pad.id)) else {
             self.packets.gone(slot);
             return None;
         };
@@ -700,6 +711,7 @@ impl Thread<'_> {
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
+                id,
                 state: raw.state(),
                 down: raw.down(),
                 changes: self.changes[slot],
@@ -720,6 +732,7 @@ impl Thread<'_> {
                 pad.raw = raw;
                 self.changes[slot] = self.changes[slot].wrapping_add(1);
                 changed[slot] = Some(Snapshot {
+                    id: pad.id,
                     state: raw.state(),
                     down: raw.down(),
                     changes: self.changes[slot],
@@ -1016,20 +1029,47 @@ mod tests {
     }
 
     #[test]
+    fn a_pad_in_the_place_of_another_starts_at_its_own_rest() {
+        use super::super::grace::Grace;
+        use super::super::{LastInput, PadMotion};
+        let shared = Arc::new(Shared {
+            pads: Mutex::new([None; PADS]),
+            rumble: Mutex::new([None; PADS]),
+        });
+        let mut source = shared.source();
+        let mut motion = PadMotion::default();
+        let mut grace = Grace::new(Some(Duration::from_secs(1)));
+        let now = Instant::now();
+        let mut poll = |id, left_x| {
+            let state = PadState { left_x, ..Default::default() };
+            lock(&shared.pads)[1] = Some(Snapshot { id, state, down: 0, changes: 1, is_playstation: false });
+            let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            let told = motion.activity(&pads, &[false; PADS]);
+            (pads[1].map(|pad| pad.left_x), told, grace.poll(pads, now)[1].is_some())
+        };
+        assert_eq!(poll(10, 0.0), (Some(0.0), None, true));
+        // Another pad, whose stick is worn: gone for one reading, and the title's device stays.
+        assert_eq!(poll(11, 0.4), (None, None, true));
+        assert_eq!(poll(11, 0.4), (Some(0.4), None, true));
+        // Moved from there, it is in use.
+        assert_eq!(poll(11, 0.9), (Some(0.9), Some(LastInput::Pad), true));
+    }
+
+    #[test]
     fn mapped_pads_are_visible_at_rest_and_follow_hotplug() {
         use super::super::LastInput;
         let shared = Arc::new(Shared {
             pads: Mutex::new([None; PADS]),
             rumble: Mutex::new([None; PADS]),
         });
-        let idle = Snapshot { state: PadState::default(), down: 0, changes: 1, is_playstation: false };
+        let idle = Snapshot { id: 1, state: PadState::default(), down: 0, changes: 1, is_playstation: false };
         assert_eq!(shared.prompt_pad(), None);
         lock(&shared.pads)[2] = Some(idle);
         assert_eq!(shared.prompt_pad(), Some(LastInput::Pad));
         let mut source = shared.source();
         let pad = source.pad(2).unwrap();
         assert!(!pad.pressed());
-        lock(&shared.pads)[3] = Some(Snapshot { is_playstation: true, ..idle });
+        lock(&shared.pads)[3] = Some(Snapshot { id: 2, is_playstation: true, ..idle });
         assert_eq!(shared.prompt_pad(), Some(LastInput::PlayStationPad));
         lock(&shared.pads)[3] = None;
         assert_eq!(shared.prompt_pad(), Some(LastInput::Pad));
