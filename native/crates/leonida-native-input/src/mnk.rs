@@ -3237,6 +3237,9 @@ mod tests {
         // The numbers of settings are no keys.
         let settings = [("profile", "custom"), ("dpad_up", "Up, T"), ("interact", "none"), ("keyboard_driving", "1"), ("sensitivity", "2"), ("vehicle_auto_center", "3"), ("gas_rise_ms", "4")];
         assert_eq!(cross(&settings), ["Up, T, 1", "Down, 2", "Left, 3", "Right, 4"]);
+        // Nor is that of any line nobody here takes a key from, whoever wrote it.
+        let others = [("profile", "custom"), ("dpad_up", "Up"), ("interact", "none"), ("lmb_melee", "1"), ("ads_sensitivity", "2"), ("a_line_of_tomorrow", "3")];
+        assert_eq!(cross(&others), ["Up, 1", "Down, 2", "Left, 3", "Right, 4"]);
     }
 
     #[test]
