@@ -354,15 +354,14 @@ const WIDE: [u64; 14] = [
     0x46cb_8297_277a_177f, 0x4763_1473_3171_7b20,
 ];
 
-/// Ours of the lamps' shadows, the reflections and the indirect light that were put right with number 6 of the pack, as the usual engine has had them:
+/// Ours of the lamps' shadows and the indirect light that were put right with number 6 of the pack, as the usual engine has had them:
 /// * the traces at a quarter and at an eighth of the rays, whose tiles take their figures from all their lanes (the renderer has these two of its own
 ///   as well, `render/renewed.rs`; a pack's run where the player wants those);
 /// * the trace for every other pixel, whose group waits for what its lanes write for each other;
 /// * the shadows of the distant lights, of which each lane lists all that meet the group's pixels itself;
-/// * the one that says which pixels get a ray of the reflections, whose noise goes by the whole number of the frame;
 /// * the one that gathers the indirect light over the frames, which it does at the lowest setting too.
-const LIGHTS: [u64; 6] = [
-    0x0e64_f14f_ae06_0d04, 0x96cc_b14e_f981_fd85, 0x559d_9f01_84e1_5fe3, 0xb0f7_1128_0e29_8008, 0xf0c9_1b4d_2578_f5bf, 0x34fb_51b8_a031_2e82,
+const LIGHTS: [u64; 5] = [
+    0x0e64_f14f_ae06_0d04, 0x96cc_b14e_f981_fd85, 0x559d_9f01_84e1_5fe3, 0xb0f7_1128_0e29_8008, 0x34fb_51b8_a031_2e82,
 ];
 
 /// The programs with a place in the heap that they keep within 16 bits themselves and all lanes have together: painted weapons among them. On AMD's cards
