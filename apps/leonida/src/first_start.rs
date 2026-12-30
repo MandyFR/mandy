@@ -610,7 +610,7 @@ fn met_due(pipelines: &Path, note: &str, id: &str, fingerprint: &str) -> Option<
 /// Leonida (this base): how many pipelines `warm-bad.txt` in `pipelines` lists as suspects (they ended a precompile's
 /// process once, `warm::strikes`: every line an earlier build wrote among them; under `fingerprint` with
 /// `LEONIDA_WARM_BAD_FP`): the game keeps them out, and the next precompile makes them again (their line taken out once
-/// made or found marked made, marked out for good if one ends a process again). Those out for a replacement program
+/// made, marked out for good if one ends a process again). Those out for a replacement program
 /// count too, until a precompile made them as translated (`leonida_gpu::pipeline::fallback`). `None` when there is none; cheap
 /// without the file, the usual case.
 fn suspects_due(pipelines: &Path, fingerprint: &str) -> Option<usize> {
@@ -635,7 +635,7 @@ fn suspects_due_with(pipelines: &Path, fingerprint: &str, learn: bool) -> Option
         return None;
     }
     // (Review I3: not left out once marked made. A precompile stopped after it made a suspect, before its tidy, left
-    // the line, which the game still reads: the next start's precompile plans nothing for it and takes the line out.)
+    // the line, which the game still reads: the next start's precompile makes it once more and takes the line out.)
     Some(suspects.len())
 }
 

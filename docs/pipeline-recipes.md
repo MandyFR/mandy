@@ -47,7 +47,8 @@ end, one at a time, and is never counted as a pipeline this PC has none of. A dr
 first start) is no such failure: nothing is begun, or the making stops before the drive is full, the game says on its
 screen how much is missing, and the first start with the room goes on. Nor is a pipeline the graphics driver refuses
 as it is described (`the host refuses it`): it is said, and the list counts as made without it. A pipeline whose
-process ends badly is listed in `warm-bad.txt`; it is tried again once, and after a second bad end it is left out
+process ends badly is listed in `warm-bad.txt` and is not in the game until a precompile has made it (one it finds no
+memory for was not made); it is tried again once, and after a second bad end it is left out
 until the driver or the translation changes. If one of its programs has a hand-written replacement
 (`shaders/replace`), the game's own program, translated, is made in its place instead
 (`LEONIDA_SHADER_REPLACE_FALLBACK`).
