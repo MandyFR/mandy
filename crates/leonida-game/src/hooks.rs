@@ -1725,6 +1725,8 @@ pub struct PauseMenu {
     /// without a label it looks nothing up. Called alone, and compared whole; the second one is what it does first.
     pub set_text: Function,
     pub set_words: Function,
+    /// Marks a widget as changed, for it to be laid out and drawn anew: `(widget, what of it)`. Called alone, and compared whole.
+    pub mark: Function,
     /// Called alone, and compared whole or by their first 50h bytes: a node copied with all under it `(node)`; one put
     /// after another `(node, after)`; a widget as one that has children, or null `(widget)`.
     pub copy_node: Function,
@@ -1763,6 +1765,8 @@ impl PauseMenu {
     /// In a page: which one it is, and that of the menu's first page.
     pub const PAGE_AT: usize = 0x188;
     pub const FIRST_PAGE: u32 = 0xEC21_20BE;
+    /// What of a text is marked when its words are others, as the title does it.
+    pub const WORDS_CHANGED: u32 = 0x600;
     /// The rows before ours, the last one the settings', whose label this is. After them comes one hidden panel.
     pub const ROWS: usize = 6;
     pub const SETTINGS_LABEL: u32 = 0x2226_FB22;
@@ -3836,6 +3840,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         text: Function { rva: 0x375_D280, entry: Code::new(7, 0xe38b_d9e4_3fe7_9752), rip_relative: &[] },
         set_text: Function { rva: 0xB8_4D20, entry: Code::new(66, 0x50f4_fc7b_dc12_1395), rip_relative: &[] },
         set_words: Function { rva: 0xB8_5050, entry: Code::new(91, 0x4dc1_e6fc_c646_8d81), rip_relative: &[] },
+        mark: Function { rva: 0x76_C100, entry: Code::new(163, 0x32b1_d3ee_b8e6_5bbb), rip_relative: &[] },
         // (Up to its first word of the thread's own, which the loader writes its own way before this is compared.)
         copy_node: Function { rva: 0x407_86E0, entry: Code::new(52, 0x0ee6_aa3a_ea27_8535), rip_relative: &[] },
         put_after: Function { rva: 0x4FB_59E0, entry: Code::new(80, 0x576c_c5bb_f0b1_7268), rip_relative: &[] },
