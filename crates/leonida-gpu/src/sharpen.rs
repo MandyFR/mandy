@@ -1003,9 +1003,14 @@ mod tests {
         (out, lone)
     }
 
-    /// Runs `variant` at `strength` on `input` (SIZE x SIZE, RGBA32F) on
-    /// `device` and reads the result back.
-    unsafe fn sharpen_on(device: &ID3D12Device, variant: Variant, strength: f32, input: &[[f32; 4]]) -> Vec<[f32; 4]> {
+    /// Runs a variant's `pipeline`, made by `pass`, at `strength` on `input`
+    /// (SIZE x SIZE, RGBA32F) on `device` and reads the result back.
+    unsafe fn sharpen_on(
+        device: &ID3D12Device,
+        (variant, pass, pipeline): &(Variant, Pass, ID3D12PipelineState),
+        strength: f32,
+        input: &[[f32; 4]],
+    ) -> Vec<[f32; 4]> {
         use crate::cardwrite::tests::run;
         let pitch = (SIZE * 16) as u32;
         let bytes = (pitch as usize * SIZE) as u64;
@@ -1051,8 +1056,6 @@ mod tests {
         let target = texture(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         let upload = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
         let readback = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
-        let pass = Pass::new(device).expect("the heap and root signature");
-        let pipeline = pass.make(device, variant).expect("the pipeline");
         let footprint = |buffer: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(buffer) },
@@ -1100,7 +1103,7 @@ mod tests {
                 )]);
                 list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
                 list.SetComputeRootSignature(&pass.root);
-                list.SetPipelineState(&pipeline);
+                list.SetPipelineState(pipeline);
                 list.SetComputeRoot32BitConstants(0, CONSTANTS, constants.as_ptr().cast(), 0);
                 list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu });
                 list.Dispatch((SIZE as u32).div_ceil(variant.block()), (SIZE as u32).div_ceil(variant.block()), 1);
@@ -1123,6 +1126,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn the_guard_changes_only_lone_bright_pixels_and_cas_is_cas() {
+        use std::time::{Duration, Instant};
         let _one = crate::cardwrite::tests::one_device_test();
         // SAFETY: devices made for the test.
         let devices = unsafe { crate::cardwrite::tests::devices() };
@@ -1132,8 +1136,35 @@ mod tests {
                 let (input, lone) = picture(top);
                 let off = Variant { sharpener, hdr, guard: false };
                 let on = Variant { guard: true, ..off };
-                // SAFETY: a live device.
-                let (plain, guarded) = unsafe { (sharpen_on(device, off, 0.5, &input), sharpen_on(device, on, 0.5, &input)) };
+                let made = [off, on].map(|variant| {
+                    let pass = Pass::new(device).expect("the heap and root signature");
+                    let pipeline = pass.make(device, variant).expect("the pipeline");
+                    (variant, pass, pipeline)
+                });
+                // One pipeline may give two pictures: on an RTX 3090 one the
+                // first few times and another, for good, within a quarter of
+                // a second (a driver may compile a program again in the
+                // background). CAS's two differ by up to 3 units in the last
+                // place in SDR and by more in HDR; with the guard and without
+                // they are the same two. So both run until they agree to the
+                // bit five times in a row: never if the guard changes a pixel
+                // more. A fault that comes only now and then may still get
+                // through.
+                const IN_A_ROW: u32 = 5;
+                let mut agreed = 0;
+                let began = Instant::now();
+                let [plain, guarded] = loop {
+                    // SAFETY: a live device.
+                    let both = made.each_ref().map(|m| unsafe { sharpen_on(device, m, 0.5, &input) });
+                    let agree = both[0].iter().zip(&both[1]).enumerate().all(|(i, (p, g))| {
+                        lone.contains(&(i % SIZE, i / SIZE)) || p.map(f32::to_bits) == g.map(f32::to_bits)
+                    });
+                    agreed = if agree { agreed + 1 } else { 0 };
+                    if agreed == IN_A_ROW || began.elapsed() > Duration::from_secs(20) {
+                        break both;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                };
                 let what = format!("{backend}, {sharpener:?}, HDR {hdr}");
                 let mut changed = 0;
                 for (i, (p, g)) in plain.iter().zip(&guarded).enumerate() {
@@ -1156,6 +1187,7 @@ mod tests {
                         assert_eq!(p.map(f32::to_bits), g.map(f32::to_bits), "{what}: ({x}, {y}) changed by the guard");
                     }
                 }
+                assert_eq!(agreed, IN_A_ROW, "{what}: how often in a row both agreed at the end of 20 seconds");
                 assert!(changed > 0, "{what}: the lone pixels were sharpened without the guard too");
                 if sharpener == Sharpener::Cas {
                     for (i, p) in plain.iter().enumerate() {
