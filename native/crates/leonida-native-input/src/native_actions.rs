@@ -471,7 +471,7 @@ fn now_ms() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
-/// Records an in-world `WM_MOUSEWHEEL` delta for native weapon / Weapon Wheel cycling.
+/// Records an in-world `WM_MOUSEWHEEL` delta for native bindings and weapon cycling.
 pub(crate) fn note_wheel(delta: i32) {
     let there = BASE.load(Ordering::Acquire) != 0;
     #[cfg(test)]
@@ -479,7 +479,7 @@ pub(crate) fn note_wheel(delta: i32) {
     if !there || delta == 0 {
         return;
     }
-    if mnk::native_action_settings().is_some_and(|cfg| cfg.enabled && cfg.wheel_weapon_switch) {
+    if mnk::native_action_settings().is_some_and(|cfg| cfg.enabled) {
         wheel_pulse().scroll(delta);
     }
 }
@@ -1817,19 +1817,29 @@ fn vk_down(vk: u8) -> bool {
     if mnk::is_mouse_button(vk) { mnk::mouse_button_held(vk) } else { mnk::key_held(crate::keys::held(), vk) }
 }
 
+fn action_down(vk: u8, dir: Option<WheelDir>) -> bool {
+    match vk {
+        mnk::WHEEL_UP => dir == Some(WheelDir::Up),
+        mnk::WHEEL_DOWN => dir == Some(WheelDir::Down),
+        _ => vk_down(vk),
+    }
+}
+
 /// What each slot is wanted to be in this frame.
 fn wanted_slots(cfg: mnk::NativeActionSettings, in_world: bool, vehicle_seated: bool) -> [bool; SLOT_COUNT] {
     let unlocked = mnk::user_unlocked();
     let radial = in_world && crate::mouselook::radial_wheel_active();
     let cinematic = in_world && crate::vehicle::is_cinematic_camera_active();
 
-    let wheel_dir = if in_world && cfg.wheel_weapon_switch && !unlocked {
+    let wheel_dir = if in_world && !unlocked {
         wheel_pulse().poll_for(now_ms(), cfg)
     } else {
         wheel_pulse().clear();
         None
     };
 
+    let bound_down = |vk| action_down(vk, wheel_dir);
+    let wheel_dir = wheel_dir.filter(|_| cfg.wheel_weapon_switch);
     let vehicle_aim_allowed = in_world
         && vehicle_seated
         && !unlocked
@@ -1838,7 +1848,7 @@ fn wanted_slots(cfg: mnk::NativeActionSettings, in_world: bool, vehicle_seated: 
         && !mnk::force_on_foot_mode()
         && right_stick_context(crate::vehicle::seat) != StickContext::Minigame;
 
-    let vehicle_aim = vehicle_aim_allowed && vk_down(cfg.vehicle_aim);
+    let vehicle_aim = vehicle_aim_allowed && bound_down(cfg.vehicle_aim);
     // On the weapon wheel the title shows RMB / LMB beside the selected slot for
     // the item before / after in it, but as the triggers, which the clicks are
     // there, they do not cycle. So they press the wheel's notches' HUD actions.
@@ -1848,10 +1858,10 @@ fn wanted_slots(cfg: mnk::NativeActionSettings, in_world: bool, vehicle_seated: 
         wheel_dir == Some(WheelDir::Up) && !radial,   // SLOT_WHEEL_PREV_FOOT
         (wheel_dir == Some(WheelDir::Down) && radial) || radial_click(0x01), // SLOT_WHEEL_NEXT_HUD (LMB)
         (wheel_dir == Some(WheelDir::Up) && radial) || radial_click(0x02),   // SLOT_WHEEL_PREV_HUD (RMB)
-        in_world && vk_down(cfg.headlights),          // SLOT_HEADLIGHTS
-        in_world && vk_down(cfg.quick_throw),         // SLOT_QUICK_THROW
-        in_world && vk_down(cfg.switch_shoulder),     // SLOT_SWITCH_SHOULDER
-        in_world && vk_down(cfg.dive),                // SLOT_DIVE
+        in_world && bound_down(cfg.headlights),          // SLOT_HEADLIGHTS
+        in_world && bound_down(cfg.quick_throw),         // SLOT_QUICK_THROW
+        in_world && bound_down(cfg.switch_shoulder),     // SLOT_SWITCH_SHOULDER
+        in_world && bound_down(cfg.dive),                // SLOT_DIVE
         vehicle_aim,                                 // SLOT_VEHICLE_AIM
     ]
 }
@@ -2140,6 +2150,24 @@ mod tests {
             p.scroll(-delta);
             assert_eq!(p.poll_for(1003, cfg), Some(expected));
         }
+    }
+
+    #[test]
+    fn native_wheel_binding_follows_the_pulse() {
+        let cfg = mnk::NativeActionSettings {
+            quick_throw: mnk::WHEEL_UP,
+            dive: mnk::WHEEL_DOWN,
+            wheel_weapon_switch: false,
+            ..Default::default()
+        };
+        let mut pulse = WheelPulse::default();
+        pulse.scroll(120);
+        let dir = pulse.poll_for(1000, cfg);
+        assert!(action_down(cfg.quick_throw, dir));
+        assert!(!action_down(cfg.dive, dir));
+        assert!(!action_down(cfg.quick_throw, pulse.poll_for(1101, cfg)));
+        pulse.scroll(-120);
+        assert!(action_down(cfg.dive, pulse.poll_for(1200, cfg)));
     }
 
     #[test]

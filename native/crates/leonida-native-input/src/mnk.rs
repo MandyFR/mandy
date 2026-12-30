@@ -127,8 +127,8 @@ const AXES: [&str; 12] = [
 ];
 
 /// The wheel as two pseudo virtual keys (0x0E and 0x0F are unassigned).
-const WHEEL_UP: u8 = 0x0E;
-const WHEEL_DOWN: u8 = 0x0F;
+pub(crate) const WHEEL_UP: u8 = 0x0E;
+pub(crate) const WHEEL_DOWN: u8 = 0x0F;
 /// One notch, as `WM_MOUSEWHEEL` counts.
 const WHEEL_DELTA: i32 = 120;
 /// A notch presses its key this long, then lets go this long.
