@@ -249,6 +249,7 @@ pub(super) fn shown() {
         let memory = super::card::memory().map_or(String::new(), |memory| format!("; {}", super::card::memory_line(memory)));
         tracing::info!("{line}{memory}; the driver's own threads worked {:.1} ms a second lately{pc}", super::driver::lately());
     }
+    super::slow::kept_long().iter().for_each(|line| tracing::info!("PC renderer: {line}"));
     if let Some(past) = past {
         let memory = super::card::memory();
         let all = with_generated().map_or(String::new(), |n| format!("; {n} fps with generated ones"));
