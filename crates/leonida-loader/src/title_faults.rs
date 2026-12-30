@@ -157,7 +157,7 @@ fn context_free(ctx: &CONTEXT) -> bool {
         && u64::from_le_bytes(head) & 0xffff_ffff != NONE_FREE
 }
 
-static PLACES: [Place; 26] = [
+static PLACES: [Place; 27] = [
     // The kind of a streamed object: three tables are asked for its number, and only the first two answers are tested.
     // Met at the end of the loading, on some PCs at every start. The caller asks a table with the kind; 255 is the one
     // number that table answers "none" for, and the caller then leaves by its own way out.
@@ -236,6 +236,16 @@ static PLACES: [Place; 26] = [
         answer: Answer::At(0x44f_41af, Some(0)),
         code: &[(0x44f_4190, Code::new(40, 0x2edc_a7dc_b4d4_3e7f))],
         what: "a character was asked whether it writhes and had not the part that knows: it does not",
+    },
+    // The hash of the script's name that asks for it, where no script of the title's runs: a mod's host can ask so before the
+    // world is there. 0 is what the title has for no name.
+    Place {
+        name: "nameless",
+        at: 0x20f_36d9,
+        fault: reads(rax, 0x2b8),
+        answer: Answer::At(0x20f_36df, Some(0)),
+        code: &[(0x20f_36c0, Code::new(37, 0x8a06_0e3a_bea3_3cbf))],
+        what: "a script's name was asked for where no script ran: none",
     },
     // A walk over the rooms loaded, by their bounds: a place in the pool without its room. The bounds read instead are
     // those of nothing, their least past their most, which the title's next test passes over.
@@ -678,6 +688,11 @@ mod tests {
     #[test]
     fn a_character_without_tasks_is_not_free() {
         assert_eq!(goes_on(0x4be_bb60).0, 0x4be_bbb1, "the way out of the other tests, which clears the answer");
+    }
+
+    #[test]
+    fn no_script_has_no_name() {
+        assert_eq!(goes_on(0x20f_36d9), (0x20f_36df, 0));
     }
 
     #[test]
