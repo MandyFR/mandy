@@ -2292,7 +2292,7 @@
   "settings.paths.section.engine": "Motor",
   "settings.paths.engine.option.native": "Nativo (experimental)",
   "settings.paths.engine.option.usual": "Estable",
-  "native.cost": "El primer inicio prepara el juego para tu tarjeta: 23 minutos en nuestra RTX 4070 de portátil. Guarda unos 4 GB en la unidad y pide 11 GB libres. Un controlador gráfico nuevo hace repetir una parte.",
+  "native.cost": "El primer inicio prepara el juego para tu tarjeta: 23 minutos en nuestra RTX 4070 de portátil. Guarda unos 5 GB en la unidad, hasta 7 al jugar, y pide 11 GB libres. Un controlador gráfico nuevo hace repetir una parte.",
   "native.crashed": "El motor nativo se cerró de forma inesperada",
   "native.not_responding": "Windows cerró el juego porque dejó de responder (0xCFFFFFFF). El motor nativo todavía está en pruebas: envía el informe y vuelve al motor estable para jugar mientras tanto.",
   "native.lacks": "Funciona mejor con cada versión y ya tiene casi todos los ajustes del menú F1. Sigue siendo experimental: si algo falla, envía un informe.",

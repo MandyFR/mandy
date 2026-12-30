@@ -2292,7 +2292,7 @@
   "settings.paths.section.engine": "Moteur",
   "settings.paths.engine.option.native": "Natif (expérimental)",
   "settings.paths.engine.option.usual": "Stable",
-  "native.cost": "Le premier lancement prépare le jeu pour ta carte : 23 minutes sur notre RTX 4070 portable. Il faut 11 Go libres, et environ 4 Go restent utilisés. Après une mise à jour du pilote graphique, une partie est à refaire.",
+  "native.cost": "Le premier lancement prépare le jeu pour ta carte : 23 minutes sur notre RTX 4070 portable. Il faut 11 Go libres. Environ 5 Go restent utilisés, jusqu’à 7 en jouant. Après une mise à jour du pilote graphique, une partie est à refaire.",
   "native.crashed": "Le moteur natif a planté",
   "native.not_responding": "Windows a fermé le jeu parce qu’il ne répondait plus (0xCFFFFFFF). Le moteur natif est encore à l’essai : envoie le rapport, et reviens au stable pour jouer en attendant.",
   "native.lacks": "Il fonctionne de mieux en mieux à chaque version, et presque tous les réglages du menu F1 y sont. Il reste expérimental : au moindre souci, envoie un rapport.",
