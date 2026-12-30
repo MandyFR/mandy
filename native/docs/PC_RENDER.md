@@ -1405,6 +1405,8 @@ may make the same one at once; the first in stays), and each of the engine's sha
   The word `rays` among the hashes keeps all that rays can hit: each list of instances (`-top-<address>.bin`, 64 bytes an instance), every
   structure's line (`-structures.txt`), what became of each since the start (`-past.txt`), the corners of every triangle (`-corners.bin`) and
   where each structure's are (`-places.bin`).
+* `LEONIDA_NATIVE_RENDER_LEAVE_OUT=<hash>,<hash>`: nothing is drawn or dispatched with these programs (`leave_out.rs`), to find which one does what is
+  seen, or stops a card. Their pipelines are not made either. The log says once which they are, and how often each was left out in the line "pipelines".
 * `LEONIDA_NATIVE_CARD_MARKS=0`: the card does not note how far it is. It does unless told not to, on every card and from the first start: a number
   as it begins each of our lists, one once all of the list is done, and one as each program or piece of our own work is begun (`stood.rs`), in memory
   of the process that stays when the device goes. When the card is lost, the failure line says how many lists it had finished, which it had begun and
@@ -1493,6 +1495,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_RR_ENDLESS=0` | with Ray Reconstruction, a mirrored sample that is endlessly bright is black, as it was, not the brightest the picture holds (`rr/energy.rs`) |
 | `LEONIDA_NATIVE_RR_RAW_GRAIN=0` | with raw reflections (`rr_raw`), each point of a dull surface shows its own ray alone, as it was, not the average of its surface's rays around it: more grain at rest (`rr/energy.rs`) |
 | `LEONIDA_MESH_PLAIN_RASTER` | `0`: an RX 7000 under Windows draws mesh pipelines with the conservative rasterization the engine asks for, with which AMD's driver was seen to hang there; `1`: every card goes without. The classic renderer's switch |
+| `LEONIDA_AMD_LENS_PREPASS=1` | AMD's cards draw the pass before a car lamp's lens, too (`3f1c61d954b46f31`; `pipelines.rs`, `LAMP_LENS`), with which lamps were reported to glitter like a TV without a signal there; without this they go without it, and the lens itself stays. The classic renderer's switch. Not tried on a Radeon here |
 | `LEONIDA_NATIVE_CONSTANTS_END` | on AMD's cards 19 compute programs that work out where in their constants they read get those as a view with an end: past it lies nought, as on the console, where a root address leads on into whatever follows, and a Radeon can stop over it. `0`: root addresses for all, as before; `1`: the 19 on every card; `all`: every program that does so (`pipelines.rs`, `ANYWHERE`). Their pipelines have other names on disk |
 | `LEONIDA_RT_FAST_UPDATES` | `0`, `1`: ray structures of geometry that the engine brings up to date later are built as it asks, fast to trace, or fast to build; by itself `1` on Intel's cards under Windows but the Arc A series and the graphics of a Core Ultra 100 or 200H, `0` on every other card. The classic renderer's switch, for an Arc B580 that stopped at such an update (`rays.rs`) |
 | `LEONIDA_DEPTH16_AS_32` | `0`, `1`: the title's 16-bit depth textures are made in 32-bit float, with their views, their pipelines and the bias of those; by itself `1` on an Arc B570 or B580 and the graphics of a Core Ultra 200V under Windows, `0` on every other card. The classic renderer's switch, for an Arc B580 that stopped reading arrays of 16-bit shadow maps; the memory of these textures doubles |
@@ -1589,6 +1592,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_SIZES_KNOWN=0` | the driver is asked for the bytes of every texture that is made; without this once for each shape |
 | `LEONIDA_NATIVE_CACHED_LASTING_DIFF=1` | the lasting data is sent to the card only where it changed, not whole every frame (to compare) |
 | `LEONIDA_NATIVE_RENDER_CACHED_CHECK=1` | looks for what the engine wrote into memory it shares with the card and never said it is done with (slow) |
+| `LEONIDA_NATIVE_RENDER_LEAVE_OUT=<hash>,<hash>` | draws and dispatches with one of these programs (vertex, mesh, pixel or compute; 16 digits, `0x` before them or not) are left out, and their pipelines are not made; what is no hash is named in the log and passed over (`leave_out.rs`). The classic renderer's is `LEONIDA_LEAVE_OUT`. Not `LEONIDA_NATIVE_LEAVE_OUT`, the setting `leave_out` |
 | `LEONIDA_NATIVE_RENDER_LOOK=<hash>+<hash>+rays` | with a `shot`: what these programs were given, word by word, what they wrote, and all that rays can hit |
 | `LEONIDA_NATIVE_D3D12_DEBUG=1` | the debug layer of Direct3D (very slow) |
 | `LEONIDA_NATIVE_D3D12_DRED=1` | when the card is lost: which command of which list it was at, by name, and of what size an indirect draw or dispatch was; every instance of a ray list is looked at (slow) |
