@@ -8,11 +8,12 @@
 //!   another program elsewhere here. `LEONIDA_HOST_NAME` is the name that program goes by meanwhile.
 //! - **Where the program is**: mods ask Windows for it to find their files, and those lie beside `leonida.exe`. While they load, that is the answer.
 //!   A loader that wants to know where the game is in memory is told (`mod_files::start_the_menu_host`). (origin: NOTICE.md)
+//! - **Mods made for a host that loads the game** wait for that call of the host's, which nobody makes here: it is made for them ([`Awaited`]).
 //! - Left out, and said: MFG Unlocker and OptiScaler, which stand in for libraries of NVIDIA's that this engine has its own way with.
 use std::path::Path;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::HMODULE;
+use windows_sys::Win32::Foundation::{HANDLE, HMODULE};
 use windows_sys::Win32::System::Diagnostics::Debug::RtlLookupFunctionEntry;
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW,
@@ -77,6 +78,7 @@ fn files(base: usize, size: u32, entry: u32) {
     // (Before them: one that ends the program as it is loaded is then the last thing the log has.)
     tracing::info!("mods: loading {}", loaders.iter().map(|file| file.display().to_string()).chain(menu.map(str::to_owned)).chain(names).collect::<Vec<_>>().join(", "));
     let before = ours(base);
+    let awaited = Awaited::before_the_mods(base);
     let host = crate::host_name::apply();
     // (The name the player gave it goes before.)
     let program = beside.as_ref().map(|dir| dir.join("leonida.exe")).filter(|_| host.shown_as().is_none());
@@ -96,6 +98,10 @@ fn files(base: usize, size: u32, entry: u32) {
     mod_files::load_dirs(&dirs, |_| true);
     drop(shown);
     drop(host);
+    // (By its own name again: under another one Windows would map the program a second time. And while its header has its maker's size.)
+    if let Some(awaited) = awaited {
+        awaited.comes(base);
+    }
     let watches = move || {
         // (Threads they began look at it too, right away.)
         std::thread::sleep(HEADER_STAYS);
@@ -105,6 +111,60 @@ fn files(base: usize, size: u32, entry: u32) {
     if let Err(e) = std::thread::Builder::new().name("mods' changes".into()).stack_size(256 << 10).spawn(watches) {
         tracing::warn!("mods: what they change in vain is not said: {e}");
     }
+}
+
+/// The call by which a host loads the game, `LoadLibraryExW`: where the main program has that function's address, and what stood there before the mods came.
+/// A mod made for such a host puts a function of its own there as it is loaded, and begins with the module that comes back from it.
+struct Awaited {
+    slot: usize,
+    was: u64,
+}
+
+impl Awaited {
+    fn before_the_mods(base: usize) -> Option<Awaited> {
+        let slot = slot_of(base, "LoadLibraryExW")?;
+        Some(Awaited { slot, was: mem::read_u64(slot)? })
+    }
+
+    /// Makes that call, where a mod waits for it. The game is the program itself here: Windows gives it back as it is, and loads nothing.
+    fn comes(self, base: usize) {
+        let Some(waits) = mem::read_u64(self.slot).filter(|is| *is != self.was) else { return };
+        let who = module_of(waits as usize).unwrap_or_else(|| "a mod".into());
+        let mut path = vec![0u16; 1 << 15];
+        // SAFETY: what stands in the slot of that function has its form, for the program would call it; the path has an end, for it is shorter than its room.
+        let came = unsafe {
+            GetModuleFileNameW(std::ptr::null_mut(), path.as_mut_ptr(), path.len() as u32 - 1);
+            let load: unsafe extern "system" fn(*const u16, HANDLE, u32) -> HMODULE = std::mem::transmute(waits as usize);
+            load(path.as_ptr(), std::ptr::null_mut(), 0)
+        };
+        if came as usize == base {
+            tracing::info!("mods: {who} waited for the game to be loaded (it holds the program's LoadLibraryExW): it was given the game");
+        } else {
+            tracing::warn!("mods: {who} waited for the game to be loaded (it holds the program's LoadLibraryExW), and {came:?} came back instead of the game: it may not begin");
+        }
+    }
+}
+
+/// Where the program at `base` has the address of a function it asks Windows for, by the function's name.
+fn slot_of(base: usize, function: &str) -> Option<usize> {
+    let rva = |at: usize| mem::read_u32(at).map(|rva| rva as usize);
+    let table = rva(base + rva(base + 0x3c)? + 0x90).filter(|table| *table != 0)?;
+    let is_it = |name: u64| {
+        // (The highest bit: it is asked for by a number. Else its name is two bytes further on.)
+        name >> 63 == 0 && mem::read_vec(base + name as usize + 2, function.len() + 1).is_some_and(|is| is.strip_suffix(&[0]) == Some(function.as_bytes()))
+    };
+    // A row for each library: where the names are, two words, the library's name, and where the addresses are.
+    for row in (base + table..).step_by(20) {
+        let (names, slots) = (rva(row)?, rva(row + 16)?);
+        if slots == 0 {
+            return None;
+        }
+        let names = (0..).step_by(8).map_while(|i| mem::read_u64(base + names + i).filter(|name| *name != 0));
+        if let Some(n) = names.into_iter().position(is_it) {
+            return Some(base + slots + 8 * n);
+        }
+    }
+    None
 }
 
 /// How long the mods' own threads have to look at the header.
@@ -274,5 +334,85 @@ mod tests {
         assert_eq!((leads_to(8), module_of(8)), (None, None));
         assert!(tools::identify(Path::new(r"C:\Windows\System32\winmm.dll")).is_none(), "Windows' own is no tool");
         assert_eq!((changed(&[1, 2, 3], &[1, 2, 3]), changed(&[1, 2, 3], &[1, 9, 3])), (None, Some(1)));
+    }
+
+    /// `name` of a library that is loaded, called with one number (functions that take none pass over it).
+    fn ask(library: &str, name: &std::ffi::CStr, with: usize) -> usize {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        let library: Vec<u16> = library.encode_utf16().chain([0]).collect();
+        // SAFETY: a library of these tests' (`fixtures/waits.rs`), whose functions all have this form.
+        unsafe {
+            let function = GetProcAddress(GetModuleHandleW(library.as_ptr()), name.as_ptr().cast()).expect("the mod is loaded");
+            let function: extern "system" fn(usize) -> usize = std::mem::transmute(function);
+            function(with)
+        }
+    }
+
+    /// This program as the game, with mods that wait for their host to load it (`fixtures/waits.rs`), in a process of its own: they stay in it.
+    #[test]
+    fn mods_that_wait_for_the_game_to_be_loaded_hear_of_it_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+
+        const HOW: &str = "LEONIDA_TEST_WAITS";
+        const MODS: [&str; 2] = ["first.dll", "second.dll"];
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        /// Somebody else's function, there before the mods came.
+        extern "system" fn counted(_: *const u16, _: usize, _: u32) -> usize {
+            ASKED.fetch_add(1, SeqCst);
+            0
+        }
+
+        if let Ok(how) = std::env::var(HOW) {
+            // SAFETY: the handle of this program.
+            let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+            let head = base + mem::read_u32(base + 0x3c).unwrap() as usize;
+            let (size, entry) = (mem::read_u32(head + 0x50).unwrap(), mem::read_u32(head + 0x28).unwrap());
+            // (Its maker's size is the smaller one, as the game's: that is what they are to see.)
+            let made = size - 0x1000;
+            if how == "quiet" {
+                let mods = std::env::var_os("LEONIDA_PROGRAM_DIR").map(|dir| Path::new(&dir).with_file_name("mods")).unwrap();
+                mod_files::load_library(&mods.join(MODS[0])).unwrap();
+                ask(MODS[0], c"put", counted as *const () as usize);
+            }
+            files(base, made, entry);
+            if how == "quiet" {
+                assert_eq!(ASKED.load(SeqCst), 0, "nobody waits, and nothing was changed: nothing is called");
+            } else {
+                let heard = MODS.map(|name| [c"calls", c"given", c"size"].map(|what| ask(name, what, 0)));
+                assert_eq!(heard, [[1, base, made as usize]; 2], "each hears once of the program itself, with its maker's size");
+            }
+            return;
+        }
+
+        let root = std::env::temp_dir().join(format!("leonida-mods-that-wait-{}", std::process::id()));
+        let mods = root.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        let rustc = std::env::var_os("RUSTC").map_or_else(|| Path::new(env!("CARGO")).with_file_name("rustc"), Into::into);
+        let made = std::process::Command::new(rustc)
+            .args(["--edition=2024", "--crate-type=cdylib", "--target"])
+            .arg(if cfg!(target_env = "msvc") { "x86_64-pc-windows-msvc" } else { "x86_64-pc-windows-gnu" })
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/waits.rs"))
+            .arg("-o")
+            .arg(mods.join(MODS[0]))
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        std::fs::copy(mods.join(MODS[0]), mods.join(MODS[1])).unwrap();
+        let runs = ["waits", "quiet"].map(|how| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "mods::tests::mods_that_wait_for_the_game_to_be_loaded_hear_of_it_once", "--nocapture"])
+                .env(HOW, how)
+                .env("LEONIDA_PROGRAM_DIR", root.join("bin"))
+                .env("LOCALAPPDATA", root.join("local"))
+                .env_remove("LEONIDA_HOST_NAME")
+                .output()
+                .unwrap()
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        for run in runs {
+            let said = [run.stdout, run.stderr].map(|text| String::from_utf8_lossy(&text).into_owned()).concat();
+            assert!(run.status.success() && said.contains("1 passed"), "{said}");
+        }
     }
 }
