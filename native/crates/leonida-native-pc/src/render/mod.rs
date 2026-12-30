@@ -18,6 +18,9 @@
 //! * [`hooks`]: the engine's functions that all this takes the place of, [`on256`]: numbers changed in others; [`start`]: how it gets there. [`sheet`]: what is in our textures,
 //!   [`listing`]: what was drawn, [`figures`]: what the player's panel shows of it, [`crash`]: what the card was at when it stopped, [`driver`]: what the driver does about pipelines,
 //!   [`broken`]: those its compiler crashes on.
+/// What the card can do, in one line for the log: the usual engine's own look at it.
+#[path = "../../../../../crates/leonida-gpu/src/abilities.rs"]
+mod abilities;
 pub(crate) mod advisor;
 mod ahead;
 mod alike;

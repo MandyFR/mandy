@@ -118,7 +118,7 @@ fn begin(exe: &Path, only_prepares: bool) -> Said<u8> {
     if somebody_plays(&at.data) {
         return Err("the game is running already".into());
     }
-    let card = render::enough()?;
+    let card = render::enough(|can| println!("native: {can}"))?;
     for why in &card.passed {
         println!("native: passed over: {why}");
     }

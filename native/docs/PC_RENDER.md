@@ -46,6 +46,10 @@ without it what the processor writes goes to the card by copies ("Memory", "With
 for as well: without it the game runs with ray tracing off ("Light without rays"). `leonida.exe` then makes programs in which every ray hits nothing
 (`nvidia-32-without-rays`), as such a card refuses one that traces, whatever else the program does.
 
+Each card that is asked has one line before it is judged, in the words of the usual engine (`abilities.rs`, one file for both): its driver's version, what it
+has and what it lacks, with 64-bit atomics on typed images and doubles among the questions. "It lacks" is what the driver says: a no may also mean a driver from
+before the question. "Not answered" is a question this Windows' Direct3D does not know. Nothing is decided by that line.
+
 Where Windows or the driver has no such heaps, NVIDIA's driver may still make them through NVAPI (`cvv.rs`, setting `nvapi_cvv = on`, `LEONIDA_NATIVE_CVV=1`; from the
 next start). It is asked only if the setting is on, and is good enough if it shows the processor more than 256 MiB, which is what a card without resizable
 BAR shows. Those heaps then are what the renderer's memory for the processor is placed in. The log's `space:` line says how much of the
