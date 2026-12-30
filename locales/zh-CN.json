@@ -579,6 +579,7 @@
         "notice.save.unread": "有一个存档暂时无法读取。它没有丢失：请重新启动游戏。",
         "notice.prepare.gave_up": "两次尝试后，着色器仍未能在此电脑上准备好：游戏会卡顿。",
         "notice.prepare.try_again": "请更新显卡驱动，或在启动器中清除着色器缓存，然后重新启动。",
+        "notice.prepare.goes_on": "并非所有着色器都已准备好：游戏可能会卡顿。下次启动时会继续。",
         "notice.rt.not_started": "光线追踪没有启动：光照和反射会显示错误。",
         "notice.rt.nothing_built": "光线追踪已运行，但没有场景：光照和反射会显示错误。",
         "notice.rt.send_logs": "如果再次出现，请把日志发给我们（启动器，Log，日志文件夹）。",

@@ -578,6 +578,7 @@
         "notice.save.unread": "有一個存檔暫時無法讀取。它沒有遺失：請重新啟動遊戲。",
         "notice.prepare.gave_up": "兩次嘗試後，著色器仍未能在此電腦上準備好：遊戲會卡頓。",
         "notice.prepare.try_again": "請更新顯示卡驅動程式，或在啟動器中清除著色器快取，然後重新啟動。",
+        "notice.prepare.goes_on": "並非所有著色器都已準備好：遊戲可能會卡頓。下次啟動時會繼續。",
         "notice.rt.not_started": "光線追蹤沒有啟動：光照和反射會顯示錯誤。",
         "notice.rt.nothing_built": "光線追蹤已執行，但沒有場景：光照和反射會顯示錯誤。",
         "notice.rt.send_logs": "如果再次出現，請把記錄檔傳給我們（啟動器，Log，記錄資料夾）。",

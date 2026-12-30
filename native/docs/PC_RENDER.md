@@ -912,7 +912,7 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
     (`...-pipelines.log`), and each one that follows a crash has another.
   * **When the driver's compiler crashes** it takes that process with it (`broken.rs`). What is written by then stays. In the shared page each thread also
     notes the name of what it compiles, and that outlives the process; so whoever started it starts another, which first makes what was in hand then,
-    one at a time. A pipeline it crashes on alone, too, goes on a list, `broken.txt` beside the blobs, with its name and programs, and the log says so. What is on the list
+    one at a time. A pipeline it crashes on alone, too, goes on a list, `broken-2.txt` beside the blobs, with its name and programs, and the log says so. What is on the list
     is not compiled, here or in play: what draws or computes with it is left out, as with one the driver refuses. The names are those of the
     blobs and the list begins with the same card, driver and build of Direct3D, so with another driver or another program everything is tried again.
     One the driver refuses after more than a minute goes on the list, too: a driver took all of the PC's memory and minutes over a program of ours, at
@@ -934,13 +934,53 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
     (The longest of 1,043 pipelines that players' draws waited for was there after 3.3 seconds.)
     After 30 crashes, or three in a row that brought nothing, it is over, and the next start goes on there. Only an end by an error of
     Windows' (0xc...) is a crash; one that was ended from outside is none.
+  * **When the compiler does not come back** from a pipeline, nobody can stop it but by ending its process, and the step stood still at the last few for good
+    (`stuck.rs`). There are two cases. For five minutes the process, all threads together, takes less than a second of the processor while something is being
+    made: then no compiler is at work, on however slow a PC. That counts as a crash (0xc00000b5): the pipeline is made alone, and goes on the list if it ends
+    so again. With more than three such pipelines the step is over, and the next start goes on. (What is noted of the others counts on meanwhile, as below: from
+    the seventh on they are the game's, and each holds one of its threads for good. No driver was seen to do that over so many.)
+    Or the driver works. Then nobody can tell one that goes round for ever from a slow PC, so such a pipeline never goes on the list. As long as others are
+    done beside it, it is waited for. When none at all was done for 46 minutes, the process ends (0xc0000120), and what was in hand is the game's: it counts as
+    what cannot be made here; in play the driver may take as long as it wants (draws wait up to five seconds each until it has been at it for half a minute, then none does), and once it is there it is kept. (The longest a driver was ever
+    seen to take over one is 924 seconds, with Vulkan; with Direct3D it was 37, and 15 in this step. 46 minutes are three times the longest.)
+    When others have all processors, the process that compiles takes nothing either. So a look that comes late (the one who looks has the same rank as those
+    who compile) is not counted as rest.
+    Meanwhile nobody sits before a bar that stands still: when nothing was made for two minutes, the window says that the driver is at the same one, for
+    how long, and that one need not wait, for what is done is kept. It opens then also where the launcher shows the bar, which has no button to play without
+    the rest. When it stood still for two hours in all, with one more done now and then, the game begins without the rest, as with that button.
+    And after those two minutes what is being made is written into `slow.txt` beside the blobs, by name and programs: whether the player goes, the launcher ends
+    it all or the power fails, the next start does not stand at the same place. It makes those once more, but behind all others: a PC that was only slow is done
+    then, and a driver that waits for good is found. What is noted a second time ("(twice)") is the game's, and no start begins with it before play again, with
+    this driver. So is what had its 46 minutes. When all are made that can be, only the notes of those left to the game stay.
   * **When the card is lost** (Windows starts its driver again, or another program brings it down) nothing can be made any more, and every pipeline that is
     left fails at once. Up to 2.2.4 those counted as ones that cannot be made: the step said that all was compiled, no later start looked again, and they
     were compiled in play until another driver came. Now the process ends (0x887a0005), also while it still looks for what is missing, as it does where
-    the driver finds no memory for a pipeline (0xc000012d; only where the PC had little left at some time since that pipeline was begun, for a driver may
-    say so of one it merely failed on). Another goes on after five seconds, longer each time none was made, or once the PC has memory again (a minute at the most), with
-    what was in hand made alone, as behind a crash. A card that is lost whatever is made ends the step after three processes. `ready-<number>.bin` has
-    another first word since, so that every PC looks once more whether something is missing.
+    the driver finds no memory for a pipeline (0xc000012d; only where the PC had less than 2 GiB left at some time since that pipeline was begun, for a driver
+    may say so of one it merely failed on). Another goes on after four seconds (8, 16, 30 and 30 where none was made), or once the PC has memory again (a start waits a minute for that in all, and only once it has made something), with
+    what was in hand made alone, as behind a crash.
+    But another program may have brought the card down, and all threads lose it together. So a pipeline goes on the list for it only when the card was lost
+    twice while nothing else was made, and is there again behind that. One that was made before tells that, made once more before the suspects each time; where none is there yet,
+    one that is no suspect. (Or the driver refuses all that are left, or nothing at all is there or left, and the next process got its device.) Until then nothing
+    is written. One there is no memory for alone either is not listed, and the game makes it in play. The other processes of that start pass it over (else each
+    would begin with the same ones again, and with more of them than threads none would come to the others). But such a start is no whole one: the next looks
+    again and tries them once more, the player reads that it helps to close other programs, and the old list below stays. A card that is lost whatever is made ends the step after five processes. `ready-<number>.bin` has
+    another first word since, so that every PC looks once more whether something is missing. The list of what
+    the driver crashes on begins anew as well, in `broken-2.txt`: up to 2.2.5 one loss was enough for `broken.txt`, or a PC without memory, and nobody can tell
+    which of its lines are such. The step does not read the old one; what crashes the driver is found again. But the game leaves out what is on it until a step
+    has gone through everything (it may be cut short, or not be wanted): then the old list is deleted.
+  * **Where this step differs from the other renderer's** (`apps/leonida/src/warm.rs`, `docs/pipeline-recipes.md`). The same in both: five processes in a row
+    that made nothing are the most, with 4, 8, 16, 30 and 30 seconds before the next; "no memory" is believed under 2 GiB; a start that was short of memory
+    is no failure, and the next one goes on.
+
+    | | The other renderer | This one | Why |
+    |---|---|---|---|
+    | The most in one start | 20 losses of the card, 20 times without memory (all within 30 s are one) | 30 ends of any kind | There up to 16 processes lose the card together, here there is one. |
+    | No memory for one alone | tried twice | tried once | Before that one this step waits for memory, if it has made any at this start; a minute in all. The processes behind it pass over what was tried alone. |
+    | A PC that never has the memory | after three starts in a row that made nothing the game begins without the list, until half as much again is free | each start tries what is left once more, each alone, and does not wait for memory if it made nothing | Here nobody counts the starts. |
+    | An allocation of our own that fails | not the pipeline's fault under 2 GiB | a crash: made alone, listed if it fails there as well | There what the process said is read, here only how it ended. |
+    | Listed for a lost card | out until the next start makes it, for good after the second such start | for good, with this driver | Once all is there no start here goes through the pipelines any more; there each one that has any to make does. |
+    | Gives the whole list up | after two failed starts | never | Here it takes two seconds to see what is missing, and the window has a button to play. |
+    | A compile that does not come back | ended after 180 s and listed; 20 minutes with none done end the start | 5 minutes without the processor: listed. At work: 46 minutes with none done, then the game's, on no list for crashes. What it stood at for 2 minutes comes last at the next start, and is the game's if it stands there again | There a process makes one at a time, so its silence is that pipeline's. Here an end of the process costs what all threads are at. |
   * How far it is goes by what is left to do and not by how many: a pipeline whose two programs the driver has just had takes it 3 ms, the first of a pair
     220 on average and one of the large programs of compute 15 seconds. The driver's time goes with the length of a program's code
     (`Pipelines::work`: so many milliseconds for each KiB, by kind), and what is expected this way was within 5 % of what it took.

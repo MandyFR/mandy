@@ -576,6 +576,7 @@
         "notice.save.unread": "Bir kayıt şu an okunamıyor. Kaybolmadı: oyunu yeniden başlatın.",
         "notice.prepare.gave_up": "Shader'lar bu bilgisayarda iki denemede de hazırlanamadı: oyun takılacak.",
         "notice.prepare.try_again": "Ekran kartı sürücüsünü güncelleyin ya da shader önbelleğini temizleyip oyunu yeniden açın.",
+        "notice.prepare.goes_on": "Shader'ların hepsi hazır değil: oyun takılabilir. Sonraki açılış kaldığı yerden sürer.",
         "notice.rt.not_started": "Işın izleme başlamadı: ışık ve yansımalar yanlış görünecek.",
         "notice.rt.nothing_built": "Işın izleme çalışıyor ama sahnesi yok: ışık ve yansımalar yanlış görünecek.",
         "notice.rt.send_logs": "Tekrarlarsa günlükleri bize gönderin (başlatıcı, Log, günlük klasörü).",

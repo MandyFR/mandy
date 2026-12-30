@@ -576,6 +576,7 @@
         "notice.save.unread": "A save cannot be read now and is not shown. It is not lost: start the game again.",
         "notice.prepare.gave_up": "The shaders could not be prepared on this PC, after two tries: the game will stutter.",
         "notice.prepare.try_again": "Update the graphics driver or clear the shader cache in the launcher, then restart.",
+        "notice.prepare.goes_on": "Not all shaders are ready: the game can stutter. The next start goes on with them.",
         "notice.rt.not_started": "Ray tracing did not start: light and reflections will look wrong.",
         "notice.rt.nothing_built": "Ray tracing runs but has no scene: light and reflections will look wrong.",
         "notice.rt.send_logs": "If it comes back, send us the logs (launcher, Log, logs folder).",
