@@ -104,6 +104,17 @@ impl Default for WatchdogState {
     }
 }
 
+impl WatchdogState {
+    fn observe_clock(&mut self, second: i32, now: Instant) -> bool {
+        if second != self.last_clock_sec_key {
+            self.last_clock_sec_key = second;
+            self.last_clock_adv_at = Some(now);
+        }
+        self.last_clock_adv_at
+            .is_some_and(|t0| now.saturating_duration_since(t0) < CLOCK_RUNNING_WINDOW)
+    }
+}
+
 static WATCHDOG: OnceLock<Mutex<WatchdogState>> = OnceLock::new();
 
 fn watchdog() -> &'static Mutex<WatchdogState> {
@@ -971,7 +982,6 @@ extern "system" fn hook_update_dynamic() {
         let now = Instant::now();
         let on_mission = get::<u8>(t.g(g.on_mission_flag));
         let active_presets = get_active_preset_count(t);
-        let clock_paused = get::<u8>(t.g(g.clock_paused_flag));
         let force_type = get::<i32>(t.g(g.force_type_idx));
         let over_type = get::<i32>(t.g(g.over_type_idx));
         let pers_after = get::<u8>(t.g(g.persist_after_over));
@@ -998,14 +1008,7 @@ extern "system" fn hook_update_dynamic() {
             wd.last_tick_at = Some(now);
 
             let sec_key = clk.hour * 3600 + clk.minute * 60 + clk.second;
-            if sec_key != wd.last_clock_sec_key {
-                wd.last_clock_sec_key = sec_key;
-                wd.last_clock_adv_at = Some(now);
-            }
-            let clock_running = clock_paused == 0
-                && wd
-                    .last_clock_adv_at
-                    .is_some_and(|t0| now.saturating_duration_since(t0) < CLOCK_RUNNING_WINDOW);
+            let clock_running = wd.observe_clock(sec_key, now);
 
             if (wd.prev_on_mission != 0 && on_mission == 0)
                 || (wd.prev_active_presets > 0 && active_presets == 0)
@@ -1289,6 +1292,17 @@ pub(super) fn install(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::{AT, AtomicUsize, Ordering, install_all_atomic, parse_enabled};
+
+    #[test]
+    fn weather_clock_runs_when_the_second_changed_recently() {
+        let start = super::Instant::now();
+        let window = super::CLOCK_RUNNING_WINDOW;
+        let mut state = super::WatchdogState::default();
+        assert!(state.observe_clock(86_399, start));
+        assert!(state.observe_clock(86_399, start + window / 2));
+        assert!(!state.observe_clock(86_399, start + window));
+        assert!(state.observe_clock(0, start + window));
+    }
 
     /// The fixes are opt-in: unset, and everything but `1`, leaves the title
     /// exactly as it is.
