@@ -2159,6 +2159,47 @@ fn the_titles_processor_finds_what_the_card_wrote() {
     unsafe { VirtualFree(own as *mut _, 0, MEM_RELEASE) }.expect("freed");
 }
 
+/// The phone's photo is an item of the engine's. Where targets rest packed (AMD's cards), its level alone is unpacked for the copy, and packed again.
+#[test]
+fn a_photo_is_unpacked_before_the_processor_reads_it() {
+    use windows::Win32::System::Memory::*;
+    for near in [false, true] {
+        let mut card = super::super::layouts::tests::Follower::new();
+        let Some(gpu) = Gpu::get() else { return };
+        let Some(mut d) = Desk::with(gpu, "a photo", &[], &[], near, Some(card.list.clone())) else { return };
+        // SAFETY: memory of our own, given back below.
+        let own = unsafe { VirtualAlloc(None, 1 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(own, 0);
+        let (photo, api, shape) = d.texture(28, TARGET, 2, false, 0x9_0000_0000);
+        let t = d.r.textures.of(api, &shape).expect("a target");
+        assert_eq!(t.near, near);
+        card.has_new("photo", &t);
+        let item = d.m.take(0x60);
+        put(item + 0x18, (own + 16).next_multiple_of(512));
+        put(item + 0x24, 2048u32);
+        put(item + 0x30, photo);
+        put(item + 0x40, [1u32, 0]);
+        put(item + 0x50, own + 16);
+        put(item + 0x58, 512u32);
+        // SAFETY: the context's thread, a list that only writes down what it is told, and an item as the engine's.
+        unsafe { d.rec.copy_item(item) };
+        d.rec.end();
+        assert_eq!(d.r.textures.counts.rows.load(Relaxed), 1, "{}", d.r.line());
+        card.follow();
+        assert_eq!(card.wrong, Vec::<String>::new(), "near: {near}");
+        let [packed, open] = [D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON, D3D12_BARRIER_LAYOUT_COMMON].map(|l| l.0 as u64);
+        assert_eq!(card.lies("photo"), [if near { packed } else { open }; 2]);
+        let level = |call: &&String| call.contains("photo [[1, 1], [0, 1], [0, 1]]");
+        let (opens, closes) = (format!("/{packed:x} -> "), format!("/{open:x}"));
+        let turns: Vec<bool> = card.calls.iter().filter(level).map(|c| c.contains(&opens) && c.ends_with(&closes)).collect();
+        assert_eq!(turns, if near { vec![true, false] } else { Vec::new() }, "near: {near}: {:?}", card.calls);
+        d.quiet();
+        drop(d);
+        // SAFETY: our own allocation, which nothing uses any more.
+        unsafe { VirtualFree(own as *mut _, 0, MEM_RELEASE) }.expect("freed");
+    }
+}
+
 #[path = "device_tests.rs"]
 mod device;
 

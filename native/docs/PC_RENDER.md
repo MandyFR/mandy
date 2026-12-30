@@ -796,7 +796,7 @@ barriers (`Recorder::aside`: the upscalers, Ray Reconstruction, the filters of f
 Intel's and NVIDIA's libraries can begin with, and give them back in it. Frame Warp is given the title's finished picture in the window's list, which has no
 tracker: `layouts::lay_open` does it there. Who generates pictures is given copies of ours, which rest in `COMMON`; they are copied on the graphics
 queue. Should a list for a compute queue come all the same, the log has a warning ("a list for a compute queue, though async compute is off"). Not by itself under
-Wine, where somebody else decides what a layout means. `LEONIDA_NATIVE_RENDER_NEAR=0` leaves everything in `COMMON`, `=1` does it with any maker's card, to compare the two; the log says at the start which it is.
+Wine, where somebody else decides what a layout means. `LEONIDA_NATIVE_RENDER_NEAR=0` leaves everything in `COMMON`, `=1` does it with any maker's card, to compare the two; the log says at the start which it is. What the engine's processor reads (the phone's photos) is unpacked for the copy, one part at a time (`transfer.rs`, `rows_to`), and packed again behind it.
 
 ## The recorder
 

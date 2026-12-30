@@ -479,7 +479,8 @@ impl Recorder {
     }
 
     /// Rows of a texture of ours into the title's memory at `address`: the card's copy, once the memory is shown to it.
-    /// (`shown`: whether it is.)
+    /// (`shown`: whether it is.) An AMD card keeps what it drew packed where that rests, and the processor reads plain rows: the phone's photos came
+    /// out near black, in a fine grid, on an RX 7600. So the part is laid open for the copy, which unpacks it.
     fn rows_to(&self, list: &ID3D12GraphicsCommandList7, t: &Tex, part: u32, rows: Rows, shown: Result<bool, String>) -> Result<(), String> {
         let (r, Rows { address, bytes, footprint }) = (self.shared(), rows);
         match shown {
@@ -493,8 +494,11 @@ impl Recorder {
         }
         let to = Spot { resource: buffer.clone(), rows: Some(D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: at, Footprint: footprint }), part: 0 };
         let from = Spot { resource: t.resource.clone(), rows: None, part };
+        let one = Some(Range::one(part, t.title.mips.max(1), t.title.slices()));
+        super::super::layouts::lay_open_part(list, t, one, true);
         // SAFETY: a texture at home, rows inside a live buffer over the title's memory.
         unsafe { list.CopyTextureRegion(&to.api(), 0, 0, 0, &from.api(), None) };
+        super::super::layouts::lay_open_part(list, t, one, false);
         r.textures.counts.rows.fetch_add(1, Relaxed);
         r.textures.counts.row_bytes.fetch_add(bytes, Relaxed);
         Ok(())
