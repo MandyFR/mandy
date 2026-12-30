@@ -94,7 +94,8 @@ unsafe extern "system" fn create(
 ) -> HANDLE {
     let at = Box::into_raw(Box::new(Begins { routine, own }));
     // Calculate draws before CreateThread: the thread may start immediately and modify/free `own`.
-    let draws = HOLDS.load(Relaxed) && super::base() != 0 && draws(super::base(), routine.map_or(0, |r| r as usize), own as usize);
+    // SAFETY: `draws` only reads the engine's own tables, as the old call after `CreateThread` did.
+    let draws = HOLDS.load(Relaxed) && super::base() != 0 && unsafe { draws(super::base(), routine.map_or(0, |r| r as usize), own as usize) };
     // SAFETY: as the engine asked, with ours in front.
     unsafe {
         let thread = CreateThread(security, stack, Some(begins), at.cast(), flags, number);
@@ -315,7 +316,7 @@ mod tests {
         for thread in threads {
             unsafe {
                 WaitForSingleObject(thread, INFINITE);
-                CloseHandle(thread);
+                windows_sys::Win32::Foundation::CloseHandle(thread);
             }
         }
         
