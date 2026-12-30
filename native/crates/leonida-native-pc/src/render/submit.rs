@@ -547,7 +547,11 @@ impl Submission {
                     self.signals.wake.0,
                 )
             };
-            let limit = if asked.is_err() || self.signals.any_late() { LOOK } else { INFINITE };
+            let limit = match () {
+                () if asked.is_err() || self.signals.looks() => LOOK,
+                () if self.signals.any_late() => ASLEEP,
+                () => INFINITE,
+            };
             // SAFETY: as above.
             unsafe { WaitForSingleObject(self.signals.wake.0, limit) };
         }
@@ -818,6 +822,10 @@ struct Signals {
     all: Mutex<HashMap<u64, Signal>>,
     late: Mutex<Vec<Late>>,
     any: AtomicBool,
+    /// There is one among them that nothing wakes us for: a word in memory that others write, or copies on their way.
+    looks: AtomicBool,
+    /// The card's own writes do not wake us either (`LEONIDA_NATIVE_RENDER_WORDS_WAKE=0`, or Windows would not have it).
+    deaf: AtomicBool,
     wake: Event,
     /// `LEONIDA_NATIVE_RENDER_WAITS_THERE=0`: a queue is told to wait for what is there already as well.
     skips: bool,
@@ -841,6 +849,8 @@ impl Signals {
             all: Mutex::default(),
             late: Mutex::default(),
             any: AtomicBool::new(false),
+            looks: AtomicBool::new(false),
+            deaf: AtomicBool::new(!super::stays_on("LEONIDA_NATIVE_RENDER_WORDS_WAKE")),
             wake,
             skips: super::stays_on("LEONIDA_NATIVE_RENDER_WAITS_THERE"),
             waits: AtomicU64::new(0),
@@ -895,7 +905,13 @@ impl Signals {
         let Some((fence, _)) = self.fence(address, Some((value, by))) else { return };
         // SAFETY: a fence that lives as long as `self`.
         let _ = unsafe { queue.Signal(&fence, value) };
-        self.is_late(Late { address, value, fence, by_card: true, behind: None });
+        self.is_late(Late { address, value, fence: fence.clone(), by_card: true, behind: None });
+        // (Behind that: it may be there by now, and whoever is woken has to find it.)
+        // SAFETY: an event that lives as long as `self`, which nobody closes before the process ends.
+        if !self.deaf.load(Relaxed) && unsafe { fence.SetEventOnCompletion(value, self.wake.0) }.is_err() {
+            self.deaf.store(true, Relaxed);
+            self.look_from_now_on();
+        }
     }
 
     /// Whether the card has the word say `value` by now, and says no less later: a wait for it is over before it begins.
@@ -939,11 +955,24 @@ impl Signals {
     }
 
     fn is_late(&self, l: Late) {
+        let wakes = l.by_card && !self.deaf.load(Relaxed);
         lock(&self.late).push(l);
-        if !self.any.swap(true, Release) {
+        self.any.store(true, Release);
+        if !wakes {
+            self.look_from_now_on();
+        }
+    }
+
+    fn look_from_now_on(&self) {
+        if !self.looks.swap(true, Release) {
             // SAFETY: ours.
             let _ = unsafe { SetEvent(self.wake.0) };
         }
+    }
+
+    /// Whether words have to be looked at again and again.
+    fn looks(&self) -> bool {
+        self.looks.load(Acquire)
     }
 
     fn any_late(&self) -> bool {
@@ -989,6 +1018,7 @@ impl Signals {
             false
         });
         self.any.store(!late.is_empty(), Release);
+        self.looks.store(!late.is_empty() && self.deaf.load(Relaxed) || late.iter().any(|l| !l.by_card), Release);
     }
 
     fn line(&self) -> String {

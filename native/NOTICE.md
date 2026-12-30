@@ -1855,3 +1855,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-pc/src/render/submit.rs` (`is_there`)
 
 - After vodka-continued 1.1.6-beta.1 (`42230667`, lixonik, GPL-3.0-or-later): a wait that is over does not end a call. That a word which once fell is waited for is ours.
+
+`crates/leonida-native-pc/src/render/submit.rs` (`looks`, `deaf`)
+
+- After vodka-continued 1.1.6-beta.1 (`42230667`, `c22bc6ba`, lixonik, GPL-3.0-or-later): the card's own words wake the thread that follows the queues. Written anew.
