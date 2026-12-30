@@ -1165,7 +1165,7 @@ impl Views {
     }
 
     /// Those of `slots` that show a texture they do not keep alive, by shards: each is locked once for all of its slots, not once for every slot.
-    /// (After Tequila 11402730; origin: NOTICE.md.)
+    /// (Origin: `native/NOTICE.md`.)
     fn stale_of(&self, slots: std::ops::Range<u32>) -> Vec<u32> {
         let mut stale = Vec::new();
         for first in slots.start..slots.end.min(slots.start + SHARDS as u32) {

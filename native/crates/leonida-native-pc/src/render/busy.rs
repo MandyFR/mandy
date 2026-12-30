@@ -6,7 +6,7 @@
 //! No thread is stopped for it: Windows is asked a question or two about each. That still takes a while with some hundred threads, so a thread of its own
 //! asks, below the others' priority, and no frame waits for it.
 //!
-//! From Tequila `af6310c0` (origin: `NOTICE.md`).
+//! (Origin: `native/NOTICE.md`.)
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
