@@ -1525,8 +1525,9 @@ mod tests {
         for card in [CARD, AMDS, Card { rdna2: true, ..AMDS }, Card { rdna3: true, ..AMDS }, Card { nvidia: false, ..CARD }] {
             assert_eq!(anew_of(card, 5), 0, "{card}");
         }
-        // (The list for every card has none of them.)
-        assert!(all.iter().filter(|&&hash| ours::traced(hash)).all(|&hash| !CHANGED.iter().any(|(number, of)| *number == 6 && of(hash))));
+        // (The list for every card has none of them for their rays' sake: those of ours it names are the ones whose light was put right, [`LIGHTS`].)
+        let named = |hash| CHANGED.iter().any(|(number, of)| *number == 6 && of(hash));
+        assert!(all.iter().filter(|&&hash| ours::traced(hash)).all(|&hash| !named(hash) || LIGHTS.contains(&hash)));
     }
 
     /// A card without rays refuses a program that traces, whatever else that does: each of ours has a form whose rays all miss.

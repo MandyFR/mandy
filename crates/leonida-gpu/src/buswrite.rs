@@ -631,6 +631,10 @@ impl Writer {
         self.taking.store(true, Ordering::Release);
         let one = self.draining.lock().unwrap_or_else(|e| e.into_inner());
         let counted = in_hand.is_some() || !self.wants.lock().unwrap_or_else(|e| e.into_inner()).marks.is_empty();
+        // (Before anybody can see that it stopped, or is signalled past it.)
+        if counted {
+            self.add(TAKEN_OVER, 1);
+        }
         self.stopped.store(true, Ordering::Release);
         if let Some(bound) = in_hand {
             self.let_land(bound);
@@ -638,9 +642,6 @@ impl Writer {
         while std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.drain_left())).is_err() {}
         drop(one);
         self.taking.store(false, Ordering::Release);
-        if counted {
-            self.add(TAKEN_OVER, 1);
-        }
     }
 
     /// Once the writer is stopped (it takes no further job): waits up to
