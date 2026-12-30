@@ -27,6 +27,31 @@ const INPUTS: u64 = 128;
 const _: () = assert!(size_of::<[f32; 9]>() <= INSTANCE_AT);
 const _: () = assert!(INSTANCE_AT + size_of::<D3D12_RAYTRACING_INSTANCE_DESC>() <= INPUTS as usize);
 
+/// Three equal corners: what stands where there is nothing. D3D12 calls such a triangle degenerate, builds it as any other,
+/// and no ray hits it. (DirectX-Specs, Raytracing, "Degenerate primitives and instances". The "inactive" one of the same text,
+/// whose x is no number, will not do: of a structure with nothing but such Windows' software card makes an instance behind which
+/// it loses a real one, in some 3 of 100 builds; with a point in none of 18000.)
+pub(super) const POINT: [f32; 9] = [0.0; 9];
+
+/// The geometry of one triangle whose corners are at `at`, three floats each.
+pub(super) fn triangle(at: u64) -> D3D12_RAYTRACING_GEOMETRY_DESC {
+    D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                Transform3x4: 0,
+                IndexFormat: DXGI_FORMAT_UNKNOWN,
+                VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                IndexCount: 0,
+                VertexCount: 3,
+                IndexBuffer: 0,
+                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: at, StrideInBytes: 12 },
+            },
+        },
+    }
+}
+
 /// `LEONIDA_RT_EMPTY_TOP` (`asked`: `1` the far instance, `0` none), else whether the card is an AMD one on Windows.
 fn far_wanted_for(asked: Option<&str>, radeon: bool) -> bool {
     leonida_shader::emit::amd::switch_word(asked).unwrap_or(radeon)
@@ -47,6 +72,59 @@ fn instance(bottom: u64) -> D3D12_RAYTRACING_INSTANCE_DESC {
         _bitfield2: 0,
         AccelerationStructure: bottom,
     }
+}
+
+/// The bottom level with nothing in it but a point ([`POINT`]), for the instances of a top level that name none or one the layer
+/// does not have ([`super::INSTANCES`]): built on a list of ours and run now, before anything can name it. `apart` as in
+/// [`super::make_empty`].
+pub(super) fn bottom(host: &'static crate::host::Host, device: &ID3D12Device5, apart: bool) -> Option<ID3D12Resource> {
+    let (inputs, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, size_of_val(&POINT) as u64)?;
+    // SAFETY: the mapping of a buffer of that many bytes.
+    unsafe { std::ptr::copy_nonoverlapping(POINT.as_ptr().cast::<u8>(), data, size_of_val(&POINT)) };
+    // SAFETY: a live buffer.
+    let geometry = triangle(unsafe { inputs.GetGPUVirtualAddress() });
+    let of = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+        NumDescs: 1,
+        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: &geometry },
+        ..Default::default()
+    };
+    let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+    // SAFETY: inputs whose one description lives through the call.
+    unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&of, &mut info) };
+    let kind = (!apart).then_some(crate::heaps::Kind::Card);
+    const STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
+    let structure = super::buffer_in(kind, info.ResultDataMaxSizeInBytes, STATE, "ray tracing structure")?;
+    let scratch = super::buffer_in(
+        kind,
+        info.ScratchDataSizeInBytes.max(256),
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        "ray tracing scratch",
+    )?;
+    crate::host::name(&structure, || "host ray tracing: the bottom level with nothing in it".into());
+    let list = host.new_list().ok()?;
+    let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
+    // SAFETY: an open list of ours and live buffers, which it holds until it has run.
+    unsafe {
+        let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+            DestAccelerationStructureData: structure.GetGPUVirtualAddress(),
+            Inputs: of,
+            SourceAccelerationStructureData: 0,
+            ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
+        };
+        l4.BuildRaytracingAccelerationStructure(&desc, None);
+        list.list.ResourceBarrier(&[super::uav_barrier()]);
+    }
+    list.keep(&scratch);
+    list.keep(&inputs);
+    list.keep(&structure);
+    list.close();
+    host.execute(&[&list]);
+    if apart {
+        crate::host::settle_for_fence();
+    }
+    Some(structure)
 }
 
 /// The top level and the bottom level it names, built on a list of ours and run now; `None` where not `wanted`, or
@@ -75,21 +153,7 @@ fn build(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option<(ID
     let at = unsafe { inputs.GetGPUVirtualAddress() };
     // SAFETY: the mapping of a buffer of `INPUTS` bytes, the corners at its start.
     unsafe { std::ptr::copy_nonoverlapping(TRIANGLE.as_ptr().cast::<u8>(), data, size_of_val(&TRIANGLE)) };
-    let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
-        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-        Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
-        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
-            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
-                Transform3x4: 0,
-                IndexFormat: DXGI_FORMAT_UNKNOWN,
-                VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
-                IndexCount: 0,
-                VertexCount: 3,
-                IndexBuffer: 0,
-                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: at, StrideInBytes: 12 },
-            },
-        },
-    };
+    let geometry = triangle(at);
     let of = |kind, what| D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: kind,
         NumDescs: 1,
@@ -164,6 +228,23 @@ mod tests {
         assert!(!far_wanted_for(Some("0"), true));
         assert!(far_wanted_for(Some("1"), false));
         assert!(far_wanted_for(Some(""), true) && !far_wanted_for(Some(""), false));
+    }
+
+    /// The bottom level with nothing in it built on the machine's own card, in a piece of a heap and in a buffer of its own.
+    #[test]
+    #[ignore = "requires D3D12 with ray tracing (device test)"]
+    fn the_bottom_level_with_nothing_in_it_builds_on_the_card() {
+        let host = crate::host::host().expect("a D3D12 host");
+        let device = host.device.cast::<ID3D12Device5>().expect("ID3D12Device5");
+        for apart in [false, true] {
+            let structure = bottom(host, &device, apart).expect("the structure");
+            // SAFETY: plain questions.
+            unsafe {
+                assert_eq!(structure.GetGPUVirtualAddress() % 256, 0, "apart {apart}");
+                crate::host::settle_for_fence();
+                host.device.GetDeviceRemovedReason().expect("the card is there");
+            }
+        }
     }
 
     /// Both levels built on the machine's own card, which is kept.

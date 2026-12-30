@@ -3365,7 +3365,7 @@ pub(crate) fn log_removal_context() {
     if SAID.swap(true, Ordering::Relaxed) {
         return;
     }
-    tracing::error!("device removal: {}", removal_context());
+    tracing::error!("device removal: {}{}", removal_context(), crate::rt::told_of_instances());
     let line = match LINE.try_lock() {
         Ok(line) => line,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
