@@ -1773,3 +1773,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-sound/src/crew.rs`, `opus.rs`, `xma/voice.rs` (`haste`)
 
 - After clancy-larp v3.1.11 (`4dd41feb`, ka1qux, GPL-3.0-or-later): a voice with less than a frame in hand, and a packet the engine asks for in vain, wake another thread.
+
+`crates/leonida-native-input/src/keys.rs` (`GAME_KEYS`)
+
+- After clancy-larp v3.1.11 (`4dd41feb`, ka1qux, GPL-3.0-or-later): the keys Windows names after a pad's buttons are not the keyboard's.
