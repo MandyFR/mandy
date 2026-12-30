@@ -1822,3 +1822,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-pc/src/render/rays.rs` (`traceable`)
 
 - After vodka-continued 1.1.6-beta.1 (`07e64c6a`, Eduard Suroviy, GPL-3.0-or-later): only a built structure of instances is bound for rays to be traced through.
+
+`crates/leonida-native-pc/src/render/space.rs`, `views.rs` (the maps by address and by slot)
+
+- After vodka-continued 1.1.6-beta.1 (`ac84e0fe`, lixonik, GPL-3.0-or-later): these maps take the short sum we had for others, and the highest record's number is read before it is written.

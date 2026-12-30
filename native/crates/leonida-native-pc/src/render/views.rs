@@ -482,7 +482,7 @@ pub(crate) struct Views {
     shapes: Shapes,
     described: Samplers,
     /// The slots that show textures of the files' kind. Such a texture is ours as soon as something is copied into it.
-    shows: Box<[Mutex<HashMap<u32, Shown>>]>,
+    shows: Box<[Mutex<Map<u32, Shown>>]>,
     /// Views of textures of ours nothing was done with so far, by the object: their slots show nothing.
     unborn: Mutex<Map<usize, Vec<Unborn>>>,
     /// The views of the textures of ours that are there, by the object: some are to look again when what they show came or went
@@ -492,7 +492,7 @@ pub(crate) struct Views {
     empty: Mutex<Map<usize, Arc<Tex>>>,
     /// Counts each slot's writes: what a thread brings for an older one is let go.
     turns: Box<[AtomicU32]>,
-    keeps: Box<[Mutex<HashMap<u32, Keep>>]>,
+    keeps: Box<[Mutex<Map<u32, Keep>>]>,
     /// What was written over, until no list reads it.
     old: Mutex<VecDeque<(u64, Keep)>>,
     frame: AtomicU64,
@@ -562,12 +562,12 @@ impl Views {
             vacant: Mutex::default(),
             shapes: Shapes::new(SHAPES),
             described: Samplers::new(),
-            shows: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
+            shows: (0..SHARDS).map(|_| Mutex::new(Map::default())).collect(),
             unborn: Mutex::default(),
             seen_in: Mutex::default(),
             empty: Mutex::default(),
             turns: (0..TITLE).map(|_| AtomicU32::new(0)).collect(),
-            keeps: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
+            keeps: (0..SHARDS).map(|_| Mutex::new(Map::default())).collect(),
             old: Mutex::new(VecDeque::new()),
             frame: AtomicU64::new(0),
             went: AtomicU64::new(0),
@@ -1155,7 +1155,7 @@ impl Views {
     }
 
     /// Whether `kept`, which is the slot's shard, has what the slot shows.
-    fn keeps_shown(&self, slot: u32, kept: &HashMap<u32, Keep>) -> bool {
+    fn keeps_shown(&self, slot: u32, kept: &Map<u32, Keep>) -> bool {
         let is = |r: &ID3D12Resource| r.as_raw() as usize == self.stands_in[slot as usize].load(Acquire);
         match kept.get(&slot) {
             Some(Keep::Ours(t)) => is(&t.resource) || t.twins().is_some_and(|t| t.of.iter().flatten().any(is)),
@@ -1203,7 +1203,10 @@ impl Views {
     /// As [`Self::read`].
     pub(crate) unsafe fn record(&self, place: u32, record: u64) {
         self.counts.records.fetch_add(1, Relaxed);
-        self.counts.highest.fetch_max(u64::from(place), Relaxed);
+        // (Every record of every thread comes by here, and hardly one is the highest so far.)
+        if u64::from(place) > self.counts.highest.load(Relaxed) {
+            self.counts.highest.fetch_max(u64::from(place), Relaxed);
+        }
         if place >= TITLE {
             self.counts.beyond.fetch_add(1, Relaxed);
             return;

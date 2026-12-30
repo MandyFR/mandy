@@ -35,7 +35,7 @@
 //! and a window's beginning is no multiple of 12. So the windows can begin one or two granules earlier as well ([`Space::on_twelve`]): a
 //! granule is 4 bytes more than a multiple of 12, and one of the three fits.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
@@ -48,6 +48,7 @@ use windows::core::{HSTRING, Interface};
 use super::cached::Cached;
 use super::card;
 use super::cvv;
+use super::fast::Map;
 use super::files;
 use super::files_card::Stretches;
 use super::mapper::{Mapper, Row};
@@ -245,9 +246,9 @@ struct Second {
     /// So many of them are for all, the rest is aside.
     shared: u32,
     /// The first of them for some granules in a row (the first one's number and how many).
-    of: HashMap<(u64, u32), u32>,
+    of: Map<(u64, u32), u32>,
     /// All of them that show a granule, each with the granules in a row it was given for.
-    at: HashMap<u64, Vec<(u32, (u64, u32))>>,
+    at: Map<u64, Vec<(u32, (u64, u32))>>,
     /// What nobody has, in granules: rows of any length that end beside each other are one again. (tikD1337's pull request 1237. By their length
     /// alone, a long game had only short ones left, and the lasting copies of constants found no room.)
     free: Stretches,
@@ -265,23 +266,23 @@ struct Backing {
     /// Heaps nothing leads to any more once the queue has come so far.
     gone: VecDeque<(u64, Heap)>,
     /// What each place in the windows shows that was ever mapped: heap and tile.
-    shown: HashMap<Place, (u32, u32)>,
+    shown: Map<Place, (u32, u32)>,
     /// Tiles with nothing in them: heap and number.
     free: BTreeSet<(u32, u32)>,
     /// Those of heaps beside the card ([`SPILL`]): dealt out only where new ones would be.
     beside: BTreeSet<(u32, u32)>,
     /// Where each granule's memory lies.
-    places: HashMap<u64, (u32, u32)>,
+    places: Map<u64, (u32, u32)>,
     /// The buffers that processor and card both use ([`Wants::Buffer`]), by address: their bytes, and how many of them begin there.
     both: BTreeMap<u64, (u64, u32)>,
     /// How many hold each granule that somebody holds.
-    held: HashMap<u64, u32>,
+    held: Map<u64, u32>,
     /// How many need the title's own memory in each granule that somebody needs it in ([`Wants`]).
-    meant: HashMap<u64, Meant>,
+    meant: Map<u64, Meant>,
     /// Granules the last holder left, and in which frame.
     leaving: VecDeque<(u64, u64)>,
     /// The last frame each of them was left in: one can be held and left again before its first turn comes.
-    left: HashMap<u64, u64>,
+    left: Map<u64, u64>,
     /// Granules that have only what [`Space::copy_for_now`] put there: some bytes of the title's, and nothing around them.
     copied: BTreeSet<u64>,
 }
@@ -677,7 +678,7 @@ impl Second {
     fn new(from: u64, granules: u32, aside: u32) -> Second {
         let shared = granules - aside;
         let (free, aside) = (Stretches::of(shared.into()), Stretches::between(shared.into(), aside.into()));
-        Second { from, granules, shared, of: HashMap::new(), at: HashMap::new(), free, aside }
+        Second { from, granules, shared, of: Map::default(), at: Map::default(), free, aside }
     }
 
     /// For memory of ours: from what is for all while there is some.
@@ -743,15 +744,15 @@ impl Space {
                 vacant: BTreeSet::new(),
                 empty: VecDeque::new(),
                 gone: VecDeque::new(),
-                shown: HashMap::new(),
+                shown: Map::default(),
                 free: BTreeSet::new(),
                 beside: BTreeSet::new(),
-                places: HashMap::new(),
-                held: HashMap::new(),
-                meant: HashMap::new(),
+                places: Map::default(),
+                held: Map::default(),
+                meant: Map::default(),
                 both: BTreeMap::new(),
                 leaving: VecDeque::new(),
-                left: HashMap::new(),
+                left: Map::default(),
                 copied: BTreeSet::new(),
             }),
             mapper: if copies { Mapper::with_copies(device) } else { Mapper::new(device) }?,
