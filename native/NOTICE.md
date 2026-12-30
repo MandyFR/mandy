@@ -1810,3 +1810,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-loader/src/detour.rs` (`hooked_at`), `crates/leonida-native-input/src/engine.rs` (`install`)
 
 - After Darner (`25cf2a44`, GPL-3.0-or-later), by way of Suspect 3.2.1 (`1076cd5`, DKSus17, GPL-3.0): a mod's hook on the game's controllers gives way to ours.
+
+`crates/leonida-native-input/src/menumouse.rs` (`on_menu_pad_press`)
+
+- After vodka-continued 1.1.6-beta.1 (`4594a387`, Sinkleberg, GPL-3.0-or-later): a pad pressed on a menu ends the mouse's clicks and wheel there.

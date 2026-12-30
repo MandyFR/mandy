@@ -157,6 +157,15 @@ pub(super) fn cancel() {
     lock(&UI).sync(UiMode::None);
 }
 
+/// Somebody presses a pad on a menu: what is left of the mouse's clicks and wheel there goes, for a click that comes late would confirm what the pad has
+/// selected since. (The buttons the wheel itself makes do not come here.)
+pub(super) fn on_menu_pad_press() {
+    let mut ui = lock(&UI);
+    if ui.mode == UiMode::Menu {
+        *ui = Ui { mode: UiMode::Menu, last_xy: ui.last_xy, ..Default::default() };
+    }
+}
+
 /// Real host gamepad input arrived: yield the map cursor back to the controller
 /// immediately so a resting Windows cursor never blocks gamepad map navigation.
 pub(super) fn on_pad_activity() {
@@ -610,6 +619,27 @@ mod tests {
         assert_eq!([after(&mut ui, 300), after(&mut ui, 316)], [B, 0]);
         ui.pulse(B);
         assert_eq!(after(&mut ui, 5000), 0);
+    }
+
+    #[test]
+    fn a_pad_pressed_on_a_menu_ends_what_the_mouse_began_there() {
+        let mut had = std::mem::replace(&mut *lock(&UI), Ui { mode: UiMode::Menu, ..Default::default() });
+        let began = |ui: &mut Ui| {
+            ui.pulse(A);
+            (ui.wheel_steps, ui.wheel_now, ui.rmb) = (3, Some((true, Instant::now())), true);
+        };
+        let left = |ui: &Ui| (ui.pulses.len(), ui.wheel_steps, ui.wheel_now.is_some(), ui.rmb);
+        began(&mut lock(&UI));
+        on_menu_pad_press();
+        let ends = (left(&lock(&UI)), lock(&UI).mode);
+        // What the mouse does next counts, and on the map a pad goes another way ([`on_pad_activity`]).
+        began(&mut lock(&UI));
+        let again = left(&lock(&UI));
+        lock(&UI).mode = UiMode::Map;
+        on_menu_pad_press();
+        let map = left(&lock(&UI));
+        std::mem::swap(&mut *lock(&UI), &mut had);
+        assert_eq!((ends, again, map), (((0, 0, false, false), UiMode::Menu), (1, 3, true, true), (1, 3, true, true)));
     }
 
     #[test]
