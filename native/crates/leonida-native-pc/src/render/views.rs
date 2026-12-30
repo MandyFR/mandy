@@ -173,6 +173,20 @@ fn by_kind() -> bool {
     *IS.get_or_init(|| std::env::var("LEONIDA_NATIVE_RENDER_NOTHING_BY_KIND").map_or(true, |v| v.trim() != "0"))
 }
 
+fn empty_uav_words(dimension: u32, texture_format: Option<u32>) -> [u32; 10] {
+    let mut w = [0u32; 10];
+    (w[0], w[1]) = (texture_format.unwrap_or(28), dimension);
+    match dimension {
+        decode::BUFFER => (w[0], w[4], w[8]) = (39, 1, 1),
+        3 | 5 | 8 => w[4] = 1,
+        2 | 4 => {}
+        6 if texture_format.is_some() => {}
+        7 if texture_format.is_some() => w[3] = 1,
+        _ => w[1] = 4,
+    }
+    w
+}
+
 /// A heap by its numbers.
 struct Heap {
     heap: ID3D12DescriptorHeap,
@@ -458,6 +472,9 @@ pub(crate) struct Views {
     slots: Arc<[Slot]>,
     /// The texture whose view stands in a persistent slot, by its interface's address (0: none), whether the slot keeps it or not.
     stands_in: Box<[AtomicUsize]>,
+    /// The format (upper 16 bits) and dimension (lower 16 bits) of each persistent texture UAV.
+    /// Allocated only for the empty UAV experiment.
+    texture_uavs: Box<[AtomicU32]>,
     /// Places that borrow another's slot, whose own shows a texture yet, and since which frame.
     vacant: Mutex<Vacant>,
     places: Places,
@@ -511,6 +528,9 @@ impl Views {
         let copies = space.near(COPIES)?;
         let slots = slots::slots(SLOTS);
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        let keep_empty_uav = std::env::var("LEONIDA_NATIVE_RENDER_KEEP_EMPTY_UAV")
+            .is_ok_and(|value| value.trim() == "1");
+        let tracked_uavs = if keep_empty_uav { TITLE } else { 0 };
         let v = Arc::new(Views {
             device: device.clone(),
             seen: Heap::new(device, kind, SLOTS, true)?,
@@ -523,6 +543,7 @@ impl Views {
             places: Places::new(TITLE, slots.clone()),
             slots,
             stands_in: (0..TITLE).map(|_| AtomicUsize::new(0)).collect(),
+            texture_uavs: (0..tracked_uavs).map(|_| AtomicU32::new(0)).collect(),
             vacant: Mutex::default(),
             shapes: Shapes::new(SHAPES),
             described: Samplers::new(),
@@ -631,18 +652,19 @@ impl Views {
         if !unordered || !by_kind() {
             return self.null(slot, dimension.clamp(1, 10));
         }
+        self.empty_uav(slot, dimension, None);
+    }
+
+    fn empty_uav(&self, slot: u32, dimension: u32, texture_format: Option<u32>) {
         self.says(slot, 0, 0, 0, 0);
-        let mut w = [0u32; 10];
-        (w[0], w[1]) = (28, dimension);
-        match dimension {
-            decode::BUFFER => (w[0], w[4], w[8]) = (39, 1, 1),
-            3 | 5 | 8 => w[4] = 1,
-            2 | 4 => {}
-            _ => w[1] = 4,
-        }
+        let w = empty_uav_words(dimension, texture_format);
+        let desc = as_desc::<D3D12_UNORDERED_ACCESS_VIEW_DESC, 10>(&w);
         for h in [&self.plain, &self.seen] {
             // SAFETY: a view of nothing in our own heap.
-            unsafe { self.device.CreateUnorderedAccessView(None, None, Some(&as_desc::<D3D12_UNORDERED_ACCESS_VIEW_DESC, 10>(&w)), h.at(slot)) };
+            unsafe { self.device.CreateUnorderedAccessView(None, None, Some(&desc), h.at(slot)) };
+        }
+        if texture_format.is_some() {
+            self.remember_texture_uav(slot, &w);
         }
     }
 
@@ -684,6 +706,9 @@ impl Views {
     fn says(&self, slot: u32, va: u64, short: u32, shift: u32, stride: u32) {
         if let Some(stands) = self.stands_in.get(slot as usize) {
             stands.store(0, Release);
+        }
+        if let Some(view) = self.texture_uavs.get(slot as usize) {
+            view.store(0, Relaxed);
         }
         let s = &self.slots[slot as usize];
         // (The lists are memory of the card's, written a word here and a word there. Nearly always they have these two already.)
@@ -958,8 +983,17 @@ impl Views {
             }
         }
         self.says(slot, 0, 0, 0, 0);
+        if unordered && let Some(words) = words {
+            self.remember_texture_uav(slot, words);
+        }
         if let Some(stands) = self.stands_in.get(slot as usize) {
             stands.store(resource.as_raw() as usize, Release);
+        }
+    }
+
+    fn remember_texture_uav(&self, slot: u32, words: &[u32; 10]) {
+        if let Some(view) = self.texture_uavs.get(slot as usize) {
+            view.store((words[0] << 16) | words[1], Relaxed);
         }
     }
 
@@ -1062,9 +1096,20 @@ impl Views {
         // (Until this had it, the engine may have given the place a view of its own, which lists read, and had it borrow again: it has a new time then.)
         let anew = self.vacant.lock().unwrap_or_else(|e| e.into_inner()).since.contains_key(&place);
         if self.of(place) != place && !anew {
-            self.turn(place, None);
-            self.null(place, 4);
+            self.clear_kept_view(place);
             self.counts.vacated.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Releases the resource and preserves the type of a writable texture view when the experiment is on.
+    /// The caller holds the lock for the slot.
+    fn clear_kept_view(&self, slot: u32) {
+        self.turn(slot, None);
+        let view = self.texture_uavs.get(slot as usize).map_or(0, |view| view.load(Relaxed));
+        if view == 0 {
+            self.null(slot, 4);
+        } else {
+            self.empty_uav(slot, view & 0xffff, Some(view >> 16));
         }
     }
 
@@ -1168,8 +1213,7 @@ impl Views {
             let _making = self.places.making(slot);
             // (Somebody may have written another view there meanwhile.)
             if shard(slot).get(&slot).is_some_and(is) {
-                self.turn(slot, None);
-                self.null(slot, 4);
+                self.clear_kept_view(slot);
             }
         }
         let gone: VecDeque<_> = {
@@ -1413,6 +1457,7 @@ impl Views {
         let Some((view, part)) = tex.view(words, unordered) else { return };
         match tex.viewed(unordered, part.plane) {
             Some(resource) => self.texture(slot, &resource, Some(&view), unordered),
+            None if unordered && !self.texture_uavs.is_empty() => self.empty_uav(slot, view[1], Some(view[0])),
             None => self.nothing(slot, unordered, words.map_or(4, |w| w[1].clamp(2, 10))),
         }
     }
@@ -2160,6 +2205,20 @@ fn whole_buffer(bytes: u64, unordered: bool) -> [u32; 10] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_texture_uav_keeps_its_view_format_and_dimension() {
+        let format = DXGI_FORMAT_R32_UINT.0 as u32;
+        let dimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY.0 as u32;
+        let words = empty_uav_words(dimension, Some(format));
+        let desc = as_desc::<D3D12_UNORDERED_ACCESS_VIEW_DESC, 10>(&words);
+        assert_eq!(desc.Format, DXGI_FORMAT_R32_UINT);
+        assert_eq!(desc.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE2DARRAY);
+        // SAFETY: this is the member selected by the asserted dimension.
+        assert_eq!(unsafe { desc.Anonymous.Texture2DArray.ArraySize }, 1);
+        let default_format = DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32;
+        assert_eq!(empty_uav_words(dimension, None)[0], default_format);
+    }
 
     #[test]
     fn places_the_engine_never_writes_a_sampler_to_end_at_the_edge() {
