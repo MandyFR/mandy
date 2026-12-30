@@ -119,7 +119,7 @@ pub(crate) fn say_standing(ms: u64) {
         let firsts = firsts(flights.iter().map(|&f| (f.queue, f)));
         firsts.iter().flat_map(|f| stood_in(f)).chain(firsts.iter().flat_map(|f| standing_lines(f))).collect::<Vec<_>>()
     });
-    tracing::warn!("{head}; {}", crate::outside::said());
+    tracing::warn!("{head}; {}{}", crate::outside::said(), crate::rt::told_of_instances());
     match lines {
         None => tracing::warn!("not answered: what it was given is not said, another thread holds the line"),
         Some(lines) if lines.is_empty() => tracing::warn!("not answered: no submission in the line that binds anything"),
