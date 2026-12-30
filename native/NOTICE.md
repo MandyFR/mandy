@@ -1843,3 +1843,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After Darner (`9d348036`, GPL-3.0-or-later), by way of Suspect 3.2.1 (`1076cd5`, DKSus17, GPL-3.0): what came back last goes last, and what is in use again does not
   pile up in the queue. The number for each page and the runs over several words are ours.
+
+`crates/leonida-native-pc/src/render/rays.rs` (`OfFile`, `is_of`, `file_back`), `hooks_rays.rs`
+
+- After vodka-continued 1.1.6-beta.1 (`02f5dba5`, `60cd241d`, Eduard Suroviy, GPL-3.0-or-later): the memory of a file's structure knows whose it is.

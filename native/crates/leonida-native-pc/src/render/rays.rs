@@ -375,10 +375,32 @@ pub(super) struct Built {
     pub(super) top: bool,
 }
 
+/// What a structure of one of the game's files is known by: the record of its geometry, and where its own bytes lie in the file. The engine may copy the
+/// record; what it was copied from has the same bytes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct OfFile {
+    pub(super) record: usize,
+    pub(super) bytes: u64,
+}
+
+/// `LEONIDA_NATIVE_RAY_FILES_OWN=0`: whatever lies at the address an entry names is taken for the file's.
+fn files_own() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::stays_on("LEONIDA_NATIVE_RAY_FILES_OWN"))
+}
+
+impl OfFile {
+    fn is(self, other: OfFile) -> bool {
+        self.record == other.record || self.bytes != 0 && self.bytes == other.bytes
+    }
+}
+
 /// Memory of one structure.
 #[derive(Clone, Copy, Debug, Default)]
 struct Taken {
     len: u64,
+    /// It was taken for one of a file's.
+    file: Option<OfFile>,
     /// It lies in the stretch the engine deals out by itself.
     dealt: bool,
     built: Option<Built>,
@@ -546,6 +568,9 @@ pub(crate) struct Counts {
     pub(super) beside_full: AtomicU64,
     /// Programs that were given one that has memory, but was never built: they get the one with nothing in it.
     pub(super) early: AtomicU64,
+    /// Memory of a file's structure that was given back again, or that an entry still named when it was somebody else's or nobody's ([`Rays::is_of`]).
+    pub(super) stale: AtomicU64,
+    pub(super) renewed: AtomicU64,
     /// Rays traced where the program's table names no structure at all ([`Rays::nameless`]).
     nameless: AtomicU64,
 }
@@ -959,11 +984,16 @@ impl Rays {
 
     /// Memory for a structure: its address.
     pub(crate) fn take(&self, bytes: u64) -> Option<u64> {
+        self.take_for(bytes, None)
+    }
+
+    /// The same for one of a file's.
+    pub(super) fn take_for(&self, bytes: u64, file: Option<OfFile>) -> Option<u64> {
         match self.structures.take(bytes) {
             Ok(at) => {
                 self.counts.taken.fetch_add(1, Relaxed);
                 self.notes("taken", at, bytes);
-                self.taken().insert(at, Taken { len: bytes, ..Default::default() });
+                self.taken().insert(at, Taken { len: bytes, file, ..Default::default() });
                 Some(self.structures.va + at)
             }
             Err(_) => {
@@ -1036,6 +1066,43 @@ impl Rays {
         }
         // (A piece nobody told us of is the engine's own to give back.)
         !stretches.iter().any(|&(from, bytes)| (from..from + bytes).contains(&at))
+    }
+
+    /// Whether the memory an entry of the engine's names is still that of this file's structure.
+    pub(super) fn is_of(&self, address: u64, file: OfFile) -> bool {
+        self.holds(address) && (!files_own() || self.taken().get(&(address - self.structures.va)).and_then(|t| t.file).is_some_and(|its| its.is(file)))
+    }
+
+    /// The structure of a file goes on at another address: that one is the file's from now on.
+    pub(super) fn moves(&self, from: u64, to: u64) {
+        let [from, to] = [from, to].map(|a| a.wrapping_sub(self.structures.va));
+        let mut taken = self.taken();
+        if let Some(file) = taken.get(&from).and_then(|t| t.file)
+            && let Some(t) = taken.get_mut(&to)
+        {
+            t.file = Some(file);
+        }
+    }
+
+    /// The engine is done with the structure of a file. It names an address and no more, also one it had given back before, which is another structure's or
+    /// nobody's by now: only what is a file's goes. (What the engine takes for itself it gives back by [`Self::given_back`].) Answers as that does.
+    pub(super) fn file_back(&self, address: u64, why: &'static str) -> bool {
+        if !files_own() || !self.holds(address) {
+            return self.given_back(address, why);
+        }
+        let at = address - self.structures.va;
+        let there = self.taken().get(&at).map(|t| (t.file.is_some(), t.dealt));
+        match there {
+            Some((true, _)) => self.given_back(address, why),
+            Some((false, dealt)) => {
+                self.counts.stale.fetch_add(1, Relaxed);
+                !dealt
+            }
+            None => {
+                self.counts.stale.fetch_add(1, Relaxed);
+                !self.dealt.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(from, bytes)| (from..from + bytes).contains(&at))
+            }
+        }
     }
 
     fn notes(&self, what: &'static str, at: u64, number: u64) {
@@ -1224,7 +1291,7 @@ impl Rays {
         let [from, to] = [from, to].map(|a| a.wrapping_sub(self.structures.va));
         self.notes("made smaller at", from, self.structures.va + to);
         let mut taken = self.taken();
-        let Some((built, beside)) = taken.get(&from).map(|t| (t.built, t.beside)) else { return };
+        let Some((built, beside, file)) = taken.get(&from).map(|t| (t.built, t.beside, t.file)) else { return };
         if !taken.contains_key(&to) {
             return;
         }
@@ -1237,6 +1304,7 @@ impl Rays {
             }
             let first = t.built.is_none();
             (t.built, t.beside) = (built.map(|b| Built { small: true, ..b }), beside);
+            t.file = file.or(t.file);
             t.word = self.word(to, beside.map(|(place, _)| place as u32));
             if let Places::Processor(places) = &self.places {
                 places.put(entry(to), t.word);
@@ -1328,6 +1396,7 @@ impl Rays {
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
              {} sizes asked, {} taken, {} given back, {} without memory; geometries with nothing to build: {} by their records, {} for want of corners, beside full ones in {} structures; {} times one was named before it was built, {} times none was named; \
+             of files {} given back that were no more, {} named that were another's; \
              {}; at most in a frame since the last line: \
              {} materials (16384 fit), {} new of files; {} frames with as many new ones as may be; {} of the engine's {} MiB counted; \
              the builds work in {} buffers of {} MiB{}",
@@ -1355,6 +1424,8 @@ impl Rays {
             n(&c.beside_full),
             n(&c.early),
             n(&c.nameless),
+            n(&c.stale),
+            n(&c.renewed),
             in_words(self.left_out()),
             c.materials.swap(0, Relaxed),
             c.files_new.swap(0, Relaxed),
