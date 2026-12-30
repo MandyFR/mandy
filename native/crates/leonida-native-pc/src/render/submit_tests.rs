@@ -107,6 +107,29 @@ fn lists_the_card_is_through_with_are_begun_anew_ahead() {
     b.quiet();
 }
 
+/// Whoever shows a frame reads its depth and movements on another queue, behind this one: not before the list that copies them is with the card.
+#[test]
+fn a_frames_inputs_are_there_once_their_list_is_with_the_card() {
+    use super::super::generate::{self, Copies, Inputs};
+    let Some(b) = Bench::new() else { return };
+    const NAME: u64 = u64::MAX - 77;
+    let texture = || own_buffer(&b.gpu.device, 256).unwrap();
+    let copies = Arc::new(Copies::for_tests(texture(), texture()));
+    generate::recorded(NAME, Inputs { copies, said: generate::tests::SAID_LARGE, view: None, consumed: Default::default() });
+    let mut list = b.copy(false, 0, 1);
+    if let Order::Run(open) = &mut list {
+        open.name = NAME;
+    }
+    b.s.go(0, vec![list]);
+    assert!(generate::awaits(NAME), "its list is not with the card yet");
+    b.s.sent(0);
+    assert!(!generate::awaits(NAME));
+    let done = Arc::new(Word::default());
+    b.s.signal(0, &done, 1);
+    b.until("the batch", || done.now() == 1);
+    b.quiet();
+}
+
 /// For a game that stands still: also while somebody has a queue, and nobody is waited for.
 #[test]
 fn how_far_the_card_has_come_can_be_said() {

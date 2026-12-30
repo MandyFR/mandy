@@ -1847,3 +1847,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-pc/src/render/rays.rs` (`OfFile`, `is_of`, `file_back`), `hooks_rays.rs`
 
 - After vodka-continued 1.1.6-beta.1 (`02f5dba5`, `60cd241d`, Eduard Suroviy, GPL-3.0-or-later): the memory of a file's structure knows whose it is.
+
+`crates/leonida-native-pc/src/render/submit.rs` (`Going::names`)
+
+- After vodka-continued 1.1.6-beta.1 (`52de571f`, Eduard Suroviy, GPL-3.0-or-later): the inputs of generated frames are given out once their list is with the card.

@@ -163,6 +163,8 @@ struct Pair {
 #[derive(Default)]
 struct Going {
     group: Vec<Option<ID3D12CommandList>>,
+    /// What those lists are called ([`Open::name`]).
+    names: Vec<u64>,
     ran: Vec<(usize, Vec<u64>)>,
     notes: Vec<(u64, u32)>,
     signalled: u64,
@@ -321,9 +323,9 @@ impl Submission {
                     match list.cast::<ID3D12CommandList>() {
                         Ok(list) if kind == card.kind => {
                             super::listing::ran(open.name, which);
-                            super::generate::ran(open.name);
                             labels::went("run", which, open.name, 0);
                             g.group.push(Some(list));
+                            g.names.push(open.name);
                             g.ran.push((open.number, open.marks));
                             self.counts.ran[which].fetch_add(1, Relaxed);
                         }
@@ -369,6 +371,7 @@ impl Submission {
         }
         // SAFETY: closed lists of the queue's kind, which nobody records into before the card is through with them.
         unsafe { queue.ExecuteCommandLists(&g.group) };
+        g.names.drain(..).for_each(super::generate::ran);
         labels::went("called", which, began.elapsed().as_micros() as u64, g.group.len() as u64);
         g.group.clear();
         self.counts.calls[which].fetch_add(1, Relaxed);

@@ -753,7 +753,13 @@ pub(super) fn recorded(list: u64, inputs: Inputs) {
     ANY.store(true, Release);
 }
 
-/// The list of this number goes to the card.
+/// Whether they wait for the list of this number still.
+#[cfg(test)]
+pub(super) fn awaits(list: u64) -> bool {
+    held(&WAY).pending.iter().any(|&(of, _)| of == list)
+}
+
+/// The list of this number went to the card. (Not before it did: whoever shows a frame has the card read them behind it, on another queue.)
 #[inline]
 pub(super) fn ran(list: u64) {
     if ANY.load(Acquire) {
