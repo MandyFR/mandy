@@ -1838,3 +1838,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-pc/src/render/pipelines.rs` (`Making`, the list of what is there)
 
 - After vodka-continued 1.1.6-beta.1 (`d0fbd882`, hombx, GPL-3.0-or-later): a finished state is in the list before those who wait for it are woken.
+
+`crates/leonida-native-pc/src/system/streamed.rs` (`Kept`, the order in which pages go)
+
+- After Darner (`9d348036`, GPL-3.0-or-later), by way of Suspect 3.2.1 (`1076cd5`, DKSus17, GPL-3.0): what came back last goes last, and what is in use again does not
+  pile up in the queue. The number for each page and the runs over several words are ours.
