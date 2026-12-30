@@ -332,6 +332,12 @@ impl Controls {
 
     /// Lines of the file changed, and the file written.
     fn change(&mut self, lines: &[(&str, &[&str], &str)]) -> Result<(), String> {
+        self.note(lines);
+        self.write()
+    }
+
+    /// Lines of the file changed; it is not written yet.
+    fn note(&mut self, lines: &[(&str, &[&str], &str)]) {
         for (key, aliases, value) in lines {
             for alias in *aliases {
                 self.entries.remove(*alias);
@@ -340,7 +346,6 @@ impl Controls {
             self.filled.remove(*key);
             self.text = upsert_ini_key(&self.text, key, aliases, value);
         }
-        self.write()
     }
 
     fn write(&mut self) -> Result<(), String> {
@@ -385,17 +390,21 @@ impl Controls {
             let said = parse_ini_text(&self.text);
             self.filled.retain(|key| !said.contains_key(*key));
         }
-        self.change(&[(meta.key, meta.aliases, keys)])?;
+        self.note(&[(meta.key, meta.aliases, keys)]);
         // (Another key makes a layout the player's own, but for the program's own keys.)
-        if function_place(control).is_none() && self.layout() != was { self.becomes_the_players(drives) } else { Ok(()) }
+        if function_place(control).is_none() && self.layout() != was {
+            self.becomes_the_players(drives);
+        }
+        // (Once, with all of it: where that fails, the next change has the whole.)
+        self.write()
     }
 
     /// The layout is the player's own from now on, and the keys drive as they did: for the usual engine a layout of that kind without the line has them not.
-    fn becomes_the_players(&mut self, drives: bool) -> Result<(), String> {
+    fn becomes_the_players(&mut self, drives: bool) {
         if !self.entries.contains_key("keyboard_driving") {
-            self.change(&[("keyboard_driving", &[], if drives { "1" } else { "0" })])?;
+            self.note(&[("keyboard_driving", &[], if drives { "1" } else { "0" })]);
         }
-        self.change(&[("profile", &[], "custom")])
+        self.note(&[("profile", &[], "custom")]);
     }
 
     /// Before one key of a layout changes the file says the others: without them it would be of another one. Where the layout ends with it (`here`), they
@@ -465,7 +474,8 @@ impl Controls {
         if layout == Layout::Custom {
             let drives = self.keyboard_driving();
             self.said_whole(self.layout(), true);
-            return self.becomes_the_players(drives);
+            self.becomes_the_players(drives);
+            return self.write();
         } else {
             let lines = binding_lines();
             if layout == Layout::Classic {
@@ -921,6 +931,52 @@ mod tests {
         c.bind("reload", Some(b'K')).unwrap();
         assert_eq!(["jump", "reload", "move_up", "move_left"].map(|key| c.keys_of(key)), ["J", "K", "Z", "Q"]);
         assert!(said().contains("jump = J") && said().contains("reload = K"));
+    }
+
+    /// One that somebody holds so that it may be replaced and not read is not replaced.
+    #[test]
+    fn a_file_that_may_be_replaced_and_not_read_is_not_replaced() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const MAY_DELETE: u32 = 4;
+        let at = Folder::new("replaced");
+        let path = at.0.join("controls.ini");
+        const EDITED: &str = "profile = classic\nmy_own = 1\n";
+        let mut c = of(&at, Some("profile = classic\n"));
+        std::fs::write(&path, EDITED).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(MAY_DELETE).open(&path).unwrap();
+        assert!(c.set("sensitivity", "1.150").is_err());
+        drop(held);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), EDITED);
+    }
+
+    /// The first key changed while the file cannot be written: what comes with it is not lost, so the next change that is written says all of it. Without the
+    /// two lines the keys would drive from then on, by themselves.
+    #[test]
+    fn a_change_that_cannot_be_written_now_is_whole_later() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let at = Folder::new("held");
+        let path = at.0.join("controls.ini");
+        type Change = fn(&mut Controls) -> Result<(), String>;
+        let changes: [(&str, Change, &str, &str); 4] = [
+            ("modern", |c| c.bind("jump", Some(b'J')), "jump", "J"),
+            ("classic", |c| c.bind("jump", Some(b'J')), "jump", "J"),
+            ("modern", |c| c.take(Layout::Custom), "profile", "custom"),
+            ("classic", |c| c.take(Layout::Custom), "profile", "custom"),
+        ];
+        for (layout, change, line, value) in changes {
+            let mut c = of(&at, Some(&format!("profile = {layout}\n")));
+            let drives = c.keyboard_driving();
+            assert_eq!(drives, layout == "classic");
+            {
+                // (Others may read it, and nobody may write it.)
+                let _held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+                assert!(change(&mut c).is_err());
+            }
+            assert_eq!((c.layout(), c.keyboard_driving()), (Layout::Custom, drives), "{layout}, {line}");
+            c.set("sensitivity", "1.150").unwrap();
+            let said = parse_ini_text(&std::fs::read_to_string(&path).unwrap());
+            assert_eq!([line, "profile", "keyboard_driving"].map(|key| said.get(key).map(String::as_str)), [Some(value), Some("custom"), Some(if drives { "1" } else { "0" })], "{layout}, {line}");
+        }
     }
 
     /// Nobody writes over a file that cannot be read just now, or that is empty where it was not: somebody may be writing it.
