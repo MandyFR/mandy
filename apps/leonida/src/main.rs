@@ -52,6 +52,7 @@ mod missing_part;
 mod mod_files;
 mod mods;
 mod native;
+mod native_fixes;
 mod near_detail;
 mod named_room;
 mod early_heap;
@@ -102,6 +103,9 @@ mod vehicle_search;
 mod world_clear;
 mod world_light;
 mod ziplogs;
+
+// (Files both engines share call the loader by the name it has in the native one: `native_fixes`.)
+extern crate leonida_loader as leonida_native_loader;
 
 use std::path::PathBuf;
 
