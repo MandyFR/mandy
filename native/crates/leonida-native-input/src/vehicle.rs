@@ -151,6 +151,10 @@ pub fn note_mouse_motion() {
 
 /// Whether the vehicle camera auto-center call hook is installed (`F8` cycling available).
 pub fn auto_center_hook_active() -> bool {
+    #[cfg(test)]
+    if crate::pretend::now().is_some() {
+        return true;
+    }
     AC_HOOKED.load(Ordering::Relaxed)
 }
 

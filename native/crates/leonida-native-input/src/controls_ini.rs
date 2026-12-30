@@ -181,7 +181,7 @@ mod tests {
         let mandy = "\u{FEFF}; mine\n[keys]\nsprint = LShift ; run\nmelee = Mouse4\nenter_vehicle=G\nPAUSE = P\nshoot_key = X\ncover = none\nhorn = nonsense\n\
             sensitivity = 2\ninvert_y = 1\nkeyboard_driving = 0\nvehicle_auto_center = 0\nwalk = LAlt\nwalk_scale = 0.3\n";
         let (text, _) = taken_over(mandy, USUAL);
-        assert_eq!(["A", "X", "Y", "Menu", "RT", "RB", "Walk"].map(|n| line(&text, n)), ["LShift, Enter", "Space, Mouse4", "G", "Esc, P, M", "Mouse1, X", "none", "LAlt"]);
+        assert_eq!(["A", "X", "Y", "Menu", "RT", "RB", "Walk"].map(|n| line(&text, n)), ["LShift, Enter", "Space, Mouse4", "G", "Esc, P, M", "Mouse1, X", "Mouse5", "LAlt"], "no line has Mouse5, which takes cover by itself");
         assert_eq!(["Horn", "MoveUp", "B"].map(|n| line(&text, n)), ["N", "W", "R, Backspace"], "what it does not say, or not so that it is known");
         assert_eq!(["AimSensitivity", "InvertY", "KeyboardDriving", "VehicleAutoCenter", "AutoPadLayout", "WalkScale"].map(|n| line(&text, n)), ["0.00300", "1", "0", "off", "0", "0.3"]);
         assert_eq!(text.lines().count(), USUAL.lines().count() + 1, "WalkScale has no line in the usual file");
@@ -216,6 +216,23 @@ mod tests {
         assert_eq!((text.as_str(), changed), (USUAL, 0));
         let (text, changed) = taken_over("profile = mandy\ncover = Mouse5\n", USUAL);
         assert_eq!((line(&text, "RB"), line(&text, "AutoPadLayout"), changed), ("Mouse5", "0", 2));
+    }
+
+    /// `[` and `]` set the mouse's speed and F8 the vehicle's camera: the lines asked to be kept say at the next start what the keys left.
+    #[test]
+    fn what_a_live_key_set_is_so_at_the_next_start() {
+        let started = |asked: crate::Asked| {
+            let crate::Asked::Keep(line, value) = asked else { panic!("{asked:?}") };
+            taken_over(&format!("profile = classic\nsensitivity = 1\nvehicle_auto_center = auto\n{line} = {value}\n"), USUAL).0
+        };
+        for rad in [0.0015f32, 0.001725, 0.0015 / 1.15, 0.00012, 0.02] {
+            let after: f32 = line(&started(crate::mnk::kept_sensitivity(rad)), "AimSensitivity").parse().unwrap();
+            assert!((after / rad - 1.0).abs() < 0.05, "{rad} is {after}");
+        }
+        use crate::vehicle::AutoCenterMode;
+        for (mode, said) in [(AutoCenterMode::On, "on"), (AutoCenterMode::Auto, "auto"), (AutoCenterMode::Off, "off")] {
+            assert_eq!(line(&started(crate::mnk::kept_auto_center(mode)), "VehicleAutoCenter"), said);
+        }
     }
 
     #[test]
