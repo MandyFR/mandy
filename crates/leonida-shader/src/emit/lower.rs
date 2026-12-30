@@ -34,6 +34,9 @@ mod halves;
 #[path = "lower/perm.rs"]
 mod perm;
 // option-only: begin
+/// Additions the lanes of a wave make together ([`super::amd::JOINED_ADDITIONS`]), a child module likewise.
+#[path = "lower/joined_adds.rs"]
+mod joined_adds;
 /// The reflections' second translation ([`super::raw_reflections`]), a child module likewise.
 #[path = "lower/raw_reflections.rs"]
 mod raw_reflections;
@@ -625,6 +628,8 @@ struct Lower<'a> {
     /// The limit lifted in this program ([`super::lifted_limits`]), and what its compare found.
     lifted_limit: Option<super::lifted_limits::Lifted>,
     within_limit: Option<V>,
+    /// The buffer atomic at hand is one its wave may make together, if it adds ([`joined_adds`]).
+    adds_together: bool,
     // option-only: end
     s: Shader,
     x: &'a Parts<'a>,
@@ -4999,6 +5004,7 @@ impl<'a> Lower<'a> {
             taken: None,
             lifted_limit: super::lifted_limits::of_this_program(p),
             within_limit: None,
+            adds_together: false,
             // option-only: end
             s,
             x,
@@ -17737,6 +17743,12 @@ impl<'a> Lower<'a> {
     /// `coords`, in the current block: the value the memory held.
     fn buffer_atomic(&mut self, op: u32, h: V, coords: [V; 3], vals: &[V]) -> V {
         let i32t = self.s.t.i32;
+        // option-only: begin
+        if self.adds_together && op == joined_adds::ADD {
+            self.cur = joined_adds::add_together(&mut self.s, self.cur, h, coords, vals[0]);
+            return self.s.m.i32(0);
+        }
+        // option-only: end
         if op == u32::MAX {
             let mut args = vec![h];
             args.extend(coords);
@@ -18118,6 +18130,9 @@ impl<'a> Lower<'a> {
             };
             let at = self.begin_guarded(guard);
             // option-only: begin
+            // (What the memory held is nobody's to ask then. In lane pairs a lane is no lane of the host's.)
+            self.adds_together =
+                !returns && self.s.threads.is_some() && !LANE_PAIRS.get() && super::amd::joins_additions(super::by_hash::current_hash());
             // On an Intel card, in every program: those of a buffer the title declares with a format, at the element. (What
             // follows did it for one program alone, and stays for the key of the AMD cards.)
             if super::amd::TABLE_ATOMICS.on() && used.is_some_and(super::amd::declared_typed) {
