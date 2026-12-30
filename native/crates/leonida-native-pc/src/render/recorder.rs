@@ -39,7 +39,7 @@ use super::listing;
 use super::many;
 use super::pipelines::{Made, Rectangles};
 use super::plan::{Ask, Part, Plan, StagePlan};
-use super::programs::{Program, Programs};
+use super::programs::{InTurn, Program, Programs};
 use super::rays::Rays;
 use super::rr;
 use super::runaway;
@@ -756,6 +756,8 @@ pub(crate) struct Recorder {
     /// Our list's number and the calls written down of it ([`listing`]).
     number: u64,
     calls: u32,
+    /// How many draws of it are of a program some of whose draws wait ([`InTurn::Some`]).
+    in_turn: u32,
     inbox: Arc<Inbox>,
     /// Room for what [`Self::barriers`] reads: empty between its calls.
     said: Vec<Said>,
@@ -959,6 +961,7 @@ impl Recorder {
             token: 0,
             number: 0,
             calls: 0,
+            in_turn: 0,
             inbox,
             said: Vec::new(),
             worked: false,
@@ -1133,6 +1136,7 @@ impl Recorder {
         self.worked = false;
         self.units = 0;
         self.calls = 0;
+        self.in_turn = 0;
         self.sets = Default::default();
         self.fixed = Fixed::default();
         self.vertices.clear();
@@ -1442,7 +1446,8 @@ impl Recorder {
                 self.write_down(Pipe::Graphics, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
-            if waits_for_windows(self.hashes()[2], work) || self.program.as_ref().is_some_and(|(_, program)| program.in_turn) {
+            let in_turn = self.program.as_ref().map_or(InTurn::No, |(_, program)| program.in_turn);
+            if in_turn.waits(&mut self.in_turn) || waits_for_windows(self.hashes()[2], work) {
                 self.tracker.memory();
             }
             self.emit_for_draw(&list, made);
