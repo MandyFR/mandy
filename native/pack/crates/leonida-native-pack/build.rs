@@ -40,7 +40,8 @@ struct Job<'a> {
     /// Without the `fast` flag on any operation (`-Gis`), for a Radeon (`emit::exact_replacements`).
     exact: bool,
     /// The header in front of it, if any: `no_rays.hlsli`, whose rays all miss, for a card that refuses a program that traces, and
-    /// `sound_rays.hlsli`, which keeps a ray without a place or a way from the card, for a Radeon.
+    /// `sound_rays.hlsli`, which keeps a ray without a place or a way from the card, for a Radeon and an Intel card. Where the
+    /// floats are fast it looks at the ray's ends too (`SOUND_ENDS`): not in an exact build, which stays what the Radeons have.
     behind: &'static str,
 }
 
@@ -97,12 +98,14 @@ fn main() {
                         kept
                     };
                     let kept = if behind.is_empty() { kept } else { format!("#include \"{behind}\"\n{kept}") };
+                    let ends = *behind == "sound_rays.hlsli" && !exact;
                     let source = out.join(format!("{name}.hlsl"));
                     std::fs::write(&source, kept).expect("a source without its counts");
                     let run = Command::new(&dxc)
                         .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug", "-DLEONIDA_NATIVE_VIEW_HEAP_SIZE=1000000u"])
                         .args(tabled.then_some("-DLEONIDA_NATIVE_PACK_TABLES"))
                         .args(exact.then_some("-Gis"))
+                        .args(ends.then_some("-DSOUND_ENDS"))
                         .arg("-I")
                         .arg(&root)
                         .arg(&source)
