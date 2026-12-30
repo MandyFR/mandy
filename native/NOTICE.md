@@ -1703,3 +1703,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After smasimar (`37b2b2ae`) by way of vodka-continued (`2eb0fbc9`, Ibn_razzi, GPL-3.0-or-later): the release of a script's picture goes on behind the
   title's breakpoint.
+
+`crates/leonida-native-pc/src/engine/path_tracing/`, `src/render/path_tracing/` and `shaders/path_tracing/`
+
+- After Tequila 1.0.0 (its `native/crates/tequila-pc`: `engine/pt`, `engine/pt_plants.rs`, `render/pt`, `shaders/pt`), adapted there from larp-more-better v0.9.0,
+  GPL-3.0-or-later. Taken over: contact, the reflections' distances, the sun's shadow with leaves and clouds, the light that bounces, and all plants with the wind.

@@ -1547,6 +1547,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_GLASS_PANES=0` | each pane of double glass keeps its own direction, and what they mirror jumps where they are not parallel; without this both get one (`smooth/panes.rs`) |
 | `LEONIDA_NATIVE_RENDER_FOG_DOTS` | `0`, `1`: a point of the fog stays as the engine makes it, or is no brighter or darker than all those three points around it that are about as far away; by itself `1` on Radeon RX 9000 cards under Windows, where one point of each block of 8 by 4 comes out too bright and blue, `0` on every other card. The cause is not known (`smooth/fog.rs`) |
 | `LEONIDA_NATIVE_FOG_FILTER=1` | the pattern in fog and smoke is evened out (`smooth/fog.rs`) |
+| `LEONIDA_NATIVE_PATH_TRACING=lite` or `full` | some of the light is traced by programs of ours, with Ray Reconstruction (`path_tracing`); `LEONIDA_NATIVE_PATH_TRACING_SPLIT=0.5` leaves the left half |
 | `LEONIDA_NATIVE_WATER_FILTER=1` | what water mirrors is gathered from its rays (`smooth/water.rs`) |
 | `LEONIDA_NATIVE_WHAT_LIMITS_FPS=1` | the panel that says what limits the frames (F2) is there from the start |
 | `LEONIDA_NATIVE_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more, so that it compiles none again beside the game (`driver.rs`) |
@@ -1704,6 +1705,38 @@ Classic changes the engine's own programs for those as it translates them with R
 the smudges the same converter would do it here too: with `LEONIDA_NATIVE_RR=1` 151 pixel programs come out otherwise (all pass the validator), and three replacements
 of ours do not fit any more. So it takes a second, small pack for Ray Reconstruction, or every player's pack made anew; and the renderer would have to give
 those programs a place to write to, which is nought now, and hand it to DLSS.
+
+## Light by rays of our own
+
+`path_tracing` (F1 > Quality, Shadows, light and reflections; `LEONIDA_NATIVE_PATH_TRACING=off|lite|full`) is an experiment and off by itself. The engine adds
+all light up from textures: one with the light from other surfaces, one with the sun's shadow. With the option on it is given two of ours
+(`engine/path_tracing`), which programs of ours fill right before with rays through the engine's own structures (`render/path_tracing`,
+`shaders/path_tracing`):
+
+| program | mode | what it makes |
+|---|---|---|
+| `contact` | `lite` | the engine's light from other surfaces, less where something stands within 1.75 m of a surface: two rays a point, as far as 100 m |
+| `guide_fill` | both | how far away what a smooth surface mirrors is, for Ray Reconstruction, where the engine's rays say nothing |
+| `sun_shadow` | `full` | the sun's shadow: two rays a point, leaves and fences as their pictures cut them out, the ground's own height, the clouds' shadow |
+| `bounce` | `full` | contact, and what stands within 8 m sends on: the light of the engine's own probes there, and the sun's |
+
+- **When it runs.** Only with DLSS Ray Reconstruction, for the rays are few and nothing else here cleans them, and where ordinary programs trace rays (DXR 1.1). The
+  game's program is changed at a start with the option on and at no other: ten places of five bytes, all compared first with 46 others the hooks rest on, and one
+  for the plants. After that a change counts from the engine's next reset on, which is asked for. Off at the start, nothing of it is there, and what is asked in
+  a frame is one word at each place.
+- **What the engine is given** is decided by whether the frame before was filled; what was given is filled in any case, with the engine's own light if rays
+  do not go. So the first picture after a reset is the engine's.
+- **The heap's places.** The sun's program finds pictures and corners of what it meets by numbers in the engine's records. It looks at a table first with what each
+  place of the heap shows (`slots.rs`), which is read anew only where a view changed. What it cannot read counts as the engine's own shadow.
+- **The sun's inputs** (`sun.rs`) are those of the engine's own dispatches for the sun's shadow, known by their programs. At night, when the light in the
+  sky is the moon's, the shadow stays the engine's. So it does while the clouds' shadow cannot be read.
+- **Plants.** While the sun is traced, the scene for the rays has all plants, and those within 48 m bend with the wind.
+
+To compare: `LEONIDA_NATIVE_PATH_TRACING_SPLIT=0.5` leaves the left half of the picture as the engine has it. `LEONIDA_NATIVE_PATH_TRACING_CLOUDS=0` and
+`LEONIDA_NATIVE_PATH_TRACING_PLANTS=0` leave out the clouds' shadow and what is done for plants. In the log, `path tracing: the first shadow of the sun by rays`
+says that it runs, and each reason for which a picture stays the engine's is there once.
+
+Not measured in the game yet.
 
 ## Generated pictures
 
