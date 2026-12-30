@@ -2189,14 +2189,57 @@ fn a_photo_is_unpacked_before_the_processor_reads_it() {
         assert_eq!(card.wrong, Vec::<String>::new(), "near: {near}");
         let [packed, open] = [D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON, D3D12_BARRIER_LAYOUT_COMMON].map(|l| l.0 as u64);
         assert_eq!(card.lies("photo"), [if near { packed } else { open }; 2]);
-        let level = |call: &&String| call.contains("photo [[1, 1], [0, 1], [0, 1]]");
-        let (opens, closes) = (format!("/{packed:x} -> "), format!("/{open:x}"));
-        let turns: Vec<bool> = card.calls.iter().filter(level).map(|c| c.contains(&opens) && c.ends_with(&closes)).collect();
-        assert_eq!(turns, if near { vec![true, false] } else { Vec::new() }, "near: {near}: {:?}", card.calls);
+        let turns = |calls: &[String]| {
+            let (level, opens, closes) = ("photo [[1, 1], [0, 1], [0, 1]]", format!("/{packed:x} -> "), format!("/{open:x}"));
+            calls.iter().filter(|c| c.contains(level)).map(|c| c.contains(&opens) && c.ends_with(&closes)).collect::<Vec<_>>()
+        };
+        let once = if near { vec![true, false] } else { Vec::new() };
+        assert_eq!(turns(&card.calls), once, "near: {near}: {:?}", card.calls);
+
+        // And where the engine copies the level into a texture of rows.
+        const FAR: u64 = 0x7_0000_0000;
+        d.r.space.hold(FAR, 1 << 20).expect("memory");
+        card.calls.clear();
+        // SAFETY: the context's thread, as above.
+        assert!(unsafe { d.rec.begin() });
+        let (rows, ..) = d.texture(28, 0, 2, true, FAR);
+        let (to, from) = (d.end(0, rows, [0; 2], [0; 6], 1), d.end(0, photo, [0; 2], [0; 6], 1));
+        d.copy(to, from);
+        d.rec.end();
+        card.follow();
+        assert_eq!((card.wrong.len(), turns(&card.calls)), (0, once), "near: {near}: {:?}", card.calls);
+        assert_eq!(card.lies("photo"), [if near { packed } else { open }; 2]);
         d.quiet();
         drop(d);
         // SAFETY: our own allocation, which nothing uses any more.
         unsafe { VirtualFree(own as *mut _, 0, MEM_RELEASE) }.expect("freed");
+    }
+}
+
+/// As the photo: an old picture that leaves a full card for the PC's memory is unpacked for the way.
+#[test]
+fn an_old_picture_is_unpacked_before_it_leaves_the_card() {
+    use super::super::{asleep::Beds, card, stale};
+    for near in [false, true] {
+        let mut follows = super::super::layouts::tests::Follower::new();
+        let Some(gpu) = Gpu::get() else { return };
+        let Some(mut d) = Desk::with(gpu, "asleep, unpacked", &[], &[], near, Some(follows.list.clone())) else { return };
+        let shape = |width: u32, height: u32| [3, 0, 0, 0, width, 0, height, 1 | 1 << 16, 87, 1, 0, 0, TARGET, 0];
+        let now = 10 * stale::OLD;
+        let frame: Vec<_> = (0..8).map(|n| d.r.textures.of(0xa000 + n, &shape(1280, 720)).expect("a texture")).collect();
+        frame.iter().for_each(|t| t.used.was(now));
+        let old = d.r.textures.of(0xb000, &shape(2560, 1440)).expect("a texture");
+        follows.has_new("old", &old);
+        old.used.was(now - stale::OLD);
+        card::TEST_SHORT.set(Some((true, 8 << 30)));
+        // SAFETY: the test's context, with nothing open; all that is copied lives on.
+        unsafe { Beds::default().frame_at(&mut d.rec, now) };
+        card::TEST_SHORT.set(None);
+        follows.follow();
+        assert_eq!(follows.wrong, Vec::<String>::new(), "near: {near}");
+        assert_eq!(follows.calls.iter().filter(|c| c.contains("old all")).count(), if near { 2 } else { 0 }, "near: {near}: {:?}", follows.calls);
+        assert_eq!(old.used.last(), now - stale::OLD, "it is only read");
+        d.quiet();
     }
 }
 

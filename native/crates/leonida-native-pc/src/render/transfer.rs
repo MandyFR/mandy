@@ -784,7 +784,18 @@ impl Recorder {
                 }
                 let list = self.visit(&sides);
                 for (a, b) in some {
+                    // (Rows of the processor's: see [`Self::rows_to`].)
+                    let packed = match &from_side {
+                        Side::Ours(t) if a.rows.is_some() => Some((t, Some(Range::one(b.part, t.title.mips.max(1), t.title.slices())))),
+                        _ => None,
+                    };
+                    if let Some((t, one)) = packed {
+                        super::super::layouts::lay_open_part(&list, t, one, true);
+                    }
                     list.CopyTextureRegion(&a.api(), x, y, 0, &b.api(), cut.as_ref().map(std::ptr::from_ref));
+                    if let Some((t, one)) = packed {
+                        super::super::layouts::lay_open_part(&list, t, one, false);
+                    }
                 }
                 self.units += COPY * some.len() as u32;
                 self.wrote(&to_side);
