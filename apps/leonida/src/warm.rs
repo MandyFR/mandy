@@ -1028,7 +1028,8 @@ pub fn run(
             ended
         };
         let blame = |n: usize, why: &str| {
-            to_the_game.fetch_add(usize::from(NoAnswer::ended(why) == Some(NoAnswer::NoMemory)), Ordering::Relaxed);
+            let is_left = NoAnswer::ended(why) == Some(NoAnswer::NoMemory) && !suspect.contains(keys[n].as_str());
+            to_the_game.fetch_add(usize::from(is_left), Ordering::Relaxed);
             blame(n, why);
         };
         let given_up = || lock(&fallen.todo).pop();
@@ -1494,9 +1495,15 @@ where
         let key = keys[n].as_str();
         say!("pipeline {n} {key}: {why}");
         if NoAnswer::ended(why) == Some(NoAnswer::NoMemory) {
+            lock(answered).insert(n);
+            // One that ended a process before was not made now either: its line stays, and the next precompile makes it.
+            if strikes.suspects.contains(key) {
+                say!("  there was no memory for it, and it ended a process before: the next precompile makes it again");
+                lock(strikes.struck).insert(n);
+                return;
+            }
             // (In the game it may well be made: kept out of it, it would only be missing there.)
             say!("  there was no memory for it: it is left to the game");
-            lock(answered).insert(n);
             return;
         }
         let (line, again) = strikes.line(n, key, why);
@@ -4115,6 +4122,29 @@ abc fp=00000000000000aa
         assert_eq!(String::from_utf8(out.into_inner().unwrap()).unwrap(), "k1 exit code: 0x887a0005 (twice)\n");
         assert_eq!(answered.into_inner().unwrap(), HashSet::from([0, 1]));
         assert_eq!(struck.into_inner().unwrap(), HashSet::from([1]));
+    }
+
+    /// A pipeline that ended a process at an earlier start, and finds no memory at this one, was not made: it keeps its line, and the game does not make it. Only
+    /// a start that makes it takes the line away. (It was let back into the game for having been tried.)
+    #[test]
+    fn a_suspect_there_is_no_memory_for_keeps_its_line() {
+        let short = code(NoAnswer::NoMemory.code()).unwrap();
+        let dir = strikes_dir("suspect-short");
+        let bad = dir.join(known::BAD_FILE);
+        precompile_over(&bad, true, &[(2, CRASHED)], None);
+        let suspect = stand(&bad, true)[2].clone();
+        assert!(suspect.is_some());
+        for start in 0..3 {
+            precompile_over(&bad, true, &[(2, short.as_str())], None);
+            assert_eq!(stand(&bad, true)[2], suspect, "start {start}");
+        }
+        // It crashes once more: out for good, as the second time.
+        precompile_over(&bad, true, &[(2, CRASHED)], None);
+        assert_eq!(stand(&bad, true)[2], Some(Standing::Out));
+        // One that never crashed gets no line for it.
+        precompile_over(&bad, true, &[(1, short.as_str())], None);
+        assert_eq!(stand(&bad, true)[1], None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Several of the first ones lose it, one behind the other: one from the end of the lot is made in between, so that the
