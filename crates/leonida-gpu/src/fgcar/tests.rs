@@ -141,6 +141,8 @@ struct Road {
     text: bool,
     /// None: night, with the car's lamps on the road behind it.
     sun: Option<V3>,
+    /// The back of the car is of this one colour: no plate, no lamps.
+    back: Option<V3>,
 }
 
 const EYE: V3 = [0.0, 2.3, 0.0];
@@ -211,6 +213,7 @@ impl Road {
             keeps: 1.0,
             text: false,
             sun,
+            back: None,
         }
     }
 
@@ -310,6 +313,7 @@ impl Road {
             What::Sky => [0.55 + 0.2 * uv[1], 0.65 + 0.15 * uv[1], 0.85],
             What::Post => [0.5, 0.45, 0.35],
             What::Wheel => [0.06; 3],
+            What::Body if z < 5.51 && self.back.is_some() => self.back.unwrap_or_default(),
             What::Body if z < 5.51 => match (x.abs(), y) {
                 (_, ..0.42) => [0.10, 0.10, 0.11],
                 (..0.26, 0.5..0.64) => [0.88, 0.88, 0.80],
@@ -1731,6 +1735,33 @@ fn a_car_has_one_shadow_too_where_two_frames_are_matched() {
     println!("far off by the car and elsewhere: {usual:?}, matched {matched:?}");
     assert!(matched[0] < 2 * usual[0], "the shadow is there twice");
     assert!(matched[1] < usual[1], "the rule is good for nothing elsewhere");
+}
+
+/// What the back of a car looks like says nothing of the road behind it: where the older frame shows the car, the road that has come from under it is not
+/// told by the car's colours. (On a Mac its number plate stood on the road a second time: where it is as bright as the road the two frames seemed to agree,
+/// and the lit road was shown in the car's shadow.)
+#[test]
+fn a_cars_plate_does_not_show_on_the_road_behind_it() {
+    let one = crate::cardwrite::tests::one_device_test();
+    let Some(host) = crate::host::host() else {
+        eprintln!("no host GPU; skipped");
+        return;
+    };
+    let mut warp = Warp::on(host.device.clone(), one);
+    for rate in [20.0, 25.0, 30.0] {
+        let road = Road { speed: 27.8 / rate, picture: [1920, 1080], render: [1280, 720], ..Road::new() };
+        let [_, (_, by_the_car), _] = places(&road, 2.5);
+        let [grey, black] = [0.40, 0.03].map(|back| {
+            let made = made_by_mvfg_as(&mut warp, &Road { back: Some([back; 3]), ..road }, None, 1, Some(true)).remove(0);
+            show(&format!("mvfg-plate-{rate}-{back}"), road.picture, &made);
+            made
+        });
+        // (Not the car's own soft edge.)
+        let row = 2 * road.picture[0] as usize;
+        let told = astray(&grey, &black, |i| i >= row && by_the_car(i) && by_the_car(i - row));
+        println!("{rate} real frames a second: {told} pixels of the road go by the car's colours");
+        assert!(told < 60, "{told} pixels of the road behind the car go by what the car looks like");
+    }
 }
 
 /// What MVFG makes of a car on a road at 100 km/h, at the real frame rates and factors players have, against the frames

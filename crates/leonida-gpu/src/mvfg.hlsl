@@ -349,6 +349,18 @@ float differs(float2 c, float2 mm, float back)
     }
     return sum / 6.0;
 }
+// How far a frame at b is from what both show at c itself, as differs().
+float unlike_still_in(Texture2D<float4> s, float2 c, float2 b)
+{
+    float sum = 0.0;
+    for (int j = 0; j < 5; ++j)
+    {
+        const float2 off = j == 4 ? float2(0.0, 0.0) : float2((j & 1) * 2 - 1, (j >> 1) * 2 - 1) * 3.0;
+        const float3 d = abs((bilinear(frameA, c + off).rgb + bilinear(frameB, c + off).rgb) * 0.5 - bilinear(s, b + off).rgb);
+        sum += max(d.r, max(d.g, d.b)) * (j == 4 ? 2.0 : 1.0);
+    }
+    return sum / 6.0;
+}
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
     const int2 p = int2(id.xy);
@@ -377,9 +389,10 @@ float differs(float2 c, float2 mm, float back)
     {
         float2 M = v.xy;
         const float2 pr = (float2(p) + 0.5) / sc, rlim = float2(rsz);
+        float share = 1.0 - t;
         for (int it = 0; it < 4 && !offB; ++it)
         {
-            const float2 d = (1.0 - t) * M;
+            const float2 d = share * M;
             float2 q = pr - d;
             const bool out_ = !(all(q >= float2(0.0, 0.0)) && all(q < rlim));
             if (out_)
@@ -405,6 +418,8 @@ float differs(float2 c, float2 mm, float back)
                 v = float4(n, rzB(iq), 1.0 + back_to_A(float2(iq), n, rzB(iq)));
             }
             M = n;
+            if (matching)
+                share = back_to_A(float2(iq), n, rzB(iq));
         }
     }
     // A gap (nothing of B lands here: it was hidden in B, so it is background). The pyramid's fill often hands it the
@@ -522,15 +537,17 @@ float differs(float2 c, float2 mm, float back)
     // are no motion and those close by, and the one they agree best under is taken, the more so the clearer it is. (It
     // does what the rules for shading, text and overlays below do, which had this wrong for who walks.)
     const float3 apart = abs(cA.rgb - cB.rgb);
-    if (matching && !hole && inA && inB && (visA || visB) && max(apart.r, max(apart.g, apart.b)) > 14.0)
+    const bool fast = length(m) > osz.y / 30.0; // (the ground under a car, not beside who walks)
+    const bool covered = matching && fast && !hole && inA && inB && visB && wA <= 0.05 && length(mA_land) * sc.x < 16.0;
+    if (matching && !hole && inA && inB && (visA || visB) && (covered || max(apart.r, max(apart.g, apart.b)) > 14.0))
     {
-        const float said = differs(c, m, to_B);
+        const float said = covered ? unlike_still_in(frameB, c, qB) : differs(c, m, to_B);
         if (said > 10.0)
         {
             float2 mm = float2(0.0, 0.0), last = m;
             float back = 1.0 - t, least = differs(c, mm, back);
             int reach = 6;
-            for (int k = 0; k < 24; ++k)
+            for (int k = 0; k < 24 && !covered; ++k)
             {
                 if (k > 0 && (k & 7) == 0)
                     reach *= 4;
@@ -549,7 +566,7 @@ float differs(float2 c, float2 mm, float back)
                 }
             }
             const float sure = saturate((0.7 * said - 5.0 - least) / 16.0);
-            if (sure > 0.0 && ((visA && visB) || least < 8.0))
+            if (sure > 0.0 && ((visA && visB) || covered || least < 8.0))
                 o = lerp(o, bilinear(frameA, c + (1.0 - back) * mm) * (1.0 - t) + bilinear(frameB, c - back * mm) * t, sure);
         }
     }
@@ -610,8 +627,20 @@ float differs(float2 c, float2 mm, float back)
     }
     // B's part is past the frame edge and A, where the sample lands, shows something that stands still on screen (the
     // car): neither frame has this place, so the same place in both
-    if (offB && inA && length(mA_land) * sc.x < 24.0 && length(mA_land - v.xy) > 0.6 * length(v.xy))
+    // (With F_MATCH also where B's part is off by less than a texel.)
+    if ((offB || (matching && !hole && !inB)) && inA && length(mA_land) * sc.x < 24.0 && length(mA_land - v.xy) > 0.6 * length(v.xy))
         o = a0 * (1.0 - t) + b0 * t;
+    // (Or what A shows there, on the ground itself, stays on the screen as well: the car's shadow.)
+    else if (matching && fast && (hole || !inB) && inA)
+    {
+        // (Darker, that is: a line on the road that is no longer in B is A's alone to tell of.)
+        const float3 stays = lp5(frameA, c) * (1.0 - t) + lp5(frameB, c) * t, shown = lp5(frameA, qA);
+        if (dot(stays - shown, float3(1.0, 1.0, 1.0)) > 0.0)
+        {
+            const float least = differs(c, float2(0.0, 0.0), 1.0 - t);
+            o = lerp(o, a0 * (1.0 - t) + b0 * t, saturate((unlike_still_in(frameA, c, qA) - least - 2.0) / 8.0));
+        }
+    }
     // a thin near thing (a pole, a wire) passing between its places in A and B, or one that has left the frame by B:
     // both frames show the far background
     const float z0 = min(meters(dA0), meters(rzB(r)));

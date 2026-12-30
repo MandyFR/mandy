@@ -164,6 +164,8 @@ Measured on the Mac above unless it says otherwise.
   mixed both frames there, which is a ghost. Where they disagree it now tries no motion, and those close by (6, 24 and 96 texels away), and takes the one under which they agree. Measured on 45 pictures, each
   made of the frames before and after one of the engine's own and compared with that: texels more than 64 of 255 off went from 0.233 to 0.189 % for who walks, and from 0.698 to 0.599 % for who runs; more than
   24 off, from 1.75 to 1.48 % and from 3.99 to 3.31 %. A picture took the card 3.1 to 3.6 ms before, and 3.1 to 5.2 ms after (before the last change of how far it looks, which did not add a try). Not tried: driving, night, other Macs.
+  Under a car at speed the frame before shows the car where the road is wanted: there its colours are not asked (a number plate as bright as the road stood on it a second time), and what
+  is dark in both frames at one place, the car's shadow, stays there. Tried on real frames of a drive and of a walk, against the engine's own frame between two.
   `LEONIDA_MVFG_OFF=nomatch` turns it off.
 * **A picture is on the screen for as long as its present says.** Generated pictures are sent every 15 to 18 ms at 60 a second, but the card is at the engine's next frame then, and was
   through with them 5 to 28 ms apart. (The window's queue has a high priority, which D3DMetal shows no sign of handing on.) By Apple's own figures for the window (`MTL_HUD_LOG_ENABLED=1`), on the 120 Hz screen of a MacBook,
