@@ -71,7 +71,7 @@ fn files(base: usize, size: u32, entry: u32) {
             Some(is) => tracing::warn!("mods: {} is {:?}, which works with the usual engine only: it is not loaded", proxy.display(), is.tool),
         }
     }
-    let menu = mod_files::fills_the_pause_menu();
+    let menu = mod_files::menu_host();
     if names.is_empty() && loaders.is_empty() && menu.is_none() {
         return;
     }
