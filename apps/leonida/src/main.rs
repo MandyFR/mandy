@@ -53,6 +53,7 @@ mod mods;
 mod native;
 mod near_detail;
 mod named_room;
+mod early_heap;
 mod no_model;
 mod old_page;
 mod tree_reflections;

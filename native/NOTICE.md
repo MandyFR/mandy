@@ -1681,6 +1681,10 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After Tequila (its request 288, GPL-3.0-or-later): `d85c28a1` by BadmanMassive, `8c3b142d` by dliedke, `98b63de7` by schema-naps.
 
+`../apps/leonida/src/early_heap.rs` and `../crates/leonida-loader/src/title_faults.rs` (`nameless`)
+
+- After Darner (`frame_pools.rs`) by way of LarpSandwich Native (MochaMishu, `engine/early.rs`) and Tequila (`6c821b9a`), GPL-3.0-or-later.
+
 `../apps/leonida/src/old_page.rs` and `../crates/leonida-loader/src/title_faults.rs` (`part`)
 
 - After PengVIn (`789ee140`, `2aba0df3`, GPL-3.0-or-later), by way of Suspect Native 3.1.1 (DKSus17) and Tequila (`b8632e4d`).

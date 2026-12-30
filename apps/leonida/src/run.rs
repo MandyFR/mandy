@@ -257,6 +257,7 @@ pub fn run(
     crate::many_doors::install(&hash, image.base());
     crate::no_model::install(&hash, image.base());
     crate::old_page::install(&hash, image.base());
+    crate::early_heap::install(&hash, image.base());
     crate::named_room::install(&hash, image.base());
     crate::tree_reflections::install(&hash, image.base());
     crate::sound_effects::install(&hash, image.base());
