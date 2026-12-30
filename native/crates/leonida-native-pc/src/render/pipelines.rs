@@ -3157,6 +3157,7 @@ pub(crate) mod tests {
     }
 
     fn software_device() -> ID3D12Device {
+        crate::render::testgpu::software_turn();
         let mut made: Option<ID3D12Device> = None;
         // SAFETY: plain creations.
         unsafe { D3D12CreateDevice(&factory().EnumWarpAdapter::<IDXGIAdapter1>().unwrap(), windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut made) }.unwrap();

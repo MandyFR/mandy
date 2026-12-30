@@ -1027,6 +1027,7 @@ fn the_game_ends_when_the_device_is_gone() {
         return;
     }
     let mut device: Option<ID3D12Device> = None;
+    crate::render::testgpu::software_turn();
     // SAFETY: plain creations.
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();

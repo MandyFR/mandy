@@ -32,6 +32,22 @@ pub(crate) mod tests {
         asked() == "1"
     }
 
+    /// Whether they draw on the processor.
+    pub(crate) fn on_software() -> bool {
+        asked() == "software"
+    }
+
+    /// Nobody can say what the debug layer thinks of a device: a test that wants no complaint of it has looked at nothing. Said once a run, for no test is
+    /// red for it. (Not by `eprintln!`: the test program keeps to itself what a green test prints.)
+    pub(crate) fn unwatched() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            use std::io::Write;
+            let why = if debugged() { "no debug layer on this PC (the Graphics Tools feature of Windows)" } else { "the debug layer is off (LEONIDA_NATIVE_D3D_DEBUG=1 turns it on)" };
+            let _ = writeln!(std::io::stderr(), "NOTE: {why}: complaints of Direct3D's are not checked in this run");
+        });
+    }
+
     /// The device tests draw with, if there is to be one.
     pub(crate) fn open(least: windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL) -> Option<ID3D12Device> {
         use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
@@ -42,6 +58,7 @@ pub(crate) mod tests {
                 // (A test that was asked to use the card and passes without one says nothing is wrong and has looked at nothing.)
                 "1" => D3D12CreateDevice(None, least, &mut device).expect("LEONIDA_NATIVE_TEST_CARD=1, and the card is missing or was lost by a test before"),
                 "software" => {
+                    crate::render::testgpu::software_turn();
                     let soft: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?.EnumWarpAdapter().ok()?;
                     D3D12CreateDevice(&soft, least, &mut device).ok()?;
                 }
@@ -76,7 +93,10 @@ pub(crate) mod tests {
 
     /// What the debug layer has said against the use of `device` since the last call: its warnings, errors and worse.
     pub(crate) fn complaints(device: &ID3D12Device) -> Vec<String> {
-        let Ok(q) = device.cast::<ID3D12InfoQueue>() else { return Vec::new() };
+        let Ok(q) = device.cast::<ID3D12InfoQueue>() else {
+            unwatched();
+            return Vec::new();
+        };
         let mut all = Vec::new();
         // SAFETY: plain queries; a message is read into memory of the size it asks for.
         unsafe {

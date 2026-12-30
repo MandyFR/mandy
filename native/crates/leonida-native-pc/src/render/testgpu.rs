@@ -48,6 +48,59 @@ impl Drop for Turn {
     }
 }
 
+/// Whether somebody has Windows' software card now. It has one user at a time: its compiler falls now and then where two tests have it make programs at once
+/// (0xC0000005 in `d3d10warp!Task_CompileShader`, version 10.0.26100.10248, in 6 of 21 runs of two such tests, and in none where one came after the other).
+static SOFTWARE: (std::sync::Mutex<bool>, std::sync::Condvar) = (std::sync::Mutex::new(false), std::sync::Condvar::new());
+
+/// A thread's turn on that one. It goes with the thread, as [`Turn`] does.
+struct Software;
+
+thread_local! {
+    static WITH_SOFTWARE: std::cell::RefCell<Option<Software>> = const { std::cell::RefCell::new(None) };
+}
+
+impl Drop for Software {
+    fn drop(&mut self) {
+        *SOFTWARE.0.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        SOFTWARE.1.notify_one();
+    }
+}
+
+/// The test on this thread has the software card to itself from here on, until it ends. For whoever opens that one, before he does; twice is once.
+///
+/// So that nobody waits in a ring:
+/// - for a [`Turn`]: who has the card alone wants no software card, and where that one stands for the card (`LEONIDA_NATIVE_TEST_CARD=software`) this comes
+///   first ([`Gpu::with`]);
+/// - for a lock of the tests' own: one that any test takes before it opens a card is taken before the card everywhere (`smooth::tests::ONE`), one that is taken
+///   behind it is so everywhere (`rr::MEASURES`);
+/// - and a test does not open it on a second thread, which would wait for the first.
+pub(crate) fn software_turn() {
+    WITH_SOFTWARE.with_borrow_mut(|mine| {
+        if mine.is_none() {
+            let had = SOFTWARE.0.lock().unwrap_or_else(|e| e.into_inner());
+            *SOFTWARE.1.wait_while(had, |had| *had).unwrap_or_else(|e| e.into_inner()) = true;
+            *mine = Some(Software);
+        }
+    });
+}
+
+#[test]
+fn the_software_card_has_one_user_at_a_time() {
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+    let now = &AtomicU32::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(move || {
+                software_turn();
+                software_turn();
+                assert_eq!(now.fetch_add(1, SeqCst), 0);
+                std::thread::sleep(std::time::Duration::from_millis(3));
+                now.fetch_sub(1, SeqCst);
+            });
+        }
+    });
+}
+
 /// Whether the test on this thread has the card alone.
 pub(super) fn is_alone() -> bool {
     TURN.with_borrow(|mine| mine.as_ref().is_some_and(|turn| turn.0 == ALONE))
@@ -335,6 +388,9 @@ impl Gpu {
     }
 
     fn with(alone: bool) -> Option<Gpu> {
+        if crate::d3d::tests::on_software() {
+            software_turn();
+        }
         Turn::take(alone);
         // SAFETY: plain creations.
         unsafe {
@@ -354,8 +410,9 @@ impl Gpu {
         }
     }
 
-    /// Windows' own, which works everywhere and needs no turn.
+    /// Windows' own, which works everywhere, for one test at a time ([`software_turn`]).
     pub(crate) fn software() -> Gpu {
+        software_turn();
         // SAFETY: plain creations.
         unsafe {
             let adapter: IDXGIAdapter1 = CreateDXGIFactory1::<IDXGIFactory4>().unwrap().EnumWarpAdapter().unwrap();
@@ -403,7 +460,8 @@ impl Gpu {
         }
     }
 
-    /// What the debug layer has said since the last call (warnings and errors), and why the device went if it did. Empty without the layer.
+    /// What the debug layer has said since the last call (warnings and errors), and why the device went if it did. Without the layer that alone, which the
+    /// run says once ([`crate::d3d::tests::unwatched`]).
     pub(crate) fn complaints(&self) -> Vec<String> {
         let mut all = Vec::new();
         // SAFETY: plain queries of the info queue; a message is read into memory of the size it asks for, aligned for it.
@@ -420,6 +478,8 @@ impl Gpu {
                     }
                 }
                 q.ClearStoredMessages();
+            } else {
+                crate::d3d::tests::unwatched();
             }
             if let Err(e) = self.device.GetDeviceRemovedReason() {
                 all.push(format!("the device is gone: {e}"));
