@@ -834,8 +834,16 @@ pub fn save_library() {
 /// pipelines a precompile had just made, 116 were compiled again by the next process to ask for them
 /// (138 s; the other 284 in about 2 ms each), and a run of the game compiled some 1,700 in the world
 /// right after a precompile (run d287, 2026-12-01). The blobs are ours: what is kept stays.
-pub fn store(dir: &Path, which: &[usize], threads: usize, each: impl FnMut(usize, Option<(f64, u8)>) + Send) {
-    go_through(dir, which, threads, Through::Store, None, each);
+///
+/// Where the card is lost, or has no memory for one ([`NoAnswer`]), none is begun after it, and it is not told.
+pub fn store(
+    dir: &Path,
+    which: &[usize],
+    threads: usize,
+    each: impl FnMut(usize, Option<(f64, u8)>) + Send,
+) -> Option<NoAnswer> {
+    super::unanswered::watch();
+    go_through(dir, which, threads, Through::Store, None, each).unanswered
 }
 
 /// Leonida: the pipelines of `which` (numbers in the file) whose blob is kept, each made once from its blob and let go
@@ -858,13 +866,21 @@ pub fn present(
     until: Option<std::time::Instant>,
     each: impl FnMut(usize, Option<(f64, u8)>) + Send,
 ) -> bool {
-    let well = go_through(dir, which, threads, Through::Present, until, each);
+    let well = go_through(dir, which, threads, Through::Present, until, each).well;
     // SAFETY: a plain query on the host device.
     let device_there = crate::host::host().is_none_or(|host| unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     if !device_there {
         tracing::warn!("driver blobs: the device is gone");
     }
     well && device_there
+}
+
+/// How [`go_through`] ended.
+struct Went {
+    /// No pipeline whose blob is kept was left unmade ([`present`]).
+    well: bool,
+    /// Why none was begun any more ([`store`]).
+    unanswered: Option<NoAnswer>,
 }
 
 /// What [`go_through`] does with each pipeline.
@@ -879,7 +895,8 @@ enum Through {
 /// [`store`] and [`present`]: the pipelines of `which` on `threads` threads, as `how` says, none begun past `until`.
 /// `each` is told 1 for a pipeline kept ([`store`]) or made from its blob ([`present`]), 2 for one [`present`] made
 /// again without its blob, 3 for one [`present`] did not make though its blob is kept (none begun after it: false),
-/// 4 for one the host refuses as it is described ([`store`]), 0 otherwise.
+/// 4 for one the host refuses as it is described ([`store`]), 0 otherwise. One of [`store`]'s that was not made for
+/// nothing of its own ([`no_answer`]) is not told, and none is begun after it.
 fn go_through(
     dir: &Path,
     which: &[usize],
@@ -887,7 +904,7 @@ fn go_through(
     how: Through,
     until: Option<std::time::Instant>,
     each: impl FnMut(usize, Option<(f64, u8)>) + Send,
-) -> bool {
+) -> Went {
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| {
         let _ = places.insert(hash, (stage, at, len));
@@ -903,6 +920,7 @@ fn go_through(
     let tell = |n: usize, came: Option<(f64, u8)>| (each.lock().unwrap_or_else(|e| e.into_inner()))(n, came);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let failed = std::sync::atomic::AtomicBool::new(false);
+    let unanswered = Mutex::new(None);
     // (Fewer begin another while the PC is short of memory: `super::admission`.)
     let (memory, _) = super::precompile::Memory::new(threads.max(1), false);
     let left = || {
@@ -976,12 +994,20 @@ fn go_through(
                             }
                         }
                     };
+                    if told == 0
+                        && how == Through::Store
+                        && let Some(why) = no_answer(began)
+                    {
+                        *unanswered.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
+                        next.store(which.len(), std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
                     tell(n, Some((began.elapsed().as_secs_f64() * 1e3, told)));
                 }
             });
         }
     });
-    !failed.into_inner()
+    Went { well: !failed.into_inner(), unanswered: unanswered.into_inner().unwrap_or_else(|e| e.into_inner()) }
 }
 
 /// Makes the host pipelines of those of `which` (numbers in the file) and

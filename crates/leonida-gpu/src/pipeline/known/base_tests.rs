@@ -683,6 +683,9 @@ fn lost_device() {
     let none = make(&book, &[1, 2], |n, c| told.push((n, c.map(|(_, made)| made))), no_answer);
     assert_eq!(told, [(1, None)], "begun, and nothing said of it nor of the one behind it");
     assert_eq!(none, Some(NoAnswer::CardLost));
+    told.clear();
+    let none = store(&book, &[1, 2], 1, |n, c| told.push((n, c.map(|(_, there)| there))));
+    assert_eq!((none, &*told), (Some(NoAnswer::CardLost), &[(1, None)][..]));
 }
 
 /// A program's translations, let go and read back through the shader cache of a folder in each form; and what stays: a
