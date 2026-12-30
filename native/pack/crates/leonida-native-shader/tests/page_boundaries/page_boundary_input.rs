@@ -8,6 +8,18 @@ pub(crate) fn boundary_container(
     rsrc2: u32,
     threads: [u32; 3],
 ) -> Vec<u8> {
+    container_of(code, vgprs, rsrc2, threads, &[[0, 0, 4, 0, 0]], &[]) // s[0:3].
+}
+
+/// The same with any root layout and list of used resources, as `native.rs` has their entries.
+pub(crate) fn container_of(
+    code: &[u32],
+    vgprs: u16,
+    rsrc2: u32,
+    threads: [u32; 3],
+    layout: &[[u32; 5]],
+    used: &[[u32; 5]],
+) -> Vec<u8> {
     fn write_word(bytes: &mut [u8], at: usize, value: u32) {
         bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
     }
@@ -18,25 +30,28 @@ pub(crate) fn boundary_container(
     const COMPUTE_RECORD: usize = 0x68;
     const STAGE_DATA: usize = COMPUTE_RECORD + 0x54;
     const ROOT_LAYOUT: usize = STAGE_DATA + 0x34;
-    const CODE: usize = ROOT_LAYOUT + 20;
+    let used_at = ROOT_LAYOUT + 20 * layout.len();
+    let code_at = used_at + 20 * used.len();
 
-    let mut payload = vec![0; CODE];
+    let mut payload = vec![0; ROOT_LAYOUT];
     write_qword(&mut payload, 0, 6);
     for slot in [0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x48] {
         write_qword(&mut payload, slot, 0xDEAD_BEEF_DEAD_BEEF);
     }
     write_qword(&mut payload, 0x60, COMPUTE_RECORD as u64);
-    write_qword(&mut payload, COMPUTE_RECORD, CODE as u64);
+    write_qword(&mut payload, COMPUTE_RECORD, code_at as u64);
     write_qword(&mut payload, COMPUTE_RECORD + 8, (code.len() * 4) as u64);
     write_word(&mut payload, COMPUTE_RECORD + 0x14, 1 << 5); // Wave32.
     write_qword(&mut payload, COMPUTE_RECORD + 0x28, ROOT_LAYOUT as u64);
-    write_word(&mut payload, COMPUTE_RECORD + 0x38, 1);
+    write_qword(&mut payload, COMPUTE_RECORD + 0x30, used_at as u64);
+    write_word(&mut payload, COMPUTE_RECORD + 0x38, layout.len() as u32);
+    write_word(&mut payload, COMPUTE_RECORD + 0x3c, used.len() as u32);
     write_word(&mut payload, COMPUTE_RECORD + 0x50, u32::from(vgprs));
     write_word(&mut payload, STAGE_DATA + 0x24, rsrc2);
     for (axis, size) in threads.into_iter().enumerate() {
         write_word(&mut payload, STAGE_DATA + 0x28 + 4 * axis, size);
     }
-    write_word(&mut payload, ROOT_LAYOUT + 8, 4); // s[0:3].
+    payload.extend(layout.iter().chain(used).flatten().flat_map(|word| word.to_le_bytes()));
     payload.extend(code.iter().flat_map(|word| word.to_le_bytes()));
 
     let mut fssm = b"FSSM".to_vec();

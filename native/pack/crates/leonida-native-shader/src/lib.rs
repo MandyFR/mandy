@@ -109,6 +109,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/sites.rs"),
         include_str!("emit/thirds.rs"),
         include_str!("emit/threading.rs"),
+        include_str!("emit/typed_counts.rs"),
         include_str!("emit/wave.rs"),
         include_str!("gfx10/fields.rs"),
         include_str!("gfx10/mod.rs"),
@@ -199,5 +200,6 @@ pub const SWITCHES: &[&str] = &[
     "LEONIDA_NATIVE_SHADER_OPT",
     "LEONIDA_NATIVE_SHADER_RAY_SOUND",
     "LEONIDA_NATIVE_SHADER_SPLIT_JOINS",
+    "LEONIDA_NATIVE_SHADER_TYPED_COUNTS",
     "LEONIDA_NATIVE_SMEM_VEC",
 ];
