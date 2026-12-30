@@ -102,14 +102,20 @@ const FLIES: [&str; 5] = ["AircraftYawLeft", "AircraftYawRight", "AircraftPitchF
 /// The two triggers: the line, its row, and the click that presses it by itself.
 const CLICKS: [(&str, Names, &str); 2] = [("LT", &["aim_key", "lt"], "Mouse2"), ("RT", &["shoot_key", "rt"], "Mouse1")];
 
-/// Keys that press the pad's cross in an earlier port's layouts without a row that says so.
-const UNSAID: &[(&str, &str)] = &[("DpadUp", "1"), ("DpadDown", "2"), ("DpadLeft", "3"), ("DpadRight", "4")];
+/// Keys that press the pad's cross in an earlier port's layouts without a row that says so, and the buttons of the mouse that look behind, open the weapon
+/// wheel and take cover there.
+const UNSAID: &[(&str, &str)] =
+    &[("DpadUp", "1"), ("DpadDown", "2"), ("DpadLeft", "3"), ("DpadRight", "4"), ("RS", "Mouse3"), ("LB", "Mouse4"), ("RB", "Mouse5")];
+/// Those the Classic layout has for its puzzles, which no row here says ([`crate::actions`] has them).
+const FOR_PUZZLES: [&str; 2] = ["Mouse4", "Mouse5"];
 
-/// Lines of an earlier port's file that are no keys, though their values can look like one: `keyboard_driving = 1` is not the key 1.
-const NO_KEYS: &[&str] = &[
-    "profile", "enabled", "sensitivity", "mouse_sensitivity", "invert_y", "wheel_invert", "keyboard_driving", "vehicle_auto_center", "gas_rise_ms",
-    "gas_fall_ms", "walk_scale",
-];
+/// Lines with keys that neither [`MADE_OF`] nor [`crate::actions`] has: those of a session, the picture's, and the older names of the nitrous.
+const KEYS_TOO: &[&str] = &["online_chat", "onlinechat", "online_accept", "onlineaccept", "screenshot", "screen_shot", "n2o", "nitro"];
+
+/// Whether a line of an earlier port's file names keys. The value of any other may look like one all the same: `keyboard_driving = 1` is not the key 1.
+fn names_keys(line: &str) -> bool {
+    MADE_OF.iter().flat_map(|(_, parts)| *parts).any(|names| names.contains(&line)) || crate::actions::is(line) || KEYS_TOO.contains(&line)
+}
 
 /// An earlier port's file, as `controls_ini` reads one.
 type Said = HashMap<String, String>;
@@ -154,8 +160,9 @@ fn composed(said: &Said, rows: Rows) -> Vec<(&'static str, String)> {
         all.push((line, on));
     }
     // (One the player has given to anything else stays with that.)
-    for &(line, name) in UNSAID {
-        let named = said.iter().filter(|(line, _)| !NO_KEYS.contains(&line.as_str())).filter_map(|(_, value)| keys(value)).flatten();
+    let unsaid = UNSAID.iter().filter(|(_, name)| rows != CLASSIC || !FOR_PUZZLES.contains(name));
+    for &(line, name) in unsaid {
+        let named = said.iter().filter(|(line, _)| names_keys(line)).filter_map(|(_, value)| keys(value)).flatten();
         let taken = named.chain(all.iter().flat_map(|(_, on)| on.iter().copied())).any(|has| key(has) == key(name));
         if !taken && let Some((_, on)) = all.iter_mut().find(|(has, _)| *has == line) {
             on.push(name);
@@ -312,7 +319,7 @@ mod tests {
     #[test]
     fn the_modern_layout() {
         let is = |line| of(Layout::Modern, line);
-        assert_eq!(["B", "DpadRight", "Menu", "RS", "Walk", "Horn", "QuickThrow"].map(is), ["R, Backspace", "E, Right, 4", "Esc, P, M", "C", "none", "N", "G"]);
+        assert_eq!(["B", "DpadRight", "Menu", "RS", "Walk", "Horn", "QuickThrow"].map(is), ["R, Backspace", "E, Right, 4", "Esc, P, M", "C, Mouse3", "none", "N", "G"]);
     }
 
     /// The left click shoots and the right one aims by themselves. A control on foot that has one has it alone, and either trigger on a button of the mouse
@@ -344,6 +351,37 @@ mod tests {
             assert_eq!(lines(&format!("{control} = Mouse2")), ["Mouse1, X", "Mouse2, Z", "none"], "{control}");
             assert_eq!(lines(&format!("{control} = Mouse1; shoot_key = Mouse2; aim_key = Mouse1")), ["Mouse2", "Mouse1", "none"], "{control}");
         }
+    }
+
+    /// A number that a session's line has, or another one's that is no row's, is not the cross as well.
+    #[test]
+    fn a_number_that_a_line_names_is_that_lines_alone() {
+        let right = |line: &str| {
+            let said: Said = [(line.to_owned(), "4".to_owned())].into();
+            composed(&said, MODERN).into_iter().find(|(name, _)| *name == "DpadRight").expect("a line").1
+        };
+        assert_eq!(right("a_line_of_tomorrow"), "E, Right, 4");
+        for line in KEYS_TOO {
+            assert_eq!(right(line), "E, Right", "{line}");
+        }
+    }
+
+    /// The middle button looks behind, the two at the side are the weapon wheel and the cover by themselves, as in the usual engine: but not where a line of the
+    /// player's or of the layout has the button.
+    #[test]
+    fn the_middle_and_side_buttons_do_what_they_do_where_no_line_has_them() {
+        let lines = |text: &str| {
+            let said: Said = text.split(';').filter_map(|line| line.split_once('=')).map(|(name, value)| (name.trim().into(), value.trim().into())).collect();
+            let all = composed(&said, MODERN);
+            ["RS", "LB", "RB"].map(|line| all.iter().find(|(name, _)| *name == line).expect("a line").1.clone())
+        };
+        assert_eq!(lines(""), ["C, Mouse3", "Tab, Mouse4", "Q, Mouse5"]);
+        assert_eq!(lines("look_behind = N; weapon_wheel = none"), ["N, Mouse3", "Mouse4", "Q, Mouse5"]);
+        for control in ["jump", "melee", "focus", "walk", "aim_key", "horn", "handbrake", "left_stick_drag", "right_stick_drag", "right_stick_mouse", "flight_fire", "radio_wheel"] {
+            assert_eq!(lines(&format!("{control} = Mouse4")), ["C, Mouse3", "Tab", "Q, Mouse5"], "{control}");
+        }
+        assert_eq!(lines("cover = Q, Mouse3; left_stick_drag = Mouse4; right_stick_drag = R, Mouse5"), ["C", "Tab", "Q, Mouse3"], "Classic's own");
+        assert_eq!(["RS", "LB", "RB"].map(|line| of(Layout::Classic, line)), ["C", "Tab", "Q, Mouse3"], "the two at the side are for its puzzles");
     }
 
     #[test]

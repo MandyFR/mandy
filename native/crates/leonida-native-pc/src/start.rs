@@ -214,6 +214,11 @@ fn set_up() -> Result<Option<usize>, String> {
         // (Kept for the player who hosts or joins a session; nothing of the game's code is changed before that.)
         panels::session::provide(&image, &is, &sections(&image), &at.data);
         engine::threads::recording_threads(base);
+        keep_timer_fraction(
+            base + 0x222_60f7,
+            is == title::BUILD,
+            leonida_core::switch::on_by_default("LEONIDA_TIMER_FRACTION"),
+        );
         // (Before this process has a device: see there.)
         render::before_the_card(&places);
         render::card()?;
@@ -254,6 +259,70 @@ fn set_up() -> Result<Option<usize>, String> {
     leonida_native_loader::dump_stacks_on_schedule();
     // SAFETY: all that the program and its libraries ask for is filled in.
     unsafe { image.enter(libraries, || {}) }.map(Some).map_err(said)
+}
+
+/// Keep the fractional millisecond carry by storing EAX instead of EDX.
+///
+/// # Safety
+/// For the supported build, `at` is the mapped timer instruction and the title has not run.
+unsafe fn keep_timer_fraction(at: usize, known_build: bool, enabled: bool) {
+    // This hash matches exactly one three-byte sequence: mov [rcx+0x10], edx.
+    const STORE: leonida_core::title_code::Code =
+        leonida_core::title_code::Code::new(3, 0x6a0d_451b_01de_e28d);
+
+    if !enabled {
+        tracing::info!("game timers: fractional carry fix disabled (LEONIDA_TIMER_FRACTION)");
+        return;
+    }
+    if !known_build {
+        tracing::warn!("game timers: fractional carry fix is for build 1.0.2.1");
+        return;
+    }
+    // SAFETY: the caller's promise. Check the whole instruction before changing its source register.
+    let Some(was) = (unsafe { STORE.read(at) }) else {
+        tracing::warn!("game timers: instruction differs, left unchanged");
+        return;
+    };
+    let mut new = was.clone();
+    new[1] = 0x41;
+    // SAFETY: the caller's promise. The loader compares the original bytes again.
+    let patched = unsafe { leonida_native_loader::patch(at, &was, &new) };
+    match patched {
+        Ok(()) => tracing::info!("game timers: fractional carry kept"),
+        Err(e) => tracing::warn!("game timers: fractional carry fix left unapplied: {e}"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn game_timers_keep_fraction_only_at_expected_instruction() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+
+    // Assemble the test instructions from the MOV opcode, ModR/M and displacement.
+    let store = |register: u8, displacement| [0x89, 0x41 | (register << 3), displacement];
+    let expected = store(2, 0x10);
+    let replacement = store(0, 0x10);
+    // SAFETY: this test owns the page and never executes it.
+    unsafe {
+        let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        assert!(!page.is_null());
+        let instruction = page.cast::<[u8; 3]>();
+        for (original, known_build, enabled, wanted) in [
+            (expected, true, true, replacement),
+            ([0x8b, expected[1], expected[2]], true, true, [0x8b, expected[1], expected[2]]),
+            (store(1, 0x10), true, true, store(1, 0x10)),
+            (store(2, 0x11), true, true, store(2, 0x11)),
+            (expected, true, false, expected),
+            (expected, false, true, expected),
+        ] {
+            instruction.write(original);
+            keep_timer_fraction(instruction as usize, known_build, enabled);
+            assert_eq!(instruction.read(), wanted);
+        }
+        assert_ne!(VirtualFree(page, 0, MEM_RELEASE), 0);
+    }
 }
 
 /// The variables this start has set itself, by what the player's files say.
