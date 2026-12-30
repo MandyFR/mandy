@@ -1812,6 +1812,12 @@ impl Card {
         found
     }
 
+    /// How many jobs are to go before the rest.
+    #[cfg(test)]
+    pub(super) fn put_first(&self) -> usize {
+        lock(&self.jobs).first.len()
+    }
+
     /// Somebody begins to stand still for a texture, until what this returns is gone.
     pub(super) fn waits(&self) -> impl Drop + '_ {
         struct Waits<'a>(&'a AtomicU32);

@@ -714,9 +714,13 @@ fn what_is_waited_for_comes_before_the_rest() {
     }
     let shown = |slot: u32| lock(&b.slots.said).iter().any(|said| said.0 == slot);
     std::thread::scope(|s| {
-        let one = s.spawn(|| b.port.wait(Duration::from_secs(5), &For::Slot(33), || shown(33)));
-        let other = s.spawn(|| b.port.now(handles[37], None, Duration::from_secs(5)).is_some());
-        std::thread::sleep(Duration::from_millis(30));
+        let one = s.spawn(|| b.port.wait(Duration::from_secs(20), &For::Slot(33), || shown(33)));
+        let other = s.spawn(|| b.port.now(handles[37], None, Duration::from_secs(20)).is_some());
+        // (On a full PC a thread may begin late, and who waits may have to try several times: nothing is brought before both are put forward.)
+        let began = Instant::now();
+        while b.port.card.put_first() < 2 && began.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         b.port.settle();
         assert!(one.join().expect("he goes on") && other.join().expect("and he"));
     });
@@ -1119,10 +1123,18 @@ fn whoever_waits_lends_his_rank_to_those_who_bring() {
     let rank = || unsafe { GetThreadPriority(GetCurrentThread()) };
     let on_one = || unsafe { SetThreadAffinityMask(GetCurrentThread(), 2) };
     let (stop, brought, after) = (AtomicBool::new(false), AtomicI32::new(i32::MIN), AtomicI32::new(i32::MIN));
+    // (What is tried is the lending, and not which of the two has the processor first: one that is not known yet is lent nothing.)
+    let (known, spins) = (AtomicBool::new(false), AtomicBool::new(false));
+    let until = |there: &AtomicBool| {
+        while !there.load(Relaxed) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
     std::thread::scope(|s| {
         s.spawn(|| {
             on_one();
             b.port.ranks.join();
+            known.store(true, Relaxed);
             let mut worker = Worker::default();
             while !stop.load(Relaxed) {
                 worker.turn(&b.port.card, &mut |d| {
@@ -1135,12 +1147,15 @@ fn whoever_waits_lends_his_rank_to_those_who_bring() {
         });
         s.spawn(|| {
             on_one();
+            until(&known);
             // SAFETY: as above.
             let _ = unsafe { SetThreadPriority(GetCurrentThread(), engines) };
+            spins.store(true, Relaxed);
             while !stop.load(Relaxed) {
                 std::hint::spin_loop();
             }
         });
+        until(&spins);
         let waits = s.spawn(|| b.port.wait(Duration::from_secs(2), &For::Slot(7), shown));
         std::thread::sleep(Duration::from_millis(30));
         let began = Instant::now();
