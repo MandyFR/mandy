@@ -333,6 +333,11 @@ impl Submission {
                     }
                 }
                 Order::Wait { address, value } => {
+                    // (What is over needs no end of a call, and the lists behind it go out with those in front.)
+                    if self.signals.is_there(address, value) {
+                        labels::went("waits", which, address, value);
+                        continue;
+                    }
                     self.flush(which, &mut g);
                     labels::went("waits", which, address, value);
                     if let Some(fence) = self.signals.wait(&card.queue, address, value) {
@@ -789,6 +794,8 @@ struct Signal {
     /// Whether somebody signals the fence as the word is written: a queue, or [`Signals::told`].
     followed: bool,
     last: u64,
+    /// It was told to say less than before, once at least: that may still be on its way to the card, whatever the fence says now.
+    fell: bool,
     /// Who wrote it last.
     by: Option<By>,
 }
@@ -812,7 +819,11 @@ struct Signals {
     late: Mutex<Vec<Late>>,
     any: AtomicBool,
     wake: Event,
+    /// `LEONIDA_NATIVE_RENDER_WAITS_THERE=0`: a queue is told to wait for what is there already as well.
+    skips: bool,
     waits: AtomicU64,
+    /// Those of them that were over before the queue had come to them.
+    there: AtomicU64,
     writes: AtomicU64,
     told: AtomicU64,
     /// Waits for words nobody was seen to write; writes of less than was there; words whose memory was gone.
@@ -831,7 +842,9 @@ impl Signals {
             late: Mutex::default(),
             any: AtomicBool::new(false),
             wake,
+            skips: super::stays_on("LEONIDA_NATIVE_RENDER_WAITS_THERE"),
             waits: AtomicU64::new(0),
+            there: AtomicU64::new(0),
             writes: AtomicU64::new(0),
             told: AtomicU64::new(0),
             strange: AtomicU64::new(0),
@@ -848,12 +861,13 @@ impl Signals {
             std::collections::hash_map::Entry::Vacant(e) => {
                 // SAFETY: a plain creation. (If it fails the device is gone, and the next call says it.)
                 let fence = unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
-                e.insert(Signal { fence, followed: false, last: 0, by: None })
+                e.insert(Signal { fence, followed: false, last: 0, fell: false, by: None })
             }
         };
         if let Some((value, by)) = value {
             if value < s.last {
                 self.fell.fetch_add(1, Relaxed);
+                s.fell = true;
             }
             (s.last, s.by) = (value, Some(by));
             if !std::mem::replace(&mut s.followed, true) {
@@ -882,6 +896,18 @@ impl Signals {
         // SAFETY: a fence that lives as long as `self`.
         let _ = unsafe { queue.Signal(&fence, value) };
         self.is_late(Late { address, value, fence, by_card: true, behind: None });
+    }
+
+    /// Whether the card has the word say `value` by now, and says no less later: a wait for it is over before it begins.
+    fn is_there(&self, address: u64, value: u64) -> bool {
+        // SAFETY: a plain query. (All ones: the device is gone.)
+        let there = self.skips
+            && lock(&self.all).get(&address).is_some_and(|s| s.followed && !s.fell && (value..u64::MAX).contains(&unsafe { s.fence.GetCompletedValue() }));
+        if there {
+            self.waits.fetch_add(1, Relaxed);
+            self.there.fetch_add(1, Relaxed);
+        }
+        there
     }
 
     /// The fence the queue waits for now.
@@ -968,10 +994,11 @@ impl Signals {
     fn line(&self) -> String {
         let n = |v: &AtomicU64| v.load(Relaxed);
         format!(
-            "{} words between the queues: {} waits, {} writes of the card's, {} of the processor's; {} waits for one nobody was seen to write, {} \
+            "{} words between the queues: {} waits ({} for what was there), {} writes of the card's, {} of the processor's; {} waits for one nobody was seen to write, {} \
              writes of less than was there, {} words whose memory was gone",
             lock(&self.all).len(),
             n(&self.waits),
+            n(&self.there),
             n(&self.writes),
             n(&self.told),
             n(&self.strange),

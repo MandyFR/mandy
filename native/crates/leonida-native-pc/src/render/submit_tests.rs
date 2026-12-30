@@ -312,6 +312,43 @@ fn queues_wait_for_each_others_words_whichever_comes_first() {
     b.quiet();
 }
 
+/// A wait that is over does not end a call: what is behind it goes out with what is in front.
+#[test]
+fn a_wait_for_what_is_there_is_none() {
+    let Some(b) = Bench::new() else { return };
+    b.put(&[5, 0, 0]);
+    let (word, done) = (AtomicU64::new(0), Arc::new(Word::default()));
+    let address = word.as_ptr() as u64;
+    let calls = || b.s.counts.calls[0].load(Relaxed);
+    let round = |value: u64, n: u64| {
+        let before = calls();
+        b.s.go(0, vec![b.copy(false, 0, 1), Order::Wait { address, value }, b.copy(false, 1, 2)]);
+        b.s.signal(0, &done, n);
+        b.until("the batch", || done.now() == n);
+        calls() - before
+    };
+    let card_has = |value: u64| {
+        // SAFETY: a plain query.
+        b.until("the card has the word", || unsafe { lock(&b.s.signals.all)[&address].fence.GetCompletedValue() } == value);
+    };
+    b.s.told(address, 7);
+    card_has(7);
+    assert_eq!((round(7, 1), round(3, 2), b.has(3)), (1, 1, vec![5; 3]));
+    assert_eq!(b.s.signals.there.load(Relaxed), 2);
+    // One that is not there yet is waited for, and so is one that fell once: what is on its way to the card may be less.
+    let before = calls();
+    b.s.go(0, vec![b.copy(false, 0, 1), Order::Wait { address, value: 8 }, b.copy(false, 1, 2)]);
+    b.s.signal(0, &done, 3);
+    assert_eq!((calls() - before, done.now()), (2, 2));
+    b.s.told(address, 8);
+    b.until("the word was told", || done.now() == 3);
+    b.s.told(address, 1);
+    card_has(1);
+    assert_eq!(round(1, 4), 2);
+    assert_eq!(b.s.signals.there.load(Relaxed), 2);
+    b.quiet();
+}
+
 #[test]
 fn a_queue_waits_for_what_the_processor_writes() {
     for which in [0, 3] {
