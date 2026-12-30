@@ -1009,6 +1009,24 @@ impl Recorder {
         unsafe { &*Arc::as_ptr(&self.r) }
     }
 
+    /// Puts the barriers in front of a piece of work into the list; the card notes behind them that the piece is begun ([`stood`]).
+    #[inline]
+    pub(super) fn emit(&mut self, list: &ID3D12GraphicsCommandList7) {
+        let waited = self.tracker.waits_for_all();
+        self.tracker.emit(list);
+        if let Some(open) = &mut self.open {
+            stood::is_next(open, waited);
+        }
+    }
+
+    /// What was to be recorded next is not: the card does not note it.
+    #[inline]
+    pub(super) fn takes_back(&mut self) {
+        if let Some(open) = &mut self.open {
+            stood::takes_back(open);
+        }
+    }
+
     /// The work recorded from here on is of this kind ([`clock`], [`crash`]).
     #[inline]
     pub(super) fn mark(&mut self, kind: u64, name: impl Fn() -> String) {
@@ -1172,6 +1190,7 @@ impl Recorder {
         if !self.is_long(self.work_cut) {
             return Ok(false);
         }
+        let same = self.open.as_ref().and_then(stood::last);
         // (By itself `begin` goes on with a list that is not too long for draws.)
         self.end();
         // SAFETY: the caller's.
@@ -1179,7 +1198,10 @@ impl Recorder {
             return Err("no list for the rest of long work".to_owned());
         }
         *list = self.list();
-        self.tracker.emit(list);
+        if let (Some(open), Some(same)) = (&mut self.open, same) {
+            stood::goes_on(open, same);
+        }
+        self.emit(list);
         Ok(true)
     }
 
@@ -1198,6 +1220,7 @@ impl Recorder {
         self.end_queries(&open.list);
         let read = self.tracker.leave();
         r.views.settle();
+        let waited = self.worked && self.tracker.waits_for_all();
         if self.worked {
             if let Some(clock) = clock::running() {
                 clock.mark(&mut open, clock::HOME, || "back to the layouts between lists".into());
@@ -1213,9 +1236,13 @@ impl Recorder {
                 // SAFETY: the list's end; everything went home.
                 unsafe { listing::left(self.number, &open.list, &r.device, self.tracker.seen()) };
             }
+            if clock::is_told(&open) || work::is_told(&open) {
+                stood::goes_on(&mut open, stood::MEASURED);
+                stood::is_next(&mut open, waited);
+            }
             clock::closes(&mut open);
             work::ends(&open);
-            stood::ends(&open);
+            stood::ends(&mut open);
             // SAFETY: a list of ours, recorded on this thread.
             if let Err(e) = unsafe { open.list.Close() } {
                 r.why(&format!("a list that does not close: {e}"));
@@ -1253,7 +1280,10 @@ impl Recorder {
         let list = self.list();
         let open = &mut self.open;
         self.tracker.aside(&list, textures, || match open {
-            Some(open) => clock::parts(clock::running(), open, || f(&list)),
+            Some(open) => {
+                stood::is_next(open, false);
+                clock::parts(clock::running(), open, || f(&list));
+            }
             None => f(&list),
         });
         self.worked = true;
@@ -1266,6 +1296,10 @@ impl Recorder {
     /// another layout and back, as [`Self::aside`] has them. `kind`: one of [`clock`]'s.
     pub(super) fn behind(&mut self, kind: u64, name: &str, f: impl FnOnce(&ID3D12GraphicsCommandList7)) {
         self.mark(kind, || name.into());
+        // (Its waits are its own: the note stands in front of them, and says of none that all before it is done.)
+        if let Some(open) = &mut self.open {
+            stood::is_next(open, false);
+        }
         f(&self.list());
         self.forget_state(1);
     }
@@ -1603,7 +1637,7 @@ impl Recorder {
             if self.program.as_ref().is_some_and(|(_, program)| program.adds_up) {
                 self.tracker.memory();
             }
-            self.tracker.emit(&list);
+            self.emit(&list);
             let role = self.role();
             if role == Some(Role::Misses) && self.misses_nothing(pipe) {
                 self.reflect_nothing(&list, pipe);
@@ -2186,7 +2220,11 @@ impl Recorder {
             // SAFETY: the caller's.
             unsafe { self.stage(list, pipe, n, &roots, plan, stage_no as u32, stage, quad) };
         }
-        !std::mem::take(&mut self.too_long)
+        let fits = !std::mem::take(&mut self.too_long);
+        if !fits {
+            self.takes_back();
+        }
+        fits
     }
 
     #[inline]

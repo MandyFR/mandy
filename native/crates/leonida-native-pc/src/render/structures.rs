@@ -154,7 +154,7 @@ impl Recorder {
             let mut list = self.list();
             self.mark(clock::STRUCTURES, || "structures for rays".into());
             self.tracker.memory();
-            self.tracker.emit(&list);
+            self.emit(&list);
             let (mut empty, mut says) = (Vec::new(), Vec::new());
             for (&from, &to) in from.iter().zip(to) {
                 let (Some((_, Some(source))), Some((room, _))) = (r.rays.at(from), r.rays.at(to)) else {
@@ -205,7 +205,7 @@ impl Recorder {
             let list = self.list();
             self.mark(clock::STRUCTURES, || "structures for rays".into());
             self.tracker.memory();
-            self.tracker.emit(&list);
+            self.emit(&list);
             self.say(&list, says);
             self.tracker.memory();
             self.worked = true;
@@ -649,7 +649,7 @@ impl Recorder {
         let mut list = self.list();
         self.mark(clock::STRUCTURES, || "structures for rays".into());
         self.tracker.memory();
-        self.tracker.emit(&list);
+        self.emit(&list);
         // SAFETY: the caller's list; buffers that live as long as it runs; programs of ours, whose root signature has these parameters.
         unsafe {
             if !batch.unpacking.is_empty() {

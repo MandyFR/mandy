@@ -310,7 +310,7 @@ impl Recorder {
                 return;
             }
             self.mark(clock::CLEARS, || "clears".into());
-            self.tracker.emit(&list);
+            self.emit(&list);
             let value = |view: usize| {
                 let texture = get::<usize>(view + 8);
                 let tracker = get::<usize>(get::<usize>(r.engine.trackers) + 8 * usize::from(get::<u16>(texture + 0x12)) - 8);
@@ -378,6 +378,8 @@ impl Recorder {
             } else {
                 self.bytes(to, from)
             };
+            // (One of nothing, or one that cannot be, has recorded nothing.)
+            self.takes_back();
             match done {
                 Ok(()) => r.counts.copies.fetch_add(1, Relaxed),
                 Err(why) => return r.why(&format!("a copy: {why}")),
@@ -409,7 +411,7 @@ impl Recorder {
         self.reach("a copy", to, len);
         self.reach("a copy", from, len);
         let mut list = self.list();
-        self.tracker.emit(&list);
+        self.emit(&list);
         while len != 0 {
             let place = |a: u64| r.space.place_of_any(a).ok_or_else(|| "bytes outside the title's space".to_owned());
             let ((a, a_at), (b, b_at)) = (place(to)?, place(from)?);
@@ -520,7 +522,7 @@ impl Recorder {
         written.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
         self.mark(clock::ROWS, || "rows for the title's processor".into());
         let list = self.list();
-        self.tracker.emit(&list);
+        self.emit(&list);
         for t in &written {
             self.put_in_place(&list, t);
             self.units += COPY;
@@ -607,9 +609,10 @@ impl Recorder {
             let done = match r.textures.get(api).or_else(|| r.views.stand_in_for(api)) {
                 Some(t) => self.rows_of_item(item, &t),
                 // (Nothing was drawn into it so far.)
-                None if self.r.draws(api) => return,
+                None if self.r.draws(api) => return self.takes_back(),
                 None => self.copy_bytes(to, (self.r.engine.address_of)(object), u64::from(get::<u32>(item + 0x24))),
             };
+            self.takes_back();
             match done {
                 Ok(()) => _ = self.r.counts.copies.fetch_add(1, Relaxed),
                 Err(why) => self.r.why(&format!("a copy: {why}")),
@@ -651,7 +654,7 @@ impl Recorder {
             std::ptr::copy_nonoverlapping(get::<*const u8>(from + end::OBJECT), (m.cpu + at as usize) as *mut u8, len as usize);
             self.reach("an update", address, len);
             let mut list = self.list();
-            self.tracker.emit(&list);
+            self.emit(&list);
             while len != 0 {
                 let (buffer, place) = r.space.place_of_any(address).ok_or("bytes outside the title's space")?;
                 let run = len.min(r.space.room(address));
@@ -900,7 +903,7 @@ impl Recorder {
             }
         }
         let list = self.list();
-        self.tracker.emit(&list);
+        self.emit(&list);
         list
     }
 
@@ -1036,7 +1039,10 @@ impl Recorder {
                 let r = self.shared();
                 self.barriers();
                 let list = self.list();
-                self.tracker.emit(&list);
+                if let Some(open) = &mut self.open {
+                    super::super::stood::goes_on(open, super::super::stood::TITLES_CLOCK);
+                }
+                self.emit(&list);
                 self.reach("a clock's result", to, 8);
                 match (r.queries.clock(&r.device), r.space.place_of_any(to)) {
                     (Ok((heap, n)), Some((buffer, at))) => {
@@ -1103,7 +1109,10 @@ impl Recorder {
             };
             self.barriers();
             let list = self.list();
-            self.tracker.emit(&list);
+            if let Some(open) = &mut self.open {
+                super::super::stood::goes_on(open, super::super::stood::ANSWERS);
+            }
+            self.emit(&list);
             for (from, count) in runs {
                 let to = address + 8 * u64::from(from);
                 self.reach("a query's result", to, 8 * u64::from(count));
