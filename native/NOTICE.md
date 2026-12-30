@@ -1751,3 +1751,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-pc/src/render/busy.rs` (the busiest threads in the log)
 
 - From Tequila `af6310c0` (Marc Mas, github.com/recompdev/tequila, GPL-3.0-or-later), its `render/busy.rs`: here every 30 seconds.
+
+`crates/leonida-native-pc/src/render/views.rs` (`stale_of`)
+
+- After Tequila `11402730` (Marc Mas, github.com/recompdev/tequila, GPL-3.0-or-later): a frame's share of the slots is looked through by shards, each
+  locked once.
