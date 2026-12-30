@@ -1446,6 +1446,11 @@ struct Seen {
 
 /// Those of the renderer that was made last, for the report on a lost card.
 static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+#[cfg(test)]
+thread_local! {
+    /// The same of a test's own thread: another test makes a renderer meanwhile.
+    static SEEN_HERE: std::cell::RefCell<Option<Seen>> = const { std::cell::RefCell::new(None) };
+}
 
 impl Seen {
     fn new(device: &ID3D12Device) -> Result<Seen, String> {
@@ -1453,6 +1458,8 @@ impl Seen {
             Ok((words, heap, buffer)) => Seen { buffer, _heap: Some(heap), words },
             Err(_) => Seen::read_back(device)?,
         };
+        #[cfg(test)]
+        SEEN_HERE.set(Some(seen.clone()));
         *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(seen.clone());
         Ok(seen)
     }
@@ -1486,6 +1493,10 @@ fn in_words([none, unbuilt, elsewhere, nowhere, all]: [u32; 5]) -> String {
 /// For the report on a card that is lost, or that nothing comes back from: how many instances had nothing in them, as far as the card had told. (It tells before
 /// it builds anything of them. "Of 0 looked up": it never came to that.)
 pub(super) fn told() -> String {
+    #[cfg(test)]
+    if let Some(seen) = SEEN_HERE.with_borrow(Option::clone) {
+        return format!("; {}", in_words(seen.left_out()));
+    }
     SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or_else(String::new, |seen| format!("; {}", in_words(seen.left_out())))
 }
 
