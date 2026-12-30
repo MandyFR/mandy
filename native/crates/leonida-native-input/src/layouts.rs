@@ -1,7 +1,8 @@
 //! Whole layouts of the keys: the usual one, and the two others an earlier port has. (Its names, keys and rules are `gameinput/mouse.rs`', GPL-3.0-or-later.)
 //!
 //! An earlier port has a row for each thing a player does, `bindings.ini` a line for each button of a pad; [`MADE_OF`] says which rows make up a line. In a
-//! layout of an earlier port's a key presses the button it is set to, whatever layout the game has for pads (`AutoPadLayout = 0`).
+//! layout of an earlier port's a key presses the button it is set to, whatever layout the game has for pads (`AutoPadLayout = 0`), and what flies an
+//! aircraft are its own rows (`actions.rs`), none of the lines [`FLIES`].
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -40,8 +41,6 @@ const CLASSIC: Rows = &[
     ("focus", "CapsLock"), ("confirm", "Enter"), ("cancel", "Backspace"), ("view", "V, M"), ("menu", "Esc"), ("pause", "P"), ("map", "none"),
     ("dpad_up", "Up, T"), ("dpad_down", "Down"), ("dpad_left", "Left"), ("dpad_right", "Right"),
     ("aim_key", "Z"), ("shoot_key", "X"), ("handbrake", "Space"), ("right_stick_mouse", "Alt"), ("horn", "G"), ("headlights", "H"),
-    ("flight_yaw_left", "A, Num7"), ("flight_yaw_right", "D, Num9"), ("flight_pitch_down", "Num8, I"), ("flight_pitch_up", "Num5, K"),
-    ("flight_gear", "G"),
 ];
 
 /// What an earlier port's rows have without a line.
@@ -89,18 +88,16 @@ const MADE_OF: &[(&str, &[Names])] = &[
     ("RightStickMouse", &[&["right_stick_mouse", "rightstickmouse"]]),
     ("Horn", &[&["horn"]]),
     ("Headlights", &[&["headlights"]]),
-    ("AircraftGear", &[&["flight_gear", "flightgear"]]),
-    ("AircraftYawLeft", &[&["flight_yaw_left", "flightyawleft"]]),
-    ("AircraftYawRight", &[&["flight_yaw_right", "flightyawright"]]),
-    ("AircraftPitchForward", &[&["flight_pitch_down", "flightpitchdown"]]),
-    ("AircraftPitchBack", &[&["flight_pitch_up", "flightpitchup"]]),
 ];
 
 /// The lines that take one key.
-const ONE_KEY: &[&str] = &["Handbrake", "RightStickMouse", "Horn", "Headlights", "AircraftGear", "AircraftYawLeft", "AircraftYawRight"];
+const ONE_KEY: &[&str] = &["Handbrake", "RightStickMouse", "Horn", "Headlights"];
 
 /// The lines of what is done in a seat only.
-const IN_A_SEAT: &[&str] = &["Handbrake", "Horn", "Headlights", "AircraftGear", "AircraftYawLeft", "AircraftYawRight", "AircraftPitchForward", "AircraftPitchBack"];
+const IN_A_SEAT: &[&str] = &["Handbrake", "Horn", "Headlights"];
+
+/// The lines of the aircraft in the usual `bindings.ini`.
+const FLIES: [&str; 5] = ["AircraftYawLeft", "AircraftYawRight", "AircraftPitchForward", "AircraftPitchBack", "AircraftGear"];
 
 /// The two triggers: the line, its row, and the click that presses it by itself.
 const CLICKS: [(&str, Names, &str); 2] = [("LT", &["aim_key", "lt"], "Mouse2"), ("RT", &["shoot_key", "rt"], "Mouse1")];
@@ -168,10 +165,7 @@ fn composed(said: &Said, rows: Rows) -> Vec<(&'static str, String)> {
     let is_on = |lines: &[&str], name: &str| lines.iter().flat_map(|line| on(line)).any(|has| key(has) == key(name));
     let mut lines = Vec::new();
     for (line, on) in &all {
-        let one = ONE_KEY.contains(line);
-        // A steers a plane here, which an earlier port has as a yaw key too: the other key of such a row is the one for it.
-        let mut on = on.iter().filter(|name| !line.starts_with("AircraftYaw") || !is_on(&["MoveLeft", "MoveRight"], name)).copied();
-        let text = if one { on.next().unwrap_or("none").to_owned() } else { on.collect::<Vec<_>>().join(", ") };
+        let text = if ONE_KEY.contains(line) { on.first().copied().unwrap_or("none").to_owned() } else { on.join(", ") };
         lines.push((*line, if text.is_empty() { "none".into() } else { text }));
     }
     // What only this side has gives way where the key is for something else in the same moment.
@@ -186,6 +180,7 @@ fn composed(said: &Said, rows: Rows) -> Vec<(&'static str, String)> {
     let aims = on("LT").into_iter().find(|name| key(name).is_some_and(is_mouse_button)).filter(|name| !at_the_wheel(name));
     lines.push(("VehicleAim", aims.unwrap_or("none").to_owned()));
     lines.push(("AutoPadLayout", "0".into()));
+    lines.extend(FLIES.map(|line| (line, "none".into())));
     lines
 }
 
@@ -210,7 +205,7 @@ pub(crate) fn rows(said: &Said) -> Vec<(&'static str, String)> {
             let mut lines = composed(&changed, MANDY);
             lines.retain(|(line, _)| {
                 let parts = MADE_OF.iter().find(|(name, _)| name == line).map(|(_, parts)| *parts);
-                parts.is_none_or(|parts| parts.iter().any(|names| said_of(&changed, names).is_some()))
+                !FLIES.contains(line) && parts.is_none_or(|parts| parts.iter().any(|names| said_of(&changed, names).is_some()))
             });
             lines
         }
@@ -311,7 +306,7 @@ mod tests {
         assert_eq!(["A", "B", "X", "Y"].map(is), ["Shift, Enter", "Backspace", "Space, B", "F, E"]);
         assert_eq!(["LT", "RT", "Menu", "View", "RB"].map(is), ["Mouse2, Z", "Mouse1, X", "Esc, P", "V, M", "Q, Mouse3"]);
         assert_eq!(["Horn", "Walk", "QuickThrow", "SwitchShoulder", "AutoPadLayout"].map(is), ["G", "G", "none", "none", "0"]);
-        assert_eq!(["AircraftYawLeft", "AircraftYawRight", "AircraftPitchForward", "Dive"].map(is), ["Num7", "Num9", "Num8, I", "Ctrl"]);
+        assert_eq!((FLIES.map(is), is("Dive")), (["none"; 5].map(String::from), "Ctrl".into()), "what flies are the rows of its own");
     }
 
     #[test]

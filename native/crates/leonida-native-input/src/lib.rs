@@ -44,6 +44,8 @@ pub mod pad_bindings;
 mod playstation;
 mod pointer;
 #[cfg(test)]
+mod pretend;
+#[cfg(test)]
 mod program_tests;
 mod prompts;
 mod ps5_rumble;
@@ -142,6 +144,11 @@ fn lock<T>(what: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 fn controls_ready() -> bool {
+    #[cfg(test)]
+    if pretend::now().is_some() {
+        // (As the program says it today: `start.rs`, `controls_ready: || false`.)
+        return false;
+    }
     HOST.get().is_some_and(|host| (host.controls_ready)())
 }
 

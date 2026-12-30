@@ -127,8 +127,8 @@ const AXES: [&str; 12] = [
 ];
 
 /// The wheel as two pseudo virtual keys (0x0E and 0x0F are unassigned).
-const WHEEL_UP: u8 = 0x0E;
-const WHEEL_DOWN: u8 = 0x0F;
+pub(crate) const WHEEL_UP: u8 = 0x0E;
+pub(crate) const WHEEL_DOWN: u8 = 0x0F;
 /// One notch, as `WM_MOUSEWHEEL` counts.
 const WHEEL_DELTA: i32 = 120;
 /// A notch presses its key this long, then lets go this long.
@@ -196,7 +196,10 @@ fn wheel() -> MutexGuard<'static, Wheel> {
 /// has the focus and no panel of ours the input.
 fn wheel_scroll(hwnd: HWND, delta: i32) {
     // SAFETY: a plain Win32 query.
-    if !crate::held_out() && unsafe { wm::GetForegroundWindow() } == hwnd {
+    let front = unsafe { wm::GetForegroundWindow() } == hwnd;
+    #[cfg(test)]
+    let front = front || crate::pretend::now().is_some();
+    if !crate::held_out() && front {
         let delta = if crate::ways::on("wheel_invert") { -delta } else { delta };
         wheel().scroll(delta);
         // (On the phone and in the radio's menu it goes through a list, and changes no weapon.)
@@ -214,7 +217,7 @@ pub(crate) fn mouse_button_held(vk: u8) -> bool {
     is_mouse_button(vk)
         && crate::mouselook::ui_mode() == UiMode::None
         && ignored_buttons() & (1 << vk) == 0
-        && !phones(crate::mouselook::phone(), vk)
+        && !phones(crate::mouselook::phone(), Keys::default(), vk)
         && keys::held().has(vk)
 }
 
@@ -471,12 +474,18 @@ pub(crate) fn native_action_settings() -> Option<NativeActionSettings> {
 /// same pilot overrides there so G cannot toggle gear and QuickThrow together.
 pub(crate) fn pilot_native_actions(cfg: NativeActionSettings, held: impl Fn(u8) -> bool) -> NativeActionSettings {
     let Some(b) = load_bindings() else { return cfg };
+    let cfg = but_what_flies(cfg, that_fly_in(Seat::AircraftPilot));
     let manual = manual_stick_held(&b, user_unlocked(), &held);
     let seat = control_seat(
         Seat::AircraftPilot, crate::vehicle::keyboard_driving(), force_on_foot_mode() || manual,
         crate::native_actions::right_stick_context(|| Seat::AircraftPilot),
     );
     if seat == Seat::AircraftPilot { b.flight.native(cfg) } else { cfg }
+}
+
+/// The same for the keys that fly by a line of `controls.ini`.
+fn but_what_flies(cfg: NativeActionSettings, flies: Keys) -> NativeActionSettings {
+    FlightControls { consumed: flies.iter().collect(), ..Default::default() }.native(cfg)
 }
 
 fn flag(input: &str) -> Option<bool> {
@@ -534,6 +543,9 @@ struct Bindings {
 
 /// Resolve collisions once per bindings revision. Keep the original lists for
 /// a panel, including alternates that may become available after another edit.
+///
+/// These are the aircraft's lines of `bindings.ini`. The menu hands over a whole `controls.ini` at every start, and with that they are `none`: its own
+/// lines fly, as in the usual engine ([`crate::actions`]).
 #[derive(Default)]
 struct FlightControls {
     pitch: [Vec<u8>; 2],
@@ -634,8 +646,8 @@ impl FlightControls {
         cfg.headlights = self.remaining(cfg.headlights);
         cfg.switch_shoulder = self.remaining(cfg.switch_shoulder);
         cfg.dive = self.remaining(cfg.dive);
-        cfg.reserve_wheel_up = self.remaining(WHEEL_UP) == 0;
-        cfg.reserve_wheel_down = self.remaining(WHEEL_DOWN) == 0;
+        cfg.reserve_wheel_up |= self.remaining(WHEEL_UP) == 0;
+        cfg.reserve_wheel_down |= self.remaining(WHEEL_DOWN) == 0;
         cfg
     }
 }
@@ -1594,6 +1606,7 @@ pub fn bound_keys() -> Vec<(leonida_native_core::pad::PadControl, Vec<u8>)> {
         return Vec::new();
     };
     leonida_native_game::prompts::use_driving_keys(driving_keys_of(&b));
+    leonida_native_game::prompts::use_pilot_keys(pilot_keys_of(&b));
     bound_keys_of(&b)
 }
 
@@ -1739,6 +1752,13 @@ fn bound_keys_of(b: &Bindings) -> Vec<(leonida_native_core::pad::PadControl, Vec
         (C::LeftStickDown, axis(4)),
         (C::LeftStickUp, axis(5)),
     ]
+}
+
+/// The keys of each button in the pilot's seat: first those that fly by a line of `controls.ini`, then what these leave of the others.
+fn pilot_keys_of(b: &Bindings) -> Vec<(leonida_native_core::pad::PadControl, Vec<u8>)> {
+    let taken = crate::actions::that_fly();
+    let left = |keys: Vec<u8>| keys.into_iter().filter(|&vk| !key_sides(vk).into_iter().all(|side| taken.has(side)));
+    bound_keys_of(b).into_iter().map(|(button, keys)| (button, crate::actions::pilots_keys(button).into_iter().chain(left(keys)).collect())).collect()
 }
 
 pub fn bindings_path() -> Option<PathBuf> {
@@ -2145,6 +2165,10 @@ fn mouse() -> MutexGuard<'static, Mouse> {
 /// put back there; `None` without the focus, or with the cursor outside
 /// the client area before the look has it.
 fn recenter(hwnd: HWND, centered: bool) -> Option<[i32; 2]> {
+    #[cfg(test)]
+    if crate::pretend::now().is_some() {
+        return None;
+    }
     let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     let mut cursor = POINT { x: 0, y: 0 };
     // SAFETY: plain Win32 queries on a window of this process.
@@ -2552,12 +2576,27 @@ fn slowed_on_map(pad: &mut PadState, ui: UiMode, times: f32) {
 }
 
 /// Whether the phone has this button of the mouse, or a turn of its wheel, for itself.
-fn phones(phone: Phone, vk: u8) -> bool {
-    match vk {
+fn phones(phone: Phone, flies: Keys, vk: u8) -> bool {
+    !flies.has(vk) && match vk {
         1 => phone == Phone::Up,
         2 | WHEEL_UP | WHEEL_DOWN => phone != Phone::Away,
         _ => false,
     }
+}
+
+/// The buttons of the mouse that are down as the phone comes or goes, and do nothing until they are let go.
+fn left_over(physical: u32, flies: Keys) -> u32 {
+    (0..32).filter(|&vk| flies.has(vk)).fold(physical, |left, vk| left & !(1 << vk))
+}
+
+/// The keys that fly in this seat, by the lines of `controls.ini`.
+fn that_fly_in(seat: Seat) -> Keys {
+    if seat == Seat::AircraftPilot && !force_on_foot_mode() { crate::actions::that_fly() } else { Keys::default() }
+}
+
+/// The keys that select on it.
+fn selecting(b: &Bindings) -> Vec<u8> {
+    b.buttons.iter().filter(|(_, bit)| *bit == A).map(|(vk, _)| *vk).collect()
 }
 
 /// What the mouse presses on the phone: the left button selects, the right one goes back, the wheel goes through a list. In its camera the left one is
@@ -2645,10 +2684,14 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
         keys::forget(keys::MOUSE);
         keys = keys.without(keys::MOUSE);
     }
-    // The phone comes, goes or becomes its camera: a button still held was for what was there before.
+    let in_world = ui == UiMode::None && crate::mouselook::menu_or_paused().is_none();
+    let actual_seat = if in_world { crate::vehicle::seat() } else { Seat::None };
+    // The phone comes, goes or becomes its camera: a button still held was for what was there before. (But one that flies, which the phone never has: as in
+    // the usual engine the left click stays a pilot's throttle.)
     let phone = if ui == UiMode::None { crate::mouselook::phone() } else { Phone::Away };
+    let flies = that_fly_in(actual_seat);
     if PHONE_WAS.swap(phone as u8, Relaxed) != phone as u8 {
-        SWALLOWED.fetch_or(physical, Relaxed);
+        SWALLOWED.fetch_or(left_over(physical, flies), Relaxed);
         *wheel() = Wheel::default();
         crate::native_actions::clear_wheel();
         tracing::debug!(?phone, "input: the phone");
@@ -2677,9 +2720,9 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
     let unlocked = USER_UNLOCKED.load(Relaxed) || free;
     let held = |vk: u8| !(free && (is_mouse_button(vk) || matches!(vk, WHEEL_UP | WHEEL_DOWN))) && held(vk);
     // The phone's screens read the pad: what the mouse does there is told apart first, and no other row sees it.
-    let phone_pad = if unlocked { PadState::default() } else { on_phone(phone, held) };
+    let phone_pad = if unlocked { PadState::default() } else { on_phone(phone, |vk| !flies.has(vk) && held(vk)) };
     let phone_up = phone != Phone::Away;
-    let held = |vk: u8| !phones(phone, vk) && held(vk);
+    let held = |vk: u8| !phones(phone, flies, vk) && held(vk);
     let [drags_left, drags_right] = if ui == UiMode::None && !unlocked { crate::actions::drags(held) } else { [false; 2] };
     let rs_mouse_held = ui == UiMode::None && (drags_left || drags_right || manual_stick_held(b, unlocked, held));
 
@@ -2688,20 +2731,18 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
     // holding `RightStickMouse` (`Alt`), or during a locked-camera minigame
     // (hotwiring / lockpicking / fishing), the mouse drives a positional 360°
     // virtual right stick that holds its exact angle steady when you stop moving.
-    let in_world = ui == UiMode::None && crate::mouselook::menu_or_paused().is_none();
     let native_eligible = crate::mouselook::installed() && in_world && !unlocked;
     crate::mouselook::set_captured(hwnd, native_eligible);
     let radial_wheel = crate::mouselook::radial_wheel_active();
     let rs_mouse = native_eligible && rs_mouse_held;
     crate::mouselook::set_right_stick_override(rs_mouse);
     let true_cinematic = crate::vehicle::is_true_cinematic_camera_active();
-    let actual_seat = if in_world { crate::vehicle::seat() } else { Seat::None };
     let context = crate::native_actions::right_stick_context(|| actual_seat);
     let radio = in_world && !unlocked && !phone_up && context == StickContext::Radio;
     let radio_buttons = if radio { on_radio(held) } else { 0 };
     let held = |vk: u8| !(radio && matches!(vk, WHEEL_UP | WHEEL_DOWN)) && held(vk);
-    // Keys of the game's own actions are nobody else's where these exist. (Under the phone they are the pad's.)
-    let took = crate::actions::poll(held, &b.focus, &b.axes[1], actual_seat, in_world && !phone_up, radial_wheel);
+    // Keys of the game's own actions are nobody else's where these exist. (Under the phone they are the pad's, but for a pilot's.)
+    let took = crate::actions::poll(held, &b.focus, &b.axes[1], actual_seat, in_world, radial_wheel, phone_up.then(|| selecting(b)).as_deref());
     let (all, keys) = (held, keys.without(took.claimed));
     let held = |vk: u8| {
         !took.claimed.has(vk) && if is_mouse_button(vk) || matches!(vk, WHEEL_UP | WHEEL_DOWN) { all(vk) } else { key_held(keys, vk) }
@@ -2819,6 +2860,8 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
     } else if route_driving {
         gameplay_controls.layout = selected;
         if phone_up { Default::default() } else { driving_caps(b, seat, gameplay_controls.layout) }
+    } else if took.flies {
+        leonida_native_game::prompts::KeyCapLayout::PILOT
     } else if in_world && seat == Seat::AircraftPilot && !quick_nav && !radial_wheel {
         b.flight.caps
     } else {
@@ -2843,13 +2886,13 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
         if drags_left || mouse_flies { [0.0; 2] } else { m.stick },
         gameplay_controls,
     );
+    pad = took.over(pad);
     if drags_left {
         [pad.left_x, pad.left_y] = m.stick;
     }
     if mouse_flies {
         [pad.left_x, pad.left_y] = with_keys(m.stick, [pad.left_x, pad.left_y]);
     }
-    pad = took.over(pad);
     pad.buttons |= phone_pad.buttons | radio_buttons;
     pad.right_trigger = pad.right_trigger.max(phone_pad.right_trigger);
     slowed_on_map(&mut pad, ui, key_stick_menu());
@@ -3148,6 +3191,8 @@ pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: usize, lparam: is
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native_actions::TriggerContext;
+    use crate::pretend::Place;
 
     #[test]
     fn a_layout_is_understood_as_a_whole() {
@@ -3171,9 +3216,9 @@ mod tests {
         assert_eq!(all.map(|vk| does(Phone::Camera, vk)), [(0, true), (B, false), (0, false), (UP, false), (DOWN, false)]);
         assert_eq!(all.map(|vk| does(Phone::Away, vk)), [(0, false); 5]);
         // What it takes no row sees; the shutter's button keeps its row.
-        assert_eq!(all.map(|vk| phones(Phone::Up, vk)), [true, true, false, true, true]);
-        assert_eq!(all.map(|vk| phones(Phone::Camera, vk)), [false, true, false, true, true]);
-        assert_eq!(all.map(|vk| phones(Phone::Away, vk)), [false; 5]);
+        assert_eq!(all.map(|vk| phones(Phone::Up, Keys::default(), vk)), [true, true, false, true, true]);
+        assert_eq!(all.map(|vk| phones(Phone::Camera, Keys::default(), vk)), [false, true, false, true, true]);
+        assert_eq!(all.map(|vk| phones(Phone::Away, Keys::default(), vk)), [false; 5]);
     }
 
     #[test]
@@ -4956,25 +5001,249 @@ mod tests {
         )
     }
 
-    /// What the menu has this engine follow at every start, with a `controls.ini` of the Classic layout or without one: the usual engine's own keys. W and S
-    /// are gas and brake here in every seat, so they stay the throttle; the nose is left to the number pad, and either click is a throttle too.
+    /// Where the player is, with nothing over the game.
+    fn at(seat: Seat) -> Place {
+        let (phone, ui, stick, triggers) = (Phone::Away, UiMode::None, StickContext::Idle, TriggerContext::Idle);
+        Place { seat, cinematic: false, wheel: false, phone, ui, unarmed: false, stick, triggers }
+    }
+
+    /// The pad of the next frame, from [`sample`] itself, with these keys down where the test says the player is, by the file followed last.
+    fn frame((place, vks): (Place, &[u8])) -> PadState {
+        crate::pretend::put(Some(place));
+        let down = vks.iter().copied().collect::<Keys>().and(keys::games());
+        sample(Some(1 as HWND), false, keys::frame(down, keys::LAST), down.buttons()).expect("mouse and keyboard on").pad
+    }
+
+    /// Those of frames that follow one another, after one at rest.
+    fn frames<const N: usize>(all: [(Place, &[u8]); N]) -> [PadState; N] {
+        keys::forget_all();
+        (*mouse(), *wheel()) = (Mouse::default(), Wheel::default());
+        crate::native_actions::clear_wheel();
+        frame((all[0].0, &[]));
+        all.map(frame)
+    }
+
+    /// What these keys do in a place, in words.
+    fn does(place: Place, names: &str) -> String {
+        in_words(frames([(place, &named(names))])[0])
+    }
+
+    /// The same in words: `L^` is the left stick pushed forward, which puts the nose down.
+    fn in_words(pad: PadState) -> String {
+        let bits = [(A, "A"), (B, "B"), (X, "X"), (Y, "Y"), (LEFT_SHOULDER, "LB"), (RIGHT_SHOULDER, "RB"), (LEFT_STICK, "L3"), (RIGHT_STICK, "R3"), (UP, "up"), (DOWN, "down"), (LEFT, "left"), (RIGHT, "right"), (MENU, "menu"), (VIEW, "view")];
+        let pressed = bits.into_iter().filter(|(bit, _)| pad.buttons & bit != 0).map(|(_, name)| name);
+        let ways = [
+            (pad.right_trigger, "RT"), (pad.left_trigger, "LT"), (pad.left_y, "L^"), (-pad.left_y, "Lv"), (-pad.left_x, "L<"), (pad.left_x, "L>"),
+            (pad.right_y, "R^"), (-pad.right_y, "Rv"), (-pad.right_x, "R<"), (pad.right_x, "R>"),
+        ];
+        let all: Vec<&str> = ways.into_iter().filter(|(far, _)| *far == 1.0).map(|(_, name)| name).chain(pressed).collect();
+        if all.is_empty() { "-".to_owned() } else { all.join("+") }
+    }
+
+    /// The lines of a `controls.ini`, `|` between them, as the menu hands them over at every start: they fly from now on, and `bindings.ini` is of them.
+    /// (Of the whole process: [`alone_with_bindings`].)
+    fn follow(lines: &str) {
+        crate::controls_ini::follow(&lines.replace('|', "\n")).unwrap();
+    }
+
+    fn named(keys: &str) -> Vec<u8> {
+        keys.split('+').map(|name| key(name).unwrap_or_else(|| panic!("no {name}"))).collect()
+    }
+
+    /// The usual engine's tests read this table too (`gameinput/mouse.rs`, by the same name), and the menu's, for `told`: what each key does in the pilot's
+    /// seat, by the player's file and keyboard.
     #[test]
-    fn a_plane_takes_off_with_w_or_a_click_and_the_number_pad() {
-        const FLIGHT: &str = "profile = custom\nmove_up = W\nmove_down = S\nmove_left = A\nmove_right = D\nshoot_key = X\naim_key = Z\n\
-            flight_throttle_up = Mouse1, 0x6B\nflight_throttle_down = Mouse2, 0x6D\nflight_yaw_left = Q, Num7\nflight_yaw_right = E, Num9\n\
-            flight_pitch_down = W, Num8\nflight_pitch_up = S, Num5\nflight_roll_left = A, Num4\nflight_roll_right = D, Num6\nflight_fire = Space, Num0\nflight_gear = G\n";
-        let said = crate::controls_ini::lines(FLIGHT);
-        let lines = with_lines(DEFAULT_BINDINGS_INI, crate::layouts::rows(&said));
-        let b = parse(&lines).unwrap();
-        let fly = |vks: &[u8]| {
-            let pad = flight_pad(&b, vks, Seat::AircraftPilot, UiMode::None);
-            (pad.right_trigger, pad.left_trigger, pad.left_x, pad.left_y)
+    fn a_key_flies_the_same_in_both_engines() {
+        if alone_with_bindings("leonida_native_input::mnk::tests::a_key_flies_the_same_in_both_engines", false).is_none() {
+            return;
+        }
+        let mut rows = include_str!("../../../../crates/leonida-hle/src/modules/gameinput/mouse/pilot_keys.tsv").lines().map(|row| row.split('\t').collect::<Vec<_>>());
+        let keys = rows.next().expect("the keys").split_off(3);
+        let (mut seen, mut wrong) = (0, Vec::new());
+        for row in rows {
+            follow(&format!("profile = custom|{}", row[2]));
+            for (names, pad) in keys.iter().zip(&row[3..]) {
+                let does = does(at(Seat::AircraftPilot), names);
+                if does != *pad {
+                    wrong.push(format!("{names} is {pad} in the usual engine and {does} here: {}, {}", row[0], row[1]));
+                }
+            }
+            seen += 1;
+        }
+        assert!(wrong.is_empty(), "{} of {}:\n{}", wrong.len(), seen * keys.len(), wrong.join("\n"));
+        assert_eq!(seen, 23, "the rows of the table");
+    }
+
+    /// The Classic layout's keys, as the menu hands them over on a US keyboard.
+    const CLASSIC: &str = "profile = custom|move_up = W|move_down = S|move_left = A|move_right = D|walk = G|sprint = Space|confirm = Enter|jump = B|reload = Ctrl|cancel = Backspace|\
+        crouch = Shift|enter_vehicle = F, E|interact = none|cover = Q, Mouse3|aim_key = Z|shoot_key = X|handbrake = Space|horn = G|dpad_up = Up, T|look_up = I|look_down = K|\
+        flight_throttle_up = Mouse1, 0x6B|flight_throttle_down = Mouse2, 0x6D|flight_yaw_left = Q, Num7|flight_yaw_right = E, Num9|flight_pitch_down = W, Num8|\
+        flight_pitch_up = S, Num5|flight_roll_left = A, Num4|flight_roll_right = D, Num6|flight_fire = Space, Num0|flight_gear = G";
+
+    /// (W and S were the throttle here before, as in a car, and only the number pad had the nose: without one nobody took off.)
+    #[test]
+    fn a_plane_takes_off_with_a_click_and_s() {
+        if alone_with_bindings("leonida_native_input::mnk::tests::a_plane_takes_off_with_a_click_and_s", false).is_none() {
+            return;
+        }
+        follow(CLASSIC);
+        let does = |names: &str, seat| does(at(seat), names);
+        assert_eq!(["Mouse1", "Mouse1+S"].map(|keys| does(keys, Seat::AircraftPilot)), ["RT", "RT+Lv"], "up it goes");
+        assert_eq!(["W", "S", "I", "K"].map(|keys| does(keys, Seat::AircraftPilot)), ["L^", "Lv", "R^", "Rv"], "the nose, and the camera");
+        // In every other seat the same keys do what they did.
+        for seat in [Seat::Driver, Seat::BoatDriver] {
+            assert_eq!(["W", "S", "A", "D", "Mouse1"].map(|keys| does(keys, seat)), ["RT", "LT", "L<", "L>", "RB"], "{seat:?}");
+        }
+        for seat in [Seat::None, Seat::Passenger] {
+            assert_eq!(["W", "S", "A", "D", "Mouse1", "Q", "E", "Space"].map(|keys| does(keys, seat)), ["L^", "Lv", "L<", "L>", "RT", "RB", "Y", "A"], "{seat:?}");
+        }
+    }
+
+    /// Somebody writes the aircraft's lines of `bindings.ini` while the game runs (they last until the menu writes the file again): they fly beside the others.
+    #[test]
+    fn the_aircraft_lines_of_bindings_ini_fly_beside_those_of_the_menu() {
+        if alone_with_bindings("leonida_native_input::mnk::tests::the_aircraft_lines_of_bindings_ini_fly_beside_those_of_the_menu", false).is_none() {
+            return;
+        }
+        follow(CLASSIC);
+        let own = [("AircraftPitchForward", "O"), ("AircraftPitchBack", "N"), ("AircraftYawLeft", "Y"), ("AircraftGear", "J")].map(|(line, key)| (line, key.to_owned()));
+        save_edit(|now| Ok(with_lines(now, own))).unwrap();
+        let does = |names: &str| does(at(Seat::AircraftPilot), names);
+        assert_eq!(["O", "N", "Y", "W", "S", "Q", "G", "Mouse1", "W+O"].map(does), ["L^", "Lv", "X", "L^", "Lv", "X", "L3", "RT", "L^"]);
+    }
+
+    /// The keys that fly are none of the game's own actions as well, which it is told of beside the pad: G throws nothing while it is the gear's.
+    #[test]
+    fn what_flies_is_no_action_of_the_games_own() {
+        if alone_with_bindings("leonida_native_input::mnk::tests::what_flies_is_no_action_of_the_games_own", false).is_none() {
+            return;
+        }
+        // On foot G throws, with the keys of this file.
+        follow("profile = custom|move_up = W|flight_gear = G|flight_yaw_left = Q|flight_yaw_right = LCtrl|flight_fire = WheelUp");
+        let throws = |seat| {
+            frames([(at(seat), b"G")]);
+            crate::native_actions::slots_now()
         };
-        assert_eq!([b'W', b'S', 1, 2].map(|key| fly(&[key])), [(1.0, 0.0, 0.0, 0.0), (0.0, 1.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), (0.0, 1.0, 0.0, 0.0)]);
-        assert_eq!([0x68, 0x65, b'A', b'D'].map(|key| fly(&[key])), [(0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 0.0, -1.0), (0.0, 0.0, -1.0, 0.0), (0.0, 0.0, 1.0, 0.0)]);
-        assert_eq!(fly(&[b'W', 0x65]), (1.0, 0.0, 0.0, -1.0), "up it goes");
-        assert_eq!([b'I', b'K', 0xA0, 0xA2].map(|key| fly(&[key])), [(0.0, 0.0, 0.0, 0.0); 4], "the camera's, and those of another layout");
-        assert_eq!([b'Q', b'E'].map(|key| flight_pad(&b, &[key], Seat::AircraftPilot, UiMode::None).buttons), [X, B]);
+        assert_eq!((throws(Seat::None), throws(Seat::AircraftPilot)), (vec!["QUICK_THROW"], vec![]));
+        assert_eq!(does(at(Seat::AircraftPilot), "G"), "L3");
+        let b = load_bindings().unwrap();
+        let of = but_what_flies(b.native_actions, that_fly_in(Seat::AircraftPilot));
+        assert_eq!((of.quick_throw, of.dive, of.headlights), (0, 0xA3, b.native_actions.headlights), "of Ctrl the other side is left");
+        assert_eq!((of.reserve_wheel_up, of.reserve_wheel_down), (true, false));
+    }
+
+    /// Each cap in the pilot's seat is a key that presses its button there, by every file of the table; and what flies comes first.
+    #[test]
+    fn the_caps_in_the_pilots_seat_are_the_keys_that_are_played() {
+        use leonida_native_core::pad::PadControl as C;
+        if alone_with_bindings("leonida_native_input::mnk::tests::the_caps_in_the_pilots_seat_are_the_keys_that_are_played", false).is_none() {
+            return;
+        }
+        const BUTTONS: [(C, &str); 16] = [
+            (C::A, "A"), (C::B, "B"), (C::X, "X"), (C::Y, "Y"), (C::LeftShoulder, "LB"), (C::RightShoulder, "RB"), (C::LeftStick, "L3"), (C::RightStick, "R3"),
+            (C::Up, "up"), (C::Down, "down"), (C::Left, "left"), (C::Right, "right"), (C::Menu, "menu"), (C::View, "view"), (C::LeftTrigger, "LT"), (C::RightTrigger, "RT"),
+        ];
+        let first = |b: &Bindings, of: C| pilot_keys_of(b).into_iter().find(|(control, _)| *control == of).and_then(|(_, keys)| keys.first().copied()).map_or("none".into(), vk_name);
+        let table = include_str!("../../../../crates/leonida-hle/src/modules/gameinput/mouse/pilot_keys.tsv");
+        for row in table.lines().skip(1).map(|row| row.split('\t').collect::<Vec<_>>()) {
+            follow(&format!("profile = custom|{}", row[2]));
+            let b = load_bindings().unwrap();
+            for (control, name) in BUTTONS {
+                let all = pilot_keys_of(&b);
+                let keys = &all.iter().find(|(of, _)| *of == control).expect("a button").1;
+                for &vk in keys {
+                    let does = in_words(frames([(at(Seat::AircraftPilot), &[key_sides(vk)[0]])])[0]);
+                    assert!(does.split('+').any(|pressed| pressed == name), "the cap of {name} is {}, which does {does}: {}, {}", vk_name(vk), row[0], row[1]);
+                }
+            }
+        }
+        let shown = [C::RightTrigger, C::LeftTrigger, C::X, C::B, C::RightShoulder, C::LeftStick, C::A, C::Y];
+        follow(CLASSIC);
+        let b = load_bindings().unwrap();
+        assert_eq!(shown.map(|of| first(&b, of)), ["Mouse1", "Mouse2", "Q", "E", "Space", "G", "Enter", "F"]);
+        // Who has the throttle on W sees W.
+        follow(&CLASSIC.replace("flight_throttle_up = Mouse1, 0x6B", "flight_throttle_up = W"));
+        assert_eq!(first(&load_bindings().unwrap(), C::RightTrigger), "W");
+        // They are handed over for the pictures, and that seat alone asks for them: not where a wheel or the phone has some of the keys.
+        bound_keys();
+        assert!(!leonida_native_game::prompts::use_pilot_keys(Vec::new()), "nobody was given the pilot's keys");
+        use leonida_native_game::prompts::KeyCapLayout;
+        let pilot = at(Seat::AircraftPilot);
+        let asks = |place| {
+            frames([(place, &[])]);
+            KeyCapLayout::shown() == KeyCapLayout::PILOT
+        };
+        assert!(asks(pilot));
+        let others = [Seat::None, Seat::Driver, Seat::BoatDriver, Seat::Passenger].map(at).into_iter().chain([Place { wheel: true, ..pilot }, Place { phone: Phone::Up, ..pilot }]);
+        others.for_each(|place| assert!(!asks(place), "{place:?}"));
+    }
+
+    /// A file with one line of the aircraft's: the line stays, and the nine others have what the menu gives them (its test, by nearly the same name, has these
+    /// lines). A key that lost its line to it is not dead: S moves the stick by its line on foot.
+    #[test]
+    fn a_player_with_one_aircraft_line_flies() {
+        if alone_with_bindings("leonida_native_input::mnk::tests::a_player_with_one_aircraft_line_flies", false).is_none() {
+            return;
+        }
+        let does = |lines: [(&str, &str); 2], keys: [&str; 6]| {
+            follow(&lines.iter().fold(CLASSIC.to_owned(), |text, (old, new)| text.replace(old, new)));
+            keys.map(|keys| self::does(at(Seat::AircraftPilot), keys))
+        };
+        let nose_up = [("flight_pitch_up = S, Num5", "flight_pitch_up = N"), ("", "")];
+        assert_eq!(does(nose_up, ["N", "Mouse1+N", "S", "W", "Mouse1", "Num5"]), ["Lv", "RT+Lv", "Lv", "L^", "RT", "-"]);
+        let throttle = [("flight_throttle_up = Mouse1, 0x6B", "flight_throttle_up = W"), ("flight_pitch_down = W, Num8", "flight_pitch_down = Num8")];
+        assert_eq!(does(throttle, ["W", "W+S", "S", "Mouse1", "Num8", "0x6B"]), ["RT", "RT+Lv", "Lv", "RT", "L^", "-"]);
+    }
+
+    /// While the mouse places a stick for a puzzle (`left_stick_drag`) the stick is where the mouse has it, in the pilot's seat too, whatever keys fly: as in
+    /// the usual engine.
+    #[test]
+    fn a_stick_the_mouse_places_goes_before_the_keys_that_fly() {
+        if alone_with_bindings("leonida_native_input::mnk::tests::a_stick_the_mouse_places_goes_before_the_keys_that_fly", false).is_none() {
+            return;
+        }
+        follow(&format!("{CLASSIC}|left_stick_drag = Mouse4"));
+        let down = (at(Seat::AircraftPilot), &[5, b'W', b'A'][..]);
+        frames([down]);
+        crate::pretend::push([60, 0]);
+        let pad = frame(down);
+        assert!(pad.left_x > 0.0 && pad.left_y == 0.0, "{pad:?}");
+    }
+
+    /// A pilot who looks at the phone goes on flying: E is still the rudder and not the way out, W still the nose, and the clicks are the throttle, a new one
+    /// too: in the usual engine they press nothing on the phone. Space selects. On a wheel (the radio's menu) the keys of the rudder and the gear are its
+    /// buttons.
+    #[test]
+    fn a_pilot_flies_on_with_the_phone_and_under_a_wheel() {
+        if alone_with_bindings("leonida_native_input::mnk::tests::a_pilot_flies_on_with_the_phone_and_under_a_wheel", false).is_none() {
+            return;
+        }
+        follow(CLASSIC);
+        const KEYS: [&str; 12] = ["W", "S", "A", "D", "Q", "E", "G", "Num8", "0x6B", "Mouse1", "Mouse2", "Space"];
+        let (pilot, phone) = (at(Seat::AircraftPilot), |seat| Place { phone: Phone::Up, ..at(seat) });
+        let all = |place| KEYS.map(|keys| does(place, keys));
+        assert_eq!(all(phone(Seat::AircraftPilot)), ["L^", "Lv", "L<", "L>", "X", "B", "L3", "L^", "RT", "RT", "LT", "A"]);
+        assert_eq!(all(Place { wheel: true, ..pilot }), ["L^", "Lv", "L<", "L>", "RB", "Y", "-", "-", "RT", "RT", "LT", "RB"]);
+        // One that is down as the phone comes, or goes, is the throttle all the same.
+        let click = &[1][..];
+        let held = [pilot, phone(Seat::AircraftPilot), Place { phone: Phone::Camera, ..pilot }, pilot].map(|place| (place, click));
+        assert_eq!(frames(held).map(in_words), ["RT"; 4]);
+        // In on-foot mode (F5) they all do what they do on foot, as in the usual engine.
+        FORCE_ON_FOOT_MODE.store(true, Relaxed);
+        assert_eq!(all(pilot), all(at(Seat::None)));
+        assert_eq!(all(pilot), ["L^", "Lv", "L<", "L>", "RB", "Y", "-", "-", "-", "RT", "LT", "A"]);
+        FORCE_ON_FOOT_MODE.store(false, Relaxed);
+        // Where Space selects nothing it fires on, with the phone too.
+        follow(&CLASSIC.replace("sprint = Space", "sprint = Shift").replace("jump = B", "jump = Space"));
+        assert_eq!(["Space", "Enter"].map(|keys| does(phone(Seat::AircraftPilot), keys)), ["RB", "A"]);
+        // A click that does not fly is the phone's, as in every other seat: one from before does nothing there, a new one selects or goes back.
+        follow(&CLASSIC.replace("flight_throttle_up = Mouse1, 0x6B", "flight_throttle_up = W"));
+        assert_eq!(["Mouse1", "Mouse2"].map(|keys| does(phone(Seat::AircraftPilot), keys)), ["A", "LT"]);
+        assert_eq!(frames([(pilot, click), (phone(Seat::AircraftPilot), click), (pilot, click), (pilot, &[]), (pilot, click)]).map(in_words), ["RT", "-", "-", "-", "RT"]);
+        for seat in [Seat::None, Seat::Passenger, Seat::Driver] {
+            assert_eq!(["Mouse1", "Mouse2"].map(|keys| does(phone(seat), keys)), ["A", "B"], "{seat:?}");
+            assert_eq!(in_words(frames([(at(seat), click), (phone(seat), click)])[1]), "-", "{seat:?}");
+        }
     }
 
     #[test]
