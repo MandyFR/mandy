@@ -175,7 +175,7 @@ fn context_free(ctx: &CONTEXT) -> bool {
         && u64::from_le_bytes(head) & 0xffff_ffff != NONE_FREE
 }
 
-static PLACES: [Place; 30] = [
+static PLACES: [Place; 31] = [
     // The kind of a streamed object: three tables are asked for its number, and only the first two answers are tested.
     // Met at the end of the loading, on some PCs at every start. The caller asks a table with the kind; 255 is the one
     // number that table answers "none" for, and the caller then leaves by its own way out. (But for one caller.)
@@ -425,6 +425,17 @@ static PLACES: [Place; 30] = [
     },
     // A thread shares its work on moving bodies with others, and its own part can end the sharing and take away what is shared before one of them has
     // begun. That one leaves as the title has it leave who comes when the work is over, and takes back what it had counted until here.
+    // What an object hangs on, and that on another: as one of them moves or goes, the title goes up to the last. It asks
+    // that one's object whether it counts without a look whether there still is one. With 0 the way up ends at it, and
+    // nothing there is touched; what comes after does look.
+    Place {
+        name: "chain",
+        at: 0x73_6546,
+        fault: reads(rax, 0x1a),
+        answer: Answer::Instead(&ZEROS),
+        code: &[(0x73_6546, Code::new(4, 0x33f9_682b_7065_05d9))],
+        what: "the last of the things that hang on each other had lost its object: the way up ends there",
+    },
     Place {
         name: "helper",
         at: 0x4ba_e4fb,
@@ -772,6 +783,15 @@ mod tests {
         assert_eq!(at, 0x28c_debd, "the same read again");
         // SAFETY: the bytes the register now holds the address of.
         assert_eq!(unsafe { *((record + 0xf) as *const u8) }, 0);
+    }
+
+    /// The end of what hangs on each other without its object: the bit the title asks for is not set.
+    #[test]
+    fn the_last_of_a_chain_without_its_object_ends_it() {
+        let (at, record) = goes_on(0x73_6546);
+        assert_eq!(at, 0x73_6546, "the same read again");
+        // SAFETY: the bytes the register now holds the address of.
+        assert_eq!(unsafe { *((record + 0x1a) as *const u8) } & 0x20, 0);
     }
 
     /// The list of contacts is gone: the two that ask for the ground answer no, the search its first place.
