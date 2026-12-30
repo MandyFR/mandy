@@ -113,6 +113,8 @@ pub(crate) struct Taken {
     throttle: [f32; 2],
     roll: f32,
     pitch: f32,
+    /// A pilot has keys here that roll to the left, to the right.
+    pub rolls: [bool; 2],
     /// The aircraft flies by these keys, all of them: the caps are theirs ([`pilots_keys`]).
     pub flies: bool,
 }
@@ -206,6 +208,7 @@ pub(crate) fn poll(held: impl Fn(u8) -> bool, focus: &[u8], shoots: &[u8], seat:
         let push = |on| f32::from(u8::from(on));
         (taken.throttle, taken.roll, taken.pitch) = ([push(up), push(down)], push(right) - push(left), push(nose_down) - push(nose_up));
         buttons |= [(yaw_left, X), (yaw_right, B), (gear, LEFT_STICK), (fire, RIGHT_SHOULDER)].into_iter().filter(|(on, _)| *on).fold(0, |all, (_, bit)| all | bit);
+        taken.rolls = [2, 3].map(|i| !bound.others[PILOT.start + i].is_empty());
         taken.flies = !wheel && phone.is_none() && bound.others[PILOT].iter().any(|keys| !keys.is_empty());
     }
     if place == 1 && wheel && ways::on("wheel_hold") && held(2) {
@@ -287,6 +290,8 @@ mod tests {
         for seat in [Seat::None, Seat::Passenger, Seat::Driver, Seat::BoatDriver] {
             assert!([(false, None), (true, None), (false, Some(&[][..]))].iter().all(|&(wheel, phone)| claimed(seat, wheel, phone).is_empty()), "{seat:?}");
         }
+        let rolls = |seat| poll(|_| false, &[], &[1], seat, true, false, None).rolls;
+        assert_eq!([rolls(Seat::AircraftPilot), rolls(Seat::Driver)], [[true; 2], [false; 2]]);
         // The caps are theirs only while all of them fly.
         let flies = |wheel, phone: Option<&[u8]>| poll(|_| false, &[], &[1], Seat::AircraftPilot, true, wheel, phone).flies;
         assert_eq!([flies(false, None), flies(true, None), flies(false, Some(&[]))], [true, false, false]);
