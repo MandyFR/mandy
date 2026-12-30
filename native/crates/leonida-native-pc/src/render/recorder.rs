@@ -70,6 +70,7 @@ const UNSAID: u32 = 64;
 
 /// A list of ours that is being recorded.
 pub(crate) struct Open {
+    pub(super) heap: usize,
     pub(crate) list: ID3D12GraphicsCommandList7,
     /// Whatever the lists' keeper wants to know it by.
     pub(crate) number: usize,
@@ -782,6 +783,7 @@ pub(crate) struct Recorder {
     copies: Rows,
     /// How often textures went from under the views so far ([`Views::let_go_of`]): copies from before that may show one.
     went: u64,
+    pub(super) heap: usize,
     /// The frame in which the piece and the block of the ring were taken.
     frame: u64,
     /// Constants copied for this list, by the title's address and size: their places in the tables' buffer.
@@ -965,6 +967,7 @@ impl Recorder {
             program_cache: std::array::from_fn(|_| None),
             copies: Rows::default(),
             went: 0,
+            heap: 0,
             frame: 0,
             beside: Map::default(),
             asking: Vec::new(),
@@ -1107,7 +1110,10 @@ impl Recorder {
                 self.number = listing::number();
                 open.name = self.number;
                 // SAFETY: a fresh list of ours; heaps that live as long as we do.
-                unsafe { open.list.SetDescriptorHeaps(&r.views.heaps()) };
+                unsafe { open.list.SetDescriptorHeaps(&r.views.heaps(open.heap)) };
+                if std::mem::replace(&mut self.heap, open.heap) != open.heap {
+                    self.copies.clear();
+                }
                 stood::begins(&mut open);
                 work::begins(&open);
                 self.open = Some(open);
@@ -2137,7 +2143,7 @@ impl Recorder {
             && !self.sets[n].system
         {
             self.sets[n].system = true;
-            let value = self.r.views.card(SYSTEM).ptr;
+            let value = self.r.views.card(self.heap, SYSTEM).ptr;
             self.set(list, n, param, Kind::Views, value);
         }
         for (stage_no, stage) in plan.stages.iter().enumerate() {
@@ -2407,7 +2413,7 @@ impl Recorder {
             match if c.record != 0 && c.va != 0 { Views::constants_at(c.record) } else { None } {
                 Some((_, size)) => {
                     let va = if c.va % 256 == 0 { c.va } else { self.beside(n, i, entry).map_or(0, |(va, _)| va) };
-                    self.r.views.copied(slot, va, size);
+                    self.r.views.copied(self.heap, slot, va, size);
                 }
                 None => {
                     if let Some((record, v)) = self.last_view.take()
@@ -2419,10 +2425,10 @@ impl Recorder {
                             apart = views.len() as u32;
                             views.push(v);
                         }
-                        self.r.views.buffer_ring(slot, &v, apart == NONE);
+                        self.r.views.buffer_ring(self.heap, slot, &v, apart == NONE);
                         self.tally.own_views += 1;
                     } else {
-                        self.r.views.transient(slot, c.record);
+                        self.r.views.transient(self.heap, slot, c.record);
                     }
                 }
             }
@@ -2654,7 +2660,7 @@ impl Recorder {
                     let number = ni < numbers.len() && numbers[ni].1 == e;
                     let word = if half {
                         let twin = self.ring_slots(1);
-                        if c.record != 0 && r.views.twin(twin, c.record) {
+                        if c.record != 0 && r.views.twin(self.heap, twin, c.record) {
                             r.views.slot_word(twin, packed)
                         } else {
                             let slot = self.slot_after_cell(n, i, e, c);
@@ -2665,7 +2671,7 @@ impl Recorder {
                         let copy = if va % 256 != 0 { self.beside(n, i, e) } else { None };
                         if let Some((va, size)) = copy {
                             let slot = self.ring_slots(1);
-                            r.views.copied(slot, va, size);
+                            r.views.copied(self.heap, slot, va, size);
                             slot
                         } else {
                             let slot = self.slot_after_cell(n, i, e, c);
@@ -2740,8 +2746,8 @@ impl Recorder {
                     };
                     let (va, size) = if size == 0 { (nothing, 256) } else { (va, size) };
                     let slot = self.ring_slots(1);
-                    r.views.copied(slot, va, size);
-                    self.set(list, n, param, Kind::Views, r.views.card(slot).ptr);
+                    r.views.copied(self.heap, slot, va, size);
+                    self.set(list, n, param, Kind::Views, r.views.card(self.heap, slot).ptr);
                     continue;
                 }
                 self.set(list, n, param, Kind::Constants, if va == 0 { nothing } else { va });
@@ -2777,14 +2783,14 @@ impl Recorder {
                     }
                     None => NULL,
                 };
-                self.set(list, n, v.at.into(), Kind::Views, r.views.card(slot).ptr);
+                self.set(list, n, v.at.into(), Kind::Views, r.views.card(self.heap, slot).ptr);
             }
             let mut runs = asks.of(Part::Runs);
             while let Some((run, rest)) = runs.split_first() {
                 let (views, rest) = rest.split_at(run.how.into());
                 let (slot, of_run) = self.run(n, roots, run.entry, views);
                 shifts |= of_run;
-                self.set(list, n, run.at.into(), Kind::Views, r.views.card(slot).ptr);
+                self.set(list, n, run.at.into(), Kind::Views, r.views.card(self.heap, slot).ptr);
                 runs = rest;
             }
             for s in asks.of(Part::Samplers) {
@@ -2918,7 +2924,7 @@ impl Recorder {
                 self.bring(slot);
                 if v.how & Ask::HALF != 0 {
                     let (twin, record) = (self.ring_slots(1), self.cell(n, i, v.entry).record);
-                    if record != 0 && r.views.twin(twin, record) {
+                    if record != 0 && r.views.twin(self.heap, twin, record) {
                         slot = twin;
                     }
                 }
@@ -2936,7 +2942,7 @@ impl Recorder {
                 return (first, shifts);
             }
             let first = self.ring_slots(count);
-            r.views.copy_run(first, from);
+            r.views.copy_run(self.heap, first, from);
             self.tally.runs += 1;
             self.copies.insert(from, first);
             (first, shifts)

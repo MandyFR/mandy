@@ -528,7 +528,7 @@ impl Submission {
                 (pair.noted, list) = (true, stands.clone());
             }
         }
-        Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new(), stood: Default::default() }
+        Open { list, number, heap: pair.heap, name: 0, marks: Vec::new(), crumbs: Vec::new(), stood: Default::default() }
     }
 
     /// A list of ours that will not run.
@@ -624,7 +624,7 @@ impl Lists for Submission {
 
     fn send(&self, open: Open, token: usize) {
         if let Some(views) = self.views.upgrade() {
-            views.end_list();
+            views.end_list(open.heap);
         }
         // SAFETY: the list a context of the engine's has open.
         match unsafe { objects::List::at(token) } {
@@ -635,7 +635,7 @@ impl Lists for Submission {
 
     fn waste(&self, open: Open) {
         if let Some(views) = self.views.upgrade() {
-            views.end_list();
+            views.end_list(open.heap);
         }
         super::rings::wasted(open.number);
         self.is_closed(open.number);

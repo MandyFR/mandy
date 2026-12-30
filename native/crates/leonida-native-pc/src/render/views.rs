@@ -461,33 +461,49 @@ impl Vacant {
 /// Programs can name a slot by a number out of the game's data, without any bind saying which. Keep the whole edition of
 /// the files' views a list was given until its queue is through. Runs copied from the plain heap have their own slots already.
 struct Editions<T> {
-    recording: usize,
     current: usize,
     // Both direct indexing and the file views' tables are volatile: only sent lists freeze a descriptor until their fence passes.
     sent: [usize; 2],
     /// What each heap still shows. The plain slot holds the latest view, even after several changes or a reuse.
     behind: [Map<u32, Option<T>>; 2],
+    // All delayed slots in a heap catch up together, so only the oldest one's timestamp is needed.
+    behind_since: [Option<Instant>; 2],
+    longest_behind: Duration,
+    exchanges: usize,
     /// Between a slot's change of turn and the write of its new descriptor.
     before: Map<u32, T>,
 }
 
 impl<T: Clone> Editions<T> {
     fn new() -> Self {
-        Self { recording: 0, current: 0, sent: [0; 2], behind: Default::default(), before: Map::default() }
+        Self {
+            current: 0,
+            sent: [0; 2],
+            behind: Default::default(),
+            behind_since: [None; 2],
+            longest_behind: Duration::ZERO,
+            exchanges: 0,
+            before: Map::default(),
+        }
     }
 
     fn begin(&mut self) -> usize {
-        // A root table's handle and the heap set at the beginning of its list must be of the very same heap.
-        if self.recording == 0 && !self.behind[self.current].is_empty() && self.behind[self.current ^ 1].is_empty() {
+        // Lists already recording keep their own heap, so only the next list changes editions.
+        if !self.behind[self.current].is_empty() && self.behind[self.current ^ 1].is_empty() {
             self.current ^= 1;
+            self.exchanges += 1;
         }
-        self.recording += 1;
         self.current
     }
 
-    fn end(&mut self) {
-        self.recording -= 1;
-        self.sent[self.current] += 1;
+    fn end(&mut self, heap: usize) {
+        self.sent[heap] += 1;
+    }
+
+    fn take_stats(&mut self) -> (usize, Duration) {
+        let longest = std::mem::take(&mut self.longest_behind);
+        let longest = self.behind_since.iter().flatten().map(Instant::elapsed).fold(longest, Duration::max);
+        (std::mem::take(&mut self.exchanges), longest)
     }
 
     fn write(&mut self, slot: u32, mut write: impl FnMut(usize)) {
@@ -496,6 +512,7 @@ impl<T: Clone> Editions<T> {
             if self.sent[i] == 0 {
                 write(i);
             } else {
+                self.behind_since[i].get_or_insert_with(Instant::now);
                 self.behind[i].entry(slot).or_insert_with(|| before.clone());
             }
         }
@@ -507,6 +524,9 @@ impl<T: Clone> Editions<T> {
             for (slot, _kept) in self.behind[i].drain() {
                 copy(slot);
             }
+            if let Some(since) = self.behind_since[i].take() {
+                self.longest_behind = self.longest_behind.max(since.elapsed());
+            }
         }
     }
 }
@@ -515,7 +535,6 @@ impl<T: Clone> Editions<T> {
 pub(crate) struct Views {
     device: ID3D12Device,
     seen: [Heap; 2],
-    current: AtomicUsize,
     editions: Mutex<Editions<Keep>>,
     /// A slot that has shown a file must take the same way even when emptied or put to another use.
     guarded: Box<[AtomicBool]>,
@@ -607,7 +626,6 @@ impl Views {
         let v = Arc::new(Views {
             device: device.clone(),
             seen: [Heap::new(device, kind, SLOTS, true)?, Heap::new(device, kind, SLOTS, true)?],
-            current: AtomicUsize::new(0),
             editions: Mutex::new(Editions::new()),
             guarded: (0..TITLE).map(|_| AtomicBool::new(false)).collect(),
             plain: Heap::new(device, kind, SLOTS, false)?,
@@ -694,17 +712,17 @@ impl Views {
 
     pub(super) fn begin_list(&self) -> usize {
         let mut editions = self.editions();
-        let i = editions.begin();
-        if self.current.load(Relaxed) != i {
-            self.current.store(i, Release);
-            // Copies into the ring were made in the other heap.
+        let previous = editions.current;
+        let heap = editions.begin();
+        if heap != previous {
+            // A cached ring copy may predate the change, even if its recorder returns to the same heap.
             self.went.fetch_add(1, Relaxed);
         }
-        i
+        heap
     }
 
-    pub(super) fn end_list(&self) {
-        self.editions().end();
+    pub(super) fn end_list(&self, heap: usize) {
+        self.editions().end(heap);
     }
 
     pub(super) fn through_list(&self, i: usize) {
@@ -715,15 +733,10 @@ impl Views {
     }
 
     #[inline]
-    fn visible(&self) -> &Heap {
-        &self.seen[self.current.load(Acquire)]
-    }
-
-    #[inline]
     fn write(&self, slot: u32, mut write: impl FnMut(&Heap)) {
         if slot >= RING {
+            // The recorder copies a transient descriptor to the heap bound to its list.
             write(&self.plain);
-            write(self.visible());
         } else if slot < TITLE && self.guarded[slot as usize].load(Relaxed) {
             let mut editions = self.editions();
             write(&self.plain);
@@ -735,12 +748,12 @@ impl Views {
     }
 
     /// The heaps every list of ours sets.
-    pub(crate) fn heaps(&self) -> [Option<ID3D12DescriptorHeap>; 2] {
-        [Some(self.visible().heap.clone()), Some(self.samplers.heap.clone())]
+    pub(crate) fn heaps(&self, heap: usize) -> [Option<ID3D12DescriptorHeap>; 2] {
+        [Some(self.seen[heap].heap.clone()), Some(self.samplers.heap.clone())]
     }
     #[inline]
-    pub(crate) fn card(&self, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
-        self.visible().card(slot)
+    pub(crate) fn card(&self, heap: usize, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+        self.seen[heap].card(slot)
     }
     #[inline]
     pub(crate) fn sampler_card(&self, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
@@ -1079,10 +1092,10 @@ impl Views {
     }
 
     /// Shows constants of ours in a slot of the ring.
-    pub(crate) fn copied(&self, slot: u32, va: u64, size: u32) {
+    pub(crate) fn copied(&self, heap: usize, slot: u32, va: u64, size: u32) {
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: va, SizeInBytes: size.min(65536).next_multiple_of(256) };
         // SAFETY: a view of a buffer of ours that stays, in our own heap.
-        unsafe { self.device.CreateConstantBufferView(Some(&desc), self.visible().at(slot)) };
+        unsafe { self.device.CreateConstantBufferView(Some(&desc), self.seen[heap].at(slot)) };
     }
 
     /// Sees to it that memory stands behind bytes a slot shows: the title's own where nobody says that a buffer lies there.
@@ -1628,16 +1641,18 @@ impl Views {
     ///
     /// # Safety
     /// As [`Self::record`].
-    pub(crate) unsafe fn transient(&self, slot: u32, record: u64) -> bool {
+    pub(crate) unsafe fn transient(&self, heap: usize, slot: u32, record: u64) -> bool {
         self.counts.transient.fetch_add(1, Relaxed);
         // SAFETY: the caller's.
         match unsafe { self.read(record) } {
             Some(r) => {
                 self.describe(slot, &r);
+                self.copy(heap, slot, slot, 1);
                 true
             }
             None => {
                 self.null(slot, 4);
+                self.copy(heap, slot, slot, 1);
                 false
             }
         }
@@ -1704,14 +1719,14 @@ impl Views {
 
     /// Writes a decoded buffer view into a slot of the ring with the backing check a transient view needs. (Whoever does it counts it: every
     /// thread that records comes here.) `plainly`: also where views are copied from; else [`Self::buffer_plain`] has to be called before it is.
-    pub(crate) fn buffer_ring(&self, slot: u32, v: &BufferView, plainly: bool) {
+    pub(crate) fn buffer_ring(&self, heap: usize, slot: u32, v: &BufferView, plainly: bool) {
         let len = v.own_bytes();
         if !self.space.backed(v.address, len) {
             if let Err(why) = self.space.show(v.address, len, Wants::Always("a draw's view")) {
                 self.why(&format!("memory that cannot be shown: {}", why.split(" at ").next().unwrap_or(&why)));
             }
         }
-        let both = [self.visible(), &self.plain];
+        let both = [&self.seen[heap], &self.plain];
         self.buffer_in(&both[..1 + usize::from(plainly)], slot, v);
     }
 
@@ -1766,7 +1781,7 @@ impl Views {
     ///
     /// # Safety
     /// As [`Self::record`].
-    pub(crate) unsafe fn twin(&self, slot: u32, record: u64) -> bool {
+    pub(crate) unsafe fn twin(&self, heap: usize, slot: u32, record: u64) -> bool {
         // SAFETY: the caller's.
         let Some(mut r) = (unsafe { self.read(record) }) else { return false };
         let words = match &mut r {
@@ -1777,6 +1792,7 @@ impl Views {
         let Some(unsigned) = unsigned_twin(words[0]).filter(|_| words[1] == decode::BUFFER) else { return false };
         words[0] = unsigned;
         self.describe(slot, &r);
+        self.copy(heap, slot, slot, 1);
         true
     }
 
@@ -2036,18 +2052,18 @@ impl Views {
 
     /// Copies views into a row of the ring that programs see.
     #[inline]
-    pub(crate) fn copy(&self, to: u32, from: u32, count: u32) {
+    pub(crate) fn copy(&self, heap: usize, to: u32, from: u32, count: u32) {
         // SAFETY: slots of our own heaps, the source the plain one. (A call for each view of a run is as fast as one for them all: `how_long_runs_of_views_take`.)
-        unsafe { self.device.CopyDescriptorsSimple(count, self.visible().at(to), self.plain.at(from), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        unsafe { self.device.CopyDescriptorsSimple(count, self.seen[heap].at(to), self.plain.at(from), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     }
 
     /// Copies the views at `from` into a run of the ring beginning at `to`, batching fragmented source ranges.
-    pub(crate) fn copy_run(&self, to: u32, from: &[u32]) {
+    pub(crate) fn copy_run(&self, heap: usize, to: u32, from: &[u32]) {
         if from.is_empty() {
             return;
         }
         if from.len() == 1 || from.windows(2).all(|w| w[1] == w[0] + 1) {
-            self.copy(to, from[0], from.len() as u32);
+            self.copy(heap, to, from[0], from.len() as u32);
             return;
         }
         let mut at = 0;
@@ -2058,7 +2074,7 @@ impl Views {
             let mut n = 0;
             while at < from.len() && n < 16 {
                 let same = (1..from.len() - at).take_while(|&k| from[at + k] == from[at] + k as u32).count() + 1;
-                dst[n] = self.visible().at(to + at as u32);
+                dst[n] = self.seen[heap].at(to + at as u32);
                 src[n] = self.plain.at(from[at]);
                 sizes[n] = same as u32;
                 n += 1;
@@ -2145,6 +2161,8 @@ impl Views {
     }
 
     pub(crate) fn line(&self) -> String {
+        let (exchanges, longest_behind) = self.editions().take_stats();
+        let longest_behind = longest_behind.as_secs_f64() * 1_000.0;
         let (naming, named) = self.named();
         let c = &self.counts;
         let mut n: Vec<(String, u64)> = self.nulls.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, v)| (k.clone(), *v)).collect();
@@ -2157,7 +2175,7 @@ impl Views {
             format!("; {} typed empty texture UAVs written", c.empty_uavs_kept.load(Relaxed))
         };
         format!(
-            "views: {} own slots of borrowers emptied, {} slots found with a texture they did not keep; {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many; showing nothing: {n:?}; {naming} slots name something by a short address, in {named} granules of the second ones{kept}",
+            "views: {} own slots of borrowers emptied, {} slots found with a texture they did not keep; {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many; showing nothing: {n:?}; {naming} slots name something by a short address, in {named} granules of the second ones{kept}; heap exchanges since last line: {exchanges}, longest delayed view: {longest_behind:.1} ms",
             c.vacated.load(Relaxed),
             c.stale.load(Relaxed),
             c.ended.load(Relaxed),
@@ -2371,26 +2389,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_finer_texture_leaves_the_view_of_every_sent_list_alone() {
+    fn a_finer_texture_reaches_new_lists_while_an_old_list_is_open() {
         let mut heaps = Editions::new();
         let mut shown = [3; 2];
         let graphics = heaps.begin();
         let compute = heaps.begin();
-        heaps.end();
+        heaps.end(graphics);
         let coarse = Arc::new(3);
         heaps.before.insert(50, coarse.clone());
         heaps.write(50, |i| shown[i] = 0);
         assert_eq!(shown[graphics], 3);
-        // The compute list still being recorded keeps its heap, even for a list begun alongside it.
-        assert_eq!(heaps.begin(), compute);
-        heaps.end();
-        heaps.end();
+        // A new list sees the finer view without changing the open compute list.
+        let fresh = heaps.begin();
+        assert_ne!(fresh, compute);
+        assert_eq!((shown[fresh], shown[compute]), (0, 3));
+        heaps.end(fresh);
+        heaps.end(compute);
         let next = heaps.begin();
         assert_eq!(shown[next], 0);
-        heaps.end();
-        heaps.through(graphics, |_| panic!("two lists still read it"));
-        heaps.through(compute, |_| panic!("one list still reads it"));
+        heaps.end(next);
+        heaps.through(graphics, |_| panic!("one list still reads it"));
+        heaps.through(fresh, |_| panic!("already up to date"));
         assert_eq!(Arc::strong_count(&coarse), 2);
+        let elapsed = Duration::from_secs(1);
+        heaps.behind_since[compute] = Some(Instant::now() - elapsed);
+        let (exchanges, pending) = heaps.take_stats();
+        assert_eq!(exchanges, 1);
+        assert!(pending >= elapsed);
         heaps.through(compute, |slot| {
             assert_eq!(slot, 50);
             shown[compute] = 0;
@@ -2398,6 +2423,10 @@ mod tests {
         assert_eq!(Arc::strong_count(&coarse), 1);
         assert_eq!(shown, [0, 0]);
         heaps.through(next, |_| panic!("already up to date"));
+        let (exchanges, finished) = heaps.take_stats();
+        assert_eq!(exchanges, 0);
+        assert!(finished >= pending);
+        assert_eq!(heaps.take_stats(), (0, Duration::ZERO));
     }
 
     #[test]
@@ -2405,11 +2434,11 @@ mod tests {
         let mut heaps = Editions::new();
         let mut shown = [1; 2];
         let first = heaps.begin();
-        heaps.end();
+        heaps.end(first);
         heaps.before.insert(50, 1);
         heaps.write(50, |i| shown[i] = 2);
         let second = heaps.begin();
-        heaps.end();
+        heaps.end(second);
         heaps.before.insert(50, 2);
         heaps.write(50, |i| shown[i] = 0);
         heaps.write(50, |i| shown[i] = 3);
@@ -2580,11 +2609,11 @@ mod tests {
             let words: Vec<u32> = read.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
             assert_eq!(words, (3..9).map(|n| v.word(n, packed)).collect::<Vec<_>>());
         }
-        v.copy(Views::ring_slot(2, 7), 3, 5);
+        v.copy(0, Views::ring_slot(2, 7), 3, 5);
         v.sampler(127, &[0x55, 1, 2, 3, 0, 16, 1, 0, 0, 0, 0, 0, 0x4480_0000]);
         gpu.run(|l| {
             // SAFETY: heaps of ours on a list of ours.
-            unsafe { l.SetDescriptorHeaps(&v.heaps()) };
+            unsafe { l.SetDescriptorHeaps(&v.heaps(v.editions().current)) };
         });
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
@@ -2834,8 +2863,8 @@ mod tests {
         gpu.run(|l| {
             // SAFETY: our own heaps and the view just written, over a buffer that is there.
             unsafe {
-                l.SetDescriptorHeaps(&v.heaps());
-                l.ClearUnorderedAccessViewUint(v.card(70), v.plain.at(70), window, &[0; 4], &[]);
+                l.SetDescriptorHeaps(&v.heaps(v.editions().current));
+                l.ClearUnorderedAccessViewUint(v.card(v.editions().current, 70), v.plain.at(70), window, &[0; 4], &[]);
             }
         });
         let read = gpu.read_buffer(window, at, 8192);
@@ -2888,7 +2917,7 @@ mod tests {
             };
             let state: ID3D12PipelineState = gpu.device.CreateComputePipelineState(&desc).expect("a pipeline");
             gpu.run(|l| {
-                l.SetDescriptorHeaps(&v.heaps());
+                l.SetDescriptorHeaps(&v.heaps(v.editions().current));
                 l.SetComputeRootSignature(&signature);
                 l.SetPipelineState(&state);
                 l.SetComputeRootUnorderedAccessView(0, space.va(out));
@@ -2953,10 +2982,10 @@ mod tests {
         let reads = |slot: u32| -> Vec<u8> {
             // SAFETY: heaps, views and memory that live until the list has run.
             gpu.run(|l| unsafe {
-                l.SetDescriptorHeaps(&v.heaps());
+                l.SetDescriptorHeaps(&v.heaps(v.editions().current));
                 l.SetComputeRootSignature(&signature);
                 l.SetPipelineState(&state);
-                l.SetComputeRootDescriptorTable(0, v.card(slot));
+                l.SetComputeRootDescriptorTable(0, v.card(v.editions().current, slot));
                 l.SetComputeRootUnorderedAccessView(1, space.va(out));
                 l.Dispatch(1, 1, 1);
             });
@@ -2980,7 +3009,7 @@ mod tests {
         assert_eq!((v.is_coming(50), counts(), reads(50)), (false, [1, 0], row(3)));
         // A finer one is on its way: until it is there the slot shows what it did.
         let earlier = v.begin_list();
-        v.end_list();
+        v.end_list(earlier);
         let fine = brought(0);
         v.describe(50, &record(fine, 0));
         assert_eq!((v.is_coming(50), reads(50)), (true, row(3)));
@@ -2989,12 +3018,14 @@ mod tests {
         let later = v.begin_list();
         assert_ne!(earlier, later);
         assert_eq!((v.is_coming(50), reads(50)), (false, row(0)));
-        v.end_list();
+        v.end_list(later);
         v.through_list(earlier);
         v.through_list(later);
         // It is there: seen at once, by a draw's own view as well, from the level each asks for.
         v.describe(51, &record(fine, 2));
-        v.describe(Views::ring_slot(0, 0), &record(fine, 1));
+        let transient = Views::ring_slot(0, 0);
+        v.describe(transient, &record(fine, 1));
+        v.copy(later, transient, transient, 1);
         assert_eq!((v.is_coming(51), reads(51), reads(Views::ring_slot(0, 0))), (false, row(2), row(1)));
         // One that is not there, nor on its way, and one without memory.
         port.release(coarse);
@@ -3095,11 +3126,11 @@ mod tests {
             };
             let state: ID3D12PipelineState = gpu.device.CreateComputePipelineState(&desc).expect("a pipeline");
             gpu.run(|l| {
-                l.SetDescriptorHeaps(&v.heaps());
+                l.SetDescriptorHeaps(&v.heaps(v.editions().current));
                 l.SetComputeRootSignature(&signature);
                 l.SetPipelineState(&state);
                 for (n, slot) in (0..begins.len() as u32).map(|n| (n, 30 + n)) {
-                    l.SetComputeRootDescriptorTable(0, v.card(slot));
+                    l.SetComputeRootDescriptorTable(0, v.card(v.editions().current, slot));
                     l.SetComputeRootUnorderedAccessView(1, space.va(out) + 32 * u64::from(n));
                     l.Dispatch(1, 1, 1);
                 }

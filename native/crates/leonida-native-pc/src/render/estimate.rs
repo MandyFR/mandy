@@ -425,8 +425,8 @@ impl Recorder {
             barrier(list, true);
             list.SetComputeRootSignature(&p.signature);
             list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
-            list.SetComputeRootDescriptorTable(1, views.card(depth));
-            list.SetComputeRootDescriptorTable(2, views.card(image.slot));
+            list.SetComputeRootDescriptorTable(1, views.card(self.heap, depth));
+            list.SetComputeRootDescriptorTable(2, views.card(self.heap, image.slot));
             list.SetComputeRootUnorderedAccessView(3, p.cells.GetGPUVirtualAddress());
             list.SetComputeRootUnorderedAccessView(4, p.points.GetGPUVirtualAddress());
             for &(part, [x, y], z) in parts {
@@ -602,7 +602,7 @@ impl Recorder {
             list.SetGraphicsRootSignature(&p.signature);
             list.SetPipelineState(&pipeline);
             list.SetGraphicsRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
-            list.SetGraphicsRootDescriptorTable(1, r.views.card(slot));
+            list.SetGraphicsRootDescriptorTable(1, r.views.card(self.heap, slot));
             list.SetGraphicsRootUnorderedAccessView(3, p.cells.GetGPUVirtualAddress());
             list.SetGraphicsRootUnorderedAccessView(4, p.points.GetGPUVirtualAddress());
             list.OMSetRenderTargets(1, Some(&handle), false, None);

@@ -68,7 +68,7 @@ impl Lists for AtOnce {
             let number = self.next.fetch_add(1, Relaxed);
             self.open.lock().unwrap().insert(number, (a, Instant::now()));
             let list = self.told.clone().unwrap_or_else(|| list.cast().unwrap());
-            Ok(Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new(), stood: Default::default() })
+            Ok(Open { list, number, heap: 0, name: 0, marks: Vec::new(), crumbs: Vec::new(), stood: Default::default() })
         }
     }
     fn send(&self, open: Open, token: usize) {
@@ -2641,7 +2641,7 @@ fn what_the_driver_takes_for_each_setting() {
                 time(&format!("{n} root constants"), &|i| list.SetComputeRoot32BitConstants(words, n, [i; 8].as_ptr().cast(), from));
             }
             time("a root view", &|i| list.SetComputeRootConstantBufferView(view, va + 256 * u64::from(i % 64)));
-            time("a table", &|i| list.SetComputeRootDescriptorTable(table, s.d.r.views.card(i % 4096)));
+            time("a table", &|i| list.SetComputeRootDescriptorTable(table, s.d.r.views.card(0, i % 4096)));
             time("eight root constants and a dispatch", &|i| {
                 list.SetComputeRoot32BitConstants(words, 8, [i; 8].as_ptr().cast(), 0);
                 list.Dispatch(1, 1, 1);

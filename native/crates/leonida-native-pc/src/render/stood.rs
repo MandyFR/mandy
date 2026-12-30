@@ -307,7 +307,7 @@ pub(crate) mod tests {
         unsafe {
             let memory: ID3D12CommandAllocator = gpu.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
             let list: ID3D12GraphicsCommandList7 = gpu.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &memory, None).unwrap();
-            (memory, Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new(), stood: Stood::default() })
+            (memory, Open { list, number, heap: 0, name: 0, marks: Vec::new(), crumbs: Vec::new(), stood: Stood::default() })
         }
     }
 
