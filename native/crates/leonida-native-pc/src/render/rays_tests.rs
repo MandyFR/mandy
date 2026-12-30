@@ -1781,10 +1781,10 @@ fn instances_from_before_a_pause_are_given_to_no_ray() {
     let line = r.line();
     assert!(line.contains(&format!("; instances traced up to 1000 frames after they were built, {kept};")), "{line}");
     let report = |lately: &str| format!("; frames from the build of instances to rays through them: {lately} lately, 1000 at the most, {kept}");
-    assert!(told().contains(&report("1000")), "{}", told());
+    assert!(super::told().contains(&report("1000")), "{}", super::told());
     let line = r.line();
     assert!(line.contains(&format!("; no instances traced, {kept};")), "{line}");
-    assert!(told().contains(&report("none")), "{}", told());
+    assert!(super::told().contains(&report("none")), "{}", super::told());
     // The one that is built again; not in the same frame, in which a list may still go through what was there before.
     build(top, true);
     assert!(!r.may_be_traced(top));
