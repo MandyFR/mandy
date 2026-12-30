@@ -31,6 +31,7 @@ mod heap_events;
 mod hooks;
 mod host_name;
 mod hud_virtual;
+mod in_place;
 mod inspect;
 mod instance_list;
 mod job_look;
