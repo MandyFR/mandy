@@ -354,10 +354,11 @@ const WIDE: [u64; 14] = [
     0x46cb_8297_277a_177f, 0x4763_1473_3171_7b20,
 ];
 
-/// Ours of the lamps' shadows and the indirect light that were put right with number 6 of the pack, as the usual engine has had them: the traces at a
-/// quarter and at an eighth of the rays, whose tiles take their figures from all their lanes. (The renderer has these two of its own as well,
-/// `render/renewed.rs`; a pack's run where the player wants those.)
-const LIGHTS: [u64; 2] = [0x0e64_f14f_ae06_0d04, 0x96cc_b14e_f981_fd85];
+/// Ours of the lamps' shadows and the indirect light that were put right with number 6 of the pack, as the usual engine has had them:
+/// * the traces at a quarter and at an eighth of the rays, whose tiles take their figures from all their lanes (the renderer has these two of its own
+///   as well, `render/renewed.rs`; a pack's run where the player wants those);
+/// * the trace for every other pixel, whose group waits for what its lanes write for each other.
+const LIGHTS: [u64; 3] = [0x0e64_f14f_ae06_0d04, 0x96cc_b14e_f981_fd85, 0x559d_9f01_84e1_5fe3];
 
 /// The programs the converter makes otherwise with each number of the pack, the oldest first (`PACK_IS` of `apps/game/src/play.rs`, where each number says
 /// why). A pack of an earlier number has all others as they are now, and the next one takes them from it ([`Before`]): so a number may stand here only if
