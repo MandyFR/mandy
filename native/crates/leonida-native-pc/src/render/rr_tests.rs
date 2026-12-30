@@ -146,7 +146,7 @@ fn what_was_told_becomes_the_guides_of_the_picture_it_fits() {
     let _one = held(&ONE);
     let mut motion = None;
     gpu.run(|l| {
-        let (made, moves) = super::guides(&gpu.device, l, &found, SIZE, &Before { view: None, scale: [1.0; 2] }).unwrap();
+        let (made, moves) = super::guides(&gpu.device, l, &found, SIZE, &Before { view: None, scale: [1.0; 2], traced: None }).unwrap();
         (guides, motion) = (Some(made), moves);
     });
     assert!(found.exact && motion.is_some());
@@ -185,7 +185,7 @@ fn what_was_told_becomes_the_guides_of_the_picture_it_fits() {
     let hits_of = |raw: bool| {
         let found = Found { raw, ..look(&told, &wanted, 100, false).unwrap() };
         let mut made = None;
-        gpu.run(|l| made = Some(super::guides(&gpu.device, l, &found, SIZE, &Before { view: None, scale: [1.0; 2] }).unwrap().0));
+        gpu.run(|l| made = Some(super::guides(&gpu.device, l, &found, SIZE, &Before { view: None, scale: [1.0; 2], traced: None }).unwrap().0));
         let hits = read(&made.unwrap()[3], FORMATS[3], 2);
         [1, 4, 9, 13, 16].map(|x| hits(x, 5)[0])
     };

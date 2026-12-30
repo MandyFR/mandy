@@ -294,7 +294,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         thread("pc-ahead".into(), Box::new(ahead))?;
     }
     super::looks::start().map_err(|e| format!("PC renderer: a thread: {e}"))?;
+    // (Before the hooks: it compares the first bytes of functions they take.)
     // SAFETY: as above, and no code of the title runs yet.
+    unsafe { super::path_tracing::install(base) }?;
+    // SAFETY: as above.
     unsafe { hooks::install(base, r, lists, screen, made) }.map_err(|e| format!("PC renderer: {e}"))?;
     tracing::info!("PC renderer: it is in the engine's place");
     Ok(())

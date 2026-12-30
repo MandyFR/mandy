@@ -85,6 +85,23 @@ fn split(va: u64) -> (u64, u32) {
     (va & !15, (va & 15) as u32)
 }
 
+impl Renderer {
+    /// Where a structure that was built is on the card, by its address there or the engine's, and what tells it from the one built there before.
+    pub(crate) fn built(&self, root: u64) -> Option<(u64, u64)> {
+        let at = if self.rays.holds(root) {
+            root
+        } else {
+            let title = self.space.title_address(root);
+            if title >= super::super::space::SPAN {
+                return None;
+            }
+            self.space.va(title)
+        };
+        let (_, built) = self.rays.at(at)?;
+        Some((at, built?.sum))
+    }
+}
+
 impl Recorder {
     /// The engine builds structures: for each its record (its sizes, the buffer for its smaller size, what it is made of), where it goes, and
     /// whether it is there already (empty: none of them).

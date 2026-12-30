@@ -108,6 +108,7 @@ mod pace;
 pub(crate) use pace::{even_line, keep_even};
 pub(crate) use tick::has_room;
 mod passes;
+pub(crate) mod path_tracing;
 pub mod pictures;
 mod present;
 mod listing;
