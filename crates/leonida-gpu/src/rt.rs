@@ -2674,11 +2674,23 @@ struct Shown {
     generation: Option<Arc<Structure>>,
 }
 
-/// The slots, by the title slot's handle: the title address of the top level its view names,
-/// and what it shows (`None`: a null view, made before [`Ready`]).
+/// One write of a structure view into a title slot.
+struct StructureSlot {
+    /// The title address of the top level its view names.
+    title: u64,
+    /// Its number among the writes ([`Slots::writes`]): a slot written again with the same
+    /// address is another write.
+    written: u64,
+    /// What it shows (`None`: a null view, made before [`Ready`]).
+    shown: Option<Shown>,
+}
+
+/// The slots, by the title slot's handle.
 #[derive(Default)]
 struct Slots {
-    by_handle: HashMap<u64, (u64, Option<Shown>)>,
+    /// The writes so far.
+    writes: u64,
+    by_handle: HashMap<u64, StructureSlot>,
     /// By title address, the newest top level whose build has finished: what a slot shows.
     built: HashMap<u64, Shown>,
     /// By title address, the submission order of the build shown last ([`tlas_fence`]): a
@@ -2687,11 +2699,56 @@ struct Slots {
     published: HashMap<u64, u64>,
 }
 
+#[cfg(test)]
+#[test]
+fn a_view_written_while_the_stale_ones_are_looked_for_stays() {
+    let mut slots = Slots::default();
+    for handle in [1, 2, 3] {
+        assert!(slots.store(handle, 100, None).is_none());
+    }
+    let through = slots.writes;
+    // Before the lock is back, one slot gets another structure and one the same one again.
+    slots.store(1, 200, None);
+    slots.store(2, 100, None);
+    assert!(slots.remove_stale(&[1, 2, 3, 4], through).is_empty(), "null views show nothing to let go of");
+    let left = |slots: &Slots| {
+        let mut left: Vec<_> = slots.by_handle.iter().map(|(&h, slot)| (h, slot.title)).collect();
+        left.sort_unstable();
+        left
+    };
+    assert_eq!(left(&slots), [(1, 200), (2, 100)]);
+    // The next look lets go of both.
+    slots.remove_stale(&[1, 2], slots.writes);
+    assert_eq!(left(&slots), []);
+}
+
 /// The submissions of top-level builds, in order ([`Remake`]).
 static PUBLISHED: AtomicU64 = AtomicU64::new(0);
 
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Slots {}
+
+impl Slots {
+    /// The slot at `handle` holds a view of `title` now, which shows `shown`; what it showed.
+    fn store(&mut self, handle: u64, title: u64, shown: Option<Shown>) -> Option<Shown> {
+        self.writes += 1;
+        self.by_handle.insert(handle, StructureSlot { title, written: self.writes, shown })?.shown
+    }
+
+    /// Lets go of the slots of `stale` as they were at write `through`, and gives what they
+    /// showed. What the title's heap holds is looked at without the lock of the slots: one
+    /// written since the handles were taken holds another view than the one looked at, and stays.
+    /// (Adapted from a GPL-3.0-or-later port, native/NOTICE.md.)
+    fn remove_stale(&mut self, stale: &[u64], through: u64) -> Vec<Shown> {
+        let mut old = Vec::new();
+        for handle in stale {
+            if self.by_handle.get(handle).is_some_and(|slot| slot.written <= through) {
+                old.extend(self.by_handle.remove(handle).and_then(|slot| slot.shown));
+            }
+        }
+        old
+    }
+}
 
 static HEAP_SLOTS: Mutex<Option<Slots>> = Mutex::new(None);
 
@@ -2727,7 +2784,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     });
     let Some(shown) = shown else {
         H[H_UNREADY].fetch_add(1, Ordering::Relaxed);
-        s.by_handle.insert(handle, (title, None));
+        s.store(handle, title, None);
         return None;
     };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -2744,7 +2801,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     crate::shows::wrote(at, None, "as a structure's view");
     let resource = shown.resource.clone();
     // What it showed before goes once the submissions running now have finished.
-    if let Some((_, Some(old))) = s.by_handle.insert(handle, (title, Some(shown))) {
+    if let Some(old) = s.store(handle, title, Some(shown)) {
         crate::host::retire(old);
     }
     Some(resource)
@@ -2782,7 +2839,7 @@ fn shown_built(
                 // (the bottom levels of before go once the submissions running now have finished;
                 // a list that binds the slots keeps them too, `heap_structures`).
                 let shown = s.built.get_mut(&dest).into_iter().chain(
-                    s.by_handle.values_mut().filter(|(t, _)| *t == dest).filter_map(|(_, now)| now.as_mut()),
+                    s.by_handle.values_mut().filter(|slot| slot.title == dest).filter_map(|slot| slot.shown.as_mut()),
                 );
                 for now in shown.filter(|n| n.gpu == gpu) {
                     if let Some(old) = std::mem::replace(&mut now.holds, holds.clone()) {
@@ -2837,7 +2894,7 @@ impl Drop for Remake {
         let Some(shown) = self.shown.take() else { return };
         H[H_RUN].fetch_add(1, Ordering::Relaxed);
         let mut old = Vec::new();
-        let handles: Option<Vec<u64>> = {
+        let handles: Option<(Vec<u64>, u64)> = {
             let mut s = heap_slots();
             let s = s.get_or_insert_with(Slots::default);
             let gpu = shown.gpu;
@@ -2845,20 +2902,20 @@ impl Drop for Remake {
             if current {
                 if self.order != 0 {
                     // Built in place: the slots that show this buffer take what it holds now.
-                    for (_, now) in s.by_handle.values_mut().filter(|(t, _)| *t == self.dest) {
-                        if now.as_ref().is_some_and(|n| n.gpu == gpu) {
-                            old.extend(now.replace(shown.clone()));
+                    for slot in s.by_handle.values_mut().filter(|slot| slot.title == self.dest) {
+                        if slot.shown.as_ref().is_some_and(|n| n.gpu == gpu) {
+                            old.extend(slot.shown.replace(shown.clone()));
                         }
                     }
                 }
                 old.extend(s.built.insert(self.dest, shown));
-                Some(
-                    s.by_handle
-                        .iter()
-                        .filter(|(_, (title, now))| *title == self.dest && now.as_ref().is_none_or(|n| n.gpu != gpu))
-                        .map(|(&h, _)| h)
-                        .collect(),
-                )
+                let handles = s
+                    .by_handle
+                    .iter()
+                    .filter(|(_, slot)| slot.title == self.dest && slot.shown.as_ref().is_none_or(|n| n.gpu != gpu))
+                    .map(|(&h, _)| h)
+                    .collect();
+                Some((handles, s.writes))
             } else {
                 old.push(shown);
                 None
@@ -2868,7 +2925,7 @@ impl Drop for Remake {
         for o in old {
             crate::host::retire(o);
         }
-        let Some(handles) = handles else {
+        let Some((handles, writes)) = handles else {
             acted(
                 S_STALE,
                 1,
@@ -2882,14 +2939,8 @@ impl Drop for Remake {
         let (now, stale): (Vec<u64>, Vec<u64>) =
             handles.into_iter().partition(|&h| crate::descriptor::structure_view_at(h) == Some(self.dest));
         if !stale.is_empty() {
-            let mut s = heap_slots();
-            if let Some(s) = s.as_mut() {
-                for h in &stale {
-                    if let Some((_, Some(old))) = s.by_handle.remove(h) {
-                        crate::host::retire(old);
-                    }
-                }
-            }
+            let removed = heap_slots().as_mut().map(|s| s.remove_stale(&stale, writes));
+            removed.into_iter().flatten().for_each(|old| crate::host::retire(old));
         }
         for handle in now {
             crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
@@ -2910,32 +2961,29 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     list.note_rt_read();
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
     // A slot the title wrote with another view since is let go of here.
-    let entries: Vec<(u64, u64)> = heap_slots()
+    let (entries, writes): (Vec<(u64, u64)>, u64) = heap_slots()
         .as_ref()
-        .map(|s| s.by_handle.iter().map(|(&h, &(t, _))| (h, t)).collect())
+        .map(|s| (s.by_handle.iter().map(|(&h, slot)| (h, slot.title)).collect(), s.writes))
         .unwrap_or_default();
     let stale: Vec<u64> = entries
         .iter()
         .filter(|&&(h, t)| crate::descriptor::structure_view_at(h) != Some(t))
         .map(|&(h, _)| h)
         .collect();
-    let unmade: Vec<u64> = {
+    let (removed, unmade): (Vec<Shown>, Vec<u64>) = {
         let mut s = heap_slots();
         let s = s.get_or_insert_with(Slots::default);
-        for h in &stale {
-            if let Some((_, Some(old))) = s.by_handle.remove(h) {
-                crate::host::retire(old);
-            }
-        }
-        s.by_handle.iter().filter(|(_, (_, now))| now.is_none()).map(|(&h, _)| h).collect()
+        let removed = s.remove_stale(&stale, writes);
+        (removed, s.by_handle.iter().filter(|(_, slot)| slot.shown.is_none()).map(|(&h, _)| h).collect())
     };
+    removed.into_iter().for_each(|old| crate::host::retire(old));
     for handle in unmade {
         crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
     }
     let mut titles: Vec<u64> = Vec::new();
     let mut shown = 0usize;
     if let Some(s) = heap_slots().as_ref() {
-        for (title, now) in s.by_handle.values() {
+        for StructureSlot { title, shown: now, .. } in s.by_handle.values() {
             if let Some(now) = now {
                 shown += 1;
                 list.keep(&now.resource);
@@ -2990,7 +3038,7 @@ fn heap_counts() -> [u64; 7] {
     let (mut host, mut empty) = (0u64, 0u64);
     let empty_gpu = made().map(|r| r.empty_gpu);
     if let Some(s) = heap_slots().as_ref() {
-        for (_, now) in s.by_handle.values() {
+        for StructureSlot { shown: now, .. } in s.by_handle.values() {
             match now {
                 Some(n) if Some(n.gpu) == empty_gpu => empty += 1,
                 Some(_) => host += 1,
