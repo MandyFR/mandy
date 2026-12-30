@@ -229,6 +229,7 @@ pub fn run(
     crate::jobpool::install(&hash, image.base());
     crate::pool_take::install(&hash, image.base());
     crate::in_place::install(&hash, image.base());
+    crate::crowd_room::install(&hash, image.base());
     crate::native_fixes::install(&hash, image.base());
     crate::draw_records::install(&hash, image.base());
     crate::constant_room::install(&hash, image.base());

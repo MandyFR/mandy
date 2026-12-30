@@ -167,6 +167,7 @@ pub unsafe fn install(base: usize, host: Host) {
         jobpool::install,
         pool_take::install,
         in_place::install,
+        crowd_room::install,
         child_guard::install,
         late_unsubscribe::install,
         slot_pools::install,

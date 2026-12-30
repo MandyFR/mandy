@@ -77,6 +77,7 @@ mod recommend;
 mod room;
 mod record_sets;
 mod run;
+mod crowd_room;
 mod cutscene_question;
 mod script_end;
 mod script_rate;
