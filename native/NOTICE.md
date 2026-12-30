@@ -1528,6 +1528,12 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
   one go, and large uploads made under no lock. The switches are ours, and that a thread says once and not twice that it
   is done.
 
+`crates/leonida-native-pc/src/render/refresh.rs` (`Auto`)
+
+- From recompdev/tequila (`dfc57b13`, dd-drs, GPL-3.0-or-later): frames are held to the screen's refreshes only where that costs few of them. That more than
+  the screen shows are always held, that none is held longer than 60 ms, that a hold which failed forgets why the last one ended and one that ended well is
+  remembered for one look, how long a refresh is and when that is measured anew, and where the card's work is known from (`work.rs`), are ours.
+
 `crates/leonida-native-pc/src/engine/jobs.rs` (`by_itself`)
 
 - From Cointoss (`5419661`, GPL-3.0-or-later): workers sleep at once on processors with twelve threads or fewer.

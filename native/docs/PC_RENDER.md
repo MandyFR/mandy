@@ -102,9 +102,23 @@ number itself where that is less): four to each under a cap of 60 still shows 12
 counts. Unlimited unless the player chooses.
 
 `refresh.rs` counts by the screen instead: `sync_interval` has every present wait for so many of its refreshes, and `pace` keeps each frame of the world
-for the same number of them. Its `auto` begins near 30 frames a second and goes down by a refresh every 48 frames while nearly all of them have the time
-for it; after the first one that does not hold it tries only now and then. The wait lies in the present, so the figures (F3) show it as PRESENT with a
-card that has little to do. Menus are not paced: frames of fewer than 200 draws, if thirty in a row are, as the open map has about that many. `idle.rs`: with `pause_idle`, a game that is paused and untouched for that long makes five frames a second until somebody
+for the same number of them: it goes after the refresh it is due after, and is seen at the next. One that comes up to a refresh later is seen as soon, and
+the next is counted from the same place. `auto` looks at how fast frames come while none is held (96 of them): if four of five come within a whole number of
+refreshes, and holding all that come sooner makes them take less than 12 % longer, they are held for it; else they are shown as they come, and `frame_pacer`
+does its part. At 144 Hz 51 frames a second become 48, and 44 stay. They are let go when more than a quarter of them is late, and when the card needs 15 %
+less than the time it is given (`work.rs`): then 32 frames are looked at, and if they come no faster, the processor is the limit, and it is tried less and
+less often, every 768 frames at the least. Without that, too, it is seen now and then what the PC can do by now. More frames than the screen shows are held
+at one for each refresh, and let go only for being late: with `auto` there are never more than the screen shows. It holds no frame longer than 60 ms, so at
+60 Hz a place with fewer than 20 a second is shown as it comes, and at 144 Hz one with fewer than 18. A number of refreshes has no such limit. How long a
+refresh is comes from eight whole ones that are waited for; if that is not what Windows says of the screen, they are waited for once more, and the log says
+so. It is measured anew when the window is on another screen, or that has another rate, also while the window is minimised. A screen that cannot be waited
+for (it is off, or the PC slept) is tried again every five seconds. Where frames are generated, whoever shows them sees to the time, and `pace` does nothing.
+
+The wait lies in the present, so the figures (F3) show it as PRESENT with a card that has little to do. Menus are not paced: frames of fewer than 200 draws,
+if thirty in a row are, as the open map has about that many; `frame_pacer` does its part there. With `pace` or `sync_interval` no present tears (but where frames are generated, or while
+the screen cannot be waited for), whether `auto` holds
+frames at that time or not, and a screen with a variable rate (G-SYNC, FreeSync) follows the game only while that is allowed: such a screen needs neither
+`pace` nor `sync_interval`. `idle.rs`: with `pause_idle`, a game that is paused and untouched for that long makes five frames a second until somebody
 touches something. That is a longer wait in our own clock; the card's clocks and power are not touched.
 
 ## Memory
