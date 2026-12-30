@@ -123,6 +123,7 @@ mod sampler;
 mod shader;
 mod thirds;
 mod threading;
+pub mod typed_counts;
 pub mod validator;
 mod wave;
 
@@ -1421,6 +1422,8 @@ fn emit_forms(
     let _hash = by_hash::enter_hash(by_hash::hash(c));
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+    // and the buffers it declares with a format
+    let _declared = typed_counts::enter(c);
     // Several counters in group memory: the console's one wave takes them all in one order of
     // its lanes, two host waves each in their own, and what a lane is given by one no longer
     // belongs to what it is given by another (particle emitters with another's texture or

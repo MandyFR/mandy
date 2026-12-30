@@ -90,6 +90,9 @@ What `bindings.rs` of `crates/leonida-native-pack` bridges:
    For AMD's cards all of ours are compiled without the `fast` flag as well (`-Gis`), as in the usual engine
    (`LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS=0`: as they are for the others).
    In `amd-64-later` one program of the fog is the translation in place of ours (`LEONIDA_NATIVE_SHADER_FOG_TRANSLATED=0`: ours).
+   Of the 28 that count in the game's buffers of a format 21 did so by raw atomics; for Intel's cards under Windows each is compiled with `TYPED_COUNTS`
+   too, which counts through the typed view (`heap_atomics.hlsli`): with every ray, with sound rays alone and without rays
+   (`LEONIDA_NATIVE_SHADER_TYPED_COUNTS=0`: as they are for the others, and the translations too).
 5. **Which signature elements share a row**: the validator wants those of one register in the order of the elements, and one interpolation mode for all.
    95 and 6 programs of an earlier port's converter had it otherwise.
 

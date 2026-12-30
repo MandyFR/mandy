@@ -234,6 +234,8 @@ mod rounds;
 #[cfg(test)]
 mod skin;
 #[cfg(test)]
+mod counts;
+#[cfg(test)]
 mod sound;
 #[cfg(test)]
 mod tiles;
