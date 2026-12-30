@@ -262,7 +262,7 @@ impl Target {
                 | Color::Grain
                 | Color::Vignette,
             ) => Some("off"),
-            Target::HudPlacement => Some("centered"),
+            Target::HudPlacement => Some("auto"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
             Target::FramePacer => Some("on"),
@@ -1184,7 +1184,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "hud_placement",
         page: Page::Picture,
         label: "HUD placement",
-        about: "On an ultrawide screen: the HUD, the menus and the HUD of the mini-games in its 16:9 middle or at its edges. The map, backgrounds and fades fill the screen either way.",
+        about: "On an ultrawide screen: the HUD, the menus and the HUD of the mini-games in its 16:9 middle or at its edges. The map, backgrounds and fades fill the screen either way. Left alone: at the edges up to 21:9, in the middle beyond.",
         target: Target::HudPlacement,
         choices: &[c("centered", 0.0), c("screen edges", 1.0)],
         when: When::Now,

@@ -1682,6 +1682,10 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After Tequila (its request 288, GPL-3.0-or-later): `d85c28a1` by BadmanMassive, `8c3b142d` by dliedke, `98b63de7` by schema-naps.
 
+`../apps/leonida/src/early_heap.rs` and `../crates/leonida-loader/src/title_faults.rs` (`nameless`)
+
+- After Darner (`frame_pools.rs`) by way of LarpSandwich Native (MochaMishu, `engine/early.rs`) and Tequila (`6c821b9a`), GPL-3.0-or-later.
+
 `../apps/leonida/src/old_page.rs` and `../crates/leonida-loader/src/title_faults.rs` (`part`)
 
 - After PengVIn (`789ee140`, `2aba0df3`, GPL-3.0-or-later), by way of Suspect Native 3.1.1 (DKSus17) and Tequila (`b8632e4d`).
@@ -1708,3 +1712,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After smasimar (`37b2b2ae`) by way of vodka-continued (`2eb0fbc9`, Ibn_razzi, GPL-3.0-or-later): the release of a script's picture goes on behind the
   title's breakpoint.
+
+`crates/leonida-native-pc/src/render/fsr_car.rs` (FSR's car and its shadow)
+
+- Uses the seven passes of Stable's `crates/leonida-gpu/src/fgcar.hlsl`, first added in `eb2d1eee50`. Stable credits an earlier GPL-3.0-or-later
+  port for the stencil values, the chase camera's anchor and the shadow treatment.

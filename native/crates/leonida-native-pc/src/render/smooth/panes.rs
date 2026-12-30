@@ -187,8 +187,11 @@ impl Recorder {
     /// As [`Recorder::smooth_before`].
     pub(super) unsafe fn one_picture_in_double_glass(&mut self, pipe: Pipe) -> Result<(), String> {
         let r = self.shared();
-        // SAFETY: the caller's.
-        let layer = match unsafe { self.says(pipe, 0, LAYER) } {
+        // SAFETY: the caller's. (This comes before the dispatch gets its arguments: its tables would still be those of the one before.)
+        let layer = match unsafe {
+            self.tables_now(pipe);
+            self.says(pipe, 0, LAYER)
+        } {
             Some(Says::Shader { resource, .. }) => r.textures.get(resource.object),
             _ => None,
         };

@@ -106,7 +106,7 @@ fn whole(image: &LoadedImage, hash: &str, series_s: bool, res: (u32, u32)) -> Re
             vec![pool],
         )
     }?;
-    let edges = settings::interface_at_the_edges();
+    let edges = settings::interface_at_the_edges().unwrap_or_else(|| leonida_menu::hud::at_the_edges_by_itself(res));
     if edges {
         leonida_menu::hud::interface_to_the_edges();
     }
