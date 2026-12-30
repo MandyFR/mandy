@@ -512,7 +512,9 @@ fn one_by_one(
                 ended.is_none()
             });
             if !is_well {
-                say!("the card was not seen to be well behind that: no pipeline is noted bad for it, and what is left is for the next start");
+                if !interrupted.load(Ordering::Relaxed) && !over() {
+                    say!("the card was not seen to be well behind that: no pipeline is noted bad for it, and what is left is for the next start");
+                }
                 return;
             }
         }
@@ -1284,7 +1286,7 @@ impl std::fmt::Display for Short {
         f.write_str(match self.why {
             _ if self.stood => "the graphics driver finished none for 20 minutes: ",
             Some(NoAnswer::CardLost) => "the graphics card was lost: ",
-            Some(NoAnswer::NoMemory) => "the PC ran out of memory: ",
+            Some(NoAnswer::NoMemory) => "the PC ran out of memory, so close other programs before the next start: ",
             None => "",
         })?;
         write!(f, "{} planned pipelines were not made and {} were not kept as blobs", self.unmade, self.unkept)
@@ -1299,6 +1301,11 @@ impl Short {
     /// where the card was lost under it, what was made is there: each process keeps its own.
     pub(crate) fn went_on(&self) -> bool {
         (self.unkept == 0 || self.why.is_some()) && self.made > 0 && self.made * 10 >= self.planned
+    }
+
+    /// Whether it ended for want of memory: that says nothing of the list, nor of the driver.
+    pub(crate) fn had_no_memory(&self) -> bool {
+        self.why == Some(NoAnswer::NoMemory) && !self.stood
     }
 }
 
@@ -4299,7 +4306,7 @@ abc fp=00000000000000aa
         let left = "900 planned pipelines were not made and 0 were not kept as blobs";
         assert_eq!(short(100, 0, None).to_string(), left);
         assert_eq!(short(100, 0, Some(NoAnswer::CardLost)).to_string(), format!("the graphics card was lost: {left}"));
-        assert_eq!(short(100, 0, Some(NoAnswer::NoMemory)).to_string(), format!("the PC ran out of memory: {left}"));
+        assert_eq!(short(100, 0, Some(NoAnswer::NoMemory)).to_string(), format!("the PC ran out of memory, so close other programs before the next start: {left}"));
     }
 
     #[test]

@@ -43,6 +43,9 @@ const MARK: &str = "recipes-done.txt";
 const FAILED: &str = "not-made";
 /// The word of an attempt that left some undone and is no failure ([`Short::went_on`]): the count begins anew.
 const WENT_ON: &str = "went-on";
+/// The word of an attempt that ended because the PC was short of memory ([`Short::why`]). That is no failure of the list, and may be another day: it does
+/// not count, and each start makes one more attempt.
+const NO_MEMORY: &str = "no-memory";
 /// Failed attempts for one list after which the game starts without it.
 const TRIES: usize = 2;
 
@@ -61,7 +64,7 @@ enum Due {
 /// precompile returned an error. Only that one ([`FAILED`]) counts towards giving up: an attempt the player closed
 /// (the window, the launcher's Stop) leaves its `started` alone and is simply made again, so closing it twice never lets the game
 /// start without the list (it did: two closes on a 4070, 2026-12-09). Nor does one that did a good part of it
-/// ([`WENT_ON`]).
+/// ([`WENT_ON`]), nor one the PC had no memory for ([`NO_MEMORY`]).
 fn due(note: &str, id: &str) -> Due {
     let mut tried = 0;
     for line in note.lines() {
@@ -545,10 +548,8 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
     // But what it left undone is asked for again: the player is told that the next start tries it. Behind a list that is
     // made nobody else counts how often that failed.
     let text = std::fs::read_to_string(&path).unwrap_or_default();
+    // ([`failed_said`] said it.)
     let enough = due == Due::Done && failed_since(&text, &id) >= TRIES;
-    if enough {
-        say!("That is the second time: what is left is not tried again before the game meets other pipelines, and is made while playing.");
-    }
     if had_room && (whole || enough) && !crate::warm::was_interrupted() && crate::warm::was_planned() {
         let (book, learned) = met_sizes(&pipelines);
         note(&path, &format!("seen {id} {book} {learned}"));
@@ -680,6 +681,20 @@ fn keys_from(bytes: &[u8], from: u64) -> Vec<String> {
     keys
 }
 
+/// What is said of an attempt at the list `id` that ended so (`why`), once `note` has its `word`. The launcher takes the reason from between the
+/// parentheses (`launcher/src-tauri/src/process.rs`, `unmade_why`).
+fn failed_said(why: &str, word: &str, note: &str, id: &str) -> String {
+    let next = match (word, due(note, id)) {
+        (NO_MEMORY | WENT_ON, _) => "goes on from there",
+        (_, Due::GaveUp) => "begins the game without it, for that was the second time",
+        (_, Due::Done) if failed_since(note, id) >= TRIES => {
+            "does not try it again, for that was the second time: what is left is made while playing"
+        }
+        _ => "tries again",
+    };
+    format!("The pipeline list's precompile failed ({why}); the next start {next}.")
+}
+
 /// The note after the precompile of the list `id` ended with `made` (Leonida, this base: in a function of its own
 /// for its test): `done`, `not-made`, or nothing when it was interrupted ([`note_after`]).
 fn note_end(path: &Path, id: &str, made: anyhow::Result<()>) {
@@ -690,7 +705,8 @@ fn note_end(path: &Path, id: &str, made: anyhow::Result<()>) {
         }
         (Some(word), Err(e)) => {
             note(path, &format!("{word} {id}"));
-            say!("The pipeline list's precompile failed ({e:#}); the next start tries again.");
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            say!("{}", failed_said(&format!("{e:#}"), word, &text, id));
         }
         (None, _) => say!("The pipeline list's precompile was stopped: the next start goes on."),
     }
@@ -832,12 +848,13 @@ fn folder_lock(dir: &Path, wait: bool) -> Option<std::fs::File> {
 
 /// What the note gets after a precompile that ended with `made`: `done`, `not-made`, or nothing when it was
 /// interrupted (the player's stop, Ctrl+C): that attempt leaves its `started` line alone ([`due`]). `went-on` for one
-/// that did a good part of it ([`Short::went_on`]).
+/// that did a good part of it ([`Short::went_on`]), else `no-memory` where the PC was short of it.
 fn note_after(made: &anyhow::Result<()>, interrupted: bool) -> Option<&'static str> {
     match (interrupted, made) {
         (true, _) => None,
         (false, Ok(())) => Some("done"),
         (false, Err(e)) if e.downcast_ref().is_some_and(Short::went_on) => Some(WENT_ON),
+        (false, Err(e)) if e.downcast_ref().is_some_and(Short::had_no_memory) => Some(NO_MEMORY),
         (false, Err(_)) => Some(FAILED),
     }
 }
@@ -977,6 +994,40 @@ mod tests {
         assert_eq!(due("not-made a\nwent-on a\nnot-made a\n", "a"), Due::Make);
         assert_eq!(due("went-on a\nnot-made a\nnot-made a\n", "a"), Due::GaveUp);
         assert_eq!(due("not-made a\nwent-on b\nnot-made a\n", "a"), Due::GaveUp, "another list");
+    }
+
+    /// A PC that was short of memory may have more of it tomorrow: however often, and however little was made, the next start tries again. What else failed
+    /// counts as before.
+    #[test]
+    fn a_pc_short_of_memory_never_gives_the_list_up() {
+        let short = |made, why| Err(anyhow::Error::from(Short { unmade: 1_000 - made, planned: 1_000, made, why, ..Default::default() }));
+        let memory = Some(NoAnswer::NoMemory);
+        assert_eq!([0, 3, 300].map(|made| note_after(&short(made, memory), false)), [Some(NO_MEMORY), Some(NO_MEMORY), Some(WENT_ON)]);
+        assert_eq!(note_after(&short(3, memory), true), None, "the player stopped it");
+        assert_eq!(due(&format!("{NO_MEMORY} a\n").repeat(9), "a"), Due::Make);
+        assert_eq!(due(&format!("not-made a\n{NO_MEMORY} a\nnot-made a\n"), "a"), Due::GaveUp, "that one says nothing of the driver");
+        assert_eq!(failed_since(&format!("done a\n{NO_MEMORY} a\nnot-made a\n{NO_MEMORY} a\n"), "a"), 1);
+    }
+
+    /// The player reads what the next start does, and what helps: that is not the driver where there was no memory. The launcher finds the reason in each.
+    #[test]
+    fn what_is_said_of_a_failure_is_what_the_next_start_does() {
+        let said = |word: &str, note: &str| failed_said("why (so)", word, note, "a");
+        for (word, note, has) in [
+            (FAILED, "not-made a\n", "tries again"),
+            (FAILED, "not-made a\nnot-made a\n", "begins the game without it"),
+            (FAILED, "done a\nseen a 1 2\nnot-made a\n", "tries again"),
+            (FAILED, "done a\nseen a 1 2\nnot-made a\nnot-made a\n", "does not try it again"),
+            (WENT_ON, "not-made a\nwent-on a\n", "goes on from there"),
+            (NO_MEMORY, "not-made a\nno-memory a\n", "goes on from there"),
+        ] {
+            let said = said(word, note);
+            assert!(said.starts_with("The pipeline list's precompile failed (why (so)); the next start ") && said.contains(has), "{word} {note}: {said}");
+        }
+        let short = |why, stood| Short { unmade: 900, planned: 1_000, why, stood, ..Default::default() }.to_string();
+        assert!(short(Some(NoAnswer::NoMemory), false).contains("close other programs"), "{}", short(Some(NoAnswer::NoMemory), false));
+        assert!(!short(Some(NoAnswer::CardLost), false).contains("close other programs"));
+        assert!(short(None, true).starts_with("the graphics driver finished none for 20 minutes: 900 "), "{}", short(None, true));
     }
 
     /// Leonida (this base): the list is made again for a translation or a driver whose blobs are not there yet (the
@@ -1677,6 +1728,13 @@ mod tests {
         assert_eq!(note, "started L;done L;seen L 0 0;started L;not-made L;started L;not-made L;seen L 22 0;started L;done L;seen L 22 22");
         // What an attempt leaves behind counts from the last one that went well, or went on.
         let count = |note: &str| failed_since(&note.replace(';', "\n"), "a");
+        // Where the PC was short of memory it is asked for at every start until it is made: the third one here.
+        let root = sides_root("left-short");
+        let said = side(&root, "left-short", "left-short", &[]);
+        let _ = std::fs::remove_dir_all(&root);
+        let (made, note) = said.split_once('#').unwrap();
+        assert_eq!(made, "mmmmm");
+        assert_eq!(note, "started L;done L;seen L 0 0;started L;no-memory L;started L;no-memory L;started L;done L;seen L 22 0;started L;done L;seen L 22 22");
         assert_eq!(["", "not-made a;not-made a", "not-made a;done a;not-made a;not-made b", "not-made a;seen a 1 2", "not-made a;went-on a;not-made a"].map(count), [0, 2, 1, 0, 1]);
     }
 
@@ -2207,10 +2265,10 @@ mod tests {
             println!("{what} {note}");
             return;
         }
-        if mode == "left" {
+        if mode == "left" || mode == "left-short" {
             // `ensure` for one id: the list is made; the game meets a pipeline, and the card is lost over it at two starts; a start with nothing new; the game
             // meets another, and both are made. What each start did, and the note.
-            struct Left(bool, bool);
+            struct Left(bool, bool, leonida_gpu::pipeline::unanswered::NoAnswer);
             impl Steps for Left {
                 fn identity(&mut self, _pipelines: &Path) -> anyhow::Result<String> {
                     Ok("B1".to_owned())
@@ -2227,7 +2285,7 @@ mod tests {
                 fn make(&mut self, _from: PathBuf) -> anyhow::Result<()> {
                     self.1 = true;
                     crate::warm::note_planned(true);
-                    let why = Some(leonida_gpu::pipeline::unanswered::NoAnswer::CardLost);
+                    let why = Some(self.2);
                     if self.0 { Err(crate::warm::Short { unmade: 1, planned: 1, why, ..Default::default() }.into()) } else { Ok(()) }
                 }
             }
@@ -2240,7 +2298,8 @@ mod tests {
                     4 => meet(&pipelines, LEARNED, &[0xcd]),
                     _ => {}
                 }
-                let mut steps = Left(matches!(start, 1 | 2), false);
+                use leonida_gpu::pipeline::unanswered::NoAnswer::{CardLost, NoMemory};
+                let mut steps = Left(matches!(start, 1 | 2), false, if mode == "left" { CardLost } else { NoMemory });
                 ensure_with(&game, &list, &mut steps);
                 made.push(if steps.1 { 'm' } else { '-' });
             }
