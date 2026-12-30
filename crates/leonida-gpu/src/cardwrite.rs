@@ -863,6 +863,7 @@ pub(crate) mod tests {
         );
     }
 
+    use windows::Win32::Foundation::LUID;
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::{
@@ -973,6 +974,51 @@ pub(crate) mod tests {
                 None => false,
             }
         })
+    }
+
+    /// Whether somebody said that tests may take a real card's device away (`LEONIDA_TEST_LOSES_THE_CARD=1`).
+    pub(crate) fn loses_the_real_one() -> bool {
+        std::env::var("LEONIDA_TEST_LOSES_THE_CARD").is_ok_and(|v| v.trim() == "1")
+    }
+
+    /// Windows' software adapter: the card of a test that takes its device away on purpose. Where there is none it says
+    /// so, and the test is left out: a real card never stands in for it.
+    pub(crate) fn software_adapter() -> Option<IDXGIAdapter> {
+        // SAFETY: plain DXGI calls.
+        let adapter = unsafe {
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).and_then(|f| f.EnumWarpAdapter())
+        };
+        if adapter.is_err() {
+            eprintln!("SKIPPED a test that loses its card: there is no software adapter here");
+        }
+        adapter.ok()
+    }
+
+    /// Whether the device of the adapter `own` may be taken away on purpose.
+    fn may_go(own: LUID, software: Option<LUID>, real_too: bool) -> bool {
+        real_too || software == Some(own)
+    }
+
+    /// Takes a device away, as a driver or Windows does: whoever has it in this process has lost it. All tests that do so
+    /// ask here. It is the software adapter's ([`software_adapter`]), or the process ends before anything is lost.
+    pub(crate) fn take_away(device: &ID3D12Device) {
+        // SAFETY: plain questions.
+        let (own, software) =
+            unsafe { (device.GetAdapterLuid(), software_adapter().and_then(|a| Some(a.GetDesc().ok()?.AdapterLuid))) };
+        if !may_go(own, software, loses_the_real_one()) {
+            eprintln!("a test would have taken a real card's device away (LEONIDA_TEST_LOSES_THE_CARD=1 lets it)");
+            std::process::exit(101);
+        }
+        // SAFETY: Direct3D's own way to try this: this device is gone, and no other process's.
+        unsafe { device.cast::<ID3D12Device5>().expect("a device that can be removed").RemoveDevice() };
+    }
+
+    #[test]
+    fn only_the_software_adapter_is_taken_away() {
+        let [software, card] = [1, 2].map(|n| LUID { LowPart: n, HighPart: 0 });
+        assert!(may_go(software, Some(software), false));
+        assert!(!may_go(card, Some(software), false) && !may_go(card, None, false), "a real card");
+        assert!(may_go(card, Some(software), true), "somebody said so");
     }
 
     /// The hardware adapter and WARP, each with its vendor id and a device, where there is one.

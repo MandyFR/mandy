@@ -431,6 +431,38 @@ fn a_driver_without_memory_is_believed_where_the_pc_had_little() {
     assert!(filling::was_short_by(began, None, None), "nobody knows");
 }
 
+/// Held by one process at a time, however it ends: Windows closes it. Whoever comes later waits.
+fn held_alone(lock: &Path, longest: Duration) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    let since = std::time::Instant::now();
+    loop {
+        match std::fs::OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(lock) {
+            Ok(held) => return held,
+            Err(why) if since.elapsed() < longest && why.raw_os_error() == Some(32) => std::thread::sleep(Duration::from_millis(50)),
+            Err(why) => panic!("{}: {why}", lock.display()),
+        }
+    }
+}
+
+#[test]
+fn whoever_comes_later_waits_for_the_lock() {
+    let lock = test_folder("held-alone").with_extension("lock");
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    let held = held_alone(&lock, Duration::ZERO);
+    let free = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let later = scope.spawn(|| {
+            let _held = held_alone(&lock, Duration::from_secs(20));
+            free.load(std::sync::atomic::Ordering::SeqCst)
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        free.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(held);
+        assert!(later.join().unwrap(), "it did not wait");
+    });
+    let _ = std::fs::remove_file(&lock);
+}
+
 /// A driver whose compiler crashes on one pipeline, takes memory without end over another, and crashes once on a third: all others are made, the two are
 /// on the list, and the next start does not come near them. (Programs of our own: the game's are not needed.)
 #[test]
@@ -438,7 +470,8 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
     use crate::render::broken::tests::{CRASHES, LOSES, LOST, ONCE, REFUSES, TAKEN, crash_on_purpose, lose_the_card_on_purpose};
     const OF: &str = "LEONIDA_NATIVE_TEST_CRASHING";
     const ALL: u64 = 12;
-    let Some(gpu) = Gpu::get() else { return };
+    // (It loses its card some times.)
+    let Some(gpu) = Gpu::to_lose() else { return };
     let open = |folder: &Path| Compiled::open(folder, compiled::card(&gpu.device).unwrap()).unwrap();
     let files = |folder: &Path| (folder.join("kept"), folder.join("some.pack"), folder.join("some.pipelines"), folder.join("starts"));
     if let Some(folder) = std::env::var_os(OF).map(PathBuf::from) {
@@ -472,7 +505,10 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
     };
     write_list(&(1..=ALL).collect::<Vec<_>>());
     // (From a place of its own, always the same: Windows' file of finished code belongs to the path, and the tests beside this one use it, too.)
+    // One suite at a time: another one on this PC would find it running, or write over it. (Half an hour at most: this test takes a minute, and took six on a
+    // full PC with more of it, and several suites may wait.)
     let program = folder.with_file_name("crashing.exe");
+    let _alone = held_alone(&program.with_extension("lock"), Duration::from_secs(1800));
     std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
     let refuses = std::cell::Cell::new("");
     let begin = |crashes: &str, loses: &str| {

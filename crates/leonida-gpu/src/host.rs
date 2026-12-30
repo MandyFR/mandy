@@ -4884,11 +4884,23 @@ fn the_card_line_names_the_card_its_driver_and_its_memory() {
     );
 }
 
+/// The host of a test that takes its device away is on Windows' software
+/// adapter, and on no other where there is none (set before [`host`]).
+#[cfg(test)]
+pub(crate) static ON_SOFTWARE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Selects the first high-performance hardware D3D12 adapter that supports
 /// enhanced barriers (`#852`), so hybrid-GPU laptops do not stall on an iGPU
 /// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
 /// default adapter if `IDXGIFactory6` enumeration yields none.
 unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
+    #[cfg(test)]
+    if ON_SOFTWARE.load(Ordering::Relaxed) {
+        let soft = crate::cardwrite::tests::software_adapter().ok_or_else(windows::core::Error::empty)?;
+        let mut device: Option<ID3D12Device> = None;
+        unsafe { D3D12CreateDevice(&soft, D3D_FEATURE_LEVEL_12_0, &mut device) }?;
+        return device.ok_or_else(windows::core::Error::empty);
+    }
     let mut last_err: Option<windows::core::Error> = None;
     if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
         let mut idx = 0u32;
