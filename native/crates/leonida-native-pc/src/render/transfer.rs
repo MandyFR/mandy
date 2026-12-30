@@ -297,9 +297,9 @@ impl Recorder {
             let stencil = stencil && of_depth != 0 && matches!(get::<u8>(get::<usize>(of_depth + 8) + 0x3f), 0x14 | 0x76);
             let depth = depth && of_depth != 0;
             let count = ctx!(self, at::TARGET_COUNT, u32).min(8);
-            let targets: Vec<usize> =
-                (0..count).filter(|i| targets_of >> i & 1 != 0).map(|i| ctx!(self, at::TARGETS + 8 * i as usize)).filter(|&v| v != 0).collect();
-            if targets.is_empty() && !depth && !stencil || !self.begin() {
+            let mut targets = [0usize; 8];
+            (0..count).filter(|i| targets_of >> i & 1 != 0).for_each(|i| targets[i as usize] = ctx!(self, at::TARGETS + 8 * i as usize));
+            if targets == [0; 8] && !depth && !stencil || !self.begin() {
                 return;
             }
             self.put(at::WORKED, 1u8);
@@ -316,7 +316,7 @@ impl Recorder {
                 let tracker = get::<usize>(get::<usize>(r.engine.trackers) + 8 * usize::from(get::<u16>(texture + 0x12)) - 8);
                 tracker + 0x84 + 0x60 * usize::from(get::<u16>(tracker + 0x80))
             };
-            for view in targets {
+            for view in targets.into_iter().filter(|&v| v != 0) {
                 match self.targets.get(&r.textures, view, false) {
                     Ok((_, t)) => {
                         self.units += COPY;

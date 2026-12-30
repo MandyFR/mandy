@@ -1120,7 +1120,7 @@ fn a_plain_table_word_reuses_the_cell_view_and_rejects_a_stale_one() {
     let second = shown(&mut d, piece + 0x200, [444, 555, 666]) as u64;
     // A table put together for the draw, with no numbered or halved entries: `words` takes its plain loop.
     d.rec.tables[1][0] = Table { run: NONE, cells: vec![Cell { record: first, known: false, ..EMPTY }], stamp: 1, ..Default::default() };
-    let plan = Plan { slot_entries: Vec::new(), slot_ranges: Vec::new(), system: None, stages: Vec::new(), dwords: 0 };
+    let plan = Plan { slot_entries: Vec::new(), slot_ranges: Vec::new(), system: None, stages: Vec::new(), dwords: 0, inputs: false };
     let stage = StagePlan {
         stage: super::super::desc::Stage::Compute,
         words: None,
@@ -1984,6 +1984,9 @@ fn a_vertex_buffer_without_memory_has_no_bytes() {
     unsafe {
         assert!(d.rec.begin());
         let list = d.rec.list();
+        d.rec.vertex_buffers(&list);
+        // (With none bound the list keeps the ones it has, and so do the books.)
+        d.set(at::VERTEX_COUNT, 0u32);
         d.rec.vertex_buffers(&list);
     }
     let views: Vec<_> = d.rec.vertices.iter().map(|v| (v.BufferLocation, v.SizeInBytes, v.StrideInBytes)).collect();

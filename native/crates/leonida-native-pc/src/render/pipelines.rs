@@ -318,7 +318,7 @@ impl Made {
 
     /// A pipeline there will be no state of.
     fn refused(why: String, name: Name) -> Self {
-        let made = Self::new(Arc::new(Plan { slot_entries: Vec::new(), slot_ranges: Vec::new(), system: None, stages: Vec::new(), dwords: 0 }), None, Rectangles::No, None, name);
+        let made = Self::new(Arc::new(Plan { slot_entries: Vec::new(), slot_ranges: Vec::new(), system: None, stages: Vec::new(), dwords: 0, inputs: false }), None, Rectangles::No, None, name);
         made.finish(Err(why));
         made
     }
