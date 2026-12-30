@@ -267,6 +267,7 @@ impl Carrier {
             l.allocator.Reset().map_err(err("memory for a list of copies"))?;
             l.list.Reset(&l.allocator, None).map_err(err("a list of copies"))?;
         }
+        super::stood::aside_begins(&l.list);
         Ok(l)
     }
 
@@ -335,6 +336,7 @@ impl Carrier {
                 if p.behind && self.barriers {
                     one_after_the_other(&l.list);
                 } else if p.behind {
+                    super::stood::aside_ends(&l.list);
                     l.list.Close().map_err(err("a list of copies"))?;
                     before.push(std::mem::replace(&mut l, self.begun(&mut u)?));
                 }
@@ -344,6 +346,7 @@ impl Carrier {
             for (m, all) in mirrors.iter().zip(&frames) {
                 all.iter().for_each(|&(from, len)| l.list.CopyBufferRegion(&m.to, m.at + from, &m.from, from, len));
             }
+            super::stood::aside_ends(&l.list);
             l.list.Close().map_err(err("a list of copies"))?;
         }
         before.push(l);
@@ -351,7 +354,11 @@ impl Carrier {
         let ready = before.iter().map(|l| l.list.cast().map(Some)).collect::<Result<Vec<Option<ID3D12CommandList>>, _>>().map_err(err("a list of copies"))?;
         // (A call for each: Direct3D has all of one be done and seen before the next, but orders nothing within one.)
         // SAFETY: closed lists, and the queue is ours.
-        ready.chunks(1).for_each(|one| unsafe { self.queue.ExecuteCommandLists(one) });
+        ready.chunks(1).zip(&before).for_each(|(one, l)| {
+            super::stood::aside_given(&l.list, super::stood::Aside::Written);
+            // SAFETY: as above.
+            unsafe { self.queue.ExecuteCommandLists(one) }
+        });
         self.lists.fetch_add(ready.len() as u64, Relaxed);
         self.signal(&mut u)?;
         self.stretches.fetch_add(frames.iter().flatten().count() as u64, Relaxed);
@@ -575,6 +582,21 @@ mod tests {
             assert!(!all.contains(|c: char| c.is_ascii_digit() && c != '1'));
             assert_eq!(gpu.complaints(), Vec::<String>::new());
         }
+    }
+
+    /// Its lists have marks of their own, for the report on a card that stands or is lost: each says that it begins and ends, and is told of as it is handed over.
+    #[test]
+    fn its_lists_say_when_they_begin_and_end() {
+        let Some(gpu) = Gpu::alone() else { return };
+        let (carrier, to) = watched_carrier(&gpu, false);
+        let said = &super::super::stood::tests::SAID;
+        said.take();
+        put(&carrier, &to, &mut [0; 4096], 0, &[1; 256]);
+        // (Over the first: in a list of its own.)
+        put(&carrier, &to, &mut [0; 4096], 100, &[2; 256]);
+        carrier.sent(|_| Ok(())).expect("sent");
+        carrier.settle();
+        assert_eq!(said.take(), ["begins", "ends", "begins", "ends", "given: Written", "given: Written"]);
     }
 
     /// Where a list behind the first cannot be recorded, none is handed in: nothing is on its way whose memory goes with the error.

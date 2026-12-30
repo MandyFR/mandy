@@ -741,7 +741,9 @@ fn the_card_notes_which_program_a_list_is_at() {
     if ran {
         assert!(stood::tests::all_came_to_their_last_program() > 0);
         let told = stood::told();
-        assert!(told.ends_with(", begun and not finished 0, and not begun 0: it was not at our work"), "{told}");
+        assert!(told.contains(", begun and not finished 0, and not begun 0: it was not at our work"), "{told}");
+        // (Behind that the lists without programs of the game's, if there were any on this thread: the card is through with them as well.)
+        assert!(!told.contains("BEGUN AND NOT FINISHED") && !told.contains(" not begun;") && !told.ends_with(" not begun"), "{told}");
         // A game that has stood still for half a minute has the same in its report, though its card is there.
         let far = crate::render::how_far();
         assert!(far.contains(&told), "{far}");
