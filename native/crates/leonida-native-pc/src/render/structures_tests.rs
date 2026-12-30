@@ -284,9 +284,9 @@ fn the_builder_is_told_of_no_corners_at_address_0() {
     }
     let builds: Vec<String> = all.lock().unwrap().iter().filter(|said| said.starts_with("build")).cloned().collect();
     let [numbers, place] = [numbers, place].map(|a| s.d.r.space.va(a));
-    let inactive = s.d.r.rays.inactive.va;
-    let none = format!("0 numbers at 0 of 3 corners at {inactive:x}");
-    let geometries = format!("{none}, 3 numbers at {numbers:x} of 3 corners at {place:x}, {none}, 2 boxes at {place:x}, 1 boxes at {:x}, {none}", inactive + 40);
+    let point = s.d.r.rays.point.va;
+    let none = format!("0 numbers at 0 of 3 corners at {point:x}");
+    let geometries = format!("{none}, 3 numbers at {numbers:x} of 3 corners at {place:x}, {none}, 2 boxes at {place:x}, 1 boxes at {point:x}, {none}");
     assert_eq!(builds, [format!("build anew, {geometries}"), format!("build again, {geometries}")]);
 }
 

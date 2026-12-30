@@ -51,15 +51,11 @@ const PERFORM_UPDATE: u32 = 0x20;
 /// The flags a PC has. (The engine's others are the console's own.)
 const KNOWN: u32 = 0x3f;
 
-/// Three corners, and behind them ([`INACTIVE_BOX`]) a box, that are none: D3D12 calls a triangle inactive when the x of a corner is no number, and a box when
-/// its least x is. It is legal, nothing hits it, and it counts like any other. (DirectX-Specs, Raytracing, "Inactive primitives and instances". That text lets
-/// the other coordinates be no numbers as well then. Leave them 0: with no number in all three, Windows' software card lost real triangles beside such a one
-/// in 381 of 1080 arrangements; with x alone in none of them.)
-const INACTIVE: [u32; 16] = {
-    const NO: u32 = 0x7fc0_0000;
-    [NO, 0, 0, NO, 0, 0, NO, 0, 0, 0, NO, 0, 0, 0, 0, 0]
-};
-const INACTIVE_BOX: u64 = 40;
+/// Three equal corners, or a box as large as nothing: what stands where there is nothing to build. A point, an ordinary one: D3D12 calls such a triangle
+/// degenerate, builds it as any other, and no ray hits it. (DirectX-Specs, Raytracing, "Degenerate primitives and instances". The same text has "inactive" ones,
+/// whose x is no number, and those stood here first. Of a structure with nothing but such Windows' software card makes an instance behind which it loses a real
+/// one, in some 3 of 100 builds; with a point in none of 18000.)
+const POINT: [u32; 12] = [0; 12];
 
 /// Formats the console has and a PC does not: numbers of corners packed in blocks (a PC's "16 bits of any kind"), positions in 8 bytes (a
 /// PC's two floats).
@@ -274,10 +270,10 @@ impl Geometry {
         format!("{what}; {triangles} triangles, {numbers} numbers of format {of_numbers} at {numbers_at:#x}, {corners} corners of format {of_corners} at {corners_at:#x}, {stride} bytes from one to the next")
     }
 
-    /// For the builder: as [`Self::for_card`], but where there is nothing to build one triangle or box that is inactive, at `inactive` ([`INACTIVE`]).
+    /// For the builder: as [`Self::for_card`], but where there is nothing to build one triangle or box that is a point, at `point` ([`POINT`]).
     /// (D3D12's text says nothing of a geometry with none, and one builder at least divides by how many there are. Its place among the others stays. In our
-    /// own books it is empty: as one real triangle it could be brought up to date into one, which that text forbids.)
-    pub(super) fn for_builder(&self, places: [u64; 3], inactive: u64) -> D3D12_RAYTRACING_GEOMETRY_DESC {
+    /// own books it is empty: one that gets corners is built anew, and not brought up to date with another number of them.)
+    pub(super) fn for_builder(&self, places: [u64; 3], point: u64) -> D3D12_RAYTRACING_GEOMETRY_DESC {
         if !self.is_none() {
             return self.for_card(places);
         }
@@ -287,7 +283,7 @@ impl Geometry {
         } else {
             (one.0[1], one.0[3]) = (1, BOX);
         }
-        one.for_card([0, 0, if self.of_triangles() { inactive } else { inactive + INACTIVE_BOX }])
+        one.for_card([0, 0, point])
     }
 
     /// For the card: `places` are where it is moved to, its corners' numbers and its corners (or boxes), the way the card takes them.
@@ -467,8 +463,8 @@ pub(crate) struct Rays {
     pub(super) nothing: u64,
     /// Its memory, where it has some of its own ([`empty_apart`]).
     _nothing: Option<ID3D12Resource>,
-    /// What the builder is told of where there is nothing to build ([`INACTIVE`]).
-    pub(super) inactive: Mapped,
+    /// What the builder is told of where there is nothing to build ([`POINT`]).
+    pub(super) point: Mapped,
     /// The bytes a structure without geometry takes.
     pub(super) least: u64,
     /// The card can build structures at all.
@@ -600,9 +596,9 @@ impl Rays {
         let places = Mapped::new(device, SPAN / ALIGN * 4)?;
         // SAFETY: the whole mapping, which is ours.
         unsafe { std::ptr::write_bytes(places.cpu as *mut u8, 0xff, places.bytes as usize) };
-        let inactive = Mapped::new(device, size_of_val(&INACTIVE) as u64)?;
+        let point = Mapped::new(device, size_of_val(&POINT) as u64)?;
         // SAFETY: the whole mapping, which is ours.
-        unsafe { std::ptr::copy_nonoverlapping(INACTIVE.as_ptr(), inactive.cpu as *mut u32, INACTIVE.len()) };
+        unsafe { std::ptr::copy_nonoverlapping(POINT.as_ptr(), point.cpu as *mut u32, POINT.len()) };
         let least = if builds { ask(&own, &inputs(BOTTOM, FAST_TRACE, 0, 0, &[]))[0] } else { NOBODY };
         // (Without builds an address with memory behind it, which no program looks at.)
         let (nothing, apart_from_all) = if builds { empty(device, &own, &queue, &structures, mapper, empty_apart(), far::far(radeon))? } else { (structures.va + structures.take(NOBODY)?, None) };
@@ -612,7 +608,7 @@ impl Rays {
             device: own,
             nothing,
             _nothing: apart_from_all,
-            inactive,
+            point,
             least,
             on: tier >= D3D12_RAYTRACING_TIER_1_1.0 && super::light::rays(),
             builds,

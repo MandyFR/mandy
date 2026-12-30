@@ -432,7 +432,7 @@ impl Recorder {
                 unsafe { to.cast::<[f32; 12]>().write_unaligned(rows) };
                 r.views.tables.va + at
             };
-            build.geometries.push(g.for_builder([moved, numbers_at, corners_at], all.inactive.va));
+            build.geometries.push(g.for_builder([moved, numbers_at, corners_at], all.point.va));
             if place != NOWHERE {
                 let ((from, at), (others, numbers_from)) = (split(corners_at), split(numbers_at));
                 let here = if g.counts().1 == 0 { 0 } else { g.triangles() };
