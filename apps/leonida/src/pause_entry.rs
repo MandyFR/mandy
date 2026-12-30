@@ -58,6 +58,8 @@ const SET: usize = 0x188;
 const PICTURE: usize = 0x190;
 /// Of what can have the focus: whether it has it.
 const FOCUS: usize = 0x40;
+/// Of any: its name, by which the title tells it from those beside it (a hash of the text the source has; 0: none).
+const NAMED: usize = 0x134;
 
 struct Menu {
     base: usize,
@@ -334,13 +336,24 @@ impl Menu {
             // SAFETY: forwarded, as below.
             return !unsafe { self.texts(row, OUR_LABEL) }.is_empty();
         }
-        // (In any language: the title's may be another one since.)
-        let are_ours = |words: usize| all_words().iter().any(|(_, ours)| mem::read_vec(words, ours.as_bytes_with_nul().len()).is_some_and(|is| is == ours.as_bytes_with_nul()));
-        unsafe { self.texts(row, 0) }.into_iter().any(|text| pointer(text + WORDS).is_some_and(are_ours))
+        !unsafe { self.given(row) }.is_empty()
     }
 
-    /// Our row among the widgets under `root`, by where it is: behind the settings', and ours already, or right behind it with the
-    /// settings' label. (A mod's rows may stand between the two once the menu is shown again.)
+    /// The texts of `row` that have words of ours, in any language: the title's may be another one since.
+    ///
+    /// # Safety
+    /// As [`Menu::inside`].
+    unsafe fn given(&self, row: usize) -> Vec<usize> {
+        // SAFETY: forwarded.
+        let mut all = unsafe { self.texts(row, 0) };
+        all.retain(|text| all_words().iter().any(|(_, ours)| says(*text, ours)));
+        all
+    }
+
+    /// Our row among the widgets under `root`, by where it is: behind the settings'. It is ours already, or has the settings' label
+    /// still. A mod's rows may stand between the two, and one of them may be a copy of the settings' as well: ours is the one with a
+    /// name of its own ([`rename`]), and the last of them, for the title made it before the mod put in another. Where no name is as
+    /// expected it is the one right behind the settings'.
     ///
     /// # Safety
     /// As [`Menu::inside`].
@@ -357,8 +370,12 @@ impl Menu {
             if !before.last().is_some_and(is_the_settings) {
                 continue;
             }
-            let ours = behind.iter().find(|row| unsafe { self.is_ours(**row) });
-            if let Some(ours) = ours.or(behind.first().filter(|row| is_the_settings(row))) {
+            let name = |row: &usize| mem::read_u32(*row + NAMED).filter(|name| *name != 0);
+            let another_name = |row: &&usize| name(row).is_some() && name(row) != before.last().and_then(name);
+            let ours = (behind.iter().find(|row| unsafe { self.is_ours(**row) }))
+                .or_else(|| behind.iter().rfind(|row| is_the_settings(row) && another_name(row)))
+                .or_else(|| behind.first().filter(|row| is_the_settings(row)));
+            if let Some(ours) = ours {
                 return Some(*ours);
             }
         }
@@ -371,19 +388,27 @@ impl Menu {
     /// As [`Menu::inside`], before the menu is shown.
     unsafe fn dress(&self, row: usize) {
         // SAFETY: forwarded.
-        for text in unsafe { self.texts(row, PauseMenu::SETTINGS_LABEL) } {
-            if self.gives_words {
+        let mut texts = unsafe { self.texts(row, PauseMenu::SETTINGS_LABEL) };
+        if self.gives_words {
+            // SAFETY: our words, for good.
+            let words = unsafe { CStr::from_ptr(our_words()) };
+            // (Those that have them already, but in the language before.)
+            // SAFETY: forwarded.
+            texts.extend(unsafe { self.given(row) }.into_iter().filter(|text| !says(*text, words)));
+            // SAFETY: compared before anything was placed.
+            let set_text: extern "system" fn(usize, *const c_char) = unsafe { std::mem::transmute(self.at(&self.table.set_text)) };
+            for text in texts {
                 // (Without a label it looks nothing up, whatever way it has of doing so.)
                 mem::write(text + LABEL, &0u32.to_le_bytes());
-                // SAFETY: compared before anything was placed; a text of the title's, on its thread, and words with an end, of
-                // which it keeps a copy.
-                let set_text: extern "system" fn(usize, *const c_char) = unsafe { std::mem::transmute(self.at(&self.table.set_text)) };
-                set_text(text, our_words());
-                continue;
+                // (A text of the title's, on its thread. It keeps a copy, and frees the one it had.)
+                set_text(text, words.as_ptr());
             }
-            mem::write(text + LABEL, &OUR_LABEL.to_le_bytes());
-            // (Looked up anew. They are the title's table's, not this text's.)
-            mem::write(text + WORDS, &[0; 8]);
+        } else {
+            for text in texts {
+                mem::write(text + LABEL, &OUR_LABEL.to_le_bytes());
+                // (Looked up anew. Words there would be the text's own, which it frees: one with a label has none.)
+                mem::write(text + WORDS, &[0; 8]);
+            }
         }
         // SAFETY: as above.
         for picture in unsafe { self.all_of(row, 8, 256) } {
@@ -420,6 +445,12 @@ impl Menu {
             })
         })
     }
+}
+
+/// Whether `text` has these words of its own.
+fn says(text: usize, words: &CStr) -> bool {
+    let words = words.to_bytes_with_nul();
+    pointer(text + WORDS).and_then(|at| mem::read_vec(at, words.len())).is_some_and(|is| is == words)
 }
 
 /// One more was not found again: whether it is the last to be put in.
@@ -601,12 +632,15 @@ fn asked(t: &PauseMenu) -> [Function; 4] {
     [t.close_menus, t.ask_save, t.is_saving, t.autosave_on]
 }
 
-/// The functions of the title that are used.
-fn compared(t: &PauseMenu) -> [Function; 13] {
-    [
-        t.read_list, t.attach, t.route, t.text, t.copy_node, t.put_after, t.as_container, t.attribute, t.close_menus,
-        t.ask_save, t.is_saving, t.autosave_on, t.reads_language,
-    ]
+/// The functions of the title that are used: its lookup of a text, or beside a mod that may have changed that one already
+/// those that give a text its words.
+fn compared(t: &PauseMenu, gives_words: bool) -> Vec<Function> {
+    let words: &[Function] = if gives_words { &[t.set_text, t.set_words] } else { &[t.text] };
+    let others = [
+        t.copy_node, t.put_after, t.as_container, t.attribute, t.close_menus, t.ask_save, t.is_saving, t.autosave_on,
+        t.reads_language,
+    ];
+    [t.read_list, t.attach, t.route].iter().chain(words).chain(&others).copied().collect()
 }
 
 /// The first of `used` that is not what the table says; none: all of them are.
@@ -666,12 +700,7 @@ pub fn install(blake3_hex: &str, base: usize) {
         return;
     }
     // SAFETY: as above.
-    let other = unsafe { differs(&compared(&table), base) }.or_else(|| {
-        // (Only used beside such a mod.)
-        // SAFETY: as above.
-        beside.and_then(|_| unsafe { differs(&[table.set_text, table.set_words], base) })
-    });
-    if let Some(at) = other {
+    if let Some(at) = unsafe { differs(&compared(&table, beside.is_some()), base) } {
         tracing::warn!("quit entry: the title's code is not the one the table names at title+{at:#x}; no row in its menu");
         return;
     }
@@ -849,11 +878,18 @@ mod tests {
             put(widget, CHILD_LIST, Box::leak(inside.to_vec().into_boxed_slice()).as_ptr() as usize);
         }
 
-        /// A row with a text of this label, which is looked up as `how` says.
-        pub fn row(label: u32, how: u8) -> usize {
+        /// A row of this name with a text of this label, which is looked up as `how` says.
+        pub fn row(name: u32, label: u32, how: u8) -> usize {
             let text = widget(&TEXT_KIND, &[]);
             assert!(mem::write(text + LABEL, &label.to_le_bytes()) && mem::write(text + HOW, &[how]));
-            widget(&ROW_OF, &[text])
+            let row = widget(&ROW_OF, &[text]);
+            assert!(mem::write(row + NAMED, &name.to_le_bytes()));
+            row
+        }
+
+        /// Gives a row's text other words, as the title does.
+        pub fn say(row: usize, words: &CStr) {
+            set_text(pointer(pointer(row + CHILD_LIST).unwrap()).unwrap(), words.as_ptr());
         }
 
         pub fn of(rows: &[usize]) -> usize {
@@ -908,7 +944,7 @@ mod tests {
     /// The page with its six rows and the copy of the last one, whose texts look their label up as `how` says.
     fn with_a_copy(how: u8) -> Vec<usize> {
         let labels = [1, 2, 3, 4, 5, PauseMenu::SETTINGS_LABEL, PauseMenu::SETTINGS_LABEL];
-        labels.map(|label| page::row(label, how)).to_vec()
+        labels.into_iter().zip(0xA1..).map(|(label, name)| page::row(name, label, how)).collect()
     }
 
     /// Where the lookup is left alone the row shows our words without it, however its text looks its label up, and it is found again by them.
@@ -937,7 +973,7 @@ mod tests {
             let list = pointer(pointer(root + CHILD_LIST).unwrap()).unwrap();
             // SAFETY: widgets of the tests.
             unsafe { menu.dress(ours) };
-            rows.insert(6, page::row(0x1234_5678, 0));
+            rows.insert(6, page::row(0xA6, 0x1234_5678, 0));
             page::fill(list, &rows);
             // SAFETY: as above.
             assert_eq!(unsafe { menu.find_row(root) }, Some(ours), "{gives_words}");
@@ -946,6 +982,61 @@ mod tests {
             // SAFETY: as above.
             assert_eq!(unsafe { menu.find_row(root) }, None, "{gives_words}: only the mod's is there");
         }
+    }
+
+    /// The mod's row may be there before ours has its words: with a label of its own, or a copy of the settings' in all but its name, which is the settings'
+    /// or none.
+    #[test]
+    fn our_row_is_told_from_a_mods_before_it_has_its_words() {
+        for gives_words in [true, false] {
+            for (name, label) in [(0xA6, 0x1234_5678), (0xA6, PauseMenu::SETTINGS_LABEL), (0, PauseMenu::SETTINGS_LABEL)] {
+                // (Before ours, and behind it.)
+                for at in [6, 7] {
+                    let (menu, mut rows) = (page::menu(gives_words), with_a_copy(0));
+                    let ours = rows[6];
+                    rows.insert(at, page::row(name, label, 0));
+                    // SAFETY: widgets of the tests.
+                    assert_eq!(unsafe { menu.find_row(page::of(&rows)) }, Some(ours), "{gives_words}, {name:#x}, {label:#x}, {at}");
+                }
+            }
+        }
+    }
+
+    /// The title's language is another one when the menu is shown again: so are the words then.
+    #[test]
+    fn given_words_follow_the_language() {
+        let (menu, rows) = (page::menu(true), with_a_copy(0));
+        // SAFETY: our words, for good.
+        let now = unsafe { CStr::from_ptr(our_words()) };
+        let (_, before) = all_words().iter().find(|(_, words)| words.as_c_str() != now).expect("another language");
+        // SAFETY: widgets of the tests.
+        unsafe { menu.dress(rows[6]) };
+        page::say(rows[6], before);
+        // SAFETY: as above.
+        unsafe { menu.dress(rows[6]) };
+        assert_eq!(page::shown(rows[6]).as_deref(), Some(now));
+    }
+
+    /// A mod may have changed the lookup by the time the row is put in place. Beside it nobody asks how that function is, but how those are that are used.
+    #[test]
+    fn a_changed_lookup_is_no_hindrance_beside_such_a_mod() {
+        use leonida_core::title_code::Code;
+        let mut code: Vec<[u8; 8]> = (0..15u8).map(|i| [i; 8]).collect();
+        let f = |i: usize| Function { rva: i * 8, entry: Code::of(&[i as u8; 8]), rip_relative: &[] };
+        let t = PauseMenu {
+            read_list: f(0), attach: f(1), route: f(2), text: f(3), set_text: f(4), set_words: f(5), copy_node: f(6), put_after: f(7), as_container: f(8),
+            attribute: f(9), close_menus: f(10), ask_save: f(11), is_saving: f(12), autosave_on: f(13), reads_language: f(14), ..table()
+        };
+        let other = |code: &[[u8; 8]], gives_words| {
+            // SAFETY: the tests' own bytes, where the table says.
+            unsafe { differs(&compared(&t, gives_words), code.as_ptr() as usize) }
+        };
+        assert_eq!([other(&code, false), other(&code, true)], [None, None]);
+        code[3][0] = 0xE9;
+        assert_eq!([other(&code, false), other(&code, true)], [Some(t.text.rva), None]);
+        code[3][0] = 3;
+        code[5][0] = 0xE9;
+        assert_eq!([other(&code, false), other(&code, true)], [None, Some(t.set_words.rva)]);
     }
 
     /// The mod begins only where the lookup of a text is as the title has it: with our words given to the row, it is.
@@ -986,7 +1077,7 @@ mod tests {
             }
             assert_eq!(moved, f.entry.length(), "whole instructions");
         }
-        for f in compared(&t).into_iter().chain([t.set_text, t.set_words]) {
+        for f in [compared(&t, false), compared(&t, true)].concat() {
             let code = there(f.rva, f.entry.length());
             assert!(f.entry.is(code), "title+{:#x}", f.rva);
             // The loader has its own way to the thread's own words in the image by the time these are compared.
