@@ -288,12 +288,26 @@ pub fn memory_damaged(config: &Config) -> bool {
     log.is_some_and(|log| says_damaged(&String::from_utf8_lossy(&log)))
 }
 
-/// Its log for the Console and a report, for what leonida.exe says of it is a few lines alone: the first `first` lines, with the card and the
-/// settings, and the last `lines`.
+/// The two current native logs, in case only one of them was written.
+fn current_logs(logs: &Path) -> impl Iterator<Item = String> + '_ {
+    ["native.prepare.log", "native.log"].into_iter().filter_map(|name| read_log(&logs.join(name)))
+}
+
+fn read_log(path: &Path) -> Option<String> {
+    Some(String::from_utf8_lossy(&fs::read(path).ok()?).into_owned())
+}
+
+fn log_start(text: &str) -> &str {
+    text.lines().map(time_of).find(|time| !time.is_empty()).unwrap_or_default()
+}
+
+/// The latest play or preparation log for the Console and a report: its first `first` lines and last `lines`.
 pub fn log_ends(config: &Config, first: usize, lines: usize) -> Vec<String> {
-    let Some(path) = folder(config).map(|folder| folder.join("logs/native.log")) else { return Vec::new() };
-    let Ok(bytes) = fs::read(path) else { return Vec::new() };
-    let text = String::from_utf8_lossy(&bytes);
+    let Some(logs) = folder(config).map(|folder| folder.join("logs")) else { return Vec::new() };
+    current_logs(&logs).max_by(|a, b| log_start(a).cmp(log_start(b))).map_or_else(Vec::new, |text| excerpt(&text, first, lines))
+}
+
+fn excerpt(text: &str, first: usize, lines: usize) -> Vec<String> {
     let all: Vec<&str> = text.lines().collect();
     if all.len() <= first + lines {
         return all.into_iter().map(str::to_owned).collect();
@@ -303,26 +317,29 @@ pub fn log_ends(config: &Config, first: usize, lines: usize) -> Vec<String> {
     begins.iter().copied().chain([between.as_str()]).chain(ends.iter().copied()).map(str::to_owned).collect()
 }
 
-/// [`log_ends`] for a report on a game that never ended, for the PC was restarted: its log if that began no earlier than
-/// `began` (empty: not known), and then that of the program that compiled its pipelines, the last there is of that time.
+/// The play and preparation logs for a report, each if it began no earlier than `began` (empty: not known),
+/// followed by the last pipeline compilation log of that time.
 pub fn log_since(config: &Config, began: &str) -> Vec<String> {
     const FIRST: usize = 150;
     const LINES: usize = 400;
     let Some(logs) = folder(config).map(|folder| folder.join("logs")) else { return Vec::new() };
-    let of_then = |path: &Path| {
-        let text = String::from_utf8_lossy(&fs::read(path).ok()?).into_owned();
-        let time = text.lines().map(time_of).find(|time| !time.is_empty())?.to_owned();
-        (time.as_str() >= began).then_some((time, text))
+    let recent = |text: &str| {
+        let time = log_start(text);
+        !time.is_empty() && time >= began
     };
     let compiled = fs::read_dir(&logs).into_iter().flatten().flatten().filter(|file| file.file_name().to_string_lossy().starts_with("native-pipelines"));
-    let compiled = compiled.filter_map(|file| of_then(&file.path())).max();
-    let told = of_then(&logs.join("native.log")).map_or_else(Vec::new, |_| log_ends(config, FIRST, LINES));
-    let ends = compiled.map_or_else(Vec::new, |(_, text)| {
+    let compiled = compiled.filter_map(|file| read_log(&file.path())).filter(|text| recent(text)).max_by(|a, b| {
+        log_start(a).cmp(log_start(b)).then_with(|| a.cmp(b))
+    });
+    let mut current: Vec<_> = current_logs(&logs).filter(|text| recent(text)).collect();
+    current.sort_by(|a, b| log_start(a).cmp(log_start(b)));
+    let told = current.iter().flat_map(|text| excerpt(text, FIRST, LINES));
+    let ends = compiled.map_or_else(Vec::new, |text| {
         let lines: Vec<&str> = text.lines().collect();
         lines[lines.len().saturating_sub(FIRST)..].iter().map(|line| (*line).to_owned()).collect()
     });
     let between = (!ends.is_empty()).then(|| "[of its pipelines]".to_owned());
-    told.into_iter().chain(between).chain(ends).collect()
+    told.chain(between).chain(ends).collect()
 }
 
 #[cfg(test)]
@@ -523,6 +540,41 @@ mod tests {
         assert_eq!(log_ends(&config, 1, 1), ["one", "[1 lines left out]", "three"]);
         assert_eq!(log_ends(&config, 1, 2), ["one", "two", "three"]);
         assert_eq!(log_ends(&config, 5, 20).len(), 3);
+    }
+
+    #[test]
+    fn the_log_that_started_last_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.paths.cache_dir = dir.path().to_owned();
+        let logs = dir.path().join("native/logs");
+        fs::create_dir_all(&logs).unwrap();
+        let play = "2026-12-28T15:00:00.000000Z  INFO play\n2026-12-28T18:00:00.000000Z  INFO ended";
+        let prepare = "2026-12-28T17:00:00.000000Z  INFO prepare\nfailed";
+        fs::write(logs.join("native.prepare.log"), prepare).unwrap();
+        fs::write(logs.join("native.log"), play).unwrap();
+        assert_eq!(log_ends(&config, 0, 1), ["[1 lines left out]", "failed"]);
+        let play = "2026-12-28T19:00:00.000000Z  INFO play";
+        fs::write(logs.join("native.log"), play).unwrap();
+        assert_eq!(log_ends(&config, 0, 1), [play]);
+    }
+
+    #[test]
+    fn play_and_prepare_logs_are_filtered_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.paths.cache_dir = dir.path().to_owned();
+        let logs = dir.path().join("native/logs");
+        fs::create_dir_all(&logs).unwrap();
+        let play = "2026-12-28T15:00:00.000000Z  INFO play";
+        let prepare = "2026-12-28T17:00:00.000000Z  INFO prepare failed";
+        fs::write(logs.join("native.prepare.log"), prepare).unwrap();
+        fs::write(logs.join("native.log"), play).unwrap();
+        assert_eq!(log_since(&config, "2026-12-28T15:00:00.000000Z"), [play, prepare]);
+        assert_eq!(log_since(&config, "2026-12-28T17:00:00.000000Z"), [prepare]);
+        let play = "2026-12-28T19:00:00.000000Z  INFO play";
+        fs::write(logs.join("native.log"), play).unwrap();
+        assert_eq!(log_since(&config, "2026-12-28T19:00:00.000000Z"), [play]);
     }
 
     #[test]
