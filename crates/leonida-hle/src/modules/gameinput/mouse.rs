@@ -1649,18 +1649,7 @@ fn store() -> &'static Mutex<LiveStore> {
         }
         let profile = load_profile(&mut raw_text, &mut custom);
         let on_off = |v: &str| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
-        let keyboard_driving = if let Some(v) = custom.get("keyboard_driving") {
-            on_off(v)
-        } else if let Ok(v) = std::env::var("LEONIDA_KEYBOARD_DRIVING") {
-            v.trim() == "1"
-        } else {
-            // Preserve the resolved option if the user later changes profile or rebinds a key.
-            let on = profile == Profile::Classic;
-            let value = if on { "1" } else { "0" };
-            custom.insert("keyboard_driving".to_owned(), value.to_owned());
-            raw_text = upsert_ini_key(&raw_text, "keyboard_driving", &[], value);
-            on
-        };
+        let keyboard_driving = keyboard_driving_of(profile, &mut raw_text, &mut custom);
         let env_f32 = |name: &str| {
             std::env::var(name)
                 .ok()
@@ -2569,6 +2558,30 @@ fn load_profile(raw_text: &mut String, entries: &mut HashMap<String, String>) ->
         }
     }
     profile
+}
+
+/// Whether the keys drive with a file that does not say so (`keyboard_driving`): those of Classic do. So do those of a
+/// Classic file that the Native engine of 2.2.2 to 2.2.4 made the player's own, which it did without that line: it says every
+/// control of Classic, as no file written by hand is likely to without the line.
+fn drives_unsaid(profile: Profile, entries: &HashMap<String, String>) -> bool {
+    profile == Profile::Classic
+        || profile == Profile::Custom && CLASSIC_PRESET.iter().all(|(control, _)| entries.contains_key(*control))
+}
+
+/// Whether the keys drive, as the file has it, or the environment. With neither the file says it from now on: another layout
+/// or another key must not change it.
+fn keyboard_driving_of(profile: Profile, raw_text: &mut String, entries: &mut HashMap<String, String>) -> bool {
+    if let Some(v) = entries.get("keyboard_driving") {
+        return v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
+    }
+    if let Ok(v) = std::env::var("LEONIDA_KEYBOARD_DRIVING") {
+        return v.trim() == "1";
+    }
+    let on = drives_unsaid(profile, entries);
+    let value = if on { "1" } else { "0" };
+    entries.insert("keyboard_driving".to_owned(), value.to_owned());
+    *raw_text = upsert_ini_key(raw_text, "keyboard_driving", &[], value);
+    on
 }
 
 fn set_profile_entry(s: &mut LiveStore, p: Profile) {
@@ -6372,6 +6385,49 @@ pub(crate) mod tests {
         let (mut cin_buttons, mut cin_lt, mut cin_rt, mut cin_ly) = (0u32, 1.0, 1.0, 0.0);
         apply_driving_overrides(&cfg, &[], MB_LEFT | MB_RIGHT, false, true, &mut cin_buttons, &mut cin_lt, &mut cin_rt, &mut cin_ly);
         assert_eq!((cin_buttons, cin_lt, cin_rt), (0, 1.0, 1.0));
+    }
+
+    /// [`store_of`], and whether the keys drive, as the start has it.
+    pub(super) fn started(text: &str) -> LiveStore {
+        let mut s = store_of(text, US_LETTERS);
+        s.keyboard_driving = keyboard_driving_of(s.profile, &mut s.raw_text, &mut s.entries);
+        s
+    }
+
+    /// The Native engine of 2.2.2 to 2.2.4 made a Classic file the player's own without saying whether the keys drive, and here they no longer did. Such a
+    /// file says every line of Classic. One that says less never had the keys drive here, and is left at that.
+    #[test]
+    fn a_classic_file_the_native_engine_changed_goes_on_driving() {
+        let drives = |text: &str| started(text).keyboard_driving;
+        let native = CLASSIC_FILE.replace("look_behind = C", "look_behind = N").replace("keyboard_driving = 1\n", "").replace("profile = classic", "profile = custom");
+        assert!(!native.contains("keyboard_driving"));
+        assert!(drives(&native));
+        assert!(started(&native).raw_text.contains("keyboard_driving = 1"), "and the file says so from then on");
+        // As the player's keyboard has them, and with a control that has no key any more.
+        assert!(drives(&native.replace("move_up = W", "move_up = Z").replace("walk = G", "walk = none")));
+        assert!(drives("") && drives("profile = classic\n"));
+        for own in ["profile = modern\n", "profile = custom\n", "profile = custom\njump = J\n", "move_up = Z\nmove_left = Q\n"] {
+            assert!(!drives(own), "{own}");
+        }
+        assert!(!drives(&native.replace("horn = G\n", "")), "somebody took a line out: that is the player's file");
+        assert!(!drives(&format!("{native}keyboard_driving = 0\n")), "what the file says is so");
+    }
+
+    /// Whoever turned it off has it off after an import of settings too, which may write every line of a layout.
+    #[test]
+    fn an_import_of_settings_leaves_whether_the_keys_drive() {
+        let binds: Vec<_> = CLASSIC_PRESET.iter().filter(|(key, _)| CONTROLS.iter().any(|m| m.key == *key)).map(|(key, keys)| (*key, (*keys).to_owned())).collect();
+        for (before, said, after) in [
+            ("profile = classic\nkeyboard_driving = 0\n", None, false),
+            ("profile = classic\n", None, true),
+            ("profile = modern\n", None, false),
+            ("profile = classic\n", Some(false), false),
+            ("profile = modern\n", Some(true), true),
+        ] {
+            let mut s = started(before);
+            import_into(&mut s, &ControlsImport { profile: Some(Profile::Custom), keyboard_driving: said, binds: binds.clone(), ..Default::default() });
+            assert_eq!(started(&s.raw_text).keyboard_driving, after, "{before} {said:?}:\n{}", s.raw_text);
+        }
     }
 
     #[test]
