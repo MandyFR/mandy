@@ -66,7 +66,12 @@ struct Batch {
     /// What reads the same as the builds.
     beside: Vec<Run>,
     builds: Vec<Build>,
+    /// What the card's list of places says once they are built.
+    says: Vec<rays::Entry>,
 }
+
+/// So many entries of that list are written by one dispatch at the most: a piece of the tables' buffer has more room than that.
+const SAID_AT_ONCE: usize = 4096;
 
 struct Build {
     to: u64,
@@ -133,7 +138,7 @@ impl Recorder {
             self.mark(clock::STRUCTURES, || "structures for rays".into());
             self.tracker.memory();
             self.tracker.emit(&list);
-            let mut empty = Vec::new();
+            let (mut empty, mut says) = (Vec::new(), Vec::new());
             for (&from, &to) in from.iter().zip(to) {
                 let (Some((_, Some(source))), Some((room, _))) = (r.rays.at(from), r.rays.at(to)) else {
                     r.why("a structure to be made smaller that was never built, or has no memory of ours");
@@ -146,19 +151,68 @@ impl Recorder {
                 }
                 debug_assert!(room != 0);
                 list.CopyRaytracingAccelerationStructure(to, from, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
-                r.rays.made_small(from, to);
+                r.rays.made_small(from, to, &mut says);
                 r.rays.counts.made_small.fetch_add(1, Relaxed);
                 if let Err(why) = self.grows(&mut list, BUILD) {
                     return r.why(&why);
                 }
             }
             rays::barrier(&list);
+            self.say(&list, says);
             self.tracker.memory();
             self.worked = true;
             // (Behind all of the above: work of its own may end this list for the next, where long ones are cut.)
             for to in empty {
                 self.structures(&[Job { of: Inputs::of_nothing(BOTTOM), to, again: false, size_to: 0, of_file: false }]);
             }
+        }
+    }
+
+    /// The frame is over. What was given back some frames ago ([`Rays::gone`](rays::Rays::gone)) is no structure any more for the lists that come.
+    ///
+    /// # Safety
+    /// As [`Recorder::begin`].
+    pub(crate) unsafe fn strike_out(&mut self) {
+        let r = self.shared();
+        // SAFETY: the caller's, all the way down.
+        unsafe {
+            // (What is said here is said once: not before there is a list for it.)
+            if !r.rays.goes() || !self.begin() {
+                return;
+            }
+            let says = r.rays.gone();
+            if says.is_empty() {
+                return;
+            }
+            self.barriers();
+            let list = self.list();
+            self.mark(clock::STRUCTURES, || "structures for rays".into());
+            self.tracker.memory();
+            self.tracker.emit(&list);
+            self.say(&list, says);
+            self.tracker.memory();
+            self.worked = true;
+        }
+    }
+
+    /// Has the card write what its list of places is to say, where it is now in the list: behind a barrier, and with one to come.
+    ///
+    /// # Safety
+    /// As [`Recorder::begin`], with a list open.
+    unsafe fn say(&mut self, list: &ID3D12GraphicsCommandList7, says: Vec<rays::Entry>) {
+        let r = self.shared();
+        // (Nothing is said where the processor keeps that list.)
+        for some in rays::in_no_order(says).chunks(SAID_AT_ONCE) {
+            let (at, to) = self.room(size_of_val(some) as u64, 16);
+            // SAFETY: room for them, in a buffer whose pieces stay until the card is through with the frame.
+            unsafe {
+                std::ptr::copy_nonoverlapping(some.as_ptr().cast::<u32>(), to, size_of_val(some) / 4);
+                if let Err(why) = r.rays.say(list, r.views.tables.va + at, some.len() as u32) {
+                    r.why(&why);
+                }
+            }
+            self.state = 0;
+            self.sets[1] = Set::default();
         }
     }
 
@@ -239,6 +293,11 @@ impl Recorder {
             let r = self.shared();
             let mut batch = Batch::default();
             for job in jobs {
+                // (Instances are looked up in front of all the builds of a batch, in what the card wrote behind those of the batch before. And what they name is not
+                // built anew beside them.)
+                if r.rays.card_keeps() && batch.builds.iter().any(|b| (b.of.kind == TOP) != (job.of.kind == TOP)) {
+                    self.finish(&mut batch);
+                }
                 if let Err(why) = self.prepare(&mut batch, job) {
                     if r.rays.at(job.to).is_none() {
                         r.why_of(&why, || format!("{}: {} of {}{}", r.rays.whereabouts(job.to), if job.of.kind == TOP { "instances" } else { "geometries" }, job.of.count, if job.again { ", again" } else { "" }));
@@ -395,7 +454,7 @@ impl Recorder {
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
         let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
         let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small) };
-        let place = all.built(job.to, is, kept, top);
+        let place = all.built(job.to, is, kept, top, &mut batch.says);
 
         let mut first = 0;
         for (i, (g, &[mut numbers_at, mut corners_at])) in geometries.iter().zip(&places).enumerate() {
@@ -551,13 +610,7 @@ impl Recorder {
                     last = Some(step.step);
                     list.SetPipelineState(r.rays.program(step.step));
                 }
-                list.SetComputeRoot32BitConstants(0, step.words.len() as u32, step.words.as_ptr().cast(), 0);
-                list.SetComputeRootShaderResourceView(1, step.from[0]);
-                list.SetComputeRootShaderResourceView(2, step.from[1]);
-                list.SetComputeRootUnorderedAccessView(3, step.to);
-                list.SetComputeRootUnorderedAccessView(4, if step.beside != 0 { step.beside } else { step.to });
-                list.SetComputeRootUnorderedAccessView(5, r.rays.left_at().0);
-                list.Dispatch(step.groups, 1, 1);
+                rays::starts(list, &step.words, step.from, [step.to, if step.beside != 0 { step.beside } else { step.to }, r.rays.left_at().0], step.groups)?;
                 if self.grows(list, DRAW)? {
                     last = None;
                 }
@@ -627,6 +680,7 @@ impl Recorder {
                 }
             }
             rays::barrier(&list);
+            self.say(&list, batch.says);
             for b in batch.builds.iter().filter(|b| b.of.kind == TOP) {
                 if self.take_instances(&list, b.to, b.instances, b.of.count) {
                     self.state = 0;
