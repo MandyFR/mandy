@@ -2,6 +2,7 @@ import type { Bootstrap, Config, LaunchOptions } from '../../backend/types'
 
 export const TEST_LAUNCH: LaunchOptions = {
   engine: 'usual',
+  engineChosen: false,
   console: 'series-x',
   resolution: 'default',
   streamBudget: null,

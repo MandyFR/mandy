@@ -6,6 +6,7 @@ import { SETTING_WRITE_DELAY_MS, SettingsStore } from './settings.svelte'
 
 const launch: LaunchOptions = {
   engine: 'usual',
+  engineChosen: false,
   console: 'series-s',
   resolution: 'default',
   streamBudget: null,

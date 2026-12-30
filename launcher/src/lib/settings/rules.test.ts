@@ -31,6 +31,7 @@ import {
   type RuleState,
   dlssNrWithFrameGeneration,
   isRtx20to40,
+  nativeByDefault,
   isRtx50,
   isRtxCard,
   neuralRenderingOn,
@@ -38,6 +39,7 @@ import {
 
 const defaultLaunch: LaunchOptions = {
   engine: 'usual',
+  engineChosen: false,
   console: 'series-s',
   resolution: 'default',
   streamBudget: null,
@@ -832,4 +834,32 @@ describe("the F1 menu file under the launcher's defaults", () => {
     expect(mfgUnlockerMenuWrite(false, {})).toBeNull()
     expect(mfgUnlockerMenuWrite(true, values)).toBeNull()
   })
+})
+
+test('the native engine is the default from 8 GB on, on the cards it is good on', () => {
+  const pc = (gpu: string, gb: number, platform = 'windows') => ({
+    gpu,
+    platform,
+    vramBytes: gb * 1024 ** 3 - 4 * 1024 ** 2,
+    logicalCores: 16,
+    os: '',
+  })
+  const yes = [
+    pc('NVIDIA GeForce RTX 2080', 8),
+    pc('NVIDIA GeForce RTX 4070 Laptop GPU', 8),
+    pc('NVIDIA GeForce RTX 5090', 32),
+    pc('AMD Radeon RX 6650 XT', 8),
+    pc('AMD Radeon RX 7600M XT', 8),
+    pc('AMD Radeon RX 9070 XT', 16),
+  ]
+  const no = [
+    pc('NVIDIA GeForce RTX 3050', 6),
+    pc('NVIDIA GeForce GTX 1080', 8),
+    pc('AMD Radeon RX 5700 XT', 8),
+    pc('Intel(R) Arc(TM) B580 Graphics', 12),
+    pc('NVIDIA GeForce RTX 4090', 24, 'linux'),
+    null,
+  ]
+  expect(yes.map(nativeByDefault)).toEqual(yes.map(() => true))
+  expect(no.map(nativeByDefault)).toEqual(no.map(() => false))
 })
