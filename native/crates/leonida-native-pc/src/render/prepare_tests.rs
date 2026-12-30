@@ -255,6 +255,35 @@ fn some_of(list: &Path, every: usize, most: usize, to: &Path) -> usize {
     taken
 }
 
+#[test]
+fn closing_the_compiler_job_ends_its_child() {
+    const CHILD: &str = "LEONIDA_TEST_COMPILER_JOB_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        std::thread::sleep(Duration::from_secs(30));
+        return;
+    }
+    let job = compiler_job().unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "render::prepare::tests::closing_the_compiler_job_ends_its_child"])
+        .env(CHILD, "1")
+        .spawn()
+        .unwrap();
+    if let Err(why) = assign_compiler(&job, &child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("could not assign the test process: {why}");
+    }
+    assert!(child.try_wait().unwrap().is_none());
+    drop(job);
+    // SAFETY: the child's handle stays live for the wait.
+    let ended = unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 5_000) };
+    if ended == WAIT_TIMEOUT {
+        let _ = child.kill();
+    }
+    child.wait().unwrap();
+    assert_eq!(ended.0, 0);
+}
+
 /// Both sides, with the game's own programs and the card: the other process compiles what is missing, says how far it is, ends when nobody wants to wait
 /// any more, and the next one goes on there. What Windows has of it is known for as long as it is there.
 #[test]
