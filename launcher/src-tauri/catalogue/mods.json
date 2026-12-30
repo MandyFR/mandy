@@ -259,6 +259,14 @@
       "settings": [
         { "to": "VImenu.ini", "text": "; Written by Mandy's launcher: F7 is the key of Mandy's first person. 0x79 is F10.\n[controls]\nkey_toggle_menu=0x79\n" }
       ],
+      "caution": {
+        "en": "With this version, the game can freeze for a moment every two seconds. If it does, turn VImenu off.",
+        "fr": "Avec cette version, le jeu peut se figer un instant toutes les deux secondes. Si ça arrive, éteins VImenu.",
+        "de": "Mit dieser Version kann das Spiel alle zwei Sekunden kurz stocken. Schalten Sie VImenu dann aus.",
+        "es": "Con esta versión, el juego puede congelarse un instante cada dos segundos. Si ocurre, desactiva VImenu.",
+        "pt": "Com esta versão, o jogo pode travar por um instante a cada dois segundos. Se acontecer, desative o VImenu.",
+        "ru": "С этой версией игра может замирать на мгновение каждые две секунды. Если это случилось, выключите VImenu."
+      },
       "assets": [
         {
           "name": "VImenu-v1.2.2-win64.zip",
