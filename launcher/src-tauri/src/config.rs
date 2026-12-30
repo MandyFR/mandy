@@ -51,8 +51,10 @@ const USUAL_ENGINE: &str = "usual";
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LaunchOptions {
-    /// "usual", or "native": the second engine (native_engine.rs), which only the player's own choice turns on.
+    /// "usual", or "native": the second engine (native_engine.rs).
     pub engine: String,
+    /// The player chose the engine. Until then the window picks it by the card (src/lib/settings/rules.ts, `nativeByDefault`).
+    pub engine_chosen: bool,
     pub console: String,
     pub resolution: String,
     pub stream_budget: Option<u64>,
@@ -89,6 +91,7 @@ impl Default for LaunchOptions {
     fn default() -> Self {
         Self {
             engine: USUAL_ENGINE.into(),
+            engine_chosen: false,
             console: "series-s".into(),
             resolution: DEFAULT.into(),
             stream_budget: None,

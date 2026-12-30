@@ -153,6 +153,7 @@ const nativeMade: NativeEngine = { ...withNative, made: 4.1 * 1024 ** 3 }
 
 const defaultLaunch: LaunchOptions = {
   engine: 'usual',
+  engineChosen: true,
   console: 'series-x',
   resolution: '1920x1080',
   streamBudget: null,

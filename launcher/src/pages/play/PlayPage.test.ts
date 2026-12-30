@@ -837,7 +837,7 @@ describe('the crash notice', () => {
   test('a game of the native engine closed for not responding does not send to the shaders of the usual one', async () => {
     await crash({ reason: 'not_responding', message: 'Windows closed the game (sample).', native: true })
     const notice = screen.getByRole('alert')
-    expect(notice).toHaveTextContent('had stopped responding (0xCFFFFFFF). The native engine is still being tried out')
+    expect(notice).toHaveTextContent('had stopped responding (0xCFFFFFFF). Send the report, and go back to Stable')
     expect(notice).not.toHaveTextContent('Compile only')
     expect(within(notice).queryByRole('button', { name: 'Compile only' })).toBeNull()
   })
