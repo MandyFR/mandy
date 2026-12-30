@@ -42,7 +42,7 @@ const PACK: &str = "render.pack";
 /// our own programs are exact on AMD's cards, and one of the fog is the translation, with exact floats, on the RX 9000 ones.)
 /// (6: on NVIDIA's cards the mesh programs, too, read the constants of their tables at rows the driver does not know; a second program of the fog, which rain
 /// is said to ask for, has exact floats on the RX 9000 cards; four of the lamps' shadows no longer read what other lanes have
-/// not written yet; the reflections fade out on half-rough floors without a grain that stands still, and
+/// not written yet, and
 /// the indirect light is gathered over the frames at the lowest setting too; on AMD's cards three programs, painted weapons among them, no longer open
 /// the heap's last view; what water mirrors takes no light that no ray wrote;
 /// on Intel's the 64 programs that trace keep a ray that comes from or goes to infinity, or goes nowhere, from the card, and every count in a buffer the
