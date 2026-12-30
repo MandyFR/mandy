@@ -1,3 +1,4 @@
+import { versionName } from '../../lib/version'
 import type { BenchmarkRun, BenchmarkSummary } from '../../lib/backend/types'
 import mandyLogo from '../../assets/logo/mandy-logo-full.svg'
 import virageIcon from '../../assets/logo/virage-icon.png'
@@ -116,7 +117,11 @@ export async function renderReport(
     text(`${locale.number(fps)} FPS`, x, y + 74, `800 32px ${FONT}`, color)
     text(`P95  ${p95 === null ? '—' : locale.number(p95)} ms`, x + 260, y + 72, `600 18px ${FONT}`, '#fff7fa')
     text(`P99  ${p99 === null ? '—' : locale.number(p99)} ms`, x + 450, y + 72, `600 18px ${FONT}`, '#fff7fa')
-    const meta = [`Mandy ${run.mandy}`, `VIrage ${run.virage}`, ...(run.adapter ? [run.adapter.split(' (')[0]!] : [])]
+    const meta = [
+      `Mandy ${versionName(run.mandy)}`,
+      `VIrage ${run.virage}`,
+      ...(run.adapter ? [run.adapter.split(' (')[0]!] : []),
+    ]
     // Shrink the type until the settings and versions fit the card: nothing is cut.
     let size = 16
     let settings: string[] = []

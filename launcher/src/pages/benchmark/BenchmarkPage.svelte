@@ -14,6 +14,7 @@
   import { choiceLabel } from '../../lib/state/playView'
   import { graphicsPreset } from '../../lib/settings/profile'
   import { renderReport } from './report'
+  import { versionName } from '../../lib/version'
 
   const { commands, settings, setup, motion, prepare, run } = useStores()
   async function openVirage(): Promise<void> {
@@ -677,7 +678,9 @@
                 <tr class="run-detail" id={`${variantPanelPrefix}-run-${run.id}`}>
                   <td colspan="7">
                     <div class="variant-body">
-                      <p>{run.adapter ?? t('benchmark.unknownAdapter')} · Mandy {run.mandy} · VIrage {run.virage}</p>
+                      <p>
+                        {run.adapter ?? t('benchmark.unknownAdapter')} · Mandy {versionName(run.mandy)} · VIrage {run.virage}
+                      </p>
                       {#if run.duration !== null}<p>{t('benchmark.duration', { seconds: run.duration })}</p>{/if}
                       {#if run.note}<p>{run.note}</p>{/if}
                       {#if run.message}<p class:error={run.status !== 'complete'}>{run.message}</p>{/if}
