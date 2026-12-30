@@ -120,7 +120,9 @@ six frames after the last one went (frames that count, see below). It is card me
   ordinary memory: one stretch for the processor, for the engine takes one address from another to get the card's.
   The card never sees the ordinary part, so Windows is asked for it at the very address where the card's ends. (Before, both were heaps and lay so by
   luck: in 16 of 94 logs none of thirteen pairs did, and all 220 MiB were ordinary memory. One PC measured 2 to 3 frames a second
-  less in such starts.) If something lies there,
+  less in such starts.) Addresses for both are kept beforehand, in two pieces: the first is let go for the driver, which takes the first free ones that
+  are long enough, and nobody gets the second (`Kept`). (Before, something else lay there in 3 of 8 short starts of 2.2.5 on an RTX 5090, whose driver
+  is 621.47, and in none of 9 since, played in turn.) If something lies there all the same,
   such a stretch is found by making some of both kinds in turn until two of them lie in a row. Windows gives rising addresses, Linux falling ones, where it is
   the *next* memory of the card that lies before the ordinary one: all pairs are looked at. (Before, only the two of one try were. So under
   Wine all 220 MiB were ordinary memory, in every log there was, and the sizes of dispatches with them; an RTX 3080 read some of its pages as they had been
