@@ -409,8 +409,8 @@ fn the_library_leaves_a_cars_shadow_under_it() {
 
 #[test]
 fn fsr_car_uses_the_stencil_to_keep_the_bumper_while_the_road_moves() {
-    println!("adapter: Microsoft WARP (software)");
-    let gpu = Gpu::software();
+    // (A Mac has no adapter of software: its card, which has to show the stencil as well.)
+    let Some(gpu) = (if crate::panels::on_mac() { Gpu::get() } else { Some(Gpu::software()) }) else { return };
     const SIZE: [u32; 2] = [64, 32];
     let texture =
         |format, flags| generate::texture(&gpu.device, &plain(SIZE, format, flags)).unwrap();
