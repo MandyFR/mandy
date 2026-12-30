@@ -10,6 +10,8 @@ pub struct Hardware {
     /// The series of an NVIDIA card whose name does not say it ([`series`]).
     series: Option<u32>,
     vram_bytes: Option<usize>,
+    /// A Mac's memory, which is the card's too: how large a game it has room for. None on a PC.
+    memory_bytes: Option<u64>,
     logical_cores: usize,
     os: String,
     /// The display driver's version: NVIDIA's own numbering (572.16) on NVIDIA cards, Windows' user-mode driver
@@ -161,6 +163,7 @@ pub fn detect() -> Hardware {
         gpu,
         vendor: adapter.as_ref().map(|desc| desc.VendorId),
         vram_bytes: adapter.map(|desc| desc.DedicatedVideoMemory),
+        memory_bytes: None,
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
         os,
         driver,
@@ -186,6 +189,7 @@ pub fn detect() -> Hardware {
         vendor,
         series,
         vram_bytes,
+        memory_bytes: None,
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
         os: crate::linux::detect_os(),
         driver,
@@ -196,13 +200,14 @@ pub fn detect() -> Hardware {
 /// (The card's memory is the Mac's, and no figure to choose a console by: none is said.)
 #[cfg(target_os = "macos")]
 pub fn detect() -> Hardware {
-    let (chip, _, system) = crate::mac::this_mac();
+    let (chip, memory, system) = crate::mac::this_mac();
     Hardware {
         platform: std::env::consts::OS,
         gpu: chip.clone(),
         vendor: None,
         series: None,
         vram_bytes: None,
+        memory_bytes: (*memory > 0).then_some(*memory),
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
         os: system.clone(),
         driver: None,

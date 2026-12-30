@@ -306,6 +306,8 @@ export interface Hardware {
   /** The RTX series (20 to 50) of an NVIDIA card whose name does not say it. */
   series?: number | null
   vramBytes: number | null
+  /** A Mac's memory, the card's too (hardware.rs); not said of a PC. */
+  memoryBytes?: number | null
   logicalCores: number
   os: string
   /** The display driver's version (NVIDIA's own numbering on NVIDIA cards). */

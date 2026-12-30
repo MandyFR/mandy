@@ -167,6 +167,10 @@ Measured on the Mac above unless it says otherwise.
   Under a car at speed the frame before shows the car where the road is wanted: there its colours are not asked (a number plate as bright as the road stood on it a second time), and what
   is dark in both frames at one place, the car's shadow, stays there. Tried on real frames of a drive and of a walk, against the engine's own frame between two.
   `LEONIDA_MVFG_OFF=nomatch` turns it off.
+* **A Mac with 16 or 18 GB begins with less, and is told so.** Half of its memory is the card's (`limit.rs`), and the whole game does not fit. A MacBook Air M3 with 16 GB stood still when the city loaded, with 6.3 GB
+  taken of 5.8; without ray tracing the card had 1.4 GB less to hold. An M1 Pro with 16 GB (whose chip traces no rays) was over its limit at the same place, with a picture of 2304x1440: the size where none is chosen
+  went by the screen alone. There it is no larger than 1920x1080 now, 1728x1080 on the Mac's own screen. Before such a Mac starts the game the launcher says what else to change, ray tracing off (from the M3 on) and
+  a larger picture that was chosen, and does it at one click (`SmallMacPrompt.svelte`); its recommended settings have both. Nothing is changed without that click. Not tried on such a Mac yet.
 * **The black bars of cutscenes are the window's, not the engine's.** The engine leaves the scene under its bars out and gives them the depth of what is nearest: the blur of near things ran out of them into
   the picture, a blurred band along each, in cutscenes and with the camera that comes when nobody touches the controls. Native has the engine draw the whole scene there and lays the bars over the finished
   picture, under the interface and the menus, as high as the engine says for each frame (`engine/cutscene_bars.rs`). Seen on an M4 Max at 2304x1440: as high as the engine's own to the pixel, and no band.

@@ -58,6 +58,7 @@ export const SCENARIO_NAMES = [
   'memory-restart',
   'memory-drive',
   'mac-hungry',
+  'mac-small',
   'mac-no-metal',
   'dll-gone',
   'one-channel',
@@ -801,6 +802,11 @@ export const scenarios: Record<ScenarioName, Scenario> = {
         ],
       },
     },
+  }),
+  // A Mac with 16 GB, as it is set by itself but for a large picture.
+  'mac-small': scenario({
+    hardware: { gpu: 'Apple M3', vramBytes: null, memoryBytes: 16 * 1024 ** 3, logicalCores: 8, os: 'macOS 26.3' },
+    settings: { resolution: '2304x1440' },
   }),
   // A Mac's first start: Apple's D3DMetal is not there yet.
   'mac-no-metal': scenario({ startCheck: { ...clearStart, metal: true } }),

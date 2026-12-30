@@ -32,6 +32,8 @@ export interface RunDeps {
   askMetal?: (play: () => void) => void
   /** A Mac short of memory: the player picks what quits for the game, and `play` goes on. */
   askApps?: (hungry: Hungry, play: () => void) => void
+  /** On a Mac with little memory: what to change first. False: there is nothing to ask. */
+  askSmallMac?: (play: () => void) => boolean
   /** The player picks the game's folder: true once another one is taken. */
   chooseGame?: () => Promise<boolean>
   /** Goes to PC SETUP, for a question whose remedy is there. */
@@ -351,6 +353,11 @@ export class RunStore {
         if (question) {
           this.#dispatch({ type: 'start-held' })
           this.#ask(question, kind)
+          return
+        }
+        // (Before the shaders are compiled, too: a game without ray tracing has others.)
+        if (this.#deps.askSmallMac?.(() => void (kind === 'play' ? this.play() : this.prepare()))) {
+          this.#dispatch({ type: 'start-held' })
           return
         }
         if (kind === 'play' && check.hungry && this.#deps.askApps && !this.#accepted.includes(APPS)) {

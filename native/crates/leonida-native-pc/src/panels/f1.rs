@@ -550,6 +550,10 @@ impl Engine for Native {
         super::on_mac()
     }
 
+    fn small_mac(&self) -> bool {
+        render::limit::on_a_small_mac()
+    }
+
     fn can_measure(&self) -> Option<Option<f64>> {
         crate::tune::can_begin()
     }

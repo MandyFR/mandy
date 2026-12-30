@@ -119,7 +119,14 @@ impl Engine for Heard {
     fn on_mac(&self) -> bool {
         self.1.is_some()
     }
+
+    fn small_mac(&self) -> bool {
+        self.1 == Some(AIR)
+    }
 }
+
+/// The screen of a MacBook Air, which has 16 GB here.
+const AIR: (u32, u32) = (2560, 1664);
 
 fn menu(at: &Folder, settings: &str) -> (Menu, Heard) {
     menu_on(at, settings, None)
@@ -387,6 +394,24 @@ fn a_mac_is_offered_pictures_of_its_screens_shape() {
     }
     let (menu, _) = menu_on(&Folder::new("mac-size-default"), "", Some((3456, 2234)));
     assert_eq!(menu.choices(size).unwrap().shown(), "2304 \u{d7} 1440 \u{b7} MacBook");
+}
+
+/// A Mac with 16 or 18 GB has half of it for the card: with nothing chosen its picture is no larger than 1920x1080, on whatever screen. What the player chose stays.
+#[test]
+fn a_small_mac_begins_with_a_small_picture() {
+    let _one = one();
+    i18n::set_language(Some("en"));
+    let begins = |settings: &str, screen: (u32, u32)| {
+        let asked = crate::Asked::default().on_a_small_mac(true);
+        crate::given(settings, "", Some(screen), true, asked).into_iter().find(|(key, _)| *key == "resolution").unwrap().1
+    };
+    for (screen, size) in [((3024, 1964), "1728x1080"), (AIR, "1728x1080"), ((3840, 2160), "1920x1080"), ((2560, 1440), "1920x1080"), ((3440, 1440), "1920x1080"), ((1280, 720), "1280x720")] {
+        assert_eq!(begins("", screen), size, "{screen:?}");
+    }
+    assert_eq!(begins("resolution = 2304x1440\n", (3024, 1964)), "2304x1440");
+    let size = Item::Opt(Menu::option("resolution").unwrap());
+    let (menu, _) = menu_on(&Folder::new("small-mac-size"), "", Some(AIR));
+    assert_eq!(menu.choices(size).unwrap().shown(), "1728 \u{d7} 1080 \u{b7} MacBook");
 }
 
 /// A Mac's window has a button that gives it a full screen of its own, which one that covers the screen by itself has not: the game begins in one there.

@@ -249,7 +249,7 @@ impl Menu {
     /// What stands in the place of an option's default: the screen's size, or the PS5 Pro's picture.
     pub(crate) fn instead(&self, o: usize) -> Option<&'static str> {
         let def = &SETTINGS[o];
-        does::for_screen(def, self.engine.screen(), self.engine.on_mac()).or_else(|| does::of_the_pro(def.key).filter(|_| self.console() == PRO))
+        does::for_screen(def, self.engine.screen(), self.engine.on_mac(), self.engine.small_mac()).or_else(|| does::of_the_pro(def.key).filter(|_| self.console() == PRO))
     }
 
     pub(crate) fn default_of(&self, o: usize) -> Option<f64> {

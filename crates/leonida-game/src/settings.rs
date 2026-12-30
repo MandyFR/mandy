@@ -388,10 +388,11 @@ pub fn suits_a_macs_own_screen((width, height): (u32, u32), screen: (u32, u32)) 
 }
 
 /// The size for a Mac's own screen of `screen` pixels where none is chosen:
-/// the one recommended there (docs/macos.md), else the next one down. `None`:
-/// it is none of a Mac's own, or too small.
-pub fn macs_own_size(screen: (u32, u32)) -> Option<(u32, u32)> {
-    [(2304, 1440), (1728, 1080)].into_iter().find(|&size| suits_a_macs_own_screen(size, screen))
+/// the one recommended there (docs/macos.md), else the next one down, which is
+/// also the one for a Mac with little memory (`small`). `None`: it is none of
+/// a Mac's own, or too small.
+pub fn macs_own_size(screen: (u32, u32), small: bool) -> Option<(u32, u32)> {
+    [(2304, 1440), (1728, 1080)].into_iter().skip(small.into()).find(|&size| suits_a_macs_own_screen(size, screen))
 }
 
 /// The largest of the title's own sizes inside `width` x `height` (the

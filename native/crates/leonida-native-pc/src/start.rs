@@ -277,7 +277,7 @@ const CONSOLE: &str = "LEONIDA_NATIVE_CONSOLE";
 
 /// What counts more than the player's files: the console, the picture, and options by the usual engine's names for them.
 fn asked() -> leonida_native_menu::Asked {
-    leonida_native_menu::Asked::by(variable)
+    leonida_native_menu::Asked::by(variable).on_a_small_mac(crate::render::limit::on_a_small_mac())
 }
 
 /// This start has the PS5 Pro's picture.

@@ -15,8 +15,11 @@ export const CONSOLE = 'console'
  */
 export const PROFILE_KEYS = [CONSOLE, PICTURE_PRESET, 'upscaler', 'upscaler_mode', 'texture_detail'] as const
 
+/** Ray tracing, in the file of the game's F1 menu: on unless it says 0. */
+export const RAY_TRACING = 'menu_style.ray_tracing'
+
 /** What the advice for the PC sets beside a profile (`recommendedSetup`): "Custom" gives it back too. */
-export const BESIDE_KEYS = ['frame_generation', 'frame_generator', 'reflex'] as const
+export const BESIDE_KEYS = ['frame_generation', 'frame_generator', 'reflex', RAY_TRACING, 'resolution'] as const
 
 /** The console (PS5 Pro is the Series X with the picture preset) and the upscaler's modes, the first one offered. */
 const RECIPES: Record<ProfileId, { preset: string; modes: readonly string[] }> = {

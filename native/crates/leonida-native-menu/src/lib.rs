@@ -126,6 +126,10 @@ pub trait Engine: Send {
     fn small_console(&self) -> bool;
     /// The game runs on a Mac, whose screens have a shape of their own.
     fn on_mac(&self) -> bool;
+    /// That Mac has 16 or 18 GB, half of it for the card.
+    fn small_mac(&self) -> bool {
+        false
+    }
     /// Whether the settings could be measured in the game now, but for the menu; if so, the frames a second it is held to.
     fn can_measure(&self) -> Option<Option<f64>> {
         None

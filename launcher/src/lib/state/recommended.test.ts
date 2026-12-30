@@ -1,7 +1,14 @@
 import { expect, test } from 'vitest'
 import type { Config, Hardware, Values } from '../backend/types'
 import { testBackend } from './fixtures/testBackend'
-import { applyRecommended, recommendedMisses, recommendedProfile, recommendedSetup } from './recommended'
+import {
+  advisedLabel,
+  applyRecommended,
+  recommendedMisses,
+  recommendedProfile,
+  recommendedSetup,
+  rowAdvice,
+} from './recommended'
 import { SettingsStore } from './settings.svelte'
 
 const RTX_12: Hardware = {
@@ -70,6 +77,71 @@ test('on a Mac the advice goes by the chip, and has nothing of NVIDIA’s or AMD
   const settings = await launcher({ upscaler: 'dlss', upscaler_mode: 'performance', frame_generation: '2x' })()
   settings.setLaunch('console', 'series-x')
   expect(recommendedMisses(reco, settings.config, settings.values)).toEqual({})
+})
+
+const GIB = 2 ** 30
+
+/** A Mac by its chip and memory. */
+const macWith = (gpu: string, gib: number): Hardware =>
+  ({ gpu, vendor: null, vramBytes: null, memoryBytes: gib * GIB, logicalCores: 8, os: 'macOS' }) as Hardware
+
+test('a Mac with 16 or 18 GB is advised a game that fits: no ray tracing, and a picture no larger than 1080 lines', async () => {
+  const advised = (gpu: string, gib: number) =>
+    Object.fromEntries(recommendedSetup(macWith(gpu, gib))!.advised.map(({ key, value }) => [key, value]))
+  expect(advised('Apple M3', 16)).toMatchObject({ 'menu_style.ray_tracing': '0', resolution: '1728x1080' })
+  expect(advised('Apple M3 Pro', 18)).toMatchObject({ 'menu_style.ray_tracing': '0' })
+  // An M1 or M2 traces no rays: there is nothing to turn off.
+  expect(advised('Apple M1 Pro', 16)).not.toHaveProperty('menu_style.ray_tracing')
+  expect(advised('Apple M1 Pro', 16)).toHaveProperty('resolution')
+  for (const [gpu, gib] of [
+    ['Apple M4', 24],
+    ['Apple M4 Max', 36],
+    ['Apple M3', 0],
+  ] as const) {
+    expect(advised(gpu, gib), `${gpu}, ${gib} GB`).not.toHaveProperty('menu_style.ray_tracing')
+    expect(advised(gpu, gib), `${gpu}, ${gib} GB`).not.toHaveProperty('resolution')
+  }
+})
+
+test('on a small Mac a size that is no larger counts as advised, and so does the game’s own choice', async () => {
+  const reco = recommendedSetup(macWith('Apple M3', 16))
+  const settings = await launcher({})()
+  const missed = (size: string) => {
+    settings.setLaunch('resolution', size)
+    return recommendedMisses(reco, settings.config, settings.values).resolution
+  }
+  expect(['default', '1280x720', '1728x1080', '1920x1080'].map(missed)).toEqual(Array(4).fill(undefined))
+  // The smaller one has the shape of the one that was chosen.
+  expect(['2304x1440', '3024x1890'].map(missed)).toEqual(Array(2).fill('1728x1080'))
+  expect(['2560x1440', '3840x2160', '3440x1440'].map(missed)).toEqual(Array(3).fill('1920x1080'))
+})
+
+test('a small Mac’s advice is set at once, and "Custom" and "Undo" give all of it back', async () => {
+  const mac = macWith('Apple M3', 16)
+  const settings = await launcher({ upscaler: 'dlss', upscaler_mode: 'quality', resolution: '2304x1440' })()
+  const own = all(settings)
+  const advice = recommendedSetup(mac)
+  await applyRecommended(settings, advice, mac)
+  expect(settings.values).toMatchObject({ 'menu_style.ray_tracing': '0', resolution: '1728x1080' })
+  expect(settings.config.launch.resolution).toBe('1728x1080')
+  expect(recommendedMisses(advice, settings.config, settings.values)).toEqual({})
+  settings.restoreOwnSettings()
+  expect(all(settings)).toEqual(own)
+  expect(settings.config.launch.resolution).toBe('2304x1440')
+  await applyRecommended(settings, advice, mac)
+  settings.undoChange()
+  expect(all(settings)).toEqual(own)
+  expect(settings.config.launch.resolution).toBe('2304x1440')
+})
+
+test('the rows of ray tracing and of the size say what a small Mac is advised', async () => {
+  const reco = recommendedSetup(macWith('Apple M3', 16))
+  const settings = await launcher({ resolution: '2304x1440' })()
+  const said = (id: string) => rowAdvice(id, reco, settings.config, settings.values)
+  expect([said('rayTracing'), said('resolution')]).toEqual(['0', '1728x1080'])
+  expect(advisedLabel('rayTracing', '0')).toBe('Off')
+  settings.setValue('menu_style.ray_tracing', '0')
+  expect(said('rayTracing')).toBeNull()
 })
 
 test('"Custom" gives back all that the advice changed, frame generation and Reflex too', async () => {

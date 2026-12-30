@@ -14,6 +14,7 @@ import { GameFilesStore } from './gamefiles.svelte'
 import { GivenZipStore } from './givenZip.svelte'
 import { Flag, Loaded } from './loaded.svelte'
 import { HungryStore } from './hungry.svelte'
+import { SmallMacStore } from './smallMac.svelte'
 import { MetalStore } from './metal.svelte'
 import { ModImportStore } from './modImport.svelte'
 import { ModsStore } from './mods.svelte'
@@ -54,6 +55,7 @@ export interface Stores {
   modImport: ModImportStore
   /** A Mac short of memory before PLAY. */
   hungry: HungryStore
+  smallMac: SmallMacStore
   /** A Mac without Apple's D3DMetal before PLAY. */
   metal: MetalStore
   saves: SavesStore
@@ -181,6 +183,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
   }
   const playWindow = new PlayWindow(backend.window)
   const hungry = new HungryStore(commands)
+  const smallMac = new SmallMacStore(() => hardware.current, settings)
   const metal = new MetalStore({
     fetch: async () => {
       await commands.fetchMetal(config())
@@ -208,6 +211,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     beforeStart: () => settings.flush(),
     startCheck: () => commands.startCheck(config(), prepare.state),
     askApps: (who, play) => hungry.ask(who, play),
+    askSmallMac: (play) => smallMac.ask(play),
     askMetal: (play) => void metal.ask(play),
     withdraw: (key) => notices.withdraw(key),
     openSetup: () => navigate('setup'),
@@ -327,6 +331,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     mods,
     modImport,
     hungry,
+    smallMac,
     metal,
     saves,
     selfInstall: new SelfInstallStore(

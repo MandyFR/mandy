@@ -45,7 +45,7 @@ fn most() -> u64 {
 }
 
 /// Whether this is a Mac with little memory, whatever limit the player sets.
-pub(super) fn on_a_small_mac() -> bool {
+pub(crate) fn on_a_small_mac() -> bool {
     small_macs() != 0
 }
 

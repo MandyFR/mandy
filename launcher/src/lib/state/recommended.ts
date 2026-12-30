@@ -2,8 +2,16 @@ import type { Config, Hardware, LaunchOptions, Values } from '../backend/types'
 import { t, tId } from '../i18n/index.svelte'
 import { choiceId } from '../settings/choices'
 import { graphicsPreset } from '../settings/profile'
-import { BESIDE_KEYS, profileSettings, type ProfileId } from '../settings/profiles'
-import { cardName, isApple, isNvidiaOrUnknown, isRtx40or50, settingValue } from '../settings/rules'
+import { BESIDE_KEYS, RAY_TRACING, profileSettings, type ProfileId } from '../settings/profiles'
+import {
+  cardName,
+  isApple,
+  isNvidiaOrUnknown,
+  isRtx40or50,
+  isSmallMac,
+  macTracesRays,
+  settingValue,
+} from '../settings/rules'
 import type { SettingsStore } from './settings.svelte'
 import { recommendedPreset } from './setup.svelte'
 
@@ -73,9 +81,35 @@ export function recommendedSetup(hardware: Hardware | null): Recommended | null 
     // Of those that fill a Mac's own screen; whether the game opens on it only the list knows (`sizeChoices`). Measured on
     // an M4 Max: faster than 2560x1440 (docs/macos.md). The smaller chips were not: the next size down is a guess.
     const value = profile === 'balanced' ? '2304x1440' : '1728x1080'
+    // With 16 or 18 GB the whole game does not fit: with the rays it took 1.4 GB more on an M3, and stood still while the
+    // city loaded. (The game itself starts no such Mac with a larger picture; one that was chosen it leaves.)
+    if (isSmallMac(hardware)) {
+      if (macTracesRays(hardware)) advised.push({ key: RAY_TRACING, kind: 'setting', value: '0' })
+      advised.push({ key: RESOLUTION, kind: 'launch', value })
+    }
     return { profile, advised, resolution: { over: '2560x1440', value } }
   }
   return { profile, advised, resolution: small ? { over: '3840x2160', value: '1920x1080' } : null }
+}
+
+const RESOLUTION = 'resolution'
+/** As many pixels a picture may have on a small Mac: those of 1920x1080. */
+const SMALL_PICTURE = 1920 * 1080
+
+const sidesOf = (size: string): [number, number] | null => {
+  const sides = /^(\d+)x(\d+)$/.exec(size)
+  return sides && [Number(sides[1]), Number(sides[2])]
+}
+
+function isSmallPicture(size: string): boolean {
+  const sides = sidesOf(size)
+  return !sides || sides[0] * sides[1] <= SMALL_PICTURE
+}
+
+/** The value a part of the advice has beside what is set: a smaller size keeps the shape of the one that was chosen. */
+function valueOf(item: Advised, config: Config): string {
+  const sides = item.key === RESOLUTION ? sidesOf(config.launch.resolution) : null
+  return sides && sides[0] * 10 !== sides[1] * 16 ? '1920x1080' : item.value
 }
 
 /** The settings the game sets as advised by itself while they are at their default. */
@@ -84,6 +118,8 @@ const SAME_BY_DEFAULT: ReadonlySet<string> = new Set(['upscaler', 'frame_generat
 function currentOf(item: Advised, config: Config, values: Values): string {
   // PS5 Pro is the Series X with the picture preset: not the Series X that is advised.
   if (item.key === 'console') return graphicsPreset(config.launch, values)
+  // (Smaller than advised is as good, and `default` is the game's own choice, which goes by the Mac's memory.)
+  if (item.key === RESOLUTION && isSmallPicture(config.launch.resolution)) return valueOf(item, config)
   if (item.kind === 'launch') return String(config.launch[item.key as keyof LaunchOptions] ?? '')
   const value = settingValue(values, item.key)
   return value === 'default' && SAME_BY_DEFAULT.has(item.key) ? item.value : value
@@ -97,7 +133,8 @@ export function recommendedMisses(
 ): Readonly<Record<string, string>> {
   const misses: Record<string, string> = {}
   for (const item of reco?.advised ?? []) {
-    if (currentOf(item, config, values) !== item.value) misses[item.key] = item.value
+    const value = valueOf(item, config)
+    if (currentOf(item, config, values) !== value) misses[item.key] = value
   }
   return misses
 }
@@ -117,27 +154,34 @@ export async function applyRecommended(
   hardware: Hardware | null,
 ): Promise<void> {
   if (!reco) return
-  const beside = reco.advised.filter(
-    (item) =>
-      BESIDE_KEYS.some((key) => key === item.key) && currentOf(item, settings.config, settings.values) !== item.value,
-  )
-  settings.applyProfile(reco.profile, hardware, Object.fromEntries(beside.map(({ key, value }) => [key, value])))
-  for (const item of reco.advised) {
-    if (currentOf(item, settings.config, settings.values) === item.value) continue
-    if (item.kind === 'launch') settings.setLaunch(item.key as 'console', item.value)
-    else settings.setValue(item.key, item.value)
+  const misses = recommendedMisses(reco, settings.config, settings.values)
+  const beside = BESIDE_KEYS.flatMap((key) => (key in misses ? [[key, misses[key]!] as const] : []))
+  settings.applyProfile(reco.profile, hardware, Object.fromEntries(beside))
+  for (const { key, kind } of reco.advised) {
+    const value = recommendedMisses(reco, settings.config, settings.values)[key]
+    if (value === undefined) continue
+    if (kind === 'launch') settings.setLaunch(key as 'console' | 'resolution', value)
+    else settings.setValue(key, value)
   }
   await settings.flush()
+}
+
+/** What of the advice keeps a small Mac from running out of memory, where it is not as advised: said before a start. */
+export function smallMacMisses(hardware: Hardware | null, config: Config, values: Values): Advised[] {
+  if (!isSmallMac(hardware)) return []
+  const reco = recommendedSetup(hardware)
+  const misses = recommendedMisses(reco, config, values)
+  const about = (reco?.advised ?? []).filter(({ key }) => key === RAY_TRACING || key === RESOLUTION)
+  return about.flatMap((item) => (item.key in misses ? [{ ...item, value: misses[item.key]! }] : []))
 }
 
 const UPSCALERS: Record<string, string> = { dlss: 'DLSS', fsr: 'FSR' }
 
 /** What is advised for one row, when it is something else than what is set; null otherwise. */
 export function rowAdvice(id: string, reco: Recommended | null, config: Config, values: Values): string | null {
-  if (id === 'resolution') {
-    return reco?.resolution?.over === config.launch.resolution ? reco.resolution.value : null
-  }
-  return recommendedMisses(reco, config, values)[id] ?? null
+  const misses = recommendedMisses(reco, config, values)
+  if (id === RESOLUTION && reco?.resolution?.over === config.launch.resolution) return reco.resolution.value
+  return misses[id === 'rayTracing' ? RAY_TRACING : id] ?? null
 }
 
 /** An output size as the rows show it: "2560 × 1440". */
@@ -147,7 +191,8 @@ export function sizeName(size: string): string {
 
 /** An advised value as the Settings rows show it ("Series S", "−2 levels", "Quality"). */
 export function advisedLabel(key: string, value: string): string {
-  if (key === 'resolution') return sizeName(value)
+  if (key === RESOLUTION) return sizeName(value)
+  if (key === 'rayTracing' || key === RAY_TRACING) return value === '0' ? t('mods.state.off') : value
   if (key === 'console') {
     return value === 'series-x'
       ? t('settings.graphics.console.option.series_x')

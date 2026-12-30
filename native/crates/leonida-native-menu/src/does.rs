@@ -259,6 +259,8 @@ const PRO_RAN: &str = "picture_preset_ran";
 /// What a start is told besides the player's files, and counts more than they do: nothing where nobody said it.
 #[derive(Clone, Debug, Default)]
 pub struct Asked {
+    /// The Mac it runs on has 16 or 18 GB.
+    pub small_mac: bool,
     /// The console is the Series S. The launcher says which it is, whatever the game's own menu had last.
     pub small: Option<bool>,
     /// The PS5 Pro's picture (`LEONIDA_PICTURE_PRESET`, by its words).
@@ -275,6 +277,11 @@ impl Asked {
         Asked { picks, ..Asked::of(of("LEONIDA_NATIVE_CONSOLE").as_deref(), of("LEONIDA_PICTURE_PRESET").as_deref()) }
     }
 
+    /// The same on a Mac with 16 or 18 GB, or not.
+    pub fn on_a_small_mac(self, small_mac: bool) -> Asked {
+        Asked { small_mac, ..self }
+    }
+
     /// The two as variables have them: the console, and the picture.
     pub fn of(console: Option<&str>, picture: Option<&str>) -> Asked {
         let small = console.map(|which| which.trim().eq_ignore_ascii_case("series-s"));
@@ -284,7 +291,7 @@ impl Asked {
             "off" | "default" | "0" => Some(false),
             _ => None,
         });
-        Asked { small, pro, picks: Vec::new() }
+        Asked { small, pro, ..Asked::default() }
     }
 
     /// Whether the console is the Series S.
@@ -312,17 +319,19 @@ pub fn pro_runs(data: &std::path::Path) -> Result<(), String> {
 }
 
 /// The size of the picture on a screen so large, where none is chosen: on one that is clearly wider than 16:9 the largest of the list that fits, of the
-/// screen's own shape if there is one; else the usual engine's, but on a Mac's own screen one that fills it.
-pub(crate) fn for_screen(def: &Setting, screen: Option<(u32, u32)>, mac: bool) -> Option<&'static str> {
+/// screen's own shape if there is one; else the usual engine's, but on a Mac's own screen one that fills it. `small_mac`: one with 16 or 18 GB, where no size
+/// larger than 1920x1080 is begun with: an M1 Pro stood still when the city came, over its limit with 2304x1440.
+pub(crate) fn for_screen(def: &Setting, screen: Option<(u32, u32)>, mac: bool, small_mac: bool) -> Option<&'static str> {
     if !matches!(def.target, Target::OutputSize { .. }) {
         return None;
     }
     let screen = screen?;
-    if let Some(wide) = for_wide_screen(def, screen) {
+    if let Some(wide) = for_wide_screen(def, screen).filter(|_| !small_mac) {
         return Some(wide);
     }
-    let macs_own = mac.then(|| usual_settings::macs_own_size(screen)).flatten();
-    let (w, h) = macs_own.or_else(|| usual_settings::auto_output_size(screen, None))?;
+    let macs_own = mac.then(|| usual_settings::macs_own_size(screen, small_mac)).flatten();
+    let most = small_mac.then_some(usual_settings::SERIES_S_AUTO_PIXELS);
+    let (w, h) = macs_own.or_else(|| usual_settings::auto_output_size(screen, most))?;
     def.choices.iter().find(|c| c.value == usual_settings::size(w, h)).map(|c| c.text)
 }
 
@@ -361,7 +370,7 @@ pub fn given(settings_ini: &str, menu_style_ini: &str, screen: Option<(u32, u32)
     let of_rays = |key: &str| matches!(key, "global_illumination_quality" | "reflection_quality");
     let mut all = Vec::new();
     for def in SETTINGS {
-        let instead = for_screen(def, screen, mac)
+        let instead = for_screen(def, screen, mac, asked.small_mac)
             .or_else(|| of_the_pro(def.key).filter(|_| pro && (rays || !of_rays(def.key))))
             .or_else(|| of_the_console(def.key).filter(|_| pro || ran));
         for (key, r#as) in settings_of(of_option(def.key), def.key) {

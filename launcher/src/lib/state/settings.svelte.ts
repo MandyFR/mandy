@@ -7,6 +7,7 @@ import {
   CONSOLE,
   BESIDE_KEYS,
   PROFILE_KEYS,
+  RAY_TRACING,
   activeProfile,
   profileSettings,
   profileWrites,
@@ -267,6 +268,7 @@ export class SettingsStore {
       if (this.#valueOf(key) === value) continue
       if (key === CONSOLE) this.#config.launch.console = value
       else this.setValue(key, value)
+      if (key === RESOLUTION) this.#config.launch.resolution = value
     }
   }
 
@@ -334,6 +336,8 @@ export class SettingsStore {
         const value = own[key]
         if (value === undefined) return false
         if (key === CONSOLE) return value === 'series-s' || value === 'series-x'
+        if (key === RAY_TRACING) return value === 'default' || value === '0' || value === '1'
+        if (key === RESOLUTION) return value === 'default' || /^\d+x\d+$/.test(value)
         return value === 'default' || !!this.definitions.find((d) => d.key === key)?.choices.includes(value)
       })
       .map((key) => [key, own[key] ?? 'default'])

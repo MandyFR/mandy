@@ -281,6 +281,20 @@ export function isApple(hardware: Card | null | undefined): boolean {
   return /^Apple /.test(hardware?.gpu ?? '')
 }
 
+/** What a small Mac has at the most. The game's own bound is the same: `SMALL_MAC` in limit.rs, and mandy.sh. */
+const SMALL_MAC = 18 * 2 ** 30
+
+/** A Mac with 16 or 18 GB: the card has to do with half of it, and the whole game does not fit. */
+export function isSmallMac(hardware: Pick<Hardware, 'gpu' | 'memoryBytes'> | null | undefined): boolean {
+  const memory = hardware?.memoryBytes ?? 0
+  return isApple(hardware as Card) && memory > 0 && memory <= SMALL_MAC
+}
+
+/** Whether a Mac's chip traces rays, which those before the M3 do not: the game has none there, whatever is set. */
+export function macTracesRays(hardware: Pick<Hardware, 'gpu'> | null | undefined): boolean {
+  return Number(/^Apple M(\d+)\b/.exec(hardware?.gpu ?? '')?.[1] ?? 0) >= 3
+}
+
 /** The card runs DLSS: a GeForce or workstation RTX by its name (no name yet is not known to), and a Mac, whose MetalFX answers to that name (docs/macos.md). */
 export function hasDlss(hardware: Card | null | undefined): boolean {
   if (isApple(hardware)) return true

@@ -16,6 +16,7 @@
   import GivenZipPrompt from './GivenZipPrompt.svelte'
   import MessagePrompt from './MessagePrompt.svelte'
   import AppsPrompt from './AppsPrompt.svelte'
+  import SmallMacPrompt from './SmallMacPrompt.svelte'
   import MetalPrompt from './MetalPrompt.svelte'
   import ModImportPrompt from './ModImportPrompt.svelte'
   import NativeAura from './NativeAura.svelte'
@@ -268,6 +269,7 @@
   {#if !introing}
     <GivenZipPrompt />
     <ModImportPrompt />
+    <SmallMacPrompt />
     <AppsPrompt />
     <MetalPrompt />
   {/if}
