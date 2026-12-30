@@ -128,8 +128,38 @@ impl Watch {
     }
 }
 
+/// So near the host, for so long, with nothing of their street: they do not share it. (Nobody around them is said as well, and a street that is shared
+/// comes within a few seconds.)
+const BESIDE_THE_HOST_M: f32 = 150.0;
+const KEEPS_THEM_AFTER_MS: u64 = 30_000;
+/// Since when a guest is beside the host without their street; 0: they are not.
+static WITHOUT_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// `apart`: how far the host is, none where that is not known. Gives since when it is so.
+fn without_since(since_ms: u64, apart: Option<f32>, shares: bool, now_ms: u64) -> u64 {
+    match apart {
+        _ if shares => 0,
+        Some(m) if m > BESIDE_THE_HOST_M => 0,
+        Some(_) if since_ms == 0 => now_ms.max(1),
+        // (Not known for a moment: as it was.)
+        _ => since_ms,
+    }
+}
+
+/// For a guest who takes the host's cars and people: whether the host keeps them to themselves, as far as it shows.
+pub fn leonida_host_keeps_the_streets() -> bool {
+    let since = WITHOUT_SINCE_MS.load(Ordering::Relaxed);
+    since != 0
+        && crate::coop::current_mode() == crate::coop::COOP_MODE_CLIENT
+        && crate::coop::proximity_traffic_sync_enabled()
+        && hook_monotonic_ms().saturating_sub(since) >= KEEPS_THEM_AFTER_MS
+}
+
 /// At each update of a guest's session: whether the streets are the host's now, and what is around.
 fn watch_the_street(base: u64, rvas: &RvaTable, me: [f32; 3], shares: bool) {
+    let apart = crate::coop::leonida_hosts_place().map(|host| on_the_map(host, me));
+    let since = WITHOUT_SINCE_MS.load(Ordering::Relaxed);
+    WITHOUT_SINCE_MS.store(without_since(since, apart, shares, hook_monotonic_ms()), Ordering::Relaxed);
     let mut watch = WATCH.lock().unwrap_or_else(|e| e.into_inner());
     if !crate::coop::leonida_named_by_the_host() {
         *watch = None;
@@ -189,6 +219,17 @@ impl View {
 mod leonida_change_tests {
     use super::fake_title::{self, BASE, Kind, title};
     use super::*;
+
+    #[test]
+    fn a_host_who_keeps_the_street_is_known_by_being_beside_them_without_it() {
+        assert_eq!(without_since(0, Some(3.0), false, 5_000), 5_000);
+        assert_eq!(without_since(5_000, Some(140.0), false, 9_000), 5_000);
+        assert_eq!(without_since(5_000, None, false, 9_000), 5_000, "not known for a moment");
+        // Their street came, or the two are apart; alone, and before the host is anywhere, there is nothing to wait for.
+        assert_eq!(without_since(5_000, Some(3.0), true, 9_000), 0);
+        assert_eq!(without_since(5_000, Some(210.0), false, 9_000), 0);
+        assert_eq!(without_since(0, None, false, 9_000), 0);
+    }
 
     #[test]
     fn a_change_of_street_is_told_with_what_came_and_went_after_it_and_before() {
