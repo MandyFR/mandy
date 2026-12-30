@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::System::Threading::{WaitOnAddress, WakeByAddressAll};
 
 use super::meanwhile::Meanwhile;
-use super::slow::Slow;
+use super::slow::{Slow, Worst};
 
 /// Films, menus and the pictures while the game loads have a few hundred draws; the world has thousands.
 const WORLD: u64 = 1000;
@@ -239,15 +239,21 @@ pub(super) fn shown() {
         // (What the engine's thread made is shown one or two frames later.)
         let felt = rate.slow.frame(so_far(), took, usual).filter(|_| world_drawn()).map(|line| {
             let parts = [super::tick::longest(took + 2 * usual), since.map(|s| s.to_string())];
-            (line, parts.into_iter().flatten().map(|p| format!("; {p}")).collect::<String>())
+            (took, line, parts.into_iter().flatten().map(|p| format!("; {p}")).collect::<String>())
         });
         let past = rate.one(now, drawn);
         let slow = if past.is_some() { rate.slow.told() } else { Vec::new() };
         (past, slow, felt)
     };
-    if let Some((line, pc)) = felt {
+    static WORST: Mutex<Option<Worst>> = Mutex::new(None);
+    if let Some((took, line, pc)) = felt {
         let memory = super::card::memory().map_or(String::new(), |memory| format!("; {}", super::card::memory_line(memory)));
-        tracing::info!("{line}{memory}; the driver's own threads worked {:.1} ms a second lately{pc}", super::driver::lately());
+        let line = format!("{line}{memory}; the driver's own threads worked {:.1} ms a second lately{pc}", super::driver::lately());
+        tracing::info!("{line}");
+        WORST.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_default().add(took, &line);
+    }
+    if let Some(line) = WORST.lock().unwrap_or_else(PoisonError::into_inner).as_mut().and_then(|worst| worst.line(now)) {
+        tracing::info!("{line}");
     }
     super::slow::kept_long().iter().for_each(|line| tracing::info!("PC renderer: {line}"));
     if let Some(past) = past {

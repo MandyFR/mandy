@@ -3342,6 +3342,10 @@ pub(crate) fn removal_context() -> String {
         FINISHED.load(Ordering::Relaxed),
     );
     let _ = write!(text, "; {}", crate::unwritten::said());
+    let _ = write!(text, "; {}", crate::ambient::time_of_day());
+    if let Some(lamps) = crate::lamp_maps::said() {
+        let _ = write!(text, "; {lamps}");
+    }
     // Never waited for: the thread that holds it may be the one that fails,
     // or wait for something it holds.
     let Some(trail) = try_snapshot(&TRAIL, Clone::clone) else {
@@ -3365,7 +3369,7 @@ pub(crate) fn log_removal_context() {
     if SAID.swap(true, Ordering::Relaxed) {
         return;
     }
-    tracing::error!("device removal: {}", removal_context());
+    tracing::error!("device removal: {}{}", removal_context(), crate::rt::told_of_instances());
     let line = match LINE.try_lock() {
         Ok(line) => line,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -4088,6 +4092,8 @@ pub(crate) fn host() -> Option<&'static Host> {
             require_shader_caps(&host.device);
             require_ray_queries(&host.device);
             note_native_16bit(&host.device);
+            // (Said at the start.)
+            crate::lamp_maps::left_out();
             // The indirect-argument clamp is compiled with the system's
             // compiler (`crate::indirect`), some hundreds of ms: made now on
             // a thread of its own, not at the first indirect execution in play.
@@ -4853,6 +4859,22 @@ fn say_card(adapter: Option<&IDXGIAdapter3>) {
     println!("{line}");
 }
 
+/// No card is judged before the log has what it can do (`crate::abilities`), and none has it twice.
+#[cfg(test)]
+#[test]
+fn what_a_card_can_do_is_said_before_it_is_judged() {
+    let source = include_str!("host.rs").replace("\r\n", "\n");
+    let from = source.find("\nunsafe fn create_host_device()").expect("where the device is made");
+    let made = &source[from..from + source[from..].find("\n}\n").expect("its end")];
+    let (said, judged) = ("tracing::info!(\"host device: ", ["match enhanced_barriers(&dev)", "enhanced_barriers(&device).map_err"]);
+    let parts: Vec<&str> = made.split("crate::abilities::line_of(").collect();
+    assert_eq!(parts.len(), 3, "a line for each card in turn, and one for Windows' default");
+    for (before, judged) in parts.windows(2).map(|w| w[1]).zip(judged) {
+        assert!(before.contains(judged), "the line, then {judged}");
+    }
+    assert!(!parts[0].contains("enhanced_barriers(&") && parts[0].contains(said));
+}
+
 #[cfg(test)]
 #[test]
 fn the_card_line_names_the_card_its_driver_and_its_memory() {
@@ -4868,11 +4890,23 @@ fn the_card_line_names_the_card_its_driver_and_its_memory() {
     );
 }
 
+/// The host of a test that takes its device away is on Windows' software
+/// adapter, and on no other where there is none (set before [`host`]).
+#[cfg(test)]
+pub(crate) static ON_SOFTWARE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Selects the first high-performance hardware D3D12 adapter that supports
 /// enhanced barriers (`#852`), so hybrid-GPU laptops do not stall on an iGPU
 /// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
 /// default adapter if `IDXGIFactory6` enumeration yields none.
 unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
+    #[cfg(test)]
+    if ON_SOFTWARE.load(Ordering::Relaxed) {
+        let soft = crate::cardwrite::tests::software_adapter().ok_or_else(windows::core::Error::empty)?;
+        let mut device: Option<ID3D12Device> = None;
+        unsafe { D3D12CreateDevice(&soft, D3D_FEATURE_LEVEL_12_0, &mut device) }?;
+        return device.ok_or_else(windows::core::Error::empty);
+    }
     let mut last_err: Option<windows::core::Error> = None;
     if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
         let mut idx = 0u32;
@@ -4898,6 +4932,17 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
             let mut candidate: Option<ID3D12Device> = None;
             let created = unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate) }
                 .and_then(|()| candidate.ok_or_else(windows::core::Error::empty));
+            if let Ok(dev) = &created {
+                // (Before it is judged, here and in `require_shader_caps`: the log then tells all it lacks. By the name
+                // of the card that is there, where a tool has it as another.)
+                let real = desc.map(crate::real_card::of).map(|d| {
+                    let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+                    String::from_utf16_lossy(&d.Description[..end])
+                });
+                // SAFETY: a plain query.
+                let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok().map(|v| v as u64);
+                tracing::info!("host device: {}: {}", real.as_ref().unwrap_or(&name), crate::abilities::line_of(dev, driver));
+            }
             match created {
                 Ok(dev) => match enhanced_barriers(&dev) {
                     Ok(()) => {
@@ -4942,6 +4987,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     let mut device: Option<ID3D12Device> = None;
     unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.map_err(|e| last_err.clone().unwrap_or(e))?;
     let device = device.ok_or_else(|| last_err.clone().unwrap_or_else(windows::core::Error::empty))?;
+    tracing::info!("host device: Windows' default card: {}", crate::abilities::line_of(&device, None));
     enhanced_barriers(&device).map_err(|e| last_err.unwrap_or(e))?;
     // SAFETY: live D3D12 device.
     crate::mfg::set_device_adapter(unsafe { device.GetAdapterLuid() });
@@ -18559,6 +18605,7 @@ impl Meter {
         crate::hostmem::second();
         // What a long session changes, a line a minute.
         crate::longsession::second(elapsed.as_secs_f64(), fps, gpu, draws);
+        crate::lamp_maps::second();
         // The player's warning when Windows is almost out of commit (one query a second).
         crate::low_commit::second();
         // Why frame generation, asked for, shows nothing.

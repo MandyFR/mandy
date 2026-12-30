@@ -471,14 +471,17 @@ mod tests {
         assert_eq!(rest + 2, UNANSWERED_MOST);
     }
 
-    /// In a process of its own, a device of the card taken away: the stall thread's look and a thread whose copy is
-    /// refused find it at the same moment, one of them reports it, once, with the reason the system gives.
+    /// In a process of its own, its device taken away: the stall thread's look and a thread whose copy is refused find it
+    /// at the same moment, one of them reports it, once, with the reason the system gives. (The layer's host is on the
+    /// software adapter for it; with `LEONIDA_TEST_LOSES_THE_CARD=1` on the card.)
     #[test]
-    #[ignore = "GPU: needs a D3D12 device, and removes its own; run only when no game is running"]
+    #[ignore = "removes the device of a process of its own"]
     fn a_lost_device_is_reported_once_from_a_stall() {
-        use windows::Win32::Graphics::Direct3D12::ID3D12Device5;
-        use windows::core::Interface;
+        use crate::cardwrite::tests::{loses_the_real_one, software_adapter, take_away};
         const CHILD: &str = "LEONIDA_TEST_LOST_DEVICE";
+        if !loses_the_real_one() && software_adapter().is_none() {
+            return;
+        }
         if std::env::var_os(CHILD).is_some() {
             crate::host::on_failure(|what| {
                 eprintln!("reported: {what}");
@@ -486,11 +489,12 @@ mod tests {
             });
             crate::ending::prepare(|what| eprintln!("noted: {what}"));
             lost(20, 7);
+            crate::host::ON_SOFTWARE.store(!loses_the_real_one(), std::sync::atomic::Ordering::Relaxed);
             let host = crate::host::host().expect("a D3D12 device");
             lost(21, 7);
             eprintln!("still there");
-            // SAFETY: this process's own device, which nothing else uses.
-            unsafe { host.device.cast::<ID3D12Device5>().expect("a device that can be removed").RemoveDevice() };
+            // (This process's own device, which nothing else uses.)
+            take_away(&host.device);
             let copy = std::thread::spawn(|| crate::host::fail(format_args!("a copy could not be sent")));
             lost(22, 7);
             let _ = copy.join();

@@ -1027,8 +1027,8 @@ fn the_game_ends_when_the_device_is_gone() {
     let device = crate::d3d::tests::software_device();
     ends_if_gone(&device, "a test's failure");
     println!("there: goes on");
-    // SAFETY: a device of this process alone, which has no other use for it.
-    unsafe { device.cast::<ID3D12Device5>().unwrap().RemoveDevice() };
+    // (A device of this process alone, which has no other use for it.)
+    crate::render::testgpu::take_away(&device);
     ends_if_gone(&device, "a test's failure");
     println!("gone: goes on");
 }

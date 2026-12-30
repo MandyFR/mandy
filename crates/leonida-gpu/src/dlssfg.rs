@@ -74,7 +74,7 @@
 //! [`offered`] says why; unless one is named, the other generates if it
 //! can ([`pick`]), and with one named there is no frame generation. NGX
 //! refusing DLSS's feature for any size or format ([`refused_at_any_size`])
-//! gives DLSS up the same way: unless a generator is named, FSR takes over.
+//! gives DLSS up the same way: unless another generator is named, FSR takes over.
 //! Any other feature a generator refuses to make is not asked of it again
 //! for the same picture, render size and flags; it steps aside meanwhile,
 //! and the other does not take over.
@@ -274,6 +274,12 @@ fn choose(named: u32, can: impl Fn(Generator) -> bool) -> Generator {
     }
 }
 
+/// Whether another generator does it where the one meant cannot ([`choose`]):
+/// none is named, or DLSS is.
+fn others_stand_in(named: u32) -> bool {
+    !matches!(named, 2..=4)
+}
+
 /// The rule of [`wanted`]: the generator [`choose`] picks, and the frames
 /// it generates to each of the title's for `count` asked: none where it
 /// does not generate (`generates`: the most it does, as [`generates`]). A
@@ -443,6 +449,9 @@ pub fn status() -> String {
     if !crate::dlss::on() {
         return needs_upscaler();
     }
+    if makes_none(generator, running(), REFUSES.load(Relaxed)) {
+        return leonida_core::i18n::format("status.not_there", &[&generator.name()]);
+    }
     let count = asked.min(most);
     let mut said = if (running(), generated_each()) != (Some(generator), count) {
         leonida_core::i18n::format("status.fg_next_present", &[&generator.name()])
@@ -458,6 +467,10 @@ pub fn status() -> String {
         said.push(' ');
         said.push_str(&leonida_core::i18n::format("status.fg_most", &[&(most + 1)]));
     }
+    if let Some(note) = instead(asked_generator(), generator) {
+        said.push(' ');
+        said.push_str(&note);
+    }
     if generator == Generator::Dlss {
         for note in [crate::slfg::note(), crate::mfg::status_note()].into_iter().flatten() {
             said.push(' ');
@@ -465,6 +478,18 @@ pub fn status() -> String {
         }
     }
     said
+}
+
+/// For the menu: `generator` is in use, and refuses the pictures there are now.
+fn makes_none(generator: Generator, running: Option<Generator>, refuses: bool) -> bool {
+    refuses && running == Some(generator)
+}
+
+/// For the menu: DLSS is named in the settings, and `generator` generates
+/// because DLSS cannot here ([`choose`]).
+fn instead(named: u32, generator: Generator) -> Option<String> {
+    (named == 1 && generator != Generator::Dlss)
+        .then(|| leonida_core::i18n::format("status.fg_instead", &[&Generator::Dlss.name(), &generator.name()]))
 }
 
 /// The version of FSR frame generation that runs: the one AMD's runtime
@@ -579,6 +604,9 @@ pub(crate) fn ours_generates() -> bool {
 /// with a presenting side too while generation is paused ([`PAUSED_EACH`]).
 static GENERATED_EACH: AtomicU32 = AtomicU32::new(0);
 static RUNNING: AtomicU32 = AtomicU32::new(0);
+/// The generator in use refuses pictures of the size and format there are now
+/// ([`Presenting::refused`]): none is generated.
+static REFUSES: AtomicBool = AtomicBool::new(false);
 /// While generation is paused ([`idle`], `LEONIDA_FG_PAUSE_IDLE`): the
 /// count in use before it, which [`GENERATED_EACH`] takes again at the next
 /// frame with inputs; 0 while it is not paused. Changed under the lock of
@@ -2924,10 +2952,10 @@ fn take_refusal(
     }
 }
 
-/// Whether FSR generating now is FSR taking over from DLSS: no generator was
-/// named (`asked` 0, see [`ASKED_GENERATOR`]) and DLSS was given up.
+/// Whether FSR generating now is FSR taking over from DLSS: no generator but
+/// DLSS was named (`asked`: as [`ASKED_GENERATOR`]) and DLSS was given up.
 fn takes_over_from_dlss(asked: u32, generator: Generator, dlss_gave_up: bool) -> bool {
-    asked == 0 && generator == Generator::Fsr && dlss_gave_up
+    others_stand_in(asked) && generator == Generator::Fsr && dlss_gave_up
 }
 
 // Giving DLSS frame generation up at a refusal for any size follows the
@@ -2950,7 +2978,7 @@ fn refused_at_any_size(result: u32) -> bool {
 
 /// Gives DLSS up in `slots` (as [`GAVE_UP`]) where NGX's `result` for
 /// making its feature refuses it at any size ([`refused_at_any_size`]):
-/// unless a generator is named, FSR then takes over ([`pick`]). True where
+/// unless another generator is named, FSR then takes over ([`pick`]). True where
 /// this call gave it up.
 fn give_up_refused(
     slots: &[OnceLock<String>; 4],
@@ -3303,7 +3331,7 @@ fn give_up_in(
     let why = why.to_string();
     let now = slots[generator.index()].set(why.clone()).is_ok();
     if now {
-        let named = ASKED_GENERATOR.load(Relaxed) != 0;
+        let named = !others_stand_in(ASKED_GENERATOR.load(Relaxed));
         tracing::error!(
             "{}",
             give_up_line(generator, &why, named, to_try().as_deref())
@@ -3313,8 +3341,8 @@ fn give_up_in(
 }
 
 /// The line that says `generator` is given up for the run: why, what
-/// follows (`named`: a generator was asked for by name, so no other takes
-/// over) and, on a line of its own, what to try.
+/// follows (`named`: one other than DLSS was asked for by name, so no other
+/// takes over) and, on a line of its own, what to try.
 fn give_up_line(generator: Generator, why: &str, named: bool, to_try: Option<&str>) -> String {
     let after = if named {
         "the title's frames are presented as they are"
@@ -3353,8 +3381,8 @@ fn to_try(
     (generator == Generator::Dlss).then(|| {
         format!(
             "another version of nvngx_dlssg.dll in {} ({}), or another generator: \
-             LEONIDA_FRAME_GENERATOR=fsr, mvfg or ditto, or the layer's menu (with none named, FSR takes over where it \
-             can)",
+             LEONIDA_FRAME_GENERATOR=fsr, mvfg or ditto, or the layer's menu (with none or DLSS named, FSR takes \
+             over where it can)",
             models_place(folder_named),
             dlssg_version()
         )
@@ -3364,7 +3392,7 @@ fn to_try(
 #[cfg(test)]
 mod give_up_tests {
     use super::{
-        FAILURES_TO_GIVE_UP, Generator, failures_in_a_row, give_up_line, gives_up,
+        FAILURES_TO_GIVE_UP, Generator, choose, failures_in_a_row, give_up_line, gives_up, instead, makes_none, others_stand_in,
         refused_at_any_size, result_text, takes_over_from_dlss, to_try,
         give_up_refused, named_generator, pick, refusal_to_try, take_refusal,
     };
@@ -3386,6 +3414,25 @@ mod give_up_tests {
                 Generator::Dlss => 3,
                 _ => 1,
             })
+        }
+    }
+
+    #[test]
+    fn a_generator_that_refuses_the_pictures_is_said_to_make_none() {
+        for generator in Generator::ALL {
+            assert!(makes_none(generator, Some(generator), true), "{}", generator.name());
+            // It takes them; it is not in use yet; or none is.
+            assert!(!makes_none(generator, Some(generator), false) && !makes_none(generator, None, true));
+        }
+        assert!(!makes_none(Generator::Fsr, Some(Generator::Dlss), true), "what the one before refused is not its own");
+    }
+
+    #[test]
+    fn the_menu_says_who_generates_in_place_of_a_named_dlss() {
+        let said = instead(1, Generator::Fsr).unwrap();
+        assert!(said.contains("DLSS") && said.contains("FSR") && !said.contains('{'), "{said}");
+        for (named, generator) in [(1, Generator::Dlss), (0, Generator::Fsr), (2, Generator::Fsr), (3, Generator::Mvfg)] {
+            assert_eq!(instead(named, generator), None, "{named}");
         }
     }
 
@@ -3573,13 +3620,19 @@ mod give_up_tests {
     }
 
     #[test]
-    fn fsr_takes_over_only_where_none_is_named_and_dlss_was_given_up() {
+    fn fsr_takes_over_only_where_no_other_is_named_and_dlss_was_given_up() {
         assert!(takes_over_from_dlss(0, Generator::Fsr, true));
+        assert!(takes_over_from_dlss(1, Generator::Fsr, true));
         // DLSS still there, or FSR named, or DLSS named: no take-over.
         assert!(!takes_over_from_dlss(0, Generator::Fsr, false));
         assert!(!takes_over_from_dlss(2, Generator::Fsr, true));
         assert!(!takes_over_from_dlss(1, Generator::Dlss, true));
         assert!(!takes_over_from_dlss(0, Generator::Dlss, true));
+        // What the lines say is what [`choose`] does.
+        for named in 0..=5 {
+            let fsr_instead = named != 2 && choose(named, |generator| generator != Generator::Dlss) == Generator::Fsr;
+            assert_eq!(others_stand_in(named), fsr_instead, "{named}");
+        }
     }
 
     #[test]
@@ -3596,12 +3649,12 @@ mod give_up_tests {
     }
 
     #[test]
-    fn a_refusal_at_any_size_says_fsr_may_take_over_only_where_none_is_named() {
+    fn a_refusal_at_any_size_says_fsr_may_take_over_only_where_no_other_is_named() {
         let why = "NGX would not make the feature (0xbad00001 (FeatureNotSupported: a reason))";
         let auto = give_up_line(Generator::Dlss, why, false, None);
         assert!(auto.starts_with("DLSS frame generation is off for the rest of the run: NGX would not make"));
         assert!(auto.ends_with("the other generator takes over where it can"), "{auto}");
-        let named = give_up_line(Generator::Dlss, why, true, None);
+        let named = give_up_line(Generator::Mvfg, why, true, None);
         assert!(named.ends_with("the title's frames are presented as they are"), "{named}");
     }
 
@@ -3636,7 +3689,7 @@ mod give_up_tests {
             "{said}"
         );
         assert!(
-            said.contains("with none named, FSR takes over where it can"),
+            said.contains("with none or DLSS named, FSR takes over where it can"),
             "{said}"
         );
         assert!(
@@ -3678,8 +3731,8 @@ mod give_up_tests {
             "FSR frame generation is off for the rest of the run: no fence; the other generator takes over where it can"
         );
         assert_eq!(
-            give_up_line(Generator::Dlss, "no fence", true, None),
-            "DLSS frame generation is off for the rest of the run: no fence; the title's frames are presented as they are"
+            give_up_line(Generator::Fsr, "no fence", true, None),
+            "FSR frame generation is off for the rest of the run: no fence; the title's frames are presented as they are"
         );
     }
 
@@ -3775,8 +3828,7 @@ fn switch(
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(
                 "frame generation: FSR takes over from DLSS, given up for the run ({}); \
-                 with a generator named (LEONIDA_FRAME_GENERATOR, the layer's menu) none takes over, \
-                 and LEONIDA_FRAME_GENERATOR=dlss would give no frame generation",
+                 with another than DLSS named (LEONIDA_FRAME_GENERATOR, the layer's menu) none takes over",
                 dlss_gave_up.map_or("", String::as_str)
             );
         }
@@ -4120,7 +4172,9 @@ pub(crate) fn present(
             }
         },
     };
-    if p.refused == Some(wanted) {
+    let refuses = p.refused == Some(wanted);
+    REFUSES.store(refuses, Relaxed);
+    if refuses {
         return aside(p, failed);
     }
     // (Known once its context is made: from the second frame on, and then the pictures are made once more.)

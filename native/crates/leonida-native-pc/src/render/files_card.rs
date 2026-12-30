@@ -95,6 +95,25 @@ const FLYING: usize = 3;
 /// Where the card wants a level's rows to begin.
 const PLACEMENT: u64 = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64;
 const PITCH: u32 = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+// Origin: NOTICE.md.
+const NEW_TEXTURE_BUDGET: Duration = Duration::from_millis(4);
+
+fn new_texture_budget() -> Option<Duration> {
+    static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let value = std::env::var("LEONIDA_NATIVE_FILES_NEW_MS").unwrap_or_default();
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("off") {
+            return None;
+        }
+        match value.parse::<u64>() {
+            Ok(0) => None,
+            Ok(ms) => Some(Duration::from_millis(ms)),
+            Err(_) => Some(NEW_TEXTURE_BUDGET),
+        }
+    })
+}
+
 /// How long the worker sleeps when there is nothing to do, and how often it tidies up.
 const NAP: Duration = Duration::from_millis(100);
 const TIDY: Duration = Duration::from_millis(250);
@@ -469,17 +488,26 @@ impl Tex {
 
     /// Where it lies now; it is made if it was not. `None`: the card would not, or an upload into it failed.
     pub(super) fn there(&self) -> Option<Arc<Made>> {
+        self.there_paced(None).ok().flatten()
+    }
+
+    /// An error leaves a new texture untouched for a later frame.
+    fn there_paced(&self, mut pace: Option<&mut NewTextures>) -> Result<Option<Arc<Made>>, ()> {
         if self.failed() {
-            return None;
+            return Ok(None);
         }
         let mut made = lock(&self.made);
         if self.failed() {
-            return None;
+            return Ok(None);
         }
         if let Stand::New = *made {
-            *made = self.make(None).map_or(Stand::Failed, Stand::There);
+            if let Some(pace) = pace.as_deref_mut() {
+                pace.refresh();
+            }
+            let created = self.make(None, pace)?;
+            *made = created.map_or(Stand::Failed, Stand::There);
         }
-        if let Stand::There(m) = &*made { Some(m.clone()) } else { None }
+        Ok(if let Stand::There(m) = &*made { Some(m.clone()) } else { None })
     }
 
     /// Bytes of its memory (0 while it has none, or after its upload failed).
@@ -490,10 +518,20 @@ impl Tex {
         if let Stand::There(m) = &*lock(&self.made) { m.place.bytes } else { 0 }
     }
 
-    /// `moves`: it lies somewhere already.
-    fn make(&self, moves: Option<Moves>) -> Option<Arc<Made>> {
+    /// An error means this creation can wait. `moves`: it lies somewhere already.
+    fn make(&self, moves: Option<Moves>, pace: Option<&mut NewTextures>) -> Result<Option<Arc<Made>>, ()> {
         let began = Instant::now();
-        let made = self.placed(moves).map_err(|why| self.card.failed(&format!("a texture of a file's: {why}"))).ok().flatten();
+        let shape = spares::shape(&self.desc);
+        let made = if !matches!(moves, Some(Moves::Away(Some(_))))
+            && let Some((resource, place)) = self.card.again(&shape, &self.me)
+        {
+            Some(Made { card: self.card.clone(), resource, place, shape })
+        } else {
+            if pace.as_ref().is_some_and(|p| p.full()) {
+                return Err(());
+            }
+            self.placed(shape, moves, pace).map_err(|why| self.card.failed(&format!("a texture of a file's: {why}"))).ok().flatten()
+        };
         let c = &self.card.counts;
         c.making.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         slow::spent(On::Making, began.elapsed());
@@ -502,22 +540,19 @@ impl Tex {
             c.alive.fetch_add(1, Relaxed);
             c.alive_bytes.fetch_add(m.place.bytes, Relaxed);
         }
-        made.map(Arc::new)
+        Ok(made.map(Arc::new))
     }
 
     /// None: it only moves together with others, and there is no room for it.
-    fn placed(&self, moves: Option<Moves>) -> Result<Option<Made>, String> {
+    fn placed(&self, shape: Shape, moves: Option<Moves>, pace: Option<&mut NewTextures>) -> Result<Option<Made>, String> {
         let device = &self.card.device;
-        let shape = spares::shape(&self.desc);
-        if !matches!(moves, Some(Moves::Away(Some(_))))
-            && let Some((resource, place)) = self.card.again(&shape, &self.me)
-        {
-            return Ok(Some(Made { card: self.card.clone(), resource, place, shape }));
-        }
-        let (kind, bytes, desc) = self.card.sizes.of(&self.desc, self.finest <= STEP[1], sizes_known(), |desc| {
-            // SAFETY: a plain query.
-            unsafe { device.GetResourceAllocationInfo2(0, 1, desc, None) }
-        });
+        let (kind, bytes, desc) =
+            self.card
+                .sizes
+                .of(&self.desc, self.finest <= STEP[1], sizes_known(), |desc| {
+                    // SAFETY: a plain query.
+                    unsafe { device.GetResourceAllocationInfo2(0, 1, desc, None) }
+                });
         if bytes == u64::MAX {
             return Err(format!("{:?}: no texture of a card's", self.desc));
         }
@@ -525,7 +560,11 @@ impl Tex {
         let mut made: Option<ID3D12Resource> = None;
         let casts = (!self.casts.is_empty()).then_some(&self.casts[..]);
         // SAFETY: a stretch of a heap of ours that nobody else has; the description and the list live for the call.
+        let began = pace.as_ref().map(|_| Instant::now());
         let created = unsafe { device.CreatePlacedResource2(&heap, place.at, &desc, D3D12_BARRIER_LAYOUT_COMMON, None, casts, &mut made) };
+        if let Some((pace, began)) = pace.zip(began) {
+            pace.spent += began.elapsed();
+        }
         match (created, made) {
             (Ok(()), Some(resource)) => Ok(Some(Made { card: self.card.clone(), resource, place, shape })),
             (created, _) => {
@@ -816,6 +855,8 @@ impl Job {
 struct Jobs {
     first: VecDeque<Job>,
     rest: VecDeque<Job>,
+    /// A paced list can return jobs to the front. Promotion retries after it has returned them.
+    recording: bool,
 }
 
 impl Jobs {
@@ -1789,6 +1830,9 @@ impl Card {
     pub(super) fn first(&self, mut wanted: impl FnMut(u64) -> bool) -> bool {
         let found = {
             let Some(mut jobs) = self.jobs.free() else { return false };
+            if jobs.recording {
+                return false;
+            }
             let mut goes = vec![false; jobs.rest.len()];
             let (mut handles, mut textures) = (Vec::new(), Vec::new());
             for (job, goes) in jobs.rest.iter().zip(&mut goes).rev() {
@@ -1837,9 +1881,7 @@ impl Card {
     ///
     /// Every handle's jobs stay in their order, and one behind the job that fills its texture. (A finer level's older texture was filled for the same
     /// handle.) Whoever calls this lets [`Card::next`] have its turn in between, so finer levels wait for one such list at the most.
-    fn ahead(&self) -> Vec<Job> {
-        let mut all = self.jobs.lock();
-        let jobs = &mut all.rest;
+    fn ahead(&self, jobs: &mut VecDeque<Job>) -> Vec<Job> {
         // (Mostly there is no such thing.)
         if !self.goes_ahead || jobs.len() < 2 || jobs.iter().filter(|j| j.kept.is_some()).map(Job::bytes).sum::<u64>() < AHEAD {
             return Vec::new();
@@ -1883,10 +1925,7 @@ impl Card {
 
     /// Jobs for the next list, in their order. Without barriers it ends before one that takes levels from a texture the list fills itself: what a list handed
     /// in before has written is there. (One that [`Card::ahead`] chose has no such job.)
-    fn next(&self) -> Vec<Job> {
-        let mut jobs = self.jobs.lock();
-        let Jobs { first, rest } = &mut *jobs;
-        let jobs = if first.is_empty() { rest } else { first };
+    fn next(&self, jobs: &mut VecDeque<Job>) -> Vec<Job> {
         let (mut n, mut bytes) = (0, 0);
         let mut filled = HashSet::new();
         while n < jobs.len().min(MANY) && bytes < AT_ONCE {
@@ -2204,6 +2243,30 @@ fn fill_captures(card: &Card, list: &ID3D12GraphicsCommandList7, captures: &[(Ca
     }
 }
 
+#[derive(Default)]
+struct NewTextures {
+    frame: u64,
+    since: Option<Instant>,
+    limit: Duration,
+    spent: Duration,
+}
+
+impl NewTextures {
+    fn refresh(&mut self) {
+        self.turn(super::frames::now(), Instant::now());
+    }
+
+    fn turn(&mut self, frame: u64, now: Instant) {
+        if self.frame != frame || self.since.is_none_or(|since| now.duration_since(since) >= NAP) {
+            (self.frame, self.since, self.spent) = (frame, Some(now), Duration::ZERO);
+        }
+    }
+
+    fn full(&self) -> bool {
+        self.spent >= self.limit
+    }
+}
+
 /// The thread that sends textures to the card and says when they are there.
 #[derive(Default)]
 pub(super) struct Worker {
@@ -2212,14 +2275,22 @@ pub(super) struct Worker {
     tidied: Option<Instant>,
     /// The last list was one of [`Card::ahead`].
     went_ahead: bool,
+    new_textures: NewTextures,
+    deferred: bool,
 }
 
 impl Worker {
     /// Sends what is to be sent, and gives `done` every job the card is through with, in their order. Whether it tidied up.
     pub(super) fn turn(&mut self, card: &Card, done: &mut dyn FnMut(Done)) -> bool {
+        let budget = new_texture_budget().filter(|_| super::frames::world_drawn());
+        self.turn_with_budget(card, done, budget)
+    }
+
+    fn turn_with_budget(&mut self, card: &Card, done: &mut dyn FnMut(Done), budget: Option<Duration>) -> bool {
         // (What the card is through with makes room for more. A card that is gone says it is through with everything.)
         // SAFETY: a plain query.
         self.land(card, unsafe { card.fence.GetCompletedValue() }, done);
+        self.deferred = false;
         while self.flights.len() < FLYING + usize::from(!card.jobs.lock().first.is_empty()) {
             // (Snapshots of evicted textures go ahead of the rest, so their VRAM comes back soon.)
             let first_jobs = !card.jobs.lock().first.is_empty();
@@ -2270,16 +2341,62 @@ impl Worker {
                 }
                 continue;
             }
-            let hurried = !card.jobs.lock().first.is_empty();
-            let mut jobs = if self.went_ahead || hurried { Vec::new() } else { card.ahead() };
-            self.went_ahead = !jobs.is_empty();
+            let (mut jobs, paced) = {
+                let mut queue = card.jobs.lock();
+                let hurried = !queue.first.is_empty();
+                let mut jobs = if self.went_ahead || hurried {
+                    Vec::new()
+                } else {
+                    card.ahead(&mut queue.rest)
+                };
+                self.went_ahead = !jobs.is_empty();
+                if jobs.is_empty() {
+                    jobs = card.next(if hurried {
+                        &mut queue.first
+                    } else {
+                        &mut queue.rest
+                    });
+                }
+                let paced = budget.is_some() && !hurried && !jobs.is_empty();
+                queue.recording = paced;
+                (jobs, paced)
+            };
             if jobs.is_empty() {
-                jobs = card.next();
+                break;
+            }
+            if let Some(limit) = budget.filter(|_| paced) {
+                self.new_textures.limit = limit;
+                let mut waiting = HashSet::new();
+                let mut unfilled = HashSet::new();
+                let deferred: Vec<_> = jobs
+                    .extract_if(.., |job| {
+                        let blocked = waiting.contains(&job.handle)
+                            || unfilled.contains(&Arc::as_ptr(&job.into))
+                            || job
+                                .kept
+                                .as_ref()
+                                .is_some_and(|(old, _)| unfilled.contains(&Arc::as_ptr(old)));
+                        let goes = !blocked
+                            && (job.kept.is_some()
+                                || !job.fills()
+                                || job.into.there_paced(Some(&mut self.new_textures)).is_ok());
+                        if !goes {
+                            waiting.insert(job.handle);
+                            unfilled.insert(Arc::as_ptr(&job.into));
+                        }
+                        !goes
+                    })
+                    .collect();
+                self.deferred |= !deferred.is_empty();
+                let mut queue = card.jobs.lock();
+                for job in deferred.into_iter().rev() {
+                    queue.rest.push_front(job);
+                }
+                queue.recording = false;
             }
             if jobs.is_empty() {
                 break;
             }
-            // (What cannot be sent is over as well: its handle must not wait for it.)
             let mut held = Vec::new();
             match self.record(card, |list| {
                 fill(card, list, &jobs, &mut held);
@@ -2354,7 +2471,7 @@ impl Worker {
             if why == Moves::Together && !card.closes(old.place) {
                 continue;
             }
-            let Some(new) = t.make(Some(why)) else {
+            let Some(new) = t.make(Some(why), None).ok().flatten() else {
                 if why == Moves::Together {
                     card.goes_on(old.place);
                 }
@@ -2538,8 +2655,13 @@ impl Worker {
             // SAFETY: our fence and event.
             let _ = unsafe { card.fence.SetEventOnCompletion(f.value, card.woken[1].0) };
         }
+        let nap = if self.deferred {
+            Duration::from_millis(4)
+        } else {
+            NAP
+        };
         // SAFETY: our events.
-        unsafe { WaitForMultipleObjects(&[card.woken[0].0, card.woken[1].0], false, NAP.as_millis() as u32) };
+        unsafe { WaitForMultipleObjects(&[card.woken[0].0, card.woken[1].0], false, nap.as_millis() as u32) };
     }
 }
 
@@ -3523,6 +3645,69 @@ mod tests {
         assert!(back_step(moving, 0, much, ForBack::of(room, room, true, false)).is_none(), "asked never to stop");
     }
 
+    #[test]
+    fn new_texture_budget_preserves_order_and_lets_urgent_work_through() {
+        let gpu = Gpu::software();
+        let card = Card::new(&gpu.device).unwrap();
+        let key = described(3, 64, 64, 1, 1, 28);
+        let layout = tiles::layout(&key).unwrap();
+        let texture = || Tex::new(&card, &key, &layout, 0);
+        let chunk = card.room(16, true).unwrap().0;
+        let send = |handle, into, fills| {
+            let uploads = if fills {
+                vec![Upload {
+                    chunk: chunk.clone(),
+                    parts: Vec::new(),
+                    bytes: 16,
+                    blocks: Vec::new(),
+                }]
+            } else {
+                Vec::new()
+            };
+            card.send(Job {
+                handle,
+                into,
+                uploads,
+                kept: None,
+                since: Instant::now(),
+            });
+        };
+        let (first, later, hit, next) = (texture(), texture(), texture(), texture());
+        assert!(hit.there().is_some() && later.there().is_some());
+        send(1, first.clone(), true);
+        send(1, later, false);
+        send(2, hit, false);
+        send(3, next.clone(), true);
+        let mut worker = Worker::default();
+        worker
+            .new_textures
+            .turn(super::super::frames::now(), Instant::now() + NAP);
+        worker.new_textures.spent = NEW_TEXTURE_BUDGET;
+        // Turning the budget off exercises the old unrestricted selection with the same test.
+        let budget = new_texture_budget().map(|_| NEW_TEXTURE_BUDGET);
+        worker.turn_with_budget(&card, &mut |_| {}, budget);
+        assert!(worker.deferred);
+        assert_eq!(
+            card.jobs
+                .lock()
+                .rest
+                .iter()
+                .map(|j| j.handle)
+                .collect::<Vec<_>>(),
+            [1, 1, 3]
+        );
+        assert_eq!(first.bytes(), 0);
+        assert!(card.first(|handle| handle == 1));
+        worker.turn_with_budget(&card, &mut |_| {}, budget);
+        assert!(first.bytes() > 0);
+        assert_eq!(next.bytes(), 0);
+
+        // A stopped frame also gives the worker another turn without a signal.
+        worker.new_textures.since = Some(Instant::now() - NAP);
+        worker.turn_with_budget(&card, &mut |_| {}, budget);
+        assert!(next.bytes() > 0);
+    }
+
     /// Lists that go before finer levels: nothing is lost or done twice, every handle's jobs keep their order, one that shows another's texture stays
     /// behind what fills it, and what is left keeps its order.
     #[test]
@@ -3560,14 +3745,14 @@ mod tests {
             let of = |j: &Job| sent.iter().position(|s| s.4 == j.since).unwrap();
             let mut order = Vec::new();
             while !card.jobs.lock().none() {
-                let list = card.ahead();
+                let list = card.ahead(&mut card.jobs.lock().rest);
                 assert!(on || list.is_empty());
                 lists += usize::from(!list.is_empty());
                 assert!(list.iter().all(|j| sent[of(j)].3), "seed {seed}: finer levels go ahead");
                 assert!(list.iter().map(Job::bytes).sum::<u64>() < AT_ONCE + (13 << 20));
                 order.extend(list.iter().map(of));
                 assert!(card.jobs.lock().rest.iter().map(of).is_sorted(), "seed {seed}");
-                order.extend(card.next().iter().map(of));
+                order.extend(card.next(&mut card.jobs.lock().rest).iter().map(of));
                 assert!(card.jobs.lock().rest.iter().map(of).is_sorted(), "seed {seed}");
             }
             let mut place = vec![usize::MAX; sent.len()];
@@ -3812,7 +3997,7 @@ mod tests {
             }
             let mut at = 0;
             while !card.jobs.lock().none() {
-                let list = card.next();
+                let list = card.next(&mut card.jobs.lock().rest);
                 let mine = &want[at..at + list.len()];
                 assert!(!mine.is_empty() && list.iter().zip(mine).all(|(j, w)| j.handle == w.0), "seed {seed}: in turn");
                 let builds = |(n, w): (usize, &(u64, Option<*const Tex>, Option<*const Tex>, u64))| w.2.is_some() && want[at..at + n].iter().any(|f| f.1 == w.2);

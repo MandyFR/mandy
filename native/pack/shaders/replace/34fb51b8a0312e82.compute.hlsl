@@ -23,6 +23,7 @@
 // the root signature; here `open_views` takes each from the descriptor heap by the title's table lists,
 // as a translated program does.
 // The reflection history's sign test is an earlier port's (`emit/lower/reflection_color.rs`).
+// Not the title's: what light_nearby.hlsli says, and that the history keeps its weight where no direction is compared.
 
 #include "view_heap_layout.hlsli"
 
@@ -447,7 +448,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float4 tapHist = (float4)(gPrevMeta & 15u);
 
         float4 disocc = select(tapClass == surfaceClass, saturate(relDz * depthRejScale), 1.0f);
-        float accNormalConf = 0.0f;
+        // Where nothing is compared below (the parameter is 0 at the lowest setting of the indirect light) the history keeps
+        // its weight. The title leaves 0 here, and every frame of that setting then starts from nothing: grain that crawls.
+        float accNormalConf = 1.0f;
 
         if (normalRejParam > 0.0f)
         {

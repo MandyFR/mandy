@@ -193,12 +193,14 @@ mod tests {
 
         let (stopped_tx, stopped_rx) = mpsc::channel();
         let first_stopped = stopped_tx.clone();
+        // (Either of the two may be the one that stops it.)
+        let second_writes = writes_tx.clone();
         let first = std::thread::spawn(move || {
             stop_with(|_, _| writes_tx.send("stop").unwrap());
             first_stopped.send(()).unwrap();
         });
         let second = std::thread::spawn(move || {
-            stop_with(|_, _| {});
+            stop_with(move |_, _| second_writes.send("stop").unwrap());
             stopped_tx.send(()).unwrap();
         });
         let returned_while_telling = stopped_rx.recv_timeout(Duration::from_millis(100)).is_ok();

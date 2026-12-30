@@ -40,7 +40,12 @@ const PACK: &str = "render.pack";
 /// twenty compute programs run as whole console waves, as in the usual engine, and the six that cull far trees keep all of them;
 /// thirteen programs keep the shape of what they show on a picture wider than 16:9, and one leaves the interface's alpha alone in the opening credits;
 /// our own programs are exact on AMD's cards, and one of the fog is the translation, with exact floats, on the RX 9000 ones.)
-const PACK_IS: u32 = 5;
+/// (6: on NVIDIA's cards the mesh programs, too, read the constants of their tables at rows the driver does not know; a second program of the fog, which rain
+/// is said to ask for, has exact floats on the RX 9000 cards; four of the lamps' shadows no longer read what other lanes have
+/// not written yet; the reflections fade out on half-rough floors without a grain that stands still, and
+/// the indirect light is gathered over the frames at the lowest setting too; on AMD's cards three programs, painted weapons among them, no longer open
+/// the heap's last view; what water mirrors takes no light that no ray wrote.)
+const PACK_IS: u32 = 6;
 /// What spares the driver of one kind of card (the word begins so), by the switch of the converter that takes it off and its name here; for every card
 /// (no word) what a player may not want in the picture. `make-pack` reads the switches itself; a pack made with one off is another pack ([`without`]).
 const SPARED: &[(&str, &str, &str)] = &[
@@ -56,6 +61,7 @@ const SPARED: &[(&str, &str, &str)] = &[
     ("amd-", "LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS", "-exact"),
     ("amd-64-later", "LEONIDA_NATIVE_SHADER_FOG_TRANSLATED", "-fog"),
     ("amd-64-later", "LEONIDA_NATIVE_SHADER_FOG_EXACT", "-floats"),
+    ("nvidia-", "LEONIDA_NATIVE_SHADER_MESH_ROWS", "-rows"),
     ("", "LEONIDA_NATIVE_SHADER_CABLES", "-cables"),
 ];
 /// The kinds of card whose packs changed when nobody else's did: with which number, and what goes behind it for them. The last ones of a number stay
@@ -118,7 +124,7 @@ fn begin(exe: &Path, only_prepares: bool) -> Said<u8> {
     if somebody_plays(&at.data) {
         return Err("the game is running already".into());
     }
-    let card = render::enough()?;
+    let card = render::enough(|can| println!("native: {can}"))?;
     for why in &card.passed {
         println!("native: passed over: {why}");
     }
@@ -710,6 +716,9 @@ mod tests {
         assert_eq!(since("amd-64-later", ""), None);
         there("game amd-64-later 4");
         assert_eq!(since("amd-64-later", ""), Some(4));
+        // The number 5 these cards have had since is: only what number 6 changed is made anew.
+        there("game amd-64-later 5.1");
+        assert_eq!(since("amd-64-later", ""), Some(5));
         // Without what number 3 had for these cards last, more than number 4 is new.
         there("game amd-64-rdna2 3");
         assert_eq!(since("amd-64-rdna2", ""), None);
@@ -733,8 +742,8 @@ mod tests {
     #[test]
     fn a_switch_has_the_pack_made_again_for_its_own_cards() {
         let all = |value: &'static str| move |_: &str| Some(value.to_owned());
-        for kind in ["nvidia-32", "nvidia-32-without-rays", "other-32"] {
-            assert_eq!((without(kind, all("0")).as_str(), again(PACK_IS, kind), again(3, kind)), ("-cables", "", ""), "{kind}");
+        for (kind, off) in [("nvidia-32", "-rows-cables"), ("nvidia-32-without-rays", "-rows-cables"), ("other-32", "-cables")] {
+            assert_eq!((without(kind, all("0")).as_str(), again(PACK_IS, kind), again(3, kind)), (off, "", ""), "{kind}");
         }
         // Another number for the kinds of card whose packs changed alone.
         let cards = ["amd-64-rdna2", "amd-64-later-without-rays", "amd-64-rdna3", "intel-32"];

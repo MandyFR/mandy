@@ -956,6 +956,7 @@ impl Chain {
             Some(Err(why)) => streamline::retire(why),
             None => {}
         }
+        streamline::buffers_are_others();
         if let Some(chain) = Chain::of_intels(device, &factory, queue, window, size, format) {
             return Ok(chain);
         }
@@ -1088,7 +1089,12 @@ impl Out {
 
     /// `paced`: a thread of ours or Streamline sees to the time, and nobody waits here.
     fn present(&self, paced: bool) -> Result<(), String> {
-        let even = !paced && refresh::wait(&self.swap, frames::drawn());
+        let even = if paced {
+            refresh::elsewhere();
+            false
+        } else {
+            refresh::wait(&self.swap, frames::drawn())
+        };
         let interval = interval(paced, self.through && streamline::can_wait(), refresh::interval(), no_tears());
         let (interval, how) = match (interval, !even && self.past_refresh()) {
             (0, true) => (0, DXGI_PRESENT_ALLOW_TEARING),

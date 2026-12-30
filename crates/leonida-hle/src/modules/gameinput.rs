@@ -1666,22 +1666,26 @@ impl Hub {
         leonida_gpu::on_every_report(stats::report);
         leonida_gpu::queue::on_present(stats::presented);
         hub.poll();
-        std::thread::spawn(move || {
+        if let Err(why) = std::thread::Builder::new().spawn(move || {
             leonida_tracy::thread_name("gameinput: poll");
             super::placement::title_thread();
             loop {
                 std::thread::sleep(POLL);
                 hub.poll();
             }
-        });
-        std::thread::spawn(move || {
+        }) {
+            tracing::warn!("gameinput: could not start poll worker: {why}");
+        }
+        if let Err(why) = std::thread::Builder::new().spawn(move || {
             leonida_tracy::thread_name("gameinput: rumble");
             let mut aside: [PadAside; PADS] = Default::default();
             loop {
                 std::thread::sleep(POLL);
                 hub.rumble(&mut aside);
             }
-        });
+        }) {
+            tracing::warn!("gameinput: could not start rumble worker: {why}");
+        }
         hub
     }
 
@@ -3537,7 +3541,7 @@ mod host {
             static EMPTY: std::sync::Once = std::sync::Once::new();
             EMPTY.call_once(|| {
                 empty_slots();
-                std::thread::spawn(|| {
+                if let Err(why) = std::thread::Builder::new().spawn(|| {
                     leonida_tracy::thread_name("gameinput: empty slots");
                     let _ = EMPTY_SLOTS_THREAD.set(std::thread::current());
                     loop {
@@ -3553,7 +3557,9 @@ mod host {
                         }
                         empty_slots();
                     }
-                });
+                }) {
+                    tracing::warn!("gameinput: could not start empty slots worker: {why}");
+                }
             });
             if slot == 0 {
                 if super::playstation::mode() == super::playstation::Mode::Off {

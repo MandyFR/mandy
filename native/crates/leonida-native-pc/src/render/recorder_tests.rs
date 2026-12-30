@@ -12,7 +12,7 @@ use super::super::pipelines::Pipelines;
 use super::super::pipelines::tests::compiled;
 use super::super::records::Says;
 use super::super::resources::tests as api;
-use super::super::testgpu::Gpu;
+use super::super::testgpu::{Gpu, committed};
 use super::super::textures::{DEPTH, TARGET, UNORDERED};
 use super::*;
 
@@ -1955,6 +1955,30 @@ fn clears_copies_and_queries_do_what_the_engine_asks() {
     assert_eq!(d.count(|c| &c.copies), 13, "{}", d.r.line());
     d.rec.segment();
     d.quiet();
+}
+
+/// A vertex buffer where nobody has put any memory: the draw is told of one with nothing in it, in its place among the others, and not of so many bytes
+/// from address 0 on.
+#[test]
+fn a_vertex_buffer_without_memory_has_no_bytes() {
+    let Some(mut d) = Desk::new("nowhere", &[], &[]) else { return };
+    let of = |d: &mut Desk, address: u64| d.bytes_object(address, 10, 12);
+    let (good, lost) = (of(&mut d, HIGH), of(&mut d, super::super::space::SPAN));
+    d.set(at::VERTEX, [good, lost, good]);
+    d.set(at::VERTEX_COUNT, 3u32);
+    d.set(at::VERTEX_PLACE, [12u64, 12, 0x18 << 32 | 12]);
+    // SAFETY: the context is the test's own, and this is its thread. Nothing is drawn with what is set.
+    unsafe {
+        assert!(d.rec.begin());
+        let list = d.rec.list();
+        d.rec.vertex_buffers(&list);
+    }
+    let views: Vec<_> = d.rec.vertices.iter().map(|v| (v.BufferLocation, v.SizeInBytes, v.StrideInBytes)).collect();
+    // (16: `Desk::bytes_object` makes objects whose bytes begin that far behind their resource.)
+    let at = d.r.space.va(HIGH + 16);
+    assert!(at != 0);
+    assert_eq!(views, [(at, 120, 12), (0, 0, 0), (at + 0x18, 96, 12)]);
+    assert_eq!(d.r.whys.lock().unwrap().get("a vertex buffer without memory"), Some(&1));
 }
 
 /// Frames of a loading screen go by while another thread fills a list: what that may read stays until the card is through with it.

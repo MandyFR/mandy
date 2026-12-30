@@ -777,6 +777,15 @@ pub(crate) fn hashes<'a>(this: This) -> impl Iterator<Item = &'a str> {
     pipeline(this).shaders.iter().map(|shader| shader.hash.as_str())
 }
 
+/// The pixel program of `this`, if it has one: its hash and the console's container. None for none.
+pub(crate) fn pixel_program<'a>(this: This) -> Option<(&'a str, &'a [u8])> {
+    if this.is_null() {
+        return None;
+    }
+    let pixel = pipeline(this).shaders.iter().find(|shader| shader.stage == "pixel")?;
+    Some((&pixel.hash, pixel.container()))
+}
+
 /// A draw was recorded with a depth target of size `extent` (`make::note_draw_extent`).
 pub(crate) fn note_draw_extent(extent: u64) {
     make::note_draw_extent(extent);
@@ -786,6 +795,11 @@ pub(crate) fn note_draw_extent(extent: u64) {
 /// (`make::draws_geometry`): only such draws count for the render size.
 pub(crate) fn draws_geometry(this: This) -> bool {
     !this.is_null() && make::draws_geometry(&pipeline(this).host)
+}
+
+/// Whether `this` draws geometry whose nearer pixel wins (`make::nearer_wins`).
+pub(crate) fn nearer_wins(this: This) -> bool {
+    !this.is_null() && make::nearer_wins(&pipeline(this).host)
 }
 
 /// Whether a draw counts for the render size (`make::votes_for_render_size`).
@@ -936,6 +950,30 @@ pub(crate) fn listed_title_pipeline_for_test(key: &str) -> This {
         quad: OnceLock::new(),
         builder: false,
         shaders: Vec::new(),
+        bound: std::sync::atomic::AtomicBool::new(false),
+    }));
+    std::ptr::from_ref(pipeline).cast()
+}
+
+/// Leonida (tests): [`listed_title_pipeline_for_test`] with `container` for its pixel program, by the name `hash`, whose
+/// depth test the nearer pixel passes, or every one.
+#[cfg(test)]
+pub(crate) fn title_pipeline_of_a_pixel_program_for_test(key: &str, hash: &str, container: Vec<u8>, nearer_wins: bool) -> This {
+    let pipeline = Box::leak(Box::new(Pipeline {
+        object: Object::new(&FUNCTIONS),
+        packet: [0; 8],
+        host: make::refused_with_a_depth_test(key, nearer_wins),
+        quad: OnceLock::new(),
+        builder: false,
+        shaders: vec![Arc::new(Shader {
+            stage: "pixel",
+            hash: hash.to_owned(),
+            container,
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+            unpacked: OnceLock::new(),
+            quad_unpacked: OnceLock::new(),
+        })],
         bound: std::sync::atomic::AtomicBool::new(false),
     }));
     std::ptr::from_ref(pipeline).cast()

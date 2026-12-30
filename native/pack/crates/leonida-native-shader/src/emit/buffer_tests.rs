@@ -946,6 +946,81 @@ pub(super) mod gpu {
         assert_eq!(lowered(true, true, false).rooted_rows, vec![false; 5]);
     }
 
+    /// A mesh program on an NVIDIA host reads a table's constants at rows the driver does not know where asked, with the one zero its user data has,
+    /// so it binds the same with and without; on another host nothing is added.
+    #[test]
+    fn a_mesh_programs_rooted_constants_add_the_host_zero_on_nvidia() {
+        // s[12:15] = UAV (table entry 0), s[16:19] = the constant view (table entry 1); the table is user data 0, in s8.
+        let mut words = vec![s_mov_b32(9, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(12, 8));
+        let mut load = s_load_dwordx4(16, 8);
+        load[1] |= 32;
+        words.extend_from_slice(&load);
+        // Two dwords of row 1 and one of row 3 at fixed places, and one at an offset from s3.
+        for (dst, at) in [(20, 16), (21, 24), (22, 52)] {
+            let mut fixed = s_buffer_load_at(0x08, dst, 16, 125);
+            fixed[1] |= at;
+            words.extend_from_slice(&fixed);
+        }
+        words.extend_from_slice(&s_buffer_load_at(0x08, 23, 16, 3));
+        for k in 0..4u8 {
+            words.push(vop1(0x001, k, sgpr(20 + k)));
+            words.extend_from_slice(&buffer_store_dword(k, 12, u16::from(k) * 4));
+        }
+        words.push(S_ENDPGM);
+        let table = |kind, table_offset_dwords| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        };
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 }],
+            used: vec![table(ResourceType::Uav, 0), table(ResourceType::Cbv, 8)],
+            io: StageIo::Ms(crate::native::MeshIo {
+                outputs: Vec::new(),
+                clip_cntl: 0,
+                threads: 32,
+                max_vertices: 3,
+                max_primitives: 1,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let lowered = |nvidia: bool, asked: bool| {
+            lower::TEST_HOST_NVIDIA.set(Some(nvidia));
+            let parts = lower::Parts { native: &native, p: &p, st: &st, io: &io, res: &res, inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0 };
+            let lowered = lower::with_unknown_rows(asked, || lower::with_rooted(true, || lower::lower(&parts))).expect("lower");
+            lower::TEST_HOST_NVIDIA.set(None);
+            if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+                v.validate(&mut lowered.dxil.clone()).expect("DXIL validation failed");
+            }
+            lowered
+        };
+        let (with, without) = (lowered(true, true), lowered(true, false));
+        assert_eq!((with.rooted_rows, without.rooted_rows), (vec![true; 4], vec![false; 4]));
+        assert_ne!(with.dxil, without.dxil);
+        let binds = |l: &lower::Lowered| (format!("{:?}", l.user_data), l.root_cbvs.clone(), l.root_srvs.clone(), l.rooted.clone());
+        let words = |l: &lower::Lowered| l.user_data.iter().filter(|u| u.root == RootType::Other(super::super::USER_ZERO)).count();
+        assert_eq!(words(&lowered(true, true)), 1);
+        assert_eq!(binds(&lowered(true, true)), binds(&lowered(true, false)));
+        let (other, plain) = (lowered(false, true), lowered(false, false));
+        assert_eq!((words(&other), other.rooted_rows), (0, vec![false; 4]));
+        assert_eq!(other.dxil, plain.dxil);
+    }
+
     /// A constant view read from a fixed place of a table: through a root constant buffer where
     /// asked (`HostShader::rooted`), else through the table's list; both validate.
     #[test]

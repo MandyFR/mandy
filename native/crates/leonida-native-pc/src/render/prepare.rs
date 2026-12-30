@@ -15,9 +15,9 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
-use std::os::windows::process::CommandExt;
+use std::os::windows::{io::AsRawHandle, process::CommandExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -27,6 +27,10 @@ use leonida_time_left::{Countdown, Pace, Times, awake, step, tells};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectExtendedLimitInformation, SetInformationJobObject,
+};
 use windows::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
 };
@@ -633,6 +637,22 @@ fn crashed(ended: ExitStatus) -> bool {
     ended.code().is_some_and(|code| code as u32 == CARD_LOST || code as u32 >> 30 == 3 && !FROM_OUTSIDE.contains(&(code as u32)))
 }
 
+/// The compiler ends with its parent even if it is blocked inside the driver.
+fn compiler_job() -> windows::core::Result<Owned> {
+    // SAFETY: this unnamed job has a non-inheritable handle.
+    let job = Owned(unsafe { CreateJobObjectW(None, None)? });
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: the live job and the information structure match the requested class.
+    unsafe { SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, (&raw const limits).cast(), size_of_val(&limits) as u32)? };
+    Ok(job)
+}
+
+fn assign_compiler(job: &Owned, child: &Child) -> windows::core::Result<()> {
+    // SAFETY: both handles stay live for the call.
+    unsafe { AssignProcessToJobObject(job.0, HANDLE(child.as_raw_handle())) }
+}
+
 /// Has another process compile ([`compile_everything`]), and one more when that crashes ([`Runs`]). `look` gets how far it is, again and again, and says
 /// whether to go on. Then whether everything is finished that can be, and the files the driver and Windows have of it.
 fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(bool, Vec<String>), String> {
@@ -640,13 +660,20 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
     // SAFETY: a handle of this process that says no more than whether it still runs; one started from here on can have it.
     let own = Owned(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, true, std::process::id()) }.map_err(|e| format!("a handle of this process: {e}"))?);
     other.env(SHARED, format!("{},{}", sheet.memory.number(), own.number())).creation_flags(BELOW_NORMAL_PRIORITY_CLASS.0);
+    let job = compiler_job().inspect_err(|why| tracing::warn!("PC renderer: no compiler job: {why}")).ok();
     let mut start = move |fewer: u32| {
         other.env(FEWER, fewer.to_string());
         match log_beside("pipelines") {
             Some(log) => other.env("LEONIDA_NATIVE_LOG_FILE", log),
             None => other.env_remove("LEONIDA_NATIVE_LOG_FILE"),
         };
-        other.spawn().map_err(|e| format!("another process: {e}"))
+        let child = other.spawn().map_err(|e| format!("another process: {e}"))?;
+        if let Some(job) = &job
+            && let Err(why) = assign_compiler(job, &child)
+        {
+            tracing::warn!("PC renderer: could not assign the compiler to its job: {why}");
+        }
+        Ok::<_, String>(child)
     };
     let mut other = start(0)?;
     let ((mut heard, mut last), mut stopped, mut runs, mut hung) = ((Instant::now(), Far::default()), None::<Instant>, Runs::default(), false);

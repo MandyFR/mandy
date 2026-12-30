@@ -819,6 +819,9 @@ pub(crate) struct Read {
     /// texture what the twin holds ahead of the second (not where the
     /// other layout is UNDEFINED: nothing is held).
     twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
+    /// The entries that take a lamp's shadow map kept lit out of UNORDERED_ACCESS
+    /// (`crate::lamp_maps`), as in `twins`, with the title's texture: cleared there, in place of the copy back.
+    lit: Vec<(usize, crate::object::This, [u32; 6])>,
     /// With `LEONIDA_TWIN_READ_HOLD`: the places in `twins` of the entries
     /// that take a depth texture out of UNORDERED_ACCESS into a layout that
     /// holds reads alone ([`left_read_only`]).
@@ -863,6 +866,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.says.clear();
     read.zeroed.clear();
     read.twins.clear();
+    read.lit.clear();
     read.held.clear();
     read.unread = false;
     read.buffers.clear();
@@ -1122,7 +1126,11 @@ impl Read {
             // not there (`crate::resource::latetwin`).
             let used = twin_written(r);
             let [from, to] = r.layout;
-            if let Some(twin) = if used { crate::resource::twin_at(resource, twin_entered(r)) } else { late.there() } {
+            if late.is_kept_lit() {
+                if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+                    self.lit.push((at, resource, r.sub));
+                }
+            } else if let Some(twin) = if used { crate::resource::twin_at(resource, twin_entered(r)) } else { late.there() } {
                 if used {
                     twin.taken_into_use();
                 }
@@ -1868,6 +1876,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
             list.twin_out(&read.copies[*at], twin, *sub);
         }
+        for (at, resource, sub) in &read.lit {
+            crate::lamp_maps::light(list, *resource, &read.copies[*at], *sub);
+        }
         // (Left out entries would move the others' places, and one left out
         // may be what ends a picked texture's chain.)
         let zeros = !read.zeroed.is_empty();
@@ -1882,7 +1893,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             crate::passes::by(stats::SITE_TITLE);
             if zeros {
                 zeros::record_zeroed(&list.list, &mut read.kept, &mut read.textures, &read.zeroed);
-            } else if read.deep > 0 && read.twins.is_empty() {
+            } else if read.deep > 0 && read.twins.is_empty() && read.lit.is_empty() {
                 list.list.owe(&read.kept, &read.textures);
             } else {
                 list.list.barrier(&read.kept, &read.textures);
@@ -1906,6 +1917,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.textures.clear();
         read.copies.clear();
         read.twins.clear();
+        read.lit.clear();
         read.held.clear();
         read.orders_indirect
     })

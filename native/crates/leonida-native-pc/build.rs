@@ -222,6 +222,8 @@ const PROGRAMS: &[(&str, &str, &str, &str, &[&str])] = &[
     ("fgcar-5", "fgcar", "cs_6_0", "main", &["-DPASS=5"]),
     ("fgcar-6", "fgcar", "cs_6_0", "main", &["-DPASS=6"]),
     ("earlier_depth", "earlier_depth", "cs_6_0", "main", &[]),
+    // (Exact: it asks for light that is no number.)
+    ("fog_dots", "fog_dots", "cs_6_0", "main", &["-Gis"]),
     ("fog_even", "fog_even", "cs_6_0", "main", &[]),
     ("water_gather", "water_gather", "cs_6_0", "main", &[]),
     ("0e90505eff274aa4", "programs/0e90505eff274aa4.compute", "cs_6_6", "main", OF_THE_GAME),
