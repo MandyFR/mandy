@@ -1391,6 +1391,8 @@ The lines of the first commit that named somebody, with their numbers there. The
 `../crates/leonida-shader/src/emit/rayquery.rs`)
 
 - After WingVIn 0.1.17 (`246e034a`, `patches/windows/mesa.patch`, `ray_is_sound`, GPL-3.0-or-later): which rays the card is not given. There it is done in the driver.
+- The ends of a ray, and the largest of the numbers in place of each by itself (`SOUND_ENDS`): after larp (`github.com/larpcity/larp`, `d6aba2a66` and `e3f65345c`,
+  gamingwithhomie, GPL-3.0-or-later), which has it from KittenSX's guard in his version of RADV (Mesa, MIT).
 
 `crates/leonida-native-shader/src/emit/by_hash.rs` (`CABLES`)
 

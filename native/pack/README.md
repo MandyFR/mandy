@@ -83,9 +83,10 @@ What `bindings.rs` of `crates/leonida-native-pack` bridges:
 4. **Memory by address (`t254`, `u253`)**: not served here. Only the translations of ray programs ask for it, and for all 52 of those there is one of
    ours, which binds what its code declares and nothing else.
    For a card that traces no rays (`nvidia-32-without-rays`) each of ours that traces, 64 of them, is compiled once more with `no_rays.hlsli` in front:
-   every ray misses, no structure is bound, and the rest of what the program does stays. For AMD's cards each is compiled with `sound_rays.hlsli` in
-   front: a ray that comes from or goes to infinity, or goes nowhere, meets nothing and never reaches the card, for Radeon cards were lost at times
-   where the title traces such rays (`LEONIDA_NATIVE_SHADER_RAY_SOUND=0`: as it is for the others).
+   every ray misses, no structure is bound, and the rest of what the program does stays. For AMD's cards, and since version 6 for Intel's under Windows
+   (`intel-32`), each is compiled with `sound_rays.hlsli` in front: a ray that comes from or goes to infinity, or goes nowhere, meets nothing and never
+   reaches the card, for Radeon cards were lost at times where the title traces such rays (`LEONIDA_NATIVE_SHADER_RAY_SOUND=0`: as it is for the others).
+   Intel's builds have fast floats, so there the file looks at the ends of a ray too. The packs of all other kinds have the 64 as they were, byte for byte.
    For AMD's cards all of ours are compiled without the `fast` flag as well (`-Gis`), as in the usual engine
    (`LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS=0`: as they are for the others).
    In `amd-64-later` one program of the fog is the translation in place of ours (`LEONIDA_NATIVE_SHADER_FOG_TRANSLATED=0`: ours).

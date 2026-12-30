@@ -108,6 +108,17 @@ fn the_programs_of_the_atlas_go_together() {
     assert_eq!([None, Some(""), Some("1"), Some("0"), Some(" Off ")].map(is_off), [false, false, false, true, true]);
 }
 
+/// Who is given which: an AMD card and one of Intel's (under Windows) only sound rays, each in its own form, and every other card what it had.
+#[test]
+fn intels_cards_have_the_lamps_with_sound_rays() {
+    let same = |a: &'static [Program], b: &'static [Program]| std::ptr::eq(a, b);
+    assert!(same(lamps_for(None, true), &SOUND_LAMPS) && same(lamps_for(None, false), &LAMPS));
+    // (With the rays' ends looked at: nothing in the compiled code says so, `build.rs` tells the compiler.)
+    assert!(include_str!("../../../build.rs").contains("(hash, \"-sound\", \"#include \\\"sound_rays.hlsli\\\"\\n\", \"-DSOUND_ENDS\")"));
+    assert!(same(lamps_for(Some(true), false), &EXACT_LAMPS) && same(lamps_for(Some(false), false), &SOUND_LAMPS));
+    assert_eq!([(INTEL, false), (INTEL, true), (AMD, false), (0x10de, false)].map(|(vendor, wine)| is_intels(vendor, wine)), [true, false, false, false]);
+}
+
 /// A player's pack has all seven as these bind them.
 #[test]
 #[ignore = "needs a pack (`LEONIDA_NATIVE_TEST_PACK=<file>`)"]
