@@ -1551,6 +1551,11 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
   the screen shows are always held, that none is held longer than 60 ms, that a hold which failed forgets why the last one ended and one that ended well is
   remembered for one look, how long a refresh is and when that is measured anew, and where the card's work is known from (`work.rs`), are ours.
 
+`crates/leonida-native-pc/src/render/left.rs`
+
+- After recompdev/tequila (`03df4b50` and `4d088f61` by otormund, `6c821b9a`, GPL-3.0-or-later): what an upscaler leaves goes when the lists that used it are
+  through, and not by the clock. One keeper for all six kinds, asked at the engine's own end and beginning of an upscaler too, is ours.
+
 `crates/leonida-native-pc/src/engine/jobs.rs` (`by_itself`)
 
 - From Cointoss (`5419661`, GPL-3.0-or-later): workers sleep at once on processors with twelve threads or fewer.

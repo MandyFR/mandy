@@ -280,6 +280,8 @@ impl Distances {
 
 impl Drop for Generation {
     fn drop(&mut self) {
+        // (No upscaler's context ends at the same time.)
+        let _uses = makes();
         let mut context = self.context as *mut c_void;
         // SAFETY: made by the library, and no list uses it any more.
         let said = unsafe { (self.library.destroy)(&mut context, std::ptr::null()) };
@@ -364,6 +366,7 @@ impl Generation {
         let mut create =
             Create { header: Header { kind: CREATE, next: &mut version.header }, flags: marks, display: of.size, render: of.render, format: number(of.format) };
         let mut context = std::ptr::null_mut();
+        let _makes = makes();
         // SAFETY: a chain of our descriptions, there for the call.
         let said = unsafe { (library.create)(&mut context, &mut create.header, std::ptr::null()) };
         if said != 0 || context.is_null() {
@@ -396,6 +399,8 @@ impl Generation {
     /// # Safety
     /// `list` is open; the textures are at home, where they are left, and live, as does this, until the list has run.
     pub(in super::super) unsafe fn record(&self, list: &ID3D12GraphicsCommandList7, work: &Work) -> Result<(), String> {
+        // (No upscaler's context ends meanwhile: AMD says nothing of two contexts on two threads.)
+        let _uses = makes();
         let earlier = self.corrected_inputs(list, work);
         let copies = &work.inputs.copies;
         let [depth, vectors] = earlier.as_ref().map_or([&copies.depth, &copies.vectors], |[depth, vectors]| [depth, vectors]);

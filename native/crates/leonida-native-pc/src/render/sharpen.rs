@@ -3,10 +3,10 @@
 //! sharpening any more. It writes into a texture of ours then, and the program from that into the engine's. From an earlier port (GPL-3.0-or-later).
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering::*};
-use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+use super::left::Left;
 use super::passes::{Is, Pass, plain, texture, turn};
 use super::textures::Tex;
 
@@ -111,8 +111,6 @@ struct Between {
 struct All {
     passes: [Option<Pass>; 6],
     between: Option<Between>,
-    /// Those that lists on their way may still use.
-    left: Vec<(Instant, ID3D12Resource)>,
     broken: bool,
     said: Option<usize>,
 }
@@ -122,15 +120,34 @@ unsafe impl Send for All {}
 
 static ALL: Mutex<Option<All>> = Mutex::new(None);
 
+/// One that lists on their way may still use.
+struct Old(#[expect(dead_code, reason = "held for the card")] ID3D12Resource);
+
+// SAFETY: D3D12's objects are free-threaded.
+unsafe impl Send for Old {}
+
+static LEFT: Left<Old> = Left::new("sharpening");
+
+/// The engine ends its upscaler: the next picture may have another size, or not come by here.
+pub(super) fn leave() {
+    if let Some(all) = ALL.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        all.leave();
+    }
+}
+
+/// Those the card is through with go.
+pub(super) fn sweep() {
+    drop(LEFT.done());
+}
+
 /// Where a picture of `size` for `out` is to be made first, at home; none: it is made in its place, and not sharpened.
 pub(super) fn between(device: &ID3D12Device, out: &Tex, size: [u32; 2]) -> Option<ID3D12Resource> {
     let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
     let all = all.get_or_insert_default();
-    all.left.retain(|(since, _)| since.elapsed() < Duration::from_secs(5));
     let wanted = strength() > 0.0 && !all.broken;
     let format = plain(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(out.format as i32));
     if all.between.as_ref().is_some_and(|b| !wanted || b.size != size || b.format != format.0) {
-        all.left.extend(all.between.take().map(|b| (Instant::now(), b.texture)));
+        all.leave();
     }
     if wanted && all.between.is_none() {
         match texture(device, size, format) {
@@ -142,6 +159,10 @@ pub(super) fn between(device: &ID3D12Device, out: &Tex, size: [u32; 2]) -> Optio
 }
 
 impl All {
+    fn leave(&mut self) {
+        LEFT.put(self.between.take().map(|b| Old(b.texture)));
+    }
+
     fn fails(&mut self, why: &str) {
         self.broken = true;
         tracing::warn!("sharpening: none from now on: {why}");

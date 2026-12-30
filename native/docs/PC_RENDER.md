@@ -699,6 +699,14 @@ counting as the card's: that is named by itself. An old picture that sleeps is p
 
 On a card that shares the PC's memory Windows counts all of ours on the card. There both sums are taken off in the second line, and the first has no rest.
 
+What an upscaler leaves behind at another size, mode or upscaler (DLSS's features, FSR's and XeSS's contexts, the surfaces of Ray
+Reconstruction and of FSR Ray Regeneration, the picture that is to be sharpened) is some hundred MiB of the card's. It goes when the card is
+through with every list begun before it was left (`render/left.rs`), which is asked ten times a second, and whenever the engine ends an
+upscaler or begins the next: that is when a full card needs it. The log says of each how many ms later that was. If a list was begun and
+does not end, it goes after ten seconds and a hundred frames of the engine's all the same, as in `ends.rs`, and the log warns that a list
+was still open. XeSS's contexts stay five seconds besides: the library works on the card by itself as it makes one, and does not say until
+when. `clean.rs`, `smooth/`, `sparkles.rs`, `neural.rs` and `rr/energy.rs` look at theirs only when they record again: until then they stay.
+
 Both lines stand in the log once more at each moment of a start: when the device is just made, when the first pipelines that were asked for are there, when the
 world is up, and when the card is over its budget for the first time (what Windows gives the game, or the player's limit). So it also says when the rest came.
 
