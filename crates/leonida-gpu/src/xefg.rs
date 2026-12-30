@@ -241,7 +241,7 @@ pub fn presents() -> bool {
     PRESENTS.load(Acquire)
 }
 
-static PRESENTS: AtomicBool = AtomicBool::new(false);
+pub(crate) static PRESENTS: AtomicBool = AtomicBool::new(false);
 
 /// `LEONIDA_XEFG_KEEP_INPUTS` (on unless `0`, read once): while Intel's swap
 /// chain presents, it keeps the copies of depth and motion vectors of the
@@ -693,7 +693,10 @@ pub(crate) fn swap_chain(
         width = desc.Width,
         height = desc.Height,
         format = desc.Format.0,
-        "XeSS frame generation: Intel's swap chain presents (UI mode backbuffer + HUD-less, XeLL on)"
+        buffers_mb = props.temp_buffer_heap_size >> 20,
+        textures_mb = props.temp_texture_heap_size >> 20,
+        "XeSS frame generation: Intel's swap chain presents (UI mode backbuffer + HUD-less, XeLL on); buffers_mb and \
+         textures_mb: the card's memory its pictures ask for"
     );
     *held() = Some(Running {
         fg,

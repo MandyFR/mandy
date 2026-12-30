@@ -1299,7 +1299,7 @@ pub(crate) mod tests {
     /// whole program now and then, with nothing that says which one it was.
     #[test]
     fn who_runs_shaders_on_the_software_adapter_is_alone_on_it() {
-        const KNOWN: [(&str, &str); 10] = [
+        const KNOWN: [(&str, &str); 11] = [
             // Lists of devices: those who run shaders on them have the lock.
             ("barriers.rs", "devices"),
             ("cardwrite.rs", "devices"),
@@ -1312,6 +1312,8 @@ pub(crate) mod tests {
             ("rt.rs", "warp_device"),
             ("compact.rs", "warp_device"),
             ("one.rs", "software"),
+            // Questions about the card alone.
+            ("abilities.rs", "the_software_card_says_it_can_order_and_read_pairs"),
             // The adapter alone: who makes a device on it is found by its own test.
             ("cardwrite.rs", "software_adapter"),
         ];

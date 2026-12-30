@@ -20,10 +20,18 @@ uint end_bits(float end)
     return bits == 0x80000000u ? 0u : bits;
 }
 
+// (A ray that begins before its place begins at it, at 0 and not at -0. The sources see to that themselves as a rule, by `max(near, 0.0f)`:
+// for -0 a card may give back either; Windows' software card gave -0 for the two the other way round. -0 to -infinity.)
+uint near_bits(float end)
+{
+    uint bits = asuint(end);
+    return bits - 0x80000000u <= 0x7F800000u ? 0u : bits;
+}
+
 bool ends_are_sound(RayDesc ray)
 {
     uint last = end_bits(ray.TMax);
-    return end_bits(ray.TMin) <= last && last <= 0x7F800000u;
+    return near_bits(ray.TMin) <= last && last <= 0x7F800000u;
 }
 
 bool ray_is_sound(RayDesc ray)
@@ -48,6 +56,8 @@ RayDesc sound_ray(RayDesc ray)
         ray.TMin = 0.0f;
         ray.TMax = 0.0f;
     }
+    if (asuint(ray.TMin) - 0x80000000u <= 0x7F800000u) // -0 and below: from -0 an RTX 3090 meets nothing
+        ray.TMin = 0.0f;
     return ray;
 }
 #else

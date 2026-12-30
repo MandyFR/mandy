@@ -5,6 +5,7 @@
   import Button from '../lib/ui/Button.svelte'
   import { modal } from '../lib/ui/modal'
   import { messageOf } from '../lib/util'
+  import { versionName } from '../lib/version'
 
   /** What a version brings, in a few lines: by itself after an update, or from "What's new" in the top bar. */
   let {
@@ -37,7 +38,7 @@
 
 <div class="veil" data-testid="news">
   <div class="card" role="dialog" aria-modal="true" aria-labelledby="news-title" use:modal={onclose}>
-    <span class="v">{t(updated ? 'news.updated' : 'news.version', { version: news.version })}</span>
+    <span class="v">{t(updated ? 'news.updated' : 'news.version', { version: versionName(news.version) })}</span>
     <h2 id="news-title">{text.title}</h2>
     <p>{text.lead}</p>
     <dl>

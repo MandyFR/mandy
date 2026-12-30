@@ -144,6 +144,16 @@ pub(crate) fn test_view_heap() -> Box<Heap> {
         start: 0, memory: None, host: Default::default(), pending: Default::default() })
 }
 
+/// A view heap of the title's of `count` empty records, and the memory they are in.
+#[cfg(test)]
+pub(crate) fn test_table_heap(count: usize) -> (Box<Heap>, Vec<[u64; 4]>) {
+    let records = vec![[0u64; 4]; count];
+    let desc = HeapDesc { kind: VIEWS_KIND, count: count as u32, flags: SHADER_VISIBLE, nodes: 0 };
+    let start = records.as_ptr() as u64;
+    let heap = Heap { object: Object::new(&FUNCTIONS), desc, start, memory: None, host: Default::default(), pending: Default::default() };
+    (Box::new(heap), records)
+}
+
 /// `heap` is one of the title's, for the life of the process.
 #[cfg(test)]
 pub(crate) fn test_shader_visible(heap: &'static Heap) {

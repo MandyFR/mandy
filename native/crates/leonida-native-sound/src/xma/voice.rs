@@ -23,6 +23,15 @@ pub const VOICES: usize = 384;
 /// The samples decoded ahead: four frames, for the engine has some eighty milliseconds of its own behind them.
 const ROOM: usize = 4 * FRAME;
 
+/// How soon a voice with so many samples in hand must be looked at. Less than a frame may not last until the thread that is awake comes by.
+fn haste(ahead: usize) -> Haste {
+    match ahead {
+        ..FRAME => Haste::Now,
+        _ if ahead < ROOM / 2 => Haste::Soon,
+        _ => Haste::Later,
+    }
+}
+
 /// The samples from the thread that decodes to the one that mixes.
 struct Ahead {
     samples: UnsafeCell<[i16; ROOM]>,
@@ -188,11 +197,11 @@ impl Sound {
     fn order_voice(&self, at: usize) {
         let voice = &self.voices.all[at];
         if voice.wants() {
-            let low = voice.ahead.len() < ROOM / 2;
+            let haste = haste(voice.ahead.len());
             if !voice.ordered.swap(true, AcqRel) {
-                self.crew.send(Job::Voice(at), if low { Haste::Soon } else { Haste::Later });
-            } else if low {
-                self.crew.hurry();
+                self.crew.send(Job::Voice(at), haste);
+            } else if haste != Haste::Later {
+                self.crew.hurry(haste);
             }
         }
     }
@@ -386,6 +395,34 @@ mod tests {
             left -= take(sound, number, ROOM / 2 + 1).len();
         }
         sound.wave_over(number);
+    }
+
+    /// One thread is held up at a voice. Another voice that has nothing in hand is decoded all the same.
+    #[test]
+    fn a_voice_that_runs_dry_wakes_another_thread() {
+        let sound: &'static Sound = Box::leak(Box::new(Sound::new(None)));
+        sound.begin();
+        let data = stream(20, 21);
+        let slow = queue(sound, None, 0, &data, Wave::new(0, 20 * 512, None));
+        let voice = &sound.voices.all[slow as usize / 2];
+        assert!(crate::crew::soon(|| voice.ahead.len() + FRAME > ROOM && sound.crew.threads().0 == 0 && sound.crew.threads().1 >= 2));
+        let held = lock(&voice.decoding);
+        take(sound, slow, ROOM / 2 + 1);
+        assert!(crate::crew::soon(|| !voice.ordered.load(Relaxed)), "a thread is at it");
+        let dry = queue(sound, None, 0, &data, Wave::new(0, 20 * 512, None));
+        let decoded = crate::crew::soon(|| sound.voices.all[dry as usize / 2].ahead.len() >= FRAME);
+        drop(held);
+        assert!(decoded);
+        sound.stop_voice(slow);
+        sound.stop_voice(dry);
+    }
+
+    #[test]
+    fn a_voice_is_the_more_urgent_the_less_it_has_in_hand() {
+        let is = |ahead, haste: Haste| super::haste(ahead) == haste;
+        assert!(is(0, Haste::Now) && is(FRAME - 1, Haste::Now));
+        assert!(is(FRAME, Haste::Soon) && is(ROOM / 2 - 1, Haste::Soon));
+        assert!(is(ROOM / 2, Haste::Later) && is(ROOM, Haste::Later));
     }
 
     #[test]

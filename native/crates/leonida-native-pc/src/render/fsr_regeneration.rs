@@ -451,7 +451,7 @@ impl Stage {
                 Some((&depth.resource, as_it_is(depth, "depth")?)),
                 Some((&vectors.resource, as_it_is(vectors, "movement")?)),
             ];
-            let (guides, _) = rr::guides(device, list, found, said.render, &rr::Before { view: None, scale: [1.0; 2] })?;
+            let (guides, _) = rr::guides(device, list, found, said.render, &rr::Before { view: None, scale: [1.0; 2], traced: None })?;
             let [diffuse, specular, facing, _] = &guides;
             let now = Shot {
                 of_world: found.view.of_world(),

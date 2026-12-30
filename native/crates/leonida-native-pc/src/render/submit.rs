@@ -260,6 +260,12 @@ pub(crate) struct Submission {
     cards: [Card; QUEUES],
     signals: Signals,
     pub(crate) counts: Counts,
+    /// How far each queue was at the last look, when one of them last came further, and when the card was first seen to be gone ([`Self::now`]; 0: it is there). For the report on
+    /// a lost one, whose fences say that all is done.
+    seen: [AtomicU64; QUEUES],
+    came: AtomicU64,
+    lost: AtomicU64,
+    since: Instant,
 }
 
 impl Submission {
@@ -281,6 +287,10 @@ impl Submission {
             more: Default::default(),
             signals: Signals::new(device)?,
             counts: Counts::default(),
+            seen: Default::default(),
+            came: AtomicU64::new(0),
+            lost: AtomicU64::new(0),
+            since: Instant::now(),
         })
     }
 
@@ -408,6 +418,35 @@ impl Submission {
         format!("the card {there}, and its queues have come to signal {}; {given}; {}", far.join("; "), self.mapper.how_far())
     }
 
+    /// For the report on a lost card, whose fences say that all is done: how far its queues were when they were looked at last.
+    pub(crate) fn before_the_loss(&self) -> String {
+        let lost = self.lost.load(Relaxed);
+        // SAFETY: a plain query.
+        if lost == 0 && unsafe { self.device.GetDeviceRemovedReason() }.is_ok() {
+            return String::new();
+        }
+        let ago = (if lost == 0 { self.now() } else { lost }).saturating_sub(self.came.load(Relaxed)) / 1000;
+        let queue = |(card, seen): (&Card, &AtomicU64)| {
+            let seen = seen.load(Relaxed);
+            let all = soon(&card.going).map_or_else(|| "?".to_owned(), |g| g.signalled.to_string());
+            // (The fences of the words say that all is there as well. The memory knows what the processor wrote, and what the card wrote so far.)
+            let word = soon(&card.held).and_then(|held| held.iter().find_map(|h| Some((h.address, h.value, word(h.address).filter(|&m| h.behind == seen && m < h.value)?))));
+            let waits = word.map_or_else(String::new, |(at, value, now)| format!(", and that batch has a wait: the word at {at:#x} is to say {value}, memory has {now}"));
+            format!("{seen} of {all}{waits}")
+        };
+        let far: Vec<String> = self.cards.iter().zip(&self.seen).map(queue).collect();
+        format!(
+            "; for the last {ago} ms before the loss was seen no signal came: its queues had come to signal {} (Windows cuts all of them off at once: a list that is begun and \
+             not finished may only have been under way)",
+            far.join("; ")
+        )
+    }
+
+    /// Microseconds since this was made, never nought.
+    fn now(&self) -> u64 {
+        self.since.elapsed().as_micros() as u64 + 1
+    }
+
     /// What holds a queue up that has come to `done` of `all` signals, as far as it is a word.
     fn stands(&self, card: &Card, done: u64, all: u64) -> String {
         let Some(held) = soon(&card.held) else { return ", for what it waits is not said: another thread has the books".into() };
@@ -430,9 +469,16 @@ impl Submission {
         // SAFETY: plain queries. (A device that is gone says all ones: nothing of it matters any more.)
         let done: [u64; QUEUES] = std::array::from_fn(|which| unsafe { self.cards[which].done.GetCompletedValue() });
         if done.contains(&u64::MAX) {
+            let _ = self.lost.compare_exchange(0, self.now(), Relaxed, Relaxed);
             super::crash::stops();
             // Before any list goes back and is begun anew: what the runtime kept is read as it stood when the card stopped.
             super::crash::told(&self.device);
+        } else {
+            // (When one came last, not when it was looked for: that can be every millisecond.)
+            let came = self.seen.iter().zip(done).fold(false, |came, (seen, done)| seen.swap(done, Relaxed) != done || came);
+            if came {
+                self.came.store(self.now(), Relaxed);
+            }
         }
         // (Behind that: a batch that is through finds the words it wrote in memory before its own is.)
         self.signals.look(&self.mapper);

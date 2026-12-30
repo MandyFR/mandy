@@ -234,12 +234,14 @@ impl Sound {
     /// # Safety
     /// The engine's table, on the thread that has it.
     unsafe fn results(&self, table: &Table) {
+        let mut late = false;
         for (at, stream) in self.streams.0.iter().enumerate() {
             // SAFETY: by contract; there are as many entries.
             let (entry, state) = unsafe { (table.entries.add(at), (*table.entries.add(at)).state) };
             let way = stream.way.load(Acquire);
             // Also a stream that ends or begins anew has its slot until no thread is at it.
             if state == 0 || way == ON_ITS_WAY || (state == READY && way == NONE) {
+                late |= state != 0 && way == ON_ITS_WAY;
                 continue;
             }
             stream.way.store(NONE, Relaxed);
@@ -261,6 +263,10 @@ impl Sound {
                     _ => {}
                 }
             }
+        }
+        // (The engine asked for it and it is not there: the thread that is awake may be held up.)
+        if late {
+            self.crew.hurry(Haste::Now);
         }
     }
 }
@@ -527,6 +533,28 @@ mod tests {
             }));
             assert!(samples(stream).unwrap() == whole);
         }
+    }
+
+    /// One thread is held up at a stream. Another stream's packet, which the engine asks for in vain, is decoded all the same.
+    #[test]
+    fn a_packet_that_is_late_wakes_another_thread() {
+        let (sound, table): (&'static Sound, _) = (Box::leak(Box::new(Sound::new(None))), table());
+        sound.begin();
+        let packets = packets(1, 2, 7);
+        let (slow, late) = (begin(sound, &table), begin(sound, &table));
+        results(sound, &table);
+        assert!(crate::crew::soon(|| sound.crew.threads().0 == 0 && sound.crew.threads().1 >= 2));
+        let held = lock(&sound.streams.0[slow as usize].decoding);
+        sound.crew.send(Job::Packet(slow as usize), Haste::Now);
+        assert!(crate::crew::soon(|| sound.crew.threads().0 == 1 && sound.crew.nothing_waits()), "a thread is at it");
+        give(sound, &table, late, &packets[0], 0, 2);
+        let decoded = crate::crew::soon(|| {
+            results(sound, &table);
+            state(late) == DECODED
+        });
+        drop(held);
+        assert!(decoded);
+        assert!(samples(late).unwrap() == linear(&packets, 2)[0]);
     }
 
     #[test]

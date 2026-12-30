@@ -790,6 +790,10 @@ impl Module {
         self.insts[i as usize].op = Op::Phi(incoming);
     }
     pub fn terminate(&mut self, block: usize, t: Term) {
+        #[cfg(test)]
+        if let Term::CondBr(_, on, off) = t {
+            super::shader::place(block, || format!("branch {on} {off}"));
+        }
         self.blocks[block].term = Some(t);
     }
 

@@ -377,7 +377,8 @@ const SHORT_PLACES: [u64; 3] = [0x0125_0e3b_d6a6_fb99, 0x0c99_5954_a349_7528, 0x
 const CHANGED: &[(u32, fn(u64) -> bool)] = &[
     (4, |h| emit::fences_its_group(h) || emit::halves_meet(h) || emit::draws_cables(h) || WAITS.contains(&h) || SKIN.contains(&h)),
     (5, |h| emit::has_thirds(h) || emit::halves_meet(h) || h == PANES || WHOLE_WAVES.contains(&h) || WIDE.contains(&h)),
-    // (On NVIDIA's cards the mesh programs, too: told from the program, [`meshes`].)
+    // (On NVIDIA's cards the mesh programs, too, and on Intel's what counts in the title's buffers of a format: told from the program, [`meshes`],
+    // [`counted_typed_now`].)
     (6, |h| h == RAIN || h == WATER_RESOLVED || LIGHTS.contains(&h) || SHORT_PLACES.contains(&h)),
 ];
 
@@ -391,14 +392,16 @@ fn anew(hash: u64, since: u32) -> bool {
     CHANGED.iter().any(|(number, of)| *number > since && of(hash))
 }
 
-/// Whether program `hash` is made otherwise on `card` than for its pack of number `since`, where the packs of other cards stay as they are.
+/// Whether every program is made otherwise on `card` than for its pack of number `since`, where the packs of other cards stay as they are.
 ///
 /// A Radeon's are all made anew behind a pack before number 5: 691 of its 2,682 compute programs are others, `emit::joins_apart`, and of every stage
-/// those that ask for a buffer's size, `emit::heap_indices_apart`. With number 6 those that trace keep a ray without a place, a way or sound ends from
-/// Intel's cards (`emit::ray_sound`): 64 programs, and nothing on a card that traces none. (All 64 are ours, and those are put into every new pack as this
-/// version has them, on every card and whatever is said here: `Before::has`. On every other card they come out the same, byte for byte.)
-fn anew_on(card: Card, hash: u64, since: u32) -> bool {
-    card.amd && since < 5 || card.intel && card.rays && since < 6 && ours::traced(hash)
+/// those that ask for a buffer's size, `emit::heap_indices_apart`.
+///
+/// With number 6 the 64 that trace keep a ray without a place, a way or sound ends from Intel's cards (`emit::ray_sound`). Nothing has to be said of those:
+/// all are ours there, and ours are put into every new pack as this version has them ([`Before::has`]). So they are on every other card (but for the 23 that
+/// are translated on NVIDIA's), and come out the same, byte for byte.
+fn anew_on(card: Card, since: u32) -> bool {
+    card.amd && since < 5
 }
 
 /// Programs of the lit fog that the pack `amd-64-later` has without the fast floats (`emit::fog_exact`), which suppose that no number is infinite or
@@ -457,6 +460,12 @@ pub fn has_raw(hash: u64) -> bool {
 /// ([`behind_meshes`]). ([`set_card`] first.)
 pub fn program(hash: u64, container: &[u8], behind_mesh: bool) -> Vec<Result<Made, Missing>> {
     form(hash, container, false, behind_mesh)
+}
+
+/// Our own programs as the card of [`set_card`] takes them: hash, code, and whether it asks what the renderer's views are. (For the test of that choice.)
+#[doc(hidden)]
+pub fn own_programs() -> Vec<(u64, &'static [u8], bool)> {
+    ours::taken()
 }
 
 /// The raw form of a program that has one ([`has_raw`]).
@@ -691,6 +700,22 @@ fn asked_once_now(containers: &[(u64, &[u8])], threads: usize) -> std::io::Resul
         let look = |n: usize| {
             let (hash, container) = containers[n];
             if guarded(|| Ok::<_, String>(emit::asks_once_now(container))).unwrap_or(true) {
+                found.lock().unwrap_or_else(|e| e.into_inner()).insert(hash);
+            }
+        };
+        each(containers.len(), threads, &look, &|_| ())?;
+    }
+    Ok(found.into_inner().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Those of `containers` that count in a buffer the title declares with a format, whose counts are typed ones on this card since number 6 of the pack
+/// ([`emit::typed_counts`]).
+fn counted_typed_now(containers: &[(u64, &[u8])], threads: usize) -> std::io::Result<HashSet<u64>> {
+    let found = Mutex::new(HashSet::new());
+    if emit::typed_counts::on() {
+        let look = |n: usize| {
+            let (hash, container) = containers[n];
+            if guarded(|| Ok::<_, String>(emit::typed_counts::may_change(container))).unwrap_or(true) {
                 found.lock().unwrap_or_else(|e| e.into_inner()).insert(hash);
             }
         };
@@ -1003,7 +1028,8 @@ pub fn make<C: AsRef<[u8]> + Sync>(
     } else {
         HashSet::new()
     };
-    // (What a kind of Radeon has otherwise since packs of number 4, and NVIDIA's cards since number 6, is told from the program, not its hash alone.)
+    // (What a kind of Radeon has otherwise since packs of number 4, and NVIDIA's and Intel's cards since number 6, is told from the program, not its hash
+    // alone.)
     let mut anew_here = HashSet::new();
     if let Some(before) = before.as_ref().filter(|before| before.since < 6) {
         set_card(card);
@@ -1012,11 +1038,12 @@ pub fn make<C: AsRef<[u8]> + Sync>(
         if emit::mesh_rows_unknown() {
             anew_here = meshes(&containers, threads).map_err(of)?;
         }
+        anew_here.extend(counted_typed_now(&containers, threads).map_err(of)?);
         if before.since < 4 {
             anew_here.extend(asked_once_now(&containers, threads).map_err(of)?);
         }
     }
-    let taken = |hash| before.as_ref().filter(|before| !anew_here.contains(&hash) && !anew_on(card, hash, before.since)).and_then(|before| before.has(hash));
+    let taken = |hash| before.as_ref().filter(|before| !anew_here.contains(&hash) && !anew_on(card, before.since)).and_then(|before| before.has(hash));
     let refused: &[u64] = if card.nvidia { &REFUSED } else { &[] };
     make_of(containers, card, &taken, refused, work, out, threads, check, tell, &|hash, container| program(hash, container, behind.contains(&hash)))
 }
@@ -1512,22 +1539,20 @@ mod tests {
         }
     }
 
-    /// Behind a pack of number 5 the 64 are others on an Intel card that traces. For any other card this says of none that it changed. (Ours are put in
-    /// again on every card all the same, all 93 of them; the others come out as they were: the test above.)
+    /// Behind a pack of number 5 nobody makes every program anew; behind an older one a Radeon alone does. (What an Intel card has otherwise since number 6
+    /// is told from the program: `tests/counts.rs`.)
     #[test]
-    fn only_an_intel_card_makes_what_traces_again() {
-        let all = ours::hashes();
-        let intel = Card { nvidia: false, intel: true, ..CARD };
-        let anew_of = |card, since| all.iter().filter(|&&hash| anew_on(card, hash, since)).count();
-        assert_eq!([5, NOW].map(|since| anew_of(intel, since)), [64, 0]);
-        assert_eq!(anew_of(Card { rays: false, ..intel }, 5), 0);
-        assert!(!anew_on(intel, FENCED, 5) && !anew_on(intel, 1, 5), "what does not trace");
-        for card in [CARD, AMDS, Card { rdna2: true, ..AMDS }, Card { rdna3: true, ..AMDS }, Card { nvidia: false, ..CARD }] {
-            assert_eq!(anew_of(card, 5), 0, "{card}");
+    fn a_radeon_alone_makes_all_anew_behind_an_old_pack() {
+        for card in [CARD, AMDS, Card { rdna2: true, ..AMDS }, Card { rdna3: true, ..AMDS }, Card { nvidia: false, ..CARD }, Card { nvidia: false, intel: true, ..CARD }] {
+            assert_eq!([3, 4, 5, NOW].map(|since| anew_on(card, since)), [card.amd, card.amd, false, false], "{card}");
         }
-        // (The list for every card has none of them for their rays' sake: those of ours it names are the ones whose light was put right, [`LIGHTS`].)
-        let named = |hash| CHANGED.iter().any(|(number, of)| *number == 6 && of(hash));
-        assert!(all.iter().filter(|&&hash| ours::traced(hash)).all(|&hash| !named(hash) || LIGHTS.contains(&hash)));
+    }
+
+    /// Each of our sources that counts in a buffer the title declares with a format, and did so by raw atomics, has builds that count through typed views.
+    #[test]
+    fn each_of_ours_that_counts_raw_has_typed_forms() {
+        assert_eq!(ours::typed(), (21, 19, true));
+        assert!(include_str!("../build.rs").contains(".args(typed.then_some(\"-DTYPED_COUNTS\"))"));
     }
 
     /// A card without rays refuses a program that traces, whatever else that does: each of ours has a form whose rays all miss.

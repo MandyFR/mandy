@@ -1,5 +1,5 @@
 use super::super::rays::own_buffer;
-use super::super::testgpu::Gpu;
+use super::super::testgpu::{Gpu, take_away};
 use super::*;
 
 /// Numbers in a buffer that lists copy from place to place: what is in the last says in which order they ran.
@@ -194,6 +194,59 @@ fn a_queue_that_stands_says_for_what() {
     }
     assert!(after.starts_with("the card is there, and its queues have come to signal 0 of 0; 2 of 2; 1 of 1; 2 of 2; 1 of 1; lists begun"), "{after}");
     b.quiet();
+}
+
+/// Once a card is lost every fence of it says that all is done. How far its queues were before is what our own thread saw last, and the report says how old that is.
+/// (In a process of its own, for the device is taken away.)
+#[test]
+fn how_far_a_lost_card_was_is_known_from_the_last_look() {
+    const CHILD: &str = "LEONIDA_NATIVE_TEST_LAST_LOOK";
+    if std::env::var_os(CHILD).is_none() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "render::submit::tests::how_far_a_lost_card_was_is_known_from_the_last_look", "--nocapture", "--test-threads=1"]);
+        let ended = child.env(CHILD, "1").output().unwrap();
+        let said = String::from_utf8_lossy(&ended.stdout);
+        assert!(ended.status.success() && said.contains("said it all"), "{said} {}", String::from_utf8_lossy(&ended.stderr));
+        return;
+    }
+    let Some(gpu) = Gpu::to_lose() else {
+        println!("said it all");
+        return;
+    };
+    let s = Arc::new(Submission::new(&gpu.device, gpu.queue.clone(), Mapper::new(&gpu.device).unwrap()).unwrap());
+    let places = own_buffer(&gpu.device, 1024).unwrap();
+    let b = Bench { gpu, s, places };
+    let done = Arc::new(Word::default());
+    let began = Instant::now();
+    b.s.go(0, vec![b.copy(false, 0, 1)]);
+    b.s.signal(0, &done, 1);
+    b.until("the batch", || done.now() == 1);
+    assert_eq!(b.s.before_the_loss(), "", "the card is there");
+    let never = AtomicU64::new(0);
+    b.s.go(0, vec![Order::Wait { address: never.as_ptr() as u64, value: 4 }, b.copy(false, 0, 1)]);
+    b.s.signal(0, &done, 2);
+    // (That it is looked at again and again says nothing: while a word is waited for that nobody was seen to write that is every millisecond.)
+    let quiet = Instant::now();
+    while quiet.elapsed() < Duration::from_millis(60) {
+        b.s.land();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    take_away(&b.gpu.device);
+    b.s.land();
+    let seen = began.elapsed().as_millis();
+    std::thread::sleep(Duration::from_millis(60));
+    let said = b.s.before_the_loss();
+    let ms: u128 = said.strip_prefix("; for the last ").and_then(|s| s.split(' ').next()?.parse().ok()).unwrap_or_else(|| panic!("{said}"));
+    assert!((60..=seen).contains(&ms), "since the last signal came, and to when the loss was seen: {said}");
+    let word = never.as_ptr() as u64;
+    let rest = format!(
+        " ms before the loss was seen no signal came: its queues had come to signal 1 of 2, and that batch has a wait: the word at {word:#x} is to say 4, memory has 0; 0 of 0; 0 \
+         of 0; 0 of 0; 0 of 0 (Windows cuts all of them off at once: a list that is begun and not finished may only have been under way)"
+    );
+    assert!(said.ends_with(&rest), "{said}");
+    println!("said it all");
+    // (Nothing of a device that is gone is given back in order.)
+    std::process::exit(0);
 }
 
 #[test]

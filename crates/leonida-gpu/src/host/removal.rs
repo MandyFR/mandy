@@ -8,9 +8,12 @@
 //!
 //! Adapted from a GPL-3.0-or-later port (docs/credits.md).
 
+use std::collections::VecDeque;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{Flight, Host, HostList, LINE, at_once, fail, flights_of};
+use crate::standing::Stood;
 
 /// The pipelines of one list, or none where another thread holds them.
 type Names = Option<Vec<String>>;
@@ -117,7 +120,8 @@ pub(crate) fn say_standing(ms: u64) {
         let flights = flights_of(&line);
         // (What the lists it stood in asked for ahead: the lines behind it may be cut.)
         let firsts = firsts(flights.iter().map(|&f| (f.queue, f)));
-        firsts.iter().flat_map(|f| stood_in(f)).chain(firsts.iter().flat_map(|f| standing_lines(f))).collect::<Vec<_>>()
+        let lists = firsts.iter().flat_map(|f| stood_in(f)).chain(firsts.iter().flat_map(|f| standing_lines(f)));
+        present_lines(&flights).into_iter().chain(lists).collect::<Vec<_>>()
     });
     tracing::warn!("{head}; {}{}", crate::outside::said(), crate::rt::told_of_instances());
     match lines {
@@ -135,6 +139,124 @@ pub(crate) fn say_standing(ms: u64) {
             }
         }
     }
+}
+
+/// A present as the report sees it: how the card stood to the list that fills the window's picture and whether all before
+/// that was done (none: the list had no mark), and, by number, that list's submission and the last one started when the call
+/// came back (0: it has not).
+struct Present {
+    picture: Option<(Stood, Option<bool>)>,
+    own: u64,
+    back: u64,
+    /// Intel's swap chain took it.
+    xess: bool,
+}
+
+/// A line for each of `presents`, oldest first, by its own marks and by what else is in flight on the graphics queue: `sent`,
+/// each submission's number and how the card stood to those of its lists that have a mark, as they run.
+fn told_of_presents(presents: &[Present], sent: &[(u64, Vec<(Stood, Option<bool>)>)]) -> Vec<String> {
+    let told = |(i, p): (usize, &Present)| {
+        let picture = match p.picture {
+            None => "not known, its list had no mark",
+            Some((Stood::NotBegun, _)) => "not begun",
+            Some((Stood::In, Some(false))) => "BEGUN AND NOT FINISHED, nor was the work before it (it may only have been under way)",
+            Some((Stood::In, _)) => "BEGUN AND NOT FINISHED",
+            Some((Stood::Done, _)) => "finished",
+        };
+        let mut line = format!("the window's picture, submission {}: {picture}", p.own);
+        if p.xess {
+            line += "; what XeSS does in its present (the pictures it generates): ";
+            line += &of_xess(p, presents.get(i + 1), sent);
+            if p.back == 0 {
+                line += "; the call has not come back";
+            }
+        }
+        line
+    };
+    presents.iter().enumerate().map(told).collect()
+}
+
+/// How the card stood to what XeSS sent within the present `p`, which has no mark of its own: by the first list surely sent
+/// behind it, the picture of the present after it (`later`) at the latest.
+fn of_xess(p: &Present, later: Option<&Present>, sent: &[(u64, Vec<(Stood, Option<bool>)>)]) -> String {
+    let next = if p.back == 0 {
+        None
+    } else {
+        let mut behind = sent.iter().filter(|(number, _)| *number > p.back && later.is_none_or(|l| *number < l.own));
+        behind.find_map(|(_, lists)| lists.first().copied()).or(later.and_then(|l| l.picture))
+    };
+    if let Some((Stood::Done, _) | (_, Some(true))) = next {
+        return "finished".to_owned();
+    }
+    match p.picture {
+        None => return "not known, the picture's list had no mark".to_owned(),
+        Some((Stood::Done, _)) => {}
+        Some(_) => return "not known, the card was not through the picture".to_owned(),
+    }
+    // One started behind the picture and before the call came back was sent before XeSS' work or behind it: it has its number
+    // before it waits for the queue, which the call holds.
+    let mut about = sent.iter().filter(|(number, _)| *number > p.own && (p.back == 0 || *number <= p.back));
+    if let Some((number, _)) = about.find(|(_, lists)| lists.iter().any(|(stood, _)| *stood != Stood::Done)) {
+        return format!("not known, submission {number} was handed over about then and is not finished either");
+    }
+    match next {
+        None => "not known, no list with a mark behind it",
+        Some((Stood::NotBegun, _)) => "not known, the list behind it was not begun (the card stood in it, or its queue waited)",
+        Some((_, Some(false))) => "NOT FINISHED (that, or a list without a mark ahead of the next one that has one)",
+        Some(_) => "not known, the list behind it does not say",
+    }
+    .to_owned()
+}
+
+/// A present as it is noted: the mark of the list that fills the window's picture, and the rest as in [`Present`].
+struct Noted {
+    picture: Option<crate::standing::Mark>,
+    own: u64,
+    back: u64,
+    xess: bool,
+}
+
+/// The last [`PRESENTS`] presents, oldest first.
+static NOTED: Mutex<VecDeque<Noted>> = Mutex::new(VecDeque::new());
+const PRESENTS: usize = 4;
+
+/// The window's picture is sent, by the list with the mark `picture` (its flight names no list) and as submission `own`, and
+/// the present comes next, by Intel's swap chain or not (`xess`). What comes back goes to [`present_returned`] behind it.
+/// Nothing where the card marks no lists.
+pub(super) fn picture_sent(picture: Option<crate::standing::Mark>, own: u64, xess: bool) -> Option<u64> {
+    crate::standing::marks_lists().then(|| {
+        let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+        if noted.len() == PRESENTS {
+            noted.pop_front();
+        }
+        noted.push_back(Noted { picture, own, back: 0, xess });
+        own
+    })
+}
+
+/// The present's call came back.
+pub(super) fn present_returned(own: Option<u64>) {
+    let Some(own) = own else { return };
+    let back = super::started();
+    if let Some(p) = NOTED.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().rev().find(|p| p.own == own) {
+        p.back = back;
+    }
+}
+
+/// [`told_of_presents`], of the last ones and of `flights`. Waits for no thread.
+pub(super) fn present_lines(flights: &[&Flight]) -> Vec<String> {
+    let Some(noted) = at_once(&NOTED) else { return vec!["the last presents: not known, another thread holds them".to_owned()] };
+    let presents: Vec<_> = noted
+        .iter()
+        .map(|p| Present { picture: p.picture.and_then(crate::standing::told), own: p.own, back: p.back, xess: p.xess })
+        .collect();
+    drop(noted);
+    let sent: Vec<_> = flights
+        .iter()
+        .filter(|f| f.queue == crate::queues::GRAPHICS)
+        .map(|f| (f.number, f.order.iter().filter_map(|&i| f.lists.get(i)?.host().list.stood_as()).collect()))
+        .collect();
+    told_of_presents(&presents, &sent)
 }
 
 /// The bytes of the lines of a card that stands.
@@ -206,6 +328,97 @@ mod tests {
         }
         assert!(!check([1, 2], || Ok(())));
         assert!(check([1, 2], || Err(DXGI_ERROR_DEVICE_HUNG.into())));
+    }
+
+    /// Three presents with XeSS: their pictures are submissions 10, 20 and 30, and the middle call came back when 21 was
+    /// started.
+    fn three(pictures: [(Stood, Option<bool>); 3], sent: &[(u64, Vec<(Stood, Option<bool>)>)]) -> Vec<String> {
+        let backs = [(10, 10), (20, 21), (30, 30)];
+        let presents: Vec<_> = pictures.into_iter().zip(backs).map(|(p, (own, back))| Present { picture: Some(p), own, back, xess: true }).collect();
+        told_of_presents(&presents, sent)
+    }
+    const OF_XESS: &str = "; what XeSS does in its present (the pictures it generates): ";
+
+    /// The picture's flight names no list: a card that stands in it is told by its own mark, and XeSS is not blamed for it.
+    #[test]
+    fn a_card_in_the_windows_picture_is_not_said_to_be_in_xess_work() {
+        use Stood::{Done, In, NotBegun};
+        // 19 is the title's before it, done; 22 the title's next, begun ahead of its turn.
+        let sent = [(19, vec![(Done, Some(true))]), (20, vec![]), (22, vec![(In, Some(false))]), (30, vec![])];
+        let told = three([(Done, Some(true)), (In, Some(true)), (NotBegun, Some(false))], &sent);
+        assert_eq!(told[0], format!("the window's picture, submission 10: finished{OF_XESS}finished"));
+        assert_eq!(
+            told[1],
+            format!("the window's picture, submission 20: BEGUN AND NOT FINISHED{OF_XESS}not known, the card was not through the picture")
+        );
+        assert_eq!(told[2], format!("the window's picture, submission 30: not begun{OF_XESS}not known, the card was not through the picture"));
+    }
+
+    /// 21 was started while the call was made: it has its number, and may have waited for the queue until the call was over.
+    #[test]
+    fn a_card_in_a_list_handed_over_about_then_is_not_said_to_be_in_xess_work() {
+        use Stood::{Done, In, NotBegun};
+        let pictures = [(Done, Some(true)), (Done, Some(true)), (NotBegun, Some(false))];
+        let sent = |about| [(20, vec![]), (21, vec![(Done, Some(true)), about]), (22, vec![(In, Some(false))]), (30, vec![])];
+        let either = "not known, submission 21 was handed over about then and is not finished either";
+        for about in [(In, Some(true)), (In, Some(false)), (NotBegun, Some(false))] {
+            let told = three(pictures, &sent(about));
+            assert_eq!(told[1], format!("the window's picture, submission 20: finished{OF_XESS}{either}"), "{about:?}");
+        }
+        // That one is through, and what comes behind both is not free yet: XeSS' own work it is.
+        let told = three(pictures, &sent((Done, Some(true))));
+        assert!(told[1].contains(&format!("{OF_XESS}NOT FINISHED (that, or a list without a mark")), "{told:?}");
+    }
+
+    /// The first list surely behind it tells, the next present's picture at the latest, and never one behind that.
+    #[test]
+    fn what_xess_does_is_told_by_the_first_list_behind_it() {
+        use Stood::{Done, In, NotBegun};
+        let xess = |pictures, sent: &[(u64, Vec<(Stood, Option<bool>)>)]| {
+            three(pictures, sent).iter().map(|l| l.split_once(OF_XESS).unwrap().1.to_owned()).collect::<Vec<_>>()
+        };
+        let all = [(Done, Some(true)); 3];
+        // Nothing but the pictures is in flight, and the card stands behind the last one: 31 speaks for that alone.
+        let told = xess(all, &[(31, vec![(In, Some(false))])]);
+        assert!(told[0] == "finished" && told[1] == "finished" && told[2].starts_with("NOT FINISHED"), "{told:?}");
+        assert_eq!(xess(all, &[(31, vec![(In, Some(true))])])[2], "finished");
+        assert_eq!(xess(all, &[(31, vec![(Done, None)])])[2], "finished");
+        assert_eq!(xess(all, &[(31, vec![(In, None)])])[2], "not known, the list behind it does not say");
+        assert_eq!(xess(all, &[])[2], "not known, no list with a mark behind it");
+        // The next picture is what comes behind it: begun, and not all before it done.
+        let last = |picture| xess([all[0], all[1], picture], &[(20, vec![]), (30, vec![]), (31, vec![(NotBegun, Some(false))])]);
+        assert!(last((In, Some(false)))[1].starts_with("NOT FINISHED"), "{:?}", last((In, Some(false))));
+        assert_eq!(last((In, Some(true)))[1], "finished");
+        // Not begun proves nothing: the queue may wait for the other one.
+        assert!(last((NotBegun, Some(false)))[1].starts_with("not known, the list behind it was not begun"));
+        // A call that has not come back, a list without a mark, and a present of another swap chain.
+        let one = |picture, back, xess| told_of_presents(&[Present { picture, own: 40, back, xess }], &[(41, vec![(Done, Some(true))])]);
+        assert!(one(Some(all[0]), 0, true)[0].ends_with("not known, no list with a mark behind it; the call has not come back"));
+        assert!(one(None, 40, true)[0].starts_with("the window's picture, submission 40: not known, its list had no mark"));
+        assert_eq!(one(Some((In, None)), 40, false), ["the window's picture, submission 40: BEGUN AND NOT FINISHED"]);
+        assert!(one(Some((In, Some(false))), 40, true)[0].contains("nor was the work before it (it may only have been under way)"));
+    }
+
+    /// The picture's mark is taken while its list is at hand, and the present noted around its call; the report has both.
+    #[test]
+    fn each_present_is_noted_around_its_call() {
+        let host = include_str!("../host.rs").replace("\r\n", "\n");
+        let mut at = 0;
+        for piece in [
+            "copy.close();\n",
+            "let picture = copy.list.mark();",
+            "= match slot {",
+            "removal::picture_sent(picture, if flown == 0 { started() } else { flown }, xefg)",
+            "crate::xefg::before_present();",
+            "let result = crate::reflex::around_present(||",
+            "removal::present_returned(",
+            "presented(result);",
+        ] {
+            at += host[at..].find(piece).unwrap_or_else(|| panic!("no {piece} in its place"));
+        }
+        let of = |source: &str, head: &str| source[source.find(head).unwrap()..].split_once("\n}\n").unwrap().0.to_owned();
+        assert!(of(&host, "\nfn say_flights(").contains("removal::present_lines(flights)"));
+        assert!(of(&include_str!("removal.rs").replace("\r\n", "\n"), "\npub(crate) fn say_standing(").contains("present_lines(&flights)"));
     }
 
     #[test]

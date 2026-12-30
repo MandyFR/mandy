@@ -31,6 +31,7 @@ import {
   type RuleState,
   dlssNrWithFrameGeneration,
   isRtx20to40,
+  nativeByDefault,
   isRtx50,
   isRtxCard,
   neuralRenderingOn,
@@ -38,6 +39,7 @@ import {
 
 const defaultLaunch: LaunchOptions = {
   engine: 'usual',
+  engineChosen: false,
   console: 'series-s',
   resolution: 'default',
   streamBudget: null,
@@ -413,7 +415,11 @@ describe('advancedWrongParts', () => {
   })
   test('two on one line with a space between them are two, in quotes they are one value', () => {
     const line = 'LEONIDA_A=b8e4 LEONIDA_B=1'
-    expect([advancedWrongParts(line), advancedValue(line, 'LEONIDA_A'), advancedValue(line, 'LEONIDA_B')]).toEqual([[], 'b8e4', '1'])
+    expect([advancedWrongParts(line), advancedValue(line, 'LEONIDA_A'), advancedValue(line, 'LEONIDA_B')]).toEqual([
+      [],
+      'b8e4',
+      '1',
+    ])
     expect(advancedValue('LEONIDA_A=C:\\My games LEONIDA_B=1', 'LEONIDA_A')).toBe('C:\\My games')
     expect(advancedValue("LEONIDA_A='x LEONIDA_B=1'", 'LEONIDA_A')).toBe('x LEONIDA_B=1')
   })
@@ -570,6 +576,25 @@ describe('autoInstallIds (legacy autoInstallRuntimes)', () => {
     const expected = ['agility', 'sdl', 'dlss', 'fsr', 'streamline']
     expect(autoInstallIds(all, null)).toEqual(expected)
     expect(autoInstallIds(all, gpu(null))).toEqual(expected)
+  })
+
+  test('AMD’s denoiser installs itself on a Radeon RX 9000 alone, though it is a package on request', () => {
+    const denoiser = { ...pkg('fsr-rr'), onRequest: true }
+    const names = (gpuName: string | null) => autoInstallIds([pkg('fsr'), denoiser], gpu(gpuName))
+    for (const name of ['AMD Radeon RX 9070 XT', 'AMD Radeon(TM) RX 9060 XT', 'AMD Radeon AI PRO R9700']) {
+      expect(names(name), name).toEqual(['fsr', 'fsr-rr'])
+    }
+    for (const name of [
+      'AMD Radeon RX 7900 XTX',
+      'AMD Radeon R9 390',
+      'AMD Radeon RX 9070 XT (RADV GFX1201)',
+      'NVIDIA GeForce RTX 4070',
+      null,
+    ]) {
+      expect(names(name), String(name)).toEqual(['fsr'])
+    }
+    const there = { ...denoiser, status: 'Verified' as const }
+    expect(autoInstallIds([there], gpu('AMD Radeon RX 9070 XT'))).toEqual([])
   })
 
   test('only Missing packages: one on disk with other files (Installed) or Verified is left alone', () => {
@@ -809,4 +834,32 @@ describe("the F1 menu file under the launcher's defaults", () => {
     expect(mfgUnlockerMenuWrite(false, {})).toBeNull()
     expect(mfgUnlockerMenuWrite(true, values)).toBeNull()
   })
+})
+
+test('the native engine is the default from 8 GB on, on the cards it is good on', () => {
+  const pc = (gpu: string, gb: number, platform = 'windows') => ({
+    gpu,
+    platform,
+    vramBytes: gb * 1024 ** 3 - 4 * 1024 ** 2,
+    logicalCores: 16,
+    os: '',
+  })
+  const yes = [
+    pc('NVIDIA GeForce RTX 2080', 8),
+    pc('NVIDIA GeForce RTX 4070 Laptop GPU', 8),
+    pc('NVIDIA GeForce RTX 5090', 32),
+    pc('AMD Radeon RX 6650 XT', 8),
+    pc('AMD Radeon RX 7600M XT', 8),
+    pc('AMD Radeon RX 9070 XT', 16),
+  ]
+  const no = [
+    pc('NVIDIA GeForce RTX 3050', 6),
+    pc('NVIDIA GeForce GTX 1080', 8),
+    pc('AMD Radeon RX 5700 XT', 8),
+    pc('Intel(R) Arc(TM) B580 Graphics', 12),
+    pc('NVIDIA GeForce RTX 4090', 24, 'linux'),
+    null,
+  ]
+  expect(yes.map(nativeByDefault)).toEqual(yes.map(() => true))
+  expect(no.map(nativeByDefault)).toEqual(no.map(() => false))
 })

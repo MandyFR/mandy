@@ -113,6 +113,7 @@ mod pace;
 pub(crate) use pace::{even_line, keep_even};
 pub(crate) use tick::has_room;
 mod passes;
+pub(crate) mod path_tracing;
 pub mod pictures;
 mod present;
 mod listing;
@@ -155,6 +156,7 @@ mod strangers;
 pub(crate) mod strayed;
 pub(crate) mod streamline;
 mod stretch;
+mod stuck;
 pub(crate) mod submit;
 pub(crate) mod targets;
 mod targets_ahead;
@@ -247,7 +249,7 @@ pub(crate) fn pictures_given_up() -> u64 {
 /// How far the card has come with what it was given, for a game that stands still: in which of our lists it is and at which program, and how many
 /// instances for rays had nothing in them.
 pub(crate) fn how_far() -> String {
-    hooks::how_far().unwrap_or_else(|| "the card has been given nothing".into()) + card::where_it_stops() + &stood::told_at_once() + &rays::told()
+    hooks::how_far().unwrap_or_else(|| "the card has been given nothing".into()) + card::where_it_stops() + &stood::told() + &rays::told()
 }
 
 /// What the game has of the card's memory and what Windows gives it, for the same. (Windows is asked, and may stand as well.)

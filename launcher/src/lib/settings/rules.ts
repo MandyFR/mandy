@@ -195,6 +195,19 @@ export function isRtxCard(hardware: Card | null | undefined): boolean {
   return isRtx50(hardware) || isRtx20to40(hardware)
 }
 
+/** The least memory of its own a card has for the native engine by default: cards of 8 GB say a little less. */
+const NATIVE_VRAM = 7.5 * 1024 ** 3
+
+/**
+ * A card PLAY starts the native engine on until the player chooses one: an RTX, or a Radeon RX 6000 or newer, with 8 GB or
+ * more, on Windows. Every other card, Intel's among them, starts with the stable one.
+ */
+export function nativeByDefault(hardware: Hardware | null | undefined): boolean {
+  if (!hardware || (hardware.platform ?? 'windows') !== 'windows' || (hardware.vramBytes ?? 0) < NATIVE_VRAM)
+    return false
+  return isRtxCard(hardware) || /\bRX\s*[679]\d{3}(?!\d)/i.test(cardName(hardware))
+}
+
 /**
  * The settings.ini key of DLSS 5 (Neural Rendering): `off` or `on`, absent (`default`) reading as the game's default,
  * off. The game's F1 menu writes it while it runs, so SETTINGS shows what F1 left at the next read of settings.ini.
@@ -312,14 +325,27 @@ export function runtimeNeeded(id: string, hardware: Card | null | undefined): bo
   return (!NVIDIA_PACKAGES.test(id) || !isKnownNonNvidia(hardware)) && (id !== 'mfg' || isRtx20or30(hardware))
 }
 
+/** The package of AMD's denoiser, which FSR Ray Regeneration (`fsr_rr`) runs with. */
+export const RAY_REGENERATION_PACKAGE = 'fsr-rr'
+
+/**
+ * A Radeon of the RX 9000 series on Windows, the cards AMD's denoiser is made for (the game's `is_rx_9000`), by its name.
+ * Linux names the driver too (RADV): the game does not offer it there.
+ */
+export function isRx9000(hardware: Card | null | undefined): boolean {
+  const name = hardware?.gpu ?? ''
+  return /\bradeon\b.*\b(RX 9\d{3}|R9700)/i.test(name) && !/\bRADV\b/i.test(name)
+}
+
 /**
  * The missing runtime packages that install themselves (legacy `autoInstallRuntimes`): the Missing ones this card
- * uses (`runtimeNeeded`). A package on disk (Verified, or Installed with other files) is not touched.
+ * uses (`runtimeNeeded`), and AMD's denoiser on the cards it is for: its option can be turned on in the game, where
+ * nothing installs it. A package on disk (Verified, or Installed with other files) is not touched.
  */
 export function autoInstallIds(packages: Package[], hardware: Card | null | undefined): string[] {
-  return packages
-    .filter((p) => p.status === 'Missing' && !p.onRequest && runtimeNeeded(p.id, hardware))
-    .map((p) => p.id)
+  const wanted = (p: Package): boolean =>
+    p.id === RAY_REGENERATION_PACKAGE ? isRx9000(hardware) : !p.onRequest && runtimeNeeded(p.id, hardware)
+  return packages.filter((p) => p.status === 'Missing' && wanted(p)).map((p) => p.id)
 }
 
 /**

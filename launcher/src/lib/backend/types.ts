@@ -30,6 +30,8 @@ export interface BenchmarkRequest {
   uncapped: boolean
   note: string
   variants: BenchmarkVariant[]
+  /** The PortWatch board the reference track is flown for; its preset takes the place of the options above. */
+  portwatch?: 'series-x' | 'series-s' | null
 }
 
 export interface BenchmarkSummary {
@@ -81,8 +83,10 @@ export interface Paths {
 }
 
 export interface LaunchOptions {
-  /** `usual`, or `native`: the second engine, experimental, which only the player's own choice turns on. */
+  /** `usual`, or `native`: the second engine. */
   engine: string
+  /** The player chose the engine. Until then it is picked by the card (`nativeByDefault`). */
+  engineChosen: boolean
   console: string
   resolution: string
   streamBudget: number | null

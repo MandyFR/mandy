@@ -1,4 +1,4 @@
-# The native engine (experimental, off by default)
+# The native engine
 
 `native/` is a second engine beside the usual one. The usual engine answers the game as the console's Direct3D would, call by call.
 This one takes the place of the game's own drawing functions and records Direct3D 12 itself, from the state the game keeps in
@@ -10,8 +10,9 @@ memory. It is a workspace of its own: nothing in `crates/` or `apps/` depends on
 
 ## In the launcher
 
-PLAY has the choice "Engine: Usual / Native (experimental)", and SETTINGS › Game and folders the same row, wherever `native\leonida-native.exe`
-lies beside `leonida.exe`. It is off until the player turns it on, in a box that says what is missing, what the first start costs and where the
+PLAY has the choice "Engine: Stable / Native", and SETTINGS › Game and folders the same row, wherever `native\leonida-native.exe`
+lies beside `leonida.exe`. Until the player chooses, it is picked on Windows for an RTX, or a Radeon RX 6000 or newer, with 8 GB or more (`nativeByDefault` in
+`launcher/src/lib/settings/rules.ts`), and the usual one for every other card. Turned on by hand, it goes through a box that says what is missing, what the first start costs and where the
 copies of the saves are. The launcher then sets `LEONIDA_NATIVE=1` for PLAY and "Compile only" (never for the questions it asks or the
 benchmark). A `LEONIDA_NATIVE` typed in the advanced options goes over it.
 
@@ -134,10 +135,11 @@ F3 shows how the game runs, as with the usual engine. `LEONIDA_NATIVE_SCENE=<fil
 |---|---|---|---|
 | Smoother fog and smoke | Quality, Water and fog | off, on | `LEONIDA_NATIVE_FOG_FILTER=0/1` |
 | Smoother water reflections (nothing with Ray Reconstruction) | Quality, Water and fog | off, on | `LEONIDA_NATIVE_WATER_FILTER=0/1` |
+| Path tracing, an experiment (only with DLSS Ray Reconstruction; one start of the game to turn it on) | Quality, Shadows, light and reflections | off, partial, full | `LEONIDA_NATIVE_PATH_TRACING=off/lite/full` |
 | Processor cores (grey without two parts of six cores or more, and on Wine) | Advanced, If something goes wrong | Windows decides, one part | `LEONIDA_NATIVE_CORES=free/ccd` |
 | Frame rate line (grey: nothing draws it yet) | Display, the menu's section | none yet | none yet |
 
-A change counts at once and is kept in `menu_style.ini` under the row's key (`fog_filter`, `water_filter`, `cores`); what is kept there goes before the
+A change counts at once and is kept in `menu_style.ini` under the row's key (`fog_filter`, `water_filter`, `path_tracing`, `cores`); what is kept there goes before the
 variable. A row left at its default shows that default, whatever the variable says. Choosing the default again removes the key: the
 variable counts again at the next start.
 

@@ -512,6 +512,7 @@ impl Engine for Native {
             "frame_generation" | "frame_generator" => Some(render::generate::status()).filter(|_| settings::wanted(leonida_native_game::settings::Target::FrameGeneration).is_some_and(|n| n > 0.0)),
             "total_frame_rate" => render::frames::all_status(),
             "fsr_rr" => render::fsr::regeneration::status(),
+            "path_tracing" => render::path_tracing::status(),
             "neural_rendering" => Some(render::neural::status()),
             "neural_level" => Some(render::neural::level_status()),
             key if key.starts_with("color_") => Some(render::filters_line()),

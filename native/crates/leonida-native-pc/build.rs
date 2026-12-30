@@ -181,6 +181,7 @@ const PROGRAMS: &[(&str, &str, &str, &str, &[&str])] = &[
     ("rays_corners", "rays", "cs_6_6", "corners", &[]),
     ("rays_positions", "rays", "cs_6_6", "positions", &[]),
     ("rays_instances", "rays", "cs_6_6", "instances", &[]),
+    ("rays_places", "rays", "cs_6_6", "places", &[]),
     ("alike_corner", "alike", "vs_6_6", "corner", &[]),
     ("rectangles", "rectangles", "gs_6_0", "main", &[]),
     ("rectangles_c4_t2", "rectangles", "gs_6_0", "main", &["-DCOLOUR=float4", "-DFIRST=float2"]),
@@ -226,9 +227,15 @@ const PROGRAMS: &[(&str, &str, &str, &str, &[&str])] = &[
     ("fog_dots", "fog_dots", "cs_6_0", "main", &["-Gis"]),
     ("fog_even", "fog_even", "cs_6_0", "main", &[]),
     ("water_gather", "water_gather", "cs_6_0", "main", &[]),
+    ("path_tracing_sun", "path_tracing/sun_shadow", "cs_6_6", "main", TRACED),
+    ("path_tracing_contact", "path_tracing/contact", "cs_6_6", "main", TRACED),
+    ("path_tracing_guide", "path_tracing/guide_fill", "cs_6_6", "main", TRACED),
+    ("path_tracing_bounce", "path_tracing/bounce", "cs_6_6", "main", TRACED),
     ("0e90505eff274aa4", "programs/0e90505eff274aa4.compute", "cs_6_6", "main", OF_THE_GAME),
     ("0aa7934094794dbf", "programs/0aa7934094794dbf.compute", "cs_6_6", "main", OF_THE_GAME),
 ];
+/// Those that trace rays for the light (`render/path_tracing`).
+const TRACED: &[&str] = &["-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug"];
 /// Those that stand in the place of one of the pack's (`render/renewed.rs`), as the pack's are made.
 const OF_THE_GAME: &[&str] = &["-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug", "-DLEONIDA_NATIVE_VIEW_HEAP_SIZE=1000000u"];
 

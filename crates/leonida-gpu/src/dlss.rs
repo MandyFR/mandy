@@ -2613,6 +2613,8 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) 
 /// What the card's time in the feature's making and evaluation goes under
 /// (`crate::cardzones`).
 pub(crate) const CARD_UPSCALING: &str = "layer: DLSS upscaling";
+/// What a lost card's report calls the same with ray reconstruction (`crate::standing`).
+const CARD_RECONSTRUCTION: &str = "layer: DLSS ray reconstruction";
 
 /// `ffxDispatch(context, description)`: on an FSR context the runtime's
 /// dispatch ([`crate::fsr::dispatch`]), else DLSS evaluated where the
@@ -3128,8 +3130,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"DLSS.Pre.Exposure", usable_pre_exposure(pre_exposure));
             map.set_f32(c"DLSS.Exposure.Scale", exposure_scale(feature.auto_exposure, guides.is_some(), who));
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
+            let noted = list.list.upscales(if guides.is_some() { CARD_RECONSTRUCTION } else { CARD_UPSCALING });
             // SAFETY: an open host list, a live feature and its map.
             let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
+            list.list.upscaled(noted);
             feature.history.evaluated(dispatch, result, now);
             (result, reset)
         };

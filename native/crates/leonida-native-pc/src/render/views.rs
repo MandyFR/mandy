@@ -1614,10 +1614,15 @@ impl Views {
     /// # Safety
     /// As [`Self::record`].
     pub(crate) unsafe fn bytes_shown(&self, record: u64) -> Option<(u64, u64)> {
+        // SAFETY: the caller's.
+        self.bytes_of(unsafe { self.read(record) }?)
+    }
+
+    /// The same of what a record says.
+    pub(crate) fn bytes_of(&self, says: Says) -> Option<(u64, u64)> {
         // (A raw view is bound from the multiple of 16 below it on; the program adds the rest.)
         let shown = |v: &decode::BufferView| (v.address + u64::from(v.shift), v.own_bytes() - u64::from(v.shift));
-        // SAFETY: the caller's.
-        let (words, memory, unordered) = match unsafe { self.read(record) }? {
+        let (words, memory, unordered) = match says {
             Says::Constant { address, size } => return Some((self.space.title_address(address), size.into())),
             Says::Shader { resource, desc } => (desc, resource, false),
             Says::Unordered { resource, desc } => (desc, resource, true),
@@ -1631,6 +1636,44 @@ impl Views {
         let What::Buffer { address, bytes } = memory.what()? else { return None };
         let v = decode::buffer(&words.unwrap_or_else(|| whole_buffer(bytes, unordered)), unordered, self.space.title_address(address)).ok()?;
         Some(shown(&v))
+    }
+
+    /// The texture a persistent slot shows as programs read it: the view's words, and the texture if it is one of ours. `None`: it shows none, or one
+    /// it does not keep.
+    pub(super) fn texture_shown(&self, slot: u32) -> Option<([u32; 10], Option<Arc<Tex>>)> {
+        if Self::of_ring(slot) || self.is_stale(slot) {
+            return None;
+        }
+        let shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+        match shard.get(&slot)? {
+            Keep::Ours(t) => Some((t.view(None, false)?.0, Some(t.clone()))),
+            Keep::File(t) => Some((t.words, None)),
+        }
+    }
+
+    /// Whether a persistent slot shows a texture that it keeps.
+    pub(super) fn shows_texture(&self, slot: u32) -> bool {
+        self.stands_in[slot as usize].load(Acquire) != 0 && !self.is_stale(slot)
+    }
+
+    /// Another number each time a persistent slot shows something else, also when a texture of the files came or went.
+    pub(super) fn turn_of(&self, slot: u32) -> u64 {
+        u64::from(self.turns[slot as usize].load(Acquire)) | u64::from(self.slots[slot as usize].waits.load(Acquire)) << 32
+    }
+
+    /// Nobody else makes a view of `place` until this is dropped.
+    pub(super) fn making(&self, place: u32) -> std::sync::MutexGuard<'_, ()> {
+        self.places.making(place)
+    }
+
+    /// What the words of a record say.
+    pub(super) fn said_by(&self, words: &Words) -> Option<Says> {
+        records::read(&self.shapes, words)
+    }
+
+    /// Where a view for a slot of the ring is written.
+    pub(super) fn at(&self, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        self.seen.at(slot)
     }
 
     /// The texture a slot's view really shows, for people. (A slot of the ring does not say.)

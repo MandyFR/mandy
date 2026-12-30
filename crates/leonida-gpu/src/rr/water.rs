@@ -334,7 +334,7 @@ fn copy(list: &HostList, copies: &mut Copies<Kept>, found: &Found, frame: u64) -
 }
 
 /// The first subresource of `texture`, as a copy names it.
-pub(super) fn whole(texture: &ID3D12Resource) -> D3D12_TEXTURE_COPY_LOCATION {
+pub(crate) fn whole(texture: &ID3D12Resource) -> D3D12_TEXTURE_COPY_LOCATION {
     D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: the same pointer, not counted: a copy location does not own its resource.
         pResource: unsafe { std::mem::transmute_copy(texture) },

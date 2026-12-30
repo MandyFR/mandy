@@ -388,6 +388,15 @@ describe('PC SETUP problems on the status line', () => {
     expect(screen.getByTestId('setup-badge')).toHaveTextContent('1')
   })
 
+  test('another profile than the advised one is the player’s choice: no line and no badge', async () => {
+    const advice = { ...problem('preset', 'Settings for your VRAM', 'info'), fix: 'Apply recommended' }
+    await start({ commands: { pcChecks: () => Promise.resolve([advice]) } })
+    await waitFor(() => expect(stores.setup.checks).toHaveLength(1))
+    expect(headline()).toHaveTextContent('Ready')
+    expect(screen.queryByTestId('status-line')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('setup-badge')).not.toBeInTheDocument()
+  })
+
   test('update ready shows it too', async () => {
     await start({ scenario: 'update-ready', commands: { pcChecks: () => Promise.resolve(twoChecks) } })
     await waitFor(() => expect(stores.screen).toBe('update-ready'))
@@ -828,7 +837,7 @@ describe('the crash notice', () => {
   test('a game of the native engine closed for not responding does not send to the shaders of the usual one', async () => {
     await crash({ reason: 'not_responding', message: 'Windows closed the game (sample).', native: true })
     const notice = screen.getByRole('alert')
-    expect(notice).toHaveTextContent('had stopped responding (0xCFFFFFFF). The native engine is still being tried out')
+    expect(notice).toHaveTextContent('had stopped responding (0xCFFFFFFF). Send the report, and go back to Stable')
     expect(notice).not.toHaveTextContent('Compile only')
     expect(within(notice).queryByRole('button', { name: 'Compile only' })).toBeNull()
   })

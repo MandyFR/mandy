@@ -29,6 +29,7 @@ use super::ends::Ends;
 use super::engine::{self, Engine, Pipe, Roots, at, block};
 use super::fast::{Map, Rows};
 use super::kept::Kept;
+use super::path_tracing;
 use super::card::{self, Intel};
 use super::clock;
 use super::crash;
@@ -1518,6 +1519,18 @@ impl Recorder {
         }
     }
 
+    /// Where the record of such an entry is.
+    ///
+    /// # Safety
+    /// As [`Self::says`].
+    pub(super) unsafe fn record_of(&mut self, pipe: Pipe, slot: u8, entry: u32) -> Option<u64> {
+        // SAFETY: the caller's.
+        unsafe {
+            let i = pipe.roots(self.ctx)?.table_at(slot)?;
+            Some(self.cell(usize::from(pipe != Pipe::Graphics), i, entry).record).filter(|&record| record != 0)
+        }
+    }
+
     /// The structure for rays such an entry names (the card's address).
     ///
     /// # Safety
@@ -1635,6 +1648,9 @@ impl Recorder {
             self.worked = true;
             self.units += DRAW - 1;
             self.tally.dispatches += 1;
+            if path_tracing::on() {
+                path_tracing::capture(self, pipe);
+            }
             if rr::makes() {
                 self.tell_of_rays(pipe);
             } else if super::fsr::regeneration::on() {

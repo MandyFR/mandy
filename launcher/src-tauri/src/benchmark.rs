@@ -20,11 +20,16 @@ use crate::{
     stats::PrepareState,
 };
 
-const VERSION: &str = "1.0.0";
-const PACKAGE: &str = "virage-v1.0.0-win-x64";
+const VERSION: &str = "1.1.0";
+const PACKAGE: &str = "virage-v1.1.0-win-x64";
 const URL: &str =
-    "https://github.com/VIrage-bench/VIrage/releases/download/v1.0.0/virage-v1.0.0-win-x64.zip";
-const SHA256: &str = "c1528d92e49456b59666bdcc07e840b0df37a76dd3feefb3b68e2f5c16348767";
+    "https://github.com/VIrage-bench/VIrage/releases/download/v1.1.0/virage-v1.1.0-win-x64.zip";
+const SHA256: &str = "d167c4b071d7748bfad11392e3059e9a9d93c6020d5a3f860f6a68f9609a1de8";
+/// The same release without its own runner: the library alone, which has the presets of PortWatch and flies its track in one game ([`portwatch`]).
+const HEADLESS: &str = "virage-v1.1.0-headless-win-x64";
+const HEADLESS_URL: &str =
+    "https://github.com/VIrage-bench/VIrage/releases/download/v1.1.0/virage-v1.1.0-headless-win-x64.zip";
+const HEADLESS_SHA256: &str = "f82c4f62bca0d47848d8a61ba414e553244e7b36ba26c4e16275ca0f2d00005c";
 const TRACKS: &[&str] = &[
     "virage-reference",
     "atlantic",
@@ -53,6 +58,9 @@ pub struct Request {
     uncapped: bool,
     note: String,
     variants: Vec<Variant>,
+    /// The board of PortWatch the track is for, `series-x` or `series-s`: its preset, and nothing else of the request.
+    #[serde(default)]
+    portwatch: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -219,9 +227,12 @@ pub fn frame_log(base: &Path, id: &str) -> Result<(String, String)> {
     ensure!(matches!(meta.status.as_str(), "complete" | "contaminated") && !meta.warmup, "Only a finished benchmark has a log to share");
     let (path, report) = report(&dir).context("This benchmark has no report")?;
     let frames = frames(&path, &report.passes).context("This benchmark kept no frame times: run it again with this version")?;
+    // (The program the frames are of: the native engine's game is one of its own.)
+    let native = meta.settings.get("engine").is_some_and(|engine| engine == native_engine::NATIVE);
+    let program = if native { native_engine::GAME } else { "leonida.exe" };
     let mut log = String::from("Application,FrameTime\n");
     for ms in frames {
-        log.push_str(&format!("leonida.exe,{ms:.4}\n"));
+        log.push_str(&format!("{program},{ms:.4}\n"));
     }
     Ok((meta.track, log))
 }
@@ -258,12 +269,14 @@ pub fn overview(base: &Path, control: &Control) -> Overview {
 }
 
 fn install(base: &Path) -> Result<PathBuf> {
+    install_package(base, PACKAGE, URL, SHA256, &["virage.exe", "tools/virage.dll", "manifest.json"])
+}
+
+fn install_package(base: &Path, package: &str, url: &str, sha256: &str, files: &[&str]) -> Result<PathBuf> {
+    let whole = |dir: &Path| files.iter().all(|file| dir.join(file).is_file());
     let tools = base.join("benchmark-tools");
-    let installed = tools.join(PACKAGE);
-    if installed.join("virage.exe").is_file()
-        && installed.join("tools/virage.dll").is_file()
-        && installed.join("manifest.json").is_file()
-    {
+    let installed = tools.join(package);
+    if whole(&installed) {
         return Ok(installed);
     }
     ensure!(
@@ -275,21 +288,16 @@ fn install(base: &Path) -> Result<PathBuf> {
     let staging = tempfile::tempdir_in(&tools)?;
     let mut archive = runtimes::fetch(
         &runtimes::client()?,
-        URL,
-        PACKAGE,
+        url,
+        package,
         tempfile::tempfile()?,
         &mut |_, _| {},
     )?;
-    runtimes::verify(&runtimes::hash(&mut archive)?, SHA256, PACKAGE)?;
+    runtimes::verify(&runtimes::hash(&mut archive)?, sha256, package)?;
     archive.seek(SeekFrom::Start(0))?;
     zip::ZipArchive::new(archive)?.extract(staging.path())?;
-    let unpacked = staging.path().join(PACKAGE);
-    ensure!(
-        unpacked.join("virage.exe").is_file()
-            && unpacked.join("tools/virage.dll").is_file()
-            && unpacked.join("manifest.json").is_file(),
-        "The VIrage archive is incomplete"
-    );
+    let unpacked = staging.path().join(package);
+    ensure!(whole(&unpacked), "The VIrage archive is incomplete");
     fs::rename(unpacked, &installed)?;
     Ok(installed)
 }
@@ -527,6 +535,53 @@ mod tests {
         for id in ["run-2", "run-3", "run-4", "", "..", "../benchmarks/run-1"] {
             assert!(frame_log(temp.path(), id).is_err(), "{id}");
         }
+        // The native engine's game is a program of its own, and the log says so.
+        let meta = temp.path().join("benchmarks/run-1/mandy.json");
+        let native = fs::read_to_string(&meta).unwrap().replace(r#""settings":{}"#, r#""settings":{"engine":"native"}"#);
+        fs::write(&meta, native).unwrap();
+        assert!(frame_log(temp.path(), "run-1").unwrap().1.contains("\nleonida-native-game.exe,33.3333\n"));
+    }
+
+    #[test]
+    fn a_board_of_portwatch_has_its_own_settings() {
+        let config = Config::default();
+        let of = |values: &[(&str, &str)], board: &Board| {
+            let values = values.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+            board_config(&config, &values, board).unwrap()
+        };
+        let (x, set) = of(&[("upscaler", "dlss")], &BOARDS[0]);
+        assert_eq!((x.launch.console.as_str(), x.launch.resolution.as_str()), ("series-x", "3840x2160"));
+        assert_eq!((set["upscaler"].as_str(), set["upscaler_mode"].as_str()), ("dlss", "quality"));
+        assert_eq!((set["rt_directional_shadows"].as_str(), set["rt_local_shadows"].as_str()), ("ultra", "ultra"));
+        assert_eq!((set["motion_blur"].as_str(), set["frame_generation"].as_str()), ("off", "off"));
+        let (s, set) = of(&[("upscaler", "off")], &BOARDS[1]);
+        assert_eq!((s.launch.console.as_str(), s.launch.resolution.as_str()), ("series-s", "1920x1080"));
+        assert_eq!((set["upscaler"].as_str(), set["rt_local_shadows"].as_str()), ("fsr", "low"));
+        // The game's settings take every one of them.
+        let temp = tempfile::tempdir().unwrap();
+        let kept = settings::save(temp.path(), &set).unwrap();
+        assert_eq!((kept["rt_local_shadows"].as_str(), kept["motion_blur"].as_str()), ("low", "off"));
+    }
+
+    #[test]
+    fn a_track_is_good_without_its_last_pass_and_not_without_another() {
+        let of = |bad: &[(usize, &str)], passes: usize| {
+            let temp = tempfile::tempdir().unwrap();
+            for n in 1..=passes {
+                let dir = temp.path().join(format!("pass_{n:02}_zone"));
+                fs::create_dir_all(&dir).unwrap();
+                let why = bad.iter().find(|(pass, _)| *pass == n).map(|(_, why)| *why);
+                let flight = serde_json::json!({ "valid": why != Some(""), "settings": { "compliance": {
+                    "rated": why.is_none(), "reasons": why.filter(|why| !why.is_empty()).into_iter().collect::<Vec<_>>() } } });
+                fs::write(dir.join("run_01.json"), flight.to_string()).unwrap();
+            }
+            track_outcome(temp.path())
+        };
+        assert_eq!(of(&[], 7), (true, "7 of 7 passes are good for PortWatch.".into()));
+        assert_eq!(of(&[(7, "")], 7), (true, "6 of 7 passes are good for PortWatch. pass 7: not valid".into()));
+        let low = "RT local shadows Low, expected Ultra";
+        assert_eq!(of(&[(2, low)], 7), (false, format!("6 of 7 passes are good for PortWatch. pass 2: {low}")));
+        assert!(!of(&[], 6).0 && !of(&[], 0).0);
     }
 
     #[test]
@@ -596,8 +651,9 @@ fn selected_adapter(path: &Path) -> Option<String> {
         })
 }
 
+/// The code the process ended with; none where the player stopped it.
 #[cfg(windows)]
-fn supervise(mut command: Command, control: &Control) -> Result<()> {
+fn supervise(mut command: Command, control: &Control) -> Result<Option<i32>> {
     use std::{
         mem::size_of_val,
         os::windows::{
@@ -666,21 +722,230 @@ fn supervise(mut command: Command, control: &Control) -> Result<()> {
         if control.cancel.load(Ordering::Acquire) {
             drop(job);
             child.wait()?;
-            return Ok(());
+            return Ok(None);
         }
-        if child.try_wait()?.is_some() {
-            return Ok(());
+        if let Some(status) = child.try_wait()? {
+            return Ok(status.code());
         }
         thread::sleep(Duration::from_millis(150));
     }
 }
 
 #[cfg(not(windows))]
-fn supervise(_command: Command, _control: &Control) -> Result<()> {
+fn supervise(_command: Command, _control: &Control) -> Result<Option<i32>> {
     anyhow::bail!("VIrage requires Windows");
 }
 
+/// A board of PortWatch: VIrage reads these from the game, and refuses its seal where one is another.
+struct Board {
+    console: &'static str,
+    resolution: &'static str,
+    shadows: &'static str,
+}
+
+const BOARDS: [Board; 2] = [
+    Board { console: "series-x", resolution: "3840x2160", shadows: "ultra" },
+    Board { console: "series-s", resolution: "1920x1080", shadows: "low" },
+];
+
+/// What a run for `board` changes in the player's own settings, the rest of which stays: two thirds of the output's lines are drawn, by the upscaler
+/// that is chosen or FSR, which every card has. (XeSS has other steps.)
+fn board_config(base: &Config, values: &Values, board: &Board) -> Result<(Config, Values)> {
+    let mut config = base.clone();
+    config.launch.console = board.console.to_owned();
+    config.launch.resolution = board.resolution.to_owned();
+    config.validate()?;
+    let upscaler = values.get("upscaler").map_or("default", String::as_str);
+    let changes = [
+        ("picture_preset", "default"),
+        ("frame_generation", "off"),
+        ("frame_rate", "unlimited"),
+        ("motion_blur", "off"),
+        ("upscaler", if upscaler == "dlss" { "dlss" } else { "fsr" }),
+        ("upscaler_mode", "quality"),
+        ("rt_directional_shadows", board.shadows),
+        ("rt_local_shadows", board.shadows),
+    ];
+    Ok((config, changes.map(|(key, value)| (key.to_owned(), value.to_owned())).into()))
+}
+
+/// What VIrage wrote of one flight, as far as the launcher says it.
+#[derive(Deserialize)]
+struct Flight {
+    valid: bool,
+    settings: FlightSettings,
+}
+
+#[derive(Deserialize)]
+struct FlightSettings {
+    compliance: Compliance,
+}
+
+#[derive(Deserialize)]
+struct Compliance {
+    rated: bool,
+    #[serde(default)]
+    reasons: Vec<String>,
+}
+
+/// How a track ended, for the history: whether PortWatch can take it, and why not. (The last pass, at 220 km/h, may fail: PortWatch counts the others.)
+fn track_outcome(series: &Path) -> (bool, String) {
+    let mut passes = directories(series);
+    passes.retain(|dir| dir.file_name().is_some_and(|name| name.to_string_lossy().starts_with("pass_")));
+    passes.sort();
+    let (mut good, mut wrong) = (Vec::new(), Vec::new());
+    for (n, dir) in passes.iter().enumerate() {
+        let flight: Option<Flight> = read_json(&dir.join("run_01.json"));
+        match flight {
+            Some(flight) if flight.valid && flight.settings.compliance.rated => good.push(n + 1),
+            Some(flight) if !flight.settings.compliance.reasons.is_empty() => {
+                wrong.push(format!("pass {}: {}", n + 1, flight.settings.compliance.reasons.join(", ")));
+            }
+            _ => wrong.push(format!("pass {}: not valid", n + 1)),
+        }
+    }
+    let enough = passes.len() == 7 && good.len() >= 6 && good[..6] == [1, 2, 3, 4, 5, 6];
+    let mut says = format!("{} of 7 passes are good for PortWatch.", good.len());
+    if !wrong.is_empty() {
+        says += &format!(" {}", wrong.join("; "));
+    }
+    (enough, says)
+}
+
+/// VIrage's reference track with a preset of PortWatch, in one game: seven passes, each once to warm up and once measured, some 25 minutes. The folder
+/// of its files is shown at the end; the player sends it.
+fn portwatch(base: &Path, config: &Config, board: &Board, control: &Control) -> Result<()> {
+    diagnostics::play_gate(&config.paths.game_dir, &config.launch.advanced)?;
+    let core = std::path::absolute(&config.paths.leonida_exe)?;
+    let game = std::path::absolute(config.paths.game_dir.join(GAME_EXE))?;
+    let root = process::runtime_dir(&core)?;
+    let own = config::data_dir(&config.paths.data_dir)?;
+    let native = native_engine::chosen(config);
+    if native {
+        ensure_native_ready(native_engine::is_there(&core), native_engine::state(config))?;
+    }
+    let title_settings = settings::read_optional(&settings::path(&own))?;
+    let (config, overrides) = board_config(config, &settings::load(&own)?, board)?;
+    let package = install_package(base, HEADLESS, HEADLESS_URL, HEADLESS_SHA256, &["mods/VIrage.asi", "mods/VIrage.ini", "VIrage-App.exe"])?;
+    let history = base.join("benchmarks");
+    fs::create_dir_all(&history)?;
+    let dir = std::path::absolute(tempfile::Builder::new().prefix("portwatch-").tempdir_in(&history)?.keep())?;
+    let data = dir.join("data");
+    settings::atomic_write(&settings::path(&data), title_settings.as_bytes())?;
+    let values = settings::save(&data, &overrides)?;
+    // (The library looks for its tracks beside itself.)
+    copy_folder(&package.join("mods"), &dir)?;
+    let library = dir.join("virage.dll");
+    fs::rename(dir.join("VIrage.asi"), &library)?;
+    let series = dir.join("portwatch");
+    let engine = if native { native_engine::NATIVE } else { "usual" };
+    let env = process::question_env(&config, &root)?;
+    let mut effective = overrides.clone();
+    effective.insert("resolution".into(), config.launch.resolution.clone());
+    let mut command = Command::new(&core);
+    let mut snapshot = settings_for_run(&mut command, &env, &config, &values, &effective);
+    snapshot.insert("engine".into(), engine.into());
+    let manifest = dir.join("port.json");
+    let said = serde_json::json!({ "schema_version": 1, "port": "mandy", "version": crate::updater::CURRENT_VERSION, "settings": snapshot });
+    settings::atomic_write(&manifest, &serde_json::to_vec_pretty(&said)?)?;
+    let mut meta = Metadata {
+        batch: dir.file_name().context("Invalid benchmark folder")?.to_string_lossy().into_owned(),
+        variant: 0,
+        repeat: 1,
+        warmup: false,
+        warmed: true,
+        started: now(),
+        duration: None,
+        track: "virage-reference".into(),
+        note: String::new(),
+        status: "running".into(),
+        message: None,
+        settings: snapshot,
+        mandy: crate::updater::CURRENT_VERSION.to_owned(),
+        virage: VERSION.to_owned(),
+        adapter: None,
+        percentiles: None,
+    };
+    write_metadata(&dir, &meta)?;
+    command
+        .current_dir(&root)
+        .stdin(Stdio::null())
+        .stdout(File::create(dir.join("victory.log"))?)
+        .stderr(File::create(dir.join("game-errors.log"))?)
+        .env("LEONIDA_LUA", "0")
+        .env("LEONIDA_NO_MODS", "1")
+        .env("LEONIDA_DATA_DIR", &data)
+        .env("LEONIDA_CACHE_DIR", root.join(process::run_cache_dir(&config)))
+        .env("LEONIDA_BENCHMARK_DLL", &library)
+        .env("BENCHMARK_RUN_DIR", &dir)
+        .env("BENCHMARK_GAME_EXE", &game)
+        .env("BENCHMARK_PORT_MANIFEST", &manifest)
+        .env("VIRAGE_AUTO", "1")
+        .env("VIRAGE_EXIT", "1")
+        .env("VIRAGE_OVERLAY", "off")
+        .env("VIRAGE_PRESET", format!("portwatch-{}", board.console))
+        .env("VIRAGE_ROUTE", "tracks/virage-reference.toml")
+        .env("VIRAGE_RUNS", "1")
+        .env("VIRAGE_WARMUP_RUNS", "1")
+        .env("VIRAGE_SERIES_DIR", &series)
+        .envs(native.then_some((native_engine::SWITCH, "1")))
+        .arg("run")
+        .arg(&game)
+        .args(["--execute", "--console", &config.launch.console]);
+    for (flag, value) in [("--stream-budget", config.launch.stream_budget), ("--card-budget", config.launch.card_budget)] {
+        if let Some(value) = value {
+            command.arg(flag).arg(value.to_string());
+        }
+    }
+    let ended = supervise(command, control);
+    meta.duration = Some(now().saturating_sub(meta.started));
+    meta.adapter = selected_adapter(&dir.join("victory.log"));
+    if control.cancel.load(Ordering::Acquire) {
+        meta.status = "cancelled".into();
+        return write_metadata(&dir, &meta);
+    }
+    let (mut good, mut says) = track_outcome(&series);
+    match &ended {
+        Ok(code) if !series.is_dir() => says = format!("VIrage flew nothing: the game ended with code {}. See victory.log.", code.unwrap_or(-1)),
+        Ok(_) => {
+            let checked = process::command(package.join("VIrage-App.exe")).arg("verify").arg(&series).output()?;
+            fs::write(dir.join("verify.txt"), [&checked.stdout[..], &checked.stderr[..]].concat())?;
+            // (It answers 1 for a last pass that failed as well: what each pass says of itself has been read.)
+            if checked.status.code().is_none_or(|code| code > 1) {
+                (good, says) = (false, "VIrage could not check its own files. See verify.txt.".into());
+            }
+        }
+        Err(error) => says = format!("{error:#}"),
+    }
+    meta.status = if good { "complete" } else { "failed" }.into();
+    meta.message = Some(says);
+    write_metadata(&dir, &meta)?;
+    ended?;
+    if good {
+        diagnostics::reveal(&series)?;
+    }
+    Ok(())
+}
+
+fn copy_folder(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_folder(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn run(base: &Path, config: &Config, request: &Request, control: &Control) -> Result<()> {
+    if let Some(board) = &request.portwatch {
+        let board = BOARDS.iter().find(|one| one.console == board).context("Unknown PortWatch board")?;
+        return portwatch(base, config, board, control);
+    }
     ensure!(
         TRACKS.contains(&request.track.as_str()),
         "Unknown VIrage track"

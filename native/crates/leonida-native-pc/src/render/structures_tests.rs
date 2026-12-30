@@ -333,6 +333,204 @@ fn memory_is_there_before_the_card_sees_it() {
     assert_eq!([at, HIGH + 0x100, 0, 0x10].map(|at| s.d.r.is_there(at)), [true, true, false, false]);
 }
 
+/// A scene on a card that keeps the list of places itself.
+fn kept_by_the_card(list: Option<ID3D12GraphicsCommandList7>) -> Option<Scene> {
+    use super::super::super::card::{Intel, TEST_INTEL};
+    use super::super::super::rays::TEST_PLACES;
+    // (What else is recorded is as on a card of Intel's: that is what these tests hold.)
+    TEST_INTEL.set(Some(Intel::Other));
+    TEST_PLACES.set(true);
+    let s = Scene::with(list);
+    TEST_PLACES.set(false);
+    TEST_INTEL.set(None);
+    s.inspect(|s| assert!(s.d.r.rays.card_keeps()))
+}
+
+/// A structure and one of instances that names it, asked for in one call; then the structure is given back, and frames go by. What is recorded of it all. (The engine
+/// asks for them in two calls, as far as anybody has seen.)
+fn asked_for_in_one_call(mut s: Scene, all: &std::sync::Mutex<Vec<String>>) -> Vec<&'static str> {
+    let ([record, top], [at, to]) = one_and_its_instances(&mut s);
+    all.lock().unwrap().clear();
+    // SAFETY: records of the test's.
+    unsafe { s.d.rec.build(&[record, top], &[at, to], &[]) };
+    s.d.r.rays.given_back(at, "");
+    for _ in 0..8 {
+        // SAFETY: as above.
+        unsafe { s.d.rec.strike_out() };
+        s.d.r.frame();
+    }
+    kinds_in(all)
+}
+
+/// What was recorded, by its kind.
+fn kinds_in(all: &std::sync::Mutex<Vec<String>>) -> Vec<&'static str> {
+    let kinds = |said: &String| ["build", "barriers", "dispatch", "copy"].into_iter().find(|kind| said.starts_with(kind));
+    all.lock().unwrap().iter().filter_map(kinds).collect()
+}
+
+/// The records of a structure and of one of instances that names it, and where they go.
+fn one_and_its_instances(s: &mut Scene) -> ([usize; 2], [u64; 2]) {
+    let geometry = s.geometry([57, 6], [3, 3], 0, HIGH + 0x400, HIGH + 0x100, 12);
+    let (record, at) = s.record(4, &[geometry], 0);
+    let mut words = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0].map(f32::to_bits).to_vec();
+    words.extend([1 | 0xff << 24, 0, at as u32, (at >> 32) as u32]);
+    s.d.write(INSTANCES, &words);
+    let (top, to) = s.record_of(Inputs::new(TOP, 8, 1, INSTANCES), 0);
+    ([record, top], [at, to])
+}
+
+/// A frame ends without a list to say in what was given back: it is said at the end of the next one that has one.
+#[test]
+fn what_goes_is_said_once_there_is_a_list_for_it() {
+    let (all, list) = super::super::super::noted::tests::told(false, std::time::Duration::ZERO);
+    let Some(mut s) = kept_by_the_card(Some(list)) else { return };
+    let ([record, _], [at, _]) = one_and_its_instances(&mut s);
+    // SAFETY: a record of the test's.
+    unsafe { s.d.rec.build(&[record], &[at], &[]) };
+    s.d.rec.segment();
+    put(s.d.rec.block + block::LIST, 0usize);
+    s.d.r.rays.given_back(at, "");
+    (0..8).for_each(|_| s.d.r.frame());
+    all.lock().unwrap().clear();
+    NO_LIST.set(true);
+    // SAFETY: the test's context.
+    unsafe { s.d.rec.strike_out() };
+    NO_LIST.set(false);
+    assert_eq!((s.d.r.rays.goes(), kinds_in(&all)), (true, vec![]), "still to be said");
+    // SAFETY: as above.
+    unsafe { s.d.rec.strike_out() };
+    assert!(!s.d.r.rays.goes() && kinds_in(&all).contains(&"dispatch"), "{:?}", kinds_in(&all));
+}
+
+/// The other way round: the instances find the structure that is there, and the next one is built in its place once they are done with it.
+#[test]
+fn a_structure_asked_for_behind_instances_waits_for_them() {
+    let (all, list) = super::super::super::noted::tests::told(false, std::time::Duration::ZERO);
+    let Some(mut s) = kept_by_the_card(Some(list)) else { return };
+    let ([record, top], [at, to]) = one_and_its_instances(&mut s);
+    // SAFETY: records of the test's.
+    unsafe {
+        s.d.rec.build(&[record], &[at], &[]);
+        all.lock().unwrap().clear();
+        s.d.rec.build(&[top, record], &[to, at], &[]);
+    }
+    let order = kinds_in(&all);
+    let builds: Vec<_> = order.iter().enumerate().filter(|(_, kind)| **kind == "build").map(|(i, _)| i).collect();
+    assert_eq!(builds.len(), 2, "{order:?}");
+    assert!(order[builds[0]..builds[1]].contains(&"barriers"), "{order:?}");
+}
+
+/// Where the card says itself which structures are there, instances are looked up once it has said so of what is built in the same call.
+#[test]
+fn instances_wait_for_a_structure_of_the_same_call() {
+    let (all, list) = super::super::super::noted::tests::told(false, std::time::Duration::ZERO);
+    let Some(s) = kept_by_the_card(Some(list)) else { return };
+    let mut order = asked_for_in_one_call(s, &all);
+    let dispatches = order.iter().filter(|&&kind| kind == "dispatch").count();
+    order.dedup();
+    let from = order.iter().position(|&kind| kind == "build").expect("a build");
+    // (The place of the structure is written, the instances are looked up and counted, and then the second is built.)
+    let wanted = ["build", "barriers", "dispatch", "barriers", "dispatch", "barriers", "copy", "barriers", "build"];
+    assert_eq!(order[from..].iter().take(9).copied().collect::<Vec<_>>(), wanted, "{order:?}");
+    // (The instances' own, what is said behind either build, and what takes the first one's word away in the end.)
+    assert_eq!(dispatches, 4, "{order:?}");
+}
+
+/// Without the switch the processor keeps that list, as it always did, and not one program, barrier or list more is recorded for it.
+#[test]
+fn nothing_more_is_recorded_where_the_processor_keeps_the_list() {
+    let (all, list) = super::super::super::noted::tests::told(false, std::time::Duration::ZERO);
+    let Some(s) = Scene::with(Some(list)).filter(|_| super::super::super::rays::tests::nobody_asked()) else { return };
+    assert!(!s.d.r.rays.card_keeps());
+    // (As main had it before the card could keep that list: the instances are looked up and counted, what is kept beside the structure is written, and both are built.)
+    let as_ever = ["barriers", "dispatch", "barriers", "copy", "barriers", "dispatch", "build", "build", "barriers"];
+    assert_eq!(asked_for_in_one_call(s, &all), as_ever);
+}
+
+/// What it costs that the card itself says which structures are there: beside so many builds in one call, and for the thread that records.
+#[test]
+#[ignore = "takes its time, for its numbers"]
+fn what_it_costs_that_the_card_says_what_is_built() {
+    use super::super::super::testgpu::committed;
+    const MOST: usize = 4096;
+    let Some(mut s) = kept_by_the_card(None) else { return };
+    let gpu = s.d.gpu.clone();
+    let (place, numbers) = (HIGH + 0x100, HIGH + 0x400);
+    s.d.write(place, &corners(0.0, 5.0).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+    s.d.write(numbers, &[1 << 16, 2, 1 | 2 << 16].repeat(50));
+    let geometry = s.geometry([57, 6], [300, 65536], 0, numbers, place, 12);
+    let from = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 12 * MOST as u64, D3D12_RESOURCE_FLAG_NONE);
+    // (Entries far behind all that is taken here.)
+    let says: Vec<[u32; 3]> = (0..MOST as u32).map(|i| [super::super::super::rays::ENTRIES - 1 - i, super::super::super::rays::NOWHERE, i % 2 * 77 + super::super::super::rays::NOWHERE * (1 - i % 2)]).collect();
+    gpu.write_buffer(&from, 0, &says.iter().flatten().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+    let answers = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 16, D3D12_RESOURCE_FLAG_NONE);
+    // SAFETY: plain creations and questions.
+    let (heap, rate) = unsafe {
+        let mut heap: Option<ID3D12QueryHeap> = None;
+        gpu.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut heap).unwrap();
+        (heap.unwrap(), gpu.queue.GetTimestampFrequency().unwrap() as f64)
+    };
+    let micros = |f: &mut dyn FnMut()| {
+        // SAFETY: lists of the test's own, run to their ends one after the other.
+        gpu.run(|l| unsafe { l.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0) });
+        f();
+        // SAFETY: as above.
+        gpu.run(|l| unsafe {
+            l.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            l.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &answers, 0);
+        });
+        let at = gpu.read_buffer(&answers, 0, 16);
+        let [a, b] = [0, 8].map(|n| u64::from_le_bytes(at[n..n + 8].try_into().unwrap()));
+        (b - a) as f64 * 1e6 / rate
+    };
+    // The card alone, inside one list: two barriers, and the same with so many entries written between them.
+    let inside = |many: usize| {
+        gpu.run(|l| {
+            // SAFETY: as above; a program of ours over a buffer of the test's.
+            unsafe {
+                super::super::super::rays::barrier(l);
+                l.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                super::super::super::rays::barrier(l);
+                if many != 0 {
+                    s.d.r.rays.say(l, from.GetGPUVirtualAddress(), many as u32).unwrap();
+                }
+                super::super::super::rays::barrier(l);
+                l.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                l.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &answers, 0);
+            }
+        });
+        let at = gpu.read_buffer(&answers, 0, 16);
+        let [a, b] = [0, 8].map(|n| u64::from_le_bytes(at[n..n + 8].try_into().unwrap()));
+        (b - a) as f64 * 1e6 / rate
+    };
+    let middle = |mut all: Vec<f64>| {
+        all.sort_by(f64::total_cmp);
+        all[all.len() / 2]
+    };
+    for many in [0, 5, 57, 400, MOST] {
+        println!("{many} entries between two barriers: {:.1} us on the card", middle((0..21).map(|_| inside(many)).collect()));
+    }
+    for many in [57usize, 400] {
+        let all: Vec<(usize, u64)> = (0..many).map(|_| s.record(4, &[geometry], 0)).collect();
+        let (records, ats): (Vec<usize>, Vec<u64>) = all.into_iter().unzip();
+        let (mut card, mut thread) = (Vec::new(), Vec::new());
+        for _ in 0..11 {
+            card.push(micros(&mut || {
+                let began = std::time::Instant::now();
+                // SAFETY: records of the test's.
+                unsafe { s.d.rec.build(&records, &ats, &vec![0; many]) };
+                thread.push(began.elapsed().as_secs_f64() * 1e6);
+                s.d.rec.end();
+            }));
+        }
+        println!("{many} structures of 100 triangles in one call: {:.0} us on the card and between lists, {:.0} us to record", middle(card), middle(thread));
+    }
+    let sorted: Vec<[u32; 3]> = (0..400).map(|i| [i * 7, i, u32::MAX]).collect();
+    let began = std::time::Instant::now();
+    (0..1000).for_each(|_| _ = std::hint::black_box(super::super::super::rays::in_no_order(sorted.clone())));
+    println!("the last word on each of 400: {:.1} us", began.elapsed().as_secs_f64() * 1e3);
+}
+
 /// The card itself counts the instances with nothing in them, and says why; so does the report on a card that is lost, or that no list comes back from.
 #[test]
 fn instances_with_nothing_in_them_are_counted() {
@@ -466,7 +664,11 @@ fn rays_hit_what_was_described() {
     let got = s.hits();
     assert_eq!((got[0], got[1]), (hit(40000, 7.5, 3, 0.0), Hit { what: 40001, ..want[1] }));
     assert!(s.d.r.rays.given_back(a_at, ""));
-    (0..8).for_each(|_| s.d.r.frame());
+    for _ in 0..8 {
+        // SAFETY: as above.
+        unsafe { s.d.rec.strike_out() };
+        s.d.r.frame();
+    }
     s.d.write(plain, &floats(&corners(0.0, 2.0)));
     // SAFETY: as above.
     unsafe { s.d.rec.build(&[a], &[small], &[1]) };
@@ -688,4 +890,63 @@ fn structures_of_nothing_but_nothing_are_not_counted_beside_full_ones() {
     says(&[empty, bare], "1 by their records, 1 for want of corners, beside full ones in 0 structures");
     says(&[full], "1 by their records, 1 for want of corners, beside full ones in 0 structures");
     says(&[full, empty, bare], "2 by their records, 2 for want of corners, beside full ones in 1 structures");
+}
+
+/// The recorder's own programs for the list of places leave nothing set that it takes for the title's: what is dispatched behind them in the same list runs the
+/// title's program.
+#[test]
+fn a_dispatch_behind_what_goes_is_the_titles() {
+    let Some(mut s) = kept_by_the_card(None) else { return };
+    s.d.write(HIGH + 0x100, &corners(0.0, 5.0).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+    s.d.write(HIGH + 0x200, &corners(0.0, 7.0).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+    s.d.write(HIGH + 0x400, &[1 << 16, 2]);
+    let [near, far] = [0x100, 0x200].map(|at| s.geometry([57, 6], [3, 3], 0, HIGH + 0x400, HIGH + at, 12));
+    let [(a, near), (b, far), (c, old)] = [near, far, near].map(|g| s.record(4, &[g], 0));
+    // SAFETY: records of the test's.
+    unsafe { s.d.rec.build(&[a, b, c], &[near, far, old], &[]) };
+    s.top(&[(0.0, 1, near)]);
+    let first = s.hits();
+    s.top(&[(0.0, 2, far)]);
+    let second = s.hits();
+    assert!(first[0] == hit(10000, 5.0, 1, 0.0) && second[0] == hit(20000, 7.0, 1, 0.0), "{first:?} {second:?}");
+    s.d.r.rays.given_back(old, "");
+    (0..4).for_each(|_| s.d.r.frame());
+    // Both in one list, with what goes between them: the results are the second one's.
+    s.top(&[(0.0, 1, near)]);
+    // SAFETY: the context is as the engine leaves it before a dispatch.
+    unsafe { s.d.rec.dispatch([1, 1, 1], None) };
+    let (record, to) = s.record_of(Inputs::new(TOP, 8, 1, INSTANCES), 0);
+    s.d.rec.end();
+    let words = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0].map(f32::to_bits).into_iter().chain([2 | 0xff << 24, 0, far as u32, (far >> 32) as u32]).collect::<Vec<_>>();
+    s.d.write(INSTANCES, &words);
+    // SAFETY: as above.
+    unsafe {
+        s.d.rec.build(&[record], &[to], &[]);
+        // (The title's program is set from here on.)
+        s.d.rec.dispatch([1, 1, 1], None);
+        assert!(s.d.r.rays.goes());
+        s.d.rec.strike_out();
+        assert!(!s.d.r.rays.goes());
+    }
+    s.show(to);
+    let third = s.hits();
+    assert_eq!(third[0], second[0], "the title's program ran behind it");
+}
+
+/// More words than one dispatch writes go in two.
+#[test]
+fn many_words_are_all_said() {
+    let (all, list) = super::super::super::noted::tests::told(false, std::time::Duration::ZERO);
+    let Some(mut s) = kept_by_the_card(Some(list)) else { return };
+    const MANY: usize = 4096 + 70;
+    let is = super::super::super::rays::Built { flags: 0, sum: 7, small: false };
+    let ats: Vec<u64> = (0..MANY).map(|_| s.d.r.rays.take(256).expect("memory for a structure")).collect();
+    ats.iter().for_each(|&at| _ = s.d.r.rays.built(at, is, 64, false, &mut Vec::new()));
+    ats.iter().for_each(|&at| _ = s.d.r.rays.given_back(at, ""));
+    (0..4).for_each(|_| s.d.r.frame());
+    all.lock().unwrap().clear();
+    // SAFETY: as the frame's end does it.
+    unsafe { s.d.rec.strike_out() };
+    let said: Vec<String> = all.lock().unwrap().iter().filter(|s| s.starts_with("dispatch")).cloned().collect();
+    assert_eq!(said, ["dispatch 64 1 1", "dispatch 2 1 1"]);
 }

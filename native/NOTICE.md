@@ -130,6 +130,7 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
   renderer, after mynzjerko (`cf59e51`, GPL-3.0-or-later); found also by larp-more-better and by dilih's fork after LarpCeption. Where a list ends is written here.
 - **AMD FSR Ray Regeneration on Radeon RX 9000 cards** (`leonida-native-pc` `render/fsr_regeneration.rs`, `shaders/regeneration_*.hlsl`): Coroq (`ebbf1040`, GPL-3.0-or-later).
 - **What a lost card did not compile is left to another process** (`leonida-native-pc` `render/prepare.rs`): the idea is Coroq's (v1.6.0, `e4a1d5b`, GPL-3.0-or-later).
+- **A compiler that does not come back is told by the processor's time** (`leonida-native-pc` `render/stuck.rs`): after Coroq's `pipeline/offline/stuck.rs` (v1.6.0, `e4a1d5b`, GPL-3.0-or-later). That one which works is never left out for good, and gets its time by what this PC took so far, is ours.
 - **Plants thrown up in a field drawn one after the other on an RX 7000** (`leonida-native-pc` `render/programs.rs`): Coroq (`020ea0c9`, GPL-3.0-or-later).
 - **Dull surfaces without their grain in raw reflections** (`leonida-native-pc` `render/rr/energy.rs`, `shaders/rr_energy.hlsl` with `GRAIN`, and `crates/leonida-gpu/src/rr/raw`): Coroq (`energy.hlsl` with `AVERAGE`, `wider.hlsl`, GPL-3.0-or-later), copyright (C) 2026 the Coroq contributors. The distance to the eye is found another way here.
 - **A mesh pipeline and what the layer itself records count in a long list's length on Intel cards** (`leonida-native-pc` `render/recorder.rs`, `crates/leonida-gpu/src/barriers/recorder.rs`): the idea is Coroq's (GPL-3.0-or-later); the weights were measured here.
@@ -137,6 +138,8 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
   (Hustler-AMD `7a36721`), the view in the root address's place is Hustler AMD's (`a34a4c4`, GPL-3.0-or-later).
 - **Programs for Intel's compiler** (`leonida_native_shader` `emit/mod.rs`, `emit/lower.rs`, `emit/lower/perm.rs`: no killed lane asks its quad, bytes apart, a fence before
   each access to a group's memory): the usual engine's own forms, after MaxiMaster3557's `cnf-larp-arc-b580` (`0fbca5ac`, `4222c580`, GPL-3.0-or-later).
+- **Counts through typed views on Intel cards** (`leonida_native_shader` `emit/typed_counts.rs`, `shaders/replace/heap_atomics.hlsli`): the usual engine's own rule, whose first form, for the
+  exposure's histograms alone, was made after MaxiMaster3557's `cnf-larp-arc-b580` (`0fbca5ac`, GPL-3.0-or-later).
 - **Helpers asked for once on an RX 7000** (`leonida_native_shader` `emit/mod.rs`, `HELPERS`): hombx's, by way of VODKA (`1ccd338a`, GPL-3.0-or-later).
 - **More than sixteen lights in a tile of the shadows** (`leonida_native_shader` `emit/by_hash.rs`, `UNCOUNTED`): r3d, Fidelity pull request 10, by way of
   RYUKI 3.0.0 and Hustler AMD (`6c78810`, GPL-3.0-or-later).
@@ -1477,7 +1480,7 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 - From Hustler AMD (`e9bcf71`, grumpyOrange, GPL-3.0-or-later): textures nobody shows are ranked by how often they were wanted, and a smaller size is copied out of a
   larger one. That their size counts, and that a snapshot in ordinary memory does as well, is ours.
 
-`crates/leonida-native-pc/src/render/smooth/panes.rs`, `shaders/glass_panes.hlsl`
+`crates/leonida-native-pc/src/render/smooth/panes.rs`, `shaders/glass_panes.hlsl`, `../crates/leonida-gpu/src/glasspanes.rs`
 
 - From Hustler AMD (`0ca8b35`, grumpyOrange, GPL-3.0-or-later): both panes of double glass get the direction of one. That it is looked for first, and that the rest
   runs only where there is some, is ours.
@@ -1632,6 +1635,11 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 - From Darner (`529881de`, GPL-3.0-or-later; found, made and measured by Baphomet's agent): heaps for textures get their memory in the background. That the
   files' thread waits for it and not the card's queue, the counts and the switch are ours.
 
+`crates/leonida-native-pc/src/render/limit.rs` (`Fullness`), `render/files_card.rs` (`place`, `choose`)
+
+- That textures leave a card by themselves once it has been over its limit for a while, sooner and more at a time far over it, that they leave the card
+  and not only their heap, and come back with little room to spare: clancy-larp by ka1qux (`4732d06a`, `8706ae06`, `14f879f6`, GPL-3.0-or-later).
+
 `crates/leonida-native-pc/src/render/files_card.rs` (`Heap::goes`, `Moves`)
 
 - From Darner (`738fa445`, trustno1-coder, GPL-3.0-or-later): one empty heap stays for five seconds on a full card, and what moves together does not go into
@@ -1734,6 +1742,11 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 - After smasimar (`37b2b2ae`) by way of vodka-continued (`2eb0fbc9`, Ibn_razzi, GPL-3.0-or-later): the release of a script's picture goes on behind the
   title's breakpoint.
 
+`crates/leonida-native-pc/src/engine/path_tracing/`, `src/render/path_tracing/` and `shaders/path_tracing/`
+
+- After Tequila 1.0.0 (its `native/crates/tequila-pc`: `engine/pt`, `engine/pt_plants.rs`, `render/pt`, `shaders/pt`), adapted there from larp-more-better v0.9.0,
+  GPL-3.0-or-later. Taken over: contact, the reflections' distances, the sun's shadow with leaves and clouds, the light that bounces, and all plants with the wind.
+
 `apps/leonida/src/in_place.rs` (both engines)
 
 - After [EngineHook](https://git.gtahub.st/system/EngineHook-archive) 3.2.0 (GPL-3.0-or-later), by the EngineHook authors: the plain fill of the lists of batches, the
@@ -1761,3 +1774,27 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - From recompdev/tequila (`11402730`, GPL-3.0-or-later): a frame's share of the slots is looked through by shards, each
   locked once.
+
+`crates/leonida-native-sound/src/crew.rs`, `opus.rs`, `xma/voice.rs` (`haste`)
+
+- After clancy-larp v3.1.11 (`4dd41feb`, ka1qux, GPL-3.0-or-later): a voice with less than a frame in hand, and a packet the engine asks for in vain, wake another thread.
+
+`crates/leonida-native-input/src/keys.rs` (`GAME_KEYS`)
+
+- After clancy-larp v3.1.11 (`4dd41feb`, ka1qux, GPL-3.0-or-later): the keys Windows names after a pad's buttons are not the keyboard's.
+
+`crates/leonida-native-pc/src/render/crawl.rs` (`is_memory`)
+
+- After clancy-larp v3.1.11 (`4dd41feb`, ka1qux, GPL-3.0-or-later): memory that Windows has moved out of the card is why a frame is slow, as a card that is over full is.
+
+`../crates/leonida-loader/src/title_faults.rs` (`kind`, the size)
+
+- After clancy-larp v3.1.11 (`4dd41feb`, ka1qux, GPL-3.0-or-later), its `engine/entry_type.rs`: the size of what none of the title's three tables knows is 0.
+
+`../crates/leonida-loader/src/title_faults.rs` (`none_is_an_answer`)
+
+- That the pack itself must not be told "none" is after clancy-larp v3.1.11 (`4dd41feb`, ka1qux, GPL-3.0-or-later), its `engine/entry_type.rs`; how that caller is known is ours.
+
+`crates/leonida-native-input/src/mnk.rs` (`sideways`), `actions.rs` (`rolls`)
+
+- After Darner (`acb8673ed`, `25766ae59`, GPL-3.0-or-later): a key that turns an aircraft does not roll it too where another key does.

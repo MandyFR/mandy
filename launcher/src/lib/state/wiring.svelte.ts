@@ -125,11 +125,13 @@ export async function bootStores(stores: Stores): Promise<void> {
   quiet(stores.stats.refresh())
   quiet(stores.fgTools.refresh())
   quiet(stores.ditto.refresh())
-  quiet(stores.engine.refresh())
+  const engine = stores.engine.refresh()
+  quiet(engine)
   // Read only for the card on PLAY, which is not shown (gameRecommendation.ts).
   if (gameRecommendation.shown) quiet(stores.recommend.refresh())
   const hardware = stores.hardware.refresh().then(() => stores.settings.applyMfgDefault(stores.hardware.current))
   quiet(hardware)
+  quiet(Promise.all([hardware, engine]).then(() => stores.engine.settle(stores.hardware.current)))
   // While the first start's install box is up (`selfInstall.shown`), nothing is written beside this exe (the runtime
   // packages) and no update is looked for: the launcher is about to move to its own folder, which installs them.
   const installing = stores.selfInstall.shown
@@ -171,7 +173,7 @@ export function watchPaths(stores: Stores): () => void {
           if (!stores.selfInstall.shown) return stores.runtimes.autoInstall(stores.hardware.current)
         })
         void stores.prepare.refresh()
-        void stores.engine.refresh()
+        void stores.engine.refresh().then(() => stores.engine.settle(stores.hardware.current))
         void stores.ditto.refresh()
         void stores.saves.readCurrent()
       })

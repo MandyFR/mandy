@@ -1,4 +1,7 @@
 import { LANGS, type Lang } from '../i18n/index.svelte'
+import { isAfter } from '../version'
+
+export { isAfter }
 
 /** What one version's window says, in one language. */
 export interface NewsText {
@@ -21,18 +24,6 @@ export interface News {
  * the launcher's languages. Adding a file is all there is to do; news.test.ts refuses one that lacks a language.
  */
 const FILES = import.meta.glob<News>('./releases/*.json', { eager: true, import: 'default' })
-
-const numbers = (version: string): number[] => version.split('.').map((part) => Number.parseInt(part, 10) || 0)
-
-/** Whether version `a` comes after `b` ('' comes before all). */
-export function isAfter(a: string, b: string): boolean {
-  const [left, right] = [numbers(a), numbers(b)]
-  for (let i = 0; i < 3; i++) {
-    const gap = (left[i] ?? 0) - (right[i] ?? 0)
-    if (gap !== 0) return gap > 0
-  }
-  return false
-}
 
 /** Every version's news, the newest first. */
 export const ALL_NEWS: readonly News[] = Object.values(FILES).sort((a, b) => (isAfter(a.version, b.version) ? -1 : 1))

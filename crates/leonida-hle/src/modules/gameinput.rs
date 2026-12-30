@@ -449,10 +449,10 @@ static PAD_MOTION: LazyLock<Mutex<PadMotion>> = LazyLock::new(Mutex::default);
 
 /// Keys that say nothing of a keyboard in the player's hands: the Windows
 /// and menu keys, Alt (Alt-Tab), Print Screen, the browser, volume and media
-/// keys, the gamepad's keys Windows names, and the IME's and typed
+/// keys, the gamepad's keys Windows names (0x88 to 0x8F are those for menus), and the IME's and typed
 /// characters' stand-ins.
 fn says_keyboard(virtual_key: u8) -> bool {
-    !matches!(virtual_key, 0x2C | 0x5B..=0x5D | 0xA4 | 0xA5 | 0xA6..=0xB7 | 0xC3..=0xDA | 0xE5 | 0xE7 | 0xFF)
+    !matches!(virtual_key, 0x2C | 0x5B..=0x5D | 0xA4 | 0xA5 | 0xA6..=0xB7 | 0x88..=0x8F | 0xC3..=0xDA | 0xE5 | 0xE7 | 0xFF)
 }
 
 /// Whether `keys` holds a key newly pressed since the last poll (`held`, the
@@ -577,7 +577,7 @@ fn prompts_follow_a_key_newly_pressed_not_one_held_or_a_system_key() {
     assert!(!new_key(&mut held, &[]));
     // Alt-Tab, the Windows key, Print Screen, volume and media keys, and the
     // gamepad keys Windows names: a keyboard is not in the hands for them.
-    for system in [0xA4, 0xA5, 0x5B, 0x5C, 0x5D, 0x2C, 0xAD, 0xAE, 0xAF, 0xB3, 0xC3, 0xC4, 0xDA, 0xE7, 0xFF] {
+    for system in [0xA4, 0xA5, 0x5B, 0x5C, 0x5D, 0x2C, 0xAD, 0xAE, 0xAF, 0xB3, 0x88, 0x8F, 0xC3, 0xC4, 0xDA, 0xE7, 0xFF] {
         assert!(!new_key(&mut held, &[key(system)]), "{system:#x}");
         assert!(!new_key(&mut held, &[]));
     }
