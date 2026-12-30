@@ -6,7 +6,11 @@
 //! of who was 50 to 150 metres away was missing, while everybody nearer was there (`leonida_places.rs` shares out what there is).
 //!
 //! The title asks one small function how many places a table has, by a number for each, and asks it again for whatever goes with a table. That function
-//! is ours here, with the same answers but for these tables: they have 400 places at the least. Some 35 MiB of the PC's memory, none of the card's.
+//! is ours here, with the same answers but for these tables: they have 400 places at the least.
+//!
+//! The tables, and lists the title makes as long as they are, come out of one heap of its own, which its start leaves nearly full: with the tables larger
+//! and the heap as it was, the title stopped while it loaded. So the heap is made larger by more than they take, 64 MiB of the PC's memory, none of the
+//! card's. Its size is a number in the title's data for each console. Where one of them is not what it should be, the tables stay the title's too.
 //!
 //! `LEONIDA_CROWD_ROOM=0`: the title's numbers; another number: so many places.
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -29,6 +33,14 @@ const TABLES: [u32; 23] = [
     0x3924_fd3a, 0x82b1_295c,
     0xf3b2_27dc, 0x561a_0866, 0x3b8a_bd91, 0xe83e_1908, 0x931d_9bba, 0xed67_fe5f, 0xbc3c_af19, 0x7cfe_3eb8, 0xb820_4649, 0xa0be_bb44, 0x9c2b_a349,
 ];
+
+/// The size of that heap, for each console, and what may stand there: the title's own two (the Native engine gives the smaller console the larger one's).
+const HEAP: [usize; 2] = [0x618_6280, 0x618_62d0];
+const HEAP_IS: [u64; 2] = [0x1020_0000, 0x2540_0000];
+/// It is made of pages of 2 MiB.
+const PAGE: u64 = 2 << 20;
+/// What a place more in every table takes, and what goes with it: more than was ever seen.
+const EACH: u64 = 160 << 10;
 
 static WANTED: AtomicU32 = AtomicU32::new(0);
 
@@ -81,6 +93,16 @@ fn wanted(value: Option<&str>) -> u32 {
     }
 }
 
+/// What the heap gets more for so many places.
+fn more(places: u32) -> u64 {
+    (u64::from(places) * EACH).next_multiple_of(PAGE)
+}
+
+/// The heap's two sizes with `more` added, if both are known ones.
+fn larger(sizes: [u64; 2], more: u64) -> Option<[u64; 2]> {
+    sizes.iter().all(|size| HEAP_IS.contains(size)).then(|| sizes.map(|size| size + more))
+}
+
 /// Puts ours in place in the image at `base`, if it is the build it is for. Call before the title runs.
 pub fn install(blake3_hex: &str, base: usize) {
     if blake3_hex != BUILD {
@@ -96,10 +118,23 @@ pub fn install(blake3_hex: &str, base: usize) {
         tracing::warn!("crowd: the title's room stays: +{:#x} is other code", ASKED.0);
         return;
     }
+    // SAFETY: two numbers of this image's data, on their eight bytes.
+    let sizes = HEAP.map(|at| unsafe { ((base + at) as *const u64).read() });
+    let Some(new) = larger(sizes, more(places)) else {
+        tracing::warn!("crowd: the title's room stays: its heap has another size ({:#x}, {:#x})", sizes[0], sizes[1]);
+        return;
+    };
+    for n in 0..2 {
+        // SAFETY: as above; compared with what was just read, and no title code runs yet.
+        if let Err(e) = unsafe { leonida_loader::patch(base + HEAP[n], &sizes[n].to_le_bytes(), &new[n].to_le_bytes()) } {
+            tracing::warn!("crowd: the title's room stays: the size of its heap at +{:#x}: {e}", HEAP[n]);
+            return;
+        }
+    }
     WANTED.store(places, Relaxed);
     // SAFETY: as above, and no title code runs yet; ours does all that the title's does.
     match unsafe { leonida_loader::replace(base + ASKED.0, &BEGINS, asked as *const () as usize) } {
-        Ok(()) => tracing::info!("crowd: {} tables of the title's have {places} places at the least (LEONIDA_CROWD_ROOM)", TABLES.len()),
+        Ok(()) => tracing::info!("crowd: {} tables of the title's have {places} places at the least, and their heap {} MiB more (LEONIDA_CROWD_ROOM)", TABLES.len(), more(places) >> 20),
         Err(e) => tracing::warn!("crowd: the title's room stays: {e}"),
     }
 }
@@ -113,6 +148,19 @@ mod tests {
         assert_eq!([150, 0, 399, 400, 700].map(|many| room(TABLES[0], many, 400)), [400, 0, 400, 400, 700]);
         assert_eq!(room(0x1234_5678, 150, 400), 150);
         assert!(TABLES.iter().enumerate().all(|(i, t)| !TABLES[..i].contains(t)));
+    }
+
+    #[test]
+    fn the_heap_grows_with_the_tables_or_neither_does() {
+        assert_eq!((more(400), more(1), more(2000)), (64 << 20, PAGE, 314 << 20));
+        assert_eq!(larger(HEAP_IS, more(400)), Some([0x1420_0000, 0x2940_0000]));
+        assert_eq!(larger([HEAP_IS[1]; 2], PAGE), Some([0x2560_0000; 2]));
+        assert_eq!(larger([HEAP_IS[0], 0], PAGE), None);
+        // What stands in the title's data.
+        use leonida_core::title_code::{in_file, player_copy};
+        let Some(file) = player_copy() else { return };
+        let there = HEAP.map(|at| u64::from_le_bytes(in_file(&file, at, 8).expect("in the file").try_into().unwrap()));
+        assert_eq!(there, HEAP_IS);
     }
 
     #[test]
