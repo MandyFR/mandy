@@ -190,7 +190,7 @@ fn folders() -> Said<Folders> {
     let data = config.data_subdir(&format!("{:08X}", title::ID)).map_err(|e| format!("{e:#}"))?;
     let log = match std::env::var_os("LEONIDA_NATIVE_LOG_FILE").filter(|v| !v.is_empty()) {
         Some(log) => log.into(),
-        None => config.cache_subdir("logs").map_err(|e| format!("{e:#}"))?.join("native.log"),
+        None => config.cache_dir.join("logs/native.log"),
     };
     Ok(Folders { here, made, data, log, config })
 }
@@ -449,15 +449,34 @@ fn keep_saves(data: &Path) -> Said<Option<PathBuf>> {
 /// Runs the game to its end. An error: it ended before it began. `raw_by`: how the game has the raw forms of some programs made, should the player want
 /// raw reflections (`render/rr/made.rs`).
 fn run(at: &Folders, program: &Path, game: &Path, raw_by: &str, only_prepares: bool) -> Said<u8> {
-    let _ = std::fs::create_dir_all(at.log.parent().unwrap_or(&at.made));
-    let _ = std::fs::remove_file(&at.log);
+    let log = if only_prepares { at.log.with_extension("prepare.log") } else { at.log.clone() };
+    let ready = (|| -> Said<()> {
+        leonida_native_core::ensure_outside_repo(&log).map_err(|why| why.to_string())?;
+        std::fs::create_dir_all(log.parent().unwrap_or(&at.made)).map_err(|why| why.to_string())?;
+        if !only_prepares {
+            leonida_native_core::logging::rotate(&log).map_err(|why| format!("{why:#}"))?;
+        }
+        Ok(())
+    })();
+    let log = match ready {
+        Ok(()) => Some(log),
+        Err(why) => {
+            eprintln!("native: cannot ready {}: {why}, continuing with stderr", log.display());
+            None
+        }
+    };
     let mut run = Command::new(program);
     run.current_dir(&at.made).envs([
         ("LEONIDA_NATIVE_GAME_DIR", game),
-        ("LEONIDA_NATIVE_LOG_FILE", &at.log),
         ("LEONIDA_NATIVE_CACHE_DIR", &at.config.cache_dir),
         ("LEONIDA_NATIVE_DATA_DIR", &at.config.data_dir),
     ]);
+    if let Some(log) = &log {
+        run.env("LEONIDA_NATIVE_LOG_FILE", log);
+        println!("native: {}, its log: {}", program.display(), log.display());
+    } else {
+        run.env_remove("LEONIDA_NATIVE_LOG_FILE");
+    }
     run.env("LEONIDA_NATIVE_RAW_BY", raw_by);
     if only_prepares {
         run.env(render::ONLY_PREPARES, "1");
@@ -466,11 +485,11 @@ fn run(at: &Folders, program: &Path, game: &Path, raw_by: &str, only_prepares: b
         // Unpacked textures are kept on the disk to save the processor work: only where there is plenty.
         run.env("LEONIDA_NATIVE_DSTORAGE_CACHE_GB", unpacked(free(&at.made).unwrap_or(0)).to_string());
     }
-    println!("native: {}, its log: {}", program.display(), at.log.display());
     let _ = std::io::stdout().flush();
     let shows = std::env::var(SHOWS).is_ok_and(|v| v.trim() == "1");
     let to = if shows { Stdio::piped() } else { Stdio::null() };
-    let mut child = run.stdin(Stdio::null()).stdout(to).stderr(Stdio::piped()).spawn().map_err(|e| of(program, e))?;
+    let stderr = if log.is_some() { Stdio::piped() } else { Stdio::inherit() };
+    let mut child = run.stdin(Stdio::null()).stdout(to).stderr(stderr).spawn().map_err(|e| of(program, e))?;
     if let Some(says) = child.stdout.take() {
         // (Until the game and all it started are gone: one that begins anew has the same place to say it.)
         std::thread::spawn(move || progress_of(says));
@@ -480,19 +499,20 @@ fn run(at: &Folders, program: &Path, game: &Path, raw_by: &str, only_prepares: b
         let words = words.clone();
         std::thread::spawn(move || last_words_of(says, &words));
     }
+    let read_log = || log.as_ref().and_then(|path| std::fs::read(path).ok());
     let mut begun = false;
     let ended = loop {
         if let Some(ended) = child.try_wait().map_err(|e| of(program, e))? {
             break ended;
         }
         // (Whoever started this counts the time played from here.)
-        if !begun && std::fs::read(&at.log).is_ok_and(|log| String::from_utf8_lossy(&log).contains(BEGINS)) {
+        if !begun && read_log().is_some_and(|log| String::from_utf8_lossy(&log).contains(BEGINS)) {
             begun = true;
             println!("native: the game begins");
         }
         std::thread::sleep(Duration::from_millis(200));
     };
-    let said = std::fs::read(&at.log).map(|text| String::from_utf8_lossy(&text).into_owned()).unwrap_or_default();
+    let said = read_log().map(|text| String::from_utf8_lossy(&text).into_owned()).unwrap_or_default();
     if !ended.success() {
         // (What it wrote as it ended may still be on its way.)
         std::thread::sleep(Duration::from_millis(200));
@@ -502,7 +522,9 @@ fn run(at: &Folders, program: &Path, game: &Path, raw_by: &str, only_prepares: b
         }
     }
     if only_prepares && ended.code() == Some(render::NOT_WHOLE as i32) {
-        println!("native: not everything is prepared: {} says why, and the next time goes on there", at.log.display());
+        if let Some(log) = &log {
+            println!("native: not everything is prepared: {} says why, and the next time goes on there", log.display());
+        }
         return Ok(render::NOT_WHOLE as u8);
     }
     outcome(ended, &said)

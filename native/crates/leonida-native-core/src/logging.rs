@@ -5,8 +5,9 @@
 //! and above whatever the filter asks for; a build with the `diagnostics`
 //! feature can log every level and by default logs the layer's own debug
 //! lines too. Set `LEONIDA_NATIVE_LOG_FILE` to an absolute path to mirror the same
-//! events to a plain-text file, replacing the previous run's log. If that
-//! file cannot be made, `logs\native.log` beside the program takes its place.
+//! events to a plain-text file. The play command rotates that file before starting
+//! the game. If the file cannot be made, the game tries `logs\native.log` beside
+//! the program. Compilation uses its own file or stderr.
 //!
 //! # Levels
 //!
@@ -69,6 +70,11 @@ const DEFAULT: &str = if cfg!(feature = "diagnostics") {
 };
 
 pub fn init() {
+    init_with_fallback(true);
+}
+
+/// A process that only compiles uses its own log or stderr.
+pub fn init_with_fallback(use_beside: bool) {
     let filter = std::env::var("LEONIDA_NATIVE_LOG")
         .or_else(|_| std::env::var("RUST_LOG"))
         .ok()
@@ -76,7 +82,7 @@ pub fn init() {
         .unwrap_or_else(|| EnvFilter::new(DEFAULT));
     let wanted = std::env::var_os("LEONIDA_NATIVE_LOG_FILE").filter(|path| !path.is_empty()).map(PathBuf::from);
     let beside = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join(BESIDE)));
-    let (path, why) = place(wanted, beside);
+    let (path, why) = place(wanted, beside.filter(|_| use_beside));
     let _ = subscriber(filter, path.as_deref()).try_init();
     if let Some(why) = why {
         tracing::warn!("the log: it could not be made where it was wanted: {why}");
@@ -94,6 +100,34 @@ fn place(wanted: Option<PathBuf>, beside: Option<PathBuf>) -> (Option<PathBuf>, 
     let made = |path: &PathBuf| path.parent().is_some_and(|folder| std::fs::create_dir_all(folder).is_ok()) && open_log(path).is_ok();
     let why = format!("{}: {why:#}", wanted.display());
     (Some(beside.filter(made).unwrap_or(wanted)), Some(why))
+}
+
+/// Keeps the two preceding game logs before a new launch.
+pub fn rotate(path: &Path) -> anyhow::Result<()> {
+    use std::{fs, io};
+
+    let is_log = |path: &Path| -> anyhow::Result<bool> {
+        match fs::symlink_metadata(path) {
+            Ok(info) => {
+                anyhow::ensure!(info.is_file(), "{} is not a regular file", path.display());
+                Ok(true)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    };
+    anyhow::ensure!(path.is_absolute(), "expected an absolute log path");
+    crate::ensure_outside_repo(path)?;
+    if is_log(path)? {
+        let previous = path.with_extension("1.log");
+        let older = path.with_extension("2.log");
+        if is_log(&previous)? {
+            is_log(&older)?;
+            fs::rename(&previous, older)?;
+        }
+        fs::rename(path, previous)?;
+    }
+    Ok(())
 }
 
 fn open_log(path: &Path) -> anyhow::Result<File> {
@@ -133,6 +167,33 @@ mod tests {
     use super::*;
     use crate::Scratch;
     use std::fs;
+
+    #[test]
+    fn game_log_keeps_the_two_previous_runs() {
+        let dir = Scratch::new("log-rotate");
+        let path = dir.0.join("native.log");
+        let pipelines = dir.0.join("native-pipelines.log");
+        fs::write(&pipelines, "compiler").unwrap();
+        for run in ["oldest", "older", "previous", "current"] {
+            rotate(&path).unwrap();
+            assert!(!path.exists());
+            fs::write(&path, run).unwrap();
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), "current");
+        assert_eq!(fs::read_to_string(path.with_extension("1.log")).unwrap(), "previous");
+        assert_eq!(fs::read_to_string(path.with_extension("2.log")).unwrap(), "older");
+        assert_eq!(fs::read_to_string(pipelines).unwrap(), "compiler");
+    }
+
+    #[test]
+    fn blocked_rotation_leaves_the_current_game_log_intact() {
+        let dir = Scratch::new("log-rotate-blocked");
+        let path = dir.0.join("native.log");
+        fs::write(&path, "keep").unwrap();
+        fs::create_dir(path.with_extension("1.log")).unwrap();
+        assert!(rotate(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "keep");
+    }
 
     #[test]
     fn log_mirrors_filtered_events_as_plain_text_for_the_current_run() {

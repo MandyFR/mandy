@@ -69,7 +69,8 @@ that file the game plays, stutters at first, and knows more at the next start.
 |---|---|
 | `<cache>\native\program` | `leonida-native-game.exe`, `render.pack`: **made of the player's own game. Never to be shared, zipped or uploaded** (`leonida zip-logs` leaves out anything that begins like them) |
 | `<cache>\native\pipelines`, `dstorage`, `images` | what can be made again |
-| `<cache>\native\logs\native.log` | the log |
+| `<cache>\native\logs\native.log` | the current game log |
+| `<cache>\native\logs\native.1.log`, `native.2.log` | the two previous game logs, newest first |
 | `<data>\7952987A\settings.ini`, `menu_style.ini`, `controls.ini` | the player's settings and keys, for both engines: the launcher and the F1 menu of whichever plays write them, in Mandy's words, and both read them at every start. There is no copy that could go over them |
 | `<data>\7952987A\native-settings.ini` | what only this engine has an option for. What it says of anything Mandy's files have does not count |
 | `<data>\7952987A\saves`, `storage` | the same saves as the usual engine. Only one of the two can have them open |

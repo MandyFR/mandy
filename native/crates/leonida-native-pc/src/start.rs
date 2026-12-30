@@ -24,7 +24,8 @@ const SETTINGS: &str = "native-settings.ini";
 pub fn begin() -> usize {
     // (Before anybody else is given an address.)
     render::space::keep_low();
-    leonida_native_core::logging::init();
+    let plays = render::only_compiles().is_none() && !std::env::var(render::ONLY_PREPARES).is_ok_and(|v| v.trim() == "1");
+    leonida_native_core::logging::init_with_fallback(plays);
     tracing::info!("the game's PC version, build {}", option_env!("LEONIDA_NATIVE_BUILD_ID").unwrap_or("dev"));
     let why = match std::panic::catch_unwind(set_up) {
         Ok(Ok(Some(entry))) => return entry,
