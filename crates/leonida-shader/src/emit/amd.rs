@@ -211,6 +211,11 @@ impl AmdForm {
 
     /// Whether the form is on for this host.
     pub fn on(&self) -> bool {
+        // option-only: begin
+        if std::ptr::eq(self, &RAY_SOUND) && intels_sound_rays() {
+            return true;
+        }
+        // option-only: end
         let card = match self.only {
             None => true,
             Some(Generation::Rdna2) => host_rdna2(),
@@ -714,6 +719,29 @@ fn draws_fast(stage: crate::native::HwStage, hash: u64) -> bool {
 /// What the key of a program that [`asks_once`] by itself says.
 const ONCE: &str = "LEONIDA_HELPER_AT_ENTRY by itself";
 
+/// [`RAY_SOUND`] on an Intel card under Windows too, unless its switch says otherwise: Direct3D says of no card what it is to do with a ray that has no
+/// place or no way. Not tried on an Intel card here. Its programs' replacements have the same (`shaders/replace/sound_rays.hlsli`), so a translation
+/// runs in the place of one of those alone. The programs that trace say so in their keys ([`keyed`]), and no other program is translated again.
+fn intels_sound_rays() -> bool {
+    host_intel() && RAY_SOUND.asked().is_none()
+}
+
+/// What the key of a program that traces says on an Intel card ([`intels_sound_rays`]).
+const SOUND_ON_INTEL: &str = "LEONIDA_RAY_SOUND by itself";
+
+/// A form as the key of all of a host's programs has it ([`key_state`]).
+struct OfAll(&'static AmdForm);
+
+impl OfAll {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
+    fn on(&self) -> bool {
+        self.0.on() && !(std::ptr::eq(self.0, &RAY_SOUND) && intels_sound_rays())
+    }
+}
+
 /// Whether the pixel program `p`, whose lanes go on past a kill, asks once at its entry whether a lane is a helper
 /// ([`HELPER_AT_ENTRY`]) though it is none of [`HELPER_AT_ENTRY_PROGRAMS`]: it reads the first lane's value in a loop, where
 /// it would ask in each round, and nowhere behind an export, where a lane may have become one. All 3162 of the title's
@@ -754,13 +782,14 @@ fn may_ask_in_rounds(program: &crate::native::NativeProgram) -> bool {
     program.stage == crate::native::HwStage::Ps && has("v_readfirstlane") && has("s_wqm")
 }
 
-/// The forms of a Radeon's that take some programs only, for the log.
-pub fn forms_by_program() -> [(&'static str, bool); 4] {
+/// The forms that take some programs only, a Radeon's and the last an Intel card's, for the log and for the first start's list.
+pub fn forms_by_program() -> [(&'static str, bool); 5] {
     [
         (UPPER_LANES.name(), upper_lanes()),
         (NEST_JOINS.name(), NEST_JOINS.on()),
         (WHOLE_WAVES.name(), form_on(WHOLE_WAVES.asked(), WHOLE_WAVES.on() && host_rx_9000()) && host_amd()),
         (FAST_GRAPHICS.name(), FAST_GRAPHICS.asked() == Some(true) && host_amd()),
+        (SOUND_ON_INTEL, intels_sound_rays()),
     ]
 }
 
@@ -775,6 +804,7 @@ pub(super) fn keyed(digest: [u8; 32], hash: u64, program: Option<&crate::native:
         (WHOLE_WAVES.name(), whole_waves(hash)),
         (FAST_GRAPHICS.name(), fast_graphics(stage, hash)),
         (ONCE, HELPER_AT_ENTRY.on() && !HELPER_AT_ENTRY_PROGRAMS.contains(&hash) && program.is_none_or(may_ask_in_rounds)),
+        (SOUND_ON_INTEL, intels_sound_rays() && super::sites::listed(hash)),
     ];
     keyed_with(digest, &made)
 }
@@ -905,6 +935,10 @@ fn key_state() -> String {
         state.push_str(" intel host 1");
     }
     for form in forms() {
+        // option-only: begin
+        // (What [`keyed`] says of the programs it changes is not said here, or every one of an Intel card's would be another.)
+        let form = &OfAll(form);
+        // option-only: end
         state.push_str(&format!("; {} {}", form.name(), u8::from(form.on())));
     }
     // option-only: begin
@@ -1069,6 +1103,14 @@ mod tests {
         if forms().iter().any(|f| f.asked().is_some()) {
             return; // (a form's switch set where the tests run)
         }
+        // option-only: begin
+        // (And one that the keys of all its programs do not say, `an_intel_cards_sound_rays_are_in_the_keys_of_what_traces_alone`.)
+        let on = |amd: bool, intel: bool| {
+            let mut all = on(amd, intel);
+            assert!(!intel || all.pop() == Some("LEONIDA_RAY_SOUND"));
+            all
+        };
+        // option-only: end
         assert_eq!(on(false, true), ["LEONIDA_NO_LIVE_QUADS", "LEONIDA_LDS_WAVE_FENCE", "LEONIDA_BYTES_APART", "LEONIDA_TABLE_ATOMICS"]);
         assert_eq!(on(false, false), [""; 0], "an NVIDIA card, or an Intel one under Wine");
         let amd = on(true, false);
@@ -1265,10 +1307,10 @@ mod tests {
             got
         };
         for rx_9000 in [false, true] {
-            assert_eq!(on(false, rx_9000), ([false; 4], [7; 32]), "NVIDIA's, Intel's");
+            assert_eq!(on(false, rx_9000), ([false; 5], [7; 32]), "NVIDIA's");
         }
-        assert_eq!(on(true, false).0, [true, true, false, false]);
-        assert_eq!(on(true, true).0, [true, true, true, false], "the fast graphics only where they are asked for");
+        assert_eq!(on(true, false).0, [true, true, false, false, false]);
+        assert_eq!(on(true, true).0, [true, true, true, false, false], "the fast graphics only where they are asked for");
         assert_ne!(on(true, false).1, [7; 32], "code that does not decode goes through lanes, as far as the key goes");
         assert!(!nests_joins(NESTED_PROGRAM), "not on this thread's own host, no Radeon");
         // Which are on, not which there are, makes the key.
@@ -1276,6 +1318,30 @@ mod tests {
         assert_eq!(of(false, false), [7; 32]);
         let keys = [of(false, false), of(true, false), of(false, true), of(true, true)];
         assert!((0..4).all(|i| (0..i).all(|j| keys[i] != keys[j])));
+    }
+
+    /// An Intel card is given no ray without a place or a way. Of its programs those that trace have another key for it and no other has, and what is said
+    /// of all of them is what it was. On NVIDIA's cards the form is off and no key another; a Radeon had it before, and says so as it did.
+    #[test]
+    fn an_intel_cards_sound_rays_are_in_the_keys_of_what_traces_alone() {
+        if forms().iter().any(|f| f.asked().is_some()) {
+            return; // (a form's switch set where the tests run)
+        }
+        let tracing: Vec<u64> = (0..).map_while(crate::emit::sites::program_hash).collect();
+        assert_eq!(tracing.len(), 64);
+        let others = [1, HISTOGRAMS, NESTED_PROGRAM, WHOLE_WAVE_PROGRAMS[1]];
+        let on = |amd: bool, intel: bool| {
+            (TEST_HOST_AMD.set(Some(amd)), TEST_HOST_INTEL.set(Some(intel)));
+            let another = |list: &[u64]| list.iter().filter(|&&hash| keyed([7; 32], hash, None) != [7; 32]).count();
+            let got = (RAY_SOUND.on(), intels_sound_rays(), key_state().contains("; LEONIDA_RAY_SOUND 1"), another(&tracing), another(&others));
+            (TEST_HOST_AMD.set(None), TEST_HOST_INTEL.set(None));
+            got
+        };
+        assert_eq!(on(false, true), (true, true, false, 64, 0), "Intel's");
+        assert_eq!(on(false, false), (false, false, false, 0, 0), "NVIDIA's");
+        // (No program at hand, and a Radeon's other forms take it that they may hold.)
+        let radeons = on(true, false);
+        assert_eq!((radeons.0, radeons.1, radeons.2), (true, false, true), "a Radeon's");
     }
 
     #[test]
