@@ -170,6 +170,7 @@ pub fn scoped_sources() -> &'static [&'static str] {
         RAW_REFLECTIONS[1],
         RAW_REFLECTIONS[2],
         emit::amd::NESTS,
+        emit::amd::JOINED_ADDS,
         // option-only: end
     ]
 }
@@ -198,6 +199,9 @@ pub fn aux_sources() -> &'static [&'static str] {
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/host.rs"),
         include_str!("emit/hpairs_tests.rs"),
+        // option-only: begin
+        include_str!("emit/lower/joined_adds_tests.rs"),
+        // option-only: end
         // amd-only: begin
         include_str!("emit/quad_kill_tests.rs"),
         // amd-only: end

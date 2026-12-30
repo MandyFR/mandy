@@ -199,7 +199,7 @@ pub(crate) unsafe fn compute(device: &ID3D12Device, desc: &D3D12_COMPUTE_PIPELIN
         return unsafe { guarded(leonida_guarded_compute, device.as_raw(), desc) };
     }
     // SAFETY: the caller's.
-    unsafe { device.CreateComputePipelineState(desc) }
+    super::apart::call(|| unsafe { device.CreateComputePipelineState(desc) })
 }
 
 /// As `ID3D12Device::CreateGraphicsPipelineState`.
@@ -212,7 +212,7 @@ pub(crate) unsafe fn graphics(device: &ID3D12Device, desc: &D3D12_GRAPHICS_PIPEL
         return unsafe { guarded(leonida_guarded_graphics, device.as_raw(), desc) };
     }
     // SAFETY: the caller's.
-    unsafe { device.CreateGraphicsPipelineState(desc) }
+    super::apart::call(|| unsafe { device.CreateGraphicsPipelineState(desc) })
 }
 
 /// As `ID3D12Device2::CreatePipelineState`.
@@ -225,7 +225,7 @@ pub(crate) unsafe fn stream(device: &ID3D12Device2, desc: &D3D12_PIPELINE_STATE_
         return unsafe { guarded(leonida_guarded_stream, device.as_raw(), desc) };
     }
     // SAFETY: the caller's.
-    unsafe { device.CreatePipelineState(desc) }
+    super::apart::call(|| unsafe { device.CreatePipelineState(desc) })
 }
 
 /// # Safety

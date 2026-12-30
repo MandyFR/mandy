@@ -21,6 +21,8 @@ use crate::d3d::err;
 const LISTS: usize = 2048;
 /// So long after the last question there still is one (it comes about twice a second).
 const ASKED: Duration = Duration::from_secs(3);
+/// After one of [`lately`]'s: it comes once in 48 frames that are held, up to 60 ms each.
+const ASKED_LATELY: Duration = Duration::from_secs(6);
 /// An answer is about so many frames at least: the lists of the last ones are not through yet when they are counted.
 const FRAMES: u32 = 30;
 
@@ -53,8 +55,9 @@ struct Sums {
     /// Until when the card is known to have worked (nought: no list was through yet).
     last: u64,
     answer: Option<f32>,
-    /// For the log: frames, and the ticks of work in them, since its last line.
+    /// For the log: frames, and the ticks of work in them, since its last line. And for whoever holds frames ([`lately`]), since it asked last.
     told: (u32, u64),
+    lately: (u32, u64),
 }
 
 impl Sums {
@@ -63,6 +66,7 @@ impl Sums {
         let more = to.saturating_sub(from.max(self.last));
         self.busy += more;
         self.told.1 += more;
+        self.lately.1 += more;
         self.last = self.last.max(to);
     }
 
@@ -70,11 +74,22 @@ impl Sums {
     fn frame(&mut self) {
         self.frames += u32::from(self.last > 0);
         self.told.0 += u32::from(self.last > 0);
+        self.lately.0 += u32::from(self.last > 0);
     }
 
     /// The milliseconds the card worked for a frame since the last time this was asked, and of how many frames that is.
     fn told(&mut self) -> Option<(f64, u32)> {
-        let (frames, busy) = std::mem::take(&mut self.told);
+        let told = std::mem::take(&mut self.told);
+        self.each(told)
+    }
+
+    /// The same for the other one who asks.
+    fn lately(&mut self) -> Option<Duration> {
+        let lately = std::mem::take(&mut self.lately);
+        self.each(lately).map(|(each, _)| Duration::from_secs_f64(each / 1000.0))
+    }
+
+    fn each(&self, (frames, busy): (u32, u64)) -> Option<(f64, u32)> {
         (frames >= FRAMES && self.rate > 0.0).then(|| (busy as f64 / self.rate / f64::from(frames), frames))
     }
 
@@ -198,21 +213,26 @@ pub(super) fn frame() {
     }
 }
 
-fn ask() -> Option<&'static Work> {
+fn ask(lasts: Duration) -> Option<&'static Work> {
     let device = &super::card::get()?.device;
-    UNTIL.store(time() + ASKED.as_millis() as u64, Relaxed);
+    UNTIL.fetch_max(time() + lasts.as_millis() as u64, Relaxed);
     WORK.get_or_init(|| Work::new(device).inspect_err(|why| tracing::warn!("PC renderer: the card's work is not timed: {why}")).ok()).as_ref()
 }
 
 /// How much of a frame the card works, in percent. Nothing in the first second somebody asks.
 pub(super) fn share() -> Option<f32> {
-    ask()?.sums().share(super::frames::usual())
+    ask(ASKED)?.sums().share(super::frames::usual())
 }
 
 /// For the log's regular lines.
 pub(super) fn line() -> Option<String> {
-    let (each, frames) = ask()?.sums().told()?;
+    let (each, frames) = ask(ASKED)?.sums().told()?;
     Some(format!("the card worked {each:.1} ms for a frame on the graphics queue ({frames} frames looked at)"))
+}
+
+/// How long the card worked for a frame since this was asked last (none: too few frames, or nobody asked for a while before).
+pub(super) fn lately() -> Option<Duration> {
+    ask(ASKED_LATELY)?.sums().lately()
 }
 
 /// How busy the card is, by the driver's word and by our own: a pause makes the driver's too little, and what is not in our lists (generated pictures,
@@ -253,11 +273,20 @@ mod tests {
         }
         assert_eq!(sums.share(usual).map(f32::round), Some(25.0));
         assert_eq!((busier(Some(98.0), Some(25.0)), busier(None, Some(25.0)), busier(Some(40.0), None), busier(None, None)), (Some(98.0), Some(25.0), Some(40.0), None));
+        // Who holds frames has its own sums, too, but none from before a time in which nobody asked.
+        assert_eq!((sums.lately().map(|each| each.as_millis()), sums.lately()), (Some(15), None));
+        for _ in 0..FRAMES {
+            sums.worked(now, now + 6_300);
+            sums.frame();
+            now += 25_200;
+        }
+        assert_eq!(sums.lately().map(|each| (each.as_micros() + 50) / 100), Some(63));
+        sums.frame();
         sums.forget();
-        assert_eq!((sums.share(usual), sums.rate), (None, 1000.0));
+        assert_eq!((sums.share(usual), sums.rate, sums.lately), (None, 1000.0, (0, 0)));
         // The log has its own sums, which stay when nobody else asks any more.
         let told = sums.told().unwrap();
-        assert_eq!((told.0.round(), told.1), (15.0, 2 * FRAMES));
+        assert_eq!((told.0.round(), told.1), (12.0, 3 * FRAMES + 1));
         assert_eq!(sums.told(), None);
     }
 

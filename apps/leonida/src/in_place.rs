@@ -1,4 +1,4 @@
-//! Five small changes of the title's own code that need nothing of ours while a picture is made. Each stands in the bytes it replaces or at a call,
+//! Six small changes of the title's own code that need nothing of ours while a picture is made. Each stands in the bytes it replaces or at a call,
 //! is compared first, and has a switch; what is not the code known here stays as it is.
 //!
 //! - **The lists of batches are filled with plain stores** (`LEONIDA_BATCH_FILL`). For each batch the card sorts out the title writes one number many times,
@@ -16,6 +16,8 @@
 //!   another. One with nothing to do looks into the pool it helps, says that it sleeps, looks into its own once more and waits. Who gives a pool a job wakes
 //!   those alone that say so: a job that came to the other pool between the look and the word woke nobody, and lay there while the worker slept. The word
 //!   now comes before both looks.
+//! - **An asset that is taken apart does not end the game** (`LEONIDA_ASSET_STOP`). The title stops itself (`int3`) first thing when the last user of one kind
+//!   of asset lets go of it, though all that has to be put away then is written right behind the stop. A player's game ended there. It goes on now.
 //!
 //! From GPL-3.0-or-later ports (README).
 
@@ -102,6 +104,10 @@ const SAYS_IT_FIRST: [u8; 51] = [
     0x48, 0x89, 0xf9, 0xe8, 0x4b, 0x16, 0xb8, 0x02, 0x48, 0x85, 0xc0, 0x74, 0x0f, // the own pool: mov rcx, rdi; call; test rax, rax; je the wait
     0x48, 0x89, 0xc3, 0xc7, 0x46, 0x10, 0x01, 0x00, 0x00, 0x00, // found: mov rbx, rax; mov dword [rsi+10h], 1
 ];
+/// What puts away what such an asset holds, whole, and where the stop stands in it: behind the two instructions that open its frame.
+const PUTS_AWAY: (usize, Code) = (0x3ed_2610, Code::new(133, 0xbe39_3462_0276_1ad0));
+const STOPS: usize = PUTS_AWAY.0 + 5;
+
 /// What both looks call: a job of a pool, or nothing.
 #[cfg(test)]
 const LOOKS: usize = 0x4d9_d9f0;
@@ -222,16 +228,26 @@ unsafe fn sleep_mark(base: usize) -> Result<String, String> {
     Ok("a worker says that it sleeps before it looks for the others' jobs".into())
 }
 
+unsafe fn asset_stop(base: usize) -> Result<String, String> {
+    // SAFETY: by the contract; one whole instruction of one byte becomes another.
+    unsafe {
+        there(base, &[PUTS_AWAY])?;
+        leonida_loader::patch(base + STOPS, &[0xcc_u8][..], &[0x90]).map_err(|e| e.to_string())?;
+    }
+    Ok("an asset is put away without a stop".into())
+}
+
 type Change = unsafe fn(usize) -> Result<String, String>;
-const CHANGES: [(&str, Change); 5] = [
+const CHANGES: [(&str, Change); 6] = [
     ("LEONIDA_BATCH_FILL", plain_fill),
     ("LEONIDA_SOUND_FLAGS", plain_flags),
     ("LEONIDA_FILE_BLOCKS", own_blocks),
     ("LEONIDA_QUEUE_THREADS", more_threads),
     ("LEONIDA_SLEEP_MARK", sleep_mark),
+    ("LEONIDA_ASSET_STOP", asset_stop),
 ];
 
-/// Makes the five in the image at `base`, if it is the build they are for, but for those switched off. Call before the title runs.
+/// Makes the six in the image at `base`, if it is the build they are for, but for those switched off. Call before the title runs.
 pub fn install(blake3_hex: &str, base: usize) {
     if blake3_hex != BUILD {
         return;
@@ -356,7 +372,7 @@ mod tests {
         use leonida_core::title_code::{in_file, player_copy};
         let Some(file) = player_copy() else { return };
         let bytes = |at: usize, len: usize| in_file(&file, at, len).expect("in the file");
-        for (at, code) in FILL_AROUND.iter().chain(&FLAGS_AROUND).chain(&[FILL, TAKE_AT, GIVE_AT, QUEUE, SLEEP]) {
+        for (at, code) in FILL_AROUND.iter().chain(&FLAGS_AROUND).chain(&[FILL, TAKE_AT, GIVE_AT, QUEUE, SLEEP, PUTS_AWAY]) {
             assert!(code.is(bytes(*at, code.length())), "{at:#x}");
         }
         assert_eq!(FILL.0 + 88, FILL_AROUND[2].0 + FILL_AROUND[2].1.length(), "where the new loop leaves to");
@@ -365,5 +381,7 @@ mod tests {
             assert_eq!((call[0], (at + 5).wrapping_add_signed(i32::from_le_bytes(call[1..].try_into().unwrap()) as isize)), (0xe8, calls));
         }
         assert_eq!(bytes(QUEUE_THREADS.0, 4), QUEUE_THREADS.1.to_le_bytes());
+        // push rsi; sub rsp, 20h; int3
+        assert_eq!(bytes(PUTS_AWAY.0, 6), [0x56, 0x48, 0x83, 0xec, 0x20, 0xcc]);
     }
 }

@@ -946,6 +946,81 @@ pub(super) mod gpu {
         assert_eq!(lowered(true, true, false).rooted_rows, vec![false; 5]);
     }
 
+    /// A mesh program on an NVIDIA host reads a table's constants at rows the driver does not know where asked, with the one zero its user data has,
+    /// so it binds the same with and without; on another host nothing is added.
+    #[test]
+    fn a_mesh_programs_rooted_constants_add_the_host_zero_on_nvidia() {
+        // s[12:15] = UAV (table entry 0), s[16:19] = the constant view (table entry 1); the table is user data 0, in s8.
+        let mut words = vec![s_mov_b32(9, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(12, 8));
+        let mut load = s_load_dwordx4(16, 8);
+        load[1] |= 32;
+        words.extend_from_slice(&load);
+        // Two dwords of row 1 and one of row 3 at fixed places, and one at an offset from s3.
+        for (dst, at) in [(20, 16), (21, 24), (22, 52)] {
+            let mut fixed = s_buffer_load_at(0x08, dst, 16, 125);
+            fixed[1] |= at;
+            words.extend_from_slice(&fixed);
+        }
+        words.extend_from_slice(&s_buffer_load_at(0x08, 23, 16, 3));
+        for k in 0..4u8 {
+            words.push(vop1(0x001, k, sgpr(20 + k)));
+            words.extend_from_slice(&buffer_store_dword(k, 12, u16::from(k) * 4));
+        }
+        words.push(S_ENDPGM);
+        let table = |kind, table_offset_dwords| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        };
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 }],
+            used: vec![table(ResourceType::Uav, 0), table(ResourceType::Cbv, 8)],
+            io: StageIo::Ms(crate::native::MeshIo {
+                outputs: Vec::new(),
+                clip_cntl: 0,
+                threads: 32,
+                max_vertices: 3,
+                max_primitives: 1,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let lowered = |nvidia: bool, asked: bool| {
+            lower::TEST_HOST_NVIDIA.set(Some(nvidia));
+            let parts = lower::Parts { native: &native, p: &p, st: &st, io: &io, res: &res, inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0 };
+            let lowered = lower::with_unknown_rows(asked, || lower::with_rooted(true, || lower::lower(&parts))).expect("lower");
+            lower::TEST_HOST_NVIDIA.set(None);
+            if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+                v.validate(&mut lowered.dxil.clone()).expect("DXIL validation failed");
+            }
+            lowered
+        };
+        let (with, without) = (lowered(true, true), lowered(true, false));
+        assert_eq!((with.rooted_rows, without.rooted_rows), (vec![true; 4], vec![false; 4]));
+        assert_ne!(with.dxil, without.dxil);
+        let binds = |l: &lower::Lowered| (format!("{:?}", l.user_data), l.root_cbvs.clone(), l.root_srvs.clone(), l.rooted.clone());
+        let words = |l: &lower::Lowered| l.user_data.iter().filter(|u| u.root == RootType::Other(super::super::USER_ZERO)).count();
+        assert_eq!(words(&lowered(true, true)), 1);
+        assert_eq!(binds(&lowered(true, true)), binds(&lowered(true, false)));
+        let (other, plain) = (lowered(false, true), lowered(false, false));
+        assert_eq!((words(&other), other.rooted_rows), (0, vec![false; 4]));
+        assert_eq!(other.dxil, plain.dxil);
+    }
+
     /// A constant view read from a fixed place of a table: through a root constant buffer where
     /// asked (`HostShader::rooted`), else through the table's list; both validate.
     #[test]
@@ -3212,6 +3287,272 @@ pub(super) mod gpu {
             assert_eq!(atomics(&raw), 1, "{on} {by_format}: {raw:?}");
             assert!(!raw.iter().any(|o| o == "handle 0x100a 0x105"), "{on} {by_format}: {raw:?}");
         }
+    }
+
+    /// On an Intel card every atomic of a table's buffer that the title declares with a format is a typed one where the host's view is one of 32-bit
+    /// integers, whether or not the program reads it by the format. Elsewhere, and for a buffer declared without one, the program is what it was.
+    #[test]
+    fn an_intel_card_counts_in_typed_views_of_the_buffers_declared_with_a_format() {
+        use super::super::{TEST_INTEL, typed_counts};
+        // (add, umin, umax and or: all the title has in such buffers.)
+        for op in [0x32u8, 0x36, 0x38, 0x3A] {
+            let made = |intel: bool, declared: u128| {
+                let mut body = vec![vop1(0x001, 5, 129), vop1(0x001, 0, 135)];
+                body.extend(buffer_atomic(op, 0, 5, 8, true, true));
+                TEST_INTEL.set(Some(intel));
+                let _declared = typed_counts::enter_registers(declared);
+                let was = STRIDE.replace(4);
+                let (shader, ops) = super::super::shader::recording(|| build_cs(&body, false));
+                (STRIDE.set(was), TEST_INTEL.set(None));
+                (shader.dxil, ops)
+            };
+            let atomics = |ops: &[String]| ops.iter().filter(|o| *o == "atomicBinOp.i32").count();
+            let (typed, ops) = made(true, 1);
+            for handle in ["handle 0x100a 0x105", "handle 0x100a 0x104"] {
+                assert_eq!(after(&ops, handle).iter().find(|o| o.starts_with("atomic")), Some(&"atomicBinOp.i32"), "{op:#x}, {handle}: {ops:?}");
+            }
+            assert_eq!(atomics(&ops), 3, "{op:#x}: two typed and a raw one: {ops:?}");
+            // (The buffer is at register 0.)
+            let (raw, ops) = made(false, 1);
+            assert!(atomics(&ops) == 1 && !ops.iter().any(|o| o.starts_with("handle 0x100a")), "{op:#x}: {ops:?}");
+            assert!(raw != typed && made(true, 0).0 == raw && made(true, 2).0 == raw && made(false, 0).0 == raw, "{op:#x}");
+        }
+    }
+
+    /// Which way a count goes by the view's mark: where it is one of whole numbers the typed one of its sign, else the raw one. (No run on the cards here
+    /// tells them apart: they take a raw count through a typed view as well.)
+    #[test]
+    fn a_marked_view_is_counted_in_by_the_typed_way() {
+        use super::super::{TEST_INTEL, typed_counts};
+        let mut body = vec![vop1(0x001, 5, 129), vop1(0x001, 0, 135)];
+        body.extend(buffer_atomic(0x32, 0, 5, 8, true, true));
+        TEST_INTEL.set(Some(true));
+        let _declared = typed_counts::enter_registers(1);
+        let was = STRIDE.replace(4);
+        let (_, placed) = super::super::shader::placing(|| build_cs(&body, false));
+        (STRIDE.set(was), TEST_INTEL.set(None));
+        let of = |block: usize| placed.iter().filter(move |(b, _)| *b == block).map(|(_, what)| what.as_str()).collect::<Vec<_>>();
+        let goes = |what: &str| {
+            let mut to = what.strip_prefix("branch ")?.split(' ').map(|n| n.parse::<usize>().unwrap());
+            Some((to.next()?, to.next()?))
+        };
+        // The branch one side of which counts by itself is the one by the mark; the other side branches by the sign.
+        let counts = |block: usize| of(block).contains(&"atomicBinOp.i32");
+        let marks: Vec<_> = placed.iter().filter_map(|(_, what)| goes(what)).filter(|&(on, off)| counts(on) != counts(off)).collect();
+        assert_eq!(marks.len(), 1, "{placed:?}");
+        let (typed, raw) = marks[0];
+        assert!(counts(raw) && !of(raw).iter().any(|what| what.starts_with("handle 0x100a")), "the raw way: {placed:?}");
+        let (signed, unsigned) = of(typed).iter().find_map(|what| goes(what)).expect("a branch by the sign");
+        for (block, handle) in [(signed, "handle 0x100a 0x104"), (unsigned, "handle 0x100a 0x105")] {
+            assert!(counts(block) && of(block).contains(&handle), "{handle}: {placed:?}");
+        }
+    }
+
+    /// What stands in the heap for the buffer the title counts in, [`ELEMENTS`] dwords long.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Counted {
+        /// The renderer's view of a `RWBuffer<uint>` (or, signed, `<int>`), with the word its list of strides has for it.
+        Typed { signed: bool },
+        /// A raw view of all of it.
+        Raw,
+        /// A raw view of its first quarter: all that an Arc B580 reached of it with raw atomics through the typed view.
+        Quarter,
+    }
+    const ELEMENTS: u32 = 64;
+
+    /// Runs `shader` once for each (element, value) of `cases` on one buffer, which begins as `first` everywhere and is the table's second descriptor, seen
+    /// as `view`. The buffer at the end, and what each run stored through the table's first (the counter's value before).
+    fn counted(host: &Host, shader: &HostShader, view: Counted, first: u32, cases: &[[u32; 2]]) -> Result<(Vec<u32>, Vec<u32>), String> {
+        let (root, pso) = host.compute_pipeline(shader)?;
+        let device = &host.device;
+        let of = |e: windows::core::Error| e.to_string();
+        let upload = |size: u64, words: &[(usize, u32)]| {
+            let b = buffer(device, size, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut p = std::ptr::null_mut();
+            // SAFETY: memory of `size` bytes, mapped, and each word inside it.
+            unsafe {
+                b.Map(0, None, Some(&mut p)).unwrap();
+                std::ptr::write_bytes(p.cast::<u8>(), 0, size as usize);
+                words.iter().for_each(|&(at, word)| p.cast::<u32>().add(at).write(word));
+                b.Unmap(0, None);
+            }
+            b
+        };
+        let size = u64::from(4 * ELEMENTS);
+        // SAFETY: D3D12 calls on live objects with valid descriptions; the list's resources outlive its execution (waited for below).
+        unsafe {
+            let queue: ID3D12CommandQueue =
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).map_err(of)?;
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(of)?;
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).map_err(of)?;
+            let before = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let counts = buffer(device, size, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+            let begin = upload(size, &(0..ELEMENTS as usize).map(|n| (n, first)).collect::<Vec<_>>());
+            let back = buffer(device, size + 4 * cases.len() as u64, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let (zeros, lists) = (upload(1 << 16, &[]), upload(256, &[(1, 1)]));
+            let word = match view {
+                Counted::Typed { signed } => 4 | super::super::shader::VIEW_INTEGER | if signed { super::super::shader::VIEW_SIGNED } else { 0 },
+                Counted::Raw | Counted::Quarter => 4,
+            };
+            let strides = upload(1 << 16, &[(1, word)]);
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .map_err(of)?;
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let raw = |of: u32| (DXGI_FORMAT_R32_TYPELESS, of, D3D12_BUFFER_UAV_FLAG_RAW);
+            let seen = match view {
+                Counted::Typed { signed } => (if signed { DXGI_FORMAT_R32_SINT } else { DXGI_FORMAT_R32_UINT }, ELEMENTS, D3D12_BUFFER_UAV_FLAG_NONE),
+                Counted::Raw => raw(ELEMENTS),
+                Counted::Quarter => raw(ELEMENTS / 4),
+            };
+            for (slot, resource, (format, elements, flags)) in [(0, &before, raw(64)), (1, &counts, seen)] {
+                let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { NumElements: elements, Flags: flags, ..Default::default() } },
+                };
+                let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.GetCPUDescriptorHandleForHeapStart().ptr + slot * step };
+                device.CreateUnorderedAccessView(resource, None, Some(&desc), at);
+            }
+            let (writes, copies) = (D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            list.CopyBufferRegion(&counts, 0, &begin, 0, size);
+            list.ResourceBarrier(&[transition(&counts, D3D12_RESOURCE_STATE_COPY_DEST, writes)]);
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            let kinds = [(&shader.root_cbvs, 0u8), (&shader.root_srvs, 1), (&shader.root_uavs, 2)];
+            let mut views: Vec<(u8, u8)> = kinds.into_iter().flat_map(|(slots, kind)| slots.iter().map(move |&slot| (slot, kind))).collect();
+            views.sort_unstable();
+            views.dedup();
+            let mut scratch = Vec::new();
+            for (param, &(slot, kind)) in (1u32..).zip(&views) {
+                let of = match slot {
+                    super::super::SLOT_TABLES => &lists,
+                    super::super::SLOT_STRIDES => &strides,
+                    _ => &zeros,
+                };
+                match kind {
+                    0 => list.SetComputeRootConstantBufferView(param, zeros.GetGPUVirtualAddress()),
+                    1 => list.SetComputeRootShaderResourceView(param, of.GetGPUVirtualAddress()),
+                    _ => {
+                        let b = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, writes);
+                        list.SetComputeRootUnorderedAccessView(param, b.GetGPUVirtualAddress());
+                        scratch.push(b);
+                    }
+                }
+            }
+            for (n, case) in cases.iter().enumerate() {
+                let mut words = vec![0u32; shader.user_data_dwords().max(1) as usize];
+                for u in &shader.user_data {
+                    words[u.index as usize] = match (u.root, u.slot) {
+                        (RootType::Constants, 0) => case.get(u.dword as usize).copied().unwrap_or(0),
+                        (RootType::Table, 1) | (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
+                        other => return Err(format!("unexpected user data {other:?}")),
+                    };
+                }
+                list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
+                list.Dispatch(1, 1, 1);
+                let all = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+                list.ResourceBarrier(&[all, transition(&before, writes, copies)]);
+                list.CopyBufferRegion(&back, size + 4 * n as u64, &before, 0, 4);
+                list.ResourceBarrier(&[transition(&before, copies, writes)]);
+            }
+            list.ResourceBarrier(&[transition(&counts, writes, copies)]);
+            list.CopyBufferRegion(&back, 0, &counts, 0, size);
+            list.Close().map_err(of)?;
+            queue.ExecuteCommandLists(&[Some(list.cast().map_err(of)?)]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(of)?;
+            queue.Signal(&fence, 1).map_err(of)?;
+            let start = std::time::Instant::now();
+            while fence.GetCompletedValue() < 1 {
+                device.GetDeviceRemovedReason().map_err(|e| format!("device removed: {e}"))?;
+                if start.elapsed().as_secs() > 60 {
+                    return Err("the dispatches did not complete".to_owned());
+                }
+                std::thread::yield_now();
+            }
+            let mut p = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut p)).map_err(of)?;
+            let mut out = std::slice::from_raw_parts(p.cast::<u32>(), ELEMENTS as usize + cases.len()).to_vec();
+            back.Unmap(0, None);
+            let old = out.split_off(ELEMENTS as usize);
+            Ok((out, old))
+        }
+    }
+
+    /// The Intel form of a program that counts leaves the memory the console leaves, and gives back what the counter held, through the renderer's typed view,
+    /// unsigned or signed, and through a raw one. On a card made up after the Arc B580, which keeps the first quarter of the raw counts alone, every other
+    /// card's form loses the rest, and the Intel form, which counts through the typed view beside it, none.
+    #[test]
+    fn typed_counts_leave_the_memory_raw_ones_leave_and_lose_none_on_a_card_that_keeps_a_quarter() {
+        use super::super::{TEST_INTEL, typed_counts};
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        type Op = fn(u32, u32) -> u32;
+        let ops: [(u8, u32, Op); 4] = [(0x32, 0, u32::wrapping_add), (0x36, u32::MAX, u32::min), (0x38, 0, u32::max), (0x3A, 0, |a, b| a | b)];
+        let mut seed = 0x2912u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 7
+        };
+        let cases: Vec<[u32; 2]> = (0..400).map(|_| [next() % ELEMENTS, next() << (next() % 8)]).collect();
+        let mut ran = 0;
+        for (label, warp) in [("hardware", false), ("WARP", true)] {
+            let host = match device(warp) {
+                Ok(host) => host,
+                Err(e) => {
+                    eprintln!("{label}: {e}; skipped");
+                    continue;
+                }
+            };
+            for (op, first, does) in ops {
+                let made = |intel: bool| {
+                    // s13 = 32, the table's second descriptor; v0 = the value (s1); the counter at element v1 (s0). What it held goes to v0.
+                    let mut body = vec![s_mov_b32(13, 128 + 32)];
+                    body.extend(s_load_dwordx4_at(12, 4, 13));
+                    body.push(vop1(0x001, 0, 256 + 2));
+                    body.extend(buffer_atomic(op, 0, 1, 12, true, true));
+                    TEST_INTEL.set(Some(intel));
+                    let _declared = typed_counts::enter_registers(1);
+                    let was = STRIDE.replace(4);
+                    let shader = build_cs_with_table_entry(&body, false, Some(8), |_| ());
+                    (STRIDE.set(was), TEST_INTEL.set(None));
+                    shader
+                };
+                // The processor's own: all of it, or of the first quarter alone, where a lost count gives 0 back.
+                let right = |kept: u32| {
+                    let mut memory = vec![first; ELEMENTS as usize];
+                    let old: Vec<u32> = cases
+                        .iter()
+                        .map(|&[at, value]| match memory.get_mut(at as usize).filter(|_| at < kept) {
+                            Some(word) => std::mem::replace(word, does(*word, value)),
+                            None => 0,
+                        })
+                        .collect();
+                    (memory, old)
+                };
+                let (typed, raw) = (made(true), made(false));
+                let run = |shader, view| counted(&host, shader, view, first, &cases).unwrap_or_else(|e| panic!("{label}, {op:#x}, {view:?}: {e}"));
+                let all = right(ELEMENTS);
+                for view in [Counted::Typed { signed: false }, Counted::Typed { signed: true }, Counted::Raw] {
+                    // (An unsigned smaller or larger one through a signed view is no operation Direct3D has. The title has neither.)
+                    if view == (Counted::Typed { signed: true }) && matches!(op, 0x36 | 0x38) {
+                        continue;
+                    }
+                    assert!(run(&typed, view) == all, "{label}, {op:#x}: the Intel form through {view:?}");
+                }
+                assert!(run(&raw, Counted::Raw) == all, "{label}, {op:#x}: the others' form");
+                let lost = run(&raw, Counted::Quarter);
+                assert!(lost == right(ELEMENTS / 4) && lost != all, "{label}, {op:#x}: the made-up card");
+            }
+            eprintln!("{label}: {} counts of each of four kinds, the same memory and the same old values", cases.len());
+            ran += 1;
+        }
+        assert!(ran > 0, "no SM 6.6 device");
     }
 
     #[test]

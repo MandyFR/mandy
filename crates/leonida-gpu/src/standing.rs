@@ -98,45 +98,54 @@ unsafe impl Send for Marks {}
 // SAFETY: as above.
 unsafe impl Sync for Marks {}
 
+/// Memory of the process (`OpenExistingHeapFromAddress`), all zeros, that the card can write into and that a lost device does not take with it. It is never
+/// given back: the card may write into it as long as the process lives.
+pub(crate) fn memory(device: &ID3D12Device, bytes: usize) -> windows::core::Result<(*mut AtomicU32, ID3D12Heap, ID3D12Resource)> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    // (A heap takes whole pieces of 64 KiB.)
+    let whole = bytes.next_multiple_of(64 << 10);
+    // SAFETY: fresh memory, zeros.
+    let memory = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    if memory.is_null() {
+        return Err(windows::core::Error::from_thread());
+    }
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 0,
+        Width: bytes as u64,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        // (What such a heap asks of a buffer in it.)
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
+    };
+    // SAFETY: a whole allocation of VirtualAlloc's; the out pointer is ours.
+    unsafe {
+        let heap: ID3D12Heap = device.cast::<ID3D12Device3>()?.OpenExistingHeapFromAddress(memory)?;
+        let mut buffer: Option<ID3D12Resource> = None;
+        device.CreatePlacedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut buffer)?;
+        Ok((memory.cast(), heap, buffer.ok_or_else(windows::core::Error::empty)?))
+    }
+}
+
 impl Marks {
-    /// In memory of the process (`OpenExistingHeapFromAddress`), which a lost device does not take with it.
     fn new(device: &ID3D12Device) -> windows::core::Result<Marks> {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
-        // SAFETY: fresh memory, zeros, never given back: the card may write into it as long as the process lives.
-        let memory = unsafe { VirtualAlloc(std::ptr::null(), BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
-        if memory.is_null() {
-            return Err(windows::core::Error::from_thread());
-        }
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Alignment: 0,
-            Width: BYTES as u64,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: DXGI_FORMAT_UNKNOWN,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            // (What such a heap asks of a buffer in it.)
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
-        };
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
-        // SAFETY: a whole allocation of VirtualAlloc's; the out pointers are ours.
-        unsafe {
-            device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut options).cast(), size_of_val(&options) as u32)?;
-            let heap: ID3D12Heap = device.cast::<ID3D12Device3>()?.OpenExistingHeapFromAddress(memory)?;
-            let mut buffer: Option<ID3D12Resource> = None;
-            device.CreatePlacedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut buffer)?;
-            let buffer = buffer.ok_or_else(windows::core::Error::empty)?;
-            Ok(Marks {
-                words: memory.cast(),
-                gpu: buffer.GetGPUVirtualAddress(),
-                _held: (heap, buffer),
-                kinds: options.WriteBufferImmediateSupportFlags.0,
-                lists: Mutex::default(),
-                number: AtomicU32::new(0),
-            })
-        }
+        // SAFETY: the out pointer is ours.
+        unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut options).cast(), size_of_val(&options) as u32)? };
+        let (words, heap, buffer) = memory(device, BYTES)?;
+        Ok(Marks {
+            words,
+            // SAFETY: a plain query.
+            gpu: unsafe { buffer.GetGPUVirtualAddress() },
+            _held: (heap, buffer),
+            kinds: options.WriteBufferImmediateSupportFlags.0,
+            lists: Mutex::default(),
+            number: AtomicU32::new(0),
+        })
     }
 
     /// The number `which` ([`BEGUN`], [`ENDED`], [`PROGRAM`]) of the list at `place`.
@@ -392,7 +401,7 @@ mod tests {
             assert_eq!(all(), told);
             if lose {
                 // The device is lost: its memory with it, not the marks.
-                device.cast::<ID3D12Device5>()?.RemoveDevice();
+                crate::cardwrite::tests::take_away(&device);
                 assert!(device.GetDeviceRemovedReason().is_err());
                 assert_eq!(all(), told, "after the loss");
             }
@@ -455,15 +464,16 @@ mod tests {
         told(&warp.expect("the software device"), false).unwrap();
     }
 
-    /// On the card and on the software device, and once each is lost.
+    /// On the software device, and once that is lost; with `LEONIDA_TEST_LOSES_THE_CARD=1` on the card before it.
     #[test]
-    #[ignore = "requires a D3D12 card and its own process, whose devices it removes"]
+    #[ignore = "requires its own process, whose devices it removes"]
     fn the_report_knows_it_once_the_device_is_lost() {
         let _one = crate::cardwrite::tests::one_device_test();
         // SAFETY: plain DXGI calls.
         unsafe {
             let factory = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
-            for adapter in [factory.EnumAdapters(0).unwrap(), factory.EnumWarpAdapter().unwrap()] {
+            let card = crate::cardwrite::tests::loses_the_real_one().then(|| factory.EnumAdapters(0).unwrap());
+            for adapter in card.into_iter().chain(crate::cardwrite::tests::software_adapter()) {
                 let name = adapter.GetDesc().unwrap().Description;
                 eprintln!("{}", String::from_utf16_lossy(&name).trim_end_matches('\0'));
                 told(&adapter, true).unwrap();

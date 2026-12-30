@@ -30,12 +30,15 @@ pub(crate) struct Ours {
     raw: [Option<&'static [u8]>; 2],
     /// Of one that traces, the same with every ray a miss, for a card that refuses the other (`shaders/replace/no_rays.hlsli`).
     no_rays: Option<&'static [u8]>,
-    /// Likewise with sound rays alone given to the card, for a Radeon (`shaders/replace/sound_rays.hlsli`, `emit::ray_sound`).
+    /// Likewise with sound rays alone given to the card, for an Intel card (`shaders/replace/sound_rays.hlsli`, `emit::ray_sound`; a Radeon has `exact`).
     sound: Option<&'static [u8]>,
     /// For a Radeon: compiled without the `fast` flag, and with sound rays alone where it traces (`emit::exact_replacements`).
     exact: &'static [u8],
     /// `no_rays` likewise.
     no_rays_exact: Option<&'static [u8]>,
+    /// Of one that counts in the title's buffers of a format, the same with typed counts, for an Intel card (`shaders/replace/heap_atomics.hlsli`,
+    /// `emit::typed_counts`): `code`, `sound` and `no_rays`.
+    typed: Option<[&'static [u8]; 3]>,
 }
 
 /// Programs of which the ready pack has the plain translation, its views in the root signature, where our replacement opens each view through
@@ -157,12 +160,19 @@ impl Ours {
     /// (There is no exact raw form: it is made for Ray Reconstruction.)
     pub(crate) fn raw(&self) -> Option<Self> {
         let [code, tabled] = self.raw;
-        Some(Self { code: code?, exact: code?, tabled: self.tabled.and(tabled), raw: [None; 2], ..*self })
+        Some(Self { code: code?, exact: code?, tabled: self.tabled.and(tabled), raw: [None; 2], typed: None, ..*self })
     }
 
     /// Its code for this card.
     fn code(&self) -> &'static [u8] {
-        self.code_for(emit::host_ray_queries(), emit::ray_sound(), emit::exact_replacements())
+        self.typed_code(emit::host_ray_queries(), emit::ray_sound(), emit::typed_counts::on())
+            .unwrap_or_else(|| self.code_for(emit::host_ray_queries(), emit::ray_sound(), emit::exact_replacements()))
+    }
+
+    /// That with typed counts, where the card wants those (`typed`) and the program has any. (No Radeon does, so there is no exact one.)
+    fn typed_code(&self, rays: bool, sound: bool, typed: bool) -> Option<&'static [u8]> {
+        let [code, with_sound, without] = self.typed.filter(|_| typed)?;
+        Some(if !rays { without } else if sound { with_sound } else { code })
     }
 
     /// (A program that traces has no exact form that gives the card every ray: without `sound` it is as other cards have it.)
@@ -382,6 +392,51 @@ pub(crate) fn exact() -> (bool, bool, usize) {
             && o.no_rays.zip(o.no_rays_exact).is_none_or(|(usual, exact)| o.code_for(false, true, true) == exact && alike(exact, usual))
     };
     (OURS.iter().all(as_it_was), OURS.iter().all(fits), OURS.iter().map(|o| o.exact.len() + o.no_rays_exact.map_or(0, <[u8]>::len)).sum())
+}
+
+/// Of those that trace, how many `card` takes in the form behind `sound_rays.hlsli` with fast floats, by the converter's switches as they come; and how
+/// many of them all are in that form or in the very one the card had before there was care for Intel's.
+#[cfg(test)]
+pub(crate) fn with_sound_rays(card: crate::Card) -> (usize, usize) {
+    let all = OURS.iter().filter(|o| o.no_rays.is_some());
+    let (mut sound, mut known) = (0, 0);
+    for o in all {
+        let is = o.code_for(card.rays, emit::has_sound_rays(card.amd, card.intel), card.amd);
+        let was = match (card.rays, card.amd) {
+            (true, true) => o.exact,
+            (true, false) => o.code,
+            (false, true) => o.no_rays_exact.expect("a form without rays"),
+            (false, false) => o.no_rays.expect("a form without rays"),
+        };
+        let its = o.sound.expect("a form with sound rays");
+        assert!(its != o.code && its != o.exact && traces(its), "{:016x}", o.hash);
+        assert!(declared(its).is_ok_and(|is| declared(o.code).is_ok_and(|was| is == was)), "{:016x} binds something else", o.hash);
+        sound += usize::from(is == its);
+        known += usize::from(is == its || is == was);
+    }
+    (sound, known)
+}
+
+/// The code of each of ours as the card that was set takes it, and whether that asks what the renderer's views are ([`SLOT_STRIDES`]).
+pub(crate) fn taken() -> Vec<(u64, &'static [u8], bool)> {
+    OURS.iter().map(|o| (o.hash, o.code(), declared(o.code()).is_ok_and(|all| all.contains(&(4, SLOT_STRIDES))))).collect()
+}
+
+/// Of ours that count in the title's buffers of a format by raw atomics on other cards: how many there are, how many of them count without rays too, and
+/// whether the forms with typed counts are others, trace what the forms beside them do, and bind what those do and nothing else but the list of what the
+/// renderer's views are; and whether that with sound rays alone is another than that with every ray. (Two count only what a ray meets: without rays nothing of that is left, and their form is the one beside it.)
+#[cfg(test)]
+pub(crate) fn typed() -> (usize, usize, bool) {
+    let all: Vec<_> = OURS.iter().filter_map(|o| Some((o, o.typed?))).collect();
+    let fits = |typed: &[u8], beside: &[u8]| {
+        let (mut is, was) = (declared(typed).unwrap(), declared(beside).unwrap());
+        is.retain(|d| was.contains(d) || *d != (4, SLOT_STRIDES));
+        typed != beside && is == was && traces(typed) == traces(beside) && declared(typed).unwrap().contains(&(4, SLOT_STRIDES))
+    };
+    let each = |(o, [code, sound, without]): &(&Ours, [&[u8]; 3])| {
+        code != sound && fits(code, o.code) && o.sound.is_some_and(|beside| fits(sound, beside)) && o.no_rays.is_some_and(|beside| *without == beside || fits(without, beside))
+    };
+    (all.len(), all.iter().filter(|(o, [.., without])| o.no_rays != Some(*without)).count(), all.iter().all(each))
 }
 
 /// How many of ours trace, and whether each of them has a form that does not and binds nothing the other does not.

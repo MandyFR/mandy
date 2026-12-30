@@ -43,7 +43,7 @@ impl Subscriber for Log {
     fn exit(&self, _: &Id) {}
 }
 
-/// The program `file` as Windows would map it, but for its addresses, at a place of the test's: where, and how large it is.
+/// The program `file` as Windows would map it, at a place of the test's: where, and how large it is.
 fn mapped(file: &[u8]) -> (usize, usize) {
     let word = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
     let half = |at: usize| word(at) & 0xFFFF;
@@ -59,6 +59,28 @@ fn mapped(file: &[u8]) -> (usize, usize) {
     for at in (0..half(pe + 6)).map(|n| sections + 40 * n) {
         let (virtual_size, rva, in_file, from) = (word(at + 8), word(at + 12), word(at + 16), word(at + 20));
         put(rva, &file[from..from + in_file.min(virtual_size)]);
+    }
+    // The addresses it has in it, by its table of them: blocks of a page's place, their length, and a word for each address.
+    let (wanted, table, length) = (word(pe + 0x30) | word(pe + 0x34) << 32, word(pe + 0xB0), word(pe + 0xB4));
+    assert_ne!(length, 0, "the program goes anywhere");
+    // SAFETY: all of it lies in the image that was written above.
+    unsafe {
+        let there = |rva: usize| ((base + rva) as *const u32).read_unaligned() as usize;
+        let mut block = table;
+        while block < table + length {
+            let (page, long) = (there(block), there(block + 4));
+            assert!(long >= 8, "a block of addresses");
+            for at in (block + 8..block + long).step_by(2) {
+                let entry = there(at) & 0xFFFF;
+                // (10: an address of 64 bits. 0 fills the block up.)
+                assert!(matches!(entry >> 12, 0 | 10), "a kind of address: {entry:#x}");
+                if entry >> 12 == 10 {
+                    let address = (base + page + (entry & 0xFFF)) as *mut usize;
+                    address.write_unaligned(address.read_unaligned().wrapping_sub(wanted).wrapping_add(base));
+                }
+            }
+            block += long;
+        }
     }
     (base, size)
 }

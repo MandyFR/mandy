@@ -96,6 +96,7 @@ pub fn ask_generator(who: Option<u32>) {
     }
 }
 
+const DLSS: u32 = 1;
 const MVFG: u32 = 3;
 const DITTO: u32 = 4;
 const XEFG: u32 = 5;
@@ -131,10 +132,10 @@ pub(crate) fn for_xefg() -> Option<crate::classic::dlssfg::XefgInputs> {
     })
 }
 
-/// Whom the settings' number means: if they leave it open, DLSS where it makes any, else FSR where that does, else MVFG.
+/// Whom the settings' number means: if they leave it open, DLSS where it makes any, else FSR where that does, else MVFG. DLSS by name is that too: a card
+/// without it, with DLSS in its settings, had no generated picture and no word of why ([`told`] says who does it instead).
 fn chosen(who: u32, can: [bool; ALL]) -> Generator {
     match who {
-        1 => Generator::Dlss,
         2 => Generator::Fsr,
         XEFG => Generator::Xefg,
         MVFG => Generator::Mvfg,
@@ -169,7 +170,7 @@ pub(super) fn offered(who: Generator, most: Result<u32, String>) {
     }
 }
 
-/// It failed too often. (If the player left it open who does it, the other one goes on where it can.)
+/// It failed too often. (If the player left it open who does it, or named DLSS, the other one goes on where it can.)
 pub(super) fn give_up(who: Generator, why: String) {
     tracing::warn!("frame generation: {who}'s is given up until the next start: {why}");
     if let Some(i) = who.place() {
@@ -193,10 +194,11 @@ pub(crate) fn status() -> String {
     {
         return does;
     }
-    told(&stands(), REFUSED.load(Relaxed))
+    told(&stands(), REFUSED.load(Relaxed), WHO.load(Relaxed))
 }
 
-fn told((asked, who, wanted): &(u32, Generator, Result<u32, String>), refused: bool) -> String {
+/// `number`: whom the settings name. Where that is DLSS and somebody else makes them, it says so, but not of one who makes none either.
+fn told((asked, who, wanted): &(u32, Generator, Result<u32, String>), refused: bool, number: u32) -> String {
     use leonida_core::i18n::{format, text};
     let made = match wanted {
         _ if *asked == 0 => return text("menu.choice.off").to_owned(),
@@ -214,36 +216,72 @@ fn told((asked, who, wanted): &(u32, Generator, Result<u32, String>), refused: b
         // (It speaks for itself, above.)
         Generator::Xefg => "status.xefg_waiting",
     };
-    let said = format(key, &[&made, &(made + 1), &"AMD FidelityFX"]);
-    if made < *asked { said + " " + &format("status.fg_most", &[&(made + 1)]) } else { said }
+    let mut said = format(key, &[&made, &(made + 1), &"AMD FidelityFX"]);
+    if made < *asked {
+        said += &format!(" {}", format("status.fg_most", &[&(made + 1)]));
+    }
+    if number == DLSS && *who != Generator::Dlss {
+        said += &format!(" {}", format("status.fg_instead", &[&Generator::Dlss.name(), &who.name()]));
+    }
+    said
 }
 
-/// Whether frames turned on now wait for DLSS at the next start: the card's DLSS is through MFG Unlocker and Streamline, and frame generation was off at the start (`unlocker_waits_for_next_start`).
+/// Whether frames turned on now wait for DLSS at the next start: the card's DLSS is through MFG Unlocker and Streamline, which is not there in this start or
+/// no more, and is at the next (`unlocker_waits`).
 fn dlss_waits_for_next_start(count: u32, number: u32, dlss_offered: bool, streamline: bool, unlocker_waits: bool) -> bool {
     unlocker_waits && !streamline && !dlss_offered && count > 0 && matches!(number, 0 | 1)
 }
 
+/// What counts besides the libraries' answers.
+#[derive(Clone, Copy, Default)]
+struct Around {
+    /// Streamline makes them, or would.
+    streamline: bool,
+    /// It has given up, and the window's buffers are its own until the game ends: nobody else's pictures are shown in them.
+    kept: bool,
+    /// [`super::streamline::unlocker_waits_for_next_start`].
+    waits: bool,
+    /// The window's buffers are Intel's.
+    intel: bool,
+    /// The engine makes its picture as large as the screen itself.
+    own: bool,
+}
+
 /// How many the player asks for, who is to make them, and how many are made to each frame, or why none.
 pub(super) fn stands() -> (u32, Generator, Result<u32, String>) {
-    let (count, number, answers) = (ASKED.load(Relaxed), WHO.load(Relaxed), answers());
-    let streamline = super::streamline::live();
-    let dlss = answers[0].is_ok() || streamline;
+    let (count, number) = (ASKED.load(Relaxed), WHO.load(Relaxed));
+    let around = Around {
+        streamline: super::streamline::live(),
+        kept: super::streamline::keeps_window(),
+        waits: super::streamline::unlocker_waits_for_next_start(),
+        intel: crate::classic::xefg::presents(),
+        own: super::upscaler::is_own(),
+    };
+    let (who, wanted) = settled(count, number, &answers(), around);
+    (count, who, wanted)
+}
+
+fn settled(count: u32, number: u32, answers: &[Result<u32, String>; ALL], around: Around) -> (Generator, Result<u32, String>) {
+    let dlss = answers[0].is_ok() || around.streamline;
     let mut who = chosen(number, [dlss, answers[1].is_ok(), answers[2].is_ok(), answers[3].is_ok()]);
-    let waits = dlss_waits_for_next_start(count, number, dlss, streamline, super::streamline::unlocker_waits_for_next_start());
+    let waits = dlss_waits_for_next_start(count, number, dlss, around.streamline, around.waits || around.kept);
     if waits {
         // (FSR is no stand-in for DLSS here: the player asked for DLSS's pictures, which Streamline makes at the next start.)
         who = Generator::Dlss;
     }
-    let wanted = match allowed(count, who, number, &answers) {
+    let wanted = match allowed(count, who, number, answers) {
+        // (The next start would need it as well.)
+        _ if waits && around.own => Err(OWN.into()),
         _ if waits => Err(later(Generator::Dlss)),
+        // (The upscaler is chosen in play: that first, for the next start needs it as well.)
+        Ok(1..) if around.own => Err(OWN.into()),
         // (So are they Intel's.)
-        Ok(1..) if crate::classic::xefg::presents() => Err(later(who)),
+        Ok(1..) if around.intel => Err(later(who)),
         // (The window is Streamline's until the game ends.)
-        Ok(1..) if streamline && who != Generator::Dlss => Err(later(who)),
-        Ok(1..) if super::upscaler::is_own() => Err(OWN.into()),
+        Ok(1..) if (around.streamline && who != Generator::Dlss) || around.kept => Err(later(who)),
         wanted => wanted,
     };
-    (count, who, wanted)
+    (who, wanted)
 }
 
 /// Why there is none by somebody who is asked for now and has to be there from the start on.
@@ -264,7 +302,12 @@ pub(super) fn to_a_frame() -> u32 {
     if crate::classic::xefg::presents() {
         return crate::classic::xefg::shown_each().map_or(0, |(_, shown)| shown.saturating_sub(1));
     }
-    if super::streamline::live() { super::streamline::generated() } else { wanted().unwrap_or(0) }
+    if super::streamline::live() { super::streamline::generated() } else { counted(wanted(), REFUSED.load(Relaxed)) }
+}
+
+/// (Of a library that refuses pictures like these none is made: the limit on them all would hold the game at half of it for nothing.)
+fn counted(wanted: Result<u32, String>, refused: bool) -> u32 {
+    wanted.ok().filter(|_| !refused).unwrap_or(0)
 }
 
 /// Whether any are made now.
@@ -292,8 +335,8 @@ fn allowed(count: u32, who: Generator, number: u32, answers: &[Result<u32, Strin
     let Some(i) = who.place() else { return Err(format!("{who} makes them at the window's present, from the next start on")) };
     match (&answers[i], answers) {
         (Ok(most), _) => Ok(count.min(*most)),
-        // (Nobody was named, and neither can.)
-        (_, [Err(dlss), Err(fsr), Err(_), _]) if !(1..=XEFG).contains(&number) => Err(format!("DLSS: {dlss}; FSR: {fsr}")),
+        // (Nobody was named but DLSS, and neither can.)
+        (_, [Err(dlss), Err(fsr), Err(_), _]) if !(2..=XEFG).contains(&number) => Err(format!("DLSS: {dlss}; FSR: {fsr}")),
         (Err(why), _) => Err(format!("{who}: {why}")),
     }
 }

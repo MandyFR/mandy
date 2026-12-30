@@ -83,12 +83,16 @@ What `bindings.rs` of `crates/leonida-native-pack` bridges:
 4. **Memory by address (`t254`, `u253`)**: not served here. Only the translations of ray programs ask for it, and for all 52 of those there is one of
    ours, which binds what its code declares and nothing else.
    For a card that traces no rays (`nvidia-32-without-rays`) each of ours that traces, 64 of them, is compiled once more with `no_rays.hlsli` in front:
-   every ray misses, no structure is bound, and the rest of what the program does stays. For AMD's cards each is compiled with `sound_rays.hlsli` in
-   front: a ray that comes from or goes to infinity, or goes nowhere, meets nothing and never reaches the card, for Radeon cards were lost at times
-   where the title traces such rays (`LEONIDA_NATIVE_SHADER_RAY_SOUND=0`: as it is for the others).
+   every ray misses, no structure is bound, and the rest of what the program does stays. For AMD's cards, and since version 6 for Intel's under Windows
+   (`intel-32`), each is compiled with `sound_rays.hlsli` in front: a ray that comes from or goes to infinity, or goes nowhere, meets nothing and never
+   reaches the card, for Radeon cards were lost at times where the title traces such rays (`LEONIDA_NATIVE_SHADER_RAY_SOUND=0`: as it is for the others).
+   Intel's builds have fast floats, so there the file looks at the ends of a ray too. The packs of all other kinds have the 64 as they were, byte for byte.
    For AMD's cards all of ours are compiled without the `fast` flag as well (`-Gis`), as in the usual engine
    (`LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS=0`: as they are for the others).
    In `amd-64-later` one program of the fog is the translation in place of ours (`LEONIDA_NATIVE_SHADER_FOG_TRANSLATED=0`: ours).
+   Of the 28 that count in the game's buffers of a format 21 did so by raw atomics; for Intel's cards under Windows each is compiled with `TYPED_COUNTS`
+   too, which counts through the typed view (`heap_atomics.hlsli`): with every ray, with sound rays alone and without rays
+   (`LEONIDA_NATIVE_SHADER_TYPED_COUNTS=0`: as they are for the others, and the translations too).
 5. **Which signature elements share a row**: the validator wants those of one register in the order of the elements, and one interpolation mode for all.
    95 and 6 programs of an earlier port's converter had it otherwise.
 
@@ -155,6 +159,8 @@ for AMD's cards (`emit::set_radeon`, all of it an earlier port's, see `NOTICE.md
 
 * a pixel program reads a place that is the same for all its lanes of the first one, and bounds it after that (`views_of_the_first_lane`). It is the
   last thing done to a program, because the clean-up before it takes such reads away as needless;
+* since version 6 a place that the program itself keeps within 16 bits is cut to them again between that read and that bound: on an RX 9070 XT it is said to
+  come back with bits above them, the bound then opened the heap's last view, and painted weapons were grey. Three programs;
 * no lane asks its quad whether it goes on past a kill: on RX 6000 cards killed lanes leave there, on later ones all go on, and what the killed ones
   write is thrown away;
 * what the threads of a group hand each other through a view behind a barrier is coherent for the whole card;
@@ -169,6 +175,8 @@ for AMD's cards (`emit::set_radeon`, all of it an earlier port's, see `NOTICE.md
 In `amd-64-later` the program of the fog that is the translation there alone (step 4 above) is made without the fast floats (`FOG` in `leonida-native-pack`),
 byte for byte as with `LEONIDA_NATIVE_FAST_FP=0`: no `fast` flag, and the console's rules for a maximum, a median, a sine, a product with nought and a number
 of 16 bits (`LEONIDA_NATIVE_SHADER_FOG_EXACT=0`: as every other translation). The usual engine gives that flag to NVIDIA's cards alone.
+Since version 6 the same goes for `90f66a7ce8cd6085`, the fog's tiles of class 7, which rain alone is said to ask for (`RAIN`). `c7feccae4e01e454`, the last of
+the same 32 programs, stays as it is: with exact floats RX 9000 cards are said to have stopped in it. Neither was seen here.
 
 Which kind a card is goes by its number (`leonida_native_pack::is_rdna2`, and `Radeon::of` in the renderer's `card.rs`). NVIDIA's programs are the same as before, byte for byte.
 
@@ -201,6 +209,16 @@ stand behind a mesh program. Those are found as the joined pairs are: by the val
 
 Measured on the list of 104,000 pipelines: the rule finds the pixel program of every one of its 35,580 mesh pipelines that has one. With the change in every
 program that draws, 77,753 pipelines would have been the driver's to make again; so it is 19,520.
+
+**The mesh programs too (version 6).** The mesh program of such a pipeline reads its tables' constants in the same way, and nobody has shown that the
+driver gets those right. 984 of the 8,765 have any; they read them at the row plus the nought too, which their user data has already, so what they bind
+stays the same. Their code grows by 24 bytes on average. Every other program comes out byte for byte as it was, and of the list's 99,323 pipelines 5,656
+are the driver's to make again. That a mesh program had a stale value is a guess: clothes stretched into large black shapes would look like that.
+`LEONIDA_NATIVE_SHADER_MESH_ROWS=0` leaves the rows as the code names them.
+
+What is left as it was: pipelines of vertex programs, 53,789 of which have constants in a root constant buffer in their vertex program (873 programs) and
+another 2,108 in their pixel program alone. No wrong value was seen there. Compute programs neither. No program of the game reads a root constant view of
+the engine's own (`b<n>, space1` below 128).
 
 **A wait in a loop (version 4 too).** A group of 64 is one wave on the console and two of 32 here; the halves tell each other what they need through
 group memory, with a wait of the whole group. Such a wait must not stand in a loop that lanes leave one after the other: those that left wait at the

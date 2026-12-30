@@ -10,7 +10,8 @@
 //! (`LEONIDA_NATIVE_CARD_MARKS=0`: nothing is written. As the usual engine's marks are, `leonida-gpu` `standing.rs`.)
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
+use std::time::Duration;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -28,7 +29,8 @@ const ENDED: usize = 1;
 const PROGRAM: usize = 2;
 /// Programs have numbers from here on; below are the kinds of our own work ([`super::clock`]).
 const FIRST: u32 = 16;
-const OURS: [&str; 7] = ["", "the way back to the layouts between lists", "copies", "clears", "lists of our own", "structures for rays", "rows for the title's processor"];
+const OURS: [&str; 8] =
+    ["", "the way back to the layouts between lists", "copies", "clears", "lists of our own", "structures for rays", "rows for the title's processor", "dots taken out of traced fog"];
 /// So many lists the card stood in are told of, and so many programs of each, the last begun first.
 const TOLD: usize = 6;
 const NAMES: usize = 40;
@@ -67,6 +69,8 @@ struct Marks {
     /// By the lists' numbers.
     sent: Mutex<Vec<Option<Sent>>>,
     next: AtomicU32,
+    /// Lists the driver takes no such writes in, or for which there was no place.
+    unmarked: AtomicU32,
 }
 // SAFETY: the words are atomics in memory that stays as long as the process; D3D12's objects are free-threaded.
 unsafe impl Send for Marks {}
@@ -79,43 +83,65 @@ fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Memory of this process's, all noughts, that the card can write into and that is still there when the device is not: where it is, and what holds it. (It is
+/// never given back.)
+pub(super) fn memory(device: &ID3D12Device, bytes: usize) -> windows::core::Result<(usize, ID3D12Heap, ID3D12Resource)> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes as u64,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        // (What such a heap asks of a buffer in it.)
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
+        ..Default::default()
+    };
+    // SAFETY: fresh memory; a heap over all of it and a buffer from its beginning; out pointers of ours.
+    unsafe {
+        // (A heap takes whole pieces of 64 KiB.)
+        let whole = bytes.next_multiple_of(1 << 16);
+        let memory = VirtualAlloc(None, whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if memory.is_null() {
+            return Err(windows::core::Error::from_thread());
+        }
+        let heap: ID3D12Heap = device.cast::<ID3D12Device3>()?.OpenExistingHeapFromAddress(memory)?;
+        super::ours::counted(super::ours::Kind::ReadBack, &heap, whole as u64);
+        let mut buffer: Option<ID3D12Resource> = None;
+        device.CreatePlacedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut buffer)?;
+        Ok((memory as usize, heap, buffer.ok_or_else(windows::core::Error::empty)?))
+    }
+}
+
+/// The same where nobody waits for long: a thread that is at work gives it back in a moment, and one that stands keeps it.
+pub(super) fn soon<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    for _ in 0..50 {
+        match m.try_lock() {
+            Ok(it) => return Some(it),
+            Err(TryLockError::Poisoned(it)) => return Some(it.into_inner()),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+    None
+}
+
 impl Marks {
     fn new(device: &ID3D12Device) -> windows::core::Result<Marks> {
-        let bytes = LISTS * WORDS * size_of::<u32>();
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: bytes as u64,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            // (What such a heap asks of a buffer in it.)
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
-            ..Default::default()
-        };
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
-        // SAFETY: fresh memory, all noughts, that is never given back; a heap over all of it and a buffer from its beginning; out pointers of ours.
-        unsafe {
-            device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut options).cast(), size_of_val(&options) as u32)?;
-            let memory = VirtualAlloc(None, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-            if memory.is_null() {
-                return Err(windows::core::Error::from_thread());
-            }
-            let heap: ID3D12Heap = device.cast::<ID3D12Device3>()?.OpenExistingHeapFromAddress(memory)?;
-            super::ours::counted(super::ours::Kind::ReadBack, &heap, bytes as u64);
-            let mut buffer: Option<ID3D12Resource> = None;
-            device.CreatePlacedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut buffer)?;
-            let buffer = buffer.ok_or_else(windows::core::Error::empty)?;
-            Ok(Marks {
-                words: memory.cast(),
-                card: buffer.GetGPUVirtualAddress(),
-                _held: (heap, buffer),
-                kinds: options.WriteBufferImmediateSupportFlags.0,
-                sent: Mutex::default(),
-                next: AtomicU32::new(0),
-            })
-        }
+        // SAFETY: an out pointer of ours.
+        unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut options).cast(), size_of_val(&options) as u32)? };
+        let (words, heap, buffer) = memory(device, LISTS * WORDS * size_of::<u32>())?;
+        Ok(Marks {
+            words: words as *const AtomicU32,
+            // SAFETY: a plain question.
+            card: unsafe { buffer.GetGPUVirtualAddress() },
+            _held: (heap, buffer),
+            kinds: options.WriteBufferImmediateSupportFlags.0,
+            sent: Mutex::default(),
+            next: AtomicU32::new(0),
+            unmarked: AtomicU32::new(0),
+        })
     }
 
     fn word(&self, list: usize, which: usize) -> u32 {
@@ -142,6 +168,7 @@ impl Marks {
 
     fn sent(&self, open: &mut Open) {
         if open.stood.at == 0 {
+            self.unmarked.fetch_add(1, Relaxed);
             return;
         }
         // SAFETY: a plain question.
@@ -158,7 +185,21 @@ impl Marks {
 
     /// How the card stood to all of them, for the report on a lost one.
     fn told(&self) -> String {
-        let (sent, known) = (held(&self.sent), held(&KNOWN));
+        self.says(&held(&self.sent), &held(&KNOWN))
+    }
+
+    /// The same for a game that stands still, whose threads may stand with a lock in their hands.
+    fn told_at_once(&self) -> String {
+        match (soon(&self.sent), soon(&KNOWN)) {
+            (Some(sent), Some(known)) => self.says(&sent, &known),
+            _ => "; in which of its lists the card stands is not said: another thread has our notes of them".into(),
+        }
+    }
+
+    fn says(&self, sent: &[Option<Sent>], known: &[Known]) -> String {
+        if sent.iter().all(Option::is_none) {
+            return NO_MARKS.into();
+        }
         let name = |n: u32| match n {
             0 => "none of its programs".to_owned(),
             n if n < FIRST => OURS.get(n as usize).map_or_else(|| format!("work of kind {n}"), |&n| n.to_owned()),
@@ -175,8 +216,19 @@ impl Marks {
         }
         stood.sort_by_key(|(s, _)| s.number);
         let mut text = format!("; of the lists it had, the card had finished {done}, begun and not finished {}, and not begun {not_begun}", stood.len());
+        let unmarked = self.unmarked.load(Relaxed);
         if stood.is_empty() && not_begun == 0 {
-            text += ": it was not at our work";
+            text += if unmarked == 0 { ": it was not at our work" } else { ": it was at none of them" };
+        } else if stood.is_empty() {
+            // (A list is noted as it is closed. Who gives it to a queue comes later.)
+            text += ": it is in none of them. Those not begun may wait behind something, or no queue was given them yet; or the card is at work that has no marks (the \
+                     window's, textures, copies)";
+        }
+        if unmarked != 0 {
+            let _ = write!(text, "; lists without marks: {unmarked}, where the card stands to them is not known");
+        }
+        if stood.len() > 1 {
+            text += "; in the order they were recorded";
         }
         for (s, last) in stood.iter().take(TOLD) {
             let queue = if s.queue == D3D12_COMMAND_LIST_TYPE_COMPUTE { "compute" } else { "graphics" };
@@ -191,7 +243,7 @@ impl Marks {
             // What comes behind the last is not begun; what is before it may still have been at work.
             let until = s.programs.iter().rposition(|n| n == last).map_or(0, |i| i + 1);
             let before: Vec<String> = s.programs[..until].iter().rev().take(NAMES).map(|&n| name(n)).collect();
-            let _ = write!(text, "; {} of its {} pieces of work begun, the last first: {}", until, s.programs.len(), before.join(", "));
+            let _ = write!(text, "; {} of its {} pieces of work begun, the last first{}: {}", until, s.programs.len(), if before.len() > 1 { NOT_SURELY } else { "" }, before.join(", "));
         }
         text
     }
@@ -279,9 +331,22 @@ pub(super) fn sent(open: &mut Open) {
     }
 }
 
+/// For the report on a game that stands still, whose card may well be there.
+pub(super) fn told_at_once() -> String {
+    MARKS.get().and_then(Option::as_ref).map_or_else(|| NO_MARKS.into(), Marks::told_at_once)
+}
+
+const NOT_SURELY: &str = " (each is noted in front of what it waits for: the card may still be at the second or the third)";
+/// Said where the card noted nothing of our lists: they are off, or its driver takes none.
+const NO_MARKS: &str = "; none of its lists has marks: where it stands is not known";
+
 /// For the report on a lost card.
 pub(super) fn told() -> String {
-    MARKS.get().and_then(Option::as_ref).map_or_else(String::new, Marks::told)
+    told_of(MARKS.get().and_then(Option::as_ref))
+}
+
+fn told_of(marks: Option<&Marks>) -> String {
+    marks.map_or_else(|| NO_MARKS.into(), Marks::told)
 }
 
 #[cfg(test)]
@@ -309,6 +374,32 @@ pub(crate) mod tests {
             let list: ID3D12GraphicsCommandList7 = gpu.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &memory, None).unwrap();
             (memory, Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new(), stood: Stood::default() })
         }
+    }
+
+    /// A driver may take no marks in a kind of list, and they can be off: nothing is known then, and nothing else is said.
+    #[test]
+    fn without_marks_the_place_is_not_known() {
+        let Some(gpu) = Gpu::get() else { return };
+        let marks = Marks { kinds: 0, ..Marks::new(&gpu.device).expect("marks") };
+        let (_memory, mut l) = open(&gpu, 0);
+        marks.begins(&mut l);
+        ends(&l);
+        marks.sent(&mut l);
+        assert_eq!((marks.told(), marks.told_at_once()), (NO_MARKS.into(), NO_MARKS.into()));
+        // It takes them in some kinds of lists alone: those it takes none in are counted.
+        let marks = Marks { kinds: 1 << D3D12_COMMAND_LIST_TYPE_DIRECT.0, ..marks };
+        let (_other, mut marked) = open(&gpu, 1);
+        marks.begins(&mut marked);
+        ends(&marked);
+        marks.sent(&mut marked);
+        // SAFETY: the lists are ours and complete.
+        unsafe { l.list.Close().and_then(|()| marked.list.Close()) }.unwrap();
+        gpu.execute(&marked.list);
+        let one = "; of the lists it had, the card had finished 1, begun and not finished 0, and not begun 0: it was at none of them; lists without marks: 1, where the \
+                   card stands to them is not known";
+        assert_eq!(marks.told(), one);
+        // (There may be no memory for marks, or they are off.)
+        assert_eq!(told_of(None), NO_MARKS);
     }
 
     /// One list the card ran whole, one it began and never ended (its last mark left out: a card cannot be made to stand in one here), and one that waits.
@@ -341,10 +432,22 @@ pub(crate) mod tests {
         }
         all[..2].iter().for_each(|(_, l)| gpu.execute(&l.list));
         let told = marks.told();
-        assert!(told.starts_with("; of the lists it had, the card had finished 1, begun and not finished 1, and not begun 1"), "{told}");
+        assert!(told.starts_with("; of the lists it had, the card had finished 1, begun and not finished 1, and not begun 1; list "), "{told}");
+        // The same of a card that is still there, in a game that stands still. A thread that stands with our notes in its hands keeps them: the report says
+        // so, and does not stand there too.
+        assert_eq!(marks.told_at_once(), told);
+        let elsewhere = || std::thread::scope(|s| s.spawn(|| marks.told_at_once()).join().unwrap());
+        let not_said = "; in which of its lists the card stands is not said: another thread has our notes of them";
+        let lists = held(&marks.sent);
+        assert_eq!(elsewhere(), not_said);
+        drop(lists);
+        let programs = held(&KNOWN);
+        assert_eq!(elsewhere(), not_said);
+        drop(programs);
+        assert_eq!(elsewhere(), told);
         let at = "BEGUN AND NOT FINISHED, the last it went on with: ms 3333333344444444 with ps 5555555566666666; \
                   IN USE FOR THE FIRST TIME in it: ms 3333333344444444 with ps 5555555566666666; \
-                  3 of its 3 pieces of work begun, the last first: ms 3333333344444444 with ps 5555555566666666, copies, cs 1111111122222222";
+                  3 of its 3 pieces of work begun, the last first (each is noted in front of what it waits for: the card may still be at the second or the third): ms 3333333344444444 with ps 5555555566666666, copies, cs 1111111122222222";
         assert!(told.ends_with(at), "{told}");
         // Recorded again, what the card wrote for the time before counts no more.
         let (memory, l) = &mut all[1];
@@ -355,7 +458,10 @@ pub(crate) mod tests {
         marks.sent(l);
         // SAFETY: as above.
         unsafe { l.list.Close() }.unwrap();
-        assert!(marks.told().starts_with("; of the lists it had, the card had finished 1, begun and not finished 0, and not begun 2"));
+        // In none of them: that alone does not say that it waits in front of one.
+        let in_none = "; of the lists it had, the card had finished 1, begun and not finished 0, and not begun 2: it is in none of them. Those not begun may \
+                       wait behind something, or no queue was given them yet; or the card is at work that has no marks (the window's, textures, copies)";
+        assert_eq!((marks.told(), marks.told_at_once()), (in_none.into(), in_none.into()));
         all[1..].iter().for_each(|(_, l)| gpu.execute(&l.list));
         assert_eq!(marks.told(), "; of the lists it had, the card had finished 3, begun and not finished 0, and not begun 0: it was not at our work");
         assert!(gpu.complaints().is_empty());

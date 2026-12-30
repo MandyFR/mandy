@@ -222,6 +222,8 @@ const PROGRAMS: &[(&str, &str, &str, &str, &[&str])] = &[
     ("fgcar-5", "fgcar", "cs_6_0", "main", &["-DPASS=5"]),
     ("fgcar-6", "fgcar", "cs_6_0", "main", &["-DPASS=6"]),
     ("earlier_depth", "earlier_depth", "cs_6_0", "main", &[]),
+    // (Exact: it asks for light that is no number.)
+    ("fog_dots", "fog_dots", "cs_6_0", "main", &["-Gis"]),
     ("fog_even", "fog_even", "cs_6_0", "main", &[]),
     ("water_gather", "water_gather", "cs_6_0", "main", &[]),
     ("path_tracing_sun", "path_tracing/sun_shadow", "cs_6_6", "main", TRACED),
@@ -260,11 +262,11 @@ const LAMPS: ([&str; 5], [&str; 2]) =
 const REPLACE: &str = "../../pack/shaders/replace";
 
 /// Those as `render/renewed.rs` has them (`shadow_atlas_byte.hlsli`), each in the forms a pack may have it in: one that traces as it is, with every ray
-/// a miss and, for AMD's cards, with sound rays alone (`sound_rays.hlsli`), a filter with its views at registers and in the heap. What an AMD card takes is
-/// there without the `fast` flag too (`-exact`).
+/// a miss and, for AMD's and Intel's cards, with sound rays alone (`sound_rays.hlsli`), a filter with its views at registers and in the heap. What an AMD
+/// card takes is there without the `fast` flag too (`-exact`); with it the rays' ends are looked at as well (`SOUND_ENDS`), as in the pack.
 fn lamps(dxc: &Path, out: &Path) {
     println!("cargo:rerun-if-changed={REPLACE}");
-    let traced = LAMPS.0.iter().flat_map(|hash| [(hash, "", "", ""), (hash, "-no-rays", "#include \"no_rays.hlsli\"\n", ""), (hash, "-sound", "#include \"sound_rays.hlsli\"\n", ""),
+    let traced = LAMPS.0.iter().flat_map(|hash| [(hash, "", "", ""), (hash, "-no-rays", "#include \"no_rays.hlsli\"\n", ""), (hash, "-sound", "#include \"sound_rays.hlsli\"\n", "-DSOUND_ENDS"),
         (hash, "-no-rays-exact", "#include \"no_rays.hlsli\"\n", "-Gis"), (hash, "-sound-exact", "#include \"sound_rays.hlsli\"\n", "-Gis")]);
     let filters = LAMPS.1.iter().flat_map(|hash| [(hash, "-tabled", "", "-DLEONIDA_NATIVE_PACK_TABLES"), (hash, "", "", ""), (hash, "-exact", "", "-Gis")]);
     for (hash, form, before, more) in traced.chain(filters) {

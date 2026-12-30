@@ -30,6 +30,9 @@ fn dxc() -> PathBuf {
 /// how likely one is stands against a pattern that moves with the frames, and in the raw form only what is certain gets one.
 const RAW: (&str, &str, &str) = ("f0c91b4d2578f5bf.compute", "return max(t2, t1) > ign;", "return max(t2, t1) >= 1.0f;");
 
+/// The forms with typed counts, and the header in front of each: every ray as it is, sound rays alone, no ray.
+const TYPED: [(&str, &str); 3] = [(".typed", ""), (".sound.typed", "sound_rays.hlsli"), (".no-rays.typed", "no_rays.hlsli")];
+
 /// The forms a source of ours is compiled in.
 struct Job<'a> {
     name: String,
@@ -40,8 +43,11 @@ struct Job<'a> {
     /// Without the `fast` flag on any operation (`-Gis`), for a Radeon (`emit::exact_replacements`).
     exact: bool,
     /// The header in front of it, if any: `no_rays.hlsli`, whose rays all miss, for a card that refuses a program that traces, and
-    /// `sound_rays.hlsli`, which keeps a ray without a place or a way from the card, for a Radeon.
+    /// `sound_rays.hlsli`, which keeps a ray without a place or a way from the card, for a Radeon and an Intel card. Where the
+    /// floats are fast it looks at the ray's ends too (`SOUND_ENDS`): not in an exact build, which stays what the Radeons have.
     behind: &'static str,
+    /// With its counts in the title's buffers of a format through typed views (`TYPED_COUNTS`, `heap_atomics.hlsli`), for an Intel card.
+    typed: bool,
 }
 
 fn main() {
@@ -61,16 +67,24 @@ fn main() {
         .collect();
     sources.sort();
     // Each as it is, and those with a `.tabled` file with their views at registers too.
-    let mut jobs: Vec<Job> = sources.iter().map(|(name, from)| Job { name: name.clone(), from, tabled: false, raw: false, exact: false, behind: "" }).collect();
-    jobs.extend(sources.iter().filter(|(name, _)| root.join(format!("{name}.tabled")).is_file()).map(|(name, from)| Job { name: format!("{name}.tabled"), from, tabled: true, raw: false, exact: false, behind: "" }));
+    let mut jobs: Vec<Job> = sources.iter().map(|(name, from)| Job { name: name.clone(), from, tabled: false, raw: false, exact: false, typed: false, behind: "" }).collect();
+    jobs.extend(sources.iter().filter(|(name, _)| root.join(format!("{name}.tabled")).is_file()).map(|(name, from)| Job { name: format!("{name}.tabled"), from, tabled: true, raw: false, exact: false, typed: false, behind: "" }));
     // And those that trace once more without, and with sound rays alone.
     let traces = |name: &str| root.join(format!("{name}.views")).is_file();
     for (form, behind) in [("no-rays", "no_rays.hlsli"), ("sound", "sound_rays.hlsli")] {
-        jobs.extend(sources.iter().filter(|(name, _)| traces(name)).map(|(name, from)| Job { name: format!("{name}.{form}"), from, tabled: false, raw: false, exact: false, behind }));
+        jobs.extend(sources.iter().filter(|(name, _)| traces(name)).map(|(name, from)| Job { name: format!("{name}.{form}"), from, tabled: false, raw: false, exact: false, typed: false, behind }));
     }
     // And all of them once more for a Radeon: exact, with sound rays alone where one traces, and those that trace without rays.
-    jobs.extend(sources.iter().map(|(name, from)| Job { name: format!("{name}.exact"), from, tabled: false, raw: false, exact: true, behind: if traces(name) { "sound_rays.hlsli" } else { "" } }));
-    jobs.extend(sources.iter().filter(|(name, _)| traces(name)).map(|(name, from)| Job { name: format!("{name}.no-rays.exact"), from, tabled: false, raw: false, exact: true, behind: "no_rays.hlsli" }));
+    jobs.extend(sources.iter().map(|(name, from)| Job { name: format!("{name}.exact"), from, tabled: false, raw: false, exact: true, typed: false, behind: if traces(name) { "sound_rays.hlsli" } else { "" } }));
+    jobs.extend(sources.iter().filter(|(name, _)| traces(name)).map(|(name, from)| Job { name: format!("{name}.no-rays.exact"), from, tabled: false, raw: false, exact: true, typed: false, behind: "no_rays.hlsli" }));
+    // And those that count in the title's buffers of a format, for an Intel card: as they are, with sound rays alone, and without rays.
+    let counts = |from: &Path| std::fs::read_to_string(from).expect("a source").contains("#include \"heap_atomics.hlsli\"");
+    for (name, from) in sources.iter().filter(|(_, from)| counts(from)) {
+        assert!(traces(name) && !root.join(format!("{name}.tabled")).is_file(), "{name}: one that counts and traces nothing, or has its views at registers, wants forms of its own");
+        for (form, behind) in TYPED {
+            jobs.push(Job { name: format!("{name}{form}"), from, tabled: false, raw: false, exact: false, typed: true, behind });
+        }
+    }
     let raw: Vec<Job> = jobs.iter().filter(|j| j.name.starts_with(RAW.0) && !j.exact).map(|j| Job { name: format!("{}.raw", j.name), raw: true, ..*j }).collect();
     assert!(!raw.is_empty(), "{} is not there for its raw form", RAW.0);
     jobs.extend(raw);
@@ -78,7 +92,7 @@ fn main() {
     std::thread::scope(|s| {
         for _ in 0..4 {
             s.spawn(|| {
-                while let Some(Job { name, from, tabled, raw, exact, behind }) = jobs.get(next.fetch_add(1, Relaxed)) {
+                while let Some(Job { name, from, tabled, raw, exact, behind, typed }) = jobs.get(next.fetch_add(1, Relaxed)) {
                     let profile = match name.split('.').nth(1).expect("two parts") {
                         "compute" => "cs_6_6",
                         "pixel" => "ps_6_6",
@@ -97,12 +111,15 @@ fn main() {
                         kept
                     };
                     let kept = if behind.is_empty() { kept } else { format!("#include \"{behind}\"\n{kept}") };
+                    let ends = *behind == "sound_rays.hlsli" && !exact;
                     let source = out.join(format!("{name}.hlsl"));
                     std::fs::write(&source, kept).expect("a source without its counts");
                     let run = Command::new(&dxc)
                         .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug", "-DLEONIDA_NATIVE_VIEW_HEAP_SIZE=1000000u"])
                         .args(tabled.then_some("-DLEONIDA_NATIVE_PACK_TABLES"))
                         .args(exact.then_some("-Gis"))
+                        .args(ends.then_some("-DSOUND_ENDS"))
+                        .args(typed.then_some("-DTYPED_COUNTS"))
                         .arg("-I")
                         .arg(&root)
                         .arg(&source)
@@ -151,7 +168,11 @@ fn main() {
         };
         let (no_rays, sound, no_rays_exact) = (traced("no-rays"), traced("sound"), traced("no-rays.exact"));
         let (code, exact) = (put(name.clone()), put(format!("{name}.exact")));
-        list += &format!("        Ours {{ hash: 0x{hash}, stage: {stage:?}, code: {code}, views: {}, interface: {}, tabled: {tabled}, raw: {raw}, no_rays: {no_rays}, sound: {sound}, exact: {exact}, no_rays_exact: {no_rays_exact}, registers: {} }},\n", text("views"), text("interface"), text("tabled"));
+        let typed = match jobs.iter().any(|j| j.typed && j.name.starts_with(name.as_str())) {
+            true => format!("Some([{}])", TYPED.map(|(form, _)| put(format!("{name}{form}"))).join(", ")),
+            false => "None".to_owned(),
+        };
+        list += &format!("        Ours {{ hash: 0x{hash}, stage: {stage:?}, code: {code}, views: {}, interface: {}, tabled: {tabled}, raw: {raw}, no_rays: {no_rays}, sound: {sound}, exact: {exact}, no_rays_exact: {no_rays_exact}, typed: {typed}, registers: {} }},\n", text("views"), text("interface"), text("tabled"));
     }
     list += "    ]\n}\n";
     std::fs::write(out.join("ours.bin"), all).expect("our programs");

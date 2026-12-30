@@ -365,6 +365,18 @@ impl Recorder {
         Some(Seen { slot, object, tex: self.r.textures.get(object)?, words })
     }
 
+    /// The texture an entry of a table of the last dispatch shows, and the slot of its view.
+    ///
+    /// # Safety
+    /// As [`Self::says`], and as [`Self::seen`].
+    pub(in crate::render) unsafe fn texture_said(&mut self, pipe: Pipe, param: u8, entry: u32) -> Option<(Arc<Tex>, u32)> {
+        // SAFETY: the caller's.
+        unsafe {
+            let roots = pipe.roots(self.ctx)?;
+            self.seen(usize::from(pipe != Pipe::Graphics), &roots, (param, entry)).map(|seen| (seen.tex, seen.slot))
+        }
+    }
+
     /// The first texture a program reads (two dimensions, no whole numbers) that `fits`; else the first that does of what it takes from the heap by
     /// its number alone. Programs of ours without a form with registers take all their textures so, and only `fits` tells what those are.
     ///
@@ -439,7 +451,7 @@ impl Recorder {
     }
 
     /// The pipeline and the arguments of one kind are set anew for the engine's next work.
-    fn forget_state(&mut self, n: usize) {
+    pub(super) fn forget_state(&mut self, n: usize) {
         self.state = 0;
         self.sets[n].anew(0);
     }

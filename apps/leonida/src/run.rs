@@ -229,6 +229,8 @@ pub fn run(
     crate::jobpool::install(&hash, image.base());
     crate::pool_take::install(&hash, image.base());
     crate::in_place::install(&hash, image.base());
+    crate::crowd_room::install(&hash, image.base());
+    crate::native_fixes::install(&hash, image.base());
     crate::draw_records::install(&hash, image.base());
     crate::constant_room::install(&hash, image.base());
     crate::child_guard::install(&hash, image.base());
@@ -438,6 +440,7 @@ fn fault_guard(hash: &str, base: usize) {
 
 /// What the guards have to say; where they act they only count.
 fn guards_notice() -> Option<String> {
+    crate::title_fixes::script_repairs::say();
     let said = [
         leonida_loader::script_guard_notice(),
         leonida_loader::script_reads_notice(),
