@@ -913,6 +913,17 @@ LookRight = L
         b.buttons.iter().filter(|(key, _)| *key == vk).fold(0, |all, (_, bit)| all | bit)
     }
 
+    /// Whoever turned it off has it off with another port's keys too, and who had it on has it on.
+    #[test]
+    fn whether_the_keys_drive_stays_as_it_was() {
+        use super::super::tests::started;
+        for (before, drives) in [("profile = classic\nkeyboard_driving = 0\n", false), ("profile = classic\n", true), ("profile = modern\n", false)] {
+            let mut s = started(before);
+            take_into(&mut s, &plan_of(THEIRS));
+            assert_eq!(started(&s.raw_text).keyboard_driving, drives, "{before}:\n{}", s.raw_text);
+        }
+    }
+
     #[test]
     fn their_own_layout_does_here_what_it_does_there() {
         let entries = entries_after(THEIRS, "profile = classic\nsprint = Z\nonline_chat = F9\nstick_drag_range = 300\n");

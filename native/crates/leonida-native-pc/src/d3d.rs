@@ -105,6 +105,11 @@ pub(crate) mod tests {
         asked() == "1"
     }
 
+    /// Whether they were asked to draw at all, wherever.
+    pub(crate) fn may_draw() -> bool {
+        !asked().is_empty()
+    }
+
     /// Whether they draw on the processor.
     pub(crate) fn on_software() -> bool {
         asked() == "software"

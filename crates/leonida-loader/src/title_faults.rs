@@ -36,6 +36,10 @@ fn rdx(ctx: &mut CONTEXT) -> &mut u64 {
     &mut ctx.Rdx
 }
 
+fn rdi(ctx: &mut CONTEXT) -> &mut u64 {
+    &mut ctx.Rdi
+}
+
 fn r8(ctx: &mut CONTEXT) -> &mut u64 {
     &mut ctx.R8
 }
@@ -57,6 +61,8 @@ const IMAGE: usize = 0xAC0_0000;
 enum Fault {
     /// A read through `register`, which holds `holds` (what the title made of nothing), at `field` behind it.
     Reads { register: Register, holds: u64, field: u64 },
+    /// The same where the register may hold either of these.
+    ReadsEither { register: Register, holds: [u64; 2], field: u64 },
     /// The same with nothing in the register, and only where this is so.
     ReadsWhere { register: Register, field: u64, so: fn(&CONTEXT) -> bool },
     /// A read somewhere behind this register, which holds nothing.
@@ -157,7 +163,7 @@ fn context_free(ctx: &CONTEXT) -> bool {
         && u64::from_le_bytes(head) & 0xffff_ffff != NONE_FREE
 }
 
-static PLACES: [Place; 24] = [
+static PLACES: [Place; 29] = [
     // The kind of a streamed object: three tables are asked for its number, and only the first two answers are tested.
     // Met at the end of the loading, on some PCs at every start. The caller asks a table with the kind; 255 is the one
     // number that table answers "none" for, and the caller then leaves by its own way out.
@@ -218,6 +224,34 @@ static PLACES: [Place; 24] = [
             (0x4be_bbb1, Code::new(13, 0x874a_5405_1e7e_2b41)),
         ],
         what: "a search for a free character met one that has no tasks yet: it is not free",
+    },
+    // Two short questions about a part of an entity, which is looked up and may not be there (any more). Without it they get
+    // what an entity has that takes no part in either: the part is not active, and the character does not writhe.
+    Place {
+        name: "part",
+        at: 0x69_af23,
+        fault: reads(rax, 0x20),
+        answer: Answer::At(0x69_af2a, Some(1)),
+        code: &[(0x69_af10, Code::new(31, 0xb742_f129_6df3_a855))],
+        what: "an entity was asked whether a part of it is inactive that it does not have: it is",
+    },
+    Place {
+        name: "part",
+        at: 0x44f_41a4,
+        fault: reads(rax, 0xe5d),
+        answer: Answer::At(0x44f_41af, Some(0)),
+        code: &[(0x44f_4190, Code::new(40, 0x2edc_a7dc_b4d4_3e7f))],
+        what: "a character was asked whether it writhes and had not the part that knows: it does not",
+    },
+    // The hash of the script's name that asks for it, where no script of the title's runs: a mod's host can ask so before the
+    // world is there. 0 is what the title has for no name.
+    Place {
+        name: "nameless",
+        at: 0x20f_36d9,
+        fault: reads(rax, 0x2b8),
+        answer: Answer::At(0x20f_36df, Some(0)),
+        code: &[(0x20f_36c0, Code::new(37, 0x8a06_0e3a_bea3_3cbf))],
+        what: "a script's name was asked for where no script ran: none",
     },
     // A walk over the rooms loaded, by their bounds: a place in the pool without its room. The bounds read instead are
     // those of nothing, their least past their most, which the title's next test passes over.
@@ -354,6 +388,32 @@ static PLACES: [Place; 24] = [
         code: &[(0x2b2_258f, Code::new(12, 0x6752_85fa_4bcc_cdfc)), (0x2b2_26f6, Code::new(13, 0x26d5_d98e_3dcc_2cd5))],
         what: "a set of names was full: the name is left out",
     },
+    // The scripts' collector marks what is still in use. An object whose first word is empty, or has nothing but the mark (2) for which the function
+    // leaves by its other way, has no kind to look up: it leaves here too.
+    Place {
+        name: "collector",
+        at: 0x6e_03db,
+        fault: Fault::ReadsEither { register: rax, holds: [0, 2], field: 8 },
+        answer: Answer::At(0x6e_039a, None),
+        code: &[
+            (0x6e_03db, Code::new(4, 0xcabe_17da_68a2_95a4)),
+            (0x6e_039a, Code::new(17, 0xd3ea_d9d8_62df_e0a1)),
+        ],
+        what: "the scripts' collector met an object without a kind: passed over",
+    },
+    // A thread shares its work on moving bodies with others, and its own part can end the sharing and take away what is shared before one of them has
+    // begun. That one leaves as the title has it leave who comes when the work is over, and takes back what it had counted until here.
+    Place {
+        name: "helper",
+        at: 0x4ba_e4fb,
+        fault: reads(rdi, 0x170),
+        answer: Answer::At(0x4ba_e5ff, None),
+        code: &[
+            (0x4ba_e4fb, Code::new(6, 0xaca6_f1d6_93cf_154c)),
+            (0x4ba_e5ff, Code::new(6, 0x9397_ec04_b950_36fa)),
+        ],
+        what: "a thread came to help with moving bodies when that work was over and gone: it leaves again",
+    },
 ];
 
 /// Where the known image is, 0 without it or with the guard off.
@@ -450,6 +510,10 @@ fn is_the_fault(kind: &Fault, base: usize, fault: &EXCEPTION_RECORD, ctx: &mut C
     match *kind {
         Fault::Reads { register, holds, field } => {
             read_failed(fault, Some((holds + field) as usize)) && *register(ctx) == holds
+        }
+        Fault::ReadsEither { register, holds, field } => {
+            let holds_now = *register(ctx);
+            holds.contains(&holds_now) && read_failed(fault, Some((holds_now + field) as usize))
         }
         Fault::ReadsWhere { register, field, so } => {
             read_failed(fault, Some(field as usize)) && *register(ctx) == 0 && so(ctx)
@@ -617,6 +681,10 @@ mod tests {
                 *register(&mut ctx) = holds;
                 fault.ExceptionInformation[1] = (holds + field) as usize;
             }
+            Fault::ReadsEither { register, holds, field } => {
+                *register(&mut ctx) = holds[0];
+                fault.ExceptionInformation[1] = (holds[0] + field) as usize;
+            }
             Fault::ReadsWhere { register, field, .. } => {
                 *register(&mut ctx) = 0;
                 fault.ExceptionInformation[1] = field as usize;
@@ -660,6 +728,17 @@ mod tests {
     #[test]
     fn a_character_without_tasks_is_not_free() {
         assert_eq!(goes_on(0x4be_bb60).0, 0x4be_bbb1, "the way out of the other tests, which clears the answer");
+    }
+
+    #[test]
+    fn no_script_has_no_name() {
+        assert_eq!(goes_on(0x20f_36d9), (0x20f_36df, 0));
+    }
+
+    #[test]
+    fn a_part_that_is_not_there_is_inactive_and_does_not_writhe() {
+        assert_eq!(goes_on(0x69_af23), (0x69_af2a, 1));
+        assert_eq!(goes_on(0x44f_41a4), (0x44f_41af, 0));
     }
 
     /// The bounds of nothing are what the title's own test (least at most most, on each axis) passes over.
@@ -717,6 +796,27 @@ mod tests {
             assert_eq!(asked(table, address), Some(0x27_efc1), "{table:#x}");
         }
         assert_eq!(asked(BASE_AT + 0x600_0000, BASE_AT + 0x600_0008), None);
+    }
+
+    /// An object of the scripts with an empty first word, or the mark alone, and no other.
+    #[test]
+    fn an_object_without_a_kind_is_passed_over_by_the_collector() {
+        let place = place(0x6e_03db);
+        for (holds, goes) in [(0u64, true), (2, true), (1, false), (0x1_0000, false)] {
+            let (mut fault, mut ctx) = faulting(place);
+            (ctx.Rax, fault.ExceptionInformation[1]) = (holds, holds as usize + 8);
+            assert_eq!(answer(place, BASE_AT, &fault, &mut ctx, there), goes, "{holds:#x}");
+            assert_eq!(ctx.Rip as usize - BASE_AT, if goes { 0x6e_039a } else { place.at });
+        }
+        // A read of another field is another fault.
+        let (mut fault, mut ctx) = faulting(place);
+        fault.ExceptionInformation[1] = 0x10;
+        assert!(!answer(place, BASE_AT, &fault, &mut ctx, there));
+    }
+
+    #[test]
+    fn a_helper_that_comes_too_late_leaves_again() {
+        assert_eq!(goes_on(0x4ba_e4fb).0, 0x4ba_e5ff);
     }
 
     #[test]
@@ -821,7 +921,7 @@ mod tests {
                 refused(&|fault, _| fault.ExceptionInformation[0] = 1); // a write
             }
             match place.fault {
-                Fault::Reads { register, .. } => {
+                Fault::Reads { register, .. } | Fault::ReadsEither { register, .. } => {
                     refused(&|fault, _| fault.ExceptionInformation[1] += 8);
                     refused(&|_, ctx| *register(ctx) += 0x1000);
                 }

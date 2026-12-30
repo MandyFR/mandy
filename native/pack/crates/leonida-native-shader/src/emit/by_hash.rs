@@ -510,6 +510,47 @@ pub(super) struct Lowering {
     pub group_fence: bool,
     /// [`HALVES_MEET`].
     pub halves_meet: &'static [usize],
+    /// [`RAY_CHECKED_TAPS`].
+    pub ray_checked: Option<RayChecked>,
+}
+
+/// A read of light that keeps its texel only where the ray ID at the same place says that a ray wrote it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct RayChecked {
+    /// The view of the light: root table slot and dword in the table, as `Lower::table_place` gives it.
+    pub radiance: (u8, u32),
+    /// The view of the ray IDs, whole numbers, in the same table.
+    pub ray_id: (u8, u32),
+    /// The ID's bit that marks a texel no ray wrote: it reads as black.
+    pub no_ray: u32,
+    /// The `image_load`s of the light that are checked, by offset.
+    pub taps: &'static [usize],
+}
+
+/// 9a33a94e28209a2f, which blends what water mirrors with the frames before. Its middle and the neighbours it picks by depth leave out a texel whose ray ID has
+/// bit 29, but the ten of its two searches for want of those (from 0x12244 and 0x1246c) take the light unasked. Where no ray went nothing is written, and they
+/// find what was there: the light of noon along the shore and between the piles of a bridge at night. As the usual engine has it since 2.1.2
+/// (`crates/leonida-shader/src/emit/by_hash.rs`).
+const RAY_CHECKED_TAPS: &[(u64, RayChecked)] = &[(
+    0x9a33_a94e_2820_9a2f,
+    RayChecked {
+        radiance: (1, 13 * 8),
+        ray_id: (1, 6 * 8),
+        no_ray: 1 << 29,
+        taps: &[0x12244, 0x12294, 0x122d0, 0x12314, 0x1236c, 0x1246c, 0x124bc, 0x124f8, 0x1253c, 0x12594],
+    },
+)];
+
+#[test]
+fn ten_reads_of_what_water_mirrors_ask_for_the_ray() {
+    let r = lowering_of(0x9a33_a94e_2820_9a2f).ray_checked.expect("the water's resolve");
+    assert_eq!(lowering_of(0x9a33_a94e_2820_9a2e).ray_checked, None);
+    for (search, base) in [0x12244, 0x1246c].into_iter().enumerate() {
+        for (k, step) in [0, 0x50, 0x8c, 0xd0, 0x128].into_iter().enumerate() {
+            assert_eq!(r.taps[search * 5 + k], base + step, "search {search}, read {k}");
+        }
+    }
+    assert_eq!((r.taps.len(), r.radiance.0, r.ray_id.0, r.no_ray), (10, 1, 1, 1 << 29));
 }
 
 /// A loop that leaves out what is past a fixed count, made to take it all. (From an earlier port, origin: NOTICE.md.)
@@ -559,6 +600,7 @@ pub(super) fn lowering_of(h: u64) -> Lowering {
         uncounted: UNCOUNTED.iter().find(|e| e.0 == h).map(|e| e.1),
         group_fence: fences_its_group(h),
         halves_meet: HALVES_MEET.iter().find(|e| e.0 == h && super::host_uses_wave32()).map_or(&[], |e| e.1),
+        ray_checked: RAY_CHECKED_TAPS.iter().find(|e| e.0 == h).map(|e| e.1),
     }
 }
 
@@ -589,6 +631,7 @@ thread_local! {
             uncounted: None,
             group_fence: false,
             halves_meet: &[],
+            ray_checked: None,
         }) };
 }
 
@@ -869,6 +912,7 @@ fn rules_digest_with_scoped(
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
             bounded_scalar_reads, cube_array_sample, rounded_points, uint_buffer, own_part, uncounted, group_fence, halves_meet,
+            ray_checked,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -916,6 +960,15 @@ fn rules_digest_with_scoped(
         if !halves_meet.is_empty() {
             f.u64(27);
             f.list(halves_meet, |f, &at| f.usize(at));
+        }
+        if let Some(RayChecked { radiance, ray_id, no_ray, taps }) = ray_checked {
+            f.u64(24);
+            for (slot, dword) in [radiance, ray_id] {
+                f.u8(slot);
+                f.u32(dword);
+            }
+            f.u32(no_ray);
+            f.list(taps, |f, &at| f.usize(at));
         }
         any = true;
     }

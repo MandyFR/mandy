@@ -2072,6 +2072,16 @@ pub struct BrokenHalves {
     /// `(skeleton, out, name)` of the other half: the bone of that name.
     pub named: CallSite,
     pub named_code: Function,
+    /// `(part, object, number, kind) -> made`: what moves one part of an object, by the bone of the same number. The one
+    /// call of it; its caller takes "not made" for an answer.
+    pub part: CallSite,
+    pub part_code: Function,
+    /// `(the object's, its own) -> skeleton`, as `part` asks for it.
+    pub skeleton: Function,
+    /// Other calls of `bone` with a number nobody compared with how many there are, whose callers have no word for "none".
+    pub unsure: &'static [usize],
+    /// Those whose callers have one: a bone without a name, or with nothing below it.
+    pub unsure_or_none: &'static [usize],
 }
 
 /// A hit nobody survives, and the part of an object it needs without a look at whether it is there (`apps/leonida`
@@ -3003,6 +3013,20 @@ const HOOKS: &[Hooks] = &[Hooks {
         bone_code: Function { rva: 0x4DA_1090, entry: Code::new(81, 0xee8f_c7b7_89ac_dbc1), rip_relative: &[] },
         named: CallSite { rva: 0x131_A940, target: 0x6_E840 },
         named_code: Function { rva: 0x6_E840, entry: Code::new(52, 0xb33b_ace0_9aa2_bb8f), rip_relative: &[] },
+        part: CallSite { rva: 0x269_1D0D, target: 0x269_1D80 },
+        part_code: Function { rva: 0x269_1D80, entry: Code::new(189, 0x41d5_0c05_82bf_0f84), rip_relative: &[] },
+        skeleton: Function { rva: 0x4E2_5940, entry: Code::new(70, 0xc652_f846_fd31_598a), rip_relative: &[] },
+        unsure: &[
+            0x6_E9B0, 0x6_EB00, 0x10_A8B3, 0x17_1691, 0x19_3BB7, 0x19_FF44, 0x1A_0030, 0x1A_03BA, 0x1A_04A5,
+            0x37_2679, 0x9D_6E10, 0xA8_AF92, 0xC3_2CC9, 0xC3_3833, 0xC3_3954, 0xE4_3205, 0xFB_0351, 0x143_A528,
+            0x152_737A, 0x167_9098, 0x16D_0AD1, 0x17A_6B5E, 0x17A_6B6F, 0x19D_03E0, 0x1C3_1866, 0x1C3_1942,
+            0x1C3_1DBF, 0x1C3_2300, 0x1C3_2637, 0x1C3_281D, 0x245_4140, 0x245_43D8, 0x250_6DF5, 0x250_6F26,
+            0x250_7208, 0x2C8_704D, 0x300_B09C, 0x30D_E410, 0x31B_6D5A, 0x33F_9E34, 0x350_D3A9, 0x3A0_69FD,
+            0x3A0_6DB6, 0x3D0_2694, 0x3D0_2BBA, 0x40A_8FD2, 0x40A_92DF, 0x42E_2626, 0x436_FD24, 0x4E3_5039,
+            0x4E3_519C, 0x4F5_2893, 0x506_6282, 0x512_6362, 0x518_EB7D, 0x518_F931, 0x528_AB64, 0x532_C6DC,
+            0x532_F385, 0x532_F66A, 0x542_B9F3, 0x5BE_7405, 0x5D8_9B1D,
+        ],
+        unsure_or_none: &[0x40A_EDF2, 0x43C_02BF, 0x43C_034D, 0x522_919C, 0x528_A96E],
     }),
     missing_part: Some(MissingPart {
         // push r15; push r14; push r12.
@@ -4190,7 +4214,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 329);
+        assert_eq!(all.len(), 332);
         let menu = h.pause_menu.unwrap();
         for at in [menu.row, menu.texts[0], menu.texts[1], menu.picture, menu.focusable, menu.confirm] {
             let first = u64::from_le_bytes(there(at, 8).unwrap().try_into().unwrap());

@@ -853,6 +853,9 @@ fn list_cut_for(asked: Option<u32>, card: Option<Intel>) -> u32 {
 }
 
 const DRAW: u32 = 4;
+/// A mesh draw with the pipeline that is there already. Counted as [`DRAW`] a B570 was lost in the classic renderer in lists of such alone, in two routes
+/// of five where 40 went into one, and in none of fifteen where 20 did.
+const MESH: u32 = 12;
 /// A copy, a clear, and what the work behind it says anew.
 pub(super) const COPY: u32 = 10;
 /// A ray structure that is built, brought up to date or made smaller.
@@ -861,6 +864,14 @@ pub(super) const BUILD: u32 = 4;
 fn mesh_length() -> u32 {
     static UNITS: OnceLock<u32> = OnceLock::new();
     *UNITS.get_or_init(|| std::env::var("LEONIDA_LIST_CUT_MESH").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > DRAW).unwrap_or(16))
+}
+
+fn mesh_again() -> u32 {
+    static UNITS: OnceLock<u32> = OnceLock::new();
+    *UNITS.get_or_init(|| {
+        let asked = std::env::var("LEONIDA_LIST_CUT_MESH_AGAIN").ok().and_then(|v| v.trim().parse().ok());
+        asked.filter(|n| (DRAW..=mesh_length()).contains(n)).unwrap_or(MESH).min(mesh_length())
+    })
 }
 
 /// `LEONIDA_NATIVE_RENDER_LIST_COUNTED=1`: whoever records into a list counts that it has it, as before ([`Borrowed`]).
@@ -1248,6 +1259,15 @@ impl Recorder {
         true
     }
 
+    /// Records something of our own right behind a dispatch, in its list: the textures of its program are still as their views need them, and so are the views
+    /// ([`Self::texture_said`]). `f` waits for what was written before it, and has what comes next wait for it. Without a list more, and without a way to
+    /// another layout and back, as [`Self::aside`] has them. `kind`: one of [`clock`]'s.
+    pub(super) fn behind(&mut self, kind: u64, name: &str, f: impl FnOnce(&ID3D12GraphicsCommandList7)) {
+        self.mark(kind, || name.into());
+        f(&self.list());
+        self.forget_state(1);
+    }
+
     /// The number of the list begun last ([`Open::name`]).
     pub(crate) fn last(&self) -> u64 {
         self.number
@@ -1454,8 +1474,11 @@ impl Recorder {
             }
             self.worked = true;
             // (A mesh pipeline that is put in place behind the barriers has counted there.)
-            let whole = matches!(work, Work::Groups { .. } | Work::Indirect { kind: 3, .. }) && !self.sets_later(made);
-            self.units += if whole { mesh_length() } else { DRAW } - 1;
+            self.units += match (matches!(work, Work::Groups { .. } | Work::Indirect { kind: 3, .. }), self.sets_later(made)) {
+                (true, false) => mesh_length(),
+                (true, true) => mesh_again(),
+                (false, _) => DRAW,
+            } - 1;
             self.tally.draws += 1;
             if rr::makes() {
                 self.tell_of_rays(Pipe::Graphics);
@@ -2114,10 +2137,8 @@ impl Recorder {
             self.r.why("a draw or dispatch without the engine's layout");
             return false;
         };
-        for i in 0..4 {
-            // SAFETY: the caller's.
-            unsafe { self.table(pipe, n, i, &roots) };
-        }
+        // SAFETY: the caller's.
+        unsafe { self.tables_of(pipe, n, &roots) };
         // SAFETY: the caller's.
         if self.r.rays.waits() && unsafe { self.traces_unbuilt(n, &roots, &made.plan) } {
             return false;
@@ -2174,6 +2195,28 @@ impl Recorder {
                 (_, Kind::Unordered) => list.SetComputeRootUnorderedAccessView(param, value),
                 (_, Kind::Views) => list.SetComputeRootDescriptorTable(param, handle),
             }
+        }
+    }
+
+    /// Brings the tables of a pipe up to date, for one who asks what is in them ([`Self::says`]) before the work itself is given them. (Till then they are
+    /// those of the work before.)
+    ///
+    /// # Safety
+    /// As [`Self::says`].
+    pub(super) unsafe fn tables_now(&mut self, pipe: Pipe) {
+        // SAFETY: the caller's.
+        unsafe {
+            if let Some(roots) = pipe.roots(self.ctx) {
+                self.tables_of(pipe, usize::from(pipe != Pipe::Graphics), &roots);
+            }
+        }
+    }
+
+    /// Brings all four tables of a pipe up to date.
+    unsafe fn tables_of(&mut self, pipe: Pipe, n: usize, roots: &Roots) {
+        for i in 0..4 {
+            // SAFETY: the caller's.
+            unsafe { self.table(pipe, n, i, roots) };
         }
     }
 

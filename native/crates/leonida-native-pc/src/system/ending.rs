@@ -170,6 +170,8 @@ fn end_then(why: &str, then: impl FnOnce() + Send + 'static) {
     crate::render::streamline::ended_in_good_order();
     // (Not on the thread that asks: the engine may wait for that one while it puts itself aside.)
     let end = move || {
+        // (While it still updates: put aside, it goes no further with a save.)
+        leonida_native_usual::leaving::a_save_is_let_end();
         let (done, ready) = mpsc::channel();
         let told = move || {
             put_aside();

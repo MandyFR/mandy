@@ -2338,6 +2338,69 @@ fn places_in_a_heap_are_read_of_the_first_lane_and_bounded_behind_that() {
     assert_eq!(first_lanes(true, true), (0, vec![]));
 }
 
+/// What stands between the first lane's place and the view it opens, in order (`&`: what it is masked with, `<`: its bound), where the program takes it
+/// from a word as `of` does.
+fn behind_the_first_lane(sampler: bool, of: impl Fn(&mut Shader, usize, V) -> V) -> Vec<(char, u64)> {
+    let mut s = Shader::new(true);
+    let b = s.entry;
+    let (i32t, void, res_ret) = (s.t.i32, s.t.void, s.t.res_ret);
+    let (undef, m1, k0, k4) = (s.m.undef(i32t), s.m.i8(1), s.m.i32(0), s.m.i32(4));
+    let (table, out) = (s.root_srv_handle(0), s.root_uav_handle(1));
+    let r = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[table, k0, undef, m1, k4]);
+    // (A read gives floats; what the program reckons with is whole numbers.)
+    let word = s.m.extract(b, r, 0);
+    let word = s.m.cast(b, Cast::Bitcast, word, i32t);
+    let index = of(&mut s, b, word);
+    let view = s.heap_handle(b, index, sampler, false, if sampler { (14, 0) } else { (11, 0) });
+    // (Read, so that it stays: which handle a read takes is nothing to the pass.)
+    let r = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[view, k0, undef, m1, k4]);
+    let got = s.m.extract(b, r, 0);
+    s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[out, k0, undef, got, undef, undef, undef, m1, k4]);
+    s.m.terminate(b, Term::Ret);
+    s.m.views_of_the_first_lane(999_999);
+    // From the handle back to the read.
+    let mut at = s.m.op_of(view).unwrap().clone();
+    let mut found = Vec::new();
+    loop {
+        let name = |f: u32| s.m.funcs[f as usize].name.as_str();
+        let next = match &at {
+            Op::Call(f, _) if name(*f) == "dx.op.waveReadLaneFirst.i32" => break,
+            Op::Call(f, args) if name(*f).starts_with("dx.op.annotateHandle") || name(*f) == "dx.op.createHandleFromHeap" => args[1],
+            Op::Bin(Bin::And, a, mask) => {
+                found.insert(0, ('&', s.m.int_value(*mask).unwrap() as u64));
+                *a
+            }
+            op => {
+                let (from, bound) = s.m.umin_limit(op).expect("a bound");
+                found.insert(0, ('<', bound));
+                from
+            }
+        };
+        at = s.m.op_of(next).unwrap().clone();
+    }
+    found
+}
+
+/// A place the code keeps within 16 bits comes back of an RX 9070 XT with bits above them: they are taken off before the bound, which else takes the place
+/// for one behind the heap. All others are read as they were.
+#[test]
+fn a_place_of_sixteen_bits_has_no_more_behind_the_first_lane() {
+    let bin = |op: Bin, with: u32| {
+        move |s: &mut Shader, b: usize, word: V| {
+            let with = s.m.i32(with);
+            s.m.bin(b, op, word, with)
+        }
+    };
+    for (op, with) in [(Bin::And, 0xffff), (Bin::LShr, 16), (Bin::And, 0xfff)] {
+        assert_eq!(behind_the_first_lane(false, bin(op, with)), [('&', 0xffff), ('<', 999_999)], "{with:#x}");
+        assert_eq!(behind_the_first_lane(true, bin(op, with)), [('&', 0xffff), ('<', 2047)], "{with:#x}, a sampler's");
+    }
+    for (op, with) in [(Bin::And, 0x1_ffff), (Bin::LShr, 15), (Bin::Add, 1)] {
+        assert_eq!(behind_the_first_lane(false, bin(op, with)), [('<', 999_999)], "{with:#x}");
+    }
+    assert_eq!(behind_the_first_lane(false, |_, _, word| word), [('<', 999_999)]);
+}
+
 /// The places in the heap that the views of a compute program are opened at, after every pass, for each of `differ` (whether that view differs between
 /// the lanes); all of them bounded alike, each for itself, as the lowering does.
 fn places_of(differ: &[bool]) -> Vec<V> {

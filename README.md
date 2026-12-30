@@ -359,6 +359,9 @@ players who tested it and sent us their reports, and to the projects listed belo
 - **[MrEikka/jaxe](https://github.com/MrEikka/jaxe)** (GPL-3.0), by MrEikka: Intel XeSS frame generation.
 - [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors, and its forks.
 - [Darner](https://git.gtahub.st/TrustNo1/Darner) by TrustNo1 (GPL-3.0-or-later).
+- Suspect (GPL-3.0), by DKSuspect.
+- clancy-larp (GPL-3.0-or-later), by ka1qux.
+- [EngineHook](https://git.gtahub.st/system/EngineHook-archive) (GPL-3.0-or-later), by the EngineHook authors: repairs of the title's scripts.
 - **[Vodka Continued](https://git.gtahub.st/ClemEsBot1/vodka-continued)** (GPL-3.0-or-later), by ClemEsBot1 and contributors.
 - [Tequila](https://github.com/recompdev/tequila) by recompdev, [larp-more-better](https://github.com/larp-more-better/larp-more-better), [Coroq](https://git.gtahub.st/InternalEXE/coroq), [Ravana](https://github.com/iamsandakelum/ravana), [yotikz](https://github.com/Kosko4578/yotikz), PengVIn, WingVIn, KittenSX and Hustler (GPL-3.0-or-later).
 - [Menyoo DX12](https://github.com/joeplenty/menyoo-dx12) (MIT), by joeplenty: the base of the online play.

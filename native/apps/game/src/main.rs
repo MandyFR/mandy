@@ -35,7 +35,7 @@ fn main() -> ExitCode {
     let done = match (what, arguments.get(1..).unwrap_or_default()) {
         ("play", [exe]) => return play::play(exe.as_ref(), false).into(),
         ("prepare", [exe]) => return play::play(exe.as_ref(), true).into(),
-        ("card", []) => render::enough().map(|card| {
+        ("card", []) => render::enough(|can| eprintln!("{can}")).map(|card| {
             card.passed.iter().for_each(|why| eprintln!("passed over: {why}"));
             println!("{}, programs for {}", card.name, card.kind);
         }),

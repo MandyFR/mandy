@@ -1825,6 +1825,17 @@ fn action_down(vk: u8, dir: Option<WheelDir>) -> bool {
     }
 }
 
+fn weapon_wheel_dir(cfg: mnk::NativeActionSettings, dir: Option<WheelDir>, radial: bool) -> Option<WheelDir> {
+    dir.filter(|dir| {
+        let key = match dir {
+            WheelDir::Up => mnk::WHEEL_UP,
+            WheelDir::Down => mnk::WHEEL_DOWN,
+        };
+        cfg.wheel_weapon_switch
+            && (radial || ![cfg.headlights, cfg.quick_throw, cfg.switch_shoulder, cfg.dive, cfg.vehicle_aim].contains(&key))
+    })
+}
+
 /// What each slot is wanted to be in this frame.
 fn wanted_slots(cfg: mnk::NativeActionSettings, in_world: bool, vehicle_seated: bool) -> [bool; SLOT_COUNT] {
     let unlocked = mnk::user_unlocked();
@@ -1839,7 +1850,7 @@ fn wanted_slots(cfg: mnk::NativeActionSettings, in_world: bool, vehicle_seated: 
     };
 
     let bound_down = |vk| action_down(vk, wheel_dir);
-    let wheel_dir = wheel_dir.filter(|_| cfg.wheel_weapon_switch);
+    let wheel_dir = weapon_wheel_dir(cfg, wheel_dir, radial);
     let vehicle_aim_allowed = in_world
         && vehicle_seated
         && !unlocked
@@ -2168,6 +2179,49 @@ mod tests {
         assert!(!action_down(cfg.quick_throw, pulse.poll_for(1101, cfg)));
         pulse.scroll(-120);
         assert!(action_down(cfg.dive, pulse.poll_for(1200, cfg)));
+    }
+
+    #[test]
+    fn bound_notch_only_blocks_weapon_switch_in_its_own_direction() {
+        for (key, bound, free) in [
+            (mnk::WHEEL_UP, WheelDir::Up, WheelDir::Down),
+            (mnk::WHEEL_DOWN, WheelDir::Down, WheelDir::Up),
+        ] {
+            for cfg in [
+                mnk::NativeActionSettings { headlights: key, ..Default::default() },
+                mnk::NativeActionSettings { quick_throw: key, ..Default::default() },
+                mnk::NativeActionSettings { switch_shoulder: key, ..Default::default() },
+                mnk::NativeActionSettings { dive: key, ..Default::default() },
+                mnk::NativeActionSettings { vehicle_aim: key, ..Default::default() },
+            ] {
+                assert!(action_down(key, Some(bound)));
+                assert_eq!(weapon_wheel_dir(cfg, Some(bound), false), None);
+                assert_eq!(weapon_wheel_dir(cfg, Some(free), false), Some(free));
+            }
+        }
+    }
+
+    #[test]
+    fn bound_notch_still_cycles_items_in_the_open_weapon_wheel() {
+        let cfg = mnk::NativeActionSettings {
+            quick_throw: mnk::WHEEL_UP,
+            dive: mnk::WHEEL_DOWN,
+            ..Default::default()
+        };
+        for dir in [Some(WheelDir::Up), Some(WheelDir::Down)] {
+            assert_eq!(weapon_wheel_dir(cfg, dir, true), dir);
+        }
+    }
+
+    #[test]
+    fn unbound_notches_respect_the_weapon_switch_setting() {
+        for dir in [Some(WheelDir::Up), Some(WheelDir::Down)] {
+            for radial in [false, true] {
+                assert_eq!(weapon_wheel_dir(Default::default(), dir, radial), dir);
+                let cfg = mnk::NativeActionSettings { wheel_weapon_switch: false, ..Default::default() };
+                assert_eq!(weapon_wheel_dir(cfg, dir, radial), None);
+            }
+        }
     }
 
     #[test]

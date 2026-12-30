@@ -165,7 +165,7 @@ pub enum Target {
 pub enum Ours {
     /// The card to draw with, by its place in the list of them (1 to 4).
     Adapter,
-    /// Every frame of the world stays for so many refreshes of the screen: 0 off, -1 as few as it keeps up with.
+    /// Every frame of the world stays for so many refreshes of the screen: 0 off, -1 where that costs few frames.
     Pace,
     /// The window's title bar: 0 bright, 1 dark, 2 as Windows has it.
     DarkTitle,
@@ -212,7 +212,7 @@ impl Target {
             Target::Exposure => Some("0.0 EV"),
             Target::Warmth => Some("0%"),
             Target::Filter(of) => title::Target::Color(of).layer_default(),
-            Target::HudPlacement => Some("centered"),
+            Target::HudPlacement => Some("auto"),
             Target::HudScale => Some("100%"),
             Target::RayReconstruction | Target::RayRegeneration | Target::Fsr4Int8 => Some("off"),
             Target::DlssPreset => Some("by quality and card"),
@@ -1016,7 +1016,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "hud_placement",
         page: Page::Picture,
         label: "HUD placement",
-        about: "On a picture wider than 16:9: the HUD, the menus and the HUD of the mini-games in its 16:9 middle or at the screen's edges. Backgrounds, the map and fades fill the screen either way.",
+        about: "On a picture wider than 16:9: the HUD, the menus and the HUD of the mini-games in its 16:9 middle or at the screen's edges. Backgrounds, the map and fades fill the screen either way. Left alone: at the edges up to 21:9, in the middle beyond.",
         target: Target::HudPlacement,
         choices: &[c("centered", 0.0), c("screen edges", 1.0)],
         when: When::Start("the interface is laid out once, before the game begins"),
@@ -1749,7 +1749,7 @@ pub const SETTINGS: &[Setting] = &[
     ours(
         "pace",
         "Frame pacing",
-        "Each frame stays for the same number of screen refreshes. Auto: for as few as the PC keeps up with.",
+        "Each frame stays for the same number of screen refreshes. Auto: only where that costs few frames. Leave it off with G-SYNC or FreeSync.",
         Ours::Pace,
         &[c("off", 0.0), c("auto", -1.0), c("1", 1.0), c("2", 2.0), c("4", 4.0)],
         When::Now,

@@ -354,6 +354,46 @@ impl Slow {
     }
 }
 
+/// The longest frames since the world was there, told again and again: a player's report keeps the log's last minute, and who has just been held up
+/// opens a menu first. What held those up stood in the part that was left out.
+#[derive(Default)]
+pub(super) struct Worst {
+    /// How many had a line of their own, and how many of those took twice as long as that asks for.
+    felt: u32,
+    twice: u32,
+    longest: Vec<(Duration, String)>,
+    told: Option<Instant>,
+}
+
+impl Worst {
+    /// So many are kept, with so many letters of each line.
+    const KEPT: usize = 5;
+    const LETTERS: usize = 420;
+    const EVERY: Duration = Duration::from_secs(30);
+
+    /// One that took so long had this line.
+    pub(super) fn add(&mut self, took: Duration, line: &str) {
+        self.felt += 1;
+        self.twice += u32::from(took > 2 * FELT);
+        let at = self.longest.partition_point(|l| l.0 >= took);
+        if at < Self::KEPT {
+            self.longest.insert(at, (took, line.chars().take(Self::LETTERS).collect()));
+            self.longest.truncate(Self::KEPT);
+        }
+    }
+
+    /// All of it in one line, now and then. `None`: it is not time, or there was none.
+    pub(super) fn line(&mut self, now: Instant) -> Option<String> {
+        if self.felt == 0 || self.told.is_some_and(|told| now.saturating_duration_since(told) < Self::EVERY) {
+            return None;
+        }
+        self.told = Some(now);
+        let lines: Vec<_> = self.longest.iter().map(|(_, line)| line.as_str()).collect();
+        let (one, two) = (ms(FELT), ms(2 * FELT));
+        Some(format!("so far {} frames took more than {one:.0} ms, {} of them more than {two:.0}; the longest: {}", self.felt, self.twice, lines.join(" | ")))
+    }
+}
+
 /// What a long frame's time went to: of each kind the longest one, for those side by side do not add up, and how many there were. What is left when
 /// the usual time and the longest of all are taken away is the engine's own, the card's or Windows'.
 fn went_to(number: u64, took: Duration, usual: Duration, longest: &[Duration; NAMES.len()], of: &Sums) -> String {
@@ -415,6 +455,21 @@ mod tests {
         time_calls();
         let (timed, [time, times]) = after(2 * HELD);
         assert!(timed && times >= 1 && time >= 2 * HELD.as_nanos() as u64);
+    }
+
+    #[test]
+    fn the_longest_frames_are_told_again() {
+        let (ms, mut worst, began) = (Duration::from_millis, Worst::default(), Instant::now());
+        assert_eq!(worst.line(began), None);
+        for (took, line) in [(60, "a"), (170, "b"), (80, "c"), (101, "d"), (55, "e"), (90, "f"), (52, "g")] {
+            worst.add(ms(took), line);
+        }
+        let line = "so far 7 frames took more than 50 ms, 2 of them more than 100; the longest: b | d | f | c | a";
+        assert_eq!(worst.line(began).as_deref(), Some(line));
+        assert_eq!(worst.line(began + ms(29_000)), None);
+        assert_eq!(worst.line(began + ms(30_000)).as_deref(), Some(line), "and once more, with nothing new");
+        worst.add(ms(400), &"x".repeat(2000));
+        assert!(worst.line(began + ms(60_000)).is_some_and(|line| line.contains("longest: xxx") && line.len() < 600));
     }
 
     #[test]

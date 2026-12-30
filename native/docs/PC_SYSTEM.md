@@ -378,7 +378,9 @@ What would replace or delete something says so and does nothing until it is call
 
 `system/ending.rs`. However the game ends, three things happen in this order: the engine is told that it is held back and then that it is put aside (it has a
 routine for each, and the second waits until the first is through; together they get a second), saves on their way go to disk (eight seconds at the most), gamepads stop shaking. Then the process goes at once, with all threads as they
-are. Nothing is taken down, for everything runs until the last moment. A game that begins anew starts the same program with the new arguments.
+are. Where the window is closed or the game begins anew, a save the engine has begun and not handed in yet is let end before all that (`leaving.rs`: it is asked at its
+updates whether it makes one, for ten seconds at the most, all in all; one that does not answer within a second is not waited for. One that has said that it
+saves has four, or until the save is on the disk; the log says whether it is). Not where Windows shuts down or the player logs off. Nothing is taken down, for everything runs until the last moment. A game that begins anew starts the same program with the new arguments.
 The player can have it begin again as it is, or with another profile (`system::again`).
 
 If the card stops answering, what is known of it is written down and the game ends (`render/crash.rs`). The game's own reporter of crashes would send

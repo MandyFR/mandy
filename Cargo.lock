@@ -419,6 +419,7 @@ dependencies = [
  "leonida-tracy",
  "tempfile",
  "tracing",
+ "tracing-subscriber",
  "windows",
  "windows-sys 0.61.2",
  "zlib-rs",

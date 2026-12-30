@@ -367,6 +367,9 @@ pub(crate) fn was_read(reading: &Targets, layout: u32) {
         tracing::warn!(
             layout = layout as i32,
             upscales,
+            reading = reading.upscale,
+            guides = ?reading.of.slots,
+            let_go = ?LET_GO.each_ref().map(|slot| slot.each_ref().map(|v| v.load(Relaxed))),
             "DLSS Ray Reconstruction: {why}; DLSS Super Resolution for this G-buffer's next upscales"
         );
     }
@@ -390,6 +393,48 @@ fn copies_on() -> bool {
 /// upscale (`bound_at`, `next`), and not of one already recorded.
 fn too_soon(bound_at: u64, next: u64) -> bool {
     bound_at == next
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+enum CopyRefusal { Host, Dimension, Mips, Layers, Samples, Format, Width, Target }
+
+impl CopyRefusal {
+    fn bit(self) -> u32 { 1 << self as u32 }
+    fn text(self) -> &'static str {
+        match self {
+            Self::Host => "host is unavailable",
+            Self::Dimension => "dimension differs from TEXTURE2D",
+            Self::Mips => "mip_levels differs from 1",
+            Self::Layers => "array_layers differs from 1",
+            Self::Samples => "samples differs from 1",
+            Self::Format => "format differs from 27, 28, or 29",
+            Self::Width => "width is outside 0..=u32::MAX",
+            Self::Target => "copy target unavailable",
+        }
+    }
+}
+
+static COPY_REFUSALS_SAID: AtomicU32 = AtomicU32::new(0);
+
+fn say_copy_refusal(
+    said: &AtomicU32, why: CopyRefusal, slot: usize, resource: usize, desc: Option<&D3D12_RESOURCE_DESC>,
+    bound_at: u64, next: u64,
+) {
+    became(slot, resource, why as u64 + 1);
+    if !tracing::enabled!(tracing::Level::WARN) { return; }
+    let bit = why.bit();
+    if said.fetch_or(bit, Relaxed) & bit == 0 {
+        tracing::warn!(
+            reason = why.text(), slot, resource, dimension = ?desc.map(|d| d.Dimension.0),
+            format = ?desc.map(|d| d.Format.0), width = ?desc.map(|d| d.Width),
+            mip_levels = ?desc.map(|d| d.MipLevels), array_layers = ?desc.map(|d| d.DepthOrArraySize),
+            samples = ?desc.map(|d| d.SampleDesc.Count),
+            expected_dimension = 3, expected_formats = "27,28,29", expected_mip_levels = 1,
+            expected_width_max = u32::MAX, expected_array_layers = 1, expected_samples = 1, bound_at, next,
+            "DLSS Ray Reconstruction: guide copy not made"
+        );
+    }
 }
 
 /// [`too_soon`] of a G-buffer bound ahead of upscale `bound_at` ([`guide_slot`]), where ray reconstruction
@@ -441,26 +486,38 @@ pub(super) fn release() {
 /// out of host layout `layout` and lets it go, and the upscale that reads it is still to come: its
 /// texels are copied ahead of that barrier.
 pub(crate) fn copy_let_go(list: &HostList, slot: usize, resource: usize, texture: &Arc<HostTexture>, layout: u32) {
-    let Some(host) = crate::host::host() else { return };
+    let Some(host) = crate::host::host() else {
+        say_copy_refusal(&COPY_REFUSALS_SAID, CopyRefusal::Host, slot, resource, None, BOUND_AT.load(Relaxed), super::next_upscale());
+        return;
+    };
     // SAFETY: a live texture's description.
     let desc = unsafe { texture.texture.GetDesc() };
-    let known = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        && desc.MipLevels == 1
-        && desc.DepthOrArraySize == 1
-        && desc.SampleDesc.Count == 1
-        && matches!(desc.Format, DXGI_FORMAT_R8G8B8A8_TYPELESS | DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
-    let Ok(width) = u32::try_from(desc.Width) else { return };
-    if !known {
+    let why = if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D { Some(CopyRefusal::Dimension) }
+        else if desc.MipLevels != 1 { Some(CopyRefusal::Mips) }
+        else if desc.DepthOrArraySize != 1 { Some(CopyRefusal::Layers) }
+        else if desc.SampleDesc.Count != 1 { Some(CopyRefusal::Samples) }
+        else if !matches!(desc.Format, DXGI_FORMAT_R8G8B8A8_TYPELESS | DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) { Some(CopyRefusal::Format) }
+        else { None };
+    let Ok(width) = u32::try_from(desc.Width) else {
+        say_copy_refusal(&COPY_REFUSALS_SAID, CopyRefusal::Width, slot, resource, Some(&desc), BOUND_AT.load(Relaxed), super::next_upscale());
+        return;
+    };
+    if let Some(why) = why {
+        say_copy_refusal(&COPY_REFUSALS_SAID, why, slot, resource, Some(&desc), BOUND_AT.load(Relaxed), super::next_upscale());
         return;
     }
     // (Of no kind of colour: the decode's view says which, as it does of the title's.)
     let kind = Kind { size: [width, desc.Height], format: DXGI_FORMAT_R8G8B8A8_TYPELESS };
-    let Some(ours) = hit::target(&TEXTURES[slot], &host.device, kind, D3D12_RESOURCE_FLAG_NONE) else { return };
+    let Some(ours) = hit::target(&TEXTURES[slot], &host.device, kind, D3D12_RESOURCE_FLAG_NONE) else {
+        say_copy_refusal(&COPY_REFUSALS_SAID, CopyRefusal::Target, slot, resource, Some(&desc), BOUND_AT.load(Relaxed), super::next_upscale());
+        return;
+    };
     list.hold(Box::new(ours.clone()));
     list.hold(Box::new(texture.clone()));
     record_copy(&list.list, &ours.texture, &texture.texture, layout);
     let at = super::next_upscale();
     copied()[slot] = Some(Copied { at, resource, of: ours });
+    became(slot, resource, WAS_COPIED);
     if_never_sent(list, move || {
         copied()[slot].take_if(|c| c.stands_for(resource, at));
     });
@@ -526,7 +583,25 @@ pub(crate) fn guide_slot(resource: usize) -> Option<(usize, u64)> {
     if resource == 0 || !watching() {
         return None;
     }
-    slot_in(&SHOWN, resource)
+    let (slot, at) = slot_in(&SHOWN, resource)?;
+    for (kept, now) in LET_GO[slot].iter().zip([resource as u64, at, super::next_upscale(), 0]) {
+        kept.store(now, Relaxed);
+    }
+    Some((slot, at))
+}
+
+/// The last barrier that let each guide slot go: its title resource, the upscale it was bound ahead of and the
+/// next one then (a copy is made only where these two are the same), and what became of it: 0 nothing, a [`CopyRefusal`]
+/// from 1, or [`WAS_COPIED`] or [`WAS_KEPT`]. Said where ray reconstruction loses a guide.
+static LET_GO: [[AtomicU64; 4]; 3] = [const { [const { AtomicU64::new(0) }; 4] }; 3];
+const WAS_COPIED: u64 = 100;
+const WAS_KEPT: u64 = 200;
+
+/// Notes what became of `resource`, unless another was let go from its slot since.
+fn became(slot: usize, resource: usize, what: u64) {
+    if LET_GO[slot][0].load(Relaxed) == resource as u64 {
+        LET_GO[slot][3].store(what, Relaxed);
+    }
 }
 
 fn slot_in(shown: &[Shown; SETS], resource: usize) -> Option<(usize, u64)> {
@@ -587,6 +662,7 @@ fn count_said(count: &AtomicU64, said_at: &AtomicU64) -> Option<u64> {
 /// A guide target's entry was kept ([`keeps_guide_layout`]): counted, and
 /// said at most once a minute with the count since the last line.
 pub(crate) fn guide_layout_kept(slot: usize) {
+    LET_GO[slot][3].store(WAS_KEPT, Relaxed);
     static KEPT: AtomicU64 = AtomicU64::new(0);
     static SAID_AT: AtomicU64 = AtomicU64::new(0);
     if let Some(kept) = count_said(&KEPT, &SAID_AT) {
@@ -704,6 +780,34 @@ pub(crate) fn guides(render: [u32; 2], now: u64) -> Result<Guides, &'static str>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_guide_copy_refusal_warns_once_with_observed_and_expected_values() {
+        use std::io::Write;
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt().with_max_level(tracing::Level::WARN)
+            .with_ansi(false).with_writer({ let output = output.clone(); move || Capture(output.clone()) }).finish();
+        let said = AtomicU32::new(0);
+        LET_GO[1][0].store(42, Relaxed);
+        let desc = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, MipLevels: 2, DepthOrArraySize: 1, ..Default::default() };
+        tracing::subscriber::with_default(subscriber, || {
+            for _ in 0..2 { say_copy_refusal(&said, CopyRefusal::Mips, 1, 42, Some(&desc), 7, 8); }
+        });
+        let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        assert_eq!(output.matches("guide copy not made").count(), 1, "{output}");
+        became(1, 43, WAS_COPIED);
+        assert_eq!(LET_GO[1][3].load(Relaxed), CopyRefusal::Mips as u64 + 1, "another resource's end is not this one's");
+        assert!(output.contains("mip_levels=Some(2)") && output.contains("mip_levels differs from 1"), "{output}");
+    }
 
     #[test]
     fn the_gbuffer_is_found_by_its_formats() {

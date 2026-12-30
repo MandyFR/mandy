@@ -18,6 +18,7 @@
 /// `LEONIDA_AB`: switches that change while the title runs, each phase's frame times logged.
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
+mod abilities;
 mod submitzones;
 mod submitpath;
 mod budget_notice;
@@ -172,6 +173,7 @@ pub(crate) mod hudless;
 mod host;
 pub mod nvapi;
 pub mod indirect;
+mod lamp_maps;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;

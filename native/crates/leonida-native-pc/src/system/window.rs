@@ -311,6 +311,7 @@ fn says_screen(window: HWND) {
     /// (Windows' own name for it.)
     const MAIN: u32 = 1;
     let name = String::from_utf16_lossy(&info.szDevice).trim_end_matches('\0').to_owned();
+    crate::render::refresh::screen_is(&name, mode.dmDisplayFrequency);
     let ([w, h], r) = (size(&at), info.monitorInfo.rcMonitor);
     let line = format!(
         "window: {w}x{h} at {},{} on the screen {name}{}: {}x{} at {},{}, {} Hz, {} bits; screens: {screens}",
@@ -329,6 +330,11 @@ fn says_screen(window: HWND) {
 fn is_small(window: HWND) -> bool {
     // SAFETY: a plain question.
     unsafe { IsIconic(window) != 0 }
+}
+
+/// The same of the game's window.
+pub(crate) fn small() -> bool {
+    ours().is_some_and(is_small)
 }
 
 /// Whether some of a place is on a screen there is.
@@ -533,7 +539,8 @@ fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
             cover(window, SWP_NOACTIVATE);
             says_screen(window);
         }
-        WM_DISPLAYCHANGE if !is_small(window) => says_screen(window),
+        // (While it is small too: nobody else says it when it comes back, and frames may be held by how long a refresh takes.)
+        WM_DISPLAYCHANGE => says_screen(window),
         // SAFETY: Windows sends the place it proposes along.
         WM_DPICHANGED if !whole && lparam != 0 => move_to(window, unsafe { &*(lparam as *const RECT) }, SWP_NOACTIVATE),
         // Somebody moved it to another screen; or it comes back, and its screen is as large as that no longer.
@@ -541,6 +548,13 @@ fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
             let before = *lock(&SCREEN);
             if its_screen(window) != before {
                 cover(window, SWP_NOACTIVATE);
+                says_screen(window);
+            }
+        }
+        // (By keys Windows moves an ordinary window without the two messages below.)
+        WM_WINDOWPOSCHANGED if !whole && !is_small(window) => {
+            let on = its_screen(window);
+            if std::mem::replace(&mut *lock(&SCREEN), on).0 != on.0 {
                 says_screen(window);
             }
         }
@@ -552,12 +566,16 @@ fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
             return Some(1);
         }
         // Windows holds this thread for as long as somebody moves an ordinary window or pulls at its edge. Meanwhile it says that it goes on.
-        // SAFETY: plain calls for the game's window, on its own thread.
-        WM_ENTERSIZEMOVE => _ = unsafe { SetTimer(window, HELD, 1000, None) },
+        WM_ENTERSIZEMOVE => {
+            crate::render::refresh::moves(true);
+            // SAFETY: plain calls for the game's window, on its own thread.
+            _ = unsafe { SetTimer(window, HELD, 1000, None) };
+        }
         WM_EXITSIZEMOVE => {
             // SAFETY: as above.
             unsafe { KillTimer(window, HELD) };
             says_screen(window);
+            crate::render::refresh::moves(false);
         }
         WM_TIMER if wparam == HELD => {
             GOES_ON.get().inspect(|says| says());
@@ -698,6 +716,27 @@ mod tests {
         assert_eq!(finished(window), None, "nothing was written");
         // SAFETY: as above.
         unsafe { DestroyWindow(window) };
+    }
+
+    /// Frames may be held by how long a refresh takes, and nobody else says that it is another when the window comes back.
+    #[test]
+    fn the_pace_hears_of_another_rate_while_the_window_is_small_too() {
+        use crate::render::refresh;
+        let _alone = refresh::alone();
+        for small in [0, WS_MINIMIZE] {
+            // SAFETY: as above.
+            let window = unsafe {
+                let none = std::ptr::null_mut();
+                CreateWindowExA(0, c"STATIC".as_ptr().cast(), c"".as_ptr().cast(), WS_POPUP | small, 0, 0, 640, 360, none, none, none, std::ptr::null())
+            };
+            assert!(!window.is_null() && is_small(window) == (small != 0));
+            refresh::screen_is("another", 1);
+            let before = refresh::screens();
+            looked_at(window, WM_DISPLAYCHANGE, 32, 0);
+            assert_eq!(refresh::screens(), before + 1, "small: {}", small != 0);
+            // SAFETY: as above.
+            unsafe { DestroyWindow(window) };
+        }
     }
 
     #[test]

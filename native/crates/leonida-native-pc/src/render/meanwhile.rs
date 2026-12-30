@@ -110,17 +110,29 @@ mod tests {
         assert_eq!(between(&now, &now, 16), None, "nothing was counted");
     }
 
+    /// How long this thread was at work until now, as Windows counts it for the program too: in seconds.
+    fn worked() -> f64 {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        let mut t = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+        let [born, gone, kernel, user] = &mut t;
+        // SAFETY: a plain question about this thread, with room for the answers.
+        assert_ne!(unsafe { GetThreadTimes(GetCurrentThread(), born, gone, kernel, user) }, 0);
+        [t[2], t[3]].map(|t| (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) as f64 / 1e7).iter().sum()
+    }
+
     #[test]
     fn pages_somebody_touches_and_time_somebody_works_are_seen() {
         let mut m = Meanwhile::default();
         assert_eq!(m.frame(), None, "the first has none before it");
-        let began = std::time::Instant::now();
+        let (began, before) = (std::time::Instant::now(), worked());
         let mut pages = vec![0u8; 64 << 20];
-        while began.elapsed() < std::time::Duration::from_millis(150) {
+        // (Where other programs have the processors, a tenth of a second at work takes long: the program has to have had what this thread had, not a set share.)
+        while worked() - before < 0.1 && began.elapsed() < std::time::Duration::from_secs(60) {
             pages.iter_mut().step_by(4096).for_each(|b| *b = b.wrapping_add(1));
         }
+        let had = (worked() - before) / began.elapsed().as_secs_f64();
         let since = m.frame().unwrap();
-        assert!(since.pages >= 1000 && since.ours > 0.3, "{since}");
+        assert!(since.pages >= 1000 && since.ours > 0.0 && since.ours > 0.5 * had, "{since}, and this thread alone {had:.3}");
         assert!(since.ours + since.others <= since.processors as f64 + 0.01, "{since}");
         assert!(pages[4096] > 0);
     }
