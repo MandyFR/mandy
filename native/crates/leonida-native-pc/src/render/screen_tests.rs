@@ -253,6 +253,38 @@ fn pictures_shown_in_turn_are_one_and_the_window_shows_each_frame() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
+/// After the engine made its targets anew: one white picture, and two without the sun.
+#[test]
+fn the_window_keeps_its_picture_while_the_engine_s_are_torn() {
+    let Some(gpu) = Gpu::get() else { return };
+    let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+    let every = Every::default();
+    let screen = Screen::new(&gpu.device, gpu.queue.clone(), textures.clone(), Box::new(every.clone()), hidden, |_| Vec::new()).unwrap();
+    let (good, white, large) = (0x100usize, 0x200usize, 0x300usize);
+    let _held = [
+        texture(&gpu, &textures, good, [16, 8], 28, |_, _| 0xff40_2010),
+        texture(&gpu, &textures, white, [16, 8], 28, |_, _| 0xffff_ffff),
+        texture(&gpu, &textures, large, [32, 24], 28, |_, _| 0xff10_2040),
+    ];
+    // SAFETY: a picture of the test's, there for the call.
+    let show = |object: &usize| unsafe { screen.show(1, &plane(object, 0)) };
+    let shown = || lock(&every.0).iter().map(|s| at(s, 3, 3)).collect::<Vec<_>>();
+    show(&good);
+    lock(&screen.0).torn = |_| true;
+    let before = frames::so_far();
+    show(&white);
+    show(&white);
+    assert_eq!(shown(), [0xff40_2010], "{}", screen.line());
+    assert!(frames::so_far() >= before + 2, "the engine's frames go on");
+    // Its new buffers have nothing in them: a torn picture is better.
+    show(&large);
+    show(&white);
+    assert_eq!(shown(), [0xff40_2010, 0xff10_2040, 0xffff_ffff]);
+    lock(&screen.0).torn = |_| false;
+    show(&good);
+    assert_eq!(shown()[3], 0xff40_2010);
+}
+
 #[test]
 fn presents_go_round_with_few_lists_and_let_go_of_what_they_showed() {
     let Some(gpu) = Gpu::get() else { return };

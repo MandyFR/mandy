@@ -7,7 +7,7 @@
 //! holds what the reset let go of. The upscaler itself is told anew by every reset, so a change of it is only a context of another kind
 //! ([`super::dlss`]). All from an earlier port's `dlss.rs` (GPL-3.0-or-later).
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::time::{Duration, Instant};
 
 use leonida_native_game::hooks::Hooks;
@@ -226,6 +226,31 @@ pub(crate) fn frame_begins() {
     }
 }
 
+/// The last frame of those after a reset that the engine makes with half of its targets still empty.
+struct Torn(AtomicU64);
+
+static TORN: Torn = Torn(AtomicU64::new(0));
+
+impl Torn {
+    /// So many they are: the first is white, the second and third are as they should be, the fourth and fifth have no light of the sun. (Seen picture by
+    /// picture on a Mac with an M4 Max, the same after both of two resets.)
+    const FRAMES: u64 = 5;
+
+    /// A reset, after so many frames shown.
+    fn begins(&self, shown: u64) {
+        self.0.store(shown + Self::FRAMES, Relaxed);
+    }
+
+    fn is(&self, n: u64) -> bool {
+        n <= self.0.load(Relaxed)
+    }
+}
+
+/// Whether the frame the window shows as its `n`th is one of them.
+pub(super) fn torn(n: u64) -> bool {
+    TORN.is(n)
+}
+
 // The engine's functions this takes the place of.
 static PICK: AtomicUsize = AtomicUsize::new(0);
 static SIZE: AtomicUsize = AtomicUsize::new(0);
@@ -287,6 +312,10 @@ extern "system" fn resetting() {
     super::rr::made_by(wish.who == Who::Dlss);
     if was != Some(wish) {
         tracing::info!("upscaler: from now on {wish}");
+    }
+    // (Before the world is there nothing of it can be torn.)
+    if super::frames::world_drawn() {
+        TORN.begins(super::frames::so_far());
     }
     // SAFETY: the function whose place this took; it takes nothing and answers nothing.
     let engine: extern "system" fn() = unsafe { std::mem::transmute(RESET.load(Acquire)) };
@@ -356,6 +385,14 @@ mod tests {
         // (A named one whose library is not there, or not yet, leaves what there would be without a choice.)
         assert_eq!(all.map(|n| meant(n, |w| w == Who::Fsr)), [Who::Fsr, Who::Own, Who::Own, Who::Fsr, Who::Fsr, Who::Fsr, Who::Own]);
         assert_eq!(all.map(|n| meant(n, |_| false)), [Who::Own; 7]);
+    }
+
+    #[test]
+    fn five_frames_after_a_reset_are_torn() {
+        let torn = Torn(AtomicU64::new(0));
+        assert!(!torn.is(1));
+        torn.begins(2190);
+        assert_eq!([2191, 2195, 2196].map(|n| torn.is(n)), [true, true, false]);
     }
 
     #[test]
