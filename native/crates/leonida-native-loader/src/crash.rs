@@ -1014,21 +1014,7 @@ fn module_of(address: usize) -> Option<String> {
     let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
     let path = String::from_utf16_lossy(&path[..len as usize]);
     let name = path.rsplit('\\').next().unwrap_or(&path);
-    // SAFETY: no name asks for this process's own program.
-    let own = module == unsafe { GetModuleHandleW(std::ptr::null()) };
-    Some(format!("{}+{:#x}", noted_as(name, own), address - module as usize))
-}
-
-/// What a module is called in the notes. The game's program has the name of the usual engine's, whose own code is meant by it there: the notes, and what
-/// is read out of them, call the game's what it was called up to 2.2.5.
-fn noted_as(name: &str, own: bool) -> &str {
-    if own && name.eq_ignore_ascii_case("leonida.exe") { "leonida-native-game.exe" } else { name }
-}
-
-#[test]
-fn the_games_program_is_told_from_the_usual_engines() {
-    assert_eq!(noted_as("leonida.exe", true), "leonida-native-game.exe");
-    assert_eq!([noted_as("leonida.exe", false), noted_as("ntdll.dll", false), noted_as("a-test.exe", true)], ["leonida.exe", "ntdll.dll", "a-test.exe"]);
+    Some(format!("{name}+{:#x}", address - module as usize))
 }
 
 /// What is at `address`, for an access violation there: nothing, memory

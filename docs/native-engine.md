@@ -67,7 +67,7 @@ that file the game plays, stutters at first, and knows more at the next start.
 
 | Where | What |
 |---|---|
-| `<cache>\native\program` | `leonida.exe` (the game itself; `leonida-native-game.exe` up to 2.2.5), `render.pack`: **made of the player's own game. Never to be shared, zipped or uploaded** (`leonida zip-logs` leaves out anything that begins like them) |
+| `<cache>\native\program` | `leonida-native-game.exe`, `render.pack`: **made of the player's own game. Never to be shared, zipped or uploaded** (`leonida zip-logs` leaves out anything that begins like them) |
 | `<cache>\native\pipelines`, `dstorage`, `images` | what can be made again |
 | `<cache>\native\logs\native.log` | the log |
 | `<data>\7952987A\settings.ini`, `menu_style.ini`, `controls.ini` | the player's settings and keys, for both engines: the launcher and the F1 menu of whichever plays write them, in Mandy's words, and both read them at every start. There is no copy that could go over them |

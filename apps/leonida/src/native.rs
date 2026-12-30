@@ -13,10 +13,9 @@ const SWITCH: &str = "LEONIDA_NATIVE";
 /// Another folder with that engine, for whoever builds it.
 const FOLDER: &str = "LEONIDA_NATIVE_FOLDER";
 const PROGRAM: &str = "leonida-native.exe";
-/// The game itself, which [`PROGRAM`] makes and runs (`native/apps/game/src/play.rs`): called as this program is, so that whoever knows the game by its
-/// name (a tool that measures, the driver) knows it with either engine.
+/// The game itself, which [`PROGRAM`] makes and runs (`native/apps/game/src/play.rs`).
 #[cfg_attr(not(windows), allow(dead_code))]
-const GAME: &str = "leonida.exe";
+const GAME: &str = "leonida-native-game.exe";
 /// In front of its one line that says why the game did not begin with it, and the code it ends with then (`native/apps/game/src/play.rs`).
 const WHY: &str = "native: not here: ";
 const CANNOT: i32 = 77;
