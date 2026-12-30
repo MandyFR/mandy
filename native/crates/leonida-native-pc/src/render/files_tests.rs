@@ -797,6 +797,61 @@ fn a_wait_ends_in_its_time_whoever_has_what_it_looks_at() {
     b.quiet();
 }
 
+/// The books and the jobs say who had them when somebody waited long for them: here it is this test.
+#[test]
+fn whoever_has_the_books_or_the_jobs_for_long_is_known() {
+    /// Has it while the other is at something, and says at which line it took it.
+    type Has = fn(&Files, &dyn Fn()) -> u32;
+    // (The notes are everybody's: another test's wait may be the longer one.)
+    let Some(b) = Gpu::alone().map(Bench::on) else { return };
+    let all: [(&str, Has, fn(&Bench), &str); 2] = [
+        (
+            "the textures' books",
+            |f, at_it| {
+                let (at, _books) = (line!(), f.books());
+                at_it();
+                at
+            },
+            |b| drop(b.port.view(NAME, 7, 1, None)),
+            "files.rs",
+        ),
+        (
+            "the textures' jobs",
+            |f, at_it| {
+                let (at, _jobs) = (line!(), f.card.jobs_held());
+                at_it();
+                at
+            },
+            |b| {
+                on_its_way(b);
+            },
+            "files_card.rs",
+        ),
+    ];
+    for (name, has_it, wants, wanted_in) in all {
+        // (What an earlier test left.)
+        drop(slow::waited_for(name));
+        let (has, held) = std::sync::mpsc::channel();
+        let at = std::thread::scope(|s| {
+            let port = &b.port;
+            let one = s.spawn(move || {
+                has_it(port, &|| {
+                    has.send(()).expect("he is there");
+                    std::thread::sleep(Duration::from_millis(120));
+                })
+            });
+            held.recv().expect("he has it");
+            wants(&b);
+            one.join().expect("he goes on")
+        });
+        let waited = slow::waited_for(name).unwrap_or_else(|| panic!("nobody says who had {name}"));
+        assert_eq!(waited.by.map(|by| (by.file(), by.line())), Some((file!(), at)), "{name}");
+        assert_eq!(waited.here.file().rsplit(['/', '\\']).next(), Some(wanted_in), "{name}");
+    }
+    b.port.settle();
+    b.quiet();
+}
+
 /// Two wait, and a third has the books: whoever looks into them in the middle of his wait only tries, or he would keep the other from going on in time.
 #[test]
 fn nobody_who_waits_keeps_another_from_going_on_in_time() {

@@ -1366,6 +1366,13 @@ pages at once mean memory that was taken away or is new; a tick mostly not at wo
 lock; `lines for the log`: the many lines every 300 frames, which are spread over 35 frames in play, one part in each: made in one frame, with every lock of the
 renderer, they were a hitch of their own every few seconds (`LEONIDA_NATIVE_REPORT_SPREAD=0`: all in one).
 
+Whoever waits for a lock can say how long, and not for whom. Two locks of the files' textures, the books and the jobs, remember where in the code they were
+locked last (`slow::Kept`; a write of eight bytes each time). A wait of 50 ms or more for one of them has a line with the next frame, for each of the two
+every 15 seconds at the most and then with the longest: `the textures' books were waited for <n> ms at files.rs:<line>, until <time of day>; when that began
+they had been locked at files.rs:<line>, and last at files.rs:<line>`. The first is who had them when the wait began, the last who gave them back, if that
+was another; who else came in between is not named, nor what kept any of them so long. Who has the books may stand at the jobs: then the line of the jobs
+says who is behind both. Whoever only tries for them, as a wait for a texture does (`Files::wait`), never makes such a line, however long he goes without.
+
 If next to nothing is there, the engine itself was slow. `LEONIDA_NATIVE_RENDER_LOOKS=1` shows with what (`render/looks.rs`): a thread waits for the next picture,
 and when that is late it looks at the stacks of all threads, every eight milliseconds until the picture is there. Each is stopped for some microseconds
 then; in usual frames nobody is, but for one look every three seconds to compare with. The log has the stacks by numbers.

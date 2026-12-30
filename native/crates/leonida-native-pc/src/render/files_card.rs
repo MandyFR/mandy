@@ -915,7 +915,7 @@ pub(super) struct Card {
     /// Whoever makes another buffer for rows. (Never kept while waiting for the card: the worker may wait for it.)
     widen: Mutex<()>,
     snapshots: Arc<SnapshotPool>,
-    jobs: Mutex<Jobs>,
+    jobs: slow::Kept<Jobs>,
     captures: Mutex<VecDeque<Capture>>,
     /// Textures nobody sees yet go before finer levels ([`Card::ahead`]).
     goes_ahead: bool,
@@ -996,7 +996,7 @@ impl Card {
                 left: AtomicI64::new(i64::MAX),
                 room: Mutex::default(),
                 snapshots: Arc::new(SnapshotPool::default()),
-                jobs: Mutex::default(),
+                jobs: slow::Kept::new("the textures' jobs", None, Jobs::default()),
                 captures: Mutex::default(),
                 goes_ahead: super::stays_on("LEONIDA_NATIVE_FILES_AHEAD"),
                 barriers: super::card::copy_barriers(),
@@ -1499,7 +1499,7 @@ impl Card {
     /// Whether the card, or the worker, has something of ours to do.
     fn busy(&self) -> bool {
         // SAFETY: a plain query.
-        self.held_back.load(Relaxed) || !lock(&self.jobs).none() || unsafe { self.fence.GetCompletedValue() } < *lock(&self.sent)
+        self.held_back.load(Relaxed) || !self.jobs.lock().none() || unsafe { self.fence.GetCompletedValue() } < *lock(&self.sent)
     }
 
     /// Makes a snapshot of a texture that has left the card, to be filled by the copy queue. `make_room` drops old snapshots
@@ -1746,7 +1746,7 @@ impl Card {
 
     /// Asks for a texture to be filled. Those of one handle are done in the order they were asked for.
     pub(super) fn send(&self, job: Job) {
-        lock(&self.jobs).rest.push_back(job);
+        self.jobs.lock().rest.push_back(job);
         self.wake();
     }
 
@@ -1773,8 +1773,9 @@ impl Card {
 
     /// Nobody gets at what is to be sent, until what this returns is gone.
     #[cfg(test)]
+    #[track_caller]
     pub(super) fn jobs_held(&self) -> impl Drop + '_ {
-        lock(&self.jobs)
+        self.jobs.lock()
     }
 
     pub(super) fn wake(&self) {
@@ -1787,7 +1788,7 @@ impl Card {
     /// (Nobody knows while another thread is at the jobs: they are only tried.)
     pub(super) fn first(&self, mut wanted: impl FnMut(u64) -> bool) -> bool {
         let found = {
-            let Some(mut jobs) = slow::free(&self.jobs) else { return false };
+            let Some(mut jobs) = self.jobs.free() else { return false };
             let mut goes = vec![false; jobs.rest.len()];
             let (mut handles, mut textures) = (Vec::new(), Vec::new());
             for (job, goes) in jobs.rest.iter().zip(&mut goes).rev() {
@@ -1815,7 +1816,7 @@ impl Card {
     /// How many jobs are to go before the rest.
     #[cfg(test)]
     pub(super) fn put_first(&self) -> usize {
-        lock(&self.jobs).first.len()
+        self.jobs.lock().first.len()
     }
 
     /// Somebody begins to stand still for a texture, until what this returns is gone.
@@ -1837,7 +1838,7 @@ impl Card {
     /// Every handle's jobs stay in their order, and one behind the job that fills its texture. (A finer level's older texture was filled for the same
     /// handle.) Whoever calls this lets [`Card::next`] have its turn in between, so finer levels wait for one such list at the most.
     fn ahead(&self) -> Vec<Job> {
-        let mut all = lock(&self.jobs);
+        let mut all = self.jobs.lock();
         let jobs = &mut all.rest;
         // (Mostly there is no such thing.)
         if !self.goes_ahead || jobs.len() < 2 || jobs.iter().filter(|j| j.kept.is_some()).map(Job::bytes).sum::<u64>() < AHEAD {
@@ -1883,7 +1884,7 @@ impl Card {
     /// Jobs for the next list, in their order. Without barriers it ends before one that takes levels from a texture the list fills itself: what a list handed
     /// in before has written is there. (One that [`Card::ahead`] chose has no such job.)
     fn next(&self) -> Vec<Job> {
-        let mut jobs = lock(&self.jobs);
+        let mut jobs = self.jobs.lock();
         let Jobs { first, rest } = &mut *jobs;
         let jobs = if first.is_empty() { rest } else { first };
         let (mut n, mut bytes) = (0, 0);
@@ -2219,9 +2220,9 @@ impl Worker {
         // (What the card is through with makes room for more. A card that is gone says it is through with everything.)
         // SAFETY: a plain query.
         self.land(card, unsafe { card.fence.GetCompletedValue() }, done);
-        while self.flights.len() < FLYING + usize::from(!lock(&card.jobs).first.is_empty()) {
+        while self.flights.len() < FLYING + usize::from(!card.jobs.lock().first.is_empty()) {
             // (Snapshots of evicted textures go ahead of the rest, so their VRAM comes back soon.)
-            let first_jobs = !lock(&card.jobs).first.is_empty();
+            let first_jobs = !card.jobs.lock().first.is_empty();
             if !first_jobs && !card.captures_empty() && self.flights.len() < FLYING {
                 let captures = card.next_captures();
                 let mut ready = Vec::with_capacity(captures.len());
@@ -2269,7 +2270,7 @@ impl Worker {
                 }
                 continue;
             }
-            let hurried = !lock(&card.jobs).first.is_empty();
+            let hurried = !card.jobs.lock().first.is_empty();
             let mut jobs = if self.went_ahead || hurried { Vec::new() } else { card.ahead() };
             self.went_ahead = !jobs.is_empty();
             if jobs.is_empty() {
@@ -2333,7 +2334,7 @@ impl Worker {
     /// Whether the card has nothing to do for us.
     #[cfg(test)]
     pub(super) fn idle(&self, card: &Card) -> bool {
-        self.flights.is_empty() && lock(&card.jobs).none() && lock(&card.moves).is_empty() && card.captures_empty()
+        self.flights.is_empty() && card.jobs.lock().none() && lock(&card.moves).is_empty() && card.captures_empty()
     }
 
     /// Sends some textures to other places.
@@ -3056,7 +3057,7 @@ mod tests {
             worker.turn(&card, &mut take);
             textures.push(t);
         }
-        assert_eq!((worker.flights.len(), lock(&card.jobs).rest.len()), (FLYING, 200 - FLYING));
+        assert_eq!((worker.flights.len(), card.jobs.lock().rest.len()), (FLYING, 200 - FLYING));
         // SAFETY: our fence.
         unsafe { gate.Signal(1) }.expect("a signal");
         while !worker.idle(&card) {
@@ -3184,7 +3185,7 @@ mod tests {
         // One more list than usual, and that is theirs: all four, or without barriers those before the first finer one, which goes when another list is through.
         worker.turn(&card, &mut take);
         let theirs = if card.barriers { 4 } else { 2 };
-        assert_eq!((worker.flights.len(), worker.flights.back().map(|f| f.jobs.len()), lock(&card.jobs).rest.len()), (FLYING + 1, Some(theirs), 4));
+        assert_eq!((worker.flights.len(), worker.flights.back().map(|f| f.jobs.len()), card.jobs.lock().rest.len()), (FLYING + 1, Some(theirs), 4));
         // SAFETY: our fence.
         unsafe { gate.Signal(1) }.expect("a signal");
         while !worker.idle(&card) {
@@ -3558,16 +3559,16 @@ mod tests {
             }
             let of = |j: &Job| sent.iter().position(|s| s.4 == j.since).unwrap();
             let mut order = Vec::new();
-            while !lock(&card.jobs).none() {
+            while !card.jobs.lock().none() {
                 let list = card.ahead();
                 assert!(on || list.is_empty());
                 lists += usize::from(!list.is_empty());
                 assert!(list.iter().all(|j| sent[of(j)].3), "seed {seed}: finer levels go ahead");
                 assert!(list.iter().map(Job::bytes).sum::<u64>() < AT_ONCE + (13 << 20));
                 order.extend(list.iter().map(of));
-                assert!(lock(&card.jobs).rest.iter().map(of).is_sorted(), "seed {seed}");
+                assert!(card.jobs.lock().rest.iter().map(of).is_sorted(), "seed {seed}");
                 order.extend(card.next().iter().map(of));
-                assert!(lock(&card.jobs).rest.iter().map(of).is_sorted(), "seed {seed}");
+                assert!(card.jobs.lock().rest.iter().map(of).is_sorted(), "seed {seed}");
             }
             let mut place = vec![usize::MAX; sent.len()];
             for (at, &n) in order.iter().enumerate() {
@@ -3810,7 +3811,7 @@ mod tests {
                 card.send(Job { handle: n, into, uploads, kept: old.map(|old| (old, Vec::new())), since: Instant::now() });
             }
             let mut at = 0;
-            while !lock(&card.jobs).none() {
+            while !card.jobs.lock().none() {
                 let list = card.next();
                 let mine = &want[at..at + list.len()];
                 assert!(!mine.is_empty() && list.iter().zip(mine).all(|(j, w)| j.handle == w.0), "seed {seed}: in turn");

@@ -1114,7 +1114,7 @@ struct Counts {
 /// See the module.
 pub(crate) struct Files {
     card: Arc<Card>,
-    books: Mutex<Books>,
+    books: slow::Kept<Books>,
     /// Reads whose bytes are not all there, by the address of their memory; how many.
     buffers: RwLock<BTreeMap<usize, Arc<Buffer>>>,
     reading: AtomicUsize,
@@ -1234,7 +1234,11 @@ impl Files {
         let first_left = Arc::new(AtomicU64::new(u64::MAX));
         Ok(Arc::new(Files {
             card,
-            books: Mutex::new(Books { all: Vec::new(), free: VecDeque::new(), plain: BTreeMap::new(), store, leaving: Leaving { first: first_left.clone(), ..Default::default() } }),
+            books: slow::Kept::new(
+                "the textures' books",
+                Some(On::TextureBooks),
+                Books { all: Vec::new(), free: VecDeque::new(), plain: BTreeMap::new(), store, leaving: Leaving { first: first_left.clone(), ..Default::default() } },
+            ),
             buffers: RwLock::default(),
             reading: AtomicUsize::new(0),
             blocks: Arc::default(),
@@ -1293,14 +1297,16 @@ impl Files {
         let _ = self.tell.set(who);
     }
 
+    #[track_caller]
     fn books(&self) -> MutexGuard<'_, Books> {
-        slow::locked(&self.books, On::TextureBooks)
+        self.books.lock()
     }
 
     /// A look into the books by somebody who cannot go on without what they say, however long another has them. That one may be one of those who bring
     /// textures, with no processor to go on with: he is lent a rank until they are free.
+    #[track_caller]
     fn books_lending<T>(&self, look: impl FnOnce(&mut Books) -> T) -> T {
-        if let Some(mut books) = slow::free(&self.books) {
+        if let Some(mut books) = self.books.free() {
             return look(&mut books);
         }
         // (It goes after the books: nobody has them in hand while the ranks are set.)
@@ -2125,7 +2131,7 @@ impl Files {
 
     /// What the books say of the textures a slot shows, for the log.
     pub(crate) fn said_of(&self, slot: u32) -> String {
-        let Some(books) = slow::free(&self.books) else { return "another thread has the books".into() };
+        let Some(books) = self.books.free() else { return "another thread has the books".into() };
         let of = books.all.iter().filter_map(|(_, r)| r.as_deref()).filter_map(|r| r.slots.get(&slot).map(|s| (r, s.0)));
         let all: Vec<String> = of
             .map(|(r, turn)| {
@@ -2140,6 +2146,7 @@ impl Files {
 
     /// Looks into the books until they say of a handle's texture that it is `ready`, for `limit` at the most. The time another thread has the books is not
     /// the texture's: those who bring it need them as well. So they are waited for before the time begins, and what was lost at its end is given back, once.
+    #[track_caller]
     fn look_for(&self, handle: u64, limit: Duration, mut ready: impl FnMut(&mut Books) -> bool) {
         let (mut time, mut shut) = (limit, None::<Instant>);
         for _ in 0..2 {
@@ -2151,7 +2158,7 @@ impl Files {
             }
             let began = Instant::now();
             let came = self.wait(time, &For::Handle(handle), || {
-                let Some(mut books) = slow::free(&self.books) else {
+                let Some(mut books) = self.books.free() else {
                     shut.get_or_insert_with(Instant::now);
                     return false;
                 };
@@ -2184,7 +2191,7 @@ impl Files {
     /// What somebody stands still for goes before the rest that is not on its way to the card yet. What another thread has is tried and not waited for, so
     /// nobody sleeps with the books in hand, which everybody needs who draws: whoever waits tries again a millisecond later, several times if need be.
     fn first(&self, who: &For) {
-        let Some(mut books) = slow::free(&self.books) else { return };
+        let Some(mut books) = self.books.free() else { return };
         let mut wanted = |handle: u64| match who {
             For::Handle(h) => *h == handle,
             For::Slot(slot) => books.get(handle).is_some_and(|r| r.slots.contains_key(slot)),
