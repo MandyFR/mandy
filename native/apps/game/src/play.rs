@@ -44,8 +44,8 @@ const PACK: &str = "render.pack";
 /// is said to ask for, has exact floats on the RX 9000 cards; four of the lamps' shadows no longer read what other lanes have
 /// not written yet, and
 /// the indirect light is gathered over the frames at the lowest setting too; on AMD's cards three programs, painted weapons among them, no longer open
-/// the heap's last view; what water mirrors takes no light that no ray wrote; three programs draw the overhead cables into the sun's shadow
-/// maps, 3 cm in radius at least;
+/// the heap's last view; what water mirrors takes no light that no ray wrote, and eleven programs behind the traced reflections no colour of a ray that
+/// was not traced; three programs draw the overhead cables into the sun's shadow maps, 3 cm in radius at least;
 /// on Intel's the 64 programs that trace keep a ray that comes from or goes to infinity, or goes nowhere, from the card, and every count in a buffer the
 /// game declares with a format goes through a typed view, in 823 programs (`counted_typed_now` of the pack's `lib.rs`); on every other card these two
 /// leave each program as it is, byte for byte.)
