@@ -23,8 +23,11 @@ const CANNOT: u8 = 77;
 /// In front of the one line with the reason. (`apps/leonida/src/native.rs` of the repository looks for it.)
 const WHY: &str = "native: not here: ";
 
-/// The program made out of the game's. (NVIDIA's driver keeps its settings by this name.)
-const PROGRAM: &str = "leonida-native-game.exe";
+/// The program made out of the game's. (NVIDIA's driver keeps its settings by this name, and tools that measure know the game by it: it is the usual
+/// engine's.)
+const PROGRAM: &str = "leonida.exe";
+/// What it was called up to 2.2.5.
+const OLDER: &str = "leonida-native-game.exe";
 const LIBRARY: &str = "leonida_native.dll";
 const MAKER: &str = "make-pack.exe";
 const RUNTIME: &str = "D3D12/D3D12Core.dll";
@@ -178,6 +181,7 @@ fn begin(exe: &Path, only_prepares: bool) -> Said<u8> {
     }
     let program = at.made.join(PROGRAM);
     super::make(exe, &program, option_env!("LEONIDA_NATIVE_BUILD_ID").unwrap_or("dev"))?;
+    let _ = std::fs::remove_file(at.made.join(OLDER));
     settings(&at.data);
     list(&at.here, &at.made);
     // (Once more: somebody may have played with the other engine meanwhile.)

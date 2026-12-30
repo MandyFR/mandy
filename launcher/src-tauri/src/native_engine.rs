@@ -16,7 +16,7 @@ use crate::{config::Config, process, report_log::time_of, stats::PrepareState};
 pub const SWITCH: &str = "LEONIDA_NATIVE";
 /// The program its game runs as, two below leonida.exe (`native/apps/game/src/play.rs`, `PROGRAM`).
 #[cfg(any(target_os = "linux", test))]
-pub const GAME: &str = "leonida-native-game.exe";
+pub const GAME: &str = "leonida.exe";
 /// `LaunchOptions::engine` when the player chose it.
 pub const NATIVE: &str = "native";
 /// Beside leonida.exe, the engine's own programs. The first is the one leonida.exe runs.

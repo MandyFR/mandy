@@ -2638,7 +2638,8 @@ pub(crate) fn runs_in_job(program: &str) -> bool {
         let path = String::from_utf16_lossy(&path[..length as usize]);
         told && Path::new(&path).file_name().is_some_and(|name| name.eq_ignore_ascii_case(program))
     };
-    job().is_some_and(|job| job.processes().into_iter().any(is))
+    // (Never this process itself: the native engine's game has its name.)
+    job().is_some_and(|job| job.processes().into_iter().any(|id| id != std::process::id() && is(id)))
 }
 
 impl Drop for Job {

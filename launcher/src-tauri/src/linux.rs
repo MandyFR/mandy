@@ -91,7 +91,9 @@ fn leonida_started_as(cmdline: &[u8]) -> Option<String> {
     let name = path.rsplit(['/', '\\']).next()?;
     // Its command may follow an option (`--lang en zip-logs`); what follows `--` is the game's.
     let question = words.take_while(|word| *word != b"--").any(|word| QUESTIONS.contains(&word));
-    (name.eq_ignore_ascii_case("leonida.exe") && !question).then_some(path)
+    // The native engine's game has the same name, in its own folder of the cache; the leonida.exe that started it is the one meant.
+    let folder = path[..path.len() - name.len()].to_ascii_lowercase().replace('\\', "/");
+    (name.eq_ignore_ascii_case("leonida.exe") && !folder.ends_with("/native/program/") && !question).then_some(path)
 }
 
 /// The folder of the leonida.exe that process `proc` (`/proc/<pid>`) started as `path`: through the drives of its own
@@ -1749,6 +1751,9 @@ mod tests {
         assert_eq!(told(&[exe, "warm", "--part", "3"]).as_deref(), Some(exe));
         assert_eq!(told(&["/opt/Mandy/LEONIDA.EXE"]).as_deref(), Some("/opt/Mandy/LEONIDA.EXE"));
         assert_eq!(told(&["leonida.exe", "run"]).as_deref(), Some("leonida.exe"));
+        // The native engine's game, which another leonida.exe started.
+        assert_eq!(told(&[r"C:\Mandy\cache\native\program\leonida.exe"]), None);
+        assert_eq!(told(&["/opt/native/leonida.exe"]).as_deref(), Some("/opt/native/leonida.exe"));
         for question in [&["fg-tools", "--json"][..], &["recommend", xex], &["config"], &["displays"], &["--lang", "en", "zip-logs"]] {
             assert_eq!(told(&[&[exe], question].concat()), None, "{question:?}");
         }

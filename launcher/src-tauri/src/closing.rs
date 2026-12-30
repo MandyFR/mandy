@@ -67,7 +67,11 @@ pub const LINUX_NATIVE_CLOSES_WITHIN: Duration = Duration::from_secs(20);
 #[cfg(target_os = "linux")]
 pub fn askers(config: &crate::config::Config, base: &std::path::Path, root: &std::path::Path, native: bool) -> Vec<std::process::Command> {
     // (leonida.exe has no window then; where the usual engine had to start instead, it has.)
-    let names = config.paths.leonida_exe.file_name().map(ToOwned::to_owned).into_iter().chain(native.then(|| crate::native_engine::GAME.into()));
+    let mut names: Vec<std::ffi::OsString> = config.paths.leonida_exe.file_name().map(ToOwned::to_owned).into_iter().collect();
+    // (One question reaches both where they have one name.)
+    if native && !names.iter().any(|name| name.eq_ignore_ascii_case(crate::native_engine::GAME)) {
+        names.push(crate::native_engine::GAME.into());
+    }
     let mut config = config.clone();
     config.launch.use_gamemode = false;
     // (`-im`: an argument that begins with a slash is taken for a path.)
@@ -76,7 +80,7 @@ pub fn askers(config: &crate::config::Config, base: &std::path::Path, root: &std
         let asked = ["-im".into(), name];
         crate::linux::wrap_windows_command(&config, base, std::path::Path::new("taskkill"), root, &asked, &[], false).ok()
     };
-    names.filter_map(ask).collect()
+    names.into_iter().filter_map(ask).collect()
 }
 
 /// Runs `askers` aside, all at once; `nobody` becomes true when none reached a window of a game. (One still at work when the game's time is
