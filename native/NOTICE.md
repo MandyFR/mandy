@@ -1826,3 +1826,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-pc/src/render/space.rs`, `views.rs` (the maps by address and by slot)
 
 - After vodka-continued 1.1.6-beta.1 (`ac84e0fe`, lixonik, GPL-3.0-or-later): these maps take the short sum we had for others, and the highest record's number is read before it is written.
+
+`crates/leonida-native-pc/src/render/layouts.rs` (`Each`)
+
+- After an idea of vodka-continued 1.1.6-beta.1 (`42230667`, lixonik, GPL-3.0-or-later): the layouts of a texture with few parts take no memory of the heap's. Written anew.
