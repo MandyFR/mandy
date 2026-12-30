@@ -182,6 +182,7 @@ pub unsafe fn install(base: usize, host: Host) {
         many_doors::install,
         no_model::install,
         old_page::install,
+        early_heap::install,
         sound_effects::install,
         lists_of_returns::install,
         vehicle_search::install,

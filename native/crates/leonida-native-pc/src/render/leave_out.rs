@@ -5,6 +5,10 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+use windows::Win32::Graphics::Direct3D12::ID3D12Device;
+
+use super::arch;
+
 /// The programs, and how many draws and dispatches went without each.
 #[derive(Default)]
 pub(super) struct LeaveOut(Vec<(u64, AtomicU64)>);
@@ -24,10 +28,22 @@ fn read(said: &str) -> (Vec<u64>, Vec<&str>) {
     (hashes, others)
 }
 
-/// What this run leaves out.
-pub(super) fn asked() -> &'static LeaveOut {
-    static ASKED: OnceLock<LeaveOut> = OnceLock::new();
-    ASKED.get_or_init(|| {
+const RTX50_DEFAULTS: &str = "LEONIDA_NATIVE_RENDER_RTX50_LEAVE_OUT";
+const RTX50_MAP: &str = "LEONIDA_NATIVE_RENDER_RTX50_LEAVE_OUT_MAP";
+fn rtx50_programs(rtx50: bool, defaults: Option<&str>, map: Option<&str>) -> impl Iterator<Item = (u64, &'static str)> {
+    let enabled = rtx50 && defaults.is_none_or(|value| value.trim() != "0");
+    let map = map.is_some_and(|value| value.trim() == "1");
+    [
+        (0xaad4_4729_dfb5_ab59, true, "broken glass device-loss workaround"),
+        (0x6ce7_85f9_a3e6_5af2, map, "suspected map device-loss workaround"),
+    ]
+    .into_iter()
+    .filter_map(move |(hash, on, why)| (enabled && on).then_some((hash, why)))
+}
+
+fn manual() -> &'static [u64] {
+    static HASHES: OnceLock<Vec<u64>> = OnceLock::new();
+    HASHES.get_or_init(|| {
         let said = std::env::var("LEONIDA_NATIVE_RENDER_LEAVE_OUT").unwrap_or_default();
         let (hashes, others) = read(&said);
         if !others.is_empty() {
@@ -37,8 +53,22 @@ pub(super) fn asked() -> &'static LeaveOut {
             let names: Vec<String> = hashes.iter().map(|hash| format!("{hash:016x}")).collect();
             tracing::info!("PC renderer: nothing is drawn or dispatched with these programs (LEONIDA_NATIVE_RENDER_LEAVE_OUT): {}", names.join(", "));
         }
-        LeaveOut::of(hashes)
+        hashes
     })
+}
+
+/// The programs left out on this device.
+pub(super) fn asked(device: &ID3D12Device) -> LeaveOut {
+    let mut hashes = manual().to_vec();
+    let defaults = std::env::var(RTX50_DEFAULTS).ok();
+    let map = std::env::var(RTX50_MAP).ok();
+    for (hash, why) in rtx50_programs(arch::is_geforce_rtx50(device), defaults.as_deref(), map.as_deref()) {
+        tracing::info!(program = format_args!("{hash:016x}"), why, "PC renderer: program left out on GeForce RTX 50");
+        if !hashes.contains(&hash) {
+            hashes.push(hash);
+        }
+    }
+    LeaveOut::of(hashes)
 }
 
 impl LeaveOut {
@@ -80,6 +110,21 @@ mod tests {
         list.count(&drawn);
         list.count(&drawn);
         assert_eq!(list.line(), "; not drawn or dispatched as asked: 0123456789abcdef 0 times, fedcba9876543210 2 times");
+    }
+
+    #[test]
+    fn only_geforce_rtx50_gets_the_glass_exclusion_and_can_opt_into_the_map_exclusion() {
+        let hashes = |name, defaults, map| rtx50_programs(arch::geforce_rtx50_name(name), defaults, map).map(|(hash, _)| hash).collect::<Vec<_>>();
+        let glass = 0xaad4_4729_dfb5_ab59;
+        let map = 0x6ce7_85f9_a3e6_5af2;
+        for name in ["NVIDIA GeForce RTX 5050 Laptop GPU", "NVIDIA GeForce RTX 5060", "GeForce RTX 5070 Ti", "GeForce RTX 5080 SUPER", "GeForce RTX 5090"] {
+            assert_eq!(hashes(name, None, None), [glass], "{name}");
+            assert_eq!(hashes(name, None, Some("1")), [glass, map], "{name}");
+            assert!(hashes(name, Some("0"), Some("1")).is_empty(), "{name}");
+        }
+        for name in ["NVIDIA RTX PRO 5000 Blackwell", "NVIDIA RTX 5000 Ada Generation", "NVIDIA Quadro RTX 5000", "NVIDIA GeForce RTX 4070", "AMD Radeon RX 9070 XT"] {
+            assert!(hashes(name, None, Some("1")).is_empty(), "{name}");
+        }
     }
 
     #[test]

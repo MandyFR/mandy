@@ -1456,9 +1456,13 @@ impl Textures {
                 None => kinds.push((kind, 1, t.all_bytes())),
             }
         }
+        // (Of those a frame of now may be made of: what is old is counted above.)
+        let young: Vec<(Vec<u32>, u64)> = lies(&all).iter().zip(&all).filter(|(l, _)| !stale::is_old(l.last, now)).filter_map(|(l, (_, t))| Some((crate::system::memory::pool_pages(l.at, l.bytes)?, t.all_bytes()))).collect();
+        let pool = young.iter().map(|(_, bytes)| bytes).sum::<u64>();
+        let (together, twice) = stale::would_share(&young);
         kinds.sort_by_key(|&(_, _, bytes)| std::cmp::Reverse(bytes));
         let most: Vec<String> = kinds.iter().take(8).map(|([w, h, d, f], n, bytes)| format!("{n}x {w}x{h}x{d} f{f} {}", bytes >> 20)).collect();
-        format!("; {} with {} MiB nobody wrote for {} frames ({}); {} with {} MiB are surely over with, {} MiB go first when the card is full", old[0], old[1] >> 20, stale::OLD, most.join(", "), over[0], over[1] >> 20, least >> 20)
+        format!("; {} with {} MiB nobody wrote for {} frames ({}); {} with {} MiB are surely over with, {} MiB go first when the card is full; of the others {} with {} MiB are of the engine's pool of targets, {together} of them over pages of another's: one memory for those would be {} MiB less", old[0], old[1] >> 20, stale::OLD, most.join(", "), over[0], over[1] >> 20, least >> 20, young.len(), pool >> 20, twice >> 20)
     }
 
     /// The log hears of a frame in which the game made its pictures anew (after some of its settings changed): both the old and the new ones take

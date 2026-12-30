@@ -120,7 +120,9 @@ six frames after the last one went (frames that count, see below). It is card me
   ordinary memory: one stretch for the processor, for the engine takes one address from another to get the card's.
   The card never sees the ordinary part, so Windows is asked for it at the very address where the card's ends. (Before, both were heaps and lay so by
   luck: in 16 of 94 logs none of thirteen pairs did, and all 220 MiB were ordinary memory. One PC measured 2 to 3 frames a second
-  less in such starts.) If something lies there,
+  less in such starts.) Addresses for both are kept beforehand, in two pieces: the first is let go for the driver, which takes the first free ones that
+  are long enough, and nobody gets the second (`Kept`). (Before, something else lay there in 3 of 8 short starts of 2.2.5 on an RTX 5090, whose driver
+  is 621.47, and in none of 9 since, played in turn.) If something lies there all the same,
   such a stretch is found by making some of both kinds in turn until two of them lie in a row. Windows gives rising addresses, Linux falling ones, where it is
   the *next* memory of the card that lies before the ordinary one: all pairs are looked at. (Before, only the two of one try were. So under
   Wine all 220 MiB were ordinary memory, in every log there was, and the sizes of dispatches with them; an RTX 3080 read some of its pages as they had been
@@ -1573,6 +1575,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_RENDER_PICTURES_BESIDE=<0\|1>` | generated pictures are made on the engine's queue (`0`) or beside its next frame (`1`); by itself beside it on cards with more than 10 GiB |
 | `LEONIDA_NATIVE_RENDER_WAIT=0` | a draw whose pipeline is not made yet is left out instead of waiting up to 5 s |
 | `LEONIDA_NATIVE_RENDER_NOTHING_BY_KIND=0` | views of nothing that programs write to are views to read, as they were |
+| `LEONIDA_NATIVE_RENDER_KEEP_EMPTY_UAV=1` | when a writable texture view is cleared or its described texture is unavailable, its null descriptor keeps the known view format and dimension. The renderer logs activation and counts typed empty texture UAV writes. Off by default. Compare both settings on RTX 50 before deciding whether to keep the switch or make the behavior the default |
 | `LEONIDA_NATIVE_RENDER_NEAR=0`, `=1` | targets and depth rest in `COMMON` also with AMD's cards, or in the graphics queue's own layout with any card ("Where targets and depth rest"), to compare |
 | `LEONIDA_NATIVE_RENDER_RAYS=0` | no structures for rays are built: all are empty |
 | `LEONIDA_NATIVE_RENDER_ROWS_ASKED=0` | every row is carried to the title, as it was. Without it the rows of textures the game made without a processor view (function at 0x29134B0, water query targets excepted) are not carried to the title, until it asks for that view (`rows_asked.rs`; lines "rows asked") |
@@ -1593,6 +1596,8 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_CACHED_LASTING_DIFF=1` | the lasting data is sent to the card only where it changed, not whole every frame (to compare) |
 | `LEONIDA_NATIVE_RENDER_CACHED_CHECK=1` | looks for what the engine wrote into memory it shares with the card and never said it is done with (slow) |
 | `LEONIDA_NATIVE_RENDER_LEAVE_OUT=<hash>,<hash>` | draws and dispatches with one of these programs (vertex, mesh, pixel or compute; 16 digits, `0x` before them or not) are left out, and their pipelines are not made; what is no hash is named in the log and passed over (`leave_out.rs`). The classic renderer's is `LEONIDA_LEAVE_OUT`. Not `LEONIDA_NATIVE_LEAVE_OUT`, the setting `leave_out` |
+| `LEONIDA_NATIVE_RENDER_RTX50_LEAVE_OUT=0` | disables the GeForce RTX 50 list described in [environment variables](../../docs/environment-variables.md). Use this to measure `KEEP_EMPTY_UAV` on draws the list would skip |
+| `LEONIDA_NATIVE_RENDER_RTX50_LEAVE_OUT_MAP=1` | adds the experimental map entry on GeForce RTX 50 while that list is enabled |
 | `LEONIDA_NATIVE_RENDER_LOOK=<hash>+<hash>+rays` | with a `shot`: what these programs were given, word by word, what they wrote, and all that rays can hit |
 | `LEONIDA_NATIVE_D3D12_DEBUG=1` | the debug layer of Direct3D (very slow) |
 | `LEONIDA_NATIVE_D3D12_DRED=1` | when the card is lost: which command of which list it was at, by name, and of what size an indirect draw or dispatch was; every instance of a ray list is looked at (slow) |
