@@ -2792,7 +2792,7 @@ fn only_what_writes_a_buffer_is_waited_for() {
     let [seen, arguments, written, copied_to, none] = [0x80u32, 0x200, 0x10, 0x400, 0x8000_0000];
     let mut block = vec![0u64; 0x1b200 / 8];
     let b = block.as_mut_ptr() as usize;
-    let said = |groups: &[(u32, &[[u32; 4]])]| {
+    let said_with = |groups: &[(u32, &[[u32; 4]])], side_by_side: bool| {
         let records: Vec<Vec<[u32; 10]>> = groups.iter().map(|(_, all)| all.iter().map(|w| [w[0], w[1], w[2], w[3], 0, 0, 0, 0, 0, 0]).collect()).collect();
         for (g, (kind, all)) in groups.iter().enumerate() {
             put(b + block::GROUPS + 16 * g, [*kind, all.len() as u32]);
@@ -2801,13 +2801,15 @@ fn only_what_writes_a_buffer_is_waited_for() {
         put(b + block::GROUP_COUNT, groups.len() as u32);
         let mut said = Vec::new();
         // SAFETY: a block of the test's, and its records live for the call.
-        unsafe { waiting(b, &mut said) };
+        unsafe { waiting_with(b, &mut said, side_by_side) };
         // SAFETY: as above.
         assert_eq!(unsafe { get::<u32>(b + block::GROUP_COUNT) }, 0, "they are taken out");
         said.len()
     };
+    let said = |groups: &[(u32, &[[u32; 4]])]| said_with(groups, true);
     let reads = [compute, pixels, seen, seen | arguments];
     assert_eq!(said(&[(2, &[reads])]), 0);
+    assert_eq!(said_with(&[(2, &[reads])], false), 1, "turned off, everything waits");
     assert_eq!(said(&[(2, &[reads, [pixels, copies, arguments, 0x800]])]), 0);
     for waits in [
         [compute, pixels, written, seen],
@@ -2822,6 +2824,8 @@ fn only_what_writes_a_buffer_is_waited_for() {
         // Nobody before or after: its memory may have been another's.
         [0, compute, none, seen],
         [compute, 0, seen, none],
+        [0, compute, seen, seen],
+        [compute, 0, seen, seen],
         // One half of a barrier.
         [compute, half, seen, seen],
         [half, compute, seen, seen],

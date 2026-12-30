@@ -158,7 +158,24 @@ const HALF: u32 = 0x8000_0000;
 /// reads it. So the second has nothing left to wait for.
 fn waits_between([before, after, did, does]: [u32; 4]) -> bool {
     let reads = |access: u32| access != 0 && access & !READS == 0;
-    before == HALF || after == HALF || !reads(did) || !reads(does)
+    // (Nobody before or behind it, `D3D12_BARRIER_SYNC_NONE`: its memory may have been another's.)
+    [before, after].iter().any(|&who| who == 0 || who == HALF) || !reads(did) || !reads(does)
+}
+
+/// Whether what only reads a buffer goes on beside what only read it: [`waits_between`] is asked. `1` or `0`; by itself on NVIDIA's cards, for on
+/// the others nobody has played with it yet. More work side by side is what a card of another maker may not bear, and a write the engine
+/// forgets to name shows where a barrier for something else had hidden it.
+const SIDE_BY_SIDE: &str = "LEONIDA_NATIVE_READS_SIDE_BY_SIDE";
+
+/// [`SIDE_BY_SIDE`] as it is set, or as the card (its maker) has it.
+fn reads_side_by_side() -> bool {
+    static SAYS: OnceLock<bool> = OnceLock::new();
+    *SAYS.get_or_init(|| {
+        let set = std::env::var_os(SIDE_BY_SIDE).filter(|v| !v.is_empty()).map(|_| leonida_native_core::switch::on(SIDE_BY_SIDE));
+        let on = set.unwrap_or_else(|| super::figures::card_ids().is_some_and(|(maker, ..)| maker == super::driver_profile::NVIDIA));
+        tracing::info!("the card: what only reads a buffer {} what only read it ({SIDE_BY_SIDE})", if on { "goes on beside" } else { "waits for" });
+        on
+    })
 }
 
 /// Groups of the engine's barriers of buffers in which everything only reads, before and after: nothing waits for those.
@@ -171,6 +188,15 @@ const OF_A_BUFFER: usize = 40;
 /// # Safety
 /// `b` is a block of a context of the engine's, on the thread that records into it.
 pub(crate) unsafe fn waiting(b: usize, said: &mut Vec<Said>) {
+    // SAFETY: the caller's.
+    unsafe { waiting_with(b, said, reads_side_by_side()) }
+}
+
+/// [`waiting`], with [`reads_side_by_side`].
+///
+/// # Safety
+/// See [`waiting`].
+unsafe fn waiting_with(b: usize, said: &mut Vec<Said>, side_by_side: bool) {
     // SAFETY: the caller's; groups and records as the engine wrote them ([`block`]).
     unsafe {
         let groups = get::<u32>(b + block::GROUP_COUNT);
@@ -181,7 +207,7 @@ pub(crate) unsafe fn waiting(b: usize, said: &mut Vec<Said>) {
             let group = b + block::GROUPS + 16 * g;
             let (kind, count, records) = (get::<u32>(group), get::<u32>(group + 4), get::<usize>(group + 8));
             if kind != 1 {
-                if kind == 2 && records != 0 && count != 0 && !(0..count as usize).any(|i| waits_between(get(records + OF_A_BUFFER * i))) {
+                if side_by_side && kind == 2 && records != 0 && count != 0 && !(0..count as usize).any(|i| waits_between(get(records + OF_A_BUFFER * i))) {
                     ONLY_READ.fetch_add(1, Relaxed);
                     continue;
                 }
