@@ -196,7 +196,7 @@ impl Screen for IDXGIOutput {
 }
 
 /// The same where Windows `says` how many there are in a second (0: it does not): if it comes to something else they are waited for once more, and the
-/// nearer one counts. (One that is too long would never be noticed: with it no frame is late.)
+/// nearer one counts. If both are too long Windows' own does: one that is too long would never be noticed, for with it no frame is late.
 fn measured_as(says: u32, screen: &mut impl Screen) -> Option<Duration> {
     let first = measured(screen)?;
     let away = |refresh: Duration| (refresh.as_secs_f64() * f64::from(says)).ln().abs();
@@ -206,7 +206,9 @@ fn measured_as(says: u32, screen: &mut impl Screen) -> Option<Duration> {
     }
     let second = measured(screen)?;
     tracing::info!("pace: a refresh took {first:?} and then {second:?}, and Windows says there are {says} a second");
-    Some(if away(second) < away(first) { second } else { first })
+    let nearer = if away(second) < away(first) { second } else { first };
+    let windows = Duration::from_secs_f64(1.0 / f64::from(says));
+    Some(if nearer > windows && away(nearer) >= 0.1 { windows } else { nearer })
 }
 
 /// How long a refresh takes, by a few that are waited for.
@@ -393,6 +395,25 @@ impl Paced<IDXGIOutput> {
     }
 }
 
+/// What is to be done before a present.
+#[derive(Debug, PartialEq)]
+enum Next {
+    /// It goes on with the screen there is.
+    GoesOn,
+    /// The screen is another, and its refreshes are measured.
+    Measures,
+    /// They are to be measured, but the window is `small`: DXGI may name another screen than the one it comes back to, and nobody would hear of that.
+    Waits,
+}
+
+fn next<S: Screen>(now: Option<&Paced<S>>, stands: impl FnOnce(&Paced<S>) -> bool, small: impl FnOnce() -> bool) -> Next {
+    match now {
+        Some(paced) if stands(paced) => Next::GoesOn,
+        _ if small() => Next::Waits,
+        _ => Next::Measures,
+    }
+}
+
 /// What became of a present.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Went {
@@ -475,14 +496,33 @@ pub(super) fn wait(chain: &IDXGISwapChain3, drawn: u64) -> bool {
         return false;
     }
     let screens = SCREENS.load(Relaxed);
-    if now.as_ref().is_none_or(|p| !p.stands(chain.as_raw() as usize, screens, wish, Instant::now())) {
-        HOLDS.store(false, Relaxed);
-        let again = now.as_ref().is_some_and(|p| p.screen.is_none());
-        *now = Some(Paced::new(chain, screens, wish, again));
+    match next(now.as_ref(), |p| p.stands(chain.as_raw() as usize, screens, wish, Instant::now()), crate::system::window::small) {
+        Next::GoesOn => {}
+        Next::Measures => {
+            HOLDS.store(false, Relaxed);
+            let again = now.as_ref().is_some_and(|p| p.screen.is_none());
+            *now = Some(Paced::new(chain, screens, wish, again));
+        }
+        Next::Waits => {
+            HOLDS.store(false, Relaxed);
+            return true;
+        }
     }
     let went = now.as_mut().map(|p| p.wait(world)).unwrap_or_default();
     HOLDS.store(went.holds, Relaxed);
     went.whole
+}
+
+/// How often the screen has been another, for a test that has it to itself.
+#[cfg(test)]
+pub(crate) fn screens() -> u32 {
+    SCREENS.load(Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn alone() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -840,6 +880,16 @@ mod tests {
         assert!(paced.stands(1, 1, -1, since + Duration::from_secs(4)) && !paced.stands(1, 1, -1, since + Duration::from_secs(5)));
     }
 
+    /// With two screens the length of the one stayed when the window came back on the other: it was measured while the window was minimised.
+    #[test]
+    fn nothing_is_measured_while_the_window_is_small() {
+        let paced = paced(-1);
+        let of = |now: Option<&Paced<There>>, stands: bool, small: bool| next(now, |_| stands, || small);
+        assert_eq!([of(Some(&paced), true, false), of(Some(&paced), true, true)], [Next::GoesOn, Next::GoesOn]);
+        assert_eq!([of(Some(&paced), false, true), of(None, false, true)], [Next::Waits, Next::Waits]);
+        assert_eq!([of(Some(&paced), false, false), of(None, false, false)], [Next::Measures, Next::Measures]);
+    }
+
     #[test]
     fn a_refresh_is_measured_by_eight_whole_ones() {
         let near = |took: Option<Duration>, hertz: f64| took.is_some_and(|took| (took.as_secs_f64() * hertz - 1.0).abs() < 0.001);
@@ -859,13 +909,15 @@ mod tests {
         };
         assert!(near(missed(144, 9), 144.0) && near(missed(143, 9), 144.0));
         assert!(near(missed(0, 9), 48.0) && near(missed(1, 9), 48.0), "Windows does not say");
-        // It is so again: then it is what the screen does, whatever Windows says.
-        assert!(near(missed(144, 18), 48.0));
+        // It is so again: Windows' own, for one that is too long would stay for good. One that is too short does not, and is what the screen does.
+        assert!(near(missed(144, 18), 144.0));
         assert!(near(measured_as(60, &mut There::new(144.0)), 144.0));
+        assert!(near(measured_as(100, &mut There::new(104.0)), 104.0) && near(measured_as(100, &mut There::new(96.0)), 96.0), "as near as that it is right");
     }
 
     #[test]
     fn another_screen_or_another_rate_is_measured_anew() {
+        let _alone = alone();
         let changes = |name: &str, hertz: u32| {
             let before = SCREENS.load(Relaxed);
             screen_is(name, hertz);
