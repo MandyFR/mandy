@@ -6,13 +6,14 @@
 //! of who was 50 to 150 metres away was missing, while everybody nearer was there (`leonida_places.rs` shares out what there is).
 //!
 //! The title asks one small function how many places a table has, by a number for each, and asks it again for whatever goes with a table. That function
-//! is ours here, with the same answers but for these tables: they have 400 places at the least.
+//! is ours here, with the same answers but for these tables: they have 300 places at the least. More the title cannot take: it shares the vehicles out to
+//! six lists of fifty each frame, and with 400 places it wrote past them.
 //!
 //! The tables, and lists the title makes as long as they are, come out of one heap of its own, which its start leaves nearly full: with the tables larger
-//! and the heap as it was, the title stopped while it loaded. So the heap is made larger by more than they take, 64 MiB of the PC's memory, none of the
+//! and the heap as it was, the title stopped while it loaded. So the heap is made larger by more than they take, 48 MiB of the PC's memory, none of the
 //! card's. Its size is a number in the title's data for each console. Where one of them is not what it should be, the tables stay the title's too.
 //!
-//! `LEONIDA_CROWD_ROOM=0`: the title's numbers; another number: so many places.
+//! `LEONIDA_CROWD_ROOM=0`: the title's numbers; another number: so many places, 300 at the most.
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use leonida_core::title_code::Code;
@@ -24,8 +25,8 @@ const ASKED: (usize, Code) = (0x50c_ef40, Code::new(50, 0x5ed7_7d0d_35e2_ea5f));
 const BEGINS: [u8; 7] = [0x85, 0xd2, 0x74, 0x2a, 0x41, 0x89, 0xd2];
 
 /// So many places, and the most that may be asked for.
-const PLACES: u32 = 400;
-const MOST: u32 = 2000;
+const PLACES: u32 = 300;
+const MOST: u32 = 300;
 
 /// The tables, each by its number: the ten of vehicles, the two of people and the eleven of their parts that `leonida_places.rs` looks after, in its order.
 const TABLES: [u32; 23] = [
@@ -145,15 +146,15 @@ mod tests {
 
     #[test]
     fn only_these_tables_grow_and_none_shrinks() {
-        assert_eq!([150, 0, 399, 400, 700].map(|many| room(TABLES[0], many, 400)), [400, 0, 400, 400, 700]);
-        assert_eq!(room(0x1234_5678, 150, 400), 150);
+        assert_eq!([150, 0, 299, 300, 700].map(|many| room(TABLES[0], many, 300)), [300, 0, 300, 300, 700]);
+        assert_eq!(room(0x1234_5678, 150, 300), 150);
         assert!(TABLES.iter().enumerate().all(|(i, t)| !TABLES[..i].contains(t)));
     }
 
     #[test]
     fn the_heap_grows_with_the_tables_or_neither_does() {
-        assert_eq!((more(400), more(1), more(2000)), (64 << 20, PAGE, 314 << 20));
-        assert_eq!(larger(HEAP_IS, more(400)), Some([0x1420_0000, 0x2940_0000]));
+        assert_eq!((more(PLACES), more(1)), (48 << 20, PAGE));
+        assert_eq!(larger(HEAP_IS, more(PLACES)), Some([0x1320_0000, 0x2840_0000]));
         assert_eq!(larger([HEAP_IS[1]; 2], PAGE), Some([0x2560_0000; 2]));
         assert_eq!(larger([HEAP_IS[0], 0], PAGE), None);
         // What stands in the title's data.
@@ -166,7 +167,7 @@ mod tests {
     #[test]
     fn the_variable_is_read() {
         let says = |value| wanted(Some(value));
-        assert_eq!((wanted(None), says("1"), says("on"), says("0"), says("off"), says(" 600 "), says("99999")), (400, 400, 400, 0, 0, 600, 2000));
+        assert_eq!((wanted(None), says("1"), says("on"), says("0"), says("off"), says(" 200 "), says("99999")), (300, 300, 300, 0, 0, 200, 300));
     }
 
     #[test]
