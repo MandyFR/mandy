@@ -231,6 +231,10 @@ pub(crate) fn camera() -> (usize, &'static [u8]) {
 
 /// The look hook is in: the mouse aims 1:1.
 pub fn installed() -> bool {
+    #[cfg(test)]
+    if let Some(place) = crate::pretend::now() {
+        return { let _ = place; true };
+    }
     BASE.load(Ordering::Acquire) != 0
 }
 
@@ -550,6 +554,10 @@ pub(crate) fn set_stick_routed(on: bool) {
 
 /// Returns and clears raw mouse deltas accumulated while [`set_stick_routed`] is active.
 pub(crate) fn take_stick_delta() -> [i32; 2] {
+    #[cfg(test)]
+    if let Some(place) = crate::pretend::now() {
+        return { let _ = place; crate::pretend::moved() };
+    }
     let (dx, dy) = STICK_DELTA.take();
     [dx, dy]
 }
@@ -558,6 +566,10 @@ pub(crate) fn take_stick_delta() -> [i32; 2] {
 /// look inputs locked on `LookInputBlock` while the mouse is captured in-world,
 /// indicating a locked-camera minigame (hotwiring, car hijack, lockpicking, fishing).
 pub(crate) fn camera_locked_for_minigame() -> bool {
+    #[cfg(test)]
+    if let Some(place) = crate::pretend::now() {
+        return { let _ = place; false };
+    }
     if !installed() || !CAPTURED.load(Ordering::Relaxed) {
         return false;
     }
@@ -618,6 +630,11 @@ pub fn captured() -> bool {
 /// the client area while captured. Called every frame; the counts gathered
 /// while not captured are dropped.
 pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
+    #[cfg(test)]
+    if crate::pretend::now().is_some() {
+        CAPTURED.store(on, Ordering::Relaxed);
+        return;
+    }
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect};
@@ -1033,6 +1050,10 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
 
 /// The weapon / equipment / radio wheel shows (and no pause or shop menu).
 pub fn radial_wheel_active() -> bool {
+    #[cfg(test)]
+    if let Some(place) = crate::pretend::now() {
+        return place.wheel;
+    }
     wheel_at(BASE.load(Ordering::Acquire))
 }
 
@@ -1093,6 +1114,10 @@ pub(crate) enum Phone {
 }
 
 pub(crate) fn phone() -> Phone {
+    #[cfg(test)]
+    if let Some(place) = crate::pretend::now() {
+        return place.phone;
+    }
     let base = BASE.load(Ordering::Acquire);
     if base == 0 {
         return Phone::Away;
@@ -1115,6 +1140,10 @@ pub(crate) fn phone() -> Phone {
 /// pause, no player yet, the pause or shop menu, a modal; `None` in the
 /// world (the weapon wheel included).
 pub fn menu_or_paused() -> Option<&'static str> {
+    #[cfg(test)]
+    if let Some(place) = crate::pretend::now() {
+        return (place.ui != UiMode::None).then_some("a test");
+    }
     let base = BASE.load(Ordering::Acquire);
     if base == 0 {
         return None;
@@ -1252,6 +1281,10 @@ use crate::menumouse::{self as mm, UiMode};
 /// What the mouse is for now: the map, a menu, or the world (also with a
 /// panel of ours open, or without the hooks).
 pub fn ui_mode() -> UiMode {
+    #[cfg(test)]
+    if let Some(place) = crate::pretend::now() {
+        return place.ui;
+    }
     if !MENUS_ON.load(Ordering::Relaxed) || crate::held_out() || crate::ways::pads_alone() {
         return UiMode::None;
     }

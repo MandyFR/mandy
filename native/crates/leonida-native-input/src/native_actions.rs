@@ -473,7 +473,10 @@ fn now_ms() -> u64 {
 
 /// Records an in-world `WM_MOUSEWHEEL` delta for native weapon / Weapon Wheel cycling.
 pub(crate) fn note_wheel(delta: i32) {
-    if BASE.load(Ordering::Acquire) == 0 || delta == 0 {
+    let there = BASE.load(Ordering::Acquire) != 0;
+    #[cfg(test)]
+    let there = there || crate::pretend::now().is_some();
+    if !there || delta == 0 {
         return;
     }
     if mnk::native_action_settings().is_some_and(|cfg| cfg.enabled && cfg.wheel_weapon_switch) {
@@ -483,7 +486,10 @@ pub(crate) fn note_wheel(delta: i32) {
 
 /// Clears any pending native wheel pulses (called on UI transition, a panel of ours open, or focus loss).
 pub(crate) fn clear_wheel() {
-    if BASE.load(Ordering::Acquire) != 0 {
+    let there = BASE.load(Ordering::Acquire) != 0;
+    #[cfg(test)]
+    let there = there || crate::pretend::now().is_some();
+    if there {
         wheel_pulse().clear();
     }
 }
@@ -575,6 +581,10 @@ impl StickContext {
 }
 
 pub(crate) fn right_stick_context(seat: impl FnOnce() -> crate::vehicle::Seat) -> StickContext {
+    #[cfg(test)]
+    if let Some(place) = crate::pretend::now() {
+        return StickContext::resolve(place.stick as u8, seat);
+    }
     StickContext::resolve(STICK_CONTEXT.load(Ordering::Acquire), seat)
 }
 
@@ -590,6 +600,10 @@ pub(crate) enum TriggerContext {
 }
 
 pub(crate) fn trigger_context() -> TriggerContext {
+    #[cfg(test)]
+    if let Some(place) = crate::pretend::now() {
+        return place.triggers;
+    }
     match TRIGGER_CONTEXT.load(Ordering::Acquire) {
         c if c == TriggerContext::Digital as u8 => TriggerContext::Digital,
         c if c == TriggerContext::Drill as u8 => TriggerContext::Drill,
@@ -642,6 +656,10 @@ pub(crate) fn pad_layout(seat: Seat) -> PadLayout {
 }
 
 pub(crate) fn shoulder_bound() -> bool {
+    #[cfg(test)]
+    if let Some(place) = crate::pretend::now() {
+        return { let _ = place; true };
+    }
     KBM_SUBSCRIBED.load(Ordering::Acquire)
         && (SLOT_USES_BUTTON[SLOT_SWITCH_SHOULDER].load(Ordering::Acquire)
             || SLOT_USES_COMBO[SLOT_SWITCH_SHOULDER].load(Ordering::Acquire))
@@ -1782,13 +1800,25 @@ unsafe fn sync_created_mappings(base: usize, st: &EngineState) {
 // Per-frame source feeder (sends KBM events ONLY on state changes)
 // ---------------------------------------------------------------------------
 
+/// The native actions of a frame, by their slots, as [`input_update`] makes them.
+#[cfg(test)]
+pub(crate) fn slots_now() -> Vec<&'static str> {
+    const NAMES: [&str; SLOT_COUNT] = ["NEXT_WEAPON", "PREV_WEAPON", "WHEEL_NEXT_ITEM", "WHEEL_PREV_ITEM", "VEH_HEADLIGHT", "QUICK_THROW", "SWITCH_SHOULDER", "DIVE", "VEH_AIM"];
+    let cfg = mnk::native_action_settings().unwrap_or_default();
+    let in_world = crate::vehicle::in_world();
+    let seat = if in_world { crate::vehicle::seat() } else { Seat::None };
+    let aims = cfg.enabled && crate::vehicle::keyboard_driving() && matches!(seat, Seat::Driver | Seat::BoatDriver | Seat::Passenger);
+    let cfg = if seat == Seat::AircraftPilot { mnk::pilot_native_actions(cfg, vk_down) } else { cfg };
+    NAMES.into_iter().zip(wanted_slots(cfg, in_world && cfg.enabled, aims)).filter(|(_, on)| *on).map(|(name, _)| name).collect()
+}
+
 /// Whether the frame's input has `vk` (0: none) down.
 fn vk_down(vk: u8) -> bool {
     if mnk::is_mouse_button(vk) { mnk::mouse_button_held(vk) } else { mnk::key_held(crate::keys::held(), vk) }
 }
 
-unsafe fn feed_slots(base: usize, cfg: mnk::NativeActionSettings, in_world: bool, vehicle_seated: bool) {
-    let in_world = in_world && cfg.enabled && crate::frame::is_the_games();
+/// What each slot is wanted to be in this frame.
+fn wanted_slots(cfg: mnk::NativeActionSettings, in_world: bool, vehicle_seated: bool) -> [bool; SLOT_COUNT] {
     let unlocked = mnk::user_unlocked();
     let radial = in_world && crate::mouselook::radial_wheel_active();
     let cinematic = in_world && crate::vehicle::is_cinematic_camera_active();
@@ -1813,7 +1843,7 @@ unsafe fn feed_slots(base: usize, cfg: mnk::NativeActionSettings, in_world: bool
     // the item before / after in it, but as the triggers, which the clicks are
     // there, they do not cycle. So they press the wheel's notches' HUD actions.
     let radial_click = |vk: u8| radial && !unlocked && vk_down(vk);
-    let desired: [bool; SLOT_COUNT] = [
+    [
         wheel_dir == Some(WheelDir::Down) && !radial, // SLOT_WHEEL_NEXT_FOOT
         wheel_dir == Some(WheelDir::Up) && !radial,   // SLOT_WHEEL_PREV_FOOT
         (wheel_dir == Some(WheelDir::Down) && radial) || radial_click(0x01), // SLOT_WHEEL_NEXT_HUD (LMB)
@@ -1823,7 +1853,11 @@ unsafe fn feed_slots(base: usize, cfg: mnk::NativeActionSettings, in_world: bool
         in_world && vk_down(cfg.switch_shoulder),     // SLOT_SWITCH_SHOULDER
         in_world && vk_down(cfg.dive),                // SLOT_DIVE
         vehicle_aim,                                 // SLOT_VEHICLE_AIM
-    ];
+    ]
+}
+
+unsafe fn feed_slots(base: usize, cfg: mnk::NativeActionSettings, in_world: bool, vehicle_seated: bool) {
+    let desired = wanted_slots(cfg, in_world && cfg.enabled && crate::frame::is_the_games(), vehicle_seated);
 
     // SAFETY: verified `KBM_SET_SOURCE` prologue and `KBM_DEVICE` address.
     let set: extern "win64" fn(usize, *mut f32, u32, *const u32, f32) =
