@@ -67,6 +67,7 @@ const SPARED: &[(&str, &str, &str)] = &[
     ("amd-", "LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS", "-exact"),
     ("amd-64-later", "LEONIDA_NATIVE_SHADER_FOG_TRANSLATED", "-fog"),
     ("amd-64-later", "LEONIDA_NATIVE_SHADER_FOG_EXACT", "-floats"),
+    ("amd-64-later", "LEONIDA_NATIVE_SHADER_WHOLE_WAVES", "-waves"),
     ("nvidia-", "LEONIDA_NATIVE_SHADER_MESH_ROWS", "-rows"),
     ("", "LEONIDA_NATIVE_SHADER_CABLES", "-cables"),
 ];

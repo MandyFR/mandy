@@ -177,6 +177,8 @@ byte for byte as with `LEONIDA_NATIVE_FAST_FP=0`: no `fast` flag, and the consol
 of 16 bits (`LEONIDA_NATIVE_SHADER_FOG_EXACT=0`: as every other translation). The usual engine gives that flag to NVIDIA's cards alone.
 Since version 6 the same goes for `90f66a7ce8cd6085`, the fog's tiles of class 7, which rain alone is said to ask for (`RAIN`). `c7feccae4e01e454`, the last of
 the same 32 programs, stays as it is: with exact floats RX 9000 cards are said to have stopped in it. Neither was seen here.
+There 22 compute programs, whose lanes never meet, ask for waves of 64 lanes since version 6 (`WHOLE_WAVE_PROGRAMS` of `emit/mod.rs`;
+`LEONIDA_NATIVE_SHADER_WHOLE_WAVES=0`: as before), as in the classic renderer.
 
 Which kind a card is goes by its number (`leonida_native_pack::is_rdna2`, and `Radeon::of` in the renderer's `card.rs`). NVIDIA's programs are the same as before, byte for byte.
 

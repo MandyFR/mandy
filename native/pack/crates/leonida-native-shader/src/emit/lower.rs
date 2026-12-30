@@ -3664,6 +3664,10 @@ impl<'a> Lower<'a> {
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
             }
+            // (a program that does not mind the width, on a card it was faster on in the console's)
+            if s.wave_size.is_none() && group.is_multiple_of(64) && super::whole_waves(super::by_hash::current_hash()) {
+                s.wave_size = Some(64);
+            }
         }
         let mut no_barrier = HashSet::new();
         let mut mesh_plan = None;

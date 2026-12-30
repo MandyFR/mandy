@@ -3348,6 +3348,33 @@ pub(super) mod gpu {
         assert!(other.1.len() == 1 && other == made(false, 1, ADD, false), "another card's");
     }
 
+    /// On an RX 9000 card the programs of the list ask for 64 lanes, in groups that fill such waves; no other program does, nor any on another card.
+    #[test]
+    fn some_programs_ask_for_whole_waves_on_an_rx_9000_alone() {
+        use super::super::{Radeon, TEST_RADEON, WHOLE_WAVE_PROGRAMS, whole_waves};
+        if std::env::var_os("LEONIDA_NATIVE_SHADER_WHOLE_WAVES").is_some() || lower::host_uses_wave32() {
+            return;
+        }
+        let mut once = WHOLE_WAVE_PROGRAMS.to_vec();
+        once.sort_unstable();
+        once.dedup();
+        assert_eq!(once.len(), WHOLE_WAVE_PROGRAMS.len());
+        for card in [None, Some(Radeon::Rdna2), Some(Radeon::Rdna3), Some(Radeon::Later)] {
+            TEST_RADEON.set(card);
+            let said = (WHOLE_WAVE_PROGRAMS.into_iter().all(whole_waves), whole_waves(1));
+            let width = |hash: u64, threads| {
+                let _program = super::super::by_hash::enter_hash(hash);
+                let mut asked = None;
+                build_cs_full(&[], false, threads, true, false, 0, None, |l| asked = l.wave_size);
+                asked
+            };
+            let widths = [width(WHOLE_WAVE_PROGRAMS[0], [8, 8, 1]), width(WHOLE_WAVE_PROGRAMS[0], [8, 4, 1]), width(1, [8, 8, 1])];
+            TEST_RADEON.set(None);
+            assert_eq!(widths, [(card == Some(Radeon::Later)).then_some(64), None, None], "{card:?}");
+            assert_eq!(said, (card == Some(Radeon::Later), false), "{card:?}");
+        }
+    }
+
     /// Which way a count goes by the view's mark: where it is one of whole numbers the typed one of its sign, else the raw one. (No run on the cards here
     /// tells them apart: they take a raw count through a typed view as well.)
     #[test]

@@ -1080,7 +1080,7 @@ pub fn make<C: AsRef<[u8]> + Sync>(
             anew_here = meshes(&containers, threads).map_err(of)?;
         }
         anew_here.extend(counted_typed_now(&containers, threads).map_err(of)?);
-        anew_here.extend(containers.iter().map(|c| c.0).filter(|&hash| emit::joins_additions(hash)));
+        anew_here.extend(containers.iter().map(|c| c.0).filter(|&hash| emit::joins_additions(hash) || emit::whole_waves(hash)));
         if before.since < 4 {
             anew_here.extend(asked_once_now(&containers, threads).map_err(of)?);
         }
