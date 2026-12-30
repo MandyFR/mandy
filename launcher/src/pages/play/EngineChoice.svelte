@@ -21,7 +21,9 @@
     value={engine.native ? NATIVE : USUAL}
     onchange={(value) => engine.choose(value)}
   />
-  {#if engine.native}<p>{t('native.lacks')}</p>{/if}
+  {#if engine.native}<p>
+      {#if engine.picked}{t('native.picked')}{' '}{/if}{t('native.lacks')}
+    </p>{/if}
 </div>
 
 <style>

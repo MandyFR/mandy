@@ -195,6 +195,19 @@ export function isRtxCard(hardware: Card | null | undefined): boolean {
   return isRtx50(hardware) || isRtx20to40(hardware)
 }
 
+/** The least memory of its own a card has for the native engine by default: cards of 8 GB say a little less. */
+const NATIVE_VRAM = 7.5 * 1024 ** 3
+
+/**
+ * A card PLAY starts the native engine on until the player chooses one: an RTX, or a Radeon RX 6000 or newer, with 8 GB or
+ * more, on Windows. Every other card, Intel's among them, starts with the stable one.
+ */
+export function nativeByDefault(hardware: Hardware | null | undefined): boolean {
+  if (!hardware || (hardware.platform ?? 'windows') !== 'windows' || (hardware.vramBytes ?? 0) < NATIVE_VRAM)
+    return false
+  return isRtxCard(hardware) || /\bRX\s*[679]\d{3}(?!\d)/i.test(cardName(hardware))
+}
+
 /**
  * The settings.ini key of DLSS 5 (Neural Rendering): `off` or `on`, absent (`default`) reading as the game's default,
  * off. The game's F1 menu writes it while it runs, so SETTINGS shows what F1 left at the next read of settings.ini.
