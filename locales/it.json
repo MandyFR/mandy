@@ -351,7 +351,7 @@
         "look.start.cores.label": "Core del processore",
         "look.start.display_mode.about": "Riempie lo schermo o resta in una finestra. Anche Alt+Invio cambia.",
         "look.start.display_mode.label": "Modalità schermo",
-        "look.start.dlss_preset.about": "Il modello che ricostruisce l’immagine. M e L chiedono alla scheda più di K. Auto li usa solo nelle modalità più veloci, su RTX 40 e 50.",
+        "look.start.dlss_preset.about": "Il modello che ricostruisce l’immagine. Auto prende il più nitido per la scheda: M su RTX 40 e 50, K sulle schede precedenti e alla risoluzione nativa.",
         "look.start.dlss_preset.label": "Modello DLSS",
         "look.start.ds_connection.about": "Per un controller che ha entrambi. Auto usa il cavo finché è collegato.",
         "look.start.ds_connection.label": "Cavo o Bluetooth",

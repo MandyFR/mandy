@@ -350,7 +350,7 @@
         "look.start.cores.label": "Núcleos do processador",
         "look.start.display_mode.about": "Ocupa a tela toda ou fica em uma janela. Alt+Enter também alterna.",
         "look.start.display_mode.label": "Modo de exibição",
-        "look.start.dlss_preset.about": "O modelo que reconstrói a imagem. M e L exigem mais da placa do que K. Auto só os usa nos modos mais rápidos, em RTX 40 e 50.",
+        "look.start.dlss_preset.about": "O modelo que reconstrói a imagem. Auto usa o mais nítido para a placa: M nas RTX 40 e 50, K nas placas mais antigas e na resolução nativa.",
         "look.start.dlss_preset.label": "Modelo do DLSS",
         "look.start.ds_connection.about": "Para um controle que tem os dois. Auto usa o cabo enquanto está ligado.",
         "look.start.ds_connection.label": "Cabo ou Bluetooth",

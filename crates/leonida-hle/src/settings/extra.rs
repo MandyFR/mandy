@@ -737,7 +737,7 @@ pub(super) const STARTS: &[Start] = &[
         key: "dlss_preset",
         store: Store::Menu,
         // What Super Resolution is made with; Ray Reconstruction has models of its own (`rr_preset`).
-        values: &[("K", "K"), ("J", "J"), ("L", "L"), ("M", "M"), ("auto", "menu.choice.auto")],
+        values: &[("auto", "menu.choice.auto"), ("K", "K"), ("J", "J"), ("L", "L"), ("M", "M")],
         first: Some("LEONIDA_DLSS_PRESET"),
     },
     Start {

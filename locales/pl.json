@@ -350,7 +350,7 @@
         "look.start.cores.label": "Rdzenie procesora",
         "look.start.display_mode.about": "Zajmuje cały ekran albo zostaje w oknie. Alt+Enter też przełącza.",
         "look.start.display_mode.label": "Tryb wyświetlania",
-        "look.start.dlss_preset.about": "Model, który odtwarza obraz. M i L obciążają kartę bardziej niż K. Auto używa ich tylko w najszybszych trybach, na RTX 40 i 50.",
+        "look.start.dlss_preset.about": "Model, który odbudowuje obraz. Auto bierze najostrzejszy dla karty: M na RTX 40 i 50, K na starszych kartach i w rozdzielczości natywnej.",
         "look.start.dlss_preset.label": "Model DLSS",
         "look.start.ds_connection.about": "Dla kontrolera, który ma oba. Auto używa kabla, gdy jest podłączony.",
         "look.start.ds_connection.label": "Kabel czy Bluetooth",

@@ -356,7 +356,7 @@
         "look.start.cores.label": "İşlemci çekirdekleri",
         "look.start.display_mode.about": "Tüm ekranı kaplar ya da pencerede kalır. Alt+Enter da değiştirir.",
         "look.start.display_mode.label": "Ekran modu",
-        "look.start.dlss_preset.about": "Görüntüyü yeniden kuran model. M ve L kartı K’den daha çok yorar. Otomatik, onları yalnızca en hızlı modlarda, RTX 40 ve 50’de kullanır.",
+        "look.start.dlss_preset.about": "Görüntüyü yeniden oluşturan model. Otomatik, kart için en keskin olanı alır: RTX 40 ve 50’de M, daha eski kartlarda ve yerel çözünürlükte K.",
         "look.start.dlss_preset.label": "DLSS modeli",
         "look.start.ds_connection.about": "İkisi de olan kol için. Otomatik, takılıyken kabloyu kullanır.",
         "look.start.ds_connection.label": "Kablo veya Bluetooth",

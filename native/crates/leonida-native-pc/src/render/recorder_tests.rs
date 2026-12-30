@@ -3239,3 +3239,22 @@ fn a_vertex_programs_list_in_the_titles_memory_comes_near_the_card() {
     assert_eq!((0..8).flat_map(|y| said[64 * y..64 * y + 8].to_vec()).collect::<Vec<u32>>(), [RED; 64], "{}", d.r.line());
     d.quiet();
 }
+
+/// Where the converter sends an offset out of all bounds there are noughts too on Intel's cards: the card copies them from there. Every other has memory there.
+#[test]
+fn what_nobody_bound_is_nought_wherever_a_program_looks_on_intels_cards() {
+    use super::card::TEST_INTEL;
+    let Some(gpu) = Gpu::get() else { return };
+    if super::card::intel().is_none() {
+        let nothing = super::nothing(&gpu.device).expect("a buffer");
+        assert_eq!((nothing.bytes, nothing.cpu != 0), (super::NOTHING, true));
+    }
+    TEST_INTEL.set(Some(super::Intel::Second));
+    let nothing = super::nothing(&gpu.device).expect("a buffer");
+    TEST_INTEL.set(None);
+    assert_eq!((nothing.bytes, nothing.va != 0), (super::REACH, true));
+    for at in [0, 0x0fff_fffc, 0x7fff_ffc0, 0xffff_fff0] {
+        assert_eq!(gpu.read_buffer(&nothing.resource, at, 16), [0; 16], "{at:#x}");
+    }
+    assert_eq!(gpu.complaints(), Vec::<String>::new());
+}

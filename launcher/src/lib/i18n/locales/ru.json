@@ -1939,7 +1939,7 @@
   "settings.upscaling.dlssPreset.hint": "Модель NVIDIA, которая рисует картинку. Оставьте значение по умолчанию, если не сравниваете",
   "settings.upscaling.dlssPreset.label": "Пресет рендера DLSS",
   "settings.upscaling.dlssPreset.off": "Только с DLSS",
-  "settings.upscaling.dlssPreset.option.default": "По умолчанию (K)",
+  "settings.upscaling.dlssPreset.option.default": "По умолчанию (авто)",
   "settings.upscaling.frameWarp.download": "Скачать (1 МБ)",
   "settings.upscaling.frameWarp.hint": "Поворачивает каждый кадр вслед за последним движением камеры прямо перед показом. Экспериментально, по умолчанию выключено: включается в игре, F1 › Дополнительно.",
   "settings.upscaling.frameWarp.installed": "Библиотека Frame Warp установлена и проверена.",

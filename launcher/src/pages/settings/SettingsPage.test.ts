@@ -246,7 +246,7 @@ describe('a change goes to the store of its source', () => {
       frame_rate: 'unlimited',
       reflex: 'boost',
     })
-    expect(stores.settings.config.launch.dlssPreset).toBe('K')
+    expect(stores.settings.config.launch.dlssPreset).toBe('default')
     await user.click(row().getByRole('radio', { name: 'Series X' }))
     expect(row().getByRole('radio', { name: 'Series X' })).toBeChecked()
     expect(stores.settings.values).toEqual({ mirror_quality: 'low' })

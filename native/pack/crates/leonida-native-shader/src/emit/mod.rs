@@ -106,7 +106,7 @@ mod buffer_tests;
 #[cfg(test)]
 mod cards_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, draws_cables, fences_its_group, halves_meet, rules_for};
+pub use by_hash::{ask_for_the_ray, code_key, draws_cables, fences_its_group, halves_meet, rules_for};
 pub mod sites;
 mod container;
 mod counted;

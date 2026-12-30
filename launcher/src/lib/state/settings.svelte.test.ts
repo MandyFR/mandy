@@ -300,7 +300,7 @@ describe('setGraphicsPreset', () => {
 
     store.setGraphicsPreset('ps5-pro', card)
     await store.flush()
-    expect(store.config.launch).toEqual({ ...before, console: 'series-x', dlssPreset: 'K' })
+    expect(store.config.launch).toEqual({ ...before, console: 'series-x', dlssPreset: 'default' })
     expect(file).toEqual(on)
 
     store.setGraphicsPreset('series-s', card)
@@ -369,8 +369,8 @@ describe('setGraphicsPreset', () => {
     const { store } = setup({}, {}, file)
     store.setGraphicsPreset('ps5-pro', card)
     await store.flush()
-    // The preset, DLSS with its mode and model, 2× with its generator and Reflex; the frame-rate cap is on Display.
-    expect(store.modifiedCount('image')).toBe(7)
+    // The preset, DLSS with its mode, 2× with its generator and Reflex; the frame-rate cap is on Display.
+    expect(store.modifiedCount('image')).toBe(6)
     expect(store.modifiedCount('display')).toBe(1)
     expect(store.modifiedCount('advanced')).toBe(0)
     await store.resetTab('image')
@@ -378,6 +378,22 @@ describe('setGraphicsPreset', () => {
     expect(file).toEqual({})
     expect(store.modifiedCount('image')).toBe(0)
     expect(store.modifiedCount('display')).toBe(0)
+  })
+})
+
+describe('definitions', () => {
+  test('a default that is another with the native engine is shown for the engine chosen', () => {
+    const { definitions } = boot()
+    const { store } = setup(
+      {},
+      { definitions: [{ ...definitions[0]!, defaultDetail: 'off', nativeDefault: 'dlss' }, definitions[1]!] },
+    )
+    const defaults = () => store.definitions.map((d) => d.defaultDetail)
+    expect(defaults()).toEqual(['off', null])
+    store.setLaunch('engine', 'native')
+    expect(defaults()).toEqual(['dlss', null])
+    store.setLaunch('engine', 'usual')
+    expect(defaults()).toEqual(['off', null])
   })
 })
 

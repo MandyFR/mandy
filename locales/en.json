@@ -351,7 +351,7 @@
         "look.start.cores.label": "Processor cores",
         "look.start.display_mode.about": "Fills the screen, or stays in a window. Alt+Enter switches too.",
         "look.start.display_mode.label": "Display mode",
-        "look.start.dlss_preset.about": "The model that rebuilds the picture. M and L ask more of the card than K. Auto takes them only in the fastest modes, on RTX 40 and 50.",
+        "look.start.dlss_preset.about": "The model that rebuilds the picture. Auto takes the sharpest one the card is made for: M on RTX 40 and 50, K on older cards and at native resolution.",
         "look.start.dlss_preset.label": "DLSS model",
         "look.start.ds_connection.about": "For a controller that has both. Auto takes the cable while it is plugged in.",
         "look.start.ds_connection.label": "Cable or Bluetooth",

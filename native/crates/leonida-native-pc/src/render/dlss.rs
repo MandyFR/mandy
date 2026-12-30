@@ -1110,7 +1110,7 @@ mod tests {
     #[test]
     fn a_model_not_chosen_goes_by_the_quality_and_the_card() {
         let letters = |card| DRAWN.map(|render| letter(given(OURS, card, quality(render, OUTPUT))));
-        assert_eq!(CARDS.map(letters), [["K", "K", "K", "M", "L"], ["K", "K", "K", "M", "L"], ["K"; 5], ["K"; 5]], "{CARDS:?}");
+        assert_eq!(CARDS.map(letters), [["K", "M", "M", "M", "L"], ["K", "M", "M", "M", "L"], ["K"; 5], ["K"; 5]], "{CARDS:?}");
     }
 
     #[test]

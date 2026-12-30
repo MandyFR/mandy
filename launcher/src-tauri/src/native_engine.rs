@@ -15,7 +15,6 @@ use crate::{config::Config, process, report_log::time_of, stats::PrepareState};
 /// Asks leonida.exe to play with the native engine (`apps/leonida/src/native.rs`).
 pub const SWITCH: &str = "LEONIDA_NATIVE";
 /// The program its game runs as, two below leonida.exe (`native/apps/game/src/play.rs`, `PROGRAM`).
-#[cfg(any(not(windows), test))]
 pub const GAME: &str = "leonida-native-game.exe";
 /// `LaunchOptions::engine` when PLAY starts it.
 pub const NATIVE: &str = "native";

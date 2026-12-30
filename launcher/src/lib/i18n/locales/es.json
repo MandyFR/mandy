@@ -1927,7 +1927,7 @@
   "settings.upscaling.dlssPreset.hint": "El modelo de NVIDIA que dibuja la imagen. Deja el valor por defecto, salvo para comparar",
   "settings.upscaling.dlssPreset.label": "Preset de renderizado de DLSS",
   "settings.upscaling.dlssPreset.off": "Solo con DLSS",
-  "settings.upscaling.dlssPreset.option.default": "Por defecto (K)",
+  "settings.upscaling.dlssPreset.option.default": "Por defecto (automático)",
   "settings.upscaling.frameWarp.download": "Descargar (1 MB)",
   "settings.upscaling.frameWarp.hint": "Gira cada imagen según tu último movimiento de cámara justo antes de mostrarla. Experimental, desactivado por defecto: actívalo en el juego, F1 › Avanzado.",
   "settings.upscaling.frameWarp.installed": "La DLL de Frame Warp está instalada y verificada.",

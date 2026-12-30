@@ -60,14 +60,41 @@ use crate::title::get;
 const PIECE: u64 = 64 << 10;
 /// The most entries of a table whose words fit into one.
 const MOST_WORDS: u32 = (PIECE / 4) as u32;
-/// Zeros that stand for constants and raw bytes nobody bound.
+/// Zeros that stand for constants and raw bytes nobody bound, where [`nothing`] has no addresses alone.
 const NOTHING: u64 = 1 << 20;
+/// All that 32 bits reach from an address on.
+const REACH: u64 = 4 << 30;
 /// No slot, no place, no value.
 const NONE: u32 = u32::MAX;
 /// Bytes that are written down of what a program that is looked at reads.
 const LOOKED: u64 = 4096;
 /// Entries of a table whose layout does not say how many it has.
 const UNSAID: u32 = 64;
+
+/// What stands for constants and raw bytes nobody bound: on Intel's cards addresses for all that 32 bits reach, and no memory, as in the windows
+/// ([`super::space`]) where nothing lies. What is read there is nought, and what is written is lost. A view by an address alone has no end for the card, and the
+/// converter takes an offset out of all bounds for one just below 2 GiB: behind a buffer of [`NOTHING`] that is somebody else's memory, or none at all, and
+/// the card is lost. (Every other card has real noughts, as before: Radeons are reported to have stopped with addresses alone.)
+fn nothing(device: &ID3D12Device) -> Result<Mapped, String> {
+    if card::intel().is_none() {
+        return Mapped::new(device, NOTHING);
+    }
+    only_addresses(device, REACH).or_else(|| {
+        tracing::warn!("PC renderer: no {} GiB of addresses for what nobody bound; it has {} KiB of noughts", REACH >> 30, NOTHING >> 10);
+        None
+    }).map_or_else(|| Mapped::new(device, NOTHING), Ok)
+}
+
+/// A buffer of so many bytes that has addresses and no memory.
+fn only_addresses(device: &ID3D12Device, bytes: u64) -> Option<Mapped> {
+    let desc = super::space::buffer_desc(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: a plain creation.
+    unsafe { device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) }.ok()?;
+    let resource = made?;
+    // SAFETY: a plain query. (Nobody writes it in place: it has no address for the processor.)
+    Some(Mapped { va: unsafe { resource.GetGPUVirtualAddress() }, resource, cpu: 0, bytes, short: 0 })
+}
 
 /// A list of ours that is being recorded.
 pub(crate) struct Open {
@@ -370,7 +397,7 @@ impl Renderer {
                 signature(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, 12)?,
             ],
             pieces: Blocks::new((views.tables.bytes - WORDS) / PIECE),
-            nothing: Mapped::new(device, NOTHING)?,
+            nothing: nothing(device)?,
             mesh_rest: mesh_rest::pipeline(device),
             kept: Kept::new(space.clone()),
             rays: Rays::new(device, space.mapper())?,

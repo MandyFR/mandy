@@ -210,6 +210,8 @@ export interface Definition {
   launchOnly: boolean
   /** Its choices that the native engine has too; null when the setting does nothing there. */
   native?: string[] | null
+  /** `defaultDetail` with the native engine, where it is another. */
+  nativeDefault?: string | null
 }
 
 /** `native_engine`: the native engine on this PC. */
