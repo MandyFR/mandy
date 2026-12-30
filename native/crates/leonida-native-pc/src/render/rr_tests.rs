@@ -144,12 +144,15 @@ fn what_was_told_becomes_the_guides_of_the_picture_it_fits() {
     fill(&gpu, &depth, DXGI_FORMAT_R32_TYPELESS, 4, |_, _| 0.01f32.to_bits());
     let mut guides = None;
     let _one = held(&ONE);
-    let mut motion = None;
-    gpu.run(|l| {
-        let (made, moves) = super::guides(&gpu.device, l, &found, SIZE, &Before { view: None, scale: [1.0; 2], traced: None }).unwrap();
-        (guides, motion) = (Some(made), moves);
-    });
-    assert!(found.exact && motion.is_some());
+    let mut moves = [false; 2];
+    // (Without the camera before this one nobody says how mirrored light moves.)
+    for (before, moves) in [None, Some(&found.view)].into_iter().zip(&mut moves) {
+        gpu.run(|l| {
+            let (made, motion) = super::guides(&gpu.device, l, &found, SIZE, &Before { view: before, scale: [1.0; 2], traced: None }).unwrap();
+            (guides, *moves) = (Some(made), motion.is_some());
+        });
+    }
+    assert!(found.exact && moves == [false, true]);
     let read = |t: &ID3D12Resource, format: DXGI_FORMAT, bytes: u32| {
         let buffer = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, (PITCH * SIZE[1]).into(), D3D12_RESOURCE_FLAG_NONE);
         gpu.copy_rows(t, &buffer, format, SIZE, PITCH, false);

@@ -2128,10 +2128,8 @@ impl Recorder {
             self.r.why("a draw or dispatch without the engine's layout");
             return false;
         };
-        for i in 0..4 {
-            // SAFETY: the caller's.
-            unsafe { self.table(pipe, n, i, &roots) };
-        }
+        // SAFETY: the caller's.
+        unsafe { self.tables_of(pipe, n, &roots) };
         // SAFETY: the caller's.
         if self.r.rays.waits() && unsafe { self.traces_unbuilt(n, &roots, &made.plan) } {
             return false;
@@ -2188,6 +2186,28 @@ impl Recorder {
                 (_, Kind::Unordered) => list.SetComputeRootUnorderedAccessView(param, value),
                 (_, Kind::Views) => list.SetComputeRootDescriptorTable(param, handle),
             }
+        }
+    }
+
+    /// Brings the tables of a pipe up to date, for one who asks what is in them ([`Self::says`]) before the work itself is given them. (Till then they are
+    /// those of the work before.)
+    ///
+    /// # Safety
+    /// As [`Self::says`].
+    pub(super) unsafe fn tables_now(&mut self, pipe: Pipe) {
+        // SAFETY: the caller's.
+        unsafe {
+            if let Some(roots) = pipe.roots(self.ctx) {
+                self.tables_of(pipe, usize::from(pipe != Pipe::Graphics), &roots);
+            }
+        }
+    }
+
+    /// Brings all four tables of a pipe up to date.
+    unsafe fn tables_of(&mut self, pipe: Pipe, n: usize, roots: &Roots) {
+        for i in 0..4 {
+            // SAFETY: the caller's.
+            unsafe { self.table(pipe, n, i, roots) };
         }
     }
 

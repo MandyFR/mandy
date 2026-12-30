@@ -29,6 +29,7 @@ mod cached;
 mod carry;
 pub(crate) mod canvas;
 mod card;
+mod clean;
 pub(crate) mod clock;
 pub(crate) mod compiled;
 mod crash;

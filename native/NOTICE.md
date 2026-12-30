@@ -872,6 +872,7 @@ The lines of the first commit that named somebody, with their numbers there. The
 
 `crates/leonida-native-pc/src/render/pipelines.rs`
 
+- Keeping compute pipelines when RAM is short (`turn`): after another port (commit `3d4e9305`, by recompdev).
 - 925: card for good; on RX 7000 cards it runs. Car windows may look darker without. (From VODKA, GPL-3.0-or-later: VGLALALA.)
 - Programs left out by name (`leave_out.rs`): that this engine should have the classic one's switch is after Clancy (`42beccd`, ka1qux, GPL-3.0-or-later).
 - The pass before a car lamp's lens left out on AMD's cards (`LAMP_LENS`, and `AMD_LENS_PREPASS` in `../crates/leonida-gpu/src/pipeline/make.rs`): from Clancy (`751ec939`, ka1qux, GPL-3.0-or-later).
@@ -1681,6 +1682,14 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After Tequila (its request 288, GPL-3.0-or-later): `d85c28a1` by BadmanMassive, `8c3b142d` by dliedke, `98b63de7` by schema-naps.
 
+`../apps/leonida/src/early_heap.rs` and `../crates/leonida-loader/src/title_faults.rs` (`nameless`)
+
+- After Darner (`frame_pools.rs`) by way of LarpSandwich Native (MochaMishu, `engine/early.rs`) and Tequila (`6c821b9a`), GPL-3.0-or-later.
+
+`../apps/leonida/src/old_page.rs` and `../crates/leonida-loader/src/title_faults.rs` (`part`)
+
+- After PengVIn (`789ee140`, `2aba0df3`, GPL-3.0-or-later), by way of Suspect Native 3.1.1 (DKSus17) and Tequila (`b8632e4d`).
+
 `crates/leonida-native-formats/src/xma.rs` (the quantisation step in `subframe`)
 
 - From vodka-continued (`0288403d`, Sinkleberg, GPL-3.0-or-later): a last piece of the step's extension that ends with the frame is read, and none is
@@ -1708,3 +1717,18 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After Tequila 1.0.0 (its `native/crates/tequila-pc`: `engine/pt`, `engine/pt_plants.rs`, `render/pt`, `shaders/pt`), adapted there from larp-more-better v0.9.0,
   GPL-3.0-or-later. Taken over: contact, the reflections' distances, the sun's shadow with leaves and clouds, the light that bounces, and all plants with the wind.
+
+`apps/leonida/src/in_place.rs` (both engines)
+
+- After [EngineHook](https://git.gtahub.st/system/EngineHook-archive) 3.2.0 (GPL-3.0-or-later), by the EngineHook authors: the plain fill of the lists of batches, the
+  sound's two flags, a block for each open file, and the threads of the queue that makes pipelines (their `batch_list_fill`, `sound_flags`, `file_handles`, `job_workers`).
+- After PengVIn (its `job_workers.rs`, GPL-3.0-or-later), by way of [larpcity/larp](https://git.larpcity.xyz/larpcity/larp) 1.4.1: the worker that says it sleeps first.
+
+`crates/leonida-loader/src/title_faults.rs` (both engines)
+
+- After [larpcity/larp](https://git.larpcity.xyz/larpcity/larp) 1.4.1 (GPL-3.0-or-later): the places `collector` and `helper`; the second is WingVIn's first.
+
+`crates/leonida-native-pc/src/render/fsr_car.rs` (FSR's car and its shadow)
+
+- Uses the seven passes of Stable's `crates/leonida-gpu/src/fgcar.hlsl`, first added in `eb2d1eee50`. Stable credits an earlier GPL-3.0-or-later
+  port for the stencil values, the chase camera's anchor and the shadow treatment.

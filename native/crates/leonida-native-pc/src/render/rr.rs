@@ -789,7 +789,8 @@ pub(super) fn light(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, co
     }
 }
 
-/// The last of them, behind the others.
+/// The last of them, behind the others. None without the camera of the picture right before this one: told that nothing moved, the library kept every
+/// smooth reflection where it was for a frame, and it jumped with the next. It goes by how far the rays went then.
 #[allow(clippy::too_many_arguments)]
 fn moves(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, found: &Found, render: [u32; 2], before: &Before, guides: &Guides, reflector: Option<&ID3D12Resource>, all: &mut Made) -> Result<Option<ID3D12Resource>, String> {
     if all.motion.is_none() {
@@ -804,8 +805,12 @@ fn moves(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, found: &Found
     let done = motion::record(device, list, &from, &found.view, before.view, before.scale, &to, render);
     turn(list, &to, Is::Written, Is::Home);
     done?;
+    // (Recorded all the same: what stands where now is what the next picture's is held against.)
+    if before.view.is_none() {
+        return Ok(None);
+    }
     has("how mirrored light moves");
-    if found.hits != 0 && before.view.is_some() {
+    if found.hits != 0 {
         has("how mirrored things move by themselves");
     }
     Ok(Some(to))

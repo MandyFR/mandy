@@ -1448,6 +1448,8 @@ impl LiveStore {
         *raw = text;
         self.unread.store(false, Release);
         *self.wrong.lock().unwrap_or_else(|e| e.into_inner()) = not_understood(wrong);
+        // (The pilot's are read where `actions` has them bound: [`crate::controls_ini::follow`] binds them first.)
+        let (on_foot, at_the_wheel, in_the_air) = (bound_keys_of(&b), driving_keys_of(&b), pilot_keys_of(&b));
         let mut snapshot = self.bindings.lock().unwrap_or_else(|e| e.into_inner());
         if b.aim.sensitivity != snapshot.aim.sensitivity {
             crate::mouselook::set_sensitivity(b.aim.sensitivity.unwrap_or(DEFAULT_AIM_SENSITIVITY));
@@ -1457,6 +1459,8 @@ impl LiveStore {
         crate::vehicle::set_auto_center_mode(b.vehicle.auto_center);
         *snapshot = Arc::new(b);
         CONFIG_REV.fetch_add(1, Release);
+        // (The pictures of the keys on the screen.)
+        leonida_native_game::prompts::change_keys(on_foot, at_the_wheel, in_the_air);
     }
 }
 
@@ -2347,7 +2351,10 @@ fn eval_pad(
     // while keeping steering, throttle and brake available.
     let driving_buttons = driving && !radial_wheel;
     let driving_shortcuts = driving_buttons && !cinematic && !quick_nav_held;
-    let horn_active = driving_shortcuts && b.horn != 0;
+    let horn_active = driving_buttons && !quick_nav_held && b.horn != 0;
+    // The cinematic camera asks to hold B (Auto Drive): a Ctrl that is B keeps its button there, and leans only on the road. (The usual engine's rule.)
+    let is_ctrl = |vk: u8| matches!(vk, 0x11 | 0xA2 | 0xA3);
+    let ctrl_goes_back = cinematic && b.buttons.iter().any(|&(vk, bit)| is_ctrl(vk) && bit == B);
     let handbrake_active = driving_shortcuts && seat == Seat::Driver && b.handbrake != 0;
     let piloting = flying && !quick_nav_held && !wheel_in_flight;
     let yaw_left_vk = if piloting { b.aircraft_yaw_left } else { 0 };
@@ -2384,7 +2391,7 @@ fn eval_pad(
         .buttons
         .iter()
         .filter(|&&(vk, bit)| {
-            !(driving_buttons && lean_key(vk))
+            !(driving_buttons && lean_key(vk) && !(ctrl_goes_back && is_ctrl(vk)))
                 && !(horn_active && vk == b.horn)
                 && !(handbrake_active && vk == b.handbrake)
                 && !(yaw_left_vk != 0 && vk == yaw_left_vk)
@@ -2469,6 +2476,8 @@ fn eval_pad(
         if cinematic {
             left_trigger = left_trigger.max(move_down);
             right_trigger = right_trigger.max(move_up);
+            // (The horn: nothing else is one of these there.)
+            buttons |= vehicle_actions;
         } else {
             let aim = b.native_actions.vehicle_aim;
             let vehicle_held = |vk| !driving_key(vk) && held(vk);
@@ -2502,7 +2511,7 @@ fn eval_pad(
                 && [left, right].into_iter().any(|vk| !driving_key(vk) && key_held(keys, vk))
         };
         let lean_fwd = u8::from(lean_held(0x10, 0xA0, 0xA1)) as f32;
-        let lean_back = u8::from(lean_held(0x11, 0xA2, 0xA3)) as f32;
+        let lean_back = u8::from(!ctrl_goes_back && lean_held(0x11, 0xA2, 0xA3)) as f32;
         let lean = lean_fwd - lean_back;
         // In Cinematic / scripted vehicle cameras, let W/S also drive left_y when
         // Shift/Ctrl are not held so scripted vehicle minigames keep W/S on Left Stick.
@@ -2724,7 +2733,8 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
     let phone_up = phone != Phone::Away;
     let held = |vk: u8| !phones(phone, flies, vk) && held(vk);
     let [drags_left, drags_right] = if ui == UiMode::None && !unlocked { crate::actions::drags(held) } else { [false; 2] };
-    let rs_mouse_held = ui == UiMode::None && (drags_left || drags_right || manual_stick_held(b, unlocked, held));
+    let manual = ui == UiMode::None && manual_stick_held(b, unlocked, held);
+    let rs_mouse_held = ui == UiMode::None && (drags_left || drags_right) || manual;
 
     // The title's look takes the mouse 1:1 in the world; on its menus (or when
     // unlocked with F6) the cursor is free. On the weapon wheel (`Tab`), while
@@ -2738,6 +2748,8 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
     crate::mouselook::set_right_stick_override(rs_mouse);
     let true_cinematic = crate::vehicle::is_true_cinematic_camera_active();
     let context = crate::native_actions::right_stick_context(|| actual_seat);
+    // With `RightStickMouse` the keys in a vehicle are those on foot. A key that only has the mouse place a stick leaves them to the wheel, but in a puzzle.
+    let as_on_foot = rs_mouse_held && (manual || actual_seat == Seat::None || context == StickContext::Minigame);
     let radio = in_world && !unlocked && !phone_up && context == StickContext::Radio;
     let radio_buttons = if radio { on_radio(held) } else { 0 };
     let held = |vk: u8| !(radio && matches!(vk, WHEEL_UP | WHEEL_DOWN)) && held(vk);
@@ -2821,7 +2833,7 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
     let any_cinematic = crate::vehicle::is_cinematic_camera_active();
     let minigame_override = rs_mouse_held || context == StickContext::Minigame;
     let seat = control_seat(
-        actual_seat, crate::vehicle::keyboard_driving(), force_on_foot_mode() || rs_mouse_held, context,
+        actual_seat, crate::vehicle::keyboard_driving(), force_on_foot_mode() || as_on_foot, context,
     );
     let driving = matches!(seat, Seat::Driver | Seat::BoatDriver);
     let cinematic = driving && any_cinematic;
@@ -2830,13 +2842,13 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
 
     let quick_nav = b.buttons.iter().any(|&(vk, bit)| bit == DOWN && vk != 0 && held(vk));
     let gameplay = in_world && !radial_wheel && !quick_nav && !phone_up
-        && (actual_seat == Seat::None || rs_mouse_held) && crate::vehicle::in_world();
+        && (actual_seat == Seat::None || as_on_foot) && crate::vehicle::in_world();
     let foot_gameplay = gameplay && actual_seat == Seat::None;
     let mode = TriggerMode::select(
         gameplay && !unlocked && context != StickContext::Radio,
         actual_seat,
         if foot_gameplay { crate::native_actions::trigger_context() } else { TriggerContext::Idle },
-        rs_mouse_held,
+        as_on_foot,
     );
     let paired = mode.paired();
     m.triggers.step(now, mode, [aiming, b.axes[1].iter().copied().any(&held)], mode.trim(b, held));
@@ -3081,6 +3093,17 @@ fn focus_click(message: u32, wparam: usize, lparam: isize) -> bool {
     }
 }
 
+/// The mouse's speed as the player's file has it, which counts in times of what is usual. (`bindings.ini` alone would have it until the next start.)
+pub(crate) fn kept_sensitivity(rad: f32) -> crate::Asked {
+    let times = format!("{:.3}", rad / DEFAULT_AIM_SENSITIVITY);
+    crate::Asked::Keep("sensitivity", times)
+}
+
+/// The same for how a vehicle's camera turns back, in the words of that file.
+pub(crate) fn kept_auto_center(mode: AutoCenterMode) -> crate::Asked {
+    crate::Asked::Keep("vehicle_auto_center", if mode == AutoCenterMode::On { "1" } else { mode.as_str() }.to_owned())
+}
+
 /// The window's messages: mouse buttons and the wheel noted, and the cursor
 /// hidden over the client area while the look holds it. Every message but a
 /// hidden cursor's goes on to the window.
@@ -3154,6 +3177,7 @@ pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: usize, lparam: is
                     0x77 /* VK_F8 */ if crate::vehicle::auto_center_hook_active() => {
                         let next = crate::vehicle::cycle_auto_center();
                         let _ = set_vehicle_auto_center_mode(next);
+                        crate::ask(kept_auto_center(next));
                         crate::tell(&format!("Vehicle camera auto-center: {}", next.as_str()));
                     }
                     0xDB | 0xDD if crate::mouselook::captured() => {
@@ -3163,6 +3187,7 @@ pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: usize, lparam: is
                                 tracing::info!(aim_sensitivity = aim_sensitivity(), "mouse and keyboard: AimSensitivity adjusted");
                                 // (Counted as an earlier port does: 1 is what is usual.)
                                 crate::tell(&format!("Mouse sensitivity {:.2}", aim_sensitivity() / DEFAULT_AIM_SENSITIVITY));
+                                crate::ask(kept_sensitivity(aim_sensitivity()));
                             }
                             Err(error) => tracing::warn!(%error, "mouse and keyboard: could not save AimSensitivity"),
                         }
@@ -3188,6 +3213,8 @@ pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: usize, lparam: is
     None
 }
 
+#[cfg(test)]
+mod a_drag;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3237,6 +3264,9 @@ mod tests {
         // The numbers of settings are no keys.
         let settings = [("profile", "custom"), ("dpad_up", "Up, T"), ("interact", "none"), ("keyboard_driving", "1"), ("sensitivity", "2"), ("vehicle_auto_center", "3"), ("gas_rise_ms", "4")];
         assert_eq!(cross(&settings), ["Up, T, 1", "Down, 2", "Left, 3", "Right, 4"]);
+        // Nor is that of any line nobody here takes a key from, whoever wrote it.
+        let others = [("profile", "custom"), ("dpad_up", "Up"), ("interact", "none"), ("lmb_melee", "1"), ("ads_sensitivity", "2"), ("a_line_of_tomorrow", "3")];
+        assert_eq!(cross(&others), ["Up, 1", "Down, 2", "Left, 3", "Right, 4"]);
     }
 
     #[test]
@@ -3249,6 +3279,28 @@ mod tests {
         assert_eq!([pad(b'W', true).right_trigger > 0.0, pad(b'S', true).left_trigger > 0.0, pad(b'A', true).left_x < 0.0], [true; 3]);
         assert_eq!([pad(0x11, true).buttons, pad(0x20, true).buttons], [B, A], "back and select");
         assert_eq!(pad(0x11, false).buttons, 0, "it leans without the phone");
+    }
+
+    /// The game's cinematic camera asks to hold B (Auto Drive), which Classic has on Ctrl: it is B there and leans nobody, and the horn sounds as on the road.
+    /// A Ctrl that is no B leans on.
+    #[test]
+    fn in_the_cinematic_camera_ctrl_goes_back_and_the_horn_sounds() {
+        let does = |b: &Bindings, vks: &[u8], seat, cinematic, wheel| {
+            let keys = ks(vks);
+            let pad = eval_pad(b, |vk| key_held(keys, vk), keys, seat, cinematic, wheel, UiMode::None, PadState::default(), 0, [0.0; 2], GameplayControls::default());
+            (pad.buttons, pad.left_y)
+        };
+        let classic = parse("MoveUp = W\nMoveDown = S\nA = Space, Enter\nB = Ctrl, Backspace\nLS = Shift\nHorn = G\nHandbrake = Space\n").unwrap();
+        for seat in [Seat::Driver, Seat::BoatDriver] {
+            assert_eq!(does(&classic, &[0xA2], seat, true, false), (B, 0.0), "{seat:?}");
+            assert_eq!(does(&classic, &[0xA3, b'W'], seat, true, false), (B, 1.0), "{seat:?}: the gas goes with it");
+            assert_eq!(does(&classic, &[0xA0], seat, true, false), (0, 1.0), "{seat:?}: Shift leans");
+            assert_eq!([b'G', 0x20].map(|vk| does(&classic, &[vk], seat, true, false).0), [LEFT_STICK, A], "{seat:?}: the horn, and Space");
+            assert_eq!([0xA2, b'G'].map(|vk| does(&classic, &[vk], seat, false, false)), [(0, -1.0), (LEFT_STICK, 0.0)], "{seat:?}: on the road as before");
+            assert_eq!(does(&classic, b"G", seat, true, true).0, 0, "{seat:?}: a wheel has its own buttons");
+        }
+        let modern = parse("MoveUp = W\nMoveDown = S\nA = Shift, Enter\nB = R, Backspace\nLS = Ctrl\nHorn = none\n").unwrap();
+        assert_eq!(does(&modern, &[0xA2], Seat::Driver, true, false), (0, -1.0));
     }
 
     #[test]
@@ -3436,6 +3488,30 @@ mod tests {
         }
         std::fs::remove_file(ini).unwrap();
         None
+    }
+
+    /// A key changed in F1 is one of the pictures' keys at once, on foot, at the wheel and in the pilot's seat: they are told with nobody's help.
+    #[test]
+    fn a_changed_key_reaches_the_pictures() {
+        use leonida_native_game::prompts::{change_keys, use_bound_keys};
+        if alone_with_bindings(concat!(module_path!(), "::a_changed_key_reaches_the_pictures"), false).is_none() {
+            return;
+        }
+        let keys = || load_bindings().map(|b| (bound_keys_of(&b), driving_keys_of(&b), pilot_keys_of(&b))).unwrap();
+        let follow = |lines: &str| crate::controls_ini::follow(&format!("profile = custom\nkeyboard_driving = 1\nmove_up = W\nmove_down = S\n{lines}")).unwrap();
+        follow("reload = Ctrl\nhorn = G\nflight_gear = G\n");
+        // (As the start gives them: this one gives those at the wheel and in the air too.)
+        assert!(use_bound_keys(bound_keys()));
+        let start = keys();
+        assert!(!change_keys(start.0.clone(), start.1.clone(), start.2.clone()), "those of the start");
+        for lines in ["reload = K\nhorn = G\nflight_gear = G\n", "reload = K\nhorn = N\nflight_gear = G\n", "reload = K\nhorn = N\nflight_gear = J\n"] {
+            let before = keys();
+            follow(lines);
+            let now = keys();
+            assert!(now != before && now.0 != now.1 && now.1 != now.2 && now.0 != now.2, "{lines}");
+            assert!(!change_keys(now.0, now.1, now.2), "{lines}: the pictures have other keys than the game");
+        }
+        assert!(change_keys(start.0, start.1, start.2), "and those of the start are others by now");
     }
 
     /// Nobody can read the player's file when the game starts: it is played with the usual keys, nothing is written to it, and it counts as soon as it

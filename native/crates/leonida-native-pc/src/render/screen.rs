@@ -1081,9 +1081,9 @@ impl Chain {
 
 impl Out {
     /// Whether a present goes past the screen's refresh. Pictures larger than the screen the window is on now are left to the desktop, which makes them
-    /// smaller.
+    /// smaller. With a VSync chosen none goes past it: a present that a thread of ours or Streamline sees to waits for none itself, and tore.
     fn past_refresh(&self) -> bool {
-        self.tears && !window::larger_than_screen(self.size)
+        self.tears && refresh::interval() == 0 && !window::larger_than_screen(self.size)
     }
 
     /// `paced`: a thread of ours or Streamline sees to the time, and nobody waits here.

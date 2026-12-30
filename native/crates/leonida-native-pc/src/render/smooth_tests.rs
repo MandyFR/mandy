@@ -293,34 +293,60 @@ fn a_distance_that_is_no_number_is_not_evened_out_with_the_sky() {
 
 // ---- Double glass --------------------------------------------------------------------------------------------------------------------------
 
-/// The layer of glass after two frames of a piece of it (the first only finds what there is), and whether there was double glass.
-fn after_two_frames(gpu: &Gpu, all: &Textures, of: &dyn Fn(u32, u32) -> (u32, f32)) -> (Vec<(u32, f32)>, bool) {
-    const SIZE: [u32; 2] = [60, 34];
-    let layer = made(all, 0x100, SIZE, 17);
-    assert!(panes::fits(&layer).is_ok() && panes::fits(&made(all, 0x200, SIZE, 41)).is_err());
-    let format = DXGI_FORMAT(layer.format as i32);
-    let rows: Vec<u8> = (0..SIZE[1])
+/// Size of a layer of glass here.
+const GLASS: [u32; 2] = [60, 34];
+
+/// What such a layer is described with, as [`made`] does.
+pub(in crate::render) const LAYER_OF_GLASS: [u32; 14] = [3, 0, 0, 0, GLASS[0], 0, GLASS[1], 1 | 1 << 16, 17, 1, 0, 0, 5, 0];
+
+/// Draws glass into its layer: which way it faces, and its depth.
+pub(in crate::render) fn draw_glass(gpu: &Gpu, layer: &Tex, of: &dyn Fn(u32, u32) -> (u32, f32)) {
+    let rows: Vec<u8> = (0..GLASS[1])
         .flat_map(|y| {
-            let mut row: Vec<u8> = (0..SIZE[0]).map(|x| of(x, y)).flat_map(|(way, depth)| [way.to_le_bytes(), depth.to_le_bytes()].concat()).collect();
+            let mut row: Vec<u8> = (0..GLASS[0]).map(|x| of(x, y)).flat_map(|(way, depth)| [way.to_le_bytes(), depth.to_le_bytes()].concat()).collect();
             row.resize(PITCH as usize, 0);
             row
         })
         .collect();
-    let [from, back] = [(); 2].map(|()| committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, rows.len() as u64, D3D12_RESOURCE_FLAG_NONE));
+    let from = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, rows.len() as u64, D3D12_RESOURCE_FLAG_NONE);
     gpu.write_buffer(&from, 0, &rows);
+    gpu.copy_rows(&layer.resource, &from, DXGI_FORMAT(layer.format as i32), GLASS, PITCH, true);
+}
+
+/// What is in such a layer, row by row.
+pub(in crate::render) fn glass_drawn(gpu: &Gpu, layer: &Tex) -> Vec<(u32, f32)> {
+    let len = u64::from(PITCH * GLASS[1]);
+    let back = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, len, D3D12_RESOURCE_FLAG_NONE);
+    gpu.copy_rows(&layer.resource, &back, DXGI_FORMAT(layer.format as i32), GLASS, PITCH, false);
+    let bytes = gpu.read_buffer(&back, 0, len);
+    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let texel = |x: u32, y: u32| (y * PITCH + 8 * x) as usize;
+    (0..GLASS[1]).flat_map(|y| (0..GLASS[0]).map(move |x| texel(x, y))).map(|at| (word(at), f32::from_bits(word(at + 4)))).collect()
+}
+
+/// Two panes half a degree apart, as a chessboard, with a mark above the direction.
+pub(in crate::render) fn two_panes(x: u32, y: u32) -> (u32, f32) {
+    let turned = |by: f32| direction([by.sin(), 0.3, -by.cos()]) | 0x4000_0000;
+    if (x + y) % 2 == 0 { (turned(0.4), 0.01098) } else { (turned(0.409), 0.01097) }
+}
+
+/// No glass was ever seen.
+pub(in crate::render) fn no_glass_yet() {
     panes::forget();
+}
+
+/// The layer of glass after two frames of a piece of it (the first only finds what there is), and whether there was double glass.
+fn after_two_frames(gpu: &Gpu, all: &Textures, of: &dyn Fn(u32, u32) -> (u32, f32)) -> (Vec<(u32, f32)>, bool) {
+    let layer = all.of(0x100, &LAYER_OF_GLASS).unwrap();
+    assert!(panes::fits(&layer).is_ok() && panes::fits(&made(all, 0x200, GLASS, 41)).is_err());
+    no_glass_yet();
     let mut found = [true; 2];
     for found in &mut found {
-        gpu.copy_rows(&layer.resource, &from, format, SIZE, PITCH, true);
+        draw_glass(gpu, &layer, of);
         gpu.run(|list| *found = panes::record(&gpu.device, list, &layer).unwrap());
     }
     assert!(!found[0], "nothing is known in the first frame");
-    gpu.copy_rows(&layer.resource, &back, format, SIZE, PITCH, false);
-    let bytes = gpu.read_buffer(&back, 0, rows.len() as u64);
-    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-    let texel = |x: u32, y: u32| (y * PITCH + 8 * x) as usize;
-    let is = (0..SIZE[1]).flat_map(|y| (0..SIZE[0]).map(move |x| texel(x, y))).map(|at| (word(at), f32::from_bits(word(at + 4)))).collect();
-    (is, found[1])
+    (glass_drawn(gpu, &layer), found[1])
 }
 
 #[test]

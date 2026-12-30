@@ -8,7 +8,10 @@
 //! The library changes the picture's and the place's states by barriers of the older kind. Between those and ours a texture has to be at home, or
 //! Direct3D's debug layer complains: so all of them are given to it, and taken back, by the older kind here ([`old`]). From an earlier port's `fsrfg.rs`
 //! (GPL-3.0-or-later).
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, Once};
+
+#[path = "fsr_car.rs"]
+mod car;
 
 use super::super::dlssg::For;
 use super::super::generate::{self, Copies, Inputs, Said, View};
@@ -166,6 +169,8 @@ pub(in super::super) struct Generation {
     /// The next frame's number.
     next: AtomicU64,
     distances: Mutex<Distances>,
+    car: Mutex<car::Correction>,
+    car_enabled: bool,
 }
 
 /// A frame's depth as the camera of the frame before saw it, which is what the library takes it for (`shaders/earlier_depth.hlsl`): with a frame's
@@ -342,6 +347,11 @@ pub(in super::super) struct Work<'a> {
     pub(in super::super) bright: bool,
 }
 
+fn car_enabled(amd: bool, provider: &str) -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| leonida_core::switch::on_by_default("LEONIDA_NATIVE_FG_CAR_FIX"));
+    amd && provider.trim_start().starts_with("3.") && *ON
+}
+
 impl Generation {
     /// `ditto`: by DittoSR's library and not AMD's.
     pub(in super::super) fn new(device: &ID3D12Device, of: For, marks: u32, ditto: bool) -> Result<Generation, String> {
@@ -359,7 +369,6 @@ impl Generation {
         if said != 0 || context.is_null() {
             return Err(format!("FSR refuses {of:?}, marks {marks:#x} ({said})"));
         }
-        let made = Generation { library, context: context as usize, format: of.format, size: of.size, next: AtomicU64::new(0), distances: Mutex::default() };
         let (mut provider, mut bytes) = (Provider { header: alone(PROVIDER), id: 0, name: std::ptr::null() }, [0u64; 2]);
         let mut memory = Memory { header: alone(MEMORY), bytes: &mut bytes };
         // SAFETY: the context just made, and places for the answers.
@@ -368,6 +377,16 @@ impl Generation {
             (library.query)(&mut context, &mut provider.header) == 0
         };
         let name = text(if named { provider.name } else { std::ptr::null() });
+        let made = Generation {
+            library,
+            context: context as usize,
+            format: of.format,
+            size: of.size,
+            next: AtomicU64::new(0),
+            distances: Mutex::default(),
+            car: Mutex::default(),
+            car_enabled: car_enabled(FSR.get().is_some_and(|amd| std::ptr::eq(amd, library)), &name),
+        };
         tracing::info!("frame generation: FSR's is made for {of:?}, marks {marks:#x}: {name}, {} MB of the card's memory", bytes[0] >> 20);
         Ok(made)
     }
@@ -377,7 +396,7 @@ impl Generation {
     /// # Safety
     /// `list` is open; the textures are at home, where they are left, and live, as does this, until the list has run.
     pub(in super::super) unsafe fn record(&self, list: &ID3D12GraphicsCommandList7, work: &Work) -> Result<(), String> {
-        let earlier = self.distances(list, work);
+        let earlier = self.corrected_inputs(list, work);
         let copies = &work.inputs.copies;
         let [depth, vectors] = earlier.as_ref().map_or([&copies.depth, &copies.vectors], |[depth, vectors]| [depth, vectors]);
         let (home, read, written) = (D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -392,6 +411,25 @@ impl Generation {
             old(list, &reads, read, home);
             done
         }
+    }
+
+    fn corrected_inputs(&self, list: &ID3D12GraphicsCommandList7, work: &Work) -> Option<[ID3D12Resource; 2]> {
+        // This leaves the prepared textures at COMMON and saves the picture for the next frame.
+        let prepared = self.distances(list, work);
+        if self.car_enabled {
+            let mut car = self.car.lock().unwrap_or_else(|e| e.into_inner());
+            match car.record(list, work, prepared.as_ref()) {
+                Ok(Some(corrected)) => return Some(corrected),
+                Ok(None) => {}
+                Err(why) => {
+                    static FAILED: Once = Once::new();
+                    FAILED.call_once(|| {
+                        tracing::warn!("frame generation: FSR car correction unavailable: {why}")
+                    });
+                }
+            }
+        }
+        prepared
     }
 
     /// Records the frame's depth as it was for the camera before, and its movements with those of shadows, at home. None: there was no such camera, or

@@ -2292,7 +2292,7 @@
   "settings.paths.section.engine": "Engine",
   "settings.paths.engine.option.native": "Nativ (experimentell)",
   "settings.paths.engine.option.usual": "Stabil",
-  "native.cost": "Der erste Start bereitet das Spiel für Ihre Karte vor: 23 Minuten auf unserer RTX 4070 Laptop. Er belegt etwa 4 GB und verlangt 11 GB freien Platz. Ein neuer Grafiktreiber lässt einen Teil davon neu erstellen.",
+  "native.cost": "Der erste Start bereitet das Spiel für Ihre Karte vor: 23 Minuten auf unserer RTX 4070 Laptop. Er belegt etwa 5 GB, beim Spielen bis zu 7, und verlangt 11 GB freien Platz. Ein neuer Grafiktreiber lässt einen Teil davon neu erstellen.",
   "native.crashed": "Die native Engine wurde unerwartet beendet",
   "native.not_responding": "Windows hat das Spiel beendet, weil es nicht mehr reagierte (0xCFFFFFFF). Die native Engine wird noch erprobt: Senden Sie den Bericht und spielen Sie so lange mit der stabilen Engine.",
   "native.lacks": "Sie läuft mit jeder Version besser, und fast alle Einstellungen des F1-Menüs sind da. Sie ist noch experimentell: Wenn etwas nicht klappt, senden Sie einen Bericht.",

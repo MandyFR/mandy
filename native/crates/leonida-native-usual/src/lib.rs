@@ -166,6 +166,7 @@ pub unsafe fn install(base: usize, host: Host) {
     for place in [
         jobpool::install,
         pool_take::install,
+        in_place::install,
         child_guard::install,
         late_unsubscribe::install,
         slot_pools::install,
@@ -181,6 +182,8 @@ pub unsafe fn install(base: usize, host: Host) {
         cutscene_question::install,
         many_doors::install,
         no_model::install,
+        old_page::install,
+        early_heap::install,
         sound_effects::install,
         lists_of_returns::install,
         vehicle_search::install,

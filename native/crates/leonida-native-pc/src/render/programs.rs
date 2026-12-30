@@ -13,7 +13,7 @@ use super::card::{self, Radeon};
 use super::created;
 use super::desc::Pipeline;
 use super::fast::Map;
-use super::leave_out::{self, LeaveOut};
+use super::leave_out::LeaveOut;
 use super::light;
 use super::pipelines::{KEPT, Made, Pipelines};
 use super::slow::{self, On};
@@ -35,7 +35,7 @@ pub(crate) struct Program {
     pub(crate) sample_mask: u32,
     /// Which of the passes a player can leave out it is of ([`light::part_of`]).
     light: u8,
-    /// One of its programs is among those somebody has left out ([`leave_out`]).
+    /// One of its programs is among those somebody has left out ([`leave_out`](super::leave_out)).
     unwanted: bool,
     /// What of ours follows it while rays find nothing.
     pub(crate) role: Option<super::recorder::estimate::Role>,
@@ -105,7 +105,7 @@ pub(crate) struct Programs {
     drawn: Option<Drawn>,
     pub(crate) counts: Counts,
     failed: Mutex<Vec<String>>,
-    leave_out: &'static LeaveOut,
+    leave_out: Arc<LeaveOut>,
 }
 
 #[derive(Default)]
@@ -143,7 +143,8 @@ impl Program {
 
 impl Programs {
     pub(crate) fn new(pipelines: Pipelines, describe: Describe, wait: Duration) -> Programs {
-        Programs { pipelines, has_raw: Box::new(|_| false), describe, by_object: RwLock::default(), wait, drawn: None, counts: Counts::default(), failed: Mutex::default(), leave_out: leave_out::asked() }
+        let leave_out = pipelines.leave_out();
+        Programs { pipelines, has_raw: Box::new(|_| false), describe, by_object: RwLock::default(), wait, drawn: None, counts: Counts::default(), failed: Mutex::default(), leave_out }
     }
 
     /// With the raw forms of `pack`.
@@ -153,7 +154,7 @@ impl Programs {
 
     /// Without the programs of `list`.
     #[cfg(test)]
-    pub(super) fn without(self, list: &'static LeaveOut) -> Programs {
+    pub(super) fn without(self, list: Arc<LeaveOut>) -> Programs {
         Programs { leave_out: list, ..self }
     }
 
@@ -248,7 +249,7 @@ impl Programs {
     }
 
     /// The pipeline to draw with now. `None`: not yet, or never (counted), or the player or whoever looks for
-    /// something ([`leave_out`]) wants none of it.
+    /// something ([`leave_out`](super::leave_out)) wants none of it.
     pub(crate) fn ready<'a>(&self, p: &'a Program, quad: bool) -> Option<&'a Arc<Made>> {
         if light::left_out(p.light) {
             return None;

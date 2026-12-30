@@ -31,7 +31,7 @@ pub(crate) fn ask_water(on: bool) {
     WATER.store(on, Relaxed);
 }
 
-fn held<T>(lock: &'static Mutex<T>) -> MutexGuard<'static, T> {
+pub(super) fn held<T>(lock: &'static Mutex<T>) -> MutexGuard<'static, T> {
     lock.lock().unwrap_or_else(|e| e.into_inner())
 }
 

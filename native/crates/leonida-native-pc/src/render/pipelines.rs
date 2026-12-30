@@ -379,6 +379,7 @@ pub struct Pipelines {
 }
 
 struct Shared {
+    leave_out: Arc<leave_out::LeaveOut>,
     device: ID3D12Device2,
     pack: Arc<Pack>,
     compiled: Option<Compiled>,
@@ -469,6 +470,7 @@ impl Pipelines {
     /// The same, which keeps what the driver makes.
     pub(crate) fn with(device: &ID3D12Device, pack: Arc<Pack>, threads: usize, compiled: Option<Compiled>) -> Result<Self, String> {
         let shared = Arc::new(Shared {
+            leave_out: Arc::new(leave_out::asked(device)),
             device: device.cast().map_err(|e| format!("a device without pipeline streams: {e}"))?,
             pack,
             compiled,
@@ -502,6 +504,10 @@ impl Pipelines {
         };
         let threads = (0..threads).map(start).collect::<Result<_, _>>()?;
         Ok(Self { shared, threads, most: KEPT })
+    }
+
+    pub(super) fn leave_out(&self) -> Arc<leave_out::LeaveOut> {
+        self.shared.leave_out.clone()
     }
 
     /// From now on what counts as kept ([`Self::keep`]) has its other half with Windows, too; what `finished` does not know is made for that.
@@ -597,7 +603,7 @@ impl Pipelines {
         let compiled = s.compiled.as_ref().ok_or("there is no place to keep pipelines")?;
         let recipe = s.recipe(of, quad)?.1;
         let (_, _, name, _) = recipe.code(&s.pack, s.broken.get()).map_err(|why| format!("{}: {why}", recipe.programs))?;
-        Ok((recipe.missing(name, compiled, s.finished.get(), s.broken.get()), name))
+        Ok((recipe.missing(name, compiled, s.finished.get(), s.broken.get(), &s.leave_out), name))
     }
 
     /// What the driver has to do for a pipeline whose programs are new to it, in milliseconds of a thread: by how long their code is. (From 1,500 of
@@ -655,6 +661,16 @@ impl Pipelines {
     /// # Safety
     /// Whoever wanted a state ([`Self::want`]) has it in a list, or is through with it, [`STAYS`] turns later.
     pub(crate) unsafe fn turn(&self, through: &dyn Fn(Instant) -> bool) -> u32 {
+        static KEEP_COMPUTE: OnceLock<bool> = OnceLock::new();
+        let keep_compute = *KEEP_COMPUTE
+            .get_or_init(|| super::stays_on("LEONIDA_NATIVE_KEEP_COMPUTE_PIPELINES"))
+            && !super::limit::ordinary_has(0);
+        // SAFETY: the caller's.
+        unsafe { self.turn_with(through, keep_compute) }
+    }
+
+    /// The same safety requirements as [`Self::turn`].
+    unsafe fn turn_with(&self, through: &dyn Fn(Instant) -> bool, keep_compute: bool) -> u32 {
         /// So many at a time: this goes on beside the game.
         const AT_A_TIME: usize = 256;
         let s = &*self.shared;
@@ -665,18 +681,45 @@ impl Pipelines {
             going.drain(..count).collect()
         };
         drop(free);
-        let count = lock(&s.there).len();
-        if count <= self.most || now <= STAYS || ALL_STAY.load(Ordering::Relaxed) {
+        let mut resident = lock(&s.there);
+        if resident.len() <= self.most || now <= STAYS || ALL_STAY.load(Ordering::Relaxed) {
+            return now;
+        }
+        // A frame has to wait for the full compute pipeline, so it stays when RAM is short (origin: NOTICE.md).
+        let counts = |m: &Made| {
+            !keep_compute
+                || !m
+                    .recipe
+                    .as_ref()
+                    .is_some_and(|r| r.programs.first.stage == Stage::Compute)
+        };
+        let count = if keep_compute {
+            resident.iter().filter(|m| counts(m)).count()
+        } else {
+            resident.len()
+        };
+        if count <= self.most {
             return now;
         }
         // (Some more than need be, or every new one would bring the next look at all of them.)
         let over = (count - self.most + self.most / 16).min(AT_A_TIME);
+        let mut there = std::mem::take(&mut *resident);
+        drop(resident);
         let until = now - STAYS;
-        let mut there = std::mem::take(&mut *lock(&s.there));
-        let mut idle: Vec<(u32, usize)> = there.iter().enumerate().map(|(i, m)| (m.last.load(Ordering::Relaxed), i)).filter(|(last, _)| *last <= until).collect();
+        let mut idle: Vec<(u32, usize)> = there
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| counts(m))
+            .map(|(i, m)| (m.last.load(Ordering::Relaxed), i))
+            .filter(|(last, _)| *last <= until)
+            .collect();
         // (Of those nothing was drawn with yet, the likeliest were made first: they go last.)
         idle.sort_unstable_by_key(|&(last, i)| (last, if last == 0 { usize::MAX - i } else { i }));
-        let (mut went, states): (Vec<usize>, Vec<_>) = idle.iter().take(over).filter_map(|&(_, i)| Some((i, there[i].take(until)?))).unzip();
+        let (mut went, states): (Vec<usize>, Vec<_>) = idle
+            .iter()
+            .take(over)
+            .filter_map(|&(_, i)| Some((i, there[i].take(until)?)))
+            .unzip();
         went.sort_unstable();
         went.iter().rev().for_each(|&i| drop(there.swap_remove(i)));
         lock(&s.there).append(&mut there);
@@ -938,7 +981,7 @@ impl Shared {
         let Some(recipe) = made.recipe.as_ref().filter(|_| made.begin()) else { return };
         let (began, at_work) = (Instant::now(), AtWork::now());
         // (A panic, whatever it were, must not leave a draw waiting for ever.)
-        let make = || recipe.make(&self.device, &self.pack, self.compiled.as_ref(), self.broken.get());
+        let make = || recipe.make(&self.device, &self.pack, self.compiled.as_ref(), self.broken.get(), &self.leave_out);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|_| Err("its making panicked".to_owned()));
         let micros = began.elapsed().as_micros() as u64;
         if now && began.elapsed() >= LONG && self.long.fetch_add(1, Ordering::AcqRel) < TOLD {
@@ -1241,11 +1284,11 @@ struct Recipe {
 
 impl Recipe {
     /// The pipeline, and whether the driver had made it before and only had to be given that back.
-    fn make(&self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>, broken: Option<&Broken>) -> Result<(ID3D12PipelineState, bool), String> {
+    fn make(&self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>, broken: Option<&Broken>, leave_out: &leave_out::LeaveOut) -> Result<(ID3D12PipelineState, bool), String> {
         let own = Cell::new(false);
         let make = || {
-            if self.is_unwanted() {
-                return Err("it is left out as asked (LEONIDA_NATIVE_RENDER_LEAVE_OUT)".into());
+            if self.is_unwanted(leave_out) {
+                return Err("a program is on the renderer's leave-out list".into());
             }
             if let Some(why) = self.left_out() {
                 return Err(why.into());
@@ -1333,9 +1376,9 @@ impl Recipe {
     }
 
     /// See [`leave_out`].
-    fn is_unwanted(&self) -> bool {
+    fn is_unwanted(&self, leave_out: &leave_out::LeaveOut) -> bool {
         let pixel = if let Pixel::Of(p) = &self.programs.pixel { Some(p.hash) } else { None };
-        leave_out::asked().has(&[Some(self.programs.first.hash), pixel])
+        leave_out.has(&[Some(self.programs.first.hash), pixel])
     }
 
     /// Whether it is a pair with values packed as long as the driver takes it.
@@ -1349,10 +1392,10 @@ impl Recipe {
     }
 
     /// `finished`: none where nobody knows what Windows has; then what is kept is all there is.
-    fn missing(&self, name: Name, compiled: &Compiled, finished: Option<&Finished>, broken: Option<&Broken>) -> Missing {
+    fn missing(&self, name: Name, compiled: &Compiled, finished: Option<&Finished>, broken: Option<&Broken>, leave_out: &leave_out::LeaveOut) -> Missing {
         match (compiled.has(name), finished.is_none_or(|f| f.has(name))) {
             _ if !self.lasting => Missing::Nothing,
-            _ if self.is_unwanted() || self.left_out().is_some() => Missing::Never,
+            _ if self.is_unwanted(leave_out) || self.left_out().is_some() => Missing::Never,
             _ if broken.is_some_and(|b| b.has(name)) => Missing::Never,
             (true, true) => Missing::Nothing,
             (true, false) => Missing::Rest,
@@ -1367,7 +1410,7 @@ impl Recipe {
         let mut keep = || {
             let (first, pixel, name, is) = self.code(&s.pack, s.broken.get())?;
             own.set(is);
-            let missing = self.missing(name, compiled, finished, s.broken.get());
+            let missing = self.missing(name, compiled, finished, s.broken.get(), &s.leave_out);
             if matches!(missing, Missing::Nothing | Missing::Never) {
                 return Ok(false);
             }
@@ -1764,6 +1807,76 @@ pub(crate) mod tests {
         }
     }
 
+    fn pipeline_budget(name: &str) -> (Pipelines, [Arc<Made>; 3]) {
+        use super::super::bindings::tests::COMPUTE;
+        let pack = Arc::new(pack(
+            name,
+            &[
+                (V_TRIANGLE, 1, 0, Data::of(VERTEX).written(), vec![1]),
+                (7, 3, 0, Data::of(COMPUTE).written(), vec![1]),
+            ],
+        ));
+        let pipelines = Pipelines::new(&software_device(), pack, 0)
+            .unwrap()
+            .at_most(2);
+        let draw = |sample_mask| {
+            described(
+                V_TRIANGLE,
+                None,
+                Graphics {
+                    sample_mask,
+                    ..depth_alone()
+                },
+            )
+        };
+        let compute = Pipeline {
+            compute: Some(7),
+            mesh: None,
+            vertex: None,
+            pixel: None,
+            graphics: None,
+        };
+        let states = [draw(1), draw(2), compute].each_ref().map(|p| {
+            let made = pipelines.prepare(p, false);
+            assert!(made.failed().is_none(), "{:?}", made.failed());
+            made.finish(Ok(HandsOut(MADE.as_ptr(), MADE.len()).into()));
+            made
+        });
+        lock(&pipelines.shared.there).extend(states.iter().cloned());
+        pipelines.shared.turn.store(STAYS, Ordering::Relaxed);
+        (pipelines, states)
+    }
+
+    #[test]
+    fn pipeline_budget_when_ram_is_short_counts_only_drawing() {
+        let (pipelines, states) = pipeline_budget("short-pipeline-budget");
+        // SAFETY: none of these states is used by a list.
+        unsafe { pipelines.turn_with(&|_| true, true) };
+        assert_eq!(
+            states.each_ref().map(|m| m.state().is_some()),
+            [true, true, true]
+        );
+
+        let pipelines = pipelines.at_most(1);
+        // SAFETY: none of these states is used by a list.
+        unsafe { pipelines.turn_with(&|_| true, true) };
+        assert_eq!(
+            states.each_ref().map(|m| m.state().is_some()),
+            [true, false, true]
+        );
+    }
+
+    #[test]
+    fn pipeline_budget_when_ram_is_available_counts_everything() {
+        let (pipelines, states) = pipeline_budget("ordinary-pipeline-budget");
+        // SAFETY: none of these states is used by a list.
+        unsafe { pipelines.turn_with(&|_| true, false) };
+        assert_eq!(
+            states.each_ref().map(|m| m.state().is_some()),
+            [true, true, false]
+        );
+    }
+
     const MADE: &[u8] = b"what the driver made of it";
 
     /// The driver may say that it hands out what it made, and the blob has a null pointer or no size: reported of D3DMetal on a Mac.
@@ -2106,7 +2219,7 @@ pub(crate) mod tests {
             [&[1, 0][..], &hash.to_le_bytes(), &[1], &of.concat()].concat().into()
         };
         let all = [words(V_TRIANGLE), words(V_CORNERS)];
-        let list: &'static leave_out::LeaveOut = Box::leak(Box::new(leave_out::LeaveOut::of(vec![V_TRIANGLE])));
+        let list = Arc::new(leave_out::LeaveOut::of(vec![V_TRIANGLE]));
         let describe = Box::new(move |object: usize| Some(all[object - 1].clone()));
         let programs = Programs::new(Pipelines::new(&device, pack, 1).unwrap(), describe, Duration::from_secs(20)).without(list);
         let drawn = |object| programs.ready(&programs.of(object).expect("described"), false).is_some();

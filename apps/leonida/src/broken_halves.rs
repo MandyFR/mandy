@@ -12,6 +12,15 @@
 //! takes there for a thing that is fixed to no bone. A half without a skeleton has no bone of any name, and the title
 //! goes on to the next thing, as it does for a name that half does not know.
 //!
+//! The title asks the same as it makes what moves one part of an object (a door, a wheel): there it looks whether the
+//! object's kind has such a part, and not whether its skeleton still has the bone. A part whose bone is gone is not made
+//! now. The title has that answer itself, for a part the kind does not have, and goes on without it.
+//!
+//! Many other places ask it with a number nobody compared: one kept from before, or one of the object's kind. Where the
+//! caller has a word for "none" (a bone without a name, or with nothing below it) it gets that, and everywhere else the
+//! first bone, which every skeleton has. Not there: the poses of people and cars, whose skeletons do not shrink and which
+//! ask thousands of times a frame, and one function that counts from the answer to its neighbours.
+//!
 //! On by default: a bone that is there is asked for as before. `LEONIDA_BROKEN_HALVES=0` (or `off`) leaves the title's
 //! code. Nothing is placed unless the code the table names is there.
 
@@ -19,9 +28,11 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use leonida_game::hooks::BrokenHalves;
 
-/// The title's two questions.
+/// The title's two questions, what makes a part's, and whose skeleton that takes.
 static BONE: AtomicUsize = AtomicUsize::new(0);
 static NAMED: AtomicUsize = AtomicUsize::new(0);
+static PART: AtomicUsize = AtomicUsize::new(0);
+static SKELETON: AtomicUsize = AtomicUsize::new(0);
 /// Answers given here.
 static MISSING: AtomicU64 = AtomicU64::new(0);
 
@@ -29,6 +40,10 @@ static MISSING: AtomicU64 = AtomicU64::new(0);
 type Bone = unsafe extern "system" fn(*const u8, i32, *mut u32) -> *const u8;
 /// `(skeleton, out, name) -> found`: `out` gets whether, then the bone's number.
 type Named = unsafe extern "system" fn(*const u8, *mut u8, u32) -> u8;
+/// `(part, object, number, kind) -> made`.
+type Part = unsafe extern "system" fn(*mut u8, *const u8, u32, *const u8) -> u8;
+/// `(the object's, its own) -> skeleton`.
+type Skeleton = unsafe extern "system" fn(usize, usize) -> *const u8;
 
 /// Offsets in a skeleton: how many pieces it has, their addresses, how many bones; in a piece: how many bones.
 const PIECES_AT: usize = 0x14;
@@ -36,6 +51,9 @@ const PIECE_AT: usize = 0x18;
 const BONES_AT: usize = 0x1D4;
 const PIECE_BONES_AT: usize = 0x6C;
 const PIECE_RECORDS_AT: usize = 0x28;
+/// In an object: the two its skeleton is looked for with.
+const OBJECTS_AT: usize = 0x170;
+const OWN_AT: usize = 0x1A0;
 const MOST_PIECES: u32 = 48;
 
 /// A bone's record is 80 bytes, its name 1Ch in it. This one's name is 0, the title's for no bone.
@@ -77,8 +95,8 @@ fn missing() {
     let n = MISSING.fetch_add(1, Ordering::Relaxed) + 1;
     if n.is_power_of_two() {
         tracing::warn!(
-            "broken halves: a thing was fixed to a bone that is gone since the object broke, which the title dies of at \
-             times; {n} so far (LEONIDA_BROKEN_HALVES)"
+            "broken halves: a bone was asked for that is gone since the object broke, which the title dies of at times; \
+             {n} so far (LEONIDA_BROKEN_HALVES)"
         );
     }
 }
@@ -99,6 +117,21 @@ unsafe extern "system" fn bone(skeleton: *const u8, number: i32, out: *mut u32) 
     NO_BONE.0.as_ptr()
 }
 
+/// In place of the question where nobody can be told "none": then it is the first bone.
+///
+/// # Safety
+/// As [`bone`].
+unsafe extern "system" fn bone_or_first(skeleton: *const u8, number: i32, out: *mut u32) -> *const u8 {
+    // SAFETY: by the contract; the first bone is asked for where there is one.
+    unsafe {
+        if has(skeleton, number) || !has(skeleton, 0) {
+            return bone(skeleton, number, out);
+        }
+        missing();
+        std::mem::transmute::<usize, Bone>(BONE.load(Ordering::Relaxed))(skeleton, 0, out)
+    }
+}
+
 /// In place of the question to the other half.
 ///
 /// # Safety
@@ -117,27 +150,61 @@ unsafe extern "system" fn named(skeleton: *const u8, out: *mut u8, name: u32) ->
     0
 }
 
-/// Places both, or changes nothing.
+/// In place of what makes a part's: not made if the skeleton has no such bone.
+///
+/// # Safety
+/// As [`bone`].
+unsafe extern "system" fn part(made: *mut u8, object: *const u8, number: u32, kind: *const u8) -> u8 {
+    // SAFETY: the title's functions, set before the hook was placed; `object` is one of its objects, which it reads
+    // these two of itself.
+    unsafe {
+        let of = std::mem::transmute::<usize, Skeleton>(SKELETON.load(Ordering::Relaxed));
+        let skeleton = of(object.add(OBJECTS_AT).cast::<usize>().read(), object.add(OWN_AT).cast::<usize>().read());
+        if i32::try_from(number).is_ok_and(|number| has(skeleton, number)) {
+            return std::mem::transmute::<usize, Part>(PART.load(Ordering::Relaxed))(made, object, number, kind);
+        }
+    }
+    missing();
+    0
+}
+
+/// Places all of them, or changes nothing.
 ///
 /// # Safety
 /// `base` is where the image the table is for is mapped, and no title code runs yet.
 unsafe fn place(table: &BrokenHalves, base: usize) -> Result<(), String> {
     // SAFETY: mapped code of this image, read before anything is written.
-    if [table.bone_code, table.named_code].iter().any(|f| unsafe { f.entry.read(base + f.rva) }.is_none()) {
+    if [table.bone_code, table.named_code, table.part_code, table.skeleton].iter().any(|f| unsafe { f.entry.read(base + f.rva) }.is_none()) {
         return Err("the title's code is not the one the table names".into());
     }
     BONE.store(base + table.bone.target, Ordering::Relaxed);
     NAMED.store(base + table.named.target, Ordering::Relaxed);
-    let sites = [(table.bone, bone as *const () as usize), (table.named, named as *const () as usize)];
+    PART.store(base + table.part.target, Ordering::Relaxed);
+    SKELETON.store(base + table.skeleton.rva, Ordering::Relaxed);
+    let sites = [
+        (table.bone, bone as *const () as usize),
+        (table.named, named as *const () as usize),
+        (table.part, part as *const () as usize),
+    ];
     for (site, hook) in sites {
         // SAFETY: a direct call of this exact image (`call_site` compares it), of the function the hook stands in for; no
         // title code runs yet. (Each is good without the other.)
         unsafe { leonida_loader::call_site(base + site.rva, &site.bytes(), hook) }.map_err(|e| e.to_string())?;
     }
+    for (sites, hook) in [
+        (table.unsure, bone_or_first as *const () as usize),
+        (table.unsure_or_none, bone as *const () as usize),
+    ] {
+        for &rva in sites {
+            let site = leonida_game::mips::CallSite { rva, target: table.bone.target };
+            // SAFETY: as above.
+            unsafe { leonida_loader::call_site(base + rva, &site.bytes(), hook) }.map_err(|e| e.to_string())?;
+        }
+    }
     Ok(())
 }
 
-/// Places both questions in the image at `base` if there is a table for its build and the switch has not turned it off.
+/// Places them in the image at `base` if there is a table for its build and the switch has not turned it off.
 /// Call before the title runs.
 pub fn install(blake3_hex: &str, base: usize) {
     if !leonida_core::switch::on_by_default("LEONIDA_BROKEN_HALVES") {
@@ -232,12 +299,51 @@ mod tests {
         assert_eq!(name(std::ptr::null(), 0), (0, 0));
         // (Another test counts there too.)
         assert!(MISSING.load(Ordering::Relaxed) >= before + 4);
+        // Who has no word for none gets the first one.
+        let or_first = |skeleton: *const u8, number: i32| {
+            let mut out = 9;
+            // SAFETY: as above.
+            let name = unsafe { bone_or_first(skeleton, number, &mut out).add(0x1C).cast::<u32>().read() };
+            (name, out)
+        };
+        assert_eq!([0, 4, 5, 7, -1].map(|number| or_first(all, number)), [(100, 1), (201, 1), (100, 1), (100, 1), (100, 1)]);
+        assert_eq!(or_first(std::ptr::null(), 0), (0, 0));
         // A count that is none, and a piece that is not there.
         skeleton.set(PIECES_AT, &49u32.to_le_bytes());
         assert_eq!(name(skeleton.0.as_ptr(), 0), (0, 0));
         skeleton.set(PIECES_AT, &2u32.to_le_bytes());
         skeleton.set(PIECE_AT, &0usize.to_le_bytes());
         assert_eq!(name(skeleton.0.as_ptr(), 0), (0, 0));
+    }
+
+    /// Like [`title_s`], for what makes a part's: it is asked only for a bone that is there.
+    unsafe extern "system" fn makes(_made: *mut u8, _object: *const u8, number: u32, _kind: *const u8) -> u8 {
+        assert!(number < 3, "asked for a bone that is gone");
+        1
+    }
+
+    unsafe extern "system" fn its_own(_objects: usize, own: usize) -> *const u8 {
+        own as *const u8
+    }
+
+    #[test]
+    fn a_part_whose_bone_is_gone_is_not_made() {
+        let (first, _kept) = piece(3, 100);
+        let mut skeleton = Room::new();
+        skeleton.set(PIECES_AT, &1u32.to_le_bytes());
+        skeleton.set(PIECE_AT, &(first.0.as_ptr() as usize).to_le_bytes());
+        skeleton.set(PIECE_AT + 8, &0x10usize.to_le_bytes());
+        skeleton.set(BONES_AT, &3i32.to_le_bytes());
+        let mut object = Room::new();
+        object.set(OWN_AT, &(skeleton.0.as_ptr() as usize).to_le_bytes());
+        PART.store(makes as *const () as usize, Ordering::Relaxed);
+        SKELETON.store(its_own as *const () as usize, Ordering::Relaxed);
+        let null = std::ptr::null_mut();
+        // SAFETY: the object above; neither function of the test's reads the other two.
+        let made = |object: &Room, number: u32| unsafe { part(null, object.0.as_ptr(), number, null) };
+        assert_eq!([0, 2, 3, 14, u32::MAX].map(|number| made(&object, number)), [1, 1, 0, 0, 0]);
+        object.set(OWN_AT, &0usize.to_le_bytes());
+        assert_eq!(made(&object, 0), 0, "an object without a skeleton");
     }
 
     #[test]
@@ -259,11 +365,11 @@ mod tests {
             let there = leonida_core::title_code::in_file(&file, rva, len).expect("in the file");
             Decoder::with_ip(64, there, rva as u64, DecoderOptions::NONE).iter().collect()
         };
-        for f in [t.bone_code, t.named_code] {
+        for f in [t.bone_code, t.named_code, t.part_code, t.skeleton] {
             let there = leonida_core::title_code::in_file(&file, f.rva, f.entry.length()).expect("in the file");
             assert!(f.entry.is(there), "title+{:#x}", f.rva);
         }
-        assert_eq!((t.bone_code.rva, t.named_code.rva), (t.bone.target, t.named.target));
+        assert_eq!((t.bone_code.rva, t.named_code.rva, t.part_code.rva), (t.bone.target, t.named.target, t.part.target));
         let read: Vec<u64> = decode(t.bone.target, t.bone_code.entry.length()).iter().map(|i| i.memory_displacement64()).collect();
         for at in [PIECE_AT, PIECE_BONES_AT, PIECE_RECORDS_AT] {
             assert!(read.contains(&(at as u64)), "{at:#x}");
@@ -272,5 +378,17 @@ mod tests {
         assert_eq!(site[0].near_branch64(), t.bone.target as u64);
         assert_eq!((site[1].mnemonic(), site[1].memory_displacement64()), (Mnemonic::Mov, 0x1C));
         assert_eq!(decode(t.named.rva, 5)[0].near_branch64(), t.named.target as u64);
+        assert_eq!(decode(t.part.rva, 5)[0].near_branch64(), t.part.target as u64);
+        for &rva in t.unsure.iter().chain(t.unsure_or_none) {
+            assert_eq!(decode(rva, 5)[0].near_branch64(), t.bone.target as u64, "title+{rva:#x}");
+        }
+        // What makes a part's reads the two of the object, asks for the skeleton, then for the bone.
+        let makes = decode(t.part.target, t.part_code.entry.length());
+        let calls: Vec<u64> = makes.iter().filter(|i| i.is_call_near()).map(|i| i.near_branch64()).collect();
+        let place = |f: usize| calls.iter().position(|c| *c == f as u64).expect("called");
+        assert!(place(t.skeleton.rva) < place(t.bone.target));
+        for at in [OBJECTS_AT, OWN_AT] {
+            assert!(makes.iter().any(|i| i.memory_displacement64() == at as u64), "{at:#x}");
+        }
     }
 }
