@@ -361,7 +361,7 @@ const CHANGED: &[(u32, fn(u64) -> bool)] = &[
     (4, |h| emit::fences_its_group(h) || emit::halves_meet(h) || emit::draws_cables(h) || WAITS.contains(&h) || SKIN.contains(&h)),
     (5, |h| emit::has_thirds(h) || emit::halves_meet(h) || h == PANES || WHOLE_WAVES.contains(&h) || WIDE.contains(&h)),
     // (On NVIDIA's cards the mesh programs, too: told from the program, [`meshes`].)
-    (6, |h| h == RAIN),
+    (6, |h| h == RAIN || h == WATER_RESOLVED),
 ];
 
 /// Whether what changed since number `since` is known: every number behind it is in [`CHANGED`], and it is none of a later version.
@@ -386,6 +386,9 @@ const FOG: [u64; 2] = [0x7c14_19b5_888b_6d38, RAIN];
 /// The fog's tiles of class 7: with boxes of fog, layers of cloud and their sheet. It is said that rain alone asks for it, and that on RX 9000 cards it made
 /// the first four points of its tiles hundreds of times too blue until it had exact floats. (Origin: NOTICE.md. Not seen here.)
 const RAIN: u64 = 0x90f6_6a7c_e8cd_6085;
+
+/// What water mirrors, blended with the frames before (`by_hash::RAY_CHECKED_TAPS`).
+const WATER_RESOLVED: u64 = 0x9a33_a94e_2820_9a2f;
 
 /// Whether program `hash` is translated without the fast floats on a card whose fog is (`fog`: [`emit::fog_exact`]).
 fn is_exact(hash: u64, fog: bool) -> bool {
