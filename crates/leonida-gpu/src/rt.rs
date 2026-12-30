@@ -114,6 +114,8 @@ mod compact;
 pub(crate) mod gathers;
 mod hold;
 #[cfg(test)]
+mod calls_tests;
+#[cfg(test)]
 mod none_tests;
 mod nothing;
 
@@ -188,11 +190,14 @@ struct Ready {
     /// built before any list can name it, and held for as long as the process lives.
     nobody: ID3D12Resource,
     nobody_gpu: u64,
-    /// Where the processor reads how many instances had nothing in them ([`tells`]), in memory of the process: none where that
-    /// cannot be had.
+    /// How many instances had nothing in them, as [`INSTANCES`] counts them. In a buffer of its own: it changes states on the list
+    /// that looks them up, and the title's programs count in the other one, on both queues.
+    misses: ID3D12Resource,
+    misses_gpu: u64,
+    /// Where the processor reads that ([`tells`]), in memory of the process: none where that cannot be had.
     seen: Option<(*mut AtomicU32, ID3D12Heap, ID3D12Resource)>,
     /// The sites' counters (`leonida_shader::emit::sites::RT_COUNTS` dwords), then the
-    /// instance misses (those the layer has no structure for, and those the title gave none): written by shaders, read here in diagnostics builds only
+    /// samples and what the positions' readers count: written by shaders, read here in diagnostics builds only
     /// ([`make_counts`]), plus its cached GPU address.
     counts: ID3D12Resource,
     counts_gpu: u64,
@@ -319,10 +324,14 @@ fn make_ready() -> Option<Ready> {
         None => (make_empty(host, &device, empty_apart())?, None),
     };
     let nobody = nothing::bottom(host, &device, empty_apart())?;
+    // (Committed, so zeroed.)
+    let misses = host.uav_buffer(crate::hostmem::Pool::RayTracing, SEEN)?;
+    crate::host::name(&misses, || "host ray tracing: instances with nothing in them".into());
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
     let counts_gpu = unsafe { counts.GetGPUVirtualAddress() };
     let nobody_gpu = unsafe { nobody.GetGPUVirtualAddress() };
+    let misses_gpu = unsafe { misses.GetGPUVirtualAddress() };
     Some(Ready {
         device,
         decode,
@@ -333,6 +342,8 @@ fn make_ready() -> Option<Ready> {
         _far: far,
         nobody,
         nobody_gpu,
+        misses,
+        misses_gpu,
         seen: crate::standing::memory(&host.device, SEEN as usize)
             .inspect_err(|e| tracing::warn!(error = %e, "host ray tracing: no memory for the card to count instances in"))
             .ok(),
@@ -352,7 +363,7 @@ const fn counts_on_card(diagnostics: bool, card: bool) -> bool {
 }
 
 /// The counts buffer, zeroed, and its mapping (null in the card's memory). The replacements
-/// that read positions and our [`INSTANCES`] pass add to it on every wave that counts, in
+/// that read positions add to it on every wave that counts, in
 /// every build, and no shader reads it: in the PC's memory each of those atomics is a trip
 /// over the bus, for counts only the diagnostics report prints.
 fn make_counts(host: &crate::host::Host) -> Option<(ID3D12Resource, *mut u8)> {
@@ -399,7 +410,7 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     Some(Copies { _pool: pool, gpu, triangles, copy, instances })
 }
 
-/// The first dwords of the counts buffer: the sites' counters, the instance misses, then the
+/// The first dwords of the counts buffer: the sites' counters, four of nobody's, then the
 /// samples of the committed hits (`leonida_shader::emit::sites::SAMPLES_AT`).
 const COUNT_DWORDS: u32 = leonida_shader::emit::sites::SAMPLES_AT + leonida_shader::emit::sites::SAMPLES;
 
@@ -4692,10 +4703,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             l.list.SetComputeRootShaderResourceView(2, table_gpu);
             l.list.SetComputeRootShaderResourceView(3, offsets_gpu);
             l.list.SetComputeRootUnorderedAccessView(4, out.GetGPUVirtualAddress());
-            l.list.SetComputeRootUnorderedAccessView(
-                5,
-                ready.counts_gpu + u64::from(leonida_shader::emit::sites::RT_COUNTS) * 4,
-            );
+            l.list.SetComputeRootUnorderedAccessView(5, ready.misses_gpu);
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
             // The array may be written again in place: after any dispatch on this list that
             // read it. The first pass of the call reads the title's instance descriptions too,
@@ -4709,7 +4717,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
-        l.keep(&ready.counts);
+        l.keep(&ready.misses);
         l.keep(&ready.nobody);
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
         passes = true;
@@ -4717,15 +4725,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         written.push(out);
     }
     if !written.is_empty() {
-        let mut barriers = Vec::with_capacity(written.len() + 2);
-        barriers.push(uav_barrier_for(&ready.counts));
+        let mut barriers = Vec::with_capacity(written.len() + 1);
         barriers.push(uav_barrier_for(&ready.copies._pool));
         barriers.extend(written.iter().map(|w| {
             transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
         }));
-        let at = u64::from(leonida_shader::emit::sites::RT_COUNTS) * 4;
         // SAFETY: an open list, live buffers in unordered access; what is counted in lives as long as the process.
-        unsafe { passes_end(&l.list, &barriers, tables.len(), (&ready.counts, at), ready.seen.as_ref().map(|s| &s.2)) };
+        unsafe { passes_end(&l.list, &barriers, tables.len(), &ready.misses, ready.seen.as_ref().map(|s| &s.2)) };
         for w in &written {
             l.keep(w);
         }
@@ -5937,7 +5943,7 @@ unsafe fn passes_end(
     list: &ID3D12GraphicsCommandList,
     barriers: &[D3D12_RESOURCE_BARRIER],
     tops: usize,
-    (counts, at): (&ID3D12Resource, u64),
+    misses: &ID3D12Resource,
     seen: Option<&ID3D12Resource>,
 ) {
     // SAFETY: the caller's.
@@ -5945,7 +5951,7 @@ unsafe fn passes_end(
         if tops != 0
             && let Some(seen) = seen
         {
-            tells(list, counts, at, seen);
+            tells(list, misses, seen);
         }
         list.ResourceBarrier(barriers);
     }
@@ -5955,14 +5961,14 @@ unsafe fn passes_end(
 ///
 /// # Safety
 /// `list` is open; the buffers live until it has run.
-unsafe fn tells(list: &ID3D12GraphicsCommandList, counts: &ID3D12Resource, at: u64, seen: &ID3D12Resource) {
+unsafe fn tells(list: &ID3D12GraphicsCommandList, misses: &ID3D12Resource, seen: &ID3D12Resource) {
     const WRITTEN: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COPY_SOURCE;
     // SAFETY: the caller's; the counts are written by the passes before, on this list, and are written on after it.
     unsafe {
-        list.ResourceBarrier(&[transition(counts, WRITTEN, READ)]);
-        list.CopyBufferRegion(seen, 0, counts, at, SEEN);
-        list.ResourceBarrier(&[transition(counts, READ, WRITTEN)]);
+        list.ResourceBarrier(&[transition(misses, WRITTEN, READ)]);
+        list.CopyBufferRegion(seen, 0, misses, 0, SEEN);
+        list.ResourceBarrier(&[transition(misses, READ, WRITTEN)]);
     }
 }
 
@@ -5979,10 +5985,14 @@ fn words_of([not_there, of_none, all]: [u32; 3]) -> String {
 /// For the reports on a card that is lost or does not answer: how many instances had nothing in them, as far as the card had told. It
 /// tells before it builds anything of them. Nothing where host ray tracing never was.
 pub(crate) fn told_of_instances() -> String {
-    made().and_then(|ready| ready.seen.as_ref()).map_or_else(String::new, |(words, ..)| {
-        // SAFETY: so many words of memory that stays as long as the process; the card writes each of them whole.
-        words_of(std::array::from_fn(|n| unsafe { (*words.add(n)).load(Ordering::Relaxed) }))
-    })
+    made().and_then(counted).map_or_else(String::new, words_of)
+}
+
+/// Those counts, as far as the card has told.
+fn counted(ready: &Ready) -> Option<[u32; 3]> {
+    let (words, ..) = ready.seen.as_ref()?;
+    // SAFETY: so many words of memory that stays as long as the process; the card writes each of them whole.
+    Some(std::array::from_fn(|n| unsafe { (*words.add(n)).load(Ordering::Relaxed) }))
 }
 
 /// The title's instance descriptions (64 bytes, the bottom level's title address at +56) with
@@ -6855,7 +6865,7 @@ fn positions_report(frames: f64, delta: &[u32]) {
     );
 }
 
-/// Counter values at the last report: the sites' cells, instance misses.
+/// Counter values at the last report: the sites' cells.
 #[cfg(feature = "diagnostics")]
 static LAST: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
@@ -6906,7 +6916,10 @@ pub(crate) fn report(frames: f64) {
     }
     let delta: Vec<u32> = now.iter().zip(last.iter()).map(|(n, l)| n.wrapping_sub(*l)).collect();
     *last = now;
-    let [misses, of_none] = [0, 1].map(|n| delta[leonida_shader::emit::sites::RT_COUNTS as usize + n]);
+    static MISSES: Mutex<[u32; 3]> = Mutex::new([0; 3]);
+    let told = counted(ready).unwrap_or_default();
+    let before = std::mem::replace(&mut *MISSES.lock().unwrap_or_else(|e| e.into_inner()), told);
+    let [misses, of_none] = [0, 1].map(|n| told[n].wrapping_sub(before[n]));
     let leaves: Vec<u64> = LEAVES[0].iter().map(|v| v.swap(0, Ordering::Relaxed)).collect();
     let all: Vec<u64> = LEAVES[1].iter().map(|v| v.load(Ordering::Relaxed)).collect();
     let lp = |k: usize| format!("{:.1} ({})", leaves[k] as f64 / frames, all[k]);

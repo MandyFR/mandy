@@ -159,7 +159,7 @@ fn none_leaves_without_a_structure(device: &ID3D12Device) {
                     [&out, &counts, &array].into_iter().zip(4..).for_each(|(b, n)| l.SetComputeRootUnorderedAccessView(n, gpu(b)));
                     l.Dispatch(count.div_ceil(64), 1, 1);
                     let read = [transition(&out, WRITTEN, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)];
-                    passes_end(l, &read, 1, (&counts, 0), Some(&seen_by));
+                    passes_end(l, &read, 1, &counts, Some(&seen_by));
                 }
                 let what = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: gpu(&out) };
                 let (from, flags) = if again { (gpu(&top), 1 | PERFORM_UPDATE as i32) } else { (0, 1) };
@@ -190,7 +190,7 @@ fn none_leaves_without_a_structure(device: &ID3D12Device) {
     // SAFETY: three words of it, that stay.
     (0..3).for_each(|n| unsafe { (*seen.add(n)).store(0, Ordering::Relaxed) });
     // SAFETY: an open list, over buffers of the test's.
-    card.run(|l| unsafe { passes_end(l, &[uav_barrier()], 0, (&counts, 0), Some(&seen_by)) });
+    card.run(|l| unsafe { passes_end(l, &[uav_barrier()], 0, &counts, Some(&seen_by)) });
     assert_eq!(told(), [0; 3], "a call without a top level tells of the counts");
 }
 
