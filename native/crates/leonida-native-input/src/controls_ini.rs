@@ -218,6 +218,23 @@ mod tests {
         assert_eq!((line(&text, "RB"), line(&text, "AutoPadLayout"), changed), ("Mouse5", "0", 2));
     }
 
+    /// `[` and `]` set the mouse's speed and F8 the vehicle's camera: the lines asked to be kept say at the next start what the keys left.
+    #[test]
+    fn what_a_live_key_set_is_so_at_the_next_start() {
+        let started = |asked: crate::Asked| {
+            let crate::Asked::Keep(line, value) = asked else { panic!("{asked:?}") };
+            taken_over(&format!("profile = classic\nsensitivity = 1\nvehicle_auto_center = auto\n{line} = {value}\n"), USUAL).0
+        };
+        for rad in [0.0015f32, 0.001725, 0.0015 / 1.15, 0.00012, 0.02] {
+            let after: f32 = line(&started(crate::mnk::kept_sensitivity(rad)), "AimSensitivity").parse().unwrap();
+            assert!((after / rad - 1.0).abs() < 0.05, "{rad} is {after}");
+        }
+        use crate::vehicle::AutoCenterMode;
+        for (mode, said) in [(AutoCenterMode::On, "on"), (AutoCenterMode::Auto, "auto"), (AutoCenterMode::Off, "off")] {
+            assert_eq!(line(&started(crate::mnk::kept_auto_center(mode)), "VehicleAutoCenter"), said);
+        }
+    }
+
     #[test]
     fn a_file_without_keys_is_the_classic_layout_as_mandy_reads_it() {
         let (text, _) = taken_over("sensitivity = 2\n", USUAL);

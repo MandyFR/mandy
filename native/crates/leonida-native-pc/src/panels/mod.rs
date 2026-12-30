@@ -141,6 +141,7 @@ pub(crate) fn asked(what: Asked) {
         Asked::Figures => say(Changed::Figures),
         Asked::FirstPerson => settings::change_first_person(),
         Asked::Screenshot => screenshot::take(),
+        Asked::Keep(line, value) => say(Changed::Menu(f1::Heard::KeepLine(line, value))),
         Asked::Trainer(_) => tracing::debug!("panels: {what:?} was asked for, which is not here"),
     }
 }

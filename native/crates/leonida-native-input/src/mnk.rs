@@ -3086,6 +3086,17 @@ fn focus_click(message: u32, wparam: usize, lparam: isize) -> bool {
     }
 }
 
+/// The mouse's speed as the player's file has it, which counts in times of what is usual. (`bindings.ini` alone would have it until the next start.)
+pub(crate) fn kept_sensitivity(rad: f32) -> crate::Asked {
+    let times = format!("{:.3}", rad / DEFAULT_AIM_SENSITIVITY);
+    crate::Asked::Keep("sensitivity", times)
+}
+
+/// The same for how a vehicle's camera turns back, in the words of that file.
+pub(crate) fn kept_auto_center(mode: AutoCenterMode) -> crate::Asked {
+    crate::Asked::Keep("vehicle_auto_center", if mode == AutoCenterMode::On { "1" } else { mode.as_str() }.to_owned())
+}
+
 /// The window's messages: mouse buttons and the wheel noted, and the cursor
 /// hidden over the client area while the look holds it. Every message but a
 /// hidden cursor's goes on to the window.
@@ -3159,6 +3170,7 @@ pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: usize, lparam: is
                     0x77 /* VK_F8 */ if crate::vehicle::auto_center_hook_active() => {
                         let next = crate::vehicle::cycle_auto_center();
                         let _ = set_vehicle_auto_center_mode(next);
+                        crate::ask(kept_auto_center(next));
                         crate::tell(&format!("Vehicle camera auto-center: {}", next.as_str()));
                     }
                     0xDB | 0xDD if crate::mouselook::captured() => {
@@ -3168,6 +3180,7 @@ pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: usize, lparam: is
                                 tracing::info!(aim_sensitivity = aim_sensitivity(), "mouse and keyboard: AimSensitivity adjusted");
                                 // (Counted as an earlier port does: 1 is what is usual.)
                                 crate::tell(&format!("Mouse sensitivity {:.2}", aim_sensitivity() / DEFAULT_AIM_SENSITIVITY));
+                                crate::ask(kept_sensitivity(aim_sensitivity()));
                             }
                             Err(error) => tracing::warn!(%error, "mouse and keyboard: could not save AimSensitivity"),
                         }
