@@ -7457,9 +7457,12 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         // (Alone for a lost card's report, `crate::meshfence`.)
-        let alone = self.pipeline != 0
-            && crate::meshfence::alone(|| crate::pipeline::hashes(self.pipeline as This));
-        if alone {
+        let turn = if self.pipeline == 0 {
+            crate::meshfence::Turn::Free
+        } else {
+            crate::meshfence::turn(list, || crate::pipeline::hashes(self.pipeline as This))
+        };
+        if turn != crate::meshfence::Turn::Free {
             crate::meshfence::barrier(list);
         }
         let ran = self.prepare_for(list, false, true)
@@ -7483,7 +7486,7 @@ impl State {
                     let held = list.list.twins_held();
                     // SAFETY: an open list with everything set.
                     unsafe { list.list.DispatchMesh(x, 1, 1) };
-                    if alone {
+                    if turn == crate::meshfence::Turn::Alone {
                         crate::meshfence::barrier(list);
                     }
                     // (`crate::barriers::twins`: the title's draws write no texture its barriers left for reads)
@@ -9948,8 +9951,12 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let (_own, copy, unclamped) = _own;
         // (Alone for a lost card's report, `crate::meshfence`.)
-        let alone = kind == MESH && crate::meshfence::alone(|| crate::pipeline::hashes(self.pipeline as This));
-        if alone {
+        let turn = if kind == MESH {
+            crate::meshfence::turn(list, || crate::pipeline::hashes(self.pipeline as This))
+        } else {
+            crate::meshfence::Turn::Free
+        };
+        if turn != crate::meshfence::Turn::Free {
             crate::meshfence::barrier(list);
         }
         let ran = match kind {
@@ -10030,7 +10037,7 @@ impl State {
                 )
             }
         };
-        if alone {
+        if turn == crate::meshfence::Turn::Alone {
             crate::meshfence::barrier(list);
         }
         // (`crate::barriers::twins`: the title's draws write no texture its barriers left for reads)
