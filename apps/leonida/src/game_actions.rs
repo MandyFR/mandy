@@ -154,6 +154,7 @@ struct Game {
     defer: unsafe extern "win64" fn(u32, *const Closure),
     /// The title's natives by hash ([`natives::scan`]).
     natives: Natives,
+    kept_out: Mutex<KeptOut>,
 }
 
 static GAME: OnceLock<Game> = OnceLock::new();
@@ -1373,6 +1374,40 @@ const WEATHER_SITES: &[Site] = &[
     Site::WeatherTypes,
 ];
 
+/// The title goes on, and our turn does not come: a mod has put a function of its own in the place of the whole cheat input
+/// function, or taken the call of it away. It is told by the title's clock. That goes on in a step of the same update, right
+/// behind the one we are in, and stands still in every pause, the player's, a menu's and the system's: in a pause neither it
+/// nor our count goes on. (Read in the title's code. Not seen in a game yet.)
+#[derive(Default)]
+struct KeptOut {
+    /// Our updates and the title's clock at the last look.
+    frames: u64,
+    clock: Option<[i32; 4]>,
+    /// How many looks in a row found the clock gone on and no update of ours.
+    ran: u32,
+    /// It is so, until an update comes by again; and it was said in the log.
+    so: bool,
+    said: bool,
+}
+
+/// How often a thread of ours looks, and after how many looks in a row it is believed. A load sets the clock, maybe more than once
+/// while it lasts; that the clock runs, another time at every one of ten looks, it does with its world alone. Whoever counted
+/// the changes only, however many, would add up the loads of a long wait.
+const KEPT_OUT_EVERY: Duration = Duration::from_secs(1);
+const KEPT_OUT_LOOKS: u32 = 10;
+
+impl KeptOut {
+    /// One look. Whether it is so.
+    fn look(&mut self, frames: u64, clock: Option<[i32; 4]>) -> bool {
+        let comes_by = frames != self.frames;
+        let runs = !comes_by && clock.is_some() && self.clock.is_some() && clock != self.clock;
+        self.ran = if runs { self.ran.saturating_add(1) } else { 0 };
+        self.so = !comes_by && (self.so || self.ran >= KEPT_OUT_LOOKS);
+        (self.frames, self.clock) = (frames, clock);
+        self.so
+    }
+}
+
 impl Game {
     /// The site's address in this run.
     fn at(&self, site: Site) -> Option<usize> {
@@ -1418,6 +1453,23 @@ impl Game {
         })
     }
 
+    /// One look at whether the title goes on without us ([`KeptOut`]), at `frames` updates of ours; the log says so the first
+    /// time. Whether it was said now.
+    fn looks_out(&self, frames: u64) -> bool {
+        let clock = self.at(Site::ClockTime).and_then(|at| mem::read_vec(at, 16)).map(|b| {
+            [0, 4, 8, 12].map(|i| i32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]))
+        });
+        let mut look = self.kept_out.lock().unwrap_or_else(|e| e.into_inner());
+        let first = look.look(frames, clock) && !std::mem::replace(&mut look.said, true);
+        if first {
+            say_err!(
+                "game actions   the title goes on and does not come by here (updates so far: {frames}): a mod has taken its \
+                 whole cheat update over. What the menu and the mods ask for waits."
+            );
+        }
+        first
+    }
+
     /// Whether what `sites` name was found and the title's update runs.
     fn ready(&self, sites: &[Site], needs_player: bool) -> Result<(), String> {
         if BROKEN.load(Ordering::Relaxed) {
@@ -1430,6 +1482,9 @@ impl Game {
                 "Not in this executable: the title's code for it was not found (another build)."
                     .into(),
             );
+        }
+        if self.kept_out.lock().unwrap_or_else(|e| e.into_inner()).so {
+            return Err("Another mod has taken the title's cheat update over, where this is done.".into());
         }
         if FRAMES.load(Ordering::Relaxed) == 0 {
             return Err("Not yet: the title's update has not run (still loading).".into());
@@ -3321,6 +3376,7 @@ fn start(
         sites,
         // SAFETY: `install`'s contract (the only caller): the mapped image, none of its code running yet.
         natives: unsafe { natives::find(base, info) },
+        kept_out: Mutex::default(),
     };
     say!(
         "game actions   natives: {} found by their handlers ({} hashes at two handlers, {} shapes outside a function)",
@@ -3342,6 +3398,15 @@ fn start(
     );
     if GAME.set(game).is_err() {
         return;
+    }
+    let watch = std::thread::Builder::new().name("leonida-kept-out".into()).spawn(|| {
+        while let Some(game) = GAME.get() {
+            std::thread::sleep(KEPT_OUT_EVERY);
+            game.looks_out(FRAMES.load(Ordering::Relaxed));
+        }
+    });
+    if watch.is_err() {
+        log("the thread that looks whether a mod keeps us out could not be started");
     }
     leonida_menu::knobs::provide_game(leonida_menu::knobs::GameHook {
         available,
@@ -4434,6 +4499,62 @@ mod tests {
         assert_eq!((frame_hook(7, 0, 0.5, 9), frame_hook(8, 1, 0.25, 3)), (1, 0));
         assert_eq!(*ASKED.lock().unwrap(), [(7, 0, 0.5, 9, 0), (8, 1, 0.25, 3, 1)], "once each, before our turn");
         assert_eq!(FRAMES.load(Ordering::Relaxed), 2, "and our turn once each");
+    }
+
+    #[test]
+    fn who_is_kept_out_is_told_from_a_pause_and_a_loading() {
+        let clock = |second: i32| Some([12, 0, second, 0]);
+        let looks = |look: &mut KeptOut, frames: u64, seconds: &mut dyn Iterator<Item = i32>| -> Vec<bool> {
+            seconds.map(|s| look.look(frames, clock(s))).collect()
+        };
+        // Our turn comes: never, whatever the clock does.
+        let mut look = KeptOut::default();
+        assert!((0..60).all(|s| !look.look(s, clock(s as i32))));
+        // A pause, however long; what is no clock; and a load that sets the clock three times, one after the other or far apart.
+        assert_eq!(looks(&mut look, 59, &mut std::iter::repeat_n(59, 600)), [false; 600]);
+        assert!((0..60).all(|_| !look.look(59, None)));
+        assert_eq!(looks(&mut look, 59, &mut [1, 2, 3].into_iter().chain(std::iter::repeat_n(3, 60))), [false; 63]);
+        assert_eq!(looks(&mut look, 59, &mut (0..90).map(|s| s / 30)), [false; 90]);
+        // Many loads in one wait do not add up.
+        assert_eq!(looks(&mut look, 59, &mut (0..200).map(|s| s / 2)), [false; 200]);
+        // The clock runs without us: from the tenth look in a row that finds it gone on, and still so in a pause after that.
+        let mut look = KeptOut::default();
+        // (The first look finds our own count gone on, from none.)
+        assert_eq!(looks(&mut look, 7, &mut (0..=10)), [vec![false; 10], vec![true]].concat());
+        assert_eq!(looks(&mut look, 7, &mut [11, 12, 12, 12].into_iter()), [true; 4]);
+        // Our turn is back, and it is asked anew.
+        assert_eq!(looks(&mut look, 8, &mut (13..=22)), [false; 10]);
+        assert!(!look.look(9, clock(23)));
+    }
+
+    /// A made-up title whose clock is here and runs: from the thread's look to the menu's words, in the player's language, and to
+    /// the log, where it comes once.
+    #[test]
+    fn who_is_kept_out_hears_it_from_the_menu_and_once_from_the_log() {
+        static CLOCK: [AtomicI32; 4] = [const { AtomicI32::new(12) }; 4];
+        let at = CLOCK.as_ptr() as usize;
+        let sites = Sites::of(&[(Site::ClockTime, at), (Site::PlayerPed, at)]);
+        let game = Game { base: 0, size: usize::MAX, sites, ..online::tests::title_without(&[]) };
+        let menu = || game.ready(&[Site::PlayerPed], false).unwrap_err();
+        let said = |looks: i32, frames: u64, runs: i32| {
+            (0..looks).filter(|_| {
+                CLOCK[2].fetch_add(runs, Ordering::Relaxed);
+                game.looks_out(frames)
+            }).count()
+        };
+        // (There is no update of the title in this process: without more, the menu takes it for a loading.)
+        assert_eq!(said(30, 0, 0), 0);
+        assert_eq!(said(9, 0, 30), 0);
+        assert!(menu().starts_with("Not yet"), "{}", menu());
+        assert_eq!(said(1, 0, 30), 1, "the tenth look in a row");
+        assert!(menu().starts_with("Another mod"), "{}", menu());
+        assert!(leonida_menu::i18n_trainer::has(&menu()), "every text of the menu is there in its languages");
+        assert_eq!(said(60, 0, 30), 0, "once");
+        // An update comes by, and none again: the menu follows, the log has said it.
+        assert_eq!(said(1, 1, 30), 0);
+        assert!(menu().starts_with("Not yet"), "{}", menu());
+        assert_eq!(said(20, 1, 30), 0, "once in a run");
+        assert!(menu().starts_with("Another mod"), "{}", menu());
     }
 
     #[test]
