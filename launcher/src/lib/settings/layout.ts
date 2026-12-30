@@ -8,14 +8,19 @@ export type SettingsTabId = 'image' | 'display' | 'paths' | 'launcher' | 'advanc
 /** The window's own settings: they apply at once. */
 export type AppKey = 'language' | 'theme' | 'uiSize' | 'minimizeWhilePlaying' | 'countPlays'
 
+export type F1Key = 'skip_intro' | 'vsync' | 'ray_tracing'
+
+/** Whether an option of the F1 menu's file is on while no line there says so. */
+export const onByItself = (key: F1Key): boolean => key === 'ray_tracing'
+
 /** Where a row's value lives. */
 export type FieldSource =
   | { kind: 'launch'; key: keyof LaunchOptions }
   | { kind: 'path'; key: keyof Paths }
   /** A settings.rs definition key (settings.ini). */
   | { kind: 'setting'; key: string }
-  /** An option kept in the file of the game's F1 menu alone (settings.rs `MENU_KEYS`): `1`, or no line. */
-  | { kind: 'f1'; key: 'skip_intro' | 'vsync' }
+  /** An option kept in the file of the game's F1 menu alone (settings.rs `MENU_KEYS`): `1` or `0`, and no line where it is as by itself (`onByItself`). */
+  | { kind: 'f1'; key: F1Key }
   | { kind: 'app'; key: AppKey }
   /** A button that does something (no value): the NVIDIA driver profile, the shader cache. */
   | { kind: 'action'; key: 'nvProfile' | 'clearCache' | 'clearNative' | 'shortcuts' | 'givenZip' | 'playtime' }
@@ -160,6 +165,10 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
       // Beside what decides the picture's cost, not with the other textures: it is the first thing to lower on 8 GB.
       row('texture_detail', setting('texture_detail'), 'stepper'),
       row('upscaler_sharpening', setting('upscaler_sharpening'), 'stepper', { dimWhen: UPSCALER_OFF }),
+      own('rayTracing', { kind: 'f1', key: 'ray_tracing' }, 'switch', {
+        label: 'settings.graphics.rayTracing.label',
+        hint: 'settings.graphics.rayTracing.hint',
+      }),
       row('dlss_rr', setting('dlss_rr'), 'switch', { dimWhen: NOT_DLSS }),
       row('raw_reflections', setting('raw_reflections'), 'switch', { dimWhen: [NOT_DLSS, RECONSTRUCTION_OFF] }),
       row('fsr_rr', setting('fsr_rr'), 'switch', { dimWhen: NOT_FSR }),

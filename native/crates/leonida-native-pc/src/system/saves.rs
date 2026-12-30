@@ -404,7 +404,7 @@ fn failed(what: &str, e: &Error) -> HRESULT {
     if e.kind() == ErrorKind::StorageFull { DISK_FULL } else { NO_ACCESS }
 }
 
-pub(super) fn free_on_disk(folder: &Path) -> u64 {
+pub(crate) fn free_on_disk(folder: &Path) -> u64 {
     let mut free = u64::MAX;
     // SAFETY: a path and a place of our own.
     if let Err(e) = unsafe { GetDiskFreeSpaceExW(&HSTRING::from(folder), Some(&mut free), None, None) } {
@@ -1031,11 +1031,10 @@ pub(super) extern "system" fn write_async(update: *const Arc<Update>, block: *mu
         Ok(update) => update.clone(),
         Err(e) => return e,
     };
-    let call = match tasks::begin(block) {
+    let call = match tasks::begin_taken(block) {
         Ok(call) => call,
         Err(e) => return e,
     };
-    call.take();
     let (asked, ticket) = (Instant::now(), ticket());
     // (Who leaves the game from its pause menu waits until this one is on the disk.)
     let number = leonida_native_usual::modules::xgamesave::begins(&update.name);

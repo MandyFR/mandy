@@ -4467,12 +4467,43 @@ fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
     })
 }
 
+/// Alpha prepass pixel shader (`PS_AlphaPrepass`) of car lamp lenses: with it head and tail
+/// lamps are reported to sparkle like TV static on AMD cards. Other programs draw the lens
+/// itself, which stays. Left out on AMD GPUs unless `LEONIDA_AMD_LENS_PREPASS` is `1`. Not
+/// tried on a Radeon here. (Origin: `native/NOTICE.md`.)
+const AMD_LENS_PREPASS: &str = "3f1c61d954b46f31";
+
+/// Whether the lamp lens prepass is left out on a card that is AMD's (`amd`) or not,
+/// `LEONIDA_AMD_LENS_PREPASS` saying `asked`.
+fn lens_left_out_on(amd: bool, asked: Option<bool>) -> bool {
+    amd && asked != Some(true)
+}
+
+fn amd_lens_left_out(shaders: &[Arc<Shader>]) -> bool {
+    if !shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_LENS_PREPASS)) {
+        return false;
+    }
+    static LEFT_OUT: OnceLock<bool> = OnceLock::new();
+    *LEFT_OUT.get_or_init(|| {
+        let amd = crate::host::host().is_some_and(|h| h.is_amd());
+        let asked = leonida_shader::emit::amd::switch_word(std::env::var("LEONIDA_AMD_LENS_PREPASS").ok().as_deref());
+        let left_out = lens_left_out_on(amd, asked);
+        if amd {
+            tracing::info!(?asked, left_out, "AMD card: the lamp lens prepass");
+        }
+        left_out
+    })
+}
+
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in LEONIDA_LEAVE_OUT");
     }
     if amd_glass_left_out(shaders) {
         return Some("AMD amdxc64 breakable-glass prepass crash workaround (LEONIDA_AMD_GLASS_PREPASS=1 keeps it)");
+    }
+    if amd_lens_left_out(shaders) {
+        return Some("sparkling car lamps on AMD cards (LEONIDA_AMD_LENS_PREPASS=1 keeps it)");
     }
     None
 }
@@ -4514,6 +4545,13 @@ mod tests {
                 assert!(!glass_left_out_on(false, good, asked));
             }
         }
+    }
+
+    /// The lamp lens prepass is left out on AMD cards alone, unless the switch keeps it.
+    #[test]
+    fn the_lamp_lens_prepass_is_left_out_on_amd_cards_unless_kept() {
+        assert_eq!([None, Some(false), Some(true)].map(|asked| lens_left_out_on(true, asked)), [true, true, false]);
+        assert_eq!([None, Some(false), Some(true)].map(|asked| lens_left_out_on(false, asked)), [false; 3]);
     }
 
     #[test]

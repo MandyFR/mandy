@@ -1171,6 +1171,10 @@ struct State {
     /// DLSS-G was on since its resources were last freed: it may hold them
     /// while it is off ([`let_go`]).
     holds: bool,
+    /// Presents in a row it was off and not asked for while it holds them,
+    /// and the last submission sent at the first of them ([`let_go`]).
+    rests: u32,
+    behind: u64,
     /// The typed formats of the last tagged frame, with `LEONIDA_FG_FORMATS`
     /// ([`typed_formats`], `crate::dlssfg::gives_formats`), and those of the
     /// options DLSS-G was last given.
@@ -1693,11 +1697,11 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], plain: bool) {
         let _ = crate::dlssfg::for_streamline(false);
         state.car.clear();
         let_inputs_go(state);
-        // Turned off while DLSS-G was off for a frame or a menu already.
-        let_go(functions, state);
+        let_go(functions, state, card());
         return;
     }
     state.aside = false;
+    state.rests = 0;
     let (tagged, sizes) = match state.prepared.take() {
         Some((prepared, tagged, sizes)) if prepared == frame => (tagged, sizes),
         _ => tag_frame(sl, state, None, frame, size, wanted, None, None, plain, &mut FieldTag::NotSent),
@@ -1730,7 +1734,8 @@ fn idle(wanted: u32, state: &State) -> bool {
 
 /// Another generator presents on Streamline's swap chain (FSR, MVFG or DittoSR
 /// chosen in the menu, or leonida's own DLSS path once Streamline gave up):
-/// DLSS-G goes off before its first present, its resources freed for it. As
+/// DLSS-G goes off before its first present, its resources freed some presents
+/// later ([`let_go`]). As
 /// skuza-oss/vodka, whose FSR frames go through the same proxy
 /// (`dlssfg::present`, `streamline_off`), GPL-3.0-or-later.
 pub(crate) fn stand_aside() {
@@ -1738,23 +1743,26 @@ pub(crate) fn stand_aside() {
         return;
     }
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(state) = guard.as_mut().filter(|s| !s.aside) else { return };
+    let Some(state) = guard.as_mut() else { return };
+    if state.aside {
+        if let Some(functions) = FUNCTIONS.get() {
+            let_go(functions, state, card());
+        }
+        return;
+    }
     state.aside = true;
-    // (Never asked to be on: it holds nothing.)
-    if state.native_most != 0
+    if state.on
         && let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options)
     {
-        let options = options(false, 1, false);
+        let options = options(false, 1, true);
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
         // SAFETY: filled options for viewport 0, on the presenting thread.
         let code = unsafe { set_options(&viewport, &options) };
-        if state.on {
-            SWITCHED_OFF.fetch_add(1, Relaxed);
-        }
-        tracing::info!(result = abi::result_name(code), "Streamline: DLSS Frame Generation off, its resources freed; another generator has the presents");
+        SWITCHED_OFF.fetch_add(1, Relaxed);
+        tracing::info!(result = abi::result_name(code), "Streamline: DLSS Frame Generation off; another generator has the presents");
     }
     state.on = false;
-    state.holds = false;
+    state.rests = 0;
     state.generated = 0;
     state.prepared = None;
     state.previous_sizes = None;
@@ -1854,15 +1862,38 @@ fn options(on: bool, count: u32, keep: bool) -> abi::DlssgOptions {
     options
 }
 
+/// Presents DLSS-G stays off for before its resources are freed ([`let_go`]).
+const RESTS: u32 = 8;
+
+/// The last submission sent and the last one the card has finished. (Of a
+/// removed device none finishes any more: `crate::host`.)
+fn card() -> [u64; 2] {
+    [crate::host::started(), crate::host::finished()]
+}
+
 /// Frees what DLSS-G holds while it is off, once frame generation is no longer
 /// asked for: some 490 MB of the card's memory at 1440p and 725 at 4K by
 /// NVIDIA's guide. A menu, a load or a frame without tags keeps it, so that it
 /// comes back without a stall. As a GPL-3.0-or-later port does
 /// (docs/credits.md).
-fn let_go(functions: &Functions, state: &mut State) {
-    if !std::mem::take(&mut state.holds) {
+///
+/// Called at each present it is off and not asked for: never with the call
+/// that turns it off, whose resources the card may still be using, but
+/// [`RESTS`] presents later and once what was `sent` by then is `finished`.
+/// Nothing waits here; asked for again before that, it keeps them.
+fn let_go(functions: &Functions, state: &mut State, [sent, finished]: [u64; 2]) {
+    if !state.holds {
         return;
     }
+    if state.rests == 0 {
+        state.behind = sent;
+    }
+    state.rests = state.rests.saturating_add(1);
+    if state.rests < RESTS || finished < state.behind {
+        return;
+    }
+    state.holds = false;
+    state.rests = 0;
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     // SAFETY: filled options for viewport 0, on the presenting thread.
@@ -1951,10 +1982,9 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32) {
     if on {
         crate::mfg::try_unlock_loaded_providers();
     }
-    // No longer asked for: off for good, nothing kept.
-    let keep = wanted != 0;
+    // Off, its resources are kept, whoever turned it off ([`let_go`]).
     let try_set = |enable: bool, gen_count: u32| -> i32 {
-        let mut options = options(enable, gen_count, keep);
+        let mut options = options(enable, gen_count, true);
         if let Some(f) = formats {
             options.color_buffer_format = f.colour;
             options.hud_less_buffer_format = f.colour;
@@ -1966,7 +1996,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32) {
     };
     let was_on = state.on;
     let code = try_set(on, generated);
-    tracing::info!(on, times = if on { generated + 1 } else { 1 }, kept = on || keep, ?formats, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
+    tracing::info!(on, times = if on { generated + 1 } else { 1 }, ?formats, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
     if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
         if on != was_on {
             if on { &SWITCHED_ON } else { &SWITCHED_OFF }.fetch_add(1, Relaxed);
@@ -1978,7 +2008,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32) {
         state.on = on;
         state.generated = generated;
         state.formats_given = formats;
-        state.holds = on || (state.holds && keep);
+        state.holds |= on;
         if on && !crate::mfg::gate_patched() {
             crate::mfg::try_unlock_loaded_providers();
             let unlocked = most_taken(state.native_most.max(1));
@@ -2797,7 +2827,8 @@ mod tests {
     }
 
     /// Off for a menu, a load or a cycle DLSS-G keeps its resources; turned off
-    /// by the player it frees them, once, though it was off already.
+    /// by the player it frees them, once, though it was off already: some
+    /// presents later and behind the card, never in the call that turns it off.
     #[test]
     fn its_resources_go_only_when_frame_generation_is_no_longer_asked_for() {
         let functions = Functions { dlssg_set_options: Some(record_flags), ..Default::default() };
@@ -2805,24 +2836,32 @@ mod tests {
         let kept = (abi::DLSSG_OFF, abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF);
         let (freed, on) = ((abi::DLSSG_OFF, 0), (abi::DLSSG_ON, abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF));
         let taken = || std::mem::take(&mut *FLAGS.lock().unwrap());
+        // `n` presents off and not asked for, the card at `finished` of `sent`.
+        let rest = |state: &mut State, n: u32, sent: u64, finished: u64| (0..n).for_each(|_| let_go(&functions, state, [sent, finished]));
         // Never on: nothing to free.
         let mut state = new();
-        let_go(&functions, &mut state);
+        rest(&mut state, RESTS * 2, 1, 1);
         assert_eq!(taken(), []);
         // On, then turned off.
         present_step(&functions, &mut state, true, None, 1, true);
         assert!(state.holds);
         present_step(&functions, &mut state, false, None, 0, true);
-        let_go(&functions, &mut state);
-        assert_eq!(taken(), [on, freed]);
+        assert_eq!(taken(), [on, kept]);
+        rest(&mut state, RESTS - 1, 7, 7);
+        assert_eq!(taken(), []);
+        rest(&mut state, RESTS, 8, 8);
+        assert_eq!(taken(), [freed]);
         assert!(!state.holds && !state.on);
-        // On, a menu (no tags), turned off in it: freed at the next present.
+        // On, a menu (no tags), turned off in it; the card has not finished
+        // what was sent by then: freed only once it has.
         present_step(&functions, &mut state, true, None, 1, true);
         present_step(&functions, &mut state, false, None, 1, true);
         assert!(state.holds && !state.on);
-        let_go(&functions, &mut state);
-        let_go(&functions, &mut state);
-        assert_eq!(taken(), [on, kept, freed]);
+        rest(&mut state, 1, 20, 19);
+        rest(&mut state, RESTS * 4, 30, 19);
+        assert_eq!(taken(), [on, kept]);
+        rest(&mut state, 2, 31, 20);
+        assert_eq!(taken(), [freed]);
         // And on again.
         present_step(&functions, &mut state, true, None, 1, true);
         assert_eq!(taken(), [on]);

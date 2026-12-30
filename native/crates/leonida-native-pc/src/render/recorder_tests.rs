@@ -961,6 +961,57 @@ fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
     true
 }
 
+/// Double glass is looked for in the table of the very dispatch that chooses its rays, which comes behind one with another table. (It once was looked for in
+/// that one's, and so never found.)
+#[test]
+fn double_glass_is_found_in_the_table_of_its_own_dispatch() {
+    use super::super::smooth::tests as glass;
+    let _one = super::super::smooth::held(&glass::ONE);
+    const CHOOSES: u64 = 0xd2b1_69b8_2f67_ec5b;
+    let Some(code) = compiled("cs_6_0", "RWByteAddressBuffer o : register(u4, space1); [numthreads(1, 1, 1)] void main() { o.Store(0, 7); }") else { return };
+    let data = || Data { roots: [vec![], vec![], vec![ROOT_UAV]], ..Data::of(COMPUTE) }.written();
+    let objects = [0xc0de, CHOOSES].map(|hash| Object { programs: vec![(5, hash)], parts: vec![] });
+    let Some(mut d) = Desk::new("double-glass", &[0xc0de, CHOOSES].map(|hash| (hash, 3, 0, data(), code.clone())), &objects) else { return };
+    let shape = glass::LAYER_OF_GLASS;
+    let api = api::plain(shape, 0);
+    let layer = d.r.textures.of(api, &shape).expect("the layer");
+    d.r.views.own(40, api, &shape, None, false);
+    put(d.record(40), super::super::records::of_object(false, Name::of(api), None, 40).expect("a record"));
+    // (The first has a small table with nothing of ours in it; the other's is as long as the one every program can read, up to the glass.)
+    let tables = [d.layout(1, &[(6, 0)], &[], &[]), d.layout(118, &[(3, 117)], &[], &[])];
+    let programs = [(tables[0], 1usize), (tables[1], 2)].map(|(table, object)| {
+        let p = d.m.take(0x130);
+        put(p + 0xe8, table);
+        put(p + 0x108, [TABLE_A, 0xff, 0xff, 0xff]);
+        put(p + 0x112, [ROOT_UAV, 1]);
+        put(p + 0x120, object);
+        p
+    });
+    d.bind(0, 3, d.record(40));
+    d.set(Pipe::Compute.values().3, RESULTS);
+    glass::no_glass_yet();
+    // (The first frame only finds that there is some.)
+    for frame in 0..2 {
+        glass::draw_glass(&d.gpu, &layer, &glass::two_panes);
+        for program in programs {
+            d.set(at::PROGRAM, program);
+            d.raise(engine::table_bits(0));
+            // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+            unsafe { d.rec.dispatch([1, 1, 1], None) };
+        }
+        assert_eq!(d.results(1), [7], "the engine's own step runs behind it");
+        let mut ways = std::collections::BTreeMap::<u32, usize>::new();
+        glass::glass_drawn(&d.gpu, &layer).iter().for_each(|(way, _)| *ways.entry(way & 0xff_ffff).or_default() += 1);
+        let points: usize = ways.values().sum();
+        // (The points in the picture's corners have none to both sides of them.)
+        let fewer = if ways.len() == 2 { *ways.values().min().unwrap() } else { 0 };
+        assert!(if frame == 0 { fewer * 2 == points } else { fewer <= 4 }, "frame {frame}: {ways:x?} of {points}");
+    }
+    d.rec.segment();
+    d.r.frame();
+    d.quiet();
+}
+
 /// The same program finds its two tables at each other's slots in the same list, though neither table is another one: what was put together
 /// for the first call must not answer for the second.
 #[test]
@@ -1090,6 +1141,33 @@ fn a_plain_table_word_reuses_the_cell_view_and_rejects_a_stale_one() {
     let slot = unsafe { d.rec.slot_of_cell(1, 0, 0, cell) };
     assert_ne!(slot, NONE);
     assert_eq!(d.r.views.transient_count(), before + 1, "a stale view is not reused");
+}
+
+/// Behind one row of the engine's a dispatch has to find noughts, so it reads the row through a view, which ends. Draws, longer lists and constants
+/// keep their short addresses.
+#[test]
+fn a_row_that_a_dispatch_reads_ends() {
+    let Some(mut d) = Desk::new("rows-end", &[], &[]) else { return };
+    let bytes = |d: &mut Desk, address: u64, len: u64| {
+        d.m.of(super::super::records::of_object(false, Name::of(api::buffer(address, len as _)), None, super::super::records::NOWHERE).expect("a record")) as u64
+    };
+    let (row, rows) = (bytes(&mut d, ARENA + 0x400, 64), bytes(&mut d, ARENA + 0x800, 128));
+    let constants = d.m.of(constant_record(ARENA + 0x100, 64)) as u64;
+    for n in [0, 1] {
+        d.rec.tables[n][0] = Table { run: NONE, cells: [row, rows, constants].map(|record| Cell { record, known: false, ..EMPTY }).to_vec(), stamp: 1, ..Default::default() };
+        // SAFETY: the table is ours, its records are of the engine's form, and the recorder records on this thread.
+        let cells = [0, 1, 2].map(|e| unsafe { d.rec.cell(n, 0, e) });
+        assert_eq!(cells.map(|c| c.short != 0), [n == 0, true, true], "{n}");
+        assert_eq!(cells[0].va, d.r.space.va(ARENA + 0x400));
+        if n == 1 {
+            d.rec.tables[n][0].cells[0].known = false;
+            // SAFETY: as above.
+            let word = unsafe { d.rec.word_of(n, 0, 0, Cell { record: row, known: false, ..EMPTY }, false) };
+            let slot = d.rec.tables[n][0].cells[0].slot;
+            assert!(slot != NONE && word == d.r.views.slot_word(slot, false), "a view of its own");
+        }
+    }
+    d.quiet();
 }
 
 /// Where a buffer lies on the card is kept from draw to draw, and asked again when memory went or is other memory.

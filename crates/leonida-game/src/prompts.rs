@@ -7,12 +7,12 @@
 //! gamepad binds to the icon's control. [`playstation`] redraws the letters
 //! of the buttons as a PlayStation pad's symbols. [`hook`] hands the redrawn
 //! movie to the title. The movie is recognised by its structure, and nothing
-//! of it is kept here. Prompts do not follow rebinding; they follow a device
-//! change only from the next load of the icon movie (`hook::Pick`), and the
+//! of it is kept here. Prompts follow another key ([`change_keys`]) and a device
+//! change from the next load of the icon movie on (`hook::Pick`), and the
 //! title's animated prompts keep their own pictures.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use leonida_core::pad::{
@@ -260,7 +260,55 @@ pub fn use_printed_letters(printed: [u8; 26]) -> bool {
 
 /// The keys F1's MOUSE AND KEYBOARD binds to each control (`bindings.ini`),
 /// when it is on: the prompts show those in place of the stand-in pad's.
-static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
+type Keys = Vec<(PadControl, Vec<u8>)>;
+
+/// The keys the caps name: those on foot, and those at the wheel where they are others.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Named {
+    foot: Option<Keys>,
+    driving: Option<Keys>,
+}
+
+/// Unset: the stand-in pad's.
+static NAMED: RwLock<Option<Arc<Named>>> = RwLock::new(None);
+
+fn named() -> Arc<Named> {
+    NAMED.read().unwrap_or_else(PoisonError::into_inner).clone().unwrap_or_default()
+}
+
+/// Gives keys that were not given yet; `false` when they were.
+fn name_first(keys: Keys, of: impl Fn(&mut Named) -> &mut Option<Keys>) -> bool {
+    let mut now = NAMED.write().unwrap_or_else(PoisonError::into_inner);
+    let mut new = now.as_deref().cloned().unwrap_or_default();
+    let slot = of(&mut new);
+    if slot.is_some() {
+        return false;
+    }
+    *slot = Some(keys);
+    *now = Some(Arc::new(new));
+    true
+}
+
+/// The player's keys are others from now on. The caps name them from the next load of the icon movie on that comes after they
+/// were drawn ([`hook`] draws them, on a thread of its own); a picture on the screen stays as it is. Nothing happens, and this is
+/// `false`, where no keys were given at the start, or where these are the ones there are.
+pub fn change_keys(foot: Keys, driving: Keys) -> bool {
+    let new = Named { foot: Some(foot), driving: Some(driving) };
+    {
+        let mut now = NAMED.write().unwrap_or_else(PoisonError::into_inner);
+        if !is_a_change(now.as_deref(), &new) {
+            return false;
+        }
+        *now = Some(Arc::new(new));
+    }
+    #[cfg(windows)]
+    hook::draw_anew();
+    true
+}
+
+fn is_a_change(now: Option<&Named>, new: &Named) -> bool {
+    now.is_some_and(|now| now.foot.is_some() && now != new)
+}
 
 /// Has the prompts show `keys` (each control's keys, first choice first)
 /// instead of the stand-in pad's. Called before the hook is placed; `false`
@@ -268,14 +316,13 @@ static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
 /// (bound to the mouse wheel, or not at all: the right stick is the mouse)
 /// keeps its gamepad picture.
 pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
-    BOUND_KEYS.set(keys).is_ok()
+    name_first(keys, |named| &mut named.foot)
 }
 
 // Keep controller pictures and menu bindings independent of gameplay. The
 // title caches icons, so swap the *keyboard child* of a live icon, never the
 // icon class itself. One nibble per physical pad source holds the inverse
 // mapping into the movie's prebuilt labels. Zero selects the usual key cap.
-static DRIVING_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
 static KEY_CAPS: AtomicU64 = AtomicU64::new(0);
 // Title icon numbers in 0x3000..0x300f source order.
 const PAD_ICONS: [u32; 16] = [4, 7, 5, 6, 33, 31, 30, 32, 34, 35, 16, 36, 37, 25, 39, 38];
@@ -296,7 +343,7 @@ const LITERAL_LOOK: usize = DRIVE_LOOK + DRIVE_SOURCES.len();
 const _: () = assert!(FOOT_SOURCES[FOOT_SOURCES.len() - 1] == DRIVE_SOURCES[0] && LITERAL_LOOK - 2 <= 15);
 
 pub fn use_driving_keys(keys: Vec<(PadControl, Vec<u8>)>) {
-    let _ = DRIVING_KEYS.set(keys);
+    let _ = name_first(keys, |named| &mut named.driving);
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -350,10 +397,18 @@ impl KeyCapLayout {
         Self(result)
     }
 
-    pub fn show(self) {
-        if KEY_CAPS.load(Ordering::Relaxed) != self.0 {
+    /// The pictures are these from now on; whether they were others.
+    pub fn show(self) -> bool {
+        let others = KEY_CAPS.load(Ordering::Relaxed) != self.0;
+        if others {
             KEY_CAPS.store(self.0, Ordering::Relaxed);
         }
+        others
+    }
+
+    /// Whether this button shows the keys that are the button's own there, beside what the driving has on it.
+    pub fn is_literal(self, source: u8) -> bool {
+        self.marker(source) == LITERAL_LOOK
     }
 
     fn code(self, source: u8) -> usize {
@@ -394,7 +449,7 @@ impl KeyCapLayout {
 }
 
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
+    labels_for(named().foot.as_deref(), controls)
 }
 
 /// [`input_labels`] with the bound keys given: with them, a control shows
@@ -2068,6 +2123,16 @@ mod tests {
         assert_eq!(icon_number(b"icon_1a"), None);
         assert_eq!(icon_number(b""), None);
         assert_eq!(icon_number(b"icon_99999999999"), None);
+    }
+
+    #[test]
+    fn only_other_keys_than_those_there_are_are_a_change() {
+        use super::{Named, is_a_change};
+        let of = |vk: u8, wheel: u8| Named { foot: Some(vec![(PadControl::B, vec![vk])]), driving: Some(vec![(PadControl::B, vec![wheel])]) };
+        assert!(!is_a_change(None, &of(b'R', 8)), "no keys were given at the start: the pictures are not ours to draw");
+        assert!(!is_a_change(Some(&Named::default()), &of(b'R', 8)));
+        assert!(!is_a_change(Some(&of(b'R', 8)), &of(b'R', 8)));
+        assert!(is_a_change(Some(&of(b'R', 8)), &of(0x11, 8)) && is_a_change(Some(&of(b'R', 8)), &of(b'R', b'R')));
     }
 
     #[test]

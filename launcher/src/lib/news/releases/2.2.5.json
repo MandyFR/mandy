@@ -1,0 +1,209 @@
+{
+  "version": "2.2.5",
+  "texts": {
+    "en": {
+      "title": "Fewer lost cards, a finer picture",
+      "lead": "The first start prepares some shaders again, once only.",
+      "items": [
+        {
+          "name": "Intel Arc and Radeon",
+          "text": "Many guards against a lost graphics card, in both engines. Tell us how it goes"
+        },
+        {
+          "name": "Starts",
+          "text": "The game starts again on handhelds, and a loading that never ended with little RAM now ends"
+        },
+        {
+          "name": "Picture",
+          "text": "Finer far water and roads, trees that look like trees in reflections, and a phone you can read by day"
+        },
+        {
+          "name": "Ultrawide",
+          "text": "The HUD, menus and films keep their place and shape, in both engines"
+        },
+        {
+          "name": "Mods",
+          "text": "More of them work in Native, and the benchmark is VIrage 1.0.0"
+        },
+        {
+          "name": "Settings",
+          "text": "Ray tracing is in Settings, Image. Also new: a cap for all frames shown, and “Mute in background”"
+        },
+        {
+          "name": "F3 and F4",
+          "text": "F3 says much more, and F4 can refuel your vehicle"
+        }
+      ]
+    },
+    "fr": {
+      "title": "Moins de cartes perdues, image plus fine",
+      "lead": "Le premier démarrage prépare de nouveau quelques shaders, une seule fois.",
+      "items": [
+        {
+          "name": "Intel Arc et Radeon",
+          "text": "Beaucoup de protections contre la perte de la carte graphique, dans les deux moteurs. Dis-nous ce que ça donne"
+        },
+        {
+          "name": "Démarrage",
+          "text": "Le jeu démarre de nouveau sur les consoles portables, et un chargement sans fin avec peu de RAM se termine enfin"
+        },
+        {
+          "name": "Image",
+          "text": "Eau et routes plus fines au loin, de vrais arbres dans les reflets, et un téléphone lisible en plein jour"
+        },
+        {
+          "name": "Ultra-large",
+          "text": "L’interface, les menus et les films gardent leur place et leur forme, dans les deux moteurs"
+        },
+        {
+          "name": "Mods",
+          "text": "Davantage fonctionnent en Natif, et le banc d’essai est VIrage 1.0.0"
+        },
+        {
+          "name": "Réglages",
+          "text": "Ray tracing dans Réglages, Image. Aussi : une limite d’images affichées, et le son coupé en arrière-plan"
+        },
+        {
+          "name": "F3 et F4",
+          "text": "F3 en dit bien plus, et F4 peut refaire le plein de ton véhicule"
+        }
+      ]
+    },
+    "de": {
+      "title": "Weniger verlorene Karten, feineres Bild",
+      "lead": "Der erste Start bereitet einige Shader neu vor, nur einmal.",
+      "items": [
+        {
+          "name": "Intel Arc und Radeon",
+          "text": "Viele Schutzmaßnahmen gegen den Verlust der Grafikkarte, in beiden Engines. Sagen Sie uns, wie es läuft"
+        },
+        {
+          "name": "Start",
+          "text": "Das Spiel startet wieder auf Handhelds, und ein endloses Laden bei wenig RAM endet jetzt"
+        },
+        {
+          "name": "Bild",
+          "text": "Feineres Wasser und feinere Straßen in der Ferne, echte Bäume in Spiegelungen und ein bei Tag lesbares Handy"
+        },
+        {
+          "name": "Ultrawide",
+          "text": "HUD, Menüs und Filme behalten Platz und Form, in beiden Engines"
+        },
+        {
+          "name": "Mods",
+          "text": "Mehr davon laufen in Native, und der Benchmark ist VIrage 1.0.0"
+        },
+        {
+          "name": "Einstellungen",
+          "text": "Raytracing unter Einstellungen, Bild. Neu: ein Limit für alle gezeigten Bilder und Stummschalten im Hintergrund"
+        },
+        {
+          "name": "F3 und F4",
+          "text": "F3 zeigt viel mehr, und F4 kann Ihr Fahrzeug betanken"
+        }
+      ]
+    },
+    "es": {
+      "title": "Menos tarjetas perdidas, imagen más fina",
+      "lead": "El primer inicio vuelve a preparar algunos shaders, una sola vez.",
+      "items": [
+        {
+          "name": "Intel Arc y Radeon",
+          "text": "Muchas protecciones contra la pérdida de la tarjeta gráfica, en ambos motores. Cuéntanos qué tal"
+        },
+        {
+          "name": "Inicio",
+          "text": "El juego vuelve a iniciarse en consolas portátiles, y una carga sin fin con poca RAM ya termina"
+        },
+        {
+          "name": "Imagen",
+          "text": "Agua y carreteras lejanas más finas, árboles que parecen árboles en los reflejos y un móvil legible de día"
+        },
+        {
+          "name": "Ultrapanorámico",
+          "text": "La interfaz, los menús y las películas conservan su sitio y su forma, en ambos motores"
+        },
+        {
+          "name": "Mods",
+          "text": "Más mods funcionan en el nativo, y la prueba de rendimiento es VIrage 1.0.0"
+        },
+        {
+          "name": "Ajustes",
+          "text": "Trazado de rayos en Ajustes, Imagen. También: un límite de imágenes mostradas y silenciar en segundo plano"
+        },
+        {
+          "name": "F3 y F4",
+          "text": "F3 dice mucho más, y F4 puede repostar tu vehículo"
+        }
+      ]
+    },
+    "pt": {
+      "title": "Menos placas perdidas, imagem mais fina",
+      "lead": "A primeira abertura prepara alguns shaders de novo, uma vez só.",
+      "items": [
+        {
+          "name": "Intel Arc e Radeon",
+          "text": "Muitas proteções contra a perda da placa de vídeo, nos dois motores. Conte para a gente como foi"
+        },
+        {
+          "name": "Início",
+          "text": "O jogo volta a abrir em consoles portáteis, e um carregamento sem fim com pouca RAM agora termina"
+        },
+        {
+          "name": "Imagem",
+          "text": "Água e estradas distantes mais finas, árvores que parecem árvores nos reflexos e um celular legível de dia"
+        },
+        {
+          "name": "Ultrawide",
+          "text": "A interface, os menus e os filmes mantêm o lugar e a forma, nos dois motores"
+        },
+        {
+          "name": "Mods",
+          "text": "Mais mods funcionam no nativo, e o benchmark é o VIrage 1.0.0"
+        },
+        {
+          "name": "Configurações",
+          "text": "Ray tracing em Configurações, Imagem. Também: um limite de quadros mostrados e silenciar em segundo plano"
+        },
+        {
+          "name": "F3 e F4",
+          "text": "O F3 mostra muito mais, e o F4 pode abastecer seu veículo"
+        }
+      ]
+    },
+    "ru": {
+      "title": "Реже теряется видеокарта, картинка чётче",
+      "lead": "Первый запуск один раз заново подготовит часть шейдеров.",
+      "items": [
+        {
+          "name": "Intel Arc и Radeon",
+          "text": "Много защит от потери видеокарты в обоих движках. Расскажите, как работает"
+        },
+        {
+          "name": "Запуск",
+          "text": "Игра снова запускается на портативных ПК, а бесконечная загрузка при нехватке ОЗУ теперь завершается"
+        },
+        {
+          "name": "Картинка",
+          "text": "Дальняя вода и дороги чётче, деревья в отражениях похожи на деревья, а экран телефона читается днём"
+        },
+        {
+          "name": "Ультраширокий экран",
+          "text": "Интерфейс, меню и ролики сохраняют место и форму в обоих движках"
+        },
+        {
+          "name": "Моды",
+          "text": "В нативном движке работает больше модов, а тест производительности теперь VIrage 1.0.0"
+        },
+        {
+          "name": "Настройки",
+          "text": "Трассировка лучей: Настройки, Изображение. Ещё: предел для всех показанных кадров и отключение звука в фоне"
+        },
+        {
+          "name": "F3 и F4",
+          "text": "F3 показывает намного больше, а F4 может заправить вашу машину"
+        }
+      ]
+    }
+  }
+}

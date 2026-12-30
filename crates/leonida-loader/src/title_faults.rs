@@ -157,7 +157,7 @@ fn context_free(ctx: &CONTEXT) -> bool {
         && u64::from_le_bytes(head) & 0xffff_ffff != NONE_FREE
 }
 
-static PLACES: [Place; 24] = [
+static PLACES: [Place; 27] = [
     // The kind of a streamed object: three tables are asked for its number, and only the first two answers are tested.
     // Met at the end of the loading, on some PCs at every start. The caller asks a table with the kind; 255 is the one
     // number that table answers "none" for, and the caller then leaves by its own way out.
@@ -218,6 +218,34 @@ static PLACES: [Place; 24] = [
             (0x4be_bbb1, Code::new(13, 0x874a_5405_1e7e_2b41)),
         ],
         what: "a search for a free character met one that has no tasks yet: it is not free",
+    },
+    // Two short questions about a part of an entity, which is looked up and may not be there (any more). Without it they get
+    // what an entity has that takes no part in either: the part is not active, and the character does not writhe.
+    Place {
+        name: "part",
+        at: 0x69_af23,
+        fault: reads(rax, 0x20),
+        answer: Answer::At(0x69_af2a, Some(1)),
+        code: &[(0x69_af10, Code::new(31, 0xb742_f129_6df3_a855))],
+        what: "an entity was asked whether a part of it is inactive that it does not have: it is",
+    },
+    Place {
+        name: "part",
+        at: 0x44f_41a4,
+        fault: reads(rax, 0xe5d),
+        answer: Answer::At(0x44f_41af, Some(0)),
+        code: &[(0x44f_4190, Code::new(40, 0x2edc_a7dc_b4d4_3e7f))],
+        what: "a character was asked whether it writhes and had not the part that knows: it does not",
+    },
+    // The hash of the script's name that asks for it, where no script of the title's runs: a mod's host can ask so before the
+    // world is there. 0 is what the title has for no name.
+    Place {
+        name: "nameless",
+        at: 0x20f_36d9,
+        fault: reads(rax, 0x2b8),
+        answer: Answer::At(0x20f_36df, Some(0)),
+        code: &[(0x20f_36c0, Code::new(37, 0x8a06_0e3a_bea3_3cbf))],
+        what: "a script's name was asked for where no script ran: none",
     },
     // A walk over the rooms loaded, by their bounds: a place in the pool without its room. The bounds read instead are
     // those of nothing, their least past their most, which the title's next test passes over.
@@ -660,6 +688,17 @@ mod tests {
     #[test]
     fn a_character_without_tasks_is_not_free() {
         assert_eq!(goes_on(0x4be_bb60).0, 0x4be_bbb1, "the way out of the other tests, which clears the answer");
+    }
+
+    #[test]
+    fn no_script_has_no_name() {
+        assert_eq!(goes_on(0x20f_36d9), (0x20f_36df, 0));
+    }
+
+    #[test]
+    fn a_part_that_is_not_there_is_inactive_and_does_not_writhe() {
+        assert_eq!(goes_on(0x69_af23), (0x69_af2a, 1));
+        assert_eq!(goes_on(0x44f_41a4), (0x44f_41af, 0));
     }
 
     /// The bounds of nothing are what the title's own test (least at most most, on each axis) passes over.

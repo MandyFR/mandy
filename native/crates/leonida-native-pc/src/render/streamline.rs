@@ -43,6 +43,8 @@ const HOME: u32 = 0;
 const ENOUGH: u32 = 60;
 /// What was tagged stays for so many presents.
 const KEPT: usize = 4;
+/// Nobody wants its pictures any more: it stays off for so many presents before its memory goes.
+const RESTS: u32 = 8;
 
 fn held<T>(lock: &'static Mutex<T>) -> MutexGuard<'static, T> {
     lock.lock().unwrap_or_else(PoisonError::into_inner)
@@ -73,6 +75,8 @@ struct Start {
     nvidia: bool,
     card: Arch,
     wine: bool,
+    /// The generator the settings name is DLSS, or left open (DLSS where it can).
+    dlss: bool,
     /// Pictures of DLSS's are asked for, and of an upscaler that says what they are made of.
     generates: bool,
     upscaled: bool,
@@ -81,6 +85,8 @@ struct Start {
     unlocked: bool,
     /// The last starts with it did not come to their first pictures.
     unfinished: bool,
+    /// `LEONIDA_SL_PRELOAD=1`: loaded at the start even where frame generation is off then.
+    preload: bool,
 }
 
 /// Why ours makes the pictures, before Streamline's files are looked at; none: they decide.
@@ -88,11 +94,15 @@ fn stays_out(s: &Start) -> Option<&'static str> {
     let without = s.card == Arch::AmpereTuring;
     // (With MFG Unlocker, which works through Streamline alone, there is no other way to choose from.)
     let auto = s.wish == Wish::Auto && !(without && s.unlocked);
+    // Loaded even where frame generation is off at the start, so that F1 can turn it on live: chosen by name, with the
+    // MFG Unlocker of an RTX 20 or 30 (DLSS has no path of its own there), or with `LEONIDA_SL_PRELOAD=1`.
+    let loads_early = s.wish == Wish::Streamline || (without && s.unlocked) || s.preload;
     [
         (s.wish == Wish::Own, "it was chosen"),
         (!s.nvidia, "Streamline's frame generation is for NVIDIA's cards"),
-        (!s.generates, "DLSS frame generation was off at the start, and Streamline has to be there from the start on"),
+        (!s.dlss, "another generator than DLSS is chosen"),
         (!s.upscaled, "the upscaler was off at the start, and Streamline has to be there from the start on"),
+        (!s.generates && !loads_early, "DLSS frame generation was off at the start, and Streamline has to be there from the start on"),
         (auto && s.wine, "Streamline is not tried by itself under Wine"),
         (auto && without, "DLSS frame generation needs an RTX 40 or 50, or MFG Unlocker"),
         (auto && s.card == Arch::Other, "this card is not known to have DLSS frame generation"),
@@ -595,13 +605,15 @@ pub(super) fn before_device(card: &DXGI_ADAPTER_DESC1, name: &str) {
         nvidia: card.VendorId == NVIDIA,
         card: kind,
         wine: crate::panels::on_wine(),
+        dlss: generate::dlss_chosen(),
         generates: generate::asked_of_streamline() > 0,
         upscaled: super::upscaler::may_be_ours() && !crate::settings::upscaler_kept(),
         warp: super::warp::meant(),
         unfinished: held(&TRIES).as_ref().is_some_and(|t| t.1.too_many()),
+        preload: std::env::var("LEONIDA_SL_PRELOAD").is_ok_and(|v| v.trim() == "1"),
     };
     NAMED.store(start.wish == Wish::Streamline, Relaxed);
-    // (The next start would load it: this one left it out only because frame generation was off at the start.)
+    // (If it was left out only because frame generation was off at the start, the next start would load it.)
     NEXT_START.store(
         older && unlocker.is_some() && !start.generates && stays_out(&Start { generates: true, ..start }).is_none(),
         Relaxed,
@@ -926,6 +938,9 @@ struct State {
     can_wait: bool,
     /// It has memory of the card's.
     retained: bool,
+    /// So many presents it has been off and unwanted with that memory, and what the queue was given before the first of them.
+    rests: u32,
+    behind: u64,
     /// The frame before, if it was generated from.
     earlier: Option<(View, Sizes)>,
     /// The last frame that was tagged.
@@ -946,27 +961,33 @@ struct State {
     asked: u32,
 }
 
-static STATE: Mutex<State> = Mutex::new(State {
-    focus: Focus { held: false, returns: false },
-    calm: Calm { first: None, last: None, since: None, over: false },
-    on: false,
-    generated: 0,
-    most: Most { number: 0, wanted: 0 },
-    can_wait: false,
-    retained: false,
-    earlier: None,
-    had: Had { plain: false, field: None, bars: false },
-    kept: Vec::new(),
-    troubles: 0,
-    presents: 0,
-    with: 0,
-    shown: 0,
-    over: 0,
-    status: 0,
-    full: false,
-    fewer: Fewer { told: 0, row: 0, makes: 0 },
-    asked: 0,
-});
+static STATE: Mutex<State> = Mutex::new(State::NEW);
+
+impl State {
+    const NEW: State = State {
+        focus: Focus { held: false, returns: false },
+        calm: Calm { first: None, last: None, since: None, over: false },
+        on: false,
+        generated: 0,
+        most: Most { number: 0, wanted: 0 },
+        can_wait: false,
+        retained: false,
+        rests: 0,
+        behind: 0,
+        earlier: None,
+        had: Had { plain: false, field: None, bars: false },
+        kept: Vec::new(),
+        troubles: 0,
+        presents: 0,
+        with: 0,
+        shown: 0,
+        over: 0,
+        status: 0,
+        full: false,
+        fewer: Fewer { told: 0, row: 0, makes: 0 },
+        asked: 0,
+    };
+}
 
 /// A frame that is about to be shown.
 pub(super) struct Shows<'a> {
@@ -1160,7 +1181,7 @@ impl State {
         unsafe { (f.set_options)(&abi::ViewportHandle::new(0), &options) }
     }
 
-    /// From the next present on it makes `count` to each frame. While pictures are wanted and there only are none to be made, it keeps its memory.
+    /// From the next present on it makes `count` to each frame. Off, it keeps its memory: the card may still be at its last pictures ([`State::rested`]).
     /// `why`: what the log says of its going off.
     fn switch(&mut self, f: &Functions, count: u32, size: [u32; 2], why: &str) -> Result<(), String> {
         let first = self.most.number == 0;
@@ -1178,23 +1199,16 @@ impl State {
         }
         self.asked = count;
         let count = count.min(self.most.number);
-        let retain = generate::asked_of_streamline() > 0;
-        let lets_go = count == 0 && !retain && self.retained;
-        if count == self.generated && !lets_go {
+        if count == self.generated {
             return Ok(());
         }
-        let (mut made, mut code) = (count, self.set(f, count, retain, size));
+        let (mut made, mut code) = (count, self.set(f, count, true, size));
         if !fine(code) && count > 1 {
             tracing::warn!("Streamline: {}x is refused ({}), 2x is tried", count + 1, abi::result_name(code));
-            (made, code) = (1, self.set(f, 1, retain, size));
+            (made, code) = (1, self.set(f, 1, true, size));
             if fine(code) {
                 self.most = Most { number: 1, wanted: count };
             }
-        }
-        if lets_go {
-            // (Asked once, whatever it says.)
-            self.retained = false;
-            self.kept.clear();
         }
         if !fine(code) {
             return well(code, "slDLSSGSetOptions");
@@ -1203,6 +1217,36 @@ impl State {
         (self.on, self.generated) = (made > 0, made);
         self.retained |= made > 0;
         Ok(())
+    }
+
+    /// At every present: nobody wants its pictures, so its memory goes, [`RESTS`] presents after it went off and once the card is through with what came
+    /// before. (Off and rid of its memory in one call, the card was lost under its last pictures.) Nobody waits here, and wanted again it keeps it.
+    /// `sent`, `done`: the last number our queue was given, and the one the card has come to.
+    fn rested(&mut self, f: &Functions, wanted: bool, [sent, done]: [u64; 2]) {
+        if self.on || wanted || !self.retained {
+            self.rests = 0;
+            return;
+        }
+        if self.rests == 0 {
+            self.behind = sent;
+        }
+        self.rests = self.rests.saturating_add(1);
+        // (A card that is gone says `u64::MAX`: nothing is asked of it any more.)
+        if self.rests > RESTS && (self.behind..u64::MAX).contains(&done) {
+            self.gives_back(f);
+        }
+    }
+
+    /// The card is through with all it made.
+    fn gives_back(&mut self, f: &Functions) {
+        if self.on || !self.retained {
+            return;
+        }
+        // (Asked once, whatever it says.)
+        let code = self.set(f, 0, false, [0; 2]);
+        tracing::info!("Streamline: frame generation gives its memory back ({})", abi::result_name(code));
+        (self.retained, self.rests) = (false, 0);
+        self.kept.clear();
     }
 }
 
@@ -1289,16 +1333,38 @@ pub(super) fn after_present() -> u32 {
     state.fewer.came(told, said.num_frames_actually_presented)
 }
 
-/// The window's buffers are about to be made anew or to go.
+/// The window's buffers are about to be made anew or to go. (Its memory stays for now: [`rested`], [`gives_back`].)
 pub(super) fn off() {
     if let Some(f) = FUNCTIONS.get().filter(|_| live()) {
-        let mut state = held(&STATE);
-        if state.on || state.retained {
-            let code = state.set(f, 0, false, [0; 2]);
+        held(&STATE).goes_off(f);
+    }
+}
+
+impl State {
+    fn goes_off(&mut self, f: &Functions) {
+        if self.on {
+            let code = self.set(f, 0, true, [0; 2]);
             tracing::info!("Streamline: frame generation off, the window's buffers change ({})", abi::result_name(code));
         }
-        (state.on, state.generated, state.retained, state.earlier) = (false, 0, false, None);
-        state.kept.clear();
+        (self.on, self.generated, self.rests, self.earlier) = (false, 0, 0, None);
+        if !self.retained {
+            self.kept.clear();
+        }
+    }
+}
+
+/// [`State::rested`], at every present of buffers of its own, left alone or not.
+pub(super) fn rested(card: [u64; 2]) {
+    if let Some(f) = FUNCTIONS.get() {
+        let wanted = wants() > 0;
+        held(&STATE).rested(f, wanted, card);
+    }
+}
+
+/// Its buffers go for good, and the card is through with every present: so does its memory.
+pub(super) fn gives_back() {
+    if let Some(f) = FUNCTIONS.get() {
+        held(&STATE).gives_back(f);
     }
 }
 

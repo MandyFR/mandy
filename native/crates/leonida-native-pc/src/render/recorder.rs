@@ -876,6 +876,19 @@ fn keeps_constants() -> bool {
     *KEPT
 }
 
+/// Whether a view of `len` bytes that a dispatch reads has to be a view, and not a short address.
+///
+/// Such an address says where bytes begin and not where they end. Behind the end of a view the console reads noughts, and there it is whatever lies
+/// next in memory. The programs that shade what a ray hit read there all the time: the engine gives them one row of what it keeps for its instances,
+/// where a draw has one for each, and they ask for that of the instance that was hit. What they found made props in windows and mirrors black for
+/// single frames. `LEONIDA_NATIVE_RENDER_ROWS_END=0`: by the short address, with whatever lies behind.
+fn ends(len: u64) -> bool {
+    /// One such row.
+    const ROW: u64 = 64;
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| unless_off("LEONIDA_NATIVE_RENDER_ROWS_END"));
+    (1..=ROW).contains(&len) && *ON
+}
+
 /// `LEONIDA_NATIVE_RENDER_VIEWS_APART=0`: a view made for one draw is written where runs are copied from at once, and not when it is copied.
 static APART: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| unless_off("LEONIDA_NATIVE_RENDER_VIEWS_APART"));
 
@@ -2099,10 +2112,8 @@ impl Recorder {
             self.r.why("a draw or dispatch without the engine's layout");
             return false;
         };
-        for i in 0..4 {
-            // SAFETY: the caller's.
-            unsafe { self.table(pipe, n, i, &roots) };
-        }
+        // SAFETY: the caller's.
+        unsafe { self.tables_of(pipe, n, &roots) };
         // SAFETY: the caller's.
         if self.r.rays.waits() && unsafe { self.traces_unbuilt(n, &roots, &made.plan) } {
             return false;
@@ -2159,6 +2170,28 @@ impl Recorder {
                 (_, Kind::Unordered) => list.SetComputeRootUnorderedAccessView(param, value),
                 (_, Kind::Views) => list.SetComputeRootDescriptorTable(param, handle),
             }
+        }
+    }
+
+    /// Brings the tables of a pipe up to date, for one who asks what is in them ([`Self::says`]) before the work itself is given them. (Till then they are
+    /// those of the work before.)
+    ///
+    /// # Safety
+    /// As [`Self::says`].
+    pub(super) unsafe fn tables_now(&mut self, pipe: Pipe) {
+        // SAFETY: the caller's.
+        unsafe {
+            if let Some(roots) = pipe.roots(self.ctx) {
+                self.tables_of(pipe, usize::from(pipe != Pipe::Graphics), &roots);
+            }
+        }
+    }
+
+    /// Brings all four tables of a pipe up to date.
+    unsafe fn tables_of(&mut self, pipe: Pipe, n: usize, roots: &Roots) {
+        for i in 0..4 {
+            // SAFETY: the caller's.
+            unsafe { self.table(pipe, n, i, roots) };
         }
     }
 
@@ -2242,13 +2275,14 @@ impl Recorder {
             return c;
         }
         // SAFETY: the caller's: a record the engine wrote.
-        let c = unsafe { self.look_up(c.record) };
+        let c = unsafe { self.look_up(c.record, n == 1) };
         self.tables[n][i].cells[entry as usize] = c;
         c
     }
 
     /// What a record says that was made for a draw. (Persistent ones are told from those as their table is put together: [`Self::table`].)
-    unsafe fn look_up(&mut self, record: u64) -> Cell {
+    /// `dispatch`: a dispatch reads it ([`ends`]).
+    unsafe fn look_up(&mut self, record: u64, dispatch: bool) -> Cell {
         if record == 0 {
             return EMPTY;
         }
@@ -2291,6 +2325,7 @@ impl Recorder {
                     }
                     r.why_of("constants of a draw the programs cannot name", || format!("{len} bytes at {address:#x}"));
                 }
+                let short = if dispatch && constants.is_none() && ends(len) { 0 } else { short };
                 Cell { record, slot: NONE, short, va, ..EMPTY }
             }
             None => Cell { record, slot: NONE, ..EMPTY },
@@ -2814,8 +2849,17 @@ impl Recorder {
     unsafe fn more(&mut self, list: &ID3D12GraphicsCommandList7, n: usize, roots: &Roots, stage: &StagePlan) {
         let r = self.shared();
         for v in &stage.structures {
-            // SAFETY: the caller's.
-            let at = roots.table_at(v.slot).map_or(r.rays.nothing, |i| unsafe { self.structure_of(n, i, v.entry) });
+            let at = match roots.table_at(v.slot) {
+                // SAFETY: the caller's.
+                Some(i) => unsafe { self.structure_of(n, i, v.entry) },
+                None => {
+                    // (With ray tracing off all programs get this one.)
+                    if r.rays.on() {
+                        r.rays.nameless(|| format!("no table, {}", self.traces(v.entry)));
+                    }
+                    r.rays.nothing
+                }
+            };
             self.set(list, n, v.param, Kind::Shader, at);
             if let Some(param) = v.places {
                 let places = r.rays.beside(at).map_or(r.nothing.va, |place| r.rays.pool() + place);

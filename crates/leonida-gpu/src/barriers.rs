@@ -2050,6 +2050,14 @@ pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList) -> windows::core::Result
     Ok(())
 }
 
+/// [`Wait::CopyAfter`] on `list`, a list of ours: what copies ahead of it
+/// wrote is there for whatever comes after (`crate::host`'s uploads ahead of
+/// a submission's lists). Its error as [`sync_on`]'s.
+pub(crate) fn copy_after_on(list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
+    record(&list.cast()?, &[Wait::CopyAfter.global()], &[]);
+    Ok(())
+}
+
 /// What `crate::barriers` keeps of a host list's draws and barrier calls
 /// (`crate::host::HostList::barrier_marks`), for the list numbered `id`
 /// ([`HostList::id`]): taken anew when the number is not the list's now.

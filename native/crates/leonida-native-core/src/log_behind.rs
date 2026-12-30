@@ -77,7 +77,8 @@ impl Write for Line {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         {
             let mut waits = lock(&self.to.waits);
-            if waits.len() + bytes.len() <= MOST {
+            // A warning or an error is written at once, so it is not dropped for being over the bound.
+            if self.at_once || waits.len() + bytes.len() <= MOST {
                 waits.extend_from_slice(bytes);
             }
         }
@@ -176,5 +177,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(read(), "abcdefg");
+    }
+
+    #[test]
+    fn a_warning_is_written_even_over_the_bound() {
+        let there = Arc::new(Mutex::new(Vec::new()));
+        let to = Behind::new(Slow(there.clone(), Duration::ZERO));
+        to.goes.store(true, Relaxed);
+        lock(&to.waits).resize(MOST, b' ');
+        Line { to, at_once: false }.write_all(b"said").unwrap();
+        Line { to, at_once: true }.write_all(b"warned").unwrap();
+        // The end only: the other test's `go` may give this one a writer too.
+        assert!(lock(&there).ends_with(b"warned"));
     }
 }

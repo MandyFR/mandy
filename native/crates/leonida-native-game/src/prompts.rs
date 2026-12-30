@@ -7,12 +7,12 @@
 //! gamepad binds to the icon's control. [`playstation`] redraws the letters
 //! of the buttons as a PlayStation pad's symbols. [`hook`] hands the redrawn
 //! movie to the title. The movie is recognised by its structure, and nothing
-//! of it is kept here. Prompts do not follow rebinding; they follow a device
-//! change only from the next load of the icon movie (`hook::Pick`), and the
+//! of it is kept here. Prompts follow another key ([`change_keys`]) and a device
+//! change from the next load of the icon movie on (`hook::Pick`), and the
 //! title's animated prompts keep their own pictures.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use leonida_native_core::pad::{
@@ -305,7 +305,56 @@ pub fn use_printed_letters(printed: [u8; 26]) -> bool {
 
 /// The keys F1's MOUSE AND KEYBOARD binds to each control (`bindings.ini`),
 /// when it is on: the prompts show those in place of the stand-in pad's.
-static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
+type Keys = Vec<(PadControl, Vec<u8>)>;
+
+/// The keys the caps name: those on foot, and those at the wheel and in the pilot's seat, where they are others.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Named {
+    foot: Option<Keys>,
+    driving: Option<Keys>,
+    pilot: Option<Keys>,
+}
+
+/// Unset: the stand-in pad's.
+static NAMED: RwLock<Option<Arc<Named>>> = RwLock::new(None);
+
+fn named() -> Arc<Named> {
+    NAMED.read().unwrap_or_else(PoisonError::into_inner).clone().unwrap_or_default()
+}
+
+/// Gives keys that were not given yet; `false` when they were.
+fn name_first(keys: Keys, of: impl Fn(&mut Named) -> &mut Option<Keys>) -> bool {
+    let mut now = NAMED.write().unwrap_or_else(PoisonError::into_inner);
+    let mut new = now.as_deref().cloned().unwrap_or_default();
+    let slot = of(&mut new);
+    if slot.is_some() {
+        return false;
+    }
+    *slot = Some(keys);
+    *now = Some(Arc::new(new));
+    true
+}
+
+/// The player's keys are others from now on. The caps name them from the next load of the icon movie on that comes after they
+/// were drawn ([`hook`] draws them, on a thread of its own); a picture on the screen stays as it is. Nothing happens, and this is
+/// `false`, where no keys were given at the start, or where these are the ones there are.
+pub fn change_keys(foot: Keys, driving: Keys, pilot: Keys) -> bool {
+    let new = Named { foot: Some(foot), driving: Some(driving), pilot: Some(pilot) };
+    {
+        let mut now = NAMED.write().unwrap_or_else(PoisonError::into_inner);
+        if !is_a_change(now.as_deref(), &new) {
+            return false;
+        }
+        *now = Some(Arc::new(new));
+    }
+    #[cfg(windows)]
+    hook::draw_anew();
+    true
+}
+
+fn is_a_change(now: Option<&Named>, new: &Named) -> bool {
+    now.is_some_and(|now| now.foot.is_some() && now != new)
+}
 
 /// Has the prompts show `keys` (each control's keys, first choice first)
 /// instead of the stand-in pad's. Called before the hook is placed; `false`
@@ -313,14 +362,13 @@ static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
 /// (bound to the mouse wheel, or not at all: the right stick is the mouse)
 /// keeps its gamepad picture.
 pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
-    BOUND_KEYS.set(keys).is_ok()
+    name_first(keys, |named| &mut named.foot)
 }
 
 // Keep controller pictures and menu bindings independent of gameplay. The
 // title caches icons, so swap the *keyboard child* of a live icon, never the
 // icon class itself. One nibble per physical pad source holds the inverse
 // mapping into the movie's prebuilt labels. Zero selects the usual key cap.
-static DRIVING_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
 static KEY_CAPS: AtomicU64 = AtomicU64::new(0);
 // Title icon numbers in 0x3000..0x300f source order.
 const PAD_ICONS: [u32; 16] = [4, 7, 5, 6, 33, 31, 30, 32, 34, 35, 16, 36, 37, 25, 39, 38];
@@ -338,19 +386,31 @@ const A_ICON: u32 = PAD_ICONS[6];
 const FOOT_LOOK: usize = LOOKS.len();
 const DRIVE_LOOK: usize = FOOT_LOOK + FOOT_SOURCES.len() - 1;
 const LITERAL_LOOK: usize = DRIVE_LOOK + DRIVE_SOURCES.len();
+/// Every button by its key in the pilot's seat ([`KeyCapLayout::PILOT`]).
+const PILOT_LOOK: usize = LITERAL_LOOK + 1;
 const _: () = assert!(
     FOOT_SOURCES[FOOT_SOURCES.len() - 1] == DRIVE_SOURCES[0]
         && LITERAL_LOOK - (LOOKS.len() - 1) <= 15
 );
 
 pub fn use_driving_keys(keys: Vec<(PadControl, Vec<u8>)>) {
-    let _ = DRIVING_KEYS.set(keys);
+    let _ = name_first(keys, |named| &mut named.driving);
+}
+
+/// The keys of each button in the pilot's seat, where other lines count than on foot: a button without one keeps its gamepad picture. `false` when
+/// given already.
+pub fn use_pilot_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
+    name_first(keys, |named| &mut named.pilot)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeyCapLayout(u64);
 
 impl KeyCapLayout {
+    /// The pilot's seat by its own keys ([`use_pilot_keys`]): each button has a cap made for it, so there is nothing to look up. (No other layout has
+    /// every nibble set.)
+    pub const PILOT: Self = Self(u64::MAX);
+
     pub fn foot(mut destination: impl FnMut(u8) -> u8) -> Self {
         Self::inverse(FOOT_SOURCES, FOOT_LOOK, |source| Some(destination(source)), &[])
     }
@@ -410,6 +470,11 @@ impl KeyCapLayout {
         Self(result)
     }
 
+    /// The one that is shown now.
+    pub fn shown() -> Self {
+        Self(KEY_CAPS.load(Ordering::Relaxed))
+    }
+
     pub fn show(self) {
         if KEY_CAPS.load(Ordering::Relaxed) != self.0 {
             KEY_CAPS.store(self.0, Ordering::Relaxed);
@@ -421,6 +486,9 @@ impl KeyCapLayout {
     }
 
     fn marker(self, source: u8) -> usize {
+        if self == Self::PILOT {
+            return PILOT_LOOK;
+        }
         let code = self.code(source);
         if code != 0 {
             return code + LOOKS.len() - 1;
@@ -455,7 +523,7 @@ impl KeyCapLayout {
 }
 
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
+    labels_for(named().foot.as_deref(), controls)
 }
 
 /// [`input_labels`] with the bound keys given: with them, a control shows
@@ -830,17 +898,18 @@ pub(crate) const LIVE_PLATFORM: &[u8] = b"platform_live";
 /// with the marker of the look picked now ([`LOOK_MARKERS`]).
 pub(crate) const LOOK_PROBE: &[u8] = b"leonida_native_look.Current";
 
-/// Four standard looks plus the current on-foot and driving key caps.
-pub(crate) const LOOK_MARKERS: [&[u8]; LITERAL_LOOK + 1] = [
+/// Four standard looks plus the current on-foot, driving and pilot's key caps.
+pub(crate) const LOOK_MARKERS: [&[u8]; PILOT_LOOK + 1] = [
     b"leonida_native_look.L0", b"leonida_native_look.L1", b"leonida_native_look.L2", b"leonida_native_look.L3", b"leonida_native_look.L4",
     b"leonida_native_look.L5", b"leonida_native_look.L6", b"leonida_native_look.L7", b"leonida_native_look.L8", b"leonida_native_look.L9",
     b"leonida_native_look.L10", b"leonida_native_look.L11", b"leonida_native_look.L12", b"leonida_native_look.L13",
     b"leonida_native_look.L14", b"leonida_native_look.L15", b"leonida_native_look.L16", b"leonida_native_look.L17",
-    b"leonida_native_look.L18",
+    b"leonida_native_look.L18", b"leonida_native_look.L19",
 ];
 
 const CAP_PROBE: &[u8] = b"leonida_native_look.Cap";
 const DRIVE_PLATFORM: &[u8] = b"platform_drive";
+const PILOT_PLATFORM: &[u8] = b"platform_pilot";
 
 // One ASCII suffix per input keeps the lookup on the UI thread constant time.
 fn cap_probe(number: u32) -> Option<Vec<u8>> {
@@ -1029,7 +1098,7 @@ fn live_base(
     Some(())
 }
 
-fn add_gameplay_caps(classes: &mut Vec<Vec<u8>>, number: u32, key_icons: u64, driving_icons: u64) {
+fn add_gameplay_caps(classes: &mut Vec<Vec<u8>>, number: u32, key_icons: u64, driving_icons: u64, pilots: bool) {
     let keyboard = alternate_platform(Some(Style::KeyCaps));
     for source in FOOT_SOURCES {
         let icon = PAD_ICONS[usize::from(source)];
@@ -1052,6 +1121,36 @@ fn add_gameplay_caps(classes: &mut Vec<Vec<u8>>, number: u32, key_icons: u64, dr
         LITERAL_A_ICON => icon_class(keyboard, number),
         _ => driving(number),
     });
+    classes.push(icon_class(if pilots { PILOT_PLATFORM } else { keyboard }, number));
+}
+
+/// The class of each look of every icon some look has; a look without it shows the first look that has it. A button of the pad has its caps of play
+/// besides, a pilot's where one was copied for it.
+fn live_looks(exported: &[Exported], copies: &[gfx::SpriteCopy], driving_icons: u64) -> Vec<(u32, Vec<Vec<u8>>)> {
+    let any = exported.iter().fold(0, |all, look| all | look.numbers);
+    let key_icons = exported.iter().find(|look| look.style == Some(Style::KeyCaps))
+        .map_or(0, |look| look.numbers);
+    (0..u64::BITS)
+        .filter(|number| any & (1 << number) != 0)
+        .map(|number| {
+            let first = exported
+                .iter()
+                .find(|look| look.numbers & (1 << number) != 0)
+                .map_or(None, |look| look.style);
+            let class = |style: Option<Style>| {
+                let has = exported
+                    .iter()
+                    .any(|look| look.style == style && look.numbers & (1 << number) != 0);
+                icon_class(alternate_platform(if has { style } else { first }), number)
+            };
+            let mut classes = LOOKS.map(class).to_vec();
+            if key_icons & (1 << number) != 0 && PAD_ICONS.contains(&number) {
+                let pilots = icon_class(PILOT_PLATFORM, number);
+                add_gameplay_caps(&mut classes, number, key_icons, driving_icons, copies.iter().any(|copy| copy.class == pilots));
+            }
+            (number, classes)
+        })
+        .collect()
 }
 
 /// `base` (an icon movie, as the title's or redrawn) with a copy of each
@@ -1068,6 +1167,7 @@ pub(crate) fn with_alternates(
     base: &[u8],
     looks: &[(Option<Style>, &[u8])],
     driving: Option<&[u8]>,
+    pilot: Option<&[u8]>,
 ) -> Result<(Vec<u8>, Vec<Exported>), Refusal> {
     let movie = Movie::parse(base).ok_or(Refusal::NotIconMovie)?;
     let read: Vec<(Option<Style>, Icons)> = looks
@@ -1130,36 +1230,20 @@ pub(crate) fn with_alternates(
             driving_icons |= 1 << number;
         }
     }
+    let pilot = pilot.and_then(|bytes| read_icons(bytes).ok());
+    if let Some(icons) = &pilot {
+        let classes = icons.movie.classes().ok_or(Refusal::Unreadable)?;
+        for number in PAD_ICONS.into_iter().filter(|n| icons.icons.iter().any(|(has, _)| has == n)) {
+            if let Some((sprite, _)) = classes.iter().find(|(_, name)| name.starts_with(ICON_CLASS) && icon_number(name) == Some(number)) {
+                copies.push(gfx::SpriteCopy { from: &icons.movie, sprite: *sprite, class: icon_class(PILOT_PLATFORM, number) });
+            }
+        }
+    }
     let mut abc = Abc::new();
     for copy in &copies {
         abc.sprite_asset(&copy.class).ok_or(Refusal::Unreadable)?;
     }
-    // A live class for each icon some look has; a look without it shows the
-    // first look that has it.
-    let any = exported.iter().fold(0, |all, look| all | look.numbers);
-    let key_icons = exported.iter().find(|look| look.style == Some(Style::KeyCaps))
-        .map_or(0, |look| look.numbers);
-    let live: Vec<_> = (0..u64::BITS)
-        .filter(|number| any & (1 << number) != 0)
-        .map(|number| {
-            let first = exported
-                .iter()
-                .find(|look| look.numbers & (1 << number) != 0)
-                .map_or(None, |look| look.style);
-            let class = |style: Option<Style>| {
-                let has = exported
-                    .iter()
-                    .any(|look| look.style == style && look.numbers & (1 << number) != 0);
-                icon_class(alternate_platform(if has { style } else { first }), number)
-            };
-            let mut classes = LOOKS.map(class).to_vec();
-            if key_icons & (1 << number) != 0 && PAD_ICONS.contains(&number) {
-                add_gameplay_caps(&mut classes, number, key_icons, driving_icons);
-            }
-            (number, classes)
-        })
-        .collect();
-    live_classes(&mut abc, &live).ok_or(Refusal::Unreadable)?;
+    live_classes(&mut abc, &live_looks(&exported, &copies, driving_icons)).ok_or(Refusal::Unreadable)?;
     let abc = abc.do_abc().ok_or(Refusal::Unreadable)?;
     let combined = movie.with_sprite_copies(&copies, &abc).ok_or(Refusal::Unreadable)?;
     Ok((combined, exported))
@@ -1347,7 +1431,7 @@ mod tests {
         assert_eq!(cap_number(b"leonida_native_look.Capx0"), None);
         assert_eq!(cap_number(b"leonida_native_look.Cap"), None);
         let car = KeyCapLayout::driving_with_literals(Some, &[7, 5]);
-        assert_eq!(car.marker(7), super::LOOK_MARKERS.len() - 1);
+        assert_eq!(car.marker(7), super::LITERAL_LOOK);
         assert_eq!(car.driving_label(7), Some(7));
         assert_eq!(car.driving_label(5), Some(5));
         for source in super::DRIVE_SOURCES {
@@ -1888,6 +1972,17 @@ mod tests {
     }
 
     #[test]
+    fn only_other_keys_than_those_there_are_are_a_change() {
+        use super::{Named, is_a_change};
+        let of = |vk: u8, wheel: u8| Named { foot: Some(vec![(PadControl::B, vec![vk])]), driving: Some(vec![(PadControl::B, vec![wheel])]), pilot: None };
+        assert!(!is_a_change(None, &of(b'R', 8)), "no keys were given at the start: the pictures are not ours to draw");
+        assert!(!is_a_change(Some(&Named::default()), &of(b'R', 8)));
+        assert!(!is_a_change(Some(&of(b'R', 8)), &of(b'R', 8)));
+        assert!(is_a_change(Some(&of(b'R', 8)), &of(0x11, 8)) && is_a_change(Some(&of(b'R', 8)), &of(b'R', b'R')));
+        assert!(is_a_change(Some(&of(b'R', 8)), &Named { pilot: Some(Vec::new()), ..of(b'R', 8) }));
+    }
+
+    #[test]
     fn live_a_and_x_select_separate_literal_and_handbrake_sprites() {
         use super::{KeyCapLayout, LITERAL_A_SLOT, Style, cap_number, cap_probe, draw_key_caps, labels_for};
         use leonida_native_formats::gfx::Movie;
@@ -1907,7 +2002,7 @@ mod tests {
         ];
         let draw = |glyph: &dyn Fn(char) -> Option<Glyph>| {
             let driving = draw_key_caps(&own, glyph, &|c| labels_for(Some(&bindings), c)).unwrap();
-            super::with_alternates(&keys, &looks, Some(&driving)).unwrap().0
+            super::with_alternates(&keys, &looks, Some(&driving), None).unwrap().0
         };
         let combined = draw(&square);
         let movie = Movie::parse(&combined).unwrap();
@@ -1920,7 +2015,7 @@ mod tests {
             let mut names = super::LOOKS
                 .map(|style| super::icon_class(super::alternate_platform(style), number))
                 .to_vec();
-            super::add_gameplay_caps(&mut names, number, u64::MAX, driving_icons);
+            super::add_gameplay_caps(&mut names, number, u64::MAX, driving_icons, false);
             let name = &names[layout.marker(source)];
             let &(id, _) = classes.iter().find(|(_, class)| *class == name.as_slice()).unwrap();
             let sprite = sprites.iter().find(|s| s.id == id).unwrap();
@@ -1960,6 +2055,52 @@ mod tests {
         assert!(!missing.classes().unwrap().iter().any(|(_, name)| *name == literal.as_slice()));
     }
 
+    /// In the pilot's seat a button shows the key that presses it there, and its gamepad picture where none does. The other seats keep theirs.
+    #[test]
+    fn a_pilots_caps_are_those_of_the_keys_that_fly() {
+        use super::{KeyCapLayout, PAD_ICONS, PILOT_LOOK, PILOT_PLATFORM, Style, draw_key_caps, icon_class, labels_for, with_alternates};
+        use leonida_native_formats::gfx::Movie;
+
+        let own = super::playstation::tests::title_like();
+        let foot = [(PadControl::A, vec![0x20]), (PadControl::X, vec![b'B']), (PadControl::RightShoulder, vec![b'Q']), (PadControl::LeftStick, vec![0x10])];
+        let air = [(PadControl::A, vec![VK_RETURN]), (PadControl::X, vec![b'Q', b'B']), (PadControl::RightShoulder, vec![0x20]), (PadControl::LeftStick, vec![])];
+        let draw = |keys: &[(PadControl, Vec<u8>)]| draw_key_caps(&own, &square, &|c| labels_for(Some(keys), c)).unwrap();
+        let (keys, pilot) = (draw(&foot), draw(&air));
+        let looks: [(Option<Style>, &[u8]); 2] = [(None, &own), (Some(Style::KeyCaps), &keys)];
+        let combined = with_alternates(&keys, &looks, None, Some(&pilot)).unwrap().0;
+        let movie = Movie::parse(&combined).unwrap();
+        let (classes, sprites) = (movie.classes().unwrap(), movie.sprites().unwrap());
+        let look = |platform: &[u8], number| {
+            let id = classes.iter().find(|(_, class)| *class == icon_class(platform, number).as_slice()).unwrap().0;
+            let sprite = sprites.iter().find(|sprite| sprite.id == id).unwrap();
+            super::still_shapes(sprite).unwrap().into_iter().map(|shape| movie.shape_look(shape)).collect::<Vec<_>>()
+        };
+        let (on_foot, xbox) = (super::alternate_platform(Some(Style::KeyCaps)), super::alternate_platform(None));
+        assert_eq!(look(PILOT_PLATFORM, 32), look(on_foot, 36), "X has Q in the air, as RB has on foot");
+        assert_eq!(look(PILOT_PLATFORM, 36), look(on_foot, 30), "and RB has Space, as A has");
+        assert_ne!(look(PILOT_PLATFORM, 30), look(on_foot, 30));
+        assert_ne!(look(on_foot, 16), look(xbox, 16));
+        assert_eq!(look(PILOT_PLATFORM, 16), look(xbox, 16), "no key presses it there");
+        // An icon in the game shows it as its last look, where it was copied, and else the cap of on foot.
+        let from = Movie::parse(&own).unwrap();
+        let exported = [None, Some(Style::KeyCaps)].map(|style| super::Exported { style, numbers: 1 << 32 | 1 << 36 });
+        let copies = [super::gfx::SpriteCopy { from: &from, sprite: 0, class: icon_class(PILOT_PLATFORM, 32) }];
+        let last = super::live_looks(&exported, &copies, 0).into_iter().map(|(number, mut looks)| (number, looks.remove(PILOT_LOOK), looks.len()));
+        assert_eq!(last.collect::<Vec<_>>(), [(32, icon_class(PILOT_PLATFORM, 32), PILOT_LOOK), (36, icon_class(on_foot, 36), PILOT_LOOK)]);
+        // Each button asks for its own cap, and it is the last of an icon's looks.
+        for (source, icon) in PAD_ICONS.into_iter().enumerate() {
+            assert_eq!(KeyCapLayout::PILOT.marker(source as u8), PILOT_LOOK);
+            assert_eq!((KeyCapLayout::PILOT.foot_label(source as u8), KeyCapLayout::PILOT.driving_label(source as u8)), (None, None));
+            let mut names = Vec::new();
+            super::add_gameplay_caps(&mut names, icon, u64::MAX, u64::MAX, true);
+            assert_eq!(names.len(), super::LOOK_MARKERS.len() - super::LOOKS.len());
+            assert_eq!(names.last(), Some(&icon_class(PILOT_PLATFORM, icon)));
+        }
+        for other in [KeyCapLayout::default(), KeyCapLayout::driving_with_literals(Some, &[5, 6, 7]), KeyCapLayout::foot(|from| from), KeyCapLayout::flying(true, true)] {
+            assert!((0..16).all(|source| other.marker(source) != PILOT_LOOK));
+        }
+    }
+
     #[test]
     fn the_served_icon_movie_exports_every_look_under_its_own_classes() {
         use leonida_native_formats::gfx::{Change, Movie};
@@ -1971,7 +2112,7 @@ mod tests {
         let keys = Style::KeyCaps.redraw(&own, &square).unwrap();
         let looks: [(Option<Style>, &[u8]); 2] = [(None, &own), (Some(Style::KeyCaps), &keys)];
 
-        let (combined, exported) = with_alternates(&keys, &looks, Some(&keys)).unwrap();
+        let (combined, exported) = with_alternates(&keys, &looks, Some(&keys), Some(&keys)).unwrap();
 
         let movie = Movie::parse(&combined).expect("a whole movie, its length in its header");
         let classes = movie.classes().unwrap();

@@ -5,6 +5,7 @@ import { holdOf, shownUnder } from '../settings/holds'
 import {
   SETTINGS_LAYOUT,
   isDimmed,
+  onByItself,
   unplacedDefinitions,
   type LayoutRow,
   type LayoutSection,
@@ -93,8 +94,9 @@ function valueAndDefault(row: LayoutRow, ctx: RowContext): { value: RowValue; is
       return { value, isDefault: current === ctx.defaultLaunch[source.key] }
     }
     case 'f1': {
-      const on = ctx.values[MENU_PREFIX + source.key] === '1'
-      return { value: on, isDefault: !on }
+      const byItself = onByItself(source.key)
+      const on = (ctx.values[MENU_PREFIX + source.key] ?? (byItself ? '1' : '0')) === '1'
+      return { value: on, isDefault: on === byItself }
     }
     case 'app': {
       if (source.key === 'language') return { value: ctx.app.language, isDefault: ctx.app.language === '' }

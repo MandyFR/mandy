@@ -259,6 +259,18 @@ fn work_waits_for_a_structure_that_is_not_built() {
     assert_eq!(s.hits(), [MISS; 8]);
 }
 
+/// Which way a program goes that traces nothing: a lost card's log is to say it.
+#[test]
+fn rays_without_a_structure_named_for_them_are_counted() {
+    let Some(mut s) = Scene::new() else { return };
+    let said = |s: &Scene| s.d.r.rays.line().split([',', ';']).find_map(|part| part.trim().strip_suffix(" times none was named").map(str::to_owned));
+    s.top(&[]);
+    assert_eq!((s.hits(), said(&s).as_deref()), (vec![MISS; 8], Some("0")), "one is named, with nothing in it");
+    s.d.bind(0, 3, 0);
+    s.d.raise(engine::DISPATCH_MASK);
+    assert_eq!((s.hits(), said(&s).as_deref()), (vec![MISS; 8], Some("1")));
+}
+
 fn rays_hit_what_was_described() {
     let Some(mut s) = Scene::new() else { return };
     s.d.r.rays.wait(false);

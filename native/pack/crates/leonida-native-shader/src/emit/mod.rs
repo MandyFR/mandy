@@ -308,13 +308,36 @@ thread_local! {
 /// program tests no float class and no factor may be infinite (`lower.rs`). With `0`,
 /// every translation is as it was before the switch. Part of the translation: the shader
 /// cache keys on it ([`crate::SWITCHES`]).
-pub(crate) fn fast_fp() -> bool {
+pub fn fast_fp() -> bool {
+    if EXACT_FLOATS.get() {
+        return false;
+    }
     #[cfg(test)]
     if let Some(on) = TEST_FAST_FP.get() {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_FAST_FP").ok().as_deref()))
+}
+
+thread_local! {
+    /// See [`with_exact_floats`].
+    static EXACT_FLOATS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with (`on`) [`fast_fp`] off on this thread, whatever its switch says: a program translated in it is the one `LEONIDA_NATIVE_FAST_FP=0` gives.
+/// For the programs the caller names (the maker of the pack), so that every other is translated as before, also behind one that gives up.
+pub fn with_exact_floats<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Before(bool);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            EXACT_FLOATS.set(self.0);
+        }
+    }
+    let was = EXACT_FLOATS.get();
+    let _before = Before(was);
+    EXACT_FLOATS.set(on || was);
+    f()
 }
 
 /// `LEONIDA_NATIVE_CLASS_CONE=1` (off), with [`fast_fp`]: in a program that
@@ -439,6 +462,14 @@ pub fn ray_sound() -> bool {
     lower::host_amd() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_RAY_SOUND").ok().as_deref()))
 }
 
+/// `LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS` (on; `0` off, [`on_by_default`]): on an AMD card our own programs are the builds without the `fast` flag
+/// (dxc's `-Gis`), as in the usual engine. The flag lets AMD's compiler suppose that no number is infinite or none, and take out the guards against
+/// them. In [`crate::SWITCHES`].
+pub fn exact_replacements() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    lower::host_amd() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS").ok().as_deref()))
+}
+
 /// `LEONIDA_NATIVE_SHADER_CABLES` (on; `0` off, [`on_by_default`]): a power cable keeps all of its pixels (`by_hash::CABLES`).
 /// In [`crate::SWITCHES`].
 fn cables() -> bool {
@@ -488,6 +519,21 @@ fn joins_apart() -> bool {
 fn heap_indices_apart() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     radeon().is_some() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_HEAP_INDICES_APART").ok().as_deref()))
+}
+
+/// `LEONIDA_NATIVE_SHADER_FOG_TRANSLATED` (on; `0` off, [`on_by_default`]): in the pack `amd-64-later` (the RX 9000 cards, Radeons nobody knows here, and
+/// under Wine the RX 7000 ones) one program of the fog is the translation in place of ours (`TRANSLATED_LATER` in the pack's `ours.rs`). In [`crate::SWITCHES`].
+pub fn fog_translated() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    radeon() == Some(Radeon::Later) && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_FOG_TRANSLATED").ok().as_deref()))
+}
+
+/// `LEONIDA_NATIVE_SHADER_FOG_EXACT` (on; `0` off, [`on_by_default`]): in the pack `amd-64-later` (the RX 9000 cards, Radeons nobody knows here, and
+/// under Wine the RX 7000 ones) one program of the lit fog is translated without the fast floats ([`with_exact_floats`]; `FOG` in the pack's
+/// `lib.rs`). The usual engine has the `fast` flag on NVIDIA's cards alone. In [`crate::SWITCHES`].
+pub fn fog_exact() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    radeon() == Some(Radeon::Later) && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_FOG_EXACT").ok().as_deref()))
 }
 
 /// `LEONIDA_NATIVE_SHADER_LIGHT_APART` (on; `0` off, [`on_by_default`]): on an RX 6000 card the light around, too, says of its places in the heap that

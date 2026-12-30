@@ -149,9 +149,10 @@ pub(crate) fn kept_by(fold: usize) -> Vec<Item> {
     keys.iter().filter_map(|key| Item::of(key)).chain(of_untested).collect()
 }
 
-/// The pages, with the rows of what is `open` under what opens them. `hidden`: an option has no row as the others stand.
+/// The pages, with the rows of what is `open` under what opens them. `hidden`: an option has no row as the others stand. What this engine has nothing
+/// for has none either: a row nobody can change says nothing.
 pub(crate) fn tabs(open: &BTreeSet<usize>, hidden: impl Fn(usize) -> bool) -> Vec<Tab> {
-    let shown = |item: &Item| !matches!(item, Item::Opt(o) if hidden(*o));
+    let shown = |item: &Item| item.is_there() && !matches!(item, Item::Opt(o) if hidden(*o));
     let mut tabs: Vec<Tab> = Vec::with_capacity(LAYOUT.len() + 1);
     for (name, sections) in LAYOUT {
         let of = |(title, keys): &(&'static str, &[&str])| {
@@ -189,7 +190,7 @@ pub(crate) fn every_row(tab: &Tab) -> Vec<Item> {
     let mut all = tab.rows();
     for item in all.clone() {
         if let Item::Fold(fold) = item {
-            all.extend(kept_by(fold).into_iter().filter(|item| !tab.rows().contains(item)));
+            all.extend(kept_by(fold).into_iter().filter(|item| item.is_there() && !tab.rows().contains(item)));
         }
     }
     all
@@ -208,7 +209,7 @@ mod tests {
         let rows: Vec<Item> = all().iter().flat_map(Tab::rows).collect();
         for (o, def) in SETTINGS.iter().enumerate() {
             let n = rows.iter().filter(|r| **r == Item::Opt(o)).count();
-            assert_eq!(n, usize::from(def.key != IN_CONSOLE_ROW), "{}", def.key);
+            assert_eq!(n, usize::from(def.key != IN_CONSOLE_ROW && Item::Opt(o).is_there()), "{}", def.key);
         }
         for (i, start) in STARTS.iter().enumerate() {
             assert!(rows.contains(&Item::Start(i)), "{}", start.key);

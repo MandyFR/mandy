@@ -43,6 +43,7 @@ cc = "1"
 leonida-game.workspace = true
 leonida-shader = { workspace = true, features = ["host"] }
 tempfile.workspace = true
+tracing-subscriber.workspace = true
 
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).

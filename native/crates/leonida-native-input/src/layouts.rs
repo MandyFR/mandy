@@ -1,7 +1,8 @@
 //! Whole layouts of the keys: the usual one, and the two others an earlier port has. (Its names, keys and rules are `gameinput/mouse.rs`', GPL-3.0-or-later.)
 //!
 //! An earlier port has a row for each thing a player does, `bindings.ini` a line for each button of a pad; [`MADE_OF`] says which rows make up a line. In a
-//! layout of an earlier port's a key presses the button it is set to, whatever layout the game has for pads (`AutoPadLayout = 0`).
+//! layout of an earlier port's a key presses the button it is set to, whatever layout the game has for pads (`AutoPadLayout = 0`), and what flies an
+//! aircraft are its own rows (`actions.rs`), none of the lines [`FLIES`].
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -40,8 +41,6 @@ const CLASSIC: Rows = &[
     ("focus", "CapsLock"), ("confirm", "Enter"), ("cancel", "Backspace"), ("view", "V, M"), ("menu", "Esc"), ("pause", "P"), ("map", "none"),
     ("dpad_up", "Up, T"), ("dpad_down", "Down"), ("dpad_left", "Left"), ("dpad_right", "Right"),
     ("aim_key", "Z"), ("shoot_key", "X"), ("handbrake", "Space"), ("right_stick_mouse", "Alt"), ("horn", "G"), ("headlights", "H"),
-    ("flight_yaw_left", "A, Num7"), ("flight_yaw_right", "D, Num9"), ("flight_pitch_down", "Num8, I"), ("flight_pitch_up", "Num5, K"),
-    ("flight_gear", "G"),
 ];
 
 /// What an earlier port's rows have without a line.
@@ -89,24 +88,34 @@ const MADE_OF: &[(&str, &[Names])] = &[
     ("RightStickMouse", &[&["right_stick_mouse", "rightstickmouse"]]),
     ("Horn", &[&["horn"]]),
     ("Headlights", &[&["headlights"]]),
-    ("AircraftGear", &[&["flight_gear", "flightgear"]]),
-    ("AircraftYawLeft", &[&["flight_yaw_left", "flightyawleft"]]),
-    ("AircraftYawRight", &[&["flight_yaw_right", "flightyawright"]]),
-    ("AircraftPitchForward", &[&["flight_pitch_down", "flightpitchdown"]]),
-    ("AircraftPitchBack", &[&["flight_pitch_up", "flightpitchup"]]),
 ];
 
 /// The lines that take one key.
-const ONE_KEY: &[&str] = &["Handbrake", "RightStickMouse", "Horn", "Headlights", "AircraftGear", "AircraftYawLeft", "AircraftYawRight"];
+const ONE_KEY: &[&str] = &["Handbrake", "RightStickMouse", "Horn", "Headlights"];
 
 /// The lines of what is done in a seat only.
-const IN_A_SEAT: &[&str] = &["Handbrake", "Horn", "Headlights", "AircraftGear", "AircraftYawLeft", "AircraftYawRight", "AircraftPitchForward", "AircraftPitchBack"];
+const IN_A_SEAT: &[&str] = &["Handbrake", "Horn", "Headlights"];
+
+/// The lines of the aircraft in the usual `bindings.ini`.
+const FLIES: [&str; 5] = ["AircraftYawLeft", "AircraftYawRight", "AircraftPitchForward", "AircraftPitchBack", "AircraftGear"];
 
 /// The two triggers: the line, its row, and the click that presses it by itself.
 const CLICKS: [(&str, Names, &str); 2] = [("LT", &["aim_key", "lt"], "Mouse2"), ("RT", &["shoot_key", "rt"], "Mouse1")];
 
-/// Keys that press the pad's cross in an earlier port's layouts without a row that says so.
-const UNSAID: &[(&str, &str)] = &[("DpadUp", "1"), ("DpadDown", "2"), ("DpadLeft", "3"), ("DpadRight", "4")];
+/// Keys that press the pad's cross in an earlier port's layouts without a row that says so, and the buttons of the mouse that look behind, open the weapon
+/// wheel and take cover there.
+const UNSAID: &[(&str, &str)] =
+    &[("DpadUp", "1"), ("DpadDown", "2"), ("DpadLeft", "3"), ("DpadRight", "4"), ("RS", "Mouse3"), ("LB", "Mouse4"), ("RB", "Mouse5")];
+/// Those the Classic layout has for its puzzles, which no row here says ([`crate::actions`] has them).
+const FOR_PUZZLES: [&str; 2] = ["Mouse4", "Mouse5"];
+
+/// Lines with keys that neither [`MADE_OF`] nor [`crate::actions`] has: those of a session, the picture's, and the older names of the nitrous.
+const KEYS_TOO: &[&str] = &["online_chat", "onlinechat", "online_accept", "onlineaccept", "screenshot", "screen_shot", "n2o", "nitro"];
+
+/// Whether a line of an earlier port's file names keys. The value of any other may look like one all the same: `keyboard_driving = 1` is not the key 1.
+fn names_keys(line: &str) -> bool {
+    MADE_OF.iter().flat_map(|(_, parts)| *parts).any(|names| names.contains(&line)) || crate::actions::is(line) || KEYS_TOO.contains(&line)
+}
 
 /// An earlier port's file, as `controls_ini` reads one.
 type Said = HashMap<String, String>;
@@ -151,8 +160,10 @@ fn composed(said: &Said, rows: Rows) -> Vec<(&'static str, String)> {
         all.push((line, on));
     }
     // (One the player has given to anything else stays with that.)
-    for &(line, name) in UNSAID {
-        let taken = said.values().filter_map(|value| keys(value)).flatten().chain(all.iter().flat_map(|(_, on)| on.iter().copied())).any(|has| key(has) == key(name));
+    let unsaid = UNSAID.iter().filter(|(_, name)| rows != CLASSIC || !FOR_PUZZLES.contains(name));
+    for &(line, name) in unsaid {
+        let named = said.iter().filter(|(line, _)| names_keys(line)).filter_map(|(_, value)| keys(value)).flatten();
+        let taken = named.chain(all.iter().flat_map(|(_, on)| on.iter().copied())).any(|has| key(has) == key(name));
         if !taken && let Some((_, on)) = all.iter_mut().find(|(has, _)| *has == line) {
             on.push(name);
         }
@@ -161,10 +172,7 @@ fn composed(said: &Said, rows: Rows) -> Vec<(&'static str, String)> {
     let is_on = |lines: &[&str], name: &str| lines.iter().flat_map(|line| on(line)).any(|has| key(has) == key(name));
     let mut lines = Vec::new();
     for (line, on) in &all {
-        let one = ONE_KEY.contains(line);
-        // A steers a plane here, which an earlier port has as a yaw key too: the other key of such a row is the one for it.
-        let mut on = on.iter().filter(|name| !line.starts_with("AircraftYaw") || !is_on(&["MoveLeft", "MoveRight"], name)).copied();
-        let text = if one { on.next().unwrap_or("none").to_owned() } else { on.collect::<Vec<_>>().join(", ") };
+        let text = if ONE_KEY.contains(line) { on.first().copied().unwrap_or("none").to_owned() } else { on.join(", ") };
         lines.push((*line, if text.is_empty() { "none".into() } else { text }));
     }
     // What only this side has gives way where the key is for something else in the same moment.
@@ -179,6 +187,7 @@ fn composed(said: &Said, rows: Rows) -> Vec<(&'static str, String)> {
     let aims = on("LT").into_iter().find(|name| key(name).is_some_and(is_mouse_button)).filter(|name| !at_the_wheel(name));
     lines.push(("VehicleAim", aims.unwrap_or("none").to_owned()));
     lines.push(("AutoPadLayout", "0".into()));
+    lines.extend(FLIES.map(|line| (line, "none".into())));
     lines
 }
 
@@ -203,7 +212,7 @@ pub(crate) fn rows(said: &Said) -> Vec<(&'static str, String)> {
             let mut lines = composed(&changed, MANDY);
             lines.retain(|(line, _)| {
                 let parts = MADE_OF.iter().find(|(name, _)| name == line).map(|(_, parts)| *parts);
-                parts.is_none_or(|parts| parts.iter().any(|names| said_of(&changed, names).is_some()))
+                !FLIES.contains(line) && parts.is_none_or(|parts| parts.iter().any(|names| said_of(&changed, names).is_some()))
             });
             lines
         }
@@ -304,13 +313,13 @@ mod tests {
         assert_eq!(["A", "B", "X", "Y"].map(is), ["Shift, Enter", "Backspace", "Space, B", "F, E"]);
         assert_eq!(["LT", "RT", "Menu", "View", "RB"].map(is), ["Mouse2, Z", "Mouse1, X", "Esc, P", "V, M", "Q, Mouse3"]);
         assert_eq!(["Horn", "Walk", "QuickThrow", "SwitchShoulder", "AutoPadLayout"].map(is), ["G", "G", "none", "none", "0"]);
-        assert_eq!(["AircraftYawLeft", "AircraftYawRight", "AircraftPitchForward", "Dive"].map(is), ["Num7", "Num9", "Num8, I", "Ctrl"]);
+        assert_eq!((FLIES.map(is), is("Dive")), (["none"; 5].map(String::from), "Ctrl".into()), "what flies are the rows of its own");
     }
 
     #[test]
     fn the_modern_layout() {
         let is = |line| of(Layout::Modern, line);
-        assert_eq!(["B", "DpadRight", "Menu", "RS", "Walk", "Horn", "QuickThrow"].map(is), ["R, Backspace", "E, Right, 4", "Esc, P, M", "C", "none", "N", "G"]);
+        assert_eq!(["B", "DpadRight", "Menu", "RS", "Walk", "Horn", "QuickThrow"].map(is), ["R, Backspace", "E, Right, 4", "Esc, P, M", "C, Mouse3", "none", "N", "G"]);
     }
 
     /// The left click shoots and the right one aims by themselves. A control on foot that has one has it alone, and either trigger on a button of the mouse
@@ -342,6 +351,37 @@ mod tests {
             assert_eq!(lines(&format!("{control} = Mouse2")), ["Mouse1, X", "Mouse2, Z", "none"], "{control}");
             assert_eq!(lines(&format!("{control} = Mouse1; shoot_key = Mouse2; aim_key = Mouse1")), ["Mouse2", "Mouse1", "none"], "{control}");
         }
+    }
+
+    /// A number that a session's line has, or another one's that is no row's, is not the cross as well.
+    #[test]
+    fn a_number_that_a_line_names_is_that_lines_alone() {
+        let right = |line: &str| {
+            let said: Said = [(line.to_owned(), "4".to_owned())].into();
+            composed(&said, MODERN).into_iter().find(|(name, _)| *name == "DpadRight").expect("a line").1
+        };
+        assert_eq!(right("a_line_of_tomorrow"), "E, Right, 4");
+        for line in KEYS_TOO {
+            assert_eq!(right(line), "E, Right", "{line}");
+        }
+    }
+
+    /// The middle button looks behind, the two at the side are the weapon wheel and the cover by themselves, as in the usual engine: but not where a line of the
+    /// player's or of the layout has the button.
+    #[test]
+    fn the_middle_and_side_buttons_do_what_they_do_where_no_line_has_them() {
+        let lines = |text: &str| {
+            let said: Said = text.split(';').filter_map(|line| line.split_once('=')).map(|(name, value)| (name.trim().into(), value.trim().into())).collect();
+            let all = composed(&said, MODERN);
+            ["RS", "LB", "RB"].map(|line| all.iter().find(|(name, _)| *name == line).expect("a line").1.clone())
+        };
+        assert_eq!(lines(""), ["C, Mouse3", "Tab, Mouse4", "Q, Mouse5"]);
+        assert_eq!(lines("look_behind = N; weapon_wheel = none"), ["N, Mouse3", "Mouse4", "Q, Mouse5"]);
+        for control in ["jump", "melee", "focus", "walk", "aim_key", "horn", "handbrake", "left_stick_drag", "right_stick_drag", "right_stick_mouse", "flight_fire", "radio_wheel"] {
+            assert_eq!(lines(&format!("{control} = Mouse4")), ["C, Mouse3", "Tab", "Q, Mouse5"], "{control}");
+        }
+        assert_eq!(lines("cover = Q, Mouse3; left_stick_drag = Mouse4; right_stick_drag = R, Mouse5"), ["C", "Tab", "Q, Mouse3"], "Classic's own");
+        assert_eq!(["RS", "LB", "RB"].map(|line| of(Layout::Classic, line)), ["C", "Tab", "Q, Mouse3"], "the two at the side are for its puzzles");
     }
 
     #[test]
