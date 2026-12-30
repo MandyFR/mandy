@@ -441,7 +441,8 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
     use crate::render::broken::tests::{CRASHES, LOSES, LOST, ONCE, REFUSES, TAKEN, crash_on_purpose, lose_the_card_on_purpose};
     const OF: &str = "LEONIDA_NATIVE_TEST_CRASHING";
     const ALL: u64 = 12;
-    let Some(gpu) = Gpu::get() else { return };
+    // (It loses its card some times.)
+    let Some(gpu) = Gpu::to_lose() else { return };
     let open = |folder: &Path| Compiled::open(folder, compiled::card(&gpu.device).unwrap()).unwrap();
     let files = |folder: &Path| (folder.join("kept"), folder.join("some.pack"), folder.join("some.pipelines"), folder.join("starts"));
     if let Some(folder) = std::env::var_os(OF).map(PathBuf::from) {
