@@ -133,7 +133,15 @@ fn in_a_context(at: usize) -> usize {
     at
 }
 
+thread_local! {
+    /// The engine has no list for this thread.
+    static NO_LIST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn takes(b: usize, of: usize) {
+    if NO_LIST.get() {
+        return;
+    }
     let ctx = context_of(b, of);
     // SAFETY: a context of these tests, and its block.
     unsafe {

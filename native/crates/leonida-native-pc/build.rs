@@ -181,6 +181,7 @@ const PROGRAMS: &[(&str, &str, &str, &str, &[&str])] = &[
     ("rays_corners", "rays", "cs_6_6", "corners", &[]),
     ("rays_positions", "rays", "cs_6_6", "positions", &[]),
     ("rays_instances", "rays", "cs_6_6", "instances", &[]),
+    ("rays_places", "rays", "cs_6_6", "places", &[]),
     ("alike_corner", "alike", "vs_6_6", "corner", &[]),
     ("rectangles", "rectangles", "gs_6_0", "main", &[]),
     ("rectangles_c4_t2", "rectangles", "gs_6_0", "main", &["-DCOLOUR=float4", "-DFIRST=float2"]),
