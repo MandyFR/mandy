@@ -1554,6 +1554,8 @@ fn sync_atomics(s: &LiveStore) {
     leonida_gpu::overlay::advisor::set_dismiss_overridden(functions.contains(&super::ALERT_KEY));
     CONFIG_REV.fetch_add(1, Ordering::Release);
     STORE_INIT.store(true, Ordering::Release);
+    // (The pictures of the keys on the screen.)
+    leonida_game::prompts::change_keys(bound_keys_of(&s.bindings), driving_keys_of(&s.bindings));
 }
 
 fn store() -> &'static Mutex<LiveStore> {
@@ -6527,6 +6529,40 @@ pub(crate) mod tests {
             import_into(&mut s, &ControlsImport { profile: Some(Profile::Custom), keyboard_driving: said, binds: binds.clone(), ..Default::default() });
             assert_eq!(started(&s.raw_text).keyboard_driving, after, "{before} {said:?}:\n{}", s.raw_text);
         }
+    }
+
+    /// A key changed in F1 is one of the pictures' keys at once, on foot and at the wheel: they are told with nobody's help. In a process of its own
+    /// ([`a_changed_key_reaches_the_pictures`]), for the file and the pictures' keys are of the whole process.
+    #[test]
+    #[ignore = "run by the test below, alone in its process"]
+    fn alone_a_changed_key_reaches_the_pictures() {
+        use leonida_game::prompts::{change_keys, use_bound_keys, use_driving_keys};
+        let start = (bound_keys(), driving_keys());
+        assert!(use_bound_keys(start.0.clone()));
+        use_driving_keys(start.1.clone());
+        assert!(!change_keys(start.0.clone(), start.1.clone()), "those of the start");
+        for (control, vk) in [("reload", b'K'), ("horn", b'N')] {
+            let before = (bound_keys(), driving_keys());
+            rebind_control(control, vk).unwrap();
+            let now = (bound_keys(), driving_keys());
+            assert!(now != before && now.0 != now.1, "{control}");
+            assert!(!change_keys(now.0, now.1), "{control}: the pictures have other keys than the game");
+        }
+        assert!(change_keys(start.0, start.1), "and those of the start are others by now");
+    }
+
+    #[test]
+    fn a_changed_key_reaches_the_pictures() {
+        let ini = std::env::temp_dir().join(format!("leonida-pictures-{}.ini", std::process::id()));
+        std::fs::write(&ini, "profile = classic\n").unwrap();
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--ignored", "modules::gameinput::mouse::tests::alone_a_changed_key_reaches_the_pictures"])
+            .env("LEONIDA_CONTROLS_INI", &ini)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&ini);
+        let (said, why) = (String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
+        assert!(run.status.success() && said.contains("1 passed"), "{said}{why}");
     }
 
     /// What a caption of the title's says at the wheel is what the key does there: a caption's key, pressed by itself, presses the control it stands for.

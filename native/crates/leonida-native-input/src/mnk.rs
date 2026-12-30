@@ -1448,6 +1448,8 @@ impl LiveStore {
         *raw = text;
         self.unread.store(false, Release);
         *self.wrong.lock().unwrap_or_else(|e| e.into_inner()) = not_understood(wrong);
+        // (The pilot's are read where `actions` has them bound: [`crate::controls_ini::follow`] binds them first.)
+        let (on_foot, at_the_wheel, in_the_air) = (bound_keys_of(&b), driving_keys_of(&b), pilot_keys_of(&b));
         let mut snapshot = self.bindings.lock().unwrap_or_else(|e| e.into_inner());
         if b.aim.sensitivity != snapshot.aim.sensitivity {
             crate::mouselook::set_sensitivity(b.aim.sensitivity.unwrap_or(DEFAULT_AIM_SENSITIVITY));
@@ -1457,6 +1459,8 @@ impl LiveStore {
         crate::vehicle::set_auto_center_mode(b.vehicle.auto_center);
         *snapshot = Arc::new(b);
         CONFIG_REV.fetch_add(1, Release);
+        // (The pictures of the keys on the screen.)
+        leonida_native_game::prompts::change_keys(on_foot, at_the_wheel, in_the_air);
     }
 }
 
@@ -3479,6 +3483,30 @@ mod tests {
         }
         std::fs::remove_file(ini).unwrap();
         None
+    }
+
+    /// A key changed in F1 is one of the pictures' keys at once, on foot, at the wheel and in the pilot's seat: they are told with nobody's help.
+    #[test]
+    fn a_changed_key_reaches_the_pictures() {
+        use leonida_native_game::prompts::{change_keys, use_bound_keys};
+        if alone_with_bindings(concat!(module_path!(), "::a_changed_key_reaches_the_pictures"), false).is_none() {
+            return;
+        }
+        let keys = || load_bindings().map(|b| (bound_keys_of(&b), driving_keys_of(&b), pilot_keys_of(&b))).unwrap();
+        let follow = |lines: &str| crate::controls_ini::follow(&format!("profile = custom\nkeyboard_driving = 1\nmove_up = W\nmove_down = S\n{lines}")).unwrap();
+        follow("reload = Ctrl\nhorn = G\nflight_gear = G\n");
+        // (As the start gives them: this one gives those at the wheel and in the air too.)
+        assert!(use_bound_keys(bound_keys()));
+        let start = keys();
+        assert!(!change_keys(start.0.clone(), start.1.clone(), start.2.clone()), "those of the start");
+        for lines in ["reload = K\nhorn = G\nflight_gear = G\n", "reload = K\nhorn = N\nflight_gear = G\n", "reload = K\nhorn = N\nflight_gear = J\n"] {
+            let before = keys();
+            follow(lines);
+            let now = keys();
+            assert!(now != before && now.0 != now.1 && now.1 != now.2 && now.0 != now.2, "{lines}");
+            assert!(!change_keys(now.0, now.1, now.2), "{lines}: the pictures have other keys than the game");
+        }
+        assert!(change_keys(start.0, start.1, start.2), "and those of the start are others by now");
     }
 
     /// Nobody can read the player's file when the game starts: it is played with the usual keys, nothing is written to it, and it counts as soon as it
