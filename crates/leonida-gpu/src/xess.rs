@@ -683,8 +683,12 @@ fn make(flags: u32, render: [u32; 2], output: [u32; 2]) -> Result<Runtime, Strin
     // (What it takes of the card is in no pool of the account: the system's
     // figures around its making say it.)
     host.log_video_memory("right before the XeSS context is made");
+    let before = host.video_memory_groups();
     let runtime = Runtime::make(api, host.device.as_raw(), flags, render, output);
     host.log_video_memory("right after the XeSS context is made");
+    if runtime.is_ok() {
+        host.say_memory_taken("XeSS upscaling", before);
+    }
     runtime
 }
 
@@ -823,7 +827,9 @@ fn record(
             // of the library's calls.)
             let raw = list.list.as_raw();
             let textures = [clamped.as_ref().unwrap_or(colour), vectors, depth, output].map(|t| t.as_raw());
+            let noted = list.list.upscales(CARD_NAME);
             let result = runtime.record(raw, textures, given, Instant::now());
+            list.list.upscaled(noted);
             // Failed or not, the library may have recorded: the list's run
             // needs its context, and the title's next call sets its own state.
             state.after_foreign(list);

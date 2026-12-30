@@ -138,6 +138,18 @@ fn parent_has_room(ctx: &CONTEXT) -> bool {
     count.zip(room(0x364)).is_some_and(|(count, room)| u32::from(count) <= room)
 }
 
+/// Whether somebody asks for a kind who can take "none" for an answer. One cannot: who opens a pack registers the pack
+/// itself, makes an index of the handle it gets back without a look at it, and writes there, which with "none" is
+/// outside of the array. That one is known by where the lookup and its caller return to, both of whose frames the
+/// title's code fixes.
+fn none_is_an_answer(ctx: &CONTEXT) -> bool {
+    /// How far behind the fault each returns to, and where on the stack that stands.
+    const THE_PACK_ITSELF: [(u64, u64); 2] = [(0x38, 0x258_e252 - 0x56_edab), (0xc8, 0x1de_eaef - 0x56_edab)];
+    !THE_PACK_ITSELF.iter().all(|&(at, on)| {
+        number(ctx.Rsp.wrapping_add(at)).map(u64::from_le_bytes) == Some(ctx.Rip.wrapping_add(on))
+    })
+}
+
 const fn no_slot(at: usize, field: u64, code: &'static [(usize, Code)]) -> Place {
     Place {
         name: "slot",
@@ -163,20 +175,30 @@ fn context_free(ctx: &CONTEXT) -> bool {
         && u64::from_le_bytes(head) & 0xffff_ffff != NONE_FREE
 }
 
-static PLACES: [Place; 29] = [
+static PLACES: [Place; 31] = [
     // The kind of a streamed object: three tables are asked for its number, and only the first two answers are tested.
     // Met at the end of the loading, on some PCs at every start. The caller asks a table with the kind; 255 is the one
-    // number that table answers "none" for, and the caller then leaves by its own way out.
+    // number that table answers "none" for, and the caller then leaves by its own way out. (But for one caller.)
     Place {
         name: "kind",
         at: 0x56_edab,
-        fault: reads(rax, 0xe),
+        fault: Fault::ReadsWhere { register: rax, field: 0xe, so: none_is_an_answer },
         answer: Answer::At(0x56_edae, Some(0xff)),
         code: &[
             (0x56_eda1, Code::new(23, 0x6fbc_1b16_733c_4bdc)),
             (0x55a_ec90, Code::new(26, 0xb9f7_aff8_2f48_a7e7)),
         ],
         what: "a streamed object is in none of the three tables that know its kind: it has none",
+    },
+    // The size of such an object, asked by its name of the same three tables. For one without a size the first two have
+    // the function answer 0, as it does here.
+    Place {
+        name: "kind",
+        at: 0x28c_debd,
+        fault: reads(rax, 0xf),
+        answer: Answer::Instead(&ZEROS),
+        code: &[(0x28c_deb8, Code::new(13, 0x10f0_261d_d730_6937))],
+        what: "a streamed object is in none of the three tables that know its size: 0",
     },
     // The ground under a character: the list of what the character touches is gone while its count is not yet 0. The
     // three searches in it answer as for a character that touches nothing.
@@ -403,6 +425,17 @@ static PLACES: [Place; 29] = [
     },
     // A thread shares its work on moving bodies with others, and its own part can end the sharing and take away what is shared before one of them has
     // begun. That one leaves as the title has it leave who comes when the work is over, and takes back what it had counted until here.
+    // What an object hangs on, and that on another: as one of them moves or goes, the title goes up to the last. It asks
+    // that one's object whether it counts without a look whether there still is one. With 0 the way up ends at it, and
+    // nothing there is touched; what comes after does look.
+    Place {
+        name: "chain",
+        at: 0x73_6546,
+        fault: reads(rax, 0x1a),
+        answer: Answer::Instead(&ZEROS),
+        code: &[(0x73_6546, Code::new(4, 0x33f9_682b_7065_05d9))],
+        what: "the last of the things that hang on each other had lost its object: the way up ends there",
+    },
     Place {
         name: "helper",
         at: 0x4ba_e4fb,
@@ -717,6 +750,50 @@ mod tests {
         assert_eq!(goes_on(0x56_edab), (0x56_edae, 0xff));
     }
 
+    /// Whoever registers a pack itself would write outside of an array with "none": that stays the crash it was.
+    #[test]
+    fn a_pack_itself_without_a_kind_stays_a_crash() {
+        let place = place(0x56_edab);
+        let asked = |lookup: usize, caller: usize| {
+            let mut stack = [0u64; 0x1a];
+            (stack[0x38 / 8], stack[0xc8 / 8]) = ((BASE_AT + lookup) as u64, (BASE_AT + caller) as u64);
+            let (fault, mut ctx) = faulting(place);
+            ctx.Rsp = stack.as_ptr() as u64;
+            answer(place, BASE_AT, &fault, &mut ctx, there)
+        };
+        assert!(!asked(0x258_e252, 0x1de_eaef));
+        // The two calls for what is inside the pack, and other ways to the lookup.
+        assert!(asked(0x258_e252, 0x1de_f358) && asked(0x258_e252, 0x1de_f3d3) && asked(0x56_ed00, 0x1de_eaef));
+    }
+
+    /// Those two returns are right behind the title's calls, in the player's copy.
+    #[test]
+    fn a_pack_itself_is_known_by_the_titles_calls() {
+        let Some(file) = player_copy() else { return };
+        for (from, len, to) in [(0x258_e220, 0x32, 0x258_e252), (0x1de_eaea, 5, 0x1de_eaef)] {
+            let code = in_file(&file, from, len).unwrap();
+            let last = iced_x86::Decoder::with_ip(64, code, from as u64, iced_x86::DecoderOptions::NONE).into_iter().last().unwrap();
+            assert!(last.next_ip() == to && matches!(last.mnemonic(), iced_x86::Mnemonic::Call), "{to:#x}");
+        }
+    }
+
+    #[test]
+    fn an_object_in_no_table_has_no_size() {
+        let (at, record) = goes_on(0x28c_debd);
+        assert_eq!(at, 0x28c_debd, "the same read again");
+        // SAFETY: the bytes the register now holds the address of.
+        assert_eq!(unsafe { *((record + 0xf) as *const u8) }, 0);
+    }
+
+    /// The end of what hangs on each other without its object: the bit the title asks for is not set.
+    #[test]
+    fn the_last_of_a_chain_without_its_object_ends_it() {
+        let (at, record) = goes_on(0x73_6546);
+        assert_eq!(at, 0x73_6546, "the same read again");
+        // SAFETY: the bytes the register now holds the address of.
+        assert_eq!(unsafe { *((record + 0x1a) as *const u8) } & 0x20, 0);
+    }
+
     /// The list of contacts is gone: the two that ask for the ground answer no, the search its first place.
     #[test]
     fn a_character_without_contacts_stands_on_nothing() {
@@ -898,7 +975,7 @@ mod tests {
     #[test]
     fn any_other_fault_stays_a_crash() {
         // (Those that look at more of the title than registers have tests of their own.)
-        let alone = |place: &&Place| !matches!(place.fault, Fault::ReadsWhere { .. }) && place.name != "names";
+        let alone = |place: &&Place| !["slot", "names"].contains(&place.name);
         for place in PLACES.iter().filter(alone) {
             let (fault, ctx) = faulting(place);
             assert!(answer(place, BASE_AT, &fault, &mut { ctx }, there), "{:#x}", place.at);
@@ -921,11 +998,10 @@ mod tests {
                 refused(&|fault, _| fault.ExceptionInformation[0] = 1); // a write
             }
             match place.fault {
-                Fault::Reads { register, .. } | Fault::ReadsEither { register, .. } => {
+                Fault::Reads { register, .. } | Fault::ReadsEither { register, .. } | Fault::ReadsWhere { register, .. } => {
                     refused(&|fault, _| fault.ExceptionInformation[1] += 8);
                     refused(&|_, ctx| *register(ctx) += 0x1000);
                 }
-                Fault::ReadsWhere { .. } => {}
                 Fault::ReadsFrom(register) => refused(&|_, ctx| *register(ctx) += 0x1000),
                 Fault::NoTable => refused(&|fault, _| fault.ExceptionInformation[1] += 8),
                 Fault::Stop => {}
@@ -945,7 +1021,7 @@ mod tests {
     #[test]
     fn the_places_to_leave_alone_go_by_their_names() {
         assert_eq!(skipped(""), (0, vec![]));
-        assert_eq!(skipped(" Kind, ,nothing"), (1, vec!["nothing"]));
+        assert_eq!(skipped(" Kind, ,nothing"), (0b11, vec!["nothing"]), "both places of that name");
         assert!(PLACES.len() <= 64, "a bit each");
         for (i, place) in PLACES.iter().enumerate() {
             assert!(PLACES[..i].iter().all(|other| other.at != place.at), "{:#x} twice", place.at);

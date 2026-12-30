@@ -37,6 +37,10 @@ struct Now {
     /// How far it is: all of it is one.
     part: f32,
     left: Option<Duration>,
+    /// So many minutes the driver has been at the same one, if that is long.
+    stands: Option<u64>,
+    /// No game was asked for behind it.
+    only_prepares: bool,
     /// It is over, and the game is starting.
     begins: bool,
 }
@@ -53,7 +57,7 @@ enum Spot {
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static WISH: AtomicU8 = AtomicU8::new(Wish::Wait as u8);
 /// What stands there, and since when it says how long it takes.
-static NOW: Mutex<(Now, Option<Instant>)> = Mutex::new((Now { part: 0.0, left: None, begins: false }, None));
+static NOW: Mutex<(Now, Option<Instant>)> = Mutex::new((Now { part: 0.0, left: None, stands: None, only_prepares: false, begins: false }, None));
 static OVER: AtomicU8 = AtomicU8::new(Spot::None as u8);
 static DOWN: AtomicU8 = AtomicU8::new(Spot::None as u8);
 /// It is to be painted anew, and has been told so.
@@ -71,9 +75,9 @@ fn now() -> MutexGuard<'static, (Now, Option<Instant>)> {
 
 // ---- What others say to it ---------------------------------------------------------------------------------------------------------------
 
-/// Shows it. Whether it is there: without it all goes on the same, only nobody sees it.
-pub(crate) fn open() -> bool {
-    *now() = Default::default();
+/// Shows it. Whether it is there: without it all goes on the same, only nobody sees it. `only_prepares`: no game begins behind it.
+pub(crate) fn open(only_prepares: bool) -> bool {
+    *now() = (Now { only_prepares, ..Default::default() }, None);
     WISH.store(Wish::Wait as u8, Release);
     let (tell, there) = channel();
     let lives = move || {
@@ -93,14 +97,14 @@ pub(crate) fn open() -> bool {
     std::thread::Builder::new().name("pc-waiting".into()).spawn(lives).is_ok() && there.recv() == Ok(true)
 }
 
-/// This part of it is done (all is one), and the rest takes so long.
-pub(crate) fn at(part: f32, left: Option<Duration>) {
+/// This part of it is done (all is one), and the rest takes so long; or the driver has been at the same one for so long.
+pub(crate) fn at(part: f32, left: Option<Duration>, stands: Option<Duration>) {
     /// (Or it would jump to and fro between two numbers.)
     const STAYS: Duration = Duration::from_secs(3);
     let mut n = now();
     let (was, since) = *n;
     let left = if was.left.is_none() || since.is_none_or(|s| s.elapsed() >= STAYS) { left } else { was.left };
-    let is = Now { part: part.clamp(0.0, 1.0), left, ..was };
+    let is = Now { part: part.clamp(0.0, 1.0), left, stands: stands.map(|s| s.as_secs() / 60), ..was };
     if is != was {
         *n = (is, if left == was.left { since } else { Some(Instant::now()) });
         drop(n);
@@ -162,7 +166,10 @@ fn page(now: &Now, over: Spot) -> Page {
     let mark = How::of(if over == Spot::Close { TEXT } else { QUIET }).em(1.4).at(Side::Middle);
     page.words(CLOSE[0], CLOSE[1], "\u{d7}", mark);
     page.words([MARGIN, 2.7], [ROOM, 2.4], "Preparing graphics programs", How::of(TEXT).em(1.6).bold());
-    let why = "This happens at the first start and after a new graphics driver. It keeps the game from stuttering while you play.";
+    let why = match now.stands.filter(|_| !now.begins) {
+        Some(_) => "Your graphics driver may need very long for one of them, up to 46 minutes. You need not wait: what is done is kept.",
+        None => "This happens at the first start and after a new graphics driver. It keeps the game from stuttering while you play.",
+    };
     page.words([MARGIN, 5.3], [ROOM, 2.9], why, How::of(QUIET).wrap());
     let part = if now.begins { 1.0 } else { now.part };
     page.fill([MARGIN, 8.8], [ROOM, 0.5], LINE);
@@ -170,24 +177,34 @@ fn page(now: &Now, over: Spot) -> Page {
         page.fill([MARGIN, 8.8], [ROOM * part, 0.5], ACCENT);
     }
     if now.begins {
-        page.words([MARGIN, 9.7], [ROOM, 1.5], "The game is starting\u{2026}", How::of(TEXT).bold());
+        let then = if now.only_prepares { "Ending\u{2026}" } else { "The game is starting\u{2026}" };
+        page.words([MARGIN, 9.7], [ROOM, 1.5], then, How::of(TEXT).bold());
         return page;
     }
     page.words([MARGIN, 9.7], [ROOM / 2.0, 1.5], format!("{} %", (part * 100.0) as u32), How::of(TEXT).bold());
-    page.words([MARGIN + ROOM / 2.0, 9.7], [ROOM / 2.0, 1.5], how_long(now.left), How::of(QUIET).at(Side::Right));
+    page.words([MARGIN + ROOM / 2.0, 9.7], [ROOM / 2.0, 1.5], how_long(now), How::of(QUIET).at(Side::Right));
     page.fill(BUTTON[0], BUTTON[1], if over == Spot::Button { ACCENT } else { EDGE });
     let [[x, y], [w, h]] = BUTTON;
     if over != Spot::Button {
         page.fill([x + 0.07, y + 0.07], [w - 0.14, h - 0.14], CHOSEN);
     }
-    page.words([x, y], [w, h], "Play now", How::of(TEXT).bold().at(Side::Middle));
-    let then = "The game may stutter where it is new to you. The rest is prepared at the next start.";
+    // (What it stands at is made once more at the next start, and is the game's behind that.)
+    let (go_on, then) = match now.only_prepares {
+        false if now.stands.is_some() => ("Play now", "What is done is kept. The game makes what it needs of the rest, and may stutter."),
+        true if now.stands.is_some() => ("Stop here", "What is done is kept."),
+        false => ("Play now", "What is done is kept, the rest follows at the next start. The game may stutter until then."),
+        true => ("Stop here", "What is done is kept. The rest is prepared at the next start."),
+    };
+    page.words([x, y], [w, h], go_on, How::of(TEXT).bold().at(Side::Middle));
     page.words([x + w + 1.2, y - 0.1], [ROOM - w - 1.2, h + 0.3], then, How::of(QUIET).em(0.88).wrap());
     page
 }
 
-fn how_long(left: Option<Duration>) -> String {
-    match left.map(|l| l.as_secs()) {
+fn how_long(now: &Now) -> String {
+    if let Some(minutes) = now.stands {
+        return format!("nothing finished for {minutes} minute{}", if minutes == 1 { "" } else { "s" });
+    }
+    match now.left.map(|l| l.as_secs()) {
         None => "working out how long it takes".into(),
         Some(0..60) => "less than a minute left".into(),
         Some(seconds) => {
@@ -348,17 +365,40 @@ mod tests {
 
     #[test]
     fn it_says_how_far_it_is_and_how_long_it_takes() {
-        let is = Now { part: 0.439, left: Some(Duration::from_secs(341)), begins: false };
+        let is = Now { part: 0.439, left: Some(Duration::from_secs(341)), ..Default::default() };
         let text = page(&is, Spot::None).text().join("|");
         for part in ["43 %", "about 6 minutes left", "Play now"] {
             assert!(text.contains(part), "{part}: {text}");
         }
-        let long = |s| how_long(Some(Duration::from_secs(s)));
+        let long = |s| how_long(&Now { left: Some(Duration::from_secs(s)), ..is });
         assert_eq!([long(0), long(59), long(60), long(61)], ["less than a minute left", "less than a minute left", "about 1 minute left", "about 2 minutes left"]);
         // Nothing to press when the game starts, and everything is done.
         let text = page(&Now { begins: true, ..is }, Spot::None).text().join("|");
         assert!(text.contains("is starting") && !text.contains("Play now") && !text.contains('%'), "{text}");
         assert!(page(&Now::default(), Spot::None).text().contains(&"0 %"));
+    }
+
+    /// The driver may be at one for an hour. Then no time that is left stands there, which nobody knows, but that it goes on, and that one need not wait.
+    #[test]
+    fn it_says_that_it_goes_on_while_one_takes_very_long() {
+        let is = Now { part: 0.998, left: Some(Duration::from_secs(20)), stands: Some(12), ..Default::default() };
+        let text = page(&is, Spot::None).text().join("|");
+        for part in ["99 %", "very long", "46 minutes", "need not wait", "what is done is kept", "nothing finished for 12 minutes", "Play now"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        // (It may be the game that makes those in the end. And it need not be the driver: the card may have been lost, or memory be short.)
+        assert!(!text.contains("at the next start") && text.contains("may need"), "{text}");
+        assert!(!text.contains("left"), "{text}");
+        // What is done is kept, and that is said beside the button all the time.
+        let text = page(&Now { stands: None, ..is }, Spot::None).text().join("|");
+        assert!(text.contains("Play now") && text.contains("What is done is kept"), "{text}");
+        // Where no game was asked for, nobody is told that one begins.
+        for stands in [None, Some(12)] {
+            let text = page(&Now { stands, only_prepares: true, ..is }, Spot::None).text().join("|");
+            assert!(text.contains("Stop here") && text.contains("kept") && !text.contains("Play now") && !text.contains("stutter where"), "{text}");
+        }
+        let text = page(&Now { begins: true, only_prepares: true, ..is }, Spot::None).text().join("|");
+        assert!(!text.contains("starting") && !text.contains("very long"), "{text}");
     }
 
     #[test]
@@ -375,10 +415,10 @@ mod tests {
         if !crate::d3d::tests::may_use_the_card() {
             return;
         }
-        assert!(open());
+        assert!(open(false));
         let window = WINDOW.load(Acquire) as HWND;
         assert!(!window.is_null() && wish() == Wish::Wait);
-        at(0.43, Some(Duration::from_secs(341)));
+        at(0.43, Some(Duration::from_secs(341)), None);
         let em = em(window);
         let middle = |[[x, y], [w, h]]: [[f32; 2]; 2]| (((y + h / 2.0) * em) as isize) << 16 | ((x + w / 2.0) * em) as isize;
         // SAFETY: messages for a window of this process; they are answered before this goes on.
@@ -412,7 +452,7 @@ mod tests {
         }
         assert!(!there() && WINDOW.load(Acquire) == 0);
         // (Nobody is there to hear it.)
-        at(0.5, None);
+        at(0.5, None, None);
         over();
     }
 }

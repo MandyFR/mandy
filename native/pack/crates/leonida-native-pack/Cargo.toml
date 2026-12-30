@@ -16,5 +16,8 @@ blake3.workspace = true
 leonida-native-archive.workspace = true
 leonida-native-shader.workspace = true
 
+[dev-dependencies]
+zlib-rs.workspace = true
+
 [lints]
 workspace = true

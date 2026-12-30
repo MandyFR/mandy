@@ -137,6 +137,11 @@ fn idle(menu: &Menu, item: Item) -> Option<String> {
         let rx_9000 = menu.engine.is_rx_9000();
         return if !rx_9000 { needs("AMD Radeon RX 9000") } else if menu.value("upscaler") == Some(2.0) { None } else { needs("FSR") };
     }
+    // (It has nothing of its own against the grain.)
+    if key == "+path_tracing" {
+        let rr = Item::of("dlss_rr")?;
+        return if menu.value("upscaler") != Some(1.0) { needs("DLSS") } else if is_off(menu, rr) { needs(&label(menu, rr)) } else { None };
+    }
     let other = NEEDS.iter().find(|(row, _)| *row == key).and_then(|(_, other)| Item::of(other))?;
     if is_off(menu, other) { needs(&label(menu, other)) } else { None }
 }
@@ -262,7 +267,7 @@ fn detail(menu: &Menu, item: Item) -> Detail {
             Item::Start(i) => STARTS[i].key,
             _ => "",
         };
-        if matches!(item, Item::Opt(_)) {
+        if matches!(item, Item::Opt(_)) || key == "path_tracing" {
             status.extend(menu.engine.runs(key).filter(|says| !says.is_empty()).map(|says| (says, Tone::Info)));
         }
         if item == Item::Own(Own::Look) {

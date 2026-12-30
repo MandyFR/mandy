@@ -16462,8 +16462,11 @@ impl<'a> Lower<'a> {
             // is a typed one at the element, the byte over 4; through any
             // other it stays raw.
             // (A table's view the program also reaches by its format is
-            // such a typed one too: [`with_typed_counts`].)
-            let table_word = if heap_stride.is_none() && TYPED_COUNTS.get() && self.reached_by_format(src) {
+            // such a typed one too: [`with_typed_counts`]. On an Intel card
+            // every buffer the title declares with a format is, in every
+            // program: [`super::typed_counts`].)
+            let declared = super::typed_counts::on() && used.is_some_and(super::typed_counts::declared);
+            let table_word = if heap_stride.is_none() && (declared || TYPED_COUNTS.get() && self.reached_by_format(src)) {
                 self.word_of_slot(src)?
             } else {
                 None

@@ -13,11 +13,12 @@ const THE_OTHER_ENGINES: &str = include_str!("../../../../../../shaders/replace/
 /// What the file has for the builds with fast floats: the ends are told by the bits too.
 const ENDS: &str = "#define SOUND_ENDS\n";
 
-/// What this engine's file has besides: a ray that begins before its place begins at it. (The other engine's sources see to that themselves, each of them.)
+/// What this engine's file may have besides: a ray that begins before its place begins at it, at 0 and not at -0. (The other engine's has it since both have
+/// their first release with these builds; its sources see to it themselves as well.)
 const FROM_THE_PLACE: [(&str, &str); 3] = [
     ("uint near_bits(float end)\n{\n    uint bits = asuint(end);\n    return bits - 0x80000000u <= 0x7F800000u ? 0u : bits;\n}\n", ""),
     ("near_bits(ray.TMin)", "end_bits(ray.TMin)"),
-    ("    if (asuint(ray.TMin) - 0x80000001u <= 0x7F7FFFFFu)\n        ray.TMin = 0.0f;\n", ""),
+    ("    if (asuint(ray.TMin) - 0x80000000u <= 0x7F800000u)\n        ray.TMin = 0.0f;\n", ""),
 ];
 fn from_the_place(header: &str) -> bool {
     header.contains(FROM_THE_PLACE[1].0)
@@ -191,7 +192,7 @@ fn without_a_place_or_a_way() -> Vec<Ray> {
 /// Rays that begin before their place, and what is asked of them where the file sees to that: the same from the place on. With one of the wrong way round.
 fn before_the_place() -> Vec<(Ray, Ray)> {
     let least = f32::MIN_POSITIVE;
-    let nears = [-1.0, -0.01, -least, -f32::from_bits(1), -f32::MAX, f32::NEG_INFINITY];
+    let nears = [-1.0, -0.01, -least, -f32::from_bits(1), -f32::MAX, f32::NEG_INFINITY, -0.0];
     let ends = nears.into_iter().flat_map(|near| [5.0, 1000.0, 0.0, f32::INFINITY].map(|far| (near, far)));
     let mut rays: Vec<Ray> = ends.map(|(near, far)| [GOOD[0], GOOD[1], GOOD[2], near, GOOD[4], GOOD[5], GOOD[6], far]).collect();
     // (Some that meet something, for a miss to be seen.)
@@ -239,7 +240,8 @@ fn sound() -> Vec<Ray> {
             all.push(ray);
         }
     }
-    for [near, far] in [[0.0, 0.0], [-0.0, 0.0], [0.0, -0.0], [-0.0, -0.0], [0.0, f32::INFINITY], [-0.0, 1000.0], [1.0, 1.0], [f32::INFINITY, f32::INFINITY], [0.0, f32::MAX], [19.0, 30.0]] {
+    // (Those that begin at -0: `before_the_place`.)
+    for [near, far] in [[0.0, 0.0], [0.0, -0.0], [0.0, f32::INFINITY], [1.0, 1.0], [f32::INFINITY, f32::INFINITY], [0.0, f32::MAX], [19.0, 30.0]] {
         let mut ray = GOOD;
         (ray[3], ray[7]) = (near, far);
         all.push(ray);
@@ -291,8 +293,8 @@ fn the_card_gets_sound_rays_alone() {
         let (before, from): (Vec<Ray>, Vec<Ray>) = before_the_place().into_iter().unzip();
         let code = program_of(&header, GIVEN, before.len(), made).unwrap();
         for ((ray, want), got) in before.iter().zip(&from).zip(said(&gpu, &code, 0, &before)) {
-            // (The smallest of all, multiplied, is -0 on some cards, which is 0 and stays.)
-            let same = (0..8).all(|k| if made { alike(got[k], want[k].to_bits()) || k == 3 && got[k] == 0x8000_0000 } else { got[k] == want[k].to_bits() });
+            // (0 itself, and not -0, from which a ray meets nothing on some cards. The smallest of all, multiplied, is -0 on some.)
+            let same = got[3] == 0 && (0..8).all(|k| if made { alike(got[k], want[k].to_bits()) } else { got[k] == want[k].to_bits() });
             assert!(got[8] == 0xE5 && same, "{ray:?} came as {:?}, mask {:#x}", std::array::from_fn::<f32, 8, _>(|k| f32::from_bits(got[k])), got[8]);
         }
     }
@@ -330,9 +332,7 @@ fn sound_rays_meet_what_they_met_and_the_others_nothing() {
         let (before, from): (Vec<Ray>, Vec<Ray>) = before_the_place().into_iter().unzip();
         let want = said(&gpu, &program("", TRACED, from.len()).unwrap(), scene.at(), &from);
         assert!(want.iter().filter(|s| s[0] == 1).count() > 60);
-        for ((ray, was), mut is) in before.iter().zip(&want).zip(said(&gpu, &program(&header, TRACED, before.len()).unwrap(), scene.at(), &before)) {
-            // (The last word is the near end: -0 is 0.)
-            is[11] &= 0x7FFF_FFFF;
+        for ((ray, was), is) in before.iter().zip(&want).zip(said(&gpu, &program(&header, TRACED, before.len()).unwrap(), scene.at(), &before)) {
             assert!(!differ(&is, was), "{ray:?} met {is:x?}, not {was:x?}");
         }
     }
@@ -348,12 +348,12 @@ fn the_file_is_one_and_a_radeons_programs_stay() {
     let code = |file: &str| file.lines().map(|l| l.split("//").next().unwrap().trim_end()).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n");
     match THE_OTHER_ENGINES.contains("#ifdef SOUND_ENDS") {
         true => {
-            let mut ours = code(OURS);
-            for (what, there) in FROM_THE_PLACE.iter().filter(|(what, _)| !THE_OTHER_ENGINES.contains(*what)) {
+            let (mut ours, theirs) = (code(OURS), code(THE_OTHER_ENGINES));
+            for (what, there) in FROM_THE_PLACE.iter().filter(|(what, _)| !theirs.contains(what.trim_end())) {
                 assert!(ours.contains(what), "{what}");
                 ours = ours.replacen(what, there, 1);
             }
-            assert_eq!(ours, code(THE_OTHER_ENGINES));
+            assert_eq!(ours, theirs);
         }
         false => assert!(code(OURS).contains(&code(THE_OTHER_ENGINES)[..200])),
     }

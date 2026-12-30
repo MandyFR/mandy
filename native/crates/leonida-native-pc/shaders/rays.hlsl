@@ -4,6 +4,7 @@
 //   dxc -T cs_6_6 -E corners -Fo rays_corners.dxil rays.hlsl
 //   dxc -T cs_6_6 -E positions -Fo rays_positions.dxil rays.hlsl
 //   dxc -T cs_6_6 -E instances -Fo rays_instances.dxil rays.hlsl
+//   dxc -T cs_6_6 -E places -Fo rays_places.dxil rays.hlsl
 //
 // `triangles`: packed triangles become the numbers of their corners, 16 bits each, three a triangle. A packed buffer begins with three words
 // (how many blocks, in bits 0 to 16; how many triangles are described; one more), then come four words a block, a word a triangle, and the
@@ -23,6 +24,9 @@
 // places with an entry for every 256 bytes of the structures' memory. All ones: nowhere. The builder gets a copy of the descriptions in which
 // an instance of a structure nobody built names one with nothing in it, where with the address the card may never come back; so does one that names none.
 // None leaves here without a structure: that is legal, but Windows' own software card reads at 0 then.
+//
+// `places`: by a switch that list is the card's own (`Places` in `rays.rs`). It is written behind the builds, in the order the card runs its lists, so it never says more than the card has
+// done: lists are recorded beside each other and a frame ahead, and what the processor knows of a structure is not there yet.
 #define ROOT "RootConstants(num32BitConstants = 24, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)"
 
 ByteAddressBuffer from : register(t0);
@@ -155,8 +159,9 @@ void positions(uint3 id : SV_DispatchThreadID) {
     }
 }
 
-// What the list of places says of memory without a structure, and of one whose triangles are not kept.
-static const uint NOBODY = 0xffffffff, UNKEPT = 0xfffffffe;
+// What the list of places says of memory without a structure, and beyond what it says of one whose triangles are not kept. (Else it is where in the pool they are,
+// a multiple of 256, with a number in its last eight bits that is of no matter here.)
+static const uint NOBODY = 0xffffffff, UNKEPT = 0xffffff00;
 
 cbuffer Finding : register(b0) {
     // How many instances, where their descriptions begin in `from`, where in the pool the answers go (all ones: nobody asks).
@@ -193,5 +198,23 @@ void instances(uint3 id : SV_DispatchThreadID) {
         for (uint k = 0; k < 3; ++k) d[k] = asuint(float4(k == 0, k == 1, k == 2, 0));
     }
     for (uint j = 0; j < 4; ++j) beside.Store4(64 * id.x + 16 * j, d[j]);
-    if (answers != NOBODY) to.Store(answers + 4 * id.x, place == UNKEPT ? NOBODY : place);
+    if (answers != NOBODY) to.Store(answers + 4 * id.x, place > UNKEPT ? NOBODY : place & ~0xff);
+}
+
+cbuffer Saying : register(b0) {
+    // How many entries of the list of places are to say something else; each is three words of `from`: which one, what, and what it has to say now for that (all
+    // ones: whatever it says). And how many the list has.
+    uint sayings, of_all;
+};
+
+[RootSignature(ROOT)]
+[numthreads(64, 1, 1)]
+void places(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= sayings) return;
+    uint3 it = from.Load3(12 * id.x);
+    if (it.x >= of_all) return;
+    uint was;
+    // (An old structure's word is taken away by its own name. A newer one may be there by then, or come later: lists run in no order known here.)
+    if (it.z == NOBODY) to.InterlockedExchange(4 * it.x, it.y, was);
+    else to.InterlockedCompareExchange(4 * it.x, it.z, it.y, was);
 }

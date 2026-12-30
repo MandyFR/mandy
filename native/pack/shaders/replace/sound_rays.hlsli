@@ -55,7 +55,7 @@ RayDesc sound_ray(RayDesc ray)
         ray.TMin = 0.0f;
         ray.TMax = 0.0f;
     }
-    if (asuint(ray.TMin) - 0x80000001u <= 0x7F7FFFFFu) // below 0
+    if (asuint(ray.TMin) - 0x80000000u <= 0x7F800000u) // -0 and below: from -0 an RTX 3090 meets nothing
         ray.TMin = 0.0f;
     return ray;
 }
