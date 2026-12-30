@@ -4409,6 +4409,20 @@ fn phone_overrides(cfg: &Bindings, keys: &[KeyState], buttons: &mut u32, left_y:
     *left_y = if key_held(keys, 0x10) { 1.0 } else { 0.0 };
 }
 
+/// At the wheel with the weapon or radio wheel up, Shift and Ctrl press the buttons they are on foot and do not lean: its
+/// captions name them by those keys. Everything else goes on as on the road.
+fn wheel_overrides(cfg: &Bindings, keys: &[KeyState], buttons: &mut u32, left_y: &mut f32) {
+    let of_the_wheels = |vk: &u8| {
+        *vk == cfg.handbrake_vk || [&cfg.horn_vks, &cfg.radio_vks, &cfg.headlights_vks].iter().any(|vks| vks.contains(vk))
+    };
+    for &(vk, bit) in cfg.buttons.iter().filter(|(vk, _)| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3) && !of_the_wheels(vk)) {
+        if key_held(keys, vk) {
+            *buttons |= bit;
+        }
+    }
+    *left_y = 0.0;
+}
+
 /// The game's stick dead zone, cleared radially for the puzzle drag (as the
 /// mouse-look curve does) so a small drag already registers its direction.
 const DRAG_DEAD_ZONE: f32 = 0.24;
@@ -4681,6 +4695,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             &mut right_trigger,
             &mut left_y,
         );
+        if wheel_open {
+            wheel_overrides(&cfg, keys, &mut buttons, &mut left_y);
+        }
         if crate::mousehook::is_phone_open() {
             phone_overrides(&cfg, keys, &mut buttons, &mut left_y);
         }
@@ -6477,6 +6494,34 @@ pub(crate) mod tests {
         assert_eq!(classic(&[ks(0x20)], true), classic(&[ks(0x20)], false), "the handbrake stays");
         assert_eq!(classic(&[ks(0xA0)], true), (0, 0.0, 1.0), "Shift leans, and is no horn");
         assert_eq!(hold(Profile::Modern, &[ks(0xA2)], true), hold(Profile::Modern, &[ks(0xA2)], false));
+    }
+
+    /// The weapon or radio wheel at the wheel names its buttons by their keys on foot: Ctrl is B there and Shift L3, and nobody leans. The gas, the handbrake
+    /// and the horn go on.
+    #[test]
+    fn under_an_open_wheel_shift_and_ctrl_press_their_buttons() {
+        let hold = |profile: Profile, keys: &[KeyState], wheel: bool| {
+            let cfg = build_bindings(&preset_entries(profile));
+            let mut buttons = eval_buttons(&cfg, keys, 0, true, false, false);
+            let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
+            apply_driving_overrides(&cfg, keys, 0, wheel, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+            if wheel {
+                wheel_overrides(&cfg, keys, &mut buttons, &mut ly);
+            }
+            (buttons, rt, ly)
+        };
+        let classic = |keys: &[KeyState], wheel: bool| hold(Profile::Classic, keys, wheel);
+        assert_eq!([0xA2, 0xA3, 0xA0, 0xA1].map(|vk| classic(&[ks(vk)], true)), [(B, 0.0, 0.0), (B, 0.0, 0.0), (LEFT_STICK, 0.0, 0.0), (LEFT_STICK, 0.0, 0.0)]);
+        assert_eq!([0xA2, 0xA0].map(|vk| classic(&[ks(vk)], false)), [(0, 0.0, -1.0), (0, 0.0, 1.0)], "on the road they lean");
+        assert_eq!(classic(&[ks(b'W'), ks(0xA2)], true), (B, 1.0, 0.0), "the gas stays");
+        assert_eq!([0x20, b'G', b'Q'].map(|vk| classic(&[ks(vk)], true)), [0x20, b'G', b'Q'].map(|vk| classic(&[ks(vk)], false)));
+        // A key of the wheel's own stays that, whatever it is on foot.
+        let mut cfg = build_bindings(&preset_entries(Profile::Classic));
+        cfg.horn_vks = vec![0x10];
+        let (mut buttons, mut ly) = (eval_buttons(&cfg, &[ks(0xA0)], 0, true, false, false), 1.0);
+        wheel_overrides(&cfg, &[ks(0xA0)], &mut buttons, &mut ly);
+        assert_eq!((buttons, ly), (LEFT_STICK, 0.0));
+        assert_eq!([0xA0, 0xA2].map(|vk| hold(Profile::Modern, &[ks(vk)], true).0), [A, LEFT_STICK]);
     }
 
     #[test]
