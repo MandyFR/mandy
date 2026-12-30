@@ -34,18 +34,35 @@ pub(super) fn of_name(name: &str) -> Arch {
     }
 }
 
-/// The card the game runs on.
-pub(super) fn card_is(device: &ID3D12Device) {
-    const NVIDIA: u32 = 0x10DE;
+/// The vendor and name of this device's adapter, if DXGI can identify it.
+fn adapter(device: &ID3D12Device) -> Option<(u32, String)> {
     // SAFETY: a live device, and what the factory answers for its card.
     let desc = unsafe {
         CreateDXGIFactory1::<IDXGIFactory4>().and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid())).and_then(|card| card.GetDesc1())
     };
-    if let Ok(desc) = desc {
-        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-        let name = String::from_utf16_lossy(&desc.Description[..end]);
-        let _ = ARCH.set(if desc.VendorId == NVIDIA { of_name(&name) } else { Arch::Other });
+    let desc = desc.ok()?;
+    let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+    Some((desc.VendorId, String::from_utf16_lossy(&desc.Description[..end])))
+}
+
+const NVIDIA: u32 = 0x10DE;
+
+/// The card the game runs on.
+pub(super) fn card_is(device: &ID3D12Device) {
+    if let Some((vendor, name)) = adapter(device) {
+        let _ = ARCH.set(if vendor == NVIDIA { of_name(&name) } else { Arch::Other });
     }
+}
+
+pub(super) fn is_geforce_rtx50(device: &ID3D12Device) -> bool {
+    adapter(device).is_some_and(|(vendor, name)| vendor == NVIDIA && geforce_rtx50_name(&name))
+}
+
+pub(super) fn geforce_rtx50_name(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    let name = name.trim().strip_prefix("NVIDIA ").unwrap_or(name.trim());
+    let Some(model) = name.strip_prefix("GEFORCE RTX ").and_then(|tail| tail.split_whitespace().next()) else { return false };
+    matches!(model, "5050" | "5060" | "5070" | "5080" | "5090")
 }
 
 pub(super) fn arch() -> Arch {
