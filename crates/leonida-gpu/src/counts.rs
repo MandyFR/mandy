@@ -114,6 +114,12 @@ fn add_at(at: usize, together: bool) {
     });
 }
 
+/// For tests: how many of `what` this thread counted and has not told yet.
+#[cfg(test)]
+pub(crate) fn here(what: Of) -> u32 {
+    LOCAL.with(|l| l.counts[what as usize].get())
+}
+
 /// Adds this thread's counts to the totals.
 #[cold]
 fn tell(l: &Local) {

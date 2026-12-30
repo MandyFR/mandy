@@ -180,7 +180,7 @@ cbuffer Pair : register(b0) { uint slot; };
 void main(float4 at : SV_Position) { uint before; counters.InterlockedAdd(slot * 4, 1, before); }";
 
 /// `source` compiled by the Windows SDK's `dxc.exe` (or the one `DXC` names).
-fn dxc(source: &str, target: &str) -> Vec<u8> {
+pub(super) fn dxc(source: &str, target: &str) -> Vec<u8> {
     let dxc = std::env::var_os("DXC").map(std::path::PathBuf::from).or_else(|| {
         let kits = std::path::Path::new(&std::env::var_os("ProgramFiles(x86)")?).join("Windows Kits/10/bin");
         let found = std::fs::read_dir(kits).ok()?.filter_map(|e| Some(e.ok()?.path().join("x64/dxc.exe")));
@@ -222,7 +222,7 @@ pub(crate) fn cards() -> Vec<(String, u32, ID3D12Device)> {
 #[repr(C, align(8))]
 struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
 
-fn mesh_pipeline(device: &ID3D12Device, root: &ID3D12RootSignature, mesh: &[u8], pixels: &[u8]) -> ID3D12PipelineState {
+pub(super) fn mesh_pipeline(device: &ID3D12Device, root: &ID3D12RootSignature, mesh: &[u8], pixels: &[u8]) -> ID3D12PipelineState {
     #[repr(C)]
     struct Stream {
         root: Sub<*mut c_void>,
