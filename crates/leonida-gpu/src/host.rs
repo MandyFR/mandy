@@ -3342,6 +3342,7 @@ pub(crate) fn removal_context() -> String {
         FINISHED.load(Ordering::Relaxed),
     );
     let _ = write!(text, "; {}", crate::unwritten::said());
+    let _ = write!(text, "; {}", crate::ambient::time_of_day());
     if let Some(lamps) = crate::lamp_maps::said() {
         let _ = write!(text, "; {lamps}");
     }
