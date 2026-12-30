@@ -52,6 +52,11 @@ pub fn require_device() {
     }
 }
 
+/// From now on this process has no host device and none is made: for tests that go through a precompile without a card. Whether none was made yet.
+pub fn without_device() -> bool {
+    crate::host::host_cell().set(None).is_ok()
+}
+
 fn end() -> ! {
     let why = NO_DEVICE.lock().unwrap_or_else(|e| e.into_inner()).clone();
     stop(&why.unwrap_or_else(|| missing(0, "")))
