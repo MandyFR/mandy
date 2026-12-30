@@ -4853,6 +4853,22 @@ fn say_card(adapter: Option<&IDXGIAdapter3>) {
     println!("{line}");
 }
 
+/// No card is judged before the log has what it can do (`crate::abilities`), and none has it twice.
+#[cfg(test)]
+#[test]
+fn what_a_card_can_do_is_said_before_it_is_judged() {
+    let source = include_str!("host.rs").replace("\r\n", "\n");
+    let from = source.find("\nunsafe fn create_host_device()").expect("where the device is made");
+    let made = &source[from..from + source[from..].find("\n}\n").expect("its end")];
+    let (said, judged) = ("tracing::info!(\"host device: ", ["match enhanced_barriers(&dev)", "enhanced_barriers(&device).map_err"]);
+    let parts: Vec<&str> = made.split("crate::abilities::line_of(").collect();
+    assert_eq!(parts.len(), 3, "a line for each card in turn, and one for Windows' default");
+    for (before, judged) in parts.windows(2).map(|w| w[1]).zip(judged) {
+        assert!(before.contains(judged), "the line, then {judged}");
+    }
+    assert!(!parts[0].contains("enhanced_barriers(&") && parts[0].contains(said));
+}
+
 #[cfg(test)]
 #[test]
 fn the_card_line_names_the_card_its_driver_and_its_memory() {
@@ -4898,6 +4914,17 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
             let mut candidate: Option<ID3D12Device> = None;
             let created = unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate) }
                 .and_then(|()| candidate.ok_or_else(windows::core::Error::empty));
+            if let Ok(dev) = &created {
+                // (Before it is judged, here and in `require_shader_caps`: the log then tells all it lacks. By the name
+                // of the card that is there, where a tool has it as another.)
+                let real = desc.map(crate::real_card::of).map(|d| {
+                    let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+                    String::from_utf16_lossy(&d.Description[..end])
+                });
+                // SAFETY: a plain query.
+                let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok().map(|v| v as u64);
+                tracing::info!("host device: {}: {}", real.as_ref().unwrap_or(&name), crate::abilities::line_of(dev, driver));
+            }
             match created {
                 Ok(dev) => match enhanced_barriers(&dev) {
                     Ok(()) => {
@@ -4942,6 +4969,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     let mut device: Option<ID3D12Device> = None;
     unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.map_err(|e| last_err.clone().unwrap_or(e))?;
     let device = device.ok_or_else(|| last_err.clone().unwrap_or_else(windows::core::Error::empty))?;
+    tracing::info!("host device: Windows' default card: {}", crate::abilities::line_of(&device, None));
     enhanced_barriers(&device).map_err(|e| last_err.unwrap_or(e))?;
     // SAFETY: live D3D12 device.
     crate::mfg::set_device_adapter(unsafe { device.GetAdapterLuid() });
