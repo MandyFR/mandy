@@ -604,6 +604,8 @@ fn rays_go_through_no_structure_of_geometry() {
     s.show(at);
     s.hits();
     assert_eq!(s.d.results(96), before, "it was left out");
+    let whys = std::mem::take(&mut *s.d.r.whys.lock().unwrap());
+    assert_eq!(whys.values().sum::<u64>(), 1, "and that alone");
     s.d.r.rays.wait(false);
     s.d.quiet();
 }
