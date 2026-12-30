@@ -370,6 +370,9 @@ const LIGHTS: [u64; 6] = [
 /// over the packs of the three kinds of such cards found). On all others they are made anew and come out as they were.
 const SHORT_PLACES: [u64; 3] = [0x0125_0e3b_d6a6_fb99, 0x0c99_5954_a349_7528, 0x1ab9_a55b_284f_f72c];
 
+/// The overhead cables in the sun's shadow maps: thicker than the title has them ("the overhead cables' sun shadows" in the converter's `by_hash/code.rs`).
+const CABLE_SHADOWS: [u64; 3] = [0x7eef_b872_d56b_b1d8, 0x86d0_6db8_8ef2_7ba7, 0x926e_9592_2941_5c17];
+
 /// The programs the converter makes otherwise with each number of the pack, the oldest first (`PACK_IS` of `apps/game/src/play.rs`, where each number says
 /// why). A pack of an earlier number has all others as they are now, and the next one takes them from it ([`Before`]): so a number may stand here only if
 /// a whole pack was held against the one before it, and nothing else had changed. `|_| true` for one that changes them all, or where nobody looked.
@@ -379,7 +382,7 @@ const CHANGED: &[(u32, fn(u64) -> bool)] = &[
     (5, |h| emit::has_thirds(h) || emit::halves_meet(h) || h == PANES || WHOLE_WAVES.contains(&h) || WIDE.contains(&h)),
     // (On NVIDIA's cards the mesh programs, too, and on Intel's what counts in the title's buffers of a format: told from the program, [`meshes`],
     // [`counted_typed_now`].)
-    (6, |h| h == RAIN || h == WATER_RESOLVED || LIGHTS.contains(&h) || SHORT_PLACES.contains(&h)),
+    (6, |h| h == RAIN || h == WATER_RESOLVED || LIGHTS.contains(&h) || SHORT_PLACES.contains(&h) || CABLE_SHADOWS.contains(&h)),
 ];
 
 /// Whether what changed since number `since` is known: every number behind it is in [`CHANGED`], and it is none of a later version.
