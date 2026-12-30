@@ -394,3 +394,10 @@ fn a_list_knows_its_weight_on_an_intel_card() {
     }
     drop(mock.taken());
 }
+
+#[test]
+fn the_weight_of_a_mesh_dispatch_can_be_what_it_was() {
+    use crate::barriers::weight::{MESH, mesh_for};
+    let says = [None, Some("4"), Some(" 8 "), Some("0"), Some("99"), Some("x")];
+    assert_eq!(says.map(mesh_for), [MESH, 4, 8, MESH, MESH, MESH]);
+}

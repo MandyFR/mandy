@@ -867,7 +867,11 @@ fn mesh_length() -> u32 {
 }
 
 fn mesh_again() -> u32 {
-    mesh_length().min(MESH)
+    static UNITS: OnceLock<u32> = OnceLock::new();
+    *UNITS.get_or_init(|| {
+        let asked = std::env::var("LEONIDA_LIST_CUT_MESH_AGAIN").ok().and_then(|v| v.trim().parse().ok());
+        asked.filter(|n| (DRAW..=mesh_length()).contains(n)).unwrap_or(MESH).min(mesh_length())
+    })
 }
 
 /// `LEONIDA_NATIVE_RENDER_LIST_COUNTED=1`: whoever records into a list counts that it has it, as before ([`Borrowed`]).

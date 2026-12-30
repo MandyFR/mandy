@@ -569,6 +569,16 @@ pub(crate) mod weight {
     pub(crate) const MESH: u32 = 12;
     /// A mesh pipeline put on the list.
     pub(crate) const MESH_PIPELINE: u32 = 4;
+
+    /// That of a mesh dispatch, [`MESH`] or what `LEONIDA_LIST_CUT_MESH_AGAIN` says: 4 is what it was up to 2.2.5, for a run beside one with the new weight.
+    pub(crate) fn mesh() -> u32 {
+        static UNITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *UNITS.get_or_init(|| mesh_for(std::env::var("LEONIDA_LIST_CUT_MESH_AGAIN").ok().as_deref()))
+    }
+
+    pub(crate) fn mesh_for(asked: Option<&str>) -> u32 {
+        asked.and_then(|v| v.trim().parse().ok()).filter(|n| (WORK..=MESH + MESH_PIPELINE).contains(n)).unwrap_or(MESH)
+    }
     /// A ray-tracing build.
     pub(crate) const BUILD: u32 = 4;
 
@@ -1516,7 +1526,7 @@ impl Recorder {
     #[inline]
     pub(crate) unsafe fn DispatchMesh(&self, x: u32, y: u32, z: u32) {
         self.before_mesh();
-        self.weighs(weight::MESH);
+        self.weighs(weight::mesh());
         if !self.note(|_| Command::Mesh(x, y, z)) {
             // SAFETY: the caller's.
             unsafe { self.list7.DispatchMesh(x, y, z) }

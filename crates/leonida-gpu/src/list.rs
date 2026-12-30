@@ -472,7 +472,7 @@ fn cut_long_mesh(this: This) {
     if most != 0 && !this.is_null() {
         // SAFETY: as in `cut_long_with`.
         let knows = unsafe { &*this.cast::<List>() }.host.as_ref().is_some_and(|host| host.list.is_weighed());
-        let units = mesh_length().min(crate::barriers::weight::MESH);
+        let units = mesh_length().min(crate::barriers::weight::mesh());
         let (units, room) = if knows { (units, mesh_length() - units) } else { (mesh_length(), 0) };
         cut_long_with(this, units, room, most, fresh_list);
     }
