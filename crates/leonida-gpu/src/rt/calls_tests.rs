@@ -144,8 +144,8 @@ fn every_call_leaves_the_counts_as_it_should() {
     put(0x400, &[[0; 46].as_slice(), &[0x1234_5600, 0x12]].concat());
     let told = || {
         let words = ready.seen.as_ref().expect("memory for the counts").0;
-        // SAFETY: three words that stay.
-        [0, 1, 2].map(|n| unsafe { (*words.add(n)).load(Ordering::Relaxed) })
+        // SAFETY: four words that stay.
+        [0, 1, 2, 3].map(|n| unsafe { (*words.add(n)).load(Ordering::Relaxed) })
     };
     // (Behind a comma: another call on the same list.)
     for call in ["f", "d", "p", "dp", "e", "de", "t", "td", "dt", "pt", "ft", "et", "tt", "dtp", "t,t", "t,d", "d,t", "dt,p,tt"] {
@@ -160,6 +160,6 @@ fn every_call_leaves_the_counts_as_it_should() {
         crate::host::settle_for_fence();
         let (now, looked) = (told(), call.matches('t').count() as u32);
         assert_eq!(BOOKS.take().wrong, Vec::<String>::new(), "{call}: states a barrier names");
-        assert_eq!([0, 1, 2].map(|n| now[n].wrapping_sub(before[n])), [looked, 2 * looked, 3 * looked], "{call}: told of the counts");
+        assert_eq!([0, 1, 2, 3].map(|n| now[n].wrapping_sub(before[n])), [looked, 2 * looked, 0, 3 * looked], "{call}: told of the counts");
     }
 }

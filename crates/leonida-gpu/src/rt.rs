@@ -5972,13 +5972,14 @@ unsafe fn tells(list: &ID3D12GraphicsCommandList, misses: &ID3D12Resource, seen:
     }
 }
 
-/// The bytes of those counts: instances of a structure the layer does not have, those the title gave none, and all it looked up.
-const SEEN: u64 = 12;
+/// The bytes of those counts: instances of a structure the layer does not have, those the title gave none, those that lie nowhere, and
+/// all it looked up.
+const SEEN: u64 = 16;
 
-fn words_of([not_there, of_none, all]: [u32; 3]) -> String {
+fn words_of([not_there, of_none, nowhere, all]: [u32; 4]) -> String {
     format!(
         "; instances of top levels with nothing in them: {not_there} of a structure the layer does not have, {of_none} the \
-         title gave none, of {all} looked up"
+         title gave none, {nowhere} lie nowhere, of {all} looked up"
     )
 }
 
@@ -5989,7 +5990,7 @@ pub(crate) fn told_of_instances() -> String {
 }
 
 /// Those counts, as far as the card has told.
-fn counted(ready: &Ready) -> Option<[u32; 3]> {
+fn counted(ready: &Ready) -> Option<[u32; 4]> {
     let (words, ..) = ready.seen.as_ref()?;
     // SAFETY: so many words of memory that stays as long as the process; the card writes each of them whole.
     Some(std::array::from_fn(|n| unsafe { (*words.add(n)).load(Ordering::Relaxed) }))
@@ -6001,8 +6002,9 @@ fn counted(ready: &Ready) -> Option<[u32; 3]> {
 /// (the title's `rt_instance_flags_to_d3d12` can set 0xC0 there, which is no D3D12 flag). An instance whose structure is not
 /// there, or to which the title gave none, gets mask 0 and `none`, a structure of ours with nothing in it ([`nothing::bottom`]):
 /// it stays in its place, so instance indices do not move, and lies at the eye whatever its rows were (rows of 3e38 on such a one
-/// took every good instance of the list away on Windows' software card). The two kinds are counted apart, in the first and the
-/// second dword of `misses`, and all that were looked up in the third. No instance leaves with address 0, whoever wrote it: D3D12 calls that legal, but Windows' own software card reads
+/// took every good instance of the list away on Windows' software card). One that is there and
+/// whose rows have a number that is none, without end or above 1e10 lies nowhere, and goes the same way. The three kinds are counted apart, in the first and the
+/// second dword of `misses` and the third, and all that were looked up in the fourth. No instance leaves with address 0, whoever wrote it: D3D12 calls that legal, but Windows' own software card reads
 /// there and ends the process (0xC0000005).
 ///
 /// Beside the table, a dword an entry (t2), the pool
@@ -6017,6 +6019,10 @@ RWByteAddressBuffer misses : register(u1);
 ByteAddressBuffer copies : register(t2);
 RWByteAddressBuffer arrayb : register(u2);
 bool before(uint2 a, uint2 b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
+// (By the bits: a comparison of floats may be taken for one of numbers.)
+// (0x501502F9: 1e10. Nothing of a world is as far away, or as many times as large.)
+bool absurd(uint a) { return (a & 0x7FFFFFFFu) > 0x501502F9u; }
+bool nowhere(uint4 d) { return absurd(d.x) || absurd(d.y) || absurd(d.z) || absurd(d.w); }
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint i = id.x;
@@ -6050,7 +6056,15 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     if (i == 0u) {
         uint had;
-        misses.InterlockedAdd(8u, count, had);
+        misses.InterlockedAdd(12u, count, had);
+    }
+    uint kind = 0u;
+    if (!named) kind = 4u;
+    if (found && (nowhere(d0) || nowhere(d1) || nowhere(d2))) {
+        // A number of its rows is none, without end or absurd: it lies nowhere, and a builder may do anything with it.
+        kind = 8u;
+        found = false;
+        copy = 4294967295u;
     }
     if (!found) {
         // No ray looks for it. It lies at the eye, from which the title counts all places, whatever its rows were: with an
@@ -6061,8 +6075,6 @@ void main(uint3 id : SV_DispatchThreadID) {
         d2 = uint4(0u, 0u, 0x3F800000u, 0u);
         d3.x &= 0x00FFFFFFu;
         d3.zw = none;
-        uint kind = 0u;
-        if (!named) kind = 4u;
         uint was;
         misses.InterlockedAdd(kind, 1u, was);
     }
@@ -6916,10 +6928,10 @@ pub(crate) fn report(frames: f64) {
     }
     let delta: Vec<u32> = now.iter().zip(last.iter()).map(|(n, l)| n.wrapping_sub(*l)).collect();
     *last = now;
-    static MISSES: Mutex<[u32; 3]> = Mutex::new([0; 3]);
+    static MISSES: Mutex<[u32; 4]> = Mutex::new([0; 4]);
     let told = counted(ready).unwrap_or_default();
     let before = std::mem::replace(&mut *MISSES.lock().unwrap_or_else(|e| e.into_inner()), told);
-    let [misses, of_none] = [0, 1].map(|n| told[n].wrapping_sub(before[n]));
+    let [misses, of_none, nowhere] = [0, 1, 2].map(|n| told[n].wrapping_sub(before[n]));
     let leaves: Vec<u64> = LEAVES[0].iter().map(|v| v.swap(0, Ordering::Relaxed)).collect();
     let all: Vec<u64> = LEAVES[1].iter().map(|v| v.load(Ordering::Relaxed)).collect();
     let lp = |k: usize| format!("{:.1} ({})", leaves[k] as f64 / frames, all[k]);
@@ -6927,7 +6939,7 @@ pub(crate) fn report(frames: f64) {
         "  host ray tracing (tier {}.{}), per frame: builds {:.2}, updates {:.2}, top-level builds \
          {:.2} (the table of the bottom levels made again {:.2} times), rehydrates {:.2}, copies {:.2}, rehydrates in the range of the structure they replace {:.2}, packed index buffers decoded {:.2}, quantised \
          (format 16) geometries decoded {:.2} with {:.0} vertices; updates without a structure (full builds) {:.2}, \
-         copies without a source {:.2}; refused: {}; instances naming no host structure {:.1}, instances the title gave none {:.1}; structures alive \
+         copies without a source {:.2}; refused: {}; instances naming no host structure {:.1}, instances the title gave none {:.1}, instances that lie nowhere {:.1}; structures alive \
          {alive} ({tops} top levels), {:.1} MB; the layer's scratch (rehydrates) at most {:.1} MB a call; frees {:.2} of a structure, {:.2} \
          of other memory; no buffer {:.2}, not one of our lists {:.2}; rehydrated leaves' opaque bit against \
          their geometry's flag, per frame (since the start): structures read {}, leaves {}, opaque {}, differing \
@@ -6950,6 +6962,7 @@ pub(crate) fn report(frames: f64) {
         if refused.is_empty() { "none".to_owned() } else { refused.join(", ") },
         f64::from(misses) / frames,
         f64::from(of_none) / frames,
+        f64::from(nowhere) / frames,
         bytes as f64 / (1 << 20) as f64,
         SCRATCH_MOST.load(Ordering::Relaxed) as f64 / (1 << 20) as f64,
         per(C_FREED),
