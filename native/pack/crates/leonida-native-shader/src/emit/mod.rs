@@ -529,7 +529,7 @@ pub fn fog_translated() -> bool {
 }
 
 /// `LEONIDA_NATIVE_SHADER_FOG_EXACT` (on; `0` off, [`on_by_default`]): in the pack `amd-64-later` (the RX 9000 cards, Radeons nobody knows here, and
-/// under Wine the RX 7000 ones) one program of the lit fog is translated without the fast floats ([`with_exact_floats`]; `FOG` in the pack's
+/// under Wine the RX 7000 ones) two programs of the lit fog are translated without the fast floats ([`with_exact_floats`]; `FOG` in the pack's
 /// `lib.rs`). The usual engine has the `fast` flag on NVIDIA's cards alone. In [`crate::SWITCHES`].
 pub fn fog_exact() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

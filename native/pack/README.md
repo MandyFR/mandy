@@ -169,6 +169,8 @@ for AMD's cards (`emit::set_radeon`, all of it an earlier port's, see `NOTICE.md
 In `amd-64-later` the program of the fog that is the translation there alone (step 4 above) is made without the fast floats (`FOG` in `leonida-native-pack`),
 byte for byte as with `LEONIDA_NATIVE_FAST_FP=0`: no `fast` flag, and the console's rules for a maximum, a median, a sine, a product with nought and a number
 of 16 bits (`LEONIDA_NATIVE_SHADER_FOG_EXACT=0`: as every other translation). The usual engine gives that flag to NVIDIA's cards alone.
+Since version 6 the same goes for `90f66a7ce8cd6085`, the fog's tiles of class 7, which rain alone is said to ask for (`RAIN`). `c7feccae4e01e454`, the last of
+the same 32 programs, stays as it is: with exact floats RX 9000 cards are said to have stopped in it. Neither was seen here.
 
 Which kind a card is goes by its number (`leonida_native_pack::is_rdna2`, and `Radeon::of` in the renderer's `card.rs`). NVIDIA's programs are the same as before, byte for byte.
 
