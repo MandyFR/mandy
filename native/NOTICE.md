@@ -1806,3 +1806,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-pc/src/render/streamline.rs` (`constants`)
 
 - After vodka-continued 1.1.6-beta.1 (`6a9e9d26`, Eduard Suroviy, GPL-3.0-or-later): a frame after a cut is told of no way from the camera before it.
+
+`crates/leonida-native-loader/src/detour.rs` (`hooked_at`), `crates/leonida-native-input/src/engine.rs` (`install`)
+
+- After Darner (`25cf2a44`, GPL-3.0-or-later), by way of Suspect 3.2.1 (`1076cd5`, DKSus17, GPL-3.0): a mod's hook on the game's controllers gives way to ours.
