@@ -3370,6 +3370,9 @@ pub(crate) fn log_removal_context() {
         return;
     }
     tracing::error!("device removal: {}{}", removal_context(), crate::rt::told_of_instances());
+    if let Some(line) = crate::pipeline::apart::at_a_loss() {
+        tracing::error!("device removal: {line}");
+    }
     let line = match LINE.try_lock() {
         Ok(line) => line,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -5151,6 +5154,9 @@ pub(crate) struct HostList {
     /// addresses), and [`HostList::binds_pipeline`] of the same two notes
     /// nothing. Emptied with what it stands for ([`HostList::clear`]).
     bound_lately: [[std::sync::atomic::AtomicUsize; 2]; BOUND_LATELY],
+    /// The pipelines first bound in the list, told when it is sent
+    /// ([`HostList::binds_first`]).
+    first_binds: Mutex<Vec<std::sync::Arc<crate::pipeline::first_bind::Sent>>>,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -9912,6 +9918,7 @@ impl Host {
                 held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
                 read_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
                 bound_lately: std::array::from_fn(|_| [const { std::sync::atomic::AtomicUsize::new(0) }; 2]),
+                first_binds: Mutex::default(),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 names_pieces: Mutex::default(),
@@ -14867,6 +14874,7 @@ impl HostList {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
         self.list.forget();
+        self.first_binds.lock().unwrap_or_else(|e| e.into_inner()).clear();
         {
             let mut deferred = self.deferred();
             deferred.clear();
@@ -15071,7 +15079,10 @@ impl HostList {
     /// The list is submitted, in the title's order: its textures are in
     /// the layouts its barriers leave them in
     /// (`crate::resource::HostTexture::stated`).
-    fn layouts_submitted(&self) {
+    pub(crate) fn layouts_submitted(&self) {
+        for first in self.first_binds.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+            first.sent(crate::frame::current());
+        }
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         // The layout each guide was read in is known here, and not while the
         // list was recorded: the lists ahead of it are submitted by now.
@@ -15646,6 +15657,12 @@ impl HostList {
                 p.store(at, Ordering::Relaxed);
             }
         }
+    }
+
+    /// The first bind of a pipeline is in this list: `sent` is told when it
+    /// is sent, and nothing if it is reset before.
+    pub(crate) fn binds_first(&self, sent: std::sync::Arc<crate::pipeline::first_bind::Sent>) {
+        self.first_binds.lock().unwrap_or_else(|e| e.into_inner()).push(sent);
     }
 
     /// Whether the list noted the name and keeps the objects at `both`.
@@ -23877,6 +23894,10 @@ pub(crate) mod pix_test_support {
         BeginEvent(String),
         EndEvent,
         Close,
+        SetPipelineState(usize),
+        SetGraphicsRootSignature(usize),
+        DispatchMesh([u32; 3]),
+        DrawInstanced([u32; 4]),
     }
 
     const VTBL_SLOTS: usize = size_of::<ID3D12GraphicsCommandList7_Vtbl>() / size_of::<*const ()>();
@@ -23884,6 +23905,12 @@ pub(crate) mod pix_test_support {
     const SLOT_RELEASE: usize = 2;
     const SLOT_CLOSE: usize =
         offset_of!(ID3D12GraphicsCommandList_Vtbl, Close) / size_of::<*const ()>();
+    const SLOT_SET_PIPELINE_STATE: usize =
+        offset_of!(ID3D12GraphicsCommandList_Vtbl, SetPipelineState) / size_of::<*const ()>();
+    const SLOT_SET_GRAPHICS_ROOT_SIGNATURE: usize =
+        offset_of!(ID3D12GraphicsCommandList_Vtbl, SetGraphicsRootSignature) / size_of::<*const ()>();
+    const SLOT_DISPATCH_MESH: usize = offset_of!(ID3D12GraphicsCommandList6_Vtbl, DispatchMesh) / size_of::<*const ()>();
+    const SLOT_DRAW_INSTANCED: usize = offset_of!(ID3D12GraphicsCommandList_Vtbl, DrawInstanced) / size_of::<*const ()>();
     const SLOT_OM_SET_RENDER_TARGETS: usize =
         offset_of!(ID3D12GraphicsCommandList_Vtbl, OMSetRenderTargets) / size_of::<*const ()>();
     const SLOT_SET_MARKER: usize =
@@ -23898,7 +23925,7 @@ pub(crate) mod pix_test_support {
         vtbl: *const [*const (); VTBL_SLOTS],
         refs: AtomicU32,
         ops: Arc<Mutex<Vec<MockListPixOp>>>,
-        failures: Arc<Mutex<Vec<String>>>,
+        pub(crate) failures: Arc<Mutex<Vec<String>>>,
     }
 
     pub(crate) struct MockListLog {
@@ -23962,6 +23989,38 @@ pub(crate) mod pix_test_support {
             .unwrap_or_else(|e| e.into_inner())
             .push(MockListPixOp::Close);
         windows::core::HRESULT(0)
+    }
+
+    unsafe extern "system" fn mock_set_pipeline_state(this: *mut c_void, pipeline: *mut c_void) {
+        let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        obj.ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(MockListPixOp::SetPipelineState(pipeline as usize));
+    }
+
+    unsafe extern "system" fn mock_set_root_signature(this: *mut c_void, signature: *mut c_void) {
+        let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        obj.ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(MockListPixOp::SetGraphicsRootSignature(signature as usize));
+    }
+
+    unsafe extern "system" fn mock_dispatch_mesh(this: *mut c_void, x: u32, y: u32, z: u32) {
+        let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        obj.ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(MockListPixOp::DispatchMesh([x, y, z]));
+    }
+
+    unsafe extern "system" fn mock_draw_instanced(this: *mut c_void, vertices: u32, instances: u32, first: u32, base: u32) {
+        let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        obj.ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(MockListPixOp::DrawInstanced([vertices, instances, first, base]));
     }
 
     unsafe extern "system" fn mock_om_set_render_targets(
@@ -24040,6 +24099,10 @@ pub(crate) mod pix_test_support {
         t[SLOT_ADD_REF] = mock_add_ref as *const ();
         t[SLOT_RELEASE] = mock_release as *const ();
         t[SLOT_CLOSE] = mock_close as *const ();
+        t[SLOT_SET_PIPELINE_STATE] = mock_set_pipeline_state as *const ();
+        t[SLOT_SET_GRAPHICS_ROOT_SIGNATURE] = mock_set_root_signature as *const ();
+        t[SLOT_DISPATCH_MESH] = mock_dispatch_mesh as *const ();
+        t[SLOT_DRAW_INSTANCED] = mock_draw_instanced as *const ();
         t[SLOT_OM_SET_RENDER_TARGETS] = mock_om_set_render_targets as *const ();
         t[SLOT_SET_MARKER] = mock_set_marker as *const ();
         t[SLOT_BEGIN_EVENT] = mock_begin_event as *const ();
@@ -24072,6 +24135,7 @@ pub(crate) mod pix_test_support {
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             read_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             bound_lately: std::array::from_fn(|_| [const { std::sync::atomic::AtomicUsize::new(0) }; 2]),
+            first_binds: Mutex::default(),
             scratch: Mutex::default(),
             named: Mutex::default(),
             names_pieces: Mutex::default(),
@@ -24291,6 +24355,21 @@ pub(crate) mod pix_test_support {
             each.clear();
             assert_eq!(there(&lately), 0);
         }
+    }
+
+    /// A list tells the pipelines first bound in it that it was sent, once; one reset before tells them nothing.
+    #[test]
+    fn a_list_tells_the_pipelines_first_bound_in_it_when_it_is_sent() {
+        let (list, _log) = mock_host_list();
+        let [first, reset] = [(); 2].map(|()| crate::pipeline::first_bind::FirstBind::default());
+        list.binds_first(reset.told());
+        list.clear();
+        list.binds_first(first.told());
+        assert_eq!(first.sent_in(), None);
+        crate::frame::TEST_FRAME.set(Some(41));
+        list.layouts_submitted();
+        assert_eq!([first.sent_in(), reset.sent_in()], [Some(41), None]);
+        assert!(list.first_binds.lock().unwrap().is_empty());
     }
 
     #[test]

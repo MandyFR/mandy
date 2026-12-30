@@ -1113,6 +1113,7 @@ impl Recorder {
             // (Targets and depth may rest in a layout such a queue does not take: [`super::textures::Tex::near`].)
             r.why(ANOTHER_QUEUE);
         }
+        super::busy::here(super::busy::Role::Records);
         match r.lists.open(self.compute_queue) {
             Ok(mut open) => {
                 self.number = listing::number();

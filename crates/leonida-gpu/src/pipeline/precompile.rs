@@ -162,7 +162,7 @@ fn naming_of<'a>(parts: impl Iterator<Item = &'a [u8]>) -> String {
 /// Asked after the replacements are opened (`super::known::use_translations`).
 ///
 /// And the translation's forms that take some programs only (`leonida_shader::emit::amd::forms_by_program`), a Radeon's
-/// alone: a version that has another of them changes no program's key but those, and the first start looks at the list
+/// or an Intel card's: a version that has another of them changes no program's key but those, and the first start looks at the list
 /// again for these.
 pub fn replacements() -> String {
     id_of(&crate::shader_replace::identity(), &leonida_shader::emit::amd::forms_by_program())

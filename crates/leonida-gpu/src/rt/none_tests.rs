@@ -130,18 +130,28 @@ fn none_leaves_without_a_structure(device: &ID3D12Device) {
     let (there, no_name, unknown) = (instance(TITLE), instance(0), instance(TITLE + 256));
     // One of nothing but noughts, and one with what is left of something else in its rows. (Such rows took every good one away on the software card.)
     let (blank, far) = (vec![0; 16], [&[3e38f32.to_bits(); 12][..], &unknown[12..]].concat());
-    let mut counted = card.read(&counts, 3);
-    let (seen, _heap, seen_by) = crate::standing::memory(device, 12).expect("memory of the process");
-    // SAFETY: three words of it, that stay.
-    let told = || [0, 1, 2].map(|n| unsafe { (*seen.add(n)).load(Ordering::Relaxed) });
-    for (what, all, [not_there, of_none]) in [
-        ("one that is there", vec![&there], [0, 0]),
-        ("one the layer does not have", vec![&there, &unknown], [1, 0]),
-        ("one that names none", vec![&no_name, &there], [0, 1]),
-        ("nothing but those", vec![&no_name, &unknown, &no_name], [1, 2]),
-        ("rows that are none", vec![&blank, &there, &far], [1, 1]),
+    // Of the structure that is there, with one of the twelve numbers of its rows none, without end, or too large for any world: each lies nowhere.
+    let lost: Vec<Vec<u32>> = (0..12)
+        .flat_map(|n| [f32::NAN, f32::NEG_INFINITY, 3e38, -2e10].map(|with| (n, with)))
+        .map(|(n, with)| {
+            let mut i = there.clone();
+            i[n] = with.to_bits();
+            i
+        })
+        .collect();
+    let mut counted = card.read(&counts, 4);
+    let (seen, _heap, seen_by) = crate::standing::memory(device, SEEN as usize).expect("memory of the process");
+    // SAFETY: four words of it, that stay.
+    let told = || [0, 1, 2, 3].map(|n| unsafe { (*seen.add(n)).load(Ordering::Relaxed) });
+    for (what, all, [not_there, of_none, nowhere]) in [
+        ("one that is there", vec![&there], [0, 0, 0]),
+        ("one the layer does not have", vec![&there, &unknown], [1, 0, 0]),
+        ("one that names none", vec![&no_name, &there], [0, 1, 0]),
+        ("nothing but those", vec![&no_name, &unknown, &no_name], [1, 2, 0]),
+        ("rows that are none", vec![&blank, &there, &far], [1, 1, 0]),
+        ("one number of twelve", lost.iter().chain([&there]).collect(), [0, 0, 48]),
         // (More than one group of the program takes.)
-        ("a hundred", [vec![&no_name; 99], vec![&there]].concat(), [0, 99]),
+        ("a hundred", [vec![&no_name; 99], vec![&there]].concat(), [0, 99, 0]),
     ] {
         println!("{what}");
         let count = all.len() as u32;
@@ -159,7 +169,7 @@ fn none_leaves_without_a_structure(device: &ID3D12Device) {
                     [&out, &counts, &array].into_iter().zip(4..).for_each(|(b, n)| l.SetComputeRootUnorderedAccessView(n, gpu(b)));
                     l.Dispatch(count.div_ceil(64), 1, 1);
                     let read = [transition(&out, WRITTEN, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)];
-                    passes_end(l, &read, 1, (&counts, 0), Some(&seen_by));
+                    passes_end(l, &read, 1, &counts, Some(&seen_by));
                 }
                 let what = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: gpu(&out) };
                 let (from, flags) = if again { (gpu(&top), 1 | PERFORM_UPDATE as i32) } else { (0, 1) };
@@ -180,18 +190,19 @@ fn none_leaves_without_a_structure(device: &ID3D12Device) {
             }
             counted[0] += not_there;
             counted[1] += of_none;
-            counted[2] += count;
-            assert_eq!(card.read(&counts, 3), counted, "{what}: those the layer does not have, those that name none, and all");
+            counted[2] += nowhere;
+            counted[3] += count;
+            assert_eq!(card.read(&counts, 4), counted, "{what}: those the layer does not have, those that name none, those that lie nowhere, and all");
             assert_eq!(told(), counted[..], "{what}: the same in the process's own memory");
         }
     }
     // A call with bottom levels alone, whose indices a pass of ours decodes, comes to the same place and looks no instance up. Nobody has written the
     // counts on its list, so they are in no state to be taken from, and are left alone.
-    // SAFETY: three words of it, that stay.
-    (0..3).for_each(|n| unsafe { (*seen.add(n)).store(0, Ordering::Relaxed) });
+    // SAFETY: four words of it, that stay.
+    (0..4).for_each(|n| unsafe { (*seen.add(n)).store(0, Ordering::Relaxed) });
     // SAFETY: an open list, over buffers of the test's.
-    card.run(|l| unsafe { passes_end(l, &[uav_barrier()], 0, (&counts, 0), Some(&seen_by)) });
-    assert_eq!(told(), [0; 3], "a call without a top level tells of the counts");
+    card.run(|l| unsafe { passes_end(l, &[uav_barrier()], 0, &counts, Some(&seen_by)) });
+    assert_eq!(told(), [0; 4], "a call without a top level tells of the counts");
 }
 
 /// How many top levels a call looked through is what [`record_jobs`] says, not that a pass of ours ran.
@@ -232,8 +243,8 @@ fn the_software_card_builds_a_top_level_of_instances_without_a_structure() {
 /// What a report on a lost card says of them, and that it says nothing where no top level was ever looked through.
 #[test]
 fn the_report_says_how_many_instances_had_nothing_in_them() {
-    assert_eq!(words_of([2, 3, 70]), "; instances of top levels with nothing in them: 2 of a structure the layer does not have, 3 the title gave none, of 70 looked up");
-    assert_eq!(words_of([0; 3]), "; instances of top levels with nothing in them: 0 of a structure the layer does not have, 0 the title gave none, of 0 looked up");
+    let words = "; instances of top levels with nothing in them: 2 of a structure the layer does not have, 3 the title gave none, 4 lie nowhere, of 70 looked up";
+    assert_eq!(words_of([2, 3, 4, 70]), words);
     assert_eq!(told_of_instances(), "", "no host ray tracing in this process");
 }
 
