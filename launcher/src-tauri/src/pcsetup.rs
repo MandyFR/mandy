@@ -492,7 +492,8 @@ fn check_preset(facts: &Facts, console: &str, texture: &str) -> Option<Check> {
     let check = if ok {
         Check::new("preset", title, Status::Ok, format!("Matches the recommendation for {:.0} GB: {wanted}.", facts.vram_gb))
     } else {
-        Check::new("preset", title, Status::Warn, format!("Recommended for {:.0} GB: {wanted}.", facts.vram_gb))
+        // (Advice, not a problem: another profile is the player's own choice, which PLAY's status line and the badge do not count.)
+        Check::new("preset", title, Status::Info, format!("Recommended for {:.0} GB: {wanted}.", facts.vram_gb))
             .fix("Apply recommended", false, false)
     };
     Some(check.facts(Some(measured), expected))
@@ -2295,17 +2296,17 @@ mod tests {
         assert_eq!(recommended_preset(0.0), None);
         let card = |gb: f64| Facts { vram_gb: gb, ..Facts::default() };
         assert!(matches!(check_preset(&card(12.0), "series-x", "").unwrap().status, Status::Ok));
-        assert!(matches!(check_preset(&card(8.0), "series-x", "").unwrap().status, Status::Warn));
+        assert!(matches!(check_preset(&card(8.0), "series-x", "").unwrap().status, Status::Info));
         assert!(matches!(check_preset(&card(8.0), "series-s", "").unwrap().status, Status::Ok));
         assert!(check_preset(&card(0.0), "series-s", "").is_none());
     }
 
-    /// A big card left on Series S: the check warns and offers the fix.
+    /// A big card left on Series S: the check advises and offers the change, and calls nothing wrong.
     #[test]
     fn a_big_card_on_series_s_is_offered_series_x() {
         let card = Facts { vram_gb: 24.0, ..Facts::default() };
         let check = check_preset(&card, "series-s", "default").unwrap();
-        assert_eq!(check.status, Status::Warn);
+        assert_eq!(check.status, Status::Info);
         assert_eq!(check.fix, Some("Apply recommended"));
         assert_eq!(check.detail, "Recommended for 24 GB: Series X.");
         assert_eq!(check.measured, Some(fact("{console}", [("console", "Series S".to_owned())])));
