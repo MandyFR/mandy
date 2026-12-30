@@ -503,6 +503,15 @@ fn held_alone(lock: &Path, longest: Duration) -> std::fs::File {
     }
 }
 
+/// What a test made on the drive goes when this does, also where the test fails.
+struct Swept(PathBuf);
+
+impl Drop for Swept {
+    fn drop(&mut self) {
+        let _ = if self.0.is_dir() { std::fs::remove_dir_all(&self.0) } else { std::fs::remove_file(&self.0) };
+    }
+}
+
 #[test]
 fn whoever_comes_later_waits_for_the_lock() {
     let lock = test_folder("held-alone").with_extension("lock");
@@ -530,6 +539,9 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
     use crate::render::filling::tests::FULL;
     use crate::render::stuck::tests::LIMITS;
     const OF: &str = "LEONIDA_NATIVE_TEST_CRASHING";
+    // A file for the process that is to be the game, and one that each process that compiles has open for as long as it is there.
+    const PLAYS: &str = "LEONIDA_NATIVE_TEST_PLAYS";
+    const COMPILES_NOW: &str = "compiles.lock";
     const ALL: u64 = 12;
     // (It loses its card some times.)
     let Some(gpu) = Gpu::to_lose() else {
@@ -539,7 +551,22 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
     };
     let open = |folder: &Path| Compiled::open(folder, compiled::card(&gpu.device).unwrap()).unwrap();
     let files = |folder: &Path| (folder.join("kept"), folder.join("some.pack"), folder.join("some.pipelines"), folder.join("starts"));
-    if let Some(folder) = std::env::var_os(OF).map(PathBuf::from) {
+    let of = std::env::var_os(OF).map(PathBuf::from);
+    // The game of the start that is ended from outside: it says when its compiler is at the last one, and looks no more.
+    if let (Some(at), Some(folder)) = (std::env::var_os(PLAYS), &of) {
+        let mut other = Command::new(std::env::current_exe().unwrap());
+        other.args(std::env::args_os().skip(1)).env_remove(PLAYS).stdout(std::process::Stdio::null());
+        let came = super::by_another(other, Some(&Broken::slow(&files(folder).0, b"a card")), &mut |far| {
+            if far.missing > 0 && far.made + 1 == far.missing {
+                std::fs::write(&at, "").unwrap();
+                std::thread::sleep(Duration::from_secs(60));
+            }
+            true
+        });
+        panic!("nobody ended it: {came:?}");
+    }
+    if let Some(folder) = of {
+        let _compiles = held_alone(&folder.join(COMPILES_NOW), Duration::from_secs(20));
         let (kept, pack, list, starts) = files(&folder);
         let before = std::fs::read(&starts).unwrap_or_default();
         std::fs::write(&starts, [&before[..], std::env::var(FEWER).unwrap().as_bytes()].concat()).unwrap();
@@ -555,6 +582,7 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
         gone(if ended.is_ok() { 0 } else { 5 });
     }
     let folder = test_folder("crashing");
+    let _folder = Swept(folder.clone());
     std::fs::create_dir_all(folder.join("kept")).unwrap();
     let (kept, pack, list, starts) = files(&folder);
     let mut programs = Vec::new();
@@ -569,11 +597,19 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
         std::fs::write(&list, created::TAG.iter().copied().chain(records).collect::<Vec<u8>>()).unwrap();
     };
     write_list(&(1..=ALL).collect::<Vec<_>>());
-    // (From a place of its own, always the same: Windows' file of finished code belongs to the path, and the tests beside this one use it, too.)
-    // One suite at a time: another one on this PC would find it running, or write over it. (Half an hour at most: this test takes a minute, and took six on a
-    // full PC with more of it, and several suites may wait.)
-    let program = folder.with_file_name("crashing.exe");
+    // (From a place of its own: Windows' file of finished code belongs to the path, and the tests beside this one use it, too. One place for each build, and not for
+    // each run: Windows would keep a folder for every one. Another build's program is never run in place of this one.)
+    // One suite of a build at a time: another one would find it running. (Half an hour at most: this test takes a minute, and took six on a full PC with more of
+    // it, and several suites may wait.)
+    let build = {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut of = DefaultHasher::new();
+        std::env::current_exe().unwrap().hash(&mut of);
+        of.finish()
+    };
+    let program = folder.with_file_name(format!("crashing-{build:016x}.exe"));
     let _alone = held_alone(&program.with_extension("lock"), Duration::from_secs(1800));
+    let _program = Swept(program.clone());
     std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
     // A process that compiles, with what goes wrong in it.
     let other = |set: &[(&str, &str)]| {
@@ -744,14 +780,34 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
     let came = by_another(other(&set), &mut |far| far.missing == 0 || far.made + 1 < far.missing).map(|(whole, _)| whole);
     println!("nobody waits: {came:?}, {:.1} s", began.elapsed().as_secs_f64());
     assert_eq!((came, named().len(), open(&kept).len() as u64), (Ok(false), 0, ALL - 1));
+    // The game is ended in the middle, as one is whose launcher is closed. Its compiler goes with it, though it is at one for good. That was no crash, and nobody
+    // waited too long: nothing is written down, and the next start makes what is left.
+    anew();
+    let (at, compiles) = (folder.join("at-the-last"), folder.join(COMPILES_NOW));
+    let _ = std::fs::remove_file(&at);
+    let set = [(SPINS, "0000000000000007:0"), (LIMITS, "600000,600000"), (PLAYS, at.to_str().unwrap())];
+    let (mut game, began) = (other(&set).spawn().unwrap(), Instant::now());
+    while !at.exists() && began.elapsed() < Duration::from_secs(60) && game.try_wait().unwrap().is_none() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let works = std::fs::File::options().write(true).open(&compiles).is_err();
+    game.kill().unwrap();
+    game.wait().unwrap();
+    assert!(at.exists() && works, "its compiler was at the last one");
+    drop(held_alone(&compiles, Duration::from_secs(20)));
+    assert_eq!((named().len(), written().len(), open(&kept).len() as u64), (0, 0, ALL - 1), "{:?}, {:?}", named(), written());
+    let (came, far, count, _) = begin(&[]);
+    println!("behind a game that was ended: {came:?}, {far:?}, {count} starts");
+    assert_eq!((came, far.missing, count, open(&kept).len() as u64), (Ok(true), 1, 1, ALL));
     // The player waits a while and then no more, or the launcher ends it all: what it stood at is written down by then. The next start makes it once more, behind
     // all others. If it stands there again it is the game's, and the start after that has nothing left to do.
     let waits = |set: &[(&str, &str)], most: u64| {
-        let (mut since, mut last) = (None, Far::default());
+        let (mut since, mut last, began) = (None, Far::default(), Instant::now());
+        let at_once = set.iter().find(|(name, _)| *name == SPINS).map_or(1, |(_, of)| of.split(',').count()) as u32;
         let came = super::by_another(other(set), Some(&slow()), &mut |far| {
             last = far;
-            since = since.filter(|_| far.missing > 0 && far.made + 1 == far.missing).or_else(|| Some(Instant::now()));
-            since.is_none_or(|since: Instant| since.elapsed() < Duration::from_secs(most))
+            since = since.filter(|_| far.missing > 0 && far.made + at_once == far.missing).or_else(|| Some(Instant::now()));
+            since.is_none_or(|since: Instant| since.elapsed() < Duration::from_secs(most)) && began.elapsed() < Duration::from_secs(most + 60)
         });
         (came.map(|(whole, _)| whole), last.missing as u64, written())
     };
@@ -768,17 +824,31 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
     let two = [waits(&slow_one, 3), waits(&slow_one, 60)];
     println!("a slow PC: {two:?}");
     assert_eq!((two, open(&kept).len() as u64), ([(Ok(false), ALL, one("")), (Ok(true), 1, vec![])], ALL));
-    // And it is made last: with one that was noted, all others are done before it is begun.
+    // And it is made last. As many as there are threads were noted, the first in the row, and none of them comes to an end: all others are there by then. (With one
+    // of them the other threads would make the rest, wherever it stood.)
     anew();
-    slow().add(noted_name(&gpu, &pack, 3), "compute 0000000000000003");
-    let (came, ..) = waits(&[(SPINS, "0000000000000003:0"), (LIMITS, "600000,600000")], 4);
-    assert_eq!((came, open(&kept).len() as u64), (Ok(false), ALL - 1));
+    let noted = slow();
+    (1..=4).for_each(|n| drop(noted.add(noted_name(&gpu, &pack, n), &format!("compute {n:016x}"))));
+    let four = (1..=4).map(|n| format!("{n:016x}:0")).collect::<Vec<_>>().join(",");
+    let (came, ..) = waits(&[(SPINS, &four), (LIMITS, "600000,600000")], 4);
+    assert_eq!((came, open(&kept).len() as u64), (Ok(false), ALL - 4), "those that were noted come behind all others");
     // Where one after the other is done nothing is written down, also when all of them together take longer than that. (Four at a time, for a second each.)
     anew();
     let each = (1..=ALL).map(|n| format!("{n:016x}:1000")).collect::<Vec<_>>().join(",");
-    let began = Instant::now();
-    assert_eq!(super::by_another(other(&[(SPINS, &each), (LIMITS, "600000,600000")]), Some(&slow()), &mut |_| true).map(|(whole, _)| whole), Ok(true));
+    // (Looked at all the while: at the end nothing is left of any note. And a PC that is full may have stood still for so long after all.)
+    let (began, mut made, mut since, mut longest, mut most) = (Instant::now(), 0, Instant::now(), Duration::ZERO, 0);
+    let came = super::by_another(other(&[(SPINS, &each), (LIMITS, "600000,600000")]), Some(&slow()), &mut |far| {
+        // (Before it is known what is missing, and behind the last one, there is nothing to wait for.)
+        if far.made != made || far.made == far.missing {
+            (made, since) = (far.made, Instant::now());
+        }
+        (longest, most) = (longest.max(since.elapsed()), most.max(written().len()));
+        true
+    });
+    println!("one after the other: {came:?}, {:?} in all, {longest:?} without one, {most} noted", began.elapsed());
+    assert_eq!(came.map(|(whole, _)| whole), Ok(true));
     assert!(began.elapsed() > 2 * NOTED - Duration::from_secs(1), "{:?}", began.elapsed());
+    assert!(most == 0 || longest + Duration::from_millis(200) >= NOTED, "{most} were noted, and it never stood still for longer than {longest:?}");
     assert!(written().is_empty(), "{:?}", written());
     // Others have every processor while it works at one: it gets a turn now and then, and that is not taken for a driver that waits. (Only when asked for: it
     // takes the whole PC for ten seconds.)
@@ -836,8 +906,6 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
         since.is_none_or(|at: Instant| at.elapsed() < Duration::from_millis(250))
     });
     assert_eq!((came.map(|(whole, _)| whole), std::fs::read(&starts).unwrap().len()), (Ok(false), 1));
-    let _ = std::fs::remove_file(&program);
-    let _ = std::fs::remove_dir_all(&folder);
 }
 
 /// The name a pipeline of one compute program of this pack is kept under.
