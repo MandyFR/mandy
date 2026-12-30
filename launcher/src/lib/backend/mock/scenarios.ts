@@ -477,7 +477,7 @@ const refusedCard: Partial<Scenario> = {
         said:
           'the graphics card of this PC cannot run the game: it has no DirectX ray tracing (DXR). Update the graphics ' +
           'driver first: an old one hides what a card can do. The game needs an NVIDIA RTX 20, an AMD RX 6000, an ' +
-          'Intel Arc or a newer card. This PC: Sample GPU 6 GB, driver 999.99.',
+          'Intel Arc B or a newer card. This PC: Sample GPU 6 GB, driver 999.99.',
       }),
     },
   ],

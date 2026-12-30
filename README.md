@@ -79,8 +79,9 @@ source and let each player supply their own copy.
   (PC Setup, *Game files*).
 - **Windows 10 or 11, 64-bit.** The launcher installs Microsoft's Direct3D 12 Agility SDK runtime beside
   `leonida.exe` by itself.
-- **A graphics card with hardware ray tracing: DirectX Raytracing (DXR) tier 1.1**, shader model 6.6 and mesh
-  shaders. A card or a driver without them stops at start with exit code 78 and a line that says which one is
+- **A graphics card with hardware ray tracing: DirectX Raytracing (DXR) tier 1.1**, shader model 6.6 with
+  barycentrics, and mesh shaders: an NVIDIA RTX 20, an AMD RX 6000, an Intel Arc B or a newer one. (An Arc A has no
+  barycentrics.) A card or a driver without them stops at start with exit code 78 and a line that says which one is
   missing. A DXR 1.0 card (GTX 1660) starts too, without ray tracing and with an estimate of its light: few
   players have tried it
   ([docs/troubleshooting-and-crashes.md](docs/troubleshooting-and-crashes.md)). Mandy is tuned and tested on

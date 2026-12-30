@@ -464,7 +464,7 @@
   "said.build.changed": "{file} não é o arquivo da versão {version}: foi alterado ou não foi copiado por inteiro. Coloque o arquivo original de volta na pasta do jogo.",
   "said.build.other": "O jogo desta pasta é a versão {found}, e só a versão {version} do pacote de Xbox Series funciona. Escolha a pasta de uma cópia da {version}.",
   "said.build.unknown": "{file} não é o da versão {version} do pacote de Xbox Series, a única que funciona. Escolha a pasta de uma cópia da {version}.",
-  "said.card": "A placa de vídeo deste PC não consegue rodar o jogo: {what}. Atualize primeiro o driver de vídeo: um antigo esconde o que a placa sabe fazer. É preciso uma NVIDIA RTX 20, uma AMD RX 6000, uma Intel Arc ou uma placa mais nova. Este PC: {cards}.",
+  "said.card": "A placa de vídeo deste PC não consegue rodar o jogo: {what}. Atualize primeiro o driver de vídeo: um antigo esconde o que a placa sabe fazer. É preciso uma NVIDIA RTX 20, uma AMD RX 6000, uma Intel Arc B ou uma placa mais nova. Este PC: {cards}.",
   "said.card.driver": "{card} (driver {driver})",
   "said.card.no_device": "o DirectX 12 não conseguiu iniciar nela",
   "said.card.no_dx12": "ela não tem DirectX 12 (nível 12_0), ou o driver dela não está instalado",

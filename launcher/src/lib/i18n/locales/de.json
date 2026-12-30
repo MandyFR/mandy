@@ -464,7 +464,7 @@
   "said.build.changed": "{file} ist nicht die Datei der Version {version}: Sie wurde geändert oder nicht vollständig kopiert. Legen Sie die Originaldatei wieder in den Spielordner.",
   "said.build.other": "Das Spiel in diesem Ordner hat die Version {found}, und nur Version {version} des Xbox-Series-Pakets funktioniert. Wählen Sie den Ordner einer Kopie von {version}.",
   "said.build.unknown": "{file} gehört nicht zur Version {version} des Xbox-Series-Pakets, der einzigen, die funktioniert. Wählen Sie den Ordner einer Kopie von {version}.",
-  "said.card": "Die Grafikkarte dieses PCs kann das Spiel nicht ausführen: {what}. Aktualisieren Sie zuerst den Grafiktreiber: Ein alter verbirgt, was eine Karte kann. Nötig ist eine NVIDIA RTX 20, eine AMD RX 6000, eine Intel Arc oder eine neuere Karte. Dieser PC: {cards}.",
+  "said.card": "Die Grafikkarte dieses PCs kann das Spiel nicht ausführen: {what}. Aktualisieren Sie zuerst den Grafiktreiber: Ein alter verbirgt, was eine Karte kann. Nötig ist eine NVIDIA RTX 20, eine AMD RX 6000, eine Intel Arc B oder eine neuere Karte. Dieser PC: {cards}.",
   "said.card.driver": "{card} (Treiber {driver})",
   "said.card.no_device": "DirectX 12 konnte darauf nicht starten",
   "said.card.no_dx12": "ihr fehlt DirectX 12 (Funktionsebene 12_0), oder der Treiber ist nicht installiert",
