@@ -107,6 +107,24 @@ pub(super) struct Lies {
     pub(super) last: u32,
 }
 
+/// What pictures whose memory the engine lays over the same pages (`system::memory::pool_pages`) would do without if they shared the card's too: how many
+/// of them have a page with another, and how many bytes that is. `all`: the pages of each, and the bytes it has on the card.
+///
+/// An estimate, and the most there is to win: over each page lies the largest part any of them has there, as if the card laid them out as the engine does.
+pub(super) fn would_share(all: &[(Vec<u32>, u64)]) -> (usize, u64) {
+    let mut pages: std::collections::HashMap<u32, (u32, u64)> = Default::default();
+    let part = |pages: &[u32], card: u64| card / pages.len().max(1) as u64;
+    for (its, card) in all {
+        for page in its {
+            let (n, most) = pages.entry(*page).or_default();
+            (*n, *most) = (*n + 1, (*most).max(part(its, *card)));
+        }
+    }
+    let have: u64 = all.iter().map(|(its, card)| part(its, *card) * its.len() as u64).sum();
+    let needed: u64 = pages.values().map(|(_, most)| most).sum();
+    (all.iter().filter(|(its, _)| its.iter().any(|page| pages[page].0 > 1)).count(), have - needed)
+}
+
 /// Which of these are no part of the picture any more:
 ///
 /// * nobody wrote it for [`OLD`], and another was written since in the same memory of the engine's, so on the console nothing of it is left;
@@ -163,6 +181,15 @@ mod tests {
 
     fn lies(at: u64, size: [u64; 2], ago: u32) -> Lies {
         Lies { at, bytes: size[0] * size[1] * 4, size, last: NOW_IS - ago }
+    }
+
+    #[test]
+    fn what_lies_over_the_same_pages_would_be_there_once() {
+        assert_eq!(would_share(&[]), (0, 0));
+        assert_eq!(would_share(&[(vec![1, 2], 200), (vec![3], 150), (vec![], 70)]), (0, 0), "each its own");
+        assert_eq!(would_share(&[(vec![1, 2], 200), (vec![2, 1], 300)]), (2, 200), "the larger one stays");
+        // One over the ends of two others, which have none together.
+        assert_eq!(would_share(&[(vec![1, 2], 200), (vec![2, 3], 200), (vec![3, 4], 200), (vec![5], 50)]), (3, 200));
     }
 
     /// The interface's pictures after the map was shown, at 2560x1440 from 1704x960, beside the wide maps of shadows every frame writes (sizes of a real run).

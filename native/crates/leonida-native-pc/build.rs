@@ -194,6 +194,7 @@ const PROGRAMS: &[(&str, &str, &str, &str, &[&str])] = &[
     ("rr_energy_wider", "rr_energy", "cs_6_0", "wider", &["-DGRAIN"]),
     ("rr_glass", "rr_glass", "cs_6_0", "main", &[]),
     ("rr_light", "rr_light", "cs_6_0", "main", &[]),
+    ("clean", "clean", "cs_6_0", "main", &[]),
     ("rr_motion", "rr_motion", "cs_6_0", "main", &[]),
     ("rr_objects_take", "rr_objects", "cs_6_0", "take", &[]),
     ("rr_objects_ask", "rr_objects", "cs_6_0", "ask", &[]),
@@ -213,6 +214,13 @@ const PROGRAMS: &[(&str, &str, &str, &str, &[&str])] = &[
     ("wake", "wake", "cs_6_0", "main", &[]),
     ("warp_edges", "warp_edges", "cs_6_0", "main", &[]),
     ("warp_field", "warp_field", "cs_6_0", "main", &[]),
+    ("fgcar-0", "fgcar", "cs_6_0", "main", &["-DPASS=0"]),
+    ("fgcar-1", "fgcar", "cs_6_0", "main", &["-DPASS=1"]),
+    ("fgcar-2", "fgcar", "cs_6_0", "main", &["-DPASS=2"]),
+    ("fgcar-3", "fgcar", "cs_6_0", "main", &["-DPASS=3"]),
+    ("fgcar-4", "fgcar", "cs_6_0", "main", &["-DPASS=4"]),
+    ("fgcar-5", "fgcar", "cs_6_0", "main", &["-DPASS=5"]),
+    ("fgcar-6", "fgcar", "cs_6_0", "main", &["-DPASS=6"]),
     ("earlier_depth", "earlier_depth", "cs_6_0", "main", &[]),
     // (Exact: it asks for light that is no number.)
     ("fog_dots", "fog_dots", "cs_6_0", "main", &["-Gis"]),
@@ -279,6 +287,7 @@ const SHORTER: &[Made] = include!("src/render/shorter/list.rs");
 
 fn programs(out: &Path) {
     println!("cargo:rerun-if-changed=shaders");
+    println!("cargo:rerun-if-changed=../../../crates/leonida-gpu/src/fgcar.hlsl");
     println!("cargo:rerun-if-changed=src/render/shorter/list.rs");
     println!("cargo:rerun-if-env-changed=DXC");
     let (dxc, next, failed) = (compiler(), AtomicUsize::new(0), Mutex::new(Vec::new()));

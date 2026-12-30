@@ -6,7 +6,7 @@
 //! texture on the card, and its address no more than a name.
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -279,20 +279,54 @@ extern "system" fn pool() -> u32 {
     table.iter_mut().zip(1..).for_each(|(page, number)| *page = number);
     POOL_PAGES as u32
 }
-/// The ranges of the pool, each from where to where.
-static POOL_RANGES: RwLock<Vec<[usize; 2]>> = RwLock::new(Vec::new());
+/// A range of the pool: from where to where, and the number of the page each 64 KiB of it show (0: none yet).
+struct Pool {
+    from: usize,
+    to: usize,
+    shows: Box<[AtomicU32]>,
+}
+
+const POOL_PAGE: usize = 0x1_0000;
+static POOL_RANGES: RwLock<Vec<Pool>> = RwLock::new(Vec::new());
 
 pub(crate) extern "system" fn pool_range(bytes: usize) -> usize {
     let Some(at) = range(bytes, 0, false) else { return 0 };
-    POOL_RANGES.write().unwrap_or_else(PoisonError::into_inner).push([at, at + bytes]);
+    POOL_RANGES.write().unwrap_or_else(PoisonError::into_inner).push(Pool::new(at, bytes));
     at
 }
 
 /// An address of the pool's, where the processor has no memory: what lies there is the card's alone.
 pub(crate) fn in_pool(at: u64) -> bool {
-    POOL_RANGES.read().unwrap_or_else(PoisonError::into_inner).iter().any(|[from, to]| (*from as u64..*to as u64).contains(&at))
+    POOL_RANGES.read().unwrap_or_else(PoisonError::into_inner).iter().any(|p| (p.from as u64..p.to as u64).contains(&at))
 }
-extern "system" fn pool_page(_at: usize, _number: u64) {}
+
+/// The engine lays an address of the pool over a page. Targets it does not need at one time get the same pages, at addresses of their own.
+extern "system" fn pool_page(at: usize, number: u64) {
+    let all = POOL_RANGES.read().unwrap_or_else(PoisonError::into_inner);
+    // (Of two at one address the later: the engine gave the earlier one back.)
+    if let Some(page) = all.iter().rev().find_map(|p| p.page(at)) {
+        page.store(number.try_into().unwrap_or(0), Relaxed);
+    }
+}
+
+/// The numbers of the pages `bytes` from `at` show; nothing: they are not the pool's, or not all of them were laid over one.
+pub(crate) fn pool_pages(at: u64, bytes: u64) -> Option<Vec<u32>> {
+    let all = POOL_RANGES.read().unwrap_or_else(PoisonError::into_inner);
+    let (at, to) = (usize::try_from(at).ok()?, usize::try_from(at.checked_add(bytes)?).ok()?);
+    let its = all.iter().rev().find(|p| (p.from..p.to).contains(&at) && to <= p.to)?;
+    let pages = &its.shows[(at - its.from) / POOL_PAGE..(to - its.from).div_ceil(POOL_PAGE)];
+    pages.iter().map(|page| Some(page.load(Relaxed)).filter(|&number| number != 0)).collect()
+}
+
+impl Pool {
+    fn new(from: usize, bytes: usize) -> Pool {
+        Pool { from, to: from + bytes, shows: (0..bytes.div_ceil(POOL_PAGE)).map(|_| AtomicU32::new(0)).collect() }
+    }
+
+    fn page(&self, at: usize) -> Option<&AtomicU32> {
+        (self.from..self.to).contains(&at).then(|| &self.shows[(at - self.from) / POOL_PAGE])
+    }
+}
 
 // ---- The block of the frames' data ---------------------------------------------------------------------------------------------------------
 
@@ -578,6 +612,23 @@ mod tests {
         POOL_TABLE.store(0, Relaxed);
         assert!(pages == table.len() && pages << 16 > 2406 << 20);
         assert!(table.iter().zip(1..).all(|(page, number)| *page == number));
+    }
+
+    #[test]
+    fn it_is_known_which_targets_lie_over_the_same_pages() {
+        let at = pool_range(5 * POOL_PAGE);
+        // (One target of two pages and one of three, whose last two are the first one's.)
+        for (page, number) in [7, 8, 9, 7, 8].into_iter().enumerate() {
+            assert_eq!(pool_pages((at + page * POOL_PAGE) as u64, 1), None, "not laid over one yet");
+            pool_page(at + page * POOL_PAGE, number);
+        }
+        let of = |page: usize, bytes: usize| pool_pages((at + page * POOL_PAGE) as u64, bytes as u64);
+        assert_eq!([of(0, 2 * POOL_PAGE), of(2, 2 * POOL_PAGE + 1)], [Some(vec![7, 8]), Some(vec![9, 7, 8])]);
+        assert_eq!([of(4, POOL_PAGE + 1), of(5, 1)], [None, None], "past its end");
+        assert!(in_pool(at as u64) && !in_pool((at + 5 * POOL_PAGE) as u64));
+        // (It lays them anew when the picture's size changes.)
+        pool_page(at, 3);
+        assert_eq!(of(0, POOL_PAGE), Some(vec![3]));
     }
 
     #[test]

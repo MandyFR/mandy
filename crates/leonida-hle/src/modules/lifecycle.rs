@@ -437,13 +437,15 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     // thread and wait for it inside the routine.
     std::thread::spawn(move || {
         leonida_tracy::thread_name("leonida: title suspend routines");
+        // (While it still updates: suspended, it goes no further with a save.)
+        crate::leaving::a_save_is_let_end();
+        std::thread::spawn(move || {
+            std::thread::sleep(SUSPEND_DEADLINE);
+            late("did not finish suspending in time");
+        });
         super::placement::title_thread();
         constrain_then_suspend(&CONSTRAINED, &ROUTINES);
         finish("suspended");
-    });
-    std::thread::spawn(move || {
-        std::thread::sleep(SUSPEND_DEADLINE);
-        late("did not finish suspending in time");
     });
 }
 

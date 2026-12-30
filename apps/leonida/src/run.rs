@@ -228,6 +228,7 @@ pub fn run(
     leonida_gpu::frame::say_steady(woken_late);
     crate::jobpool::install(&hash, image.base());
     crate::pool_take::install(&hash, image.base());
+    crate::in_place::install(&hash, image.base());
     crate::draw_records::install(&hash, image.base());
     crate::constant_room::install(&hash, image.base());
     crate::child_guard::install(&hash, image.base());
@@ -257,6 +258,7 @@ pub fn run(
     crate::many_doors::install(&hash, image.base());
     crate::no_model::install(&hash, image.base());
     crate::old_page::install(&hash, image.base());
+    crate::early_heap::install(&hash, image.base());
     crate::named_room::install(&hash, image.base());
     crate::tree_reflections::install(&hash, image.base());
     crate::sound_effects::install(&hash, image.base());

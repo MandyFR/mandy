@@ -741,6 +741,7 @@
         "online.active.tag": "Pillapilla",
         "online.active.story": "Mismo punto de la historia",
         "online.other_story": "Vuestras historias no están en la misma misión. Cada juego conserva lo que su propia historia ha cambiado: lugares, personas, marcas en el mapa. Para ver el mismo mundo, empezad con partidas guardadas en la misma misión.",
+        "online.hud.host_keeps_streets": "El anfitrión no comparte sus coches ni sus peatones: puede hacerlo en F1, En línea",
         "online.hud.other_story": "Vuestras historias no están en la misma misión",
         "online.cancel.label": "Cancelar la conexión",
         "online.cancel.about": "Detiene la conexión en curso.",

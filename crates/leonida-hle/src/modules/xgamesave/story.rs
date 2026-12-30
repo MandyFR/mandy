@@ -75,6 +75,11 @@ pub fn mark() -> u64 {
     TALLY.lock().unwrap_or_else(|e| e.into_inner()).begun
 }
 
+/// Another: the saves that are whole on the disk so far. One the title has begun already counts as one asked for after it.
+pub fn written() -> u64 {
+    TALLY.lock().unwrap_or_else(|e| e.into_inner()).written
+}
+
 pub fn after(mark: u64) -> After {
     TALLY.lock().unwrap_or_else(|e| e.into_inner()).after(mark)
 }

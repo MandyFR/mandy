@@ -742,6 +742,7 @@
         "online.active.tag": "抓人遊戲",
         "online.active.story": "劇情進度相同",
         "online.other_story": "你們的劇情不在同一個任務。每個遊戲都保留自己的劇情帶來的變化：地點、人物、地圖標記。想看到同樣的世界，請從處於同一任務的存檔開始。",
+        "online.hud.host_keeps_streets": "主持人沒有分享車輛和行人：對方可在 F1 的「連線遊玩」開啟",
         "online.hud.other_story": "你們的劇情不在同一個任務",
         "online.cancel.label": "取消連線",
         "online.cancel.about": "停止正在進行的連線。",
