@@ -529,7 +529,7 @@ fn precompile_translates() {
     std::fs::write(dir.path().join(SHADERS), &new[0]).unwrap();
     std::fs::write(dir.path().join(PIPELINES), &new[1]).unwrap();
     let mut came = Vec::new();
-    make(dir.path(), &[0, 1], |n, c| came.extend(c.map(|(_, made)| (n, made))));
+    make(dir.path(), &[0, 1], |n, c| came.extend(c.map(|(_, made)| (n, made))), no_answer);
     assert_eq!(came, [(0, 1), (1, 0)], "the plain record made, its variant refused");
     let named = names(dir.path(), &[0, 1], 1);
     assert!(named[0].is_some() && named[1].is_none(), "{named:?}");
@@ -644,6 +644,45 @@ fn title_form() {
 #[ignore = "needs a D3D12 device"]
 fn a_replacement_the_driver_refuses_gives_the_pipeline_its_translation() {
     alone("a_replacement_the_driver_refuses_gives_the_pipeline_its_translation", refused_replacement);
+}
+
+/// The device taken away, by Direct3D's own call for it: a pipeline that is not made then is not told as one this PC has
+/// none of.
+#[test]
+#[ignore = "GPU: needs a D3D12 device, and removes its own; run only when no game is running"]
+fn what_a_lost_device_did_not_make_is_not_answered_for() {
+    alone("what_a_lost_device_did_not_make_is_not_answered_for", lost_device);
+}
+
+fn lost_device() {
+    use windows::Win32::Graphics::Direct3D12::ID3D12Device5;
+    use windows::core::Interface;
+    let temp = tempfile::tempdir().unwrap();
+    let book = temp.path().join("pipelines");
+    std::fs::create_dir_all(&book).unwrap();
+    // SAFETY: on Windows the standard library sets the variable under its own lock.
+    unsafe { std::env::set_var("LEONIDA_SHADER_REPLACE", "0") };
+    use_library(book.clone());
+    use_translations(temp.path().join("shaders"));
+    let host = crate::host::host().expect("a D3D12 device");
+    eprintln!("GPU: {:?}", host.adapter_name().map(|(name, _)| name));
+    let (mut known, mut new) = (HashSet::new(), [Vec::new(), Vec::new()]);
+    for n in 1..=3 {
+        // (Three programs, by their thread groups' sizes.)
+        let program = shader("compute", &compute_container(&[0xBF81_0000], 4, 4 << 1, [n, 1, 1])); // s_endpgm
+        encode([n as u8; 16], std::slice::from_ref(&program), None, &mut known, &mut new, false);
+    }
+    std::fs::write(book.join(SHADERS), &new[0]).unwrap();
+    std::fs::write(book.join(PIPELINES), &new[1]).unwrap();
+    let mut told = Vec::new();
+    let none = make(&book, &[0], |n, c| told.push((n, c.map(|(_, made)| made))), no_answer);
+    assert_eq!((none, &*told), (None, &[(0, None), (0, Some(1))][..]), "made while the device is there");
+    // SAFETY: this process's own device, which nothing else uses.
+    unsafe { host.device.cast::<ID3D12Device5>().expect("a device that can be removed").RemoveDevice() };
+    told.clear();
+    let none = make(&book, &[1, 2], |n, c| told.push((n, c.map(|(_, made)| made))), no_answer);
+    assert_eq!(told, [(1, None)], "begun, and nothing said of it nor of the one behind it");
+    assert_eq!(none, Some(NoAnswer::CardLost));
 }
 
 /// A program's translations, let go and read back through the shader cache of a folder in each form; and what stays: a
@@ -818,7 +857,7 @@ fn refused_replacement() {
     std::fs::write(book.join(SHADERS), &new[0]).unwrap();
     std::fs::write(book.join(PIPELINES), &new[1]).unwrap();
     let mut came = Vec::new();
-    make(&book, &[0], |n, c| came.extend(c.map(|(_, made)| (n, made))));
+    make(&book, &[0], |n, c| came.extend(c.map(|(_, made)| (n, made))), no_answer);
     assert_eq!(came, [(0, 2)], "made as translated, and told so");
     flush_blobs();
     let mut kept = Vec::new();

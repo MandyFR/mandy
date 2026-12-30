@@ -1716,3 +1716,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - Uses the seven passes of Stable's `crates/leonida-gpu/src/fgcar.hlsl`, first added in `eb2d1eee50`. Stable credits an earlier GPL-3.0-or-later
   port for the stencil values, the chase camera's anchor and the shadow treatment.
+
+`../crates/leonida-gpu/src/pipeline/unanswered.rs`, `../apps/leonida/src/warm.rs` and `first_start.rs`
+
+- After Coroq (v1.6.0, `e4a1d5b`, its `PrepRestarts.cs` and `pipeline/offline.rs`, GPL-3.0-or-later): a preparation goes on as long as it gets further, and
+  leaves what a lost card did not make to another process. Written here in these files' words, with the tests.

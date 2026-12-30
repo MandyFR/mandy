@@ -1286,6 +1286,7 @@ pub(crate) mod samplers;
 /// `note_presented`, `Run`'s), which the tags' point 6 hooks in.
 #[allow(dead_code)]
 pub mod tags;
+pub mod unanswered;
 mod vignette;
 mod vkd3d;
 mod worked;

@@ -31,6 +31,7 @@ use leonida_time_left::{Preparation, ToDo};
 
 use crate::out::say;
 use crate::room::{self, NoRoom};
+use crate::warm::Short;
 
 /// The shipped list's file name.
 const LIST: &str = "pipeline-recipes.bin";
@@ -40,6 +41,8 @@ const MARK: &str = "recipes-done.txt";
 /// too for a list made whole but for pipelines the host refuses (issue 4010), and a PC that gave up for those is to look
 /// at the list again.
 const FAILED: &str = "not-made";
+/// The word of an attempt that left some undone and is no failure ([`Short::went_on`]): the count begins anew.
+const WENT_ON: &str = "went-on";
 /// Failed attempts for one list after which the game starts without it.
 const TRIES: usize = 2;
 
@@ -57,13 +60,15 @@ enum Due {
 /// Each attempt writes `started <id>` before it begins, `done <id>` once it ended well and `not-made <id>` when the
 /// precompile returned an error. Only that one ([`FAILED`]) counts towards giving up: an attempt the player closed
 /// (the window, the launcher's Stop) leaves its `started` alone and is simply made again, so closing it twice never lets the game
-/// start without the list (it did: two closes on a 4070, 2026-12-09).
+/// start without the list (it did: two closes on a 4070, 2026-12-09). Nor does one that did a good part of it
+/// ([`WENT_ON`]).
 fn due(note: &str, id: &str) -> Due {
     let mut tried = 0;
     for line in note.lines() {
         match line.split_once(' ') {
             Some(("done", x)) if x.trim() == id => return Due::Done,
             Some((FAILED, x)) if x.trim() == id => tried += 1,
+            Some((WENT_ON, x)) if x.trim() == id => tried = 0,
             _ => {}
         }
     }
@@ -532,7 +537,14 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
     // learned list as they are now (the recipes put into the book included): a pipeline met in play it could not make
     // makes no later start due until the game meets another ([`met_due`]). One that failed before its plan (review B
     // F4) went over nothing: what the game met stays due.
-    if had_room && !crate::warm::was_interrupted() && crate::warm::was_planned() {
+    // But what it left undone is asked for again: the player is told that the next start tries it. Behind a list that is
+    // made nobody else counts how often that failed.
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let enough = due == Due::Done && failed_since(&text, &id) >= TRIES;
+    if enough {
+        say!("That is the second time: what is left is not tried again before the game meets other pipelines, and is made while playing.");
+    }
+    if had_room && (whole || enough) && !crate::warm::was_interrupted() && crate::warm::was_planned() {
         let (book, learned) = met_sizes(&pipelines);
         note(&path, &format!("seen {id} {book} {learned}"));
     }
@@ -634,6 +646,17 @@ fn seen_noted(note: &str, id: &str) -> Option<(u64, u64)> {
         .next_back()
 }
 
+/// How many attempts at the list `id` failed since the last one that ended well, went on ([`WENT_ON`]) or was not to be
+/// tried again (`seen`).
+fn failed_since(note: &str, id: &str) -> usize {
+    let of = |line: &str| line.split_once(' ').filter(|(_, of)| of.split_whitespace().next() == Some(id)).map(|(word, _)| word.to_owned());
+    note.lines().filter_map(of).fold(0, |failed, word| match word.as_str() {
+        FAILED => failed + 1,
+        "done" | "seen" | WENT_ON => 0,
+        _ => failed,
+    })
+}
+
 /// Leonida (this base): the key of each record of a book's or learned list's bytes that begins at or after byte
 /// `from` (Mandy's format, as `known::keys` reads it: a `u32` length, then the record, which begins with its 16-byte
 /// key), in hex; a cut last record is left out.
@@ -660,8 +683,8 @@ fn note_end(path: &Path, id: &str, made: anyhow::Result<()>) {
             note(path, &format!("done {id}"));
             say!("The pipeline list is made: later starts make only what is missing.");
         }
-        (Some(_), Err(e)) => {
-            note(path, &format!("{FAILED} {id}"));
+        (Some(word), Err(e)) => {
+            note(path, &format!("{word} {id}"));
             say!("The pipeline list's precompile failed ({e:#}); the next start tries again.");
         }
         (None, _) => say!("The pipeline list's precompile was stopped: the next start goes on."),
@@ -803,11 +826,13 @@ fn folder_lock(dir: &Path, wait: bool) -> Option<std::fs::File> {
 }
 
 /// What the note gets after a precompile that ended with `made`: `done`, `not-made`, or nothing when it was
-/// interrupted (the player's stop, Ctrl+C): that attempt leaves its `started` line alone ([`due`]).
+/// interrupted (the player's stop, Ctrl+C): that attempt leaves its `started` line alone ([`due`]). `went-on` for one
+/// that did a good part of it ([`Short::went_on`]).
 fn note_after(made: &anyhow::Result<()>, interrupted: bool) -> Option<&'static str> {
     match (interrupted, made) {
         (true, _) => None,
         (false, Ok(())) => Some("done"),
+        (false, Err(e)) if e.downcast_ref().is_some_and(Short::went_on) => Some(WENT_ON),
         (false, Err(_)) => Some(FAILED),
     }
 }
@@ -868,6 +893,8 @@ fn start_and_wait(game: &Path) {
 
 #[cfg(test)]
 mod tests {
+    use leonida_gpu::pipeline::unanswered::NoAnswer;
+
     use super::*;
 
     /// While the shaders are made a time is said only with the whole list due, and only when an earlier preparation tells
@@ -931,6 +958,20 @@ mod tests {
         assert_eq!(note_after(&well, true), None);
         assert_eq!(note_after(&badly, false), Some(FAILED));
         assert_eq!(note_after(&badly, true), None);
+    }
+
+    /// The card is lost now and then on some PCs: a start that made its part is no failure, however many there are.
+    #[test]
+    fn an_attempt_that_went_on_is_no_failure_and_the_count_begins_anew() {
+        let short = |made, why| anyhow::Error::from(Short { unmade: 1_000 - made, unkept: 0, planned: 1_000, made, why });
+        let lost = Some(NoAnswer::CardLost);
+        assert_eq!(note_after(&Err(short(300, lost)), false), Some(WENT_ON));
+        assert_eq!(note_after(&Err(short(300, lost).context("the precompile")), false), Some(WENT_ON));
+        assert_eq!(note_after(&Err(short(3, lost)), false), Some(FAILED));
+        assert_eq!(note_after(&Err(short(300, lost)), true), None, "the player stopped it");
+        assert_eq!(due("not-made a\nwent-on a\nnot-made a\n", "a"), Due::Make);
+        assert_eq!(due("went-on a\nnot-made a\nnot-made a\n", "a"), Due::GaveUp);
+        assert_eq!(due("not-made a\nwent-on b\nnot-made a\n", "a"), Due::GaveUp, "another list");
     }
 
     /// Leonida (this base): the list is made again for a translation or a driver whose blobs are not there yet (the
@@ -1456,21 +1497,24 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(MARK);
         let read = || std::fs::read_to_string(&path).unwrap_or_default();
-        note_end(&path, "a", crate::warm::ended(4, 0));
+        note_end(&path, "a", crate::warm::ended(4, 0).map_err(Into::into));
         assert_eq!(
             due(&read(), "a"),
             Due::Make,
             "workers stopped with 4 pipelines unmade"
         );
-        note_end(&path, "a", crate::warm::ended(0, 3));
+        note_end(&path, "a", crate::warm::ended(0, 3).map_err(Into::into));
         assert_eq!(
             due(&read(), "a"),
             Due::GaveUp,
             "then 3 the store did not keep"
         );
-        note_end(&path, "b", crate::warm::ended(0, 0));
+        note_end(&path, "b", crate::warm::ended(0, 0).map_err(Into::into));
         assert_eq!(due(&read(), "b"), Due::Done);
-        assert_eq!(read(), "not-made a\nnot-made a\ndone b\n");
+        // One that did a tenth of its work is no failure.
+        let went_on = crate::warm::Short { unmade: 90, planned: 100, made: 10, ..Default::default() };
+        note_end(&path, "c", Err(went_on.into()));
+        assert_eq!(read(), "not-made a\nnot-made a\ndone b\nwent-on c\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1614,6 +1658,21 @@ mod tests {
         let said = side(&root, "ends", "ends", &[]);
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(said, "started L-B1-N1;not-made L-B1-N1;started L-B1-N1;started L-B1-N1;done L-B1-N1;seen L-B1-N1 0 0");
+    }
+
+    /// Behind a list that is made, what the game met and a lost card left undone is asked for again at the next start, as the player was told; twice at the
+    /// most, and then again once the game meets another.
+    #[test]
+    fn what_was_left_undone_behind_a_made_list_is_tried_again() {
+        let root = sides_root("left");
+        let said = side(&root, "left", "left", &[]);
+        let _ = std::fs::remove_dir_all(&root);
+        let (made, note) = said.split_once('#').unwrap();
+        assert_eq!(made, "mmm-m");
+        assert_eq!(note, "started L;done L;seen L 0 0;started L;not-made L;started L;not-made L;seen L 22 0;started L;done L;seen L 22 22");
+        // What an attempt leaves behind counts from the last one that went well, or went on.
+        let count = |note: &str| failed_since(&note.replace(';', "\n"), "a");
+        assert_eq!(["", "not-made a;not-made a", "not-made a;done a;not-made a;not-made b", "not-made a;seen a 1 2", "not-made a;went-on a;not-made a"].map(count), [0, 2, 1, 0, 1]);
     }
 
     /// The shipped list on this PC with an empty cache: the count and the bytes a first start asks for are those of the
@@ -2141,6 +2200,48 @@ mod tests {
             let note = std::fs::read_to_string(note_path(&game).unwrap()).unwrap();
             let note = note.replace(&list_id(&list).unwrap(), "L").lines().collect::<Vec<_>>().join(";");
             println!("{what} {note}");
+            return;
+        }
+        if mode == "left" {
+            // `ensure` for one id: the list is made; the game meets a pipeline, and the card is lost over it at two starts; a start with nothing new; the game
+            // meets another, and both are made. What each start did, and the note.
+            struct Left(bool, bool);
+            impl Steps for Left {
+                fn identity(&mut self, _pipelines: &Path) -> anyhow::Result<String> {
+                    Ok("B1".to_owned())
+                }
+                fn naming(&mut self) -> String {
+                    "N1".to_owned()
+                }
+                fn blobs_folder(&mut self) -> bool {
+                    true
+                }
+                fn kept(&mut self, _pipelines: &Path, _identity: &str) -> bool {
+                    true
+                }
+                fn make(&mut self, _from: PathBuf) -> anyhow::Result<()> {
+                    self.1 = true;
+                    crate::warm::note_planned(true);
+                    let why = Some(leonida_gpu::pipeline::unanswered::NoAnswer::CardLost);
+                    if self.0 { Err(crate::warm::Short { unmade: 1, planned: 1, why, ..Default::default() }.into()) } else { Ok(()) }
+                }
+            }
+            let (game, list) = (root.join("title").join("title.exe"), root.join("list.bin"));
+            let pipelines = note_path(&game).unwrap().parent().unwrap().to_path_buf();
+            let mut made = String::new();
+            for start in 0..5 {
+                match start {
+                    1 => meet(&pipelines, BOOK, &[0xab]),
+                    4 => meet(&pipelines, LEARNED, &[0xcd]),
+                    _ => {}
+                }
+                let mut steps = Left(matches!(start, 1 | 2), false);
+                ensure_with(&game, &list, &mut steps);
+                made.push(if steps.1 { 'm' } else { '-' });
+            }
+            let note = std::fs::read_to_string(note_path(&game).unwrap()).unwrap();
+            let note = note.replace(&list_id(&list).unwrap(), "L-").replace("L--B1-N1", "L").lines().collect::<Vec<_>>().join(";");
+            println!("{what} {made}#{note}");
             return;
         }
         if mode == "needs" {

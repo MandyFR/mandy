@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use leonida_gpu::pipeline::fallback::{self, Standing, listed_entry};
 use leonida_gpu::pipeline::precompile::{Memory, Worker};
+use leonida_gpu::pipeline::unanswered::{self, NoAnswer};
 use leonida_hle::known_pipelines as known;
 use leonida_time_left::{Countdown, Pace, Pipelines, Preparation, Times, ToDo, WorkLeft, step};
 
@@ -221,11 +222,10 @@ fn bad_left(text: &str, fingerprint: Option<&str>, still: impl Fn(&str) -> bool)
 }
 
 /// Leonida (this base): the pipelines a precompile takes out of `warm-bad.txt` ([`tidy_bad`]): those it answered
-/// (`answered`: made, or refused by the driver) and those marked made for this translation and driver (`made`, which
-/// holds earlier precompiles' marks too: a suspect made by a precompile stopped before its tidy), never one that ended
-/// a process in it (`struck`), whatever its mark says.
-fn cleared<'a>(answered: impl IntoIterator<Item = &'a str>, made: &HashSet<&'a str>, struck: &HashSet<&str>) -> HashSet<&'a str> {
-    answered.into_iter().chain(made.iter().copied()).filter(|key| !struck.contains(key)).collect()
+/// (`answered`: made, or refused by the driver), never one that ended a process in it (`struck`). One that is only marked
+/// made keeps its line until it is made again ([`planned`]): the mark may be older than the end.
+fn cleared<'a>(answered: impl IntoIterator<Item = &'a str>, struck: &HashSet<&str>) -> HashSet<&'a str> {
+    answered.into_iter().filter(|key| !struck.contains(key)).collect()
 }
 
 /// The fewest pipelines an earlier run's list (`early-pipelines.txt`) must hold for
@@ -364,22 +364,31 @@ enum Drive {
 /// of the one it had begun, and the whole precompile is being stopped: `interrupted`, which every
 /// worker shares, is set, and while it is set no process is started, for this chunk or another
 /// worker's. What is left is for the next precompile.
+///
+/// Nor is a process that ended because the card was lost, or for want of memory ([`NoAnswer`]), the fault of the pipeline
+/// it was at: every other process lost the card with it, and any of them may have been the cause. So that pipeline goes
+/// `aside`, and is tried again when nothing else is at work ([`one_by_one`]). The last of the lot comes behind it, to know
+/// soon that the card is well. A worker whose processes do none any more ends after `STARTS` of them, and nothing is said of
+/// what they were at. Nor is another process begun once it is `over` for all of them.
+#[allow(clippy::too_many_arguments)]
 fn drive(
     chunk: &[usize],
     retry: bool,
     interrupted: &AtomicBool,
+    aside: &mut Vec<(usize, String)>,
+    over: impl Fn() -> bool,
     mut make: impl FnMut(&[usize]) -> (usize, Option<String>, Option<usize>),
     mut bad: impl FnMut(usize, &str),
     mut wait: impl FnMut(Duration),
 ) -> Drive {
-    let mut rest = chunk;
+    let mut rest = chunk.to_vec();
     let mut failed_starts = 0;
     while !rest.is_empty() {
-        if interrupted.load(Ordering::Relaxed) {
+        if interrupted.load(Ordering::Relaxed) || over() {
             return Drive::Stop;
         }
-        let (made, ended, at) = make(rest);
-        rest = &rest[made.min(rest.len())..];
+        let (made, ended, at) = make(&rest);
+        rest.drain(..made.min(rest.len()));
         // Leonida (this base): a process that did not start ([`not_started`]) is no pipeline's fault, whatever the
         // retry switch: counted, paused, this worker stops after `STARTS` in a row (as the retry path's `Again`).
         if let Some(why) = ended.as_deref().filter(|why| why.starts_with(NOT_STARTED)) {
@@ -405,6 +414,26 @@ fn drive(
             );
             return Drive::Stop;
         }
+        if let Some(why) = ended.as_deref().filter(|why| NoAnswer::ended(why).is_some()) {
+            failed_starts = failed_in_a_row(failed_starts, made);
+            if failed_starts >= STARTS {
+                say!("the last {STARTS} processes to make pipelines made none ({why}): this worker stops");
+                return Drive::Stop;
+            }
+            // (Without a device it ended before it began one.)
+            if let Some(i) = rest.iter().position(|&n| Some(n) == at) {
+                aside.push((rest.remove(i), why.to_owned()));
+                // (The last one comes first now: the next may lose it as well, and one that is made says that the card is
+                // well.)
+                let one = rest.len().min(1);
+                rest.rotate_right(one);
+            }
+            // (Longer than for a start that failed: the driver itself is starting again.)
+            let delay = pause(failed_starts + 2);
+            say!("a process to make pipelines ended ({why}): no pipeline is noted bad for it; again in {} s", delay.as_secs());
+            wait(delay);
+            continue;
+        }
         // It had made others before, whose memory it still held: the one it was at is made by a process of its own first
         // before anything is said against it. (It may only have been the PC that was short.)
         if let Some(why) = ended.as_deref().filter(|why| made > 0 && why.starts_with(fallback::GREW)) {
@@ -412,11 +441,11 @@ fn drive(
             continue;
         }
         if retry {
-            match after(rest, ended.is_some(), at) {
+            match after(&rest, ended.is_some(), at) {
                 After::Done => break,
                 After::Blame(i) => {
                     bad(rest[i], &ended.unwrap_or_default());
-                    rest = &rest[i + 1..];
+                    rest.drain(..=i);
                     failed_starts = 0;
                 }
                 After::Again => {
@@ -436,15 +465,62 @@ fn drive(
             }
             continue;
         }
-        match (ended, rest.split_first()) {
-            (Some(why), Some((&n, after))) => {
-                bad(n, &why);
-                rest = after;
-            }
+        match ended {
+            Some(why) if !rest.is_empty() => bad(rest.remove(0), &why),
             _ => break,
         }
     }
     Drive::Done
+}
+
+/// Has processes make those the workers set `aside` ([`drive`]), one at a time, when nothing else of the precompile is at
+/// work: a loss is then of the only pipeline there is. All of them go in a row first, for most were only beside the one that
+/// is the cause. One that loses the card there gets a process of its own, and is `bad` when it loses it again and the card
+/// is seen to be well behind that (`look`: how a process with a pipeline that was made before ends, if badly). When it is not,
+/// it was the card: nobody is blamed, and all that is left is for the next start. One there is no memory for twice is `bad` at
+/// once ([`blamer`] leaves it to the game). Behind them come those whose replacement was `given_up` meanwhile, as translated.
+#[allow(clippy::too_many_arguments)]
+fn one_by_one(
+    aside: Vec<(usize, String)>,
+    retry: bool,
+    interrupted: &AtomicBool,
+    over: impl Fn() -> bool,
+    mut make: impl FnMut(&[usize]) -> (usize, Option<String>, Option<usize>),
+    mut look: impl FnMut() -> Option<String>,
+    mut bad: impl FnMut(usize, &str),
+    mut given_up: impl FnMut() -> Option<usize>,
+    mut wait: impl FnMut(Duration),
+) {
+    let (row, mut once) = (aside.into_iter().map(|(n, _)| n).collect::<Vec<_>>(), Vec::new());
+    // (Where this ends early, those that lost it so far are looked at still.)
+    drive(&row, retry, interrupted, &mut once, &over, &mut make, &mut bad, &mut wait);
+    for (n, _) in once {
+        let mut twice = Vec::new();
+        drive(&[n], retry, interrupted, &mut twice, &over, &mut make, &mut bad, &mut wait);
+        let Some((_, why)) = twice.pop() else { continue };
+        if NoAnswer::ended(&why) == Some(NoAnswer::CardLost) {
+            let is_well = (1..=STARTS).any(|time| {
+                if time > 1 && !interrupted.load(Ordering::Relaxed) {
+                    wait(pause(time + 1));
+                }
+                if interrupted.load(Ordering::Relaxed) || over() {
+                    return false;
+                }
+                let ended = look();
+                // (The precompile is being stopped: that says nothing of the card.)
+                interrupted.fetch_or(ended.as_deref().is_some_and(known::interrupted), Ordering::Relaxed);
+                ended.is_none()
+            });
+            if !is_well {
+                say!("the card was not seen to be well behind that: no pipeline is noted bad for it, and what is left is for the next start");
+                return;
+            }
+        }
+        bad(n, &why);
+    }
+    while let Some(n) = given_up() {
+        drive(&[n], retry, interrupted, &mut Vec::new(), &over, &mut make, &mut bad, &mut wait);
+    }
 }
 
 /// A step's progress for the launcher's bar (`MANDY_LAUNCHER=1`): `@progress <what> <made> <all> <seconds left>`
@@ -613,6 +689,7 @@ pub fn run(
     let Listed { out: bad, suspect, translated } = strikes(&dir, &bad, bad_fp);
     // (To be made as translated, whatever a mark of before says.)
     done.retain(|key| translated.get(key).is_none_or(|of| of.made));
+    leonida_gpu::pipeline::unanswered::watch();
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let used = used || auto_used(&early, std::env::var("LEONIDA_WARM_AUTO_USED").ok().as_deref());
     let early: HashSet<&str> = early.lines().collect();
@@ -672,8 +749,7 @@ pub fn run(
         let named = known::names(&dir, &asked, jobs);
         let unnamed = named.iter().filter(|n| n.is_none()).count();
         names = asked.iter().copied().zip(named).filter_map(|(n, name)| Some((n, name?))).collect();
-        // (Those to be made as translated are made: a name made before does not take their line out.)
-        names.retain(|&n, _| translated.get(keys[n].as_str()).is_none_or(|of| of.made));
+        names.retain(|&n, _| goes_by_name(&keys[n], &suspect, translated.get(keys[n].as_str())));
         (all, reused) = by_name(&all, &names, &content_done);
         if twins_on() {
             let (kept, twins) = without_twins(&all, &names);
@@ -727,6 +803,10 @@ pub fn run(
     };
     crate::room::check(&[(&dir, files as u64 * blob_bytes)])?;
     let no_room = AtomicBool::new(false);
+    let lost = Mutex::new(Lost::default());
+    // Those the workers were at as the card was lost, or the memory gone ([`one_by_one`]).
+    let aside = Mutex::new(Vec::<(usize, String)>::new());
+    let made_last = Mutex::new(None);
     if !suspect.is_empty() {
         say!(
             "{} pipelines in warm-bad.txt ended a process of an earlier precompile: made again ({} as translated, their replacement given up), out for good only if one ends a process again",
@@ -786,6 +866,68 @@ pub fn run(
     };
     let strikes_now = Strikes { out: &bad_out, suspects: &suspect, struck: &struck, fallen: &fallen };
     let blame = blamer(&keys, &strikes_now, bad_fp, &answered, &state);
+    let over = || no_room.load(Ordering::Relaxed) || lock(&lost).is_too_often();
+    let note = |ended: Option<&str>| {
+        if let Some(none) = ended.and_then(NoAnswer::ended) {
+            lock(&lost).note(none, Instant::now());
+        }
+    };
+    let make = |rest: &[usize]| {
+        let from = preparation.secs();
+        lock(&work).begins(from);
+        let mut spent = 0.0;
+        let ended = child_with(std::env::current_exe(), rest, None, None, &Mutex::default(), |n, ms, came| {
+            spent += ms;
+            let there = matches!(came, 1 | 2);
+            if ms >= SLOW_MS {
+                let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
+            }
+            lock(&answered).insert(n);
+            if there {
+                *lock(&made_last) = Some(n);
+            }
+            if strikes_now.answered(&keys, n, came, bad_fp) {
+                // (Counted among those that ended their process: it is made.)
+                lock(&state).2 -= 1;
+            }
+            if there && n >= learned_from {
+                made_learned.fetch_add(1, Ordering::Relaxed);
+            }
+            let mut state = lock(&state);
+            state.0.push(ms);
+            state.1 += usize::from(!there);
+            let count = state.0.len();
+            // Started by the launcher: its bar follows every pipeline made (a line as soon as
+            // one is ready, at most four times a second, and for the last one). In a console:
+            // a line every 1,000, as before.
+            let secs = if for_launcher { preparation.secs() } else { began.elapsed().as_secs_f64() };
+            let mut work = lock(&work);
+            work.made(drawn(n), ms);
+            if let Some(line) = progress_said(count, all.len(), &work, secs, for_launcher, &clock) {
+                say!("{line}");
+            }
+            drop(work);
+            drop(state);
+            if there || done_all {
+                let mut out = lock(&done_out);
+                let _ = writeln!(out, "{mark} {}", keys[n]);
+                if let Some(name) = made_by_content(came, names.get(&n)) {
+                    let _ = writeln!(out, "{by_content} {name}");
+                }
+                // Its twins are made with it: marked now, so that they stay in `made_now`
+                // and go through the blob step with it.
+                if there {
+                    for &t in twins_of.get(&n).into_iter().flatten() {
+                        let _ = writeln!(out, "{mark} {}", keys[t]);
+                    }
+                }
+            }
+        });
+        let to = preparation.secs();
+        lock(&work).ends(to, (to - from) * 1000.0 - spent);
+        note(ended.1.as_deref());
+        ended
+    };
     let mut todo = all.clone();
     for round in 1..=rounds {
         let chunks: Vec<&[usize]> = todo.chunks(AT_ONCE).collect();
@@ -799,7 +941,7 @@ pub fn run(
         let left = || {
             next.load(Ordering::Relaxed) < chunks.len()
                 && !interrupted.load(Ordering::Relaxed)
-                && !no_room.load(Ordering::Relaxed)
+                && !over()
         };
         let take = |worker: &Worker| {
             worker.wait(left, |said| say!("{said}"));
@@ -814,74 +956,35 @@ pub fn run(
                         let given_up = lock(&fallen.todo).pop().map(|n| vec![n]);
                         given_up.or_else(|| Some(take(&worker)?.to_vec()))
                     };
+                    let mut set_aside = Vec::new();
                     'chunks: while let Some(chunk) = next() {
                         if no_room.load(Ordering::Relaxed) || leonida_gpu::disk::gone(&dir) {
                             no_room.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        if lock(&lost).is_too_often() {
                             break;
                         }
                         let stop = drive(
                             &chunk,
                             start_retry_on(),
                             &interrupted,
-                            |rest| {
-                                let from = preparation.secs();
-                                lock(&work).begins(from);
-                                let mut spent = 0.0;
-                                let ended = child_with(std::env::current_exe(), rest, None, None, &Mutex::default(), |n, ms, came| {
-                                spent += ms;
-                                let there = matches!(came, 1 | 2);
-                                if ms >= SLOW_MS {
-                                    let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
-                                }
-                                lock(&answered).insert(n);
-                                if strikes_now.answered(&keys, n, came, bad_fp) {
-                                    // (Counted among those that ended their process: it is made.)
-                                    lock(&state).2 -= 1;
-                                }
-                                if there && n >= learned_from {
-                                    made_learned.fetch_add(1, Ordering::Relaxed);
-                                }
-                                let mut state = lock(&state);
-                                state.0.push(ms);
-                                state.1 += usize::from(!there);
-                                let count = state.0.len();
-                                // Started by the launcher: its bar follows every pipeline made (a line as soon as
-                                // one is ready, at most four times a second, and for the last one). In a console:
-                                // a line every 1,000, as before.
-                                let secs = if for_launcher { preparation.secs() } else { began.elapsed().as_secs_f64() };
-                                let mut work = lock(&work);
-                                work.made(drawn(n), ms);
-                                if let Some(line) = progress_said(count, all.len(), &work, secs, for_launcher, &clock) {
-                                    say!("{line}");
-                                }
-                                drop(work);
-                                drop(state);
-                                if there || done_all {
-                                    let mut out = lock(&done_out);
-                                    let _ = writeln!(out, "{mark} {}", keys[n]);
-                                    if let Some(name) = made_by_content(came, names.get(&n)) {
-                                        let _ = writeln!(out, "{by_content} {name}");
-                                    }
-                                    // Its twins are made with it: marked now, so that they stay in `made_now`
-                                    // and go through the blob step with it.
-                                    if there {
-                                        for &t in twins_of.get(&n).into_iter().flatten() {
-                                            let _ = writeln!(out, "{mark} {}", keys[t]);
-                                        }
-                                    }
-                                }
-                                });
-                                let to = preparation.secs();
-                                lock(&work).ends(to, (to - from) * 1000.0 - spent);
-                                ended
-                            },
+                            &mut set_aside,
+                            over,
+                            &make,
                             &blame,
-                            std::thread::sleep,
+                            |delay| {
+                                std::thread::sleep(delay);
+                                // (Without memory the next one would end as the last: one goes on, the others wait.)
+                                let goes_on = || !interrupted.load(Ordering::Relaxed) && !no_room.load(Ordering::Relaxed);
+                                worker.wait(goes_on, |said| say!("{said}"));
+                            },
                         );
                         if stop == Drive::Stop {
                             break 'chunks;
                         }
                     }
+                    lock(&aside).append(&mut set_aside);
                 });
             }
         });
@@ -889,11 +992,13 @@ pub fn run(
             say!("the precompile was interrupted: no other round, what is left is for the next precompile");
             break;
         }
-        if round == rounds || no_room.load(Ordering::Relaxed) {
+        if round == rounds || over() {
             break;
         }
         let before = todo.len();
-        match next_round(&mut todo, &lock(&answered)) {
+        // (Those set aside have their turn behind the last round.)
+        let done_with = lock(&answered).iter().copied().chain(lock(&aside).iter().map(|(n, _)| *n)).collect();
+        match next_round(&mut todo, &done_with) {
             Round::Done => break,
             Round::Stuck => {
                 say!("{before} pipelines were not made (their processes ended early); the next precompile tries them again");
@@ -906,13 +1011,36 @@ pub fn run(
             ),
         }
     }
+    let aside = std::mem::take(&mut *lock(&aside));
+    let to_the_game = AtomicUsize::new(0);
+    if !aside.is_empty() && !interrupted.load(Ordering::Relaxed) && !over() {
+        say!("{} pipelines were being made as the card was lost or the memory gone: each again now, with nothing else at work", aside.len());
+        let good = lock(&made_last).or_else(|| {
+            (0..keys.len()).find(|&n| {
+                let key = keys[n].as_str();
+                done.contains(key) && !bad.contains(key) && !suspect.contains(key)
+            })
+        });
+        let look = || {
+            let Some(n) = good else { return Some("none was made before".to_owned()) };
+            let (_, ended, _) = child_with(std::env::current_exe(), &[n], None, None, &Mutex::default(), |_, _, _| ());
+            note(ended.as_deref());
+            ended
+        };
+        let blame = |n: usize, why: &str| {
+            to_the_game.fetch_add(usize::from(NoAnswer::ended(why) == Some(NoAnswer::NoMemory)), Ordering::Relaxed);
+            blame(n, why);
+        };
+        let given_up = || lock(&fallen.todo).pop();
+        one_by_one(aside, start_retry_on(), &interrupted, over, make, look, blame, given_up, std::thread::sleep);
+    }
     drop(blame);
     if !interrupted.load(Ordering::Relaxed) {
         preparation.note(&lock(&work).took());
     }
     // Leonida (this base): what the last round left unanswered (its workers stopped, its processes ended early).
     let answered = answered.into_inner().unwrap_or_else(|e| e.into_inner());
-    let unmade = todo.iter().filter(|&&n| !answered.contains(&n)).count();
+    let unmade = all.iter().filter(|&&n| !answered.contains(&n)).count();
     let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
@@ -943,6 +1071,10 @@ pub fn run(
     // Still to be made as translated: their lines stay, and the store, which would make them, does not get them.
     struck.extend(lock(&fallen.of).iter().filter(|(_, of)| !of.made).map(|(&n, _)| n));
     drop(bad_out);
+    let to_the_game = to_the_game.into_inner();
+    if to_the_game > 0 {
+        say!("for {to_the_game} pipelines there was no memory even with nothing else at work: the game makes them while it plays, and may stutter there");
+    }
     let made_now = std::fs::read_to_string(&done_file).unwrap_or_default();
     let made_now: HashSet<&str> = made_now
         .lines()
@@ -953,7 +1085,7 @@ pub fn run(
     // Leonida (this base): interrupted or not, what was made was ([`settle_strikes`]). With the learned list left out
     // (`LEONIDA_PIPELINE_LEARN=0`) its keys still count as known: their lines stay, as nothing here makes them.
     let learned_out = if known::learn_on() { Vec::new() } else { known::learned_keys(&dir) };
-    let struck = settle_strikes(&bad_file, bad_fp, &keys, &learned_out, &answered, &struck, &made_now);
+    let struck = settle_strikes(&bad_file, bad_fp, &keys, &learned_out, &answered, &struck);
     // What was made is noted: the next precompile goes on from there.
     if no_room.into_inner() {
         return Err(crate::room::stopped(&dir, unmade.min(files) as u64 * blob_bytes).into());
@@ -963,6 +1095,22 @@ pub fn run(
         note_interrupted(true);
         say!("the pipeline blobs are not kept: the precompile was interrupted, the next one keeps them");
         return Ok(());
+    }
+    // (The marks of what was made count at the next start only beside this device's blobs, [`again_now`].)
+    let kept = leonida_gpu::pipeline::precompile::blobs_kept() != Some(false);
+    let short = |short: Short, why| Short {
+        planned: all.len() - refused,
+        made: if kept { times.len() - refused } else { 0 },
+        why,
+        ..short
+    };
+    let why = lock(&lost).why;
+    if why.is_some() {
+        let [card, memory] = [NoAnswer::CardLost, NoAnswer::NoMemory].map(|why| lock(&lost).times_of(why));
+        say!("while the pipelines were made the card was lost {card} times and the memory gone {memory} times; those left to the next start: {unmade}");
+    }
+    if unmade > 0 && why.is_some() {
+        return Err(short(Short { unmade, ..Short::default() }, why).into());
     }
     // Leonida: then the pipeline blobs, where the game looks first. Those made for this translation go through
     // a process of their own that keeps their blobs (one whose blob is kept is passed over); by key.
@@ -984,12 +1132,14 @@ pub fn run(
     // change how the precompile ends.
     driver_blobs(&dir, limit, preparation);
     // Leonida (this base): pipelines left unmade or not kept: the first start notes a failure ([`ended`]).
-    ended(unmade, unkept)
+    ended(unmade, unkept).map_err(|left| short(left, None))?;
+    Ok(())
 }
 
 /// The pipelines of `keys` this precompile makes: those not marked made (`done`, unless `again`), not in
 /// `warm-bad.txt` (`bad`), and with `used` only those earlier runs drew with (`early`) and those that ended a process
-/// once (`suspect`, unmarked lines of `warm-bad.txt`: their second try is what lets them out of it); those earlier runs drew with
+/// once (`suspect`, unmarked lines of `warm-bad.txt`: their second try is what lets them out of it, also when they are
+/// marked made, for one may have ended the process that kept its blob); those earlier runs drew with
 /// first, the others in no order (by key).
 /// (Leonida, this base: the selection of `run`, as it was, in a function of its own for its test.)
 fn planned(
@@ -1004,7 +1154,7 @@ fn planned(
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            (again || !done.contains(key))
+            (again || !done.contains(key) || suspect.contains(key))
                 && !bad.contains(key)
                 && (!used || early.contains(key) || suspect.contains(key))
         })
@@ -1100,16 +1250,93 @@ pub(crate) fn some_by_content(dir: &Path) -> bool {
     !marked(&done, &driver_mark(&known::made_for(dir))).is_empty()
 }
 
+/// How a precompile ended that left some of its plan undone ([`ended`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Short {
+    /// So many pipelines of the plan were not made, and so many of all were not kept as blobs.
+    pub(crate) unmade: usize,
+    pub(crate) unkept: usize,
+    /// So many it was to make, and so many of them the next start finds made.
+    pub(crate) planned: usize,
+    pub(crate) made: usize,
+    /// What ended its processes last without a pipeline being to blame.
+    pub(crate) why: Option<NoAnswer>,
+}
+
+impl std::fmt::Display for Short {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.why {
+            Some(NoAnswer::CardLost) => "the graphics card was lost: ",
+            Some(NoAnswer::NoMemory) => "the PC ran out of memory: ",
+            None => "",
+        })?;
+        write!(f, "{} planned pipelines were not made and {} were not kept as blobs", self.unmade, self.unkept)
+    }
+}
+
+impl std::error::Error for Short {}
+
+impl Short {
+    /// Whether it did so much that it is no failure, for which a list is given up: a tenth of its work, which the next
+    /// start finds done. (Each then has that much less to do, so there is an end to them.) Not when the store failed; but
+    /// where the card was lost under it, what was made is there: each process keeps its own.
+    pub(crate) fn went_on(&self) -> bool {
+        (self.unkept == 0 || self.why.is_some()) && self.made > 0 && self.made * 10 >= self.planned
+    }
+}
+
+/// How often the card was lost under the processes of a precompile, or there was no memory for one, and which it was last
+/// ([`NoAnswer`]).
+#[derive(Debug, Default)]
+struct Lost {
+    card: Counted,
+    memory: Counted,
+    why: Option<NoAnswer>,
+}
+
+#[derive(Debug, Default)]
+struct Counted {
+    times: u32,
+    since: Option<Instant>,
+}
+
+impl Lost {
+    /// With so many of either the precompile ends: what is left is for the next start.
+    const MOST: u32 = 20;
+    /// The processes lose the card together: what ends one within this time of the first counts as the same time. So does
+    /// what finds no memory, for where there is little of it a process without any now and then is nothing out of the way.
+    const ONE: Duration = Duration::from_secs(30);
+
+    fn note(&mut self, why: NoAnswer, now: Instant) {
+        self.why = Some(why);
+        let of = match why {
+            NoAnswer::CardLost => &mut self.card,
+            NoAnswer::NoMemory => &mut self.memory,
+        };
+        if of.since.is_none_or(|since| now.duration_since(since) >= Lost::ONE) {
+            *of = Counted { times: of.times + 1, since: Some(now) };
+        }
+    }
+
+    fn times_of(&self, why: NoAnswer) -> u32 {
+        match why {
+            NoAnswer::CardLost => self.card.times,
+            NoAnswer::NoMemory => self.memory.times,
+        }
+    }
+
+    fn is_too_often(&self) -> bool {
+        self.card.times.max(self.memory.times) >= Lost::MOST
+    }
+}
+
 /// Leonida (this base): how a precompile that was not interrupted ends: with an error when pipelines it planned are
 /// left unmade (`unmade`: not answered, as when its workers stopped after processes that did not start, or processes
 /// ended before them) or the store did not keep them (`unkept`, [`unkept`]); the first start then notes a failure, and
 /// the next start tries again, twice at most (Mandy's `due`). A pipeline that ended its process (`warm-bad.txt`) or
 /// has no host pipeline is answered: no other precompile would make it.
-pub(crate) fn ended(unmade: usize, unkept: usize) -> Result<()> {
-    if unmade == 0 && unkept == 0 {
-        return Ok(());
-    }
-    anyhow::bail!("{unmade} planned pipelines were not made and {unkept} were not kept as blobs")
+pub(crate) fn ended(unmade: usize, unkept: usize) -> Result<(), Short> {
+    if unmade == 0 && unkept == 0 { Ok(()) } else { Err(Short { unmade, unkept, ..Short::default() }) }
 }
 
 /// Leonida (this base): of the `of` pipelines the store was given, how many it did not keep: none counted when the
@@ -1261,6 +1488,12 @@ where
     move |n, why| {
         let key = keys[n].as_str();
         say!("pipeline {n} {key}: {why}");
+        if NoAnswer::ended(why) == Some(NoAnswer::NoMemory) {
+            // (In the game it may well be made: kept out of it, it would only be missing there.)
+            say!("  there was no memory for it: it is left to the game");
+            lock(answered).insert(n);
+            return;
+        }
         let (line, again) = strikes.line(n, key, why);
         let _ = write_bad(&mut *lock(strikes.out), key, &line, bad_fp);
         let first = lock(strikes.struck).insert(n);
@@ -1280,7 +1513,7 @@ fn write_bad(out: &mut impl Write, key: &str, why: &str, fingerprint: Option<&st
 }
 
 /// Leonida (this base): what a precompile does with `warm-bad.txt` (`bad`) at its end: a suspect it made (`answered`,
-/// numbers in `keys`, or marked made by it or an earlier one, `made`) loses its line of a first end, and so does one no
+/// numbers in `keys`) loses its line of a first end, and so does one no
 /// longer known (neither in `keys` nor in `learned_out`, the learned list when it is left out of `keys`); a pipeline
 /// that ended a process in it (`struck`) never does ([`cleared`]). The keys of those, for the store step.
 fn settle_strikes<'a>(
@@ -1290,10 +1523,9 @@ fn settle_strikes<'a>(
     learned_out: &[String],
     answered: &HashSet<usize>,
     struck: &HashSet<usize>,
-    made: &HashSet<&'a str>,
 ) -> HashSet<&'a str> {
     let struck: HashSet<&str> = struck.iter().map(|&n| keys[n].as_str()).collect();
-    let cleared = cleared(answered.iter().map(|&n| keys[n].as_str()), made, &struck);
+    let cleared = cleared(answered.iter().map(|&n| keys[n].as_str()), &struck);
     let known: HashSet<&str> = keys.iter().chain(learned_out).map(String::as_str).collect();
     tidy_bad(bad, fingerprint, &known, &cleared);
     struck
@@ -1407,6 +1639,12 @@ fn by_name(
     done: &HashSet<&str>,
 ) -> (Vec<usize>, Vec<usize>) {
     all.iter().copied().partition(|n| !names.get(n).is_some_and(|name| done.contains(name.as_str())))
+}
+
+/// Whether a pipeline made before under its name does for this one (`key`): not where it ended a process, nor where it is
+/// to be made as translated. Those are made themselves, for only that takes their line out of `warm-bad.txt`.
+fn goes_by_name(key: &str, suspects: &HashSet<&str>, as_translated: Option<&AsTranslated>) -> bool {
+    !suspects.contains(key) && as_translated.is_none_or(|of| of.made)
 }
 
 /// `LEONIDA_WARM_TWINS=1` (off by default): of the pipelines to make that have the same name (the
@@ -2807,8 +3045,13 @@ fn watch_child(
     let mut stdout = PipeLines::new(out);
     let mut stderr = PipeLines::new(err);
     // Leonida (this base): each line of its stderr kept in the log ([`log_child_line`]).
+    // Rust ends a process that finds no memory as one that failed: only what it says tells the two apart ([`end_of`]).
+    let no_memory = Cell::new(false);
+    // When it began the pipeline it is at.
+    let begun_at = Cell::new(Instant::now());
     let mut logged_overflow = |line: &[u8]| {
         log_child_line(line);
+        no_memory.set(no_memory.get() || line.starts_with(b"memory allocation of "));
         is_stack_overflow(line)
     };
     let heard = Cell::new(Instant::now());
@@ -2822,6 +3065,7 @@ fn watch_child(
             if word == Some("at") {
                 if let Some(n) = words.next().and_then(|n| n.parse::<usize>().ok()) {
                     at.store(n, Ordering::Relaxed);
+                    begun_at.set(Instant::now());
                     lock(begun).insert(n);
                 }
             } else if word == Some("made")
@@ -2849,7 +3093,10 @@ fn watch_child(
             break STACK_OVERFLOW.into();
         }
         match status {
-            Ok(Some(status)) => return (made, Some(stopped_or(status.to_string()))),
+            Ok(Some(status)) => {
+                let why = end_of(&status.to_string(), no_memory.get(), || unanswered::was_short(begun_at.get()));
+                return (made, Some(stopped_or(why)));
+            }
             Err(error) => break error.to_string(),
             Ok(None) => {}
         }
@@ -2881,6 +3128,13 @@ fn watch_child(
         why
     };
     (made, Some(stopped_or(why)))
+}
+
+/// How a process ended (`status`) that said an allocation failed (`says_no_memory`): want of memory is the reason only
+/// where the PC was `short` of it, as for what a driver says. Else it asked for more than there can be, and that is the
+/// pipeline's.
+fn end_of(status: &str, says_no_memory: bool, short: impl FnOnce() -> bool) -> String {
+    if says_no_memory && short() { format!("{} ({status})", unanswered::NO_MEMORY_SAID) } else { status.to_owned() }
 }
 
 /// The reason a process to make pipelines ended, as an interrupt ([`known::interrupted`]) when the player stopped
@@ -2996,6 +3250,15 @@ fn pipe_bytes_available(pipe: &impl AsRawHandle) -> io::Result<usize> {
 /// a larger `/STACK` (#2621). Only address space is reserved, not memory.
 const MAKE_STACK: usize = 1 << 30;
 
+/// Ends a process that can say nothing of the pipeline it is at ([`NoAnswer`]): at once, with no driver that is asked to
+/// take its leave.
+fn unanswered(why: NoAnswer) -> ! {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    // SAFETY: this process's own end, with what it made on the disk.
+    unsafe { TerminateProcess(GetCurrentProcess(), why.code()) };
+    std::process::abort()
+}
+
 /// What such a process does.
 fn make(dir: &Path, these: &str) -> Result<()> {
     let dir = dir.to_path_buf();
@@ -3016,8 +3279,15 @@ fn make_here(dir: &Path, these: &str) -> Result<()> {
     // precompile's work no longer waits for a second pass that makes every pipeline again for its blob. The store
     // after the processes passes over those with a blob and writes the lists.
     store_set_up(dir)?;
+    // (Without one every pipeline would be taken for one this PC has none of.)
+    leonida_gpu::refusal::require_device();
+    makes_and_ends(dir, &these, known::no_answer)
+}
+
+/// The rest of [`make_here`], once there is a device. (`ask`: [`known::make`]; in a function of its own for its test.)
+fn makes_and_ends(dir: &Path, these: &[usize], ask: impl Fn(Instant) -> Option<NoAnswer>) -> ! {
     let mut out = std::io::stdout();
-    known::make(dir, &these, |n, came| {
+    let each = |n: usize, came: Option<(f64, u8)>| {
         let told = match came {
             None => writeln!(out, "at {n}"),
             Some((ms, came)) => writeln!(out, "made {n} {ms:.2} {came}"),
@@ -3026,11 +3296,15 @@ fn make_here(dir: &Path, these: &str) -> Result<()> {
             // Whoever asked is gone.
             std::process::exit(1);
         }
-    });
+    };
+    let none = known::make(dir, these, each, ask);
     // The blobs this process kept, written before it ends (not the lists: the store writes those).
     known::flush_blobs();
     // Without what a run's end does (nothing to save, the host's threads).
-    let _ = out.flush();
+    let _ = std::io::stdout().flush();
+    if let Some(why) = none {
+        unanswered(why);
+    }
     std::process::exit(0)
 }
 
@@ -3429,6 +3703,8 @@ abc fp=00000000000000aa
             &[1, 2, 3],
             true,
             &AtomicBool::new(false),
+            &mut Vec::new(),
+            || false,
             |_| {
                 calls += 1;
                 (0, Some("exit code: 0xc0000142".into()), None)
@@ -3454,6 +3730,8 @@ abc fp=00000000000000aa
                 &[1, 2, 3],
                 retry,
                 &AtomicBool::new(false),
+                &mut Vec::new(),
+                || false,
                 |rest| {
                     seen.push(rest.to_vec());
                     runs.next().unwrap()
@@ -3465,6 +3743,339 @@ abc fp=00000000000000aa
             assert_eq!(seen, [vec![1, 2, 3], vec![2, 3], vec![3]]);
             assert_eq!(blamed, [(2, grew.clone())]);
         }
+    }
+
+    /// What each process was given, the pipelines blamed, the pauses and how the worker ended, with processes that end as
+    /// `runs` says.
+    #[allow(clippy::type_complexity)]
+    fn driven(
+        chunk: &[usize],
+        retry: bool,
+        runs: Vec<(usize, Option<String>, Option<usize>)>,
+    ) -> (Drive, Vec<Vec<usize>>, Vec<(usize, String)>, Vec<u64>) {
+        driven_on(chunk, retry, &mut Vec::new(), runs)
+    }
+
+    /// The same for a worker that has passed some over already.
+    #[allow(clippy::type_complexity)]
+    fn driven_on(
+        chunk: &[usize],
+        retry: bool,
+        passed_over: &mut Vec<(usize, String)>,
+        runs: Vec<(usize, Option<String>, Option<usize>)>,
+    ) -> (Drive, Vec<Vec<usize>>, Vec<(usize, String)>, Vec<u64>) {
+        let mut runs = runs.into_iter();
+        let (mut seen, mut blamed, mut waits) = (Vec::new(), Vec::new(), Vec::new());
+        let stop = drive(
+            chunk,
+            retry,
+            &AtomicBool::new(false),
+            passed_over,
+            || false,
+            |rest| {
+                seen.push(rest.to_vec());
+                runs.next().expect("another process than expected")
+            },
+            |n, why| blamed.push((n, why.to_owned())),
+            |d| waits.push(d.as_secs()),
+        );
+        assert_eq!(runs.next(), None, "a process less than expected");
+        (stop, seen, blamed, waits)
+    }
+
+    fn code(of: u32) -> Option<String> {
+        use std::os::windows::process::ExitStatusExt;
+        Some(std::process::ExitStatus::from_raw(of).to_string())
+    }
+
+    /// The card was lost under a process, or there was no memory for it: the pipeline it was at is set aside for the end, and the next process goes on with
+    /// the others.
+    #[test]
+    fn what_a_process_was_at_as_the_card_was_lost_is_set_aside() {
+        for (retry, lost) in [false, true].into_iter().flat_map(|retry| [NoAnswer::CardLost, NoAnswer::NoMemory].map(|lost| (retry, lost))) {
+            let (runs, mut aside) = (vec![(1, code(lost.code()), Some(2)), (2, None, None)], Vec::new());
+            let (stop, seen, blamed, waits) = driven_on(&[1, 2, 3, 4], retry, &mut aside, runs);
+            assert_eq!((stop, seen), (Drive::Done, vec![vec![1, 2, 3, 4], vec![4, 3]]), "{lost:?}, retry {retry}");
+            assert_eq!((blamed.len(), aside), (0, vec![(2, code(lost.code()).unwrap())]), "{lost:?}, retry {retry}");
+            assert!(waits.len() == 1 && waits[0] > 0, "the driver, or the memory, gets a moment: {waits:?}");
+        }
+    }
+
+    /// A card that several processes share: it is lost once the pipeline `bad` was in work for a moment, or by `outside`, and every process at work then
+    /// ends for it, whatever it was at.
+    struct Card {
+        lost: AtomicUsize,
+        bad: Option<usize>,
+        made: Mutex<HashSet<usize>>,
+    }
+
+    impl Card {
+        fn process(&self, rest: &[usize]) -> (usize, Option<String>, Option<usize>) {
+            let begun = self.lost.load(Ordering::SeqCst);
+            for (made, &n) in rest.iter().enumerate() {
+                // (The good ones are slower than the bad one is bad.)
+                let bad = self.bad == Some(n);
+                std::thread::sleep(Duration::from_millis(if bad { 20 } else { 50 }));
+                self.lost.fetch_add(usize::from(bad), Ordering::SeqCst);
+                if self.lost.load(Ordering::SeqCst) != begun {
+                    return (made, code(NoAnswer::CardLost.code()), Some(n));
+                }
+                lock(&self.made).insert(n);
+            }
+            (rest.len(), None, None)
+        }
+    }
+
+    /// Four workers, whose processes lose the card together: only the pipeline that is the cause of it is written down, whoever was at work beside it. And
+    /// where none is, as when another program brings the card down, none is written down.
+    #[test]
+    fn beside_a_pipeline_that_loses_the_card_nobody_else_is_blamed() {
+        for (bad, outside) in [(Some(0), 0), (None, 3)] {
+            let card = Card { lost: AtomicUsize::new(0), bad, made: Mutex::default() };
+            let (blamed, aside, interrupted) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()), AtomicBool::new(false));
+            // (A hundredth of the pauses.)
+            let wait = |pause: Duration| std::thread::sleep(pause / 100);
+            let blame = |n: usize, _: &str| lock(&blamed).push(n);
+            std::thread::scope(|s| {
+                for worker in 0..4 {
+                    let (card, aside, interrupted) = (&card, &aside, &interrupted);
+                    s.spawn(move || {
+                        let lot: Vec<usize> = (0..8).map(|n| worker * 8 + n).collect();
+                        let mut own = Vec::new();
+                        let end = drive(&lot, true, interrupted, &mut own, || false, |rest| card.process(rest), blame, wait);
+                        assert_eq!(end, Drive::Done);
+                        lock(aside).append(&mut own);
+                    });
+                }
+                for _ in 0..outside {
+                    std::thread::sleep(Duration::from_millis(30));
+                    card.lost.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+            });
+            let look = || card.process(&[31]).1;
+            one_by_one(aside.into_inner().unwrap(), true, &interrupted, || false, |rest| card.process(rest), look, blame, || None, wait);
+            assert_eq!(blamed.into_inner().unwrap(), Vec::from_iter(bad));
+            assert_eq!(card.made.into_inner().unwrap(), (0..32).filter(|n| Some(*n) != bad).collect(), "all others are made");
+        }
+    }
+
+    /// What becomes of `aside` with nothing else at work: what each process was given, those blamed, and how often it was looked whether the card is well.
+    /// `ends`: how a process ends at a pipeline, by how many there were before; `well`: what the looks say, one after the other.
+    #[allow(clippy::type_complexity)]
+    fn by_themselves(
+        aside: &[usize],
+        ends: impl Fn(usize, usize) -> Option<String>,
+        well: &[bool],
+        over: impl Fn(usize) -> bool,
+    ) -> (Vec<Vec<usize>>, Vec<usize>, usize) {
+        let (given, mut blamed, mut looks) = (std::cell::RefCell::new(Vec::<Vec<usize>>::new()), Vec::new(), 0);
+        let aside = aside.iter().map(|&n| (n, "lost".to_owned())).collect();
+        let make = |rest: &[usize]| {
+            let before = given.borrow().len();
+            assert!(before < 60, "it goes on for ever");
+            given.borrow_mut().push(rest.to_vec());
+            let bad = rest.iter().enumerate().find_map(|(made, &n)| Some((made, ends(n, before)?, n)));
+            bad.map_or((rest.len(), None, None), |(made, why, n)| (made, Some(why), Some(n)))
+        };
+        let look = || {
+            looks += 1;
+            let well = well.get(looks - 1).copied().unwrap_or(false);
+            if well { None } else { code(NoAnswer::CardLost.code()) }
+        };
+        one_by_one(aside, true, &AtomicBool::new(false), || over(given.borrow().len()), make, look, |n, _| blamed.push(n), || None, |_| ());
+        (given.into_inner(), blamed, looks)
+    }
+
+    /// Nobody is blamed for a lost card unless it was the only pipeline in work, twice, and one that was made before goes well behind that.
+    #[test]
+    fn a_pipeline_is_blamed_for_a_lost_card_only_when_it_was_alone_twice() {
+        let lost = code(NoAnswer::CardLost.code());
+        let over = |bad: usize| (lost.clone(), bad);
+        let ends = |(why, bad): (Option<String>, usize)| move |n: usize, _: usize| why.clone().filter(|_| n == bad);
+        assert_eq!(by_themselves(&[3, 7, 9], ends(over(7)), &[true], |_| false), (vec![vec![3, 7, 9], vec![9], vec![7]], vec![7], 1));
+        // The last and only one, too: no other of them is there to say that the card is well.
+        assert_eq!(by_themselves(&[7], ends(over(7)), &[false, false, true], |_| false), (vec![vec![7], vec![7]], vec![7], 3));
+        // The card is not well: it was that, and none is blamed. What is left is the next start's.
+        let (_, blamed, looks) = by_themselves(&[7], ends(over(7)), &[], |_| false);
+        assert_eq!((blamed.len(), looks), (0, STARTS as usize));
+        // Once only: it was somebody else.
+        let once = |n: usize, before: usize| lost.clone().filter(|_| n == 7 && before == 0);
+        assert_eq!(by_themselves(&[3, 7, 9], once, &[], |_| false), (vec![vec![3, 7, 9], vec![9], vec![7]], vec![], 0));
+        // Nor does the loss of one count for another: 8 loses it once, right behind 7.
+        let both = |n: usize, before: usize| lost.clone().filter(|_| n == 7 || n == 8 && before == 1);
+        let (given, blamed, _) = by_themselves(&[7, 9, 8], both, &[true], |_| false);
+        assert_eq!((given, blamed), (vec![vec![7, 9, 8], vec![8, 9], vec![9], vec![7], vec![8]], vec![7]));
+        // The card is gone for good: there is an end to it.
+        let (given, blamed, _) = by_themselves(&(0..40).collect::<Vec<_>>(), |_, _| lost.clone(), &[], |_| false);
+        assert!(blamed.is_empty() && given.len() <= 2 * STARTS as usize, "{} processes, {blamed:?}", given.len());
+        // It was lost too often in all: nothing more is begun.
+        let (given, blamed, _) = by_themselves(&[1, 7, 9], ends(over(7)), &[true], |processes| processes == 2);
+        assert_eq!((given.len(), blamed.len()), (2, 0));
+        // One the driver crashes on is blamed for that, at once.
+        assert_eq!(by_themselves(&[3, 7, 9], ends((code(0xC000_0005), 7)), &[], |_| false), (vec![vec![3, 7, 9], vec![9]], vec![7], 0));
+    }
+
+    /// One whose replacement is given up there is made as translated in this precompile still, as behind the workers.
+    #[test]
+    fn a_replacement_given_up_at_the_end_is_made_as_translated_at_once() {
+        let (given, given_up) = (std::cell::RefCell::new(Vec::new()), std::cell::RefCell::new(Vec::new()));
+        let make = |rest: &[usize]| {
+            given.borrow_mut().push(rest.to_vec());
+            let crashes = given.borrow().len() == 1;
+            if crashes { (0, code(0xC000_0005), rest.first().copied()) } else { (rest.len(), None, None) }
+        };
+        let aside = vec![(7, "lost".to_owned()), (9, "lost".to_owned())];
+        let (bad, next) = (|n, _: &str| given_up.borrow_mut().push(n), || given_up.borrow_mut().pop());
+        one_by_one(aside, true, &AtomicBool::new(false), || false, make, || None, bad, next, |_| ());
+        assert_eq!(given.into_inner(), [vec![7, 9], vec![9], vec![7]]);
+    }
+
+    /// The player stops it while the pipeline that was made before is looked at: that says nothing of the card, nobody is blamed, and nothing else is begun.
+    #[test]
+    fn a_stop_while_the_card_is_looked_at_ends_it_at_once() {
+        let (interrupted, mut looks, mut waits) = (AtomicBool::new(false), 0, 0);
+        let make = |rest: &[usize]| (0, code(NoAnswer::CardLost.code()), rest.first().copied());
+        let look = || {
+            looks += 1;
+            Some(STOPPED_BY_THE_PLAYER.to_owned())
+        };
+        one_by_one(vec![(7, "lost".to_owned())], true, &interrupted, || false, make, look, |n, _| panic!("{n}"), || None, |_| waits += 1);
+        assert_eq!((looks, waits, interrupted.into_inner()), (1, 2, true), "a wait behind each of the two losses, and no more");
+    }
+
+    /// Too often in all: a worker begins no other process, though its lot is not done.
+    #[test]
+    fn a_worker_ends_in_the_middle_of_its_lot_when_the_card_was_lost_too_often() {
+        let (lost, processes) = (code(NoAnswer::CardLost.code()), std::cell::Cell::new(0));
+        let make = |rest: &[usize]| {
+            processes.set(processes.get() + 1);
+            assert!(processes.get() < 60, "it goes on for ever");
+            (1, lost.clone(), rest.get(1).copied())
+        };
+        let lot: Vec<usize> = (0..40).collect();
+        let end = drive(&lot, true, &AtomicBool::new(false), &mut Vec::new(), || processes.get() >= 3, make, |n, _| panic!("{n}"), |_| ());
+        assert_eq!((end, processes.get()), (Drive::Stop, 3));
+    }
+
+    /// A pipeline there is no memory for, twice by itself, is left to the game and is not kept out of it: it may well be
+    /// made there.
+    #[test]
+    fn a_pipeline_without_memory_is_left_to_the_game() {
+        let short = code(NoAnswer::NoMemory.code());
+        let ends = |n: usize, _: usize| short.clone().filter(|_| n == 2);
+        assert_eq!(by_themselves(&[2, 3], ends, &[], |_| false), (vec![vec![2, 3], vec![3], vec![2]], vec![2], 0), "nobody asks the card");
+        // What is told so gets no line, and is answered.
+        let keys: Vec<String> = ["k0", "k1"].map(str::to_owned).into();
+        let out = Mutex::new(Vec::<u8>::new());
+        let (suspects, struck, fallen) = (HashSet::from(["k1"]), Mutex::new(HashSet::new()), fallen(&|_| None));
+        let strikes_now = Strikes { out: &out, suspects: &suspects, struck: &struck, fallen: &fallen };
+        let (answered, state) = (Mutex::new(HashSet::new()), Mutex::new((Vec::new(), 0, 0)));
+        let blame = blamer(&keys, &strikes_now, None, &answered, &state);
+        blame(0, &short.unwrap());
+        blame(1, &code(NoAnswer::CardLost.code()).unwrap());
+        drop(blame);
+        assert_eq!(String::from_utf8(out.into_inner().unwrap()).unwrap(), "k1 exit code: 0x887a0005 (twice)\n");
+        assert_eq!(answered.into_inner().unwrap(), HashSet::from([0, 1]));
+        assert_eq!(struck.into_inner().unwrap(), HashSet::from([1]));
+    }
+
+    /// Several of the first ones lose it, one behind the other: one from the end of the lot is made in between, so that the
+    /// card is known to be well, and the worker comes to its end.
+    #[test]
+    fn several_that_lose_the_card_one_behind_the_other_do_not_stop_the_worker() {
+        let chunk: Vec<usize> = (0..12).collect();
+        for bad in [vec![0, 1, 2, 3], vec![0, 1, 2, 3, 11]] {
+            let (mut made, mut passed_over, mut processes) = (HashSet::<usize>::new(), Vec::new(), 0);
+            let stop = drive(
+                &chunk,
+                true,
+                &AtomicBool::new(false),
+                &mut passed_over,
+                || false,
+                |rest| {
+                    processes += 1;
+                    assert!(processes < 60, "it goes on for ever");
+                    let well = rest.iter().take_while(|n| !bad.contains(n)).count();
+                    made.extend(&rest[..well]);
+                    match rest.get(well) {
+                        Some(&at) => (well, code(NoAnswer::CardLost.code()), Some(at)),
+                        None => (well, None, None),
+                    }
+                },
+                |n, _| panic!("{n} is blamed beside others"),
+                |_| (),
+            );
+            assert_eq!((stop, made.len()), (Drive::Done, chunk.len() - bad.len()), "{bad:?}");
+            passed_over.sort_unstable();
+            assert_eq!(passed_over.iter().map(|(n, _)| *n).collect::<Vec<_>>(), bad, "each once");
+        }
+    }
+
+    /// A card that stays lost: the worker ends after a few processes, and nothing is said against any pipeline.
+    #[test]
+    fn a_card_that_stays_lost_ends_the_worker_and_no_pipeline_is_noted() {
+        let chunk: Vec<usize> = (0..40).collect();
+        let runs = [0, 39, 38, 37, 36].map(|at| (0, code(0x887A_0005), Some(at))).to_vec();
+        let (stop, seen, blamed, _) = driven(&chunk, true, runs);
+        assert_eq!((stop, seen.len()), (Drive::Stop, STARTS as usize));
+        assert!(blamed.is_empty(), "{blamed:?}");
+        // No device at all: the process ends before it began one.
+        for retry in [true, false] {
+            let runs = vec![(0, code(leonida_gpu::refusal::EXIT as u32), None); STARTS as usize];
+            let (stop, _, blamed, _) = driven(&chunk, retry, runs);
+            assert_eq!((stop, blamed.len()), (Drive::Stop, 0), "retry {retry}");
+        }
+    }
+
+    /// Several processes lose the card at the same moment: that is one time, and there is an end to them.
+    #[test]
+    fn a_precompile_ends_when_the_card_is_lost_too_often() {
+        let mut now = Instant::now();
+        // The same for want of memory: where a process finds none every half minute, nothing comes of it.
+        for (why, other) in [(NoAnswer::CardLost, NoAnswer::NoMemory), (NoAnswer::NoMemory, NoAnswer::CardLost)] {
+            let mut lost = Lost::default();
+            for time in 1..=Lost::MOST {
+                assert!(!lost.is_too_often(), "{time}");
+                for _ in 0..16 {
+                    lost.note(why, now);
+                    now += Duration::from_millis(100);
+                }
+                assert_eq!((lost.times_of(why), lost.times_of(other)), (time, 0));
+                now += Lost::ONE;
+            }
+            assert!(lost.is_too_often() && lost.why == Some(why));
+            // One after the other without a pause has an end too.
+            let mut lost = Lost::default();
+            for _ in 0..=Lost::MOST * 30 {
+                lost.note(why, now);
+                now += Duration::from_secs(1);
+            }
+            assert!(lost.is_too_often());
+        }
+        // Each has its own count.
+        let mut lost = Lost::default();
+        for why in [NoAnswer::NoMemory, NoAnswer::CardLost].repeat(Lost::MOST as usize - 1) {
+            lost.note(why, now);
+            now += Lost::ONE;
+        }
+        assert!(!lost.is_too_often());
+        assert_eq!((Lost::MOST, Lost::ONE.as_secs(), STARTS), (20, 30, 5), "as the documentation says");
+    }
+
+    /// What was left undone, in words, and when it is no failure: with a tenth of the work done and kept, the next start
+    /// has less to do, so that there is an end to them.
+    #[test]
+    fn a_precompile_that_went_on_is_no_failure() {
+        let short = |made, unkept, why| Short { unmade: 1_000 - made, unkept, planned: 1_000, made, why };
+        assert!(short(100, 0, Some(NoAnswer::CardLost)).went_on() && short(999, 0, None).went_on());
+        assert!(!short(99, 0, Some(NoAnswer::CardLost)).went_on() && !Short::default().went_on());
+        // A store that failed is one, but not where the card was lost under it: what was made is there, each process keeps its own.
+        assert!(!short(900, 1, None).went_on() && short(900, 1, Some(NoAnswer::CardLost)).went_on());
+        let left = "900 planned pipelines were not made and 0 were not kept as blobs";
+        assert_eq!(short(100, 0, None).to_string(), left);
+        assert_eq!(short(100, 0, Some(NoAnswer::CardLost)).to_string(), format!("the graphics card was lost: {left}"));
+        assert_eq!(short(100, 0, Some(NoAnswer::NoMemory)).to_string(), format!("the PC ran out of memory: {left}"));
     }
 
     #[test]
@@ -3485,6 +4096,8 @@ abc fp=00000000000000aa
             &[1, 2, 3, 4],
             true,
             &AtomicBool::new(false),
+            &mut Vec::new(),
+            || false,
             |rest| {
                 seen.push(rest.to_vec());
                 runs.next().unwrap()
@@ -3506,6 +4119,8 @@ abc fp=00000000000000aa
             &[7, 8],
             false,
             &AtomicBool::new(false),
+            &mut Vec::new(),
+            || false,
             |_| runs.next().unwrap(),
             |n, _| blamed.push(n),
             |_| panic!("no pause"),
@@ -3528,6 +4143,8 @@ abc fp=00000000000000aa
                 &[7, 8, 9],
                 retry,
                 &AtomicBool::new(false),
+                &mut Vec::new(),
+                || false,
                 |_| {
                     calls += 1;
                     (0, Some(interrupted.clone()), at)
@@ -3554,6 +4171,8 @@ abc fp=00000000000000aa
                 &[7, 8, 9],
                 retry,
                 &AtomicBool::new(false),
+                &mut Vec::new(),
+                || false,
                 |_| runs.next().unwrap(),
                 |n, why| blamed.push((n, why.to_owned())),
                 |_| panic!("no pause"),
@@ -3578,6 +4197,8 @@ abc fp=00000000000000aa
                 &[7, 8, 9],
                 retry,
                 &interrupted,
+                &mut Vec::new(),
+                || false,
                 |_| (0, Some(ended(0xC000_013A)), Some(7)),
                 |n, _| panic!("retry {retry}: {n} blamed"),
                 |_| panic!("retry {retry}: a pause"),
@@ -3589,6 +4210,8 @@ abc fp=00000000000000aa
                 &[10, 11],
                 retry,
                 &interrupted,
+                &mut Vec::new(),
+                || false,
                 |_| panic!("retry {retry}: a process was started for a new chunk"),
                 |n, _| panic!("retry {retry}: {n} blamed"),
                 |_| panic!("retry {retry}: a pause"),
@@ -3601,6 +4224,8 @@ abc fp=00000000000000aa
                 &[7, 8, 9],
                 retry,
                 &interrupted,
+                &mut Vec::new(),
+                || false,
                 |_| {
                     calls += 1;
                     interrupted.store(true, Ordering::Relaxed);
@@ -3820,6 +4445,8 @@ d x
                     &[7, 8, 9],
                     retry,
                     &interrupted,
+                    &mut Vec::new(),
+                    || false,
                     |rest| {
                         started += 1;
                         if started > 1 {
@@ -3892,6 +4519,19 @@ d x
             // How a process ends that was interrupted (STATUS_CONTROL_C_EXIT), or that crashed.
             "interrupt" => std::process::exit(0xC000_013A_u32 as i32),
             "crash" => std::process::exit(0xC000_0005_u32 as i32),
+            "lost" => unanswered(NoAnswer::CardLost),
+            // Several threads, as the store has them: two of three are not done when it crashes.
+            "in-hand" => {
+                println!("at 9\nat 10\nmade 9 1.00 1");
+                std::io::stdout().flush().unwrap();
+                std::process::exit(0xC000_0005_u32 as i32)
+            }
+            "no-memory" => unanswered(NoAnswer::NoMemory),
+            // Rust's own end where an allocation fails.
+            "allocation" => {
+                eprintln!("memory allocation of 1048576 bytes failed");
+                std::process::exit(0xC000_0409_u32 as i32)
+            }
             "inherited" => {
                 #[expect(
                     clippy::zombie_processes,
@@ -4009,6 +4649,26 @@ d x
         assert!((1..GB).contains(&own) && free > 0 && commit > 0, "{own} {free} {commit}");
     }
 
+    /// A process whose card is lost, or that finds no memory, ends in a way the one that waits for it knows.
+    #[test]
+    fn a_process_that_cannot_answer_says_why_by_its_end() {
+        for (mode, of) in [("lost", NoAnswer::CardLost), ("no-memory", NoAnswer::NoMemory)] {
+            let (made, why) = run_fixture(mode, Duration::from_secs(20));
+            let why = why.expect("it ended badly");
+            assert_eq!((made, NoAnswer::ended(&why)), (1, Some(of)), "{mode}: {why}");
+        }
+    }
+
+    /// Rust's word for a failed allocation is believed only where the PC had little memory, as a driver's is: one that asked for a senseless amount has the
+    /// pipeline to blame.
+    #[test]
+    fn a_failed_allocation_is_want_of_memory_only_where_the_pc_had_little() {
+        let status = "exit code: 0xc0000409";
+        let of = |says, short| NoAnswer::ended(&end_of(status, says, || short));
+        assert_eq!([of(true, true), of(true, false), of(false, true)], [Some(NoAnswer::NoMemory), None, None]);
+        assert_eq!(end_of(status, true, || false), status, "as any other end");
+    }
+
     #[test]
     fn silent_child_still_times_out() {
         assert_eq!(
@@ -4107,10 +4767,12 @@ d x
         assert_eq!(planned(&learned, &done, &none, &none, &none, true, false), [0, 1, 2, 3, 4, 5]);
         assert_eq!(planned(&learned, &done, &HashSet::from(["k4"]), &none, &none, false, false), [3, 5]);
         // Leonida (this base): a pipeline that ended a process once (unmarked in `warm-bad.txt`) is made again, with `--used`
-        // too where earlier runs never drew with it; marked made, it is not.
+        // too where earlier runs never drew with it; and marked made as well, for it may have ended the process that kept its
+        // blob, and only another try lets it out of the list. Nor does its name do for it.
         let suspect = HashSet::from(["k4", "k1"]);
-        assert_eq!(planned(&learned, &done, &none, &suspect, &none, false, false), [3, 4, 5]);
-        assert_eq!(planned(&learned, &done, &none, &suspect, &HashSet::from(["k5"]), false, true), [5, 4]);
+        assert_eq!(planned(&learned, &done, &none, &suspect, &none, false, false), [1, 3, 4, 5]);
+        assert_eq!(planned(&learned, &done, &none, &suspect, &HashSet::from(["k5"]), false, true), [5, 1, 4]);
+        assert_eq!(["k1", "k2"].map(|key| goes_by_name(key, &suspect, None)), [false, true]);
         assert_eq!(planned(&learned, &done, &none, &none, &HashSet::from(["k5"]), false, true), [5]);
     }
 
@@ -4241,6 +4903,8 @@ d x
                 &[1, 2, 3],
                 retry,
                 &AtomicBool::new(false),
+                &mut Vec::new(),
+                || false,
                 |_| {
                     tries += 1;
                     not_started(io::Error::other("the commit limit is reached"))
@@ -4405,21 +5069,20 @@ d x
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Leonida (this base, review M1/M2): a precompile clears what it answered and what is marked made (earlier
-    /// precompiles' marks among them: a suspect made by one stopped before its tidy), never a pipeline that ended a
+    /// Leonida (this base, review M1/M2): a precompile clears what it answered (not what is only marked made: that may be a
+    /// mark of before it ended the process that kept its blob), never a pipeline that ended a
     /// process in it, even one marked made before (`--again`, or the blobs folder gone). Were its own strikes cleared,
     /// none would ever reach a second end, and the game would make a real crash of the compiler.
     #[test]
     fn a_precompile_never_clears_what_it_struck() {
-        let made = HashSet::from(["m", "x"]);
         let struck = HashSet::from(["s", "x"]);
-        let cleared = cleared(["a", "s"], &made, &struck);
-        assert_eq!(cleared, HashSet::from(["a", "m"]));
+        let cleared = cleared(["a", "s"], &struck);
+        assert_eq!(cleared, HashSet::from(["a"]));
     }
 
     /// Leonida (this base, review minors): at its end a precompile takes out of `warm-bad.txt` the first-end lines of
-    /// what it answered (k0) and of what is marked made (k2), never of what ended a process in it (k1: answered too,
-    /// and marked made by an earlier precompile), nor of what it did not answer (k3), nor of a learned pipeline while
+    /// what it answered (k0), never of what ended a process in it (k1: answered too,
+    /// and marked made by an earlier precompile), nor of what it did not answer (k3; k2, marked made before: this precompile was stopped before it tried it), nor of a learned pipeline while
     /// the learned list is left out (k9: nothing made it); an unknown one (k8) goes. It gives what ended a process.
     #[test]
     fn a_precompile_settles_its_strikes_in_warm_bad() {
@@ -4433,12 +5096,11 @@ d x
         )
         .unwrap();
         let (answered, struck) = (HashSet::from([0, 1]), HashSet::from([1]));
-        let made = HashSet::from(["k1", "k2"]);
-        let struck = settle_strikes(&bad, None, &keys, &learned_out, &answered, &struck, &made);
+        let struck = settle_strikes(&bad, None, &keys, &learned_out, &answered, &struck);
         assert_eq!(struck, HashSet::from(["k1"]));
         assert_eq!(
             std::fs::read_to_string(&bad).unwrap(),
-            "k1 exit code: 1\nk3 exit code: 1\nk9 exit code: 1\nk1 exit code: 0xc0000005 (twice)\n"
+            "k1 exit code: 1\nk2 exit code: 1\nk3 exit code: 1\nk9 exit code: 1\nk1 exit code: 0xc0000005 (twice)\n"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4499,7 +5161,7 @@ d x
         drop(blame);
         let mut struck = lock(&struck).clone();
         struck.extend(lock(&fallen.of).iter().filter(|(_, of)| !of.made).map(|(&n, _)| n));
-        settle_strikes(bad, fp, &keys, &[], &lock(&answered), &struck, &HashSet::new());
+        settle_strikes(bad, fp, &keys, &[], &lock(&answered), &struck);
         assert!(lock(&fallen.todo).is_empty());
         tried
     }
@@ -4871,6 +5533,57 @@ d x
         std::process::exit(0xC000_0005_u32 as i32);
     }
 
+    /// What a process had in hand when it crashed: what it had begun and not told the end of.
+    #[test]
+    fn what_a_process_had_in_hand_is_known_when_it_crashes() {
+        let process = fixture_command("in-hand").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let (at, begun) = (AtomicUsize::new(NO_PIPELINE), Mutex::default());
+        let watch = Watch { quiet_limit: Duration::from_secs(60), deadline: None, grows: true, at: &at, begun: &begun };
+        let (made, ended) = collect_child_at(process, 4, &watch, |_, _, _| ());
+        assert_eq!((made, ended), (2, code(0xC000_0005)));
+        let mut begun: Vec<usize> = begun.into_inner().unwrap().into_iter().collect();
+        begun.sort_unstable();
+        assert_eq!(begun, [8, 10]);
+    }
+
+    /// The process of [`a_making_process_ends_with_what_left_it_without_an_answer`].
+    #[test]
+    fn makes_and_ends_fixture() {
+        let Some(dir) = std::env::var_os("LEONIDA_TEST_MAKES") else { return };
+        println!();
+        let lost = std::env::var_os("LEONIDA_TEST_MAKES_LOST").is_some();
+        makes_and_ends(Path::new(&dir), &[0, 1], |_| lost.then_some(NoAnswer::CardLost));
+    }
+
+    /// A process that makes pipelines, as the precompile starts it, but for the device: its two cannot be made, for the book names programs that are nowhere.
+    /// Where the card is lost over the first, nothing is told of it, the second is not begun, and its end says why. Else both are answered.
+    #[test]
+    fn a_making_process_ends_with_what_left_it_without_an_answer() {
+        let dir = strikes_dir("makes");
+        // (A key, one program of the first stage by its hash, no graphics state.)
+        let record = |key: u8| [&(16u32 + 1 + 33 + 1).to_le_bytes()[..], &[key; 16], &[1, 0], &[key; 32], &[0]].concat();
+        std::fs::write(dir.join("known-pipelines.bin"), [record(1), record(2)].concat()).unwrap();
+        std::fs::write(dir.join("known-shaders.bin"), []).unwrap();
+        assert_eq!(known::keys(&dir).len(), 2);
+        for lost in [true, false] {
+            let mut process = Command::new(std::env::current_exe().unwrap());
+            process.args(["--exact", "warm::tests::makes_and_ends_fixture", "--nocapture"]).env("LEONIDA_TEST_MAKES", &dir);
+            if lost {
+                process.env("LEONIDA_TEST_MAKES_LOST", "1");
+            }
+            let process = process.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+            let (at, mut told) = (AtomicUsize::new(NO_PIPELINE), Vec::new());
+            let (_, ended) = collect_child_quiet_at(process, 2, Duration::from_secs(60), &at, |n, _, came| told.push((n, came)));
+            let at = at.into_inner();
+            if lost {
+                assert_eq!((told, ended.as_deref().and_then(NoAnswer::ended), at), (vec![], Some(NoAnswer::CardLost), 0), "{ended:?}");
+            } else {
+                assert_eq!((told, ended, at), (vec![(0, 0), (1, 0)], None, NO_PIPELINE));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_crash_after_a_record_that_cannot_be_made_is_blamed_right() {
         for retry in [false, true] {
@@ -4880,6 +5593,8 @@ d x
                 &[7, 8, 9],
                 retry,
                 &AtomicBool::new(false),
+                &mut Vec::new(),
+                || false,
                 |rest| {
                     started += 1;
                     if started > 1 {
