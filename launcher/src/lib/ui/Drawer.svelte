@@ -9,6 +9,7 @@
   const titleId = `${uid}-title`
 
   let panel: HTMLElement | undefined = $state()
+  let body: HTMLElement | undefined = $state()
   let opener: HTMLElement | null = null
   let wasOpen = false
 
@@ -29,20 +30,40 @@
     return visibility !== 'hidden' && visibility !== 'collapse'
   }
 
-  // Opening takes the focus into the drawer; closing gives it back to what had it (the control that opened it).
+  // Opening takes the focus into the drawer; closing gives it back to what had it (the control that opened it). The body
+  // takes it, at its top: Page Down and the arrows then scroll it while no control in it has the focus.
   // `preventScroll`: the drawer waits off to the right of the frame. The frame clips with `overflow: clip`, which no
   // focus() can scroll, but a browser without `clip` falls back to `overflow: hidden`, which a focus() can scroll: the
   // whole interface would jump left by the drawer's width, and stay there once it closed.
   $effect(() => {
     if (open && !wasOpen) {
       opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
-      panel?.focus({ preventScroll: true })
+      if (body) body.scrollTop = 0
+      body?.focus({ preventScroll: true })
     } else if (!open && wasOpen) {
       if (opener?.isConnected) opener.focus({ preventScroll: true })
       opener = null
     }
     wasOpen = open
   })
+
+  /** Room left between a control brought into view and the body's edge: its focus ring. */
+  const RING = 8
+
+  /**
+   * Focuses a control the Tab wrap goes to and brings it into view in the body alone: `focus()` without `preventScroll`
+   * and `scrollIntoView()` scroll the frame around the drawer as well. The rects are in the window's pixels, the body
+   * scrolls by its own, which the frame's zoom sets apart.
+   */
+  function goTo(control: HTMLElement): void {
+    control.focus({ preventScroll: true })
+    if (!body?.contains(control)) return
+    const box = body.getBoundingClientRect()
+    const at = control.getBoundingClientRect()
+    const zoom = box.height / body.offsetHeight || 1
+    if (at.top < box.top) body.scrollTop -= (box.top - at.top) / zoom + RING
+    else if (at.bottom > box.bottom) body.scrollTop += (at.bottom - box.bottom) / zoom + RING
+  }
 
   function onwindowkeydown(event: KeyboardEvent): void {
     // Escape that a control inside (a select's list, a key capture) already used does not close the drawer as well.
@@ -66,10 +87,10 @@
     const beforeFirst = outside && !!(first.compareDocumentPosition(here) & Node.DOCUMENT_POSITION_PRECEDING)
     if (event.shiftKey && (here === first || here === panel || beforeFirst)) {
       event.preventDefault()
-      last.focus({ preventScroll: true })
+      goTo(last)
     } else if (!event.shiftKey && (here === last || afterLast)) {
       event.preventDefault()
-      first.focus({ preventScroll: true })
+      goTo(first)
     }
   }
 </script>
@@ -94,7 +115,9 @@
     <svg viewBox="0 0 14 14" aria-hidden="true"><path d="M1 1l12 12M13 1L1 13" /></svg>
   </button>
   <h3 id={titleId}>{title}</h3>
-  {@render children()}
+  <div class="body" tabindex="-1" bind:this={body}>
+    {@render children()}
+  </div>
 </div>
 
 <style>
@@ -120,7 +143,7 @@
     z-index: 8;
     display: flex;
     flex-direction: column;
-    padding: var(--drawer-pad);
+    padding: var(--drawer-top) 0 0;
     background: var(--surface-drawer);
     box-shadow: var(--shadow-drawer);
     transform: translateX(105%);
@@ -143,6 +166,24 @@
     font-size: var(--fs-drawer-title);
     letter-spacing: var(--tracking-drawer-title);
     margin-bottom: 4px;
+    padding: 0 var(--drawer-pad);
+  }
+  /* The frame clips what is taller than the window: the content scrolls here, under the title and the close button. The
+     room at the right and at the foot is inside, so that the scroll bar (8px, base.css) stands at the drawer's edge. */
+  .body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    padding: 0 calc(var(--drawer-pad) - 8px) var(--drawer-pad) var(--drawer-pad);
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-gutter: stable;
+    outline: none;
+  }
+  .body > :global(*) {
+    flex: none;
   }
   .close {
     position: absolute;
