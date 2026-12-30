@@ -28,7 +28,8 @@ const ENDED: usize = 1;
 const PROGRAM: usize = 2;
 /// Programs have numbers from here on; below are the kinds of our own work ([`super::clock`]).
 const FIRST: u32 = 16;
-const OURS: [&str; 7] = ["", "the way back to the layouts between lists", "copies", "clears", "lists of our own", "structures for rays", "rows for the title's processor"];
+const OURS: [&str; 8] =
+    ["", "the way back to the layouts between lists", "copies", "clears", "lists of our own", "structures for rays", "rows for the title's processor", "dots taken out of traced fog"];
 /// So many lists the card stood in are told of, and so many programs of each, the last begun first.
 const TOLD: usize = 6;
 const NAMES: usize = 40;

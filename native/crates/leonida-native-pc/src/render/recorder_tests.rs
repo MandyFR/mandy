@@ -12,7 +12,7 @@ use super::super::pipelines::Pipelines;
 use super::super::pipelines::tests::compiled;
 use super::super::records::Says;
 use super::super::resources::tests as api;
-use super::super::testgpu::Gpu;
+use super::super::testgpu::{Gpu, committed};
 use super::super::textures::{DEPTH, TARGET, UNORDERED};
 use super::*;
 

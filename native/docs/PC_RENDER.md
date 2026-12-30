@@ -1091,7 +1091,7 @@ of the line of counts and the engine's light stays.
 ## Filters of our own
 
 `smooth.rs`, after another port's filters. Two of the engine's steps make a picture of a few rays a frame and lean on the frames before for the rest. Ours run
-right behind them, over what they wrote, in a list by itself (`Recorder::aside`). Whatever is not as it has to be (a texture that is not found, another
+right behind them, over what they wrote, in a list by itself (`Recorder::aside`; one stays in the engine's, see there). Whatever is not as it has to be (a texture that is not found, another
 size or format, a camera that is none) leaves the engine's picture as it is, and the log says once why. Both are off until the player asks, but for lone dots in the fog of RX 9000 cards, which go by themselves (F1) and count
 at once.
 
@@ -1105,6 +1105,24 @@ at once.
   distance, as above). Where none is, as on a leaf or a wire, its light is only no brighter than the brightest of the eight: a dot there that is wrong in
   another way stays. Without the depth a dot beside the edge of a wall stayed as bright as the fog behind it, and something small before the fog got that fog.
   A lamp's light less than about four points wide goes with the dots (`LEONIDA_NATIVE_RENDER_FOG_DOTS`).
+* **Dots in the fog as it is traced** (`smooth/dots.rs`, `fog_dots.hlsl`), on RX 9000 cards alone. By the time the filter above runs, the engine has
+  spread each traced point over those around it and keeps the picture that comes of it for the next frame. This one goes before that: behind
+  `c7feccae4e01e454`, the last of the 32 programs that trace the light of the sun and the sky (it was so in every frame that was captured), before the lamps'
+  light is added and before the frame's fog is put together from what was traced. It looks at the first four by two points of each tile of 8 by 4 and writes no other: one that is more than eight times as
+  blue, by its green, as every one of the 16 points around those eight gets the light, and what is seen through it, of the one of them that is as far away.
+  The same for the part of the fog before glass. It runs in the engine's own list (`Recorder::behind`): there is no list more and no change of layout. Other
+  cards have neither the pipeline nor the call.
+  *What it mends* is the traced picture, and with it the frame's fog and the one the engine keeps of that. *What it does not*: what the same programs write
+  beside it at such a point, which is the light in the volume that glass and particles read (`e10bafd88a7467ad` blends it with the frame's before), the
+  point's motion, and two sums by which the lamps' programs choose their steps. Whether the fault reaches those is not known; without this it was no better.
+  *What it can take that is real*: what is very small and has hardly any green, blue or violet or pink, if all of it lies in those four by two points (32 by
+  16 pixels of a picture 3840 wide where 480 points are traced across) and it is that much bluer than the fog around. Of the 32 places in a tile a spot of one
+  point is lost in 8, one of two by two in 3, one of four by two in 1, so it may come and go as the camera moves. A larger one stays to the bit, and so does
+  light that fades out over half a point or more (but for the picture's first row, above which there is nothing). No lamp is in the picture yet: there are the sun, the sky and the light around, and boxes of fog. A police
+  car's light, a neon sign and the cones of spotlights are added behind it.
+  *Where it does not run*: the engine can also trace all of its fog at once, without kinds of tiles (`b2711644ca5566cc`; not seen in a game here). Then the
+  filter above is the only one, and the log says so once; it also says if one of the 32 comes behind the one that was the last.
+  Not tried on a Radeon: no card here makes the dots (`LEONIDA_NATIVE_RENDER_FOG_DOTS_TRACED`).
 * **What water mirrors** (`smooth/water.rs`, `water_gather.hlsl`). The engine sends one ray for each four points of water and blends the frames before over
   them (`9a33a94e28209a2f`). Ours takes for each point the rays around it that fit the slope of its own wave, and its own light of the frames before from
   where that wave was, held to what the rays around it say. The camera of the frame before stands in the engine's constants (at 0x1a0). Two pictures of 8
@@ -1121,7 +1139,9 @@ One more goes **before** a step of the engine's, and is on:
   after 1800 frames without. The log's line "double glass" says how often it looked and how often there was some. `LEONIDA_NATIVE_GLASS_PANES=0`: as the engine draws it.
 
 What they take of the card at 2560x1440 (`what_the_filters_cost`, a measurement to run by name): 0.04 ms for fog, 0.05 ms for a picture without water, 1.1 ms
-where all of it is water. Neither has been looked at in the game yet.
+where all of it is water. Taking the dots out of the traced fog
+(`what_taking_the_dots_out_costs`, both pictures, RTX 3090, driver 621.40): 0.06 ms at 480x270, 0.09 at 640x360, 0.21 at 960x540; what it
+costs an RX 9000 card, the only ones that have it, was not measured. None of them has been looked at in the game yet.
 
 ## Copies
 
@@ -1545,7 +1565,8 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_RAY_SCENE_REST=0` | with ray tracing off the engine still prepares its scene for the rays in every frame |
 | `LEONIDA_NATIVE_REPORT_SPREAD=0` | the lines of the log are all made in one frame of 300 |
 | `LEONIDA_NATIVE_GLASS_PANES=0` | each pane of double glass keeps its own direction, and what they mirror jumps where they are not parallel; without this both get one (`smooth/panes.rs`) |
-| `LEONIDA_NATIVE_RENDER_FOG_DOTS` | `0`, `1`: a point of the fog stays as the engine makes it, or is no brighter or darker than all those three points around it that are about as far away; by itself `1` on Radeon RX 9000 cards under Windows, where one point of each block of 8 by 4 comes out too bright and blue, `0` on every other card. The cause is not known (`smooth/fog.rs`) |
+| `LEONIDA_NATIVE_RENDER_FOG_DOTS` | `0`, `1`: a point of the fog stays as the engine makes it, or is no brighter or darker than all those three points around it that are about as far away; by itself `1` on Radeon RX 9000 cards under Windows, where one point of each block of 8 by 4 comes out too bright and blue, `0` on every other card. The cause is not known (`smooth/fog.rs`). It also decides for the next line, unless that is set |
+| `LEONIDA_NATIVE_RENDER_FOG_DOTS_TRACED` | `0`, `1`: points that are far too blue are taken out of the fog right where it is traced, or not, whatever the line above says; by itself as that one: on RX 9000 cards under Windows alone (`smooth/dots.rs`) |
 | `LEONIDA_NATIVE_FOG_FILTER=1` | the pattern in fog and smoke is evened out (`smooth/fog.rs`) |
 | `LEONIDA_NATIVE_WATER_FILTER=1` | what water mirrors is gathered from its rays (`smooth/water.rs`) |
 | `LEONIDA_NATIVE_WHAT_LIMITS_FPS=1` | the panel that says what limits the frames (F2) is there from the start |
