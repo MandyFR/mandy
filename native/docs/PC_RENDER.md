@@ -933,6 +933,22 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
     (The longest of 1,043 pipelines that players' draws waited for was there after 3.3 seconds.)
     After 30 crashes, or three in a row that brought nothing, it is over, and the next start goes on there. Only an end by an error of
     Windows' (0xc...) is a crash; one that was ended from outside is none.
+  * **When the compiler does not come back** from a pipeline, nobody can stop it but by ending its process, and the step stood still at the last few for good
+    (`stuck.rs`). There are two cases. For five minutes the process, all threads together, takes less than a second of the processor while something is being
+    made: then no compiler is at work, on however slow a PC. That counts as a crash (0xc00000b5): the pipeline is made alone, and goes on the list if it ends
+    so again. With more than three such pipelines the step is over, and the next start goes on.
+    Or the driver works. Then nobody can tell one that goes round for ever from a slow PC, so such a pipeline never goes on the list. As long as others are
+    done beside it, it is waited for. When none at all was done for 46 minutes, the process ends (0xc0000120), and what was in hand is the game's: it counts as
+    what cannot be made here, no draw waits for it, the driver may take as long as it wants, and once it is there it is kept. (The longest a driver was ever
+    seen to take over one is 924 seconds, with Vulkan; with Direct3D it was 37, and 15 in this step. 46 minutes are three times the longest.)
+    When others have all processors, the process that compiles takes nothing either. So a look that comes late (the one who looks has the same rank as those
+    who compile) is not counted as rest.
+    Meanwhile nobody sits before a bar that stands still: when nothing was made for two minutes, the window says that the driver is at the same one, for
+    how long, and that one need not wait, for what is done is kept. It opens then also where the launcher shows the bar, which has no button to play without
+    the rest. When it stood still for two hours in all, with one more done now and then, the game begins without the rest, as with that button.
+    And after those two minutes what is being made is written into `slow.txt` beside the blobs, by name and programs: whether the player goes, the launcher ends
+    it all or the power fails, the next start does not stand at the same place. It leaves those to the game and makes all others. The list is for one driver, as
+    `broken.txt` is; but the game may make what is on it, and what is done after all is kept.
   * **When the card is lost** (Windows starts its driver again, or another program brings it down) nothing can be made any more, and every pipeline that is
     left fails at once. Up to 2.2.4 those counted as ones that cannot be made: the step said that all was compiled, no later start looked again, and they
     were compiled in play until another driver came. Now the process ends (0x887a0005), also while it still looks for what is missing, as it does where

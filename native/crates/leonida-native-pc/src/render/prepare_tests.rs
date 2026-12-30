@@ -6,6 +6,13 @@ use crate::render::pack::{name, tests::{pack as pack_of, real}};
 use crate::render::pipelines::tests::compiled as program;
 use crate::render::testgpu::Gpu;
 
+/// (Without a list of what the driver takes too long over: most have nothing to do with it.)
+fn by_another(other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(bool, Vec<String>), String> {
+    super::by_another(other, None, look)
+}
+
+/// `1`: the test in which others have every processor is run as well.
+const EVERY_PROCESSOR: &str = "LEONIDA_NATIVE_TEST_EVERY_PROCESSOR";
 /// The other process of [`another_process_compiles_what_is_missing`]: its folder.
 const OTHER: &str = "LEONIDA_NATIVE_TEST_COMPILES";
 
@@ -97,6 +104,43 @@ fn both_see_the_same_sheet() {
     let read = one.names();
     assert_eq!(read, many[..read.len()]);
     assert_eq!(read.len(), (16 << 10) / (many[0].len() + 1));
+}
+
+/// Each process that ends because the driver waits for good costs five minutes. Three of either kind are followed by another, whatever they find.
+#[test]
+fn a_driver_that_never_comes_back_does_not_take_all_day() {
+    let mut runs = Runs::default();
+    // Beside others, and then alone.
+    assert_eq!([false, true, false, true, false, true, false].map(|alone| runs.stood(alone)), [true, true, true, true, true, true, false]);
+    // Several at once, and then each alone.
+    let mut runs = Runs::default();
+    assert_eq!([false, true, true, true, true].map(|alone| runs.stood(alone)), [true, true, true, true, false]);
+}
+
+/// Where nothing more is made for two minutes, the player is told so, and for how long; not while it is only looked at what is missing, nor behind the last.
+#[test]
+fn one_that_takes_very_long_is_noticed() {
+    let mut stands = Stands::default();
+    let mut at = |s: u32, missing, made| stands.at(Far { looked: 9, missing, made, work: 9, done: made }, f64::from(s)).map(|s| s.as_secs());
+    assert_eq!([at(0, 0, 0), at(500, 0, 0), at(600, 7, 0), at(719, 7, 0)], [None; 4]);
+    assert_eq!([at(720, 7, 0), at(4_000, 7, 0)], [Some(120), Some(3_400)]);
+    assert_eq!([at(4_001, 7, 6), at(4_120, 7, 6), at(4_121, 7, 6), at(4_122, 7, 7), at(9_000, 7, 7)], [None, None, Some(120), None, None]);
+}
+
+/// A driver that finishes one more every forty minutes is not waited for all day: when it stood still for two hours in all, the step ends as if the player had
+/// said so. A slow PC on which one after the other is done never comes to that.
+#[test]
+fn a_step_that_stands_still_for_two_hours_in_all_is_over() {
+    let far = |made| Far { looked: 900, missing: 900, made, work: 900, done: made };
+    let ends = |each: u32| {
+        let mut stands = Stands::default();
+        (0..12 * 3_600).find(|&s| {
+            stands.at(far(s / each), f64::from(s));
+            stands.is_enough()
+        })
+    };
+    assert_eq!([ends(2_400), ends(7_300)], [Some(7_200); 2]);
+    assert_eq!(ends(100), None, "never still for long");
 }
 
 /// Nobody knows how fast this PC is: nothing is said in the first half minute ("over an hour" was, of twelve minutes), then the time goes by all of it
@@ -469,8 +513,9 @@ fn whoever_comes_later_waits_for_the_lock() {
 /// on the list, and the next start does not come near them. (Programs of our own: the game's are not needed.)
 #[test]
 fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
-    use crate::render::broken::tests::{CRASHES, LOSES, LOST, ONCE, REFUSES, TAKEN, crash_on_purpose, lose_the_card_on_purpose};
+    use crate::render::broken::tests::{CRASHES, LOSES, LOST, ONCE, LAST, REFUSES, SPINS, STAYS, TAKEN, crash_on_purpose, lose_the_card_on_purpose};
     use crate::render::filling::tests::FULL;
+    use crate::render::stuck::tests::LIMITS;
     const OF: &str = "LEONIDA_NATIVE_TEST_CRASHING";
     const ALL: u64 = 12;
     // (It loses its card some times.)
@@ -627,6 +672,95 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
     let (came, far, count, _) = begin(&[(LOSES, four)]);
     println!("four that lose it, before all others: {came:?}, {far:?}, {count} starts, {:?}", named());
     assert_eq!((none_there, came, named().len(), open(&kept).len() as u64), ((Ok(true), 2, 0, ALL - 1), Ok(true), 4, ALL - 4), "{far:?}, {count} starts");
+    // The driver waits for good over one: all others are made meanwhile, that one alone behind them, and then it is left out.
+    anew();
+    let (came, far, count, _) = begin(&[(STAYS, "0000000000000006"), (LIMITS, "3000,600000")]);
+    println!("waits for good: {came:?}, {far:?}, {count} starts");
+    assert_eq!((came, far.made, named(), count), (Ok(true), far.missing, vec!["compute 0000000000000006".to_owned()], 3));
+    assert_eq!(open(&kept).len() as u64, ALL - 1);
+    // It waits for good over four: that goes on for the first three, and then it is enough for this start. Another one goes on from there.
+    anew();
+    let four = "0000000000000001,0000000000000002,0000000000000003,0000000000000004";
+    let (came, far, count, _) = begin(&[(STAYS, four), (LIMITS, "3000,600000")]);
+    println!("waits for good over four: {came:?}, {far:?}, {count} starts, {:?}", named());
+    assert!(came.is_err_and(|why| why.contains("ended with")) && named().len() == 3 && (5..=7).contains(&count), "{count} starts, {:?}", named());
+    let (came, _, count, _) = begin(&[(STAYS, four), (LIMITS, "3000,600000")]);
+    assert_eq!((came, named().len(), count, open(&kept).len() as u64), (Ok(true), 4, 3, ALL - 4), "the next start");
+    // It works at one for ever: nobody knows whether it is only slow. So nothing is on the list, and the game may make it.
+    anew();
+    let (came, _, count, _) = begin(&[(SPINS, "0000000000000007:0"), (LIMITS, "600000,3000")]);
+    println!("works for ever: {came:?}, {count} starts, {:?}", named());
+    let for_ever = (came, named().len(), count, open(&kept).len() as u64);
+    // And one that is only slow is made.
+    anew();
+    let (came, _, count, _) = begin(&[(SPINS, "0000000000000007:5000"), (LIMITS, "600000,60000")]);
+    println!("only slow: {came:?}, {count} starts, {:?}", named());
+    assert_eq!((for_ever, (came, named().len(), count, open(&kept).len() as u64)), ((Ok(true), 0, 2, ALL - 1), (Ok(true), 0, 1, ALL)));
+    // The player does not wait for it: the step is over in a moment, and all that was done is kept.
+    anew();
+    let (began, set) = (Instant::now(), [(SPINS, "0000000000000007:0"), (LIMITS, "600000,600000")]);
+    let came = by_another(other(&set), &mut |far| far.missing == 0 || far.made + 1 < far.missing).map(|(whole, _)| whole);
+    println!("nobody waits: {came:?}, {:.1} s", began.elapsed().as_secs_f64());
+    assert_eq!((came, named().len(), open(&kept).len() as u64), (Ok(false), 0, ALL - 1));
+    // The player waits a while and then no more, or the launcher ends it all: what it stood at is written down by then. The next start does not come near it, has
+    // nothing left to do, and says that all is there: that one is the game's.
+    anew();
+    let set = [(SPINS, "0000000000000007:0"), (LIMITS, "600000,600000")];
+    let slow = || Broken::slow(&kept, b"a card");
+    let written = || std::fs::read_to_string(kept.join(broken::SLOW)).unwrap_or_default().lines().skip(1).map(|line| line.split_once(' ').unwrap().1.to_owned()).collect::<Vec<_>>();
+    let mut since = None;
+    let came = super::by_another(other(&set), Some(&slow()), &mut |far| {
+        since = since.filter(|_| far.missing > 0 && far.made + 1 == far.missing).or_else(|| Some(Instant::now()));
+        since.is_none_or(|since: Instant| since.elapsed() < Duration::from_secs(6))
+    });
+    let (came, stood) = (came.map(|(whole, _)| whole), written());
+    let (mut last, began) = (Far::default(), Instant::now());
+    let next = super::by_another(other(&set), Some(&slow()), &mut |far| {
+        last = far;
+        began.elapsed() < Duration::from_secs(20)
+    });
+    println!("it stood at {stood:?}, and the next start: {next:?}, {last:?}, {:.1} s", began.elapsed().as_secs_f64());
+    assert_eq!((came, stood), (Ok(false), vec!["compute 0000000000000007".to_owned()]));
+    assert_eq!((next.map(|(whole, _)| whole), last.missing, named().len(), open(&kept).len() as u64), (Ok(true), 0, 0, ALL - 1));
+    // Where one after the other is done nothing is written down.
+    anew();
+    assert_eq!(super::by_another(other(&[]), Some(&slow()), &mut |_| true).map(|(whole, _)| whole), Ok(true));
+    assert!(written().is_empty(), "{:?}", written());
+    // Others have every processor while it works at one: it gets a turn now and then, and that is not taken for a driver that waits. (Only when asked for: it
+    // takes the whole PC for ten seconds.)
+    if std::env::var(EVERY_PROCESSOR).is_ok_and(|v| v.trim() == "1") {
+        anew();
+        let (busy, over, had) = (AtomicBool::new(false), AtomicBool::new(false), folder.join("had"));
+        let came = std::thread::scope(|s| {
+            use windows::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL;
+            for _ in 0..std::thread::available_parallelism().map_or(8, |n| n.get()) {
+                s.spawn(|| {
+                    // SAFETY: this thread's own rank. (Above that of the process that compiles also where these tests run with the lowest themselves.)
+                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) }.unwrap();
+                    while !over.load(Relaxed) {
+                        if busy.load(Relaxed) { std::hint::spin_loop() } else { std::thread::sleep(Duration::from_millis(5)) }
+                    }
+                });
+            }
+            let set = [(SPINS, "0000000000000007:9000"), (LAST, had.to_str().unwrap()), (LIMITS, "3000,600000")];
+            let mut since = None;
+            let came = by_another(other(&set), &mut |far| {
+                if far.missing > 0 && far.made + 1 == far.missing {
+                    since = since.or_else(|| Some(Instant::now()));
+                }
+                busy.store(since.is_some_and(|since| since.elapsed() < Duration::from_secs(10)), Relaxed);
+                true
+            });
+            over.store(true, Relaxed);
+            came.map(|(whole, _)| whole)
+        });
+        let (count, had) = (std::fs::read(&starts).unwrap().len(), std::fs::read_to_string(&had).unwrap().parse::<u32>().unwrap());
+        println!("without a turn: {came:?}, {count} starts, {:?}; of 9 s it had {had} ms", named());
+        assert!(had < 4_500, "it had its turns: {had} ms");
+        assert_eq!((came, named().len(), count, open(&kept).len() as u64), (Ok(true), 0, 1, ALL));
+    } else {
+        println!("without a turn: not run, for {EVERY_PROCESSOR}=1 was not asked for");
+    }
     // Whoever wants to begin while the next process waits for the card does not wait for it. (Half a second behind the loss that process is gone.)
     anew();
     let lost = folder.join("lost");
@@ -722,12 +856,12 @@ fn a_new_beginning_takes_away_only_what_can_be_compiled_again() {
         all.sort();
         all
     };
-    for name in ["pipelines.bin", "pipelines.list", "broken.txt", "ready-1.bin", "repaired-2.bin", "finished-2.bin", "stale-2.bin", "created.bin", "drawn.bin", "places.bin", "ready-notes.txt"] {
+    for name in ["pipelines.bin", "pipelines.list", "broken.txt", "slow.txt", "ready-1.bin", "repaired-2.bin", "finished-2.bin", "stale-2.bin", "created.bin", "drawn.bin", "places.bin", "ready-notes.txt"] {
         std::fs::write(at.join(name), "x").unwrap();
     }
     assert_eq!(gone_from(&at, false).unwrap(), 2);
-    assert_eq!(there().len(), 9);
-    assert_eq!(gone_from(&at, true).unwrap(), 5);
+    assert_eq!(there().len(), 10);
+    assert_eq!(gone_from(&at, true).unwrap(), 6);
     assert_eq!(there(), ["created.bin", "drawn.bin", "places.bin", "ready-notes.txt"]);
     std::fs::remove_dir_all(&at).unwrap();
 }

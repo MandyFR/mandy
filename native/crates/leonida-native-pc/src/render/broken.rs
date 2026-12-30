@@ -22,6 +22,9 @@ use super::compiled::{HEAD, Name};
 /// The list, in the folder of what is kept. (`apps/an earlier port`'s `native/prepare.rs` reads it, too.)
 pub(super) const FILE: &str = "broken.txt";
 const TITLE: &str = "pipelines this driver's compiler crashes on, for ";
+/// Beside it, those the driver was at for so long before play that the player may not have waited ([`Broken::slow`]).
+pub(super) const SLOW: &str = "slow.txt";
+const SLOW_TITLE: &str = "pipelines this driver took too long over before play, so that the game makes them, for ";
 /// So many of the list the log names one by one.
 const TOLD: usize = 40;
 
@@ -53,8 +56,17 @@ impl Drop for Compiling<'_> {
 impl Broken {
     /// The list of a folder, for the card and driver `head` names ([`super::compiled::card`]). One that is for another is deleted.
     pub(super) fn open(folder: &Path, head: &[u8; HEAD]) -> Broken {
-        let title = format!("{TITLE}{}", head.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
-        let path = folder.join(FILE);
+        Broken::named(folder, FILE, TITLE, head)
+    }
+
+    /// The same of what is not made before play, for the driver took too long over it. The game may make it: it is on this list only.
+    pub(super) fn slow(folder: &Path, head: &[u8]) -> Broken {
+        Broken::named(folder, SLOW, SLOW_TITLE, head)
+    }
+
+    fn named(folder: &Path, file: &str, title: &str, head: &[u8]) -> Broken {
+        let title = format!("{title}{}", head.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
+        let path = folder.join(file);
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         let mut lines = text.lines();
         let all = if lines.next() == Some(&title) {
@@ -86,6 +98,10 @@ impl Broken {
 
     pub(super) fn has(&self, name: Name) -> bool {
         self.all().contains_key(&name)
+    }
+
+    pub(super) fn names(&self) -> Vec<Name> {
+        self.all().keys().copied().collect()
     }
 
     /// The pipeline is on the list from now on. (Written whole, beside the old one: there are few.) Whether the next start knows that, too.
@@ -209,6 +225,12 @@ impl InHand {
         suspects
     }
 
+    /// What was in hand when the process ended, which is forgotten here.
+    pub(super) fn give_up(&self) -> Vec<Name> {
+        let held = |slot: &&Slot| [AMONG, ALONE, AGAIN].into_iter().any(|state| slot.state.compare_exchange(state, NOTHING, Acquire, Relaxed).is_ok());
+        self.0.iter().filter(held).map(Slot::name).collect()
+    }
+
     /// For whoever started the process that crashed: what it had in hand, and whether each was made alone then. (Nothing changes by it.)
     pub(super) fn held(&self) -> Vec<(bool, String)> {
         let held = |slot: &Slot| match slot.state.load(Acquire) {
@@ -216,6 +238,12 @@ impl InHand {
             _ => None,
         };
         self.0.iter().filter_map(held).collect()
+    }
+
+    /// What is being made now. (Nothing changes by it.)
+    pub(super) fn now(&self) -> Vec<(Name, String)> {
+        let made = |slot: &&Slot| [AMONG, ALONE, AGAIN].contains(&slot.state.load(Acquire));
+        self.0.iter().filter(made).map(|slot| (slot.name(), slot.text())).collect()
     }
 
     pub(super) fn called(&self, at: usize) -> String {
@@ -294,6 +322,34 @@ pub(super) mod tests {
         if refused { Err(format!("the card refuses it: {}", windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))) } else { Ok(()) }
     }
 
+    /// And of a process whose driver waits for good over one of these; or works at it for so many milliseconds (`<hash>:<ms>`), 0 for ever.
+    pub(in crate::render) const STAYS: &str = "LEONIDA_NATIVE_TEST_STAYS";
+    pub(in crate::render) const SPINS: &str = "LEONIDA_NATIVE_TEST_SPINS";
+    /// Meanwhile that process has the lowest rank, and into this file goes how many milliseconds of the processor it had.
+    pub(in crate::render) const LAST: &str = "LEONIDA_NATIVE_TEST_LAST";
+
+    /// Does as a driver whose compiler does not come back from a pipeline called `of`, or not for long.
+    pub(in crate::render) fn stay_on_purpose(of: &dyn Display) {
+        let (stays, spins, of) = (std::env::var(STAYS).unwrap_or_default(), std::env::var(SPINS).unwrap_or_default(), of.to_string());
+        while stays.split(',').any(|hash| !hash.is_empty() && of.contains(hash)) {
+            std::thread::park();
+        }
+        let ms = spins.split(',').filter_map(|one| one.split_once(':')).find(|(hash, _)| of.contains(hash)).map(|(_, ms)| ms.parse::<u128>().expect("a number"));
+        let last = std::env::var_os(LAST).filter(|_| ms.is_some());
+        if last.is_some() {
+            use windows::Win32::System::Threading::{GetCurrentProcess, IDLE_PRIORITY_CLASS, SetPriorityClass};
+            // SAFETY: this process's own rank.
+            unsafe { SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS) }.expect("the lowest rank");
+        }
+        let (began, had) = (Instant::now(), crate::render::stuck::processor());
+        while ms.is_some_and(|ms| ms == 0 || began.elapsed().as_millis() < ms) {
+            std::hint::spin_loop();
+        }
+        if let Some(file) = last {
+            std::fs::write(file, (crate::render::stuck::processor() - had).as_millis().to_string()).expect("what it had");
+        }
+    }
+
     /// Loses the card, for this process alone, when a pipeline called `of` is made. (With `<hash>=<n>`: so many times.)
     pub(in crate::render) fn lose_the_card_on_purpose(device: &ID3D12Device2, of: &dyn Display) {
         let all = std::env::var(LOSES).unwrap_or_default();
@@ -344,6 +400,11 @@ pub(super) mod tests {
             "00000000000000000000000000000005 compute 0000000000000007",
             "ffffffffffffffffffffffffffffffff mesh 0000000000000001 with pixel 0000000000000002",
         ]);
+        // What the driver only takes too long over is on a list of its own, for one driver as well.
+        let slow = |driver| Broken::slow(&at, &[driver; 7]);
+        slow(1).add(9, "compute 0000000000000009");
+        assert_eq!((slow(1).names(), open(1).has(9), list.names().len()), (vec![9], false, 2));
+        assert!(slow(2).names().is_empty() && slow(1).names().is_empty() && open(1).has(5));
         // Another driver: everything is tried again, and the old list does not come back.
         assert!(!open(2).has(5) && !open(1).has(5));
         std::fs::write(at.join(FILE), "something else\n00000000000000000000000000000005 x\n").unwrap();
@@ -372,6 +433,11 @@ pub(super) mod tests {
         assert_eq!(hand.held(), [(true, format!("{:032x} three", 3))]);
         assert!(found.is_empty() && left(&mut found).is_empty());
         assert_eq!(found, [(3, "three".to_owned())]);
+        assert!(left(&mut found).is_empty() && found.len() == 1);
+        // What the driver was at for too long is given up, alone or not: the next process does not find it here.
+        hand.begins(big, &"slow").unwrap();
+        hand.alone(hand.begins(4, &"slow, too").unwrap());
+        assert_eq!((hand.give_up(), hand.held().len(), hand.give_up().len()), (vec![big, 4], 0, 0));
         assert!(left(&mut found).is_empty() && found.len() == 1);
         // It crashes before it comes to a suspect: that stays one.
         hand.begins(9, &"x".repeat(200)).unwrap();

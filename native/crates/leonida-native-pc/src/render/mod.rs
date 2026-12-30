@@ -154,6 +154,7 @@ mod strangers;
 pub(crate) mod strayed;
 pub(crate) mod streamline;
 mod stretch;
+mod stuck;
 pub(crate) mod submit;
 pub(crate) mod targets;
 mod targets_ahead;
