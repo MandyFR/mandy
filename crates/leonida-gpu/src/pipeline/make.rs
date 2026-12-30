@@ -515,6 +515,15 @@ pub(crate) fn draws_geometry(p: &Pending) -> bool {
     p.graphics_state().is_some_and(GraphicsState::is_depth_tested_geometry)
 }
 
+/// Whether `p` tests each pixel's depth against what its target holds and the nearer wins, as geometry is drawn; not a
+/// pass over the whole of it that takes every pixel.
+pub(crate) fn nearer_wins(p: &Pending) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_COMPARISON_FUNC_LESS, D3D12_COMPARISON_FUNC_LESS_EQUAL};
+    p.graphics_state().is_some_and(|g| {
+        g.depth.DepthEnable.as_bool() && matches!(g.depth.DepthFunc, D3D12_COMPARISON_FUNC_LESS | D3D12_COMPARISON_FUNC_LESS_EQUAL)
+    })
+}
+
 /// Whether the pixel program in `container` draws decorations onto a character's skin or clothes, by the
 /// name the title's compiler left in it: 322 of its programs are `PS_BakeDecorations_*` and 17
 /// `PS_DecorationBlend_*`, over its two consoles, and which of them a player's characters need shows only
@@ -3022,7 +3031,22 @@ static MAKE_PANICKED: AtomicU64 = AtomicU64::new(0);
 /// Leonida (tests): a pipeline refused because `warm-bad.txt` lists its key `key`, as [`Pending::make`] refuses it.
 #[cfg(test)]
 pub(crate) fn refused_for_a_list(key: &str) -> Arc<Pending> {
-    let mut p = Pending::new(Vec::new(), None);
+    refused_with(key, None)
+}
+
+/// Leonida (tests): [`refused_for_a_list`] with a depth test the nearer pixel passes, or every one.
+#[cfg(test)]
+pub(crate) fn refused_with_a_depth_test(key: &str, nearer: bool) -> Arc<Pending> {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_COMPARISON_FUNC_ALWAYS, D3D12_COMPARISON_FUNC_LESS_EQUAL};
+    let mut g = GraphicsState::default();
+    g.depth.DepthEnable = true.into();
+    g.depth.DepthFunc = if nearer { D3D12_COMPARISON_FUNC_LESS_EQUAL } else { D3D12_COMPARISON_FUNC_ALWAYS };
+    refused_with(key, Some(Arc::new(g)))
+}
+
+#[cfg(test)]
+fn refused_with(key: &str, state: Option<Arc<GraphicsState>>) -> Arc<Pending> {
+    let mut p = Pending::new(Vec::new(), state);
     p.key = key.to_owned();
     super::guard::bad_keys(|keys| keys.insert(p.key.clone(), "exit code: 0xc0000005".to_owned()));
     p.make();
@@ -5936,6 +5960,20 @@ mod tests {
     /// A graphics pipeline of a vertex and a pixel shader (`pixel` its hash) with the state `g`.
     fn graphics(pixel: &str, g: GraphicsState) -> Arc<Pending> {
         Arc::new(Pending::new(vec![shader("vertex", "v"), shader("pixel", pixel)], Some(Arc::new(g))))
+    }
+
+    #[test]
+    fn the_nearer_pixel_wins_with_less_or_less_equal_and_a_depth_test() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let of = |test: bool, func| {
+            let mut g = state(test, true, 0);
+            g.depth.DepthFunc = func;
+            nearer_wins(&graphics("p", g))
+        };
+        assert!(of(true, D3D12_COMPARISON_FUNC_LESS) && of(true, D3D12_COMPARISON_FUNC_LESS_EQUAL));
+        assert!(!of(true, D3D12_COMPARISON_FUNC_ALWAYS) && !of(true, D3D12_COMPARISON_FUNC_GREATER_EQUAL));
+        assert!(!of(false, D3D12_COMPARISON_FUNC_LESS), "no depth test");
+        assert!(!nearer_wins(&Pending::new(Vec::new(), None)), "a pipeline of no graphics state");
     }
 
     /// Depth-tested geometry is drawn into colour targets it writes, with a depth format; a pass with no colour

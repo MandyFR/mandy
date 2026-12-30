@@ -395,6 +395,29 @@ pub(crate) fn depth_and_unordered(this: This) -> bool {
     !this.is_null() && resource(this).desc.flags & 6 == 6
 }
 
+/// What `crate::lamp_maps` tells a lamp's shadow map by; none for no resource.
+pub(crate) fn map_of(this: This) -> Option<crate::lamp_maps::Map> {
+    const TEXTURE_2D: u32 = 3;
+    if this.is_null() {
+        return None;
+    }
+    let d = &resource(this).desc;
+    Some(crate::lamp_maps::Map {
+        flat: d.dimension == TEXTURE_2D,
+        size: [d.width, u64::from(d.height)],
+        format: d.format,
+        samples: d.sample_count,
+        flags: d.flags,
+    })
+}
+
+/// No program writes depth texture `this` from here on (`crate::lamp_maps`): nothing goes through its twin.
+pub(crate) fn keep_lit(this: This) {
+    if let Some(late) = host_side(this).and_then(|made| made.1.as_ref()) {
+        late.keep_lit();
+    }
+}
+
 /// The colour twin of a depth texture the title also writes as unordered
 /// access. The console allows both on one texture; the host gives a depth
 /// texture no unordered access, so shaders write a colour texture of the

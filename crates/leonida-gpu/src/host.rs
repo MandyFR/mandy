@@ -3342,6 +3342,9 @@ pub(crate) fn removal_context() -> String {
         FINISHED.load(Ordering::Relaxed),
     );
     let _ = write!(text, "; {}", crate::unwritten::said());
+    if let Some(lamps) = crate::lamp_maps::said() {
+        let _ = write!(text, "; {lamps}");
+    }
     // Never waited for: the thread that holds it may be the one that fails,
     // or wait for something it holds.
     let Some(trail) = try_snapshot(&TRAIL, Clone::clone) else {
@@ -4088,6 +4091,8 @@ pub(crate) fn host() -> Option<&'static Host> {
             require_shader_caps(&host.device);
             require_ray_queries(&host.device);
             note_native_16bit(&host.device);
+            // (Said at the start.)
+            crate::lamp_maps::left_out();
             // The indirect-argument clamp is compiled with the system's
             // compiler (`crate::indirect`), some hundreds of ms: made now on
             // a thread of its own, not at the first indirect execution in play.
@@ -18559,6 +18564,7 @@ impl Meter {
         crate::hostmem::second();
         // What a long session changes, a line a minute.
         crate::longsession::second(elapsed.as_secs_f64(), fps, gpu, draws);
+        crate::lamp_maps::second();
         // The player's warning when Windows is almost out of commit (one query a second).
         crate::low_commit::second();
         // Why frame generation, asked for, shows nothing.

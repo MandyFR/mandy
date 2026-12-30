@@ -33,7 +33,7 @@
 //! map and up to three for a frame's depth and stencil, on an RTX 4070 Laptop.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use super::Twin;
 use super::askagain::NotMade;
@@ -65,6 +65,8 @@ pub(crate) struct LateTwin {
     /// does not take it.
     not_before: AtomicU64,
     refusals: AtomicU32,
+    /// [`LateTwin::keep_lit`].
+    lit: AtomicBool,
 }
 
 /// Twins made at their first use since the start, the microseconds that took, and
@@ -77,7 +79,7 @@ pub(crate) fn made() -> [u64; 3] {
 
 impl LateTwin {
     fn new(twin: Published<Arc<Twin>>) -> Arc<Self> {
-        Arc::new(Self { twin, not_before: AtomicU64::new(0), refusals: AtomicU32::new(0) })
+        Arc::new(Self { twin, not_before: AtomicU64::new(0), refusals: AtomicU32::new(0), lit: AtomicBool::new(false) })
     }
 
     pub(super) fn to_come() -> Arc<Self> {
@@ -86,6 +88,16 @@ impl LateTwin {
 
     pub(super) fn there_from_the_start(twin: Arc<Twin>) -> Arc<Self> {
         Self::new(Published::of(twin))
+    }
+
+    /// What the title's shaders write of the texture is left out from here on, for as long as it lives
+    /// (`crate::lamp_maps`): its barriers copy nothing into the twin and nothing back.
+    pub(super) fn keep_lit(&self) {
+        self.lit.store(true, Relaxed);
+    }
+
+    pub(crate) fn is_kept_lit(&self) -> bool {
+        self.lit.load(Relaxed)
     }
 
     /// The twin, if it is made: one being made is waited for.
