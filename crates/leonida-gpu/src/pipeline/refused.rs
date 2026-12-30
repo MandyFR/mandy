@@ -34,6 +34,8 @@ std::thread_local! {
     /// Whether the host refused the last pipeline this thread asked for ([`with_translations`]) as it is described.
     /// Plain data, no destructor.
     static DESCRIBED: Cell<bool> = const { Cell::new(false) };
+    /// Whether the last pipeline this thread asked for was not made for want of memory. Plain data, no destructor.
+    static SHORT: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether the host refused the last pipeline this thread asked for ([`with_translations`]) for what it is
@@ -43,9 +45,22 @@ pub(super) fn take_described() -> bool {
     DESCRIBED.with(|described| described.replace(false))
 }
 
-/// Notes for [`take_described`] the error of a pipeline that was not made.
+/// Whether the host had no memory for the last pipeline this thread asked for (`E_OUTOFMEMORY`), which goes back to
+/// false: that says nothing of the pipeline (`super::unanswered`).
+pub(super) fn take_short() -> bool {
+    SHORT.with(|short| short.replace(false))
+}
+
+/// Notes for [`take_described`] and [`take_short`] the error of a pipeline that was not made.
 fn note_described(error: &Error) {
     DESCRIBED.with(|described| described.set(error.code() == windows::Win32::Foundation::E_INVALIDARG));
+    SHORT.with(|short| short.set(error.code() == windows::Win32::Foundation::E_OUTOFMEMORY));
+}
+
+/// Nothing is noted ([`note_described`]).
+fn forget_noted() {
+    DESCRIBED.with(|described| described.set(false));
+    SHORT.with(|short| short.set(false));
 }
 
 /// Whether the last pipeline this thread made ([`with_translations`]) runs a translation in place of a refused
@@ -75,7 +90,7 @@ fn with_translations_in<T>(
     passed_over: impl Fn() -> bool,
 ) -> Option<T> {
     OWN.with(|own| own.set(false));
-    DESCRIBED.with(|described| described.set(false));
+    forget_noted();
     let known = if any.load(Ordering::Acquire) { in_place(shaders, &lock(refused)) } else { None };
     let first = known.as_deref().unwrap_or(shaders);
     let mut error = None;
@@ -98,7 +113,7 @@ fn with_translations_in<T>(
     match &again {
         Some(again) => note_described(again),
         // Made, passed over for its blob, or none for another reason: not refused.
-        None => DESCRIBED.with(|described| described.set(false)),
+        None => forget_noted(),
     }
     if again.is_some() || (made.is_none() && !passed_over()) {
         // Refused all the same: the pipeline's own trouble, not its replacements'.
@@ -281,6 +296,30 @@ mod tests {
         let _ = with_translations_in(&sets, &any, &[program("pixel", "aa", false)], driver(&asked, E_INVALIDARG, |_| true), || false);
         let _ = with_translations_in(&sets, &any, &[program("pixel", "bb", false)], driver(&asked, E_INVALIDARG, |_| false), || false);
         assert!(!take_described());
+    }
+
+    /// A shortage of memory is told as that, and only where nothing was made in the end.
+    #[test]
+    fn a_pipeline_not_made_for_want_of_memory_is_told_so() {
+        let (sets, any) = (Mutex::new(Vec::new()), AtomicBool::new(false));
+        let ask = |replaced: bool, code: HRESULT, refuses: fn(&[Arc<Shader>]) -> bool| {
+            lock(&sets).clear();
+            any.store(false, Ordering::Relaxed);
+            let asked = Asked::default();
+            let _ = with_translations_in(&sets, &any, &[program("pixel", "aa", replaced)], driver(&asked, code, refuses), || false);
+            take_short()
+        };
+        assert!(ask(false, E_OUTOFMEMORY, |_| true));
+        assert!(!take_short(), "told once");
+        assert!(ask(true, E_OUTOFMEMORY, |_| true), "as translated too");
+        assert!(!ask(true, E_OUTOFMEMORY, any_replaced), "made as translated");
+        assert!(!ask(false, E_INVALIDARG, |_| true), "refused for what it is");
+        assert!(!ask(false, E_OUTOFMEMORY, |_| false), "made");
+        // The one before does not speak for the next.
+        let asked = Asked::default();
+        let _ = with_translations_in(&sets, &any, &[program("pixel", "aa", false)], driver(&asked, E_OUTOFMEMORY, |_| true), || false);
+        let _ = with_translations_in(&sets, &any, &[program("pixel", "bb", false)], driver(&asked, E_OUTOFMEMORY, |_| false), || false);
+        assert!(!take_short());
     }
 
     /// The translation's blob is kept from an earlier run: its creation is passed over, and that is no refusal.

@@ -2078,3 +2078,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
   and for the loader EngineHook's queue of requests (SavageCore, `crates/enginehook-d3d12/src/storage/`) and EngineHook-Revamped's way back to the files (Volteone,
   `crates/enginehook-adapter/src/dstorage/tern.rs`), all GPL-3.0-or-later. Ours: the key by the game's archives and the mods' files, one switch for all of it, and how it goes through this
   program's own copies of textures.
+
+`../crates/leonida-gpu/src/pipeline/unanswered.rs`, `../apps/leonida/src/warm.rs` and `first_start.rs`
+
+- After Coroq (v1.6.0, `e4a1d5b`, its `PrepRestarts.cs` and `pipeline/offline.rs`, GPL-3.0-or-later): a preparation goes on as long as it gets further, and
+  leaves what a lost card did not make to another process. Written here in these files' words, with the tests.

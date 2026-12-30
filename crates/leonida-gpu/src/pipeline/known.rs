@@ -40,6 +40,7 @@ use windows::core::PCSTR;
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
+use super::unanswered::NoAnswer;
 
 pub mod recipes;
 // Leonida (this base): the tests of the forced adaptations and of the shipped file.
@@ -989,12 +990,20 @@ fn go_through(
 /// 1 for one, 2 for one that runs a translation where the driver refused a
 /// replacement (`super::refused`) or the precompile gave one up (`super::fallback`): its name ([`names`]) is, or was
 /// when the pipelines were named, the replacement's.
-pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, u8)>)) {
+///
+/// Where the card is lost, or has no memory for one ([`NoAnswer`]), nothing is told of that one and none comes after it.
+/// `ask` says whether that is so of one that was not made ([`no_answer`]).
+pub fn make(
+    dir: &Path,
+    which: &[usize],
+    mut each: impl FnMut(usize, Option<(f64, u8)>),
+    ask: impl Fn(std::time::Instant) -> Option<NoAnswer>,
+) -> Option<NoAnswer> {
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| {
         let _ = places.insert(hash, (stage, at, len));
     });
-    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
+    let mut file = std::fs::File::open(dir.join(SHADERS)).ok()?;
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();
     walk_listed(dir, |n, bytes| {
@@ -1009,6 +1018,7 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         file.read_exact(&mut bytes).ok()?;
         Some(bytes)
     };
+    super::unanswered::watch();
     for n in which {
         let Some(entry) = entries.get(n) else { continue };
         each(*n, None);
@@ -1017,9 +1027,20 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         let parsed = parse(entry, &mut read);
         let given_up = parsed.as_ref().is_some_and(|(shaders, ..)| gives_up(&key_said(entry), shaders));
         let made = parsed.and_then(|(shaders, g, quad)| HostPipeline::new(&shaders, super::plain_raster::state(&shaders, g.as_deref()).as_deref(), quad)).is_some();
+        if !made && let Some(why) = ask(began) {
+            return Some(why);
+        }
         let came = if made { 1 + u8::from(super::refused::take_own() || given_up) } else { 0 };
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, came)));
     }
+    None
+}
+
+/// Of the pipeline this thread asked for last, at `began`, which was not made: whether that says nothing of it.
+pub fn no_answer(began: std::time::Instant) -> Option<NoAnswer> {
+    // SAFETY: a plain query on the host device.
+    let gone = crate::host::host().is_none_or(|host| unsafe { host.device.GetDeviceRemovedReason() }.is_err());
+    NoAnswer::of(gone, super::refused::take_short() && super::unanswered::was_short(began))
 }
 
 /// The shaders and graphics states of the pipelines known in `dir` whose keys
