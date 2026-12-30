@@ -48,9 +48,264 @@ impl Drop for Turn {
     }
 }
 
+/// Whether somebody has Windows' software card now. It has one user at a time: its compiler falls now and then where two tests have it make programs at once
+/// (0xC0000005 in `d3d10warp!Task_CompileShader`, version 10.0.26100.10248, in 6 of 21 runs of two such tests, and in none where one came after the other).
+static SOFTWARE: (std::sync::Mutex<bool>, std::sync::Condvar) = (std::sync::Mutex::new(false), std::sync::Condvar::new());
+
+/// A thread's turn on that one. It goes with the thread, as [`Turn`] does.
+struct Software;
+
+thread_local! {
+    static WITH_SOFTWARE: std::cell::RefCell<Option<Software>> = const { std::cell::RefCell::new(None) };
+}
+
+impl Drop for Software {
+    fn drop(&mut self) {
+        *SOFTWARE.0.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        SOFTWARE.1.notify_one();
+    }
+}
+
+/// The test on this thread has the software card to itself from here on, until it ends. For whoever opens that one, before he does; twice is once.
+///
+/// So that nobody waits in a ring:
+/// - for a [`Turn`]: who has the card alone wants no software card, and where that one stands for the card (`LEONIDA_NATIVE_TEST_CARD=software`) this comes
+///   first ([`Gpu::with`]);
+/// - for a lock of the tests' own: one that any test takes before it opens a card is taken before the card everywhere (`smooth::tests::ONE`), one that is taken
+///   behind it is so everywhere (`rr::MEASURES`);
+/// - and a test does not open it on a second thread, which would wait for the first.
+pub(crate) fn software_turn() {
+    WITH_SOFTWARE.with_borrow_mut(|mine| {
+        if mine.is_none() {
+            let had = SOFTWARE.0.lock().unwrap_or_else(|e| e.into_inner());
+            *SOFTWARE.1.wait_while(had, |had| *had).unwrap_or_else(|e| e.into_inner()) = true;
+            *mine = Some(Software);
+        }
+    });
+}
+
+#[test]
+fn the_software_card_has_one_user_at_a_time() {
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+    let now = &AtomicU32::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(move || {
+                software_turn();
+                software_turn();
+                assert_eq!(now.fetch_add(1, SeqCst), 0);
+                std::thread::sleep(std::time::Duration::from_millis(3));
+                now.fetch_sub(1, SeqCst);
+            });
+        }
+    });
+}
+
 /// Whether the test on this thread has the card alone.
 pub(super) fn is_alone() -> bool {
     TURN.with_borrow(|mine| mine.as_ref().is_some_and(|turn| turn.0 == ALONE))
+}
+
+thread_local! {
+    /// What lists that are [`watched`] were asked for on this thread: `T` rows or a part of a texture copied, `B` bytes, `R` a whole resource, `|` a barrier,
+    /// `.` the end; and a queue ([`watched_queue`]): how many lists it got in one call.
+    static CALLS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// The calls into lists that are [`watched`] since the last time, on this thread.
+pub(super) fn calls() -> String {
+    CALLS.take()
+}
+
+/// Has Direct3D's own list say what it is asked for: the table of its functions is a copy with ours in it, which call the list's own.
+pub(super) fn watched(list: &ID3D12GraphicsCommandList7) {
+    // SAFETY: a live list.
+    unsafe { watch::over(list.as_raw()) };
+}
+
+/// The same for a queue.
+pub(super) fn watched_queue(queue: &ID3D12CommandQueue) {
+    // SAFETY: a live queue.
+    unsafe { watch::over_queue(queue.as_raw()) };
+}
+
+mod watch {
+    use std::ffi::c_void;
+    use std::mem::{offset_of, transmute};
+    use std::sync::Mutex;
+
+    // (The table of a queue's functions. Nobody here has a queue of his own: `super::queues`.)
+    use windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue_Vtbl as QueueTable;
+    use windows::core::HRESULT;
+
+    use super::*;
+
+    /// More than any list's table has: what Windows itself calls through it is copied along.
+    const LONG: usize = 192;
+    type Table = [usize; LONG];
+    /// The lists' own tables, and our copies: by where they are. (Direct3D has some for each kind of list, and gives it another when it is closed or begun
+    /// again. The copies stay until the program ends.)
+    static TABLES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+    type First = ID3D12GraphicsCommandList_Vtbl;
+    const TO_FIRST: usize = offset_of!(ID3D12GraphicsCommandList7_Vtbl, base__)
+        + offset_of!(ID3D12GraphicsCommandList6_Vtbl, base__)
+        + offset_of!(ID3D12GraphicsCommandList5_Vtbl, base__)
+        + offset_of!(ID3D12GraphicsCommandList4_Vtbl, base__)
+        + offset_of!(ID3D12GraphicsCommandList3_Vtbl, base__)
+        + offset_of!(ID3D12GraphicsCommandList2_Vtbl, base__)
+        + offset_of!(ID3D12GraphicsCommandList1_Vtbl, base__);
+    // Which entry of the table.
+    const CLOSE: usize = (TO_FIRST + offset_of!(First, Close)) / 8;
+    const RESET: usize = (TO_FIRST + offset_of!(First, Reset)) / 8;
+    const BYTES: usize = (TO_FIRST + offset_of!(First, CopyBufferRegion)) / 8;
+    const TEXTURE: usize = (TO_FIRST + offset_of!(First, CopyTextureRegion)) / 8;
+    const WHOLE: usize = (TO_FIRST + offset_of!(First, CopyResource)) / 8;
+    const BARRIER: usize = offset_of!(ID3D12GraphicsCommandList7_Vtbl, Barrier) / 8;
+
+    /// # Safety
+    /// `list` is a live one, which begins with where its table is; the table lies among Direct3D's constants, with more behind it.
+    pub(super) unsafe fn over(list: *mut c_void) {
+        let ours = [
+            (CLOSE, close as *const () as usize),
+            (RESET, reset as *const () as usize),
+            (BYTES, bytes as *const () as usize),
+            (TEXTURE, texture as *const () as usize),
+            (WHOLE, whole as *const () as usize),
+            (BARRIER, barrier as *const () as usize),
+        ];
+        unsafe { takes(list, &ours) }
+    }
+
+    /// # Safety
+    /// As for [`over`], a queue.
+    pub(super) unsafe fn over_queue(queue: *mut c_void) {
+        unsafe { takes(queue, &[(HANDED_IN, handed_in as *const () as usize)]) }
+    }
+
+    /// Gives an object a copy of its table with these entries instead.
+    unsafe fn takes(object: *mut c_void, entries: &[(usize, usize)]) {
+        let mut all = TABLES.lock().unwrap();
+        unsafe {
+            let at = object.cast::<usize>();
+            let own = *at;
+            if all.iter().any(|t| t.1 == own) {
+                return;
+            }
+            let known = all.iter().find(|t| t.0 == own).map(|t| t.1);
+            *at = known.unwrap_or_else(|| {
+                let mut table = std::ptr::read_volatile(own as *const Table);
+                entries.iter().for_each(|&(entry, ours)| table[entry] = ours);
+                let ours = std::ptr::from_ref(Box::leak(Box::new(table))) as usize;
+                all.push((own, ours));
+                ours
+            });
+        }
+    }
+
+    /// Notes a call, and has the list do it with its own table in place, which it may change by that.
+    unsafe fn does<T>(list: *mut c_void, entry: usize, said: &str, call: impl FnOnce(usize) -> T) -> T {
+        unsafe { done_by(list, entry, said, over, call) }
+    }
+
+    unsafe fn done_by<T>(object: *mut c_void, entry: usize, said: &str, again: unsafe fn(*mut c_void), call: impl FnOnce(usize) -> T) -> T {
+        CALLS.with_borrow_mut(|all| all.push_str(said));
+        unsafe {
+            let at = object.cast::<usize>();
+            let own = TABLES.lock().unwrap().iter().find(|t| t.1 == *at).expect("a table of ours").0;
+            *at = own;
+            let done = call((*(own as *const Table))[entry]);
+            again(object);
+            done
+        }
+    }
+
+    const HANDED_IN: usize = offset_of!(QueueTable, ExecuteCommandLists) / 8;
+    unsafe extern "system" fn handed_in(queue: *mut c_void, many: u32, lists: *const *mut c_void) {
+        type Own = unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void);
+        // SAFETY: Direct3D's own function, with what it was called with.
+        unsafe { done_by(queue, HANDED_IN, &many.to_string(), over_queue, |own| transmute::<usize, Own>(own)(queue, many, lists)) }
+    }
+
+    /// # Safety
+    /// As for [`over`], a queue.
+    pub(super) unsafe fn fails(queue: *mut c_void) {
+        const SIGNAL: usize = offset_of!(QueueTable, Signal) / 8;
+        thread_local! {
+            static OWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        unsafe extern "system" fn signal(queue: *mut c_void, _fence: *mut c_void, _value: u64) -> HRESULT {
+            unsafe { *queue.cast::<usize>() = OWN.get() };
+            windows::Win32::Foundation::E_FAIL
+        }
+        unsafe {
+            let at = queue.cast::<usize>();
+            OWN.set(*at);
+            let mut table = std::ptr::read_volatile(*at as *const Table);
+            table[SIGNAL] = signal as *const () as usize;
+            *at = std::ptr::from_ref(Box::leak(Box::new(table))) as usize;
+        }
+    }
+
+    type Place = D3D12_TEXTURE_COPY_LOCATION;
+    // SAFETY (each of them): Direct3D's own function out of the same place of its table, with what it was called with.
+    unsafe extern "system" fn close(list: *mut c_void) -> HRESULT {
+        unsafe { does(list, CLOSE, ".", |own| transmute::<usize, unsafe extern "system" fn(*mut c_void) -> HRESULT>(own)(list)) }
+    }
+    unsafe extern "system" fn reset(list: *mut c_void, memory: *mut c_void, state: *mut c_void) -> HRESULT {
+        unsafe { does(list, RESET, "", |own| transmute::<usize, unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> HRESULT>(own)(list, memory, state)) }
+    }
+    unsafe extern "system" fn bytes(list: *mut c_void, to: *mut c_void, to_at: u64, from: *mut c_void, from_at: u64, many: u64) {
+        type Own = unsafe extern "system" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64);
+        unsafe { does(list, BYTES, "B", |own| transmute::<usize, Own>(own)(list, to, to_at, from, from_at, many)) }
+    }
+    unsafe extern "system" fn texture(list: *mut c_void, to: *const Place, x: u32, y: u32, z: u32, from: *const Place, part: *const D3D12_BOX) {
+        type Own = unsafe extern "system" fn(*mut c_void, *const Place, u32, u32, u32, *const Place, *const D3D12_BOX);
+        unsafe { does(list, TEXTURE, "T", |own| transmute::<usize, Own>(own)(list, to, x, y, z, from, part)) }
+    }
+    unsafe extern "system" fn whole(list: *mut c_void, to: *mut c_void, from: *mut c_void) {
+        unsafe { does(list, WHOLE, "R", |own| transmute::<usize, unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void)>(own)(list, to, from)) }
+    }
+    unsafe extern "system" fn barrier(list: *mut c_void, many: u32, groups: *const D3D12_BARRIER_GROUP) {
+        unsafe { does(list, BARRIER, "|", |own| transmute::<usize, unsafe extern "system" fn(*mut c_void, u32, *const D3D12_BARRIER_GROUP)>(own)(list, many, groups)) }
+    }
+}
+
+/// Has the queue's next signal fail, as where the device goes between a list and its signal: that one alone, and the queue never hears of it.
+pub(super) fn next_signal_fails(queue: &ID3D12CommandQueue) {
+    // SAFETY: a live queue.
+    unsafe { watch::fails(queue.as_raw()) };
+}
+
+/// Every call is heard once and in its order, also behind the list's end and in its next run, and the list does it all the same.
+#[test]
+fn a_watched_list_says_what_it_is_asked_for() {
+    let gpu = Gpu::software();
+    let [from, to] = [0, 1].map(|_| committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_NONE));
+    gpu.write_buffer(&from, 0, &[7; 256]);
+    // SAFETY: a list of our own, run to its end before it is begun again; buffers that live as long.
+    unsafe {
+        let memory: ID3D12CommandAllocator = gpu.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("allocator");
+        let list: ID3D12GraphicsCommandList7 = gpu.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &memory, None).expect("list");
+        watched(&list);
+        watched(&list);
+        watched_queue(&gpu.queue);
+        list.Close().expect("closed");
+        calls();
+        for half in [0, 128] {
+            memory.Reset().expect("its memory again");
+            list.Reset(&memory, None).expect("the list again");
+            let b = [D3D12_GLOBAL_BARRIER { SyncBefore: D3D12_BARRIER_SYNC_COPY, SyncAfter: D3D12_BARRIER_SYNC_COPY, AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST, AccessAfter: D3D12_BARRIER_ACCESS_COPY_DEST }];
+            let group = D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_GLOBAL, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: b.as_ptr() } };
+            list.CopyBufferRegion(&to, half, &from, half, 64);
+            list.Barrier(&[group]);
+            list.CopyBufferRegion(&to, half + 64, &from, half + 64, 64);
+            list.Close().expect("closed");
+            gpu.execute(&list);
+        }
+    }
+    assert_eq!((calls().as_str(), calls().as_str()), ("B|B.1B|B.1", ""));
+    assert_eq!(gpu.read_buffer(&to, 0, 256), [7; 256]);
 }
 
 #[test]
@@ -133,33 +388,24 @@ impl Gpu {
     }
 
     fn with(alone: bool) -> Option<Gpu> {
-        Turn::take(alone);
-        // SAFETY: plain creations.
-        unsafe {
-            if std::env::var("LEONIDA_NATIVE_D3D_DEBUG").is_ok_and(|v| v == "1") {
-                let mut debug: Option<ID3D12Debug1> = None;
-                if D3D12GetDebugInterface(&mut debug).is_ok()
-                    && let Some(d) = debug
-                {
-                    d.EnableDebugLayer();
-                }
-            }
-            unlocker();
-            let device = crate::d3d::tests::open(D3D_FEATURE_LEVEL_12_1)?;
-            super::cvv::tried(&device);
-            let queue = Queue::of_kind(&device, D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
-            Some(Gpu { device, queue })
+        if crate::d3d::tests::on_software() {
+            software_turn();
         }
+        Turn::take(alone);
+        unlocker();
+        let device = crate::d3d::tests::open(D3D_FEATURE_LEVEL_12_1)?;
+        super::cvv::tried(&device);
+        let queue = Queue::of_kind(&device, D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+        Some(Gpu { device, queue })
     }
 
-    /// Windows' own, which works everywhere and needs no turn.
+    /// Windows' own, which works everywhere, for one test at a time ([`software_turn`]).
     pub(crate) fn software() -> Gpu {
+        software_turn();
         // SAFETY: plain creations.
         unsafe {
             let adapter: IDXGIAdapter1 = CreateDXGIFactory1::<IDXGIFactory4>().unwrap().EnumWarpAdapter().unwrap();
-            let mut device: Option<ID3D12Device> = None;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_1, &mut device).unwrap();
-            let device = device.unwrap();
+            let device = crate::d3d::tests::create(Some(&adapter.cast().unwrap()), D3D_FEATURE_LEVEL_12_1).unwrap();
             let queue = Queue::of_kind(&device, D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
             Gpu { device, queue }
         }
@@ -201,7 +447,8 @@ impl Gpu {
         }
     }
 
-    /// What the debug layer has said since the last call (warnings and errors), and why the device went if it did. Empty without the layer.
+    /// What the debug layer has said since the last call (warnings and errors), and why the device went if it did. Without the layer that alone, which the
+    /// run says once ([`crate::d3d::tests::unwatched`]).
     pub(crate) fn complaints(&self) -> Vec<String> {
         let mut all = Vec::new();
         // SAFETY: plain queries of the info queue; a message is read into memory of the size it asks for, aligned for it.
@@ -218,6 +465,8 @@ impl Gpu {
                     }
                 }
                 q.ClearStoredMessages();
+            } else {
+                crate::d3d::tests::unwatched();
             }
             if let Err(e) = self.device.GetDeviceRemovedReason() {
                 all.push(format!("the device is gone: {e}"));

@@ -155,6 +155,29 @@ pub(super) fn intels() -> bool {
     intel().is_some() || super::figures::card_ids().is_some_and(|(vendor, ..)| vendor == 0x8086)
 }
 
+/// Whether the renderer's card is one of AMD's with AMD's own driver: not under Wine. (For [`copy_barriers`] this alone says so.)
+pub(super) fn radeon_under_windows() -> bool {
+    radeon().is_some() && !crate::panels::on_wine()
+}
+
+/// Whether lists for a queue that only copies have barriers in them: the files' textures ([`super::files_card`]), and what the processor writes where that goes by
+/// copies ([`super::carry`]). Not with AMD's own driver: a global one on such a queue stopped the card (`0x887A0006`) in the classic renderer. What has to be behind something else is in a list handed in after that one's then:
+/// Direct3D has all of the first be done and seen before the second begins. `LEONIDA_COPY_QUEUE_BARRIER`, the classic renderer's switch, says otherwise on
+/// any card.
+pub(super) fn copy_barriers() -> bool {
+    static ASKED: OnceLock<Option<String>> = OnceLock::new();
+    copy_barriers_for(ASKED.get_or_init(|| std::env::var("LEONIDA_COPY_QUEUE_BARRIER").ok()).as_deref(), radeon_under_windows())
+}
+
+/// [`copy_barriers`] with the switch saying `asked`, with AMD's own driver (`amds`) or not.
+fn copy_barriers_for(asked: Option<&str>, amds: bool) -> bool {
+    match asked.map(|word| word.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => !amds,
+    }
+}
+
 /// Memory of commands of our own that the card is through with (an allocator and its list): it goes, or stays until the game ends. `LEONIDA_KEEP_COMMAND_MEMORY`,
 /// the classic renderer's switch, by itself on with Intel's cards: an Arc B580 stopped, reading its driver's own memory, once an allocator other lists
 /// had followed was released. (Those of the frames' lists are kept on every card: [`super::submit`].)
@@ -668,6 +691,9 @@ pub(super) fn make() -> Result<(), String> {
         if let Some(kind) = *RADEON.get_or_init(|| Radeon::of(said.VendorId, said.DeviceId)) {
             tracing::info!("PC renderer: one of AMD's cards ({kind:?}, {:#06x}): made for with the care its driver wants", said.DeviceId);
         }
+        if !copy_barriers() {
+            tracing::info!("PC renderer: copies that build on one another or overlap go in submissions of their own, with no barrier (LEONIDA_COPY_QUEUE_BARRIER)");
+        }
         if let Some(kind) = *INTEL.get_or_init(|| Intel::of(said.VendorId, said.DeviceId).filter(|_| !crate::panels::on_wine())) {
             tracing::info!("PC renderer: one of Intel's cards ({kind:?}, {:#06x}): made for with the care its driver wants", said.DeviceId);
         }
@@ -757,6 +783,30 @@ mod tests {
         for maker in [0x10de, 0x1002, 0x1414, 0] {
             assert!([0xe20b, 0x56a0, 0x2820].iter().all(|&device| Intel::of(maker, device).is_none()), "{maker:#x}");
         }
+    }
+
+    /// The classic renderer's words for it, and by itself every kind of AMD's cards and no other.
+    #[test]
+    fn lists_of_copies_have_no_barriers_with_amds_driver_or_as_the_switch_says() {
+        let said = |asked| [false, true].map(|amds| copy_barriers_for(asked, amds));
+        for none in [None, Some(""), Some("?")] {
+            assert_eq!(said(none), [true, false], "{none:?}");
+        }
+        for off in ["0", " off ", "False", "NO"] {
+            assert_eq!(said(Some(off)), [false; 2], "{off:?}");
+        }
+        for on in ["1", " on ", "True", "YES"] {
+            assert_eq!(said(Some(on)), [true; 2], "{on:?}");
+        }
+        assert!(!radeon_under_windows(), "no card of AMD's");
+        TEST_INTEL.set(Some(Intel::Second));
+        assert!(!radeon_under_windows(), "one of Intel's");
+        TEST_INTEL.set(None);
+        for card in [Radeon::Rdna2, Radeon::Rdna3, Radeon::Later] {
+            TEST_RADEON.set(Some(card));
+            assert!(radeon_under_windows(), "{card:?}");
+        }
+        TEST_RADEON.set(None);
     }
 
     #[test]

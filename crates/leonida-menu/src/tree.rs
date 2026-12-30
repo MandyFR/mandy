@@ -386,6 +386,7 @@ pub fn pages() -> Vec<Page> {
             section("Current vehicle"),
             action("vehicle.repair", "Repair", "Fix the current vehicle."),
             action("vehicle.fix_tyres", "Fix tyres", "Mend the current vehicle's burst tyres."),
+            action("vehicle.refuel", "Refuel", "Fill the current vehicle's tank."),
             action("vehicle.clean", "Clean", "Wash the current vehicle: dirt and marks (not worn paint)."),
             action("vehicle.flip", "Flip upright", "Put the current vehicle back on its wheels."),
             action("vehicle.launch", "Launch upwards", "Throws the current vehicle into the air."),

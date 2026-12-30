@@ -297,6 +297,24 @@ fn legacy_multiply_is_a_plain_product_unless_guarded() {
     assert!(!plain(&[vop2(MUL_LEGACY, 1, V1, 2), class], &[vop2(MUL, 1, V1, 2), class]));
 }
 
+/// A program its caller wants exact is the one with the switch off, in all it changes and not in the flags alone; behind it, and for a program nobody asked
+/// that for, the switch says what it said. So also where the translation of an exact one gave up on the way.
+#[test]
+fn a_program_asked_to_be_exact_is_the_one_with_the_switch_off() {
+    use crate::emit::with_exact_floats;
+    let mut others = 0;
+    for body in programs() {
+        let (fast, off) = (lowered(&body, true).0, lowered(&body, false).0);
+        assert!(with_exact_floats(true, || lowered(&body, true).0) == off, "{body:x?}: something of it is still fast");
+        assert!(with_exact_floats(false, || lowered(&body, true).0) == fast && lowered(&body, true).0 == fast, "{body:x?}: nobody asked for this one");
+        others += usize::from(fast != off);
+    }
+    assert!(others > programs().len() / 2, "{others} of these programs have anything the switch changes");
+    let gave_up = std::panic::catch_unwind(|| with_exact_floats(true, || panic!("on purpose")));
+    let body = [vop2(ADD, 1, V1, 2)];
+    assert!(gave_up.is_err() && lowered(&body, true).0 != lowered(&body, false).0, "the programs behind one that gave up are exact too");
+}
+
 /// Every program, with the switch on, is DXIL the validator takes (where `dxil.dll` is
 /// found: `LEONIDA_NATIVE_DXIL`, or the Windows SDK's).
 #[test]

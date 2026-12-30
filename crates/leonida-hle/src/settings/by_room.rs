@@ -1,4 +1,4 @@
-//! The title's texture upgrades a frame by the card's free memory (`LEONIDA_TEX_UPGRADES_BY_ROOM`, off).
+//! The title's texture upgrades a frame by the card's free memory (`LEONIDA_TEX_UPGRADES_BY_ROOM`).
 //!
 //! The title makes five textures finer in a frame at the most, a number for the console: a card with memory to spare
 //! stays on coarse ones for seconds behind a turn or a load. While there is room the cap goes up to 10, on a card of
@@ -11,7 +11,6 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
 
 const KEY: &str = "texture_upgrades_a_frame";
 /// The card's memory (MiB) from which on the cap goes to 10, and to 20: cards of 12 and of 16 GB, which report a
@@ -22,8 +21,6 @@ const LARGE_CARD: u64 = 15 << 10;
 const SOME_USE: u64 = 80;
 const LARGE_USE: u64 = 70;
 const GAP: u64 = 4;
-/// How often the card's memory is looked at.
-const EVERY: Duration = Duration::from_secs(1);
 
 /// The cap behind `was`, for a card of `card` MiB with `used` bytes in use of the `target` it may use. 0: the title's.
 fn step(was: u32, card: u64, room: Option<(u64, u64)>) -> u32 {
@@ -40,7 +37,7 @@ fn step(was: u32, card: u64, room: Option<(u64, u64)>) -> u32 {
 
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| leonida_core::switch::on("LEONIDA_TEX_UPGRADES_BY_ROOM"))
+    *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_TEX_UPGRADES_BY_ROOM"))
 }
 
 /// Every frame, where changes are given to the title ([`super::asking`]): the cap that goes with the card's memory, as
@@ -49,27 +46,22 @@ pub(super) fn keep_up() {
     if !on() {
         return;
     }
-    static LAST: Mutex<(Option<Instant>, u32)> = Mutex::new((None, 0));
+    static LAST: Mutex<u32> = Mutex::new(0);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
-    if last.0.is_some_and(|at| now.duration_since(at) < EVERY) {
-        return;
-    }
-    last.0 = Some(now);
     let room = leonida_gpu::cardmem::use_and_target();
     // (Not known just now: another thread looks.)
     if room.is_none() {
         return;
     }
-    let next = step(last.1, super::recommend::hardware().vram_mb, room);
-    if next == last.1 {
+    let next = step(*last, super::recommend::hardware().vram_mb, room);
+    if next == *last {
         return;
     }
     let mut guard = super::state();
     let Some(o) = guard.as_mut().and_then(|s| s.opts.iter_mut().find(|o| o.def.key == KEY)) else { return };
     // Before the title's first apply its own number is not known.
     let Some(title) = o.title else { return };
-    last.1 = next;
+    *last = next;
     if !give(o, next, title) {
         return;
     }

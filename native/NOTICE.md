@@ -81,6 +81,7 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
   from **PengVIn** 0.3.3, commit `868b0c8` (`external/fog`, `external/water`; radicle.network, `rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b`, GPL-3.0),
   the port for Linux. The filters, their numbers and the places in the title's programs are PengVIn's; Darner wrote them for Direct3D 12, behind
   the title's own steps instead of in the place of one.
+- **Lone dots in the fog of RX 9000 cards** (native `leonida-native-pc`: `render/smooth/fog.rs`, `shaders/fog_even.hlsl`): Darner (`9a2cf434`, GPL-3.0-or-later).
 - **The map's cursor on wide pictures** (native `leonida-native-pc`: `engine/map_cursor.rs`): follows LazyRedCat's patch for Darner, which is
   adapted from the map fix of outcome's VI-Ultrawide (MIT License, Copyright (c) 2026 PicaroDL):
   Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files
@@ -118,6 +119,8 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
 - **The engine's own pictures made while the game loads** (`leonida-native-pc` `render/targets_ahead.rs`): Hustler AMD (GPL-3.0-or-later).
 - **A texture that moves before it is filled** (`leonida-native-pc` `render/files_card.rs`): pyrodonkey's Hustler-AMD, by way of Hustler AMD (`2bc16e9`,
   GPL-3.0-or-later).
+- **No barrier on a queue that only copies, on AMD's cards** (`leonida-native-pc` `render/card.rs`, `copy_barriers`, `render/files_card.rs` and `render/carry.rs`): as in the classic
+  renderer, after mynzjerko (`cf59e51`, GPL-3.0-or-later); found also by larp-more-better and by dilih's fork after LarpCeption. Where a list ends is written here.
 - **AMD FSR Ray Regeneration on Radeon RX 9000 cards** (`leonida-native-pc` `render/fsr_regeneration.rs`, `shaders/regeneration_*.hlsl`): Coroq (`ebbf1040`, GPL-3.0-or-later).
 - **What a lost card did not compile is left to another process** (`leonida-native-pc` `render/prepare.rs`): the idea is Coroq's (v1.6.0, `e4a1d5b`, GPL-3.0-or-later).
 - **Plants thrown up in a field drawn one after the other on an RX 7000** (`leonida-native-pc` `render/programs.rs`): Coroq (`020ea0c9`, GPL-3.0-or-later).
@@ -870,6 +873,8 @@ The lines of the first commit that named somebody, with their numbers there. The
 `crates/leonida-native-pc/src/render/pipelines.rs`
 
 - 925: card for good; on RX 7000 cards it runs. Car windows may look darker without. (From VODKA, GPL-3.0-or-later: VGLALALA.)
+- Programs left out by name (`leave_out.rs`): that this engine should have the classic one's switch is after Clancy (`42beccd`, ka1qux, GPL-3.0-or-later).
+- The pass before a car lamp's lens left out on AMD's cards (`LAMP_LENS`, and `AMD_LENS_PREPASS` in `../crates/leonida-gpu/src/pipeline/make.rs`): from Clancy (`751ec939`, ka1qux, GPL-3.0-or-later).
 
 `crates/leonida-native-pc/src/render/prepare.rs`
 
@@ -943,6 +948,7 @@ The lines of the first commit that named somebody, with their numbers there. The
 
 `crates/leonida-native-pc/src/render/streamline.rs`
 
+- Off first and its memory some presents later (`rested`): after hustler-pc's `render/streamline.rs` (Anachronic 1.0.4, `bc57069`, GPL-3.0-or-later).
 - 8: From Darner's `darner-gpu/src/slfg.rs` (GPL-3.0-or-later). What Streamline's functions and structures are like is that crate's `slfg/abi.rs` itself,
 - 33: (The project's name for NGX, the same as Darner's: an engine of nobody's.)
 
@@ -1662,6 +1668,10 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-pc/src/engine/small.rs` (`cells`), `src/render/estimate.rs` (what reflections gather), `src/render/structures.rs` (the order of what is unpacked) and `../apps/leonida/src/cutscene_question.rs`
 
 - After Darner (`171b59a8`, `ee044498`, `19d01ee0`, `602a3fa7`, GPL-3.0-or-later); the cells' width was found by larp-more-better and Tequila.
+
+`crates/leonida-native-pc/src/render/recorder.rs` (`rows_end`) and `../apps/leonida/src/tree_reflections.rs`
+
+- After Tequila (requests 375 and 382, GPL-3.0-or-later).
 
 `../apps/leonida/src/many_doors.rs`, `no_model.rs`, `sound_effects.rs` and `lists_of_returns.rs`
 

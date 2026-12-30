@@ -18,7 +18,7 @@ fn file() -> Option<(PathBuf, String)> {
     named.into_iter().chain(beside).chain(settings).find_map(|path| text_of(&path).ok().map(|text| (path, text)))
 }
 
-fn lines(text: &str) -> HashMap<String, String> {
+pub(crate) fn lines(text: &str) -> HashMap<String, String> {
     let line = |line: &str| {
         let (name, value) = line.split([';', '#']).next()?.split_once('=')?;
         let (name, value) = (name.trim(), value.trim());
@@ -197,6 +197,17 @@ mod tests {
         assert_eq!(["AutoPadLayout", "VehicleAutoCenter"].map(|n| line(&text, n)), ["0", "on"]);
         // (The same again changes nothing.)
         assert_eq!(taken_over(whole, &text), (text.clone(), 0));
+    }
+
+    /// What `bindings.ini` said of the aircraft goes with the first start, as all its keys do: one set of keys flies and not two. The rest of the file stays.
+    #[test]
+    fn nothing_that_flies_is_left_in_bindings_ini() {
+        let old = "# mine\nMoveUp = Z\nAircraftPitchForward = O\nAircraftPitchBack = N\nYawLeft = J\nLandingGear = P\nInvertY = 1\n";
+        let whole = "profile = custom\nmove_up = W\nflight_pitch_down = W, Num8\nflight_pitch_up = S, Num5\nflight_yaw_left = Q, Num7\nflight_gear = G\n";
+        let (text, _) = taken_over(whole, &with_lines(old, crate::layouts::Layout::Usual.lines()));
+        assert_eq!(["AircraftPitchForward", "AircraftPitchBack", "AircraftYawLeft", "AircraftYawRight", "AircraftGear"].map(|n| line(&text, n)), ["none"; 5]);
+        assert_eq!((line(&text, "MoveUp"), line(&text, "InvertY")), ("W", "1"));
+        assert!(text.starts_with("# mine\n") && !text.contains("YawLeft = J") && !text.contains("LandingGear"), "{text}");
     }
 
     #[test]

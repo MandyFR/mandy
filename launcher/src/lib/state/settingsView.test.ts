@@ -79,6 +79,18 @@ describe('tabModifiedCount', () => {
     expect(tabModifiedCount('launcher', ctx)).toBe(0)
   })
 
+  test('ray tracing is on unless the F1 menu’s file says off', () => {
+    for (const [kept, value] of [
+      [undefined, true],
+      ['1', true],
+      ['0', false],
+    ] as const) {
+      const ctx = context({ values: kept === undefined ? {} : { 'menu_style.ray_tracing': kept } })
+      expect(rowState(row('rayTracing'), ctx), String(kept)).toMatchObject({ value, isDefault: value })
+      expect(tabModifiedCount('image', ctx), String(kept)).toBe(value ? 0 : 1)
+    }
+  })
+
   test('nothing changed counts nothing on any tab', () => {
     for (const tab of TABS) expect(tabModifiedCount(tab, context()), tab).toBe(0)
   })

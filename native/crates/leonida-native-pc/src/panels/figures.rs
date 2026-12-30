@@ -7,6 +7,8 @@ pub(super) struct Figures {
     pub(super) frame: Option<f32>,
     /// The last frames, one after the other.
     pub(super) last: Vec<f32>,
+    /// The longest of the last minute.
+    pub(super) longest: Option<f32>,
     /// How busy the graphics card is (percent), and its memory: what the game has of it, and what it may have.
     pub(super) card: Option<f32>,
     pub(super) card_memory: Option<[u64; 2]>,
@@ -35,6 +37,7 @@ impl Figures {
         Figures {
             frame: (!recent.is_empty()).then(|| mean(&recent)),
             last: times[times.len().saturating_sub(LAST)..].to_vec(),
+            longest: times.iter().copied().reduce(f32::max),
             ..Figures::default()
         }
     }

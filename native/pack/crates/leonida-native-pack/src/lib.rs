@@ -372,11 +372,31 @@ fn anew(hash: u64, since: u32) -> bool {
     CHANGED.iter().any(|(number, of)| *number > since && of(hash))
 }
 
+/// Programs of the lit fog that the pack `amd-64-later` has without the fast floats (`emit::fog_exact`), which suppose that no number is infinite or
+/// none: the one of its tiles of class 4, which is the translation on these cards alone (`ours::TRANSLATED_LATER`). Ours has no such flag there, so
+/// neither has the translation that takes its place.
+///
+/// On an RX 9070 XT the fog in the rain has blue points, one place in each group of 8 x 4, where the distance jumps. That the fast floats make them
+/// is not shown: no card here has the points.
+const FOG: [u64; 1] = [0x7c14_19b5_888b_6d38];
+
+/// Whether program `hash` is translated without the fast floats on a card whose fog is (`fog`: [`emit::fog_exact`]).
+fn is_exact(hash: u64, fog: bool) -> bool {
+    fog && FOG.contains(&hash)
+}
+
 /// Runs `f` with the rules for program `hash` alone.
 fn by_program<R>(hash: u64, f: impl FnOnce() -> R) -> R {
+    by_program_on(hash, emit::fog_exact(), f)
+}
+
+/// [`by_program`] on a card with exact floats in its fog (`fog`), or any other.
+fn by_program_on<R>(hash: u64, fog: bool, f: impl FnOnce() -> R) -> R {
     emit::with_idle_lds_reads(IDLE_READS.contains(&hash), || {
         emit::with_typed_counts(COUNTS.contains(&hash), || {
-            emit::with_agreed_branches(AGREED.contains(&hash), || emit::with_first_bits_of_nothing(ROUNDS.contains(&hash), f))
+            emit::with_agreed_branches(AGREED.contains(&hash), || {
+                emit::with_first_bits_of_nothing(ROUNDS.contains(&hash), || emit::with_exact_floats(is_exact(hash, fog), f))
+            })
         })
     })
 }
@@ -1352,7 +1372,7 @@ mod tests {
         // The four that are translated, and the one of ours, with other code in each of its forms.
         let all = [0xfd83_93c7_f4e0_e3da, 0x0494_59e0_c78e_0d50, 0x1127_6d0c_8bbe_180a, 0x03e3_e267_83a5_799b, 0xf0c9_1b4d_2578_f5bf];
         assert!(all.into_iter().all(has_raw) && !has_raw(1));
-        assert!(ours::raw_differs(all[4]));
+        assert!(ours::raw_differs(all[4]) && ours::raw_stays_raw(all[4]));
         let light = [
             0x1171_43a2_78e9_a631, 0x1990_de5f_0da4_0d2e, 0x20b2_9129_b7ef_19a1, 0x280c_a1bc_1c66_1b09, 0x2dc3_64df_5d32_78b8,
             0x39f0_e9ae_b156_a61c, 0x4ffb_e3ba_14ce_55f2, 0x50d8_d611_c254_e5ed, 0x6a6b_a6d6_4dfa_b671, 0x6edb_bef1_8c70_bf09,
@@ -1367,6 +1387,39 @@ mod tests {
     #[test]
     fn our_own_programs_are_whole() {
         assert!(ours::all(), "one of ours cannot be read");
+    }
+
+    /// The pack `amd-64-later` has the translation of the fog's tiles of class 4; the packs of all other cards are as they were.
+    #[test]
+    fn a_later_radeon_alone_has_that_fog_translated() {
+        for hash in ours::TRANSLATED_LATER {
+            assert!(!ours::has_for(hash, false, true), "{hash:016x}: ours stands in the RX 9000's pack");
+            assert!(ours::has_for(hash, false, false) && !ours::has_for(hash, true, false), "{hash:016x}: another card's program is not the one it was");
+            assert!(emit::without_lean(|| ours::has(hash)), "{hash:016x}: no Radeon, and ours is not taken");
+        }
+    }
+
+    /// The program of the fog that is the translation on these cards alone has exact floats there, and no other program has.
+    #[test]
+    fn that_fog_alone_has_exact_floats() {
+        assert_eq!(FOG, ours::TRANSLATED_LATER);
+        assert!(is_exact(FOG[0], true) && !is_exact(FOG[0], false), "on another card");
+        // (Another class of the same pass, one of the lamps', and two that have nothing to do with the fog.)
+        for hash in [0xc7fe_ccae_4e01_e454, REFUSED[0], FENCED, TURNS] {
+            assert!(!is_exact(hash, true), "{hash:016x}");
+        }
+        // What it asks for reaches the translation, and nothing behind it.
+        let fast = |hash| by_program_on(hash, true, emit::fast_fp);
+        assert!(!fast(FOG[0]) && fast(FENCED) && by_program_on(FOG[0], false, emit::fast_fp));
+    }
+
+    /// Only a Radeon takes the forms without the `fast` flag, and they are the same programs to all that is around them.
+    #[test]
+    fn a_radeon_alone_has_exact_forms() {
+        let (others, fits, bytes) = ours::exact();
+        assert!(others, "another card's program is not the one it was");
+        assert!(fits, "an exact form binds or traces something else");
+        println!("{bytes} bytes for Radeons alone");
     }
 
     /// A card without rays refuses a program that traces, whatever else that does: each of ours has a form whose rays all miss.

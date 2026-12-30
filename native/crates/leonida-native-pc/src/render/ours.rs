@@ -183,6 +183,11 @@ fn books() -> &'static Books {
     &OURS
 }
 
+/// The bytes there are of a kind.
+pub(super) fn has(kind: Kind) -> u64 {
+    books().of(kind)[1]
+}
+
 /// A buffer in a heap of its own takes whole pages of these.
 const PAGE: u64 = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64;
 

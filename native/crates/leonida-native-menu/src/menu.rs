@@ -558,28 +558,49 @@ impl Menu {
             return;
         }
         let these = PERFORMANCE_SETTINGS.iter().filter_map(|&(key, value)| Some((Self::option(key)?, key, value)));
-        let these: Vec<_> = these.filter(|(o, ..)| self.fixed(Item::Opt(*o)).is_none()).collect();
-        if these.is_empty() {
-            self.place.note = Some(t("look.preset.performance.fixed").to_owned());
-            return;
-        }
-        let mut picks = Vec::new();
-        for (o, key, value) in these {
-            let aside = performance_backup_key(key);
-            let to = if on {
+        if on {
+            // Activation: only set options that are not pinned
+            let these: Vec<_> = these.filter(|(o, ..)| self.fixed(Item::Opt(*o)).is_none()).collect();
+            if these.is_empty() {
+                self.place.note = Some(t("look.preset.performance.fixed").to_owned());
+                return;
+            }
+            let mut picks = Vec::new();
+            for (o, key, value) in these {
+                let aside = performance_backup_key(key);
                 let was = self.picks[o].map_or("default", |i| SETTINGS[o].choices[i].text);
                 self.set_style(&aside, Some(was));
-                crate::files::choice(&SETTINGS[o], value)
-            } else {
+                picks.extend(crate::files::choice(&SETTINGS[o], value).map(|to| (o, to)));
+            }
+            self.set_style(PERFORMANCE_BACKUP_MARKER, Some("1"));
+            self.change(&picks);
+            self.place.note = Some(t("look.preset.performance.applied").to_owned());
+        } else {
+            // Deactivation: restore what is not pinned. A pinned one gets its old value in the file only: the pin says
+            // what runs, and when it is gone the player finds their own choice there, not the performance one.
+            let mut picks = Vec::new();
+            let mut written = Vec::new();
+            for (o, key, _value) in these {
+                let aside = performance_backup_key(key);
                 let was = self.style.get(&aside).and_then(|was| crate::files::choice(&SETTINGS[o], was));
+                if self.fixed(Item::Opt(o)).is_none() {
+                    if let Some(was) = was {
+                        picks.push((o, was));
+                    }
+                } else if let Some(was) = was {
+                    written.push((&SETTINGS[o], was));
+                }
+                // Always clean up the backup
                 self.set_style(&aside, None);
-                was
-            };
-            picks.extend(to.map(|to| (o, to)));
+            }
+            self.set_style(PERFORMANCE_BACKUP_MARKER, None);
+            self.change(&picks);
+            if !written.is_empty() {
+                let kept = self.options.keep(&written);
+                self.kept_in("settings.ini", kept);
+            }
+            self.place.note = Some(t("look.preset.performance.restored").to_owned());
         }
-        self.set_style(PERFORMANCE_BACKUP_MARKER, on.then_some("1"));
-        self.change(&picks);
-        self.place.note = Some(t(if on { "look.preset.performance.applied" } else { "look.preset.performance.restored" }).to_owned());
     }
 
     /// The row given its value `to`, by its place in the list.
