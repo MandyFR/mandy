@@ -1025,6 +1025,19 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
   flag for a smaller copy is another than at its build; both can stop the card for good. On RX 6000 cards at most four builds run beside each other, and
   nothing of ours beside them.
 * **What cannot be built** becomes an empty structure and is counted, so that rays come through.
+* **A geometry with nothing to build** keeps its place among the others, and the builder is told of one triangle (or box) that is a point there: three equal
+  corners in 32 bits each, at an address of ours (`Geometry::for_builder`). D3D12's text calls such a triangle degenerate, and no
+  ray hits it; of a box of no size it promises less: rays may be told of it, falsely. (Nobody has seen the engine have boxes.) That text says nothing of a geometry with none at all; Windows' own software card divides by how many there are where another beside it has some, and ends
+  the process. What a driver does with it is not known. (For some hours of 12-30 an "inactive" triangle stood there, whose x is no number, which the text
+  allows as well. Of a structure with nothing but such the software card made an instance behind which it lost a real one in some 3 of 100 builds; with a
+  point in none of 18000. In worlds of up to 21 instances that card loses a real one now and then whatever is beside it: in 1.8 of 100 with points, 1.6 with
+  full ones in their place, and 30 to 35 with the "inactive" ones. An RTX 3090 lost none.) In our own books it stays empty, so that one that gets corners is built anew and not brought up to date with another number of
+  them; and the engine is told of enough memory for it when it asks. Two kinds end up here: those the engine's record has no triangles of, and those that
+  **lack their corners** (triangles, but no corners, or no bytes from one to the next, or corners that have numbers and none of those; boxes may lie at one
+  place, that is no lack). The recorder looks up no address for what has no bytes, and with a nought in its place the builder read from address 0 on, or took the corners as they came. The line on structures counts both kinds, and the
+  log says what each of the second was (`a geometry without corners is built of none`): "but there is memory at their address" means that it may be a real one,
+  which rays then miss. An Arc B580 stopped at a read of 0x4000; that either was the cause has not been shown. A vertex buffer at an address the card has no
+  window for is told to it as one with nothing in it.
 * **An entry's address says nothing about which structure it is.** The engine keeps its entries (one a structure) in two pairs of hash tables and
   carries those in use over from one half to the other each frame, so the place an entry stood in belongs to somebody else soon after. What was not
   carried over goes on a list, and the function that works that list off is the only one that gives a structure of a file back. Ours are given back
@@ -1037,8 +1050,15 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
   reason is likely, not proven. One function says how many fit (the tables are made by it as well); it says 16384 for both now. The log's line on
   structures tells how full the lists were (`State::how_full`).
 * **Lists of instances are cleaned** all the same, as a guard: a card's builder may never come back from an instance whose address is no structure.
-  The build takes a copy of the list, in which `instances` of `rays.hlsl` has struck out (address 0) every instance whose structure is not a
-  built one of ours or that lies nowhere. The list of places tells: `all ones` is "no structure here", one less is "a structure without
+  The build takes a copy of the list, in which `instances` of `rays.hlsl` gives every instance whose structure is not a built one of ours, that names none
+  or that lies nowhere a structure of ours with nothing in it but a point, and a mask no ray looks for. Whatever its rows were, it lies at the eye, from
+  where all places are counted: rows of 3e38 on such a one took every good instance of its list away on Windows' software card. Its number stays, and where
+  its hits go. **None leaves it with address 0**, whoever wrote that. Who reads the list behind it asks for the mask (`rr_objects.hlsl`), not for the address.
+  D3D12's text calls such an instance legal, but Windows' own software card reads at that address and ends the process (0xC0000005); an RTX 3090 takes
+  it, and of other drivers nothing is known. (Until 12-30 those were struck out by a 0, and the engine's own 0 went through.) The card counts them and tells
+  it before it builds anything of them, in memory that is still there when the device is not. The line on structures says how many there were and why (`name no
+  structure`, `one that is not built`, `one that is not ours`, `lie nowhere`), and so do the reports on a card that is lost and on a game that has stood
+  still for half a minute. (Of how many: that count has 32 bits, and begins anew after some six hours.) The list of places tells: `all ones` is "no structure here", one less is "a structure without
   corners". It is marked when the memory of a structure that was given back goes, six frames later: the engine gives one back a frame or two after
   its last use, and the card may not have built that frame's list yet. (Until 12-24 it was marked at once: what the structure belonged to could be
   missing from that frame's reflections.) With the crash record on (`LEONIDA_NATIVE_D3D12_DRED=1`) each such instance is counted with its reason:
@@ -1436,7 +1456,8 @@ may make the same one at once; the first in stays), and each of the engine's sha
 * `LEONIDA_NATIVE_CARD_MARKS=0`: the card does not note how far it is. It does unless told not to, on every card and from the first start: a number
   as it begins each of our lists, one once all of the list is done, and one as each program or piece of our own work is begun (`stood.rs`), in memory
   of the process that stays when the device goes. When the card is lost, the failure line says how many lists it had finished, which it had begun and
-  not finished, the program it went on with last there, those before it, and which of them were in use for the first time.
+  not finished, the program it went on with last there, those before it, and which of them were in use for the first time; behind that, how many instances
+  for rays had nothing in them, and why.
 * `LEONIDA_NATIVE_D3D12_DRED=1` (by itself in the one start after a lost card, where a frame takes the card about a fifth longer, without the slow look at ray lists, not under Wine, where the record stays empty and each draw takes four times as long; `0`: never): when the card is lost, the host's failure line says which command of which of our lists it was at, by name (an indirect one with the size the card read for it), what other list (the window's, Streamline's) it stopped in, and where it stood in none the end of the last list it finished and the beginning of the first it did not; and which textures' memory went in the 8 s before (`crash.rs`:
   a marker in front of every draw, dispatch and build), and the address it could not read, if it kept one, with what lies there and what went
   lately. (Windows' system log has the driver's own record beside it, source `nvlddmkm`: the same `ESR` address in two losses is the same
@@ -1537,7 +1558,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_RT_EMPTY_TOP` | `0`, `1`: the ray structure with nothing in it has one instance of a triangle ten thousand kilometres away, which no ray reaches: Radeon cards stopped for good walking one of no instances. By itself `1` on AMD's cards under Windows, `0` on every other card, as in the classic renderer |
 | `LEONIDA_RT_STAYS_MAPPED` | `0`, `1`: memory behind the addresses of structures for rays, and of what is kept beside them, stays there once it was needed as long as the card has room, and does not go some seconds after the last piece in it did; on a card short of memory it goes once nobody came for it in 300 frames or 5 s. A Radeon of another port was lost where it went at once. By itself `1` on AMD's cards under Windows, `0` on every other card, as in the classic renderer |
 | `LEONIDA_RT_GATHER_BARRIER` | `0`, `1`: a full barrier before and behind each dispatch of the two ray traced gathers of far light, where Radeon cards stopped on the way into the world. By itself `1` on AMD's cards under Windows, `0` on every other card, as in the classic renderer |
-| `LEONIDA_RT_EMPTY_APART` | `0`, `1`: the ray structure with nothing in it, which rays get where the engine names none that is built, is a piece of the memory of all structures, or has a buffer of its own; by itself `1` on Intel's cards under Windows, `0` on every other card. The classic renderer's switch (`rays.rs`) |
+| `LEONIDA_RT_EMPTY_APART` | `0`, `1`: the ray structures with nothing in them, the one which rays get where the engine names none that is built and the one that instances without a structure get, are pieces of the memory of all structures, or have a buffer of their own each; by itself `1` on Intel's cards under Windows, `0` on every other card. The classic renderer's switch (`rays.rs`) |
 | `LEONIDA_NATIVE_SHADER_NO_LIVE_QUADS=0` | the programs for Intel's cards have killed pixels ask their quad whether to go on, as on the console; by itself none asks: they leave, or all go on where the quad is read behind the kill (Intel's compiler read a null pointer over the other form). For this switch and the three below: the shaders are made ready again at the next start, and once more when it is taken away; that is the way back. Read for the cards named alone |
 | `LEONIDA_NATIVE_SHADER_BYTES_APART=0` | the programs for Intel's cards swap bytes by shifts and masks of the whole word; by itself each byte is taken alone, for Intel's compiler made a wrong swap of the other form on the B series |
 | `LEONIDA_NATIVE_SHADER_LDS_FENCE=0` | the programs for Intel's cards have no fence before each access to a group's memory; by itself they do where a console wave is one of the host's, for Intel's compiler moved reads ahead of writes (tiles of shadow lit or dark at random) |

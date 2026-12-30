@@ -51,6 +51,14 @@ const PERFORM_UPDATE: u32 = 0x20;
 /// The flags a PC has. (The engine's others are the console's own.)
 const KNOWN: u32 = 0x3f;
 
+/// Three equal corners, or a box as large as nothing: what stands where there is nothing to build. A point, with nothing in it that is no number: D3D12 calls such
+/// a triangle degenerate, and no ray hits it. Of such a box its text promises less: rays may be told of it. (Nobody has seen the engine have boxes.) (DirectX-Specs, Raytracing, "Degenerate primitives and instances". The same text has "inactive" ones,
+/// whose x is no number, and those stood here first. Of a structure with nothing but such Windows' software card makes an instance behind which it loses a real
+/// one, in some 3 of 100 builds; with a point in none of 18000.)
+const POINT: [u32; 12] = [0; 12];
+/// The bytes of the counts of instances with nothing in them ([`Rays::left_out`]).
+const LEFT: u64 = 20;
+
 /// Formats the console has and a PC does not: numbers of corners packed in blocks (a PC's "16 bits of any kind"), positions in 8 bytes (a
 /// PC's two floats).
 const PACKED: u32 = 53;
@@ -58,6 +66,8 @@ const SMALL: u32 = 16;
 const NUMBERS_16: u32 = 57;
 const NUMBERS_32: u32 = 42;
 const FLOATS_3: u32 = 6;
+/// The bytes of a box: its least corner and its greatest.
+const BOX: u64 = 24;
 /// The bytes in front of positions in 8 bytes that say how to read them.
 pub(super) const SMALL_HEAD: u64 = 32;
 /// Words before a packed buffer's blocks, and the least it has behind them.
@@ -141,8 +151,10 @@ impl Inputs {
         // (Instances come and go: a structure of them is always built.)
         sum.write_u32(if self.kind == TOP { 0 } else { self.count });
         for g in geometries {
-            let [kind, transform, formats, counts, ..] = g.0;
-            [kind, u64::from(transform != 0), formats, counts].iter().for_each(|&w| sum.write_u64(w));
+            let [kind, second, formats, counts, ..] = g.0;
+            // (Whether triangles are moved; of boxes how many there are.)
+            let second = if g.of_triangles() { u64::from(second != 0) } else { second };
+            [kind, second, formats, counts].iter().for_each(|&w| sum.write_u64(w));
         }
         sum.finish()
     }
@@ -217,8 +229,63 @@ impl Geometry {
             NUMBERS_32 => 4 * u64::from(numbers),
             _ => 2 * u64::from(numbers),
         };
-        let all = if self.of_triangles() { u64::from(corners) } else { self.0[1] };
-        [of_numbers, all * self.stride()]
+        // (Boxes may all lie at one place, with no byte from one to the next: D3D12's text says so.)
+        let of_corners = if self.of_triangles() { u64::from(corners) * self.stride() } else { self.0[1].saturating_sub(1) * self.stride() + if self.0[1] != 0 { BOX } else { 0 } };
+        [of_numbers, of_corners]
+    }
+
+    /// There is nothing to build of it: no whole triangle, or no box.
+    pub(super) fn is_none(&self) -> bool {
+        if self.of_triangles() { self.triangles() == 0 } else { self.0[1] == 0 }
+    }
+
+    /// The same without its triangles, where there are some and none of their corners has a byte (none of them, or none from one to the next), or where its
+    /// corners have numbers and there are none. `None`: it is as it should be. (The recorder looks up no address for what has no bytes. With a nought in the
+    /// corners' place the builder looks for them from address 0 on; with one in the numbers' it takes the corners as they come.)
+    pub(super) fn without_corners(&self) -> Option<Geometry> {
+        if !self.of_triangles() {
+            return None;
+        }
+        let (numbers, corners) = self.counts();
+        let unnumbered = self.formats().0 != 0 && numbers == 0;
+        if (numbers, corners) == (0, 0) || self.bytes()[1] != 0 && !unnumbered {
+            return None;
+        }
+        let mut none = *self;
+        // (Neither numbers nor a format of theirs, nor a triangle that would be turned; the corners' format stays.)
+        none.0[2] &= !0xffff_ffff;
+        none.0[3] = 0;
+        none.0[6] &= 0x7fff;
+        Some(none)
+    }
+
+    /// What it lacks, for the log. `there`: the title has memory where its corners are said to be.
+    pub(super) fn lacks(&self, there: bool) -> String {
+        let ((numbers, corners), (of_numbers, of_corners)) = (self.counts(), self.formats());
+        let what = match () {
+            () if corners == 0 && there => "no corners are counted, but there is memory at their address: it may be a real one that rays miss now",
+            () if corners == 0 => "no corners are counted, and there is no memory at their address",
+            () if of_numbers != 0 && numbers == 0 => "its corners have numbers, and there are none",
+            () => "its corners lie no byte apart",
+        };
+        let (triangles, numbers_at, corners_at, stride) = (self.triangles(), self.numbers_at(), self.corners_at(), self.stride());
+        format!("{what}; {triangles} triangles, {numbers} numbers of format {of_numbers} at {numbers_at:#x}, {corners} corners of format {of_corners} at {corners_at:#x}, {stride} bytes from one to the next")
+    }
+
+    /// For the builder: as [`Self::for_card`], but where there is nothing to build one triangle or box that is a point, at `point` ([`POINT`]).
+    /// (D3D12's text says nothing of a geometry with none, and one builder at least divides by how many there are. Its place among the others stays. In our
+    /// own books it is empty: one that gets corners is built anew, and not brought up to date with another number of them.)
+    pub(super) fn for_builder(&self, places: [u64; 3], point: u64) -> D3D12_RAYTRACING_GEOMETRY_DESC {
+        if !self.is_none() {
+            return self.for_card(places);
+        }
+        let mut one = *self;
+        if self.of_triangles() {
+            (one.0[2], one.0[3], one.0[6]) = (u64::from(FLOATS_3) << 32, 3 << 32, 12);
+        } else {
+            (one.0[1], one.0[3]) = (1, BOX);
+        }
+        one.for_card([0, 0, point])
     }
 
     /// For the card: `places` are where it is moved to, its corners' numbers and its corners (or boxes), the way the card takes them.
@@ -329,6 +396,11 @@ pub(crate) struct Counts {
     /// The most bytes the engine counted in a frame for its own structures, and how many it allows.
     counted: AtomicU64,
     allowed: AtomicU64,
+    /// Geometries with nothing to build, each time one is built or brought up to date: by the engine's record, and because they lack their corners.
+    pub(super) empty: AtomicU64,
+    pub(super) bare: AtomicU64,
+    /// Structures with such a one beside others that have something, each time one is built or brought up to date.
+    pub(super) beside_full: AtomicU64,
     /// Programs that were given one that has memory, but was never built: they get the one with nothing in it.
     pub(super) early: AtomicU64,
     /// Rays traced where the program's table names no structure at all ([`Rays::nameless`]).
@@ -391,8 +463,16 @@ pub(crate) struct Rays {
     programs: [ID3D12PipelineState; 4],
     /// A structure with no instances, for programs whose own is not there.
     pub(super) nothing: u64,
-    /// Its memory, where it has some of its own ([`empty_apart`]).
-    _nothing: Option<ID3D12Resource>,
+    /// One of geometry with nothing but a point ([`POINT`]), for instances whose own is not there or that name none.
+    nobody: u64,
+    /// Their memory, where they have some of their own ([`empty_apart`]).
+    _nothing: Option<[ID3D12Resource; 2]>,
+    /// How many instances the card gave that one, as it counts them itself ([`Self::left_out`]), and where the processor reads it.
+    left: ID3D12Resource,
+    left_at: u64,
+    seen: Seen,
+    /// What the builder is told of where there is nothing to build ([`POINT`]).
+    pub(super) point: Mapped,
     /// The bytes a structure without geometry takes.
     pub(super) least: u64,
     /// The card can build structures at all.
@@ -458,6 +538,25 @@ pub(super) fn inputs(kind: u32, flags: u32, count: u32, instances: u64, descript
     }
 }
 
+/// The programs that run for builds, and what they are given.
+fn programs(device: &ID3D12Device) -> Result<(ID3D12RootSignature, [ID3D12PipelineState; 4]), String> {
+    // SAFETY: plain creations; programs of ours, whose root signature stands in each of them.
+    unsafe {
+        let signature: ID3D12RootSignature = device.CreateRootSignature(0, CODE[0]).map_err(err("the builds' root signature"))?;
+        let make = |code: &[u8]| {
+            let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(signature.clone())),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            };
+            let made = device.CreateComputePipelineState::<ID3D12PipelineState>(&desc);
+            std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+            made.inspect(super::ours::pipeline).map_err(err("a program for builds"))
+        };
+        Ok((signature.clone(), [make(CODE[0])?, make(CODE[1])?, make(CODE[2])?, make(CODE[3])?]))
+    }
+}
+
 /// How much a structure takes, a build's own notes, and an update's.
 fn ask(device: &ID3D12Device5, inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS) -> [u64; 3] {
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
@@ -503,36 +602,35 @@ impl Rays {
     fn on_a_card(device: &ID3D12Device, mapper: &Arc<Mapper>, tier: i32, radeon: Option<Radeon>) -> Result<Rays, String> {
         let builds = tier >= D3D12_RAYTRACING_TIER_1_0.0;
         let own: ID3D12Device5 = device.cast().map_err(err("the device's ray tracing"))?;
-        // SAFETY: plain creations; programs of ours, whose root signature stands in each of them.
-        let (queue, signature, programs) = unsafe {
-            let queue = Queue::of_kind(device, D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err("the structures' queue"))?;
-            let signature: ID3D12RootSignature = device.CreateRootSignature(0, CODE[0]).map_err(err("the builds' root signature"))?;
-            let make = |code: &[u8]| {
-                let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::ManuallyDrop::new(Some(signature.clone())),
-                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
-                    ..Default::default()
-                };
-                let made = device.CreateComputePipelineState::<ID3D12PipelineState>(&desc);
-                std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
-                made.inspect(super::ours::pipeline).map_err(err("a program for builds"))
-            };
-            (queue, signature.clone(), [make(CODE[0])?, make(CODE[1])?, make(CODE[2])?, make(CODE[3])?])
-        };
+        let queue = Queue::of_kind(device, D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err("the structures' queue"))?;
+        let (signature, programs) = programs(device)?;
         let (structures, numbers) = apart(|| Field::new(device, mapper, SPAN, builds))?;
         let pool = Field::new(device, mapper, POOL, false)?;
         let places = Mapped::new(device, SPAN / ALIGN * 4)?;
         // SAFETY: the whole mapping, which is ours.
         unsafe { std::ptr::write_bytes(places.cpu as *mut u8, 0xff, places.bytes as usize) };
+        let point = Mapped::new(device, size_of_val(&POINT) as u64)?;
+        // SAFETY: the whole mapping, which is ours.
+        unsafe { std::ptr::copy_nonoverlapping(POINT.as_ptr(), point.cpu as *mut u32, POINT.len()) };
+        let left = own_buffer(device, LEFT)?;
+        // SAFETY: a name for whoever looks at a capture.
+        let _ = unsafe { left.SetName(w!("instances with nothing in them")) };
+        // SAFETY: a plain question.
+        let left_at = unsafe { left.GetGPUVirtualAddress() };
         let least = if builds { ask(&own, &inputs(BOTTOM, FAST_TRACE, 0, 0, &[]))[0] } else { NOBODY };
         // (Without builds an address with memory behind it, which no program looks at.)
-        let (nothing, apart_from_all) = if builds { empty(device, &own, &queue, &structures, mapper, empty_apart(), far::far(radeon))? } else { (structures.va + structures.take(NOBODY)?, None) };
+        let ([nothing, nobody], apart_from_all) = if builds { empty(device, &own, &queue, &structures, mapper, (empty_apart(), far::far(radeon)), (&point, &left))? } else { ([structures.va + structures.take(NOBODY)?; 2], None) };
         // (The first of the pool is nobody's and stays noughts: where a program is led there, no triangle is found.)
         pool.take(ALIGN)?;
         Ok(Rays {
             device: own,
             nothing,
+            nobody,
             _nothing: apart_from_all,
+            left,
+            left_at,
+            seen: Seen::new(device)?,
+            point,
             least,
             on: tier >= D3D12_RAYTRACING_TIER_1_1.0 && super::light::rays(),
             builds,
@@ -560,6 +658,26 @@ impl Rays {
     /// Structures are built.
     pub(super) fn on(&self) -> bool {
         self.on
+    }
+
+    /// How many instances stand in lists of them with nothing in them, since the start (as far as the card has told): that name no structure, one that is not
+    /// built, one that is not ours; and that lie nowhere. The last is how many it looked up in all.
+    pub(super) fn left_out(&self) -> [u32; 5] {
+        self.seen.left_out()
+    }
+
+    /// Where the program that looks instances up counts them, and the structure it gives those with nothing in them.
+    pub(super) fn left_at(&self) -> (u64, u64) {
+        (self.left_at, self.nobody)
+    }
+
+    /// Has the card tell the processor how many there were ([`Self::left_out`]). (The barriers around it are the caller's.)
+    ///
+    /// # Safety
+    /// `list` is open and may have copies.
+    pub(super) unsafe fn tells(&self, list: &ID3D12GraphicsCommandList7) {
+        // SAFETY: the caller's; buffers that live as long as the renderer.
+        unsafe { list.CopyBufferRegion(&self.seen.buffer, 0, &self.left, 0, LEFT) }
     }
 
     /// Whether a structure built with the flags `was` may be brought up to date with `now`, by its card. On AMD's a structure of instances is built
@@ -617,12 +735,13 @@ impl Rays {
         }
         // (The builder looks whether an address is there, not where it is.)
         let there = |address: u64| if address != 0 { ALIGN } else { 0 };
-        let all: Vec<_> = geometries.iter().map(|g| g.for_card([there(g.transform()), if g.counts().0 != 0 { ALIGN } else { 0 }, ALIGN])).collect();
+        let all: Vec<_> = geometries.iter().map(|g| g.for_builder([there(g.transform()), if g.counts().0 != 0 { ALIGN } else { 0 }, ALIGN], ALIGN)).collect();
         ask(&self.device, &inputs(of.kind, of.wanted(), if of.kind == TOP { of.count } else { all.len() as u32 }, ALIGN, &all))
     }
 
-    /// The same for a description of the engine's. Where none are built those of geometry take nothing: that is the engine's own word for none, and it
-    /// takes no memory and builds nothing then.
+    /// The same for a description of the engine's, which takes that much memory and no more. Where none are built those of geometry take nothing: that is the
+    /// engine's own word for none, and it takes no memory and builds nothing then. (Of a geometry that lacks its corners: what it takes with them, or what is
+    /// built in its place, whichever is more. The corners may be there the next time.)
     ///
     /// # Safety
     /// It and its geometries are alive for the call.
@@ -633,7 +752,19 @@ impl Rays {
             if !self.on && of.kind != TOP {
                 return [0; 3];
             }
-            self.sizes(&of, &of.geometries())
+            let mut all = of.geometries();
+            let as_said = self.sizes(&of, &all);
+            let mut lacks = false;
+            for g in &mut all {
+                if let Some(none) = g.without_corners() {
+                    (*g, lacks) = (none, true);
+                }
+            }
+            if !lacks {
+                return as_said;
+            }
+            let as_built = self.sizes(&of, &all);
+            std::array::from_fn(|i| as_said[i].max(as_built[i]))
         }
     }
 
@@ -940,7 +1071,8 @@ impl Rays {
         format!(
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
-             {} sizes asked, {} taken, {} given back, {} without memory; {} times one was named before it was built, {} times none was named; at most in a frame since the last line: \
+             {} sizes asked, {} taken, {} given back, {} without memory; geometries with nothing to build: {} by their records, {} for want of corners, beside full ones in {} structures; {} times one was named before it was built, {} times none was named; \
+             {}; at most in a frame since the last line: \
              {} materials (16384 fit), {} new of files; {} frames with as many new ones as may be; {} of the engine's {} MiB counted; \
              the builds work in {} buffers of {} MiB{}",
             n(&c.built),
@@ -962,8 +1094,12 @@ impl Rays {
             n(&c.taken),
             n(&c.given_back),
             n(&c.refused),
+            n(&c.empty),
+            n(&c.bare),
+            n(&c.beside_full),
             n(&c.early),
             n(&c.nameless),
+            in_words(self.left_out()),
             c.materials.swap(0, Relaxed),
             c.files_new.swap(0, Relaxed),
             n(&c.files_full),
@@ -1042,7 +1178,7 @@ fn of_nvidia(device: &ID3D12Device) -> bool {
 /// What a structure takes on a card that builds none: the engine keeps memory for it, and nobody ever fills or reads it.
 const NOBODY: u64 = 1024;
 
-/// `LEONIDA_RT_EMPTY_APART`, the classic renderer's switch: whether the structure with nothing in it has memory of its own, and not a piece of the
+/// `LEONIDA_RT_EMPTY_APART`, the classic renderer's switch: whether the structures with nothing in them have memory of their own, and not a piece of the
 /// field's. By itself on Intel's cards: one of the changes behind which an Arc B580 no longer stopped.
 fn empty_apart() -> bool {
     static ASKED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
@@ -1060,19 +1196,75 @@ fn structure_buffer(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Resource,
     made.inspect(|made| super::ours::counted(super::ours::Kind::Rays, made, bytes)).ok_or_else(|| "no buffer for a structure".to_owned())
 }
 
-/// Builds a structure without instances, or with one no ray reaches (`far`: [`far`]), and waits for it: its address, and its memory where that is its own
-/// (`apart`).
-fn empty(device: &ID3D12Device, own: &ID3D12Device5, queue: &ID3D12CommandQueue, structures: &Field, mapper: &Mapper, apart: bool, far: bool) -> Result<(u64, Option<ID3D12Resource>), String> {
+/// Some words that the card writes and the processor sees: noughts at first. In memory of this process's, where that can be had: it is there when the device is not.
+#[derive(Clone)]
+struct Seen {
+    buffer: ID3D12Resource,
+    _heap: Option<ID3D12Heap>,
+    words: usize,
+}
+
+/// Those of the renderer that was made last, for the report on a lost card.
+static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+
+impl Seen {
+    fn new(device: &ID3D12Device) -> Result<Seen, String> {
+        let seen = match super::stood::memory(device, LEFT as usize) {
+            Ok((words, heap, buffer)) => Seen { buffer, _heap: Some(heap), words },
+            Err(_) => Seen::read_back(device)?,
+        };
+        *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(seen.clone());
+        Ok(seen)
+    }
+
+    fn read_back(device: &ID3D12Device) -> Result<Seen, String> {
+        let desc = super::space::buffer_desc(LEFT, D3D12_RESOURCE_FLAG_NONE);
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let (mut made, mut at): (Option<ID3D12Resource>, _) = (None, std::ptr::null_mut());
+        // SAFETY: a plain creation; it stays mapped as long as it lives, and nobody else has it yet.
+        unsafe {
+            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut made).map_err(err("the card's counts"))?;
+            let buffer = made.ok_or("no room for the card's counts")?;
+            super::ours::buffer(D3D12_HEAP_TYPE_READBACK, &buffer, desc.Width);
+            buffer.Map(0, None, Some(&mut at)).map_err(err("the card's counts for the processor"))?;
+            std::ptr::write_bytes(at.cast::<u8>(), 0, LEFT as usize);
+            Ok(Seen { buffer, _heap: None, words: at as usize })
+        }
+    }
+
+    fn left_out(&self) -> [u32; 5] {
+        // SAFETY: so many words that stay as long as we do; the card writes each of them whole.
+        std::array::from_fn(|n| unsafe { (self.words as *const u32).add(n).read_volatile() })
+    }
+}
+
+/// The counts in words.
+fn in_words([none, unbuilt, elsewhere, nowhere, all]: [u32; 5]) -> String {
+    format!("instances with nothing in them: {none} name no structure, {unbuilt} one that is not built, {elsewhere} one that is not ours, {nowhere} lie nowhere, of {all} looked up")
+}
+
+/// For the report on a card that is lost, or that nothing comes back from: how many instances had nothing in them, as far as the card had told. (It tells before
+/// it builds anything of them. "Of 0 looked up": it never came to that.)
+pub(super) fn told() -> String {
+    SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or_else(String::new, |seen| format!("; {}", in_words(seen.left_out())))
+}
+
+/// Builds the two structures with nothing in them, and waits for them: one without instances, or with one no ray reaches (`far`: [`far`]), and one of geometry
+/// with a point. Their addresses, and their memory where that is their own (`apart`). `left` is all noughts then.
+fn empty(device: &ID3D12Device, own: &ID3D12Device5, queue: &ID3D12CommandQueue, structures: &Field, mapper: &Mapper, (apart, far): (bool, bool), (point, left): (&Mapped, &ID3D12Resource)) -> Result<([u64; 2], Option<[ID3D12Resource; 2]>), String> {
     let far = if far { Some(Far::new(device, own, structures)?) } else { None };
     let of = far.as_ref().map_or_else(|| inputs(TOP, FAST_TRACE, 0, 0, &[]), Far::top);
     let [bytes, notes, _] = ask(own, &of);
-    let memory = if apart { Some(structure_buffer(device, bytes)?) } else { None };
-    let at = match &memory {
-        // SAFETY: a live buffer.
-        Some(memory) => unsafe { memory.GetGPUVirtualAddress() },
-        None => structures.va + structures.take(bytes)?,
+    let none = [Geometry([1 << 32, 0, u64::from(FLOATS_3) << 32, 0, 0, 0, 12]).for_builder([0; 3], point.va)];
+    let of_none = inputs(BOTTOM, FAST_TRACE, 1, 0, &none);
+    let [its_bytes, its_notes, _] = ask(own, &of_none);
+    let memory = if apart { Some([structure_buffer(device, bytes)?, structure_buffer(device, its_bytes)?]) } else { None };
+    let [at, nobody] = match &memory {
+        // SAFETY: live buffers.
+        Some(both) => both.each_ref().map(|b| unsafe { b.GetGPUVirtualAddress() }),
+        None => [structures.va + structures.take(bytes)?, structures.va + structures.take(its_bytes)?],
     };
-    let scratch = own_buffer(device, notes)?;
+    let scratch = own_buffer(device, notes.max(its_notes))?;
     // SAFETY: a list of our own with one build into memory of ours, run to its end before anything of it goes.
     unsafe {
         let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err("an allocator"))?;
@@ -1089,9 +1281,11 @@ fn empty(device: &ID3D12Device, own: &ID3D12Device5, queue: &ID3D12CommandQueue,
             far.build(&list);
         }
         list.BuildRaytracingAccelerationStructure(&desc, None);
-        if apart {
-            barrier(&list);
-        }
+        barrier(&list);
+        list.BuildRaytracingAccelerationStructure(&D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC { DestAccelerationStructureData: nobody, Inputs: of_none, ..desc }, None);
+        // (The point is nothing but noughts. Nobody promises what is in new memory.)
+        list.CopyBufferRegion(left, 0, &point.resource, 0, LEFT);
+        barrier(&list);
         list.Close().map_err(err("the empty structure's list"))?;
         mapper.before(queue)?;
         queue.ExecuteCommandLists(&[Some(list.cast().map_err(err("a list"))?)]);
@@ -1101,7 +1295,7 @@ fn empty(device: &ID3D12Device, own: &ID3D12Device5, queue: &ID3D12CommandQueue,
         device.GetDeviceRemovedReason().map_err(err("the card, after an empty structure"))?;
         super::card::through_with((allocator, list));
     }
-    Ok((at, memory))
+    Ok(([at, nobody], memory))
 }
 
 #[path = "rays_far.rs"]

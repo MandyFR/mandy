@@ -2108,11 +2108,13 @@ impl Recorder {
                 unsafe { (get::<u64>(object + 0x38), get::<u32>(object + 8), u32::from(get::<u16>(object + 0xc)) & 0xfff) };
             let bytes = u64::from(stride) * u64::from(elements);
             let address = self.r.space.title_address(address) + offset;
-            views[n] = D3D12_VERTEX_BUFFER_VIEW {
-                BufferLocation: self.reached("vertices", address, bytes.saturating_sub(offset).max(1)),
-                SizeInBytes: bytes.saturating_sub(offset) as u32,
-                StrideInBytes: step,
-            };
+            let va = self.reached("vertices", address, bytes.saturating_sub(offset).max(1));
+            // (Its place among the others stays. With a size the card would read from address 0 on.)
+            if va == 0 {
+                self.r.why_of("a vertex buffer without memory", || format!("place {n} of {count}: {elements} of {stride} bytes at {address:#x}"));
+            } else {
+                views[n] = D3D12_VERTEX_BUFFER_VIEW { BufferLocation: va, SizeInBytes: bytes.saturating_sub(offset) as u32, StrideInBytes: step };
+            }
             n += 1;
         }
         if self.vertices != views[..n] {
