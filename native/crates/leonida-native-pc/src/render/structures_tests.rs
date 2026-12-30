@@ -592,7 +592,7 @@ fn rays_go_through_no_structure_of_geometry() {
     // SAFETY: a record of the test's.
     unsafe { s.d.rec.build(&[record], &[at], &[0]) };
     s.top(&[(0.0, 1, at)]);
-    assert_eq!(s.hits()[0].far, 5.0);
+    assert_eq!(s.hits()[0].far, 15.0);
     assert!(s.d.r.rays.at(at).is_some_and(|(_, built)| built.is_some()) && !s.d.r.rays.traceable(at));
     s.d.r.rays.wait(false);
     s.show(at);
