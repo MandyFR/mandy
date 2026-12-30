@@ -1701,7 +1701,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
   (`3877a16`, GPL-3.0-or-later).
 - The barriers around the two gathers: after `fablinoo/kelvaroq` (GPL-3.0-or-later) by way of `DismalWraps/Palmline` (`5518716`), with `ka1qux/clancy-larp`
   (`de8f57a`) and `iamsandakelum/ravana` (`b16b825`, Sandakelum Senevirathna, GPL-3.0-or-later).
-- The structures' memory that stays: after the usual engine's `../crates/leonida-gpu/src/sparse.rs` (`LEONIDA_RT_STAYS_MAPPED`).
+- The structures' memory that stays: after the usual engine's `../crates/leonida-gpu/src/sparse.rs` (`LEONIDA_RT_STAYS_MAPPED`). That it goes back on a card
+  short of memory (`field.rs`): after clancy-larp v3.1.10 (`70536370`, ka1qux, GPL-3.0-or-later).
 
 `crates/leonida-native-pc/src/engine/small.rs` (`nearest`) and, for the other engine, `../crates/leonida-game/src/hooks.rs` (`stream_band_near`)
 
