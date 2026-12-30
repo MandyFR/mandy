@@ -2072,6 +2072,12 @@ pub struct BrokenHalves {
     /// `(skeleton, out, name)` of the other half: the bone of that name.
     pub named: CallSite,
     pub named_code: Function,
+    /// `(part, object, number, kind) -> made`: what moves one part of an object, by the bone of the same number. The one
+    /// call of it; its caller takes "not made" for an answer.
+    pub part: CallSite,
+    pub part_code: Function,
+    /// `(the object's, its own) -> skeleton`, as `part` asks for it.
+    pub skeleton: Function,
 }
 
 /// A hit nobody survives, and the part of an object it needs without a look at whether it is there (`apps/leonida`
@@ -3003,6 +3009,9 @@ const HOOKS: &[Hooks] = &[Hooks {
         bone_code: Function { rva: 0x4DA_1090, entry: Code::new(81, 0xee8f_c7b7_89ac_dbc1), rip_relative: &[] },
         named: CallSite { rva: 0x131_A940, target: 0x6_E840 },
         named_code: Function { rva: 0x6_E840, entry: Code::new(52, 0xb33b_ace0_9aa2_bb8f), rip_relative: &[] },
+        part: CallSite { rva: 0x269_1D0D, target: 0x269_1D80 },
+        part_code: Function { rva: 0x269_1D80, entry: Code::new(189, 0x41d5_0c05_82bf_0f84), rip_relative: &[] },
+        skeleton: Function { rva: 0x4E2_5940, entry: Code::new(70, 0xc652_f846_fd31_598a), rip_relative: &[] },
     }),
     missing_part: Some(MissingPart {
         // push r15; push r14; push r12.
