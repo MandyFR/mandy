@@ -1,4 +1,4 @@
-//! « Quit game » in the game's own pause menu with this engine: the row, the question and the order of saving and ending are the usual engine's
+//! « Save & quit » in the game's own pause menu with this engine: the row, the question and the order of saving and ending are the usual engine's
 //! (`pause_entry.rs`, `settings/leave.rs`, `leaving.rs`), over what stands here of the rest of that engine: which of the game's menus is open, a menu that shows
 //! only that question, and the saves of the story as this engine writes them.
 //!

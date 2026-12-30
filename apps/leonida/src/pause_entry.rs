@@ -1,4 +1,4 @@
-//! « Quit game » in the title's own pause menu (`leonida_game::hooks::PauseMenu`, `LEONIDA_QUIT_ENTRY`).
+//! « Save & quit » in the title's own pause menu (`leonida_game::hooks::PauseMenu`, `LEONIDA_QUIT_ENTRY`).
 //!
 //! A console title has no such row: the console's own menu ends it. Here it is the title that makes the row, as one of
 //! its own. Each time the menu opens the title reads the list of its rows from a source; the settings' row is copied
@@ -589,14 +589,14 @@ fn our_words() -> *const c_char {
     let title = MENU.get().and_then(|menu| mem::read_u32(menu.base + menu.table.language));
     let tag = title.and_then(tag_of).unwrap_or_else(leonida_core::i18n::language);
     let all = all_words();
-    all.iter().find(|(of, _)| *of == tag).or(all.first()).map_or(c"Quit game".as_ptr(), |(_, words)| words.as_ptr())
+    all.iter().find(|(of, _)| *of == tag).or(all.first()).map_or(c"Save & quit".as_ptr(), |(_, words)| words.as_ptr())
 }
 
 /// The row's words in each of our languages, for good.
 fn all_words() -> &'static [(&'static str, CString)] {
     static ALL: OnceLock<Vec<(&'static str, CString)>> = OnceLock::new();
     ALL.get_or_init(|| {
-        let words = |tag| CString::new(leonida_core::i18n::text_of(tag, "leave.entry").unwrap_or("Quit game"));
+        let words = |tag| CString::new(leonida_core::i18n::text_of(tag, "leave.entry").unwrap_or("Save & quit"));
         leonida_core::i18n::languages().filter_map(|(tag, _)| Some((tag, words(tag).ok()?))).collect()
     })
 }
@@ -768,8 +768,8 @@ pub fn install(blake3_hex: &str, base: usize) {
     }
     PUTS_IN.store(true, Ordering::Release);
     match beside {
-        None => tracing::info!("hook: « Quit game » in the pause menu ({SWITCH})"),
-        Some(file) => tracing::info!("hook: « Quit game » in the pause menu, beside the rows of {file}: the title's lookup of a text is left to it ({SWITCH})"),
+        None => tracing::info!("hook: « Save & quit » in the pause menu ({SWITCH})"),
+        Some(file) => tracing::info!("hook: « Save & quit » in the pause menu, beside the rows of {file}: the title's lookup of a text is left to it ({SWITCH})"),
     }
 }
 
