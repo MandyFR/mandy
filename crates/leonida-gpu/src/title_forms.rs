@@ -27,7 +27,7 @@ const ASKED_FORMS: &[(&str, &str)] = &[
 /// `fast` flag, which lets the card's compiler suppose that no number is ever infinite or not a number and take the
 /// guards against them out ("0 times anything is 0", "is it finite"). AMD's does. In it, the folder's own replacements
 /// and, in a folder of the same name, those of the switches of [`TITLE_FORMS`] that are not an Intel card's; for the view
-/// heap every Radeon has alone (1,000,000 slots). Every other card, and Wine, keeps the builds beside it.
+/// heap every Radeon has alone (1,000,000 slots). Every other card, and Wine, keeps the builds beside it or in [`SOUND`].
 const EXACT: &str = "exact";
 
 /// The replacements no Radeon runs under Windows (`shader_replace::host_allows`), which have no build in [`EXACT`]: the
@@ -39,6 +39,13 @@ const NOT_ON_A_RADEON: [&str; 4] = [
     "117143a278e9a631.compute",
     "191ecaed66eea3b1.compute",
 ];
+
+/// The folder of the builds an Intel card takes under Windows, and a Radeon under Wine, of every replacement that traces: the
+/// same sources behind `shaders/replace/sound_rays.hlsli`, so that a ray without a place, a way or sound ends meets nothing
+/// and never reaches the card. In it the builds of the folder's own, with those for the large view heap beside them where an
+/// Intel card takes them, and in a folder of the same name those with typed atomics ([`RAW_ATOMICS`]), an Intel card's.
+/// (A Radeon under Windows has the like in [`EXACT`].) No other card takes one, or knows of them.
+const SOUND: &str = "sound-rays";
 
 /// The folder of the builds a card without ray queries takes (below DirectX ray tracing 1.1), of every replacement that
 /// traces: the same sources with a `RayQuery` of ours in place of the card's, whose rays find nothing

@@ -83,7 +83,10 @@ fn crashed(at: usize) {
 
 /// Who waits for whom, and whether it is the card.
 fn stood_still() {
-    tracing::error!("the game has stood still for half a minute and ends itself; {}; this is where its threads are:", crate::render::how_far());
+    tracing::error!("the game has stood still for half a minute and ends itself; {}", crate::render::how_far());
+    // (By another thread, and not for long: Windows is asked, and may stand as well.)
+    within(Duration::from_secs(1), || tracing::error!("the game's memory then: {}", crate::render::how_full().unwrap_or_else(|| "not known".into())));
+    tracing::error!("this is where its threads are:");
     leonida_native_loader::dump_stacks();
 }
 

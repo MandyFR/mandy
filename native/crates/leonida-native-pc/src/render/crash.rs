@@ -311,7 +311,7 @@ fn to_blame(known: &str) -> &'static [&'static str] {
 
 /// What the runtime kept, as far as it was to.
 fn known(device: &ID3D12Device) -> String {
-    let mut text = super::stood::told();
+    let mut text = super::stood::told() + &super::hooks::before_the_loss() + &super::rays::told();
     if watched() {
         text += &fault(device);
         text += &went();

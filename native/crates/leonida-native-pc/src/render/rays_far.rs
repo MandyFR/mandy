@@ -39,7 +39,7 @@ pub(super) fn far(radeon: Option<Radeon>) -> bool {
     wanted("LEONIDA_RT_EMPTY_TOP", radeon)
 }
 
-/// Whether memory of a [`Field`] stays for good.
+/// Whether memory of a [`Field`] stays as long as the card has room.
 pub(in crate::render) fn stays_mapped() -> bool {
     wanted("LEONIDA_RT_STAYS_MAPPED", crate::render::card::radeon())
 }

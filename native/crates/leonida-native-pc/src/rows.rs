@@ -51,6 +51,7 @@ pub static ROWS: &[Row] = &[
     now("cores", "LEONIDA_NATIVE_CORES", &["free", "ccd"]),
     now("fog_filter", "LEONIDA_NATIVE_FOG_FILTER", &["0", "1"]),
     now("water_filter", "LEONIDA_NATIVE_WATER_FILTER", &["0", "1"]),
+    now("path_tracing", "LEONIDA_NATIVE_PATH_TRACING", &["off", "lite", "full"]),
     always("rebar", "The game writes straight into the card's memory. The renderer needs that and has no other way."),
     always("wc_no_back", "Only the few pictures the game itself reads are copied back."),
     always("inplace_view", "The card reads the game's memory where it is; nothing is copied for it first."),
@@ -130,6 +131,7 @@ pub fn set(key: &str, value: &str) -> bool {
         "cores" => cores::keep(value == "ccd"),
         "fog_filter" => render::smooth::ask_fog(on),
         "water_filter" => render::smooth::ask_water(on),
+        "path_tracing" => render::path_tracing::ask(render::path_tracing::Mode::of(at as u8)),
         "audio_heap_lock" => leonida_native_sound::stays(on),
         "skip_title_asserts" => {
             let Some(&(base, bytes)) = TITLE.get() else { return false };

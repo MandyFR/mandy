@@ -263,8 +263,18 @@ fn held_until(now: Instant, wait: Duration, limit: Duration, due: Instant) -> Op
     (until > now + wait).then_some(until)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For the tests on this thread: the frame begun last, as they say.
+    pub(crate) static TEST_FRAME: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
 /// Frames begun so far (frame waits that ended).
 pub fn current() -> u64 {
+    #[cfg(test)]
+    if let Some(frame) = TEST_FRAME.get() {
+        return frame;
+    }
     FRAME.load(Ordering::Relaxed)
 }
 
@@ -496,6 +506,8 @@ pub(crate) extern "system" fn wait(
         crate::host::tick();
         // The streamed pool's elastic budget takes its step (small cards).
         crate::pager::frame_begins();
+        // The fade variants whose base was first bound two frames ago are asked for.
+        crate::pipeline::apart::frame_begins();
         crate::stall::start();
         // Reflex: the frame begins here; its submission is marked at its
         // first work (`crate::reflex::StartPending`).

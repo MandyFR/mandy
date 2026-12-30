@@ -137,7 +137,7 @@ fn sources() -> &'static str {
 /// 1, and the one of 2.2.1 it is taken for: but for what [`naming`] says of these two, both name every blob alike, and
 /// nobody's list is to be gone over again. A later change of one of the files gives a hash that is not here, and
 /// `the_naming_files_hash_is_settled` fails until somebody says whether the names changed with it.
-const AS_BEFORE: (&str, &str) = ("55a1619acb89", "1a95a0b46c99");
+const AS_BEFORE: (&str, &str) = ("4390750a46f0", "1a95a0b46c99");
 
 fn as_before(hash: String) -> String {
     if hash == AS_BEFORE.0 { AS_BEFORE.1.to_owned() } else { hash }
@@ -162,7 +162,7 @@ fn naming_of<'a>(parts: impl Iterator<Item = &'a [u8]>) -> String {
 /// Asked after the replacements are opened (`super::known::use_translations`).
 ///
 /// And the translation's forms that take some programs only (`leonida_shader::emit::amd::forms_by_program`), a Radeon's
-/// alone: a version that has another of them changes no program's key but those, and the first start looks at the list
+/// or an Intel card's: a version that has another of them changes no program's key but those, and the first start looks at the list
 /// again for these.
 pub fn replacements() -> String {
     id_of(&crate::shader_replace::identity(), &leonida_shader::emit::amd::forms_by_program())

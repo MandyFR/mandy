@@ -11,6 +11,7 @@ publish.workspace = true
 doctest = false
 
 [dependencies]
+blake3.workspace = true
 leonida-core = { path = "../../../crates/leonida-core" }
 leonida-game = { path = "../../../crates/leonida-game" }
 leonida-lua = { path = "../../../crates/leonida-lua" }

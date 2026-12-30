@@ -224,12 +224,31 @@ impl ID3D12GraphicsCommandList4_Impl for Told_Impl {
     fn CopyRaytracingAccelerationStructure(&self, to: u64, from: u64, how: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE) {
         self.is(format!("structure {to:x} {from:x} {how:?}"));
     }
+    fn BuildRaytracingAccelerationStructure(&self, d: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, _: u32, _: *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC) {
+        // SAFETY: what the list was given: geometries one behind the other, of the kind each says it is.
+        let text = unsafe {
+            let of = &(*d).Inputs;
+            let all = if of.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL { std::slice::from_raw_parts(of.Anonymous.pGeometryDescs, of.NumDescs as usize) } else { &[] };
+            all.iter().fold(format!("build {}", if of.Flags.0 & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 != 0 { "again" } else { "anew" }), |text, g| {
+                if g.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
+                    let t = g.Anonymous.Triangles;
+                    format!("{text}, {} numbers at {:x} of {} corners at {:x}", t.IndexCount, t.IndexBuffer, t.VertexCount, t.VertexBuffer.StartAddress)
+                } else {
+                    let b = g.Anonymous.AABBs;
+                    format!("{text}, {} boxes at {:x}", b.AABBCount, b.AABBs.StartAddress)
+                }
+            })
+        };
+        self.is(text);
+        // SAFETY: as above.
+        let d = unsafe { &*d };
+        self.is(format!("its places: {:x} {:x} {:x} {:x}", d.DestAccelerationStructureData, d.SourceAccelerationStructureData, d.ScratchAccelerationStructureData, d.Inputs.Flags.0));
+    }
     no! {
         BeginRenderPass(n: u32, t: *const D3D12_RENDER_PASS_RENDER_TARGET_DESC, d: *const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC, f: D3D12_RENDER_PASS_FLAGS);
         EndRenderPass();
         InitializeMetaCommand(c: Ref<ID3D12MetaCommand>, d: *const c_void, n: usize);
         ExecuteMetaCommand(c: Ref<ID3D12MetaCommand>, d: *const c_void, n: usize);
-        BuildRaytracingAccelerationStructure(d: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, n: u32, i: *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC);
         EmitRaytracingAccelerationStructurePostbuildInfo(d: *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC, n: u32, a: *const u64);
         SetPipelineState1(s: Ref<ID3D12StateObject>);
         DispatchRays(d: *const D3D12_DISPATCH_RAYS_DESC);

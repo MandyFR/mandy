@@ -3111,6 +3111,34 @@ mod gpu {
         }
     }
 
+    /// `LEONIDA_JOINED_ADDITIONS`: in one program of an Intel card a wave adds to a buffer once for each place, through a view with a format as through a raw
+    /// one; an addition whose old value is read, any other atomic, any other program and any other card's are what they were.
+    #[test]
+    fn a_wave_adds_together_in_one_program_of_an_intel_card() {
+        use super::super::amd::{BINNED_RAYS, enter_declared_registers};
+        const ADD: u8 = 0x32;
+        // v5 = 0 (the place), v0 = 7, v1 = 3.
+        let ops = |intel, program, op, reads, registers| {
+            let _program = super::super::by_hash::enter_hash(program);
+            let _declared = enter_declared_registers(registers);
+            let mut body = vec![vop1(0x001, 5, 128), vop1(0x001, 0, 135), vop1(0x001, 1, 131)];
+            body.extend(buffer_atomic(op, 0, 5, 8, false, reads));
+            on_intel(intel, || super::super::shader::recording(|| build_cs(&body, false)).1)
+        };
+        let of_waves = |ops: &[String]| ops.iter().filter(|o| o.starts_with("wave") || o.starts_with("atomic")).cloned().collect::<Vec<_>>();
+        for registers in [0, 1] {
+            let joined = ops(true, BINNED_RAYS, ADD, false, registers);
+            assert_eq!(of_waves(&joined), ["waveReadLaneFirst.i32", "waveActiveOp.i32", "waveIsFirstLane", "atomicBinOp.i32"], "{joined:?}");
+            assert_eq!(joined.iter().any(|o| o == "handle 0x100a 0x105"), registers == 1, "a view with a format");
+            for (program, op, reads) in [(BINNED_RAYS, ADD, true), (BINNED_RAYS, 0x3a, false), (BINNED_RAYS, 0x31, false), (BINNED_RAYS + 1, ADD, false)] {
+                let own = ops(true, program, op, reads, registers);
+                assert_eq!(of_waves(&own).len(), 1, "{program:#x} {op:#x} {reads}: {own:?}");
+            }
+            let other = ops(false, BINNED_RAYS, ADD, false, registers);
+            assert_eq!((other.clone(), of_waves(&other).len()), (ops(false, 1, ADD, false, registers), 1), "NVIDIA's");
+        }
+    }
+
     fn after<'a>(ops: &'a [String], handle: &str) -> Vec<&'a str> {
         let at = ops.iter().position(|o| o == handle).unwrap_or_else(|| panic!("no {handle} in {ops:?}"));
         ops[at + 1..].iter().map(String::as_str).collect()

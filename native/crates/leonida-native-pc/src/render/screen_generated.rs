@@ -430,7 +430,7 @@ impl State {
                 // SAFETY: as above.
                 unsafe { inputs.copies.copy_to(&list, copies) };
                 self.air.all[n].keeps.push(Box::new((pictures.clone(), inputs.copies.clone())));
-                self.air.fly(n, &self.queue)?;
+                self.air.fly(n, &self.queue, Aside::Generated)?;
                 inputs.copies = copies.clone();
                 self.air.before(&own.queue, self.air.n)?;
                 let n = own.air.open(&self.device)?;
@@ -483,7 +483,7 @@ impl State {
         let flight = &mut air.all[n];
         flight.keeps.push(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone().ok())));
         flight.keeps.append(&mut keeps);
-        air.fly(n, queue)?;
+        air.fly(n, queue, Aside::Generated)?;
         let made = self.generated.is_made(&self.device, queue)?;
         pictures.made.store(made, Relaxed);
         let g = &mut self.generated;
@@ -632,7 +632,7 @@ impl State {
         front.air.all[n].keeps.push(Box::new(pictures.clone()));
         // (What makes them may not have run yet.)
         self.generated.behind(&front.queue, frame.made)?;
-        front.air.fly(n, &front.queue)?;
+        front.air.fly(n, &front.queue, Aside::Window)?;
         pictures.read.store(front.air.n, Relaxed);
         self.sheets.iter_mut().filter(|s| s.until == u64::MAX).for_each(|s| s.until = front.air.n);
         Ok(front.air.n)

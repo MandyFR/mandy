@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::core::{Interface, PCSTR};
 
 use super::queues::Queue;
-use super::{crash, crawl, cvv, driver_profile, ours, renewed, sampler_places, streamline};
+use super::{abilities, crash, crawl, cvv, driver_profile, ours, renewed, sampler_places, streamline};
 use crate::d3d::err;
 
 /// What this renderer cannot do without, as far as a device says it can.
@@ -75,6 +75,12 @@ impl Radeon {
 static RADEON: OnceLock<Option<Radeon>> = OnceLock::new();
 static RX_9000: OnceLock<bool> = OnceLock::new();
 
+#[cfg(test)]
+thread_local! {
+    /// In place of the renderer's card, for [`is_rx_9000`].
+    pub(super) static TEST_RX_9000: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Navi 48 and Navi 44, by a card's maker and number.
 fn of_rx_9000(vendor: u32, device: u32) -> bool {
     vendor == 0x1002 && matches!(device, 0x7550..=0x755f | 0x7590..=0x759f)
@@ -82,6 +88,10 @@ fn of_rx_9000(vendor: u32, device: u32) -> bool {
 
 /// Whether the renderer's card is a Radeon RX 9000 with AMD's own driver: not under Wine. (No until there is one.)
 pub(super) fn is_rx_9000() -> bool {
+    #[cfg(test)]
+    if let Some(is) = TEST_RX_9000.get() {
+        return is;
+    }
     RX_9000.get().copied().unwrap_or(false)
 }
 
@@ -425,6 +435,38 @@ fn memory_of(kind: DXGI_MEMORY_SEGMENT_GROUP) -> Option<[u64; 2]> {
     Some([said.CurrentUsage, room])
 }
 
+/// At which places a card can be made to stop what it does, for Windows.
+fn stops_at(graphics: i32, compute: i32) -> String {
+    let place = |kind: i32, [one, two, three]: [&str; 3]| match kind {
+        0 => "between lists alone".to_owned(),
+        1 => format!("between {one}"),
+        2 => format!("between {two}"),
+        3 => format!("between {three}"),
+        4 => "anywhere in a program".to_owned(),
+        n => format!("at places of kind {n}"),
+    };
+    let graphics = place(graphics, ["primitives", "triangles", "pixels"]);
+    format!("Windows can stop it {graphics} for graphics, {} for dispatches", place(compute, ["dispatches", "groups", "threads"]))
+}
+
+/// The same of the renderer's own. (Windows takes away a card that neither finishes its work nor stops it for a moment. One that stops in the middle of a program
+/// may stand in it for as long as the game does.)
+static STOPS: OnceLock<String> = OnceLock::new();
+
+/// See [`STOPS`]: asked once, at the start, and told again of a game that stands still.
+pub(super) fn where_it_stops() -> &'static str {
+    STOPS.get().map_or("", String::as_str)
+}
+
+fn stops(device: &ID3D12Device) -> String {
+    // SAFETY: plain creations and questions.
+    let said = unsafe {
+        let factory = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0));
+        factory.and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter2>(device.GetAdapterLuid())?.GetDesc2())
+    };
+    said.map_or_else(|_| String::new(), |d| format!("; {}", stops_at(d.GraphicsPreemptionGranularity.0, d.ComputePreemptionGranularity.0)))
+}
+
 /// The cards of this PC, the one Windows (or the player, in its settings) wants for a game first.
 fn cards() -> Result<Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)>, String> {
     // SAFETY: plain creations and queries.
@@ -592,8 +634,15 @@ pub struct Enough {
     pub passed: Vec<String>,
 }
 
-/// The card this renderer would draw with, or what each of this PC's lacks. Nothing stays of the devices it asks.
-pub fn enough() -> Result<Enough, String> {
+/// The version of the card's driver, as Windows has it.
+fn driver_of(card: &IDXGIAdapter1) -> Option<u64> {
+    // SAFETY: a plain query.
+    unsafe { card.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok().map(|v| v as u64)
+}
+
+/// The card this renderer would draw with, or what each of this PC's lacks. Nothing stays of the devices it asks. `say` is told what each that is asked can
+/// do, before it is judged: one that is not enough lacks more than it is refused for, as a rule.
+pub fn enough(say: impl Fn(&str)) -> Result<Enough, String> {
     cvv::ask_windows();
     let mut refused = Vec::new();
     for (card, said) in in_turn()? {
@@ -605,6 +654,7 @@ pub fn enough() -> Result<Enough, String> {
                 continue;
             }
         };
+        say(&format!("{name}: {}", abilities::line_of(&device, driver_of(&card))));
         let can = Can::of(&device, said.VendorId);
         let lacks = can.lacks();
         if lacks.is_empty() {
@@ -655,12 +705,13 @@ pub(super) fn make() -> Result<(), String> {
                 continue;
             }
         };
-        // SAFETY: a plain query.
-        let driver = unsafe { card.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0) as u64;
+        let known = driver_of(&card);
+        let driver = known.unwrap_or(0);
         let version = (0..4).rev().map(|i| (driver >> (16 * i) & 0xffff).to_string()).collect::<Vec<_>>().join(".");
         crawl::before(&name, &version, said.VendorId);
         let can = Can::of(&device, said.VendorId);
         crawl::chosen(can.in_place);
+        tracing::info!("PC renderer: {name}: {}", abilities::line_of(&device, known));
         let lacks = can.lacks();
         if !lacks.is_empty() {
             refused.push(format!("{name} does not have {}", lacks.join(", ")));
@@ -682,7 +733,7 @@ pub(super) fn make() -> Result<(), String> {
             Some(queue) => queue,
             None => Queue::of_kind(&device, D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err("the queue for graphics"))?,
         };
-        tracing::info!("PC renderer: the card: {name}, {} MiB, driver {version}; {can:x?}", said.DedicatedVideoMemory >> 20);
+        tracing::info!("PC renderer: the card: {name}, {} MiB, driver {version}; {can:x?}{}", said.DedicatedVideoMemory >> 20, STOPS.get_or_init(|| stops(&device)));
         renewed::drawn_with(said.VendorId, crate::panels::on_wine());
         super::shorter::drawn_with(said.VendorId);
         super::packed::drawn_with(said.VendorId, crate::panels::on_wine());
@@ -824,6 +875,15 @@ mod tests {
         TEST_RADEON.set(None);
     }
 
+    /// Windows takes a card away that neither finishes its work nor stops it for a moment. One that can stop in the middle of a program may be in it for ever.
+    #[test]
+    fn where_a_card_can_stop_is_said() {
+        assert_eq!(stops_at(0, 0), "Windows can stop it between lists alone for graphics, between lists alone for dispatches");
+        assert_eq!(stops_at(3, 1), "Windows can stop it between pixels for graphics, between dispatches for dispatches");
+        assert_eq!(stops_at(4, 4), "Windows can stop it anywhere in a program for graphics, anywhere in a program for dispatches");
+        assert_eq!(stops_at(9, -1), "Windows can stop it at places of kind 9 for graphics, at places of kind -1 for dispatches");
+    }
+
     #[test]
     fn memory_of_commands_stays_on_intels_cards_alone() {
         let commands = std::sync::Arc::new(());
@@ -862,6 +922,19 @@ mod tests {
         let said = |object, slot| kind(&format!("ID3D12Device::CreateView: Resource (0x{object:016X}:'window {object:#x}') in slot {slot} is no 2D texture"));
         assert_eq!(said(0x255_B8B8_5D10_u64, 7), said(0x9, 341_573));
         assert_ne!(said(9, 7), kind("ID3D12Device::CreateView: Resource (0x9:'window 0x9') in slot 7 is no 3D texture"));
+    }
+
+    /// No card is judged before the log has what it can do ([`abilities`]), and none has it twice.
+    #[test]
+    fn what_a_card_can_do_is_said_before_it_is_judged() {
+        let source = include_str!("card.rs").replace("\r\n", "\n");
+        for (function, says) in [("\npub fn enough(", "say(&format!("), ("\npub(super) fn make(", "tracing::info!(\"PC renderer: {name}: {}\"")] {
+            let from = source.find(function).expect("a function");
+            let body = &source[from..from + source[from..].find("\n}\n").expect("its end")];
+            let (before, behind) = body.split_once("abilities::line_of(").expect("the line");
+            assert!(before.contains(says) && !before.contains(".lacks()") && behind.contains(".lacks()"), "{function}");
+            assert!(!behind.contains("abilities::line_of("), "{function}: once");
+        }
     }
 
     #[test]

@@ -597,6 +597,14 @@ impl Pipelines {
         s.recipe(of, quad)?.1.keep(s, compiled, begins)
     }
 
+    /// Has the driver make a pipeline once more that is there already, and lets it go: then the card is well.
+    pub(super) fn makes_again(&self, of: &Pipeline, quad: bool) -> Result<(), String> {
+        let s = &*self.shared;
+        let recipe = s.recipe(of, quad)?.1;
+        let (first, pixel, ..) = recipe.code(&s.pack, s.broken.get())?;
+        recipe.make_of(&s.device, &first, pixel.as_deref(), None).map(drop)
+    }
+
     /// What [`Self::keep`] has to do for a pipeline, and the name it is kept under.
     pub(super) fn missing(&self, of: &Pipeline, quad: bool) -> Result<(Missing, Name), String> {
         let s = &*self.shared;
@@ -1415,6 +1423,7 @@ impl Recipe {
                 return Ok(false);
             }
             begins(name, &self.programs);
+            let _now = s.broken.get().map(|broken| broken.compiling(name, &self.programs));
             // (One that waits to be written cannot be read yet: it has only just been compiled.)
             let half = if missing == Missing::Rest { compiled.get(name) } else { None };
             if half.is_none_or(|half| self.make_of(device, &first, pixel.as_deref(), Some(&half)).is_err()) {
@@ -1476,6 +1485,7 @@ impl Recipe {
             super::broken::tests::crash_on_purpose(&self.programs);
             super::broken::tests::lose_the_card_on_purpose(device, &self.programs);
             super::broken::tests::refuse_on_purpose(&self.programs)?;
+            super::broken::tests::stay_on_purpose(&self.programs);
         }
         // SAFETY: a description that is whole while this is asked.
         self.described(first, pixel, before, |desc| unsafe { device.CreatePipelineState(desc) }.inspect(super::ours::pipeline))

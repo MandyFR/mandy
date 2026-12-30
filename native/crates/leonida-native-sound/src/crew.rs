@@ -80,15 +80,16 @@ impl Crew {
         self.wake(orders, haste);
     }
 
-    /// An order that was left before can wait no longer.
-    pub fn hurry(&self) {
-        self.wake(lock(&self.orders), Haste::Soon);
+    /// An order that was left before is that urgent now.
+    pub fn hurry(&self, haste: Haste) {
+        self.wake(lock(&self.orders), haste);
     }
 
     fn wake(&self, orders: MutexGuard<Orders>, haste: Haste) {
         let waiting = orders.blocks.len() + orders.voices.len() + orders.packets.len();
         let due = haste == Haste::Now || haste == Haste::Soon && orders.awake == 0;
-        let wake = orders.resting > 0 && (due || waiting > MANY * orders.awake.max(1));
+        // (Somebody may be at the last order already.)
+        let wake = orders.resting > 0 && waiting > 0 && (due || waiting > MANY * orders.awake.max(1));
         drop(orders);
         if wake {
             self.more.notify_one();
@@ -111,6 +112,19 @@ impl Crew {
     #[cfg(test)]
     pub fn take(&self) -> Option<Job> {
         lock(&self.orders).next()
+    }
+
+    /// How many threads are at work, and how many have nothing to do.
+    #[cfg(test)]
+    pub fn threads(&self) -> (usize, usize) {
+        let orders = lock(&self.orders);
+        (orders.awake, orders.resting)
+    }
+
+    #[cfg(test)]
+    pub fn nothing_waits(&self) -> bool {
+        let orders = lock(&self.orders);
+        orders.blocks.is_empty() && orders.voices.is_empty() && orders.packets.is_empty()
     }
 }
 

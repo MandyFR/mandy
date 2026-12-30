@@ -3342,6 +3342,10 @@ pub(crate) fn removal_context() -> String {
         FINISHED.load(Ordering::Relaxed),
     );
     let _ = write!(text, "; {}", crate::unwritten::said());
+    let _ = write!(text, "; {}", crate::ambient::time_of_day());
+    if let Some(lamps) = crate::lamp_maps::said() {
+        let _ = write!(text, "; {lamps}");
+    }
     // Never waited for: the thread that holds it may be the one that fails,
     // or wait for something it holds.
     let Some(trail) = try_snapshot(&TRAIL, Clone::clone) else {
@@ -3365,7 +3369,10 @@ pub(crate) fn log_removal_context() {
     if SAID.swap(true, Ordering::Relaxed) {
         return;
     }
-    tracing::error!("device removal: {}", removal_context());
+    tracing::error!("device removal: {}{}", removal_context(), crate::rt::told_of_instances());
+    if let Some(line) = crate::pipeline::apart::at_a_loss() {
+        tracing::error!("device removal: {line}");
+    }
     let line = match LINE.try_lock() {
         Ok(line) => line,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -4088,6 +4095,8 @@ pub(crate) fn host() -> Option<&'static Host> {
             require_shader_caps(&host.device);
             require_ray_queries(&host.device);
             note_native_16bit(&host.device);
+            // (Said at the start.)
+            crate::lamp_maps::left_out();
             // The indirect-argument clamp is compiled with the system's
             // compiler (`crate::indirect`), some hundreds of ms: made now on
             // a thread of its own, not at the first indirect execution in play.
@@ -4853,6 +4862,22 @@ fn say_card(adapter: Option<&IDXGIAdapter3>) {
     println!("{line}");
 }
 
+/// No card is judged before the log has what it can do (`crate::abilities`), and none has it twice.
+#[cfg(test)]
+#[test]
+fn what_a_card_can_do_is_said_before_it_is_judged() {
+    let source = include_str!("host.rs").replace("\r\n", "\n");
+    let from = source.find("\nunsafe fn create_host_device()").expect("where the device is made");
+    let made = &source[from..from + source[from..].find("\n}\n").expect("its end")];
+    let (said, judged) = ("tracing::info!(\"host device: ", ["match enhanced_barriers(&dev)", "enhanced_barriers(&device).map_err"]);
+    let parts: Vec<&str> = made.split("crate::abilities::line_of(").collect();
+    assert_eq!(parts.len(), 3, "a line for each card in turn, and one for Windows' default");
+    for (before, judged) in parts.windows(2).map(|w| w[1]).zip(judged) {
+        assert!(before.contains(judged), "the line, then {judged}");
+    }
+    assert!(!parts[0].contains("enhanced_barriers(&") && parts[0].contains(said));
+}
+
 #[cfg(test)]
 #[test]
 fn the_card_line_names_the_card_its_driver_and_its_memory() {
@@ -4868,11 +4893,23 @@ fn the_card_line_names_the_card_its_driver_and_its_memory() {
     );
 }
 
+/// The host of a test that takes its device away is on Windows' software
+/// adapter, and on no other where there is none (set before [`host`]).
+#[cfg(test)]
+pub(crate) static ON_SOFTWARE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Selects the first high-performance hardware D3D12 adapter that supports
 /// enhanced barriers (`#852`), so hybrid-GPU laptops do not stall on an iGPU
 /// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
 /// default adapter if `IDXGIFactory6` enumeration yields none.
 unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
+    #[cfg(test)]
+    if ON_SOFTWARE.load(Ordering::Relaxed) {
+        let soft = crate::cardwrite::tests::software_adapter().ok_or_else(windows::core::Error::empty)?;
+        let mut device: Option<ID3D12Device> = None;
+        unsafe { D3D12CreateDevice(&soft, D3D_FEATURE_LEVEL_12_0, &mut device) }?;
+        return device.ok_or_else(windows::core::Error::empty);
+    }
     let mut last_err: Option<windows::core::Error> = None;
     if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
         let mut idx = 0u32;
@@ -4898,6 +4935,17 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
             let mut candidate: Option<ID3D12Device> = None;
             let created = unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate) }
                 .and_then(|()| candidate.ok_or_else(windows::core::Error::empty));
+            if let Ok(dev) = &created {
+                // (Before it is judged, here and in `require_shader_caps`: the log then tells all it lacks. By the name
+                // of the card that is there, where a tool has it as another.)
+                let real = desc.map(crate::real_card::of).map(|d| {
+                    let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+                    String::from_utf16_lossy(&d.Description[..end])
+                });
+                // SAFETY: a plain query.
+                let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok().map(|v| v as u64);
+                tracing::info!("host device: {}: {}", real.as_ref().unwrap_or(&name), crate::abilities::line_of(dev, driver));
+            }
             match created {
                 Ok(dev) => match enhanced_barriers(&dev) {
                     Ok(()) => {
@@ -4942,6 +4990,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     let mut device: Option<ID3D12Device> = None;
     unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.map_err(|e| last_err.clone().unwrap_or(e))?;
     let device = device.ok_or_else(|| last_err.clone().unwrap_or_else(windows::core::Error::empty))?;
+    tracing::info!("host device: Windows' default card: {}", crate::abilities::line_of(&device, None));
     enhanced_barriers(&device).map_err(|e| last_err.unwrap_or(e))?;
     // SAFETY: live D3D12 device.
     crate::mfg::set_device_adapter(unsafe { device.GetAdapterLuid() });
@@ -5105,6 +5154,9 @@ pub(crate) struct HostList {
     /// addresses), and [`HostList::binds_pipeline`] of the same two notes
     /// nothing. Emptied with what it stands for ([`HostList::clear`]).
     bound_lately: [[std::sync::atomic::AtomicUsize; 2]; BOUND_LATELY],
+    /// The pipelines first bound in the list, told when it is sent
+    /// ([`HostList::binds_first`]).
+    first_binds: Mutex<Vec<std::sync::Arc<crate::pipeline::first_bind::Sent>>>,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -9866,6 +9918,7 @@ impl Host {
                 held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
                 read_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
                 bound_lately: std::array::from_fn(|_| [const { std::sync::atomic::AtomicUsize::new(0) }; 2]),
+                first_binds: Mutex::default(),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 names_pieces: Mutex::default(),
@@ -14821,6 +14874,7 @@ impl HostList {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
         self.list.forget();
+        self.first_binds.lock().unwrap_or_else(|e| e.into_inner()).clear();
         {
             let mut deferred = self.deferred();
             deferred.clear();
@@ -15025,7 +15079,10 @@ impl HostList {
     /// The list is submitted, in the title's order: its textures are in
     /// the layouts its barriers leave them in
     /// (`crate::resource::HostTexture::stated`).
-    fn layouts_submitted(&self) {
+    pub(crate) fn layouts_submitted(&self) {
+        for first in self.first_binds.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+            first.sent(crate::frame::current());
+        }
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         // The layout each guide was read in is known here, and not while the
         // list was recorded: the lists ahead of it are submitted by now.
@@ -15600,6 +15657,12 @@ impl HostList {
                 p.store(at, Ordering::Relaxed);
             }
         }
+    }
+
+    /// The first bind of a pipeline is in this list: `sent` is told when it
+    /// is sent, and nothing if it is reset before.
+    pub(crate) fn binds_first(&self, sent: std::sync::Arc<crate::pipeline::first_bind::Sent>) {
+        self.first_binds.lock().unwrap_or_else(|e| e.into_inner()).push(sent);
     }
 
     /// Whether the list noted the name and keeps the objects at `both`.
@@ -17163,7 +17226,7 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
         }
     }
     // Last, nearest to the end of a log that is cut.
-    for line in flights.iter().flat_map(|f| removal::stood_in(f)) {
+    for line in removal::present_lines(flights).into_iter().chain(flights.iter().flat_map(|f| removal::stood_in(f))) {
         say!("{what}, {line}");
     }
 }
@@ -18559,6 +18622,7 @@ impl Meter {
         crate::hostmem::second();
         // What a long session changes, a line a minute.
         crate::longsession::second(elapsed.as_secs_f64(), fps, gpu, draws);
+        crate::lamp_maps::second();
         // The player's warning when Windows is almost out of commit (one query a second).
         crate::low_commit::second();
         // Why frame generation, asked for, shows nothing.
@@ -21270,6 +21334,8 @@ impl Host {
             }
             crate::cardzones::layer_close(list);
             copy.close();
+            // (For a lost card's report: the flight of this list does not name it.)
+            let picture = copy.list.mark();
             let (flown, _copy_marks) = match slot {
                 Some(i) => {
                     let textures = std::iter::once(std::ptr::from_ref(shown) as usize)
@@ -21283,6 +21349,7 @@ impl Host {
                     (0, copy_marks)
                 }
             };
+            let noted = removal::picture_sent(picture, if flown == 0 { started() } else { flown }, xefg);
             // Reflex: the frame's final list is sent and signalled.
             crate::reflex::submitted();
             #[cfg(feature = "diagnostics")]
@@ -21327,6 +21394,7 @@ impl Host {
                 } else {
                     self.present_swap_chain_with(&p.swap_chain, 0, present_flags(), &mut entry)
                 });
+                removal::present_returned(noted);
                 #[cfg(feature = "diagnostics")]
                 if _copy_marks[0] != 0 && crate::texture_first_use::enabled() {
                     let cutoffs = _copy_marks;
@@ -21492,6 +21560,7 @@ impl Host {
             // With Intel's XeSS frame generation (`crate::xefg`, chosen at
             // start): its proxy swap chain in place of ours; without its DLLs
             // or where it cannot be made, ours (no frame generation).
+            let before = if crate::xefg::on() { self.video_memory_groups() } else { None };
             let intel = crate::xefg::swap_chain(
                 &factory,
                 &self.device,
@@ -21500,6 +21569,9 @@ impl Host {
                 &desc,
                 self.adapter_vendor_id(),
             );
+            if intel.is_some() {
+                self.say_memory_taken("XeSS frame generation", before);
+            }
             // With Streamline's frame generation: through its factory proxy,
             // on our own direct queue, so the swap chain is its proxy. Adapted
             // from skuza-oss/vodka (`Host::presenter`), GPL-3.0-or-later.
@@ -21999,6 +22071,14 @@ impl Host {
             shared[2] >> 20,
             shared[3] >> 20
         );
+    }
+
+    /// Says, also in a release's log, what the making of `what` did to the card's own memory: as the system counted it
+    /// `before` ([`Self::video_memory_groups`]) and does now. Other threads may ask for memory meanwhile.
+    pub(crate) fn say_memory_taken(&self, what: &str, before: Option<[[u64; 4]; 2]>) {
+        if let (Some([before, _]), Some([after, _])) = (before, self.video_memory_groups()) {
+            tracing::info!("{}", crate::cardmem::taken(what, before, after));
+        }
     }
 
     /// A buffer in system memory that the CPU maps (write-back, so reading
@@ -23830,6 +23910,10 @@ pub(crate) mod pix_test_support {
         BeginEvent(String),
         EndEvent,
         Close,
+        SetPipelineState(usize),
+        SetGraphicsRootSignature(usize),
+        DispatchMesh([u32; 3]),
+        DrawInstanced([u32; 4]),
     }
 
     const VTBL_SLOTS: usize = size_of::<ID3D12GraphicsCommandList7_Vtbl>() / size_of::<*const ()>();
@@ -23837,6 +23921,12 @@ pub(crate) mod pix_test_support {
     const SLOT_RELEASE: usize = 2;
     const SLOT_CLOSE: usize =
         offset_of!(ID3D12GraphicsCommandList_Vtbl, Close) / size_of::<*const ()>();
+    const SLOT_SET_PIPELINE_STATE: usize =
+        offset_of!(ID3D12GraphicsCommandList_Vtbl, SetPipelineState) / size_of::<*const ()>();
+    const SLOT_SET_GRAPHICS_ROOT_SIGNATURE: usize =
+        offset_of!(ID3D12GraphicsCommandList_Vtbl, SetGraphicsRootSignature) / size_of::<*const ()>();
+    const SLOT_DISPATCH_MESH: usize = offset_of!(ID3D12GraphicsCommandList6_Vtbl, DispatchMesh) / size_of::<*const ()>();
+    const SLOT_DRAW_INSTANCED: usize = offset_of!(ID3D12GraphicsCommandList_Vtbl, DrawInstanced) / size_of::<*const ()>();
     const SLOT_OM_SET_RENDER_TARGETS: usize =
         offset_of!(ID3D12GraphicsCommandList_Vtbl, OMSetRenderTargets) / size_of::<*const ()>();
     const SLOT_SET_MARKER: usize =
@@ -23851,7 +23941,7 @@ pub(crate) mod pix_test_support {
         vtbl: *const [*const (); VTBL_SLOTS],
         refs: AtomicU32,
         ops: Arc<Mutex<Vec<MockListPixOp>>>,
-        failures: Arc<Mutex<Vec<String>>>,
+        pub(crate) failures: Arc<Mutex<Vec<String>>>,
     }
 
     pub(crate) struct MockListLog {
@@ -23915,6 +24005,38 @@ pub(crate) mod pix_test_support {
             .unwrap_or_else(|e| e.into_inner())
             .push(MockListPixOp::Close);
         windows::core::HRESULT(0)
+    }
+
+    unsafe extern "system" fn mock_set_pipeline_state(this: *mut c_void, pipeline: *mut c_void) {
+        let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        obj.ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(MockListPixOp::SetPipelineState(pipeline as usize));
+    }
+
+    unsafe extern "system" fn mock_set_root_signature(this: *mut c_void, signature: *mut c_void) {
+        let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        obj.ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(MockListPixOp::SetGraphicsRootSignature(signature as usize));
+    }
+
+    unsafe extern "system" fn mock_dispatch_mesh(this: *mut c_void, x: u32, y: u32, z: u32) {
+        let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        obj.ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(MockListPixOp::DispatchMesh([x, y, z]));
+    }
+
+    unsafe extern "system" fn mock_draw_instanced(this: *mut c_void, vertices: u32, instances: u32, first: u32, base: u32) {
+        let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        obj.ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(MockListPixOp::DrawInstanced([vertices, instances, first, base]));
     }
 
     unsafe extern "system" fn mock_om_set_render_targets(
@@ -23993,6 +24115,10 @@ pub(crate) mod pix_test_support {
         t[SLOT_ADD_REF] = mock_add_ref as *const ();
         t[SLOT_RELEASE] = mock_release as *const ();
         t[SLOT_CLOSE] = mock_close as *const ();
+        t[SLOT_SET_PIPELINE_STATE] = mock_set_pipeline_state as *const ();
+        t[SLOT_SET_GRAPHICS_ROOT_SIGNATURE] = mock_set_root_signature as *const ();
+        t[SLOT_DISPATCH_MESH] = mock_dispatch_mesh as *const ();
+        t[SLOT_DRAW_INSTANCED] = mock_draw_instanced as *const ();
         t[SLOT_OM_SET_RENDER_TARGETS] = mock_om_set_render_targets as *const ();
         t[SLOT_SET_MARKER] = mock_set_marker as *const ();
         t[SLOT_BEGIN_EVENT] = mock_begin_event as *const ();
@@ -24025,6 +24151,7 @@ pub(crate) mod pix_test_support {
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             read_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             bound_lately: std::array::from_fn(|_| [const { std::sync::atomic::AtomicUsize::new(0) }; 2]),
+            first_binds: Mutex::default(),
             scratch: Mutex::default(),
             named: Mutex::default(),
             names_pieces: Mutex::default(),
@@ -24244,6 +24371,21 @@ pub(crate) mod pix_test_support {
             each.clear();
             assert_eq!(there(&lately), 0);
         }
+    }
+
+    /// A list tells the pipelines first bound in it that it was sent, once; one reset before tells them nothing.
+    #[test]
+    fn a_list_tells_the_pipelines_first_bound_in_it_when_it_is_sent() {
+        let (list, _log) = mock_host_list();
+        let [first, reset] = [(); 2].map(|()| crate::pipeline::first_bind::FirstBind::default());
+        list.binds_first(reset.told());
+        list.clear();
+        list.binds_first(first.told());
+        assert_eq!(first.sent_in(), None);
+        crate::frame::TEST_FRAME.set(Some(41));
+        list.layouts_submitted();
+        assert_eq!([first.sent_in(), reset.sent_in()], [Some(41), None]);
+        assert!(list.first_binds.lock().unwrap().is_empty());
     }
 
     #[test]

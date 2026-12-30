@@ -1,6 +1,7 @@
 //! The option "MFG Unlocker" beside what Streamline does with the player's own library ([`super::streamline`]): the one `leonida.exe` found, and an
 //! RTX 40, which needs none, for what it takes is built in ([`crate::classic::mfg`], the usual engine's).
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use windows::Win32::Foundation::LUID;
 
@@ -23,6 +24,17 @@ pub(super) fn found() -> Option<PathBuf> {
 /// The library is loaded.
 pub(super) fn is_in() {
     mfg::set_external_loaded(true);
+}
+
+/// It is turned on in this start, and there: whether it went in, the lines about Streamline say.
+static MEANT: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn is_meant(is: bool) {
+    MEANT.store(is, Relaxed);
+}
+
+pub(super) fn meant() -> bool {
+    MEANT.load(Relaxed)
 }
 
 /// On an RTX 40 with the option on and no library: what NVIDIA's model gives as the most is raised before anybody reads it.

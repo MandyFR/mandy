@@ -96,7 +96,7 @@ fn what_is_asked_for_is_what_the_card_offers_at_the_most() {
     assert_eq!(allowed(3, Generator::Ditto, 4, &[Ok(3), Ok(1), Ok(5), Ok(1)]), Ok(1));
     let neither = [none("an old card"), none("no library"), none("no card"), none("no folder")];
     assert_eq!(allowed(0, Generator::Dlss, 1, &neither), Ok(0));
-    assert_eq!(allowed(1, Generator::Dlss, 1, &neither), none("DLSS: an old card"));
+    assert_eq!(allowed(1, Generator::Dlss, 1, &neither), none("DLSS: an old card; FSR: no library"));
     assert_eq!(allowed(1, Generator::Fsr, 2, &neither), none("FSR: no library"));
     assert_eq!(allowed(1, Generator::Dlss, 0, &neither), none("DLSS: an old card; FSR: no library"));
     assert!(allowed(1, Generator::Xefg, 5, &[Ok(3), Ok(1), Ok(5), Ok(1)]).is_err());
@@ -107,7 +107,9 @@ fn whoever_can_does_it_unless_one_is_named() {
     let who = |number| [[true; 4], [true, false, true, true], [false, true, true, false], [false, false, true, false], [false; 4]].map(|can| chosen(number, can));
     use Generator::{Ditto, Dlss, Fsr, Mvfg};
     assert_eq!(who(0), [Dlss, Dlss, Fsr, Mvfg, Dlss]);
-    assert_eq!((who(1), who(2), who(3)), ([Dlss; 5], [Fsr; 5], [Mvfg; 5]));
+    // DLSS by name is the same; the others are not replaced.
+    assert_eq!(who(1), who(0));
+    assert_eq!((who(2), who(3)), ([Fsr; 5], [Mvfg; 5]));
     assert_eq!((who(5), who(4)), ([Generator::Xefg; 5], [Ditto; 5]));
 }
 
@@ -129,7 +131,7 @@ fn with_mfg_unlocker_off_at_the_start_dlss_waits_for_the_next_start_not_fsr() {
 
 #[test]
 fn the_menu_says_what_is_made_or_why_not() {
-    let said = |asked, who, wanted, refused| told(&(asked, who, wanted), refused);
+    let said = |asked, who, wanted, refused| told(&(asked, who, wanted), refused, 0);
     use leonida_core::i18n::{format, text};
     assert_eq!(said(0, Generator::Fsr, Ok(0), false), text("menu.choice.off"));
     let twice = format("status.fg_mvfg_active", &[&1, &2]);
@@ -143,6 +145,55 @@ fn the_menu_says_what_is_made_or_why_not() {
         assert_eq!(said(1, who, Err(later(who)), false), text("status.taken_next_start"));
         assert_eq!(said(1, who, Err(OWN.into()), false), text("status.fg_needs_upscaler"));
     }
+    // DLSS was named, and FSR makes them.
+    let instead = format("status.fg_instead", &[&"DLSS", &"FSR"]);
+    assert!(instead.contains("DLSS") && instead.contains("FSR") && !instead.contains('{'), "{instead}");
+    for asked in [1, 3] {
+        assert_eq!(told(&(asked, Generator::Fsr, Ok(1)), false, 1), said(asked, Generator::Fsr, Ok(1), false) + " " + &instead);
+    }
+    // Nothing of it where FSR makes none either, where DLSS does it itself, and where FSR was named.
+    for (wanted, refused) in [(Ok(1), true), (Err("no library".into()), false), (Err(OWN.into()), false), (Err(later(Generator::Fsr)), false)] {
+        assert_eq!(told(&(1, Generator::Fsr, wanted.clone()), refused, 1), said(1, Generator::Fsr, wanted, refused));
+    }
+    assert_eq!(told(&(0, Generator::Fsr, Ok(0)), false, 1), text("menu.choice.off"));
+    assert_eq!(told(&(1, Generator::Dlss, Ok(1)), false, 1), said(1, Generator::Dlss, Ok(1), false));
+    assert_eq!(told(&(1, Generator::Fsr, Ok(1)), false, 2), said(1, Generator::Fsr, Ok(1), false));
+}
+
+/// An RTX 20 or 30, whose DLSS is Streamline's alone, with AMD's library there.
+#[test]
+fn a_window_that_stays_streamlines_shows_nobody_elses_pictures() {
+    use Generator::{Dlss, Fsr, Mvfg};
+    let answers = [Err("an old card".to_owned()), Ok(1), Ok(5), Err("no folder".to_owned())];
+    let is = |count, number, around| settled(count, number, &answers, around);
+    let plain = Around::default();
+    // Without the unlocker FSR does it.
+    assert_eq!((is(1, 0, plain), is(1, 1, plain)), ((Fsr, Ok(1)), (Fsr, Ok(1))));
+    let kept = Around { kept: true, ..plain };
+    let waits = Around { waits: true, ..plain };
+    for number in [0, 1] {
+        // Streamline makes them; it has given up; it was left out of this start for what the menu can change.
+        assert_eq!(is(1, number, Around { streamline: true, ..plain }).0, Dlss);
+        for around in [kept, waits] {
+            assert_eq!(is(2, number, around), (Dlss, Err(later(Dlss))));
+            assert_eq!(is(2, number, Around { own: true, ..around }), (Dlss, Err(OWN.into())));
+            assert_eq!(is(0, number, around).1, Ok(0));
+        }
+    }
+    // Whoever is named besides: not in Streamline's buffers, and where the window is ours as ever.
+    assert_eq!((is(1, 2, kept), is(3, 3, kept)), ((Fsr, Err(later(Fsr))), (Mvfg, Err(later(Mvfg)))));
+    assert_eq!((is(1, 2, waits), is(3, 3, waits)), ((Fsr, Ok(1)), (Mvfg, Ok(3))));
+    assert_eq!(is(1, 2, Around { streamline: true, ..plain }), (Fsr, Err(later(Fsr))));
+    assert_eq!(is(1, 1, Around { intel: true, ..plain }), (Fsr, Err(later(Fsr))));
+    // The game's own upscaler is changed in play, and the next start would need another as well: that is said first.
+    for around in [plain, kept, waits, Around { streamline: true, ..plain }, Around { intel: true, ..plain }] {
+        assert_eq!(is(1, 2, Around { own: true, ..around }), (Fsr, Err(OWN.into())));
+    }
+}
+
+#[test]
+fn a_library_that_refuses_the_pictures_makes_none_for_the_limit() {
+    assert_eq!([counted(Ok(2), false), counted(Ok(2), true), counted(Err("no library".into()), false)], [2, 0, 0]);
 }
 
 const SAID: Said =

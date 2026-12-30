@@ -587,6 +587,33 @@ fn the_exact_builds_are_in_a_radeons_list_alone() {
     assert_eq!(start("radeon", "some", ""), with, "on unless it is turned off");
 }
 
+/// The builds that give the card sound rays alone (`title_forms.rs`, `SOUND`) name an Intel card's first start and nobody else's: on
+/// NVIDIA's cards and on a Radeon under Windows the start is the same with them, without, and when they change. An Intel card that
+/// leaves them out has the start it had. (Under Wine a Radeon takes them.)
+#[test]
+fn the_builds_with_sound_rays_are_in_an_intel_cards_list_alone() {
+    const TEST: &str = "the_builds_with_sound_rays_are_in_an_intel_cards_list_alone";
+    let start = |card: &str, sound: &str, switch: &str| -> Option<String> {
+        let said = alone_with(TEST, &[(EXACT_CARD, card), (SOUND_BUILDS, sound), ("LEONIDA_RAY_SOUND", switch)], exact_start)?;
+        Some(said.lines().find_map(|l| l.split_once("exact start: ")).expect("it says its id").1.trim().to_owned())
+    };
+    // (`None`: this is that process.)
+    let Some(other) = start("other", "none", "") else { return };
+    let start = |card, sound, switch| start(card, sound, switch).expect("a process of its own");
+    assert_eq!([start("other", "some", ""), start("other", "more", "")], [other.clone(), other], "NVIDIA's");
+    if !crate::host::on_wine() {
+        let radeon = start("radeon", "none", "");
+        assert_eq!([start("radeon", "some", ""), start("radeon", "more", "")], [radeon.clone(), radeon], "a Radeon's");
+    }
+    let with = start("intel", "some", "");
+    assert_ne!(with, start("intel", "none", ""), "an Intel card's pipelines are others");
+    assert_ne!(with, start("intel", "more", ""), "and follow the bytes it takes");
+    assert_eq!(start("intel", "some", "0"), start("intel", "none", "0"), "but with the switch off");
+}
+
+/// The first of them, with another word (`more`) in what the card gets.
+const SOUND_BUILDS: &str = "BOOK_TEST_SOUND_BUILDS";
+
 const EXACT_CARD: &str = "BOOK_TEST_EXACT_CARD";
 const EXACT_BUILDS: &str = "BOOK_TEST_EXACT_BUILDS";
 
@@ -597,15 +624,19 @@ fn exact_start() {
     let file = "0000000000000001.compute.dxil";
     std::fs::write(folder.join(file), no_bitcode(0)).unwrap();
     let mut made = format!("{file}\n");
-    let builds = std::env::var(EXACT_BUILDS).unwrap();
-    if builds != "none" {
-        std::fs::write(folder.join("exact").join(file), no_bitcode(if builds == "more" { 2 } else { 1 })).unwrap();
-        made += &format!("exact/{file}\n");
+    for (within, builds) in [("exact", EXACT_BUILDS), ("sound-rays", SOUND_BUILDS)] {
+        let builds = std::env::var(builds).unwrap_or_else(|_| "none".to_owned());
+        if builds != "none" {
+            std::fs::create_dir_all(folder.join(within)).unwrap();
+            std::fs::write(folder.join(within).join(file), no_bitcode(if builds == "more" { 2 } else { 1 })).unwrap();
+            made += &format!("{within}/{file}\n");
+        }
     }
     std::fs::write(folder.join("made-files"), made).unwrap();
     // SAFETY: on Windows the standard library sets the variable under its own lock.
     unsafe { std::env::set_var("LEONIDA_SHADER_REPLACE", &folder) };
     leonida_shader::emit::set_host_amd(std::env::var(EXACT_CARD).as_deref() == Ok("radeon"));
+    leonida_shader::emit::set_host_intel(std::env::var(EXACT_CARD).as_deref() == Ok("intel"));
     crate::shader_replace::open().expect("the folder reads");
     println!("exact start: {}", blake3::Hash::from(crate::shader_replace::identity()));
 }

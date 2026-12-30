@@ -118,6 +118,26 @@ fn an_amd_host_keeps_the_sources_of_the_base_too() {
     }
 }
 
+/// The programs that trace take the text of what makes a console walk a ray query into their own keys, on every card (`emit::rules_for`): it is
+/// the one it was at the base, so none of them is translated again but where a form says so for a card of its own (`emit::amd::keyed`).
+#[test]
+fn the_programs_that_trace_keep_their_part_of_the_base() {
+    let Ok(base) = std::env::var("LEONIDA_KEY_BASE") else {
+        println!("SKIP: LEONIDA_KEY_BASE (a git ref) unset");
+        return;
+    };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let within = "crates/leonida-shader/src/emit";
+    let table = std::fs::read_dir(root.join(within).join("sites/table")).expect("the table of sites").flatten();
+    let table: Vec<String> = table.map(|file| format!("sites/table/{}", file.file_name().to_string_lossy())).collect();
+    assert_eq!(table.len(), 64);
+    for file in table.iter().map(String::as_str).chain(["rayquery.rs", "sites/derive.rs", "sites/table.rs"]) {
+        let path = format!("{within}/{file}");
+        let now = std::fs::read_to_string(root.join(&path)).expect(&path).replace("\r\n", "\n");
+        assert!(at_base(&root, &base, &path).replace("\r\n", "\n") == now, "{path}: not the text it had at {base}");
+    }
+}
+
 /// The sources' part of `shader_cache::build`'s hash.
 fn key<'a>(sources: impl Iterator<Item = &'a str>) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();

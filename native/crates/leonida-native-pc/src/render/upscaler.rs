@@ -214,7 +214,7 @@ pub(crate) fn frame_begins() {
     let Some(taken) = *held(&TAKEN) else { return };
     let (wish, mut since) = (asked(), held(&SINCE));
     // (Something else of the player's that the engine takes up when it makes everything anew.)
-    let more = crate::engine::full_reflections::waits();
+    let more = crate::engine::full_reflections::waits() || super::path_tracing::waits();
     if (wish == taken && !more) || request == 0 {
         *since = None;
         return;
@@ -285,6 +285,7 @@ extern "system" fn resetting() {
     let wish = asked();
     let was = held(&TAKEN).replace(wish);
     super::rr::made_by(wish.who == Who::Dlss);
+    super::path_tracing::on_reset(super::rr::makes());
     if was != Some(wish) {
         tracing::info!("upscaler: from now on {wish}");
     }

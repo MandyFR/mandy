@@ -134,10 +134,11 @@ F3 shows how the game runs, as with the usual engine. `LEONIDA_NATIVE_SCENE=<fil
 |---|---|---|---|
 | Smoother fog and smoke | Quality, Water and fog | off, on | `LEONIDA_NATIVE_FOG_FILTER=0/1` |
 | Smoother water reflections (nothing with Ray Reconstruction) | Quality, Water and fog | off, on | `LEONIDA_NATIVE_WATER_FILTER=0/1` |
+| Path tracing, an experiment (only with DLSS Ray Reconstruction; one start of the game to turn it on) | Quality, Shadows, light and reflections | off, partial, full | `LEONIDA_NATIVE_PATH_TRACING=off/lite/full` |
 | Processor cores (grey without two parts of six cores or more, and on Wine) | Advanced, If something goes wrong | Windows decides, one part | `LEONIDA_NATIVE_CORES=free/ccd` |
 | Frame rate line (grey: nothing draws it yet) | Display, the menu's section | none yet | none yet |
 
-A change counts at once and is kept in `menu_style.ini` under the row's key (`fog_filter`, `water_filter`, `cores`); what is kept there goes before the
+A change counts at once and is kept in `menu_style.ini` under the row's key (`fog_filter`, `water_filter`, `path_tracing`, `cores`); what is kept there goes before the
 variable. A row left at its default shows that default, whatever the variable says. Choosing the default again removes the key: the
 variable counts again at the next start.
 

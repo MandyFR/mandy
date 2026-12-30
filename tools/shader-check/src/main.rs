@@ -32,6 +32,7 @@ const WINE_ONLY: &str = "0aa7934094794dbf";
 
 const AMD: u32 = 0x1002;
 const NVIDIA: u32 = 0x10de;
+const INTEL: u32 = 0x8086;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -300,7 +301,7 @@ include!("../../../crates/leonida-gpu/src/title_forms.rs");
 /// The shaders Mandy may take on such a card, sorted: the folder's own always, as it takes those on every card as long as one
 /// of them has no variant for the large heap (`missing_wide_variants`); those variants on a card that holds that heap; the raw
 /// ones; NVIDIA's own; the same of the builds without what we add to a program, which a variable takes ([`TITLE_FORMS`]);
-/// and a Radeon's ([`EXACT`]).
+/// a Radeon's ([`EXACT`]); and an Intel card's that trace ([`SOUND`]).
 fn files(folder: &Path, wide: bool, vendor: u32) -> Vec<String> {
     let (mut found, nvidia, radeon) = (Vec::new(), vendor == NVIDIA, vendor == AMD);
     let own = [("", true), ("heap-2097152/", wide), ("raw/", true), ("nvidia-od/", nvidia)].map(|(at, taken)| (at.to_owned(), taken));
@@ -309,7 +310,10 @@ fn files(folder: &Path, wide: bool, vendor: u32) -> Vec<String> {
     });
     let forms = std::iter::once(String::new()).chain(TITLE_FORMS.iter().map(|(_, title)| format!("{title}/")));
     let exact = forms.map(|form| (format!("{EXACT}/{form}"), radeon));
-    for (within, taken) in own.into_iter().chain(titles).chain(exact) {
+    let typed = TITLE_FORMS.iter().filter(|(switch, _)| *switch == RAW_ATOMICS).map(|(_, title)| format!("{title}/"));
+    let sound = std::iter::once(String::new()).chain(typed);
+    let sound = sound.flat_map(|form| [("", true), ("heap-2097152/", wide)].map(|(at, fits)| (format!("{SOUND}/{form}{at}"), fits && vendor == INTEL)));
+    for (within, taken) in own.into_iter().chain(titles).chain(exact).chain(sound) {
         let entries = std::fs::read_dir(folder.join(&within)).into_iter().flatten().flatten();
         let names = entries.filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.ends_with(".dxil"));
         found.extend(names.filter(|_| taken).map(|n| format!("{within}{n}")));
@@ -472,7 +476,6 @@ mod tests {
         let [all, own, raw] = ["heap-2097152/a.compute.dxil", "a.compute.dxil", "raw/a.compute.dxil"].map(String::from);
         std::fs::create_dir_all(folder.join(EXACT)).unwrap();
         std::fs::write(folder.join(EXACT).join("a.compute.dxil"), "").unwrap();
-        const INTEL: u32 = 0x8086;
         assert_eq!(files(&folder, false, INTEL), [own.clone(), raw.clone()]);
         assert_eq!(files(&folder, false, AMD), [own.clone(), format!("{EXACT}/a.compute.dxil"), raw.clone()]);
         assert_eq!(files(&folder, true, INTEL), [own, all, raw]);
@@ -485,6 +488,15 @@ mod tests {
             let own = format!("{title}/a.compute.dxil");
             assert!(files(&folder, false, INTEL).contains(&own) && files(&folder, true, NVIDIA).len() == 4 + 3 * (n + 1));
         }
+        // What gives the card sound rays alone is an Intel card's.
+        let others = [AMD, NVIDIA].map(|vendor| files(&folder, true, vendor));
+        for within in [SOUND.to_owned(), format!("{SOUND}/heap-2097152"), format!("{SOUND}/typed-atomics")] {
+            std::fs::create_dir_all(folder.join(&within)).unwrap();
+            std::fs::write(folder.join(&within).join("a.compute.dxil"), "").unwrap();
+            assert!(files(&folder, true, INTEL).contains(&format!("{within}/a.compute.dxil")), "{within}");
+        }
+        assert!(!files(&folder, false, INTEL).contains(&format!("{SOUND}/heap-2097152/a.compute.dxil")));
+        assert_eq!([AMD, NVIDIA].map(|vendor| files(&folder, true, vendor)), others);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }

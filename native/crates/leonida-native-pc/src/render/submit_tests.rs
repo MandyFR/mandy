@@ -1,5 +1,5 @@
 use super::super::rays::own_buffer;
-use super::super::testgpu::Gpu;
+use super::super::testgpu::{Gpu, take_away};
 use super::*;
 
 /// Numbers in a buffer that lists copy from place to place: what is in the last says in which order they ran.
@@ -115,17 +115,138 @@ fn how_far_the_card_has_come_can_be_said() {
     b.s.go(0, vec![b.copy(false, 0, 1)]);
     b.s.signal(0, &done, 1);
     b.until("the batch", || done.now() == 1);
-    assert_eq!(b.s.how_far(), "the card is there, and its queues have come to signal 1 of 1; 0 of 0; 0 of 0; 0 of 0; 0 of 0");
+    let rest = "; lists begun and not given to a queue yet: 0; memory behind addresses: all it was asked for is there";
+    assert_eq!(b.s.how_far(), format!("the card is there, and its queues have come to signal 1 of 1; 0 of 0; 0 of 0; 0 of 0; 0 of 0{rest}"));
     // The second of them waits for a word that nobody writes.
     let never = AtomicU64::new(0);
     b.s.go(1, vec![Order::Wait { address: never.as_ptr() as u64, value: 1 }, b.copy(true, 0, 1)]);
     b.s.signal(1, &done, 2);
     let held = lock(&b.s.cards[2].going);
-    assert_eq!(b.s.how_far(), "the card is there, and its queues have come to signal 1 of 1; 0 of 1; 0, and somebody is just handing it work; 0 of 0; 0 of 0");
+    let waits = format!("at a wait or at a list in front of it: the word at {:#x} is to say 1, the card has 0 there, memory 0, and nobody was seen to write it", never.as_ptr() as u64);
+    let far = format!("the card is there, and its queues have come to signal 1 of 1; 0 of 1, {waits}; 0, and somebody is just handing it work; 0 of 0; 0 of 0{rest}");
+    let said = b.s.how_far();
     drop(held);
     b.s.told(never.as_ptr() as u64, 1);
     b.until("the dispatches' batch", || done.now() == 2);
+    assert_eq!(said, far);
     b.quiet();
+}
+
+/// Windows ends most cards that stand inside a list after a moment. One that is there after half a minute may wait for a word: which, and who has it to write.
+#[test]
+fn a_queue_that_stands_says_for_what() {
+    let Some(b) = Bench::new() else { return };
+    let words = [const { AtomicU64::new(0) }; 3];
+    let at = words.each_ref().map(|w| w.as_ptr() as u64);
+    let done: [Arc<Word>; 5] = Default::default();
+    let gives = |which: usize, orders: Vec<Order>, n: u64| {
+        b.s.go(which, orders);
+        b.s.signal(which, &done[which], n);
+    };
+    // The first compute queue waits for a word nobody writes, the second for one that the first has in its line; the third is held up by what is no word; the
+    // last waits for more than was written so far, by the processor.
+    gives(1, vec![Order::Wait { address: at[0], value: 1 }, b.copy(true, 0, 1)], 1);
+    gives(1, vec![Order::Write { address: at[1], value: 3 }], 2);
+    gives(2, vec![Order::Wait { address: at[1], value: 3 }, b.copy(true, 0, 1)], 1);
+    // SAFETY: a plain creation.
+    let gate: ID3D12Fence = unsafe { b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    // SAFETY: a queue and a fence of the same device.
+    unsafe { b.s.cards[3].queue.Wait(&gate, 1) }.unwrap();
+    gives(3, vec![b.copy(true, 0, 1)], 1);
+    // (It does not stand at a wait of the batch behind.)
+    gives(3, vec![Order::Wait { address: at[0], value: 1 }, b.copy(true, 0, 1)], 2);
+    b.s.told(at[2], 4);
+    gives(4, vec![Order::Wait { address: at[2], value: 4 }, Order::Wait { address: at[2], value: 5 }, b.copy(true, 0, 1)], 1);
+    // (Not given to anybody.)
+    let open = b.s.open(false).unwrap();
+    // (What the processor said is with the card a moment later.)
+    for _ in 0..200 {
+        if b.s.how_far().contains(" the card has 4 there") {
+            break;
+        }
+        b.s.land();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let far = b.s.how_far();
+    // A thread that stands with a lock in its hands holds nobody up.
+    let locks = (lock(&b.s.cards[1].held), lock(&b.s.pairs), lock(&b.s.signals.all));
+    let not_said = std::thread::scope(|s| s.spawn(|| b.s.how_far()).join().unwrap());
+    drop(locks);
+    // All of them go on, and nothing is left of it. (Before anything is judged: a queue that stands would hold the test's end up.)
+    b.s.waste(open);
+    b.s.told(at[0], 1);
+    b.s.told(at[2], 5);
+    // SAFETY: ours.
+    unsafe { gate.Signal(1) }.unwrap();
+    b.until("they are through", || [1, 2, 3, 4].map(|n: usize| done[n].now()) == [2, 1, 2, 1]);
+    let after = b.s.how_far();
+
+    let queues: Vec<&str> = far.split("; ").collect();
+    let is = |n: usize, what: String| assert_eq!(queues.get(n).copied(), Some(&*what), "{far}");
+    is(0, "the card is there, and its queues have come to signal 0 of 0".into());
+    is(1, format!("0 of 2, at a wait or at a list in front of it: the word at {:#x} is to say 1, the card has 0 there, memory 0, and nobody was seen to write it", at[0]));
+    is(2, format!("0 of 1, at a wait or at a list in front of it: the word at {:#x} is to say 3, the card has 0 there, memory 0, and compute queue 1 writes 3 there behind its signal 1", at[1]));
+    is(3, "0 of 2, waits for no word of the game's: it is in a list, at the window's picture or a generated one, or waits for memory".into());
+    is(4, format!("0 of 1, at a wait or at a list in front of it: the word at {:#x} is to say 5, the card has 4 there, memory 0, and nobody has written that yet, the last was 4 by the processor", at[2]));
+    is(5, "lists begun and not given to a queue yet: 1".into());
+    for said in ["0 of 2, for what it waits is not said: another thread has the books", "how many lists are given to no queue yet is not said", "memory 0, and who writes it is not said"] {
+        assert!(not_said.contains(said), "{said}: {not_said}");
+    }
+    assert!(after.starts_with("the card is there, and its queues have come to signal 0 of 0; 2 of 2; 1 of 1; 2 of 2; 1 of 1; lists begun"), "{after}");
+    b.quiet();
+}
+
+/// Once a card is lost every fence of it says that all is done. How far its queues were before is what our own thread saw last, and the report says how old that is.
+/// (In a process of its own, for the device is taken away.)
+#[test]
+fn how_far_a_lost_card_was_is_known_from_the_last_look() {
+    const CHILD: &str = "LEONIDA_NATIVE_TEST_LAST_LOOK";
+    if std::env::var_os(CHILD).is_none() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "render::submit::tests::how_far_a_lost_card_was_is_known_from_the_last_look", "--nocapture", "--test-threads=1"]);
+        let ended = child.env(CHILD, "1").output().unwrap();
+        let said = String::from_utf8_lossy(&ended.stdout);
+        assert!(ended.status.success() && said.contains("said it all"), "{said} {}", String::from_utf8_lossy(&ended.stderr));
+        return;
+    }
+    let Some(gpu) = Gpu::to_lose() else {
+        println!("said it all");
+        return;
+    };
+    let s = Arc::new(Submission::new(&gpu.device, gpu.queue.clone(), Mapper::new(&gpu.device).unwrap()).unwrap());
+    let places = own_buffer(&gpu.device, 1024).unwrap();
+    let b = Bench { gpu, s, places };
+    let done = Arc::new(Word::default());
+    let began = Instant::now();
+    b.s.go(0, vec![b.copy(false, 0, 1)]);
+    b.s.signal(0, &done, 1);
+    b.until("the batch", || done.now() == 1);
+    assert_eq!(b.s.before_the_loss(), "", "the card is there");
+    let never = AtomicU64::new(0);
+    b.s.go(0, vec![Order::Wait { address: never.as_ptr() as u64, value: 4 }, b.copy(false, 0, 1)]);
+    b.s.signal(0, &done, 2);
+    // (That it is looked at again and again says nothing: while a word is waited for that nobody was seen to write that is every millisecond.)
+    let quiet = Instant::now();
+    while quiet.elapsed() < Duration::from_millis(60) {
+        b.s.land();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    take_away(&b.gpu.device);
+    b.s.land();
+    let seen = began.elapsed().as_millis();
+    std::thread::sleep(Duration::from_millis(60));
+    let said = b.s.before_the_loss();
+    let ms: u128 = said.strip_prefix("; for the last ").and_then(|s| s.split(' ').next()?.parse().ok()).unwrap_or_else(|| panic!("{said}"));
+    assert!((60..=seen).contains(&ms), "since the last signal came, and to when the loss was seen: {said}");
+    let word = never.as_ptr() as u64;
+    let rest = format!(
+        " ms before the loss was seen no signal came: its queues had come to signal 1 of 2, and that batch has a wait: the word at {word:#x} is to say 4, memory has 0; 0 of 0; 0 \
+         of 0; 0 of 0; 0 of 0 (Windows cuts all of them off at once: a list that is begun and not finished may only have been under way)"
+    );
+    assert!(said.ends_with(&rest), "{said}");
+    println!("said it all");
+    // (Nothing of a device that is gone is given back in order.)
+    std::process::exit(0);
 }
 
 #[test]

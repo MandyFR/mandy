@@ -501,6 +501,21 @@ fn a_picture_in_buffers_that_stay_is_whole() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
+/// The window's lists have marks of their own, for the report on a card that stands or is lost, and say what they are of as they are handed over.
+#[test]
+fn a_list_of_the_windows_says_when_it_begins_and_ends() {
+    let Some(gpu) = Gpu::get() else { return };
+    let said = &super::super::stood::tests::SAID;
+    said.take();
+    let mut air = Air::new(&gpu.device).expect("lists");
+    for of in [Aside::Window, Aside::Generated] {
+        let n = air.open(&gpu.device).expect("a list");
+        air.fly(n, &gpu.queue, of).expect("given");
+    }
+    air.settle(&gpu.queue).expect("through");
+    assert_eq!(said.take(), ["begins", "ends", "given: Window", "begins", "ends", "given: Generated"]);
+}
+
 #[test]
 fn frame_warp_leaves_a_frame_to_xess_while_that_is_asked_for() {
     assert!(intels_takes(true, 1));
@@ -1027,8 +1042,8 @@ fn the_game_ends_when_the_device_is_gone() {
     let device = crate::d3d::tests::software_device();
     ends_if_gone(&device, "a test's failure");
     println!("there: goes on");
-    // SAFETY: a device of this process alone, which has no other use for it.
-    unsafe { device.cast::<ID3D12Device5>().unwrap().RemoveDevice() };
+    // (A device of this process alone, which has no other use for it.)
+    crate::render::testgpu::take_away(&device);
     ends_if_gone(&device, "a test's failure");
     println!("gone: goes on");
 }

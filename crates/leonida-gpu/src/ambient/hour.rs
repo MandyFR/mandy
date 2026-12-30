@@ -36,6 +36,16 @@ pub(super) fn now() -> Option<f32> {
     of(year, hour, minute)
 }
 
+/// For the report of a lost card: the title's time of day (by night other shadows are drawn than by day).
+pub(crate) fn said() -> String {
+    told(now())
+}
+
+fn told(hour: Option<f32>) -> String {
+    let minutes = hour.map(|h| (h * 60.0).round() as u32 % (24 * 60));
+    minutes.map_or("the game's time of day is not known".to_owned(), |m| format!("it was {:02}:{:02} in the game", m / 60, m % 60))
+}
+
 fn of(year: i32, hour: i32, minute: i32) -> Option<f32> {
     ((1970..2600).contains(&year) && (0..24).contains(&hour) && (0..60).contains(&minute)).then(|| hour as f32 + minute as f32 / 60.0)
 }
@@ -53,5 +63,14 @@ mod tests {
             assert_eq!(of(year, hour, minute), None);
         }
         assert_eq!(std::mem::offset_of!(Clock, hour), 16);
+    }
+
+    #[test]
+    fn the_report_of_a_lost_card_has_the_hour_and_the_minute() {
+        for (hour, minute, text) in [(23, 5, "23:05"), (0, 0, "00:00"), (13, 59, "13:59"), (7, 20, "07:20")] {
+            assert_eq!(told(of(2026, hour, minute)), format!("it was {text} in the game"));
+        }
+        assert_eq!(told(None), "the game's time of day is not known");
+        assert_eq!(said(), told(None), "no title's clock in the tests");
     }
 }

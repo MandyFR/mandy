@@ -34,15 +34,34 @@ const PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fog_even.dxil")
 /// from the next.
 const AROUND: u32 = 3;
 
-/// Whether this card makes them. `LEONIDA_NATIVE_RENDER_FOG_DOTS=1` looks for them on every card, `0` on none.
-pub(super) fn lone() -> bool {
-    static SAID: OnceLock<Option<bool>> = OnceLock::new();
-    let said = SAID.get_or_init(|| match std::env::var("LEONIDA_NATIVE_RENDER_FOG_DOTS").ok().as_deref().map(str::trim) {
+/// Whether lone dots are looked for here, and in what the engine has just traced ([`super::dots`]), on a card that `makes` them or not. `both`:
+/// `LEONIDA_NATIVE_RENDER_FOG_DOTS`, `1` on every card, `0` on none; `traced`: `LEONIDA_NATIVE_RENDER_FOG_DOTS_TRACED`, the same for the second alone.
+pub(super) fn wanted(both: Option<&str>, traced: Option<&str>, makes: bool) -> [bool; 2] {
+    let said = |v: Option<&str>| match v.map(str::trim) {
         Some("1") => Some(true),
         Some("0") => Some(false),
         _ => None,
-    });
-    said.unwrap_or_else(card::is_rx_9000)
+    };
+    let here = said(both).unwrap_or(makes);
+    [here, said(traced).unwrap_or(here)]
+}
+
+/// The same for this card.
+pub(super) fn chosen() -> [bool; 2] {
+    /// On a card that makes none, and on one that does. (Which this is, is not known before the renderer has it.)
+    static SAID: OnceLock<[[bool; 2]; 2]> = OnceLock::new();
+    SAID.get_or_init(|| switched(|name| std::env::var(name).ok()))[usize::from(card::is_rx_9000())]
+}
+
+/// [`wanted`] by what is set (`var`), on a card that makes none and on one that does.
+pub(super) fn switched(var: impl Fn(&str) -> Option<String>) -> [[bool; 2]; 2] {
+    let [both, traced] = ["LEONIDA_NATIVE_RENDER_FOG_DOTS", "LEONIDA_NATIVE_RENDER_FOG_DOTS_TRACED"].map(var);
+    [false, true].map(|makes| wanted(both.as_deref(), traced.as_deref(), makes))
+}
+
+/// Whether this card makes them, or somebody wants them looked for ([`wanted`]).
+pub(super) fn lone() -> bool {
+    chosen()[0]
 }
 
 /// What is done to the fog.
@@ -77,6 +96,13 @@ static KEPT: Mutex<Kept> = Mutex::new(Kept { pass: None, between: None, left: Ve
 /// Whether fog is ready behind a program with this sum: how many places further its textures are.
 pub(super) fn after(hash: u64) -> Option<u32> {
     REBUILT.iter().find(|(of, _)| *of == hash).map(|(_, moved)| *moved)
+}
+
+/// Whether a program with this sum puts a frame's fog together, all of it or the tiles of one kind.
+pub(super) fn puts_together(hash: u64) -> bool {
+    /// The tiles where something hides a part of the fog: they come before those of [`REBUILT`].
+    const HIDDEN: u64 = 0xd997_8c76_c746_d809;
+    hash == HIDDEN || after(hash).is_some()
 }
 
 /// Whether the textures are as large as each other, and of the kinds the program takes.

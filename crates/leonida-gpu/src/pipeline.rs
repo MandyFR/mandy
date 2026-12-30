@@ -772,9 +772,23 @@ pub(crate) fn host_pipeline_for_draw<'a>(this: This, may_skip: impl FnOnce() -> 
     make::ready_for(&pipeline(this).host, may_skip)
 }
 
+/// Whether a draw with `this` may go without its pipeline for a moment (`make::may_go_without`).
+pub(crate) fn may_go_without(this: This, may_skip: impl FnOnce() -> bool) -> bool {
+    !this.is_null() && make::may_go_without(&pipeline(this).host, may_skip)
+}
+
 /// The hashes of `this`'s programs, one a stage. Not for none.
 pub(crate) fn hashes<'a>(this: This) -> impl Iterator<Item = &'a str> {
     pipeline(this).shaders.iter().map(|shader| shader.hash.as_str())
+}
+
+/// The pixel program of `this`, if it has one: its hash and the console's container. None for none.
+pub(crate) fn pixel_program<'a>(this: This) -> Option<(&'a str, &'a [u8])> {
+    if this.is_null() {
+        return None;
+    }
+    let pixel = pipeline(this).shaders.iter().find(|shader| shader.stage == "pixel")?;
+    Some((&pixel.hash, pixel.container()))
 }
 
 /// A draw was recorded with a depth target of size `extent` (`make::note_draw_extent`).
@@ -786,6 +800,11 @@ pub(crate) fn note_draw_extent(extent: u64) {
 /// (`make::draws_geometry`): only such draws count for the render size.
 pub(crate) fn draws_geometry(this: This) -> bool {
     !this.is_null() && make::draws_geometry(&pipeline(this).host)
+}
+
+/// Whether `this` draws geometry whose nearer pixel wins (`make::nearer_wins`).
+pub(crate) fn nearer_wins(this: This) -> bool {
+    !this.is_null() && make::nearer_wins(&pipeline(this).host)
 }
 
 /// Whether a draw counts for the render size (`make::votes_for_render_size`).
@@ -808,12 +827,18 @@ pub(crate) fn at_render_extent(extent: u64) -> bool {
 /// pixel stage that kills by the mask where it has none, and the sample mask
 /// all enabled (the quad mask takes the pipeline's place). Queued on first use;
 /// `None` while it is being made, or if it cannot be made.
-pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+///
+/// `base`: the first bind of the title pipeline's own, behind which the variant is asked for ([`apart`]).
+pub(crate) fn quad_pipeline<'a>(this: This, base: &first_bind::FirstBind) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
     let p = pipeline(this);
-    make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
+    let variant = p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host)));
+    if apart::asks_later(variant, base) {
+        return None;
+    }
+    make::ready(variant).filter(|made| !apart::puts_off(made))
 }
 
 /// Whether the quad mask variant of a title pipeline was asked for and its making ended without a
@@ -924,11 +949,83 @@ pub(crate) fn refused_variant_for_test(key: &str) -> This {
     this
 }
 
+/// Whether the variant of `this` was asked for (its making fails: its base was refused).
+#[cfg(test)]
+pub(crate) fn variant_asked_for(this: This) -> bool {
+    pipeline(this).quad.get().is_some_and(|v| !make::unasked(v))
+}
+
+/// A draw that binds the base for the first time where it gets no variant does not ask for the variant: the frame
+/// two behind the one its list was sent in does.
+#[cfg(test)]
+#[test]
+fn a_variant_is_not_asked_for_by_the_draw_that_first_binds_its_base() {
+    apart::TEST_ON.set(Some(true));
+    let this = listed_title_pipeline_for_test("0123456789abcdef0123456789abcd13");
+    let first = first_bind::FirstBind::default();
+    assert!(quad_pipeline(this, &first).is_none());
+    assert!(!variant_asked_for(this), "asked for ahead of the first bind of its base");
+    assert!(!quad_refused(this), "one is still to come");
+    first.told().sent(crate::frame::current());
+    assert!(quad_pipeline(this, &first).is_none() && !variant_asked_for(this), "in the same frame");
+
+    // Its base bound in no list that is sent, and not drawn again: a beginning frame asks for it, a second later.
+    let once = listed_title_pipeline_for_test("0123456789abcdef0123456789abcd16");
+    let began = std::time::Instant::now();
+    assert!(quad_pipeline(once, &first_bind::FirstBind::default()).is_none());
+    apart::frame_begins();
+    assert!(!variant_asked_for(once));
+    while !variant_asked_for(once) && began.elapsed().as_secs() < 10 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        apart::frame_begins();
+    }
+    assert!(variant_asked_for(once) && began.elapsed().as_millis() >= 990, "{:?}", began.elapsed());
+
+    // Off, or on another maker's card: as ever.
+    apart::TEST_ON.set(Some(false));
+    let off = listed_title_pipeline_for_test("0123456789abcdef0123456789abcd15");
+    assert!(quad_pipeline(off, &first_bind::FirstBind::default()).is_none());
+    assert!(variant_asked_for(off));
+}
+
 /// Leonida (tests): a title pipeline, as the title holds one (never freed), whose host pipeline is refused because
 /// `warm-bad.txt` lists its key `key`.
 #[cfg(test)]
 pub(crate) fn listed_title_pipeline_for_test(key: &str) -> This {
-    let host = make::refused_for_a_list(key);
+    title_pipeline_for_test(make::refused_for_a_list(key))
+}
+
+/// For tests: a title pipeline, never freed, whose host pipeline is `made`.
+#[cfg(test)]
+pub(crate) fn made_title_pipeline_for_test(key: &str, g: Option<host::GraphicsState>, made: host::HostPipeline) -> This {
+    title_pipeline_for_test(make::made_for_a_test(key, g, made))
+}
+
+/// For tests: the variant of `this` is made, and is `made`.
+#[cfg(test)]
+pub(crate) fn variant_made_for_a_test(this: This, key: &str, made: host::HostPipeline) {
+    assert!(pipeline(this).quad.set(make::made_for_a_test(key, None, made)).is_ok());
+}
+
+#[cfg(test)]
+pub(crate) use make::{TEST_IN_PLAY, state_for_a_test};
+
+/// For tests: a program no translation is asked of.
+#[cfg(test)]
+pub(crate) fn shader_for_test(stage: &'static str, hash: &str) -> Arc<Shader> {
+    Arc::new(Shader {
+        stage,
+        hash: hash.to_owned(),
+        container: Default::default(),
+        translated: OnceLock::new(),
+        quad: OnceLock::new(),
+        unpacked: OnceLock::new(),
+        quad_unpacked: OnceLock::new(),
+    })
+}
+
+#[cfg(test)]
+fn title_pipeline_for_test(host: Arc<make::Pending>) -> This {
     let pipeline = Box::leak(Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -936,6 +1033,30 @@ pub(crate) fn listed_title_pipeline_for_test(key: &str) -> This {
         quad: OnceLock::new(),
         builder: false,
         shaders: Vec::new(),
+        bound: std::sync::atomic::AtomicBool::new(false),
+    }));
+    std::ptr::from_ref(pipeline).cast()
+}
+
+/// Leonida (tests): [`listed_title_pipeline_for_test`] with `container` for its pixel program, by the name `hash`, whose
+/// depth test the nearer pixel passes, or every one.
+#[cfg(test)]
+pub(crate) fn title_pipeline_of_a_pixel_program_for_test(key: &str, hash: &str, container: Vec<u8>, nearer_wins: bool) -> This {
+    let pipeline = Box::leak(Box::new(Pipeline {
+        object: Object::new(&FUNCTIONS),
+        packet: [0; 8],
+        host: make::refused_with_a_depth_test(key, nearer_wins),
+        quad: OnceLock::new(),
+        builder: false,
+        shaders: vec![Arc::new(Shader {
+            stage: "pixel",
+            hash: hash.to_owned(),
+            container,
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+            unpacked: OnceLock::new(),
+            quad_unpacked: OnceLock::new(),
+        })],
         bound: std::sync::atomic::AtomicBool::new(false),
     }));
     std::ptr::from_ref(pipeline).cast()
@@ -1257,6 +1378,7 @@ mod compiler_guard;
 mod entry;
 pub mod fallback;
 pub(crate) use blobs::BlobScope;
+pub(crate) mod apart;
 pub(crate) mod first_bind;
 mod guard;
 pub(crate) mod headroom;

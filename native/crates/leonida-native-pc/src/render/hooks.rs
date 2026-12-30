@@ -147,6 +147,11 @@ pub(super) fn pictures_given_up() -> u64 {
     STATE.get().map_or(0, |s| s.r.textures.given_up())
 }
 
+/// See [`Submission::before_the_loss`]: nothing before there are queues.
+pub(super) fn before_the_loss() -> String {
+    STATE.get().map_or_else(String::new, |s| s.lists.before_the_loss())
+}
+
 /// See [`Submission::how_far`].
 pub(super) fn how_far() -> Option<String> {
     STATE.get().map(|s| s.lists.how_far())
@@ -229,6 +234,30 @@ fn with(ctx: usize, compute: bool, what: &'static str, f: impl FnOnce(&mut Recor
     if done.is_err() {
         s.panicked(what);
     }
+}
+
+/// Who records, once the engine's functions are ours.
+pub(super) fn renderer() -> Option<&'static Renderer> {
+    STATE.get().map(|s| s.r.as_ref())
+}
+
+/// Where the engine's heap of views begins.
+pub(super) fn view_heap() -> Option<usize> {
+    // SAFETY: a variable of the engine's.
+    base().map(|base| unsafe { get::<usize>(base + place::VIEWS) }).filter(|&heap| heap != 0)
+}
+
+/// The place in it of the view at `handle`.
+pub(super) fn view_place(handle: u64) -> Option<u32> {
+    let offset = (handle as usize).checked_sub(view_heap()?)?;
+    (offset % 32 == 0 && offset / 32 < TITLE as usize).then_some((offset / 32) as u32)
+}
+
+/// The address of the structure for rays the view at `handle` is of.
+pub(super) fn structure_at(handle: u64) -> Option<u64> {
+    view_place(handle)?;
+    // SAFETY: a record of the engine's heap.
+    super::records::structure_of(&unsafe { get(handle as usize) })
 }
 
 /// Runs `f` with the recorder whose context has the engine's list `token` open, on the thread that records it.
@@ -1062,11 +1091,13 @@ extern "system" fn query_ends(ctx: usize, q: usize, i: u32) {
 
 /// The frame is over: the engine has it shown.
 extern "system" fn frame_ends() -> u64 {
+    super::busy::here(super::busy::Role::EndsFrames);
     listening("the frame's end", |s| {
         let ctx = s.frame_end.context();
         // SAFETY: the engine's thread at the end of its frame, with the context it goes on to use itself.
         with(ctx, false, "the frame's end", |r| unsafe {
             r.rows_in_place();
+            r.strike_out();
             if super::listing::on() {
                 super::listing::lay("-buffers.txt".into(), s.buffers.all().into_bytes());
                 if labels::on() {
@@ -1078,6 +1109,7 @@ extern "system" fn frame_ends() -> u64 {
             s.beds.lock().unwrap_or_else(|e| e.into_inner()).frame(r);
         });
         s.r.frame();
+        super::path_tracing::frame(&s.r);
         super::frames::ends(s.r.counts.draws.load(Relaxed));
         super::many::OURS.frame(s.r.counts.dispatches.load(Relaxed));
         super::lead::ended();

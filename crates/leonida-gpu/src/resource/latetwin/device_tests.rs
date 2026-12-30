@@ -121,24 +121,61 @@ pub(crate) fn clear(list: &HostList, copy: &HostTexture, format: i32, (mip, slic
 
 /// [`title`] for another module's test: where its texture is, and what holds it.
 pub(crate) fn held_title(format: u32) -> (usize, Box<dyn std::any::Any>) {
-    let made = title(format, 1, 1);
+    held_title_of(format, 1)
+}
+
+/// [`held_title`] of so many slices.
+pub(crate) fn held_title_of(format: u32, slices: u16) -> (usize, Box<dyn std::any::Any>) {
+    held_title_with(format, slices, [256, 256], 6)
+}
+
+/// [`held_title_of`] of another size, with these bind flags.
+pub(crate) fn held_title_with(format: u32, slices: u16, size: [u32; 2], flags: u32) -> (usize, Box<dyn std::any::Any>) {
+    let made = title_with(format, 1, slices, size, flags);
     (std::ptr::from_ref(&*made.0) as usize, Box::new(made))
 }
 
-fn title(format: u32, mips: u16, slices: u16) -> (Box<Resource>, Vec<u8>) {
+/// A layer of the title's of two whole numbers a point, made in `layout`, for another module's test: where it is, and what holds it.
+pub(crate) fn held_glass([width, height]: [u32; 2], layout: u32) -> (usize, Box<dyn std::any::Any>) {
     let memory = vec![0u8; 4096];
     let desc = ResourceDesc {
         dimension: 3,
         alignment: 0,
-        width: 256,
-        height: 256,
+        width: u64::from(width),
+        height,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 17,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 0,
+        flags: 1,
+    };
+    let on_card = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 0, visible_nodes: 0 };
+    let made = new_resource(desc, on_card, 0, Backing::Address(memory.as_ptr().cast_mut()), layout, std::ptr::null(), &[]);
+    let this = std::ptr::from_ref::<Resource>(&made) as usize;
+    textures().insert(this);
+    (this, Box::new((made, memory)))
+}
+
+fn title(format: u32, mips: u16, slices: u16) -> (Box<Resource>, Vec<u8>) {
+    title_with(format, mips, slices, [256, 256], 6)
+}
+
+fn title_with(format: u32, mips: u16, slices: u16, size: [u32; 2], flags: u32) -> (Box<Resource>, Vec<u8>) {
+    let memory = vec![0u8; 4096];
+    let desc = ResourceDesc {
+        dimension: 3,
+        alignment: 0,
+        width: u64::from(size[0]),
+        height: size[1],
         depth_or_array_size: slices,
         mip_levels: mips,
         format,
         sample_count: 1,
         sample_quality: 0,
         layout: 0,
-        flags: 6,
+        flags,
     };
     let on_card = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 0, visible_nodes: 0 };
     // Made in DEPTH_STENCIL_WRITE.
