@@ -287,10 +287,22 @@ fn made_for(build: &str, kind: &str, number: u32, without: &str) -> String {
     format!("{build} {kind} {number}{}{without}", again(number, kind))
 }
 
+/// What stands in the word of a card without barycentrics.
+const NO_BARYCENTRICS: &str = "-without-barycentrics";
+
 /// The number of the pack that is there, if a version before this one made it: whole, for this game and card and with the same switches, and with all
 /// that its number had for this kind of card. None, and all of the programs are made.
+///
+/// A card without barycentrics also goes on from its maker's usual pack, of this number too: `make-pack` makes anew what the card would refuse, and
+/// all the rest is the same for both. (Its player has the usual one from before its programs were made. The other way there is none: nothing in
+/// a program says that it was made to do without.)
 fn earlier(made: &Path, build: &str, kind: &str, without: &str) -> Option<u32> {
-    (1..PACK_IS).rev().find(|&number| pack_is_there(made, &made_for(build, kind, number, without)))
+    let is = |kind: &str, number| pack_is_there(made, &made_for(build, kind, number, without));
+    let own = (1..PACK_IS).rev().find(|&number| is(kind, number));
+    own.or_else(|| {
+        let usual = kind.contains(NO_BARYCENTRICS).then(|| kind.replace(NO_BARYCENTRICS, ""))?;
+        (1..=PACK_IS).rev().find(|&number| is(&usual, number))
+    })
 }
 
 /// The time left of both steps that take minutes, the programs and behind them the pipelines, as they went on this PC before. `make-pack` knows only its
@@ -712,6 +724,31 @@ mod tests {
         assert!(!pack_is_there(&at.0, "game nvidia-32 1"));
     }
 
+    /// A driver that begins to say that its card has barycentrics, and a player who puts another card in: the word is another, and the pack is made again,
+    /// all of it. A card that has none goes on from its maker's usual pack, whatever number that has.
+    #[test]
+    fn a_card_that_says_something_else_has_its_pack_made_again() {
+        let at = Scratch::new("weights");
+        std::fs::write(at.0.join(PACK), b"12345").unwrap();
+        let cases = [
+            ("intel-32-without-barycentrics", "intel-32", None),
+            ("intel-32", "nvidia-32-without-barycentrics", None),
+            ("intel-32", "intel-32-without-barycentrics-without-rays", None),
+            ("intel-32", "intel-32-without-barycentrics", Some(PACK_IS)),
+            ("intel-32-without-rays", "intel-32-without-barycentrics-without-rays", Some(PACK_IS)),
+            ("nvidia-32", "nvidia-32-without-barycentrics", Some(PACK_IS)),
+        ];
+        for (made, now, since) in cases {
+            std::fs::write(note(&at.0), format!("{} 5", made_for("game", made, PACK_IS, ""))).unwrap();
+            assert!(pack_is_there(&at.0, &made_for("game", made, PACK_IS, "")) && !pack_is_there(&at.0, &made_for("game", now, PACK_IS, "")));
+            assert_eq!(earlier(&at.0, "game", now, ""), since, "{made}, then {now}");
+        }
+        // Its player's pack of the version before: of the usual kind, with what its number had for that. Another's game or another switch: none.
+        std::fs::write(note(&at.0), "game intel-32 6.2 5").unwrap();
+        let now = "intel-32-without-barycentrics";
+        assert_eq!([earlier(&at.0, "game", now, ""), earlier(&at.0, "game", now, "-quads"), earlier(&at.0, "another", now, "")], [Some(6), None, None]);
+    }
+
     /// The pack of the version before is gone on from: if it is whole, for this game and card, and has all its number had for the card.
     #[test]
     fn a_new_number_takes_what_the_pack_of_the_one_before_has() {
@@ -771,6 +808,7 @@ mod tests {
         for (kind, off) in [("nvidia-32", "-rows-ends-hits-cables"), ("nvidia-32-without-rays", "-rows-ends-hits-cables"), ("other-32", "-cables")] {
             assert_eq!((without(kind, all("0")).as_str(), again(6, kind), again(3, kind)), (off, ".1", ""), "{kind}");
         }
+        assert_eq!(without("intel-32-without-barycentrics", all("0")), without("intel-32", all("0")), "a card without them is one of Intel's all the same");
         // Another number for the kinds of card whose packs changed alone.
         let cards = ["amd-64-rdna2", "amd-64-later-without-rays", "amd-64-rdna3", "intel-32"];
         assert_eq!([3, 4, 5].map(|number| cards.map(|kind| again(number, kind))), [[".1", ".1", "", ""], [""; 4], ["", ".1", "", ""]]);
@@ -792,7 +830,7 @@ mod tests {
             (pack_is_there(&at.0, &made_for("1.0", kind, PACK_IS, "")), earlier(&at.0, "1.0", kind, ""))
         };
         assert_eq!(["intel-32", "nvidia-32", "amd-64-later"].map(|kind| is(kind, "7")), [(true, None); 3]);
-        for kind in ["intel-32", "intel-32-without-rays"] {
+        for kind in ["intel-32", "intel-32-without-rays", "intel-32-without-barycentrics"] {
             assert_eq!([is(kind, "6"), is(kind, "6.1"), is(kind, "6.2")], [(false, None), (false, None), (false, Some(6))], "{kind}");
             assert_eq!(is(kind, "5"), (false, Some(5)), "{kind}");
         }

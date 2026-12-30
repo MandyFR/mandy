@@ -164,7 +164,8 @@ Which programs, and on which kinds of card, the packs' number makes anew so far 
 `cargo test -p leonida-native-pack --test released what_the_number -- --ignored`, in `native`.
 
 The converter makes different programs for NVIDIA, AMD and others and for the most lanes of a wave, so a pack is for one kind of card
-(`nvidia-32`, `amd-64-rdna2`, `amd-64-rdna3`, `amd-64-later`, `intel-32`, `other-32`), and is made again when another is put in.
+(`nvidia-32`, `amd-64-rdna2`, `amd-64-rdna3`, `amd-64-later`, `intel-32`, `other-32`), and is made again when another is put in. A card without barycentrics has
+`-without-barycentrics` behind that, one that traces no rays `-without-rays`.
 
 ## AMD's cards (`amd-64-rdna2`, `amd-64-later`)
 
@@ -222,6 +223,27 @@ programs 19,878 are others on Intel's cards (4,818 pixel programs, each with its
 99,323 pipelines 42,641 are the driver's to make again. On RX 7000 cards 5 pixel programs with their quad masks (of the six named, `c10e7d95d8266d2a` comes out as it
 was) and 28 pipelines. There the whole pack is made once more, for its kind has another name. `nvidia-32`, `amd-64-rdna2`, `amd-64-later` and `other-32` are the
 same byte for byte, and their players make nothing again. `PACK_IS` stayed as it was.
+
+## Cards without barycentrics (`intel-32-without-barycentrics`)
+
+Intel's Arc A series has no `SV_Barycentrics`, and nothing that reads a parameter at the three corners of a triangle. Direct3D refuses every program that asks for
+either, and what it draws is missing. It goes by what the card says, not by its maker: a B580 has them. The game never needs them. A pixel program of the console's
+starts with its weights in registers, and where a program asks for them here it is the translation's doing. Of the 12,067 pixel programs 340 do on an Intel card.
+337 of those are made once more for a card without (`emit::without_barycentrics`); all that ask for none are the same for both:
+
+* 207 weigh a parameter by hand from its corners. The title uses the registers of its weights again, so another number meets the weight where branches join or
+  where some lanes write, and the weight was taken for a reckoned one. It is the card's own, and the rasterizer interpolates that parameter as every other. That no
+  read gets the other number was shown for each;
+* 130 carry what is left of a weight in a register that a path does not write, and nothing ever looks at it. It is zero there.
+
+They are listed (`emit/by_hash/no_weights.rs`). A program that asks and is not in that list is not made, for nobody knows what it would draw: three of today's, which
+let light through see-through surfaces and may show such a leftover, and whatever another version of the game brings. What is left out stands with its reason in the
+list of missing programs. 35 of the 337 also ask for 64-bit atomics on images, which an Arc A750 has not either: it goes on refusing those. The other 302 no longer ask
+for anything such a card is known to lack. Nobody has seen what the 337 draw this way, on any card.
+
+`LEONIDA_NATIVE_BARYCENTRICS=0` gives any card these programs, to compare the picture. The programs of cards with barycentrics are the same as without all this. A card
+without them goes on from the usual pack of its maker (`intel-32`) if it has one: what the card would refuse is made anew (`Card::refuses`), and all else is taken. Should
+its driver begin to say yes, all of its pack is made again.
 
 ## Constants at rows the driver does not know (NVIDIA, version 4)
 

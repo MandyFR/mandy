@@ -520,6 +520,57 @@ pub(crate) fn intel() -> bool {
     INTEL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether the card the pack is for, in this process, has barycentrics: a pixel's weights (`SV_Barycentrics`) and a parameter's values at the three
+/// corners. One without refuses every program that asks for either, so a program whose usual form does is made once more so that it does not
+/// ([`without_barycentrics`]). All others are what they are for a card with them, byte for byte.
+pub fn set_host_barycentrics(there: bool) {
+    BARYCENTRICS.store(there, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether the card has them on this thread, over [`set_host_barycentrics`] (tests).
+    pub(crate) static TEST_BARYCENTRICS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Barycentrics nobody reads are not asked for on this thread, over [`set_host_sparing_barycentrics`] (tests).
+    pub(crate) static TEST_SPARING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A program that counts as one of [`by_hash::NO_WEIGHTS`] (tests).
+    pub(crate) static TEST_NO_WEIGHTS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the card has them ([`set_host_barycentrics`]).
+pub fn host_barycentrics() -> bool {
+    #[cfg(test)]
+    if let Some(there) = TEST_BARYCENTRICS.get() {
+        return there;
+    }
+    BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+thread_local! {
+    static WITHOUT_BARYCENTRICS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the programs made on this thread asking for no barycentrics, which is right for those of [`by_hash::NO_WEIGHTS`]. The rasterizer
+/// interpolates every parameter: a weight that comes to a read through a join is taken for the card's own ([`crate::io::raise`]). As a number a weight
+/// is zero: what is left of it in a register nobody wrote.
+pub(crate) fn without_barycentrics<R>(f: impl FnOnce() -> R) -> R {
+    struct Before(bool);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            WITHOUT_BARYCENTRICS.set(self.0);
+        }
+    }
+    let _before = Before(WITHOUT_BARYCENTRICS.replace(true));
+    f()
+}
+
+/// Whether the program being made may ask for barycentrics.
+pub(crate) fn may_ask_for_barycentrics() -> bool {
+    !WITHOUT_BARYCENTRICS.get()
+}
+
 /// `LEONIDA_NATIVE_SHADER_NO_LIVE_QUADS` (on; `0` off, [`on_by_default`]): on an Intel card no pixel program's killed lanes ask their quad
 /// whether to go on ([`kills`]). In [`crate::SWITCHES`].
 fn no_live_quads() -> bool {
@@ -1402,6 +1453,35 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
     sites::counted() && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
 }
 
+/// Whether a program made here asks the card for barycentrics (its container's `SFI0`).
+pub fn asks_for_barycentrics(dxil: &[u8]) -> bool {
+    let bits = Container::parse(dxil).ok().and_then(|c| c.part(FourCC::SFI0).and_then(|p| p.data.get(2).copied()));
+    bits.is_some_and(|b| b & 1 << (17 - 16) != 0)
+}
+
+/// Whether the card has no barycentrics and the program of this number is one that is made without them there ([`by_hash::NO_WEIGHTS`]): for who has a pack that was made
+/// before that was done.
+pub fn made_without_barycentrics(hash: u64) -> bool {
+    !host_barycentrics() && by_hash::NO_WEIGHTS.contains(&hash)
+}
+
+/// [`translate`] of the program built ([`translate_as_usual`]). A pixel program that asks for barycentrics is made once more without where the card
+/// has none ([`set_host_barycentrics`]), if it is one of [`by_hash::NO_WEIGHTS`], and else not made; every other is the same for both.
+fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
+    let usual = translate_as_usual(c, native, p);
+    if native.stage != HwStage::Ps || host_barycentrics() || !usual.as_ref().is_ok_and(|shader| asks_for_barycentrics(&shader.dxil)) {
+        return usual;
+    }
+    let hash = by_hash::hash(c);
+    let listed = by_hash::NO_WEIGHTS.contains(&hash);
+    #[cfg(test)]
+    let listed = listed || TEST_NO_WEIGHTS.get() == Some(hash);
+    if !listed {
+        return Err(ShaderError::Unsupported { offset: 0, what: "barycentrics, which the card has not, in a program not known to do without" });
+    }
+    without_barycentrics(|| translate_as_usual(c, native, p))
+}
+
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
 /// quad ([`structure::live_quad_sources`]) and does not translate so is translated with them
 /// leaving at the kill ([`structure::without_live_quads`]), as before they went on.
@@ -1409,7 +1489,7 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 /// On an AMD card ([`set_radeon`]) no lane asks its quad: with that form its driver lost the card seconds into the world. Every lane goes on
 /// past the kill there and is left out where the program writes, so its neighbours keep what they sample with; on RX 6000 cards, where nobody
 /// has tried that, the killed ones leave at the kill, and so do those of one program ([`TEXTURED_EIGHT`]) on the later ones. For Intel's: [`kills`].
-fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
+fn translate_as_usual(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
     if native.stage != HwStage::Ps {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
@@ -1467,7 +1547,7 @@ fn kills(hash: u64, p: &ir::Program) -> Kills {
 const TEXTURED_EIGHT: u64 = 0xc5d4_ff74_b695_d1f2;
 
 thread_local! {
-    /// Why the last [`translate_built`] on this thread left its killed lanes leaving at the
+    /// Why the last [`translate_as_usual`] on this thread left its killed lanes leaving at the
     /// kill, if it did ([`live_quads_fell_back`]).
     static FELL_BACK: std::cell::Cell<Option<ShaderError>> = const { std::cell::Cell::new(None) };
 }

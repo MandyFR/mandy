@@ -692,7 +692,7 @@ pub fn enough(say: impl Fn(&str)) -> Result<Enough, String> {
         if lacks.is_empty() {
             // SAFETY: a plain query with the structure it is for.
             let lanes = unsafe { asked::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>(&device, D3D12_FEATURE_D3D12_OPTIONS1) }.WaveLaneCountMax;
-            let kind = kind_of(said.VendorId, said.DeviceId, lanes, can.rays >= D3D12_RAYTRACING_TIER_1_1.0, crate::panels::on_wine());
+            let kind = can.kind([said.VendorId, said.DeviceId], lanes, leaves_barycentrics_out(), crate::panels::on_wine());
             let memory = memory_for(said.DedicatedVideoMemory as u64, said.SharedSystemMemory as u64, is_inside_the_processor(&device));
             return Ok(Enough { name, memory, kind, in_place: can.in_place, passed: refused });
         }
@@ -701,8 +701,27 @@ pub fn enough(say: impl Fn(&str)) -> Result<Enough, String> {
     Err(if refused.is_empty() { "this PC has no graphics card".into() } else { refused.join("; ") })
 }
 
+impl Can {
+    /// The word for the programs of a card of this maker and number that can do this. `left_out`: it is to do without barycentrics ([`leaves_barycentrics_out`]).
+    fn kind(&self, [vendor, device]: [u32; 2], lanes: u32, left_out: bool, wine: bool) -> String {
+        kind_of(vendor, device, lanes, self.rays >= D3D12_RAYTRACING_TIER_1_1.0, self.barycentrics && !left_out, wine)
+    }
+}
+
+/// Whether a card is taken to have barycentrics, which `there` says of it. `LEONIDA_NATIVE_BARYCENTRICS=0` (`asked`): none has, and one that does gets
+/// the programs made for those without, to see there what they draw. One without gets no others whatever is asked: it refuses them.
+fn takes_barycentrics(there: bool, asked: Option<&str>) -> bool {
+    there && asked.map(str::trim) != Some("0")
+}
+
+/// Whether [`takes_barycentrics`]'s switch leaves them out.
+pub(super) fn leaves_barycentrics_out() -> bool {
+    static OUT: OnceLock<bool> = OnceLock::new();
+    *OUT.get_or_init(|| !takes_barycentrics(true, std::env::var("LEONIDA_NATIVE_BARYCENTRICS").ok().as_deref()))
+}
+
 /// The word `make-pack --card` takes (`leonida_native_pack::Card` reads it). Under Wine (`wine`) another compiler than the maker's takes the programs.
-fn kind_of(vendor: u32, device: u32, lanes: u32, rays: bool, wine: bool) -> String {
+fn kind_of(vendor: u32, device: u32, lanes: u32, rays: bool, barycentrics: bool, wine: bool) -> String {
     let maker = match vendor {
         driver_profile::NVIDIA => "nvidia",
         0x1002 => "amd",
@@ -715,7 +734,8 @@ fn kind_of(vendor: u32, device: u32, lanes: u32, rays: bool, wine: bool) -> Stri
         Some(_) => "-later",
         None => "",
     };
-    format!("{maker}-{}{care}{}", if lanes == 0 { 32 } else { lanes }, if rays { "" } else { "-without-rays" })
+    let weights = if barycentrics { "" } else { "-without-barycentrics" };
+    format!("{maker}-{}{care}{weights}{}", if lanes == 0 { 32 } else { lanes }, if rays { "" } else { "-without-rays" })
 }
 
 /// Makes the device of the first card that can do all it takes. An error says what each card lacks. Call once.
@@ -838,6 +858,12 @@ mod tests {
         assert_eq!(Can { mesh: 0, barriers: false, ..enough }.lacks().iter().map(|l| &l[..6]).collect::<Vec<_>>(), ["mesh s", "enhanc"]);
         assert!([0, 10].iter().all(|&rays| Can { rays, ..enough }.lacks().is_empty()), "with ray tracing off");
         assert!(Can { barycentrics: false, ..enough }.lacks().is_empty(), "programs are made without");
+        // What it says of itself is in the word for its programs, and so is the switch that has one do without.
+        let (a750, rtx) = ([0x8086, 0x56a1], [0x10de, 1]);
+        assert_eq!(Can { barycentrics: false, ..enough }.kind(a750, 32, false, false), "intel-32-without-barycentrics");
+        assert_eq!([enough.kind(a750, 32, false, false), enough.kind(rtx, 32, false, false)], ["intel-32", "nvidia-32"]);
+        assert_eq!(enough.kind(rtx, 32, true, false), "nvidia-32-without-barycentrics");
+        assert_eq!(Can { rays: 0, ..enough }.kind(rtx, 32, false, false), "nvidia-32-without-rays");
         assert!(Can { in_place: false, ..enough }.lacks().is_empty(), "what the processor writes goes by copies there");
     }
 
@@ -962,17 +988,26 @@ mod tests {
     }
 
     #[test]
+    fn barycentrics_can_be_left_out_but_not_asked_for() {
+        let taken = |asked| [true, false].map(|there| takes_barycentrics(there, asked));
+        assert_eq!([None, Some("1"), Some(" 0 ")].map(taken), [[true, false], [true, false], [false; 2]]);
+    }
+
+    #[test]
     fn a_cards_kind_is_one_word() {
-        let of = |vendor, device, lanes| kind_of(vendor, device, lanes, true, false);
+        let of = |vendor, device, lanes| kind_of(vendor, device, lanes, true, true, false);
         assert_eq!([of(0x10de, 0x2820, 32), of(0x1002, 0x73df, 64), of(0x1002, 0x744c, 64), of(0x8086, 0xe20b, 0)], ["nvidia-32", "amd-64-rdna2", "amd-64-rdna3", "intel-32"]);
-        assert_eq!(kind_of(0x10de, 1, 32, false, false), "nvidia-32-without-rays");
+        assert_eq!(kind_of(0x10de, 1, 32, false, true, false), "nvidia-32-without-rays");
+        // (An Arc A750 and a B580: it goes by what the card says, not by whose it is.)
+        assert_eq!([(0x56a1, false), (0xe20b, true)].map(|(device, there)| kind_of(0x8086, device, 32, true, there, false)), ["intel-32-without-barycentrics", "intel-32"]);
+        assert_eq!(kind_of(0x10de, 1, 32, false, false, false), "nvidia-32-without-barycentrics-without-rays");
         // (RX 9070 XT, and one nobody here knows: they keep the packs they have.)
         assert_eq!([of(0x1002, 0x7550, 64), of(0x1002, 1, 64)], ["amd-64-later"; 2]);
-        assert_eq!(kind_of(0x1002, 0x744c, 64, true, true), "amd-64-later");
+        assert_eq!(kind_of(0x1002, 0x744c, 64, true, true, true), "amd-64-later");
         // (A BC-250, which is only ever under Wine; an RX 5700 XT stays one nobody knows.)
-        assert_eq!([0x13fe, 0x731f].map(|device| kind_of(0x1002, device, 64, true, true)), ["amd-64-rdna2", "amd-64-later"]);
+        assert_eq!([0x13fe, 0x731f].map(|device| kind_of(0x1002, device, 64, true, true, true)), ["amd-64-rdna2", "amd-64-later"]);
         // Under Wine Intel's cards have another compiler, and what no maker's care is for is `other` anywhere.
-        assert_eq!([kind_of(0x8086, 0xe20b, 32, true, true), kind_of(0x5143, 1, 0, true, false)], ["other-32", "other-32"]);
+        assert_eq!([kind_of(0x8086, 0xe20b, 32, true, true, true), kind_of(0x5143, 1, 0, true, true, false)], ["other-32", "other-32"]);
     }
 
     #[test]
