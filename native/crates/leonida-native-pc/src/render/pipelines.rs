@@ -1058,9 +1058,22 @@ struct Programs {
 /// card for good; on RX 7000 cards it runs. Car windows may look darker without. (origin: NOTICE.md)
 const GLASS: u64 = 0xcad3_ecfd_cdcf_2a7d;
 
-/// Whether the renderer's card goes without the pixel program `hash`.
-fn left_out(hash: u64, card: Option<Radeon>) -> bool {
-    hash == GLASS && matches!(card, Some(Radeon::Rdna2 | Radeon::Later))
+/// The pass before a car lamp's lens is drawn (`PS_AlphaPrepass`). With it the lens is reported to glitter like a TV without a signal on AMD's cards;
+/// other programs draw the lens itself, which stays. Not tried on a Radeon here. (origin: NOTICE.md)
+const LAMP_LENS: u64 = 0x3f1c_61d9_54b4_6f31;
+
+/// Whether [`LAMP_LENS`] is drawn on AMD's cards all the same, by what `LEONIDA_AMD_LENS_PREPASS` says (the classic renderer's switch, too).
+fn keeps_lens(asked: Option<&str>) -> bool {
+    asked.is_some_and(|said| ["1", "on", "true", "yes"].iter().any(|yes| said.trim().eq_ignore_ascii_case(yes)))
+}
+
+/// Why the renderer's card goes without the pixel program `hash`, if it does.
+fn left_out(hash: u64, card: Option<Radeon>, lens: bool) -> Option<&'static str> {
+    match hash {
+        GLASS if matches!(card, Some(Radeon::Rdna2 | Radeon::Later)) => Some("AMD's driver does not come back from it on this card, so it is left out"),
+        LAMP_LENS if card.is_some() && !lens => Some("car lamps glitter with it on AMD's cards, so it is left out (LEONIDA_AMD_LENS_PREPASS=1 keeps it)"),
+        _ => None,
+    }
 }
 
 /// Whether `p` is drawn without the conservative rasterization the engine asks for: a pipeline with a mesh program on an RX 7000 under
@@ -1234,8 +1247,8 @@ impl Recipe {
             if self.is_unwanted() {
                 return Err("it is left out as asked (LEONIDA_NATIVE_RENDER_LEAVE_OUT)".into());
             }
-            if self.is_left_out() {
-                return Err("AMD's driver does not come back from it on this card, so it is left out".into());
+            if let Some(why) = self.left_out() {
+                return Err(why.into());
             }
             let (first, pixel, name, is) = self.code(pack, broken)?;
             own.set(is);
@@ -1313,8 +1326,10 @@ impl Recipe {
     }
 
     /// See [`left_out`].
-    fn is_left_out(&self) -> bool {
-        matches!(&self.programs.pixel, Pixel::Of(p) if left_out(p.hash, card::radeon()))
+    fn left_out(&self) -> Option<&'static str> {
+        static LENS: OnceLock<bool> = OnceLock::new();
+        let Pixel::Of(p) = &self.programs.pixel else { return None };
+        left_out(p.hash, card::radeon(), *LENS.get_or_init(|| keeps_lens(std::env::var("LEONIDA_AMD_LENS_PREPASS").ok().as_deref())))
     }
 
     /// See [`leave_out`].
@@ -1337,7 +1352,7 @@ impl Recipe {
     fn missing(&self, name: Name, compiled: &Compiled, finished: Option<&Finished>, broken: Option<&Broken>) -> Missing {
         match (compiled.has(name), finished.is_none_or(|f| f.has(name))) {
             _ if !self.lasting => Missing::Nothing,
-            _ if self.is_unwanted() || self.is_left_out() => Missing::Never,
+            _ if self.is_unwanted() || self.left_out().is_some() => Missing::Never,
             _ if broken.is_some_and(|b| b.has(name)) => Missing::Never,
             (true, true) => Missing::Nothing,
             (true, false) => Missing::Rest,
@@ -1779,9 +1794,17 @@ pub(crate) mod tests {
 
     #[test]
     fn some_of_amds_cards_go_without_the_pass_for_glass() {
-        let of = |card| left_out(GLASS, card);
+        let of = |card| left_out(GLASS, card, false).is_some();
         assert_eq!([Some(Radeon::Rdna2), Some(Radeon::Later), Some(Radeon::Rdna3), None].map(of), [true, true, false, false]);
-        assert!(!left_out(GLASS + 1, Some(Radeon::Rdna2)));
+        assert!(left_out(GLASS + 1, Some(Radeon::Rdna2), false).is_none());
+    }
+
+    #[test]
+    fn amds_cards_go_without_the_pass_before_a_lamps_lens_unless_it_is_kept() {
+        const CARDS: [Option<Radeon>; 4] = [Some(Radeon::Rdna2), Some(Radeon::Rdna3), Some(Radeon::Later), None];
+        let of = |kept| CARDS.map(|card| left_out(LAMP_LENS, card, kept).is_some());
+        assert_eq!((of(false), of(true)), ([true, true, true, false], [false; 4]));
+        assert_eq!([None, Some(""), Some("0"), Some("1"), Some(" On ")].map(keeps_lens), [false, false, false, true, true]);
     }
 
     #[test]
