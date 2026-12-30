@@ -872,6 +872,7 @@ The lines of the first commit that named somebody, with their numbers there. The
 
 `crates/leonida-native-pc/src/render/pipelines.rs`
 
+- Keeping compute pipelines when RAM is short (`turn`): after another port (commit `3d4e9305`, by recompdev).
 - 925: card for good; on RX 7000 cards it runs. Car windows may look darker without. (From VODKA, GPL-3.0-or-later: VGLALALA.)
 - Programs left out by name (`leave_out.rs`): that this engine should have the classic one's switch is after Clancy (`42beccd`, ka1qux, GPL-3.0-or-later).
 - The pass before a car lamp's lens left out on AMD's cards (`LAMP_LENS`, and `AMD_LENS_PREPASS` in `../crates/leonida-gpu/src/pipeline/make.rs`): from Clancy (`751ec939`, ka1qux, GPL-3.0-or-later).
@@ -1711,6 +1712,16 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After smasimar (`37b2b2ae`) by way of vodka-continued (`2eb0fbc9`, Ibn_razzi, GPL-3.0-or-later): the release of a script's picture goes on behind the
   title's breakpoint.
+
+`apps/leonida/src/in_place.rs` (both engines)
+
+- After [EngineHook](https://git.gtahub.st/system/EngineHook-archive) 3.2.0 (GPL-3.0-or-later), by the EngineHook authors: the plain fill of the lists of batches, the
+  sound's two flags, a block for each open file, and the threads of the queue that makes pipelines (their `batch_list_fill`, `sound_flags`, `file_handles`, `job_workers`).
+- After PengVIn (its `job_workers.rs`, GPL-3.0-or-later), by way of [larpcity/larp](https://git.larpcity.xyz/larpcity/larp) 1.4.1: the worker that says it sleeps first.
+
+`crates/leonida-loader/src/title_faults.rs` (both engines)
+
+- After [larpcity/larp](https://git.larpcity.xyz/larpcity/larp) 1.4.1 (GPL-3.0-or-later): the places `collector` and `helper`; the second is WingVIn's first.
 
 `crates/leonida-native-pc/src/render/fsr_car.rs` (FSR's car and its shadow)
 

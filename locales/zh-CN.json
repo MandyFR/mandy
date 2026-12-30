@@ -743,6 +743,7 @@
         "online.active.tag": "抓人游戏",
         "online.active.story": "剧情进度相同",
         "online.other_story": "你们的剧情不在同一个任务。每个游戏都保留自己的剧情带来的变化：地点、人物、地图标记。想看到同样的世界，请从处于同一任务的存档开始。",
+        "online.hud.host_keeps_streets": "房主没有共享车辆和行人：对方可在 F1 的“联机”页开启",
         "online.hud.other_story": "你们的剧情不在同一个任务",
         "online.cancel.label": "取消连接",
         "online.cancel.about": "停止正在进行的连接。",

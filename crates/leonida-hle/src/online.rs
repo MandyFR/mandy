@@ -187,6 +187,7 @@ fn say_what_came_of_it() {
         crate::online_hud::tell(t("online.hud.goes_on").to_owned());
     }
     look_at_the_stories();
+    look_at_the_streets();
     together::step();
 }
 
@@ -200,6 +201,34 @@ fn look_at_the_stories() {
     }
     tracing::info!("online: the host's story and a guest's are not at the same mission");
     crate::online_hud::tell(t("online.hud.other_story").to_owned());
+}
+
+/// What this player chose of the cars and people of the streets is in the log, for what two players see is found out from both of theirs; and a guest is
+/// told where the host keeps the streets to themselves: beside each other, each saw another world and nothing said why.
+fn look_at_the_streets() {
+    static CHOSEN: Mutex<Option<(bool, bool, bool)>> = Mutex::new(None);
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let is = active().then(|| (hosting(), shares_everything(), streets_chosen()));
+    let was = std::mem::replace(&mut *lock(&CHOSEN), is);
+    if let Some((host, everything, streets)) = is.filter(|_| is != was) {
+        let who = if host { "the host" } else { "a guest" };
+        tracing::info!(
+            "online: this player is {who}; share everything {}{}",
+            if everything { "on" } else { "off" },
+            match (host, streets) {
+                (true, true) => ", shared traffic and people on",
+                (true, false) => ", shared traffic and people off",
+                _ => "",
+            }
+        );
+    }
+    let keeps = is.is_some() && hook::leonida_host_keeps_the_streets();
+    if keeps && !SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!("online: beside the host and nothing of their streets comes: the host does not share them");
+        crate::online_hud::tell(t("online.hud.host_keeps_streets").to_owned());
+    } else if is.is_none() {
+        SAID.store(false, Ordering::Relaxed);
+    }
 }
 
 /// Whether the stories of this player and of the host (for the host: of a guest) were not at the same mission as they met.

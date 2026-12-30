@@ -661,6 +661,16 @@ impl Pipelines {
     /// # Safety
     /// Whoever wanted a state ([`Self::want`]) has it in a list, or is through with it, [`STAYS`] turns later.
     pub(crate) unsafe fn turn(&self, through: &dyn Fn(Instant) -> bool) -> u32 {
+        static KEEP_COMPUTE: OnceLock<bool> = OnceLock::new();
+        let keep_compute = *KEEP_COMPUTE
+            .get_or_init(|| super::stays_on("LEONIDA_NATIVE_KEEP_COMPUTE_PIPELINES"))
+            && !super::limit::ordinary_has(0);
+        // SAFETY: the caller's.
+        unsafe { self.turn_with(through, keep_compute) }
+    }
+
+    /// The same safety requirements as [`Self::turn`].
+    unsafe fn turn_with(&self, through: &dyn Fn(Instant) -> bool, keep_compute: bool) -> u32 {
         /// So many at a time: this goes on beside the game.
         const AT_A_TIME: usize = 256;
         let s = &*self.shared;
@@ -671,18 +681,45 @@ impl Pipelines {
             going.drain(..count).collect()
         };
         drop(free);
-        let count = lock(&s.there).len();
-        if count <= self.most || now <= STAYS || ALL_STAY.load(Ordering::Relaxed) {
+        let mut resident = lock(&s.there);
+        if resident.len() <= self.most || now <= STAYS || ALL_STAY.load(Ordering::Relaxed) {
+            return now;
+        }
+        // A frame has to wait for the full compute pipeline, so it stays when RAM is short (origin: NOTICE.md).
+        let counts = |m: &Made| {
+            !keep_compute
+                || !m
+                    .recipe
+                    .as_ref()
+                    .is_some_and(|r| r.programs.first.stage == Stage::Compute)
+        };
+        let count = if keep_compute {
+            resident.iter().filter(|m| counts(m)).count()
+        } else {
+            resident.len()
+        };
+        if count <= self.most {
             return now;
         }
         // (Some more than need be, or every new one would bring the next look at all of them.)
         let over = (count - self.most + self.most / 16).min(AT_A_TIME);
+        let mut there = std::mem::take(&mut *resident);
+        drop(resident);
         let until = now - STAYS;
-        let mut there = std::mem::take(&mut *lock(&s.there));
-        let mut idle: Vec<(u32, usize)> = there.iter().enumerate().map(|(i, m)| (m.last.load(Ordering::Relaxed), i)).filter(|(last, _)| *last <= until).collect();
+        let mut idle: Vec<(u32, usize)> = there
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| counts(m))
+            .map(|(i, m)| (m.last.load(Ordering::Relaxed), i))
+            .filter(|(last, _)| *last <= until)
+            .collect();
         // (Of those nothing was drawn with yet, the likeliest were made first: they go last.)
         idle.sort_unstable_by_key(|&(last, i)| (last, if last == 0 { usize::MAX - i } else { i }));
-        let (mut went, states): (Vec<usize>, Vec<_>) = idle.iter().take(over).filter_map(|&(_, i)| Some((i, there[i].take(until)?))).unzip();
+        let (mut went, states): (Vec<usize>, Vec<_>) = idle
+            .iter()
+            .take(over)
+            .filter_map(|&(_, i)| Some((i, there[i].take(until)?)))
+            .unzip();
         went.sort_unstable();
         went.iter().rev().for_each(|&i| drop(there.swap_remove(i)));
         lock(&s.there).append(&mut there);
@@ -1768,6 +1805,76 @@ pub(crate) mod tests {
         fn SetName(&self, _: &PCWSTR) -> windows::core::Result<()> {
             unreachable!()
         }
+    }
+
+    fn pipeline_budget(name: &str) -> (Pipelines, [Arc<Made>; 3]) {
+        use super::super::bindings::tests::COMPUTE;
+        let pack = Arc::new(pack(
+            name,
+            &[
+                (V_TRIANGLE, 1, 0, Data::of(VERTEX).written(), vec![1]),
+                (7, 3, 0, Data::of(COMPUTE).written(), vec![1]),
+            ],
+        ));
+        let pipelines = Pipelines::new(&software_device(), pack, 0)
+            .unwrap()
+            .at_most(2);
+        let draw = |sample_mask| {
+            described(
+                V_TRIANGLE,
+                None,
+                Graphics {
+                    sample_mask,
+                    ..depth_alone()
+                },
+            )
+        };
+        let compute = Pipeline {
+            compute: Some(7),
+            mesh: None,
+            vertex: None,
+            pixel: None,
+            graphics: None,
+        };
+        let states = [draw(1), draw(2), compute].each_ref().map(|p| {
+            let made = pipelines.prepare(p, false);
+            assert!(made.failed().is_none(), "{:?}", made.failed());
+            made.finish(Ok(HandsOut(MADE.as_ptr(), MADE.len()).into()));
+            made
+        });
+        lock(&pipelines.shared.there).extend(states.iter().cloned());
+        pipelines.shared.turn.store(STAYS, Ordering::Relaxed);
+        (pipelines, states)
+    }
+
+    #[test]
+    fn pipeline_budget_when_ram_is_short_counts_only_drawing() {
+        let (pipelines, states) = pipeline_budget("short-pipeline-budget");
+        // SAFETY: none of these states is used by a list.
+        unsafe { pipelines.turn_with(&|_| true, true) };
+        assert_eq!(
+            states.each_ref().map(|m| m.state().is_some()),
+            [true, true, true]
+        );
+
+        let pipelines = pipelines.at_most(1);
+        // SAFETY: none of these states is used by a list.
+        unsafe { pipelines.turn_with(&|_| true, true) };
+        assert_eq!(
+            states.each_ref().map(|m| m.state().is_some()),
+            [true, false, true]
+        );
+    }
+
+    #[test]
+    fn pipeline_budget_when_ram_is_available_counts_everything() {
+        let (pipelines, states) = pipeline_budget("ordinary-pipeline-budget");
+        // SAFETY: none of these states is used by a list.
+        unsafe { pipelines.turn_with(&|_| true, false) };
+        assert_eq!(
+            states.each_ref().map(|m| m.state().is_some()),
+            [true, true, false]
+        );
     }
 
     const MADE: &[u8] = b"what the driver made of it";
