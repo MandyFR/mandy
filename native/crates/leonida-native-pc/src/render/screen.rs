@@ -25,6 +25,7 @@ use super::canvas::{self, Canvas};
 use super::laid::Wanted;
 use super::queues::Queue;
 use super::slow::{self, On};
+use super::stood::Aside;
 use super::submit::lock;
 use super::textures::{Tex, Textures};
 use super::{frames, generate, hdr, pictures, reflex, refresh, streamline, warp};
@@ -439,7 +440,7 @@ impl State {
         flight.pictures.push(picture);
         self.covered += u64::from(over.is_some());
         flight.pictures.extend(over.map(|(t, ..)| t));
-        air.fly(n, queue)?;
+        air.fly(n, queue, Aside::Window)?;
         self.sheets.iter_mut().filter(|s| s.until == u64::MAX).for_each(|s| s.until = air.n);
         if let Some((bytes, footprint)) = read {
             air.settle(queue)?;
@@ -885,17 +886,20 @@ impl Air {
             f.allocator.Reset().map_err(err("the present's list again"))?;
             f.list.Reset(&f.allocator, None).map_err(err("the present's list again"))?;
         }
+        super::stood::aside_begins(&f.list);
         Ok(i)
     }
 
-    /// The list at `i` goes to the card.
-    fn fly(&mut self, i: usize, queue: &ID3D12CommandQueue) -> Result<(), String> {
+    /// The list at `i`, which is `of` this, goes to the card.
+    fn fly(&mut self, i: usize, queue: &ID3D12CommandQueue, of: Aside) -> Result<(), String> {
         let f = &mut self.all[i];
         self.n += 1;
         f.until = self.n;
         // SAFETY: a list of ours, closed here; what it uses is kept with it.
         unsafe {
+            super::stood::aside_ends(&f.list);
             f.list.Close().map_err(err("the present's list closes"))?;
+            super::stood::aside_given(&f.list, of);
             queue.ExecuteCommandLists(&[Some(f.list.cast().map_err(err("the present's list"))?)]);
             queue.Signal(&self.fence, self.n).map_err(err("a present"))
         }

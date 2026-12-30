@@ -147,6 +147,11 @@ pub(super) fn pictures_given_up() -> u64 {
     STATE.get().map_or(0, |s| s.r.textures.given_up())
 }
 
+/// See [`Submission::before_the_loss`]: nothing before there are queues.
+pub(super) fn before_the_loss() -> String {
+    STATE.get().map_or_else(String::new, |s| s.lists.before_the_loss())
+}
+
 /// See [`Submission::how_far`].
 pub(super) fn how_far() -> Option<String> {
     STATE.get().map(|s| s.lists.how_far())

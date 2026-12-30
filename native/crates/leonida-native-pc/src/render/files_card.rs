@@ -29,6 +29,7 @@ use super::ours::{self, Kind};
 use super::queues::Queue;
 use super::slow::{self, On};
 use super::space::buffer_desc;
+use super::stood::{self, Aside};
 use crate::d3d::err;
 
 /// Steps in which memory is dealt out: to textures whose finest level is small, and to all others.
@@ -1948,8 +1949,8 @@ impl Card {
     /// Sends a closed list, and says which value the fence has when it is done. `ready`: what it names has its memory when [`Self::resident`] has come so
     /// far, and it is not sent before. (This thread waits for that and not the queue: a queue with a wait before it that Windows itself has to end is
     /// one more thing to stand still for whoever ends another queue meanwhile. What is laid out goes on, by other threads.)
-    fn execute(&self, list: &ID3D12GraphicsCommandList7, ready: u64) -> Result<u64, SubmitError> {
-        let list: ID3D12CommandList = list.cast().map_err(|e| SubmitError::Before(err("a list")(e)))?;
+    fn execute(&self, own: &ID3D12GraphicsCommandList7, ready: u64) -> Result<u64, SubmitError> {
+        let list: ID3D12CommandList = own.cast().map_err(|e| SubmitError::Before(err("a list")(e)))?;
         if ready > self.came() {
             let began = Instant::now();
             self.held_back.store(true, Relaxed);
@@ -1967,6 +1968,7 @@ impl Card {
         let mut sent = lock(&self.sent);
         // SAFETY: a closed list of our own; whoever sends it keeps what it names until the fence has come so far.
         unsafe {
+            stood::aside_given(own, Aside::Textures);
             self.queue.ExecuteCommandLists(&[Some(list)]);
             self.queue.Signal(&self.fence, *sent + 1).map_err(|e| SubmitError::Submitted(err("the files' signal")(e)))?;
         }
@@ -2002,11 +2004,13 @@ impl Card {
                 let to = to.ok_or("no buffer to read")?;
                 ours::buffer(D3D12_HEAP_TYPE_READBACK, &to, desc.Width);
                 let (_allocator, list) = self.list()?;
+                stood::aside_begins(&list);
                 for slice in 0..slices {
                     let part = from.part(level, slice).ok_or("a level it does not have")?;
                     let rows = r.footprint(from.desc.Format, step * u64::from(slice));
                     list.CopyTextureRegion(&of_rows(&to, rows), 0, 0, 0, &of_part(texture, part), None);
                 }
+                stood::aside_ends(&list);
                 list.Close().map_err(err("a list that reads"))?;
                 let value = self.execute(&list, made.place.ready).map_err(SubmitError::into_string)?;
                 self.fence.SetEventOnCompletion(value, HANDLE::default()).map_err(err("the wait for a read"))?;
@@ -2585,7 +2589,9 @@ impl Worker {
                 }
                 None => card.list().map_err(Failure::Before)?,
             };
+            stood::aside_begins(&list);
             let ready = what(&list);
+            stood::aside_ends(&list);
             list.Close().map_err(|e| Failure::Before(err("the files' list")(e)))?;
             match card.execute(&list, ready) {
                 Ok(value) => Ok((value, (allocator, list))),
@@ -3188,6 +3194,8 @@ mod tests {
         }
         assert_eq!(order, (0..200).collect::<Vec<u64>>());
         assert_eq!(card.counts.lists.load(Relaxed), FLYING as u64 + 1, "the rest goes in one");
+        // (Each has marks of its own, for the report on a card that stands or is lost.)
+        assert_eq!(super::super::stood::tests::SAID.take(), ["begins", "ends", "given: Textures"].repeat(FLYING + 1));
         assert!(textures.iter().all(|t| card.read(t, &l, 0).as_ref() == Some(&painted[&(0, 0)])));
         assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
     }
