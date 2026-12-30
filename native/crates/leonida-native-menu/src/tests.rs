@@ -244,8 +244,17 @@ fn a_choice_for_the_next_start_is_told_when_it_is_made() {
     assert_eq!(heard.take(), ["next start LEONIDA_NATIVE_FG_BACKEND = streamline"]);
     // A click on what is chosen already is a choice too: the log says to pick Streamline again.
     let at_it = menu.choices(Item::Start(i)).unwrap().at;
+    menu.place.note = None;
     menu.set_to(Item::Start(i), at_it);
     assert_eq!(heard.take(), ["next start LEONIDA_NATIVE_FG_BACKEND = streamline"]);
+    // Nothing else on the page changes by it, so the menu says when it counts.
+    assert_eq!(menu.place.note.as_deref(), i18n::lookup("look.fact.next_start"));
+    // A row that has its default already is not picked by a reset.
+    menu.set_raw(Item::Start(i), 0);
+    (menu.place.note, _) = (None, heard.take());
+    menu.reset_row(Item::Start(i));
+    assert_eq!((menu.start_value(i).0, menu.place.note.take(), heard.take()), (0, None, Vec::<String>::new()));
+    menu.set_raw(Item::Start(i), raw);
     let again = Heard::default();
     let menu = Menu::new(&at.0, at.0.join("controls.ini"), Box::new(again.clone()));
     assert_eq!(menu.start_value(i).0, raw);

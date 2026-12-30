@@ -621,9 +621,8 @@ impl Menu {
                 && item.is_there()
                 && self.fixed(item).is_none()
                 && self.not_here(item).is_none()
-                && let Err(why) = self.tell_start(i)
             {
-                self.place.note = Some(why);
+                self.place.note = Some(self.tell_start(i).err().unwrap_or_else(|| t("look.fact.next_start").to_owned()));
             }
             return;
         }
@@ -640,14 +639,18 @@ impl Menu {
         });
     }
 
-    fn reset_row(&mut self, item: Item) {
+    pub(crate) fn reset_row(&mut self, item: Item) {
         if !item.is_there() || self.fixed(item).is_some() || self.not_here(item).is_some() {
             return;
         }
         match item {
             Item::Opt(o) => self.change(&[(o, None)]),
             _ => {
-                if let Some(default) = self.choices(item).and_then(|c| c.default) {
+                // (What has its default already is not picked by that.)
+                if let Some(c) = self.choices(item)
+                    && let Some(default) = c.default
+                    && (c.at != default || c.own.is_some())
+                {
                     self.set_to(item, default);
                 }
             }

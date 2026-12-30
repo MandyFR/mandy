@@ -412,6 +412,8 @@ fn it_is_asked_again_how_many_it_makes_once_another_number_is_picked() {
 
 #[test]
 fn without_it_nothing_is_wanted_of_it_and_nothing_changes() {
+    // (`retire` counts, and there is one count.)
+    let _counted = Counted::new(0, 0);
     assert!(!live() && !has_reflex() && !needs_reflex() && !on() && !is_over());
     assert_eq!((wants(), after_present(), does(), line()), (0, 0, None, None));
     // It cannot be left alone before it is there.

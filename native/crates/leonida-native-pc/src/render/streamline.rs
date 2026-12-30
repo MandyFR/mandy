@@ -540,8 +540,8 @@ fn stands_still() -> Option<String> {
     }
     let why = format!("it stood still for half a second {} times in a minute, waiting for the card", Late::OFTEN);
     let stays = match (UNLOCKED.load(Relaxed), NAMED.load(Relaxed)) {
-        (true, _) => "nobody else makes DLSS's pictures on this card. FSR in F1 makes them without it",
-        (_, true) => "it was chosen by name. Automatic in F1, under Frame generation pacing, leaves it when that happens",
+        (true, _) => "nobody else makes DLSS's pictures on this card. FSR in F1 makes them without it, from the next start on",
+        (_, true) => "it was chosen by name. Automatic in F1, under Frame generation pacing, leaves it when that happens, from the next start on",
         _ => return Some(why),
     };
     static SAID: AtomicBool = AtomicBool::new(false);
