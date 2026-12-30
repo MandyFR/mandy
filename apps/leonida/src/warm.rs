@@ -1127,12 +1127,17 @@ pub fn run(
         let left = preparation.say(preparation.secs(), Some(0.0));
         say!("{}", progress_line("pipelines", times.len(), all.len(), 0.0, left));
     }
-    let unkept = store_as_blobs(&dir, &fingerprint, &mark, &keys, &todo, preparation)?;
+    let mut left_for = None;
+    // (`warm-bad.txt` was written anew since the workers had it.)
+    let bad_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&bad_file)?);
+    let strikes_then = Strikes { out: &bad_out, suspects: &suspect, struck: &Mutex::default(), fallen: &fallen };
+    let bad = |n: usize, why: &str| set_aside(&strikes_then, &keys, n, why, bad_fp);
+    let unkept = store_as_blobs(&dir, &fingerprint, &mark, &keys, &todo, preparation, bad, &mut left_for)?;
     // Leonida: then the blobs given to the driver once for this executable (`LEONIDA_WARM_DRIVER_BLOBS`). It does not
     // change how the precompile ends.
     driver_blobs(&dir, limit, preparation);
     // Leonida (this base): pipelines left unmade or not kept: the first start notes a failure ([`ended`]).
-    ended(unmade, unkept).map_err(|left| short(left, None))?;
+    ended(unmade, unkept).map_err(|left| short(left, left_for))?;
     Ok(())
 }
 
@@ -1697,6 +1702,10 @@ fn blob_store_on() -> bool {
 /// (Leonida, this base: what it did not keep is returned, [`unkept`], without those the host refuses as they are
 /// described: no other precompile could keep them, and each start would be noted as failed for them, then the list given
 /// up; an error where the disk is full.)
+///
+/// What ends its process and one of its own ([`keep_blobs`]) goes to `bad`, and is not counted as missing. `why`: the card
+/// was lost under them, or there was no memory, and what they left is for that.
+#[allow(clippy::too_many_arguments)]
 fn store_as_blobs(
     dir: &Path,
     fingerprint: &str,
@@ -1704,6 +1713,8 @@ fn store_as_blobs(
     keys: &[String],
     todo: &[usize],
     preparation: &Preparation,
+    bad: impl FnMut(usize, &str),
+    why: &mut Option<NoAnswer>,
 ) -> io::Result<usize> {
     if !blob_store_on() || todo.is_empty() {
         return Ok(0);
@@ -1717,55 +1728,180 @@ fn store_as_blobs(
     }
     say!("{} pipelines through the pipeline blobs (kept there, or passed over: kept already)", todo.len());
     let (began, from) = (Instant::now(), preparation.secs());
-    let mut there = Vec::new();
-    let mut refused = 0;
-    let mut count = 0;
     let listed = dir.join("library-todo.txt");
-    let list: Vec<String> = todo.iter().map(usize::to_string).collect();
-    if let Err(e) = std::fs::write(&listed, list.join(",")) {
-        say!("the pipeline blobs were not kept (their list: {e}): the game makes those pipelines itself");
-        return if leonida_gpu::disk::is_full(&e) { Err(e) } else { Ok(todo.len()) };
-    }
-    let exe = std::env::current_exe();
-    let (_, ended, _) = child_with(exe, todo, Some(&listed), None, &Mutex::default(), |n, _, came| {
-        match came {
-            1 => there.push(n),
-            REFUSED => {
-                refused += 1;
-                say!("pipeline {n} {}: the host refuses it, no blob of it is kept", keys[n]);
+    let keep = |these: &[usize]| {
+        let (mut pass, mut count, begun) = (Pass::default(), 0, Mutex::default());
+        let list: Vec<String> = these.iter().map(usize::to_string).collect();
+        if let Err(e) = std::fs::write(&listed, list.join(",")) {
+            let full = leonida_gpu::disk::is_full(&e);
+            pass.ended = Some(if full { format!("exit code: {UNWRITTEN_FULL}") } else { format!("{NOT_STARTED}: their list: {e}") });
+            return pass;
+        }
+        let (_, ended, _) = child_with(std::env::current_exe(), these, Some(&listed), None, &begun, |n, _, came| {
+            match came {
+                1 => pass.there.push(n),
+                REFUSED => {
+                    pass.refused += 1;
+                    say!("pipeline {n} {}: the host refuses it, no blob of it is kept", keys[n]);
+                }
+                _ => {}
             }
-            _ => {}
+            count += 1;
+            if count % 1000 == 0 {
+                say!("{count} of {} through the pipeline blobs, {:.0} s", these.len(), began.elapsed().as_secs_f64());
+            }
+        });
+        pass.in_hand = begun.into_inner().unwrap_or_else(|e| e.into_inner()).into_iter().collect();
+        pass.in_hand.sort_unstable();
+        if let Some(why) = &ended {
+            say!("the process of the pipeline blobs ended ({why}), with {} pipelines in hand", pass.in_hand.len());
         }
-        count += 1;
-        if count % 1000 == 0 {
-            say!("{count} of {} through the pipeline blobs, {:.0} s", todo.len(), began.elapsed().as_secs_f64());
-        }
-    });
+        pass.ended = ended;
+        pass
+    };
+    let alone = |n: usize| child_with(std::env::current_exe(), &[n], None, None, &Mutex::default(), |_, _, _| ()).1;
+    let kept = keep_blobs(todo, keep, alone, bad, std::thread::sleep);
     let _ = std::fs::remove_file(&listed);
+    let there = kept.there.len();
+    let (left, well) = store_over(dir, fingerprint, mark, keys, todo.len(), kept, why)?;
+    if well {
+        preparation.note_list(step::STORE, preparation.secs() - from, todo.len(), keys.len());
+        say!("{} of {} kept as pipeline blobs, in {:.0} s", there, todo.len(), began.elapsed().as_secs_f64());
+    }
+    Ok(store_unkept(left, there, well))
+}
+
+/// What came of all the store's processes for `of` pipelines (`kept`) is noted, and `why` ([`store_as_blobs`]) given. How
+/// many of them it could keep ([`to_keep`]), and whether it ended well.
+fn store_over(
+    dir: &Path,
+    fingerprint: &str,
+    mark: &str,
+    keys: &[String],
+    of: usize,
+    kept: Kept,
+    why: &mut Option<NoAnswer>,
+) -> io::Result<(usize, bool)> {
+    let Kept { there, refused, aside, ended } = kept;
+    *why = ended.as_deref().and_then(NoAnswer::ended);
     let ended = ended.map(|why| unwritten_said(&why).unwrap_or(why));
     let well = store_ended(dir, fingerprint, mark, keys, &there, ended.as_deref());
     if ended.as_deref() == Some(DISK_FULL) {
         return Err(io::Error::new(io::ErrorKind::StorageFull, DISK_FULL));
     }
-    if well {
-        preparation.note_list(step::STORE, preparation.secs() - from, todo.len(), keys.len());
-        say!(
-            "{} of {} kept as pipeline blobs, in {:.0} s",
-            there.len(),
-            todo.len(),
-            began.elapsed().as_secs_f64()
-        );
-        if refused > 0 {
-            say!("{refused} of them the host refuses: nothing to keep, not counted as missing");
-        }
+    if well && refused > 0 {
+        say!("{refused} of them the host refuses: nothing to keep, not counted as missing");
     }
-    Ok(store_unkept(to_keep(todo.len(), refused, well), there.len(), well))
+    Ok((to_keep(of, refused + aside.len(), well), well))
+}
+
+/// What came of one process that keeps the blobs of the pipelines it is given ([`keep_blobs`]).
+#[derive(Default)]
+struct Pass {
+    /// Those kept, by their numbers, and how many the host refuses as they are described.
+    there: Vec<usize>,
+    refused: usize,
+    /// How it ended, if badly, and what it had begun and not done by then.
+    ended: Option<String>,
+    in_hand: Vec<usize>,
+}
+
+/// What came of all of them.
+#[derive(Debug, Default, PartialEq)]
+struct Kept {
+    there: Vec<usize>,
+    refused: usize,
+    /// Those that ended a process of their own, and how.
+    aside: Vec<(usize, String)>,
+    /// How the last process ended, if badly.
+    ended: Option<String>,
+}
+
+/// The store's processes ([`store_these`]) in a row stop after so many; and after so many that crashed over no pipeline
+/// that can be told.
+const PASSES: u32 = 20;
+const PASSES_FOR_NOTHING: u32 = 3;
+/// And no other process is begun, for all or for one, once the driver hung for so many seconds in all. A store's process
+/// is seen to hang after a quarter of an hour, one with a single pipeline after three minutes: 15 + 3 + 15 minutes at the
+/// worst, where the one process there was before took 15.
+const HUNG_MOST: u64 = 20 * 60;
+
+/// How many seconds a process hung that ended so ([`watch_child`]).
+fn hung_for(why: &str) -> u64 {
+    why.strip_prefix("hung for ").and_then(|s| s.strip_suffix(" s")?.parse().ok()).unwrap_or(0)
+}
+
+/// Has processes keep the blobs of `todo` until one ends well: `keep` starts one for those it is given. One that crashed or
+/// hung was over a pipeline it had in hand. Each of those gets a process of its own (`alone`: how it ended, if badly), which
+/// keeps the blob where it goes well; what ends that one too is left aside, and is `bad` at once: a player who does not
+/// wait for the end has it known by the next start. The next goes over all the others, which takes
+/// little: those kept are passed over. Where the card was lost ([`NoAnswer`]) the same are given again after a pause
+/// (`wait`), `STARTS` times at most. A process that was interrupted, that did not start or whose files were not written is
+/// the last.
+fn keep_blobs(
+    todo: &[usize],
+    mut keep: impl FnMut(&[usize]) -> Pass,
+    mut alone: impl FnMut(usize) -> Option<String>,
+    mut bad: impl FnMut(usize, &str),
+    mut wait: impl FnMut(Duration),
+) -> Kept {
+    let mut left = todo.to_vec();
+    let mut aside: Vec<(usize, String)> = Vec::new();
+    let (mut losses, mut for_nothing, mut hung) = (0, 0, 0);
+    for pass in 1.. {
+        let Pass { there, refused, ended, in_hand } = keep(&left);
+        let is_last = |why: &str| known::interrupted(why) || why.starts_with(NOT_STARTED) || unwritten_said(why).is_some();
+        let Some(why) = ended.as_deref().filter(|why| !is_last(why)) else {
+            return Kept { there, refused, aside, ended };
+        };
+        if NoAnswer::ended(why).is_some() {
+            losses += 1;
+            if losses >= STARTS {
+                return Kept { there, refused, aside, ended };
+            }
+            wait(pause(losses + 1));
+            continue;
+        }
+        hung += hung_for(why);
+        let before = aside.len();
+        for n in in_hand {
+            if hung >= HUNG_MOST {
+                break;
+            }
+            // (The card lost meanwhile says nothing of it.)
+            if let Some(why) = alone(n).filter(|why| NoAnswer::ended(why).is_none()) {
+                if is_last(&why) {
+                    return Kept { there, refused, aside, ended: Some(why) };
+                }
+                hung += hung_for(&why);
+                bad(n, &why);
+                aside.push((n, why));
+            }
+        }
+        for_nothing = if aside.len() > before { 0 } else { for_nothing + 1 };
+        if pass >= PASSES || for_nothing >= PASSES_FOR_NOTHING || hung >= HUNG_MOST {
+            return Kept { there, refused, aside, ended };
+        }
+        left.retain(|n| !aside.iter().any(|(of, _)| of == n));
+    }
+    unreachable!("a pass is the last")
 }
 
 /// How the store's process ([`store_these`]) ends when the files of the blobs it says it kept were not written: the
 /// disk was full, or more than one in a hundred was refused ([`unwritten`]).
 const UNWRITTEN_FULL: i32 = 4;
 const UNWRITTEN: i32 = 5;
+
+/// The pipeline `n` of `keys` ended the process that kept the blobs, and one of its own (`why`): said, and written into
+/// `warm-bad.txt` as [`blamer`] writes one that ended a process that made it.
+fn set_aside<W: Write>(strikes: &Strikes<W>, keys: &[String], n: usize, why: &str, fingerprint: Option<&str>) {
+    let key = keys[n].as_str();
+    say!("pipeline {n} {key}: {why}, while its blob was to be kept, and alone too");
+    let (line, _) = strikes.line(n, key, why);
+    if let Err(e) = write_bad(&mut *lock(strikes.out), key, &line, fingerprint) {
+        say!("{} was not written ({e}): the next precompile tries it again", known::BAD_FILE);
+    }
+}
 
 /// What [`store_as_blobs`] says of the first.
 const DISK_FULL: &str = "the disk is full";
@@ -1876,8 +2012,8 @@ pub(crate) fn no_blobs_to_keep(dir: &Path, fingerprint: &str) -> bool {
 /// Leonida (this base): [`failed_line`] for a store that ended with `why`; an interrupted one is told to the first
 /// start ([`note_interrupted`]), which then notes neither done nor failed.
 fn after_store(fingerprint: &str, why: &str) -> Option<String> {
-    // A store that did not start, or whose disk was full, is no failure of the store, nor an interrupt.
-    if why.starts_with(NOT_STARTED) || why == DISK_FULL {
+    // A store that did not start, whose disk was full or whose card was lost is no failure of the store, nor an interrupt.
+    if why.starts_with(NOT_STARTED) || why == DISK_FULL || NoAnswer::ended(why).is_some() {
         return None;
     }
     let line = failed_line(fingerprint, why);
@@ -1945,8 +2081,9 @@ fn store_these(dir: &Path, these: &str, present: bool) -> Result<()> {
         let _ = out.flush();
         // A pipeline not made though its blob is kept, or the device gone: an error ([`PRESENT_FAILED`]).
         std::process::exit(if well { 0 } else { PRESENT_FAILED });
-    } else {
-        known::store(dir, &these, threads, tell);
+    } else if let Some(why) = known::store(dir, &these, threads, tell) {
+        known::flush_blobs();
+        unanswered(why);
     }
     // (A line before the write, which takes a while: whoever waits hears from us.)
     let _ = writeln!(out, "saving").and_then(|()| out.flush());
@@ -4242,6 +4379,133 @@ abc fp=00000000000000aa
         }
     }
 
+    /// Processes that keep blobs, over a driver that crashes on `bad`: what each was given, how all of it ended, and the
+    /// pipelines that got a process of their own.
+    fn blobs_over(bad: &[usize], ends: impl Fn(u32) -> Option<String>) -> (Kept, Vec<usize>, Vec<usize>) {
+        let (mut given, mut alone, mut runs) = (Vec::new(), Vec::new(), 0);
+        let todo: Vec<usize> = (0..100).collect();
+        let kept = keep_blobs(
+            &todo,
+            |these| {
+                given.push(these.len());
+                runs += 1;
+                // (Four threads: what the others had in hand goes with the bad one.)
+                let at = these.iter().position(|n| bad.contains(n)).map(|at| at / 4 * 4);
+                let ended = at.and_then(|_| code(0xC000_0005)).or_else(|| ends(runs));
+                let done = at.or(ended.is_some().then_some(8)).unwrap_or(these.len());
+                let in_hand = if ended.is_some() { these[done..].iter().take(4).copied().collect() } else { Vec::new() };
+                Pass { there: these[..done].to_vec(), refused: 0, ended, in_hand }
+            },
+            |n| {
+                alone.push(n);
+                bad.contains(&n).then(|| code(0xC000_0005)).flatten()
+            },
+            |_, _| (),
+            |_| (),
+        );
+        (kept, given, alone)
+    }
+
+    /// The driver crashes on two pipelines while their blobs are kept: those are left out, after each had a process of its
+    /// own, and all others are kept. (Before, one such crash was a list not made, and a second one gave it up.)
+    #[test]
+    fn a_crash_while_the_blobs_are_kept_costs_the_pipelines_it_is_over() {
+        let (kept, given, alone) = blobs_over(&[17, 60], |_| None);
+        assert_eq!((kept.ended, kept.there.len(), given), (None, 98, vec![100, 99, 98]));
+        assert_eq!(kept.aside.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [17, 60]);
+        assert!(kept.aside.iter().all(|(_, why)| why == "exit code: 0xc0000005"));
+        assert_eq!(alone.len(), 8, "what was in hand at each of the two");
+        assert_eq!(blobs_over(&[], |_| None).1, [100]);
+    }
+
+    /// There is an end: with a crash that no pipeline is found for, after three; with one pipeline after the other, after
+    /// twenty. And what is no crash is not tried again.
+    #[test]
+    fn the_blobs_processes_have_an_end() {
+        let (kept, given, _) = blobs_over(&[], |_| code(0xC000_0005));
+        assert_eq!((given.len(), kept.aside.len(), kept.ended), (3, 0, code(0xC000_0005)));
+        let every: Vec<usize> = (0..100).collect();
+        let (kept, given, _) = blobs_over(&every, |_| None);
+        assert_eq!((given.len(), kept.ended.is_some()), (20, true), "{given:?}");
+        for why in [code(0xC000_013A).unwrap(), format!("exit code: {UNWRITTEN_FULL}"), format!("{NOT_STARTED}: no")] {
+            let (kept, given, alone) = blobs_over(&[], |_| Some(why.clone()));
+            assert_eq!((given.len(), alone.len(), kept.ended), (1, 0, Some(why)));
+        }
+        // The card is lost under them: the same again, a few times.
+        assert_eq!(blobs_over(&[], |run| code(0x887A_0005).filter(|_| run < 3)).1, [100, 100, 100]);
+        assert_eq!(blobs_over(&[], |_| code(0x887A_0005)).1.len(), STARTS as usize);
+        // A process of its own that is stopped ends it all; one the card is lost under says nothing of its pipeline.
+        let by_itself = |end: u32| {
+            let (mut passes, mut processes) = (0, 0);
+            let keep = |these: &[usize]| {
+                passes += 1;
+                Pass { ended: code(0xC000_0005).filter(|_| passes == 1), in_hand: vec![1, 2], there: these.to_vec(), ..Pass::default() }
+            };
+            let alone = |_| {
+                processes += 1;
+                code(end)
+            };
+            let kept = keep_blobs(&[0, 1, 2], keep, alone, |n, _| panic!("{n}"), |_| ());
+            assert!(kept.aside.is_empty());
+            (passes, processes, kept.ended)
+        };
+        assert_eq!(by_itself(0xC000_013A), (1, 1, code(0xC000_013A)));
+        assert_eq!(by_itself(0x887A_0005), (2, 2, None));
+    }
+
+    /// Each process that hangs costs time before that is seen: a quarter of an hour where it keeps the blobs of many ([`STORE_SILENCE`]), three minutes where it
+    /// has one ([`LONGEST`]). In all it is about half an hour at the worst, and what is found is told at once, for the player may not wait for the end.
+    #[test]
+    fn the_blobs_processes_do_not_hang_for_hours() {
+        let todo: Vec<usize> = (0..200).collect();
+        // How a pass ends, how one by itself does, how many it has in hand: the seconds waited, those found, the order of it all.
+        let goes = |pass: &str, one: &dyn Fn(usize) -> bool, hand: usize| {
+            let (waited, said) = (std::cell::Cell::new(0), std::cell::RefCell::new(Vec::new()));
+            let keep = |these: &[usize]| {
+                said.borrow_mut().push("pass".to_owned());
+                waited.set(waited.get() + if pass.starts_with("hung") { STORE_SILENCE.as_secs() } else { 0 });
+                Pass { ended: Some(pass.to_owned()), in_hand: these[..hand].to_vec(), ..Pass::default() }
+            };
+            let alone = |n: usize| {
+                said.borrow_mut().push(format!("alone {n}"));
+                one(n).then(|| {
+                    waited.set(waited.get() + LONGEST.as_secs());
+                    format!("hung for {} s", LONGEST.as_secs())
+                })
+            };
+            let kept = keep_blobs(&todo, keep, alone, |n, _| said.borrow_mut().push(format!("bad {n}")), |_| ());
+            assert!(kept.ended.is_some());
+            (waited.get() / 60, kept.aside.len(), said.into_inner())
+        };
+        let hung = format!("hung for {} s", STORE_SILENCE.as_secs());
+        // On everything; on one after the other; on nothing that can be told; and a crash whose pipelines hang by themselves.
+        let all = [goes(&hung, &|_| true, 16), goes(&hung, &|_| true, 1), goes(&hung, &|_| false, 16), goes("exit code: 0xc0000005", &|_| true, 16)];
+        assert_eq!(all.each_ref().map(|(minutes, found, _)| (*minutes, *found)), [(21, 2), (33, 1), (30, 0), (21, 7)]);
+        assert_eq!(all[0].2, ["pass", "alone 0", "bad 0", "alone 1", "bad 1"], "each is told as soon as it is known");
+    }
+
+    /// What ended the process that keeps the blobs, and one of its own, is written down as any other end of a process: out of
+    /// the game until the next precompile, and out for good the second time.
+    #[test]
+    fn a_pipeline_left_out_of_the_blobs_is_written_down_as_one_that_ended_a_process() {
+        let keys = ["0".repeat(32), "1".repeat(32), "2".repeat(32)];
+        let [first, again, translated] = [&*keys[0], &*keys[1], &*keys[2]];
+        let (out, suspects, struck, fallen) = (Mutex::new(Vec::<u8>::new()), HashSet::from([again]), Mutex::default(), fallen(&|_| None));
+        // (One whose replacement was given up, and that was made as translated.)
+        lock(&fallen.of).insert(2, AsTranslated { programs: "compute 1".into(), why: "hung for 180 s".into(), ended: false, made: true });
+        let strikes_now = Strikes { out: &out, suspects: &suspects, struck: &struck, fallen: &fallen };
+        for (n, why) in [(0, "exit code: 0xc0000005"), (1, "hung for 180 s"), (2, "exit code: 0xc0000005")] {
+            set_aside(&strikes_now, &keys, n, why, Some("00000000000000aa"));
+        }
+        let lines = String::from_utf8(out.into_inner().unwrap()).unwrap();
+        let of = "fp=00000000000000aa";
+        let wanted = format!("{first} {of} exit code: 0xc0000005\n{again} {of} hung for 180 s (twice)\n{translated} {of} exit code: 0xc0000005 (as translated)\n");
+        assert_eq!(lines, wanted);
+        let lines = lines.lines().take(2).map(|line| format!("{line}\n")).collect::<String>();
+        assert_eq!(strikes(&lines, Some("00000000000000aa")), (HashSet::from([again]), HashSet::from([first])));
+        assert!(bad_listed(&lines, Some("00000000000000bb")).is_empty(), "another driver tries them again");
+    }
+
     /// A store whose process was interrupted (the precompile stopped by Ctrl+C, its console
     /// closed) is no failure: `library-failed.txt` gets no line for it. A store that ended badly
     /// gets its translation's fingerprint and why.
@@ -4758,6 +5022,9 @@ d x
         let _serial = INTERRUPT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         note_interrupted(false);
         assert_eq!(after_store("00000000000000aa", "exit code: 0xc0000005"), Some("00000000000000aa exit code: 0xc0000005".to_owned()));
+        assert!(!was_interrupted());
+        // A lost card is no failure of the store, and no interrupt.
+        assert_eq!(after_store("00000000000000aa", "exit code: 0x887a0005"), None);
         assert!(!was_interrupted());
         assert_eq!(after_store("00000000000000aa", "exit code: 0xc000013a"), None);
         assert!(was_interrupted());
@@ -5592,6 +5859,39 @@ d x
                 assert_eq!((told, ended, at), (vec![(0, 0), (1, 0)], None, NO_PIPELINE));
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The end of the store, from what came of its processes on: a pipeline that was set aside is written down and not counted as missing; where the card was
+    /// lost, all of them are the next start's, the reason is handed on, and it is no failure of the store.
+    #[test]
+    fn the_stores_end_counts_and_notes_what_was_left() {
+        let dir = strikes_dir("store-over");
+        let bad_file = dir.join(known::BAD_FILE);
+        let keys: Vec<String> = (0..5).map(|n| n.to_string().repeat(32)).collect();
+        let (suspects, struck, fallen) = (HashSet::new(), Mutex::default(), fallen(&|_| None));
+        let out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&bad_file).unwrap());
+        let strikes_now = Strikes { out: &out, suspects: &suspects, struck: &struck, fallen: &fallen };
+        let (of, mark) = ("00000000000000aa", "00000000000000aa-x");
+        let crash = code(0xC000_0005);
+        let keep = |these: &[usize]| match these.contains(&2) {
+            true => Pass { ended: crash.clone(), in_hand: vec![1, 2], ..Pass::default() },
+            // (One the host refuses.)
+            false => Pass { there: these.iter().copied().filter(|n| *n != 4).collect(), refused: 1, ..Pass::default() },
+        };
+        let bad = |n: usize, why: &str| set_aside(&strikes_now, &keys, n, why, Some(of));
+        let kept = keep_blobs(&[0, 1, 2, 3, 4], keep, |n| crash.clone().filter(|_| n == 2), bad, |_| ());
+        let mut why = Some(NoAnswer::NoMemory);
+        assert_eq!(store_over(&dir, of, mark, &keys, 5, kept, &mut why).unwrap(), (3, true), "0, 1 and 3");
+        assert_eq!(why, None);
+        let bad = std::fs::read_to_string(&bad_file).unwrap();
+        assert_eq!(bad, format!("{} fp={of} exit code: 0xc0000005\n", keys[2]));
+        let done = std::fs::read_to_string(dir.join("warm-done.txt")).unwrap();
+        assert_eq!(marked(&done, mark), [0, 1, 3].map(|n: usize| keys[n].as_str()).into());
+        let lost = Kept { there: vec![0], ended: code(NoAnswer::CardLost.code()), ..Kept::default() };
+        assert_eq!(store_over(&dir, of, mark, &keys, 5, lost, &mut why).unwrap(), (5, false));
+        assert_eq!(why, Some(NoAnswer::CardLost));
+        assert!(!dir.join("library-failed.txt").exists(), "two of those lines and no store is run any more");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
