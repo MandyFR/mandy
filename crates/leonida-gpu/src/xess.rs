@@ -17,9 +17,12 @@
 //!   `UNORDERED_ACCESS`: the library records no barrier on what it is handed,
 //!   so a texture the title leaves in another state is moved for the call and
 //!   back ([`crate::fsr::prepare_inputs`], as for FSR).
-//! - The jitter in pixels as applied to the projection, the motion vectors in
-//!   pixels from this frame to the one before, scaled ([`State::scale`]):
-//!   FidelityFX's conventions, passed as the title states them.
+//! - The jitter in pixels as applied to the projection, half of one at most
+//!   ([`bounded_jitter`]), the motion vectors in pixels from this frame to the
+//!   one before, scaled ([`State::scale`]): FidelityFX's conventions, passed as
+//!   the title states them.
+//! - An output that holds the whole picture and that shaders may write
+//!   ([`covers`]).
 //! - A colour already multiplied by the frame's pre-exposure: its inverse as
 //!   the exposure multiplier.
 //! - An input size within the range of the quality setting the context was
@@ -38,6 +41,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Rele
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+};
 use windows::core::Interface;
 
 use crate::fsr::{Described, DispatchUpscale};
@@ -442,6 +448,25 @@ fn init_flags(title: u32) -> u32 {
         | exposure
 }
 
+/// The jitter as the library takes it: half a pixel to either side at most,
+/// its sign kept; none where it is no number.
+// (Adapted from a GPL-3.0-or-later port, native/NOTICE.md.)
+fn bounded_jitter(jitter: [f32; 2]) -> [f32; 2] {
+    jitter.map(|j| if j.is_finite() { j.clamp(-0.5, 0.5) } else { 0.0 })
+}
+
+/// Whether the library may write a picture of `size` into a texture of `desc`:
+/// from its corner on, so it may be larger.
+// (Adapted from a GPL-3.0-or-later port, native/NOTICE.md.)
+pub(crate) fn covers(desc: &D3D12_RESOURCE_DESC, size: [u32; 2]) -> bool {
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.SampleDesc.Count == 1
+        && desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        && !size.contains(&0)
+        && desc.Width >= u64::from(size[0])
+        && desc.Height >= size[1]
+}
+
 /// The least and the largest of the sizes a quality setting takes.
 type Range = [[u32; 2]; 2];
 
@@ -629,7 +654,7 @@ impl Runtime {
             exposure: null_mut(),
             responsive_mask: null_mut(),
             output,
-            jitter: given.jitter,
+            jitter: bounded_jitter(given.jitter),
             exposure_scale: 1.0,
             reset_history: u32::from(reset),
             input: given.render,
@@ -797,6 +822,17 @@ fn record(
     use crate::fsr::{OUTPUT, REQUIRED};
     crate::cardzones::own(list, "layer: upscaler (XeSS)");
     let named = named(title);
+    if let Some(output) = crate::resource::host_resource(named[OUTPUT]) {
+        // SAFETY: a live texture.
+        let desc = unsafe { output.GetDesc() };
+        if !covers(&desc, given.upscale) {
+            let [x, y] = given.upscale;
+            return Outcome::Nothing(format!(
+                "an output of {}x{} (flags {:#x}) does not take a picture of {x}x{y}",
+                desc.Width, desc.Height, desc.Flags.0
+            ));
+        }
+    }
     let prepared = crate::fsr::prepare_inputs(
         named.map(|r| r as usize),
         title.resources.map(|r| r.state),

@@ -204,6 +204,39 @@ fn a_frame_is_recorded_with_what_the_title_gives() {
     assert_eq!(step(&frame, ms(1132)).0, Ok(true));
 }
 
+#[test]
+fn the_jitter_stays_within_half_a_pixel_and_keeps_its_sign() {
+    assert_eq!(bounded_jitter([-0.25, 0.375]), [-0.25, 0.375]);
+    assert_eq!(bounded_jitter([0.5, -0.5]), [0.5, -0.5]);
+    assert_eq!(bounded_jitter([-0.75, 30.0]), [-0.5, 0.5]);
+    assert_eq!(bounded_jitter([f32::NAN, f32::INFINITY]), [0.0; 2]);
+    // As the library gets it.
+    let _one = fake();
+    let runtime = made(TITLE, [1712, 960], [2560, 1440]).unwrap();
+    calls_since();
+    let mut frame = given([1712, 960], [2560, 1440]);
+    frame.jitter = [2.0, -0.125];
+    runtime.record(null_mut(), [null_mut(); 4], &frame, Instant::now()).unwrap();
+    assert!(calls_since().iter().any(|c| c.contains("[0.5, -0.125]")));
+}
+
+#[test]
+fn an_output_takes_a_picture_no_larger_than_itself() {
+    let output = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 2560,
+        Height: 1440,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    assert!(covers(&output, [2560, 1440]) && covers(&output, [1920, 1080]));
+    assert!(!covers(&output, [2561, 1440]) && !covers(&output, [2560, 1441]) && !covers(&output, [0, 1440]));
+    assert!(!covers(&D3D12_RESOURCE_DESC { Flags: Default::default(), ..output }, [2560, 1440]));
+}
+
 fn context(runtime: Runtime, render: [u32; 2], output: [u32; 2]) -> Context {
     let title = Described { flags: TITLE, max_render: render, max_upscale: output, version: None };
     Context { title, runtime: Mutex::new(Some(Arc::new(runtime))) }
