@@ -474,8 +474,8 @@ pub(crate) struct Recorder {
     twin_due: AtomicBool,
     /// The copies into depth textures' twins the list owes (`super::duetwins`).
     due: Mutex<Vec<Due>>,
-    /// What was recorded since the list was opened takes so much of its memory ([`weight`]); counted with [`Recorder::rest`]
-    /// alone.
+    /// What was recorded since the list was opened takes so much of its memory ([`weight`]): on every card, for the report on a
+    /// lost one ([`Recorder::said`]).
     weight: AtomicU32,
 }
 
@@ -564,13 +564,13 @@ pub(crate) mod weight {
     pub(crate) const WORK: u32 = 4;
     /// A copy, a clear or a resolve, and what the work behind it says anew.
     pub(crate) const COPY: u32 = 10;
-    /// A mesh dispatch. More than was measured of one behind another with the same pipeline: counted as [`WORK`] a B570 was lost
+    /// A mesh dispatch. More than was measured of one behind another with the same pipeline: counted as [`WORK`] (in 2.2.5) a B570 was lost
     /// in lists of such alone, in two routes of five where 40 went into one, and in none of fifteen where 20 did.
     pub(crate) const MESH: u32 = 12;
     /// A mesh pipeline put on the list.
     pub(crate) const MESH_PIPELINE: u32 = 4;
 
-    /// That of a mesh dispatch, [`MESH`] or what `LEONIDA_LIST_CUT_MESH_AGAIN` says: 4 is what it was up to 2.2.5, for a run beside one with the new weight.
+    /// That of a mesh dispatch, [`MESH`] or what `LEONIDA_LIST_CUT_MESH_AGAIN` says: 4 is what it was in 2.2.5, for a run beside one with the new weight.
     pub(crate) fn mesh() -> u32 {
         static UNITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
         *UNITS.get_or_init(|| mesh_for(std::env::var("LEONIDA_LIST_CUT_MESH_AGAIN").ok().as_deref()))
@@ -581,6 +581,14 @@ pub(crate) mod weight {
     }
     /// A ray-tracing build.
     pub(crate) const BUILD: u32 = 4;
+
+    /// What an indirect call of up to `most` takes beside what one of a single dispatch, or mesh dispatch, does. The driver keeps room for
+    /// all it might be asked for, however few the card then finds: 15 KiB were measured for up to 64 dispatches, 2 and 21 KiB for up to 64
+    /// and 1024 mesh dispatches (and more of each where a list begins). Draws were not measured, and count as dispatches.
+    pub(crate) const fn further(mesh: bool, most: u32) -> u32 {
+        let further = most.saturating_sub(1);
+        if mesh { further.div_ceil(8) } else { further }
+    }
 
     /// That of the method `name`.
     #[inline(always)]
@@ -718,15 +726,25 @@ impl Recorder {
         }
     }
 
-    /// Whether the list keeps count of what it takes of its memory: on Intel cards.
+    /// Whether [`Recorder::weight`] has a say in where the list is cut (`crate::list`): on Intel cards.
     pub(crate) fn is_weighed(&self) -> bool {
         self.rest.is_some()
+    }
+
+    /// For a test: the list as on an Intel card, or as on another. (The list itself stands in for the plain pipeline: only
+    /// held, never bound.)
+    #[cfg(test)]
+    pub(crate) fn as_on_intel(&mut self, intel: bool) {
+        let itself = self.list7.as_raw();
+        // SAFETY: a live object, and only the methods of `IUnknown` are called on it.
+        let plain = unsafe { ID3D12PipelineState::from_raw_borrowed(&itself) }.cloned();
+        self.rest = plain.filter(|_| intel);
     }
 
     /// Commands of so much weight are recorded, by whoever does not go through a method here that says so.
     #[inline]
     pub(crate) fn weighs(&self, units: u32) {
-        if units != 0 && self.rest.is_some() {
+        if units != 0 {
             // (One thread records a list.)
             self.weight.store(self.weight.load(Ordering::Relaxed).saturating_add(units), Ordering::Relaxed);
         }
@@ -884,6 +902,14 @@ impl Recorder {
         crate::standing::said(&self.list7)
     }
 
+    /// [`Recorder::stood`] and how long the list is at least ([`weight`]), as words ahead of what it binds. An Intel card's driver
+    /// goes wrong in long lists (`crate::list`): only the lengths tell whether the lists that cards are lost in are the long ones.
+    /// Not counted: what an upscaler's library records, what goes past the methods here ([`Recorder::raw`]: the layer's dispatches
+    /// for ray structures, one for each geometry of a build, and the copies of structures), a resolve of a part, and barriers.
+    pub(crate) fn said(&self) -> String {
+        format!("{}at least {} units long, ", self.stood(), self.weight())
+    }
+
     /// The mark of the list as it is recorded now, for who tells of it when the list is not at hand ([`crate::standing::told`]).
     pub(crate) fn mark(&self) -> Option<crate::standing::Mark> {
         crate::standing::mark(&self.list7)
@@ -990,10 +1016,10 @@ impl Recorder {
     pub(crate) unsafe fn set_mesh_pipeline(&self, pipeline: &ID3D12PipelineState) {
         // SAFETY: the caller's.
         unsafe { self.set_pipeline(pipeline) }
+        self.weighs(weight::MESH_PIPELINE);
         if self.rest.is_some() {
             *self.mesh_pipeline.lock().unwrap_or_else(|e| e.into_inner()) = Some(pipeline.clone());
             self.mesh.store(MESH_ON, Ordering::Relaxed);
-            self.weighs(weight::MESH_PIPELINE);
             crate::meshrest::bound();
         }
     }
@@ -1054,10 +1080,12 @@ impl Recorder {
 
     /// Ahead of an indirect execution of mesh dispatches, which looks to
     /// [`Recorder::ExecuteIndirect`] as any other: what is owed is recorded, and
-    /// the mesh pipeline is on the list.
+    /// the mesh pipeline is on the list. That one counts it as a plain dispatch: what a mesh dispatch takes
+    /// more ([`weight::mesh`]) is counted here.
     #[inline]
     pub(crate) fn before_mesh_indirect(&self) {
         self.before_mesh();
+        self.weighs(weight::mesh() - weight::WORK);
     }
 
     /// With a mesh pipeline on the list ([`Recorder::before_mesh_indirect`]) it

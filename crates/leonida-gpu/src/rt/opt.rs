@@ -128,8 +128,12 @@ impl Memo {
         Some(slot.answer)
     }
 
-    /// Keeps `answer` for `key`; true when it took the slot of another shape.
+    /// Keeps `answer` for `key`; true when it took the slot of another shape. No size for the
+    /// structure is no answer to keep: the device is asked again.
     fn put(&mut self, key: &[u64], answer: [u64; 3]) -> bool {
+        if answer[0] == 0 {
+            return false;
+        }
         if let Some(&i) = self.index.get(key) {
             self.slots[i].answer = answer;
             return false;
@@ -456,6 +460,8 @@ mod tests {
         assert_eq!(m.get(&[1]), Some([10, 11, 12]));
         assert_eq!(m.get(&[2]), Some([25, 26, 27]));
         assert_eq!(m.get(&[4]), Some([40, 41, 42]));
+        assert!(!m.put(&[5], [0, 256, 0]), "a failed question");
+        assert_eq!(m.get(&[5]), None);
         for n in 5..200u64 {
             m.put(&[n, n], [n; 3]);
             assert_eq!(m.get(&[n, n]), Some([n; 3]));

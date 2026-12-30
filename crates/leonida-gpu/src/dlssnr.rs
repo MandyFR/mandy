@@ -59,6 +59,12 @@
 //! was room for a while. With "force on" ([`ask_force`]) neither goes: the
 //! card then runs over its budget, which the player asked for.
 //!
+//! # Beside frame generation ([`apart`])
+//!
+//! On an RTX 20, 30 or 40 card the network and DLSS frame generation above 2x
+//! together lose the card. Never both: it waits while more than 2x is asked
+//! for, and some frames pass between the last of one and the first of the other.
+//!
 //! Both pictures of ours are at the network's size and rest in the unordered
 //! access state. The output stays in the unordered access layout the title
 //! hands it in. Root signature, pipelines and heap are ours: the title's next
@@ -80,6 +86,7 @@ use windows::core::Interface;
 use crate::dlss::{Map, Ngx, Params, result_text, succeeded};
 use crate::host::HostList;
 
+pub(crate) mod apart;
 mod backoff;
 mod caller;
 mod digest;
@@ -593,6 +600,7 @@ pub fn status() -> String {
         Now::Off => text("status.neural_off").to_owned(),
         Now::Running => text("status.neural_active").to_owned(),
         Now::Waiting if crate::dlss::upscaler() != crate::dlss::DLSS => text("status.neural_needs_dlss").to_owned(),
+        Now::Waiting if route() == Some(Ok(Route::Direct)) && apart::waits() => text("status.neural_generation").to_owned(),
         Now::Waiting if PAUSED.load(Relaxed) != 0 => {
             format("status.neural_paused", &[&PAUSED.load(Relaxed)])
         }
@@ -1112,6 +1120,20 @@ static BACKOFF: Mutex<backoff::Backoff> = Mutex::new(backoff::Backoff::NEW);
 /// read at each frame without the lock).
 static PAUSED: AtomicU32 = AtomicU32::new(0);
 
+/// What the card's own memory in use grew by when the feature was last made, and for which size of the network's pictures.
+static COST: Mutex<Option<([u32; 2], u64)>> = Mutex::new(None);
+
+/// Beyond what the feature took last time: the game's own use goes up and down by as much from one second to the next.
+const RETURN_MARGIN: u64 = 256 << 20;
+
+/// Whether a paused feature may come back: there is room for its pictures, and for all it took the last time it was made at this
+/// size. Asked for its pictures alone it came back to a card with 60 MiB to spare, went over the budget with the frame after its
+/// making and was let go again: a pause of the game each time, for one frame of it.
+fn fits_again(memory: Option<[u64; 4]>, work: [u32; 2], cost: Option<([u32; 2], u64)>) -> bool {
+    let took = cost.filter(|(size, _)| *size == work).map(|(_, bytes)| bytes + RETURN_MARGIN);
+    fits_budget(memory, work) && took.is_none_or(|took| memory.is_some_and(|[budget, used, ..]| budget.saturating_sub(used) >= took))
+}
+
 /// Whether neural rendering stays away this frame for want of card memory,
 /// the network's pictures at `work`. Extra passes go first, for the run (as
 /// one that failed, [`LEVEL_ROOM`]).
@@ -1137,7 +1159,8 @@ fn makes_way(work: [u32; 2]) -> bool {
         tracing::warn!("DLSS NR: the card's memory is short; the extra passes are left out");
         return false;
     }
-    let fits = fits_budget(memory.map(|f| [f.budget, f.used, 0, 0]), work);
+    let cost = *COST.lock().unwrap_or_else(|e| e.into_inner());
+    let fits = fits_again(memory.map(|f| [f.budget, f.used, 0, 0]), work, cost);
     let blocked = backoff.blocked(frame, pressed, gone, stages.is_none(), fits);
     let waits = if blocked { backoff.waits_for().unwrap_or(1) } else { 0 };
     drop(backoff);
@@ -1424,6 +1447,10 @@ fn make(
         ping = None;
     }
     let pictures = if ping.is_some() { 3 } else { 2 };
+    let grew = before.zip(own_used()).map(|(b, a)| a as i64 - b as i64);
+    if let Some(bytes) = grew.and_then(|grew| u64::try_from(grew).ok()) {
+        *COST.lock().unwrap_or_else(|e| e.into_inner()) = Some((work, bytes));
+    }
     tracing::info!(
         output = format_args!("{}x{}", output[0], output[1]),
         network = format_args!("{}x{}", work[0], work[1]),
@@ -1432,7 +1459,7 @@ fn make(
         passes = stages.len(),
         level,
         pictures_mb = (u64::from(work[0]) * u64::from(work[1]) * 8 * pictures) >> 20,
-        card_mb = before.zip(own_used()).map(|(b, a)| (a as i64 - b as i64) >> 20),
+        card_mb = grew.map(|grew| grew >> 20),
         "DLSS NR: feature made (pictures_mb: our pictures, counted with sharpening; card_mb: what the card's own \
          memory in use grew by around the feature's making, by the system's count)"
     );
@@ -1528,6 +1555,10 @@ pub(crate) fn record(ngx: &Ngx, list: &HostList, state: &mut crate::draw::State,
     let desc = unsafe { output.GetDesc() };
     let size = [desc.Width as u32, desc.Height];
     if makes_way(work_size(size, look().scale)) {
+        let_go();
+        return;
+    }
+    if route() == Some(Ok(Route::Direct)) && !apart::runs(crate::frame::current()) {
         let_go();
         return;
     }
@@ -1839,6 +1870,20 @@ mod tests {
         assert!(super::fits_budget(Some([8 << 30, 6 << 30, 0, 0]), output));
         // Past the budget already: no room, no wrap.
         assert!(!super::fits_budget(Some([1 << 30, 2 << 30, 0, 0]), output));
+    }
+
+    #[test]
+    fn a_paused_one_comes_back_only_where_all_it_took_has_room() {
+        let work = [2560, 1440];
+        let free = |mb: u64| Some([8 << 30, (8 << 30) - (mb << 20), 0, 0]);
+        let took = Some((work, 378 << 20));
+        assert!(!super::fits_again(free(80), work, took), "its pictures alone would fit");
+        assert!(!super::fits_again(free(633), work, took));
+        assert!(super::fits_again(free(634), work, took));
+        // Never made, or made at another size: its pictures alone, as at the start.
+        assert!(super::fits_again(free(80), work, None));
+        assert!(super::fits_again(free(80), work, Some(([1280, 720], 378 << 20))));
+        assert!(!super::fits_again(None, work, took));
     }
 
     #[test]

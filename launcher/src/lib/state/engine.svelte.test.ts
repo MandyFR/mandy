@@ -8,13 +8,20 @@ import { nativeLack } from './settingsView'
 
 const known = { there: true, made: 0, copies: 'C:\\Data\\7952987A\\saves-before-native' }
 
-function store(engine = 'usual') {
+const rtx = {
+  gpu: 'NVIDIA GeForce RTX 4070 Laptop GPU',
+  vramBytes: 8188 * 1024 ** 2,
+  logicalCores: 16,
+  os: 'Windows 11',
+}
+
+function store(engine = 'usual', made = 0) {
   const config: Config = testConfig()
   config.launch.engine = engine
   const setLaunch = vi.fn((key: keyof LaunchOptions, value: unknown) => {
     Object.assign(config.launch, { [key]: value })
   })
-  const nativeEngine = vi.fn(async () => known)
+  const nativeEngine = vi.fn(async () => ({ ...known, made }))
   const settings = { config, setLaunch, flush: async () => {} }
   return {
     engine: new EngineStore({ commands: { nativeEngine, clearShaderCache: async () => 0 }, settings }),
@@ -46,6 +53,7 @@ describe('the engine PLAY starts', () => {
     engine.choose('usual')
     expect(engine.native).toBe(false)
     expect(setLaunch.mock.calls).toEqual([
+      ['engineChosen', true],
       ['engine', 'native'],
       ['engine', 'usual'],
     ])
@@ -58,6 +66,31 @@ describe('the engine PLAY starts', () => {
     await engine.refresh()
     expect([engine.native, engine.offered]).toEqual([true, false])
     agent.mockRestore()
+  })
+
+  test('is picked for the card until the player chooses', async () => {
+    const { engine } = store()
+    // Not before its programs were found.
+    engine.settle(rtx)
+    expect(engine.native).toBe(false)
+    await engine.refresh()
+    engine.settle({ ...rtx, gpu: 'Intel(R) Arc(TM) B580 Graphics' })
+    expect(engine.native).toBe(false)
+    engine.settle(rtx)
+    expect([engine.native, engine.picked, engine.asking]).toEqual([true, true, false])
+    engine.choose('usual')
+    engine.settle(rtx)
+    expect([engine.native, engine.picked]).toEqual([false, false])
+  })
+
+  test('is left as it was where the native one was played before', async () => {
+    for (const before of ['usual', 'native']) {
+      const { engine, setLaunch } = store(before, 5)
+      await engine.refresh()
+      engine.settle(rtx)
+      expect([engine.native, engine.picked]).toEqual([before === 'native', false])
+      expect(setLaunch.mock.calls).toEqual([['engineChosen', true]])
+    }
   })
 
   test('chosen while its programs are gone, it is still shown: the way back is there', () => {

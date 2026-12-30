@@ -510,6 +510,17 @@ describe('while runtime packages install', () => {
     run.finish()
     await waitFor(() => expect(compileOnly).toBeEnabled())
   })
+
+  test('Compile only is there for the native engine too, and prepares without a game', async () => {
+    const t = await start({ scenario: 'first-start' })
+    stores.settings.config.launch.engine = 'native'
+    flushSync()
+    const line = within(screen.getByTestId('status-line'))
+    await userEvent.setup().click(line.getByRole('button', { name: 'Compile only' }))
+    await waitFor(() => expect(t.calls.startProcess).toHaveLength(1))
+    expect(t.calls.startProcess?.[0]?.[0]).toMatchObject({ launch: { engine: 'native' } })
+    expect(t.calls.startProcess?.[0]?.[1]).toBe('shaders')
+  })
 })
 
 describe('the buttons', () => {
@@ -837,7 +848,7 @@ describe('the crash notice', () => {
   test('a game of the native engine closed for not responding does not send to the shaders of the usual one', async () => {
     await crash({ reason: 'not_responding', message: 'Windows closed the game (sample).', native: true })
     const notice = screen.getByRole('alert')
-    expect(notice).toHaveTextContent('had stopped responding (0xCFFFFFFF). The native engine is still being tried out')
+    expect(notice).toHaveTextContent('had stopped responding (0xCFFFFFFF). Send the report, and go back to Stable')
     expect(notice).not.toHaveTextContent('Compile only')
     expect(within(notice).queryByRole('button', { name: 'Compile only' })).toBeNull()
   })

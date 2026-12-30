@@ -317,6 +317,10 @@ pub(crate) struct Module {
     /// ([`crate::emit::amd::LOCAL_LANE_MASKS`]).
     pub(crate) local_masks: bool,
     // amd-only: end
+    // option-only: begin
+    /// A median of floats is chosen by its bits here ([`crate::emit::amd::MEDIAN_BITS`]): no choice between bits is made one between floats.
+    pub(crate) median_bits: bool,
+    // option-only: end
 }
 
 /// What a float value's instructions prove of it ([`Module::float_sign`]).

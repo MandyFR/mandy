@@ -96,6 +96,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/handed.rs"),
         include_str!("emit/lower.rs"),
         include_str!("emit/lower/glass_smudge.rs"),
+        include_str!("emit/lower/joined_adds.rs"),
         include_str!("emit/lower/raw_light.rs"),
         include_str!("emit/lower/raw_rays.rs"),
         include_str!("emit/lower/reflection_color.rs"),
@@ -192,6 +193,7 @@ pub const SWITCHES: &[&str] = &[
     "LEONIDA_NATIVE_SHADER_FOG_TRANSLATED",
     "LEONIDA_NATIVE_SHADER_HEAP_INDICES_APART",
     "LEONIDA_NATIVE_SHADER_HELPER_AT_ENTRY",
+    "LEONIDA_NATIVE_SHADER_JOINED_ADDITIONS",
     "LEONIDA_NATIVE_SHADER_LDS_FENCE",
     "LEONIDA_NATIVE_SHADER_LIGHT_APART",
     "LEONIDA_NATIVE_SHADER_LOOP_LIMIT",
@@ -202,5 +204,6 @@ pub const SWITCHES: &[&str] = &[
     "LEONIDA_NATIVE_SHADER_RAY_SOUND",
     "LEONIDA_NATIVE_SHADER_SPLIT_JOINS",
     "LEONIDA_NATIVE_SHADER_TYPED_COUNTS",
+    "LEONIDA_NATIVE_SHADER_WHOLE_WAVES",
     "LEONIDA_NATIVE_SMEM_VEC",
 ];

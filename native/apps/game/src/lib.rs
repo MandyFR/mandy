@@ -6,11 +6,6 @@
 #[global_allocator]
 static MEMORY: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-unsafe extern "C" {
-    // (Of the library the crate brings along, which has no name for it. The numbers are those of its version 3: look at them with every new one.)
-    fn mi_option_set_default(option: i32, value: std::ffi::c_long);
-}
-
 /// The program's beginning: ours is set up on this thread, then it goes on at the game's own beginning, with the stack as Windows gave it.
 ///
 /// # Safety
@@ -22,13 +17,20 @@ pub unsafe extern "system" fn leonida_native_start() {
 }
 
 extern "system" fn begin() -> usize {
-    /// After how many milliseconds memory given back goes back to Windows, and that a page of it only counts once it is used.
-    const GOES_BACK_AFTER: i32 = 15;
-    const ONLY_WHEN_USED: i32 = 40;
-    // SAFETY: two options that this version has, set before anything else is asked of it.
-    unsafe {
-        mi_option_set_default(GOES_BACK_AFTER, 200);
-        mi_option_set_default(ONLY_WHEN_USED, 1);
+    use mimalloc::sys::*;
+    // Memory given back goes back to Windows after 200 ms, and a page of it only counts once it is used. The rest stays as 3.3.2 had it, with which our
+    // figures were taken: no waiting four times as long, large blocks as any other, and no block moved to a place twice its size as it grows.
+    // (3.3.2 took a short thread that ended for the main one, where Windows gave it the same address, and freed a store that was still in use.)
+    let settings = [
+        (mi_option_purge_delay, 200),
+        (mi_option_page_commit_on_demand, 1),
+        (mi_option_arena_purge_mult, 1),
+        (mi_option_arena_purge_immediate_size, std::ffi::c_long::MAX),
+        (mi_option_remap_threshold, 0),
+    ];
+    for (option, value) in settings {
+        // SAFETY: an option of the version this is built with, set before anything else is asked of it.
+        unsafe { mi_option_set_default(option, value) };
     }
     leonida_native_pc::start::begin()
 }

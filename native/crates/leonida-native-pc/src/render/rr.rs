@@ -20,6 +20,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::clock;
 use super::engine::Pipe;
 use super::layouts::Bound;
+use super::left::Left;
 use super::passes::{Is, Pass, Seen, plain, texture, turn};
 use super::recorder::{Recorder, Renderer};
 use super::records::Says;
@@ -639,6 +640,7 @@ pub(super) fn refused(why: &str) {
     without(why);
     if FAILED.fetch_add(1, Relaxed) + 1 >= 30 && !GIVEN_UP.swap(true, Relaxed) {
         tracing::warn!("Ray Reconstruction: given up until the game ends");
+        leave();
     }
 }
 
@@ -659,14 +661,39 @@ struct Made {
     reflector: Option<ID3D12Resource>,
     /// How what is mirrored moves, as large.
     motion: Option<ID3D12Resource>,
-    /// Those that lists on their way may still use.
-    left: Vec<(Instant, Vec<ID3D12Resource>)>,
 }
+
+impl Made {
+    fn leave(&mut self) {
+        let old: Vec<_> = self.guides.take().into_iter().flat_map(|g| g.1).chain(self.reflector.take()).chain(self.motion.take()).collect();
+        LEFT.put((!old.is_empty()).then_some(Old(old)));
+    }
+}
+
+/// Those that lists on their way may still use.
+struct Old(#[expect(dead_code, reason = "held for the card")] Vec<ID3D12Resource>);
+
+// SAFETY: D3D12's objects are free-threaded.
+unsafe impl Send for Old {}
+
+static LEFT: Left<Old> = Left::new("Ray Reconstruction's surfaces");
 
 // SAFETY: D3D12's objects are free-threaded.
 unsafe impl Send for Made {}
 
 static MADE: Mutex<Option<Made>> = Mutex::new(None);
+
+/// The engine makes its targets anew, or nobody wants it any more: its surfaces go as soon as the card is through with them.
+pub(super) fn leave() {
+    if let Some(made) = held(&MADE).as_mut() {
+        made.leave();
+    }
+    light::leave();
+}
+
+pub(super) fn sweep() {
+    drop(LEFT.done());
+}
 
 /// What the program is told: the size, which way it looks at a surface without a camera, and the camera.
 fn words(render: [u32; 2], view: &View, mirrored: bool, raw: bool) -> [u32; WORDS] {
@@ -697,10 +724,8 @@ pub(super) struct Before<'a> {
 pub(super) fn guides(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, found: &Found, render: [u32; 2], before: &Before) -> Result<(Guides, Option<ID3D12Resource>), String> {
     let mut all = held(&MADE);
     let all = all.get_or_insert_default();
-    all.left.retain(|(since, _)| since.elapsed() < Duration::from_secs(5));
     if all.guides.as_ref().is_some_and(|g| g.0 != render) {
-        let old = all.guides.take().into_iter().flat_map(|g| g.1).chain(all.reflector.take()).chain(all.motion.take()).collect();
-        all.left.push((Instant::now(), old));
+        all.leave();
     }
     if all.guides.is_none() {
         let [a, b, c, d] = FORMATS.map(|f| texture(device, render, f));

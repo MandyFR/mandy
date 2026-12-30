@@ -32,6 +32,7 @@ pub mod map_cursor;
 pub(crate) mod path_tracing;
 #[cfg(test)]
 mod mapped;
+mod no_effects;
 pub(crate) mod object_room;
 pub(crate) mod order;
 mod phase_room;
@@ -172,6 +173,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         object_room::install(base)?;
         shared_shader::install(base)?;
         hair_shadow::install(base)?;
+        no_effects::install(base)?;
         unheld::install(base, hooks);
     }
     cutscene_bars::install(base);

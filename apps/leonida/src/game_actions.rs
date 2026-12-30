@@ -3,7 +3,7 @@
 //!
 //! The title has a cheat system of its own, and the functions its cheats call take plain arguments: a ped and
 //! a wanted level, an hour, a weather type. `leonida_loader::game_actions` finds them by the patterns of their
-//! code and turns the title's once-a-frame call of its cheat input function into a call of [`frame_hook`]. The
+//! code and turns the last call in its cheat input function, passed once a frame, into a call of [`frame_hook`]. The
 //! menu (another thread) only queues a [`Request`]; the hook hands the title's deferred-call queue (the one its
 //! own cheats go through) a function of ours, and that function does what was asked where the title would run
 //! a cheat. Nothing of the title is called from a thread of ours.
@@ -149,7 +149,8 @@ struct Game {
     base: usize,
     size: usize,
     sites: Sites,
-    cheats_update: unsafe extern "win64" fn(),
+    /// What the call named that is ours now ([`Site::HookCall`]): the title's own function, or that of a mod in its place.
+    pressed: places::Pressed,
     defer: unsafe extern "win64" fn(u32, *const Closure),
     /// The title's natives by hash ([`natives::scan`]).
     natives: Natives,
@@ -2595,11 +2596,18 @@ fn is_to_run(broken: bool, work: impl FnOnce() -> bool, session: impl FnOnce() -
 /// How many of the title's updates apart god mode is given to the player again while it is on.
 const GOD_EVERY: u64 = 60;
 
-/// The title's update step calls this in place of its cheat input function.
-extern "win64" fn frame_hook() {
-    let Some(game) = GAME.get() else { return };
-    // SAFETY: the title's own function, called where the title called it, with what it takes: nothing.
-    unsafe { (game.cheats_update)() };
+/// The title's cheat input function calls this for its last look at a button, once in each update, and gets the answer
+/// it would have had.
+extern "win64" fn frame_hook(button: u64, kind: u32, least: f32, options: u32) -> u8 {
+    let Some(game) = GAME.get() else { return 0 };
+    // SAFETY: what the title called here, with what it gave.
+    let pressed = unsafe { (game.pressed)(button, kind, least, options) };
+    our_turn(game);
+    pressed
+}
+
+/// What we do at one of the title's updates.
+fn our_turn(game: &Game) {
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     leonida_loader::last_steps::update(frame);
     leonida_hle::online::each_update();
@@ -3273,8 +3281,7 @@ pub unsafe fn install(base: usize, info: &leonida_pe::ImageInfo) -> Option<Sites
         "the trainer menu is on".to_owned()
     };
     // SAFETY: forwarded from this function's contract; the hook is a function of this program.
-    let (sites, hooked) =
-        unsafe { places::install(base, info, frame_hook as extern "win64" fn() as usize) };
+    let (sites, hooked) = unsafe { places::install(base, info, frame_hook) };
     let found = sites.clone();
     start(base, info, sites, hooked, &why);
     Some(found)
@@ -3285,28 +3292,27 @@ fn start(
     base: usize,
     info: &leonida_pe::ImageInfo,
     sites: Sites,
-    hooked: Result<(), String>,
+    hooked: Result<places::Pressed, String>,
     why: &str,
 ) {
     for line in &sites.missing {
         say!("game actions   not found: {line}");
     }
-    if let Err(why) = hooked {
-        say!("game actions   off: {why}");
-        return;
-    }
-    let (Some(update), Some(defer)) = (sites.get(Site::CheatsUpdate), sites.get(Site::Defer))
-    else {
+    let pressed = match hooked {
+        Ok(pressed) => pressed,
+        Err(why) => {
+            say!("game actions   off: {why}");
+            return;
+        }
+    };
+    let Some(defer) = sites.get(Site::Defer) else {
         return;
     };
     let game = Game {
         base,
         size: info.size_of_image as usize,
-        // SAFETY: the addresses of the title's functions, found by their patterns.
-        cheats_update: unsafe {
-            std::mem::transmute::<usize, unsafe extern "win64" fn()>(base + update)
-        },
-        // SAFETY: as above.
+        pressed,
+        // SAFETY: the address of the title's function, found by its pattern.
         defer: unsafe {
             std::mem::transmute::<usize, unsafe extern "win64" fn(u32, *const Closure)>(
                 base + defer,
@@ -4400,6 +4406,34 @@ mod tests {
         }
         assert_eq!(storage[0], 0x1122_3344);
         assert!(available("player.wanted").is_none() || on());
+    }
+
+    /// With the menu's hook in, the title's last look at a button is answered by its own function, with what it gave, and
+    /// our turn is taken after that. (In a process of its own: that the menu is there is so for all of one.)
+    #[test]
+    fn the_title_is_answered_by_its_own_function_and_we_have_our_turn() {
+        const CHILD: &str = "GAME_ACTIONS_FRAME_HOOK";
+        static ASKED: Mutex<Vec<(u64, u32, f32, u32, u64)>> = Mutex::new(Vec::new());
+        extern "win64" fn answers(button: u64, kind: u32, least: f32, options: u32) -> u8 {
+            ASKED.lock().unwrap().push((button, kind, least, options, FRAMES.load(Ordering::Relaxed)));
+            u8::from(button == 7)
+        }
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().expect("current test executable"))
+                .env(CHILD, "1")
+                .args(["--exact", "game_actions::tests::the_title_is_answered_by_its_own_function_and_we_have_our_turn"])
+                .output()
+                .expect("this test in a process of its own");
+            let said = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && said.contains("1 passed"), "{:?}: {said}", output.status);
+            return;
+        }
+        assert_eq!(frame_hook(7, 0, 0.5, 9), 0, "no menu, no title");
+        assert!(ASKED.lock().unwrap().is_empty() && FRAMES.load(Ordering::Relaxed) == 0);
+        assert!(GAME.set(Game { pressed: answers, ..online::tests::title_without(&[]) }).is_ok());
+        assert_eq!((frame_hook(7, 0, 0.5, 9), frame_hook(8, 1, 0.25, 3)), (1, 0));
+        assert_eq!(*ASKED.lock().unwrap(), [(7, 0, 0.5, 9, 0), (8, 1, 0.25, 3, 1)], "once each, before our turn");
+        assert_eq!(FRAMES.load(Ordering::Relaxed), 2, "and our turn once each");
     }
 
     #[test]

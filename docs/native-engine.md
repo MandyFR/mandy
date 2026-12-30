@@ -1,4 +1,4 @@
-# The native engine (experimental, off by default)
+# The native engine
 
 `native/` is a second engine beside the usual one. The usual engine answers the game as the console's Direct3D would, call by call.
 This one takes the place of the game's own drawing functions and records Direct3D 12 itself, from the state the game keeps in
@@ -10,8 +10,9 @@ memory. It is a workspace of its own: nothing in `crates/` or `apps/` depends on
 
 ## In the launcher
 
-PLAY has the choice "Engine: Usual / Native (experimental)", and SETTINGS › Game and folders the same row, wherever `native\leonida-native.exe`
-lies beside `leonida.exe`. It is off until the player turns it on, in a box that says what is missing, what the first start costs and where the
+PLAY has the choice "Engine: Stable / Native", and SETTINGS › Game and folders the same row, wherever `native\leonida-native.exe`
+lies beside `leonida.exe`. Until the player chooses, it is picked on Windows for an RTX, or a Radeon RX 6000 or newer, with 8 GB or more (`nativeByDefault` in
+`launcher/src/lib/settings/rules.ts`), and the usual one for every other card. Turned on by hand, it goes through a box that says what is missing, what the first start costs and where the
 copies of the saves are. The launcher then sets `LEONIDA_NATIVE=1` for PLAY and "Compile only" (never for the questions it asks or the
 benchmark). A `LEONIDA_NATIVE` typed in the advanced options goes over it.
 
@@ -79,7 +80,7 @@ that file the game plays, stutters at first, and knows more at the next start.
 
 What the usual engine does to the game itself, picture aside, is done here too, from the same source (`native/crates/leonida-native-usual`, whose `build.rs` takes the
 files of `apps/leonida/src` and `crates/leonida-hle/src`): its fixes of the game's crashes and faults, each with the switch it has there (`LEONIDA_USUAL_FIXES=0`
-leaves all out), « Quit game » in the pause menu (`LEONIDA_QUIT_ENTRY`), and where the photos of the game's camera go (`LEONIDA_PHOTO_DIR`, `LEONIDA_PHOTOS`).
+leaves all out), « Save & quit » in the pause menu (`LEONIDA_QUIT_ENTRY`), and where the photos of the game's camera go (`LEONIDA_PHOTO_DIR`, `LEONIDA_PHOTOS`).
 
 Further changes of this engine's own to the game, each with a switch that leaves the game as it was:
 

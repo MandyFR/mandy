@@ -147,11 +147,46 @@ impl Range {
     }
 }
 
+/// The layout of each subresource of a texture. The few most have stay in here: every list begins them anew, and the heap is everybody's.
+#[derive(Clone, Debug)]
+enum Each {
+    Few([Layout; Each::FEW], u8),
+    Many(Box<[Layout]>),
+}
+
+impl Each {
+    /// (Twelve levels, or both planes of six.)
+    const FEW: usize = 12;
+
+    fn home(n: usize) -> Each {
+        if n <= Each::FEW { Each::Few([Layout::Home; Each::FEW], n as u8) } else { Each::Many(vec![Layout::Home; n].into()) }
+    }
+}
+
+impl std::ops::Deref for Each {
+    type Target = [Layout];
+    fn deref(&self) -> &[Layout] {
+        match self {
+            Each::Few(all, n) => &all[..usize::from(*n)],
+            Each::Many(all) => all,
+        }
+    }
+}
+
+impl std::ops::DerefMut for Each {
+    fn deref_mut(&mut self) -> &mut [Layout] {
+        match self {
+            Each::Few(all, n) => &mut all[..usize::from(*n)],
+            Each::Many(all) => all,
+        }
+    }
+}
+
 struct State {
     tex: Arc<Tex>,
     /// Of each subresource: the layout it has, and the one the engine said.
-    now: Box<[Layout]>,
-    want: Box<[Layout]>,
+    now: Each,
+    want: Each,
     /// The list being recorded may write it.
     wrote: bool,
     /// Nothing was done with it but [`Tracker::open`]: it did not leave home.
@@ -323,11 +358,16 @@ fn put(list: &ID3D12GraphicsCommandList7, memory: bool, textures: &[D3D12_TEXTUR
 /// For a list that has no [`Tracker`]: `tex`, which is at home, goes to `COMMON` for work that takes it in no other layout, or (`open`: `false`) home
 /// again. Nothing is recorded where that is its home.
 pub(crate) fn lay_open(list: &ID3D12GraphicsCommandList7, tex: &Tex, open: bool) {
+    lay_open_part(list, tex, None, open);
+}
+
+/// As [`lay_open`], of the one part that is at home (none: of all).
+pub(crate) fn lay_open_part(list: &ID3D12GraphicsCommandList7, tex: &Tex, part: Option<Range>, open: bool) {
     if !tex.near {
         return;
     }
     let (from, to) = if open { (Layout::Home, Layout::Open) } else { (Layout::Open, Layout::Home) };
-    put(list, false, &[barrier(windows::core::Interface::as_raw(&tex.resource) as usize, true, from, to, None)]);
+    put(list, false, &[barrier(windows::core::Interface::as_raw(&tex.resource) as usize, true, from, to, part)]);
 }
 
 /// Copies the parts of a texture whose twins take over, or give back.
@@ -445,7 +485,7 @@ impl Tracker {
         self.states.entry(tex.id).and_modify(|s| s.only_open = false).or_insert_with(|| {
             tex.touch();
             let n = shape(tex).iter().product::<u32>() as usize;
-            State { tex: tex.clone(), now: vec![Layout::Home; n].into(), want: vec![Layout::Home; n].into(), wrote: false, only_open: false, twins: None }
+            State { tex: tex.clone(), now: Each::home(n), want: Each::home(n), wrote: false, only_open: false, twins: None }
         })
     }
 
@@ -677,6 +717,11 @@ impl Tracker {
         self.memory || !self.pending.changes.is_empty()
     }
 
+    /// Whether what [`Self::emit`] puts into the list waits for everything before it, and not for the work on some textures alone.
+    pub(crate) fn waits_for_all(&self) -> bool {
+        self.memory
+    }
+
     /// Puts the barriers that wait into the list.
     pub(crate) fn emit(&mut self, list: &ID3D12GraphicsCommandList7) {
         if settles() {
@@ -746,6 +791,19 @@ pub(in crate::render) mod tests {
 
     fn texture(textures: &Textures, mips: u32, slices: u32, format: u32, flags: u32) -> Arc<Tex> {
         Arc::new(textures.make(Shape { dimension: 3, width: 64, height: 64, depth: slices, mips, format, samples: 1, flags }, false).expect("a texture"))
+    }
+
+    #[test]
+    fn few_layouts_are_kept_as_many_are() {
+        for n in [1, 2, Each::FEW - 1, Each::FEW, Each::FEW + 1, 90] {
+            let (mut each, mut plain) = (Each::home(n), vec![Layout::Home; n]);
+            assert_eq!((matches!(each, Each::Few(..)), &each[..]), (n <= Each::FEW, &plain[..]));
+            for (i, to) in [(0, Layout::Written), (n - 1, Layout::Target), (n / 2, Layout::Depth)] {
+                (each[i], plain[i]) = (to, to);
+            }
+            assert_eq!((&each[..], &each.clone()[..], each.iter().count()), (&plain[..], &plain[..], n));
+            assert_eq!(each.get(n), None, "there is none behind the last");
+        }
     }
 
     #[test]
@@ -852,7 +910,7 @@ pub(in crate::render) mod tests {
         /// The textures there are: name, address, levels and slices, and in which layout (the older kind's states behind [`OLDER`]) each part is.
         all: Vec<(&'static str, u64, [u32; 2], Vec<u64>)>,
         /// Every call of the newer kind: `memory`, and of each texture its name, its part and the words before and after (who/what/in which layout).
-        calls: Vec<String>,
+        pub(in crate::render) calls: Vec<String>,
         /// Barriers that name another layout than the one a part is in.
         pub(in crate::render) wrong: Vec<String>,
     }

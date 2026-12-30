@@ -101,6 +101,12 @@ const MVFG: u32 = 3;
 const DITTO: u32 = 4;
 const XEFG: u32 = 5;
 
+/// How many are to be made to each frame now: one while neural rendering leaves an older card, which does not bear more beside it
+/// ([`crate::classic::dlssnr::apart`]).
+fn count() -> u32 {
+    crate::classic::dlssnr::apart::generated(ASKED.load(Relaxed), matches!(WHO.load(Relaxed), 0 | DLSS), super::frames::now())
+}
+
 /// How many the player asks for to each frame, and whether that is Intel's to do.
 pub(crate) fn asked() -> u32 {
     ASKED.load(Relaxed)
@@ -256,7 +262,7 @@ struct Around {
 
 /// How many the player asks for, who is to make them, and how many are made to each frame, or why none.
 pub(super) fn stands() -> (u32, Generator, Result<u32, String>) {
-    let (count, number) = (ASKED.load(Relaxed), WHO.load(Relaxed));
+    let (count, number) = (count(), WHO.load(Relaxed));
     static MAC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let around = Around {
         streamline: super::streamline::live(),
@@ -331,7 +337,7 @@ pub(super) fn dlss_chosen() -> bool {
 
 /// How many Streamline is to make to each frame, where it is the one who does ([`super::streamline`]).
 pub(super) fn asked_of_streamline() -> u32 {
-    let count = ASKED.load(Relaxed);
+    let count = count();
     // (Whether DLSS's own library is there besides does not count: Streamline has its own.)
     if !dlss_chosen() || GAVE_UP[0].get().is_some() { 0 } else { count }
 }

@@ -193,18 +193,23 @@ struct PrepareStatus {
     state: stats::PrepareState,
 }
 
+/// Whether the engine that is chosen has made what it needs on this PC. (Each has its own: who plays with one alone never
+/// prepares the other.)
+fn prepared(base: &Path, config: &Config) -> stats::PrepareState {
+    if native_engine::chosen(config) {
+        native_engine::state(config)
+    } else {
+        process::prepare_state_now(base, config, stats::Identity::of)
+    }
+}
+
 /// Whether the installed leonida.exe has its pipelines made for this card and driver in the configured cache folder,
 /// from the launcher's own record and that folder (the game has no read-only query for it). Async: it hashes the exe.
 #[tauri::command]
 async fn prepare_status(state: State<'_, Launcher>, config: Config) -> Reply<PrepareStatus> {
     let base = state.base.clone();
     async_runtime::spawn_blocking(move || {
-        let state = if native_engine::chosen(&config) {
-            native_engine::state(&config)
-        } else {
-            process::prepare_state_now(&base, &config, stats::Identity::of)
-        };
-        PrepareStatus { state }
+        PrepareStatus { state: prepared(&base, &config) }
     })
     .await
     .map_err(|error| error.to_string())
@@ -340,7 +345,7 @@ async fn start_benchmark(state: State<'_, Launcher>, config: Config, request: be
         if state.runner.busy() || state.file_check.load(Ordering::SeqCst) {
             return Err("Wait for the game or file check to finish before starting VIrage.".into());
         }
-        if process::prepare_state_now(&state.base, &config, stats::Identity::of) != stats::PrepareState::Prepared {
+        if prepared(&state.base, &config) != stats::PrepareState::Prepared {
             return Err("Prepare the shaders before starting VIrage.".into());
         }
         state.benchmark.cancel.store(false, Ordering::Release);
@@ -2426,16 +2431,37 @@ mod tests {
         assert_eq!(clear(&CACHE_ENTRIES), 5);
     }
 
-    /// The `prepare_status` command answers through `process::prepare_state_now`, which the process tests cover (it
-    /// reads the cache folder a run uses), and reads no folder of its own. A Tauri command cannot be called without
-    /// the app around it, so its body is read here.
+    /// The commands that ask whether the game is prepared, the page's and the benchmark's own, ask it in one place
+    /// ([`prepared`]). A Tauri command cannot be called without the app around it, so their bodies are read here.
     #[test]
-    fn the_prepare_status_command_answers_through_the_tested_seam() {
+    fn the_commands_ask_in_one_place_whether_the_game_is_prepared() {
         let source = include_str!("main.rs");
-        let start = source.find(concat!("async fn ", "prepare_status(")).expect("the prepare_status command");
-        let body = &source[start..];
-        let body = &body[..body.find("\n}").expect("the command's end")];
-        assert!(body.contains("process::prepare_state_now(&base, &config, stats::Identity::of)"), "{body}");
-        assert!(!body.contains("cache_dir") && !body.contains("Identity::of("), "{body}");
+        for (command, asks) in [("prepare_status(", "prepared(&base, &config)"), ("start_benchmark(", "prepared(&state.base, &config)")] {
+            let start = source.find(&format!("async fn {command}")).expect(command);
+            let body = &source[start..];
+            let body = &body[..body.find("\n}").expect("the command's end")];
+            assert!(body.contains(asks), "{body}");
+            assert!(!body.contains("prepare_state") && !body.contains("cache_dir") && !body.contains("Identity::of"), "{body}");
+        }
+    }
+
+    /// Who plays with the native engine alone has never prepared the usual one, and is asked for the native one's.
+    #[test]
+    fn the_engine_that_is_chosen_says_whether_it_is_prepared() {
+        let base = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.paths.cache_dir = base.path().join("cache");
+        let native = config.paths.cache_dir.join("native");
+        std::fs::create_dir_all(native.join("program")).unwrap();
+        std::fs::create_dir_all(native.join("pipelines/pc")).unwrap();
+        for file in ["program/render.pack", "program/render.pack.from", "pipelines/pc/ready-1.bin"] {
+            std::fs::write(native.join(file), "x").unwrap();
+        }
+        let is = |config: &Config| prepared(base.path(), config) == stats::PrepareState::Prepared;
+        assert!(!is(&config), "the usual engine, which made nothing here");
+        config.launch.engine = "native".into();
+        assert!(is(&config), "the native engine, which made all of it");
+        std::fs::remove_file(native.join("pipelines/pc/ready-1.bin")).unwrap();
+        assert!(!is(&config), "its pipelines are missing");
     }
 }

@@ -1,4 +1,4 @@
-//! What the player is asked when « Quit game » in the game's pause menu is confirmed (`leonida-native-usual`, `quit.rs`): its keys, pads and mouse, and its
+//! What the player is asked when « Save & quit » in the game's pause menu is confirmed (`leonida-native-usual`, `quit.rs`): its keys, pads and mouse, and its
 //! picture, which is the settings menu's.
 use std::sync::Mutex;
 use std::time::Instant;

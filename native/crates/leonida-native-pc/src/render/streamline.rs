@@ -1027,9 +1027,11 @@ pub(super) struct Shows<'a> {
     pub(super) canvas: super::canvas::Canvas,
 }
 
-/// What Streamline is told of a frame. `earlier`: the camera of the one before.
+/// What Streamline is told of a frame. `earlier`: the camera of the one before. (After a cut that one was somewhere else: the way from there to here is no
+/// movement, and it is told of none.)
 fn constants(said: &Said, view: &View, earlier: Option<&View>) -> abi::Constants {
     let or_one = |v: f32| if v == 0.0 { 1.0 } else { v };
+    let earlier = earlier.filter(|_| !said.reset);
     let before = earlier.unwrap_or(view);
     let [right, up, forward, at] = view.axes();
     abi::Constants {
@@ -1055,7 +1057,7 @@ fn constants(said: &Said, view: &View, earlier: Option<&View>) -> abi::Constants
         depth_inverted: abi::boolean(said.inverted),
         camera_motion_included: abi::TRUE,
         motion_vectors_3d: abi::FALSE,
-        reset: abi::boolean(said.reset || earlier.is_none()),
+        reset: abi::boolean(earlier.is_none()),
         orthographic_projection: abi::FALSE,
         motion_vectors_dilated: abi::FALSE,
         motion_vectors_jittered: abi::boolean(said.vectors_jittered),

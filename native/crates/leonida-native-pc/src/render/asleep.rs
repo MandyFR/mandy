@@ -8,6 +8,9 @@
 //! Only on a card with little memory that is short of it ([`card::small`], [`card::short`]). `LEONIDA_NATIVE_PICTURES_SLEEP=0`: never.
 use std::sync::{Arc, OnceLock};
 
+use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList7;
+
+use super::layouts::lay_open;
 use super::recorder::Recorder;
 use super::textures::Tex;
 use super::{card, stale};
@@ -80,8 +83,15 @@ impl Beds {
             }
         };
         // (Without a word that anything is done with it, or it would be one that was used just now and stay: it is only read. The job keeps both.)
-        // SAFETY: the caller's; both have the same shape and format, one is at home and the other as new, where a copy reads and writes, and both are kept.
-        if unsafe { r.aside(&[], |list| list.CopyResource(&beside.resource, &tex.resource)) } {
+        // (On an AMD card it rests packed, and is laid open for the way into the PC's memory.)
+        let copy = |list: &ID3D12GraphicsCommandList7| {
+            lay_open(list, &tex, true);
+            // SAFETY: the caller's; both have the same shape and format, one is laid open and the other as new, where a copy reads and writes, and both are kept.
+            unsafe { list.CopyResource(&beside.resource, &tex.resource) };
+            lay_open(list, &tex, false);
+        };
+        // SAFETY: the caller's.
+        if unsafe { r.aside(&[], copy) } {
             self.job = Some(Job { object, tex, last, beside, frames: 0 });
         }
     }

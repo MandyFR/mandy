@@ -190,6 +190,12 @@ pub(super) fn begins(open: &Open) {
     }
 }
 
+/// Whether [`ends`] has the card's times read back at the end of this list.
+#[inline]
+pub(super) fn is_told(open: &Open) -> bool {
+    there().and_then(|work| work.lists.get(open.number)).is_some_and(|list| list.load(Relaxed) == BEGUN)
+}
+
 /// It is closed next.
 #[inline]
 pub(super) fn ends(open: &Open) {

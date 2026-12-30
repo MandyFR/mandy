@@ -77,9 +77,13 @@ fn shipped() -> Option<PathBuf> {
     let dir = exe.parent()?;
     // Leonida (this base): and the source tree this build was made from (the list is at its root): this base is
     // built with `--target x86_64-pc-windows-msvc`, whose exe sits three folders below the tree, or in a target
-    // folder elsewhere (`CARGO_TARGET_DIR`).
-    let tree = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join(LIST);
-    let found = shipped_in(dir, &tree);
+    // folder elsewhere (`CARGO_TARGET_DIR`). A release's exe (`LEONIDA_BUILD`) knows no such tree: its list is beside it, and
+    // the folder of whoever built it is not in it.
+    let tree = match option_env!("LEONIDA_BUILD") {
+        Some(_) => None,
+        None => Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join(LIST)),
+    };
+    let found = shipped_in(dir, tree.as_deref());
     if found.is_none() {
         tracing::info!(beside = %dir.display(), "no shipped pipeline list ({LIST}) beside the exe or in its source tree: the first start's precompile does not apply");
     }
@@ -88,9 +92,9 @@ fn shipped() -> Option<PathBuf> {
 
 /// Leonida (this base): [`shipped`]'s look, for the exe's folder `dir` and the source tree's list `tree`: beside the
 /// exe first (a package's `bin`), then two folders up, then the tree.
-fn shipped_in(dir: &Path, tree: &Path) -> Option<PathBuf> {
-    let near = [dir.join(LIST), dir.join("..").join("..").join(LIST), tree.to_path_buf()];
-    near.iter().find(|p| p.is_file()).cloned()
+fn shipped_in(dir: &Path, tree: Option<&Path>) -> Option<PathBuf> {
+    let near = [dir.join(LIST), dir.join("..").join("..").join(LIST)];
+    near.into_iter().chain(tree.map(Path::to_path_buf)).find(|p| p.is_file())
 }
 
 /// The pipelines folder the game keeps for `game` (its executable), as `run` takes it (on this base:
@@ -1652,14 +1656,14 @@ mod tests {
         let (bin, tree) = (root.join("pkg").join("a").join("bin"), root.join("tree").join(LIST));
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::create_dir_all(tree.parent().unwrap()).unwrap();
-        assert_eq!(shipped_in(&bin, &tree), None);
+        assert_eq!(shipped_in(&bin, Some(&tree)), None);
         std::fs::write(&tree, b"tree").unwrap();
-        assert_eq!(shipped_in(&bin, &tree), Some(tree.clone()));
+        assert_eq!(shipped_in(&bin, Some(&tree)), Some(tree.clone()));
         let up = bin.join("..").join("..").join(LIST);
         std::fs::write(&up, b"up").unwrap();
-        assert_eq!(shipped_in(&bin, &tree), Some(up));
+        assert_eq!(shipped_in(&bin, Some(&tree)), Some(up));
         std::fs::write(bin.join(LIST), b"beside").unwrap();
-        assert_eq!(shipped_in(&bin, &tree), Some(bin.join(LIST)));
+        assert_eq!(shipped_in(&bin, Some(&tree)), Some(bin.join(LIST)));
         let _ = std::fs::remove_dir_all(&root);
     }
 

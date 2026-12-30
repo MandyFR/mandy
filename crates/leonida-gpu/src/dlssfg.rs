@@ -545,9 +545,11 @@ pub(crate) fn takes_over() -> bool {
     can(Generator::Dlss) || can(Generator::Fsr)
 }
 
-/// What was asked for: none while held for OptiScaler ([`hold_for_optiscaler`]).
+/// What was asked for: none while held for OptiScaler ([`hold_for_optiscaler`]),
+/// 2x while neural rendering leaves an older card (`crate::dlssnr::apart`).
 fn asked() -> u32 {
-    held_count(HELD_FOR_OPTISCALER.load(Relaxed), ASKED.load(Relaxed))
+    let count = held_count(HELD_FOR_OPTISCALER.load(Relaxed), ASKED.load(Relaxed));
+    crate::dlssnr::apart::generated(count, matches!(ASKED_GENERATOR.load(Relaxed), 0 | 1), crate::frame::current())
 }
 
 /// The layer's frame generation is held off for the run: OptiScaler next to

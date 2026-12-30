@@ -1,4 +1,4 @@
-//! The native engine (docs/native-engine.md): the second engine, experimental, off unless the player chose it. leonida.exe
+//! The native engine (docs/native-engine.md): the second engine: the window picks it for the cards it is good on, else the player. leonida.exe
 //! plays with it when it is told [`SWITCH`], and starts the usual one with a reason when it cannot. Here: whether it is
 //! there, what it has made on this PC, and the lines leonida.exe says of it.
 
@@ -17,7 +17,7 @@ pub const SWITCH: &str = "LEONIDA_NATIVE";
 /// The program its game runs as, two below leonida.exe (`native/apps/game/src/play.rs`, `PROGRAM`).
 #[cfg(any(not(windows), test))]
 pub const GAME: &str = "leonida-native-game.exe";
-/// `LaunchOptions::engine` when the player chose it.
+/// `LaunchOptions::engine` when PLAY starts it.
 pub const NATIVE: &str = "native";
 /// Beside leonida.exe, the engine's own programs. The first is the one leonida.exe runs.
 pub const FILES: [&str; 4] =

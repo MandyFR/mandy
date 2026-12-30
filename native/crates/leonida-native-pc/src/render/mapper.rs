@@ -334,7 +334,7 @@ impl Mapper {
             self.call(&asked[n].buffer, asked[n].heap.as_ref(), &rows);
         }
         // SAFETY: our queue and fence.
-        let done = unsafe { self.queue.Signal(&self.fence, value) }.map_err(err("the mapping's signal"));
+        let done = unsafe { crate::d3d::signal(&self.queue, &self.fence, value) }.map_err(err("the mapping's signal"));
         self.told.store(value, Release);
         done
     }

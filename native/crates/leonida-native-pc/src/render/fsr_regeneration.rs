@@ -8,8 +8,8 @@
 //! From an earlier port (GPL-3.0-or-later), checked against AMD's `ffx_denoiser.h` 1.2.1. Nobody here has seen it run.
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
 
+use super::super::left::Left;
 use super::super::passes::{Is, Pass, plain, texture, turn};
 use super::super::recorder::Renderer;
 use super::super::rr;
@@ -223,6 +223,7 @@ impl Cleaner {
         let mut backend = Backend { header: alone(BACKEND), device: device.as_raw() };
         let mut create = Create { header: Header { kind: CREATE, next: &mut backend.header }, version: HEADERS, size, lights: LIGHTS, checkerboard: 0, flags: 0 };
         let mut made = std::ptr::null_mut();
+        let _makes = makes();
         // SAFETY: a chain of our descriptions, there for the call.
         match unsafe { (library.create)(&mut made, &mut create.header, std::ptr::null()) } {
             0 if !made.is_null() => Ok(Cleaner { library, made }),
@@ -268,8 +269,7 @@ impl Made {
 }
 
 /// Those nobody records with any more, which lists on their way may still use.
-static LEFT: Mutex<Vec<(Instant, Made)>> = Mutex::new(Vec::new());
-const GONE: Duration = Duration::from_secs(5);
+static LEFT: Left<Made> = Left::new("FSR Ray Regeneration");
 
 /// What the card's memory gives for `size`: AMD's own table has 226 bytes a point for four lights, of which two are asked for; ours are 72, the guides 26.
 fn weight(size: [u32; 2]) -> u64 {
@@ -369,9 +369,12 @@ pub(in super::super) struct Stage {
 
 /// Nobody records with these any more.
 pub(in super::super) fn leave(stage: Stage) {
-    let mut left = held(&LEFT);
-    left.retain(|(since, _)| since.elapsed() < GONE);
-    left.extend(stage.made.map(|made| (Instant::now(), made)));
+    LEFT.put(stage.made);
+}
+
+/// Those the card is through with go.
+pub(in super::super) fn sweep() {
+    drop(LEFT.done());
 }
 
 impl Stage {
@@ -380,6 +383,7 @@ impl Stage {
         if !on() {
             if self.made.is_some() || self.making.is_some() {
                 leave(std::mem::take(self));
+                rr::leave();
             }
             return None;
         }

@@ -365,12 +365,13 @@ fn cards_run_mesh_dispatches_with_the_plain_pipeline_between_them() {
     assert!(!ran.is_empty(), "no card with mesh shaders and enhanced barriers");
 }
 
-/// What a list took of its memory: each command by its kind, from the list's opening on, and nothing where none is cut.
+/// What a list took of its memory: each command by its kind, from the list's opening on, on every card, for the report of a
+/// lost one says it. A list is cut by it on Intel's alone.
 #[test]
-fn a_list_knows_its_weight_on_an_intel_card() {
+fn a_list_knows_its_weight_on_every_card() {
     use crate::barriers::weight;
     let (objects, buffers, mock) = (Objects::new(), Objects::new(), MockList::new());
-    let to: ID3D12Resource = buffers.get(0);
+    let (to, mesh): (ID3D12Resource, ID3D12PipelineState) = (buffers.get(0), objects.get(1));
     for noted in [false, true] {
         for rests in [false, true] {
             let mut r = mock.recorder(noted);
@@ -381,11 +382,17 @@ fn a_list_knows_its_weight_on_an_intel_card() {
                 r.CopyResource(&to, &to);
                 r.DrawInstanced(3, 1, 0, 0);
                 r.SetGraphicsRoot32BitConstants(0, 1, (&raw const noted).cast(), 0);
+                r.set_mesh_pipeline(&mesh);
+                r.DispatchMesh(1, 1, 1);
+                r.before_mesh_indirect();
+                r.ExecuteIndirect(&objects.get(2), 1, &to, 0, None, 0);
             }
             r.weighs(weight::BUILD);
-            let all = 2 * weight::COPY + weight::WORK + weight::BUILD;
-            assert_eq!(r.weight(), if rests { all } else { 0 }, "noted {noted}");
+            let all = 2 * weight::COPY + weight::WORK + weight::BUILD + weight::MESH_PIPELINE + 2 * weight::mesh();
+            assert_eq!((r.weight(), r.is_weighed()), (all, rests), "noted {noted}");
             closed(&r);
+            // (Closed, as it is while the card has it.)
+            assert_eq!(r.said(), format!("{}at least {all} units long, ", r.stood()), "noted {noted}, rests {rests}");
             r.opened();
             assert_eq!(r.weight(), 0);
             closed(&r);
@@ -395,9 +402,55 @@ fn a_list_knows_its_weight_on_an_intel_card() {
     drop(mock.taken());
 }
 
+/// A mesh dispatch takes the same room whoever says its sizes, the processor or the card; a compute dispatch read by the card stays a plain one.
+#[test]
+fn a_mesh_dispatch_the_card_reads_weighs_as_much_as_a_direct_one() {
+    use crate::barriers::weight;
+    let (objects, mock) = (Objects::new(), MockList::new());
+    for noted in [false, true] {
+        let mut r = mock.recorder(noted);
+        r.rest = Some(objects.get(0));
+        let since = |r: &Recorder, before: &mut u32| {
+            let more = r.weight() - *before;
+            *before = r.weight();
+            more
+        };
+        let mut before = 0;
+        // SAFETY: the mock's.
+        unsafe {
+            r.set_mesh_pipeline(&objects.get(1));
+            assert_eq!(since(&r, &mut before), weight::MESH_PIPELINE);
+            r.DispatchMesh(5, 1, 1);
+            let direct = since(&r, &mut before);
+            assert_eq!(direct, weight::mesh());
+            r.before_mesh_indirect();
+            r.ExecuteIndirect(&objects.get(2), 1, &objects.get(3), 0, None, 0);
+            assert_eq!(since(&r, &mut before), direct, "noted {noted}");
+            r.SetPipelineState(&objects.get(4));
+            since(&r, &mut before);
+            r.ExecuteIndirect(&objects.get(2), 1, &objects.get(3), 0, None, 0);
+            assert_eq!(since(&r, &mut before), weight::WORK, "noted {noted}");
+        }
+        closed(&r);
+        r.forget();
+    }
+    drop(mock.taken());
+}
+
 #[test]
 fn the_weight_of_a_mesh_dispatch_can_be_what_it_was() {
     use crate::barriers::weight::{MESH, mesh_for};
     let says = [None, Some("4"), Some(" 8 "), Some("0"), Some("99"), Some("x")];
     assert_eq!(says.map(mesh_for), [MESH, 4, 8, MESH, MESH, MESH]);
+}
+
+/// The driver keeps room for all an indirect call may ask for: at least what was measured, in units of 256 bytes.
+#[test]
+fn a_call_that_may_ask_for_more_weighs_more() {
+    use crate::barriers::weight::{MESH, WORK, further};
+    assert_eq!([further(false, 0), further(false, 1), further(true, 1)], [0; 3]);
+    assert!((WORK + further(false, 64)) * 256 >= 14_700);
+    assert!((MESH + further(true, 64)) * 256 >= 3_120);
+    assert!((MESH + further(true, 1024)) * 256 >= 32_768);
+    assert_eq!(further(false, u32::MAX), u32::MAX - 1);
 }

@@ -70,7 +70,11 @@ impl Lists for AtOnce {
             let number = self.next.fetch_add(1, Relaxed);
             self.open.lock().unwrap().insert(number, (a, Instant::now()));
             let list = self.told.clone().unwrap_or_else(|| list.cast().unwrap());
-            Ok(Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new(), aside: false, job: None, stood: Default::default() })
+            let mut open = Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new(), aside: false, job: None, stood: Default::default() };
+            if let Some(at) = super::super::stood::tests::AS_IF.get() {
+                super::super::stood::tests::as_if_marked(&mut open, at);
+            }
+            Ok(open)
         }
     }
     fn send(&self, open: Open, token: usize) {
@@ -762,6 +766,172 @@ fn the_card_notes_which_program_a_list_is_at() {
     }
 }
 
+/// The title's own clock, and ours at the end of a list whose parts are timed, are work of their own: a card that stops there is not said to stand at the
+/// program before.
+#[test]
+fn the_card_notes_a_clock_by_its_own_name() {
+    use super::super::stood;
+    let Some(_alone) = Gpu::alone() else { return };
+    let Some(gpu) = Gpu::seen() else { return };
+    let (all, list) = super::super::noted::tests::told(false, Duration::ZERO);
+    let Some(mut d) = Desk::with(gpu, "clocks", &[], &[], false, Some(list)) else { return };
+    clock::start(&d.gpu.device);
+    let q = d.m.take(0x60);
+    put(q + 0x58, RESULTS);
+    // SAFETY: the context is as the engine leaves it, and this is its thread; the query object has its answers where the engine's have them.
+    let pieces = unsafe {
+        assert!(d.rec.begin());
+        let open = d.rec.open.as_mut().expect("a list");
+        stood::tests::as_if_marked(open, 0x1000);
+        stood::goes_on_with_ours(open, clock::COPIES);
+        stood::is_next(open, false);
+        d.rec.tracker.memory();
+        d.rec.end_time(q, 3);
+        let open = d.rec.open.as_mut().expect("a list");
+        // (As it is where the parts of a list are timed.)
+        open.marks.push(clock::COPIES);
+        let pieces = stood::tests::pieces(open);
+        d.rec.end();
+        pieces
+    };
+    assert_eq!(pieces, ["copies", "the title's own clock"]);
+    assert_eq!(stood::tests::name_of_ours(stood::MEASURED), "our measurement of the list");
+    let kinds = |said: &String| ["marks", "barriers", "query ends", "queries", "close"].into_iter().find(|k| said.starts_with(k)).map(|k| if k == "marks" { said.clone() } else { k.to_owned() });
+    let order: Vec<String> = all.lock().unwrap().iter().filter_map(kinds).collect();
+    let note = |place: u32| format!("marks 1008={place:x} as 1");
+    let [barriers, asked, read] = ["barriers", "query ends", "queries"].map(str::to_owned);
+    let want = [note(1), barriers.clone(), note(2), asked.clone(), read.clone(), barriers, note(3), asked, read, "marks 1004=7 as 2".to_owned(), "close".to_owned()];
+    assert_eq!(order, want);
+}
+
+/// What a list was told of notes, of work and of its end.
+fn noted_in(all: &Mutex<Vec<String>>) -> Vec<String> {
+    let kinds = |said: &String| ["dispatch", "copy", "close"].into_iter().find(|kind| said.starts_with(kind)).map(str::to_owned);
+    all.lock().unwrap().iter().filter_map(|said| if said.starts_with("marks") { Some(said.clone()) } else { kinds(said) }).collect()
+}
+
+/// Our own pass right behind a dispatch brings its own waits: its note stands in front of them, or it would come with the next piece only.
+#[test]
+fn our_pass_behind_a_dispatch_is_noted_in_front_of_it() {
+    use super::super::stood;
+    let Some(_alone) = Gpu::alone() else { return };
+    let Some(gpu) = Gpu::seen() else { return };
+    let (all, list) = super::super::noted::tests::told(false, Duration::ZERO);
+    let Some(mut d) = Desk::with(gpu, "behind", &[], &[], false, Some(list)) else { return };
+    // SAFETY: the context is as the engine leaves it, and this is its thread; the list only writes down what it is told.
+    unsafe {
+        assert!(d.rec.begin());
+        stood::tests::as_if_marked(d.rec.open.as_mut().expect("a list"), 0x1000);
+        d.rec.behind(clock::DOTS, "dots", |list| list.Dispatch(1, 1, 1));
+    }
+    let open = d.rec.open.as_ref().expect("the same list");
+    assert_eq!((stood::tests::pieces(open), stood::tests::waited(open)), (vec!["dots taken out of traced fog"], vec![false]));
+    assert_eq!(noted_in(all), ["marks 1008=1 as 1", "dispatch"]);
+}
+
+/// Long work of ours that goes on in the next list has its name there too: a card that stops in it is not said to be at nothing.
+#[test]
+fn the_rest_of_long_work_has_its_name_in_the_next_list() {
+    use super::super::stood;
+    let Some(_alone) = Gpu::alone() else { return };
+    let Some(gpu) = Gpu::seen() else { return };
+    let (all, list) = super::super::noted::tests::told(false, Duration::ZERO);
+    let Some(mut d) = Desk::with(gpu, "rest", &[], &[], false, Some(list)) else { return };
+    d.rec.work_cut = 2 * COPY;
+    stood::tests::AS_IF.set(Some(0x1000));
+    // SAFETY: as above.
+    let pieces = unsafe {
+        assert!(d.rec.begin());
+        d.rec.mark(clock::COPIES, || "copies".into());
+        let mut list = d.rec.list();
+        d.rec.emit(&list);
+        let cut = (0..8).find(|_| d.rec.grows(&mut list, COPY).expect("a list for the rest"));
+        assert!(cut.is_some(), "it is cut");
+        stood::tests::pieces(d.rec.open.as_ref().expect("the next list"))
+    };
+    stood::tests::AS_IF.set(None);
+    assert_eq!(pieces, ["copies"]);
+    assert_eq!(noted_in(all), ["marks 1008=1 as 1", "marks 1004=7 as 2", "close", "marks 1008=1 as 1"]);
+}
+
+/// No mesh pipeline stands in front of a note, where none may stand in front of a barrier ([`mesh_rest`]).
+#[test]
+fn a_mesh_pipeline_goes_before_the_next_ones_note() {
+    use super::super::stood;
+    let Some(gpu) = Gpu::seen() else { return };
+    let (_all, list) = super::super::noted::tests::told(false, Duration::ZERO);
+    let Some(mut d) = Desk::with(gpu, "rests", &[], &[], false, Some(list)) else { return };
+    // SAFETY: as above.
+    assert!(unsafe { d.rec.begin() });
+    // (Every list begins with a barrier for all of memory.)
+    let list = d.rec.list();
+    d.rec.emit(&list);
+    stood::tests::as_if_marked(d.rec.open.as_mut().expect("a list"), 0x1000);
+    let due = |d: &mut Desk, mesh: bool| {
+        d.rec.mesh = mesh;
+        let is = d.rec.rests_for_draw();
+        d.rec.mesh = false;
+        is
+    };
+    assert!(!due(&mut d, true), "nothing comes in front of it");
+    stood::goes_on(d.rec.open.as_mut().expect("a list"), 20);
+    assert_eq!([true, false].map(|mesh| due(&mut d, mesh)), [true, false]);
+    stood::is_next(d.rec.open.as_mut().expect("a list"), false);
+    assert!(!due(&mut d, true), "noted");
+}
+
+/// The mark that a program is begun stands behind the barriers it waits at: in front of them the card would write it while it still stands at the work before,
+/// and the report would name a program that never ran.
+#[test]
+fn the_card_notes_a_program_behind_its_barriers() {
+    use super::super::stood;
+    let Some(_alone) = Gpu::alone() else { return };
+    let Some(gpu) = Gpu::seen() else { return };
+    let Some(code) = compiled("cs_6_6", "RWByteAddressBuffer o : register(u4, space1); [numthreads(1, 1, 1)] void main() { o.InterlockedAdd(0, 1); }") else { return };
+    let data = || Data { stage: COMPUTE, roots: [vec![], vec![], vec![ROOT_UAV]], ..Data::default() }.written();
+    let (a, b) = (0xa11a_0000_0000_0001, 0xa11a_0000_0000_0002);
+    let objects = [a, b].map(|hash| Object { programs: vec![(5, hash)], parts: vec![] });
+    let (all, list) = super::super::noted::tests::told(false, Duration::ZERO);
+    let Some(mut d) = Desk::with(gpu, "marks", &[(a, 3, 0, data(), code.clone()), (b, 3, 0, data(), code)], &objects, false, Some(list)) else { return };
+    let programs = [1usize, 2].map(|object| {
+        let program = d.m.take(0x130);
+        put(program + 0x108, [0xffu8; 4]);
+        put(program + 0x112, [ROOT_UAV, 1]);
+        put(program + 0x120, object);
+        program
+    });
+    d.set(Pipe::Compute.values().3, RESULTS);
+    // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+    unsafe {
+        assert!(d.rec.begin());
+        stood::tests::as_if_marked(d.rec.open.as_mut().expect("a list"), 0x1000);
+        // (Which program, and whether it waits for what was before it.)
+        for (program, waits) in [(0, true), (1, true), (1, true), (0, false)] {
+            if waits {
+                d.rec.tracker.memory();
+            }
+            d.set(at::PROGRAM, programs[program]);
+            d.rec.dispatch([1, 1, 1], None);
+        }
+        assert_eq!(stood::tests::waited(d.rec.open.as_ref().expect("a list")), [true, true, false], "the last one runs beside the one before it");
+        d.rec.end();
+    }
+    let kinds = |said: &String| ["marks", "barriers", "dispatch", "close"].into_iter().find(|kind| said.starts_with(kind)).map(|kind| if kind == "marks" { said.clone() } else { kind.to_owned() });
+    let order: Vec<String> = all.lock().unwrap().iter().filter_map(kinds).collect();
+    let note = |place: u32| format!("marks 1008={place:x} as 1");
+    let [barriers, dispatch] = ["barriers", "dispatch"].map(str::to_owned);
+    let want = vec![
+        vec![barriers.clone(), note(1), dispatch.clone()],
+        vec![barriers.clone(), note(2), dispatch.clone()],
+        // The same program again: nothing new to note.
+        vec![barriers.clone(), dispatch.clone()],
+        // One that waits for nothing: where it is.
+        vec![note(3), dispatch],
+        vec![barriers, "marks 1004=7 as 2".to_owned(), "close".to_owned()],
+    ];
+    assert_eq!(order, want.concat());
+}
+
 fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
     let data = Data {
         stage: COMPUTE,
@@ -1185,6 +1355,201 @@ fn a_row_that_a_dispatch_reads_ends() {
         }
     }
     d.quiet();
+}
+
+/// Ends the list and the frame, and begins the next.
+fn next_frame(d: &mut Desk) {
+    d.rec.end();
+    d.r.frame();
+    // SAFETY: the context's thread.
+    assert!(unsafe { d.rec.begin() });
+}
+
+/// What came of a run of views is known again by the tables it reads and by nothing else, and forgotten with whatever could make it another.
+#[test]
+fn a_run_is_known_by_the_tables_it_reads() {
+    let Some(mut d) = Desk::new("runs known", &[], &[]) else { return };
+    // Lasting records of views of numbers, each as the engine's device writes it.
+    let typed = [2, 1, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0, 0, 0, 8, 0, 0, 0];
+    let mut words = HashMap::new();
+    for (n, place) in [30u32, 32, 34, 36].into_iter().enumerate() {
+        let object = Name::of(api::buffer(HIGH + 0x1000 * (n as u64 + 1), 128));
+        words.insert(place, super::super::records::of_object(false, object, Some(&typed), place).expect("a record of the view"));
+        put(d.record(place), words[&place]);
+        // SAFETY: the record was just written.
+        unsafe { d.r.views.record(place, d.record(place) as u64) };
+    }
+    let lasting = |d: &Desk, place: u32| Cell { record: d.record(place) as u64, slot: place, lasting: true, ..EMPTY };
+    let table = |d: &Desk, places: &[u32], stamp: u64| Table { run: NONE, cells: places.iter().map(|&p| lasting(d, p)).collect(), stamp, ..Default::default() };
+    // SAFETY: the context's thread.
+    assert!(unsafe { d.rec.begin() });
+    d.rec.keeps_runs = true;
+    d.rec.tables[0][0] = table(&d, &[30, 32, 34], 5);
+    d.rec.tables[0][1] = table(&d, &[36, 30, 32], 6);
+    let views = [0u32, 1, 2].map(|e| Ask { entry: e, at: e as u16, slot: TABLE_A, how: Ask::SHIFT });
+    let reads = Reads::of(3, &views);
+    let as_they_are = Roots::at([TABLE_A, TABLE_B, 0xff, 0xff]);
+    // The run's place, and how many were copied, had been copied and were known since the last time.
+    let run = |d: &mut Desk, roots: &Roots| {
+        let before = [d.rec.tally.runs, d.rec.tally.runs_again, d.rec.tally.runs_kept];
+        // SAFETY: tables of lasting records, on the context's thread.
+        let (first, shifts) = unsafe { d.rec.run(0, roots, 3, &views, Some(&reads)) };
+        assert_eq!(shifts, 0);
+        let now = [d.rec.tally.runs, d.rec.tally.runs_again, d.rec.tally.runs_kept];
+        (first, [0, 1, 2].map(|i| now[i] - before[i]))
+    };
+    let (first, how) = run(&mut d, &as_they_are);
+    assert_eq!(how, [1, 0, 0]);
+    assert_eq!(run(&mut d, &as_they_are), (first, [0, 0, 1]));
+    // A table it does not read is another one; then its own is, with the same in it.
+    d.rec.tables[0][1].stamp = 7;
+    assert_eq!(run(&mut d, &as_they_are), (first, [0, 0, 1]));
+    d.rec.tables[0][0].stamp = 8;
+    assert_eq!(run(&mut d, &as_they_are), (first, [0, 1, 0]));
+    assert_eq!(run(&mut d, &as_they_are), (first, [0, 0, 1]));
+    // The two tables change places.
+    let changed = Roots::at([TABLE_B, TABLE_A, 0xff, 0xff]);
+    let (other, how) = run(&mut d, &changed);
+    assert!(other != first && how == [1, 0, 0]);
+    assert_eq!((run(&mut d, &changed), run(&mut d, &as_they_are)), ((other, [0, 0, 1]), (first, [0, 0, 1])));
+    // Textures went: copies from before may show one.
+    d.r.views.twins_changed(0x7000);
+    let (second, how) = run(&mut d, &as_they_are);
+    assert!(second != first && how == [1, 0, 0]);
+    // The next frame's copies are its own.
+    next_frame(&mut d);
+    let (third, how) = run(&mut d, &as_they_are);
+    assert!(third != second && how == [1, 0, 0]);
+    assert_eq!(run(&mut d, &as_they_are), (third, [0, 0, 1]));
+    // A place becomes the entry of a ready table with another's record: the table is the same, and shows another view. As long as it is one it is asked.
+    put(d.record(32), words[&36]);
+    // SAFETY: the record was just written.
+    unsafe { d.r.views.entry(32, d.record(32) as u64) };
+    assert_eq!(d.r.views.of(32), 36);
+    let (fourth, how) = run(&mut d, &as_they_are);
+    assert!(fourth != third && how == [1, 0, 0]);
+    assert_eq!(run(&mut d, &as_they_are), (fourth, [0, 1, 0]));
+    // It has a view of its own again.
+    put(d.record(32), words[&32]);
+    // SAFETY: as above.
+    unsafe { d.r.views.record(32, d.record(32) as u64) };
+    assert_eq!((run(&mut d, &as_they_are), run(&mut d, &as_they_are)), ((third, [0, 1, 0]), (third, [0, 0, 1])));
+    // A ready table is asked each time, and so is a run whose views lie in a row already, for one of them may wait for its texture.
+    d.rec.tables[0][0] = Table { run: 30, stamp: 1 << 40 | 30, ..Default::default() };
+    assert_eq!((run(&mut d, &as_they_are).1[2], run(&mut d, &as_they_are).1), (0, [0; 3]));
+    d.rec.tables[0][0] = table(&d, &[30, 31, 32], 9);
+    assert_eq!((run(&mut d, &as_they_are), run(&mut d, &as_they_are)), ((30, [0; 3]), (30, [0; 3])));
+    // Switched off, everything is.
+    d.rec.keeps_runs = false;
+    d.rec.tables[0][0] = table(&d, &[30, 32, 34], 5);
+    assert_eq!((run(&mut d, &as_they_are).1[2], run(&mut d, &as_they_are).1), (0, [0, 1, 0]));
+    d.quiet();
+}
+
+/// A view that draws bring themselves is made once a frame, for whichever table wants it, and anew as soon as it could show something else.
+#[test]
+fn a_view_draws_bring_themselves_is_made_once_a_frame() {
+    use super::super::records::{NOWHERE, Shapes, of_object, placed};
+    const FAR: u64 = 0x7_0000_0000;
+    let Some(mut d) = Desk::new("views once", &[], &[]) else { return };
+    crate::system::pieces::open_with(&d.gpu.device).expect("pieces of memory");
+    let piece = crate::system::pieces::new(1 << 20, 0).expect("a piece of memory") as u64;
+    d.r.space.show(piece, 4096, Wants::Perhaps).expect("shown");
+    // A view of numbers in memory without an object, from a record that was written to no place first, or to one.
+    let view = |d: &mut Desk, address: u64, count: u32, unordered: bool, origin: u32| {
+        let mut desc = [0u32; 16];
+        (desc[0], desc[1], desc[2], desc[6]) = (2, 1, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, count);
+        if unordered {
+            (desc[2], desc[4], desc[6]) = (0, count, 0);
+        }
+        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        d.m.of(placed(&Shapes::new(0), unordered, &resource, &desc, origin).expect("a record of the view")) as u64
+    };
+    let table = |records: &[u64]| Table { run: NONE, cells: records.iter().map(|&record| Cell { record, known: false, ..EMPTY }).collect(), stamp: 1, ..Default::default() };
+    // SAFETY: records of this test's, on the context's thread (as everywhere below).
+    let slot = |d: &mut Desk, i: usize, entry: u32| unsafe { d.rec.slot_of(0, i, entry) };
+    let (one, again, from_a_place) = (view(&mut d, piece, 16, false, NOWHERE), view(&mut d, piece, 16, false, NOWHERE), view(&mut d, piece, 16, false, 42));
+    // SAFETY: the context's thread.
+    assert!(unsafe { d.rec.begin() });
+    (d.rec.once, d.rec.apart) = (true, true);
+    d.rec.tables[0][0] = table(&[one, again, one, one, one]);
+    d.rec.tables[0][1] = table(&[from_a_place, one]);
+    let first = slot(&mut d, 0, 0);
+    let used = d.rec.ring.1;
+    assert_eq!([(0, 0), (0, 1), (1, 0)].map(|(i, e)| slot(&mut d, i, e)), [first; 3]);
+    assert_eq!((d.rec.ring.1, d.rec.tally.own_views, d.rec.tally.own_again), (used, 1, 2));
+    // What the cells say is what the first one's says.
+    let cells = [&d.rec.tables[0][0].cells[0], &d.rec.tables[0][0].cells[1], &d.rec.tables[0][1].cells[0]].map(|c| (c.slot, c.short, c.va, c.known));
+    assert_eq!(cells, [(first, 0, d.r.space.va(piece), true); 3]);
+    // Both tables have it copied into a run: it is written once where runs are copied from, for one that comes later too.
+    // SAFETY: as above.
+    let copied = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(i, e)| unsafe { d.rec.slot_to_copy(0, i, e) });
+    assert_eq!((copied, d.rec.tally.own_copied), ([first; 4], 1));
+    // Another view of the same bytes is another.
+    let others = [view(&mut d, piece, 8, false, NOWHERE), view(&mut d, piece + 16, 16, false, NOWHERE), view(&mut d, piece, 16, true, NOWHERE)];
+    d.rec.tables[0][1] = table(&others);
+    let mut all: Vec<u32> = (0..3).map(|e| slot(&mut d, 1, e)).chain([first]).collect();
+    all.sort_unstable();
+    all.dedup();
+    assert_eq!(all.len(), 4);
+    // In the middle of the list the bytes become the card's own memory: nobody is given the view of the title's any more.
+    let before = d.r.views.va(first);
+    assert_eq!(d.r.space.hold(piece, 4096), Ok(true));
+    let second = slot(&mut d, 0, 2);
+    assert!(second != first && d.r.views.va(first) == before && d.r.views.va(second) == d.r.space.va(piece) && d.r.space.va(piece) != before);
+    assert_eq!(slot(&mut d, 0, 3), second);
+    // Memory goes somewhere, and so does a texture from under the views.
+    d.r.space.hold(FAR, 64).expect("memory");
+    d.r.space.let_go(FAR, 64);
+    (0..12).for_each(|_| d.r.space.frame());
+    let third = slot(&mut d, 0, 4);
+    assert_ne!(third, second);
+    d.r.views.twins_changed(0x7000);
+    d.rec.tables[0][1] = table(&[one]);
+    let fourth = slot(&mut d, 1, 0);
+    assert!(fourth != third && fourth != second);
+    // Constants by where they lie and how many slots of 256 bytes they take.
+    let va = d.r.space.va(HIGH);
+    let constants = [(va, 100), (va, 256), (va, 512), (va + 256, 100)].map(|(va, size)| d.rec.slot_of_constants(va, size));
+    assert!(constants[0] == constants[1] && constants[1] != constants[2] && constants[0] != constants[3] && constants[2] != constants[3]);
+    // The next frame's are its own.
+    next_frame(&mut d);
+    assert!(d.rec.own.is_empty() && d.rec.own_constants.is_empty() && d.rec.decoded.is_empty());
+    d.rec.tables[0][0] = table(&[one, one]);
+    let fifth = slot(&mut d, 0, 0);
+    assert!(![first, second, third, fourth].contains(&fifth) && slot(&mut d, 0, 1) == fifth && !constants.contains(&d.rec.slot_of_constants(va, 100)));
+    // A texture nothing was done with yet shows nothing, and itself as soon as something is; a record that says nothing is asked each time as well.
+    let (_, object, shape) = d.texture(28, TARGET, 1, false, 0x8_1000_0000);
+    let unborn = d.m.of(of_object(false, Name::of(object), None, NOWHERE).expect("a record of the view")) as u64;
+    let nothing = d.m.of([0u32; 8]) as u64;
+    d.rec.tables[0][0] = table(&[unborn, unborn, nothing, nothing]);
+    let known = d.rec.own.len();
+    let nobody = slot(&mut d, 0, 0);
+    assert!(d.r.textures.of(object, &shape).is_some());
+    let born = slot(&mut d, 0, 1);
+    assert!(born != nobody && slot(&mut d, 0, 2) != slot(&mut d, 0, 3));
+    assert_eq!((d.rec.own.len(), known), (1, 1));
+    // Switched off, each has its own.
+    d.rec.once = false;
+    d.rec.tables[0][0] = table(&[one, one]);
+    assert!(slot(&mut d, 0, 0) != slot(&mut d, 0, 1) && d.rec.slot_of_constants(va, 100) != d.rec.slot_of_constants(va, 100));
+    d.rec.end();
+    d.quiet();
+    // Where there is no memory the view shows none, and is not kept: some may come. (Direct3D's own layer may have a word on the attempt.)
+    // SAFETY: the context's thread.
+    assert!(unsafe { d.rec.begin() });
+    d.rec.once = true;
+    let nowhere = view(&mut d, 0x7_8000_0000, 16, false, NOWHERE);
+    d.rec.tables[0][0] = table(&[nowhere, nowhere]);
+    let known = d.rec.own.len();
+    assert!(slot(&mut d, 0, 0) != slot(&mut d, 0, 1) && d.rec.own.len() == known);
+    d.r.space.hold(0x7_8000_0000, 4096).expect("memory");
+    d.rec.tables[0][0] = table(&[nowhere, nowhere]);
+    assert_eq!(slot(&mut d, 0, 0), slot(&mut d, 0, 1));
+    assert_eq!(d.rec.own.len(), known + 1);
+    d.rec.end();
 }
 
 /// Where a buffer lies on the card is kept from draw to draw, and asked again when memory went or is other memory.
@@ -2163,6 +2528,90 @@ fn the_titles_processor_finds_what_the_card_wrote() {
     drop(d);
     // SAFETY: our own allocation, which nothing uses any more.
     unsafe { VirtualFree(own as *mut _, 0, MEM_RELEASE) }.expect("freed");
+}
+
+/// The phone's photo is an item of the engine's. Where targets rest packed (AMD's cards), its level alone is unpacked for the copy, and packed again.
+#[test]
+fn a_photo_is_unpacked_before_the_processor_reads_it() {
+    use windows::Win32::System::Memory::*;
+    for near in [false, true] {
+        let mut card = super::super::layouts::tests::Follower::new();
+        let Some(gpu) = Gpu::get() else { return };
+        let Some(mut d) = Desk::with(gpu, "a photo", &[], &[], near, Some(card.list.clone())) else { return };
+        // SAFETY: memory of our own, given back below.
+        let own = unsafe { VirtualAlloc(None, 1 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(own, 0);
+        let (photo, api, shape) = d.texture(28, TARGET, 2, false, 0x9_0000_0000);
+        let t = d.r.textures.of(api, &shape).expect("a target");
+        assert_eq!(t.near, near);
+        card.has_new("photo", &t);
+        let item = d.m.take(0x60);
+        put(item + 0x18, (own + 16).next_multiple_of(512));
+        put(item + 0x24, 2048u32);
+        put(item + 0x30, photo);
+        put(item + 0x40, [1u32, 0]);
+        put(item + 0x50, own + 16);
+        put(item + 0x58, 512u32);
+        // SAFETY: the context's thread, a list that only writes down what it is told, and an item as the engine's.
+        unsafe { d.rec.copy_item(item) };
+        d.rec.end();
+        assert_eq!(d.r.textures.counts.rows.load(Relaxed), 1, "{}", d.r.line());
+        card.follow();
+        assert_eq!(card.wrong, Vec::<String>::new(), "near: {near}");
+        let [packed, open] = [D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON, D3D12_BARRIER_LAYOUT_COMMON].map(|l| l.0 as u64);
+        assert_eq!(card.lies("photo"), [if near { packed } else { open }; 2]);
+        let turns = |calls: &[String]| {
+            let (level, opens, closes) = ("photo [[1, 1], [0, 1], [0, 1]]", format!("/{packed:x} -> "), format!("/{open:x}"));
+            calls.iter().filter(|c| c.contains(level)).map(|c| c.contains(&opens) && c.ends_with(&closes)).collect::<Vec<_>>()
+        };
+        let once = if near { vec![true, false] } else { Vec::new() };
+        assert_eq!(turns(&card.calls), once, "near: {near}: {:?}", card.calls);
+
+        // And where the engine copies the level into a texture of rows.
+        const FAR: u64 = 0x7_0000_0000;
+        d.r.space.hold(FAR, 1 << 20).expect("memory");
+        card.calls.clear();
+        // SAFETY: the context's thread, as above.
+        assert!(unsafe { d.rec.begin() });
+        let (rows, ..) = d.texture(28, 0, 2, true, FAR);
+        let (to, from) = (d.end(0, rows, [0; 2], [0; 6], 1), d.end(0, photo, [0; 2], [0; 6], 1));
+        d.copy(to, from);
+        d.rec.end();
+        card.follow();
+        assert_eq!((card.wrong.len(), turns(&card.calls)), (0, once), "near: {near}: {:?}", card.calls);
+        assert_eq!(card.lies("photo"), [if near { packed } else { open }; 2]);
+        d.quiet();
+        drop(d);
+        // SAFETY: our own allocation, which nothing uses any more.
+        unsafe { VirtualFree(own as *mut _, 0, MEM_RELEASE) }.expect("freed");
+    }
+}
+
+/// As the photo: an old picture that leaves a full card for the PC's memory is unpacked for the way.
+#[test]
+fn an_old_picture_is_unpacked_before_it_leaves_the_card() {
+    use super::super::{asleep::Beds, card, stale};
+    for near in [false, true] {
+        let mut follows = super::super::layouts::tests::Follower::new();
+        let Some(gpu) = Gpu::get() else { return };
+        let Some(mut d) = Desk::with(gpu, "asleep, unpacked", &[], &[], near, Some(follows.list.clone())) else { return };
+        let shape = |width: u32, height: u32| [3, 0, 0, 0, width, 0, height, 1 | 1 << 16, 87, 1, 0, 0, TARGET, 0];
+        let now = 10 * stale::OLD;
+        let frame: Vec<_> = (0..8).map(|n| d.r.textures.of(0xa000 + n, &shape(1280, 720)).expect("a texture")).collect();
+        frame.iter().for_each(|t| t.used.was(now));
+        let old = d.r.textures.of(0xb000, &shape(2560, 1440)).expect("a texture");
+        follows.has_new("old", &old);
+        old.used.was(now - stale::OLD);
+        card::TEST_SHORT.set(Some((true, 8 << 30)));
+        // SAFETY: the test's context, with nothing open; all that is copied lives on.
+        unsafe { Beds::default().frame_at(&mut d.rec, now) };
+        card::TEST_SHORT.set(None);
+        follows.follow();
+        assert_eq!(follows.wrong, Vec::<String>::new(), "near: {near}");
+        assert_eq!(follows.calls.iter().filter(|c| c.contains("old all")).count(), if near { 2 } else { 0 }, "near: {near}: {:?}", follows.calls);
+        assert_eq!(old.used.last(), now - stale::OLD, "it is only read");
+        d.quiet();
+    }
 }
 
 #[path = "device_tests.rs"]

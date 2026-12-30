@@ -1,4 +1,4 @@
-//! What the player is asked before the game ends, once its pause menu's row « Quit game » is confirmed: save and quit
+//! What the player is asked before the game ends, once its pause menu's row « Save & quit » is confirmed: save and quit
 //! (the picked one), quit without saving, or stay. It stands over the pause menu, which stays open under it, and it
 //! takes the keys, the pad and the mouse as the settings menu does. What is done then is [`crate::leaving`]'s.
 //!

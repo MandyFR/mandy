@@ -505,7 +505,8 @@ fn a_card_that_stays_lost_has_an_end() {
     use std::os::windows::process::ExitStatusExt as _;
     let ended = |code: u32| ExitStatus::from_raw(code);
     assert!([CARD_LOST, filling::NO_MEMORY, filling::NONE_LEFT, 0xc000_0005].into_iter().all(|code| crashed(ended(code))));
-    assert!(![0, 1, 0xc000_013a].into_iter().any(|code| crashed(ended(code))));
+    assert!([3, 0x8000_0003].into_iter().all(|code| crashed(ended(code))), "a compiler that gave up");
+    assert!(![0, 1, 2, 4, 101, 0x8000_0004, 0xc000_013a].into_iter().any(|code| crashed(ended(code))));
     let far = |made| Far { looked: 100, missing: 100, made, ..Far::default() };
     // None made, and nothing found out; or one more on the list each time. (For a lost card one goes there only when the card is well behind it.)
     let goes_on = |code: u32, finds: bool| {

@@ -4,7 +4,7 @@ import { gameSaid, wrongBuild } from './gameSaid'
 
 const card = (what: string, cards: string) =>
   `the graphics card of this PC cannot run the game: ${what}. Update the graphics driver first: an old one hides what a ` +
-  'card can do. The game needs an NVIDIA RTX 20, an AMD RX 6000, an Intel Arc or a newer card. This PC: ' +
+  'card can do. The game needs an NVIDIA RTX 20, an AMD RX 6000, an Intel Arc B or a newer card. This PC: ' +
   `${cards}.`
 const NOTHING = ' Nothing was prepared. (LEONIDA_ANY_BUILD=1 goes on all the same.)'
 const OTHER =
@@ -24,11 +24,21 @@ describe('what the game gave up with', () => {
     const line = card('it has no mesh shaders (SM 6.6)', 'A card, driver 530.00; Another card, driver not known')
     expect(gameSaid(line)).toBe(
       "This PC's graphics card cannot run the game: it has no mesh shaders (SM 6.6). Update the graphics driver first: " +
-        'an old one hides what a card can do. The game needs an NVIDIA RTX 20, an AMD RX 6000, an Intel Arc or a newer ' +
+        'an old one hides what a card can do. The game needs an NVIDIA RTX 20, an AMD RX 6000, an Intel Arc B or a newer ' +
         'card. This PC: A card (driver 530.00) · Another card.',
     )
     i18n.setLang('fr')
     expect(gameSaid(line)).toMatch(/il lui manque mesh shaders \(SM 6\.6\)\. .*Ce PC\s: A card \(pilote 530\.00\)/)
+  })
+
+  test('an Arc of the A series is told in every language that it takes an Arc B', () => {
+    const now = card('it has no SV_Barycentrics', 'Intel(R) Arc(TM) A750 Graphics, driver 32.0.101.9261')
+    // A game of before says that any Arc will do.
+    for (const line of [now, now.replace('Intel Arc B', 'Intel Arc')])
+      for (const lang of LANGS) {
+        i18n.setLang(lang)
+        expect(gameSaid(line)).toContain('Intel Arc B')
+      }
   })
 
   test('each thing a card can lack is said in the language', () => {

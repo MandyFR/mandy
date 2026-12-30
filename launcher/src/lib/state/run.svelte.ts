@@ -345,7 +345,7 @@ export class RunStore {
           this.#deps.askMetal(() => void (kind === 'play' ? this.play() : this.prepare()))
           return
         }
-        const native = kind === 'play' && this.#deps.config().launch.engine === 'native'
+        const native = this.#deps.config().launch.engine === 'native'
         // The first question the player did not answer yet.
         const question = startQuestions(check, kind, this.#deps.config().paths.gameDir, native).find(
           ({ about, forGood }) => !this.#accepted.includes(about) && !(forGood && acceptedForGood(about)),

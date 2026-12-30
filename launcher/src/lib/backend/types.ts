@@ -83,8 +83,10 @@ export interface Paths {
 }
 
 export interface LaunchOptions {
-  /** `usual`, or `native`: the second engine, experimental, which only the player's own choice turns on. */
+  /** `usual`, or `native`: the second engine. */
   engine: string
+  /** The player chose the engine. Until then it is picked by the card (`nativeByDefault`). */
+  engineChosen: boolean
   console: string
   resolution: string
   streamBudget: number | null

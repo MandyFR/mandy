@@ -23,6 +23,8 @@ pub(crate) struct Slot {
     pub(super) shift: AtomicU8,
     /// Whether it waits for a texture of the files (`COMING` and its like in `views.rs`). Whoever writes one has [`super::places::Places::making`] of the slot.
     pub(super) waits: AtomicU8,
+    /// Whether the engine wrote the place of this number as an entry of a ready table: such a place may name another slot in the next moment.
+    pub(super) ready: AtomicU8,
 }
 
 const _: () = assert!(size_of::<Slot>() == 32);
@@ -36,6 +38,7 @@ pub(crate) fn slots(count: u32) -> std::sync::Arc<[Slot]> {
         stride: AtomicU32::new(UNSAID),
         shift: AtomicU8::new(0),
         waits: AtomicU8::new(0),
+        ready: AtomicU8::new(0),
     };
     (0..count).map(slot).collect()
 }

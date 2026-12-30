@@ -47,7 +47,7 @@ use super::leave_out;
 use super::pack::{Code, Pack};
 use super::plan::{Plan, Source};
 use super::slow::{self, On};
-use super::{depth16, joined, rectangles, rootsig, sampler_places, values};
+use super::{by_depth, depth16, joined, rectangles, rootsig, sampler_places, values};
 
 /// shaders/quad_mask.hlsl, as its header says how.
 pub const QUAD_MASK_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quad_mask.dxil"));
@@ -864,7 +864,11 @@ impl Shared {
 
     /// What a pipeline reads, and what it is made of.
     fn recipe(&self, of: &Pipeline, quad: bool) -> Result<(Arc<Plan>, Recipe), String> {
-        let programs = Programs::of(&self.pack, of, quad)?;
+        let mut programs = Programs::of(&self.pack, of, quad)?;
+        let thinner = plain_raster(of);
+        let held = of.graphics.as_ref().filter(|_| masks_are_held()).and_then(|g| with_masks_held(&g.blend, &g.targets));
+        let mut state = of.graphics.as_ref().map(|g| self.state_of(g, held.as_ref().unwrap_or(&g.blend), quad, thinner));
+        let by_depth = by_depth::spare(&self.pack, &mut programs, state.as_mut());
         let inputs = programs.first.stage == Stage::Vertex && of.graphics.as_ref().is_some_and(|g| !g.inputs.is_empty());
         let mut stages = vec![(programs.first.stage, &*programs.first.bindings)];
         match &programs.pixel {
@@ -874,7 +878,6 @@ impl Shared {
         }
         let rootsig::Signature { bytes, plan } = rootsig::build(&stages, inputs, constants_end(of.compute)).map_err(|e| self.wrong(&programs, e))?;
         let mut name = compiled::name(compiled::name(NAMELESS, &key(of, quad)), &bytes);
-        let thinner = plain_raster(of);
         if thinner {
             // (Another pipeline than the one that may lie on disk under the engine's name.)
             name = compiled::name(name, b"plain raster");
@@ -882,9 +885,11 @@ impl Shared {
         if of.graphics.as_ref().is_some_and(|g| depth16::changes(g.depth_format.0 as u32)) {
             name = compiled::name(name, b"wide depth");
         }
-        let held = of.graphics.as_ref().filter(|_| masks_are_held()).and_then(|g| with_masks_held(&g.blend, &g.targets));
         if held.is_some() {
             name = compiled::name(name, b"masks held");
+        }
+        if by_depth {
+            name = compiled::name(name, b"by depth");
         }
         let (signature, plan) = self.signature(bytes, plan)?;
         let rectangles = if of.graphics.as_ref().is_some_and(|g| g.topology == TOPOLOGY_RECTANGLES) { Rectangles::GeometryStage } else { Rectangles::No };
@@ -892,7 +897,7 @@ impl Shared {
         if !lasting && !self.said.swap(true, Ordering::AcqRel) {
             tracing::warn!("PC renderer: {programs}: a sampler that is not in the list; such pipelines are compiled anew in every run");
         }
-        Ok((plan, Recipe { signature, programs, rectangles, graphics: of.graphics.as_ref().map(|g| self.state_of(g, held.as_ref().unwrap_or(&g.blend), quad, thinner)), name, lasting }))
+        Ok((plan, Recipe { signature, programs, rectangles, graphics: state, name, lasting }))
     }
 
     fn wrong(&self, programs: &Programs, why: impl std::fmt::Display) -> String {
@@ -1095,23 +1100,23 @@ pub(super) fn blob(state: &ID3D12PipelineState) -> Option<Vec<u8>> {
 }
 
 /// One program of a pipeline.
-struct Shader {
-    stage: Stage,
-    hash: u64,
-    code: Code,
+pub(super) struct Shader {
+    pub(super) stage: Stage,
+    pub(super) hash: u64,
+    pub(super) code: Code,
     bindings: Arc<Bindings>,
 }
 
-enum Pixel {
+pub(super) enum Pixel {
     None,
     Of(Shader),
     /// [`QUAD_MASK_SHADER`].
     MaskAlone,
 }
 
-struct Programs {
-    first: Shader,
-    pixel: Pixel,
+pub(super) struct Programs {
+    pub(super) first: Shader,
+    pub(super) pixel: Pixel,
 }
 
 /// The pass that notes where breakable glass is see-through, before it is drawn. On AMD's RX 6000 and 9000 cards it brings the driver down or stops the
@@ -1207,7 +1212,7 @@ impl std::fmt::Display for Programs {
 }
 
 impl Programs {
-    fn of(pack: &Pack, p: &Pipeline, quad: bool) -> Result<Self, String> {
+    pub(super) fn of(pack: &Pack, p: &Pipeline, quad: bool) -> Result<Self, String> {
         let (stage, hash) = match (p.compute, p.mesh, p.vertex) {
             (Some(h), None, None) if p.pixel.is_none() => (Stage::Compute, h),
             (None, Some(h), None) if p.graphics.is_some() => (Stage::Mesh, h),

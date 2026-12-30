@@ -1,9 +1,10 @@
 import type { Commands } from '../backend/commands'
-import type { Config, NativeEngine } from '../backend/types'
+import type { Config, Hardware, NativeEngine } from '../backend/types'
+import { nativeByDefault } from '../settings/rules'
 import { onMac } from '../util'
 import type { SettingsStore } from './settings.svelte'
 
-/** `LaunchOptions.engine`: the usual engine, or the native one (experimental). */
+/** `LaunchOptions.engine`: the usual engine, or the native one. */
 export const NATIVE = 'native'
 export const USUAL = 'usual'
 
@@ -13,8 +14,9 @@ export interface EngineDeps {
 }
 
 /**
- * Which engine PLAY starts. The native one is turned on by the player alone, and only after the box that says what it
- * lacks, what its first start costs and where the saves are kept (`asking`, `NativePrompt.svelte`).
+ * Which engine PLAY starts. Until the player chooses, the native one on the cards it is good on (`settle`), else the
+ * usual one. Turned on by hand, it goes on after the box that says what it lacks, what its first start costs and where
+ * the saves are kept (`asking`, `NativePrompt.svelte`).
  */
 export class EngineStore {
   /** What is known of the native engine on this PC; null until it was looked for. */
@@ -35,6 +37,21 @@ export class EngineStore {
   /** The window says that the native engine is chosen: not on a Mac, where there is no other. */
   get marked(): boolean {
     return this.native && !onMac()
+  }
+
+  /** It was picked for the card, not by the player. */
+  get picked(): boolean {
+    return this.native && !this.#deps.settings.config.launch.engineChosen
+  }
+
+  /**
+   * Picks the native engine for a card it is good on, while the player has chosen none. Where it left something on this PC
+   * already, the engine there is now is the player's: who went back to the usual one stays there.
+   */
+  settle(hardware: Hardware | null): void {
+    if (this.#deps.settings.config.launch.engineChosen || !this.#known?.there) return
+    if (this.made > 0) this.#deps.settings.setLaunch('engineChosen', true)
+    else if (!this.native && nativeByDefault(hardware)) this.#deps.settings.setLaunch('engine', NATIVE)
   }
 
   /** The choice is shown: its programs are there, or it was chosen while they were. A Mac has no other engine. */
@@ -96,6 +113,8 @@ export class EngineStore {
   }
 
   #set(engine: string): void {
-    if (this.#deps.settings.config.launch.engine !== engine) this.#deps.settings.setLaunch('engine', engine)
+    const { launch } = this.#deps.settings.config
+    if (!launch.engineChosen) this.#deps.settings.setLaunch('engineChosen', true)
+    if (launch.engine !== engine) this.#deps.settings.setLaunch('engine', engine)
   }
 }

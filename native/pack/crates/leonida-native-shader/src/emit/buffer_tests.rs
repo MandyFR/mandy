@@ -3634,6 +3634,62 @@ pub(super) mod gpu {
         }
     }
 
+    /// In one program of an Intel card a wave adds to a buffer once for each place; an addition whose old value is read, any other atomic, any other program
+    /// and any other card's are what they were.
+    #[test]
+    fn a_wave_adds_together_in_one_program_of_an_intel_card() {
+        use super::super::{BINNED_RAYS, TEST_INTEL};
+        if std::env::var_os("LEONIDA_NATIVE_SHADER_JOINED_ADDITIONS").is_some() {
+            return;
+        }
+        const ADD: u8 = 0x32;
+        let made = |intel, program, op, reads| {
+            let _program = super::super::by_hash::enter_hash(program);
+            let mut body = vec![vop1(0x001, 5, 128), vop1(0x001, 0, 135), vop1(0x001, 1, 131)];
+            body.extend(buffer_atomic(op, 0, 5, 8, false, reads));
+            TEST_INTEL.set(Some(intel));
+            let (shader, ops) = super::super::shader::recording(|| build_cs(&body, false));
+            TEST_INTEL.set(None);
+            let of_waves: Vec<_> = ops.into_iter().filter(|o| o.starts_with("wave") || o.starts_with("atomic")).collect();
+            (shader.dxil, of_waves)
+        };
+        let (dxil, joined) = made(true, BINNED_RAYS, ADD, false);
+        assert_eq!(joined, ["waveReadLaneFirst.i32", "waveActiveOp.i32", "waveIsFirstLane", "atomicBinOp.i32"]);
+        super::super::validator::Validator::load(None).unwrap().validate(&mut dxil.clone()).unwrap();
+        for (program, op, reads) in [(BINNED_RAYS, ADD, true), (BINNED_RAYS, 0x3a, false), (BINNED_RAYS, 0x31, false), (BINNED_RAYS + 1, ADD, false)] {
+            assert_eq!(made(true, program, op, reads).1.len(), 1, "{program:#x} {op:#x} {reads}");
+        }
+        let other = made(false, BINNED_RAYS, ADD, false);
+        assert!(other.1.len() == 1 && other == made(false, 1, ADD, false), "another card's");
+    }
+
+    /// On an RX 9000 card the programs of the list ask for 64 lanes, in groups that fill such waves; no other program does, nor any on another card.
+    #[test]
+    fn some_programs_ask_for_whole_waves_on_an_rx_9000_alone() {
+        use super::super::{Radeon, TEST_RADEON, WHOLE_WAVE_PROGRAMS, whole_waves};
+        if std::env::var_os("LEONIDA_NATIVE_SHADER_WHOLE_WAVES").is_some() || lower::host_uses_wave32() {
+            return;
+        }
+        let mut once = WHOLE_WAVE_PROGRAMS.to_vec();
+        once.sort_unstable();
+        once.dedup();
+        assert_eq!(once.len(), WHOLE_WAVE_PROGRAMS.len());
+        for card in [None, Some(Radeon::Rdna2), Some(Radeon::Rdna3), Some(Radeon::Later)] {
+            TEST_RADEON.set(card);
+            let said = (WHOLE_WAVE_PROGRAMS.into_iter().all(whole_waves), whole_waves(1));
+            let width = |hash: u64, threads| {
+                let _program = super::super::by_hash::enter_hash(hash);
+                let mut asked = None;
+                build_cs_full(&[], false, threads, true, false, 0, None, |l| asked = l.wave_size);
+                asked
+            };
+            let widths = [width(WHOLE_WAVE_PROGRAMS[0], [8, 8, 1]), width(WHOLE_WAVE_PROGRAMS[0], [8, 4, 1]), width(1, [8, 8, 1])];
+            TEST_RADEON.set(None);
+            assert_eq!(widths, [(card == Some(Radeon::Later)).then_some(64), None, None], "{card:?}");
+            assert_eq!(said, (card == Some(Radeon::Later), false), "{card:?}");
+        }
+    }
+
     /// Which way a count goes by the view's mark: where it is one of whole numbers the typed one of its sign, else the raw one. (No run on the cards here
     /// tells them apart: they take a raw count through a typed view as well.)
     #[test]
