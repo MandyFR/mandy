@@ -3957,6 +3957,10 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     let (indices, vertices) = (r(g + 24)?, r(g + 28)?);
     let (ib, vb) = (r64(g + 32)?, r64(g + 40)?);
     let stride_word = r64(g + 48)?;
+    // Indices with no vertex to name: a geometry of no triangles, whose place among the others
+    // stays. (Adapted from a GPL-3.0-or-later port, native/NOTICE.md.)
+    let (index_format, indices) =
+        if vertices == 0 && matches!(index_format, 42 | 53 | 57) { (0, 0) } else { (index_format, indices) };
     // The console's stride is the low 15 bits; bit 15 swaps corners 0 and 2 of a packed
     // index buffer's triangles.
     let stride = stride_word & 0x7FFF;
@@ -3973,7 +3977,8 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
         (DXGI_FORMAT(vertex_format as i32), stride)
     };
     let (index_host, count_host) = match index_format {
-        0 => (DXGI_FORMAT_UNKNOWN, indices),
+        // (D3D12 wants no count without an index buffer: the title's field may hold one.)
+        0 => (DXGI_FORMAT_UNKNOWN, 0),
         57 | 42 => (DXGI_FORMAT(index_format as i32), indices),
         53 => (DXGI_FORMAT_R16_UINT, indices / 3 * 3),
         _ => return Err(Refusal::IndexFormat),
@@ -4446,6 +4451,27 @@ mod one_read_tests {
         assert_eq!(next_scratch(&sorted, true, 0x3000), Some(0x5000), "past both at the same address");
         assert_eq!(next_scratch(&sorted, true, 0x9000), None);
         assert_eq!(next_scratch(&[], true, 0x9000), None);
+    }
+
+    #[test]
+    fn a_geometrys_index_count_agrees_with_its_buffers() {
+        // A description of the title's: format 6 vertices of 12 bytes, both buffers named.
+        let described = |index_format: u64, indices: u64, vertices: u64| {
+            let words = [0u64, 0, index_format | 6 << 32, indices | vertices << 32, 0x2000, 0x4000, 12];
+            let d = super::describe(words.as_ptr() as u64, 0x1000).ok().expect("described");
+            // SAFETY: a description of triangles.
+            let t = unsafe { d.desc.Anonymous.Triangles };
+            (t.IndexFormat.0, t.IndexCount, t.IndexBuffer, t.VertexCount, t.VertexBuffer.StartAddress)
+        };
+        assert_eq!(described(57, 3, 3), (57, 3, 0x1000, 3, 0x1000));
+        assert_eq!(described(42, 6, 4), (42, 6, 0x1000, 4, 0x1000));
+        assert_eq!(described(53, 7, 4), (57, 6, 0x1000, 4, 0x1000));
+        // A count left in the field of a geometry without an index buffer.
+        assert_eq!(described(0, 9, 3), (0, 0, 0, 3, 0x1000));
+        // Indices of nothing: an empty geometry, not a refusal of the whole structure.
+        for format in [57, 42, 53] {
+            assert_eq!(described(format, 3, 0), (0, 0, 0, 0, 0));
+        }
     }
 
     #[test]
