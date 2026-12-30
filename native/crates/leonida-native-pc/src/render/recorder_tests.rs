@@ -2784,3 +2784,62 @@ fn a_vertex_programs_list_in_the_titles_memory_comes_near_the_card() {
     assert_eq!((0..8).flat_map(|y| said[64 * y..64 * y + 8].to_vec()).collect::<Vec<u32>>(), [RED; 64], "{}", d.r.line());
     d.quiet();
 }
+
+/// The calls the engine's program makes of what rays hit are held to what can be, where its table of views has them, before the next one takes its groups from
+/// there; and that one is recorded as if nothing had been between.
+#[test]
+fn calls_made_of_hits_are_cut_before_they_are_made() {
+    use super::super::records;
+    const MAKES: u64 = 0x8dd8_d739_047f_e557;
+    const CALLED: u64 = 0xc0de;
+    const CALLS: u64 = HIGH + 0x1000;
+    let Some(code) = compiled("cs_6_6", "RWByteAddressBuffer o : register(u4, space1); [numthreads(1, 1, 1)] void main() { o.InterlockedAdd(0, 1); }") else { return };
+    let data = || Data { stage: COMPUTE, roots: [vec![], vec![], vec![ROOT_UAV]], ..Data::default() }.written();
+    let objects = [MAKES, CALLED].map(|hash| Object { programs: vec![(5, hash)], parts: vec![] });
+    let programs = [MAKES, CALLED].map(|hash| (hash, 3, 0, data(), code.clone()));
+    let Some(mut d) = Desk::new("calls-of-hits", &programs, &objects) else { return };
+    let layout = d.layout(5, &[], &[(2, 4)], &[]);
+    let [makes, called] = [1usize, 2].map(|object| {
+        let program = d.m.take(0x130);
+        if object == 1 {
+            put(program + 0xe8, layout);
+        }
+        put(program + 0x108, [if object == 1 { TABLE_B } else { 0xff }, 0xff, 0xff, 0xff]);
+        put(program + 0x112, [ROOT_UAV, 1]);
+        put(program + 0x120, object);
+        program
+    });
+    let buffer = api::buffer(CALLS, 96);
+    let record = d.m.of(records::of_object(true, Name::of(buffer), None, records::NOWHERE));
+    d.bind(1, 2, record);
+    d.set(Pipe::Compute.values().3, RESULTS);
+    let mut made = |calls: [[u32; 3]; 3], which: u64| {
+        let words: Vec<u32> = calls.iter().flat_map(|&[x, y, z]| [x, y, z, 1, 2, 3, 4, 5]).collect();
+        d.write(CALLS, &words);
+        d.write(RESULTS, &[0]);
+        // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+        unsafe {
+            d.set(at::PROGRAM, makes);
+            d.raise(engine::table_bits(0));
+            d.rec.dispatch([1, 1, 1], None);
+            d.set(at::PROGRAM, called);
+            d.rec.dispatch([0; 3], Some(CALLS + 32 * which));
+        }
+        d.results(1)[0] - 1
+    };
+    assert_eq!(made([[5, 2, 1], [3, 7, 1], [0, 9, 1]], 0), 10);
+    assert_eq!(made([[5, 2, 1], [3, 7, 1], [0, 9, 1]], 1), 21);
+    // (Not one of its seven parts too many: it asked for 147 and can have 21.)
+    assert_eq!(made([[5, 2, 1], [3, 7, 7], [0, 9, 1]], 1), 21);
+    assert_eq!(made([[5, 2, 1], [3, 7, 7], [0, 9, 1]], 0), 10);
+    // The log has it within two frames, and the program when it is called the next time.
+    d.r.frame();
+    d.r.frame();
+    assert!(d.r.hits.asks());
+    d.set(at::PROGRAM, called);
+    // SAFETY: as above.
+    unsafe { d.rec.dispatch([0; 3], Some(CALLS + 32)) };
+    assert!(!d.r.hits.asks() && d.r.line().ends_with("; 2 tables of calls made of what rays hit were cut"), "{}", d.r.line());
+    d.rec.segment();
+    d.quiet();
+}

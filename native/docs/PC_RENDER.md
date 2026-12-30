@@ -1151,6 +1151,17 @@ the six that do not convert at all (their data comes from their `.interface` fil
 What to look at when rays go wrong: `LEONIDA_NATIVE_RENDER_LOOK=rays` with a `shot` keeps all structures of the frame, each one's life (`-past.txt`), the lists of
 instances and the corners.
 
+### Calls made of what rays hit
+
+`hits.rs`, `shaders/hits.hlsl`. The engine sends the rays of its probes and mirrors, counts how many hit something of each material, and one program (`8dd8d739047fe557`) makes calls
+of that for some hundred others, six or seven times a frame: along x a group for each 32 rays of the material most of them hit, along y the materials. The card then takes its groups from
+there, and nobody looks at the numbers. A group too many along x looks and stops; one too many along y finds an old entry of its list and may do all of a material's work once more.
+Two cards of 8 GB were lost with those programs in the report (an RTX 2080 and an RTX 4060). That a number was wrong there is not known.
+
+So a program of ours goes behind that one and holds each call to 2^19 groups along x, 2^12 along y, one along z and 2^23 in all, and a table to 2^20 more. The largest calls seen had 5,487
+groups, the largest table 19,441. By what such a call takes on an RTX 3090 at the most a table at its limit takes an RTX 2080 0.9 s; Windows waits two. An honest call is not even written. The first cut of a game stands in the log with what was asked for and what it got (`what rays hit asked the card for more
+work than there can be`), then with the program it was for; the line `recorded` has how many tables were cut. `LEONIDA_NATIVE_HITS_CUT=0`: the calls stay as they are.
+
 ## Light the player leaves out
 
 `light.rs`. Some of the engine's passes are known by the sums of their programs, and a draw or dispatch with one is not recorded while the player wants it so:
@@ -1640,6 +1651,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_DETAIL_POINTS=0` | the list of points a car's detail goes by grows without end while the game is paused, and past 35 the function that reads it writes over its own way back (the usual engine's fix; in place before `LEONIDA_NATIVE_FAST_SIM=1`, which leaves that function out in most frames for cars that stand) |
 | `LEONIDA_PHOTO_FLASH=0` | the phone's photo is taken so many frames after the press, with the shutter's white still over it at a high frame rate (the usual engine's fix) |
 | `LEONIDA_SCRIPT_RATE=0` | with no limit of the frame rate the game's scripts are told 1,000 frames a second, and wait too long by it (the usual engine's fix) |
+| `LEONIDA_NATIVE_HITS_CUT=0` | the calls made of what rays hit stay as the engine's program made them; by itself they are held to what can be (`hits.rs`) |
 | `LEONIDA_NATIVE_PARTICLES_BOUND=0` | the program of the screen's particles (`186de5778eb555c8`) is dispatched with whatever count the engine has, not with 65,535 groups along an axis at the most and none past 2^20 (`runaway.rs`; dispatches whose numbers the card reads are the engine's either way) |
 | `LEONIDA_NATIVE_LAMP_SHADOWS=0` | with "Ray-traced local shadows" above Low the pack's own seven programs of the lamps' shadows run, as they did: the lighting reads the root of the visibility (`renewed.rs`, "The lamps' shadows") |
 | `LEONIDA_NATIVE_RR_ENDLESS=0` | with Ray Reconstruction, a mirrored sample that is endlessly bright is black, as it was, not the brightest the picture holds (`rr/energy.rs`) |
