@@ -401,6 +401,13 @@ fn by_program_on<R>(hash: u64, fog: bool, f: impl FnOnce() -> R) -> R {
     })
 }
 
+/// Whether a program reads the constants of its tables at rows the driver does not know (`emit::with_unknown_rows`; on NVIDIA's cards alone it makes
+/// a difference): those of a pipeline with a mesh program, so the mesh programs (`mesh`, [`emit::mesh_rows_unknown`]) and the pixel programs that may
+/// stand behind one. In pipelines of vertex programs no such constant was seen wrong, and more than half of all pipelines would have to be compiled again.
+fn unknown_rows(mesh: bool, behind_mesh: bool) -> bool {
+    if mesh { emit::mesh_rows_unknown() } else { behind_mesh }
+}
+
 /// Whether program `hash` has a raw form: for Ray Reconstruction, which wants every ray of a frame as it is, the reflections' rays get numbers of
 /// their own for each pixel and frame, and none is left out (origin: NOTICE.md). The programs of the light have one whose random numbers go
 /// through their places in order.
@@ -445,7 +452,7 @@ fn form(hash: u64, container: &[u8], raw: bool, behind_mesh: bool) -> Vec<Result
     };
     let translated = |quad: bool, rooted: bool| {
         let made = || if quad { emit::translate_quad_masked(container) } else { emit::translate(container) };
-        let bound = || by_program(hash, || emit::with_unknown_rows(behind_mesh, || bound(rooted, made)));
+        let bound = || by_program(hash, || emit::with_unknown_rows(unknown_rows(native.stage == HwStage::Ms, behind_mesh), || bound(rooted, made)));
         guarded(|| if raw && emit::has_raw_rays(hash) { emit::with_raw_rays(bound) } else { bound() }.map_err(|e| e.to_string()))
     };
     let whole = |stage| -> Result<Made, Missing> {
@@ -511,7 +518,7 @@ pub fn packed_program(hash: u64, container: &[u8]) -> Vec<Result<Made, Missing>>
                 return Err("it hands on too much in its packed form too".to_owned());
             }
             let translate = || if stage == Stage::Quad { emit::translate_quad_masked(container) } else { emit::translate(container) };
-            let bound = || by_program(hash, || emit::with_unknown_rows(stage != Stage::Mesh, || bound(true, translate)));
+            let bound = || by_program(hash, || emit::with_unknown_rows(unknown_rows(stage == Stage::Mesh, true), || bound(true, translate)));
             let lanes = if lanes_are_wanted() { lanes(hash) } else { 1 };
             let host = guarded(|| packed::with(|| emit::with_mesh_lanes(lanes, bound)).map_err(|e| e.to_string()))?;
             Ok(Made { hash, stage, bindings: bindings::written(&host, &native, &[])?, code: host.dxil, ours: false, form: PACKED })
@@ -529,7 +536,7 @@ fn woven_program(hash: u64, container: &[u8]) -> Result<Made, Missing> {
         if native.stage != HwStage::Ms || ours::has(hash) || too_much(container)? {
             return Err("it runs in another form".to_owned());
         }
-        let form = |lanes| guarded(|| emit::with_mesh_lanes(lanes, || by_program(hash, || bound(true, || emit::translate(container)))).map_err(|e| e.to_string()));
+        let form = |lanes| guarded(|| emit::with_mesh_lanes(lanes, || by_program(hash, || emit::with_unknown_rows(unknown_rows(true, false), || bound(true, || emit::translate(container))))).map_err(|e| e.to_string()));
         let host = form(lanes(hash))?;
         if form(1)?.dxil == host.dxil {
             return Err("it cannot be made so".to_owned());
@@ -574,7 +581,7 @@ impl Half<'_> {
             let usual = self.of.binds.iter().find(|b| b.0 == self.stage).ok_or("its usual form is missing")?;
             let native = guarded(|| native(container))?;
             let translate = || if self.stage == Stage::Quad { emit::translate_quad_masked(container) } else { emit::translate(container) };
-            let bound = || emit::with_unknown_rows(self.stage != Stage::Mesh, || bound(true, translate));
+            let bound = || emit::with_unknown_rows(unknown_rows(self.stage == Stage::Mesh, true), || bound(true, translate));
             let host = handed::with(self.reads.to_vec(), || guarded(|| bound().map_err(|e| e.to_string())))?;
             if bindings::written(&host, &native, &[])? != usual.1 {
                 return Err("it binds something else than the usual form".to_owned());
@@ -1397,6 +1404,13 @@ mod tests {
             assert!(ours::has_for(hash, false, false) && !ours::has_for(hash, true, false), "{hash:016x}: another card's program is not the one it was");
             assert!(emit::without_lean(|| ours::has(hash)), "{hash:016x}: no Radeon, and ours is not taken");
         }
+    }
+
+    /// The programs of a pipeline with a mesh program read their tables' constants at rows the driver does not know, on NVIDIA's cards.
+    #[test]
+    fn the_rows_of_a_mesh_pipelines_constants_are_unknown() {
+        set_card(CARD);
+        assert_eq!([(true, false), (false, true), (false, false)].map(|(mesh, behind)| unknown_rows(mesh, behind)), [true, true, false]);
     }
 
     /// The program of the fog that is the translation on these cards alone has exact floats there, and no other program has.

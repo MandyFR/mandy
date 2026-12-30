@@ -56,6 +56,7 @@ const SPARED: &[(&str, &str, &str)] = &[
     ("amd-", "LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS", "-exact"),
     ("amd-64-later", "LEONIDA_NATIVE_SHADER_FOG_TRANSLATED", "-fog"),
     ("amd-64-later", "LEONIDA_NATIVE_SHADER_FOG_EXACT", "-floats"),
+    ("nvidia-", "LEONIDA_NATIVE_SHADER_MESH_ROWS", "-rows"),
     ("", "LEONIDA_NATIVE_SHADER_CABLES", "-cables"),
 ];
 /// The kinds of card whose packs changed when nobody else's did: with which number, and what goes behind it for them. The last ones of a number stay
@@ -733,8 +734,8 @@ mod tests {
     #[test]
     fn a_switch_has_the_pack_made_again_for_its_own_cards() {
         let all = |value: &'static str| move |_: &str| Some(value.to_owned());
-        for kind in ["nvidia-32", "nvidia-32-without-rays", "other-32"] {
-            assert_eq!((without(kind, all("0")).as_str(), again(PACK_IS, kind), again(3, kind)), ("-cables", "", ""), "{kind}");
+        for (kind, off) in [("nvidia-32", "-rows-cables"), ("nvidia-32-without-rays", "-rows-cables"), ("other-32", "-cables")] {
+            assert_eq!((without(kind, all("0")).as_str(), again(PACK_IS, kind), again(3, kind)), (off, "", ""), "{kind}");
         }
         // Another number for the kinds of card whose packs changed alone.
         let cards = ["amd-64-rdna2", "amd-64-later-without-rays", "amd-64-rdna3", "intel-32"];

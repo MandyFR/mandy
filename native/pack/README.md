@@ -202,6 +202,16 @@ stand behind a mesh program. Those are found as the joined pairs are: by the val
 Measured on the list of 104,000 pipelines: the rule finds the pixel program of every one of its 35,580 mesh pipelines that has one. With the change in every
 program that draws, 77,753 pipelines would have been the driver's to make again; so it is 19,520.
 
+**The mesh programs too (version 6).** The mesh program of such a pipeline reads its tables' constants in the same way, and nobody has shown that the
+driver gets those right. 984 of the 8,765 have any; they read them at the row plus the nought too, which their user data has already, so what they bind
+stays the same. Their code grows by 24 bytes on average. Every other program comes out byte for byte as it was, and of the list's 99,323 pipelines 5,656
+are the driver's to make again. That a mesh program had a stale value is a guess: clothes stretched into large black shapes would look like that.
+`LEONIDA_NATIVE_SHADER_MESH_ROWS=0` leaves the rows as the code names them.
+
+What is left as it was: pipelines of vertex programs, 53,789 of which have constants in a root constant buffer in their vertex program (873 programs) and
+another 2,108 in their pixel program alone. No wrong value was seen there. Compute programs neither. No program of the game reads a root constant view of
+the engine's own (`b<n>, space1` below 128).
+
 **A wait in a loop (version 4 too).** A group of 64 is one wave on the console and two of 32 here; the halves tell each other what they need through
 group memory, with a wait of the whole group. Such a wait must not stand in a loop that lanes leave one after the other: those that left wait at the
 next one behind the loop, and each half reads what the other put down for something else. `1f1fbd86759b3da2`, which looks for the tiles projected

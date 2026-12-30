@@ -477,6 +477,13 @@ fn cables() -> bool {
     *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_CABLES").ok().as_deref()))
 }
 
+/// `LEONIDA_NATIVE_SHADER_MESH_ROWS` (on; `0` off, [`on_by_default`]): on an NVIDIA card a mesh program, too, reads the constants of its tables at
+/// rows the driver does not know ([`with_unknown_rows`]), as the pixel program behind it does. In [`crate::SWITCHES`].
+pub fn mesh_rows_unknown() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    host_nvidia() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_MESH_ROWS").ok().as_deref()))
+}
+
 /// `LEONIDA_NATIVE_SHADER_BYTES_APART` (on; `0` off, [`on_by_default`]): on an Intel card a `v_perm_b32` that puts bytes together from more than one
 /// distance, a swap of a word's bytes among them, takes each by itself (`lower/perm.rs`, `bytes_apart`). Intel's compiler knows a byte swap in the
 /// shifts and masks of the whole word, and made a wrong one of it on the B series, the low byte twice. In [`crate::SWITCHES`]. (Origin: NOTICE.md.)

@@ -2748,8 +2748,8 @@ thread_local! {
 }
 
 /// Runs `f` with the reads of a table's constants in root constant buffers ([`with_rooted`]) at rows the driver does not know, where the
-/// host wants that at all (`super::shader::USER_ZERO`), or at the rows the code names, as without this: a pixel program of a mesh-shader
-/// pipeline, the only kind seen to read them wrong, wants the first. (Asked for by the maker of the pack. The translations that an earlier port's
+/// host wants that at all (`super::shader::USER_ZERO`), or at the rows the code names, as without this: the programs of a mesh-shader
+/// pipeline, the only kind seen to read them wrong, want the first. (Asked for by the maker of the pack. The translations that an earlier port's
 /// own renderer keeps stay as they are.)
 pub fn with_unknown_rows<R>(on: bool, f: impl FnOnce() -> R) -> R {
     let before = UNKNOWN_ROWS.replace(on);
