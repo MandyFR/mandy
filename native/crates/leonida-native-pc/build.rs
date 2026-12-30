@@ -194,6 +194,7 @@ const PROGRAMS: &[(&str, &str, &str, &str, &[&str])] = &[
     ("rr_energy_wider", "rr_energy", "cs_6_0", "wider", &["-DGRAIN"]),
     ("rr_glass", "rr_glass", "cs_6_0", "main", &[]),
     ("rr_light", "rr_light", "cs_6_0", "main", &[]),
+    ("clean", "clean", "cs_6_0", "main", &[]),
     ("rr_motion", "rr_motion", "cs_6_0", "main", &[]),
     ("rr_objects_take", "rr_objects", "cs_6_0", "take", &[]),
     ("rr_objects_ask", "rr_objects", "cs_6_0", "ask", &[]),

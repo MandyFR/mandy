@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
+use super::clean;
 use super::clock;
 use super::fsr;
 use super::neural;
@@ -735,21 +736,29 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         inverted: asked.flags & DEPTH_INVERTED != 0,
         vectors_jittered: asked.flags & VECTORS_JITTERED != 0,
     };
+    let as_it_is = |t: &super::textures::Tex| plain(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(t.view_format(0, false, 0).unwrap_or(t.format) as i32));
+    // (Ray Reconstruction has a picture of its own then, `rr::light`.)
+    let by_rays = found.is_some() && hdr && rr::raw();
     let record = |list: &ID3D12GraphicsCommandList7| {
+        // What it gets of the engine's, without points that are no numbers.
+        let given = [Some(&color).filter(|_| !by_rays), Some(&vectors)].map(|t| t.map(|t| (&t.resource, as_it_is(t))));
+        let [clean_picture, clean_vectors] = clean::record(&renderer.device, list, given, render);
+        let (color_given, vectors_given) = (clean_picture.as_ref().unwrap_or(&color.resource), clean_vectors.as_ref().unwrap_or(&vectors.resource));
         turn(list, &out.resource, Is::Home, Is::Written);
         if let Some(context) = &mut asked.fsr {
             let cleaned = cleanable.as_ref().and_then(|found| asked.cleaner.record(&renderer.device, list, found, &color, &to_clean, renderer.space.frames()));
-            let textures = [Some(&color), Some(&depth), Some(&vectors), exposure.as_ref(), masks[0].as_ref(), masks[1].as_ref()];
+            let others = [exposure.as_ref(), masks[0].as_ref(), masks[1].as_ref()].map(|t| t.map(|t| &t.resource));
+            let textures = [Some(color_given), Some(&depth.resource), Some(vectors_given), others[0], others[1], others[2]];
             let mut read: Vec<_> = textures.into_iter().flatten().collect();
-            read.sort_by_key(|t| t.id);
-            read.dedup_by_key(|t| t.id);
-            read.iter().for_each(|t| turn(list, &t.resource, Is::Home, Is::Read));
+            read.sort_by_key(|t| t.as_raw());
+            read.dedup_by_key(|t| t.as_raw());
+            read.iter().for_each(|t| turn(list, t, Is::Home, Is::Read));
             cleaned.iter().for_each(|t| turn(list, t, Is::Home, Is::Read));
-            let [a, b, c, d, e, f] = textures.map(|t| t.map(|t| &t.resource));
+            let [a, b, c, d, e, f] = textures;
             let a = cleaned.as_ref().or(a);
             // SAFETY: the engine's description; an open list of ours, which keeps the textures.
             done = unsafe { context.record(list, desc, [a, b, c, d, e, f, Some(&out.resource)], sharpen::strength()) };
-            read.iter().for_each(|t| turn(list, &t.resource, Is::Read, Is::Home));
+            read.iter().for_each(|t| turn(list, t, Is::Read, Is::Home));
             cleaned.iter().for_each(|t| turn(list, t, Is::Read, Is::Home));
             turn(list, &out.resource, Is::Written, Is::Home);
             if done.is_ok() {
@@ -765,8 +774,8 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             if let Some(between) = &between {
                 turn(list, between, Is::Home, Is::Written);
             }
-            let read = [&color, &vectors, &depth];
-            read.iter().for_each(|t| turn(list, &t.resource, Is::Home, Is::Read));
+            let read = [color_given, vectors_given, &depth.resource];
+            read.iter().for_each(|t| turn(list, t, Is::Home, Is::Read));
             let or_one = |v: f32| if v.is_finite() && v > 0.0 { v } else { 1.0 };
             let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
             let given = xess::Given {
@@ -777,9 +786,9 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 pre_exposure: or_one(number(0x194)),
                 reset,
             };
-            let textures = [&color.resource, &vectors.resource, &depth.resource, between.as_ref().unwrap_or(&out.resource)];
+            let textures = [color_given, vectors_given, &depth.resource, between.as_ref().unwrap_or(&out.resource)];
             done = xess::record(list, &mut asked.xess, asked.flags, textures, &given);
-            read.iter().for_each(|t| turn(list, &t.resource, Is::Read, Is::Home));
+            read.iter().for_each(|t| turn(list, t, Is::Read, Is::Home));
             match &between {
                 Some(between) if done.is_ok() => sharpen::record(&renderer.device, list, between, &out, output, hdr),
                 Some(between) => turn(list, between, Is::Written, Is::Home),
@@ -814,7 +823,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             map.resource(c"Color", picture.as_raw());
             map.resource(c"Output", between.as_ref().unwrap_or(&out.resource).as_raw());
             map.resource(c"Depth", depth.resource.as_raw());
-            map.resource(c"MotionVectors", vectors.resource.as_raw());
+            map.resource(c"MotionVectors", vectors_given.as_raw());
             let bright = ours.or(exposure.as_ref().map(|t| &t.resource));
             map.resource(c"ExposureTexture", bright.map_or(std::ptr::null_mut(), |t| t.as_raw()));
             let or_one = |v: f32| if v == 0.0 { 1.0 } else { v };
@@ -843,9 +852,9 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             &renderer.device,
             list,
             &sparkles::Picture {
-                colour: (&color.resource, plain(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(color.view_format(0, false, 0).unwrap_or(color.format) as i32))),
+                colour: (color_given, as_it_is(&color)),
                 depth: &depth.resource,
-                vectors: &vectors.resource,
+                vectors: vectors_given,
                 render,
                 vectors_scale: said.vectors_scale,
                 vectors_at_output,
@@ -854,7 +863,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 pre_exposure: number(0x194),
             },
         );
-        let picture = calm.as_ref().unwrap_or(&color.resource);
+        let picture = calm.as_ref().unwrap_or(color_given);
         done = (|| {
             if let Some(found) = &found {
                 let made = (|| {
@@ -905,7 +914,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             // (No DLSS is made for one picture or two: its memory is more than a full card has.)
             if rr::on() && asked.feature.is_none() && stretch::wanted(missed) {
                 let format = |f: u32| plain(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32));
-                let from = (&color.resource, format(color.view_format(0, false, 0).unwrap_or(color.format)));
+                let from = (color_given, as_it_is(&color));
                 let into = (between.as_ref().unwrap_or(&out.resource), format(out.format));
                 match stretch::record(&renderer.device, list, from, render, into, output, jitter) {
                     Ok(()) => {
@@ -927,8 +936,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             let f = asked.feature.as_ref().ok_or("it is not made")?;
             let fresh = asked.last != Some(false);
             let ours = if its && !f.auto_exposure && who == Brightness::Ours {
-                let format = plain(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(color.view_format(0, false, 0).unwrap_or(color.format) as i32));
-                super::exposure::record(&renderer.device, list, (&color.resource, format), render, number(0x194), reset || fresh)
+                super::exposure::record(&renderer.device, list, (color_given, as_it_is(&color)), render, number(0x194), reset || fresh)
             } else {
                 None
             };
@@ -942,7 +950,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             let picture = neural::Picture {
                 output: between.as_ref().unwrap_or(&out.resource),
                 depth: &depth.resource,
-                vectors: &vectors.resource,
+                vectors: vectors_given,
                 render,
                 vectors_scale: said.vectors_scale,
                 vectors_at_output,
