@@ -485,8 +485,9 @@ fn cut_long_with(this: This, units: u32, room: u32, most: u32, make_fresh: impl 
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     let length = list.length.saturating_add(units);
     let Some(current) = list.host.as_ref() else { return };
-    // (The title's calls, or what they and the layer's own work came to in the list, whichever is more.)
-    if length.max(current.list.weight().saturating_add(units)).saturating_add(room) < most {
+    // (The title's calls, or what they and the layer's own work came to in the list, whichever is more: that on Intel cards.)
+    let came_to = if current.list.is_weighed() { current.list.weight() } else { 0 };
+    if length.max(came_to.saturating_add(units)).saturating_add(room) < most {
         list.length = length;
         return;
     }
@@ -3791,6 +3792,28 @@ mod pix_table_tests {
         work(list.host.as_ref().unwrap());
         cut_long_with(this, 99, 0, 16, || None);
         assert_eq!(list.earlier.len(), 2);
+    }
+
+    /// Every card's lists keep the count, for the report of a lost one; it cuts Intel's alone.
+    #[test]
+    fn a_lists_own_count_cuts_it_on_intel_cards_alone() {
+        for intel in [false, true] {
+            let (mut host, _log) = mock_host_list();
+            host.list.as_on_intel(intel);
+            let mut list = test_list(host);
+            let this: This = std::ptr::from_mut::<List>(&mut *list).cast();
+            let host = list.host.as_ref().unwrap();
+            host.defer(|| {});
+            host.list.weighs(1000);
+            let cut = std::cell::Cell::new(false);
+            cut_long_with(this, DRAW, 0, 16, || {
+                cut.set(true);
+                None
+            });
+            assert_eq!(cut.get(), intel);
+            // (The list held itself.)
+            list.host.as_mut().unwrap().list.as_on_intel(false);
+        }
     }
 
     #[test]
