@@ -332,6 +332,11 @@ fn is_small(window: HWND) -> bool {
     unsafe { IsIconic(window) != 0 }
 }
 
+/// The same of the game's window.
+pub(crate) fn small() -> bool {
+    ours().is_some_and(is_small)
+}
+
 /// Whether some of a place is on a screen there is.
 fn on_a_screen(r: &RECT) -> bool {
     // SAFETY: a plain question.
@@ -711,6 +716,27 @@ mod tests {
         assert_eq!(finished(window), None, "nothing was written");
         // SAFETY: as above.
         unsafe { DestroyWindow(window) };
+    }
+
+    /// Frames may be held by how long a refresh takes, and nobody else says that it is another when the window comes back.
+    #[test]
+    fn the_pace_hears_of_another_rate_while_the_window_is_small_too() {
+        use crate::render::refresh;
+        let _alone = refresh::alone();
+        for small in [0, WS_MINIMIZE] {
+            // SAFETY: as above.
+            let window = unsafe {
+                let none = std::ptr::null_mut();
+                CreateWindowExA(0, c"STATIC".as_ptr().cast(), c"".as_ptr().cast(), WS_POPUP | small, 0, 0, 640, 360, none, none, none, std::ptr::null())
+            };
+            assert!(!window.is_null() && is_small(window) == (small != 0));
+            refresh::screen_is("another", 1);
+            let before = refresh::screens();
+            looked_at(window, WM_DISPLAYCHANGE, 32, 0);
+            assert_eq!(refresh::screens(), before + 1, "small: {}", small != 0);
+            // SAFETY: as above.
+            unsafe { DestroyWindow(window) };
+        }
     }
 
     #[test]

@@ -111,8 +111,9 @@ less often, every 768 frames at the least. Without that, too, it is seen now and
 at one for each refresh, and let go only for being late: with `auto` there are never more than the screen shows. It holds no frame longer than 60 ms, so at
 60 Hz a place with fewer than 20 a second is shown as it comes, and at 144 Hz one with fewer than 18. A number of refreshes has no such limit. How long a
 refresh is comes from eight whole ones that are waited for; if that is not what Windows says of the screen, they are waited for once more, and the log says
-so. It is measured anew when the window is on another screen, or that has another rate, also while the window is minimised. A screen that cannot be waited
-for (it is off, or the PC slept) is tried again every five seconds. Where frames are generated, whoever shows them sees to the time, and `pace` does nothing.
+so. If both came out too long, Windows' own number counts. It is measured anew when the window is on another screen, or that has another rate; if that
+happened while the window was minimised, as soon as it is back. A screen that cannot be waited for (it is off, or the PC slept) is tried again every five
+seconds. Where frames are generated, whoever shows them sees to the time, and `pace` does nothing.
 
 The wait lies in the present, so the figures (F3) show it as PRESENT with a card that has little to do. Menus are not paced: frames of fewer than 200 draws,
 if thirty in a row are, as the open map has about that many; `frame_pacer` does its part there. With `pace` or `sync_interval` no present tears (but where frames are generated, or while
