@@ -326,7 +326,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "leonida"
-version = "2.2.5"
+version = "2.2.6"
 dependencies = [
  "anyhow",
  "blake3",
@@ -356,7 +356,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-coop"
-version = "2.2.5"
+version = "2.2.6"
 dependencies = [
  "anyhow",
  "leonida-core",
@@ -372,7 +372,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-core"
-version = "2.2.5"
+version = "2.2.6"
 dependencies = [
  "anyhow",
  "thiserror",
@@ -382,7 +382,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-formats"
-version = "2.2.5"
+version = "2.2.6"
 dependencies = [
  "fast-bcpack",
  "tracing",
@@ -390,7 +390,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-game"
-version = "2.2.5"
+version = "2.2.6"
 dependencies = [
  "leonida-core",
  "leonida-formats",
@@ -404,7 +404,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-gpu"
-version = "2.2.5"
+version = "2.2.6"
 dependencies = [
  "anyhow",
  "blake3",
@@ -427,7 +427,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-hle"
-version = "2.2.5"
+version = "2.2.6"
 dependencies = [
  "blake3",
  "leonida-coop",
@@ -452,14 +452,14 @@ dependencies = [
 
 [[package]]
 name = "leonida-invite"
-version = "2.2.5"
+version = "2.2.6"
 dependencies = [
  "ring",
 ]
 
 [[package]]
 name = "leonida-loader"
-version = "2.2.5"
+version = "2.2.6"
 dependencies = [
  "anyhow",
  "blake3",
@@ -474,7 +474,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-lua"
-version = "2.2.5"
+version = "2.2.6"
 dependencies = [
  "leonida-menu",
  "mlua",
@@ -485,7 +485,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-menu"
-version = "2.2.5"
+version = "2.2.6"
 dependencies = [
  "ab_glyph",
  "brotli-decompressor",
@@ -496,21 +496,21 @@ dependencies = [
 
 [[package]]
 name = "leonida-mp"
-version = "2.2.5"
+version = "2.2.6"
 dependencies = [
  "leonida-invite",
 ]
 
 [[package]]
 name = "leonida-mp-relay"
-version = "2.2.5"
+version = "2.2.6"
 dependencies = [
  "leonida-mp",
 ]
 
 [[package]]
 name = "leonida-pe"
-version = "2.2.5"
+version = "2.2.6"
 dependencies = [
  "object",
  "thiserror",
@@ -518,7 +518,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-pipeline"
-version = "2.2.5"
+version = "2.2.6"
 dependencies = [
  "anyhow",
  "blake3",
@@ -529,7 +529,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-shader"
-version = "2.2.5"
+version = "2.2.6"
 dependencies = [
  "blake3",
  "leonida-tracy",
@@ -541,18 +541,18 @@ dependencies = [
 
 [[package]]
 name = "leonida-sooner"
-version = "2.2.5"
+version = "2.2.6"
 dependencies = [
  "leonida-core",
 ]
 
 [[package]]
 name = "leonida-time-left"
-version = "2.2.5"
+version = "2.2.6"
 
 [[package]]
 name = "leonida-tracy"
-version = "2.2.5"
+version = "2.2.6"
 dependencies = [
  "tracy-client",
  "tracy-client-sys",
@@ -561,7 +561,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-ultrawide"
-version = "2.2.5"
+version = "2.2.6"
 dependencies = [
  "leonida-core",
  "leonida-game",
@@ -571,7 +571,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-wide"
-version = "2.2.5"
+version = "2.2.6"
 dependencies = [
  "leonida-core",
  "windows-sys 0.61.2",
