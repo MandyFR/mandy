@@ -5,6 +5,7 @@
   import { useStores } from '../lib/state/context'
   import Button from '../lib/ui/Button.svelte'
   import { onLinux } from '../lib/util'
+  import { versionName } from '../lib/version'
 
   let {
     version: label = true,
@@ -141,11 +142,16 @@
     onclick={() => (open = !open)}
   >
     <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M6 1.5v7M3 5.5l3 3 3-3M2 10.5h8" /></svg>
-    <span>{t('top.update_pill', { version: known.latestVersion })}</span>
+    <span>{t('top.update_pill', { version: versionName(known.latestVersion) })}</span>
   </button>
   {#if open}
-    <div class="card" role="dialog" aria-label={t('update.title', { version: known.latestVersion })} bind:this={card}>
-      <b>{t('update.title', { version: known.latestVersion })}</b>
+    <div
+      class="card"
+      role="dialog"
+      aria-label={t('update.title', { version: versionName(known.latestVersion) })}
+      bind:this={card}
+    >
+      <b>{t('update.title', { version: versionName(known.latestVersion) })}</b>
       {#if view}
         <p>{view.text}</p>
         <div class="bar"><i style:transform="scaleX({view.fraction ?? 0})"></i></div>
@@ -172,7 +178,11 @@
     disabled={checking}
     onclick={press}
   >
-    {checking ? t('top.checking') : upToDate ? t('top.up_to_date') : t('top.version', { version })}
+    {checking
+      ? t('top.checking')
+      : upToDate
+        ? t('top.up_to_date')
+        : t('top.version', { version: versionName(version) })}
     <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5" /></svg>
   </button>
   {#if givenZip.older !== undefined}
@@ -184,11 +194,13 @@
           : t(givenZip.older.length > 0 ? 'update.older_body' : 'update.older_none')}
       </p>
       <ol>
-        <li class="now" aria-current="true"><i></i><b>{version}</b><small>{t('update.older_current')}</small></li>
+        <li class="now" aria-current="true">
+          <i></i><b>{versionName(version)}</b><small>{t('update.older_current')}</small>
+        </li>
         {#each givenZip.older ?? [] as { version: older, date } (older)}
           <li>
             <button type="button" onclick={() => void givenZip.goBack(older)}>
-              <i></i><b>{older}</b><small>{formatDay(date)}</small>
+              <i></i><b>{versionName(older)}</b><small>{formatDay(date)}</small>
             </button>
           </li>
         {/each}

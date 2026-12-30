@@ -5,6 +5,7 @@
   import Button from '../lib/ui/Button.svelte'
   import { modal } from '../lib/ui/modal'
   import { onLinux } from '../lib/util'
+  import { versionName } from '../lib/version'
 
   /**
    * A Mandy zip the player gave: held over the window, looked at, then what it is, plainly, before anything is
@@ -31,7 +32,7 @@
 {:else if state.kind === 'fetching'}
   <div class="veil" data-testid="given-zip">
     <div class="card" role="status">
-      <b>{t('zip.fetching', { version: state.version })}</b>
+      <b>{t('zip.fetching', { version: versionName(state.version) })}</b>
       {#if state.total}
         <p>{t('update.downloading', { done: mb(state.bytes), size: mb(state.total) })}</p>
       {/if}
@@ -55,10 +56,12 @@
       aria-describedby="zip-body"
       use:modal={() => givenZip.close()}
     >
-      <b id="zip-title">{t('update.title', { version: zip.version })}</b>
+      <b id="zip-title">{t('update.title', { version: versionName(zip.version) })}</b>
       <div id="zip-body">
-        <p>{t(ORIGIN[zip.origin], { version: zip.version })}</p>
-        {#if zip.older && zip.origin !== 'another'}<p>{t('zip.older', { current: zip.currentVersion })}</p>{/if}
+        <p>{t(ORIGIN[zip.origin], { version: versionName(zip.version) })}</p>
+        {#if zip.older && zip.origin !== 'another'}<p>
+            {t('zip.older', { current: versionName(zip.currentVersion) })}
+          </p>{/if}
         {#if same && zip.origin !== 'another'}<p>{t('zip.same')}</p>{/if}
       </div>
       {#if state.kind === 'installing'}
