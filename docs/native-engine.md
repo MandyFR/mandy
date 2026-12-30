@@ -80,7 +80,7 @@ that file the game plays, stutters at first, and knows more at the next start.
 
 What the usual engine does to the game itself, picture aside, is done here too, from the same source (`native/crates/leonida-native-usual`, whose `build.rs` takes the
 files of `apps/leonida/src` and `crates/leonida-hle/src`): its fixes of the game's crashes and faults, each with the switch it has there (`LEONIDA_USUAL_FIXES=0`
-leaves all out), « Quit game » in the pause menu (`LEONIDA_QUIT_ENTRY`), and where the photos of the game's camera go (`LEONIDA_PHOTO_DIR`, `LEONIDA_PHOTOS`).
+leaves all out), « Save & quit » in the pause menu (`LEONIDA_QUIT_ENTRY`), and where the photos of the game's camera go (`LEONIDA_PHOTO_DIR`, `LEONIDA_PHOTOS`).
 
 Further changes of this engine's own to the game, each with a switch that leaves the game as it was:
 

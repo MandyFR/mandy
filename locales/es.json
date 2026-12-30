@@ -64,7 +64,7 @@
         "leave.cancel": "Cancelar",
         "leave.cannot": "Desde aquí no se puede guardar: usa antes el menú del juego.",
         "leave.closing": "Cerrando el juego…",
-        "leave.entry": "Salir del juego",
+        "leave.entry": "Guardar y salir",
         "leave.no_answer": "El juego no respondió. Guarda desde su menú.",
         "leave.not_saved": "No se ha guardado la partida",
         "leave.not_written": "No se pudo escribir la partida en el disco.",

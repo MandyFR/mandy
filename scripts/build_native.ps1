@@ -26,14 +26,16 @@ $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $programs = 'leonida-native.exe', 'leonida_native.dll', 'make-pack.exe'
 
-# As make-release.ps1 looks at every program of a release: none may name the folder of whoever built it.
+# As make-release.ps1 looks at every program of a release: none may name the folder of whoever built it,
+# nor those of this source and of this build.
 function Find-Builder([string]$Path) {
     $latin = [Text.Encoding]::GetEncoding(28591)
     $held = $latin.GetString([IO.File]::ReadAllBytes($Path))
-    $folder = $env:USERPROFILE.TrimEnd('\')
-    foreach ($form in $folder, $folder.Replace('\', '/'), $folder.Replace('\', '\\')) {
-        foreach ($encoding in [Text.Encoding]::UTF8, [Text.Encoding]::Unicode) {
-            if ($held.IndexOf($latin.GetString($encoding.GetBytes($form)), [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+    foreach ($folder in @($env:USERPROFILE, $repo, $TargetDir | ForEach-Object { $_.TrimEnd('\', '/').Replace('/', '\') })) {
+        foreach ($form in $folder, $folder.Replace('\', '/'), $folder.Replace('\', '\\')) {
+            foreach ($encoding in [Text.Encoding]::UTF8, [Text.Encoding]::Unicode) {
+                if ($held.IndexOf($latin.GetString($encoding.GetBytes($form)), [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+            }
         }
     }
     return $false
@@ -41,10 +43,10 @@ function Find-Builder([string]$Path) {
 
 if (-not $Check) {
     if (-not (Test-Path -LiteralPath $Core -PathType Leaf)) { throw "-Core not found: $Core" }
-    # (The same words for cargo's and rustup's homes as scripts\build_dist_pgo.ps1; and none for where this source lies.)
+    # (The same words for all four as scripts\build_dist_pgo.ps1. The build's folder holds sources too: those the engine takes from Stable.)
     $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
     $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $HOME '.rustup' }
-    $flags = "--remap-path-prefix=$cargoHome=cargo", "--remap-path-prefix=$rustupHome=rustup", "--remap-path-prefix=$repo=mandy"
+    $flags = "--remap-path-prefix=$cargoHome=cargo", "--remap-path-prefix=$rustupHome=rustup", "--remap-path-prefix=$repo=mandy", "--remap-path-prefix=$TargetDir=build"
     if ($Train -and $Profile) { throw '-Train or -Profile, not both' }
     # (What leonida.exe is built for as well: the game's own program asks for no less.)
     $engine = @($flags) + '-Ctarget-cpu=x86-64-v3'

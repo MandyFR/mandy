@@ -89,15 +89,14 @@ const MENU_HOST_FOLDER: &str = "vise";
 /// before it begins, and does not begin where that one is changed already.
 const MENU_MOD: &str = "bbc_mods.dll";
 
-/// Whose the title's pause menu is, by the file: the loader's ([`menu_host`]) or the mod's ([`MENU_MOD`]), where one of them is or will be loaded.
-/// None: it is as the title has it, and takes a row of ours.
-pub(crate) fn fills_the_pause_menu() -> Option<&'static str> {
-    let mod_is_there = || !no_mods() && program_folder().into_iter().chain(dirs()).any(|dir| dir.join(MENU_MOD).is_file());
-    menu_host().or_else(|| mod_is_there().then_some(MENU_MOD))
+/// That mod's file, where it will be loaded: its rows and one of ours have room beside each other, but the lookup is left to it.
+pub(crate) fn adds_to_the_pause_menu() -> Option<&'static str> {
+    let is_there = || program_folder().into_iter().chain(dirs()).any(|dir| dir.join(MENU_MOD).is_file());
+    (!no_mods() && is_there()).then_some(MENU_MOD)
 }
 
 /// The file of the loader with a menu, where it is loaded or will be (it looks for the title once it runs).
-pub(crate) fn menu_host() -> Option<&'static str> {
+pub(crate) fn fills_the_pause_menu() -> Option<&'static str> {
     let beside = || program_folder().is_some_and(|dir| MENU_HOST.iter().all(|file| dir.join(file).is_file()));
     let of_ours = || !no_mods() && menu_hosts(&dirs()).next().is_some();
     (beside() || is_loaded(MENU_HOST[0]) || of_ours()).then_some(MENU_HOST[0])

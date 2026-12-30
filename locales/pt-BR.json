@@ -62,7 +62,7 @@
         "leave.cancel": "Cancelar",
         "leave.cannot": "Não dá para salvar daqui: use antes o menu do jogo.",
         "leave.closing": "Fechando o jogo…",
-        "leave.entry": "Sair do jogo",
+        "leave.entry": "Salvar e sair",
         "leave.no_answer": "O jogo não respondeu. Salve pelo menu dele.",
         "leave.not_saved": "O jogo não foi salvo",
         "leave.not_written": "Não foi possível gravar o jogo salvo no disco.",
