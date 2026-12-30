@@ -507,6 +507,7 @@ fn told_of(marks: Option<&Marks>) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::render::queues::Queue;
     use crate::render::testgpu::Gpu;
 
     thread_local! {
@@ -645,7 +646,7 @@ pub(crate) mod tests {
         // SAFETY: lists of ours, complete; a queue of its kind, waited for.
         unsafe {
             window.1.Close().and_then(|()| copies.1.Close()).unwrap();
-            let queue: ID3D12CommandQueue = gpu.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() }).unwrap();
+            let queue = Queue::of_kind(&gpu.device, D3D12_COMMAND_LIST_TYPE_COMPUTE).unwrap();
             queue.ExecuteCommandLists(&[Some(copies.1.cast().unwrap())]);
             let fence: ID3D12Fence = gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             queue.Signal(&fence, 1).unwrap();
@@ -688,7 +689,7 @@ pub(crate) mod tests {
         unsafe {
             l.Close().unwrap();
             marks.aside_given(&l, Aside::Textures);
-            let queue: ID3D12CommandQueue = gpu.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() }).unwrap();
+            let queue = Queue::of_kind(&gpu.device, D3D12_COMMAND_LIST_TYPE_COPY).unwrap();
             queue.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
             let fence: ID3D12Fence = gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             queue.Signal(&fence, 1).unwrap();
