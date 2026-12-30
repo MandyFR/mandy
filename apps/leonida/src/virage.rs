@@ -1,4 +1,4 @@
-//! VIrage's mapped-title ABI, the same in v0.7.2 and v1.0.0. The benchmark runner supplies the DLL for this process.
+//! VIrage's mapped-title ABI, the same from v0.7.2 to v1.0.1. The benchmark runner supplies the DLL for this process.
 
 use std::{ffi::c_void, os::windows::ffi::OsStrExt, path::Path, sync::OnceLock};
 
