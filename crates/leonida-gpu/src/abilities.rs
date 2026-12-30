@@ -11,6 +11,7 @@
 //! search finds the line in the logs of both.
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32_UINT;
 
 /// The line for `device`, without its engine's and its card's name in front. `driver`: its version,
 /// as the card's adapter gives it.
@@ -57,6 +58,12 @@ struct Abilities {
     atomic64_typed: Option<bool>,
     /// And on a view taken straight from the heap: a program that uses the one here asks for both.
     atomic64_heap: Option<bool>,
+    /// The pixels of one draw call that fall on one place may take turns at a written image, in the order they are drawn
+    /// (nothing is promised between two calls): with [`Self::pair_loads`] another way to let the nearest win.
+    ordered_views: Option<bool>,
+    /// Such an image, two 32-bit numbers a pixel, may be read through the view it is written by. Direct3D says first whether
+    /// it reads more formats so than the oldest three, and then which.
+    pair_loads: Option<bool>,
     doubles: Option<bool>,
 }
 
@@ -98,6 +105,8 @@ impl Abilities {
             ("64-bit integers", self.int64),
             ("64-bit atomics on typed images", self.atomic64_typed),
             ("64-bit atomics on views from the heap", self.atomic64_heap),
+            ("rasterizer ordered views", self.ordered_views),
+            ("typed loads of R32G32_UINT", self.pair_loads),
             ("doubles", self.doubles),
         ]
         .map(|(name, said)| (name, said.map(|there| there.then(|| name.to_owned()))));
@@ -160,6 +169,7 @@ macro_rules! groups {
 groups! {
     D3D12_FEATURE_DATA_SHADER_MODEL D3D12_FEATURE_SHADER_MODEL
     D3D12_FEATURE_DATA_D3D12_OPTIONS D3D12_FEATURE_D3D12_OPTIONS
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT D3D12_FEATURE_FORMAT_SUPPORT
     D3D12_FEATURE_DATA_D3D12_OPTIONS1 D3D12_FEATURE_D3D12_OPTIONS1
     D3D12_FEATURE_DATA_D3D12_OPTIONS3 D3D12_FEATURE_D3D12_OPTIONS3
     D3D12_FEATURE_DATA_D3D12_OPTIONS4 D3D12_FEATURE_D3D12_OPTIONS4
@@ -183,6 +193,7 @@ struct Answers {
     atomics: Option<D3D12_FEATURE_DATA_D3D12_OPTIONS9>,
     heap_atomics: Option<D3D12_FEATURE_DATA_D3D12_OPTIONS11>,
     barriers: Option<D3D12_FEATURE_DATA_D3D12_OPTIONS12>,
+    pairs: Option<D3D12_FEATURE_DATA_FORMAT_SUPPORT>,
 }
 
 impl Answers {
@@ -204,6 +215,7 @@ impl Answers {
             atomics: answer(device, Default::default()),
             heap_atomics: answer(device, Default::default()),
             barriers: answer(device, Default::default()),
+            pairs: answer(device, about_pairs()),
         }
     }
 
@@ -229,10 +241,23 @@ impl Answers {
             atomic64_heap: self
                 .heap_atomics
                 .map(|o| o.AtomicInt64OnDescriptorHeapResourceSupported.as_bool()),
+            ordered_views: self.plain.map(|o| o.ROVsSupported.as_bool()),
+            pair_loads: self.plain.zip(self.pairs).map(|(o, p)| {
+                o.TypedUAVLoadAdditionalFormats.as_bool()
+                    && p.Support2.contains(D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD)
+            }),
             doubles: self
                 .plain
                 .map(|o| o.DoublePrecisionFloatShaderOps.as_bool()),
         }
+    }
+}
+
+/// This one is asked about a format.
+fn about_pairs() -> D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: DXGI_FORMAT_R32G32_UINT,
+        ..Default::default()
     }
 }
 
@@ -267,6 +292,8 @@ mod tests {
         int64: Some(true),
         atomic64_typed: Some(true),
         atomic64_heap: Some(true),
+        ordered_views: Some(true),
+        pair_loads: Some(true),
         doubles: Some(true),
     };
 
@@ -276,7 +303,8 @@ mod tests {
             ALL.line(),
             "the card has shader model 6.6, resource binding tier 3, tiled resources tier 2, waves of 32 lanes, \
              ray tracing tier 1.1, enhanced barriers, mesh shaders, SV_Barycentrics, native 16-bit operations, \
-             64-bit integers, 64-bit atomics on typed images, 64-bit atomics on views from the heap, doubles; \
+             64-bit integers, 64-bit atomics on typed images, 64-bit atomics on views from the heap, \
+             rasterizer ordered views, typed loads of R32G32_UINT, doubles; \
              it lacks nothing of these"
         );
     }
@@ -288,6 +316,7 @@ mod tests {
             wave_lanes: Some((8, 32)),
             barycentrics: Some(false),
             atomic64_typed: Some(false),
+            pair_loads: Some(false),
             doubles: Some(false),
             ..ALL
         };
@@ -295,11 +324,12 @@ mod tests {
         let (has, lacks) = line.split_once("; it lacks ").expect("both halves");
         assert_eq!(
             lacks,
-            "SV_Barycentrics, 64-bit atomics on typed images, doubles"
+            "SV_Barycentrics, 64-bit atomics on typed images, typed loads of R32G32_UINT, doubles"
         );
+        assert!(has.contains("rasterizer ordered views"), "{has}");
         assert!(has.contains("waves of 8 to 32 lanes"), "{has}");
         assert!(has.contains("atomics on views from the heap"), "{has}");
-        for gone in ["SV_Barycentrics", "typed images", "doubles"] {
+        for gone in ["SV_Barycentrics", "typed images", "typed loads", "doubles"] {
             assert!(!has.contains(gone), "{gone} in {has}");
         }
     }
@@ -310,6 +340,7 @@ mod tests {
         let card = Abilities {
             atomic64_typed: None,
             atomic64_heap: None,
+            ordered_views: None,
             wave_lanes: None,
             ..ALL
         };
@@ -317,7 +348,8 @@ mod tests {
         let (known, open) = line.split_once("; not answered: ").expect("said apart");
         assert_eq!(
             open,
-            "wave lanes, 64-bit atomics on typed images, 64-bit atomics on views from the heap"
+            "wave lanes, 64-bit atomics on typed images, 64-bit atomics on views from the heap, \
+             rasterizer ordered views"
         );
         assert!(known.ends_with("it lacks nothing of these"), "{known}");
         assert!(
@@ -354,9 +386,12 @@ mod tests {
             number(a.atomics),
             number(a.heap_atomics),
             number(a.barriers),
+            number(a.pairs),
         ];
-        assert_eq!(of, [7, 0, 8, 21, 23, 27, 32, 37, 40, 41]);
+        assert_eq!(of, [7, 0, 8, 21, 23, 27, 32, 37, 40, 41, 3]);
         assert_eq!(MODEL.0, 0x66);
+        // (Two 32-bit whole numbers without a sign. One such number alone is 42, and every card reads that.)
+        assert_eq!(about_pairs().Format.0, 17);
     }
 
     #[test]
@@ -433,6 +468,7 @@ mod tests {
             atomics: Some(Default::default()),
             heap_atomics: Some(Default::default()),
             barriers: Some(Default::default()),
+            pairs: Some(Default::default()),
         };
         let none = Abilities {
             shader_model: Some(0x65),
@@ -447,6 +483,8 @@ mod tests {
             int64: Some(false),
             atomic64_typed: Some(false),
             atomic64_heap: Some(false),
+            ordered_views: Some(false),
+            pair_loads: Some(false),
             doubles: Some(false),
         };
         assert_eq!(no.abilities(), none);
@@ -542,6 +580,40 @@ mod tests {
                 ..none
             }
         );
+        let (ordered, loads, flag, format, others) = (
+            with(&|a| a.plain.as_mut().unwrap().ROVsSupported = yes),
+            with(&|a| {
+                a.plain.as_mut().unwrap().TypedUAVLoadAdditionalFormats = yes;
+                a.pairs.as_mut().unwrap().Support2 = D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD;
+            }),
+            with(&|a| a.plain.as_mut().unwrap().TypedUAVLoadAdditionalFormats = yes),
+            with(&|a| a.pairs.as_mut().unwrap().Support2 = D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD),
+            with(&|a| {
+                a.plain.as_mut().unwrap().TypedUAVLoadAdditionalFormats = yes;
+                let pairs = a.pairs.as_mut().unwrap();
+                pairs.Support1 = D3D12_FORMAT_SUPPORT1_SHADER_LOAD;
+                pairs.Support2 = D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
+            }),
+        );
+        assert_eq!(
+            ordered,
+            Abilities {
+                ordered_views: Some(true),
+                ..none
+            }
+        );
+        assert_eq!(
+            loads,
+            Abilities {
+                pair_loads: Some(true),
+                ..none
+            }
+        );
+        assert_eq!(
+            [flag, format, others],
+            [none; 3],
+            "the flag without the format, the format without the flag, and all else the format can do"
+        );
         let tier = |t: i32| {
             with(&move |a| {
                 a.plain.as_mut().unwrap().ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER(t)
@@ -571,7 +643,36 @@ mod tests {
                 ..none
             }
         );
+        assert_eq!(
+            with(&|a| a.pairs = None),
+            Abilities {
+                pair_loads: None,
+                ..none
+            }
+        );
         assert_eq!(Answers::default().abilities(), Abilities::default());
+    }
+
+    /// The questions as they are asked: Windows' software card has both.
+    #[test]
+    fn the_software_card_says_it_can_order_and_read_pairs() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain calls; the device ends with its variable.
+        let made = unsafe {
+            CreateDXGIFactory1::<IDXGIFactory4>()
+                .and_then(|factory| factory.EnumWarpAdapter::<IDXGIAdapter>())
+                .and_then(|card| D3D12CreateDevice(&card, D3D_FEATURE_LEVEL_12_0, &mut device))
+        };
+        let Some(device) = device.filter(|_| made.is_ok()) else {
+            return eprintln!("no software device: not tried");
+        };
+        let said = Answers::of(&device).abilities();
+        assert_eq!(
+            (said.ordered_views, said.pair_loads),
+            (Some(true), Some(true))
+        );
     }
 
     /// Every card of this PC, by name: what the start would say of it.
