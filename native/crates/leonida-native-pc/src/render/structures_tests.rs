@@ -333,6 +333,44 @@ fn memory_is_there_before_the_card_sees_it() {
     assert_eq!([at, HIGH + 0x100, 0, 0x10].map(|at| s.d.r.is_there(at)), [true, true, false, false]);
 }
 
+/// The card itself counts the instances with nothing in them, and says why; so does the report on a card that is lost, or that no list comes back from.
+#[test]
+fn instances_with_nothing_in_them_are_counted() {
+    let Some(mut s) = Scene::new() else { return };
+    s.d.write(HIGH + 0x100, &corners(0.0, 5.0).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+    let geometry = s.geometry([0, 6], [0, 3], 0, 0, HIGH + 0x100, 12);
+    let (record, at) = s.record(4, &[geometry], 0);
+    // SAFETY: a record of the test's.
+    unsafe { s.d.rec.build(&[record], &[at], &[]) };
+    let taken = s.d.r.rays.take(4096).expect("memory for a structure");
+    s.top(&[(0.0, 1, taken), (0.0, 2, at), (0.0, 3, 0)]);
+    assert_eq!((s.hits()[0], s.d.r.rays.left_out()), (hit(20000, 5.0, 1, 0.0), [1, 1, 0, 0, 3]), "two of nothing, and the one behind them is hit");
+    s.top(&[(0.0, 1, taken), (f32::INFINITY, 2, at), (0.0, 3, 0x10_0000), (0.0, 4, at)]);
+    assert_eq!((s.hits()[0], s.d.r.rays.left_out()), (hit(40000, 5.0, 1, 0.0), [1, 2, 1, 1, 7]));
+    let line = s.d.r.rays.line();
+    assert!(line.contains("; instances with nothing in them: 1 name no structure, 2 one that is not built, 1 one that is not ours, 1 lie nowhere, of 7 looked up;"), "{line}");
+    let told = super::super::super::crash::told(&s.d.gpu.device);
+    // (Of a card that is lost, or that nothing comes back from; and of one that stands still for half a minute and is there.)
+    for told in [told, crate::render::how_far()] {
+        assert!(told.contains("; instances with nothing in them: 1 name no structure, 2 one that is not built, 1 one that is not ours, 1 lie nowhere, of 7 looked up"), "{told}");
+    }
+}
+
+/// The counts are on their way before anything is built of the instances they are of, and no build runs beside the copy: a card that stops at that very build has
+/// told them.
+#[test]
+fn the_instances_are_counted_before_anything_is_built_of_them() {
+    let (all, list) = super::super::super::noted::tests::told(false, std::time::Duration::ZERO);
+    let Some(mut s) = Scene::with(Some(list)) else { return };
+    all.lock().unwrap().clear();
+    s.top(&[(0.0, 1, 0)]);
+    let kinds = |said: &String| ["build", "barriers", "dispatch", "copy"].into_iter().find(|kind| said.starts_with(kind));
+    let mut order: Vec<&str> = all.lock().unwrap().iter().filter_map(kinds).collect();
+    order.dedup();
+    let from = order.iter().position(|&kind| kind == "dispatch").expect("the program that looks them up");
+    assert_eq!(order[from..].iter().take(5).copied().collect::<Vec<_>>(), ["dispatch", "barriers", "copy", "barriers", "build"], "{order:?}");
+}
+
 /// Which way a program goes that traces nothing: a lost card's log is to say it.
 #[test]
 fn rays_without_a_structure_named_for_them_are_counted() {

@@ -449,7 +449,8 @@ impl Recorder {
         if top && job.of.count != 0 {
             let (table, [low, high, entries]) = all.places();
             let (from, at) = split(instances);
-            let words = vec![job.of.count, at, place, low, high, entries];
+            let empty = all.left_at().1;
+            let words = vec![job.of.count, at, place, low, high, entries, empty as u32, (empty >> 32) as u32];
             let beside = self.bench(descriptions);
             build.instances = beside;
             batch.unpacking.push(Run { step: Step::Instances, words, from: [from, table], to: all.pool(), beside, groups: job.of.count.div_ceil(THREADS) });
@@ -555,6 +556,7 @@ impl Recorder {
                 list.SetComputeRootShaderResourceView(2, step.from[1]);
                 list.SetComputeRootUnorderedAccessView(3, step.to);
                 list.SetComputeRootUnorderedAccessView(4, if step.beside != 0 { step.beside } else { step.to });
+                list.SetComputeRootUnorderedAccessView(5, r.rays.left_at().0);
                 list.Dispatch(step.groups, 1, 1);
                 if self.grows(list, DRAW)? {
                     last = None;
@@ -587,6 +589,12 @@ impl Recorder {
                     return r.why(&why);
                 }
                 rays::barrier(&list);
+                // (How many instances have nothing in them is told before anything is built of them, and nothing is built beside that: a card that stops there has
+                // told it.)
+                if batch.unpacking.iter().any(|r| r.step == Step::Instances) {
+                    r.rays.tells(&list);
+                    rays::barrier(&list);
+                }
                 r.rays.counts.unpacked.fetch_add(batch.unpacking.iter().filter(|r| r.step != Step::Instances).count() as u64, Relaxed);
             }
             if let Err(why) = self.run_steps(&mut list, &batch.beside) {

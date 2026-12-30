@@ -79,43 +79,52 @@ fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Memory of this process's, all noughts, that the card can write into and that is still there when the device is not: where it is, and what holds it. (It is
+/// never given back.)
+pub(super) fn memory(device: &ID3D12Device, bytes: usize) -> windows::core::Result<(usize, ID3D12Heap, ID3D12Resource)> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes as u64,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        // (What such a heap asks of a buffer in it.)
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
+        ..Default::default()
+    };
+    // SAFETY: fresh memory; a heap over all of it and a buffer from its beginning; out pointers of ours.
+    unsafe {
+        // (A heap takes whole pieces of 64 KiB.)
+        let whole = bytes.next_multiple_of(1 << 16);
+        let memory = VirtualAlloc(None, whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if memory.is_null() {
+            return Err(windows::core::Error::from_thread());
+        }
+        let heap: ID3D12Heap = device.cast::<ID3D12Device3>()?.OpenExistingHeapFromAddress(memory)?;
+        super::ours::counted(super::ours::Kind::ReadBack, &heap, whole as u64);
+        let mut buffer: Option<ID3D12Resource> = None;
+        device.CreatePlacedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut buffer)?;
+        Ok((memory as usize, heap, buffer.ok_or_else(windows::core::Error::empty)?))
+    }
+}
+
 impl Marks {
     fn new(device: &ID3D12Device) -> windows::core::Result<Marks> {
-        let bytes = LISTS * WORDS * size_of::<u32>();
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: bytes as u64,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            // (What such a heap asks of a buffer in it.)
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
-            ..Default::default()
-        };
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
-        // SAFETY: fresh memory, all noughts, that is never given back; a heap over all of it and a buffer from its beginning; out pointers of ours.
-        unsafe {
-            device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut options).cast(), size_of_val(&options) as u32)?;
-            let memory = VirtualAlloc(None, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-            if memory.is_null() {
-                return Err(windows::core::Error::from_thread());
-            }
-            let heap: ID3D12Heap = device.cast::<ID3D12Device3>()?.OpenExistingHeapFromAddress(memory)?;
-            super::ours::counted(super::ours::Kind::ReadBack, &heap, bytes as u64);
-            let mut buffer: Option<ID3D12Resource> = None;
-            device.CreatePlacedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut buffer)?;
-            let buffer = buffer.ok_or_else(windows::core::Error::empty)?;
-            Ok(Marks {
-                words: memory.cast(),
-                card: buffer.GetGPUVirtualAddress(),
-                _held: (heap, buffer),
-                kinds: options.WriteBufferImmediateSupportFlags.0,
-                sent: Mutex::default(),
-                next: AtomicU32::new(0),
-            })
-        }
+        // SAFETY: an out pointer of ours.
+        unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut options).cast(), size_of_val(&options) as u32)? };
+        let (words, heap, buffer) = memory(device, LISTS * WORDS * size_of::<u32>())?;
+        Ok(Marks {
+            words: words as *const AtomicU32,
+            // SAFETY: a plain question.
+            card: unsafe { buffer.GetGPUVirtualAddress() },
+            _held: (heap, buffer),
+            kinds: options.WriteBufferImmediateSupportFlags.0,
+            sent: Mutex::default(),
+            next: AtomicU32::new(0),
+        })
     }
 
     fn word(&self, list: usize, which: usize) -> u32 {
