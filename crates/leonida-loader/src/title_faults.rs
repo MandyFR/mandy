@@ -138,6 +138,18 @@ fn parent_has_room(ctx: &CONTEXT) -> bool {
     count.zip(room(0x364)).is_some_and(|(count, room)| u32::from(count) <= room)
 }
 
+/// Whether somebody asks for a kind who can take "none" for an answer. One cannot: who opens a pack registers the pack
+/// itself, makes an index of the handle it gets back without a look at it, and writes there, which with "none" is
+/// outside of the array. That one is known by where the lookup and its caller return to, both of whose frames the
+/// title's code fixes.
+fn none_is_an_answer(ctx: &CONTEXT) -> bool {
+    /// How far behind the fault each returns to, and where on the stack that stands.
+    const THE_PACK_ITSELF: [(u64, u64); 2] = [(0x38, 0x258_e252 - 0x56_edab), (0xc8, 0x1de_eaef - 0x56_edab)];
+    !THE_PACK_ITSELF.iter().all(|&(at, on)| {
+        number(ctx.Rsp.wrapping_add(at)).map(u64::from_le_bytes) == Some(ctx.Rip.wrapping_add(on))
+    })
+}
+
 const fn no_slot(at: usize, field: u64, code: &'static [(usize, Code)]) -> Place {
     Place {
         name: "slot",
@@ -166,11 +178,11 @@ fn context_free(ctx: &CONTEXT) -> bool {
 static PLACES: [Place; 30] = [
     // The kind of a streamed object: three tables are asked for its number, and only the first two answers are tested.
     // Met at the end of the loading, on some PCs at every start. The caller asks a table with the kind; 255 is the one
-    // number that table answers "none" for, and the caller then leaves by its own way out.
+    // number that table answers "none" for, and the caller then leaves by its own way out. (But for one caller.)
     Place {
         name: "kind",
         at: 0x56_edab,
-        fault: reads(rax, 0xe),
+        fault: Fault::ReadsWhere { register: rax, field: 0xe, so: none_is_an_answer },
         answer: Answer::At(0x56_edae, Some(0xff)),
         code: &[
             (0x56_eda1, Code::new(23, 0x6fbc_1b16_733c_4bdc)),
@@ -727,6 +739,33 @@ mod tests {
         assert_eq!(goes_on(0x56_edab), (0x56_edae, 0xff));
     }
 
+    /// Whoever registers a pack itself would write outside of an array with "none": that stays the crash it was.
+    #[test]
+    fn a_pack_itself_without_a_kind_stays_a_crash() {
+        let place = place(0x56_edab);
+        let asked = |lookup: usize, caller: usize| {
+            let mut stack = [0u64; 0x1a];
+            (stack[0x38 / 8], stack[0xc8 / 8]) = ((BASE_AT + lookup) as u64, (BASE_AT + caller) as u64);
+            let (fault, mut ctx) = faulting(place);
+            ctx.Rsp = stack.as_ptr() as u64;
+            answer(place, BASE_AT, &fault, &mut ctx, there)
+        };
+        assert!(!asked(0x258_e252, 0x1de_eaef));
+        // The two calls for what is inside the pack, and other ways to the lookup.
+        assert!(asked(0x258_e252, 0x1de_f358) && asked(0x258_e252, 0x1de_f3d3) && asked(0x56_ed00, 0x1de_eaef));
+    }
+
+    /// Those two returns are right behind the title's calls, in the player's copy.
+    #[test]
+    fn a_pack_itself_is_known_by_the_titles_calls() {
+        let Some(file) = player_copy() else { return };
+        for (from, len, to) in [(0x258_e220, 0x32, 0x258_e252), (0x1de_eaea, 5, 0x1de_eaef)] {
+            let code = in_file(&file, from, len).unwrap();
+            let last = iced_x86::Decoder::with_ip(64, code, from as u64, iced_x86::DecoderOptions::NONE).into_iter().last().unwrap();
+            assert!(last.next_ip() == to && matches!(last.mnemonic(), iced_x86::Mnemonic::Call), "{to:#x}");
+        }
+    }
+
     #[test]
     fn an_object_in_no_table_has_no_size() {
         let (at, record) = goes_on(0x28c_debd);
@@ -916,7 +955,7 @@ mod tests {
     #[test]
     fn any_other_fault_stays_a_crash() {
         // (Those that look at more of the title than registers have tests of their own.)
-        let alone = |place: &&Place| !matches!(place.fault, Fault::ReadsWhere { .. }) && place.name != "names";
+        let alone = |place: &&Place| !["slot", "names"].contains(&place.name);
         for place in PLACES.iter().filter(alone) {
             let (fault, ctx) = faulting(place);
             assert!(answer(place, BASE_AT, &fault, &mut { ctx }, there), "{:#x}", place.at);
@@ -939,11 +978,10 @@ mod tests {
                 refused(&|fault, _| fault.ExceptionInformation[0] = 1); // a write
             }
             match place.fault {
-                Fault::Reads { register, .. } | Fault::ReadsEither { register, .. } => {
+                Fault::Reads { register, .. } | Fault::ReadsEither { register, .. } | Fault::ReadsWhere { register, .. } => {
                     refused(&|fault, _| fault.ExceptionInformation[1] += 8);
                     refused(&|_, ctx| *register(ctx) += 0x1000);
                 }
-                Fault::ReadsWhere { .. } => {}
                 Fault::ReadsFrom(register) => refused(&|_, ctx| *register(ctx) += 0x1000),
                 Fault::NoTable => refused(&|fault, _| fault.ExceptionInformation[1] += 8),
                 Fault::Stop => {}

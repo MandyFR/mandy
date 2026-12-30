@@ -1785,3 +1785,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `../crates/leonida-loader/src/title_faults.rs` (`kind`, the size)
 
 - After clancy-larp v3.1.11 (`4dd41feb`, ka1qux, GPL-3.0-or-later), its `engine/entry_type.rs`: the size of what none of the title's three tables knows is 0.
+
+`../crates/leonida-loader/src/title_faults.rs` (`none_is_an_answer`)
+
+- That the pack itself must not be told "none" is after clancy-larp v3.1.11 (`4dd41feb`, ka1qux, GPL-3.0-or-later), its `engine/entry_type.rs`; how that caller is known is ours.
