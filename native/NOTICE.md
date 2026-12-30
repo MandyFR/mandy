@@ -1747,3 +1747,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `../apps/leonida/src/title_fixes/script_repairs.rs` and its folder (the repairs of the title's scripts, for both engines)
 
 - From [EngineHook](https://git.gtahub.st/system/EngineHook-archive) 3.2.0 (GPL-3.0-or-later), by the EngineHook authors: the places and the repairs.
+
+`crates/leonida-native-pc/src/render/busy.rs` (the busiest threads in the log)
+
+- From Tequila `af6310c0` (Marc Mas, github.com/recompdev/tequila, GPL-3.0-or-later), its `render/busy.rs`: here every 30 seconds.
