@@ -350,10 +350,18 @@ impl KeyCapLayout {
         Self(result)
     }
 
-    pub fn show(self) {
-        if KEY_CAPS.load(Ordering::Relaxed) != self.0 {
+    /// The pictures are these from now on; whether they were others.
+    pub fn show(self) -> bool {
+        let others = KEY_CAPS.load(Ordering::Relaxed) != self.0;
+        if others {
             KEY_CAPS.store(self.0, Ordering::Relaxed);
         }
+        others
+    }
+
+    /// Whether this button shows the keys that are the button's own there, beside what the driving has on it.
+    pub fn is_literal(self, source: u8) -> bool {
+        self.marker(source) == LITERAL_LOOK
     }
 
     fn code(self, source: u8) -> usize {

@@ -2748,6 +2748,79 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(leonida_core::pad::PadControl, Vec<u8>)
     ]
 }
 
+/// Where the title's captions are looked at from, as the keys go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wheel {
+    Road,
+    Cinematic,
+    /// On foot, in the air, and at the wheel with the map, a menu, a wheel or the phone over it: the keys are those on foot, or their captions' own.
+    Elsewhere,
+}
+
+/// The keys of the title's controls at the wheel, first choice first, where they are not those on foot: its captions there
+/// (`leonida_game::prompts::use_driving_keys`).
+pub fn driving_keys() -> Vec<(leonida_core::pad::PadControl, Vec<u8>)> {
+    driving_keys_of(&load_config())
+}
+
+fn driving_keys_of(cfg: &Bindings) -> Vec<(leonida_core::pad::PadControl, Vec<u8>)> {
+    use leonida_core::pad::PadControl as C;
+    let all = |lists: &[&[u8]]| -> Vec<u8> {
+        let mut keys = Vec::new();
+        for &vk in lists.iter().copied().flatten() {
+            if vk != 0 && !keys.contains(&vk) {
+                keys.push(vk);
+            }
+        }
+        keys
+    };
+    let still = |bit: u32| -> Vec<u8> {
+        cfg.buttons.iter().filter(|&&(vk, of)| of == bit && !is_the_wheels(cfg, vk)).map(|&(vk, _)| vk).collect()
+    };
+    // (A trigger on a button of the mouse shoots or does nothing there: it is no gas and no brake.)
+    let pedal = |vk: u8| if is_mouse_vk(vk) { 0 } else { vk };
+    let shoots = match cfg.right_trigger_vk {
+        own if is_mouse_vk(own) => own,
+        _ if cfg.click_is_free(0x01, true) => 0x01,
+        _ => 0,
+    };
+    vec![
+        (C::LeftStick, all(&[&cfg.horn_vks, &still(LEFT_STICK)])),
+        (C::A, all(&[&[cfg.handbrake_vk], &still(A)])),
+        (leonida_game::prompts::LITERAL_A_SLOT, still(A)),
+        (C::X, all(&[&cfg.headlights_vks, &still(X)])),
+        (C::B, still(B)),
+        (C::LeftTrigger, all(&[&cfg.move_down, &[pedal(cfg.left_trigger_vk)]])),
+        (C::RightTrigger, all(&[&cfg.move_up, &[pedal(cfg.right_trigger_vk)]])),
+        (C::RightShoulder, all(&[&[shoots], &still(RIGHT_SHOULDER)])),
+    ]
+}
+
+/// Whether a key does something of the wheel's own there, and not what it does on foot ([`eval_buttons`]).
+fn is_the_wheels(cfg: &Bindings, vk: u8) -> bool {
+    matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3)
+        || vk == cfg.handbrake_vk
+        || [&cfg.horn_vks, &cfg.radio_vks, &cfg.headlights_vks].iter().any(|vks| vks.contains(&vk))
+}
+
+/// Which of the title's captions show a key of the wheel's own now, by the numbers it has for its pad's controls.
+fn wheel_captions(cfg: &Bindings, at: Wheel) -> leonida_game::prompts::KeyCapLayout {
+    use leonida_game::prompts::KeyCapLayout;
+    const B_AND_X: [u8; 2] = [5, 7];
+    const A_B_X: [u8; 3] = [6, 5, 7];
+    match at {
+        Wheel::Elsewhere => KeyCapLayout::default(),
+        Wheel::Road if cfg.handbrake_vk != 0 => KeyCapLayout::driving_with_literals(Some, &B_AND_X),
+        Wheel::Road => KeyCapLayout::driving_with_literals(|from| (from != 6).then_some(from), &A_B_X),
+        // (The clicks are the camera's speeds, as on foot, and the handbrake gives its key back. Shift leans, and a Ctrl that is not B.)
+        Wheel::Cinematic => {
+            let first = |bit: u32| cfg.buttons.iter().find(|&&(_, of)| of == bit).map_or(0, |&(vk, _)| vk);
+            let leans = matches!(first(A), 0x10 | 0x11 | 0xA0..=0xA3);
+            KeyCapLayout::driving_with_literals(|from| (from == 10 && !cfg.horn_vks.is_empty()).then_some(10), if leans { &A_B_X[..1] } else { &[] })
+        }
+    }
+}
+
 pub fn mouse_captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
 }
@@ -4663,6 +4736,13 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     }
 
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
+    // The title's captions name the wheel's keys while they count.
+    let at = match () {
+        () if !driving || wheel_open || map_open || crate::mousehook::is_phone_open() => Wheel::Elsewhere,
+        () if cinematic => Wheel::Cinematic,
+        () => Wheel::Road,
+    };
+    wheel_captions(&cfg, at).show();
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
     } else {
@@ -4820,6 +4900,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     }
 }
 
+#[cfg(test)]
+mod at_the_wheel;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -6445,6 +6527,73 @@ pub(crate) mod tests {
             import_into(&mut s, &ControlsImport { profile: Some(Profile::Custom), keyboard_driving: said, binds: binds.clone(), ..Default::default() });
             assert_eq!(started(&s.raw_text).keyboard_driving, after, "{before} {said:?}:\n{}", s.raw_text);
         }
+    }
+
+    /// What a caption of the title's says at the wheel is what the key does there: a caption's key, pressed by itself, presses the control it stands for.
+    #[test]
+    fn the_captions_at_the_wheel_name_the_keys_that_work_there() {
+        use leonida_core::pad::PadControl as C;
+        // In the order the title numbers its pad's controls.
+        const CONTROLS: [(u8, C, u32); 8] = [
+            (4, C::Y, Y), (5, C::B, B), (6, C::A, A), (7, C::X, X), (10, C::LeftStick, LEFT_STICK), (11, C::RightShoulder, RIGHT_SHOULDER), (9, C::LeftTrigger, 0), (12, C::RightTrigger, 0),
+        ];
+        let first = |keys: &[(C, Vec<u8>)], control: C| keys.iter().find(|(of, _)| *of == control).and_then(|(_, vks)| vks.first().copied());
+        // The key a caption shows, none where it is the pad's own picture, and what it presses: the buttons, and either trigger.
+        let caption = |cfg: &Bindings, at: Wheel, source: u8, control: C| {
+            let caps = wheel_captions(cfg, at);
+            // (The way out has the picture it has on foot: the movie shares that one.)
+            let own = caps.driving_label(source).filter(|of| *of != 4).map(|of| if of == 6 && source == 6 && caps.is_literal(6) { leonida_game::prompts::LITERAL_A_SLOT } else { control });
+            // (A picture for driving that no key is drawn into is the pad's own, but for the A of its own slot: there it is the one on foot.)
+            match own {
+                Some(leonida_game::prompts::LITERAL_A_SLOT) => first(&driving_keys_of(cfg), leonida_game::prompts::LITERAL_A_SLOT).or_else(|| first(&bound_keys_of(cfg), control)),
+                Some(control) => first(&driving_keys_of(cfg), control),
+                None => first(&bound_keys_of(cfg), control),
+            }
+        };
+        let does = |cfg: &Bindings, at: Wheel, vk: u8| {
+            let (keys, mb) = match vk {
+                1 => (vec![], MB_LEFT), 2 => (vec![], MB_RIGHT), 4 => (vec![], MB_MIDDLE), 5 => (vec![], MB_X1), 6 => (vec![], MB_X2),
+                0x10 => (vec![ks(0xA0)], 0), 0x11 => (vec![ks(0xA2)], 0), vk => (vec![ks(vk)], 0),
+            };
+            let cinematic = at == Wheel::Cinematic;
+            let mut buttons = eval_buttons(cfg, &keys, mb, true, cinematic, false);
+            let (mut lt, mut rt) = triggers_held(cfg, &keys, mb, true, false);
+            let mut ly = 0.0;
+            apply_driving_overrides(cfg, &keys, mb, false, cinematic, &mut buttons, &mut lt, &mut rt, &mut ly);
+            (buttons, lt > 0.0, rt > 0.0)
+        };
+        let of = |text: &str| build_bindings(&parse_ini_text(text));
+        let custom = "horn = N\nheadlights = J\nhandbrake = Mouse4\naim_key = Mouse1\nshoot_key = Mouse2\ncover = Shift, U\n";
+        let layouts = [("classic", build_bindings(&preset_entries(Profile::Classic))), ("modern", of("")), ("custom", of(custom)), ("no handbrake", of("handbrake = none\nhorn = G\n"))];
+        for (name, cfg) in &layouts {
+            for at in [Wheel::Road, Wheel::Cinematic] {
+                for (source, control, bit) in CONTROLS {
+                    // Q is the radio at the wheel; the cinematic camera's clicks are its speeds. Without a key for the horn L3 has the picture on foot
+                    // in that camera, whose key leans.
+                    let known = at == Wheel::Cinematic && (control == C::RightShoulder || control == C::LeftStick && cfg.horn_vks.is_empty());
+                    let Some(key) = caption(cfg, at, source, control) else {
+                        // The horn and the lights, where they have no key: none is that button at the wheel, and none is named.
+                        assert!(matches!(control, C::LeftStick | C::X), "{name}, {at:?}: {control:?} has no key");
+                        assert!(first(&driving_keys_of(cfg), control).is_none());
+                        continue;
+                    };
+                    let (buttons, lt, rt) = does(cfg, at, key);
+                    let right = match control { C::LeftTrigger => lt, C::RightTrigger => rt, _ => buttons & bit != 0 };
+                    assert!(right || known, "{name}, {at:?}: the caption of {control:?} says {}, which presses {buttons:#x}, {lt}, {rt}", vk_name(key));
+                }
+            }
+        }
+        // Classic, by its keys: the brake, the gas, the shot, the horn, the handbrake, back, the lights.
+        let classic = &layouts[0].1;
+        let says = |source, control| caption(classic, Wheel::Road, source, control).map(vk_name).unwrap_or_default();
+        assert_eq!([says(9, C::LeftTrigger), says(12, C::RightTrigger), says(11, C::RightShoulder)], ["S", "W", "Mouse1"]);
+        assert_eq!([says(10, C::LeftStick), says(6, C::A), says(5, C::B), says(7, C::X), says(4, C::Y)], ["G", "Space", "Backspace", "H", "F"]);
+        // Modern has no key for the horn nor for the lights: the pad's own pictures, and not Ctrl, which leans, nor Space, the handbrake.
+        let modern = &layouts[1].1;
+        assert_eq!([(10, C::LeftStick), (7, C::X)].map(|(source, control)| caption(modern, Wheel::Road, source, control)), [None; 2]);
+        assert_eq!([C::LeftStick, C::X].map(|control| first(&bound_keys_of(modern), control).map(vk_name)), [Some("Ctrl".into()), Some("Space".into())]);
+        // Everywhere else they are those on foot.
+        assert_eq!(wheel_captions(classic, Wheel::Elsewhere), leonida_game::prompts::KeyCapLayout::default());
     }
 
     #[test]
