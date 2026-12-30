@@ -1401,27 +1401,24 @@ impl Preset {
     }
 }
 
-/// The preset asked (`LEONIDA_DLSS_PRESET`: a letter, the number or `auto`), else K.
+/// The preset asked (`LEONIDA_DLSS_PRESET`: a letter, the number or `auto`), else `auto`.
 /// Read at NGX's start, and as a feature is made after the menu gave it another
 /// ([`model`]).
 fn preset() -> Preset {
     let value = std::env::var("LEONIDA_DLSS_PRESET").ok();
     asked_preset(value.as_deref()).unwrap_or_else(|v| {
         tracing::warn!(
-            "LEONIDA_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, 0 to 15, or auto): preset K is asked"
+            "LEONIDA_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, 0 to 15, or auto): the one for the quality and the card is asked"
         );
-        Preset::Fixed(PRESET_DEFAULT)
+        Preset::ByMode
     })
 }
 
 /// `LEONIDA_DLSS_PRESET`'s value as NGX's preset number: `A`..`O` are 1..15,
 /// and a number is taken as it is if NGX has it (0, its default, to 15).
-/// Unset or blank is K; anything else is the trimmed value, refused.
-fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
-    let v = value.unwrap_or("").trim();
-    if v.is_empty() {
-        return Ok(PRESET_DEFAULT);
-    }
+/// Anything else is the trimmed value, refused.
+fn parse_preset(value: &str) -> Result<u32, &str> {
+    let v = value.trim();
     match v.parse::<u32>() {
         Ok(n @ 0..=15) => Ok(n),
         Ok(_) => Err(v),
@@ -1432,24 +1429,22 @@ fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
     }
 }
 
-/// [`parse_preset`], or `auto`: by the quality.
+/// [`parse_preset`], or by the quality: unset, blank and `auto`.
 fn asked_preset(value: Option<&str>) -> Result<Preset, &str> {
-    match value {
-        Some(v) if v.trim().eq_ignore_ascii_case("auto") => Ok(Preset::ByMode),
-        _ => parse_preset(value).map(Preset::Fixed),
-    }
+    let v = value.unwrap_or("").trim();
+    if v.is_empty() || v.eq_ignore_ascii_case("auto") { Ok(Preset::ByMode) } else { parse_preset(v).map(Preset::Fixed) }
 }
 
-/// Whether the preset asked is one of DLSS 4.5's models (L, M; K when unset
-/// or refused, as [`preset`] takes it): for the F3 pill's badge, read without
-/// [`preset`]'s warning. With `auto`, the last feature's.
+/// Whether the preset asked is one of DLSS 4.5's models (L, M): for the F3
+/// pill's badge, read without [`preset`]'s warning. By the quality (unset or
+/// refused too, as [`preset`] takes it), the last feature's.
 pub(crate) fn newer_model() -> bool {
     let made = || last_feature().is_some_and(|made| matches!(made.preset.as_str(), "L" | "M"));
     newer_model_of(std::env::var("LEONIDA_DLSS_PRESET").ok().as_deref(), made)
 }
 
 fn newer_model_of(value: Option<&str>, made: impl FnOnce() -> bool) -> bool {
-    match asked_preset(value).unwrap_or(Preset::Fixed(PRESET_DEFAULT)) {
+    match asked_preset(value).unwrap_or(Preset::ByMode) {
         Preset::Fixed(preset) => matches!(preset, PRESET_L | PRESET_M),
         Preset::ByMode => made(),
     }
@@ -3698,27 +3693,17 @@ mod tests {
 
     #[test]
     fn the_dlss_preset_is_a_letter_or_a_number_ngx_knows_else_refused() {
-        // Unset or blank: K, nothing to say.
-        for value in [None, Some(""), Some("  "), Some("\t")] {
-            assert_eq!(parse_preset(value), Ok(11), "{value:?}");
+        // Unset or blank: by the quality and the card, nothing to say.
+        for value in [None, Some(""), Some("  "), Some("\t"), Some(" Auto ")] {
+            assert_eq!(asked_preset(value), Ok(Preset::ByMode), "{value:?}");
         }
-        assert_eq!(parse_preset(Some("L")), Ok(12));
-        assert_eq!(parse_preset(Some(" k ")), Ok(11));
-        assert_eq!(parse_preset(Some("13")), Ok(13));
-        assert_eq!(parse_preset(Some("0")), Ok(0));
-        assert_eq!(parse_preset(Some("15")), Ok(15));
-        assert_eq!(asked_preset(Some(" Auto ")), Ok(Preset::ByMode));
-        assert_eq!(asked_preset(None), Ok(Preset::Fixed(11)));
-        assert_eq!(asked_preset(Some("m")), Ok(Preset::Fixed(13)));
-        assert_eq!(asked_preset(Some("automatic")), Err("automatic"));
-        // Refused, with the trimmed value for the warning: the caller asks K.
-        assert_eq!(parse_preset(Some("Z")), Err("Z"));
-        assert_eq!(parse_preset(Some(" z ")), Err("z"));
-        assert_eq!(parse_preset(Some("KL")), Err("KL"));
-        assert_eq!(parse_preset(Some("16")), Err("16"));
-        assert_eq!(parse_preset(Some("99")), Err("99"));
-        assert_eq!(parse_preset(Some("-1")), Err("-1"));
-        assert_eq!(parse_preset(Some("1.5")), Err("1.5"));
+        for (value, number) in [("L", 12), (" k ", 11), ("m", 13), ("13", 13), ("0", 0), ("15", 15)] {
+            assert_eq!(asked_preset(Some(value)), Ok(Preset::Fixed(number)), "{value:?}");
+        }
+        // Refused, with the trimmed value for the warning: the caller asks by the quality.
+        for value in ["automatic", "Z", " z ", "KL", "16", "99", "-1", "1.5"] {
+            assert_eq!(asked_preset(Some(value)), Err(value.trim()));
+        }
     }
 
     #[test]
@@ -3744,7 +3729,6 @@ mod tests {
 
     #[test]
     fn the_pill_names_dlss_4_5_for_its_models_l_and_m_only() {
-        assert!(!newer_model_of(None, || true), "K when unset");
         for value in ["M", " l ", "12", "13"] {
             assert!(newer_model_of(Some(value), || false), "{value:?}");
         }
@@ -3752,18 +3736,20 @@ mod tests {
             assert!(!newer_model_of(value, || true), "{value:?}");
         }
         for made in [false, true] {
-            assert_eq!(newer_model_of(Some("auto"), || made), made, "that of the last feature made");
+            for value in [None, Some("auto"), Some("nonsense")] {
+                assert_eq!(newer_model_of(value, || made), made, "that of the last feature made: {value:?}");
+            }
         }
     }
 
     #[test]
-    fn auto_takes_nvidia_s_model_for_the_quality_on_cards_made_for_it() {
+    fn auto_takes_the_newer_models_where_the_scene_is_made_larger_on_cards_made_for_them() {
         use crate::mfg::Arch;
         // DLAA, Quality, Balanced, Performance, Ultra Performance.
         let ratios = [1.0, 2.0 / 3.0, 0.58, 0.5, 1.0 / 3.0];
         let names = |arch| ratios.map(|r| preset_name(preset_for(arch, perf_quality(r))));
         for arch in [Arch::Ada, Arch::Blackwell] {
-            assert_eq!(names(arch), ["K", "K", "K", "M", "L"], "{arch:?}");
+            assert_eq!(names(arch), ["K", "M", "M", "M", "L"], "{arch:?}");
         }
         for arch in [Arch::AmpereTuring, Arch::Other] {
             assert_eq!(names(arch), ["K"; 5], "{arch:?}");

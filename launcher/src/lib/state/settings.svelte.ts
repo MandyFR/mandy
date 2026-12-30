@@ -63,7 +63,8 @@ const KEPT_IN = 'data_dir'
  * shows. Writes are promise chains, so two are never in flight together and they land in the order they were made.
  */
 export class SettingsStore {
-  readonly definitions: Definition[]
+  readonly #definitions: Definition[]
+  readonly #nativeDefinitions: Definition[]
   readonly #commands: SettingsCommands
   readonly #onGameNear: ((folder: string) => void) | undefined
   readonly #defaultLaunch: LaunchOptions
@@ -127,7 +128,15 @@ export class SettingsStore {
     config.shortcutsAsked = config.shortcutsAsked === true
     this.#config = config
     this.#defaultLaunch = structuredClone(boot.defaultLaunch)
-    this.definitions = boot.definitions
+    this.#definitions = boot.definitions
+    this.#nativeDefinitions = boot.definitions.map((d) =>
+      d.nativeDefault ? { ...d, defaultDetail: d.nativeDefault } : d,
+    )
+  }
+
+  /** The game's settings, with the defaults of the engine chosen. */
+  get definitions(): Definition[] {
+    return this.#config.launch.engine === 'native' ? this.#nativeDefinitions : this.#definitions
   }
 
   get config(): Config {

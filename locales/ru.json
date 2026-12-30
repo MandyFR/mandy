@@ -352,7 +352,7 @@
     "look.start.cores.label": "Ядра процессора",
     "look.start.display_mode.about": "Во весь экран или в окне. Alt+Enter тоже переключает.",
     "look.start.display_mode.label": "Режим экрана",
-    "look.start.dlss_preset.about": "Модель, которая восстанавливает картинку. M и L нагружают карту сильнее, чем K. Авто берёт их только в самых быстрых режимах, на RTX 40 и 50.",
+    "look.start.dlss_preset.about": "Модель, которая восстанавливает картинку. Авто берёт самую чёткую для карты: M на RTX 40 и 50, K на более старых картах и в родном разрешении.",
     "look.start.dlss_preset.label": "Модель DLSS",
     "look.start.ds_connection.about": "Для геймпада, где есть и то и другое. Авто берёт кабель, пока он подключён.",
     "look.start.ds_connection.label": "Кабель или Bluetooth",

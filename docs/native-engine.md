@@ -129,6 +129,12 @@ $env:LEONIDA_NATIVE_FRAME_GENERATION = "off"
 
 F3 shows how the game runs, as with the usual engine. `LEONIDA_NATIVE_SCENE=<file>` plays a script (`native/docs/scenes`).
 
+## Rows of the F1 menu with another default here
+
+The same `settings.ini` gives the same picture with both engines, but for two rows nobody has touched
+(`USUAL_DEFAULTS_HERE` in `leonida-native-game/src/settings.rs`): **Texture sharpness** (`texture_sharpness`) is *full* here and *soft* with
+the usual engine, and **Sharpening** (`upscaler_sharpening`) 0.2 here and off there. The launcher shows the default of the engine chosen.
+
 ## Rows of the F1 menu that only this engine has
 
 | row | where | values, the first by itself | variable |

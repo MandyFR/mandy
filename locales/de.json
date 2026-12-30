@@ -353,7 +353,7 @@
         "look.start.cores.label": "Prozessorkerne",
         "look.start.display_mode.about": "Füllt den Bildschirm oder bleibt im Fenster. Alt+Enter wechselt auch.",
         "look.start.display_mode.label": "Anzeigemodus",
-        "look.start.dlss_preset.about": "Das Modell, das das Bild rekonstruiert. M und L verlangen der Karte mehr ab als K. Auto nimmt sie nur in den schnellsten Modi, auf RTX 40 und 50.",
+        "look.start.dlss_preset.about": "Das Modell, das das Bild wieder aufbaut. Auto nimmt das schärfste, für das die Karte gemacht ist: M auf RTX 40 und 50, K auf älteren Karten und in nativer Auflösung.",
         "look.start.dlss_preset.label": "DLSS-Modell",
         "look.start.ds_connection.about": "Für einen Controller mit beidem. Auto nimmt das Kabel, solange es steckt.",
         "look.start.ds_connection.label": "Kabel oder Bluetooth",

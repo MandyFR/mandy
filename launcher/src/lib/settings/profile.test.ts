@@ -14,7 +14,7 @@ describe('graphicsPreset', () => {
 
 describe('ps5ProWrites', () => {
   const writes = (gpu: string | null) => ps5ProWrites({ gpu })
-  const dlss = { upscaler: 'dlss', dlssPreset: 'K', reflex: 'boost' }
+  const dlss = { upscaler: 'dlss', dlssPreset: 'default', reflex: 'boost' }
   const all = { upscaler_mode: 'quality', frame_generation: '2x', frame_rate: 'unlimited' }
   test.each(['NVIDIA GeForce RTX 4070 Laptop GPU', 'NVIDIA GeForce RTX 5090'])('%s: DLSS for both', (gpu) => {
     expect(writes(gpu)).toEqual({ ...all, ...dlss, frame_generator: 'dlss' })

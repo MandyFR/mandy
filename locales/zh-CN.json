@@ -353,7 +353,7 @@
         "look.start.cores.label": "处理器核心",
         "look.start.display_mode.about": "占满屏幕或保持窗口。Alt+Enter 也可切换。",
         "look.start.display_mode.label": "显示模式",
-        "look.start.dlss_preset.about": "重建画面所用的模型。M 和 L 比 K 更吃显卡。自动只在最快的模式下、在 RTX 40 和 50 上使用它们。",
+        "look.start.dlss_preset.about": "重建画面的模型。自动会选择适合显卡的最清晰模型：RTX 40 和 50 用 M，较旧的显卡和原生分辨率用 K。",
         "look.start.dlss_preset.label": "DLSS 模型",
         "look.start.ds_connection.about": "用于两者皆有的手柄。自动：插着线时使用有线。",
         "look.start.ds_connection.label": "有线或蓝牙",
