@@ -406,3 +406,136 @@ fn the_library_leaves_a_cars_shadow_under_it() {
     let complaints = gpu.complaints();
     assert!(complaints.is_empty(), "{}", complaints.join(" | "));
 }
+
+#[test]
+fn fsr_car_uses_the_stencil_to_keep_the_bumper_while_the_road_moves() {
+    println!("adapter: Microsoft WARP (software)");
+    let gpu = Gpu::software();
+    const SIZE: [u32; 2] = [64, 32];
+    let texture =
+        |format, flags| generate::texture(&gpu.device, &plain(SIZE, format, flags)).unwrap();
+    let depth = texture(
+        DXGI_FORMAT_R32G8X24_TYPELESS,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+    );
+    let vectors = texture(DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+    let picture = texture(DXGI_FORMAT_R10G10B10A2_UNORM, D3D12_RESOURCE_FLAG_NONE);
+    let car = windows::Win32::Foundation::RECT {
+        left: 28,
+        top: 21,
+        right: 36,
+        bottom: 26,
+    };
+    let on_car = |x, y| (car.left..car.right).contains(&x) && (car.top..car.bottom).contains(&y);
+    let motions = (0..32)
+        .flat_map(|y| (0..64).map(move |x| if on_car(x, y) { 0 } else { half(12.0) }))
+        .collect::<Vec<_>>();
+    fill(&gpu, &vectors, DXGI_FORMAT_R16G16_FLOAT, SIZE, &motions);
+    fill(
+        &gpu,
+        &picture,
+        DXGI_FORMAT_R10G10B10A2_UNORM,
+        SIZE,
+        &vec![0; motions.len()],
+    );
+    let heap: ID3D12DescriptorHeap = unsafe {
+        gpu.device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+                NumDescriptors: 1,
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    let at = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+    let desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+        Format: DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+        ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+        ..Default::default()
+    };
+    // SAFETY: the view and texture stay alive through the list.
+    unsafe { gpu.device.CreateDepthStencilView(&depth, Some(&desc), at) };
+    let (home, write) = (
+        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE,
+    );
+    gpu.run(|list| unsafe {
+        old(list, &[&depth], home, write);
+        list.ClearDepthStencilView(
+            at,
+            D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
+            0.25,
+            0,
+            None,
+        );
+        list.ClearDepthStencilView(at, D3D12_CLEAR_FLAG_STENCIL, 0.0, 0x42, Some(&[car]));
+        old(list, &[&depth], write, home);
+    });
+
+    // Clearing the synthetic stencil without an optimized clear value is valid, but the debug layer flags its cost.
+    let setup = gpu.complaints();
+    assert!(setup.iter().all(|message| message.contains("did not pass any clear value")), "{}", setup.join(" | "));
+
+    let inputs = Inputs {
+        copies: Arc::new(Copies::for_tests(depth, vectors)),
+        said: Said {
+            render: SIZE,
+            vectors_size: SIZE,
+            vectors_scale: [1.0; 2],
+            inverted: true,
+            ..said()
+        },
+        view: None,
+        consumed: Default::default(),
+    };
+    let view = generate::tests::view_at(3.0);
+    let work = Work {
+        swap_chain: std::ptr::null_mut(),
+        picture: &picture,
+        into: &[],
+        inputs: &inputs,
+        view: &view,
+        earlier: None,
+        milliseconds: 20.0,
+        reset: true,
+        bright: false,
+    };
+    unsafe extern "C" fn leave(_: *mut *mut c_void, _: *const c_void) -> u32 {
+        0
+    }
+
+    let library = Box::leak(Box::new(Library { create, destroy: leave, query, dispatch, configure }));
+    let mut generation = Generation::of(library, &gpu.device, OF, 0).unwrap();
+    // The test double stands in for AMD's 3.1 provider. Exercise the same switch as the real context.
+    generation.car_enabled = car_enabled(true, "3.1");
+    let mut corrected = None;
+    for reset in [true, false] {
+        let work = Work { reset, ..work };
+        let recorded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            gpu.run(|list| corrected = generation.corrected_inputs(list, &work));
+        }));
+        assert!(recorded.is_ok(), "{}", gpu.complaints().join(" | "));
+    }
+    let [depth, vectors] = corrected.expect("the stencil must enable car correction");
+    let values = words(&gpu, &depth, DXGI_FORMAT_R32_FLOAT, SIZE);
+    assert_eq!(
+        f32::from_bits(values[24 * 64 + 32]),
+        0.3125,
+        "the body is nearer than the moving road"
+    );
+    assert_eq!(
+        f32::from_bits(values[24 * 64 + 12]),
+        0.25,
+        "the road keeps its depth"
+    );
+    assert_eq!(
+        words(&gpu, &vectors, DXGI_FORMAT_R16G16_FLOAT, SIZE),
+        motions
+    );
+    let without_stencil = Inputs { copies: copies(&gpu, SIZE), said: inputs.said, view: None, consumed: Default::default() };
+    let work = Work { inputs: &without_stencil, ..work };
+    gpu.run(|list| assert!(generation.corrected_inputs(list, &work).is_none()));
+
+    let complaints = gpu.complaints();
+    assert!(complaints.is_empty(), "{}", complaints.join(" | "));
+}
