@@ -1777,3 +1777,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-input/src/keys.rs` (`GAME_KEYS`)
 
 - After clancy-larp v3.1.11 (`4dd41feb`, ka1qux, GPL-3.0-or-later): the keys Windows names after a pad's buttons are not the keyboard's.
+
+`crates/leonida-native-pc/src/render/crawl.rs` (`is_memory`)
+
+- After clancy-larp v3.1.11 (`4dd41feb`, ka1qux, GPL-3.0-or-later): memory that Windows has moved out of the card is why a frame is slow, as a card that is over full is.

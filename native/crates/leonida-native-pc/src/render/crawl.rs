@@ -145,10 +145,16 @@ fn is_over([used, room]: [u64; 2]) -> bool {
     used > room + room / 10
 }
 
+/// Whether memory is why a frame takes long: far more in use than there is room for, or so much `outside` the card, put there by Windows
+/// ([`super::strayed`]), that every read of it goes over the bus.
+fn is_memory(used: Option<[u64; 2]>, outside: u64) -> bool {
+    used.is_some_and(is_over) || outside >= super::strayed::WORTH_A_WORD
+}
+
 /// The card took so many milliseconds for each of the frames that were looked at.
 pub(super) fn took(ms: f64) {
     let Some(file) = FILE.get() else { return };
-    let over = super::card::memory_used().is_some_and(is_over);
+    let over = is_memory(super::card::memory_used(), super::strayed::bytes());
     let (note, pc) = {
         let mut run = run();
         let before = read(&run.pc);
@@ -291,6 +297,15 @@ mod tests {
         let mib = |used: u64, room: u64| is_over([used << 20, room << 20]);
         assert!(mib(14091, 10312) && mib(14485, 10342));
         assert!(!mib(6293, 7065) && !mib(7200, 7065) && !mib(0, 0));
+    }
+
+    /// A card with room to spare by its own count, of which Windows has moved a part out: copies are no help there either.
+    #[test]
+    fn a_card_whose_memory_lies_outside_is_slow_for_that() {
+        let mib = |used: u64, room: u64, outside: u64| is_memory(Some([used << 20, room << 20]), outside << 20);
+        assert!(mib(6200, 7030, 192) && mib(6200, 7030, 64) && is_memory(None, 192 << 20));
+        assert!(mib(14091, 10312, 0));
+        assert!(!mib(6200, 7030, 0) && !mib(6200, 7030, 63) && !is_memory(None, 0));
     }
 
     #[test]
