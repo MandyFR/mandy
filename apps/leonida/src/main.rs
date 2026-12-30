@@ -54,6 +54,7 @@ mod native;
 mod near_detail;
 mod named_room;
 mod no_model;
+mod old_page;
 mod tree_reflections;
 mod no_rays;
 mod occlusion_stats;
