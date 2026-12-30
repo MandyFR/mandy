@@ -63,7 +63,7 @@
         "leave.cancel": "İptal",
         "leave.cannot": "Buradan kaydedilemiyor: önce oyunun menüsünü kullan.",
         "leave.closing": "Oyun kapanıyor…",
-        "leave.entry": "Oyundan çık",
+        "leave.entry": "Kaydet ve çık",
         "leave.no_answer": "Oyun yanıt vermedi. Kendi menüsünden kaydet.",
         "leave.not_saved": "Oyun kaydedilmedi",
         "leave.not_written": "Kayıt diske yazılamadı.",

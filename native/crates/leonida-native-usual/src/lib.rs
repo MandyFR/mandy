@@ -200,7 +200,7 @@ pub unsafe fn install(base: usize, host: Host) {
     }
     // SAFETY: the caller's promise.
     unsafe { mapmark::install_for(BUILD, base) };
-    // « Quit game » in the pause menu.
+    // « Save & quit » in the pause menu.
     mousehook::known(base);
     pause_entry::install(BUILD, base);
     says_what_they_did();
