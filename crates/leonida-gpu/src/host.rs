@@ -17226,7 +17226,7 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
         }
     }
     // Last, nearest to the end of a log that is cut.
-    for line in flights.iter().flat_map(|f| removal::stood_in(f)) {
+    for line in removal::present_lines(flights).into_iter().chain(flights.iter().flat_map(|f| removal::stood_in(f))) {
         say!("{what}, {line}");
     }
 }
@@ -21334,6 +21334,8 @@ impl Host {
             }
             crate::cardzones::layer_close(list);
             copy.close();
+            // (For a lost card's report: the flight of this list does not name it.)
+            let picture = copy.list.mark();
             let (flown, _copy_marks) = match slot {
                 Some(i) => {
                     let textures = std::iter::once(std::ptr::from_ref(shown) as usize)
@@ -21347,6 +21349,7 @@ impl Host {
                     (0, copy_marks)
                 }
             };
+            let noted = removal::picture_sent(picture, if flown == 0 { started() } else { flown }, xefg);
             // Reflex: the frame's final list is sent and signalled.
             crate::reflex::submitted();
             #[cfg(feature = "diagnostics")]
@@ -21391,6 +21394,7 @@ impl Host {
                 } else {
                     self.present_swap_chain_with(&p.swap_chain, 0, present_flags(), &mut entry)
                 });
+                removal::present_returned(noted);
                 #[cfg(feature = "diagnostics")]
                 if _copy_marks[0] != 0 && crate::texture_first_use::enabled() {
                     let cutoffs = _copy_marks;
@@ -21556,6 +21560,7 @@ impl Host {
             // With Intel's XeSS frame generation (`crate::xefg`, chosen at
             // start): its proxy swap chain in place of ours; without its DLLs
             // or where it cannot be made, ours (no frame generation).
+            let before = if crate::xefg::on() { self.video_memory_groups() } else { None };
             let intel = crate::xefg::swap_chain(
                 &factory,
                 &self.device,
@@ -21564,6 +21569,9 @@ impl Host {
                 &desc,
                 self.adapter_vendor_id(),
             );
+            if intel.is_some() {
+                self.say_memory_taken("XeSS frame generation", before);
+            }
             // With Streamline's frame generation: through its factory proxy,
             // on our own direct queue, so the swap chain is its proxy. Adapted
             // from skuza-oss/vodka (`Host::presenter`), GPL-3.0-or-later.
@@ -22063,6 +22071,14 @@ impl Host {
             shared[2] >> 20,
             shared[3] >> 20
         );
+    }
+
+    /// Says, also in a release's log, what the making of `what` did to the card's own memory: as the system counted it
+    /// `before` ([`Self::video_memory_groups`]) and does now. Other threads may ask for memory meanwhile.
+    pub(crate) fn say_memory_taken(&self, what: &str, before: Option<[[u64; 4]; 2]>) {
+        if let (Some([before, _]), Some([after, _])) = (before, self.video_memory_groups()) {
+            tracing::info!("{}", crate::cardmem::taken(what, before, after));
+        }
     }
 
     /// A buffer in system memory that the CPU maps (write-back, so reading

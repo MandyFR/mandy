@@ -395,6 +395,7 @@ pub(crate) fn create(library: ffx::Library, title: &Described) -> (Context, u32)
         }
     };
     memory("right before the upscaler's FidelityFX context is made");
+    let before = crate::host::host().and_then(|host| host.video_memory_groups());
     let mut result = ffx::ERROR;
     for pick in ffx::attempts(&offered, ffx::asked_version(&offered, "LEONIDA_FSR_VERSION")) {
         let mut over = ffx::OverrideVersion { header: Header::new(ffx::OVERRIDE_VERSION), version_id: pick.unwrap_or(0) };
@@ -423,6 +424,9 @@ pub(crate) fn create(library: ffx::Library, title: &Described) -> (Context, u32)
     memory("right after the upscaler's FidelityFX context is made");
     if result != ffx::OK || context.is_null() {
         return refused("the runtime refused it", result);
+    }
+    if let Some(host) = crate::host::host() {
+        host.say_memory_taken(card_name(library).trim_start_matches("layer: "), before);
     }
     CREATED.fetch_add(1, Relaxed);
     let running = ffx::provider(library, &mut context);
@@ -674,12 +678,14 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 }
             }
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
+            let noted = list.list.upscales(card_name(runtime.library));
             result = Some(context.record(title.reset != 0, |handle, reset| {
                 d.reset = u8::from(reset);
                 // SAFETY: the runtime's context, an open host list and live
                 // host resources.
                 unsafe { (api.dispatch)(handle, &d.header) }
             }));
+            list.list.upscaled(noted);
             if let Some(stage) = stage {
                 match result {
                     Some((ffx::OK, _)) if cleaned_by_it => crate::regeneration::cleaned(),
