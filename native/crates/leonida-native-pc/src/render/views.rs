@@ -369,6 +369,7 @@ struct Shown {
 pub(crate) struct Counts {
     /// Slots with a texture that were emptied because their place borrows another's, and those found showing one they did not keep.
     vacated: AtomicU64,
+    empty_uavs_kept: AtomicU64,
     stale: AtomicU64,
     pub(crate) records: AtomicU64,
     buffers: AtomicU64,
@@ -525,11 +526,25 @@ impl Views {
         tables: Arc<Mapped>,
         files: Arc<Files>,
     ) -> Result<Arc<Views>, String> {
+        let keep_empty_uav = std::env::var("LEONIDA_NATIVE_RENDER_KEEP_EMPTY_UAV")
+            .is_ok_and(|value| value.trim() == "1");
+        if keep_empty_uav {
+            tracing::info!("PC renderer: LEONIDA_NATIVE_RENDER_KEEP_EMPTY_UAV=1");
+        }
+        Self::new_with_empty_uavs(device, space, textures, tables, files, keep_empty_uav)
+    }
+
+    fn new_with_empty_uavs(
+        device: &ID3D12Device,
+        space: Arc<Space>,
+        textures: Arc<Textures>,
+        tables: Arc<Mapped>,
+        files: Arc<Files>,
+        keep_empty_uav: bool,
+    ) -> Result<Arc<Views>, String> {
         let copies = space.near(COPIES)?;
         let slots = slots::slots(SLOTS);
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        let keep_empty_uav = std::env::var("LEONIDA_NATIVE_RENDER_KEEP_EMPTY_UAV")
-            .is_ok_and(|value| value.trim() == "1");
         let tracked_uavs = if keep_empty_uav { TITLE } else { 0 };
         let v = Arc::new(Views {
             device: device.clone(),
@@ -655,6 +670,17 @@ impl Views {
         self.empty_uav(slot, dimension, None);
     }
 
+    fn nothing_described(&self, slot: u32, unordered: bool, words: Option<&[u32; 10]>, dimension: u32) {
+        if unordered && !self.texture_uavs.is_empty()
+            && let Some(w) = words.filter(|w| matches!(w[1], 2..=8))
+        {
+            let format = decode::pc_format(w[0]);
+            self.empty_uav(slot, w[1], Some(if format == 0 { 28 } else { format }));
+        } else {
+            self.nothing(slot, unordered, dimension);
+        }
+    }
+
     fn empty_uav(&self, slot: u32, dimension: u32, texture_format: Option<u32>) {
         self.says(slot, 0, 0, 0, 0);
         let w = empty_uav_words(dimension, texture_format);
@@ -664,6 +690,7 @@ impl Views {
             unsafe { self.device.CreateUnorderedAccessView(None, None, Some(&desc), h.at(slot)) };
         }
         if texture_format.is_some() {
+            self.counts.empty_uavs_kept.fetch_add(1, Relaxed);
             self.remember_texture_uav(slot, &w);
         }
     }
@@ -1143,8 +1170,7 @@ impl Views {
                 if self.counts.stale.fetch_add(1, Relaxed) < 32 {
                     tracing::warn!("PC renderer: slot {slot} (of {}) showed a texture that it did not keep: {:?}", self.of(slot), self.shown(slot));
                 }
-                self.turn(slot, None);
-                self.null(slot, 4);
+                self.clear_kept_view(slot);
             }
         }
     }
@@ -1197,8 +1223,7 @@ impl Views {
         // SAFETY: the caller's.
         unsafe { self.give_views(place, 0, record) };
         let _making = self.places.making(place);
-        self.turn(place, None);
-        self.null(place, 4);
+        self.clear_kept_view(place);
     }
 
     /// These textures of ours (by their numbers) go now: what still shows one, a place whose record speaks of an object that is gone, shows nothing.
@@ -1238,8 +1263,7 @@ impl Views {
             match unsafe { self.read(record) } {
                 Some(r) => self.describe(place, &r),
                 None => {
-                    self.turn(place, None);
-                    self.null(place, 4);
+                    self.clear_kept_view(place);
                 }
             }
         }
@@ -1287,7 +1311,7 @@ impl Views {
                         if resource.object != 0 {
                             self.why_of("a view of an object that is gone", || format!("slot {slot}: {:#x} as {desc:?}", resource.object));
                         }
-                        self.nothing(slot, unordered, desc.map_or(4, |d| d[1]));
+                        self.nothing_described(slot, unordered, desc.as_ref(), desc.map_or(4, |d| d[1]));
                     }
                 }
             }
@@ -1304,7 +1328,7 @@ impl Views {
                 } else if *unordered {
                     self.turn(slot, None);
                     self.why("a texture shaders write in memory without an object");
-                    self.nothing(slot, true, words[1]);
+                    self.nothing_described(slot, true, Some(&words), words[1]);
                 } else if address == 0 {
                     self.turn(slot, None);
                     self.counts.empty.fetch_add(1, Relaxed);
@@ -1458,7 +1482,7 @@ impl Views {
         match tex.viewed(unordered, part.plane) {
             Some(resource) => self.texture(slot, &resource, Some(&view), unordered),
             None if unordered && !self.texture_uavs.is_empty() => self.empty_uav(slot, view[1], Some(view[0])),
-            None => self.nothing(slot, unordered, words.map_or(4, |w| w[1].clamp(2, 10))),
+            None => self.nothing_described(slot, unordered, words, words.map_or(4, |w| w[1].clamp(2, 10))),
         }
     }
 
@@ -1707,7 +1731,7 @@ impl Views {
             let empty = self.empty_ones().get(&object).filter(|t| !unordered && t.fits(&Shape::of(shape)) && t.view(words, false).is_some()).cloned();
             let nothing = || match &empty {
                 Some(t) => self.shows_own(slot, t, words, false),
-                None => self.nothing(slot, unordered, words.map_or(4, |w| w[1].clamp(2, 10))),
+                None => self.nothing_described(slot, unordered, words, words.map_or(4, |w| w[1].clamp(2, 10))),
             };
             if !Self::of_ring(slot) {
                 let turn = self.turn(slot, empty.clone().map(Keep::Ours));
@@ -1745,7 +1769,7 @@ impl Views {
                     words.map(|w| &w[..6]),
                     tex.map(|t| (t.title, t.format))
                 ));
-                self.nothing(slot, unordered, words.map_or(4, |w| w[1].clamp(2, 10)));
+                self.nothing_described(slot, unordered, words, words.map_or(4, |w| w[1].clamp(2, 10)));
             }
         }
     }
@@ -1991,8 +2015,13 @@ impl Views {
         n.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
         n.truncate(12);
         let (unborn, its, written) = self.unborn().values().fold((0, 0, 0), |(n, all, uav), v| (n + 1, all + v.len(), uav + usize::from(v.iter().any(|v| v.unordered))));
+        let kept = if self.texture_uavs.is_empty() {
+            String::new()
+        } else {
+            format!("; {} typed empty texture UAVs written", c.empty_uavs_kept.load(Relaxed))
+        };
         format!(
-            "views: {} own slots of borrowers emptied, {} slots found with a texture they did not keep; {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many; showing nothing: {n:?}; {naming} slots name something by a short address, in {named} granules of the second ones",
+            "views: {} own slots of borrowers emptied, {} slots found with a texture they did not keep; {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many; showing nothing: {n:?}; {naming} slots name something by a short address, in {named} granules of the second ones{kept}",
             c.vacated.load(Relaxed),
             c.stale.load(Relaxed),
             c.ended.load(Relaxed),
@@ -2057,8 +2086,7 @@ impl Shows for Views {
             if !self.there(slot, turn) {
                 return;
             }
-            self.turn(slot, None);
-            self.null(slot, 4);
+            self.clear_kept_view(slot);
         }
         self.tell_borrowers(slot);
     }
@@ -2460,6 +2488,29 @@ mod tests {
         assert!(v.seen_in().is_empty());
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    #[test]
+    fn let_go_of_keeps_the_writable_texture_view_type() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+        let files = Files::new(&gpu.device).expect("the books");
+        let v = Views::new_with_empty_uavs(&gpu.device, space, textures.clone(), tables, files, true).expect("views");
+        let format = DXGI_FORMAT_R32_UINT.0 as u32;
+        let dimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY.0 as u32;
+        let shape = [3, 0, 0, 0, 64, 0, 64, 2 | 1 << 16, format, 1, 0, 0, 4, 0];
+        let texture = textures.of(0x7000, &shape).expect("a writable texture");
+        let slot = 101;
+        v.own(slot, 0x7000, &shape, None, true);
+        let kind = (format << 16) | dimension;
+        assert!(v.shown(slot).is_some());
+        assert_eq!(v.texture_uavs[slot as usize].load(Relaxed), kind);
+        v.let_go_of(&HashSet::from([texture.id]));
+        assert!(v.shown(slot).is_none());
+        assert_eq!(v.texture_uavs[slot as usize].load(Relaxed), kind);
+        assert_eq!(v.counts.empty_uavs_kept.load(Relaxed), 1);
     }
 
     /// The engine gives up all its pictures and makes others in one frame: the old ones go first, though places still show them and frames would

@@ -38,7 +38,7 @@ integration. The runtime acknowledges the DLL before first-start preparation and
 |---|---|---|---|
 | `LEONIDA_NATIVE` | `1`, `on`, `true`, `yes` to enable | off | Plays with the second engine ([native-engine.md](native-engine.md)): programs of its own in `native\` beside `leonida.exe`. Where anything is missing for it (its files, the card, the version of the game, room on the disk, its preparation), one line says why and the usual engine starts. Not in the launcher yet: no F1 menu, no multiplayer, no mods. |
 | `LEONIDA_NATIVE_FOLDER` | `<folder>` | `native\` beside `leonida.exe` | Where the second engine's programs are, for whoever builds them. |
-| `LEONIDA_NATIVE_RENDER_KEEP_EMPTY_UAV` | `1` to enable | off | Keeps the format and dimension of writable texture views when their descriptors are cleared. For comparison tests on RTX 50. |
+| `LEONIDA_NATIVE_RENDER_KEEP_EMPTY_UAV` | `1` to enable | off | Keeps the format and dimension of writable texture views when their descriptors are cleared or their described textures are unavailable. For comparison tests on RTX 50. |
 
 ### Input, Mouse & DualSense
 | Variable | Values | Default | Description |
