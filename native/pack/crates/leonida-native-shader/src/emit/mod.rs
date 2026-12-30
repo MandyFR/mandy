@@ -620,6 +620,24 @@ pub fn without_lean<R>(f: impl FnOnce() -> R) -> R {
     out
 }
 
+thread_local! {
+    /// See [`with_kills_by_depth`].
+    static BY_DEPTH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the last pixel program finished on this thread is one of those.
+    static MADE_BY_DEPTH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f`, a translation of a pixel program, so that the program leaves no pixel out by `discard`: those pixels get the depth 0, and the test
+/// against the depth that is there throws them away. Every other pixel writes its own depth. Only for a pipeline that tests for *greater* and has no
+/// use for a pixel that fails (`render/by_depth.rs` of the native renderer). `None`: this program cannot be made so. (Origin: NOTICE.md.)
+pub fn with_kills_by_depth(f: impl FnOnce() -> Result<HostShader, ShaderError>) -> Option<Result<HostShader, ShaderError>> {
+    let before = BY_DEPTH.replace(true);
+    MADE_BY_DEPTH.set(false);
+    let out = f();
+    BY_DEPTH.set(before);
+    (out.is_err() || MADE_BY_DEPTH.get()).then_some(out)
+}
+
 /// `LEONIDA_NATIVE_CBUF_DWORD` (on; `0` off, [`on_by_default`]): a dword read at a computed address of a
 /// constant buffer whose place in its row is known is taken from the row at once
 /// (`lower.rs` `cbuffer_dword`). In [`crate::SWITCHES`].

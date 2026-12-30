@@ -107,7 +107,7 @@ pub struct Made {
     pub code: Vec<u8>,
     /// It is one we wrote.
     pub ours: bool,
-    /// Its form: [`USUAL`], [`JOINED`], [`PLAIN`], [`PACKED`] or [`WOVEN`].
+    /// Its form: [`USUAL`], [`JOINED`], [`PLAIN`], [`PACKED`], [`WOVEN`] or [`BY_DEPTH`].
     pub form: u8,
 }
 
@@ -126,6 +126,18 @@ pub const PACKED: u8 = 4;
 /// A mesh program whose threads each take several of the console's lanes ([`LANES`]), in a file of its own ([`make_woven`]). With what it binds, as a
 /// packed one.
 pub const WOVEN: u8 = 5;
+
+/// A pixel program that leaves pixels out by their depth and not by `discard` (`emit::with_kills_by_depth`), for RX 7000 cards: one of [`STOPPED`]. Its
+/// code alone, as a plain one; the renderer takes it for pipelines whose test of the depth allows it (`render/by_depth.rs`).
+pub const BY_DEPTH: u8 = 6;
+
+/// The pixel programs RX 7000 cards were seen to stop in for good, in players' reports. All leave pixels out for the change between two levels of
+/// detail. (Origin: native/NOTICE.md.)
+#[rustfmt::skip]
+const STOPPED: [u64; 7] = [
+    0x271a_87c5_4ac6_48a5, 0x6590_393e_d93f_f071, 0xa565_0efa_ef27_41c6, 0xb564_0b10_7548_3a54,
+    0xd42a_2d8a_9d2c_954a, 0xee78_da68_6236_4ddd, 0xf581_07b1_01e6_80fb,
+];
 
 /// The mesh programs that gain by it on NVIDIA's cards, and how many lanes a thread takes (`emit::with_mesh_lanes`). Such a card runs a group 32
 /// lanes at a time. In the usual form 32 threads go round the program four times, and each round waits for its own reads; with four lanes in a
@@ -187,6 +199,8 @@ pub struct Went {
     pub packed: usize,
     /// Forms with several lanes in a thread.
     pub woven: usize,
+    /// Forms that leave pixels out by their depth.
+    pub by_depth: usize,
     /// Of all, those a start before this one had made.
     pub kept: usize,
     /// Of all, those the pack of the version before had, which come out the same.
@@ -546,6 +560,32 @@ fn plain(hash: u64, container: &[u8], usual: &Made) -> Result<Made, Missing> {
     made().map_err(|why| Missing { hash, stage: Some(usual.stage), why })
 }
 
+/// The forms of pixel program `hash` that leave pixels out by their depth, whose usual ones are `usual`: none where it leaves none out (the quad mask
+/// aside), or cannot be made so.
+fn by_depth(hash: u64, container: &[u8], usual: &[&Made]) -> Vec<Result<Made, Missing>> {
+    let made = |usual: &Made| -> Result<Option<Made>, String> {
+        let native = guarded(|| native(container))?;
+        let quad = usual.stage == Stage::Quad;
+        let translate = || by_program(hash, || bound(true, || if quad { emit::translate_quad_masked(container) } else { emit::translate(container) }));
+        let Some(host) = guarded(|| Ok(emit::with_kills_by_depth(translate)))? else { return Ok(None) };
+        let host = host.map_err(|e| e.to_string())?;
+        if bindings::written(&host, &native, &[])? != usual.bindings {
+            return Err("its form by the depth binds something else".to_owned());
+        }
+        Ok(Some(Made { hash, stage: usual.stage, bindings: Vec::new(), code: host.dxil, ours: false, form: BY_DEPTH }))
+    };
+    let mut out = Vec::new();
+    // (The one without the quad mask first: it says whether there is anything to do.)
+    for stage in [Stage::Pixel, Stage::Quad] {
+        let Some(usual) = usual.iter().find(|m| m.stage == stage) else { break };
+        match made(usual).transpose() {
+            Some(made) => out.push(made.map_err(|why| Missing { hash, stage: Some(stage), why })),
+            None => break,
+        }
+    }
+    out
+}
+
 /// The packed forms of the mesh or pixel program of `container`; none where it is no such program, or one of ours runs in its place. A mesh program
 /// that hands on too much in its usual form may have one that does not; where even that one does, there is none.
 pub fn packed_program(hash: u64, container: &[u8]) -> Vec<Result<Made, Missing>> {
@@ -808,7 +848,7 @@ impl Pack {
                 break;
             }
             (at, whole) = (at + size, whole + ENTRY);
-            // (Pairs are made again: they are numbered in one go. So are the few plain forms.)
+            // (Pairs are made again: they are numbered in one go. So are the few plain forms and those by the depth.)
             if key.2 == USUAL {
                 list.insert(key, entry);
             }
@@ -961,6 +1001,7 @@ impl State<'_> {
         self.went.plain += usize::from(m.form == PLAIN);
         self.went.packed += usize::from(m.form == PACKED);
         self.went.woven += usize::from(m.form == WOVEN);
+        self.went.by_depth += usize::from(m.form == BY_DEPTH);
         self.went.ours += usize::from(m.ours);
         self.went.kept += usize::from(is_kept);
     }
@@ -1175,6 +1216,11 @@ fn make_of<C: AsRef<[u8]> + Sync>(
         let plain = good().next().filter(|m| !m.ours && refused.contains(&hash)).map(|m| checked(plain(hash, container, m), check));
         let first = good().next().filter(|m| !m.ours && m.form == USUAL);
         let pixel = first.filter(|m| m.stage == Stage::Pixel);
+        let depths: Vec<_> = if pixel.is_some() && card.rdna3 && STOPPED.contains(&hash) {
+            by_depth(hash, container, &good().collect::<Vec<_>>()).into_iter().map(|m| checked(m, check)).collect()
+        } else {
+            Vec::new()
+        };
         let large = first.is_some_and(|m| m.stage == Stage::Mesh) && too_much(container).unwrap_or(false);
         let whole = (large || pixel.is_some()).then(|| {
             let declares = guarded(|| handed::declared(container, large).map_err(|e| e.to_string()))?;
@@ -1189,7 +1235,7 @@ fn make_of<C: AsRef<[u8]> + Sync>(
         }
         state.went.taken += taken_of_it;
         made.into_iter().for_each(|m| state.add(m, is_kept));
-        plain.into_iter().for_each(|m| state.add(m, false));
+        plain.into_iter().chain(depths).for_each(|m| state.add(m, false));
     };
     let mut all = each(containers.len(), threads, &program, &|done| tell(done as u64, total));
 
@@ -1235,6 +1281,11 @@ mod tests {
             assert_eq!(no.parse::<Card>(), Err(()), "{no}");
         }
         assert_eq!(Card { rdna2: true, rays: false, ..AMDS }.to_string(), "amd-64-rdna2-without-rays");
+    }
+
+    #[test]
+    fn a_program_that_stops_a_card_is_listed_once_and_none_of_ours() {
+        assert!(STOPPED.is_sorted_by(|a, b| a < b) && !STOPPED.iter().any(|&hash| ours::has(hash)));
     }
 
     #[test]

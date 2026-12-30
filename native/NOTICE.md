@@ -119,6 +119,9 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
   LarpCity's `1759379` and `c17045a` (SnakeD, gamingwithhomie, GPL-3.0-or-later).
 - **Which Radeons inside a processor go with the RX 7000 cards** (`leonida-native-pc` `render/card.rs`, `goes_with_rx_7000`): Hustler AMD (`60e20d0`, `2705618`,
   GPL-3.0-or-later).
+- **Pixels left out by their depth on RX 7000 cards** (`leonida_native_shader` `emit/bitcode/opt/more.rs`, `kills_by_depth`, and `emit/mod.rs`, `with_kills_by_depth`;
+  `leonida_native_pack` `STOPPED` and `by_depth`; `leonida-native-pc` `render/by_depth.rs`, with their tests): clancy-larp v3.1.13 (`1104c54f`, `a4a17c21`, ka1qux),
+  from VIctory Bogdy V3.4 and V3.4.1 (`545b6df`, `b7ba3a7`), after quiet_orbit and DominickDuh, all GPL-3.0-or-later.
 - **A second program whose places differ between the lanes on RX 6000 cards** (`leonida_native_shader` `emit/shader.rs`, `LIGHT_AROUND`): vcrpj3v2, by way of
   RYUKI (GPL-3.0) and Hustler AMD (GPL-3.0-or-later).
 - **A search without end in the last job of a view** (`leonida-native-pc` `engine/unheld.rs`): after Fidelity's `heap_events.rs`, by way of Hustler AMD

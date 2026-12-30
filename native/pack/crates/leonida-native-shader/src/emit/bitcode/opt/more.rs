@@ -275,6 +275,100 @@ impl Module {
         }
     }
 
+    /// How many `discard`s the reachable code has.
+    #[cfg(test)]
+    pub(crate) fn kills(&self) -> usize {
+        let reached = self.reached();
+        let all = self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]).flat_map(|(_, b)| &b.body);
+        all.filter(|&&i| self.kill_if(i).is_some()).count()
+    }
+
+    /// The condition of a `discard`.
+    fn kill_if(&self, i: u32) -> Option<V> {
+        match &self.insts[i as usize].op {
+            Op::Call(f, args) if self.funcs[*f as usize].name == "dx.op.discard" => args.get(1).copied(),
+            _ => None,
+        }
+    }
+
+    /// A pixel program's `discard`s as a depth of 0 in its output element `depth`, and the pixel's own (of its input element `position`) where it
+    /// stays. `false`, and nothing has changed, where there is none, where the program stores anything besides its outputs, or where not every way
+    /// out knows for itself which of them were met.
+    pub(crate) fn kills_by_depth(&mut self, position: u32, depth: u32) -> bool {
+        let reached = self.reached();
+        let blocks: Vec<usize> = (0..self.blocks.len()).filter(|&b| reached[b]).collect();
+        let stores = |i: u32| match &self.insts[i as usize].op {
+            Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
+            Op::Call(f, _) => {
+                let name = self.funcs[*f as usize].name.strip_prefix("dx.op.").unwrap_or_default();
+                ["bufferStore", "rawBufferStore", "textureStore", "atomic", "bufferUpdateCounter", "barrier"].iter().any(|s| name.starts_with(s))
+            }
+            _ => false,
+        };
+        if blocks.iter().any(|&b| self.blocks[b].body.iter().any(|&i| stores(i))) {
+            return false;
+        }
+        let mut kills: Vec<(usize, V)> = Vec::new();
+        for &b in &blocks {
+            for when in self.blocks[b].body.iter().filter_map(|&i| self.kill_if(i)) {
+                if !kills.contains(&(b, when)) {
+                    kills.push((b, when));
+                }
+            }
+        }
+        // The blocks a way leads to from each block with a kill.
+        let from = |start: usize| {
+            let (mut seen, mut left) = (vec![false; self.blocks.len()], vec![start]);
+            while let Some(b) = left.pop() {
+                for &s in successors(self.blocks[b].term).iter() {
+                    if !std::mem::replace(&mut seen[s], true) {
+                        left.push(s);
+                    }
+                }
+            }
+            seen
+        };
+        let idom = self.dominator_tree().idom;
+        let ends: Vec<usize> = blocks.iter().copied().filter(|&b| matches!(self.blocks[b].term, Some(Term::Ret))).collect();
+        // (One in a loop is met in any of its rounds, of which the way out sees the last.)
+        let known = kills.iter().all(|&(b, _)| {
+            let after = from(b);
+            !after[b] && ends.iter().all(|&end| !after[end] || Self::dominates(&idom, b, end))
+        });
+        if kills.is_empty() || !known {
+            return false;
+        }
+        let (i1, f32t, void) = (self.int(1), self.float(), self.void());
+        for end in ends {
+            let met: Vec<V> = kills.iter().filter(|(b, _)| Self::dominates(&idom, *b, end)).map(|k| k.1).collect();
+            let never = |v: &V| self.int_value(*v).is_some_and(|v| v & 1 == 0);
+            let met: Vec<V> = met.into_iter().filter(|v| !never(v)).collect();
+            let nought = self.f32(0);
+            let value = if met.iter().any(|v| self.int_value(*v).is_some_and(|v| v & 1 != 0)) {
+                nought
+            } else {
+                let (element, row, col, vertex) = (self.i32(position), self.i32(0), self.i8(2), self.int(32));
+                let vertex = self.undef(vertex);
+                let own = self.emit_dx_op(end, "loadInput.f32", Attr::ReadNone, f32t, 4, &[element, row, col, vertex]);
+                match met.into_iter().reduce(|a, b| if a == b { a } else { self.bin(end, Bin::Or, a, b) }) {
+                    Some(any) => {
+                        debug_assert_eq!(self.type_of(any), i1);
+                        self.select(end, any, nought, own)
+                    }
+                    None => own,
+                }
+            };
+            let (element, row, col) = (self.i32(depth), self.i32(0), self.i8(0));
+            self.emit_dx_op(end, "storeOutput.f32", Attr::NoUnwind, void, 5, &[element, row, col, value]);
+        }
+        for b in blocks {
+            let body = std::mem::take(&mut self.blocks[b].body);
+            self.blocks[b].body = body.into_iter().filter(|&i| self.kill_if(i).is_none()).collect();
+        }
+        self.drop_unused_functions();
+        true
+    }
+
     /// The place an instruction opens in a heap, if all lanes have it together and the code does not fix it; and whether it is a sampler's.
     fn common_place(&self, i: u32) -> Option<(V, bool)> {
         let Op::Call(f, args) = &self.insts[i as usize].op else { return None };

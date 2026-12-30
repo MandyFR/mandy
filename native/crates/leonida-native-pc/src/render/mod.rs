@@ -29,6 +29,7 @@ pub mod bindings;
 mod broken;
 pub(crate) mod buffers;
 pub(crate) mod busy;
+mod by_depth;
 mod cached;
 mod carry;
 pub(crate) mod canvas;
