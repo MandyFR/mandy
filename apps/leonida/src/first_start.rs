@@ -46,10 +46,12 @@ const WENT_ON: &str = "went-on";
 /// The word of an attempt that ended because the PC was short of memory ([`Short::why`]). That is no failure of the list, and may be another day: it does
 /// not count, and the next start makes one more attempt.
 const NO_MEMORY: &str = "no-memory";
-/// The word of one that ended so and made nothing at all, with how much memory was free as it began (MiB). After so many in a row the game starts without the
-/// list ([`Due::Dry`]): a PC that never has the memory would wait at every start, for nothing.
+/// The word of one that ended so and made nothing at all, with how much memory was free as it began (MiB) and the day. After so many in a row the game starts
+/// without the list ([`Due::Dry`]): a PC that never has the memory would wait at every start, for nothing.
 const NO_GAIN: &str = "no-gain";
 const DRY: usize = 3;
+/// But so many days behind the last one it is tried again whatever is free, so that no PC is shut out for good.
+const ANOTHER_DAY: u64 = 7;
 /// Failed attempts for one list after which the game starts without it.
 const TRIES: usize = 2;
 
@@ -62,8 +64,9 @@ enum Due {
     Make,
     /// Failed `TRIES` times for this list: the game starts without it.
     GaveUp,
-    /// The last [`DRY`] attempts found no memory and made nothing. The game starts without it until clearly more is free than the most they had (MiB).
-    Dry(u64),
+    /// The last [`DRY`] attempts found no memory and made nothing. The game starts without it until clearly more is free than the most they had (MiB), or some
+    /// days have passed since the last of them (on that day): [`is_worth_another`].
+    Dry(u64, u64),
 }
 
 /// Each attempt writes `started <id>` before it begins, `done <id>` once it ended well and `not-made <id>` when the
@@ -72,7 +75,7 @@ enum Due {
 /// start without the list (it did: two closes on a 4070, 2026-12-09). Nor does one that did a good part of it
 /// ([`WENT_ON`]), nor one the PC had no memory for ([`NO_MEMORY`]); but [`DRY`] of those in a row that made nothing are enough for a while.
 fn due(note: &str, id: &str) -> Due {
-    let (mut tried, mut dry, mut had) = (0, 0, 0);
+    let (mut tried, mut dry, mut had, mut day) = (0, 0, 0, 0);
     for line in note.lines() {
         match line.split_once(' ') {
             Some(("done", x)) if x.trim() == id => return Due::Done,
@@ -80,8 +83,9 @@ fn due(note: &str, id: &str) -> Due {
             Some((WENT_ON, x)) if x.trim() == id => (tried, dry, had) = (0, 0, 0),
             Some((NO_MEMORY, x)) if x.trim() == id => (dry, had) = (0, 0),
             Some((NO_GAIN, x)) => {
-                if let Some(free) = x.strip_prefix(id).and_then(|x| x.strip_prefix(' ')) {
-                    (dry, had) = (dry + 1, had.max(free.trim().parse().unwrap_or(0)));
+                if let Some(of) = x.strip_prefix(id).and_then(|x| x.strip_prefix(' ')) {
+                    let mut numbers = of.split_whitespace().map(|n| n.parse().unwrap_or(0));
+                    (dry, had, day) = (dry + 1, had.max(numbers.next().unwrap_or(0)), numbers.next().unwrap_or(0));
                 }
             }
             _ => {}
@@ -89,14 +93,15 @@ fn due(note: &str, id: &str) -> Due {
     }
     match (tried >= TRIES, dry >= DRY) {
         (true, _) => Due::GaveUp,
-        (false, true) => Due::Dry(had),
+        (false, true) => Due::Dry(had, day),
         (false, false) => Due::Make,
     }
 }
 
-/// Whether a PC with `now` bytes free has clearly more than the `had` MiB it had at the most when nothing came of it: half as much again.
-fn has_more_memory(had: u64, now: Option<u64>) -> bool {
-    now.is_some_and(|now| now >> 20 > had && (now >> 20) * 2 >= had * 3)
+/// Whether the list is tried again on a PC with `now` bytes free, where it had `had` MiB at the most when nothing came of it, the last time on that `day`: with
+/// half as much again, or [`ANOTHER_DAY`] whatever is free. (It may have had more once than it ever has again. And the clock may have been put back.)
+fn is_worth_another((had, day): (u64, u64), now: Option<u64>, today: u64) -> bool {
+    today < day || today - day >= ANOTHER_DAY || now.is_some_and(|now| now >> 20 > had && (now >> 20) * 2 >= had * 3)
 }
 
 /// The suspects of `warm-bad.txt` ([`suspects_due`]) as one word, if there are any, for the note of a start that gave them up: others are another word.
@@ -240,6 +245,10 @@ pub(crate) trait Steps {
     /// How much memory the PC has left, in bytes. Not known by default (the tests' steps).
     fn memory_left(&mut self) -> Option<u64> {
         None
+    }
+    /// The day, counted from 1970. Always the same by default (the tests' steps).
+    fn today(&mut self) -> u64 {
+        0
     }
     /// Leonida: with nothing to make, the precompile's driver-blobs step alone (`warm::driver_blobs`: the blobs given
     /// to the driver once per executable and driver), before the title. Nothing by default (the tests' steps).
@@ -387,6 +396,9 @@ impl Steps for Real {
     fn memory_left(&mut self) -> Option<u64> {
         leonida_gpu::pipeline::unanswered::memory_left()
     }
+    fn today(&mut self) -> u64 {
+        std::time::UNIX_EPOCH.elapsed().map_or(0, |since| since.as_secs() / (24 * 60 * 60))
+    }
     fn make(&mut self, from: PathBuf) -> anyhow::Result<()> {
         let preparation = crate::warm::preparation();
         let most = self.most.take().filter(|_| crate::warm::for_launcher());
@@ -508,9 +520,9 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
         let _held = notes_held();
         std::fs::read_to_string(&path).unwrap_or_default()
     };
-    let free = steps.memory_left();
+    let (free, today) = (steps.memory_left(), steps.today());
     let due = match due_now(&text, &id, || !blobs || steps.kept(&pipelines, &identity)) {
-        Due::Dry(had) if has_more_memory(had, free) => Due::Make,
+        Due::Dry(had, day) if is_worth_another((had, day), free, today) => Due::Make,
         due => due,
     };
     // Leonida (this base): the list made, pipelines the game met since that no precompile made make it due.
@@ -543,7 +555,7 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
             say!("The pipeline list's precompile failed twice on this PC: the game starts without it (some pipelines are made while playing). To try again: update the graphics driver, or clear the shader cache in the launcher.");
             return;
         }
-        (Due::Dry(_), _) => {
+        (Due::Dry(..), _) => {
             note_unprepared(&pipelines, None);
             say!("The pipeline list's precompile could not be set up (the PC had no memory for it at the last {DRY} starts, so close other programs before the next one); the game starts without it.");
             return;
@@ -563,7 +575,7 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
     match (due, met) {
         (Due::Done, Some(n)) => say!("{MET_DUE}: {n}"),
         (Due::Make, _) if made_for_another_build(&text, &list_hash) => say!("{MADE_AGAIN}"),
-        (Due::Done, None) | (Due::GaveUp | Due::Dry(_), _) => {}
+        (Due::Done, None) | (Due::GaveUp | Due::Dry(..), _) => {}
         (Due::Make, _) => say!("First start with this pipeline list: every pipeline is made now, before the game (about 30 min on an RTX 4070). It is done once."),
     }
     let folder = game.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf);
@@ -584,7 +596,7 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
     let had_room = no_room.is_none();
     match no_room {
         Some(no_room) if !crate::warm::was_interrupted() => end_without_room(&pipelines, no_room),
-        _ => note_end(&path, &id, free, made),
+        _ => note_end(&path, &id, (free, today), made),
     }
     if whole {
         steps.after(&pipelines);
@@ -739,7 +751,7 @@ fn failed_said(why: &str, word: &str, note: &str, id: &str) -> String {
     let next = match (word, due(note, id)) {
         (NO_MEMORY | WENT_ON, _) => "goes on from there",
         (_, Due::GaveUp) => "begins the game without it, for that was the second time",
-        (_, Due::Dry(_)) => "begins the game without it, unless clearly more memory is free by then",
+        (_, Due::Dry(..)) => "begins the game without it, unless clearly more memory is free by then",
         (_, Due::Done) if failed_since(note, id) >= TRIES => {
             "does not try it again, for that was the second time: what is left is made while playing"
         }
@@ -750,15 +762,15 @@ fn failed_said(why: &str, word: &str, note: &str, id: &str) -> String {
 
 /// The note after the precompile of the list `id` ended with `made` (Leonida, this base: in a function of its own
 /// for its test): `done`, `not-made`, or nothing when it was interrupted ([`note_after`]).
-/// `free`: how much memory the PC had left as it began.
-fn note_end(path: &Path, id: &str, free: Option<u64>, made: anyhow::Result<()>) {
+/// `free`, `today`: how much memory the PC had left as it began, and on which day.
+fn note_end(path: &Path, id: &str, (free, today): (Option<u64>, u64), made: anyhow::Result<()>) {
     match (note_after(&made, crate::warm::was_interrupted()), made) {
         (Some(_), Ok(())) => {
             note(path, &format!("done {id}"));
             say!("The pipeline list is made: later starts make only what is missing.");
         }
         (Some(word), Err(e)) => {
-            let free = if word == NO_GAIN { format!(" {}", free.unwrap_or(0) >> 20) } else { String::new() };
+            let free = if word == NO_GAIN { format!(" {} {today}", free.unwrap_or(0) >> 20) } else { String::new() };
             note(path, &format!("{word} {id}{free}"));
             let text = std::fs::read_to_string(path).unwrap_or_default();
             say!("{}", failed_said(&format!("{e:#}"), word, &text, id));
@@ -771,7 +783,7 @@ fn note_end(path: &Path, id: &str, free: Option<u64>, made: anyhow::Result<()>) 
 /// (`warm/false_card.rs`).
 #[cfg(test)]
 pub(crate) fn noted(path: &Path, made: anyhow::Result<()>) -> String {
-    note_end(path, "a", Some(1 << 30), made);
+    note_end(path, "a", (Some(1 << 30), 0), made);
     format!("{:?}", due(&std::fs::read_to_string(path).unwrap_or_default(), "a"))
 }
 
@@ -1072,7 +1084,7 @@ mod tests {
         // But three in a row that made nothing are enough, until clearly more is free than the most they had.
         let after = |note: &str| due(&note.replace(';', "\n"), "a");
         assert_eq!(after("no-gain a 3000;no-gain a 2000"), Due::Make);
-        assert_eq!(after("no-gain a 3000;no-gain b 9000;no-gain a 2000;no-gain a 2500"), Due::Dry(3000));
+        assert_eq!(after("no-gain a 3000 8;no-gain b 9000 9;no-gain a 2000 8;no-gain a 2500 9"), Due::Dry(3000, 9));
         assert_eq!(after("no-gain a 3000;no-gain a 2000;no-memory a;no-gain a 2500"), Due::Make, "one of them made some");
         assert_eq!(after("no-gain a 3000;no-gain a 2000;went-on a;no-gain a 2500"), Due::Make);
         assert_eq!(after("no-gain a 3000;no-gain a 2000;no-gain a 2500;not-made a;not-made a"), Due::GaveUp);
@@ -1605,11 +1617,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(MARK);
         crate::warm::note_interrupted(true);
-        note_end(&path, "a", None, Ok(()));
+        note_end(&path, "a", (None, 0), Ok(()));
         assert_eq!(std::fs::read_to_string(&path).unwrap_or_default(), "");
         crate::warm::note_interrupted(false);
-        note_end(&path, "a", None, Ok(()));
-        note_end(&path, "b", None, Err(anyhow::anyhow!("no folder")));
+        note_end(&path, "a", (None, 0), Ok(()));
+        note_end(&path, "b", (None, 0), Err(anyhow::anyhow!("no folder")));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "done a\nnot-made b\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1629,23 +1641,23 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(MARK);
         let read = || std::fs::read_to_string(&path).unwrap_or_default();
-        note_end(&path, "a", None, crate::warm::ended(4, 0).map_err(Into::into));
+        note_end(&path, "a", (None, 0), crate::warm::ended(4, 0).map_err(Into::into));
         assert_eq!(
             due(&read(), "a"),
             Due::Make,
             "workers stopped with 4 pipelines unmade"
         );
-        note_end(&path, "a", None, crate::warm::ended(0, 3).map_err(Into::into));
+        note_end(&path, "a", (None, 0), crate::warm::ended(0, 3).map_err(Into::into));
         assert_eq!(
             due(&read(), "a"),
             Due::GaveUp,
             "then 3 the store did not keep"
         );
-        note_end(&path, "b", None, crate::warm::ended(0, 0).map_err(Into::into));
+        note_end(&path, "b", (None, 0), crate::warm::ended(0, 0).map_err(Into::into));
         assert_eq!(due(&read(), "b"), Due::Done);
         // One that did a tenth of its work is no failure.
         let went_on = crate::warm::Short { unmade: 90, planned: 100, made: 10, ..Default::default() };
-        note_end(&path, "c", None, Err(went_on.into()));
+        note_end(&path, "c", (None, 0), Err(went_on.into()));
         assert_eq!(read(), "not-made a\nnot-made a\ndone b\nwent-on c\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1811,7 +1823,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let (made, note) = said.split_once('#').unwrap();
         assert_eq!(made, "mmm-m");
-        assert_eq!(note, "started L;done L;seen L 0 0;started L;no-gain L 0;started L;no-gain L 0;seen L 22 0;started L;done L;seen L 22 22");
+        assert_eq!(note, "started L;done L;seen L 0 0;started L;no-gain L 0 0;started L;no-gain L 0 0;seen L 22 0;started L;done L;seen L 22 22");
     }
 
     /// One that crashed once is asked for in the same way, and no longer than it is said: twice, and again with the next one the game meets. (It was said that it
@@ -1826,6 +1838,19 @@ mod tests {
         assert!(note.ends_with(";started L;done L;seen L 0 22"), "{note}");
     }
 
+    /// No list is left out for good: with half as much memory again, or a week later whatever is free (they may once have had more than the PC ever has again, or
+    /// nobody knows how much), or with a clock that was put back.
+    #[test]
+    fn a_list_left_out_for_want_of_memory_is_tried_again_some_day() {
+        const GB: u64 = 1 << 30;
+        let again = |now: Option<u64>, today: u64| is_worth_another((6 << 10, 100), now, today);
+        assert_eq!([6, 8, 9].map(|now| again(Some(now * GB), 100)), [false, false, true]);
+        assert_eq!([None, Some(0), Some(6 * GB)].map(|now| again(now, 106)), [false; 3]);
+        assert_eq!([None, Some(0), Some(6 * GB)].map(|now| again(now, 107)), [true; 3]);
+        assert!(again(None, 99), "the clock was put back");
+        assert!(!is_worth_another((0, 100), None, 100) && is_worth_another((0, 100), Some(GB), 100), "it was not known then");
+    }
+
     /// Three starts found no memory and made nothing: the game begins without the list at each one after that, and takes no time for it. With half as much
     /// again as they had at the most it is tried once more; if that brings nothing either, that much is no longer enough.
     #[test]
@@ -1834,9 +1859,10 @@ mod tests {
         let said = side(&root, "dry", "dry", &[]);
         let _ = std::fs::remove_dir_all(&root);
         let (made, note) = said.split_once('#').unwrap();
-        assert_eq!(made, "mmm---m--m", "{note}");
+        // (The tenth is a week behind the seventh, and the last one a week behind that.)
+        assert_eq!(made, "mmm---m--m-m", "{note}");
         let times = |word: &str| note.split(';').filter(|line| line.starts_with(word)).count();
-        assert_eq!((times("started"), times("no-gain"), times("done")), (5, 4, 1), "{note}");
+        assert_eq!((times("started"), times("no-gain"), times("done")), (6, 5, 1), "{note}");
     }
 
     /// The shipped list on this PC with an empty cache: the count and the bytes a first start asks for are those of the
@@ -2367,8 +2393,8 @@ mod tests {
             return;
         }
         if mode == "dry" {
-            // `ensure` at ten starts of a PC with so many GiB free: those that began to make the list, and the note. The last one is well.
-            struct Dry(u64, bool, bool);
+            // `ensure` at starts of a PC with so many GiB free, on such a day: those that began to make the list, and the note. The last one is well.
+            struct Dry(u64, bool, bool, u64);
             impl Steps for Dry {
                 fn identity(&mut self, _pipelines: &Path) -> anyhow::Result<String> {
                     Ok("B1".to_owned())
@@ -2385,6 +2411,9 @@ mod tests {
                 fn memory_left(&mut self) -> Option<u64> {
                     Some(self.0 << 30)
                 }
+                fn today(&mut self) -> u64 {
+                    self.3
+                }
                 fn make(&mut self, _from: PathBuf) -> anyhow::Result<()> {
                     self.1 = true;
                     crate::warm::note_planned(true);
@@ -2394,8 +2423,9 @@ mod tests {
             }
             let (game, list) = (root.join("title").join("title.exe"), root.join("list.bin"));
             let mut made = String::new();
-            for (start, free) in [4, 3, 4, 4, 3, 5, 6, 6, 8, 9].into_iter().enumerate() {
-                let mut steps = Dry(free, false, start == 9);
+            let starts = [(4, 1), (3, 1), (4, 2), (4, 2), (3, 2), (5, 3), (6, 3), (6, 4), (8, 9), (2, 10), (3, 16), (3, 17)];
+            for (start, (free, day)) in starts.into_iter().enumerate() {
+                let mut steps = Dry(free, false, start + 1 == starts.len(), day);
                 ensure_with(&game, &list, &mut steps);
                 made.push(if steps.1 { 'm' } else { '-' });
             }
