@@ -395,6 +395,41 @@ fn a_list_knows_its_weight_on_an_intel_card() {
     drop(mock.taken());
 }
 
+/// A mesh dispatch takes the same room whoever says its sizes, the processor or the card; a compute dispatch read by the card stays a plain one.
+#[test]
+fn a_mesh_dispatch_the_card_reads_weighs_as_much_as_a_direct_one() {
+    use crate::barriers::weight;
+    let (objects, mock) = (Objects::new(), MockList::new());
+    for noted in [false, true] {
+        let mut r = mock.recorder(noted);
+        r.rest = Some(objects.get(0));
+        let since = |r: &Recorder, before: &mut u32| {
+            let more = r.weight() - *before;
+            *before = r.weight();
+            more
+        };
+        let mut before = 0;
+        // SAFETY: the mock's.
+        unsafe {
+            r.set_mesh_pipeline(&objects.get(1));
+            assert_eq!(since(&r, &mut before), weight::MESH_PIPELINE);
+            r.DispatchMesh(5, 1, 1);
+            let direct = since(&r, &mut before);
+            assert_eq!(direct, weight::mesh());
+            r.before_mesh_indirect();
+            r.ExecuteIndirect(&objects.get(2), 1, &objects.get(3), 0, None, 0);
+            assert_eq!(since(&r, &mut before), direct, "noted {noted}");
+            r.SetPipelineState(&objects.get(4));
+            since(&r, &mut before);
+            r.ExecuteIndirect(&objects.get(2), 1, &objects.get(3), 0, None, 0);
+            assert_eq!(since(&r, &mut before), weight::WORK, "noted {noted}");
+        }
+        closed(&r);
+        r.forget();
+    }
+    drop(mock.taken());
+}
+
 #[test]
 fn the_weight_of_a_mesh_dispatch_can_be_what_it_was() {
     use crate::barriers::weight::{MESH, mesh_for};
