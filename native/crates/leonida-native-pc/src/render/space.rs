@@ -2178,11 +2178,19 @@ impl Space {
             }
             let mut tried = Tried { space: self, long: [card, own], cards: Vec::new(), others: Vec::new() };
             let Tried { cards, others, .. } = &mut tried;
+            // (Which way it went, so that players' logs show how often each one does.)
+            let found = |how: &str, tries: usize| tracing::info!("PC renderer: the frames' data lies in a row {how}, at try {tries}");
             while cards.len() < 64 && (cards.len() as u64 + 1) * (card + own) <= TRIED {
                 // (Kept for the two of them: nothing else can come in between.)
                 let kept = Kept::new(card as usize, own as usize);
                 let first = self.heap(card)?;
-                if kept.is_some_and(|kept| kept.taken(first.cpu)) || ordinary_at(first.cpu + card as usize, own as usize) {
+                let how = if kept.is_some_and(|kept| kept.taken(first.cpu)) {
+                    Some("at the addresses kept for it")
+                } else {
+                    ordinary_at(first.cpu + card as usize, own as usize).then_some("where the card's memory ends")
+                };
+                if let Some(how) = how {
+                    found(how, cards.len() + 1);
                     // (It counts with the heaps, as the block that is one does.)
                     let now = self.counts.heaps.fetch_add(own, Relaxed) + own;
                     self.counts.heaps_most.fetch_max(now, Relaxed);
@@ -2192,6 +2200,7 @@ impl Space {
                 others.push(self.heap_of(own, ordinary, D3D12_HEAP_FLAG_NONE)?);
                 let at = |all: &[Heap]| all.iter().map(|h| h.cpu).collect::<Vec<_>>();
                 if let Some((a, b)) = one_after_the_other(&at(cards), &at(others), card as usize) {
+                    found("as two heaps", cards.len());
                     return Ok((vec![(card, cards.swap_remove(a)), (own, others.swap_remove(b))], card));
                 }
             }
