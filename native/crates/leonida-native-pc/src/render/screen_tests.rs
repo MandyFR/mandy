@@ -481,6 +481,42 @@ fn a_canvas_has_black_around_the_picture() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
+/// The bars of a cutscene, where the window has them: black over the picture from edge to edge, under the interface if there is one.
+#[test]
+fn the_bars_of_a_cutscene_lie_between_the_picture_and_the_interface() {
+    let Some(gpu) = Gpu::get() else { return };
+    const SIZE: [u32; 2] = [32, 20];
+    const TEXT: u32 = 0xff30_60c0;
+    let textures = Textures::new(&gpu.device).unwrap();
+    let picture = |x: u32, y: u32| 0xff00_0040 | x * 7 << 8 | y * 12 << 16;
+    let under = texture(&gpu, &textures, 0x100, SIZE, 28, picture);
+    // (Narrower than the picture, in the middle: half of it.)
+    let over = texture(&gpu, &textures, 0x200, [16, 20], 28, |x, _| if x == 8 { TEXT } else { 0 });
+    let mut pass = Pass::new(&gpu.device).unwrap();
+    pass.wanted = || PLAIN;
+    let canvas = Canvas { size: [36, 24], at: [2, 2], picture: SIZE };
+    let mut look = |bars: fn() -> f32, white: f32, over: Option<&Tex>| {
+        pass.bars = bars;
+        let format = if white > 0.0 { DXGI_FORMAT_R10G10B10A2_UNORM } else { DXGI_FORMAT_R8G8B8A8_UNORM };
+        drawn_on(&gpu, &mut pass, canvas, format, white, &under, false, over)
+    };
+    let text = 16;
+    for white in [0.0, 200.0] {
+        let opaque = if white > 0.0 { 3 << 30 } else { 0xff << 24 };
+        for over in [Some(&*over), None] {
+            let (without, with) = (look(|| 0.0, white, over), look(|| 0.1, white, over));
+            for (x, y) in (0..SIZE[0]).flat_map(|x| (0..SIZE[1]).map(move |y| (x, y))) {
+                let (was, is) = (at(&without, x + 2, y + 2), at(&with, x + 2, y + 2));
+                let black = !(2..18).contains(&y) && (x != text || over.is_none());
+                assert_eq!(is, if black { opaque } else { was }, "{x} {y}, white {white}");
+                assert!(!black || was != is, "{x} {y} was black before");
+            }
+        }
+    }
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
 /// A larger picture than the window is for: a pixel is the mean of what is under it, as light.
 #[test]
 fn a_larger_picture_is_brought_to_the_window_as_light() {

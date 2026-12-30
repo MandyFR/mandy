@@ -20,8 +20,9 @@ cbuffer C : register(b0) {
     float2 origin;
     // How many of the picture's texels go into a pixel across.
     float by_across;
-    // How much of the height is black, from above and from below, beside the interface.
-    float beside;
+    // How much of the height is black, from above and from below, in 65535ths: beside the interface (the lower half), and from edge to edge under it
+    // (the upper half: a cutscene's bars, where the window has them).
+    uint blacks;
     // How much lighter its dark parts get, as `lifted` has it (origin: NOTICE.md).
     float lift;
     // As `by_across`, down: another number where the window stretches its buffers (`Canvas::within`).
@@ -32,6 +33,7 @@ cbuffer C : register(b0) {
 SamplerState stretch : register(s0);
 
 static const float2 texels = float2(by_across, by_down);
+static const float beside = (blacks & 0xffff) / 65535.0, bars = (blacks >> 16) / 65535.0;
 static const uint COVERED = 1, UNDER_IS_PLAIN = 2, OVER_IS_PLAIN = 4;
 // On a screen in HDR, for an interface that is added to the picture as light: how bright its white is (nits). 0: the colours the screen gets are mixed.
 static const float shines = (what >> 8) / 16.0;
@@ -141,12 +143,15 @@ float3 lifted(float3 c) {
     return c;
 }
 
-// The interface over the picture's colour there, if there is one.
+// The interface over the picture's colour there, if there is one, and a cutscene's bars between the two.
 float4 with_interface(float3 c, float2 at) {
+    float deep = min(at.y, size.y - at.y);
+    if (deep < bars * size.y)
+        c = 0.0;
     if (what & COVERED) {
         Texture2D<float4> laid = ResourceDescriptorHeap[over];
         // (Two pixels of the black are under the interface's edge.)
-        if (abs(at.x / size.x - 0.5) * 2.0 > fit - 4.0 / size.x && min(at.y, size.y - at.y) < beside * size.y)
+        if (abs(at.x / size.x - 0.5) * 2.0 > fit - 4.0 / size.x && deep < beside * size.y)
             c = 0.0;
         float4 i = interface_at(laid, at / size);
         if (shines > 0.0) {

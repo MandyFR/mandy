@@ -167,6 +167,10 @@ Measured on the Mac above unless it says otherwise.
   Under a car at speed the frame before shows the car where the road is wanted: there its colours are not asked (a number plate as bright as the road stood on it a second time), and what
   is dark in both frames at one place, the car's shadow, stays there. Tried on real frames of a drive and of a walk, against the engine's own frame between two.
   `LEONIDA_MVFG_OFF=nomatch` turns it off.
+* **The black bars of cutscenes are the window's, not the engine's.** The engine leaves the scene under its bars out and gives them the depth of what is nearest: the blur of near things ran out of them into
+  the picture, a blurred band along each, in cutscenes and with the camera that comes when nobody touches the controls. Native has the engine draw the whole scene there and lays the bars over the finished
+  picture, under the interface and the menus, as high as the engine says for each frame (`engine/cutscene_bars.rs`). Seen on an M4 Max at 2304x1440: as high as the engine's own to the pixel, and no band.
+  "Black bars in cutscenes" in F1 leaves them out as before. The usual engine still has the engine's.
 * **A picture is on the screen for as long as its present says.** Generated pictures are sent every 15 to 18 ms at 60 a second, but the card is at the engine's next frame then, and was
   through with them 5 to 28 ms apart. (The window's queue has a high priority, which D3DMetal shows no sign of handing on.) By Apple's own figures for the window (`MTL_HUD_LOG_ENABLED=1`), on the 120 Hz screen of a MacBook,
   none was lost, and one in three stayed for one refresh too few or too many. Drawing them ahead of their time changed next to nothing (70 % right for 66 %), and `Present(1)` made it worse (51 %). With

@@ -30,6 +30,7 @@ use super::textures::{Tex, Textures};
 use super::{frames, generate, hdr, pictures, reflex, refresh, streamline, warp};
 use crate::classic::xefg;
 use crate::d3d::err;
+use crate::engine::cutscene_bars;
 use crate::panels::Pane;
 use crate::system::{self, window};
 use crate::title::get;
@@ -1245,6 +1246,8 @@ struct Pass {
     wanted: fn() -> Wanted,
     /// On a screen in HDR: whether the interface is added as light, and its white then ([`hdr::laid_as_light`]).
     as_light: fn([u32; 2]) -> Option<f32>,
+    /// How much of the height is black from above and from below, under the interface ([`cutscene_bars::over_all`]).
+    bars: fn() -> f32,
 }
 
 /// A root signature of the present's; `filters`: its program is given what the filters are, too.
@@ -1333,6 +1336,7 @@ impl Pass {
             made: Vec::new(),
             wanted: Wanted::now,
             as_light: hdr::laid_as_light,
+            bars: cutscene_bars::over_all,
         })
     }
 
@@ -1485,6 +1489,7 @@ impl Pass {
             let [left, top] = canvas.at.map(|n| (n as f32).to_bits());
             // (Only beside an interface there is something to make black.)
             let beside = if places[0] < 1.0 && laid.over.is_some() { canvas::beside() } else { 0.0 };
+            let [beside, bars] = [beside, (self.bars)()].map(|part| (part.clamp(0.0, 1.0) * 65535.0).round() as u32);
             let [across, down] = [0, 1].map(|i| (picture[i] as f32 / size[i] as f32).to_bits());
             let [width, height] = size.map(|n| (n as f32).to_bits());
             let [red, green, blue] = wanted.tint(bright).map(f32::to_bits);
@@ -1494,7 +1499,7 @@ impl Pass {
                 slot, slot + 1, what, laid.white.to_bits(),
                 width, height, wanted.times().to_bits(), fit,
                 radar, edge, left, top,
-                across, beside.to_bits(), lift, down,
+                across, bars << 16 | beside, lift, down,
                 red, green, blue,
             ];
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);
