@@ -577,6 +577,7 @@
         "notice.save.unread": "Ahora no se puede leer una partida. No está perdida: vuelve a iniciar el juego.",
         "notice.prepare.gave_up": "No se han podido preparar los shaders en este PC tras dos intentos: habrá tirones.",
         "notice.prepare.try_again": "Actualiza el controlador gráfico o vacía la caché de shaders en el lanzador y reinicia.",
+        "notice.prepare.goes_on": "No todos los shaders están listos: puede haber tirones. La preparación seguirá en el próximo inicio.",
         "notice.rt.not_started": "El trazado de rayos no ha arrancado: la luz y los reflejos se verán mal.",
         "notice.rt.nothing_built": "El trazado de rayos funciona, pero sin escena: la luz y los reflejos se verán mal.",
         "notice.rt.send_logs": "Si vuelve a pasar, envíanos los registros (lanzador, Registros, carpeta de registros).",

@@ -575,6 +575,7 @@
         "notice.save.unread": "Zapisu nie da się teraz odczytać. Nie jest utracony: uruchom grę ponownie.",
         "notice.prepare.gave_up": "Nie udało się przygotować shaderów na tym PC mimo dwóch prób: gra będzie się przycinać.",
         "notice.prepare.try_again": "Zaktualizuj sterownik graficzny lub wyczyść pamięć shaderów w launcherze i uruchom ponownie.",
+        "notice.prepare.goes_on": "Nie wszystkie shadery są gotowe: gra może się przycinać. Następne uruchomienie dokończy je.",
         "notice.rt.not_started": "Ray tracing nie uruchomił się: światło i odbicia będą wyglądać źle.",
         "notice.rt.nothing_built": "Ray tracing działa, ale bez sceny: światło i odbicia będą wyglądać źle.",
         "notice.rt.send_logs": "Jeśli to wróci, wyślij nam logi (launcher, Log, folder logów).",

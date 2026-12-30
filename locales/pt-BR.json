@@ -575,6 +575,7 @@
         "notice.save.unread": "Um jogo salvo não pode ser lido agora. Ele não se perdeu: reinicie o jogo.",
         "notice.prepare.gave_up": "Não foi possível preparar os shaders neste PC após duas tentativas: o jogo vai engasgar.",
         "notice.prepare.try_again": "Atualize o driver gráfico ou limpe o cache de shaders no launcher e reinicie.",
+        "notice.prepare.goes_on": "Nem todos os shaders estão prontos: o jogo pode engasgar. A preparação continua no próximo início.",
         "notice.rt.not_started": "O ray tracing não iniciou: a luz e os reflexos vão ficar errados.",
         "notice.rt.nothing_built": "O ray tracing está ativo, mas sem cena: a luz e os reflexos vão ficar errados.",
         "notice.rt.send_logs": "Se acontecer de novo, envie os logs para nós (launcher, Registros, pasta de logs).",

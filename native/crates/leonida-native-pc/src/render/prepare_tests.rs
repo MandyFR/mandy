@@ -64,8 +64,9 @@ fn nothing_is_missing_only_for_what_was_looked_at() {
     // Version 2.2.4 said it too where the card had been lost on the way.
     ready(b"a card").say(None).unwrap();
     let said = std::fs::read(ready(b"a card").file).unwrap();
-    // (And 2.2.5 where a pipeline had been left out for a loss of the card that it had nothing to do with.)
-    for before in [b"HPCDONE5", b"HPCDONE6"] {
+    // (And 2.2.5 where a pipeline had been left out for a loss of the card that it had nothing to do with. And 7, which no version had, kept the list of what the
+    // driver crashes on in the old file, that nobody but the game believes any more.)
+    for before in [b"HPCDONE5", b"HPCDONE6", b"HPCDONE7"] {
         std::fs::write(ready(b"a card").file, [before, &said[8..]].concat()).unwrap();
         assert!(!ready(b"a card").is(), "{before:?}");
     }
@@ -548,7 +549,7 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
         filling::watch(move |now| now.own > before + 6 * TAKEN as u64);
         let pack = Arc::new(Pack::open(&pack).unwrap());
         let pipelines = Pipelines::with(&gpu.device, pack.clone(), 0, Some(open(&kept))).unwrap();
-        let pipelines = pipelines.finishing(finished(&gpu.device, Some(&kept))).without(known_broken(&gpu.device, Some(&kept)));
+        let pipelines = pipelines.finishing(finished(&gpu.device, Some(&kept))).without(known_broken(&gpu.device, Some(&kept), false));
         lose_the_card_on_purpose(&windows::core::Interface::cast(&gpu.device).unwrap(), &"the look");
         let ended = work(pipelines, &pack, &[list], Vec::new(), 4, ByGame::handed(), true);
         gone(if ended.is_ok() { 0 } else { 5 });
@@ -583,9 +584,12 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
         let _ = std::fs::remove_file(&starts);
         other
     };
+    // (With the list of what it takes too long over, as the program has it: that is written after two seconds here, and read at the next start.)
+    let slow = || Broken::slow(&kept, b"a card");
+    let written = || std::fs::read_to_string(kept.join(broken::SLOW)).unwrap_or_default().lines().skip(1).map(|line| line.split_once(' ').unwrap().1.to_owned()).collect::<Vec<_>>();
     let begin = |set: &[(&str, &str)]| {
         let mut all = Vec::new();
-        let came = by_another(other(set), &mut |far| (all.push(far), true).1).map(|(whole, _)| whole);
+        let came = super::by_another(other(set), Some(&slow()), &mut |far| (all.push(far), true).1).map(|(whole, _)| whole);
         let fewer = std::fs::read(&starts).unwrap();
         // (Only behind one that ran out of memory over several has the next half of the threads, and none is left with fewer over one pipeline.)
         let halves = set.iter().any(|(name, _)| *name == FULL);
@@ -614,7 +618,7 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
     // In play their draws have nothing to wait for, and the reason has the name; the others come from disk.
     {
         let pack = Arc::new(Pack::open(&pack).unwrap());
-        let pipelines = Pipelines::with(&gpu.device, pack, 2, Some(open(&kept))).unwrap().without(known_broken(&gpu.device, Some(&kept)));
+        let pipelines = Pipelines::with(&gpu.device, pack, 2, Some(open(&kept))).unwrap().without(known_broken(&gpu.device, Some(&kept), true));
         let of = |hash| Pipeline { compute: Some(hash), mesh: None, vertex: None, pixel: None, graphics: None };
         let made = [3, 4, 5].map(|hash| pipelines.get(&of(hash), false));
         let there = made.each_ref().map(|made| made.wait(Duration::from_secs(20)).is_some());
@@ -716,47 +720,65 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
     let (came, far, count, _) = begin(&[(STAYS, four), (LIMITS, "3000,600000")]);
     println!("waits for good over four: {came:?}, {far:?}, {count} starts, {:?}", named());
     assert!(came.is_err_and(|why| why.contains("ended with")) && named().len() == 3 && (5..=7).contains(&count), "{count} starts, {:?}", named());
+    // (The fourth had been noted for taking long. That is not the last word: it is made once more, and found to be one the driver waits for good over.)
     let (came, _, count, _) = begin(&[(STAYS, four), (LIMITS, "3000,600000")]);
-    assert_eq!((came, named().len(), count, open(&kept).len() as u64), (Ok(true), 4, 3, ALL - 4), "the next start");
+    assert_eq!((came, named().len(), count, open(&kept).len() as u64, written().len()), (Ok(true), 4, 3, ALL - 4, 0), "the next start");
     // It works at one for ever: nobody knows whether it is only slow. So nothing is on the list, and the game may make it.
     anew();
     let (came, _, count, _) = begin(&[(SPINS, "0000000000000007:0"), (LIMITS, "600000,3000")]);
     println!("works for ever: {came:?}, {count} starts, {:?}", named());
     let for_ever = (came, named().len(), count, open(&kept).len() as u64);
+    // It was given all the time there is: the next start does not begin with it again.
+    assert_eq!(written(), ["compute 0000000000000007 (twice)"]);
+    let (came, far, count, _) = begin(&[(SPINS, "0000000000000007:0"), (LIMITS, "600000,3000")]);
+    assert_eq!((came, far.missing, count), (Ok(true), 0, 1), "{far:?}");
     // And one that is only slow is made.
     anew();
     let (came, _, count, _) = begin(&[(SPINS, "0000000000000007:5000"), (LIMITS, "600000,60000")]);
     println!("only slow: {came:?}, {count} starts, {:?}", named());
     assert_eq!((for_ever, (came, named().len(), count, open(&kept).len() as u64)), ((Ok(true), 0, 2, ALL - 1), (Ok(true), 0, 1, ALL)));
+    assert!(written().is_empty(), "it was done after all: {:?}", written());
     // The player does not wait for it: the step is over in a moment, and all that was done is kept.
     anew();
     let (began, set) = (Instant::now(), [(SPINS, "0000000000000007:0"), (LIMITS, "600000,600000")]);
     let came = by_another(other(&set), &mut |far| far.missing == 0 || far.made + 1 < far.missing).map(|(whole, _)| whole);
     println!("nobody waits: {came:?}, {:.1} s", began.elapsed().as_secs_f64());
     assert_eq!((came, named().len(), open(&kept).len() as u64), (Ok(false), 0, ALL - 1));
-    // The player waits a while and then no more, or the launcher ends it all: what it stood at is written down by then. The next start does not come near it, has
-    // nothing left to do, and says that all is there: that one is the game's.
+    // The player waits a while and then no more, or the launcher ends it all: what it stood at is written down by then. The next start makes it once more, behind
+    // all others. If it stands there again it is the game's, and the start after that has nothing left to do.
+    let waits = |set: &[(&str, &str)], most: u64| {
+        let (mut since, mut last) = (None, Far::default());
+        let came = super::by_another(other(set), Some(&slow()), &mut |far| {
+            last = far;
+            since = since.filter(|_| far.missing > 0 && far.made + 1 == far.missing).or_else(|| Some(Instant::now()));
+            since.is_none_or(|since: Instant| since.elapsed() < Duration::from_secs(most))
+        });
+        (came.map(|(whole, _)| whole), last.missing as u64, written())
+    };
     anew();
     let set = [(SPINS, "0000000000000007:0"), (LIMITS, "600000,600000")];
-    let slow = || Broken::slow(&kept, b"a card");
-    let written = || std::fs::read_to_string(kept.join(broken::SLOW)).unwrap_or_default().lines().skip(1).map(|line| line.split_once(' ').unwrap().1.to_owned()).collect::<Vec<_>>();
-    let mut since = None;
-    let came = super::by_another(other(&set), Some(&slow()), &mut |far| {
-        since = since.filter(|_| far.missing > 0 && far.made + 1 == far.missing).or_else(|| Some(Instant::now()));
-        since.is_none_or(|since: Instant| since.elapsed() < Duration::from_secs(6))
-    });
-    let (came, stood) = (came.map(|(whole, _)| whole), written());
-    let (mut last, began) = (Far::default(), Instant::now());
-    let next = super::by_another(other(&set), Some(&slow()), &mut |far| {
-        last = far;
-        began.elapsed() < Duration::from_secs(20)
-    });
-    println!("it stood at {stood:?}, and the next start: {next:?}, {last:?}, {:.1} s", began.elapsed().as_secs_f64());
-    assert_eq!((came, stood), (Ok(false), vec!["compute 0000000000000007".to_owned()]));
-    assert_eq!((next.map(|(whole, _)| whole), last.missing, named().len(), open(&kept).len() as u64), (Ok(true), 0, 0, ALL - 1));
-    // Where one after the other is done nothing is written down.
+    let one = |behind: &str| vec![format!("compute 0000000000000007{behind}")];
+    let three = [waits(&set, 6), waits(&set, 6), waits(&set, 20)];
+    println!("it stood at one, start after start: {three:?}");
+    assert_eq!(three, [(Ok(false), ALL, one("")), (Ok(false), 1, one(" (twice)")), (Ok(true), 0, one(" (twice)"))]);
+    assert_eq!((named().len(), open(&kept).len() as u64), (0, ALL - 1));
+    // A PC that is only slow, and a player who does not wait for it (nor does the step for longer than its twelve seconds): at the next start it is made, and nothing is left of the note.
     anew();
-    assert_eq!(super::by_another(other(&[]), Some(&slow()), &mut |_| true).map(|(whole, _)| whole), Ok(true));
+    let slow_one = [(SPINS, "0000000000000007:25000"), (LIMITS, "600000,600000")];
+    let two = [waits(&slow_one, 3), waits(&slow_one, 60)];
+    println!("a slow PC: {two:?}");
+    assert_eq!((two, open(&kept).len() as u64), ([(Ok(false), ALL, one("")), (Ok(true), 1, vec![])], ALL));
+    // And it is made last: with one that was noted, all others are done before it is begun.
+    anew();
+    slow().add(noted_name(&gpu, &pack, 3), "compute 0000000000000003");
+    let (came, ..) = waits(&[(SPINS, "0000000000000003:0"), (LIMITS, "600000,600000")], 4);
+    assert_eq!((came, open(&kept).len() as u64), (Ok(false), ALL - 1));
+    // Where one after the other is done nothing is written down, also when all of them together take longer than that. (Four at a time, for a second each.)
+    anew();
+    let each = (1..=ALL).map(|n| format!("{n:016x}:1000")).collect::<Vec<_>>().join(",");
+    let began = Instant::now();
+    assert_eq!(super::by_another(other(&[(SPINS, &each), (LIMITS, "600000,600000")]), Some(&slow()), &mut |_| true).map(|(whole, _)| whole), Ok(true));
+    assert!(began.elapsed() > 2 * NOTED - Duration::from_secs(1), "{:?}", began.elapsed());
     assert!(written().is_empty(), "{:?}", written());
     // Others have every processor while it works at one: it gets a turn now and then, and that is not taken for a driver that waits. (Only when asked for: it
     // takes the whole PC for ten seconds.)
@@ -816,6 +838,35 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
     assert_eq!((came.map(|(whole, _)| whole), std::fs::read(&starts).unwrap().len()), (Ok(false), 1));
     let _ = std::fs::remove_file(&program);
     let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// The name a pipeline of one compute program of this pack is kept under.
+fn noted_name(gpu: &Gpu, pack: &Path, hash: u64) -> Name {
+    let pack = Arc::new(Pack::open(pack).unwrap());
+    let folder = test_folder("a-name");
+    let kept = Compiled::open(&folder, compiled::card(&gpu.device).unwrap()).unwrap();
+    let pipelines = Pipelines::with(&gpu.device, pack, 0, Some(kept)).unwrap();
+    let name = pipelines.missing(&Pipeline { compute: Some(hash), mesh: None, vertex: None, pixel: None, graphics: None }, false).unwrap().1;
+    drop(pipelines);
+    let _ = std::fs::remove_dir_all(&folder);
+    name
+}
+
+/// The player reads that not everything could be prepared, and what helps: with memory that is not the driver. The texts are both engines', in every language.
+#[test]
+fn the_player_reads_why_not_everything_is_prepared() {
+    let ended = |code: u32| told_behind(&format!("the process that compiles ended with exit code: {code:#x}"));
+    for code in [filling::NO_MEMORY, filling::NONE_LEFT] {
+        assert_eq!(ended(code), ["f3.ram", "alert.close_programs"], "{code:#x}");
+    }
+    for code in [CARD_LOST, 0xc000_0005, stuck::WAITS] {
+        assert_eq!(ended(code), ["notice.driver.title", "notice.prepare.goes_on"], "{code:#x}");
+    }
+    let texts = [ended(CARD_LOST), ended(filling::NONE_LEFT)].concat();
+    for key in texts {
+        let text = leonida_native_usual::words(key);
+        assert!(!text.is_empty() && text != key, "{key}: {text}");
+    }
 }
 
 /// What it costs to have the engine's pipelines compiled: one line for each of some of them, in the file `LEONIDA_NATIVE_TEST_COSTS`. For the order they are
@@ -899,12 +950,12 @@ fn a_new_beginning_takes_away_only_what_can_be_compiled_again() {
         all.sort();
         all
     };
-    for name in ["pipelines.bin", "pipelines.list", "broken.txt", "slow.txt", "ready-1.bin", "repaired-2.bin", "finished-2.bin", "stale-2.bin", "created.bin", "drawn.bin", "places.bin", "ready-notes.txt"] {
+    for name in ["pipelines.bin", "pipelines.list", "broken-2.txt", "broken.txt", "slow.txt", "ready-1.bin", "repaired-2.bin", "finished-2.bin", "stale-2.bin", "created.bin", "drawn.bin", "places.bin", "ready-notes.txt"] {
         std::fs::write(at.join(name), "x").unwrap();
     }
     assert_eq!(gone_from(&at, false).unwrap(), 2);
-    assert_eq!(there().len(), 10);
-    assert_eq!(gone_from(&at, true).unwrap(), 6);
+    assert_eq!(there().len(), 11);
+    assert_eq!(gone_from(&at, true).unwrap(), 7);
     assert_eq!(there(), ["created.bin", "drawn.bin", "places.bin", "ready-notes.txt"]);
     std::fs::remove_dir_all(&at).unwrap();
 }

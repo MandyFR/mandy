@@ -167,7 +167,7 @@ fn page(now: &Now, over: Spot) -> Page {
     page.words(CLOSE[0], CLOSE[1], "\u{d7}", mark);
     page.words([MARGIN, 2.7], [ROOM, 2.4], "Preparing graphics programs", How::of(TEXT).em(1.6).bold());
     let why = match now.stands.filter(|_| !now.begins) {
-        Some(_) => "Your graphics driver needs very long for one of them, up to 46 minutes. You need not wait: what is done is kept.",
+        Some(_) => "Your graphics driver may need very long for one of them, up to 46 minutes. You need not wait: what is done is kept.",
         None => "This happens at the first start and after a new graphics driver. It keeps the game from stuttering while you play.",
     };
     page.words([MARGIN, 5.3], [ROOM, 2.9], why, How::of(QUIET).wrap());
@@ -188,7 +188,10 @@ fn page(now: &Now, over: Spot) -> Page {
     if over != Spot::Button {
         page.fill([x + 0.07, y + 0.07], [w - 0.14, h - 0.14], CHOSEN);
     }
+    // (What it stands at is made once more at the next start, and is the game's behind that.)
     let (go_on, then) = match now.only_prepares {
+        false if now.stands.is_some() => ("Play now", "What is done is kept. The game makes what it needs of the rest, and may stutter."),
+        true if now.stands.is_some() => ("Stop here", "What is done is kept."),
         false => ("Play now", "What is done is kept, the rest follows at the next start. The game may stutter until then."),
         true => ("Stop here", "What is done is kept. The rest is prepared at the next start."),
     };
@@ -199,7 +202,7 @@ fn page(now: &Now, over: Spot) -> Page {
 
 fn how_long(now: &Now) -> String {
     if let Some(minutes) = now.stands {
-        return format!("at the same one for {minutes} minute{}", if minutes == 1 { "" } else { "s" });
+        return format!("nothing finished for {minutes} minute{}", if minutes == 1 { "" } else { "s" });
     }
     match now.left.map(|l| l.as_secs()) {
         None => "working out how long it takes".into(),
@@ -380,9 +383,11 @@ mod tests {
     fn it_says_that_it_goes_on_while_one_takes_very_long() {
         let is = Now { part: 0.998, left: Some(Duration::from_secs(20)), stands: Some(12), ..Default::default() };
         let text = page(&is, Spot::None).text().join("|");
-        for part in ["99 %", "very long", "46 minutes", "need not wait", "what is done is kept", "at the same one for 12 minutes", "Play now"] {
+        for part in ["99 %", "very long", "46 minutes", "need not wait", "what is done is kept", "nothing finished for 12 minutes", "Play now"] {
             assert!(text.contains(part), "{part}: {text}");
         }
+        // (It may be the game that makes those in the end. And it need not be the driver: the card may have been lost, or memory be short.)
+        assert!(!text.contains("at the next start") && text.contains("may need"), "{text}");
         assert!(!text.contains("left"), "{text}");
         // What is done is kept, and that is said beside the button all the time.
         let text = page(&Now { stands: None, ..is }, Spot::None).text().join("|");

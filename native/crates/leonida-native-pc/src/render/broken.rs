@@ -10,7 +10,7 @@
 //!
 //! The names on the list are those of [`super::compiled`]: another description or another code of a program is another pipeline. And the list is for one
 //! card, driver and build of Direct3D, as what is kept is; with another one it begins anew.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
@@ -20,13 +20,18 @@ use std::time::{Duration, Instant};
 
 use super::compiled::{HEAD, Name};
 
-/// The list, in the folder of what is kept. (`apps/an earlier port`'s `native/prepare.rs` reads it, too.)
-pub(super) const FILE: &str = "broken.txt";
-/// (Up to 2.2.5 it was "pipelines this driver's compiler crashes on, for ". One loss of the card, or a PC without memory, was enough for that list, and nobody
-/// can tell which of its lines are such. So it is not read, once: what crashes the driver is found again, by two crashes.)
+/// The list, in the folder of what is kept.
+pub(super) const FILE: &str = "broken-2.txt";
 const TITLE: &str = "pipelines this driver's compiler does not get through with, for ";
 /// Beside it, those the driver was at for so long before play that the player may not have waited ([`Broken::slow`]).
 pub(super) const SLOW: &str = "slow.txt";
+/// Behind the programs of one the driver was at for too long at a second start as well.
+const TWICE_SLOW: &str = " (twice)";
+/// The list up to 2.2.5, and its first line. One loss of the card, or a PC without memory, was enough for that one, and nobody can tell which of its lines are
+/// such. So the step before play does not read it: what crashes the driver is found again, by two crashes. But that step may be cut short, or not be wanted,
+/// and in play such a crash ends the game. So the game believes the old list until the step has gone through everything; then it is deleted.
+pub(super) const BEFORE: &str = "broken.txt";
+const TITLE_BEFORE: &str = "pipelines this driver's compiler crashes on, for ";
 const SLOW_TITLE: &str = "pipelines this driver took too long over before play, so that the game makes them, for ";
 /// So many of the list the log names one by one.
 const TOLD: usize = 40;
@@ -40,6 +45,8 @@ pub(crate) struct Broken {
     title: String,
     /// By name, with the programs, for people.
     all: Mutex<HashMap<Name, String>>,
+    /// Those of the list before ([`BEFORE`]), for the game alone.
+    before: HashSet<Name>,
     /// What the driver compiles now, the one it began with first in front.
     now: Mutex<Vec<(Name, String, Instant)>>,
 }
@@ -67,18 +74,50 @@ impl Broken {
         Broken::named(folder, SLOW, SLOW_TITLE, head)
     }
 
+    /// The list as the game believes it: with those of the one before ([`BEFORE`]), as long as that is there.
+    pub(super) fn for_the_game(folder: &Path, head: &[u8; HEAD]) -> Broken {
+        let text = std::fs::read_to_string(folder.join(BEFORE)).unwrap_or_default();
+        let before = read(&text, &first_line(TITLE_BEFORE, head)).unwrap_or_default().into_keys().collect();
+        Broken { before, ..Broken::open(folder, head) }
+    }
+
+    /// The step before play went through everything: the list up to 2.2.5 says nothing any more.
+    pub(super) fn gone_over(folder: &Path) {
+        if std::fs::remove_file(folder.join(BEFORE)).is_ok() {
+            tracing::info!("PC renderer: the list up to 2.2.5 of what this driver's compiler crashes on is gone: all of it was tried once more");
+        }
+    }
+
+    /// Of a list as [`Self::slow`]: those it has once, which are made once more behind all others, and those it has twice, which are the game's.
+    pub(super) fn notes(&self) -> [Vec<Name>; 2] {
+        let all = self.all();
+        [false, true].map(|twice| all.iter().filter(|(_, of)| of.ends_with(TWICE_SLOW) == twice).map(|(name, _)| *name).collect())
+    }
+
+    /// The driver was at this one for too long; `twice`: at a start before, too, or it had all the time there is.
+    pub(super) fn takes_long(&self, name: Name, of: &str, twice: bool) {
+        self.add(name, &format!("{of}{}", if twice { TWICE_SLOW } else { "" }));
+    }
+
+    /// All were made that could be, but for those left to the game: only their notes say anything still. (One may have been noted for the second time while it
+    /// was made, and is there now.)
+    pub(super) fn all_made(&self, but: &[Name]) {
+        let mut all = self.all();
+        let noted = all.len();
+        all.retain(|name, _| but.contains(name));
+        if all.len() < noted {
+            self.write(&all);
+        }
+    }
+
     fn named(folder: &Path, file: &str, title: &str, head: &[u8]) -> Broken {
-        let title = format!("{title}{}", head.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
+        let title = first_line(title, head);
         let path = folder.join(file);
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        let mut lines = text.lines();
-        let all = if lines.next() == Some(&title) {
-            lines.filter_map(|line| line.split_once(' ')).filter_map(|(name, of)| Some((Name::from_str_radix(name, 16).ok()?, of.to_owned()))).collect()
-        } else {
+        let all = read(&std::fs::read_to_string(&path).unwrap_or_default(), &title).unwrap_or_else(|| {
             let _ = std::fs::remove_file(&path);
             HashMap::new()
-        };
-        Broken { path, title, all: Mutex::new(all), now: Mutex::default() }
+        });
+        Broken { path, title, all: Mutex::new(all), before: HashSet::new(), now: Mutex::default() }
     }
 
     fn all(&self) -> MutexGuard<'_, HashMap<Name, String>> {
@@ -100,7 +139,7 @@ impl Broken {
     }
 
     pub(super) fn has(&self, name: Name) -> bool {
-        self.all().contains_key(&name)
+        self.before.contains(&name) || self.all().contains_key(&name)
     }
 
     pub(super) fn names(&self) -> Vec<Name> {
@@ -126,6 +165,9 @@ impl Broken {
 
     /// Names them in the log, if there are any.
     pub(super) fn say(&self) {
+        if !self.before.is_empty() {
+            tracing::warn!("PC renderer: {} pipelines are left out by the list up to 2.2.5, until the step before play has tried them once more", self.before.len());
+        }
         let lines = sorted(&self.all());
         if lines.is_empty() {
             return;
@@ -133,6 +175,18 @@ impl Broken {
         tracing::warn!("PC renderer: {} pipelines this driver's compiler does not get through with are not compiled ({}); where the program has another form, that runs, and the others are left out:", lines.len(), self.path.display());
         lines.iter().take(TOLD).for_each(|line| tracing::warn!("PC renderer: not compiled: {line}"));
     }
+}
+
+/// The first line of a list: for which card and driver it is.
+fn first_line(title: &str, head: &[u8]) -> String {
+    format!("{title}{}", head.iter().map(|byte| format!("{byte:02x}")).collect::<String>())
+}
+
+/// What a list has, if it begins with this line.
+fn read(text: &str, title: &str) -> Option<HashMap<Name, String>> {
+    let mut lines = text.lines();
+    let line = |line: &str| line.split_once(' ').and_then(|(name, of)| Some((Name::from_str_radix(name, 16).ok()?, of.to_owned())));
+    (lines.next() == Some(title)).then(|| lines.filter_map(line).collect())
 }
 
 fn sorted(all: &HashMap<Name, String>) -> Vec<String> {
@@ -357,7 +411,10 @@ pub(super) mod tests {
     pub(in crate::render) fn lose_the_card_on_purpose(device: &ID3D12Device2, of: &dyn Display) {
         let all = std::env::var(LOSES).unwrap_or_default();
         let of = of.to_string();
-        let first = |time: &str| std::fs::File::create_new(std::env::var(LOST).expect("a file") + time).is_ok();
+        let first = |time: &str| match std::fs::File::create_new(std::env::var(LOST).expect("a file") + time) {
+            Err(why) if why.kind() != std::io::ErrorKind::AlreadyExists => panic!("nobody can tell whether this is the first time: {why}"),
+            made => made.is_ok(),
+        };
         let loses = |hash: &str| match hash.split_once('=') {
             Some((hash, times)) => of.contains(hash) && (0..times.parse::<u32>().expect("a number")).any(|time| first(&time.to_string())),
             None => !hash.is_empty() && of.contains(hash.trim_end_matches('?')) && (!hash.ends_with('?') || first("")),
@@ -407,13 +464,34 @@ pub(super) mod tests {
         let slow = |driver| Broken::slow(&at, &[driver; 7]);
         slow(1).add(9, "compute 0000000000000009");
         assert_eq!((slow(1).names(), open(1).has(9), list.names().len()), (vec![9], false, 2));
+        // The first time it is only noted, the second time it is the game's.
+        slow(1).add(8, &format!("compute 0000000000000008{TWICE_SLOW}"));
+        assert_eq!(slow(1).notes(), [vec![9], vec![8]]);
+        // When all are made but what is left to the game, no other note stays, however often it was noted.
+        slow(1).takes_long(10, "compute 000000000000000a", true);
+        slow(1).all_made(&[8]);
+        assert_eq!(slow(1).notes(), [vec![], vec![8]]);
         assert!(slow(2).names().is_empty() && slow(1).names().is_empty() && open(1).has(5));
         // Another driver: everything is tried again, and the old list does not come back.
         assert!(!open(2).has(5) && !open(1).has(5));
-        // Up to 2.2.5 one loss of the card was enough for the list, whoever had brought it down, and so was a PC without memory: that list is not believed.
-        let before = format!("pipelines this driver's compiler crashes on, for {}\n00000000000000000000000000000005 compute 0000000000000007\n", "01".repeat(HEAD));
-        std::fs::write(at.join(FILE), before).unwrap();
-        assert!(!open(1).has(5) && !at.join(FILE).exists());
+        // Up to 2.2.5 one loss of the card was enough for the list, whoever had brought it down, and so was a PC without memory. The step before play does not
+        // believe it. But the game does, until that step has gone through everything: it may be cut short, and one that does crash the driver ends the game.
+        let before = |driver: &str| format!("pipelines this driver's compiler crashes on, for {}\n0000000000000000000000000000000b compute 000000000000000b\n", driver.repeat(HEAD));
+        let game = |driver| Broken::for_the_game(&at, &[driver; HEAD]);
+        std::fs::write(at.join(BEFORE), before("01")).unwrap();
+        for _ in 0..2 {
+            assert_eq!((open(1).has(11), game(1).has(11), at.join(BEFORE).exists()), (false, true, true));
+        }
+        // What the step finds meanwhile the game knows as well, and nothing of the old list gets into the new one.
+        open(1).add(5, "compute 0000000000000007");
+        let both = game(1);
+        both.add(6, "compute 0000000000000006");
+        assert_eq!([5, 6, 11, 12].map(|name| both.has(name)), [true, true, true, false]);
+        assert_eq!([5, 6, 11].map(|name| open(1).has(name)), [true, true, false]);
+        // (Of another card or driver it says nothing here.)
+        assert!(!Broken::for_the_game(&at, &[3; HEAD]).has(11) && at.join(BEFORE).exists());
+        Broken::gone_over(&at);
+        assert!(!at.join(BEFORE).exists() && !game(1).has(11));
         std::fs::write(at.join(FILE), "something else\n00000000000000000000000000000005 x\n").unwrap();
         assert!(!open(1).has(5));
         let _ = std::fs::remove_dir_all(&at);
