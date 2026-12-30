@@ -1727,3 +1727,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - Uses the seven passes of Stable's `crates/leonida-gpu/src/fgcar.hlsl`, first added in `eb2d1eee50`. Stable credits an earlier GPL-3.0-or-later
   port for the stencil values, the chase camera's anchor and the shadow treatment.
+
+`crates/leonida-native-pc/src/render/views.rs` (`stale_of`)
+
+- After Tequila `11402730` (Marc Mas, github.com/recompdev/tequila, GPL-3.0-or-later): a frame's share of the slots is looked through by shards, each
+  locked once.
