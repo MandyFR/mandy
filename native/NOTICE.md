@@ -873,6 +873,8 @@ The lines of the first commit that named somebody, with their numbers there. The
 `crates/leonida-native-pc/src/render/pipelines.rs`
 
 - 925: card for good; on RX 7000 cards it runs. Car windows may look darker without. (From VODKA, GPL-3.0-or-later: VGLALALA.)
+- Programs left out by name (`leave_out.rs`): that this engine should have the classic one's switch is after Clancy (`42beccd`, ka1qux, GPL-3.0-or-later).
+- The pass before a car lamp's lens left out on AMD's cards (`LAMP_LENS`, and `AMD_LENS_PREPASS` in `../crates/leonida-gpu/src/pipeline/make.rs`): from Clancy (`751ec939`, ka1qux, GPL-3.0-or-later).
 
 `crates/leonida-native-pc/src/render/prepare.rs`
 
@@ -946,6 +948,7 @@ The lines of the first commit that named somebody, with their numbers there. The
 
 `crates/leonida-native-pc/src/render/streamline.rs`
 
+- Off first and its memory some presents later (`rested`): after hustler-pc's `render/streamline.rs` (Anachronic 1.0.4, `bc57069`, GPL-3.0-or-later).
 - 8: From Darner's `darner-gpu/src/slfg.rs` (GPL-3.0-or-later). What Streamline's functions and structures are like is that crate's `slfg/abi.rs` itself,
 - 33: (The project's name for NGX, the same as Darner's: an engine of nobody's.)
 

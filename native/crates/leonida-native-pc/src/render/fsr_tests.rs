@@ -212,7 +212,7 @@ pub(in super::super) fn a_square_is_made_larger(gpu: &Gpu, record: &mut dyn FnMu
     let (from, to) = (light[0], light[light.len() - 1]);
     println!("the square lies from {from} to {to}");
     assert!(from.abs_diff(400) <= 3 && to.abs_diff(559) <= 3 && light.len() == to - from + 1, "{from} to {to}, not 400 to 559");
-    if std::env::var("LEONIDA_NATIVE_D3D_DEBUG").is_ok_and(|v| v == "1") {
+    if crate::d3d::tests::debugged() {
         assert!(gpu.device.cast::<ID3D12InfoQueue>().is_ok(), "the debug layer is not there to complain");
     }
     let complaints = gpu.complaints();
