@@ -559,8 +559,9 @@ float differs(float2 c, float2 mm, float back)
     // Shading that stays in place on screen while the ground under it moves (the car's shadow, its contact strip): the
     // title's motion is the ground's, so the warp carries lit road into the shadow and the dark strip down the road.
     // Where only one frame gives the sample, or the two disagree, and the same place is about equally bright in both
-    // real frames, take that place itself.
-    if (!matching && (flags & F_NOSHADE) == 0u)
+    // real frames, take that place itself. (With F_MATCH in a gap alone: the ground a car has just bared was behind its
+    // shadow in A, which showed there a second time. Elsewhere what F_MATCH finds is nearer the truth.)
+    if ((!matching || hole) && (flags & F_NOSHADE) == 0u)
     {
         bool want = false;
         float kdis = 1.0;

@@ -1627,6 +1627,7 @@ fn mvfg_frame<'a>(
         planes: [FAR, NEAR],
         depth_inverted: true,
         reset: false,
+        matches: std::env::var_os("LEONIDA_TEST_MATCHES").is_some(),
     }
 }
 
@@ -1647,6 +1648,11 @@ fn mvfg_time(warp: &mut Warp, road: &Road, count: usize) -> f64 {
 /// The `count` frames MVFG makes between `road`'s last two of four, from the title's inputs or from those with the car
 /// set apart as `to` has them.
 fn made_by_mvfg(warp: &mut Warp, road: &Road, to: Option<&'static For>, count: usize) -> Vec<Vec<[u8; 4]>> {
+    made_by_mvfg_as(warp, road, to, count, None)
+}
+
+/// The same with or without the rule of a Mac (`matches`), or as `LEONIDA_TEST_MATCHES` says.
+fn made_by_mvfg_as(warp: &mut Warp, road: &Road, to: Option<&'static For>, count: usize, matches: Option<bool>) -> Vec<Vec<[u8; 4]>> {
     use crate::mvfg::{Context, Frame};
     let format = PICTURE;
     let writes = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -1659,7 +1665,8 @@ fn made_by_mvfg(warp: &mut Warp, road: &Road, to: Option<&'static For>, count: u
         let textures = warp.frame(road, k as f32);
         let given = fix.as_ref().map(|f| f.record(&warp.list, &given_to(road, &textures, k == 0)).expect("a frame that fits"));
         let (depth, vectors) = given.as_ref().map_or((&textures[0], &textures[1]), |g| (&g.depth, &g.vectors));
-        let frame = Frame { depth, vectors, reset: k == 0, ..mvfg_frame(road, &textures, &outputs) };
+        let usual = mvfg_frame(road, &textures, &outputs);
+        let frame = Frame { depth, vectors, reset: k == 0, matches: matches.unwrap_or(usual.matches), ..usual };
         context.generate(&warp.list, &frame).expect("a generation");
         warp.run();
     }
@@ -1701,6 +1708,29 @@ fn what_leaves_the_frame_and_what_comes_near_are_in_their_place_in_a_frame_mvfg_
     let made = made_by_mvfg(&mut warp, &road, None, 1).remove(0);
     let twice = astray(&made, &road.drawn(2.5), |_| true);
     assert!(twice < 100, "{twice} pixels are off where nothing moves any more");
+}
+
+/// With the rule of a Mac, too, a car has one shadow: the ground it has just bared was behind its shadow in the older frame, and showed it a second time,
+/// a road's step further down.
+#[test]
+fn a_car_has_one_shadow_too_where_two_frames_are_matched() {
+    let one = crate::cardwrite::tests::one_device_test();
+    let Some(host) = crate::host::host() else {
+        eprintln!("no host GPU; skipped");
+        return;
+    };
+    let mut warp = Warp::on(host.device.clone(), one);
+    let road = Road { speed: 27.8 / 25.0, ..Road::new() };
+    let truth = road.drawn(2.5);
+    let [_, (_, by_the_car), (_, elsewhere)] = places(&road, 2.5);
+    let [usual, matched] = [false, true].map(|matches| {
+        let made = made_by_mvfg_as(&mut warp, &road, None, 1, Some(matches)).remove(0);
+        show(&format!("mvfg-shadow-{matches}"), road.picture, &made);
+        [astray(&made, &truth, &by_the_car), astray(&made, &truth, &elsewhere)]
+    });
+    println!("far off by the car and elsewhere: {usual:?}, matched {matched:?}");
+    assert!(matched[0] < 2 * usual[0], "the shadow is there twice");
+    assert!(matched[1] < usual[1], "the rule is good for nothing elsewhere");
 }
 
 /// What MVFG makes of a car on a road at 100 km/h, at the real frame rates and factors players have, against the frames
