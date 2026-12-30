@@ -68,7 +68,11 @@ impl Lists for AtOnce {
             let number = self.next.fetch_add(1, Relaxed);
             self.open.lock().unwrap().insert(number, (a, Instant::now()));
             let list = self.told.clone().unwrap_or_else(|| list.cast().unwrap());
-            Ok(Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new(), stood: Default::default() })
+            let mut open = Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new(), stood: Default::default() };
+            if let Some(at) = super::super::stood::tests::AS_IF.get() {
+                super::super::stood::tests::as_if_marked(&mut open, at);
+            }
+            Ok(open)
         }
     }
     fn send(&self, open: Open, token: usize) {
@@ -756,6 +760,169 @@ fn the_card_notes_which_program_a_list_is_at() {
         let far = crate::render::how_far();
         assert!(far.contains(&told), "{far}");
     }
+}
+
+/// The title's own clock, and ours at the end of a list whose parts are timed, are work of their own: a card that stops there is not said to stand at the
+/// program before.
+#[test]
+fn the_card_notes_a_clock_by_its_own_name() {
+    use super::super::stood;
+    let Some(_alone) = Gpu::alone() else { return };
+    let Some(gpu) = Gpu::seen() else { return };
+    let (all, list) = super::super::noted::tests::told(false, Duration::ZERO);
+    let Some(mut d) = Desk::with(gpu, "clocks", &[], &[], false, Some(list)) else { return };
+    clock::start(&d.gpu.device);
+    let q = d.m.take(0x60);
+    put(q + 0x58, RESULTS);
+    // SAFETY: the context is as the engine leaves it, and this is its thread; the query object has its answers where the engine's have them.
+    let pieces = unsafe {
+        assert!(d.rec.begin());
+        let open = d.rec.open.as_mut().expect("a list");
+        stood::tests::as_if_marked(open, 0x1000);
+        stood::goes_on_with_ours(open, clock::COPIES);
+        stood::is_next(open, false);
+        d.rec.tracker.memory();
+        d.rec.end_time(q, 3);
+        let open = d.rec.open.as_mut().expect("a list");
+        // (As it is where the parts of a list are timed.)
+        open.marks.push(clock::COPIES);
+        let pieces = stood::tests::pieces(open);
+        d.rec.end();
+        pieces
+    };
+    assert_eq!(pieces, ["copies", "the title's own clock"]);
+    assert_eq!(stood::tests::name_of_ours(stood::MEASURED), "our measurement of the list");
+    let kinds = |said: &String| ["marks", "barriers", "query ends", "queries", "close"].into_iter().find(|k| said.starts_with(k)).map(|k| if k == "marks" { said.clone() } else { k.to_owned() });
+    let order: Vec<String> = all.lock().unwrap().iter().filter_map(kinds).collect();
+    let note = |place: u32| format!("marks 1008={place:x} as 1");
+    let [barriers, asked, read] = ["barriers", "query ends", "queries"].map(str::to_owned);
+    let want = [note(1), barriers.clone(), note(2), asked.clone(), read.clone(), barriers, note(3), asked, read, "marks 1004=7 as 2".to_owned(), "close".to_owned()];
+    assert_eq!(order, want);
+}
+
+/// What a list was told of notes, of work and of its end.
+fn noted_in(all: &Mutex<Vec<String>>) -> Vec<String> {
+    let kinds = |said: &String| ["dispatch", "copy", "close"].into_iter().find(|kind| said.starts_with(kind)).map(str::to_owned);
+    all.lock().unwrap().iter().filter_map(|said| if said.starts_with("marks") { Some(said.clone()) } else { kinds(said) }).collect()
+}
+
+/// Our own pass right behind a dispatch brings its own waits: its note stands in front of them, or it would come with the next piece only.
+#[test]
+fn our_pass_behind_a_dispatch_is_noted_in_front_of_it() {
+    use super::super::stood;
+    let Some(_alone) = Gpu::alone() else { return };
+    let Some(gpu) = Gpu::seen() else { return };
+    let (all, list) = super::super::noted::tests::told(false, Duration::ZERO);
+    let Some(mut d) = Desk::with(gpu, "behind", &[], &[], false, Some(list)) else { return };
+    // SAFETY: the context is as the engine leaves it, and this is its thread; the list only writes down what it is told.
+    unsafe {
+        assert!(d.rec.begin());
+        stood::tests::as_if_marked(d.rec.open.as_mut().expect("a list"), 0x1000);
+        d.rec.behind(clock::DOTS, "dots", |list| list.Dispatch(1, 1, 1));
+    }
+    let open = d.rec.open.as_ref().expect("the same list");
+    assert_eq!((stood::tests::pieces(open), stood::tests::waited(open)), (vec!["dots taken out of traced fog"], vec![false]));
+    assert_eq!(noted_in(all), ["marks 1008=1 as 1", "dispatch"]);
+}
+
+/// Long work of ours that goes on in the next list has its name there too: a card that stops in it is not said to be at nothing.
+#[test]
+fn the_rest_of_long_work_has_its_name_in_the_next_list() {
+    use super::super::stood;
+    let Some(_alone) = Gpu::alone() else { return };
+    let Some(gpu) = Gpu::seen() else { return };
+    let (all, list) = super::super::noted::tests::told(false, Duration::ZERO);
+    let Some(mut d) = Desk::with(gpu, "rest", &[], &[], false, Some(list)) else { return };
+    d.rec.work_cut = 2 * COPY;
+    stood::tests::AS_IF.set(Some(0x1000));
+    // SAFETY: as above.
+    let pieces = unsafe {
+        assert!(d.rec.begin());
+        d.rec.mark(clock::COPIES, || "copies".into());
+        let mut list = d.rec.list();
+        d.rec.emit(&list);
+        let cut = (0..8).find(|_| d.rec.grows(&mut list, COPY).expect("a list for the rest"));
+        assert!(cut.is_some(), "it is cut");
+        stood::tests::pieces(d.rec.open.as_ref().expect("the next list"))
+    };
+    stood::tests::AS_IF.set(None);
+    assert_eq!(pieces, ["copies"]);
+    assert_eq!(noted_in(all), ["marks 1008=1 as 1", "marks 1004=7 as 2", "close", "marks 1008=1 as 1"]);
+}
+
+/// No mesh pipeline stands in front of a note, where none may stand in front of a barrier ([`mesh_rest`]).
+#[test]
+fn a_mesh_pipeline_goes_before_the_next_ones_note() {
+    use super::super::stood;
+    let Some(gpu) = Gpu::seen() else { return };
+    let (_all, list) = super::super::noted::tests::told(false, Duration::ZERO);
+    let Some(mut d) = Desk::with(gpu, "rests", &[], &[], false, Some(list)) else { return };
+    // SAFETY: as above.
+    assert!(unsafe { d.rec.begin() });
+    stood::tests::as_if_marked(d.rec.open.as_mut().expect("a list"), 0x1000);
+    let due = |d: &mut Desk, mesh: bool| {
+        d.rec.mesh = mesh;
+        let is = d.rec.rests_for_draw();
+        d.rec.mesh = false;
+        is
+    };
+    assert!(!due(&mut d, true), "nothing comes in front of it");
+    stood::goes_on(d.rec.open.as_mut().expect("a list"), 20);
+    assert_eq!([true, false].map(|mesh| due(&mut d, mesh)), [true, false]);
+    stood::is_next(d.rec.open.as_mut().expect("a list"), false);
+    assert!(!due(&mut d, true), "noted");
+}
+
+/// The mark that a program is begun stands behind the barriers it waits at: in front of them the card would write it while it still stands at the work before,
+/// and the report would name a program that never ran.
+#[test]
+fn the_card_notes_a_program_behind_its_barriers() {
+    use super::super::stood;
+    let Some(_alone) = Gpu::alone() else { return };
+    let Some(gpu) = Gpu::seen() else { return };
+    let Some(code) = compiled("cs_6_6", "RWByteAddressBuffer o : register(u4, space1); [numthreads(1, 1, 1)] void main() { o.InterlockedAdd(0, 1); }") else { return };
+    let data = || Data { stage: COMPUTE, roots: [vec![], vec![], vec![ROOT_UAV]], ..Data::default() }.written();
+    let (a, b) = (0xa11a_0000_0000_0001, 0xa11a_0000_0000_0002);
+    let objects = [a, b].map(|hash| Object { programs: vec![(5, hash)], parts: vec![] });
+    let (all, list) = super::super::noted::tests::told(false, Duration::ZERO);
+    let Some(mut d) = Desk::with(gpu, "marks", &[(a, 3, 0, data(), code.clone()), (b, 3, 0, data(), code)], &objects, false, Some(list)) else { return };
+    let programs = [1usize, 2].map(|object| {
+        let program = d.m.take(0x130);
+        put(program + 0x108, [0xffu8; 4]);
+        put(program + 0x112, [ROOT_UAV, 1]);
+        put(program + 0x120, object);
+        program
+    });
+    d.set(Pipe::Compute.values().3, RESULTS);
+    // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+    unsafe {
+        assert!(d.rec.begin());
+        stood::tests::as_if_marked(d.rec.open.as_mut().expect("a list"), 0x1000);
+        // (Which program, and whether it waits for what was before it.)
+        for (program, waits) in [(0, true), (1, true), (1, true), (0, false)] {
+            if waits {
+                d.rec.tracker.memory();
+            }
+            d.set(at::PROGRAM, programs[program]);
+            d.rec.dispatch([1, 1, 1], None);
+        }
+        assert_eq!(stood::tests::waited(d.rec.open.as_ref().expect("a list")), [true, true, false], "the last one runs beside the one before it");
+        d.rec.end();
+    }
+    let kinds = |said: &String| ["marks", "barriers", "dispatch", "close"].into_iter().find(|kind| said.starts_with(kind)).map(|kind| if kind == "marks" { said.clone() } else { kind.to_owned() });
+    let order: Vec<String> = all.lock().unwrap().iter().filter_map(kinds).collect();
+    let note = |place: u32| format!("marks 1008={place:x} as 1");
+    let [barriers, dispatch] = ["barriers", "dispatch"].map(str::to_owned);
+    let want = vec![
+        vec![barriers.clone(), note(1), dispatch.clone()],
+        vec![barriers.clone(), note(2), dispatch.clone()],
+        // The same program again: nothing new to note.
+        vec![barriers.clone(), dispatch.clone()],
+        // One that waits for nothing: where it is.
+        vec![note(3), dispatch],
+        vec![barriers, "marks 1004=7 as 2".to_owned(), "close".to_owned()],
+    ];
+    assert_eq!(order, want.concat());
 }
 
 fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {

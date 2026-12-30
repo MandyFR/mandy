@@ -54,13 +54,20 @@ impl Recorder {
         self.r.mesh_rest.is_some() && made.plan.stages.first().is_some_and(|s| s.stage == Stage::Mesh)
     }
 
+    /// Whether something comes in front of the next draw behind which no mesh pipeline may stand: barriers, or the card's note of what it is
+    /// ([`stood`]).
+    #[inline]
+    fn rests_for_draw(&self) -> bool {
+        self.mesh && (self.tracker.waits() || self.open.as_ref().is_some_and(stood::is_due))
+    }
+
     /// Puts the barriers in front of a draw into the list, and then a mesh pipeline in place that must not stand in front of them.
     #[inline]
     pub(super) fn emit_for_draw(&mut self, list: &ID3D12GraphicsCommandList7, made: &Made) {
-        if self.mesh && self.tracker.waits() {
+        if self.rests_for_draw() {
             self.rest();
         }
-        self.tracker.emit(list);
+        self.emit(list);
         if self.sets_later(made)
             && let Some(state) = made.state()
             && self.state != state.as_raw() as usize

@@ -4,9 +4,16 @@
 //! A card that is lost once in two hours is never lost in that one: of 27 reports of lost cards none from an NVIDIA or an AMD card named a program.
 //!
 //! So the card itself writes a number as it begins a list, another once all of the list is done, and one as each program (or piece of work of ours) is
-//! begun. The memory is this process's, lent to the device, and is still there when the device is not. The card's front end writes the last of them and
-//! stops at the first wait for what is before it: the program named is the one the card stood at, or one of the few that ran beside it. Which of a
-//! list's programs were in use for the first time is told as well: the one that all losses of a kind have in common was, each time.
+//! begun. The memory is this process's, lent to the device, and is still there when the device is not.
+//!
+//! The last of them is written by the card's front end, which stops at the first wait for what is before it. So it stands behind the barriers of
+//! its piece ([`is_next`]): in front of them it would be written while the card still stands at the work before, and the report would name a program that
+//! never ran. (Until 12-30 it stood there.) A piece whose barrier waits for everything is begun once all before it is done. Those without such a wait run
+//! beside each other, and any of them may be the one the card stands at: the report says how many they are. It says "most likely", for
+//! Direct3D promises of such a number only that it is written "after all preceding commands in the command stream have started" (Microsoft's page on
+//! `D3D12_WRITEBUFFERIMMEDIATE_MODE`, `MARKER_IN`); that the front end stops at a wait is how cards are built. (The card could say itself what is done, by one
+//! more number a piece. Measured on an RTX 3090 that costs it 0.2 to 0.3 us each.) Which of a list's programs were in use for the first time is told as
+//! well: the one that all losses of a kind have in common was, each time.
 //! (`LEONIDA_NATIVE_CARD_MARKS=0`: nothing is written. As the usual engine's marks are, `leonida-gpu` `standing.rs`.)
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -26,15 +33,34 @@ use super::recorder::Open;
 const LISTS: usize = 2048;
 /// Places for lists that no recorder has: some hundred are used again and again.
 const ASIDE: usize = 256;
-/// Numbers of a list: written as it begins, once it is done, and as it goes on with a program (the fourth is not used).
+/// Numbers of a list: written as it begins, once it is done, and as it goes on with a piece of its work (which one, from 1 on; the fourth is not used).
 const WORDS: usize = 4;
 const BEGUN: usize = 0;
 const ENDED: usize = 1;
 const PROGRAM: usize = 2;
-/// Programs have numbers from here on; below are the kinds of our own work ([`super::clock`]).
+/// Beside the number of a piece: it waited until all before it was done.
+const WAITED: u32 = 1 << 31;
+/// Programs have numbers from here on; below are the kinds of our own work ([`super::clock`]), and three that it does not count.
 const FIRST: u32 = 16;
-const OURS: [&str; 8] =
-    ["", "the way back to the layouts between lists", "copies", "clears", "lists of our own", "structures for rays", "rows for the title's processor", "dots taken out of traced fog"];
+/// The title asks for the card's time.
+pub(super) const TITLES_CLOCK: u32 = 8;
+/// We do, once all of a list is recorded.
+pub(super) const MEASURED: u32 = 9;
+/// What the title asked of its draws goes where it reads it.
+pub(super) const ANSWERS: u32 = 10;
+const OURS: [&str; 11] = [
+    "",
+    "the way back to the layouts between lists",
+    "copies",
+    "clears",
+    "lists of our own",
+    "structures for rays",
+    "rows for the title's processor",
+    "dots taken out of traced fog",
+    "the title's own clock",
+    "our measurement of the list",
+    "answers to the title's queries",
+];
 /// So many lists the card stood in are told of, and so many programs of each, the last begun first.
 const TOLD: usize = 6;
 const NAMES: usize = 40;
@@ -78,8 +104,10 @@ pub(crate) struct Stood {
     /// Where the card writes for it; 0: it has no marks.
     at: u64,
     number: u32,
-    /// What it goes on with, in order.
+    /// What it goes on with, in order (and [`WAITED`]).
     programs: Vec<u32>,
+    /// The last of them is not noted yet: its barriers come first.
+    waits: bool,
 }
 
 /// A list as it went to the card.
@@ -279,6 +307,7 @@ impl Marks {
     fn begins(&self, open: &mut Open) {
         open.stood.at = 0;
         open.stood.programs.clear();
+        open.stood.waits = false;
         // SAFETY: a plain question.
         let kind = unsafe { open.list.GetType() }.0;
         if open.number >= LISTS || !(0..31).contains(&kind) || self.kinds & (1 << kind) == 0 {
@@ -356,20 +385,18 @@ impl Marks {
         if stood.len() > 1 {
             text += "; in the order they were recorded";
         }
-        for (s, last) in stood.iter().take(TOLD) {
+        for (s, begun) in stood.iter().take(TOLD) {
+            let (last, far) = came(&s.programs, *begun, name);
             let queue = if s.queue == D3D12_COMMAND_LIST_TYPE_COMPUTE { "compute" } else { "graphics" };
-            let _ = write!(text, "; list {} ({queue} queue) BEGUN AND NOT FINISHED, the last it went on with: {}", s.number, name(*last));
+            let _ = write!(text, "; list {} ({queue} queue) BEGUN AND NOT FINISHED, the last it went on with: {last}", s.number);
             let is_new = |n: u32| n >= FIRST && known.get((n - FIRST) as usize).is_some_and(|k| k.first == s.number);
-            let mut new: Vec<u32> = s.programs.iter().copied().filter(|&n| is_new(n)).collect();
+            let mut new: Vec<u32> = s.programs.iter().map(|n| n & !WAITED).filter(|&n| is_new(n)).collect();
             new.sort_unstable();
             new.dedup();
             if !new.is_empty() {
                 let _ = write!(text, "; IN USE FOR THE FIRST TIME in it: {}", new.iter().map(|&n| name(n)).collect::<Vec<_>>().join(", "));
             }
-            // What comes behind the last is not begun; what is before it may still have been at work.
-            let until = s.programs.iter().rposition(|n| n == last).map_or(0, |i| i + 1);
-            let before: Vec<String> = s.programs[..until].iter().rev().take(NAMES).map(|&n| name(n)).collect();
-            let _ = write!(text, "; {} of its {} pieces of work begun, the last first{}: {}", until, s.programs.len(), if before.len() > 1 { NOT_SURELY } else { "" }, before.join(", "));
+            let _ = write!(text, "; {far}");
         }
         text
     }
@@ -420,13 +447,92 @@ fn marks_of(list: &ID3D12GraphicsCommandList7) -> Option<&'static Marks> {
     marks.as_ref()
 }
 
-/// `open` goes on with the program of this number ([`number`]), or with work of ours of a kind below [`FIRST`].
+/// `open` goes on with the program of this number ([`number`]), or with work of ours of a kind below [`FIRST`]. The card notes it at [`is_next`].
 #[inline]
 pub(super) fn goes_on(open: &mut Open, number: u32) {
-    if open.stood.at != 0 && open.stood.programs.last() != Some(&number) {
+    if open.stood.at != 0 && open.stood.programs.last().map(|n| n & !WAITED) != Some(number) {
+        // (One whose barriers nobody has put into the list is noted late, not never.)
+        is_next(open, false);
         open.stood.programs.push(number);
-        writes(open, PROGRAM, number, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN);
+        open.stood.waits = true;
     }
+}
+
+/// Which piece of a list's work the card went on with last, and how far it had come with all of them: of `programs` so many were `begun`, by what it wrote.
+/// All before the last of those that [`WAITED`] are done.
+fn came(programs: &[u32], begun: u32, name: impl Fn(u32) -> String) -> (String, String) {
+    let name = |n: u32| name(n & !WAITED);
+    let begun = &programs[..(begun as usize).min(programs.len())];
+    let last = name(begun.last().copied().unwrap_or(0));
+    let mut text = format!("{} of its {} pieces of work begun", begun.len(), programs.len());
+    if let Some(before) = begun.len().checked_sub(1) {
+        let done = begun.iter().rposition(|n| n & WAITED != 0).unwrap_or(0);
+        let or = match before - done {
+            0 => String::new(),
+            1 => " or at the one before it".to_owned(),
+            n => format!(" or at one of the {n} before it"),
+        };
+        // (What stands between two pieces has no name: waits, what they copy for textures, and some copies of ours.)
+        let behind = match programs.get(begun.len()) {
+            Some(&next) => format!("in front of the next ({})", name(next)),
+            None => "at the end of the list".to_owned(),
+        };
+        let names: Vec<String> = begun.iter().rev().take(NAMES).map(|&n| name(n)).collect();
+        let _ = write!(
+            text,
+            ", {done} of them done before the last wait: it was most likely at the last one{or}, else at a wait or a copy of ours {behind}; the last first: {}",
+            names.join(", ")
+        );
+    }
+    (last, text)
+}
+
+/// The barriers in front of what `open` goes on with are in the list: the card notes it from here on. `waited`: one of them is for everything before it.
+#[inline]
+pub(super) fn is_next(open: &mut Open, waited: bool) {
+    if std::mem::take(&mut open.stood.waits) {
+        if waited && let Some(last) = open.stood.programs.last_mut() {
+            *last |= WAITED;
+        }
+        writes(open, PROGRAM, open.stood.programs.len() as u32, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN);
+    }
+}
+
+/// What `open` went on with last, for the list that goes on with the same.
+pub(super) fn last(open: &Open) -> Option<u32> {
+    open.stood.programs.last().map(|n| n & !WAITED)
+}
+
+/// Whether the card is to note something in front of what is recorded next.
+#[inline]
+pub(super) fn is_due(open: &Open) -> bool {
+    open.stood.waits
+}
+
+/// What was to come next does not come.
+#[inline]
+pub(super) fn takes_back(open: &mut Open) {
+    if std::mem::take(&mut open.stood.waits) {
+        open.stood.programs.pop();
+    }
+}
+
+/// `open`, a list of our own, goes on with this part of it ([`super::clock::part`]).
+pub(super) fn part(open: &mut Open, name: &'static str) {
+    static PARTS: Mutex<Vec<(&'static str, u32)>> = Mutex::new(Vec::new());
+    if open.stood.at == 0 {
+        return;
+    }
+    let mut parts = held(&PARTS);
+    let known = parts.iter().find(|p| p.0 == name).map(|p| p.1);
+    let which = known.unwrap_or_else(|| {
+        let new = number(open, || format!("our own: {name}"));
+        parts.push((name, new));
+        new
+    });
+    drop(parts);
+    goes_on(open, which);
+    is_next(open, false);
 }
 
 /// The same for a kind of our own work, if it is one.
@@ -446,7 +552,8 @@ pub(super) fn number(open: &Open, name: impl FnOnce() -> String) -> u32 {
 
 /// `open` is closed next.
 #[inline]
-pub(super) fn ends(open: &Open) {
+pub(super) fn ends(open: &mut Open) {
+    is_next(open, false);
     if open.stood.at != 0 {
         // Once all that is before it is done.
         writes(open, ENDED, open.stood.number, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT);
@@ -491,7 +598,6 @@ pub(super) fn aside_given(list: &ID3D12GraphicsCommandList7, of: Aside) {
     }
 }
 
-const NOT_SURELY: &str = " (each is noted in front of what it waits for: the card may still be at the second or the third)";
 /// Said where the card noted nothing of our lists: they are off, or its driver takes none.
 const NO_MARKS: &str = "; none of its lists has marks: where it stands is not known";
 
@@ -513,14 +619,33 @@ pub(crate) mod tests {
     thread_local! {
         /// Whether the calling thread's lists are marked. One test alone may say so: all marks are of the first device that asks.
         pub(crate) static MARKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// The calling thread's lists get marks at this address each, though nobody has made any memory for them ([`as_if_marked`]).
+        pub(crate) static AS_IF: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     }
 
     /// For lists that all ran: what the card wrote last for each is what it went on with last. How many of them went on with anything.
     pub(crate) fn all_came_to_their_last_program() -> usize {
         let marks = MARKS.get().and_then(Option::as_ref).expect("marks");
         let sent = held(&marks.sent);
-        let with_any = sent.iter().enumerate().filter_map(|(i, s)| Some((i, *s.as_ref()?.programs.last()?)));
-        with_any.inspect(|&(i, last)| assert_eq!(marks.word(i, PROGRAM), last, "list {i}")).count()
+        let with_any = sent.iter().enumerate().filter_map(|(i, s)| Some((i, s.as_ref()?.programs.len() as u32))).filter(|&(_, all)| all != 0);
+        with_any.inspect(|&(i, all)| assert_eq!(marks.word(i, PROGRAM), all, "list {i}")).count()
+    }
+
+    /// What `open` went on with, where all of it is ours.
+    pub(crate) fn pieces(open: &Open) -> Vec<&'static str> {
+        open.stood.programs.iter().map(|&kind| name_of_ours(kind & !WAITED)).collect()
+    }
+    /// Which of the pieces `open` went on with waited for all before them.
+    pub(crate) fn waited(open: &Open) -> Vec<bool> {
+        open.stood.programs.iter().map(|n| n & WAITED != 0).collect()
+    }
+    pub(crate) fn name_of_ours(kind: u32) -> &'static str {
+        OURS[kind as usize]
+    }
+
+    /// The card's marks of `open` would go to the address `at`, though nobody has made any memory for them: for a list that only writes down what it is told.
+    pub(crate) fn as_if_marked(open: &mut Open, at: u64) {
+        open.stood = Stood { at, number: 7, ..Stood::default() };
     }
 
     fn open(gpu: &Gpu, number: usize) -> (ID3D12CommandAllocator, Open) {
@@ -539,14 +664,14 @@ pub(crate) mod tests {
         let marks = Marks { kinds: 0, ..Marks::new(&gpu.device).expect("marks") };
         let (_memory, mut l) = open(&gpu, 0);
         marks.begins(&mut l);
-        ends(&l);
+        ends(&mut l);
         marks.sent(&mut l);
         assert_eq!(marks.told(), NO_MARKS);
         // It takes them in some kinds of lists alone: those it takes none in are counted.
         let marks = Marks { kinds: 1 << D3D12_COMMAND_LIST_TYPE_DIRECT.0, ..marks };
         let (_other, mut marked) = open(&gpu, 1);
         marks.begins(&mut marked);
-        ends(&marked);
+        ends(&mut marked);
         marks.sent(&mut marked);
         // SAFETY: the lists are ours and complete.
         unsafe { l.list.Close().and_then(|()| marked.list.Close()) }.unwrap();
@@ -663,7 +788,7 @@ pub(crate) mod tests {
         let marks = Marks::new(&gpu.device).expect("marks");
         let (_memory, mut l) = open(&gpu, 0);
         marks.begins(&mut l);
-        ends(&l);
+        ends(&mut l);
         marks.sent(&mut l);
         let copies = list(&gpu, D3D12_COMMAND_LIST_TYPE_DIRECT);
         marks.aside_begins(&copies.1);
@@ -715,14 +840,16 @@ pub(crate) mod tests {
             if i == 0 {
                 old = number(l, || "cs 1111111122222222".into());
             }
-            goes_on(l, old);
-            goes_on(l, old);
-            goes_on_with_ours(l, super::super::clock::COPIES);
+            for n in [old, old, super::super::clock::COPIES as u32] {
+                goes_on(l, n);
+                is_next(l, true);
+            }
             goes_on_with_ours(l, 0x7ff0_1234_5678);
             if i == 1 {
                 let new = number(l, || "ms 3333333344444444 with ps 5555555566666666".into());
                 goes_on(l, new);
-                assert_eq!(l.stood.programs, [old, 2, new]);
+                is_next(l, true);
+                assert_eq!(l.stood.programs, [old, 2, new].map(|n| n | WAITED));
             } else {
                 ends(l);
             }
@@ -747,7 +874,9 @@ pub(crate) mod tests {
         assert_eq!(elsewhere(), told);
         let at = "BEGUN AND NOT FINISHED, the last it went on with: ms 3333333344444444 with ps 5555555566666666; \
                   IN USE FOR THE FIRST TIME in it: ms 3333333344444444 with ps 5555555566666666; \
-                  3 of its 3 pieces of work begun, the last first (each is noted in front of what it waits for: the card may still be at the second or the third): ms 3333333344444444 with ps 5555555566666666, copies, cs 1111111122222222";
+                  3 of its 3 pieces of work begun, 2 of them done before the last wait: it was most likely at the last one, else at a wait or a copy of ours at the end \
+                  of the list; \
+                  the last first: ms 3333333344444444 with ps 5555555566666666, copies, cs 1111111122222222";
         assert!(told.ends_with(at), "{told}");
         // Recorded again, what the card wrote for the time before counts no more.
         let (memory, l) = &mut all[1];
@@ -765,5 +894,66 @@ pub(crate) mod tests {
         all[1..].iter().for_each(|(_, l)| gpu.execute(&l.list));
         assert_eq!(marks.told(), "; of the lists it had, the card had finished 3, begun and not finished 0, and not begun 0: it was not at our work");
         assert!(gpu.complaints().is_empty());
+    }
+
+    /// The program named is the one the card stood at only if all before it is done. Else it can be any of those that are not, and the report says so.
+    #[test]
+    fn a_report_names_one_program_or_says_that_it_may_be_another() {
+        // Four pieces of work, the second and the fourth of them the same program.
+        // (Which of them waited until all before was done, by their places.)
+        let told = |begun, waited: &[usize]| {
+            let mut all = [1, 2, 3, 2];
+            waited.iter().for_each(|&place| all[place - 1] |= WAITED);
+            came(&all, begun, |n| ["none", "a", "b", "c"][n as usize].to_owned())
+        };
+        let said = |last: &str, rest: &str| (last.to_owned(), rest.to_owned());
+        assert_eq!(told(0, &[1]), said("none", "0 of its 4 pieces of work begun"));
+        assert_eq!(told(1, &[1, 2]), said("a", "1 of its 4 pieces of work begun, 0 of them done before the last wait: it was most likely at the last one, else at a wait or a copy of ours in front of the next (b); the last first: a"));
+        assert_eq!(told(3, &[1, 3]), said("c", "3 of its 4 pieces of work begun, 2 of them done before the last wait: it was most likely at the last one, else at a wait or a copy of ours in front of the next (b); the last first: c, b, a"));
+        let several = "3 of its 4 pieces of work begun, 0 of them done before the last wait: it was most likely at the last one or at one of the 2 before it, else at a wait or a copy of ours in front of the next (b); the last first: c, b, a";
+        // (That one waits which the card has not come to says nothing.)
+        assert_eq!([told(3, &[]), told(3, &[1, 4])], [said("c", several), said("c", several)]);
+        // The same program twice: which of the two it was is known.
+        assert_eq!(told(2, &[2]), said("b", "2 of its 4 pieces of work begun, 1 of them done before the last wait: it was most likely at the last one, else at a wait or a copy of ours in front of the next (c); the last first: b, a"));
+        let two = "4 of its 4 pieces of work begun, 2 of them done before the last wait: it was most likely at the last one or at the one before it, else at a wait or a copy of ours at the end of the list; the last first: b, c, b, a";
+        assert_eq!(told(4, &[2, 3]), said("b", two));
+        // What the memory cannot have in it is not believed: no panic in a report on a lost card.
+        assert_eq!(told(9, &[2, 3]), told(4, &[2, 3]));
+    }
+
+    /// Each piece is noted once, by one number. Where nobody said that its barriers are in the list, it is noted before the next one or the list's end, and none
+    /// is lost.
+    #[test]
+    fn a_piece_is_noted_where_its_barriers_end() {
+        let (all, list) = super::super::noted::tests::told(false, std::time::Duration::ZERO);
+        let mut l = Open { list, number: 0, name: 0, marks: Vec::new(), crumbs: Vec::new(), stood: Stood::default() };
+        let marks = |l: &mut Open, f: &dyn Fn(&mut Open)| {
+            f(l);
+            std::mem::take(&mut *all.lock().unwrap())
+        };
+        // (Begun is written once all before it has begun, the end once all is done.)
+        let note = |place: u32| format!("marks 1008={place:x} as 1");
+        as_if_marked(&mut l, 0x1000);
+        assert_eq!(marks(&mut l, &|l| goes_on(l, 20)), [""; 0], "not before its barriers");
+        assert_eq!(marks(&mut l, &|l| is_next(l, true)), [note(1)]);
+        assert_eq!(marks(&mut l, &|l| is_next(l, true)), [""; 0], "once");
+        assert_eq!(marks(&mut l, &|l| { goes_on(l, 20); is_next(l, false) }), [""; 0], "it goes on with the same");
+        assert_eq!(marks(&mut l, &|l| { goes_on(l, 21); goes_on(l, 22) }), [note(2)], "late, but noted");
+        assert_eq!(marks(&mut l, &|l| ends(l)), [note(3), "marks 1004=7 as 2".to_owned()]);
+        assert_eq!(waited(&l), [true, false, false], "of one that is noted late nobody knows it");
+        // One that does not come after all, and the same one when it does.
+        assert_eq!(marks(&mut l, &|l| { goes_on(l, 23); takes_back(l); takes_back(l); ends(l) }), ["marks 1004=7 as 2"]);
+        assert_eq!((last(&l), is_due(&l)), (Some(22), false));
+        assert_eq!(marks(&mut l, &|l| { goes_on(l, 23); assert!(is_due(l)); is_next(l, false) }), [note(4)]);
+        // The parts of a list of our own have their names, whether or not a clock runs.
+        let own = |l: &mut Open| super::super::clock::parts(None, l, || ["a part of a test", "another of it", "a part of a test"].into_iter().for_each(super::super::clock::part));
+        assert_eq!(marks(&mut l, &own), [note(5), note(6), note(7)]);
+        let named = |n: u32| held(&KNOWN)[(n - FIRST) as usize].name.clone();
+        assert_eq!(l.stood.programs[4..].iter().map(|&n| named(n)).collect::<Vec<_>>(), ["our own: a part of a test", "our own: another of it", "our own: a part of a test"]);
+        super::super::clock::part("of no list of ours");
+        assert_eq!(l.stood.programs.len(), 7);
+        // Without marks nothing is written at all.
+        l.stood = Stood::default();
+        assert_eq!(marks(&mut l, &|l| { goes_on(l, 20); is_next(l, true); ends(l) }), [""; 0]);
     }
 }

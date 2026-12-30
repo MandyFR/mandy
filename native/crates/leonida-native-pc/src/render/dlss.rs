@@ -756,6 +756,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             cleaned.iter().for_each(|t| turn(list, t, Is::Home, Is::Read));
             let [a, b, c, d, e, f] = textures;
             let a = cleaned.as_ref().or(a);
+            clock::part("FSR");
             // SAFETY: the engine's description; an open list of ours, which keeps the textures.
             done = unsafe { context.record(list, desc, [a, b, c, d, e, f, Some(&out.resource)], sharpen::strength()) };
             read.iter().for_each(|t| turn(list, t, Is::Read, Is::Home));
@@ -787,10 +788,14 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 reset,
             };
             let textures = [color_given, vectors_given, &depth.resource, between.as_ref().unwrap_or(&out.resource)];
+            clock::part("XeSS");
             done = xess::record(list, &mut asked.xess, asked.flags, textures, &given);
             read.iter().for_each(|t| turn(list, t, Is::Read, Is::Home));
             match &between {
-                Some(between) if done.is_ok() => sharpen::record(&renderer.device, list, between, &out, output, hdr),
+                Some(between) if done.is_ok() => {
+                    clock::part("sharpening");
+                    sharpen::record(&renderer.device, list, between, &out, output, hdr);
+                }
                 Some(between) => turn(list, between, Is::Written, Is::Home),
                 None => {}
             }
@@ -1161,5 +1166,22 @@ mod tests {
         assert_eq!((query(std::ptr::null_mut(), desc.as_mut_ptr().cast()), count), (DONE, 32));
         desc[0] = 5;
         assert_eq!(query(std::ptr::null_mut(), desc.as_mut_ptr().cast()), UNKNOWN);
+    }
+
+    /// The report on a lost card names the library it stopped in: each of their calls comes right behind its own name.
+    #[test]
+    fn each_library_records_under_its_own_name() {
+        let source = include_str!("dlss.rs").replace("\r\n", "\n");
+        let source = &source[..source.find("\nmod tests {").expect("the tests")];
+        for (call, name, sites) in [("context.record(", "\"FSR\"", 1), ("xess::record(", "\"XeSS\"", 1), ("(ngx.evaluate)(", "\"DLSS\"", 1), ("sharpen::record(", "\"sharpening\"", 2)] {
+            let calls: Vec<usize> = source.match_indices(call).map(|(at, _)| at).collect();
+            assert_eq!(calls.len(), sites, "{call} another place where it records");
+            for at in calls {
+                let part = source[..at].rfind("clock::part(").unwrap_or_else(|| panic!("{call} no name before it"));
+                let between = &source[part..at];
+                assert!(between.lines().next().is_some_and(|line| line.contains(name)), "{call} behind {between}");
+                assert!(between.lines().count() < 24, "{call} {} lines behind its name", between.lines().count());
+            }
+        }
     }
 }

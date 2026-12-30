@@ -1533,10 +1533,14 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 * `LEONIDA_NATIVE_RENDER_LEAVE_OUT=<hash>,<hash>`: nothing is drawn or dispatched with these programs (`leave_out.rs`), to find which one does what is
   seen, or stops a card. Their pipelines are not made either. The log says once which they are, and how often each was left out in the line "pipelines".
 * `LEONIDA_NATIVE_CARD_MARKS=0`: the card does not note how far it is. It does unless told not to, on every card and from the first start: a number
-  as it begins each of our lists, one once all of the list is done, and one as each program or piece of our own work is begun (`stood.rs`), in memory
-  of the process that stays when the device goes. When the card is lost, the failure line says how many lists it had finished, which it had begun and
-  not finished, the program it went on with last there, those before it, and which of them were in use for the first time; behind that, how many instances
-  for rays had nothing in them, and why. A game that has stood still for half a minute says the same, though its card may well be
+  as it begins each of our lists, one once all of the list is done, and one as each program or piece of our own work is begun, behind the barriers it
+  waits at (`stood.rs`). They stand in memory of the process that stays when the device goes. When the
+  card is lost, the failure line says how many lists it had finished, which it had begun and not finished, the program it went on with last there, those
+  before it, and which of them were in use for the first time; behind that, how many instances for rays had nothing in them, and
+  why. "Most likely at the last one" means that it waited for all before it, so that this was done; "or at one of the 5 before it",
+  that those ran beside it and any of the six can be the one. (Reports from before 12-30 name the last one alone, and their mark stood in front of the
+  barriers: what they name may never have run, and the work before it is as likely.)
+  A game that has stood still for half a minute says the same, though its card may well be
   there. A list is noted as it is closed: one that is not begun may wait behind another, or no queue was given it yet. The lists without programs of the game's have
   marks too, and are told of by name behind the others: the window's picture, generated pictures, copies of textures, copies of what the processor wrote
   (those only where it cannot write into the card's memory itself). They are noted as a queue is given them. Where the driver takes no marks, or they are off, the line says that the place is not known. (No lock is waited for
@@ -1551,7 +1555,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
   | at a word "nobody was seen to write" | begun and not finished 0 | The same; and if the memory has the value already, our thread that looks at such words stands. |
   | at a word "the processor has written, and the card is still to hear of it" | begun and not finished 0 | What the processor wrote does not get through: see "copies of what the processor wrote". |
   | at a word that another queue writes behind a signal | begun and not finished 0 | Read that queue's own part next. |
-  | any | one list BEGUN AND NOT FINISHED | The card stands in that list, at the first program named, or at the second or the third. |
+  | any | one list BEGUN AND NOT FINISHED | The card stands in that list: at the program named first, or at one of so many before it, as the line says. |
   | "waits for no word" | begun and not finished 0, memory "asked for 4867 times, there after 4866" | The queue waits for memory behind addresses. "Our own thread has handed over" fewer: that thread stands in the driver. |
   | "waits for no word" | begun and not finished 0, all memory there | See the lists without programs of the game's: one of them "BEGUN AND NOT FINISHED" is where the card stands. If none is: work of the driver's or of Windows' own. |
 

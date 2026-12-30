@@ -3,6 +3,8 @@ use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+use std::time::{Duration, Instant};
+
 use super::pipelines::tests::compiled;
 use super::testgpu::{Gpu, committed};
 
@@ -103,6 +105,88 @@ fn all(list: &ID3D12GraphicsCommandList7, from: Way, to: Way, texture: Option<&I
     unsafe { list.Barrier(&groups) };
 }
 
+/// The report on a lost card goes by this: the note that a piece is begun, behind a barrier for everything, comes when what was before the barrier is done. Direct3D
+/// promises less, that what was before it has started. So many times the note was there before the mark that says it is done, of how many, and by how long at the most.
+/// (Two parts of a card may write the two: some microseconds between them say nothing. The work in front of the barrier takes far longer: a front end that ran on would
+/// be ahead by that.)
+fn notes_ahead_of_their_wait(gpu: &Gpu) -> Option<(u32, u32, Duration)> {
+    const TIMES: u32 = 20;
+    let d = &gpu.device;
+    let code = compiled(
+        "cs_6_6",
+        "RWStructuredBuffer<uint> o : register(u0); [numthreads(64, 1, 1)] void main(uint3 i : SV_DispatchThreadID) {
+            uint v = i.x; [loop] for (uint n = 0; n < 20000; ++n) v = v * 1664525 + 1013904223 + (v >> 13); o[i.x & 1023] = v; }",
+    )?;
+    let root = signature(d);
+    let (mut ahead, mut longest) = (0, Duration::ZERO);
+    // SAFETY: plain creations and lists of our own, run to their end before what they use goes; the words are read as the card writes them.
+    unsafe {
+        let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        };
+        let pso: ID3D12PipelineState = d.CreateComputePipelineState(&desc).unwrap();
+        std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+        let buffer = committed(d, D3D12_HEAP_TYPE_DEFAULT, 65536, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let (words, _heap, noted) = super::stood::memory(d, 65536).unwrap();
+        let at = noted.GetGPUVirtualAddress();
+        for time in 1..=TIMES {
+            let memory: ID3D12CommandAllocator = d.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let l: ID3D12GraphicsCommandList7 = d.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &memory, None).unwrap();
+            let note = |word: u64, mode| l.WriteBufferImmediate(1, &D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at + 4 * word, Value: time }, Some(&mode));
+            l.SetComputeRootSignature(&root);
+            l.SetPipelineState(&pso);
+            l.SetComputeRootUnorderedAccessView(0, buffer.GetGPUVirtualAddress());
+            l.Dispatch(512, 1, 1);
+            note(0, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT);
+            let every = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_COMMON);
+            all(&l, every, every, None, true);
+            note(1, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN);
+            l.Dispatch(1, 1, 1);
+            l.Close().unwrap();
+            let word = |n: usize| (*(words as *const std::sync::atomic::AtomicU32).add(n)).load(std::sync::atomic::Ordering::Acquire);
+            // (Not for ever: a card can be lost.)
+            let until = Instant::now() + Duration::from_secs(20);
+            let there = |n: usize| {
+                while word(n) != time && Instant::now() < until {
+                    std::hint::spin_loop();
+                }
+                assert_eq!(word(n), time, "word {n} never came");
+            };
+            std::thread::scope(|s| {
+                let first = s.spawn(|| {
+                    there(1);
+                    // (Looked at behind the note: what was done in between counts for the note.)
+                    let noted = (word(0) != time).then(Instant::now);
+                    there(0);
+                    noted.map(|noted| noted.elapsed())
+                });
+                gpu.execute(&l);
+                if let Some(by) = first.join().unwrap() {
+                    (ahead, longest) = (ahead + 1, longest.max(by));
+                }
+            });
+        }
+    }
+    Some((ahead, TIMES, longest))
+}
+
+/// On the software card, whatever else is there.
+#[test]
+fn a_note_behind_a_wait_comes_when_what_was_before_it_is_done() {
+    let Some((ahead, times, longest)) = notes_ahead_of_their_wait(&Gpu::software()) else { return };
+    assert_eq!(ahead, 0, "of {times}, by {longest:?}");
+}
+
+#[test]
+#[ignore = "for its numbers, on this card"]
+fn how_often_a_note_is_ahead_of_its_wait() {
+    let Some(gpu) = Gpu::get() else { return };
+    let Some((ahead, times, longest)) = notes_ahead_of_their_wait(&gpu) else { return };
+    println!("a note behind a barrier for everything was there before the mark that the work in front of it is done: {ahead} of {times} times, by {longest:?} at the most");
+}
+
 #[test]
 #[ignore = "a measurement"]
 fn what_barriers_cost() {
@@ -151,6 +235,15 @@ fn what_barriers_cost() {
         const WRITTEN: D3D12_BARRIER_LAYOUT = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS;
         const READ: D3D12_BARRIER_LAYOUT = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE;
         let nothing = |_: &ID3D12GraphicsCommandList7| {};
+        // (What the card notes of how far it is: `stood.rs`. Its memory is the processor's there, too.)
+        let noted = committed(d, D3D12_HEAP_TYPE_READBACK, 16, D3D12_RESOURCE_FLAG_NONE);
+        let at = noted.GetGPUVirtualAddress();
+        let [done, begun] = [(at, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT), (at + 4, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN)];
+        let notes = |l: &ID3D12GraphicsCommandList7, all: &[(u64, D3D12_WRITEBUFFERIMMEDIATE_MODE)]| {
+            let marks: Vec<_> = all.iter().map(|&(at, _)| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at, Value: 1 }).collect();
+            let modes: Vec<_> = all.iter().map(|&(_, mode)| mode).collect();
+            l.WriteBufferImmediate(marks.len() as u32, marks.as_ptr(), Some(modes.as_ptr()));
+        };
         let six: Vec<ID3D12Resource> = (0..6).map(|_| texture(d, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)).collect();
         let clears = D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0);
         const ANYONE: Way = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_COMMON);
@@ -166,7 +259,21 @@ fn what_barriers_cost() {
         );
         let ways: Vec<(&str, Box<dyn Fn(&ID3D12GraphicsCommandList7)>)> = vec![
             ("nothing between", Box::new(nothing)),
+            ("  noted: begun", Box::new(move |l| notes(l, &[begun]))),
+            ("  noted: done and begun", Box::new(move |l| notes(l, &[done, begun]))),
             ("everything for everything (ours today)", Box::new(|l| all(l, (ALL, ANY, HOME), (ALL, ANY, HOME), None, true))),
+            ("  noted in front of it: begun", Box::new(move |l| {
+                notes(l, &[begun]);
+                all(l, (ALL, ANY, HOME), (ALL, ANY, HOME), None, true);
+            })),
+            ("  noted behind it: begun", Box::new(move |l| {
+                all(l, (ALL, ANY, HOME), (ALL, ANY, HOME), None, true);
+                notes(l, &[begun]);
+            })),
+            ("  noted behind it: done and begun", Box::new(move |l| {
+                all(l, (ALL, ANY, HOME), (ALL, ANY, HOME), None, true);
+                notes(l, &[done, begun]);
+            })),
             ("compute writes for compute", Box::new(move |l| all(l, (CS, UAV, HOME), (CS, both, HOME), None, true))),
             ("compute writes for compute, all it reads", Box::new(move |l| all(l, (CS, UAV, HOME), (CS, most, HOME), None, true))),
             ("compute writes for all shading and indirect", Box::new(move |l| all(l, (CS, UAV, HOME), (shading, most, HOME), None, true))),
