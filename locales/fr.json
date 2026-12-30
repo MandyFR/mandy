@@ -1216,6 +1216,7 @@
         "status.neural_no_dll": "nvngx_dlssnr.dll manque : télécharge-la dans le launcher, Réglages › Image › DLSS 5, puis relance le jeu.",
         "status.neural_no_room": "Attend de la mémoire graphique : il n'en reste pas assez, nouvel essai toutes les quelques secondes.",
         "status.neural_off": "Désactivé.",
+        "status.neural_generation": "Attend : sur cette carte, il ne tourne pas avec la génération d’images au-delà de 2x. Choisis 2x ou moins.",
         "status.neural_paused": "En pause : la mémoire de la carte est pleine. Reprend après {0} images d’affilée avec de la place.",
         "status.path_tracing_changed": "Path tracing impossible : un mod ou un autre programme a modifié le jeu.",
         "status.path_tracing_no_rays": "Path tracing impossible : la carte ne trace pas de rayons, ou le ray tracing est désactivé.",
