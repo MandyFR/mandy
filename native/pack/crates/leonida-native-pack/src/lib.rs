@@ -373,6 +373,7 @@ const SHORT_PLACES: [u64; 3] = [0x0125_0e3b_d6a6_fb99, 0x0c99_5954_a349_7528, 0x
 /// The programs the converter makes otherwise with each number of the pack, the oldest first (`PACK_IS` of `apps/game/src/play.rs`, where each number says
 /// why). A pack of an earlier number has all others as they are now, and the next one takes them from it ([`Before`]): so a number may stand here only if
 /// a whole pack was held against the one before it, and nothing else had changed. `|_| true` for one that changes them all, or where nobody looked.
+/// It goes by the program, for every card: what is another on some cards alone stands in [`anew_on`].
 const CHANGED: &[(u32, fn(u64) -> bool)] = &[
     (4, |h| emit::fences_its_group(h) || emit::halves_meet(h) || emit::draws_cables(h) || WAITS.contains(&h) || SKIN.contains(&h)),
     (5, |h| emit::has_thirds(h) || emit::halves_meet(h) || h == PANES || WHOLE_WAVES.contains(&h) || WIDE.contains(&h)),
@@ -388,6 +389,16 @@ fn is_known(since: u32) -> bool {
 /// Whether program `hash` is made otherwise now than for a pack of number `since`.
 fn anew(hash: u64, since: u32) -> bool {
     CHANGED.iter().any(|(number, of)| *number > since && of(hash))
+}
+
+/// Whether program `hash` is made otherwise on `card` than for its pack of number `since`, where the packs of other cards stay as they are.
+///
+/// A Radeon's are all made anew behind a pack before number 5: 691 of its 2,682 compute programs are others, `emit::joins_apart`, and of every stage
+/// those that ask for a buffer's size, `emit::heap_indices_apart`. With number 6 those that trace keep a ray without a place, a way or sound ends from
+/// Intel's cards (`emit::ray_sound`): 64 programs, and nothing on a card that traces none. (All 64 are ours, and those are put into every new pack as this
+/// version has them, on every card and whatever is said here: `Before::has`. On every other card they come out the same, byte for byte.)
+fn anew_on(card: Card, hash: u64, since: u32) -> bool {
+    card.amd && since < 5 || card.intel && card.rays && since < 6 && ours::traced(hash)
 }
 
 /// Programs of the lit fog that the pack `amd-64-later` has without the fast floats (`emit::fog_exact`), which suppose that no number is infinite or
@@ -1005,9 +1016,7 @@ pub fn make<C: AsRef<[u8]> + Sync>(
             anew_here.extend(asked_once_now(&containers, threads).map_err(of)?);
         }
     }
-    // (A Radeon's are all made anew behind a pack before number 5: 691 of its 2,682 compute programs are others, `emit::joins_apart`, and of every stage
-    // those that ask for a buffer's size, `emit::heap_indices_apart`.)
-    let taken = |hash| before.as_ref().filter(|before| !anew_here.contains(&hash) && !(card.amd && before.since < 5)).and_then(|before| before.has(hash));
+    let taken = |hash| before.as_ref().filter(|before| !anew_here.contains(&hash) && !anew_on(card, hash, before.since)).and_then(|before| before.has(hash));
     let refused: &[u64] = if card.nvidia { &REFUSED } else { &[] };
     make_of(containers, card, &taken, refused, work, out, threads, check, tell, &|hash, container| program(hash, container, behind.contains(&hash)))
 }
@@ -1485,6 +1494,40 @@ mod tests {
         assert!(others, "another card's program is not the one it was");
         assert!(fits, "an exact form binds or traces something else");
         println!("{bytes} bytes for Radeons alone");
+    }
+
+    /// Of all kinds of card Intel's alone, and only one that traces, has other programs since it is given sound rays alone: the 64 that trace, each in the
+    /// form behind `sound_rays.hlsli`. Every other kind takes the very form it took.
+    #[test]
+    fn intels_cards_alone_get_other_programs_for_sound_rays() {
+        let intel = Card { nvidia: false, intel: true, ..CARD };
+        let others = [CARD, AMDS, Card { rdna2: true, ..AMDS }, Card { rdna3: true, ..AMDS }, Card { nvidia: false, ..CARD }];
+        let without = |card| Card { rays: false, ..card };
+        assert_eq!(ours::with_sound_rays(intel), (64, 64));
+        // (That form looks at the rays' ends too. Nothing in the compiled code says so: `build.rs` tells the compiler.)
+        assert!(include_str!("../build.rs").contains(".args(ends.then_some(\"-DSOUND_ENDS\"))"));
+        assert_eq!(ours::with_sound_rays(without(intel)), (0, 64));
+        for card in others {
+            assert_eq!([card, without(card)].map(ours::with_sound_rays), [(0, 64); 2], "{card}");
+        }
+    }
+
+    /// Behind a pack of number 5 the 64 are others on an Intel card that traces. For any other card this says of none that it changed. (Ours are put in
+    /// again on every card all the same, all 93 of them; the others come out as they were: the test above.)
+    #[test]
+    fn only_an_intel_card_makes_what_traces_again() {
+        let all = ours::hashes();
+        let intel = Card { nvidia: false, intel: true, ..CARD };
+        let anew_of = |card, since| all.iter().filter(|&&hash| anew_on(card, hash, since)).count();
+        assert_eq!([5, NOW].map(|since| anew_of(intel, since)), [64, 0]);
+        assert_eq!(anew_of(Card { rays: false, ..intel }, 5), 0);
+        assert!(!anew_on(intel, FENCED, 5) && !anew_on(intel, 1, 5), "what does not trace");
+        for card in [CARD, AMDS, Card { rdna2: true, ..AMDS }, Card { rdna3: true, ..AMDS }, Card { nvidia: false, ..CARD }] {
+            assert_eq!(anew_of(card, 5), 0, "{card}");
+        }
+        // (The list for every card has none of them for their rays' sake: those of ours it names are the ones whose light was put right, [`LIGHTS`].)
+        let named = |hash| CHANGED.iter().any(|(number, of)| *number == 6 && of(hash));
+        assert!(all.iter().filter(|&&hash| ours::traced(hash)).all(|&hash| !named(hash) || LIGHTS.contains(&hash)));
     }
 
     /// A card without rays refuses a program that traces, whatever else that does: each of ours has a form whose rays all miss.

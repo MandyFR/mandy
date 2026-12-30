@@ -1449,6 +1449,15 @@ compiled behind our back while the game ran.)
 Nothing slow happens under a lock that every draw needs: textures of the engine's are made outside the book's lock and only entered under it (two threads
 may make the same one at once; the first in stays), and each of the engine's shared tables has a lock of its own while it is written (`engine/tables.rs`).
 
+### Busy threads
+
+Every 30 seconds the log has the process's busiest threads (`render/busy.rs`): `threads over 900 frames (33.3 ms each), by their share of one processor ...`,
+up to twelve of them, each with how much of its time it spent in Windows. The line ends with how busy all processors were with the game and with everything. A
+thread near 100 % works all the time, and what waits for it cannot be faster. Far below, it waits, or the PC is full.
+
+The engine gives most of its threads no names. So they are called by what they were seen to do: `does jobs`, `records lists`, `ends frames`. A mod's is
+called by the file it began in (never its folder). No thread is stopped for it, and one of low priority asks: no frame waits.
+
 ## Looking at it
 
 * Every `LEONIDA_NATIVE_RENDER_EVERY` frames (300) each part writes a line of counts. What was refused, and why, is in the first and the last line.
@@ -1475,7 +1484,24 @@ may make the same one at once; the first in stays), and each of the engine's sha
   as it begins each of our lists, one once all of the list is done, and one as each program or piece of our own work is begun (`stood.rs`), in memory
   of the process that stays when the device goes. When the card is lost, the failure line says how many lists it had finished, which it had begun and
   not finished, the program it went on with last there, those before it, and which of them were in use for the first time; behind that, how many instances
-  for rays had nothing in them, and why.
+  for rays had nothing in them, and why. A game that has stood still for half a minute says the same, though its card may well be
+  there. A list is noted as it is closed: one that is not begun may wait behind another, or no queue was given it yet, and the card may be at work that has no
+  marks (the window's list, textures, copies). Where the driver takes no marks, or they are off, the line says that the place is not known. (No lock is waited for
+  there: if a thread that stands has these notes, the line says that.)
+
+  How to read that line of a game that stood still. (It names the lists in the order they were recorded; the four compute queues are told apart by number where
+  a word is waited for, not among the lists. A card that Windows can stop in the middle of a program may stand in one without being lost.)
+
+  | The queue's part | The lists' part | What it means |
+  |---|---|---|
+  | at a word "nobody has written yet", the last by the processor | begun and not finished 0 | The card is well. A thread of the game's or ours does not come to write that word: look at the stacks. |
+  | at a word "nobody was seen to write" | begun and not finished 0 | The same; and if the memory has the value already, our thread that looks at such words stands. |
+  | at a word "the processor has written, and the card is still to hear of it" | begun and not finished 0 | What the processor wrote does not get through: see "copies of what the processor wrote". |
+  | at a word that another queue writes behind a signal | begun and not finished 0 | Read that queue's own part next. |
+  | any | one list BEGUN AND NOT FINISHED | The card stands in that list, at the first program named, or at the second or the third. |
+  | "waits for no word" | begun and not finished 0, memory "asked for 4867 times, there after 4866" | The queue waits for memory behind addresses. "Our own thread has handed over" fewer: that thread stands in the driver. |
+  | "waits for no word" | begun and not finished 0, all memory there | The window's picture or a generated one, or work without marks. |
+
 * `LEONIDA_NATIVE_D3D12_DRED=1` (by itself in the one start after a lost card, where a frame takes the card about a fifth longer, without the slow look at ray lists, not under Wine, where the record stays empty and each draw takes four times as long; `0`: never): when the card is lost, the host's failure line says which command of which of our lists it was at, by name (an indirect one with the size the card read for it), what other list (the window's, Streamline's) it stopped in, and where it stood in none the end of the last list it finished and the beginning of the first it did not; and which textures' memory went in the 8 s before (`crash.rs`:
   a marker in front of every draw, dispatch and build), and the address it could not read, if it kept one, with what lies there and what went
   lately. (Windows' system log has the driver's own record beside it, source `nvlddmkm`: the same `ESR` address in two losses is the same
@@ -1583,7 +1609,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_SHADER_DWORD_COMPARES=0` | on AMD's cards 64-bit whole numbers are compared at once, which AMD's compiler gets wrong where both have a dword alike; by itself dword by dword |
 | `LEONIDA_NATIVE_SHADER_HEAP_INDICES_APART=0` | on AMD's cards the clean-up of the programs makes one of two equal places in the heap, whatever is opened there; by itself a view that differs between the lanes and one that does not keep a place each, for AMD's compiler crashed where a buffer's size and its bytes were asked for at one (`LEONIDA_HEAP_INDICES_APART` in the classic renderer) |
 | `LEONIDA_NATIVE_SHADER_SPLIT_JOINS=0` | on AMD's cards the whole wave takes a branch behind which a compute program goes on with a descriptor of either side; by itself each lane goes its own way and keeps its own descriptor, for AMD's compiler crashed on the other form, and RX 7000 and RX 9000 cards were lost on the way into the world (`LEONIDA_SPLIT_JOINS` in the classic renderer) |
-| `LEONIDA_NATIVE_SHADER_RAY_SOUND=0` | on AMD's cards a ray that comes from or goes to infinity, or goes nowhere, is traced like any other; by itself it is a miss and never reaches the card, for Radeon cards were lost at times where the title traces such rays |
+| `LEONIDA_NATIVE_SHADER_RAY_SOUND=0` | on AMD's cards, and on Intel's under Windows, a ray that comes from or goes to infinity, or goes nowhere, is traced like any other; by itself it is a miss and never reaches the card, for Radeon cards were lost at times where the title traces such rays, and Direct3D says of none what a card is to do with one. On Intel's the ends of a ray are looked at too: a near end below 0 is 0, as on every card, and a ray whose far end lies before its near one, or whose ends are no numbers, is a miss. (Not tried on an Intel card here.) NVIDIA's cards get every ray |
 | `LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS=0` | on AMD's cards our own programs are the builds every other card has; by itself they are compiled without the `fast` flag (dxc's `-Gis`), which lets AMD's compiler take out guards against infinite numbers and those that are none (another pack, made at the next start) |
 | `LEONIDA_NATIVE_SHADER_FOG_TRANSLATED=0` | on RX 9000 cards (under Wine on RX 7000 ones too) one program of the fog, that of its tiles of class 4, is ours as on other AMD cards; by itself it is the translation, as on NVIDIA's: tried against blue points in the fog, one place in each group of 8 x 4, seen on an RX 9070 XT; whether it helps is not known (another pack, made at the next start) |
 | `LEONIDA_NATIVE_SHADER_FOG_EXACT=0` | on RX 9000 cards (under Wine on RX 7000 ones too) that translation, and since version 6 of the pack a second one of the fog (`90f66a7ce8cd6085`, the tiles of class 7, for which only rain is said to ask), have the fast floats every other one has, which suppose that no number is infinite or none; by itself they are made as with `LEONIDA_NATIVE_FAST_FP=0`: tried against the same blue points; whether it helps is not known, and what it costs was not measured on such a card. It is one switch for both: the second alone cannot be tried with it (another pack, made at the next start) |
@@ -1673,6 +1699,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_TUNE=0` | F1's **Recommended for your PC** has no **Measure** (the game tries settings by itself and proposes what helped; both engines, `docs/recommended-settings.md`) |
 | `LEONIDA_NATIVE_RENDER_LATE_FILES=<ms>` | every texture of the files comes so much later (to find work that does not wait for one) |
 | `LEONIDA_NATIVE_RENDER_LATE_FRAMES=<ms>` | the data of every frame is copied so much later (to find work that does not wait for it) |
+| `LEONIDA_NATIVE_BUSY_THREADS=0` | no line of which threads are busy ("Busy threads") |
 | `LEONIDA_NATIVE_RENDER_LOOKS=1` | while a long frame goes on, the log gets the stacks of all threads ("Long frames") |
 | `LEONIDA_NATIVE_RENDER_WATCH=<width>x<height>x<format>` | logs every call, in every frame, that writes a texture of this size and format of the card's |
 

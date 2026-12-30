@@ -30,7 +30,7 @@ pub(crate) struct Ours {
     raw: [Option<&'static [u8]>; 2],
     /// Of one that traces, the same with every ray a miss, for a card that refuses the other (`shaders/replace/no_rays.hlsli`).
     no_rays: Option<&'static [u8]>,
-    /// Likewise with sound rays alone given to the card, for a Radeon (`shaders/replace/sound_rays.hlsli`, `emit::ray_sound`).
+    /// Likewise with sound rays alone given to the card, for an Intel card (`shaders/replace/sound_rays.hlsli`, `emit::ray_sound`; a Radeon has `exact`).
     sound: Option<&'static [u8]>,
     /// For a Radeon: compiled without the `fast` flag, and with sound rays alone where it traces (`emit::exact_replacements`).
     exact: &'static [u8],
@@ -109,6 +109,11 @@ pub(crate) fn traces(code: &[u8]) -> bool {
     const TIER_1_1: u64 = 0x10_0000;
     let wants = Container::parse(code).ok().and_then(|c| c.part(FourCC::SFI0)?.data.first_chunk().map(|b| u64::from_le_bytes(*b)));
     wants.is_some_and(|wants| wants & TIER_1_1 != 0)
+}
+
+/// Whether program `hash` traces rays and is one of ours on every card but NVIDIA's (a few are translated there).
+pub(crate) fn traced(hash: u64) -> bool {
+    OURS.iter().any(|o| o.hash == hash && o.no_rays.is_some())
 }
 
 /// Whether one of ours for program `hash` has a raw form.
@@ -382,6 +387,35 @@ pub(crate) fn exact() -> (bool, bool, usize) {
             && o.no_rays.zip(o.no_rays_exact).is_none_or(|(usual, exact)| o.code_for(false, true, true) == exact && alike(exact, usual))
     };
     (OURS.iter().all(as_it_was), OURS.iter().all(fits), OURS.iter().map(|o| o.exact.len() + o.no_rays_exact.map_or(0, <[u8]>::len)).sum())
+}
+
+/// Of those that trace, how many `card` takes in the form behind `sound_rays.hlsli` with fast floats, by the converter's switches as they come; and how
+/// many of them all are in that form or in the very one the card had before there was care for Intel's.
+#[cfg(test)]
+pub(crate) fn with_sound_rays(card: crate::Card) -> (usize, usize) {
+    let all = OURS.iter().filter(|o| o.no_rays.is_some());
+    let (mut sound, mut known) = (0, 0);
+    for o in all {
+        let is = o.code_for(card.rays, emit::has_sound_rays(card.amd, card.intel), card.amd);
+        let was = match (card.rays, card.amd) {
+            (true, true) => o.exact,
+            (true, false) => o.code,
+            (false, true) => o.no_rays_exact.expect("a form without rays"),
+            (false, false) => o.no_rays.expect("a form without rays"),
+        };
+        let its = o.sound.expect("a form with sound rays");
+        assert!(its != o.code && its != o.exact && traces(its), "{:016x}", o.hash);
+        assert!(declared(its).is_ok_and(|is| declared(o.code).is_ok_and(|was| is == was)), "{:016x} binds something else", o.hash);
+        sound += usize::from(is == its);
+        known += usize::from(is == its || is == was);
+    }
+    (sound, known)
+}
+
+/// Every program there is one of ours for.
+#[cfg(test)]
+pub(crate) fn hashes() -> Vec<u64> {
+    OURS.iter().map(|o| o.hash).collect()
 }
 
 /// How many of ours trace, and whether each of them has a form that does not and binds nothing the other does not.

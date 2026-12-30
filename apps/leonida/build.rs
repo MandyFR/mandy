@@ -21,7 +21,8 @@
 //! with one of the switches of `crates/leonida-gpu/src/title_forms.rs` likewise,
 //! into the folder named there. And every replacement a Radeon runs under Windows
 //! is compiled once more with `-Gis` into `exact/` (`EXACT` there), behind `shaders/replace/sound_rays.hlsli` where it traces. One that traces is compiled once more too, for the
-//! cards that take no ray query, with rays that all miss (`shaders/replace/no_rays.hlsli`) into `no-rays/` (`NO_RAYS`).
+//! cards that take no ray query, with rays that all miss (`shaders/replace/no_rays.hlsli`) into `no-rays/` (`NO_RAYS`), and once for
+//! an Intel card under Windows and a Radeon under Wine, behind `sound_rays.hlsli` with their fast floats, into `sound-rays/` (`SOUND`).
 //! A compiled file of an older source, or of a variant its source no longer
 //! has, is taken out of the folder, which a release is made of.
 //!
@@ -214,14 +215,19 @@ enum Form {
     Own,
     /// Without the `fast` flag ([`EXACT`]).
     Exact,
-    /// Likewise, and its rays all miss ([`NO_RAYS`]).
+    /// As its source has it, and the card gets sound rays alone ([`SOUND`]).
+    Sound,
+    /// Without the `fast` flag, and its rays all miss ([`NO_RAYS`]).
     NoRays,
 }
 
 /// The header that puts rays which all miss in the place of the card's.
 const MISSING_RAYS: &str = "no_rays.hlsli";
-/// The one that keeps a ray without a place or a way from the card, ahead of what a Radeon takes ([`EXACT`]).
+/// The one that keeps a ray without a place or a way from the card, ahead of what a Radeon takes ([`EXACT`]) and of what an Intel card does ([`SOUND`]).
 const SOUND_RAYS: &str = "sound_rays.hlsli";
+/// Its switch for builds with fast floats: the ends of a ray are looked at too. (Not for [`EXACT`]: what those ask of the ends holds, and with it every
+/// Radeon would make its programs again.)
+const SOUND_ENDS: &str = "-DSOUND_ENDS";
 
 /// Whether the replacement source `source` of the folder `dir` traces, itself or in a header of that folder.
 fn traces(source: &str, dir: &Path) -> bool {
@@ -249,6 +255,7 @@ fn compile(
     let header = match form {
         Form::Own => None,
         Form::Exact => std::fs::read_to_string(from).is_ok_and(|text| traces(&text, from.parent().unwrap_or(Path::new(".")))).then_some(SOUND_RAYS),
+        Form::Sound => Some(SOUND_RAYS),
         Form::NoRays => Some(MISSING_RAYS),
     };
     if let Some(header) = header {
@@ -267,7 +274,10 @@ fn compile(
     if let Some(switch) = off {
         command.arg(format!("-D{switch}=0"));
     }
-    if form != Form::Own {
+    if form == Form::Sound {
+        command.arg(SOUND_ENDS);
+    }
+    if matches!(form, Form::Exact | Form::NoRays) {
         // IEEE strictness: no `fast` flag on any operation.
         command.arg("-Gis");
     }
@@ -436,6 +446,15 @@ fn replacements() {
             }
         }
         if out == base && traces(&source, sources) {
+            // (An Intel card takes the typed atomics' build where there is one, and holds the large view heap; a Radeon under
+            // Wine takes the other, for the portable one alone.)
+            let typed = TITLE_FORMS.iter().find(|(switch, _)| *switch == RAW_ATOMICS && has_switch(&source, switch));
+            for (dir, off) in std::iter::once((out.join(SOUND), None)).chain(typed.map(|&(switch, dir)| (out.join(SOUND).join(dir), Some(switch)))) {
+                variants.push((dir.clone(), uses_layout.then_some(1_000_000), "-O3", off, Form::Sound));
+                if uses_layout && off.is_some() == typed.is_some() {
+                    variants.push((dir.join("heap-2097152"), Some(2_097_152), "-O3", off, Form::Sound));
+                }
+            }
             variants.push((out.join(NO_RAYS), uses_layout.then_some(1_000_000), "-O3", None, Form::NoRays));
             if uses_layout {
                 variants.push((out.join(NO_RAYS).join("heap-2097152"), Some(2_097_152), "-O3", None, Form::NoRays));

@@ -1393,6 +1393,13 @@ The lines of the first commit that named somebody, with their numbers there. The
 `../crates/leonida-shader/src/emit/rayquery.rs`)
 
 - After WingVIn 0.1.17 (`246e034a`, `patches/windows/mesa.patch`, `ray_is_sound`, GPL-3.0-or-later): which rays the card is not given. There it is done in the driver.
+- The ends of a ray, and the largest of the numbers in place of each by itself (`SOUND_ENDS`): after larp (`github.com/larpcity/larp`, `d6aba2a66` and `e3f65345c`,
+  gamingwithhomie, GPL-3.0-or-later), which has it from KittenSX's guard in his version of RADV (Mesa, MIT).
+
+`../crates/leonida-shader/src/emit/lower/joined_adds.rs` (`LEONIDA_JOINED_ADDITIONS`)
+
+- That the threads which add to one counter in that program do it once, with their sum, and what it spared an Arc B580: after larp (`github.com/larpcity/larp`,
+  `e1b3c8395`, gamingwithhomie, GPL-3.0-or-later); found by ArcVI, a program of iSan4eZ in Battlemage Unified. The loop is our own.
 
 `crates/leonida-native-shader/src/emit/by_hash.rs` (`CABLES`)
 
@@ -1745,3 +1752,12 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `../apps/leonida/src/title_fixes/script_repairs.rs` and its folder (the repairs of the title's scripts, for both engines)
 
 - From [EngineHook](https://git.gtahub.st/system/EngineHook-archive) 3.2.0 (GPL-3.0-or-later), by the EngineHook authors: the places and the repairs.
+
+`crates/leonida-native-pc/src/render/busy.rs` (the busiest threads in the log)
+
+- From Tequila `af6310c0` (Marc Mas, github.com/recompdev/tequila, GPL-3.0-or-later), its `render/busy.rs`: here every 30 seconds.
+
+`crates/leonida-native-pc/src/render/views.rs` (`stale_of`)
+
+- From recompdev/tequila (`11402730`, GPL-3.0-or-later): a frame's share of the slots is looked through by shards, each
+  locked once.

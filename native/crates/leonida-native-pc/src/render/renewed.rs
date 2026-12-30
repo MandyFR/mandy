@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use super::desc::Stage;
 
 const AMD: u32 = 0x1002;
+const INTEL: u32 = 0x8086;
 
 /// Compute programs by hash, each in the forms a pack may have it in.
 static RENEWED: [(u64, &[&[u8]]); 1] = [(0x0e90_505e_ff27_4aa4, &[include_bytes!(concat!(env!("OUT_DIR"), "/0e90505eff274aa4.dxil"))])];
@@ -57,8 +58,8 @@ static LAMPS: [(u64, &[&[u8]]); 7] = lamps! {
     0xc078_2359_1d4c_66c0 "c07823591d4c66c0": "-tabled", "";
 };
 
-/// The same for AMD's cards, which are given no ray that comes from or goes to infinity, or goes nowhere (`shaders/replace/sound_rays.hlsli`), as the
-/// pack's own are not (`LEONIDA_NATIVE_SHADER_RAY_SOUND`).
+/// The same for Intel's cards, which are given no ray that comes from or goes to infinity, or goes nowhere (`shaders/replace/sound_rays.hlsli`), as the
+/// pack's own are not (`LEONIDA_NATIVE_SHADER_RAY_SOUND`); and for AMD's without [`EXACT_LAMPS`].
 static SOUND_LAMPS: [(u64, &[&[u8]]); 7] = lamps! {
     0x96cc_b14e_f981_fd85 "96ccb14ef981fd85": "-sound", "-no-rays";
     0x0e64_f14f_ae06_0d04 "0e64f14fae060d04": "-sound", "-no-rays";
@@ -84,7 +85,18 @@ static EXACT_LAMPS: [(u64, &[&[u8]]); 7] = lamps! {
 /// The converter's switch of that name, read as it does.
 fn exact() -> bool {
     static IS: OnceLock<bool> = OnceLock::new();
-    *IS.get_or_init(|| !std::env::var("LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS").is_ok_and(|v| v.trim().is_empty() || is_off(Some(&v))))
+    *IS.get_or_init(|| asked("LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS"))
+}
+
+/// Likewise, for an Intel card.
+fn sound() -> bool {
+    static IS: OnceLock<bool> = OnceLock::new();
+    *IS.get_or_init(|| asked("LEONIDA_NATIVE_SHADER_RAY_SOUND"))
+}
+
+/// Whether a switch of the converter's is on, as it is unless turned off.
+fn asked(name: &str) -> bool {
+    !std::env::var(name).is_ok_and(|v| v.trim().is_empty() || is_off(Some(&v)))
 }
 
 /// `LEONIDA_NATIVE_LAMP_SHADOWS=0`: the pack's own programs of the lamps' shadows run.
@@ -107,11 +119,14 @@ fn is_off(value: Option<&str>) -> bool {
 static RADV: AtomicBool = AtomicBool::new(false);
 /// It is AMD's, wherever this is.
 static ON_AMD: AtomicBool = AtomicBool::new(false);
+/// It is Intel's with Intel's own driver: not under Wine.
+static ON_INTEL: AtomicBool = AtomicBool::new(false);
 
 /// Says what the renderer draws with: the maker of its card, and whether this is Wine. Before the first program is asked for.
 pub(super) fn drawn_with(vendor: u32, wine: bool) {
     RADV.store(is_radv(vendor, wine), Relaxed);
     ON_AMD.store(vendor == AMD, Relaxed);
+    ON_INTEL.store(is_intels(vendor, wine), Relaxed);
     if is_radv(vendor, wine) {
         tracing::info!("PC renderer: an AMD card under Wine: the animation graphs' program is our own");
     }
@@ -119,6 +134,10 @@ pub(super) fn drawn_with(vendor: u32, wine: bool) {
 
 fn is_radv(vendor: u32, wine: bool) -> bool {
     vendor == AMD && wine
+}
+
+fn is_intels(vendor: u32, wine: bool) -> bool {
+    vendor == INTEL && !wine
 }
 
 fn word(bytes: &[u8], at: usize) -> Option<u32> {
@@ -171,11 +190,18 @@ type Program = (u64, &'static [&'static [u8]]);
 
 /// Those of the lamps' shadows for this card, or none.
 fn lamps_now() -> &'static [Program] {
-    match (plain_lamps(), ON_AMD.load(Relaxed)) {
-        (false, _) => &[],
-        (true, false) => &LAMPS,
-        (true, true) if exact() => &EXACT_LAMPS,
-        (true, true) => &SOUND_LAMPS,
+    match plain_lamps() {
+        true => lamps_for(ON_AMD.load(Relaxed).then(exact), ON_INTEL.load(Relaxed) && sound()),
+        false => &[],
+    }
+}
+
+/// Those for an AMD card (`amds`: whether it takes the exact ones), an Intel one that is given sound rays alone (`intels`), or any other.
+fn lamps_for(amds: Option<bool>, intels: bool) -> &'static [Program] {
+    match (amds, intels) {
+        (Some(true), _) => &EXACT_LAMPS,
+        (Some(false), _) | (None, true) => &SOUND_LAMPS,
+        (None, false) => &LAMPS,
     }
 }
 
@@ -208,6 +234,8 @@ mod nearby;
 mod rounds;
 #[cfg(test)]
 mod skin;
+#[cfg(test)]
+mod sound;
 #[cfg(test)]
 mod tiles;
 

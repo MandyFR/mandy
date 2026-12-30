@@ -44,7 +44,8 @@ const PACK: &str = "render.pack";
 /// is said to ask for, has exact floats on the RX 9000 cards; four of the lamps' shadows no longer read what other lanes have
 /// not written yet; the reflections fade out on half-rough floors without a grain that stands still, and
 /// the indirect light is gathered over the frames at the lowest setting too; on AMD's cards three programs, painted weapons among them, no longer open
-/// the heap's last view; what water mirrors takes no light that no ray wrote.)
+/// the heap's last view; what water mirrors takes no light that no ray wrote; on Intel's the 64 programs that trace keep a ray that comes from or goes to
+/// infinity, or goes nowhere, from the card: `anew_on` of the pack's `lib.rs`, on every other card they come out the same, byte for byte.)
 const PACK_IS: u32 = 6;
 /// What spares the driver of one kind of card (the word begins so), by the switch of the converter that takes it off and its name here; for every card
 /// (no word) what a player may not want in the picture. `make-pack` reads the switches itself; a pack made with one off is another pack ([`without`]).
@@ -52,6 +53,7 @@ const SPARED: &[(&str, &str, &str)] = &[
     ("intel-", "LEONIDA_NATIVE_SHADER_NO_LIVE_QUADS", "-quads"),
     ("intel-", "LEONIDA_NATIVE_SHADER_BYTES_APART", "-bytes"),
     ("intel-", "LEONIDA_NATIVE_SHADER_LDS_FENCE", "-fence"),
+    ("intel-", "LEONIDA_NATIVE_SHADER_RAY_SOUND", "-rays"),
     ("amd-64-rdna3", "LEONIDA_NATIVE_SHADER_HELPER_AT_ENTRY", "-helper"),
     ("amd-64-rdna2", "LEONIDA_NATIVE_SHADER_LIGHT_APART", "-light"),
     ("amd-", "LEONIDA_NATIVE_SHADER_DWORD_COMPARES", "-dwords"),
