@@ -706,7 +706,7 @@
       "name": "x3GPS",
       "author": "Alexr03",
       "kind": "driving",
-      "version": "v0.3.2",
+      "version": "v0.5.0",
       "repo": "https://github.com/Alexr03/x3GPS",
       "licence": "MIT",
       "pitch": {
@@ -718,12 +718,12 @@
         "ru": "Навигатор с разумными маршрутами и стрелками на дороге"
       },
       "description": {
-        "en": "Makes the GPS take sensible routes: one-way streets both ways, the right side of the road, the shortest way. It also lays arrows on the road and sets the minimap's zoom. Its menu opens with Home.",
-        "fr": "Fait prendre au GPS des trajets logiques : sens interdits permis, bon côté de la rue, chemin le plus court. Il pose aussi des flèches sur la route et règle le zoom de la mini-carte. Son menu s’ouvre avec la touche Origine (Home).",
-        "de": "Lässt das GPS sinnvolle Routen nehmen: Einbahnstraßen in beide Richtungen, die richtige Straßenseite, der kürzeste Weg. Dazu Pfeile auf der Straße und der Zoom der Minikarte. Das Menü öffnet sich mit Pos1.",
-        "es": "Hace que el GPS tome rutas lógicas: calles de sentido único en ambos sentidos, el lado correcto de la calle, el camino más corto. También pone flechas en la carretera y ajusta el zoom del minimapa. Su menú se abre con Inicio.",
-        "pt": "Faz o GPS escolher rotas com sentido: ruas de mão única nos dois sentidos, o lado certo da rua, o caminho mais curto. Também põe setas na pista e ajusta o zoom do minimapa. O menu abre com Home.",
-        "ru": "Навигатор строит разумные маршруты: можно против одностороннего движения, к нужной стороне улицы, кратчайшим путём. Ещё он кладёт стрелки на дорогу и меняет масштаб мини-карты. Меню открывается клавишей Home."
+        "en": "Makes the GPS take sensible routes: one-way streets both ways, the right side of the road, the shortest way. It also lays arrows on the road, calls out the turns, takes up to eight stops and sets the minimap's zoom. Its menu opens with Home.",
+        "fr": "Fait prendre au GPS des trajets logiques : sens interdits permis, bon côté de la rue, chemin le plus court. Il pose aussi des flèches sur la route, annonce les virages à voix haute, accepte jusqu’à huit étapes et règle le zoom de la mini-carte. Son menu s’ouvre avec la touche Origine (Home).",
+        "de": "Lässt das GPS sinnvolle Routen nehmen: Einbahnstraßen in beide Richtungen, die richtige Straßenseite, der kürzeste Weg. Dazu Pfeile auf der Straße, angesagte Abbiegungen, bis zu acht Zwischenziele und der Zoom der Minikarte. Das Menü öffnet sich mit Pos1.",
+        "es": "Hace que el GPS tome rutas lógicas: calles de sentido único en ambos sentidos, el lado correcto de la calle, el camino más corto. También pone flechas en la carretera, anuncia los giros, admite hasta ocho paradas y ajusta el zoom del minimapa. Su menú se abre con Inicio.",
+        "pt": "Faz o GPS escolher rotas com sentido: ruas de mão única nos dois sentidos, o lado certo da rua, o caminho mais curto. Também põe setas na pista, anuncia as curvas, aceita até oito paradas e ajusta o zoom do minimapa. O menu abre com Home.",
+        "ru": "Навигатор строит разумные маршруты: можно против одностороннего движения, к нужной стороне улицы, кратчайшим путём. Ещё он кладёт стрелки на дорогу, объявляет повороты, принимает до восьми остановок и меняет масштаб мини-карты. Меню открывается клавишей Home."
       },
       "key": "Home",
       "keys": ["Home"],
@@ -731,10 +731,10 @@
       "needs": [],
       "assets": [
         {
-          "name": "x3GPS-v0.3.2.zip",
-          "url": "https://github.com/Alexr03/x3GPS/releases/download/v0.3.2/x3GPS-v0.3.2.zip",
-          "size": 155748,
-          "sha256": "f2b1ca49905ea244f24c0a1882f06dde471fd8f7a827b37ad6ed7d8d778bf580",
+          "name": "x3GPS-v0.5.0.zip",
+          "url": "https://github.com/Alexr03/x3GPS/releases/download/v0.5.0/x3GPS-v0.5.0.zip",
+          "size": 2880574,
+          "sha256": "5fd49c39c867cfe17874facb2547da0e5f1024e039d9ca0e8893714b6c27b835",
           "files": [{ "from": "x3GPS.dll", "to": "x3GPS.dll" }]
         }
       ]
