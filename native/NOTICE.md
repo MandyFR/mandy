@@ -873,6 +873,7 @@ The lines of the first commit that named somebody, with their numbers there. The
 `crates/leonida-native-pc/src/render/pipelines.rs`
 
 - 925: card for good; on RX 7000 cards it runs. Car windows may look darker without. (From VODKA, GPL-3.0-or-later: VGLALALA.)
+- Programs left out by name (`leave_out.rs`): that this engine should have the classic one's switch is after Clancy (`42beccd`, ka1qux, GPL-3.0-or-later).
 
 `crates/leonida-native-pc/src/render/prepare.rs`
 

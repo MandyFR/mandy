@@ -1405,6 +1405,8 @@ may make the same one at once; the first in stays), and each of the engine's sha
   The word `rays` among the hashes keeps all that rays can hit: each list of instances (`-top-<address>.bin`, 64 bytes an instance), every
   structure's line (`-structures.txt`), what became of each since the start (`-past.txt`), the corners of every triangle (`-corners.bin`) and
   where each structure's are (`-places.bin`).
+* `LEONIDA_NATIVE_RENDER_LEAVE_OUT=<hash>,<hash>`: nothing is drawn or dispatched with these programs (`leave_out.rs`), to find which one does what is
+  seen, or stops a card. Their pipelines are not made either. The log says once which they are, and how often each was left out in the line "pipelines".
 * `LEONIDA_NATIVE_CARD_MARKS=0`: the card does not note how far it is. It does unless told not to, on every card and from the first start: a number
   as it begins each of our lists, one once all of the list is done, and one as each program or piece of our own work is begun (`stood.rs`), in memory
   of the process that stays when the device goes. When the card is lost, the failure line says how many lists it had finished, which it had begun and
@@ -1589,6 +1591,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_SIZES_KNOWN=0` | the driver is asked for the bytes of every texture that is made; without this once for each shape |
 | `LEONIDA_NATIVE_CACHED_LASTING_DIFF=1` | the lasting data is sent to the card only where it changed, not whole every frame (to compare) |
 | `LEONIDA_NATIVE_RENDER_CACHED_CHECK=1` | looks for what the engine wrote into memory it shares with the card and never said it is done with (slow) |
+| `LEONIDA_NATIVE_RENDER_LEAVE_OUT=<hash>,<hash>` | draws and dispatches with one of these programs (vertex, mesh, pixel or compute; 16 digits, `0x` before them or not) are left out, and their pipelines are not made; what is no hash is named in the log and passed over (`leave_out.rs`). The classic renderer's is `LEONIDA_LEAVE_OUT`. Not `LEONIDA_NATIVE_LEAVE_OUT`, the setting `leave_out` |
 | `LEONIDA_NATIVE_RENDER_LOOK=<hash>+<hash>+rays` | with a `shot`: what these programs were given, word by word, what they wrote, and all that rays can hit |
 | `LEONIDA_NATIVE_D3D12_DEBUG=1` | the debug layer of Direct3D (very slow) |
 | `LEONIDA_NATIVE_D3D12_DRED=1` | when the card is lost: which command of which list it was at, by name, and of what size an indirect draw or dispatch was; every instance of a ray list is looked at (slow) |

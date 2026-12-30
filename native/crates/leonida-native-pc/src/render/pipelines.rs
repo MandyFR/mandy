@@ -43,6 +43,7 @@ use super::compiled::{self, Compiled, NAMELESS, Name};
 use super::desc::{Graphics, Input, Pipeline, Stage, TOPOLOGY_QUADS, TOPOLOGY_RECTANGLES};
 use super::finished::Finished;
 use super::formats::{Formats, plain};
+use super::leave_out;
 use super::pack::{Code, Pack};
 use super::plan::{Plan, Source};
 use super::slow::{self, On};
@@ -1010,7 +1011,7 @@ pub(super) enum Missing {
     /// The first half is kept ([`Compiled`]), the other is not there for this program ([`Finished`]).
     Rest,
     Whole,
-    /// The driver's compiler crashes on it ([`Broken`]): nobody makes it.
+    /// The driver's compiler crashes on it ([`Broken`]), or it is left out: nobody makes it.
     Never,
 }
 
@@ -1230,6 +1231,9 @@ impl Recipe {
     fn make(&self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>, broken: Option<&Broken>) -> Result<(ID3D12PipelineState, bool), String> {
         let own = Cell::new(false);
         let make = || {
+            if self.is_unwanted() {
+                return Err("it is left out as asked (LEONIDA_NATIVE_RENDER_LEAVE_OUT)".into());
+            }
             if self.is_left_out() {
                 return Err("AMD's driver does not come back from it on this card, so it is left out".into());
             }
@@ -1313,6 +1317,12 @@ impl Recipe {
         matches!(&self.programs.pixel, Pixel::Of(p) if left_out(p.hash, card::radeon()))
     }
 
+    /// See [`leave_out`].
+    fn is_unwanted(&self) -> bool {
+        let pixel = if let Pixel::Of(p) = &self.programs.pixel { Some(p.hash) } else { None };
+        leave_out::asked().has(&[Some(self.programs.first.hash), pixel])
+    }
+
     /// Whether it is a pair with values packed as long as the driver takes it.
     fn is_packed(&self, pack: &Pack) -> bool {
         self.programs.code(pack).and_then(|(first, _)| self.packed(pack, &first)).is_ok_and(|packed| packed.is_some())
@@ -1327,7 +1337,7 @@ impl Recipe {
     fn missing(&self, name: Name, compiled: &Compiled, finished: Option<&Finished>, broken: Option<&Broken>) -> Missing {
         match (compiled.has(name), finished.is_none_or(|f| f.has(name))) {
             _ if !self.lasting => Missing::Nothing,
-            _ if self.is_left_out() => Missing::Never,
+            _ if self.is_unwanted() || self.is_left_out() => Missing::Never,
             _ if broken.is_some_and(|b| b.has(name)) => Missing::Never,
             (true, true) => Missing::Nothing,
             (true, false) => Missing::Rest,
@@ -2058,6 +2068,28 @@ pub(crate) mod tests {
         assert!(Arc::ptr_eq(&a.plan, &c.plan) && !Arc::ptr_eq(&a, &c));
         assert_eq!((a.rectangles, c.rectangles), (Rectangles::No, Rectangles::GeometryStage));
         assert_eq!(pipelines.stats(), Stats { waiting: 4, signatures: 2, plans: 2, ..Stats::default() });
+    }
+
+    #[test]
+    fn nothing_is_drawn_with_a_program_somebody_leaves_out() {
+        use super::super::programs::Programs;
+        let (Some(device), Some(pack)) = (device(), small_pack("left-out")) else { return };
+        let words = |hash: u64| -> Arc<[u8]> {
+            let part = |kind: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, value: u32| [kind.0 as u32, 4, value].map(u32::to_le_bytes).concat();
+            let of = [
+                part(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, DXGI_FORMAT_D32_FLOAT.0 as u32),
+                part(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0 as u32),
+            ];
+            [&[1, 0][..], &hash.to_le_bytes(), &[1], &of.concat()].concat().into()
+        };
+        let all = [words(V_TRIANGLE), words(V_CORNERS)];
+        let list: &'static leave_out::LeaveOut = Box::leak(Box::new(leave_out::LeaveOut::of(vec![V_TRIANGLE])));
+        let describe = Box::new(move |object: usize| Some(all[object - 1].clone()));
+        let programs = Programs::new(Pipelines::new(&device, pack, 1).unwrap(), describe, Duration::from_secs(20)).without(list);
+        let drawn = |object| programs.ready(&programs.of(object).expect("described"), false).is_some();
+        assert_eq!([1, 2, 1].map(drawn), [false, true, false]);
+        assert!(programs.line().ends_with("; not drawn or dispatched as asked: 0000000000000002 2 times"), "{}", programs.line());
+        assert_eq!(programs.counts.without.load(Ordering::Relaxed), 0, "no failure");
     }
 
     #[test]
