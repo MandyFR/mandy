@@ -39,6 +39,7 @@ use crate::resource::HostTexture;
 use crate::rr::decode::{self, Pass};
 
 mod hour;
+pub(crate) use hour::said as time_of_day;
 pub use hour::title_clock_at;
 
 /// The title's programs a pass follows.

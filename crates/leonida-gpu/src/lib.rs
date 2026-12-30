@@ -173,6 +173,7 @@ pub(crate) mod hudless;
 mod host;
 pub mod nvapi;
 pub mod indirect;
+mod lamp_maps;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;

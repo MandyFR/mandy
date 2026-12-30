@@ -359,6 +359,41 @@ impl crate::host::Reuse for Views {
     }
 }
 
+/// The program that copies a lamp's kept shadow map is known by what its table has, not by its name alone.
+#[cfg(test)]
+#[test]
+fn a_dispatch_that_fills_a_lamps_map_is_told_by_its_table() {
+    use crate::descriptor::{create_srv, create_uav};
+    use crate::lamp_maps::COPY;
+    use crate::resource::latetwin::device_tests::held_title_with;
+    const DEPTH_AND_UNORDERED: u32 = 6;
+    const COLOUR_AND_UNORDERED: u32 = 5;
+    let maps = [[768, 768], [768, 768], [2048, 8192], [1024, 1024]];
+    let flags = [DEPTH_AND_UNORDERED, DEPTH_AND_UNORDERED, DEPTH_AND_UNORDERED, COLOUR_AND_UNORDERED];
+    let titles: Vec<_> = maps.into_iter().zip(flags).map(|(size, flags)| held_title_with(53, 3, size, flags)).collect();
+    let [kept, lamps, suns, colour] = [0, 1, 2, 3].map(|i| titles[i].0 as This);
+    // A table of the title's: a view in each 32 bytes.
+    let mut slots = [[0u64; 4]; 3];
+    let slot = |slots: &mut [[u64; 4]; 3], i: usize| slots[i].as_mut_ptr() as u64;
+    let null = std::ptr::null();
+    let mut state = Box::<State>::default();
+    let table = Root::Table(slot(&mut slots, 0));
+    set(state.roots(true), 0, table);
+    assert_eq!(state.map_filled_by(COPY), None, "an empty table");
+    create_srv(null, kept, null.cast(), slot(&mut slots, 0));
+    create_uav(null, lamps, null, null.cast(), slot(&mut slots, 1));
+    assert_eq!(state.map_filled_by(COPY), Some(lamps));
+    assert_eq!(state.map_filled_by("bad01f53f53248e5"), None, "another program with the same table");
+    for (other, what) in [(suns, "the sun's map"), (colour, "a colour texture in its place")] {
+        create_uav(null, other, null, null.cast(), slot(&mut slots, 1));
+        assert_eq!(state.map_filled_by(COPY), None, "{what}");
+    }
+    create_srv(null, lamps, null.cast(), slot(&mut slots, 1));
+    assert_eq!(state.map_filled_by(COPY), None, "a table with no unordered access");
+    set(state.roots(true), 0, Root::None);
+    assert_eq!(state.map_filled_by(COPY), None, "no table");
+}
+
 #[cfg(test)]
 #[test]
 #[ignore = "requires D3D12; a real shader-visible heap, no title"]
@@ -596,6 +631,9 @@ pub(crate) struct State {
     in_place_bytes: u32,
     /// The shadows' chains of the list, where they may go raw (`crate::raw_shadows`).
     raw_chains: crate::raw_shadows::Chains,
+    /// With the lamps' shadow maps left out: the one that is the target now was cleared since the title set it
+    /// ([`State::into_a_lamps_map`]).
+    lamps_lit: bool,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -3467,6 +3505,7 @@ impl State {
             constants_promoted,
             in_place_bytes,
             raw_chains,
+            lamps_lit,
             tables_gone,
             upload_blocks,
             part,
@@ -3560,6 +3599,7 @@ impl State {
         constants_promoted.clear();
         *in_place_bytes = 0;
         *raw_chains = Default::default();
+        *lamps_lit = false;
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -3758,6 +3798,54 @@ impl State {
             self.quad_used();
         }
         out || self.faint_unmade(p)
+    }
+
+    /// With `LEONIDA_LAMP_SHADOW_MAPS=0`: whether the draw about to be recorded goes into a lamp's shadow map. It is left
+    /// out then, and the view it would have drawn into cleared to what says that nothing is in the way, once for each
+    /// time the title sets it (`crate::lamp_maps`).
+    #[inline]
+    fn into_a_lamps_map(&mut self, list: &HostList) -> bool {
+        crate::lamp_maps::left_out() && self.lamps_map_left(list)
+    }
+
+    #[cold]
+    fn lamps_map_left(&mut self, list: &HostList) -> bool {
+        let Some(record) = self.depth_view.filter(|_| self.depth != 0) else { return false };
+        let pixel = crate::pipeline::pixel_program(self.pipeline as This);
+        let nearer_wins = || crate::pipeline::nearer_wins(self.pipeline as This);
+        if !crate::lamp_maps::takes_draw(record.resource, self.targets.len(), nearer_wins, pixel) {
+            return false;
+        }
+        if !self.lamps_lit
+            && self.depth_state == DEPTH_WRITE
+            && let Some(map) = crate::resource::host_resource(record.resource)
+        {
+            crate::list::uses(list, record.resource, DEPTH_WRITE);
+            crate::lamp_maps::clear(list, map, record.depth_desc());
+            self.lamps_lit = true;
+        }
+        true
+    }
+
+    /// With the same switch: whether `p`, about to be dispatched, copies one lamp's shadow map into another.
+    fn fills_a_lamps_map(&self, p: &HostPipeline) -> bool {
+        crate::lamp_maps::left_out()
+            && p.stages.first().and_then(|s| self.map_filled_by(&s.shader.hash)).is_some_and(crate::lamp_maps::takes_copy)
+    }
+
+    /// The lamp's shadow map a dispatch of `program` writes with the tables bound: the second view of its first table,
+    /// where it is the program that copies one such map into another (`crate::lamp_maps`).
+    fn map_filled_by(&self, program: &str) -> Option<This> {
+        if program != crate::lamp_maps::COPY {
+            return None;
+        }
+        let &Root::Table(table) = self.roots_ref(true).first()? else { return None };
+        match crate::descriptor::view(table + 32)? {
+            crate::descriptor::View::Unordered(into, ..) => {
+                Some(into as This).filter(|&into| crate::resource::map_of(into).is_some_and(|map| map.of_a_lamp()))
+            }
+            _ => None,
+        }
     }
 
     /// A draw whose quad sample mask enables one pixel of the quad and whose
@@ -4038,6 +4126,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         self.targets_noted = None;
+        self.lamps_lit = false;
         self.targets.clear();
         // (Noted for a thread of ours, the views are made by that thread.)
         let mut noted = list.list.noting().then(crate::deferrec::TargetSet::default);
@@ -6318,6 +6407,9 @@ impl State {
         if crate::raw_shadows::armed() && self.raw_chains.skip_pipeline(p) {
             return;
         }
+        if self.fills_a_lamps_map(p) {
+            return;
+        }
         // Begin first-use coverage before `bind` resolves the compute
         // views; a failed bind still ends the command as dropped.
         #[cfg(feature = "diagnostics")]
@@ -7220,7 +7312,7 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
-        if self.masked_out() {
+        if self.masked_out() || self.into_a_lamps_map(list) {
             return;
         }
         // More than 65,535 groups in a dimension is undefined on the host
@@ -9074,7 +9166,7 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
-        if self.masked_out() {
+        if self.masked_out() || self.into_a_lamps_map(list) {
             return;
         }
         #[cfg(feature = "diagnostics")]
@@ -9398,7 +9490,7 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
-        if self.masked_out() {
+        if self.masked_out() || self.into_a_lamps_map(list) {
             return;
         }
         #[cfg(feature = "diagnostics")]
@@ -9502,7 +9594,7 @@ impl State {
             return false;
         }
         // (done: nothing of it exists)
-        if kind != DISPATCH && self.masked_out() {
+        if kind != DISPATCH && (self.masked_out() || self.into_a_lamps_map(list)) {
             return true;
         }
         #[cfg(feature = "diagnostics")]
@@ -9732,6 +9824,7 @@ impl State {
             MESH => self.prepare_for(list, false, true),
             // (a helper pass of a shadow chain that goes raw is left out: `crate::raw_shadows`)
             DISPATCH if crate::raw_shadows::armed() && self.raw_chains.skip_pipeline(p) => return true,
+            DISPATCH if self.fills_a_lamps_map(p) => return true,
             DISPATCH => self.bind(list, p, true),
             _ => false,
         };

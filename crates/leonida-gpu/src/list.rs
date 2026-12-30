@@ -2315,7 +2315,7 @@ extern "system" fn clear_dsv(
     else {
         return;
     };
-    let (Some(texture), Some(host)) = (
+    let (Some(texture), Some(_)) = (
         crate::resource::host_resource(record.resource),
         crate::host::host(),
     ) else {
@@ -2343,22 +2343,33 @@ extern "system" fn clear_dsv(
     if crate::resource::depth_and_unordered(record.resource) {
         crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    clear_depth(list, texture, record.depth_desc(), D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects);
+}
+
+/// Records a clear of `view` of the depth texture `texture`, which the list holds, or has it noted for a thread of ours.
+pub(crate) fn clear_depth(
+    list: &crate::host::HostList,
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    view: Option<windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC>,
+    flags: windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS,
+    depth: f32,
+    stencil: u8,
+    rects: Option<&[windows::Win32::Foundation::RECT]>,
+) {
     if list.list.note_clear_depth(|| crate::deferrec::ClearDepth {
         texture: texture.clone(),
-        desc: record.depth_desc(),
-        flags: D3D12_CLEAR_FLAGS(flags as i32 & 3),
+        desc: view,
+        flags,
         depth,
         stencil,
         rects: rects.map(<[_]>::to_vec),
     }) {
         return;
     }
-    let dsv = host.dsv(texture, record.depth_desc().as_ref());
+    let Some(host) = crate::host::host() else { return };
+    let dsv = host.dsv(texture, view.as_ref());
     // SAFETY: an open list, a fresh view of a live texture.
-    unsafe {
-        list.list
-            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
-    };
+    unsafe { list.list.ClearDepthStencilView(dsv, flags, depth, stencil, rects) };
 }
 
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
