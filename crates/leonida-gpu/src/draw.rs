@@ -4741,6 +4741,22 @@ impl State {
         self.after_foreign(list);
     }
 
+    /// Ahead of the dispatch that chooses which points of glass get a ray: two panes one behind the other get one
+    /// direction (`crate::glasspanes`). What it reads is where the title's tables, bound by now, say.
+    #[cold]
+    pub(crate) fn one_picture_in_double_glass(&mut self, list: &HostList) {
+        if crate::glasspanes::before(list, self.glass_layer()) {
+            self.after_foreign(list);
+        }
+    }
+
+    /// The view the title's compute tables have where the glass that was drawn is, followed to the texture made for it where the
+    /// title placed one.
+    pub(crate) fn glass_layer(&self) -> Option<View> {
+        let view = self.rr_view(crate::glasspanes::LAYER)?;
+        Some(crate::descriptor::host::placed_texture(&view).unwrap_or(view))
+    }
+
     /// With ray tracing off, behind a dispatch of `p`: the passes that stand in for what its rays would have given, where
     /// it is one of the programs they follow (`crate::ambient`).
     #[cold]
@@ -6519,6 +6535,9 @@ impl State {
         }
         if self.fills_a_lamps_map(p) {
             return;
+        }
+        if p.glass_rays {
+            self.one_picture_in_double_glass(list);
         }
         // Begin first-use coverage before `bind` resolves the compute
         // views; a failed bind still ends the command as dropped.
@@ -9763,6 +9782,10 @@ impl State {
         if let Some(views_at) = p.hair_views {
             self.note_hair_tables(views_at);
         }
+        // (Ahead of all that is bound or bounded for it.)
+        if p.glass_rays {
+            self.one_picture_in_double_glass(list);
+        }
         let len = u64::from(stride) * u64::from(max.max(1));
         // (Found again, in the memo, where they are asked for below: what it
         // lends does not outlast its next find.)
@@ -11129,6 +11152,7 @@ mod tests {
             capped: false,
             far_windows: false,
             exposure: None,
+            glass_rays: false,
             first_bind: Default::default(),
             card_name: Default::default(),
         })

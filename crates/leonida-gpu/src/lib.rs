@@ -165,6 +165,7 @@ mod fedsame;
 mod fillclose;
 mod flicker;
 mod formatviews;
+mod glasspanes;
 mod hairtables;
 mod halves;
 pub mod hdr;
