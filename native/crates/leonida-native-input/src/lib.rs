@@ -166,6 +166,10 @@ fn held_out() -> bool {
 
 fn ask(what: Asked) {
     tracing::debug!("input: the pad asks for {what:?}");
+    #[cfg(test)]
+    if pretend::now().is_some() {
+        return pretend::ask(what);
+    }
     if let Some(host) = HOST.get() {
         (host.ask)(what);
     }

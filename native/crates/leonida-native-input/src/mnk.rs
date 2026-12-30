@@ -2733,7 +2733,8 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
     let phone_up = phone != Phone::Away;
     let held = |vk: u8| !phones(phone, flies, vk) && held(vk);
     let [drags_left, drags_right] = if ui == UiMode::None && !unlocked { crate::actions::drags(held) } else { [false; 2] };
-    let rs_mouse_held = ui == UiMode::None && (drags_left || drags_right || manual_stick_held(b, unlocked, held));
+    let manual = ui == UiMode::None && manual_stick_held(b, unlocked, held);
+    let rs_mouse_held = ui == UiMode::None && (drags_left || drags_right) || manual;
 
     // The title's look takes the mouse 1:1 in the world; on its menus (or when
     // unlocked with F6) the cursor is free. On the weapon wheel (`Tab`), while
@@ -2747,6 +2748,8 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
     crate::mouselook::set_right_stick_override(rs_mouse);
     let true_cinematic = crate::vehicle::is_true_cinematic_camera_active();
     let context = crate::native_actions::right_stick_context(|| actual_seat);
+    // With `RightStickMouse` the keys in a vehicle are those on foot. A key that only has the mouse place a stick leaves them to the wheel, but in a puzzle.
+    let as_on_foot = rs_mouse_held && (manual || actual_seat == Seat::None || context == StickContext::Minigame);
     let radio = in_world && !unlocked && !phone_up && context == StickContext::Radio;
     let radio_buttons = if radio { on_radio(held) } else { 0 };
     let held = |vk: u8| !(radio && matches!(vk, WHEEL_UP | WHEEL_DOWN)) && held(vk);
@@ -2830,7 +2833,7 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
     let any_cinematic = crate::vehicle::is_cinematic_camera_active();
     let minigame_override = rs_mouse_held || context == StickContext::Minigame;
     let seat = control_seat(
-        actual_seat, crate::vehicle::keyboard_driving(), force_on_foot_mode() || rs_mouse_held, context,
+        actual_seat, crate::vehicle::keyboard_driving(), force_on_foot_mode() || as_on_foot, context,
     );
     let driving = matches!(seat, Seat::Driver | Seat::BoatDriver);
     let cinematic = driving && any_cinematic;
@@ -2839,13 +2842,13 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
 
     let quick_nav = b.buttons.iter().any(|&(vk, bit)| bit == DOWN && vk != 0 && held(vk));
     let gameplay = in_world && !radial_wheel && !quick_nav && !phone_up
-        && (actual_seat == Seat::None || rs_mouse_held) && crate::vehicle::in_world();
+        && (actual_seat == Seat::None || as_on_foot) && crate::vehicle::in_world();
     let foot_gameplay = gameplay && actual_seat == Seat::None;
     let mode = TriggerMode::select(
         gameplay && !unlocked && context != StickContext::Radio,
         actual_seat,
         if foot_gameplay { crate::native_actions::trigger_context() } else { TriggerContext::Idle },
-        rs_mouse_held,
+        as_on_foot,
     );
     let paired = mode.paired();
     m.triggers.step(now, mode, [aiming, b.axes[1].iter().copied().any(&held)], mode.trim(b, held));
@@ -3210,6 +3213,8 @@ pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: usize, lparam: is
     None
 }
 
+#[cfg(test)]
+mod a_drag;
 #[cfg(test)]
 mod tests {
     use super::*;
