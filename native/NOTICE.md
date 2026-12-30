@@ -1798,3 +1798,9 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-input/src/mnk.rs` (`sideways`), `actions.rs` (`rolls`)
 
 - After Darner (`acb8673ed`, `25766ae59`, GPL-3.0-or-later): a key that turns an aircraft does not roll it too where another key does.
+
+`../crates/leonida-gpu/src/rt.rs` (`Slots::remove_stale`; `Ranges`; `Refusal::NoResult`; the counts in `describe`), `xess.rs` (`bounded_jitter`, `covers`),
+`host.rs` (`signal_again`), `resource.rs` (`placed_words`) and `../crates/leonida-hle/src/modules/gameinput/sdl.rs` (a pad in the place of another)
+
+- After LarpCity 1.4.2 (`github.com/larpcity/larp`, gamingwithhomie, GPL-3.0-or-later): `3b41c0b8a`; `43dd24433`; `bd426b2a1`; `bc4207e6a` and `31bee7984`; `869d69955`
+  and `7b625db26`, which this engine shares; `9bf0561e5`, which names vcsink and Jhonny-2005 of Vodka Continued for the case; `a372c052a`; `593cc7d72`.
