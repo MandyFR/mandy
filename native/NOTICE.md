@@ -1753,6 +1753,16 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
   sound's two flags, a block for each open file, and the threads of the queue that makes pipelines (their `batch_list_fill`, `sound_flags`, `file_handles`, `job_workers`).
 - After PengVIn (its `job_workers.rs`, GPL-3.0-or-later), by way of [larpcity/larp](https://git.larpcity.xyz/larpcity/larp) 1.4.1: the worker that says it sleeps first.
 
+`crates/leonida-native-shader/src/emit/by_hash.rs` (`UNTRACED_RAYS`; also in `crates/leonida-shader`, for the usual engine)
+
+- After [EngineHook](https://git.gtahub.st/system/EngineHook-archive) 3.2.0 (GPL-3.0-or-later), by the EngineHook authors: which eleven programs, and at which question each
+  forgets the mark (their `untraced_rays`).
+
+`crates/leonida-native-pc/src/engine/no_effects.rs`
+
+- After [EngineHook](https://git.gtahub.st/system/EngineHook-archive) 3.2.0 (GPL-3.0-or-later), by the EngineHook authors: the places, and when the effects' target is
+  nought already (their `wide_clear`).
+
 `crates/leonida-loader/src/title_faults.rs` (both engines)
 
 - After [larpcity/larp](https://git.larpcity.xyz/larpcity/larp) 1.4.1 (GPL-3.0-or-later): the places `collector` and `helper`; the second is WingVIn's first.

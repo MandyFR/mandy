@@ -14643,6 +14643,7 @@ impl<'a> Lower<'a> {
         };
         let r = self.raw_kept(inst, r)?;
         let r = self.uncounted_compare(inst, r)?;
+        let r = self.traced_compare(inst, r)?;
         self.lane_bits_for(inst, r);
         Ok(())
     }
@@ -14663,6 +14664,22 @@ impl<'a> Lower<'a> {
         let within = self.within_count.ok_or("a compare before its count")?;
         let is = self.s.m.bool(is);
         Ok(self.s.m.select(self.cur, within, r, is))
+    }
+
+    /// The result `r` of the compare `inst`: where `by_hash::UNTRACED_RAYS` names it, `v_cmpx_ne_u32 -1, ray` holds for a traced ray alone.
+    fn traced_compare(&mut self, inst: &Inst, r: V) -> Result<V, Why> {
+        if super::by_hash::current_lowering().untraced_ray != Some(inst.machine.offset) || inst.name() != "v_cmpx_ne_u32" {
+            return Ok(r);
+        }
+        let Fields::Valu(v) = &inst.fields else { return Ok(r) };
+        let Some(&Operand::Vector { reg, dwords: 1 }) = v.src.get(1) else { return Ok(r) };
+        let ray = inst.read(Reg::V(reg)).ok_or("a ray's word")?;
+        let ray = self.i32_of(ray)?;
+        let (c, m) = (self.cur, &mut self.s.m);
+        let (bit, zero) = (m.i32(super::by_hash::NOT_TRACED), m.i32(0));
+        let marked = m.bin(c, Bin::And, ray, bit);
+        let traced = m.cmp(c, pred::EQ, marked, zero);
+        Ok(m.bin(c, Bin::And, r, traced))
     }
 
     fn lane(&mut self, inst: &Inst, value: Option<bool>) {
@@ -18306,6 +18323,21 @@ pub(super) mod int_image_load_tests {
         assert!(!asks(Some(RayChecked { taps: &[AT + 4], ..checked }), &own, &[ids]), "another read");
         assert!(!asks(Some(RayChecked { radiance: (2, 16), ..checked }), &own, &[ids]), "another view of light");
         assert!(!asks(Some(checked), &[vop1(0x001, 0, 256 + 5)], &[]), "a program without the IDs");
+    }
+
+    /// The compare of a ray with all ones asks for the mark of an untraced one where the rule names it, and nowhere else.
+    #[test]
+    fn a_ray_that_was_not_traced_counts_as_none_where_it_is_named() {
+        use super::super::by_hash::{Lowering, NOT_TRACED, enter_lowering};
+        // v_cmpx_ne_u32 -1, v5, right behind the load of v5 at byte 40; then v_mov_b32 v0, v5.
+        const AT: usize = 48;
+        let asks = |at: Option<usize>| {
+            let _lowering = enter_lowering(Lowering { untraced_ray: at, ..Lowering::default() });
+            let body = [0x7C00_0000 | 0xD5 << 17 | 5 << 9 | 0xC1, vop1(0x001, 0, 256 + 5)];
+            dxil_int_constants(&lower_image_load_cs_using(image_load_2d(5, 1, 16, 1), &body, &[]).dxil).contains(&NOT_TRACED)
+        };
+        assert!(asks(Some(AT)));
+        assert!(!asks(None) && !asks(Some(AT + 4)));
     }
 
     fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {

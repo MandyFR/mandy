@@ -697,6 +697,35 @@ const RAY_CHECKED_TAPS: &[(u64, RayChecked)] = &[(
     },
 )];
 
+/// Programs behind the traced reflections (the upscales of the opaque, the water's and the glass', and the temporal resolves of the last
+/// two) that take the colour of a ray nobody traced this frame. They read a texel's ray and then, at the same texel, its colour. A ray of
+/// all ones is none, and bit 29 ([`NOT_TRACED`]) marks one the ray budget left out: nobody wrote its colour, which is an earlier frame's or
+/// what else lay in that memory. Everywhere else these programs ask for the bit; at the one compare named here each asks for all ones
+/// alone. There such a ray now counts as none, and the program goes on as it does without a ray.
+/// Adapted from a GPL-3.0-or-later port (native/NOTICE.md).
+const UNTRACED_RAYS: &[(u64, usize)] = &[
+    (0x5bd8_c98d_531f_1ffb, 0x1170),
+    (0xc2e7_9432_ea3a_a5fe, 0x34cc),
+    (0xb1ef_93ea_4cf2_4e66, 0x1328),
+    (0xc6e2_5bcb_f786_246b, 0x369c),
+    (0xefa0_8e9c_39dd_660b, 0x1394),
+    (0xa1e3_9804_6e06_4c21, 0x0398),
+    (0x70b2_05a9_bd63_b9f0, 0x1254),
+    (0xcdaa_46da_629c_a631, 0x0268),
+    (0x441c_0b39_40dd_fa2d, 0x03cc),
+    (0x1069_ceb5_74bc_92ca, 0x03d4),
+    (0x3499_2f2b_65a7_89a5, 0x0350),
+];
+
+/// The mark of a ray that was not traced this frame (all ones, no ray at all, has it too).
+pub(super) const NOT_TRACED: u32 = 1 << 29;
+
+/// `LEONIDA_UNTRACED_RAYS`: on unless `0`, which leaves [`UNTRACED_RAYS`] out. The key of each listed program takes it.
+fn untraced_rays_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_UNTRACED_RAYS").ok().as_deref().map(str::trim) != Some("0"))
+}
+
 /// Programs whose raw buffer loads by lanes outside EXEC stay at byte 0
 /// (`lower::with_idle_raw_loads`): such a lane's address register holds anything.
 const IDLE_RAW_LOADS: &[u64] = include!("by_hash/idle_raw_loads.rs");
@@ -831,6 +860,8 @@ pub(super) struct Lowering {
     pub decal_guarded_reciprocals: &'static [usize],
     /// [`RAY_CHECKED_TAPS`].
     pub ray_checked: Option<RayChecked>,
+    /// [`UNTRACED_RAYS`].
+    pub untraced_ray: Option<usize>,
     /// [`ROOT_LISTS`].
     pub root_lists: bool,
     /// [`HALVES_MEET`].
@@ -884,6 +915,7 @@ fn lowering_of(h: u64) -> Lowering {
         decal_finite_math: DECAL_FINITE_MATH.iter().find(|e| e.0 == h).map_or(0, |e| e.1),
         decal_guarded_reciprocals: DECAL_GUARDED_RECIPROCALS.iter().find(|e| e.0 == h).map_or(&[], |e| e.1),
         ray_checked: RAY_CHECKED_TAPS.iter().find(|e| e.0 == h).map(|e| e.1),
+        untraced_ray: UNTRACED_RAYS.iter().find(|e| e.0 == h && untraced_rays_on()).map(|e| e.1),
         root_lists: ROOT_LISTS.contains(&h) && super::shader::root_tables_pixel(),
         halves_meet: HALVES_MEET
             .iter()
@@ -921,6 +953,7 @@ thread_local! {
             decal_finite_math: 0,
             decal_guarded_reciprocals: &[],
             ray_checked: None,
+            untraced_ray: None,
             root_lists: false,
             halves_meet: &[],
             group_fence: false,
@@ -1285,7 +1318,7 @@ fn rules_digest_with_scoped(
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
             rounded_points, bounded_scalar_reads, cube_arrays, uint_buffer, shadow_atlas, submerged_volume_columns,
-            decal_finite_math, decal_guarded_reciprocals, ray_checked, root_lists, halves_meet, group_fence,
+            decal_finite_math, decal_guarded_reciprocals, ray_checked, untraced_ray, root_lists, halves_meet, group_fence,
             rounds,
             // keyed by `rt_diagnostics_keyed`, only where on
             rt_diagnostics: _,
@@ -1358,6 +1391,10 @@ fn rules_digest_with_scoped(
         if let Some(rounds) = rounds {
             f.u64(29);
             f.u32(rounds);
+        }
+        if let Some(at) = untraced_ray {
+            f.u64(30);
+            f.usize(at);
         }
         any = true;
     }
