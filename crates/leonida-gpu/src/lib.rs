@@ -181,6 +181,7 @@ mod loopreport;
 #[cfg(feature = "diagnostics")]
 mod meshreport;
 mod meshfence;
+mod pairdrawn;
 mod meshrest;
 mod fg_low;
 pub(crate) mod fg_notice;

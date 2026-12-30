@@ -508,6 +508,8 @@ pub(crate) extern "system" fn wait(
         crate::pager::frame_begins();
         // The fade variants whose base was first bound two frames ago are asked for.
         crate::pipeline::apart::frame_begins();
+        // (Two lines of the log about one pair of programs.)
+        crate::pairdrawn::frame_begins(frame);
         crate::stall::start();
         // Reflex: the frame begins here; its submission is marked at its
         // first work (`crate::reflex::StartPending`).

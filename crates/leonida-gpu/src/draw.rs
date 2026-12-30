@@ -7483,6 +7483,9 @@ impl State {
                     let held = list.list.twins_held();
                     // SAFETY: an open list with everything set.
                     unsafe { list.list.DispatchMesh(x, 1, 1) };
+                    if crate::pipeline::is_pair(self.pipeline as This) {
+                        crate::pairdrawn::drawn(false);
+                    }
                     if alone {
                         crate::meshfence::barrier(list);
                     }
@@ -10030,6 +10033,9 @@ impl State {
                 )
             }
         };
+        if kind == MESH && crate::pipeline::is_pair(self.pipeline as This) {
+            crate::pairdrawn::drawn(true);
+        }
         if alone {
             crate::meshfence::barrier(list);
         }
