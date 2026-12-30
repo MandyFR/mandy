@@ -331,6 +331,8 @@ pub(crate) struct Counts {
     allowed: AtomicU64,
     /// Programs that were given one that has memory, but was never built: they get the one with nothing in it.
     pub(super) early: AtomicU64,
+    /// Rays traced where the program's table names no structure at all ([`Rays::nameless`]).
+    nameless: AtomicU64,
 }
 
 /// Batches that wait behind the one being freed, at the most.
@@ -790,6 +792,16 @@ impl Rays {
         self.waits.store(waits, Relaxed);
     }
 
+    /// For the log: a program traces and its table names no structure, or it has no such table, so it gets the one with nothing in it. That is
+    /// what the engine asks for. But Radeon cards stopped on such a one ([`far`]), and else nothing says which program had it. The first few are told of, then ever fewer.
+    #[cold]
+    pub(super) fn nameless(&self, who: impl FnOnce() -> String) {
+        let n = self.counts.nameless.fetch_add(1, Relaxed) + 1;
+        if n <= 6 || n.is_power_of_two() {
+            tracing::info!("PC renderer: rays with no structure named for them: {} ({n} so far)", who());
+        }
+    }
+
     /// For people: what lies at an address where no structure's memory begins, and since when.
     pub(super) fn whereabouts(&self, address: u64) -> String {
         if !self.holds(address) {
@@ -928,7 +940,7 @@ impl Rays {
         format!(
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
-             {} sizes asked, {} taken, {} given back, {} without memory; {} times one was named before it was built; at most in a frame since the last line: \
+             {} sizes asked, {} taken, {} given back, {} without memory; {} times one was named before it was built, {} times none was named; at most in a frame since the last line: \
              {} materials (16384 fit), {} new of files; {} frames with as many new ones as may be; {} of the engine's {} MiB counted; \
              the builds work in {} buffers of {} MiB{}",
             n(&c.built),
@@ -951,6 +963,7 @@ impl Rays {
             n(&c.given_back),
             n(&c.refused),
             n(&c.early),
+            n(&c.nameless),
             c.materials.swap(0, Relaxed),
             c.files_new.swap(0, Relaxed),
             n(&c.files_full),

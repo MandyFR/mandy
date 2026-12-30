@@ -482,7 +482,7 @@ fn combined(
     base: Option<Style>,
     base_movie: &'static [u8],
     looks: &[(Option<Style>, &[u8])],
-    driving: &OnceCell<Option<Vec<u8>>>,
+    gameplay: &OnceCell<[Option<Vec<u8>>; 2]>,
     fonts: &OnceCell<Fonts>,
 ) -> &'static [u8] {
     let made_before = |kept: &Kept| {
@@ -500,10 +500,10 @@ fn combined(
             return base_movie;
         }
     }
-    // Prepare the five extra driving caps once, shared by the combined
+    // Prepare the extra caps of the wheel and of the pilot's seat once, shared by the combined
     // movies. On a cache hit no font is opened and no movie is redrawn.
-    let driving = driving.get_or_init(|| {
-        let bound = super::DRIVING_KEYS.get()?;
+    let [driving, pilot] = gameplay.get_or_init(|| [&super::DRIVING_KEYS, &super::PILOT_KEYS].map(|keys| {
+        let bound = keys.get()?;
         if !looks.iter().any(|(style, _)| *style == Some(Style::KeyCaps)) {
             return None;
         }
@@ -511,8 +511,8 @@ fn combined(
         super::draw_key_caps(original, &glyph, &|controls| {
             super::labels_for(Some(bound), controls)
         }).ok()
-    });
-    let (movie, exported) = match with_alternates(base_movie, looks, driving.as_deref()) {
+    }));
+    let (movie, exported) = match with_alternates(base_movie, looks, driving.as_deref(), pilot.as_deref()) {
         Ok(made) => made,
         Err(_) => {
             warn_once(Warning::NoAlternates);
@@ -564,9 +564,9 @@ unsafe fn keep(memory: &InMemory) {
             let own: &'static [u8] = own_movie(original);
             let mut looks: Vec<(Option<Style>, &'static [u8])> = vec![(None, own)];
             looks.extend(redrawn.iter().map(|&(style, movie)| (Some(style), movie)));
-            let driving = OnceCell::new();
+            let gameplay = OnceCell::new();
             for &(base, base_movie) in &looks {
-                served.push((base, combined(original, base, base_movie, &looks, &driving, &fonts)));
+                served.push((base, combined(original, base, base_movie, &looks, &gameplay, &fonts)));
             }
         }
     }
@@ -715,7 +715,7 @@ fn redirected(name: &[u8]) -> Option<&'static [u8]> {
     }
     if let Some(number) = super::cap_number(name) {
         let marker = match pick() {
-            Some(Style::KeyCaps) => super::KeyCapLayout(super::KEY_CAPS.load(Ordering::Relaxed)).marker(number),
+            Some(Style::KeyCaps) => super::KeyCapLayout::shown().marker(number),
             controller => look_index(controller),
         };
         return Some(LOOK_MARKERS[marker]);
