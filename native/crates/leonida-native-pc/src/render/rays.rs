@@ -371,6 +371,8 @@ pub(super) struct Built {
     pub(super) sum: u64,
     /// Made smaller since.
     pub(super) small: bool,
+    /// Of instances: what rays may be traced through. One of geometry is only named by those.
+    pub(super) top: bool,
 }
 
 /// Memory of one structure.
@@ -701,10 +703,26 @@ fn programs(device: &ID3D12Device, card_keeps: bool) -> Result<(ID3D12RootSignat
 
 /// How much a structure takes, a build's own notes, and an update's.
 fn ask(device: &ID3D12Device5, inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS) -> [u64; 3] {
+    answer(device, inputs).map(|n| n.max(1).next_multiple_of(ALIGN))
+}
+
+/// What the engine is told of a structure of geometry the card's driver answered so for: all noughts where it gave no size, which is the engine's own word
+/// for none. Nobody could say how much a build would write there. (No notes are an answer.) (Origin: NOTICE.md.)
+fn of_geometry(answered: [u64; 3]) -> [u64; 3] {
+    if answered[0] != 0 {
+        return answered.map(|n| n.max(1).next_multiple_of(ALIGN));
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::warn!("PC renderer: the driver gives a structure for rays no size; such are not built (said once)"));
+    [0; 3]
+}
+
+/// The driver's own words for [`ask`].
+fn answer(device: &ID3D12Device5, inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS) -> [u64; 3] {
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
     // SAFETY: a description that lives for the call, and our own answer.
     unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(inputs, &mut info) };
-    [info.ResultDataMaxSizeInBytes, info.ScratchDataSizeInBytes, info.UpdateScratchDataSizeInBytes].map(|n| n.max(1).next_multiple_of(ALIGN))
+    [info.ResultDataMaxSizeInBytes, info.ScratchDataSizeInBytes, info.UpdateScratchDataSizeInBytes]
 }
 
 /// A buffer of the card's own memory that builds work in: programs of ours and the builder read some of it and write some at the same time.
@@ -910,7 +928,11 @@ impl Rays {
         // (The builder looks whether an address is there, not where it is.)
         let there = |address: u64| if address != 0 { ALIGN } else { 0 };
         let all: Vec<_> = geometries.iter().map(|g| g.for_builder([there(g.transform()), if g.counts().0 != 0 { ALIGN } else { 0 }, ALIGN], ALIGN)).collect();
-        ask(&self.device, &inputs(of.kind, of.wanted(), if of.kind == TOP { of.count } else { all.len() as u32 }, ALIGN, &all))
+        if of.kind == TOP {
+            ask(&self.device, &inputs(TOP, of.wanted(), of.count, ALIGN, &all))
+        } else {
+            of_geometry(answer(&self.device, &inputs(of.kind, of.wanted(), all.len() as u32, ALIGN, &all)))
+        }
     }
 
     /// The same for a description of the engine's, which takes that much memory and no more. Where none are built those of geometry take nothing: that is the
@@ -1083,6 +1105,12 @@ impl Rays {
             return None;
         }
         self.taken().get(&(address - self.structures.va)).map(|t| (t.len, t.built))
+    }
+
+    /// Whether rays may be traced through what lies there: something was built, and of instances. (An address goes from one structure to the next, and a view
+    /// of the first may still name it. What a card does with one of geometry in its place nobody says.)
+    pub(super) fn traceable(&self, address: u64) -> bool {
+        matches!(self.at(address), Some((_, Some(Built { top: true, .. }))))
     }
 
     /// Work that traces a structure nobody has built yet is left out until it is there. Else it is given [`Self::nothing`], which rays hit nothing

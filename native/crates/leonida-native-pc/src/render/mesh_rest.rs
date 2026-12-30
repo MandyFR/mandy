@@ -54,13 +54,20 @@ impl Recorder {
         self.r.mesh_rest.is_some() && made.plan.stages.first().is_some_and(|s| s.stage == Stage::Mesh)
     }
 
+    /// Whether something comes in front of the next draw behind which no mesh pipeline may stand: barriers, or the card's note of what it is
+    /// ([`stood`]).
+    #[inline]
+    pub(super) fn rests_for_draw(&self) -> bool {
+        self.mesh && (self.tracker.waits() || self.open.as_ref().is_some_and(stood::is_due))
+    }
+
     /// Puts the barriers in front of a draw into the list, and then a mesh pipeline in place that must not stand in front of them.
     #[inline]
     pub(super) fn emit_for_draw(&mut self, list: &ID3D12GraphicsCommandList7, made: &Made) {
-        if self.mesh && self.tracker.waits() {
+        if self.rests_for_draw() {
             self.rest();
         }
-        self.tracker.emit(list);
+        self.emit(list);
         if self.sets_later(made)
             && let Some(state) = made.state()
             && self.state != state.as_raw() as usize
@@ -115,6 +122,76 @@ mod tests {
         let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: size_of::<All>(), pPipelineStateSubobjectStream: (&raw mut all).cast() };
         // SAFETY: a description that is whole while this is asked.
         unsafe { gpu.device.cast::<ID3D12Device2>().unwrap().CreatePipelineState(&desc) }.unwrap()
+    }
+
+    /// What a mesh draw costs whose number of groups the card reads: with none and with one, by itself, with that number as the count of the calls,
+    /// and drawn directly with as many groups as there may be, of which those past the number draw nothing.
+    #[test]
+    #[ignore = "a measurement"]
+    fn what_mesh_draws_cost_whose_groups_the_card_reads() {
+        const EACH: u64 = 4000;
+        const LIMITED: &str = "cbuffer W : register(b0) { uint4 w; }; ByteAddressBuffer most : register(t0); struct V { float4 at : SV_Position; };
+            [RootSignature(\"RootConstants(num32BitConstants=4, b0), SRV(t0), CBV(b5)\")]
+            [outputtopology(\"triangle\")] [numthreads(64, 1, 1)] void main(uint g : SV_GroupID, uint i : SV_GroupIndex, out vertices V v[64], out indices uint3 t[64]) {
+                bool some = g < (w.x ? most.Load(0) : ~0u); SetMeshOutputCounts(some ? 64 : 0, some ? 64 : 0);
+                if (some) { t[i] = uint3(i, (i + 1) & 63, (i + 2) & 63); v[i].at = float4(i & 7, i >> 3, asfloat(w.y), 1); } }";
+        let Some(gpu) = Gpu::get() else { return };
+        let (Some(mesh), Some(colour)) = (compiled("ms_6_5", LIMITED), compiled("ps_6_0", COLOUR)) else { return };
+        // SAFETY: plain creations and lists of our own, run to their end; the buffers hold what the calls read.
+        unsafe {
+            let root: ID3D12RootSignature = gpu.device.CreateRootSignature(0, &mesh).unwrap();
+            let states = [D3D12_CULL_MODE_NONE, D3D12_CULL_MODE_BACK].map(|cull| mesh_pipeline(&gpu, [&mesh, &colour], &root, cull));
+            let argument = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, ..Default::default() };
+            let desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: 12, NumArgumentDescs: 1, pArgumentDescs: &raw const argument, NodeMask: 0 };
+            let mut calls: Option<ID3D12CommandSignature> = None;
+            gpu.device.CreateCommandSignature(&desc, None, &mut calls).unwrap();
+            let calls = calls.unwrap();
+            let numbers = super::super::super::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, EACH * 24, D3D12_RESOURCE_FLAG_NONE);
+            // (The first half says nought, the second one group.)
+            let words: Vec<u8> = (0..EACH * 2).flat_map(|i| [u32::from(i >= EACH), 1, 1]).flat_map(u32::to_le_bytes).collect();
+            gpu.write_buffer(&numbers, 0, &words);
+            let mut queries: Option<ID3D12QueryHeap> = None;
+            gpu.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut queries).unwrap();
+            let (queries, times) = (queries.unwrap(), super::super::super::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_NONE));
+            let rate = gpu.queue.GetTimestampFrequency().unwrap() as f64;
+            // Read by the card, with the count of calls, or this many groups directly.
+            enum How { Read, Counted, Directly(u32) }
+            use How::*;
+            for (what, how) in [("read by the card", Read), ("the same, counted by it", Counted), ("1 directly", Directly(1)), ("16 directly", Directly(16)), ("32 directly", Directly(32)), ("64 directly", Directly(64))] {
+                for one in [0, 1u64] {
+                    let least = [false, true].map(|turns| {
+                        (0..5).fold(f64::MAX, |least, _| {
+                            gpu.run(|l| {
+                                l.SetGraphicsRootSignature(&root);
+                                l.SetPipelineState(&states[0]);
+                                l.SetGraphicsRootConstantBufferView(2, numbers.GetGPUVirtualAddress());
+                                l.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                                for i in 0..EACH {
+                                    let at = (one * EACH + i) * 12;
+                                    if turns {
+                                        l.SetPipelineState(&states[i as usize & 1]);
+                                    }
+                                    l.SetGraphicsRoot32BitConstants(0, 4, [u32::from(matches!(how, Directly(_))), i as u32, 0, 0].as_ptr().cast(), 0);
+                                    l.SetGraphicsRootShaderResourceView(1, numbers.GetGPUVirtualAddress() + at);
+                                    match how {
+                                        Read => l.ExecuteIndirect(&calls, 1, &numbers, at, None, 0),
+                                        Counted => l.ExecuteIndirect(&calls, 1, &numbers, at, &numbers, at),
+                                        Directly(groups) => l.DispatchMesh(groups, 1, 1),
+                                    }
+                                }
+                                l.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                                l.ResolveQueryData(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &times, 0);
+                            });
+                            let t: Vec<u64> = gpu.read_buffer(&times, 0, 16).chunks(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
+                            least.min((t[1] - t[0]) as f64 / rate * 1e6 / EACH as f64)
+                        })
+                    });
+                    println!("  {:7.3} us, {:7.3} with another state before each: {what}, {one} in the number", least[0], least[1]);
+                }
+            }
+        }
+        let said = gpu.complaints();
+        println!("{} complaints{}", said.len(), said.first().map_or(String::new(), |s| format!(": {s}")));
     }
 
     /// What this process has of the card's memory and of what the card uses beside it.
@@ -218,7 +295,27 @@ mod tests {
                 };
                 l.BuildRaytracingAccelerationStructure(&desc, None);
             };
-            let kinds: [Kind; 19] = [
+            // (Runs of numbers a buffer holds, as the title's culling writes them.)
+            let calls = |kind, stride| {
+                let one = D3D12_INDIRECT_ARGUMENT_DESC { Type: kind, ..Default::default() };
+                let desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: stride, NumArgumentDescs: 1, pArgumentDescs: &raw const one, NodeMask: 0 };
+                let mut made: Option<ID3D12CommandSignature> = None;
+                gpu.device.CreateCommandSignature(&desc, None, &mut made).unwrap();
+                made.unwrap()
+            };
+            let (meshes, groups) = (calls(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, 12), calls(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, 12));
+            let runs = |l: &ID3D12GraphicsCommandList7, of: &ID3D12CommandSignature, most: u32, counted: bool, n: u32| {
+                l.ExecuteIndirect(of, most, &to, u64::from(n % 256) * 12, counted.then_some(&to), if counted { 32 << 10 } else { 0 });
+            };
+            let kinds: [Kind; 27] = [
+                ("mesh runs of one", &|l, n| { word(l, n); runs(l, &meshes, 1, false, n) }),
+                ("mesh runs of one, constants too, each with the plain one behind it", &|l, n| { l.SetPipelineState(&a); full(l, n); runs(l, &meshes, 1, false, n); l.SetPipelineState(&plain) }),
+                ("mesh runs of one, counted", &|l, n| { word(l, n); runs(l, &meshes, 1, true, n) }),
+                ("mesh runs of up to 64, counted", &|l, n| { word(l, n); runs(l, &meshes, 64, true, n) }),
+                ("mesh runs of up to 1024, counted", &|l, n| { word(l, n); runs(l, &meshes, 1024, true, n) }),
+                ("a dispatch, a wait and a mesh run in turn", &|l, n| { l.SetPipelineState(&work); l.SetComputeRoot32BitConstants(0, 4, [n; 4].as_ptr().cast(), 0); l.Dispatch(1, 1, 1); wait(l); l.SetPipelineState(&a); full(l, n); runs(l, &meshes, 1, false, n); l.SetPipelineState(&plain) }),
+                ("runs of one dispatch", &|l, n| { l.SetComputeRoot32BitConstants(0, 4, [n; 4].as_ptr().cast(), 0); runs(l, &groups, 1, false, n) }),
+                ("runs of up to 64 dispatches, counted", &|l, n| { l.SetComputeRoot32BitConstants(0, 4, [n; 4].as_ptr().cast(), 0); runs(l, &groups, 64, true, n) }),
                 ("clears of a colour", &|l, n| l.ClearRenderTargetView(colours_at, &[n as f32, 0.0, 0.0, 1.0], None)),
                 ("clears of a depth", &|l, n| l.ClearDepthStencilView(depth_at, D3D12_CLEAR_FLAG_DEPTH, (n % 2) as f32, 0, None)),
                 ("copies of textures", &|l, _| l.CopyTextureRegion(&into, 0, 0, 0, &from, None)),

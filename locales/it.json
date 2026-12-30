@@ -1213,6 +1213,7 @@
         "status.neural_no_dll": "Manca nvngx_dlssnr.dll: scaricala nel launcher, Settings › Image › DLSS 5, poi riavvia il gioco.",
         "status.neural_no_room": "In attesa di memoria grafica: ora ce n'è troppo poca, nuovo tentativo ogni pochi secondi.",
         "status.neural_off": "Disattivato.",
+        "status.neural_generation": "In attesa: su questa scheda non funziona con la generazione di fotogrammi oltre 2x. Scegli 2x o meno.",
         "status.neural_paused": "In pausa: la memoria della scheda è piena. Riprende dopo {0} fotogrammi di fila con spazio.",
         "status.path_tracing_changed": "Path tracing impossibile: una mod o un altro programma ha cambiato il gioco.",
         "status.path_tracing_no_rays": "Path tracing impossibile: la scheda non traccia raggi, o il ray tracing è disattivato.",

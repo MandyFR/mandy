@@ -256,7 +256,9 @@ fn a_frames_constants_are_those_of_our_own_way() {
     assert_eq!(constants(&Said { vectors_scale: [0.0; 2], ..said }, &now, None).mvec_scale, [1.0 / 1280.0, 1.0 / 720.0]);
     // Nothing before it, or the engine says so.
     assert_eq!(constants(&said, &now, None).reset, abi::TRUE);
-    assert_eq!(constants(&Said { reset: true, ..said }, &now, Some(&before)).reset, abi::TRUE);
+    let cut = constants(&Said { reset: true, ..said }, &now, Some(&before));
+    assert_eq!(cut.reset, abi::TRUE);
+    assert_eq!([cut.clip_to_prev_clip, cut.prev_clip_to_clip], [single(&now.to(&now)); 2], "no way from where the camera was before the cut");
 }
 
 #[test]

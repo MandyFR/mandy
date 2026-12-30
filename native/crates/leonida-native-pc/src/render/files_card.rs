@@ -1979,7 +1979,7 @@ impl Card {
         unsafe {
             stood::aside_given(own, Aside::Textures);
             self.queue.ExecuteCommandLists(&[Some(list)]);
-            self.queue.Signal(&self.fence, *sent + 1).map_err(|e| SubmitError::Submitted(err("the files' signal")(e)))?;
+            crate::d3d::signal(&self.queue, &self.fence, *sent + 1).map_err(|e| SubmitError::Submitted(err("the files' signal")(e)))?;
         }
         *sent += 1;
         self.counts.lists.fetch_add(1, Relaxed);

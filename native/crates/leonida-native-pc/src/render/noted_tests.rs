@@ -215,7 +215,11 @@ impl ID3D12GraphicsCommandList1_Impl for Told_Impl {
     }
 }
 impl ID3D12GraphicsCommandList2_Impl for Told_Impl {
-    no! { WriteBufferImmediate(n: u32, p: *const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER, m: *const D3D12_WRITEBUFFERIMMEDIATE_MODE); }
+    fn WriteBufferImmediate(&self, n: u32, all: *const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER, modes: *const D3D12_WRITEBUFFERIMMEDIATE_MODE) {
+        // SAFETY: what the list was given: so many of each. (A mark has four bytes behind it that are nobody's.)
+        let all = unsafe { std::slice::from_raw_parts(all, n as usize).iter().zip(std::slice::from_raw_parts(modes, n as usize)) };
+        self.is(all.fold("marks".into(), |text, (w, mode)| format!("{text} {:x}={:x} as {}", w.Dest, w.Value, mode.0)));
+    }
 }
 impl ID3D12GraphicsCommandList3_Impl for Told_Impl {
     no! { SetProtectedResourceSession(s: Ref<ID3D12ProtectedResourceSession>); }

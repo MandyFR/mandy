@@ -2453,3 +2453,85 @@ fn a_place_is_not_shared_by_a_view_that_differs_and_one_that_does_not_on_an_amd_
     }
     assert_eq!(on(None, &[false, true]), (2, 1), "as before on the others");
 }
+
+/// A pixel program with `discard`s in the ways the lowering leaves them, and what [`Module::kills_by_depth`] makes of it: whether it did, the
+/// `discard`s there are then, and for each way out the depth it writes: `Some(true)` nought, `Some(false)` one chosen by what was met, `None` its own.
+fn by_depth(kind: &str) -> (bool, usize, Vec<Option<bool>>) {
+    let mut s = Shader::new(true);
+    let (void, f32t) = (s.t.void, s.t.f32);
+    let b = s.entry;
+    let (undef, k0, c0) = (s.m.undef(s.t.i32), s.m.i32(0), s.m.i8(0));
+    let x = s.op(b, "loadInput.f32", Attr::ReadNone, f32t, 4, &[k0, k0, c0, undef]);
+    let nought = s.m.f32(0);
+    let low = s.m.cmp(b, pred::OLT, x, nought);
+    let kill = |s: &mut Shader, b: usize, when: V| s.op(b, "discard", Attr::NoUnwind, void, 82, &[when]);
+    let yes = s.m.bool(true);
+    let (left, right) = (s.m.new_block(), s.m.new_block());
+    match kind {
+        "none" => {}
+        "straight" | "stores" => {
+            kill(&mut s, b, low);
+            kill(&mut s, b, low);
+        }
+        "one way" => {
+            kill(&mut s, left, yes);
+        }
+        "a side" => {
+            kill(&mut s, left, low);
+        }
+        "a round" => {
+            kill(&mut s, left, low);
+        }
+        other => panic!("{other}"),
+    }
+    if kind == "stores" {
+        let (view, m1, k4) = (s.root_uav_handle(1), s.m.i8(1), s.m.i32(4));
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[view, k0, undef, k4, undef, undef, undef, m1, k4]);
+    }
+    match kind {
+        "one way" => {
+            s.m.terminate(b, Term::CondBr(low, left, right));
+            s.m.terminate(left, Term::Ret);
+        }
+        "a side" => {
+            s.m.terminate(b, Term::CondBr(low, left, right));
+            s.m.terminate(left, Term::Br(right));
+        }
+        "a round" => {
+            s.m.terminate(b, Term::Br(left));
+            s.m.terminate(left, Term::CondBr(low, left, right));
+        }
+        _ => {
+            s.m.terminate(b, Term::Br(right));
+            s.m.terminate(left, Term::Ret);
+        }
+    }
+    s.m.terminate(right, Term::Ret);
+    let done = s.m.kills_by_depth(0, 3);
+    let reached = s.m.reached();
+    let mut depths = Vec::new();
+    for (_, block) in s.m.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
+        for &i in &block.body {
+            let Op::Call(f, args) = &s.m.insts[i as usize].op else { continue };
+            if s.m.funcs[*f as usize].name == "dx.op.storeOutput.f32" {
+                assert_eq!(s.m.int_value(args[1]), Some(3));
+                depths.push(match s.m.op_of(args[4]) {
+                    None => Some(true),
+                    Some(Op::Select(..)) => Some(false),
+                    Some(_) => None,
+                });
+            }
+        }
+    }
+    (done, s.m.kills(), depths)
+}
+
+#[test]
+fn pixels_are_left_out_by_their_depth_where_every_way_out_knows() {
+    assert_eq!(by_depth("straight"), (true, 0, vec![Some(false)]));
+    assert_eq!(by_depth("one way"), (true, 0, vec![Some(true), None]));
+    assert_eq!(by_depth("none"), (false, 0, vec![]));
+    assert_eq!(by_depth("stores"), (false, 2, vec![]));
+    assert_eq!(by_depth("a side"), (false, 1, vec![]));
+    assert_eq!(by_depth("a round"), (false, 1, vec![]));
+}

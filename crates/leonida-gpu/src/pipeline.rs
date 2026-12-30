@@ -699,6 +699,8 @@ struct Pipeline {
     quad: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
+    /// The pair whose first draw the log tells of ([`crate::pairdrawn`]).
+    pair: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -780,6 +782,12 @@ pub(crate) fn may_go_without(this: This, may_skip: impl FnOnce() -> bool) -> boo
 /// The hashes of `this`'s programs, one a stage. Not for none.
 pub(crate) fn hashes<'a>(this: This) -> impl Iterator<Item = &'a str> {
     pipeline(this).shaders.iter().map(|shader| shader.hash.as_str())
+}
+
+/// Whether `this` is the pair whose first draw the log tells of ([`crate::pairdrawn`]).
+#[inline]
+pub(crate) fn is_pair(this: This) -> bool {
+    !this.is_null() && pipeline(this).pair
 }
 
 /// The pixel program of `this`, if it has one: its hash and the console's container. None for none.
@@ -1032,6 +1040,7 @@ fn title_pipeline_for_test(host: Arc<make::Pending>) -> This {
         host,
         quad: OnceLock::new(),
         builder: false,
+        pair: false,
         shaders: Vec::new(),
         bound: std::sync::atomic::AtomicBool::new(false),
     }));
@@ -1048,6 +1057,7 @@ pub(crate) fn title_pipeline_of_a_pixel_program_for_test(key: &str, hash: &str, 
         host: make::refused_with_a_depth_test(key, nearer_wins),
         quad: OnceLock::new(),
         builder: false,
+        pair: false,
         shaders: vec![Arc::new(Shader {
             stage: "pixel",
             hash: hash.to_owned(),
@@ -1177,12 +1187,14 @@ fn hand_out(
         make::created(host)
     };
     let quad = OnceLock::new();
+    let pair = crate::pairdrawn::is_pair(shaders.iter().map(|s| (s.stage, s.hash.as_str())));
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
         host,
         quad,
         builder,
+        pair,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

@@ -1748,6 +1748,39 @@ mod gpu {
             );
         }
 
+        /// `LEONIDA_MEDIAN_BITS`: an Intel card's median is chosen by its bits, still so behind the clean-up, and gives what the other gives,
+        /// one that is no number in any place included.
+        #[test]
+        fn a_median_chosen_by_its_bits_is_the_same_median() {
+            use crate::emit::amd::{MEDIAN_BITS, TEST_HOST_INTEL};
+            if MEDIAN_BITS.asked().is_some() {
+                return; // (its switch set where the tests run)
+            }
+            let body = vop3_med3(0, vgpr(1), vgpr(2), vgpr(3));
+            let on = |intel| {
+                TEST_HOST_INTEL.set(Some(intel));
+                let shader = with_float_bits(0, || build_valu_cs(&body));
+                TEST_HOST_INTEL.set(None);
+                shader
+            };
+            let (floats, bits) = (on(false), on(true));
+            assert_ne!(floats.dxil, bits.dxil, "the clean-up made the other of it again");
+            let mut cases = Vec::new();
+            for &a in &EDGE_F32 {
+                for &b in &EDGE_F32 {
+                    cases.extend(EDGE_F32.map(|c| [a, b, c, 0]));
+                }
+            }
+            let mut were = Vec::new();
+            run_cases(&floats, &cases, |label, case, got| were.push((label.to_owned(), case, got)));
+            let mut were = were.into_iter();
+            run_cases(&bits, &cases, |label, case, got| {
+                let (backend, of, was) = were.next().expect("as many");
+                assert_eq!((backend.as_str(), of), (label, case));
+                assert!(bits_match_nan_aware(got, was), "{label} {case:08x?}: {got:#010x}, and {was:#010x} between floats");
+            });
+        }
+
         #[test]
         fn fmax_fmin_bit0_matches_baseline_across_edge_cases() {
             let mut cases = Vec::new();

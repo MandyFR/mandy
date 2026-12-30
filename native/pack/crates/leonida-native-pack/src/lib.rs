@@ -107,7 +107,7 @@ pub struct Made {
     pub code: Vec<u8>,
     /// It is one we wrote.
     pub ours: bool,
-    /// Its form: [`USUAL`], [`JOINED`], [`PLAIN`], [`PACKED`] or [`WOVEN`].
+    /// Its form: [`USUAL`], [`JOINED`], [`PLAIN`], [`PACKED`], [`WOVEN`] or [`BY_DEPTH`].
     pub form: u8,
 }
 
@@ -126,6 +126,18 @@ pub const PACKED: u8 = 4;
 /// A mesh program whose threads each take several of the console's lanes ([`LANES`]), in a file of its own ([`make_woven`]). With what it binds, as a
 /// packed one.
 pub const WOVEN: u8 = 5;
+
+/// A pixel program that leaves pixels out by their depth and not by `discard` (`emit::with_kills_by_depth`), for RX 7000 cards: one of [`STOPPED`]. Its
+/// code alone, as a plain one; the renderer takes it for pipelines whose test of the depth allows it (`render/by_depth.rs`).
+pub const BY_DEPTH: u8 = 6;
+
+/// The pixel programs RX 7000 cards were seen to stop in for good, in players' reports. All leave pixels out for the change between two levels of
+/// detail. (Origin: native/NOTICE.md.)
+#[rustfmt::skip]
+const STOPPED: [u64; 7] = [
+    0x271a_87c5_4ac6_48a5, 0x6590_393e_d93f_f071, 0xa565_0efa_ef27_41c6, 0xb564_0b10_7548_3a54,
+    0xd42a_2d8a_9d2c_954a, 0xee78_da68_6236_4ddd, 0xf581_07b1_01e6_80fb,
+];
 
 /// The mesh programs that gain by it on NVIDIA's cards, and how many lanes a thread takes (`emit::with_mesh_lanes`). Such a card runs a group 32
 /// lanes at a time. In the usual form 32 threads go round the program four times, and each round waits for its own reads; with four lanes in a
@@ -187,6 +199,8 @@ pub struct Went {
     pub packed: usize,
     /// Forms with several lanes in a thread.
     pub woven: usize,
+    /// Forms that leave pixels out by their depth.
+    pub by_depth: usize,
     /// Of all, those a start before this one had made.
     pub kept: usize,
     /// Of all, those the pack of the version before had, which come out the same.
@@ -354,21 +368,23 @@ const WIDE: [u64; 14] = [
     0x46cb_8297_277a_177f, 0x4763_1473_3171_7b20,
 ];
 
-/// Ours of the lamps' shadows, the reflections and the indirect light that were put right with number 6 of the pack, as the usual engine has had them:
+/// Ours of the lamps' shadows and the indirect light that were put right with number 6 of the pack, as the usual engine has had them:
 /// * the traces at a quarter and at an eighth of the rays, whose tiles take their figures from all their lanes (the renderer has these two of its own
 ///   as well, `render/renewed.rs`; a pack's run where the player wants those);
 /// * the trace for every other pixel, whose group waits for what its lanes write for each other;
 /// * the shadows of the distant lights, of which each lane lists all that meet the group's pixels itself;
-/// * the one that says which pixels get a ray of the reflections, whose noise goes by the whole number of the frame;
 /// * the one that gathers the indirect light over the frames, which it does at the lowest setting too.
-const LIGHTS: [u64; 6] = [
-    0x0e64_f14f_ae06_0d04, 0x96cc_b14e_f981_fd85, 0x559d_9f01_84e1_5fe3, 0xb0f7_1128_0e29_8008, 0xf0c9_1b4d_2578_f5bf, 0x34fb_51b8_a031_2e82,
+const LIGHTS: [u64; 5] = [
+    0x0e64_f14f_ae06_0d04, 0x96cc_b14e_f981_fd85, 0x559d_9f01_84e1_5fe3, 0xb0f7_1128_0e29_8008, 0x34fb_51b8_a031_2e82,
 ];
 
 /// The programs with a place in the heap that they keep within 16 bits themselves and all lanes have together: painted weapons among them. On AMD's cards
 /// alone they cut it to those again behind the first lane's read, since number 6 (`views_of_the_first_lane` of the converter; these are all that a count
 /// over the packs of the three kinds of such cards found). On all others they are made anew and come out as they were.
 const SHORT_PLACES: [u64; 3] = [0x0125_0e3b_d6a6_fb99, 0x0c99_5954_a349_7528, 0x1ab9_a55b_284f_f72c];
+
+/// The overhead cables in the sun's shadow maps: thicker than the title has them ("the overhead cables' sun shadows" in the converter's `by_hash/code.rs`).
+const CABLE_SHADOWS: [u64; 3] = [0x7eef_b872_d56b_b1d8, 0x86d0_6db8_8ef2_7ba7, 0x926e_9592_2941_5c17];
 
 /// The programs the converter makes otherwise with each number of the pack, the oldest first (`PACK_IS` of `apps/game/src/play.rs`, where each number says
 /// why). A pack of an earlier number has all others as they are now, and the next one takes them from it ([`Before`]): so a number may stand here only if
@@ -379,7 +395,7 @@ const CHANGED: &[(u32, fn(u64) -> bool)] = &[
     (5, |h| emit::has_thirds(h) || emit::halves_meet(h) || h == PANES || WHOLE_WAVES.contains(&h) || WIDE.contains(&h)),
     // (On NVIDIA's cards the mesh programs, too, and on Intel's what counts in the title's buffers of a format: told from the program, [`meshes`],
     // [`counted_typed_now`].)
-    (6, |h| h == RAIN || h == WATER_RESOLVED || LIGHTS.contains(&h) || SHORT_PLACES.contains(&h)),
+    (6, |h| h == RAIN || h == WATER_RESOLVED || LIGHTS.contains(&h) || SHORT_PLACES.contains(&h) || CABLE_SHADOWS.contains(&h)),
 ];
 
 /// Whether what changed since number `since` is known: every number behind it is in [`CHANGED`], and it is none of a later version.
@@ -544,6 +560,32 @@ fn plain(hash: u64, container: &[u8], usual: &Made) -> Result<Made, Missing> {
         Ok(Made { hash, stage: usual.stage, bindings: Vec::new(), code: host.dxil, ours: false, form: PLAIN })
     };
     made().map_err(|why| Missing { hash, stage: Some(usual.stage), why })
+}
+
+/// The forms of pixel program `hash` that leave pixels out by their depth, whose usual ones are `usual`: none where it leaves none out (the quad mask
+/// aside), or cannot be made so.
+fn by_depth(hash: u64, container: &[u8], usual: &[&Made]) -> Vec<Result<Made, Missing>> {
+    let made = |usual: &Made| -> Result<Option<Made>, String> {
+        let native = guarded(|| native(container))?;
+        let quad = usual.stage == Stage::Quad;
+        let translate = || by_program(hash, || bound(true, || if quad { emit::translate_quad_masked(container) } else { emit::translate(container) }));
+        let Some(host) = guarded(|| Ok(emit::with_kills_by_depth(translate)))? else { return Ok(None) };
+        let host = host.map_err(|e| e.to_string())?;
+        if bindings::written(&host, &native, &[])? != usual.bindings {
+            return Err("its form by the depth binds something else".to_owned());
+        }
+        Ok(Some(Made { hash, stage: usual.stage, bindings: Vec::new(), code: host.dxil, ours: false, form: BY_DEPTH }))
+    };
+    let mut out = Vec::new();
+    // (The one without the quad mask first: it says whether there is anything to do.)
+    for stage in [Stage::Pixel, Stage::Quad] {
+        let Some(usual) = usual.iter().find(|m| m.stage == stage) else { break };
+        match made(usual).transpose() {
+            Some(made) => out.push(made.map_err(|why| Missing { hash, stage: Some(stage), why })),
+            None => break,
+        }
+    }
+    out
 }
 
 /// The packed forms of the mesh or pixel program of `container`; none where it is no such program, or one of ours runs in its place. A mesh program
@@ -808,7 +850,7 @@ impl Pack {
                 break;
             }
             (at, whole) = (at + size, whole + ENTRY);
-            // (Pairs are made again: they are numbered in one go. So are the few plain forms.)
+            // (Pairs are made again: they are numbered in one go. So are the few plain forms and those by the depth.)
             if key.2 == USUAL {
                 list.insert(key, entry);
             }
@@ -961,6 +1003,7 @@ impl State<'_> {
         self.went.plain += usize::from(m.form == PLAIN);
         self.went.packed += usize::from(m.form == PACKED);
         self.went.woven += usize::from(m.form == WOVEN);
+        self.went.by_depth += usize::from(m.form == BY_DEPTH);
         self.went.ours += usize::from(m.ours);
         self.went.kept += usize::from(is_kept);
     }
@@ -1039,6 +1082,7 @@ pub fn make<C: AsRef<[u8]> + Sync>(
             anew_here = meshes(&containers, threads).map_err(of)?;
         }
         anew_here.extend(counted_typed_now(&containers, threads).map_err(of)?);
+        anew_here.extend(containers.iter().map(|c| c.0).filter(|&hash| emit::joins_additions(hash) || emit::whole_waves(hash)));
         if before.since < 4 {
             anew_here.extend(asked_once_now(&containers, threads).map_err(of)?);
         }
@@ -1175,6 +1219,11 @@ fn make_of<C: AsRef<[u8]> + Sync>(
         let plain = good().next().filter(|m| !m.ours && refused.contains(&hash)).map(|m| checked(plain(hash, container, m), check));
         let first = good().next().filter(|m| !m.ours && m.form == USUAL);
         let pixel = first.filter(|m| m.stage == Stage::Pixel);
+        let depths: Vec<_> = if pixel.is_some() && card.rdna3 && STOPPED.contains(&hash) {
+            by_depth(hash, container, &good().collect::<Vec<_>>()).into_iter().map(|m| checked(m, check)).collect()
+        } else {
+            Vec::new()
+        };
         let large = first.is_some_and(|m| m.stage == Stage::Mesh) && too_much(container).unwrap_or(false);
         let whole = (large || pixel.is_some()).then(|| {
             let declares = guarded(|| handed::declared(container, large).map_err(|e| e.to_string()))?;
@@ -1189,7 +1238,7 @@ fn make_of<C: AsRef<[u8]> + Sync>(
         }
         state.went.taken += taken_of_it;
         made.into_iter().for_each(|m| state.add(m, is_kept));
-        plain.into_iter().for_each(|m| state.add(m, false));
+        plain.into_iter().chain(depths).for_each(|m| state.add(m, false));
     };
     let mut all = each(containers.len(), threads, &program, &|done| tell(done as u64, total));
 
@@ -1235,6 +1284,11 @@ mod tests {
             assert_eq!(no.parse::<Card>(), Err(()), "{no}");
         }
         assert_eq!(Card { rdna2: true, rays: false, ..AMDS }.to_string(), "amd-64-rdna2-without-rays");
+    }
+
+    #[test]
+    fn a_program_that_stops_a_card_is_listed_once_and_none_of_ours() {
+        assert!(STOPPED.is_sorted_by(|a, b| a < b) && !STOPPED.iter().any(|&hash| ours::has(hash)));
     }
 
     #[test]

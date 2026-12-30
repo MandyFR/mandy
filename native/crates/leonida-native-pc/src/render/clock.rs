@@ -237,22 +237,25 @@ static CLOCK: OnceLock<Option<Clock>> = OnceLock::new();
 static ON: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
-    static OWN: RefCell<Option<(&'static Clock, Open)>> = const { RefCell::new(None) };
+    static OWN: RefCell<Option<(Option<&'static Clock>, Open)>> = const { RefCell::new(None) };
 }
 
-/// Runs `f`, which records a list of our own into `open`: what it does counts by its parts ([`part`]).
+/// Runs `f`, which records a list of our own into `open`: what it does counts by its parts ([`part`]), and the card notes them ([`super::stood`]).
 pub(crate) fn parts(clock: Option<&'static Clock>, open: &mut Open, f: impl FnOnce()) {
-    let Some(clock) = clock else { return f() };
-    let lent = Open { list: open.list.clone(), number: open.number, name: open.name, marks: std::mem::take(&mut open.marks), crumbs: Vec::new(), stood: Default::default() };
+    let lent = Open { list: open.list.clone(), number: open.number, name: open.name, marks: std::mem::take(&mut open.marks), crumbs: Vec::new(), stood: std::mem::take(&mut open.stood) };
     OWN.set(Some((clock, lent)));
     f();
-    open.marks = OWN.take().map_or_else(Vec::new, |(_, lent)| lent.marks);
+    if let Some((_, lent)) = OWN.take() {
+        (open.marks, open.stood) = (lent.marks, lent.stood);
+    }
 }
 
 /// What this thread records from here on into a list of our own is this part of it. (Anywhere else it says nothing.)
 pub(crate) fn part(name: &'static str) {
     OWN.with_borrow_mut(|own| {
-        if let Some((clock, open)) = own {
+        let Some((clock, open)) = own else { return };
+        super::stood::part(open, name);
+        if let Some(clock) = clock {
             let kind = name.bytes().fold(0xcbf2_9ce4_8422_2325, |sum: u64, b| (sum ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
             clock.mark(open, kind, || format!("our own: {name}"));
         }
@@ -294,6 +297,11 @@ pub(crate) fn running() -> Option<&'static Clock> {
 
 fn there() -> Option<&'static Clock> {
     CLOCK.get()?.as_ref()
+}
+
+/// Whether [`closes`] has the card's times read back at the end of this list.
+pub(crate) fn is_told(open: &Open) -> bool {
+    !open.marks.is_empty() && there().is_some()
 }
 
 /// The list is closed next. (The frames that are looked at may be over since it was begun.)

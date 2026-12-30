@@ -288,18 +288,23 @@ mod watch {
 
     /// # Safety
     /// As for [`over`], a queue.
-    pub(super) unsafe fn fails(queue: *mut c_void) {
+    pub(super) unsafe fn fails(queue: *mut c_void, many: u32) {
         const SIGNAL: usize = offset_of!(QueueTable, Signal) / 8;
         thread_local! {
             static OWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+            static LEFT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         }
         unsafe extern "system" fn signal(queue: *mut c_void, _fence: *mut c_void, _value: u64) -> HRESULT {
-            unsafe { *queue.cast::<usize>() = OWN.get() };
+            LEFT.set(LEFT.get() - 1);
+            if LEFT.get() == 0 {
+                unsafe { *queue.cast::<usize>() = OWN.get() };
+            }
             windows::Win32::Foundation::E_FAIL
         }
         unsafe {
             let at = queue.cast::<usize>();
             OWN.set(*at);
+            LEFT.set(many);
             let mut table = std::ptr::read_volatile(*at as *const Table);
             table[SIGNAL] = signal as *const () as usize;
             *at = std::ptr::from_ref(Box::leak(Box::new(table))) as usize;
@@ -330,10 +335,11 @@ mod watch {
     }
 }
 
-/// Has the queue's next signal fail, as where the device goes between a list and its signal: that one alone, and the queue never hears of it.
+/// Has the queue's next signal fail and so the second try at it, as where the device goes between a list and its signal: those two alone, and the queue never
+/// hears of them.
 pub(super) fn next_signal_fails(queue: &ID3D12CommandQueue) {
     // SAFETY: a live queue.
-    unsafe { watch::fails(queue.as_raw()) };
+    unsafe { watch::fails(queue.as_raw(), 2) };
 }
 
 /// Every call is heard once and in its order, also behind the list's end and in its next run, and the list does it all the same.

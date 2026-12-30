@@ -227,6 +227,12 @@ impl Pipe {
 }
 
 impl Roots {
+    /// Tables at these root parameters (0xff: none), without layouts.
+    #[cfg(test)]
+    pub(crate) fn at(slots: [u8; 4]) -> Roots {
+        Roots { slots: u32::from_le_bytes(slots), ..Default::default() }
+    }
+
     pub(crate) fn layout(&self, i: usize) -> Option<TableLayout> {
         (self.tables[i].0 != 0).then_some(TableLayout(self.tables[i].0))
     }
