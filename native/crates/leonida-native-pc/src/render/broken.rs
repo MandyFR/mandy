@@ -224,8 +224,7 @@ impl InHand {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use windows::Win32::Graphics::Direct3D12::{ID3D12Device2, ID3D12Device5};
-    use windows::core::Interface as _;
+    use windows::Win32::Graphics::Direct3D12::ID3D12Device2;
 
     use super::*;
     use crate::render::compiled::tests::folder;
@@ -285,8 +284,7 @@ pub(super) mod tests {
         if all.split(',').any(|hash| !hash.is_empty() && of.contains(hash.trim_end_matches('?')) && (!hash.ends_with('?') || first())) {
             // (So that the others have begun with something, too.)
             std::thread::sleep(std::time::Duration::from_millis(100));
-            // SAFETY: Direct3D's own way to try this: this device is gone, and nobody else's.
-            unsafe { device.cast::<ID3D12Device5>().expect("a newer device").RemoveDevice() };
+            crate::render::testgpu::take_away(device);
         }
     }
 

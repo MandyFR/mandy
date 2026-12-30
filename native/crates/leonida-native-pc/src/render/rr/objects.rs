@@ -114,6 +114,12 @@ pub(super) fn pair(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, eye
     })
 }
 
+/// What the programs wrote for [`super::motion`], for tests.
+#[cfg(test)]
+pub(super) fn written() -> ID3D12Resource {
+    held(&STORE).as_ref().expect("a store").buffers[2].clone()
+}
+
 /// Where what the rays hit is on the card, for the rays `whose` tells of: three words for each point of a picture of this size. `None`: nobody said,
 /// or no instances were kept.
 pub(super) fn hits(r: &Renderer, whose: &Tex, render: [u32; 2]) -> Option<u64> {

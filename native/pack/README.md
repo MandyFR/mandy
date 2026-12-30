@@ -159,6 +159,8 @@ for AMD's cards (`emit::set_radeon`, all of it an earlier port's, see `NOTICE.md
 
 * a pixel program reads a place that is the same for all its lanes of the first one, and bounds it after that (`views_of_the_first_lane`). It is the
   last thing done to a program, because the clean-up before it takes such reads away as needless;
+* since version 6 a place that the program itself keeps within 16 bits is cut to them again between that read and that bound: on an RX 9070 XT it is said to
+  come back with bits above them, the bound then opened the heap's last view, and painted weapons were grey. Three programs;
 * no lane asks its quad whether it goes on past a kill: on RX 6000 cards killed lanes leave there, on later ones all go on, and what the killed ones
   write is thrown away;
 * what the threads of a group hand each other through a view behind a barrier is coherent for the whole card;

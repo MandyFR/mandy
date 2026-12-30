@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::core::{Interface, PCSTR};
 
 use super::queues::Queue;
-use super::{crash, crawl, cvv, driver_profile, ours, renewed, sampler_places, streamline};
+use super::{abilities, crash, crawl, cvv, driver_profile, ours, renewed, sampler_places, streamline};
 use crate::d3d::err;
 
 /// What this renderer cannot do without, as far as a device says it can.
@@ -602,8 +602,15 @@ pub struct Enough {
     pub passed: Vec<String>,
 }
 
-/// The card this renderer would draw with, or what each of this PC's lacks. Nothing stays of the devices it asks.
-pub fn enough() -> Result<Enough, String> {
+/// The version of the card's driver, as Windows has it.
+fn driver_of(card: &IDXGIAdapter1) -> Option<u64> {
+    // SAFETY: a plain query.
+    unsafe { card.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok().map(|v| v as u64)
+}
+
+/// The card this renderer would draw with, or what each of this PC's lacks. Nothing stays of the devices it asks. `say` is told what each that is asked can
+/// do, before it is judged: one that is not enough lacks more than it is refused for, as a rule.
+pub fn enough(say: impl Fn(&str)) -> Result<Enough, String> {
     cvv::ask_windows();
     let mut refused = Vec::new();
     for (card, said) in in_turn()? {
@@ -615,6 +622,7 @@ pub fn enough() -> Result<Enough, String> {
                 continue;
             }
         };
+        say(&format!("{name}: {}", abilities::line_of(&device, driver_of(&card))));
         let can = Can::of(&device, said.VendorId);
         let lacks = can.lacks();
         if lacks.is_empty() {
@@ -665,12 +673,13 @@ pub(super) fn make() -> Result<(), String> {
                 continue;
             }
         };
-        // SAFETY: a plain query.
-        let driver = unsafe { card.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0) as u64;
+        let known = driver_of(&card);
+        let driver = known.unwrap_or(0);
         let version = (0..4).rev().map(|i| (driver >> (16 * i) & 0xffff).to_string()).collect::<Vec<_>>().join(".");
         crawl::before(&name, &version, said.VendorId);
         let can = Can::of(&device, said.VendorId);
         crawl::chosen(can.in_place);
+        tracing::info!("PC renderer: {name}: {}", abilities::line_of(&device, known));
         let lacks = can.lacks();
         if !lacks.is_empty() {
             refused.push(format!("{name} does not have {}", lacks.join(", ")));
@@ -872,6 +881,19 @@ mod tests {
         let said = |object, slot| kind(&format!("ID3D12Device::CreateView: Resource (0x{object:016X}:'window {object:#x}') in slot {slot} is no 2D texture"));
         assert_eq!(said(0x255_B8B8_5D10_u64, 7), said(0x9, 341_573));
         assert_ne!(said(9, 7), kind("ID3D12Device::CreateView: Resource (0x9:'window 0x9') in slot 7 is no 3D texture"));
+    }
+
+    /// No card is judged before the log has what it can do ([`abilities`]), and none has it twice.
+    #[test]
+    fn what_a_card_can_do_is_said_before_it_is_judged() {
+        let source = include_str!("card.rs").replace("\r\n", "\n");
+        for (function, says) in [("\npub fn enough(", "say(&format!("), ("\npub(super) fn make(", "tracing::info!(\"PC renderer: {name}: {}\"")] {
+            let from = source.find(function).expect("a function");
+            let body = &source[from..from + source[from..].find("\n}\n").expect("its end")];
+            let (before, behind) = body.split_once("abilities::line_of(").expect("the line");
+            assert!(before.contains(says) && !before.contains(".lacks()") && behind.contains(".lacks()"), "{function}");
+            assert!(!behind.contains("abilities::line_of("), "{function}: once");
+        }
     }
 
     #[test]

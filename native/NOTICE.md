@@ -15,6 +15,8 @@ first one of this folder.
 
 ## Taken over since
 
+- **Tequila** (GPL-3.0-or-later): the new streamed texture creation budget in `files_card.rs`, by **Marc Mas**
+  (`9fa07076`), with later adjustments by **recompdev** (`6c821b9a`).
 - **Darner**, what its `native/`, `crates/darner-pack`, `crates/darner-shader` and `shaders/replace` had new up to commit
   `0efee44de` (26 December 2026), without TrueKeys, its F1 menu and its own frame generation by XeSS. What those files say of their origins:
 
@@ -1537,6 +1539,12 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
   one go, and large uploads made under no lock. The switches are ours, and that a thread says once and not twice that it
   is done.
 
+`crates/leonida-native-pc/src/render/refresh.rs` (`Auto`)
+
+- From recompdev/tequila (`dfc57b13`, dd-drs, GPL-3.0-or-later): frames are held to the screen's refreshes only where that costs few of them. That more than
+  the screen shows are always held, that none is held longer than 60 ms, that a hold which failed forgets why the last one ended and one that ended well is
+  remembered for one look, how long a refresh is and when that is measured anew, and where the card's work is known from (`work.rs`), are ours.
+
 `crates/leonida-native-pc/src/engine/jobs.rs` (`by_itself`)
 
 - From Cointoss (`5419661`, GPL-3.0-or-later): workers sleep at once on processors with twelve threads or fewer.
@@ -1710,7 +1718,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
   (`3877a16`, GPL-3.0-or-later).
 - The barriers around the two gathers: after `fablinoo/kelvaroq` (GPL-3.0-or-later) by way of `DismalWraps/Palmline` (`5518716`), with `ka1qux/clancy-larp`
   (`de8f57a`) and `iamsandakelum/ravana` (`b16b825`, Sandakelum Senevirathna, GPL-3.0-or-later).
-- The structures' memory that stays: after the usual engine's `../crates/leonida-gpu/src/sparse.rs` (`LEONIDA_RT_STAYS_MAPPED`).
+- The structures' memory that stays: after the usual engine's `../crates/leonida-gpu/src/sparse.rs` (`LEONIDA_RT_STAYS_MAPPED`). That it goes back on a card
+  short of memory (`field.rs`): after clancy-larp v3.1.10 (`70536370`, ka1qux, GPL-3.0-or-later).
 
 `crates/leonida-native-pc/src/engine/small.rs` (`nearest`) and, for the other engine, `../crates/leonida-game/src/hooks.rs` (`stream_band_near`)
 
@@ -1736,3 +1745,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - Uses the seven passes of Stable's `crates/leonida-gpu/src/fgcar.hlsl`, first added in `eb2d1eee50`. Stable credits an earlier GPL-3.0-or-later
   port for the stencil values, the chase camera's anchor and the shadow treatment.
+
+`../apps/leonida/src/title_fixes/script_repairs.rs` and its folder (the repairs of the title's scripts, for both engines)
+
+- From [EngineHook](https://git.gtahub.st/system/EngineHook-archive) 3.2.0 (GPL-3.0-or-later), by the EngineHook authors: the places and the repairs.

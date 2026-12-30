@@ -853,6 +853,9 @@ fn list_cut_for(asked: Option<u32>, card: Option<Intel>) -> u32 {
 }
 
 const DRAW: u32 = 4;
+/// A mesh draw with the pipeline that is there already. Counted as [`DRAW`] a B570 was lost in the classic renderer in lists of such alone, in two routes
+/// of five where 40 went into one, and in none of fifteen where 20 did.
+const MESH: u32 = 12;
 /// A copy, a clear, and what the work behind it says anew.
 pub(super) const COPY: u32 = 10;
 /// A ray structure that is built, brought up to date or made smaller.
@@ -861,6 +864,14 @@ pub(super) const BUILD: u32 = 4;
 fn mesh_length() -> u32 {
     static UNITS: OnceLock<u32> = OnceLock::new();
     *UNITS.get_or_init(|| std::env::var("LEONIDA_LIST_CUT_MESH").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > DRAW).unwrap_or(16))
+}
+
+fn mesh_again() -> u32 {
+    static UNITS: OnceLock<u32> = OnceLock::new();
+    *UNITS.get_or_init(|| {
+        let asked = std::env::var("LEONIDA_LIST_CUT_MESH_AGAIN").ok().and_then(|v| v.trim().parse().ok());
+        asked.filter(|n| (DRAW..=mesh_length()).contains(n)).unwrap_or(MESH).min(mesh_length())
+    })
 }
 
 /// `LEONIDA_NATIVE_RENDER_LIST_COUNTED=1`: whoever records into a list counts that it has it, as before ([`Borrowed`]).
@@ -1463,8 +1474,11 @@ impl Recorder {
             }
             self.worked = true;
             // (A mesh pipeline that is put in place behind the barriers has counted there.)
-            let whole = matches!(work, Work::Groups { .. } | Work::Indirect { kind: 3, .. }) && !self.sets_later(made);
-            self.units += if whole { mesh_length() } else { DRAW } - 1;
+            self.units += match (matches!(work, Work::Groups { .. } | Work::Indirect { kind: 3, .. }), self.sets_later(made)) {
+                (true, false) => mesh_length(),
+                (true, true) => mesh_again(),
+                (false, _) => DRAW,
+            } - 1;
             self.tally.draws += 1;
             if rr::makes() {
                 self.tell_of_rays(Pipe::Graphics);
@@ -2094,11 +2108,13 @@ impl Recorder {
                 unsafe { (get::<u64>(object + 0x38), get::<u32>(object + 8), u32::from(get::<u16>(object + 0xc)) & 0xfff) };
             let bytes = u64::from(stride) * u64::from(elements);
             let address = self.r.space.title_address(address) + offset;
-            views[n] = D3D12_VERTEX_BUFFER_VIEW {
-                BufferLocation: self.reached("vertices", address, bytes.saturating_sub(offset).max(1)),
-                SizeInBytes: bytes.saturating_sub(offset) as u32,
-                StrideInBytes: step,
-            };
+            let va = self.reached("vertices", address, bytes.saturating_sub(offset).max(1));
+            // (Its place among the others stays. With a size the card would read from address 0 on.)
+            if va == 0 {
+                self.r.why_of("a vertex buffer without memory", || format!("place {n} of {count}: {elements} of {stride} bytes at {address:#x}"));
+            } else {
+                views[n] = D3D12_VERTEX_BUFFER_VIEW { BufferLocation: va, SizeInBytes: bytes.saturating_sub(offset) as u32, StrideInBytes: step };
+            }
             n += 1;
         }
         if self.vertices != views[..n] {

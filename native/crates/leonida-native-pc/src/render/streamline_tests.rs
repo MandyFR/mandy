@@ -110,6 +110,31 @@ fn an_older_card_has_it_with_mfg_unlocker() {
     ] {
         assert!(stays_out(&start).is_some(), "{start:?}");
     }
+    // Left out of this start for what the menu changes in play: the next one has it.
+    let (fsr, no_upscaler) = (Start { dlss: false, generates: false, ..older }, Start { upscaled: false, ..older });
+    for start in [fsr, no_upscaler, Start { upscaled: false, ..fsr }, Start { wine: true, warp: true, ..fsr }] {
+        assert!(comes_next_start(&start), "{start:?}");
+    }
+    // It is there in this one; or it would be left out again, for something else; or DLSS has a way of ours.
+    for start in [
+        older,
+        Start { generates: false, ..older },
+        Start { unlocked: false, ..fsr },
+        Start { wish: Wish::Own, ..fsr },
+        Start { unfinished: true, ..fsr },
+        Start { card: Arch::Blackwell, ..fsr },
+    ] {
+        assert!(!comes_next_start(&start), "{start:?}");
+    }
+}
+
+/// It may give up as it makes the window's first buffers: they are ours then, and FSR's pictures are shown in them.
+#[test]
+fn only_a_window_it_had_stays_its_own_when_it_gives_up() {
+    assert!(keeps(RETIRED, true, true));
+    for (phase, unlocked, window) in [(RETIRED, true, false), (RETIRED, false, true), (LIVE, true, true), (READY, true, false)] {
+        assert!(!keeps(phase, unlocked, window), "{phase} {unlocked} {window}");
+    }
 }
 
 #[test]

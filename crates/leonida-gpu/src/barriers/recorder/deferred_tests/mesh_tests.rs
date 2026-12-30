@@ -127,9 +127,9 @@ fn a_run_of_mesh_dispatches_has_one_bind() {
         r.Dispatch(1, 1, 1);
         r.DispatchMesh(1, 1, 1);
     }
-    // (Five pieces of work, and the mesh pipeline put on the list twice.)
+    // (Four mesh dispatches, a dispatch, and the mesh pipeline put on the list twice.)
     use crate::barriers::weight;
-    assert_eq!(r.weight(), 5 * weight::WORK + 2 * weight::MESH_PIPELINE);
+    assert_eq!(r.weight(), 4 * weight::MESH + weight::WORK + 2 * weight::MESH_PIPELINE);
     closed(&r);
     let names: Vec<String> = mock.taken().iter().map(|c| read(c).0).filter(|n| !n.starts_with("SetGraphics")).collect();
     let (bind, mesh_work) = ("SetPipelineState", "DispatchMesh");
@@ -393,4 +393,11 @@ fn a_list_knows_its_weight_on_an_intel_card() {
         }
     }
     drop(mock.taken());
+}
+
+#[test]
+fn the_weight_of_a_mesh_dispatch_can_be_what_it_was() {
+    use crate::barriers::weight::{MESH, mesh_for};
+    let says = [None, Some("4"), Some(" 8 "), Some("0"), Some("99"), Some("x")];
+    assert_eq!(says.map(mesh_for), [MESH, 4, 8, MESH, MESH, MESH]);
 }

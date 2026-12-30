@@ -614,7 +614,7 @@ fn mirrored_things_move_as_they_do_behind_the_mirror() {
 
     // Every ray hit the second of two things, which went half as far as the eye. (Places are counted from the eye, and it was the first before.)
     let list = |things: [(f32, u32); 2]| {
-        let words = things.iter().flat_map(|&(x, of)| [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0].map(f32::to_bits).into_iter().chain([0, 0, of, 1]));
+        let words = things.iter().flat_map(|&(x, of)| [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0].map(f32::to_bits).into_iter().chain([0xff << 24, 0, of, 1]));
         let bytes: Vec<u8> = words.flat_map(u32::to_le_bytes).collect();
         let buffer = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_NONE);
         gpu.write_buffer(&buffer, 0, &bytes);
@@ -654,6 +654,37 @@ fn mirrored_things_move_as_they_do_behind_the_mirror() {
     assert!(near(moving[0], 3.0) && near(moving[1], 0.6), "{moving:?}");
     let alone = made(None, hits_at);
     assert!(near(alone[1], 0.0), "{alone:?}");
+    assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}
+
+/// A thing is found again whatever became of the instances around it: those with nothing in them, which no ray looks for, all name one structure, and are neither
+/// anybody's partner nor in the way of who looks for his.
+#[test]
+fn a_thing_is_found_again_among_many_with_nothing_in_them() {
+    let Some(gpu) = Gpu::get() else { return };
+    let _one = held(&ONE);
+    const NOTHING: u32 = 8000;
+    let instance = |x: f32, mask: u32| [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0].map(f32::to_bits).into_iter().chain([mask << 24, 0, 0x500, 1]).collect::<Vec<_>>();
+    // (It has the same address as they, so that it is in their bucket, where 512 are looked at. It was in the middle, 2.5 to the right; now it is the last, half a
+    // metre on.)
+    let nothing = |many: u32| vec![instance(0.0, 0); many as usize].concat();
+    let lists = [[nothing(NOTHING / 2), instance(2.5, 0xff), nothing(NOTHING / 2)].concat(), [nothing(NOTHING), instance(2.0, 0xff)].concat()].map(|words| {
+        let buffer = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 4 * words.len() as u64, D3D12_RESOURCE_FLAG_NONE);
+        gpu.write_buffer(&buffer, 0, &words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+        buffer
+    });
+    for (list, before) in lists.iter().zip([None, Some([0.0; 3])]) {
+        // SAFETY: a plain question.
+        let at = unsafe { list.GetGPUVirtualAddress() };
+        gpu.run(|l| {
+            objects::take(&gpu.device, l, at, NOTHING + 1).unwrap();
+            objects::pair(&gpu.device, l, [0.0; 3], before).unwrap();
+        });
+    }
+    let of = |n: u32| gpu.read_buffer(&objects::written(), u64::from(16 + 96 * n), 96).chunks(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect::<Vec<_>>();
+    let (thing, nothing) = (of(NOTHING), of(7));
+    assert_eq!((thing[3], thing[12 + 3]), (2.0, 2.5), "where it is, and where it was");
+    assert_eq!((nothing[3], nothing[12 + 3]), (0.0, 0.0), "one with nothing in it is at rest");
     assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
 }
 

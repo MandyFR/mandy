@@ -17,6 +17,7 @@
 //! The shadows of local lights once more ([`LAMPS`]), all seven programs of their atlas together: what the lighting reads there is the visibility itself, not
 //! its root with the class beside it, which drew the edges of the tiles (`shadow_atlas_byte.hlsli`; origin: NOTICE.md). Their sources are the pack's, which has
 //! them as they were: so `LEONIDA_NATIVE_LAMP_SHADOWS=0` has the pack's own run, whenever it was made.
+//! (Of those, the two that trace a quarter and an eighth of the rays take a tile's figures from all its lanes, also in a pack from number 6 on.)
 //!
 //! And one that a single kind of PC runs ([`ROUNDS_ON_RADV`]): the program that works out animation graphs in rounds. On AMD cards under
 //! vkd3d-proton RADV can read old values between two rounds, which deforms faces; ours keeps the first 4096 words in group memory. Nobody

@@ -6,10 +6,10 @@
 //! reads nothing or something else of the same buffer, but never an address that is nobody's. Pieces are dealt out from the front, where
 //! there is memory already if they fit, so what is used stays together and the blocks behind it run empty.
 //!
-//! On a Radeon the memory never goes again ([`super::rays::far`]).
+//! On a Radeon the memory goes only while the card is short of it ([`super::rays::far`], [`goes`]).
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::w;
@@ -30,6 +30,8 @@ pub(super) const FRAMES: u64 = 6;
 /// Frames a block keeps its memory with nothing in it, if that is not too long ([`card::is_done_with`]). (Whoever drives through a town comes for it
 /// again at once.)
 const KEPT: u64 = 300;
+/// The same in time, for a card so full that so many frames take a minute and more: that is when the memory is wanted back most.
+const KEPT_FOR: Duration = Duration::from_secs(5);
 
 /// See the module. Places are counted from its beginning.
 pub(super) struct Field {
@@ -37,7 +39,7 @@ pub(super) struct Field {
     mapper: Arc<Mapper>,
     resource: ID3D12Resource,
     pub(super) va: u64,
-    /// A block keeps its memory for good.
+    /// Radeon cards: a block without a piece keeps its memory as long as the card has room ([`goes`]).
     stays: bool,
     books: Mutex<Books>,
 }
@@ -85,6 +87,17 @@ impl Drop for Field {
 /// The blocks some bytes lie in.
 fn blocks_of(at: u64, bytes: u64) -> std::ops::Range<usize> {
     (at / BLOCK) as usize..((at + bytes.max(1) - 1) / BLOCK) as usize + 1
+}
+
+/// Whether the memory of a block without a piece goes. `stays`: see [`Field::stays`]; `idle`: it has been so for long ([`idle`]). (Kept for good, the most
+/// a drive ever needed stayed taken, and on a full card Windows moved as much of the rest out of it. Origin: NOTICE.md.)
+fn goes(stays: bool, short: bool, idle: bool, done_with: impl FnOnce() -> bool) -> bool {
+    if stays { short && idle } else { idle || done_with() }
+}
+
+/// Whether a block without a piece since frame `since`, `long` ago, has been so for long. (Never before the lists that used it are over.)
+fn idle(since: u64, long: Duration, now: u64) -> bool {
+    since + KEPT <= now || since + FRAMES <= now && long >= KEPT_FOR
 }
 
 impl Books {
@@ -231,7 +244,11 @@ impl Field {
             if of.memory {
                 for n in blocks_of(at, bytes) {
                     b.blocks[n].pieces -= 1;
-                    if b.blocks[n].pieces == 0 && !self.stays {
+                    if b.blocks[n].pieces == 0 {
+                        if self.stays {
+                            // (These may wait for hours: each block once.)
+                            b.empty.retain(|e| e.1 as usize != n);
+                        }
                         b.empty.push_back((now, n as u32, Instant::now()));
                     }
                 }
@@ -241,7 +258,7 @@ impl Field {
             }
         }
         let mut freed = Vec::new();
-        while b.empty.front().is_some_and(|&(since, _, at)| since + KEPT <= now || card::is_done_with(at)) {
+        while b.empty.front().is_some_and(|&(since, _, at)| goes(self.stays, card::short(), idle(since, at.elapsed(), now), || card::is_done_with(at))) {
             let (since, n, _) = b.empty.pop_front().expect("just seen");
             // (Used again since: if it ran empty again, that is written down behind this one.)
             let again = b.empty.iter().any(|&(later, m, _)| m == n && later > since);
@@ -284,6 +301,16 @@ impl Field {
 mod tests {
     use super::*;
     use crate::render::testgpu::Gpu;
+
+    #[test]
+    fn memory_that_stays_goes_when_the_card_is_short_and_nobody_came_for_it_in_a_while() {
+        for (short, idle, gone) in [(false, false, false), (false, true, false), (true, false, false), (true, true, true)] {
+            assert_eq!(goes(true, short, idle, || true), gone, "{short} {idle}");
+        }
+        let long = |frames, seconds| idle(1000, Duration::from_secs(seconds), 1000 + frames);
+        assert!(long(KEPT, 0) && long(20, 5) && !long(20, 4) && !long(FRAMES - 1, 60));
+        assert!(goes(false, false, true, || false) && goes(false, false, false, || true) && !goes(false, false, false, || false));
+    }
 
     #[test]
     fn pieces_have_memory_and_are_dealt_out_again_later() {

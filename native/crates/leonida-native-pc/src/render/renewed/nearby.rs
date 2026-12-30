@@ -78,13 +78,15 @@ const BEFORE: Before = Before { away: 10.0, kind: OTHER, light: 1.0, frames: 7, 
 
 struct Scene {
     size: [u32; 2],
+    /// How far directions may be apart: 0 at the lowest setting of the indirect light, where they are not compared.
+    apart: f32,
     read: Vec<Vec<u32>>,
 }
 
 impl Scene {
     fn of(size: [u32; 2], now: impl Fn(u32, u32) -> Now, before: impl Fn(u32, u32) -> Before) -> Scene {
         let count = (size[0] * size[1]) as usize;
-        let mut s = Scene { size, read: READ.iter().map(|&f| vec![0; count * words(f)]).collect() };
+        let mut s = Scene { size, apart: 1.0, read: READ.iter().map(|&f| vec![0; count * words(f)]).collect() };
         for i in 0..count {
             let (x, y) = (i as u32 % size[0], i as u32 / size[0]);
             let (n, b) = (now(x, y), before(x, y));
@@ -122,7 +124,7 @@ impl Scene {
         };
         let [w, h] = self.size.map(|s| s as f32);
         // The settings: its size, that there is a frame before, how far off a depth may be, for how many frames at most, and how directions count.
-        let mut main = bits(&[(4, w), (5, h), (6, 1.0 / w), (7, 1.0 / h), (31, 20.0), (35, 1.0), (46, 1.0), (66, 20.0), (122, 1.0), (128, w / 2.0), (129, h / 2.0)], 33 * 4);
+        let mut main = bits(&[(4, w), (5, h), (6, 1.0 / w), (7, 1.0 / h), (31, 20.0), (35, self.apart), (46, 1.0), (66, 20.0), (122, 1.0), (128, w / 2.0), (129, h / 2.0)], 33 * 4);
         (main[8], main[33], main[34]) = (1, 32, 32);
         let constants = [
             main,
@@ -289,6 +291,23 @@ fn a_light_that_fits_is_kept_as_the_title_keeps_it_and_longer_on_leaves() {
         let s = Scene::of(SIZE, |_, _| Now { kind, steady, ..NOW }, |_, _| Before { kind, ..BEFORE });
         about(s.says(&s.run(&gpu, &code, 1).0, [20, 10]), mixed(frames as f32), frames, what);
     }
+}
+
+/// At the lowest setting no direction is compared, and the light is kept all the same. (By the title's own program every frame starts anew there.)
+#[test]
+fn a_light_is_kept_where_no_direction_is_compared() {
+    let (Some(gpu), Some(code)) = (Gpu::get(), ours()) else { return };
+    for (kind, steady, frames) in [(OTHER, 15, 8), (OTHER, 3, 3), (OTHER, 0, 1), (1, 15, 8), (LEAVES, 15, 8)] {
+        for turned in [false, true] {
+            let mut s = Scene::of(SIZE, |_, _| Now { kind, steady, ..NOW }, |_, _| Before { kind, turned, ..BEFORE });
+            s.apart = 0.0;
+            about(s.says(&s.run(&gpu, &code, 1).0, [20, 10]), mixed(frames as f32), frames, "not compared");
+        }
+    }
+    // What stood elsewhere has no part in it.
+    let mut s = Scene::of(SIZE, |_, _| NOW, |_, _| Before { away: 20.0, ..BEFORE });
+    s.apart = 0.0;
+    about(s.says(&s.run(&gpu, &code, 1).0, [20, 10]), 9.0, 1, "another depth");
 }
 
 #[test]

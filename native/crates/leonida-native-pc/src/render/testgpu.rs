@@ -1,4 +1,5 @@
 //! The card for the renderer's tests: a device, a direct queue, and buffers read and written through it.
+use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_1;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -99,6 +100,48 @@ fn the_software_card_has_one_user_at_a_time() {
             });
         }
     });
+}
+
+/// Whether somebody said that tests may take a real card's device away.
+fn loses_the_real_one() -> bool {
+    std::env::var("LEONIDA_NATIVE_TEST_LOSES_THE_CARD").is_ok_and(|v| v.trim() == "1")
+}
+
+/// Which card Windows' software one is.
+fn software_card() -> Option<LUID> {
+    // SAFETY: plain questions.
+    unsafe { Some(CreateDXGIFactory1::<IDXGIFactory4>().ok()?.EnumWarpAdapter::<IDXGIAdapter1>().ok()?.GetDesc1().ok()?.AdapterLuid) }
+}
+
+/// Whether the device of the card `own` may be taken away on purpose.
+fn may_go(own: LUID, software: Option<LUID>, real_too: bool) -> bool {
+    real_too || software == Some(own)
+}
+
+/// Takes a device away, as a driver or Windows does: whoever has it in this process has lost it. For tests alone, all of them ask here. It is Windows'
+/// software card's ([`Gpu::to_lose`]), or the process ends before anything is lost. (It ends without a panic: this may be a thread that makes pipelines,
+/// and who waits for one of those would wait for ever.)
+pub(crate) fn take_away(device: &ID3D12Device) {
+    // SAFETY: a plain question.
+    let own = unsafe { device.GetAdapterLuid() };
+    if !may_go(own, software_card(), loses_the_real_one()) {
+        eprintln!("a test would have taken a real card's device away (LEONIDA_NATIVE_TEST_LOSES_THE_CARD=1 lets it)");
+        std::process::exit(101);
+    }
+    // SAFETY: Direct3D's own way to try this: this device is gone, and no other process's.
+    unsafe { device.cast::<ID3D12Device5>().expect("a newer device").RemoveDevice() };
+}
+
+#[test]
+fn only_the_software_card_is_taken_away() {
+    let [software, card] = [1, 2].map(|n| LUID { LowPart: n, HighPart: 0 });
+    assert!(may_go(software, Some(software), false));
+    assert!(!may_go(card, Some(software), false) && !may_go(card, None, false), "a real card, with or without a software one");
+    assert!(may_go(card, Some(software), true), "somebody said so");
+    // And it is told by what Windows says of a device, not by how that was asked for.
+    let device = crate::d3d::tests::software_device();
+    // SAFETY: a plain question.
+    assert_eq!(Some(unsafe { device.GetAdapterLuid() }), software_card());
 }
 
 /// Whether the test on this thread has the card alone.
@@ -434,6 +477,22 @@ impl Gpu {
             return Some(gpu);
         }
         println!("skipped: no Resizable BAR");
+        None
+    }
+
+    /// The card of a test that takes its device away on purpose ([`take_away`]), in every process of it: Windows' software one, whatever card
+    /// `LEONIDA_NATIVE_TEST_CARD` names (without it the test passes by, as others do). Where there is no software card it says so and passes by, too: a real
+    /// one never stands in for it. That one is for who asks for this in so many words, `LEONIDA_NATIVE_TEST_LOSES_THE_CARD=1` beside the other.
+    pub(crate) fn to_lose() -> Option<Gpu> {
+        if !crate::d3d::tests::may_draw() || loses_the_real_one() {
+            return Gpu::get();
+        }
+        if software_card().is_some() {
+            return Some(Gpu::software());
+        }
+        // (Past what the test program keeps to itself of a test that is green.)
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "SKIPPED a test that loses its card: there is no software card here");
         None
     }
 
