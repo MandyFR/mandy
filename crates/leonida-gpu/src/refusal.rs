@@ -86,7 +86,7 @@ fn line(what: &str, cards: &[String]) -> String {
     };
     format!(
         "the graphics card of this PC cannot run the game: {what}. Update the graphics driver first: an old one hides \
-         what a card can do. The game needs an NVIDIA RTX 20, an AMD RX 6000, an Intel Arc or a newer card. This PC: \
+         what a card can do. The game needs an NVIDIA RTX 20, an AMD RX 6000, an Intel Arc B or a newer card. This PC: \
          {cards}."
     )
 }
@@ -153,6 +153,8 @@ mod tests {
         for part in [
             "cannot run the game: it has no mesh shaders (SM 6.6).",
             "Update the graphics driver",
+            // (Each of them has all that is asked for. An Arc of the A series has not: no barycentrics.)
+            "The game needs an NVIDIA RTX 20, an AMD RX 6000, an Intel Arc B or a newer card.",
             "This PC: NVIDIA GeForce RTX 3060, driver 530.00; Intel(R) UHD Graphics 630, driver 27.20.100.9585; A card, \
              driver not known.",
         ] {

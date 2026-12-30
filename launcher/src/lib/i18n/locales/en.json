@@ -467,7 +467,7 @@
   "said.build.changed": "{file} is not the file of version {version}: it was changed, or not copied whole. Put the original file back in the game folder.",
   "said.build.other": "The game in this folder is version {found}, and only version {version} of its Xbox Series package works. Choose the folder of a copy of {version}.",
   "said.build.unknown": "{file} is not the one of version {version} of the Xbox Series package, the only one that works. Choose the folder of a copy of {version}.",
-  "said.card": "This PC's graphics card cannot run the game: {what}. Update the graphics driver first: an old one hides what a card can do. The game needs an NVIDIA RTX 20, an AMD RX 6000, an Intel Arc or a newer card. This PC: {cards}.",
+  "said.card": "This PC's graphics card cannot run the game: {what}. Update the graphics driver first: an old one hides what a card can do. The game needs an NVIDIA RTX 20, an AMD RX 6000, an Intel Arc B or a newer card. This PC: {cards}.",
   "said.card.driver": "{card} (driver {driver})",
   "said.card.no_device": "DirectX 12 could not start on it",
   "said.card.no_dx12": "it has no DirectX 12 (feature level 12_0), or its driver is not installed",
