@@ -105,13 +105,13 @@ impl Default for WatchdogState {
 }
 
 impl WatchdogState {
-    fn observe_clock(&mut self, second: i32, now: Instant) -> bool {
+    fn observe_clock(&mut self, second: i32, now: Instant, [script_pause, other_pause]: [u8; 2]) -> bool {
         if second != self.last_clock_sec_key {
             self.last_clock_sec_key = second;
             self.last_clock_adv_at = Some(now);
         }
-        self.last_clock_adv_at
-            .is_some_and(|t0| now.saturating_duration_since(t0) < CLOCK_RUNNING_WINDOW)
+        (script_pause | other_pause) & 1 == 0
+            && self.last_clock_adv_at.is_some_and(|t0| now.saturating_duration_since(t0) < CLOCK_RUNNING_WINDOW)
     }
 }
 
@@ -1008,7 +1008,8 @@ extern "system" fn hook_update_dynamic() {
             wd.last_tick_at = Some(now);
 
             let sec_key = clk.hour * 3600 + clk.minute * 60 + clk.second;
-            let clock_running = wd.observe_clock(sec_key, now);
+            let pause_flags = g.clock_pause_flags.map_or([0; 2], |flags| flags.map(|rva| get::<u8>(t.g(rva))));
+            let clock_running = wd.observe_clock(sec_key, now, pause_flags);
 
             if (wd.prev_on_mission != 0 && on_mission == 0)
                 || (wd.prev_active_presets > 0 && active_presets == 0)
@@ -1294,14 +1295,16 @@ mod tests {
     use super::{AT, AtomicUsize, Ordering, install_all_atomic, parse_enabled};
 
     #[test]
-    fn weather_clock_runs_when_the_second_changed_recently() {
+    fn weather_clock_runs_when_recent_and_neither_pause_bit_is_set() {
         let start = super::Instant::now();
         let window = super::CLOCK_RUNNING_WINDOW;
         let mut state = super::WatchdogState::default();
-        assert!(state.observe_clock(86_399, start));
-        assert!(state.observe_clock(86_399, start + window / 2));
-        assert!(!state.observe_clock(86_399, start + window));
-        assert!(state.observe_clock(0, start + window));
+        assert!(state.observe_clock(86_399, start, [2, 4]));
+        assert!(!state.observe_clock(86_399, start, [1, 0]));
+        assert!(!state.observe_clock(86_399, start, [0, 3]));
+        assert!(state.observe_clock(86_399, start + window / 2, [0, 0]));
+        assert!(!state.observe_clock(86_399, start + window, [0, 0]));
+        assert!(state.observe_clock(0, start + window, [0, 0]));
     }
 
     /// The fixes are opt-in: unset, and everything but `1`, leaves the title
