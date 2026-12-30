@@ -40,6 +40,8 @@ const ENTRY: usize = 48;
 const WAITING: usize = 256;
 /// Others may read the files, not write them.
 const SHARE_READ: u32 = 1;
+/// Others may read, write and delete them.
+const SHARE_ALL: u32 = 7;
 
 pub(super) type Name = u128;
 
@@ -170,6 +172,29 @@ fn read_all(file: &File, bytes: &mut [u8], mut at: u64) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Both files begin with `head`.
+fn heads(code: &File, list: &File, head: &[u8; HEAD]) -> bool {
+    [code, list].iter().all(|f| {
+        let mut have = [0; HEAD];
+        read_all(f, &mut have, 0).is_ok() && have == *head
+    })
+}
+
+/// What the list names, up to the first entry that is not whole; how many entries those are, and where the last of their blobs ends.
+fn listed(code: &File, list: &File) -> std::io::Result<(HashMap<Name, Place>, usize, u64)> {
+    let code_len = code.metadata()?.len();
+    let mut entries = vec![0; (list.metadata()?.len() as usize).saturating_sub(HEAD)];
+    read_all(list, &mut entries, HEAD as u64)?;
+    let mut known = HashMap::new();
+    let (mut whole, mut end) = (0, HEAD as u64);
+    for e in entries.as_chunks::<ENTRY>().0 {
+        let Some((name, p)) = read_entry(e).filter(|(_, p)| p.at >= HEAD as u64 && p.at.checked_add(p.len).is_some_and(|to| to <= code_len)) else { break };
+        known.insert(name, p);
+        (whole, end) = (whole + 1, end.max(p.at + p.len));
+    }
+    Ok((known, whole, end))
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -186,25 +211,12 @@ impl Compiled {
         };
         let (code, list) = (file(CODE)?, file(LIST)?);
         let of = |e: std::io::Error| format!("the kept pipelines in {}: {e}", folder.display());
-        let heads = [&code, &list].map(|f| {
-            let mut have = [0; HEAD];
-            read_all(f, &mut have, 0).is_ok() && have == head
-        });
-        if heads != [true; 2] {
+        if !heads(&code, &list, &head) {
             for f in [&code, &list] {
                 f.set_len(0).and_then(|()| write_all(f, &head, 0)).map_err(of)?;
             }
         }
-        let code_len = code.metadata().map_err(of)?.len();
-        let mut entries = vec![0; (list.metadata().map_err(of)?.len() as usize).saturating_sub(HEAD)];
-        read_all(&list, &mut entries, HEAD as u64).map_err(of)?;
-        let mut known = HashMap::new();
-        let (mut whole, mut end) = (0, HEAD as u64);
-        for e in entries.as_chunks::<ENTRY>().0 {
-            let Some((name, p)) = read_entry(e).filter(|(_, p)| p.at >= HEAD as u64 && p.at.checked_add(p.len).is_some_and(|to| to <= code_len)) else { break };
-            known.insert(name, p);
-            (whole, end) = (whole + 1, end.max(p.at + p.len));
-        }
+        let (known, whole, mut end) = listed(&code, &list).map_err(of)?;
         let mut list_end = (HEAD + whole * ENTRY) as u64;
         code.set_len(end).and_then(|()| list.set_len(list_end)).map_err(of)?;
 
@@ -236,6 +248,26 @@ impl Compiled {
             std::thread::Builder::new().name("pipelines kept".into()).spawn(write).map_err(|e| format!("a thread for pipelines: {e}"))?
         };
         Ok(Compiled { code, known, coming, to_write: Some(to_write), writer: Some(writer), counts, asked: None })
+    }
+
+    /// The same files while another program is at them, and [`Compiled::open`] cannot have them: what is kept is found, and nothing is written. (That one
+    /// may write on: a blob is known by its sum, so what changes meanwhile is not found, and no more.)
+    pub(crate) fn open_to_read(folder: &Path, head: [u8; HEAD]) -> Result<Compiled, String> {
+        let file = |name: &str| {
+            let path = folder.join(name);
+            OpenOptions::new().read(true).share_mode(SHARE_ALL).open(&path).map_err(|e| format!("{}: {e}", path.display()))
+        };
+        let (code, list) = (file(CODE)?, file(LIST)?);
+        if !heads(&code, &list, &head) {
+            return Err(format!("the kept pipelines in {}: they are another card's, driver's or Direct3D's", folder.display()));
+        }
+        let (known, ..) = listed(&code, &list).map_err(|e| format!("the kept pipelines in {}: {e}", folder.display()))?;
+        Ok(Compiled { code: Arc::new(code), known: Arc::new(Mutex::new(known)), coming: Arc::default(), to_write: None, writer: None, counts: Arc::default(), asked: None })
+    }
+
+    /// Whether what is made is written as well (not with [`Compiled::open_to_read`]).
+    pub(crate) fn keeps(&self) -> bool {
+        self.to_write.is_some()
     }
 
     /// From here on it is written down what is asked for: for a process that asks for everything there is.
@@ -400,6 +432,20 @@ pub(super) mod tests {
         assert!(Compiled::open(&at, head(1)).is_err());
         println!("{}", kept.line());
         drop(kept);
+
+        // Another program has them, as one that makes copies or looks for viruses: they are read all the same, and stay as they are.
+        let theirs = [CODE, LIST].map(|name| OpenOptions::new().read(true).share_mode(SHARE_READ).open(at.join(name)).unwrap());
+        let sizes = || [CODE, LIST].map(|name| std::fs::metadata(at.join(name)).unwrap().len());
+        let before = sizes();
+        assert!(Compiled::open(&at, head(1)).is_err());
+        let read = Compiled::open_to_read(&at, head(1)).expect("the files, to read");
+        assert!(!read.keeps() && read.len() == 20 && read.get(19) == Some(blob(19, 19_000)) && read.get(3) == Some(blob(99, 77)));
+        read.put(22, blob(22, 100));
+        assert!(!read.has(22) && read.not_written() == 1);
+        assert!(Compiled::open_to_read(&at, head(2)).is_err(), "another driver's");
+        drop((read, theirs));
+        assert_eq!(sizes(), before);
+        assert!(open(1).keeps() && Compiled::open_to_read(&at.join("none"), head(1)).is_err());
 
         let all = |kept: &Compiled, count: usize| {
             assert_eq!(kept.len(), count);

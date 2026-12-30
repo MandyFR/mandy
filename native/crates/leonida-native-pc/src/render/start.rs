@@ -91,16 +91,23 @@ pub(super) fn known(places: &Places) -> Vec<PathBuf> {
     vec![places.programs.with_extension("pipelines"), prepare::own_list(places), places.pipelines.join("created-pipelines.bin")]
 }
 
-/// What the driver made of pipelines in earlier runs, and what those drew with. Without a folder, or if somebody else is at its files, the renderer
-/// does without: all is compiled at its first use.
+/// What the driver made of pipelines in earlier runs, and what those drew with. Without a folder the renderer
+/// does without: all is compiled at its first use. If somebody else is at its files they are only read.
 pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: Option<&Path>) -> (Option<Compiled>, Option<Drawn>, Vec<Wanted>) {
     let Some(folder) = folder else { return (None, None, Vec::new()) };
     let say = |why: String| tracing::warn!(why, "PC renderer: pipelines are not kept");
-    let compiled = compiled::card(device).and_then(|head| Compiled::open(folder, head));
+    let compiled = compiled::card(device).and_then(|head| {
+        Compiled::open(folder, head).or_else(|why| {
+            let read = Compiled::open_to_read(folder, head).map_err(|_| why.clone())?;
+            tracing::warn!(why, "PC renderer: another program is at the compiled pipelines: the {} there are used, and those made in this run are not kept", read.len());
+            Ok(read)
+        })
+    });
     let compiled = compiled.and_then(|all| sampler_places::hold(device, queue, folder).map(|()| all)).map_err(say).ok();
-    if compiled.is_some() {
+    if let Some(all) = &compiled {
         let own = driver::with_its_own(device);
-        tracing::info!("PC renderer: compiled pipelines are kept in {}; what Windows and the driver keep of them {own}", folder.display());
+        let are = if all.keeps() { "kept" } else { "read" };
+        tracing::info!("PC renderer: compiled pipelines are {are} in {}; what Windows and the driver keep of them {own}", folder.display());
     }
     match Drawn::open(folder) {
         Ok((drawn, before)) => (compiled, Some(drawn), before),

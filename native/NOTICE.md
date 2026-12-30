@@ -1814,3 +1814,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-input/src/menumouse.rs` (`on_menu_pad_press`)
 
 - After vodka-continued 1.1.6-beta.1 (`4594a387`, Sinkleberg, GPL-3.0-or-later): a pad pressed on a menu ends the mouse's clicks and wheel there.
+
+`crates/leonida-native-pc/src/render/compiled.rs` (`open_to_read`)
+
+- After Suspect 3.2.1 (`1076cd5`, DKSus17, GPL-3.0), its patch 152: kept pipelines are read when another program is at the files.

@@ -1037,7 +1037,7 @@ pub fn compile_everything(places: &Places, threads: usize) -> Result<(), String>
     };
     tracing::info!("PC renderer: {threads} threads compile");
     let (compiled, _, drawn) = kept(device, graphics, folder(places).as_deref());
-    let mut compiled = compiled.ok_or("PC renderer: pipelines cannot be kept")?;
+    let mut compiled = compiled.filter(Compiled::keeps).ok_or("PC renderer: pipelines cannot be kept")?;
     let asked = unused::go().then(|| compiled.asked());
     let finished = finished(device, folder(places).as_deref());
     // (Without it nobody knows which of those that are kept AMD's driver has finished: then it is not said that all are.)
