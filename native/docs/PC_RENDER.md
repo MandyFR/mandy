@@ -1235,7 +1235,7 @@ out its place for the whole picture, and the interface lay in the middle 16:9. W
 and the shape it has there by `crates/leonida-wide`, which the usual engine has too: the HUD, menus and whole pages, films, title cards and what cameras lay
 over the picture, and the mini-games. Cutscenes have no black bars at the sides, `cutscene_bars` says whether they have those above and below. The world,
 backgrounds, fades and the map have the whole picture. `hud_placement` says, from the next start on, whether
-the HUD and the menus stand in the 16:9 middle or at the screen's edges; `hud_scale`, the radar's, does nothing there.
+the HUD and the menus stand in the 16:9 middle or at the screen's edges (left alone: at the edges up to 21:9, in the middle beyond); `hud_scale`, the radar's, does nothing there.
 `LEONIDA_NATIVE_INTERFACE_SHAPE=disabled` keeps the engine's 16:9 interface; `enabled` also gives one of its own shape to a picture that is
 narrower than 16:9 (16:10, 4:3). `LEONIDA_NATIVE_INTERFACE_SCALE` (80, 100, 120) is how large it is where it has a shape of its own; it never has
 fewer lines than the output, so 120 does nothing on a wide output of 2160 lines. Both count from the next start, and neither has a row in F1.
@@ -1470,6 +1470,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_FAR_TREES_FADE=0` | flat trees far away and the far model of their group fade into each other over the engine's own 25 m, not 50 (`leonida-sooner`, `trees.rs`) |
 | `LEONIDA_NATIVE_SOONER_LINES=0` | the engine's own functions run, as they did, not ours with the same outcome (`engine/sooner.rs`, `leonida-sooner`): what becomes of what is seen (marks, what is to be loaded and how urgent it is) in one pass over the lines, not two |
 | `LEONIDA_NATIVE_SOONER_GRIDS=0` | the engine's own functions run, as they did, not ours with the same outcome (`engine/sooner.rs`, `leonida-sooner`): the bounds of grids of small things, and whether one is near, eight cells at a time |
+| `LEONIDA_NATIVE_RENDER_CLEAN=0` | the upscaler gets the engine's own picture and movement, as before; without this, copies in which no point is no number or endless: it would spread one over those around it and keep it, as black or grey squares |
 | `LEONIDA_NATIVE_RENDER_CONSTANTS_KEPT=0` | the address of a program's constants is looked up for every draw; without this, one found through a table put together for the draw is used until that table, the list or the root signature is another (`Recorder::lasts`; the line "recorded" counts them) |
 | `LEONIDA_NATIVE_RENDER_ROWS_END=0` | a view of up to 64 bytes is named to a dispatch by its short address, which has no end; without this it is a view, behind whose end there are noughts: what a ray hits is shaded by such a row, and props in windows turned black for single frames |
 | `LEONIDA_NATIVE_RENDER_PLACES_KEPT=0` | where vertices, indices and root views lie on the card is looked up for every draw; without this a recorder keeps it until memory goes or is other memory (`Space::gone`) |

@@ -225,11 +225,13 @@ impl Pass {
             let start = self.heap.as_ref().map_or(0, |h| h.GetCPUDescriptorHandleForHeapStart().ptr);
             let at = |n: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + (first as usize + n) * self.step as usize };
             for (n, read) in reads.iter().enumerate() {
+                let format = read.map_or(DXGI_FORMAT_R32_FLOAT, |r| r.1);
+                let plane = u32::from(matches!(format, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT | DXGI_FORMAT_X24_TYPELESS_G8_UINT));
                 let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                    Format: read.map_or(DXGI_FORMAT_R32_FLOAT, |r| r.1),
+                    Format: format,
                     ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
                     Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, PlaneSlice: plane, ..Default::default() } },
                 };
                 device.CreateShaderResourceView(read.map(|r| r.0), Some(&desc), at(n));
             }

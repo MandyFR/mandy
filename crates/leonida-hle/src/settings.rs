@@ -1196,9 +1196,9 @@ fn wide_ran() -> bool {
 }
 
 /// Whether a wide screen's HUD and menus were asked for at its edges
-/// (`hud_placement`), and not in its 16:9 middle.
-pub fn interface_at_the_edges() -> bool {
-    state().as_ref().is_some_and(|s| wanted_in(&s.opts, Target::HudPlacement) == Some(1.0))
+/// (`hud_placement`), or in its 16:9 middle; none where the player says nothing.
+pub fn interface_at_the_edges() -> Option<bool> {
+    state().as_ref().and_then(|s| wanted_in(&s.opts, Target::HudPlacement)).map(|at| at == 1.0)
 }
 
 /// The interface's size asked for (`hud_scale`), none at its default.

@@ -1721,3 +1721,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-loader/src/title_faults.rs` (both engines)
 
 - After [larpcity/larp](https://git.larpcity.xyz/larpcity/larp) 1.4.1 (GPL-3.0-or-later): the places `collector` and `helper`; the second is WingVIn's first.
+
+`crates/leonida-native-pc/src/render/fsr_car.rs` (FSR's car and its shadow)
+
+- Uses the seven passes of Stable's `crates/leonida-gpu/src/fgcar.hlsl`, first added in `eb2d1eee50`. Stable credits an earlier GPL-3.0-or-later
+  port for the stencil values, the chase camera's anchor and the shadow treatment.
