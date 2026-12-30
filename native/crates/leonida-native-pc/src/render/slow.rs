@@ -115,6 +115,19 @@ pub(super) fn locked<T>(books: &std::sync::Mutex<T>, on: On) -> std::sync::Mutex
     }
 }
 
+/// Locks something for somebody who must not stand still for it. `None`: another has it, and still had it after all these tries (9 microseconds on a
+/// fast PC).
+pub(super) fn free<T>(it: &std::sync::Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    for _ in 0..200 {
+        match it.try_lock() {
+            Ok(it) => return Some(it),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => std::hint::spin_loop(),
+        }
+    }
+    None
+}
+
 /// How long since the start, of each kind (nanoseconds, all threads together).
 pub(super) fn sums() -> [u64; KINDS] {
     SPENT.each_ref().map(|[all, _]| all.load(Relaxed))

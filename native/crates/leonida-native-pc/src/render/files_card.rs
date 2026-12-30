@@ -1771,6 +1771,12 @@ impl Card {
         lock(&self.captures).is_empty()
     }
 
+    /// Nobody gets at what is to be sent, until what this returns is gone.
+    #[cfg(test)]
+    pub(super) fn jobs_held(&self) -> impl Drop + '_ {
+        lock(&self.jobs)
+    }
+
     pub(super) fn wake(&self) {
         // SAFETY: our event.
         let _ = unsafe { SetEvent(self.woken[0].0) };
@@ -1778,9 +1784,10 @@ impl Card {
 
     /// Somebody stands still for a texture of one of the handles that `wanted` says: it goes before the rest, with what it builds on (whatever comes
     /// before it for the same handle, and whatever fills a texture it takes levels from, or is). Whether there is such a one that is not on its way yet.
+    /// (Nobody knows while another thread is at the jobs: they are only tried.)
     pub(super) fn first(&self, mut wanted: impl FnMut(u64) -> bool) -> bool {
         let found = {
-            let mut jobs = lock(&self.jobs);
+            let Some(mut jobs) = slow::free(&self.jobs) else { return false };
             let mut goes = vec![false; jobs.rest.len()];
             let (mut handles, mut textures) = (Vec::new(), Vec::new());
             for (job, goes) in jobs.rest.iter().zip(&mut goes).rev() {

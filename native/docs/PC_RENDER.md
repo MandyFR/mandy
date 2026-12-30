@@ -545,7 +545,18 @@ now 2 and 3.5, 5 at the most. All of them together take no longer.
 
 Those who bring it stand under the engine's threads otherwise (`render/lend.rs`): with every processor busy such a thread may not run for a while, and
 whoever waits stands still for it. So he lends them a rank above the engine's as long as he waits. In players' logs of these versions 569 waits ended
-at the limit of 50 ms, most of them for a map of 128x72 the title writes anew in every frame.
+at the limit of 50 ms, most of them for a map of 128x72 the title writes anew in every frame. He lends it before he looks at anything: one of those who bring
+may have stopped with the jobs in hand, and whoever wanted them with the books in his own stood there without having lent anything, and everybody who wanted
+the books behind him (2.7 seconds of 2 in a test). The books, the loads and the jobs he only tries to get, about once in a millisecond, as nobody says when
+one is free: so his limit holds whatever another thread is at. Up to ten tries were seen to fail in a row. In a test with the game's timer two who waited had
+them within 4.2 ms in 99 of 100 cases, and 9 at the latest; eight, with 400 jobs, within 9.6 ms, and 21 of 4,000 after more than 12.
+
+Of those who wait for a texture two do not go on without the books, and wait for them without a limit: `Files::now`, which says what a handle shows, as a copy
+of nothing would lose what is in the file; and `level_image`, a picture for the processor, which then waits for the card as well. The time another thread has
+the books is not taken off the texture's: its time begins when they were seen, and where they cannot be looked into at its end, what was lost is given back,
+once. Both lend their rank meanwhile, and so does who asks for a texture in the title's own memory (`Files::plain`, `known`). Those who are lent one are
+`pc-files` and the two `pc-loads`. The threads that read (`pc-reads`) have the books and the jobs in hand too, when they lay out what they read, and are lent
+none: they set their rank themselves, above the usual one, and would be left with another.
 
 What a handle shows for the first time goes before what makes another one finer (`Card::ahead`): while more than 4 MiB wait for the card, such first views have
 a list of their own in front. Nothing overtakes what it builds on. The threads that read do the same: while urgent reads come, one of them is kept free
