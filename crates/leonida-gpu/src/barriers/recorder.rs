@@ -564,8 +564,11 @@ pub(crate) mod weight {
     pub(crate) const WORK: u32 = 4;
     /// A copy, a clear or a resolve, and what the work behind it says anew.
     pub(crate) const COPY: u32 = 10;
+    /// A mesh dispatch. More than was measured of one behind another with the same pipeline: counted as [`WORK`] a B570 was lost
+    /// in lists of such alone, in two routes of five where 40 went into one, and in none of fifteen where 20 did.
+    pub(crate) const MESH: u32 = 12;
     /// A mesh pipeline put on the list.
-    pub(crate) const MESH_PIPELINE: u32 = 12;
+    pub(crate) const MESH_PIPELINE: u32 = 4;
     /// A ray-tracing build.
     pub(crate) const BUILD: u32 = 4;
 
@@ -1513,7 +1516,7 @@ impl Recorder {
     #[inline]
     pub(crate) unsafe fn DispatchMesh(&self, x: u32, y: u32, z: u32) {
         self.before_mesh();
-        self.weighs(weight::WORK);
+        self.weighs(weight::MESH);
         if !self.note(|_| Command::Mesh(x, y, z)) {
             // SAFETY: the caller's.
             unsafe { self.list7.DispatchMesh(x, y, z) }

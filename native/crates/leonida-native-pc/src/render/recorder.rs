@@ -853,6 +853,9 @@ fn list_cut_for(asked: Option<u32>, card: Option<Intel>) -> u32 {
 }
 
 const DRAW: u32 = 4;
+/// A mesh draw with the pipeline that is there already. Counted as [`DRAW`] a B570 was lost in the classic renderer in lists of such alone, in two routes
+/// of five where 40 went into one, and in none of fifteen where 20 did.
+const MESH: u32 = 12;
 /// A copy, a clear, and what the work behind it says anew.
 pub(super) const COPY: u32 = 10;
 /// A ray structure that is built, brought up to date or made smaller.
@@ -861,6 +864,10 @@ pub(super) const BUILD: u32 = 4;
 fn mesh_length() -> u32 {
     static UNITS: OnceLock<u32> = OnceLock::new();
     *UNITS.get_or_init(|| std::env::var("LEONIDA_LIST_CUT_MESH").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > DRAW).unwrap_or(16))
+}
+
+fn mesh_again() -> u32 {
+    mesh_length().min(MESH)
 }
 
 /// `LEONIDA_NATIVE_RENDER_LIST_COUNTED=1`: whoever records into a list counts that it has it, as before ([`Borrowed`]).
@@ -1463,8 +1470,11 @@ impl Recorder {
             }
             self.worked = true;
             // (A mesh pipeline that is put in place behind the barriers has counted there.)
-            let whole = matches!(work, Work::Groups { .. } | Work::Indirect { kind: 3, .. }) && !self.sets_later(made);
-            self.units += if whole { mesh_length() } else { DRAW } - 1;
+            self.units += match (matches!(work, Work::Groups { .. } | Work::Indirect { kind: 3, .. }), self.sets_later(made)) {
+                (true, false) => mesh_length(),
+                (true, true) => mesh_again(),
+                (false, _) => DRAW,
+            } - 1;
             self.tally.draws += 1;
             if rr::makes() {
                 self.tell_of_rays(Pipe::Graphics);

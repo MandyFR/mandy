@@ -127,9 +127,9 @@ fn a_run_of_mesh_dispatches_has_one_bind() {
         r.Dispatch(1, 1, 1);
         r.DispatchMesh(1, 1, 1);
     }
-    // (Five pieces of work, and the mesh pipeline put on the list twice.)
+    // (Four mesh dispatches, a dispatch, and the mesh pipeline put on the list twice.)
     use crate::barriers::weight;
-    assert_eq!(r.weight(), 5 * weight::WORK + 2 * weight::MESH_PIPELINE);
+    assert_eq!(r.weight(), 4 * weight::MESH + weight::WORK + 2 * weight::MESH_PIPELINE);
     closed(&r);
     let names: Vec<String> = mock.taken().iter().map(|c| read(c).0).filter(|n| !n.starts_with("SetGraphics")).collect();
     let (bind, mesh_work) = ("SetPipelineState", "DispatchMesh");
