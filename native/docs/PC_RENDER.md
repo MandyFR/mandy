@@ -952,14 +952,28 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   * **When the card is lost** (Windows starts its driver again, or another program brings it down) nothing can be made any more, and every pipeline that is
     left fails at once. Up to 2.2.4 those counted as ones that cannot be made: the step said that all was compiled, no later start looked again, and they
     were compiled in play until another driver came. Now the process ends (0x887a0005), also while it still looks for what is missing, as it does where
-    the driver finds no memory for a pipeline (0xc000012d; only where the PC had little left at some time since that pipeline was begun, for a driver may
-    say so of one it merely failed on). Another goes on after four seconds (8, 16, 30 and 30 where none was made), or once the PC has memory again (a minute at the most), with
+    the driver finds no memory for a pipeline (0xc000012d; only where the PC had less than 2 GiB left at some time since that pipeline was begun, for a driver
+    may say so of one it merely failed on). Another goes on after four seconds (8, 16, 30 and 30 where none was made), or once the PC has memory again (a minute at the most), with
     what was in hand made alone, as behind a crash.
     But another program may have brought the card down, and all threads lose it together. So a pipeline goes on the list for it only when the card was lost
-    twice while nothing else was made, and does another one behind that. (One that is no suspect is made before them each time: it tells that the card is
-    well.) Until then nothing is written. One there is no memory for alone either counts as one that cannot be made, is not listed, and the game
+    twice while nothing else was made, and is there again behind that. One that was made before tells that, made once more before the suspects each time; where none is there yet,
+    one that is no suspect. (Or the driver refuses all that are left, or nothing at all is there or left, and the next process got its device.) Until then nothing
+    is written. One there is no memory for alone either counts as one that cannot be made, is not listed, and the game
     makes it in play. A card that is lost whatever is made ends the step after five processes. `ready-<number>.bin` has
-    another first word since, so that every PC looks once more whether something is missing.
+    another first word since, so that every PC looks once more whether something is missing. So has `broken.txt`: up to 2.2.5 one loss was enough for that
+    list, or a PC without memory, and nobody can tell which of its lines are such. All of them are tried once more; what crashes the driver is found again.
+  * **Where this step differs from the other renderer's** (`apps/leonida/src/warm.rs`, `docs/pipeline-recipes.md`). The same in both: five processes in a row
+    that made nothing are the most, with 4, 8, 16, 30 and 30 seconds before the next; "no memory" is believed under 2 GiB; a start that was short of memory
+    is no failure, and the next one goes on.
+
+    | | The other renderer | This one | Why |
+    |---|---|---|---|
+    | The most in one start | 20 losses of the card, 20 times without memory (all within 30 s are one) | 30 ends of any kind | There up to 16 processes lose the card together, here there is one. |
+    | No memory for one alone | tried twice | tried once | Before that one this step waits up to a minute for memory. |
+    | An allocation of our own that fails | not the pipeline's fault under 2 GiB | a crash: made alone, listed if it fails there as well | There what the process said is read, here only how it ended. |
+    | Listed for a lost card | out until the next start makes it, for good after the second such start | for good, with this driver | Once all is there no start here goes through the pipelines any more; there each one that has any to make does. |
+    | Gives the whole list up | after two failed starts | never | Here it takes two seconds to see what is missing, and the window has a button to play. |
+    | A compile that does not come back | ended after 180 s and listed; 20 minutes with none done end the start | 5 minutes without the processor: listed. At work: 46 minutes with none done, then the game's, on no list for crashes | There a process makes one at a time, so its silence is that pipeline's. Here an end of the process costs what all threads are at. |
   * How far it is goes by what is left to do and not by how many: a pipeline whose two programs the driver has just had takes it 3 ms, the first of a pair
     220 on average and one of the large programs of compute 15 seconds. The driver's time goes with the length of a program's code
     (`Pipelines::work`: so many milliseconds for each KiB, by kind), and what is expected this way was within 5 % of what it took.

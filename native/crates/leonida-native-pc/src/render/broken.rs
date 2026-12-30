@@ -5,7 +5,8 @@
 //! was in hand then, one at a time. What it crashes on alone, too, goes on a list on disk ([`Broken`]) and is not compiled any more.
 //!
 //! A card that is lost ends that process as well, and there another program may be the cause. So such a pipeline is made alone once more, and is listed only
-//! when the card was lost over it then, too, and does another one behind that. Until then it stays in the shared memory.
+//! when the card was lost over it then, too, and is there again behind that: it makes one again that was made before, or another one, or refuses all that are
+//! left. Until then it stays in the shared memory.
 //!
 //! The names on the list are those of [`super::compiled`]: another description or another code of a program is another pipeline. And the list is for one
 //! card, driver and build of Direct3D, as what is kept is; with another one it begins anew.
@@ -21,7 +22,9 @@ use super::compiled::{HEAD, Name};
 
 /// The list, in the folder of what is kept. (`apps/an earlier port`'s `native/prepare.rs` reads it, too.)
 pub(super) const FILE: &str = "broken.txt";
-const TITLE: &str = "pipelines this driver's compiler crashes on, for ";
+/// (Up to 2.2.5 it was "pipelines this driver's compiler crashes on, for ". One loss of the card, or a PC without memory, was enough for that list, and nobody
+/// can tell which of its lines are such. So it is not read, once: what crashes the driver is found again, by two crashes.)
+const TITLE: &str = "pipelines this driver's compiler does not get through with, for ";
 /// Beside it, those the driver was at for so long before play that the player may not have waited ([`Broken::slow`]).
 pub(super) const SLOW: &str = "slow.txt";
 const SLOW_TITLE: &str = "pipelines this driver took too long over before play, so that the game makes them, for ";
@@ -407,6 +410,10 @@ pub(super) mod tests {
         assert!(slow(2).names().is_empty() && slow(1).names().is_empty() && open(1).has(5));
         // Another driver: everything is tried again, and the old list does not come back.
         assert!(!open(2).has(5) && !open(1).has(5));
+        // Up to 2.2.5 one loss of the card was enough for the list, whoever had brought it down, and so was a PC without memory: that list is not believed.
+        let before = format!("pipelines this driver's compiler crashes on, for {}\n00000000000000000000000000000005 compute 0000000000000007\n", "01".repeat(HEAD));
+        std::fs::write(at.join(FILE), before).unwrap();
+        assert!(!open(1).has(5) && !at.join(FILE).exists());
         std::fs::write(at.join(FILE), "something else\n00000000000000000000000000000005 x\n").unwrap();
         assert!(!open(1).has(5));
         let _ = std::fs::remove_dir_all(&at);

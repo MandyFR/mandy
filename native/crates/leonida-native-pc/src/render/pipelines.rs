@@ -597,6 +597,14 @@ impl Pipelines {
         s.recipe(of, quad)?.1.keep(s, compiled, begins)
     }
 
+    /// Has the driver make a pipeline once more that is there already, and lets it go: then the card is well.
+    pub(super) fn makes_again(&self, of: &Pipeline, quad: bool) -> Result<(), String> {
+        let s = &*self.shared;
+        let recipe = s.recipe(of, quad)?.1;
+        let (first, pixel, ..) = recipe.code(&s.pack, s.broken.get())?;
+        recipe.make_of(&s.device, &first, pixel.as_deref(), None).map(drop)
+    }
+
     /// What [`Self::keep`] has to do for a pipeline, and the name it is kept under.
     pub(super) fn missing(&self, of: &Pipeline, quad: bool) -> Result<(Missing, Name), String> {
         let s = &*self.shared;

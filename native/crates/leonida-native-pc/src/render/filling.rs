@@ -48,10 +48,10 @@ pub(super) fn says_none_left(why: &str) -> bool {
     why.contains("(0x8007000E)")
 }
 
-/// When [`watch`] saw last that the PC had little left.
+/// When [`watch`] saw last that the PC had next to nothing left ([`Memory::has_nothing`]).
 static SHORT: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// Whether the PC had little left at some time since `since`. (A driver may say "no memory" of a pipeline its compiler merely failed on. And what did fail
+/// Whether the PC had next to nothing left at some time since `since`. (A driver may say "no memory" of a pipeline its compiler merely failed on. And what did fail
 /// for want of memory has given its own back by the time it says so: how it is now is not enough.)
 pub(super) fn was_short(since: Instant) -> bool {
     was_short_by(since, *SHORT.lock().unwrap_or_else(PoisonError::into_inner), Memory::now())
@@ -59,7 +59,7 @@ pub(super) fn was_short(since: Instant) -> bool {
 
 /// The same, by when it was last `seen` so and by what it has now.
 pub(super) fn was_short_by(since: Instant, seen: Option<Instant>, now: Option<Memory>) -> bool {
-    now.is_none_or(|now| now.is_short()) || seen.is_some_and(|at| at >= since)
+    now.is_none_or(|now| now.has_nothing()) || seen.is_some_and(|at| at >= since)
 }
 
 pub(super) fn sees_to_room() -> bool {
@@ -133,6 +133,11 @@ impl Memory {
     /// The PC has little left, whoever has it.
     pub(super) fn is_short(&self) -> bool {
         self.free < self.all / 8 || self.promise < PROMISE
+    }
+
+    /// The PC has so little left that one pipeline may not find what it needs: 2 GiB, whatever the PC has in all, as in the other renderer.
+    pub(super) fn has_nothing(&self) -> bool {
+        self.free.min(self.promise) < PROMISE
     }
 
     /// One more pipeline would better wait until another is made: this process has half of what ends it ([`Self::is_too_much`]), or the PC has little
@@ -234,7 +239,7 @@ pub(super) fn watch(too_much: impl Fn(&Memory) -> bool + Send + 'static) {
         loop {
             std::thread::sleep(LOOK);
             let Some(now) = Memory::now() else { continue };
-            if now.is_short() {
+            if now.has_nothing() {
                 *SHORT.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
             }
             if !too_much(&now) {
