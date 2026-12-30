@@ -42,7 +42,8 @@ const PACK: &str = "render.pack";
 /// our own programs are exact on AMD's cards, and one of the fog is the translation, with exact floats, on the RX 9000 ones.)
 /// (6: on NVIDIA's cards the mesh programs, too, read the constants of their tables at rows the driver does not know; a second program of the fog, which rain
 /// is said to ask for, has exact floats on the RX 9000 cards; four of the lamps' shadows no longer read what other lanes have
-/// not written yet; the reflections fade out on half-rough floors without a grain that stands still.)
+/// not written yet; the reflections fade out on half-rough floors without a grain that stands still, and
+/// the indirect light is gathered over the frames at the lowest setting too.)
 const PACK_IS: u32 = 6;
 /// What spares the driver of one kind of card (the word begins so), by the switch of the converter that takes it off and its name here; for every card
 /// (no word) what a player may not want in the picture. `make-pack` reads the switches itself; a pack made with one off is another pack ([`without`]).
