@@ -14,7 +14,20 @@ pub(in crate::render) fn nobody_asked() -> bool {
     std::env::var_os(PLACES).is_none()
 }
 
-/// The same where the card keeps the list of places itself, as on Intel's.
+/// No card keeps the list of places itself unless somebody asks for it: Intel's as little as others.
+#[test]
+fn the_switch_alone_has_the_card_keep_the_list() {
+    use crate::render::card::{Intel, TEST_INTEL};
+    let Some(gpu) = Gpu::get().filter(|_| nobody_asked()) else { return };
+    for card in [None, Some(Intel::Other)] {
+        TEST_INTEL.set(card);
+        let rays = Rays::new(&gpu.device, &crate::render::mapper::Mapper::new(&gpu.device).unwrap());
+        TEST_INTEL.set(None);
+        assert!(!rays.expect("structures for rays").card_keeps());
+    }
+}
+
+/// The same where the card keeps the list of places itself.
 fn kept_by_the_card() -> Option<(Gpu, Rays)> {
     let gpu = Gpu::get()?;
     let mapper = crate::render::mapper::Mapper::new(&gpu.device).unwrap();
@@ -691,7 +704,7 @@ impl Card<'_> {
 
 const NONE: (bool, u32) = (false, NOWHERE);
 
-/// The books and the list of places as the processor keeps it, with every card but Intel's: it says at once what is recorded, and nothing goes to the card for it.
+/// The books and the list of places as the processor keeps it, unless the switch is on: it says at once what is recorded, and nothing goes to the card for it.
 #[test]
 fn what_is_kept_beside_a_structure_follows_it() {
     let Some((_gpu, r)) = rays().filter(|_| nobody_asked()) else { return };

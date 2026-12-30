@@ -333,11 +333,15 @@ fn memory_is_there_before_the_card_sees_it() {
     assert_eq!([at, HIGH + 0x100, 0, 0x10].map(|at| s.d.r.is_there(at)), [true, true, false, false]);
 }
 
-/// A scene on a card that keeps the list of places itself, as Intel's do.
+/// A scene on a card that keeps the list of places itself.
 fn kept_by_the_card(list: Option<ID3D12GraphicsCommandList7>) -> Option<Scene> {
     use super::super::super::card::{Intel, TEST_INTEL};
+    use super::super::super::rays::TEST_PLACES;
+    // (What else is recorded is as on a card of Intel's: that is what these tests hold.)
     TEST_INTEL.set(Some(Intel::Other));
+    TEST_PLACES.set(true);
     let s = Scene::with(list);
+    TEST_PLACES.set(false);
     TEST_INTEL.set(None);
     s.inspect(|s| assert!(s.d.r.rays.card_keeps()))
 }
@@ -432,7 +436,7 @@ fn instances_wait_for_a_structure_of_the_same_call() {
     assert_eq!(dispatches, 4, "{order:?}");
 }
 
-/// With every other card the processor keeps that list, as it always did, and not one program, barrier or list more is recorded for it.
+/// Without the switch the processor keeps that list, as it always did, and not one program, barrier or list more is recorded for it.
 #[test]
 fn nothing_more_is_recorded_where_the_processor_keeps_the_list() {
     let (all, list) = super::super::super::noted::tests::told(false, std::time::Duration::ZERO);

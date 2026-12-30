@@ -25,7 +25,7 @@
 // an instance of a structure nobody built names one with nothing in it, where with the address the card may never come back; so does one that names none.
 // None leaves here without a structure: that is legal, but Windows' own software card reads at 0 then.
 //
-// `places`: on Intel's cards that list is the card's own (`Places` in `rays.rs`). It is written behind the builds, in the order the card runs its lists, so it never says more than the card has
+// `places`: by a switch that list is the card's own (`Places` in `rays.rs`). It is written behind the builds, in the order the card runs its lists, so it never says more than the card has
 // done: lists are recorded beside each other and a frame ahead, and what the processor knows of a structure is not there yet.
 #define ROOT "RootConstants(num32BitConstants = 24, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)"
 

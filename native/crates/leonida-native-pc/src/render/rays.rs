@@ -417,13 +417,19 @@ enum Places {
     /// The processor writes it, as it records a build. The card may be a frame or two behind: until it has come so far it finds a structure there that it has
     /// not built yet.
     Processor(Mapped),
-    /// The card writes it itself, behind the builds ([`Rays::say`]), and where: a structure is there once it is built. On Intel's cards, whose losses as the world comes
-    /// in this may have to do with; with every other it is work for nothing that anybody has seen.
+    /// The card writes it itself, behind the builds ([`Rays::say`]): a structure is there once it is built, and until something is built over it. By the switch
+    /// alone ([`PLACES`]): rays may still read a structure when something is built over it, and nobody has counted whether the engine ever asks for that.
     Card(ID3D12Resource, u64),
 }
 
-/// Which way it is, whatever card there is.
+/// Which way it is, whatever card there is: `1` the card's own. By itself no card has it.
 pub(super) const PLACES: &str = "LEONIDA_NATIVE_RENDER_RAYS_PLACES";
+
+#[cfg(test)]
+thread_local! {
+    /// As if the switch were on, for this thread.
+    pub(super) static TEST_PLACES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 impl Places {
     fn at(&self) -> u64 {
@@ -731,7 +737,9 @@ pub(super) fn own_buffer(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Reso
 impl Rays {
     /// `mapper`: who puts memory behind the structures' addresses.
     pub(crate) fn new(device: &ID3D12Device, mapper: &Arc<Mapper>) -> Result<Rays, String> {
-        let card_keeps = asked(PLACES, super::card::intels());
+        let card_keeps = asked(PLACES, false);
+        #[cfg(test)]
+        let card_keeps = card_keeps || TEST_PLACES.get();
         Rays::on_a_card(device, mapper, super::card::rays_of(device), super::card::radeon(), card_keeps)
     }
 
