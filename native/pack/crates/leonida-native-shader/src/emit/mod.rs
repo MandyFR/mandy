@@ -535,6 +535,19 @@ fn heap_indices_apart() -> bool {
     radeon().is_some() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_HEAP_INDICES_APART").ok().as_deref()))
 }
 
+/// `LEONIDA_NATIVE_SHADER_JOINED_ADDITIONS` (on; `0` off, [`on_by_default`]): on an Intel card the lanes of a wave that add to one counter do it once
+/// between them, with their sum, in the compute program [`BINNED_RAYS`] (`lower/joined_adds.rs`). Each of its threads, one ray of the indirect light, adds
+/// to its probe's total and to one of the eight ways of its tile of the screen, and reads neither back; one addition to a counter waits for the other. On
+/// an Arc B580 it took 0.67 ms of a frame and 0.19 ms so, by a report of an earlier port; not measured here. The counters end as they did. In
+/// [`crate::SWITCHES`]. (Origin: NOTICE.md.)
+pub fn joins_additions(hash: u64) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    hash == BINNED_RAYS && intel() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_JOINED_ADDITIONS").ok().as_deref()))
+}
+
+/// The program that sorts the rays of the indirect light by their ways ([`joins_additions`]).
+const BINNED_RAYS: u64 = 0xcb6a_dcc6_da26_13ff;
+
 /// `LEONIDA_NATIVE_SHADER_FOG_TRANSLATED` (on; `0` off, [`on_by_default`]): in the pack `amd-64-later` (the RX 9000 cards, Radeons nobody knows here, and
 /// under Wine the RX 7000 ones) one program of the fog is the translation in place of ours (`TRANSLATED_LATER` in the pack's `ours.rs`). In [`crate::SWITCHES`].
 pub fn fog_translated() -> bool {

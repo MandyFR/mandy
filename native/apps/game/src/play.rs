@@ -57,6 +57,7 @@ const SPARED: &[(&str, &str, &str)] = &[
     ("intel-", "LEONIDA_NATIVE_SHADER_LDS_FENCE", "-fence"),
     ("intel-", "LEONIDA_NATIVE_SHADER_RAY_SOUND", "-rays"),
     ("intel-", "LEONIDA_NATIVE_SHADER_TYPED_COUNTS", "-counts"),
+    ("intel-", "LEONIDA_NATIVE_SHADER_JOINED_ADDITIONS", "-adds"),
     ("amd-64-rdna3", "LEONIDA_NATIVE_SHADER_HELPER_AT_ENTRY", "-helper"),
     ("amd-64-rdna2", "LEONIDA_NATIVE_SHADER_LIGHT_APART", "-light"),
     ("amd-", "LEONIDA_NATIVE_SHADER_DWORD_COMPARES", "-dwords"),

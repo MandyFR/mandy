@@ -40,6 +40,9 @@ pub(super) mod tables;
 pub(super) mod reflection_color;
 #[path = "lower/glass_smudge.rs"]
 mod glass_smudge;
+/// Additions the lanes of a wave make together, a child module likewise.
+#[path = "lower/joined_adds.rs"]
+mod joined_adds;
 /// The waits for stores that stand alone, a child module likewise.
 #[path = "lower/store_waits.rs"]
 pub(super) mod store_waits;
@@ -913,6 +916,8 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// The buffer atomic at hand is one its wave may make together, if it adds ([`joined_adds`]).
+    adds_together: bool,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
@@ -3843,6 +3848,7 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            adds_together: false,
             abort: None,
             rules: super::by_hash::current(),
             within_count: None,
@@ -16125,6 +16131,10 @@ impl<'a> Lower<'a> {
     /// `coords`, in the current block: the value the memory held.
     fn buffer_atomic(&mut self, op: u32, h: V, coords: [V; 3], vals: &[V]) -> V {
         let i32t = self.s.t.i32;
+        if self.adds_together && op == joined_adds::ADD {
+            self.cur = joined_adds::add_together(&mut self.s, self.cur, h, coords, vals[0]);
+            return self.s.m.i32(0);
+        }
         if op == u32::MAX {
             let mut args = vec![h];
             args.extend(coords);
@@ -16490,6 +16500,8 @@ impl<'a> Lower<'a> {
                 _ => None,
             };
             let at = self.begin_guarded(guard);
+            // (What the memory held is nobody's to ask then. In lane pairs a lane is no lane of the host's.)
+            self.adds_together = !returns && self.s.threads.is_some() && !LANE_PAIRS.get() && super::joins_additions(super::by_hash::current_hash());
             let r = match typed_view {
                 None => self.buffer_atomic(op, h, coords, &vals),
                 Some((typed, signed, element)) => {

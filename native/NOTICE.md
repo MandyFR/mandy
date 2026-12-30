@@ -122,6 +122,8 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
 - **Pixels left out by their depth on RX 7000 cards** (`leonida_native_shader` `emit/bitcode/opt/more.rs`, `kills_by_depth`, and `emit/mod.rs`, `with_kills_by_depth`;
   `leonida_native_pack` `STOPPED` and `by_depth`; `leonida-native-pc` `render/by_depth.rs`, with their tests): clancy-larp v3.1.13 (`1104c54f`, `a4a17c21`, ka1qux),
   from VIctory Bogdy V3.4 and V3.4.1 (`545b6df`, `b7ba3a7`), after quiet_orbit and DominickDuh, all GPL-3.0-or-later.
+- **Additions a wave makes together on Intel's cards** (`leonida_native_shader` `emit/lower/joined_adds.rs`) and **waves of 64 lanes on RX 9000 cards** (`emit/mod.rs`,
+  `WHOLE_WAVE_PROGRAMS`): as in the classic renderer; whose they are say this file, below, and `docs/credits.md`.
 - **A second program whose places differ between the lanes on RX 6000 cards** (`leonida_native_shader` `emit/shader.rs`, `LIGHT_AROUND`): vcrpj3v2, by way of
   RYUKI (GPL-3.0) and Hustler AMD (GPL-3.0-or-later).
 - **A search without end in the last job of a view** (`leonida-native-pc` `engine/unheld.rs`): after Fidelity's `heap_events.rs`, by way of Hustler AMD

@@ -197,6 +197,9 @@ classic renderer does too:
 * bytes that a `v_perm_b32` puts together from several distances are taken one by one: of a byte swap in shifts and masks it made a wrong one;
 * a fence of the group's memory goes before each access to it where a console wave is one of the host's: it moved reads ahead of writes.
 
+Since version 6 the lanes of a wave that add to one counter do it once between them, in the program that sorts the rays of the indirect light by their ways
+(`emit/lower/joined_adds.rs`; `LEONIDA_NATIVE_SHADER_JOINED_ADDITIONS=0`: as before).
+
 **What is made again by these two.** Compared program by program with the packs of the version before (all of them seen by the Windows SDK's validator): of 38,088
 programs 19,878 are others on Intel's cards (4,818 pixel programs, each with its quad mask, 8,627 mesh, 994 vertex, 349 compute, 272 halves of pairs), and of the list's
 99,323 pipelines 42,641 are the driver's to make again. On RX 7000 cards 5 pixel programs with their quad masks (of the six named, `c10e7d95d8266d2a` comes out as it

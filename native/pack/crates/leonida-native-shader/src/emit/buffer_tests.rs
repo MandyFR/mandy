@@ -3319,6 +3319,35 @@ pub(super) mod gpu {
         }
     }
 
+    /// In one program of an Intel card a wave adds to a buffer once for each place; an addition whose old value is read, any other atomic, any other program
+    /// and any other card's are what they were.
+    #[test]
+    fn a_wave_adds_together_in_one_program_of_an_intel_card() {
+        use super::super::{BINNED_RAYS, TEST_INTEL};
+        if std::env::var_os("LEONIDA_NATIVE_SHADER_JOINED_ADDITIONS").is_some() {
+            return;
+        }
+        const ADD: u8 = 0x32;
+        let made = |intel, program, op, reads| {
+            let _program = super::super::by_hash::enter_hash(program);
+            let mut body = vec![vop1(0x001, 5, 128), vop1(0x001, 0, 135), vop1(0x001, 1, 131)];
+            body.extend(buffer_atomic(op, 0, 5, 8, false, reads));
+            TEST_INTEL.set(Some(intel));
+            let (shader, ops) = super::super::shader::recording(|| build_cs(&body, false));
+            TEST_INTEL.set(None);
+            let of_waves: Vec<_> = ops.into_iter().filter(|o| o.starts_with("wave") || o.starts_with("atomic")).collect();
+            (shader.dxil, of_waves)
+        };
+        let (dxil, joined) = made(true, BINNED_RAYS, ADD, false);
+        assert_eq!(joined, ["waveReadLaneFirst.i32", "waveActiveOp.i32", "waveIsFirstLane", "atomicBinOp.i32"]);
+        super::super::validator::Validator::load(None).unwrap().validate(&mut dxil.clone()).unwrap();
+        for (program, op, reads) in [(BINNED_RAYS, ADD, true), (BINNED_RAYS, 0x3a, false), (BINNED_RAYS, 0x31, false), (BINNED_RAYS + 1, ADD, false)] {
+            assert_eq!(made(true, program, op, reads).1.len(), 1, "{program:#x} {op:#x} {reads}");
+        }
+        let other = made(false, BINNED_RAYS, ADD, false);
+        assert!(other.1.len() == 1 && other == made(false, 1, ADD, false), "another card's");
+    }
+
     /// Which way a count goes by the view's mark: where it is one of whole numbers the typed one of its sign, else the raw one. (No run on the cards here
     /// tells them apart: they take a raw count through a typed view as well.)
     #[test]
