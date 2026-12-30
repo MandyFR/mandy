@@ -916,10 +916,12 @@ enum Refusal {
     /// Vertex format 16 whose header (the 32 bytes before the vertex buffer) is not readable
     /// title memory.
     Header,
+    /// The device gave no size for the structure.
+    NoResult,
 }
 
 impl Refusal {
-    const ALL: [Refusal; 8] = [
+    const ALL: [Refusal; 9] = [
         Refusal::VertexFormat,
         Refusal::IndexFormat,
         Refusal::Alignment,
@@ -928,6 +930,7 @@ impl Refusal {
         Refusal::Layout,
         Refusal::Unreadable,
         Refusal::Header,
+        Refusal::NoResult,
     ];
 
     #[cfg(feature = "diagnostics")]
@@ -941,6 +944,7 @@ impl Refusal {
             Refusal::Layout => "array of pointers",
             Refusal::Unreadable => "unreadable",
             Refusal::Header => "format 16 header",
+            Refusal::NoResult => "no size from the device",
         }
     }
 
@@ -3237,7 +3241,9 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         }
         if let Some(mut job) = job(dest, d + 8) {
             job.posts = posts;
-            size_job(ready, &mut job);
+            if !size_job(ready, &mut job) {
+                continue;
+            }
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
             // memory requirement for the output acceleration structure is the same as in the
             // input"), not a full build's: the title updates a compacted structure in the range
@@ -3455,7 +3461,9 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         let _ = i;
         if let Some(mut job) = job(dest, d + 8) {
             job.flags = compact::rehydrate_flags(job.flags, job.top, crate::perf_flags::rt_compact_prebuilt());
-            size_job(ready, &mut job);
+            if !size_job(ready, &mut job) {
+                continue;
+            }
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
             jobs.push(job);
@@ -3822,7 +3830,48 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
 /// The host's sizes of `job` built in full (an update's scratch beside them), into
 /// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
 /// build sets later (transforms, decoded indices and positions, the instances) present.
-fn size_job(ready: &Ready, job: &mut Job) {
+/// False when the device gives none ([`sized`]): the build is refused, counted, and the record
+/// at its destination ends.
+fn size_job(ready: &Ready, job: &mut Job) -> bool {
+    ask_sizes(ready, job);
+    match sized(&job.info) {
+        Ok(()) => true,
+        Err(r) => {
+            r.count();
+            map().as_mut().and_then(|m| gone(m, job.dest));
+            false
+        }
+    }
+}
+
+/// Whether the device sized a structure. No scratch is an answer; no result is none (the
+/// driver would not say how much it writes at the destination). (Adapted from a
+/// GPL-3.0-or-later port, native/NOTICE.md.)
+fn sized(info: &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO) -> Result<(), Refusal> {
+    if info.ResultDataMaxSizeInBytes != 0 {
+        return Ok(());
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!("host ray tracing: the device gives a structure no size; such builds are refused (said once)");
+    });
+    Err(Refusal::NoResult)
+}
+
+#[cfg(test)]
+#[test]
+fn a_structure_without_a_size_is_refused_and_one_without_scratch_is_not() {
+    let info = |result, scratch| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
+        ResultDataMaxSizeInBytes: result,
+        ScratchDataSizeInBytes: scratch,
+        UpdateScratchDataSizeInBytes: 0,
+    };
+    assert!(sized(&info(256, 0)).is_ok());
+    assert!(matches!(sized(&info(0, 256)), Err(Refusal::NoResult)));
+}
+
+/// [`size_job`]'s question.
+fn ask_sizes(ready: &Ready, job: &mut Job) {
     let stand_in = ready.empty_gpu;
     let mut geometries = job.geometries.clone();
     for g in job.transforms.iter().map(|t| t.0) {
