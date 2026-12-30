@@ -145,6 +145,10 @@ fn the_failed_note_is_the_one_the_launcher_reads() {
         FIRST_START.contains("format!(\"The pipeline list's precompile failed ({why}); the next start {next}.\")"),
         "first_start.rs no longer writes the failed note list_not_made reads"
     );
+    // (By these the launcher knows that nobody tries it again, `Unmade::LastTry`.)
+    for next in ["\"begins the game without it, for that was the second time\"", "\"does not try it again, for that was the second time: "] {
+        assert!(FIRST_START.contains(next), "first_start.rs no longer says {next}");
+    }
 }
 
 /// The note when a first start's precompile was stopped: `list_not_made`
