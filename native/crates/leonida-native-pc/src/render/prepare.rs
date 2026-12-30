@@ -491,10 +491,10 @@ fn compiled_for(head: &[u8], places: &Places, files: &[PathBuf], amd: bool) -> b
         tracing::info!("PC renderer: the driver took too long over some pipelines before: {once} are made once more, behind all others, and {twice} are the game's, unless they are there");
     }
     let came = by_another(other, Some(&slow), &mut look);
-    let whole = matches!(came, Ok((true, _)));
+    let (whole, says) = (matches!(came, Ok((true, ..))), told_after(&came));
     let (Far { looked, missing, made, work, done }, minutes) = (last, began.elapsed().as_secs_f64() / 60.0);
     match came {
-        Ok((true, names)) => {
+        Ok((true, names, _)) => {
             Broken::gone_over(&folder);
             tracing::info!("PC renderer: everything is compiled before play: {missing} pipelines, {minutes:.1} minutes");
             let _ = Times::add(&times, &took(last, awake() - from));
@@ -520,9 +520,10 @@ fn compiled_for(head: &[u8], places: &Places, files: &[PathBuf], amd: bool) -> b
         }
         Err(why) => {
             tracing::warn!(why, "PC renderer: pipelines are not compiled before play");
-            let [about, text] = told_behind(&why).map(leonida_native_usual::words);
-            crate::panels::lasting_notice(about, text);
         }
+    }
+    if let Some([about, text]) = says.map(|keys| keys.map(leonida_native_usual::words)) {
+        crate::panels::lasting_notice(about, text);
     }
     if shown && waiting::wish() == Wish::End {
         tracing::info!("the player closed the window before the game had begun");
@@ -727,10 +728,10 @@ fn assign_compiler(job: &Owned, child: &Child) -> windows::core::Result<()> {
 const NOTED: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 120 });
 
 /// Has another process compile ([`compile_everything`]), and one more when that crashes ([`Runs`]). `look` gets how far it is, again and again, and says
-/// whether to go on. Then whether everything is finished that can be, and the files the driver and Windows have of it.
+/// whether to go on. Then whether everything is finished that can be, the files the driver and Windows have of it, and for how many there was no memory.
 /// `slow`: what the driver took too long over in a start before: it is made behind all others, or passed over if that was so twice. What it is at for
 /// [`NOTED`] with nothing done meanwhile comes to it.
-fn by_another(mut other: Command, slow: Option<&Broken>, look: &mut dyn FnMut(Far) -> bool) -> Result<(bool, Vec<String>), String> {
+fn by_another(mut other: Command, slow: Option<&Broken>, look: &mut dyn FnMut(Far) -> bool) -> Result<(bool, Vec<String>, u32), String> {
     let sheet = Shared::new()?;
     // SAFETY: a handle of this process that says no more than whether it still runs; one started from here on can have it.
     let own = Owned(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, true, std::process::id()) }.map_err(|e| format!("a handle of this process: {e}"))?);
@@ -856,7 +857,7 @@ fn by_another(mut other: Command, slow: Option<&Broken>, look: &mut dyn FnMut(Fa
     match (sheet.whole.load(Acquire) != 0 && runs.without == 0, ended.success() || stopped.is_some()) {
         (whole, true) => {
             slow.filter(|_| whole).inspect(|slow| slow.all_made(&given_up));
-            Ok((whole, names))
+            Ok((whole, names, runs.without))
         }
         (_, false) => Err(format!("the process that compiles ended with {ended}")),
     }
@@ -879,10 +880,22 @@ fn says_what_was_in_hand(held: &[(bool, String)], goes_on: bool, code: u32) {
     }
 }
 
+/// What the player reads behind the step before play that came to this ([`by_another`]), if anything.
+fn told_after(came: &Result<(bool, Vec<String>, u32), String>) -> Option<[&'static str; 2]> {
+    match came {
+        Err(why) => Some(told_behind(why)),
+        // (The next start looks again, and it helps to close other programs before it.)
+        Ok((_, _, 1..)) => Some(MEMORY_IS_SHORT),
+        Ok(_) => None,
+    }
+}
+
+const MEMORY_IS_SHORT: [&str; 2] = ["f3.ram", "alert.close_programs"];
+
 /// What the player reads when the step before play ended before its time (`why`), and what it is about: the keys of two texts of both engines.
 fn told_behind(why: &str) -> [&'static str; 2] {
     let is_memory = [filling::NO_MEMORY, filling::NONE_LEFT].iter().any(|code| why.ends_with(&format!("{code:#x}")));
-    if is_memory { ["f3.ram", "alert.close_programs"] } else { ["notice.driver.title", "notice.prepare.goes_on"] }
+    if is_memory { MEMORY_IS_SHORT } else { ["notice.driver.title", "notice.prepare.goes_on"] }
 }
 
 /// What a start that compiled everything (`far`) in `secs` tells the next ones: nothing unless that was most of the list. (To look for what is missing

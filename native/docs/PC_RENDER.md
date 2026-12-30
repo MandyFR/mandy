@@ -962,7 +962,7 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
     one that is no suspect. (Or the driver refuses all that are left, or nothing at all is there or left, and the next process got its device.) Until then nothing
     is written. One there is no memory for alone either is not listed, and the game makes it in play. The other processes of that start pass it over (else each
     would begin with the same ones again, and with more of them than threads none would come to the others). But such a start is no whole one: the next looks
-    again and tries them once more, and the old list below stays. A card that is lost whatever is made ends the step after five processes. `ready-<number>.bin` has
+    again and tries them once more, the player reads that it helps to close other programs, and the old list below stays. A card that is lost whatever is made ends the step after five processes. `ready-<number>.bin` has
     another first word since, so that every PC looks once more whether something is missing. The list of what
     the driver crashes on begins anew as well, in `broken-2.txt`: up to 2.2.5 one loss was enough for `broken.txt`, or a PC without memory, and nobody can tell
     which of its lines are such. The step does not read the old one; what crashes the driver is found again. But the game leaves out what is on it until a step

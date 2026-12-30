@@ -7,7 +7,7 @@ use crate::render::pipelines::tests::compiled as program;
 use crate::render::testgpu::Gpu;
 
 /// (Without a list of what the driver takes too long over: most have nothing to do with it.)
-fn by_another(other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(bool, Vec<String>), String> {
+fn by_another(other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(bool, Vec<String>, u32), String> {
     super::by_another(other, None, look)
 }
 
@@ -374,7 +374,7 @@ fn another_process_compiles_what_is_missing() {
             last = far;
             true
         };
-        let (came, names) = by_another(other(), look).unwrap();
+        let (came, names, _) = by_another(other(), look).unwrap();
         assert!(came);
         assert_eq!(last.done, last.work);
         assert!(last.work >= last.missing * AGAIN.div_ceil(REST));
@@ -647,7 +647,7 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
     let written = || std::fs::read_to_string(kept.join(broken::SLOW)).unwrap_or_default().lines().skip(1).map(|line| line.split_once(' ').unwrap().1.to_owned()).collect::<Vec<_>>();
     let begin = |set: &[(&str, &str)]| {
         let mut all = Vec::new();
-        let came = super::by_another(other(set), Some(&slow()), &mut |far| (all.push(far), true).1).map(|(whole, _)| whole);
+        let came = super::by_another(other(set), Some(&slow()), &mut |far| (all.push(far), true).1).map(|(whole, ..)| whole);
         let fewer = std::fs::read(&starts).unwrap();
         // (Only behind one that ran out of memory over several has the next half of the threads, and none is left with fewer over one pipeline.)
         let halves = set.iter().any(|(name, _)| *name == FULL);
@@ -770,10 +770,10 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
     let six = (1..=6).map(|n| format!("{n:016x}")).collect::<Vec<_>>().join(",");
     for time in ["at first", "and at the next start"] {
         let mut last = Far::default();
-        let came = super::by_another(other(&[(REFUSES, &six), (FULL, "1")]), None, &mut |far| (last = far, true).1).map(|(whole, _)| whole);
+        let came = super::by_another(other(&[(REFUSES, &six), (FULL, "1")]), None, &mut |far| (last = far, true).1).map(|(whole, _, without)| (whole, without));
         let count = std::fs::read(&starts).unwrap().len();
         println!("no memory for six, and none there, {time}: {came:?}, {last:?}, {count} starts, {:?}", named());
-        assert_eq!((came, named().len(), open(&kept).len() as u64), (Ok(false), 0, ALL - 6), "{time}: {count} starts");
+        assert_eq!((came, named().len(), open(&kept).len() as u64), (Ok((false, 6)), 0, ALL - 6), "{time}: {count} starts");
         assert!((2..=5).contains(&count), "{time}: {count} starts");
     }
     let (came, far, count, _) = begin(&[]);
@@ -817,7 +817,7 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
     // The player does not wait for it: the step is over in a moment, and all that was done is kept.
     anew();
     let (began, set) = (Instant::now(), [(SPINS, "0000000000000007:0"), (LIMITS, "600000,600000")]);
-    let came = by_another(other(&set), &mut |far| far.missing == 0 || far.made + 1 < far.missing).map(|(whole, _)| whole);
+    let came = by_another(other(&set), &mut |far| far.missing == 0 || far.made + 1 < far.missing).map(|(whole, ..)| whole);
     println!("nobody waits: {came:?}, {:.1} s", began.elapsed().as_secs_f64());
     assert_eq!((came, named().len(), open(&kept).len() as u64), (Ok(false), 0, ALL - 1));
     // The game is ended in the middle, as one is whose launcher is closed. Its compiler goes with it, though it is at one for good. That was no crash, and nobody
@@ -849,7 +849,7 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
             since = since.filter(|_| far.missing > 0 && far.made + at_once == far.missing).or_else(|| Some(Instant::now()));
             since.is_none_or(|since: Instant| since.elapsed() < Duration::from_secs(most)) && began.elapsed() < Duration::from_secs(most + 60)
         });
-        (came.map(|(whole, _)| whole), last.missing as u64, written())
+        (came.map(|(whole, ..)| whole), last.missing as u64, written())
     };
     anew();
     let set = [(SPINS, "0000000000000007:0"), (LIMITS, "600000,600000")];
@@ -868,7 +868,7 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
     // of them the other threads would make the rest, wherever it stood.)
     anew();
     let noted = slow();
-    (1..=4).for_each(|n| drop(noted.add(noted_name(&gpu, &pack, n), &format!("compute {n:016x}"))));
+    assert!((1..=4).all(|n| noted.add(noted_name(&gpu, &pack, n), &format!("compute {n:016x}"))));
     let four = (1..=4).map(|n| format!("{n:016x}:0")).collect::<Vec<_>>().join(",");
     let (came, ..) = waits(&[(SPINS, &four), (LIMITS, "600000,600000")], 4);
     assert_eq!((came, open(&kept).len() as u64), (Ok(false), ALL - 4), "those that were noted come behind all others");
@@ -886,7 +886,7 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
         true
     });
     println!("one after the other: {came:?}, {:?} in all, {longest:?} without one, {most} noted", began.elapsed());
-    assert_eq!(came.map(|(whole, _)| whole), Ok(true));
+    assert_eq!(came.map(|(whole, ..)| whole), Ok(true));
     assert!(began.elapsed() > 2 * NOTED - Duration::from_secs(1), "{:?}", began.elapsed());
     assert!(most == 0 || longest + Duration::from_millis(200) >= NOTED, "{most} were noted, and it never stood still for longer than {longest:?}");
     assert!(written().is_empty(), "{:?}", written());
@@ -916,7 +916,7 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
                 true
             });
             over.store(true, Relaxed);
-            came.map(|(whole, _)| whole)
+            came.map(|(whole, ..)| whole)
         });
         let (count, had) = (std::fs::read(&starts).unwrap().len(), std::fs::read_to_string(&had).unwrap().parse::<u32>().unwrap());
         println!("without a turn: {came:?}, {count} starts, {:?}; of 9 s it had {had} ms", named());
@@ -945,7 +945,7 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
         since = since.or_else(|| lost.exists().then(Instant::now));
         since.is_none_or(|at: Instant| at.elapsed() < Duration::from_millis(250))
     });
-    assert_eq!((came.map(|(whole, _)| whole), std::fs::read(&starts).unwrap().len()), (Ok(false), 1));
+    assert_eq!((came.map(|(whole, ..)| whole), std::fs::read(&starts).unwrap().len()), (Ok(false), 1));
 }
 
 /// The name a pipeline of one compute program of this pack is kept under.
@@ -970,6 +970,10 @@ fn the_player_reads_why_not_everything_is_prepared() {
     for code in [CARD_LOST, 0xc000_0005, stuck::WAITS] {
         assert_eq!(ended(code), ["notice.driver.title", "notice.prepare.goes_on"], "{code:#x}");
     }
+    // A start that was no whole one, for there was no memory for some: the same words. Where the player did not wait for the rest nothing is said.
+    let came = |whole: bool, without: u32| told_after(&Ok((whole, Vec::new(), without)));
+    assert_eq!([came(true, 0), came(false, 0), came(false, 3)], [None, None, Some(ended(filling::NONE_LEFT))]);
+    assert_eq!(told_after(&Err("the process that compiles ended with exit code: 0x887a0005".into())), Some(ended(CARD_LOST)));
     let texts = [ended(CARD_LOST), ended(filling::NONE_LEFT)].concat();
     for key in texts {
         let text = leonida_native_usual::words(key);
