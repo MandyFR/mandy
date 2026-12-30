@@ -10,7 +10,8 @@
 //! (`LEONIDA_NATIVE_CARD_MARKS=0`: nothing is written. As the usual engine's marks are, `leonida-gpu` `standing.rs`.)
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
+use std::time::Duration;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -110,6 +111,18 @@ pub(super) fn memory(device: &ID3D12Device, bytes: usize) -> windows::core::Resu
     }
 }
 
+/// The same where nobody waits for long: a thread that is at work gives it back in a moment, and one that stands keeps it.
+pub(super) fn soon<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    for _ in 0..50 {
+        match m.try_lock() {
+            Ok(it) => return Some(it),
+            Err(TryLockError::Poisoned(it)) => return Some(it.into_inner()),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+    None
+}
+
 impl Marks {
     fn new(device: &ID3D12Device) -> windows::core::Result<Marks> {
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
@@ -167,7 +180,21 @@ impl Marks {
 
     /// How the card stood to all of them, for the report on a lost one.
     fn told(&self) -> String {
-        let (sent, known) = (held(&self.sent), held(&KNOWN));
+        self.says(&held(&self.sent), &held(&KNOWN))
+    }
+
+    /// The same for a game that stands still, whose threads may stand with a lock in their hands.
+    fn told_at_once(&self) -> String {
+        match (soon(&self.sent), soon(&KNOWN)) {
+            (Some(sent), Some(known)) => self.says(&sent, &known),
+            _ => "; in which of its lists the card stands is not said: another thread has our notes of them".into(),
+        }
+    }
+
+    fn says(&self, sent: &[Option<Sent>], known: &[Known]) -> String {
+        if sent.iter().all(Option::is_none) {
+            return NO_MARKS.into();
+        }
         let name = |n: u32| match n {
             0 => "none of its programs".to_owned(),
             n if n < FIRST => OURS.get(n as usize).map_or_else(|| format!("work of kind {n}"), |&n| n.to_owned()),
@@ -186,6 +213,10 @@ impl Marks {
         let mut text = format!("; of the lists it had, the card had finished {done}, begun and not finished {}, and not begun {not_begun}", stood.len());
         if stood.is_empty() && not_begun == 0 {
             text += ": it was not at our work";
+        } else if stood.is_empty() {
+            // (A list is noted as it is closed. Who gives it to a queue comes later.)
+            text += ": it is in none of them. Those not begun may wait behind something, or no queue was given them yet; or the card is at work that has no marks (the \
+                     window's, textures, copies)";
         }
         for (s, last) in stood.iter().take(TOLD) {
             let queue = if s.queue == D3D12_COMMAND_LIST_TYPE_COMPUTE { "compute" } else { "graphics" };
@@ -200,7 +231,7 @@ impl Marks {
             // What comes behind the last is not begun; what is before it may still have been at work.
             let until = s.programs.iter().rposition(|n| n == last).map_or(0, |i| i + 1);
             let before: Vec<String> = s.programs[..until].iter().rev().take(NAMES).map(|&n| name(n)).collect();
-            let _ = write!(text, "; {} of its {} pieces of work begun, the last first: {}", until, s.programs.len(), before.join(", "));
+            let _ = write!(text, "; {} of its {} pieces of work begun, the last first{}: {}", until, s.programs.len(), if before.len() > 1 { NOT_SURELY } else { "" }, before.join(", "));
         }
         text
     }
@@ -288,6 +319,15 @@ pub(super) fn sent(open: &mut Open) {
     }
 }
 
+/// For the report on a game that stands still, whose card may well be there.
+pub(super) fn told_at_once() -> String {
+    MARKS.get().and_then(Option::as_ref).map_or_else(|| NO_MARKS.into(), Marks::told_at_once)
+}
+
+const NOT_SURELY: &str = " (each is noted in front of what it waits for: the card may still be at the second or the third)";
+/// Said where the card noted nothing of our lists: they are off, or its driver takes none.
+const NO_MARKS: &str = "; none of its lists has marks: where it stands is not known";
+
 /// For the report on a lost card.
 pub(super) fn told() -> String {
     MARKS.get().and_then(Option::as_ref).map_or_else(String::new, Marks::told)
@@ -320,6 +360,20 @@ pub(crate) mod tests {
         }
     }
 
+    /// A driver may take no marks in a kind of list, and they can be off: nothing is known then, and nothing else is said.
+    #[test]
+    fn without_marks_the_place_is_not_known() {
+        let Some(gpu) = Gpu::get() else { return };
+        let marks = Marks { kinds: 0, ..Marks::new(&gpu.device).expect("marks") };
+        let (_memory, mut l) = open(&gpu, 0);
+        marks.begins(&mut l);
+        ends(&l);
+        marks.sent(&mut l);
+        assert_eq!((marks.told(), marks.told_at_once()), (NO_MARKS.into(), NO_MARKS.into()));
+        // SAFETY: the list is ours and complete.
+        unsafe { l.list.Close() }.unwrap();
+    }
+
     /// One list the card ran whole, one it began and never ended (its last mark left out: a card cannot be made to stand in one here), and one that waits.
     #[test]
     fn a_lost_cards_report_names_the_list_the_program_and_what_was_new() {
@@ -350,10 +404,22 @@ pub(crate) mod tests {
         }
         all[..2].iter().for_each(|(_, l)| gpu.execute(&l.list));
         let told = marks.told();
-        assert!(told.starts_with("; of the lists it had, the card had finished 1, begun and not finished 1, and not begun 1"), "{told}");
+        assert!(told.starts_with("; of the lists it had, the card had finished 1, begun and not finished 1, and not begun 1; list "), "{told}");
+        // The same of a card that is still there, in a game that stands still. A thread that stands with our notes in its hands keeps them: the report says
+        // so, and does not stand there too.
+        assert_eq!(marks.told_at_once(), told);
+        let elsewhere = || std::thread::scope(|s| s.spawn(|| marks.told_at_once()).join().unwrap());
+        let not_said = "; in which of its lists the card stands is not said: another thread has our notes of them";
+        let lists = held(&marks.sent);
+        assert_eq!(elsewhere(), not_said);
+        drop(lists);
+        let programs = held(&KNOWN);
+        assert_eq!(elsewhere(), not_said);
+        drop(programs);
+        assert_eq!(elsewhere(), told);
         let at = "BEGUN AND NOT FINISHED, the last it went on with: ms 3333333344444444 with ps 5555555566666666; \
                   IN USE FOR THE FIRST TIME in it: ms 3333333344444444 with ps 5555555566666666; \
-                  3 of its 3 pieces of work begun, the last first: ms 3333333344444444 with ps 5555555566666666, copies, cs 1111111122222222";
+                  3 of its 3 pieces of work begun, the last first (each is noted in front of what it waits for: the card may still be at the second or the third): ms 3333333344444444 with ps 5555555566666666, copies, cs 1111111122222222";
         assert!(told.ends_with(at), "{told}");
         // Recorded again, what the card wrote for the time before counts no more.
         let (memory, l) = &mut all[1];
@@ -364,7 +430,10 @@ pub(crate) mod tests {
         marks.sent(l);
         // SAFETY: as above.
         unsafe { l.list.Close() }.unwrap();
-        assert!(marks.told().starts_with("; of the lists it had, the card had finished 1, begun and not finished 0, and not begun 2"));
+        // In none of them: that alone does not say that it waits in front of one.
+        let in_none = "; of the lists it had, the card had finished 1, begun and not finished 0, and not begun 2: it is in none of them. Those not begun may \
+                       wait behind something, or no queue was given them yet; or the card is at work that has no marks (the window's, textures, copies)";
+        assert_eq!((marks.told(), marks.told_at_once()), (in_none.into(), in_none.into()));
         all[1..].iter().for_each(|(_, l)| gpu.execute(&l.list));
         assert_eq!(marks.told(), "; of the lists it had, the card had finished 3, begun and not finished 0, and not begun 0: it was not at our work");
         assert!(gpu.complaints().is_empty());

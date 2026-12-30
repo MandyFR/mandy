@@ -239,9 +239,10 @@ pub(crate) fn pictures_given_up() -> u64 {
     hooks::pictures_given_up()
 }
 
-/// How far the card has come with what it was given, for a game that stands still, and how many instances for rays had nothing in them.
+/// How far the card has come with what it was given, for a game that stands still: in which of our lists it is and at which program, and how many
+/// instances for rays had nothing in them.
 pub(crate) fn how_far() -> String {
-    hooks::how_far().unwrap_or_else(|| "the card has been given nothing".into()) + &rays::told()
+    hooks::how_far().unwrap_or_else(|| "the card has been given nothing".into()) + &stood::told_at_once() + &rays::told()
 }
 
 /// How many bytes of memory the card has (0: there is no card yet).
