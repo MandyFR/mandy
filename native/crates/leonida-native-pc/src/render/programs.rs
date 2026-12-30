@@ -13,6 +13,7 @@ use super::card::{self, Radeon};
 use super::created;
 use super::desc::Pipeline;
 use super::fast::Map;
+use super::leave_out::{self, LeaveOut};
 use super::light;
 use super::pipelines::{KEPT, Made, Pipelines};
 use super::slow::{self, On};
@@ -34,6 +35,8 @@ pub(crate) struct Program {
     pub(crate) sample_mask: u32,
     /// Which of the passes a player can leave out it is of ([`light::part_of`]).
     light: u8,
+    /// One of its programs is among those somebody has left out ([`leave_out`]).
+    unwanted: bool,
     /// What of ours follows it while rays find nothing.
     pub(crate) role: Option<super::recorder::estimate::Role>,
     /// It adds to what the dispatch right before it has cleared ([`adds_up`]).
@@ -102,6 +105,7 @@ pub(crate) struct Programs {
     drawn: Option<Drawn>,
     pub(crate) counts: Counts,
     failed: Mutex<Vec<String>>,
+    leave_out: &'static LeaveOut,
 }
 
 #[derive(Default)]
@@ -116,6 +120,11 @@ pub(crate) struct Counts {
 }
 
 impl Program {
+    /// Its programs' hashes, those of all four stages.
+    fn all(of: &Pipeline) -> [Option<u64>; 4] {
+        [of.compute, of.mesh, of.vertex, of.pixel]
+    }
+
     /// Its programs' hashes: compute, vertex, pixel.
     pub(super) fn hashes(&self) -> [Option<u64>; 3] {
         [self.of.compute, self.of.vertex, self.of.pixel]
@@ -134,12 +143,18 @@ impl Program {
 
 impl Programs {
     pub(crate) fn new(pipelines: Pipelines, describe: Describe, wait: Duration) -> Programs {
-        Programs { pipelines, has_raw: Box::new(|_| false), describe, by_object: RwLock::default(), wait, drawn: None, counts: Counts::default(), failed: Mutex::default() }
+        Programs { pipelines, has_raw: Box::new(|_| false), describe, by_object: RwLock::default(), wait, drawn: None, counts: Counts::default(), failed: Mutex::default(), leave_out: leave_out::asked() }
     }
 
     /// With the raw forms of `pack`.
     pub(crate) fn with_raw_of(self, pack: Arc<super::pack::Pack>) -> Programs {
         Programs { has_raw: Box::new(move |hash| pack.has_raw(hash, super::desc::Stage::Compute)), ..self }
+    }
+
+    /// Without the programs of `list`.
+    #[cfg(test)]
+    pub(super) fn without(self, list: &'static LeaveOut) -> Programs {
+        Programs { leave_out: list, ..self }
     }
 
     /// Writes down from now on what is drawn with.
@@ -214,12 +229,13 @@ impl Programs {
             Ok(of) => {
                 let whole = self.pipelines.get(&of, false);
                 self.note(&of, false, &words);
+                let unwanted = self.leave_out.has(&Program::all(&of));
                 // (Not noted: the list is of what the engine described.)
-                let raw = of.compute.filter(|&hash| (self.has_raw)(hash)).map(|_| self.pipelines.get(&raw_form(&of), false));
+                let raw = of.compute.filter(|&hash| !unwanted && (self.has_raw)(hash)).map(|_| self.pipelines.get(&raw_form(&of), false));
                 let (samples, sample_mask) = of.graphics.as_ref().map_or((1, 1), |g| (g.samples.Count.max(1), g.sample_mask));
                 self.counts.objects.fetch_add(1, Relaxed);
                 let light = light::part_of(&of);
-                Some(Arc::new(Program { light, role: super::recorder::estimate::role_of(&of), adds_up: adds_up(&of), bounded: super::runaway::bounds(of.compute), alone: super::rays::far::gathers(of.compute), in_turn: in_turn(&of), of, words: words.clone(), whole, quad: OnceLock::new(), raw, samples, sample_mask }))
+                Some(Arc::new(Program { light, unwanted, role: super::recorder::estimate::role_of(&of), adds_up: adds_up(&of), bounded: super::runaway::bounds(of.compute), alone: super::rays::far::gathers(of.compute), in_turn: in_turn(&of), of, words: words.clone(), whole, quad: OnceLock::new(), raw, samples, sample_mask }))
             }
             Err(why) => {
                 self.counts.unknown.fetch_add(1, Relaxed);
@@ -231,9 +247,14 @@ impl Programs {
         program
     }
 
-    /// The pipeline to draw with now. `None`: not yet, or never (counted), or the player wants none of it.
+    /// The pipeline to draw with now. `None`: not yet, or never (counted), or the player or whoever looks for
+    /// something ([`leave_out`]) wants none of it.
     pub(crate) fn ready<'a>(&self, p: &'a Program, quad: bool) -> Option<&'a Arc<Made>> {
         if light::left_out(p.light) {
+            return None;
+        }
+        if p.unwanted {
+            self.leave_out.count(&Program::all(&p.of));
             return None;
         }
         // (Until it is made, and if it never is, the usual one goes on.)
@@ -307,7 +328,7 @@ impl Programs {
         format!(
             "pipelines: {} objects of the engine's ({} not understood), {} made in {:.0} ms of threads (longest {:.0} ms), {} of them from disk in {:.0} ms, {} gone again ({} \
              may stay), {} waiting, {} failed; \
-             {} draws left out until theirs is there, {} for good; waited {} ms, {} of them were being made ahead; {} root signatures; {}; {} drawn with so far, in all runs",
+             {} draws left out until theirs is there, {} for good; waited {} ms, {} of them were being made ahead; {} root signatures; {}; {} drawn with so far, in all runs{}",
             n(&c.objects),
             n(&c.unknown),
             s.made,
@@ -325,7 +346,8 @@ impl Programs {
             s.raised,
             s.signatures,
             self.pipelines.kept(),
-            self.drawn.as_ref().map_or(0, Drawn::len)
+            self.drawn.as_ref().map_or(0, Drawn::len),
+            self.leave_out.line()
         )
     }
 }

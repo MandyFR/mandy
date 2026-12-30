@@ -487,6 +487,13 @@ impl Menu {
         }
     }
 
+    /// A line of the keys' file from outside the menu: a key of the input's sets the mouse's speed.
+    pub fn choose_line(&mut self, line: &str, value: &str) {
+        let done = self.controls.set(line, value);
+        let done = self.keys_changed(done);
+        self.kept_in("controls.ini", done);
+    }
+
     /// The row given the value its own setter counts as `raw`.
     pub(crate) fn set_raw(&mut self, item: Item, raw: usize) {
         if !item.is_there() || self.fixed(item).is_some() || self.not_here(item).is_some() || !self.has(item, raw) {

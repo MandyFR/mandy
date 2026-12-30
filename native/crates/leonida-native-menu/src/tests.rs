@@ -124,6 +124,23 @@ fn files(at: &Folder) -> [String; 3] {
     ["settings.ini", "menu_style.ini", "controls.ini"].map(|name| std::fs::read_to_string(at.0.join(name)).unwrap_or_default())
 }
 
+/// What a key changed while playing (`[`, `]`, F8) is in the player's file, the engine is told it with the rest, and every other line stays.
+#[test]
+fn a_line_a_key_changed_is_kept_in_the_players_file() {
+    let _one = one();
+    let at = Folder::new("line");
+    std::fs::write(at.0.join("controls.ini"), "; mine\nprofile = classic\nsensitivity = 1.00\njump = B ; hits\n").unwrap();
+    let (mut menu, heard) = menu(&at, "");
+    menu.close();
+    menu.choose_line("sensitivity", "1.150");
+    // (The player edits it meanwhile.)
+    std::fs::write(at.0.join("controls.ini"), files(&at)[2].replace("; mine\n", "; mine\nlt_strength = 55\n")).unwrap();
+    menu.choose_line("vehicle_auto_center", "off");
+    assert_eq!(files(&at)[2], "; mine\nlt_strength = 55\nprofile = classic\nsensitivity = 1.150\njump = B ; hits\nvehicle_auto_center = off\n");
+    let told = heard.take().into_iter().filter(|said| said.starts_with("controls ")).last().expect("the keys are told");
+    assert!(told.contains("sensitivity = 1.15\n") && told.contains("vehicle_auto_center = off\n"), "{told}");
+}
+
 /// Every row there is, on whichever page.
 fn every_row(menu: &mut Menu) -> Vec<Item> {
     menu.place.open = (0..FOLDS.len()).collect();
