@@ -44,10 +44,12 @@ time: the game starts, says so, and compiles what is missing while playing. One 
 to is no such failure, and the next start goes on from there: the graphics card can be lost while the pipelines are made
 (Windows restarts its driver, or another program brings it down). What was in hand then is made at the
 end, one at a time, and is never counted as a pipeline this PC has none of. A PC that is short of memory twenty times
-ends the making for that start. That is no failure either, however little was made: every start tries again, and it
-helps to close other programs before it. (A PC that is always short of it comes no further once five or more pipelines
-are left that find none: each start tries the same four of them, with a few minutes of pauses, and the game makes what
-it needs of them while playing.) When the driver finishes no pipeline at all for 20 minutes (one alone is taken
+ends the making for that start. That is no failure of the list either, and the next start goes on; it helps to close
+other programs before it. But three such starts in a row that made nothing at all are enough: the game then begins
+without the list and makes what it needs while playing, until half as much memory again is free as those starts had at
+the most (`no-gain <id> <MiB>` in `recipes-done.txt`). Where all is made and only the last step finds no memory, that
+step is given up for this translation after the second time, as when it fails: each process keeps what it made itself.
+When the driver finishes no pipeline at all for 20 minutes (one alone is taken
 for hung after three), the making ends too, and that is a failure unless a tenth was made. (The last step, which goes
 over the kept files, has limits of its own: 33 minutes at the worst where the driver hangs.) A drive without the room
 (about 5 GB at a

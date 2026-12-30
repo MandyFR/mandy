@@ -5828,6 +5828,7 @@ mod launcher_contract {
         for note in [
             "The pipeline list's precompile could not be set up (no sample device); the game starts without it.",
             "The pipeline list's precompile could not be started (sample error); the game starts without it.",
+            "The pipeline list's precompile could not be set up (the PC had no memory for it at the last 3 starts, so close other programs before the next one); the game starts without it.",
         ] {
             assert_eq!(unmade(note), Some(Unmade::NotStarted), "{note}");
             assert!(!list_not_made(note), "{note}");

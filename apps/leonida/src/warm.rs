@@ -2072,9 +2072,13 @@ pub(crate) fn no_blobs_to_keep(dir: &Path, fingerprint: &str) -> bool {
 /// Leonida (this base): [`failed_line`] for a store that ended with `why`; an interrupted one is told to the first
 /// start ([`note_interrupted`]), which then notes neither done nor failed.
 fn after_store(fingerprint: &str, why: &str) -> Option<String> {
-    // A store that did not start, whose disk was full or whose card was lost is no failure of the store, nor an interrupt.
-    if why.starts_with(NOT_STARTED) || why == DISK_FULL || NoAnswer::ended(why).is_some() {
-        return None;
+    // A store that did not start, whose disk was full or whose card was lost is no failure of the store, nor an interrupt. One that found no memory is: where
+    // that is so every time, each start would come back to it with nothing else to do. (Little is lost with it: each process kept what it made.)
+    match NoAnswer::ended(why) {
+        Some(NoAnswer::NoMemory) => {}
+        Some(NoAnswer::CardLost) => return None,
+        None if why.starts_with(NOT_STARTED) || why == DISK_FULL => return None,
+        None => {}
     }
     let line = failed_line(fingerprint, why);
     if line.is_none() {
@@ -5139,6 +5143,11 @@ d x
         assert!(!was_interrupted());
         // A lost card is no failure of the store, and no interrupt.
         assert_eq!(after_store("00000000000000aa", "exit code: 0x887a0005"), None);
+        assert!(!was_interrupted());
+        // But want of memory counts, however it shows: the step is given up after the second time, or a small PC would come back to it at every start.
+        for why in [code(NoAnswer::NoMemory.code()).unwrap(), "could not start: The paging file is too small. (os error 1455)".to_owned()] {
+            assert_eq!(after_store("00000000000000aa", &why), Some(format!("00000000000000aa {why}")));
+        }
         assert!(!was_interrupted());
         assert_eq!(after_store("00000000000000aa", "exit code: 0xc000013a"), None);
         assert!(was_interrupted());

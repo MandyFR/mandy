@@ -145,6 +145,8 @@ fn the_failed_note_is_the_one_the_launcher_reads() {
         FIRST_START.contains("format!(\"The pipeline list's precompile failed ({why}); the next start {next}.\")"),
         "first_start.rs no longer writes the failed note list_not_made reads"
     );
+    // (And the one of a PC that never had the memory, which the launcher reads as one that could not be set up.)
+    assert!(FIRST_START.contains("\"The pipeline list's precompile could not be set up (the PC had no memory for it at the last {DRY} starts, so close other programs before the next one); the game starts without it.\""));
     // (By these the launcher knows that nobody tries it again, `Unmade::LastTry`.)
     for next in ["\"begins the game without it, for that was the second time\"", "\"does not try it again, for that was the second time: "] {
         assert!(FIRST_START.contains(next), "first_start.rs no longer says {next}");
