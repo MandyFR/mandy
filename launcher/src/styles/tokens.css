@@ -231,7 +231,8 @@
   --snav-w: 160px;
   --help-w: 248px;
   --drawer-w: 392px;
-  --drawer-pad: 70px 28px 28px;
+  --drawer-top: 70px;
+  --drawer-pad: 28px;
   --update-card-top: 52px;
   --update-card-right: 150px;
   --update-card-w: 330px;

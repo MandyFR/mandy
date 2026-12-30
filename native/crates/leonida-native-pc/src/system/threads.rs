@@ -94,24 +94,40 @@ unsafe extern "system" fn create(
 ) -> HANDLE {
     let at = Box::into_raw(Box::new(Begins { routine, own }));
     // SAFETY: as the engine asked, with ours in front.
-    unsafe {
-        let thread = CreateThread(security, stack, Some(begins), at.cast(), flags, number);
-        if thread.is_null() {
-            drop(Box::from_raw(at));
-        } else if HOLDS.load(Relaxed) {
-            // (A number that was another thread's before is no longer that one's.)
-            let (which, draws) = (GetThreadId(thread), super::base() != 0 && draws(super::base(), routine.map_or(0, |r| r as usize), own as usize));
-            let mut held = lock(&HELD);
-            let held = held.get_or_insert_default();
-            if draws && held.insert(which) {
-                SetThreadPriority(thread, at_most(THREAD_PRIORITY_HIGHEST, processors()));
-                tracing::info!("threads: one that draws ({which}) stands as high as the game's other workers");
-            } else if !draws {
-                held.remove(&which);
-            }
-        }
-        thread
+    let start = || unsafe { CreateThread(security, stack, Some(begins), at.cast(), flags, number) };
+    // SAFETY: `own` is what the engine gives the thread, and nobody has it yet.
+    let thread = unsafe { started(super::base(), routine.map_or(0, |r| r as usize), own as usize, start) };
+    if thread.is_null() {
+        // SAFETY: no thread was made to have it.
+        drop(unsafe { Box::from_raw(at) });
     }
+    thread
+}
+
+/// `start`s a thread and notes whether it draws. That is read before it starts: it may change or free its block at once.
+///
+/// # Safety
+/// As [`draws`]; `start` gives a thread's handle, or null.
+unsafe fn started(base: usize, routine: usize, own: usize, start: impl FnOnce() -> HANDLE) -> HANDLE {
+    let holds = HOLDS.load(Relaxed);
+    // SAFETY: by contract.
+    let draws = holds && base != 0 && unsafe { draws(base, routine, own) };
+    let thread = start();
+    if holds && !thread.is_null() {
+        // SAFETY: the thread just made.
+        let which = unsafe { GetThreadId(thread) };
+        let mut held = lock(&HELD);
+        let held = held.get_or_insert_default();
+        // (A number that was another thread's before is no longer that one's.)
+        if draws && held.insert(which) {
+            // SAFETY: the thread just made.
+            unsafe { SetThreadPriority(thread, at_most(THREAD_PRIORITY_HIGHEST, processors())) };
+            tracing::info!("threads: one that draws ({which}) stands as high as the game's other workers");
+        } else if !draws {
+            held.remove(&which);
+        }
+    }
+    thread
 }
 
 /// The engine's threads that draw and record are to stand as high as its workers, which spin while they wait.
@@ -280,5 +296,36 @@ mod tests {
         let said = unsafe { GetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, (&raw mut state).cast(), bytes) };
         assert!(said != 0 && state.ControlMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED != 0);
         assert_eq!(state.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0);
+    }
+
+    #[test]
+    fn whether_a_thread_draws_is_read_before_it_starts_and_an_old_number_is_forgotten() {
+        use std::os::windows::io::AsRawHandle;
+        const BASE: usize = 0x1000_0000;
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || wait.recv());
+        let handle: HANDLE = thread.as_raw_handle().cast();
+        // SAFETY: a live thread.
+        let which = unsafe { GetThreadId(handle) };
+        let held = || lock(&HELD).as_ref().is_some_and(|held| held.contains(&which));
+        let mut word: usize = BASE + 0x23C_EFB0;
+        let own = &raw mut word;
+        hold_render_threads(true);
+        // The thread has changed its block by the time it is made.
+        let start = || {
+            // SAFETY: `word` lives to the end of the test.
+            unsafe { own.write(0) };
+            handle
+        };
+        // SAFETY: `own` is the word above; the handle is the thread's.
+        unsafe { started(BASE, BASE + 0x221_5EA0, own as usize, start) };
+        assert!(held());
+        // The same number, now of a thread that does not draw.
+        // SAFETY: as above.
+        unsafe { started(BASE, BASE + 0x221_5EA0, own as usize, || handle) };
+        assert!(!held());
+        hold_render_threads(false);
+        done.send(()).unwrap();
+        thread.join().unwrap().unwrap();
     }
 }

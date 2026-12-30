@@ -83,7 +83,10 @@ fn crashed(at: usize) {
 
 /// Who waits for whom, and whether it is the card.
 fn stood_still() {
-    tracing::error!("the game has stood still for half a minute and ends itself; {}; this is where its threads are:", crate::render::how_far());
+    tracing::error!("the game has stood still for half a minute and ends itself; {}", crate::render::how_far());
+    // (By another thread, and not for long: Windows is asked, and may stand as well.)
+    within(Duration::from_secs(1), || tracing::error!("the game's memory then: {}", crate::render::how_full().unwrap_or_else(|| "not known".into())));
+    tracing::error!("this is where its threads are:");
     leonida_native_loader::dump_stacks();
 }
 
@@ -167,6 +170,8 @@ fn end_then(why: &str, then: impl FnOnce() + Send + 'static) {
     crate::render::streamline::ended_in_good_order();
     // (Not on the thread that asks: the engine may wait for that one while it puts itself aside.)
     let end = move || {
+        // (While it still updates: put aside, it goes no further with a save.)
+        leonida_native_usual::leaving::a_save_is_let_end();
         let (done, ready) = mpsc::channel();
         let told = move || {
             put_aside();

@@ -360,12 +360,32 @@ const WIDE: [u64; 14] = [
     0x46cb_8297_277a_177f, 0x4763_1473_3171_7b20,
 ];
 
+/// Ours of the lamps' shadows, the reflections and the indirect light that were put right with number 6 of the pack, as the usual engine has had them:
+/// * the traces at a quarter and at an eighth of the rays, whose tiles take their figures from all their lanes (the renderer has these two of its own
+///   as well, `render/renewed.rs`; a pack's run where the player wants those);
+/// * the trace for every other pixel, whose group waits for what its lanes write for each other;
+/// * the shadows of the distant lights, of which each lane lists all that meet the group's pixels itself;
+/// * the one that says which pixels get a ray of the reflections, whose noise goes by the whole number of the frame;
+/// * the one that gathers the indirect light over the frames, which it does at the lowest setting too.
+const LIGHTS: [u64; 6] = [
+    0x0e64_f14f_ae06_0d04, 0x96cc_b14e_f981_fd85, 0x559d_9f01_84e1_5fe3, 0xb0f7_1128_0e29_8008, 0xf0c9_1b4d_2578_f5bf, 0x34fb_51b8_a031_2e82,
+];
+
+/// The programs with a place in the heap that they keep within 16 bits themselves and all lanes have together: painted weapons among them. On AMD's cards
+/// alone they cut it to those again behind the first lane's read, since number 6 (`views_of_the_first_lane` of the converter; these are all that a count
+/// over the packs of the three kinds of such cards found). On all others they are made anew and come out as they were.
+const SHORT_PLACES: [u64; 3] = [0x0125_0e3b_d6a6_fb99, 0x0c99_5954_a349_7528, 0x1ab9_a55b_284f_f72c];
+
 /// The programs the converter makes otherwise with each number of the pack, the oldest first (`PACK_IS` of `apps/game/src/play.rs`, where each number says
 /// why). A pack of an earlier number has all others as they are now, and the next one takes them from it ([`Before`]): so a number may stand here only if
 /// a whole pack was held against the one before it, and nothing else had changed. `|_| true` for one that changes them all, or where nobody looked.
+/// It goes by the program, for every card: what is another on some cards alone stands in [`anew_on`].
 const CHANGED: &[(u32, fn(u64) -> bool)] = &[
     (4, |h| emit::fences_its_group(h) || emit::halves_meet(h) || emit::draws_cables(h) || WAITS.contains(&h) || SKIN.contains(&h)),
     (5, |h| emit::has_thirds(h) || emit::halves_meet(h) || h == PANES || WHOLE_WAVES.contains(&h) || WIDE.contains(&h)),
+    // (On NVIDIA's cards the mesh programs, too, and on Intel's what counts in the title's buffers of a format: told from the program, [`meshes`],
+    // [`counted_typed_now`].)
+    (6, |h| h == RAIN || h == WATER_RESOLVED || LIGHTS.contains(&h) || SHORT_PLACES.contains(&h)),
 ];
 
 /// Whether what changed since number `since` is known: every number behind it is in [`CHANGED`], and it is none of a later version.
@@ -378,13 +398,35 @@ fn anew(hash: u64, since: u32) -> bool {
     CHANGED.iter().any(|(number, of)| *number > since && of(hash))
 }
 
+/// Whether every program is made otherwise on `card` than for its pack of number `since`, where the packs of other cards stay as they are.
+///
+/// A Radeon's are all made anew behind a pack before number 5: 691 of its 2,682 compute programs are others, `emit::joins_apart`, and of every stage
+/// those that ask for a buffer's size, `emit::heap_indices_apart`.
+///
+/// With number 6 the 64 that trace keep a ray without a place, a way or sound ends from Intel's cards (`emit::ray_sound`). Nothing has to be said of those:
+/// all are ours there, and ours are put into every new pack as this version has them ([`Before::has`]). So they are on every other card (but for the 23 that
+/// are translated on NVIDIA's), and come out the same, byte for byte.
+///
+/// A Mac's card says it is a Radeon and has neither of number 5's.
+fn anew_on(card: Card, since: u32) -> bool {
+    card.amd && !card.mac && since < 5
+}
+
 /// Programs of the lit fog that the pack `amd-64-later` has without the fast floats (`emit::fog_exact`), which suppose that no number is infinite or
 /// none: the one of its tiles of class 4, which is the translation on these cards alone (`ours::TRANSLATED_LATER`). Ours has no such flag there, so
-/// neither has the translation that takes its place.
+/// neither has the translation that takes its place. And [`RAIN`].
 ///
 /// On an RX 9070 XT the fog in the rain has blue points, one place in each group of 8 x 4, where the distance jumps. That the fast floats make them
-/// is not shown: no card here has the points.
-const FOG: [u64; 1] = [0x7c14_19b5_888b_6d38];
+/// is not shown: no card here has the points. Not in it, and never to be: `c7feccae4e01e454`, the last of the same 32 (class 0). With exact floats RX 9000
+/// cards are said to have stopped in it.
+const FOG: [u64; 2] = [0x7c14_19b5_888b_6d38, RAIN];
+
+/// The fog's tiles of class 7: with boxes of fog, layers of cloud and their sheet. It is said that rain alone asks for it, and that on RX 9000 cards it made
+/// the first four points of its tiles hundreds of times too blue until it had exact floats. (Origin: NOTICE.md. Not seen here.)
+const RAIN: u64 = 0x90f6_6a7c_e8cd_6085;
+
+/// What water mirrors, blended with the frames before (`by_hash::RAY_CHECKED_TAPS`).
+const WATER_RESOLVED: u64 = 0x9a33_a94e_2820_9a2f;
 
 /// Whether program `hash` is translated without the fast floats on a card whose fog is (`fog`: [`emit::fog_exact`]).
 fn is_exact(hash: u64, fog: bool) -> bool {
@@ -407,6 +449,13 @@ fn by_program_on<R>(hash: u64, fog: bool, f: impl FnOnce() -> R) -> R {
     })
 }
 
+/// Whether a program reads the constants of its tables at rows the driver does not know (`emit::with_unknown_rows`; on NVIDIA's cards alone it makes
+/// a difference): those of a pipeline with a mesh program, so the mesh programs (`mesh`, [`emit::mesh_rows_unknown`]) and the pixel programs that may
+/// stand behind one. In pipelines of vertex programs no such constant was seen wrong, and more than half of all pipelines would have to be compiled again.
+fn unknown_rows(mesh: bool, behind_mesh: bool) -> bool {
+    if mesh { emit::mesh_rows_unknown() } else { behind_mesh }
+}
+
 /// Whether program `hash` has a raw form: for Ray Reconstruction, which wants every ray of a frame as it is, the reflections' rays get numbers of
 /// their own for each pixel and frame, and none is left out (origin: NOTICE.md). The programs of the light have one whose random numbers go
 /// through their places in order.
@@ -419,6 +468,12 @@ pub fn has_raw(hash: u64) -> bool {
 /// ([`behind_meshes`]). ([`set_card`] first.)
 pub fn program(hash: u64, container: &[u8], behind_mesh: bool) -> Vec<Result<Made, Missing>> {
     form(hash, container, false, behind_mesh)
+}
+
+/// Our own programs as the card of [`set_card`] takes them: hash, code, and whether it asks what the renderer's views are. (For the test of that choice.)
+#[doc(hidden)]
+pub fn own_programs() -> Vec<(u64, &'static [u8], bool)> {
+    ours::taken()
 }
 
 /// The raw form of a program that has one ([`has_raw`]).
@@ -451,7 +506,7 @@ fn form(hash: u64, container: &[u8], raw: bool, behind_mesh: bool) -> Vec<Result
     };
     let translated = |quad: bool, rooted: bool| {
         let made = || if quad { emit::translate_quad_masked(container) } else { emit::translate(container) };
-        let bound = || by_program(hash, || emit::with_unknown_rows(behind_mesh, || bound(rooted, made)));
+        let bound = || by_program(hash, || emit::with_unknown_rows(unknown_rows(native.stage == HwStage::Ms, behind_mesh), || bound(rooted, made)));
         guarded(|| if raw && emit::has_raw_rays(hash) { emit::with_raw_rays(bound) } else { bound() }.map_err(|e| e.to_string()))
     };
     let whole = |stage| -> Result<Made, Missing> {
@@ -517,7 +572,7 @@ pub fn packed_program(hash: u64, container: &[u8]) -> Vec<Result<Made, Missing>>
                 return Err("it hands on too much in its packed form too".to_owned());
             }
             let translate = || if stage == Stage::Quad { emit::translate_quad_masked(container) } else { emit::translate(container) };
-            let bound = || by_program(hash, || emit::with_unknown_rows(stage != Stage::Mesh, || bound(true, translate)));
+            let bound = || by_program(hash, || emit::with_unknown_rows(unknown_rows(stage == Stage::Mesh, true), || bound(true, translate)));
             let lanes = if lanes_are_wanted() { lanes(hash) } else { 1 };
             let host = guarded(|| packed::with(|| emit::with_mesh_lanes(lanes, bound)).map_err(|e| e.to_string()))?;
             Ok(Made { hash, stage, bindings: bindings::written(&host, &native, &[])?, code: host.dxil, ours: false, form: PACKED })
@@ -535,7 +590,7 @@ fn woven_program(hash: u64, container: &[u8]) -> Result<Made, Missing> {
         if native.stage != HwStage::Ms || ours::has(hash) || too_much(container)? {
             return Err("it runs in another form".to_owned());
         }
-        let form = |lanes| guarded(|| emit::with_mesh_lanes(lanes, || by_program(hash, || bound(true, || emit::translate(container)))).map_err(|e| e.to_string()));
+        let form = |lanes| guarded(|| emit::with_mesh_lanes(lanes, || by_program(hash, || emit::with_unknown_rows(unknown_rows(true, false), || bound(true, || emit::translate(container))))).map_err(|e| e.to_string()));
         let host = form(lanes(hash))?;
         if form(1)?.dxil == host.dxil {
             return Err("it cannot be made so".to_owned());
@@ -580,7 +635,7 @@ impl Half<'_> {
             let usual = self.of.binds.iter().find(|b| b.0 == self.stage).ok_or("its usual form is missing")?;
             let native = guarded(|| native(container))?;
             let translate = || if self.stage == Stage::Quad { emit::translate_quad_masked(container) } else { emit::translate(container) };
-            let bound = || emit::with_unknown_rows(self.stage != Stage::Mesh, || bound(true, translate));
+            let bound = || emit::with_unknown_rows(unknown_rows(self.stage == Stage::Mesh, true), || bound(true, translate));
             let host = handed::with(self.reads.to_vec(), || guarded(|| bound().map_err(|e| e.to_string())))?;
             if bindings::written(&host, &native, &[])? != usual.1 {
                 return Err("it binds something else than the usual form".to_owned());
@@ -658,6 +713,36 @@ fn asked_once_now(containers: &[(u64, &[u8])], threads: usize) -> std::io::Resul
         };
         each(containers.len(), threads, &look, &|_| ())?;
     }
+    Ok(found.into_inner().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Those of `containers` that count in a buffer the title declares with a format, whose counts are typed ones on this card since number 6 of the pack
+/// ([`emit::typed_counts`]).
+fn counted_typed_now(containers: &[(u64, &[u8])], threads: usize) -> std::io::Result<HashSet<u64>> {
+    let found = Mutex::new(HashSet::new());
+    if emit::typed_counts::on() {
+        let look = |n: usize| {
+            let (hash, container) = containers[n];
+            if guarded(|| Ok::<_, String>(emit::typed_counts::may_change(container))).unwrap_or(true) {
+                found.lock().unwrap_or_else(|e| e.into_inner()).insert(hash);
+            }
+        };
+        each(containers.len(), threads, &look, &|_| ())?;
+    }
+    Ok(found.into_inner().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// The mesh programs of `containers`: 984 of the title's 8,765 have constants whose rows the driver does not know since number 6 of the pack
+/// ([`unknown_rows`]). Which ones only their translation says, so all are made again; the others come out as they were.
+fn meshes(containers: &[(u64, &[u8])], threads: usize) -> std::io::Result<HashSet<u64>> {
+    let found = Mutex::new(HashSet::new());
+    let look = |n: usize| {
+        let (hash, container) = containers[n];
+        if guarded(|| native(container)).is_ok_and(|native| native.stage == HwStage::Ms) {
+            found.lock().unwrap_or_else(|e| e.into_inner()).insert(hash);
+        }
+    };
+    each(containers.len(), threads, &look, &|_| ())?;
     Ok(found.into_inner().unwrap_or_else(|e| e.into_inner()))
 }
 
@@ -951,18 +1036,22 @@ pub fn make<C: AsRef<[u8]> + Sync>(
     } else {
         HashSet::new()
     };
-    // (What a kind of Radeon has otherwise since packs of number 4 is told from the program, not its hash alone.)
-    let anew_here = match &before {
-        Some(before) if before.since < 4 => {
-            set_card(card);
-            let containers: Vec<(u64, &[u8])> = containers.iter().map(|c| (c.0, c.1.as_ref())).collect();
-            asked_once_now(&containers, threads).map_err(|e| format!("{}: {e}", out.display()))?
+    // (What a kind of Radeon has otherwise since packs of number 4, and NVIDIA's and Intel's cards since number 6, is told from the program, not its hash
+    // alone.)
+    let mut anew_here = HashSet::new();
+    if let Some(before) = before.as_ref().filter(|before| before.since < 6) {
+        set_card(card);
+        let of = |e: std::io::Error| format!("{}: {e}", out.display());
+        let containers: Vec<(u64, &[u8])> = containers.iter().map(|c| (c.0, c.1.as_ref())).collect();
+        if emit::mesh_rows_unknown() {
+            anew_here = meshes(&containers, threads).map_err(of)?;
         }
-        _ => HashSet::new(),
-    };
-    // (A Radeon's are all made anew behind a pack before number 5: 691 of its 2,682 compute programs are others, `emit::joins_apart`, and of every stage
-    // those that ask for a buffer's size, `emit::heap_indices_apart`.)
-    let taken = |hash| before.as_ref().filter(|before| !anew_here.contains(&hash) && !(card.amd && !card.mac && before.since < 5)).and_then(|before| before.has(hash));
+        anew_here.extend(counted_typed_now(&containers, threads).map_err(of)?);
+        if before.since < 4 {
+            anew_here.extend(asked_once_now(&containers, threads).map_err(of)?);
+        }
+    }
+    let taken = |hash| before.as_ref().filter(|before| !anew_here.contains(&hash) && !anew_on(card, before.since)).and_then(|before| before.has(hash));
     let refused: &[u64] = if card.nvidia { &REFUSED } else { &[] };
     make_of(containers, card, &taken, refused, work, out, threads, check, tell, &|hash, container| program(hash, container, behind.contains(&hash)))
 }
@@ -1374,6 +1463,8 @@ mod tests {
         assert!(anew(FENCED, 3) && !anew(FENCED, 4) && !anew(1, 3));
         assert!(WAITS.into_iter().chain(SKIN).all(|h| anew(h, 3) && !anew(h, 4)));
         assert!(WIDE.into_iter().all(|h| anew(h, 4) && !anew(h, 5)));
+        assert!(SHORT_PLACES.into_iter().all(|h| anew(h, 5) && !anew(h, 6)));
+        assert!(LIGHTS.into_iter().all(|h| anew(h, 5) && !anew(h, 6) && ours::has_for(h, true, true)));
     }
 
     #[test]
@@ -1409,18 +1500,30 @@ mod tests {
         }
     }
 
-    /// The program of the fog that is the translation on these cards alone has exact floats there, and no other program has.
+    /// The programs of a pipeline with a mesh program read their tables' constants at rows the driver does not know, on NVIDIA's cards.
     #[test]
-    fn that_fog_alone_has_exact_floats() {
-        assert_eq!(FOG, ours::TRANSLATED_LATER);
-        assert!(is_exact(FOG[0], true) && !is_exact(FOG[0], false), "on another card");
-        // (Another class of the same pass, one of the lamps', and two that have nothing to do with the fog.)
+    fn the_rows_of_a_mesh_pipelines_constants_are_unknown() {
+        set_card(CARD);
+        assert_eq!([(true, false), (false, true), (false, false)].map(|(mesh, behind)| unknown_rows(mesh, behind)), [true, true, false]);
+    }
+
+    /// Two programs of the fog have exact floats on these cards alone, the one that is the translation there alone and the rain's, and no other program has.
+    #[test]
+    fn those_two_of_the_fog_alone_have_exact_floats() {
+        const RAIN: u64 = 0x90f6_6a7c_e8cd_6085;
+        for hash in [ours::TRANSLATED_LATER[0], RAIN] {
+            assert!(is_exact(hash, true) && !is_exact(hash, false), "{hash:016x}, on these cards and on another");
+            // What it asks for reaches the translation, and nothing behind it.
+            assert!(!by_program_on(hash, true, emit::fast_fp) && by_program_on(FENCED, true, emit::fast_fp) && by_program_on(hash, false, emit::fast_fp));
+        }
+        assert_eq!(FOG.len(), 2);
+        // (The last of the same pass, in which cards of this kind are said to have stopped with exact floats; one of the lamps', and two that have nothing
+        // to do with the fog.)
         for hash in [0xc7fe_ccae_4e01_e454, REFUSED[0], FENCED, TURNS] {
             assert!(!is_exact(hash, true), "{hash:016x}");
         }
-        // What it asks for reaches the translation, and nothing behind it.
-        let fast = |hash| by_program_on(hash, true, emit::fast_fp);
-        assert!(!fast(FOG[0]) && fast(FENCED) && by_program_on(FOG[0], false, emit::fast_fp));
+        // The packs of the version before have the rain's as it was.
+        assert!(anew(RAIN, 5) && is_known(5));
     }
 
     /// Only a Radeon takes the forms without the `fast` flag, and they are the same programs to all that is around them.
@@ -1430,6 +1533,38 @@ mod tests {
         assert!(others, "another card's program is not the one it was");
         assert!(fits, "an exact form binds or traces something else");
         println!("{bytes} bytes for Radeons alone");
+    }
+
+    /// Of all kinds of card Intel's alone, and only one that traces, has other programs since it is given sound rays alone: the 64 that trace, each in the
+    /// form behind `sound_rays.hlsli`. Every other kind takes the very form it took.
+    #[test]
+    fn intels_cards_alone_get_other_programs_for_sound_rays() {
+        let intel = Card { nvidia: false, intel: true, ..CARD };
+        let others = [CARD, AMDS, Card { rdna2: true, ..AMDS }, Card { rdna3: true, ..AMDS }, Card { nvidia: false, ..CARD }];
+        let without = |card| Card { rays: false, ..card };
+        assert_eq!(ours::with_sound_rays(intel), (64, 64));
+        // (That form looks at the rays' ends too. Nothing in the compiled code says so: `build.rs` tells the compiler.)
+        assert!(include_str!("../build.rs").contains(".args(ends.then_some(\"-DSOUND_ENDS\"))"));
+        assert_eq!(ours::with_sound_rays(without(intel)), (0, 64));
+        for card in others {
+            assert_eq!([card, without(card)].map(ours::with_sound_rays), [(0, 64); 2], "{card}");
+        }
+    }
+
+    /// Behind a pack of number 5 nobody makes every program anew; behind an older one a Radeon alone does. (What an Intel card has otherwise since number 6
+    /// is told from the program: `tests/counts.rs`.)
+    #[test]
+    fn a_radeon_alone_makes_all_anew_behind_an_old_pack() {
+        for card in [CARD, AMDS, Card { rdna2: true, ..AMDS }, Card { rdna3: true, ..AMDS }, Card { nvidia: false, ..CARD }, Card { nvidia: false, intel: true, ..CARD }] {
+            assert_eq!([3, 4, 5, NOW].map(|since| anew_on(card, since)), [card.amd, card.amd, false, false], "{card}");
+        }
+    }
+
+    /// Each of our sources that counts in a buffer the title declares with a format, and did so by raw atomics, has builds that count through typed views.
+    #[test]
+    fn each_of_ours_that_counts_raw_has_typed_forms() {
+        assert_eq!(ours::typed(), (21, 19, true));
+        assert!(include_str!("../build.rs").contains(".args(typed.then_some(\"-DTYPED_COUNTS\"))"));
     }
 
     /// A card without rays refuses a program that traces, whatever else that does: each of ours has a form whose rays all miss.

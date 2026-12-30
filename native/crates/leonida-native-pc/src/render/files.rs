@@ -1138,7 +1138,7 @@ struct Counts {
 /// See the module.
 pub(crate) struct Files {
     card: Arc<Card>,
-    books: Mutex<Books>,
+    books: slow::Kept<Books>,
     /// Reads whose bytes are not all there, by the address of their memory; how many.
     buffers: RwLock<BTreeMap<usize, Arc<Buffer>>>,
     reading: AtomicUsize,
@@ -1258,7 +1258,11 @@ impl Files {
         let first_left = Arc::new(AtomicU64::new(u64::MAX));
         Ok(Arc::new(Files {
             card,
-            books: Mutex::new(Books { all: Vec::new(), free: VecDeque::new(), plain: BTreeMap::new(), store, leaving: Leaving { first: first_left.clone(), ..Default::default() } }),
+            books: slow::Kept::new(
+                "the textures' books",
+                Some(On::TextureBooks),
+                Books { all: Vec::new(), free: VecDeque::new(), plain: BTreeMap::new(), store, leaving: Leaving { first: first_left.clone(), ..Default::default() } },
+            ),
             buffers: RwLock::default(),
             reading: AtomicUsize::new(0),
             blocks: Arc::default(),
@@ -1317,8 +1321,22 @@ impl Files {
         let _ = self.tell.set(who);
     }
 
+    #[track_caller]
     fn books(&self) -> MutexGuard<'_, Books> {
-        slow::locked(&self.books, On::TextureBooks)
+        self.books.lock()
+    }
+
+    /// A look into the books by somebody who cannot go on without what they say, however long another has them. That one may be one of those who bring
+    /// textures, with no processor to go on with: he is lent a rank until they are free.
+    #[track_caller]
+    fn books_lending<T>(&self, look: impl FnOnce(&mut Books) -> T) -> T {
+        if let Some(mut books) = self.books.free() {
+            return look(&mut books);
+        }
+        // (It goes after the books: nobody has them in hand while the ranks are set.)
+        let _lent = self.ranks.lend();
+        let mut books = self.books();
+        look(&mut books)
     }
 
     /// Counts something that should not be, and says the first of its kind whole.
@@ -1646,29 +1664,30 @@ impl Files {
     pub(crate) fn plain(&self, address: u64, desc: &[u32; 14]) -> Option<u64> {
         let key = tiles::key(desc);
         let layout = self.layout(&key).filter(|_| address != 0)?;
-        let mut books = self.books();
-        let handle = match books.plain.get(&(address, key)) {
-            Some(&handle) => handle,
-            None => {
-                let mut r = Record::new(key, Some(layout), Kind::Whole);
-                r.own = Some(Plain { address, sum: None, seen: None, begun: false, again: false, left: true, alone: None });
-                let handle = books.insert(r)?;
-                books.plain.insert((address, key), handle);
-                handle
+        self.books_lending(|books| {
+            let handle = match books.plain.get(&(address, key)) {
+                Some(&handle) => handle,
+                None => {
+                    let mut r = Record::new(key, Some(layout), Kind::Whole);
+                    r.own = Some(Plain { address, sum: None, seen: None, begun: false, again: false, left: true, alone: None });
+                    let handle = books.insert(r)?;
+                    books.plain.insert((address, key), handle);
+                    handle
+                }
+            };
+            let r = books.get(handle)?;
+            let p = r.own.as_mut()?;
+            p.alone = None;
+            if std::mem::take(&mut p.left) {
+                self.read_again(handle, r);
             }
-        };
-        let r = books.get(handle)?;
-        let p = r.own.as_mut()?;
-        p.alone = None;
-        if std::mem::take(&mut p.left) {
-            self.read_again(handle, r);
-        }
-        Some(handle)
+            Some(handle)
+        })
     }
 
     /// The same if somebody asked for it before.
     pub(crate) fn known(&self, address: u64, desc: &[u32; 14]) -> Option<u64> {
-        self.books().plain.get(&(address, tiles::key(desc))).copied()
+        self.books_lending(|books| books.plain.get(&(address, tiles::key(desc))).copied())
     }
 
     /// What lies in the title's memory now is on its way to the card: at once, or behind the one that is. (One nobody has begun to read yet takes
@@ -2142,7 +2161,7 @@ impl Files {
 
     /// What the books say of the textures a slot shows, for the log.
     pub(crate) fn said_of(&self, slot: u32) -> String {
-        let books = self.books();
+        let Some(books) = self.books.free() else { return "another thread has the books".into() };
         let of = books.all.iter().filter_map(|(_, r)| r.as_deref()).filter_map(|r| r.slots.get(&slot).map(|s| (r, s.0)));
         let all: Vec<String> = of
             .map(|(r, turn)| {
@@ -2155,34 +2174,61 @@ impl Files {
         if all.is_empty() { "of nobody's".into() } else { all.join("; ") }
     }
 
-    /// What a handle shows with these words right now, for work that is about to read it: one that is on its way is waited for.
+    /// Looks into the books until they say of a handle's texture that it is `ready`, for `limit` at the most. The time another thread has the books is not
+    /// the texture's: those who bring it need them as well. So they are waited for before the time begins, and what was lost at its end is given back, once.
+    #[track_caller]
+    fn look_for(&self, handle: u64, limit: Duration, mut ready: impl FnMut(&mut Books) -> bool) {
+        let (mut time, mut shut) = (limit, None::<Instant>);
+        for _ in 0..2 {
+            if self.books_lending(&mut ready) {
+                return;
+            }
+            if let Some(since) = shut.take() {
+                time = since.elapsed().min(limit);
+            }
+            let began = Instant::now();
+            let came = self.wait(time, &For::Handle(handle), || {
+                let Some(mut books) = self.books.free() else {
+                    shut.get_or_insert_with(Instant::now);
+                    return false;
+                };
+                shut = None;
+                ready(&mut books)
+            });
+            slow::spent(On::Textures, began.elapsed());
+            if came || shut.is_none() {
+                return;
+            }
+        }
+    }
+
+    /// What a handle shows with these words right now, for work that is about to read it: one that is on its way is waited for ([`Self::look_for`]). Whoever
+    /// is told of nothing copies nothing, and what was in the file is lost. That another thread has the books is a reason for it in one case only: they were
+    /// taken in the middle of the wait, and once more in the time that was given back, both times past its end.
     pub(crate) fn now(&self, handle: u64, words: Option<&[u32; 10]>, limit: Duration) -> Option<FileTexture> {
         let mut first = None;
-        let mut ready = || {
-            let mut books = self.books();
+        self.look_for(handle, limit, |books| {
             let Some(r) = books.get(handle) else { return true };
             let first = *first.get_or_insert(r.came);
             // (One the title writes faster than it is brought: the next may have been read before the last write, the one behind it was not.)
             let enough = r.own.is_some() && r.came.wrapping_sub(first) >= 2;
             enough || r.flying == 0 || r.shown.as_ref().is_some_and(|t| !r.coming(words, t))
-        };
-        if !ready() {
-            self.wait(limit, &For::Handle(handle), ready);
-        }
-        let (of, tex) = self.books().get(handle).and_then(|r| Some((r.whose(handle), r.shown.clone()?)))?;
+        });
+        let (of, tex) = self.books_lending(|books| books.get(handle).and_then(|r| Some((r.whose(handle), r.shown.clone()?))))?;
         shown(of, &tex, words)
     }
 
-    /// What somebody stands still for goes before the rest that is not on its way to the card yet.
+    /// What somebody stands still for goes before the rest that is not on its way to the card yet. What another thread has is tried and not waited for, so
+    /// nobody sleeps with the books in hand, which everybody needs who draws: whoever waits tries again a millisecond later, several times if need be.
     fn first(&self, who: &For) {
-        let mut books = self.books();
+        let Some(mut books) = self.books.free() else { return };
         let mut wanted = |handle: u64| match who {
             For::Handle(h) => *h == handle,
             For::Slot(slot) => books.get(handle).is_some_and(|r| r.slots.contains_key(slot)),
         };
         {
             // (Those of a handle keep their order. Which handle's is laid out sooner is nobody's business.)
-            let mut loads = lock(&self.loads.0);
+            let Some(mut loads) = slow::free(&self.loads.0) else { return };
             if let Some(l) = loads.iter().position(|l| wanted(l.handle)).and_then(|n| loads.remove(n)) {
                 loads.push_front(l);
             }
@@ -2191,12 +2237,20 @@ impl Files {
     }
 
     /// Waits until something is so that textures which arrive make so. Whether it is. What is waited for goes first, and so do those who bring it.
+    ///
+    /// It keeps to `limit` whatever another thread is at with the books, the loads or the jobs: they are only tried, about once in a millisecond. (Several
+    /// tries may fail in a row where others wait as well: docs/PC_RENDER.md.) `so` must not wait for any of them either.
     pub(crate) fn wait(&self, limit: Duration, who: &For, mut so: impl FnMut() -> bool) -> bool {
         /// It is looked for again so often: its rows may still be being laid out, and one the title writes itself may be wanted twice.
         const LOOK: Duration = Duration::from_millis(1);
         let end = Instant::now() + limit;
+        if so() {
+            return true;
+        }
+        // (Before anything is looked at: whoever has it may be one of those who bring, with no processor to go on with. This gives him one.)
+        let _lent = self.ranks.lend();
         let _waits = self.card.waits();
-        let (mut looked, mut lent) = (None::<Instant>, None);
+        let mut looked = None::<Instant>;
         loop {
             // (Without the lock below: whoever brings a texture wants both.)
             if looked.is_none_or(|l| l.elapsed() >= LOOK) {
@@ -2210,9 +2264,6 @@ impl Files {
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return false;
-            }
-            if lent.is_none() {
-                lent = Some(self.ranks.lend());
             }
             drop(self.done.1.wait_timeout(done, left.min(LOOK)).unwrap_or_else(|e| e.into_inner()));
         }
@@ -2459,13 +2510,12 @@ impl Files {
 
     pub(super) fn level_image(&self, handle: u64, level: u32) -> Option<CpuImage> {
         self.counts.images.fetch_add(1, Relaxed);
-        self.wait(LOOK, &For::Handle(handle), || self.books().get(handle).is_none_or(|r| r.flying == 0));
-        let (tex, layout) = {
-            let mut books = self.books();
+        self.look_for(handle, LOOK, |books| books.get(handle).is_none_or(|r| r.flying == 0));
+        let (tex, layout) = self.books_lending(|books| {
             // (One with an object may be another by now: the title draws and copies into those.)
             let r = books.get(handle).filter(|r| r.loaded.as_ref().is_some_and(|l| l.objects == 0))?;
-            (r.shown.clone()?, r.layout.clone()?)
-        };
+            Some((r.shown.clone()?, r.layout.clone()?))
+        })?;
         Some(picture(&layout, level, self.card.read(&tex, &layout, level)?))
     }
 

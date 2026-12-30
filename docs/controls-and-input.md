@@ -16,7 +16,7 @@ Stock `leonida` only supported keyboard-as-gamepad buttons with no mouse input. 
 
 ### Default PC Keyboard & Mouse Bindings
 
-The letters below are those of a US keyboard, and stand for a **place**: the ready-made layouts are under the same fingers on every keyboard. On a French (AZERTY) one you move with `Z` `Q` `S` `D`, take cover with `A` and aim with `W`; on a German (QWERTZ) one `Y` and `Z` change places. The keyboard is the one Windows has for the game's window, and changing it while you play (`Win` + `Space`) takes the keys along. `M` stays `M`, for the map. `F1` → Keys and the key caps show the letters of your own keyboard (in the Stable engine the key caps on the screen follow at the next start, as for any key you change).
+The letters below are those of a US keyboard, and stand for a **place**: the ready-made layouts are under the same fingers on every keyboard. On a French (AZERTY) one you move with `Z` `Q` `S` `D`, take cover with `A` and aim with `W`; on a German (QWERTZ) one `Y` and `Z` change places. The keyboard is the one Windows has for the game's window, and changing it while you play (`Win` + `Space`) takes the keys along. `M` stays `M`, for the map. `F1` → Keys and the key caps show the letters of your own keyboard (the key caps on the screen may show the old keys until the next start, in either engine, as for any key you change).
 
 | Action | Default Key / Mouse Button | Xbox Equivalent |
 |---|---|---|
@@ -82,25 +82,40 @@ Several ports of the game keep their keys in a file named `bindings.ini`. `F1` �
 
 - **Horn / radio / headlights** (Classic PC binds `G`, `Q` and `H`). With keyboard driving enabled, these keys sound the horn, open the radio / vehicle menu, and toggle headlights.
 
-- **Flying** (Classic PC, in the pilot's seat only; the `flight_*` lines of `controls.ini`). The two engines do not have the same keys for it:
+- **Flying** (in the pilot's seat only; the `flight_*` lines of `controls.ini`). Both engines fly on the same keys, in Classic PC, in Modern and with a file of your own that says nothing of aircraft:
 
-  | | Stable engine | Native engine |
-  |---|---|---|
-  | Throttle; climb in a helicopter | left click, `Num+` | `W`, left click, `Num+` |
-  | Brake; descend in a helicopter | right click, `Num-` | `S`, right click, `Num-` |
-  | Nose up | `S`, `Num5` | `Num5` |
-  | Nose down | `W`, `Num8` | `Num8` |
-  | Roll left / right | `A` / `D`, `Num4` / `Num6` | `A` / `D`, `Num4` / `Num6` |
-  | Rudder left / right | `Q` / `E`, `Num7` / `Num9` | `Q` / `E` |
-  | Fire | `Space`, `Num0` | `Space`, `Num0` |
-  | Landing gear | `G` | `G` |
+  | | Keys |
+  |---|---|
+  | Throttle; climb in a helicopter | left click, `Num+` |
+  | Brake; descend in a helicopter | right click, `Num-` |
+  | Nose up | `S`, `Num5` |
+  | Nose down | `W`, `Num8` |
+  | Roll left / right | `A` / `D`, `Num4` / `Num6` |
+  | Rudder left / right | `Q` / `E`, `Num7` / `Num9` |
+  | Fire | `Space`, `Num0` |
+  | Landing gear | `G` |
 
-  **To take off in a plane:** in the Stable engine hold the left mouse button until the plane is fast, then hold `S` as well to pull the nose up. In the Native engine hold `W` (or the left mouse button), then `Num5` as well. The letters are places, as everywhere in Classic PC: on an AZERTY keyboard `W` is `Z`, `A` is `Q` and `Q` is `A`, so nose down (Native: throttle) is `Z`, roll is `Q` / `D` and the rudder is `A` / `E`; `S`, `E`, `D` and `G` are the same. Turn NumLock on to use the numpad. In the Native engine `W` and `S` stay gas and brake in every seat, which is why the nose has only the numpad there; give it another key in `F1` → Keys → Aircraft, one that no other control has. In the Stable engine `flight_mouse = 1` (or `LEONIDA_FLIGHT_MOUSE=1`) has the mouse pitch and roll.
+  **To take off in a plane:** hold the left mouse button until the plane is fast, then hold `S` as well to pull the nose up. The letters are places, as everywhere in these layouts: on an AZERTY keyboard `W` is `Z`, `A` is `Q` and `Q` is `A`, so nose down is `Z`, roll is `Q` / `D` and the rudder is `A` / `E`; `S`, `E`, `D` and `G` are the same. The keys that shoot and aim on foot (`X` and `Z`; `X` and `W` on AZERTY) are throttle and brake too, for a trackpad. With the phone up you fly on, and the clicks are still throttle and brake: choose there with the arrow keys and `Enter`, and go back with `Backspace`. Turn NumLock on to use the numpad.
+
+  **In the Native engine this is new:** with keyboard driving on, as in Classic PC, `W` and `S` were throttle and brake in the pilot's seat there, as in a car, and only the numpad moved the nose. Now `W` and `S` move the nose, and the left mouse button accelerates. In cars and boats nothing changed. To have the old keys back, set these four rows in `F1` → Keys → Aircraft; all four, for a key you give to one row stays in another that has it:
+
+  | Row | Key |
+  |---|---|
+  | `Speed up, climb` | `W` (`Z` on AZERTY) |
+  | `Slow down, descend` | `S` |
+  | `Nose down` | `I`, or `Num8` |
+  | `Nose up` | `K`, or `Num5` |
+
+  The left and right click still accelerate and brake then, and `I` and `K` turn the camera only outside the pilot's seat. Any other free key does as well. A row of `F1` takes one key, so `Num+` and `Num-` do nothing any more, nor do `Num8` and `Num5` with the nose on `I` and `K`. To keep both, name both in `controls.ini`: `flight_throttle_up = W, NUMADD`, `flight_throttle_down = S, NUMSUBTRACT`, `flight_pitch_down = I, NUM8`, `flight_pitch_up = K, NUM5`.
+
+  Keys you gave an aircraft yourself stay. With `Nose up` on `N` and `Nose down` on `O`, say, the way out until now for a keyboard without a numpad, both go on working; `W` and `S` move the nose too, so accelerate with the left mouse button.
+
+  Your own keys go first, and a key that flies does nothing else in the pilot's seat. Name all ten lines if you write them by hand: where a file has only some of them, the others have no key in the Stable engine, and in the Native engine their usual ones, but for those you gave to another line. In the Stable engine `flight_mouse = 1` (or `LEONIDA_FLIGHT_MOUSE=1`) has the mouse pitch and roll.
 
 These need build 1.0.2.1 (checked at start) and change nothing when left off.
 
 ### Puzzle drag (swipe / drag / turn minigames)
-When a puzzle shows the **R** stick icon, hold **R** or **Mouse5** and move the mouse in the indicated direction. You can keep the mouse still to hold the angle, or trace a circle to turn the stick. Release the button to center it.
+When a puzzle shows the **R** stick icon, hold **R** or **Mouse5** and move the mouse in the indicated direction. You can keep the mouse still to hold the angle, or trace a circle to turn the stick. Release the button to center it. If a puzzle in a vehicle also needs the keys that move you, press **F5** first, and again afterwards.
 
 Classic PC uses **Mouse4** for left-stick puzzles. Both drag bindings are editable in `F1` → Keys or with `left_stick_drag` and `right_stick_drag`. The camera pauses during a drag. `stick_drag_range` (default 400 mouse counts) sets how far you move the mouse to reach the edge of the stick's range.
 
@@ -204,5 +219,6 @@ Enhanced `leonida.exe` loads `.dll` and `.asi` mods natively at startup — no `
 2. Drop your trainer `.dll` or `.asi` (e.g., `worldsmith.dll`) into `Leonida\mods\`.
    - **VISE:** `mods\vise` is a folder of its own for [VISE](https://github.com/letilav0/VISE), which runs plugins (`vise\plugins\*.asi`) and scripts (`vise\scripts\*.luau`) and lets mods stand in for the game's textures and files (`vise\mods`). Mandy starts `vise\vise_core.dll` from there once the game is in memory, with either engine. The launcher installs it from its list, and puts such mods there when they are imported.
    - **ViceHook plugins:** a mods folder with `ViceHook.dll` in it is a ViceHook plugin folder. ViceHook loads **every** `.asi` beside it itself (its plugins, such as ViceMenu or Kerosene), from a copy in `%TEMP%` so that Insert can reload them. ViceHook hooks `GetModuleFileName` so that each copy still reports its path in the mods folder, and a plugin finds the files beside its `.asi` there. If that hook cannot be enabled, ViceHook loads the plugins in place instead. So once ViceHook has loaded, leonida leaves those `.asi` files to it instead of loading them a second time. If `ViceHook.dll` fails to load, leonida loads them itself, as without ViceHook. To have a standalone `.asi` trainer loaded by leonida alone, put it in another mods folder, such as `%LOCALAPPDATA%\leonida\mods`.
+   - **A mod that waits for its host to load the game** begins with the call its host loads the game by (`LoadLibraryExW`). The native engine makes that call once for every such mod. The usual engine loads the game before the mods that do not go by the name of one of Windows' libraries, so there such a mod needs its starter in the mods folder under such a name (`xinput1_4.dll`). For one that puts rows of its own into the pause menu (`bbc_mods.dll`) the *Quit game* row is left out of it, with either engine.
 3. **Z-ROX Controller Hold (`LEONIDA_TRAINER=1`):** When `LEONIDA_TRAINER=1` is set, `leonida.exe` maps the shared Z-ROX memory page (`0x5A52_4F58_0000`) so navigating the Z-ROX menu on a gamepad pauses D-Pad / A / B / LB / RB inputs in-game automatically.
 4. Set `$env:LEONIDA_NO_MODS = '1'` if you want to temporarily boot with all mods disabled.

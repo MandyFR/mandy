@@ -47,6 +47,8 @@ pub(super) enum Heard {
     Mouse(Mouse, [f32; 2]),
     /// An option was changed elsewhere.
     Keep(&'static str, &'static str),
+    /// So was a line of the keys' file.
+    KeepLine(&'static str, String),
     /// The settings were measured in the game.
     Measured(Vec<leonida_game::tune::Lever>, Result<leonida_game::tune::Verdict, leonida_game::tune::Stop>),
     /// The keyboard has this layout of Windows' (`HKL`), another one than before or not.
@@ -326,6 +328,7 @@ impl Side {
                 self.menu.measured(&levers, &end);
             }
             Heard::Keep(key, value) => self.menu.choose(key, value),
+            Heard::KeepLine(line, value) => self.menu.choose_line(line, &value),
             Heard::Keyboard(layout) => self.menu.has_keyboard(layout),
             _ if !self.menu.is_open() => return,
             Heard::Press(act) => {
@@ -509,6 +512,7 @@ impl Engine for Native {
             "frame_generation" | "frame_generator" => Some(render::generate::status()).filter(|_| settings::wanted(leonida_native_game::settings::Target::FrameGeneration).is_some_and(|n| n > 0.0)),
             "total_frame_rate" => render::frames::all_status(),
             "fsr_rr" => render::fsr::regeneration::status(),
+            "path_tracing" => render::path_tracing::status(),
             "neural_rendering" => Some(render::neural::status()),
             "neural_level" => Some(render::neural::level_status()),
             key if key.starts_with("color_") => Some(render::filters_line()),

@@ -25,6 +25,7 @@ use super::canvas::{self, Canvas};
 use super::laid::Wanted;
 use super::queues::Queue;
 use super::slow::{self, On};
+use super::stood::Aside;
 use super::submit::lock;
 use super::textures::{Tex, Textures};
 use super::{frames, generate, hdr, pictures, reflex, refresh, streamline, warp};
@@ -314,6 +315,7 @@ impl State {
             // (A window has one set of buffers at a time: these go first.)
             let _its = lock(&turn);
             self.settle()?;
+            streamline::gives_back();
             self.let_go();
             self.plain = None;
         }
@@ -459,7 +461,7 @@ impl State {
         flight.pictures.push(picture);
         self.covered += u64::from(over.is_some());
         flight.pictures.extend(over.map(|(t, ..)| t));
-        air.fly(n, queue)?;
+        air.fly(n, queue, Aside::Window)?;
         self.sheets.iter_mut().filter(|s| s.until == u64::MAX).for_each(|s| s.until = air.n);
         if let Some((bytes, footprint)) = read {
             air.settle(queue)?;
@@ -473,6 +475,8 @@ impl State {
         if through {
             let plain = plain.as_ref().map(|p| &p.0);
             streamline::before_present(&streamline::Shows { frame: marked, size, inputs: inputs.as_ref(), plain, field: field.as_ref(), canvas });
+            // SAFETY: a plain query.
+            streamline::rested([self.air.n, unsafe { self.air.fence.GetCompletedValue() }]);
         }
         // (Who sees to the times of generated pictures wants no wait here.)
         if intels {
@@ -909,17 +913,20 @@ impl Air {
             f.allocator.Reset().map_err(err("the present's list again"))?;
             f.list.Reset(&f.allocator, None).map_err(err("the present's list again"))?;
         }
+        super::stood::aside_begins(&f.list);
         Ok(i)
     }
 
-    /// The list at `i` goes to the card.
-    fn fly(&mut self, i: usize, queue: &ID3D12CommandQueue) -> Result<(), String> {
+    /// The list at `i`, which is `of` this, goes to the card.
+    fn fly(&mut self, i: usize, queue: &ID3D12CommandQueue, of: Aside) -> Result<(), String> {
         let f = &mut self.all[i];
         self.n += 1;
         f.until = self.n;
         // SAFETY: a list of ours, closed here; what it uses is kept with it.
         unsafe {
+            super::stood::aside_ends(&f.list);
             f.list.Close().map_err(err("the present's list closes"))?;
+            super::stood::aside_given(&f.list, of);
             queue.ExecuteCommandLists(&[Some(f.list.cast().map_err(err("the present's list"))?)]);
             queue.Signal(&self.fence, self.n).map_err(err("a present"))
         }
@@ -982,6 +989,7 @@ impl Chain {
             Some(Err(why)) => streamline::retire(why),
             None => {}
         }
+        streamline::buffers_are_others();
         if let Some(chain) = Chain::of_intels(device, &factory, queue, window, size, format) {
             return Ok(chain);
         }
@@ -1107,14 +1115,19 @@ impl Chain {
 
 impl Out {
     /// Whether a present goes past the screen's refresh. Pictures larger than the screen the window is on now are left to the desktop, which makes them
-    /// smaller.
+    /// smaller. With a VSync chosen none goes past it: a present that a thread of ours or Streamline sees to waits for none itself, and tore.
     fn past_refresh(&self) -> bool {
-        self.tears && !window::larger_than_screen(self.size)
+        self.tears && refresh::interval() == 0 && !window::larger_than_screen(self.size)
     }
 
     /// `paced`: a thread of ours or Streamline sees to the time, and nobody waits here.
     fn present(&self, paced: bool) -> Result<(), String> {
-        let even = !paced && refresh::wait(&self.swap, frames::drawn());
+        let even = if paced {
+            refresh::elsewhere();
+            false
+        } else {
+            refresh::wait(&self.swap, frames::drawn())
+        };
         let interval = if self.stays > 0 { self.stays } else { interval(paced, self.through && streamline::can_wait(), refresh::interval(), no_tears()) };
         let (interval, how) = match (interval, !even && self.past_refresh()) {
             (0, true) => (0, DXGI_PRESENT_ALLOW_TEARING),

@@ -1221,7 +1221,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
             if engine::budget::wide() {
                 let interface = engine::budget::interface_size(w, h);
                 engine::wide_interface::install(base)?;
-                let edges = wanted(Target::HudPlacement) == Some(1.0);
+                let edges = wanted(Target::HudPlacement).map_or_else(|| leonida_native_menu::hud::at_the_edges_by_itself((w, h)), |at| at == 1.0);
                 engine::wide_interface::keep_shapes(base, (w, h), interface, edges);
                 if edges {
                     // (What F3 shows stands at the left end of the game's HUD, which is the screen's then.)

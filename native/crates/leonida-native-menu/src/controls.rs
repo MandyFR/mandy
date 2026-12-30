@@ -41,6 +41,8 @@ pub(crate) struct Controls {
     /// The lines among them that the file does not have: of the Classic layout it is said to be of.
     filled: HashSet<&'static str>,
     unread: Option<String>,
+    /// What the file said when it was last read or written here; none where there was none.
+    disk: Option<String>,
     /// The keys the player's keyboard has where a US one has its letters.
     letters: Letters,
 }
@@ -89,11 +91,16 @@ fn binding_lines() -> Vec<&'static str> {
 
 impl Controls {
     pub(crate) fn open(path: PathBuf) -> Controls {
-        let (text, unread) = match files::read(&path) {
-            Ok(text) => (text.unwrap_or_default(), None),
-            Err(e) => (String::new(), Some(e.to_string())),
-        };
-        let mut new = Controls { path, entries: parse_ini_text(&text), text, filled: HashSet::new(), unread, letters: US_LETTERS };
+        match files::read(&path) {
+            Ok(text) => Self::saying(path, text, None),
+            Err(e) => Self::saying(path, None, Some(e.to_string())),
+        }
+    }
+
+    /// The keys of a file that says `disk`, or that nobody could read.
+    fn saying(path: PathBuf, disk: Option<String>, unread: Option<String>) -> Controls {
+        let text = disk.clone().unwrap_or_default();
+        let mut new = Controls { path, entries: parse_ini_text(&text), text, filled: HashSet::new(), unread, disk, letters: US_LETTERS };
         // (A file that is Classic, by its name or as it names no key, says every key of it from now on, as the usual engine writes it.)
         let named = new.entries.contains_key("profile");
         let classic = new.classic_of();
@@ -172,7 +179,22 @@ impl Controls {
 
     /// The keys of a control as they are played: `Space, B`, `none`. Those of a ready-made layout are places on a US keyboard, as are those of a control
     /// that no line names; what the player set is the key they named.
+    ///
+    /// One of the aircraft's that the file does not say has none that another of its lines there has.
     pub(crate) fn keys_of(&self, control: &str) -> String {
+        let keys = self.placed(control);
+        if !flies(control) || self.says(control) {
+            return keys;
+        }
+        let said: Vec<u8> = CONTROLS.iter().filter(|m| flies(m.key) && self.says(m.key)).flat_map(|m| vks(&self.placed(m.key))).collect();
+        if !vks(&keys).iter().any(|vk| said.contains(vk)) {
+            return keys;
+        }
+        let left: Vec<_> = keys.split(',').map(str::trim).filter(|name| parse_vk(name).is_some_and(|vk| !said.contains(&vk))).collect();
+        if left.is_empty() { "none".into() } else { left.join(", ") }
+    }
+
+    fn placed(&self, control: &str) -> String {
         let keys = self.said_of(control);
         if function_place(control).is_some() || self.letters == US_LETTERS {
             return keys;
@@ -291,8 +313,31 @@ impl Controls {
         text + &format!("vehicle_auto_center = {}\n", self.auto_center())
     }
 
+    /// Before anything is changed: what the file says now, which somebody may have edited since, or a key that writes there by itself. All of it is kept,
+    /// and counts from now on. One that cannot be read just now, or is empty and was not, is somebody's who is writing it: nothing is written over it then.
+    fn follow_the_file(&mut self) {
+        let empty = |text: &String| text.trim().is_empty();
+        match files::read(&self.path) {
+            Err(e) => self.unread = Some(e.to_string()),
+            Ok(Some(now)) if empty(&now) && self.disk.as_ref().is_some_and(|was| !empty(was)) => self.unread = Some("it is empty just now".into()),
+            Ok(now) if now == self.disk || now.is_none() => self.unread = None,
+            Ok(now) => {
+                tracing::info!("menu: controls.ini was changed outside the game: its lines are kept");
+                let letters = self.letters;
+                *self = Self::saying(std::mem::take(&mut self.path), now, None);
+                self.letters = letters;
+            }
+        }
+    }
+
     /// Lines of the file changed, and the file written.
     fn change(&mut self, lines: &[(&str, &[&str], &str)]) -> Result<(), String> {
+        self.note(lines);
+        self.write()
+    }
+
+    /// Lines of the file changed; it is not written yet.
+    fn note(&mut self, lines: &[(&str, &[&str], &str)]) {
         for (key, aliases, value) in lines {
             for alias in *aliases {
                 self.entries.remove(*alias);
@@ -301,17 +346,20 @@ impl Controls {
             self.filled.remove(*key);
             self.text = upsert_ini_key(&self.text, key, aliases, value);
         }
-        self.write()
     }
 
-    fn write(&self) -> Result<(), String> {
-        match &self.unread {
-            Some(why) => Err(why.clone()),
-            None => files::write(&self.path, &self.text).map_err(|e| e.to_string()),
+    fn write(&mut self) -> Result<(), String> {
+        if let Some(why) = &self.unread {
+            return Err(why.clone());
         }
+        files::write(&self.path, &self.text).map_err(|e| e.to_string())?;
+        // (Only once it is written: after a write that failed the file is still the one before.)
+        self.disk = Some(self.text.clone());
+        Ok(())
     }
 
     pub(crate) fn set(&mut self, line: &str, value: &str) -> Result<(), String> {
+        self.follow_the_file();
         self.change(&[(line, &[], value)])
     }
 
@@ -334,6 +382,7 @@ impl Controls {
     /// The same with the keys as the file names them.
     pub(crate) fn put(&mut self, control: &str, keys: &str) -> Result<(), String> {
         let meta = meta(control).ok_or("nobody knows it")?;
+        self.follow_the_file();
         let (was, drives) = (self.layout(), self.keyboard_driving());
         self.said_whole(was, function_place(control).is_none());
         if flies(control) {
@@ -341,17 +390,21 @@ impl Controls {
             let said = parse_ini_text(&self.text);
             self.filled.retain(|key| !said.contains_key(*key));
         }
-        self.change(&[(meta.key, meta.aliases, keys)])?;
+        self.note(&[(meta.key, meta.aliases, keys)]);
         // (Another key makes a layout the player's own, but for the program's own keys.)
-        if function_place(control).is_none() && self.layout() != was { self.becomes_the_players(drives) } else { Ok(()) }
+        if function_place(control).is_none() && self.layout() != was {
+            self.becomes_the_players(drives);
+        }
+        // (Once, with all of it: where that fails, the next change has the whole.)
+        self.write()
     }
 
     /// The layout is the player's own from now on, and the keys drive as they did: for the usual engine a layout of that kind without the line has them not.
-    fn becomes_the_players(&mut self, drives: bool) -> Result<(), String> {
+    fn becomes_the_players(&mut self, drives: bool) {
         if !self.entries.contains_key("keyboard_driving") {
-            self.change(&[("keyboard_driving", &[], if drives { "1" } else { "0" })])?;
+            self.note(&[("keyboard_driving", &[], if drives { "1" } else { "0" })]);
         }
-        self.set("profile", "custom")
+        self.note(&[("profile", &[], "custom")]);
     }
 
     /// Before one key of a layout changes the file says the others: without them it would be of another one. Where the layout ends with it (`here`), they
@@ -402,6 +455,7 @@ impl Controls {
     }
 
     pub(crate) fn back_to_usual(&mut self, control: &str) -> Result<(), String> {
+        self.follow_the_file();
         let keys = placed(Self::usual_of(control), &self.letters);
         // (There already, by its place: the layout stays what it is.)
         if self.letters != US_LETTERS && vks(&self.keys_of(control)) == vks(&keys) {
@@ -412,10 +466,16 @@ impl Controls {
 
     /// Every key as the layout has it; the rest of the file stays.
     pub(crate) fn take(&mut self, layout: Layout) -> Result<(), String> {
+        self.follow_the_file();
+        self.has_layout(layout)
+    }
+
+    fn has_layout(&mut self, layout: Layout) -> Result<(), String> {
         if layout == Layout::Custom {
             let drives = self.keyboard_driving();
             self.said_whole(self.layout(), true);
-            return self.becomes_the_players(drives);
+            self.becomes_the_players(drives);
+            return self.write();
         } else {
             let lines = binding_lines();
             if layout == Layout::Classic {
@@ -427,14 +487,16 @@ impl Controls {
             }
         }
         let name = LAYOUTS.iter().find(|l| l.0 == layout).map_or("custom", |l| l.1);
-        self.set("profile", name)
+        self.change(&[("profile", &[], name)])
     }
 
     /// Everything as in a new file.
     pub(crate) fn reset(&mut self) -> Result<(), String> {
+        // (Whatever it says goes, but not where somebody is writing it.)
+        self.follow_the_file();
         self.text = usual::default_controls_ini_text(true);
         self.entries = parse_ini_text(&self.text);
-        self.take(Layout::Classic)
+        self.has_layout(Layout::Classic)
     }
 }
 
@@ -766,6 +828,190 @@ mod tests {
             seen += 1;
         }
         assert_eq!(seen, 160, "the rows of the table");
+    }
+
+    /// What flies by the player's file and keyboard, as this menu shows it and hands it over: `told` of the table that the tests of both engines read
+    /// (`gameinput/mouse.rs` and the native engine's `mnk.rs`, by the same name).
+    #[test]
+    fn a_key_flies_the_same_in_both_engines() {
+        let at = Folder::new("pilot");
+        let rows = include_str!("../../../../crates/leonida-hle/src/modules/gameinput/mouse/pilot_keys.tsv").lines().skip(1);
+        let mut seen = 0;
+        for row in rows {
+            let mut cells = row.split('\t');
+            let [text, name, told] = std::array::from_fn(|_| cells.next().expect("a cell"));
+            let letters = [("US", US_LETTERS), ("AZERTY", AZERTY), ("QWERTZ", QWERTZ)].into_iter().find(|(of, _)| *of == name).expect("a keyboard").1;
+            let c = on(&at, Some(&text.replace('|', "\n")), letters);
+            let whole = parse_ini_text(&c.whole());
+            for (line, keys) in told.split('|').map(|line| line.split_once(" = ").expect("a line")) {
+                assert_eq!(whole.get(line).map(String::as_str), Some(keys), "{line}, {name}: {text}");
+                assert!(!flies(line) || vks(&c.keys_of(line)) == vks(keys), "{line} is shown as {}, {name}: {text}", c.keys_of(line));
+            }
+            seen += 1;
+        }
+        assert_eq!(seen, 23, "the rows of the table");
+    }
+
+    /// What F1 writes after these changes are files of the table, so that both engines' tests fly by them: the nose on N and O, the way out of 2.2.5 for a
+    /// keyboard without a number pad, and the throttle on W and S again, by the four rows that the guide names (`docs/controls-and-input.md`).
+    #[test]
+    fn the_keys_that_players_are_told_are_files_of_the_table() {
+        let at = Folder::new("rows");
+        let files: Vec<&str> = include_str!("../../../../crates/leonida-hle/src/modules/gameinput/mouse/pilot_keys.tsv").lines().filter_map(|row| row.split('\t').next()).collect();
+        let nose = [("flight_pitch_up", "N"), ("flight_pitch_down", "O")];
+        let before = |[gas, down, up]: [&'static str; 3]| [("flight_throttle_up", gas), ("flight_throttle_down", "S"), ("flight_pitch_down", down), ("flight_pitch_up", up)];
+        let (us, french) = (before(["W", "I", "K"]), before(["Z", "Num8", "Num5"]));
+        for (layout, letters, keys) in [("classic", US_LETTERS, &nose[..]), ("classic", AZERTY, &nose), ("modern", US_LETTERS, &nose), ("classic", US_LETTERS, &us), ("classic", AZERTY, &french)] {
+            let mut c = on(&at, Some(&format!("profile = {layout}\n")), letters);
+            let rest = ["flight_yaw_left", "flight_yaw_right", "flight_roll_left", "flight_roll_right", "flight_fire", "flight_gear", "move_up", "sprint"];
+            let was = told(&c, rest);
+            for (row, key) in keys {
+                c.bind(row, parse_vk(key)).unwrap();
+            }
+            assert!(files.contains(&c.text.trim_end().replace('\n', "|").as_str()), "{}", c.text);
+            for c in [&c, &on(&at, None, letters)] {
+                assert_eq!((told(c, rest), c.layout()), (was.clone(), Layout::Custom), "all else stays");
+                assert!(keys.iter().all(|(row, key)| c.keys_of(row) == *key), "{}", c.text);
+            }
+        }
+    }
+
+    /// A file with some of the aircraft's lines (up to 2.2.4 F1 wrote the one that was changed): what it does not say has the usual keys, but for those that
+    /// the player's lines have. W for the throttle is not the nose as well.
+    #[test]
+    fn the_aircraft_lines_a_player_wrote_go_before_the_usual_keys() {
+        let at = Folder::new("some");
+        const SOME: [&str; 6] = ["flight_throttle_up", "flight_throttle_down", "flight_pitch_down", "flight_pitch_up", "flight_roll_left", "flight_gear"];
+        let has = |text: &str, letters| told(&on(&at, Some(text), letters), SOME);
+        for profile in ["custom", "classic", "modern"] {
+            let text = format!("profile = {profile}\nflight_throttle_up = W\nflight_throttle_down = S, F\n");
+            assert_eq!(has(&text, US_LETTERS), ["W", "S, F", "Num8", "Num5", "A, Num4", "G"], "{profile}");
+            assert_eq!(has(&text, AZERTY), ["W", "S, F", "Z, Num8", "Num5", "Q, Num4", "G"], "{profile}");
+        }
+        assert_eq!(has("flight_pitch_down = O\nflight_pitch_up = N\n", US_LETTERS), ["Mouse1, NumAdd", "Mouse2, NumSubtract", "O", "N", "A, Num4", "G"]);
+        assert_eq!(has("flight_fire = G\n", US_LETTERS)[5], "none", "nothing is left of it");
+        // One line alone. (The native engine's `a_player_with_one_aircraft_line_flies` has these.)
+        assert_eq!(has("profile = custom\nflight_pitch_up = N\n", US_LETTERS), ["Mouse1, NumAdd", "Mouse2, NumSubtract", "W, Num8", "N", "A, Num4", "G"]);
+        assert_eq!(has("profile = custom\nflight_throttle_up = W\n", US_LETTERS), ["W", "Mouse2, NumSubtract", "Num8", "S, Num5", "A, Num4", "G"]);
+        // Lines on foot take nothing from the air.
+        assert_eq!(has("move_up = S\nreload = W\n", US_LETTERS)[2..4], ["W, Num8", "S, Num5"]);
+    }
+
+    /// Edited with the game open, by the player or by a key of the input's that writes there itself, the file keeps its lines, whatever changes another one.
+    #[test]
+    fn what_was_edited_outside_stays_when_a_line_is_changed_here() {
+        let at = Folder::new("edited");
+        let path = at.0.join("controls.ini");
+        let said = || std::fs::read_to_string(&path).unwrap();
+        type Change = fn(&mut Controls) -> Result<(), String>;
+        let changes: [(Change, &str, &str); 7] = [
+            (|c| c.set("sensitivity", "1.150"), "sensitivity", "1.150"),
+            (|c| c.set("vehicle_auto_center", "off"), "vehicle_auto_center", "off"),
+            (|c| c.bind("look_behind", Some(b'N')), "look_behind", "N"),
+            (|c| c.back_to_usual("walk"), "walk", "G"),
+            (|c| c.take(Layout::Custom), "profile", "custom"),
+            (|c| c.take(Layout::Modern), "profile", "modern"),
+            (|c| c.set("menu_key", "F9"), "menu_key", "F9"),
+        ];
+        for (change, line, value) in changes {
+            let mut c = of(&at, Some("; mine\nprofile = classic\nsensitivity = 1.00\n"));
+            std::fs::write(&path, "; mine, and more\r\nprofile = classic\r\nsensitivity = 1.30 ; faster\r\nlt_strength = 55\r\nwalk = none\r\nmy_own = 1\r\n").unwrap();
+            change(&mut c).unwrap();
+            let entries = parse_ini_text(&said());
+            assert_eq!(entries[line], value, "{line}:\n{}", said());
+            assert_eq!((entries["lt_strength"].as_str(), entries["my_own"].as_str()), ("55", "1"), "{line}:\n{}", said());
+            assert!(said().starts_with("; mine, and more\r\n") && (line == "sensitivity" || said().contains("sensitivity = 1.30 ; faster")), "{line}:\n{}", said());
+            // The engine is told of it with the change.
+            assert_eq!((c.sensitivity() - 1.3).abs() < 1e-3, line != "sensitivity", "{line}");
+            assert_eq!(parse_ini_text(&c.whole())["sensitivity"], c.sensitivity().to_string());
+        }
+        // A key edited there is the one that is played, on the player's keyboard, and another one changed here leaves it.
+        let mut c = on(&at, Some("profile = classic\n"), AZERTY);
+        std::fs::write(&path, "profile = custom\njump = J\nmove_up = Z\n").unwrap();
+        c.bind("reload", Some(b'K')).unwrap();
+        assert_eq!(["jump", "reload", "move_up", "move_left"].map(|key| c.keys_of(key)), ["J", "K", "Z", "Q"]);
+        assert!(said().contains("jump = J") && said().contains("reload = K"));
+    }
+
+    /// One that somebody holds so that it may be replaced and not read is not replaced.
+    #[test]
+    fn a_file_that_may_be_replaced_and_not_read_is_not_replaced() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const MAY_DELETE: u32 = 4;
+        let at = Folder::new("replaced");
+        let path = at.0.join("controls.ini");
+        const EDITED: &str = "profile = classic\nmy_own = 1\n";
+        let mut c = of(&at, Some("profile = classic\n"));
+        std::fs::write(&path, EDITED).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(MAY_DELETE).open(&path).unwrap();
+        assert!(c.set("sensitivity", "1.150").is_err());
+        drop(held);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), EDITED);
+    }
+
+    /// The first key changed while the file cannot be written: what comes with it is not lost, so the next change that is written says all of it. Without the
+    /// two lines the keys would drive from then on, by themselves.
+    #[test]
+    fn a_change_that_cannot_be_written_now_is_whole_later() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let at = Folder::new("held");
+        let path = at.0.join("controls.ini");
+        type Change = fn(&mut Controls) -> Result<(), String>;
+        let changes: [(&str, Change, &str, &str); 4] = [
+            ("modern", |c| c.bind("jump", Some(b'J')), "jump", "J"),
+            ("classic", |c| c.bind("jump", Some(b'J')), "jump", "J"),
+            ("modern", |c| c.take(Layout::Custom), "profile", "custom"),
+            ("classic", |c| c.take(Layout::Custom), "profile", "custom"),
+        ];
+        for (layout, change, line, value) in changes {
+            let mut c = of(&at, Some(&format!("profile = {layout}\n")));
+            let drives = c.keyboard_driving();
+            assert_eq!(drives, layout == "classic");
+            {
+                // (Others may read it, and nobody may write it.)
+                let _held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+                assert!(change(&mut c).is_err());
+            }
+            assert_eq!((c.layout(), c.keyboard_driving()), (Layout::Custom, drives), "{layout}, {line}");
+            c.set("sensitivity", "1.150").unwrap();
+            let said = parse_ini_text(&std::fs::read_to_string(&path).unwrap());
+            assert_eq!([line, "profile", "keyboard_driving"].map(|key| said.get(key).map(String::as_str)), [Some(value), Some("custom"), Some(if drives { "1" } else { "0" })], "{layout}, {line}");
+        }
+    }
+
+    /// Nobody writes over a file that cannot be read just now, or that is empty where it was not: somebody may be writing it.
+    #[test]
+    fn a_file_nobody_can_read_now_is_not_written_over() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let at = Folder::new("unread");
+        let path = at.0.join("controls.ini");
+        const TEXT: &str = "profile = classic\nsensitivity = 1.00\n";
+        let mut c = of(&at, Some(TEXT));
+        {
+            let _alone = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+            assert!(c.set("invert_y", "1").is_err() && c.set("sensitivity", "1.150").is_err());
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), TEXT);
+        // It can be read again and is as it was: the next change is kept, and with it what could not be.
+        c.set("sensitivity", "1.300").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "profile = classic\nsensitivity = 1.300\ninvert_y = 1\n");
+        for empty in ["", "\r\n", "\u{FEFF}"] {
+            let mut c = of(&at, Some(TEXT));
+            std::fs::write(&path, empty).unwrap();
+            assert!(c.set("sensitivity", "1.150").is_err() && c.bind("jump", Some(b'J')).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), empty);
+            std::fs::write(&path, "profile = modern\n").unwrap();
+            c.set("sensitivity", "1.150").unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "profile = modern\nsensitivity = 1.150\n");
+        }
+        // One that was empty from the start, and one that is gone, are written.
+        let mut c = of(&at, Some(""));
+        c.set("sensitivity", "1.150").unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("sensitivity = 1.150"));
+        std::fs::remove_file(&path).unwrap();
+        c.set("invert_y", "1").unwrap();
+        let said = std::fs::read_to_string(&path).unwrap();
+        assert!(said.contains("sensitivity = 1.150") && said.contains("invert_y = 1"), "{said}");
     }
 
     #[test]

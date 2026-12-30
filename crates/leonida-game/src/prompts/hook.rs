@@ -17,13 +17,15 @@ use std::cell::OnceCell;
 use std::ffi::{CString, c_char, c_void};
 use std::mem::offset_of;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use leonida_formats::gfx;
 use leonida_loader::{LoadedImage, SlotError};
 
 use super::{
-    Exported, HookOffsets, ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, Refusal, Style,
+    Exported, HookOffsets, ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, Named, Refusal, Style,
     font::Fonts, icon_class, icon_number, with_alternates,
 };
 
@@ -35,6 +37,11 @@ const TEXT_BUFFER_BYTES: usize = 512;
 const LARGEST_MOVIE_BYTES: usize = 256 << 10;
 /// The most distinct icon movies redrawn in one run; the title has one.
 const MOST_DRAWN: usize = 8;
+/// How long the keys have to be left alone before their caps are drawn: an import or a reset changes them many times over.
+const QUIET: Duration = Duration::from_millis(300);
+/// The most sets of changed keys drawn in one run. Each stays in memory (a third of a megabyte), for the title may read it for
+/// as long as it runs.
+const MOST_SETS: usize = 48;
 /// The most places in the store remembered at once; the oldest go first.
 const MOST_STORED: usize = 64;
 /// A UI runtime string is a pointer to a block, with flags in these bits
@@ -240,6 +247,7 @@ struct Drawn {
 /// icon classes show (`None`: the title's Xbox pictures), each exporting
 /// every look under its alternate classes ([`with_alternates`]).
 struct Stored {
+    original: &'static [u8],
     tag: String,
     address: usize,
     len: usize,
@@ -254,6 +262,15 @@ struct Combined {
     movie: &'static [u8],
 }
 
+/// The caps of keys the player changed to, drawn into one icon movie, and the copies served with them.
+#[derive(Clone)]
+struct Set {
+    original: &'static [u8],
+    named: Arc<Named>,
+    caps: &'static [u8],
+    served: Vec<(Option<Style>, &'static [u8])>,
+}
+
 /// The redrawn movies, one per distinct original and style; icon movies
 /// that could not be redrawn in a style; and where the store keeps each
 /// original. A redrawn movie is never freed: the title may read it for as
@@ -263,6 +280,7 @@ struct Kept {
     refused: Vec<(Style, Box<[u8]>)>,
     combined: Vec<Combined>,
     stored: Vec<Stored>,
+    sets: Vec<Set>,
 }
 
 /// Held only to look up or change an entry: never across a call into the
@@ -272,6 +290,7 @@ static KEPT: Mutex<Kept> = Mutex::new(Kept {
     refused: Vec::new(),
     combined: Vec::new(),
     stored: Vec::new(),
+    sets: Vec::new(),
 });
 
 fn kept() -> MutexGuard<'static, Kept> {
@@ -565,7 +584,8 @@ fn combined(
     // Prepare the five extra driving caps once, shared by the combined
     // movies. On a cache hit no font is opened and no movie is redrawn.
     let driving = driving.get_or_init(|| {
-        let bound = super::DRIVING_KEYS.get()?;
+        let named = super::named();
+        let bound = named.driving.as_ref()?;
         if !looks.iter().any(|(style, _)| *style == Some(Style::KeyCaps)) {
             return None;
         }
@@ -613,6 +633,7 @@ unsafe fn keep(memory: &InMemory) {
     let original = unsafe { copy_of(memory) };
     let fonts = OnceCell::new();
     let mut served: Vec<(Option<Style>, &'static [u8])> = Vec::new();
+    let mut theirs: &'static [u8] = &[];
     if let Some(original) = &original {
         let mut redrawn: Vec<(Style, &'static [u8])> = Vec::new();
         for &style in styles() {
@@ -625,6 +646,7 @@ unsafe fn keep(memory: &InMemory) {
         }
         if !redrawn.is_empty() {
             let own: &'static [u8] = own_movie(original);
+            theirs = own;
             let mut looks: Vec<(Option<Style>, &'static [u8])> = vec![(None, own)];
             looks.extend(redrawn.iter().map(|&(style, movie)| (Some(style), movie)));
             let driving = OnceCell::new();
@@ -633,7 +655,18 @@ unsafe fn keep(memory: &InMemory) {
             }
         }
     }
+    remember(memory, theirs, served);
+}
+
+/// The copies `served` of the movie `theirs`, which the store keeps at `memory`. Where the keys were changed since they were
+/// looked up ([`draw_named`]), those of now.
+fn remember(memory: &InMemory, theirs: &'static [u8], mut served: Vec<(Option<Style>, &'static [u8])>) {
     let mut kept = kept();
+    for (base, movie) in &mut served {
+        if let Some(made) = kept.combined.iter().find(|made| made.base == *base && *made.original == *theirs) {
+            *movie = made.movie;
+        }
+    }
     kept.stored.retain(|stored| stored.tag != memory.tag);
     if served.is_empty() {
         return;
@@ -642,11 +675,125 @@ unsafe fn keep(memory: &InMemory) {
         kept.stored.remove(0);
     }
     kept.stored.push(Stored {
+        original: theirs,
         tag: memory.tag.to_owned(),
         address: memory.address,
         len: memory.len,
         served,
     });
+}
+
+/// The keys were changed ([`super::change_keys`]): their caps are drawn on a thread of this module's own. Whoever changes a key,
+/// the window's thread or the menu's, does not wait for it, nor does a frame.
+pub(super) fn draw_anew() {
+    static ASK: OnceLock<Option<Sender<()>>> = OnceLock::new();
+    let ask = ASK.get_or_init(|| {
+        let (ask, asked) = channel();
+        let drawer = std::thread::Builder::new().name("prompts: keys".into());
+        let drawn = drawer.spawn(move || when_left_alone(&asked, QUIET, || _ = draw_named(&super::named())));
+        drawn.inspect_err(|error| tracing::warn!(%error, "prompts: no thread for the changed keys, whose pictures stay as they are")).ok().map(|_| ask)
+    });
+    if let Some(ask) = ask {
+        let _ = ask.send(());
+    }
+}
+
+/// Does `work` once for however many times it is `asked`, when nobody asked for as long as `quiet`.
+fn when_left_alone(asked: &Receiver<()>, quiet: Duration, mut work: impl FnMut()) {
+    while asked.recv().is_ok() {
+        while asked.recv_timeout(quiet).is_ok() {}
+        work();
+    }
+}
+
+/// Draws the caps of `named` into every icon movie there is, on foot and at the wheel; each load from now on is answered with
+/// them. The copies before stay where they are, for the title may still read them, and stay in use where these cannot be drawn:
+/// `false` then.
+fn draw_named(named: &Arc<Named>) -> bool {
+    let began = Instant::now();
+    let caps = |kept: &Kept| -> Vec<Box<[u8]>> { kept.drawn.iter().filter(|drawn| drawn.style == Style::KeyCaps).map(|drawn| drawn.original.clone()).collect() };
+    let originals = caps(&kept());
+    if originals.is_empty() {
+        // The title has loaded none yet, and the first one is drawn with these keys; or no look with keys is ever shown.
+        return true;
+    }
+    let mut all = true;
+    for original in originals {
+        let Some(set) = set_of(&original, named) else {
+            all = false;
+            continue;
+        };
+        let mut kept = kept();
+        for drawn in kept.drawn.iter_mut().filter(|drawn| drawn.style == Style::KeyCaps && drawn.original == original) {
+            drawn.redrawn = set.caps;
+        }
+        kept.combined.retain(|made| made.original != original);
+        kept.combined.extend(set.served.iter().map(|&(base, movie)| Combined { original: original.clone(), base, movie }));
+        for stored in kept.stored.iter_mut().filter(|stored| *stored.original == *original) {
+            stored.served = set.served.clone();
+        }
+    }
+    if all {
+        *drawn_at() = Some(Instant::now());
+        tracing::info!(took_ms = began.elapsed().as_secs_f64() * 1e3, "prompts: the changed keys are drawn, for the next screen that shows any");
+    } else if kept().sets.len() < MOST_SETS {
+        tracing::warn!("prompts: the changed keys could not be drawn: the pictures show those of before");
+    } else {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!(MOST_SETS, "prompts: so many sets of keys were drawn in this run that the pictures stay as they are from now on, but for keys there were before"));
+    }
+    all
+}
+
+/// The caps of `named` in the icon movie `original` with the copies to serve, drawn once. `None`: they cannot be drawn, or not
+/// all that the copies before had.
+fn set_of(original: &[u8], named: &Arc<Named>) -> Option<Set> {
+    let others: Vec<(Style, &'static [u8])> = {
+        let kept = kept();
+        if let Some(set) = kept.sets.iter().find(|set| set.original == original && *set.named == **named) {
+            return Some(set.clone());
+        }
+        if kept.sets.len() >= MOST_SETS {
+            return None;
+        }
+        let of = kept.drawn.iter().filter(|drawn| drawn.style != Style::KeyCaps && *drawn.original == *original);
+        of.map(|drawn| (drawn.style, drawn.redrawn)).collect()
+    };
+    let fonts = OnceCell::new();
+    let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
+    let draw = |keys: &super::Keys| super::draw_key_caps(original, &glyph, &|controls| super::labels_for(Some(keys), controls)).ok();
+    let caps = draw(named.foot.as_ref()?)?;
+    let driving = match &named.driving {
+        Some(keys) => Some(draw(keys)?),
+        None => None,
+    };
+    let own = own_movie(original);
+    // (In the order they have at the start.)
+    let of = |style: Style| match style {
+        Style::KeyCaps => Some(&caps[..]),
+        _ => others.iter().find(|(of, _)| *of == style).map(|&(_, movie)| movie),
+    };
+    let mut looks: Vec<(Option<Style>, &[u8])> = vec![(None, own)];
+    looks.extend(styles().iter().filter_map(|&style| Some((Some(style), of(style)?))));
+    let mut served = Vec::with_capacity(looks.len());
+    for &(base, movie) in &looks {
+        let (movie, exported) = with_alternates(movie, &looks, driving.as_deref()).ok()?;
+        // The title is told of an icon by what every copy so far had: one with less would leave it without.
+        if exported.iter().any(|look| EXPORTED[look_index(look.style)].load(Ordering::Relaxed) & !look.numbers != 0) {
+            return None;
+        }
+        served.push((base, movie));
+    }
+    let served = served.into_iter().map(|(base, movie)| (base, &*Box::leak(movie.into_boxed_slice()))).collect();
+    let set = Set { original: own, named: named.clone(), caps: Box::leak(caps.into_boxed_slice()), served };
+    kept().sets.push(set.clone());
+    Some(set)
+}
+
+/// When changed keys were drawn that the title has not loaded yet.
+fn drawn_at() -> MutexGuard<'static, Option<Instant>> {
+    static AT: Mutex<Option<Instant>> = Mutex::new(None);
+    AT.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The title's own icon movie, kept for as long as it runs: once for each
@@ -701,6 +848,9 @@ fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
     // way the title's function has just assigned it; the text is copied.
     unsafe { (title.assign_string)(out, text.as_ptr()) };
     log_choice(style);
+    if let Some(at) = drawn_at().take() {
+        tracing::info!(after_ms = at.elapsed().as_millis() as u64, "prompts: the title loads the pictures of the changed keys");
+    }
     note_load_after_switch(style);
 }
 
@@ -860,8 +1010,10 @@ mod tests {
         CLASS_LOOKUP, EXPORTED, VALUE_OBJECT, VALUE_OBJECT_OFFSET_WORDS, class_lookup, holds_object,
         redirected,
         CHOICE, Choice, InMemory, LARGEST_MOVIE_BYTES, Location, Request, TEXT_BUFFER_BYTES,
-        TITLE, Title, UiString, UiText, address_text, movie_address,
+        TITLE, Title, UiString, UiText, address_text, movie_address, draw_named, when_left_alone, MOST_SETS,
     };
+    use super::super::Named;
+    use std::sync::Arc;
 
     /// A UI runtime string block: twelve bytes of header, then the text and
     /// its NUL, in words so that it is aligned like the title's.
@@ -954,6 +1106,45 @@ mod tests {
         };
 
         assert_eq!(read, [false, false, false, true, false]);
+    }
+
+    /// An import changes every key there is, one after another: they are drawn once, when it is through.
+    #[test]
+    fn many_changes_in_a_row_are_drawn_once() {
+        let (ask, asked) = std::sync::mpsc::channel();
+        let (say, heard) = std::sync::mpsc::channel();
+        let quiet = std::time::Duration::from_millis(200);
+        let drawer = std::thread::spawn(move || when_left_alone(&asked, quiet, || say.send(()).unwrap()));
+        // (A change nobody draws fails here, and does not wait for ever.)
+        let drawn = || heard.recv_timeout(std::time::Duration::from_secs(30)).expect("the changed keys are drawn");
+        (0..40).for_each(|_| ask.send(()).unwrap());
+        drawn();
+        assert!(heard.try_recv().is_err());
+        // One more later is one more.
+        ask.send(()).unwrap();
+        drawn();
+        drop(ask);
+        drawer.join().unwrap();
+        assert!(heard.try_recv().is_err());
+    }
+
+    /// A key changed while the last ones are being drawn is drawn after them, and not lost.
+    #[test]
+    fn a_change_during_a_drawing_is_drawn_after_it() {
+        let ((ask, asked), (say, heard)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        ask.send(()).unwrap();
+        let mut during = Some(ask);
+        std::thread::spawn(move || {
+            when_left_alone(&asked, std::time::Duration::from_millis(20), || {
+                if let Some(ask) = during.take() {
+                    ask.send(()).unwrap();
+                }
+                say.send(()).unwrap();
+            });
+        });
+        for which in ["the first", "the one that came meanwhile"] {
+            assert!(heard.recv_timeout(std::time::Duration::from_secs(30)).is_ok(), "{which} is not drawn");
+        }
     }
 
     #[test]
@@ -1056,6 +1247,8 @@ mod tests {
         let other = [&b"GFX\x0b"[..], &13u32.to_le_bytes(), &[0; 5]].concat();
         let (one, two) = (in_memory(&icons, "tag-one"), in_memory(&again, "tag-two"));
 
+        // Keys changed before the title has any picture of them: nothing to draw, which is no failure.
+        assert!(draw_named(&Arc::default()));
         // Nothing is kept yet: the title's answer stands.
         assert_eq!(ask(3, &name, &one), [""; 0]);
 
@@ -1101,6 +1294,63 @@ mod tests {
         want(Some(Style::PlayStation));
         assert_eq!(ask(3, &name, &two), symbols, "each style is drawn once");
 
+        // The player changes a key: from the next load on the copies are others, whichever look is picked, and what was served
+        // before stays where it was as it was, for a screen that still reads it.
+        let read = |served: &[String]| {
+            let movie = InMemory::parse(&served[0]).unwrap();
+            // SAFETY: a copy of ours, which is never freed.
+            unsafe { std::slice::from_raw_parts(movie.address as *const u8, movie.len) }.to_vec()
+        };
+        let all = || {
+            [Some(Style::KeyCaps), Some(Style::PlayStation), None].map(|style| {
+                want(style);
+                ask(3, &name, &two)
+            })
+        };
+        let keys = |b: u8, wheel: u8| {
+            let keys = |vk| vec![(leonida_core::pad::PadControl::B, vec![vk]), (leonida_core::pad::PadControl::X, vec![b'H'])];
+            Arc::new(Named { foot: Some(keys(b)), driving: Some(keys(wheel)) })
+        };
+        let at_the_start = all();
+        assert_eq!(at_the_start, [served.clone(), symbols.clone(), xbox.clone()]);
+        let as_it_was = at_the_start.each_ref().map(|served| read(served));
+        assert!(draw_named(&keys(b'R', 8)));
+        let first = all();
+        assert!(first.iter().zip(&at_the_start).all(|(new, old)| new != old && read(new) != read(old)));
+        assert_eq!(at_the_start.each_ref().map(|served| read(served)), as_it_was);
+        // The same movie handed over again has them too.
+        assert_eq!(ask(0, &name, &two), [""; 0]);
+        assert_eq!(all(), first);
+        let (original, address, len, before) = {
+            let kept = super::kept();
+            let stored = kept.stored.iter().find(|stored| stored.tag == "tag-two").unwrap();
+            (stored.original, stored.address, stored.len, stored.served.clone())
+        };
+        // At the wheel as on foot: one that is another only there is another picture.
+        assert!(draw_named(&keys(b'R', b'Q')));
+        let wheel = all();
+        assert!(wheel.iter().zip(&first).all(|(new, old)| read(new) != read(old)));
+        // A movie that was being handed over meanwhile, with the copies of before in hand, has the new ones.
+        super::remember(&InMemory { tag: "tag-two", address, len }, original, before);
+        assert_eq!(all(), wheel);
+        // Back to keys there were: drawn already.
+        assert!(draw_named(&keys(b'R', 8)));
+        assert_eq!(all(), first);
+        // After so many sets no other is drawn: the last pictures stay, and keys there were still have theirs.
+        let none = || super::Set { original: &[], named: Arc::default(), caps: &[], served: Vec::new() };
+        let drawn = super::kept().sets.len();
+        super::kept().sets.resize_with(MOST_SETS, none);
+        assert!(!draw_named(&keys(b'T', 8)) && !draw_named(&keys(b'U', 8)));
+        assert_eq!((all(), super::kept().sets.len()), (first.clone(), MOST_SETS));
+        assert!(draw_named(&keys(b'R', b'Q')));
+        assert_eq!(all(), wheel);
+        super::kept().sets.truncate(drawn);
+        assert!(draw_named(&keys(b'R', 8)));
+        // What cannot be drawn leaves what there is.
+        assert!(!draw_named(&Arc::new(Named { foot: None, driving: None })));
+        assert_eq!(all(), first);
+        want(Some(Style::PlayStation));
+
         // Every served copy exports each look's icons, and an icon's class
         // is looked up as its live class, which shows the look picked now:
         // the probe the live icons ask each frame names that look's marker.
@@ -1122,6 +1372,75 @@ mod tests {
         let all = exported.iter().fold(0, |all, &look| all | look);
         let missing = (0..u64::BITS).find(|&n| all & (1 << n) == 0).unwrap();
         assert_eq!(redirected(&[ICON_CLASS, missing.to_string().as_bytes()].concat()), None);
+    }
+
+    /// Runs the calling test in a process of its own, for the keys it gives the pictures stay theirs. True in that process: the
+    /// test goes on there.
+    fn alone() -> bool {
+        const CHILD: &str = "LEONIDA_TEST_PROMPTS_KEYS_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let current = std::thread::current();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        let output = child.args(["--exact", current.name().unwrap(), "--nocapture"]).env(CHILD, "1").output().unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && said.contains("1 passed;"), "{said}{}", String::from_utf8_lossy(&output.stderr));
+        false
+    }
+
+    /// By the way a changed key takes, the wait included: the next load has other pictures, whichever look is picked, on foot and
+    /// at the wheel. With the keys of the start again they are those of the start, to the byte.
+    #[test]
+    fn a_changed_key_is_in_the_pictures_of_the_next_load() {
+        use super::super::{change_keys, use_bound_keys, use_driving_keys};
+        if !alone() {
+            return;
+        }
+        assert!(TITLE.set(Title { build_address, assign_string }).is_ok());
+        let pick = || match WANTED.load(Ordering::Relaxed) {
+            1 => Some(Style::KeyCaps),
+            2 => Some(Style::PlayStation),
+            _ => None,
+        };
+        assert!(CHOICE.set(Choice { styles: vec![Style::KeyCaps, Style::PlayStation], pick: Box::new(pick) }).is_ok());
+        let keys = |b: u8| {
+            use leonida_core::pad::PadControl;
+            vec![(PadControl::B, vec![b]), (PadControl::X, vec![b'H'])]
+        };
+        assert!(use_bound_keys(keys(0x11)));
+        use_driving_keys(keys(0x08));
+
+        let (name, icons) = (block(b"our.movie"), title_like());
+        let store = in_memory(&icons, "tag");
+        assert_eq!(ask(0, &name, &store), [""; 0]);
+        let load = || {
+            [Some(Style::KeyCaps), Some(Style::PlayStation), None].map(|style| {
+                want(style);
+                let served = ask(3, &name, &store);
+                let movie = InMemory::parse(&served[0]).unwrap();
+                // SAFETY: a copy of ours, which is never freed.
+                unsafe { std::slice::from_raw_parts(movie.address as *const u8, movie.len) }.to_vec()
+            })
+        };
+        let other_than = |before: &[Vec<u8>; 3]| {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                let now = load();
+                if now.iter().zip(before).all(|(now, before)| now != before) {
+                    return now;
+                }
+            }
+            panic!("the next loads still have the pictures of before");
+        };
+        let start = load();
+        change_keys(keys(b'R'), keys(0x08));
+        let foot = other_than(&start);
+        change_keys(keys(b'R'), keys(b'Q'));
+        let wheel = other_than(&foot);
+        change_keys(keys(0x11), keys(0x08));
+        assert!(other_than(&wheel) == start, "the keys are those of the start, and the pictures are not");
     }
 
     /// What the stand-in lookup answers for a name of ours.

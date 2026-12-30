@@ -44,6 +44,8 @@ pub mod pad_bindings;
 mod playstation;
 mod pointer;
 #[cfg(test)]
+mod pretend;
+#[cfg(test)]
 mod program_tests;
 mod prompts;
 mod ps5_rumble;
@@ -86,6 +88,8 @@ pub enum Asked {
     Screenshot,
     /// One of the trainer's options, by its name.
     Trainer(&'static str),
+    /// A line of the player's `controls.ini` has this value from now on: a key of the input's own changed it, and the next start goes by the file.
+    Keep(&'static str, String),
 }
 
 /// What the input needs from the program around it.
@@ -142,6 +146,11 @@ fn lock<T>(what: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 fn controls_ready() -> bool {
+    #[cfg(test)]
+    if pretend::now().is_some() {
+        // (As the program says it today: `start.rs`, `controls_ready: || false`.)
+        return false;
+    }
     HOST.get().is_some_and(|host| (host.controls_ready)())
 }
 
@@ -157,6 +166,10 @@ fn held_out() -> bool {
 
 fn ask(what: Asked) {
     tracing::debug!("input: the pad asks for {what:?}");
+    #[cfg(test)]
+    if pretend::now().is_some() {
+        return pretend::ask(what);
+    }
     if let Some(host) = HOST.get() {
         (host.ask)(what);
     }

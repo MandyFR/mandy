@@ -146,6 +146,23 @@ fn files(at: &Folder) -> [String; 3] {
     ["settings.ini", "menu_style.ini", "controls.ini"].map(|name| std::fs::read_to_string(at.0.join(name)).unwrap_or_default())
 }
 
+/// What a key changed while playing (`[`, `]`, F8) is in the player's file, the engine is told it with the rest, and every other line stays.
+#[test]
+fn a_line_a_key_changed_is_kept_in_the_players_file() {
+    let _one = one();
+    let at = Folder::new("line");
+    std::fs::write(at.0.join("controls.ini"), "; mine\nprofile = classic\nsensitivity = 1.00\njump = B ; hits\n").unwrap();
+    let (mut menu, heard) = menu(&at, "");
+    menu.close();
+    menu.choose_line("sensitivity", "1.150");
+    // (The player edits it meanwhile.)
+    std::fs::write(at.0.join("controls.ini"), files(&at)[2].replace("; mine\n", "; mine\nlt_strength = 55\n")).unwrap();
+    menu.choose_line("vehicle_auto_center", "off");
+    assert_eq!(files(&at)[2], "; mine\nlt_strength = 55\nprofile = classic\nsensitivity = 1.150\njump = B ; hits\nvehicle_auto_center = off\n");
+    let told = heard.take().into_iter().filter(|said| said.starts_with("controls ")).last().expect("the keys are told");
+    assert!(told.contains("sensitivity = 1.15\n") && told.contains("vehicle_auto_center = off\n"), "{told}");
+}
+
 /// Every row there is, on whichever page.
 fn every_row(menu: &mut Menu) -> Vec<Item> {
     menu.place.open = (0..FOLDS.len()).collect();
@@ -218,7 +235,7 @@ fn the_rows_of_this_engine_alone_are_in_the_menu() {
     let (mut menu, heard) = menu(&at, "");
     i18n::set_language(Some("en"));
     let shown = every_row(&mut menu);
-    let want: [(&str, [&str; 2]); 3] = [("cores", ["free", "ccd"]), ("fog_filter", ["0", "1"]), ("water_filter", ["0", "1"])];
+    let want: [(&str, &[&str]); 4] = [("cores", &["free", "ccd"]), ("fog_filter", &["0", "1"]), ("water_filter", &["0", "1"]), ("path_tracing", &["off", "lite", "full"])];
     for (key, values) in want {
         let i = STARTS.iter().position(|s| s.key == key).unwrap();
         let item = Item::Start(i);
@@ -785,7 +802,7 @@ impl Engine for HeardWithPin {
 }
 
 #[test]
-fn performance_mode_does_not_restore_a_pinned_option() {
+fn performance_mode_keeps_a_pinned_option_s_old_value_for_later() {
     let _one = one();
     let at = Folder::new("performance-pinned");
     std::fs::write(at.0.join("settings.ini"), "upscaler_mode = quality\n").unwrap();
@@ -811,12 +828,13 @@ fn performance_mode_does_not_restore_a_pinned_option() {
     menu.set_to(item, 0);
     let said = heard.take();
 
-    // The pinned option should NOT be restored
-    assert!(!said.contains(&"upscaler_mode = quality".to_owned()), "pinned option should not be restored: {said:?}");
+    // The pinned option is not applied: the pin says what runs
+    assert!(!said.contains(&"upscaler_mode = quality".to_owned()), "pinned option should not be applied: {said:?}");
 
-    // settings.ini should still have ultra performance (the pinned value)
+    // But its old value is written in settings.ini, so it is there once the pin is gone
     let [settings, style, _] = files(&at);
-    assert!(settings.contains("upscaler_mode = ultra performance"), "pinned value kept in settings.ini: {settings}");
+    assert!(settings.contains("upscaler_mode = quality"), "old value kept in settings.ini for after the pin: {settings}");
+    assert!(!settings.contains("upscaler_mode = ultra performance"), "the performance value does not stay: {settings}");
 
     // The backup should be cleaned up
     assert!(!style.contains("performance_preset_backup_upscaler_mode"), "backup removed: {style}");

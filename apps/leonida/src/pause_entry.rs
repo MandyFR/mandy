@@ -11,9 +11,9 @@
 //! closed and its save made, it is asked at the end of an update, on its update thread ([`updated`]).
 //!
 //! On by default. `LEONIDA_QUIT_ENTRY=0` (or `off`) leaves the title's menu as it is. Nothing is placed unless every
-//! function and table used is the one of the build the table is for, or where a mod loader is there that puts rows into
-//! the same menu by itself ([`crate::mods::fills_the_pause_menu`]). A menu that is not laid out as expected is left
-//! alone for the rest of the run.
+//! function and table used is the one of the build the table is for, or where a mod loader or a mod is there that puts
+//! rows into the same menu by itself ([`crate::mods::fills_the_pause_menu`]). A menu that is not laid out as expected is
+//! left alone for the rest of the run.
 
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -558,6 +558,11 @@ impl Menu {
 
 // ---- In place ----
 
+/// What is called to ask the title for a save, or whether it makes one: with the row and without it.
+fn asked(t: &PauseMenu) -> [Function; 4] {
+    [t.close_menus, t.ask_save, t.is_saving, t.autosave_on]
+}
+
 /// The functions of the title that are used.
 fn compared(t: &PauseMenu) -> [Function; 13] {
     [
@@ -566,23 +571,36 @@ fn compared(t: &PauseMenu) -> [Function; 13] {
     ]
 }
 
-/// What of the title is used and is not what the table says; none: all of it is.
+/// The first of `used` that is not what the table says; none: all of them are.
 ///
 /// # Safety
-/// The image the table is for is mapped at `base`, and nothing of it runs yet.
-unsafe fn differs(t: &PauseMenu, base: usize) -> Option<usize> {
+/// The image their table is for is mapped at `base`, and nothing of it runs yet.
+unsafe fn differs(used: &[Function], base: usize) -> Option<usize> {
     // SAFETY: this function's contract.
-    compared(t).iter().find(|f| !unsafe { f.stands(base) }).map(|f| f.rva)
+    used.iter().find(|f| !unsafe { f.stands(base) }).map(|f| f.rva)
 }
 
 /// Puts the row in the menu of the image at `base` if there is a table for its build and the switch has not turned it
 /// off. Call before the title runs, after the mods are loaded.
 pub fn install(blake3_hex: &str, base: usize) {
+    let table = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.pause_menu);
+    // A save the title is making is let end however the game is left (`leaving::a_save_is_let_end`), with a row of ours or
+    // without: what it is asked with stands by itself.
+    let mut answers = false;
+    if let Some(table) = table {
+        // SAFETY: the table is for this image (its hash), and this function is called before the title runs.
+        if let Some(at) = unsafe { differs(&asked(&table), base) } {
+            tracing::warn!("quit entry: the title's code is not the one the table names at title+{at:#x}; it is not asked for its saves");
+        } else if MENU.set(Menu { base, table }).is_ok() && crate::hooks::updates_are_seen() {
+            leaving::provide();
+            answers = true;
+        }
+    }
     if !leonida_core::switch::on_by_default(SWITCH) {
         tracing::info!("quit entry: off ({SWITCH})");
         return;
     }
-    let Some(table) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.pause_menu) else {
+    let Some(table) = table else {
         return;
     };
     if !leonida_hle::mousehook::knows_the_menus() {
@@ -593,12 +611,9 @@ pub fn install(blake3_hex: &str, base: usize) {
         tracing::info!("quit entry: left to {host}, which puts the mods' rows into the same menu");
         return;
     }
-    // SAFETY: the table is for this image (its hash), and this function is called before the title runs.
-    if let Some(at) = unsafe { differs(&table, base) } {
+    // SAFETY: as above.
+    if let Some(at) = unsafe { differs(&compared(&table), base) } {
         tracing::warn!("quit entry: the title's code is not the one the table names at title+{at:#x}; no row in its menu");
-        return;
-    }
-    if MENU.set(Menu { base, table }).is_err() {
         return;
     }
     let hooks = [
@@ -616,9 +631,7 @@ pub fn install(blake3_hex: &str, base: usize) {
             return;
         }
     }
-    if crate::hooks::updates_are_seen() {
-        leaving::provide();
-    } else {
+    if !answers {
         tracing::warn!("quit entry: the title's updates are not seen: the game can be left, not saved, from its row");
     }
     PUTS_IN.store(true, Ordering::Release);

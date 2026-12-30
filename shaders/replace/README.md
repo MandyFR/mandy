@@ -50,12 +50,21 @@ the descriptor heap layout.
 
 A Radeon under Windows takes a build of its own, compiled with `-Gis` into `exact/`: no operation has the `fast` flag, which
 lets AMD's compiler take out a guard against an infinite number or one that is none ("0 times anything is 0", `isfinite`).
-NVIDIA, Intel and Wine take the builds beside it, and `made-files` names those of `exact/` for no other card, so a change of
+Every other card, and Wine, takes the builds beside it or those of the next section, and `made-files` names those of `exact/` for no other card, so a change of
 the option alone makes nobody else prepare anything again. The programs no Radeon runs have none (`NOT_ON_A_RADEON`).
 
 A source that traces is compiled behind `sound_rays.hlsli` there: a ray that comes from or goes to infinity, or goes nowhere,
 meets nothing and never reaches the card, for Radeon cards were lost at times where the title traces such rays. A source calls
 `TraceRayInline` on a ray that has a name, for the header's macro reads it more than once.
+
+## The builds with sound rays
+
+An Intel card under Windows and a Radeon under Wine take a build of their own of each source that traces, in `sound-rays/`: with
+the floats of the folder's own, and behind `sound_rays.hlsli` too, which looks at the ends of a ray there as well (`SOUND_ENDS`):
+the sources ask of them by `<`, and a compiler may take a fast float to be a number. Direct3D does not say what a card is to do
+with a ray that has no place, no way or no ends. An Intel card's have the typed atomics (`sound-rays/typed-atomics/`) and the
+large view heap too. `LEONIDA_RAY_SOUND=0` takes the builds beside them. NVIDIA's cards, and a Radeon under Windows, take none of
+these and prepare nothing again when they change.
 
 ## The builds whose rays all miss
 

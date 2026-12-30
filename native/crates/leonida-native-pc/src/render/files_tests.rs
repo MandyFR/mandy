@@ -82,12 +82,15 @@ struct Bench {
 
 impl Bench {
     fn new() -> Option<Bench> {
-        let gpu = Gpu::get()?;
+        Gpu::get().map(Bench::on)
+    }
+
+    fn on(gpu: Gpu) -> Bench {
         let port = Files::new(&gpu.device).expect("the books");
         let slots = Arc::new(Slots::default());
         let weak: Weak<Slots> = Arc::downgrade(&slots);
         port.shown_by(weak);
-        Some(Bench { gpu, port, slots })
+        Bench { gpu, port, slots }
     }
 
     /// The storage queue's part of a read: the bytes from `offset` on come in pieces, the last ones first, and one of them twice.
@@ -711,9 +714,13 @@ fn what_is_waited_for_comes_before_the_rest() {
     }
     let shown = |slot: u32| lock(&b.slots.said).iter().any(|said| said.0 == slot);
     std::thread::scope(|s| {
-        let one = s.spawn(|| b.port.wait(Duration::from_secs(5), &For::Slot(33), || shown(33)));
-        let other = s.spawn(|| b.port.now(handles[37], None, Duration::from_secs(5)).is_some());
-        std::thread::sleep(Duration::from_millis(30));
+        let one = s.spawn(|| b.port.wait(Duration::from_secs(20), &For::Slot(33), || shown(33)));
+        let other = s.spawn(|| b.port.now(handles[37], None, Duration::from_secs(20)).is_some());
+        // (On a full PC a thread may begin late, and who waits may have to try several times: nothing is brought before both are put forward.)
+        let began = Instant::now();
+        while b.port.card.put_first() < 2 && began.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         b.port.settle();
         assert!(one.join().expect("he goes on") && other.join().expect("and he"));
     });
@@ -721,6 +728,432 @@ fn what_is_waited_for_comes_before_the_rest() {
     said[..2].sort_unstable();
     assert_eq!(said, [33, 37].into_iter().chain((0..40).filter(|n| ![33, 37].contains(n))).collect::<Vec<_>>());
     b.holds(handles[33], &file, 0);
+    b.quiet();
+}
+
+/// What whoever waits looks at, and how another thread has it for as long as it is at something: the books, and what is to be laid out and to be sent.
+type Holds = (&'static str, fn(&Files, &dyn Fn()));
+const HOLDS: [Holds; 3] = [
+    ("the books", |f, at_it| {
+        let _books = f.books();
+        at_it();
+    }),
+    ("what is to be laid out", |f, at_it| {
+        let _loads = lock(&f.loads.0);
+        at_it();
+    }),
+    ("what is to be sent", |f, at_it| {
+        let _jobs = f.card.jobs_held();
+        at_it();
+    }),
+];
+
+/// A texture whose bytes are on their way, and nobody brings it.
+fn on_its_way(b: &Bench) -> u64 {
+    let file = File::new(described(3, 256, 256, 1, 9, 98), 3);
+    let handle = b.port.hand_out(&file.range(Kind::Whole, 0, None));
+    b.read(handle, 0, &file.tiled, true);
+    b.port.issued(handle);
+    handle
+}
+
+/// Whoever waits goes on when his time is over, though another thread is still at something long with what he looks at.
+#[test]
+fn a_wait_ends_in_its_time_whoever_has_what_it_looks_at() {
+    // (So long that a full PC does not make twice as much of it.)
+    const TIME: Duration = Duration::from_millis(400);
+    const LONG: Duration = Duration::from_secs(2);
+    let Some(b) = Bench::new() else { return };
+    let handle = on_its_way(&b);
+    let waits: [(&str, &dyn Fn() -> bool); 2] = [
+        ("for a slot, and says so", &|| b.port.wait(TIME, &For::Slot(7), || false) || b.port.said_of(7).is_empty()),
+        ("for what a handle shows", &|| b.port.now(handle, None, TIME).is_some()),
+    ];
+    let mut wrong = Vec::new();
+    // (What a handle shows only the books say: whoever asks that waits for them.)
+    let all = HOLDS.into_iter().flat_map(|h| waits.map(|w| (h, w))).filter(|(h, w)| (h.0, w.0) != (HOLDS[0].0, waits[1].0));
+    for ((what, hold), (who, wait)) in all {
+        let ((has, held), (goes, over)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        std::thread::scope(|s| {
+            let port = &b.port;
+            s.spawn(move || {
+                hold(port, &|| {
+                    has.send(()).expect("he is there");
+                    let _ = over.recv_timeout(LONG);
+                });
+            });
+            held.recv().expect("he has it");
+            let began = Instant::now();
+            let came = wait();
+            let took = began.elapsed();
+            drop(goes);
+            if came || !(TIME..2 * TIME).contains(&took) {
+                wrong.push(format!("{who}, while another has {what}: {came} after {took:?}"));
+            }
+        });
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    b.port.settle();
+    b.quiet();
+}
+
+/// The books and the jobs say who had them when somebody waited long for them: here it is this test.
+#[test]
+fn whoever_has_the_books_or_the_jobs_for_long_is_known() {
+    /// Has it while the other is at something, and says at which line it took it.
+    type Has = fn(&Files, &dyn Fn()) -> u32;
+    // (The notes are everybody's: another test's wait may be the longer one.)
+    let Some(b) = Gpu::alone().map(Bench::on) else { return };
+    let all: [(&str, Has, fn(&Bench), &str); 2] = [
+        (
+            "the textures' books",
+            |f, at_it| {
+                let (at, _books) = (line!(), f.books());
+                at_it();
+                at
+            },
+            |b| drop(b.port.view(NAME, 7, 1, None)),
+            "files.rs",
+        ),
+        (
+            "the textures' jobs",
+            |f, at_it| {
+                let (at, _jobs) = (line!(), f.card.jobs_held());
+                at_it();
+                at
+            },
+            |b| {
+                on_its_way(b);
+            },
+            "files_card.rs",
+        ),
+    ];
+    for (name, has_it, wants, wanted_in) in all {
+        // (What an earlier test left.)
+        drop(slow::waited_for(name));
+        let (has, held) = std::sync::mpsc::channel();
+        let at = std::thread::scope(|s| {
+            let port = &b.port;
+            let one = s.spawn(move || {
+                has_it(port, &|| {
+                    has.send(()).expect("he is there");
+                    std::thread::sleep(Duration::from_millis(120));
+                })
+            });
+            held.recv().expect("he has it");
+            wants(&b);
+            one.join().expect("he goes on")
+        });
+        let waited = slow::waited_for(name).unwrap_or_else(|| panic!("nobody says who had {name}"));
+        assert_eq!(waited.by.map(|by| (by.file(), by.line())), Some((file!(), at)), "{name}");
+        assert_eq!(waited.here.file().rsplit(['/', '\\']).next(), Some(wanted_in), "{name}");
+    }
+    b.port.settle();
+    b.quiet();
+}
+
+/// Two wait, and a third has the books: whoever looks into them in the middle of his wait only tries, or he would keep the other from going on in time.
+#[test]
+fn nobody_who_waits_keeps_another_from_going_on_in_time() {
+    const TIME: Duration = Duration::from_millis(300);
+    let Some(b) = Bench::new() else { return };
+    let handle = on_its_way(&b);
+    let looks: [(&str, &(dyn Fn() -> bool + Sync)); 2] = [
+        ("what a handle shows", &|| b.port.now(handle, None, 4 * TIME).is_some()),
+        ("a picture for the processor", &|| b.port.level_image(handle, 0).is_some()),
+    ];
+    let mut wrong = Vec::new();
+    for (what, look) in looks {
+        let ((begins, begun), (has, held)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        std::thread::scope(|s| {
+            let port = &b.port;
+            s.spawn(move || {
+                port.ranks.join();
+                begins.send(()).expect("the other is there");
+                // (Lent a rank: so the first one waits.)
+                let above = crate::engine::order::above_the_rest().0;
+                let began = Instant::now();
+                // SAFETY: the calling thread's own.
+                while unsafe { windows::Win32::System::Threading::GetThreadPriority(windows::Win32::System::Threading::GetCurrentThread()) } != above {
+                    assert!(began.elapsed() < Duration::from_secs(10), "nobody waits");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let _books = port.books();
+                // (He looks again meanwhile.)
+                std::thread::sleep(Duration::from_millis(50));
+                has.send(()).expect("the other is there");
+                std::thread::sleep(3 * TIME);
+            });
+            begun.recv().expect("he is one of them");
+            s.spawn(move || assert!(!look(), "nobody brings it"));
+            held.recv().expect("he has them");
+            let began = Instant::now();
+            port.wait(TIME, &For::Slot(7), || false);
+            let took = began.elapsed();
+            if !(TIME..2 * TIME).contains(&took) {
+                wrong.push(format!("beside one who looks at {what}: {took:?}"));
+            }
+        });
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    b.port.settle();
+    b.quiet();
+}
+
+/// "Nothing" is no answer to what a handle shows, though its time is over and another thread still has the books: the engine may keep what it made of that.
+#[test]
+fn what_a_handle_shows_is_said_however_long_another_has_the_books() {
+    let Some(b) = Bench::new() else { return };
+    let handle = on_its_way(&b);
+    b.port.settle();
+    let (has, held) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        let port = &b.port;
+        s.spawn(move || {
+            let _books = port.books();
+            has.send(()).expect("he is there");
+            std::thread::sleep(Duration::from_millis(100));
+        });
+        held.recv().expect("he has them");
+        assert!(b.port.now(handle, None, Duration::from_millis(10)).is_some());
+    });
+    b.quiet();
+}
+
+/// The time another thread has the books is not his who waits for a texture on its way, whether that one has them from the start or takes them in the
+/// middle of the wait: it is brought as soon as they are free, and he gets it. (Whoever is told "nothing" goes on without what is in it, and that is lost.)
+#[test]
+fn a_texture_on_its_way_is_not_missed_while_another_has_the_books() {
+    use windows::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+    const TIME: Duration = Duration::from_millis(500);
+    let Some(b) = Bench::new() else { return };
+    let above = crate::engine::order::above_the_rest().0;
+    let file = File::new(described(3, 256, 256, 1, 9, 99), 8);
+    let looks: [(&str, Duration, &dyn Fn(u64) -> bool); 2] = [
+        ("what a handle shows", TIME, &|handle| b.port.now(handle, None, TIME).is_some()),
+        ("a picture for the processor", LOOK, &|handle| b.port.level_image(handle, 0).is_some()),
+    ];
+    let mut missed = Vec::new();
+    for ((what, limit, look), begins) in looks.into_iter().flat_map(|l| ["from the start", "in the middle"].map(|begins| (l, begins))) {
+        let loaded = Loaded { desc: file.key, memory: file.tiled.as_ptr() as usize, size: file.tiled.len() as u64, row_prefix_len: 0 };
+        let handle = b.port.hand_out_loaded(&loaded);
+        let ((has, held), (goes, gone)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        std::thread::scope(|s| {
+            let port = &b.port;
+            s.spawn(move || {
+                port.ranks.join();
+                if begins == "in the middle" {
+                    has.send(()).expect("the other is there");
+                    // (He is lent a rank: so somebody waits, and has seen the books.)
+                    let began = Instant::now();
+                    // SAFETY: the calling thread's own.
+                    while unsafe { GetThreadPriority(GetCurrentThread()) } != above {
+                        assert!(began.elapsed() < Duration::from_secs(10), "nobody waits");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                let books = port.books();
+                let _ = has.send(());
+                std::thread::sleep(limit + Duration::from_millis(200));
+                drop(books);
+                goes.send(()).expect("the other is there");
+            });
+            s.spawn(move || {
+                port.ranks.join();
+                gone.recv().expect("he had them");
+                port.settle();
+            });
+            held.recv().expect("he is there");
+            if !look(handle) {
+                missed.push(format!("{what}, the books gone {begins}"));
+            }
+        });
+    }
+    assert!(missed.is_empty(), "{missed:#?}");
+    b.quiet();
+}
+
+/// Another takes the books whenever somebody has looked into them, and keeps them past the end of his time: what he lost is given back once, and then he goes
+/// on without it.
+#[test]
+fn the_time_that_was_lost_is_given_back_once() {
+    const TIME: Duration = Duration::from_millis(400);
+    let Some(b) = Bench::new() else { return };
+    let (looks, looked) = std::sync::mpsc::channel();
+    let took = std::thread::scope(|s| {
+        let port = &b.port;
+        s.spawn(move || {
+            // (Not without end: neither is the test, whatever becomes of the one who waits.)
+            for _ in 0..6 {
+                if looked.recv().is_err() {
+                    break;
+                }
+                let books = port.books();
+                std::thread::sleep(TIME + Duration::from_millis(20));
+                while looked.try_recv().is_ok() {}
+                drop(books);
+            }
+        });
+        let began = Instant::now();
+        port.look_for(NAME, TIME, move |_| {
+            let _ = looks.send(());
+            false
+        });
+        began.elapsed()
+    });
+    assert!((2 * TIME..3 * TIME).contains(&took), "{took:?}");
+    b.quiet();
+}
+
+/// What a frame waits for a texture of a handle is one of the things that hold it up.
+#[test]
+fn a_wait_for_what_a_handle_shows_counts_for_a_long_frame() {
+    let Some(b) = Bench::new() else { return };
+    let handle = on_its_way(&b);
+    let before = slow::sums()[On::Textures as usize];
+    assert!(b.port.now(handle, None, Duration::from_millis(100)).is_none(), "nobody brings it");
+    // (Others may add to it as well.)
+    assert!(slow::sums()[On::Textures as usize] - before >= 100_000_000);
+    b.port.settle();
+    b.quiet();
+}
+
+/// Whoever wants to know what a handle shows, or a picture of it, lends his rank for as long as he waits for the books, and not only until his time is over.
+#[test]
+fn who_has_the_books_is_lent_a_rank_until_he_gives_them_back() {
+    use windows::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+    let Some(b) = Bench::new() else { return };
+    let file = File::new(described(3, 16, 16, 1, 1, 28), 90);
+    let memory = file.tiled.as_ptr() as u64;
+    let asks: [(&str, &dyn Fn()); 4] = [
+        ("what a handle shows", &|| drop(b.port.now(NAME, None, Duration::from_millis(10)))),
+        ("a picture for the processor", &|| drop(b.port.level_image(NAME, 0))),
+        ("a texture in the title's memory", &|| _ = b.port.plain(memory, &file.key)),
+        ("one that was asked for before", &|| _ = b.port.known(memory, &file.key)),
+    ];
+    let mut stood = Vec::new();
+    for (what, ask) in asks {
+        let (has, held) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let port = &b.port;
+            let brings = s.spawn(move || {
+                port.ranks.join();
+                let _books = port.books();
+                has.send(()).expect("he is there");
+                std::thread::sleep(Duration::from_millis(200));
+                // SAFETY: the calling thread's own.
+                unsafe { GetThreadPriority(GetCurrentThread()) }
+            });
+            held.recv().expect("he has them");
+            ask();
+            stood.push((what, brings.join().expect("he goes on")));
+        });
+    }
+    assert_eq!(stood, asks.map(|(what, _)| (what, crate::engine::order::above_the_rest().0)));
+    b.port.settle();
+    b.quiet();
+}
+
+/// Another thread is at the jobs when somebody begins to wait: as soon as it is not, what he waits for goes before the rest all the same.
+#[test]
+fn what_is_waited_for_goes_first_once_the_jobs_are_free_again() {
+    let Some(b) = Bench::new() else { return };
+    let handles: Vec<u64> = (0..6).map(|_| on_its_way(&b)).collect();
+    for (&handle, slot) in handles.iter().zip(0u32..) {
+        assert!(matches!(b.port.view(handle, slot, 1, None), Seen::Coming));
+    }
+    let (has, held) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        let port = &b.port;
+        s.spawn(move || {
+            let _jobs = port.card.jobs_held();
+            has.send(()).expect("he is there");
+            std::thread::sleep(Duration::from_millis(50));
+        });
+        held.recv().expect("he has them");
+        // (Nobody brings anything until his time is over.)
+        assert!(!port.wait(Duration::from_millis(400), &For::Slot(4), || false));
+    });
+    b.port.settle();
+    let came: Vec<u32> = lock(&b.slots.said).iter().map(|s| s.0).collect();
+    assert_eq!(came, [4, 0, 1, 2, 3, 5]);
+    b.quiet();
+}
+
+/// The same when another takes the books only in the middle of the wait, and still has them when its time is over: they are needed once more then.
+#[test]
+fn who_took_the_books_in_the_middle_of_a_wait_is_lent_a_rank_after_it_too() {
+    use windows::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+    let Some(b) = Bench::new() else { return };
+    let handle = on_its_way(&b);
+    let above = crate::engine::order::above_the_rest().0;
+    // SAFETY: the calling thread's own.
+    let rank = || unsafe { GetThreadPriority(GetCurrentThread()) };
+    let time = Duration::from_millis(300);
+    let waits: [(&str, Duration, &dyn Fn() -> bool); 2] = [
+        ("what a handle shows", time, &|| b.port.now(handle, None, time).is_some()),
+        ("a picture for the processor", LOOK, &|| b.port.level_image(handle, 0).is_some()),
+    ];
+    let mut stood = Vec::new();
+    for (who, limit, wait) in waits {
+        let (has, known) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let port = &b.port;
+            let brings = s.spawn(move || {
+                port.ranks.join();
+                has.send(()).expect("the other is there");
+                // (He is lent one: so somebody waits, and has seen the books.)
+                let began = Instant::now();
+                while rank() != above {
+                    assert!(began.elapsed() < Duration::from_secs(10), "nobody waits");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let _books = port.books();
+                std::thread::sleep(limit + Duration::from_millis(200));
+                rank()
+            });
+            known.recv().expect("he is one of them");
+            assert!(!wait(), "{who}: nobody brings it");
+            stood.push((who, brings.join().expect("he goes on")));
+        });
+    }
+    assert_eq!(stood, waits.map(|(who, ..)| (who, above)));
+    b.port.settle();
+    b.quiet();
+}
+
+/// One of those who bring textures may have what the next one to wait looks at, and no processor to go on with. So he is lent the rank while he has it.
+#[test]
+fn who_has_what_a_wait_looks_at_is_lent_its_rank() {
+    use windows::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+    let Some(b) = Bench::new() else { return };
+    let above = crate::engine::order::above_the_rest().0;
+    // SAFETY: the calling thread's own.
+    let rank = || unsafe { GetThreadPriority(GetCurrentThread()) };
+    let mut stood = Vec::new();
+    for (what, hold) in HOLDS {
+        let (has, held) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let port = &b.port;
+            let brings = s.spawn(move || {
+                port.ranks.join();
+                let lent = std::cell::Cell::new(rank());
+                hold(port, &|| {
+                    has.send(()).expect("he is there");
+                    let began = Instant::now();
+                    while lent.get() != above && began.elapsed() < Duration::from_secs(1) {
+                        std::thread::sleep(Duration::from_millis(1));
+                        lent.set(rank());
+                    }
+                });
+                lent.get()
+            });
+            held.recv().expect("he has it");
+            b.port.wait(Duration::from_millis(500), &For::Slot(7), || false);
+            stood.push((what, brings.join().expect("he goes on")));
+        });
+    }
+    assert_eq!(stood, HOLDS.map(|(what, _)| (what, above)), "how high he stood while he had it");
     b.quiet();
 }
 
@@ -745,10 +1178,18 @@ fn whoever_waits_lends_his_rank_to_those_who_bring() {
     let rank = || unsafe { GetThreadPriority(GetCurrentThread()) };
     let on_one = || unsafe { SetThreadAffinityMask(GetCurrentThread(), 2) };
     let (stop, brought, after) = (AtomicBool::new(false), AtomicI32::new(i32::MIN), AtomicI32::new(i32::MIN));
+    // (What is tried is the lending, and not which of the two has the processor first: one that is not known yet is lent nothing.)
+    let (known, spins) = (AtomicBool::new(false), AtomicBool::new(false));
+    let until = |there: &AtomicBool| {
+        while !there.load(Relaxed) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
     std::thread::scope(|s| {
         s.spawn(|| {
             on_one();
             b.port.ranks.join();
+            known.store(true, Relaxed);
             let mut worker = Worker::default();
             while !stop.load(Relaxed) {
                 worker.turn(&b.port.card, &mut |d| {
@@ -761,12 +1202,15 @@ fn whoever_waits_lends_his_rank_to_those_who_bring() {
         });
         s.spawn(|| {
             on_one();
+            until(&known);
             // SAFETY: as above.
             let _ = unsafe { SetThreadPriority(GetCurrentThread(), engines) };
+            spins.store(true, Relaxed);
             while !stop.load(Relaxed) {
                 std::hint::spin_loop();
             }
         });
+        until(&spins);
         let waits = s.spawn(|| b.port.wait(Duration::from_secs(2), &For::Slot(7), shown));
         std::thread::sleep(Duration::from_millis(30));
         let began = Instant::now();

@@ -319,6 +319,7 @@ fn says_screen(window: HWND) {
     /// (Windows' own name for it.)
     const MAIN: u32 = 1;
     let name = String::from_utf16_lossy(&info.szDevice).trim_end_matches('\0').to_owned();
+    crate::render::refresh::screen_is(&name, mode.dmDisplayFrequency);
     let ([w, h], r) = (size(&at), info.monitorInfo.rcMonitor);
     let line = format!(
         "window: {w}x{h} at {},{} on the screen {name}{}: {}x{} at {},{}, {} Hz, {} bits; screens: {screens}",
@@ -337,6 +338,11 @@ fn says_screen(window: HWND) {
 fn is_small(window: HWND) -> bool {
     // SAFETY: a plain question.
     unsafe { IsIconic(window) != 0 }
+}
+
+/// The same of the game's window.
+pub(crate) fn small() -> bool {
+    ours().is_some_and(is_small)
 }
 
 /// Whether some of a place is on a screen there is.
@@ -465,7 +471,7 @@ const HELD: usize = 0x850;
 
 /// `mac`: it is Wine on one. Command is Alt there, and Command-Q ends a program; Wine itself has Option-Command-Q and the Dock's "Quit", which ask the window
 /// whether the session may end and then take the program away, whatever it was saving. It is told no, and the game ends as it does otherwise.
-fn wish(message: u32, wparam: WPARAM, lparam: LPARAM, mac: bool) -> Option<Wish> {
+fn wish(message: u32, wparam: WPARAM, lparam: LPARAM, awake: fn() -> bool, mac: bool) -> Option<Wish> {
     const ALT: isize = 1 << 29;
     const ENTER: usize = 13;
     const Q: usize = b'Q' as usize;
@@ -476,7 +482,8 @@ fn wish(message: u32, wparam: WPARAM, lparam: LPARAM, mac: bool) -> Option<Wish>
         WM_CLOSE | WM_DESTROY => Some(Wish::End),
         WM_SYSCOMMAND => match (wparam & 0xFFF0) as u32 {
             SC_CLOSE => Some(Wish::End),
-            SC_KEYMENU | SC_MOUSEMENU | SC_SCREENSAVE | SC_MONITORPOWER => Some(Wish::Nothing),
+            SC_KEYMENU | SC_MOUSEMENU => Some(Wish::Nothing),
+            SC_SCREENSAVE | SC_MONITORPOWER if awake() => Some(Wish::Nothing),
             _ => None,
         },
         // (Two clicks on the icon close a window; one opens that menu.)
@@ -491,7 +498,7 @@ fn wish(message: u32, wparam: WPARAM, lparam: LPARAM, mac: bool) -> Option<Wish>
 }
 
 fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
-    match wish(message, wparam, lparam, crate::panels::on_mac()) {
+    match wish(message, wparam, lparam, super::comfort::keeping_awake, crate::panels::on_mac()) {
         Some(Wish::End) => {
             super::ending::end("the window was closed");
             return Some(0);
@@ -545,7 +552,8 @@ fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
             cover(window, SWP_NOACTIVATE);
             says_screen(window);
         }
-        WM_DISPLAYCHANGE if !is_small(window) => says_screen(window),
+        // (While it is small too: nobody else says it when it comes back, and frames may be held by how long a refresh takes.)
+        WM_DISPLAYCHANGE => says_screen(window),
         // SAFETY: Windows sends the place it proposes along.
         WM_DPICHANGED if !whole && lparam != 0 => move_to(window, unsafe { &*(lparam as *const RECT) }, SWP_NOACTIVATE),
         // Somebody moved it to another screen; or it comes back, and its screen is as large as that no longer.
@@ -553,6 +561,13 @@ fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
             let before = *lock(&SCREEN);
             if its_screen(window) != before {
                 cover(window, SWP_NOACTIVATE);
+                says_screen(window);
+            }
+        }
+        // (By keys Windows moves an ordinary window without the two messages below.)
+        WM_WINDOWPOSCHANGED if !whole && !is_small(window) => {
+            let on = its_screen(window);
+            if std::mem::replace(&mut *lock(&SCREEN), on).0 != on.0 {
                 says_screen(window);
             }
         }
@@ -564,12 +579,16 @@ fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
             return Some(1);
         }
         // Windows holds this thread for as long as somebody moves an ordinary window or pulls at its edge. Meanwhile it says that it goes on.
-        // SAFETY: plain calls for the game's window, on its own thread.
-        WM_ENTERSIZEMOVE => _ = unsafe { SetTimer(window, HELD, 1000, None) },
+        WM_ENTERSIZEMOVE => {
+            crate::render::refresh::moves(true);
+            // SAFETY: plain calls for the game's window, on its own thread.
+            _ = unsafe { SetTimer(window, HELD, 1000, None) };
+        }
         WM_EXITSIZEMOVE => {
             // SAFETY: as above.
             unsafe { KillTimer(window, HELD) };
             says_screen(window);
+            crate::render::refresh::moves(false);
         }
         WM_TIMER if wparam == HELD => {
             GOES_ON.get().inspect(|says| says());
@@ -728,10 +747,39 @@ mod tests {
         unsafe { DestroyWindow(window) };
     }
 
+    /// Frames may be held by how long a refresh takes, and nobody else says that it is another when the window comes back.
+    #[test]
+    fn the_pace_hears_of_another_rate_while_the_window_is_small_too() {
+        use crate::render::refresh;
+        let _alone = refresh::alone();
+        for small in [0, WS_MINIMIZE] {
+            // SAFETY: as above.
+            let window = unsafe {
+                let none = std::ptr::null_mut();
+                CreateWindowExA(0, c"STATIC".as_ptr().cast(), c"".as_ptr().cast(), WS_POPUP | small, 0, 0, 640, 360, none, none, none, std::ptr::null())
+            };
+            assert!(!window.is_null() && is_small(window) == (small != 0));
+            refresh::screen_is("another", 1);
+            let before = refresh::screens();
+            looked_at(window, WM_DISPLAYCHANGE, 32, 0);
+            assert_eq!(refresh::screens(), before + 1, "small: {}", small != 0);
+            // SAFETY: as above.
+            unsafe { DestroyWindow(window) };
+        }
+    }
+
+    #[test]
+    fn the_power_plan_can_turn_the_screen_off() {
+        for (command, value) in [(0xF140, 0), (SC_MONITORPOWER as usize, 2)] {
+            assert_eq!(wish(WM_SYSCOMMAND, command, value, || false, false), None);
+            assert_eq!(wish(WM_SYSCOMMAND, command, value, || true, false), Some(Wish::Nothing));
+        }
+    }
+
     #[test]
     fn messages_are_told_apart() {
         const ALT: isize = 1 << 29;
-        let of = |message, wparam: u32, lparam| wish(message, wparam as usize, lparam, false);
+        let of = |message, wparam: u32, lparam| wish(message, wparam as usize, lparam, || false, false);
         assert_eq!(of(WM_CLOSE, 0, 0), Some(Wish::End));
         // (Windows uses the lowest four bits itself.)
         assert_eq!(of(WM_SYSCOMMAND, SC_CLOSE | 3, 0), Some(Wish::End));
@@ -754,13 +802,13 @@ mod tests {
         const ALT: isize = 1 << 29;
         let q = usize::from(b'Q');
         for (mac, ends) in [(true, Some(Wish::End)), (false, None)] {
-            assert_eq!(wish(WM_SYSKEYDOWN, q, ALT, mac), ends);
-            assert_eq!(wish(WM_QUERYENDSESSION, 0, 0, mac), ends);
+            assert_eq!(wish(WM_SYSKEYDOWN, q, ALT, || false, mac), ends);
+            assert_eq!(wish(WM_QUERYENDSESSION, 0, 0, || false, mac), ends);
         }
-        assert_eq!(wish(WM_SYSKEYDOWN, q, ALT | STILL_DOWN, true), None, "once");
-        assert_eq!((wish(WM_KEYDOWN, q, 0, true), wish(WM_SYSKEYDOWN, q, 0, true)), (None, None), "the letter alone is the game's");
-        assert_eq!(wish(WM_SYSKEYDOWN, usize::from(b'W'), ALT, true), None);
+        assert_eq!(wish(WM_SYSKEYDOWN, q, ALT | STILL_DOWN, || false, true), None, "once");
+        assert_eq!((wish(WM_KEYDOWN, q, 0, || false, true), wish(WM_SYSKEYDOWN, q, 0, || false, true)), (None, None), "the letter alone is the game's");
+        assert_eq!(wish(WM_SYSKEYDOWN, usize::from(b'W'), ALT, || false, true), None);
         // (Who logs out is not held up.)
-        assert_eq!(wish(WM_QUERYENDSESSION, 0, ENDSESSION_LOGOFF as isize, true), None);
+        assert_eq!(wish(WM_QUERYENDSESSION, 0, ENDSESSION_LOGOFF as isize, || false, true), None);
     }
 }

@@ -104,6 +104,7 @@ const OF_STARTS: &[(&str, Does, As)] = &[
     ("cores", Does::Row("cores"), As::Same),
     ("fog_filter", Does::Row("fog_filter"), As::Same),
     ("water_filter", Does::Row("water_filter"), As::Same),
+    ("path_tracing", Does::Row("path_tracing"), As::Same),
     ("fg_backend", Does::Variable("LEONIDA_NATIVE_FG_BACKEND", As::Words(&[("auto", ""), ("own", "mandy"), ("streamline", "streamline")])), As::Same),
     // (By the name it has in the usual engine: the module that reads it is that one's, `crates/leonida-gpu/src/mfg.rs`.)
     ("mfg_unlocker", Does::Variable("LEONIDA_MFG_UNLOCKER", As::Words(&[("auto", ""), ("1", "1"), ("0", "0")])), As::Same),
@@ -555,7 +556,7 @@ mod tests {
         };
         let by_itself = of("", "");
         let want = [
-            ("upscaler", "default"), ("upscaler_mode", "quality"), ("dlss_preset", "k"), ("rr_preset", "e"), ("upscaler_sharpening", "off"), ("hud_placement", "centered"),
+            ("upscaler", "default"), ("upscaler_mode", "quality"), ("dlss_preset", "k"), ("rr_preset", "e"), ("upscaler_sharpening", "off"), ("hud_placement", "default"),
             ("ray_tracing", "hardware"), ("mip_bias", "auto-soft"), ("vignette", "on"), ("cutscene_bars", "on"), ("resolution", "2560x1440"), ("water_quality", "default"),
             ("frame_generation", "off"), ("color_warmth", "0.0"), ("display_mode", "borderless"),
         ];

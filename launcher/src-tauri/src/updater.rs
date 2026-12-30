@@ -88,7 +88,7 @@ impl Host {
 
     /// A file of the release of `version`, found by its tag (`v2.0.0`). Asked only of a host of the list.
     pub(crate) fn file(self, version: &str, name: &str) -> String {
-        format!("{}/releases/download/v{version}/{name}", self.repository().unwrap_or_default())
+        format!("{}/releases/download/v{}/{name}", self.repository().unwrap_or_default(), name_of(version))
     }
 
     /// The host `url` is an address of, among the only ones opened.
@@ -127,7 +127,7 @@ impl Host {
 
 /// The page of the release of `version` in a repository.
 pub(crate) fn release_page(repository: &str, version: &str) -> String {
-    format!("{repository}/releases/tag/v{version}")
+    format!("{repository}/releases/tag/v{}", name_of(version))
 }
 
 /// What the release in `zip`, whose SHA-256 was checked, says of the file `name` in its line of [`CHECKSUMS_NAME`]'s kind (`entry`). None: nothing.
@@ -397,11 +397,52 @@ pub(crate) fn is_version(text: &str) -> bool {
     parts.len() == 3 && parts.iter().all(|part| (1..=4).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
-pub fn is_newer(current: &str, latest: &str) -> bool {
-    compare_versions(current, latest) == Some(Ordering::Less)
+/// A small repair of a version has its name and a letter, `2.2.6b`, then `2.2.6c`. The launchers up to 2.2.5 know three
+/// numbers and nothing else, and would find no update at all where a letter is: so its number everywhere (the exe, the
+/// address book, what is noted) is `2.2.602`, a hundred times the last one and the letter's place in the alphabet, which
+/// is newer than theirs to them too. Players and the releases' tags have the name ([`name_of`]). (The page has the same
+/// rule: `lib/version.ts`.)
+fn letter_of(version: &str) -> Option<(&str, u64, char)> {
+    let (front, last) = version.rsplit_once('.').filter(|_| is_version(version))?;
+    let last: u64 = last.parse().ok()?;
+    let letter = u8::try_from(last % 100).ok().filter(|at| (2..=26).contains(at))?;
+    (last >= 100).then(|| (front, last / 100, char::from(b'a' + letter - 1)))
 }
 
-/// How two versions compare, when both are versions.
+/// How a version of Mandy is written for players and in the tag of its release: `2.2.602` is `2.2.6b`, any other as it is.
+pub(crate) fn name_of(version: &str) -> String {
+    letter_of(version).map_or_else(|| version.to_owned(), |(front, last, letter)| format!("{front}.{last}{letter}"))
+}
+
+/// The number of the version of that name, as [`name_of`] writes it; none for what is no version of Mandy.
+pub(crate) fn number_of(name: &str) -> Option<String> {
+    let number = match name.as_bytes().last() {
+        Some(letter @ b'b'..=b'z') => {
+            let (front, last) = name[..name.len() - 1].rsplit_once('.')?;
+            let last: u64 = last.parse().ok().filter(|last| (1..=99).contains(last))?;
+            format!("{front}.{}", last * 100 + u64::from(letter - b'a' + 1))
+        }
+        _ => name.to_owned(),
+    };
+    (is_version(&number) && name_of(&number) == name).then_some(number)
+}
+
+/// Where a version of Mandy is among the others: one with a letter comes behind the one without, and before the next.
+fn rank(version: &str) -> Option<SemVer> {
+    let mut rank = parse_semver(version)?;
+    rank.patch = match letter_of(version.trim()) {
+        Some(_) => rank.patch,
+        None => rank.patch.checked_mul(100)?,
+    };
+    Some(rank)
+}
+
+/// Whether `latest` is a newer version of Mandy than `current`.
+pub fn is_newer(current: &str, latest: &str) -> bool {
+    rank(current).zip(rank(latest)).is_some_and(|(current, latest)| current < latest)
+}
+
+/// How two versions of anything else compare (a mod's), when both are versions.
 pub(crate) fn compare_versions(current: &str, latest: &str) -> Option<Ordering> {
     Some(parse_semver(current)?.cmp(&parse_semver(latest)?))
 }
@@ -799,12 +840,12 @@ impl Latest {
             Ok(release) => release,
             Err(error) => return Latest::Silent(anyhow!(error).context("Reading its latest release")),
         };
-        let Some(version) = release.tag_name.strip_prefix('v').filter(|version| is_version(version)) else {
+        let Some(version) = release.tag_name.strip_prefix('v').and_then(number_of) else {
             return Latest::NoVersion;
         };
         let zip = release.assets.iter().find(|asset| asset.name == ASSET_NAME);
         Latest::Release(Announced {
-            version: version.to_owned(),
+            version,
             name: if release.name.trim().is_empty() { release.tag_name.clone() } else { release.name },
             notes: release.body,
             has_zip: zip.is_some(),
@@ -868,7 +909,7 @@ impl Sides {
     pub(crate) fn newer_than(&self, current: &str) -> Vec<String> {
         let mut versions: Vec<String> =
             self.releases().map(|release| release.version.clone()).filter(|version| is_newer(current, version)).collect();
-        versions.sort_by_key(|version| std::cmp::Reverse(parse_semver(version)));
+        versions.sort_by_key(|version| std::cmp::Reverse(rank(version)));
         versions.dedup();
         versions
     }
@@ -1383,7 +1424,7 @@ fn download_zip_from(
 ) -> Result<NamedTempFile> {
     let url = source.file(&offer.version, offer.file);
     let (host, expected_hash) = (source.name(), &offer.sha256);
-    let downloading = format!("Downloading Mandy v{} from {host}…", offer.version);
+    let downloading = format!("Downloading Mandy v{} from {host}…", name_of(&offer.version));
     progress("downloading", downloading.clone(), 0, offer.size);
     let (mut response, length) = match stall {
         Some(stall) => fetch.open_guarded(&url, stall),
@@ -1500,7 +1541,7 @@ fn download_verified_zip_tuned(
             Ok(temp) => {
                 progress(
                     SOURCE_STAGE,
-                    format!("{} of v{} from {}, SHA-256 checked", offer.file, offer.version, host.name()),
+                    format!("{} of v{} from {}, SHA-256 checked", offer.file, name_of(&offer.version), host.name()),
                     0,
                     None,
                 );
@@ -1516,7 +1557,7 @@ fn download_verified_zip_tuned(
         }
     }
     let tried: Vec<String> = failures.iter().map(|(host, error)| format!("from {} ({error:#})", host.name())).collect();
-    let error = anyhow!("{} of v{} could not be downloaded {}", offer.file, offer.version, tried.join(", nor "));
+    let error = anyhow!("{} of v{} could not be downloaded {}", offer.file, name_of(&offer.version), tried.join(", nor "));
     let nobody = failures.iter().all(|(_, error)| is_unreachable(error));
     Err(if nobody { error.context(NoRelease::Unreachable) } else { error })
 }
@@ -1789,12 +1830,12 @@ fn install_latest(app: &AppHandle, base: &Path, core_exe: &Path) -> Result<Updat
     #[cfg(target_os = "linux")]
     let offer = match offer {
         None if info.update_available => {
-            Some(own_release(base)?.with_context(|| format!("Mandy v{CURRENT_VERSION} is not online now"))?)
+            Some(own_release(base)?.with_context(|| format!("Mandy v{} is not online now", name_of(CURRENT_VERSION)))?)
         }
         offer => offer,
     };
     let Some(offer) = offer.filter(|_| info.update_available) else {
-        bail!("Mandy v{} is already up to date", info.current_version)
+        bail!("Mandy v{} is already up to date", name_of(&info.current_version))
     };
 
     let install_dir = folder_to_update(core_exe)?;
@@ -1860,7 +1901,7 @@ fn new_linux_launcher(
 
 #[cfg(target_os = "linux")]
 fn start_new_launcher(app: &AppHandle, base: &Path, exe: &Path, version: &str) {
-    emit_progress(app, "restarting", format!("Updated to v{version} — restarting Mandy…"), 0, None);
+    emit_progress(app, "restarting", format!("Updated to v{} — restarting Mandy…", name_of(version)), 0, None);
     crate::single_instance::release();
     match crate::process::command(exe).spawn() {
         Ok(_) => app.exit(0),
@@ -1880,7 +1921,7 @@ fn apply_and_restart(
     // Before the install: it renames the file this process runs from.
     #[cfg(windows)]
     let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
-    emit_progress(app, "installing", format!("Installing Mandy v{version}…"), 0, None);
+    emit_progress(app, "installing", format!("Installing Mandy v{}…", name_of(version)), 0, None);
     let archive_file = temp.reopen().context("Reopening downloaded update archive")?;
     let (launcher_bytes, installed_mandy_exe) = apply_archive(archive_file, install_dir)?;
     drop(temp);
@@ -1912,7 +1953,7 @@ fn apply_and_restart(
             cfg.paths.leonida_exe = runtime.clone();
             let _ = cfg.save(base);
         }
-        emit_progress(app, "done", format!("Updated runtime files to v{version}"), 0, None);
+        emit_progress(app, "done", format!("Updated runtime files to v{}", name_of(version)), 0, None);
         Ok(Some(runtime))
     }
 
@@ -1939,7 +1980,7 @@ fn apply_and_restart(
         emit_progress(
             app,
             "restarting",
-            format!("Updated to v{version} — restarting Mandy…"),
+            format!("Updated to v{} — restarting Mandy…", name_of(version)),
             0,
             None,
         );
@@ -2226,6 +2267,41 @@ pub(crate) mod tests {
         assert!(!is_newer("0.2.0", "not-a-version"));
     }
 
+    /// What a player reads and what every launcher compares: the ones up to 2.2.5 by the plain numbers.
+    #[test]
+    fn a_letter_is_a_repair_between_two_versions() {
+        for (number, name) in [("2.2.602", "2.2.6b"), ("2.2.603", "2.2.6c"), ("2.2.626", "2.2.6z"), ("2.3.1202", "2.3.12b")] {
+            assert_eq!(name_of(number), name);
+            assert_eq!(number_of(name).as_deref(), Some(number));
+            assert!(is_version(number), "a launcher up to 2.2.5 takes {number}");
+            assert!(compare_versions("2.2.5", number) == Some(Ordering::Less), "and it is newer to it");
+        }
+        // Any other number is its own name.
+        for plain in ["2.2.6", "2.2.10", "2.3.0", "2.2.600", "2.2.601", "2.2.627", "2.2.99"] {
+            assert_eq!((name_of(plain), number_of(plain).as_deref()), (plain.to_owned(), Some(plain)));
+        }
+        for odd in ["", "b", "2.2.b", "2.2b", "2.2.6a", "2.2.6B", "2.2.6bb", "2.2.0b", "2.2.100b", "2.2.06b", "2.2.6.b", "latest", "2.2.6é"] {
+            assert_eq!(number_of(odd), None, "{odd:?}");
+        }
+        let order = ["2.2.5", "2.2.6", "2.2.602", "2.2.603", "2.2.7", "2.2.10", "2.2.1002", "2.3.0", "2.3.102", "3.0.0"];
+        for (at, one) in order.iter().enumerate() {
+            for (other_at, other) in order.iter().enumerate() {
+                assert_eq!(is_newer(one, other), at < other_at, "{one} and {other}");
+            }
+        }
+        // A mod's own numbers are no such names.
+        assert_eq!(compare_versions("1.4.99", "1.4.602"), Some(Ordering::Less));
+        assert_eq!(compare_versions("1.4.602", "1.4.700"), Some(Ordering::Less));
+    }
+
+    /// The release of a repair has its name in the tag, and is found and downloaded by it.
+    #[test]
+    fn a_repair_is_offered_and_its_files_are_under_its_name() {
+        assert!(Host::GitHub.file("9.0.602", ASSET_NAME).ends_with("/releases/download/v9.0.6b/mandy-win64.zip"));
+        assert_eq!(release_page("https://forge.example/a/b", "9.0.602"), "https://forge.example/a/b/releases/tag/v9.0.6b");
+        assert!(Host::Forge.allows(&Host::Forge.file("9.0.602", ASSET_NAME)));
+    }
+
     #[test]
     fn parses_sha256sums_lines() {
         let hash = "6d8e088e9e26c112fccf49f4655b974637f537947412da59fe8942ec71a720ae";
@@ -2429,7 +2505,7 @@ pub(crate) mod tests {
 
         /// `host` has the release v`version` and announces it as its latest.
         pub(crate) fn publishes(self, host: Host, version: &str, zip: &[u8]) -> Self {
-            let table = self.has(host, version, zip).with(&api(host), &release_json(&format!("v{version}"), None));
+            let table = self.has(host, version, zip).with(&api(host), &release_json(&format!("v{}", name_of(version)), None));
             match host {
                 Host::Forge => table,
                 Host::GitHub => table.with(GITHUB_LATEST_SUMS, &sums_of(zip)),
@@ -2743,6 +2819,19 @@ pub(crate) mod tests {
                 assert!(log.contains(way), "{log}");
             }
         }
+    }
+
+    /// A repair of a version is offered as any version is, by the places of releases (its tag has the letter) and by the book.
+    #[test]
+    fn a_version_with_a_letter_is_offered_as_any_other() {
+        let both = Table::new().publishes(Host::Forge, "9.0.602", ZIP).publishes(Host::GitHub, "9.0.602", ZIP);
+        let wanted = Some(("9.0.602".to_owned(), sha256(ZIP)));
+        for known in [Known::default(), book("9.0.6", EVIL, false), book("9.0.6", EVIL, true), book("9.0.602", ZIP, true)] {
+            let (offer, log) = decided(&both, &known);
+            assert_eq!(offer, wanted, "{log}");
+        }
+        // The next version goes over it.
+        assert_eq!(decided(&both, &book("9.0.7", EVIL, true)).0, Some(("9.0.7".to_owned(), sha256(EVIL))));
     }
 
     /// No agreement now: the places of releases decide as they did before the book, one alone if the other is silent; the

@@ -151,6 +151,10 @@ pub fn note_mouse_motion() {
 
 /// Whether the vehicle camera auto-center call hook is installed (`F8` cycling available).
 pub fn auto_center_hook_active() -> bool {
+    #[cfg(test)]
+    if crate::pretend::now().is_some() {
+        return true;
+    }
     AC_HOOKED.load(Ordering::Relaxed)
 }
 
@@ -215,6 +219,10 @@ fn ptr_ok_u16(at: u64) -> bool {
 
 /// Keyboard driving / per-seat overrides are enabled (and build matched).
 pub fn keyboard_driving() -> bool {
+    #[cfg(test)]
+    if let Some(place) = crate::pretend::now() {
+        return { let _ = place; crate::mnk::vehicle_settings().is_some_and(|v| v.keyboard_driving) };
+    }
     KEYBOARD_DRIVING.load(Ordering::Relaxed)
 }
 
@@ -385,6 +393,10 @@ fn in_play(base: usize) -> bool {
 
 /// Whether the supported title has a local player and gameplay input is active.
 pub(crate) fn in_world() -> bool {
+    #[cfg(test)]
+    if let Some(place) = crate::pretend::now() {
+        return place.ui == crate::menumouse::UiMode::None;
+    }
     let base = BASE.load(Ordering::Acquire);
     base != 0 && in_play(base)
 }
@@ -489,6 +501,10 @@ pub(crate) unsafe fn wanted_stars(base: usize) -> Option<u8> {
 
 /// Where the local player sits (`None` on foot, out of play, or unhooked).
 pub fn seat() -> Seat {
+    #[cfg(test)]
+    if let Some(place) = crate::pretend::now() {
+        return place.seat;
+    }
     static LAST: AtomicU8 = AtomicU8::new(0);
     static LAST_WHEELCHAIR: AtomicBool = AtomicBool::new(false);
     let base = BASE.load(Ordering::Acquire);
@@ -779,6 +795,10 @@ unsafe fn cinematic_camera_active_in(base: usize) -> (bool, &'static str) {
 /// Whether GTA VI's vehicle Cinematic Camera (`camCinematicDirector`) or a non-gameplay
 /// camera director is currently active.
 pub fn is_cinematic_camera_active() -> bool {
+    #[cfg(test)]
+    if let Some(place) = crate::pretend::now() {
+        return place.cinematic;
+    }
     static LAST: AtomicBool = AtomicBool::new(false);
     let base = BASE.load(Ordering::Acquire);
     let (active, src) = if base == 0 || !in_play(base) {
@@ -796,6 +816,10 @@ pub fn is_cinematic_camera_active() -> bool {
 /// True only when one of the dedicated `camCinematicDirector` instances (`0x098c_1470`
 /// or `0x098c_1478`) is actively rendering (excludes scripted minigame directors).
 pub fn is_true_cinematic_camera_active() -> bool {
+    #[cfg(test)]
+    if let Some(place) = crate::pretend::now() {
+        return place.cinematic;
+    }
     let base = BASE.load(Ordering::Acquire);
     if base == 0 || !in_play(base) {
         return false;
@@ -875,6 +899,10 @@ unsafe fn ped_comp(base: usize, ped_handle: u32, comp_id: usize) -> Option<u64> 
 
 /// The local player has nothing in the hands. (From an earlier port's `vehicle.rs`.)
 pub(crate) fn unarmed() -> bool {
+    #[cfg(test)]
+    if let Some(place) = crate::pretend::now() {
+        return place.unarmed;
+    }
     const WEAPONS: usize = 0x4b;
     const HELD: u64 = 0x1714;
     const NOTHING: u32 = 0xa271_9263;

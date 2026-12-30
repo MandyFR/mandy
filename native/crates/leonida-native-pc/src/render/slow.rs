@@ -4,8 +4,11 @@
 //! ([`On`]). When the window shows a frame that took much longer than those before it, the log says how much of each kind there was since the last.
 //! Together that can be more than the frame took, for many threads work on one; and what the engine itself was slow with is not in it: a long frame
 //! with next to nothing noted is the engine's (or Windows').
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::panic::Location;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// What can hold a frame up.
@@ -118,6 +121,154 @@ pub(super) fn locked<T>(books: &std::sync::Mutex<T>, on: On) -> std::sync::Mutex
     }
 }
 
+/// Locks something for somebody who must not stand still for it. `None`: another has it, and still had it after all these tries (9 microseconds on a
+/// fast PC).
+pub(super) fn free<T>(it: &std::sync::Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    for _ in 0..200 {
+        match it.try_lock() {
+            Ok(it) => return Some(it),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => std::hint::spin_loop(),
+        }
+    }
+    None
+}
+
+/// A lock that everybody who draws needs, and that remembers where in the code it was locked last. Whoever waits for it can only say how long: this says
+/// who had it ([`kept_long`]).
+pub(super) struct Kept<T> {
+    what: &'static str,
+    on: Option<On>,
+    /// Where: a place in the code.
+    by: AtomicPtr<Location<'static>>,
+    it: Mutex<T>,
+}
+
+/// Somebody waited for so long for one of them: that is worth a line.
+const LONG: Duration = Duration::from_millis(50);
+/// There is one line for a lock in so long at the most.
+const SELDOM: Duration = Duration::from_secs(15);
+
+/// Somebody waited for long.
+pub(super) struct Waited {
+    what: &'static str,
+    took: Duration,
+    /// When it was over, by the clock the log goes by.
+    over: SystemTime,
+    /// Where he waited, and where it had been locked when he began to.
+    pub(super) here: &'static Location<'static>,
+    pub(super) by: Option<&'static Location<'static>>,
+    /// Where it was locked last before he had it, if that is another place: somebody came in between.
+    last: Option<&'static Location<'static>>,
+}
+
+/// The longest wait for one of them that nobody has told of yet, how many there were, and when somebody last did.
+#[derive(Default)]
+struct Waits {
+    longest: Option<Waited>,
+    all: u32,
+    told: Option<Instant>,
+}
+
+/// By the lock's name: whoever has one may stand at the other, and then the longer wait is not the one that says who is behind both.
+static WAITS: Mutex<BTreeMap<&'static str, Waits>> = Mutex::new(BTreeMap::new());
+
+/// The longest wait for this one that nobody has told of yet. All that was noted of it is gone then.
+#[cfg(test)]
+pub(super) fn waited_for(what: &str) -> Option<Waited> {
+    WAITS.lock().unwrap().remove(what)?.longest
+}
+
+impl Waits {
+    fn add(&mut self, one: Waited) {
+        self.all += 1;
+        if self.longest.as_ref().is_none_or(|l| l.took < one.took) {
+            self.longest = Some(one);
+        }
+    }
+
+    fn line(&mut self, now: Instant) -> Option<String> {
+        if self.told.is_some_and(|told| now.saturating_duration_since(told) < SELDOM) {
+            return None;
+        }
+        let Waited { what, took, over, here, by, last } = self.longest.take()?;
+        let all = std::mem::take(&mut self.all);
+        self.told = Some(now);
+        // (The file's name says which it is.)
+        let place = |l: &Location| format!("{}:{}", l.file().rsplit(['/', '\\']).next().unwrap_or_default(), l.line());
+        let mut line = format!("{what} were waited for {:.1} ms at {}, until {}", ms(took), place(here), of_the_day(over));
+        if let Some(by) = by {
+            let _ = write!(line, "; when that began they had been locked at {}", place(by));
+        }
+        if let Some(last) = last {
+            let _ = write!(line, ", and last at {}", place(last));
+        }
+        if all > 1 {
+            let _ = write!(line, " (the longest of {all} such waits)");
+        }
+        Some(line)
+    }
+}
+
+/// Who had such a lock while somebody waited long for it, a line for each there is to tell of: asked for with each frame.
+pub(super) fn kept_long() -> Vec<String> {
+    WAITS.lock().unwrap_or_else(|e| e.into_inner()).values_mut().filter_map(|waits| waits.line(Instant::now())).collect()
+}
+
+impl<T> Kept<T> {
+    /// `what`: its name for the log. `on`: what a wait for it counts as in a long frame.
+    pub(super) fn new(what: &'static str, on: Option<On>, it: T) -> Kept<T> {
+        Kept { what, on, by: AtomicPtr::default(), it: Mutex::new(it) }
+    }
+
+    /// Locks it, however long that takes.
+    #[inline]
+    #[track_caller]
+    pub(super) fn lock(&self) -> MutexGuard<'_, T> {
+        let here = Location::caller();
+        let it = match self.it.try_lock() {
+            Ok(it) => it,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return self.wait(here),
+        };
+        self.locked_at(here);
+        it
+    }
+
+    /// As [`free`].
+    #[track_caller]
+    pub(super) fn free(&self) -> Option<MutexGuard<'_, T>> {
+        let it = free(&self.it)?;
+        self.locked_at(Location::caller());
+        Some(it)
+    }
+
+    #[inline]
+    fn locked_at(&self, here: &'static Location<'static>) {
+        self.by.store(std::ptr::from_ref(here).cast_mut(), Relaxed);
+    }
+
+    #[cold]
+    fn wait(&self, here: &'static Location<'static>) -> MutexGuard<'_, T> {
+        // SAFETY: nought, or a place in the code, which is there for good.
+        let locked = || unsafe { self.by.load(Relaxed).as_ref() };
+        let (by, began) = (locked(), Instant::now());
+        let it = self.it.lock().unwrap_or_else(|e| e.into_inner());
+        // (At once: whoever begins to wait from now on waits for this one.)
+        let last = locked().filter(|&last| Some(last) != by);
+        self.locked_at(here);
+        let took = began.elapsed();
+        if let Some(on) = self.on {
+            spent(on, took);
+        }
+        if took >= LONG {
+            let one = Waited { what: self.what, took, over: SystemTime::now(), here, by, last };
+            WAITS.lock().unwrap_or_else(|e| e.into_inner()).entry(self.what).or_default().add(one);
+        }
+        it
+    }
+}
+
 /// How long since the start, of each kind (nanoseconds, all threads together).
 pub(super) fn sums() -> [u64; KINDS] {
     SPENT.each_ref().map(|[all, _]| all.load(Relaxed))
@@ -206,6 +357,46 @@ impl Slow {
     }
 }
 
+/// The longest frames since the world was there, told again and again: a player's report keeps the log's last minute, and who has just been held up
+/// opens a menu first. What held those up stood in the part that was left out.
+#[derive(Default)]
+pub(super) struct Worst {
+    /// How many had a line of their own, and how many of those took twice as long as that asks for.
+    felt: u32,
+    twice: u32,
+    longest: Vec<(Duration, String)>,
+    told: Option<Instant>,
+}
+
+impl Worst {
+    /// So many are kept, with so many letters of each line.
+    const KEPT: usize = 5;
+    const LETTERS: usize = 420;
+    const EVERY: Duration = Duration::from_secs(30);
+
+    /// One that took so long had this line.
+    pub(super) fn add(&mut self, took: Duration, line: &str) {
+        self.felt += 1;
+        self.twice += u32::from(took > 2 * FELT);
+        let at = self.longest.partition_point(|l| l.0 >= took);
+        if at < Self::KEPT {
+            self.longest.insert(at, (took, line.chars().take(Self::LETTERS).collect()));
+            self.longest.truncate(Self::KEPT);
+        }
+    }
+
+    /// All of it in one line, now and then. `None`: it is not time, or there was none.
+    pub(super) fn line(&mut self, now: Instant) -> Option<String> {
+        if self.felt == 0 || self.told.is_some_and(|told| now.saturating_duration_since(told) < Self::EVERY) {
+            return None;
+        }
+        self.told = Some(now);
+        let lines: Vec<_> = self.longest.iter().map(|(_, line)| line.as_str()).collect();
+        let (one, two) = (ms(FELT), ms(2 * FELT));
+        Some(format!("so far {} frames took more than {one:.0} ms, {} of them more than {two:.0}; the longest: {}", self.felt, self.twice, lines.join(" | ")))
+    }
+}
+
 /// What a long frame's time went to: of each kind the longest one, for those side by side do not add up, and how many there were. What is left when
 /// the usual time and the longest of all are taken away is the engine's own, the card's or Windows'.
 fn went_to(number: u64, took: Duration, usual: Duration, longest: &[Duration; NAMES.len()], of: &Sums) -> String {
@@ -222,9 +413,7 @@ fn went_to(number: u64, took: Duration, usual: Duration, longest: &[Duration; NA
 
 impl std::fmt::Display for Long {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let day = self.over.duration_since(UNIX_EPOCH).unwrap_or_default().as_micros() % 86_400_000_000;
-        let (s, us) = (day / 1_000_000, day % 1_000_000);
-        write!(f, "frame {} took {:.1} ms and was over at {:02}:{:02}:{:02}.{us:06}", self.number, ms(self.took), s / 3600, s / 60 % 60, s % 60)?;
+        write!(f, "frame {} took {:.1} ms and was over at {}", self.number, ms(self.took), of_the_day(self.over))?;
         let mut held: Vec<_> = self.of.iter().zip(NAMES).map(|(&[ns, n], name)| (Duration::from_nanos(ns), n, name)).filter(|h| h.0 >= LITTLE).collect();
         held.sort_by_key(|h| std::cmp::Reverse(h.0));
         if held.is_empty() {
@@ -236,6 +425,13 @@ impl std::fmt::Display for Long {
         }
         write!(f, "; meanwhile, all threads together: {}", &all[2..])
     }
+}
+
+/// By the clock the log goes by.
+fn of_the_day(time: SystemTime) -> String {
+    let day = time.duration_since(UNIX_EPOCH).unwrap_or_default().as_micros() % 86_400_000_000;
+    let (s, us) = (day / 1_000_000, day % 1_000_000);
+    format!("{:02}:{:02}:{:02}.{us:06}", s / 3600, s / 60 % 60, s % 60)
 }
 
 fn ms(time: Duration) -> f64 {
@@ -262,6 +458,21 @@ mod tests {
         time_calls();
         let (timed, [time, times]) = after(2 * HELD);
         assert!(timed && times >= 1 && time >= 2 * HELD.as_nanos() as u64);
+    }
+
+    #[test]
+    fn the_longest_frames_are_told_again() {
+        let (ms, mut worst, began) = (Duration::from_millis, Worst::default(), Instant::now());
+        assert_eq!(worst.line(began), None);
+        for (took, line) in [(60, "a"), (170, "b"), (80, "c"), (101, "d"), (55, "e"), (90, "f"), (52, "g")] {
+            worst.add(ms(took), line);
+        }
+        let line = "so far 7 frames took more than 50 ms, 2 of them more than 100; the longest: b | d | f | c | a";
+        assert_eq!(worst.line(began).as_deref(), Some(line));
+        assert_eq!(worst.line(began + ms(29_000)), None);
+        assert_eq!(worst.line(began + ms(30_000)).as_deref(), Some(line), "and once more, with nothing new");
+        worst.add(ms(400), &"x".repeat(2000));
+        assert!(worst.line(began + ms(60_000)).is_some_and(|line| line.contains("longest: xxx") && line.len() < 600));
     }
 
     #[test]
@@ -300,6 +511,158 @@ mod tests {
         let told = slow.told();
         assert_eq!(told.len(), TOLD);
         assert!(told[0].starts_with("frame 18 ") && told[TOLD - 1].starts_with("frame 15 "));
+    }
+
+    /// One thread has it for so long, and another waits for it meanwhile. The lines of the code they lock it at, how long the other stood there at the most,
+    /// and what is noted of that wait.
+    fn one_waits(name: &'static str, has_it_for: Duration) -> ([u32; 2], Duration, Option<Waited>) {
+        let it = &Kept::new(name, None, ());
+        let ((has, held), (wants, wanted)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        let (lines, stood) = std::thread::scope(|s| {
+            let one = s.spawn(move || {
+                let (at, _it) = (line!(), it.lock());
+                has.send(()).expect("the other is there");
+                wanted.recv().expect("he wants it");
+                std::thread::sleep(has_it_for);
+                at
+            });
+            held.recv().expect("he has it");
+            let began = Instant::now();
+            wants.send(()).expect("he is there");
+            let (at, _it) = (line!(), it.lock());
+            let stood = began.elapsed();
+            ([one.join().expect("he goes on"), at], stood)
+        });
+        (lines, stood, waited_for(name))
+    }
+
+    #[test]
+    fn who_has_a_lock_for_long_is_known_by_his_place_in_the_code() {
+        let ([by, here], stood, waited) = one_waits("a lock kept for long", LONG * 2);
+        let waited = waited.expect("a note of it");
+        assert_eq!((waited.by.map(|l| (l.file(), l.line())), waited.here.file(), waited.here.line()), (Some((file!(), by)), file!(), here));
+        assert!((LONG..=stood).contains(&waited.took), "{:?} of {stood:?}", waited.took);
+        // (On a busy PC a moment may last: then once more.)
+        let short = (0..50).map(|_| one_waits("a lock kept for a moment", LONG / 10)).find(|(_, stood, _)| *stood < LONG);
+        assert!(short.expect("a short wait").2.is_none(), "nobody waited for long");
+    }
+
+    /// One has the jobs, one has the books and waits for the jobs, and one waits for the books: his is the longest wait, and the one at the jobs says who
+    /// is behind both.
+    #[test]
+    fn of_two_locks_in_a_row_both_waits_are_known() {
+        let (books, jobs) = (&Kept::new("the books of a row", None, ()), &Kept::new("the jobs of a row", None, ()));
+        let ((has_jobs, jobs_held), (has_books, books_held)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        let (wants_jobs, jobs_wanted) = std::sync::mpsc::channel();
+        let lines = std::thread::scope(|s| {
+            let behind_both = s.spawn(move || {
+                let (at, _jobs) = (line!(), jobs.lock());
+                has_jobs.send(()).expect("the next one is there");
+                jobs_wanted.recv().expect("he wants them");
+                std::thread::sleep(LONG * 2);
+                at
+            });
+            let between = s.spawn(move || {
+                jobs_held.recv().expect("he has them");
+                let (at, _books) = (line!(), books.lock());
+                has_books.send(()).expect("the last one is there");
+                std::thread::sleep(LONG);
+                wants_jobs.send(()).expect("he has them");
+                drop(jobs.lock());
+                at
+            });
+            books_held.recv().expect("he has them");
+            drop(books.lock());
+            [between, behind_both].map(|one| Some(one.join().expect("he goes on")))
+        });
+        assert_eq!(["the books of a row", "the jobs of a row"].map(|name| waited_for(name)?.by.map(|by| by.line())), lines);
+    }
+
+    /// Whoever begins to wait just when another gets the lock is to be told of that one, whatever he still does before he goes on.
+    #[test]
+    fn who_has_the_lock_is_known_before_his_own_wait_is_noted() {
+        let it = &Kept::new("a lock that goes on", None, ());
+        let at = |it: &Kept<()>| {
+            // SAFETY: a place in the code.
+            unsafe { it.by.load(Relaxed).as_ref() }.map(|l| l.line())
+        };
+        let (first, before) = (it.lock(), at(it));
+        let (wants, wanted) = std::sync::mpsc::channel();
+        let (now, his) = std::thread::scope(|s| {
+            let next = s.spawn(move || {
+                wants.send(()).expect("the other is there");
+                let (at, _it) = (line!(), it.lock());
+                at
+            });
+            wanted.recv().expect("he wants it");
+            std::thread::sleep(LONG * 2);
+            // (He cannot note anything now.)
+            let notes = WAITS.lock().unwrap();
+            drop(first);
+            let began = Instant::now();
+            while at(it) == before && began.elapsed() < LONG * 10 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let now = at(it);
+            drop(notes);
+            (now, next.join().expect("he goes on"))
+        });
+        assert_eq!(now, Some(his));
+        assert!(waited_for("a lock that goes on").is_some());
+    }
+
+    #[test]
+    fn who_came_in_between_is_known_too() {
+        let it = &Kept::new("a lock that goes round", None, ());
+        let (first, between) = (it.lock(), Location::caller());
+        let (wants, wanted) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                wants.send(()).expect("the other is there");
+                drop(it.lock());
+            });
+            wanted.recv().expect("he wants it");
+            std::thread::sleep(LONG * 2);
+            // (As if he had given it back, and another had been sooner than the one who waits.)
+            it.locked_at(between);
+            drop(first);
+        });
+        let waited = waited_for("a lock that goes round").expect("a note of it");
+        assert_eq!(waited.last.map(|l| (l.line(), l.column())), Some((between.line(), between.column())));
+        assert!(waited.by.is_some_and(|by| by != between));
+        // Nobody did, and nobody is named.
+        assert!(one_waits("a lock that stays", LONG * 2).2.is_some_and(|w| w.last.is_none()));
+    }
+
+    #[test]
+    fn long_waits_for_locks_have_a_line_now_and_then_with_the_longest() {
+        let here = Location::caller();
+        let by = Location::caller();
+        let here_too = Location::caller();
+        let over = UNIX_EPOCH + Duration::from_millis(((365 * 24 + 7) * 60 + 9) * 60_000 + 41_994);
+        let one = |ms: u64| Waited { what: "the books", took: Duration::from_millis(ms), over, here, by: Some(by), last: None };
+        let mut waits = Waits::default();
+        let began = Instant::now();
+        assert_eq!(waits.line(began), None, "nobody waited");
+        [60, 700, 90].map(one).into_iter().for_each(|w| waits.add(w));
+        let [here, by, too] = [here, by, here_too].map(|l| format!("slow.rs:{}", l.line()));
+        assert_eq!(
+            waits.line(began),
+            Some(format!("the books were waited for 700.0 ms at {here}, until 07:09:41.994000; when that began they had been locked at {by} (the longest of 3 such waits)"))
+        );
+        assert_eq!(waits.line(began), None, "it was told");
+        // One that comes soon after waits for its line, and a longer one takes its place.
+        waits.add(one(80));
+        assert_eq!(waits.line(began + SELDOM / 2), None);
+        waits.add(one(120));
+        assert!(waits.line(began + SELDOM).is_some_and(|l| l.contains(" 120.0 ms ") && l.ends_with("(the longest of 2 such waits)")));
+        // Somebody else had it last.
+        waits.add(Waited { last: Some(here_too), ..one(70) });
+        let line = waits.line(began + 2 * SELDOM);
+        assert_eq!(line, Some(format!("the books were waited for 70.0 ms at {here}, until 07:09:41.994000; when that began they had been locked at {by}, and last at {too}")));
+        // Who had it is not known where nobody had locked it before.
+        waits.add(Waited { by: None, ..one(55) });
+        assert_eq!(waits.line(began + 3 * SELDOM), Some(format!("the books were waited for 55.0 ms at {here}, until 07:09:41.994000")));
     }
 
     #[test]

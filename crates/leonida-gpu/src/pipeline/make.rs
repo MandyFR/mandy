@@ -285,7 +285,7 @@ impl Pending {
             // (`super::library::making_title`), and a long making is noted (`slow-pipelines.txt`).
             let (began, work) = (Instant::now(), Began::now());
             let _running = super::compiler_guard::making();
-            let made = super::library::making_title(&self.key, || match &self.base {
+            let made = super::apart::making_of(shaders, || super::library::making_title(&self.key, || match &self.base {
                 None => HostPipeline::new(shaders, super::plain_raster::state(shaders, self.graphics.as_deref()).as_deref(), false),
                 Some(base) => {
                     let made = HostPipeline::new(shaders, super::plain_raster::state(shaders, base.graphics.as_deref()).as_deref(), true);
@@ -296,7 +296,7 @@ impl Pending {
                     }
                     made
                 }
-            });
+            }));
             // The AMD driver's compiler faulted on it and was caught: listed, not made again.
             if super::compiler_guard::take_fault() {
                 super::guard::note_faulted(&self.key);
@@ -386,7 +386,7 @@ impl Pending {
             if crate::arc::on_windows().is_some() {
                 crate::host::retire(made);
             } else {
-                drop(made);
+                super::apart::making_of(shaders, || super::apart::call(|| drop(made)));
             }
         }
         {
@@ -513,6 +513,15 @@ impl Pending {
 /// quad mask variant): what counts for the render size (`crate::draw`).
 pub(crate) fn draws_geometry(p: &Pending) -> bool {
     p.graphics_state().is_some_and(GraphicsState::is_depth_tested_geometry)
+}
+
+/// Whether `p` tests each pixel's depth against what its target holds and the nearer wins, as geometry is drawn; not a
+/// pass over the whole of it that takes every pixel.
+pub(crate) fn nearer_wins(p: &Pending) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_COMPARISON_FUNC_LESS, D3D12_COMPARISON_FUNC_LESS_EQUAL};
+    p.graphics_state().is_some_and(|g| {
+        g.depth.DepthEnable.as_bool() && matches!(g.depth.DepthFunc, D3D12_COMPARISON_FUNC_LESS | D3D12_COMPARISON_FUNC_LESS_EQUAL)
+    })
 }
 
 /// Whether the pixel program in `container` draws decorations onto a character's skin or clothes, by the
@@ -1227,7 +1236,7 @@ pub(crate) fn ready_for(p: &Arc<Pending>, may_skip: impl FnOnce() -> bool) -> Op
             }
             BudgetedWait::DefaultPath => {
                 if waits_for_all() {
-                    if !skips_draw(p.is_async_geometry(), in_play(), wait_pipelines(), may_skip) {
+                    if !may_go_without(p, may_skip) {
                         wait_for(p, frame);
                     } else {
                         // Among the asked for (`start` above), which any worker takes, in play too
@@ -1544,6 +1553,10 @@ fn note_held(now: u64) {
 /// nor at all without the tick's hook for this build: nothing changes from the earlier behaviour then. Logs
 /// nothing (asked under the queue's lock).
 pub(super) fn in_play() -> bool {
+    #[cfg(test)]
+    if let Some(play) = TEST_IN_PLAY.get() {
+        return play;
+    }
     in_play_from(
         LAST_TICK_MS.load(Ordering::Relaxed),
         IN_PLAY_WAIT_ENDED_MS.load(Ordering::Relaxed),
@@ -3019,10 +3032,54 @@ static NOT_MADE_BAD: AtomicU64 = AtomicU64::new(0);
 /// ([`Pending::make_unwinding`]).
 static MAKE_PANICKED: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+thread_local! {
+    /// For the tests on this thread: whether the title is in play.
+    pub(crate) static TEST_IN_PLAY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// For tests: a graphics state with the depth test and a depth format, or without, and so many colour targets.
+#[cfg(test)]
+pub(crate) fn state_for_a_test(depth_test: bool, depth_format: bool, targets: u32) -> GraphicsState {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN};
+    let mut g = GraphicsState::default();
+    g.depth.DepthEnable = depth_test.into();
+    g.depth_format = if depth_format { DXGI_FORMAT_D32_FLOAT } else { DXGI_FORMAT_UNKNOWN };
+    g.targets.NumRenderTargets = targets;
+    for f in g.targets.RTFormats.iter_mut().take(targets as usize) {
+        *f = DXGI_FORMAT_R8G8B8A8_UNORM;
+    }
+    g
+}
+
+/// For tests: a pipeline of the state `g` whose host pipeline `made` is there.
+#[cfg(test)]
+pub(crate) fn made_for_a_test(key: &str, g: Option<GraphicsState>, made: HostPipeline) -> Arc<Pending> {
+    let mut p = Pending::new(Vec::new(), g.map(Arc::new));
+    p.key = key.to_owned();
+    assert!(p.made.set(Some(made)).is_ok());
+    Arc::new(p)
+}
+
 /// Leonida (tests): a pipeline refused because `warm-bad.txt` lists its key `key`, as [`Pending::make`] refuses it.
 #[cfg(test)]
 pub(crate) fn refused_for_a_list(key: &str) -> Arc<Pending> {
-    let mut p = Pending::new(Vec::new(), None);
+    refused_with(key, None)
+}
+
+/// Leonida (tests): [`refused_for_a_list`] with a depth test the nearer pixel passes, or every one.
+#[cfg(test)]
+pub(crate) fn refused_with_a_depth_test(key: &str, nearer: bool) -> Arc<Pending> {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_COMPARISON_FUNC_ALWAYS, D3D12_COMPARISON_FUNC_LESS_EQUAL};
+    let mut g = GraphicsState::default();
+    g.depth.DepthEnable = true.into();
+    g.depth.DepthFunc = if nearer { D3D12_COMPARISON_FUNC_LESS_EQUAL } else { D3D12_COMPARISON_FUNC_ALWAYS };
+    refused_with(key, Some(Arc::new(g)))
+}
+
+#[cfg(test)]
+fn refused_with(key: &str, state: Option<Arc<GraphicsState>>) -> Arc<Pending> {
+    let mut p = Pending::new(Vec::new(), state);
     p.key = key.to_owned();
     super::guard::bad_keys(|keys| keys.insert(p.key.clone(), "exit code: 0xc0000005".to_owned()));
     p.make();
@@ -3033,6 +3090,23 @@ pub(crate) fn refused_for_a_list(key: &str) -> Arc<Pending> {
 /// draw or dispatch with it is dropped for that, which `crate::draw` counts apart.
 pub(crate) fn listed_out(p: &Pending) -> bool {
     p.listed.load(Ordering::Relaxed)
+}
+
+/// Whether a draw may go without `p` for some frames: while it is made ([`ready_for`], `may_skip` as there), and once it
+/// is, where its first bind would meet a making (`super::apart`).
+pub(crate) fn may_go_without(p: &Pending, may_skip: impl FnOnce() -> bool) -> bool {
+    goes_without(p, in_play(), may_skip)
+}
+
+/// [`may_go_without`], in play or not.
+fn goes_without(p: &Pending, in_play: bool, may_skip: impl FnOnce() -> bool) -> bool {
+    skips_draw(p.is_async_geometry(), in_play, wait_pipelines(), may_skip)
+}
+
+/// Whether variant `p` is not made and nobody asked for it yet, and its first ask waits for nothing.
+#[inline]
+pub(crate) fn unasked(p: &Pending) -> bool {
+    p.made.get().is_none() && p.asked.load(Ordering::Relaxed) == u64::MAX && !p.lasting() && !quad_variant_waits()
 }
 
 /// Whether the making of `p` ended without a host pipeline.
@@ -4467,12 +4541,43 @@ fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
     })
 }
 
+/// Alpha prepass pixel shader (`PS_AlphaPrepass`) of car lamp lenses: with it head and tail
+/// lamps are reported to sparkle like TV static on AMD cards. Other programs draw the lens
+/// itself, which stays. Left out on AMD GPUs unless `LEONIDA_AMD_LENS_PREPASS` is `1`. Not
+/// tried on a Radeon here. (Origin: `native/NOTICE.md`.)
+const AMD_LENS_PREPASS: &str = "3f1c61d954b46f31";
+
+/// Whether the lamp lens prepass is left out on a card that is AMD's (`amd`) or not,
+/// `LEONIDA_AMD_LENS_PREPASS` saying `asked`.
+fn lens_left_out_on(amd: bool, asked: Option<bool>) -> bool {
+    amd && asked != Some(true)
+}
+
+fn amd_lens_left_out(shaders: &[Arc<Shader>]) -> bool {
+    if !shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_LENS_PREPASS)) {
+        return false;
+    }
+    static LEFT_OUT: OnceLock<bool> = OnceLock::new();
+    *LEFT_OUT.get_or_init(|| {
+        let amd = crate::host::host().is_some_and(|h| h.is_amd());
+        let asked = leonida_shader::emit::amd::switch_word(std::env::var("LEONIDA_AMD_LENS_PREPASS").ok().as_deref());
+        let left_out = lens_left_out_on(amd, asked);
+        if amd {
+            tracing::info!(?asked, left_out, "AMD card: the lamp lens prepass");
+        }
+        left_out
+    })
+}
+
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in LEONIDA_LEAVE_OUT");
     }
     if amd_glass_left_out(shaders) {
         return Some("AMD amdxc64 breakable-glass prepass crash workaround (LEONIDA_AMD_GLASS_PREPASS=1 keeps it)");
+    }
+    if amd_lens_left_out(shaders) {
+        return Some("sparkling car lamps on AMD cards (LEONIDA_AMD_LENS_PREPASS=1 keeps it)");
     }
     None
 }
@@ -4514,6 +4619,13 @@ mod tests {
                 assert!(!glass_left_out_on(false, good, asked));
             }
         }
+    }
+
+    /// The lamp lens prepass is left out on AMD cards alone, unless the switch keeps it.
+    #[test]
+    fn the_lamp_lens_prepass_is_left_out_on_amd_cards_unless_kept() {
+        assert_eq!([None, Some(false), Some(true)].map(|asked| lens_left_out_on(true, asked)), [true, true, false]);
+        assert_eq!([None, Some(false), Some(true)].map(|asked| lens_left_out_on(false, asked)), [false; 3]);
     }
 
     #[test]
@@ -5883,21 +5995,25 @@ mod tests {
 
     /// A graphics state: the depth test on or off, a depth format or none, and `targets` colour targets, all
     /// written.
-    fn state(depth_test: bool, depth_format: bool, targets: u32) -> GraphicsState {
-        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN};
-        let mut g = GraphicsState::default();
-        g.depth.DepthEnable = depth_test.into();
-        g.depth_format = if depth_format { DXGI_FORMAT_D32_FLOAT } else { DXGI_FORMAT_UNKNOWN };
-        g.targets.NumRenderTargets = targets;
-        for f in g.targets.RTFormats.iter_mut().take(targets as usize) {
-            *f = DXGI_FORMAT_R8G8B8A8_UNORM;
-        }
-        g
-    }
+    use super::state_for_a_test as state;
 
     /// A graphics pipeline of a vertex and a pixel shader (`pixel` its hash) with the state `g`.
     fn graphics(pixel: &str, g: GraphicsState) -> Arc<Pending> {
         Arc::new(Pending::new(vec![shader("vertex", "v"), shader("pixel", pixel)], Some(Arc::new(g))))
+    }
+
+    #[test]
+    fn the_nearer_pixel_wins_with_less_or_less_equal_and_a_depth_test() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let of = |test: bool, func| {
+            let mut g = state(test, true, 0);
+            g.depth.DepthFunc = func;
+            nearer_wins(&graphics("p", g))
+        };
+        assert!(of(true, D3D12_COMPARISON_FUNC_LESS) && of(true, D3D12_COMPARISON_FUNC_LESS_EQUAL));
+        assert!(!of(true, D3D12_COMPARISON_FUNC_ALWAYS) && !of(true, D3D12_COMPARISON_FUNC_GREATER_EQUAL));
+        assert!(!of(false, D3D12_COMPARISON_FUNC_LESS), "no depth test");
+        assert!(!nearer_wins(&Pending::new(Vec::new(), None)), "a pipeline of no graphics state");
     }
 
     /// Depth-tested geometry is drawn into colour targets it writes, with a depth format; a pass with no colour
@@ -5934,6 +6050,23 @@ mod tests {
         past.blend.IndependentBlendEnable = true.into();
         past.blend.RenderTarget[0].RenderTargetWriteMask = 0;
         assert!(!past.is_depth_tested_geometry());
+    }
+
+    /// The first ask for such a variant waits for it, as ever: put off, its base would be drawn once, for good.
+    #[test]
+    fn a_variant_of_what_is_drawn_once_is_not_asked_for_later() {
+        let [baked, plain] = [crate::draw::BAKE_PIXEL_SHADERS[0], "p"].map(|p| Pending::quad_of(&graphics(p, state(true, true, 1))));
+        assert!(!unasked(&baked) && unasked(&plain));
+    }
+
+    /// In play, at the render size, geometry alone.
+    #[test]
+    fn a_draw_goes_without_its_pipeline_in_play_only_and_not_a_shadow() {
+        let (geometry, shadow) = (graphics("p", state(true, true, 1)), graphics("p", state(true, true, 0)));
+        assert!(goes_without(&geometry, true, || true));
+        assert!(!goes_without(&geometry, false, || true), "a loading");
+        assert!(!goes_without(&geometry, true, || false), "a probe, a portrait");
+        assert!(!goes_without(&shadow, true, || true));
     }
 
     /// Geometry is not waited for in play; a shadow pass, a full-screen one, a compute pipeline, a bake (whose

@@ -12,7 +12,7 @@ use super::super::pipelines::Pipelines;
 use super::super::pipelines::tests::compiled;
 use super::super::records::Says;
 use super::super::resources::tests as api;
-use super::super::testgpu::Gpu;
+use super::super::testgpu::{Gpu, committed};
 use super::super::textures::{DEPTH, TARGET, UNORDERED};
 use super::*;
 
@@ -137,7 +137,15 @@ fn in_a_context(at: usize) -> usize {
     at
 }
 
+thread_local! {
+    /// The engine has no list for this thread.
+    static NO_LIST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn takes(b: usize, of: usize) {
+    if NO_LIST.get() {
+        return;
+    }
     let ctx = context_of(b, of);
     // SAFETY: a context of these tests, and its block.
     unsafe {
@@ -745,7 +753,12 @@ fn the_card_notes_which_program_a_list_is_at() {
     if ran {
         assert!(stood::tests::all_came_to_their_last_program() > 0);
         let told = stood::told();
-        assert!(told.ends_with(", begun and not finished 0, and not begun 0: it was not at our work"), "{told}");
+        assert!(told.contains(", begun and not finished 0, and not begun 0: it was not at our work"), "{told}");
+        // (Behind that the lists without programs of the game's, if there were any on this thread: the card is through with them as well.)
+        assert!(!told.contains("BEGUN AND NOT FINISHED") && !told.contains(" not begun;") && !told.ends_with(" not begun"), "{told}");
+        // A game that has stood still for half a minute has the same in its report, though its card is there.
+        let far = crate::render::how_far();
+        assert!(far.contains(&told), "{far}");
     }
 }
 
@@ -963,6 +976,57 @@ fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
     d.r.frame();
     d.quiet();
     true
+}
+
+/// Double glass is looked for in the table of the very dispatch that chooses its rays, which comes behind one with another table. (It once was looked for in
+/// that one's, and so never found.)
+#[test]
+fn double_glass_is_found_in_the_table_of_its_own_dispatch() {
+    use super::super::smooth::tests as glass;
+    let _one = super::super::smooth::held(&glass::ONE);
+    const CHOOSES: u64 = 0xd2b1_69b8_2f67_ec5b;
+    let Some(code) = compiled("cs_6_0", "RWByteAddressBuffer o : register(u4, space1); [numthreads(1, 1, 1)] void main() { o.Store(0, 7); }") else { return };
+    let data = || Data { roots: [vec![], vec![], vec![ROOT_UAV]], ..Data::of(COMPUTE) }.written();
+    let objects = [0xc0de, CHOOSES].map(|hash| Object { programs: vec![(5, hash)], parts: vec![] });
+    let Some(mut d) = Desk::new("double-glass", &[0xc0de, CHOOSES].map(|hash| (hash, 3, 0, data(), code.clone())), &objects) else { return };
+    let shape = glass::LAYER_OF_GLASS;
+    let api = api::plain(shape, 0);
+    let layer = d.r.textures.of(api, &shape).expect("the layer");
+    d.r.views.own(40, api, &shape, None, false);
+    put(d.record(40), super::super::records::of_object(false, Name::of(api), None, 40).expect("a record"));
+    // (The first has a small table with nothing of ours in it; the other's is as long as the one every program can read, up to the glass.)
+    let tables = [d.layout(1, &[(6, 0)], &[], &[]), d.layout(118, &[(3, 117)], &[], &[])];
+    let programs = [(tables[0], 1usize), (tables[1], 2)].map(|(table, object)| {
+        let p = d.m.take(0x130);
+        put(p + 0xe8, table);
+        put(p + 0x108, [TABLE_A, 0xff, 0xff, 0xff]);
+        put(p + 0x112, [ROOT_UAV, 1]);
+        put(p + 0x120, object);
+        p
+    });
+    d.bind(0, 3, d.record(40));
+    d.set(Pipe::Compute.values().3, RESULTS);
+    glass::no_glass_yet();
+    // (The first frame only finds that there is some.)
+    for frame in 0..2 {
+        glass::draw_glass(&d.gpu, &layer, &glass::two_panes);
+        for program in programs {
+            d.set(at::PROGRAM, program);
+            d.raise(engine::table_bits(0));
+            // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+            unsafe { d.rec.dispatch([1, 1, 1], None) };
+        }
+        assert_eq!(d.results(1), [7], "the engine's own step runs behind it");
+        let mut ways = std::collections::BTreeMap::<u32, usize>::new();
+        glass::glass_drawn(&d.gpu, &layer).iter().for_each(|(way, _)| *ways.entry(way & 0xff_ffff).or_default() += 1);
+        let points: usize = ways.values().sum();
+        // (The points in the picture's corners have none to both sides of them.)
+        let fewer = if ways.len() == 2 { *ways.values().min().unwrap() } else { 0 };
+        assert!(if frame == 0 { fewer * 2 == points } else { fewer <= 4 }, "frame {frame}: {ways:x?} of {points}");
+    }
+    d.rec.segment();
+    d.r.frame();
+    d.quiet();
 }
 
 /// The same program finds its two tables at each other's slots in the same list, though neither table is another one: what was put together
@@ -1910,6 +1974,30 @@ fn clears_copies_and_queries_do_what_the_engine_asks() {
     assert_eq!(d.count(|c| &c.copies), 13, "{}", d.r.line());
     d.rec.segment();
     d.quiet();
+}
+
+/// A vertex buffer where nobody has put any memory: the draw is told of one with nothing in it, in its place among the others, and not of so many bytes
+/// from address 0 on.
+#[test]
+fn a_vertex_buffer_without_memory_has_no_bytes() {
+    let Some(mut d) = Desk::new("nowhere", &[], &[]) else { return };
+    let of = |d: &mut Desk, address: u64| d.bytes_object(address, 10, 12);
+    let (good, lost) = (of(&mut d, HIGH), of(&mut d, super::super::space::SPAN));
+    d.set(at::VERTEX, [good, lost, good]);
+    d.set(at::VERTEX_COUNT, 3u32);
+    d.set(at::VERTEX_PLACE, [12u64, 12, 0x18 << 32 | 12]);
+    // SAFETY: the context is the test's own, and this is its thread. Nothing is drawn with what is set.
+    unsafe {
+        assert!(d.rec.begin());
+        let list = d.rec.list();
+        d.rec.vertex_buffers(&list);
+    }
+    let views: Vec<_> = d.rec.vertices.iter().map(|v| (v.BufferLocation, v.SizeInBytes, v.StrideInBytes)).collect();
+    // (16: `Desk::bytes_object` makes objects whose bytes begin that far behind their resource.)
+    let at = d.r.space.va(HIGH + 16);
+    assert!(at != 0);
+    assert_eq!(views, [(at, 120, 12), (0, 0, 0), (at + 0x18, 96, 12)]);
+    assert_eq!(d.r.whys.lock().unwrap().get("a vertex buffer without memory"), Some(&1));
 }
 
 /// Frames of a loading screen go by while another thread fills a list: what that may read stays until the card is through with it.

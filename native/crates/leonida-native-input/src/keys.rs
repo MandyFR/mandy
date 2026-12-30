@@ -16,11 +16,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 /// The mouse's buttons, as virtual keys.
 pub(crate) const MOUSE: Keys = Keys([1 << 1 | 1 << 2 | 1 << 4 | 1 << 5 | 1 << 6, 0, 0, 0]);
 /// The keys the game may be given: of Shift, Ctrl and Alt the side, never the key without one. (Nor those of the program itself: [`set_ours`].)
+/// And none of those Windows names after a pad's buttons (0xC3 to 0xDA, and 0x88 to 0x8F for moving in menus): what the pad presses is no keyboard's.
 pub(crate) const GAME_KEYS: Keys = {
     let mut keys = MOUSE;
     let mut vk = 0x08;
     while vk < 0xFF {
-        if !matches!(vk, 0x10..=0x12) {
+        if !matches!(vk, 0x10..=0x12 | 0x88..=0x8F | 0xC3..=0xDA) {
             keys.insert(vk);
         }
         vk += 1;
@@ -38,7 +39,7 @@ pub fn set_ours(keys: &[u8]) {
     OURS.store(bits, Relaxed);
 }
 
-fn games() -> Keys {
+pub(crate) fn games() -> Keys {
     GAME_KEYS.without(Keys([0, OURS.load(Relaxed), 0, 0]))
 }
 
@@ -532,8 +533,20 @@ mod tests {
         for vk in [0, 3, 7, 0x10, 0x11, 0x12, 0x70, 0x72, 0x73, 0x76, 0xFF] {
             assert!(!games().has(vk));
         }
-        assert_eq!(games().iter().count(), 5 + 247 - 7);
+        assert_eq!(games().iter().count(), 5 + 247 - 7 - 32);
         assert!(games().has(0x79) && games().has(0x71));
+    }
+
+    /// With them the prompts went to the keyboard while a pad was played with.
+    #[test]
+    fn a_pads_buttons_are_no_keys() {
+        let pads = || (0x88..=0x8F).chain(0xC3..=0xDA);
+        let mut asked = Asked::NEW;
+        for _ in 0..32 {
+            assert!(asked.down(|vk| pads().any(|pad| pad == vk)).is_empty());
+        }
+        // Their neighbours are: F24, Num Lock, the key above Tab, the two named after a country's keyboard, the bracket.
+        assert!([0x87, 0x90, 0xC0, 0xC1, 0xC2, 0xDB].iter().all(|&vk| games().has(vk)));
     }
 
     #[test]

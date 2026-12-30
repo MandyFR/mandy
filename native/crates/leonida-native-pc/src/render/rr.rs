@@ -687,6 +687,9 @@ pub(super) struct Before<'a> {
     pub(super) view: Option<&'a View>,
     /// What DLSS multiplies the engine's movement by to have pixels.
     pub(super) scale: [f32; 2],
+    /// For rays of our own ([`super::path_tracing::guide`]): by how much the picture is moved, in points, and whether what is near has the larger
+    /// depth.
+    pub(super) traced: Option<([f32; 2], bool)>,
 }
 
 /// Records what makes the guides of what was found, whose textures are at home. The guides are too, before and after. With them: how what is
@@ -751,6 +754,21 @@ pub(super) fn guides(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
         turn(list, reflector, Is::Written, Is::Home);
     }
     guides.iter().for_each(|g| turn(list, g, Is::Written, Is::Home));
+    if let Some((jitter, inverted)) = before.traced
+        && super::path_tracing::on()
+    {
+        super::path_tracing::guide(
+            list,
+            &super::path_tracing::Guide {
+                depth: found.depth.id,
+                reads: [(&found.depth.resource, DXGI_FORMAT(depth as i32)), (&guides[2], FORMATS[2]), (&guides[3], FORMATS[3])],
+                camera: [found.view.of_world(), found.view.projection],
+                size: render,
+                jitter,
+                inverted,
+            },
+        );
+    }
     let guides = guides.clone();
     let motion = if far.is_some() && found.exact { moves(device, list, found, render, before, &guides, behind_glass.as_ref(), all).unwrap_or_else(|why| lacks("how mirrored things move", &why)) } else { None };
     Ok((guides, motion))
@@ -771,7 +789,8 @@ pub(super) fn light(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, co
     }
 }
 
-/// The last of them, behind the others.
+/// The last of them, behind the others. None without the camera of the picture right before this one: told that nothing moved, the library kept every
+/// smooth reflection where it was for a frame, and it jumped with the next. It goes by how far the rays went then.
 #[allow(clippy::too_many_arguments)]
 fn moves(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, found: &Found, render: [u32; 2], before: &Before, guides: &Guides, reflector: Option<&ID3D12Resource>, all: &mut Made) -> Result<Option<ID3D12Resource>, String> {
     if all.motion.is_none() {
@@ -786,8 +805,12 @@ fn moves(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, found: &Found
     let done = motion::record(device, list, &from, &found.view, before.view, before.scale, &to, render);
     turn(list, &to, Is::Written, Is::Home);
     done?;
+    // (Recorded all the same: what stands where now is what the next picture's is held against.)
+    if before.view.is_none() {
+        return Ok(None);
+    }
     has("how mirrored light moves");
-    if found.hits != 0 && before.view.is_some() {
+    if found.hits != 0 {
         has("how mirrored things move by themselves");
     }
     Ok(Some(to))

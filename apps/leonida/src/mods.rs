@@ -707,6 +707,48 @@ mod load_folders_tests {
         assert_eq!(found, [dirs[2].join("vise"), dirs[3].join("vise")]);
     }
 
+    /// A mod that puts rows of its own into the title's menu does not start where that menu is changed already: ours gives way where its file is loaded,
+    /// and nowhere else. (Asked in processes of their own: the folders and the switch are variables.)
+    #[test]
+    fn our_row_gives_way_to_a_mod_with_rows_of_its_own() {
+        const ASKED: &str = "LEONIDA_TEST_MENU_MOD";
+        if std::env::var_os(ASKED).is_some() {
+            println!("the menu is {}'s", fills_the_pause_menu().unwrap_or("nobody"));
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("leonida-menu-mod-{}", std::process::id()));
+        let cases = [
+            ("mods/bbc_mods.dll", "0", "bbc_mods.dll"),
+            ("bin/mods/bbc_mods.dll", "0", "bbc_mods.dll"),
+            ("local/leonida/mods/BBC_Mods.dll", "0", "bbc_mods.dll"),
+            ("bin/bbc_mods.dll", "0", "bbc_mods.dll"),
+            ("mods/vise/vise_core.dll", "0", "vise_core.dll"),
+            // Another mod, one that is switched off, and none are to be loaded.
+            ("mods/trainer.dll", "0", "nobody"),
+            ("mods/bbc_mods.dll.disabled", "0", "nobody"),
+            ("mods/bbc_mods.dll", "1", "nobody"),
+            ("bin/bbc_mods.dll", "1", "nobody"),
+        ];
+        let said = cases.map(|(file, no_mods, _)| {
+            let file = root.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, b"a mod").unwrap();
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "mods::load_folders_tests::our_row_gives_way_to_a_mod_with_rows_of_its_own", "--nocapture"])
+                .env(ASKED, "1")
+                .env("LEONIDA_PROGRAM_DIR", root.join("bin"))
+                .env("LOCALAPPDATA", root.join("local"))
+                .env("LEONIDA_NO_MODS", no_mods)
+                .output()
+                .unwrap();
+            std::fs::remove_dir_all(&root).unwrap();
+            String::from_utf8_lossy(&run.stdout).into_owned()
+        });
+        for ((file, no_mods, whose), said) in cases.into_iter().zip(said) {
+            assert!(said.contains(&format!("the menu is {whose}'s")), "{file}, LEONIDA_NO_MODS={no_mods}: {said}");
+        }
+    }
+
     #[test]
     fn without_a_host_every_dll_and_asi_is_loaded_as_before() {
         let mods = folder(r"C:\Leonida\mods", &["worldsmith.dll", "Trainer.asi"]);

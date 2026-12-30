@@ -14,6 +14,7 @@
   import { choiceLabel } from '../../lib/state/playView'
   import { graphicsPreset } from '../../lib/settings/profile'
   import { renderReport } from './report'
+  import { versionName } from '../../lib/version'
 
   const { commands, settings, setup, motion, prepare, run } = useStores()
   async function openVirage(): Promise<void> {
@@ -77,6 +78,8 @@
   }
 
   let track = $state('virage-reference')
+  /** Which board of PortWatch the track is flown for: its preset says everything else. */
+  let board = $state<'off' | 'series-x' | 'series-s'>('off')
   let repeats = $state(1)
   let warmup = $state(false)
   let uncapped = $state(true)
@@ -190,7 +193,8 @@
         warmup,
         uncapped,
         note: '',
-        variants: $state.snapshot(variants),
+        variants: board === 'off' ? $state.snapshot(variants) : [],
+        portwatch: board === 'off' ? null : board,
       })
     } catch (reason) {
       error = messageOf(reason)
@@ -349,7 +353,11 @@
   function unavailableReason(run: BenchmarkRun): string {
     if (!comparable(run)) return t('benchmark.notComparable')
     if (selected.length >= maxSelection) return t('benchmark.selectionFull')
-    return t(selectedRuns.some((other) => other.trackHash !== run.trackHash) ? 'benchmark.otherTrack' : 'benchmark.otherVersion')
+    return t(
+      selectedRuns.some((other) => other.trackHash !== run.trackHash)
+        ? 'benchmark.otherTrack'
+        : 'benchmark.otherVersion',
+    )
   }
 
   function variantName(index: number): string {
@@ -392,7 +400,7 @@
 
 <div class="head">
   <div class="identity">
-    <button type="button" class="brand" aria-label="VIrage 1.0.0 · GitHub · GPLv3+" onclick={openVirage}>
+    <button type="button" class="brand" aria-label="VIrage 1.0.1 · GitHub · GPLv3+" onclick={openVirage}>
       <img src={virageIcon} alt="" width="58" height="58" />
     </button>
     <div class="title">
@@ -405,7 +413,7 @@
             void openVirage()
           }}
         >
-          VIrage 1.0.0 · The VIrage Team · GPLv3+
+          VIrage 1.0.1 · The VIrage Team · GPLv3+
         </a>
       </p>
     </div>
@@ -427,6 +435,22 @@
     <section class="panel">
       <h2>{t('benchmark.runOptions')}</h2>
       <fieldset disabled={active}>
+        <div class="row">
+          {t('benchmark.portwatchTrack')}
+          <Segmented
+            label={t('benchmark.portwatchTrack')}
+            options={[
+              { value: 'off', label: t('benchmark.portwatchOff') },
+              { value: 'series-x', label: 'Series X' },
+              { value: 'series-s', label: 'Series S' },
+            ]}
+            value={board}
+            onchange={(value) => (board = value as typeof board)}
+          />
+        </div>
+        {#if board !== 'off'}<p>{t('benchmark.portwatchTrackAbout')}</p>{/if}
+      </fieldset>
+      <fieldset disabled={active || board !== 'off'}>
         <div class="row">
           {t('benchmark.track')}
           <Select
@@ -654,10 +678,12 @@
                 <tr class="run-detail" id={`${variantPanelPrefix}-run-${run.id}`}>
                   <td colspan="7">
                     <div class="variant-body">
-                      <p>{run.adapter ?? t('benchmark.unknownAdapter')} · Mandy {run.mandy} · VIrage {run.virage}</p>
+                      <p>
+                        {run.adapter ?? t('benchmark.unknownAdapter')} · Mandy {versionName(run.mandy)} · VIrage {run.virage}
+                      </p>
                       {#if run.duration !== null}<p>{t('benchmark.duration', { seconds: run.duration })}</p>{/if}
                       {#if run.note}<p>{run.note}</p>{/if}
-                      {#if run.message}<p class="error">{run.message}</p>{/if}
+                      {#if run.message}<p class:error={run.status !== 'complete'}>{run.message}</p>{/if}
                       <dl>
                         {#each savedFields as [key, label] (key)}
                           <dt>{t(label)}</dt>

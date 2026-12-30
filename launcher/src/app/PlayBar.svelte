@@ -10,6 +10,7 @@
   import RunNotice from '../pages/play/RunNotice.svelte'
   import NativeBadge from './NativeBadge.svelte'
   import StatusChip from './StatusChip.svelte'
+  import { versionName } from '../lib/version'
 
   /**
    * PLAY at the foot of every page but PLAY itself, with the state of the game and what it starts with. The button is the
@@ -26,7 +27,7 @@
       t(profile ? PROFILE_LABEL[profile] : 'settings.profile.custom'),
       presetLabel(graphicsPreset(launch, settings.values)),
       launch.resolution === 'default' ? t('playbar.resolution.default') : launch.resolution.replace('x', ' × '),
-      `v${stores.version}`,
+      `v${versionName(stores.version)}`,
     ].join(' · ')
   })
 

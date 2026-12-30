@@ -22,6 +22,7 @@ use windows::core::Interface;
 use super::carry::Carrier;
 use super::mirror::Mirror;
 use super::queues::Queue;
+use super::stood::soon;
 use crate::d3d::err;
 use crate::engine::order::above_the_rest;
 
@@ -510,6 +511,26 @@ impl Mapper {
         unsafe { queue.Wait(&self.fence, n) }.map_err(err("a wait for mappings"))
     }
 
+    /// Whether lists may stand for want of what is asked for here, for a game that stands still. (Nobody is waited for.)
+    pub(super) fn how_far(&self) -> String {
+        let far = |what: &str, asked: u64, there: u64| match there >= asked {
+            true => format!("{what}: all it was asked for is there"),
+            false => format!("{what}: asked for {asked} times, there after {there} of them: lists given since then wait for it"),
+        };
+        // (A queue may wait for what our thread has not handed over yet ([`Self::hurried`]): so it is what was asked for that counts, not what was handed over.)
+        let (there, handed_over) = (self.done(), self.told.load(Acquire));
+        let what = "memory behind addresses";
+        let mapped = match soon(&self.pending).map(|p| p.value - u64::from(p.rows.is_empty())) {
+            None => format!("{what}: how often it was asked for is not said, another thread has the books; it is there after {there} times"),
+            Some(asked) if there < asked && handed_over < asked => format!("{}; our own thread has handed over {handed_over} of them", far(what, asked, there)),
+            Some(asked) => far(what, asked, there),
+        };
+        self.carrier.as_ref().map_or_else(|| mapped.clone(), |c| {
+            let [asked, there] = c.how_far();
+            format!("{mapped}; {}", far("copies of what the processor wrote", asked, there))
+        })
+    }
+
     pub(crate) fn line(&self) -> String {
         let n = |v: &AtomicU64| v.load(Relaxed);
         format!("mappings: {} rows in {} calls behind {} signals; a queue waited for them {} times", n(&self.asked), n(&self.calls), n(&self.told), n(&self.waits))
@@ -535,6 +556,38 @@ pub(super) mod tests {
         for m in all.iter().filter(|(d, _)| *d == device.as_raw() as usize).filter_map(|(_, m)| m.upgrade()) {
             m.before(queue).expect("a wait");
         }
+    }
+
+    /// Lists wait for the memory behind the addresses they use. Whether that is what holds them up is told, also while a thread stands with the books.
+    #[test]
+    fn what_the_card_has_not_mapped_yet_is_said() {
+        let Some(gpu) = Gpu::get() else { return };
+        let m = Mapper::new(&gpu.device).unwrap();
+        assert_eq!(m.how_far(), "memory behind addresses: all it was asked for is there");
+        // SAFETY: a fence and a queue of one device; the queue waits until the processor says so.
+        let gate = unsafe {
+            let gate: ID3D12Fence = gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            m.queue.Wait(&gate, 1).unwrap();
+            m.queue.Signal(&m.fence, 7).unwrap();
+            gate
+        };
+        m.pending().value = 8;
+        // A queue may wait for what our own thread has not given the card yet: it stands in the driver, say.
+        m.told.store(6, Release);
+        let ours = "memory behind addresses: asked for 7 times, there after 0 of them: lists given since then wait for it; our own thread has handed over 6 of them";
+        let said = [m.how_far()];
+        m.told.store(7, Release);
+        let card = "memory behind addresses: asked for 7 times, there after 0 of them: lists given since then wait for it";
+        let said = [said[0].clone(), m.how_far()];
+        let books = m.pending();
+        let not_said = std::thread::scope(|s| s.spawn(|| m.how_far()).join().unwrap());
+        drop(books);
+        // SAFETY: ours.
+        unsafe { gate.Signal(1) }.unwrap();
+        m.settle();
+        assert_eq!(said, [ours, card]);
+        assert_eq!(not_said, "memory behind addresses: how often it was asked for is not said, another thread has the books; it is there after 0 times");
+        assert_eq!(m.how_far(), "memory behind addresses: all it was asked for is there");
     }
 
     #[test]

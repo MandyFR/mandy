@@ -181,7 +181,7 @@ mod tests {
         let mandy = "\u{FEFF}; mine\n[keys]\nsprint = LShift ; run\nmelee = Mouse4\nenter_vehicle=G\nPAUSE = P\nshoot_key = X\ncover = none\nhorn = nonsense\n\
             sensitivity = 2\ninvert_y = 1\nkeyboard_driving = 0\nvehicle_auto_center = 0\nwalk = LAlt\nwalk_scale = 0.3\n";
         let (text, _) = taken_over(mandy, USUAL);
-        assert_eq!(["A", "X", "Y", "Menu", "RT", "RB", "Walk"].map(|n| line(&text, n)), ["LShift, Enter", "Space, Mouse4", "G", "Esc, P, M", "Mouse1, X", "none", "LAlt"]);
+        assert_eq!(["A", "X", "Y", "Menu", "RT", "RB", "Walk"].map(|n| line(&text, n)), ["LShift, Enter", "Space, Mouse4", "G", "Esc, P, M", "Mouse1, X", "Mouse5", "LAlt"], "no line has Mouse5, which takes cover by itself");
         assert_eq!(["Horn", "MoveUp", "B"].map(|n| line(&text, n)), ["N", "W", "R, Backspace"], "what it does not say, or not so that it is known");
         assert_eq!(["AimSensitivity", "InvertY", "KeyboardDriving", "VehicleAutoCenter", "AutoPadLayout", "WalkScale"].map(|n| line(&text, n)), ["0.00300", "1", "0", "off", "0", "0.3"]);
         assert_eq!(text.lines().count(), USUAL.lines().count() + 1, "WalkScale has no line in the usual file");
@@ -199,12 +199,40 @@ mod tests {
         assert_eq!(taken_over(whole, &text), (text.clone(), 0));
     }
 
+    /// What `bindings.ini` said of the aircraft goes with the first start, as all its keys do: one set of keys flies and not two. The rest of the file stays.
+    #[test]
+    fn nothing_that_flies_is_left_in_bindings_ini() {
+        let old = "# mine\nMoveUp = Z\nAircraftPitchForward = O\nAircraftPitchBack = N\nYawLeft = J\nLandingGear = P\nInvertY = 1\n";
+        let whole = "profile = custom\nmove_up = W\nflight_pitch_down = W, Num8\nflight_pitch_up = S, Num5\nflight_yaw_left = Q, Num7\nflight_gear = G\n";
+        let (text, _) = taken_over(whole, &with_lines(old, crate::layouts::Layout::Usual.lines()));
+        assert_eq!(["AircraftPitchForward", "AircraftPitchBack", "AircraftYawLeft", "AircraftYawRight", "AircraftGear"].map(|n| line(&text, n)), ["none"; 5]);
+        assert_eq!((line(&text, "MoveUp"), line(&text, "InvertY")), ("W", "1"));
+        assert!(text.starts_with("# mine\n") && !text.contains("YawLeft = J") && !text.contains("LandingGear"), "{text}");
+    }
+
     #[test]
     fn mandys_own_layout_changes_nothing_but_what_the_player_did() {
         let (text, changed) = taken_over("profile = mandy\nlook_behind = Mouse3\nfocus = none\nsprint = SHIFT\n", USUAL);
         assert_eq!((text.as_str(), changed), (USUAL, 0));
         let (text, changed) = taken_over("profile = mandy\ncover = Mouse5\n", USUAL);
         assert_eq!((line(&text, "RB"), line(&text, "AutoPadLayout"), changed), ("Mouse5", "0", 2));
+    }
+
+    /// `[` and `]` set the mouse's speed and F8 the vehicle's camera: the lines asked to be kept say at the next start what the keys left.
+    #[test]
+    fn what_a_live_key_set_is_so_at_the_next_start() {
+        let started = |asked: crate::Asked| {
+            let crate::Asked::Keep(line, value) = asked else { panic!("{asked:?}") };
+            taken_over(&format!("profile = classic\nsensitivity = 1\nvehicle_auto_center = auto\n{line} = {value}\n"), USUAL).0
+        };
+        for rad in [0.0015f32, 0.001725, 0.0015 / 1.15, 0.00012, 0.02] {
+            let after: f32 = line(&started(crate::mnk::kept_sensitivity(rad)), "AimSensitivity").parse().unwrap();
+            assert!((after / rad - 1.0).abs() < 0.05, "{rad} is {after}");
+        }
+        use crate::vehicle::AutoCenterMode;
+        for (mode, said) in [(AutoCenterMode::On, "on"), (AutoCenterMode::Auto, "auto"), (AutoCenterMode::Off, "off")] {
+            assert_eq!(line(&started(crate::mnk::kept_auto_center(mode)), "VehicleAutoCenter"), said);
+        }
     }
 
     #[test]

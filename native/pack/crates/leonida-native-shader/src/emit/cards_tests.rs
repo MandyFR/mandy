@@ -118,6 +118,14 @@ fn count(ops: &[String], what: &str) -> usize {
     ops.iter().filter(|o| o.contains(what)).count()
 }
 
+/// The pack asks this and nothing else for the form that keeps rays without a place, a way or sound ends from the card.
+#[test]
+fn an_intel_card_is_given_sound_rays_alone() {
+    if std::env::var_os("LEONIDA_NATIVE_SHADER_RAY_SOUND").is_none() {
+        assert!(on(true, None, super::ray_sound) && !on(false, None, super::ray_sound));
+    }
+}
+
 /// No lane asks its quad on an Intel card. Where the quad is read behind the kill none leaves before that; else the killed ones leave.
 #[test]
 fn killed_lanes_do_not_ask_their_quad_on_an_intel_card() {

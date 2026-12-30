@@ -18,6 +18,9 @@
 //! * [`hooks`]: the engine's functions that all this takes the place of, [`on256`]: numbers changed in others; [`start`]: how it gets there. [`sheet`]: what is in our textures,
 //!   [`listing`]: what was drawn, [`figures`]: what the player's panel shows of it, [`crash`]: what the card was at when it stopped, [`driver`]: what the driver does about pipelines,
 //!   [`broken`]: those its compiler crashes on.
+/// What the card can do, in one line for the log: the usual engine's own look at it.
+#[path = "../../../../../crates/leonida-gpu/src/abilities.rs"]
+mod abilities;
 pub(crate) mod advisor;
 mod ahead;
 mod alike;
@@ -26,10 +29,12 @@ mod arrived;
 pub mod bindings;
 mod broken;
 pub(crate) mod buffers;
+pub(crate) mod busy;
 mod cached;
 mod carry;
 pub(crate) mod canvas;
 mod card;
+mod clean;
 pub(crate) mod clock;
 pub(crate) mod compiled;
 mod crash;
@@ -88,6 +93,7 @@ pub(crate) mod kept;
 pub(crate) mod labels;
 pub(crate) mod laid;
 mod lead;
+mod leave_out;
 mod lend;
 pub(crate) mod light;
 mod layouts;
@@ -109,6 +115,7 @@ mod pace;
 pub(crate) use pace::{even_line, keep_even};
 pub(crate) use tick::has_room;
 mod passes;
+pub(crate) mod path_tracing;
 pub mod pictures;
 mod present;
 mod listing;
@@ -151,6 +158,7 @@ mod strangers;
 pub(crate) mod strayed;
 pub(crate) mod streamline;
 mod stretch;
+mod stuck;
 pub(crate) mod submit;
 pub(crate) mod targets;
 mod targets_ahead;
@@ -241,9 +249,15 @@ pub(crate) fn pictures_given_up() -> u64 {
     hooks::pictures_given_up()
 }
 
-/// How far the card has come with what it was given, for a game that stands still.
+/// How far the card has come with what it was given, for a game that stands still: in which of our lists it is and at which program, and how many
+/// instances for rays had nothing in them.
 pub(crate) fn how_far() -> String {
-    hooks::how_far().unwrap_or_else(|| "the card has been given nothing".into())
+    hooks::how_far().unwrap_or_else(|| "the card has been given nothing".into()) + card::where_it_stops() + &stood::told() + &rays::told()
+}
+
+/// What the game has of the card's memory and what Windows gives it, for the same. (Windows is asked, and may stand as well.)
+pub(crate) fn how_full() -> Option<String> {
+    card::memory().map(card::memory_line)
 }
 
 /// How many bytes of memory the card has (0: there is no card yet).

@@ -140,7 +140,8 @@ Measured on the Mac above unless it says otherwise.
   smallest gaps where they would not fit, and where that is not enough leave out the clip distances that never clip. 67 of 8,765 mesh programs do not fit even so, and are not
   made. None of them was asked for on that tour; with the order alone it was 6 pairs of a mesh and a pixel program, and 33,305 draws were left out.
 * **A structure for rays cannot be built in a reserved buffer**: D3DMetal dies of it ("Structures for rays" in PC_RENDER.md). In one with memory of its own, rays
-  hit what they should in the tests, and light the shade in play. The first start with them stands still while their programs are compiled, once for 130 s: that is no
+  hit what they should in the tests, and light the shade in play. With ray tracing off none are built but the two with nothing in them, one of which has a triangle: those have
+  memory of their own. The first start with them stands still while their programs are compiled, once for 130 s: that is no
   stuck card (it is at rest), and the next start has them.
 * **The card's memory is the Mac's**, and D3DMetal's figure for it (28 GiB of 36) counts neither the game's own memory nor other programs. Going by it the engine kept textures
   nobody showed any more: 14,725 MiB on the card at the end of that tour, more than ever before, and 4,882 MiB of the Mac free. Now it goes by what is free of the Mac as well, and gives

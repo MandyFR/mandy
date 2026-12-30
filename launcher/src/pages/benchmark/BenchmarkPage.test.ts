@@ -2,7 +2,7 @@ import { render, screen, waitFor } from '@testing-library/svelte'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import App from '../../app/App.svelte'
-import type { BenchmarkRun } from '../../lib/backend/types'
+import type { BenchmarkRequest, BenchmarkRun } from '../../lib/backend/types'
 import { i18n } from '../../lib/i18n/index.svelte'
 import { testBackend } from '../../lib/state/fixtures/testBackend'
 import type { MotionEnv } from '../../lib/state/motion.svelte'
@@ -111,4 +111,28 @@ test('a run that failed has nothing to save', async () => {
 test('a run of an older VIrage has nothing to save', async () => {
   await details(run({ virage: '0.7.2', percentiles: null }))
   expect(screen.queryByRole('button', { name: 'Save for PortWatch' })).toBeNull()
+})
+
+test('the PortWatch track takes the place of every other option', async () => {
+  const start = vi.fn((_config: unknown, _request: BenchmarkRequest) => Promise.resolve())
+  const backend = testBackend({
+    commands: {
+      benchmarkHistory: () => Promise.resolve({ active: false, runs: [] }),
+      startBenchmark: start,
+    },
+  })
+  render(App, { backend: backend.backend, motionEnv: env })
+  await screen.findByRole('tablist')
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole('tab', { name: 'Benchmark' }))
+  const button = await screen.findByRole('button', { name: 'Start benchmark' })
+  await waitFor(() => expect(button).toBeEnabled())
+  await user.click(button)
+  expect(start.mock.lastCall?.[1].portwatch).toBeNull()
+  await user.click(await screen.findByText('Series X', { selector: 'label *, button, button *, label' }))
+  expect(screen.getByText(/Seven passes in one game/)).toBeInTheDocument()
+  expect(screen.getByRole('switch', { name: 'Unlimited FPS' })).toBeDisabled()
+  await user.click(await screen.findByRole('button', { name: 'Start benchmark' }))
+  await waitFor(() => expect(start).toHaveBeenCalledTimes(2))
+  expect(start.mock.lastCall?.[1]).toMatchObject({ portwatch: 'series-x', variants: [] })
 })

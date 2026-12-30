@@ -47,9 +47,15 @@ void take(uint3 id : SV_DispatchThreadID) {
     }
 }
 
+// Whether rays look for an instance at all, by the word with their mask above its number. Those with nothing in them (rays.hlsl, `instances`) they do not; there
+// may be many, and all name the same structure.
+bool is_seen(uint word) {
+    return word >> 24 != 0;
+}
+
 float distance_to(uint2 blas, float3 at, uint other) {
     uint4 name = before.Load4(16 + 64 * other + 48);
-    if (any(name.zw != blas)) {
+    if (!is_seen(name.x) || any(name.zw != blas)) {
         return REACH;
     }
     float3 was = float3(asfloat(before.Load(16 + 64 * other + 12)), asfloat(before.Load(16 + 64 * other + 28)),
@@ -67,11 +73,12 @@ void ask(uint3 id : SV_DispatchThreadID) {
         return;
     }
     uint at = 16 + 64 * id.x;
-    uint2 blas = now.Load4(at + 48).zw;
+    uint4 name = now.Load4(at + 48);
+    uint2 blas = name.zw;
     float3 place = float3(asfloat(now.Load(at + 12)), asfloat(now.Load(at + 28)), asfloat(now.Load(at + 44)));
     float best = REACH;
     uint found = MOST;
-    if (count_or_history != 0 && old.y != head.y && any(blas != 0)) {
+    if (count_or_history != 0 && old.y != head.y && is_seen(name.x)) {
         uint last = min(old.x, MOST);
         int first = max(0, int(id.x) - NEAR);
         int end = min(int(last), int(id.x) + NEAR + 1);
@@ -159,10 +166,10 @@ void keep(uint3 id : SV_DispatchThreadID) {
     for (uint part = 0; part < 64; part += 16) {
         before.Store4(at + part, now.Load4(at + part));
     }
-    uint2 blas = now.Load4(at + 48).zw;
-    if (any(blas != 0)) {
+    uint4 name = now.Load4(at + 48);
+    if (is_seen(name.x)) {
         uint prev;
-        pairs.InterlockedExchange(HEADS + 4 * blas_bucket(blas), id.x + 1, prev);
+        pairs.InterlockedExchange(HEADS + 4 * blas_bucket(name.zw), id.x + 1, prev);
         pairs.Store(NEXT + 4 * id.x, prev);
     }
 }

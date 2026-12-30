@@ -10,15 +10,88 @@ pub(crate) fn err(what: &str) -> impl FnOnce(windows::core::Error) -> String + '
 pub(crate) mod tests {
     use std::mem::ManuallyDrop;
 
-    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_12_0};
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
-    use windows::core::Interface;
+    use windows::core::{IUnknown, Interface, PCSTR, s};
 
     use super::err;
 
-    fn debugged() -> bool {
-        std::env::var_os("LEONIDA_NATIVE_D3D_DEBUG").is_some()
+    /// `LEONIDA_NATIVE_D3D_DEBUG`: 1 has Direct3D's debug layer watch the tests' devices, `gpu` what programs do on the card too (many times slower).
+    pub(crate) fn debugged() -> bool {
+        std::env::var("LEONIDA_NATIVE_D3D_DEBUG").is_ok_and(|v| !matches!(v.trim(), "" | "0"))
+    }
+
+    /// `LEONIDA_NATIVE_TEST_RUNTIME`: a folder with Microsoft's `D3D12Core.dll`, as players have it beside the game. The tests' devices are of that one then, not of
+    /// the one Windows has, which may be older. For its debug layer `d3d12SDKLayers.dll` of the same version belongs there too, and that wants `DXGIDebug.dll`,
+    /// which comes with Windows' "Graphics Tools" alone: without that one there is no layer, whatever the folder has.
+    /// (Not by two exports of the test program, as the game's has them: with those and no such folder there is no device at all.)
+    fn runtime() -> Option<&'static str> {
+        static ASKED: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| std::env::var("LEONIDA_NATIVE_TEST_RUNTIME").ok().filter(|v| !v.is_empty()));
+        ASKED.as_deref()
+    }
+
+    /// Has the process take the runtime in `folder` for every device, before it has one. (Not a device of that runtime's own factory each time: those are new
+    /// ones, and what the renderer made with a card's device it keeps for the process.) The run says which one it has, once: without that line it is Windows'.
+    fn takes(folder: &str) -> windows::core::Result<()> {
+        use std::io::Write;
+
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        // (Whole: Windows and Direct3D look for the rest of a name in different places.)
+        let folder = std::path::absolute(folder).expect("a folder's name");
+        let folder = format!("{}\\", folder.to_str().expect("a folder's name in letters").trim_end_matches('\\'));
+        // SAFETY: the library says its own version in a word it exports; plain creations, with texts that live for the calls.
+        unsafe {
+            let core = LoadLibraryW(&windows::core::HSTRING::from(format!("{folder}D3D12Core.dll")))?;
+            let version = GetProcAddress(core, s!("D3D12SDKVersion")).ok_or_else(windows::core::Error::from_thread)? as *const u32;
+            let mut all: Option<ID3D12SDKConfiguration1> = None;
+            D3D12GetInterface(&CLSID_D3D12SDKConfiguration, &mut all)?;
+            let named = std::ffi::CString::new(folder.as_str()).expect("a folder's name");
+            let factory: ID3D12DeviceFactory = all.expect("just made").CreateDeviceFactory(version.read(), PCSTR(named.as_ptr().cast()))?;
+            factory.ApplyToGlobalState()?;
+            let _ = writeln!(std::io::stderr(), "NOTE: the tests' devices are of Direct3D {} in {folder}", version.read());
+        }
+        Ok(())
+    }
+
+    /// What Direct3D says where it has no debug layer.
+    static LACKS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+    /// The debug layer is turned on, if there is one.
+    fn watch(debug: windows::core::Result<ID3D12Debug>) {
+        let debug = match debug {
+            Ok(debug) => debug,
+            Err(why) => {
+                let _ = LACKS.set(why.to_string());
+                return unwatched();
+            }
+        };
+        // SAFETY: before the device it is for.
+        unsafe {
+            debug.EnableDebugLayer();
+            if std::env::var("LEONIDA_NATIVE_D3D_DEBUG").is_ok_and(|v| v.trim() == "gpu") {
+                debug.cast::<ID3D12Debug1>().expect("validation on the card's side").SetEnableGPUBasedValidation(true);
+            }
+        }
+    }
+
+    /// Makes a device for a test (`None`: Windows' first card): the runtime and the debug layer are those that were asked for.
+    pub(crate) fn create(card: Option<&IUnknown>, least: D3D_FEATURE_LEVEL) -> windows::core::Result<ID3D12Device> {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            if let Some(folder) = runtime() {
+                takes(folder).expect("LEONIDA_NATIVE_TEST_RUNTIME, and no Direct3D can be taken from there");
+            }
+            if debugged() {
+                let mut debug: Option<ID3D12Debug> = None;
+                // SAFETY: a plain question.
+                watch(unsafe { D3D12GetDebugInterface(&mut debug) }.and_then(|()| debug.ok_or_else(windows::core::Error::empty)));
+            }
+        });
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a plain creation.
+        unsafe { D3D12CreateDevice(card, least, &mut device) }?;
+        device.ok_or_else(windows::core::Error::empty)
     }
 
     fn asked() -> &'static str {
@@ -32,51 +105,69 @@ pub(crate) mod tests {
         asked() == "1"
     }
 
+    /// Whether they were asked to draw at all, wherever.
+    pub(crate) fn may_draw() -> bool {
+        !asked().is_empty()
+    }
+
+    /// Whether they draw on the processor.
+    pub(crate) fn on_software() -> bool {
+        asked() == "software"
+    }
+
+    /// Nobody can say what the debug layer thinks of a device: a test that wants no complaint of it has looked at nothing. Said once a run, for no test is
+    /// red for it. (Not by `eprintln!`: the test program keeps to itself what a green test prints.)
+    pub(crate) fn unwatched() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            use std::io::Write;
+            let why = match (debugged(), runtime()) {
+                (false, _) => "the debug layer is off (LEONIDA_NATIVE_D3D_DEBUG=1 turns it on)".to_owned(),
+                (_, Some(folder)) => format!("no debug layer for the Direct3D in {folder} (d3d12SDKLayers.dll there, and DXGIDebug.dll of Windows' \"Graphics Tools\")"),
+                _ => "no debug layer on this PC (Windows' \"Graphics Tools\")".to_owned(),
+            };
+            let lacks = LACKS.get().map_or(String::new(), |lacks| format!(", {lacks}"));
+            let _ = writeln!(std::io::stderr(), "NOTE: {why}{lacks}: complaints of Direct3D's are not checked in this run");
+        });
+    }
+
     /// The device tests draw with, if there is to be one.
-    pub(crate) fn open(least: windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL) -> Option<ID3D12Device> {
+    pub(crate) fn open(least: D3D_FEATURE_LEVEL) -> Option<ID3D12Device> {
         use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
-        let mut device: Option<ID3D12Device> = None;
         // SAFETY: plain creations.
         unsafe {
             match asked() {
                 // (A test that was asked to use the card and passes without one says nothing is wrong and has looked at nothing.)
-                "1" => D3D12CreateDevice(None, least, &mut device).expect("LEONIDA_NATIVE_TEST_CARD=1, and the card is missing or was lost by a test before"),
+                "1" => Some(create(None, least).expect("LEONIDA_NATIVE_TEST_CARD=1, and the card is missing or was lost by a test before")),
                 "software" => {
+                    crate::render::testgpu::software_turn();
                     let soft: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?.EnumWarpAdapter().ok()?;
-                    D3D12CreateDevice(&soft, least, &mut device).ok()?;
+                    create(Some(&soft.cast().ok()?), least).ok()
                 }
                 // (For what Intel's driver does, on a PC whose first card is another.)
                 "intel" => {
                     let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
                     let its = (0..).map_while(|n| factory.EnumAdapters(n).ok()).find(|a| a.GetDesc().is_ok_and(|d| d.VendorId == 0x8086));
-                    D3D12CreateDevice(&its.expect("a card of Intel's"), least, &mut device).expect("LEONIDA_NATIVE_TEST_CARD=intel, and it makes no device");
+                    let its: IUnknown = its.expect("a card of Intel's").cast().expect("a card");
+                    Some(create(Some(&its), least).expect("LEONIDA_NATIVE_TEST_CARD=intel, and it makes no device"))
                 }
-                _ => return None,
+                _ => None,
             }
         }
-        device
     }
 
     /// A device (the process has one for all tests); `None` on a PC without. With `LEONIDA_NATIVE_D3D_DEBUG=1` the debug layer watches it ([`complaints`]):
     /// run the tests on one thread then, or one hears what another did.
     pub(crate) fn device() -> Option<ID3D12Device> {
-        static DEBUG: std::sync::Once = std::sync::Once::new();
-        DEBUG.call_once(|| {
-            if debugged() {
-                let mut d: Option<ID3D12Debug> = None;
-                // SAFETY: before any device of the process.
-                unsafe {
-                    D3D12GetDebugInterface(&mut d).expect("the debug layer (the Graphics Tools feature of Windows)");
-                    d.expect("the debug layer").EnableDebugLayer();
-                }
-            }
-        });
         open(D3D_FEATURE_LEVEL_12_0)
     }
 
     /// What the debug layer has said against the use of `device` since the last call: its warnings, errors and worse.
     pub(crate) fn complaints(device: &ID3D12Device) -> Vec<String> {
-        let Ok(q) = device.cast::<ID3D12InfoQueue>() else { return Vec::new() };
+        let Ok(q) = device.cast::<ID3D12InfoQueue>() else {
+            unwatched();
+            return Vec::new();
+        };
         let mut all = Vec::new();
         // SAFETY: plain queries; a message is read into memory of the size it asks for.
         unsafe {
@@ -143,12 +234,31 @@ pub(crate) mod tests {
         }
     }
 
+    /// A device of Windows' software card, which every PC has.
+    pub(crate) fn software_device() -> ID3D12Device {
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
+        crate::render::testgpu::software_turn();
+        // SAFETY: plain creations.
+        let soft: IDXGIAdapter1 = unsafe { CreateDXGIFactory1::<IDXGIFactory4>().unwrap().EnumWarpAdapter() }.unwrap();
+        create(Some(&soft.cast().unwrap()), D3D_FEATURE_LEVEL_12_0).unwrap()
+    }
+
+    /// What the renderer made with a card's device it keeps for the process, whoever asked for that device: there may be no second one, whichever runtime it is of.
+    #[test]
+    fn a_card_has_one_device_in_a_process() {
+        let [one, again] = [0, 1].map(|_| software_device());
+        assert_eq!(one.as_raw(), again.as_raw());
+    }
+
+    /// Where the layer is asked for and does not watch (it is missing, or was turned on behind the device), this one is red; the others only have the note.
     #[test]
     fn the_debug_layer_says_what_is_wrong_when_it_is_asked_for() {
-        let Some(device) = device() else { return };
         if !debugged() {
             return;
         }
+        let device = device().unwrap_or_else(software_device);
+        let lacks = LACKS.get().map_or("it was turned on too late", String::as_str);
+        assert!(device.cast::<ID3D12InfoQueue>().is_ok(), "LEONIDA_NATIVE_D3D_DEBUG asks for Direct3D's debug layer, and it does not watch: {lacks}");
         complaints(&device);
         // (A buffer cannot be of a format.)
         let desc = D3D12_RESOURCE_DESC {

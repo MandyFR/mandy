@@ -36,6 +36,7 @@ use super::objects;
 use super::queues::Queue;
 use super::recorder::{Lists, Open};
 use super::slow::{self, On};
+use super::stood::soon;
 use crate::d3d::err;
 
 /// The engine's queues: the one for graphics, four for dispatches alone.
@@ -190,11 +191,48 @@ struct Landing {
     value: u64,
 }
 
+/// A word that a queue was told to wait for, behind so many signals of its own.
+struct Held {
+    behind: u64,
+    address: u64,
+    value: u64,
+    fence: ID3D12Fence,
+}
+
+impl Held {
+    fn is_there(&self) -> bool {
+        // SAFETY: a plain query. (A device that is gone says that everything is.)
+        unsafe { self.fence.GetCompletedValue() >= self.value }
+    }
+}
+
+/// Who has a word say something: one of the queues, behind so many of its signals, or the engine's processor.
+#[derive(Clone, Copy)]
+enum By {
+    Queue(usize, u64),
+    Processor,
+}
+
+/// The last value a word was given, and by whom, where it is on its way.
+struct Comes(u64, By);
+
+impl std::fmt::Display for Comes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.1 {
+            By::Queue(0, n) => write!(f, "the graphics queue writes {} there behind its signal {n}", self.0),
+            By::Queue(which, n) => write!(f, "compute queue {which} writes {} there behind its signal {n}", self.0),
+            By::Processor => write!(f, "the processor has written {} there, and the card is still to hear of it", self.0),
+        }
+    }
+}
+
 /// One of the card's queues.
 struct Card {
     queue: Queue,
     kind: usize,
     done: ID3D12Fence,
+    /// What it may stand at, in its order: those in front that are there are let go when the next one comes.
+    held: Mutex<VecDeque<Held>>,
     going: Mutex<Going>,
     landing: Mutex<VecDeque<Landing>>,
 }
@@ -261,6 +299,12 @@ pub(crate) struct Submission {
     /// See [`has_one_beside`].
     beside: Option<Beside>,
     pub(crate) counts: Counts,
+    /// How far each queue was at the last look, when one of them last came further, and when the card was first seen to be gone ([`Self::now`]; 0: it is there). For the report on
+    /// a lost one, whose fences say that all is done.
+    seen: [AtomicU64; QUEUES],
+    came: AtomicU64,
+    lost: AtomicU64,
+    since: Instant,
 }
 
 impl Submission {
@@ -274,7 +318,7 @@ impl Submission {
         let card = |queue: Queue, kind| -> Result<Card, String> {
             // SAFETY: a plain creation.
             let done = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(err("a fence for our lists"))?;
-            Ok(Card { queue, kind, done, going: Mutex::default(), landing: Mutex::default() })
+            Ok(Card { queue, kind, done, held: Mutex::default(), going: Mutex::default(), landing: Mutex::default() })
         };
         let compute = || card(Queue::of_kind(device, D3D12_COMMAND_LIST_TYPE_COMPUTE).map_err(err("a queue for dispatches"))?, 1);
         let cards = [card(graphics, 0)?, compute()?, compute()?, compute()?, compute()?];
@@ -299,6 +343,10 @@ impl Submission {
             signals: Signals::new(device)?,
             marks: marked.then(|| Marks::new(device)),
             counts: Counts::default(),
+            seen: Default::default(),
+            came: AtomicU64::new(0),
+            lost: AtomicU64::new(0),
+            since: Instant::now(),
         })
     }
 
@@ -350,12 +398,18 @@ impl Submission {
                 Order::Wait { address, value } => {
                     self.flush(which, &mut g);
                     labels::went("waits", which, address, value);
-                    self.signals.wait(&card.queue, address, value);
+                    if let Some(fence) = self.signals.wait(&card.queue, address, value) {
+                        let mut held = lock(&card.held);
+                        while held.front().is_some_and(Held::is_there) {
+                            held.pop_front();
+                        }
+                        held.push_back(Held { behind: g.signalled, address, value, fence });
+                    }
                 }
                 Order::Write { address, value } => {
                     self.flush(which, &mut g);
                     labels::went("writes", which, address, value);
-                    self.signals.write(&card.queue, address, value);
+                    self.signals.write(&card.queue, By::Queue(which, g.signalled), address, value);
                 }
                 Order::Note { address, value } => g.notes.push((address, value)),
             }
@@ -463,14 +517,14 @@ impl Submission {
         self.signals.told(address, value, &self.mapper);
     }
 
-    /// For a game that stands still: to how many of its signals each queue has come, and whether the card is there. (Nobody is waited for: whoever
-    /// stands still may have a lock of ours.)
+    /// For a game that stands still: to how many of its signals each queue has come, what it waits for, and whether the card is there. (Nobody is waited for:
+    /// whoever stands still may have a lock of ours.)
     pub(crate) fn how_far(&self) -> String {
         let queue = |card: &Card| {
             // SAFETY: a plain query.
             let done = unsafe { card.done.GetCompletedValue() };
-            match card.going.try_lock() {
-                Ok(g) => format!("{done} of {}", g.signalled),
+            match card.going.try_lock().map(|g| g.signalled) {
+                Ok(all) => format!("{done} of {all}{}", self.stands(card, done, all)),
                 Err(_) => format!("{done}, and somebody is just handing it work"),
             }
         };
@@ -479,7 +533,11 @@ impl Submission {
         let there = unsafe { self.device.GetDeviceRemovedReason() }.map_or_else(|why| format!("is gone: {why}"), |()| "is there".into());
         let at = |(which, card): (usize, &Card)| super::crash::where_it_is(&self.at_work(card)).map(|at| format!("; queue {which}{at}"));
         let at: String = self.cards.iter().enumerate().filter_map(at).collect();
-        format!("the card {there}, and its queues have come to signal {}{at}", far.join("; "))
+        let given = soon(&self.pairs).map_or_else(
+            || "how many lists are given to no queue yet is not said".to_owned(),
+            |pairs| format!("lists begun and not given to a queue yet: {}", pairs.iter().filter(|p| p.begun && !p.sent).count()),
+        );
+        format!("the card {there}, and its queues have come to signal {}{at}; {given}; {}", far.join("; "), self.mapper.how_far())
     }
 
     /// The lists up to the next signal of a queue, in their order: what it is at is in one of them. (None as well if somebody is just at them.)
@@ -491,14 +549,67 @@ impl Submission {
         next.map_or(Vec::new(), |l| l.ran.iter().map(|&(pair, _)| pairs[pair].list.as_raw() as usize).collect())
     }
 
+    /// For the report on a lost card, whose fences say that all is done: how far its queues were when they were looked at last.
+    pub(crate) fn before_the_loss(&self) -> String {
+        let lost = self.lost.load(Relaxed);
+        // SAFETY: a plain query.
+        if lost == 0 && unsafe { self.device.GetDeviceRemovedReason() }.is_ok() {
+            return String::new();
+        }
+        let ago = (if lost == 0 { self.now() } else { lost }).saturating_sub(self.came.load(Relaxed)) / 1000;
+        let queue = |(card, seen): (&Card, &AtomicU64)| {
+            let seen = seen.load(Relaxed);
+            let all = soon(&card.going).map_or_else(|| "?".to_owned(), |g| g.signalled.to_string());
+            // (The fences of the words say that all is there as well. The memory knows what the processor wrote, and what the card wrote so far.)
+            let word = soon(&card.held).and_then(|held| held.iter().find_map(|h| Some((h.address, h.value, word(h.address).filter(|&m| h.behind == seen && m < h.value)?))));
+            let waits = word.map_or_else(String::new, |(at, value, now)| format!(", and that batch has a wait: the word at {at:#x} is to say {value}, memory has {now}"));
+            format!("{seen} of {all}{waits}")
+        };
+        let far: Vec<String> = self.cards.iter().zip(&self.seen).map(queue).collect();
+        format!(
+            "; for the last {ago} ms before the loss was seen no signal came: its queues had come to signal {} (Windows cuts all of them off at once: a list that is begun and \
+             not finished may only have been under way)",
+            far.join("; ")
+        )
+    }
+
+    /// Microseconds since this was made, never nought.
+    fn now(&self) -> u64 {
+        self.since.elapsed().as_micros() as u64 + 1
+    }
+
+    /// What holds a queue up that has come to `done` of `all` signals, as far as it is a word.
+    fn stands(&self, card: &Card, done: u64, all: u64) -> String {
+        let Some(held) = soon(&card.held) else { return ", for what it waits is not said: another thread has the books".into() };
+        // (A wait of a later batch does not hold it up yet, and one of an earlier is behind it, though its word may have fallen since. What the window and generated
+        // pictures have it wait for is not noted.)
+        let Some(h) = held.iter().find(|h| h.behind == done && !h.is_there()) else {
+            let no_word = ", waits for no word of the game's: it is in a list, at the window's picture or a generated one, or waits for memory";
+            return if done < all { no_word.into() } else { String::new() };
+        };
+        // SAFETY: a plain query.
+        let now = unsafe { h.fence.GetCompletedValue() };
+        let memory = word(h.address).map_or_else(|| "memory is gone".to_owned(), |m| format!("memory {m}"));
+        let who = self.signals.who(h.address, h.value);
+        // (It may be at a list of that batch in front of the wait: the marks of the lists tell.)
+        format!(", at a wait or at a list in front of it: the word at {:#x} is to say {}, the card has {now} there, {memory}, and {who}", h.address, h.value)
+    }
+
     /// Does what waited for the card, as far as it has come. How far that is.
     pub(crate) fn land(&self) -> [u64; QUEUES] {
         // SAFETY: plain queries. (A device that is gone says all ones: nothing of it matters any more.)
         let done: [u64; QUEUES] = std::array::from_fn(|which| unsafe { self.cards[which].done.GetCompletedValue() });
         if done.contains(&u64::MAX) {
+            let _ = self.lost.compare_exchange(0, self.now(), Relaxed, Relaxed);
             super::crash::stops();
             // Before any list goes back and is begun anew: what the runtime kept is read as it stood when the card stopped.
             super::crash::told(&self.device);
+        } else {
+            // (When one came last, not when it was looked for: that can be every millisecond.)
+            let came = self.seen.iter().zip(done).fold(false, |came, (seen, done)| seen.swap(done, Relaxed) != done || came);
+            if came {
+                self.came.store(self.now(), Relaxed);
+            }
         }
         // (Behind that: a batch that is through finds the words it wrote in memory before its own is.)
         self.signals.look(&self.mapper);
@@ -844,6 +955,8 @@ struct Signal {
     /// Whether somebody signals the fence as the word is written: a queue, or [`Signals::told`].
     followed: bool,
     last: u64,
+    /// Who wrote it last.
+    by: Option<By>,
 }
 
 /// A word and its fence that do not say the same yet.
@@ -894,21 +1007,21 @@ impl Signals {
     }
 
     /// The word's fence, for one who writes `value` or waits (`None`); and whether anybody was seen to write it (now, or before).
-    fn fence(&self, address: u64, value: Option<u64>) -> Option<(ID3D12Fence, bool)> {
+    fn fence(&self, address: u64, value: Option<(u64, By)>) -> Option<(ID3D12Fence, bool)> {
         let mut all = lock(&self.all);
         let s = match all.entry(address) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
                 // SAFETY: a plain creation. (If it fails the device is gone, and the next call says it.)
                 let fence = unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
-                e.insert(Signal { fence, followed: false, last: 0 })
+                e.insert(Signal { fence, followed: false, last: 0, by: None })
             }
         };
-        if let Some(value) = value {
+        if let Some((value, by)) = value {
             if value < s.last {
                 self.fell.fetch_add(1, Relaxed);
             }
-            s.last = value;
+            (s.last, s.by) = (value, Some(by));
             if !std::mem::replace(&mut s.followed, true) {
                 // From now on it is signalled as it is written: nothing may set it to what the memory said some time ago.
                 lock(&self.late).retain(|l| l.by_card || l.address != address);
@@ -917,17 +1030,30 @@ impl Signals {
         Some((s.fence.clone(), s.followed))
     }
 
-    fn write(&self, queue: &ID3D12CommandQueue, address: u64, value: u64) {
+    /// Who has the word say `value`, for a queue that stands at it.
+    fn who(&self, address: u64, value: u64) -> String {
+        let Some(all) = soon(&self.all) else { return "who writes it is not said".into() };
+        match all.get(&address).and_then(|s| Some((s.last, s.by?))) {
+            None => "nobody was seen to write it".into(),
+            Some((last, by)) if last >= value => Comes(last, by).to_string(),
+            Some((last, By::Queue(0, _))) => format!("nobody has written that yet, the last was {last} by the graphics queue"),
+            Some((last, By::Queue(which, _))) => format!("nobody has written that yet, the last was {last} by compute queue {which}"),
+            Some((last, By::Processor)) => format!("nobody has written that yet, the last was {last} by the processor"),
+        }
+    }
+
+    fn write(&self, queue: &ID3D12CommandQueue, by: By, address: u64, value: u64) {
         self.writes.fetch_add(1, Relaxed);
-        let Some((fence, _)) = self.fence(address, Some(value)) else { return };
+        let Some((fence, _)) = self.fence(address, Some((value, by))) else { return };
         // SAFETY: a fence that lives as long as `self`.
         let _ = unsafe { queue.Signal(&fence, value) };
         self.is_late(Late { address, value, fence, by_card: true, behind: None });
     }
 
-    fn wait(&self, queue: &ID3D12CommandQueue, address: u64, value: u64) {
+    /// The fence the queue waits for now.
+    fn wait(&self, queue: &ID3D12CommandQueue, address: u64, value: u64) -> Option<ID3D12Fence> {
         self.waits.fetch_add(1, Relaxed);
-        let Some((fence, followed)) = self.fence(address, None) else { return };
+        let (fence, followed) = self.fence(address, None)?;
         // SAFETY: as above, and a plain query.
         let there = unsafe {
             let _ = queue.Wait(&fence, value);
@@ -936,14 +1062,15 @@ impl Signals {
         // (One that was set once and for all is waited for again and again.)
         if !followed && !there {
             self.strange.fetch_add(1, Relaxed);
-            self.is_late(Late { address, value, fence, by_card: false, behind: None });
+            self.is_late(Late { address, value, fence: fence.clone(), by_card: false, behind: None });
         }
+        Some(fence)
     }
 
     /// (What the processor wrote before it says the word may still be on its way to the card: `mapper` has the word follow it.)
     fn told(&self, address: u64, value: u64, mapper: &Mapper) {
         self.told.fetch_add(1, Relaxed);
-        let Some((fence, _)) = self.fence(address, Some(value)) else { return };
+        let Some((fence, _)) = self.fence(address, Some((value, By::Processor))) else { return };
         if mapper.says(&fence, value) {
             return;
         }

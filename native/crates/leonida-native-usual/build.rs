@@ -5,16 +5,19 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 /// Of `apps/leonida/src`. `src/lib.rs` says of each what it does, and why others are not here.
-const TAKEN: [&str; 41] = [
+const TAKEN: [&str; 45] = [
     "advisor",
     "broken_halves",
     "child_guard",
+    "crowd_room",
     "cutscene_question",
     "detail_points",
+    "early_heap",
     "first_move",
     "glass_under_water",
     "hdr_peak",
     "host_name",
+    "in_place",
     "jobpool",
     "late_mark",
     "late_unsubscribe",
@@ -27,6 +30,7 @@ const TAKEN: [&str; 41] = [
     "near_detail",
     "no_model",
     "no_rays",
+    "old_page",
     "pause_entry",
     "photo_flash",
     "player",
@@ -50,6 +54,8 @@ const TAKEN: [&str; 41] = [
 ];
 /// The same, where it is the light.
 const OF_THE_LIGHT: [&str; 1] = ["world_light"];
+/// Of `title_fixes` there: a module and its parts.
+const OF_THE_SCRIPTS: [&str; 3] = ["script_repairs", "script_repairs/rows", "script_repairs/time"];
 
 /// Of `crates/leonida-hle/src`: a file, the module it is here (`src/quit.rs` has the places of those with a path), and whether that is one of `src/lib.rs`.
 const OF_THE_SYSTEM: [(&str, &str, bool); 5] = [
@@ -126,7 +132,7 @@ fn main() {
     let mut modules = String::new();
     let mut take = |from: PathBuf, name: &str, public: bool| {
         // (A module in a folder is named after it: its parts are found beside it then.)
-        let to = out.join(if name == "weather" { "weather/mod.rs".into() } else { format!("{name}.rs") });
+        let to = out.join(if matches!(name, "weather" | "script_repairs") { format!("{name}/mod.rs") } else { format!("{name}.rs") });
         copy(&from, &to);
         if !name.contains('/') {
             let at = to.display().to_string().replace('\\', "/");
@@ -135,6 +141,9 @@ fn main() {
     };
     for name in TAKEN.iter().chain(&OF_THE_LIGHT) {
         take(home.join(format!("../../../apps/leonida/src/{name}.rs")), name, false);
+    }
+    for name in OF_THE_SCRIPTS {
+        take(home.join(format!("../../../apps/leonida/src/title_fixes/{name}.rs")), name, false);
     }
     let system = home.join("../../../crates/leonida-hle/src");
     for (file, name, here) in OF_THE_SYSTEM {

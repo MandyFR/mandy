@@ -2289,7 +2289,8 @@ impl Space {
     }
 
     /// Memory of the card and ordinary memory behind it, in one piece for the processor. Where the first lies the driver says. The card never sees the
-    /// other (it has a copy), so that needs no heap, and is asked for at the first one's end. If something lies there, both are heaps: made one after the
+    /// other (it has a copy), so that needs no heap. Addresses for both are kept beforehand ([`Kept`]): the driver takes the first free ones that are long
+    /// enough, as a rule those. Else it is asked for at the first one's end. If something lies there, both are heaps: made one after the
     /// other they are mapped in a row unless something else is mapped in between. (Where that was the only way no pair
     /// of thirteen lay so in one start of six: 2 to 4 frames a second less, all the while the game ran.) (Windows gives them rising
     /// addresses, and Linux falling ones: there it is the next try's memory of the card that lies before this one's other.) Else ordinary memory for all of it: slower for the card, and right. Where it is not right
@@ -2315,9 +2316,19 @@ impl Space {
             }
             let mut tried = Tried { space: self, long: [card, own], cards: Vec::new(), others: Vec::new() };
             let Tried { cards, others, .. } = &mut tried;
+            // (Which way it went, so that players' logs show how often each one does.)
+            let found = |how: &str, tries: usize| tracing::info!("PC renderer: the frames' data lies in a row {how}, at try {tries}");
             while cards.len() < 64 && (cards.len() as u64 + 1) * (card + own) <= TRIED {
+                // (Kept for the two of them: nothing else can come in between.)
+                let kept = Kept::new(card as usize, own as usize);
                 let first = self.heap(card)?;
-                if ordinary_at(first.cpu + card as usize, own as usize) {
+                let how = if kept.is_some_and(|kept| kept.taken(first.cpu)) {
+                    Some("at the addresses kept for it")
+                } else {
+                    ordinary_at(first.cpu + card as usize, own as usize).then_some("where the card's memory ends")
+                };
+                if let Some(how) = how {
+                    found(how, cards.len() + 1);
                     // (It counts with the heaps, as the block that is one does.)
                     let now = self.counts.heaps.fetch_add(own, Relaxed) + own;
                     self.counts.heaps_most.fetch_max(now, Relaxed);
@@ -2327,6 +2338,7 @@ impl Space {
                 others.push(self.heap_of(own, ordinary, D3D12_HEAP_FLAG_NONE)?);
                 let at = |all: &[Heap]| all.iter().map(|h| h.cpu).collect::<Vec<_>>();
                 if let Some((a, b)) = one_after_the_other(&at(cards), &at(others), card as usize) {
+                    found("as two heaps", cards.len());
                     return Ok((vec![(card, cards.swap_remove(a)), (own, others.swap_remove(b))], card));
                 }
             }
@@ -2573,6 +2585,54 @@ impl Space {
             + &self.mapper.line()
             + &if self.copies { format!(", {} of their writes from other memory; {} MiB beside the card in place of its own", c.from_elsewhere.load(Relaxed), mib(&c.beside)) } else { String::new() }
             + &cvv::left(&self.device).map_or_else(String::new, |(all, free)| format!("; NVIDIA's driver shows the processor {} MiB of the card's memory, {} of them free", all >> 20, free >> 20))
+    }
+}
+
+/// Addresses for memory of the card's and ordinary memory right after it. The first are free, for the driver to find; nobody gets the second.
+struct Kept {
+    at: usize,
+    first: usize,
+    second: usize,
+}
+
+impl Kept {
+    /// `None`: Windows has no such addresses, or cannot keep any in two pieces.
+    fn new(first: usize, second: usize) -> Option<Self> {
+        // SAFETY: a new reservation, cut in two; the first piece goes back.
+        unsafe {
+            let at = VirtualAlloc2(None, None, first + second, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS.0, None);
+            if at.is_null() {
+                return None;
+            }
+            if VirtualFree(at, first, VIRTUAL_FREE_TYPE(MEM_RELEASE.0 | MEM_PRESERVE_PLACEHOLDER.0)).is_err() {
+                let _ = VirtualFree(at, 0, MEM_RELEASE);
+                return None;
+            }
+            let kept = Self { at: at as usize, first, second };
+            VirtualFree(at, 0, MEM_RELEASE).is_ok().then_some(kept)
+        }
+    }
+
+    /// Whether the card's memory came to the first of them. Then ordinary memory of nought lies behind it, for good.
+    fn taken(self, by: usize) -> bool {
+        if by != self.at {
+            return false;
+        }
+        let at = (self.at + self.first) as *const _;
+        // SAFETY: memory in place of our own reservation, all of it.
+        let got = unsafe { VirtualAlloc2(None, Some(at), self.second, MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE.0, None) };
+        if got.is_null() {
+            return false;
+        }
+        std::mem::forget(self);
+        true
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        // SAFETY: our own reservation, with nothing in it.
+        let _ = unsafe { VirtualFree((self.at + self.first) as *mut _, 0, MEM_RELEASE) };
     }
 }
 
@@ -3529,6 +3589,43 @@ mod tests {
         assert_eq!((found(given(false, &[])), found(given(true, &[]))), (Some((0, 0)), Some((1, 0))));
         assert_eq!((found(given(false, &[1])), found(given(true, &[2]))), (Some((1, 1)), Some((2, 1))));
         assert_eq!((found(given(false, &[1, 3, 5])), found(given(true, &[2, 4]))), (None, None));
+    }
+
+    #[test]
+    fn nothing_comes_between_the_two_whose_addresses_are_kept() {
+        const LONG: [usize; 2] = [88 << 20, 100 << 20];
+        let state = |at: usize| {
+            let mut m = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: it only asks.
+            assert_ne!(unsafe { VirtualQuery(Some(at as *const _), &mut m, size_of_val(&m)) }, 0);
+            m.State
+        };
+        // SAFETY: memory of the test's, which goes back below.
+        let taken = |at: usize| unsafe { VirtualAlloc(Some(at as *const _), LONG[0], MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        // (Another test's thread may take what is free: then again.)
+        let (at, kept) = (0..64)
+            .find_map(|_| {
+                let kept = Kept::new(LONG[0], LONG[1]).expect("addresses");
+                let (at, second) = (kept.at, kept.at + LONG[0]);
+                assert_eq!(state(second), MEM_RESERVE);
+                assert!(!ordinary_at(second, LONG[1]), "somebody else got what is kept");
+                (taken(at) == at).then_some((at, kept))
+            })
+            .expect("the first piece is free");
+        assert!(kept.taken(at));
+        let second = at + LONG[0];
+        assert_eq!(state(second), MEM_COMMIT);
+        // SAFETY: both pieces are there, in a row.
+        unsafe {
+            let over = std::slice::from_raw_parts_mut((second - 8) as *mut u8, 16);
+            assert!(over.iter().all(|b| *b == 0));
+            over.fill(7);
+            assert_eq!(*((second + LONG[1] - 1) as *const u8), 0);
+            VirtualFree(at as *mut _, 0, MEM_RELEASE).expect("freed");
+            VirtualFree(second as *mut _, 0, MEM_RELEASE).expect("freed");
+        }
+        // What came elsewhere is not taken for it.
+        assert!(!Kept::new(LONG[0], LONG[1]).expect("addresses").taken(8 << 16));
     }
 
     #[test]

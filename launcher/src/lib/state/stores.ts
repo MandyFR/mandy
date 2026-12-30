@@ -1,3 +1,4 @@
+import { versionName } from '../version'
 import type { Backend, Commands, Dialogs } from '../backend'
 import type { Bootstrap, GameDisplay, Hardware, LauncherStats } from '../backend/types'
 import type { WindowControls } from '../backend/window'
@@ -252,7 +253,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     const same = leonidaExe === config().paths.leonidaExe
     // The backend wrote it down for a first install; this window saves its own settings over that.
     const refused = await settings.setPath('leonidaExe', leonidaExe)
-    if (refused === null) notify({ tone: 'info', title: t('update.installed', { version }) })
+    if (refused === null) notify({ tone: 'info', title: t('update.installed', { version: versionName(version) }) })
     else notify({ tone: 'error', title: t('update.failed'), body: refused })
     // An update on offer may be this one, given as a zip; after an older version there is one again. (Not while an update
     // installs: the store does not check then.)

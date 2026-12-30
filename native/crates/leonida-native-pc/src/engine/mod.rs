@@ -29,6 +29,7 @@ mod instance_list;
 mod job_share;
 pub(crate) mod jobs;
 pub mod map_cursor;
+pub(crate) mod path_tracing;
 #[cfg(test)]
 mod mapped;
 pub(crate) mod object_room;

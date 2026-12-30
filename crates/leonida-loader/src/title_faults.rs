@@ -36,6 +36,10 @@ fn rdx(ctx: &mut CONTEXT) -> &mut u64 {
     &mut ctx.Rdx
 }
 
+fn rdi(ctx: &mut CONTEXT) -> &mut u64 {
+    &mut ctx.Rdi
+}
+
 fn r8(ctx: &mut CONTEXT) -> &mut u64 {
     &mut ctx.R8
 }
@@ -57,6 +61,8 @@ const IMAGE: usize = 0xAC0_0000;
 enum Fault {
     /// A read through `register`, which holds `holds` (what the title made of nothing), at `field` behind it.
     Reads { register: Register, holds: u64, field: u64 },
+    /// The same where the register may hold either of these.
+    ReadsEither { register: Register, holds: [u64; 2], field: u64 },
     /// The same with nothing in the register, and only where this is so.
     ReadsWhere { register: Register, field: u64, so: fn(&CONTEXT) -> bool },
     /// A read somewhere behind this register, which holds nothing.
@@ -132,6 +138,18 @@ fn parent_has_room(ctx: &CONTEXT) -> bool {
     count.zip(room(0x364)).is_some_and(|(count, room)| u32::from(count) <= room)
 }
 
+/// Whether somebody asks for a kind who can take "none" for an answer. One cannot: who opens a pack registers the pack
+/// itself, makes an index of the handle it gets back without a look at it, and writes there, which with "none" is
+/// outside of the array. That one is known by where the lookup and its caller return to, both of whose frames the
+/// title's code fixes.
+fn none_is_an_answer(ctx: &CONTEXT) -> bool {
+    /// How far behind the fault each returns to, and where on the stack that stands.
+    const THE_PACK_ITSELF: [(u64, u64); 2] = [(0x38, 0x258_e252 - 0x56_edab), (0xc8, 0x1de_eaef - 0x56_edab)];
+    !THE_PACK_ITSELF.iter().all(|&(at, on)| {
+        number(ctx.Rsp.wrapping_add(at)).map(u64::from_le_bytes) == Some(ctx.Rip.wrapping_add(on))
+    })
+}
+
 const fn no_slot(at: usize, field: u64, code: &'static [(usize, Code)]) -> Place {
     Place {
         name: "slot",
@@ -157,20 +175,30 @@ fn context_free(ctx: &CONTEXT) -> bool {
         && u64::from_le_bytes(head) & 0xffff_ffff != NONE_FREE
 }
 
-static PLACES: [Place; 24] = [
+static PLACES: [Place; 31] = [
     // The kind of a streamed object: three tables are asked for its number, and only the first two answers are tested.
     // Met at the end of the loading, on some PCs at every start. The caller asks a table with the kind; 255 is the one
-    // number that table answers "none" for, and the caller then leaves by its own way out.
+    // number that table answers "none" for, and the caller then leaves by its own way out. (But for one caller.)
     Place {
         name: "kind",
         at: 0x56_edab,
-        fault: reads(rax, 0xe),
+        fault: Fault::ReadsWhere { register: rax, field: 0xe, so: none_is_an_answer },
         answer: Answer::At(0x56_edae, Some(0xff)),
         code: &[
             (0x56_eda1, Code::new(23, 0x6fbc_1b16_733c_4bdc)),
             (0x55a_ec90, Code::new(26, 0xb9f7_aff8_2f48_a7e7)),
         ],
         what: "a streamed object is in none of the three tables that know its kind: it has none",
+    },
+    // The size of such an object, asked by its name of the same three tables. For one without a size the first two have
+    // the function answer 0, as it does here.
+    Place {
+        name: "kind",
+        at: 0x28c_debd,
+        fault: reads(rax, 0xf),
+        answer: Answer::Instead(&ZEROS),
+        code: &[(0x28c_deb8, Code::new(13, 0x10f0_261d_d730_6937))],
+        what: "a streamed object is in none of the three tables that know its size: 0",
     },
     // The ground under a character: the list of what the character touches is gone while its count is not yet 0. The
     // three searches in it answer as for a character that touches nothing.
@@ -218,6 +246,34 @@ static PLACES: [Place; 24] = [
             (0x4be_bbb1, Code::new(13, 0x874a_5405_1e7e_2b41)),
         ],
         what: "a search for a free character met one that has no tasks yet: it is not free",
+    },
+    // Two short questions about a part of an entity, which is looked up and may not be there (any more). Without it they get
+    // what an entity has that takes no part in either: the part is not active, and the character does not writhe.
+    Place {
+        name: "part",
+        at: 0x69_af23,
+        fault: reads(rax, 0x20),
+        answer: Answer::At(0x69_af2a, Some(1)),
+        code: &[(0x69_af10, Code::new(31, 0xb742_f129_6df3_a855))],
+        what: "an entity was asked whether a part of it is inactive that it does not have: it is",
+    },
+    Place {
+        name: "part",
+        at: 0x44f_41a4,
+        fault: reads(rax, 0xe5d),
+        answer: Answer::At(0x44f_41af, Some(0)),
+        code: &[(0x44f_4190, Code::new(40, 0x2edc_a7dc_b4d4_3e7f))],
+        what: "a character was asked whether it writhes and had not the part that knows: it does not",
+    },
+    // The hash of the script's name that asks for it, where no script of the title's runs: a mod's host can ask so before the
+    // world is there. 0 is what the title has for no name.
+    Place {
+        name: "nameless",
+        at: 0x20f_36d9,
+        fault: reads(rax, 0x2b8),
+        answer: Answer::At(0x20f_36df, Some(0)),
+        code: &[(0x20f_36c0, Code::new(37, 0x8a06_0e3a_bea3_3cbf))],
+        what: "a script's name was asked for where no script ran: none",
     },
     // A walk over the rooms loaded, by their bounds: a place in the pool without its room. The bounds read instead are
     // those of nothing, their least past their most, which the title's next test passes over.
@@ -354,6 +410,43 @@ static PLACES: [Place; 24] = [
         code: &[(0x2b2_258f, Code::new(12, 0x6752_85fa_4bcc_cdfc)), (0x2b2_26f6, Code::new(13, 0x26d5_d98e_3dcc_2cd5))],
         what: "a set of names was full: the name is left out",
     },
+    // The scripts' collector marks what is still in use. An object whose first word is empty, or has nothing but the mark (2) for which the function
+    // leaves by its other way, has no kind to look up: it leaves here too.
+    Place {
+        name: "collector",
+        at: 0x6e_03db,
+        fault: Fault::ReadsEither { register: rax, holds: [0, 2], field: 8 },
+        answer: Answer::At(0x6e_039a, None),
+        code: &[
+            (0x6e_03db, Code::new(4, 0xcabe_17da_68a2_95a4)),
+            (0x6e_039a, Code::new(17, 0xd3ea_d9d8_62df_e0a1)),
+        ],
+        what: "the scripts' collector met an object without a kind: passed over",
+    },
+    // What an object hangs on, and that on another: as one of them moves or goes, the title goes up to the last. It asks
+    // that one's object whether it counts without a look whether there still is one. With 0 the way up ends at it, and
+    // nothing there is touched; what comes after does look.
+    Place {
+        name: "chain",
+        at: 0x73_6546,
+        fault: reads(rax, 0x1a),
+        answer: Answer::Instead(&ZEROS),
+        code: &[(0x73_6546, Code::new(4, 0x33f9_682b_7065_05d9))],
+        what: "the last of the things that hang on each other had lost its object: the way up ends there",
+    },
+    // A thread shares its work on moving bodies with others, and its own part can end the sharing and take away what is shared before one of them has
+    // begun. That one leaves as the title has it leave who comes when the work is over, and takes back what it had counted until here.
+    Place {
+        name: "helper",
+        at: 0x4ba_e4fb,
+        fault: reads(rdi, 0x170),
+        answer: Answer::At(0x4ba_e5ff, None),
+        code: &[
+            (0x4ba_e4fb, Code::new(6, 0xaca6_f1d6_93cf_154c)),
+            (0x4ba_e5ff, Code::new(6, 0x9397_ec04_b950_36fa)),
+        ],
+        what: "a thread came to help with moving bodies when that work was over and gone: it leaves again",
+    },
 ];
 
 /// Where the known image is, 0 without it or with the guard off.
@@ -450,6 +543,10 @@ fn is_the_fault(kind: &Fault, base: usize, fault: &EXCEPTION_RECORD, ctx: &mut C
     match *kind {
         Fault::Reads { register, holds, field } => {
             read_failed(fault, Some((holds + field) as usize)) && *register(ctx) == holds
+        }
+        Fault::ReadsEither { register, holds, field } => {
+            let holds_now = *register(ctx);
+            holds.contains(&holds_now) && read_failed(fault, Some((holds_now + field) as usize))
         }
         Fault::ReadsWhere { register, field, so } => {
             read_failed(fault, Some(field as usize)) && *register(ctx) == 0 && so(ctx)
@@ -617,6 +714,10 @@ mod tests {
                 *register(&mut ctx) = holds;
                 fault.ExceptionInformation[1] = (holds + field) as usize;
             }
+            Fault::ReadsEither { register, holds, field } => {
+                *register(&mut ctx) = holds[0];
+                fault.ExceptionInformation[1] = (holds[0] + field) as usize;
+            }
             Fault::ReadsWhere { register, field, .. } => {
                 *register(&mut ctx) = 0;
                 fault.ExceptionInformation[1] = field as usize;
@@ -649,6 +750,50 @@ mod tests {
         assert_eq!(goes_on(0x56_edab), (0x56_edae, 0xff));
     }
 
+    /// Whoever registers a pack itself would write outside of an array with "none": that stays the crash it was.
+    #[test]
+    fn a_pack_itself_without_a_kind_stays_a_crash() {
+        let place = place(0x56_edab);
+        let asked = |lookup: usize, caller: usize| {
+            let mut stack = [0u64; 0x1a];
+            (stack[0x38 / 8], stack[0xc8 / 8]) = ((BASE_AT + lookup) as u64, (BASE_AT + caller) as u64);
+            let (fault, mut ctx) = faulting(place);
+            ctx.Rsp = stack.as_ptr() as u64;
+            answer(place, BASE_AT, &fault, &mut ctx, there)
+        };
+        assert!(!asked(0x258_e252, 0x1de_eaef));
+        // The two calls for what is inside the pack, and other ways to the lookup.
+        assert!(asked(0x258_e252, 0x1de_f358) && asked(0x258_e252, 0x1de_f3d3) && asked(0x56_ed00, 0x1de_eaef));
+    }
+
+    /// Those two returns are right behind the title's calls, in the player's copy.
+    #[test]
+    fn a_pack_itself_is_known_by_the_titles_calls() {
+        let Some(file) = player_copy() else { return };
+        for (from, len, to) in [(0x258_e220, 0x32, 0x258_e252), (0x1de_eaea, 5, 0x1de_eaef)] {
+            let code = in_file(&file, from, len).unwrap();
+            let last = iced_x86::Decoder::with_ip(64, code, from as u64, iced_x86::DecoderOptions::NONE).into_iter().last().unwrap();
+            assert!(last.next_ip() == to && matches!(last.mnemonic(), iced_x86::Mnemonic::Call), "{to:#x}");
+        }
+    }
+
+    #[test]
+    fn an_object_in_no_table_has_no_size() {
+        let (at, record) = goes_on(0x28c_debd);
+        assert_eq!(at, 0x28c_debd, "the same read again");
+        // SAFETY: the bytes the register now holds the address of.
+        assert_eq!(unsafe { *((record + 0xf) as *const u8) }, 0);
+    }
+
+    /// The end of what hangs on each other without its object: the bit the title asks for is not set.
+    #[test]
+    fn the_last_of_a_chain_without_its_object_ends_it() {
+        let (at, record) = goes_on(0x73_6546);
+        assert_eq!(at, 0x73_6546, "the same read again");
+        // SAFETY: the bytes the register now holds the address of.
+        assert_eq!(unsafe { *((record + 0x1a) as *const u8) } & 0x20, 0);
+    }
+
     /// The list of contacts is gone: the two that ask for the ground answer no, the search its first place.
     #[test]
     fn a_character_without_contacts_stands_on_nothing() {
@@ -660,6 +805,17 @@ mod tests {
     #[test]
     fn a_character_without_tasks_is_not_free() {
         assert_eq!(goes_on(0x4be_bb60).0, 0x4be_bbb1, "the way out of the other tests, which clears the answer");
+    }
+
+    #[test]
+    fn no_script_has_no_name() {
+        assert_eq!(goes_on(0x20f_36d9), (0x20f_36df, 0));
+    }
+
+    #[test]
+    fn a_part_that_is_not_there_is_inactive_and_does_not_writhe() {
+        assert_eq!(goes_on(0x69_af23), (0x69_af2a, 1));
+        assert_eq!(goes_on(0x44f_41a4), (0x44f_41af, 0));
     }
 
     /// The bounds of nothing are what the title's own test (least at most most, on each axis) passes over.
@@ -717,6 +873,27 @@ mod tests {
             assert_eq!(asked(table, address), Some(0x27_efc1), "{table:#x}");
         }
         assert_eq!(asked(BASE_AT + 0x600_0000, BASE_AT + 0x600_0008), None);
+    }
+
+    /// An object of the scripts with an empty first word, or the mark alone, and no other.
+    #[test]
+    fn an_object_without_a_kind_is_passed_over_by_the_collector() {
+        let place = place(0x6e_03db);
+        for (holds, goes) in [(0u64, true), (2, true), (1, false), (0x1_0000, false)] {
+            let (mut fault, mut ctx) = faulting(place);
+            (ctx.Rax, fault.ExceptionInformation[1]) = (holds, holds as usize + 8);
+            assert_eq!(answer(place, BASE_AT, &fault, &mut ctx, there), goes, "{holds:#x}");
+            assert_eq!(ctx.Rip as usize - BASE_AT, if goes { 0x6e_039a } else { place.at });
+        }
+        // A read of another field is another fault.
+        let (mut fault, mut ctx) = faulting(place);
+        fault.ExceptionInformation[1] = 0x10;
+        assert!(!answer(place, BASE_AT, &fault, &mut ctx, there));
+    }
+
+    #[test]
+    fn a_helper_that_comes_too_late_leaves_again() {
+        assert_eq!(goes_on(0x4ba_e4fb).0, 0x4ba_e5ff);
     }
 
     #[test]
@@ -798,7 +975,7 @@ mod tests {
     #[test]
     fn any_other_fault_stays_a_crash() {
         // (Those that look at more of the title than registers have tests of their own.)
-        let alone = |place: &&Place| !matches!(place.fault, Fault::ReadsWhere { .. }) && place.name != "names";
+        let alone = |place: &&Place| !["slot", "names"].contains(&place.name);
         for place in PLACES.iter().filter(alone) {
             let (fault, ctx) = faulting(place);
             assert!(answer(place, BASE_AT, &fault, &mut { ctx }, there), "{:#x}", place.at);
@@ -821,11 +998,10 @@ mod tests {
                 refused(&|fault, _| fault.ExceptionInformation[0] = 1); // a write
             }
             match place.fault {
-                Fault::Reads { register, .. } => {
+                Fault::Reads { register, .. } | Fault::ReadsEither { register, .. } | Fault::ReadsWhere { register, .. } => {
                     refused(&|fault, _| fault.ExceptionInformation[1] += 8);
                     refused(&|_, ctx| *register(ctx) += 0x1000);
                 }
-                Fault::ReadsWhere { .. } => {}
                 Fault::ReadsFrom(register) => refused(&|_, ctx| *register(ctx) += 0x1000),
                 Fault::NoTable => refused(&|fault, _| fault.ExceptionInformation[1] += 8),
                 Fault::Stop => {}
@@ -845,7 +1021,7 @@ mod tests {
     #[test]
     fn the_places_to_leave_alone_go_by_their_names() {
         assert_eq!(skipped(""), (0, vec![]));
-        assert_eq!(skipped(" Kind, ,nothing"), (1, vec!["nothing"]));
+        assert_eq!(skipped(" Kind, ,nothing"), (0b11, vec!["nothing"]), "both places of that name");
         assert!(PLACES.len() <= 64, "a bit each");
         for (i, place) in PLACES.iter().enumerate() {
             assert!(PLACES[..i].iter().all(|other| other.at != place.at), "{:#x} twice", place.at);

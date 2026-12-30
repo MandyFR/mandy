@@ -8,6 +8,7 @@
   import Button from '../lib/ui/Button.svelte'
   import { modal } from '../lib/ui/modal'
   import Segmented from '../lib/ui/Segmented.svelte'
+  import { versionName } from '../lib/version'
 
   /**
    * A bug report from the player to the team (report.svelte.ts): what they were doing, if they want, and the very text
@@ -118,7 +119,7 @@
               </span>
               <span class="state {one.state}">
                 {one.state === 'fixed' && one.version
-                  ? t('report.state.fixed_in', { version: one.version })
+                  ? t('report.state.fixed_in', { version: versionName(one.version) })
                   : t(STATES[one.state])}
               </span>
             </div>

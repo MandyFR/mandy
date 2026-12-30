@@ -85,12 +85,27 @@ const MENU_HOST: [&str; 2] = ["vise_core.dll", "xinput1_4.dll"];
 /// then, and it is started from there ([`start_the_menu_host`]).
 const MENU_HOST_FOLDER: &str = "vise";
 
-/// That loader's file, where it is loaded or will be (it looks for the title once it runs).
+/// A mod with rows of its own for that menu, by its file: right in a mods folder or beside `leonida.exe`. It looks at the title's lookup of a text
+/// before it begins, and does not begin where that one is changed already.
+const MENU_MOD: &str = "bbc_mods.dll";
+
+/// Whose the title's pause menu is, by the file: the loader's ([`menu_host`]) or the mod's ([`MENU_MOD`]), where one of them is or will be loaded.
+/// None: it is as the title has it, and takes a row of ours.
 pub(crate) fn fills_the_pause_menu() -> Option<&'static str> {
+    let mod_is_there = || !no_mods() && program_folder().into_iter().chain(dirs()).any(|dir| dir.join(MENU_MOD).is_file());
+    menu_host().or_else(|| mod_is_there().then_some(MENU_MOD))
+}
+
+/// The file of the loader with a menu, where it is loaded or will be (it looks for the title once it runs).
+pub(crate) fn menu_host() -> Option<&'static str> {
     let beside = || program_folder().is_some_and(|dir| MENU_HOST.iter().all(|file| dir.join(file).is_file()));
-    let none = || std::env::var("LEONIDA_NO_MODS").is_ok_and(|v| v.trim() == "1");
-    let of_ours = || !none() && menu_hosts(&dirs()).next().is_some();
+    let of_ours = || !no_mods() && menu_hosts(&dirs()).next().is_some();
     (beside() || is_loaded(MENU_HOST[0]) || of_ours()).then_some(MENU_HOST[0])
+}
+
+/// The player wants none of the mods folders' mods.
+fn no_mods() -> bool {
+    std::env::var("LEONIDA_NO_MODS").is_ok_and(|v| v.trim() == "1")
 }
 
 /// Those of the mods folders `dirs` that have the loader in its folder: that one.

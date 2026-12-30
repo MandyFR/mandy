@@ -22,6 +22,7 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 use crate::object::This;
+use crate::pipeline::first_bind::FirstBind;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
@@ -139,10 +140,63 @@ fn faint(pixels: u32, stores: bool) -> bool {
 /// Whether the title pipeline `this` has no quad mask variant that `fits` a draw and may still get
 /// one: a variant whose making ended without a pipeline is not waited for.
 /// Adapted from a GPL-3.0-or-later port (docs/credits.md).
-fn variant_awaited(this: This, fits: impl FnOnce(&HostPipeline) -> bool) -> bool {
-    match crate::pipeline::quad_pipeline(this) {
+/// `base`: the first bind of `this`'s own ([`crate::pipeline::quad_pipeline`]).
+fn variant_awaited(this: This, base: &FirstBind, fits: impl FnOnce(&HostPipeline) -> bool) -> bool {
+    match crate::pipeline::quad_pipeline(this, base) {
         Some(variant) => !fits(variant),
         None => !crate::pipeline::quad_refused(this),
+    }
+}
+
+/// Sets `pso`, `p`'s own (`own`) or its raw form, on the host list. False: its first bind would be made beside the making
+/// of a pipeline with a program in common (`crate::pipeline::apart`) and the draw may go without: nothing is set, and
+/// it is drawn some frames later.
+#[inline]
+fn sets_pipeline(
+    list: &HostList,
+    p: &HostPipeline,
+    pso: &windows::Win32::Graphics::Direct3D12::ID3D12PipelineState,
+    own: bool,
+    may_go_without: impl Fn() -> bool,
+) -> bool {
+    {
+        let _work = crate::phasework::enter(crate::phasework::Kind::CardPipeline);
+        let l = &list.list;
+        let set = || {
+            l.goes_on_with(&p.name);
+            // SAFETY: an open list and a live pipeline (a raw one lives for the run).
+            unsafe { if p.mesh { l.set_mesh_pipeline(pso) } else { l.SetPipelineState(pso) } }
+        };
+        // (Nearly every draw: a pipeline bound before costs one load here.)
+        if !own || p.first_bind.is_bound() {
+            set();
+        } else if !sets_first(list, p, pso, may_go_without, set) {
+            return false;
+        }
+    }
+    list.binds_pipeline(pso, &p.root, &p.name);
+    true
+}
+
+/// [`sets_pipeline`] of one that was not bound yet, by `set`.
+#[cold]
+#[inline(never)]
+fn sets_first(
+    list: &HostList,
+    p: &HostPipeline,
+    pso: &windows::Win32::Graphics::Direct3D12::ID3D12PipelineState,
+    may_go_without: impl Fn() -> bool,
+    set: impl FnOnce(),
+) -> bool {
+    use crate::pipeline::first_bind::Bound;
+    let shaders = p.stages.iter().map(|s| s.shader.hash.as_str());
+    match p.first_bind.run(pso.as_raw() as usize, shaders, may_go_without, set) {
+        Bound::Done => true,
+        Bound::First => {
+            list.binds_first(p.first_bind.told());
+            true
+        }
+        Bound::LeftOut => false,
     }
 }
 
@@ -359,6 +413,41 @@ impl crate::host::Reuse for Views {
     }
 }
 
+/// The program that copies a lamp's kept shadow map is known by what its table has, not by its name alone.
+#[cfg(test)]
+#[test]
+fn a_dispatch_that_fills_a_lamps_map_is_told_by_its_table() {
+    use crate::descriptor::{create_srv, create_uav};
+    use crate::lamp_maps::COPY;
+    use crate::resource::latetwin::device_tests::held_title_with;
+    const DEPTH_AND_UNORDERED: u32 = 6;
+    const COLOUR_AND_UNORDERED: u32 = 5;
+    let maps = [[768, 768], [768, 768], [2048, 8192], [1024, 1024]];
+    let flags = [DEPTH_AND_UNORDERED, DEPTH_AND_UNORDERED, DEPTH_AND_UNORDERED, COLOUR_AND_UNORDERED];
+    let titles: Vec<_> = maps.into_iter().zip(flags).map(|(size, flags)| held_title_with(53, 3, size, flags)).collect();
+    let [kept, lamps, suns, colour] = [0, 1, 2, 3].map(|i| titles[i].0 as This);
+    // A table of the title's: a view in each 32 bytes.
+    let mut slots = [[0u64; 4]; 3];
+    let slot = |slots: &mut [[u64; 4]; 3], i: usize| slots[i].as_mut_ptr() as u64;
+    let null = std::ptr::null();
+    let mut state = Box::<State>::default();
+    let table = Root::Table(slot(&mut slots, 0));
+    set(state.roots(true), 0, table);
+    assert_eq!(state.map_filled_by(COPY), None, "an empty table");
+    create_srv(null, kept, null.cast(), slot(&mut slots, 0));
+    create_uav(null, lamps, null, null.cast(), slot(&mut slots, 1));
+    assert_eq!(state.map_filled_by(COPY), Some(lamps));
+    assert_eq!(state.map_filled_by("bad01f53f53248e5"), None, "another program with the same table");
+    for (other, what) in [(suns, "the sun's map"), (colour, "a colour texture in its place")] {
+        create_uav(null, other, null, null.cast(), slot(&mut slots, 1));
+        assert_eq!(state.map_filled_by(COPY), None, "{what}");
+    }
+    create_srv(null, lamps, null.cast(), slot(&mut slots, 1));
+    assert_eq!(state.map_filled_by(COPY), None, "a table with no unordered access");
+    set(state.roots(true), 0, Root::None);
+    assert_eq!(state.map_filled_by(COPY), None, "no table");
+}
+
 #[cfg(test)]
 #[test]
 #[ignore = "requires D3D12; a real shader-visible heap, no title"]
@@ -488,6 +577,8 @@ pub(crate) struct State {
     /// The pixels of the quad the draw being bound enables, for its pixel
     /// stage's dword (`leonida_shader::emit::USER_QUAD_MASK`).
     quad_bits: u32,
+    /// The draw being prepared is an empty one ([`State::binds_ahead`]).
+    ahead: bool,
     /// Diagnostics: a quad sample mask not all enabled was set and no draw has
     /// used it yet.
     #[cfg(feature = "diagnostics")]
@@ -596,6 +687,9 @@ pub(crate) struct State {
     in_place_bytes: u32,
     /// The shadows' chains of the list, where they may go raw (`crate::raw_shadows`).
     raw_chains: crate::raw_shadows::Chains,
+    /// With the lamps' shadow maps left out: the one that is the target now was cleared since the title set it
+    /// ([`State::into_a_lamps_map`]).
+    lamps_lit: bool,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -3432,6 +3526,7 @@ impl State {
             quad_mask,
             quad_classed,
             quad_bits,
+            ahead,
             #[cfg(feature = "diagnostics")]
             quad_unused,
             #[cfg(feature = "diagnostics")]
@@ -3467,6 +3562,7 @@ impl State {
             constants_promoted,
             in_place_bytes,
             raw_chains,
+            lamps_lit,
             tables_gone,
             upload_blocks,
             part,
@@ -3517,6 +3613,7 @@ impl State {
         *quad_mask = None;
         *quad_classed = None;
         *quad_bits = 0;
+        *ahead = false;
         #[cfg(feature = "diagnostics")]
         {
             *quad_unused = false;
@@ -3560,6 +3657,7 @@ impl State {
         constants_promoted.clear();
         *in_place_bytes = 0;
         *raw_chains = Default::default();
+        *lamps_lit = false;
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -3743,7 +3841,7 @@ impl State {
     /// and whose first stage stores nothing: it is not recorded (no pixel of
     /// it exists, and its vertices leave nothing behind). Nor is a nearly
     /// invisible one whose variant is not made yet ([`Self::faint_unmade`]).
-    fn masked_out(&mut self) -> bool {
+    fn masked_out(&mut self, list: &HostList) -> bool {
         if self.quad_mask.is_none() {
             return false;
         }
@@ -3757,7 +3855,115 @@ impl State {
             quad_count(QuadN::Skipped, 1);
             self.quad_used();
         }
-        out || self.faint_unmade(p)
+        out || self.faint_unmade(p) && {
+            self.binds_ahead(list, p);
+            true
+        }
+    }
+
+    /// Sets the pipeline of the draw or dispatch being prepared where the list has another: `p`'s, or `raw` in its place.
+    /// False: its draw is left out for now ([`sets_pipeline`]).
+    #[inline]
+    fn sets_for(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        raw: Option<&windows::Win32::Graphics::Direct3D12::ID3D12PipelineState>,
+        compute: bool,
+    ) -> bool {
+        let pso = raw.unwrap_or(&p.pso);
+        // By host object: a title pipeline released and another made at its
+        // address is another host pipeline (the list keeps the old one).
+        if self.host_pipeline == pso.as_raw() as usize {
+            return true;
+        }
+        // (An empty draw is needed by nobody yet.)
+        let may_go_without = || {
+            self.ahead || !compute && crate::pipeline::may_go_without(self.pipeline as This, || self.at_render_size())
+        };
+        if !sets_pipeline(list, p, pso, raw.is_none(), may_go_without) {
+            return false;
+        }
+        self.host_pipeline = pso.as_raw() as usize;
+        true
+    }
+
+    /// Has the first use of `p`, whose nearly invisible draw is left out, in this list: its variant is asked for behind it
+    /// (`crate::pipeline::apart`). All is set as for the draw, and a draw of nothing recorded: the driver does a part of a
+    /// first use where the list is sent, and only for a list that draws.
+    #[cold]
+    #[inline(never)]
+    fn binds_ahead(&mut self, list: &HostList, p: &HostPipeline) {
+        if !crate::pipeline::apart::binds_ahead(p) {
+            return;
+        }
+        self.ahead = true;
+        let ready = self.prepare_for(list, false, p.mesh);
+        self.ahead = false;
+        if !ready {
+            return;
+        }
+        let held = list.list.twins_held();
+        // SAFETY: an open list with everything set.
+        unsafe {
+            if p.mesh {
+                list.list.DispatchMesh(0, 1, 1);
+            } else {
+                list.list.DrawInstanced(0, 0, 0, 0);
+            }
+        }
+        // (As behind the title's draws.)
+        if held {
+            list.list.twins_held_on();
+        }
+    }
+
+    /// With `LEONIDA_LAMP_SHADOW_MAPS=0`: whether the draw about to be recorded goes into a lamp's shadow map. It is left
+    /// out then, and the view it would have drawn into cleared to what says that nothing is in the way, once for each
+    /// time the title sets it (`crate::lamp_maps`).
+    #[inline]
+    fn into_a_lamps_map(&mut self, list: &HostList) -> bool {
+        crate::lamp_maps::left_out() && self.lamps_map_left(list)
+    }
+
+    #[cold]
+    fn lamps_map_left(&mut self, list: &HostList) -> bool {
+        let Some(record) = self.depth_view.filter(|_| self.depth != 0) else { return false };
+        let pixel = crate::pipeline::pixel_program(self.pipeline as This);
+        let nearer_wins = || crate::pipeline::nearer_wins(self.pipeline as This);
+        if !crate::lamp_maps::takes_draw(record.resource, self.targets.len(), nearer_wins, pixel) {
+            return false;
+        }
+        if !self.lamps_lit
+            && self.depth_state == DEPTH_WRITE
+            && let Some(map) = crate::resource::host_resource(record.resource)
+        {
+            crate::list::uses(list, record.resource, DEPTH_WRITE);
+            crate::lamp_maps::clear(list, map, record.depth_desc());
+            self.lamps_lit = true;
+        }
+        true
+    }
+
+    /// With the same switch: whether `p`, about to be dispatched, copies one lamp's shadow map into another.
+    fn fills_a_lamps_map(&self, p: &HostPipeline) -> bool {
+        crate::lamp_maps::left_out()
+            && p.stages.first().and_then(|s| self.map_filled_by(&s.shader.hash)).is_some_and(crate::lamp_maps::takes_copy)
+    }
+
+    /// The lamp's shadow map a dispatch of `program` writes with the tables bound: the second view of its first table,
+    /// where it is the program that copies one such map into another (`crate::lamp_maps`).
+    fn map_filled_by(&self, program: &str) -> Option<This> {
+        if program != crate::lamp_maps::COPY {
+            return None;
+        }
+        let &Root::Table(table) = self.roots_ref(true).first()? else { return None };
+        match crate::descriptor::view(table + 32)? {
+            crate::descriptor::View::Unordered(into, ..) => {
+                Some(into as This).filter(|&into| crate::resource::map_of(into).is_some_and(|map| map.of_a_lamp()))
+            }
+            _ => None,
+        }
     }
 
     /// A draw whose quad sample mask enables one pixel of the quad and whose
@@ -3778,7 +3984,7 @@ impl State {
         };
         let stores = p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images);
         faint(pixels.count_ones(), stores)
-            && variant_awaited(self.pipeline as This, |v| v.rects == p.rects && v.mesh == p.mesh)
+            && variant_awaited(self.pipeline as This, &p.first_bind, |v| v.rects == p.rects && v.mesh == p.mesh)
     }
 
     /// The host pipeline a draw with `p`, the bound pipeline's, runs with:
@@ -3801,7 +4007,7 @@ impl State {
                 quad_count(QuadN::Partial, 1);
             }
         }
-        match crate::pipeline::quad_pipeline(self.pipeline as This) {
+        match crate::pipeline::quad_pipeline(self.pipeline as This, &p.first_bind) {
             // (the same geometry stage, or none, as the draw was checked for)
             Some(v) if v.rects == p.rects && v.mesh == p.mesh => {
                 #[cfg(feature = "diagnostics")]
@@ -4038,6 +4244,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         self.targets_noted = None;
+        self.lamps_lit = false;
         self.targets.clear();
         // (Noted for a thread of ours, the views are made by that thread.)
         let mut noted = list.list.noting().then(crate::deferrec::TargetSet::default);
@@ -4534,6 +4741,22 @@ impl State {
         self.after_foreign(list);
     }
 
+    /// Ahead of the dispatch that chooses which points of glass get a ray: two panes one behind the other get one
+    /// direction (`crate::glasspanes`). What it reads is where the title's tables, bound by now, say.
+    #[cold]
+    pub(crate) fn one_picture_in_double_glass(&mut self, list: &HostList) {
+        if crate::glasspanes::before(list, self.glass_layer()) {
+            self.after_foreign(list);
+        }
+    }
+
+    /// The view the title's compute tables have where the glass that was drawn is, followed to the texture made for it where the
+    /// title placed one.
+    pub(crate) fn glass_layer(&self) -> Option<View> {
+        let view = self.rr_view(crate::glasspanes::LAYER)?;
+        Some(crate::descriptor::host::placed_texture(&view).unwrap_or(view))
+    }
+
     /// With ray tracing off, behind a dispatch of `p`: the passes that stand in for what its rays would have given, where
     /// it is one of the programs they follow (`crate::ambient`).
     #[cold]
@@ -4618,11 +4841,18 @@ impl State {
     /// asked only then); a draw into a target of another size (a reflection probe, an impostor's tile, a
     /// portrait, drawn once) waits for it as before.
     fn draw_pipeline<'p>(&self) -> Option<&'p HostPipeline> {
-        crate::pipeline::host_pipeline_for_draw(self.pipeline as This, || {
-            let extent = crate::resource::texture_extent(self.depth as This);
-            // Its viewport over the whole target too: not a tile of an atlas at the render size.
-            self.views_whole(extent) && crate::pipeline::at_render_extent(extent)
-        })
+        crate::pipeline::host_pipeline_for_draw(self.pipeline as This, || self.at_render_size())
+    }
+
+    /// Whether the draw is at the render size, its viewport over the whole target too: not a tile of an atlas at that
+    /// size.
+    fn at_render_size(&self) -> bool {
+        #[cfg(test)]
+        if let Some(at) = tests::TEST_AT_RENDER_SIZE.get() {
+            return at;
+        }
+        let extent = crate::resource::texture_extent(self.depth as This);
+        self.views_whole(extent) && crate::pipeline::at_render_extent(extent)
     }
 
     /// Whether the first viewport covers a target of size `extent` (`crate::pipeline::covers_target`).
@@ -4963,23 +5193,8 @@ impl State {
         if compute && crate::rr::raw::armed() && raw.pso.is_none() {
             raw.pso = crate::rr::raw::program(p);
         }
-        let pso = raw.pso.as_ref().map_or(&p.pso, |made| &made.0);
-        // By host object: a title pipeline released and another made at its
-        // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != pso.as_raw() as usize {
-            {
-                let _work = crate::phasework::enter(crate::phasework::Kind::CardPipeline);
-                l.goes_on_with(&p.name);
-                // SAFETY: an open list and a live pipeline (a raw one lives for the run).
-                let set = || unsafe { if p.mesh { l.set_mesh_pipeline(pso) } else { l.SetPipelineState(pso) } };
-                if raw.pso.is_some() {
-                    set();
-                } else {
-                    p.first_bind.run(pso.as_raw() as usize, p.stages.iter().map(|s| s.shader.hash.as_str()), set);
-                }
-            }
-            self.host_pipeline = pso.as_raw() as usize;
-            list.binds_pipeline(pso, &p.root, &p.name);
+        if !self.sets_for(list, p, raw.pso.as_ref().map(|made| &made.0), compute) {
+            return false;
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -6318,6 +6533,12 @@ impl State {
         if crate::raw_shadows::armed() && self.raw_chains.skip_pipeline(p) {
             return;
         }
+        if self.fills_a_lamps_map(p) {
+            return;
+        }
+        if p.glass_rays {
+            self.one_picture_in_double_glass(list);
+        }
         // Begin first-use coverage before `bind` resolves the compute
         // views; a failed bind still ends the command as dropped.
         #[cfg(feature = "diagnostics")]
@@ -7220,7 +7441,7 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
-        if self.masked_out() {
+        if self.into_a_lamps_map(list) || self.masked_out(list) {
             return;
         }
         // More than 65,535 groups in a dimension is undefined on the host
@@ -9074,7 +9295,7 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
-        if self.masked_out() {
+        if self.into_a_lamps_map(list) || self.masked_out(list) {
             return;
         }
         #[cfg(feature = "diagnostics")]
@@ -9398,7 +9619,7 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
-        if self.masked_out() {
+        if self.into_a_lamps_map(list) || self.masked_out(list) {
             return;
         }
         #[cfg(feature = "diagnostics")]
@@ -9502,7 +9723,7 @@ impl State {
             return false;
         }
         // (done: nothing of it exists)
-        if kind != DISPATCH && self.masked_out() {
+        if kind != DISPATCH && (self.into_a_lamps_map(list) || self.masked_out(list)) {
             return true;
         }
         #[cfg(feature = "diagnostics")]
@@ -9560,6 +9781,10 @@ impl State {
         }
         if let Some(views_at) = p.hair_views {
             self.note_hair_tables(views_at);
+        }
+        // (Ahead of all that is bound or bounded for it.)
+        if p.glass_rays {
+            self.one_picture_in_double_glass(list);
         }
         let len = u64::from(stride) * u64::from(max.max(1));
         // (Found again, in the memo, where they are asked for below: what it
@@ -9732,6 +9957,7 @@ impl State {
             MESH => self.prepare_for(list, false, true),
             // (a helper pass of a shadow chain that goes raw is left out: `crate::raw_shadows`)
             DISPATCH if crate::raw_shadows::armed() && self.raw_chains.skip_pipeline(p) => return true,
+            DISPATCH if self.fills_a_lamps_map(p) => return true,
             DISPATCH => self.bind(list, p, true),
             _ => false,
         };
@@ -10872,12 +11098,290 @@ mod tests {
         assert!(!faint(0, true) && !faint(1, true), "what the first stage stores is needed");
     }
 
+    /// A made-up mesh pipeline of the programs `hashes`, one sample. Its objects are fences of the software device, which a
+    /// list that notes its calls is given; none without one.
+    fn made_up(hashes: &[&str]) -> Option<HostPipeline> {
+        use crate::pipeline::host::{Plan, Stage};
+        use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Fence, ID3D12PipelineState, ID3D12RootSignature};
+        let gpu = crate::rr::software::warp()?;
+        // SAFETY: plain creations.
+        let fence = || unsafe { gpu.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.unwrap().into_raw();
+        let stage = |(n, hash): (usize, &&str)| Stage {
+            shader: crate::pipeline::shader_for_test(["mesh", "pixel"][n], hash),
+            user_data: None,
+            root_cbvs: Vec::new(),
+            table_lists: Vec::new(),
+            root_constants: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            walks_listed: false,
+            heap_structures: false,
+            rays_miss: false,
+            form: crate::pipeline::Form::Plain,
+            plan: Plan {
+                lists: false,
+                table_lists: false,
+                aligned_lists: false,
+                plain_words: false,
+                memory: false,
+                structures: false,
+                biased: [0; 4],
+                structure_user: [None; leonida_shader::emit::sites::RTAS_VIEWS as usize],
+                table_used: Vec::new(),
+                tables: Vec::new(),
+            },
+            promoted: None,
+        };
+        Some(HostPipeline {
+            compute: false,
+            mesh: true,
+            // SAFETY: owned objects that nothing asks for more than what every one has.
+            pso: unsafe { ID3D12PipelineState::from_raw(fence()) },
+            // SAFETY: as above.
+            root: unsafe { ID3D12RootSignature::from_raw(fence()) },
+            stages: hashes.iter().enumerate().map(stage).collect(),
+            slots: 0,
+            inputs: Vec::new(),
+            rects: false,
+            name: format!("{hashes:?}"),
+            state: String::new(),
+            samples: 1,
+            sample_mask: u32::MAX,
+            quad_stage: false,
+            hair_views: None,
+            capped: false,
+            far_windows: false,
+            exposure: None,
+            glass_rays: false,
+            first_bind: Default::default(),
+            card_name: Default::default(),
+        })
+    }
+
+    /// The pipelines set in a made-up list.
+    fn set_in(log: &crate::host::pix_test_support::MockListLog) -> Vec<usize> {
+        use crate::host::pix_test_support::MockListPixOp;
+        log.ops.lock().unwrap().iter().filter_map(|op| if let MockListPixOp::SetPipelineState(at) = op { Some(*at) } else { None }).collect()
+    }
+
+    /// The draws in a made-up list, by their groups, or vertices and instances.
+    fn drawn_in(log: &crate::host::pix_test_support::MockListLog) -> Vec<Vec<u32>> {
+        use crate::host::pix_test_support::MockListPixOp;
+        let numbers = |op: &MockListPixOp| match op {
+            MockListPixOp::DispatchMesh(groups) => Some(groups.to_vec()),
+            MockListPixOp::DrawInstanced([vertices, instances, ..]) => Some(vec![*vertices, *instances]),
+            _ => None,
+        };
+        log.ops.lock().unwrap().iter().filter_map(numbers).collect()
+    }
+
+    /// The driver does a part of a pipeline's first use where the first list is sent that draws with it: an empty draw is
+    /// one (`crate::barriers::recorder`'s `where_a_pipelines_first_use_takes_its_time`).
+    #[test]
+    fn a_base_bound_ahead_has_an_empty_draw() {
+        crate::pipeline::apart::TEST_ON.set(Some(true));
+        for (mesh, empty) in [(true, vec![0, 1, 1]), (false, vec![0, 0])] {
+            let Some(mut p) = made_up(&[]) else { return eprintln!("no software device: not tried") };
+            p.mesh = mesh;
+            let key = ["0123456789abcdef0123456789abcd23", "0123456789abcdef0123456789abcd24"][usize::from(mesh)];
+            let this = crate::pipeline::made_title_pipeline_for_test(key, None, p);
+            let (list, log) = crate::host::pix_test_support::mock_host_list();
+            let mut state = State::default();
+            state.pipeline = this as usize;
+            state.set_quad_mask(FAINT);
+            for _ in 0..3 {
+                assert!(state.masked_out(&list));
+            }
+            assert_eq!(drawn_in(&log), [empty], "mesh {mesh}");
+            assert_eq!(*log.failures.lock().unwrap(), [""; 0]);
+        }
+    }
+
+    /// The mesh dispatches in a made-up list: the root signature and the pipeline each found there, and its groups.
+    fn found_in(log: &crate::host::pix_test_support::MockListLog) -> Vec<(usize, usize, u32)> {
+        use crate::host::pix_test_support::MockListPixOp;
+        let (mut root, mut pipeline, mut found) = (0, 0, Vec::new());
+        for op in log.ops.lock().unwrap().iter() {
+            match op {
+                MockListPixOp::SetGraphicsRootSignature(at) => root = *at,
+                MockListPixOp::SetPipelineState(at) => pipeline = *at,
+                MockListPixOp::DispatchMesh([groups, ..]) => found.push((root, pipeline, *groups)),
+                _ => {}
+            }
+        }
+        found
+    }
+
+    /// The empty draw is the layer's own: neither the count of draws nor the title's query is told of it. The title's draws
+    /// behind it, of another pipeline and of the same, find the list as they do where none was made.
+    #[test]
+    fn an_empty_draw_is_counted_nowhere_and_the_draws_behind_it_find_what_they_expect() {
+        use crate::counts::{Of, here};
+        let mut seen = Vec::new();
+        for (ahead, keys) in [
+            (true, ["0123456789abcdef0123456789abcd31", "0123456789abcdef0123456789abcd32"]),
+            (false, ["0123456789abcdef0123456789abcd33", "0123456789abcdef0123456789abcd34"]),
+        ] {
+            crate::pipeline::apart::TEST_ON.set(Some(ahead));
+            let Some(made) = keys.iter().map(|_| made_up(&[])).collect::<Option<Vec<_>>>() else {
+                return eprintln!("no software device: not tried");
+            };
+            let objects: Vec<_> = made.iter().map(|p| (p.root.as_raw() as usize, p.pso.as_raw() as usize)).collect();
+            let titles: Vec<_> =
+                keys.iter().zip(made).map(|(key, p)| crate::pipeline::made_title_pipeline_for_test(key, None, p)).collect();
+            let (list, log) = crate::host::pix_test_support::mock_host_list();
+            crate::query::open_for_a_test(&list);
+            let (mut state, before) = (State::default(), here(Of::Drawn));
+            state.set_pipeline(titles[0]);
+            state.set_quad_mask(FAINT);
+            state.dispatch_mesh(&list, 9);
+            assert_eq!(here(Of::Drawn), before, "counted as a draw");
+            assert_eq!(crate::query::told_for_a_test(&list), (0, 0), "told to the title's query");
+            for (title, groups) in [(1, 5), (0, 7), (1, 3)] {
+                state.set_pipeline(titles[title]);
+                state.dispatch_mesh(&list, groups);
+            }
+            assert_eq!((here(Of::Drawn) - before, crate::query::told_for_a_test(&list)), (3, (3, 3)));
+            assert_eq!(*log.failures.lock().unwrap(), [""; 0]);
+            let name = |(root, pipeline, groups)| (objects.iter().position(|&o| o == (root, pipeline)), groups);
+            seen.push(found_in(&log).into_iter().map(name).collect::<Vec<_>>());
+        }
+        let behind = [(Some(1), 5), (Some(0), 7), (Some(1), 3)];
+        assert_eq!(seen[0], [&[(Some(0), 0)][..], &behind[..]].concat());
+        assert_eq!(seen[1], behind);
+    }
+
+    /// One pixel of the quad drawn, as a fade begins.
+    const FAINT: u64 = 1;
+
+    /// A fade begins with draws that are left out while there is no variant. The first of them has the base's first bind made,
+    /// without a draw, and none asks for the variant: a frame does once the list was sent.
+    #[test]
+    fn a_nearly_invisible_draw_binds_its_base_ahead_and_asks_for_no_variant() {
+        let Some(p) = made_up(&[]) else { return eprintln!("no software device: not tried") };
+        crate::pipeline::apart::TEST_ON.set(Some(true));
+        let at = p.pso.as_raw() as usize;
+        let this = crate::pipeline::made_title_pipeline_for_test("0123456789abcdef0123456789abcd21", None, p);
+        let p = crate::pipeline::host_pipeline(this).unwrap();
+        let (list, log) = crate::host::pix_test_support::mock_host_list();
+        let mut state = State::default();
+        state.pipeline = this as usize;
+        state.set_quad_mask(FAINT);
+        assert!(state.masked_out(&list), "left out, as ever");
+        assert!(!crate::pipeline::variant_asked_for(this), "asked for ahead of its base's first bind");
+        assert!(p.first_bind.is_bound(), "its base is not bound");
+        assert_eq!((set_in(&log), state.host_pipeline), (vec![at], at));
+        assert!(!state.ahead, "the draws behind it are the title's again");
+        assert!(state.masked_out(&list) && set_in(&log).len() == 1, "once");
+        assert!(!crate::pipeline::variant_asked_for(this));
+
+        // Off, or on another maker's card: as ever.
+        crate::pipeline::apart::TEST_ON.set(Some(false));
+        let this = crate::pipeline::made_title_pipeline_for_test("0123456789abcdef0123456789abcd22", None, made_up(&[]).unwrap());
+        let mut state = State::default();
+        state.pipeline = this as usize;
+        state.set_quad_mask(FAINT);
+        assert!(state.masked_out(&list) && crate::pipeline::variant_asked_for(this));
+        assert_eq!((set_in(&log).len(), state.host_pipeline), (1, 0));
+    }
+
+    thread_local! {
+        /// For the tests on this thread: whether its draws are at the render size.
+        pub(super) static TEST_AT_RENDER_SIZE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Beside a making: what may go without its pipeline while that is made, and no other, but for an empty draw.
+    #[test]
+    fn a_draw_that_may_go_without_its_pipeline_is_left_out_beside_a_making_and_no_other() {
+        crate::pipeline::apart::TEST_ON.set(Some(true));
+        let (geometry, shadow) = ((true, true, 1), (true, true, 0));
+        for (n, (what, (depth, format, targets), play, at_size, compute, ahead, left_out)) in [
+            ("geometry", geometry, true, true, false, false, true),
+            ("geometry in a loading", geometry, false, true, false, false, false),
+            ("geometry in a probe", geometry, true, false, false, false, false),
+            ("a dispatch", geometry, true, true, true, false, false),
+            ("a shadow", shadow, true, true, false, false, false),
+            ("a shadow's empty draw", shadow, true, true, false, true, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            crate::pipeline::TEST_IN_PLAY.set(Some(play));
+            TEST_AT_RENDER_SIZE.set(Some(at_size));
+            let programs = [format!("may go without {n}"), format!("may go without {n}, pixel")];
+            let Some(p) = made_up(&[&programs[0], &programs[1]]) else { return eprintln!("no software device: not tried") };
+            let state_of = crate::pipeline::state_for_a_test(depth, format, targets);
+            let key = format!("0123456789abcdef0123456789abcd4{n}");
+            let this = crate::pipeline::made_title_pipeline_for_test(&key, Some(state_of), p);
+            let p = crate::pipeline::host_pipeline(this).unwrap();
+            let (list, log) = crate::host::pix_test_support::mock_host_list();
+            let mut state = State::default();
+            state.pipeline = this as usize;
+            state.ahead = ahead;
+            let set = crate::pipeline::apart::beside_a_making_of([&programs[0], "another"], || state.sets_for(&list, p, None, compute));
+            assert_eq!(set, !left_out, "{what}");
+            let at = p.pso.as_raw() as usize;
+            assert_eq!((set_in(&log), state.host_pipeline), if set { (vec![at], at) } else { (Vec::new(), 0) }, "{what}");
+        }
+    }
+
+    /// A variant that is made, and would first be bound beside a making: none yet, as while it was made itself.
+    #[test]
+    fn a_variant_that_would_meet_a_making_is_not_used_yet() {
+        crate::pipeline::apart::TEST_ON.set(Some(true));
+        let [Some(base), Some(variant)] = [["put off", "put off, pixel"], ["put off", "put off, variant"]].map(|p| made_up(&p)) else {
+            return eprintln!("no software device: not tried");
+        };
+        let at = variant.pso.as_raw();
+        let this = crate::pipeline::made_title_pipeline_for_test("0123456789abcdef0123456789abcd51", None, base);
+        crate::pipeline::variant_made_for_a_test(this, "0123456789abcdef0123456789abcd52", variant);
+        let first = &crate::pipeline::host_pipeline(this).unwrap().first_bind;
+        let used = || crate::pipeline::quad_pipeline(this, first).map(|v| v.pso.as_raw());
+        assert_eq!(crate::pipeline::apart::beside_a_making_of(["put off", "another"], used), None);
+        assert_eq!(used(), Some(at));
+    }
+
+    /// What binds ahead does so beside no making: no draw needs it yet.
+    #[test]
+    fn a_base_is_not_bound_ahead_beside_a_making() {
+        let Some(p) = made_up(&["bound ahead", "bound ahead, pixel"]) else { return eprintln!("no software device: not tried") };
+        crate::pipeline::apart::TEST_ON.set(Some(true));
+        let this = crate::pipeline::made_title_pipeline_for_test("0123456789abcdef0123456789abcd25", None, p);
+        let p = crate::pipeline::host_pipeline(this).unwrap();
+        let ((list, log), mut state) = (crate::host::pix_test_support::mock_host_list(), State::default());
+        state.pipeline = this as usize;
+        crate::pipeline::apart::beside_a_making_of(["bound ahead", "its variant"], || {
+            assert!(!crate::pipeline::apart::binds_ahead(p));
+            state.binds_ahead(&list, p);
+        });
+        assert!(!p.first_bind.is_bound() && set_in(&log).is_empty() && state.host_pipeline == 0);
+        assert!(crate::pipeline::apart::binds_ahead(p), "the making is over");
+    }
+
+    /// A draw that may go without a pipeline sets nothing beside a making; one that may not is set, and its list is to tell
+    /// when it is sent.
+    #[test]
+    fn a_draw_left_out_beside_a_making_sets_nothing() {
+        let Some(p) = made_up(&["left out", "left out, pixel"]) else { return eprintln!("no software device: not tried") };
+        crate::pipeline::apart::TEST_ON.set(Some(true));
+        let (list, log) = crate::host::pix_test_support::mock_host_list();
+        crate::pipeline::apart::beside_a_making_of(["left out", "another"], || {
+            assert!(!sets_pipeline(&list, &p, &p.pso, true, || true));
+            assert!(set_in(&log).is_empty() && !p.first_bind.is_bound());
+            assert!(sets_pipeline(&list, &p, &p.pso, true, || false));
+        });
+        assert_eq!(set_in(&log), [p.pso.as_raw() as usize]);
+        assert!(p.first_bind.is_bound() && p.first_bind.sent_in().is_none());
+        list.layouts_submitted();
+        assert!(p.first_bind.sent_in().is_some());
+    }
+
     /// A nearly invisible fade does not wait for a variant that was refused: it would never be drawn.
     #[test]
     fn a_fade_does_not_wait_for_a_variant_that_was_refused() {
         let this = crate::pipeline::refused_variant_for_test("0123456789abcdef0123456789abcd03");
-        assert!(crate::pipeline::quad_pipeline(this).is_none());
-        assert!(!variant_awaited(this, |_| true));
+        assert!(crate::pipeline::quad_pipeline(this, &FirstBind::default()).is_none());
+        assert!(!variant_awaited(this, &FirstBind::default(), |_| true));
     }
 
     #[test]

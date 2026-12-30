@@ -111,9 +111,10 @@ pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: Op
     }
 }
 
-/// The pipelines this driver's compiler crashes on, as far as that is known. The log names them.
-pub(super) fn broken(device: &ID3D12Device, folder: Option<&Path>) -> Option<Broken> {
-    let broken = Broken::open(folder?, &compiled::card(device).ok()?);
+/// The pipelines this driver's compiler crashes on, as far as that is known. The log names them. `plays`: for the game, and not for the step before it.
+pub(super) fn broken(device: &ID3D12Device, folder: Option<&Path>, plays: bool) -> Option<Broken> {
+    let (folder, card) = (folder?, compiled::card(device).ok()?);
+    let broken = if plays { Broken::for_the_game(folder, &card) } else { Broken::open(folder, &card) };
     broken.say();
     Some(broken)
 }
@@ -160,7 +161,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     super::rr::raw_is_there(pack.any_raw());
     let most = std::env::var("LEONIDA_NATIVE_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
     let preload = preload::asked(most);
-    let pipelines = Pipelines::with(&device, pack.clone(), PIPELINE_THREADS, compiled)?.at_most(most).without(broken(&device, folder.as_deref())).guarded(without_it);
+    let pipelines = Pipelines::with(&device, pack.clone(), PIPELINE_THREADS, compiled)?.at_most(most).without(broken(&device, folder.as_deref(), true)).guarded(without_it);
     let space = Arc::new(Space::new(&device)?);
     let textures = Arc::new(textures(&device, std::env::var("LEONIDA_NATIVE_RENDER_NEAR").ok().as_deref())?);
     // (Before the first frame nobody has asked how much memory there is: [`card::small`] does not know yet.)
@@ -298,7 +299,11 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         thread("pc-ahead".into(), Box::new(ahead))?;
     }
     super::looks::start().map_err(|e| format!("PC renderer: a thread: {e}"))?;
+    super::busy::start().map_err(|e| format!("PC renderer: a thread: {e}"))?;
+    // (Before the hooks: it compares the first bytes of functions they take.)
     // SAFETY: as above, and no code of the title runs yet.
+    unsafe { super::path_tracing::install(base) }?;
+    // SAFETY: as above.
     unsafe { hooks::install(base, r, lists, screen, made) }.map_err(|e| format!("PC renderer: {e}"))?;
     tracing::info!("PC renderer: it is in the engine's place");
     Ok(())

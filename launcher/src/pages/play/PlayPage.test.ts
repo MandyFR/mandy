@@ -388,6 +388,15 @@ describe('PC SETUP problems on the status line', () => {
     expect(screen.getByTestId('setup-badge')).toHaveTextContent('1')
   })
 
+  test('another profile than the advised one is the player’s choice: no line and no badge', async () => {
+    const advice = { ...problem('preset', 'Settings for your VRAM', 'info'), fix: 'Apply recommended' }
+    await start({ commands: { pcChecks: () => Promise.resolve([advice]) } })
+    await waitFor(() => expect(stores.setup.checks).toHaveLength(1))
+    expect(headline()).toHaveTextContent('Ready')
+    expect(screen.queryByTestId('status-line')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('setup-badge')).not.toBeInTheDocument()
+  })
+
   test('update ready shows it too', async () => {
     await start({ scenario: 'update-ready', commands: { pcChecks: () => Promise.resolve(twoChecks) } })
     await waitFor(() => expect(stores.screen).toBe('update-ready'))

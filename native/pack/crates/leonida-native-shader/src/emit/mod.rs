@@ -124,6 +124,7 @@ mod sampler;
 mod shader;
 mod thirds;
 mod threading;
+pub mod typed_counts;
 pub mod validator;
 mod wave;
 
@@ -455,12 +456,18 @@ fn no_live_quads() -> bool {
     intel() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_NO_LIVE_QUADS").ok().as_deref()))
 }
 
-/// `LEONIDA_NATIVE_SHADER_RAY_SOUND` (on; `0` off, [`on_by_default`]): on an AMD card the programs that trace are the form that keeps a ray which comes
-/// from or goes to infinity, or goes nowhere, from the card (`shaders/replace/sound_rays.hlsli`; every program that traces is one of ours there). The
+/// `LEONIDA_NATIVE_SHADER_RAY_SOUND` (on; `0` off, [`on_by_default`]): on an AMD card, and on one of Intel's with Intel's own driver ([`has_sound_rays`]),
+/// the programs that trace are the form that keeps a ray which comes from or goes to infinity, or goes nowhere, from the card
+/// (`shaders/replace/sound_rays.hlsli`; every program that traces is one of ours there). The
 /// title traces some where it sorts its reflections' rays, and Radeon cards were lost there at times. In [`crate::SWITCHES`]. (Origin: NOTICE.md.)
 pub fn ray_sound() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    lower::host_amd() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_RAY_SOUND").ok().as_deref()))
+    has_sound_rays(lower::host_amd(), intel()) && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_RAY_SOUND").ok().as_deref()))
+}
+
+/// Whose cards [`ray_sound`] is for. (On NVIDIA's nobody has seen such a ray do harm, and seven of the programs are translations.)
+pub fn has_sound_rays(amd: bool, intel: bool) -> bool {
+    amd || intel
 }
 
 /// `LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS` (on; `0` off, [`on_by_default`]): on an AMD card our own programs are the builds without the `fast` flag
@@ -477,6 +484,13 @@ pub fn exact_replacements() -> bool {
 fn cables() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_CABLES").ok().as_deref()))
+}
+
+/// `LEONIDA_NATIVE_SHADER_MESH_ROWS` (on; `0` off, [`on_by_default`]): on an NVIDIA card a mesh program, too, reads the constants of its tables at
+/// rows the driver does not know ([`with_unknown_rows`]), as the pixel program behind it does. In [`crate::SWITCHES`].
+pub fn mesh_rows_unknown() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    host_nvidia() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_MESH_ROWS").ok().as_deref()))
 }
 
 /// `LEONIDA_NATIVE_SHADER_BYTES_APART` (on; `0` off, [`on_by_default`]): on an Intel card a `v_perm_b32` that puts bytes together from more than one
@@ -536,7 +550,7 @@ pub fn fog_translated() -> bool {
 }
 
 /// `LEONIDA_NATIVE_SHADER_FOG_EXACT` (on; `0` off, [`on_by_default`]): in the pack `amd-64-later` (the RX 9000 cards, Radeons nobody knows here, and
-/// under Wine the RX 7000 ones) one program of the lit fog is translated without the fast floats ([`with_exact_floats`]; `FOG` in the pack's
+/// under Wine the RX 7000 ones) two programs of the lit fog are translated without the fast floats ([`with_exact_floats`]; `FOG` in the pack's
 /// `lib.rs`). The usual engine has the `fast` flag on NVIDIA's cards alone. In [`crate::SWITCHES`].
 pub fn fog_exact() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1415,6 +1429,8 @@ fn emit_forms(
     let _hash = by_hash::enter_hash(by_hash::hash(c));
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+    // and the buffers it declares with a format
+    let _declared = typed_counts::enter(c);
     // Several counters in group memory: the console's one wave takes them all in one order of
     // its lanes, two host waves each in their own, and what a lane is given by one no longer
     // belongs to what it is given by another (particle emitters with another's texture or

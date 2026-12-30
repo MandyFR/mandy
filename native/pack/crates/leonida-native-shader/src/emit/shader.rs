@@ -581,7 +581,10 @@ impl Shader {
         args: &[V],
     ) -> V {
         #[cfg(test)]
-        record(|| name.to_owned());
+        {
+            record(|| name.to_owned());
+            place(block, || name.to_owned());
+        }
         // A buffer offset or element index stays below 2 GiB of bytes.
         // Offsets the title computes from data wrap to near 2^32 (a record
         // before the first, `(x - 1) * stride`); the console reads zeros
@@ -867,7 +870,10 @@ impl Shader {
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
         #[cfg(test)]
-        record(|| format!("handle {props0:#x} {props1:#x}"));
+        {
+            record(|| format!("handle {props0:#x} {props1:#x}"));
+            place(block, || format!("handle {props0:#x} {props1:#x}"));
+        }
         // (bit 12: written; bit 14: coherent for the whole card)
         let props0 = if self.coherent_views && props0 & 0x1000 != 0 { props0 | 0x4000 } else { props0 };
         let p = [self.m.i32(props0), self.m.i32(props1)];
@@ -1777,6 +1783,29 @@ fn record(what: impl FnOnce() -> String) {
             all.push(what());
         }
     });
+}
+
+#[cfg(test)]
+thread_local! {
+    /// While set ([`placing`]): the calls and handles as in [`RECORDED`], each with the block it stands in, and how blocks end.
+    static PLACED: std::cell::RefCell<Option<Vec<(usize, String)>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn place(block: usize, what: impl FnOnce() -> String) {
+    PLACED.with(|p| {
+        if let Some(all) = p.borrow_mut().as_mut() {
+            all.push((block, what()));
+        }
+    });
+}
+
+/// Runs `f`, and gives what it emitted by blocks ([`PLACED`]) with its result.
+#[cfg(test)]
+pub(crate) fn placing<T>(f: impl FnOnce() -> T) -> (T, Vec<(usize, String)>) {
+    PLACED.with(|p| *p.borrow_mut() = Some(Vec::new()));
+    let out = f();
+    (out, PLACED.with(|p| p.borrow_mut().take()).unwrap_or_default())
 }
 
 /// Runs `f`, and gives what it emitted ([`RECORDED`]) with its result.

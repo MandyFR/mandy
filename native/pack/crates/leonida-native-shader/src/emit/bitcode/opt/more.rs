@@ -225,6 +225,9 @@ impl Module {
     /// Every place of a pixel program in a heap that all its lanes have together, and that is not fixed in the code, is read from the first of them,
     /// and bounded after that: a view's by `last_view` (nought: not at all), a sampler's by the last a heap can have. AMD's driver can else open a
     /// place far outside the heap, and the card is lost (`emit::set_radeon`).
+    ///
+    /// A place that the code itself keeps within 16 bits is cut to them again behind the read: on an RX 9070 XT it is said to come back with bits above
+    /// those. The bound then opens the heap's last view instead, and a painted weapon is grey.
     pub(crate) fn views_of_the_first_lane(&mut self, last_view: u32) {
         const LAST_SAMPLER: u32 = 2047;
         let i32t = self.int(32);
@@ -244,6 +247,11 @@ impl Module {
                     let place = there.unwrap_or_else(|| {
                         let mut place = self.emit_dx_op(b, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[from]);
                         self.place_last(b, &mut at);
+                        if self.upper_bound(from, 8) <= 0xffff {
+                            let low = self.i32(0xffff);
+                            place = self.bin(b, Bin::And, place, low);
+                            self.place_last(b, &mut at);
+                        }
                         if last != 0 {
                             let last = self.i32(last);
                             place = self.emit_dx_op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[place, last]);

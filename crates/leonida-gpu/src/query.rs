@@ -520,6 +520,30 @@ pub(crate) fn drawn(list: &crate::host::HostList, ran: bool, what: impl FnOnce()
     let _ = what;
 }
 
+/// For tests: a title query is open on `list` from here on.
+#[cfg(test)]
+pub(crate) fn open_for_a_test(list: &crate::host::HostList) {
+    list.queries().state().open.push(Open {
+        answers: Arc::new(Answers { words: Box::new([]) }),
+        index: 0,
+        draws: 0,
+        recorded: 0,
+        slots: Vec::new(),
+        fresh: false,
+        segments: 0,
+        cut: false,
+        lost: false,
+    });
+    list.queries().open.store(true, Ordering::Relaxed);
+}
+
+/// The draws that query was told of, and those of them on the host.
+#[cfg(test)]
+pub(crate) fn told_for_a_test(list: &crate::host::HostList) -> (u64, u64) {
+    let q = list.queries().state();
+    (q.open[0].draws, q.open[0].recorded)
+}
+
 /// Records `work`, a draw of the layer's own, into `list` outside the
 /// title's queries: the open segment ends before it and another begins
 /// after, so no query counts its samples.

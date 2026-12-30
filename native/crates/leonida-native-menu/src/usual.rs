@@ -47,6 +47,12 @@ const NATIVE_STARTS: &[Start] = &[
     Start { key: "cores", store: Store::Menu, values: &[("free", "look.start.cores.free"), ("ccd", "look.start.cores.ccd")], first: None },
     Start { key: "fog_filter", store: Store::Menu, values: &[("0", "menu.choice.off"), ("1", "menu.choice.on")], first: None },
     Start { key: "water_filter", store: Store::Menu, values: &[("0", "menu.choice.off"), ("1", "menu.choice.on")], first: None },
+    Start {
+        key: "path_tracing",
+        store: Store::Menu,
+        values: &[("off", "menu.choice.off"), ("lite", "look.start.path_tracing.lite"), ("full", "look.start.path_tracing.full")],
+        first: None,
+    },
     Start { key: "ds_speed_limiter", store: Store::Menu, values: &[("0", "menu.choice.off"), ("1", "menu.choice.on")], first: None },
     Start { key: "sc_haptics", store: Store::Menu, values: &[("1", "menu.choice.on"), ("0", "menu.choice.off")], first: None },
     // (Times the controller's own turning.)
@@ -60,6 +66,7 @@ const NATIVE_STARTS: &[Start] = &[
 
 /// Where they stand: the page, the section of it and the row, at the section's end.
 pub(crate) const ADDED: &[(&str, &str, &str)] = &[
+    ("look.tab.quality", "look.section.light", "+path_tracing"),
     ("look.tab.quality", "look.section.water", "+fog_filter"),
     ("look.tab.quality", "look.section.water", "+water_filter"),
     ("look.tab.controls", "look.section.ds_triggers", "+ds_speed_limiter"),

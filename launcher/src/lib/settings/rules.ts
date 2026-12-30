@@ -335,14 +335,27 @@ export function runtimeNeeded(id: string, hardware: Card | null | undefined): bo
   return (!NVIDIA_PACKAGES.test(id) || !isKnownNonNvidia(hardware)) && (id !== 'mfg' || isRtx20or30(hardware))
 }
 
+/** The package of AMD's denoiser, which FSR Ray Regeneration (`fsr_rr`) runs with. */
+export const RAY_REGENERATION_PACKAGE = 'fsr-rr'
+
+/**
+ * A Radeon of the RX 9000 series on Windows, the cards AMD's denoiser is made for (the game's `is_rx_9000`), by its name.
+ * Linux names the driver too (RADV): the game does not offer it there.
+ */
+export function isRx9000(hardware: Card | null | undefined): boolean {
+  const name = hardware?.gpu ?? ''
+  return /\bradeon\b.*\b(RX 9\d{3}|R9700)/i.test(name) && !/\bRADV\b/i.test(name)
+}
+
 /**
  * The missing runtime packages that install themselves (legacy `autoInstallRuntimes`): the Missing ones this card
- * uses (`runtimeNeeded`). A package on disk (Verified, or Installed with other files) is not touched.
+ * uses (`runtimeNeeded`), and AMD's denoiser on the cards it is for: its option can be turned on in the game, where
+ * nothing installs it. A package on disk (Verified, or Installed with other files) is not touched.
  */
 export function autoInstallIds(packages: Package[], hardware: Card | null | undefined): string[] {
-  return packages
-    .filter((p) => p.status === 'Missing' && !p.onRequest && runtimeNeeded(p.id, hardware))
-    .map((p) => p.id)
+  const wanted = (p: Package): boolean =>
+    p.id === RAY_REGENERATION_PACKAGE ? isRx9000(hardware) : !p.onRequest && runtimeNeeded(p.id, hardware)
+  return packages.filter((p) => p.status === 'Missing' && wanted(p)).map((p) => p.id)
 }
 
 /**

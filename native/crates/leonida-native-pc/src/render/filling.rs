@@ -48,10 +48,10 @@ pub(super) fn says_none_left(why: &str) -> bool {
     why.contains("(0x8007000E)")
 }
 
-/// When [`watch`] saw last that the PC had little left.
+/// When [`watch`] saw last that the PC had next to nothing left ([`Memory::has_nothing`]).
 static SHORT: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// Whether the PC had little left at some time since `since`. (A driver may say "no memory" of a pipeline its compiler merely failed on. And what did fail
+/// Whether the PC had next to nothing left at some time since `since`. (A driver may say "no memory" of a pipeline its compiler merely failed on. And what did fail
 /// for want of memory has given its own back by the time it says so: how it is now is not enough.)
 pub(super) fn was_short(since: Instant) -> bool {
     was_short_by(since, *SHORT.lock().unwrap_or_else(PoisonError::into_inner), Memory::now())
@@ -59,7 +59,7 @@ pub(super) fn was_short(since: Instant) -> bool {
 
 /// The same, by when it was last `seen` so and by what it has now.
 pub(super) fn was_short_by(since: Instant, seen: Option<Instant>, now: Option<Memory>) -> bool {
-    now.is_none_or(|now| now.is_short()) || seen.is_some_and(|at| at >= since)
+    now.is_none_or(|now| now.has_nothing()) || seen.is_some_and(|at| at >= since)
 }
 
 pub(super) fn sees_to_room() -> bool {
@@ -94,6 +94,13 @@ pub(super) struct Memory {
 
 impl Memory {
     pub(super) fn now() -> Option<Memory> {
+        let now = Memory::asked();
+        #[cfg(test)]
+        let now = now.map(tests::as_told);
+        now
+    }
+
+    fn asked() -> Option<Memory> {
         let mut own = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
         // SAFETY: questions about this process and the system; both structures say how large they are.
         unsafe {
@@ -126,6 +133,11 @@ impl Memory {
     /// The PC has little left, whoever has it.
     pub(super) fn is_short(&self) -> bool {
         self.free < self.all / 8 || self.promise < PROMISE
+    }
+
+    /// The PC has so little left that one pipeline may not find what it needs: 2 GiB, whatever the PC has in all, as in the other renderer.
+    pub(super) fn has_nothing(&self) -> bool {
+        self.free.min(self.promise) < PROMISE
     }
 
     /// One more pipeline would better wait until another is made: this process has half of what ends it ([`Self::is_too_much`]), or the PC has little
@@ -227,7 +239,7 @@ pub(super) fn watch(too_much: impl Fn(&Memory) -> bool + Send + 'static) {
         loop {
             std::thread::sleep(LOOK);
             let Some(now) = Memory::now() else { continue };
-            if now.is_short() {
+            if now.has_nothing() {
                 *SHORT.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
             }
             if !too_much(&now) {
@@ -247,8 +259,16 @@ pub(super) fn watch(too_much: impl Fn(&Memory) -> bool + Send + 'static) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    /// With this a process of the tests finds its PC nearly full as often as [`watch`] looks, and at no other time.
+    pub(in crate::render) const FULL: &str = "LEONIDA_NATIVE_TEST_FULL";
+
+    pub(super) fn as_told(now: Memory) -> Memory {
+        let watches = std::thread::current().name() == Some("pc-memory");
+        if watches && std::env::var_os(FULL).is_some_and(|v| !v.is_empty()) { Memory { free: 0, ..now } } else { now }
+    }
 
     #[test]
     fn it_ends_only_where_it_fills_the_pc_itself() {

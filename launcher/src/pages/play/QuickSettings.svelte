@@ -239,7 +239,9 @@
     color: var(--warn);
   }
   .all {
+    /* At the foot while there is room, else right under the last card. */
     margin-top: auto;
+    padding-top: 12px;
     align-self: flex-start;
   }
 </style>

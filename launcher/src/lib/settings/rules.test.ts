@@ -583,6 +583,25 @@ describe('autoInstallIds (legacy autoInstallRuntimes)', () => {
     expect(autoInstallIds(all, gpu(null))).toEqual(expected)
   })
 
+  test('AMD’s denoiser installs itself on a Radeon RX 9000 alone, though it is a package on request', () => {
+    const denoiser = { ...pkg('fsr-rr'), onRequest: true }
+    const names = (gpuName: string | null) => autoInstallIds([pkg('fsr'), denoiser], gpu(gpuName))
+    for (const name of ['AMD Radeon RX 9070 XT', 'AMD Radeon(TM) RX 9060 XT', 'AMD Radeon AI PRO R9700']) {
+      expect(names(name), name).toEqual(['fsr', 'fsr-rr'])
+    }
+    for (const name of [
+      'AMD Radeon RX 7900 XTX',
+      'AMD Radeon R9 390',
+      'AMD Radeon RX 9070 XT (RADV GFX1201)',
+      'NVIDIA GeForce RTX 4070',
+      null,
+    ]) {
+      expect(names(name), String(name)).toEqual(['fsr'])
+    }
+    const there = { ...denoiser, status: 'Verified' as const }
+    expect(autoInstallIds([there], gpu('AMD Radeon RX 9070 XT'))).toEqual([])
+  })
+
   test('only Missing packages: one on disk with other files (Installed) or Verified is left alone', () => {
     const list = [pkg('agility', 'Verified'), pkg('sdl', 'Installed'), pkg('fsr')]
     expect(autoInstallIds(list, gpu('NVIDIA GeForce RTX 3090'))).toEqual(['fsr'])

@@ -3,6 +3,7 @@
 //! Telling a pad to turn its motors can take milliseconds, so the game leaves what it wants here and a thread of its own tells the newest.
 
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 
 use crate::feedback::{Feedback, Motors};
 use crate::joined::{MotorTarget, motor_updates};
@@ -22,6 +23,8 @@ struct Wanted {
 
 static WANTED: Mutex<Wanted> = Mutex::new(Wanted { motors: Motors::NONE, targets: Vec::new(), feedback: Feedback::FIRST, over: false });
 static CHANGED: Condvar = Condvar::new();
+static TELLING: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+static STOPPING: Mutex<()> = Mutex::new(());
 
 fn wanted() -> MutexGuard<'static, Wanted> {
     WANTED.lock().unwrap_or_else(PoisonError::into_inner)
@@ -63,27 +66,38 @@ fn tell(target: MotorTarget, motors: Motors) {
 
 /// Begins telling the pads.
 pub(crate) fn start() {
-    let telling = std::thread::Builder::new().name("input: rumble".into()).spawn(|| {
-        let mut told = Wanted::default();
-        loop {
-            let next = {
-                let mut wanted = wanted();
-                while *wanted == told {
-                    wanted = CHANGED.wait(wanted).unwrap_or_else(PoisonError::into_inner);
+    start_with(tell);
+}
+
+fn start_with(send: impl FnMut(MotorTarget, Motors) + Send + 'static) {
+    let telling = std::thread::Builder::new()
+        .name("input: rumble".into())
+        .spawn(move || {
+            let mut told = Wanted::default();
+            let mut send = send;
+            loop {
+                let next = {
+                    let mut wanted = wanted();
+                    while *wanted == told {
+                        wanted = CHANGED.wait(wanted).unwrap_or_else(PoisonError::into_inner);
+                    }
+                    wanted.clone()
+                };
+                motor_updates(&told.targets, &next.targets, next.motors, &mut send);
+                told = next;
+                if told.over {
+                    break;
                 }
-                wanted.clone()
-            };
-            motor_updates(&told.targets, &next.targets, next.motors, tell);
-            told = next;
-        }
-    });
-    if let Err(why) = telling {
-        tracing::warn!(%why, "pads: no rumble");
+            }
+        });
+    match telling {
+        Ok(telling) => *TELLING.lock().unwrap_or_else(PoisonError::into_inner) = Some(telling),
+        Err(why) => tracing::warn!(%why, "pads: no rumble"),
     }
 }
 
-/// Every motor off, before this returns, and for good.
-pub(crate) fn stop() {
+fn stop_with(mut send: impl FnMut(MotorTarget, Motors)) {
+    let _stopping = STOPPING.lock().unwrap_or_else(PoisonError::into_inner);
     let targets = {
         let mut wanted = wanted();
         wanted.over = true;
@@ -92,9 +106,30 @@ pub(crate) fn stop() {
         CHANGED.notify_one();
         std::mem::take(&mut wanted.targets)
     };
+    stop_worker();
     for target in targets {
-        tell(target, Motors::NONE);
+        send(target, Motors::NONE);
     }
+}
+
+fn telling() -> Option<JoinHandle<()>> {
+    TELLING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+}
+
+fn stop_worker() {
+    if let Some(telling) = telling() {
+        if let Err(why) = telling.join() {
+            tracing::warn!(?why, "pads: rumble worker stopped unexpectedly");
+        }
+    }
+}
+
+/// Every motor off, before this returns, and for good.
+pub(crate) fn stop() {
+    stop_with(tell);
     sdl::told();
 }
 
@@ -123,5 +158,65 @@ mod tests {
             set(1.0, 0.5);
             assert_eq!((wanted_speeds(), wanted().targets.len()), ((0, 0), 0));
         }
+    }
+
+    #[test]
+    fn stop_waits_for_a_rumble_already_being_told() {
+        if !crate::alone(
+            concat!(
+                module_path!(),
+                "::stop_waits_for_a_rumble_already_being_told"
+            ),
+            &[],
+        ) {
+            return;
+        }
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (telling_tx, telling_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (writes_tx, writes_rx) = mpsc::channel();
+        let worker_writes = writes_tx.clone();
+        start_with(move |_, motors| {
+            if motors != Motors::NONE {
+                telling_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                worker_writes.send("worker").unwrap();
+            }
+        });
+        route(&[MotorTarget::Host(0)]);
+        set(1.0, 0.0);
+        telling_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the worker should take the pending rumble");
+
+        let (stopped_tx, stopped_rx) = mpsc::channel();
+        let first_stopped = stopped_tx.clone();
+        // (Either of the two may be the one that stops it.)
+        let second_writes = writes_tx.clone();
+        let first = std::thread::spawn(move || {
+            stop_with(|_, _| writes_tx.send("stop").unwrap());
+            first_stopped.send(()).unwrap();
+        });
+        let second = std::thread::spawn(move || {
+            stop_with(move |_, _| second_writes.send("stop").unwrap());
+            stopped_tx.send(()).unwrap();
+        });
+        let returned_while_telling = stopped_rx.recv_timeout(Duration::from_millis(100)).is_ok();
+        release_tx.send(()).unwrap();
+        stopped_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("stop should finish after the worker");
+        stopped_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("both stops should finish");
+        first.join().unwrap();
+        second.join().unwrap();
+        assert!(
+            !returned_while_telling,
+            "stop returned while the worker could still write rumble"
+        );
+        assert_eq!(writes_rx.try_iter().collect::<Vec<_>>(), ["worker", "stop"]);
     }
 }
