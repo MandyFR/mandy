@@ -1151,17 +1151,33 @@ impl Views {
 
     /// Whether the slot shows a texture that it does not keep alive.
     fn is_stale(&self, slot: u32) -> bool {
-        let stands = || self.stands_in[slot as usize].load(Acquire);
-        if stands() == 0 {
-            return false;
-        }
-        let shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
-        let is = |r: &ID3D12Resource| r.as_raw() as usize == stands();
-        !match shard.get(&slot) {
+        self.stands_in[slot as usize].load(Acquire) != 0 && !self.keeps_shown(slot, &self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Whether `kept`, which is the slot's shard, has what the slot shows.
+    fn keeps_shown(&self, slot: u32, kept: &HashMap<u32, Keep>) -> bool {
+        let is = |r: &ID3D12Resource| r.as_raw() as usize == self.stands_in[slot as usize].load(Acquire);
+        match kept.get(&slot) {
             Some(Keep::Ours(t)) => is(&t.resource) || t.twins().is_some_and(|t| t.of.iter().flatten().any(is)),
             Some(Keep::File(t)) => is(t.resource()),
             None => false,
         }
+    }
+
+    /// Those of `slots` that show a texture they do not keep alive, by shards: each is locked once for all of its slots, not once for every slot.
+    /// (After Tequila 11402730; origin: NOTICE.md.)
+    fn stale_of(&self, slots: std::ops::Range<u32>) -> Vec<u32> {
+        let mut stale = Vec::new();
+        for first in slots.start..slots.end.min(slots.start + SHARDS as u32) {
+            let mut kept = None;
+            for slot in (first..slots.end).step_by(SHARDS).filter(|&slot| self.stands_in[slot as usize].load(Acquire) != 0) {
+                let kept = kept.get_or_insert_with(|| self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner()));
+                if !self.keeps_shown(slot, kept) {
+                    stale.push(slot);
+                }
+            }
+        }
+        stale
     }
 
     /// Looks through some of the slots in each frame, through all in [`ROUND`]: one that shows a texture it does not keep would have the card read
@@ -1169,10 +1185,7 @@ impl Views {
     fn look_through(&self, now: u64) {
         let each = TITLE.div_ceil(ROUND);
         let first = (now % u64::from(ROUND)) as u32 * each;
-        for slot in first..(first + each).min(TITLE) {
-            if !self.is_stale(slot) {
-                continue;
-            }
+        for slot in self.stale_of(first..(first + each).min(TITLE)) {
             // (Whoever writes it has this, and may have been between the two.)
             let _making = self.places.making(slot);
             if self.is_stale(slot) {
@@ -2449,6 +2462,68 @@ mod tests {
         assert_eq!(gpu.complaints(), Vec::<String>::new());
         // SAFETY: a plain question.
         unsafe { gpu.device.GetDeviceRemovedReason() }.expect("the card is there");
+    }
+
+    /// Looking through many slots by shards finds the same as asking each of them.
+    #[test]
+    fn slots_are_looked_through_by_shards() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+        let v = Views::new(&gpu.device, space, textures, tables, Files::new(&gpu.device).expect("the books")).expect("views");
+        let shape = [3, 0, 0, 0, 64, 0, 64, 1 | 1 << 16, 28, 1, 0, 0, 1, 0];
+        let _texture = v.textures.of(0x9100, &shape).expect("a texture");
+        let all = 1000..1400;
+        for slot in all.clone().step_by(3) {
+            v.own(slot, 0x9100, &shape, None, false);
+        }
+        assert_eq!(v.stale_of(all.clone()), []);
+        // Two of one shard, one that shows another texture than it keeps, and one behind the end.
+        for slot in [1003, 1003 + 3 * SHARDS as u32, 1400 - 1] {
+            v.turn(slot, None);
+            assert!(v.is_stale(slot));
+        }
+        v.stands_in[1006].store(0xdead_beef, Release);
+        let mut found = v.stale_of(all.start..1399);
+        found.sort_unstable();
+        assert_eq!(found, all.clone().filter(|&slot| slot < 1399 && v.is_stale(slot)).collect::<Vec<_>>());
+        assert_eq!(found, [1003, 1006, 1003 + 3 * SHARDS as u32]);
+        assert_eq!((v.stale_of(1399..1400), v.stale_of(5..5)), (vec![1399], vec![]));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// What looking through a frame's share of the slots takes, asked one by one and by shards.
+    #[test]
+    #[ignore = "takes its time, for its numbers"]
+    fn what_looking_through_the_slots_costs() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+        let v = Views::new(&gpu.device, space, textures, tables, Files::new(&gpu.device).expect("the books")).expect("views");
+        let shape = [3, 0, 0, 0, 64, 0, 64, 1 | 1 << 16, 28, 1, 0, 0, 1, 0];
+        let _texture = v.textures.of(0x9100, &shape).expect("a texture");
+        let share = 0..TITLE.div_ceil(ROUND);
+        for every in [16, 4, 1] {
+            for slot in share.clone().step_by(every) {
+                v.own(slot, 0x9100, &shape, None, false);
+            }
+            let time = |look: &dyn Fn() -> usize| {
+                let mut all: Vec<_> = (0..200)
+                    .map(|_| {
+                        let began = std::time::Instant::now();
+                        assert_eq!(std::hint::black_box(look()), 0);
+                        began.elapsed()
+                    })
+                    .collect();
+                all.sort_unstable();
+                all[100]
+            };
+            let one = time(&|| share.clone().filter(|&slot| v.is_stale(slot)).count());
+            let shards = time(&|| v.stale_of(share.clone()).len());
+            println!("one slot of {every} filled: one by one {one:?}, by shards {shards:?}");
+        }
     }
 
     /// The engine makes views for shaders to write its depth textures through when it makes those, and hardly ever writes one: such a slot shows
