@@ -16,7 +16,7 @@ Stock `leonida` only supported keyboard-as-gamepad buttons with no mouse input. 
 
 ### Default PC Keyboard & Mouse Bindings
 
-The letters below are those of a US keyboard, and stand for a **place**: the ready-made layouts are under the same fingers on every keyboard. On a French (AZERTY) one you move with `Z` `Q` `S` `D`, take cover with `A` and aim with `W`; on a German (QWERTZ) one `Y` and `Z` change places. The keyboard is the one Windows has for the game's window, and changing it while you play (`Win` + `Space`) takes the keys along. `M` stays `M`, for the map. `F1` → Keys and the key caps show the letters of your own keyboard (in the Stable engine the key caps on the screen follow at the next start, as for any key you change).
+The letters below are those of a US keyboard, and stand for a **place**: the ready-made layouts are under the same fingers on every keyboard. On a French (AZERTY) one you move with `Z` `Q` `S` `D`, take cover with `A` and aim with `W`; on a German (QWERTZ) one `Y` and `Z` change places. The keyboard is the one Windows has for the game's window, and changing it while you play (`Win` + `Space`) takes the keys along. `M` stays `M`, for the map. `F1` → Keys and the key caps show the letters of your own keyboard (the key caps on the screen may show the old keys until the next start, in either engine, as for any key you change).
 
 | Action | Default Key / Mouse Button | Xbox Equivalent |
 |---|---|---|
@@ -115,7 +115,7 @@ Several ports of the game keep their keys in a file named `bindings.ini`. `F1` �
 These need build 1.0.2.1 (checked at start) and change nothing when left off.
 
 ### Puzzle drag (swipe / drag / turn minigames)
-When a puzzle shows the **R** stick icon, hold **R** or **Mouse5** and move the mouse in the indicated direction. You can keep the mouse still to hold the angle, or trace a circle to turn the stick. Release the button to center it.
+When a puzzle shows the **R** stick icon, hold **R** or **Mouse5** and move the mouse in the indicated direction. You can keep the mouse still to hold the angle, or trace a circle to turn the stick. Release the button to center it. If a puzzle in a vehicle also needs the keys that move you, press **F5** first, and again afterwards.
 
 Classic PC uses **Mouse4** for left-stick puzzles. Both drag bindings are editable in `F1` → Keys or with `left_stick_drag` and `right_stick_drag`. The camera pauses during a drag. `stick_drag_range` (default 400 mouse counts) sets how far you move the mouse to reach the edge of the stick's range.
 

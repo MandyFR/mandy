@@ -181,6 +181,7 @@ pub unsafe fn install(base: usize, host: Host) {
         cutscene_question::install,
         many_doors::install,
         no_model::install,
+        old_page::install,
         sound_effects::install,
         lists_of_returns::install,
         vehicle_search::install,

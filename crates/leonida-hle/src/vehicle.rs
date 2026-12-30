@@ -189,6 +189,10 @@ fn ptr_ok_u16(at: u64) -> bool {
 
 /// Keyboard driving is on (and the build known): as F1 has it now, where it can be changed in play.
 pub fn keyboard_driving() -> bool {
+    #[cfg(test)]
+    if crate::pretend::now().is_some() {
+        return mouse::keyboard_driving_wanted();
+    }
     if keyboard_driving_follows() { mouse::keyboard_driving_wanted() } else { KEYBOARD_DRIVING.load(Ordering::Relaxed) }
 }
 
@@ -466,6 +470,10 @@ pub(crate) unsafe fn wanted_stars(base: usize) -> Option<u8> {
 /// Where the local player sits: none on foot, out of play, or when neither
 /// feature is on.
 pub fn seat() -> Seat {
+    #[cfg(test)]
+    if let Some(place) = crate::pretend::now() {
+        return place.seat;
+    }
     static LAST: AtomicU8 = AtomicU8::new(0);
     // SAFETY: `BASE` is set only for the image of build 1.0.2.1.
     let seat = unsafe { seat_in(BASE.load(Ordering::Acquire)) }.unwrap_or(Seat::None);
@@ -740,6 +748,10 @@ unsafe fn cinematic_camera_active_in(base: usize) -> (bool, &'static str) {
 /// Returns `true` when the title's Cinematic Camera (or another non-gameplay camera
 /// director) is rendering (`0x144e747b0`, `0x1420096c3`, `0x14123ede3`).
 pub fn is_cinematic_camera_active() -> bool {
+    #[cfg(test)]
+    if let Some(place) = crate::pretend::now() {
+        return place.cinematic;
+    }
     static LAST: AtomicBool = AtomicBool::new(false);
     let base = BASE.load(Ordering::Acquire);
     let (active, director) = if base == 0 || !in_play(base) {
