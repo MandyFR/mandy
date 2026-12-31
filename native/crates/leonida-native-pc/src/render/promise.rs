@@ -47,14 +47,26 @@ struct Promise {
     more: u64,
 }
 
+/// What Windows can promise as things are, and what the page files may still grow by.
+pub(super) fn as_it_is() -> Option<(u64, u64)> {
+    let said = asked()?;
+    Some((said.ullAvailPageFile, growth(said.ullTotalPageFile, said.ullTotalPhys)))
+}
+
 fn promise() -> Option<Promise> {
+    let said = asked()?;
+    // (What is held for the game is there for it.)
+    let left = said.ullAvailPageFile + super::page_file::held();
+    Some(Promise { left, all: said.ullTotalPageFile, more: growth(said.ullTotalPageFile, said.ullTotalPhys) })
+}
+
+fn asked() -> Option<MEMORYSTATUSEX> {
     // SAFETY: a question with a structure that says how large it is.
-    let said = unsafe {
+    unsafe {
         let mut all: MEMORYSTATUSEX = std::mem::zeroed();
         all.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
         (GlobalMemoryStatusEx(&mut all) != 0).then_some(all)
-    }?;
-    Some(Promise { left: said.ullAvailPageFile, all: said.ullTotalPageFile, more: growth(said.ullTotalPageFile, said.ullTotalPhys) })
+    }
 }
 
 /// How many bytes of textures nobody shows may stay, of `kept` that there are. `spare`: what is free already in heaps that have not gone back yet.
@@ -85,7 +97,8 @@ pub(crate) fn line() -> Option<String> {
         let mut game: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
         game.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
         (K32GetProcessMemoryInfo(GetCurrentProcess(), &mut game, game.cb) != 0).then_some(game.PagefileUsage as u64)
-    }?;
+    }?
+    .saturating_sub(super::page_file::held());
     Some(said(p, ours))
 }
 

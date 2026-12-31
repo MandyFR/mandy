@@ -547,6 +547,8 @@ pub(crate) struct Counts {
     /// Of those: how many the engine had built with none in them.
     pub(super) of_none: AtomicU64,
     pub(super) instances: AtomicU64,
+    /// Calls that asked for structures of geometry and of instances at once.
+    pub(super) both_kinds: AtomicU64,
     pub(super) made_small: AtomicU64,
     pub(super) unpacked: AtomicU64,
     pub(super) triangles: AtomicU64,
@@ -1465,7 +1467,7 @@ impl Rays {
         let stretch: u64 = self.dealt.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|s| s.1).sum();
         let ((taken, memory), (kept, pool)) = (self.structures.bytes(), self.pool.bytes());
         format!(
-            "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
+            "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} calls for both kinds at once, {} made smaller; {} buffers unpacked, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, the last ends at {} MiB, triangles beside them {} of {} MiB, the last end at {} MiB; \
              {} sizes asked, {} taken, {} given back, {} without memory; geometries with nothing to build: {} by their records, {} for want of corners, beside full ones in {} structures; {} times one was named before it was built, {} times none was named; \
              of files {} given back that were no more, {} named that were another's; \
@@ -1478,6 +1480,7 @@ impl Rays {
             n(&c.updated),
             n(&c.of_instances),
             n(&c.instances),
+            n(&c.both_kinds),
             n(&c.made_small),
             n(&c.unpacked),
             n(&c.triangles),
