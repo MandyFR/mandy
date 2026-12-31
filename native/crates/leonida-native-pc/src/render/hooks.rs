@@ -152,6 +152,11 @@ pub(super) fn before_the_loss() -> String {
     STATE.get().map_or_else(String::new, |s| s.lists.before_the_loss())
 }
 
+/// See [`super::behind`].
+pub(super) fn behind_the_noughts() -> Option<String> {
+    STATE.get().map(|s| s.r.behind_the_noughts())
+}
+
 /// See [`Submission::how_far`].
 pub(super) fn how_far() -> Option<String> {
     STATE.get().map(|s| s.lists.how_far())
@@ -1109,6 +1114,7 @@ extern "system" fn frame_ends() -> u64 {
             s.beds.lock().unwrap_or_else(|e| e.into_inner()).frame(r);
         });
         s.r.frame();
+        super::first_drawn::frame(s.r.ends.all());
         super::path_tracing::frame(&s.r);
         super::frames::ends(s.r.counts.draws.load(Relaxed));
         super::many::OURS.frame(s.r.counts.dispatches.load(Relaxed));

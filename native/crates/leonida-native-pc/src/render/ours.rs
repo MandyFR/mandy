@@ -155,6 +155,11 @@ pub(crate) fn what_is(va: u64) -> Option<String> {
     books().places.what_is(va)
 }
 
+/// All of them, with what each is ([`super::behind`]).
+pub(super) fn stretches() -> Vec<super::behind::Stretch> {
+    books().places.lock().iter().map(|(&at, &(bytes, kind, _))| (at, bytes, name(kind))).collect()
+}
+
 /// Which of those buffers ends nearest below an address that nobody knows, and how far below it: for a read past the end of one.
 pub(crate) fn nearest_below(va: u64) -> Result<Option<(u64, String)>, &'static str> {
     books().places.nearest_below(va)
@@ -496,6 +501,11 @@ pub(super) fn say(when: &str) {
 pub(super) fn follow(made: u64, waiting: u64) {
     static MOMENTS: Mutex<Moments> = Mutex::new(Moments { pipelines: false, world: false, over: false });
     let come = MOMENTS.lock().unwrap_or_else(PoisonError::into_inner).come(made, waiting, super::frames::world_drawn(), card::memory_used);
+    if come.contains(&"the world is up")
+        && let Some(line) = super::hooks::behind_the_noughts()
+    {
+        tracing::info!("PC renderer: {line}");
+    }
     come.into_iter().for_each(say);
 }
 

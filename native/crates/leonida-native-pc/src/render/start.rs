@@ -238,6 +238,8 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         thread("pc-landed".into(), Box::new(move || l.work()))?;
         let l = lists.clone();
         thread("pc-lists".into(), Box::new(move || l.make_ready()))?;
+        let l = lists.clone();
+        thread("pc-stands".into(), Box::new(move || super::standing::work(&l)))?;
     }
     {
         let (r, mapper) = (r.clone(), r.space.mapper().clone());
@@ -285,6 +287,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
             }
         };
         thread("pc-alive".into(), Box::new(turns))?;
+        if let Some(beats) = beats {
+            let l = lists.clone();
+            thread("pc-put-off".into(), Box::new(move || super::put_off::work(&l, beats, super::card::intel())))?;
+        }
     }
     {
         let (r, own, lists) = (r.clone(), prepare::own_list(places), known(places));
