@@ -264,7 +264,7 @@ impl Ours {
             let n = |at: usize| line.get(at).ok_or_else(|| format!("a register's line: {line:?}")).and_then(|w| number::<u32>(w));
             let b = |at: usize| n(at).and_then(|v| u8::try_from(v).map_err(|e| e.to_string()));
             let there = match line[0] {
-                "alone" => true,
+                "alone" | "fast" => true,
                 "user" => {
                     let at = n(1)?;
                     host.user_data.iter().any(|u| {

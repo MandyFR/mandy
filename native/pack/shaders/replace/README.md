@@ -33,7 +33,8 @@ translator chooses them for the program; `crates/leonida-native-pack` compiles t
 translation has something else at one of them. an earlier port's own renderer compiles the source without it.
 
 A line `alone` in that file says that the source has this form only. NVIDIA's cards take it, compiled without the `fast` flag (`-Gis`); every other
-card has the translation, and so has a pack where one of the registers is another.
+card has the translation, and so has a pack where one of the registers is another. With a line `fast` beside it the flag stays, for a program that
+needs it to be the quicker one; say then how far it is from the exact translation.
 
 ## The one rule: you replace the code, not the interface
 
