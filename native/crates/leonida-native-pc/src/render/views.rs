@@ -2007,8 +2007,12 @@ impl Views {
     pub(crate) unsafe fn sampler_record(&self, slot: u32, record: u64) {
         self.counts.samplers.fetch_add(1, Relaxed);
         // SAFETY: the caller's.
-        match self.described.read(&unsafe { get::<samplers::Record>(record as usize) }) {
-            Some(words) if slot < SAMPLERS => self.sampler(slot, words),
+        let record = unsafe { get::<samplers::Record>(record as usize) };
+        match self.described.read(&record) {
+            Some(words) if slot < SAMPLERS => {
+                self.sampler(slot, words);
+                self.sampler(slot + samplers::TWINS, self.described.twin(&record).unwrap_or(words));
+            }
             _ => self.why("a sampler record that is none"),
         }
     }

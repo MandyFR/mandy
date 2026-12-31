@@ -398,6 +398,9 @@ const UNTRACED_RAYS: [u64; 11] = [
 /// first of them, `0x4a91_3b36_d8c4_f41d` by its code, has that since the pack's first number.
 const GATHERED: [u64; 3] = [0x0ffd_3b91_1e35_e7d0, 0x6547_aeee_f562_cc81, 0xcdaa_46da_629c_a631];
 
+/// The concrete of the bridges, which reads its normal maps through the twin of a sampler since number 7 (`by_hash/code.rs`).
+const CONCRETE: u64 = 0xd4f7_cbbb_f181_e452;
+
 /// The programs the converter makes otherwise with each number of the pack, the oldest first (`PACK_IS` of `apps/game/src/play.rs`, where each number says
 /// why). A pack of an earlier number has all others as they are now, and the next one takes them from it ([`Before`]): so a number may stand here only if
 /// a whole pack was held against the one before it, and nothing else had changed. `|_| true` for one that changes them all, or where nobody looked.
@@ -412,7 +415,7 @@ const CHANGED: &[(u32, fn(u64) -> bool)] = &[
         h == RAIN || h == WATER_RESOLVED || these.iter().any(|these| these.contains(&h))
     }),
     // (And ours that says which pixels get a ray of the reflections: ours are put into every new pack as this version has them.)
-    (7, |h| GATHERED.contains(&h)),
+    (7, |h| h == CONCRETE || GATHERED.contains(&h)),
 ];
 
 /// Whether what changed since number `since` is known: every number behind it is in [`CHANGED`], and it is none of a later version.
@@ -1524,7 +1527,7 @@ mod tests {
         assert!(WIDE.into_iter().all(|h| anew(h, 4) && !anew(h, 5)));
         assert!(SHORT_PLACES.into_iter().all(|h| anew(h, 5) && !anew(h, 6)));
         assert!(LIGHTS.into_iter().all(|h| anew(h, 5) && !anew(h, 6) && ours::has_for(h, true, true)));
-        assert!(GATHERED.into_iter().all(|h| anew(h, 6) && !anew(h, 7)));
+        assert!(GATHERED.into_iter().chain([CONCRETE]).all(|h| anew(h, 6) && !anew(h, 7)));
     }
 
     /// The converter's two lists of programs that ask whether a ray was traced, and what is said of them here: the same programs.
