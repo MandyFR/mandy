@@ -197,7 +197,7 @@ impl Buffers {
 
     fn took(&self, began: Instant) {
         self.counts.microseconds.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-        slow::spent(On::Buffers, began.elapsed());
+        slow::spent(On::Buffers, began);
     }
 
     /// The engine made a buffer, or made it again; its first bytes are in its memory.

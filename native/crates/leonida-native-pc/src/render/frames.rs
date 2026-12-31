@@ -238,7 +238,10 @@ pub(super) fn shown() {
         let since = rate.meanwhile.frame();
         // (What the engine's thread made is shown one or two frames later.)
         let felt = rate.slow.frame(so_far(), took, usual).filter(|_| world_drawn()).map(|line| {
-            let parts = [super::tick::longest(took + 2 * usual), since.map(|s| s.to_string())];
+            let within = took + 2 * usual;
+            let tick = super::tick::longest(within);
+            let waited = crate::engine::waits::longest(tick.as_ref().map(|t| [t.began, t.ended]), within);
+            let parts = [tick.map(|t| t.line), waited, since.map(|s| s.to_string())];
             (took, line, parts.into_iter().flatten().map(|p| format!("; {p}")).collect::<String>())
         });
         let past = rate.one(now, drawn);

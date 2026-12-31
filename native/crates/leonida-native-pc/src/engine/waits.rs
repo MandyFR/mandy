@@ -11,6 +11,10 @@
 //! thread looks on for so long whether the graph is done before it goes to sleep as the engine has
 //! it. If it is done by then the engine's function finds nothing to wait for, as it does when the jobs were quicker; nobody has to wake anybody. It costs a
 //! processor for that time.
+//!
+//! A wait of the main thread's of more than 5 ms is remembered for a moment, with the places in the engine's code that led to it: a long frame's line
+//! names the longest ([`longest`]). That is two looks at the clock for a wait that has something to wait for, and a microsecond or two more for a long
+//! one. `LEONIDA_NATIVE_WAIT_PLACES=0`: it is not.
 use std::arch::x86_64::_mm_pause;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
@@ -22,6 +26,7 @@ use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 
 const COUNTS: &str = "LEONIDA_NATIVE_WAITS";
 const LOOKS: &str = "LEONIDA_NATIVE_WAIT_LOOK";
+const PLACES: &str = "LEONIDA_NATIVE_WAIT_PLACES";
 
 /// A function's beginning: `push rsi; sub rsp, 20h`.
 const ENTRY: [u8; 5] = [0x56, 0x48, 0x83, 0xEC, 0x20];
@@ -48,6 +53,9 @@ struct State {
     end: usize,
     counts: bool,
     look: Duration,
+    /// Long waits are remembered.
+    places: bool,
+    long: Mutex<[Option<Long>; KEPT]>,
     /// The main thread's number (nought: not known yet).
     main: AtomicU32,
     /// Where the two threads wait now (nought: they do not).
@@ -59,6 +67,55 @@ struct State {
     done: AtomicU64,
     slept: AtomicU64,
     seen: Mutex<Seen>,
+}
+
+/// A wait of the main thread's is a long one from here on. (Waking a thread takes some tens of microseconds, a usual frame's longest wait some
+/// milliseconds.)
+const LONG: Duration = Duration::from_millis(5);
+/// So many of them are kept, for so long: a picture is shown a few frames after what it waited for.
+const KEPT: usize = 16;
+const KEPT_FOR: Duration = Duration::from_secs(2);
+/// So many places of the engine's tell where it was: the nearest are often functions that wait for whoever calls them.
+const UP: usize = 3;
+
+/// One such wait.
+#[derive(Clone, Copy)]
+struct Long {
+    over: Instant,
+    took: Duration,
+    what: &'static str,
+    /// The nearest first (nought: no more are known).
+    places: [usize; UP],
+}
+
+impl std::fmt::Display for Long {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let places: Vec<_> = self.places.iter().filter(|&&at| at != 0).map(|at| format!("+{at:#x}")).collect();
+        let places = if places.is_empty() { "a place nobody knows".to_owned() } else { places.join(" < ") };
+        write!(f, "{:.1} ms for {}, at {places}", self.took.as_secs_f64() * 1000.0, self.what)
+    }
+}
+
+/// Keeps one more: in the place of one that is long over, or else of the shortest, if that is shorter.
+fn keep(kept: &mut [Option<Long>; KEPT], one: Long) {
+    let worth = |l: &Option<Long>| l.filter(|l| one.over.saturating_duration_since(l.over) < KEPT_FOR).map_or(Duration::ZERO, |l| l.took);
+    if let Some(least) = kept.iter_mut().min_by_key(|l| worth(l)).filter(|l| worth(l) < one.took) {
+        *least = Some(one);
+    }
+}
+
+/// For a long frame's line: the longest of those that ended in its `tick`, and the longest since `from` that did not, if it was longer. None: there was
+/// no long one.
+fn longest_of(kept: &[Option<Long>], tick: Option<[Instant; 2]>, from: Option<Instant>) -> Option<String> {
+    let inside = |l: &Long| tick.is_some_and(|[began, ended]| (began..=ended).contains(&l.over));
+    let most = |those: &dyn Fn(&Long) -> bool| kept.iter().flatten().filter(|l| those(l)).max_by_key(|l| l.took);
+    let within = most(&inside);
+    let beside = most(&|l| !inside(l) && from.is_none_or(|from| l.over >= from)).filter(|l| within.is_none_or(|w| w.took < l.took));
+    let within = within.map(|l| format!("the main thread's longest wait in it was {l}"));
+    let where_ = if tick.is_some() { "outside of that tick " } else { "" };
+    let beside = beside.map(|l| format!("{where_}the main thread waited {l}"));
+    let both: Vec<_> = within.into_iter().chain(beside).collect();
+    (!both.is_empty()).then(|| both.join("; "))
 }
 
 /// (On a line of its own: another thread reads it all the time.)
@@ -122,10 +179,32 @@ impl Place {
 impl State {
     /// A place of the engine's that called us: the first one on the way up.
     fn caller(&self) -> usize {
-        let mut up = [std::ptr::null_mut(); 8];
+        self.callers::<8>()[0]
+    }
+
+    /// The nearest places of the engine's that led to us, of the last `N` calls.
+    fn callers<const N: usize>(&self) -> [usize; UP] {
+        let (mut up, mut places) = ([std::ptr::null_mut(); N], [0; UP]);
         // SAFETY: room for as many as it is told.
         let n = unsafe { RtlCaptureStackBackTrace(1, up.len() as u32, up.as_mut_ptr(), std::ptr::null_mut()) };
-        up[..usize::from(n)].iter().map(|&at| at as usize).find(|at| (self.base..self.end).contains(at)).map_or(0, |at| at - self.base)
+        let engines = up[..usize::from(n)].iter().map(|&at| at as usize).filter(|at| (self.base..self.end).contains(at));
+        places.iter_mut().zip(engines).for_each(|(place, at)| *place = at - self.base);
+        places
+    }
+
+    /// The main thread waits in `engines` for `what`. If that is long it is remembered, with where it was.
+    fn timed(&self, what: &'static str, places: impl FnOnce() -> [usize; UP], engines: impl FnOnce()) {
+        if !self.places {
+            return engines();
+        }
+        let began = Instant::now();
+        engines();
+        let over = Instant::now();
+        let took = over.saturating_duration_since(began);
+        if took > LONG {
+            let one = Long { over, took, what, places: places() };
+            keep(&mut self.long.lock().unwrap_or_else(PoisonError::into_inner), one);
+        }
     }
 
     fn is_main(&self) -> bool {
@@ -153,10 +232,13 @@ impl State {
         if self.counts {
             self.main_at.0.store(at, Relaxed);
         }
-        if !self.look.is_zero() {
-            if look_on(open, self.look) { &self.done } else { &self.slept }.fetch_add(1, Relaxed);
-        }
-        engines();
+        let waits = || {
+            if !self.look.is_zero() {
+                if look_on(open, self.look) { &self.done } else { &self.slept }.fetch_add(1, Relaxed);
+            }
+            engines();
+        };
+        self.timed("its jobs", || self.callers::<24>(), waits);
         self.main_at.0.store(0, Relaxed);
     }
 
@@ -285,7 +367,25 @@ unsafe extern "system" fn for_the_main_thread(of: usize) {
     at(|s| &s.render_at, MAIN.0, || unsafe { semaphore(&MAIN, of) });
 }
 unsafe extern "system" fn for_the_render_thread(of: usize) {
-    at(|s| &s.main_at, RENDER.0, || unsafe { semaphore(&RENDER, of) });
+    at(|s| &s.main_at, RENDER.0, || {
+        let engines = || unsafe { semaphore(&RENDER, of) };
+        match STATE.get() {
+            Some(state) => state.timed("the render thread", || [RENDER.0 + 5, 0, 0], engines),
+            None => engines(),
+        }
+    });
+}
+
+/// The main thread by Windows' number, once it is known.
+pub(crate) fn main_thread() -> Option<u32> {
+    STATE.get().map(|s| s.main.load(Relaxed)).filter(|&thread| thread != 0)
+}
+
+/// What a long frame's line says of the main thread's waits: the longest of those in its `tick` (when that began and ended), and one that was longer
+/// than that and ended elsewhere, no longer ago than `within`.
+pub(crate) fn longest(tick: Option<[Instant; 2]>, within: Duration) -> Option<String> {
+    let kept = *STATE.get()?.long.lock().unwrap_or_else(PoisonError::into_inner);
+    longest_of(&kept, tick, Instant::now().checked_sub(within))
 }
 
 /// What happened since the last time, for the log.
@@ -312,14 +412,14 @@ fn micros(value: Option<&str>) -> Option<Duration> {
 /// # Safety
 /// See [`super::install`].
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {
-    let counts = counted();
+    let (counts, places) = (counted(), crate::render::stays_on(PLACES));
     let asked = std::env::var(LOOKS).ok();
     let nothing_said = asked.as_deref().is_none_or(|v| v.trim().is_empty());
     let look = if nothing_said && !crate::render::has_room() { Some(Duration::ZERO) } else { micros(asked.as_deref()) }.unwrap_or_else(|| {
         tracing::warn!("the engine: {LOOKS}={} says nothing: microseconds, 20000 at the most", asked.unwrap_or_default());
         Duration::ZERO
     });
-    if !counts && look.is_zero() {
+    if !counts && !places && look.is_zero() {
         return Ok(());
     }
     let state = State {
@@ -328,6 +428,8 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         end: base + unsafe { size(base) },
         counts,
         look,
+        places,
+        long: Mutex::default(),
         main: AtomicU32::new(0),
         main_at: Alone(AtomicUsize::new(0)),
         render_at: Alone(AtomicUsize::new(0)),
@@ -344,15 +446,24 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         // SAFETY: by contract; the bytes are compared, and ours take what the engine's do.
         unsafe { leonida_native_loader::detour(base + rva, &ENTRY, &[], ours, engines) }.map_err(|e| format!("the engine: a wait at +{rva:#x}: {e}"))?;
     }
+    let calls = [
+        (&RENDER, for_the_render_thread as *const () as usize, counts || places),
+        (&LIST, for_the_list as *const () as usize, counts),
+        (&MAIN, for_the_main_thread as *const () as usize, counts),
+    ];
+    for (call, ours, _) in calls.into_iter().filter(|call| call.2) {
+        // SAFETY: as above.
+        unsafe { leonida_native_loader::call_site(base + call.0, &call.1, ours) }.map_err(|e| format!("the engine: a wait at +{:#x}: {e}", call.0))?;
+    }
     if counts {
-        let calls = [(&LIST, for_the_list as *const () as usize), (&MAIN, for_the_main_thread as *const () as usize), (&RENDER, for_the_render_thread as *const () as usize)];
-        for (call, ours) in calls {
-            // SAFETY: as above.
-            unsafe { leonida_native_loader::call_site(base + call.0, &call.1, ours) }.map_err(|e| format!("the engine: a wait at +{:#x}: {e}", call.0))?;
-        }
         std::thread::Builder::new().name("pc-waits".into()).spawn(watch).map_err(|e| format!("the engine: its waits: {e}"))?;
     }
-    tracing::info!("the engine: its waits are {}; the main thread looks on for {} us ({COUNTS}, {LOOKS})", if counts { "counted" } else { "not counted" }, look.as_micros());
+    tracing::info!(
+        "the engine: its waits are {}; the main thread looks on for {} us, and its long waits are {} ({COUNTS}, {LOOKS}, {PLACES})",
+        if counts { "counted" } else { "not counted" },
+        look.as_micros(),
+        if places { "remembered" } else { "not remembered" }
+    );
     Ok(())
 }
 
@@ -391,6 +502,8 @@ mod tests {
             end: 0,
             counts,
             look,
+            places: true,
+            long: Mutex::default(),
             main: AtomicU32::new(0),
             main_at: Alone(AtomicUsize::new(0)),
             render_at: Alone(AtomicUsize::new(0)),
@@ -455,6 +568,75 @@ mod tests {
         assert_eq!(s.main_at.0.load(Relaxed), 0);
         std::thread::scope(|t| _ = t.spawn(|| s.waits(Some(&AtomicU32::new(1)), || ())));
         assert_eq!(s.waits.load(Relaxed), 1);
+    }
+
+    /// (By the clock, with a sleep: longer than asked for on a busy PC, never shorter.)
+    #[test]
+    fn only_a_long_wait_of_the_main_thread_is_remembered() {
+        let mut s = state(false, Duration::ZERO);
+        // (The whole address space is the program's: this test's own functions are places in it.)
+        s.end = usize::MAX;
+        let open = AtomicU32::new(1);
+        let sleeps = || std::thread::sleep(LONG + Duration::from_millis(1));
+        let kept = |s: &State| s.long.lock().unwrap().iter().flatten().copied().collect::<Vec<_>>();
+        s.waits(Some(&open), sleeps);
+        assert!(kept(&s).is_empty(), "nobody knows the main thread yet");
+        s.main.store(unsafe { GetCurrentThreadId() }, Relaxed);
+        s.waits(None, sleeps);
+        assert!(kept(&s).is_empty(), "there was nothing to wait for");
+        // (On a busy PC a moment may last: then once more.)
+        let short = (0..50).any(|_| {
+            s.waits(Some(&open), || ());
+            std::mem::take(&mut *s.long.lock().unwrap()).iter().flatten().count() == 0
+        });
+        assert!(short, "a short one");
+        s.waits(Some(&open), sleeps);
+        let [one] = kept(&s)[..] else { panic!("one") };
+        assert!(one.took > LONG && one.what == "its jobs" && one.places.iter().all(|&at| at != 0), "{one}");
+        std::thread::scope(|t| _ = t.spawn(|| s.waits(Some(&open), sleeps)));
+        s.places = false;
+        s.waits(Some(&open), sleeps);
+        assert_eq!(kept(&s).len(), 1, "another thread's, and one with the switch off");
+    }
+
+    #[test]
+    fn a_long_frames_line_has_the_longest_wait_and_where_it_was() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let one = |over, ms, what, places| Long { over: at(over), took: Duration::from_millis(ms), what, places };
+        let mut kept = [None; KEPT];
+        assert_eq!(longest_of(&kept, Some([at(0), at(100)]), None), None);
+        keep(&mut kept, one(20, 9, "its jobs", [0x10, 0, 0]));
+        keep(&mut kept, one(90, 45, "its jobs", [WORLD, 0x123, 0]));
+        keep(&mut kept, one(130, 30, "the render thread", [RENDER.0 + 5, 0, 0]));
+        let inside = "the main thread's longest wait in it was 45.0 ms for its jobs, at +0x67b779 < +0x123";
+        assert_eq!(longest_of(&kept, Some([at(0), at(100)]), None).as_deref(), Some(inside));
+        // One outside of the tick has a word if it was longer, and not too long ago.
+        let outside = "outside of that tick the main thread waited 45.0 ms for its jobs, at +0x67b779 < +0x123";
+        let both = format!("the main thread's longest wait in it was 30.0 ms for the render thread, at +0x23cf735; {outside}");
+        assert_eq!(longest_of(&kept, Some([at(100), at(140)]), Some(at(50))), Some(both.clone()));
+        assert_eq!(longest_of(&kept, Some([at(100), at(140)]), Some(at(95))).as_deref(), both.split_once("; ").map(|b| b.0));
+        assert_eq!(longest_of(&kept, None, Some(at(200))), None);
+        assert_eq!(longest_of(&kept, None, Some(at(50))).as_deref(), outside.strip_prefix("outside of that tick "), "no tick is known");
+        // With no room left the shortest goes, and not for a shorter one; and those that are long over go first.
+        (0..KEPT as u64).for_each(|i| keep(&mut kept, one(140 + i, 20 + i, "its jobs", [i as usize + 1, 0, 0])));
+        keep(&mut kept, one(170, 6, "its jobs", [0x99, 0, 0]));
+        let took = |kept: &[Option<Long>]| kept.iter().flatten().map(|l| l.took.as_millis()).min();
+        assert_eq!((took(&kept), kept.iter().flatten().count()), (Some(22), KEPT));
+        keep(&mut kept, one(5000, 6, "its jobs", [0x99, 0, 0]));
+        assert_eq!(took(&kept), Some(6));
+    }
+
+    /// Two looks at the clock and a call through two functions: a million of them.
+    #[test]
+    fn a_wait_that_is_over_at_once_costs_next_to_nothing() {
+        let s = state(false, Duration::ZERO);
+        s.main.store(unsafe { GetCurrentThreadId() }, Relaxed);
+        let (open, began) = (AtomicU32::new(1), Instant::now());
+        (0..1_000_000).for_each(|_| s.waits(Some(&open), || ()));
+        let took = began.elapsed();
+        println!("a wait with its time: {:.1} ns", took.as_nanos() as f64 / 1e6);
+        assert!(took < Duration::from_secs(5), "{took:?} for a million");
     }
 
     #[test]

@@ -536,7 +536,7 @@ impl Tex {
         };
         let c = &self.card.counts;
         c.making.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-        slow::spent(On::Making, began.elapsed());
+        slow::spent(On::Making, began);
         if let Some(m) = &made {
             c.made.fetch_add(1, Relaxed);
             c.alive.fetch_add(1, Relaxed);
@@ -1972,7 +1972,7 @@ impl Card {
             let waited = unsafe { self.resident.SetEventOnCompletion(ready, HANDLE::default()) };
             self.held_back.store(false, Relaxed);
             // (Part of getting a texture its memory, wherever that is waited for.)
-            slow::spent(On::Making, began.elapsed());
+            slow::spent(On::Making, began);
             let took = began.elapsed().as_micros() as u64;
             self.counts.memory_waits.fetch_add(1, Relaxed);
             self.counts.memory_waited.fetch_add(took, Relaxed);

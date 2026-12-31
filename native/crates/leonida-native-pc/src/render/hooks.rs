@@ -823,7 +823,7 @@ extern "system" fn page(ctx: usize, pointer: usize, bytes: usize) -> u64 {
     let from = Instant::now();
     let result = original!(O_PAGE, fn(usize, usize, usize) -> u64, ctx, pointer, bytes);
     listening("a page", |s| {
-        s.stock.page(from.elapsed());
+        s.stock.page(super::slow::spent(super::slow::On::Pages, from));
         filled(s, ctx, GRAPHICS_BLOCK, pointer, bytes);
     });
     result
@@ -1140,7 +1140,7 @@ extern "system" fn frame_ends() -> u64 {
         if parts.peek().is_some() {
             let began = std::time::Instant::now();
             parts.for_each(|part| s.say(part));
-            super::slow::spent(super::slow::On::Report, began.elapsed());
+            super::slow::spent(super::slow::On::Report, began);
         }
     });
     original!(O_FRAME_END, fn() -> u64,)

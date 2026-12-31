@@ -1829,7 +1829,7 @@ impl Space {
                         beside = heap.is_some();
                         Self::deal(b, heap.map_or_else(|| self.heap_to_deal(), Ok)?);
                         self.counts.at_once.fetch_add(1, Relaxed);
-                        slow::spent(On::Heaps, hurry.elapsed());
+                        slow::spent(On::Heaps, hurry);
                     }
                     // (The first ones first: the heaps behind them run empty.)
                     let tile = if beside { b.beside.pop_first() } else { b.free.pop_first() }.ok_or("no tile")?;
@@ -1888,7 +1888,7 @@ impl Space {
             self.set_also_before(g, true);
         }
         self.counts.mapping_us.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-        slow::spent(On::Mapping, began.elapsed());
+        slow::spent(On::Mapping, began);
         Ok(())
     }
 
