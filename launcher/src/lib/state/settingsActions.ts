@@ -8,6 +8,11 @@ import type { Stores } from './stores'
 /** What a control hands over: a switch a boolean, a slider a number, a number field a number or null, the rest a text. */
 export type RowInput = string | number | boolean | null
 
+/** A size in GB as the settings keep it: nothing for the game's own choice. (A row's reset hands on the null itself.) */
+function sizeOf(input: unknown): number | null {
+  return input === null || input === '' ? null : Number(input)
+}
+
 /**
  * A change of a row goes to the store its source names: a launch option to `setLaunch`, a game setting to `setValue`,
  * the window's own rows to the language, the theme and the interface size. Paths and buttons hold no value: their own
@@ -34,7 +39,8 @@ export function commitRow(stores: Stores, row: LayoutRow, input: RowInput): void
         const display = stores.displays.current?.find(({ id }) => id.toLowerCase() === String(input).toLowerCase())
         stores.settings.setLaunch('gameDisplayName', display?.name ?? '')
       }
-      const value = source.key === 'subrenderWorkers' ? Number(input) : input
+      const value =
+        source.key === 'subrenderWorkers' ? Number(input) : source.key === 'dstorageCacheGb' ? sizeOf(input) : input
       stores.settings.setLaunch(source.key, value as LaunchOptions[typeof source.key])
       return
     }

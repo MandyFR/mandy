@@ -356,6 +356,24 @@ fn a_change_goes_to_this_engine_in_its_words_and_into_the_file_in_mandys() {
     assert_eq!(style, "dlss_preset = M\nds_speaker = 0\n");
 }
 
+/// By itself the sharpness of textures goes by DLSS' model, so the row says Auto, and each of its three values can be chosen and stays.
+#[test]
+fn textures_in_full_can_be_chosen_with_any_model() {
+    let _one = one();
+    let at = Folder::new("sharpness");
+    let (mut menu, heard) = menu(&at, "");
+    i18n::set_language(Some("en"));
+    let row = Item::Opt(Menu::option("texture_sharpness").unwrap());
+    let there = menu.choices(row).unwrap();
+    assert_eq!((there.list.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), there.at, there.default), (vec!["Auto", "Off", "Soft", "Full"], 0, Some(0)));
+    for (to, kept, told) in [(3, "full", "off"), (2, "soft", "auto-soft"), (1, "off", "0"), (3, "full", "off"), (0, "default", "default")] {
+        menu.set_to(row, to);
+        assert_eq!(files(&at)[0].trim_end().rsplit('\n').next(), Some(format!("texture_sharpness = {kept}").as_str()));
+        assert_eq!(heard.take(), [format!("mip_bias = {told}")]);
+        assert_eq!(menu.choices(row).unwrap().at, to);
+    }
+}
+
 #[test]
 fn what_waits_for_the_next_start_says_so_until_it_is_taken_back() {
     let _one = one();
@@ -397,9 +415,10 @@ fn a_mac_is_offered_pictures_of_its_screens_shape() {
     // What is chosen goes into the file, and to the engine at the next start.
     let at = Folder::new("mac-size");
     let (mut menu, _) = menu_on(&at, "", Some((3456, 2234)));
+    i18n::set_language(Some("en")); // (The menu took the player's.)
     // They are told from the others, and come before them.
     let names: Vec<_> = menu.choices(size).unwrap().list.into_iter().map(|c| c.name).collect();
-    assert_eq!(names[..5], ["3456 \u{d7} 2160 \u{b7} MacBook", "3024 \u{d7} 1890 \u{b7} MacBook", "2304 \u{d7} 1440 \u{b7} MacBook", "1728 \u{d7} 1080 \u{b7} MacBook", "5120 \u{d7} 2160"], "{names:?}");
+    assert_eq!(names[..5], ["3456 \u{d7} 2160 \u{b7} MacBook", "3024 \u{d7} 1890 \u{b7} MacBook", "2304 \u{d7} 1440 \u{b7} MacBook", "1728 \u{d7} 1080 \u{b7} MacBook", "5120 \u{d7} 2160 \u{b7} Ultrawide"], "{names:?}");
     let to = names.iter().position(|name| name.starts_with("3024")).unwrap();
     menu.set_to(size, to);
     let [settings, ..] = files(&at);

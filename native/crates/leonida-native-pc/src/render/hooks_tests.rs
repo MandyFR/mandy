@@ -728,6 +728,26 @@ fn structures(d: &mut Desk, base: usize, b: usize) {
     assert_eq!(unsafe { (get::<u64>(gone + 0x10), get::<u64>(gone + 0x40)) }, (0, 0x3333));
     assert_eq!((rays.at(second), calls()[0].0), (None, GONE));
     assert!(rays.at(first).is_some());
+    // An entry the engine carries over keeps what it has. One whose memory went back, or that names somebody else's, gets some of its own.
+    let carried = |flags: u32, had: u64| {
+        put(entry, flags);
+        put(entry + 0x20, had);
+        assert_eq!(register(1, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 21), entry);
+        // SAFETY: the test's entry.
+        unsafe { get::<u64>(entry + 0x20) }
+    };
+    let theirs = rays.take(4096).unwrap();
+    assert_eq!(carried(1 << 9, first), first);
+    for had in [second, theirs] {
+        let new = carried(1 << 9, had);
+        assert!(new != had && rays.at(new).is_some_and(|(len, built)| len == sizes[0] && built.is_none()), "{had:#x}");
+        rays.given_back(new, "");
+    }
+    // The end of a file that names what is somebody else's by now takes nothing from them.
+    put(gone + 0x10, theirs);
+    at_place!(GONE, fn(u32))(2);
+    assert_eq!((rays.at(theirs), calls()[0].0), (Some((4096, None)), GONE));
+    rays.given_back(theirs, "");
     put(gone + 0x10, first);
     at_place!(GONE, fn(u32))(2);
     assert_eq!((rays.at(first), calls()[0].0), (None, GONE));

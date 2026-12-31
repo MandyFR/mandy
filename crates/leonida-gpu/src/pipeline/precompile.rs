@@ -111,20 +111,24 @@ const NAMING_SOURCES: [&[u8]; 3] = [include_bytes!("host.rs"), include_bytes!("s
 /// title (Mandy's marks followed the translation and the driver alone).
 ///
 /// Another where the static samplers have their places under Wine (NVIDIA), where the mesh pipelines are drawn without
-/// conservative rasterization (`super::plain_raster`), and where the shaders' anisotropic samplers filter at 16 to 1
-/// (`crate::sampler::aniso_16_in_shaders`): the names hold these there. To be asked with the device made.
+/// conservative rasterization (`super::plain_raster`), where the shaders' anisotropic samplers filter at 16 to 1
+/// (`crate::sampler::aniso_16_in_shaders`), and where the title's 16-bit depth is made in 32 bits (`crate::depth16`, an
+/// Arc of the B series): the names hold these there. To be asked with the device made.
 pub fn naming() -> String {
-    naming_with(sources(), super::samplers::claimed(), super::plain_raster::on(), crate::sampler::aniso_16_in_shaders().then(super::samplers::mark))
+    let aniso_16 = crate::sampler::aniso_16_in_shaders().then(super::samplers::mark);
+    naming_with(sources(), super::samplers::claimed(), super::plain_raster::on(), aniso_16, crate::depth16::wide())
 }
 
-fn naming_with(sources: &str, places_under_wine: bool, plain_raster: bool, aniso_16: Option<Vec<u8>>) -> String {
+fn naming_with(sources: &str, places_under_wine: bool, plain_raster: bool, aniso_16: Option<Vec<u8>>, wide_depth: bool) -> String {
     let places: Option<&[u8]> = places_under_wine.then_some(b"static samplers' places under Wine");
     let raster: Option<&[u8]> = plain_raster.then_some(b"mesh pipelines without conservative rasterization");
     let aniso = aniso_16.map(|mark| [b"static samplers at 16 to 1 but in compute", &mark[..]].concat());
-    if places.is_none() && raster.is_none() && aniso.is_none() {
+    // (The list's entries were named with the 16-bit format until 2.2.6: they are gone over once more there.)
+    let depth: Option<&[u8]> = wide_depth.then_some(b"16-bit depth in 32 bits, the shipped list's too");
+    if places.is_none() && raster.is_none() && aniso.is_none() && depth.is_none() {
         return sources.to_owned();
     }
-    naming_of([Some(sources.as_bytes()), places, raster, aniso.as_deref()].into_iter().flatten())
+    naming_of([Some(sources.as_bytes()), places, raster, aniso.as_deref(), depth].into_iter().flatten())
 }
 
 /// The hash of [`NAMING_SOURCES`], or the one it is taken for ([`AS_BEFORE`]).
@@ -372,22 +376,26 @@ mod tests {
     #[test]
     fn each_thing_the_names_hold_is_another_naming_than_2_2_1s() {
         let now = as_before(AS_BEFORE.0.to_owned());
-        assert_eq!(naming_with(&now, false, false, None), "1a95a0b46c99");
-        let places = naming_with(&now, true, false, None);
+        assert_eq!(naming_with(&now, false, false, None, false), "1a95a0b46c99");
+        let places = naming_with(&now, true, false, None, false);
         assert_ne!(places, "1a95a0b46c99");
-        assert_eq!((places.len(), &places), (12, &naming_with(&now, true, false, None)));
+        assert_eq!((places.len(), &places), (12, &naming_with(&now, true, false, None, false)));
         let later = as_before("0123456789ab".to_owned());
-        assert_eq!(naming_with(&later, false, false, None), "0123456789ab");
-        assert_ne!(naming_with(&later, true, false, None), places);
+        assert_eq!(naming_with(&later, false, false, None, false), "0123456789ab");
+        assert_ne!(naming_with(&later, true, false, None, false), places);
         // The mesh pipelines of an RX 7000 have names of their own too.
-        let raster = naming_with(&now, false, true, None);
-        assert!(raster.len() == 12 && raster != places && raster != "1a95a0b46c99" && raster != naming_with(&now, true, true, None));
+        let raster = naming_with(&now, false, true, None, false);
+        assert!(raster.len() == 12 && raster != places && raster != "1a95a0b46c99" && raster != naming_with(&now, true, true, None, false));
         // So have those that read through the shaders' anisotropic samplers at 16 to 1.
-        let aniso = [(false, false), (true, false), (false, true), (true, true)].map(|(places, raster)| naming_with(&now, places, raster, Some(b"a mark".to_vec())));
+        let aniso = [(false, false), (true, false), (false, true), (true, true)].map(|(places, raster)| naming_with(&now, places, raster, Some(b"a mark".to_vec()), false));
         for (i, name) in aniso.iter().enumerate() {
             assert!(name.len() == 12 && ![&*now, &places, &raster].contains(&&**name) && !aniso[..i].contains(name), "{i}: {name}");
         }
+        // And those of an Arc of the B series, whose shadows' depth has 32 bits.
+        let depth = naming_with(&now, false, false, None, true);
+        assert!(depth.len() == 12 && ![&*now, "1a95a0b46c99", &places, &raster].contains(&&*depth) && !aniso.contains(&depth), "{depth}");
+        assert_ne!(depth, naming_with(&now, false, false, Some(b"a mark".to_vec()), true));
         // With other samplers or one program more it is another again (`super::samplers::mark`).
-        assert_ne!(aniso[0], naming_with(&now, false, false, Some(b"another".to_vec())));
+        assert_ne!(aniso[0], naming_with(&now, false, false, Some(b"another".to_vec()), false));
     }
 }

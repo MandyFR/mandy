@@ -8,7 +8,7 @@ use std::path::Path;
 const TAKEN: &[(&str, &[&str])] = &[
     ("settings/look.rs", &["LAYOUT", "FOLDS", "UNTESTED", "IN_CONSOLE_ROW", "NEEDS", "OF_DLSS", "WHY_LATER", "untested_tab"]),
     ("settings/extra.rs", &["OFF_ON", "ON_OFF", "TRIGGER", "COLOUR", "HELD", "PRESSES", "STARTS", "in_mb", "PERFORMANCE_SETTINGS", "PERFORMANCE_BACKUP_MARKER", "performance_backup_key"]),
-    ("settings/choices.rs", &["FINEST_FIRST", "names_things"]),
+    ("settings/choices.rs", &["FINEST_FIRST", "names_things", "size_name"]),
     ("settings/menu.rs", &["SEES", "SEE_DEFAULT", "SIZES", "SIZE_DEFAULT", "OPACITIES", "OPACITY_DEFAULT"]),
     ("settings.rs", &["display_choice", "held"]),
     (

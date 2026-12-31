@@ -1,0 +1,17 @@
+# As many rays as a frame has: a few hundred a bin. For the time.
+each u0
+rounds 4
+again 4
+dispatch 1 1 1
+root 2 0 2
+b128 = 0
+b128 @45 one 128 128 64
+b128 @198+4*8 one 64 60 35 7
+size s0 8192
+s0 = 0xffffffff
+s0 @0+4 one 0 0 1 31 32 33 64 100 200 300 450 600
+u0 u 0 100
+size u1 800000
+u1 = 0x77777777
+size u2 8192
+u2 = 0x77777777

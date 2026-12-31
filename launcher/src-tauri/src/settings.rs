@@ -110,7 +110,8 @@ fn definitions_for(mac: bool) -> Vec<Definition> {
                 let does = |choice: &&str| offered(def.key, choice) && native::usual_does(def.key, choice);
                 def.choices.iter().map(|choice| choice.text).filter(does).collect()
             }),
-            native_default: native::usual_default_here(def.key),
+            // (No choice of its own: the row says Auto.)
+            native_default: if native::USUAL_BY_ITSELF.contains(&def.key) { Some("auto") } else { native::usual_default_here(def.key) },
         })
         .collect()
 }
@@ -541,7 +542,7 @@ mod tests {
             assert!(native(key).is_some_and(|choices| choices.len() > 1), "{key}");
         }
         let defaults = |key: &str| all.iter().find(|def| def.key == key).map(|def| (def.default_detail, def.native_default)).unwrap();
-        assert_eq!(defaults("texture_sharpness"), (Some("soft"), Some("full")));
+        assert_eq!(defaults("texture_sharpness"), (Some("soft"), Some("auto")), "by DLSS' model there");
         assert_eq!(defaults("upscaler_sharpening"), (Some("off"), Some("0.2")));
         assert_eq!(defaults("upscaler_mode"), (Some("quality"), None), "the same with both");
     }

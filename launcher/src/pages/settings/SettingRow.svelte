@@ -310,9 +310,9 @@
         if (row.control === 'path' || row.control === 'text') return null
         if (typeof value === 'boolean') return yesNo(value)
         if (row.control === 'switch') return yesNo(value === 'on')
-        if (value === null)
+        const option = row.options?.find((o) => o.value === String(value ?? ''))
+        if (value === null && !option)
           return field?.placeholder ? `${field.placeholder} ${unit}` : t('settings.number.placeholder')
-        const option = row.options?.find((o) => o.value === String(value))
         return option ? named(option) : String(value)
       }
       case 'f1':

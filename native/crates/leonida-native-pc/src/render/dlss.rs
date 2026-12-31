@@ -568,6 +568,16 @@ fn given(model: u32, card: Arch, quality: i32) -> u32 {
     if model == OURS { preset_for(card, quality) } else { model }
 }
 
+/// Whether the model for a picture drawn at this part of the output's width is J or K, which keep the grain of textures where M averages it.
+pub(super) fn keeps_grain(part: f32) -> bool {
+    grainy(MODEL.load(Relaxed), mfg::arch(), part)
+}
+
+fn grainy(model: u32, card: Arch, part: f32) -> bool {
+    let output = [3840u32, 2160];
+    TAKEN_BY.contains(&given(model, card, quality(output.map(|of| (of as f32 * part).round() as u32), output)))
+}
+
 /// Tells the library the model for a feature of this quality; which it is.
 fn tell(map: Map, model: u32, card: Arch, quality: i32) -> u32 {
     let given = given(model, card, quality);
@@ -1111,6 +1121,16 @@ mod tests {
     fn a_model_not_chosen_goes_by_the_quality_and_the_card() {
         let letters = |card| DRAWN.map(|render| letter(given(OURS, card, quality(render, OUTPUT))));
         assert_eq!(CARDS.map(letters), [["K", "M", "M", "M", "L"], ["K", "M", "M", "M", "L"], ["K"; 5], ["K"; 5]], "{CARDS:?}");
+    }
+
+    #[test]
+    fn grain_is_kept_by_the_models_j_and_k_alone() {
+        // (Quality, Balanced, Performance.)
+        for part in [0.667, 0.58, 0.5] {
+            assert_eq!(CARDS.map(|card| grainy(OURS, card, part)), CARDS.map(|card| !matches!(card, Arch::Ada | Arch::Blackwell)), "{part}");
+            assert!(CARDS.iter().all(|&card| grainy(10, card, part) && grainy(PRESET_K, card, part) && !grainy(PRESET_M, card, part)), "{part}");
+        }
+        assert!(CARDS.iter().all(|&card| grainy(OURS, card, 1.0)), "each card has K for a picture that is not made larger");
     }
 
     #[test]

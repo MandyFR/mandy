@@ -4,7 +4,7 @@ use leonida_core::i18n::{self, text as t};
 use leonida_game::settings::{Color, Neural, SETTINGS, Setting, Target, for_macs, on_a_mac, size_of, suits_a_macs_own_screen};
 use leonida_menu::settings::Control;
 
-use crate::usual::{self, FINEST_FIRST, Free, STARTS, display_choice, names_things};
+use crate::usual::{self, FINEST_FIRST, Free, STARTS, display_choice, names_things, size_name};
 
 /// A value offered: as its row's own setter counts it (an option: 0 its default, then its values), and its name.
 #[derive(Clone, Debug, PartialEq)]
@@ -83,7 +83,7 @@ pub(crate) fn name_of(def: &Setting, i: usize) -> String {
     match def.target {
         Target::OutputSize { .. } => {
             let (width, height) = size_of(c.value);
-            format!("{width} \u{d7} {height}{}", if for_macs(width, height) { " \u{b7} MacBook" } else { "" })
+            format!("{}{}", size_name(c.text, c.value), if for_macs(width, height) { " \u{b7} MacBook" } else { "" })
         }
         Target::Color(Color::Warmth) if c.value > 0.0 => format!("+{}", percent(c.value)),
         Target::FirstPersonFov | Target::FrameWarpReach => figure(format!("{}\u{b0}", c.text)),
@@ -196,6 +196,10 @@ pub(crate) fn default_of(o: usize, instead: Option<&str>, own: Option<f64>, dlss
     let named = |text: &str| def.choices.iter().find(|c| c.text == text).map(|c| c.value);
     if let Some(v) = instead.and_then(named) {
         return Some(v);
+    }
+    // (By itself it goes by DLSS' model: the row says Auto, and Full can be chosen with any model.)
+    if leonida_native_game::settings::USUAL_BY_ITSELF.contains(&def.key) {
+        return None;
     }
     match def.target {
         // (By itself this engine takes AMD's there, whose files the launcher fetches, and Mandy's own without them: `render/generate.rs`.)

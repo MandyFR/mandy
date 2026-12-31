@@ -86,6 +86,7 @@ mod shows;
 pub mod tableslots;
 pub mod bvh;
 mod d3d12_runtime;
+mod drivers_own;
 mod driverthreads;
 mod driverwork;
 pub mod dlss;

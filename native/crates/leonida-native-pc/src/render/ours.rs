@@ -347,7 +347,7 @@ fn said_of_the_card(told: Told, books: &Books) -> String {
 
 /// What lies beside the card and what is on it, for the log.
 pub(super) fn lines() -> [String; 2] {
-    lines_of(
+    let mut lines = lines_of(
         Told {
             memory: card::memory(),
             moved: super::strayed::bytes(),
@@ -356,7 +356,11 @@ pub(super) fn lines() -> [String; 2] {
             free_for_textures: super::handles::files().map_or(0, |files| files.memory().1),
         },
         books(),
-    )
+    );
+    if let Some([given, refused]) = super::drivers_own::pieces() {
+        let _ = write!(lines[1], ". Of the driver's own, {given} pieces are to stay there, {refused} were refused that");
+    }
+    lines
 }
 
 /// The same with these numbers.

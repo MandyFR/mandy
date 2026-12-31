@@ -353,6 +353,22 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
       row('ultimate_edition', setting('ultimate_edition'), 'switch'),
     ]),
     section('driver', 'settings.paths.section.driver', [
+      own(
+        'dsCache',
+        launch('dstorageCacheGb'),
+        'segmented',
+        { label: 'settings.advanced.dsCache.label', hint: 'settings.advanced.dsCache.hint' },
+        {
+          options: [
+            opt('', 'settings.advanced.dsCache.option.auto'),
+            opt('0', 'settings.advanced.dsCache.option.0'),
+            opt('20', 'settings.advanced.dsCache.option.20'),
+            opt('40', 'settings.advanced.dsCache.option.40'),
+            opt('65', 'settings.advanced.dsCache.option.65'),
+            opt('200', 'settings.advanced.dsCache.option.200'),
+          ],
+        },
+      ),
       own('nvProfile', action('nvProfile'), 'button', {
         label: 'settings.paths.nvProfile.label',
         hint: 'settings.paths.nvProfile.hint',
@@ -437,10 +453,6 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
         { label: 'settings.advanced.workers.label', hint: 'settings.advanced.workers.hint' },
         { options: WORKERS.map((count) => opt(count)) },
       ),
-      own('dsCache', launch('dstorageCacheGb'), 'number', {
-        label: 'settings.advanced.dsCache.label',
-        hint: 'settings.advanced.dsCache.hint',
-      }),
     ]),
     // The headings of the game's F1 menu, in its words, for what has no page of its own here: a player who knows a setting
     // from there finds it under the same one. One a newer game has and no heading names comes last (`advancedSections`).

@@ -188,6 +188,29 @@ fn a_list_goes_beside_those_that_only_draw() {
     }
 }
 
+/// Whoever shows a frame reads its depth and movements on another queue, behind this one: not before the list that copies them is with the card.
+#[test]
+fn a_frames_inputs_are_there_once_their_list_is_with_the_card() {
+    use super::super::generate::{self, Copies, Inputs};
+    let Some(b) = Bench::new() else { return };
+    const NAME: u64 = u64::MAX - 77;
+    let texture = || own_buffer(&b.gpu.device, 256).unwrap();
+    let copies = Arc::new(Copies::for_tests(texture(), texture()));
+    generate::recorded(NAME, Inputs { copies, said: generate::tests::SAID_LARGE, view: None, consumed: Default::default() });
+    let mut list = b.copy(false, 0, 1);
+    if let Order::Run(open) = &mut list {
+        open.name = NAME;
+    }
+    b.s.go(0, vec![list]);
+    assert!(generate::awaits(NAME), "its list is not with the card yet");
+    b.s.sent(0);
+    assert!(!generate::awaits(NAME));
+    let done = Arc::new(Word::default());
+    b.s.signal(0, &done, 1);
+    b.until("the batch", || done.now() == 1);
+    b.quiet();
+}
+
 /// For a game that stands still: also while somebody has a queue, and nobody is waited for.
 #[test]
 fn how_far_the_card_has_come_can_be_said() {
@@ -372,6 +395,82 @@ fn queues_wait_for_each_others_words_whichever_comes_first() {
     b.s.signal(0, &done[0], 12);
     b.until("the second batch", || done[0].now() == 12);
     assert_eq!(words[0].load(Relaxed), 4 , "the whole word is written");
+    b.quiet();
+}
+
+/// A word the card writes is in memory as soon as the card has come to it: nobody looks for it again and again until then, and no batch has to end.
+#[test]
+fn a_word_the_card_writes_wakes_who_follows_it() {
+    let Some(b) = Bench::new() else { return };
+    let s = b.s.clone();
+    // (It ends with the process.)
+    std::thread::spawn(move || s.work());
+    let words = [const { AtomicU64::new(0) }; 2];
+    let at = words.each_ref().map(|w| w.as_ptr() as u64);
+    let signals = &b.s.signals;
+    let comes = |what: &str, f: &dyn Fn() -> bool| {
+        let began = Instant::now();
+        while !f() {
+            assert!(began.elapsed() < Duration::from_secs(5), "{what}");
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    };
+    // SAFETY: a plain creation.
+    let gate: ID3D12Fence = unsafe { b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    // SAFETY: a queue and a fence of the same device.
+    unsafe { b.s.cards[1].queue.Wait(&gate, 1) }.unwrap();
+    b.s.go(1, vec![Order::Write { address: at[0], value: 3 }, Order::Write { address: at[0], value: 4 }]);
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(signals.any_late() && !signals.looks() && words[0].load(Relaxed) == 0);
+    // SAFETY: a plain call.
+    unsafe { gate.Signal(1) }.unwrap();
+    comes("the word is not in memory", &|| words[0].load(Acquire) == 4 && !signals.any_late());
+    // One nobody is seen to write is looked at, also beside one the card writes.
+    b.s.go(2, vec![Order::Wait { address: at[1], value: 1 }]);
+    assert!(signals.looks());
+    words[1].store(1, Release);
+    comes("the other word was not looked at", &|| !signals.any_late() && !signals.looks());
+    // Where Windows would not wake us all are looked at.
+    signals.deaf.store(true, Relaxed);
+    b.s.go(1, vec![Order::Write { address: at[0], value: 5 }]);
+    comes("the word was not looked at", &|| words[0].load(Acquire) == 5 && !signals.any_late());
+    b.quiet();
+}
+
+/// A wait that is over does not end a call: what is behind it goes out with what is in front.
+#[test]
+fn a_wait_for_what_is_there_is_none() {
+    let Some(b) = Bench::new() else { return };
+    b.put(&[5, 0, 0]);
+    let (word, done) = (AtomicU64::new(0), Arc::new(Word::default()));
+    let address = word.as_ptr() as u64;
+    let calls = || b.s.counts.calls[0].load(Relaxed);
+    let round = |value: u64, n: u64| {
+        let before = calls();
+        b.s.go(0, vec![b.copy(false, 0, 1), Order::Wait { address, value }, b.copy(false, 1, 2)]);
+        b.s.signal(0, &done, n);
+        b.until("the batch", || done.now() == n);
+        calls() - before
+    };
+    let card_has = |value: u64| {
+        // SAFETY: a plain query.
+        b.until("the card has the word", || unsafe { lock(&b.s.signals.all)[&address].fence.GetCompletedValue() } == value);
+    };
+    b.s.told(address, 7);
+    card_has(7);
+    assert_eq!((round(7, 1), round(3, 2), b.has(3)), (1, 1, vec![5; 3]));
+    assert_eq!(b.s.signals.there.load(Relaxed), 2);
+    // One that is not there yet is waited for, and so is one that fell once: what is on its way to the card may be less.
+    let before = calls();
+    b.s.go(0, vec![b.copy(false, 0, 1), Order::Wait { address, value: 8 }, b.copy(false, 1, 2)]);
+    b.s.signal(0, &done, 3);
+    assert_eq!((calls() - before, done.now()), (2, 2));
+    b.s.told(address, 8);
+    b.until("the word was told", || done.now() == 3);
+    b.s.told(address, 1);
+    card_has(1);
+    assert_eq!(round(1, 4), 2);
+    assert_eq!(b.s.signals.there.load(Relaxed), 2);
     b.quiet();
 }
 

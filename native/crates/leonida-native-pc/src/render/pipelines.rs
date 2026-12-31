@@ -325,7 +325,7 @@ impl Made {
 
     /// A pipeline there will be no state of.
     fn refused(why: String, name: Name) -> Self {
-        let made = Self::new(Arc::new(Plan { slot_entries: Vec::new(), slot_ranges: Vec::new(), system: None, stages: Vec::new(), dwords: 0 }), None, Rectangles::No, None, name);
+        let made = Self::new(Arc::new(Plan { slot_entries: Vec::new(), slot_ranges: Vec::new(), system: None, stages: Vec::new(), dwords: 0, inputs: false }), None, Rectangles::No, None, name);
         made.finish(Err(why));
         made
     }
@@ -1031,10 +1031,11 @@ impl Shared {
         self.longest_micros.fetch_max(micros, Ordering::AcqRel);
         let there = result.is_ok();
         if there { &self.made } else { &self.failed }.fetch_add(1, Ordering::AcqRel);
-        made.finish(result);
+        // (Before whoever waits for it is woken: with too many states [`Pipelines::turn`] goes by this list, and a waiter may end a turn at once.)
         if there {
             lock(&self.there).push(made.clone());
         }
+        made.finish(result);
         // (The draw has it by now: this may write a file.)
         work.into_iter().for_each(super::finished::loaded);
     }
@@ -1139,6 +1140,16 @@ fn left_out(hash: u64, card: Option<Radeon>, lens: bool) -> Option<&'static str>
         LAMP_LENS if card.is_some() && !lens => Some("car lamps glitter with it on AMD's cards, so it is left out (LEONIDA_AMD_LENS_PREPASS=1 keeps it)"),
         _ => None,
     }
+}
+
+/// Whether the renderer's card goes without the pixel program `hash` because we say so, not because its driver refuses it.
+pub(super) fn on_purpose(hash: u64) -> bool {
+    left_out_here(hash).is_some()
+}
+
+fn left_out_here(hash: u64) -> Option<&'static str> {
+    static LENS: OnceLock<bool> = OnceLock::new();
+    left_out(hash, card::radeon(), *LENS.get_or_init(|| keeps_lens(std::env::var("LEONIDA_AMD_LENS_PREPASS").ok().as_deref())))
 }
 
 /// Whether `p` is drawn without the conservative rasterization the engine asks for: a pipeline with a mesh program on an RX 7000 under
@@ -1392,9 +1403,8 @@ impl Recipe {
 
     /// See [`left_out`].
     fn left_out(&self) -> Option<&'static str> {
-        static LENS: OnceLock<bool> = OnceLock::new();
         let Pixel::Of(p) = &self.programs.pixel else { return None };
-        left_out(p.hash, card::radeon(), *LENS.get_or_init(|| keeps_lens(std::env::var("LEONIDA_AMD_LENS_PREPASS").ok().as_deref())))
+        left_out_here(p.hash)
     }
 
     /// See [`leave_out`].
@@ -2275,6 +2285,31 @@ pub(crate) mod tests {
         assert_eq!(programs.counts.without.load(Ordering::Relaxed), 0, "no failure");
     }
 
+    /// A draw whose pixel program we leave out on such a card is told apart from one the pack has no program for, whose name is in every line of the log.
+    #[test]
+    fn what_is_left_out_on_purpose_is_no_failure() {
+        use super::super::programs::Programs;
+        let (Some(device), Some(pack)) = (device(), small_pack("on-purpose")) else { return };
+        let words = |pixel: u64| -> Arc<[u8]> {
+            let format = [D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT.0 as u32, 4, DXGI_FORMAT_D32_FLOAT.0 as u32].map(u32::to_le_bytes).concat();
+            let topology = [D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY.0 as u32, 4, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0 as u32].map(u32::to_le_bytes).concat();
+            [&[2, 0][..], &V_TRIANGLE.to_le_bytes(), &[1], &pixel.to_le_bytes(), &[1], &format, &topology].concat().into()
+        };
+        let missing = 0xdead_0000_0000_beef;
+        let all = [words(GLASS), words(missing)];
+        let describe = Box::new(move |object: usize| Some(all[object - 1].clone()));
+        card::TEST_RADEON.set(Some(Radeon::Later));
+        let programs = Programs::new(Pipelines::new(&device, pack, 1).unwrap(), describe, Duration::from_secs(20));
+        let drawn = [1, 2, 1].map(|object| programs.ready(&programs.of(object).expect("described"), false).is_some());
+        card::TEST_RADEON.set(None);
+        assert_eq!(drawn, [false; 3]);
+        assert_eq!(programs.counts.without.load(Ordering::Relaxed), 1, "one failure");
+        let line = programs.line();
+        assert!(line.contains(", 1 for good (and 2 we leave out on this kind of card on purpose"), "{line}");
+        assert!(line.contains("; never made: ") && line.contains("dead00000000beef"), "{line}");
+        assert!(!line.contains("cad3ecfdcdcf2a7d"), "{line}");
+    }
+
     #[test]
     fn what_a_draw_wants_is_made_first() {
         let (Some(device), Some(pack)) = (device(), small_pack("order")) else { return };
@@ -2379,6 +2414,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_state_is_among_those_that_are_there_before_anybody_has_it() {
+        let (Some(device), Some(pack)) = (device(), small_pack("listed")) else { return };
+        let pipelines = Pipelines::new(&device, pack, 1).unwrap();
+        let long = Duration::from_secs(20);
+        // As long as the test has the list the thread cannot put it there.
+        let list = lock(&pipelines.shared.there);
+        let made = pipelines.prepare(&described(V_TRIANGLE, None, depth_alone()), false);
+        let began = Instant::now();
+        while pipelines.stats().made == 0 {
+            assert!(began.elapsed() < long, "nobody makes it");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(made.wait(Duration::from_millis(100)).is_none(), "who waits has it, and the list does not");
+        drop(list);
+        assert!(made.wait(long).is_some());
+        assert_eq!(lock(&pipelines.shared.there).len(), 1);
+    }
+
+    #[test]
     fn what_nobody_wanted_for_long_goes_and_comes_again() {
         let (Some(device), Some(pack)) = (device(), small_pack("idle")) else { return };
         // (One thread makes them in their order. Of those wanted at the same time the first made goes first.)
@@ -2387,11 +2441,6 @@ pub(crate) mod tests {
         let long = Duration::from_secs(20);
         let all: Vec<_> = (0..6).map(|n| pipelines.prepare(&with_mask(n), false)).collect();
         assert!(all.iter().all(|m| m.wait(long).is_some()));
-        // (The last is done a moment before it is among those that are there.)
-        let began = Instant::now();
-        while lock(&pipelines.shared.there).len() < all.len() && began.elapsed() < long {
-            std::thread::sleep(Duration::from_millis(1));
-        }
         let there = || all.iter().map(|m| u32::from(m.state().is_some())).collect::<Vec<_>>();
         let going = || lock(&pipelines.shared.going).iter().map(|g| g.1.len()).sum::<usize>();
         // SAFETY: nothing here has a state in a list.

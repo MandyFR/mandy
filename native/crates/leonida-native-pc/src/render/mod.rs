@@ -44,6 +44,9 @@ pub(crate) use crash::after_loss as watch_the_card;
 pub(crate) mod cvv;
 mod driver;
 mod driver_aside;
+/// Both engines have it.
+#[path = "../../../../../crates/leonida-gpu/src/drivers_own.rs"]
+mod drivers_own;
 mod driver_profile;
 pub(crate) mod created;
 pub mod desc;

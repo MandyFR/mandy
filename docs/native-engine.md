@@ -91,7 +91,7 @@ Further changes of this engine's own to the game, each with a switch that leaves
 | `LEONIDA_NATIVE_STEADY_PLACES=0` | a place far from the player that the game's scripts name every now and then stays loaded in between, instead of coming and going in that beat |
 | `LEONIDA_NATIVE_ONE_HAND=0` | one thread at a time brings an animated object up to date |
 | `LEONIDA_NATIVE_RENDER_AMD_FIRST=0` | with one of AMD's cards what is missing is compiled before the game opens the card: AMD's driver keeps nothing of it otherwise |
-| `LEONIDA_NATIVE_OBJECT_ROOM=0` | room for 3,000 of the world's objects in full and for 60,000 things by name; the game has 1,500 and 40,000, and ends itself when they are used up |
+| `LEONIDA_NATIVE_OBJECT_ROOM=0` | room for 3,000 of the world's objects in full, for 60,000 things by name and for 1,100 entries of a third kind; the game has 1,500, 40,000 and 550, and ends itself when they are used up |
 | `LEONIDA_NATIVE_HOST_CACHE=0`, `=<MiB>` | textures that leave a full card wait half a minute in the PC's memory, a quarter of it at the most |
 | `LEONIDA_NATIVE_FETCH_BACK=0` | textures Windows moved out of the card's memory are laid into it again when there is room (not on Intel's cards, unless it is `1`) |
 | `LEONIDA_NATIVE_OVER_GOES_FIRST=0` | pictures a frame no longer uses leave a full card before its textures do |
@@ -134,6 +134,11 @@ F3 shows how the game runs, as with the usual engine. `LEONIDA_NATIVE_SCENE=<fil
 The same `settings.ini` gives the same picture with both engines, but for two rows nobody has touched
 (`USUAL_DEFAULTS_HERE` in `leonida-native-game/src/settings.rs`): **Texture sharpness** (`texture_sharpness`) is *full* here and *soft* with
 the usual engine, and **Sharpening** (`upscaler_sharpening`) 0.2 here and off there. The launcher shows the default of the engine chosen.
+
+One exception: with DLSS' models J and K (K is what RTX 20 and 30 cards get by themselves) textures nobody chose are *soft* here too. Those models keep the
+grain of a road under headlights, which model M averages. F1 and the launcher say *Auto* where
+nothing is chosen; *Full*, chosen there, is full with every model. The level is taken when the game starts: another model chosen in play
+changes it at the next start.
 
 ## Rows of the F1 menu that only this engine has
 
