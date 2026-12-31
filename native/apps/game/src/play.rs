@@ -10,9 +10,10 @@
 //! The list of those comes from the one shipped beside `leonida.exe` ([`list`]). Without it the game plays all the same, and compiles in play.
 use std::io::Write as _;
 use std::os::windows::fs::OpenOptionsExt as _;
+use std::os::windows::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use leonida_native_pc::{render, title};
@@ -199,7 +200,7 @@ fn begin(exe: &Path, only_prepares: bool) -> Said<u8> {
     }
     if render::woven::is_wanted_for(&card.kind) {
         // (Without them everything runs as it did.)
-        let woven = Beside { file: render::woven::FILE, word: "--woven", switch: "LEONIDA_NATIVE_SHADER_LANES" };
+        let woven = Beside { file: render::woven::FILE, word: "--woven", switch: "LEONIDA_NATIVE_SHADER_LANES", still: STILL };
         if let Err(why) = make_beside(&woven, &parts.maker, game, &at.made, &card.kind, &format!("{made_for} {WOVEN_IS}{}", tried_lanes())) {
             println!("native: no mesh programs with several lanes in a thread: {why}");
         }
@@ -398,10 +399,49 @@ const TURNS: u32 = 3;
 /// One that dies at one program every time is a little further each time all the same, for it has several threads. So it has to be so many programs further.
 const FURTHER: u64 = 250;
 
-/// Whether a program died: in a broken heap, at an address where nothing is, or of its own as it saw that it cannot go on. Not one that ended with an error
-/// it says (1: a full disk, a file that is not there), nor one that was ended (`0xC000013A`: its window was closed).
+/// After so many seconds without one more program `make-pack` stands still. The longest one takes 28 s of a slow core, 34 s by the clock. With many threads it
+/// was 8 s, 11 s, and 35 s on four processors until the next where the count was looked at. It is far more than that for the PC nobody measured: where one
+/// program takes longer than this, its player never gets behind it. (The end counts too, when the pack is written out to the disk and no more programs come:
+/// on this project's PCs that took less than a second.)
+const STILL: f64 = 600.0;
+/// How one ended that stood still and was ended here for that: Windows' own word for threads that wait for each other.
+const STOOD_STILL: u32 = 0xC000_0194;
+
+/// Whether a program died: in a broken heap, at an address where nothing is, or of its own as it saw that it cannot go on. One that stood still counts as
+/// one, too. Not one that ended with an error it says (1: a full disk, a file that is not there), nor one that was ended (`0xC000013A`: its window was
+/// closed).
 fn died(ended: ExitStatus) -> bool {
-    matches!(ended.code().map(|code| code as u32), Some(0xC000_0374 | 0xC000_0005 | 0xC000_0409))
+    matches!(ended.code().map(|code| code as u32), Some(0xC000_0374 | 0xC000_0005 | 0xC000_0409 | STOOD_STILL))
+}
+
+/// How a program ended that [`died`], in words.
+fn how(ended: ExitStatus) -> String {
+    let did = if ended.code() == Some(STOOD_STILL as i32) { "stood still and was ended" } else { "died" };
+    format!("{did} ({ended})")
+}
+
+/// How long `make-pack` has made no more programs. Its lines go on all the same where it stands still, each with the same number: a thread of its own
+/// says them. And it has work for the processor then, as a healthy one has: in Wine's broken heap one thread went round for ever, and all others waited.
+#[derive(Default)]
+struct Silence {
+    far: u64,
+    secs: f64,
+    /// When it was looked at last.
+    at: f64,
+}
+
+impl Silence {
+    /// So much of the time between two looks counts at the most. There are some each second: where more went by, the PC slept.
+    const LOOK: f64 = 2.0;
+
+    /// It has made `far` at `now`, in seconds of whatever clock: for how long already. Before the first one it reads the game's files, and nobody knows
+    /// how long a slow disk takes for them: that does not count.
+    fn is(&mut self, far: u64, now: f64) -> f64 {
+        let more = (now - self.at).clamp(0.0, Silence::LOOK);
+        self.secs = if far == 0 || far != self.far { 0.0 } else { self.secs + more };
+        (self.far, self.at) = (far, now);
+        self.secs
+    }
 }
 
 /// How many programs `make-pack` has made, over all of its turns. Each counts from the first one again, and is soon where the one before it ended.
@@ -434,21 +474,42 @@ fn hand_on(line: &str, is_shown: bool, to: &mut dyn std::io::Write) -> std::io::
 }
 
 /// Runs `make-pack` once to its end: how it ended, and how many programs this turn came to. `tell` gets its lines. (It says how many there are where it is
-/// told that somebody shows it, and this program wants to know whether anybody does or not.)
-fn one_turn(run: &mut Command, tell: &mut dyn FnMut(&str) -> std::io::Result<()>) -> std::io::Result<(ExitStatus, u64)> {
+/// told that somebody shows it, and this program wants to know whether anybody does or not.) After `still` seconds without one more it is ended here
+/// ([`STOOD_STILL`]).
+fn one_turn(run: &mut Command, still: f64, tell: &mut dyn FnMut(&str) -> std::io::Result<()>) -> std::io::Result<(ExitStatus, u64)> {
     let mut run = run.env(SHOWS, "1").stdin(Stdio::null()).stdout(Stdio::piped()).spawn()?;
-    let mut far = 0;
+    let (mut far, mut is_heard, mut stood_still) = (0, true, false);
     if let Some(says) = run.stdout.take() {
-        lines_of(says, |line| {
-            far = far.max(Far::said(line).unwrap_or(0));
-            tell(line)
-        });
+        // (Read on a thread of its own: nobody comes back from waiting for a line that does not come.)
+        let (reads, lines) = mpsc::channel::<String>();
+        std::thread::spawn(move || lines_of(says, |line| reads.send(line.to_owned()).map_err(std::io::Error::other)));
+        let mut silence = Silence::default();
+        loop {
+            match lines.recv_timeout(Duration::from_secs(1)) {
+                Ok(line) => {
+                    far = far.max(Far::said(&line).unwrap_or(0));
+                    // (Nobody listens any more: it is made to the end all the same.)
+                    is_heard = is_heard && tell(&line).is_ok();
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            if silence.is(far, awake()) >= still && run.kill().is_ok() {
+                stood_still = true;
+                break;
+            }
+        }
     }
-    Ok((run.wait()?, far))
+    Ok((as_it_ended(run.wait()?, stood_still), far))
 }
 
-/// Runs `turn` ([`one_turn`]), and again if that died, for it goes on where it was: how the last one ended, and how many there were. Not if one comes no
-/// further than the one before it, and [`TURNS`] at the most.
+/// How it ended, where it was ended here because it stood still or was not. (It may have come to a good end just then.)
+fn as_it_ended(ended: ExitStatus, stood_still: bool) -> ExitStatus {
+    if stood_still && !ended.success() { ExitStatus::from_raw(STOOD_STILL) } else { ended }
+}
+
+/// Runs `turn` ([`one_turn`]), and again if that died or stood still, for it goes on where it was: how the last one ended, and how many there were. Not if
+/// one comes no further than the one before it, and [`TURNS`] at the most.
 ///
 /// (`make-pack` has died in its heap: three times under Wine on a Mac on 27 December 2026, once under Windows on the 31st. Why is not known. What it had
 /// made by then is on the disk, each program with its hash. A heap that is broken may have broken a program before it was written: its hash fits then, too,
@@ -463,7 +524,7 @@ fn to_its_end(mut turn: impl FnMut() -> std::io::Result<(ExitStatus, u64)>) -> s
         let again = n < TURNS && before.is_none_or(|before| far >= before + FURTHER);
         let then = if again { "it goes on from there" } else { "it is not begun once more" };
         let there = if far == 0 { "before the first of them".to_owned() } else { format!("behind {far} of them") };
-        println!("native: what makes the shaders ready died ({ended}), {there}, in its turn {n}: {then}");
+        println!("native: what makes the shaders ready {}, {there}, in its turn {n}: {then}", how(ended));
         if !again {
             return Ok((ended, n));
         }
@@ -497,9 +558,9 @@ fn make_pack(maker: &Path, game: &Path, made: &Path, [kind, off, made_for]: [&st
     let mut left = Left::new(&if since.is_none() { Times::read(times) } else { Times::default() }, all_due);
     let (mut all_turns, is_shown) = (Far::default(), is_shown());
     let mut tell = |line: &str| if all_turns.tells(line) { hand_on(&left.line(line, awake() - from), is_shown, &mut std::io::stdout()) } else { Ok(()) };
-    let (ended, turns) = to_its_end(|| one_turn(&mut run, &mut tell)).map_err(|e| of(maker, e))?;
+    let (ended, turns) = to_its_end(|| one_turn(&mut run, STILL, &mut tell)).map_err(|e| of(maker, e))?;
     if died(ended) {
-        return Err(format!("the game's shaders were not made ready: what makes them died {turns} times ({ended}). The next start of the game goes on from there"));
+        return Err(format!("the game's shaders were not made ready: what makes them did not come to its end in {turns} turns, and in the last one it {}. The next start of the game goes on from there", how(ended)));
     }
     if !ended.success() {
         return Err(format!("the game's shaders were not made ready ({ended})"));
@@ -518,15 +579,16 @@ fn make_pack(maker: &Path, game: &Path, made: &Path, [kind, off, made_for]: [&st
     Ok(())
 }
 
-/// Other forms of some programs in a file beside the pack: its name, the word `make-pack` makes it for, and the switch.
+/// Other forms of some programs in a file beside the pack: its name, the word `make-pack` makes it for, the switch, and [`STILL`].
 struct Beside {
     file: &'static str,
     word: &'static str,
     switch: &'static str,
+    still: f64,
 }
 
 /// The packed forms of the mesh programs and of those behind them.
-const PACKED: Beside = Beside { file: render::packed::FILE, word: "--packed", switch: "LEONIDA_NATIVE_HALF_PAIRS" };
+const PACKED: Beside = Beside { file: render::packed::FILE, word: "--packed", switch: "LEONIDA_NATIVE_HALF_PAIRS", still: STILL };
 
 /// What was asked for to measure with (`LEONIDA_NATIVE_PACK_LANES`): files made with it are others.
 fn tried_lanes() -> String {
@@ -547,18 +609,11 @@ fn make_beside(what: &Beside, maker: &Path, game: &Path, made: &Path, kind: &str
     // (What a stopped start left is of no use: it takes a minute or so.)
     let _ = std::fs::remove_dir_all(of_it(".part.work"));
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).max(1);
-    let mut run = Command::new(maker)
-        .args([game, &new])
-        .args([what.word, "--threads", &threads.to_string(), "--card", kind])
-        .env("LEONIDA_NATIVE_SHADER_LANES", if render::woven::is_wanted_for(kind) { "1" } else { "0" })
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| of(maker, e))?;
-    if let Some(says) = run.stdout.take() {
-        lines_of(says, |line| writeln!(std::io::stdout(), "{line}"));
-    }
-    let ended = run.wait().map_err(|e| of(maker, e))?;
+    let mut run = Command::new(maker);
+    run.args([game, &new]).args([what.word, "--threads", &threads.to_string(), "--card", kind]);
+    run.env("LEONIDA_NATIVE_SHADER_LANES", if render::woven::is_wanted_for(kind) { "1" } else { "0" });
+    let is_shown = is_shown();
+    let (ended, _) = one_turn(&mut run, what.still, &mut |line| hand_on(line, is_shown, &mut std::io::stdout())).map_err(|e| of(maker, e))?;
     if !ended.success() {
         return Err(format!("they were not made ready ({ended})"));
     }
@@ -814,6 +869,10 @@ mod tests {
         assert!(make(&fails, "game nvidia-32 3 1").is_err());
         make(&makes, "game nvidia-32 3 1").unwrap();
         make(&fails, "game nvidia-32 3 1").expect("and the word is gone");
+        // (One that stands still: it would say "late" in the end.)
+        let stands = maker("stands.cmd", "@echo @progress shaders 5 10 0\r\n@ping -n 15 127.0.0.1 >nul\r\n@echo late>\"%~2\"\r\n");
+        let ended = make_beside(&Beside { still: 3.0, ..PACKED }, &stands, Path::new("game"), &at.0, "nvidia-32", "game nvidia-32 4 1");
+        assert!(ended.as_ref().is_err_and(|why| why.contains("0xc0000194")), "{ended:?}");
     }
 
     #[test]
@@ -831,7 +890,7 @@ mod tests {
         assert!(!pack_is_there(&at.0, "game nvidia-32 1"));
     }
 
-    /// Stands for `make-pack` where a test of [`to_its_end`] runs this program: says how far it is, and dies there, or ends.
+    /// Stands for `make-pack` where a test of [`to_its_end`] runs this program: says how far it is, and dies there, or stands still, or ends.
     #[test]
     fn a_maker_for_the_test_below() {
         let Ok(what) = std::env::var("LEONIDA_TEST_MAKER") else { return };
@@ -842,15 +901,50 @@ mod tests {
         }
         match end {
             "dies" => std::process::abort(),
+            // (As under Wine: the lines go on. Not for ever: nobody may be there to end it.)
+            "stands" => {
+                for _ in 0..200 {
+                    println!("@progress shaders {far} 26422 0");
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            "stands, silent" => std::thread::sleep(Duration::from_secs(20)),
             code => std::process::exit(code.parse().unwrap()),
         }
+    }
+
+    /// A line comes every quarter of a second, whether it goes on or not.
+    #[test]
+    fn it_stands_still_where_its_number_stays_and_the_pc_is_awake() {
+        // (Each: so many looks, the seconds between two, and how many programs there are then.)
+        let still = |looks: &[(u32, f64, u64)]| {
+            let (mut silence, mut now, mut longest) = (Silence::default(), 5000.0, 0.0_f64);
+            for &(times, secs, far) in looks {
+                for _ in 0..times {
+                    now += secs;
+                    longest = longest.max(silence.is(far, now));
+                }
+            }
+            longest
+        };
+        assert_eq!([still(&[(401, 0.25, 5293)]), still(&[(101, 1.0, 5293)])], [100.0; 2], "with lines and without");
+        assert_eq!(still(&[(40_000, 0.25, 0)]), 0.0, "the game's files are read");
+        assert_eq!(still(&[(201, 0.25, 5293), (241, 0.25, 5294), (201, 0.25, 26_940)]), 60.0, "one more each time");
+        assert_eq!(still(&[(21, 1.0, 5293), (1, 30_000.0, 5293), (20, 1.0, 5293)]), 40.0 + Silence::LOOK, "a night asleep");
+        assert_eq!(still(&[(21, 1.0, 5293), (1, -30.0, 5293), (20, 1.0, 5293)]), 40.0, "a clock that goes back");
+    }
+
+    /// Every other test here gives a time of its own: none of them would see another number.
+    #[test]
+    fn it_has_ten_minutes_for_one_program() {
+        assert_eq!([STILL, PACKED.still], [600.0; 2]);
     }
 
     /// It died in its heap now and then. What it had made was there, and the player was told that something was wrong.
     #[test]
     fn a_maker_that_died_goes_on_and_one_that_gave_up_does_not() {
         // (Each turn: how far it comes, and how it ends. Then how many turns there are, whether the last one died, and what the player is told of.)
-        let cases: [(&[&str], u32, bool, &[u64]); 10] = [
+        let cases: [(&[&str], u32, bool, &[u64]); 14] = [
             (&["26422 0"], 1, false, &[0, 26422]),
             (&["5000 dies", "18497 dies", "26422 0"], 3, false, &[0, 5000, 18497, 26422]),
             (&["18497 dies", "18520 dies", "26422 0"], 2, true, &[0, 18497, 18520]),
@@ -862,13 +956,22 @@ mod tests {
             (&["5000 -1073740940", "26422 0"], 2, false, &[0, 5000, 26422]),
             (&["5000 -1073741819", "26422 0"], 2, false, &[0, 5000, 26422]),
             // (Before the first program is made.)
-            (&["0 dies", "0 dies", "26422 0"], 2, true, &[0; 4]),
+            (&["0 dies", "0 dies", "26422 0"], 2, true, &[0]),
+            // (Its lines go on, or not even those come.)
+            (&["5293 stands", "26422 0"], 2, false, &[0, 5293, 26422]),
+            (&["5293 stands, silent", "26422 0"], 2, false, &[0, 5293, 26422]),
+            (&["5293 stands", "5300 stands", "26422 0"], 2, true, &[0, 5293, 5300]),
+            (&["5293 stands", "9000 dies", "26422 0"], 3, false, &[0, 5293, 9000, 26422]),
         ];
         for (turns, wanted, dead, told) in cases {
+            let still = if turns.iter().any(|turn| turn.contains("stands")) { 3.0 } else { STILL };
             let (mut next, mut far, mut says) = (turns.iter(), Far::default(), Vec::new());
             let mut tell = |line: &str| {
-                if far.tells(line) {
-                    says.extend(Far::said(line));
+                if far.tells(line)
+                    && let Some(done) = Far::said(line)
+                    && says.last() != Some(&done)
+                {
+                    says.push(done);
                 }
                 Ok(())
             };
@@ -877,12 +980,30 @@ mod tests {
                 run.args(["--exact", "play::tests::a_maker_for_the_test_below", "--nocapture"]).env("LEONIDA_TEST_MAKER", next.next().unwrap()).stderr(Stdio::null());
                 // (A start without a launcher: how far it is, is known all the same.)
                 run.env_remove(SHOWS);
-                one_turn(&mut run, &mut tell)
+                one_turn(&mut run, still, &mut tell)
             };
             let (ended, n) = to_its_end(turn).unwrap();
             assert_eq!((n, died(ended), &says[..]), (wanted, dead, told), "{turns:?}: {ended}");
         }
         assert_eq!(["@progress shaders 65 26000 9", "@progress pipelines 65 26000 9", "26000 containers in 400 s: quad 1", ""].map(Far::said), [Some(65), None, None, None]);
+    }
+
+    #[test]
+    fn a_good_end_that_came_first_counts() {
+        let of = |code, stood_still| as_it_ended(ExitStatus::from_raw(code), stood_still).code().map(|code| code as u32);
+        assert_eq!([of(0, true), of(1, true), of(1, false), of(0xC000_0374, false)], [Some(0), Some(STOOD_STILL), Some(1), Some(0xC000_0374)]);
+    }
+
+    /// Nobody listens any more. It is not left alone for that, whether it comes to its end or not.
+    #[test]
+    fn a_maker_nobody_hears_is_watched_too() {
+        let turn = |what| {
+            let mut run = Command::new(std::env::current_exe().unwrap());
+            run.args(["--exact", "play::tests::a_maker_for_the_test_below", "--nocapture"]).env("LEONIDA_TEST_MAKER", what).stderr(Stdio::null());
+            let (ended, far) = one_turn(&mut run, 3.0, &mut |_| Err(std::io::ErrorKind::BrokenPipe.into())).unwrap();
+            (ended.success(), died(ended), far)
+        };
+        assert_eq!([turn("26422 0"), turn("5293 stands")], [(true, false, 26422), (false, true, 5293)]);
     }
 
     /// How far it is, is for a launcher's bar. In a window with text, four such lines a second would push everything else out.
