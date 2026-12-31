@@ -157,11 +157,19 @@ pub(super) fn timed<T>(tick: impl FnOnce() -> T) -> T {
     done
 }
 
-/// The longest of the last ticks that ended no longer ago than this, for a long frame's line.
-pub(super) fn longest(within: Duration) -> Option<String> {
+/// One of the last ticks, for a long frame's line.
+pub(super) struct Tick {
+    pub(super) began: Instant,
+    pub(super) ended: Instant,
+    pub(super) line: String,
+}
+
+/// The longest of the last ticks that ended no longer ago than this.
+pub(super) fn longest(within: Duration) -> Option<Tick> {
     let last = *LAST.lock().unwrap_or_else(PoisonError::into_inner);
-    let (_, all, ran) = last.into_iter().flatten().filter(|(ended, ..)| ended.elapsed() <= within).max_by_key(|t| t.1)?;
-    Some(format!("the engine's thread took {:.1} ms for a tick, {:.1} of them at work", all as f64 / 1000.0, ran as f64 / 1000.0))
+    let (ended, all, ran) = last.into_iter().flatten().filter(|(ended, ..)| ended.elapsed() <= within).max_by_key(|t| t.1)?;
+    let line = format!("the engine's thread took {:.1} ms for a tick, {:.1} of them at work", all as f64 / 1000.0, ran as f64 / 1000.0);
+    Some(Tick { began: ended.checked_sub(Duration::from_micros(all)).unwrap_or(ended), ended, line })
 }
 
 /// What was counted since the last line; none if there was no tick.
@@ -236,11 +244,12 @@ mod tests {
     fn the_longest_of_the_last_ticks_is_told_of() {
         timed(|| std::thread::sleep(Duration::from_millis(130)));
         timed(|| ());
-        let line = longest(Duration::from_secs(5)).unwrap();
+        let Tick { began, ended, line } = longest(Duration::from_secs(5)).unwrap();
+        assert!(ended - began >= Duration::from_millis(125));
         let ms: f64 = line.split_once("took ").and_then(|l| l.1.split_once(' ')).unwrap().0.parse().unwrap();
         assert!(ms >= 125.0 && line.ends_with(" of them at work"), "{line}");
         std::thread::sleep(Duration::from_millis(20));
-        assert_ne!(longest(Duration::from_millis(5)), Some(line), "too long ago");
+        assert_ne!(longest(Duration::from_millis(5)).map(|tick| tick.line), Some(line), "too long ago");
     }
 
     #[test]

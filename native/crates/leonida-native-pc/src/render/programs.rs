@@ -341,7 +341,7 @@ impl Programs {
         let began = Instant::now();
         let there = !self.wait.is_zero() && super::driver_aside::while_waiting(self.wait, |most| made.wait(most).is_some());
         self.counts.waited_us.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-        slow::spent(On::Programs, began.elapsed());
+        slow::spent(On::Programs, began);
         if !there {
             // (Whoever asks only once would else never hear why.)
             made.failed().inspect(|why| self.say(why));
