@@ -804,6 +804,10 @@ pub const USUAL_DEFAULTS_HERE: &[(&str, &str)] = &[
     ("upscaler_sharpening", "0.2"),
 ];
 
+/// Of those, what goes by more than that where nobody chose (textures: by DLSS' model, too). The menu and the launcher say Auto there, so that each choice of the
+/// option can be made, the one it mostly comes to as well.
+pub const USUAL_BY_ITSELF: &[&str] = &["texture_sharpness"];
+
 /// The default the usual engine's option `key` has here; none: the same as there.
 pub fn usual_default_here(key: &str) -> Option<&'static str> {
     USUAL_DEFAULTS_HERE.iter().find(|(of, _)| *of == key).map(|&(_, text)| text)

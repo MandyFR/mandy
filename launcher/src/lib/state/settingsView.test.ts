@@ -454,6 +454,20 @@ describe('definitionRow', () => {
 })
 
 describe('the choices and sliders of a setting row', () => {
+  test('a default that is none of the choices reads Auto, and each choice can be made', () => {
+    const textures: Definition = {
+      key: 'texture_sharpness',
+      label: '',
+      description: '',
+      choices: ['off', 'soft', 'full'],
+      defaultDetail: 'auto',
+      advanced: false,
+      launchOnly: false,
+    }
+    const choices = settingChoices('texture_sharpness', [textures])
+    expect(choices.map((c) => c.value)).toEqual(['default', 'off', 'soft', 'full'])
+    expect(choices[0]!.label).toBe(t('settings.option.auto'))
+  })
   const definitions: Definition[] = [
     {
       key: 'upscaler_mode',
