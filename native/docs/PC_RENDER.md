@@ -1764,6 +1764,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_PIPELINES_ELSEWHERE=0` | pipelines met on other PCs, which a build can carry, are not compiled before play |
 | `LEONIDA_NATIVE_PIPELINES_SOON=0` | a pipeline no list has is made when a draw wants it, not when the engine creates it |
 | `LEONIDA_NATIVE_PRELOAD=<n>` | so many likely pipelines come from disk while the game loads (by itself: as the PC's memory allows); `0`: only those drawn with here and the usual ones |
+| `LEONIDA_WORKER_STACK_MB=<n>` | the threads pipelines are made on, before play and in it, have a stack of so many MiB (64); `0`: the 2 MiB of any thread (`driver.rs`) |
 | `LEONIDA_NATIVE_PIPELINES_IN_PLAY=<n>` | so many threads at the most make pipelines ahead in play (2); `0`: as many as while it loads |
 | `LEONIDA_NATIVE_FILES_NEW_MS=<ms>` | once the world has been drawn, new streamed textures get 4 ms per frame by default in `CreatePlacedResource2`. A creation already started runs to completion. Urgent jobs, cache hits and finer levels do not spend this budget. A deferred job keeps later work for the same handle behind it. The worker retries while jobs are deferred and renews the budget after 100 ms without a new frame. `0` or `off` disables the limit. |
 | `LEONIDA_NATIVE_FILES_AHEAD=0` | first views of textures and urgent reads do not go before finer levels and reads that may wait |

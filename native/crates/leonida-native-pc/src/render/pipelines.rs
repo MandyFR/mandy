@@ -508,7 +508,7 @@ impl Pipelines {
         });
         let start = |n| {
             let shared = shared.clone();
-            std::thread::Builder::new().name(format!("pipelines {n}")).spawn(move || shared.make_all()).map_err(|e| format!("a thread for pipelines: {e}"))
+            super::driver::thread().name(format!("pipelines {n}")).spawn(move || shared.make_all()).map_err(|e| format!("a thread for pipelines: {e}"))
         };
         let threads = (0..threads).map(start).collect::<Result<_, _>>()?;
         Ok(Self { shared, threads, most: KEPT })
