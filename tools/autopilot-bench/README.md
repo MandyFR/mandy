@@ -71,7 +71,8 @@ Mandy's `scripts/game-abba.ps1` (tag `avant-fork-0912`) on this bench: her gate 
 
 `-A`/`-B` are `LEONIDA_NAME=value;...` (LEONIDA_* names only) for that arm's runs only; a name the other arm
 sets takes back the value it had before the session. bench.ini and the LEONIDA_* variables set before give
-the rest. `-DryRun` prints the order, `-Reread <session folder>` writes the table again from runs already made.
+the rest. The figures of reports and tables are written with a point on every Windows; `-Reread` also reads the
+usual engine's reports of before that say `42,5`. `-DryRun` prints the order, `-Reread <session folder>` writes the table again from runs already made.
 
 Two settings of the native engine need `-ProofB` (or `-ProofA`), the pattern of the log line that says that arm's
 setting is active. The other arm is only known by that line not being there, so write its setting out (`LEONIDA_NATIVE_X=0`)

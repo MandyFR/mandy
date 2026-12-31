@@ -54,19 +54,27 @@ function Settings($text) {
     $map
 }
 
+# A number of the usual engine's report: 1,234.5; 42,5 is one of before, from a Windows that writes it so.
+function Number($text) { [double]$(if ($text -match '^\d+,\d$') { $text -replace ',', '.' } else { $text -replace ',', '' }) }
+
+# Text with its numbers written the same in every country.
+function Say($text) { [string]::Format([Globalization.CultureInfo]::InvariantCulture, $text, [object[]]$args) }
+
 # A run's measures from its report.txt; $null when it has none (the laps not driven to the end).
 function Measures($report) {
     $text = Get-Content $report -ErrorAction SilentlyContinue
     $m = [ordered]@{}
     foreach ($l in $text) {
         if ($l -match '^windows \d+, fps avg ([\d.,]+), fps 10th percentile ([\d.,]+), preparing median ([\d.,]+) ms') {
-            $m['fps avg'] = [double]($Matches[1] -replace ',', '')
-            $m['fps 10th percentile'] = [double]($Matches[2] -replace ',', '')
-            $m['preparing ms'] = [double]($Matches[3] -replace ',', '')
+            $said = $Matches
+            $m['fps avg'] = Number $said[1]
+            $m['fps 10th percentile'] = Number $said[2]
+            $m['preparing ms'] = Number $said[3]
         }
         if ($l -match '^present times: 95th percentile median ([\d.,]+) ms, 99th median ([\d.,]+) ms') {
-            $m['present 95th ms'] = [double]($Matches[1] -replace ',', '')
-            $m['present 99th ms'] = [double]($Matches[2] -replace ',', '')
+            $said = $Matches
+            $m['present 95th ms'] = Number $said[1]
+            $m['present 99th ms'] = Number $said[2]
         }
         if ($l -match '^windows \d+, fps avg ([\d.]+), fps 10th percentile ([\d.]+), ms/frame median ([\d.]+); dropped \d+ ') {
             $m['fps avg'] = [double]$Matches[1]; $m['fps 10th percentile'] = [double]$Matches[2]; $m['ms/frame'] = [double]$Matches[3]
@@ -153,13 +161,13 @@ function Table($session) {
             (($p | Where-Object { $_.Arm -eq 'A' } | ForEach-Object { $_.M[$name] } | Measure-Object -Average).Average)
         })
         $mean = ($diffs | Measure-Object -Average).Average
-        $text = '{0}: median A {1:N2} B {2:N2}; B-A {3:+0.00;-0.00;0.00}' -f $name, (Median $a), (Median $b), $mean
+        $text = Say '{0}: median A {1:N2} B {2:N2}; B-A {3:+0.00;-0.00;0.00}' $name (Median $a) (Median $b) $mean
         if ($diffs.Count -ge 2) {
             $sd = [math]::Sqrt((($diffs | ForEach-Object { ($_ - $mean) * ($_ - $mean) } | Measure-Object -Sum).Sum) / ($diffs.Count - 1))
             $t = if ($diffs.Count - 1 -le $T95.Count) { $T95[$diffs.Count - 2] } else { 1.96 }
             $half = $t * $sd / [math]::Sqrt($diffs.Count)
             $verdict = if ([math]::Abs($mean) -gt $half) { 'OUTSIDE the 95 % interval: a real gap' } else { 'INSIDE the 95 % interval: not told from noise' }
-            $text += ' +-{0:N2} (95 %, {1} pairs) {2}' -f $half, $diffs.Count, $verdict
+            $text += Say ' +-{0:N2} (95 %, {1} pairs) {2}' $half $diffs.Count $verdict
         } else { $text += ' (one pair: no interval)' }
         $lines += $text
     }

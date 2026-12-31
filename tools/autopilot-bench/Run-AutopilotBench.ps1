@@ -215,6 +215,8 @@ foreach ($l in $(if ($native -and $from -and $to) { $clean })) {
         $used += [double]$Matches[1]; $budget += [double]$Matches[2]; $shared += [double]$Matches[3]
     }
 }
+# Text with its numbers written the same in every country: the ABBA reads them.
+$say = { [string]::Format([Globalization.CultureInfo]::InvariantCulture, $args[0], [object[]]$args[1]) }
 function Median($a) { if ($a.Count) { $s = $a | Sort-Object; $s[[int][math]::Floor(($s.Count - 1) / 2)] } else { [double]::NaN } }
 function Tenth($a) { if ($a.Count) { $s = $a | Sort-Object; $s[[int][math]::Floor(($s.Count - 1) * 0.1)] } else { [double]::NaN } }
 if ($native -and -not $why) {
@@ -250,15 +252,13 @@ $summary = if ($why) { $head + "# no measurement: $why" + "errors $errors, devic
     ''
     '# the renderer over the laps (5 s windows):'
     $(if ($native) {
-        # (With a point whatever the country: the ABBA reads these again.)
-        $say = { [string]::Format([Globalization.CultureInfo]::InvariantCulture, $args[0], [object[]]$args[1]) }
         $most = { ($args[0] | Measure-Object -Maximum).Maximum }
         & $say 'windows {0}, fps avg {1:F1}, fps 10th percentile {2:F1}, ms/frame median {3:F1}; dropped {4} (not wholly inside the laps)' @($fps.Count, ($frames / $seconds), (Tenth $fps), (Median $each), $dropped)
         & $say 'present times: 95th percentile median {0:F1} ms, 99th median {1:F1} ms, longest {2:F1} ms' @((Median $p95), (Median $p99), $longest)
         & $say "card memory: in use median {0:F0} MB, most {1:F0} MB, budget at least {2:F0} MB; the PC's shared with the card median {3:F0} MB, most {4:F0} MB" @((Median $used), (& $most $used), ($budget | Measure-Object -Minimum).Minimum, (Median $shared), (& $most $shared))
     } elseif ($fps.Count) {
-        'windows {0}, fps avg {1:N1}, fps 10th percentile {2:N1}, preparing median {3:N1} ms' -f $fps.Count, ($fps | Measure-Object -Average).Average, (Tenth $fps), (Median $prep)
-        'present times: 95th percentile median {0:N1} ms, 99th median {1:N1} ms, longest {2:N1} ms' -f (Median $p95), (Median $p99), $longest
+        & $say 'windows {0}, fps avg {1:N1}, fps 10th percentile {2:N1}, preparing median {3:N1} ms' @($fps.Count, ($fps | Measure-Object -Average).Average, (Tenth $fps), (Median $prep))
+        & $say 'present times: 95th percentile median {0:N1} ms, 99th median {1:N1} ms, longest {2:N1} ms' @((Median $p95), (Median $p99), $longest)
     } else { 'no window between the benchmark start and its last lap' })
     "errors $errors, device lost $lost"
 ) }

@@ -81,7 +81,7 @@ class Run:
         ini = f"game = {self.at / 'game.exe'}\nleonida = {self.at / 'leonida.cmd'}\nout = {self.out}\nlaps = 1\nvehicle = sultan\nexit = true\nmax_minutes = 1\n"
         (self.at / "bench.ini").write_text(ini, encoding="utf-8")
         own = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
-        command = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(HERE / script), "-Ini", str(self.at / "bench.ini"), *args]
+        command = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(HERE / script), "-Ini", str(self.at / "bench.ini"), *(word.replace("$at", str(self.at)) for word in args)]
         if script.endswith("Abba.ps1"):
             command += ["-Out", str(self.out), "-Pairs", "1"]
         if shell:
@@ -100,9 +100,19 @@ class Run:
         return "\n".join(file.read_text(encoding="utf-8-sig") for file in sorted(self.out.rglob(name)))
 
 
-def plain(text: str) -> str:
-    """A table's numbers as every country's Windows would have them."""
-    return re.sub(r"(?<=\d),(?=\d\d\b)", ".", re.sub(r"(?<=\d)[\u00a0\u202f,](?=\d{3}\b)", "", text))
+def session_of_before(at: Path):
+    """An ABBA's folder with reports as the bench wrote them on a French Windows (arm A) and on an English one (arm B)."""
+    (at / "old").mkdir()
+    (at / "old" / "arms.txt").write_text("LEONIDA_X=0\nLEONIDA_X=1\nLEONIDA_X=0\nLEONIDA_X=1\n", encoding="utf-8")
+    said = {
+        "A": "windows 4, fps avg 42,5, fps 10th percentile 30,0, preparing median 7,5 ms\npresent times: 95th percentile median 45,5 ms, 99th median 49,0 ms, longest 550,0 ms\n",
+        "B": "windows 4, fps avg 45.0, fps 10th percentile 31.0, preparing median 7.0 ms\npresent times: 95th percentile median 1,045.5 ms, 99th median 1,049.0 ms, longest 1,550.0 ms\n",
+    }
+    runs = "# n arm kind report\n"
+    for n, arm in enumerate("ABBA", 1):
+        (at / "old" / f"{n}.txt").write_text(f"# autopilot benchmark, leonida test\n# settings: LEONIDA_X={int(arm == 'B')}\n{said[arm]}", encoding="utf-8")
+        runs += f"{n} {arm} measured {at / 'old' / f'{n}.txt'}\n"
+    (at / "old" / "runs.txt").write_text(runs, encoding="utf-8")
 
 
 def launcher_says(at: Path, **folders):
@@ -122,6 +132,8 @@ def linked(at: Path):
 # What the shell had before, and what it has after ($0: the script). A name it did not have is not there, not even empty.
 SHELL = "$env:LEONIDA_MODS = 'my mods'; $0; foreach ($n in 'GAME_ACTIONS', 'MODS', 'NATIVE_LOG_FILE', 'X', 'BENCH_OUT') { \"$n=[$(if (Test-Path env:LEONIDA_$n) { (Get-Item env:LEONIDA_$n).Value } else { 'none' })]\" }"
 AFTER = "GAME_ACTIONS=[none] MODS=[my mods] NATIVE_LOG_FILE=[none] X=[none] BENCH_OUT=[none]"
+# A Windows that writes 42,5.
+FRENCH = "[Threading.Thread]::CurrentThread.CurrentCulture = 'fr-FR'; $0"
 NATIVE = {"LEONIDA_NATIVE": "1"}
 ARMS = ["-A", "LEONIDA_X=0", "-B", "LEONIDA_X=1"]
 BENCH, ABBA = "Run-AutopilotBench.ps1", "Run-AutopilotAbba.ps1"
@@ -145,14 +157,16 @@ CASES = {
     "native shell no start": lambda: Run(BENCH, "good", shell=SHELL, before=lambda at: (at / "leonida.cmd").rename(at / "gone.cmd"), **NATIVE),
     "abba native shell": lambda: Run(ABBA, "nothing", *ARMS, "-ProofB", SETTING, shell=SHELL, **NATIVE),
     "usual no folder": lambda: Run(BENCH, "good", data=None),
-    "usual": lambda: Run(BENCH, "good"),
+    "usual": lambda: Run(BENCH, "good", shell=FRENCH),
     "abba native": lambda: Run(ABBA, "good", *ARMS, "-ProofB", SETTING, **NATIVE),
     "abba native nothing": lambda: Run(ABBA, "nothing", *ARMS, "-ProofB", SETTING, **NATIVE),
     "abba native inactive": lambda: Run(ABBA, "inactive", *ARMS, "-ProofB", SETTING, **NATIVE),
     "abba native unproved": lambda: Run(ABBA, "good", *ARMS, **NATIVE),
     "abba native same proof": lambda: Run(ABBA, "good", *ARMS, "-ProofA", SETTING, "-ProofB", SETTING, **NATIVE),
     "abba both engines": lambda: Run(ABBA, "good", "-A", "LEONIDA_NATIVE=0", "-B", "LEONIDA_NATIVE=1"),
-    "abba usual": lambda: Run(ABBA, "good", *ARMS),
+    "abba usual": lambda: Run(ABBA, "good", *ARMS, shell=FRENCH),
+    "abba native french": lambda: Run(ABBA, "good", *ARMS, "-ProofB", SETTING, shell=FRENCH, **NATIVE),
+    "abba of before": lambda: Run(ABBA, "good", "-Reread", "$at/old", shell=FRENCH, before=session_of_before),
 }
 
 
@@ -245,29 +259,41 @@ class AutopilotBench(unittest.TestCase):
 
     def test_abba_compares_native_runs(self):
         run = self.runs["abba native"]
-        table = plain(run.text("abba.txt"))
+        table = run.text("abba.txt")
         self.assertEqual(run.code, 0, run.said)
         self.assertIn("pairs: 1 (A B B A each), runs measured: 4, warm-up runs left out: 2", table)
         self.assertIn(f'proof A: no line matches "{SETTING}"', table)
         self.assertRegex(table, rf"(?m)^proof B: 2026.*{SETTING}")
         self.assertIn("ms/frame: median A 40.00 B 35.00; B-A -5.00", table)
         self.assertIn("present 95th ms: median A 45.00 B 40.00; B-A -5.00", table)
-        self.assertIn("card memory MB: median A 5010.00 B 5010.00; B-A 0.00", table)
-        self.assertIn("shared memory MB: median A 2010.00 B 2010.00; B-A 0.00", table)
+        self.assertIn("card memory MB: median A 5,010.00 B 5,010.00; B-A 0.00", table)
+        self.assertIn("shared memory MB: median A 2,010.00 B 2,010.00; B-A 0.00", table)
         self.assertEqual(len(list(run.out.rglob("native.log"))), 6)
 
     def test_the_usual_engine_is_as_it_was(self):
         run = self.runs["usual"]
         self.assertEqual(run.code, 0, run.said)
-        report = plain(re.sub(r"(\d),(\d)", r"\1.\2", run.text("report.txt")))
+        report = run.text("report.txt")
         # (Every window said in the lap, and the mean of theirs.)
         self.assertIn("windows 4, fps avg 16.1, fps 10th percentile 2.0, preparing median 7.5 ms\n", report)
         self.assertIn("present times: 95th percentile median 45.0 ms, 99th median 49.0 ms, longest 550.0 ms\n", report)
         self.assertNotIn("proof", report)
         abba = self.runs["abba usual"]
         self.assertEqual(abba.code, 0, abba.said)
-        self.assertRegex(abba.text("abba.txt"), r"(?m)^preparing ms: median A ")
         self.assertNotIn("proof", abba.text("abba.txt"))
+
+    def test_a_french_windows_has_the_same_figures(self):
+        """42,5 is not 425: in a report, in the table made of it, and in the reports of before."""
+        usual, native = self.runs["abba usual"].text("abba.txt"), self.runs["abba native french"].text("abba.txt")
+        for line in ("fps avg: median A 16.10 B 18.40; B-A +2.30", "preparing ms: median A 7.50 B 7.50; B-A 0.00", "present 95th ms: median A 45.00 B 40.00; B-A -5.00"):
+            with self.subTest(line):
+                self.assertIn(line, usual)
+        with self.subTest("native"):
+            self.assertIn("ms/frame: median A 40.00 B 35.00; B-A -5.00", native)
+        before = self.runs["abba of before"]
+        for line in ("fps avg: median A 42.50 B 45.00; B-A +2.50", "present 95th ms: median A 45.50 B 1,045.50; B-A +1000.00"):
+            with self.subTest("before: " + line):
+                self.assertIn(line, before.said)
 
 
 if __name__ == "__main__":
