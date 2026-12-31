@@ -1191,6 +1191,12 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
   then stays, whichever of two lists the card runs first. Its last eight bits are a number for that, which no old structure at that address has. With the crash record on (`LEONIDA_NATIVE_D3D12_DRED=1`) the processor goes through the
   lists as well, and writes the first bad instance of each kind down with its reason. It asks its own books, in which a structure is built once its build is
   recorded, so it does not find those the card has not come to yet: the card's own count has them, where the card keeps the list.
+  For those it follows the lists as they go to the queues (`unbuilt.rs`): an instance counts if the build of what it names has not gone, or has gone to another
+  queue and nothing was waited for since (that one may be there all the same: nobody knows when the card is through with it). Every frame until the world has been drawn for ten seconds, then one in 31; the report on a lost card and a line of
+  the log (then, and once a minute) say how many there were, of how many looked at, and in which frame the last. Beside them: those behind a wait for a word
+  nobody was seen to write yet (nobody can tell), those of a structure nobody built (they get the empty one above and do no harm), and those of one that was built and given back. It
+  knows the order the lists were given in, not what the card did; and where another structure of geometry begins at the address of one that was given back, it
+  takes a name for the new one's. A structure of instances that is left out in the end, for want of room, has its instances counted all the same.
 * **Addresses as numbers.** The 13 programs that trace also read their structure's address (they compare it to tell what a hit is in). The word
   comes out of the same view (`Source::Address`).
 
