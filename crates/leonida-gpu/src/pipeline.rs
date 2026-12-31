@@ -815,6 +815,11 @@ pub(crate) fn nearer_wins(this: This) -> bool {
     !this.is_null() && make::nearer_wins(&pipeline(this).host)
 }
 
+/// Whether `this` draws geometry whose farther pixel wins (`make::farther_wins`).
+pub(crate) fn farther_wins(this: This) -> bool {
+    !this.is_null() && make::farther_wins(&pipeline(this).host)
+}
+
 /// Whether a draw counts for the render size (`make::votes_for_render_size`).
 pub(crate) fn votes_for_render_size(geometry: bool, full_view: bool) -> bool {
     make::votes_for_render_size(geometry, full_view)
@@ -1051,22 +1056,59 @@ fn title_pipeline_for_test(host: Arc<make::Pending>) -> This {
 /// depth test the nearer pixel passes, or every one.
 #[cfg(test)]
 pub(crate) fn title_pipeline_of_a_pixel_program_for_test(key: &str, hash: &str, container: Vec<u8>, nearer_wins: bool) -> This {
+    let pixel = Arc::new(Shader {
+        stage: "pixel",
+        hash: hash.to_owned(),
+        container,
+        translated: OnceLock::new(),
+        quad: OnceLock::new(),
+        unpacked: OnceLock::new(),
+        quad_unpacked: OnceLock::new(),
+    });
+    depth_tested_title_pipeline_for_test(key, vec![pixel], nearer_wins)
+}
+
+/// Leonida (tests): the depth format on the host of a pipeline the title creates with its format `title`, as the game
+/// reads that creation.
+#[cfg(test)]
+pub(crate) fn depth_format_for_test(title: u32) -> u32 {
+    /// A subobject of a stream: its type, then its data.
+    #[repr(C)]
+    struct Sub(u32, u32);
+    let depth = Sub(16, title);
+    let mut g = host::GraphicsState::default();
+    // SAFETY: a whole subobject of this type.
+    assert!(unsafe { g.read(16, (&raw const depth).cast()) });
+    g.depth_format.0 as u32
+}
+
+/// [`title_pipeline_of_a_pixel_program_for_test`] with no pixel program.
+#[cfg(test)]
+pub(crate) fn title_pipeline_without_a_pixel_program_for_test(key: &str, nearer_wins: bool) -> This {
+    depth_tested_title_pipeline_for_test(key, Vec::new(), nearer_wins)
+}
+
+/// [`title_pipeline_without_a_pixel_program_for_test`] whose depth test the farther pixel passes.
+#[cfg(test)]
+pub(crate) fn title_pipeline_that_keeps_the_farther_for_test(key: &str) -> This {
+    refused_title_pipeline_for_test(make::refused_keeping_the_farther(key), Vec::new())
+}
+
+#[cfg(test)]
+fn depth_tested_title_pipeline_for_test(key: &str, shaders: Vec<Arc<Shader>>, nearer_wins: bool) -> This {
+    refused_title_pipeline_for_test(make::refused_with_a_depth_test(key, nearer_wins), shaders)
+}
+
+#[cfg(test)]
+fn refused_title_pipeline_for_test(host: Arc<make::Pending>, shaders: Vec<Arc<Shader>>) -> This {
     let pipeline = Box::leak(Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
-        host: make::refused_with_a_depth_test(key, nearer_wins),
+        host,
         quad: OnceLock::new(),
         builder: false,
         pair: false,
-        shaders: vec![Arc::new(Shader {
-            stage: "pixel",
-            hash: hash.to_owned(),
-            container,
-            translated: OnceLock::new(),
-            quad: OnceLock::new(),
-            unpacked: OnceLock::new(),
-            quad_unpacked: OnceLock::new(),
-        })],
+        shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     }));
     std::ptr::from_ref(pipeline).cast()

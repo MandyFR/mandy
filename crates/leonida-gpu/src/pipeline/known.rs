@@ -1134,6 +1134,11 @@ fn parse(
         _ => {
             let mut g = GraphicsState::get(rest)?;
             g.stand_in_targets(crate::resource::target_format);
+            // (The card says whether 16-bit depth is made in 32 bits, and is asked once for the run: with the host made.)
+            if g.depth_format == DXGI_FORMAT_D16_UNORM {
+                let _ = crate::host::host();
+            }
+            g.stand_in_depth(crate::depth16::depth, crate::depth16::bias);
             Some(Box::new(g))
         }
     };
@@ -1215,6 +1220,17 @@ impl GraphicsState {
         for f in &mut self.targets.RTFormats {
             f.0 = format(f.0 as u32) as i32;
         }
+    }
+
+    /// The depth format and its bias as `format` and `bias` give them (`crate::depth16`, as the game's own creations have
+    /// them, [`GraphicsState::read`]). A record made on a card with 16-bit depth names it. Where that depth is made in 32
+    /// bits (an Arc of the B series) the game asks for a pipeline of the 32-bit one, which these then are: of the shipped
+    /// list's 100,321 entries 22,593, nearly every shadow's, were made ahead there for nobody, and made again in play. An
+    /// entry of such a card's own book names the 32-bit format already, and stays.
+    fn stand_in_depth(&mut self, format: impl Fn(u32) -> u32, bias: impl Fn(u32, i32) -> i32) {
+        let named = self.depth_format.0 as u32;
+        self.rasterizer.DepthBias = bias(named, self.rasterizer.DepthBias);
+        self.depth_format.0 = format(named) as i32;
     }
 
     /// The state as bytes.
@@ -1380,6 +1396,64 @@ mod tests {
         assert_eq!(bytes(&g), bytes(&state(67)), "a host that renders to it");
         g.stand_in_targets(|f| if f == 67 { 10 } else { f });
         assert_eq!(bytes(&g), bytes(&state(10)));
+    }
+
+    /// What the game asks for when the title creates a pipeline, and what the shipped list, made on another card, gives for
+    /// it, have one description, and so one name on disk: also where the title's 16-bit depth is made in 32 bits. And the
+    /// first start's note tells the two forms apart, so that a card with the second goes over its list again. (Each in a
+    /// process of its own, for a host decides that once; on the software card, so that nobody's own is touched.)
+    #[test]
+    fn a_shadow_pipeline_of_the_list_is_the_one_the_game_asks_for() {
+        const CHILD: &str = "LEONIDA_TEST_LIST_DEPTH";
+        const NAME: &str = "pipeline::known::tests::a_shadow_pipeline_of_the_list_is_the_one_the_game_asks_for";
+        if crate::cardwrite::tests::software_adapter().is_none() {
+            return;
+        }
+        const NOTE: &str = "one description each, noted as ";
+        let Some(wide) = std::env::var_os(CHILD) else {
+            let [plain, wide] = ["0", "1"].map(|wide| {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", NAME, "--nocapture"])
+                    .envs([(CHILD, wide), ("LEONIDA_DEPTH16_AS_32", wide)])
+                    .output()
+                    .unwrap();
+                let said = String::from_utf8_lossy(&out.stderr);
+                let note = said.lines().find_map(|line| line.strip_prefix(NOTE)).map(str::to_owned);
+                assert!(out.status.success() && note.is_some(), "32 bits: {wide}: {said}");
+                note
+            });
+            assert_ne!(plain, wide, "the first start does not go over the list again");
+            return;
+        };
+        crate::host::ON_SOFTWARE.store(true, std::sync::atomic::Ordering::Relaxed);
+        let wide = wide == "1";
+        /// A subobject of a stream: its type, then its data.
+        #[repr(C)]
+        struct Sub<T>(u32, T);
+        let entry = |g: &GraphicsState| {
+            // A key, one vertex program, and the state.
+            let mut entry = vec![0u8; 16];
+            entry.extend([1, 0]);
+            entry.extend([7; 32]);
+            entry.push(1);
+            g.put(&mut entry);
+            entry
+        };
+        let back = |g: &GraphicsState| parse(&entry(g), &mut |_| Some(vec![1, 2, 3, 4])).expect("an entry").1.expect("a state").describe();
+        // The title's depth format and bias, and what another card's list has for them.
+        for (title, bias, listed) in [(55, 0, (55, 0)), (55, 6, (55, 6)), (118, 6, (45, 6 << 8)), (20, 6, (20, 6)), (40, -3, (40, -3))] {
+            let mut asked = GraphicsState::default();
+            let bias = Sub(10, D3D12_RASTERIZER_DESC { DepthBias: bias, ..Default::default() });
+            let depth = Sub(16, title as u32);
+            // SAFETY: whole subobjects of these types.
+            assert!(unsafe { asked.read(10, (&raw const bias).cast()) && asked.read(16, (&raw const depth).cast()) });
+            assert_eq!(asked.depth_format.0, if title == 55 && wide { 40 } else { listed.0 }, "what the game asks for");
+            let rasterizer = D3D12_RASTERIZER_DESC { DepthBias: listed.1, ..Default::default() };
+            let other = GraphicsState { depth_format: DXGI_FORMAT(listed.0), rasterizer, ..Default::default() };
+            assert_eq!(back(&other), asked.describe(), "the list's, depth format {title}, 32 bits: {wide}");
+            assert_eq!(back(&asked), asked.describe(), "this card's own, depth format {title}, 32 bits: {wide}");
+        }
+        eprintln!("{NOTE}{}", super::super::precompile::naming());
     }
 
     /// A process that was interrupted (Ctrl+C, its console closed) ends with
