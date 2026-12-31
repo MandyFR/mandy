@@ -111,6 +111,8 @@ fn a_wide_size_takes_one_way_and_never_two() {
         "too many pixels for the title's pools"
     );
     assert_eq!(way((320, 100), true, false), Way::No);
+    // Taller than 16:9: the title's own largest, between bars.
+    assert_eq!([(3840, 2400), (2560, 1600), (1920, 1200), (1280, 800)].map(|res| way(res, true, false)), [Way::No; 4]);
 }
 
 #[test]
