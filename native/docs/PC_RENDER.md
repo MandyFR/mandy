@@ -1578,6 +1578,9 @@ called by the file it began in (never its folder). No thread is stopped for it, 
   there. So does the log once a card has stood for three seconds (`standing.rs`): it was given work, and none of its queues comes further. That line begins with `THE CARD STANDS`, is written
   eight times in a start at the most, and another says when the card goes on. A queue that waits for a word the game's processor writes late has it too, at a load for instance: the line says for
   what each queue waits.
+  Both say as well what memory Windows was asked for and has not given (`asked.rs`): the call or the fence it waits for, how much, for what, by which thread and for how long; then the last that
+  was done, and how often each was asked for since the start. An Arc A750 stood still with no list begun on any queue, not even on the one for copies of textures, which waits for nobody. The next
+  line, by itself, says how much of the card's memory is in use then and how much Windows gives.
   On Intel's cards the card notes its work on structures for rays more finely (`steps.rs`): each build and each update by a number of its own, and each row of our
   programs or copies by one. All of that is one piece else, of up to sixty commands and more, and two Arc A750 stood still in lists that had nothing else in them.
   The report then says how many of the list's steps were begun, how many are done for sure, the last twelve with how much is in each, and what there is in all. It

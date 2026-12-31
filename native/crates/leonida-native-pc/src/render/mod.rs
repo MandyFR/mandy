@@ -54,6 +54,7 @@ pub(crate) mod dlss;
 mod dlssg;
 mod many;
 pub(crate) mod neural;
+mod asked;
 mod asleep;
 mod behind;
 mod noughts;
@@ -255,9 +256,9 @@ pub(crate) fn pictures_given_up() -> u64 {
 }
 
 /// How far the card has come with what it was given, for a game that stands still: in which of our lists it is and at which program, and how many
-/// instances for rays had nothing in them.
+/// instances for rays had nothing in them; and what memory Windows was asked for and has not given.
 pub(crate) fn how_far() -> String {
-    hooks::how_far().unwrap_or_else(|| "the card has been given nothing".into()) + card::where_it_stops() + &stood::told() + &rays::told()
+    hooks::how_far().unwrap_or_else(|| "the card has been given nothing".into()) + card::where_it_stops() + &stood::told() + &asked::told() + &rays::told()
 }
 
 /// What the game has of the card's memory and what Windows gives it, for the same. (Windows is asked, and may stand as well.)

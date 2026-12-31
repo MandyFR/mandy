@@ -82,6 +82,9 @@ pub(super) fn work(lists: &Arc<Submission>) {
                 tracing::warn!("PC renderer: THE CARD STANDS: for {stood:.1} s none of the engine's queues has come further, though there is work for them; they have come to signal {far}");
                 // (Behind that, for the driver is asked whether the device is there, and that may stand as well.)
                 tracing::warn!("PC renderer: as the card stands: {}", super::how_far());
+                // (By itself, for Windows is asked for it and may stand as well.)
+                let full = || super::how_full().into_iter().for_each(|full| tracing::warn!("PC renderer: as the card stands: {full}"));
+                let _ = std::thread::Builder::new().name("pc-how-full".into()).spawn(full);
             }
             Some(Says::GoesOn(stood)) => tracing::info!("PC renderer: the card goes on, after {:.1} s", stood.as_secs_f64()),
             None => {}
