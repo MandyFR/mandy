@@ -197,8 +197,10 @@ Measured on the Mac above unless it says otherwise.
 * **A place told to show nothing goes on showing what it did**: D3DMetal does not do `D3D12_TILE_RANGE_FLAG_NULL` over a tile that had memory (WinMac found it too). So a tile of
   noughts is put there instead (`render/mapper.rs`, `noughts`). What is written to such a place is seen in all of them, where on a PC it is lost.
 * **Wine's `RtlVirtualUnwind2`** writes the handler without asking whether there is a place for it and does not look at the stack's limits (`leonida-native-loader`, `crash.rs`).
-* `make-pack` once died in Wine's own heap (`find_free_block` in its `ntdll`; why is not known) and then stood still. Started again it goes on where it was, and a first start does that by itself
-  now: one that dies, or has nothing new for three minutes, is begun again, four times at the most (`play.rs`, `watched`).
+* `make-pack` died or stood still in Wine's own heap four times between 27 and 31 December 2026 (`find_free_block` in its `ntdll`). A list there is broken by then; what breaks it is not known, and under
+  Windows it was seen once, as `0xC0000374`. Wine does not look whether its heap is whole, so there `make-pack` goes round in that list for ever, and says all the while how far it is. Started again it goes on where
+  it was, and the game's start does that by itself: one that dies, or on a Mac has made nothing new for three minutes, is begun again, three times in all at the most (`play.rs`, `to_its_end`, `ends_what_stands`).
+  The one pack that was finished behind such a stop has the same 38,088 programs as one made in one go.
 * **The test of depth bounds is said to be there and is not done** (WinMac found it too): `draws_of_every_kind_make_the_picture_they_should` fails for it. 226 of the 99,323 pipelines ask
   for it, all with a stencil. In play they draw: 107,120 of 50 million draws had bounds that keep something out. The log names whose (`bounds of the depth that nothing tests`).
 * **Two things WinMac has to go round are right here**, with beta 4 on an M4 Max: 64-bit maxima on images (1,406 pixel programs and 2 compute programs of the pack have one) and typed
