@@ -778,6 +778,7 @@ mod tests {
         assert_eq!(said_besides(None, &[(XESS, Stood::In)]), "XeSS upscaling BEGUN AND NOT FINISHED, ");
         assert_eq!(said_besides(None, &[(DLSS, Stood::Done)]), "DLSS upscaling finished, ");
         assert_eq!(said_besides(None, &[("layer: FSR upscaling", Stood::NotBegun)]), "FSR upscaling not begun, ");
+        assert_eq!(said_besides(None, &[(crate::dlssnr::CARD, Stood::In)]), "DLSS 5 BEGUN AND NOT FINISHED, ");
         assert_eq!(
             said_besides(Some(false), &[(XESS, Stood::NotBegun)]),
             "the work before the list NOT FINISHED (this list may only have been under way), XeSS upscaling not begun, "
