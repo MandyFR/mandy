@@ -731,6 +731,13 @@ shares the PC's memory, and not under Wine. On a card that was only told to be s
 it kept 5.4 GB there and not 6.5, and cost a fifth of the frames, for the bus is slower than room that was there all along. What it gains where a card
 runs over is not measured.
 
+**The driver's own memory.** A program with more values than the card has registers keeps the rest in scratch memory. AMD's driver makes that for each queue
+(three pieces of 128, 128 and 26 MiB on an RX 7800 XT), and to Windows it counts least of all: off a full card it went first, and the programs that use it took
+20 to 40 times as long until gigabytes were free again. So the runtime's way to Windows' call for memory (`NtGdiDdDDICreateAllocation`) leads through
+`drivers_own.rs`, which both engines have: what was not asked for as a resource is the driver's own, and gets the highest rank
+(`D3DKMTSetAllocationPriority`). On AMD's cards under Windows; `LEONIDA_DRIVERS_OWN=0` turns it off, `1` is for any card. The log's line of the card's memory
+ends with how many such pieces there are. (origin: NOTICE.md; measured by its author, not here.)
+
 F3 names what nobody shows any more and only stays while there is room "KEPT FOR LATER", beside the files' textures. It fills a card up to 1 GiB below what
 Windows gives (one of 24 GB up to 3.3 GiB below), and goes first when anything needs the room; so it does not count where F3 decides whether to write the card's memory in red.
 

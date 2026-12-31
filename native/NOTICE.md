@@ -1933,3 +1933,11 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `../apps/leonida/src/water_clock.rs`
 
 - After Xiaohu 4.2.0 (`2cd9da2`, larpxiaohu, GPL-3.0-or-later), its `engine/water_clock.rs`: the three calls, and that the water's step is the time a frame took. Written anew for both engines.
+
+`../crates/leonida-gpu/src/drivers_own.rs` (both engines)
+
+- From clancy-larp v3.1.15 (`923634fc`, ka1qux, GPL-3.0-or-later), its `render/drivers_own.rs`: what AMD's driver makes for itself has the highest rank on the card.
+
+`crates/leonida-native-pc/src/render/recorder.rs` (`waits_for_blocks`), `src/render/transfer.rs` (`texels`)
+
+- From clancy-larp v3.1.15 (`923634fc`, ka1qux, GPL-3.0-or-later): what paints and packs blocks waits, and a copy out of a texture shaders write.
