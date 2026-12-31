@@ -405,6 +405,27 @@ impl Submission {
         self.signals.told(address, value, &self.mapper);
     }
 
+    /// How far each queue is, and of how many signals (`None`: a thread is just handing it work). Nobody is waited for.
+    pub(super) fn far(&self) -> [super::standing::Far; QUEUES] {
+        // SAFETY: plain queries.
+        std::array::from_fn(|which| (unsafe { self.cards[which].done.GetCompletedValue() }, soon(&self.cards[which].going).map(|g| g.signalled)))
+    }
+
+    /// Whether one of the queues that have work, by `far`, waits for no word the game has yet to write: then it is the card's turn, the driver's or Windows'. (A word the
+    /// processor has written, and that is on its way, is not the game's any more. One that another queue has in its line says nothing: that queue speaks for itself.) If all
+    /// of them do wait for one, the game stands and the card is well. `None`: another thread has the books. (Nobody is waited for.)
+    pub(super) fn waits_for_no_word(&self, far: &[super::standing::Far; QUEUES]) -> Option<bool> {
+        let mut any = false;
+        for (card, &(done, _)) in self.cards.iter().zip(far).filter(|(_, (done, all))| all.is_none_or(|all| *done < all)) {
+            let mut for_the_game = false;
+            for h in soon(&card.held)?.iter().filter(|h| h.behind == done && !h.is_there()) {
+                for_the_game |= !self.signals.is_on_its_way(h.address, h.value)?;
+            }
+            any |= !for_the_game;
+        }
+        Some(any)
+    }
+
     /// For a game that stands still: to how many of its signals each queue has come, what it waits for, and whether the card is there. (Nobody is waited for:
     /// whoever stands still may have a lock of ours.)
     pub(crate) fn how_far(&self) -> String {
@@ -886,6 +907,11 @@ impl Signals {
             }
         }
         Some((s.fence.clone(), s.followed))
+    }
+
+    /// Whether the processor was seen to have the word say `value`: the card is still to hear of it. `None`: another thread has the books.
+    fn is_on_its_way(&self, address: u64, value: u64) -> Option<bool> {
+        Some(soon(&self.all)?.get(&address).is_some_and(|s| matches!(s.by, Some(By::Processor)) && s.last >= value))
     }
 
     /// Who has the word say `value`, for a queue that stands at it.

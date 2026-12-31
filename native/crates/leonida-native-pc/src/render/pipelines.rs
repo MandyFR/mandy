@@ -41,6 +41,7 @@ use super::broken::Broken;
 use super::card::{self, Radeon};
 use super::compiled::{self, Compiled, NAMELESS, Name};
 use super::desc::{Graphics, Input, Pipeline, Stage, TOPOLOGY_QUADS, TOPOLOGY_RECTANGLES};
+use super::filling;
 use super::finished::Finished;
 use super::formats::{Formats, plain};
 use super::leave_out;
@@ -228,10 +229,17 @@ impl Made {
         true
     }
 
-    /// The number the card notes when a list goes on with it; `open` is about to.
+    /// The number the card notes when a list goes on with it; `open` is about to. `indirect`: for a draw whose count the card says.
     #[inline]
-    pub(super) fn marked(&self, open: &super::recorder::Open) -> u32 {
-        *self.marked.get_or_init(|| super::stood::number(open, || self.recipe.as_ref().map(|r| r.programs.to_string()).unwrap_or_default()))
+    pub(super) fn marked(&self, open: &super::recorder::Open, indirect: bool) -> u32 {
+        *self.marked.get_or_init(|| {
+            if let Some(Recipe { programs: Programs { first, pixel }, .. }) = &self.recipe
+                && first.stage == Stage::Mesh
+            {
+                super::first_drawn::drawn(first.hash, if let Pixel::Of(p) = pixel { Some(p.hash) } else { None }, indirect);
+            }
+            super::stood::number(open, || self.recipe.as_ref().map(|r| r.programs.to_string()).unwrap_or_default())
+        })
     }
 
     /// The programs, and what became of the state so far.
@@ -529,7 +537,7 @@ impl Pipelines {
     /// For play: one the driver is never done with does not take all of the PC's memory ([`super::filling`]). `ends` ends the game; it hears whether
     /// the next start will leave that one out. Behind [`Self::without`].
     pub(super) fn guarded(self, ends: fn(bool)) -> Self {
-        super::filling::guard(Arc::downgrade(&self.shared), |shared| shared.broken.get(), ends);
+        filling::guard(Arc::downgrade(&self.shared), |shared| shared.broken.get(), ends);
         self
     }
 
@@ -1329,9 +1337,12 @@ impl Recipe {
                 }
                 compiled.refused();
             }
+            let began = Instant::now();
             let made = self.compile(device, &first, pixel.as_deref(), compiled, broken, name);
-            if made.is_err() && !is {
-                self.refused(device, pack, broken, name);
+            if let Err(why) = &made
+                && !is
+            {
+                self.refused(device, pack, broken, name, filling::found_none(why, began));
             }
             made.map(|state| (state, false))
         };
@@ -1341,12 +1352,21 @@ impl Recipe {
 
     /// The driver refused pipeline `name`. Where the pack has its program in a plain form too, or it was one with several lanes in a thread
     /// ([`super::woven`]: the pack's own is the other form) or a pair with values packed, that form or the
-    /// usual pair is taken from now on: with this card, driver and build of Direct3D, for the list is of those.
-    fn refused(&self, device: &ID3D12Device2, pack: &Pack, broken: Option<&Broken>, name: Name) {
+    /// usual pair is taken from now on: with this card, driver and build of Direct3D, for the list is of those. But as long as this process lives alone where
+    /// the PC had no memory for it (`for_memory`): that says nothing of the driver.
+    fn refused(&self, device: &ID3D12Device2, pack: &Pack, broken: Option<&Broken>, name: Name, for_memory: bool) {
         let of = &self.programs.first;
         // SAFETY: a plain query. (A device that is gone refuses everything.)
         let other = || pack.plain(of.hash, of.stage).is_some() || pack.is_woven(of.hash, of.stage, &of.code) || self.is_packed(pack);
         if let Some(broken) = broken.filter(|_| other() && unsafe { device.GetDeviceRemovedReason() }.is_ok()) {
+            if for_memory {
+                // (Unless it was listed just now, for taking more than a minute.)
+                if !broken.has(name) {
+                    tracing::warn!("PC renderer: this PC has no memory for {}, so another form is made; the next start tries this one again ({name:032x})", self.programs);
+                    broken.stands_back(name);
+                }
+                return;
+            }
             tracing::warn!("PC renderer: the driver refuses {}, so another form is made ({name:032x})", self.programs);
             broken.add(name, &self.programs.to_string());
         }
@@ -1442,9 +1462,12 @@ impl Recipe {
             // (One that waits to be written cannot be read yet: it has only just been compiled.)
             let half = if missing == Missing::Rest { compiled.get(name) } else { None };
             if half.is_none_or(|half| self.make_of(device, &first, pixel.as_deref(), Some(&half)).is_err()) {
+                let began = Instant::now();
                 let made = self.compile(device, &first, pixel.as_deref(), compiled, s.broken.get(), name);
-                if made.is_err() && !is {
-                    self.refused(device, &s.pack, s.broken.get(), name);
+                if let Err(why) = &made
+                    && !is
+                {
+                    self.refused(device, &s.pack, s.broken.get(), name, filling::found_none(why, began));
                 }
                 made?;
             }
@@ -1461,6 +1484,10 @@ impl Recipe {
 
     fn compile(&self, device: &ID3D12Device2, first: &[u8], pixel: Option<&[u8]>, compiled: &Compiled, broken: Option<&Broken>, name: Name) -> Result<ID3D12PipelineState, String> {
         let began = Instant::now();
+        #[cfg(test)]
+        if let Some((_, why)) = tests::REFUSED_FOR.lock().unwrap().filter(|(of, _)| *of == name) {
+            return Err(format!("the card refuses it: {}", windows::core::Error::from(why)));
+        }
         // SAFETY: a plain query.
         let there = || unsafe { device.GetDeviceRemovedReason() }.is_ok();
         let was = there();
@@ -2744,6 +2771,63 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&at);
     }
 
+    /// A pipeline the driver refuses, on whatever thread, and with which error. (Whoever sets it has [`filling::tests::ALONE`].)
+    pub(in crate::render) static REFUSED_FOR: Mutex<Option<(Name, windows::core::HRESULT)>> = Mutex::new(None);
+
+    /// Where a PC short of memory had none for a program, its plain form runs as long as this process lives, in play and before, and the next start tries the
+    /// usual one again. What the driver refuses for another reason stays on the list, and so does what it calls memory where there is enough: older drivers of
+    /// NVIDIA's say that of 32 programs at every start.
+    #[test]
+    fn where_the_pc_had_no_memory_for_a_program_the_next_start_tries_it_again() {
+        use super::super::compiled::{Compiled, card};
+        use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+        // (Two programs that bind the same: both can be made.)
+        let (Some(device), Some(usual), Some(plain)) = (device(), compiled("vs_6_0", TRIANGLE), compiled("vs_6_0", CORNERS)) else { return };
+        let _alone = filling::tests::ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+        filling::tests::never_short();
+        if filling::was_short(Instant::now()) {
+            return println!("this PC is short of memory itself: not looked at");
+        }
+        let bindings = Data { words: vec![[1, 1, 0, 3]], ..Data::of(VERTEX) }.written();
+        let form = |form, code: &[u8]| (V_TRIANGLE, 1, form, bindings.clone(), code.to_vec());
+        let pack = Arc::new(pack("no_memory", &[form(0, &usual), form(3, &plain)]));
+        let at = std::env::temp_dir().join(format!("leonida_native_pc_no_memory_{}", std::process::id()));
+        let head = card(&device).expect("the card");
+        let open = || {
+            let kept = Compiled::open(&at, card(&device).expect("the card")).expect("the files");
+            Pipelines::with(&device, pack.clone(), 0, Some(kept)).unwrap().without(Some(Broken::open(&at, &head)))
+        };
+        let of = described(V_TRIANGLE, None, depth_alone());
+        // (Whether the PC is short is known in the whole process, so those without that come first.)
+        for (why, is_short, stays) in [(E_OUTOFMEMORY, false, true), (E_INVALIDARG, true, true), (E_OUTOFMEMORY, true, false)] {
+            for in_play in [true, false] {
+                let case = format!("{why:?}, short: {is_short}, in play: {in_play}");
+                let _ = std::fs::remove_dir_all(&at);
+                std::fs::create_dir_all(&at).unwrap();
+                let pipelines = open();
+                let recipe = pipelines.shared.recipe(&of, false).unwrap().1;
+                let (code, _, name, is) = recipe.code(&pack, pipelines.broken()).unwrap();
+                assert!(*code == *usual && !is, "{case}");
+                if is_short {
+                    filling::tests::has_nothing_now();
+                }
+                *REFUSED_FOR.lock().unwrap() = Some((name, why));
+                let s = &pipelines.shared;
+                let made = if in_play { recipe.make(&s.device, &pack, s.compiled.as_ref(), s.broken.get(), &s.leave_out).map(|_| true) } else { pipelines.keep(&of, false) };
+                *REFUSED_FOR.lock().unwrap() = None;
+                assert_eq!(made, Ok(true), "{case}: the plain form is made");
+                assert!(recipe.is_own(&pack, pipelines.broken()), "{case}: and runs as long as this process lives");
+                // (Another one that goes on the list has the whole of it written anew.)
+                pipelines.broken().unwrap().add(1, "another");
+                drop(pipelines);
+                let next = open();
+                assert_eq!((next.broken().unwrap().has(name), recipe.is_own(&pack, next.broken())), (stays, stays), "{case}: the next start");
+                assert!(next.broken().unwrap().has(1), "{case}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&at);
+    }
+
     #[test]
     fn where_the_driver_refuses_a_program_its_plain_form_runs() {
         use super::super::compiled::{Compiled, card};
@@ -3163,7 +3247,7 @@ pub(crate) mod tests {
         let (recipe, broken) = (pipelines.shared.recipe(&of, false).unwrap().1, pipelines.broken().unwrap());
         let (first, _, name, is) = recipe.code(&pack, Some(broken)).unwrap();
         assert!(*first == *m_woven && !is && name != before);
-        recipe.refused(&pipelines.shared.device, &pack, Some(broken), name);
+        recipe.refused(&pipelines.shared.device, &pack, Some(broken), name, false);
         let (first, _, name, is) = recipe.code(&pack, Some(broken)).unwrap();
         assert!(*first == *m && is && name == before);
         drop((pipelines, pack));
@@ -3266,7 +3350,7 @@ pub(crate) mod tests {
         let (broken, before) = (pipelines.broken().unwrap(), recipe.code(&alone, None).unwrap().2);
         let (first, _, name, is) = recipe.code(&pack, Some(broken)).unwrap();
         assert!(*first == *m_packed && !is && name != before);
-        recipe.refused(&pipelines.shared.device, &pack, Some(broken), name);
+        recipe.refused(&pipelines.shared.device, &pack, Some(broken), name, false);
         assert!(broken.has(name) && recipe.is_own(&pack, Some(broken)));
         let (first, pixel, name, is) = recipe.code(&pack, Some(broken)).unwrap();
         assert!(*first == *m && pixel.as_deref() == Some(&p[..]) && is && name == before);

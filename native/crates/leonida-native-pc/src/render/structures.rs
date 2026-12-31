@@ -1,6 +1,7 @@
 //! The recorder's part of [`super::super::rays`]: structures are built, brought up to date, made smaller, and bound.
 use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, BOTTOM, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, TOP};
 use super::super::records;
+use super::super::steps::Does;
 use super::*;
 use crate::system::pieces;
 
@@ -80,6 +81,7 @@ struct Build {
     /// Instances, where they are on the card.
     instances: u64,
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
+    triangles: u32,
     notes: u64,
     /// Where on the bench its smaller size goes, and the engine's buffer for that.
     size: Option<(u64, usize)>,
@@ -155,6 +157,7 @@ impl Recorder {
             self.mark(clock::STRUCTURES, || "structures for rays".into());
             self.tracker.memory();
             self.emit(&list);
+            self.step_waits();
             let (mut empty, mut says) = (Vec::new(), Vec::new());
             for (&from, &to) in from.iter().zip(to) {
                 let (Some((_, Some(source))), Some((room, _))) = (r.rays.at(from), r.rays.at(to)) else {
@@ -167,6 +170,7 @@ impl Recorder {
                     continue;
                 }
                 debug_assert!(room != 0);
+                self.step(Does::Smaller, [0; 2]);
                 list.CopyRaytracingAccelerationStructure(to, from, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
                 r.rays.made_small(from, to, &mut says);
                 r.rays.counts.made_small.fetch_add(1, Relaxed);
@@ -470,8 +474,8 @@ impl Recorder {
         let needs = notes + 512 + descriptions + geometries.iter().map(|g| g.unpacked().iter().sum::<u64>()).sum::<u64>();
         // SAFETY: the caller's.
         unsafe { self.make_room(batch, needs, job.to) }?;
-        let mut build = Build { to: job.to, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), notes: 0, size: None };
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
+        let mut build = Build { to: job.to, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), triangles, notes: 0, size: None };
         let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
         let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small), top };
         let place = all.built(job.to, is, kept, top, &mut batch.says);
@@ -631,6 +635,13 @@ impl Recorder {
                     last = Some(step.step);
                     list.SetPipelineState(r.rays.program(step.step));
                 }
+                match step.step {
+                    Step::Triangles => self.step(Does::Triangles, [step.words[0].into(), 0]),
+                    Step::Corners => self.step(Does::Corners, [step.words[0].into(), 0]),
+                    Step::Instances => self.step(Does::Instances, [step.words[0].into(), 0]),
+                    Step::Positions => self.step(Does::Notes, [step.words[12].into(), 0]),
+                    Step::Places => {}
+                }
                 rays::starts(list, &step.words, step.from, [step.to, if step.beside != 0 { step.beside } else { step.to }, r.rays.left_at().0], step.groups)?;
                 if self.grows(list, DRAW)? {
                     last = None;
@@ -638,6 +649,25 @@ impl Recorder {
             }
         }
         Ok(())
+    }
+
+    /// What is recorded next is this step of it, for the report on a card that stands still there ([`super::super::steps`]).
+    fn step(&mut self, does: Does, of: [u64; 2]) {
+        if let Some(open) = &mut self.open {
+            stood::step(open, does, of);
+        }
+    }
+
+    fn step_waits(&mut self) {
+        if let Some(open) = &mut self.open {
+            stood::step_waits(open);
+        }
+    }
+
+    /// What comes next of it waits for what is before ([`rays::barrier`]).
+    fn waits_here(&mut self, list: &ID3D12GraphicsCommandList7) {
+        rays::barrier(list);
+        self.step_waits();
     }
 
     /// Records everything of a batch.
@@ -654,6 +684,7 @@ impl Recorder {
         self.mark(clock::STRUCTURES, || "structures for rays".into());
         self.tracker.memory();
         self.emit(&list);
+        self.step_waits();
         // SAFETY: the caller's list; buffers that live as long as it runs; programs of ours, whose root signature has these parameters.
         unsafe {
             if !batch.unpacking.is_empty() {
@@ -662,12 +693,12 @@ impl Recorder {
                 if let Err(why) = self.run_steps(&mut list, &batch.unpacking) {
                     return r.why(&why);
                 }
-                rays::barrier(&list);
+                self.waits_here(&list);
                 // (How many instances have nothing in them is told before anything is built of them, and nothing is built beside that: a card that stops there has
                 // told it.)
                 if batch.unpacking.iter().any(|r| r.step == Step::Instances) {
                     r.rays.tells(&list);
-                    rays::barrier(&list);
+                    self.waits_here(&list);
                 }
                 r.rays.counts.unpacked.fetch_add(batch.unpacking.iter().filter(|r| r.step != Step::Instances).count() as u64, Relaxed);
             }
@@ -676,11 +707,11 @@ impl Recorder {
             }
             let at_once = r.rays.at_once();
             if at_once.is_some() && !batch.beside.is_empty() {
-                rays::barrier(&list);
+                self.waits_here(&list);
             }
             for (i, b) in batch.builds.iter().enumerate() {
                 if at_once.is_some_and(|most| i != 0 && i % most == 0) {
-                    rays::barrier(&list);
+                    self.waits_here(&list);
                 }
                 self.crumb(|| format!("build {:#x} kind {} of {} flags {:#x}{}", b.to, b.of.kind, b.of.count, b.of.wanted(), if b.again { " again" } else { "" }));
                 let flags = if b.again { r.rays.again(b.of.wanted()) } else { b.of.wanted() };
@@ -695,12 +726,14 @@ impl Recorder {
                     DestBuffer: at,
                     InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
                 });
+                let does = if b.of.kind == TOP { Does::OfInstances } else if b.again { Does::Updates } else { Does::Builds };
+                self.step(does, [count.into(), b.triangles.into()]);
                 list.BuildRaytracingAccelerationStructure(&desc, size.as_ref().map(std::slice::from_ref));
                 if let Err(why) = self.grows(&mut list, BUILD) {
                     return r.why(&why);
                 }
             }
-            rays::barrier(&list);
+            self.waits_here(&list);
             self.say(&list, batch.says);
             for b in batch.builds.iter().filter(|b| b.of.kind == TOP) {
                 if self.take_instances(&list, b.to, b.instances, b.of.count) {
@@ -720,6 +753,9 @@ impl Recorder {
                     r.why("a structure's smaller size has nowhere to go");
                     continue;
                 };
+                if let Some(open) = &mut self.open {
+                    stood::step(open, Does::Sizes, [0; 2]);
+                }
                 list.CopyBufferRegion(buffer, to, &bench.buffer, at - bench.va, 8);
                 copied = true;
                 if let Err(why) = self.grows(&mut list, COPY) {
