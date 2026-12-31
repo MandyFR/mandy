@@ -2,12 +2,13 @@
 //! the classic renderer's `LEONIDA_LEAVE_OUT`, with a value of the same form.
 //!
 //! No pipeline with one of them is made, and what the engine draws or dispatches with it is not recorded. What it writes stays as it was.
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{OnceLock, PoisonError, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 
 use super::arch;
+use super::desc::Pipeline;
 
 /// The programs, and how many draws and dispatches went without each.
 #[derive(Default)]
@@ -95,9 +96,74 @@ impl LeaveOut {
     }
 }
 
+/// What a scene has left out for a while (its step `without`), to find what a pass costs by the frames without it: where passes overlap, as on a Mac, the
+/// card's clock gives the time they share to one of them. The pipelines stay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Aside {
+    /// Draws and dispatches with this program.
+    Program(u64),
+    /// Draws into so many targets of color (none: into a depth alone), and if it is said with a depth of this format (DXGI's number).
+    Into(u32, Option<i32>),
+}
+
+impl Aside {
+    /// Sixteen digits, or `into=<targets>`, or `into=<targets>/<format of the depth>`.
+    pub(crate) fn read(word: &str) -> Option<Aside> {
+        if let Some(into) = word.strip_prefix("into=") {
+            let (targets, depth) = into.split_once('/').map_or((into, None), |(targets, depth)| (targets, Some(depth)));
+            let depth = depth.map(|d| d.parse().map_err(drop)).transpose().ok()?;
+            return targets.parse().ok().filter(|n| *n <= 8).map(|n| Aside::Into(n, depth));
+        }
+        match &read(word) {
+            (hashes, others) if others.is_empty() && hashes.len() == 1 => Some(Aside::Program(hashes[0])),
+            _ => None,
+        }
+    }
+
+    fn covers(self, programs: &[Option<u64>], into: Option<(u32, i32)>) -> bool {
+        match self {
+            Aside::Program(hash) => programs.contains(&Some(hash)),
+            Aside::Into(targets, depth) => into.is_some_and(|(n, format)| n == targets && depth.is_none_or(|d| d == format)),
+        }
+    }
+}
+
+static ASIDE: RwLock<Vec<Aside>> = RwLock::new(Vec::new());
+static ANY: AtomicBool = AtomicBool::new(false);
+
+/// From now on these are not recorded, and all others are again.
+pub(crate) fn set_aside(these: Vec<Aside>) {
+    ANY.store(!these.is_empty(), Relaxed);
+    *ASIDE.write().unwrap_or_else(PoisonError::into_inner) = these;
+}
+
+/// Whether a scene leaves out what is drawn or dispatched with `of` now.
+pub(super) fn is_aside(of: &Pipeline) -> bool {
+    ANY.load(Relaxed) && {
+        let into = of.graphics.as_ref().map(|g| (g.targets.NumRenderTargets, g.depth_format.0));
+        let programs = [of.compute, of.mesh, of.vertex, of.pixel];
+        ASIDE.read().unwrap_or_else(PoisonError::into_inner).iter().any(|a| a.covers(&programs, into))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scene_leaves_out_a_program_or_the_draws_into_so_many_targets() {
+        let read = |word| Aside::read(word);
+        assert_eq!(read("0123456789abcdef"), Some(Aside::Program(0x0123_4567_89ab_cdef)));
+        assert_eq!((read("into=6"), read("into=0/55")), (Some(Aside::Into(6, None)), Some(Aside::Into(0, Some(55)))));
+        for word in ["", "nothing", "into=", "into=9", "into=six", "into=1/", "into=1/d16", "0123", "0123456789abcdef,fedcba9876543210"] {
+            assert_eq!(read(word), None, "{word}");
+        }
+        let (one, scene, shadow, dispatch) = (Some(7), Some((6, 20)), Some((0, 55)), None);
+        assert!(Aside::Program(7).covers(&[None, one], scene) && !Aside::Program(8).covers(&[None, one], scene));
+        assert!(Aside::Into(6, None).covers(&[one], scene) && !Aside::Into(6, None).covers(&[one], shadow));
+        assert!(Aside::Into(0, Some(55)).covers(&[one], shadow) && !Aside::Into(0, Some(40)).covers(&[one], shadow));
+        assert!(!Aside::Into(0, None).covers(&[one], dispatch), "a dispatch draws into nothing");
+    }
 
     #[test]
     fn the_programs_named_are_left_out_and_counted() {

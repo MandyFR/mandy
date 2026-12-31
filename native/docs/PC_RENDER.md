@@ -1662,6 +1662,10 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 * Scenes (`docs/scenes/test-spot.txt`): `camera X Y Z PITCH HEADING` takes the picture from a camera of the scene's own, so that two builds or
   this renderer and the old path can be compared texel by texel; `ready S` waits until every pipeline asked for is made. The title's idle camera is
   sent away while a scene runs, and time is not stopped while the title saves.
+* What a pass costs, by the frames without it: `without into=6`, `measure`, `without nothing`, `measure`, in one run (`leave_out.rs`). Where passes
+  overlap, as on a Mac, `LEONIDA_NATIVE_RENDER_TIMES` gives the time they share to one of them. What reads the picture of a pass that is left out
+  works on an older one, so its own cost may change with it. `measure` says how long the card worked for a frame beside how long the frame took: where
+  the first is much less, the card is not what limits the frames there.
 * **Pads, keys and mouse always reach the title, in a test too.** Whoever sits there can take over: from the first touch to ten seconds after the
   last the scene lets go of its camera, of time and of the player, and the title does not end before a minute without a touch. The log has `the
   player takes the controls` and `has left the controls`; what is measured or pictured in between is not compared.

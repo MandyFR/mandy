@@ -13,7 +13,7 @@ use super::card::{self, Radeon};
 use super::created;
 use super::desc::Pipeline;
 use super::fast::Map;
-use super::leave_out::LeaveOut;
+use super::leave_out::{self, LeaveOut};
 use super::light;
 use super::pipelines::{KEPT, Made, Pipelines};
 use super::slow::{self, On};
@@ -292,6 +292,9 @@ impl Programs {
         }
         if p.unwanted {
             self.leave_out.count(&Program::all(&p.of));
+            return None;
+        }
+        if leave_out::is_aside(&p.of) {
             return None;
         }
         // (Until it is made, and if it never is, the usual one goes on.)

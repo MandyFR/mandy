@@ -94,7 +94,7 @@ pub(crate) mod kept;
 pub(crate) mod labels;
 pub(crate) mod laid;
 mod lead;
-mod leave_out;
+pub(crate) mod leave_out;
 mod left;
 mod lend;
 pub(crate) mod light;
@@ -177,7 +177,7 @@ mod turns;
 pub(crate) mod views;
 pub(crate) mod warp;
 pub(crate) mod xess;
-mod work;
+pub(crate) mod work;
 pub mod woven;
 mod written;
 #[cfg(test)]

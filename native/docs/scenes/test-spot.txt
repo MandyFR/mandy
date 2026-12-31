@@ -11,7 +11,7 @@
 #   weather NAME                a weather by the title's name, like am_sunny
 #   wait SECONDS                nothing for that long
 #   ready SECONDS               until the PC renderer has every pipeline it asked for, at most that long
-#   measure NAME SECONDS        how many frames a second those seconds have (1 to 60), in the log
+#   measure NAME SECONDS        how many frames a second those seconds have (1 to 60), and how long the card worked for one, in the log
 #   shot NAME                   a frame shown from now on, written in full size to NAME.png in the shots folder
 #   freeze [on|off]             stands the world still (time and wind stopped, the frame still drawn) or lets it run; it waits for a save
 #                               the title is writing
@@ -19,6 +19,9 @@
 #   key NAME [TIMES]            presses a key as the player would (up, down, left, right, enter, escape, tab, pageup, pagedown, delete, space,
 #                               f1, f3, f7): for the panels over the picture, which alone hear of it while a scene runs
 #   set KEY VALUE               one of the settings of settings.ini gets another value while the title runs; the file stays as it is
+#   without WHAT [WHAT...]      from now on these draws and dispatches are left out, and all others are done again: a program (16 digits),
+#                               into=N (draws into N targets of color; 0: into a depth alone) or into=N/F (and with a depth of DXGI's
+#                               format F: 55 has 16 bits, 20 a stencil). `without nothing`, and the scene's end, put all back
 #   empty [on|off]              no pedestrians or traffic: the usual engine's `world.empty`, run in the title's own update (it needs the trainer on,
 #                               or LEONIDA_GAME_ACTIONS=1): those within 150 m of the player go, and no new ones come
 # Whoever sits there can take over at any time: pads, keys and the mouse always reach the title. From the first touch to

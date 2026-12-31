@@ -45,6 +45,9 @@ use go::{CAMERA_M, Go, Height, Stop};
 use hold::Hold;
 use world::{World, camera_away};
 
+use crate::render::leave_out::{self, Aside};
+use crate::render::work;
+
 /// A shot not written in this long loses the run: the presenter stopped
 /// presenting, or the picture was never read back.
 const SHOT_MOST_MS: u128 = 30_000;
@@ -85,6 +88,8 @@ enum Step {
     Key(u8, u32),
     /// One of the player's settings gets another value; their file does not hear of it.
     Set(String, String),
+    /// These draws and dispatches are left out until the next such step, or the scene's end.
+    Without(Vec<Aside>),
 }
 
 /// The keys a scene can press, by name.
@@ -283,7 +288,16 @@ fn step(words: &[&str]) -> Result<Step, String> {
             [key, value @ ..] if !value.is_empty() => Ok(Step::Set((*key).into(), value.join(" "))),
             _ => Err("`set` takes KEY VALUE, as in settings.ini".into()),
         },
-        _ => Err(format!("`{verb}` is not a step: go, clock, weather, wait, ready, shot, measure, camera, freeze, empty, player, key or set")),
+        "without" => match rest {
+            [] => Err("`without` takes programs, into=TARGETS[/DEPTH-FORMAT], or nothing".into()),
+            ["nothing"] => Ok(Step::Without(Vec::new())),
+            these => these
+                .iter()
+                .map(|word| Aside::read(word).ok_or_else(|| format!("`{word}` is no program of sixteen digits and no into=TARGETS[/DEPTH-FORMAT]")))
+                .collect::<Result<_, _>>()
+                .map(Step::Without),
+        },
+        _ => Err(format!("`{verb}` is not a step: go, clock, weather, wait, ready, shot, measure, camera, freeze, empty, player, key, set or without")),
     }
 }
 
@@ -414,6 +428,7 @@ impl Scene {
         let held = self.hold.tick(world);
         let end = held.map_or_else(|why| Some(End::Lost(why)), |()| self.step(frame, world));
         if end.is_some() {
+            leave_out::set_aside(Vec::new());
             self.hold.release(world);
             let at = world.coords(world.player());
             tracing::info!("scene: the player ends at x={:.3} y={:.3} z={:.3}, {}", at[0], at[1], at[2], stamp(frame));
@@ -477,6 +492,10 @@ impl Scene {
                                 return Some(End::Lost(format!("set {key} {value}: {why}")));
                             }
                         }
+                        Step::Without(these) => {
+                            tracing::info!("scene: without {these:x?}, {}", stamp(frame));
+                            leave_out::set_aside(these);
+                        }
                         Step::Clock(h, m) => {
                             world.set_clock(h, m);
                             self.clock = Some((h, m));
@@ -488,7 +507,10 @@ impl Scene {
                             tracing::info!("scene: weather {name}, {}", stamp(frame));
                         }
                         Step::Wait(ms) => self.doing = Doing::Wait { until_ms: now + ms },
-                        Step::Measure(name, ms) => self.doing = Doing::Measure { name, ms, until_ms: now + ms, most_ms: now + ms + IDLE_MOST_MS },
+                        Step::Measure(name, ms) => {
+                            work::measured();
+                            self.doing = Doing::Measure { name, ms, until_ms: now + ms, most_ms: now + ms + IDLE_MOST_MS };
+                        }
                         Step::Decide => match self.bench.as_mut().map_or(Ok(Vec::new()), bench::Bench::decide) {
                             Ok(more) => self.steps.extend(more),
                             Err(why) => return Some(End::Lost(why)),
@@ -551,6 +573,7 @@ impl Scene {
                 }
                 Doing::Measure { name, ms, until_ms, most_ms } => {
                     let now = (self.ms)();
+                    work::asks();
                     // What the idle camera looks at (the ground, the sky) says nothing about the place: the time begins again once it is gone.
                     if self.hold.idle() && now < *most_ms {
                         *until_ms = (now + AFTER_IDLE_MS + *ms).min(*most_ms + *ms);
@@ -565,6 +588,10 @@ impl Scene {
                     let long: f32 = times.iter().sum();
                     tracing::info!("scene: measure {name}: {} frames in {long:.0} ms, {:.1} a second, {}", times.len(), 1000.0 * times.len() as f32 / long.max(1.0), stamp(frame));
                     tracing::info!("scene: shown {name}: {}", steps(&times));
+                    // (Frames say what the card costs only where it is what limits them.)
+                    if let Some(card) = work::measured() {
+                        tracing::info!("scene: card {name}: it worked {card:.1} ms for a frame of {:.1}", long / times.len().max(1) as f32);
+                    }
                     if let Some(bench) = &mut self.bench {
                         bench.takes(name, times);
                     }
@@ -1058,6 +1085,14 @@ mod tests {
     }
 
     #[test]
+    fn a_scene_leaves_out_what_it_names_until_it_says_otherwise() {
+        assert_eq!(
+            parse("without into=0/55 0123456789abcdef # shadows\nwithout nothing").unwrap(),
+            [Step::Without(vec![Aside::Into(0, Some(55)), Aside::Program(0x0123_4567_89ab_cdef)]), Step::Without(Vec::new())]
+        );
+    }
+
+    #[test]
     fn parse_reads_each_step_and_names_the_line_it_refuses() {
         let steps = parse(
             "# a comment\n\ngo dock 1 2 air:50 -  # trailing\nclock 9\nwait 0.25\nready 2\nweather AM_Fog\nshot dock.1\nfreeze\nfreeze off\nempty\nempty off\nplayer hide\nplayer show",
@@ -1102,6 +1137,9 @@ mod tests {
             ("key up 0", 1),
             ("key up 2 3", 1),
             ("set taa", 1),
+            ("without", 1),
+            ("without 0123", 1),
+            ("without nothing into=6", 1),
         ];
         for (text, line) in refused {
             let why = parse(text).expect_err(text);

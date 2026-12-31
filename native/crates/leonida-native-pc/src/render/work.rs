@@ -58,6 +58,8 @@ struct Sums {
     /// For the log: frames, and the ticks of work in them, since its last line. And for whoever holds frames ([`lately`]), since it asked last.
     told: (u32, u64),
     lately: (u32, u64),
+    /// And in a scene's measure ([`measured`]).
+    measured: (u32, u64),
 }
 
 impl Sums {
@@ -67,6 +69,7 @@ impl Sums {
         self.busy += more;
         self.told.1 += more;
         self.lately.1 += more;
+        self.measured.1 += more;
         self.last = self.last.max(to);
     }
 
@@ -75,6 +78,7 @@ impl Sums {
         self.frames += u32::from(self.last > 0);
         self.told.0 += u32::from(self.last > 0);
         self.lately.0 += u32::from(self.last > 0);
+        self.measured.0 += u32::from(self.last > 0);
     }
 
     /// The milliseconds the card worked for a frame since the last time this was asked, and of how many frames that is.
@@ -234,6 +238,18 @@ pub(super) fn share() -> Option<f32> {
 pub(super) fn line() -> Option<String> {
     let (each, frames) = ask(ASKED)?.sums().told()?;
     Some(format!("the card worked {each:.1} ms for a frame on the graphics queue ({frames} frames looked at)"))
+}
+
+/// How long the card worked for a frame since this was asked last, for a scene's measure. (It is to be asked for all along: [`asks`].)
+pub(crate) fn measured() -> Option<f64> {
+    let mut sums = ask(ASKED_LATELY)?.sums();
+    let measured = std::mem::take(&mut sums.measured);
+    sums.each(measured).map(|(each, _)| each)
+}
+
+/// Somebody goes on asking.
+pub(crate) fn asks() {
+    ask(ASKED);
 }
 
 /// How long the card worked for a frame since this was asked last (none: too few frames, or nobody asked for a while before).
