@@ -25,12 +25,14 @@ $repo = Split-Path -Parent $PSScriptRoot
 $profiles = Join-Path $Out 'profiles'
 $merged = Join-Path $Out 'merged.profdata'
 
-# No path of the builder's home in the shipped exe (panic locations of the
-# registry's crates): the cargo and rustup homes are named neutrally, in both
-# phases, so the profile's names match the build that uses it.
+# No path of the builder's folders in the shipped exe (panic locations of the
+# registry's crates and of what build scripts write): the cargo and rustup homes,
+# this source and the builds are named neutrally, in both phases, so the profile's
+# names match the build that uses it. (LEONIDA_BUILD, a release's name, takes out
+# the last one: where the first start looks for its list in a build of one's own.)
 $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
 $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $HOME '.rustup' }
-$remap = "--remap-path-prefix=$cargoHome=cargo", "--remap-path-prefix=$rustupHome=rustup"
+$remap = "--remap-path-prefix=$cargoHome=cargo", "--remap-path-prefix=$rustupHome=rustup", "--remap-path-prefix=$repo=mandy", "--remap-path-prefix=$TargetBase=build"
 
 function Find-ProfData {
     $sysroot = (& rustc --print sysroot).Trim()

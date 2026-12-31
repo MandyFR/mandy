@@ -111,6 +111,20 @@ mod tests {
         }
     }
 
+    /// Its checks name the file they are in, as the compiler was given it: never with the folder of whoever built it. Looked
+    /// for in this very program, which holds the decoder as a release's does.
+    #[test]
+    fn no_text_of_the_decoder_names_the_folder_of_its_sources() {
+        let program = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        // (Put together here, or what is found would be this test's own.)
+        let is_there = |parts: [&str; 2], between: &str| {
+            let text = parts.join(between);
+            program.windows(text.len()).any(|w| w == text.as_bytes())
+        };
+        assert!(is_there(["celt", "bands.c"], "/") || is_there(["celt", "bands.c"], "\\"), "the checks are in it");
+        assert!(!is_there(["opus", "1.5.2"], "-"), "a text names the folder of the sources");
+    }
+
     #[test]
     fn packets_decode_to_their_frames_or_an_error() {
         // A table-of-contents byte alone: one empty 20 ms CELT fullband stereo frame, which is silence.

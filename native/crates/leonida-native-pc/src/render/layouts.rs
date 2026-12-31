@@ -358,11 +358,16 @@ fn put(list: &ID3D12GraphicsCommandList7, memory: bool, textures: &[D3D12_TEXTUR
 /// For a list that has no [`Tracker`]: `tex`, which is at home, goes to `COMMON` for work that takes it in no other layout, or (`open`: `false`) home
 /// again. Nothing is recorded where that is its home.
 pub(crate) fn lay_open(list: &ID3D12GraphicsCommandList7, tex: &Tex, open: bool) {
+    lay_open_part(list, tex, None, open);
+}
+
+/// As [`lay_open`], of the one part that is at home (none: of all).
+pub(crate) fn lay_open_part(list: &ID3D12GraphicsCommandList7, tex: &Tex, part: Option<Range>, open: bool) {
     if !tex.near {
         return;
     }
     let (from, to) = if open { (Layout::Home, Layout::Open) } else { (Layout::Open, Layout::Home) };
-    put(list, false, &[barrier(windows::core::Interface::as_raw(&tex.resource) as usize, true, from, to, None)]);
+    put(list, false, &[barrier(windows::core::Interface::as_raw(&tex.resource) as usize, true, from, to, part)]);
 }
 
 /// Copies the parts of a texture whose twins take over, or give back.
@@ -712,6 +717,11 @@ impl Tracker {
         self.memory || !self.pending.changes.is_empty()
     }
 
+    /// Whether what [`Self::emit`] puts into the list waits for everything before it, and not for the work on some textures alone.
+    pub(crate) fn waits_for_all(&self) -> bool {
+        self.memory
+    }
+
     /// Puts the barriers that wait into the list.
     pub(crate) fn emit(&mut self, list: &ID3D12GraphicsCommandList7) {
         if settles() {
@@ -900,7 +910,7 @@ pub(in crate::render) mod tests {
         /// The textures there are: name, address, levels and slices, and in which layout (the older kind's states behind [`OLDER`]) each part is.
         all: Vec<(&'static str, u64, [u32; 2], Vec<u64>)>,
         /// Every call of the newer kind: `memory`, and of each texture its name, its part and the words before and after (who/what/in which layout).
-        calls: Vec<String>,
+        pub(in crate::render) calls: Vec<String>,
         /// Barriers that name another layout than the one a part is in.
         pub(in crate::render) wrong: Vec<String>,
     }

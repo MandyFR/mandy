@@ -402,6 +402,41 @@ fn what_goes_is_said_once_there_is_a_list_for_it() {
     assert!(!s.d.r.rays.goes() && kinds_in(&all).contains(&"dispatch"), "{:?}", kinds_in(&all));
 }
 
+/// The mark that work on structures is begun stands behind the barrier it waits at, for each kind of it: in front of it the card would write it while it still stands
+/// at the work before.
+#[test]
+fn work_on_structures_is_noted_behind_its_barrier() {
+    use super::super::super::stood;
+    let Some(_alone) = Gpu::alone() else { return };
+    let (all, list) = super::super::super::noted::tests::told(false, std::time::Duration::ZERO);
+    let Some(mut s) = kept_by_the_card(Some(list)) else { return };
+    let geometry = s.geometry([57, 6], [3, 3], 0, HIGH + 0x400, HIGH + 0x100, 12);
+    let (record, at) = s.record(ALLOW_COMPACTION | 4, &[geometry], 0);
+    let small = s.d.r.rays.take(4096).expect("memory for a smaller one");
+    for what in ["built", "made smaller", "struck out"] {
+        if what == "struck out" {
+            // (No frame is over while a list from before it is open.)
+            s.d.rec.segment();
+            s.d.r.rays.given_back(at, "");
+            (0..8).for_each(|_| s.d.r.frame());
+        }
+        // SAFETY: records of the test's, and its context.
+        unsafe {
+            assert!(s.d.rec.begin());
+            stood::tests::as_if_marked(s.d.rec.open.as_mut().expect("a list"), 0x1000);
+            all.lock().unwrap().clear();
+            match what {
+                "built" => s.d.rec.build(&[record], &[at], &[]),
+                "made smaller" => s.d.rec.make_small(&[at], &[small]),
+                _ => s.d.rec.strike_out(),
+            }
+        }
+        let kinds = |said: &String| ["marks", "barriers", "build", "dispatch", "copy"].into_iter().find(|kind| said.starts_with(kind));
+        let order: Vec<_> = all.lock().unwrap().iter().filter_map(kinds).collect();
+        assert!(order.len() > 2 && order[..2] == ["barriers", "marks"], "{what}: {order:?}");
+    }
+}
+
 /// The other way round: the instances find the structure that is there, and the next one is built in its place once they are done with it.
 #[test]
 fn a_structure_asked_for_behind_instances_waits_for_them() {
@@ -592,7 +627,7 @@ fn rays_go_through_no_structure_of_geometry() {
     // SAFETY: a record of the test's.
     unsafe { s.d.rec.build(&[record], &[at], &[0]) };
     s.top(&[(0.0, 1, at)]);
-    assert_eq!(s.hits()[0].far, 5.0);
+    assert_eq!(s.hits()[0].far, 15.0);
     assert!(s.d.r.rays.at(at).is_some_and(|(_, built)| built.is_some()) && !s.d.r.rays.traceable(at));
     s.d.r.rays.wait(false);
     s.show(at);
@@ -604,6 +639,8 @@ fn rays_go_through_no_structure_of_geometry() {
     s.show(at);
     s.hits();
     assert_eq!(s.d.results(96), before, "it was left out");
+    let whys = std::mem::take(&mut *s.d.r.whys.lock().unwrap());
+    assert_eq!(whys.values().sum::<u64>(), 1, "and that alone");
     s.d.r.rays.wait(false);
     s.d.quiet();
 }

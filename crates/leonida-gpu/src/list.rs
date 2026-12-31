@@ -468,13 +468,19 @@ fn cut_long(this: This, units: impl FnOnce() -> u32) {
 /// ([`crate::barriers::Recorder::weight`]): there is to be room for one, and only one that is put there counts. Any other list
 /// counts one for each.
 fn cut_long_mesh(this: This) {
+    cut_long_meshes(this, 0);
+}
+
+/// [`cut_long_mesh`] before a call that may ask for more than one, which take `further` units beside the first
+/// ([`crate::barriers::weight::further`]).
+fn cut_long_meshes(this: This, further: u32) {
     let most = list_cut();
     if most != 0 && !this.is_null() {
         // SAFETY: as in `cut_long_with`.
         let knows = unsafe { &*this.cast::<List>() }.host.as_ref().is_some_and(|host| host.list.is_weighed());
         let units = mesh_length().min(crate::barriers::weight::mesh());
         let (units, room) = if knows { (units, mesh_length() - units) } else { (mesh_length(), 0) };
-        cut_long_with(this, units, room, most, fresh_list);
+        cut_long_with(this, units.saturating_add(further), room, most, fresh_list);
     }
 }
 
@@ -485,8 +491,9 @@ fn cut_long_with(this: This, units: u32, room: u32, most: u32, make_fresh: impl 
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     let length = list.length.saturating_add(units);
     let Some(current) = list.host.as_ref() else { return };
-    // (The title's calls, or what they and the layer's own work came to in the list, whichever is more.)
-    if length.max(current.list.weight().saturating_add(units)).saturating_add(room) < most {
+    // (The title's calls, or what they and the layer's own work came to in the list, whichever is more: that on Intel cards.)
+    let came_to = if current.list.is_weighed() { current.list.weight() } else { 0 };
+    if length.max(came_to.saturating_add(units)).saturating_add(room) < most {
         list.length = length;
         return;
     }
@@ -3000,6 +3007,19 @@ fn count_draw() {
     crate::phasestats::draw();
 }
 
+/// Says once, and again at twice as many, that one indirect call of the title's may ask for `max` draws or dispatches: such a call takes a
+/// good part of a list's memory on an Intel card ([`crate::barriers::weight::further`]).
+#[cold]
+fn grouped(kind: u32, max: u32) {
+    static MOST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let before = MOST.load(std::sync::atomic::Ordering::Relaxed);
+    if max >= before.saturating_mul(2)
+        && MOST.compare_exchange(before, max, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed).is_ok()
+    {
+        tracing::info!(kind, max, "an indirect call of the title's may ask for several draws or dispatches (kind 2: dispatches, 10: mesh dispatches)");
+    }
+}
+
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
 /// offset)`. The title's signatures (title+0x2479466)
 /// hold one argument each: draw (stride 16), indexed draw (20), dispatch
@@ -3034,7 +3054,11 @@ extern "system" fn execute_indirect(
         const DISPATCH_SINGLE: u32 = 105;
         const MESH: u32 = 10;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        if kind == MESH { cut_long_mesh(this) } else { cut_long(this, || DRAW) }
+        if max > 1 {
+            grouped(kind, max);
+        }
+        let further = crate::barriers::weight::further(kind == MESH, max);
+        if kind == MESH { cut_long_meshes(this, further) } else { cut_long(this, || DRAW.saturating_add(further)) }
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
             if kind != DISPATCH {
@@ -3791,6 +3815,70 @@ mod pix_table_tests {
         work(list.host.as_ref().unwrap());
         cut_long_with(this, 99, 0, 16, || None);
         assert_eq!(list.earlier.len(), 2);
+    }
+
+    /// Every card's lists keep the count, for the report of a lost one; it cuts Intel's alone.
+    #[test]
+    fn a_lists_own_count_cuts_it_on_intel_cards_alone() {
+        for intel in [false, true] {
+            let (mut host, _log) = mock_host_list();
+            host.list.as_on_intel(intel);
+            let mut list = test_list(host);
+            let this: This = std::ptr::from_mut::<List>(&mut *list).cast();
+            let host = list.host.as_ref().unwrap();
+            host.defer(|| {});
+            host.list.weighs(1000);
+            let cut = std::cell::Cell::new(false);
+            cut_long_with(this, DRAW, 0, 16, || {
+                cut.set(true);
+                None
+            });
+            assert_eq!(cut.get(), intel);
+            // (The list held itself.)
+            list.host.as_mut().unwrap().list.as_on_intel(false);
+        }
+    }
+
+    /// A long list is cut between a dispatch that writes what a draw is to do and that draw. The title's wait between the
+    /// two is put off until the next command, and the cut comes ahead of that one: it stands whole at the end of the first
+    /// part, behind the dispatch, and the second part begins behind it. (The wait is put off here by hand, not read from a
+    /// barrier call of the title's. In a process of its own, whose host is the software
+    /// card: what the title set so far is set on the second part, which asks for the host.)
+    #[test]
+    fn a_wait_put_off_stands_whole_ahead_of_a_cut() {
+        const CHILD: &str = "LEONIDA_TEST_CUT_WAIT";
+        if crate::cardwrite::tests::software_adapter().is_none() {
+            return;
+        }
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "list::pix_table_tests::a_wait_put_off_stands_whole_ahead_of_a_cut", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && said.contains("whole and once"), "{said}");
+            return;
+        }
+        crate::host::ON_SOFTWARE.store(true, std::sync::atomic::Ordering::Relaxed);
+        let ((host, first), (part, second)) = (mock_host_list(), mock_host_list());
+        let mut list = test_list(host);
+        let this: This = std::ptr::from_mut::<List>(&mut *list).cast();
+        let host = list.host.as_ref().unwrap();
+        // (What tells a list with work from one of state alone.)
+        host.defer(|| {});
+        // SAFETY: an open list of the test's, which only writes down what it is given.
+        unsafe { host.list.Dispatch(4, 1, 1) };
+        let wait = crate::barriers::owe_an_indirect_call_its_wait(host);
+        let ops = |log: &crate::host::pix_test_support::MockListLog| log.ops.lock().unwrap().clone();
+        assert_eq!(ops(&first), [MockListPixOp::Dispatch([4, 1, 1])], "put off");
+
+        cut_long_with(this, DRAW, 0, DRAW, || Some(part));
+        assert_eq!(list.earlier.len(), 1);
+        assert_eq!(ops(&first), [MockListPixOp::Dispatch([4, 1, 1]), MockListPixOp::Barrier(vec![wait]), MockListPixOp::Close]);
+        assert!(!ops(&second).iter().any(|op| matches!(op, MockListPixOp::Barrier(_))), "not once more: {:?}", ops(&second));
+        first.assert_no_failures();
+        eprintln!("whole and once");
     }
 
     #[test]

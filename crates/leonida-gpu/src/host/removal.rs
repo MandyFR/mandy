@@ -86,8 +86,9 @@ fn standing_lines(flight: &Flight) -> Vec<String> {
             continue;
         }
         let names = names.map_or_else(|| "not known, another thread holds them".to_owned(), |names| format!("{names:?}"));
+        let said = list.list.said();
         lines.push(format!(
-            "submission {} ({} queue), list {i} ({} of {} as they run): {stood}pipelines {names}",
+            "submission {} ({} queue), list {i} ({} of {} as they run): {said}pipelines {names}",
             flight.number,
             crate::queues::name(flight.queue),
             k + 1,
@@ -320,6 +321,16 @@ pub(super) fn fail_sent(runs: &[&HostList], text: String) -> ! {
 mod tests {
     use super::*;
     use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_HUNG;
+
+    #[test]
+    fn each_line_of_a_list_says_how_long_it_was() {
+        for (source, what) in [(include_str!("../host.rs"), "a loss"), (include_str!("removal.rs"), "a card that stands")] {
+            let lines: Vec<&str> = source.lines().filter(|l| l.contains(concat!("as they", " run): {"))).collect();
+            assert_eq!(lines.len(), 1, "{what}: {lines:?}");
+            assert!(lines[0].contains(concat!("as they", " run): {said}")), "{what}: {}", lines[0]);
+            assert!(source.contains(concat!("list.list.", "said()")), "{what}");
+        }
+    }
 
     #[test]
     fn either_removed_fence_defers_the_query_and_ordinary_fences_still_probe() {

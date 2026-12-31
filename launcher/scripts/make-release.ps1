@@ -200,13 +200,21 @@ $entries['licenses/THIRD-PARTY-NOTICES.txt'] = Get-InputFile (Join-Path $PSScrip
 function Assert-NoBuilder([string] $Name, [string] $Path) {
   $latin = [System.Text.Encoding]::GetEncoding(28591)
   $held = $latin.GetString([System.IO.File]::ReadAllBytes($Path))
-  $folder = $env:USERPROFILE.TrimEnd('\')
-  foreach ($form in @($folder, $folder.Replace('\', '/'), $folder.Replace('\', '\\'))) {
-    foreach ($encoding in @([System.Text.Encoding]::UTF8, [System.Text.Encoding]::Unicode)) {
-      if ($held.IndexOf($latin.GetString($encoding.GetBytes($form)), [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-        throw "$Name holds the path of the builder's own folder: build it again with --remap-path-prefix (scripts\build_dist_pgo.ps1 and scripts\build_native.ps1 have them)"
+  $again = 'build it again with --remap-path-prefix (scripts\build_dist_pgo.ps1 and scripts\build_native.ps1 have them)'
+  $source = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
+  foreach ($folder in @($env:USERPROFILE.TrimEnd('\'), $source.TrimEnd('\'))) {
+    foreach ($form in @($folder, $folder.Replace('\', '/'), $folder.Replace('\', '\\'))) {
+      foreach ($encoding in @([System.Text.Encoding]::UTF8, [System.Text.Encoding]::Unicode)) {
+        if ($held.IndexOf($latin.GetString($encoding.GetBytes($form)), [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+          throw "$Name holds the path of the builder's own folder: $again"
+        }
       }
     }
+  }
+  # Ours may have been built in any folder: none of their sources says where on a drive it lay.
+  if ($Name -match '(leonida|mandy|make-pack)[^/]*$') {
+    $lay = [regex]::Match($held, '(?<![A-Za-z])[A-Za-z]:[\\/][\w .@+\\/-]{1,240}\.rs(?!\w)')
+    if ($lay.Success) { throw "$Name says where a source of it lay ($($lay.Value)): $again" }
   }
 }
 foreach ($name in @($entries.Keys | Where-Object { $_ -match '\.(exe|dll)$' })) { Assert-NoBuilder $name $entries[$name] }

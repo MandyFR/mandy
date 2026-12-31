@@ -4,7 +4,7 @@ use leonida_core::i18n::{self, text as t};
 use leonida_game::settings::{Color, Neural, SETTINGS, Setting, Target};
 use leonida_menu::settings::Control;
 
-use crate::usual::{self, FINEST_FIRST, Free, STARTS, display_choice, names_things};
+use crate::usual::{self, FINEST_FIRST, Free, STARTS, display_choice, names_things, size_name};
 
 /// A value offered: as its row's own setter counts it (an option: 0 its default, then its values), and its name.
 #[derive(Clone, Debug, PartialEq)]
@@ -76,7 +76,7 @@ fn number(text: &str) -> Option<f64> {
 pub(crate) fn name_of(def: &Setting, i: usize) -> String {
     let c = &def.choices[i];
     match def.target {
-        Target::OutputSize { .. } => c.text.replacen('x', " \u{d7} ", 1),
+        Target::OutputSize { .. } => size_name(c.text, c.value),
         Target::Color(Color::Warmth) if c.value > 0.0 => format!("+{}", percent(c.value)),
         Target::FirstPersonFov | Target::FrameWarpReach => figure(format!("{}\u{b0}", c.text)),
         _ if matches!(def.key, "hdr_peak_brightness" | "hdr_paper_white") => format!("{} nits", c.text),
@@ -174,6 +174,10 @@ pub(crate) fn default_of(o: usize, instead: Option<&str>, own: Option<f64>, dlss
     let named = |text: &str| def.choices.iter().find(|c| c.text == text).map(|c| c.value);
     if let Some(v) = instead.and_then(named) {
         return Some(v);
+    }
+    // (By itself it goes by DLSS' model: the row says Auto, and Full can be chosen with any model.)
+    if def.key == "texture_sharpness" {
+        return None;
     }
     match def.target {
         Target::Upscaler | Target::FrameGenerator => named(if dlss { "dlss" } else { "fsr" }),

@@ -42,9 +42,10 @@ const PACK: &str = "render.pack";
 /// our own programs are exact on AMD's cards, and one of the fog is the translation, with exact floats, on the RX 9000 ones.)
 /// (6: on NVIDIA's cards the mesh programs, too, read the constants of their tables at rows the driver does not know; a second program of the fog, which rain
 /// is said to ask for, has exact floats on the RX 9000 cards; four of the lamps' shadows no longer read what other lanes have
-/// not written yet; the reflections fade out on half-rough floors without a grain that stands still, and
+/// not written yet, and
 /// the indirect light is gathered over the frames at the lowest setting too; on AMD's cards three programs, painted weapons among them, no longer open
-/// the heap's last view; what water mirrors takes no light that no ray wrote;
+/// the heap's last view; what water mirrors takes no light that no ray wrote, and eleven programs behind the traced reflections no colour of a ray that
+/// was not traced; three programs draw the overhead cables into the sun's shadow maps, 3 cm in radius at least;
 /// on Intel's the 64 programs that trace keep a ray that comes from or goes to infinity, or goes nowhere, from the card, and every count in a buffer the
 /// game declares with a format goes through a typed view, in 823 programs (`counted_typed_now` of the pack's `lib.rs`); on every other card these two
 /// leave each program as it is, byte for byte.)
@@ -57,6 +58,7 @@ const SPARED: &[(&str, &str, &str)] = &[
     ("intel-", "LEONIDA_NATIVE_SHADER_LDS_FENCE", "-fence"),
     ("intel-", "LEONIDA_NATIVE_SHADER_RAY_SOUND", "-rays"),
     ("intel-", "LEONIDA_NATIVE_SHADER_TYPED_COUNTS", "-counts"),
+    ("intel-", "LEONIDA_NATIVE_SHADER_JOINED_ADDITIONS", "-adds"),
     ("amd-64-rdna3", "LEONIDA_NATIVE_SHADER_HELPER_AT_ENTRY", "-helper"),
     ("amd-64-rdna2", "LEONIDA_NATIVE_SHADER_LIGHT_APART", "-light"),
     ("amd-", "LEONIDA_NATIVE_SHADER_DWORD_COMPARES", "-dwords"),
@@ -66,6 +68,7 @@ const SPARED: &[(&str, &str, &str)] = &[
     ("amd-", "LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS", "-exact"),
     ("amd-64-later", "LEONIDA_NATIVE_SHADER_FOG_TRANSLATED", "-fog"),
     ("amd-64-later", "LEONIDA_NATIVE_SHADER_FOG_EXACT", "-floats"),
+    ("amd-64-later", "LEONIDA_NATIVE_SHADER_WHOLE_WAVES", "-waves"),
     ("nvidia-", "LEONIDA_NATIVE_SHADER_MESH_ROWS", "-rows"),
     ("", "LEONIDA_NATIVE_SHADER_CABLES", "-cables"),
 ];
@@ -74,8 +77,10 @@ const SPARED: &[(&str, &str, &str)] = &[
 /// (AMD's: 64-bit numbers are compared by their dwords, and on RX 6000 cards the light around says that its places differ between the lanes. The RX 7000
 /// cards' packs were new with that version. With number 5 the RX 9000 cards had a program of the fog as we wrote it, before they had the translation.)
 /// (Intel's: a pack of number 6 made while that number was in the making has not the typed counts, and is made again whole. Behind one of number 5 this
-/// changes nothing: that is gone on from as by any other card.)
-const AGAIN: &[(u32, &str, &str)] = &[(3, "amd-64-rdna2", ".1"), (3, "amd-64-later", ".1"), (5, "amd-64-later", ".1"), (6, "intel-", ".1")];
+/// changes nothing: that is gone on from as by any other card. The same once more for every card: such a pack may be without the programs behind the
+/// reflections that take no colour of a ray that was not traced, and no later number would name them. The first that fits a card counts.)
+const AGAIN: &[(u32, &str, &str)] =
+    &[(3, "amd-64-rdna2", ".1"), (3, "amd-64-later", ".1"), (5, "amd-64-later", ".1"), (6, "intel-", ".2"), (6, "", ".1")];
 /// The same for the packed forms beside it (`render/packed.rs`), which are made for whoever wants them and leave the pack as it is.
 const PACKED_IS: u32 = 1;
 /// And for the mesh programs with several lanes in a thread (`render/woven.rs`).
@@ -750,7 +755,7 @@ mod tests {
     fn a_switch_has_the_pack_made_again_for_its_own_cards() {
         let all = |value: &'static str| move |_: &str| Some(value.to_owned());
         for (kind, off) in [("nvidia-32", "-rows-cables"), ("nvidia-32-without-rays", "-rows-cables"), ("other-32", "-cables")] {
-            assert_eq!((without(kind, all("0")).as_str(), again(PACK_IS, kind), again(3, kind)), (off, "", ""), "{kind}");
+            assert_eq!((without(kind, all("0")).as_str(), again(PACK_IS, kind), again(3, kind)), (off, ".1", ""), "{kind}");
         }
         // Another number for the kinds of card whose packs changed alone.
         let cards = ["amd-64-rdna2", "amd-64-later-without-rays", "amd-64-rdna3", "intel-32"];
@@ -763,22 +768,22 @@ mod tests {
         }
     }
 
-    /// A pack of number 6 from before Intel's typed counts is none for an Intel card, and nothing is taken from it; for every other kind it is the pack. One
-    /// of number 5 is gone on from on every card.
+    /// A pack from when number 6 was in the making is none, on any card, and nothing is taken from it. One of number 5 is gone on from on every card.
     #[test]
-    fn an_intel_cards_pack_from_before_its_counts_is_made_again() {
-        let at = Scratch::new("counts");
+    fn a_pack_from_when_its_number_was_in_the_making_is_made_again() {
+        let at = Scratch::new("making");
         std::fs::write(at.0.join(PACK), b"a pack").unwrap();
         let is = |kind: &str, number: &str| {
             std::fs::write(note(&at.0), format!("1.0 {kind} {number} 6")).unwrap();
             (pack_is_there(&at.0, &made_for("1.0", kind, PACK_IS, "")), earlier(&at.0, "1.0", kind, ""))
         };
         for kind in ["intel-32", "intel-32-without-rays"] {
-            assert_eq!([is(kind, "6"), is(kind, "6.1"), is(kind, "5")], [(false, None), (true, None), (false, Some(5))], "{kind}");
+            assert_eq!([is(kind, "6"), is(kind, "6.1"), is(kind, "6.2")], [(false, None), (false, None), (true, None)], "{kind}");
+            assert_eq!(is(kind, "5"), (false, Some(5)), "{kind}");
         }
         for kind in ["nvidia-32", "nvidia-32-without-rays", "other-32", "amd-64-rdna2", "amd-64-rdna3", "amd-64-later"] {
             let five = format!("5{}", again(5, kind));
-            assert_eq!([is(kind, "6"), is(kind, &five)], [(true, None), (false, Some(5))], "{kind}");
+            assert_eq!([is(kind, "6"), is(kind, "6.1"), is(kind, &five)], [(false, None), (true, None), (false, Some(5))], "{kind}");
         }
     }
 

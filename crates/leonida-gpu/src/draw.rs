@@ -3918,9 +3918,9 @@ impl State {
         }
     }
 
-    /// With `LEONIDA_LAMP_SHADOW_MAPS=0`: whether the draw about to be recorded goes into a lamp's shadow map. It is left
-    /// out then, and the view it would have drawn into cleared to what says that nothing is in the way, once for each
-    /// time the title sets it (`crate::lamp_maps`).
+    /// With `LEONIDA_LAMP_SHADOW_MAPS=0`: whether the draw about to be recorded goes into a lamp's shadow map; with
+    /// `LEONIDA_SHADOW_MAPS=0`, into any light's. It is left out then, and the view it would have drawn into cleared to
+    /// what says that nothing is in the way, once for each time the title sets it (`crate::lamp_maps`).
     #[inline]
     fn into_a_lamps_map(&mut self, list: &HostList) -> bool {
         crate::lamp_maps::left_out() && self.lamps_map_left(list)
@@ -3931,7 +3931,8 @@ impl State {
         let Some(record) = self.depth_view.filter(|_| self.depth != 0) else { return false };
         let pixel = crate::pipeline::pixel_program(self.pipeline as This);
         let nearer_wins = || crate::pipeline::nearer_wins(self.pipeline as This);
-        if !crate::lamp_maps::takes_draw(record.resource, self.targets.len(), nearer_wins, pixel) {
+        let farther_wins = || crate::pipeline::farther_wins(self.pipeline as This);
+        if !crate::lamp_maps::takes_draw(record.resource, self.targets.len(), nearer_wins, farther_wins, pixel) {
             return false;
         }
         if !self.lamps_lit
@@ -7457,9 +7458,12 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         // (Alone for a lost card's report, `crate::meshfence`.)
-        let alone = self.pipeline != 0
-            && crate::meshfence::alone(|| crate::pipeline::hashes(self.pipeline as This));
-        if alone {
+        let turn = if self.pipeline == 0 {
+            crate::meshfence::Turn::Free
+        } else {
+            crate::meshfence::turn(list, || crate::pipeline::hashes(self.pipeline as This))
+        };
+        if turn != crate::meshfence::Turn::Free {
             crate::meshfence::barrier(list);
         }
         let ran = self.prepare_for(list, false, true)
@@ -7483,7 +7487,10 @@ impl State {
                     let held = list.list.twins_held();
                     // SAFETY: an open list with everything set.
                     unsafe { list.list.DispatchMesh(x, 1, 1) };
-                    if alone {
+                    if crate::pipeline::is_pair(self.pipeline as This) {
+                        crate::pairdrawn::drawn(false);
+                    }
+                    if turn == crate::meshfence::Turn::Alone {
                         crate::meshfence::barrier(list);
                     }
                     // (`crate::barriers::twins`: the title's draws write no texture its barriers left for reads)
@@ -9948,8 +9955,12 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let (_own, copy, unclamped) = _own;
         // (Alone for a lost card's report, `crate::meshfence`.)
-        let alone = kind == MESH && crate::meshfence::alone(|| crate::pipeline::hashes(self.pipeline as This));
-        if alone {
+        let turn = if kind == MESH {
+            crate::meshfence::turn(list, || crate::pipeline::hashes(self.pipeline as This))
+        } else {
+            crate::meshfence::Turn::Free
+        };
+        if turn != crate::meshfence::Turn::Free {
             crate::meshfence::barrier(list);
         }
         let ran = match kind {
@@ -10020,6 +10031,7 @@ impl State {
                 if kind == MESH {
                     list.list.before_mesh_indirect();
                 }
+                list.list.weighs(crate::barriers::weight::further(kind == MESH, max));
                 list.list.ExecuteIndirect(
                     signature,
                     max,
@@ -10030,7 +10042,10 @@ impl State {
                 )
             }
         };
-        if alone {
+        if kind == MESH && crate::pipeline::is_pair(self.pipeline as This) {
+            crate::pairdrawn::drawn(true);
+        }
+        if turn == crate::meshfence::Turn::Alone {
             crate::meshfence::barrier(list);
         }
         // (`crate::barriers::twins`: the title's draws write no texture its barriers left for reads)

@@ -796,6 +796,19 @@ pub fn usual_does(key: &str, value: &str) -> bool {
     lacks.is_none_or(|values| !values.is_empty() && !values.iter().any(|v| v.eq_ignore_ascii_case(value)))
 }
 
+/// Options of the usual engine's file whose default is another here: the picture came out soft with that engine's. (That one keeps them: there textures read
+/// in full made lit roads sparkle at night, and its sharpening makes stars of single bright pixels in reflections.) The menu and the launcher read it here.
+/// With DLSS' models J and K the renderer takes "soft" where nobody chose: those keep the grain (`leonida-native-pc`, samplers.rs).
+pub const USUAL_DEFAULTS_HERE: &[(&str, &str)] = &[
+    ("texture_sharpness", "full"),
+    ("upscaler_sharpening", "0.2"),
+];
+
+/// The default the usual engine's option `key` has here; none: the same as there.
+pub fn usual_default_here(key: &str) -> Option<&'static str> {
+    USUAL_DEFAULTS_HERE.iter().find(|(of, _)| *of == key).map(|&(_, text)| text)
+}
+
 /// Every option, in the order of the file and the menu. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
 /// presentation decides on this host (adapter and output, the other

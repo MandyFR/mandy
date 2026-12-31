@@ -38,8 +38,8 @@ use super::layouts::{Bound, Range, Tracker};
 use super::listing;
 use super::many;
 use super::pipelines::{Made, Rectangles};
-use super::plan::{Ask, Part, Plan, StagePlan};
-use super::programs::{Program, Programs};
+use super::plan::{Ask, Part, Plan, Reads, StagePlan};
+use super::programs::{InTurn, Program, Programs};
 use super::rays::Rays;
 use super::rr;
 use super::runaway;
@@ -60,14 +60,41 @@ use crate::title::get;
 const PIECE: u64 = 64 << 10;
 /// The most entries of a table whose words fit into one.
 const MOST_WORDS: u32 = (PIECE / 4) as u32;
-/// Zeros that stand for constants and raw bytes nobody bound.
+/// Zeros that stand for constants and raw bytes nobody bound, where [`nothing`] has no addresses alone.
 const NOTHING: u64 = 1 << 20;
+/// All that 32 bits reach from an address on.
+const REACH: u64 = 4 << 30;
 /// No slot, no place, no value.
 const NONE: u32 = u32::MAX;
 /// Bytes that are written down of what a program that is looked at reads.
 const LOOKED: u64 = 4096;
 /// Entries of a table whose layout does not say how many it has.
 const UNSAID: u32 = 64;
+
+/// What stands for constants and raw bytes nobody bound: on Intel's cards addresses for all that 32 bits reach, and no memory, as in the windows
+/// ([`super::space`]) where nothing lies. What is read there is nought, and what is written is lost. A view by an address alone has no end for the card, and the
+/// converter takes an offset out of all bounds for one just below 2 GiB: behind a buffer of [`NOTHING`] that is somebody else's memory, or none at all, and
+/// the card is lost. (Every other card has real noughts, as before: Radeons are reported to have stopped with addresses alone.)
+fn nothing(device: &ID3D12Device) -> Result<Mapped, String> {
+    if card::intel().is_none() {
+        return Mapped::new(device, NOTHING);
+    }
+    only_addresses(device, REACH).or_else(|| {
+        tracing::warn!("PC renderer: no {} GiB of addresses for what nobody bound; it has {} KiB of noughts", REACH >> 30, NOTHING >> 10);
+        None
+    }).map_or_else(|| Mapped::new(device, NOTHING), Ok)
+}
+
+/// A buffer of so many bytes that has addresses and no memory.
+fn only_addresses(device: &ID3D12Device, bytes: u64) -> Option<Mapped> {
+    let desc = super::space::buffer_desc(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: a plain creation.
+    unsafe { device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) }.ok()?;
+    let resource = made?;
+    // SAFETY: a plain query. (Nobody writes it in place: it has no address for the processor.)
+    Some(Mapped { va: unsafe { resource.GetGPUVirtualAddress() }, resource, cpu: 0, bytes, short: 0 })
+}
 
 /// A list of ours that is being recorded.
 pub(crate) struct Open {
@@ -288,6 +315,8 @@ counts! {
     /// Those that lie in a row already, and those another draw of the frame had copied.
     runs_in_place,
     runs_again,
+    /// Those whose tables were the same as for an earlier draw: nothing was looked up.
+    runs_kept,
     /// Entries of ready tables the engine has written.
     ready_written,
     /// Constants copied for a list, and their bytes.
@@ -299,6 +328,8 @@ counts! {
     /// Views of buffers made for one draw, and those of them that were copied into a run.
     own_views,
     own_copied,
+    /// Those that a draw of the frame had made already, and constants in slots of which that is so.
+    own_again,
 }
 
 /// Said once, and counted from there on ([`Renderer::why`]).
@@ -369,7 +400,7 @@ impl Renderer {
                 signature(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, 12)?,
             ],
             pieces: Blocks::new((views.tables.bytes - WORDS) / PIECE),
-            nothing: Mapped::new(device, NOTHING)?,
+            nothing: nothing(device)?,
             mesh_rest: mesh_rest::pipeline(device),
             kept: Kept::new(space.clone()),
             rays: Rays::new(device, space.mapper())?,
@@ -548,6 +579,8 @@ impl Renderer {
             n(&c.handed)
         ) + &format!("; {} constants of programs, {} of them where the list had them", n(&c.constants), n(&c.constants_kept))
             + &format!("; {} views of buffers made for one draw, {} of them copied into a run", n(&c.own_views), n(&c.own_copied))
+            + &format!("; {} runs of views known by their tables", n(&c.runs_kept))
+            + &format!("; {} views of draws' own that were there", n(&c.own_again))
     }
 }
 
@@ -599,7 +632,7 @@ struct Cell {
     slot: u32,
     /// The word with its short address, 0 where it has none (persistent records: ask their slot).
     short: u32,
-    /// Which of the table's `apart` the view in `slot` is ([`NONE`]: none).
+    /// Which of the recorder's `decoded` the view in `slot` is ([`NONE`]: none).
     apart: u32,
     /// Whether `slot`, `short` and `va` are found out.
     known: bool,
@@ -633,8 +666,15 @@ struct Table {
     stamp: u64,
     /// Words written for it: for whose special entries, and where.
     words: Vec<(WordsKey, u64)>,
-    /// The views made for its entries that stand only where programs see them, and not where runs are copied from ([`Recorder::slot_to_copy`]).
-    apart: Vec<BufferView>,
+}
+
+/// A view of a buffer made for one draw, for others of the frame that bring the same record ([`Recorder::own`]): what is in their cells then.
+#[derive(Clone, Copy)]
+struct Own {
+    slot: u32,
+    short: u32,
+    va: u64,
+    apart: u32,
 }
 
 impl Table {
@@ -642,7 +682,6 @@ impl Table {
     fn none(&mut self) {
         self.cells.clear();
         self.words.clear();
-        self.apart.clear();
         (self.layout, self.ready, self.dirty, self.run, self.stamp) = (0, 0, true, NONE, 0);
     }
 }
@@ -747,6 +786,9 @@ struct Fixed {
     index: Option<(u64, u32, bool)>,
 }
 
+/// What a run says ([`super::plan::Reads::sum`]), and the stamps of the tables it reads, in the order of its slots.
+type RunKey = (u64, [u64; 4]);
+
 /// How many programs a recorder remembers.
 const PROGRAMS: usize = 128;
 
@@ -765,6 +807,8 @@ pub(crate) struct Recorder {
     /// Our list's number and the calls written down of it ([`listing`]).
     number: u64,
     calls: u32,
+    /// How many draws of it are of a program some of whose draws wait ([`InTurn::Some`]).
+    in_turn: u32,
     inbox: Arc<Inbox>,
     /// Room for what [`Self::barriers`] reads: empty between its calls.
     said: Vec<Said>,
@@ -790,6 +834,19 @@ pub(crate) struct Recorder {
     program_cache: [Option<(usize, Arc<Program>)>; PROGRAMS],
     /// The runs of views copied in a frame, by the slots they were copied from: most draws with other tables show the same ones.
     copies: Rows,
+    /// Those runs by what they are and the tables they read, in front of that ([`Self::known_run`]), and [`Views::turned`] when they were noted.
+    runs: Map<RunKey, (u32, u32)>,
+    turned: u64,
+    /// The views of buffers made for draws of this frame, by what their records say ([`super::records::without_origin`]). Of buffers alone, and with memory
+    /// behind them: what is shown of a texture depends on more than its record, and what shows nothing now may show something in the next moment.
+    own: Map<[u64; 4], Own>,
+    /// [`Views::went`] and [`Space::gone`] when the first of them was made: with others they may show memory that is somebody else's.
+    own_of: (u64, u64),
+    /// Slots of this frame with constants, by the card's address and the size: that is all such a view says.
+    own_constants: Map<(u64, u32), u32>,
+    /// The views made for draws of this frame that stand only where programs see them, and not where runs are copied from, and whether that was
+    /// made up for ([`Self::slot_to_copy`]).
+    decoded: Vec<(BufferView, bool)>,
     /// How often textures went from under the views so far ([`Views::let_go_of`]): copies from before that may show one.
     went: u64,
     /// The frame in which the piece and the block of the ring were taken.
@@ -820,6 +877,8 @@ pub(crate) struct Recorder {
     /// Switches ([`counts_lists`], [`keeps_constants`]).
     counts_lists: bool,
     keeps_constants: bool,
+    keeps_runs: bool,
+    once: bool,
     apart: bool,
 }
 
@@ -913,6 +972,12 @@ fn ends(len: u64) -> bool {
 /// `LEONIDA_NATIVE_RENDER_VIEWS_APART=0`: a view made for one draw is written where runs are copied from at once, and not when it is copied.
 static APART: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| unless_off("LEONIDA_NATIVE_RENDER_VIEWS_APART"));
 
+/// `LEONIDA_NATIVE_RENDER_VIEWS_ONCE=0`: a view made for one draw is made for that one alone, though another of the frame had the same ([`Recorder::own`]).
+static ONCE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| unless_off("LEONIDA_NATIVE_RENDER_VIEWS_ONCE"));
+
+/// `LEONIDA_NATIVE_RENDER_RUNS_KEPT=0`: the views of a run are gone through for every draw, whether its tables are the same or not ([`Recorder::known_run`]).
+static RUNS_KEPT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| unless_off("LEONIDA_NATIVE_RENDER_RUNS_KEPT"));
+
 /// The persistent place of a record of the engine's, if it has one. `first`: the address of the first of them.
 #[inline]
 fn place_of(first: u64, record: u64) -> Option<u32> {
@@ -968,6 +1033,7 @@ impl Recorder {
             token: 0,
             number: 0,
             calls: 0,
+            in_turn: 0,
             inbox,
             said: Vec::new(),
             worked: false,
@@ -985,6 +1051,12 @@ impl Recorder {
             program: None,
             program_cache: std::array::from_fn(|_| None),
             copies: Rows::default(),
+            runs: Map::default(),
+            turned: 0,
+            own: Map::default(),
+            own_of: (0, 0),
+            own_constants: Map::default(),
+            decoded: Vec::new(),
             went: 0,
             frame: 0,
             beside: Map::default(),
@@ -1002,6 +1074,8 @@ impl Recorder {
             work_cut: work_cut(),
             counts_lists: counts_lists(),
             keeps_constants: keeps_constants(),
+            keeps_runs: *RUNS_KEPT,
+            once: *ONCE,
             apart: *APART,
         })
     }
@@ -1016,6 +1090,24 @@ impl Recorder {
     pub(super) fn shared<'a>(&self) -> &'a Renderer {
         // SAFETY: `self.r` is there until the recorder is gone and never becomes another; nobody keeps this longer than the call it is asked in.
         unsafe { &*Arc::as_ptr(&self.r) }
+    }
+
+    /// Puts the barriers in front of a piece of work into the list; the card notes behind them that the piece is begun ([`stood`]).
+    #[inline]
+    pub(super) fn emit(&mut self, list: &ID3D12GraphicsCommandList7) {
+        let waited = self.tracker.waits_for_all();
+        self.tracker.emit(list);
+        if let Some(open) = &mut self.open {
+            stood::is_next(open, waited);
+        }
+    }
+
+    /// What was to be recorded next is not: the card does not note it.
+    #[inline]
+    pub(super) fn takes_back(&mut self) {
+        if let Some(open) = &mut self.open {
+            stood::takes_back(open);
+        }
     }
 
     /// The work recorded from here on is of this kind ([`clock`], [`crash`]).
@@ -1142,6 +1234,7 @@ impl Recorder {
         self.worked = false;
         self.units = 0;
         self.calls = 0;
+        self.in_turn = 0;
         self.sets = Default::default();
         self.fixed = Fixed::default();
         self.vertices.clear();
@@ -1154,10 +1247,13 @@ impl Recorder {
         if self.frame != frame {
             (self.frame, self.piece.1, self.ring.1) = (frame, PIECE, BLOCK);
             self.copies.clear();
+            self.runs.clear();
+            self.own.clear();
+            self.own_constants.clear();
+            // (The cells that name some of these are of tables that are put together anew before anybody asks: see below.)
+            self.decoded.clear();
         }
-        if std::mem::replace(&mut self.went, r.views.went()) != self.went {
-            self.copies.clear();
-        }
+        self.forget_what_went();
         self.tables.iter_mut().flatten().for_each(|t| t.dirty = true);
         self.tracker.enter();
         true
@@ -1181,6 +1277,7 @@ impl Recorder {
         if !self.is_long(self.work_cut) {
             return Ok(false);
         }
+        let same = self.open.as_ref().and_then(stood::last);
         // (By itself `begin` goes on with a list that is not too long for draws.)
         self.end();
         // SAFETY: the caller's.
@@ -1188,7 +1285,10 @@ impl Recorder {
             return Err("no list for the rest of long work".to_owned());
         }
         *list = self.list();
-        self.tracker.emit(list);
+        if let (Some(open), Some(same)) = (&mut self.open, same) {
+            stood::goes_on(open, same);
+        }
+        self.emit(list);
         Ok(true)
     }
 
@@ -1207,6 +1307,7 @@ impl Recorder {
         self.end_queries(&open.list);
         let read = self.tracker.leave();
         r.views.settle();
+        let waited = self.worked && self.tracker.waits_for_all();
         if self.worked {
             if let Some(clock) = clock::running() {
                 clock.mark(&mut open, clock::HOME, || "back to the layouts between lists".into());
@@ -1222,9 +1323,13 @@ impl Recorder {
                 // SAFETY: the list's end; everything went home.
                 unsafe { listing::left(self.number, &open.list, &r.device, self.tracker.seen()) };
             }
+            if clock::is_told(&open) || work::is_told(&open) {
+                stood::goes_on(&mut open, stood::MEASURED);
+                stood::is_next(&mut open, waited);
+            }
             clock::closes(&mut open);
             work::ends(&open);
-            stood::ends(&open);
+            stood::ends(&mut open);
             // SAFETY: a list of ours, recorded on this thread.
             if let Err(e) = unsafe { open.list.Close() } {
                 r.why(&format!("a list that does not close: {e}"));
@@ -1262,7 +1367,10 @@ impl Recorder {
         let list = self.list();
         let open = &mut self.open;
         self.tracker.aside(&list, textures, || match open {
-            Some(open) => clock::parts(clock::running(), open, || f(&list)),
+            Some(open) => {
+                stood::is_next(open, false);
+                clock::parts(clock::running(), open, || f(&list));
+            }
             None => f(&list),
         });
         self.worked = true;
@@ -1275,6 +1383,10 @@ impl Recorder {
     /// another layout and back, as [`Self::aside`] has them. `kind`: one of [`clock`]'s.
     pub(super) fn behind(&mut self, kind: u64, name: &str, f: impl FnOnce(&ID3D12GraphicsCommandList7)) {
         self.mark(kind, || name.into());
+        // (Its waits are its own: the note stands in front of them, and says of none that all before it is done.)
+        if let Some(open) = &mut self.open {
+            stood::is_next(open, false);
+        }
         f(&self.list());
         self.forget_state(1);
     }
@@ -1383,9 +1495,16 @@ impl Recorder {
         if !written || !tex.twinned {
             return;
         }
+        self.forget_what_went();
+    }
+
+    /// Runs of views copied before a texture went from under the views may show it.
+    #[inline]
+    fn forget_what_went(&mut self) {
         let went = self.r.views.went();
         if std::mem::replace(&mut self.went, went) != went {
             self.copies.clear();
+            self.runs.clear();
         }
     }
 
@@ -1451,7 +1570,8 @@ impl Recorder {
                 self.write_down(Pipe::Graphics, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
-            if waits_for_windows(self.hashes()[2], work) || self.program.as_ref().is_some_and(|(_, program)| program.in_turn) {
+            let in_turn = self.program.as_ref().map_or(InTurn::No, |(_, program)| program.in_turn);
+            if in_turn.waits(&mut self.in_turn) || waits_for_windows(self.hashes()[2], work) {
                 self.tracker.memory();
             }
             self.emit_for_draw(&list, made);
@@ -1612,7 +1732,7 @@ impl Recorder {
             if self.program.as_ref().is_some_and(|(_, program)| program.adds_up) {
                 self.tracker.memory();
             }
-            self.tracker.emit(&list);
+            self.emit(&list);
             let role = self.role();
             if role == Some(Role::Misses) && self.misses_nothing(pipe) {
                 self.reflect_nothing(&list, pipe);
@@ -2197,7 +2317,11 @@ impl Recorder {
             // SAFETY: the caller's.
             unsafe { self.stage(list, pipe, n, &roots, plan, stage_no as u32, stage, quad) };
         }
-        !std::mem::take(&mut self.too_long)
+        let fits = !std::mem::take(&mut self.too_long);
+        if !fits {
+            self.takes_back();
+        }
+        fits
     }
 
     #[inline]
@@ -2263,7 +2387,6 @@ impl Recorder {
         (t.dirty, t.layout, t.ready) = (false, layout.address(), ready);
         t.words.clear();
         t.cells.clear();
-        t.apart.clear();
         if ready != 0 {
             // SAFETY: variables of the engine's.
             let (first, delta) = unsafe { (get::<u64>(r.engine.views), get::<u64>(r.engine.views_delta)) };
@@ -2333,6 +2456,16 @@ impl Recorder {
         c
     }
 
+    /// Views of draws' own made before a view went, or memory went or is other memory, are none any more. (Asked for before anything is looked up: what
+    /// changes meanwhile is seen the next time.)
+    #[inline]
+    fn forget_own(&mut self) {
+        let now = (self.r.views.went(), self.r.space.gone());
+        if std::mem::replace(&mut self.own_of, now) != now {
+            self.own.clear();
+        }
+    }
+
     /// What a record says that was made for a draw. (Persistent ones are told from those as their table is put together: [`Self::table`].)
     /// `dispatch`: a dispatch reads it ([`ends`]).
     unsafe fn look_up(&mut self, record: u64, dispatch: bool) -> Cell {
@@ -2344,6 +2477,13 @@ impl Recorder {
         // SAFETY: the caller's: 32 bytes the engine wrote.
         let words = unsafe { get::<Words>(record as usize) };
         let constants = super::records::constants_of(&words);
+        if self.once && constants.is_none() {
+            self.forget_own();
+            if let Some(&Own { slot, short, va, apart }) = self.own.get(&super::records::without_origin(&words)) {
+                self.tally.own_again += 1;
+                return Cell { record, slot, short, va, apart, ..EMPTY };
+            }
+        }
         let bytes = match constants {
             Some((address, size)) => Some((address, u64::from(size))),
             None => match r.views.raw_view_of(&words) {
@@ -2434,8 +2574,12 @@ impl Recorder {
             && c.apart != NONE
         {
             let at = std::mem::replace(&mut c.apart, NONE);
-            self.tally.own_copied += 1;
-            self.r.views.buffer_plain(slot, &self.tables[n][i].apart[at as usize]);
+            let (view, there) = &mut self.decoded[at as usize];
+            // (Another table's entry may have had it copied.)
+            if !std::mem::replace(there, true) {
+                self.tally.own_copied += 1;
+                self.r.views.buffer_plain(slot, view);
+            }
         }
         slot
     }
@@ -2453,38 +2597,62 @@ impl Recorder {
         if c.slot != NONE {
             return c.slot;
         }
-        let slot = self.ring_slots(1);
-        let mut apart = NONE;
+        let (mut apart, mut key) = (NONE, None);
         // SAFETY: the engine's record of this draw.
-        unsafe {
+        let slot = unsafe {
             match if c.record != 0 && c.va != 0 { Views::constants_at(c.record) } else { None } {
                 Some((_, size)) => {
                     let va = if c.va % 256 == 0 { c.va } else { self.beside(n, i, entry).map_or(0, |(va, _)| va) };
-                    self.r.views.copied(slot, va, size);
+                    self.slot_of_constants(va, size)
                 }
                 None => {
+                    let slot = self.ring_slots(1);
                     if let Some((record, v)) = self.last_view.take()
                         && record == c.record
                     {
                         // (Nearly all of these are never copied from.)
-                        let views = &mut self.tables[n][i].apart;
                         if self.apart {
-                            apart = views.len() as u32;
-                            views.push(v);
+                            apart = self.decoded.len() as u32;
+                            self.decoded.push((v, false));
                         }
-                        self.r.views.buffer_ring(slot, &v, apart == NONE);
+                        let stands = self.r.views.buffer_ring(slot, &v, apart == NONE);
+                        key = (stands && self.once).then(|| super::records::without_origin(&get::<Words>(record as usize)));
                         self.tally.own_views += 1;
                     } else {
                         self.r.views.transient(slot, c.record);
                     }
+                    slot
                 }
             }
+        };
+        if let Some(key) = key
+            && self.own_of == (self.r.views.went(), self.r.space.gone())
+        {
+            let va = if c.va == 0 { self.r.views.va(slot) } else { c.va };
+            self.own.insert(key, Own { slot, short: c.short, va, apart });
         }
         if let Some(cell) = self.tables[n][i].cells.get_mut(entry as usize) {
             (cell.slot, cell.apart) = (slot, apart);
             if cell.va == 0 {
                 cell.va = self.r.views.va(slot);
             }
+        }
+        slot
+    }
+
+    /// A slot of the ring with constants of so many bytes at an address of the card's.
+    fn slot_of_constants(&mut self, va: u64, size: u32) -> u32 {
+        let key = (va, size.min(65536).next_multiple_of(256));
+        if self.once
+            && let Some(&slot) = self.own_constants.get(&key)
+        {
+            self.tally.own_again += 1;
+            return slot;
+        }
+        let slot = self.ring_slots(1);
+        self.r.views.copied(slot, va, size);
+        if self.once {
+            self.own_constants.insert(key, slot);
         }
         slot
     }
@@ -2717,9 +2885,7 @@ impl Recorder {
                         let va = if c.va != 0 { c.va } else if c.slot != NONE { r.views.va(c.slot) } else { 0 };
                         let copy = if va % 256 != 0 { self.beside(n, i, e) } else { None };
                         if let Some((va, size)) = copy {
-                            let slot = self.ring_slots(1);
-                            r.views.copied(slot, va, size);
-                            slot
+                            self.slot_of_constants(va, size)
                         } else {
                             let slot = self.slot_after_cell(n, i, e, c);
                             r.views.slot_word(slot, packed)
@@ -2792,8 +2958,7 @@ impl Recorder {
                         _ => 0,
                     };
                     let (va, size) = if size == 0 { (nothing, 256) } else { (va, size) };
-                    let slot = self.ring_slots(1);
-                    r.views.copied(slot, va, size);
+                    let slot = self.slot_of_constants(va, size);
                     self.set(list, n, param, Kind::Views, r.views.card(slot).ptr);
                     continue;
                 }
@@ -2832,10 +2997,10 @@ impl Recorder {
                 };
                 self.set(list, n, v.at.into(), Kind::Views, r.views.card(slot).ptr);
             }
-            let mut runs = asks.of(Part::Runs);
+            let (mut runs, mut reads) = (asks.of(Part::Runs), asks.reads.iter());
             while let Some((run, rest)) = runs.split_first() {
                 let (views, rest) = rest.split_at(run.how.into());
-                let (slot, of_run) = self.run(n, roots, run.entry, views);
+                let (slot, of_run) = self.run(n, roots, run.entry, views, reads.next());
                 shifts |= of_run;
                 self.set(list, n, run.at.into(), Kind::Views, r.views.card(slot).ptr);
                 runs = rest;
@@ -2944,13 +3109,67 @@ impl Recorder {
         }
     }
 
+    /// What a run's outcome is kept by: what it says, and the tables at the slots it reads, in that order. Not all four tables of the call: with those the
+    /// question was answered 15 times of 1000 in 326 runs of players, for nearly every draw has one of its own. `None`: it is not to be kept. That is so where
+    /// one of them is a ready table, whose places name now this slot, now that.
+    #[inline]
+    fn key_of(&self, n: usize, roots: &Roots, reads: &Reads) -> Option<RunKey> {
+        if reads.sum == 0 || !self.keeps_runs {
+            return None;
+        }
+        let mut stamps = [0; 4];
+        for (to, &slot) in stamps.iter_mut().zip(&reads.slots) {
+            // (No table there, or no more slots: nought, which no table has.)
+            let Some(i) = roots.table_at(slot) else { continue };
+            let t = &self.tables[n][i];
+            if t.run != NONE {
+                return None;
+            }
+            *to = t.stamp;
+        }
+        Some((reads.sum, stamps))
+    }
+
+    /// What came of the same run with the same tables before: its first slot and its shifts, as [`Self::run_through`] would find them again. For the entries a
+    /// table was put together from stay as they are as long as it has its stamp, the places among them name their own slots until [`Views::turned`] is
+    /// another number, and the copy of those very slots serves until `copies` is emptied, whatever is written into them meanwhile.
+    #[inline]
+    fn known_run(&mut self, key: &RunKey) -> Option<(u32, u32)> {
+        self.forget_what_went();
+        let turned = self.r.views.turned();
+        if std::mem::replace(&mut self.turned, turned) != turned {
+            self.runs.clear();
+        }
+        let known = self.runs.get(key).copied();
+        self.tally.runs_kept += u64::from(known.is_some());
+        known
+    }
+
+    /// Whether an entry of a table that was put together leads to the same slot as long as the table is there ([`Self::known_run`]).
+    #[inline]
+    fn stays(&self, n: usize, i: usize, entry: u32) -> bool {
+        self.tables[n][i].cells.get(entry as usize).is_none_or(|c| !c.lasting || self.r.views.stays(c.slot))
+    }
+
     /// The first of `count` slots in a row with a run of views: the views' own where they lie so, else copies in the ring. And the bits of
     /// [`super::plan::Source::RawShifts`] that belong to the raw views among them: their descriptors begin on 16 bytes, the program adds the rest.
+    #[inline]
+    unsafe fn run(&mut self, n: usize, roots: &Roots, count: u32, views: &[Ask], reads: Option<&Reads>) -> (u32, u32) {
+        let key = reads.and_then(|reads| self.key_of(n, roots, reads));
+        if let Some(key) = &key
+            && let Some(known) = self.known_run(key)
+        {
+            return known;
+        }
+        // SAFETY: the caller's.
+        unsafe { self.run_through(n, roots, count, views, key) }
+    }
+
+    /// The same, looked up view by view. `key`: what the outcome is to be kept by.
     ///
-    /// (What came of a run is not kept by its tables: that answered 15 of 1000 in 326 runs of players, and a place that names another slot, a
-    /// shift that changed or other slots of the same tables all have to be in such a key.)
+    /// (Views in their own slots are not kept: a texture may be on its way to one of those, and is waited for each time.)
     #[inline(never)]
-    unsafe fn run(&mut self, n: usize, roots: &Roots, count: u32, views: &[Ask]) -> (u32, u32) {
+    unsafe fn run_through(&mut self, n: usize, roots: &Roots, count: u32, views: &[Ask], mut key: Option<RunKey>) -> (u32, u32) {
         let r = self.shared();
         // SAFETY: the caller's.
         unsafe {
@@ -2967,6 +3186,7 @@ impl Recorder {
             let mut shifts = 0;
             for v in views {
                 let Some(i) = roots.table_at(v.slot) else { continue };
+                key = key.filter(|_| self.stays(n, i, v.entry));
                 let mut slot = self.slot_to_copy(n, i, v.entry);
                 self.bring(slot);
                 if v.how & Ask::HALF != 0 {
@@ -2984,14 +3204,22 @@ impl Recorder {
                 self.tally.runs_in_place += 1;
                 return (from[0], shifts);
             }
-            if let Some(first) = self.copies.get(from) {
-                self.tally.runs_again += 1;
-                return (first, shifts);
+            let first = match self.copies.get(from) {
+                Some(first) => {
+                    self.tally.runs_again += 1;
+                    first
+                }
+                None => {
+                    let first = self.ring_slots(count);
+                    r.views.copy_run(first, from);
+                    self.tally.runs += 1;
+                    self.copies.insert(from, first);
+                    first
+                }
+            };
+            if let Some(key) = key {
+                self.runs.insert(key, (first, shifts));
             }
-            let first = self.ring_slots(count);
-            r.views.copy_run(first, from);
-            self.tally.runs += 1;
-            self.copies.insert(from, first);
             (first, shifts)
         }
     }

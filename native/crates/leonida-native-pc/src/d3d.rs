@@ -1,8 +1,34 @@
 //! What everybody who calls Direct3D needs here.
+use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device, ID3D12Fence};
 
 /// An error of Windows' with what was tried.
 pub(crate) fn err(what: &str) -> impl FnOnce(windows::core::Error) -> String + '_ {
     move |e| format!("{what}: {e}")
+}
+
+/// Signals `fence` on `queue`, and once more if that fails while the card is still there: the work ahead of it is on the queue, and is not sent again.
+/// (Origin: NOTICE.md.)
+///
+/// # Safety
+/// Both are alive.
+pub(crate) unsafe fn signal(queue: &ID3D12CommandQueue, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+    let there = || {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain questions to live objects.
+        unsafe { fence.GetDevice(&mut device).is_ok() && device.is_some_and(|d| d.GetDeviceRemovedReason().is_ok()) }
+    };
+    // SAFETY: the caller's.
+    once_more(|| unsafe { queue.Signal(fence, value) }, there)
+}
+
+fn once_more<E: std::fmt::Display>(mut signal: impl FnMut() -> Result<(), E>, there: impl FnOnce() -> bool) -> Result<(), E> {
+    signal().or_else(|e| {
+        if !there() {
+            return Err(e);
+        }
+        tracing::warn!("PC renderer: a queue's fence could not be signalled ({e}): once more");
+        signal()
+    })
 }
 
 /// The device of the tests, and the few things they all make.
@@ -16,6 +42,25 @@ pub(crate) mod tests {
     use windows::core::{IUnknown, Interface, PCSTR, s};
 
     use super::err;
+
+    #[test]
+    fn a_failed_signal_is_tried_once_more_only_while_the_card_is_there() {
+        let run = |fails: u32, there: bool| {
+            let mut calls = 0;
+            let done = super::once_more(
+                || {
+                    calls += 1;
+                    if calls <= fails { Err(calls) } else { Ok(()) }
+                },
+                || there,
+            );
+            (done, calls)
+        };
+        assert_eq!(run(1, true), (Ok(()), 2));
+        assert_eq!(run(2, true), (Err(2), 2));
+        assert_eq!(run(1, false), (Err(1), 1));
+        assert_eq!(super::once_more(|| Ok::<_, u32>(()), || panic!("not asked after a success")), Ok(()));
+    }
 
     /// `LEONIDA_NATIVE_D3D_DEBUG`: 1 has Direct3D's debug layer watch the tests' devices, `gpu` what programs do on the card too (many times slower).
     pub(crate) fn debugged() -> bool {

@@ -32,6 +32,8 @@ pub struct Definition {
     launch_only: bool,
     /// The choices the native engine has too; none when the setting does nothing there.
     native: Option<Vec<&'static str>>,
+    /// `default_detail` with the native engine, where it is another.
+    native_default: Option<&'static str>,
 }
 
 /// The `settings.ini` key of DLSS 5 (Neural Rendering), `off` or `on` (the game's default, off). The game's F1 menu
@@ -99,6 +101,7 @@ pub fn definitions() -> Vec<Definition> {
             native: native::usual_does(def.key, DEFAULT).then(|| {
                 def.choices.iter().map(|choice| choice.text).filter(|&choice| native::usual_does(def.key, choice)).collect()
             }),
+            native_default: native::usual_default_here(def.key),
         })
         .collect()
 }
@@ -521,6 +524,10 @@ mod tests {
         for key in ["resolution", "frame_rate", "frame_generation", "upscaler_mode", "reflex", "hdr", "texture_detail"] {
             assert!(native(key).is_some_and(|choices| choices.len() > 1), "{key}");
         }
+        let defaults = |key: &str| all.iter().find(|def| def.key == key).map(|def| (def.default_detail, def.native_default)).unwrap();
+        assert_eq!(defaults("texture_sharpness"), (Some("soft"), Some("full")));
+        assert_eq!(defaults("upscaler_sharpening"), (Some("off"), Some("0.2")));
+        assert_eq!(defaults("upscaler_mode"), (Some("quality"), None), "the same with both");
     }
 
     #[test]

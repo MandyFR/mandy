@@ -1,0 +1,209 @@
+{
+  "version": "2.2.6",
+  "texts": {
+    "en": {
+      "title": "Native by itself, and many repairs",
+      "lead": "The first start prepares some shaders again, once only.",
+      "items": [
+        {
+          "name": "Native",
+          "text": "PLAY starts it by itself on an RTX, or a Radeon RX 6000 or newer, with 8 GB or more. A choice you made stays"
+        },
+        {
+          "name": "Starts",
+          "text": "One bad shader no longer keeps Native from starting: it is found and left out"
+        },
+        {
+          "name": "Picture",
+          "text": "Sharper by itself: roads and signs are finer. Lamp shadows, distant lights and water at night are put right"
+        },
+        {
+          "name": "DLSS 5",
+          "text": "In Native on RTX 20, 30 and 40 cards too. Off until you turn it on in F1"
+        },
+        {
+          "name": "The game’s scripts",
+          "text": "71 repairs, and 42 durations that depended on the frame rate"
+        },
+        {
+          "name": "Keys and pads",
+          "text": "The key pictures follow the keys you choose, and aircraft fly alike in both engines"
+        },
+        {
+          "name": "Mods",
+          "text": "VISE 1.2.2, and mods that load the game themselves start in Native. The benchmark is VIrage 1.1.1"
+        }
+      ]
+    },
+    "fr": {
+      "title": "Le Natif d’office, et des réparations",
+      "lead": "Le premier démarrage prépare de nouveau quelques shaders, une seule fois.",
+      "items": [
+        {
+          "name": "Natif",
+          "text": "JOUER le lance d’office sur une RTX, ou une Radeon RX 6000 ou plus récente, avec 8 Go ou plus. Ton choix reste"
+        },
+        {
+          "name": "Démarrage",
+          "text": "Un shader qui bloque n’empêche plus le Natif de démarrer : il est trouvé et laissé de côté"
+        },
+        {
+          "name": "Image",
+          "text": "Plus nette d’office : routes et panneaux plus fins. Ombres des lampes, lumières lointaines et eau la nuit sont réparées"
+        },
+        {
+          "name": "DLSS 5",
+          "text": "En Natif aussi sur les RTX 20, 30 et 40. Éteint tant que tu ne l’allumes pas dans F1"
+        },
+        {
+          "name": "Scripts du jeu",
+          "text": "71 réparations, et 42 durées qui dépendaient des images par seconde"
+        },
+        {
+          "name": "Touches et manettes",
+          "text": "Les images des touches suivent tes choix, et les avions se pilotent pareil dans les deux moteurs"
+        },
+        {
+          "name": "Mods",
+          "text": "VISE 1.2.2, et les mods qui lancent eux-mêmes le jeu démarrent en Natif. Le banc d’essai est VIrage 1.1.1"
+        }
+      ]
+    },
+    "de": {
+      "title": "Native von selbst, viele Reparaturen",
+      "lead": "Der erste Start bereitet einige Shader noch einmal vor, nur einmal.",
+      "items": [
+        {
+          "name": "Native",
+          "text": "SPIELEN startet es von selbst auf einer RTX oder einer Radeon RX 6000 oder neuer mit mindestens 8 GB. Deine Wahl bleibt"
+        },
+        {
+          "name": "Start",
+          "text": "Ein fehlerhafter Shader hält Native nicht mehr vom Starten ab: Er wird gefunden und ausgelassen"
+        },
+        {
+          "name": "Bild",
+          "text": "Von selbst schärfer: feinere Straßen und Schilder. Lampenschatten, ferne Lichter und Wasser bei Nacht sind repariert"
+        },
+        {
+          "name": "DLSS 5",
+          "text": "In Native auch auf RTX 20, 30 und 40. Aus, bis du es in F1 einschaltest"
+        },
+        {
+          "name": "Skripte des Spiels",
+          "text": "71 Reparaturen und 42 Zeiten, die von der Bildrate abhingen"
+        },
+        {
+          "name": "Tasten und Gamepads",
+          "text": "Die Tastenbilder folgen deinen Tasten, und Flugzeuge fliegen in beiden Engines gleich"
+        },
+        {
+          "name": "Mods",
+          "text": "VISE 1.2.2, und Mods, die das Spiel selbst laden, starten in Native. Der Benchmark ist VIrage 1.1.1"
+        }
+      ]
+    },
+    "es": {
+      "title": "Native por sí solo, y reparaciones",
+      "lead": "El primer inicio vuelve a preparar algunos shaders, una sola vez.",
+      "items": [
+        {
+          "name": "Native",
+          "text": "JUGAR lo inicia por sí solo en una RTX, o en una Radeon RX 6000 o más nueva, con 8 GB o más. Lo que elegiste se queda"
+        },
+        {
+          "name": "Inicio",
+          "text": "Un shader defectuoso ya no impide que Native arranque: se encuentra y se deja fuera"
+        },
+        {
+          "name": "Imagen",
+          "text": "Más nítida de serie: carreteras y carteles más finos. Sombras de lámparas, luces lejanas y agua de noche, reparadas"
+        },
+        {
+          "name": "DLSS 5",
+          "text": "En Native también con RTX 20, 30 y 40. Apagado hasta que lo actives en F1"
+        },
+        {
+          "name": "Scripts del juego",
+          "text": "71 reparaciones, y 42 duraciones que dependían de los FPS"
+        },
+        {
+          "name": "Teclas y mandos",
+          "text": "Las imágenes de las teclas siguen las que elijas, y las aeronaves se pilotan igual en los dos motores"
+        },
+        {
+          "name": "Mods",
+          "text": "VISE 1.2.2, y los mods que cargan ellos mismos el juego arrancan en Native. El benchmark es VIrage 1.1.1"
+        }
+      ]
+    },
+    "pt": {
+      "title": "Native automático, e muitos reparos",
+      "lead": "O primeiro início prepara alguns shaders de novo, uma única vez.",
+      "items": [
+        {
+          "name": "Native",
+          "text": "JOGAR o inicia por conta própria em uma RTX, ou em uma Radeon RX 6000 ou mais nova, com 8 GB ou mais. A sua escolha fica"
+        },
+        {
+          "name": "Início",
+          "text": "Um shader com defeito não impede mais o Native de iniciar: ele é encontrado e deixado de fora"
+        },
+        {
+          "name": "Imagem",
+          "text": "Mais nítida por padrão: ruas e placas mais finas. Sombras das lâmpadas, luzes distantes e água à noite corrigidas"
+        },
+        {
+          "name": "DLSS 5",
+          "text": "No Native também em RTX 20, 30 e 40. Desligado até você ligar no F1"
+        },
+        {
+          "name": "Scripts do jogo",
+          "text": "71 reparos, e 42 durações que dependiam do FPS"
+        },
+        {
+          "name": "Teclas e controles",
+          "text": "As imagens das teclas seguem as que você escolher, e as aeronaves voam igual nos dois motores"
+        },
+        {
+          "name": "Mods",
+          "text": "VISE 1.2.2, e mods que carregam o jogo por conta própria iniciam no Native. O benchmark é o VIrage 1.1.1"
+        }
+      ]
+    },
+    "ru": {
+      "title": "Native сам по себе, много исправлений",
+      "lead": "При первом запуске часть шейдеров подготовится заново, один раз.",
+      "items": [
+        {
+          "name": "Native",
+          "text": "ИГРАТЬ сам запускает его на RTX или на Radeon RX 6000 и новее, от 8 ГБ. Ваш выбор сохраняется"
+        },
+        {
+          "name": "Запуск",
+          "text": "Один неисправный шейдер больше не мешает запуску Native: он находится и пропускается"
+        },
+        {
+          "name": "Изображение",
+          "text": "Чётче сразу: дороги и вывески детальнее. Исправлены тени от ламп, дальние огни и вода ночью"
+        },
+        {
+          "name": "DLSS 5",
+          "text": "В Native теперь и на RTX 20, 30 и 40. Выключен, пока вы не включите его в F1"
+        },
+        {
+          "name": "Скрипты игры",
+          "text": "71 исправление и 42 длительности, зависевшие от частоты кадров"
+        },
+        {
+          "name": "Клавиши и геймпады",
+          "text": "Картинки клавиш следуют вашему выбору, а самолёты управляются одинаково в обоих движках"
+        },
+        {
+          "name": "Моды",
+          "text": "VISE 1.2.2, а моды, которые сами загружают игру, запускаются в Native. Бенчмарк: VIrage 1.1.1"
+        }
+      ]
+    }
+  }
+}

@@ -3,16 +3,22 @@
 //!
 //! The library (`libxess.dll`, the player's own: `LEONIDA_XESS_PATH`, else the folder `xess` beside `leonida.exe`) is loaded once somebody asks for XeSS
 //! by its name, and not before. It wants what it reads and writes as compute programs do, moves nothing itself and keeps nothing alive: what a list
-//! uses of it stays until the card is long through ([`leave`]). If it fails once it is given up until the next start, and another does it.
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+//! uses of it stays until the card is through with it, and five seconds at the least ([`leave`]). If it fails once it is given up until the next start, and another does it.
+use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
 use super::generate::{self, Generator};
+use super::left::Left;
 pub(super) use crate::classic::xess::{Given, Upscaler};
 use crate::classic::{host, xess};
+
+/// Whether `into` has room for a picture of `size`, and programs may write it.
+pub(super) fn fits(into: &ID3D12Resource, size: [u32; 2]) -> bool {
+    // SAFETY: a plain question to a live texture.
+    xess::covers(&unsafe { into.GetDesc() }, size)
+}
 
 /// Whether it is to be had.
 pub(super) fn there() -> bool {
@@ -48,15 +54,17 @@ pub(crate) fn status() -> Option<String> {
     xess::status()
 }
 
-/// The card is through with everything recorded so long ago.
-const GONE: Duration = Duration::from_secs(5);
-static LEFT: Mutex<Vec<(Instant, Upscaler)>> = Mutex::new(Vec::new());
+/// (The library works on the card by itself as it makes a context, and does not say until when.)
+static LEFT: Left<Upscaler> = Left::of_its_own_work("XeSS");
 
 /// Nobody records with it any more; lists on their way may still use it.
 pub(super) fn leave(upscaler: Option<Upscaler>) {
-    let mut left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
-    left.retain(|(since, _)| since.elapsed() < GONE);
-    left.extend(upscaler.map(|upscaler| (Instant::now(), upscaler)));
+    LEFT.put(upscaler);
+}
+
+/// Those the card is through with go. Nobody records with the library now.
+pub(super) fn sweep() {
+    drop(LEFT.done());
 }
 
 /// Has the library make a context, and says whether the card was there before and behind that. It works on the card meanwhile, and its calls fail
@@ -75,6 +83,7 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList7, with: &mut Option<Upscal
     if !with.as_ref().is_some_and(|upscaler| upscaler.takes(given)) {
         let before = with.is_some();
         leave(with.take());
+        sweep();
         *with = Some(made(before, || Upscaler::new(flags, given.render, given.upscale))?);
     }
     with.as_ref().ok_or("it is not made")?.record(list.as_raw(), textures.map(|t| t.as_raw()), given)

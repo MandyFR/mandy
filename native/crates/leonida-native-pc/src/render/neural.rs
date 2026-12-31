@@ -1,8 +1,9 @@
 //! NVIDIA's neural rendering ("DLSS 5") over the picture DLSS just made: the usual engine's ([`crate::classic::dlssnr`]: when it is made, what it is told,
 //! its passes, how it makes way on a full card), recorded where this engine has that picture ([`super::dlss`]).
 //!
-//! It needs an RTX 50 and NVIDIA's own `nvngx_dlssnr.dll`, which the driver's part loads from the folder of the player's DLSS files or the one
-//! `LEONIDA_DLSS_NR_DIR` names. The usual engine's way for older cards, by a library NVIDIA did not sign, is not here.
+//! An RTX 50 has it by NVIDIA's own `nvngx_dlssnr.dll`, which the driver's part loads from the folder of the player's DLSS files or the one
+//! `LEONIDA_DLSS_NR_DIR` names. An RTX 20, 30 or 40 has it by the library the launcher fetches for them, which NVIDIA did not sign: checked and loaded
+//! as the usual engine does, from the folder `LEONIDA_DLSS_NR_COMPAT_DIR` names.
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -70,7 +71,7 @@ pub(super) fn record(device: &ID3D12Device, ngx: &Ngx, list: &ID3D12GraphicsComm
     host::is(device);
     sweep();
     let Ok(list) = list.cast::<ID3D12GraphicsCommandList>() else { return };
-    let ngx = Theirs { allocate: ngx.allocate, capability: ngx.allocate, destroy: ngx.destroy, create: ngx.create, evaluate: ngx.evaluate, release: ngx.release, layout: Layout };
+    let ngx = Theirs { allocate: ngx.allocate, capability: ngx.able, destroy: ngx.destroy, create: ngx.create, evaluate: ngx.evaluate, release: ngx.release, layout: Layout };
     let inputs = dlssnr::Inputs {
         output: of.output.as_raw(),
         depth: of.depth.as_raw(),

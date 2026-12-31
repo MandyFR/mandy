@@ -3980,6 +3980,43 @@ pub(crate) fn frame_thread() {
     }
 }
 
+/// Signals a fence, and once more if that fails while the device is still
+/// `there`: the work ahead of it is on the queue and is not sent again, nor
+/// is another value used. (Adapted from a GPL-3.0-or-later port,
+/// native/NOTICE.md.)
+fn signal_again<E: std::fmt::Display>(
+    mut signal: impl FnMut() -> Result<(), E>,
+    there: impl FnOnce() -> bool,
+) -> Result<(), E> {
+    signal().or_else(|e| {
+        if !there() {
+            return Err(e);
+        }
+        tracing::warn!("a queue's fence could not be signalled ({e}): once more");
+        signal()
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn a_failed_signal_is_tried_once_more_only_on_a_live_device() {
+    let run = |fails: u32, there: bool| {
+        let mut calls = 0;
+        let result = signal_again(
+            || {
+                calls += 1;
+                if calls <= fails { Err(calls) } else { Ok(()) }
+            },
+            || there,
+        );
+        (result, calls)
+    };
+    assert_eq!(run(1, true), (Ok(()), 2));
+    assert_eq!(run(2, true), (Err(2), 2));
+    assert_eq!(run(1, false), (Err(1), 1));
+    assert_eq!(signal_again(|| Ok::<_, u32>(()), || panic!("not asked after a success")), Ok(()));
+}
+
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`LEONIDA_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
@@ -4281,7 +4318,7 @@ fn shader_caps_refusal(missing_barycentrics: bool, missing_mesh_shaders: bool, w
         "host device: unsupported GPU: it does not support {missing}, which translated pipelines require \
          (D3D12 would refuse them with E_INVALIDARG and the world would not draw). This is a missing GPU \
          capability, not a lost device. GPUs lacking required D3D12 shader capabilities (GTX 10-series, \
-         RX 5000 / RDNA 1, Vega, many integrated GPUs) are not supported: {SUPPORTED_GPUS}.{}",
+         RX 5000 / RDNA 1, Vega, Intel Arc A, many integrated GPUs) are not supported: {SUPPORTED_GPUS}.{}",
         if wine { WINE_SHADER_CAPS } else { "" }
     )
 }
@@ -4407,6 +4444,7 @@ fn shader_caps_refusal_names_missing_caps_and_cards() {
                 "RX 5000",
                 "RDNA 1",
                 "Vega",
+                "Intel Arc A",
                 "integrated GPUs",
             ] {
                 assert!(msg.contains(part), "{part:?} in {msg}");
@@ -5211,6 +5249,8 @@ pub(crate) struct HostList {
     /// signature, pipeline, target, viewport, scissor and topology
     /// ([`HostList::pass_state_left`]).
     pass_state: std::sync::atomic::AtomicBool,
+    /// How many draws of the mesh programs that wait for each other it has (`crate::meshfence`).
+    pub(crate) known_meshes: std::sync::atomic::AtomicU32,
     /// How often the last use of a texture the list names changed
     /// ([`HostList::uses_key`]), and how often to one that writes it
     /// ([`HostList::texture_writes`]).
@@ -9932,6 +9972,7 @@ impl Host {
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
+            known_meshes: std::sync::atomic::AtomicU32::new(0),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 prelude,
@@ -10674,8 +10715,13 @@ impl Host {
     fn signal_copies(&self) {
         if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
             let value = self.copy_sent.load(Ordering::Acquire) + 1;
-            // SAFETY: our queue and its fence.
-            if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
+            let sent = signal_again(
+                // SAFETY: our queue and its fence.
+                || unsafe { self.copy_queue.Signal(&self.copy_fence, value) },
+                // SAFETY: a question to a live device.
+                || unsafe { self.device.GetDeviceRemovedReason() }.is_ok(),
+            );
+            if let Err(e) = sent {
                 fail(format_args!("the copy queue's fence could not be signalled ({e})"));
             }
             // Before the value can be seen: whoever loads it finds what it is behind.
@@ -14912,6 +14958,7 @@ impl HostList {
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
+        self.known_meshes.store(0, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.rt_read.store(false, Ordering::Relaxed);
@@ -17208,9 +17255,9 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
             let count = format!("{} commands noted, ", notes.len());
             #[cfg(not(feature = "diagnostics"))]
             let count = "";
-            let stood = list.list.stood();
+            let said = list.list.said();
             say!(
-                "{what}, submission {} ({} queue, fence {}), list {n} ({} of {} as they run): {stood}{count}pipelines {pipelines:?}",
+                "{what}, submission {} ({} queue, fence {}), list {n} ({} of {} as they run): {said}{count}pipelines {pipelines:?}",
                 f.number,
                 crate::queues::name(f.queue),
                 f.fence,
@@ -23914,6 +23961,9 @@ pub(crate) mod pix_test_support {
         SetGraphicsRootSignature(usize),
         DispatchMesh([u32; 3]),
         DrawInstanced([u32; 4]),
+        Dispatch([u32; 3]),
+        /// The global barriers of one `Barrier` call.
+        Barrier(Vec<crate::barriers::Global>),
     }
 
     const VTBL_SLOTS: usize = size_of::<ID3D12GraphicsCommandList7_Vtbl>() / size_of::<*const ()>();
@@ -23926,6 +23976,8 @@ pub(crate) mod pix_test_support {
     const SLOT_SET_GRAPHICS_ROOT_SIGNATURE: usize =
         offset_of!(ID3D12GraphicsCommandList_Vtbl, SetGraphicsRootSignature) / size_of::<*const ()>();
     const SLOT_DISPATCH_MESH: usize = offset_of!(ID3D12GraphicsCommandList6_Vtbl, DispatchMesh) / size_of::<*const ()>();
+    const SLOT_DISPATCH: usize = offset_of!(ID3D12GraphicsCommandList_Vtbl, Dispatch) / size_of::<*const ()>();
+    const SLOT_BARRIER: usize = offset_of!(ID3D12GraphicsCommandList7_Vtbl, Barrier) / size_of::<*const ()>();
     const SLOT_DRAW_INSTANCED: usize = offset_of!(ID3D12GraphicsCommandList_Vtbl, DrawInstanced) / size_of::<*const ()>();
     const SLOT_OM_SET_RENDER_TARGETS: usize =
         offset_of!(ID3D12GraphicsCommandList_Vtbl, OMSetRenderTargets) / size_of::<*const ()>();
@@ -24023,6 +24075,24 @@ pub(crate) mod pix_test_support {
             .push(MockListPixOp::SetGraphicsRootSignature(signature as usize));
     }
 
+    unsafe extern "system" fn mock_dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
+        let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        obj.ops.lock().unwrap_or_else(|e| e.into_inner()).push(MockListPixOp::Dispatch([x, y, z]));
+    }
+
+    unsafe extern "system" fn mock_barrier(this: *mut c_void, count: u32, groups: *const D3D12_BARRIER_GROUP) {
+        let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        // SAFETY: the caller's groups, each with as many barriers of its kind as it says.
+        let globals = unsafe { std::slice::from_raw_parts(groups, count as usize) }
+            .iter()
+            .filter(|group| group.Type == D3D12_BARRIER_TYPE_GLOBAL)
+            .flat_map(|group| unsafe {
+                let first = group.Anonymous.pGlobalBarriers.cast::<crate::barriers::Global>();
+                std::slice::from_raw_parts(first, group.NumBarriers as usize)
+            });
+        obj.ops.lock().unwrap_or_else(|e| e.into_inner()).push(MockListPixOp::Barrier(globals.copied().collect()));
+    }
+
     unsafe extern "system" fn mock_dispatch_mesh(this: *mut c_void, x: u32, y: u32, z: u32) {
         let obj = unsafe { &*this.cast::<MockD3D12List>() };
         obj.ops
@@ -24118,6 +24188,8 @@ pub(crate) mod pix_test_support {
         t[SLOT_SET_PIPELINE_STATE] = mock_set_pipeline_state as *const ();
         t[SLOT_SET_GRAPHICS_ROOT_SIGNATURE] = mock_set_root_signature as *const ();
         t[SLOT_DISPATCH_MESH] = mock_dispatch_mesh as *const ();
+        t[SLOT_DISPATCH] = mock_dispatch as *const ();
+        t[SLOT_BARRIER] = mock_barrier as *const ();
         t[SLOT_DRAW_INSTANCED] = mock_draw_instanced as *const ();
         t[SLOT_OM_SET_RENDER_TARGETS] = mock_om_set_render_targets as *const ();
         t[SLOT_SET_MARKER] = mock_set_marker as *const ();
@@ -24165,6 +24237,7 @@ pub(crate) mod pix_test_support {
             dirty: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),
             pass_state: std::sync::atomic::AtomicBool::new(false),
+            known_meshes: std::sync::atomic::AtomicU32::new(0),
             uses_changed: std::sync::atomic::AtomicU64::new(0),
             texture_writes: std::sync::atomic::AtomicU64::new(0),
             prelude: OnceLock::new(),

@@ -1923,6 +1923,19 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     })
 }
 
+/// The title's wait between a dispatch that writes what an indirect call is to do and that call, put off in `list` as its
+/// barrier calls are ([`Recorder::owe`]): for another module's test.
+#[cfg(test)]
+pub(crate) fn owe_an_indirect_call_its_wait(list: &HostList) -> Global {
+    let wait = Global {
+        sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_ALL_SHADING],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
+    };
+    assert!(wait.orders_indirect());
+    list.list.owe(&[wait], &[]);
+    wait
+}
+
 /// Tells `crate::poolheap::watch` what a call recorded in list `list` says of the
 /// alias pool's members: ahead of the rest, what it is done with and what it takes
 /// anew.

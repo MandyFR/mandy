@@ -61,7 +61,7 @@ function memoryQuestion({ why, has, needed, drive }: Memory): StartQuestion {
 
 /**
  * The questions a check raises before a start of `kind`, in the order they are asked; none when the start is clear. The
- * memory is the game's: preparing the shaders alone takes a quarter of it. `native`: PLAY starts the native engine, whose
+ * memory is the game's: preparing the shaders alone takes a quarter of it. `native`: the native engine is chosen, whose
  * preparation is another one.
  */
 export function startQuestions(

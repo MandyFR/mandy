@@ -52,6 +52,8 @@ const PLAIN: u8 = 3;
 /// A mesh or a pixel program that hands on, or takes, 16-bit values two to a dword. With its bindings, which are to be those of the usual form.
 const PACKED: u8 = 4;
 const WOVEN: u8 = 5;
+/// A pixel program that leaves pixels out by their depth ([`super::by_depth`]). It reads the bindings of its usual form.
+const BY_DEPTH: u8 = 6;
 
 /// The end of the name of the file beside a pack that came to harm (`apps/an earlier port`'s `making.rs` looks for it).
 const DAMAGED: &str = "damaged";
@@ -400,6 +402,12 @@ impl Pack {
         of.entry((hash, stage, PLAIN)).map(|e| of.code(e))
     }
 
+    /// The code of pixel program `hash` that leaves pixels out by their depth.
+    pub(super) fn by_depth(&self, hash: u64, stage: Stage) -> Option<Code> {
+        let of = self.behind((hash, stage, BY_DEPTH)).unwrap_or(self);
+        of.entry((hash, stage, BY_DEPTH)).map(|e| of.code(e))
+    }
+
     /// Whether what lies in the file for `entry`, of which something is wrong, is what was written there; if it is not, the word goes beside
     /// the file.
     fn look(&self, entry: &Entry) {
@@ -473,7 +481,7 @@ fn index(file: &[u8]) -> Result<Vec<Entry>, String> {
         let Some(&stage) = STAGES.get(usize::from(stage)) else {
             return Err(format!("program {hash:016x} of stage number {stage}"));
         };
-        if [USUAL, JOINED, PLAIN, PACKED, WOVEN].contains(&form) {
+        if [USUAL, JOINED, PLAIN, PACKED, WOVEN, BY_DEPTH].contains(&form) {
             let mark = *file[e + 24..].first_chunk().expect("inside a row");
             out.push(Entry { hash, stage, form, at: at as usize, bindings, code, mark, read: OnceLock::new() });
         }

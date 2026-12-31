@@ -1726,3 +1726,11 @@ fn nobody_is_lost_in_worlds_of_many_instances_on_the_software_card() {
     println!("{lose} of 600 worlds lose somebody, {with_real} with nothing empty in them");
     assert!(lose <= 2 * with_real + 20, "{lose} of 600 worlds lose somebody, {with_real} with nothing empty in them: {first:?}");
 }
+
+/// A structure of geometry the driver gives no size is none for the engine. One without notes is one.
+#[test]
+fn a_structure_without_a_size_is_none() {
+    assert_eq!(super::of_geometry([0, 4096, 64]), [0; 3]);
+    assert_eq!(super::of_geometry([1, 0, 0]), [super::ALIGN; 3]);
+    assert_eq!(super::of_geometry([super::ALIGN + 1, 1, 0]), [2 * super::ALIGN, super::ALIGN, super::ALIGN]);
+}

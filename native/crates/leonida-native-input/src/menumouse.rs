@@ -631,7 +631,11 @@ mod tests {
         let left = |ui: &Ui| (ui.pulses.len(), ui.wheel_steps, ui.wheel_now.is_some(), ui.rmb);
         began(&mut lock(&UI));
         on_menu_pad_press();
-        let ends = (left(&lock(&UI)), lock(&UI).mode);
+        // (Locked once: a second time in the same statement would wait for the first for good.)
+        let ends = {
+            let ui = lock(&UI);
+            (left(&ui), ui.mode)
+        };
         // What the mouse does next counts, and on the map a pad goes another way ([`on_pad_activity`]).
         began(&mut lock(&UI));
         let again = left(&lock(&UI));

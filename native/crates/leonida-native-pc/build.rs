@@ -42,7 +42,11 @@ const CLASSIC: &[(&str, Option<&str>)] = &[
     ("mfg.rs", None),
     ("dlss/by_mode.rs", None),
     ("dlssnr.rs", None),
+    ("dlssnr/apart.rs", None),
     ("dlssnr/backoff.rs", None),
+    ("dlssnr/caller.rs", None),
+    ("dlssnr/digest.rs", None),
+    ("dlssnr/direct.rs", None),
     ("firefly/temporal.rs", Some("static GIVEN_UP: OnceLock<String>")),
     ("subrender/wakes.rs", None),
     ("list/notes/tape.rs", None),
@@ -51,9 +55,11 @@ const CLASSIC: &[(&str, Option<&str>)] = &[
 const OF_ANOTHER: &[(&str, &str)] = &[("subrender/wakes.rs", "../../../apps/leonida/src")];
 /// What is another thing here: where the program is, beside which some libraries lie.
 const INSTEAD: &[(&str, &str, &str)] = &[
-    // (Only the library NVIDIA signed, by way of the driver: nothing that loads another one is here.)
-    ("dlssnr.rs", "mod backoff;\nmod caller;\nmod digest;\nmod direct;\n", "#[path = \"dlssnr/backoff.rs\"]\nmod backoff;\nuse crate::neural::{caller, direct};\n"),
-    ("dlssnr.rs", "Card::Earlier => Err(Lacks::Compat),", "Card::Earlier => Err(Lacks::Card),"),
+    (
+        "dlssnr.rs",
+        "pub(crate) mod apart;\nmod backoff;\nmod caller;\nmod digest;\nmod direct;\n",
+        "#[path = \"dlssnr/apart.rs\"]\npub(crate) mod apart;\n#[path = \"dlssnr/backoff.rs\"]\nmod backoff;\n#[path = \"dlssnr/caller.rs\"]\nmod caller;\n#[path = \"dlssnr/digest.rs\"]\nmod digest;\n#[path = \"dlssnr/direct.rs\"]\nmod direct;\n",
+    ),
     ("dlssnr.rs", "    let _direct = list.list.section();\n", ""),
     ("xess.rs", "std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf))", "crate::folder_with(\"xess\", LIBRARY)"),
     (
@@ -186,7 +192,7 @@ const PROGRAMS: &[(&str, &str, &str, &str, &[&str])] = &[
     ("rectangles", "rectangles", "gs_6_0", "main", &[]),
     ("rectangles_c4_t2", "rectangles", "gs_6_0", "main", &["-DCOLOUR=float4", "-DFIRST=float2"]),
     ("noughts", "noughts", "cs_6_6", "main", &[]),
-    ("exposure", "exposure", "cs_6_0", "main", &[]),
+    ("exposure_by_day", "exposure_by_day", "cs_6_0", "main", &[]),
     ("rectangles_t2", "rectangles", "gs_6_0", "main", &["-DFIRST=float2"]),
     ("rectangles_t4", "rectangles", "gs_6_0", "main", &["-DFIRST=float4"]),
     ("rectangles_t4_t4", "rectangles", "gs_6_0", "main", &["-DFIRST=float4", "-DSECOND=float4"]),

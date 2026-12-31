@@ -338,7 +338,7 @@ impl Recorder {
                 return;
             }
             self.mark(clock::CLEARS, || "clears".into());
-            self.tracker.emit(&list);
+            self.emit(&list);
             let value = |view: usize| {
                 let texture = get::<usize>(view + 8);
                 let tracker = get::<usize>(get::<usize>(r.engine.trackers) + 8 * usize::from(get::<u16>(texture + 0x12)) - 8);
@@ -406,6 +406,8 @@ impl Recorder {
             } else {
                 self.bytes(to, from)
             };
+            // (One of nothing, or one that cannot be, has recorded nothing.)
+            self.takes_back();
             match done {
                 Ok(()) => r.counts.copies.fetch_add(1, Relaxed),
                 Err(why) => return r.why(&format!("a copy: {why}")),
@@ -437,7 +439,7 @@ impl Recorder {
         self.reach("a copy", to, len);
         self.reach("a copy", from, len);
         let mut list = self.list();
-        self.tracker.emit(&list);
+        self.emit(&list);
         while len != 0 {
             let place = |a: u64| r.space.place_of_any(a).ok_or_else(|| "bytes outside the title's space".to_owned());
             let ((a, a_at), (b, b_at)) = (place(to)?, place(from)?);
@@ -507,7 +509,8 @@ impl Recorder {
     }
 
     /// Rows of a texture of ours into the title's memory at `address`: the card's copy, once the memory is shown to it.
-    /// (`shown`: whether it is.)
+    /// (`shown`: whether it is.) An AMD card keeps what it drew packed where that rests, and the processor reads plain rows: the phone's photos came
+    /// out near black, in a fine grid, on an RX 7600. So the part is laid open for the copy, which unpacks it.
     fn rows_to(&self, list: &ID3D12GraphicsCommandList7, t: &Tex, part: u32, rows: Rows, shown: Result<bool, String>) -> Result<(), String> {
         let (r, Rows { address, bytes, footprint }) = (self.shared(), rows);
         match shown {
@@ -521,8 +524,11 @@ impl Recorder {
         }
         let to = Spot { resource: buffer.clone(), rows: Some(D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: at, Footprint: footprint }), part: 0 };
         let from = Spot { resource: t.resource.clone(), rows: None, part };
+        let one = Some(Range::one(part, t.title.mips.max(1), t.title.slices()));
+        super::super::layouts::lay_open_part(list, t, one, true);
         // SAFETY: a texture at home, rows inside a live buffer over the title's memory.
         unsafe { list.CopyTextureRegion(&to.api(), 0, 0, 0, &from.api(), None) };
+        super::super::layouts::lay_open_part(list, t, one, false);
         r.textures.counts.rows.fetch_add(1, Relaxed);
         r.textures.counts.row_bytes.fetch_add(bytes, Relaxed);
         Ok(())
@@ -548,7 +554,7 @@ impl Recorder {
         written.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
         self.mark(clock::ROWS, || "rows for the title's processor".into());
         let list = self.list();
-        self.tracker.emit(&list);
+        self.emit(&list);
         for t in &written {
             self.put_in_place(&list, t);
             self.units += COPY;
@@ -635,9 +641,10 @@ impl Recorder {
             let done = match r.textures.get(api).or_else(|| r.views.stand_in_for(api)) {
                 Some(t) => self.rows_of_item(item, &t),
                 // (Nothing was drawn into it so far.)
-                None if self.r.draws(api) => return,
+                None if self.r.draws(api) => return self.takes_back(),
                 None => self.copy_bytes(to, (self.r.engine.address_of)(object), u64::from(get::<u32>(item + 0x24))),
             };
+            self.takes_back();
             match done {
                 Ok(()) => _ = self.r.counts.copies.fetch_add(1, Relaxed),
                 Err(why) => self.r.why(&format!("a copy: {why}")),
@@ -679,7 +686,7 @@ impl Recorder {
             std::ptr::copy_nonoverlapping(get::<*const u8>(from + end::OBJECT), (m.cpu + at as usize) as *mut u8, len as usize);
             self.reach("an update", address, len);
             let mut list = self.list();
-            self.tracker.emit(&list);
+            self.emit(&list);
             while len != 0 {
                 let (buffer, place) = r.space.place_of_any(address).ok_or("bytes outside the title's space")?;
                 let run = len.min(r.space.room(address));
@@ -808,7 +815,18 @@ impl Recorder {
                 }
                 let list = self.visit(&sides);
                 for (a, b) in some {
+                    // (Rows of the processor's: see [`Self::rows_to`].)
+                    let packed = match &from_side {
+                        Side::Ours(t) if a.rows.is_some() => Some((t, Some(Range::one(b.part, t.title.mips.max(1), t.title.slices())))),
+                        _ => None,
+                    };
+                    if let Some((t, one)) = packed {
+                        super::super::layouts::lay_open_part(&list, t, one, true);
+                    }
                     list.CopyTextureRegion(&a.api(), x, y, 0, &b.api(), cut.as_ref().map(std::ptr::from_ref));
+                    if let Some((t, one)) = packed {
+                        super::super::layouts::lay_open_part(&list, t, one, false);
+                    }
                 }
                 self.units += COPY * some.len() as u32;
                 self.wrote(&to_side);
@@ -928,7 +946,7 @@ impl Recorder {
             }
         }
         let list = self.list();
-        self.tracker.emit(&list);
+        self.emit(&list);
         list
     }
 
@@ -1064,7 +1082,10 @@ impl Recorder {
                 let r = self.shared();
                 self.barriers();
                 let list = self.list();
-                self.tracker.emit(&list);
+                if let Some(open) = &mut self.open {
+                    super::super::stood::goes_on(open, super::super::stood::TITLES_CLOCK);
+                }
+                self.emit(&list);
                 self.reach("a clock's result", to, 8);
                 match (r.queries.clock(&r.device), r.space.place_of_any(to)) {
                     (Ok((heap, n)), Some((buffer, at))) => {
@@ -1131,7 +1152,10 @@ impl Recorder {
             };
             self.barriers();
             let list = self.list();
-            self.tracker.emit(&list);
+            if let Some(open) = &mut self.open {
+                super::super::stood::goes_on(open, super::super::stood::ANSWERS);
+            }
+            self.emit(&list);
             for (from, count) in runs {
                 let to = address + 8 * u64::from(from);
                 self.reach("a query's result", to, 8 * u64::from(count));

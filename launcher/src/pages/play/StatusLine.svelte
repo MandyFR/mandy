@@ -23,7 +23,7 @@
     problems: string[]
     /** Runtime packages are installing: "Compile only" waits, as PLAY does. */
     waiting?: boolean
-    /** PLAY starts the native engine, which prepares its own on its way: there is no compile without the game. */
+    /** PLAY starts the native engine, whose first preparation is another one. */
     native?: boolean
     /** "Compile only". */
     oncompile: () => void
@@ -79,7 +79,7 @@
 {:else if reason}
   <div class="pre" data-testid="status-line">
     <span class="st" class:neutral>{reason}</span>
-    {#if !native}<Lnk onclick={oncompile} disabled={waiting}>{t('play.pre.compile_only')}</Lnk>{/if}
+    <Lnk onclick={oncompile} disabled={waiting}>{t('play.pre.compile_only')}</Lnk>
   </div>
 {:else if issue}
   <div class="pre" data-testid="status-line">

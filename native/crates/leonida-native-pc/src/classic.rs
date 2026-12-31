@@ -159,9 +159,12 @@ pub mod host {
             crate::render::card_name().map(|name| (name, 0))
         }
 
-        /// (Only asked for what is not here.)
+        /// NVIDIA's own number of its driver (`61088` for 610.88).
         pub fn nvidia_driver_version(&self) -> Option<u32> {
-            None
+            if on_wine() || self.adapter_vendor_id() != Some(0x10DE) {
+                return None;
+            }
+            crate::render::figures::driver().map(nvidia_number)
         }
 
         /// What there is room for and what is used: of the card's memory, and of the PC's.
@@ -199,6 +202,11 @@ pub mod host {
                 tracing::warn!("a list of ours did not run: {e}");
             }
         }
+    }
+
+    /// By the last two parts of Windows' version of it.
+    pub(super) fn nvidia_number(version: u64) -> u32 {
+        ((version >> 16) as u32 & 0xFFFF) % 10 * 10_000 + (version as u32 & 0xFFFF)
     }
 
     /// What the card may still use, for as long as it may.
@@ -298,7 +306,7 @@ pub mod residency {
 pub mod dlss {
     use core::ffi::CStr;
 
-    pub(crate) use crate::render::dlss::{Create, Destroy as DestroyParams, Evaluate, GetParams, Params, Release as ReleaseFeature, well as succeeded};
+    pub(crate) use crate::render::dlss::{Create as CreateFeature, Destroy as DestroyParams, Evaluate as EvaluateFeature, GetParams, Params, Release as ReleaseFeature, VERSION as NGX_VERSION_API, well as succeeded};
     use crate::render::dlss::{self, Map as Ours};
 
     /// The number of DLSS among the upscalers, and of the one that makes the pictures (0: another one).
@@ -317,8 +325,8 @@ pub mod dlss {
         pub allocate: GetParams,
         pub capability: GetParams,
         pub destroy: DestroyParams,
-        pub create: Create,
-        pub evaluate: Evaluate,
+        pub create: CreateFeature,
+        pub evaluate: EvaluateFeature,
         pub release: ReleaseFeature,
         pub layout: Layout,
     }
@@ -344,6 +352,10 @@ pub mod dlss {
         pub fn set_resource(&self, name: &CStr, value: *mut core::ffi::c_void) {
             Ours(self.params).resource(name, value);
         }
+
+        pub fn get_i32(&self, name: &CStr) -> Option<i32> {
+            Ours(self.params).get(dlss::slot::GET_I32, name).map(|v| v as i32)
+        }
     }
 
     pub fn lock() -> std::sync::MutexGuard<'static, ()> {
@@ -356,48 +368,6 @@ pub mod dlss {
 
     pub fn model_folder() -> Option<String> {
         crate::render::neural::folder()
-    }
-}
-
-/// A library for the older cards that NVIDIA did not sign, and what makes it run: none of that is here.
-pub mod neural {
-    pub mod caller {
-        pub fn scoped<T>(call: impl FnOnce() -> T) -> T {
-            call()
-        }
-    }
-
-    pub mod direct {
-        use std::sync::Arc;
-
-        use super::super::dlss::{Create, Evaluate, Ngx, ReleaseFeature};
-
-        pub const MIN_DRIVER: u32 = u32::MAX;
-        pub const OUT_OF_DATE: u32 = 0;
-        pub const UPDATE: &str = "";
-
-        #[derive(Clone, Copy)]
-        pub struct Calls {
-            pub create: Create,
-            pub evaluate: Evaluate,
-            pub release: ReleaseFeature,
-        }
-
-        pub struct Session {
-            pub calls: Calls,
-        }
-
-        pub fn present() -> bool {
-            false
-        }
-
-        pub fn compat(_: &[std::path::PathBuf]) -> Result<(), String> {
-            Err("it is not here".into())
-        }
-
-        pub fn session(_: (), _: &windows::Win32::Graphics::Direct3D12::ID3D12Device, _: &Ngx) -> Result<Arc<Session>, String> {
-            Err("it is not here".into())
-        }
     }
 }
 

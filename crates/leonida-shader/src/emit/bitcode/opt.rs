@@ -2534,6 +2534,14 @@ impl Module {
                         {
                             return Some(z);
                         }
+                        // option-only: begin
+                        if self.median_bits
+                            && matches!(self.types[ty.0 as usize], TypeDef::Float)
+                            && matches!(x, V::Inst(s) if matches!(self.insts[s as usize].op, Op::Select(..)))
+                        {
+                            return None;
+                        }
+                        // option-only: end
                         if let V::Inst(sel_i) = x
                             && let Op::Select(c, t, f) = self.insts[sel_i as usize].op
                         {

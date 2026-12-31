@@ -154,7 +154,7 @@ impl Recorder {
             let mut list = self.list();
             self.mark(clock::STRUCTURES, || "structures for rays".into());
             self.tracker.memory();
-            self.tracker.emit(&list);
+            self.emit(&list);
             let (mut empty, mut says) = (Vec::new(), Vec::new());
             for (&from, &to) in from.iter().zip(to) {
                 let (Some((_, Some(source))), Some((room, _))) = (r.rays.at(from), r.rays.at(to)) else {
@@ -205,7 +205,7 @@ impl Recorder {
             let list = self.list();
             self.mark(clock::STRUCTURES, || "structures for rays".into());
             self.tracker.memory();
-            self.tracker.emit(&list);
+            self.emit(&list);
             self.say(&list, says);
             self.tracker.memory();
             self.worked = true;
@@ -433,6 +433,9 @@ impl Recorder {
         let again = job.again && before.is_some_and(|b| b.sum == sum && b.flags & ALLOW_UPDATE != 0 && all.may_be_updated(top, b.flags, job.of.wanted()));
         // (Asked now: what the engine was told once may have been for fewer instances.)
         let sizes = all.sizes(&job.of, &geometries);
+        if !again && sizes[0] == 0 {
+            return Err("a structure the device gives no size for".into());
+        }
         if !again && sizes[0] > room {
             return Err("a structure that takes more than its memory".into());
         }
@@ -649,7 +652,7 @@ impl Recorder {
         let mut list = self.list();
         self.mark(clock::STRUCTURES, || "structures for rays".into());
         self.tracker.memory();
-        self.tracker.emit(&list);
+        self.emit(&list);
         // SAFETY: the caller's list; buffers that live as long as it runs; programs of ours, whose root signature has these parameters.
         unsafe {
             if !batch.unpacking.is_empty() {

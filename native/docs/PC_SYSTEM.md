@@ -423,6 +423,8 @@ given once at the start (`panels/session.rs`): whether F1 is open, the pad as th
   engine the game's address, copies the saves to `<data>/7952987A/online` and connects.
 - **Its turn** is where the game runs its cheats, on the game's own thread. With the trainer on (`trainer = on` at the start) that place is the trainer's, whose
   actions are the same files, and it passes the turn on; without it the game's call is changed when the first session begins (`install_live`).
+  It is the last call in the function that reads the cheats' buttons; the call of that function, and how it begins, stay the game's, for a mod with a trainer
+  of its own looks for them. Whichever is there first, both have their turn once in an update.
 - **None of its 1 509 addresses is in a function this engine has taken the place of.** Three are at one this engine can hook: `0x2370F50` (the weather's fix, off;
   only the call to it is looked at, to know the build), `0x67E110` (the darker corners: ours calls the game's own), `0x18EDFA0` (a test's camera).
 - **Over the picture**: small pictures painted once, which the present places anew every time (`docs/PC_RENDER.md`, "Panels").

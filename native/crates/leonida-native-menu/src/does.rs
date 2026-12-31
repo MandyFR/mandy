@@ -1,8 +1,8 @@
 //! What this engine does with each row of the menu: which of its own settings a value of the usual engine's is, or that it has nothing for it yet. The one
 //! place where the two are brought together, for a change in the menu ([`crate::menu`]) as for a start ([`given`]).
 //!
-//! The defaults differ (DLSS's model is K at every quality in the usual engine, and goes by the quality and the card in this one by itself), so an option
-//! left at its default is said here too: the same `settings.ini` gives the same picture with both.
+//! The defaults of the two engines' own settings differ, so an option left at its default is said here too: the same `settings.ini` gives the same picture
+//! with both, but for what [`native::USUAL_DEFAULTS_HERE`] names.
 use leonida_game::settings::{self as usual_settings, PS5_PRO, PS5_PRO_KEPT_BY_TITLE, SETTINGS, Setting, Target};
 use leonida_native_game::settings as native;
 
@@ -229,7 +229,8 @@ pub(crate) fn word_of(r#as: As, word: &'static str) -> Option<&'static str> {
 
 /// The value an option has when nothing is chosen, by its text; "": whatever this engine has by itself.
 pub(crate) fn usual_text(def: &Setting) -> &'static str {
-    let text = def.target.layer_default().map_or("", |text| text.trim_end_matches(" EV"));
+    let usual = || def.target.layer_default().map_or("", |text| text.trim_end_matches(" EV"));
+    let text = native::usual_default_here(def.key).unwrap_or_else(usual);
     def.choices.iter().find(|c| c.text == text).map_or("", |c| c.text)
 }
 
@@ -237,6 +238,10 @@ pub(crate) fn usual_text(def: &Setting) -> &'static str {
 /// the place of the default.
 pub(crate) fn told(def: &Setting, r#as: As, key: &str, pick: Option<usize>, instead: Option<&'static str>) -> Option<&'static str> {
     let chosen = pick.map(|i| def.choices[i].text);
+    // (Left alone, how sharp textures are goes by DLSS' model too, which the renderer knows.)
+    if chosen.or(instead).is_none() && key == "mip_bias" {
+        return Some("default");
+    }
     let word = chosen.or(instead).unwrap_or_else(|| usual_text(def));
     let number = def.choices.iter().find(|c| c.text == word).map(|c| c.value);
     let told = said(key, r#as, word, number);
@@ -537,8 +542,8 @@ mod tests {
         };
         let by_itself = of("", "");
         let want = [
-            ("upscaler", "default"), ("upscaler_mode", "quality"), ("dlss_preset", "k"), ("rr_preset", "e"), ("upscaler_sharpening", "off"), ("hud_placement", "default"),
-            ("ray_tracing", "hardware"), ("mip_bias", "auto-soft"), ("vignette", "on"), ("cutscene_bars", "on"), ("resolution", "2560x1440"), ("water_quality", "default"),
+            ("upscaler", "default"), ("upscaler_mode", "quality"), ("dlss_preset", "default"), ("rr_preset", "e"), ("upscaler_sharpening", "0.2"), ("hud_placement", "default"),
+            ("ray_tracing", "hardware"), ("mip_bias", "default"), ("vignette", "on"), ("cutscene_bars", "on"), ("resolution", "2560x1440"), ("water_quality", "default"),
             ("frame_generation", "off"), ("color_warmth", "0.0"), ("display_mode", "borderless"),
         ];
         for (key, value) in want {
@@ -555,6 +560,13 @@ mod tests {
         for (key, value) in want {
             assert_eq!(mine(key), value, "{key}");
         }
+    }
+
+    #[test]
+    fn how_sharp_textures_are_is_told_only_where_it_was_chosen() {
+        let of = |ini: &str| given(ini, "", None, Asked::default()).into_iter().rev().find(|(k, _)| *k == "mip_bias").unwrap().1;
+        let said = ["", "texture_sharpness = default\n", "texture_sharpness = off\n", "texture_sharpness = soft\n", "texture_sharpness = full\n"];
+        assert_eq!(said.map(of), ["default", "default", "0", "auto-soft", "off"]);
     }
 
     #[test]
@@ -641,6 +653,11 @@ mod tests {
         }
         let there = |(key, values): &(&str, &[&str])| SETTINGS.iter().any(|d| d.key == *key && values.iter().all(|v| d.choices.iter().any(|c| c.text == *v)));
         assert!(native::USUAL_LACKS.iter().all(there));
+        for (key, text) in native::USUAL_DEFAULTS_HERE {
+            let def = SETTINGS.iter().find(|d| d.key == *key).unwrap_or_else(|| panic!("{key} is an option"));
+            assert_eq!(usual_text(def), *text, "{key}: one of its values");
+            assert_ne!(def.target.layer_default(), Some(*text), "{key}: another than the usual engine's");
+        }
         let set = "upscaler = xess\nupscaler_mode = quality\ncolor_cine = 0.5\nneural_rendering = default\ntrainer = on\nresolution = 3840x1080\nultimate_edition = on\nmemory_warning = off\n";
         assert_eq!(lacking(set), ["memory_warning = off"]);
     }
