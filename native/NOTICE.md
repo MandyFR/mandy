@@ -1543,6 +1543,10 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 
 - From recompdev/tequila (`f98d88b1`, after Ememas07's `ff6eb5b0`, GPL-3.0-or-later).
 
+`crates/leonida-native-pc/src/engine/bvh_pool.rs` (`bytes`)
+
+- From recompdev/tequila (`e861afa0`, GPL-3.0-or-later), which has it from Darner (`5c4ab2d7`, pull request 1392 by Avngr001, GPL-3.0-or-later). Here only with memory to spare.
+
 `crates/leonida-native-pc/src/render/pool.rs` (`take`), `decode.rs` (`FAMILY`)
 
 - From recompdev/tequila (`d2ef39c6`, `b3739cd6`, GPL-3.0-or-later).
