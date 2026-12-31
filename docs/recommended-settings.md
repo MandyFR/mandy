@@ -109,13 +109,16 @@ data**: its values are another project's preset of that name, all but one ([cred
 
 Chosen in the launcher, it also writes these settings, which show there and stay the player's to change: DLSS at
 *Quality* with its model at the default (FSR at *Quality* on a card without DLSS), frame generation 2x (DLSS's on an RTX
-40 or 50, FSR's on any other card), Reflex *Boost* (NVIDIA) and no frame-rate cap (the frame clock still paces by 240 a second at most).
+40 or 50, FSR's on any other card), Reflex *Boost* (NVIDIA), reflections in full detail (since 2.2.7) and no frame-rate cap (the frame clock still paces by 240 a second at most).
 Series X or Series S chosen again puts back what each of them was, except one changed since. Chosen in F1, it sets the
 picture alone.
 
 | Option | Value | Series X's own, where it is known |
 | --- | --- | --- |
 | `bvh_quality` | ultra | high |
+| `rt_directional_shadows` | high (low before 2.2.7) | |
+| `reflection_quality` | ultra (high before 2.2.7): the one that costs, about 1.3 ms a frame in rain on an RTX 4070 laptop at 1440p, DLSS Quality | |
+| `people_texture_limit`, `people_props_texture_limit` | ultra (high before 2.2.7) | |
 | `rt_lod_light_shadows`, `shadow_long_shadows` | on | off |
 | `volumetrics_raymarch_resolution_unclamped` | not set: the console's own (on in the other project's preset) | off |
 | `map_msaa` | on | off; never checked in a run on this layer |
