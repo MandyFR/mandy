@@ -6,7 +6,7 @@ fn an_intel_card_alone_takes_sound_rays_and_typed_counts() {
     if std::env::vars().any(|(name, _)| name.starts_with("LEONIDA_NATIVE_SHADER_")) {
         return;
     }
-    let nvidia = Card { nvidia: true, amd: false, rdna2: false, rdna3: false, intel: false, lanes: 32, rays: true };
+    let nvidia = Card { nvidia: true, amd: false, rdna2: false, rdna3: false, intel: false, lanes: 32, mac: false, rays: true };
     let other = Card { nvidia: false, ..nvidia };
     let amd = Card { nvidia: false, amd: true, lanes: 64, ..nvidia };
     let intel = Card { nvidia: false, intel: true, ..nvidia };
@@ -18,7 +18,7 @@ fn an_intel_card_alone_takes_sound_rays_and_typed_counts() {
     let others = |a: &[(u64, &[u8], bool)], b: &[(u64, &[u8], bool)]| a.iter().zip(b).filter(|(a, b)| a.0 == b.0 && a.1 != b.1).count();
     let asks = |all: &[(u64, &[u8], bool)]| all.iter().filter(|p| p.2).count();
     let (plain, no_rays) = (of(nvidia), of(without(nvidia)));
-    assert!(plain.len() == 93 && of(other) == plain && of(without(other)) == no_rays);
+    assert!(plain.len() == 94 && of(other) == plain && of(without(other)) == no_rays);
     // The 64 that trace have sound rays alone, and 21 of those count through typed views. On a card that traces none 19 still do: two count what rays meet.
     let (its, its_without) = (of(intel), of(without(intel)));
     assert_eq!((others(&its, &plain), others(&its_without, &no_rays)), (64, 19));

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use leonida_native_shader::emit::handed::{self, Value};
 use leonida_native_shader::emit::{self, HostShader, packed};
-use leonida_native_shader::{Container, FourCC, HwStage, NativeProgram};
+use leonida_native_shader::{Container, FourCC, HwStage, NativeProgram, RootType};
 
 pub mod bindings;
 mod ours;
@@ -183,6 +183,12 @@ const REFUSED: [u64; 32] = [
     0xdafa_edf3_b3cf_3c09, 0xe510_f34f_4e2a_badb, 0xe71c_92f2_a86c_8760, 0xfb25_1bdc_3c45_0bd3,
 ];
 
+/// The programs `card`'s pack has in a plain form too: [`REFUSED`] where they are cleaned up, whole or in part (`emit::set_lean`, `emit::set_lean_parts`).
+/// No Radeon was seen to refuse one; none has had them cleaned up before.
+fn refused_on(card: Card) -> &'static [u64] {
+    if card.nvidia || card.amd { &REFUSED } else { &[] }
+}
+
 /// One that could not be made. `stage` is not known of what is no program at all.
 #[derive(Clone, Debug)]
 pub struct Missing {
@@ -264,6 +270,9 @@ pub fn set_card(card: Card) {
     emit::set_host_mac(card.mac);
     // (Compared with a ready pack's on this kind of card alone.)
     emit::set_lean(card.nvidia);
+    // (AMD's have the parts of it that hold for waves of 64 lanes and leave alone what `set_radeon` asks for.)
+    emit::set_lean_parts(if card.amd { emit::lean_part::RADEON } else { 0 });
+    emit::set_less_scratch(card.amd);
     // (Without them such a card refuses a program that has one, whatever else that does.)
     emit::set_host_ray_queries(card.rays);
 }
@@ -404,6 +413,8 @@ const UNTRACED_RAYS: [u64; 11] = [
 /// first of them, `0x4a91_3b36_d8c4_f41d` by its code, has that since the pack's first number.
 const GATHERED: [u64; 3] = [0x0ffd_3b91_1e35_e7d0, 0x6547_aeee_f562_cc81, 0xcdaa_46da_629c_a631];
 
+/// The light of the lamps on the picture, which is ours on NVIDIA's cards since number 7 (`alone` in its `.tabled` file). The other cards' is as it was.
+const LAMPS: u64 = 0x48e7_4d16_cbfa_45e3;
 /// The concrete of the bridges, which reads its normal maps through the twin of a sampler since number 7 (`by_hash/code.rs`).
 const CONCRETE: u64 = 0xd4f7_cbbb_f181_e452;
 
@@ -422,8 +433,9 @@ const CHANGED: &[(u32, fn(u64) -> bool)] = &[
         let these = [&LIGHTS[..], &SHORT_PLACES, &CABLE_SHADOWS, &UNTRACED_RAYS];
         h == RAIN || h == WATER_RESOLVED || these.iter().any(|these| these.contains(&h))
     }),
+    // (On NVIDIA's cards those that work out places in the heap of views, too: told from the program, [`names_views`].)
     // (And ours that says which pixels get a ray of the reflections: ours are put into every new pack as this version has them.)
-    (7, |h| h == CONCRETE || GATHERED.contains(&h)),
+    (7, |h| h == CONCRETE || h == LAMPS || GATHERED.contains(&h) || emit::loads_moved(h)),
 ];
 
 /// Whether what changed since number `since` is known: every number behind it is in [`CHANGED`], and it is none of a later version.
@@ -439,21 +451,23 @@ fn anew(hash: u64, since: u32) -> bool {
 /// Whether every program is made otherwise on `card` than for its pack of number `since`, where the packs of other cards stay as they are.
 ///
 /// A Radeon's are all made anew behind a pack before number 5: 691 of its 2,682 compute programs are others, `emit::joins_apart`, and of every stage
-/// those that ask for a buffer's size, `emit::heap_indices_apart`.
+/// those that ask for a buffer's size, `emit::heap_indices_apart`. And again behind one before number 7: nearly all of theirs are cleaned up in part
+/// (`emit::set_lean_parts`), which their code does not tell beforehand. What else is other for them alone since then goes along with that.
 ///
 /// With number 6 the 64 that trace keep a ray without a place, a way or sound ends from Intel's cards (`emit::ray_sound`). Nothing has to be said of those:
 /// all are ours there, and ours are put into every new pack as this version has them ([`Before::has`]). So they are on every other card (but for the 23 that
 /// are translated on NVIDIA's), and come out the same, byte for byte.
 ///
-/// A Mac's card says it is a Radeon and has neither of number 5's.
+/// A Mac's card says it is a Radeon: it has neither of number 5's, but the clean-up.
 fn anew_on(card: Card, since: u32) -> bool {
-    card.amd && !card.mac && since < 5
+    card.amd && since < 7
 }
 
 /// [`anew`] of the programs that are another on some cards alone, on the card that [`set_card`] said. With number 6 one that counts rays adds for a whole
-/// wave on Intel's cards, and 22 ask for waves of 64 lanes on those of the kind `amd-64-later`. (Asked behind every pack: [`Before::has`].)
+/// wave on Intel's cards, and 22 ask for waves of 64 lanes on those of the kind `amd-64-later`; with number 7 on NVIDIA's cards 318 that rays call end their
+/// places in the heap of views (these stand in a table; all others that do are told by [`names_views`]). (Asked behind every pack: [`Before::has`].)
 fn anew_on_this_card(hash: u64, since: u32) -> bool {
-    since < 6 && (emit::joins_additions(hash) || emit::whole_waves(hash))
+    since < 6 && (emit::joins_additions(hash) || emit::whole_waves(hash)) || since < 7 && emit::lean() && emit::called_by_hits(hash)
 }
 
 /// Why who has a pack of an earlier number gets a program as it is made now ([`is_made_anew`]).
@@ -583,6 +597,13 @@ fn form(hash: u64, container: &[u8], raw: bool, behind_mesh: bool) -> Vec<Result
             let own = ours::of(hash, native.stage).filter(|_| stage != Stage::Quad);
             let of_raw = own.filter(|_| raw).map(|own| own.raw().ok_or("ours has no raw form")).transpose()?;
             match of_raw.as_ref().or(own) {
+                Some(own) if own.alone() => {
+                    let usual = translated(false, true)?;
+                    match own.put_into_registers(usual.clone()) {
+                        Ok(host) => finish(host, &[], true),
+                        Err(_) => finish(usual, &[], false),
+                    }
+                }
                 Some(own) => {
                     let (host, structures) = put_own(
                         own,
@@ -823,6 +844,21 @@ fn counted_typed_now(containers: &[(u64, &[u8])], threads: usize) -> std::io::Re
     Ok(found.into_inner().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// Those of `containers` that work out places in the title's heap of views themselves, on NVIDIA's cards: such a place ends with the title's own since
+/// number 7 of the pack, as it did on every other card before. (What a ray hits says which textures it has. Read from a record that is not there yet, or not
+/// any more, that is any number, and a view from past the heap's end can take the card down.) The program declares that it does.
+fn names_views(containers: &[(u64, &[u8])], threads: usize) -> std::io::Result<HashSet<u64>> {
+    let found = Mutex::new(HashSet::new());
+    let look = |n: usize| {
+        let (hash, container) = containers[n];
+        if guarded(|| native(container)).is_ok_and(|native| native.layout.iter().any(|p| p.root == RootType::ResourceHeap)) {
+            found.lock().unwrap_or_else(|e| e.into_inner()).insert(hash);
+        }
+    };
+    each(containers.len(), threads, &look, &|_| ())?;
+    Ok(found.into_inner().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// The mesh programs of `containers`: 984 of the title's 8,765 have constants whose rows the driver does not know since number 6 of the pack
 /// ([`unknown_rows`]). Which ones only their translation says, so all are made again; the others come out as they were.
 fn meshes(containers: &[(u64, &[u8])], threads: usize) -> std::io::Result<HashSet<u64>> {
@@ -1011,6 +1047,14 @@ impl Before {
         there.into_iter().map(|(stage, entry)| self.one(hash, stage, entry)).collect()
     }
 
+    /// What a new pack for `card` takes from here of program `hash`: nothing of one in `anew_here`, nor of any where all come out otherwise.
+    fn taken(&self, card: Card, anew_here: &HashSet<u64>, hash: u64) -> Option<Vec<Made>> {
+        if anew_here.contains(&hash) || anew_on(card, self.since) {
+            return None;
+        }
+        self.has(hash)
+    }
+
     fn one(&self, hash: u64, stage: Stage, entry: Entry) -> Option<Made> {
         let mut bindings = vec![0; entry.bindings as usize + entry.code as usize];
         {
@@ -1128,15 +1172,19 @@ pub fn make<C: AsRef<[u8]> + Sync>(
     } else {
         HashSet::new()
     };
-    // (What a kind of Radeon has otherwise since packs of number 4, and NVIDIA's and Intel's cards since number 6, is told from the program, not its hash
-    // alone.)
+    // (What a kind of Radeon has otherwise since packs of number 4, NVIDIA's and Intel's cards since number 6, and NVIDIA's again since number 7, is told
+    // from the program, not its hash alone.)
     let mut anew_here = HashSet::new();
+    let of = |e: std::io::Error| format!("{}: {e}", out.display());
+    if card.nvidia && before.as_ref().is_some_and(|before| before.since < 7) {
+        let containers: Vec<(u64, &[u8])> = containers.iter().map(|c| (c.0, c.1.as_ref())).collect();
+        anew_here.extend(names_views(&containers, threads).map_err(of)?);
+    }
     if let Some(before) = before.as_ref().filter(|before| before.since < 6) {
         set_card(card);
-        let of = |e: std::io::Error| format!("{}: {e}", out.display());
         let containers: Vec<(u64, &[u8])> = containers.iter().map(|c| (c.0, c.1.as_ref())).collect();
         if emit::mesh_rows_unknown() {
-            anew_here = meshes(&containers, threads).map_err(of)?;
+            anew_here.extend(meshes(&containers, threads).map_err(of)?);
         }
         anew_here.extend(counted_typed_now(&containers, threads).map_err(of)?);
         anew_here.extend(containers.iter().map(|c| c.0).filter(|&hash| emit::joins_additions(hash) || emit::whole_waves(hash)));
@@ -1144,8 +1192,8 @@ pub fn make<C: AsRef<[u8]> + Sync>(
             anew_here.extend(asked_once_now(&containers, threads).map_err(of)?);
         }
     }
-    let taken = |hash| before.as_ref().filter(|before| !anew_here.contains(&hash) && !anew_on(card, before.since)).and_then(|before| before.has(hash));
-    let refused: &[u64] = if card.nvidia { &REFUSED } else { &[] };
+    let taken = |hash| before.as_ref().and_then(|before| before.taken(card, &anew_here, hash));
+    let refused = refused_on(card);
     make_of(containers, card, &taken, refused, work, out, threads, check, tell, &|hash, container| program(hash, container, behind.contains(&hash)))
 }
 
@@ -1160,7 +1208,7 @@ pub fn make_others<C: AsRef<[u8]> + Sync>(
     check: Check<'_>,
     tell: &dyn Fn(u64, u64),
 ) -> Result<Went, String> {
-    let refused: &[u64] = if card.nvidia { &REFUSED } else { &[] };
+    let refused = refused_on(card);
     let pixel = |container: &[u8]| guarded(|| native(container)).is_ok_and(|native| native.stage == HwStage::Ps);
     make_of(containers, card, &|_| None, refused, work, out, threads, check, tell, &|hash, container| {
         program(hash, container, card.nvidia && pixel(container))
@@ -1323,6 +1371,31 @@ fn make_of<C: AsRef<[u8]> + Sync>(
 mod tests {
     use super::*;
 
+    /// A whole pack of number 6 is there: a Radeon's programs are made again, and nobody else's. (`6697dff15287e544` and `39f0e9aeb156a61c` are among
+    /// those that differ most.)
+    #[test]
+    fn behind_a_pack_of_number_6_a_radeon_makes_all_anew_and_the_others_none() {
+        let hashes = [1, 0x6697_dff1_5287_e544, 0x39f0_e9ae_b156_a61c];
+        let radeons = [AMDS, Card { rdna2: true, ..AMDS }, Card { rdna3: true, ..AMDS }];
+        let others = [CARD, Card { nvidia: false, intel: true, ..CARD }, Card { nvidia: false, lanes: 16, ..CARD }];
+        for card in radeons.into_iter().chain(others) {
+            let at = Folder::new(&format!("number-6-{card}"));
+            let (work, old) = (at.0.join("work"), at.0.join("old.pack"));
+            std::fs::create_dir_all(&work).unwrap();
+            let mut pack = Pack::open(&work, card).unwrap();
+            hashes.iter().for_each(|&hash| pack.put(hash, &one(hash, Stage::Compute, b"as it was")).unwrap());
+            pack.finish(&old).unwrap();
+            // (Not by way of `make`: that says for the whole process which card it is.)
+            let taken = |since| {
+                let before = Before::open(&old, since).unwrap();
+                hashes.map(|hash| before.taken(card, &HashSet::new(), hash).is_some())
+            };
+            assert_eq!(taken(6), [!card.amd; 3], "{card}");
+            // What the program itself tells is made again for whoever it is.
+            assert!(Before::open(&old, 6).unwrap().taken(card, &HashSet::from([1]), 1).is_none());
+        }
+    }
+
     const CARD: Card = Card { nvidia: true, amd: false, rdna2: false, rdna3: false, intel: false, lanes: 32, mac: false, rays: true };
     const AMDS: Card = Card { nvidia: false, amd: true, lanes: 64, ..CARD };
 
@@ -1472,7 +1545,6 @@ mod tests {
 
     /// What a program binds that has two words of user data, a sampler of each kind and `b1`, and `b128` where `rooted`.
     fn binds(rooted: bool) -> Vec<u8> {
-        use leonida_native_shader::RootType;
         use leonida_native_shader::emit::{StaticSampler, UserData};
         let native = NativeProgram {
             stage: HwStage::Cs,
@@ -1670,7 +1742,8 @@ mod tests {
     #[test]
     fn a_radeon_alone_makes_all_anew_behind_an_old_pack() {
         for card in [CARD, AMDS, Card { rdna2: true, ..AMDS }, Card { rdna3: true, ..AMDS }, Card { nvidia: false, ..CARD }, Card { nvidia: false, intel: true, ..CARD }] {
-            assert_eq!([3, 4, 5, NOW].map(|since| anew_on(card, since)), [card.amd, card.amd, false, false], "{card}");
+            assert_eq!([3, 4, 5, NOW].map(|since| anew_on(card, since)), [card.amd, card.amd, card.amd, card.amd && NOW < 7], "{card}");
+            assert!(!anew_on(card, 7), "{card}: made once, not at every start");
         }
     }
 
@@ -1686,6 +1759,17 @@ mod tests {
     fn each_of_ours_that_traces_has_a_form_that_does_not() {
         let (tracing, fit) = ours::tracing();
         assert!(tracing == 64 && fit, "{tracing} trace");
+    }
+
+    /// The lamps' light on the picture was written for the registers of NVIDIA's cards: no other card's pack has it, and none of its forms is another.
+    #[test]
+    fn a_program_with_registers_alone_is_nvidias_alone() {
+        let hash = LAMPS;
+        assert!(ours::has_for(hash, true, false) && !ours::has_for(hash, false, false) && !ours::has_for(hash, false, true));
+        set_card(CARD);
+        assert!(ours::of(hash, HwStage::Ps).expect("the lamps' light").alone());
+        assert!(!ours::of(0xf0c9_1b4d_2578_f5bf, HwStage::Cs).expect("material masks replacement").alone());
+        assert!(emit::without_lean(|| ours::of(hash, HwStage::Ps).is_none()));
     }
 
     #[test]

@@ -88,22 +88,39 @@ float3 light_round(int2 pix, int2 last, uint kind, float z, float2 toDepth, floa
 {
     const float invZ = 1.0f / max(9.99999975e-06f, z);
     float4 sum = float4(own, 1.0f);
-    for (uint i = 0u; i < 9u; ++i)
+    [loop] for (uint i = 0u; i < 8u; i += 4u)
     {
-        const int2 at = pix + 2 * (int2(i % 3u, i / 3u) - 1);
-        if (i == 4u || any(at < 0) || any(at > last))
+        // Four of the eight at a time: one after the other each is waited for, and all together they take so many registers that it is slower again.
+        int2 at[4];
+        float depths[4];
+        uint flags[4];
+        float weights[4];
+        float3 lights[4];
+        uint k;
+        [unroll] for (k = 0u; k < 4u; ++k)
         {
-            continue;
+            const uint n = i + k + (i + k >= 4u ? 1u : 0u);
+            at[k] = pix + 2 * (int2(n % 3u, n / 3u) - 1);
+            depths[k] = depthTex.Load(int3(at[k], 0)).x;
+            flags[k] = gbufMatTex.Load(int3(at[k], 0)).y;
+            lights[k] = curDiffTex.Load(int3(at[k], 0)).xyz;
         }
-        const float depth = depthTex.Load(int3(at, 0)).x;
-        const uint flags = gbufMatTex.Load(int3(at, 0)).y;
-        const uint low = flags & 7u;
-        const uint its = (low & 3u) == 1u ? 1u : low == 2u ? 2u : (low == 3u || (flags & 64u) != 0u) ? 3u : 0u;
-        const float off = abs(toDepth.x / ((toDepth.y + 1.0f) - depth) - z) * invZ;
-        const float w = (depth != 0.0f && its == kind) ? 1.0f - saturate(20.0f * off) : 0.0f;
-        if (w > 0.0f)
+        bool some = false;
+        [unroll] for (k = 0u; k < 4u; ++k)
         {
-            sum += w * float4(light_pressed(max(curDiffTex.Load(int3(at, 0)).xyz * exposure, 0.0f)), 1.0f);
+            const uint low = flags[k] & 7u;
+            const uint its = (low & 3u) == 1u ? 1u : low == 2u ? 2u : (low == 3u || (flags[k] & 64u) != 0u) ? 3u : 0u;
+            const float off = abs(toDepth.x / ((toDepth.y + 1.0f) - depths[k]) - z) * invZ;
+            const bool within = and(and(at[k].x >= 0, at[k].y >= 0), and(at[k].x <= last.x, at[k].y <= last.y));
+            weights[k] = and(within, and(depths[k] != 0.0f, its == kind)) ? 1.0f - saturate(20.0f * off) : 0.0f;
+            some = or(some, weights[k] > 0.0f);
+        }
+        [branch] if (some)
+        {
+            [unroll] for (k = 0u; k < 4u; ++k)
+            {
+                sum = select(weights[k] > 0.0f, sum + weights[k] * float4(light_pressed(max(lights[k] * exposure, 0.0f)), 1.0f), sum);
+            }
         }
     }
     return sum.xyz / sum.w;
