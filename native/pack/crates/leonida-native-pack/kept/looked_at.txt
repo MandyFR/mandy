@@ -1,9 +1,9 @@
 # The converter without the entries of its tables by program (tests/released.rs), as it was when somebody last looked at what a change of it alters:
 # its digest, and how that was looked at. Then what each kind of card gets of it. Written by the test note_what_was_looked_at, but for the how.
-a2b17c68a418aa89 number 7 up to b38db6ebf8: a whole pack of number 6 and one of number 7 for nvidia-32 (the main one, not packed, not woven), 38,120 programs in each: 6 differ, the four named (one of them in both its stages) and one of ours, f0c91b4d2578f5bf; the other kinds of card were not compared
+3168630f52ce158e number 7 up to ae7d2b8df8 with the parts of the clean-up, the loops' own ends, the probes' loop and the sun's shadows for AMD's cards: whole packs made from nothing, by ae7d2b8df8 and with this, held against each other (the main ones, not packed, not woven): nvidia-32 (38,120 programs), intel-32 and other-32 (38,088 each): none differs; amd-64-later: 34,814 of 38,088 differ and 32 plain forms are new, and `anew_on` has all of a Radeon's made again; of amd-64-rdna2 and amd-64-rdna3 the new ones were made and validated, not held against ae7d2b8df8's. Before that, number 6 against number 7 up to b38db6ebf8 for nvidia-32: 6 differ, the four named (one of them in both its stages) and one of ours, f0c91b4d2578f5bf
 nvidia-32 682839769583cd8c nvidia lean waves-of-32 rays mesh-rows-unknown
-amd-64-rdna2 94d2795928258ec7 amd rays
-amd-64-rdna3 94d2795928258ec7 amd rays helper-at-entry
-amd-64-later 94d2795928258ec7 amd rays fog-translated fog-exact whole-waves
+amd-64-rdna2 682839769583cd8c amd rays
+amd-64-rdna3 682839769583cd8c amd rays helper-at-entry
+amd-64-later 682839769583cd8c amd rays fog-translated fog-exact whole-waves
 intel-32 94d2795928258ec7 waves-of-32 rays sparing-barycentrics joined-additions
 other-32 94d2795928258ec7 waves-of-32 rays sparing-barycentrics

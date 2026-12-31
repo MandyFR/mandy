@@ -297,7 +297,7 @@ Each part is exact: no float is folded, joined or reordered on the word of the `
 * Every view keeps its bound, in the lists of the tables as in the title's heap: RX 7000 cards were lost at reads past the heap's end (`emit/shader.rs`, `VIEW_LIMIT`).
 
 What `emit::set_radeon` asks for stays behind every part: a handle that says its place differs between the lanes goes on saying so, a view that differs and one that does not keep a
-place each, and no branch is on a negated condition. The tests of `opt/lean/waves.rs` run random programs as waves of 32 and of 64 lanes, and each lane stores what it did.
+place each, and no branch is on a negated condition. The tests of `opt/lean/waves_tests.rs` run random programs as waves of 32 and of 64 lanes, and each lane stores what it did.
 No Radeon was at hand: what it is worth in a frame is not known.
 
 ## What an AMD compiler has no register for

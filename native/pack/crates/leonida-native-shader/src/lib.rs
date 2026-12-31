@@ -153,7 +153,7 @@ pub fn aux_sources() -> &'static [&'static str] {
     &[
         include_str!("emit/bitcode/opt/guards/tests.rs"),
         include_str!("emit/bitcode/opt/lean/tests.rs"),
-        include_str!("emit/bitcode/opt/lean/waves.rs"),
+        include_str!("emit/bitcode/opt/lean/waves_tests.rs"),
         include_str!("emit/bitcode/opt/more/tests.rs"),
         include_str!("emit/bitcode/weave/tests.rs"),
         include_str!("emit/buffer_tests.rs"),

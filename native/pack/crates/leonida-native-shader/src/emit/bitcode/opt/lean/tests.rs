@@ -43,7 +43,7 @@ fn random_programs_store_what_they_did() {
     assert!(changed > 1000, "{changed} programs changed");
 }
 
-/// The same of the parts of it an AMD card gets, on waves of 64 lanes (`waves.rs` has programs whose lanes part and ask each other).
+/// The same of the parts of it an AMD card gets, on waves of 64 lanes (`waves_tests.rs` has programs whose lanes part and ask each other).
 #[test]
 fn random_programs_store_what_they_did_behind_an_amd_cards_parts() {
     use crate::emit::{Radeon, TEST_RADEON, lower::TEST_HOST_WAVE32};

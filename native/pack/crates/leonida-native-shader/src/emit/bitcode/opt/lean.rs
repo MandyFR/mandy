@@ -72,7 +72,7 @@ mod parts;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod waves;
+mod waves_tests;
 
 const PROMOTED_SRV_BASE: u8 = 128;
 
