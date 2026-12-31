@@ -61,6 +61,7 @@ const SCOPED: &[&str] = &[
 const AUX: &[&str] = &[
     "emit/bitcode/opt/guards/tests.rs",
     "emit/bitcode/opt/lean/tests.rs",
+    "emit/bitcode/opt/lean/waves.rs",
     "emit/bitcode/opt/more/tests.rs",
     "emit/bitcode/weave/tests.rs",
     "emit/buffer_tests.rs",

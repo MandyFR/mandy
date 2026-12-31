@@ -80,6 +80,14 @@ const TRANSLATED: [u64; 23] = [
 /// `LEONIDA_NATIVE_SHADER_FOG_TRANSLATED=0` has ours again.)
 pub(crate) const TRANSLATED_LATER: [u64; 1] = [0x7c14_19b5_888b_6d38];
 
+/// Programs of which every AMD card's pack takes the plain translation: the sun's shadows from its maps, tile by tile.
+///
+/// Ours is the console's program written anew for NVIDIA's compiler, and has nothing the translation lacks. AMD's compiler makes half as many instructions of
+/// the translation, with half the registers, and it was the faster one wherever an earlier port timed the two on a Radeon; the usual engine has it there
+/// too. The sun's traced shadows are not here: ours cut the leaves out of their cards (`sun_uv_alpha.hlsli`), which the translations do not.
+/// (`LEONIDA_NATIVE_SHADER_SUN_TRANSLATED=0` has ours again.)
+pub(crate) const TRANSLATED_AMD: [u64; 1] = [0x191e_caed_66ee_a3b1];
+
 fn name(stage: HwStage) -> &'static str {
     match stage {
         HwStage::Vs => "vertex",
@@ -97,7 +105,7 @@ pub(crate) fn of(hash: u64, stage: HwStage) -> Option<&'static Ours> {
 
 /// Whether one of ours stands for program `hash` in this card's pack.
 pub(crate) fn has(hash: u64) -> bool {
-    has_for(hash, emit::lean(), emit::fog_translated())
+    has_for(hash, emit::lean(), emit::fog_translated()) && !(emit::sun_translated() && TRANSLATED_AMD.contains(&hash))
 }
 
 /// [`has`] for a card of NVIDIA's (`lean`), one with that program of the fog translated (`later`, [`emit::fog_translated`]), or any other.

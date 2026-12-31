@@ -89,6 +89,7 @@ What `bindings.rs` of `crates/leonida-native-pack` bridges:
    Intel's builds have fast floats, so there the file looks at the ends of a ray too. The packs of all other kinds have the 64 as they were, byte for byte.
    For AMD's cards all of ours are compiled without the `fast` flag as well (`-Gis`), as in the usual engine
    (`LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS=0`: as they are for the others).
+   On AMD's cards the program of the sun's shadows from its maps is the translation too (`LEONIDA_NATIVE_SHADER_SUN_TRANSLATED=0`: ours).
    In `amd-64-later` one program of the fog is the translation in place of ours (`LEONIDA_NATIVE_SHADER_FOG_TRANSLATED=0`: ours).
    Of the 28 that count in the game's buffers of a format 21 did so by raw atomics; for Intel's cards under Windows each is compiled with `TYPED_COUNTS`
    too, which counts through the typed view (`heap_atomics.hlsli`): with every ray, with sound rays alone and without rays
@@ -272,12 +273,41 @@ in width. A light missing from a tile it reaches is a dark triangle there. The e
 **What a new version costs.** `make` takes the pack of the version before (`--before`), and only what has changed is converted. Version 4 of the last
 release was for NVIDIA's cards alone; the next one (5 there, 4 elsewhere) changes some sixty programs for everybody.
 
+## The clean-up on AMD's cards
+
+NVIDIA's programs get a clean-up of their own behind the usual one (`emit::set_lean`, `opt/lean.rs`). AMD's get parts of it (`emit::set_lean_parts`, `opt/lean/parts.rs`), each with a
+switch: `LEONIDA_NATIVE_SHADER_LEAN_` and the word below, `0` off, `1` on. `render.pack` for another card comes out byte for byte as before.
+
+| Part | What it does | Instructions, `amd-64-later` |
+| --- | --- | --- |
+| `BOUNDS` | reads of one raw view share the bound of their addresses, and sums that cannot wrap are not asked whether they did | -2.5 % |
+| `VALUES` | whole numbers, tests, selects and blocks are folded, made once, simplified | -5.4 % |
+| `GUARDS` | a select whose every reader wants one side is that side | -0.1 % |
+| `READS` | reads of one place are made once, reads of neighbours together; a constant buffer's row is read once | -0.5 % (reads of constants in compute programs -15 %) |
+| `WAVES` | votes, counts of lanes and first-lane reads in their shortest form | -0.6 % |
+| all of them | | -7.8 %, selects -20 %, bytes -4.9 % |
+
+Each part is exact: no float is folded, joined or reordered on the word of the `fast` flag. Off, and why:
+
+* `REPEATED_TESTS` (-0.4 %): two branches in a row on one condition become one. That takes away the place between them where the lanes come together, and programs whose lanes
+  hand each other things through the group's memory may count on it.
+* The rule that 0 times anything is 0 (`LEONIDA_NATIVE_CLASS_CONE=1`, -4.1 %): what a program computes is followed through all of it, but what it reads from memory is taken
+  for finite, and nothing makes it so.
+* What the other cards' clean-up does besides is named with its reason at the top of `opt/lean/parts.rs`.
+* Every view keeps its bound, in the lists of the tables as in the title's heap: RX 7000 cards were lost at reads past the heap's end (`emit/shader.rs`, `VIEW_LIMIT`).
+
+What `emit::set_radeon` asks for stays behind every part: a handle that says its place differs between the lanes goes on saying so, a view that differs and one that does not keep a
+place each, and no branch is on a negated condition. The tests of `opt/lean/waves.rs` run random programs as waves of 32 and of 64 lanes, and each lane stores what it did.
+No Radeon was at hand: what it is worth in a frame is not known.
+
 ## Programs a driver refuses (NVIDIA, version 4)
 
 Some older drivers refuse the 32 forms of the pass that gathers the light of lamps (`REFUSED` in `leonida-native-pack`), on RTX 30 and 40 cards alone: 0x8007000E, which is Windows' word for
 no memory, after a fifth of a second. In 69 starts with such a card and driver whose logs were looked at, 65 had exactly these 32 refused; in the others they were not asked for, as
 far as can be told. RTX 50 cards with the same drivers take them, and so do newer drivers. The same drivers take the programs from an earlier port's classic way, whose converter does not
 run the clean-up that the pack's programs get (`emit::set_lean`). Which of its steps it is was not found out: no such card was at hand.
+
+AMD's packs have the 32 twice as well since their programs get parts of that clean-up (`refused_on`). No Radeon was seen to refuse one.
 
 So the pack has these programs twice: as they are, and as form 3 without that clean-up (`emit::without_lean`), with the same bindings. The renderer takes the second when the driver
 refuses the first (PC_RENDER.md, "When the driver's compiler crashes").

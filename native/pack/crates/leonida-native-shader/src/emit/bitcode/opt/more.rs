@@ -275,6 +275,53 @@ impl Module {
         }
     }
 
+    /// The bound of each place in the view heap that is opened ([`Self::umin_limit`]), or the place itself where the code names it.
+    #[cfg(test)]
+    pub(crate) fn bounds_of_views(&self) -> Vec<Option<u64>> {
+        let reached = self.reached();
+        let all = self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]).flat_map(|(_, b)| &b.body);
+        all.filter_map(|&i| match &self.insts[i as usize].op {
+            Op::Call(f, args) if self.funcs[*f as usize].name == "dx.op.createHandleFromHeap" && self.int_value(args[2]) == Some(0) => Some(args[1]),
+            _ => None,
+        })
+        .map(|place| self.int_k(place).map(|k| k.1).or_else(|| Some(self.umin_limit(self.op_of(place)?)?.1)))
+        .collect()
+    }
+
+    /// What is done to the word a program opens a view or a sampler (`sampler`) at, from the word on, for the first that is opened: a mask (`&`) or a bound (`<=`).
+    #[cfg(test)]
+    pub(crate) fn way_to_a_view(&self, sampler: bool) -> Vec<(&'static str, u64)> {
+        let reached = self.reached();
+        let all = self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]).flat_map(|(_, b)| &b.body);
+        let mut place = all
+            .filter_map(|&i| match &self.insts[i as usize].op {
+                Op::Call(f, args) if self.funcs[*f as usize].name == "dx.op.createHandleFromHeap" && (self.int_value(args[2]) != Some(0)) == sampler => Some(args[1]),
+                _ => None,
+            })
+            .next()
+            .expect("a view");
+        let mut way = Vec::new();
+        while let Some(op) = self.op_of(place) {
+            place = match op {
+                Op::Bin(Bin::And, x, k) if self.int_k(*k).is_some() => {
+                    way.push(("&", self.int_k(*k).expect("a number").1));
+                    *x
+                }
+                Op::Bin(Bin::Add | Bin::LShr, x, _) | Op::Cast(_, x) | Op::Extract(x, _) => *x,
+                Op::Call(f, args) if self.funcs[*f as usize].name.starts_with("dx.op.waveReadLaneFirst.") => args[1],
+                op => match self.umin_limit(op) {
+                    Some((x, limit)) => {
+                        way.push(("<=", limit));
+                        x
+                    }
+                    None => break,
+                },
+            };
+        }
+        way.reverse();
+        way
+    }
+
     /// How many `discard`s the reachable code has.
     #[cfg(test)]
     pub(crate) fn kills(&self) -> usize {

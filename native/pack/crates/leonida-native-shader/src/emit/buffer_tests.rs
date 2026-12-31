@@ -3263,6 +3263,37 @@ pub(super) mod gpu {
         }
     }
 
+    /// Every view a program opens on an AMD card has the bound of the heap, and one it picks itself that of the title's slots, whichever parts of the
+    /// clean-up it gets: cards were lost at reads past the heap's end.
+    #[test]
+    fn an_amd_cards_programs_bound_their_views_with_every_part_of_the_clean_up_on() {
+        use super::super::shader::{TEST_VIEW_LIMITS, bounds_of_views};
+        use super::super::{Radeon, TEST_LEAN_PARTS, TEST_RADEON, lean_part, lower::TEST_HOST_WAVE32};
+        const LAST: u32 = 999_999;
+        const TITLE: u32 = 606_782;
+        let bounds = |parts: u32, heap: bool| {
+            TEST_VIEW_LIMITS.set(Some((LAST, TITLE)));
+            TEST_RADEON.set(Some(Radeon::Later));
+            TEST_HOST_WAVE32.set(Some(false));
+            TEST_LEAN_PARTS.set(Some(parts));
+            let bounds = bounds_of_views(|| {
+                atomic_ops(0x32, heap);
+            });
+            TEST_VIEW_LIMITS.set(None);
+            TEST_RADEON.set(None);
+            TEST_HOST_WAVE32.set(None);
+            TEST_LEAN_PARTS.set(None);
+            bounds
+        };
+        for parts in (0..7).map(|n| 1 << n).chain([0, lean_part::RADEON, u32::MAX]) {
+            for heap in [false, true] {
+                let bounds = bounds(parts, heap);
+                assert!(!bounds.is_empty() && bounds.iter().all(|b| b.is_some_and(|b| b <= u64::from(LAST))), "parts {parts:#x}: {bounds:?}");
+                assert_eq!(bounds.contains(&Some(u64::from(TITLE))), heap, "parts {parts:#x}: {bounds:?}");
+            }
+        }
+    }
+
     /// Atomics through the table's view while the program also reads that view by its format: where the caller asks for it, as through a view
     /// picked from the heap; elsewhere, and without such a read, raw alone.
     #[test]

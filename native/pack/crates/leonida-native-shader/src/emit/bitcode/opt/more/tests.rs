@@ -531,10 +531,14 @@ fn every_extra_pass_leaves_what_random_programs_store() {
             .collect();
         let expected: Vec<_> = inputs.iter().map(|i| run(&plain, i)).collect();
         for &passes in &sets {
+            // (A program that does not ask for waves of 32 too: AMD's run as 64 lanes.)
+            let mut wide = random_program(seed);
+            wide.optimise_in(passes, false);
             let mut m = random_program(seed);
             m.optimise_in(passes, true);
             for (i, want) in inputs.iter().zip(&expected) {
                 assert_eq!(&run(&m, i), want, "seed {seed}, passes {passes:#x}");
+                assert_eq!(&run(&wide, i), want, "seed {seed}, passes {passes:#x}, 64 lanes");
             }
             m.single_latches();
             let bytes = m.write();

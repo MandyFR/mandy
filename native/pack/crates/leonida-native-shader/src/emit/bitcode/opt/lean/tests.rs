@@ -43,6 +43,35 @@ fn random_programs_store_what_they_did() {
     assert!(changed > 1000, "{changed} programs changed");
 }
 
+/// The same of the parts of it an AMD card gets, on waves of 64 lanes (`waves.rs` has programs whose lanes part and ask each other).
+#[test]
+fn random_programs_store_what_they_did_behind_an_amd_cards_parts() {
+    use crate::emit::{Radeon, TEST_RADEON, lower::TEST_HOST_WAVE32};
+    (TEST_RADEON.set(Some(Radeon::Later)), TEST_HOST_WAVE32.set(Some(false)));
+    let mut changed = 0;
+    for seed in 1..=600u64 {
+        let plain = random_program(seed);
+        let inputs = [0u32, 1, u32::MAX, seed as u32].map(|n| (0..7u32).map(|i| n.wrapping_mul(0x9E37_79B9).rotate_left(i * 5) ^ i).collect::<Vec<_>>());
+        for before in [0, super::super::DEFAULT | super::super::MORE | super::super::GUARDS] {
+            let mut m = random_program(seed);
+            m.set_no_helper_lanes(seed % 2 == 0);
+            if before != 0 {
+                m.optimise_in(before, false);
+            }
+            m.single_latches();
+            let was = m.write();
+            m.optimise_lean_parts(u32::MAX);
+            for i in &inputs {
+                assert_eq!(run(&m, i), run(&plain, i), "seed {seed}, behind {before:#x}");
+            }
+            m.single_latches();
+            changed += usize::from(m.write() != was);
+        }
+    }
+    (TEST_RADEON.set(None), TEST_HOST_WAVE32.set(None));
+    assert!(changed > 600, "{changed} programs changed");
+}
+
 /// `a * b` with the legacy rule as the lowering writes it, stored; the module afterwards.
 fn product(make: impl Fn(&mut Shader, usize, [V; 2]) -> [V; 2]) -> (Shader, usize) {
     let mut s = Shader::new(false);

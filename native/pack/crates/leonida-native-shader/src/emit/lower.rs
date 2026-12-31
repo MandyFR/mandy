@@ -3181,6 +3181,10 @@ pub(super) fn reads_quad_behind_a_kill(p: &Program) -> bool {
 /// Whether the host's widest wave has 64 lanes (AMD): a console wave64 program then runs one
 /// console wave to one host wave, and none of the forms for two host waves apply.
 pub fn host_uses_wave64() -> bool {
+    #[cfg(test)]
+    if let Some(wave32) = TEST_HOST_WAVE32.get() {
+        return !wave32;
+    }
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) >= 64
 }
 
