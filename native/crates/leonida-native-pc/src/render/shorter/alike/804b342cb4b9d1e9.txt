@@ -1,0 +1,116 @@
+# The tiles of a picture of 512 x 256, from the third on; every second pixel, each another surface.
+each u0
+rounds 24
+again 8
+first 2
+dispatch 510 1 1
+size s3 256
+s3 u 0 0xffffffff
+s3 @6 = 0
+b133 = 0
+b133 @0 = 3
+size u0 4096
+u0 = 0
+u0 @0+4*512 bits 0 9 mod 32 1 0
+u0 @0+4*512 bits 9 8 div 32 1 0
+u0 @0+4*512 bits 16 16 one 0 8 4 0x2000 12 0x2008 12 8
+size u1 512 256
+u1 = 7.0
+size u2 512 256
+u2 = 7.0
+# The picture's size and the way from it to space; the frame.
+t129 f 0 1
+t129 @2 = 0.1 0.001 1.0 0.0  0.0 0.0 0.56 0.0  0.0 0.0 -1.0
+t129 @17 = 512.0 256.0 0.001953125 0.00390625
+t130 u 0 100
+t128 f -1 1
+t128 @68 one 0.48 -0.48 0.1
+t128 @69 one -0.8 -0.36
+t128 @70 one 0.36 -0.5
+t131 f 0 1
+t131 @145 = 0.9 0.05
+# The camera, the march.
+b128 f 0 1
+b128 @0 = 1.0 0.0 0.0 1.0  0.0 1.0 0.0 0.56  0.0 0.0 1.0 0.0  3.0 4.0 5.0 0.001  0.001 0.002
+b128 @22 f 0 0.2
+b128 @24 = 0.02 1.06 0.8 0.002  0.05 0.1 0.1
+b128 @38 = 0.9 0.05
+b128 @45 = 0.01 1.04
+b128 @60 = 1.1 0.1 1.05
+b128 @63 one 0 4 16 20 32 36 48 512 516 528 544 548
+b128 @64 = 2.0 40.0 1.2 0.1
+b128 @68 = 0.7 0.6
+b128 @70 one 0 2
+b128 @74 one 0 1
+b128 @124 = 1.0 0.0 0.0 0.0  0.0 1.7857 0.0 0.0  0.0 0.0 -1.001 -1.0  0.0 0.0 -0.1 0.0
+b129 f 0 1
+b129 @90 = 0.0 0.0
+b129 @94 = 0.0 0.0
+b129 @98 = -1.001 -1.0
+b129 @102 = -0.1 0.0
+b130 f 0 1
+b130 @132 = 0.02 0.0 0.0 0.4  0.0 0.0 0.02 0.5  0.0 0.1 0.0 0.3
+b131 f 0 1
+b131 @15 = 3.0
+b131 @20 = 2.0 0.4 1.5
+b132 = 0
+b132 @134 = 601
+wrong b132 134 602
+# What is marched: some of it behind marked by a negative depth.
+kind h601 2D
+one h601
+size h601 512 256
+h601 f 0.9 1.0
+h601 @0+7 f -1.0 -0.9
+kind h602 2D
+one h602
+size h602 512 256
+h602 f 0.2 0.9
+# Skins, hair, materials.
+size s0 32768
+s0 u 0 0xffffffff
+size s1 16384
+s1 f -1 1
+size s2 786432
+s2 u 0 0xffffffff
+s2 @3+12 bits 16 16 u 0 4095
+size s4 512 256
+one s4
+s4 u 0 0xffff
+size s5 256 128
+one s5
+s5 f 0.90 0.999
+size s6 512 256
+one s6
+s6 f 0.90 0.999
+size s7 512 256
+one s7
+s7 f 0.90 0.999
+s8 f 0 1
+size s8 64 64
+mips s8 2
+size s9 64 64 1
+s9 f 0 1
+size s10 16384
+s10 u 0 0xffffffff
+size s11 64 64
+s11 f 0 1
+size s12 512 256
+s12 u 0 255
+size s13 512 256
+s13 f 0 1
+size s14 512 256
+s14 f 0 1
+s14 @3+4 one 0 0.03 0.5 1.0
+size s15 512 256
+s15 f 0 1
+size s16 512 256
+s16 f 0 1
+size s17 512 256
+s17 f 0 1
+s17 @0+4 one 0 1.0 1.0 0.5
+size s18 512 256
+s18 f 0 1
+s18 @2+4 one 0 0.3 1.0 0.01
+s18 @3+4 one 0 1.0
+edges s6 s5 h601 s14

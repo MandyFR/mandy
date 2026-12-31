@@ -1,0 +1,19 @@
+# More tiles than a group has, from the second group on; the last has none.
+each
+rounds 8
+again 4
+first 1
+dispatch 3 1 1
+root 2 0 1
+b128 = 0
+b128 @45 one 128 64
+b128 @198+4*8 one 150 170 129
+size s0 8192
+s0 = 0xffffffff
+s0 @0+4 one 0 0 0 1 31 32 33 64 500 1000 4000
+u0 u 0 100
+size u1 800000
+u1 = 0x77777777
+sorted u1
+size u2 8192
+u2 = 0x77777777
