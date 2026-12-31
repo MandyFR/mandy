@@ -124,6 +124,12 @@ pub(super) fn part() -> Option<f32> {
     (wish.who != Who::Own).then(|| f32::from_bits(wish.part))
 }
 
+/// The same where DLSS makes the picture.
+pub(super) fn by_dlss() -> Option<f32> {
+    let wish = asked();
+    (wish.who == Who::Dlss).then(|| f32::from_bits(wish.part))
+}
+
 impl std::fmt::Display for Choice {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "{}, the engine draws {:.3} of the output's width and height", self.who.name(), f32::from_bits(self.part))

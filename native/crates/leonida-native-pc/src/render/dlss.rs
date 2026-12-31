@@ -552,6 +552,12 @@ fn given(model: u32, card: Arch, quality: i32) -> u32 {
     if model == OURS { preset_for(card, quality) } else { model }
 }
 
+/// Whether the model for a picture drawn at this part of the output's width is J or K, which keep the grain of textures where M averages it.
+pub(super) fn keeps_grain(part: f32) -> bool {
+    let output = [3840u32, 2160];
+    TAKEN_BY.contains(&given(MODEL.load(Relaxed), mfg::arch(), quality(output.map(|of| (of as f32 * part).round() as u32), output)))
+}
+
 /// Tells the library the model for a feature of this quality; which it is.
 fn tell(map: Map, model: u32, card: Arch, quality: i32) -> u32 {
     let given = given(model, card, quality);
