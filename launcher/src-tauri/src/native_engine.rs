@@ -133,7 +133,7 @@ fn waits(dir: &Path) -> bool {
     FILES.iter().all(|file| dir.join(SHIPPED_IN).join(file).is_file())
 }
 
-fn folder(config: &Config) -> Option<PathBuf> {
+pub(crate) fn folder(config: &Config) -> Option<PathBuf> {
     let cache = process::run_cache_dir(config);
     (!cache.as_os_str().is_empty()).then(|| cache.join(FOLDER))
 }

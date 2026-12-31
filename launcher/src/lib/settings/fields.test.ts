@@ -41,6 +41,7 @@ describe('LAUNCH_FIELDS (legacy launchFields)', () => {
     expect(field('displayMode')).toMatchObject({ control: 'segmented', choices: ['default', 'borderless', 'windowed'] })
     expect(accepted('display_mode').sort()).toEqual([...field('displayMode').choices!].sort())
     expect(accepted('total_frame_rate').sort()).toEqual([...field('totalFrameRate').choices!].sort())
+    expect(accepted('textures_ahead').sort()).toEqual([...field('texturesAhead').choices!].sort())
     const workers = /const WORKERS: [^=]*= (\d+)\.\.=(\d+);/.exec(config)!
     const [from, to] = [Number(workers[1]), Number(workers[2])]
     expect(field('subrenderWorkers').choices).toEqual(Array.from({ length: to - from + 1 }, (_, i) => String(from + i)))

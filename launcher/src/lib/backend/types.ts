@@ -97,6 +97,8 @@ export interface LaunchOptions {
   /** The game's recording threads, 5 to 8. */
   subrenderWorkers: number
   dstorageCacheGb: number | null
+  /** The textures a button makes ready ahead for the native engine: `no`, `large` or `all`. */
+  texturesAhead: string
   useMfgUnlocker: boolean
   mfgUnlocker: string
   /** `default` (nothing passed: the game keeps its own choice, F1 or Alt+Enter), `borderless` or `windowed`. */
@@ -230,6 +232,26 @@ export interface NativeEngine {
   made: number
   /** The folder with the copies of the saves it makes before it has them. */
   copies: string
+}
+
+/** The textures made ready ahead for the native engine (textures.rs); `textures-progress` events too. */
+export interface TexturesAhead {
+  /** They can be made here: the engine is there, on Windows. */
+  there: boolean
+  /** The bytes there are, with those a game kept as it was played. */
+  made: number
+  /** `C:`, and the bytes free there; null when it does not say. */
+  drive: string
+  free: number | null
+  running: boolean
+  /** So many of so many textures, and about so many seconds more; all 0 until it is known. */
+  done: number
+  of: number
+  left: number
+  /** These are all there. */
+  ready: 'large' | 'all' | null
+  /** Why the last one ended early: `game`, `room`, or the engine's own words; null after a pause. */
+  why: string | null
 }
 
 export interface Bootstrap {
