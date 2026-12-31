@@ -6,8 +6,10 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::LazyLock,
 };
 
+use regex::Regex;
 use serde::Serialize;
 
 use crate::{config::Config, process, report_log::time_of, stats::PrepareState};
@@ -228,39 +230,165 @@ pub fn fault(code: Option<i32>, why: &str) -> Option<String> {
     Some(format!("unhandled exception {:#010x} at {at}", code? as u32))
 }
 
-/// What its game wrote of its crash: the line of it with what the title said last, and the calls on the way there.
+/// What its game wrote of its crash that a report may have: where it was and what it read or wrote there, what was in the
+/// registers, and the calls on the way there. The file has more, words of the game's memory and what the game said: that
+/// stays in it, for each line here is taken by what it has to be, and a module by its file's name alone.
 #[derive(Debug, Default, PartialEq)]
 pub struct Crash {
-    pub fault: Vec<String>,
+    pub fault: String,
+    /// Where it was, as in `fault`.
+    place: String,
+    pub registers: Vec<String>,
     pub frames: Vec<String>,
+    /// What the game said last, 24 lines at the most, the oldest first, and then what the exception says: for the player's screen (the first)
+    /// and to choose an advice by, and never in a log or a report.
+    pub words: Vec<String>,
 }
 
-/// The last crash in its `native-crashes.log`, of a game that began at `since` (seconds since 1970) or later: leonida.exe hands on where it was, and no more.
-pub fn last_crash(config: &Config, since: u64) -> Option<Crash> {
-    let bytes = fs::read(config.paths.data_dir.join("7952987A/native-crashes.log")).ok()?;
-    let end = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(256 << 10)..]).into_owned();
-    crash_in(&end, since)
-}
-
-/// Each entry begins with `unix time <seconds>, process <number>` (`native/crates/leonida-native-loader/src/crash.rs`).
-fn crash_in(log: &str, since: u64) -> Option<Crash> {
-    const BEGINS: &str = "unix time ";
-    let entry = &log[log.rfind(&format!("\n{BEGINS}")).map_or(0, |at| at + 1)..];
-    let time: u64 = entry.strip_prefix(BEGINS)?.split_once(',')?.0.parse().ok()?;
-    if time < since {
-        return None;
+impl Crash {
+    /// Its lines for a report in their order, 43 at the most.
+    pub fn told(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(&self.fault).chain(&self.registers).chain(&self.frames).map(String::as_str)
     }
-    let mut crash = Crash::default();
-    for line in entry.lines().map(str::trim) {
-        if let Some(at) = line.find("unhandled exception 0x").filter(|_| crash.fault.is_empty()) {
-            crash.fault.push(line[at..].to_owned());
-        } else if !crash.fault.is_empty() && crash.fault.len() < 4 && line.to_ascii_lowercase().starts_with("title said:") {
-            crash.fault.push(line.to_owned());
-        } else if line.starts_with('#') && crash.frames.len() < 40 {
-            crash.frames.push(line.to_owned());
+}
+
+fn crash_log(config: &Config) -> PathBuf {
+    config.paths.data_dir.join("7952987A/native-crashes.log")
+}
+
+/// How long its `native-crashes.log` is, which every game adds to: asked before a game starts, for [`last_crash`].
+pub fn crashes_written(config: &Config) -> u64 {
+    fs::metadata(crash_log(config)).map_or(0, |file| file.len())
+}
+
+/// What the log says where a crash was written down and none matches how the game ended.
+const ANOTHER: &str = "The native engine wrote a crash down, but none that matches how this game ended: its registers and calls are left out.";
+
+/// The crash of a game before whose start [`crashes_written`] said `before`. leonida.exe hands on where it was, and no more: that line of it (`told`, a
+/// [`fault`]) or, where it knew no place, the exit code says which crash it is. Where one was written down and
+/// none fits, [`ANOTHER`] is to be said: its lines are not left out without a word.
+pub fn last_crash(config: &Config, before: u64, told: Option<&str>, code: Option<i32>) -> Option<Result<Crash, &'static str>> {
+    let bytes = fs::read(crash_log(config)).ok()?;
+    // (A file that is shorter now was thrown away since, and is all of this game.)
+    let new = usize::try_from(before).ok().and_then(|before| bytes.get(before..)).unwrap_or(&bytes);
+    let crashes = crashes_in(&String::from_utf8_lossy(&new[new.len().saturating_sub(256 << 10)..]));
+    let another = (!crashes.is_empty()).then_some(Err(ANOTHER));
+    let fits = |crash: &Crash| match told {
+        Some(told) => happened_at(told, crash),
+        None => code.is_some_and(|code| crash.fault.starts_with(&format!("unhandled exception {:#010x} ", code as u32))),
+    };
+    crashes.into_iter().find(fits).map(Ok).or(another)
+}
+
+/// Whether `told`, a line on an exception, names the place of `crash`. (After a stop, `int3`, the thread may be said to stand behind it.)
+fn happened_at(told: &str, crash: &Crash) -> bool {
+    let Some(at) = told.split_once(" at ").and_then(|(_, at)| place(at.trim())) else { return false };
+    let before = || {
+        let (module, number) = at.rsplit_once("0x")?;
+        Some(format!("{module}{:#x}", u64::from_str_radix(number, 16).ok()?.checked_sub(1)?))
+    };
+    at == crash.place || crash.fault.starts_with("unhandled exception 0x80000003 ") && before().as_ref() == Some(&crash.place)
+}
+
+/// All the crashes there are, in their order: a game can begin anew, and its threads can crash together. (Each entry begins with
+/// `unix time <seconds>, process <number>`: `native/crates/leonida-native-loader/src/crash.rs`.)
+pub(crate) fn crashes_in(log: &str) -> Vec<Crash> {
+    let mut found: Vec<(&str, Crash)> = Vec::new();
+    // Whether the lines are those of the last one found, and whether its process had crashed before: then the calls of the other may come first.
+    let (mut process, mut its, mut mixed, mut heard) = ("", false, false, 0);
+    // (A line without its end was cut off, and a number in it would be another.)
+    for line in log.split_inclusive('\n').filter_map(|line| line.strip_suffix('\n')).map(str::trim) {
+        if let Some(begins) = line.strip_prefix("unix time ") {
+            (process, its) = (begins.split_once(", process ").map_or("", |(_, process)| process), false);
+        } else if let Some(crash) = exception(line) {
+            (its, mixed, heard) = (true, found.iter().any(|(of, _)| *of == process), 0);
+            found.push((process, crash));
+        } else if let Some((_, crash)) = found.last_mut().filter(|_| its) {
+            if line.is_empty() {
+                // (An entry ends so. Before this one has its calls, it may be the end of the other's.)
+                its = crash.frames.is_empty();
+            } else if is_registers(line) && crash.registers.len() < 2 {
+                crash.registers.push(line.to_owned());
+            } else if let Some((at, frame)) = call(line, crash.frames.len()) {
+                if !mixed || !crash.frames.is_empty() || at == crash.place {
+                    crash.frames.push(frame);
+                }
+            } else if let Some(said) = line.strip_prefix("title said:").map(str::trim).filter(|said| heard < 24 && !said.is_empty()) {
+                crash.words.insert(heard, said.to_owned());
+                heard += 1;
+            }
         }
     }
-    (!crash.fault.is_empty()).then_some(crash)
+    found.into_iter().map(|(_, crash)| crash).collect()
+}
+
+/// `mandy: unhandled exception <code> at <place> (<more>)`; what the exception says goes to the words.
+fn exception(line: &str) -> Option<Crash> {
+    static LINE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^mandy: (unhandled exception 0x[0-9a-f]{8}) at (.*?0x[0-9a-f]{1,16})(?: \((.*))?$").unwrap());
+    let found = LINE.captures(line)?;
+    let more = found.get(3).map_or("", |more| more.as_str());
+    let more = more.strip_suffix(')').unwrap_or(more);
+    let words = more.strip_prefix("C++ ").and_then(|thrown| thrown.split_once(": ")).map(|(_, words)| words.trim_end_matches(" thrown").to_owned());
+    let more = more_of_it(more).map_or_else(String::new, |more| format!(" ({more})"));
+    let place = place(&found[2])?;
+    Some(Crash { fault: format!("{} at {place}{more}", &found[1]), place, words: words.into_iter().collect(), ..Crash::default() })
+}
+
+/// What Windows says of memory (`memory_at` there).
+const MEMORY: [&str; 12] = [
+    "nothing mapped there", "reserved, never committed", "a guard page", "outside the address space", "no access", "read-only", "read-write",
+    "copy-on-write", "execute-only", "read-execute", "read-write-execute", "copy-on-write, executable",
+];
+
+/// What was read or written, or what was thrown: a number, or the C++ library's own name for it. Not what an exception
+/// says, nor another name, nor the code there: those are the game's.
+fn more_of_it(more: &str) -> Option<String> {
+    if let Some(thrown) = more.strip_prefix("C++ ") {
+        let what = thrown.split_once(": ").map_or_else(|| thrown.strip_suffix(" thrown"), |(what, _)| Some(what))?;
+        let number = what.split_once(" = ").is_some_and(|(kind, value)| matches!(kind, ".H" | ".I" | ".J" | ".K") && is_number(value));
+        let plain = |name: &str| name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'@'));
+        let library = what.strip_prefix(".?A").is_some_and(|name| name.ends_with("@std@@") && plain(name));
+        return (number || library).then(|| format!("C++ {what} thrown"));
+    }
+    let (kind, rest) = more.split_once(' ').filter(|(kind, _)| matches!(*kind, "read" | "write" | "execute"))?;
+    let (address, memory) = rest.split_once(": ").filter(|(address, _)| is_number(address))?;
+    let (memory, within) = memory.split_once(", in ").map_or((memory, None), |(memory, within)| (memory, Some(within)));
+    let known = MEMORY.contains(&memory) || memory.strip_prefix("protection ").is_some_and(is_number);
+    let within = within.map_or_else(|| Some(String::new()), |within| Some(format!(", in {}", place(within)?)))?;
+    known.then(|| format!("{kind} {address}: {memory}{within}"))
+}
+
+/// `<module>+0x<offset>`, or an address in no module. Of a module its file's name: what is no such name is left out.
+fn place(text: &str) -> Option<String> {
+    let (module, number) = text.rsplit_once('+').map_or((None, text), |(module, number)| (Some(module), number));
+    if !is_number(number) {
+        return None;
+    }
+    let Some(module) = module else { return Some(number.to_owned()) };
+    let file = module.rsplit(['\\', '/', ':']).next().unwrap_or_default();
+    let named = Path::new(file).extension().is_some_and(|kind| kind.len() <= 4 && kind.to_string_lossy().bytes().all(|c| c.is_ascii_alphanumeric()));
+    Some(format!("{}+{number}", if named { file } else { "?" }))
+}
+
+/// `#<number>  <place>`, the call that comes next after `before` others: its place, and the line.
+fn call(line: &str, before: usize) -> Option<(String, String)> {
+    let (_, at) = line.strip_prefix('#')?.split_once(' ').filter(|(number, _)| before < 40 && number.parse() == Ok(before))?;
+    let at = place(at.trim_start())?;
+    let line = format!("#{before:<2} {at}");
+    Some((at, line))
+}
+
+/// One of the two lines with all of the registers.
+fn is_registers(line: &str) -> bool {
+    const NAMES: [[&str; 8]; 2] = [["rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rsp", "rbp"], ["r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]];
+    let words: Vec<&str> = line.split(' ').collect();
+    words.len() == 16 && NAMES.iter().any(|names| names.iter().zip(words.chunks(2)).all(|(name, has)| has[0] == *name && is_number(has[1])))
+}
+
+/// `0x` and up to 16 digits.
+fn is_number(word: &str) -> bool {
+    word.strip_prefix("0x").is_some_and(|digits| (1..=16).contains(&digits.len()) && digits.bytes().all(|digit| digit.is_ascii_hexdigit()))
 }
 
 /// The mods its log says were loaded.
@@ -455,20 +583,161 @@ mod tests {
         assert!(include_str!("../../../native/apps/game/src/kept.rs").contains(&format!("const FOLDER: &str = \"{COPIES}\"")));
     }
 
+    /// The first crash there is.
+    fn crash_in(log: &str) -> Option<Crash> {
+        crashes_in(log).into_iter().next()
+    }
+
+    const RAX: &str = "rax 0x10 rbx 0x7ff612345678 rcx 0x0 rdx 0x2 rsi 0x1f0 rdi 0x1f1 rsp 0xd3f5aff0 rbp 0x0";
+    const R8: &str = "r8 0x0 r9 0x1 r10 0x2 r11 0x246 r12 0x0 r13 0x0 r14 0x3 r15 0xffffffffffffffff";
+
     #[test]
-    fn its_last_crash_is_read_with_its_calls() {
-        let log = "unix time 100, process 7\nmandy: unhandled exception 0xc0000005 at old.dll+0x1\n  #0  old.dll+0x1\n\n\
-                   unix time 200, process 8\nmandy: unhandled exception 0xc0000005 at ntdll.dll+0x10 (read 0x0: nothing mapped there)\n  rax 0x0 rbx 0x0\n  \
-                   #0  ntdll.dll+0x10\n  #1  leonida-native-game.exe+0x4e2b10\n  title said: the last words\n\n";
-        let crash = crash_in(log, 200).unwrap();
-        assert_eq!(crash.fault, ["unhandled exception 0xc0000005 at ntdll.dll+0x10 (read 0x0: nothing mapped there)", "title said: the last words"]);
-        assert_eq!(crash.frames, ["#0  ntdll.dll+0x10", "#1  leonida-native-game.exe+0x4e2b10"]);
-        assert_eq!(crash_in(log, 201), None, "of a game before");
-        assert_eq!((crash_in("", 0), crash_in("unix time 5, process 1\nmandy: panic on thread x", 0)), (None, None));
-        // The line is the engine's own.
+    fn its_last_crash_is_read_with_its_registers_and_its_calls() {
+        let log = format!(
+            "unix time 200, process 8\nmandy: unhandled exception 0xc0000005 at ntdll.dll+0x10 (read 0x2c: nothing mapped there)\n  {RAX}\n  {R8}\n  \
+             #0  ntdll.dll+0x10\n  #1  leonida-native-game.exe+0x4e2b10\n  #2  0x1f0a2b3c\n\n"
+        );
+        let crash = crash_in(&log).unwrap();
+        assert_eq!(crash.fault, "unhandled exception 0xc0000005 at ntdll.dll+0x10 (read 0x2c: nothing mapped there)");
+        assert_eq!(crash.registers, [RAX, R8]);
+        assert_eq!(crash.frames, ["#0  ntdll.dll+0x10", "#1  leonida-native-game.exe+0x4e2b10", "#2  0x1f0a2b3c"]);
+        assert_eq!(crash.told().count(), 6);
+        assert_eq!((crash_in(""), crash_in("unix time 5, process 1\nmandy: panic on thread x\n")), (None, None));
+        // The lines are the engine's own.
         let engine = include_str!("../../../native/crates/leonida-native-loader/src/crash.rs");
-        assert!(engine.contains(r#""unix time {now}, process {}\n{text}""#) && engine.contains(r#""mandy: {what} {:#010x} at {}{detail}""#));
+        for line in [
+            r#""unix time {now}, process {}\n{text}""#,
+            r#""mandy: {what} {:#010x} at {}{detail}""#,
+            r#""  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}""#,
+            r#""  r8 {:#x} r9 {:#x} r10 {:#x} r11 {:#x} r12 {:#x} r13 {:#x} r14 {:#x} r15 {:#x}""#,
+            r##""  #{i:<2} {}""##,
+            r#"" ({kind} {:#x}: {})""#,
+            "MAX_FRAMES: usize = 40;",
+        ] {
+            assert!(engine.contains(line), "{line}");
+        }
+        for memory in MEMORY {
+            assert!(engine.contains(&format!("\"{memory}\"")), "{memory}");
+        }
+        // More calls than the engine writes are not taken.
+        let calls: String = (0..50).map(|n| format!("  #{n:<2} a.dll+{n:#x}\n")).collect();
+        assert_eq!(crash_in(&format!("unix time 1, process 1\nmandy: unhandled exception 0xc0000005 at a.dll+0x0\n  {RAX}\n  {R8}\n{calls}")).unwrap().told().count(), 43);
         assert!(include_str!("../../../native/crates/leonida-native-pc/src/start.rs").contains(r#"join("native-crashes.log")"#));
+    }
+
+    /// What else the file holds stays there: words of the game's memory, what the game said, and folders.
+    #[test]
+    fn nothing_but_places_and_registers_is_taken_of_a_crash() {
+        let log = format!(
+            "unix time 7, process 3\nmandy: unhandled exception 0xc0000005 at C:\\Users\\Jane Doe\\mods\\a b.dll+0x10 (write 0x7ff6: read-only, in C:/Users/Jane Doe/x.dll+0x7)\n  \
+             {RAX}\n  {R8}\n  #0  C:\\Users\\Jane Doe\\mods\\a b.dll+0x10\n  #1  Jane Doe+0x20\n  #2  leonida-native-game.exe+0x30 the secret word\n  \
+             #3  leonida-native-game.exe+0x40\n  the title's thread-local block at 0x10, +0x180 to +0x1c8: 0x41424344 0x45464748\n  \
+             fault guard: the title went on: something\n  at rax: 0x6d6f6d 0x7463 [leonida-native-game.exe+0x9] - (the player's car)\n  \
+             title said: the last words\n  title said:   #4  leonida-native-game.exe+0x50\n  title said: {RAX}\n\n"
+        );
+        let crash = crash_in(&log).unwrap();
+        let told: Vec<_> = crash.told().collect();
+        assert_eq!(
+            told,
+            [
+                "unhandled exception 0xc0000005 at a b.dll+0x10 (write 0x7ff6: read-only, in x.dll+0x7)",
+                RAX,
+                R8,
+                "#0  a b.dll+0x10",
+                "#1  ?+0x20",
+            ],
+            "and no call after one that is not whole"
+        );
+        assert_eq!(crash.words, ["the last words", "#4  leonida-native-game.exe+0x50", RAX], "for the screen");
+    }
+
+    /// The end of the line on the exception: an address, or a number, or the C++ library's name for what was thrown.
+    #[test]
+    fn what_was_thrown_is_named_without_its_message() {
+        for (detail, kept) in [
+            (" (C++ .J = 0x887a0005 thrown)", " (C++ .J = 0x887a0005 thrown)"),
+            (" (C++ .?AVbad_alloc@std@@: a word of the game thrown)", " (C++ .?AVbad_alloc@std@@ thrown)"),
+            (" (C++ .?AVruntime_error@std@@ thrown)", " (C++ .?AVruntime_error@std@@ thrown)"),
+            (" (C++ .?AVruntime_error@std@@: a word\nin two lines thrown)", " (C++ .?AVruntime_error@std@@ thrown)"),
+            (" (C++ .?AVsecretThing@@: a word thrown)", ""),
+            (" (code 48 8b 01)", ""),
+            (" (read 0x2c: a word of the game)", ""),
+            (" (read 0x2c: outside the address space)", " (read 0x2c: outside the address space)"),
+            (" (execute 0x2c: protection 0x240)", " (execute 0x2c: protection 0x240)"),
+            ("", ""),
+        ] {
+            let log = format!("unix time 7, process 3\nmandy: unhandled exception 0xe06d7363 at KERNELBASE.dll+0x10{detail}\n");
+            assert_eq!(crash_in(&log).unwrap().fault, format!("unhandled exception 0xe06d7363 at KERNELBASE.dll+0x10{kept}"), "{detail}");
+        }
+        // What it says is for the screen, where the game itself said nothing.
+        let thrown = "unix time 7, process 3\nmandy: unhandled exception 0xe06d7363 at KERNELBASE.dll+0x10 (C++ .?AVsecretThing@@: a word thrown)\n";
+        assert_eq!(crash_in(thrown).unwrap().words, ["a word"]);
+        let said = "  title said:\n  title said: one\n  title said: two\n  title said: three\n  title said: four\n";
+        assert_eq!(crash_in(&format!("{thrown}{said}")).unwrap().words, ["one", "two", "three", "four", "a word"]);
+        assert_eq!(crash_in(&format!("{thrown}{}", said.repeat(9))).unwrap().words.len(), 24 + 1);
+    }
+
+    /// Only what this game wrote counts, whatever the clock says, and of that the crash leonida.exe tells of.
+    #[test]
+    fn the_crash_is_this_game_s() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.paths.data_dir = folder.path().to_owned();
+        assert_eq!(crashes_written(&config), 0, "no file yet");
+        assert_eq!(last_crash(&config, 0, None, Some(1)), None);
+        let file = folder.path().join("7952987A/native-crashes.log");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let begins = |process: u32, code: &str, place: &str| format!("unix time 100, process {process}\nmandy: unhandled exception {code} at {place}\n  {RAX}\n  {R8}\n");
+        let entry = |process: u32, place: &str| begins(process, "0xc0000005", place);
+        let add = |text: &str| fs::write(&file, fs::read_to_string(&file).unwrap_or_default() + text).unwrap();
+        let said = |before: u64, place: &str| last_crash(&config, before, Some(&format!("unhandled exception 0xc0000005 at {place}")), None);
+        let coded = |before: u64, code: u32| last_crash(&config, before, None, Some(code as i32));
+        let of = |before: u64, place: &str| said(before, place).and_then(Result::ok);
+        let by = |before: u64, code: u32| coded(before, code).and_then(Result::ok).map(|crash| crash.place);
+        // Of a game before, whatever its time.
+        add(&(entry(1, "a.dll+0x1") + "  #0  a.dll+0x1\n\n"));
+        let before = crashes_written(&config);
+        assert_eq!((said(before, "a.dll+0x1"), coded(before, 0xC000_0005)), (None, None), "nothing was written: nothing is said");
+        // This one crashed as it left and never got to its calls; the game begun anew crashed elsewhere. leonida.exe tells of the first.
+        add(&entry(2, "a.dll+0x2"));
+        add(&(entry(3, "b.dll+0x3") + "  #0  b.dll+0x3\n\n"));
+        assert_eq!(of(before, "a.dll+0x2").unwrap().frames, [""; 0]);
+        assert_eq!(of(before, "b.dll+0x3").unwrap().frames, ["#0  b.dll+0x3"]);
+        assert_eq!(by(before, 0xC000_0005).as_deref(), Some("a.dll+0x2"));
+        // It ended in another way: a lost card, or at a place no entry has. No crash is named for it.
+        assert_eq!((by(before, 0x887A_0005), of(before, "c.dll+0x2"), of(before, "a.dll+0x1"), of(before, "a.dll+0x3")), (None, None, None, None));
+        // But that there was one is said.
+        assert_eq!((coded(before, 0x887A_0005), said(before, "c.dll+0x2")), (Some(Err(ANOTHER)), Some(Err(ANOTHER))));
+        // Two threads crashed together: the calls of the first come behind the beginning of the second, and are nobody's then.
+        add(&(entry(4, "d.dll+0x4") + &entry(4, "e.dll+0x5") + "  #0  d.dll+0x4\n  #1  d.dll+0x44\n\n  #0  e.dll+0x5\n  #1  e.dll+0x55\n\n"));
+        assert_eq!(of(before, "d.dll+0x4").unwrap().frames, [""; 0]);
+        assert_eq!(of(before, "e.dll+0x5").unwrap().frames, ["#0  e.dll+0x5", "#1  e.dll+0x55"]);
+        // The other way round: the calls of the second end with its entry, and those of the first behind them are nobody's, though there are more.
+        add(&(entry(7, "h.dll+0x7") + &entry(7, "i.dll+0x8") + "  #0  i.dll+0x8\n  #1  i.dll+0x88\n\n  #0  h.dll+0x7\n  #1  h.dll+0x77\n  #2  h.dll+0x777\n\n"));
+        assert_eq!(of(before, "i.dll+0x8").unwrap().frames, ["#0  i.dll+0x8", "#1  i.dll+0x88"]);
+        assert_eq!(of(before, "h.dll+0x7").unwrap().frames, [""; 0]);
+        // Behind a stop, and only there, the place may be told as the next one.
+        add(&begins(5, "0x80000003", "f.dll+0xf"));
+        assert_eq!((of(before, "f.dll+0x10").unwrap().place.as_str(), of(before, "a.dll+0x3")), ("f.dll+0xf", None));
+        assert_eq!(by(before, 0x8000_0003).as_deref(), Some("f.dll+0xf"));
+        // The file was thrown away while the game ran.
+        fs::write(&file, entry(6, "g.dll+0x1")).unwrap();
+        assert!(of(before, "g.dll+0x1").is_some());
+    }
+
+    /// A number that was cut off is another number.
+    #[test]
+    fn an_entry_that_was_cut_off_gives_its_whole_lines() {
+        let whole = format!("unix time 7, process 3\nmandy: unhandled exception 0xc0000005 at a.dll+0x1234\n  {RAX}\n  {R8}\n  #0  a.dll+0x1234\n  #1  b.dll+0x5678\n");
+        let lines = |text: &str| crash_in(text).map_or(0, |crash| crash.told().count());
+        assert_eq!(lines(&whole), 5);
+        for cut in 0..whole.len() {
+            let had = whole[..cut].matches('\n').count().saturating_sub(1);
+            assert_eq!(lines(&whole[..cut]), had, "{cut}");
+        }
+        // The registers stand together, or not at all where one is not a number.
+        let odd = whole.replace("rcx 0x0", "rcx the");
+        assert_eq!(crash_in(&odd).unwrap().registers, [R8]);
     }
 
     #[test]

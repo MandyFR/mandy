@@ -27,7 +27,11 @@
 
 #include "view_heap_layout.hlsli"
 
+#ifdef LEONIDA_NATIVE_PACK_TABLES
+cbuffer UserData : register(b0, space0) { uint4 ud[3]; };   // ud[1].w Other(260), ud[2].x how early the raw views begin
+#else
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };   // ud[1].x table 0, .y table 1, .w Other(260)
+#endif
 
 // The lists of host view slots the tables are read through, and the bytes (0, 4, 8, 12) the raw view at
 // each slot begins before the console's view.
@@ -97,6 +101,113 @@ static const float2 PCSS_RINGS[12] = {
 // ---------------------------------------------------------------------------------------------------
 // View access helpers.
 
+#ifdef LEONIDA_NATIVE_PACK_TABLES
+// The native renderer's pack: every view at the register `191ecaed66eea3b1.compute.tabled` names, bound by the root signature. A view is asked for by its
+// table's entry as below, so the program itself is the same text; the constants are read as constants, where the heap has them as raw words.
+cbuffer C_e_1_120 : register(b128, space1) { uint4 rows_e_1_120[4096]; };
+cbuffer C_e_1_e0 : register(b129, space1) { uint4 rows_e_1_e0[4096]; };
+cbuffer C_e_1_100 : register(b130, space1) { uint4 rows_e_1_100[4096]; };
+cbuffer C_e_0_860 : register(b131, space1) { uint4 rows_e_0_860[4096]; };
+cbuffer C_e_0_840 : register(b132, space1) { uint4 rows_e_0_840[4096]; };
+cbuffer C_e_0_880 : register(b133, space1) { uint4 rows_e_0_880[4096]; };
+cbuffer C_e_0_8a0 : register(b134, space1) { uint4 rows_e_0_8a0[4096]; };
+cbuffer C_e_1_c0 : register(b135, space1) { uint4 rows_e_1_c0[4096]; };
+ByteAddressBuffer raw_e_0_140 : register(t128, space1);
+ByteAddressBuffer raw_e_1_0 : register(t129, space1);
+ByteAddressBuffer raw_e_1_80 : register(t130, space1);
+ByteAddressBuffer raw_e_0_120 : register(t131, space1);
+ByteAddressBuffer raw_e_0_60 : register(t0, space2);
+ByteAddressBuffer raw_e_0_1e0 : register(t1, space2);
+ByteAddressBuffer raw_e_0_220 : register(t2, space2);
+ByteAddressBuffer raw_e_0_260 : register(t3, space2);
+ByteAddressBuffer raw_e_1_20 : register(t4, space2);
+Texture2D<float4> view_e_0_360 : register(t5, space2);
+Texture2D<uint4> view_e_0_6e0 : register(t6, space2);
+Texture2D<float4> view_e_0_6a0 : register(t7, space2);
+Texture2D<float4> view_e_0_540 : register(t8, space2);
+Texture2D<float4> view_e_0_340 : register(t9, space2);
+Texture2D<float4> view_e_0_380 : register(t10, space2);
+Texture2D<float4> view_e_0_3e0 : register(t11, space2);
+Texture2D<float4> view_e_0_420 : register(t12, space2);
+Texture2D<float4> view_e_0_4a0 : register(t13, space2);
+Texture2D<float4> view_e_0_4c0 : register(t14, space2);
+Texture2D<float4> view_e_0_4e0 : register(t15, space2);
+Texture2D<float4> view_e_0_520 : register(t16, space2);
+Texture2DArray<float4> view_e_0_5e0 : register(t17, space2);
+Texture2D<float4> view_e_0_720 : register(t18, space2);
+Texture2D<float4> view_e_0_760 : register(t19, space2);
+Buffer<uint> view_e_0_a0 : register(t20, space2);
+Texture2D<float4> view_e_0_2c0 : register(t21, space2);
+Texture2D<uint4> view_e_0_320 : register(t22, space2);
+Texture2D<float4> view_e_0_3c0 : register(t23, space2);
+Texture2D<float4> view_e_0_440 : register(t24, space2);
+Texture2D<float4> view_e_0_480 : register(t25, space2);
+Texture2D<float4> view_e_0_560 : register(t26, space2);
+Texture2D<float4> view_e_0_680 : register(t27, space2);
+Texture2D<float4> view_e_0_740 : register(t28, space2);
+RWBuffer<uint> view_e_0_780 : register(u0, space2);
+RWTexture2D<float4> view_e_0_7c0 : register(u1, space2);
+RWTexture2D<float4> view_e_0_7e0 : register(u2, space2);
+
+static const uint e_1_120 = 0u, e_1_e0 = 1u, e_1_100 = 2u, e_0_860 = 3u, e_0_840 = 4u, e_0_880 = 5u, e_0_8a0 = 6u, e_1_c0 = 7u, e_0_140 = 8u, e_1_0 = 9u, e_1_80 = 10u, e_0_120 = 11u, e_0_60 = 12u, e_0_1e0 = 13u, e_0_220 = 14u, e_0_260 = 15u, e_1_20 = 16u;
+
+// How early a raw view begins, two bits each in words: those bound by address from the first on, those of the tables from the last down.
+uint begins_early(uint place) { return ((ud[2].x >> (2u * place)) & 3u) << 2u; }
+#define sh_0_140 begins_early(0u)
+#define sh_1_0 begins_early(1u)
+#define sh_1_80 begins_early(2u)
+#define sh_0_120 begins_early(3u)
+#define sh_0_60 begins_early(15u)
+#define sh_0_1e0 begins_early(14u)
+#define sh_0_220 begins_early(13u)
+#define sh_0_260 begins_early(12u)
+#define sh_1_20 begins_early(11u)
+
+uint2 cbv_at(uint e, uint off) { return uint2(e, off >> 2u); }
+uint2 cbv_at_index(uint e, uint off) { return uint2(e, off >> 2u); }
+uint2 raw_const(uint e, uint sh, uint off) { return uint2(e, (off + sh) >> 2u); }
+uint2 raw_at(uint e, uint sh, uint off)
+{
+    uint x = off + sh;
+    return uint2(e, min(x < sh ? off : x, MAX_BYTE) >> 2u);
+}
+
+// (`w.x` is always one of the numbers above, so of these one is left.)
+uint view_dword(uint2 w, uint k)
+{
+    const uint i = w.y + k;
+    switch (w.x)
+    {
+    case 0u: return rows_e_1_120[i >> 2u][i & 3u];
+    case 1u: return rows_e_1_e0[i >> 2u][i & 3u];
+    case 2u: return rows_e_1_100[i >> 2u][i & 3u];
+    case 3u: return rows_e_0_860[i >> 2u][i & 3u];
+    case 4u: return rows_e_0_840[i >> 2u][i & 3u];
+    case 5u: return rows_e_0_880[i >> 2u][i & 3u];
+    case 6u: return rows_e_0_8a0[i >> 2u][i & 3u];
+    case 7u: return rows_e_1_c0[i >> 2u][i & 3u];
+    case 8u: return raw_e_0_140.Load(i << 2u);
+    case 9u: return raw_e_1_0.Load(i << 2u);
+    case 10u: return raw_e_1_80.Load(i << 2u);
+    case 11u: return raw_e_0_120.Load(i << 2u);
+    case 12u: return raw_e_0_60.Load(i << 2u);
+    case 13u: return raw_e_0_1e0.Load(i << 2u);
+    case 14u: return raw_e_0_220.Load(i << 2u);
+    case 15u: return raw_e_0_260.Load(i << 2u);
+    default: return raw_e_1_20.Load(i << 2u);
+    }
+}
+float view_float(uint2 w, uint k) { return asfloat(view_dword(w, k)); }
+
+#define typed_x(e, i) view_##e.Load(min(i, MAX_INDEX))
+#define typed_rw_x(e, i) view_##e[min(i, MAX_INDEX)]
+#define mark_tile(e, i) InterlockedOr(view_##e[min(i, MAX_INDEX)], 0x4000u)
+#define tex(e) view_##e
+#define tex_uint(e) view_##e
+#define tex_array(e) view_##e
+#define rwtex(e) view_##e
+Texture2D<float4> heap_tex(uint x) { Texture2D<float4> r = ResourceDescriptorHeap[min(x >> 5u, TITLE_SLOTS_END)]; return r; }
+#else
 uint table_base(uint t) { return t == 0u ? ud[1].x : ud[1].y; }
 uint list_word(uint t, uint b) { return table_lists.Load(((table_base(t) + b) >> 5u) << 2u); }
 uint view_shift(uint e) { return view_shifts.Load(min(e, 2097151u) << 2u); }
@@ -143,6 +254,7 @@ Texture2D<uint4> tex_uint(uint e) { return heap_texture_uint(min(e, NULL_SLOT));
 Texture2DArray<float4> tex_array(uint e) { return heap_texture_array(min(e, NULL_SLOT)); }
 RWTexture2D<float4> rwtex(uint e) { return heap_rwtexture(min(e, NULL_SLOT)); }
 Texture2D<float4> heap_tex(uint x) { return heap_texture(min(x >> 5u, TITLE_SLOTS_END)); }
+#endif
 
 // ---------------------------------------------------------------------------------------------------
 // Arithmetic helpers from the flat shader.
@@ -313,6 +425,7 @@ float eval_contact_step(
 [numthreads(256, 1, 1)]
 void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
 {
+#ifndef LEONIDA_NATIVE_PACK_TABLES
     // List words of the views (table, descriptor byte offset), each read once.
     uint e_0_60  = list_word(0u, 0x60u);
     uint e_0_a0  = list_word(0u, 0xa0u);
@@ -368,6 +481,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
     uint sh_1_0   = view_shift(e_1_0);
     uint sh_1_20  = view_shift(e_1_20);
     uint sh_1_80  = view_shift(e_1_80);
+#endif
 
     // Light direction (table 1 +0x0 bytes 272..287) and cascade filter params (table 1 +0xe0 bytes 80..111).
     uint2 w_c_1_0_272 = raw_const(e_1_0, sh_1_0, 272u);

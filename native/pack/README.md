@@ -89,6 +89,7 @@ What `bindings.rs` of `crates/leonida-native-pack` bridges:
    Intel's builds have fast floats, so there the file looks at the ends of a ray too. The packs of all other kinds have the 64 as they were, byte for byte.
    For AMD's cards all of ours are compiled without the `fast` flag as well (`-Gis`), as in the usual engine
    (`LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS=0`: as they are for the others).
+   On AMD's cards the program of the sun's shadows from its maps is the translation too (`LEONIDA_NATIVE_SHADER_SUN_TRANSLATED=0`: ours).
    In `amd-64-later` one program of the fog is the translation in place of ours (`LEONIDA_NATIVE_SHADER_FOG_TRANSLATED=0`: ours).
    Of the 28 that count in the game's buffers of a format 21 did so by raw atomics; for Intel's cards under Windows each is compiled with `TYPED_COUNTS`
    too, which counts through the typed view (`heap_atomics.hlsli`): with every ray, with sound rays alone and without rays
@@ -148,6 +149,20 @@ them over into `render.more.bin` beside the packs and converts them within secon
 4. A program that fails is written down with its reason (`render.pack.missing.txt`) and left out; the rest goes on. Only a fault of the disk ends it.
 
 What is made stays in the step's folder with a row for each program and a digest, so a stopped start goes on behind the last whole program.
+
+**A pack goes on from the one before it.** Who had a pack keeps every program that `CHANGED` (`crates/leonida-native-pack/src/lib.rs`) does not name for a
+number since, so a program that comes out otherwise and is not named there stays the old one, for good. A test of that crate (`tests/released.rs`) holds
+the converter's source, without comments and tests, against that of the last release, which it has from git (the newest `v` tag; on the release's own
+commit the one before): it fails, with their numbers, for programs that a table of the converter names by number and holds otherwise, or of which ours was
+taken away, and that are not named. It translates nothing, for it has no program of the game. Which programs a change of the converter's code alters it
+cannot tell: whoever changes it holds two packs against each other for each kind of card, and says so in `kept/looked_at.txt`, as the test tells. For which
+kinds of card something is switched on or off, or some made-up programs come out otherwise, the test says. A changed text of ours (`shaders/replace`) needs
+another number of the packs and no name. Nothing has to be done at a release. Where git does not have the last release (a copy without git, a clone without
+tags) it says that it could not look, and does not fail.
+
+Which programs, and on which kinds of card, the packs' number makes anew so far for who has the last release's:
+`cargo test -p leonida-native-pack --test released what_the_number -- --ignored`, in `native`.
+
 The converter makes different programs for NVIDIA, AMD and others and for the most lanes of a wave, so a pack is for one kind of card
 (`nvidia-32`, `amd-64-rdna2`, `amd-64-rdna3`, `amd-64-later`, `intel-32`, `other-32`), and is made again when another is put in.
 
@@ -258,12 +273,53 @@ in width. A light missing from a tile it reaches is a dark triangle there. The e
 **What a new version costs.** `make` takes the pack of the version before (`--before`), and only what has changed is converted. Version 4 of the last
 release was for NVIDIA's cards alone; the next one (5 there, 4 elsewhere) changes some sixty programs for everybody.
 
+## The clean-up on AMD's cards
+
+NVIDIA's programs get a clean-up of their own behind the usual one (`emit::set_lean`, `opt/lean.rs`). AMD's get parts of it (`emit::set_lean_parts`, `opt/lean/parts.rs`), each with a
+switch: `LEONIDA_NATIVE_SHADER_LEAN_` and the word below, `0` off, `1` on. `render.pack` for another card comes out byte for byte as before.
+
+| Part | What it does | Instructions, `amd-64-later` |
+| --- | --- | --- |
+| `BOUNDS` | reads of one raw view share the bound of their addresses, and sums that cannot wrap are not asked whether they did | -2.5 % |
+| `VALUES` | whole numbers, tests, selects and blocks are folded, made once, simplified | -5.4 % |
+| `GUARDS` | a select whose every reader wants one side is that side | -0.1 % |
+| `READS` | reads of one place are made once, reads of neighbours together; a constant buffer's row is read once | -0.5 % (reads of constants in compute programs -15 %) |
+| `WAVES` | votes, counts of lanes and first-lane reads in their shortest form | -0.6 % |
+| all of them | | -7.8 %, selects -20 %, bytes -4.9 % |
+
+Each part is exact: no float is folded, joined or reordered on the word of the `fast` flag. Off, and why:
+
+* `REPEATED_TESTS` (-0.4 %): two branches in a row on one condition become one. That takes away the place between them where the lanes come together, and programs whose lanes
+  hand each other things through the group's memory may count on it.
+* The rule that 0 times anything is 0 (`LEONIDA_NATIVE_CLASS_CONE=1`, -4.1 %): what a program computes is followed through all of it, but what it reads from memory is taken
+  for finite, and nothing makes it so.
+* What the other cards' clean-up does besides is named with its reason at the top of `opt/lean/parts.rs`.
+* Every view keeps its bound, in the lists of the tables as in the title's heap: RX 7000 cards were lost at reads past the heap's end (`emit/shader.rs`, `VIEW_LIMIT`).
+
+What `emit::set_radeon` asks for stays behind every part: a handle that says its place differs between the lanes goes on saying so, a view that differs and one that does not keep a
+place each, and no branch is on a negated condition. The tests of `opt/lean/waves_tests.rs` run random programs as waves of 32 and of 64 lanes, and each lane stores what it did.
+No Radeon was at hand: what it is worth in a frame is not known.
+
+## What an AMD compiler has no register for
+
+It puts that into memory of each lane's own, and a program that works out of it is many times slower once the card is full. Two things in the programs asked for much of it,
+and are otherwise on AMD's cards (`emit::set_less_scratch`; no other card's programs change):
+
+* **Loops that leave by their own end** (`emit/leave.rs`; `LEONIDA_NATIVE_SHADER_LOOPS_LEAVE=0`: as before). Each loop is held to a number of rounds. A lane that got there returned
+  from the program out of the middle of the loop, and the compiler kept the values of the whole program for that way out. In a compute program it takes the loop's own way out now, and
+  the loops around end with it. Below the limit nothing is different. At the limit what comes after the loop runs, with what the lane has by then.
+* **Eight cells in a loop** (`by_hash/probes.rs`; `LEONIDA_NATIVE_SHADER_PROBE_LOOP=0`: as before). The program that places the light probes (`39f0e9aeb156a61c`) asks in two places
+  whether one of the eight cells about a point is free, written out for every way it can go: 320 of its 326 KiB. A loop of 77 instructions stands in either place, with the same answer
+  (`tests/light_probes.rs` walks through every way the eight can lie and be used).
+
 ## Programs a driver refuses (NVIDIA, version 4)
 
 Some older drivers refuse the 32 forms of the pass that gathers the light of lamps (`REFUSED` in `leonida-native-pack`), on RTX 30 and 40 cards alone: 0x8007000E, which is Windows' word for
 no memory, after a fifth of a second. In 69 starts with such a card and driver whose logs were looked at, 65 had exactly these 32 refused; in the others they were not asked for, as
 far as can be told. RTX 50 cards with the same drivers take them, and so do newer drivers. The same drivers take the programs from an earlier port's classic way, whose converter does not
 run the clean-up that the pack's programs get (`emit::set_lean`). Which of its steps it is was not found out: no such card was at hand.
+
+AMD's packs have the 32 twice as well since their programs get parts of that clean-up (`refused_on`). No Radeon was seen to refuse one.
 
 So the pack has these programs twice: as they are, and as form 3 without that clean-up (`emit::without_lean`), with the same bindings. The renderer takes the second when the driver
 refuses the first (PC_RENDER.md, "When the driver's compiler crashes").

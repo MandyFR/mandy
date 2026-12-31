@@ -1320,6 +1320,11 @@ The lines of the first commit that named somebody, with their numbers there. The
 
 - 763: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
 
+`shaders/replace/48e74d16cbfa45e3.pixel.hlsl`
+
+- From recompdev/tequila v1.0.0 (`05539adb`, `af14da5a`, GPL-3.0-or-later), its `shaders/native/48e74d16cbfa45e3.pixel.hlsl`. Ours: the registers and places of this
+  pack, the word added to the row of each constant, and that it is compiled exact.
+
 `shaders/replace/7c649c422f6208e4.pixel.hlsl`
 
 - 27: table B; 10 (ud[2].z): `USER_POSTFX_STRIPS`, Darner's F1 > Screen effects left out: bit 0 screen gradient,
@@ -1474,6 +1479,7 @@ threads), `files.rs`, `files_card.rs` (what goes ahead, buffers given back, work
 - `fd46520032208bed`, `65de113e23fa4fdd`, `804b342cb4b9d1e9`, `tiled_sun_shadow.hlsli`, `2809db6c31de483d`, `9d1d228b02e56a96` and `ray_bin_offsets.hlsli` are from later
   versions of it (`b2c61554`, `c94d54f4`, `a2451538`, `89c98171`), by way of the usual engine's `../shaders/replace`.
 - `4fb416369fc50b6e` and `meshlets.hlsli` are from COROQ (`a4ce2e71`, `7e7c01b1`, GPL-3.0-or-later), copyright (C) 2026 the Coroq contributors.
+- So is `940c2635dc1312f4` (`a4ce2e71`, its `diffuse_gather.hlsli`); that nought times what is endless or no number stays nought, as on the console, was put back here.
 
 Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 
@@ -1946,3 +1952,21 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-pc/src/render/recorder.rs` (`waits_for_blocks`), `src/render/transfer.rs` (`texels`)
 
 - From clancy-larp v3.1.15 (`923634fc`, ka1qux, GPL-3.0-or-later): what paints and packs blocks waits, and a copy out of a texture shaders write.
+
+`crates/leonida-native-pc/src/render/transfer.rs` (`what_fits`)
+
+- From clancy-larp (`b4b6486a`, ka1qux, GPL-3.0-or-later): a copy is cut to the level it goes into, and its tests. Found by edsuuu (VI-BR-PORT `7377418`).
+
+`crates/leonida-native-pc/src/render/pipelines.rs` (`kept_with`)
+
+- From clancy-larp v3.1.16 (`3bac0c75`, ka1qux, GPL-3.0-or-later): a PC with 16 GB keeps as many pipelines as one with 32.
+
+`crates/leonida-native-pc/src/render/rr/filters.rs` (`trust`)
+
+- From the usual engine (`../apps/leonida/src/raw_reflections.rs`): what the screen shows stays in the reflections with Ray Reconstruction, and is trusted at once.
+
+`pack/crates/leonida-native-shader/src/emit/leave.rs`, `lower.rs` (loops at their limit leave by their own end), `src/emit/by_hash/probes.rs` and `tests/light_probes.rs`
+(eight cells asked in a loop)
+
+- From Clancy 3.1.15 (`923634fc`, ka1qux, GPL-3.0-or-later), which has them from Darner (`1ac29631`, pull request 1354, and `336f2a70`, pull request 1346 by Avngr001,
+  GPL-3.0-or-later); the idea of the first and the shape of such loops from larp (`6becc5fc2`, cool_fox). Here on AMD's cards alone, each with a switch.

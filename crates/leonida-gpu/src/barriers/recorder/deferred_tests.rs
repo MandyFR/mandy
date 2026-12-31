@@ -67,7 +67,7 @@ impl Objects {
 // ---- a command list that writes down its calls ----
 
 #[repr(C)]
-struct MockList {
+pub(crate) struct MockList {
     vtbl: *const [*const (); SLOTS],
     refs: AtomicU32,
     calls: Mutex<Vec<Vec<u8>>>,
@@ -210,6 +210,10 @@ unsafe extern "system" fn vertex_buffers(this: *mut c_void, first: u32, n: u32, 
     let bytes = n as usize * size_of::<D3D12_VERTEX_BUFFER_VIEW>();
     unsafe { Call::named("IASetVertexBuffers").n(first as u64).at(views, bytes).on(this) }
 }
+unsafe extern "system" fn set_targets(this: *mut c_void, n: u32, targets: Ptr, in_a_row: i32, depth: Ptr) {
+    let handles = if in_a_row == 0 { n as usize } else { 1 };
+    unsafe { Call::named("OMSetRenderTargets").n(n as u64).n(in_a_row as u64).at(targets, handles * 8).at(depth, 8).on(this) }
+}
 unsafe extern "system" fn set_viewports(this: *mut c_void, n: u32, from: Ptr) {
     unsafe { Call::named("RSSetViewports").at(from, n as usize * size_of::<D3D12_VIEWPORT>()).on(this) }
 }
@@ -314,6 +318,7 @@ static LIST: Table<SLOTS> = Table(slots! {
         IASetPrimitiveTopology = IASetPrimitiveTopology,
         RSSetViewports = set_viewports,
         RSSetScissorRects = set_scissors,
+        OMSetRenderTargets = set_targets,
         OMSetBlendFactor = blend_factor,
         OMSetStencilRef = OMSetStencilRef,
         SetPipelineState = SetPipelineState,
@@ -360,7 +365,7 @@ impl Drop for MockList {
 }
 
 impl MockList {
-    fn new() -> Box<MockList> {
+    pub(crate) fn new() -> Box<MockList> {
         Box::new(MockList {
             vtbl: &raw const LIST.0,
             refs: AtomicU32::new(0),
@@ -374,12 +379,17 @@ impl MockList {
         })
     }
 
-    /// A recorder of this list, whose calls are noted if `deferred`.
-    fn recorder(&self, deferred: bool) -> Recorder {
+    /// This list, by both interfaces.
+    pub(crate) fn lists(&self) -> (ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7) {
         let raw = std::ptr::from_ref(self).cast_mut().cast::<c_void>();
         self.refs.fetch_add(2, Ordering::AcqRel);
         // SAFETY: the table has every method the recorder calls.
-        let (list, list7) = unsafe { (ID3D12GraphicsCommandList::from_raw(raw), ID3D12GraphicsCommandList7::from_raw(raw)) };
+        unsafe { (ID3D12GraphicsCommandList::from_raw(raw), ID3D12GraphicsCommandList7::from_raw(raw)) }
+    }
+
+    /// A recorder of this list, whose calls are noted if `deferred`.
+    fn recorder(&self, deferred: bool) -> Recorder {
+        let (list, list7) = self.lists();
         let mut recorder = Recorder::new(list, list7);
         if deferred {
             recorder.defer_always();
@@ -388,7 +398,7 @@ impl MockList {
         recorder
     }
 
-    fn taken(&self) -> Vec<Vec<u8>> {
+    pub(crate) fn taken(&self) -> Vec<Vec<u8>> {
         assert_eq!(self.crossed.load(Ordering::Relaxed), 0, "two threads in one list at once");
         std::mem::take(&mut *self.calls.lock().unwrap())
     }

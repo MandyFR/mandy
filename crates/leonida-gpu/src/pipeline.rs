@@ -1037,6 +1037,15 @@ pub(crate) fn shader_for_test(stage: &'static str, hash: &str) -> Arc<Shader> {
     })
 }
 
+/// For tests: [`shader_for_test`], a mesh or a pixel program, already translated: it reads and stores nothing.
+#[cfg(test)]
+pub(crate) fn translated_shader_for_test(stage: &'static str, hash: &str) -> Arc<Shader> {
+    let shader = shader_for_test(stage, hash);
+    let kind = if stage == "mesh" { leonida_shader::HwStage::Ms } else { leonida_shader::HwStage::Ps };
+    assert!(shader.translated.set(Some(host::empty_translation(kind))).is_ok());
+    shader
+}
+
 #[cfg(test)]
 fn title_pipeline_for_test(host: Arc<make::Pending>) -> This {
     let pipeline = Box::leak(Box::new(Pipeline {

@@ -195,6 +195,74 @@ Buffer<float4> typed_nu(uint i) { Buffer<float4> r = ResourceDescriptorHeap[NonU
 Texture2D<float4> tex(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 RWTexture2D<float4> rwtex(uint i) { RWTexture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 
+// The user-data tables (dwords 4 and 5).
+static uint table0, table1;
+
+#ifdef LEONIDA_NATIVE_PACK_TABLES
+// The native renderer's pack: the tables' views at the registers `e4a9f58e3acfcf7b.compute.tabled` names. A raw one's number is its place among the
+// words that say how early each begins (user data).
+cbuffer Constants : register(b128, space1) { uint4 rows_cbv[4096]; };
+ByteAddressBuffer view_consts : register(t128, space1);
+ByteAddressBuffer view_cb2 : register(t129, space1);
+ByteAddressBuffer view_decals : register(t0, space2);
+ByteAddressBuffer view_views : register(t1, space2);
+ByteAddressBuffer view_mats : register(t2, space2);
+ByteAddressBuffer view_instances : register(t3, space2);
+ByteAddressBuffer view_rec20 : register(t4, space2);
+ByteAddressBuffer view_rec180 : register(t5, space2);
+ByteAddressBuffer view_keyviews : register(t6, space2);
+Texture2D<float4> view_boxes : register(t7, space2);
+Texture2D<float4> view_depth : register(t8, space2);
+Texture2D<float4> view_vis : register(t9, space2);
+RWByteAddressBuffer view_tilemasks : register(u0, space2);
+RWByteAddressBuffer view_objects : register(u1, space2);
+RWByteAddressBuffer view_tiles : register(u2, space2);
+RWTexture2D<float4> view_gb_140 : register(u3, space2);
+RWTexture2D<float4> view_gb_c0 : register(u4, space2);
+RWTexture2D<float4> view_gb_e0 : register(u5, space2);
+RWTexture2D<float4> view_gb_100 : register(u6, space2);
+RWTexture2D<float4> view_gb_120 : register(u7, space2);
+static const uint s_consts = 0u, s_cb2 = 1u, s_decals = 15u, s_views = 14u, s_mats = 13u, s_instances = 12u, s_rec20 = 11u, s_rec180 = 10u, s_keyviews = 9u, s_tilemasks = 8u, s_objects = 7u, s_tiles = 6u;
+uint begins_early(uint view) { return ((ud[2].y >> (2u * view)) & 3u) << 2u; }
+uint at_view(uint view, uint off) { uint s = begins_early(view); uint b = off + s; return min(b < s ? off : b, MAX_BYTE); }
+uint near_view(uint view, uint off) { return off + begins_early(view); }
+#define OF_VIEWS(NAME, TYPE, LOAD)                                          \
+    TYPE NAME(uint view, uint b)                                            \
+    {                                                                       \
+        switch (view)                                                       \
+        {                                                                   \
+        case s_consts: return view_consts.LOAD(b);                          \
+        case s_cb2: return view_cb2.LOAD(b);                                \
+        case s_decals: return view_decals.LOAD(b);                          \
+        case s_views: return view_views.LOAD(b);                            \
+        case s_mats: return view_mats.LOAD(b);                              \
+        case s_instances: return view_instances.LOAD(b);                    \
+        case s_rec20: return view_rec20.LOAD(b);                            \
+        case s_rec180: return view_rec180.LOAD(b);                          \
+        default: return view_keyviews.LOAD(b);                              \
+        }                                                                   \
+    }
+OF_VIEWS(read1, uint, Load)
+OF_VIEWS(read2, uint2, Load2)
+OF_VIEWS(read3, uint3, Load3)
+OF_VIEWS(read4, uint4, Load4)
+uint read1_rw(uint view, uint b) { if (view == s_tilemasks) return view_tilemasks.Load(b); if (view == s_objects) return view_objects.Load(b); return view_tiles.Load(b); }
+uint2 table_cbv(uint e, uint row) { return rows_cbv[row].xy; }
+uint ld(uint view, uint off) { return read1(view, at_view(view, off)); }
+uint2 ld2(uint view, uint off) { return read2(view, at_view(view, off)); }
+uint3 ld3(uint view, uint off) { return read3(view, at_view(view, off)); }
+uint4 ld4(uint view, uint off) { return read4(view, at_view(view, off)); }
+uint ld_rw(uint view, uint off) { return read1_rw(view, at_view(view, off)); }
+uint4 ld4_rw(uint view, uint off) { return view_tilemasks.Load4(at_view(view, off)); }
+uint ldn(uint view, uint off) { return read1(view, near_view(view, off)); }
+uint ldn_rw(uint view, uint off) { return read1_rw(view, near_view(view, off)); }
+float ldf(uint view, uint off) { return asfloat(read1(view, near_view(view, off))); }
+#define TABLE_TEX(view) view_##view
+#define TABLE_RWTEX(view) view_##view
+#define LIST_CBV 0u
+// (The translation leaves this one to the heap, so the pack's list has it: its slot stands in the low 28 bits there, below how early a raw one begins.)
+#define view_gb_160 rwtex(min(table_lists.Load(((ud[1].y + T1_GB_160) >> 5u) << 2u) & 0x0fffffffu, NULL_SLOT))
+#else
 // A table's constant view, by its dword of the table's list (t252): with the top bit set its constants
 // lie in the heap view at the offset in its low bits times 16; otherwise the dword is the slot of a raw
 // view that begins at them. Row `row` of them (16 bytes).
@@ -204,9 +272,6 @@ uint2 table_cbv(uint e, uint row)
     ByteAddressBuffer b = ResourceDescriptorHeap[min(placed ? HEAP_VIEW_SLOT : e, NULL_SLOT)];
     return b.Load2((placed ? (e << 4u) : 0u) + (row << 4u));   // .x, .y: the only dwords read of each row
 }
-
-// The user-data tables (dwords 4 and 5).
-static uint table0, table1;
 
 // Raw reads through a view at a slot.
 uint ld(uint slot, uint off) { return srv(slot).Load(at(slot, off)); }
@@ -219,6 +284,10 @@ uint ldn(uint slot, uint off) { return srv(slot).Load(near(slot, off)); }
 uint ldn_rw(uint slot, uint off) { return uav(slot).Load(near(slot, off)); }
 // A dword of a buffer view the console reads with s_buffer_load at a constant offset (a raw view here).
 float ldf(uint slot, uint off) { return asfloat(srv(slot).Load(near(slot, off))); }
+#define TABLE_TEX(view) tex(s_##view)
+#define TABLE_RWTEX(view) rwtex(s_##view)
+#define LIST_CBV s_cbv
+#endif
 
 // The table views the code reads (byte offsets in their table).
 static const uint T0_REC20 = 32u, T0_REC180 = 384u, T0_DECALS = 544u, T0_CB2 = 736u, T0_MATS = 768u;
@@ -228,10 +297,12 @@ static const uint T1_CONSTS = 64u, T1_VIS = 96u, T1_TILEMASKS = 128u, T1_TILES =
 static const uint T1_GB_E0 = 224u, T1_GB_100 = 256u, T1_GB_120 = 288u, T1_GB_140 = 320u, T1_GB_160 = 352u;
 static const uint T1_CBV = 416u;
 
+#ifndef LEONIDA_NATIVE_PACK_TABLES
 // The slots of those views, each read once from its table's list (main, after the tile's word); the
 // constant view's dword of table 1's list likewise.
 static uint s_rec20, s_rec180, s_decals, s_cb2, s_mats, s_keyviews, s_views, s_instances, s_boxes, s_depth, s_objects;
 static uint s_consts, s_vis, s_tilemasks, s_tiles, s_gb_c0, s_gb_e0, s_gb_100, s_gb_120, s_gb_140, s_gb_160, s_cbv;
+#endif
 
 float mul_legacy(float a, float b) { precise float p = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : p; }
 float f16lo(uint w) { return f16tof32(w & 0xffffu); }
@@ -480,7 +551,7 @@ void apply_decal(Common g, Pixel p, uint d, inout Blend acc)
     uint4 wb0 = ld4(s_decals, dr + 0xb0u + P);                   // s8, s9, s10, s11
     uint4 wc0 = ld4(s_decals, dr + 0xc0u + P);                   // s12, s13, s14, s15
     precise float scale = asfloat(ld(s_decals, dr + 12u));       // s35 at 0x1da0
-    uint box = asuint(tex(s_boxes).Load(int3(int(d0), int(g.view), 0)).x);   // 0x1d80
+    uint box = asuint(TABLE_TEX(boxes).Load(int3(int(d0), int(g.view), 0)).x);   // 0x1d80
 
     precise float f70l = f16lo(wd0.y);                                  // s87 (v54 at 0x1d70)
     precise float f70h = f16hi(wd0.y);                                  // s90
@@ -788,14 +859,19 @@ float to_srgb(precise float c)
 [numthreads(64, 1, 1)]
 void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
 {
+#ifndef LEONIDA_NATIVE_PACK_TABLES
     table0 = ud[1].x; table1 = ud[1].y;
+#endif
 
     // 0x2c-0x50: the tile's word, at the group's index in the list.
     uint tile = group_id.x + ud[2].x;   // s8
+#ifndef LEONIDA_NATIVE_PACK_TABLES
     s_tiles = table_slot(table1, T1_TILES);
+#endif
     uint word = ld_rw(s_tiles, tile * 4u);
     if (word == 0xffffffffu) return;
 
+#ifndef LEONIDA_NATIVE_PACK_TABLES
     s_cbv = table_entry(table1, T1_CBV);
     s_consts = table_slot(table1, T1_CONSTS); s_vis = table_slot(table1, T1_VIS);
     s_tilemasks = table_slot(table1, T1_TILEMASKS);
@@ -808,9 +884,10 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     s_views = table_slot(table0, T0_VIEWS); s_instances = table_slot(table0, T0_INSTANCES);
     s_boxes = table_slot(table0, T0_BOXES); s_depth = table_slot(table0, T0_DEPTH);
     s_objects = table_slot(table0, T0_OBJECTS);
+#endif
 
     // 0x54-0xcc: the pixel; a lane whose pixel is outside the target (the constants' c0.x, c0.y) stops.
-    uint2 c0 = table_cbv(s_cbv, 0u);
+    uint2 c0 = table_cbv(LIST_CBV, 0u);
     uint x0 = (word << 3u) & 0x7fff8u, y0 = ((word >> 16u) & 0xffffu) << 3u;
     uint px = ((t >> 1u) & 6u) | (t & 1u) | x0;
     uint py = (y0 << 0u) + (((t >> 3u) & 0x1ffffffeu) | ((t >> 1u) & 1u));
@@ -831,7 +908,7 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     if (inside) {
         // 0xd0-0x184.
         tile_mask = ld4_rw(s_tilemasks, tile * 16u);
-        uint4 vis = asuint(tex(s_vis).Load(int3(px, py, 0)));
+        uint4 vis = asuint(TABLE_TEX(vis).Load(int3(px, py, 0)));
         precise float fx = float(px), fy = float(py);
         precise float s40 = ldf(s_consts, 0x4cu), s41 = ldf(s_consts, 0x50u);
         precise float ndc_y = mad(-(fy + fy), s41, 1.0f);    // v7 at 0x14c
@@ -840,7 +917,7 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
             // 0x188-0x384.
             uint obj = (vis.y & 0xffffu) - 1u;   // v15
             uint inst = vis.y >> 16u;            // v10
-            uint2 c1 = table_cbv(s_cbv, 1u);   // s38, s39
+            uint2 c1 = table_cbv(LIST_CBV, 1u);   // s38, s39
             precise float s8 = ldf(s_consts, 0x08u), s9 = ldf(s_consts, 0x0cu), s10 = ldf(s_consts, 0x10u);
             precise float s11 = ldf(s_consts, 0x14u), s12 = ldf(s_consts, 0x18u), s13 = ldf(s_consts, 0x1cu);
             precise float s14 = ldf(s_consts, 0x20u), s15 = ldf(s_consts, 0x24u);
@@ -855,7 +932,7 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
             uint fields = has_obj ? ldn_rw(s_objects, obj * 12u + 8u) : 0u;    // v19
             uint inst28 = ldn(s_instances, inst * 48u + 28u);            // v20; inst < 2^16 (0x1c0)
             uint kword = ldn(s_instances, inst * 48u + 32u) & 0xffffu;   // v10
-            precise float depth = tex(s_depth).Load(int3(uint(gx), uint(gy), 0)).x;
+            precise float depth = TABLE_TEX(depth).Load(int3(uint(gx), uint(gy), 0)).x;
             uint mask_set = (fields & c1.x) >> (firstbitlow(c1.x) & 31u);     // v11
             uint part = (fields & c1.y) >> (firstbitlow(c1.y) & 31u);         // v9
             uint view = ldn(s_keyviews, kword * 8u);                     // v8; kword < 2^16 (0x318)
@@ -906,7 +983,7 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
                     live = true;
                     key = uint3(view, mask_set, part);
                     // 0x18c0-0x1a0c: the target's colour and the material byte in its w.
-                    precise float4 c = rwtex(s_gb_160)[xy];
+                    precise float4 c = TABLE_RWTEX(gb_160)[xy];
                     uint m = uint(mul_legacy(asfloat(0x437f0000u), c.w));
                     col = float4(to_linear(c.x), to_linear(c.y), to_linear(c.z), c.w);
                     uint m5 = m & 31u, m28 = m & 28u;
@@ -921,7 +998,7 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
                     precise float nl = rsqrt(mad(nrm.z, nrm.z, mad(nrm.x, nrm.x, nrm.y * nrm.y)));   // v35
                     p.ng = float3(mul_legacy(nl, nrm.x), mul_legacy(nl, nrm.y), mul_legacy(nl, nrm.z));
                     uint ri = ldn(s_rec20, (inst28 >> 16u) * 416u + 356u);   // < 2^25 (0x33c)               // v24
-                    precise float4 nb = rwtex(s_gb_140)[xy];   // .y, .z, .w (dmask 0xe)
+                    precise float4 nb = TABLE_RWTEX(gb_140)[xy];   // .y, .z, .w (dmask 0xe)
                     precise float3 rec = asfloat(ld3(s_rec180, ri * 60u));                // v32, v33, v34
                     uint e6 = uint(mul_legacy(asfloat(0x437f0000u), nb.y));
                     uint e20 = uint(mul_legacy(asfloat(0x437f0000u), nb.z));
@@ -1122,19 +1199,19 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     precise float enc_x = mad(h18, ox2, 0.5f);   // v4
 
     // 0x31b0-0x3344: the six targets, read and written in place.
-    RWTexture2D<float4> t160 = rwtex(s_gb_160);
+    RWTexture2D<float4> t160 = TABLE_RWTEX(gb_160);
     precise float4 s_col = float4(to_srgb(out_r), to_srgb(out_g), to_srgb(out_b), col.w);
     t160[xy] = s_col;
-    RWTexture2D<float4> t140 = rwtex(s_gb_140);
+    RWTexture2D<float4> t140 = TABLE_RWTEX(gb_140);
     precise float4 l = t140[xy];
     l.x = mad(o11 - l.x, pv5, l.x);
     t140[xy] = l;
-    RWTexture2D<float4> te0 = rwtex(s_gb_e0);
+    RWTexture2D<float4> te0 = TABLE_RWTEX(gb_e0);
     l = te0[xy];
     precise float d10 = o13 - l.x, d14 = o12 - l.y, d9 = o9 - l.z;
     l.x = mad(d10, pv7, l.x); l.y = mad(d14, pv7, l.y); l.z = mad(d9, pv7, l.z);
     te0[xy] = l;
-    RWTexture2D<float4> t100 = rwtex(s_gb_100);
+    RWTexture2D<float4> t100 = TABLE_RWTEX(gb_100);
     l = t100[xy];
     precise float s8c = ldf(s_cb2, 0x134u);
     precise float y7 = mad(l.x, 2.0f, -1.0f);
@@ -1147,13 +1224,13 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     y7 = asfloat((asuint(y7) & 0x80000000u) | (asuint(y8) & 0x7fffffffu));   // v_bfi_b32
     l.x = saturate(mad(y7, 0.5f, 0.5f));
     t100[xy] = l;
-    RWTexture2D<float4> tc0 = rwtex(s_gb_c0);
+    RWTexture2D<float4> tc0 = TABLE_RWTEX(gb_c0);
     l = tc0[xy];
     precise float e4_ = enc_x - l.x, e3_ = enc_y - l.y, e15 = enc_z - l.z;
     l.w = mul_legacy(l.w, 1.0f - pv6);
     l.x = mad(e4_, pv6, l.x); l.y = mad(e3_, pv6, l.y); l.z = mad(e15, pv6, l.z);
     tc0[xy] = l;
-    RWTexture2D<float4> t120 = rwtex(s_gb_120);
+    RWTexture2D<float4> t120 = TABLE_RWTEX(gb_120);
     l = t120[xy];
     precise float4 o = float4(mad(pv5, -l.x, l.x), mad(pv5, -l.y, l.y), mad(pv5, -l.z, l.z), mul_legacy(l.w, 1.0f - pv5));
     t120[xy] = o;
