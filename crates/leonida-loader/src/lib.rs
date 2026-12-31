@@ -56,7 +56,7 @@ pub use crash::{
     reports_first_chance,
 };
 pub use after::call_after;
-pub use detour::{DetourError, branch_site, call_site, call_stub, detour, jump_site, near_data, patch, patch_part, replace};
+pub use detour::{DetourError, branch_site, call_before, call_site, call_stub, detour, jump_site, near_data, patch, patch_part, replace};
 pub use live_patch::{branches_into, movable, patch_live};
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
