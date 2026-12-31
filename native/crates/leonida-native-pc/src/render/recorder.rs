@@ -843,6 +843,8 @@ pub(crate) struct Recorder {
     /// Something was recorded that is worth running.
     worked: bool,
     pub(crate) tracker: Tracker,
+    /// How much the draw that is recorded now has the card says ([`super::first_drawn`]).
+    indirect: bool,
     tally: Tally,
     /// Graphics, compute.
     sets: [Set; 2],
@@ -1066,6 +1068,7 @@ impl Recorder {
             said: Vec::new(),
             worked: false,
             tracker: Tracker::default(),
+            indirect: false,
             tally: Tally::default(),
             sets: Default::default(),
             tables: Default::default(),
@@ -1593,6 +1596,7 @@ impl Recorder {
                 self.write_down(Pipe::Graphics, "LEFT OUT (state)", None, None, None);
                 return;
             };
+            self.indirect = matches!(work, Work::Indirect { .. });
             if !self.arguments(&list, Pipe::Graphics, made, quad) {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(Pipe::Graphics, "LEFT OUT (arguments)", None, None, None);
@@ -2320,7 +2324,7 @@ impl Recorder {
             return false;
         }
         if let Some(open) = &mut self.open {
-            stood::goes_on(open, made.marked(open));
+            stood::goes_on(open, made.marked(open, self.indirect));
         }
         // SAFETY: objects that live as long as the pipelines do; a list of ours.
         unsafe {

@@ -109,6 +109,7 @@ mod meanwhile;
 mod met;
 mod mirror;
 mod filled;
+mod first_drawn;
 mod mvfg;
 pub(crate) mod noted;
 mod objects;

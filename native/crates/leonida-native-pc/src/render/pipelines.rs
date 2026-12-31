@@ -228,10 +228,17 @@ impl Made {
         true
     }
 
-    /// The number the card notes when a list goes on with it; `open` is about to.
+    /// The number the card notes when a list goes on with it; `open` is about to. `indirect`: for a draw whose count the card says.
     #[inline]
-    pub(super) fn marked(&self, open: &super::recorder::Open) -> u32 {
-        *self.marked.get_or_init(|| super::stood::number(open, || self.recipe.as_ref().map(|r| r.programs.to_string()).unwrap_or_default()))
+    pub(super) fn marked(&self, open: &super::recorder::Open, indirect: bool) -> u32 {
+        *self.marked.get_or_init(|| {
+            if let Some(Recipe { programs: Programs { first, pixel }, .. }) = &self.recipe
+                && first.stage == Stage::Mesh
+            {
+                super::first_drawn::drawn(first.hash, if let Pixel::Of(p) = pixel { Some(p.hash) } else { None }, indirect);
+            }
+            super::stood::number(open, || self.recipe.as_ref().map(|r| r.programs.to_string()).unwrap_or_default())
+        })
     }
 
     /// The programs, and what became of the state so far.
