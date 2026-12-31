@@ -61,6 +61,10 @@ const INSTEAD: &[(&str, &str, &str)] = &[
         "#[path = \"dlssnr/apart.rs\"]\npub(crate) mod apart;\n#[path = \"dlssnr/backoff.rs\"]\nmod backoff;\n#[path = \"dlssnr/caller.rs\"]\nmod caller;\n#[path = \"dlssnr/digest.rs\"]\nmod digest;\n#[path = \"dlssnr/direct.rs\"]\nmod direct;\n",
     ),
     ("dlssnr.rs", "    let _direct = list.list.section();\n", ""),
+    // (Where a lost card stood is noted by `render/stood.rs` here.)
+    ("dlssnr.rs", "/// What a lost card's report calls its work (`crate::standing`).\npub(crate) const CARD: &str = \"layer: DLSS 5\";\n", ""),
+    ("dlssnr.rs", "            // (For a lost card's report: whether it stood in this.)\n            let noted = l.upscales(CARD);\n", ""),
+    ("dlssnr.rs", "            l.upscaled(noted);\n", ""),
     ("xess.rs", "std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf))", "crate::folder_with(\"xess\", LIBRARY)"),
     (
         "xefg.rs",

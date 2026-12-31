@@ -10,7 +10,7 @@
 //! six lists of fifty each frame, and with 400 places it wrote past them ([`LISTS`]).
 //!
 //! What has a place in one of these tables takes more in other pools as it is made, and with none left there the title stops itself: so these have to grow
-//! with the tables ([`WITH`]). Six reports of 2.2.6, five of the Native engine and one of this, end at `+0xB03E31`, where a pool of 550 entries has one for
+//! with the tables ([`WITH`]). Seven reports of 2.2.6, six of the Native engine and one of this, end at `+0xB03E31`, where a pool of 550 entries has one for
 //! each vehicle and each of the people that is there in full. Two more were found by reading what the title does with such a part, as it makes it and in play;
 //! no report ends at those. The log says how many places each of the three has, how many the title gives it, and the most that were seen taken, at one look a
 //! second.
@@ -19,8 +19,10 @@
 //! and the heap as it was, the title stopped while it loaded. So the heap is made larger by more than they take, 72 MiB of the PC's memory, none of the
 //! card's. Its size is a number in the title's data for each console. Where one of them is not what it should be, the tables stay the title's too.
 //!
-//! `LEONIDA_CROWD_ROOM=0`: the title's numbers; another number: so many places, 300 at the most. (The pool of 550 has 1,100 places in the Native engine all
-//! the same: `object_room.rs` there sees to it, with a switch of its own.)
+//! `LEONIDA_CROWD_ROOM=0`: the title's numbers; another number: so many places, 300 at the most. The pool of 550 has 1,100 places all the same: the title's own
+//! tables do not keep it from getting full, for it has room for 700 vehicles, each of them can have an entry, and people come on top. (No report ends there
+//! with the title's tables.) Only with `LEONIDA_NATIVE_OBJECT_ROOM=0` as well is it the title's: the name is the Native engine's, whose `object_room.rs`
+//! sees to it there.
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
 
@@ -197,6 +199,15 @@ fn line(taken: [u32; WITH.len()], given: [[u32; 2]; WITH.len()]) -> Option<Strin
     (!all.is_empty()).then(|| format!("crowd: places seen taken so far in the pools that go with the tables, at one look a second; {}", all.join("; ")))
 }
 
+/// What the log says at the start.
+fn begins(places: u32) -> String {
+    let heap = more(places) >> 20;
+    match places {
+        0 => format!("crowd: the title's room for people and vehicles (LEONIDA_CROWD_ROOM), but for the pool with an entry for each of them, and its heap {heap} MiB more"),
+        _ => format!("crowd: {} tables of the title's have {places} places at the least, and their heap {heap} MiB more (LEONIDA_CROWD_ROOM)", TABLES.len()),
+    }
+}
+
 /// Whether so many `taken` are said at once and not in the log's next line, which had `said`: in the last tenth, for the title stops itself when the pool is
 /// full. There with every hundredth more. (It can still fill between two looks, with nothing said.)
 fn at_once(taken: u32, said: u32, places: u32) -> bool {
@@ -235,6 +246,13 @@ fn watch(base: usize) {
     }
 }
 
+/// How many places the tables are to have, by both variables: none leaves them and all that goes with them as the title has them, 0 the tables alone. `own`:
+/// whether the first pool of [`WITH`] may have its room without them.
+fn asks_for(crowd: Option<&str>, own: bool) -> Option<u32> {
+    let places = wanted(crowd);
+    (places != 0 || own).then_some(places)
+}
+
 /// What the variable says: nothing leaves [`PLACES`], a number is one.
 fn wanted(value: Option<&str>) -> u32 {
     match value.map(str::trim) {
@@ -267,11 +285,11 @@ pub fn install(blake3_hex: &str, base: usize) {
     if blake3_hex != BUILD {
         return;
     }
-    let places = wanted(std::env::var("LEONIDA_CROWD_ROOM").ok().as_deref());
-    if places == 0 {
-        tracing::info!("crowd: the title's room for people and vehicles (LEONIDA_CROWD_ROOM)");
+    let own = leonida_core::switch::on_by_default("LEONIDA_NATIVE_OBJECT_ROOM");
+    let Some(places) = asks_for(std::env::var("LEONIDA_CROWD_ROOM").ok().as_deref(), own) else {
+        tracing::info!("crowd: the title's room for people and vehicles (LEONIDA_CROWD_ROOM, LEONIDA_NATIVE_OBJECT_ROOM)");
         return;
-    }
+    };
     // SAFETY: this exact image (its hash), mapped at `base`.
     if !ASKED.1.is(unsafe { std::slice::from_raw_parts((base + ASKED.0) as *const u8, ASKED.1.length()) }) {
         tracing::warn!("crowd: the title's room stays: +{:#x} is other code", ASKED.0);
@@ -294,7 +312,7 @@ pub fn install(blake3_hex: &str, base: usize) {
     // SAFETY: as above, and no title code runs yet; ours does all that the title's does.
     match unsafe { leonida_loader::replace(base + ASKED.0, &BEGINS, asked as *const () as usize) } {
         Ok(()) => {
-            tracing::info!("crowd: {} tables of the title's have {places} places at the least, and their heap {} MiB more (LEONIDA_CROWD_ROOM)", TABLES.len(), more(places) >> 20);
+            tracing::info!("{}", begins(places));
             if let Err(e) = std::thread::Builder::new().name("leonida-crowd-room".into()).spawn(move || watch(base)) {
                 tracing::warn!("crowd: how full the pools get is not said: {e}");
             }
@@ -336,6 +354,29 @@ mod tests {
     fn the_variable_is_read() {
         let says = |value| wanted(Some(value));
         assert_eq!((wanted(None), says("1"), says("on"), says("0"), says("off"), says(" 200 "), says("99999")), (300, 300, 300, 0, 0, 200, 300));
+    }
+
+    /// The pool with an entry for each vehicle and person has its room with the title's own tables, too.
+    #[test]
+    fn with_the_titles_own_tables_the_first_pool_still_has_its_room() {
+        assert_eq!([None, Some("150"), Some("0"), Some("off")].map(|crowd| asks_for(crowd, true)), [Some(300), Some(150), Some(0), Some(0)]);
+        // Without its own room it still gets what the larger tables need.
+        assert_eq!([None, Some("150"), Some("0"), Some("off")].map(|crowd| asks_for(crowd, false)), [Some(300), Some(150), None, None]);
+        // Each table and each pool in the one list there is, with the title's numbers.
+        let mut entries: Vec<Entry> = Vec::with_capacity(TABLES.len() + WITH.len());
+        for (which, many) in TABLES.iter().map(|which| (*which, 150)).chain(WITH.iter().map(|with| (with.which, 550))) {
+            let next = entries.last().map_or(std::ptr::null(), |last| &raw const *last);
+            entries.push(Entry { which, many, next });
+        }
+        let all = [&raw const *entries.last().unwrap()];
+        // SAFETY: a table of our own, whose entries stay where they are: there was room for all of them.
+        let ours = |which| unsafe { answer(all.as_ptr(), 1, which, 1, asks_for(Some("0"), true).unwrap(), |_, _, _| ()) };
+        assert!(TABLES.iter().all(|table| ours(*table) == 150), "the title's own");
+        assert_eq!(WITH.each_ref().map(|with| ours(with.which)), [1_100, 550, 550]);
+        // It lies in the same heap, which gets what it takes, in whole pages.
+        assert_eq!((more(0), larger(HEAP_IS, more(0))), (6 << 20, Some([0x1080_0000, 0x25a0_0000])));
+        assert!(begins(0).ends_with("but for the pool with an entry for each of them, and its heap 6 MiB more"));
+        assert_eq!(begins(300), "crowd: 23 tables of the title's have 300 places at the least, and their heap 72 MiB more (LEONIDA_CROWD_ROOM)");
     }
 
     /// The title's own number for the table and for the pool may be any.

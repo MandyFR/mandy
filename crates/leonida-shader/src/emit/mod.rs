@@ -138,6 +138,8 @@ pub mod reflect;
 pub mod vignette;
 // option-only: begin
 mod class_bits;
+mod halved_products;
+pub use halved_products::{halved_products, set_halved_products};
 mod lifted_limits;
 pub mod postfx;
 pub mod raw_reflections;
