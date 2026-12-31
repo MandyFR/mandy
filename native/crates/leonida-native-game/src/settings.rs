@@ -798,6 +798,7 @@ pub fn usual_does(key: &str, value: &str) -> bool {
 
 /// Options of the usual engine's file whose default is another here: the picture came out soft with that engine's. (That one keeps them: there textures read
 /// in full made lit roads sparkle at night, and its sharpening makes stars of single bright pixels in reflections.) The menu and the launcher read it here.
+/// With DLSS' models J and K the renderer takes "soft" where nobody chose: those keep the grain (`leonida-native-pc`, samplers.rs).
 pub const USUAL_DEFAULTS_HERE: &[(&str, &str)] = &[
     ("texture_sharpness", "full"),
     ("upscaler_sharpening", "0.2"),

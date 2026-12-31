@@ -175,6 +175,10 @@ pub(crate) fn default_of(o: usize, instead: Option<&str>, own: Option<f64>, dlss
     if let Some(v) = instead.and_then(named) {
         return Some(v);
     }
+    // (By itself it goes by DLSS' model: the row says Auto, and Full can be chosen with any model.)
+    if def.key == "texture_sharpness" {
+        return None;
+    }
     match def.target {
         Target::Upscaler | Target::FrameGenerator => named(if dlss { "dlss" } else { "fsr" }),
         target if target.layer_default().is_some() => named(crate::does::usual_text(def)),

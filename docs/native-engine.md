@@ -135,6 +135,12 @@ The same `settings.ini` gives the same picture with both engines, but for two ro
 (`USUAL_DEFAULTS_HERE` in `leonida-native-game/src/settings.rs`): **Texture sharpness** (`texture_sharpness`) is *full* here and *soft* with
 the usual engine, and **Sharpening** (`upscaler_sharpening`) 0.2 here and off there. The launcher shows the default of the engine chosen.
 
+One exception: with DLSS' models J and K (K is what RTX 20 and 30 cards get by themselves) textures nobody chose are *soft* here too. Those models keep the
+grain of a road under headlights, which model M averages. F1 says *Auto* where
+nothing is chosen; *Full*, chosen there, is full with every model. The launcher still shows *Full* where nothing is chosen, and a press on what is shown writes
+nothing: with J and K, choose *Soft* there first, then *Full*. The level is taken when the game starts: another model chosen in play
+changes it at the next start.
+
 ## Rows of the F1 menu that only this engine has
 
 | row | where | values, the first by itself | variable |

@@ -238,6 +238,10 @@ pub(crate) fn usual_text(def: &Setting) -> &'static str {
 /// the place of the default.
 pub(crate) fn told(def: &Setting, r#as: As, key: &str, pick: Option<usize>, instead: Option<&'static str>) -> Option<&'static str> {
     let chosen = pick.map(|i| def.choices[i].text);
+    // (Left alone, how sharp textures are goes by DLSS' model too, which the renderer knows.)
+    if chosen.or(instead).is_none() && key == "mip_bias" {
+        return Some("default");
+    }
     let word = chosen.or(instead).unwrap_or_else(|| usual_text(def));
     let number = def.choices.iter().find(|c| c.text == word).map(|c| c.value);
     let told = said(key, r#as, word, number);
@@ -539,7 +543,7 @@ mod tests {
         let by_itself = of("", "");
         let want = [
             ("upscaler", "default"), ("upscaler_mode", "quality"), ("dlss_preset", "default"), ("rr_preset", "e"), ("upscaler_sharpening", "0.2"), ("hud_placement", "default"),
-            ("ray_tracing", "hardware"), ("mip_bias", "off"), ("vignette", "on"), ("cutscene_bars", "on"), ("resolution", "2560x1440"), ("water_quality", "default"),
+            ("ray_tracing", "hardware"), ("mip_bias", "default"), ("vignette", "on"), ("cutscene_bars", "on"), ("resolution", "2560x1440"), ("water_quality", "default"),
             ("frame_generation", "off"), ("color_warmth", "0.0"), ("display_mode", "borderless"),
         ];
         for (key, value) in want {
@@ -556,6 +560,13 @@ mod tests {
         for (key, value) in want {
             assert_eq!(mine(key), value, "{key}");
         }
+    }
+
+    #[test]
+    fn how_sharp_textures_are_is_told_only_where_it_was_chosen() {
+        let of = |ini: &str| given(ini, "", None, Asked::default()).into_iter().rev().find(|(k, _)| *k == "mip_bias").unwrap().1;
+        let said = ["", "texture_sharpness = default\n", "texture_sharpness = off\n", "texture_sharpness = soft\n", "texture_sharpness = full\n"];
+        assert_eq!(said.map(of), ["default", "default", "0", "auto-soft", "off"]);
     }
 
     #[test]

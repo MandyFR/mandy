@@ -89,15 +89,18 @@ fn in_programs(texels: u32, var: impl Fn(&str) -> Option<String>) -> bool {
 }
 
 /// What the player wants added to the level of every sampler of surfaces, the bits of it ([`leonida_native_game::settings::Target::MipBias`]).
-static BIAS: AtomicU32 = AtomicU32::new(0);
+static BIAS: AtomicU32 = AtomicU32::new(NOBODY);
+/// Nobody chose (the bits of no number).
+const NOBODY: u32 = u32::MAX;
 
 /// Counts for the samplers the engine makes from then on, which it does as it starts.
 pub(crate) fn set_bias(bias: Option<f64>) {
-    BIAS.store((bias.unwrap_or(0.0) as f32).to_bits(), Relaxed);
+    BIAS.store(bias.map_or(NOBODY, |bias| (bias as f32).to_bits()), Relaxed);
 }
 
 fn bias() -> Option<f32> {
-    let wanted = f32::from_bits(BIAS.load(Relaxed));
+    let chosen = Some(BIAS.load(Relaxed)).filter(|&bits| bits != NOBODY).map(f32::from_bits);
+    let wanted = wanted(chosen, super::upscaler::by_dlss().is_some_and(super::dlss::keeps_grain));
     if wanted == 0.0 {
         return None;
     }
@@ -106,6 +109,12 @@ fn bias() -> Option<f32> {
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| tracing::info!("PC renderer: {added:+.3} is added to the level of textures (part of the output that is drawn: {part:?})"));
     Some(added)
+}
+
+/// The player's; where nobody chose, textures in full, but a level less for the models of DLSS that keep their grain (`grainy`): under headlights at night
+/// a road then had 31 and 57 % fewer single bright points with model K in two views, and as many with M (RTX 4070 Laptop, 1440p, Quality).
+fn wanted(chosen: Option<f32>, grainy: bool) -> f32 {
+    chosen.unwrap_or(if grainy { MIP_AUTO_SOFT as f32 } else { 0.0 })
 }
 
 /// `part`: how much of the output's width is drawn for an upscaler of ours. The scene has fewer pixels than the screen then, and textures would be read
@@ -253,6 +262,15 @@ mod tests {
         assert_eq!(of([3, 3, 2], 0, 0, -20.0), D3D12_MIP_LOD_BIAS_MIN);
         for kept in [of([1, 1, 2], 0, 4, -1.0), of([1, 1, 2], 1, 0, -1.0), of([1, 1, 0], 0, 0, -1.0), of([0, 0, 2], 0, 0, -1.0), of([1, 1, 2], 0, 0, 0.0)] {
             assert_eq!(kept, -0.5);
+        }
+    }
+
+    #[test]
+    fn by_itself_a_model_that_keeps_grain_gets_softer_textures() {
+        let soft = MIP_AUTO_SOFT as f32;
+        assert_eq!([wanted(None, false), wanted(None, true)], [0.0, soft]);
+        for grainy in [false, true] {
+            assert_eq!([0.0, soft, -1.5].map(|chosen| wanted(Some(chosen), grainy)), [0.0, soft, -1.5], "what the player chose stays");
         }
     }
 
