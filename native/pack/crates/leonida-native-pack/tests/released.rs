@@ -1068,6 +1068,20 @@ mod reading {
         }
     }
 
+    /// The programs that leave endless light out are made anew behind a pack of number 6 on NVIDIA's cards, with rays and without, and on no other kind.
+    #[test]
+    fn what_leaves_endless_light_out_is_made_anew_on_nvidias_cards_alone() {
+        let _one = ONE_CARD.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(emit::leave_endless_light_out().count(), 25);
+        for kind in CARDS.into_iter().chain(["nvidia-32-without-rays"]) {
+            let card: Card = kind.parse().expect("a kind of card");
+            set_card(card);
+            for hash in emit::leave_endless_light_out() {
+                assert_eq!([6, 7].map(|since| is_made_anew(hash, card, since).named_here), [kind.starts_with("nvidia-"), false], "{hash:016x}, {kind}");
+            }
+        }
+    }
+
     /// A kind of card whose line is another is named, with both.
     #[test]
     fn the_kinds_of_card_that_a_change_touches_are_named() {

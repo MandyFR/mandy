@@ -472,10 +472,11 @@ fn anew_on(card: Card, since: u32) -> bool {
 
 /// [`anew`] of the programs that are another on some cards alone, on the card that [`set_card`] said. With number 6 one that counts rays adds for a whole
 /// wave on Intel's cards, and 22 ask for waves of 64 lanes on those of the kind `amd-64-later`; with number 7 on NVIDIA's cards 318 that rays call end their
-/// places in the heap of views (these stand in a table; all others that do are told by [`names_views`]), and 337 ask for no
-/// barycentrics on a card that has none. (Asked behind every pack: [`Before::has`].)
+/// places in the heap of views (these stand in a table; all others that do are told by [`names_views`]), and 25 behind the reflections keep the console's
+/// rule for endless light; and 337 ask for no barycentrics on a card that has none. (Asked behind every pack: [`Before::has`].)
 fn anew_on_this_card(hash: u64, since: u32) -> bool {
-    since < 6 && (emit::joins_additions(hash) || emit::whole_waves(hash)) || since < 7 && (emit::lean() && emit::called_by_hits(hash) || emit::made_without_barycentrics(hash))
+    since < 6 && (emit::joins_additions(hash) || emit::whole_waves(hash))
+        || since < 7 && (emit::lean() && (emit::called_by_hits(hash) || emit::leaves_endless_light_out(hash)) || emit::made_without_barycentrics(hash))
 }
 
 /// Why who has a pack of an earlier number gets a program as it is made now ([`is_made_anew`]).
