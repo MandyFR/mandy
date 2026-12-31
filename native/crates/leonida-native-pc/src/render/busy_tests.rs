@@ -105,3 +105,14 @@ fn what_a_reading_costs() {
     stop.store(true, Relaxed);
     threads.into_iter().for_each(|t| t.join().unwrap());
 }
+
+#[test]
+fn threads_that_work_beside_the_frame_are_known_by_their_names() {
+    let beside = |name: &str| {
+        // SAFETY: always there.
+        let asks = || beside(unsafe { GetCurrentThreadId() });
+        std::thread::Builder::new().name(name.into()).spawn(asks).unwrap().join().unwrap()
+    };
+    let names = ["pc-loads-3", "pipelines 0", "pc-noted", "one of the engine's"];
+    assert_eq!(names.map(beside), [true, true, false, false], "the frame waits for what is noted");
+}

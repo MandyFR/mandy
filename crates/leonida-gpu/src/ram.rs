@@ -68,7 +68,7 @@ fn memory() -> Option<Memory> {
         total: m.ullTotalPhys,
         free: m.ullAvailPhys,
         commit_limit: m.ullTotalPageFile,
-        commit_free: m.ullAvailPageFile,
+        commit_free: m.ullAvailPageFile + crate::page_file::held(),
     })
 }
 

@@ -28,6 +28,7 @@ pub(crate) mod hour;
 mod instance_list;
 mod job_share;
 pub(crate) mod jobs;
+pub(crate) mod list_room;
 pub mod map_cursor;
 pub(crate) mod path_tracing;
 #[cfg(test)]
@@ -171,6 +172,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         requests::install(base)?;
         uploads::install(base)?;
         object_room::install(base)?;
+        list_room::install(base)?;
         shared_shader::install(base)?;
         hair_shadow::install(base)?;
         no_effects::install(base)?;

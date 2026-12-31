@@ -1145,6 +1145,8 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let digest = super::amd::keyed(digest, h, program.as_ref());
     // And a limit that is lifted (`lifted_limits::LIMITS`).
     let digest = super::lifted_limits::keyed(digest, h);
+    // And products made without a 64-bit number (`halved_products::PROGRAMS`).
+    let digest = super::halved_products::keyed(digest, h);
     // option-only: end
     // And the ray-tracing diagnostics switched on, for those programs too.
     rt_diagnostics_keyed(digest, rt_diagnostics_of(h, super::sites::rt_diagnostics()))
@@ -1654,7 +1656,8 @@ mod tests {
         // (and the reflections' second translation, `emit::raw_reflections`, and `emit::class_bits`, likewise)
         // (and the nested joins of a Radeon's one program, `emit::amd::NESTS`)
         // (and the counts of an Intel card's rays, `emit::amd::JOINED_ADDS`)
-        assert_eq!(scoped.len(), 16);
+        // (and the products without a 64-bit number, `emit::halved_products`)
+        assert_eq!(scoped.len(), 17);
         assert!(scoped[8..].iter().all(|s| !core.contains(s) && !aux.contains(s)));
         // Their tests are an auxiliary source more. The count of those below stands in the key of an AMD host, where a
         // new number would cost its players every translation: the file is looked at here, and not counted there.

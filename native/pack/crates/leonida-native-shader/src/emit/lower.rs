@@ -2860,6 +2860,10 @@ pub fn set_host_sparing_barycentrics(sparing: bool) {
 
 /// See [`set_host_sparing_barycentrics`].
 pub fn host_sparing_barycentrics() -> bool {
+    #[cfg(test)]
+    if super::TEST_SPARING.get() {
+        return true;
+    }
     HOST_SPARING_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -4983,7 +4987,12 @@ impl<'a> Lower<'a> {
     /// input): i is y and j is z.
     /// shortcut: triangles only; on lines and points the console's i and j
     /// are not checked against the host's weights.
+    ///
+    /// For a card without barycentrics ([`super::without_barycentrics`]): zero. No read weighs with it there ([`Self::corners`]).
     fn barycentric(&mut self, kind: Barycentric, index: u8) -> Val {
+        if !super::may_ask_for_barycentrics() {
+            return Val::I32(self.s.m.i32(0));
+        }
         let Some(mode) = interp_mode(kind) else {
             return Val::Missing("pull-model barycentrics");
         };
@@ -14993,6 +15002,11 @@ impl<'a> Lower<'a> {
         })
     }
 
+    /// Whether a parameter may be read at the triangle's corners: a card without barycentrics has none of that either, and refuses the program.
+    fn corners() -> Result<(), Why> {
+        if super::may_ask_for_barycentrics() { Ok(()) } else { Err("reckoned weights, for a card without barycentrics") }
+    }
+
     /// Channel `ch` of input row `row` evaluated as `eval` says, as raw bits.
     fn eval_channel(&mut self, row: u8, ch: u8, eval: Eval) -> Result<V, Why> {
         let (id, col) = self
@@ -15013,6 +15027,7 @@ impl<'a> Lower<'a> {
                 _ => Err("an input"),
             };
         };
+        Self::corners()?;
         let v0 = self.vertex_input(id, col, 0);
         let c = self.cur;
         let mut acc = p0.then_some(v0);
@@ -15036,6 +15051,7 @@ impl<'a> Lower<'a> {
         let Eval::Weights { p0, i, j } = eval else {
             return Err("a packed 16-bit pair interpolated by the host");
         };
+        Self::corners()?;
         let vertex = |l: &mut Self, k: u8| -> V {
             let f = l.vertex_input(id, dword, k);
             let mut raw = l.as_int(f);

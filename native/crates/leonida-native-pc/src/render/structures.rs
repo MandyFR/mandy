@@ -2,6 +2,7 @@
 use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, BOTTOM, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, TOP};
 use super::super::records;
 use super::super::steps::Does;
+use super::super::unbuilt;
 use super::*;
 use crate::system::pieces;
 
@@ -85,6 +86,8 @@ struct Build {
     notes: u64,
     /// Where on the bench its smaller size goes, and the engine's buffer for that.
     size: Option<(u64, usize)>,
+    /// Of geometry and built from nothing: whether nothing was built there since its memory was dealt out ([`unbuilt::builds`]).
+    first: Option<bool>,
 }
 
 /// An address on the card as our programs take one: on 16 bytes, and what is left of it.
@@ -160,7 +163,7 @@ impl Recorder {
             self.step_waits();
             let (mut empty, mut says) = (Vec::new(), Vec::new());
             for (&from, &to) in from.iter().zip(to) {
-                let (Some((_, Some(source))), Some((room, _))) = (r.rays.at(from), r.rays.at(to)) else {
+                let (Some((_, Some(source))), Some((room, there))) = (r.rays.at(from), r.rays.at(to)) else {
                     r.why("a structure to be made smaller that was never built, or has no memory of ours");
                     continue;
                 };
@@ -173,6 +176,9 @@ impl Recorder {
                 self.step(Does::Smaller, [0; 2]);
                 list.CopyRaytracingAccelerationStructure(to, from, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
                 r.rays.made_small(from, to, &mut says);
+                if let Some(open) = &self.open {
+                    unbuilt::builds(open.number, to, there.is_none_or(|b| b.top));
+                }
                 r.rays.counts.made_small.fetch_add(1, Relaxed);
                 if let Err(why) = self.grows(&mut list, BUILD) {
                     return r.why(&why);
@@ -312,11 +318,16 @@ impl Recorder {
             crate::engine::order::builds();
             self.barriers();
             let r = self.shared();
+            let of = |instances: bool| jobs.iter().filter(move |j| (j.of.kind == TOP) == instances);
+            if of(true).next().is_some() && of(false).next().is_some() {
+                r.rays.counts.both_kinds.fetch_add(1, Relaxed);
+            }
             let mut batch = Batch::default();
-            for job in jobs {
-                // (Instances are looked up in front of all the builds of a batch, in what the card wrote behind those of the batch before. And what they name is not
-                // built anew beside them.)
-                if r.rays.card_keeps() && batch.builds.iter().any(|b| (b.of.kind == TOP) != (job.of.kind == TOP)) {
+            for job in of(false).chain(of(true)) {
+                // (Builds of a batch run beside each other: what instances name has to be built in one before theirs, whichever the call asks for first. The
+                // list of places says it is there as soon as it is recorded. And instances are looked up in front of all the builds of a batch: where the card
+                // keeps that list, in what it wrote behind those of the batch before.)
+                if batch.builds.iter().any(|b| (b.of.kind == TOP) != (job.of.kind == TOP)) {
                     self.finish(&mut batch);
                 }
                 if let Err(why) = self.prepare(&mut batch, job) {
@@ -466,16 +477,15 @@ impl Recorder {
             places.push([numbers_at, corners_at]);
         }
 
-        if top && crash::asked() {
-            // SAFETY: the caller's.
-            unsafe { self.look_at(job) };
-        }
+        // SAFETY: the caller's.
+        let named = if top && crash::asked() { unsafe { self.look_at(job) } } else { Default::default() };
         let descriptions = if top { 64 * u64::from(job.of.count) } else { 0 };
         let needs = notes + 512 + descriptions + geometries.iter().map(|g| g.unpacked().iter().sum::<u64>()).sum::<u64>();
         // SAFETY: the caller's.
         unsafe { self.make_room(batch, needs, job.to) }?;
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
-        let mut build = Build { to: job.to, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), triangles, notes: 0, size: None };
+        let mut build = Build { to: job.to, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), triangles, notes: 0, size: None, first: None };
+        build.first = (!top && !again).then(|| before.is_none_or(|b| b.top));
         let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
         let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small), top };
         let place = all.built(job.to, is, kept, top, &mut batch.says);
@@ -543,6 +553,10 @@ impl Recorder {
             build.size = Some((self.bench(8), job.size_to));
         }
         batch.builds.push(build);
+        if let (true, Some(open)) = (top, &self.open) {
+            let left = u64::from(job.of.count) - named.0.len() as u64;
+            unbuilt::names(open.number, r.ends.all(), named.0, &named.1, left);
+        }
 
         let c = &all.counts;
         if top {
@@ -558,17 +572,25 @@ impl Recorder {
         Ok(())
     }
 
-    /// What the instances of a structure name that the builder must not see ([`crash`]): read from the card's memory, slowly.
-    unsafe fn look_at(&self, job: &Job) {
+    /// What the instances of a structure name that the builder must not see ([`crash`]): read from the card's memory, slowly. The addresses they name; and
+    /// those of them where no such structure lies any more.
+    unsafe fn look_at(&self, job: &Job) -> (Vec<u64>, Vec<u64>) {
         let r = self.shared();
+        let (mut names, mut others) = (Vec::new(), Vec::new());
         for i in 0..job.of.count {
             let mut d = [0u32; 16];
             // SAFETY: our own words; memory that was seen to be there.
             if !unsafe { r.space.read(r.space.title_address(job.of.at + 64 * u64::from(i)), d.as_mut_ptr().cast(), 64) } {
                 r.why("instances that cannot be read");
-                return;
+                break;
             }
             let at = u64::from(d[14]) | u64::from(d[15]) << 32;
+            if r.rays.holds(at) {
+                names.push(at);
+                if r.rays.is_anothers(at) {
+                    others.push(at);
+                }
+            }
             let bad = match r.rays.at(at) {
                 Some((_, Some(built))) if built.flags & !0x3f == 0 => None,
                 Some((_, Some(_))) => Some("an instance of a structure with odd flags"),
@@ -584,6 +606,7 @@ impl Recorder {
                 r.why_of("an instance that lies nowhere", || format!("{i} of {} for {:#x}: {d:x?}", job.of.count, job.to));
             }
         }
+        (names, others)
     }
 
     /// How far a program of ours may read from an address of the engine's on, counted from the 16 bytes it lies in (`at` behind them).
@@ -729,6 +752,9 @@ impl Recorder {
                 let does = if b.of.kind == TOP { Does::OfInstances } else if b.again { Does::Updates } else { Does::Builds };
                 self.step(does, [count.into(), b.triangles.into()]);
                 list.BuildRaytracingAccelerationStructure(&desc, size.as_ref().map(std::slice::from_ref));
+                if let (Some(first), Some(open)) = (b.first, &self.open) {
+                    unbuilt::builds(open.number, b.to, first);
+                }
                 if let Err(why) = self.grows(&mut list, BUILD) {
                     return r.why(&why);
                 }

@@ -536,7 +536,7 @@ impl Tex {
         };
         let c = &self.card.counts;
         c.making.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-        slow::spent(On::Making, began.elapsed());
+        slow::spent(On::Making, began);
         if let Some(m) = &made {
             c.made.fetch_add(1, Relaxed);
             c.alive.fetch_add(1, Relaxed);
@@ -1474,6 +1474,7 @@ impl Card {
         if !self.keep_heaps.load(Relaxed) {
             lock(&self.fullness).look([used, room]);
         }
+        let room = limit::steady(room);
         self.left.store(limit::left_for_files([used, room]), Relaxed);
         Some((room, used))
     }
@@ -1972,7 +1973,7 @@ impl Card {
             let waited = unsafe { self.resident.SetEventOnCompletion(ready, HANDLE::default()) };
             self.held_back.store(false, Relaxed);
             // (Part of getting a texture its memory, wherever that is waited for.)
-            slow::spent(On::Making, began.elapsed());
+            slow::spent(On::Making, began);
             let took = began.elapsed().as_micros() as u64;
             self.counts.memory_waits.fetch_add(1, Relaxed);
             self.counts.memory_waited.fetch_add(took, Relaxed);
@@ -2666,7 +2667,9 @@ impl Worker {
         };
         card.snapshot_trim();
         // (Outside the locks: it takes a while.)
-        slow::freed((gone, chunks));
+        if !gone.is_empty() || !chunks.is_empty() {
+            slow::freed((gone, chunks));
+        }
     }
 
     /// Sleeps until there is something to do.
@@ -4085,17 +4088,23 @@ mod tests {
         assert!(early > 100, "{early} lists ended for it");
     }
 
-    /// By itself only with AMD's own driver.
+    /// By itself only with AMD's own driver and with Intel's.
     #[test]
-    fn the_files_lists_go_without_barriers_on_amds_cards_alone() {
+    fn the_files_lists_go_without_barriers_on_amds_cards_and_intels_alone() {
+        use super::super::card::{Intel, Radeon, TEST_INTEL, TEST_RADEON, copy_barriers};
         let Some(gpu) = Gpu::get() else { return };
-        for amds in [None, Some(super::super::card::Radeon::Rdna2), Some(super::super::card::Radeon::Rdna3), Some(super::super::card::Radeon::Later)] {
-            super::super::card::TEST_RADEON.set(amds);
-            let (has, says) = (Card::new(&gpu.device).expect("a card").barriers, super::super::card::copy_barriers());
-            super::super::card::TEST_RADEON.set(None);
-            // (Where the tests run with the switch, that says, in any of its words.)
+        let amds = [Radeon::Rdna2, Radeon::Rdna3, Radeon::Later].map(|kind| (Some(kind), None));
+        let intels = [Intel::First, Intel::Second, Intel::Other].map(|kind| (None, Some(kind)));
+        for (amd, intel) in [(None, None)].into_iter().chain(amds).chain(intels) {
+            TEST_RADEON.set(amd);
+            TEST_INTEL.set(intel);
+            let (has, says) = (Card::new(&gpu.device).expect("a card").barriers, copy_barriers());
+            TEST_RADEON.set(None);
+            TEST_INTEL.set(None);
+            // (Where the tests run with the switch, that says, in any of its words. And the card they run on may be one of these.)
             let by_itself = std::env::var_os("LEONIDA_COPY_QUEUE_BARRIER").is_none();
-            assert_eq!(has, if by_itself { amds.is_none() } else { says }, "{amds:?}");
+            let usual = copy_barriers() && amd.is_none() && intel.is_none();
+            assert_eq!(has, if by_itself { usual } else { says }, "{amd:?}, {intel:?}");
         }
     }
 

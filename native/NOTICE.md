@@ -1626,6 +1626,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 `../apps/leonida/src/trees.rs`
 
+- After WingVIn 0.1.22 (`fbc70cfd`, GPL-3.0-or-later): `render/page_file.rs` after `crates/pengvin-linux/src/page_file_windows.rs`; the limit of the card's
+  memory that stays low after it fell (`Steady`, `render/limit.rs`) after `crates/pengvin-vk/src/um/allowance.rs`.
 - After KittenSX 0.0.12 by way of WingVIn (`246e034a`, `tree_handoff.rs`: the four factors), GPL-3.0-or-later.
 
 `../crates/leonida-hle/src/modules/dstorage/paint.rs`
