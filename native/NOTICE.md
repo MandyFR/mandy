@@ -133,6 +133,10 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
 - **A search without end in the last job of a view** (`leonida-native-pc` `engine/unheld.rs`): after Fidelity's `heap_events.rs`, by way of Hustler AMD
   (GPL-3.0-or-later).
 - **The engine's own pictures made while the game loads** (`leonida-native-pc` `render/targets_ahead.rs`): Hustler AMD (GPL-3.0-or-later).
+- **The card's memory reserved with Windows** (`leonida-native-pc` `render/reserve.rs`): as `../crates/leonida-gpu/src/cardmem/reserve.rs`, after
+  devGiancarloP (clancy-larp `34b4b6b`, GPL-3.0-or-later).
+- **Textures come back only after the card was full, and five minutes apart** (`leonida-native-pc` `render/files_card.rs`, `MayBack`): Darner, by way of VIctory Bogdy
+  V3.5 (`36d27f9`, GPL-3.0-or-later).
 - **A texture that moves before it is filled** (`leonida-native-pc` `render/files_card.rs`): pyrodonkey's Hustler-AMD, by way of Hustler AMD (`2bc16e9`,
   GPL-3.0-or-later).
 - **No barrier on a queue that only copies, on AMD's cards** (`leonida-native-pc` `render/card.rs`, `copy_barriers`, `render/files_card.rs` and `render/carry.rs`): as in the classic
