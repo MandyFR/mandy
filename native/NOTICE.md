@@ -1743,6 +1743,11 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 - From vodka-continued (`0288403d`, Sinkleberg, GPL-3.0-or-later): a last piece of the step's extension that ends with the frame is read, and none is
   counted twice. Written as the usual engine has it (`../crates/leonida-formats/src/xma.rs`), with its tests.
 
+`crates/leonida-native-formats/src/xma.rs` (`pcm`, `pcm_sse2`)
+
+- After VODKA by skuza (`fcffdc1`, skuzadev, GPL-3.0-or-later): the output goes to 16 bits eight samples at a time. As the usual engine has it
+  (`../crates/leonida-formats/src/xma.rs`), with its tests.
+
 `crates/leonida-native-pc/src/render/rays_far.rs` (after `../crates/leonida-gpu/src/rt/nothing.rs` and `gathers.rs`)
 
 - The empty structure's one instance: after `trinityforever15/larp-amd-rdna2` (`8d0b95e2`, TrinityForever15, GPL-3.0) by way of `DismalWraps/Palmline`
