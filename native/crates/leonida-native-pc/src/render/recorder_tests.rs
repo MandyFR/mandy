@@ -647,6 +647,41 @@ fn a_runaway_count_of_particles_is_held() {
     assert!(said.is_empty(), "{said:?}");
 }
 
+/// A root view of the title's own that names nothing: its program reads noughts, and the log counts it, for behind them it may read what is nobody's.
+#[test]
+fn a_root_view_that_names_nothing_is_counted() {
+    const READS: &str = "ByteAddressBuffer i : register(t3, space1); RWByteAddressBuffer o : register(u4, space1);
+        [numthreads(1, 1, 1)] void main() { o.Store2(0, uint2(i.Load(4), 7)); }";
+    let Some(code) = compiled("cs_6_6", READS) else { return };
+    let data = Data { stage: COMPUTE, roots: [vec![], vec![ROOT_SRV], vec![ROOT_UAV]], ..Data::default() }.written();
+    let object = Object { programs: vec![(5, 0xc0de)], parts: vec![] };
+    let Some(mut d) = Desk::new("rootless", &[(0xc0de, 3, 0, data, code)], &[object]) else { return };
+    d.write(HIGH + 0x200, &[0, 41]);
+    let program = d.m.take(0x130);
+    put(program + 0x108, [0xffu8; 4]);
+    put(program + 0x110, [ROOT_SRV, 1]);
+    put(program + 0x112, [ROOT_UAV, 1]);
+    put(program + 0x120, 1usize);
+    d.set(at::PROGRAM, program);
+    let (_, _, shader, unordered) = Pipe::Compute.values();
+    d.set(unordered, RESULTS);
+    let mut ran = |view: u64| {
+        d.write(RESULTS, &[9, 9]);
+        d.set(shader, view);
+        // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+        unsafe { d.rec.dispatch([1, 1, 1], None) };
+        (d.results(2), d.count(|c| &c.rootless))
+    };
+    assert_eq!(ran(HIGH + 0x200), (vec![41, 7], 0));
+    assert_eq!(ran(0), (vec![0, 7], 1));
+    assert_eq!(ran(HIGH + 0x200), (vec![41, 7], 1));
+    assert!(d.r.line().contains("; 1 root views named nothing, and got noughts"), "{}", d.r.line());
+    let said = d.r.behind_the_noughts();
+    let at = format!("what nobody bound gets {} MiB at {:#x}", d.r.nothing.bytes >> 20, d.r.nothing.va);
+    assert!(said.starts_with(&at), "{said}");
+    d.quiet();
+}
+
 /// The gathers of far light stand between barriers on a Radeon alone, and do what they did there.
 #[test]
 fn a_gather_of_far_light_runs_between_barriers_on_a_radeon() {

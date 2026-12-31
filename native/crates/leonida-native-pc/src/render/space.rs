@@ -973,6 +973,13 @@ impl Space {
         format!("the title's own memory at {}; windows at {}", runs(shown.collect()), runs(windows.map(|w| (w.va, 2 * STEP)).collect()))
     }
 
+    /// The same one by one, with what each is ([`super::behind`]).
+    pub(super) fn stretches(&self) -> Vec<super::behind::Stretch> {
+        let shown = self.shown.iter().filter_map(OnceLock::get).map(|s| (s.va, s.to - s.from, "the title's own memory, shown in place"));
+        let windows = self.parts.iter().filter_map(OnceLock::get).flat_map(|p| [&p.window, &p.earlier[0], &p.earlier[1]]).filter_map(OnceLock::get);
+        shown.chain(windows.map(|w| (w.va, 2 * STEP, "windows for the title's buffers"))).collect()
+    }
+
     /// What lies at one of the card's addresses, for the report of a card that stopped.
     pub(crate) fn what_is(&self, va: u64) -> Option<String> {
         if let Some(s) = self.shown.iter().filter_map(OnceLock::get).find(|s| va.wrapping_sub(s.va) < s.to - s.from) {

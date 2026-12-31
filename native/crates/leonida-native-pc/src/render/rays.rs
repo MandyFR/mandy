@@ -939,6 +939,14 @@ impl Rays {
         (self.places.at(), [self.structures.va as u32, (self.structures.va >> 32) as u32, ENTRIES])
     }
 
+    /// The two stretches of addresses, with what each is ([`super::behind`]).
+    pub(super) fn stretches(&self) -> [super::behind::Stretch; 2] {
+        [(&self.structures, "structures for rays"), (&self.pool, "what is kept beside them")].map(|(field, what)| {
+            let all = field.addresses();
+            (all.start, all.end - all.start, what)
+        })
+    }
+
     /// An address lies in the structures' memory.
     pub(crate) fn holds(&self, at: u64) -> bool {
         at.wrapping_sub(self.structures.va) < SPAN

@@ -319,6 +319,8 @@ counts! {
     runs_kept,
     /// Entries of ready tables the engine has written.
     ready_written,
+    /// Root views of the title's own that named nothing: their programs got noughts, and may read behind them ([`super::behind`]).
+    rootless,
     /// Constants copied for a list, and their bytes.
     beside,
     beside_bytes,
@@ -526,6 +528,12 @@ impl Renderer {
         self.rays.what_is(va).or_else(|| nothing.then(|| format!("{:#x} bytes into what stands for constants and bytes nobody bound", va - self.nothing.va)))
     }
 
+    /// Where the noughts lie that stand for what nobody bound, and what is behind them.
+    pub(super) fn behind_the_noughts(&self) -> String {
+        let all = self.space.stretches().into_iter().chain(self.rays.stretches()).chain(super::ours::stretches()).collect();
+        super::behind::says(self.nothing.va, self.nothing.bytes, all)
+    }
+
     /// The engine ended a frame. What is given back by the number of frames goes on if it counts ([`super::ends`]).
     pub(crate) fn frame(&self) {
         super::card::look();
@@ -587,6 +595,7 @@ impl Renderer {
             + &format!("; {} views of buffers made for one draw, {} of them copied into a run", n(&c.own_views), n(&c.own_copied))
             + &format!("; {} runs of views known by their tables", n(&c.runs_kept))
             + &format!("; {} views of draws' own that were there", n(&c.own_again))
+            + &format!("; {} root views named nothing, and got noughts", n(&c.rootless))
     }
 }
 
@@ -2994,12 +3003,14 @@ impl Recorder {
             {
                 for v in all {
                     let i = v.slot.wrapping_sub(first);
-                    let mut va = 0;
+                    let (mut va, mut address) = (0, 0);
                     if i < count {
-                        let address = r.space.title_address(ctx!(self, values + 8 * usize::from(i)));
+                        address = r.space.title_address(ctx!(self, values + 8 * usize::from(i)));
                         let near = if stage.stage == Stage::Vertex && matches!(kind, Kind::Shader) { self.list_near(list, address) } else { None };
                         va = near.unwrap_or_else(|| self.reached("a root address", address, 4));
                     }
+                    // (Address nought has a place of its own where the title has memory in the first 2 GiB: the window's beginning, with nothing behind it.)
+                    self.tally.rootless += u64::from(address == 0 || va == 0);
                     self.set(list, n, v.at.into(), kind, if va == 0 { nothing } else { va });
                 }
             }

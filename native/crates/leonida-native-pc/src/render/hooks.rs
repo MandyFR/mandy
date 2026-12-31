@@ -152,6 +152,11 @@ pub(super) fn before_the_loss() -> String {
     STATE.get().map_or_else(String::new, |s| s.lists.before_the_loss())
 }
 
+/// See [`super::behind`].
+pub(super) fn behind_the_noughts() -> Option<String> {
+    STATE.get().map(|s| s.r.behind_the_noughts())
+}
+
 /// See [`Submission::how_far`].
 pub(super) fn how_far() -> Option<String> {
     STATE.get().map(|s| s.lists.how_far())
