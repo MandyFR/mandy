@@ -49,9 +49,11 @@ SamplerState _74 : register(s0, space0);
 SamplerState _75 : register(s1, space0);
 
 static uint3 gl_WorkGroupID;
+static uint gl_LocalInvocationIndex;
 struct SPIRV_Cross_Input
 {
     uint3 gl_WorkGroupID : SV_GroupID;
+    uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
 groupshared uint _79[1155];
@@ -75,11 +77,9 @@ float2 spvUnpackHalf2x16(uint value)
 void comp_main()
 {
     uint4 _92 = asuint(_71_m0[1u]);
-    _79[1154u] = 0u;
     GroupMemoryBarrierWithGroupSync();
-    uint _107;
-    InterlockedAdd(_79[1154u], (WaveGetLaneIndex() == 0u) ? 32u : 0u, _107);
-    uint _108 = WaveReadLaneFirst(_107);
+    // (Which half of the group this wave is, by the thread it holds: some of AMD's drivers may do an atomic of one lane twice.)
+    uint _108 = WaveActiveAnyTrue(gl_LocalInvocationIndex == 0u) ? 0u : 32u;
     uint _110 = (_108 + WaveGetLaneIndex()) % 8u;
     uint _113 = _108 + WaveGetLaneIndex();
     uint _115 = (_113 / 8u) % 8u;
@@ -4139,5 +4139,6 @@ void comp_main()
 void main(SPIRV_Cross_Input stage_input)
 {
     gl_WorkGroupID = stage_input.gl_WorkGroupID;
+    gl_LocalInvocationIndex = stage_input.gl_LocalInvocationIndex;
     comp_main();
 }
