@@ -430,6 +430,8 @@ describe('reduceRun: the run ended', () => {
     expect(reduceRun(STARTING, status({ ...lost, modAtFault: null }))).not.toHaveProperty('modAtFault')
     expect(reduceRun(STARTING, status({ ...lost, shortFile: 'a.rpf (1.0 / 2.0 GB)' }))).toMatchObject({ shortFile: 'a.rpf (1.0 / 2.0 GB)' })
     expect(reduceRun(STARTING, status({ ...lost, shortFile: null }))).not.toHaveProperty('shortFile')
+    expect(reduceRun(STARTING, status({ ...lost, damagedFile: 'a.rpf' }))).toMatchObject({ damagedFile: 'a.rpf' })
+    expect(reduceRun(STARTING, status({ ...lost, damagedFile: null }))).not.toHaveProperty('damagedFile')
   })
 
   test('an end event in ready returns the same state object', () => {

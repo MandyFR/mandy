@@ -812,6 +812,8 @@ export interface ProcessStatus {
   modAtFault?: string | null
   /** PLAY that crashed: the game's file whose copy did not finish, with both sizes. */
   shortFile?: string | null
+  /** PLAY that failed: the game's file the native engine found damaged on the drive. */
+  damagedFile?: string | null
   /** It ended on something the team can look into: a report on it can be sent. */
   reportable?: boolean
   /** What the game itself gave up with, in English (`gameSaid`). */

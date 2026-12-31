@@ -195,7 +195,10 @@ pub(crate) struct Facts {
     has_rt: Option<bool>,
     /// Hardware (non-software) adapters.
     adapters: usize,
+    /// What the system has of the PC's memory.
     pub(crate) ram_gb: f64,
+    /// What is in the PC by its firmware; 0 where that does not say.
+    installed_gb: f64,
 }
 
 #[cfg(windows)]
@@ -249,6 +252,7 @@ pub(crate) fn facts() -> Facts {
             facts.ram_gb = memory.ullTotalPhys as f64 / (1u64 << 30) as f64;
         }
     }
+    facts.installed_gb = crate::memory::detect().iter().map(|module| module.capacity_bytes).sum::<u64>() as f64 / (1u64 << 30) as f64;
     facts
 }
 
@@ -783,13 +787,27 @@ fn memory_for(facts: &Facts, config: &Config, free: impl FnOnce(&Path) -> Option
     check_memory(facts, &crate::process::run_cache_dir(config), free)
 }
 
+/// Whether the card is inside the processor and has what Windows lacks of the PC's memory. (What a fault or a setting keeps from
+/// Windows is not the card's: it has to be as much as the card says it has, but for what the firmware holds.)
+fn lends_to_the_card(facts: &Facts) -> bool {
+    let missing = facts.installed_gb - facts.ram_gb;
+    facts.ram_gb > 0.0 && missing >= 1.0 && (missing - facts.vram_gb).abs() < 1.0
+}
+
+/// Beside such a card this is enough for Windows and the game. (Nobody measured where it begins to be too little: an ROG Xbox Ally X
+/// keeps 14 of its 24 GB with 10 for the card, and a PC with 16 GB that lends 4 or more is told as before.)
+const ENOUGH_BESIDE_THE_CARD_GB: f64 = 12.0;
+
 fn check_memory(facts: &Facts, cache_dir: &Path, free: impl FnOnce(&Path) -> Option<f64>) -> Check {
     let title = "Memory and disk";
     let mut notes = Vec::new();
     let mut status = Status::Ok;
     let ram = (facts.ram_gb > 0.0).then(|| format!("{:.0}", facts.ram_gb));
+    let lent = facts.ram_gb >= ENOUGH_BESIDE_THE_CARD_GB && lends_to_the_card(facts);
     let mut free_text = None;
-    if facts.ram_gb > 0.0 {
+    if lent {
+        notes.push(format!("{:.0} GB RAM, {:.0} GB of it for the card.", facts.installed_gb, facts.vram_gb));
+    } else if facts.ram_gb > 0.0 {
         if facts.ram_gb < 15.0 {
             status = Status::Warn;
             notes.push(format!("{:.0} GB RAM: 16 GB or more is needed; keep the pagefile System Managed and close other apps.", facts.ram_gb));
@@ -806,7 +824,13 @@ fn check_memory(facts: &Facts, cache_dir: &Path, free: impl FnOnce(&Path) -> Opt
             notes.push(format!("{free:.0} GB free on the shader cache drive."));
         }
     }
+    let shared = || [("ram", format!("{:.0}", facts.installed_gb)), ("card", format!("{:.0}", facts.vram_gb))];
     let measured = match (ram, free_text) {
+        (_, Some(free)) if lent => {
+            let [ram, card] = shared();
+            Some(fact("{ram} GB RAM, {card} GB of it for the card · {free} GB free", [ram, card, ("free", free)]))
+        }
+        (_, None) if lent => Some(fact("{ram} GB RAM, {card} GB of it for the card", shared())),
         (Some(ram), Some(free)) => Some(fact("{ram} GB RAM · {free} GB free", [("ram", ram), ("free", free)])),
         (Some(ram), None) => Some(fact("{ram} GB RAM", [("ram", ram)])),
         (None, Some(free)) => Some(fact("{free} GB free", [("free", free)])),
@@ -2373,6 +2397,33 @@ mod tests {
         });
         assert_eq!(asked, Some(PathBuf::from(r"D:\typed")));
         assert_eq!(check.measured, Some(fact("{free} GB free", [("free", "42".into())])));
+    }
+
+    /// A card inside the processor has its memory from the PC's, and Windows shows what is left: an ROG Xbox Ally X with 10 GB
+    /// for the card says 14 of its 24.
+    #[test]
+    fn what_the_card_has_of_the_pcs_memory_is_not_missing() {
+        let row = |[installed_gb, ram_gb, vram_gb]: [f64; 3], free: Option<f64>| {
+            let facts = Facts { installed_gb, ram_gb, vram_gb, ..Facts::default() };
+            let check = check_memory(&facts, Path::new("C:/cache"), |_| free);
+            (check.status, check.measured.unwrap())
+        };
+        let lent = |ram: &str, card: &str| {
+            let vars = [("ram", ram.into()), ("card", card.into()), ("free", "363".into())];
+            (Status::Ok, fact("{ram} GB RAM, {card} GB of it for the card · {free} GB free", vars))
+        };
+        assert_eq!(row([24.0, 13.7, 10.0], Some(363.0)), lent("24", "10"));
+        assert_eq!(row([24.0, 15.7, 8.0], Some(363.0)), lent("24", "8"));
+        let alone = fact("{ram} GB RAM, {card} GB of it for the card", [("ram", "24".into()), ("card", "10".into())]);
+        assert_eq!(row([24.0, 13.7, 10.0], None), (Status::Ok, alone));
+
+        // As before: too little is left, the card does not have what is missing, the firmware does not say, and a card of its own.
+        let plain = |ram: &str| fact("{ram} GB RAM", [("ram", ram.into())]);
+        assert_eq!(row([16.0, 11.7, 4.0], None), (Status::Warn, plain("12")));
+        assert_eq!(row([24.0, 13.7, 16.0], None), (Status::Warn, plain("14")));
+        assert_eq!(row([24.0, 13.7, 0.5], None), (Status::Warn, plain("14")));
+        assert_eq!(row([0.0, 13.7, 10.0], None), (Status::Warn, plain("14")));
+        assert_eq!(row([32.0, 31.8, 12.0], None), (Status::Ok, plain("32")));
     }
 
     #[test]
