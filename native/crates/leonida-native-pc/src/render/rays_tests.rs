@@ -81,12 +81,28 @@ fn memory_goes_to_who_gives_it_back() {
     (0..=super::super::field::FRAMES).for_each(|_| r.frame());
     assert_eq!(r.take(1000).unwrap(), a);
 
+    // One of a file's goes when its file does, and what lies there since does not.
+    let of = |record, bytes| OfFile { record, bytes };
+    let c = r.take_for(700, Some(of(10, 20))).unwrap();
+    assert!(r.is_of(c, of(10, 0)) && r.is_of(c, of(11, 20)) && !r.is_of(c, of(11, 0)) && !r.is_of(c, of(11, 21)) && !r.is_of(a, of(10, 20)) && !r.is_of(0x7000, of(10, 20)));
+    assert!(r.file_back(c, "") && r.at(c).is_none() && !r.is_of(c, of(10, 20)));
+    let given = r.counts.given_back.load(Relaxed);
+    assert!(r.file_back(c, "") && r.file_back(a, "") && r.at(a).is_some() && !r.file_back(0x1234_5600, ""));
+    assert_eq!((r.counts.given_back.load(Relaxed), r.counts.stale.load(Relaxed)), (given, 2));
+    // Where it goes on it is the file's too, and the engine may give either back itself.
+    let [c, d, e] = [Some(of(10, 20)), None, None].map(|file| r.take_for(700, file).unwrap());
+    r.moves(c, d);
+    r.made_small(d, e, &mut Vec::new());
+    assert!([c, d, e].iter().all(|&at| r.is_of(at, of(10, 20))));
+    assert!(r.file_back(c, "") && r.given_back(d, "") && r.file_back(e, "") && [c, d, e].iter().all(|&at| r.at(at).is_none()));
+
     // A stretch the engine deals out: pieces are its own to give back, the whole is ours.
     let stretch = r.take_stretch(1 << 20).unwrap();
     assert_eq!(r.at(stretch), None);
     assert!(r.piece(stretch, 4096) && r.piece(stretch + 8192, 256) && !r.piece(0x7000, 16));
     assert_eq!(r.at(stretch + 8192), Some((256, None)));
     assert!(r.whereabouts(stretch + 8192 + 128).ends_with("128 bytes into one of 256") && r.whereabouts(stretch + 65536 - 256).contains("dealt out to nobody"));
+    assert!(!r.file_back(stretch + 8192, "") && r.at(stretch + 8192).is_some());
     assert!(!r.given_back(stretch + 8192, ""), "the engine's books have to hear of it");
     assert!(r.whereabouts(stretch + 8192).ends_with("given back 0 frames ago"));
     assert_eq!(r.at(stretch + 8192), None);

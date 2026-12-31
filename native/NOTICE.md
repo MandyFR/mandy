@@ -1470,6 +1470,8 @@ threads), `files.rs`, `files_card.rs` (what goes ahead, buffers given back, work
 `crates/leonida-native-pc/shaders/shorter/`, `src/render/shorter.rs`, `src/render/shorter/list.rs`
 
 - The shorter programs are from recompdev/tequila 0.8.0 (`2f7e0130`, GPL-3.0-or-later).
+- `fd46520032208bed`, `65de113e23fa4fdd`, `804b342cb4b9d1e9`, `tiled_sun_shadow.hlsli`, `2809db6c31de483d`, `9d1d228b02e56a96` and `ray_bin_offsets.hlsli` are from later
+  versions of it (`b2c61554`, `c94d54f4`, `a2451538`, `89c98171`), by way of the usual engine's `../shaders/replace`.
 - `4fb416369fc50b6e` and `meshlets.hlsli` are from COROQ (`a4ce2e71`, `7e7c01b1`, GPL-3.0-or-later), copyright (C) 2026 the Coroq contributors.
 
 Parts of `crates/leonida-native-pc/src`, each with the commit it is after
@@ -1891,6 +1893,51 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After vodka-continued 1.1.6-beta.1 (`791cfcd9`, lixonik, GPL-3.0-or-later): a line of its own for each worker's event.
 
+`crates/leonida-native-pc/src/render/pipelines.rs` (`Making`, the list of what is there)
+
+- After vodka-continued 1.1.6-beta.1 (`d0fbd882`, hombx, GPL-3.0-or-later): a finished state is in the list before those who wait for it are woken.
+
+`crates/leonida-native-pc/src/system/streamed.rs` (`Kept`, the order in which pages go)
+
+- After Darner (`9d348036`, GPL-3.0-or-later), by way of Suspect 3.2.1 (`1076cd5`, DKSus17, GPL-3.0): what came back last goes last, and what is in use again does not
+  pile up in the queue. The number for each page and the runs over several words are ours.
+
+`crates/leonida-native-pc/src/render/rays.rs` (`OfFile`, `is_of`, `file_back`), `hooks_rays.rs`
+
+- After vodka-continued 1.1.6-beta.1 (`02f5dba5`, `60cd241d`, Eduard Suroviy, GPL-3.0-or-later): the memory of a file's structure knows whose it is.
+
+`crates/leonida-native-pc/src/render/submit.rs` (`Going::names`)
+
+- After vodka-continued 1.1.6-beta.1 (`52de571f`, Eduard Suroviy, GPL-3.0-or-later): the inputs of generated frames are given out once their list is with the card.
+
+`crates/leonida-native-pc/src/render/submit.rs` (`is_there`)
+
+- After vodka-continued 1.1.6-beta.1 (`42230667`, lixonik, GPL-3.0-or-later): a wait that is over does not end a call. That a word which once fell is waited for is ours.
+
+`crates/leonida-native-pc/src/render/submit.rs` (`looks`, `deaf`)
+
+- After vodka-continued 1.1.6-beta.1 (`42230667`, `c22bc6ba`, lixonik, GPL-3.0-or-later): the card's own words wake the thread that follows the queues. Written anew.
+
+`crates/leonida-native-pc/src/render/recorder.rs` (`fixed_state`, `put_waiting`), `transfer.rs` (`clear`)
+
+- After vodka-continued 1.1.6-beta.1 (`cc9e13ae`, `42230667`, lixonik, GPL-3.0-or-later): what a draw, a clear and a barrier need not do.
+
+`crates/leonida-native-pc/src/render/transfer.rs` (`Uploads::take`)
+
+- After vodka-continued 1.1.6-beta.1 (`42230667`, lixonik, GPL-3.0-or-later): new room for uploads is made under no lock.
+
 `crates/leonida-native-pc/src/render/recorder.rs` (`nothing`, `only_addresses`)
 
 - After Suspect 3.2.1 (`1076cd5`, DKSus17, GPL-3.0), which has it from Xiaohu Native 4.1.2 (larpxiaohu, GPL-3.0-or-later): what nobody bound is addresses without memory. Here on Intel's cards alone.
+
+`../apps/leonida/src/water_clock.rs`
+
+- After Xiaohu 4.2.0 (`2cd9da2`, larpxiaohu, GPL-3.0-or-later), its `engine/water_clock.rs`: the three calls, and that the water's step is the time a frame took. Written anew for both engines.
+
+`../crates/leonida-gpu/src/drivers_own.rs` (both engines)
+
+- From clancy-larp v3.1.15 (`923634fc`, ka1qux, GPL-3.0-or-later), its `render/drivers_own.rs`: what AMD's driver makes for itself has the highest rank on the card.
+
+`crates/leonida-native-pc/src/render/recorder.rs` (`waits_for_blocks`), `src/render/transfer.rs` (`texels`)
+
+- From clancy-larp v3.1.15 (`923634fc`, ka1qux, GPL-3.0-or-later): what paints and packs blocks waits, and a copy out of a texture shaders write.

@@ -4770,6 +4770,8 @@ fn create() -> windows::core::Result<Host> {
             amd && desc.as_ref().is_some_and(|d| leonida_shader::emit::rx_9000_device(d.DeviceId)),
         );
         crate::arc::device_made(&device, vendor.unwrap_or(0), desc.as_ref().map_or(0, |d| d.DeviceId));
+        // (Before the first queue: each has such memory of the driver's.)
+        crate::drivers_own::stays(amd, on_wine());
         if amd {
             let forms = leonida_shader::emit::amd::forms().iter().map(|f| (f.name(), f.on()));
             let forms: Vec<String> = forms

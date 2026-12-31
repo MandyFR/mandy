@@ -579,7 +579,8 @@ fn instruction_bytes(at: usize) -> String {
 }
 
 /// Look for the NUL terminator in bounded chunks, never probing the next
-/// page until we know we need it.
+/// page until we know we need it. A control character is a blank in it, so
+/// that a line of a report with it stays one line.
 fn diagnostic_string(mut at: usize) -> Option<String> {
     const LIMIT: usize = 1024;
     let mut text = Vec::new();
@@ -591,7 +592,7 @@ fn diagnostic_string(mut at: usize) -> Option<String> {
         }
         if let Some(end) = chunk[..n].iter().position(|&b| b == 0) {
             text.extend_from_slice(&chunk[..end]);
-            return Some(String::from_utf8_lossy(&text).into_owned());
+            return Some(String::from_utf8_lossy(&text).replace(char::is_control, " "));
         }
         text.extend_from_slice(&chunk[..n]);
         at = at.checked_add(n)?;
@@ -1490,6 +1491,16 @@ mod report_tests {
         let object: [usize; 3] = [0, c"invalid value".as_ptr() as usize, 0];
         let p = parameters(&image, object.as_ptr() as usize);
         assert_eq!(thrown(&p), ".?AVruntime_error@std@@: invalid value");
+    }
+
+    /// Who reads a report takes it line by line: the game's program hands on
+    /// what is no line of a report, and with that the rest of a message.
+    #[test]
+    fn a_message_of_several_lines_stays_on_one() {
+        let image = throw_image(&[(".?AVruntime_error@std@@", 0), (".?AVexception@std@@", 0)]);
+        let object: [usize; 3] = [0, c"a word\nof the\r\ngame\t's\x1b[2m \xc3\xa9".as_ptr() as usize, 0];
+        let p = parameters(&image, object.as_ptr() as usize);
+        assert_eq!(thrown(&p), ".?AVruntime_error@std@@: a word of the  game 's [2m \u{e9}");
     }
 
     /// A class whose `std::exception` base is not its first (Boost's
