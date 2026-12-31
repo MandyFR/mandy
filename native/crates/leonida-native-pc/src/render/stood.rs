@@ -179,7 +179,9 @@ pub(super) fn memory(device: &ID3D12Device, bytes: usize) -> windows::core::Resu
         super::ours::counted(super::ours::Kind::ReadBack, &heap, whole as u64);
         let mut buffer: Option<ID3D12Resource> = None;
         device.CreatePlacedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut buffer)?;
-        Ok((memory as usize, heap, buffer.ok_or_else(windows::core::Error::empty)?))
+        let buffer = buffer.ok_or_else(windows::core::Error::empty)?;
+        super::ours::lies(super::ours::Kind::ReadBack, &buffer, whole as u64);
+        Ok((memory as usize, heap, buffer))
     }
 }
 

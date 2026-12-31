@@ -148,6 +148,8 @@ impl Mapped {
             // (`cvv::heap` counts its own.)
             if cvv::by_windows(device) {
                 ours::counted(Kind::Tables, &resource, bytes);
+            } else {
+                ours::lies(cvv::counts_as(device, Kind::Tables), &resource, bytes);
             }
             let mut cpu = std::ptr::null_mut();
             resource.Map(0, None, Some(&mut cpu)).map_err(err("its mapping"))?;
@@ -383,6 +385,9 @@ pub(crate) struct Counts {
     vacated: AtomicU64,
     empty_uavs_kept: AtomicU64,
     stale: AtomicU64,
+    /// Of `files_shown`: how many slots had a view written for that, and how many of those showed a texture until then.
+    files_wrote: AtomicU64,
+    files_over: AtomicU64,
     pub(crate) records: AtomicU64,
     buffers: AtomicU64,
     constants: AtomicU64,
@@ -490,6 +495,8 @@ pub(crate) struct Views {
     texture_uavs: Box<[AtomicU32]>,
     /// Places that borrow another's slot, whose own shows a texture yet, and since which frame.
     vacant: Mutex<Vacant>,
+    /// When the last two seconds began, and what [`Self::shown_so_far`] said then.
+    seconds: Mutex<VecDeque<(Instant, [u64; 2])>>,
     places: Places,
     shapes: Shapes,
     described: Samplers,
@@ -579,6 +586,7 @@ impl Views {
             stands_in: (0..TITLE).map(|_| AtomicUsize::new(0)).collect(),
             texture_uavs: (0..tracked_uavs).map(|_| AtomicU32::new(0)).collect(),
             vacant: Mutex::default(),
+            seconds: Mutex::default(),
             shapes: Shapes::new(SHAPES),
             described: Samplers::new(),
             shows: (0..SHARDS).map(|_| Mutex::new(Map::default())).collect(),
@@ -2088,8 +2096,12 @@ impl Views {
     pub(crate) unsafe fn sampler_record(&self, slot: u32, record: u64) {
         self.counts.samplers.fetch_add(1, Relaxed);
         // SAFETY: the caller's.
-        match self.described.read(&unsafe { get::<samplers::Record>(record as usize) }) {
-            Some(words) if slot < SAMPLERS => self.sampler(slot, words),
+        let record = unsafe { get::<samplers::Record>(record as usize) };
+        match self.described.read(&record) {
+            Some(words) if slot < SAMPLERS => {
+                self.sampler(slot, words);
+                self.sampler(slot + samplers::TWINS, self.described.twin(&record).unwrap_or(words));
+            }
             _ => self.why("a sampler record that is none"),
         }
     }
@@ -2144,6 +2156,15 @@ impl Views {
         self.places.frame();
         self.vacate(now);
         self.look_through(now);
+        {
+            let mut seconds = self.seconds.lock().unwrap_or_else(|e| e.into_inner());
+            if seconds.back().is_none_or(|(began, _)| began.elapsed() >= Duration::from_secs(1)) {
+                seconds.push_back((Instant::now(), self.shown_so_far()));
+                if seconds.len() > 2 {
+                    seconds.pop_front();
+                }
+            }
+        }
         self.blocks.frame();
         {
             let mut c = self.copies.lock().unwrap_or_else(|e| e.into_inner());
@@ -2186,6 +2207,20 @@ impl Views {
     #[cfg(test)]
     pub(crate) fn transient_count(&self) -> u64 {
         self.counts.transient.load(Relaxed)
+    }
+
+    /// How many slots got another view because a texture of the files had come or lay elsewhere, and how many of those showed one before.
+    fn shown_so_far(&self) -> [u64; 2] {
+        [&self.counts.files_wrote, &self.counts.files_over].map(|n| n.load(Relaxed))
+    }
+
+    /// For the report on a card that is lost: how many of those there were since the last second or the one before began. They are written as the textures come, and nothing
+    /// waits for lists on their way. Direct3D does not allow that where one of them reads the slot just then, and nobody knows how often one does. (Nor does anybody wait
+    /// for long here. What the engine writes itself, and slots that are emptied, are not among them.)
+    pub(super) fn written_over(&self) -> String {
+        let Some((since, then)) = super::stood::soon(&self.seconds).and_then(|seconds| seconds.front().copied()) else { return String::new() };
+        let [all, over] = [0, 1].map(|n| self.shown_so_far()[n] - then[n]);
+        format!("; in the {:.1} s before this {all} slots of the table got another view because a texture of the files had come or moved, without waiting for lists on their way; {over} of them showed a texture until then", since.elapsed().as_secs_f32())
     }
 
     /// How many slots name something by a short address now, and how many granules of the second addresses they do name: with those that are given
@@ -2270,7 +2305,11 @@ impl Shows for Views {
             if matches!(now, Seen::Here { what: None, .. }) {
                 self.why("a view the file's texture does not have, now that it is there");
             }
+            // (Of one that is still to come nothing is written.)
+            let (writes, showed) = (matches!(now, Seen::Here { .. }), self.stands_in[slot as usize].load(Acquire) != 0);
             self.see(slot, now);
+            self.counts.files_wrote.fetch_add(writes.into(), Relaxed);
+            self.counts.files_over.fetch_add((writes && showed).into(), Relaxed);
         }
         self.counts.files_shown.fetch_add(1, Relaxed);
         self.tell_borrowers(slot);
@@ -3045,12 +3084,21 @@ mod tests {
             v.bring(50);
         });
         assert_eq!((v.is_coming(50), counts(), reads(50)), (false, [1, 0], row(3)));
+        assert_eq!(v.shown_so_far(), [1, 0], "it showed nothing until then");
         // A finer one is on its way: until it is there the slot shows what it did.
         let fine = brought(0);
         v.describe(50, &record(fine, 0));
         assert_eq!((v.is_coming(50), reads(50)), (true, row(3)));
         files.settle();
         assert_eq!((v.is_coming(50), reads(50)), (false, row(0)));
+        assert_eq!(v.shown_so_far(), [2, 1], "and now the coarse one");
+        assert_eq!(v.written_over(), "", "no frame has ended yet");
+        v.frame();
+        assert!(v.written_over().contains(" 0 slots of the table got another view"), "{}", v.written_over());
+        v.describe(55, &record(brought(2), 2));
+        files.settle();
+        let said = v.written_over();
+        assert!(said.contains(" 1 slots of the table got another view") && said.contains("; 0 of them showed a texture until then"), "{said}");
         // It is there: seen at once, by a draw's own view as well, from the level each asks for.
         v.describe(51, &record(fine, 2));
         v.describe(Views::ring_slot(0, 0), &record(fine, 1));
@@ -3103,28 +3151,28 @@ mod tests {
             files.settle();
         };
         let new = |slot: u32, level: u32| new_of(slot, &tiled, 0, level);
-        new(55, 3);
-        assert_eq!((v.is_coming(55), reads(55)), (false, nothing.clone()), "it stands aside");
+        new(60, 3);
+        assert_eq!((v.is_coming(60), reads(60)), (false, nothing.clone()), "it stands aside");
         v.before_sending(&behind);
-        assert_eq!(reads(55), row(3), "the next lists have it");
+        assert_eq!(reads(60), row(3), "the next lists have it");
         // A finer one for a place that shows something may come a little later: nobody waits for it, until what was there before is about to go.
         // SAFETY: as above.
         unsafe { queue.Wait(&gate, 1) }.expect("a wait");
-        new(55, 0);
+        new(60, 0);
         let began = Instant::now();
         v.before_sending(&behind);
-        assert!(reads(55) == row(3) && began.elapsed() < Duration::from_millis(300));
+        assert!(reads(60) == row(3) && began.elapsed() < Duration::from_millis(300));
         // SAFETY: as above.
         unsafe { gate.Signal(1) }.expect("a signal");
         (0..200).take_while(|_| v.any_late.load(Relaxed) > 0).for_each(|_| {
             std::thread::sleep(Duration::from_millis(5));
             v.before_sending(&behind);
         });
-        assert_eq!(reads(55), row(0));
+        assert_eq!(reads(60), row(0));
         // Another texture is no finer form of the one that is there: the next lists have it, though the card has to be waited for.
         // SAFETY: as above.
         unsafe { queue.Wait(&gate, 2) }.expect("a wait");
-        new_of(55, &other, 1, 1);
+        new_of(60, &other, 1, 1);
         std::thread::scope(|s| {
             s.spawn(|| {
                 std::thread::sleep(Duration::from_millis(20));
@@ -3133,7 +3181,7 @@ mod tests {
             });
             v.before_sending(&behind);
         });
-        assert_eq!(reads(55), its[&(1, 0)][3 * 4 * 128..][..16].to_vec(), "what it showed before is another texture");
+        assert_eq!(reads(60), its[&(1, 0)][3 * 4 * 128..][..16].to_vec(), "what it showed before is another texture");
         // One the title writes itself is not the same any more once it is written: whoever reads it next was to have that.
         let mut own = tiled.clone();
         let of_title = own.as_ptr() as u64;
@@ -3157,11 +3205,11 @@ mod tests {
             v.before_sending(&behind);
         });
         assert_eq!(reads(58), its[&(0, 0)][3 * 4 * 256..][..16].to_vec(), "what was written before is not what it is to show");
-        new(55, 2);
+        new(60, 2);
         v.let_go_of(&HashSet::new());
         assert!(v.late.lock().unwrap().values().all(|l| l.needed), "what it showed before may be gone when the next lists run");
         v.before_sending(&behind);
-        assert_eq!((reads(55), v.any_late.load(Relaxed)), (row(2), 0));
+        assert_eq!((reads(60), v.any_late.load(Relaxed)), (row(2), 0));
         // One that is taken back before it was shown.
         new(56, 3);
         v.null(56, 4);

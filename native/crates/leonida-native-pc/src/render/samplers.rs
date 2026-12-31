@@ -34,20 +34,42 @@ impl Samplers {
 
     /// What the engine keeps for the sampler it describes. `None`: there is no room for another one.
     pub(super) fn record(&self, described: &[u32; 27]) -> Option<Record> {
-        let d = sharpened(plain(described), self.finer);
+        let as_it_is = sharpened(plain(described), self.finer);
         let d = match (self.bias)() {
-            Some(bias) => moved(d, bias),
-            None => for_its_upscaler(d, f32::from_bits(described[12])),
+            Some(bias) => moved(as_it_is, bias),
+            None => for_its_upscaler(as_it_is, f32::from_bits(described[12])),
         };
-        // SAFETY: 52 bytes of numbers.
-        let words = unsafe { (&raw const d).cast::<Desc>().read() };
-        Some([TAG, self.numbers.number(&words)?.into(), 0, 0])
+        let number = |d: &D3D12_SAMPLER_DESC| {
+            // SAFETY: 52 bytes of numbers.
+            let words = unsafe { (&raw const *d).cast::<Desc>().read() };
+            self.numbers.number(&words).map(u32::from)
+        };
+        let own = number(&d)?;
+        // (Without room for the twin the sampler is its own.)
+        let twin = if twins() { number(&as_it_is).unwrap_or(own) } else { own };
+        Some([TAG, own, twin, 0])
     }
 
     /// What a record says.
     pub(super) fn read(&self, r: &Record) -> Option<&Desc> {
         (r[0] == TAG).then(|| self.numbers.at(r[1] as usize)).flatten()
     }
+
+    /// The twin of the sampler a record says: the same, but nothing is added to its level for an upscaler, the engine's or ours ([`TWINS`]).
+    pub(super) fn twin(&self, r: &Record) -> Option<&Desc> {
+        (r[0] == TAG).then(|| self.numbers.at(r[2] as usize)).flatten()
+    }
+}
+
+/// So many places behind each of the title's samplers lies its twin. The concrete of the bridges (`d4f7cbbbf181e452`) reads the normal maps of its four layers through
+/// it, as the converter has it do (`by_hash/code.rs`): the grooves in there are a few texels wide, and read for a larger picture than the one drawn they alias at a low
+/// angle. Headlights make rings of that which no upscaler averages away. (As the usual engine has it, `LEONIDA_ROAD_NORMALS`.)
+pub(super) const TWINS: u32 = 1024;
+
+/// `LEONIDA_NATIVE_ROAD_NORMALS=0`: the twins are the samplers themselves.
+fn twins() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_NATIVE_ROAD_NORMALS").map_or(true, |v| !matches!(v.trim(), "0" | "off" | "false" | "no")))
 }
 
 /// The player leaves surfaces seen at a slant to be read finer than the engine asks (`anisotropic_16`).
@@ -289,6 +311,24 @@ mod tests {
         assert_eq!(level(-9.0, || None), -2.5, "no more than the console's card can");
         assert_eq!(level(-1.75, || Some(-1.0)), -1.5, "the player's stands in its place, not on top");
         assert_eq!(level(-1.75, || Some(added(MIP_NONE as f32, Some(0.5)))), -0.5, "neither");
+    }
+
+    #[test]
+    fn a_twin_has_nothing_added_for_an_upscaler() {
+        for bias in [|| None, || Some(-1.0)] as [fn() -> Option<f32>; 2] {
+            let all = Samplers { numbers: Numbers::new(2), finer: (16, true), bias };
+            let mut w = described([1, 1, 2], 0, 0);
+            w[12] = (-1.75f32).to_bits();
+            let record = all.record(&w).unwrap();
+            let [own, twin]: [D3D12_SAMPLER_DESC; 2] = [all.read(&record), all.twin(&record)].map(|d| as_desc(d.unwrap()));
+            assert_eq!(twin.MipLODBias, -0.5, "the engine's first number stays");
+            assert!(own.MipLODBias < -1.0);
+            assert_eq!(format!("{:?}", D3D12_SAMPLER_DESC { MipLODBias: own.MipLODBias, ..twin }), format!("{own:?}"));
+            // (One nothing is added to is its own twin.)
+            let one = Samplers { numbers: Numbers::new(1), finer: (16, true), bias: || None };
+            let record = one.record(&described([1, 1, 2], 0, 0)).unwrap();
+            assert_eq!(record[1], record[2]);
+        }
     }
 
     #[test]
