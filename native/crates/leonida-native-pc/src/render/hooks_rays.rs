@@ -32,6 +32,8 @@ pub(super) mod place {
     /// The most of those bytes, and how many of them wait to be given back.
     pub(crate) const BYTES_MOST: usize = 0x842_07F0;
     pub(crate) const BYTES_GOING: usize = 0x842_0800;
+    /// How many structures were left out for want of room so far: one number for each half of the frames, of which the newer is the larger.
+    pub(crate) const LEFT_OUT: usize = 0x840_DB20;
 }
 
 slots! { O_MEMORY O_MEMORY_BACK O_FILE O_GONE O_STRETCH }
@@ -203,6 +205,7 @@ impl State {
                 u64::from(get::<u16>(at(place::MATERIALS_USED))),
                 [get::<u32>(at(place::FILES_NEW)), get::<u32>(at(place::FILES_NEW_MOST))].map(u64::from),
                 [get::<u64>(at(place::BYTES_COUNTED)), most],
+                get::<[u64; 2]>(at(place::LEFT_OUT)).into_iter().max().unwrap_or(0),
             );
         }
     }

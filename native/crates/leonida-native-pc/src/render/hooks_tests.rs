@@ -719,8 +719,9 @@ fn structures(d: &mut Desk, base: usize, b: usize) {
     put(base + 0x840_DB10, 60u64 << 20);
     put(base + BYTES_MOST, 250u64 << 20);
     put(base + 0x842_0800, 50u64 << 20);
+    put(base + 0x840_DB20, [7u64, 5]);
     at_place!(GONE, fn(u32))(2);
-    let full = "9000 materials (16384 fit), 256 new of files; 1 frames with as many new ones as may be; 60 of the engine's 200 MiB counted";
+    let full = "9000 materials (16384 fit), 256 new of files; 1 frames with as many new ones as may be; 60 of the engine's 200 MiB counted; 1 frames left structures out for want of room there, 7 in all";
     let line = rays.line();
     assert!(line.contains(full), "{line}");
     put(base + 0x840_D8E8, 0u32);
