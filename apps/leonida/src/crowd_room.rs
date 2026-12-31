@@ -78,7 +78,7 @@ enum Grows {
     Stays,
 }
 
-const WITH: [With; 8] = [
+const WITH: [With; 9] = [
     // The title has room for 700 vehicles, and each of the people with an entry has a place in one of the tables above: 1,000 can be wanted. (The Native
     // engine gives this pool as many itself, whatever is said here: `object_room.rs`.)
     With { which: 0x37e6_2f4d, pool: 0x0800_a290, bytes: 3_984, grows: Grows::To(1_100), what: "one for each vehicle and person" },
@@ -101,6 +101,9 @@ const WITH: [With; 8] = [
     With { which: 0x2870_a6d4, pool: 0x0a95_1410, bytes: 8_256, grows: Grows::Stays, what: "ways people walk" },
     With { which: 0x859a_b12d, pool: 0x0ab6_cae0, bytes: 2_064, grows: Grows::Stays, what: "0x859ab12d" },
     With { which: 0xd5cb_b7e8, pool: 0x0a9b_3f48, bytes: 3_872, grows: Grows::Stays, what: "0xd5cbb7e8" },
+    // Not of people or vehicles: what the title's worker threads take. With none of its 55,000 left the title stops itself (+0x5248f91). Another port tells of a
+    // player's game that ended there; no report of ours is known to. (origin: NOTICE.md)
+    With { which: 0x1efc_75e3, pool: 0x098f_14d0, bytes: 192, grows: Grows::Stays, what: "the workers' objects" },
 ];
 /// In a pool: how many places it has, and behind that how many are taken.
 const COUNT: usize = 0xc;
@@ -388,7 +391,7 @@ mod tests {
         // SAFETY: a table of our own, whose entries stay where they are: there was room for all of them.
         let ours = |which| unsafe { answer(all.as_ptr(), 1, which, 1, asks_for(Some("0"), true).unwrap(), |_, _, _| ()) };
         assert!(TABLES.iter().all(|table| ours(*table) == 150), "the title's own");
-        assert_eq!(WITH.each_ref().map(|with| ours(with.which)), [1_100, 550, 550, 550, 550, 550, 550, 550]);
+        assert_eq!(WITH.each_ref().map(|with| ours(with.which)), [1_100, 550, 550, 550, 550, 550, 550, 550, 550]);
         // It lies in the same heap, which gets what it takes, in whole pages.
         assert_eq!((more(0), larger(HEAP_IS, more(0))), (6 << 20, Some([0x1080_0000, 0x25a0_0000])));
         assert!(begins(0).ends_with("but for the pool with an entry for each of them, and its heap 6 MiB more"));
@@ -466,6 +469,7 @@ mod tests {
             (0x5b6_43c0, 0x7c),
             (0x5b7_a350, 0x98),
             (0x5a6_80a0, 0x98),
+            (0x5ab_b920, 0x80),
         ]) {
             let makes = code(maker, len);
             assert!(calls(&makes).contains(&(ASKED.0 as u64)), "+{maker:#x}");
