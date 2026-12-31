@@ -155,6 +155,92 @@ fn how_far_the_card_has_come_can_be_said() {
     b.quiet();
 }
 
+/// What the log's watch on a standing card asks ([`super::super::standing`]): also of a queue that somebody has.
+#[test]
+fn how_far_each_queue_is_and_of_how_many_signals() {
+    let Some(b) = Bench::new() else { return };
+    let done: [Arc<Word>; 2] = Default::default();
+    b.s.go(0, vec![b.copy(false, 0, 1)]);
+    b.s.signal(0, &done[0], 1);
+    b.until("the batch", || done[0].now() == 1);
+    let never = AtomicU64::new(0);
+    b.s.go(1, vec![Order::Wait { address: never.as_ptr() as u64, value: 1 }, b.copy(true, 0, 1)]);
+    b.s.signal(1, &done[1], 1);
+    let stands = b.s.far();
+    let held = lock(&b.s.cards[1].going);
+    let handed = std::thread::scope(|s| s.spawn(|| b.s.far()).join().unwrap());
+    drop(held);
+    b.s.told(never.as_ptr() as u64, 1);
+    b.until("the dispatches' batch", || done[1].now() == 1);
+    let rest = (0, Some(0));
+    assert_eq!(stands, [(1, Some(1)), (0, Some(1)), rest, rest, rest]);
+    assert_eq!(handed, [(1, Some(1)), (0, None), rest, rest, rest]);
+    assert_eq!(b.s.far(), [(1, Some(1)), (1, Some(1)), rest, rest, rest]);
+    b.quiet();
+}
+
+/// The end of a game that stands still is put off ([`super::super::put_off`]) on a card of Intel's, for a queue with work that waits for no word of the game's and
+/// while no list is begun, and for nothing else.
+#[test]
+fn the_end_is_put_off_for_a_queue_that_waits_for_no_word() {
+    use super::super::card::Intel;
+    let Some(b) = Bench::new() else { return };
+    // Forty looks, a second each: how often the engine was told that it gets on.
+    let told = |intel: Option<Intel>, begun: Option<usize>| {
+        let (beats, mut put_off) = (AtomicU64::new(7), super::super::put_off::PutOff::default());
+        (0..40).for_each(|_| _ = put_off.turn(intel, &beats, Duration::from_secs(1), &b.s, || begun));
+        beats.into_inner() - 7
+    };
+    let first = Some(Intel::First);
+    let done: [Arc<Word>; 5] = Default::default();
+    let idle = told(first, Some(0));
+    // Two queues wait for each other, each for a word the other has in its line: waiting does not help them.
+    let words = [const { AtomicU64::new(0) }; 3];
+    let at = words.each_ref().map(|w| w.as_ptr() as u64);
+    for which in [1, 2] {
+        b.s.go(which, vec![Order::Wait { address: at[2 - which], value: 1 }, Order::Write { address: at[which - 1], value: 1 }]);
+        b.s.signal(which, &done[1 + which], 1);
+    }
+    let crossed = told(first, Some(0));
+    // A word the processor has written is on its way until the card has it; one in a queue's line is not, nor is what comes later.
+    let by_a_queue = b.s.signals.is_on_its_way(at[0], 1);
+    b.s.told(at[0], 1);
+    let on_its_way = [by_a_queue, b.s.signals.is_on_its_way(at[0], 1), b.s.signals.is_on_its_way(at[0], 2)];
+    b.until("the two are through", || done[2].now() == 1 && done[3].now() == 1);
+    let never = AtomicU64::new(0);
+    b.s.go(1, vec![Order::Wait { address: never.as_ptr() as u64, value: 1 }, b.copy(true, 0, 1), Order::Write { address: at[2], value: 1 }]);
+    b.s.signal(1, &done[0], 1);
+    let for_a_word = told(first, Some(0));
+    // A queue behind that one waits for a word it has in its line: it is still the game that stands.
+    b.s.go(2, vec![Order::Wait { address: at[2], value: 1 }, b.copy(true, 0, 1)]);
+    b.s.signal(2, &done[4], 1);
+    let in_a_chain = told(first, Some(0));
+    // Another queue stands as well, at what is no word.
+    // SAFETY: a plain creation.
+    let gate: ID3D12Fence = unsafe { b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    // SAFETY: a queue and a fence of the same device.
+    unsafe { b.s.cards[3].queue.Wait(&gate, 1) }.unwrap();
+    b.s.go(3, vec![b.copy(true, 0, 1)]);
+    b.s.signal(3, &done[1], 1);
+    let stands = [first, Some(Intel::Second), Some(Intel::Other), None].map(|intel| told(intel, Some(0)));
+    let begun = [Some(1), Some(9), None].map(|begun| told(first, begun));
+    // (Another thread has the books: each look waits a moment for them, so there are few.)
+    let books = lock(&b.s.cards[3].held);
+    let not_known = std::thread::scope(|s| s.spawn(|| (b.s.waits_for_no_word(&b.s.far()), told(first, Some(0)))).join().unwrap());
+    drop(books);
+    // (Before anything is judged: a queue that stands would hold the test's end up.)
+    b.s.told(never.as_ptr() as u64, 1);
+    // SAFETY: ours.
+    unsafe { gate.Signal(1) }.unwrap();
+    b.until("they are through", || [0, 1, 4].iter().all(|&n: &usize| done[n].now() == 1));
+    assert_eq!((idle, for_a_word, in_a_chain, crossed), (0, 0, 0, 0), "nothing to do; the game has to write a word; the same for two queues; they wait for each other");
+    assert_eq!(on_its_way, [Some(false), Some(true), Some(false)]);
+    assert!(stands[..3].iter().all(|n| (24..=26).contains(n)), "{stands:?}");
+    assert_eq!(stands[3], 0, "another maker's card");
+    assert_eq!((begun, not_known), ([0; 3], (None, 0)), "a list is begun, or that is not known");
+    b.quiet();
+}
+
 /// Windows ends most cards that stand inside a list after a moment. One that is there after half a minute may wait for a word: which, and who has it to write.
 #[test]
 fn a_queue_that_stands_says_for_what() {

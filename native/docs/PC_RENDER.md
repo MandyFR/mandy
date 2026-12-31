@@ -726,7 +726,7 @@ counting as the card's: that is named by itself. An old picture that sleeps is p
 On a card that shares the PC's memory Windows counts all of ours on the card. There both sums are taken off in the second line, and the first has no rest.
 
 What an upscaler leaves behind at another size, mode or upscaler (DLSS's features, FSR's and XeSS's contexts, the surfaces of Ray
-Reconstruction and of FSR Ray Regeneration, the picture that is to be sharpened) is some hundred MiB of the card's. It goes when the card is
+Reconstruction and of FSR Ray Regeneration, the picture that is to be sharpened, the ways DLSS gets in rain) is some hundred MiB of the card's. It goes when the card is
 through with every list begun before it was left (`render/left.rs`), which is asked ten times a second, and whenever the engine ends an
 upscaler or begins the next: that is when a full card needs it. The log says of each how many ms later that was. If a list was begun and
 does not end, it goes after ten seconds and a hundred frames of the engine's all the same, as in `ends.rs`, and the log warns that a list
@@ -980,6 +980,9 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
     Some older NVIDIA drivers refuse the 32 forms of one program at once, on RTX 30 and 40 cards, at every start: the pass that gathers the light of lamps. The pack
     has those in a second, plain form (MAKING_THE_PACK.md, form 3). When the driver refuses the usual form, that one goes on the list and the plain one is made in
     its place, in the same start; whoever has a driver that takes the usual form never sees the other.
+    (They say "no memory", with enough of it. Where the PC was seen to have less than 2 GiB left, the other form is made all the same, but nothing goes on the list, and
+    the step is no whole one: the next start makes the usual form. If it was in play, the usual one is made there again after the next start. Up to 2.2.6 it was
+    listed in either case.)
     So that no PC stands still over such a program even once, the process looks at its own memory ten times a second (`filling.rs`). With 16 GB, or with
     half of the PC's while less than an eighth of that is free (or Windows has less than 2 GB left to give), it ends itself with Windows' error for no memory.
     That counts as a crash: what was in hand is made alone, and what takes as much again alone goes on the list. (4,000 pipelines on 14 threads: 1.2 GB at
@@ -1600,8 +1603,24 @@ called by the file it began in (never its folder). No thread is stopped for it, 
   why. "Most likely at the last one" means that it waited for all before it, so that this was done; "or at one of the 5 before it",
   that those ran beside it and any of the six can be the one. (Reports from before 12-30 name the last one alone, and their mark stood in front of the
   barriers: what they name may never have run, and the work before it is as likely.)
+  A line by itself for each list that was begun and not finished names every program at which the card may be, once in the order the list came to it, with how often that was and `NEW` where
+  no list before had it (`stood.rs`, `which`): a list of the world's things has more than three hundred pieces that wait for nothing, and any can be the one. Such lists have many programs in
+  common anyway; what two or three reports have in common narrows it down. (Of a lost card such a list may only have been under way when Windows cut all queues off.)
+  Of lists that were not begun it names the first by the order they were recorded, with all that is in it, and the programs no list recorded before had, forty of each at the most: a driver may have to do with a program as a list
+  with it is given to a queue for the first time.
   A game that has stood still for half a minute says the same, though its card may well be
-  there. A list is noted as it is closed: one that is not begun may wait behind another, or no queue was given it yet. The lists without programs of the game's have
+  there. So does the log once a card has stood for three seconds (`standing.rs`): it was given work, and none of the engine's five queues comes further. (Those for textures, mappings and copies are
+  not looked at for that.) The line begins with `THE CARD STANDS` and says to which signal each queue has come; the next says for what it waits. It is written once a minute at the most, or when the card has stood for ten, and
+  another says when the card goes on. A queue that waits for a word the game's processor writes late has it too, at a load for instance.
+  Both say as well what memory Windows was asked for and has not given (`asked.rs`): the call or the fence it waits for, how much, for what, by which thread and for how long; then the last that
+  was done, and how often each was asked for since the start. (Not followed: small buffers of our own, and the title's memory as it is opened once at the start.) The next line, by itself, says how
+  much of the card's memory is in use then and how much Windows gives.
+  On Intel's cards the card notes its work on structures for rays more finely (`steps.rs`): each build and each update by a number of its own, and each row of our
+  programs or copies by one. All of that is one piece else, of up to sixty commands and more, and an Arc A750 stood still in a list of which the report named nothing else.
+  The report then says how many of the list's steps were begun, how many are done for sure, the last twelve with how much is in each, and what there is in all. It
+  costs four bytes written for each build and each row; on an Intel card that time was not measured, and no other card writes any. `LEONIDA_NATIVE_CARD_STEPS=0` leaves
+  these writes out and nothing else: they stand between the builds, and may change what a card does there. The log says at its beginning which it is.
+  A list is noted as it is closed: one that is not begun may wait behind another, or no queue was given it yet. The lists without programs of the game's have
   marks too, and are told of by name behind the others: the window's picture, generated pictures, copies of textures, copies of what the processor wrote
   (those only where it cannot write into the card's memory itself). They are noted as a queue is given them. Where the driver takes no marks, or they are off, the line says that the place is not known. (No lock is waited for
   there: if a thread that stands has these notes, the line says that.)
@@ -1622,7 +1641,21 @@ called by the file it began in (never its folder). No thread is stopped for it, 
   A lost card says of every signal that it has come. So its report has what our own thread saw before: "for the last 2013 ms before the loss was seen no signal
   came: its queues had come to signal 130 of 435". Windows cuts all queues off at once, so of a lost card a list "BEGUN AND NOT FINISHED" may only have been under
   way; of one that is still there after half a minute it is where it stands. (The word of a wait is compared with the memory then, which has what the processor wrote; what another queue was to write may be on its way.)
-
+* **The end is put off on Intel's cards while the card has begun nothing** (`put_off.rs`). The engine ends itself when no frame got anywhere for 30 s. Of the reports of Arc A750s that stood still
+  with rays on, five had no list begun, and in all of them the driver's own threads were at work in its compiler half a minute after the last picture; whether the one is for the other nobody has
+  seen. So where a card of Intel's has stood for 15 s with work, is still there and has no list begun, the engine is told that it gets on: for three minutes in one start at the most, whether it
+  stands as the world comes or later. The engine then counts its half minute anew. The log says every ten seconds how far the queues are, how much each of the driver's threads worked, and how much finished code is kept by Windows and Intel's driver and when it last grew; the window's
+  title asks the player to wait. With a list begun and not finished, one without programs of the game's among them, or where every queue with work waits for a word the game has yet to write, or
+  where either is not known, nothing is put off, and the game ends after 30 s as before. Nobody has seen an Arc go on after that.
+* **Two lines for programs that were in lists lost cards were at** (`first_drawn.rs`): when `6ce785f9a3e65af2` with `a5650efaef2741c6`, or `6004555f2283c316` with any pixel program, is first drawn with in
+  a start, and ten frames later that the game goes on. In the usual engine lost RTX 50 cards were at lists with the first of them, new there as a rule. If the second line is missing, the game ended
+  within ten frames of that draw, for whatever reason. `indirect`: how much is drawn the card says; if that was nothing, the second line proves nothing. What the launcher sends of a long log lacks
+  its middle, and these lines with it; so the report on a lost card says itself of each that was drawn how many frames before if that was fewer than ten. It names none that was not, and `WATCHED` in
+  front of a name says that this is no list the card was at.
+* **What nobody bound** gets 1 MiB of noughts, by an address alone, which has no end for the card (on Intel's cards 4 GiB of addresses without memory). A program that reads a root view of the
+  title's own may read behind it at any place up to 2 GiB; all others stay in the first 2048 bytes. The log says once the world is up where the noughts lie and what of ours is behind them
+  (`behind.rs`), and the line on what was recorded how many `root views named nothing`, or an address that could not be reached. (Where the title has memory in its first 2 GiB, a view of
+  address 0 gets the beginning of that stretch and not the noughts. A structure without places and a constant view of the title's that named nothing get the noughts, and are not counted.)
 * `LEONIDA_NATIVE_D3D12_DRED=1` (by itself in the one start after a lost card, where a frame takes the card about a fifth longer, without the slow look at ray lists, not under Wine, where the record stays empty and each draw takes four times as long; `0`: never): when the card is lost, the host's failure line says which command of which of our lists it was at, by name (an indirect one with the size the card read for it), what other list (the window's, Streamline's) it stopped in, and where it stood in none the end of the last list it finished and the beginning of the first it did not; and which textures' memory went in the 8 s before (`crash.rs`:
   a marker in front of every draw, dispatch and build), and the address it could not read, if it kept one, with what lies there and what went
   lately. (What lies there is known of the title's memory and its windows, of every buffer of ours that is counted or lies in a heap that is (`ours.rs`), of the descriptor
@@ -1689,6 +1722,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_SOONER_LINES=0` | the engine's own functions run, as they did, not ours with the same outcome (`engine/sooner.rs`, `leonida-sooner`): what becomes of what is seen (marks, what is to be loaded and how urgent it is) in one pass over the lines, not two |
 | `LEONIDA_NATIVE_SOONER_GRIDS=0` | the engine's own functions run, as they did, not ours with the same outcome (`engine/sooner.rs`, `leonida-sooner`): the bounds of grids of small things, and whether one is near, eight cells at a time |
 | `LEONIDA_NATIVE_RENDER_CLEAN=0` | the upscaler gets the engine's own picture and movement, as before; without this, copies in which no point is no number or endless: it would spread one over those around it and keep it, as black or grey squares |
+| `LEONIDA_NATIVE_DLSS_DROPS=0` | DLSS's models J and K get how things moved with the drops of rain as the engine draws them, as before; without this, while drops fall, whoever chose the weather, and three seconds after, a point that goes as next to nothing around it does goes as most of those do (`drops.rs`): these models leave small dark and light crosses where a drop fell. A line that goes on to both sides keeps its way (a cable, a pole), and so does what moves less than two points a frame, or less than that against what is behind it; a thing under some ten points across that moves more loses it. Super Resolution only; the engine's own texture and generated frames stay as they are |
 | `LEONIDA_NATIVE_RENDER_CONSTANTS_KEPT=0` | the address of a program's constants is looked up for every draw; without this, one found through a table put together for the draw is used until that table, the list or the root signature is another (`Recorder::lasts`; the line "recorded" counts them) |
 | `LEONIDA_NATIVE_RENDER_ROWS_END=0` | a view of up to 64 bytes is named to a dispatch by its short address, which has no end; without this it is a view, behind whose end there are noughts: what a ray hits is shaded by such a row, and props in windows turned black for single frames |
 | `LEONIDA_NATIVE_RENDER_PLACES_KEPT=0` | where vertices, indices and root views lie on the card is looked up for every draw; without this a recorder keeps it until memory goes or is other memory (`Space::gone`) |
