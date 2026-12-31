@@ -3845,7 +3845,7 @@ mod tests {
         lock(&card.back).0 = Back::Moving(long_ago, much);
         assert!(matches!(goes(much, room - HEAP[1]), Back::Moving(..)) && lock(&card.may_back).was_full, "the move itself has the card look full");
         lock(&card.back).0 = Back::Over(long_ago, much);
-        assert!(matches!(goes(much, 0), Back::No));
+        assert!(matches!(goes(much, 0), Back::No) && lock(&card.may_back).ended == Some(long_ago), "all did, and since when is kept");
         let since = |ago: Duration| lock(&card.may_back).ended = Some(Instant::now().checked_sub(ago).expect("the PC runs for longer"));
         since(APART);
         assert!(matches!(goes(2 * much, 0), Back::No), "long ago, and more is outside, but the card was not full since");
