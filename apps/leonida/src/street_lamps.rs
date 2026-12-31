@@ -10,7 +10,7 @@
 //! changes from frame to frame, so some of a hotel's lamps would come and go. The rest of them are put in as every other lamp is, in the place of the
 //! farthest.
 //!
-//! On by default. `LEONIDA_STREET_LAMPS=0` (or `off`) leaves the title's lamps alone.
+//! Off by default, for nobody has measured yet how long the card takes for them. `LEONIDA_STREET_LAMPS=1` (or `on`) turns them on.
 //!
 //! Adapted from a GPL-3.0-or-later port (native/NOTICE.md).
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -18,6 +18,7 @@ use std::sync::{Mutex, PoisonError};
 
 use leonida_game::mips::CallSite;
 
+const SWITCH: &str = "LEONIDA_STREET_LAMPS";
 const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 /// Once in each update, from this place alone: the title's update of the weather. (Whatever hooks that function is called with it.)
@@ -356,10 +357,15 @@ unsafe fn place(base: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// Has the distant street lamps of the title of build `blake3_hex` at `base` light the road, unless the switch has turned it off. Call before the title runs.
+/// Whether somebody has asked for them.
+fn asked() -> bool {
+    leonida_core::switch::on(SWITCH)
+}
+
+/// Has the distant street lamps of the title of build `blake3_hex` at `base` light the road, if [`SWITCH`] is on. Call before the title runs.
 pub fn install(blake3_hex: &str, base: usize) {
-    if !leonida_core::switch::on_by_default("LEONIDA_STREET_LAMPS") {
-        tracing::info!("street lamps: only the close ones light the road, as the title has it (LEONIDA_STREET_LAMPS)");
+    if !asked() {
+        tracing::info!("street lamps: only the close ones light the road, as the title has it ({SWITCH}=1: the distant ones too)");
         return;
     }
     if !blake3_hex.eq_ignore_ascii_case(BUILD) {
@@ -369,7 +375,7 @@ pub fn install(blake3_hex: &str, base: usize) {
     CLOCK.store(base + weather.schedule.clock, Relaxed);
     // SAFETY: the image is this build's (its hash), mapped at `base`, and no title code runs yet.
     match unsafe { place(base) } {
-        Ok(()) => tracing::info!("street lamps: the distant ones light the road too (LEONIDA_STREET_LAMPS)"),
+        Ok(()) => tracing::info!("street lamps: the distant ones light the road too ({SWITCH})"),
         Err(why) => tracing::warn!("street lamps: only the close ones light the road: {why}"),
     }
 }
@@ -377,6 +383,12 @@ pub fn install(blake3_hex: &str, base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// By what the variable says where this runs: without it they are off, and only something else than `0` turns them on.
+    #[test]
+    fn they_are_off_until_somebody_asks() {
+        assert_eq!(asked(), std::env::var(SWITCH).is_ok_and(|v| v != "0"));
+    }
 
     #[test]
     fn a_distant_lamp_takes_over_where_the_close_one_ends() {
