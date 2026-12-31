@@ -33,7 +33,7 @@
 //! On by default: a bone that is there is asked for as before. `LEONIDA_BROKEN_HALVES=0` (or `off`) leaves the title's
 //! code. Nothing is placed unless the code the table names is there.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 
 use leonida_game::hooks::BrokenHalves;
 
@@ -246,6 +246,9 @@ unsafe extern "system" fn noted(skeleton: *const u8, number: i32) {
 
 /// Numbers in the list for which the table has no room become the first bone's. The first of them, if there is one.
 ///
+/// The title may write the right number at the same time (a list made anew has its numbers last): only the number that was
+/// read is taken out, so that a right one stays.
+///
 /// # Safety
 /// `of` is null or has such a list, whose entries are there up to its length and are not taken away meanwhile.
 unsafe fn listed_within(of: *mut u8, room: u32) -> Option<u16> {
@@ -260,10 +263,10 @@ unsafe fn listed_within(of: *mut u8, room: u32) -> Option<u16> {
             return None;
         }
         for i in 0..length as usize {
-            let number = list.add(LISTED * i + LISTED_NUMBER_AT).cast::<u16>();
-            let there = number.read();
+            let number = AtomicU16::from_ptr(list.add(LISTED * i + LISTED_NUMBER_AT).cast::<u16>());
+            let there = number.load(Ordering::Relaxed);
             if u32::from(there) >= room {
-                number.write(0);
+                let _ = number.compare_exchange(there, 0, Ordering::Relaxed, Ordering::Relaxed);
                 first.get_or_insert(there);
             }
         }
@@ -271,17 +274,21 @@ unsafe fn listed_within(of: *mut u8, room: u32) -> Option<u16> {
     first
 }
 
-/// In place of what fills the table of places: the numbers it is read by next are looked at first.
+/// In place of what fills the table of places: the numbers it is read by next are looked at first, and once more after it, for
+/// the list may have been made anew meanwhile. (Between that and the title's own reading it still may.)
 ///
 /// # Safety
 /// As [`bone`]; `table` is the caller's, `of` as in [`listed_within`].
 unsafe extern "system" fn places(skeleton: *const u8, one: usize, table: *const Table, of: *mut u8, none: usize) {
     // SAFETY: by the contract; the title's function, set before the hook was placed.
     unsafe {
-        if let Some(number) = listed_within(of, (*table).length) {
+        // (The length is asked for before: the title's function has the table for its own.)
+        let room = (*table).length;
+        let before = listed_within(of, room);
+        std::mem::transmute::<usize, Places>(PLACES.load(Ordering::Relaxed))(skeleton, one, table, of, none);
+        if let Some(number) = before.or(listed_within(of, room)) {
             missing("listed for a table of places, number", skeleton, i32::from(number));
         }
-        std::mem::transmute::<usize, Places>(PLACES.load(Ordering::Relaxed))(skeleton, one, table, of, none);
     }
 }
 
@@ -508,9 +515,14 @@ mod tests {
     /// everything as it was given.
     #[test]
     fn a_table_of_places_is_read_within_its_length() {
-        unsafe extern "system" fn fills(_: *const u8, one: usize, table: *const Table, _: *mut u8, none: usize) {
-            // SAFETY: the test's.
-            FILLED.store(((one as u64) << 32) | u64::from(unsafe { (*table).length }) | (none as u64) << 48, Ordering::Relaxed);
+        unsafe extern "system" fn fills(_: *const u8, one: usize, table: *const Table, of: *mut u8, none: usize) {
+            // SAFETY: the test's. (Another thread of the title's makes the list anew meanwhile.)
+            unsafe {
+                FILLED.store(((one as u64) << 32) | u64::from((*table).length) | (none as u64) << 48, Ordering::Relaxed);
+                let list = of.add(LIST_AT).cast::<*mut u8>().read();
+                assert_eq!(list.add(LISTED * 2 + LISTED_NUMBER_AT).cast::<u16>().read(), 0, "looked at before it");
+                list.add(LISTED + LISTED_NUMBER_AT).cast::<u16>().write(300);
+            }
         }
         let list = |numbers: &[u16]| {
             let mut list = vec![0x77u8; LISTED * numbers.len()];
@@ -531,9 +543,16 @@ mod tests {
         let table = Table { at: std::ptr::null_mut(), length: 7 };
         // SAFETY: the test's list; no skeleton is looked at but for the log.
         unsafe { places(std::ptr::null(), 1, &table, of.0.as_mut_ptr(), 9) };
-        assert_eq!(numbers(&four), [0, 6, 0, 0, 11]);
+        assert_eq!(numbers(&four), [0, 0, 0, 0, 11], "and after it");
         assert_eq!(FILLED.load(Ordering::Relaxed), 9 << 48 | 1 << 32 | 7);
         assert!(four.chunks(LISTED).all(|entry| entry.iter().filter(|b| **b == 0x77).count() == LISTED - 2), "nothing else is written");
+        // A number that fits stays.
+        let mut fits = list(&[5, 9, 6]);
+        of.set(LIST_LENGTH_AT, &3u32.to_le_bytes());
+        of.set(LIST_AT, &(fits.as_mut_ptr() as usize).to_le_bytes());
+        // SAFETY: the test's list.
+        assert_eq!(unsafe { listed_within(of.0.as_mut_ptr(), 7) }, Some(9));
+        assert_eq!(numbers(&fits), [5, 0, 6]);
         // Nobody with a list, a list that is nowhere, and a table without room, whose numbers cannot be made to fit.
         // SAFETY: as above.
         unsafe {
