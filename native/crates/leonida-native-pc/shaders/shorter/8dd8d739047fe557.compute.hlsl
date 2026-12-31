@@ -38,7 +38,7 @@ static const uint MAX_BYTE = 2147483584u;
 
 #ifdef IN_ORDER
 groupshared uint g_lanes;       // the lanes of the waves that have come so far
-groupshared uint2 g_rays[16];   // the rays of each wave, of either kind
+groupshared uint2 g_rays[16];   // the rays of each wave, of either kind (as many as there are waves of 4)
 groupshared uint2 g_first;
 #else
 // Where the rays of each material of this wave begin.
@@ -70,7 +70,6 @@ void add(RWByteAddressBuffer to, RWBuffer<float4> list, uint call, uint shift, u
 [numthreads(64, 1, 1)]
 void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
 #ifdef IN_ORDER
-    if (t < 16u) g_rays[t] = 0u;
     if (t == 0u) g_lanes = 0u;
     GroupMemoryBarrierWithGroupSync();
     // Whichever wave comes first has the first materials.

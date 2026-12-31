@@ -1,0 +1,32 @@
+# FOR THE TIME, as in a frame: all 257 groups, 16,385 materials of which one in 91 was hit, both kinds of rays.
+# Where each material's rays begin hangs on which group comes first, in the game's form too. So "not the same" says nothing in this recipe: u5 is luck.
+# The other recipes of this program compare.
+rounds 2
+again 8
+within 32
+dispatch 257 1 1
+root 2 0 362
+root 2 1 32
+root 2 2 1
+root 2 3 16385
+size s0 477008
+s0 u 0 0xffffffff
+s0 @0+29 bits 22 10 u 0 361
+size s1 65792
+s1 @0+4 one 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 700
+size s2 65792
+s2 @0+4 one 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 700
+size u0 16
+u0 u 0 100000
+size u1 8256
+u1 = 0
+size u2 8256
+u2 = 0
+size u3 23728000
+u3 = 0x77777777
+sorted u3
+size u4 65792
+size u5 65792
+size u6 23728000
+u6 = 0x77777777
+sorted u6

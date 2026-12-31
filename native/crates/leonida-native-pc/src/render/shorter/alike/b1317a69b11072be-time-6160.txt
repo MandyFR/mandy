@@ -1,0 +1,19 @@
+# FOR THE TIME: 6160 entries, the middle one of its place in fifteen recorded frames.
+# (Entries of one kind come in no fixed order, in the game's form too: so the list is compared as a set. That each stands in its kind's stretch was
+# compared on the processor.)
+each
+# (Every view it reads is to be seen.)
+rounds 8
+again 8
+within 32
+dispatch 1 1 1
+root 2 0 3
+size s0 24656
+s0 u 0 0xffffffff
+s0 @0+4 bits 24 8 one 255 255 255 255 191 191 191 240 230 220 210 200 180 170 160 150 140 130 120 110 100 90 80 60 40 20 10 5 0
+size u0 24896
+u0 = 0x77777777
+sorted u0
+size u1 88
+u1 u 0 0xffffffff
+u1 @12 = 6160
