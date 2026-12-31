@@ -748,6 +748,15 @@ shares the PC's memory, and not under Wine. On a card that was only told to be s
 it kept 5.4 GB there and not 6.5, and cost a fifth of the frames, for the bus is slower than room that was there all along. What it gains where a card
 runs over is not measured.
 
+**A limit that falls.** Another program that takes memory of the card's lowers what Windows gives the game, at once. The files' textures then go by the lower
+limit for two minutes after it fell, so that the card is not filled up again just before the next one comes; a limit that is lower for less than half a second or
+so has not fallen. `LEONIDA_NATIVE_CARD_STEADY=0` goes by the limit of the moment (`limit.rs`).
+
+**The page file.** What the game asks Windows for is promised out of the PC's memory and the page file. On a PC with 16 GB Windows has to make that
+file larger while a save loads, in small steps, and the game waits for each. So 24 GiB in all are seen to while the game starts, on a thread of its own, where
+less than that is left and the page file may still grow: they are asked for in pieces nobody writes to, and given back as the game asks. The log says how much and how long
+it took. `LEONIDA_NATIVE_PAGE_FILE_AHEAD` is how many GiB, `0` none (`page_file.rs`). What it gains is not measured here: it needs such a PC.
+
 **The driver's own memory.** A program with more values than the card has registers keeps the rest in scratch memory. AMD's driver makes that for each queue
 (three pieces of 128, 128 and 26 MiB on an RX 7800 XT), and to Windows it counts least of all: off a full card it went first, and the programs that use it took
 20 to 40 times as long until gigabytes were free again. So the runtime's way to Windows' call for memory (`NtGdiDdDDICreateAllocation`) leads through
