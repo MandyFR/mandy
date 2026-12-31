@@ -66,16 +66,18 @@ fn main() {
         .filter(|(name, _)| name.split('.').count() == 2)
         .collect();
     sources.sort();
+    // One whose `.tabled` file says `alone` is there with its views at registers alone, and exact: every form of it is that one.
+    let alone = |name: &str| std::fs::read_to_string(root.join(format!("{name}.tabled"))).is_ok_and(|text| text.lines().any(|line| line.trim() == "alone"));
     // Each as it is, and those with a `.tabled` file with their views at registers too.
-    let mut jobs: Vec<Job> = sources.iter().map(|(name, from)| Job { name: name.clone(), from, tabled: false, raw: false, exact: false, typed: false, behind: "" }).collect();
-    jobs.extend(sources.iter().filter(|(name, _)| root.join(format!("{name}.tabled")).is_file()).map(|(name, from)| Job { name: format!("{name}.tabled"), from, tabled: true, raw: false, exact: false, typed: false, behind: "" }));
+    let mut jobs: Vec<Job> = sources.iter().map(|(name, from)| Job { name: name.clone(), from, tabled: alone(name), raw: false, exact: alone(name), typed: false, behind: "" }).collect();
+    jobs.extend(sources.iter().filter(|(name, _)| root.join(format!("{name}.tabled")).is_file()).map(|(name, from)| Job { name: format!("{name}.tabled"), from, tabled: true, raw: false, exact: alone(name), typed: false, behind: "" }));
     // And those that trace once more without, and with sound rays alone.
     let traces = |name: &str| root.join(format!("{name}.views")).is_file();
     for (form, behind) in [("no-rays", "no_rays.hlsli"), ("sound", "sound_rays.hlsli")] {
         jobs.extend(sources.iter().filter(|(name, _)| traces(name)).map(|(name, from)| Job { name: format!("{name}.{form}"), from, tabled: false, raw: false, exact: false, typed: false, behind }));
     }
     // And all of them once more for a Radeon: exact, with sound rays alone where one traces, and those that trace without rays.
-    jobs.extend(sources.iter().map(|(name, from)| Job { name: format!("{name}.exact"), from, tabled: false, raw: false, exact: true, typed: false, behind: if traces(name) { "sound_rays.hlsli" } else { "" } }));
+    jobs.extend(sources.iter().map(|(name, from)| Job { name: format!("{name}.exact"), from, tabled: alone(name), raw: false, exact: true, typed: false, behind: if traces(name) { "sound_rays.hlsli" } else { "" } }));
     jobs.extend(sources.iter().filter(|(name, _)| traces(name)).map(|(name, from)| Job { name: format!("{name}.no-rays.exact"), from, tabled: false, raw: false, exact: true, typed: false, behind: "no_rays.hlsli" }));
     // And those that count in the title's buffers of a format, for an Intel card: as they are, with sound rays alone, and without rays.
     let counts = |from: &Path| std::fs::read_to_string(from).expect("a source").contains("#include \"heap_atomics.hlsli\"");
