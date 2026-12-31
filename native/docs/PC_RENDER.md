@@ -470,7 +470,7 @@ slower again. Beside itself as it was, with made-up inputs and the same words wr
 
 The sun's shadow in its cascades (`191ecaed66eea3b1`) is ours too, and looked its views up in the descriptor heap by number, constants as raw words among them. NVIDIA's
 cards now have it with its views at registers and its constants as constants (`.compute.tabled`): 24 % less where a tile has all kinds of surfaces, 45 % on plain
-ground, the same words written. Two translated programs have their loads elsewhere (`emit/by_hash.rs`, `LOADS_MOVED`): `a53a7977fe762268` asks ahead of a branch
+ground, the same words written. The projected decals' tiles (`e4a9f58e3acfcf7b`) have it too: 4 to 5 % less with one or two decals on a tile, 9 % with many. Two translated programs have their loads elsewhere (`emit/by_hash.rs`, `LOADS_MOVED`): `a53a7977fe762268` asks ahead of a branch
 for the first four loads behind it, 7 to 8 % less; `2dc364df5d3278b8` loads what one side of a branch alone reads on that side, 2 to 6 % less. It is a matter of the
 program: the same moves gave nothing in `940c2635dc1312f4`, and cost up to 3 % in the fog's march. All off the game, with made-up inputs (RTX 4070 Laptop).
 
