@@ -62,7 +62,7 @@ fn an_intel_card_alone_makes_anew_what_counts_in_a_buffer_of_a_format() {
     ];
     programs.extend((0x21..).zip(OTHERS.map(|op| container(&counts(op), &[typed]))));
     let changed = 2 + OTHERS.len();
-    let nvidia = Card { nvidia: true, amd: false, rdna2: false, rdna3: false, intel: false, lanes: 32, mac: false, rays: true };
+    let nvidia = Card { nvidia: true, amd: false, rdna2: false, rdna3: false, intel: false, lanes: 32, mac: false, rays: true, barycentrics: true };
     let amd = Card { nvidia: false, amd: true, lanes: 64, ..nvidia };
     let intel = Card { nvidia: false, intel: true, ..nvidia };
     let at = std::env::temp_dir().join(format!("leonida-pack-counts-{}", std::process::id()));

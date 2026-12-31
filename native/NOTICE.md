@@ -1626,6 +1626,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 `../apps/leonida/src/trees.rs`
 
+- After WingVIn 0.1.22 (`fbc70cfd`, GPL-3.0-or-later): `render/page_file.rs` after `crates/pengvin-linux/src/page_file_windows.rs`; the limit of the card's
+  memory that stays low after it fell (`Steady`, `render/limit.rs`) after `crates/pengvin-vk/src/um/allowance.rs`.
 - After KittenSX 0.0.12 by way of WingVIn (`246e034a`, `tree_handoff.rs`: the four factors), GPL-3.0-or-later.
 
 `../crates/leonida-hle/src/modules/dstorage/paint.rs`
@@ -1970,3 +1972,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - From Clancy 3.1.15 (`923634fc`, ka1qux, GPL-3.0-or-later), which has them from Darner (`1ac29631`, pull request 1354, and `336f2a70`, pull request 1346 by Avngr001,
   GPL-3.0-or-later); the idea of the first and the shape of such loops from larp (`6becc5fc2`, cool_fox). Here on AMD's cards alone, each with a switch.
+
+`pack/crates/leonida-native-shader/src/emit/bitcode/opt/quad_gradients.rs` and its tests
+
+- After this repository's own `crates/leonida-shader/src/emit/bitcode/opt/quad_gradients.rs`: a texture read behind a branch that only some pixels of a quad take is
+  one at the level the whole quad asks for. Which values all lanes have alike is told by this converter's own rules.

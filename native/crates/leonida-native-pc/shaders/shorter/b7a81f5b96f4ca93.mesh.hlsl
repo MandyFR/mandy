@@ -4,6 +4,13 @@
 // t0 space2 supplies either the meshlet stream or the two world transforms.
 #include "words.hlsli"
 cbuffer Roots : register(b0, space0) { uint4 c[5]; }
+// The renderer hands in a nought, and every other word of the root is read at its row plus that: NVIDIA's driver returns stale values for some of the rows
+// it knows as it compiles a program of a mesh pipeline (the pack's README, "Constants at rows the driver does not know"). The pack's own do the same.
+#ifndef NOUGHT
+#define NOUGHT c[4].y
+#endif
+static const uint ZERO = NOUGHT;
+#define ROOT(row) c[ZERO + (row)]
 ByteAddressBuffer tables : register(t252, space1);
 ByteAddressBuffer vertices_ : register(t3, space1);
 ByteAddressBuffer promoted : register(t0, space2);
@@ -60,7 +67,7 @@ Piece pieceAt(uint2 head, uint2 desc, uint tid) {
 // The palette programs have the mesh itself in the promoted view.
 Piece promotedPiece(uint gid, uint tid, uint shift) {
     const uint2 head = promoted.Load2(shift);
-    const uint index = pieceOf(c[3].y, gid, head.x);
+    const uint index = pieceOf(ROOT(3).y, gid, head.x);
     return pieceAt(head, promoted.Load2(shift + 12 + (index << 4)), tid);
 }
 
@@ -68,7 +75,7 @@ Piece promotedPiece(uint gid, uint tid, uint shift) {
 // independently in the translation, including the last word at the limit.
 Piece tablePiece(Buf mesh, uint gid, uint tid) {
     const uint2 head = mesh.L2(0);
-    const uint index = pieceOf(c[3].y, gid, head.x);
+    const uint index = pieceOf(ROOT(3).y, gid, head.x);
     const uint at = mesh.base + 12 + (index << 4);
     ByteAddressBuffer data = ResourceDescriptorHeap[mesh.slot];
     uint2 desc;
@@ -233,8 +240,8 @@ float3 uvRow(Buf rows, uint at) {
 [numthreads(128, 1, 1)]
 [outputtopology("triangle")]
 void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out verts[128], out indices uint3 tris[128]) {
-    const uint a0 = (c[2].x >> 5) << 2, a1 = (c[2].y >> 5) << 2, a2 = (c[2].z >> 5) << 2;
-    const uint shift = (c[4].z >> 28) & 12;
+    const uint a0 = (ROOT(2).x >> 5) << 2, a1 = (ROOT(2).y >> 5) << 2, a2 = (ROOT(2).z >> 5) << 2;
+    const uint shift = (ROOT(4).z >> 28) & 12;
     const uint4 meta = tables.Load4(a0 + 344), streams = tables.Load4(a1 + 4);
     const uint wCam = tables.Load(a1 + 20), wRow = tables.Load(a0 + 292), wK = tables.Load(a2);
     const Piece p = promotedPiece(group.x, tid, shift);
@@ -246,7 +253,7 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out v
     const uint vtx = p.vertex(promoted.Load(min(shift + (p.vertexAt & 0x7ffffffc), LIMIT)));
     const uint4 h = vertices_.Load4(0), lo = vertices_.Load4(96);
     const float4 scale = vertices_.Load<float4>(112);
-    const Palette lut = paletteOf(meta.x, c[3].z + 8);
+    const Palette lut = paletteOf(meta.x, ROOT(3).z + 8);
     const Buf props = buf(meta.w), world = buf(streams.w), cam = cbv(wCam);
     const uint2 prop = props.L2(min(buf(streams.x).L(20) * 48, LIMIT - props.base));
     const float3 k = row3(cbv(wK), 0);

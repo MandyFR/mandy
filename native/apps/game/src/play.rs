@@ -51,9 +51,9 @@ const PACK: &str = "render.pack";
 /// leave each program as it is, byte for byte.)
 /// (7: the noise by which the reflections fade out on half-rough floors leaves no grain that stands, and three programs that gather the reflections over the
 /// frames draw no dark line every 8 pixels where every pixel is traced; the bridges' concrete reads its normal maps without the upscaler's finer level;
-/// on NVIDIA's cards what a program works out as a place in the heap of views ends with the game's own there, as on every other card, and two programs load
-/// elsewhere round a branch; every program of an AMD card's is cleaned up in part, `emit::set_lean_parts`, and its loops leave by their own end; a Mac's are all cleaned up
-/// whole, `emit::set_tidy`.)
+/// on NVIDIA's cards what a program works out as a place in the heap of views ends with the game's own there, as on every other card, two programs load
+/// elsewhere round a branch, and a texture read behind a branch that only some pixels of a quad take is one at the level of the whole quad; every program of
+/// an AMD card's is cleaned up in part, `emit::set_lean_parts`, and its loops leave by their own end; a Mac's are all cleaned up whole, `emit::set_tidy`.)
 const PACK_IS: u32 = 7;
 /// What spares the driver of one kind of card (the word begins so), by the switch of the converter that takes it off and its name here; for every card
 /// (no word) what a player may not want in the picture. `make-pack` reads the switches itself; a pack made with one off is another pack ([`without`]).
@@ -85,6 +85,7 @@ const SPARED: &[(&str, &str, &str)] = &[
     ("nvidia-", "LEONIDA_NATIVE_SHADER_MESH_ROWS", "-rows"),
     ("nvidia-", "LEONIDA_NATIVE_SHADER_VIEW_ENDS", "-ends"),
     ("nvidia-", "LEONIDA_NATIVE_SHADER_VIEW_ENDS_ALL", "-hits"),
+    ("nvidia-", "LEONIDA_NATIVE_LAYER_GRADIENTS", "-gradients"),
     ("", "LEONIDA_NATIVE_SHADER_CABLES", "-cables"),
 ];
 /// The kinds of card whose packs changed when nobody else's did: with which number, and what goes behind it for them. The last ones of a number stay
@@ -331,10 +332,22 @@ fn made_for(build: &str, kind: &str, number: u32, without: &str) -> String {
     format!("{build} {kind} {number}{}{without}", again(number, kind))
 }
 
+/// What stands in the word of a card without barycentrics.
+const NO_BARYCENTRICS: &str = "-without-barycentrics";
+
 /// The number of the pack that is there, if a version before this one made it: whole, for this game and card and with the same switches, and with all
 /// that its number had for this kind of card. None, and all of the programs are made.
+///
+/// A card without barycentrics also goes on from its maker's usual pack, of this number too: `make-pack` makes anew what the card would refuse, and
+/// all the rest is the same for both. (Its player has the usual one from before its programs were made. The other way there is none: nothing in
+/// a program says that it was made to do without.)
 fn earlier(made: &Path, build: &str, kind: &str, without: &str) -> Option<u32> {
-    (1..PACK_IS).rev().find(|&number| pack_is_there(made, &made_for(build, kind, number, without)))
+    let is = |kind: &str, number| pack_is_there(made, &made_for(build, kind, number, without));
+    let own = (1..PACK_IS).rev().find(|&number| is(kind, number));
+    own.or_else(|| {
+        let usual = kind.contains(NO_BARYCENTRICS).then(|| kind.replace(NO_BARYCENTRICS, ""))?;
+        (1..=PACK_IS).rev().find(|&number| is(&usual, number))
+    })
 }
 
 /// The time left of both steps that take minutes, the programs and behind them the pipelines, as they went on this PC before. `make-pack` knows only its
@@ -830,6 +843,31 @@ mod tests {
         assert_eq!(so_far(&part), 8, "what is made, and the pieces of what is not");
     }
 
+    /// A driver that begins to say that its card has barycentrics, and a player who puts another card in: the word is another, and the pack is made again,
+    /// all of it. A card that has none goes on from its maker's usual pack, whatever number that has.
+    #[test]
+    fn a_card_that_says_something_else_has_its_pack_made_again() {
+        let at = Scratch::new("weights");
+        std::fs::write(at.0.join(PACK), b"12345").unwrap();
+        let cases = [
+            ("intel-32-without-barycentrics", "intel-32", None),
+            ("intel-32", "nvidia-32-without-barycentrics", None),
+            ("intel-32", "intel-32-without-barycentrics-without-rays", None),
+            ("intel-32", "intel-32-without-barycentrics", Some(PACK_IS)),
+            ("intel-32-without-rays", "intel-32-without-barycentrics-without-rays", Some(PACK_IS)),
+            ("nvidia-32", "nvidia-32-without-barycentrics", Some(PACK_IS)),
+        ];
+        for (made, now, since) in cases {
+            std::fs::write(note(&at.0), format!("{} 5", made_for("game", made, PACK_IS, ""))).unwrap();
+            assert!(pack_is_there(&at.0, &made_for("game", made, PACK_IS, "")) && !pack_is_there(&at.0, &made_for("game", now, PACK_IS, "")));
+            assert_eq!(earlier(&at.0, "game", now, ""), since, "{made}, then {now}");
+        }
+        // Its player's pack of the version before: of the usual kind, with what its number had for that. Another's game or another switch: none.
+        std::fs::write(note(&at.0), "game intel-32 6.2 5").unwrap();
+        let now = "intel-32-without-barycentrics";
+        assert_eq!([earlier(&at.0, "game", now, ""), earlier(&at.0, "game", now, "-quads"), earlier(&at.0, "another", now, "")], [Some(6), None, None]);
+    }
+
     /// The pack of the version before is gone on from: if it is whole, for this game and card, and has all its number had for the card.
     #[test]
     fn a_new_number_takes_what_the_pack_of_the_one_before_has() {
@@ -886,9 +924,10 @@ mod tests {
     #[test]
     fn a_switch_has_the_pack_made_again_for_its_own_cards() {
         let all = |value: &'static str| move |_: &str| Some(value.to_owned());
-        for (kind, off) in [("nvidia-32", "-rows-ends-hits-cables"), ("nvidia-32-without-rays", "-rows-ends-hits-cables"), ("other-32", "-cables")] {
+        for (kind, off) in [("nvidia-32", "-rows-ends-hits-gradients-cables"), ("nvidia-32-without-rays", "-rows-ends-hits-gradients-cables"), ("other-32", "-cables")] {
             assert_eq!((without(kind, all("0")).as_str(), again(6, kind), again(3, kind)), (off, ".1", ""), "{kind}");
         }
+        assert_eq!(without("intel-32-without-barycentrics", all("0")), without("intel-32", all("0")), "a card without them is one of Intel's all the same");
         // Another number for the kinds of card whose packs changed alone.
         let cards = ["amd-64-rdna2", "amd-64-later-without-rays", "amd-64-rdna3", "intel-32"];
         assert_eq!([3, 4, 5].map(|number| cards.map(|kind| again(number, kind))), [[".1", ".1", "", ""], [""; 4], ["", ".1", "", ""]]);
@@ -897,6 +936,43 @@ mod tests {
             assert_eq!(without(&kind, |asked| (asked == *name).then(|| " 0 ".to_owned())), *short);
             assert!(without(&kind, |_| None).is_empty() && without(&kind, all("1")).is_empty());
             assert!(include_str!("../../../pack/crates/leonida-native-shader/src/lib.rs").contains(&format!("\"{name}\"")), "{name} is no switch of the converter's");
+        }
+    }
+
+    /// Each mend for NVIDIA's cards, or for every card, that is told from the program stands in the list by which the renderer's shorter programs are asked
+    /// for it, for the pack's mends do not reach those.
+    #[test]
+    fn a_general_mend_is_asked_of_the_shorter_programs_too() {
+        macro_rules! general_mends {
+            ($(($mend:ident, $since:literal, $cards:literal, $switch:literal, [$($stage:ident),*])),* $(,)?) => { [$(($since, $cards, $switch)),*] };
+        }
+        let listed: &[(u32, &str, &str)] = &include!("../../../pack/crates/leonida-native-pack/src/general_mends.rs");
+        // (The first goes by a list of hashes. The end of a place in the heap of views stands in the text of each shorter program since it was written: all 57 were
+        // followed as compiled, with a number far too high. Two compute programs open views without one, by numbers of the renderer's own lists.)
+        const NOT_ASKED: [&str; 3] = ["LEONIDA_NATIVE_SHADER_CABLES", "LEONIDA_NATIVE_SHADER_VIEW_ENDS", "LEONIDA_NATIVE_SHADER_VIEW_ENDS_ALL"];
+        for (cards, switch, _) in SPARED.iter().filter(|s| (s.0.is_empty() || s.0.starts_with("nvidia")) && !NOT_ASKED.contains(&s.1)) {
+            assert!(listed.iter().any(|l| (l.1, l.2) == (*cards, *switch)), "{switch} is not in `general_mends.rs` of the pack");
+        }
+        for (since, cards, switch) in listed {
+            assert!(*since <= PACK_IS && SPARED.iter().any(|s| (s.0, s.1) == (*cards, *switch)), "{switch}");
+        }
+        // And a new switch of the converter's is not passed over. (These it had when the first of the shorter programs were written: what those were held against
+        // was made with them. The last is off for every card. A mend without a switch of its own is seen by nobody.)
+        #[rustfmt::skip]
+        const OLDER: [&str; 21] = [
+            "LEONIDA_NATIVE_CBUF_DWORD", "LEONIDA_NATIVE_CLASS_CONE", "LEONIDA_NATIVE_EARLY_DEPTH", "LEONIDA_NATIVE_FAST_FP",
+            "LEONIDA_NATIVE_GUARDED_SELECTS", "LEONIDA_NATIVE_LICM_CBUF", "LEONIDA_NATIVE_LOOP_ALIKE", "LEONIDA_NATIVE_LOOP_REPORT",
+            "LEONIDA_NATIVE_MESH_EDGE_FLAGS", "LEONIDA_NATIVE_MESH_EXACT", "LEONIDA_NATIVE_MOVREL_WATERFALL", "LEONIDA_NATIVE_OPT_MORE",
+            "LEONIDA_NATIVE_PAIRED_LANE_READS", "LEONIDA_NATIVE_ROOT_CONSTANTS", "LEONIDA_NATIVE_ROOT_LISTS", "LEONIDA_NATIVE_RR",
+            "LEONIDA_NATIVE_SHADER_LOOP_LIMIT", "LEONIDA_NATIVE_SHADER_NONUNIFORM_HELPER", "LEONIDA_NATIVE_SHADER_OPT", "LEONIDA_NATIVE_SMEM_VEC",
+            "LEONIDA_NATIVE_SHADER_LEAN_REPEATED_TESTS",
+        ];
+        let converter = include_str!("../../../pack/crates/leonida-native-shader/src/lib.rs");
+        let (_, switches) = converter.split_once("pub const SWITCHES").expect("the converter names its switches");
+        let switches: Vec<&str> = switches.split("];").next().unwrap_or_default().split('"').skip(1).step_by(2).collect();
+        assert!(OLDER.iter().all(|switch| switches.contains(switch)), "one of these is gone");
+        for switch in switches {
+            assert!(OLDER.contains(&switch) || SPARED.iter().any(|s| s.1 == switch), "{switch} is new: name it in `SPARED` with the cards it is for");
         }
     }
 
@@ -910,7 +986,7 @@ mod tests {
             (pack_is_there(&at.0, &made_for("1.0", kind, PACK_IS, "")), earlier(&at.0, "1.0", kind, ""))
         };
         assert_eq!(["intel-32", "nvidia-32", "amd-64-later"].map(|kind| is(kind, "7")), [(true, None); 3]);
-        for kind in ["intel-32", "intel-32-without-rays"] {
+        for kind in ["intel-32", "intel-32-without-rays", "intel-32-without-barycentrics"] {
             assert_eq!([is(kind, "6"), is(kind, "6.1"), is(kind, "6.2")], [(false, None), (false, None), (false, Some(6))], "{kind}");
             assert_eq!(is(kind, "5"), (false, Some(5)), "{kind}");
         }

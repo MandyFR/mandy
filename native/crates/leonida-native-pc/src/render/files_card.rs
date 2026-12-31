@@ -1530,6 +1530,7 @@ impl Card {
         if !self.keep_heaps.load(Relaxed) {
             lock(&self.fullness).look([used, room]);
         }
+        let room = limit::steady(room);
         self.left.store(limit::left_for_files([used, room]), Relaxed);
         Some((room, used))
     }

@@ -164,7 +164,8 @@ Which programs, and on which kinds of card, the packs' number makes anew so far 
 `cargo test -p leonida-native-pack --test released what_the_number -- --ignored`, in `native`.
 
 The converter makes different programs for NVIDIA, AMD and others and for the most lanes of a wave, so a pack is for one kind of card
-(`nvidia-32`, `amd-64-rdna2`, `amd-64-rdna3`, `amd-64-later`, `intel-32`, `other-32`), and is made again when another is put in.
+(`nvidia-32`, `amd-64-rdna2`, `amd-64-rdna3`, `amd-64-later`, `intel-32`, `other-32`), and is made again when another is put in. A card without barycentrics has
+`-without-barycentrics` behind that, one that traces no rays `-without-rays`.
 
 ## AMD's cards (`amd-64-rdna2`, `amd-64-later`)
 
@@ -246,6 +247,27 @@ There the port runs under Wine, and D3DMetal makes Metal's programs of ours. The
 The 67 that are left are not made there: D3DMetal says they are, and a list that draws with such a one may never come to an end (`leonida-native-pc`, `render/values.rs`). What they
 would draw is missing. All of this was found by WinMac first (`docs/macos.md`).
 
+## Cards without barycentrics (`intel-32-without-barycentrics`)
+
+Intel's Arc A series has no `SV_Barycentrics`, and nothing that reads a parameter at the three corners of a triangle. Direct3D refuses every program that asks for
+either, and what it draws is missing. It goes by what the card says, not by its maker: a B580 has them. The game never needs them. A pixel program of the console's
+starts with its weights in registers, and where a program asks for them here it is the translation's doing. Of the 12,067 pixel programs 340 do on an Intel card.
+337 of those are made once more for a card without (`emit::without_barycentrics`); all that ask for none are the same for both:
+
+* 207 weigh a parameter by hand from its corners. The title uses the registers of its weights again, so another number meets the weight where branches join or
+  where some lanes write, and the weight was taken for a reckoned one. It is the card's own, and the rasterizer interpolates that parameter as every other. That no
+  read gets the other number was shown for each;
+* 130 carry what is left of a weight in a register that a path does not write, and nothing ever looks at it. It is zero there.
+
+They are listed (`emit/by_hash/no_weights.rs`). A program that asks and is not in that list is not made, for nobody knows what it would draw: three of today's, which
+let light through see-through surfaces and may show such a leftover, and whatever another version of the game brings. What is left out stands with its reason in the
+list of missing programs. 35 of the 337 also ask for 64-bit atomics on images, which an Arc A750 has not either: it goes on refusing those. The other 302 no longer ask
+for anything such a card is known to lack. Nobody has seen what the 337 draw this way, on any card.
+
+`LEONIDA_NATIVE_BARYCENTRICS=0` gives any card these programs, to compare the picture. The programs of cards with barycentrics are the same as without all this. A card
+without them goes on from the usual pack of its maker (`intel-32`) if it has one: what the card would refuse is made anew (`Card::refuses`), and all else is taken. Should
+its driver begin to say yes, all of its pack is made again.
+
 ## Constants at rows the driver does not know (NVIDIA, version 4)
 
 NVIDIA's driver returns stale values for some constants that a pixel program of a mesh-shader pipeline reads from a root constant buffer at a row the
@@ -295,6 +317,27 @@ in width. A light missing from a tile it reaches is a dark triangle there. The e
 
 **What a new version costs.** `make` takes the pack of the version before (`--before`), and only what has changed is converted. Version 4 of the last
 release was for NVIDIA's cards alone; the next one (5 there, 4 elsewhere) changes some sixty programs for everybody.
+
+## The level of a texture behind a branch (NVIDIA, version 7)
+
+A read that names no level takes it from how its coordinates change across the four pixels of a quad. The console's texture unit has the coordinates of all
+four from their registers, whichever of them took the branch. An NVIDIA card has the changes only where all four are at the read; else they are nought, and
+it reads the finest level: the layers of a road glitter as white grain under headlights at night, along every edge of such a branch.
+
+So a pixel program for NVIDIA's cards reads there by gradients (`leonida-native-shader`, `emit/bitcode/opt/quad_gradients.rs`). Where the card has changes of
+its own they are used, and nothing moves. Where it has none they come from the nearest block above that the whole quad runs. A read whose coordinates come
+from no such change stays as it is. `LEONIDA_NATIVE_LAYER_GRADIENTS=0` leaves all of them to the card. The programs for every other card are the same byte for
+byte.
+
+Behind a pack of number 6 or before every pixel program that asks a quad for a level is made again, for only the translation says which ones change.
+
+On NVIDIA's cards the renderer has a shorter program of its own in the place of some of the pack's (`leonida-native-pc`, `src/render/shorter/list.rs`), and no mend
+made here reaches those. Of the three this one changes, `3711fdad456538a1` had the fault in its short text as well and reads by gradients there now.
+`c9443dc523f51e29` did so from the start, but by `ddx_coarse` above its branches: that is the same number, but the card's compiler may work it out where it is
+used, and behind the branch it is nought again. Both read what their neighbours have now, as the pack's own do. `e819d0b31c213166` has its read behind a branch
+that all four pixels of a quad take together, for they ask their neighbours first. So that the next mend is not forgotten there, those that are made in whatever
+program has the fault stand in `general_mends.rs`, and a test of the renderer's asks each of the shorter programs for a word about each of them. Where a program
+gives a reason in the place of its name for it, the reason is the word of whoever read the source: the test sees only that one is needed.
 
 ## The clean-up on AMD's cards
 

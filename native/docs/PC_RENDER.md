@@ -44,7 +44,8 @@ enhanced barriers. The first card that has all of it, in Windows' order for game
 and the message says what each card lacks. Memory of the card's that the processor writes in place (resizable BAR) makes it faster, and is asked for too;
 without it what the processor writes goes to the card by copies ("Memory", "Without Resizable BAR"). Ray tracing out of ordinary programs (DXR 1.1) is asked
 for as well: without it the game runs with ray tracing off ("Light without rays"). `leonida.exe` then makes programs in which every ray hits nothing
-(`nvidia-32-without-rays`), as such a card refuses one that traces, whatever else the program does.
+(`nvidia-32-without-rays`), as such a card refuses one that traces, whatever else the program does. The same goes for barycentrics, a pixel's weights in its
+triangle, which Intel's Arc A series has not: such a card gets programs that ask for none (`intel-32-without-barycentrics`, `pack/README.md`).
 
 Each card that is asked has one line before it is judged, in the words of the usual engine (`abilities.rs`, one file for both): its driver's version, what it
 has and what it lacks, with 64-bit atomics on typed images, what could stand in for them (rasterizer ordered views, typed loads of R32G32_UINT) and
@@ -777,6 +778,15 @@ shares the PC's memory, and not under Wine. On a card that was only told to be s
 it kept 5.4 GB there and not 6.5, and cost a fifth of the frames, for the bus is slower than room that was there all along. What it gains where a card
 runs over is not measured.
 
+**A limit that falls.** Another program that takes memory of the card's lowers what Windows gives the game, at once. The files' textures then go by the lower
+limit for two minutes after it fell, so that the card is not filled up again just before the next one comes; a limit that is lower for less than half a second or
+so has not fallen. `LEONIDA_NATIVE_CARD_STEADY=0` goes by the limit of the moment (`limit.rs`).
+
+**The page file.** What the game asks Windows for is promised out of the PC's memory and the page file. On a PC with 16 GB Windows has to make that
+file larger while a save loads, in small steps, and the game waits for each. So 24 GiB in all are seen to while the game starts, on a thread of its own, where
+less than that is left and the page file may still grow: they are asked for in pieces nobody writes to, and given back as the game asks. The log says how much and how long
+it took. `LEONIDA_NATIVE_PAGE_FILE_AHEAD` is how many GiB, `0` none (`page_file.rs`). What it gains is not measured here: it needs such a PC.
+
 **The driver's own memory.** A program with more values than the card has registers keeps the rest in scratch memory. AMD's driver makes that for each queue
 (three pieces of 128, 128 and 26 MiB on an RX 7800 XT), and to Windows it counts least of all: off a full card it went first, and the programs that use it took
 20 to 40 times as long until gigabytes were free again. So the runtime's way to Windows' call for memory (`NtGdiDdDDICreateAllocation`) leads through
@@ -1177,6 +1187,10 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
   none: the program has a path for it.
 * **Smaller copies.** A finished size is written into the engine's own buffer for it; nought there means "not yet, ask again". On NVIDIA cards an update
   neither carries the flag for this nor asks for a size: the driver may hang.
+* **One call, two kinds.** Builds that are asked for in one call run beside each other, but structures of geometry and those of instances never do: those of
+  geometry are built first, whichever is asked for first, then comes a barrier, then the instances. (Should a call ever ask for both at one address, that of
+  instances is what stays: nobody has seen one.) The engine asks for them in two calls, as far as anybody has seen; the log's line of structures counts the
+  calls that ask for both.
 * **AMD's cards** (`Rays::may_be_updated`, `at_once`): a structure of instances is always built anew, never brought up to date, and so is one whose
   flag for a smaller copy is another than at its build; both can stop the card for good. On RX 6000 cards at most four builds run beside each other, and
   nothing of ours beside them.
@@ -1230,6 +1244,12 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
   then stays, whichever of two lists the card runs first. Its last eight bits are a number for that, which no old structure at that address has. With the crash record on (`LEONIDA_NATIVE_D3D12_DRED=1`) the processor goes through the
   lists as well, and writes the first bad instance of each kind down with its reason. It asks its own books, in which a structure is built once its build is
   recorded, so it does not find those the card has not come to yet: the card's own count has them, where the card keeps the list.
+  For those it follows the lists as they go to the queues (`unbuilt.rs`): an instance counts if the build of what it names has not gone, or has gone to another
+  queue and nothing was waited for since (that one may be there all the same: nobody knows when the card is through with it). Every frame until the world has been drawn for ten seconds, then one in 31; the report on a lost card and a line of
+  the log (then, and once a minute) say how many there were, of how many looked at, and in which frame the last. Beside them: those behind a wait for a word
+  nobody was seen to write yet (nobody can tell), those of a structure nobody built (they get the empty one above and do no harm), and those of one that was built and given back. It
+  knows the order the lists were given in, not what the card did; and where another structure of geometry begins at the address of one that was given back, it
+  takes a name for the new one's. A structure of instances that is left out in the end, for want of room, has its instances counted all the same.
 * **Addresses as numbers.** The 13 programs that trace also read their structure's address (they compare it to tell what a hit is in). The word
   comes out of the same view (`Source::Address`).
 
@@ -1868,6 +1888,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_SHADER_VIEW_ENDS=0` | on NVIDIA's cards a program takes a view from wherever in the heap the number says that it read from the game's memory, past the heap's end, too; by itself such a place ends with the game's own views, at one that is empty, as on every other card (another pack, made at the next start) |
 | `LEONIDA_NATIVE_SHADER_VIEW_ENDS_ALL=0` | the same for all but the 318 programs that a ray's hits call |
 | `LEONIDA_NATIVE_SHADER_MESH_ROWS=0` | on NVIDIA's cards the mesh programs read the constants of their tables at the rows their code names; by itself at rows the driver does not know, as the pixel programs behind them do, for the driver returns stale values for some of the others (another pack, made at the next start; `pack/README.md`, "Constants at rows the driver does not know") |
+| `LEONIDA_NATIVE_LAYER_GRADIENTS=0` | on NVIDIA's cards a texture read behind a branch that only some pixels of a quad take is left to the card, which reads the finest level there: the layers of a road glitter as white grain under headlights at night; by itself it is read at the level the whole quad asks for, as on the console (another pack, made at the next start; `pack/README.md`, "The level of a texture behind a branch") |
 | `LEONIDA_NATIVE_SHADER_LIGHT_APART=0` | on RX 6000 cards the light around says that its lanes have one place in the heap together; by itself that they differ, for a card was lost in it |
 | `LEONIDA_NATIVE_SHADER_HELPER_AT_ENTRY=0` | on RX 7000 cards the pixel programs that discard ask in each round of their loops whether a pixel is a helper; by itself they ask once, as they begin, for AMD's driver hung in some of them |
 | `LEONIDA_NATIVE_RENDER_COMPILE_ROOM=0` | before play as many pipelines are compiled at once as there are threads, whatever that takes of the memory; by itself fewer begin on an Intel card of the Arc A kind or inside a Core Ultra 100 or 200H, and on every PC one waits for another while the process has much already (`filling.rs`) |
@@ -1918,7 +1939,8 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_VSYNC=1` | every present waits for the screen's refresh (as `sync_interval`) |
 | `LEONIDA_NATIVE_NO_TEARING=1` | presents are left to the desktop, which shows them with the refresh (the menu's VSync, `LEONIDA_VSYNC` of the usual engine); pictures of Streamline's frame generation wait for the refresh, where it says that they can |
 | `LEONIDA_FPS_PANEL=off`, `=small`, `=full` | what F3 shows from the start, whatever it was left at |
-| `LEONIDA_NATIVE_SHORTER=0`, `=1`, `=<hash>[,...]` | 57 shorter versions of 46 of the game's programs, on with NVIDIA's cards and off with others until they were looked at there; `1`: all, hashes: all but those. Each is used only where its bindings, signatures and wanted features fit the pack's own. `render/shorter/alike.rs` sets one beside the game's own on the card. Five of them, the usual engine's, take 35 to 88 % less than the pack's own there (RTX 4070 Laptop, made-up inputs): the local exposure's grid `fd46520032208bed`, the sun's shadow outside the cascades `65de113e23fa4fdd` and `804b342cb4b9d1e9`, the bins of rays `2809db6c31de483d` and `9d1d228b02e56a96`; not measured in the game. The light from the probes for leaves, cloth and skin (`940c2635dc1312f4`) takes 7 to 12 % less there where a surface is large, and the same where every pixel is another one. The light that bounces (`34fb51b8a0312e82`) is ours in the pack already; the one here reads the light round a point four places at a time, for 4 to 18 % less with the same words written. The journal names once, with the reason, those that are on and that the pack has no place for |
+| `LEONIDA_NATIVE_BARYCENTRICS=0` | the card is taken to have no barycentrics, and gets the programs made for such cards (Intel's Arc A series), to see on another what they draw. The pack is made again, and once more without it. For a comparison set `LEONIDA_NATIVE_SHORTER=0` on both sides: the shorter versions stand in for the pack's own programs on either. A card that has none gets those programs by itself |
+| `LEONIDA_NATIVE_SHORTER=0`, `=1`, `=<hash>[,...]` | 57 shorter versions of 46 of the game's programs, on with NVIDIA's cards and off with others until they were looked at there; `1`: all, hashes: all but those. Each is used only where its bindings, signatures and wanted features fit the pack's own. `render/shorter/alike.rs` sets one beside the game's own on the card. Five of them, the usual engine's, take 35 to 88 % less than the pack's own there (RTX 4070 Laptop, made-up inputs): the local exposure's grid `fd46520032208bed`, the sun's shadow outside the cascades `65de113e23fa4fdd` and `804b342cb4b9d1e9`, the bins of rays `2809db6c31de483d` and `9d1d228b02e56a96`; not measured in the game. The light from the probes for leaves, cloth and skin (`940c2635dc1312f4`) takes 7 to 12 % less there where a surface is large, and the same where every pixel is another one. The light that bounces (`34fb51b8a0312e82`) is ours in the pack already; the one here reads the light round a point four places at a time, for 4 to 18 % less with the same words written. The journal names once, with the reason, those that are on and that the pack has no place for. The mends the pack makes in whatever program has the fault do not reach these: `shorter/list.rs` says of each what it has of them |
 | `LEONIDA_NATIVE_SHADER_LANES=1`, `=0` | NVIDIA's cards under Windows: some mesh programs take several of the console's lanes in a thread (on; "Several lanes in a thread"). The first start with it makes `render.woven.pack` within seconds and compiles the pipelines of those programs; `0` is the way back, and finds the usual pipelines as they were |
 | `LEONIDA_NATIVE_HALF_PAIRS=1`, `=0` | NVIDIA's cards under Windows: 16-bit values go from mesh to pixel programs two to a dword (on; "16-bit values two to a dword"). The first start with it makes `render.packed.pack` and compiles the pipelines of those pairs; `0` is the way back, and finds the usual pipelines as they were |
 | `LEONIDA_NATIVE_ANISO=<0 to 16>`, `LEONIDA_NATIVE_ANISO_ALL=0` | samples for surfaces seen at a slant (16); only where the engine's sampler asks for several itself |

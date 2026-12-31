@@ -43,7 +43,12 @@ fn asked(value: Option<&str>) -> bool {
 
 /// Whether the forms are wanted for programs of this `kind` ([`super::Enough::kind`]).
 pub fn is_wanted_for(kind: &str) -> bool {
-    kind.starts_with("nvidia-") && !crate::panels::on_wine() && is_asked()
+    is_for(kind) && !crate::panels::on_wine() && is_asked()
+}
+
+/// NVIDIA's cards, but those that are to do without barycentrics: the pixel programs of these forms weigh the halves by them.
+fn is_for(kind: &str) -> bool {
+    kind.starts_with("nvidia-") && !kind.contains("-without-barycentrics")
 }
 
 fn is_asked() -> bool {
@@ -51,7 +56,7 @@ fn is_asked() -> bool {
 }
 
 pub(super) fn wanted() -> bool {
-    FOR_IT.load(Relaxed) && is_asked()
+    FOR_IT.load(Relaxed) && is_asked() && !super::card::leaves_barycentrics_out()
 }
 
 #[cfg(test)]
@@ -63,5 +68,11 @@ mod tests {
         assert!(["1", " ON ", "true", "yes"].iter().all(|v| asked(Some(v))));
         assert!(!["0", "off", "False", "no"].iter().any(|v| asked(Some(v))));
         assert!([None, Some(""), Some("2")].iter().all(|v| asked(*v) == BY_ITSELF));
+    }
+
+    #[test]
+    fn it_is_for_nvidias_cards_with_barycentrics() {
+        assert!(is_for("nvidia-32") && is_for("nvidia-32-without-rays"));
+        assert!(!is_for("nvidia-32-without-barycentrics") && !is_for("intel-32") && !is_for("amd-64-later"));
     }
 }

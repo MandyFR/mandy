@@ -68,7 +68,8 @@ impl Load {
 
 /// The game's memory (what is its alone, in the PC's memory or put away), and what is free.
 fn memory() -> Option<[u64; 2]> {
-    let game = crate::system::own::memory()?;
+    // (Without what is promised ahead of the game: that is nobody's memory.)
+    let game = crate::system::own::memory()?.saturating_sub(crate::render::page_file::held());
     let mut all = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
     // SAFETY: a question about the system, with a structure that says how large it is.
     (unsafe { GlobalMemoryStatusEx(&mut all) } != 0).then_some([game, all.ullAvailPhys])

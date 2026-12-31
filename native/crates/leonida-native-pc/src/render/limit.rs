@@ -147,6 +147,62 @@ impl Fullness {
     }
 }
 
+/// What Windows gives us of the card, held low for a while after it fell.
+///
+/// Another program that takes memory of the card's lowers it at once, and what we have beyond it then goes out while the picture stands still (a port
+/// measured 1.7 to 3 s for 512 MiB, on a card filled up to the limit from before). Such programs come and go: a video, a window, an overlay. Whoever fills
+/// the card again as soon as one has gone is over the limit again with the next.
+#[derive(Default)]
+struct Steady {
+    /// The most there was in each of the last three half seconds, the newest first, and when that began: a limit that is lower for less than this has
+    /// not fallen, it only wavers.
+    steps: [u64; 3],
+    began: Option<Instant>,
+    level: u64,
+    low: Option<(u64, Instant)>,
+}
+
+const WAVERS: Duration = Duration::from_millis(500);
+const FELL: u64 = 64 << 20;
+const STAYS_LOW: Duration = Duration::from_secs(120);
+
+impl Steady {
+    /// What to go by at `now`, with a limit of `room`: never more than that.
+    fn step(&mut self, room: u64, now: Instant) -> u64 {
+        match self.began.map(|began| now.saturating_duration_since(began)) {
+            Some(passed) if passed < WAVERS => self.steps[0] = self.steps[0].max(room),
+            Some(passed) if passed < 3 * WAVERS => (self.steps, self.began) = ([room, self.steps[0], self.steps[1]], Some(now)),
+            _ => (self.steps, self.began) = ([room; 3], Some(now)),
+        }
+        let level = self.steps.into_iter().max().unwrap_or(room);
+        let fell = level + FELL <= std::mem::replace(&mut self.level, level);
+        self.low = match self.low {
+            low if fell => Some((low.map_or(level, |(low, _)| low.min(level)), now)),
+            Some((low, since)) if now.saturating_duration_since(since) < STAYS_LOW => Some((low.min(level), since)),
+            _ => None,
+        };
+        self.low.map_or(room, |(low, _)| low.min(room))
+    }
+}
+
+/// The same for the game. `LEONIDA_NATIVE_CARD_STEADY=0`: the limit as it is at the moment.
+pub(super) fn steady(room: u64) -> u64 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SEEN: std::sync::Mutex<Option<Steady>> = std::sync::Mutex::new(None);
+    if !*ON.get_or_init(|| std::env::var("LEONIDA_NATIVE_CARD_STEADY").map_or(true, |v| v.trim() != "0")) {
+        return room;
+    }
+    let mut seen = SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let seen = seen.get_or_insert_default();
+    let was = seen.low.is_some();
+    let goes_by = seen.step(room, Instant::now());
+    if seen.low.is_some() != was {
+        let (room, goes_by) = (room >> 20, goes_by >> 20);
+        tracing::info!("PC renderer: Windows gives {room} MiB of the card; the textures go by {goes_by}{}", if was { " again" } else { " for two minutes: it fell" });
+    }
+    goes_by
+}
+
 /// Whether there is one: the player's, or a small Mac's.
 pub(crate) fn is_set() -> bool {
     most() != 0
@@ -220,7 +276,10 @@ fn of_the_pc() -> Option<MEMORYSTATUSEX> {
     unsafe {
         let mut all: MEMORYSTATUSEX = std::mem::zeroed();
         all.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-        (GlobalMemoryStatusEx(&mut all) != 0).then_some(all)
+        let known = GlobalMemoryStatusEx(&mut all) != 0;
+        // (What is held for the game is there for it.)
+        all.ullAvailPageFile += super::page_file::held();
+        known.then_some(all)
     }
 }
 
@@ -263,6 +322,23 @@ mod tests {
         assert!(at(ROOM - 1024, 201_000) && at(ROOM - 1024, 220_900) && !at(ROOM - 1024, 221_000));
         // As a player's card was.
         assert!(!at(ROOM + 525, 230_000) && !at(ROOM + 525, 230_400) && at(ROOM + 525, 230_500));
+    }
+
+    #[test]
+    fn a_limit_that_fell_counts_for_two_minutes_and_one_that_wavers_does_not() {
+        let begins = Instant::now();
+        let mut seen = Steady::default();
+        // Asked every tenth of a second.
+        let mut until = |room: u64, from: u64, to: u64| (from..to).map(|t| seen.step(room << 20, begins + Duration::from_millis(100 * t)) >> 20).last().unwrap();
+        assert_eq!(until(6000, 0, 100), 6000);
+        assert_eq!(until(5800, 100, 102), 5800, "never more than there is");
+        assert_eq!(until(6000, 102, 200), 6000, "that was nothing");
+        assert_eq!(until(5500, 200, 300), 5500);
+        assert_eq!(until(6000, 300, 1300), 5500, "back, and not gone by yet");
+        assert_eq!(until(5300, 1300, 1400), 5300);
+        assert_eq!(until(6000, 1400, 2500), 5300, "anew from the second fall");
+        assert_eq!(until(6000, 2500, 2700), 6000);
+        assert_eq!(until(6400, 2700, 2800), 6400, "more is taken at once");
     }
 
     #[test]

@@ -172,7 +172,7 @@ fn free_memory() -> Option<(u64, u64, u64)> {
         all.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
         (GlobalMemoryStatusEx(&mut all) != 0).then_some(all)
     };
-    said.map(|all| (all.ullAvailPhys, all.ullAvailPageFile, all.ullTotalPhys))
+    said.map(|all| (all.ullAvailPhys, all.ullAvailPageFile + super::page_file::held(), all.ullTotalPhys))
 }
 
 /// The bytes that may be used with `used` already held by the cache. The cache's own bytes are added back so that

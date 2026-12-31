@@ -435,6 +435,12 @@ const OWN_BARRIERS: &[(u64, u32)] = include!("by_hash/own_barriers.rs");
 /// with the entries.
 const ORDERED_VIEWS: &[u64] = include!("by_hash/ordered_views.rs");
 
+/// Pixel programs that ask for a weight on a card with barycentrics and can do without, for a card that has none ([`super::without_barycentrics`]): where
+/// one reads a parameter its weights are the card's own, though its registers hold other numbers at times, and what is left of a weight in a register
+/// is never looked at. How it was shown: with the entries. One that asks and is not listed is not made for such a card, which would refuse it. (For
+/// such a card alone, and so in no program's key.)
+pub(super) const NO_WEIGHTS: &[u64] = include!("by_hash/no_weights.rs");
+
 /// Compute programs whose LDS atomic adds (`ds_add_u32`, `ds_add_rtn_u32`) are emitted as a
 /// compare-exchange loop on the dword (`lower::Lower::lds_exchanged_add`) instead of an
 /// `atomicrmw add`: the same value stored, the same old value returned, for a host driver that
@@ -1173,7 +1179,7 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 16] = [
+        let tables: [(&str, Vec<u64>); 17] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -1188,6 +1194,7 @@ mod tests {
             ("COUNTED_VIEWS", COUNTED_VIEWS.to_vec()),
             ("CHOSEN_SAMPLERS", CHOSEN_SAMPLERS.to_vec()),
             ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
+            ("NO_WEIGHTS", NO_WEIGHTS.to_vec()),
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
         ];
@@ -1209,7 +1216,7 @@ mod tests {
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
         assert_eq!(scoped.len(), 9);
-        assert_eq!(aux.len(), 15);
+        assert_eq!(aux.len(), 16);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");
