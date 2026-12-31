@@ -228,6 +228,7 @@ describe('a change goes to the store of its source', () => {
       frame_generation: '2x',
       frame_generator: 'fsr',
       frame_rate: 'unlimited',
+      full_reflections: 'on',
       reflex: 'boost',
     })
     expect(stores.settings.config.launch.dlssPreset).toBe('default')
