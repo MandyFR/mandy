@@ -17,12 +17,17 @@
 //! places of and that stay as they are ([`Grows::Stays`]): nobody has seen yet how full those get, and no report is known to end there.
 //!
 //! The tables, and lists the title makes as long as they are, come out of one heap of its own, which its start leaves nearly full: with the tables larger
-//! and the heap as it was, the title stopped while it loaded. So the heap is made larger by more than they take, 80 MiB of the PC's memory, none of the
+//! and the heap as it was, the title stopped while it loaded. So the heap is made larger by more than they take, 98 MiB of the PC's memory, none of the
 //! card's. Its size is a number in the title's data for each console. Where one of them is not what it should be, the tables stay the title's too.
+//!
+//! One more pool is not of people and vehicles, and is here because it lies in the same heap: 55,000 objects of 192 bytes that the title's worker threads take.
+//! With none left the title stops itself at `+0x5248F91`. A player's game (16 GB of memory, a card with 8) ended there after an hour and 24 minutes, with all of
+//! them in use and four workers at the empty pool at once. It has 100,000 now, 8.4 MiB more, and all who use it go by its own number. Whether they were many or
+//! were never given back is not known: the log says from now on how many are taken. (origin: NOTICE.md)
 //!
 //! `LEONIDA_CROWD_ROOM=0`: the title's numbers; another number: so many places, 300 at the most. The pool of 550 has 1,100 places all the same: the title's own
 //! tables do not keep it from getting full, for it has room for 700 vehicles, each of them can have an entry, and people come on top. (No report ends there
-//! with the title's tables.) Only with `LEONIDA_NATIVE_OBJECT_ROOM=0` as well is it the title's: the name is the Native engine's, whose `object_room.rs`
+//! with the title's tables.) The workers' has its 100,000, too. Only with `LEONIDA_NATIVE_OBJECT_ROOM=0` as well are they the title's: the name is the Native engine's, whose `object_room.rs`
 //! sees to it there.
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
@@ -78,7 +83,7 @@ enum Grows {
     Stays,
 }
 
-const WITH: [With; 8] = [
+const WITH: [With; 9] = [
     // The title has room for 700 vehicles, and each of the people with an entry has a place in one of the tables above: 1,000 can be wanted. (The Native
     // engine gives this pool as many itself, whatever is said here: `object_room.rs`.)
     With { which: 0x37e6_2f4d, pool: 0x0800_a290, bytes: 3_984, grows: Grows::To(1_100), what: "one for each vehicle and person" },
@@ -101,6 +106,8 @@ const WITH: [With; 8] = [
     With { which: 0x2870_a6d4, pool: 0x0a95_1410, bytes: 8_256, grows: Grows::Stays, what: "ways people walk" },
     With { which: 0x859a_b12d, pool: 0x0ab6_cae0, bytes: 2_064, grows: Grows::Stays, what: "0x859ab12d" },
     With { which: 0xd5cb_b7e8, pool: 0x0a9b_3f48, bytes: 3_872, grows: Grows::Stays, what: "0xd5cbb7e8" },
+    // What the title's worker threads take. (The Native engine sees to this one in `object_room.rs` as well. A place has 17 bits.)
+    With { which: 0x1efc_75e3, pool: 0x098f_14d0, bytes: 192, grows: Grows::To(100_000), what: "the workers' objects" },
 ];
 /// In a pool: how many places it has, and behind that how many are taken.
 const COUNT: usize = 0xc;
@@ -218,7 +225,7 @@ fn line(taken: [u32; WITH.len()], given: [[u32; 2]; WITH.len()]) -> Option<Strin
 fn begins(places: u32) -> String {
     let heap = more(places) >> 20;
     match places {
-        0 => format!("crowd: the title's room for people and vehicles (LEONIDA_CROWD_ROOM), but for the pool with an entry for each of them, and its heap {heap} MiB more"),
+        0 => format!("crowd: the title's room for people and vehicles (LEONIDA_CROWD_ROOM), but for the pools with an entry for each of them and of the workers' objects, and its heap {heap} MiB more"),
         _ => format!("crowd: {} tables of the title's have {places} places at the least, and their heap {heap} MiB more (LEONIDA_CROWD_ROOM)", TABLES.len()),
     }
 }
@@ -262,7 +269,7 @@ fn watch(base: usize) {
 }
 
 /// How many places the tables are to have, by both variables: none leaves them and all that goes with them as the title has them, 0 the tables alone. `own`:
-/// whether the first pool of [`WITH`] may have its room without them.
+/// whether the pools of [`WITH`] that grow to a number of their own ([`Grows::To`]) may have their room without them.
 fn asks_for(crowd: Option<&str>, own: bool) -> Option<u32> {
     let places = wanted(crowd);
     (places != 0 || own).then_some(places)
@@ -351,10 +358,10 @@ mod tests {
 
     #[test]
     fn the_heap_grows_with_the_tables_or_neither_does() {
-        assert_eq!((more(PLACES), more(1)), (80 << 20, 6 << 20));
-        assert_eq!(larger(HEAP_IS, more(PLACES)), Some([0x1520_0000, 0x2a40_0000]));
-        // (The first of the pools gets as many whatever is wanted: that is not a matter of places.)
-        assert_eq!(beside_takes(0), 1_100 * 3_988);
+        assert_eq!((more(PLACES), more(1)), (98 << 20, 24 << 20));
+        assert_eq!(larger(HEAP_IS, more(PLACES)), Some([0x1640_0000, 0x2b60_0000]));
+        // (The first of the pools and the last get as many whatever is wanted: that is not a matter of places.)
+        assert_eq!(beside_takes(0), 1_100 * 3_988 + 100_000 * 196);
         assert_eq!(beside_takes(300) - beside_takes(0), 300 * (8 * 7_716 + 72 * 116 + 16 * 1_540));
         assert!((1..=MOST).all(|places| more(places) >= u64::from(places) * EACH + beside_takes(places)));
         assert_eq!(larger([HEAP_IS[1]; 2], PAGE), Some([0x2560_0000; 2]));
@@ -372,9 +379,9 @@ mod tests {
         assert_eq!((wanted(None), says("1"), says("on"), says("0"), says("off"), says(" 200 "), says("99999")), (300, 300, 300, 0, 0, 200, 300));
     }
 
-    /// The pool with an entry for each vehicle and person has its room with the title's own tables, too.
+    /// The pool with an entry for each vehicle and person and the workers' have their room with the title's own tables, too.
     #[test]
-    fn with_the_titles_own_tables_the_first_pool_still_has_its_room() {
+    fn with_the_titles_own_tables_two_pools_still_have_their_room() {
         assert_eq!([None, Some("150"), Some("0"), Some("off")].map(|crowd| asks_for(crowd, true)), [Some(300), Some(150), Some(0), Some(0)]);
         // Without its own room it still gets what the larger tables need.
         assert_eq!([None, Some("150"), Some("0"), Some("off")].map(|crowd| asks_for(crowd, false)), [Some(300), Some(150), None, None]);
@@ -388,11 +395,11 @@ mod tests {
         // SAFETY: a table of our own, whose entries stay where they are: there was room for all of them.
         let ours = |which| unsafe { answer(all.as_ptr(), 1, which, 1, asks_for(Some("0"), true).unwrap(), |_, _, _| ()) };
         assert!(TABLES.iter().all(|table| ours(*table) == 150), "the title's own");
-        assert_eq!(WITH.each_ref().map(|with| ours(with.which)), [1_100, 550, 550, 550, 550, 550, 550, 550]);
-        // It lies in the same heap, which gets what it takes, in whole pages.
-        assert_eq!((more(0), larger(HEAP_IS, more(0))), (6 << 20, Some([0x1080_0000, 0x25a0_0000])));
-        assert!(begins(0).ends_with("but for the pool with an entry for each of them, and its heap 6 MiB more"));
-        assert_eq!(begins(300), "crowd: 23 tables of the title's have 300 places at the least, and their heap 80 MiB more (LEONIDA_CROWD_ROOM)");
+        assert_eq!(WITH.each_ref().map(|with| ours(with.which)), [1_100, 550, 550, 550, 550, 550, 550, 550, 100_000]);
+        // They lie in the same heap, which gets what they take, in whole pages.
+        assert_eq!((more(0), larger(HEAP_IS, more(0))), (24 << 20, Some([0x11a0_0000, 0x26c0_0000])));
+        assert!(begins(0).ends_with("but for the pools with an entry for each of them and of the workers' objects, and its heap 24 MiB more"));
+        assert_eq!(begins(300), "crowd: 23 tables of the title's have 300 places at the least, and their heap 98 MiB more (LEONIDA_CROWD_ROOM)");
     }
 
     /// The title's own number for the table and for the pool may be any.
@@ -406,6 +413,8 @@ mod tests {
         for with in &WITH {
             assert!(!TABLES.contains(&with.which), "{:#x} would be asked for as a table", with.which);
             match with.grows {
+                // (The last place of 17 bits means none, and the one before it ends the list of free ones.)
+                Grows::To(most) if with.which == 0x1efc_75e3 => assert!(most > 55_000 && most < 0x1_fffe),
                 // 700 vehicles, and as many people as have a place.
                 Grows::To(most) => assert!(most > 700 + MOST && most < 0xffff),
                 Grows::Each(table, each) => assert!(TABLES.contains(&table) && each * MOST < 0x1_fffe / 2, "{table:#x}"),
@@ -466,6 +475,7 @@ mod tests {
             (0x5b6_43c0, 0x7c),
             (0x5b7_a350, 0x98),
             (0x5a6_80a0, 0x98),
+            (0x5ab_b920, 0x80),
         ]) {
             let makes = code(maker, len);
             assert!(calls(&makes).contains(&(ASKED.0 as u64)), "+{maker:#x}");

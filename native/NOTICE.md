@@ -2000,3 +2000,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After this repository's own `crates/leonida-shader/src/emit/bitcode/opt/quad_gradients.rs`: a texture read behind a branch that only some pixels of a quad take is
   one at the level the whole quad asks for. Which values all lanes have alike is told by this converter's own rules.
+
+`crates/leonida-native-pc/src/engine/object_room.rs` (`TASKS_AT`), `../apps/leonida/src/crowd_room.rs` (the workers' objects) (both engines)
+
+- From clancy-larp v3.1.17 (`d89b16bb`, ka1qux, GPL-3.0-or-later), its `engine/object_room.rs`: the pool, where the title asks for its places, how many it gets, and the
+  count in the log. That the heap it lies in grows with it is ours.
