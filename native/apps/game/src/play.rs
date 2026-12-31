@@ -49,7 +49,9 @@ const PACK: &str = "render.pack";
 /// on Intel's the 64 programs that trace keep a ray that comes from or goes to infinity, or goes nowhere, from the card, and every count in a buffer the
 /// game declares with a format goes through a typed view, in 823 programs (`counted_typed_now` of the pack's `lib.rs`); on every other card these two
 /// leave each program as it is, byte for byte.)
-const PACK_IS: u32 = 6;
+/// (7: the noise by which the reflections fade out on half-rough floors leaves no grain that stands, and three programs that gather the reflections over the
+/// frames draw no dark line every 8 pixels where every pixel is traced; the bridges' concrete reads its normal maps without the upscaler's finer level.)
+const PACK_IS: u32 = 7;
 /// What spares the driver of one kind of card (the word begins so), by the switch of the converter that takes it off and its name here; for every card
 /// (no word) what a player may not want in the picture. `make-pack` reads the switches itself; a pack made with one off is another pack ([`without`]).
 const SPARED: &[(&str, &str, &str)] = &[
@@ -710,7 +712,7 @@ mod tests {
         };
         let since = |kind: &str, without: &str| earlier(&at.0, "game", kind, without);
         assert_eq!(since("nvidia-32", ""), None, "none is there");
-        there(&format!("game nvidia-32 {}", PACK_IS - 1));
+        there(&made_for("game", "nvidia-32", PACK_IS - 1, ""));
         assert_eq!(since("nvidia-32", ""), Some(PACK_IS - 1));
         assert_eq!([since("nvidia-32-without-rays", ""), since("intel-32", ""), since("nvidia-32", "-quads"), earlier(&at.0, "another", "nvidia-32", "")], [None; 4]);
         std::fs::write(at.0.join("render.pack.damaged"), b"").unwrap();
@@ -728,7 +730,7 @@ mod tests {
         assert_eq!(since("amd-64-later", ""), None);
         there("game amd-64-later 4");
         assert_eq!(since("amd-64-later", ""), Some(4));
-        // The number 5 these cards have had since is: only what number 6 changed is made anew.
+        // The number 5 these cards have had since is: only what later numbers changed is made anew.
         there("game amd-64-later 5.1");
         assert_eq!(since("amd-64-later", ""), Some(5));
         // Without what number 3 had for these cards last, more than number 4 is new.
@@ -755,7 +757,7 @@ mod tests {
     fn a_switch_has_the_pack_made_again_for_its_own_cards() {
         let all = |value: &'static str| move |_: &str| Some(value.to_owned());
         for (kind, off) in [("nvidia-32", "-rows-cables"), ("nvidia-32-without-rays", "-rows-cables"), ("other-32", "-cables")] {
-            assert_eq!((without(kind, all("0")).as_str(), again(PACK_IS, kind), again(3, kind)), (off, ".1", ""), "{kind}");
+            assert_eq!((without(kind, all("0")).as_str(), again(6, kind), again(3, kind)), (off, ".1", ""), "{kind}");
         }
         // Another number for the kinds of card whose packs changed alone.
         let cards = ["amd-64-rdna2", "amd-64-later-without-rays", "amd-64-rdna3", "intel-32"];
@@ -768,7 +770,7 @@ mod tests {
         }
     }
 
-    /// A pack from when number 6 was in the making is none, on any card, and nothing is taken from it. One of number 5 is gone on from on every card.
+    /// A pack from when number 6 was in the making is not gone on from, on any card. The finished one of number 6 is, and one of number 5, on every card.
     #[test]
     fn a_pack_from_when_its_number_was_in_the_making_is_made_again() {
         let at = Scratch::new("making");
@@ -777,13 +779,14 @@ mod tests {
             std::fs::write(note(&at.0), format!("1.0 {kind} {number} 6")).unwrap();
             (pack_is_there(&at.0, &made_for("1.0", kind, PACK_IS, "")), earlier(&at.0, "1.0", kind, ""))
         };
+        assert_eq!(["intel-32", "nvidia-32", "amd-64-later"].map(|kind| is(kind, "7")), [(true, None); 3]);
         for kind in ["intel-32", "intel-32-without-rays"] {
-            assert_eq!([is(kind, "6"), is(kind, "6.1"), is(kind, "6.2")], [(false, None), (false, None), (true, None)], "{kind}");
+            assert_eq!([is(kind, "6"), is(kind, "6.1"), is(kind, "6.2")], [(false, None), (false, None), (false, Some(6))], "{kind}");
             assert_eq!(is(kind, "5"), (false, Some(5)), "{kind}");
         }
         for kind in ["nvidia-32", "nvidia-32-without-rays", "other-32", "amd-64-rdna2", "amd-64-rdna3", "amd-64-later"] {
             let five = format!("5{}", again(5, kind));
-            assert_eq!([is(kind, "6"), is(kind, "6.1"), is(kind, &five)], [(false, None), (true, None), (false, Some(5))], "{kind}");
+            assert_eq!([is(kind, "6"), is(kind, "6.1"), is(kind, &five)], [(false, None), (false, Some(6)), (false, Some(5))], "{kind}");
         }
     }
 

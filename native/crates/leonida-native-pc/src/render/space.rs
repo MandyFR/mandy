@@ -1001,15 +1001,15 @@ impl Space {
         None
     }
 
-    /// Where nothing of ours is: what of ours ends nearest below it, for a read past the end of something.
-    pub(crate) fn nearest_below(&self, va: u64) -> Option<String> {
+    /// Of an address nobody knows: how far below it what of the space ends that is nearest, and what that is, for a read past the end of something.
+    pub(crate) fn nearest_below(&self, va: u64) -> Option<(u64, String)> {
         let shown = self.shown.iter().filter_map(OnceLock::get).map(|s| (s.va + (s.to - s.from), format!("the title's memory shown in place ({:#x} to {:#x})", s.from, s.to)));
         let windows = self.parts.iter().enumerate().filter_map(|(step, p)| Some((step as u64, p.get()?))).flat_map(|(step, p)| {
             let all = [&p.window, &p.earlier[0], &p.earlier[1]].into_iter().enumerate();
             all.filter_map(move |(i, w)| w.get().map(|w| (w.va + 2 * STEP, format!("the window of {:#x} that begins {i} granules early", step * STEP))))
         });
         let below = shown.chain(windows).filter(|(end, _)| *end <= va).max_by_key(|(end, _)| *end);
-        below.map(|(end, what)| format!("nothing of the space's; {:#x} past the end of {what}", va - end))
+        below.map(|(end, what)| (va - end, what))
     }
 
     /// The same for an address nothing was put at yet: a view may name it (what has no memory reads as nothing).
@@ -1963,7 +1963,10 @@ impl Space {
             there.inspect_err(|why| tracing::warn!(why, "PC renderer: the pages of the frames' data stay beside the card")).ok()
         });
         let paged = if pages.is_some() { paged } else { 0 };
-        let of_the_frames = |heap: &Heap| ours::counted(Kind::Frames, &heap.heap, heap.bytes);
+        let of_the_frames = |heap: &Heap| {
+            ours::counted(Kind::Frames, &heap.heap, heap.bytes);
+            ours::lies(Kind::Frames, &heap._whole, heap.bytes);
+        };
         // (What of it lies beside the card stays what the processor writes in place.)
         if on_card != 0 {
             of_the_frames(&heaps[0].1);
@@ -2279,6 +2282,13 @@ impl Space {
                 .CreatePlacedResource(&heap, 0, &buffer_desc(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_COMMON, None, &mut whole)
                 .map_err(err("a heap's buffer"))?;
             let whole = whole.ok_or("no buffer over the heap")?;
+            let kind = match properties {
+                D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, .. } => cvv::counts_as(&self.device, Kind::Heaps),
+                SPILL => Kind::Buffers,
+                UNSEEN => Kind::Heaps,
+                _ => Kind::Written,
+            };
+            ours::lies(kind, &whole, bytes);
             let mut cpu = std::ptr::null_mut();
             if properties.Type != D3D12_HEAP_TYPE_DEFAULT {
                 whole.Map(0, None, Some(&mut cpu)).map_err(err("a heap's mapping"))?;

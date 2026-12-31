@@ -416,6 +416,8 @@ struct Fading {
     since: u64,
     at: u64,
     len: u64,
+    /// A structure was built there. (Else only its memory was somebody's.)
+    built: bool,
     /// Its word in the list of places, by which it is taken away. (No newer one at that place has it: [`Rays::word`].)
     word: u32,
     /// In which frame its time had come and the card was told so ([`Rays::gone`]); and in which it was told last, then or because something is built over it.
@@ -542,6 +544,8 @@ pub(crate) struct Counts {
     pub(super) anew: AtomicU64,
     pub(super) of_files: AtomicU64,
     pub(super) of_instances: AtomicU64,
+    /// Of those: how many the engine had built with none in them.
+    pub(super) of_none: AtomicU64,
     pub(super) instances: AtomicU64,
     pub(super) made_small: AtomicU64,
     pub(super) unpacked: AtomicU64,
@@ -1150,7 +1154,7 @@ impl Rays {
         if !self.card_keeps() {
             fading.retain(|f| f.at != at);
         }
-        fading.push(Fading { since: now, at, len: t.len, word: if t.built.is_some() { t.word } else { NOWHERE }, gone: None, told: now });
+        fading.push(Fading { since: now, at, len: t.len, built: t.built.is_some(), word: if t.built.is_some() { t.word } else { NOWHERE }, gone: None, told: now });
         drop(fading);
         if let Some((place, bytes)) = t.beside {
             self.pool.leave(place, bytes, now);
@@ -1207,6 +1211,45 @@ impl Rays {
         if n <= 6 || n.is_power_of_two() {
             tracing::info!("PC renderer: rays with no structure named for them: {} ({n} so far)", who());
         }
+    }
+
+    /// For the report on a card that stopped at an address: what lies there, if it is among the structures or what is kept beside them. (Nobody waits for long.)
+    pub(super) fn what_is(&self, va: u64) -> Option<String> {
+        if let Some((at, memory)) = self.pool.what_is(va) {
+            return Some(format!("{at:#x} bytes into what is kept beside the structures for rays, {memory}"));
+        }
+        let (at, memory) = self.structures.what_is(va)?;
+        let inside = |from: u64, len: u64| at.wrapping_sub(from) < len;
+        let now = self.frame.load(Relaxed);
+        let there = super::stood::soon(&self.taken).map(|all| all.iter().find(|(from, t)| inside(**from, t.len)).map(|(_, t)| (t.len, t.built.is_some())));
+        // (Whether nobody could look or nothing was found is not the same.)
+        let old = || super::stood::soon(&self.fading).map(|all| all.iter().rev().find(|f| inside(f.at, f.len)).map(|f| (now.saturating_sub(f.since), f.built)));
+        const UNSEEN: &str = "whose piece it is in is not known, for another thread has the books";
+        let whose = match there {
+            None => UNSEEN.to_owned(),
+            Some(Some((len, true))) => format!("in a structure of {len} bytes"),
+            Some(Some((len, false))) => format!("in a piece of {len} bytes that nothing was built in yet"),
+            Some(None) => match old() {
+                None => UNSEEN.to_owned(),
+                Some(None) => "in nobody's piece".to_owned(),
+                Some(Some((ago, true))) => format!("in a structure given back {ago} frames ago"),
+                Some(Some((ago, false))) => format!("in a piece given back {ago} frames ago that nothing was ever built in"),
+            },
+        };
+        Some(format!("{at:#x} bytes into the structures for rays, {memory}, {whose}"))
+    }
+
+    /// For the report on a lost card: how many structures of instances the engine had built with none in them. (They go to the card as they are. Radeon cards stopped for good walking
+    /// one, [`far`]; and the regular line comes too late for a card that goes a second into the world.)
+    pub(super) fn with_none(&self) -> String {
+        let [none, all] = [&self.counts.of_none, &self.counts.of_instances].map(|n| n.load(Relaxed));
+        format!("; of {all} structures of instances {none} were built with none in them")
+    }
+
+    /// Where the card has all that, for the report on one that stopped where nobody says at which address.
+    pub(super) fn addresses(&self) -> String {
+        let [of, beside] = [&self.structures, &self.pool].map(Field::addresses);
+        format!("structures for rays at {:#x} to {:#x}, what is kept beside them at {:#x} to {:#x}", of.start, of.end, beside.start, beside.end)
     }
 
     /// For people: what lies at an address where no structure's memory begins, and since when.
@@ -1414,7 +1457,7 @@ impl Rays {
         let ((taken, memory), (kept, pool)) = (self.structures.bytes(), self.pool.bytes());
         format!(
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
-             {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
+             {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, the last ends at {} MiB, triangles beside them {} of {} MiB, the last end at {} MiB; \
              {} sizes asked, {} taken, {} given back, {} without memory; geometries with nothing to build: {} by their records, {} for want of corners, beside full ones in {} structures; {} times one was named before it was built, {} times none was named; \
              of files {} given back that were no more, {} named that were another's; \
              {}; at most in a frame since the last line: \
@@ -1433,8 +1476,10 @@ impl Rays {
             stretch >> 20,
             taken >> 20,
             memory >> 20,
+            self.structures.end() >> 20,
             kept >> 20,
             pool >> 20,
+            self.pool.end() >> 20,
             n(&c.asked),
             n(&c.taken),
             n(&c.given_back),
@@ -1446,7 +1491,7 @@ impl Rays {
             n(&c.nameless),
             n(&c.stale),
             n(&c.renewed),
-            in_words(self.left_out()),
+            in_words(self.left_out()) + &self.with_none(),
             c.materials.swap(0, Relaxed),
             c.files_new.swap(0, Relaxed),
             n(&c.files_full),
