@@ -529,6 +529,8 @@ pub(crate) fn told(device: &ID3D12Device) -> String {
     // SAFETY: a plain query.
     let Err(why) = (unsafe { device.GetDeviceRemovedReason() }) else { return known(device) };
     SAID.get_or_init(|| {
+        // (Lines by themselves, for they can be long. What two or three reports have in common in them narrows down which program it was.)
+        super::stood::which().iter().for_each(|which| tracing::error!("PC renderer: begun and not finished as the card was lost: {which}"));
         crate::settings::watch_next_start();
         let known = known(device);
         let options = to_blame(&known);
@@ -559,7 +561,7 @@ fn to_blame(known: &str) -> &'static [&'static str] {
 
 /// What the runtime kept, as far as it was to.
 fn known(device: &ID3D12Device) -> String {
-    let mut text = super::stood::told() + &super::hooks::before_the_loss() + &super::rays::told();
+    let mut text = super::stood::told() + &super::first_drawn::told() + &super::hooks::before_the_loss() + &super::rays::told();
     if let Some(more) = MORE.get() {
         text += &more.2();
     }

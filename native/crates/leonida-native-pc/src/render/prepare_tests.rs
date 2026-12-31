@@ -611,6 +611,48 @@ fn whoever_comes_later_waits_for_the_lock() {
     let _ = std::fs::remove_file(&lock);
 }
 
+/// Where the PC had no memory for the usual form of a program in this step, its other form is made, nothing is listed, and it is no whole start. So the next one
+/// looks again, and makes the usual one before play.
+#[test]
+fn what_stood_back_for_want_of_memory_is_made_at_the_next_start() {
+    use crate::render::pipelines::tests::REFUSED_FOR;
+    use windows::Win32::Foundation::E_OUTOFMEMORY;
+    const HASH: u64 = 0x51;
+    let Some(gpu) = Gpu::get() else { return };
+    let form = |size: u32| program("cs_6_0", &format!("[numthreads({size}, 1, 1)] void main() {{}}"));
+    let (Some(usual), Some(plain)) = (form(3), form(5)) else { return };
+    let _alone = filling::tests::ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    filling::tests::never_short();
+    if filling::was_short(Instant::now()) {
+        return println!("this PC is short of memory itself: not looked at");
+    }
+    let folder = test_folder("stood-back");
+    let _folder = Swept(folder.clone());
+    let (kept, pack, list) = (folder.join("kept"), folder.join("some.pack"), folder.join("some.pipelines"));
+    std::fs::create_dir_all(&kept).unwrap();
+    let bindings = Data::of(COMPUTE).written();
+    std::fs::write(&pack, crate::render::pack::tests::written(&[(HASH, 3, 0, bindings.clone(), usual), (HASH, 3, 3, bindings, plain)])).unwrap();
+    let words = [&[1, 5][..], &HASH.to_le_bytes(), &[0]].concat();
+    std::fs::write(&list, [&created::TAG[..], &(words.len() as u32).to_le_bytes(), &words].concat()).unwrap();
+    let pack = Arc::new(Pack::open(&pack).unwrap());
+    let open = || {
+        let kept_there = Compiled::open(&kept, compiled::card(&gpu.device).unwrap()).unwrap();
+        let pipelines = Pipelines::with(&gpu.device, pack.clone(), 0, Some(kept_there)).unwrap();
+        pipelines.finishing(finished(&gpu.device, Some(&kept))).without(known_broken(&gpu.device, Some(&kept), false))
+    };
+    let of = Pipeline { compute: Some(HASH), mesh: None, vertex: None, pixel: None, graphics: None };
+    let usual_is_missing = || open().missing(&of, false).unwrap().0 != crate::render::pipelines::Missing::Nothing;
+    let step = || work(open(), &pack, &[list.clone()], Vec::new(), 2, None, true);
+    let name = open().missing(&of, false).unwrap().1;
+    *REFUSED_FOR.lock().unwrap() = Some((name, E_OUTOFMEMORY));
+    filling::tests::has_nothing_now();
+    let came = step();
+    *REFUSED_FOR.lock().unwrap() = None;
+    assert_eq!(came, Ok(false), "no whole start");
+    assert!(open().broken().unwrap().names().is_empty() && usual_is_missing(), "nothing is listed, and the usual form is missing");
+    assert_eq!((step(), usual_is_missing()), (Ok(true), false), "the next start makes it");
+}
+
 /// A driver whose compiler crashes on one pipeline, takes memory without end over another, and crashes once on a third: all others are made, the two are
 /// on the list, and the next start does not come near them. (Programs of our own: the game's are not needed.)
 #[test]

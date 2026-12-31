@@ -135,6 +135,8 @@ impl Mapped {
             Alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT.into(),
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
         };
+        // (`cvv::heap` notes its own.)
+        let _call = cvv::by_windows(device).then(|| super::asked::begins(super::asked::What::Heap, "a mapped buffer", bytes));
         // SAFETY: a plain creation, mapped for good.
         unsafe {
             if cvv::by_windows(device) {

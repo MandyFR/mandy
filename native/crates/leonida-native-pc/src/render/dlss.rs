@@ -15,6 +15,7 @@ use windows::core::Interface;
 
 use super::clean;
 use super::clock;
+use super::drops;
 use super::fsr;
 use super::left::Left;
 use super::neural;
@@ -374,6 +375,7 @@ fn swept(ngx: Option<&Ngx>) {
     xess::sweep();
     rr::sweep();
     sharpen::sweep();
+    drops::sweep();
     if let Some(ngx) = ngx.filter(|_| !LEFT.is_empty())
         && let Some(_one) = free(&ONE)
     {
@@ -432,6 +434,7 @@ extern "system" fn destroy(context: *mut usize, _memory: usize) -> u32 {
             fsr::regeneration::leave(asked.cleaner);
             rr::leave();
             sharpen::leave();
+            drops::leave();
         }
         None => return WRONG,
     }
@@ -742,7 +745,8 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     // (What it is made for, if it is made now.)
     let most = [asked.most[0].max(render[0]), asked.most[1].max(render[1])];
     // (Where ours cannot be made, the library finds it from the next picture on.)
-    let who = who_for(brightness(), given(MODEL.load(Relaxed), mfg::arch(), quality(most, output)), super::exposure::refused());
+    let model = given(MODEL.load(Relaxed), mfg::arch(), quality(most, output));
+    let who = who_for(brightness(), model, super::exposure::refused());
     let auto_exposure = its && who == Brightness::Its;
     let fits = |f: &Feature, model: u32| f.model == model && f.output == output && render[0] <= f.render[0] && render[1] <= f.render[1] && (f.auto_exposure || !auto_exposure);
     if !asked.feature.as_ref().is_some_and(|f| fits(f, MODEL.load(Relaxed))) {
@@ -884,13 +888,22 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         if let Some(between) = &between {
             turn(list, between, Is::Home, Is::Written);
         }
+        // (Rain goes as what is around it does: models J and K make small crosses of drops that say they fell far.)
+        let calm_ways = if drops::rains(&renderer.device, drops::wanted(found.is_some(), vectors_at_output, TAKEN_BY.contains(&model))) {
+            clock::part("rain");
+            let ours = drops::record(&renderer.device, list, (vectors_given, as_it_is(&vectors)), [number(0x170), number(0x174)], render);
+            clock::part("what DLSS gets");
+            ours
+        } else {
+            None
+        };
         // What both of its kinds are told; the answer of the library.
         let make = |f: &Feature, rays: bool, fresh: bool, picture: &ID3D12Resource, ours: Option<&ID3D12Resource>| {
             let map = Map(f.params as *mut Params);
             map.resource(c"Color", picture.as_raw());
             map.resource(c"Output", between.as_ref().unwrap_or(&out.resource).as_raw());
             map.resource(c"Depth", depth.resource.as_raw());
-            map.resource(c"MotionVectors", vectors_given.as_raw());
+            map.resource(c"MotionVectors", calm_ways.as_ref().unwrap_or(vectors_given).as_raw());
             let bright = ours.or(exposure.as_ref().map(|t| &t.resource));
             map.resource(c"ExposureTexture", bright.map_or(std::ptr::null_mut(), |t| t.as_raw()));
             let or_one = |v: f32| if v == 0.0 { 1.0 } else { v };

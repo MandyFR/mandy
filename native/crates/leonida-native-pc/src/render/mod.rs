@@ -43,6 +43,7 @@ pub(crate) mod crawl;
 pub(crate) use crash::after_loss as watch_the_card;
 pub(crate) mod cvv;
 mod driver;
+mod drops;
 mod driver_aside;
 /// Both engines have it.
 #[path = "../../../../../crates/leonida-gpu/src/drivers_own.rs"]
@@ -55,7 +56,9 @@ pub(crate) mod dlss;
 mod dlssg;
 mod many;
 pub(crate) mod neural;
+mod asked;
 mod asleep;
+mod behind;
 mod noughts;
 mod nvidia_files;
 pub(crate) use nvidia_files::signed as is_signed;
@@ -109,6 +112,7 @@ mod meanwhile;
 mod met;
 mod mirror;
 mod filled;
+mod first_drawn;
 mod mvfg;
 pub(crate) mod noted;
 mod objects;
@@ -135,6 +139,7 @@ mod prepare;
 pub(crate) mod refresh;
 pub(crate) mod programs;
 pub(crate) mod promise;
+mod put_off;
 pub(crate) mod queues;
 pub(crate) mod rays;
 pub(crate) mod read_back;
@@ -156,7 +161,9 @@ pub(crate) mod slow;
 pub(crate) mod smooth;
 pub(crate) mod space;
 mod stale;
+mod standing;
 mod start;
+mod steps;
 mod stock;
 mod stood;
 mod strangers;
@@ -255,9 +262,9 @@ pub(crate) fn pictures_given_up() -> u64 {
 }
 
 /// How far the card has come with what it was given, for a game that stands still: in which of our lists it is and at which program, and how many
-/// instances for rays had nothing in them.
+/// instances for rays had nothing in them; and what memory Windows was asked for and has not given.
 pub(crate) fn how_far() -> String {
-    hooks::how_far().unwrap_or_else(|| "the card has been given nothing".into()) + card::where_it_stops() + &stood::told() + &rays::told()
+    hooks::how_far().unwrap_or_else(|| "the card has been given nothing".into()) + card::where_it_stops() + &stood::told() + &asked::told() + &rays::told()
 }
 
 /// What the game has of the card's memory and what Windows gives it, for the same. (Windows is asked, and may stand as well.)

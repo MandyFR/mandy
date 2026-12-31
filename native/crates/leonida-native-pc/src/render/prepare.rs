@@ -1155,6 +1155,8 @@ fn work(pipelines: Pipelines, pack: &Pack, lists: &[PathBuf], drawn: Vec<Wanted>
     let sheet = game.as_ref().map(|g| &*g.sheet);
     let (suspects, twice) = game.as_ref().map(|g| after_a_crash(&pipelines, &g.sheet)).unwrap_or_default();
     let (said, whole) = all(&pipelines, pack, lists, drawn, threads, sheet, (&suspects, &twice), &|far| game.as_ref().is_none_or(|g| g.goes_on(far)))?;
+    // (One the PC had no memory for has its other form now, and is missing in its usual one: the next start looks again.)
+    let whole = whole && !pipelines.broken().is_some_and(Broken::has_stood_back);
     // (While they are open.)
     let files = driver::files();
     // Behind this all of it is on disk.

@@ -18,6 +18,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{HSTRING, Interface};
 
+use super::asked;
 use super::decode::{self, Part, family, members, pc_format, typeless};
 use super::fast::Map;
 use super::resources::{self, What};
@@ -740,6 +741,7 @@ impl Textures {
         #[cfg(test)]
         tests::MADE_IN.with_borrow_mut(|all| all.push(at_home));
         let mut r: Option<ID3D12Resource> = None;
+        let _call = asked::begins(asked::What::Texture, "what the engine draws into", self.takes(title, format, flags));
         // SAFETY: a plain creation; the descriptions and the list live for the call.
         unsafe {
             self.cards.device.CreateCommittedResource3(
@@ -935,6 +937,7 @@ impl Textures {
         }
         let list: Vec<DXGI_FORMAT> = t.casts.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();
         let mut made: Option<ID3D12Resource> = None;
+        let _call = asked::begins(asked::What::Texture, "an old picture, beside the card", t.bytes);
         // SAFETY: a plain creation; the descriptions and the list live for the call.
         unsafe {
             let casts = if list.is_empty() { None } else { Some(list.as_slice()) };
@@ -976,6 +979,7 @@ impl Textures {
         };
         let on_card = |t: &Tex| -> windows::core::Result<()> {
             let these = [Some(t.resource.cast::<ID3D12Pageable>()?)];
+            let _call = asked::begins(asked::What::Resident, "an old picture", t.bytes);
             // SAFETY: a live texture; it is there when this returns.
             unsafe { self.cards.device.MakeResident(&these) }
         };
@@ -999,17 +1003,21 @@ impl Textures {
         let mut these: Vec<Option<ID3D12Pageable>> = Vec::new();
         {
             let mut asleep = self.asleep.lock().unwrap_or_else(|e| e.into_inner());
+            let mut bytes = 0;
             for (&object, a) in asleep.iter_mut().filter(|(_, a)| !a.out && a.since + FRAMES <= now) {
                 if a.tex.used.last() != a.last {
                     written.push(object);
                 } else if let Ok(it) = a.tex.resource.cast() {
                     a.out = true;
+                    bytes += a.tex.bytes;
                     these.push(Some(it));
                 }
             }
             if !these.is_empty() {
+                let call = asked::begins(asked::What::Evicted, "old pictures", bytes);
                 // SAFETY: live textures that no list or view has any more; who wants one asks for it first ([`Self::awake`]), behind this lock.
                 let gone = unsafe { self.cards.device.Evict(&these) };
+                drop(call);
                 these.iter().flatten().filter(|_| gone.is_ok()).for_each(super::ours::away);
             }
         }

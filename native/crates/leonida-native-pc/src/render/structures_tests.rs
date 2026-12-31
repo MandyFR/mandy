@@ -494,6 +494,54 @@ fn work_on_structures_is_noted_behind_its_barrier() {
     }
 }
 
+/// On a card of Intel's each build in a list has a number of its own, and each row of our programs and copies has one, in front of what it is of; a list that goes
+/// on with the rest begins anew. On any other card none of it is written.
+#[test]
+fn each_step_of_work_on_structures_is_noted_on_intels_cards_alone() {
+    use super::super::super::card::{Intel, TEST_INTEL};
+    use super::super::super::steps::Does;
+    use super::super::super::stood::tests::{AS_IF, steps_of};
+    let Some(_alone) = Gpu::alone() else { return };
+    for card in [Some(Intel::First), Some(Intel::Second), None] {
+        TEST_INTEL.set(card);
+        AS_IF.set(Some(0x1000));
+        let (all, list) = super::super::super::noted::tests::told(false, std::time::Duration::ZERO);
+        let made = Scene::with(Some(list));
+        let Some(mut s) = made else { return };
+        // (The first of the two has triangles of 16-bit numbers and corners as they are, the second is brought up to date behind it.)
+        let one = |s: &mut Scene, n: u64| s.geometry([57, 6], [3, 3], 0, HIGH + 0x400 + 16 * n, HIGH + 0x100 + 64 * n, 12);
+        let [a, b, c] = std::array::from_fn(|n| one(&mut s, n as u64));
+        let size = s.size_object(SIZES);
+        let (first, at) = s.record(ALLOW_COMPACTION | 4, &[a, b], size);
+        let (second, to) = s.record(ALLOW_UPDATE | 4, &[c], 0);
+        // SAFETY: records of the test's.
+        unsafe { s.d.rec.build(&[second], &[to], &[]) };
+        s.d.rec.segment();
+        all.lock().unwrap().clear();
+        // SAFETY: as above.
+        unsafe { s.d.rec.build(&[first, second], &[at, to], &[0, 1]) };
+        let steps = steps_of(s.d.rec.open.as_ref().expect("a list"));
+        // (Notes of the list's fourth number.)
+        let is_note = |said: &String| said.starts_with("marks 100c=");
+        let notes = all.lock().unwrap().iter().filter(|said| is_note(said)).count();
+        TEST_INTEL.set(None);
+        AS_IF.set(None);
+        let Some(steps) = steps else {
+            assert!(card.is_none() && notes == 0, "{card:?}: {notes} notes");
+            continue;
+        };
+        let builds: Vec<_> = steps.iter().filter(|s| matches!(s.does, Does::Builds | Does::Updates)).map(|s| (s.does, s.commands, s.of)).collect();
+        assert_eq!(builds, [(Does::Builds, 1, [2, 2]), (Does::Updates, 1, [1, 1])], "{card:?}: {steps:?}");
+        assert!(steps[0].waited && steps.last().is_some_and(|last| last.does == Does::Sizes && last.waited), "{card:?}: {steps:?}");
+        assert_eq!(steps.iter().find(|s| s.does == Does::Notes).map(|s| (s.commands, s.of)), Some((3, [3, 0])), "a row is one step: {steps:?}");
+        assert_eq!(notes, steps.len(), "{card:?}: one number each");
+        // Each stands right in front of the build it is of.
+        let all = all.lock().unwrap();
+        let in_front: Vec<bool> = (1..all.len()).filter(|&i| all[i].starts_with("build")).map(|i| is_note(&all[i - 1])).collect();
+        assert_eq!(in_front, [true, true], "{card:?}: {all:?}");
+    }
+}
+
 /// The other way round: the instances find the structure that is there, and the next one is built in its place once they are done with it.
 #[test]
 fn a_structure_asked_for_behind_instances_waits_for_them() {

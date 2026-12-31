@@ -1063,6 +1063,13 @@ impl Space {
         format!("the title's own memory at {}; windows at {}", runs(shown.collect()), runs(windows.map(|w| (w.va, 2 * STEP)).collect()))
     }
 
+    /// The same one by one, with what each is ([`super::behind`]).
+    pub(super) fn stretches(&self) -> Vec<super::behind::Stretch> {
+        let shown = self.shown.iter().filter_map(OnceLock::get).map(|s| (s.va, s.to - s.from, "the title's own memory, shown in place"));
+        let windows = self.parts.iter().filter_map(OnceLock::get).flat_map(|p| [&p.window, &p.earlier[0], &p.earlier[1]]).filter_map(OnceLock::get);
+        shown.chain(windows.map(|w| (w.va, 2 * STEP, "windows for the title's buffers"))).collect()
+    }
+
     /// What lies at one of the card's addresses, for the report of a card that stopped.
     pub(crate) fn what_is(&self, va: u64) -> Option<String> {
         if let Some(s) = self.shown.iter().filter_map(OnceLock::get).find(|s| va.wrapping_sub(s.va) < s.to - s.from) {
@@ -1471,8 +1478,10 @@ impl Space {
                 let (from, to, heap) = (piece.from, piece.to, piece.heap.clone().expect("matched"));
                 // (It was opened when it was new, and let go until somebody wants to see it.)
                 let its = heap.cast::<ID3D12Pageable>().map_err(err("a heap that comes and goes"))?;
+                let call = super::asked::begins(super::asked::What::Resident, "the title's memory", (piece.to - piece.from) as u64);
                 // SAFETY: a heap over memory that stays.
                 unsafe { device.MakeResident(&[Some(its)]) }.map_err(err("memory of the title's in reach of the card"))?;
+                drop(call);
                 piece.shown();
                 let whole = (from as u64, to as u64);
                 let (from, to) = if self.slices { self.beside_others(slice(whole, address, end), address, end) } else { whole };
@@ -1487,10 +1496,12 @@ impl Space {
                 const TOLD: u64 = 16;
                 let (from, to) = Self::committed(address, end)?;
                 let tell = self.counts.by_address.fetch_add(1, Relaxed) < TOLD || says();
+                let call = super::asked::begins(super::asked::What::Opened, "the title's memory", to - from);
                 // SAFETY: committed memory of the title's, whole granules of one allocation.
                 let heap: windows::core::Result<ID3D12Heap> = unsafe {
                     device.OpenExistingHeapFromAddress1(from as *const _, (to - from) as usize)
                 };
+                drop(call);
                 let opened = Instant::now();
                 if tell {
                     let result = match &heap {
@@ -2397,7 +2408,9 @@ impl Space {
                 cvv::heap(&self.device, &desc, Kind::Heaps)?
             } else {
                 let mut heap: Option<ID3D12Heap> = None;
+                let call = super::asked::begins(super::asked::What::Heap, "buffers", bytes);
                 self.device.CreateHeap(&desc, &mut heap).map_err(err("a heap"))?;
+                drop(call);
                 heap.ok_or("no heap")?
             };
             // (`cvv::heap` counts its own.)

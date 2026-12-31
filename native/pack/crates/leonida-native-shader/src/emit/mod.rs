@@ -727,7 +727,7 @@ pub fn fog_translated() -> bool {
 /// translation in place of ours (`TRANSLATED_AMD` in the pack's `ours.rs`). In [`crate::SWITCHES`].
 pub fn sun_translated() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    radeon().is_some() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_SUN_TRANSLATED").ok().as_deref()))
+    a_radeons_driver() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_SUN_TRANSLATED").ok().as_deref()))
 }
 
 /// `LEONIDA_NATIVE_SHADER_FOG_EXACT` (on; `0` off, [`on_by_default`]): in the pack `amd-64-later` (the RX 9000 cards, Radeons nobody knows here, and

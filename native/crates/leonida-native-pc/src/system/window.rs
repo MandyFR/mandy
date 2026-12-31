@@ -87,6 +87,48 @@ pub(crate) fn covers(whole: bool) {
 /// A message of ours: it is to be as [`covers`] says.
 const COVERS: u32 = WM_APP + 0x850;
 
+/// The window's title is this until it is what it was again (`None`). Nobody is waited for: if the window's own thread stands, it stays as it is.
+pub(crate) fn titled(with: Option<&'static str>) {
+    *TITLE.lock().unwrap_or_else(|e| e.into_inner()) = with;
+    if let Some(window) = ours() {
+        // (Its own thread changes it.)
+        // SAFETY: as in [`covers`].
+        unsafe { PostMessageA(window, TITLED, 0, 0) };
+    }
+}
+
+/// A message of ours: as [`titled`] says.
+const TITLED: u32 = WM_APP + 0x852;
+static TITLE: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
+
+/// The window gets the title that [`TITLE`] says, or the one it had. On its own thread.
+fn change_title(window: HWND) {
+    static BEFORE: std::sync::Mutex<Option<Vec<u16>>> = std::sync::Mutex::new(None);
+    let wanted = *TITLE.lock().unwrap_or_else(|e| e.into_inner());
+    let text = {
+        let mut before = BEFORE.lock().unwrap_or_else(|e| e.into_inner());
+        match wanted {
+            Some(text) => {
+                before.get_or_insert_with(|| {
+                    let mut its = vec![0u16; 256];
+                    // SAFETY: room for as many letters as are said, on the window's own thread.
+                    let long = unsafe { GetWindowTextW(window, its.as_mut_ptr(), its.len() as i32) }.max(0) as usize;
+                    its.truncate(long);
+                    its.push(0);
+                    its
+                });
+                text.encode_utf16().chain([0]).collect()
+            }
+            None => match before.take() {
+                Some(its) => its,
+                None => return,
+            },
+        }
+    };
+    // SAFETY: letters with a nought behind them, on the window's own thread.
+    unsafe { SetWindowTextW(window, text.as_ptr()) };
+}
+
 /// Text is typed into a panel from now on, or no longer: only then does the player's input method (Chinese, Japanese, Korean) get the keys.
 pub(crate) fn takes_text(does: bool) {
     if let Some(window) = ours() {
@@ -517,6 +559,10 @@ fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
         if whole != WHOLE.load(Acquire) {
             change(window, whole);
         }
+        return Some(0);
+    }
+    if message == TITLED {
+        change_title(window);
         return Some(0);
     }
     if message == TAKES_TEXT {

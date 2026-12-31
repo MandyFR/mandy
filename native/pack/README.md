@@ -89,7 +89,7 @@ What `bindings.rs` of `crates/leonida-native-pack` bridges:
    Intel's builds have fast floats, so there the file looks at the ends of a ray too. The packs of all other kinds have the 64 as they were, byte for byte.
    For AMD's cards all of ours are compiled without the `fast` flag as well (`-Gis`), as in the usual engine
    (`LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS=0`: as they are for the others).
-   On AMD's cards the program of the sun's shadows from its maps is the translation too (`LEONIDA_NATIVE_SHADER_SUN_TRANSLATED=0`: ours).
+   On AMD's cards, but not on a Mac's, the program of the sun's shadows from its maps is the translation too (`LEONIDA_NATIVE_SHADER_SUN_TRANSLATED=0`: ours).
    In `amd-64-later` one program of the fog is the translation in place of ours (`LEONIDA_NATIVE_SHADER_FOG_TRANSLATED=0`: ours).
    Of the 28 that count in the game's buffers of a format 21 did so by raw atomics; for Intel's cards under Windows each is compiled with `TYPED_COUNTS`
    too, which counts through the typed view (`heap_atomics.hlsli`): with every ray, with sound rays alone and without rays
@@ -300,6 +300,7 @@ release was for NVIDIA's cards alone; the next one (5 there, 4 elsewhere) change
 
 NVIDIA's programs get a clean-up of their own behind the usual one (`emit::set_lean`, `opt/lean.rs`). AMD's get parts of it (`emit::set_lean_parts`, `opt/lean/parts.rs`), each with a
 switch: `LEONIDA_NATIVE_SHADER_LEAN_` and the word below, `0` off, `1` on. `render.pack` for another card comes out byte for byte as before.
+A Mac's card says it is a Radeon and gets none of this, nor what the next section says: Apple's compiler reads its programs, and an M4 Max drew no faster with it (`is_a_radeon` in `lib.rs`).
 
 | Part | What it does | Instructions, `amd-64-later` |
 | --- | --- | --- |

@@ -216,8 +216,10 @@ impl Field {
                 ..Default::default()
             };
             let mut heap: Option<ID3D12Heap> = None;
+            let made = super::asked::begins(super::asked::What::Heap, "structures for rays", BLOCK);
             // SAFETY: a plain creation.
             unsafe { self.device.CreateHeap(&desc, &mut heap) }.map_err(err("a field's memory"))?;
+            drop(made);
             let heap = heap.ok_or("no memory for a field")?;
             super::ours::counted(super::ours::Kind::Rays, &heap, BLOCK);
             // SAFETY: a live heap. (Named for the record of where the card was when it stopped.)
