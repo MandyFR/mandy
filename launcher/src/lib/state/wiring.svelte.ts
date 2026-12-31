@@ -56,6 +56,7 @@ export async function connectStores(stores: Stores, backend: Backend): Promise<(
       }),
     )
     offs.push(await backend.events.onPlaytimeChanged(() => void stores.playtime.refresh()))
+    offs.push(await stores.textures.connect())
     offs.push(showRunErrors(stores))
   } catch (error) {
     undo()
@@ -127,6 +128,7 @@ export async function bootStores(stores: Stores): Promise<void> {
   quiet(stores.ditto.refresh())
   const engine = stores.engine.refresh()
   quiet(engine)
+  quiet(stores.textures.refresh())
   // Read only for the card on PLAY, which is not shown (gameRecommendation.ts).
   if (gameRecommendation.shown) quiet(stores.recommend.refresh())
   const hardware = stores.hardware.refresh().then(() => stores.settings.applyMfgDefault(stores.hardware.current))
@@ -174,6 +176,7 @@ export function watchPaths(stores: Stores): () => void {
         })
         void stores.prepare.refresh()
         void stores.engine.refresh().then(() => stores.engine.settle(stores.hardware.current))
+        void stores.textures.refresh()
         void stores.ditto.refresh()
         void stores.saves.readCurrent()
       })
