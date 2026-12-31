@@ -192,6 +192,8 @@ mod tests {
         for (n, s) in ALL.iter().enumerate() {
             assert!(s.code.starts_with(b"DXBC") && u32::from_le_bytes(s.code[24..28].try_into().unwrap()) as usize == s.code.len(), "{:016x}", s.hash);
             assert!(ALL[..n].iter().all(|o| (o.hash, o.stage) != (s.hash, s.stage)), "{:016x} twice", s.hash);
+            // (A form for the quad mask compiled without its switch is the other form: it leaves no pixel out, and reads its words where that one has them.)
+            assert!(ALL[..n].iter().all(|o| o.hash != s.hash || o.code != s.code), "{:016x}: {:?} has the code of its other form", s.hash, s.stage);
             assert!(declared(s.code).is_some_and(|d| !d.is_empty()), "{:016x}", s.hash);
         }
     }
