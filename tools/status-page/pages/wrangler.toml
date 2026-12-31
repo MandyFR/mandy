@@ -1,0 +1,8 @@
+# The page under its own name, status.getmandy.ch: Pages takes a name whose zone is kept elsewhere, a Worker does not.
+name = "mandy-status"
+compatibility_date = "2026-12-01"
+pages_build_output_dir = "../public"
+
+[[services]]
+binding = "STATUS"
+service = "mandy-status"

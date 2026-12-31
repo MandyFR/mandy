@@ -295,3 +295,43 @@ fn the_later_radeons_alone_have_the_fog_exact() {
     }
     assert!(!on(true, None, super::fog_exact), "an Intel card");
 }
+
+/// Loops that leave by their own end, and the light probes' cells in a loop, are for a card that is said to want them: nobody else's programs change.
+#[test]
+fn only_a_card_that_is_to_do_with_less_scratch_gets_what_spares_it() {
+    use super::{TEST_LESS_SCRATCH, by_hash, loops_leave, probe_loop};
+    assert!(!loops_leave() && !probe_loop());
+    TEST_LESS_SCRATCH.set(true);
+    let there = (loops_leave(), probe_loop());
+    TEST_LESS_SCRATCH.set(false);
+    assert_eq!(there, (true, true));
+    // The probes' program is in no table that holds for every card.
+    assert!(by_hash::PROBES.len() == 2 && by_hash::PROBES.iter().all(|p| !by_hash::CODE.iter().any(|c| (c.len, c.fnv) == (p.len, p.fnv))));
+    for name in ["LEONIDA_NATIVE_SHADER_LOOPS_LEAVE", "LEONIDA_NATIVE_SHADER_PROBE_LOOP"] {
+        assert!(crate::SWITCHES.contains(&name), "{name}");
+    }
+}
+
+/// An AMD card alone gets parts of the clean-up, none in a program that is to be as it was; a switch puts one on or takes one off.
+#[test]
+fn an_amd_card_alone_gets_parts_of_the_clean_up() {
+    use super::{TEST_LEAN_PARTS, lean_part, lean_parts, switched_parts};
+    assert_eq!(on(false, None, lean_parts), 0);
+    TEST_LEAN_PARTS.set(Some(lean_part::RADEON));
+    for (card, parts) in [(Some(Radeon::Rdna2), lean_part::RADEON), (Some(Radeon::Rdna3), lean_part::RADEON), (Some(Radeon::Later), lean_part::RADEON)] {
+        assert_eq!(on(false, card, lean_parts), parts, "{card:?}");
+        assert_eq!(on(false, card, || super::without_lean(lean_parts)), 0, "{card:?}");
+        assert!(!on(false, card, super::lean) && !on(false, card, super::class_cone), "{card:?}");
+        for held in super::OPT_MORE_HELD {
+            assert_eq!(on(false, card, || { let _held = super::by_hash::enter_hash(held); lean_parts() }), 0, "{card:?} {held:016x}");
+        }
+    }
+    TEST_LEAN_PARTS.set(None);
+    // A legacy product keeps its rule: nothing says that what a program reads from memory is finite. And two tests stay two.
+    assert_eq!(lean_part::RADEON & (lean_part::PRODUCTS | lean_part::REPEATED_TESTS), 0);
+    for (part, name) in super::LEAN_SWITCHES {
+        assert!(crate::SWITCHES.contains(&name), "{name}");
+        let with = |value: &'static str| move |asked: &str| (asked == name).then(|| value.to_owned());
+        assert_eq!([switched_parts(u32::MAX, with("0")), switched_parts(0, with("1")), switched_parts(part, |_| None)], [!part, part, part], "{name}");
+    }
+}
