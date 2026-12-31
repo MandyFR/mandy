@@ -199,8 +199,8 @@ fn translated(packed_outputs: bool, replaced: bool) -> super::Translated {
     translated_as(leonida_shader::HwStage::Vs, packed_outputs, replaced)
 }
 
-/// [`translated`], a program of stage `stage` (a vertex or a mesh program).
-fn translated_as(
+/// [`translated`], a program of stage `stage`.
+pub(super) fn translated_as(
     stage: leonida_shader::HwStage,
     packed_outputs: bool,
     replaced: bool,

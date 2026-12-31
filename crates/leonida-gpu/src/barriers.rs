@@ -111,6 +111,8 @@ mod shared;
 mod zeros;
 pub(crate) use zeros::{pictures, typeless};
 pub(crate) use recorder::{ComputePass, Recorder, Stamped, weight};
+#[cfg(test)]
+pub(crate) use recorder::deferred_tests::MockList;
 use recorder::plain;
 
 // D3D12_BARRIER_SYNC bits.
@@ -1728,6 +1730,15 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
     list.list.barrier(&[wait.global()], &[]);
+}
+
+/// A barrier for everything ([`FULL`]), of the layer's own: what comes behind it starts once all that was recorded and sent
+/// before it is done.
+pub(crate) fn everything(list: &HostList) {
+    list.noted_barrier();
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| format!("wait (ours, for everything): global {}", FULL.text()));
+    list.list.barrier(&[FULL], &[]);
 }
 
 /// Before a copy on the card from a buffer the list's shaders, or those of

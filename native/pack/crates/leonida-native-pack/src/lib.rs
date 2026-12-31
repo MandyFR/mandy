@@ -410,7 +410,9 @@ const CONCRETE: u64 = 0xd4f7_cbbb_f181_e452;
 /// The programs the converter makes otherwise with each number of the pack, the oldest first (`PACK_IS` of `apps/game/src/play.rs`, where each number says
 /// why). A pack of an earlier number has all others as they are now, and the next one takes them from it ([`Before`]): so a number may stand here only if
 /// a whole pack was held against the one before it, and nothing else had changed. `|_| true` for one that changes them all, or where nobody looked.
-/// It goes by the program, for every card: what is another on some cards alone stands in [`anew_on`].
+/// It goes by the program, for every card: what is another on some cards alone stands in [`anew_on`] and [`anew_on_this_card`].
+///
+/// A test (`tests/released.rs`) fails where the converter holds a program otherwise than in the last release and nothing here says so.
 const CHANGED: &[(u32, fn(u64) -> bool)] = &[
     (4, |h| emit::fences_its_group(h) || emit::halves_meet(h) || emit::draws_cables(h) || WAITS.contains(&h) || SKIN.contains(&h)),
     (5, |h| emit::has_thirds(h) || emit::halves_meet(h) || h == PANES || WHOLE_WAVES.contains(&h) || WIDE.contains(&h)),
@@ -446,6 +448,33 @@ fn anew(hash: u64, since: u32) -> bool {
 /// A Mac's card says it is a Radeon and has neither of number 5's.
 fn anew_on(card: Card, since: u32) -> bool {
     card.amd && !card.mac && since < 5
+}
+
+/// [`anew`] of the programs that are another on some cards alone, on the card that [`set_card`] said. With number 6 one that counts rays adds for a whole
+/// wave on Intel's cards, and 22 ask for waves of 64 lanes on those of the kind `amd-64-later`. (Asked behind every pack: [`Before::has`].)
+fn anew_on_this_card(hash: u64, since: u32) -> bool {
+    since < 6 && (emit::joins_additions(hash) || emit::whole_waves(hash))
+}
+
+/// Why who has a pack of an earlier number gets a program as it is made now ([`is_made_anew`]).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Anew {
+    /// It is one of ours on this card: every pack has those anew.
+    pub ours: bool,
+    /// It is named, for every card ([`CHANGED`]).
+    pub named: bool,
+    /// It is named for this card ([`anew_on_this_card`]).
+    pub named_here: bool,
+    /// This card's are all made anew ([`anew_on`]).
+    pub all: bool,
+}
+
+/// What is said of program `hash` for who has a pack of number `since` for `card`, the one that [`set_card`] said. (Not what `make` tells from a program's
+/// code.) For the test that holds the converter against the last release's.
+#[doc(hidden)]
+pub fn is_made_anew(hash: u64, card: Card, since: u32) -> Anew {
+    Anew { ours: ours::has(hash), named: anew(hash, since), named_here: anew_on_this_card(hash, since), all: anew_on(card, since) }
 }
 
 /// Programs of the lit fog that the pack `amd-64-later` has without the fast floats (`emit::fog_exact`), which suppose that no number is infinite or
@@ -978,7 +1007,7 @@ impl Before {
     /// Program `hash` as it stands there, if it is whole and would come out the same.
     fn has(&self, hash: u64) -> Option<Vec<Made>> {
         // (Ours are only copied: always as this version has them.)
-        let there = whole_of(|stage| self.list.get(&(hash, stage)).copied()).filter(|_| !ours::has(hash) && !anew(hash, self.since))?;
+        let there = whole_of(|stage| self.list.get(&(hash, stage)).copied()).filter(|_| !ours::has(hash) && !anew(hash, self.since) && !anew_on_this_card(hash, self.since))?;
         there.into_iter().map(|(stage, entry)| self.one(hash, stage, entry)).collect()
     }
 
