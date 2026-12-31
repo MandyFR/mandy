@@ -40,8 +40,7 @@ const PACK: &str = "render.pack";
 /// twenty compute programs run as whole console waves, as in the usual engine, and the six that cull far trees keep all of them;
 /// thirteen programs keep the shape of what they show on a picture wider than 16:9, and one leaves the interface's alpha alone in the opening credits;
 /// our own programs are exact on AMD's cards, and one of the fog is the translation, with exact floats, on the RX 9000 ones.)
-/// (6: on NVIDIA's cards the mesh programs, too, read the constants of their tables at rows the driver does not know, and a texture read behind a branch
-/// that only some pixels of a quad take is one at the level of the whole quad; a second program of the fog, which rain
+/// (6: on NVIDIA's cards the mesh programs, too, read the constants of their tables at rows the driver does not know; a second program of the fog, which rain
 /// is said to ask for, has exact floats on the RX 9000 cards; four of the lamps' shadows no longer read what other lanes have
 /// not written yet, and
 /// the indirect light is gathered over the frames at the lowest setting too; on AMD's cards three programs, painted weapons among them, no longer open
@@ -52,8 +51,9 @@ const PACK: &str = "render.pack";
 /// leave each program as it is, byte for byte.)
 /// (7: the noise by which the reflections fade out on half-rough floors leaves no grain that stands, and three programs that gather the reflections over the
 /// frames draw no dark line every 8 pixels where every pixel is traced; the bridges' concrete reads its normal maps without the upscaler's finer level;
-/// on NVIDIA's cards what a program works out as a place in the heap of views ends with the game's own there, as on every other card, and two programs load
-/// elsewhere round a branch; every program of an AMD card's is cleaned up in part, `emit::set_lean_parts`, and its loops leave by their own end.)
+/// on NVIDIA's cards what a program works out as a place in the heap of views ends with the game's own there, as on every other card, two programs load
+/// elsewhere round a branch, and a texture read behind a branch that only some pixels of a quad take is one at the level of the whole quad; every program of
+/// an AMD card's is cleaned up in part, `emit::set_lean_parts`, and its loops leave by their own end.)
 const PACK_IS: u32 = 7;
 /// What spares the driver of one kind of card (the word begins so), by the switch of the converter that takes it off and its name here; for every card
 /// (no word) what a player may not want in the picture. `make-pack` reads the switches itself; a pack made with one off is another pack ([`without`]).
@@ -94,10 +94,9 @@ const SPARED: &[(&str, &str, &str)] = &[
 /// cards' packs were new with that version. With number 5 the RX 9000 cards had a program of the fog as we wrote it, before they had the translation.)
 /// (Intel's: a pack of number 6 made while that number was in the making has not the typed counts, and is made again whole. Behind one of number 5 this
 /// changes nothing: that is gone on from as by any other card. The same once more for every card: such a pack may be without the programs behind the
-/// reflections that take no colour of a ray that was not traced, and no later number would name them. And once more for NVIDIA's: the last such pack
-/// reads textures behind a branch at the finest level. The first that fits a card counts.)
+/// reflections that take no colour of a ray that was not traced, and no later number would name them. The first that fits a card counts.)
 const AGAIN: &[(u32, &str, &str)] =
-    &[(3, "amd-64-rdna2", ".1"), (3, "amd-64-later", ".1"), (5, "amd-64-later", ".1"), (6, "intel-", ".2"), (6, "nvidia-", ".2"), (6, "", ".1")];
+    &[(3, "amd-64-rdna2", ".1"), (3, "amd-64-later", ".1"), (5, "amd-64-later", ".1"), (6, "intel-", ".2"), (6, "", ".1")];
 /// The same for the packed forms beside it (`render/packed.rs`), which are made for whoever wants them and leave the pack as it is.
 const PACKED_IS: u32 = 1;
 /// And for the mesh programs with several lanes in a thread (`render/woven.rs`).
@@ -808,10 +807,8 @@ mod tests {
     #[test]
     fn a_switch_has_the_pack_made_again_for_its_own_cards() {
         let all = |value: &'static str| move |_: &str| Some(value.to_owned());
-        for (kind, off, word) in
-            [("nvidia-32", "-rows-ends-hits-gradients-cables", ".2"), ("nvidia-32-without-rays", "-rows-ends-hits-gradients-cables", ".2"), ("other-32", "-cables", ".1")]
-        {
-            assert_eq!((without(kind, all("0")).as_str(), again(6, kind), again(3, kind)), (off, word, ""), "{kind}");
+        for (kind, off) in [("nvidia-32", "-rows-ends-hits-gradients-cables"), ("nvidia-32-without-rays", "-rows-ends-hits-gradients-cables"), ("other-32", "-cables")] {
+            assert_eq!((without(kind, all("0")).as_str(), again(6, kind), again(3, kind)), (off, ".1", ""), "{kind}");
         }
         assert_eq!(without("intel-32-without-barycentrics", all("0")), without("intel-32", all("0")), "a card without them is one of Intel's all the same");
         // Another number for the kinds of card whose packs changed alone.
@@ -825,6 +822,43 @@ mod tests {
         }
     }
 
+    /// Each mend for NVIDIA's cards, or for every card, that is told from the program stands in the list by which the renderer's shorter programs are asked
+    /// for it, for the pack's mends do not reach those.
+    #[test]
+    fn a_general_mend_is_asked_of_the_shorter_programs_too() {
+        macro_rules! general_mends {
+            ($(($mend:ident, $since:literal, $cards:literal, $switch:literal, [$($stage:ident),*])),* $(,)?) => { [$(($since, $cards, $switch)),*] };
+        }
+        let listed: &[(u32, &str, &str)] = &include!("../../../pack/crates/leonida-native-pack/src/general_mends.rs");
+        // (The first goes by a list of hashes. The end of a place in the heap of views stands in the text of each shorter program since it was written: all 57 were
+        // followed as compiled, with a number far too high. Two compute programs open views without one, by numbers of the renderer's own lists.)
+        const NOT_ASKED: [&str; 3] = ["LEONIDA_NATIVE_SHADER_CABLES", "LEONIDA_NATIVE_SHADER_VIEW_ENDS", "LEONIDA_NATIVE_SHADER_VIEW_ENDS_ALL"];
+        for (cards, switch, _) in SPARED.iter().filter(|s| (s.0.is_empty() || s.0.starts_with("nvidia")) && !NOT_ASKED.contains(&s.1)) {
+            assert!(listed.iter().any(|l| (l.1, l.2) == (*cards, *switch)), "{switch} is not in `general_mends.rs` of the pack");
+        }
+        for (since, cards, switch) in listed {
+            assert!(*since <= PACK_IS && SPARED.iter().any(|s| (s.0, s.1) == (*cards, *switch)), "{switch}");
+        }
+        // And a new switch of the converter's is not passed over. (These it had when the first of the shorter programs were written: what those were held against
+        // was made with them. The last is off for every card. A mend without a switch of its own is seen by nobody.)
+        #[rustfmt::skip]
+        const OLDER: [&str; 21] = [
+            "LEONIDA_NATIVE_CBUF_DWORD", "LEONIDA_NATIVE_CLASS_CONE", "LEONIDA_NATIVE_EARLY_DEPTH", "LEONIDA_NATIVE_FAST_FP",
+            "LEONIDA_NATIVE_GUARDED_SELECTS", "LEONIDA_NATIVE_LICM_CBUF", "LEONIDA_NATIVE_LOOP_ALIKE", "LEONIDA_NATIVE_LOOP_REPORT",
+            "LEONIDA_NATIVE_MESH_EDGE_FLAGS", "LEONIDA_NATIVE_MESH_EXACT", "LEONIDA_NATIVE_MOVREL_WATERFALL", "LEONIDA_NATIVE_OPT_MORE",
+            "LEONIDA_NATIVE_PAIRED_LANE_READS", "LEONIDA_NATIVE_ROOT_CONSTANTS", "LEONIDA_NATIVE_ROOT_LISTS", "LEONIDA_NATIVE_RR",
+            "LEONIDA_NATIVE_SHADER_LOOP_LIMIT", "LEONIDA_NATIVE_SHADER_NONUNIFORM_HELPER", "LEONIDA_NATIVE_SHADER_OPT", "LEONIDA_NATIVE_SMEM_VEC",
+            "LEONIDA_NATIVE_SHADER_LEAN_REPEATED_TESTS",
+        ];
+        let converter = include_str!("../../../pack/crates/leonida-native-shader/src/lib.rs");
+        let (_, switches) = converter.split_once("pub const SWITCHES").expect("the converter names its switches");
+        let switches: Vec<&str> = switches.split("];").next().unwrap_or_default().split('"').skip(1).step_by(2).collect();
+        assert!(OLDER.iter().all(|switch| switches.contains(switch)), "one of these is gone");
+        for switch in switches {
+            assert!(OLDER.contains(&switch) || SPARED.iter().any(|s| s.1 == switch), "{switch} is new: name it in `SPARED` with the cards it is for");
+        }
+    }
+
     /// A pack from when number 6 was in the making is not gone on from, on any card. The finished one of number 6 is, and one of number 5, on every card.
     #[test]
     fn a_pack_from_when_its_number_was_in_the_making_is_made_again() {
@@ -835,11 +869,11 @@ mod tests {
             (pack_is_there(&at.0, &made_for("1.0", kind, PACK_IS, "")), earlier(&at.0, "1.0", kind, ""))
         };
         assert_eq!(["intel-32", "nvidia-32", "amd-64-later"].map(|kind| is(kind, "7")), [(true, None); 3]);
-        for kind in ["intel-32", "intel-32-without-rays", "intel-32-without-barycentrics", "nvidia-32", "nvidia-32-without-rays"] {
+        for kind in ["intel-32", "intel-32-without-rays", "intel-32-without-barycentrics"] {
             assert_eq!([is(kind, "6"), is(kind, "6.1"), is(kind, "6.2")], [(false, None), (false, None), (false, Some(6))], "{kind}");
             assert_eq!(is(kind, "5"), (false, Some(5)), "{kind}");
         }
-        for kind in ["other-32", "amd-64-rdna2", "amd-64-rdna3", "amd-64-later"] {
+        for kind in ["nvidia-32", "nvidia-32-without-rays", "other-32", "amd-64-rdna2", "amd-64-rdna3", "amd-64-later"] {
             let five = format!("5{}", again(5, kind));
             assert_eq!([is(kind, "6"), is(kind, "6.1"), is(kind, &five)], [(false, None), (false, Some(6)), (false, Some(5))], "{kind}");
         }

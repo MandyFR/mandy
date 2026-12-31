@@ -435,14 +435,15 @@ const CONCRETE: u64 = 0xd4f7_cbbb_f181_e452;
 const CHANGED: &[(u32, fn(u64) -> bool)] = &[
     (4, |h| emit::fences_its_group(h) || emit::halves_meet(h) || emit::draws_cables(h) || WAITS.contains(&h) || SKIN.contains(&h)),
     (5, |h| emit::has_thirds(h) || emit::halves_meet(h) || h == PANES || WHOLE_WAVES.contains(&h) || WIDE.contains(&h)),
-    // (On NVIDIA's cards the mesh programs, too, and the pixel programs that ask a quad for a texture's level; on Intel's what counts in the title's
-    // buffers of a format: told from the program, [`meshes`], [`read_at_the_quads_level_now`], [`counted_typed_now`].)
+    // (On NVIDIA's cards the mesh programs, too, and on Intel's what counts in the title's buffers of a format: told from the program, [`meshes`],
+    // [`counted_typed_now`].)
     (6, |h| {
         let these = [&LIGHTS[..], &SHORT_PLACES, &CABLE_SHADOWS, &UNTRACED_RAYS];
         h == RAIN || h == WATER_RESOLVED || these.iter().any(|these| these.contains(&h))
     }),
     // (On NVIDIA's cards those that work out places in the heap of views, too: told from the program, [`names_views`].)
     // (And ours that says which pixels get a ray of the reflections: ours are put into every new pack as this version has them.)
+    // (And on NVIDIA's cards the pixel programs that ask a quad for a texture's level: told from the program, [`read_at_the_quads_level_now`].)
     (7, |h| h == CONCRETE || h == LAMPS || GATHERED.contains(&h) || emit::loads_moved(h)),
 ];
 
@@ -866,7 +867,7 @@ fn names_views(containers: &[(u64, &[u8])], threads: usize) -> std::io::Result<H
     Ok(found.into_inner().unwrap_or_else(|e| e.into_inner()))
 }
 
-/// The pixel programs of `containers` that may read a texture behind a branch otherwise on this card since number 6 of the pack
+/// The pixel programs of `containers` that may read a texture behind a branch otherwise on this card since number 7 of the pack
 /// ([`emit::layer_gradients`]). Which ones do only their translation says, so all that ask a quad for a level are made again; the others among them come
 /// out as they were.
 fn read_at_the_quads_level_now(containers: &[(u64, &[u8])], threads: usize) -> std::io::Result<HashSet<u64>> {
@@ -1198,12 +1199,15 @@ pub fn make<C: AsRef<[u8]> + Sync>(
         HashSet::new()
     };
     // (What a kind of Radeon has otherwise since packs of number 4, NVIDIA's and Intel's cards since number 6, and NVIDIA's again since number 7, is told
-    // from the program, not its hash alone.)
+    // from the program, not its hash alone. One for NVIDIA's cards has a line in `general_mends.rs` too, for the renderer's shorter programs, which it does
+    // not reach.)
     let mut anew_here = HashSet::new();
     let of = |e: std::io::Error| format!("{}: {e}", out.display());
     if card.nvidia && before.as_ref().is_some_and(|before| before.since < 7) {
+        set_card(card);
         let containers: Vec<(u64, &[u8])> = containers.iter().map(|c| (c.0, c.1.as_ref())).collect();
         anew_here.extend(names_views(&containers, threads).map_err(of)?);
+        anew_here.extend(read_at_the_quads_level_now(&containers, threads).map_err(of)?);
     }
     if let Some(before) = before.as_ref().filter(|before| before.since < 6) {
         set_card(card);
@@ -1211,7 +1215,6 @@ pub fn make<C: AsRef<[u8]> + Sync>(
         if emit::mesh_rows_unknown() {
             anew_here.extend(meshes(&containers, threads).map_err(of)?);
         }
-        anew_here.extend(read_at_the_quads_level_now(&containers, threads).map_err(of)?);
         anew_here.extend(counted_typed_now(&containers, threads).map_err(of)?);
         anew_here.extend(containers.iter().map(|c| c.0).filter(|&hash| emit::joins_additions(hash) || emit::whole_waves(hash)));
         if before.since < 4 {
