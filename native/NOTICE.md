@@ -1948,6 +1948,10 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - From clancy-larp v3.1.15 (`923634fc`, ka1qux, GPL-3.0-or-later): what paints and packs blocks waits, and a copy out of a texture shaders write.
 
+`crates/leonida-native-pc/src/render/transfer.rs` (`what_fits`)
+
+- From clancy-larp (`b4b6486a`, ka1qux, GPL-3.0-or-later): a copy is cut to the level it goes into, and its tests. Found by edsuuu (VI-BR-PORT `7377418`).
+
 `crates/leonida-native-pc/src/render/pipelines.rs` (`kept_with`)
 
 - From clancy-larp v3.1.16 (`3bac0c75`, ka1qux, GPL-3.0-or-later): a PC with 16 GB keeps as many pipelines as one with 32.
