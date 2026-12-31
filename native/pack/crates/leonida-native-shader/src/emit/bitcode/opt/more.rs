@@ -288,6 +288,27 @@ impl Module {
         .collect()
     }
 
+    /// Of each place [`Self::common_place`] knows in the reachable code: whether it is read from the first lane, with nothing behind that but a mask and
+    /// a bound, and that bound.
+    #[cfg(test)]
+    pub(crate) fn common_places(&self) -> Vec<(bool, Option<u64>)> {
+        let reached = self.reached();
+        let all = self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]).flat_map(|(_, b)| &b.body);
+        all.filter_map(|&i| self.common_place(i))
+            .map(|(place, _)| {
+                let bounded = self.op_of(place).and_then(|op| self.umin_limit(op));
+                let mut from = bounded.map_or(place, |b| b.0);
+                if let Some(Op::Bin(Bin::And, x, k)) = self.op_of(from)
+                    && self.int_k(*k).is_some()
+                {
+                    from = *x;
+                }
+                let first = matches!(self.op_of(from), Some(Op::Call(f, _)) if self.funcs[*f as usize].name == "dx.op.waveReadLaneFirst.i32");
+                (first, bounded.map(|b| b.1))
+            })
+            .collect()
+    }
+
     /// What is done to the word a program opens a view or a sampler (`sampler`) at, from the word on, for the first that is opened: a mask (`&`) or a bound (`<=`).
     #[cfg(test)]
     pub(crate) fn way_to_a_view(&self, sampler: bool) -> Vec<(&'static str, u64)> {

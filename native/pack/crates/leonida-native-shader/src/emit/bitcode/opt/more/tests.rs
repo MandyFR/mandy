@@ -2300,9 +2300,8 @@ fn a_loop_counter_is_alike_though_lanes_skip_or_leave() {
     assert_eq!(reads_left_of_a_light_loop("again").0, 1);
 }
 
-/// A pixel program that opens places in the heaps the ways the lowering does, and what the pass for AMD's cards leaves of them: how many are read
-/// of the first lane, and the bounds behind those.
-fn first_lanes(pixel: bool, differs: bool) -> (usize, Vec<u64>) {
+/// A program that opens places in the heaps the ways the lowering does: a word from memory all lanes have together, unless it is said to differ.
+fn opens_places(pixel: bool, differs: bool) -> Shader {
     let mut s = Shader::new(pixel);
     if !pixel {
         s.threads = Some([64, 1, 1]);
@@ -2326,6 +2325,13 @@ fn first_lanes(pixel: bool, differs: bool) -> (usize, Vec<u64>) {
         s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[out, k0, undef, got, undef, undef, undef, m1, k4]);
     }
     s.m.terminate(b, Term::Ret);
+    s
+}
+
+/// What the pass for AMD's cards leaves of the places of [`opens_places`]: how many are read of the first lane, and the bounds behind those.
+fn first_lanes(pixel: bool, differs: bool) -> (usize, Vec<u64>) {
+    let mut s = opens_places(pixel, differs);
+    let b = s.entry;
     s.m.views_of_the_first_lane(999_999);
     let bounds = s.m.blocks[b].body.iter().filter_map(|&i| s.m.umin_limit(&s.m.insts[i as usize].op)).filter(|&(of, _)| {
         matches!(s.m.op_of(of), Some(Op::Call(f, _)) if s.m.funcs[*f as usize].name == "dx.op.waveReadLaneFirst.i32")
@@ -2340,6 +2346,37 @@ fn places_in_a_heap_are_read_of_the_first_lane_and_bounded_behind_that() {
     assert_eq!(first_lanes(true, false), (2, vec![999_999, 600_000]));
     // Places that differ between the lanes stay each lane's own.
     assert_eq!(first_lanes(true, true), (0, vec![]));
+}
+
+/// In the finished pixel program of an AMD card a place all lanes have together is still read from the first of them, and bounded. A clean-up behind that
+/// takes such a read out, as the value is the same in each lane; the driver can then open a place outside the heap, and the card is lost.
+#[test]
+fn a_common_place_is_read_of_the_first_lane_in_an_amd_cards_finished_pixel_program() {
+    use crate::emit::shader::{TEST_VIEW_LIMITS, common_places};
+    use crate::emit::{Radeon, TEST_LEAN_PARTS, TEST_RADEON, lean_part};
+    let made = |card: Option<Radeon>, parts: u32, pixel: bool, differs: bool| {
+        TEST_VIEW_LIMITS.set(Some((999_999, 606_782)));
+        TEST_RADEON.set(card);
+        TEST_LEAN_PARTS.set(Some(parts));
+        let mut places = common_places(|| drop(opens_places(pixel, differs).finish()));
+        TEST_VIEW_LIMITS.set(None);
+        TEST_RADEON.set(None);
+        TEST_LEAN_PARTS.set(None);
+        places.sort_unstable();
+        places.dedup();
+        places
+    };
+    let bounded = |first: bool| vec![(first, Some(600_000)), (first, Some(999_999))];
+    for card in [Radeon::Rdna2, Radeon::Rdna3, Radeon::Later] {
+        for parts in (0..7).map(|n| 1 << n).chain([0, lean_part::RADEON, u32::MAX]) {
+            assert_eq!(made(Some(card), parts, true, false), bounded(true), "{card:?}, parts {parts:#x}");
+            // (Said to differ, and told from the code to be one: `fold_uniform_wave_reads` takes the word back, and then it is one of these.)
+            assert_eq!(made(Some(card), parts, true, true), bounded(true), "{card:?}, parts {parts:#x}, said to differ");
+        }
+        // (Pixel programs alone.)
+        assert_eq!(made(Some(card), lean_part::RADEON, false, false), bounded(false), "{card:?}");
+    }
+    assert_eq!(made(None, 0, true, false), bounded(false), "another maker's");
 }
 
 /// What stands between the first lane's place and the view it opens, in order (`&`: what it is masked with, `<`: its bound), where the program takes it

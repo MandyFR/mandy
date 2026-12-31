@@ -379,6 +379,17 @@ thread_local! {
     pub(crate) static TEST_VIEW_LIMITS: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
     /// See [`bounds_of_views`].
     static VIEW_BOUNDS: std::cell::RefCell<Vec<Option<u64>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// See [`common_places`].
+    static COMMON_PLACES: std::cell::RefCell<Vec<(bool, Option<u64>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Of each place in a heap that all lanes have together and no number names, as the programs `f` makes are written out: whether it is read from the first
+/// lane, and its bound.
+#[cfg(test)]
+pub(crate) fn common_places(f: impl FnOnce()) -> Vec<(bool, Option<u64>)> {
+    COMMON_PLACES.take();
+    f();
+    COMMON_PLACES.take()
 }
 
 /// The bound of each place in the view heap that the programs `f` makes go on with, once they are cleaned up (none: it has no bound; a number the code names is
@@ -1573,6 +1584,8 @@ impl Shader {
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
+        #[cfg(test)]
+        COMMON_PLACES.with_borrow_mut(|all| all.extend(self.m.common_places()));
         let bitcode = self.m.write();
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
