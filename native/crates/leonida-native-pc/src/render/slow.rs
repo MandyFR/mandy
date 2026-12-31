@@ -122,8 +122,21 @@ const GOES_BACK: usize = 64;
 static GOING: AtomicUsize = AtomicUsize::new(0);
 
 /// Lets go of memory of the card's, on a thread for that. Windows takes a few milliseconds to take a heap back, and some hundred or more while it moves
-/// memory about on a full card; the threads that find out that nothing uses one any more are those a frame waits for.
+/// memory about on a full card; the threads that find out that nothing uses one any more are those a frame waits for. While the card's memory is short it
+/// goes at once: whatever is made next is to find the room, and not to be put beside the card for a heap that is about to go.
 pub(super) fn freed<T: Send + 'static>(it: T) {
+    // (Tests count what is there right behind.)
+    if cfg!(test) || super::card::short() {
+        let began = Instant::now();
+        drop(it);
+        spent(On::Freeing, began);
+        return;
+    }
+    goes_beside(it);
+}
+
+/// [`freed`] on the thread for that.
+fn goes_beside<T: Send + 'static>(it: T) {
     static BACK: OnceLock<Option<mpsc::Sender<Box<dyn Send>>>> = OnceLock::new();
     let back = BACK.get_or_init(|| {
         let (back, gone) = mpsc::channel::<Box<dyn Send>>();
@@ -519,7 +532,7 @@ mod tests {
         let (gone, by) = mpsc::channel();
         let sum = || SPENT[On::Freeing as usize][1].load(Relaxed);
         let before = sum();
-        freed(vec![Heap(gone.clone()), Heap(gone)]);
+        goes_beside(vec![Heap(gone.clone()), Heap(gone)]);
         let by = [(); 2].map(|()| by.recv_timeout(Duration::from_secs(20)).expect("it goes"));
         assert_eq!(by[0], by[1]);
         assert_ne!(by[0], std::thread::current().id());
