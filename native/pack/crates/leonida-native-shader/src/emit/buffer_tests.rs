@@ -1693,6 +1693,107 @@ pub(super) mod gpu {
             }
         }
 
+        /// What the programs behind the traced reflections do with the light of the rays around a pixel, for two rays: each weighs `1 / (1 + light)`, the
+        /// light times its weight is added up, and the sum divided by that of the weights. A ray of endless light weighs nothing, and on the console nought
+        /// times anything is nought, so it is left out. The clean-up of NVIDIA's cards asks for nought at the light alone, not at the weight, and gives no
+        /// number. In the programs of `whole_products` it is the console's answer; and where all light is finite, what it was before, to the bit.
+        #[test]
+        fn a_ray_of_endless_light_is_left_out_as_on_the_console() {
+            use crate::emit::{TEST_FAST_FP, TEST_LEAN, by_hash, with_exact_floats};
+            const RCP: u16 = 0x2A;
+            let body = [
+                vop2(0x03, 5, 1, 242), // v5 = 1.0 + v1
+                vop1(RCP, 5, vgpr(5)),
+                vop2(0x07, 6, 1, vgpr(5)), // v6 = legacy_mul(v5, v1)
+                vop2(0x03, 7, 2, 242), // v7 = 1.0 + v2
+                vop1(RCP, 7, vgpr(7)),
+                vop2(0x07, 0, 2, vgpr(7)), // v0 = legacy_mul(v7, v2)
+                vop2(0x03, 0, 0, vgpr(6)),
+                vop2(0x03, 5, 5, vgpr(7)),
+                vop1(RCP, 5, vgpr(5)),
+                vop2(0x07, 0, 0, vgpr(5)), // v0 = legacy_mul(v5, v0)
+            ];
+            let times = |a: f32, b: f32| if a == 0.0 || b == 0.0 { 0.0 } else { a * b };
+            let console = |x: f32, y: f32| {
+                let (wx, wy) = (1.0 / (1.0 + x), 1.0 / (1.0 + y));
+                times(times(y, wy) + times(x, wx), 1.0 / (wx + wy))
+            };
+            let light = [0.0, 0.001, 0.37, 1.0, 5.5, 812.0, 65_504.0];
+            let sound = light.iter().flat_map(|&x| light.map(|y| [x, y]));
+            let endless = light.iter().flat_map(|&x| [[x, f32::INFINITY], [f32::INFINITY, x]]).chain([[f32::INFINITY; 2]]);
+            let pairs: Vec<[f32; 2]> = sound.chain(endless).collect();
+            let cases: Vec<[u32; 4]> = pairs.iter().map(|[x, y]| [x.to_bits(), y.to_bits(), 0, 0]).collect();
+            let made_of = |body: &[u32], program: u64, exact: bool| {
+                let _program = by_hash::enter_hash(program);
+                let was = (TEST_LEAN.replace(Some(true)), TEST_FAST_FP.replace(Some(true)));
+                let shader = with_exact_floats(exact, || build_valu_cs(body));
+                (TEST_LEAN.set(was.0), TEST_FAST_FP.set(was.1));
+                let mut got = Vec::new();
+                run_cases(&shader, &cases, |_, _, v| got.push(f32::from_bits(v)));
+                got
+            };
+            let made = |program: u64, exact: bool| made_of(&body, program, exact);
+            const BEHIND_THE_REFLECTIONS: u64 = 0x81c5_35cf_85fd_9fd5;
+            let (was, is, exact) = (made(1, false), made(BEHIND_THE_REFLECTIONS, false), made(1, true));
+            assert!(!was.is_empty() && was.len() == is.len() && was.len() == exact.len());
+            for (i, ((&was, &is), &exact)) in was.iter().zip(&is).zip(&exact).enumerate() {
+                let [x, y] = pairs[i % pairs.len()];
+                let wanted = console(x, y);
+                let near = |v: f32| (v - wanted).abs() <= wanted.abs() * 3.0e-7;
+                assert!(near(is) && near(exact), "light {x} and {y}: {is}, with exact floats {exact}, on the console {wanted}");
+                if x.is_finite() && y.is_finite() {
+                    assert_eq!(is.to_bits(), was.to_bits(), "light {x} and {y}: {is}, and {was} before");
+                } else {
+                    assert!(was.is_nan(), "light {x} and {y}: {was} in a program of no list, so this test shows nothing");
+                }
+            }
+            // A weight that is read, that of a neighbour which does not fit, say: nothing in the program tells that either factor can be endless.
+            let body = [vop2(0x07, 0, 2, vgpr(1))]; // v0 = legacy_mul(v1, v2)
+            let (was, is) = (made_of(&body, 1, false), made_of(&body, BEHIND_THE_REFLECTIONS, false));
+            for (i, (&was, &is)) in was.iter().zip(&is).enumerate() {
+                let [x, y] = pairs[i % pairs.len()];
+                assert_eq!(is.to_bits(), times(x, y).to_bits(), "{x} times {y}");
+                assert!(was.to_bits() == is.to_bits() || was.is_nan() && (x == 0.0 || y == 0.0), "{x} times {y}: {is}, and {was} before");
+            }
+            assert_eq!(was.iter().filter(|v| v.is_nan()).count() * pairs.len(), 2 * was.len(), "nought times endless light, both ways round");
+            // A light that is worked out before it is weighed. (That it loses the `fast` flag is for `keep_products_whole`'s own test: this card need not use it.)
+            let body = [
+                vop2(0x03, 6, 3, vgpr(1)), // v6 = v1 + v3, which is nought
+                vop2(0x03, 5, 6, 242),
+                vop1(RCP, 5, vgpr(5)),
+                vop2(0x07, 0, 6, vgpr(5)), // v0 = legacy_mul(1 / (1 + v6), v6)
+            ];
+            let (was, is) = (made_of(&body, 1, false), made_of(&body, BEHIND_THE_REFLECTIONS, false));
+            for (i, (&was, &is)) in was.iter().zip(&is).enumerate() {
+                let [x, _] = pairs[i % pairs.len()];
+                let wanted = times(x, 1.0 / (1.0 + x));
+                assert!((is - wanted).abs() <= wanted * 3.0e-7, "light {x}: {is}, on the console {wanted}");
+                assert!(if x.is_finite() { was.to_bits() == is.to_bits() } else { was.is_nan() }, "light {x}: {is}, and {was} before");
+            }
+            // A length divided out: the clean-up holds what is under the root above nought, so that a light too small for its square gives a number, and
+            // drops the rule. The first is well here too; the second would be wrong for one that is endless.
+            let body = [vop2(0x08, 5, 1, vgpr(1)), vop1(0x2E, 5, vgpr(5)), vop2(0x07, 0, 5, vgpr(1))]; // v5 = v1 * v1, v_rsq_f32 v5, v0 = legacy_mul(v1, v5)
+            let (was, is) = (made_of(&body, 1, false), made_of(&body, BEHIND_THE_REFLECTIONS, false));
+            for (i, (&was, &is)) in was.iter().zip(&is).enumerate() {
+                let [x, _] = pairs[i % pairs.len()];
+                if x.is_infinite() {
+                    assert!(is == 0.0 && was.is_nan(), "{x} by its length: {is}, and {was} before");
+                } else {
+                    assert!(is.to_bits() == was.to_bits() && (is - f32::from(x != 0.0)).abs() < 1e-3, "{x} by its length: {is}, and {was} before");
+                }
+            }
+            let (small, mut got) = ([1.0e-20f32, 3.0e-23], Vec::new());
+            let shader = {
+                let _program = by_hash::enter_hash(BEHIND_THE_REFLECTIONS);
+                let was = (TEST_LEAN.replace(Some(true)), TEST_FAST_FP.replace(Some(true)));
+                let shader = build_valu_cs(&body);
+                (TEST_LEAN.set(was.0), TEST_FAST_FP.set(was.1));
+                shader
+            };
+            run_cases(&shader, &small.map(|x| [x.to_bits(), 0, 0, 0]), |_, _, v| got.push(f32::from_bits(v)));
+            assert!(!got.is_empty() && got.iter().all(|v| v.is_finite()), "{small:?} by their length: {got:?}");
+        }
+
         #[test]
         fn all_bitmask_combinations_match_baseline_on_combined_shader() {
             // Exercises v_max_f32, v_min_f32, v_mul_legacy_f32, and med3(x, -1.0, 1.0) together.
