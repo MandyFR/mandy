@@ -2,8 +2,8 @@
 //! the memory) and its end, without the middle when it is long; what is said over and over is said once, and counted.
 //!
 //! A card that is lost has the game write hundreds of lines about it: they pushed all the rest out of the report. And a
-//! long game's stalls are in its middle: of what is left out, the last stalls and errors are kept where they were
-//! ([`Telling`]).
+//! long game's stalls are in its middle: of what is left out, the last stalls and errors are kept where they were, and
+//! both lines on the draw some cards were lost at ([`Telling`]).
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -25,6 +25,10 @@ const LAST: usize = 8;
 /// of a lost card would leave none of the stalls. The last ones, not the worst: those are the loading of the world.
 const STALLS: (usize, usize) = (45, 9_000);
 const ERRORS: (usize, usize) = (15, 3_000);
+/// The two lines on the first draw of one pair of programs, and that the game went on after it (`leonida-gpu`, `pairdrawn.rs`),
+/// each said once a run. A report without the second reads as a card that was lost at that draw: so neither may be missing
+/// only because the middle is. They come out of what both of the above may take together.
+const PAIR: (usize, usize) = (2, 700);
 
 /// The longest a line may be, in UTF-16 units: the one of a lost card with `LEONIDA_D3D12_DRED=1` has every command of every
 /// list, and what follows it alone was in the report, with nothing of what that run was made for. Its beginning says what
@@ -137,7 +141,7 @@ impl Run {
         let room = room.saturating_sub(written(first) + 40);
         // As if the telling lines took all they may; what they leave is the end's, and those that are in it then are not
         // said twice.
-        let share = (STALLS.1 + ERRORS.1).min(most / 8).min(room / 8);
+        let share = (STALLS.1 + ERRORS.1 + PAIR.1).min(most / 8).min(room / 8);
         let last = tail(rest, most - share, room - share);
         let mut telling = Telling::default();
         let mut at = 0;
@@ -202,6 +206,8 @@ enum Tells {
     /// seconds (`leonida-gpu`, `overlay/frametime.rs`).
     Stalls,
     Error,
+    /// The first draw of that pair of programs, or that the game went on ([`PAIR`]).
+    Pair,
 }
 
 impl Tells {
@@ -213,6 +219,9 @@ impl Tells {
         if said.trim_start().starts_with("ERROR ") {
             return Some(Self::Error);
         }
+        if said.contains(" leonida_gpu::pairdrawn: programs ") {
+            return Some(Self::Pair);
+        }
         let (_, times) = said.split_once("leonida_gpu::overlay::frametime: frame times over ")?;
         let (before, _) = times.split_once(" over 100 ms")?;
         let frames = before.rsplit(' ').next()?;
@@ -220,7 +229,7 @@ impl Tells {
     }
 }
 
-/// The last telling lines of those left out ([`STALLS`], [`ERRORS`]), in their order.
+/// The last telling lines of those left out ([`STALLS`], [`ERRORS`], [`PAIR`]), in their order.
 #[derive(Default)]
 struct Telling {
     lines: VecDeque<Told>,
@@ -236,12 +245,16 @@ struct Told {
 
 impl Telling {
     /// Keeps `line` if it is one of them, in place of the first of its kind where there are too many; `share` is what
-    /// both kinds may take together.
+    /// all kinds may take together.
     fn keep(&mut self, at: usize, line: &str, share: usize) {
         let Some(tells) = Tells::of(line.trim_end()) else { return };
+        // (The pair's first, for there are only two of them; in a small report they may take a third of it.)
+        let pair = PAIR.1.min(share / 3);
+        let others = share - pair;
         let (most, room) = match tells {
-            Tells::Stalls => (STALLS.0, STALLS.1.min(share / 4 * 3)),
-            Tells::Error => (ERRORS.0, ERRORS.1.min(share / 4)),
+            Tells::Pair => (PAIR.0, pair),
+            Tells::Stalls => (STALLS.0, STALLS.1.min(others / 4 * 3)),
+            Tells::Error => (ERRORS.0, ERRORS.1.min(others / 4)),
         };
         let written = written(line);
         // (One too long for the share would push all the others out, and not be there itself.)
@@ -633,9 +646,56 @@ mod tests {
             let of = |tells| kept.iter().filter(|line| Tells::of(line) == Some(tells)).count();
             let (stalls, errors) = (of(Tells::Stalls), of(Tells::Error));
             assert!(stalls >= 3 && stalls <= STALLS.0 && errors >= 1 && errors <= ERRORS.0 + 1, "{most} {room}: {stalls}, {errors}");
-            assert!(kept.iter().map(|line| written(line) + 1).sum::<usize>() <= STALLS.1 + ERRORS.1 + 200);
+            assert!(kept.iter().map(|line| written(line) + 1).sum::<usize>() <= STALLS.1 + ERRORS.1 + PAIR.1 + 200);
             assert!(kept[stalls - 1].contains("; 5999 over 100 ms") && kept[..stalls].is_sorted());
         }
+    }
+
+    /// What the game says of that pair of programs: at its first draw, and ten frames later.
+    fn pair(second: usize) -> [String; 2] {
+        let words = include_str!("../../../crates/leonida-gpu/src/pairdrawn.rs");
+        let (first, later) = ("drawn for the first time in this run (lost RTX 50 cards were at this draw)", "frames after their first draw the game goes on");
+        // (They are the game's own words, and nothing else of that file is in the log.)
+        assert!(words.contains(&format!("\"programs {{MESH}} and {{PIXEL}} {first}\"")) && words.contains(&format!("\"programs {{MESH}} and {{PIXEL}}: {{LATER}} {later}\"")));
+        assert_eq!(words.matches("tracing::").count(), 2);
+        let says = |second, what: String| at(second, &format!(" INFO leonida_gpu::pairdrawn: programs 6ce785f9a3e65af2 and a5650efaef2741c6{what}"));
+        // (With the numbers of a game of hours. Shorter ones would fit where there is too little room.)
+        let both = [says(second, format!(" {first} frame=482113 indirect=false")), says(second + 1, format!(": 10 {later} frame=482123 first=482113 draws=1874"))];
+        assert!((401..=700).contains(&both.iter().map(|line| written(line)).sum::<usize>()), "{both:?}");
+        both
+    }
+
+    /// A report that has lost its middle must not read as if the game had stopped at that draw: whatever else is in there, and in a small one too.
+    #[test]
+    fn both_lines_on_that_draw_are_in_a_report_without_its_middle() {
+        let [first, later] = pair(2_000);
+        // In the middle of one game's log.
+        let within = |mut log: String, lines: &str| {
+            let half = log[..log.len() / 2].rfind('\n').unwrap() + 1;
+            log.insert_str(half, lines);
+            log
+        };
+        for errors in [0, 4_000] {
+            let mut log = within(with_stalls(4_000, |second| second), &format!("{first}{later}"));
+            for n in 0..errors {
+                log.push_str(&at(6_000 + n, &format!("ERROR leonida_gpu::{}: {n} of them", ["a", "b", "c"][n % 3])));
+                log.push_str(&at(6_000 + n, &format!(" INFO leonida_gpu::other: {n} of them, {}", "and more ".repeat(20))));
+            }
+            for (most, room) in [(MOST, usize::MAX), (MOST, 100_000), (20_000, 30_000), (16_000, 16_000)] {
+                let text = Run::last(log.as_bytes(), &[Kind::Play], most).unwrap().text(str::to_owned, most, room);
+                assert!(fits(&text, most, room), "{errors} {most} {room}");
+                let at = [&first, &later].map(|line| text.find(line.trim_end()));
+                assert!(at[0].is_some() && at[0] < at[1], "{errors} {most} {room}: {at:?}");
+                let after = text.split_once(" lines left out]\n").unwrap().1;
+                let kept: Vec<_> = after.lines().map_while(Tells::of).collect();
+                assert!(kept.contains(&Tells::Stalls) && kept.contains(&Tells::Pair) && (errors == 0 || kept.contains(&Tells::Error)), "{errors} {most} {room}");
+                assert_eq!(lines_in(&text), log.lines().count(), "{errors} {most} {room}");
+            }
+        }
+        // The first alone, where the game did stop there.
+        let log = within(with_stalls(8_000, |_| 0), &first);
+        let text = Run::last(log.as_bytes(), &[Kind::Play], MOST).unwrap().text(str::to_owned, MOST, usize::MAX);
+        assert!(text.contains(first.trim_end()) && !text.contains("the game goes on"));
     }
 
     #[test]
