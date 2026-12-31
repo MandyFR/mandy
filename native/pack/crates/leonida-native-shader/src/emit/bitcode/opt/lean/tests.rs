@@ -120,6 +120,65 @@ fn the_zero_rule_stays_beside_a_factor_that_can_be_infinite() {
     assert_eq!(compares(product(two)), 2, "two quotients: both are");
 }
 
+/// In a program that leaves endless light out, what is read from memory may be infinite: both factors are asked, but where one is seen to be finite. And the
+/// product and all that its factors are made of lose the `fast` flag as they are written, by which a driver could take the rule out again.
+#[test]
+fn a_program_that_leaves_endless_light_out_asks_both_factors() {
+    use crate::emit::{TEST_LEAN, by_hash, whole_products};
+    let one = |s: &mut Shader| s.m.f32(1.0f32.to_bits());
+    let light = |s: &mut Shader, b: usize, [x, y]: [V; 2]| {
+        let one = one(s);
+        let by = s.m.bin(b, Bin::Add, x, y);
+        [x, s.m.bin(b, Bin::SDiv, one, by)]
+    };
+    let held = |s: &mut Shader, b: usize, [x, y]: [V; 2]| {
+        let f32t = s.t.f32;
+        [x, s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[y])]
+    };
+    // The light is worked out before it is weighed.
+    let scaled = |s: &mut Shader, b: usize, [x, y]: [V; 2]| {
+        let one = one(s);
+        let light = s.m.bin(b, Bin::Mul, x, y);
+        let by = s.m.bin(b, Bin::Add, light, one);
+        [light, s.m.bin(b, Bin::SDiv, one, by)]
+    };
+    let fast = |make: &dyn Fn(&mut Shader, usize, [V; 2]) -> [V; 2]| {
+        let (mut s, b) = product(make);
+        s.m.optimise_lean(u32::MAX, false);
+        let mut strict = s.m.strict_fp_insts();
+        if whole_products() {
+            s.m.keep_products_whole(&mut strict);
+        }
+        s.m.blocks[b].body.iter().filter(|&&i| s.m.fast_bin(i, &strict)).count()
+    };
+    let was = TEST_LEAN.replace(Some(true));
+    for (program, wanted) in [(1u64, ([0, 1, 0], [1, 1, 2])), (0xdce0_85c0_7b94_14b6, ([2, 2, 1], [0; 3]))] {
+        let _program = by_hash::enter_hash(program);
+        assert_eq!([compares(product(|_, _, v| v)), compares(product(light)), compares(product(held))], wanted.0, "{program:016x}");
+        // (The sum below the weight: a product right behind a quotient never had the flag. A product of two values read. And the light with what is below.)
+        assert_eq!([fast(&light), fast(&|_, _, v| v), fast(&scaled)], wanted.1, "{program:016x}");
+    }
+    // And so they are written: the same instructions once as one of these programs and once as another differ by the flag alone.
+    const OURS: u64 = 0xdce0_85c0_7b94_14b6;
+    let cleaned = {
+        let _program = by_hash::enter_hash(OURS);
+        let mut s = product(light).0;
+        s.m.optimise_lean(u32::MAX, false);
+        s.m
+    };
+    let written = |program: u64| {
+        let _program = by_hash::enter_hash(program);
+        cleaned.write()
+    };
+    assert!(written(OURS) != written(1), "the flag stays where the program is written");
+    assert!(written(1) == written(2) && written(OURS) == written(OURS), "what differs is not the flag");
+    // Another card's programs are not cleaned up like this, and none of them is one of these.
+    TEST_LEAN.set(Some(false));
+    let _program = by_hash::enter_hash(0xdce0_85c0_7b94_14b6);
+    assert!(!whole_products());
+    TEST_LEAN.set(was);
+}
+
 /// A mesh program of 128 threads that writes a triangle each, with `more` in its block.
 fn mesh(more: impl Fn(&mut Shader, usize, V)) -> Shader {
     let mut s = Shader::new(false);

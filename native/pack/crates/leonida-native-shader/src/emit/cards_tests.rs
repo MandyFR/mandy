@@ -287,6 +287,16 @@ fn the_later_radeons_alone_have_the_fog_translated() {
     }
 }
 
+/// Our march through the fog in bursts is for NVIDIA's cards alone.
+#[test]
+fn no_radeon_and_no_intel_card_has_the_fog_in_bursts() {
+    for card in [Some(Radeon::Rdna2), Some(Radeon::Rdna3), Some(Radeon::Later)] {
+        assert!(!on(false, card, super::fog_bursts), "{card:?}");
+    }
+    assert!(!on(true, None, super::fog_bursts), "an Intel card");
+    assert!(crate::SWITCHES.contains(&"LEONIDA_NATIVE_SHADER_FOG_BURSTS"));
+}
+
 /// And it alone has that translation with exact floats.
 #[test]
 fn the_later_radeons_alone_have_the_fog_exact() {
