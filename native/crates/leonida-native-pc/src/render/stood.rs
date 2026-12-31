@@ -48,7 +48,7 @@ pub(super) const TITLES_CLOCK: u32 = 8;
 pub(super) const MEASURED: u32 = 9;
 /// What the title asked of its draws goes where it reads it.
 pub(super) const ANSWERS: u32 = 10;
-const OURS: [&str; 11] = [
+const OURS: [&str; 12] = [
     "",
     "the way back to the layouts between lists",
     "copies",
@@ -60,6 +60,7 @@ const OURS: [&str; 11] = [
     "the title's own clock",
     "our measurement of the list",
     "answers to the title's queries",
+    "calls made of what rays hit, held",
 ];
 /// So many lists the card stood in are told of, and so many programs of each, the last begun first.
 const TOLD: usize = 6;

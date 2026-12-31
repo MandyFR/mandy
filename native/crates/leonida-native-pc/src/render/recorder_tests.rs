@@ -3252,3 +3252,173 @@ fn what_nobody_bound_is_nought_wherever_a_program_looks_on_intels_cards() {
     }
     assert_eq!(gpu.complaints(), Vec::<String>::new());
 }
+
+/// Where the engine has its calls of what rays hit, and those of a second kind.
+const HIT_CALLS: u64 = HIGH + 0x1000;
+const MORE_CALLS: u64 = HIGH + 0x2000;
+
+/// A desk with the program that makes calls of what rays hit and one that is called: their objects. Three calls are bound; the second kind's place is as the
+/// engine has it where it counts one kind of ray, a view of no buffer.
+fn desk_of_hits(told: Option<ID3D12GraphicsCommandList7>) -> Option<(Desk, [usize; 2])> {
+    const MAKES: u64 = 0x8dd8_d739_047f_e557;
+    const CALLED: u64 = 0xc0de;
+    let code = compiled("cs_6_6", "RWByteAddressBuffer o : register(u4, space1); [numthreads(1, 1, 1)] void main() { o.InterlockedAdd(0, 1); }")?;
+    let data = || Data { stage: COMPUTE, roots: [vec![], vec![], vec![ROOT_UAV]], ..Data::default() }.written();
+    let objects = [MAKES, CALLED].map(|hash| Object { programs: vec![(5, hash)], parts: vec![] });
+    let programs = [MAKES, CALLED].map(|hash| (hash, 3, 0, data(), code.clone()));
+    let name = if told.is_some() { "calls-of-hits-told" } else { "calls-of-hits" };
+    let mut d = Desk::with(Gpu::get()?, name, &programs, &objects, false, told)?;
+    let layout = d.layout(7, &[], &[(2, 4), (3, 6)], &[]);
+    let both = [1usize, 2].map(|object| {
+        let program = d.m.take(0x130);
+        if object == 1 {
+            put(program + 0xe8, layout);
+        }
+        put(program + 0x108, [if object == 1 { TABLE_B } else { 0xff }, 0xff, 0xff, 0xff]);
+        put(program + 0x112, [ROOT_UAV, 1]);
+        put(program + 0x120, object);
+        program
+    });
+    let first = shows(&mut d, Name::of(api::buffer(HIT_CALLS, 96)));
+    let empty = shows(&mut d, Name::default());
+    d.bind(1, 2, first);
+    d.bind(1, 3, empty);
+    d.set(Pipe::Compute.values().3, RESULTS);
+    Some((d, both))
+}
+
+/// The record of a view of a whole buffer that programs write.
+fn shows(d: &mut Desk, buffer: Name) -> usize {
+    use super::super::records;
+    d.m.of(records::of_object(true, buffer, None, records::NOWHERE).expect("a record"))
+}
+
+/// The calls the engine's program makes of what rays hit are held to the limits, where its table of views has them, before the next one takes its groups from
+/// there; and that one is recorded as if nothing had been between.
+#[test]
+fn calls_made_of_hits_are_cut_before_they_are_made() {
+    let Some((mut d, [makes, called])) = desk_of_hits(None) else { return };
+    let second = shows(&mut d, Name::of(api::buffer(MORE_CALLS, 64)));
+    let made = |d: &mut Desk, calls: [[u32; 3]; 3], more: [[u32; 3]; 2], call: u64| {
+        for (at, calls) in [(HIT_CALLS, &calls[..]), (MORE_CALLS, &more[..])] {
+            let words: Vec<u32> = calls.iter().flat_map(|&[x, y, z]| [x, y, z, 1, 2, 3, 4, 5]).collect();
+            d.write(at, &words);
+        }
+        d.write(RESULTS, &[0]);
+        // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+        unsafe {
+            d.set(at::PROGRAM, makes);
+            d.raise(engine::table_bits(0));
+            d.rec.dispatch([1, 1, 1], None);
+            d.set(at::PROGRAM, called);
+            d.rec.dispatch([0; 3], Some(call));
+        }
+        d.results(1)[0] - 1
+    };
+    let (honest, wrong, none) = ([[5, 2, 1], [3, 7, 1], [0, 9, 1]], [[5, 2, 1], [3, 7, 7], [0, 9, 1]], [[0; 3]; 2]);
+    assert_eq!(made(&mut d, honest, none, HIT_CALLS), 10);
+    assert_eq!(made(&mut d, honest, none, HIT_CALLS + 32), 21);
+    // (Not one of its seven parts too many: it asked for 147 and can have 21.)
+    assert_eq!(made(&mut d, wrong, none, HIT_CALLS + 32), 21);
+    assert_eq!(made(&mut d, wrong, none, HIT_CALLS), 10);
+    // What lies where no second table is shown is not looked at; where one is, it is held like the first.
+    assert_eq!(made(&mut d, honest, [[1, 1, 1], [2, 3, 4]], MORE_CALLS + 32), 24);
+    d.bind(1, 3, second);
+    assert_eq!(made(&mut d, honest, [[1, 1, 1], [2, 3, 1]], MORE_CALLS + 32), 6);
+    assert_eq!(made(&mut d, honest, [[1, 1, 1], [2, 3, 4]], MORE_CALLS + 32), 6);
+    assert!(!d.r.line().contains("not looked at"), "{}", d.r.line());
+    // The log has it within two frames, and the program when it is called the next time.
+    d.r.frame();
+    d.r.frame();
+    assert!(d.r.hits.asks());
+    d.set(at::PROGRAM, called);
+    // SAFETY: as above.
+    unsafe { d.rec.dispatch([0; 3], Some(HIT_CALLS + 32)) };
+    assert!(!d.r.hits.asks() && d.r.line().ends_with("; 9 tables of calls made of what rays hit looked at, 3 of them cut"), "{}", d.r.line());
+    d.rec.segment();
+    d.quiet();
+}
+
+/// The cut waits for the program that made the calls, and what takes its groups from them waits for the cut: with one wait, whether the engine asks for one
+/// there as well or not. Two tables stand between the same two.
+#[test]
+fn a_cut_stands_between_two_waits() {
+    let (all, list) = super::super::noted::tests::told(false, Duration::ZERO);
+    let Some((mut d, [makes, called])) = desk_of_hits(Some(list)) else { return };
+    let second = shows(&mut d, Name::of(api::buffer(MORE_CALLS, 64)));
+    let mut between = |two: bool, asks: bool| -> Vec<String> {
+        if two {
+            d.bind(1, 3, second);
+        }
+        all.lock().unwrap().clear();
+        // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+        unsafe {
+            d.set(at::PROGRAM, makes);
+            d.raise(engine::table_bits(0));
+            d.rec.dispatch([3, 1, 1], None);
+            if asks {
+                d.rec.tracker.memory();
+            }
+            d.set(at::PROGRAM, called);
+            d.rec.dispatch([0; 3], Some(HIT_CALLS));
+        }
+        let told = all.lock().unwrap();
+        let short = told.iter().map(|s| if s.starts_with("dispatch") { s.as_str() } else { s.split(' ').next().unwrap() });
+        let work = short.skip_while(|s| *s != "dispatch 3 1 1").skip(1).filter(|s| s.starts_with("dispatch") || matches!(*s, "barriers" | "indirect"));
+        work.take_while(|s| *s != "indirect").map(str::to_owned).collect()
+    };
+    for (two, asks) in [(false, false), (false, true), (true, false), (true, true)] {
+        let ours = vec!["dispatch 1 1 1"; 1 + usize::from(two)];
+        let wanted = [&["barriers"], &ours[..], &["barriers"]].concat();
+        // (Other tests of this process turn on what records something of its own behind every dispatch, for a while. Then there are more waits, never fewer.)
+        let exact = (0..200).any(|_| {
+            let work = between(two, asks);
+            let first = work.iter().position(|s| s == ours[0]).expect("the cut");
+            let last = work.iter().rposition(|s| s == ours[0]).unwrap();
+            assert!(work[..first].contains(&"barriers".to_owned()) && work[last + 1..].contains(&"barriers".to_owned()), "two tables {two}, the engine asks {asks}: {work:?}");
+            let is = work == wanted;
+            if !is {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            is
+        });
+        assert!(exact, "two tables {two}, the engine asks {asks}: {:?}, not {wanted:?}", between(two, asks));
+    }
+    d.rec.segment();
+}
+
+/// The second table is passed over in silence only where the engine left its place empty. What is there and cannot be looked at is told of, as it is of the first;
+/// and the first is held all the same.
+#[test]
+fn a_second_table_that_is_gone_is_told_of() {
+    const NOT_LOOKED_AT: &str = "calls made of what rays hit that are not looked at";
+    let (all, list) = super::super::noted::tests::told(false, Duration::ZERO);
+    let Some((mut d, [makes, _])) = desk_of_hits(Some(list)) else { return };
+    let gone = Name::of(api::buffer(MORE_CALLS, 64));
+    let gone = Name { turn: gone.turn.wrapping_add(1), ..gone };
+    let places = [
+        ("empty", Name::default(), false, 1),
+        ("two calls", Name::of(api::buffer(MORE_CALLS, 64)), false, 2),
+        ("a buffer that is gone", gone, true, 1),
+        ("an address of nought", Name::of(api::buffer(0, 64)), true, 1),
+        ("where nothing was ever put", Name::of(api::buffer(HIGH + (1 << 34), 64)), true, 1),
+        ("beside the memory", Name::of(api::buffer(HIGH + (1 << 20), 64)), true, 1),
+        ("too many calls", Name::of(api::buffer(MORE_CALLS, 1025 * 32)), true, 1),
+    ];
+    let mut before = 0;
+    for (what, buffer, told_of, held) in places {
+        let place = shows(&mut d, buffer);
+        d.bind(1, 3, place);
+        all.lock().unwrap().clear();
+        // SAFETY: as in the tests above.
+        unsafe {
+            d.set(at::PROGRAM, makes);
+            d.raise(engine::table_bits(0));
+            d.rec.dispatch([3, 1, 1], None);
+        }
+        let said = d.r.whys.lock().unwrap().get(NOT_LOOKED_AT).copied().unwrap_or(0);
+        assert_eq!((said - before, all.lock().unwrap().iter().filter(|s| *s == "dispatch 1 1 1").count()), (u64::from(told_of), held), "{what}");
+        before = said;
+    }
+    d.rec.segment();
+}

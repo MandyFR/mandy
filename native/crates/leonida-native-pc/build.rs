@@ -193,6 +193,7 @@ const PROGRAMS: &[(&str, &str, &str, &str, &[&str])] = &[
     ("rectangles_c4_t2", "rectangles", "gs_6_0", "main", &["-DCOLOUR=float4", "-DFIRST=float2"]),
     ("noughts", "noughts", "cs_6_6", "main", &[]),
     ("exposure_by_day", "exposure_by_day", "cs_6_0", "main", &[]),
+    ("hits", "hits", "cs_6_0", "main", &[]),
     ("rectangles_t2", "rectangles", "gs_6_0", "main", &["-DFIRST=float2"]),
     ("rectangles_t4", "rectangles", "gs_6_0", "main", &["-DFIRST=float4"]),
     ("rectangles_t4_t4", "rectangles", "gs_6_0", "main", &["-DFIRST=float4", "-DSECOND=float4"]),

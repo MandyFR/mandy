@@ -241,6 +241,7 @@ pub(crate) struct Renderer {
     mesh_rest: Option<ID3D12PipelineState>,
     pub(crate) kept: Kept,
     pub(crate) rays: Rays,
+    pub(super) hits: super::hits::Hits,
     estimate: Estimate,
     pub(crate) counts: Counts,
     whys: Mutex<HashMap<String, u64>>,
@@ -395,6 +396,7 @@ impl Renderer {
             mesh_rest: mesh_rest::pipeline(device),
             kept: Kept::new(space.clone()),
             rays: Rays::new(device, space.mapper())?,
+            hits: super::hits::Hits::new(device),
             estimate: Estimate::default(),
             uploads: Uploads::new(device),
             queries: Queries::default(),
@@ -515,6 +517,8 @@ impl Renderer {
     pub(crate) fn frame(&self) {
         super::card::look();
         rr::frame();
+        // (Whether it counts or not. A card that is lost before two more frames end does not come here: `hits::told` is for its report.)
+        self.hits.frame();
         if !self.ends.frame(Instant::now(), |when| self.lists.through(when)) {
             return;
         }
@@ -572,6 +576,7 @@ impl Renderer {
             + &format!("; {} views of buffers made for one draw, {} of them copied into a run", n(&c.own_views), n(&c.own_copied))
             + &format!("; {} runs of views known by their tables", n(&c.runs_kept))
             + &format!("; {} views of draws' own that were there", n(&c.own_again))
+            + &self.hits.line()
     }
 }
 
@@ -1741,6 +1746,9 @@ impl Recorder {
             match indirect {
                 None => list.Dispatch(groups[0], groups[1], groups[2]),
                 Some(address) => {
+                    if r.hits.asks() {
+                        r.hits.called(address, || self.program.as_ref().map(|(_, p)| p.names()).unwrap_or_default());
+                    }
                     let alone = self.program.as_ref().is_some_and(|(_, program)| program.alone);
                     if alone {
                         super::rays::barrier(&list);
@@ -1768,6 +1776,15 @@ impl Recorder {
             self.worked = true;
             self.units += DRAW - 1;
             self.tally.dispatches += 1;
+            if self.program.as_ref().is_some_and(|(_, program)| program.makes_calls) {
+                let ours = self.cut_calls(pipe);
+                // (For the cards whose lists are cut by their length: no test is red without it.)
+                self.units += DRAW * ours;
+                if ours != 0 {
+                    // (One wait for this and for what the engine wants waited for next: it comes before the next work, or at the list's end.)
+                    self.tracker.memory();
+                }
+            }
             if path_tracing::on() {
                 path_tracing::capture(self, pipe);
             }

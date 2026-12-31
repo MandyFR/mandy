@@ -51,6 +51,8 @@ pub(crate) const ASIDE: u64 = 4;
 pub(crate) const STRUCTURES: u64 = 5;
 pub(crate) const ROWS: u64 = 6;
 pub(crate) const DOTS: u64 = 7;
+/// (8 to 10 are others': the marks of a list, `stood.rs`.)
+pub(crate) const HITS: u64 = 11;
 
 pub(crate) struct Clock {
     heap: ID3D12QueryHeap,
