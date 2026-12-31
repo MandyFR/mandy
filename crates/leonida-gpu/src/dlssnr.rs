@@ -1587,15 +1587,13 @@ pub(crate) fn record(ngx: &Ngx, list: &HostList, state: &mut crate::draw::State,
             set_inputs(&map, stage, [from, into], [feature.output, work], inputs);
             let evaluate = feature.via.calls(ngx).evaluate;
             // (For a lost card's report: whether it stood in this.)
-            let noted = crate::standing::upscales(l, CARD);
+            let noted = l.upscales(CARD);
             // SAFETY: an open host list, a live feature and its map, of the
             // DLL that made it.
             let result = feature.via.call(|| unsafe {
                 evaluate(l.as_raw(), stage.handle as *const c_void, map.params, std::ptr::null())
             });
-            if let Some(noted) = noted {
-                crate::standing::upscaled(l, noted);
-            }
+            l.upscaled(noted);
             let next = if succeeded(result) { inputs.dispatch.wrapping_add(1) } else { 0 };
             stage.next_dispatch.store(next, Relaxed);
             result
