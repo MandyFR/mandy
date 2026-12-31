@@ -731,14 +731,16 @@ pub const PICTURE_PRESET: &str = "picture_preset";
 /// The values are another project's preset of that name, all of them but one
 /// (docs/credits.md): `volumetrics_raymarch_resolution_unclamped`, on there,
 /// is left at the console's off, for sunlit fog and exhaust turned to noise
-/// in motion with the preset (issue 3850; not reproduced here). They are not
+/// in motion with the preset (issue 3850; not reproduced here). The sun's
+/// ray-traced shadows, the reflections and the textures of people are above
+/// that preset since 2.2.7, as others have them now. They are not
 /// read from a PS5 Pro nor from the title's data. Each takes the place of the
 /// title's own, a higher one too
 /// (`leonida_hle::settings::applying`): the Series X has 4 (its Custom level)
 /// for water and volumetrics, and asynchronous compute on.
 ///
 /// What that preset sets outside the title's settings (the upscaler, frame
-/// generation, Reflex, the frame rate) the launcher writes when it is chosen
+/// generation, Reflex, the frame rate) and the reflections in full detail the launcher writes when it is chosen
 /// there, as settings of the player's (`launcher/src/lib/settings/profile.ts`).
 pub const PS5_PRO: &[(&str, &str)] = &[
     // Never checked in a run on this layer: this line alone takes it out.
@@ -754,11 +756,11 @@ pub const PS5_PRO: &[(&str, &str)] = &[
     // Reported to break the picture above the console's 0.
     ("directional_screen_space_shadow_quality", "2"),
     ("bvh_quality", "ultra"),
-    ("rt_directional_shadows", "low"),
+    ("rt_directional_shadows", "high"),
     ("rt_dynamic_shadows", "on"),
     ("rt_lod_light_shadows", "on"),
     ("global_illumination_quality", "high"),
-    ("reflection_quality", "high"),
+    ("reflection_quality", "ultra"),
     ("mirror_quality", "high"),
     ("lighting_quality", "high"),
     ("volumetrics_quality", "medium"),
@@ -783,8 +785,8 @@ pub const PS5_PRO: &[(&str, &str)] = &[
     // (No reader of it was found in the title.)
     ("texture_quality", "high"),
     ("texture_streaming_quality", "medium"),
-    ("people_texture_limit", "high"),
-    ("people_props_texture_limit", "high"),
+    ("people_texture_limit", "ultra"),
+    ("people_props_texture_limit", "ultra"),
     ("vehicle_texture_limit", "ultra"),
     ("vehicle_hd_count", "2"),
     ("weapon_texture_limit", "medium"),
