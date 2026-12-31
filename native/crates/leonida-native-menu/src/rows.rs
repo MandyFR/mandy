@@ -149,9 +149,9 @@ pub(crate) fn kept_by(fold: usize) -> Vec<Item> {
     keys.iter().filter_map(|key| Item::of(key)).chain(of_untested).collect()
 }
 
-/// The start options a Mac has nothing for: NVIDIA's own (the models of its files, and who shows the pictures they generate), and the part of an AMD or
-/// Intel processor the game is kept to.
-const OF_A_PC: [&str; 5] = ["dlss_preset", "rr_preset", "fg_backend", "mfg_unlocker", "cores"];
+/// The start options a Mac has nothing for: NVIDIA's own (the models of its files, who shows the pictures they generate, and path tracing, made for its cards
+/// and never tried on a Mac's), and the part of an AMD or Intel processor the game is kept to.
+const OF_A_PC: [&str; 6] = ["dlss_preset", "rr_preset", "fg_backend", "mfg_unlocker", "path_tracing", "cores"];
 
 /// Whether a Mac has the row: not one for NVIDIA's cards alone, nor one this engine has nothing for, as no other engine runs there. (A row that opens others is
 /// there with one of them.)

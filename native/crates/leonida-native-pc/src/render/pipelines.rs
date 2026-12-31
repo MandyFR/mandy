@@ -2147,7 +2147,8 @@ pub(crate) mod tests {
         assert!(!constants_end(known), "no renderer's card");
         for kind in [Radeon::Rdna2, Radeon::Rdna3, Radeon::Later] {
             card::TEST_RADEON.set(Some(kind));
-            assert!(constants_end(known) && !constants_end(other), "{kind:?}");
+            // (A Mac's card goes by AMD's number, and has not AMD's driver.)
+            assert_eq!((constants_end(known), constants_end(other)), (!crate::panels::on_mac(), false), "{kind:?}");
         }
         card::TEST_RADEON.set(None);
     }
