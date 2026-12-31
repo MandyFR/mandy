@@ -215,7 +215,7 @@ fn begin(exe: &Path, only_prepares: bool) -> Said<u8> {
 }
 
 /// Unpacks the textures of the game's files into the store play has them from, until that has so many GB. Whoever ends it goes on there the next time.
-pub fn textures(exe: &Path, gigabytes: &std::ffi::OsStr, only: Option<&str>) -> Said<()> {
+pub fn textures(exe: &Path, gigabytes: &std::ffi::OsStr, only: Option<&str>, every: bool) -> Said<()> {
     let most = gigabytes.to_str().and_then(|gb| gb.trim().parse::<u64>().ok()).filter(|&gb| gb > 0).ok_or("how many GB at the most?")?;
     let game = exe.parent().ok_or("this is no file of the game's")?;
     let kept = folders()?.config.cache_subdir("dstorage").map_err(|e| format!("{e:#}"))?;
@@ -226,7 +226,7 @@ pub fn textures(exe: &Path, gigabytes: &std::ffi::OsStr, only: Option<&str>) -> 
             println!("{PROGRESS}textures {} {} {left}", far.done, far.of);
         }
     };
-    let far = leonida_native_pc::system::prepare_textures(game, &kept, most.saturating_mul(GIB), only, &Default::default(), &says)?;
+    let far = leonida_native_pc::system::prepare_textures(game, &kept, most.saturating_mul(GIB), only, every, &Default::default(), &says)?;
     let (mb, of) = (far.bytes >> 20, far.of_bytes >> 20);
     println!("native: {} of {} textures ({mb} of {of} MB) looked at in {:.0} s, {} could not be unpacked; they are in {}", far.done, far.of, began.elapsed().as_secs_f64(), far.failed, kept.display());
     Ok(())
@@ -514,7 +514,8 @@ fn run(at: &Folders, program: &Path, game: &Path, raw_by: &str, only_prepares: b
     }
     if std::env::var_os("LEONIDA_NATIVE_DSTORAGE_CACHE_GB").is_none() {
         // Unpacked textures are kept on the disk to save the processor work: only where there is plenty.
-        run.env("LEONIDA_NATIVE_DSTORAGE_CACHE_GB", unpacked(free(&at.made).unwrap_or(0)).to_string());
+        let there = at.config.cache_dir.join("dstorage").join("data.bin").metadata().map_or(0, |data| data.len());
+        run.env("LEONIDA_NATIVE_DSTORAGE_CACHE_GB", unpacked(free(&at.made).unwrap_or(0), there).to_string());
     }
     println!("native: {}, its log: {}", program.display(), at.log.display());
     let _ = std::io::stdout().flush();
@@ -605,9 +606,9 @@ fn lines_of(says: impl std::io::Read, mut tell: impl FnMut(&str) -> std::io::Res
     }
 }
 
-/// So many GB, of a disk with so many bytes free.
-fn unpacked(free: u64) -> u64 {
-    (free / GIB).saturating_sub(40).div_euclid(2).min(20)
+/// So many GB, of a disk with so many bytes free where `there` are kept already: those are used however full the disk is, and no more come.
+fn unpacked(free: u64, there: u64) -> u64 {
+    (free.saturating_add(there) / GIB).saturating_sub(40).div_euclid(2).min(20).max(there.div_ceil(GIB))
 }
 
 fn outcome(ended: ExitStatus, log: &str) -> Said<u8> {
@@ -882,7 +883,8 @@ mod tests {
 
     #[test]
     fn unpacked_textures_are_kept_only_where_there_is_plenty() {
-        assert_eq!([0, 40, 44, 60, 500].map(|gib| unpacked(gib * GIB)), [0, 0, 2, 10, 20]);
+        assert_eq!([0, 40, 44, 60, 500].map(|gib| unpacked(gib * GIB, 0)), [0, 0, 2, 10, 20]);
+        assert_eq!([5, 42, 500].map(|gib| unpacked(gib * GIB, 16 * GIB + 1)), [17, 17, 20], "prepared ones are used on a disk that is nearly full");
         assert_eq!([8, 7, 10, 12].map(|gib| short_of_memory(gib * GIB)), [Some(8), Some(7), None, None]);
     }
 

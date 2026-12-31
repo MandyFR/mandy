@@ -14,8 +14,8 @@ use leonida_native_formats::bcpack::{self, Tables};
 use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
 
 use super::files::{File, GameFile};
-use super::reads::Packing;
-use super::store::{Key, New, Store};
+use super::reads::{Packing, stream};
+use super::store::{Key, New, STREAM, Store};
 
 /// So many bytes go to the store at once.
 const TOGETHER: usize = 8 << 20;
@@ -67,24 +67,28 @@ fn files_of(game: &Path) -> Vec<(PathBuf, String)> {
     all
 }
 
-/// The blocks of a file that are kept unpacked, where they lie one behind the other.
-fn ones(file: &GameFile) -> impl Iterator<Item = One> {
-    file.packed().filter_map(|(file, at, stored, bytes, packing)| match packing {
-        Packing::Blocks(format) if stored > 0 && bytes > 0 => Some(One { file, at, stored, bytes, format, key: Key::new(file, at, stored, bytes, format) }),
-        _ => None,
+/// The blocks of a file that are kept unpacked, where they lie one behind the other: those that take long to unpack, or `all`.
+fn ones(file: &GameFile, all: bool) -> impl Iterator<Item = One> {
+    file.packed().filter_map(move |(file, at, stored, bytes, packing)| {
+        let format = match packing {
+            Packing::Blocks(format) => format,
+            Packing::Stream if all => STREAM,
+            _ => return None,
+        };
+        (stored > 0 && bytes > 0).then(|| One { file, at, stored, bytes, format, key: Key::new(file, at, stored, bytes, format) })
     })
 }
 
 /// Unpacks what `store` in the folder `kept` does not have yet, until it has `most` bytes or `stop` says so. `only`: of the files with this in their
-/// names. `says` hears how far it is about twice a second. What is there stays, so whoever ends it goes on there the next time.
-pub fn prepare_textures(game: &Path, kept: &Path, most: u64, only: Option<&str>, stop: &AtomicBool, says: &(dyn Fn(Prepared) + Sync)) -> Result<Prepared, String> {
+/// names. `every`: those that zlib packed, too, which are many times as much. `says` hears how far it is about twice a second. What is there stays, so whoever ends it goes on there the next time.
+pub fn prepare_textures(game: &Path, kept: &Path, most: u64, only: Option<&str>, every: bool, stop: &AtomicBool, says: &(dyn Fn(Prepared) + Sync)) -> Result<Prepared, String> {
     let store = Store::open(kept, most).map_err(|why| format!("{} cannot be used: {why}", kept.display()))?;
     let tables = Tables::builtin().map_err(|why| format!("no packed texture can be read: {why:?}"))?;
     let only = only.map(str::to_lowercase);
     let mut all = Vec::new();
     for (path, name) in files_of(game).into_iter().filter(|(_, name)| only.as_ref().is_none_or(|only| name.contains(only))) {
         let file = open(&path, &name).map_err(|why| format!("{}: {why}", path.display()))?;
-        all.extend(ones(&file));
+        all.extend(ones(&file, every));
     }
     if all.is_empty() {
         return Err(format!("no textures are found under {}", game.display()));
@@ -97,7 +101,7 @@ pub fn prepare_textures(game: &Path, kept: &Path, most: u64, only: Option<&str>,
     let work = || {
         // SAFETY: this thread's own. (The PC is somebody's meanwhile.)
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
-        let (mut packed, mut new, mut together) = (Vec::new(), Vec::new(), 0);
+        let (mut packed, mut new, mut together, mut unpacker) = (Vec::new(), Vec::new(), 0, None);
         let put = |new: &mut Vec<New>, together: &mut usize| {
             match store.put(new) {
                 Ok(true) => {}
@@ -116,7 +120,13 @@ pub fn prepare_textures(game: &Path, kept: &Path, most: u64, only: Option<&str>,
                 let mut out = vec![0; one.bytes as usize];
                 packed.resize(one.stored as usize, 0);
                 let read = one.file.read(one.at, &mut packed).is_ok();
-                if read && bcpack::decode(one.format, &packed, &mut out, &tables).is_ok() {
+                let there = match one.format {
+                    _ if !read => None,
+                    STREAM => stream(&mut unpacker, &packed, &mut out).ok(),
+                    format => bcpack::decode(format, &packed, &mut out, &tables).ok().map(|()| out.len()),
+                };
+                if let Some(there) = there {
+                    out.truncate(there);
                     together += out.len();
                     new.push(New { key: one.key, name: one.file.name.clone(), bytes: out });
                 } else {

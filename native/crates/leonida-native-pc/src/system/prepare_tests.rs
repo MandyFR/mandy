@@ -48,7 +48,8 @@ fn each_block_that_is_kept_is_what_play_reads() {
     let folder = made("textures-blocks");
     let (path, name) = files_of(&folder.0).remove(0);
     let file = open(&path, &name).unwrap();
-    let ones: Vec<_> = ones(&file).collect();
+    assert_eq!(ones(&file, true).map(|one| (one.stored, one.bytes, one.format)).collect::<Vec<_>>(), [(1000, 8192, 1), (700, 12288, STREAM), (512, 4096, 7)]);
+    let ones: Vec<_> = ones(&file, false).collect();
     assert_eq!(ones.iter().map(|one| (one.stored, one.bytes, one.format)).collect::<Vec<_>>(), [(1000, 8192, 1), (512, 4096, 7)]);
     for (one, first) in ones.iter().zip([4096, 4096 * 6]) {
         let [read] = file.reads(first, 0x1000, u64::from(one.bytes)).unwrap()[..] else { panic!("one read") };
@@ -62,7 +63,7 @@ fn each_block_that_is_kept_is_what_play_reads() {
 #[test]
 fn what_cannot_be_unpacked_is_not_kept() {
     let (folder, kept) = (made("textures-game"), Folder::new("textures-kept"));
-    let go = |only, stop| prepare_textures(&folder.0, &kept.0, 1 << 20, only, &AtomicBool::new(stop), &|_| {});
+    let go = |only, stop| prepare_textures(&folder.0, &kept.0, 1 << 20, only, false, &AtomicBool::new(stop), &|_| {});
     let all = Prepared { done: 3, of: 3, bytes: 16384, of_bytes: 16384, failed: 3 };
     assert_eq!(go(None, false), Ok(all));
     assert_eq!(go(Some("VFX"), false), Ok(Prepared { done: 1, of: 1, bytes: 4096, of_bytes: 4096, failed: 1 }));

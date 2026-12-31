@@ -12,7 +12,7 @@ use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
@@ -33,6 +33,8 @@ const ENTRY: usize = KEY + 8 + 4 * 4;
 const MARK: u32 = u32::from_le_bytes(*b"LDSR");
 /// The mark, the name's length, the key.
 const HEAD: usize = 4 + 4 + KEY;
+/// What a stream of zlib's has in its key for a format: the console's own are 1 to 7.
+pub(super) const STREAM: u8 = 8;
 /// So many bytes may wait to be written. What is more is not kept.
 const WAITING: usize = 64 << 20;
 
@@ -51,6 +53,10 @@ impl Key {
             place.copy_from_slice(&word.to_le_bytes());
         }
         Key(key)
+    }
+
+    fn is_stream(&self) -> bool {
+        self.0[KEY - 4..] == (u32::from(STREAM) << 1).to_le_bytes()
     }
 }
 
@@ -125,6 +131,8 @@ pub(super) struct Store {
     most: u64,
     folder: PathBuf,
     new: AtomicU64,
+    /// Whether it has any stream of zlib's: nobody looks for one otherwise.
+    streams: AtomicBool,
 }
 
 fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -202,6 +210,7 @@ impl Store {
         }
         tracing::info!("files: {} textures of earlier runs, {} MiB, in {}", known.len(), ends[0] >> 20, folder.display());
         Ok(Store {
+            streams: AtomicBool::new(known.keys().any(Key::is_stream)),
             data: File::open(&path, "")?,
             known: RwLock::new(known),
             queue: Mutex::default(),
@@ -232,6 +241,10 @@ impl Store {
         }
         out[..bytes].copy_from_slice(&there[all - bytes..]);
         Some(bytes)
+    }
+
+    pub(super) fn has_streams(&self) -> bool {
+        self.streams.load(Relaxed)
     }
 
     pub(super) fn has(&self, key: &Key) -> bool {
@@ -302,6 +315,9 @@ impl Store {
         write_at(&files.index, &entries, files.ends[1])?;
         files.ends = [end, files.ends[1] + entries.len() as u64];
         self.new.fetch_add(places.len() as u64, Relaxed);
+        if places.iter().any(|(key, _)| key.is_stream()) {
+            self.streams.store(true, Relaxed);
+        }
         self.known.write().unwrap_or_else(|e| e.into_inner()).extend(places);
         Ok(())
     }
