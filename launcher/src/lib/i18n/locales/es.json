@@ -1685,7 +1685,7 @@
   "settings.graphics.gameDisplay.unnamed": "Pantalla",
   "settings.graphics.rayTracing.hint": "Luz, sombras y reflejos realistas. Desactivarlo ayuda a las tarjetas gráficas pequeñas y a los Mac de 16 GB, pero los interiores quedan más oscuros. El mismo ajuste que en F1; reinicia el juego para aplicarlo",
   "settings.graphics.rayTracing.label": "Trazado de rayos",
-  "settings.graphics.resolution.hint": "El tamaño de la imagen en tu pantalla. Auto usa el de la pantalla en la que se abre el juego. Un tamaño 16:10 llena una pantalla 16:10 con el motor nativo; Stable muestra 16:9 con bandas",
+  "settings.graphics.resolution.hint": "El tamaño de la imagen en tu pantalla. Auto usa el de la pantalla en la que se abre el juego, pero en una pantalla 16:10 se queda en 16:9. Un tamaño 16:10 la llena con el motor nativo; Stable muestra 16:9 con bandas",
   "settings.graphics.resolution.label": "Resolución",
   "settings.graphics.resolution.option.1280x720": "1280 × 720",
   "settings.graphics.resolution.option.1280x800": "1280 × 800 · 16:10",

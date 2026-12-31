@@ -1693,7 +1693,7 @@
   "settings.graphics.gameDisplay.unnamed": "Экран",
   "settings.graphics.rayTracing.hint": "Реалистичные свет, тени и отражения. Выключение помогает небольшим видеокартам и Mac с 16 ГБ памяти, но в помещениях темнее. Та же настройка, что и в F1; действует после перезапуска игры",
   "settings.graphics.rayTracing.label": "Трассировка лучей",
-  "settings.graphics.resolution.hint": "Размер картинки на экране. Авто берёт размер того экрана, на котором открывается игра. Размер 16:10 заполняет экран 16:10 с нативным движком; Stable показывает 16:9 с полосами",
+  "settings.graphics.resolution.hint": "Размер картинки на экране. Авто берёт размер того экрана, на котором открывается игра, но на экране 16:10 остаётся 16:9. Размер 16:10 заполняет его с нативным движком; Stable показывает 16:9 с полосами",
   "settings.graphics.resolution.label": "Разрешение",
   "settings.graphics.resolution.option.1280x720": "1280 × 720",
   "settings.graphics.resolution.option.1280x800": "1280 × 800 · 16:10",
