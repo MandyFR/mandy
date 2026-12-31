@@ -891,15 +891,18 @@ impl Shared {
             if made.failed().is_none() {
                 // One made ahead so far stands in the other queue too: whoever comes to it second finds it begun.
                 let mut q = lock(&self.queues);
+                // (No draw waits for one that was refused before. It goes with what is made ahead, where some threads are always left for what a draw does wait
+                // for; but not behind the thousands that a start prepares.)
+                let again = made.is_put_off();
                 match urgency {
-                    NOW => q.now.push_back(made.clone()),
-                    _ if next => q.ahead.push_front(made.clone()),
+                    NOW if !again => q.now.push_back(made.clone()),
+                    _ if next || again => q.ahead.push_front(made.clone()),
                     _ => q.ahead.push_back(made.clone()),
                 }
                 drop(q);
                 self.work.notify_one();
             }
-        } else if urgency == NOW && before == BEGUN && made.there().is_none() {
+        } else if urgency == NOW && before == BEGUN && made.there().is_none() && !made.is_put_off() {
             self.raise(&made);
         }
         made
@@ -2955,6 +2958,52 @@ pub(crate) mod tests {
         }
         let s = programs.pipelines.stats();
         assert_eq!((s.made, s.failed, s.waiting), (1, 2, 0));
+        *lock(&REFUSED) = None;
+    }
+
+    /// Many were refused, their time comes for all of them at once, and the driver does not come back from any: what a draw waits for is made all the same. And
+    /// once the driver does come back, all of them are there, in whichever queue they stood.
+    #[test]
+    fn what_a_draw_waits_for_does_not_stand_behind_what_is_asked_for_again() {
+        use windows::Win32::Foundation::E_OUTOFMEMORY;
+        const V_MANY: u64 = 0x7a;
+        const THREADS: usize = 3;
+        let _alone = lock(&ONE_REFUSES);
+        let (Some(device), Some(code)) = (device(), compiled("vs_6_0", TRIANGLE)) else { return };
+        let words = || Data { words: vec![[1, 1, 0, 3]], ..Data::of(VERTEX) }.written();
+        let pack = Arc::new(pack("many", &[(V_MANY, 1, 0, words(), code.clone()), (V_TRIANGLE, 1, 0, words(), code)]));
+        let long = Duration::from_secs(20);
+        *lock(&REFUSED) = Some((V_MANY, 1, E_OUTOFMEMORY));
+        NOT_BACK.store(V_MANY, Ordering::Release);
+        AT_IT.store(false, Ordering::Release);
+        let pipelines = Pipelines::new(&device, pack, THREADS).unwrap();
+        let of = |n: u32| described(V_MANY, None, Graphics { sample_mask: n, ..depth_alone() });
+        // (Twice as many as there are threads.)
+        let many: Vec<_> = (1..=2 * THREADS as u32).map(|n| pipelines.get(&of(n), false)).collect();
+        assert!(many.iter().all(|m| m.wait(long).is_none() && m.is_put_off()));
+        let ask_all = || {
+            many.iter().filter(|m| m.state().is_none()).for_each(|m| m.again.store(0, Ordering::Release));
+            (1..=many.len() as u32).for_each(|n| drop(pipelines.get(&of(n), false)));
+        };
+        ask_all();
+        let began = Instant::now();
+        while !AT_IT.load(Ordering::Acquire) {
+            assert!(began.elapsed() < long, "nothing is asked for again");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // (Time for every thread that would take one.)
+        std::thread::sleep(Duration::from_millis(200));
+        ask_all();
+        assert_eq!(pipelines.shared.raised.load(Ordering::Acquire), 0, "nobody waits for these");
+        let wanted = pipelines.get(&described(V_TRIANGLE, None, depth_alone()), false);
+        assert!(wanted.wait(long / 4).is_some(), "it stands behind what nobody waits for");
+        assert!(many.iter().all(|m| m.state().is_none()), "the driver is still at them");
+        NOT_BACK.store(0, Ordering::Release);
+        let began = Instant::now();
+        while many.iter().any(|m| m.state().is_none()) {
+            assert!(began.elapsed() < long && many.iter().all(|m| m.failed().is_none()), "one never had its turn");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         *lock(&REFUSED) = None;
     }
 

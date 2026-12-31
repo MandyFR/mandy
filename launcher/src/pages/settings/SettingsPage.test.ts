@@ -1849,6 +1849,48 @@ describe('Textures unpacked ahead', () => {
 })
 
 describe('Driver and cache', () => {
+  test('a kept texture limit outside the presets is selected until another option is chosen', async () => {
+    await open({
+      tab: /^Game/,
+      bootstrap: (boot) => ({
+        ...boot,
+        definitions,
+        config: { ...boot.config, launch: { ...boot.config.launch, dstorageCacheGb: 100 } },
+      }),
+    })
+    const cache = within(rowOf('Textures kept ready'))
+    expect(cache.getAllByRole('radio')).toHaveLength(7)
+    const kept = cache.getByRole('radio', { name: '100 GB' })
+    expect(kept).toBeChecked()
+    expect(stores.settings.config.launch.dstorageCacheGb).toBe(100)
+    expect(handle.calls.saveConfig).toBeUndefined()
+
+    await userEvent.setup().click(kept)
+    expect(handle.calls.saveConfig).toBeUndefined()
+
+    const preset = cache.getByRole('radio', { name: '40 GB' })
+    await userEvent.setup().click(preset)
+    expect(preset).toBeChecked()
+    expect(cache.getAllByRole('radio')).toHaveLength(6)
+    expect(cache.queryByRole('radio', { name: '100 GB' })).not.toBeInTheDocument()
+    expect(stores.settings.config.launch.dstorageCacheGb).toBe(40)
+    expect(handle.calls.saveConfig).toHaveLength(1)
+  })
+
+  test('the Auto texture limit has just the six presets', async () => {
+    await open({ tab: /^Game/ })
+    const cache = within(rowOf('Textures kept ready'))
+    expect(cache.getAllByRole('radio').map((radio) => radio.textContent?.trim())).toEqual([
+      'Auto',
+      'Off',
+      '20 GB',
+      '40 GB',
+      '65 GB',
+      '200 GB',
+    ])
+    expect(cache.getByRole('radio', { name: 'Auto' })).toBeChecked()
+  })
+
   test('Clear shader cache: the first click arms it, and it disarms after 5 s', async () => {
     await open({ tab: /^Game/ })
     const button = () => within(rowOf('Clear shader cache')).getByRole('button')
