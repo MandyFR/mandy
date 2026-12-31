@@ -32,6 +32,9 @@ buffers are then at registers the root signature serves, in place of the descrip
 translator chooses them for the program; `crates/leonida-native-pack` compiles this form too, takes it for NVIDIA's cards and refuses it where the
 translation has something else at one of them. an earlier port's own renderer compiles the source without it.
 
+A line `alone` in that file says that the source has this form only. NVIDIA's cards take it, compiled without the `fast` flag (`-Gis`); every other
+card has the translation, and so has a pack where one of the registers is another.
+
 ## The one rule: you replace the code, not the interface
 
 The translation of the program still runs, and the host builds its root signature, fills its user data and
