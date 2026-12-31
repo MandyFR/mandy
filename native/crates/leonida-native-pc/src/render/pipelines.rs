@@ -1132,6 +1132,16 @@ fn left_out(hash: u64, card: Option<Radeon>, lens: bool) -> Option<&'static str>
     }
 }
 
+/// Whether the renderer's card goes without the pixel program `hash` because we say so, not because its driver refuses it.
+pub(super) fn on_purpose(hash: u64) -> bool {
+    left_out_here(hash).is_some()
+}
+
+fn left_out_here(hash: u64) -> Option<&'static str> {
+    static LENS: OnceLock<bool> = OnceLock::new();
+    left_out(hash, card::radeon(), *LENS.get_or_init(|| keeps_lens(std::env::var("LEONIDA_AMD_LENS_PREPASS").ok().as_deref())))
+}
+
 /// Whether `p` is drawn without the conservative rasterization the engine asks for: a pipeline with a mesh program on an RX 7000 under
 /// Windows, as in the classic renderer (`pipeline/plain_raster.rs`), whose switch this is too (`LEONIDA_MESH_PLAIN_RASTER`). AMD's driver was
 /// seen to hang with it there: games on an RX 7900 XT ended after minutes. A wire far away is a little thinner without.
@@ -1383,9 +1393,8 @@ impl Recipe {
 
     /// See [`left_out`].
     fn left_out(&self) -> Option<&'static str> {
-        static LENS: OnceLock<bool> = OnceLock::new();
         let Pixel::Of(p) = &self.programs.pixel else { return None };
-        left_out(p.hash, card::radeon(), *LENS.get_or_init(|| keeps_lens(std::env::var("LEONIDA_AMD_LENS_PREPASS").ok().as_deref())))
+        left_out_here(p.hash)
     }
 
     /// See [`leave_out`].
@@ -2241,6 +2250,31 @@ pub(crate) mod tests {
         assert_eq!([1, 2, 1].map(drawn), [false, true, false]);
         assert!(programs.line().ends_with("; not drawn or dispatched as asked: 0000000000000002 2 times"), "{}", programs.line());
         assert_eq!(programs.counts.without.load(Ordering::Relaxed), 0, "no failure");
+    }
+
+    /// A draw whose pixel program we leave out on such a card is told apart from one the pack has no program for, whose name is in every line of the log.
+    #[test]
+    fn what_is_left_out_on_purpose_is_no_failure() {
+        use super::super::programs::Programs;
+        let (Some(device), Some(pack)) = (device(), small_pack("on-purpose")) else { return };
+        let words = |pixel: u64| -> Arc<[u8]> {
+            let format = [D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT.0 as u32, 4, DXGI_FORMAT_D32_FLOAT.0 as u32].map(u32::to_le_bytes).concat();
+            let topology = [D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY.0 as u32, 4, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0 as u32].map(u32::to_le_bytes).concat();
+            [&[2, 0][..], &V_TRIANGLE.to_le_bytes(), &[1], &pixel.to_le_bytes(), &[1], &format, &topology].concat().into()
+        };
+        let missing = 0xdead_0000_0000_beef;
+        let all = [words(GLASS), words(missing)];
+        let describe = Box::new(move |object: usize| Some(all[object - 1].clone()));
+        card::TEST_RADEON.set(Some(Radeon::Later));
+        let programs = Programs::new(Pipelines::new(&device, pack, 1).unwrap(), describe, Duration::from_secs(20));
+        let drawn = [1, 2, 1].map(|object| programs.ready(&programs.of(object).expect("described"), false).is_some());
+        card::TEST_RADEON.set(None);
+        assert_eq!(drawn, [false; 3]);
+        assert_eq!(programs.counts.without.load(Ordering::Relaxed), 1, "one failure");
+        let line = programs.line();
+        assert!(line.contains(", 1 for good (and 2 we leave out on this kind of card on purpose"), "{line}");
+        assert!(line.contains("; never made: ") && line.contains("dead00000000beef"), "{line}");
+        assert!(!line.contains("cad3ecfdcdcf2a7d"), "{line}");
     }
 
     #[test]
