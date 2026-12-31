@@ -1205,6 +1205,48 @@ the six that do not convert at all (their data comes from their `.interface` fil
 What to look at when rays go wrong: `LEONIDA_NATIVE_RENDER_LOOK=rays` with a `shot` keeps all structures of the frame, each one's life (`-past.txt`), the lists of
 instances and the corners.
 
+### Calls made of what rays hit
+
+`hits.rs`, `shaders/hits.hlsl`. The engine sends the rays of its probes and mirrors, counts how many hit something of each material, and one program (`8dd8d739047fe557`) makes calls
+of that for some hundred others, six or seven times a frame: along x a group for each 32 rays of the material most of them hit, along y the materials. The card then takes its groups from
+there, and nobody looks at the numbers. A group too many along x looks and stops; one too many along y finds an old entry of its list and may do all of a material's work once more.
+Of the first twelve NVIDIA cards players told of as lost, eight had this batch as the last thing they began: the marks of 2.2.6 name `b48d48f8304e5bd3` (rays that hit
+nothing), those of 2.2.5 the program right behind it. In three captured frames 365, 364 and 404 of these calls stand right behind each other, and that one is the last,
+record 361 of 362 of such a table; one report counted 260 before it since the last wait. So its name says that the batch had begun, not which of its calls stood. That a
+number was wrong there is not known. But nothing limited them in this engine. The usual one has such limits (65,535 groups along an axis, 2^20 in all), and not for these
+calls either: it makes them as they stand. Whether this saves a card is not known.
+
+In one of the five passes that program runs in it counts two kinds of rays at once and makes a second table of calls; the engine leaves that place empty in the others. No other program fills these
+two tables. (Others make calls of what rays hit too, of up to 29,672 groups; nothing holds those yet.)
+
+So a program of ours holds each call of both tables to 2^19 groups along x, 2^12 along y, one along z and a little under 2^20 in all, and a whole table to 2^20. The largest calls seen had 5,487
+groups, the largest table 19,441 (of the second kind 328 and 888). A call within the limits stays to the bit.
+
+The limits are chosen by time, against wrong numbers: with a y too large each group can be a full one. On a card 3.5 times slower than an RTX 3090 a table at its limit stays under Windows' two
+seconds up to 545 ns a group; of the programs with 200 groups or more in a call the dearest took about 153 ns there by the middle one of 70 times, and 632 by the longest, with the call
+itself in it, by which a table at its limit takes 2.3 s on such a slower card, over the two seconds (an order of magnitude: times and counts are from different runs, and 94 of the 318 programs were in the times). It is a limit for a table, not for a frame, which has up to ten: with all of them wrong an RTX 2080 has some 5.6 s of work by these figures, so a
+loss is less likely and not ruled out.
+
+An honest frame can be over them in theory, and is cut then too. It would be in no danger, for nearly all groups of such a call look and stop, but the numbers do not say whether they are honest. The
+work of that call's last materials is missing then in each such frame. With all rays of the probes on one material a call has room for 30 materials at 1920x1080, 17 at 2560x1440 and 7 at 3840x2160
+(the size that is drawn, before an upscaler), with a ray for each point for 15, 8 and 3. No call near that was seen.
+
+No call may ask for more than was hit either. The program goes through a count of rays for each of 16,385 materials (16,386 where it counts two kinds): each that is not nought makes its call one material longer, and as many groups
+wide as those rays fill, if no other of that call fills more. A program of ours goes through the same counts beside it, and each call is held to as many materials as have rays, and to the groups the most rays of
+one fill. So a call that was made of these counts is never cut by this, at any size of the picture, and a y that was left from another frame is. Which call a material belongs to is not asked. Where the
+counts are not there the limits by time are all there is. All calls of a table together are for exactly the materials that were hit: a table where that is not so is counted (`of other materials than
+were hit` in the line `recorded` and in the report on a lost card), and not cut for it. It is one more read of 64 KiB for each table.
+
+None of this asks for a wait of its own where the engine has two: behind the program that makes the calls it runs one that writes the counts, then others that use them, and only then the first call.
+The calls are held behind the first of these waits, beside that next program, which touches nothing of them, and the second wait serves both. The order is looked at in each frame: where a wait is
+missing, or something else comes there, ours is laid (`with N waits the engine did not ask for` in the line `recorded`). An earlier form with a wait of its own in front took 0.19 to 0.25 ms of a frame
+of 20 to 25 ms on an RTX 3090, that wait in it. This one takes
+0.025 ms of a frame of 19.7 ms there (0.024 to 0.027 with 95 %), nearly all of it the counting, in what rays hit and the programs on those calls. The frame was 0.06 ms
+longer (0.01 to 0.1), all of the card's work 0.02 ms, which may be none. (30 pairs of stretches with it off and on, one place, by day, dry, the world standing still.)
+
+The first call of a game that was held stands in the log with how many groups it asked for and how many it got (`a call the card makes of what rays hit was held`), then with the program it was for; the line `recorded` has how many tables were looked at and how many of them were cut. The report on a lost card has for how many tables a cut was recorded, how many were cut, and the first
+cut: such a card has no frame more for the log. The card's count may be lost with it, and the report says so: no cut there is no proof that there was none. `LEONIDA_NATIVE_HITS_CUT=0`: the calls stay as they are.
+
 ## Light the player leaves out
 
 `light.rs`. Some of the engine's passes are known by the sums of their programs, and a draw or dispatch with one is not recorded while the player wants it so:
@@ -1739,6 +1781,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_DETAIL_POINTS=0` | the list of points a car's detail goes by grows without end while the game is paused, and past 35 the function that reads it writes over its own way back (the usual engine's fix; in place before `LEONIDA_NATIVE_FAST_SIM=1`, which leaves that function out in most frames for cars that stand) |
 | `LEONIDA_PHOTO_FLASH=0` | the phone's photo is taken so many frames after the press, with the shutter's white still over it at a high frame rate (the usual engine's fix) |
 | `LEONIDA_SCRIPT_RATE=0` | with no limit of the frame rate the game's scripts are told 1,000 frames a second, and wait too long by it (the usual engine's fix) |
+| `LEONIDA_NATIVE_HITS_CUT=0` | the calls made of what rays hit stay as the engine's program made them; by itself they are held to what a card does in time (`hits.rs`) |
 | `LEONIDA_NATIVE_PARTICLES_BOUND=0` | the program of the screen's particles (`186de5778eb555c8`) is dispatched with whatever count the engine has, not with 65,535 groups along an axis at the most and none past 2^20 (`runaway.rs`; dispatches whose numbers the card reads are the engine's either way) |
 | `LEONIDA_NATIVE_LAMP_SHADOWS=0` | with "Ray-traced local shadows" above Low the pack's own seven programs of the lamps' shadows run, as they did: the lighting reads the root of the visibility (`renewed.rs`, "The lamps' shadows") |
 | `LEONIDA_NATIVE_RR_SCREEN_RAYS=0` | with Ray Reconstruction, mirrored rays do not look at the picture first, and what they hit is not lit as the picture is, as it was: a lit sign is missing in the puddle before it (`rr/filters.rs`) |
