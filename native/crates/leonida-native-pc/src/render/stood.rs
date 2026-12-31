@@ -12,7 +12,7 @@
 //! beside each other, and any of them may be the one the card stands at: the report says how many they are. It says "most likely", for
 //! Direct3D promises of such a number only that it is written "after all preceding commands in the command stream have started" (Microsoft's page on
 //! `D3D12_WRITEBUFFERIMMEDIATE_MODE`, `MARKER_IN`); that the front end stops at a wait is how cards are built. (The card could say itself what is done, by one
-//! more number a piece. Measured on an RTX 3090 that costs it 0.2 to 0.3 us each.) Which of a list's programs were in use for the first time is told as
+//! more number a piece. Measured on an RTX 3090 that second number costs it 0.2 to 0.3 us each, behind a wait.) Which of a list's programs were in use for the first time is told as
 //! well: the one that all losses of a kind have in common was, each time.
 //! (`LEONIDA_NATIVE_CARD_MARKS=0`: nothing is written. As the usual engine's marks are, `leonida-gpu` `standing.rs`.)
 use std::collections::HashMap;
@@ -384,15 +384,17 @@ impl Marks {
             n => known.get((n - FIRST) as usize).map_or_else(|| format!("program {n}"), |k| k.name.clone()),
         };
         let mut stood = Vec::new();
-        let (mut done, mut not_begun) = (0, 0);
+        let (mut done, mut waits) = (0, Vec::new());
         for (i, s) in sent.iter().enumerate().filter_map(|(i, s)| Some((i, s.as_ref()?))) {
             match (self.word(i, BEGUN) == s.number, self.word(i, ENDED) == s.number) {
                 (_, true) => done += 1,
                 (true, false) => stood.push((s, self.word(i, PROGRAM), self.word(i, STEP))),
-                (false, false) => not_begun += 1,
+                (false, false) => waits.push(s),
             }
         }
+        let not_begun = waits.len();
         stood.sort_by_key(|(s, ..)| s.number);
+        waits.sort_by_key(|s| s.number);
         let mut text = format!("; of the lists it had, the card had finished {done}, begun and not finished {}, and not begun {not_begun}", stood.len());
         let unmarked = self.unmarked.load(Relaxed);
         if stood.is_empty() && not_begun == 0 {
@@ -421,8 +423,38 @@ impl Marks {
             }
             let _ = write!(text, "; {far}{}", steps::told(&s.steps, *step));
         }
-        text
+        text + &not_yet(&waits, known, name)
     }
+}
+
+/// So many programs of lists that were not begun are named at the most.
+const NOT_YET: usize = 40;
+
+/// Of the lists that were not begun, `waits`, in the order they were recorded: what is in the first, and which programs no list before had. A driver may have to do with
+/// a program as a list with it is given to a queue for the first time.
+fn not_yet(waits: &[&Sent], known: &[Known], name: impl Fn(u32) -> String) -> String {
+    let Some(first) = waits.first() else { return String::new() };
+    let some = |all: Vec<String>| {
+        let more = all.len().saturating_sub(NOT_YET);
+        all.into_iter().take(NOT_YET).collect::<Vec<_>>().join(", ") + &if more == 0 { String::new() } else { format!(" and {more} more") }
+    };
+    let mut its: Vec<u32> = Vec::new();
+    for n in first.programs.iter().map(|n| n & !WAITED) {
+        if !its.contains(&n) {
+            its.push(n);
+        }
+    }
+    let queue = if first.queue == D3D12_COMMAND_LIST_TYPE_COMPUTE { "compute" } else { "graphics" };
+    let mut text = format!("; the first list not begun, by the order they were recorded, is {} ({queue} queue), with: {}", first.number, some(its.into_iter().map(&name).collect()));
+    let is_new = |n: u32, list: u32| n >= FIRST && known.get((n - FIRST) as usize).is_some_and(|k| k.first == list);
+    let mut new: Vec<(u32, u32)> = waits.iter().flat_map(|s| s.programs.iter().map(|n| (s.number, n & !WAITED))).filter(|&(list, n)| is_new(n, list)).collect();
+    new.sort_unstable();
+    new.dedup();
+    let _ = write!(text, "; in lists not begun and in none recorded before: {} programs", new.len());
+    if !new.is_empty() {
+        let _ = write!(text, ": {}", some(new.into_iter().map(|(list, n)| format!("{} (list {list})", name(n))).collect()));
+    }
+    text
 }
 
 fn writes(open: &Open, which: usize, number: u32, mode: D3D12_WRITEBUFFERIMMEDIATE_MODE) {
@@ -927,12 +959,23 @@ pub(crate) mod tests {
                 is_next(l, true);
                 assert_eq!(l.stood.programs, [old, 2, new].map(|n| n | WAITED));
             } else {
+                if i == 2 {
+                    let new = number(l, || "cs 7777777788888888".into());
+                    goes_on(l, new);
+                    is_next(l, true);
+                }
                 ends(l);
             }
             marks.sent(l);
             // SAFETY: the list is ours and complete.
             unsafe { l.list.Close() }.unwrap();
         }
+        // (What waits is told of last: the third list, all that is in it, and what no list before it had.)
+        let third = all[2].1.stood.number;
+        let waits = format!(
+            "; the first list not begun, by the order they were recorded, is {third} (graphics queue), with: cs 1111111122222222, copies, cs 7777777788888888; in lists not begun and in none recorded before: 1 programs: \
+             cs 7777777788888888 (list {third})"
+        );
         all[..2].iter().for_each(|(_, l)| gpu.execute(&l.list));
         let told = marks.told();
         assert!(told.starts_with("; of the lists it had, the card had finished 1, begun and not finished 1, and not begun 1; list "), "{told}");
@@ -955,7 +998,7 @@ pub(crate) mod tests {
                   3 of its 3 pieces of work begun, 2 of them done before the last wait: it was most likely at the last one, else at a wait or a copy of ours at the end \
                   of the list; \
                   the last first: ms 3333333344444444 with ps 5555555566666666, copies, cs 1111111122222222";
-        assert!(told.ends_with(at), "{told}");
+        assert!(told.ends_with(&format!("{at}{waits}")), "{told}");
         // Recorded again, what the card wrote for the time before counts no more.
         let (memory, l) = &mut all[1];
         // SAFETY: the card is through with both.
@@ -969,7 +1012,7 @@ pub(crate) mod tests {
         // In none of them: that alone does not say that it waits in front of one.
         let in_none = "; of the lists it had, the card had finished 1, begun and not finished 0, and not begun 2: it is in none of them. Those not begun may \
                        wait behind something, or no queue was given them yet; or the card is at work of another kind, told of behind this, or at some that has no marks at all";
-        assert_eq!(marks.told(), in_none);
+        assert_eq!(marks.told(), format!("{in_none}{waits}"));
         all[1..].iter().for_each(|(_, l)| gpu.execute(&l.list));
         assert_eq!(marks.told(), "; of the lists it had, the card had finished 3, begun and not finished 0, and not begun 0: it was not at our work");
         assert!(gpu.complaints().is_empty());

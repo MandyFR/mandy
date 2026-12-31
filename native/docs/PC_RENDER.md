@@ -1574,6 +1574,8 @@ called by the file it began in (never its folder). No thread is stopped for it, 
   why. "Most likely at the last one" means that it waited for all before it, so that this was done; "or at one of the 5 before it",
   that those ran beside it and any of the six can be the one. (Reports from before 12-30 name the last one alone, and their mark stood in front of the
   barriers: what they name may never have run, and the work before it is as likely.)
+  Of lists that were not begun it names the first by the order they were recorded, with all that is in it, and the programs no list recorded before had, forty of each at the most: a driver may have to do with a program as a list
+  with it is given to a queue for the first time.
   A game that has stood still for half a minute says the same, though its card may well be
   there. So does the log once a card has stood for three seconds (`standing.rs`): it was given work, and none of the engine's five queues comes further. (Those for textures, mappings and copies are
   not looked at for that.) The line begins with `THE CARD STANDS` and says to which signal each queue has come; the next says for what it waits. It is written once a minute at the most, or when the card has stood for ten, and
@@ -1608,9 +1610,9 @@ called by the file it began in (never its folder). No thread is stopped for it, 
   came: its queues had come to signal 130 of 435". Windows cuts all queues off at once, so of a lost card a list "BEGUN AND NOT FINISHED" may only have been under
   way; of one that is still there after half a minute it is where it stands. (The word of a wait is compared with the memory then, which has what the processor wrote; what another queue was to write may be on its way.)
 * **The end is put off on Intel's cards while the card has begun nothing** (`put_off.rs`). The engine ends itself when no frame got anywhere for 30 s. Of the reports of Arc A750s that stood still
-  with rays on, four had no list begun, and in all of them the driver's own threads were at work in its compiler half a minute after the last picture; whether the one is for the other nobody has
+  with rays on, five had no list begun, and in all of them the driver's own threads were at work in its compiler half a minute after the last picture; whether the one is for the other nobody has
   seen. So where a card of Intel's has stood for 15 s with work, is still there and has no list begun, the engine is told that it gets on: for three minutes in one start at the most, whether it
-  stands as the world comes or later. The engine then counts its half minute anew. The log says every ten seconds how far the queues are, how much each of the driver's threads worked, and how large the files are in which finished code is kept; the window's
+  stands as the world comes or later. The engine then counts its half minute anew. The log says every ten seconds how far the queues are, how much each of the driver's threads worked, and how much finished code is kept by Windows and Intel's driver and when it last grew; the window's
   title asks the player to wait. With a list begun and not finished, one without programs of the game's among them, or where every queue with work waits for a word the game has yet to write, or
   where either is not known, nothing is put off, and the game ends after 30 s as before. Nobody has seen an Arc go on after that.
 * **What nobody bound** gets 1 MiB of noughts, by an address alone, which has no end for the card (on Intel's cards 4 GiB of addresses without memory). A program that reads a root view of the
