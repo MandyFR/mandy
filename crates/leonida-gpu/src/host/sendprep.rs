@@ -667,7 +667,8 @@ impl Drop for Clear {
 /// caller sends them as before), else they are sent here.
 pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool {
     let m = mode();
-    if m == OFF {
+    // (One with a draw that runs alone is parted where it is sent.)
+    if m == OFF || crate::firstalone::any() {
         return false;
     }
     line_due();

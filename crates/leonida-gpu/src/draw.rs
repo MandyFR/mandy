@@ -579,6 +579,8 @@ pub(crate) struct State {
     quad_bits: u32,
     /// The draw being prepared is an empty one ([`State::binds_ahead`]).
     ahead: bool,
+    /// The first draw with a program that runs alone on the card (`crate::firstalone`).
+    pub(crate) alone: crate::firstalone::Recording,
     /// Diagnostics: a quad sample mask not all enabled was set and no draw has
     /// used it yet.
     #[cfg(feature = "diagnostics")]
@@ -3527,6 +3529,7 @@ impl State {
             quad_classed,
             quad_bits,
             ahead,
+            alone,
             #[cfg(feature = "diagnostics")]
             quad_unused,
             #[cfg(feature = "diagnostics")]
@@ -3614,6 +3617,7 @@ impl State {
         *quad_classed = None;
         *quad_bits = 0;
         *ahead = false;
+        alone.clear();
         #[cfg(feature = "diagnostics")]
         {
             *quad_unused = false;
@@ -4915,6 +4919,11 @@ impl State {
             once!("rectangle pipeline: drawn with another topology");
         }
         let p = self.quad_pipeline(p);
+        // (No draw is recorded where it asks for a host list of its own: `crate::list` makes it again there. An indirect one
+        // has brought its arguments up to date by then, and does so again in that list, before it.)
+        if !self.alone.goes(p) {
+            return false;
+        }
         if !self.bind(list, p, false) {
             return false;
         }
@@ -4929,6 +4938,7 @@ impl State {
             (&self.target_handles, self.depth_handle).hash(&mut key);
             crate::barriers::drawn(list, key.finish());
         }
+        self.alone.prepared(p, self.ahead);
         true
     }
 
@@ -7507,6 +7517,9 @@ impl State {
                     true
                 }
             };
+        if self.alone.asks() {
+            return;
+        }
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -9972,6 +9985,9 @@ impl State {
             DISPATCH => self.bind(list, p, true),
             _ => false,
         };
+        if self.alone.asks() {
+            return false;
+        }
         if !ran {
             why("prepare failed");
             if kind == DISPATCH {
@@ -11099,7 +11115,7 @@ mod fixed_state_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A placed texture's slot settled in a list stands for its reads there
@@ -11115,7 +11131,7 @@ mod tests {
 
     /// A made-up mesh pipeline of the programs `hashes`, one sample. Its objects are fences of the software device, which a
     /// list that notes its calls is given; none without one.
-    fn made_up(hashes: &[&str]) -> Option<HostPipeline> {
+    pub(crate) fn made_up(hashes: &[&str]) -> Option<HostPipeline> {
         use crate::pipeline::host::{Plan, Stage};
         use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Fence, ID3D12PipelineState, ID3D12RootSignature};
         let gpu = crate::rr::software::warp()?;
@@ -11169,6 +11185,7 @@ mod tests {
             exposure: None,
             glass_rays: false,
             first_bind: Default::default(),
+            first_alone: Default::default(),
             card_name: Default::default(),
         })
     }

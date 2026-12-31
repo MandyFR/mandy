@@ -745,6 +745,12 @@ pub(crate) fn stage_forms(
     (first_form, pixel.map(|_| pixel_form))
 }
 
+/// For tests: an empty translation of a program of stage `stage`, which reads and stores nothing.
+#[cfg(test)]
+pub(super) fn empty_translation(stage: leonida_shader::HwStage) -> Translated {
+    tests::translated_as(stage, false, false)
+}
+
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
         self.shader.translation(self.form).expect("host pipelines are made from translated shaders")
@@ -796,6 +802,8 @@ pub(crate) struct HostPipeline {
     pub(crate) glass_rays: bool,
     /// Whether a thread has bound it yet ([`super::first_bind`]).
     pub(crate) first_bind: super::first_bind::FirstBind,
+    /// Whether a draw with it has run alone on the card, where the first is to ([`crate::firstalone`]).
+    pub(crate) first_alone: crate::firstalone::First,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
@@ -1176,6 +1184,7 @@ impl HostPipeline {
                 exposure: bound.first().and_then(|s| crate::barriers::exposure::step(&s.shader.hash)),
                 glass_rays: bound.first().is_some_and(|s| crate::glasspanes::chooses(&s.shader.hash)),
                 first_bind: Default::default(),
+                first_alone: Default::default(),
                 mesh: false,
                 pso,
                 root,
@@ -1240,6 +1249,7 @@ impl HostPipeline {
                 exposure: None,
                 glass_rays: false,
                 first_bind: Default::default(),
+                first_alone: Default::default(),
                 mesh: true,
                 pso,
                 root,
@@ -1372,6 +1382,7 @@ impl HostPipeline {
             exposure: None,
             glass_rays: false,
             first_bind: Default::default(),
+            first_alone: Default::default(),
             mesh: false,
             pso,
             root,
