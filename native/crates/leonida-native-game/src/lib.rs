@@ -35,6 +35,10 @@ pub struct KnownBuild {
     /// What else DLSS Ray Reconstruction wants of the reflections: none of screen space, nothing of earlier frames. Each is one instruction inside eight
     /// bytes on their own size, so it can be written while the title runs.
     pub raw_reflections: &'static [CodePatch],
+    /// A float, how many frames the title takes to trust the screen again once nothing of earlier frames is left: of the points that rays of the scene hit
+    /// and the screen shows, it lights as the picture is the share `min(frames since, this) / this`. It reads it at every frame, and writes it with its
+    /// settings. ([`TRUST_AT_ONCE`])
+    pub screen_trust: usize,
     /// And a ray for each pixel: numbers of its presets, for the whole run.
     pub full_reflections: &'static [CodePatch],
 }
@@ -60,6 +64,11 @@ pub struct Place {
 /// Three numbers of a reflections preset: one ray for four pixels, and one for each.
 const HALF_GRID: &[u8] = &[1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
 const FULL_GRID: &[u8] = &[0; 12];
+
+/// In [`KnownBuild::screen_trust`]: every such point at every frame (`min(0, -1) / -1` is 1).
+pub const TRUST_AT_ONCE: f32 = -1.0;
+/// Which of [`KnownBuild::raw_reflections`] leaves out what the screen shows.
+pub const NOT_ON_SCREEN: &str = "reflections: none of screen space";
 
 /// Builds for which we have checked denoiser offsets.
 pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
@@ -125,13 +134,14 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             write: &[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00],
         },
         CodePatch {
-            name: "reflections: none of screen space",
+            name: NOT_ON_SCREEN,
             rva: 0x359_2879,
             expect: &[0x0f, 0x93, 0xc0],
             // xor rax, rax: one instruction, as what it replaces is (the engine sets its flags anew right behind).
             write: &[0x48, 0x31, 0xc0],
         },
     ],
+    screen_trust: 0x6b4_e004,
     full_reflections: &[
         CodePatch { name: "reflections: a ray for each pixel", rva: 0x6b4_d780, expect: HALF_GRID, write: FULL_GRID },
         CodePatch { name: "reflections: a ray for each pixel (second)", rva: 0x6b4_d880, expect: HALF_GRID, write: FULL_GRID },
