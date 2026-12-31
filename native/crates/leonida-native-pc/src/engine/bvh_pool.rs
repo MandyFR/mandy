@@ -10,9 +10,10 @@
 //!
 //! The structures the engine builds itself may take 250 MiB at Low, and at Medium with the smaller console's settings, and 500 on the larger console. One
 //! that finds no room is left out of the frame, given back and asked for again in the next: in a crowd as many as a frame may have are built anew in every
-//! frame, and the picture waits for them. Such a card gets the 500 as well, under the same condition as the corners. It is a limit: memory comes behind the
-//! pieces as they are dealt out, but more of them do stay on the card then, so a card that is full already keeps 250.
-//! `LEONIDA_NATIVE_BVH_LOW_ROOM=0` keeps the engine's. (origin: NOTICE.md)
+//! frame, and the picture waits for them. With `LEONIDA_NATIVE_BVH_LOW_ROOM=1` such a card gets the 500 as well, under the same condition as the corners. It
+//! is a limit: memory comes behind the pieces as they are dealt out, but more of them do stay on the card then, so a card that is full already keeps 250
+//! (asked as the quality is set, as a rule at the start: one that fills up later has the 500). Off by default: nobody has measured yet what it gains and
+//! costs. (origin: NOTICE.md)
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -79,6 +80,14 @@ const BYTES_GUARDS: &[(usize, &[u8])] = &[
     (0x0325_e7e1, &[0xb8, 0x00, 0x00, 0xa0, 0x0f, 0xb9, 0x00, 0x00, 0x40, 0x1f]),
     (0x00bf_b46b, &[0x48, 0x8b, 0x35, 0x6e, 0x53, 0x82, 0x07]),
 ];
+
+const CORNERS_SWITCH: &str = "LEONIDA_NATIVE_BVH_LOW_CORNERS";
+const BYTES_SWITCH: &str = "LEONIDA_NATIVE_BVH_LOW_ROOM";
+
+/// Whether there is to be more room for corners, which is on by itself, and for the structures' bytes, which somebody has to ask for.
+fn asked() -> [bool; 2] {
+    [super::enabled(CORNERS_SWITCH), leonida_native_core::switch::on(BYTES_SWITCH)]
+}
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 /// Which of the two rooms are asked for on such a card.
@@ -211,8 +220,7 @@ unsafe extern "system" fn size_structures(tier: u32) {
 /// The title is mapped at base, hash verified, before startup.
 pub(super) unsafe fn install(hash: &str, base: usize, card_bytes: u64) {
     let large = eligible(card_bytes, super::enabled("LEONIDA_NATIVE_BVH_LARGE_POOL"));
-    let more = |name| small(card_bytes, super::enabled(name));
-    let (more_corners, more_bytes) = (more("LEONIDA_NATIVE_BVH_LOW_CORNERS"), more("LEONIDA_NATIVE_BVH_LOW_ROOM"));
+    let [more_corners, more_bytes] = asked().map(|asked| small(card_bytes, asked));
     let small = more_corners || more_bytes;
     if hash != image::BUILD || base == 0 || !(large || small) {
         return;
@@ -250,6 +258,13 @@ pub(super) unsafe fn install(hash: &str, base: usize, card_bytes: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// By what the variables say where this runs: without them the corners have their room and the structures' bytes do not.
+    #[test]
+    fn only_the_corners_get_more_room_until_somebody_asks() {
+        let says = |name, unset| std::env::var(name).map_or(unset, |v| v != "0");
+        assert_eq!(asked(), [says(CORNERS_SWITCH, true), says(BYTES_SWITCH, false)]);
+    }
 
     #[test]
     fn low_gets_mediums_room_for_corners_only_where_the_card_has_it() {
