@@ -405,6 +405,12 @@ impl Submission {
         self.signals.told(address, value, &self.mapper);
     }
 
+    /// How far each queue is, and of how many signals (`None`: a thread is just handing it work). Nobody is waited for.
+    pub(super) fn far(&self) -> [super::standing::Far; QUEUES] {
+        // SAFETY: plain queries.
+        std::array::from_fn(|which| (unsafe { self.cards[which].done.GetCompletedValue() }, soon(&self.cards[which].going).map(|g| g.signalled)))
+    }
+
     /// For a game that stands still: to how many of its signals each queue has come, what it waits for, and whether the card is there. (Nobody is waited for:
     /// whoever stands still may have a lock of ours.)
     pub(crate) fn how_far(&self) -> String {

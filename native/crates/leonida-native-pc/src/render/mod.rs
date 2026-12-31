@@ -154,6 +154,7 @@ pub(crate) mod slow;
 pub(crate) mod smooth;
 pub(crate) mod space;
 mod stale;
+mod standing;
 mod start;
 mod stock;
 mod stood;

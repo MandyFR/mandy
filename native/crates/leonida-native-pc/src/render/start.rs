@@ -238,6 +238,8 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         thread("pc-landed".into(), Box::new(move || l.work()))?;
         let l = lists.clone();
         thread("pc-lists".into(), Box::new(move || l.make_ready()))?;
+        let l = lists.clone();
+        thread("pc-stands".into(), Box::new(move || super::standing::work(&l)))?;
     }
     {
         let (r, mapper) = (r.clone(), r.space.mapper().clone());

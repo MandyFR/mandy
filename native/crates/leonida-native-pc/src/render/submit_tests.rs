@@ -155,6 +155,30 @@ fn how_far_the_card_has_come_can_be_said() {
     b.quiet();
 }
 
+/// What the log's watch on a standing card asks ([`super::super::standing`]): also of a queue that somebody has.
+#[test]
+fn how_far_each_queue_is_and_of_how_many_signals() {
+    let Some(b) = Bench::new() else { return };
+    let done: [Arc<Word>; 2] = Default::default();
+    b.s.go(0, vec![b.copy(false, 0, 1)]);
+    b.s.signal(0, &done[0], 1);
+    b.until("the batch", || done[0].now() == 1);
+    let never = AtomicU64::new(0);
+    b.s.go(1, vec![Order::Wait { address: never.as_ptr() as u64, value: 1 }, b.copy(true, 0, 1)]);
+    b.s.signal(1, &done[1], 1);
+    let stands = b.s.far();
+    let held = lock(&b.s.cards[1].going);
+    let handed = std::thread::scope(|s| s.spawn(|| b.s.far()).join().unwrap());
+    drop(held);
+    b.s.told(never.as_ptr() as u64, 1);
+    b.until("the dispatches' batch", || done[1].now() == 1);
+    let rest = (0, Some(0));
+    assert_eq!(stands, [(1, Some(1)), (0, Some(1)), rest, rest, rest]);
+    assert_eq!(handed, [(1, Some(1)), (0, None), rest, rest, rest]);
+    assert_eq!(b.s.far(), [(1, Some(1)), (1, Some(1)), rest, rest, rest]);
+    b.quiet();
+}
+
 /// Windows ends most cards that stand inside a list after a moment. One that is there after half a minute may wait for a word: which, and who has it to write.
 #[test]
 fn a_queue_that_stands_says_for_what() {
