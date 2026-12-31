@@ -234,6 +234,25 @@ each, 10 to 15 s once the world was there:
 | Series S | 1728x1080 | 3456x2160 | 22.0 to 22.9 |
 | Series X | 1152x720 | 2304x1440 | 28.8 to 30.1 |
 
+**What the upscaler's mode and the rays cost.** Measured on 30 December 2026 on the same Mac, shown at 2304x1440, no pictures generated, no limit of the frame rate, a street with its
+people and cars, day / night; the mean of two starts for Series X, one start each for Series S. Frames a second:
+
+| console | rays | Quality (1536x960) | Balanced (1336x832) | Performance (1152x720) | the card's memory |
+|---|---|---|---|---|---|
+| Series X | on | 28.7 / 25.6 | 31.2 / 27.7 | 34.2 / 30.6 | 11 to 12.5 GB |
+| Series X | off | 30.2 / 27.2 | 32.2 / 29.3 | 34.7 / 32.3 | 9 to 10.5 GB |
+| Series S | on | 28.7 / 25.5 | 29.3 / 27.2 | 32.4 / 29.2 | 11 to 12 GB |
+| Series S | off | 29.7 / 28.0 | 33.2 / 29.7 | 36.1 / 33.3 | 8.4 to 9.4 GB |
+
+Performance alone keeps about 30 at night, and is what a Mac begins with. How many people and cars there are differs from start to start, and with them the draws of a frame (5,000 to
+11,000 in this street), so a few frames between two rows say nothing.
+
+**Where the time of a frame goes.** The street at night without people and cars, Series X, Quality, rays on, a still camera, 31 December 2026: the card works 36 ms for a frame, and is what
+limits it. By Apple's own trace (`xctrace`, "Metal System Trace") programs of dispatches take 21 to 22 ms of it, alone on the card for most of that, pixels 9 and vertices 3.4. There is no one
+program to blame: some thousand of them run, and the ten longest take 5 ms together. Between dispatches the card has nothing to run for 3.4 ms at the most. Left out in turn during one run,
+the pass into six targets gave back 2.0 ms, the shadows of 16 bits 1.5, the eight programs that trace rays 2.6. Barriers that name who waits for whom gave nothing that could be told from
+chance (0.2 ms at the most, day and night).
+
 ## Two addresses of one memory
 
 What the card wrote at one of its addresses it does not see at another address of the same memory. A program of our own wrote bytes in one dispatch and read them in the next, by two
