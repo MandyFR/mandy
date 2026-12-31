@@ -339,7 +339,7 @@ impl Programs {
             return None;
         }
         let began = Instant::now();
-        let there = !self.wait.is_zero() && made.wait(self.wait).is_some();
+        let there = !self.wait.is_zero() && super::driver_aside::while_waiting(self.wait, |most| made.wait(most).is_some());
         self.counts.waited_us.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         slow::spent(On::Programs, began.elapsed());
         if !there {
