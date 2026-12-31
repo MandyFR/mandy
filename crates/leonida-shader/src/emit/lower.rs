@@ -630,6 +630,8 @@ struct Lower<'a> {
     within_limit: Option<V>,
     /// The buffer atomic at hand is one its wave may make together, if it adds ([`joined_adds`]).
     adds_together: bool,
+    /// The high half of a product is made without a 64-bit number ([`super::halved_products`]).
+    halved_products: bool,
     // option-only: end
     s: Shader,
     x: &'a Parts<'a>,
@@ -5005,6 +5007,7 @@ impl<'a> Lower<'a> {
             lifted_limit: super::lifted_limits::of_this_program(p),
             within_limit: None,
             adds_together: false,
+            halved_products: super::halved_products::of_this_program(),
             // option-only: end
             s,
             x,
@@ -7701,6 +7704,11 @@ impl<'a> Lower<'a> {
 
     /// The high dword of a 32 × 32-bit product.
     fn mul_hi(&mut self, a: V, b: V, signed: bool) -> V {
+        // option-only: begin
+        if self.halved_products && !signed {
+            return super::halved_products::high(&mut self.s.m, self.cur, a, b);
+        }
+        // option-only: end
         let c = self.cur;
         let i64t = self.s.m.int(64);
         let ext = if signed { Cast::SExt } else { Cast::ZExt };
