@@ -152,6 +152,27 @@ fn an_address_among_the_structures_is_named() {
     assert!(said(at).ends_with(unseen), "{}", said(at));
 }
 
+/// An instance may still name what was given back: no structure of geometry lies there any more, once lists on their way can not need it either. (One of
+/// instances in its place is none.)
+#[test]
+fn what_an_instance_names_may_be_anothers() {
+    let Some((_gpu, r)) = rays().filter(|_| nobody_asked()) else { return };
+    let built = |at, top| r.built(at, Built { flags: 0, sum: 0, small: false, top }, 0, false, &mut Vec::new());
+    let at = r.take(5000).unwrap();
+    assert!(r.is_anothers(at), "nothing was built there yet");
+    built(at, false);
+    assert!(!r.is_anothers(at));
+    r.given_back(at, "");
+    assert!(!r.is_anothers(at), "still whole");
+    (0..=super::super::field::FRAMES).for_each(|_| r.frame());
+    assert!(r.is_anothers(at), "nobody's");
+    assert_eq!(r.take(5000), Some(at));
+    built(at, true);
+    assert!(r.is_anothers(at), "one of instances");
+    r.given_back(at, "");
+    assert!(r.is_anothers(at), "and it was one");
+}
+
 /// The engine's cubes and quads take their memory through a function that ends the game if it gets no address.
 #[test]
 fn with_ray_tracing_off_only_who_can_go_on_without_memory_gets_none() {
