@@ -111,7 +111,7 @@ counts. Unlimited unless the player chooses.
 for the same number of them: it goes after the refresh it is due after, and is seen at the next. One that comes up to a refresh later is seen as soon, and
 the next is counted from the same place. `auto` looks at how fast frames come while none is held (96 of them): if four of five come within a whole number of
 refreshes, and holding all that come sooner makes them take less than 12 % longer, they are held for it; else they are shown as they come, and `frame_pacer`
-does its part. At 144 Hz 51 frames a second become 48, and 44 stay. They are let go when more than a quarter of them is late, and when the card needs 15 %
+does its part. At 144 Hz 51 frames a second become 48, and 44 stay. They are let go when more than a quarter of them is late, and (not on Intel's cards, where nobody measures it) when the card needs 15 %
 less than the time it is given (`work.rs`): then 32 frames are looked at, and if they come no faster, the processor is the limit, and it is tried less and
 less often, every 768 frames at the least. Without that, too, it is seen now and then what the PC can do by now. More frames than the screen shows are held
 at one for each refresh, and let go only for being late: with `auto` there are never more than the screen shows. It holds no frame longer than 60 ms, so at
@@ -1606,12 +1606,19 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 
 * Every `LEONIDA_NATIVE_RENDER_EVERY` frames (300) each part writes a line of counts. What was refused, and why, is in the first and the last line.
 * F3 and F1 say how busy the card is: the driver's word, or how much of a usual frame the graphics queue worked on our lists (`work.rs`),
-  whichever is more. A pause makes the driver's far too little. Lists have that clock only while one of these is open.
+  whichever is more. A pause makes the driver's far too little. Lists have that clock only while one of these is open, and for three seconds after each of
+  the log's regular lines.
 * `LEONIDA_NATIVE_RENDER_TIMES=1`: the card's own time for each program, target and kind of work (`clock.rs`); `=2` names more. Without it eight frames of every
   3,600 are looked at, and the log says "the card's time per frame over 8 frames": a session that gets slower can be held against its own beginning.
   Eight are looked at as well once 20 in a row took 150 ms or more (or five a second or more), at most every five minutes: at half a frame a second the
   3,600th never came.
   `=0`: never.
+  **On Intel's cards with Intel's driver neither this nor the clock of the line above begins by itself**, only with `=1` or `=2`, or with `=auto` as on all other cards; the log says so.
+  Four reports of a lost Arc B580, one of an Arc 140V and three of an A750 that stood still end in the same way: all else in the list the card was in was done, and it was, or most likely was, at these
+  timestamps or at reading them back. Why is not known, and this mends no fault that was found: every timestamp that is read back is written in the same list, with ray tracing off an A750 ran for
+  570 s with both, it stood five times more in none of our lists (once for certain without them), a B580 was lost with no list of the game's begun, and one drove for long with rays and both of these, generated pictures off. What these cards lose by it: F3
+  and F1 say that how busy the card is, is not measured (only NVIDIA's driver is asked for that); `pace` on `auto` does not learn how long the card works for a frame, so a lower rate is held on to for longer after a scene has become lighter; the advisor (`perf_alerts` 2) does not say that the card or the processor holds the frames; the log has no line of the card's
+  time; and "Crawling" (`crawl.rs`), which lives off the same looks, writes no note. What the game itself asks of its card's clock, and the times of generated pictures (`even.rs`), stay.
 * "the card worked 28.3 ms for a frame" in the regular lines (`work.rs`): with a limit of the frame rate, a card that needs longer and longer shows in nothing else.
 * `shot` also writes `<shot>-list.txt`: each draw and dispatch with its programs and what was bound, the order the lists ran in (`RAN`) and what was
   left out (`LEFT OUT`). `t2.5=` is entry 5 of the table in slot 2; `n2.5=` one a program takes by its number alone.
@@ -1892,7 +1899,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_WRITTEN_PARTS=0`, `=check` | large buffers the engine fills in part only are copied whole at each unlock, as they were; or it is looked at whether anything had changed behind what was copied, and the `buffers:` line says how often (`written.rs`) |
 | `LEONIDA_NATIVE_LISTS_NEAR=0` | a list in the title's own memory that a vertex program reads itself, by an address the title sets, is read over the bus, and not copied to the card before the draw (`transfer.rs`, `list_near`: the lights of the city at night are 25 such lists; 0.21 ms a frame less, give or take 0.11, where this is from, on an RTX 5080) |
 | `LEONIDA_NATIVE_RENDER_RINGS=0` | the bounds of the particles' emitters stay in the title's memory, across the bus, as they were; without this they are the card's own and come back by a copy (`rings.rs`) |
-| `LEONIDA_NATIVE_RENDER_TIMES=1`, `=2`, `=0` | the card's clock for all frames, or for none (else a few of every 3,600) |
+| `LEONIDA_NATIVE_RENDER_TIMES=1`, `=2`, `=0`, `=auto` | the card's clock for all frames, or for none; `=auto`: on Intel's cards as on all others (else a few of every 3,600, and on Intel's none) |
 | `LEONIDA_NATIVE_RENDER_TIMES_NAMED=<n>` | how many kinds of work it names (36, and 14 kinds of draws) |
 | `LEONIDA_NATIVE_RENDER_TOP_BUILD=1` | a trial: structures of instances are built as the engine asks (fast to build), not to be traced fast |
 | `LEONIDA_NATIVE_INSIDE_AS_RX7000=0` | a Radeon 740M to 890M or 8000S inside a processor is not spared what an RX 7000 is (thin cables drawn wider, plants thrown up all at once, a question asked in every round of a loop), and has the shaders of the newer cards |
