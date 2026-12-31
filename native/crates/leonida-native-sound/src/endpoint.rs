@@ -71,6 +71,22 @@ unsafe fn begin_with(engines: Begin, this: *mut c_void, output: *mut c_void, wor
     guard((), || rich_again(named));
     let there = guard(None, || named.and_then(speakers));
     let worn = heard(worn, there);
+    let unsteady = lock(&BREAKS).again(Instant::now());
+    if unsteady && let Some(named) = named {
+        // SAFETY: the engine's switch.
+        let answer = unsafe { in_stereo(program::stereo_switch(), || begin(output, worn)) };
+        if yes(answer) {
+            guard((), || {
+                let (output, _) = look_at(named);
+                tracing::warn!("sound: {} broke off {OFTEN} times in a row, each time after moments: it plays in plain stereo from now on", output.name());
+                stereo_for(&output);
+            });
+            became(this, Now::Plays);
+            FAILED.store(0, Relaxed);
+            lock(&BREAKS).began(Instant::now());
+            return answer;
+        }
+    }
     let mut answer = begin(output, worn);
     if yes(answer) {
         tracing::info!("sound: plays on the output Windows names (worn on the head: {}, another than before: {})", yes(worn), yes(changed));
@@ -90,8 +106,39 @@ unsafe fn begin_with(engines: Begin, this: *mut c_void, output: *mut c_void, wor
     }
     if yes(answer) {
         FAILED.store(0, Relaxed);
+        lock(&BREAKS).began(Instant::now());
     }
     answer
+}
+
+/// An output that begins each time and breaks off after moments: the sound has a gap at each beginning, some every two seconds (a Realtek output of a
+/// player's, on Windows 10). Windows' spatial sound is what breaks off; plain stereo goes another way there.
+#[derive(Default)]
+struct Breaks {
+    began: Option<Instant>,
+    in_a_row: u32,
+}
+
+static BREAKS: Mutex<Breaks> = Mutex::new(Breaks { began: None, in_a_row: 0 });
+/// So many times in a row, none of which held for so long, are no accident.
+const OFTEN: u32 = 4;
+const HELD: Duration = Duration::from_secs(6);
+
+impl Breaks {
+    /// The engine begins again; whether what it has breaks off all the time.
+    fn again(&mut self, now: Instant) -> bool {
+        match self.began.take() {
+            Some(began) if now.duration_since(began) < HELD => self.in_a_row += 1,
+            Some(_) => self.in_a_row = 0,
+            // (It could not begin meanwhile: that is another matter, [`FAILED`].)
+            None => {}
+        }
+        self.in_a_row >= OFTEN
+    }
+
+    fn began(&mut self, now: Instant) {
+        self.began = Some(now);
+    }
 }
 
 // ---- Who tells the engine that it could begin again --------------------------------------------------------------------------------------
@@ -511,6 +558,20 @@ mod tests {
         let of = |from: u32, what: fn((bool, bool)) -> bool| (from..60).filter(|&before| what(others_too(before))).collect::<Vec<_>>();
         assert_eq!((of(PATIENCE, |it| it.0), of(PATIENCE, |it| it.1)), (vec![10, 30, 50], vec![10]));
         assert_eq!((of(0, |it| it.0), of(0, |it| it.1)), (vec![10, 30, 50], vec![10]));
+    }
+
+    #[test]
+    fn an_output_that_breaks_off_after_moments_again_and_again_is_unsteady() {
+        let start = Instant::now();
+        let play = |lasts: &[u64]| {
+            let (mut breaks, mut at) = (Breaks::default(), start);
+            assert!(!breaks.again(at), "the first time");
+            breaks.began(at);
+            lasts.iter().map(|&s| (at += Duration::from_secs(s), breaks.again(at), breaks.began(at)).1).collect::<Vec<_>>()
+        };
+        assert_eq!(play(&[2, 2, 2, 2, 2]), [false, false, false, true, true]);
+        assert_eq!(play(&[2, 2, 2, 60, 2, 2, 2]), [false; 7], "it held once");
+        assert_eq!(play(&[600, 3, 1800, 1]), [false; 4], "headphones that come and go");
     }
 
     #[test]
