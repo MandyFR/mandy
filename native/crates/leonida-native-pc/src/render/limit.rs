@@ -42,6 +42,8 @@ const OTHERS: u64 = 2 << 30;
 pub(crate) fn set_most(mib: Option<u64>) {
     let bytes = mib.unwrap_or(0) << 20;
     if MOST.swap(bytes, Relaxed) != bytes {
+        // (What it was before is no limit that fell: lowered and raised again, it would be held low for two minutes.)
+        *seen() = None;
         tracing::info!("PC renderer: the card's memory: {}", mib.map_or("as much as Windows gives".into(), |mib| format!("{mib} MiB at the most")));
     }
 }
@@ -142,14 +144,18 @@ impl Steady {
     }
 }
 
+fn seen() -> std::sync::MutexGuard<'static, Option<Steady>> {
+    static SEEN: std::sync::Mutex<Option<Steady>> = std::sync::Mutex::new(None);
+    SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// The same for the game. `LEONIDA_NATIVE_CARD_STEADY=0`: the limit as it is at the moment.
 pub(super) fn steady(room: u64) -> u64 {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    static SEEN: std::sync::Mutex<Option<Steady>> = std::sync::Mutex::new(None);
     if !*ON.get_or_init(|| std::env::var("LEONIDA_NATIVE_CARD_STEADY").map_or(true, |v| v.trim() != "0")) {
         return room;
     }
-    let mut seen = SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut seen = seen();
     let seen = seen.get_or_insert_default();
     let was = seen.low.is_some();
     let goes_by = seen.step(room, Instant::now());
@@ -274,6 +280,23 @@ mod tests {
         assert_eq!(until(6000, 1400, 2500), 5300, "anew from the second fall");
         assert_eq!(until(6000, 2500, 2700), 6000);
         assert_eq!(until(6400, 2700, 2800), 6400, "more is taken at once");
+    }
+
+    /// The player lowers the number and raises it again: that is no limit that fell.
+    #[test]
+    fn a_number_the_player_changes_is_not_held_low() {
+        // (Numbers no card has, so that no test beside this one goes by them.)
+        let most = |tib: u64| set_most(Some(tib << 20));
+        let fell = || Some(Steady { steps: [5500 << 20; 3], began: Some(Instant::now()), level: 5500 << 20, low: Some((5500 << 20, Instant::now())) });
+        most(2);
+        *seen() = fell();
+        most(2);
+        assert!(seen().as_ref().is_some_and(|seen| seen.low.is_some()), "the same number changes nothing");
+        most(1);
+        assert!(seen().as_ref().is_none_or(|seen| seen.low.is_none()), "lowered");
+        *seen() = fell();
+        set_most(None);
+        assert!(seen().as_ref().is_none_or(|seen| seen.low.is_none()), "and taken away");
     }
 
     #[test]

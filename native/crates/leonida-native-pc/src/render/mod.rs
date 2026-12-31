@@ -350,6 +350,11 @@ pub(crate) fn card_busy() -> Option<f32> {
     work::busier(driver_profile::busy(), work::share())
 }
 
+/// Whether anybody measures that. (On Intel's cards nobody does by itself: [`clock::may_be_taken`].)
+pub(crate) fn card_is_measured() -> bool {
+    clock::may_be_taken()
+}
+
 /// Where so many bytes of the game's files go that somebody wants at this address.
 pub(crate) fn landing(at: usize, bytes: usize) -> Landing {
     handles::files().map_or(Landing::There, |files| files.landing(at, bytes))

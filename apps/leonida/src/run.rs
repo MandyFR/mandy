@@ -245,6 +245,7 @@ pub fn run(
     crate::texture_room::install(&hash, image.base());
     crate::reset_pass::install(&hash, image.base());
     crate::first_move::install(&hash, image.base());
+    crate::drawn_beside::install(&hash, image.base());
     // SAFETY: the title has not run. The build check precedes reading the instruction.
     unsafe {
         keep_timer_fraction(
@@ -255,6 +256,7 @@ pub fn run(
     }
     crate::broken_halves::install(&hash, image.base());
     crate::missing_part::install(&hash, image.base());
+    crate::wheel_contacts::install(&hash, image.base());
     crate::script_end::install(&hash, image.base());
     crate::cutscene_question::install(&hash, image.base());
     crate::many_doors::install(&hash, image.base());
@@ -271,6 +273,7 @@ pub fn run(
     crate::record_sets::install(&hash, image.base());
     crate::water_order::install(&hash, image.base());
     crate::water_clock::install(&hash, image.base());
+    crate::street_lamps::install(&hash, image.base());
     crate::occlusion_stats::install(&hash, image.base());
     // After it: the functions it times stay the title's.
     // SAFETY: the image is mapped there and none of its code runs yet.
