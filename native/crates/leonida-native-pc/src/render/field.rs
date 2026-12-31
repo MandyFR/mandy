@@ -39,6 +39,7 @@ pub(super) struct Field {
     mapper: Arc<Mapper>,
     resource: ID3D12Resource,
     pub(super) va: u64,
+    span: u64,
     /// Radeon cards: a block without a piece keeps its memory as long as the card has room ([`goes`]).
     stays: bool,
     books: Mutex<Books>,
@@ -155,7 +156,7 @@ impl Field {
                 backed: 0,
             };
             let stays = super::rays::far::stays_mapped();
-            Ok(Field { device: device.clone(), mapper: mapper.clone(), va: resource.GetGPUVirtualAddress(), stays, resource, books: Mutex::new(books) })
+            Ok(Field { device: device.clone(), mapper: mapper.clone(), va: resource.GetGPUVirtualAddress(), span, stays, resource, books: Mutex::new(books) })
         }
     }
 
@@ -291,6 +292,19 @@ impl Field {
         &self.resource
     }
 
+    /// For the report on a card that stopped at an address: how far in it lies, if it lies in here, and whether memory is behind it: by these books and at this moment,
+    /// not as the card had it when it stopped. (Nobody waits for long there.)
+    pub(super) fn what_is(&self, va: u64) -> Option<(u64, &'static str)> {
+        let at = va.wrapping_sub(self.va);
+        let memory = |b: MutexGuard<'_, Books>| if b.blocks[(at / BLOCK) as usize].heap.is_some() { "by our books memory is behind it now" } else { "by our books NO MEMORY IS BEHIND IT now" };
+        (at < self.span).then(|| (at, super::stood::soon(&self.books).map_or("whether memory is behind it is not known", memory)))
+    }
+
+    /// Its addresses.
+    pub(super) fn addresses(&self) -> std::ops::Range<u64> {
+        self.va..self.va + self.span
+    }
+
     /// Where the last piece that anybody has ends.
     pub(super) fn end(&self) -> u64 {
         self.lock().free.last_key_value().map_or(0, |(&at, _)| at)
@@ -324,6 +338,14 @@ mod tests {
         assert_eq!(f.bytes(), (256 + TILE + BLOCK + 256, 2 * BLOCK));
         assert_eq!(books.of(crate::render::ours::Kind::Rays), [2, 2 * BLOCK, 0], "the log's line has the same");
         assert_eq!(f.end(), 256 + TILE + BLOCK + 256);
+        // (What the report on a stopped card says of an address: also of one nobody has ever taken.)
+        assert_eq!([0, 2 * BLOCK - 1, 2 * BLOCK, (64 << 20) - 1].map(|at| f.what_is(f.va + at).map(|(at, memory)| (at, !memory.contains("NO MEMORY")))), [
+            Some((0, true)),
+            Some((2 * BLOCK - 1, true)),
+            Some((2 * BLOCK, false)),
+            Some(((64 << 20) - 1, false))
+        ]);
+        assert_eq!([f.va - 1, f.va + (64 << 20), 0].map(|va| f.what_is(va)), [None; 3]);
         // (So big a piece begins in the first block and ends in the second.)
         gpu.write_buffer(f.resource(), c + BLOCK - 8, &[1, 2, 3, 4, 5, 6, 7, 8]);
         gpu.write_buffer(f.resource(), b, &[9; 4]);

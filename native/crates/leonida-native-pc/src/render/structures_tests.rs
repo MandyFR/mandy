@@ -323,6 +323,18 @@ fn a_geometry_without_corners_leaves_the_others_as_they_are() {
     s.d.quiet();
 }
 
+/// For the report on a lost card: what stands for constants nobody bound is named, and what lies among the structures.
+#[test]
+fn an_address_of_the_renderers_is_named() {
+    let Some(s) = Scene::new() else { return };
+    let r = &s.d.r;
+    let (from, bytes) = (r.nothing.va, r.nothing.bytes);
+    assert_eq!(r.what_is(from + 5).as_deref(), Some("0x5 bytes into what stands for constants and bytes nobody bound"));
+    assert!([from - 1, from + bytes].into_iter().all(|va| r.what_is(va).is_none_or(|said| !said.contains("nobody bound"))));
+    let at = r.rays.take(4096).expect("memory for a structure");
+    assert!(r.what_is(at).is_some_and(|said| said.contains("bytes into the structures for rays")));
+}
+
 /// What the log says of corners that are not counted: memory the card was not shown yet is memory, too.
 #[test]
 fn memory_is_there_before_the_card_sees_it() {
