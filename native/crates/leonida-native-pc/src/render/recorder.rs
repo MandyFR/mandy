@@ -595,7 +595,7 @@ impl Renderer {
             + &format!("; {} views of buffers made for one draw, {} of them copied into a run", n(&c.own_views), n(&c.own_copied))
             + &format!("; {} runs of views known by their tables", n(&c.runs_kept))
             + &format!("; {} views of draws' own that were there", n(&c.own_again))
-            + &format!("; {} root views named nothing, and got noughts", n(&c.rootless))
+            + &format!("; {} root views named nothing", n(&c.rootless))
     }
 }
 

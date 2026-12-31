@@ -675,7 +675,7 @@ fn a_root_view_that_names_nothing_is_counted() {
     assert_eq!(ran(HIGH + 0x200), (vec![41, 7], 0));
     assert_eq!(ran(0), (vec![0, 7], 1));
     assert_eq!(ran(HIGH + 0x200), (vec![41, 7], 1));
-    assert!(d.r.line().contains("; 1 root views named nothing, and got noughts"), "{}", d.r.line());
+    assert!(d.r.line().contains("; 1 root views named nothing"), "{}", d.r.line());
     let said = d.r.behind_the_noughts();
     let at = format!("what nobody bound gets {} MiB at {:#x}", d.r.nothing.bytes >> 20, d.r.nothing.va);
     assert!(said.starts_with(&at), "{said}");
