@@ -543,6 +543,7 @@ impl Recorder {
         let c = &all.counts;
         if top {
             c.of_instances.fetch_add(1, Relaxed);
+            c.of_none.fetch_add(u64::from(job.of.count == 0), Relaxed);
             c.instances.fetch_add(job.of.count.into(), Relaxed);
         } else {
             if again { &c.updated } else { &c.built }.fetch_add(1, Relaxed);
