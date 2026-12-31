@@ -222,6 +222,12 @@ pub(super) unsafe fn prepare(base: usize, plan: &mut Plan) -> Result<(), String>
     } else {
         return Err("simulation ranges: code differs".into());
     }
-    lists::paths(base, same, calls, &mut plan.entries)?;
+    lists::requests_first(base, same, calls)?;
     Ok(())
+}
+
+/// The one list whose order may change ([`lists::ranks`]): not a part of what has the same outcome.
+pub(super) unsafe fn prepare_ranks(base: usize, plan: &mut Plan) -> Result<(), String> {
+    let same = |start, end, expected: &str| unsafe { same(base, start, end, expected) };
+    lists::ranks(base, same, &mut plan.entries)
 }

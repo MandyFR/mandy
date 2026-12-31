@@ -99,7 +99,8 @@ Further changes of this engine's own to the game, each with a switch that leaves
 | `LEONIDA_NATIVE_PIECES_STAY=0`, `=1`, `=<MiB>` | with one of AMD's cards up to 3 GiB of the game's memory stay in reach of the card from when they are new; 1: all, 0: none |
 | `LEONIDA_NATIVE_RENDER_RAYS_WAIT=0`, `=1` | with one of AMD's cards work whose structure for rays is not built yet is left out until it is |
 | `LEONIDA_NATIVE_RENDER_RAYS_UNNAMED=0`, `=1` | with one of the RX 6000 cards work that names no structure for rays is left out, too |
-| `LEONIDA_NATIVE_FAST_SIM=1` | a trial, off by itself: what is far or unseen is simulated less often |
+| `LEONIDA_NATIVE_FAST_SIM=1` | a trial, off by itself: what is far or unseen is simulated less often, and the part below |
+| `LEONIDA_NATIVE_SOONER_SIMULATION=1`, `=0` | a trial, off by itself: only the part of the one above that leaves nothing out, the same work shared out and fetched better; 0: the one above without it |
 
 Mods are looked for in the same folders. Lua mods have all they have with the usual engine ([lua-modding.md](lua-modding.md)).
 `.dll` and `.asi` files are loaded once this engine is in place. One that changes a function of the game's which this engine does itself has no effect there: the log
