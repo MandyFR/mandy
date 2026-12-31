@@ -1,7 +1,7 @@
 # Mandy on a Mac (not finished)
 
 Mandy is a Windows program. On an Apple Silicon Mac it runs under CrossOver's Wine with Apple's D3DMetal, which makes Metal of Direct3D 12; Rosetta 2 runs
-its x86-64 code. The way there is [WinMac](https://github.com/sahib453/WinMac)'s, and so is much of what is known about it ([credits.md](credits.md)).
+its x86-64 code. The way there is [WinMac](https://github.com/sahib453/WinMac)'s, and so is much of what is known about it ("What comes from WinMac", at the end).
 
 **Where it stands.** Only the native engine ([native-engine.md](native-engine.md)) has been tried in play, on one Mac (M4 Max, 36 GB, macOS 26.7, D3DMetal 4.0 beta 4).
 It reaches the world and holds the 30 frames a second it is limited to (Series S, 1920x1080 by the game's own upscaler): 29.6 over a minute in the
@@ -323,3 +323,43 @@ What else helps:
   screen went says `blocked by IOFence`: something waited for a surface that somebody had begun to write and never ended. That this was a buffer of the window's is a guess. With the
   queue of its own the engine's queue was shut three times, and the screen went on each time; before, it did in three of five. WinMac waits for the card before it presents, and
   its picture went on over such addresses.
+
+## What comes from WinMac
+
+[sahib453/WinMac](https://github.com/sahib453/WinMac) (GPL-3.0-or-later), by sahib453 and its contributors, as of `1e07684`. Its own `docs/macos.md` says why for each.
+
+**Its scripts, adapted:**
+
+| here, in `tools/macos` | there |
+|---|---|
+| `gnullvm-cc.sh` | its script of that name (`ec2ea91`) |
+| `wine-run.sh` | the settings of its `tools/macos/test-wine.sh` (`ec2ea91`) |
+| `mandy.sh` | Wine's settings of its `tools/macos/winmac.sh` (`1e07684`). Looking for all that is missing before anything starts, and the rest of it, is written here |
+| `wine-package.sh` | leaves Apple's files, debug data and names out of Wine the way its `package-engine.sh` does |
+
+**From its `crates/winmac-shader/src/emit`** (`ec2ea91`):
+
+| what | there | here |
+|---|---|---|
+| every value of an export is made before its first store | `lower.rs` | `store_outputs` in `leonida-native-shader` |
+| the MD5 in the `HASH` part | `container.rs`, `shader_hash` | `emit/container.rs` |
+| the size of a writable image is asked of its level 0 | `lower.rs`, `lower/mac.rs`, `uav_level0`, `uav_size_tests.rs` | `only_level` |
+| how Metal lays a mesh program's values out, with the measurements in its tests | `mesh_size.rs` | `mesh_bytes` in `leonida-native-pc`, `render/values.rs`; `metal_bytes` in `leonida-native-shader`, `emit/handed.rs` |
+| another order of them fits where theirs does not | `lower/mesh.rs`, `plan_merge`, its level 6 | `for_metal` |
+| clip distances that are constants of nought or more need not be handed on | `idle_clip`, its level 7, with the programs of its test | `emit/clip.rs`, `reach` |
+
+**What it found, and how it goes about it:**
+
+* Wine on a Mac is told by `wine_get_host_version`: its `wine_darwin` (`ab50fd9`, by dartersfloss).
+* Textures go by what is free of the Mac's memory and not by D3DMetal's figure, and so much is left free: its host textures (`crates/winmac-gpu/src/resource.rs`, `ram_marks`, `WINMAC_RAM_LOW`;
+  here `limit::room` in `leonida-native-pc`, `render/limit.rs`).
+* A number copied behind each call shows what macOS ended: its `Mark` (`crates/winmac-gpu/src/host.rs`; here `render/arrived.rs`).
+* A zeroed tile stands where nothing should, since a null mapping does not take there: its sink (`crates/winmac-gpu/src/tile_plan.rs`; here `noughts` in `render/mapper.rs`).
+* What the card writes at one address is not seen at another of the same memory (`7f3814e`, `WINMAC_MTL4_ALIAS_VISIBILITY`, `tools/macos/tests/alias-visibility.sh`; here `low` and `elsewhere` in
+  `render/space.rs`, which go round it without Metal's barrier).
+* D3DMetal's depth bounds do nothing.
+* The depth of the bars is what blurs the picture beside a cutscene's black bars (`WINMAC_NO_DEPTH_WRITE`, `1e07684`). Drawing them in the window in place of the engine is written here.
+
+**Written here:** all of it for Macs' cards alone, under a kind of pack of their own; the level named in every program and not in one; the order found without a look at the pixel program (each
+value stays one of its own, so the pair needs no joint translation); the proof that a distance never clips by the lane conditions of structurisation; the distances a pixel program does not
+read left unnamed in every one of them; this renderer's side, and the tests. **Found here:** the raw views of 4 GiB that read nought, Wine's unwinder, the cached blobs without bytes.

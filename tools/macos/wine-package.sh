@@ -4,7 +4,7 @@
 #   wine-package.sh <wine-cx, as WinMac's tools/macos/build-crossover-wine.sh builds it> <d3dmetal-package.sh's package> <wine.tar.xz>
 #
 # Apple's package is only read: what it has is left out here, by name, and nothing is written if a file of its is left by its bytes. What only builds programs goes as
-# well, with debug data and the name of whoever built it. How that is done is sahib453/WinMac's (tools/macos/package-engine.sh, GPL-3.0-or-later; docs/credits.md).
+# well, with debug data and the name of whoever built it. How that is done is sahib453/WinMac's (tools/macos/package-engine.sh, GPL-3.0-or-later; docs/macos.md).
 set -u
 stop() { echo "wine-package.sh: $1" >&2; exit 2; }
 [ $# = 3 ] || stop "wants Wine's folder, Apple's package and the name of what it makes"

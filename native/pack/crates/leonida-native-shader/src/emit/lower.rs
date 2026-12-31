@@ -17017,7 +17017,7 @@ impl<'a> Lower<'a> {
         };
         // On a Mac every value of the export first, then the stores: Metal's DXIL converter makes one write of an element's channels where the
         // first of them is stored, and uses there what is made between two of them, before it is (Apple's compiler dies of that). Found by
-        // WinMac (docs/credits.md). Elsewhere each value stands just before its own store.
+        // WinMac (docs/macos.md). Elsewhere each value stands just before its own store.
         let together = host_mac();
         let mut ready = Vec::new();
         for (id, col, value, half) in stores {
@@ -17067,7 +17067,7 @@ impl<'a> Lower<'a> {
     }
 
     /// The level a writable image is asked the size of. It has one alone, and DXC leaves it undefined. D3DMetal, on a Mac, says nought by nought to
-    /// that, so there the level is named. Found by WinMac (docs/credits.md).
+    /// that, so there the level is named. Found by WinMac (docs/macos.md).
     fn only_level(&mut self) -> V {
         if host_mac() { self.s.m.i32(0) } else { self.s.m.undef(self.s.t.i32) }
     }

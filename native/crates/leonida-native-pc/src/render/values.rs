@@ -81,7 +81,7 @@ fn values(code: &[u8], part: &[u8; 4]) -> Result<Vec<Value>, String> {
 pub const METAL_MOST: u32 = 32 << 10;
 
 /// What the mesh program in container `code` hands on at the most, in bytes as Metal lays it out; none: the container does not read. (D3D12 has the
-/// same limit and counts less: four bytes a component. The rule is WinMac's, which measured it: docs/credits.md.)
+/// same limit and counts less: four bytes a component. The rule is WinMac's, which measured it: docs/macos.md.)
 pub fn mesh_bytes(code: &[u8]) -> Option<u32> {
     let counts = word(part(code, b"PSV0")?, 16)?;
     let [corner, triangle] = [b"OSG1", b"PSG1"].map(|name| read(code, name).map(|values| laid_out(&values)));
@@ -198,7 +198,7 @@ mod tests {
         body
     }
 
-    /// What Metal said itself of programs with such values, by WinMac's measurements (`mesh_size.rs`: docs/credits.md). P: the place, C: clip
+    /// What Metal said itself of programs with such values, by WinMac's measurements (`mesh_size.rs`: docs/macos.md). P: the place, C: clip
     /// distances, K: cull distances, a number: a value of so many components.
     #[test]
     fn a_mesh_programs_values_are_counted_as_metal_lays_them_out() {

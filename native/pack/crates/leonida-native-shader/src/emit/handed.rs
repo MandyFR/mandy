@@ -213,7 +213,7 @@ fn least(at: u32, left: [u8; 4], known: &mut HashMap<(u32, [u8; 4]), (u32, Optio
 }
 
 /// The bytes of one corner, or triangle, with these values as Metal lays them out: its place first, wherever it stands, 16 more where there are clip
-/// distances, then each of the others in the order they are declared in. (WinMac's rule, which measured it: docs/credits.md.)
+/// distances, then each of the others in the order they are declared in. (WinMac's rule, which measured it: docs/macos.md.)
 fn metal_bytes(elements: &[SigElement]) -> u32 {
     elements.iter().filter(|e| e.row.is_some() && e.kind != POSITION).fold(metal_first(elements.iter()), |at, e| metal_after(at, e.cols))
 }
@@ -258,7 +258,7 @@ mod tests {
         values.iter().map(|e| e.cols).collect()
     }
 
-    /// The sizes Metal says itself, by WinMac's measurements (`mesh_size.rs`: docs/credits.md).
+    /// The sizes Metal says itself, by WinMac's measurements (`mesh_size.rs`: docs/macos.md).
     #[test]
     fn a_corners_values_are_counted_as_metal_lays_them_out() {
         for (what, bytes) in [

@@ -28,7 +28,7 @@ pub(crate) fn on_wine() -> bool {
     }
 }
 
-/// Whether that is Wine on a Mac: its ntdll says what system it runs on. (After WinMac's `wine_darwin`: docs/credits.md.)
+/// Whether that is Wine on a Mac: its ntdll says what system it runs on. (After WinMac's `wine_darwin`: docs/macos.md.)
 pub(crate) fn on_mac() -> bool {
     // (Asked with every message of the window's.)
     static MAC: std::sync::LazyLock<bool> = std::sync::LazyLock::new(wine_is_on_a_mac);

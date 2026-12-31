@@ -15,7 +15,7 @@
 #   WINE            CrossOver's Wine with D3DMetal in it (else target/wine-cx/bin/wine of this checkout)
 #   LEONIDA_*, WINE*, ROSETTA_*  anything of the game's or Wine's own: what the player says goes before what stands here
 # It ends with 2 and says what is missing, with 3 if Mandy is running already, else as the game ended.
-# Wine's settings are those of sahib453/WinMac's tools/macos/winmac.sh, GPL-3.0 (docs/credits.md).
+# Wine's settings are those of sahib453/WinMac's tools/macos/winmac.sh, GPL-3.0 (docs/macos.md).
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 MANDY_HOME="${MANDY_HOME:-$HOME/Library/Application Support/Mandy}"
 

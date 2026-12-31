@@ -17821,7 +17821,7 @@ pub(crate) fn on_wine() -> bool {
 }
 
 /// Whether that is Wine on a Mac: its ntdll says what system it runs on.
-/// (After WinMac's `wine_darwin`: docs/credits.md.)
+/// (After WinMac's `wine_darwin`: docs/macos.md.)
 pub(crate) fn on_mac() -> bool {
     use std::ffi::{CStr, c_char};
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};

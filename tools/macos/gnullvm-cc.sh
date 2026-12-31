@@ -5,7 +5,7 @@
 # That target keeps Rust's thread-locals in static TLS as the MSVC one does, which the loader relies on. Homebrew has
 # no llvm-mingw, so this drives Homebrew's clang and lld against its mingw-w64 runtime, and MinGW's libgcc_eh and
 # libstdc++ stand in for LLVM's libunwind and libc++.
-# Adapted from sahib453/WinMac, GPL-3.0 (see docs/credits.md).
+# Adapted from sahib453/WinMac, GPL-3.0 (see docs/macos.md).
 M="${MINGW_PREFIX:-/opt/homebrew/opt/mingw-w64/toolchain-x86_64}"
 LLVM="${LLVM_PREFIX:-/opt/homebrew/opt/llvm}"
 LLD="${LLD_PREFIX:-/opt/homebrew/opt/lld}"

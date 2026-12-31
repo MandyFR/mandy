@@ -3,7 +3,7 @@
 //! out sixteen bytes more of a corner that has distances, and four for each, which is what some programs are too much for it by
 //! ([`super::handed::for_metal`]).
 //!
-//! That a mesh program hands on constants there, and that it fits without them, was found by WinMac (docs/credits.md). The proof here goes by the lane
+//! That a mesh program hands on constants there, and that it fits without them, was found by WinMac (docs/macos.md). The proof here goes by the lane
 //! conditions structurisation finds ([`Structured::guards`]).
 use std::collections::HashMap;
 
@@ -206,7 +206,7 @@ mod tests {
         of[1]
     }
 
-    /// (The programs of WinMac's test of the same, and two more: docs/credits.md.)
+    /// (The programs of WinMac's test of the same, and two more: docs/macos.md.)
     #[test]
     fn distances_that_are_constants_of_nought_or_more_are_not_handed_on() {
         for (what, body, distances) in [

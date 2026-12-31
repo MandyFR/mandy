@@ -360,6 +360,7 @@ players who tested it and sent us their reports, and to the projects listed belo
 - **[MrEikka/jaxe](https://github.com/MrEikka/jaxe)** (GPL-3.0), by MrEikka: Intel XeSS frame generation.
 - [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors, and its forks.
 - [Darner](https://git.gtahub.st/TrustNo1/Darner) by TrustNo1 (GPL-3.0-or-later).
+- **[WinMac](https://github.com/sahib453/WinMac)** (GPL-3.0-or-later), by sahib453 and its contributors: the way to run on a Mac ([what comes from it](docs/macos.md#what-comes-from-winmac)).
 - Suspect (GPL-3.0), by DKSuspect.
 - clancy-larp (GPL-3.0-or-later), by ka1qux.
 - [EngineHook](https://git.gtahub.st/system/EngineHook-archive) (GPL-3.0-or-later), by the EngineHook authors: repairs of the title's scripts.

@@ -3,7 +3,7 @@
 # (.cargo/config.toml), so `cargo test --target x86_64-pc-windows-gnullvm` works here as it does on Windows.
 #   WINE        the wine to run it with, else target/wine-cx/bin/wine of this checkout
 #   WINEPREFIX  else target/wineprefix of this checkout
-# The settings are those of sahib453/WinMac's tools/macos/test-wine.sh, GPL-3.0 (see docs/credits.md).
+# The settings are those of sahib453/WinMac's tools/macos/test-wine.sh, GPL-3.0 (see docs/macos.md).
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 WINE="${WINE:-$ROOT/target/wine-cx/bin/wine}"
 [ -x "$WINE" ] || { echo "wine-run.sh: no $WINE: name a wine in WINE" >&2; exit 1; }

@@ -5,7 +5,7 @@
 //! drawn, and once that went on until the Mac's window server answered no more and the Mac started again (docs/macos.md, "When the card gives up").
 //!
 //! So behind everything of a call stands a small list of ours, in which the card copies the call's number to where we see it. (A copy, because
-//! D3DMetal's `WriteBufferImmediate` writes nothing.) After WinMac's `Mark` (docs/credits.md).
+//! D3DMetal's `WriteBufferImmediate` writes nothing.) After WinMac's `Mark` (docs/macos.md).
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 

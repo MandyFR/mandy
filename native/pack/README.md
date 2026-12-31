@@ -243,7 +243,7 @@ There the port runs under Wine, and D3DMetal makes Metal's programs of ours. The
   handed on whole, so there a pixel program does not name the distances it does not read (`clip::leave_unread`): 3,612 name none any more, and not one of the game's reads any.
 
 The 67 that are left are not made there: D3DMetal says they are, and a list that draws with such a one may never come to an end (`leonida-native-pc`, `render/values.rs`). What they
-would draw is missing. All of this was found by WinMac first (`docs/credits.md`).
+would draw is missing. All of this was found by WinMac first (`docs/macos.md`).
 
 ## Constants at rows the driver does not know (NVIDIA, version 4)
 

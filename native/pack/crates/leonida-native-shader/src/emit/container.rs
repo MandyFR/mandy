@@ -389,7 +389,7 @@ pub(crate) fn hash(data: &[u8]) -> [u8; 16] {
 }
 
 /// The `HASH` part of a program: flags (0: no source goes with it) and its MD5. D3DMetal, on a Mac, finds what it compiled before by this and the
-/// program's length: with nought in every one, two programs of one length got each other's code. (After WinMac's: docs/credits.md.)
+/// program's length: with nought in every one, two programs of one length got each other's code. (After WinMac's: docs/macos.md.)
 pub(crate) fn shader_hash(dxil: &[u8]) -> [u8; 20] {
     let mut out = [0; 20];
     out[4..].copy_from_slice(&md5(dxil));
