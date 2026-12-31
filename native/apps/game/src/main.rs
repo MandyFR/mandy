@@ -35,6 +35,7 @@ fn main() -> ExitCode {
     let done = match (what, arguments.get(1..).unwrap_or_default()) {
         ("play", [exe]) => return play::play(exe.as_ref(), false).into(),
         ("prepare", [exe]) => return play::play(exe.as_ref(), true).into(),
+        ("textures", [exe, gigabytes, only @ ..]) if only.len() < 2 => play::textures(exe.as_ref(), gigabytes, only.first().and_then(|only| only.to_str())),
         ("card", []) => render::enough(|can| eprintln!("{can}")).map(|card| {
             card.passed.iter().for_each(|why| eprintln!("passed over: {why}"));
             println!("{}, programs for {}", card.name, card.kind);
@@ -42,7 +43,7 @@ fn main() -> ExitCode {
         ("pc-program", [exe, out]) => make(exe.as_ref(), out.as_ref(), ""),
         ("pc-program", [exe, out, name]) => make(exe.as_ref(), out.as_ref(), &name.to_string_lossy()),
         _ => {
-            eprintln!("leonida-native play|prepare <the game's {}> | card | pc-program <the game's exe> <the PC program> [<the version's name>]", title::PROGRAM);
+            eprintln!("leonida-native play|prepare <the game's {}> | textures <the game's exe> <GB at the most> [<part of a file's name>] | card | pc-program <the game's exe> <the PC program> [<the version's name>]", title::PROGRAM);
             return ExitCode::from(2);
         }
     };

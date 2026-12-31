@@ -214,6 +214,24 @@ fn begin(exe: &Path, only_prepares: bool) -> Said<u8> {
     run(&at, &program, game, &format!("{}|{}|{made_for}", parts.maker.display(), game.display()), only_prepares)
 }
 
+/// Unpacks the textures of the game's files into the store play has them from, until that has so many GB. Whoever ends it goes on there the next time.
+pub fn textures(exe: &Path, gigabytes: &std::ffi::OsStr, only: Option<&str>) -> Said<()> {
+    let most = gigabytes.to_str().and_then(|gb| gb.trim().parse::<u64>().ok()).filter(|&gb| gb > 0).ok_or("how many GB at the most?")?;
+    let game = exe.parent().ok_or("this is no file of the game's")?;
+    let kept = folders()?.config.cache_subdir("dstorage").map_err(|e| format!("{e:#}"))?;
+    let (began, shows) = (std::time::Instant::now(), std::env::var(SHOWS).is_ok_and(|v| v.trim() == "1"));
+    let says = |far: leonida_native_pc::system::Prepared| {
+        if shows {
+            let left = if far.bytes == 0 { 0 } else { (began.elapsed().as_secs_f64() * (far.of_bytes - far.bytes) as f64 / far.bytes as f64) as u64 };
+            println!("{PROGRESS}textures {} {} {left}", far.done, far.of);
+        }
+    };
+    let far = leonida_native_pc::system::prepare_textures(game, &kept, most.saturating_mul(GIB), only, &Default::default(), &says)?;
+    let (mb, of) = (far.bytes >> 20, far.of_bytes >> 20);
+    println!("native: {} of {} textures ({mb} of {of} MB) looked at in {:.0} s, {} could not be unpacked; they are in {}", far.done, far.of, began.elapsed().as_secs_f64(), far.failed, kept.display());
+    Ok(())
+}
+
 fn folders() -> Said<Folders> {
     let here = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_owned())).ok_or("this program does not know where it is")?;
     // (`leonida.exe` says where the player keeps things; without it they are where it has them by itself.)

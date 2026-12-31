@@ -94,10 +94,10 @@ impl Place {
 }
 
 /// One to be written.
-struct New {
-    key: Key,
-    name: Box<str>,
-    bytes: Vec<u8>,
+pub(super) struct New {
+    pub(super) key: Key,
+    pub(super) name: Box<str>,
+    pub(super) bytes: Vec<u8>,
 }
 
 /// The two files, and where each ends.
@@ -232,6 +232,16 @@ impl Store {
         }
         out[..bytes].copy_from_slice(&there[all - bytes..]);
         Some(bytes)
+    }
+
+    pub(super) fn has(&self, key: &Key) -> bool {
+        self.known.read().unwrap_or_else(|e| e.into_inner()).contains_key(key)
+    }
+
+    /// Writes all of these now. No: they do not fit any more.
+    pub(super) fn put(&self, new: &[New]) -> io::Result<bool> {
+        self.write(new)?;
+        Ok(new.iter().all(|new| self.has(&new.key)))
     }
 
     /// Keeps these for the next time, if there is time to write them.
