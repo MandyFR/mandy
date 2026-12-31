@@ -1,0 +1,61 @@
+# Only the mark counts, not the kind.
+# (The lists of tiles are in no fixed order, in the game's form too: compared as sets.)
+each
+idle s0
+rounds 8
+again 8
+within 1
+dispatch 40 23 1
+root 2 3 1
+size b128 1024
+b128 u 0 0xffffffff
+b128 @0 = 640.0
+b128 @12 = 640.0 360.0 0.001562500000 0.002777777778
+b128 @198 = 3000000000
+size s0 640 360
+s0 u 0 0xffffffff
+s0 @3+4 f 0 1
+size s1 640 360
+s1 u 0 0xffffffff
+s1 @1+4 one 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 4 5 6 7 12 4 5 6 7 12 4 5 6 7 12 4 5 6 7 12 4 5 6 7 12 4 5 6 7 12 4 5 6 7 12 4 5 6 7 12
+s1 @2053+7180 one 1 2 3 8 0x80
+size u0 32
+u0 one 0 4 8 40 400
+size u1 48
+u1 one 0 4 8 40 400
+size u2 8
+u2 = 9
+one u3
+size u3 640 360
+size u4 230656
+u4 = 7
+size u5 4192
+u5 = 7
+sorted u5
+size u6 4192
+u6 = 7
+sorted u6
+kind e1.3 buf w
+size e1.3 4192
+e1.3 = 7
+sorted e1.3
+kind e1.5 buf w
+size e1.5 4192
+e1.5 = 7
+sorted e1.5
+kind e1.7 buf w
+size e1.7 4192
+e1.7 = 7
+sorted e1.7
+kind e1.9 buf w
+size e1.9 4192
+e1.9 = 7
+sorted e1.9
+kind e1.12 2D u w
+one e1.12
+size e1.12 64 64
+e1.12 one 0 0 0 1 0x80000000
+kind e1.13 2D u w
+one e1.13
+size e1.13 64 64
+e1.13 one 0 0 0 1 0x80000000
