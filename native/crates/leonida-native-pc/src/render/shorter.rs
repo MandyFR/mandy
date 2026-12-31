@@ -14,6 +14,10 @@
 //! Two mesh programs were here once, 2ee026ab and 321d411b. With them huge triangles lay in the shadows a lamp keeps on an RTX 3090, and its light went out
 //! by halves (21 of 33 pictures of one place, 0 of 34 without the two); two RTX 50 cards never had it. Likely, not proven: each wave of theirs said its own
 //! count of vertices and triangles, and the card goes by the first thread of the whole group. A program here says one count that all of a group have.
+//! Five of the compute programs, whose sources are the usual engine's (`shaders/replace` there), were timed beside the pack's own off the game, with
+//! made-up inputs (RTX 4070 Laptop, `shorter/alike.rs`): the local exposure's grid (fd465200) -53 %, the sun's shadow outside the cascades (65de113e,
+//! 804b342c) -35 to -67 %, the bins of rays (2809db6c, 9d1d228b) -69 to -88 %. The bins and the grid come out the same bit for bit. The shadow is what the
+//! game's own arithmetic gives; the pack's has fast floats for these cards, and up to 0.07 % of its pixels end on other last bits.
 //! With other cards they are off until they were looked at there. `LEONIDA_NATIVE_SHORTER=0` turns them off, `=1` on, `=<hash>[,...]` all but those named.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
