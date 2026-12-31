@@ -163,10 +163,13 @@ const TOLD: u64 = 64;
 
 /// How many states stay on a PC with so many bytes of memory. What is there already nobody waits for: made during play one takes 2 ms, but now and then
 /// 90, when Windows is putting its file of them in order ([`super::finished`]).
+///
+/// (With 16 GB they were 4,096 until version 2.2.6: of eight such players' long sessions six had let some go, and draws waited 15 seconds an hour for theirs;
+/// 28 sessions with more memory had let none go and waited 4. As many again take some 0.4 GB. The bound is from another port; NOTICE.md.)
 pub(crate) fn kept_with(memory: u64) -> usize {
     match memory >> 30 {
-        0..20 => KEPT,
-        20..44 => 2 * KEPT,
+        0..14 => KEPT,
+        14..44 => 2 * KEPT,
         _ => 4 * KEPT,
     }
 }
@@ -2346,7 +2349,7 @@ pub(crate) mod tests {
     #[test]
     fn a_pc_with_more_memory_keeps_more_of_them() {
         // Windows says a little less than there is.
-        assert_eq!([8, 16, 32, 64].map(|gb: u64| kept_with((gb << 30) - (900 << 20))), [KEPT, KEPT, 2 * KEPT, 4 * KEPT]);
+        assert_eq!([8, 12, 16, 32, 64].map(|gb: u64| kept_with((gb << 30) - (900 << 20))), [KEPT, KEPT, 2 * KEPT, 2 * KEPT, 4 * KEPT]);
         assert!(kept_here() >= KEPT);
         // A thread that sleeps is not at work.
         let at_work = AtWork::now();
