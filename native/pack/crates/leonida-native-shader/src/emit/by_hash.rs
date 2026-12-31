@@ -125,6 +125,9 @@ const fn cable(len: usize, fnv: u64, from: usize, words: &'static [u32]) -> Code
     Code { len, fnv, from, to: from + 4 * words.len(), words, every_host: true }
 }
 
+/// The compute programs that a ray's hits call, and the one that goes on where rays hit nothing, in order (`emit::view_places_end`).
+pub(crate) const BY_HITS: [u64; 318] = include!("by_hash/hits.rs");
+
 /// The program that places the light probes, where a card is to do without memory for its registers (`emit::probe_loop`): its two questions after a
 /// free cell as loops.
 pub(crate) const PROBES: &[Code] = &include!("by_hash/probes.rs");

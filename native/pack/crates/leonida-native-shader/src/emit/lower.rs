@@ -11785,10 +11785,11 @@ impl<'a> Lower<'a> {
                 let f = self.s.m.extract(c, r, 0);
                 self.as_int(f)
             }
-            // (With [`super::lean`] as in the ready pack: the number is the title's own, and is not bounded there.)
+            // (The number is read from the title's memory, in the records of what a ray hit or of a material: one that is not there yet, or not any
+            // more, names whatever stands there, up to 134 million, and past the heap's end the card reads what is no view.)
             RootType::ResourceHeap => match super::shader::view_title_limit() {
                 0 => index,
-                _ if super::lean() => index,
+                _ if !super::view_places_end() => index,
                 limit => {
                     // (`dx.op.binary` UMin, as `Shader::heap_handle` clamps)
                     let end = self.s.m.i32(limit);

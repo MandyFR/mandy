@@ -599,6 +599,23 @@ pub fn mesh_rows_unknown() -> bool {
     host_nvidia() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_MESH_ROWS").ok().as_deref()))
 }
 
+/// `LEONIDA_NATIVE_SHADER_VIEW_ENDS` and `LEONIDA_NATIVE_SHADER_VIEW_ENDS_ALL` (on; `0` off, [`on_by_default`]): with [`set_lean`], too, a place in the
+/// title's heap of views that a program works out ends with the title's own; without the second in the programs that a ray's hits call alone
+/// ([`by_hash::BY_HITS`]). On every other card it always does. In [`crate::SWITCHES`].
+pub fn view_places_end() -> bool {
+    static ON: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    let (some, all) = *ON.get_or_init(|| {
+        let on = |name: &str| on_by_default(std::env::var(name).ok().as_deref());
+        (on("LEONIDA_NATIVE_SHADER_VIEW_ENDS"), on("LEONIDA_NATIVE_SHADER_VIEW_ENDS_ALL"))
+    });
+    !lean() || some && (all || called_by_hits(by_hash::current_hash()))
+}
+
+/// Whether program `hash` is one of [`by_hash::BY_HITS`].
+pub fn called_by_hits(hash: u64) -> bool {
+    by_hash::BY_HITS.binary_search(&hash).is_ok()
+}
+
 /// `LEONIDA_NATIVE_SHADER_BYTES_APART` (on; `0` off, [`on_by_default`]): on an Intel card a `v_perm_b32` that puts bytes together from more than one
 /// distance, a swap of a word's bytes among them, takes each by itself (`lower/perm.rs`, `bytes_apart`). Intel's compiler knows a byte swap in the
 /// shifts and masks of the whole word, and made a wrong one of it on the B series, the low byte twice. In [`crate::SWITCHES`]. (Origin: NOTICE.md.)

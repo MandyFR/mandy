@@ -50,7 +50,9 @@ const PACK: &str = "render.pack";
 /// game declares with a format goes through a typed view, in 823 programs (`counted_typed_now` of the pack's `lib.rs`); on every other card these two
 /// leave each program as it is, byte for byte.)
 /// (7: the noise by which the reflections fade out on half-rough floors leaves no grain that stands, and three programs that gather the reflections over the
-/// frames draw no dark line every 8 pixels where every pixel is traced; the bridges' concrete reads its normal maps without the upscaler's finer level.)
+/// frames draw no dark line every 8 pixels where every pixel is traced; the bridges' concrete reads its normal maps without the upscaler's finer level;
+/// on NVIDIA's cards what a program works out as a place in the heap of views ends with the game's own there, as on every other card, and two programs load
+/// elsewhere round a branch; every program of an AMD card's is cleaned up in part, `emit::set_lean_parts`, and its loops leave by their own end.)
 const PACK_IS: u32 = 7;
 /// What spares the driver of one kind of card (the word begins so), by the switch of the converter that takes it off and its name here; for every card
 /// (no word) what a player may not want in the picture. `make-pack` reads the switches itself; a pack made with one off is another pack ([`without`]).
@@ -80,6 +82,8 @@ const SPARED: &[(&str, &str, &str)] = &[
     ("amd-64-later", "LEONIDA_NATIVE_SHADER_FOG_EXACT", "-floats"),
     ("amd-64-later", "LEONIDA_NATIVE_SHADER_WHOLE_WAVES", "-waves"),
     ("nvidia-", "LEONIDA_NATIVE_SHADER_MESH_ROWS", "-rows"),
+    ("nvidia-", "LEONIDA_NATIVE_SHADER_VIEW_ENDS", "-ends"),
+    ("nvidia-", "LEONIDA_NATIVE_SHADER_VIEW_ENDS_ALL", "-hits"),
     ("", "LEONIDA_NATIVE_SHADER_CABLES", "-cables"),
 ];
 /// The kinds of card whose packs changed when nobody else's did: with which number, and what goes behind it for them. The last ones of a number stay
@@ -764,7 +768,7 @@ mod tests {
     #[test]
     fn a_switch_has_the_pack_made_again_for_its_own_cards() {
         let all = |value: &'static str| move |_: &str| Some(value.to_owned());
-        for (kind, off) in [("nvidia-32", "-rows-cables"), ("nvidia-32-without-rays", "-rows-cables"), ("other-32", "-cables")] {
+        for (kind, off) in [("nvidia-32", "-rows-ends-hits-cables"), ("nvidia-32-without-rays", "-rows-ends-hits-cables"), ("other-32", "-cables")] {
             assert_eq!((without(kind, all("0")).as_str(), again(6, kind), again(3, kind)), (off, ".1", ""), "{kind}");
         }
         // Another number for the kinds of card whose packs changed alone.

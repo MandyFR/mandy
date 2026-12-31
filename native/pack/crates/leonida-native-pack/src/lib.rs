@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use leonida_native_shader::emit::handed::{self, Value};
 use leonida_native_shader::emit::{self, HostShader, packed};
-use leonida_native_shader::{Container, FourCC, HwStage, NativeProgram};
+use leonida_native_shader::{Container, FourCC, HwStage, NativeProgram, RootType};
 
 pub mod bindings;
 mod ours;
@@ -425,6 +425,7 @@ const CHANGED: &[(u32, fn(u64) -> bool)] = &[
         let these = [&LIGHTS[..], &SHORT_PLACES, &CABLE_SHADOWS, &UNTRACED_RAYS];
         h == RAIN || h == WATER_RESOLVED || these.iter().any(|these| these.contains(&h))
     }),
+    // (On NVIDIA's cards those that work out places in the heap of views, too: told from the program, [`names_views`].)
     // (And ours that says which pixels get a ray of the reflections: ours are put into every new pack as this version has them.)
     (7, |h| h == CONCRETE || GATHERED.contains(&h) || emit::loads_moved(h)),
 ];
@@ -453,9 +454,10 @@ fn anew_on(card: Card, since: u32) -> bool {
 }
 
 /// [`anew`] of the programs that are another on some cards alone, on the card that [`set_card`] said. With number 6 one that counts rays adds for a whole
-/// wave on Intel's cards, and 22 ask for waves of 64 lanes on those of the kind `amd-64-later`. (Asked behind every pack: [`Before::has`].)
+/// wave on Intel's cards, and 22 ask for waves of 64 lanes on those of the kind `amd-64-later`; with number 7 on NVIDIA's cards 318 that rays call end their
+/// places in the heap of views (these stand in a table; all others that do are told by [`names_views`]). (Asked behind every pack: [`Before::has`].)
 fn anew_on_this_card(hash: u64, since: u32) -> bool {
-    since < 6 && (emit::joins_additions(hash) || emit::whole_waves(hash))
+    since < 6 && (emit::joins_additions(hash) || emit::whole_waves(hash)) || since < 7 && emit::lean() && emit::called_by_hits(hash)
 }
 
 /// Why who has a pack of an earlier number gets a program as it is made now ([`is_made_anew`]).
@@ -825,6 +827,21 @@ fn counted_typed_now(containers: &[(u64, &[u8])], threads: usize) -> std::io::Re
     Ok(found.into_inner().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// Those of `containers` that work out places in the title's heap of views themselves, on NVIDIA's cards: such a place ends with the title's own since
+/// number 7 of the pack, as it did on every other card before. (What a ray hits says which textures it has. Read from a record that is not there yet, or not
+/// any more, that is any number, and a view from past the heap's end can take the card down.) The program declares that it does.
+fn names_views(containers: &[(u64, &[u8])], threads: usize) -> std::io::Result<HashSet<u64>> {
+    let found = Mutex::new(HashSet::new());
+    let look = |n: usize| {
+        let (hash, container) = containers[n];
+        if guarded(|| native(container)).is_ok_and(|native| native.layout.iter().any(|p| p.root == RootType::ResourceHeap)) {
+            found.lock().unwrap_or_else(|e| e.into_inner()).insert(hash);
+        }
+    };
+    each(containers.len(), threads, &look, &|_| ())?;
+    Ok(found.into_inner().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// The mesh programs of `containers`: 984 of the title's 8,765 have constants whose rows the driver does not know since number 6 of the pack
 /// ([`unknown_rows`]). Which ones only their translation says, so all are made again; the others come out as they were.
 fn meshes(containers: &[(u64, &[u8])], threads: usize) -> std::io::Result<HashSet<u64>> {
@@ -1138,15 +1155,19 @@ pub fn make<C: AsRef<[u8]> + Sync>(
     } else {
         HashSet::new()
     };
-    // (What a kind of Radeon has otherwise since packs of number 4, and NVIDIA's and Intel's cards since number 6, is told from the program, not its hash
-    // alone.)
+    // (What a kind of Radeon has otherwise since packs of number 4, NVIDIA's and Intel's cards since number 6, and NVIDIA's again since number 7, is told
+    // from the program, not its hash alone.)
     let mut anew_here = HashSet::new();
+    let of = |e: std::io::Error| format!("{}: {e}", out.display());
+    if card.nvidia && before.as_ref().is_some_and(|before| before.since < 7) {
+        let containers: Vec<(u64, &[u8])> = containers.iter().map(|c| (c.0, c.1.as_ref())).collect();
+        anew_here.extend(names_views(&containers, threads).map_err(of)?);
+    }
     if let Some(before) = before.as_ref().filter(|before| before.since < 6) {
         set_card(card);
-        let of = |e: std::io::Error| format!("{}: {e}", out.display());
         let containers: Vec<(u64, &[u8])> = containers.iter().map(|c| (c.0, c.1.as_ref())).collect();
         if emit::mesh_rows_unknown() {
-            anew_here = meshes(&containers, threads).map_err(of)?;
+            anew_here.extend(meshes(&containers, threads).map_err(of)?);
         }
         anew_here.extend(counted_typed_now(&containers, threads).map_err(of)?);
         anew_here.extend(containers.iter().map(|c| c.0).filter(|&hash| emit::joins_additions(hash) || emit::whole_waves(hash)));
@@ -1503,7 +1524,6 @@ mod tests {
 
     /// What a program binds that has two words of user data, a sampler of each kind and `b1`, and `b128` where `rooted`.
     fn binds(rooted: bool) -> Vec<u8> {
-        use leonida_native_shader::RootType;
         use leonida_native_shader::emit::{StaticSampler, UserData};
         let native = NativeProgram {
             stage: HwStage::Cs,
