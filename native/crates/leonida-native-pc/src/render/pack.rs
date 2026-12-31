@@ -378,6 +378,16 @@ impl Pack {
         super::renewed::of(entry.hash, entry.stage, code).or_else(|| super::shorter::of(entry.hash, entry.stage, bindings, code))
     }
 
+    /// Has the journal name the shorter programs none of its own makes room for ([`super::shorter`]).
+    pub(super) fn say_what_is_not_shorter(&self) {
+        super::shorter::say_left_out(|hash, stage| {
+            let of = self.behind((hash, stage, USUAL)).unwrap_or(self);
+            let entry = of.entry((hash, stage, USUAL))?;
+            let (bindings, code) = of.map.bytes()[entry.at..entry.at + entry.bindings + entry.code].split_at(entry.bindings);
+            super::renewed::of(hash, stage, code).is_none().then_some((bindings, code))
+        });
+    }
+
     /// The pack's own code of program `hash`, where `ours` is the newer one that runs in its place, or the one with several lanes in a thread.
     pub(super) fn own(&self, hash: u64, stage: Stage, ours: &[u8]) -> Option<Code> {
         let entry = self.entry((hash, stage, USUAL))?;

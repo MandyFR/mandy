@@ -105,13 +105,14 @@ mod buffer_tests;
 #[cfg(test)]
 mod cards_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{ask_for_the_ray, code_key, draws_cables, fences_its_group, halves_meet, rules_for};
+pub use by_hash::{ask_for_the_ray, code_key, draws_cables, fences_its_group, halves_meet, loads_moved, rules_for};
 pub mod sites;
 mod container;
 mod counted;
 pub mod handed;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
+mod leave;
 mod lower;
 mod made;
 mod meshexact;
@@ -349,7 +350,7 @@ pub fn with_exact_floats<R>(on: bool, f: impl FnOnce() -> R) -> R {
 /// (`bitcode/fastfp.rs` `relax_products`). Off: infinities read from memory are not seen, a
 /// NaN spreads through the title's filters as black or bright dots, and the gain (0.1 to 0.3 ms
 /// a frame, a guess) is not measured. A trial switch: it goes once it is. In [`crate::SWITCHES`].
-/// Unset, it is on for [`lean`] programs.
+/// Unset, it is on for [`lean`] programs and where [`lean_part::PRODUCTS`] is asked for.
 pub(crate) fn class_cone() -> bool {
     static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| match std::env::var("LEONIDA_NATIVE_CLASS_CONE").ok()?.trim() {
@@ -357,7 +358,7 @@ pub(crate) fn class_cone() -> bool {
         "1" => Some(true),
         _ => None,
     });
-    fast_fp() && asked.unwrap_or_else(lean)
+    fast_fp() && asked.unwrap_or_else(|| lean() || lean_parts() & lean_part::PRODUCTS != 0)
 }
 
 static LEAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -372,6 +373,77 @@ pub fn set_lean(on: bool) {
 
 pub fn lean() -> bool {
     LEAN.load(std::sync::atomic::Ordering::Relaxed) && !PLAIN.get()
+}
+
+/// The parts of the clean-up of [`set_lean`] that a card can have by themselves, a bit each ([`set_lean_parts`]). Those of the passes stand in
+/// `bitcode/opt/lean/parts.rs`, with what is left out of all of them.
+pub mod lean_part {
+    /// The reads of a raw view share the bound of their addresses (`bitcode::opt::more`, `drop_idle_wraps` and `share_address_bounds`).
+    pub const BOUNDS: u32 = 1;
+    /// A legacy product keeps its rule only where something needs it (`bitcode/fastfp.rs`, `relax_products`; [`super::class_cone`]).
+    pub const PRODUCTS: u32 = 1 << 1;
+    /// Whole numbers, tests, selects and blocks: folded, made once, simplified.
+    pub const VALUES: u32 = 1 << 2;
+    /// A select whose every reader wants one side alone is that side.
+    pub const GUARDS: u32 = 1 << 3;
+    /// Reads of the same place once, reads of neighbours together.
+    pub const READS: u32 = 1 << 4;
+    /// Counts of lanes, reads of another lane and votes in their shortest form.
+    pub const WAVES: u32 = 1 << 5;
+    /// Two branches in a row on one condition are one.
+    pub const REPEATED_TESTS: u32 = 1 << 6;
+    /// What an AMD card has.
+    pub const RADEON: u32 = BOUNDS | VALUES | GUARDS | READS | WAVES;
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: what [`set_lean_parts`] was told.
+    pub(crate) static TEST_LEAN_PARTS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+static LEAN_PARTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// For the programs of the native renderer's pack on a card that does not get all of [`set_lean`]: these parts of it ([`lean_part`]).
+pub fn set_lean_parts(parts: u32) {
+    LEAN_PARTS.store(parts, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The switches of the parts, `0` off and `1` on, over what the card has: on an AMD card, and on another that has any. ([`lean_part::PRODUCTS`] has [`class_cone`]'s.)
+/// In [`crate::SWITCHES`].
+const LEAN_SWITCHES: [(u32, &str); 6] = [
+    (lean_part::BOUNDS, "LEONIDA_NATIVE_SHADER_LEAN_BOUNDS"),
+    (lean_part::VALUES, "LEONIDA_NATIVE_SHADER_LEAN_VALUES"),
+    (lean_part::GUARDS, "LEONIDA_NATIVE_SHADER_LEAN_GUARDS"),
+    (lean_part::READS, "LEONIDA_NATIVE_SHADER_LEAN_READS"),
+    (lean_part::WAVES, "LEONIDA_NATIVE_SHADER_LEAN_WAVES"),
+    (lean_part::REPEATED_TESTS, "LEONIDA_NATIVE_SHADER_LEAN_REPEATED_TESTS"),
+];
+
+/// `parts` with those switched on that `value` says `1` of, and without those it turns off as [`on_by_default`] does.
+fn switched_parts(parts: u32, value: impl Fn(&str) -> Option<String>) -> u32 {
+    LEAN_SWITCHES.iter().fold(parts, |parts, &(part, name)| match value(name).as_deref() {
+        Some("1") => parts | part,
+        value if on_by_default(value) => parts,
+        _ => parts & !part,
+    })
+}
+
+/// The parts of the clean-up ([`lean_part`]) the program at hand gets: none where all of it runs ([`lean`]), or in [`without_lean`]. The programs that
+/// keep the passes they had ([`OPT_MORE_HELD`]) have none either: AMD's compiler fails over one of them once equal values are one.
+pub(crate) fn lean_parts() -> u32 {
+    let parts = LEAN_PARTS.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    let parts = TEST_LEAN_PARTS.get().unwrap_or(parts);
+    if parts == 0 && radeon().is_none() || lean() || PLAIN.get() || OPT_MORE_HELD.contains(&by_hash::current_hash()) {
+        return 0;
+    }
+    static SWITCHED: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    let (on, keep) = *SWITCHED.get_or_init(|| {
+        let value = |name: &str| std::env::var(name).ok();
+        (switched_parts(0, value), switched_parts(u32::MAX, value))
+    });
+    parts & keep | on
 }
 
 /// An AMD card programs are made for with the care its driver wants ([`set_radeon`]).
@@ -477,6 +549,42 @@ pub fn exact_replacements() -> bool {
     lower::host_amd() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS").ok().as_deref()))
 }
 
+static LESS_SCRATCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says the programs are for a card whose compiler puts what it has no register for into memory of each lane's own, at a high price where the card is
+/// full: [`loops_leave`] and [`probe_loop`] hold there. For [`crate`]'s caller, before the first program; every AMD card's pack says so.
+pub fn set_less_scratch(on: bool) {
+    LESS_SCRATCH.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`set_less_scratch`] on this thread (tests).
+    pub(crate) static TEST_LESS_SCRATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn less_scratch() -> bool {
+    #[cfg(test)]
+    if TEST_LESS_SCRATCH.get() {
+        return true;
+    }
+    LESS_SCRATCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `LEONIDA_NATIVE_SHADER_LOOPS_LEAVE` (on; `0` off, [`on_by_default`]): with [`set_less_scratch`], a lane at a loop's limit in a compute program leaves by
+/// the loop's own end ([`leave`]). In [`crate::SWITCHES`].
+fn loops_leave() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    less_scratch() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_LOOPS_LEAVE").ok().as_deref()))
+}
+
+/// `LEONIDA_NATIVE_SHADER_PROBE_LOOP` (on; `0` off, [`on_by_default`]): with [`set_less_scratch`], the program that places the light probes asks its eight
+/// cells in a loop (`by_hash::PROBES`). In [`crate::SWITCHES`].
+fn probe_loop() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    less_scratch() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_PROBE_LOOP").ok().as_deref()))
+}
+
 /// `LEONIDA_NATIVE_SHADER_CABLES` (on; `0` off, [`on_by_default`]): a power cable keeps all of its pixels (`by_hash::CABLES`).
 /// In [`crate::SWITCHES`].
 fn cables() -> bool {
@@ -489,6 +597,23 @@ fn cables() -> bool {
 pub fn mesh_rows_unknown() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     host_nvidia() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_MESH_ROWS").ok().as_deref()))
+}
+
+/// `LEONIDA_NATIVE_SHADER_VIEW_ENDS` and `LEONIDA_NATIVE_SHADER_VIEW_ENDS_ALL` (on; `0` off, [`on_by_default`]): with [`set_lean`], too, a place in the
+/// title's heap of views that a program works out ends with the title's own; without the second in the programs that a ray's hits call alone
+/// ([`by_hash::BY_HITS`]). On every other card it always does. In [`crate::SWITCHES`].
+pub fn view_places_end() -> bool {
+    static ON: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    let (some, all) = *ON.get_or_init(|| {
+        let on = |name: &str| on_by_default(std::env::var(name).ok().as_deref());
+        (on("LEONIDA_NATIVE_SHADER_VIEW_ENDS"), on("LEONIDA_NATIVE_SHADER_VIEW_ENDS_ALL"))
+    });
+    !lean() || some && (all || called_by_hits(by_hash::current_hash()))
+}
+
+/// Whether program `hash` is one of [`by_hash::BY_HITS`].
+pub fn called_by_hits(hash: u64) -> bool {
+    by_hash::BY_HITS.binary_search(&hash).is_ok()
 }
 
 /// `LEONIDA_NATIVE_SHADER_BYTES_APART` (on; `0` off, [`on_by_default`]): on an Intel card a `v_perm_b32` that puts bytes together from more than one
@@ -589,6 +714,13 @@ const WHOLE_WAVE_PROGRAMS: [u64; 22] = [
 pub fn fog_translated() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     radeon() == Some(Radeon::Later) && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_FOG_TRANSLATED").ok().as_deref()))
+}
+
+/// `LEONIDA_NATIVE_SHADER_SUN_TRANSLATED` (on; `0` off, [`on_by_default`]): on every AMD card the program of the sun's shadows from its maps is the
+/// translation in place of ours (`TRANSLATED_AMD` in the pack's `ours.rs`). In [`crate::SWITCHES`].
+pub fn sun_translated() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    radeon().is_some() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_SUN_TRANSLATED").ok().as_deref()))
 }
 
 /// `LEONIDA_NATIVE_SHADER_FOG_EXACT` (on; `0` off, [`on_by_default`]): in the pack `amd-64-later` (the RX 9000 cards, Radeons nobody knows here, and

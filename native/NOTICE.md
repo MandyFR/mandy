@@ -12,6 +12,7 @@ first one of this folder.
   the renderer that records Direct3D 12 itself, the system beneath it), and the planner of root signatures and the clean-up of programs in the converter.
 - **larp** by CNF and **LarpCity** (`github.com/larpcity/larp`): the loader, the formats, the converter and the tables below those.
 - **VODKA** by skuza and contributors (`github.com/skuza-oss/vodka`): many passes of the converter and programs in `shaders/replace`.
+- **The bridges' concrete without rings under headlights** (`render/samplers.rs`, `by_hash/code.rs` of the converter): Vodka's `1951ae2` and `31f7b40` (GPL-3.0-or-later) trace them to the normal maps of one material, read with the title's level for its upscaler. Its shader is not taken; the twin of the sampler is the classic engine's.
 - **DLSS 5 on an RTX 20, 30 or 40** (`crates/leonida-gpu/src/dlssnr/{direct,caller,digest}.rs`, which this engine has in it): Vodka by skuza (`github.com/skuza-oss/vodka`,
   `926b76cb0`, GPL-3.0-or-later). That it must not share the card with DLSS frame generation above 2x, and has to wait 24 frames (`dlssnr/apart.rs`): Anachronic by LITH
   (GPL-3.0-or-later); no code taken.
@@ -283,9 +284,9 @@ The lines of the first commit that named somebody, with their numbers there. The
 
 - 503: Each thick slab repeats the whole chain (oVolkra, VODKA #991,
 - 504: larpcity/larp#4123). Thin layouts have one depth slice per slab.
-- 930: Multi-threaded row-band detile for large (>= 16 MiB) mips (`larpcity/larp#3635`).
-- 1992: larpcity/larp#3845. Per 16-slice slab, addrlib places one 64 KiB
-- 2054: Altroo's compiled addrlib case on larpcity/larp#4123. Coordinates
+- 976: Multi-threaded row-band detile for large (>= 16 MiB) mips (`larpcity/larp#3635`).
+- 2067: larpcity/larp#3845. Per 16-slice slab, addrlib places one 64 KiB
+- 2129: Altroo's compiled addrlib case on larpcity/larp#4123. Coordinates
 
 `crates/leonida-native-formats/src/xma.rs`
 
@@ -1319,6 +1320,11 @@ The lines of the first commit that named somebody, with their numbers there. The
 
 - 763: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
 
+`shaders/replace/48e74d16cbfa45e3.pixel.hlsl`
+
+- From recompdev/tequila v1.0.0 (`05539adb`, `af14da5a`, GPL-3.0-or-later), its `shaders/native/48e74d16cbfa45e3.pixel.hlsl`. Ours: the registers and places of this
+  pack, the word added to the row of each constant, and that it is compiled exact.
+
 `shaders/replace/7c649c422f6208e4.pixel.hlsl`
 
 - 27: table B; 10 (ud[2].z): `USER_POSTFX_STRIPS`, Darner's F1 > Screen effects left out: bit 0 screen gradient,
@@ -1473,6 +1479,7 @@ threads), `files.rs`, `files_card.rs` (what goes ahead, buffers given back, work
 - `fd46520032208bed`, `65de113e23fa4fdd`, `804b342cb4b9d1e9`, `tiled_sun_shadow.hlsli`, `2809db6c31de483d`, `9d1d228b02e56a96` and `ray_bin_offsets.hlsli` are from later
   versions of it (`b2c61554`, `c94d54f4`, `a2451538`, `89c98171`), by way of the usual engine's `../shaders/replace`.
 - `4fb416369fc50b6e` and `meshlets.hlsli` are from COROQ (`a4ce2e71`, `7e7c01b1`, GPL-3.0-or-later), copyright (C) 2026 the Coroq contributors.
+- So is `940c2635dc1312f4` (`a4ce2e71`, its `diffuse_gather.hlsli`); that nought times what is endless or no number stays nought, as on the console, was put back here.
 
 Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 
@@ -1745,6 +1752,10 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 - From vodka-continued (`0288403d`, Sinkleberg, GPL-3.0-or-later): a last piece of the step's extension that ends with the frame is read, and none is
   counted twice. Written as the usual engine has it (`../crates/leonida-formats/src/xma.rs`), with its tests.
 
+`crates/leonida-native-formats/src/texture.rs` (the mip tail in `walk`, `copy_runs`)
+
+- As the usual engine has it (`../crates/leonida-formats/src/texture.rs`).
+
 `crates/leonida-native-formats/src/xma.rs` (`pcm`, `pcm_sse2`)
 
 - After VODKA by skuza (`fcffdc1`, skuzadev, GPL-3.0-or-later): the output goes to 16 bits eight samples at a time. As the usual engine has it
@@ -1941,3 +1952,21 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-pc/src/render/recorder.rs` (`waits_for_blocks`), `src/render/transfer.rs` (`texels`)
 
 - From clancy-larp v3.1.15 (`923634fc`, ka1qux, GPL-3.0-or-later): what paints and packs blocks waits, and a copy out of a texture shaders write.
+
+`crates/leonida-native-pc/src/render/transfer.rs` (`what_fits`)
+
+- From clancy-larp (`b4b6486a`, ka1qux, GPL-3.0-or-later): a copy is cut to the level it goes into, and its tests. Found by edsuuu (VI-BR-PORT `7377418`).
+
+`crates/leonida-native-pc/src/render/pipelines.rs` (`kept_with`)
+
+- From clancy-larp v3.1.16 (`3bac0c75`, ka1qux, GPL-3.0-or-later): a PC with 16 GB keeps as many pipelines as one with 32.
+
+`crates/leonida-native-pc/src/render/rr/filters.rs` (`trust`)
+
+- From the usual engine (`../apps/leonida/src/raw_reflections.rs`): what the screen shows stays in the reflections with Ray Reconstruction, and is trusted at once.
+
+`pack/crates/leonida-native-shader/src/emit/leave.rs`, `lower.rs` (loops at their limit leave by their own end), `src/emit/by_hash/probes.rs` and `tests/light_probes.rs`
+(eight cells asked in a loop)
+
+- From Clancy 3.1.15 (`923634fc`, ka1qux, GPL-3.0-or-later), which has them from Darner (`1ac29631`, pull request 1354, and `336f2a70`, pull request 1346 by Avngr001,
+  GPL-3.0-or-later); the idea of the first and the shape of such loops from larp (`6becc5fc2`, cool_fox). Here on AMD's cards alone, each with a switch.

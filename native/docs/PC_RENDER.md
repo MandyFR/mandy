@@ -463,6 +463,23 @@ on leaves, all eleven things written are the same. At 2560x1440 a run took 0.77 
 light 1.16, with none at all 1.21, against 0.85 for both. NVIDIA's cards had the translated program in their pack until version 5; it has a form with its views
 at registers now (`.compute.tabled`). Nobody has yet looked at leaves with it in the game.
 
+Its mean of the light round a point reads four places at a time. One after the other each is waited for, and all eight at once take so many registers that it is
+slower again. Beside itself as it was, with made-up inputs and the same words written, it takes 4 to 18 % less (RTX 4070 Laptop).
+
+### Views at registers, and loads round a branch
+
+The sun's shadow in its cascades (`191ecaed66eea3b1`) is ours too, and looked its views up in the descriptor heap by number, constants as raw words among them. NVIDIA's
+cards now have it with its views at registers and its constants as constants (`.compute.tabled`): 24 % less where a tile has all kinds of surfaces, 45 % on plain
+ground, the same words written. The projected decals' tiles (`e4a9f58e3acfcf7b`) have it too: 4 to 5 % less with one or two decals on a tile, 9 % with many. Two translated programs have their loads elsewhere (`emit/by_hash.rs`, `LOADS_MOVED`): `a53a7977fe762268` asks ahead of a branch
+for the first four loads behind it, 7 to 8 % less; `2dc364df5d3278b8` loads what one side of a branch alone reads on that side, 2 to 6 % less. It is a matter of the
+program: the same moves gave nothing in `940c2635dc1312f4`, and cost up to 3 % in the fog's march. All off the game, with made-up inputs (RTX 4070 Laptop).
+
+The light of the lamps on the picture (`48e74d16cbfa45e3`, one draw over all of it) is ours on NVIDIA's cards: 41 to 45 % less than the translation, with 96 lamps
+made up over 256 by 256 pixels, 16 rounds. It is compiled exact, which costs nothing here. Of 4.2 million values of light 85 are not those of the exact
+translation, by the last bits, and none once it is the half float the picture keeps. The translation it stands for has fast floats, and 1,461 half floats (0.035 %)
+other than the exact one; so has the pack now beside the pack before. (One round of inputs gives NaN in 10,516 values where the exact translation has a number: the pack before did too, in as many.) The word that is always 0 is added to the rows of its constants, as the translation does (`USER_ZERO`);
+without it 51 % less was measured. The other cards have the translation.
+
 At the lowest setting of the indirect light the program compares no directions (its tolerance is 0). The title then leaves the weight of the light of the
 frame before at nought, so every frame starts from nothing: grain that crawls. Ours keeps the weight there.
 
@@ -922,7 +939,7 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
 * **In play two threads at the most make what may be wanted**, the others wait for draws (`LEONIDA_NATIVE_PIPELINES_IN_PLAY=<n>`; `0`: six, as while it loads).
   A thread that makes what a draw stands still for has a rank above the usual, also when the draw comes while it is at it.
 * **Not all stay.** The driver has 0.3 to 0.5 MB of ordinary memory for a state, none of the card's. The engine's 84,000 are out of the question, and all
-  that was ever drawn with grows with every hour of play. So 4,096 stay at the most, 8,192 on a PC with 32 GB and 16,384 on one with more
+  that was ever drawn with grows with every hour of play. So 4,096 stay at the most, 8,192 on a PC with 16 or 32 GB and 16,384 on one with more
   (`LEONIDA_NATIVE_RENDER_PIPELINES=<n>`): once a second
   (`Pipelines::turn`, the thread `pc-pipelines`) those nobody wanted for longest go, but none that a draw wanted within the last minute. When a
   draw wants one again it is made from disk, in two thousandths of a second. The driver does not give the memory back to Windows, but takes it for the
@@ -954,6 +971,9 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
     Some older NVIDIA drivers refuse the 32 forms of one program at once, on RTX 30 and 40 cards, at every start: the pass that gathers the light of lamps. The pack
     has those in a second, plain form (MAKING_THE_PACK.md, form 3). When the driver refuses the usual form, that one goes on the list and the plain one is made in
     its place, in the same start; whoever has a driver that takes the usual form never sees the other.
+    (They say "no memory", with enough of it. Where the PC was seen to have less than 2 GiB left, the other form is made all the same, but nothing goes on the list, and
+    the step is no whole one: the next start makes the usual form. If it was in play, the usual one is made there again after the next start. Up to 2.2.6 it was
+    listed in either case.)
     So that no PC stands still over such a program even once, the process looks at its own memory ten times a second (`filling.rs`). With 16 GB, or with
     half of the PC's while less than an eighth of that is free (or Windows has less than 2 GB left to give), it ends itself with Windows' error for no memory.
     That counts as a crash: what was in hand is made alone, and what takes as much again alone goes on the list. (4,000 pipelines on 14 threads: 1.2 GB at
@@ -1574,8 +1594,24 @@ called by the file it began in (never its folder). No thread is stopped for it, 
   why. "Most likely at the last one" means that it waited for all before it, so that this was done; "or at one of the 5 before it",
   that those ran beside it and any of the six can be the one. (Reports from before 12-30 name the last one alone, and their mark stood in front of the
   barriers: what they name may never have run, and the work before it is as likely.)
+  A line by itself for each list that was begun and not finished names every program at which the card may be, once in the order the list came to it, with how often that was and `NEW` where
+  no list before had it (`stood.rs`, `which`): a list of the world's things has more than three hundred pieces that wait for nothing, and any can be the one. Such lists have many programs in
+  common anyway; what two or three reports have in common narrows it down. (Of a lost card such a list may only have been under way when Windows cut all queues off.)
+  Of lists that were not begun it names the first by the order they were recorded, with all that is in it, and the programs no list recorded before had, forty of each at the most: a driver may have to do with a program as a list
+  with it is given to a queue for the first time.
   A game that has stood still for half a minute says the same, though its card may well be
-  there. A list is noted as it is closed: one that is not begun may wait behind another, or no queue was given it yet. The lists without programs of the game's have
+  there. So does the log once a card has stood for three seconds (`standing.rs`): it was given work, and none of the engine's five queues comes further. (Those for textures, mappings and copies are
+  not looked at for that.) The line begins with `THE CARD STANDS` and says to which signal each queue has come; the next says for what it waits. It is written once a minute at the most, or when the card has stood for ten, and
+  another says when the card goes on. A queue that waits for a word the game's processor writes late has it too, at a load for instance.
+  Both say as well what memory Windows was asked for and has not given (`asked.rs`): the call or the fence it waits for, how much, for what, by which thread and for how long; then the last that
+  was done, and how often each was asked for since the start. (Not followed: small buffers of our own, and the title's memory as it is opened once at the start.) The next line, by itself, says how
+  much of the card's memory is in use then and how much Windows gives.
+  On Intel's cards the card notes its work on structures for rays more finely (`steps.rs`): each build and each update by a number of its own, and each row of our
+  programs or copies by one. All of that is one piece else, of up to sixty commands and more, and an Arc A750 stood still in a list of which the report named nothing else.
+  The report then says how many of the list's steps were begun, how many are done for sure, the last twelve with how much is in each, and what there is in all. It
+  costs four bytes written for each build and each row; on an Intel card that time was not measured, and no other card writes any. `LEONIDA_NATIVE_CARD_STEPS=0` leaves
+  these writes out and nothing else: they stand between the builds, and may change what a card does there. The log says at its beginning which it is.
+  A list is noted as it is closed: one that is not begun may wait behind another, or no queue was given it yet. The lists without programs of the game's have
   marks too, and are told of by name behind the others: the window's picture, generated pictures, copies of textures, copies of what the processor wrote
   (those only where it cannot write into the card's memory itself). They are noted as a queue is given them. Where the driver takes no marks, or they are off, the line says that the place is not known. (No lock is waited for
   there: if a thread that stands has these notes, the line says that.)
@@ -1596,10 +1632,31 @@ called by the file it began in (never its folder). No thread is stopped for it, 
   A lost card says of every signal that it has come. So its report has what our own thread saw before: "for the last 2013 ms before the loss was seen no signal
   came: its queues had come to signal 130 of 435". Windows cuts all queues off at once, so of a lost card a list "BEGUN AND NOT FINISHED" may only have been under
   way; of one that is still there after half a minute it is where it stands. (The word of a wait is compared with the memory then, which has what the processor wrote; what another queue was to write may be on its way.)
-
+* **The end is put off on Intel's cards while the card has begun nothing** (`put_off.rs`). The engine ends itself when no frame got anywhere for 30 s. Of the reports of Arc A750s that stood still
+  with rays on, five had no list begun, and in all of them the driver's own threads were at work in its compiler half a minute after the last picture; whether the one is for the other nobody has
+  seen. So where a card of Intel's has stood for 15 s with work, is still there and has no list begun, the engine is told that it gets on: for three minutes in one start at the most, whether it
+  stands as the world comes or later. The engine then counts its half minute anew. The log says every ten seconds how far the queues are, how much each of the driver's threads worked, and how much finished code is kept by Windows and Intel's driver and when it last grew; the window's
+  title asks the player to wait. With a list begun and not finished, one without programs of the game's among them, or where every queue with work waits for a word the game has yet to write, or
+  where either is not known, nothing is put off, and the game ends after 30 s as before. Nobody has seen an Arc go on after that.
+* **Two lines for programs that were in lists lost cards were at** (`first_drawn.rs`): when `6ce785f9a3e65af2` with `a5650efaef2741c6`, or `6004555f2283c316` with any pixel program, is first drawn with in
+  a start, and ten frames later that the game goes on. In the usual engine lost RTX 50 cards were at lists with the first of them, new there as a rule. If the second line is missing, the game ended
+  within ten frames of that draw, for whatever reason. `indirect`: how much is drawn the card says; if that was nothing, the second line proves nothing. What the launcher sends of a long log lacks
+  its middle, and these lines with it; so the report on a lost card says itself of each that was drawn how many frames before if that was fewer than ten. It names none that was not, and `WATCHED` in
+  front of a name says that this is no list the card was at.
+* **What nobody bound** gets 1 MiB of noughts, by an address alone, which has no end for the card (on Intel's cards 4 GiB of addresses without memory). A program that reads a root view of the
+  title's own may read behind it at any place up to 2 GiB; all others stay in the first 2048 bytes. The log says once the world is up where the noughts lie and what of ours is behind them
+  (`behind.rs`), and the line on what was recorded how many `root views named nothing`, or an address that could not be reached. (Where the title has memory in its first 2 GiB, a view of
+  address 0 gets the beginning of that stretch and not the noughts. A structure without places and a constant view of the title's that named nothing get the noughts, and are not counted.)
 * `LEONIDA_NATIVE_D3D12_DRED=1` (by itself in the one start after a lost card, where a frame takes the card about a fifth longer, without the slow look at ray lists, not under Wine, where the record stays empty and each draw takes four times as long; `0`: never): when the card is lost, the host's failure line says which command of which of our lists it was at, by name (an indirect one with the size the card read for it), what other list (the window's, Streamline's) it stopped in, and where it stood in none the end of the last list it finished and the beginning of the first it did not; and which textures' memory went in the 8 s before (`crash.rs`:
   a marker in front of every draw, dispatch and build), and the address it could not read, if it kept one, with what lies there and what went
-  lately. (Windows' system log has the driver's own record beside it, source `nvlddmkm`: the same `ESR` address in two losses is the same
+  lately. (What lies there is known of the title's memory and its windows, of every buffer of ours that is counted or lies in a heap that is (`ours.rs`), of the descriptor
+  heaps, of what stands for constants nobody bound, and of the structures for rays and what is kept beside them: with whether memory is behind the address by our books at the time of
+  the report, which need not be what the card had. Where textures lie nobody is told. So "in nothing this log knows" does not say that nothing of ours is there.) The report also
+  counts the slots of the table that got another view since the last second or the one before began because a texture of the files had come or moved. Nothing waits for lists
+  on their way for that. Direct3D does not allow it where one of them reads the slot just then; whether one ever does nobody has looked. It counts the structures of instances the
+  engine had built with none in them as well. On Intel's cards an address below 2^44 is looked up a second time, as a place among the tiled addresses at the top (`crash.rs`): there our
+  windows, the structures for rays and what is kept beside them lie, and that such an address has lost its upper bits is inferred, not known. A hit there proves little: there are many of those
+  buffers, 2 to 4 GiB each, so a small multiple of 4 GiB easily falls into one, also if it is only two numbers read as an address. (Windows' system log has the driver's own record beside it, source `nvlddmkm`: the same `ESR` address in two losses is the same
   instruction.) With it the lists of instances are also gone through on the processor, slowly, and the first bad instance of each kind is
   written down.
 * The scene runner's `shot` also asks for a contact sheet (`sheet.rs`): `<shot>-targets1.bmp` and on, every texture we draw into in a tile of 320 x
@@ -1683,6 +1740,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_SCRIPT_RATE=0` | with no limit of the frame rate the game's scripts are told 1,000 frames a second, and wait too long by it (the usual engine's fix) |
 | `LEONIDA_NATIVE_PARTICLES_BOUND=0` | the program of the screen's particles (`186de5778eb555c8`) is dispatched with whatever count the engine has, not with 65,535 groups along an axis at the most and none past 2^20 (`runaway.rs`; dispatches whose numbers the card reads are the engine's either way) |
 | `LEONIDA_NATIVE_LAMP_SHADOWS=0` | with "Ray-traced local shadows" above Low the pack's own seven programs of the lamps' shadows run, as they did: the lighting reads the root of the visibility (`renewed.rs`, "The lamps' shadows") |
+| `LEONIDA_NATIVE_RR_SCREEN_RAYS=0` | with Ray Reconstruction, mirrored rays do not look at the picture first, and what they hit is not lit as the picture is, as it was: a lit sign is missing in the puddle before it (`rr/filters.rs`) |
 | `LEONIDA_NATIVE_RR_ENDLESS=0` | with Ray Reconstruction, a mirrored sample that is endlessly bright is black, as it was, not the brightest the picture holds (`rr/energy.rs`) |
 | `LEONIDA_NATIVE_RR_RAW_GRAIN=0` | with raw reflections (`rr_raw`), each point of a dull surface shows its own ray alone, as it was, not the average of its surface's rays around it: more grain at rest (`rr/energy.rs`) |
 | `LEONIDA_MESH_PLAIN_RASTER` | `0`: an RX 7000 under Windows draws mesh pipelines with the conservative rasterization the engine asks for, with which AMD's driver was seen to hang there; `1`: every card goes without. The classic renderer's switch |
@@ -1714,15 +1772,22 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_SHADER_JOINED_ADDITIONS=0` | on Intel's cards under Windows each ray of the indirect light is counted by itself where they are sorted by their ways (`cb6adcc6da2613ff`); by itself the rays of a wave that go into one counter are counted together, once. The counters end the same. On an Arc B580 0.67 ms of a frame became 0.19, by a report of an earlier port; not measured here. Another pack, made at the next start |
 | `LEONIDA_NATIVE_SHADER_WHOLE_WAVES=0` | on RX 9000 cards (under Wine on RX 7000 ones too) 22 compute programs leave it to the driver how many lanes run at once; by itself they ask for 64, as on the console. A few hundredths of a millisecond each on an RX 9070, by a report of an earlier port; not measured here. Another pack, made at the next start |
 | `LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS=0` | on AMD's cards our own programs are the builds every other card has; by itself they are compiled without the `fast` flag (dxc's `-Gis`), which lets AMD's compiler take out guards against infinite numbers and those that are none (another pack, made at the next start) |
+| `LEONIDA_NATIVE_SHADER_LEAN_BOUNDS=0`, `_VALUES=0`, `_GUARDS=0`, `_READS=0`, `_WAVES=0` | on AMD's cards the programs do without that part of the clean-up NVIDIA's get whole: the bound that reads of one view share; whole numbers, tests, selects and blocks folded; selects whose readers want one side; reads of one place made once and of neighbours together; votes and counts of lanes in their shortest form. By itself each is on (another pack each, made at the next start; `pack/README.md`, "The clean-up on AMD's cards") |
+| `LEONIDA_NATIVE_SHADER_LEAN_REPEATED_TESTS=1`, `LEONIDA_NATIVE_CLASS_CONE=1` | for `make-pack` on AMD's cards: two branches in a row on one condition are one; the console's rule that 0 times anything is 0 stays only where the program itself can make an infinite number. By itself neither is done there: the first takes a place away where lanes come together, the second trusts what is read from memory to be finite |
+| `LEONIDA_NATIVE_SHADER_SUN_TRANSLATED=0` | on AMD's cards the program of the sun's shadows from its maps (`191ecaed66eea3b1`) is ours, as on every other card; by itself it is the translation, of which AMD's compiler makes half as many instructions, as in the classic renderer (another pack, made at the next start) |
+| `LEONIDA_NATIVE_SHADER_LOOPS_LEAVE=0`, `LEONIDA_NATIVE_SHADER_PROBE_LOOP=0` | on AMD's cards a lane at a loop's limit in a compute program returns from the program again, not by the loop's own end; and the program that places the light probes asks its eight cells as the title wrote it out. Both ask AMD's compiler for much memory of each lane's own, which is slow once the card is full (another pack each, made at the next start; `pack/README.md`, "What an AMD compiler has no register for") |
 | `LEONIDA_NATIVE_SHADER_FOG_TRANSLATED=0` | on RX 9000 cards (under Wine on RX 7000 ones too) one program of the fog, that of its tiles of class 4, is ours as on other AMD cards; by itself it is the translation, as on NVIDIA's: tried against blue points in the fog, one place in each group of 8 x 4, seen on an RX 9070 XT; whether it helps is not known (another pack, made at the next start) |
 | `LEONIDA_NATIVE_SHADER_FOG_EXACT=0` | on RX 9000 cards (under Wine on RX 7000 ones too) that translation, and since version 6 of the pack a second one of the fog (`90f66a7ce8cd6085`, the tiles of class 7, for which only rain is said to ask), have the fast floats every other one has, which suppose that no number is infinite or none; by itself they are made as with `LEONIDA_NATIVE_FAST_FP=0`: tried against the same blue points; whether it helps is not known, and what it costs was not measured on such a card. It is one switch for both: the second alone cannot be tried with it (another pack, made at the next start) |
 | `LEONIDA_NATIVE_SHADER_CABLES=0` | power cables are as the game has them: a thin one up to half again as wide as it is, with the pixels that are too many taken away by a noise of the frame, which is made for the game's own filter and which an upscaler makes a frayed rope of; by itself a cable of the main picture keeps all of its pixels (another pack, made at the next start) |
+| `LEONIDA_NATIVE_SHADER_VIEW_ENDS=0` | on NVIDIA's cards a program takes a view from wherever in the heap the number says that it read from the game's memory, past the heap's end, too; by itself such a place ends with the game's own views, at one that is empty, as on every other card (another pack, made at the next start) |
+| `LEONIDA_NATIVE_SHADER_VIEW_ENDS_ALL=0` | the same for all but the 318 programs that a ray's hits call |
 | `LEONIDA_NATIVE_SHADER_MESH_ROWS=0` | on NVIDIA's cards the mesh programs read the constants of their tables at the rows their code names; by itself at rows the driver does not know, as the pixel programs behind them do, for the driver returns stale values for some of the others (another pack, made at the next start; `pack/README.md`, "Constants at rows the driver does not know") |
 | `LEONIDA_NATIVE_SHADER_LIGHT_APART=0` | on RX 6000 cards the light around says that its lanes have one place in the heap together; by itself that they differ, for a card was lost in it |
 | `LEONIDA_NATIVE_SHADER_HELPER_AT_ENTRY=0` | on RX 7000 cards the pixel programs that discard ask in each round of their loops whether a pixel is a helper; by itself they ask once, as they begin, for AMD's driver hung in some of them |
 | `LEONIDA_NATIVE_RENDER_COMPILE_ROOM=0` | before play as many pipelines are compiled at once as there are threads, whatever that takes of the memory; by itself fewer begin on an Intel card of the Arc A kind or inside a Core Ultra 100 or 200H, and on every PC one waits for another while the process has much already (`filling.rs`) |
 | `LEONIDA_NATIVE_RAY_INPUTS_ANEW=0` | corners of a ray structure in streamed memory whose buffer is gone are not copied where another such copy lies in the same 64 KiB, as it was: rays may see old ones (`Space::only_copied`; the log's line "space" counts the copies) |
 | `LEONIDA_NATIVE_RENDER_WORDS_WAKE=0` | words the card writes are looked for every millisecond until they are there, as it was, and not when their fence wakes the thread that follows the queues (`Signals::write`) |
+| `LEONIDA_NATIVE_RENDER_COPY_FIT=0` | a copy between textures is given to the card as large as the engine asks for it, also into a level that is smaller; by itself it is cut to what fits, or the small levels of what is painted on a character (tattoos, dirt) keep what lay in their memory |
 | `LEONIDA_NATIVE_RENDER_WAITS_THERE=0` | a queue waits for a word also when the card has it by then, which ends a call of `ExecuteCommandLists`, as it was (`Signals::is_there`; the log's line "lists" counts them) |
 | `LEONIDA_NATIVE_RAY_FILES_OWN=0` | whatever lies at the address an entry of the engine's names is taken for that file's structure, and what the engine gives back for a file goes even if it is another's by then, as it was (`Rays::is_of`, `file_back`; the log's line "structures" counts both: "of files") |
 | `LEONIDA_NATIVE_BUILDS_ROOM_MB=<n>` | each context that records has so many MiB for the builds of structures for rays to work in, at first; without it 32, and 8 on a card with at most 10 GiB (there are eight contexts: 64 MiB of the card and not 256). A build that needs more gets it (`structures.rs`) |
@@ -1766,11 +1831,12 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_VSYNC=1` | every present waits for the screen's refresh (as `sync_interval`) |
 | `LEONIDA_NATIVE_NO_TEARING=1` | presents are left to the desktop, which shows them with the refresh (the menu's VSync, `LEONIDA_VSYNC` of the usual engine); pictures of Streamline's frame generation wait for the refresh, where it says that they can |
 | `LEONIDA_FPS_PANEL=off`, `=small`, `=full` | what F3 shows from the start, whatever it was left at |
-| `LEONIDA_NATIVE_SHORTER=0`, `=1`, `=<hash>[,...]` | 55 shorter versions of 44 of the game's programs, on with NVIDIA's cards and off with others until they were looked at there; `1`: all, hashes: all but those. Each is used only where its bindings, signatures and wanted features fit the pack's own. `render/shorter/alike.rs` sets one beside the game's own on the card. Five of them, the usual engine's, take 35 to 88 % less than the pack's own there (RTX 4070 Laptop, made-up inputs): the local exposure's grid `fd46520032208bed`, the sun's shadow outside the cascades `65de113e23fa4fdd` and `804b342cb4b9d1e9`, the bins of rays `2809db6c31de483d` and `9d1d228b02e56a96`; not measured in the game |
+| `LEONIDA_NATIVE_SHORTER=0`, `=1`, `=<hash>[,...]` | 57 shorter versions of 46 of the game's programs, on with NVIDIA's cards and off with others until they were looked at there; `1`: all, hashes: all but those. Each is used only where its bindings, signatures and wanted features fit the pack's own. `render/shorter/alike.rs` sets one beside the game's own on the card. Five of them, the usual engine's, take 35 to 88 % less than the pack's own there (RTX 4070 Laptop, made-up inputs): the local exposure's grid `fd46520032208bed`, the sun's shadow outside the cascades `65de113e23fa4fdd` and `804b342cb4b9d1e9`, the bins of rays `2809db6c31de483d` and `9d1d228b02e56a96`; not measured in the game. The light from the probes for leaves, cloth and skin (`940c2635dc1312f4`) takes 7 to 12 % less there where a surface is large, and the same where every pixel is another one. The light that bounces (`34fb51b8a0312e82`) is ours in the pack already; the one here reads the light round a point four places at a time, for 4 to 18 % less with the same words written. The journal names once, with the reason, those that are on and that the pack has no place for |
 | `LEONIDA_NATIVE_SHADER_LANES=1`, `=0` | NVIDIA's cards under Windows: some mesh programs take several of the console's lanes in a thread (on; "Several lanes in a thread"). The first start with it makes `render.woven.pack` within seconds and compiles the pipelines of those programs; `0` is the way back, and finds the usual pipelines as they were |
 | `LEONIDA_NATIVE_HALF_PAIRS=1`, `=0` | NVIDIA's cards under Windows: 16-bit values go from mesh to pixel programs two to a dword (on; "16-bit values two to a dword"). The first start with it makes `render.packed.pack` and compiles the pipelines of those pairs; `0` is the way back, and finds the usual pipelines as they were |
 | `LEONIDA_NATIVE_ANISO=<0 to 16>`, `LEONIDA_NATIVE_ANISO_ALL=0` | samples for surfaces seen at a slant (16); only where the engine's sampler asks for several itself |
 | `LEONIDA_NATIVE_STATIC_ANISO=0` | the anisotropic samplers in programs (the ground and other surfaces) keep the engine's 4 or 8 samples instead of 16. They keep them too where `LEONIDA_NATIVE_ANISO` or the player's `anisotropic_16` says something else than 16 |
+| `LEONIDA_NATIVE_ROAD_NORMALS=0` | the bridges' concrete reads its normal maps at the finer level the upscaler asks for, as the engine has it. Otherwise it reads them through a sampler without that (`render/samplers.rs`, `TWINS`): its grooves made rings under headlights |
 | `LEONIDA_NATIVE_PRESENT_UNLOCKED=0` | the thread that shows generated pictures keeps the window's lock while it presents |
 | `LEONIDA_NATIVE_RENDER_PICTURES_BESIDE=<0\|1>` | generated pictures are made on the engine's queue (`0`) or beside its next frame (`1`); by itself beside it on cards with more than 10 GiB |
 | `LEONIDA_NATIVE_RENDER_WAIT=0` | a draw whose pipeline is not made yet is left out instead of waiting up to 5 s |
@@ -1859,7 +1925,10 @@ went, and the camera; all of those are the engine's, found by the formats of its
 makes them alone. That takes memory of its own, up to half a gigabyte at 3840x2160, which goes back once Ray Reconstruction has made every
 picture for five seconds (or 300 pictures, if those are over sooner). It can be switched while the game runs, but the engine's own two
 filters of mirrored light can only be left off if it is on at the start. With them goes what else keeps
-the model from seeing the rays themselves (`raw_reflections` in `leonida-native-game`): light of earlier frames, rays of screen space, and one ray for four points. The
+the model from seeing the rays themselves (`raw_reflections` in `leonida-native-game`): light of earlier frames, and one ray for four points. (Until version
+2.2.6 the rays of screen space went too. But a lit sign is bright in the picture and dark in the rays' scene: it was missing on the wet road before it. So
+rays look at the picture first, and a point the picture shows is lit as it is there; the engine would trust the picture for that only eight frames behind a
+cut, so it is told to at once.) The
 engine's own budget still says how many of the points get a ray, but its passes for reflections work on four times as many, and up to four times the rays
 are traced where the budget allows it. The last of the engine's four presets has that grid by itself. What it costs is not measured.
 Once Ray Reconstruction is off, given up, DLSS is not the upscaler, or it made no picture for 300 frames, the filters and all of that are back from the next

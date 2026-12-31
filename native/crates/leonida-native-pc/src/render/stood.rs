@@ -12,7 +12,7 @@
 //! beside each other, and any of them may be the one the card stands at: the report says how many they are. It says "most likely", for
 //! Direct3D promises of such a number only that it is written "after all preceding commands in the command stream have started" (Microsoft's page on
 //! `D3D12_WRITEBUFFERIMMEDIATE_MODE`, `MARKER_IN`); that the front end stops at a wait is how cards are built. (The card could say itself what is done, by one
-//! more number a piece. Measured on an RTX 3090 that costs it 0.2 to 0.3 us each.) Which of a list's programs were in use for the first time is told as
+//! more number a piece. Measured on an RTX 3090 that second number costs it 0.2 to 0.3 us each, behind a wait.) Which of a list's programs were in use for the first time is told as
 //! well: the one that all losses of a kind have in common was, each time.
 //! (`LEONIDA_NATIVE_CARD_MARKS=0`: nothing is written. As the usual engine's marks are, `leonida-gpu` `standing.rs`.)
 use std::collections::HashMap;
@@ -28,16 +28,19 @@ use windows::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, Vi
 use windows::core::Interface;
 
 use super::recorder::Open;
+use super::steps::{self, Does, Step, Steps};
 
 /// Lists that have marks, by their number.
 const LISTS: usize = 2048;
 /// Places for lists that no recorder has: some hundred are used again and again.
 const ASIDE: usize = 256;
-/// Numbers of a list: written as it begins, once it is done, and as it goes on with a piece of its work (which one, from 1 on; the fourth is not used).
+/// Numbers of a list: written as it begins, once it is done, and as it goes on with a piece of its work (which one, from 1 on), or on Intel's cards with a step
+/// of its work on structures for rays ([`super::steps`]).
 const WORDS: usize = 4;
 const BEGUN: usize = 0;
 const ENDED: usize = 1;
 const PROGRAM: usize = 2;
+const STEP: usize = 3;
 /// Beside the number of a piece: it waited until all before it was done.
 const WAITED: u32 = 1 << 31;
 /// Programs have numbers from here on; below are the kinds of our own work ([`super::clock`]), and three that it does not count.
@@ -108,6 +111,8 @@ pub(crate) struct Stood {
     programs: Vec<u32>,
     /// The last of them is not noted yet: its barriers come first.
     waits: bool,
+    /// Its steps with structures for rays, where the card notes them.
+    steps: Option<Steps>,
 }
 
 /// A list as it went to the card.
@@ -115,6 +120,7 @@ struct Sent {
     number: u32,
     queue: D3D12_COMMAND_LIST_TYPE,
     programs: Vec<u32>,
+    steps: Vec<Step>,
 }
 
 /// A program that some list was set to.
@@ -179,7 +185,9 @@ pub(super) fn memory(device: &ID3D12Device, bytes: usize) -> windows::core::Resu
         super::ours::counted(super::ours::Kind::ReadBack, &heap, whole as u64);
         let mut buffer: Option<ID3D12Resource> = None;
         device.CreatePlacedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut buffer)?;
-        Ok((memory as usize, heap, buffer.ok_or_else(windows::core::Error::empty)?))
+        let buffer = buffer.ok_or_else(windows::core::Error::empty)?;
+        super::ours::lies(super::ours::Kind::ReadBack, &buffer, whole as u64);
+        Ok((memory as usize, heap, buffer))
     }
 }
 
@@ -308,6 +316,7 @@ impl Marks {
         open.stood.at = 0;
         open.stood.programs.clear();
         open.stood.waits = false;
+        open.stood.steps = None;
         // SAFETY: a plain question.
         let kind = unsafe { open.list.GetType() }.0;
         if open.number >= LISTS || !(0..31).contains(&kind) || self.kinds & (1 << kind) == 0 {
@@ -319,6 +328,10 @@ impl Marks {
         (open.stood.at, open.stood.number) = (at, number);
         // Both once what is before them in the queue has begun: no program of this time yet, then the list.
         writes(open, PROGRAM, 0, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN);
+        if steps::noted() {
+            writes(open, STEP, 0, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN);
+            open.stood.steps = Some(Steps::default());
+        }
         writes(open, BEGUN, number, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN);
     }
 
@@ -335,7 +348,8 @@ impl Marks {
         }
         // (The one it had goes back: a list of thousands of draws need not find room each time.)
         let programs = std::mem::take(&mut open.stood.programs);
-        let before = sent[open.number].replace(Sent { number: open.stood.number, queue, programs });
+        let steps = open.stood.steps.take().map(|s| s.all).unwrap_or_default();
+        let before = sent[open.number].replace(Sent { number: open.stood.number, queue, programs, steps });
         open.stood.programs = before.map(|s| s.programs).unwrap_or_default();
     }
 
@@ -351,6 +365,34 @@ impl Marks {
         }
     }
 
+    /// See [`begun`].
+    fn begun(&self) -> Option<usize> {
+        let (sent, aside) = (soon(&self.sent)?, soon(&self.aside)?);
+        let any = self.unmarked.load(Relaxed) == 0 && sent.iter().any(Option::is_some);
+        let is_begun = |place, number| self.word(place, BEGUN) == number && self.word(place, ENDED) != number;
+        let ours = aside.values().filter(|l| l.given.is_some() && is_begun(l.place, l.number)).count();
+        any.then(|| ours + sent.iter().enumerate().filter(|(i, s)| s.as_ref().is_some_and(|s| is_begun(*i, s.number))).count())
+    }
+
+    /// Every program at which the card may have been in the lists it had begun and not finished, once each, in the order the list came to it: how often it did, and whether no
+    /// list before had it. Not those before the last wait, for they are done. (A line for each list: the launcher takes the middle out of one with more than 24,000 letters.)
+    ///
+    /// The report itself names the last [`NAMES`] pieces of work alone. A list of the world's things has more than three hundred that wait for nothing, and any of them can be the
+    /// one: one report does not tell which. What two or three have in common narrows it down.
+    fn which(&self) -> Vec<String> {
+        let (Some(sent), Some(known)) = (soon(&self.sent), soon(&KNOWN)) else {
+            return vec!["which lists these are and at which programs the card may be is not said: another thread has our notes of them".into()];
+        };
+        let mut lists: Vec<(usize, &Sent)> = sent.iter().enumerate().filter_map(|(i, s)| Some((i, s.as_ref()?))).collect();
+        lists.retain(|(i, s)| self.word(*i, BEGUN) == s.number && self.word(*i, ENDED) != s.number);
+        lists.sort_by_key(|(_, s)| s.number);
+        let mut told: Vec<String> = lists.iter().take(TOLD).map(|(i, s)| each_once(s, self.word(*i, PROGRAM), &known)).collect();
+        if lists.len() > TOLD {
+            told.push(format!("and {} lists more", lists.len() - TOLD));
+        }
+        told
+    }
+
     fn says(&self, sent: &[Option<Sent>], known: &[Known], through: bool) -> String {
         if sent.iter().all(Option::is_none) {
             return NO_MARKS.into();
@@ -361,15 +403,17 @@ impl Marks {
             n => known.get((n - FIRST) as usize).map_or_else(|| format!("program {n}"), |k| k.name.clone()),
         };
         let mut stood = Vec::new();
-        let (mut done, mut not_begun) = (0, 0);
+        let (mut done, mut waits) = (0, Vec::new());
         for (i, s) in sent.iter().enumerate().filter_map(|(i, s)| Some((i, s.as_ref()?))) {
             match (self.word(i, BEGUN) == s.number, self.word(i, ENDED) == s.number) {
                 (_, true) => done += 1,
-                (true, false) => stood.push((s, self.word(i, PROGRAM))),
-                (false, false) => not_begun += 1,
+                (true, false) => stood.push((s, self.word(i, PROGRAM), self.word(i, STEP))),
+                (false, false) => waits.push(s),
             }
         }
-        stood.sort_by_key(|(s, _)| s.number);
+        let not_begun = waits.len();
+        stood.sort_by_key(|(s, ..)| s.number);
+        waits.sort_by_key(|s| s.number);
         let mut text = format!("; of the lists it had, the card had finished {done}, begun and not finished {}, and not begun {not_begun}", stood.len());
         let unmarked = self.unmarked.load(Relaxed);
         if stood.is_empty() && not_begun == 0 {
@@ -385,7 +429,7 @@ impl Marks {
         if stood.len() > 1 {
             text += "; in the order they were recorded";
         }
-        for (s, begun) in stood.iter().take(TOLD) {
+        for (s, begun, step) in stood.iter().take(TOLD) {
             let (last, far) = came(&s.programs, *begun, name);
             let queue = if s.queue == D3D12_COMMAND_LIST_TYPE_COMPUTE { "compute" } else { "graphics" };
             let _ = write!(text, "; list {} ({queue} queue) BEGUN AND NOT FINISHED, the last it went on with: {last}", s.number);
@@ -396,10 +440,78 @@ impl Marks {
             if !new.is_empty() {
                 let _ = write!(text, "; IN USE FOR THE FIRST TIME in it: {}", new.iter().map(|&n| name(n)).collect::<Vec<_>>().join(", "));
             }
-            let _ = write!(text, "; {far}");
+            let _ = write!(text, "; {far}{}", steps::told(&s.steps, *step));
         }
-        text
+        text + &not_yet(&waits, known, name)
     }
+}
+
+/// So many programs of a list are named at the most by [`each_once`]: some sixty letters each.
+const EACH: usize = 300;
+
+/// See [`Marks::which`]. The card had begun so many pieces of the list's work (`begun`).
+fn each_once(s: &Sent, begun: u32, known: &[Known]) -> String {
+    let queue = if s.queue == D3D12_COMMAND_LIST_TYPE_COMPUTE { "compute" } else { "graphics" };
+    let list = format!("list {} ({queue} queue)", s.number);
+    let begun = &s.programs[..(begun as usize).min(s.programs.len())];
+    let Some(last) = begun.len().checked_sub(1) else { return format!("{list}, at none of its programs yet") };
+    let done = begun.iter().rposition(|n| n & WAITED != 0).unwrap_or(0);
+    let name = |n: u32| match n.checked_sub(FIRST) {
+        None => OURS.get(n as usize).map_or_else(|| format!("work of kind {n}"), |&n| n.to_owned()),
+        Some(n) => known.get(n as usize).map_or_else(|| format!("program {n}"), |k| k.name.clone()),
+    };
+    // (By name: the same programs with another state are another pipeline, and have a number of their own.)
+    let mut each: Vec<(String, u32)> = Vec::new();
+    for name in begun[done..].iter().map(|n| name(n & !WAITED)) {
+        match each.iter_mut().find(|(of, _)| *of == name) {
+            Some((_, times)) => *times += 1,
+            None => each.push((name, 1)),
+        }
+    }
+    let told = |(name, times): &(String, u32)| {
+        // (The first of that name is the first that any list went on with.)
+        let new = known.iter().find(|k| k.name == *name).is_some_and(|k| k.first == s.number);
+        format!("{name}{}{}", if *times == 1 { String::new() } else { format!(" x{times}") }, if new { " NEW" } else { "" })
+    };
+    let more = each.len().saturating_sub(EACH);
+    format!(
+        "{list}, at one of {} pieces of work of {} kinds, or at a wait or a copy of ours between them; each kind once, in the order the list came to it (x: so often; NEW: no list \
+         before had it): {}{}",
+        last + 1 - done,
+        each.len(),
+        each.iter().take(EACH).map(told).collect::<Vec<_>>().join(", "),
+        if more == 0 { String::new() } else { format!(" and {more} more") }
+    )
+}
+
+/// So many programs of lists that were not begun are named at the most.
+const NOT_YET: usize = 40;
+
+/// Of the lists that were not begun, `waits`, in the order they were recorded: what is in the first, and which programs no list before had. A driver may have to do with
+/// a program as a list with it is given to a queue for the first time.
+fn not_yet(waits: &[&Sent], known: &[Known], name: impl Fn(u32) -> String) -> String {
+    let Some(first) = waits.first() else { return String::new() };
+    let some = |all: Vec<String>| {
+        let more = all.len().saturating_sub(NOT_YET);
+        all.into_iter().take(NOT_YET).collect::<Vec<_>>().join(", ") + &if more == 0 { String::new() } else { format!(" and {more} more") }
+    };
+    let mut its: Vec<u32> = Vec::new();
+    for n in first.programs.iter().map(|n| n & !WAITED) {
+        if !its.contains(&n) {
+            its.push(n);
+        }
+    }
+    let queue = if first.queue == D3D12_COMMAND_LIST_TYPE_COMPUTE { "compute" } else { "graphics" };
+    let mut text = format!("; the first list not begun, by the order they were recorded, is {} ({queue} queue), with: {}", first.number, some(its.into_iter().map(&name).collect()));
+    let is_new = |n: u32, list: u32| n >= FIRST && known.get((n - FIRST) as usize).is_some_and(|k| k.first == list);
+    let mut new: Vec<(u32, u32)> = waits.iter().flat_map(|s| s.programs.iter().map(|n| (s.number, n & !WAITED))).filter(|&(list, n)| is_new(n, list)).collect();
+    new.sort_unstable();
+    new.dedup();
+    let _ = write!(text, "; in lists not begun and in none recorded before: {} programs", new.len());
+    if !new.is_empty() {
+        let _ = write!(text, ": {}", some(new.into_iter().map(|(list, n)| format!("{} (list {list})", name(n))).collect()));
+    }
+    text
 }
 
 fn writes(open: &Open, which: usize, number: u32, mode: D3D12_WRITEBUFFERIMMEDIATE_MODE) {
@@ -439,7 +551,14 @@ fn marks_of(list: &ID3D12GraphicsCommandList7) -> Option<&'static Marks> {
         // SAFETY: a plain question.
         let made = unsafe { list.GetDevice(&mut device) }.and_then(|()| Marks::new(device.as_ref().ok_or_else(windows::core::Error::empty)?));
         match &made {
-            Ok(_) => tracing::info!("PC renderer: the card notes in which of our lists and at which program it is, for the report should it be lost (LEONIDA_NATIVE_CARD_MARKS)"),
+            Ok(_) => {
+                let steps = match (super::card::intel().is_some(), steps::noted()) {
+                    (true, true) => ", and at which step of its work on structures for rays (LEONIDA_NATIVE_CARD_STEPS)",
+                    (true, false) => ", but NOT at which step of its work on structures for rays: LEONIDA_NATIVE_CARD_STEPS=0",
+                    _ => "",
+                };
+                tracing::info!("PC renderer: the card notes in which of our lists and at which program it is, for the report should it be lost (LEONIDA_NATIVE_CARD_MARKS){steps}");
+            }
             Err(e) => tracing::warn!(error = %e, "PC renderer: no memory for the card to note in which of our lists it is"),
         }
         made.ok()
@@ -505,6 +624,23 @@ pub(super) fn is_next(open: &mut Open, waited: bool) {
 /// What `open` went on with last, for the list that goes on with the same.
 pub(super) fn last(open: &Open) -> Option<u32> {
     open.stood.programs.last().map(|n| n & !WAITED)
+}
+
+/// The next command of `open` is of work on structures for rays: this, with so much in it.
+pub(super) fn step(open: &mut Open, does: Does, of: [u64; 2]) {
+    if let Some(steps) = &mut open.stood.steps
+        && steps.takes(does, of)
+    {
+        let number = steps.all.len() as u32;
+        writes(open, STEP, number, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN);
+    }
+}
+
+/// What comes next of that work waits until all before it is done.
+pub(super) fn step_waits(open: &mut Open) {
+    if let Some(steps) = &mut open.stood.steps {
+        steps.waits = true;
+    }
 }
 
 /// Whether the card is to note something in front of what is recorded next.
@@ -605,6 +741,22 @@ pub(super) fn aside_given(list: &ID3D12GraphicsCommandList7, of: Aside) {
 /// Said where the card noted nothing of our lists: they are off, or its driver takes none.
 const NO_MARKS: &str = "; none of its lists has marks: where it stands is not known";
 
+/// How many of our lists the card has begun and not finished, those without programs of the game's among them. `None`: that is not known, for lists have no marks, or
+/// another thread has our notes of them. (Of those without programs of the game's, [`bare`] says how many have none.)
+pub(super) fn begun() -> Option<usize> {
+    MARKS.get()?.as_ref()?.begun()
+}
+
+/// How many lists without programs of the game's went to a queue without marks since the start.
+pub(super) fn bare() -> u32 {
+    MARKS.get().and_then(Option::as_ref).map_or(0, |marks| marks.bare.iter().map(|n| n.load(Relaxed)).sum())
+}
+
+/// Of each list the card had begun and not finished, a line for each: every program it may be at, once ([`Marks::which`]). None: it had begun none, or there are no marks.
+pub(super) fn which() -> Vec<String> {
+    MARKS.get().and_then(Option::as_ref).map_or_else(Vec::new, Marks::which)
+}
+
 /// For the report on a lost card, and on a game that stands still.
 pub(super) fn told() -> String {
     told_of(MARKS.get().and_then(Option::as_ref))
@@ -635,6 +787,11 @@ pub(crate) mod tests {
         with_any.inspect(|&(i, all)| assert_eq!(marks.word(i, PROGRAM), all, "list {i}")).count()
     }
 
+    /// The steps `open` took with structures for rays, if the card notes them.
+    pub(crate) fn steps_of(open: &Open) -> Option<Vec<Step>> {
+        open.stood.steps.as_ref().map(|s| s.all.clone())
+    }
+
     /// What `open` went on with, where all of it is ours.
     pub(crate) fn pieces(open: &Open) -> Vec<&'static str> {
         open.stood.programs.iter().map(|&kind| name_of_ours(kind & !WAITED)).collect()
@@ -649,7 +806,7 @@ pub(crate) mod tests {
 
     /// The card's marks of `open` would go to the address `at`, though nobody has made any memory for them: for a list that only writes down what it is told.
     pub(crate) fn as_if_marked(open: &mut Open, at: u64) {
-        open.stood = Stood { at, number: 7, ..Stood::default() };
+        open.stood = Stood { at, number: 7, steps: steps::noted().then(Steps::default), ..Stood::default() };
     }
 
     fn open(gpu: &Gpu, number: usize) -> (ID3D12CommandAllocator, Open) {
@@ -800,7 +957,16 @@ pub(crate) mod tests {
         // SAFETY: lists of ours, complete.
         unsafe { l.list.Close().and_then(|()| copies.1.Close()) }.unwrap();
         gpu.execute(&l.list);
+        assert_eq!(marks.begun(), Some(0), "one of ours waits, and is not begun");
         gpu.execute(&copies.1);
+        // For whoever asks whether waiting may help it is begun as any other. One without marks among the game's lists, or our notes in another's hands: not known.
+        assert_eq!(marks.begun(), Some(1));
+        let books = held(&marks.aside);
+        assert_eq!(std::thread::scope(|s| s.spawn(|| marks.begun()).join().unwrap()), None);
+        drop(books);
+        marks.unmarked.store(1, Relaxed);
+        assert_eq!(marks.begun(), None);
+        marks.unmarked.store(0, Relaxed);
         let told = "; of the lists it had, the card had finished 1, begun and not finished 0, and not begun 0: it was at none of them; lists without programs of the \
                     game's: copies of textures: 1 given, 1 BEGUN AND NOT FINISHED";
         assert_eq!(marks.told(), told);
@@ -855,15 +1021,27 @@ pub(crate) mod tests {
                 is_next(l, true);
                 assert_eq!(l.stood.programs, [old, 2, new].map(|n| n | WAITED));
             } else {
+                if i == 2 {
+                    let new = number(l, || "cs 7777777788888888".into());
+                    goes_on(l, new);
+                    is_next(l, true);
+                }
                 ends(l);
             }
             marks.sent(l);
             // SAFETY: the list is ours and complete.
             unsafe { l.list.Close() }.unwrap();
         }
+        // (What waits is told of last: the third list, all that is in it, and what no list before it had.)
+        let third = all[2].1.stood.number;
+        let waits = format!(
+            "; the first list not begun, by the order they were recorded, is {third} (graphics queue), with: cs 1111111122222222, copies, cs 7777777788888888; in lists not begun and in none recorded before: 1 programs: \
+             cs 7777777788888888 (list {third})"
+        );
         all[..2].iter().for_each(|(_, l)| gpu.execute(&l.list));
         let told = marks.told();
         assert!(told.starts_with("; of the lists it had, the card had finished 1, begun and not finished 1, and not begun 1; list "), "{told}");
+        assert_eq!(marks.begun(), Some(1));
         // The same of a card that is still there, in a game that stands still. A thread that stands with our notes in its hands keeps them: the report says
         // so, and does not stand there too.
         assert_eq!(marks.told(), told);
@@ -871,6 +1049,7 @@ pub(crate) mod tests {
         let not_said = "; in which of its lists the card stands is not said: another thread has our notes of them";
         let lists = held(&marks.sent);
         assert_eq!(elsewhere(), not_said);
+        assert_eq!(std::thread::scope(|s| s.spawn(|| marks.begun()).join().unwrap()), None, "it is not known then");
         drop(lists);
         let programs = held(&KNOWN);
         assert_eq!(elsewhere(), not_said);
@@ -881,7 +1060,7 @@ pub(crate) mod tests {
                   3 of its 3 pieces of work begun, 2 of them done before the last wait: it was most likely at the last one, else at a wait or a copy of ours at the end \
                   of the list; \
                   the last first: ms 3333333344444444 with ps 5555555566666666, copies, cs 1111111122222222";
-        assert!(told.ends_with(at), "{told}");
+        assert!(told.ends_with(&format!("{at}{waits}")), "{told}");
         // Recorded again, what the card wrote for the time before counts no more.
         let (memory, l) = &mut all[1];
         // SAFETY: the card is through with both.
@@ -891,13 +1070,120 @@ pub(crate) mod tests {
         marks.sent(l);
         // SAFETY: as above.
         unsafe { l.list.Close() }.unwrap();
+        assert_eq!(marks.begun(), Some(0), "one is finished, two were not begun");
         // In none of them: that alone does not say that it waits in front of one.
         let in_none = "; of the lists it had, the card had finished 1, begun and not finished 0, and not begun 2: it is in none of them. Those not begun may \
                        wait behind something, or no queue was given them yet; or the card is at work of another kind, told of behind this, or at some that has no marks at all";
-        assert_eq!(marks.told(), in_none);
+        assert_eq!(marks.told(), format!("{in_none}{waits}"));
         all[1..].iter().for_each(|(_, l)| gpu.execute(&l.list));
         assert_eq!(marks.told(), "; of the lists it had, the card had finished 3, begun and not finished 0, and not begun 0: it was not at our work");
         assert!(gpu.complaints().is_empty());
+    }
+
+    /// A long list with one wait in it: what is before that is done and not named, all behind it is, once each. One the card has not come to is not named either.
+    #[test]
+    fn each_program_the_card_may_be_at_is_named_once() {
+        let Some(gpu) = Gpu::get() else { return };
+        let marks = Marks::new(&gpu.device).expect("marks");
+        let mut all: Vec<_> = (0..2).map(|n| open(&gpu, n)).collect();
+        assert_eq!(marks.which(), [""; 0]);
+        let mut old = Vec::new();
+        for (i, (_, l)) in all.iter_mut().enumerate() {
+            marks.begins(l);
+            if i == 0 {
+                old = ["ms 1111111111111111 with ps 2222222222222222", "ms 3333333333333333", "cs 4444444444444444"].map(|name| number(l, || name.into())).to_vec();
+                goes_on(l, old[0]);
+                is_next(l, false);
+                ends(l);
+            } else {
+                let new = number(l, || "ms 5555555555555555 with ps 6666666666666666".into());
+                // (The first pair once more, with another state: a pipeline of its own, which no list had, and no new program.)
+                let again = number(l, || "ms 1111111111111111 with ps 2222222222222222".into());
+                // (The third waits for all before it.)
+                for (n, waited) in [(old[2], false), (old[1], false), (old[0], true), (new, false), (old[0], false), (super::super::clock::COPIES as u32, false), (again, false), (old[1], false)] {
+                    goes_on(l, n);
+                    is_next(l, waited);
+                }
+            }
+            marks.sent(l);
+            // SAFETY: the list is ours and complete.
+            unsafe { l.list.Close() }.unwrap();
+        }
+        gpu.execute(&all[0].1.list);
+        assert_eq!(marks.which(), [""; 0], "one is finished, the other not begun");
+        gpu.execute(&all[1].1.list);
+        let second = all[1].1.stood.number;
+        let told = format!(
+            "list {second} (graphics queue), at one of 6 pieces of work of 4 kinds, or at a wait or a copy of ours between them; each kind once, in the order the list came to it (x: so \
+             often; NEW: no list before had it): \
+             ms 1111111111111111 with ps 2222222222222222 x3, ms 5555555555555555 with ps 6666666666666666 NEW, copies, ms 3333333333333333"
+        );
+        assert_eq!(marks.which(), [&*told]);
+        let books = held(&marks.sent);
+        let said = std::thread::scope(|s| s.spawn(|| marks.which()).join().unwrap());
+        drop(books);
+        assert!(said.len() == 1 && said[0].contains("is not said: another thread has our notes"), "{said:?}");
+        // Of a list the card has come half through, only so much is named.
+        let lists = held(&marks.sent);
+        let known = held(&KNOWN);
+        let s = lists[1].as_ref().expect("the second");
+        assert!(each_once(s, 4, &known).ends_with(": ms 1111111111111111 with ps 2222222222222222, ms 5555555555555555 with ps 6666666666666666 NEW"), "{}", each_once(s, 4, &known));
+        assert!(each_once(s, 2, &known).ends_with(": cs 4444444444444444, ms 3333333333333333"), "no wait yet: {}", each_once(s, 2, &known));
+        assert!(each_once(s, 0, &known).ends_with("(graphics queue), at none of its programs yet"));
+        // One with more kinds than are named.
+        let programs = (0..EACH as u32 + 2).map(|n| FIRST + n).collect();
+        let long = each_once(&Sent { number: 9, queue: D3D12_COMMAND_LIST_TYPE_DIRECT, programs, steps: Vec::new() }, u32::MAX, &[]);
+        assert!(long.contains("at one of 302 pieces of work of 302 kinds") && long.ends_with(", program 299 and 2 more"), "{long}");
+        assert!(gpu.complaints().is_empty());
+    }
+
+    /// Of a list the card began and never ended the report says at which step of its structures for rays it was, on a card of Intel's; on another it says nothing
+    /// of steps. (The list's last mark is left out: a card cannot be made to stand in one here.)
+    #[test]
+    fn a_report_says_at_which_step_of_its_structures_a_card_of_intels_was() {
+        use super::super::card::{Intel, TEST_INTEL};
+        let Some(gpu) = Gpu::get() else { return };
+        for card in [Some(Intel::First), None] {
+            let marks = Marks::new(&gpu.device).expect("marks");
+            let (memory, mut l) = open(&gpu, 0);
+            let structures = |l: &mut Open| {
+                goes_on_with_ours(l, super::super::clock::STRUCTURES);
+                is_next(l, true);
+                step_waits(l);
+                step(l, Does::Triangles, [90, 0]);
+                step(l, Does::Triangles, [10, 0]);
+                step_waits(l);
+                step(l, Does::Updates, [3, 64]);
+            };
+            TEST_INTEL.set(card);
+            marks.begins(&mut l);
+            structures(&mut l);
+            TEST_INTEL.set(None);
+            marks.sent(&mut l);
+            // SAFETY: the list is ours and complete.
+            unsafe { l.list.Close() }.unwrap();
+            gpu.execute(&l.list);
+            let told = marks.told();
+            let steps = "; of its structures for rays 2 of 2 steps begun, 1 of them done before the last wait; the last first: an update (3 geometries, 64 triangles), 2 unpackings of triangles \
+                         in a row (100 triangles); in all of the list: 2 unpackings of triangles (100 triangles), an update (3 geometries, 64 triangles)";
+            assert!(told.contains("BEGUN AND NOT FINISHED, the last it went on with: structures for rays"), "{told}");
+            assert_eq!((told.ends_with(steps), told.contains("steps begun")), (card.is_some(), card.is_some()), "{card:?}: {told}");
+            // Recorded again without any, it has none: what the card wrote for the time before is not taken for them.
+            // SAFETY: the card is through with it.
+            unsafe { memory.Reset().and_then(|()| l.list.Reset(&memory, None)) }.unwrap();
+            TEST_INTEL.set(card);
+            marks.begins(&mut l);
+            TEST_INTEL.set(None);
+            goes_on_with_ours(&mut l, super::super::clock::COPIES);
+            is_next(&mut l, true);
+            marks.sent(&mut l);
+            // SAFETY: as above.
+            unsafe { l.list.Close() }.unwrap();
+            gpu.execute(&l.list);
+            assert_eq!(marks.word(0, STEP), 0, "{card:?}");
+            assert!(marks.told().ends_with("the last first: copies"), "{}", marks.told());
+        }
+        assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
     }
 
     /// The program named is the one the card stood at only if all before it is done. Else it can be any of those that are not, and the report says so.

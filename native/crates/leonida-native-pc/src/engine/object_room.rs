@@ -11,10 +11,13 @@
 //! Three players' games ended there with 40,000 of 40,000 in use, two of them with details drawn four times as far and more (of the third it is
 //! not known). It has 60,000 now (0.3 MiB more); the table beside it is made after the pool's own number. Places have 16 bits.
 //!
-//! A third one, at +0xb03e31: entries of 3,984 bytes, whose use is not known. A player's game ended there 20 seconds after its start. The engine
-//! has 550 on both consoles; at most 380 were seen in use, while a world loads, and they go again. It has 1,100 places now (2.1 MiB more). What the engine
-//! keeps beside it grows with the number in use; its number is handed on in 16 bits.
-//! `LEONIDA_NATIVE_OBJECT_ROOM=0`: the engine's own numbers.
+//! A third one, at +0xb03e31: entries of 3,984 bytes, one for each vehicle and each of the people that is there in full. Five reports of version 2.2.6 end
+//! there (and one of the usual engine), one 20 seconds after the game's start; since that version the engine's tables of people have more places
+//! (`crowd_room.rs` in `apps/leonida/src`), and before it no report did. The engine has 550 on both consoles; at most 380 were seen in use, while a world loads, and they go again. It has 1,100 places now (2.1 MiB more). More than
+//! 1,000 can never be wanted: there is room for 700 vehicles, and 300 people have a place in the table such an entry comes with. A log with more in use
+//! than that says that entries are lost. What the engine keeps beside it grows with the number in use; its number is handed on in 16 bits.
+//! `LEONIDA_NATIVE_OBJECT_ROOM=0`: the engine's own numbers. (The third pool's own only with `LEONIDA_CROWD_ROOM=0` too, for `crowd_room.rs` says 1,100
+//! as well where it is asked.)
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 
@@ -142,7 +145,7 @@ mod tests {
         let by = i32::from_le_bytes(super::NAMED_ASKS[1..].try_into().unwrap());
         assert_eq!((super::NAMED_AT + 5).wrapping_add_signed(by as isize), 0x050C_EF40);
         // The third's: its number is handed on in 16 bits.
-        const { assert!(super::LARGE_PLACES > 550 && super::LARGE_PLACES < 0xFFFF) };
+        const { assert!(super::LARGE_PLACES > 700 + 300 && super::LARGE_PLACES < 0xFFFF) };
         let by = i32::from_le_bytes(super::LARGE_ASKS[1..].try_into().unwrap());
         assert_eq!((super::LARGE_AT + 5).wrapping_add_signed(by as isize), 0x050C_EF40);
     }

@@ -19,6 +19,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
 use windows::core::Interface;
 
+use super::asked as asks;
 use super::carry::Carrier;
 use super::mirror::Mirror;
 use super::queues::Queue;
@@ -312,12 +313,17 @@ impl Mapper {
         };
         let heap = |a: &Asked| a.heap.as_ref().map_or(0, |h| h.as_raw() as usize);
         let rows: Vec<_> = asked.iter().map(|a| (a.buffer.as_raw() as usize, heap(a), a.row)).collect();
+        const TILE: u64 = 64 << 10;
+        let bytes = rows.iter().map(|(.., row)| u64::from(row.tiles) * TILE).sum();
+        let call = asks::begins(asks::What::Mapped, "addresses", bytes);
         for (n, rows) in calls(&rows) {
             self.call(&asked[n].buffer, asked[n].heap.as_ref(), &rows);
         }
         // SAFETY: our queue and fence.
         let done = unsafe { crate::d3d::signal(&self.queue, &self.fence, value) }.map_err(err("the mapping's signal"));
         self.told.store(value, Release);
+        drop(call);
+        asks::follows(asks::What::Mapped, "addresses", bytes, &self.fence, value);
         done
     }
 
@@ -568,6 +574,29 @@ pub(super) mod tests {
         assert_eq!(said, [ours, card]);
         assert_eq!(not_said, "memory behind addresses: how often it was asked for is not said, another thread has the books; it is there after 0 times");
         assert_eq!(m.how_far(), "memory behind addresses: all it was asked for is there");
+    }
+
+    /// What is on its way behind addresses is among all that Windows was asked for, until the card has it.
+    #[test]
+    fn memory_on_its_way_behind_addresses_is_noted_as_asked_for() {
+        let Some(gpu) = Gpu::get() else { return };
+        let m = Mapper::new(&gpu.device).unwrap();
+        let field = super::super::field::Field::new(&gpu.device, &m, 64 << 20, false).expect("a field");
+        // SAFETY: a fence and a queue of one device; the queue waits until the processor says so.
+        let gate = unsafe {
+            let gate: ID3D12Fence = gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            m.queue.Wait(&gate, 1).unwrap();
+            gate
+        };
+        let piece = field.take(3 << 20);
+        let told = m.tell();
+        let on_its_way = asks::tests::open_behind(&m.fence);
+        // SAFETY: ours.
+        unsafe { gate.Signal(1) }.unwrap();
+        m.settle();
+        assert!(piece.is_ok() && told.is_ok());
+        assert_eq!(on_its_way, (1, 4 << 20), "two blocks of 2 MiB in one go");
+        assert_eq!(asks::tests::open_behind(&m.fence), (0, 0));
     }
 
     #[test]

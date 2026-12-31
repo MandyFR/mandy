@@ -49,7 +49,7 @@ cd native
 cargo build --release
 ```
 
-For a release, `scripts\build_native.ps1` builds them without a path of whoever built them, and `launcher\scripts\make-release.ps1 -Native <folder>` takes them.
+For a release, `scripts\build_native.ps1 -Release` builds them without a path of whoever built them, and `launcher\scripts\make-release.ps1 -Native <folder>` takes them.
 
 Then put these beside `leonida.exe`, in a folder `native`: `leonida-native.exe`, `leonida_native.dll`, `make-pack.exe`, and
 `D3D12\D3D12Core.dll` (the same file as in `leonida.exe`'s own `D3D12\`; version 1.620). `LEONIDA_NATIVE_FOLDER` names another folder.

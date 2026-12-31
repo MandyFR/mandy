@@ -140,6 +140,11 @@ pub(super) fn has(device: &ID3D12Device) -> bool {
     MAKES.get().is_some() || by_windows(device)
 }
 
+/// What a buffer in one of [`heap`]'s counts as: `of`, or ordinary memory where there is none of the card's.
+pub(super) fn counts_as(device: &ID3D12Device, of: Kind) -> Kind {
+    if has(device) { of } else { Kind::Written }
+}
+
 /// For tests: with `LEONIDA_NATIVE_RENDER_GPU_UPLOAD=0` all of them try the driver's, with `off` they do without any (copies).
 #[cfg(test)]
 pub(super) fn tried(device: &ID3D12Device) {
@@ -189,6 +194,7 @@ pub(super) fn left(device: &ID3D12Device) -> Option<(u64, u64)> {
 /// A heap for buffers in memory of the card's that the processor writes in place: `desc` is one of Windows' own kind. Where there is none it is ordinary
 /// memory, which the card reads over the bus. `of`: what it is on the card, for the log ([`super::ours`]).
 pub(super) fn heap(device: &ID3D12Device, desc: &D3D12_HEAP_DESC, of: Kind) -> Result<ID3D12Heap, String> {
+    let _call = super::asked::begins(super::asked::What::Heap, "buffers the processor writes", desc.SizeInBytes);
     if by_windows(device) {
         let mut heap = None;
         // SAFETY: a plain creation.

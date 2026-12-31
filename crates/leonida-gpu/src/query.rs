@@ -524,7 +524,7 @@ pub(crate) fn drawn(list: &crate::host::HostList, ran: bool, what: impl FnOnce()
 #[cfg(test)]
 pub(crate) fn open_for_a_test(list: &crate::host::HostList) {
     list.queries().state().open.push(Open {
-        answers: Arc::new(Answers { words: Box::new([]) }),
+        answers: Arc::new(Answers { words: Box::new([Default::default()]) }),
         index: 0,
         draws: 0,
         recorded: 0,
