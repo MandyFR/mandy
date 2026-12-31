@@ -1574,6 +1574,9 @@ called by the file it began in (never its folder). No thread is stopped for it, 
   why. "Most likely at the last one" means that it waited for all before it, so that this was done; "or at one of the 5 before it",
   that those ran beside it and any of the six can be the one. (Reports from before 12-30 name the last one alone, and their mark stood in front of the
   barriers: what they name may never have run, and the work before it is as likely.)
+  A line by itself for each list that was begun and not finished names every program at which the card may be, once in the order the list came to it, with how often that was and `NEW` where
+  no list before had it (`stood.rs`, `which`): a list of the world's things has more than three hundred pieces that wait for nothing, and any can be the one. Such lists have many programs in
+  common anyway; what two or three reports have in common narrows it down. (Of a lost card such a list may only have been under way when Windows cut all queues off.)
   Of lists that were not begun it names the first by the order they were recorded, with all that is in it, and the programs no list recorded before had, forty of each at the most: a driver may have to do with a program as a list
   with it is given to a queue for the first time.
   A game that has stood still for half a minute says the same, though its card may well be

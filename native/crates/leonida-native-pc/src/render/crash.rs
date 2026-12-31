@@ -322,6 +322,8 @@ pub(crate) fn told(device: &ID3D12Device) -> String {
     // SAFETY: a plain query.
     let Err(why) = (unsafe { device.GetDeviceRemovedReason() }) else { return known(device) };
     SAID.get_or_init(|| {
+        // (Lines by themselves, for they can be long. What two or three reports have in common in them narrows down which program it was.)
+        super::stood::which().iter().for_each(|which| tracing::error!("PC renderer: begun and not finished as the card was lost: {which}"));
         crate::settings::watch_next_start();
         let known = known(device);
         let options = to_blame(&known);
