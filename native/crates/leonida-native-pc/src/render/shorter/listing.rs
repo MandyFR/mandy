@@ -201,6 +201,17 @@ impl<'a> Blocks<'a> {
     }
 }
 
+/// A pixel program made of a text of ours.
+pub(super) fn compiled(source: &str) -> Vec<u8> {
+    let (from, to) = (scratch("hlsl"), scratch("made"));
+    std::fs::write(&from, source).unwrap();
+    let said = Command::new(env!("LEONIDA_NATIVE_DXC")).args(["-nologo", "-T", "ps_6_6", "-E", "main", "-HV", "2021", "-O3", "-Fo"]).arg(&to).arg(&from).output().unwrap();
+    assert!(said.status.success(), "{}", String::from_utf8_lossy(&said.stderr));
+    let code = std::fs::read(&to).unwrap();
+    [from, to].iter().for_each(|f| std::fs::remove_file(f).unwrap());
+    code
+}
+
 /// What is told of a program, by small ones of which it is known.
 #[test]
 fn it_tells_what_stands_behind_a_branch() {
@@ -209,13 +220,7 @@ fn it_tells_what_stands_behind_a_branch() {
             "cbuffer C : register(b0) {{ uint4 c[8]; }} Texture2D<float4> t : register(t0); SamplerState s : register(s0);\n\
              float4 main(float4 at : SV_Position, float2 uv : TEXCOORD0) : SV_Target {{ float4 o = 0; {body} return o; }}\n"
         );
-        let (from, to) = (scratch("hlsl"), scratch("made"));
-        std::fs::write(&from, source).unwrap();
-        let said = Command::new(env!("LEONIDA_NATIVE_DXC")).args(["-nologo", "-T", "ps_6_6", "-E", "main", "-HV", "2021", "-O3", "-Fo"]).arg(&to).arg(&from).output().unwrap();
-        assert!(said.status.success(), "{}", String::from_utf8_lossy(&said.stderr));
-        let code = std::fs::read(&to).unwrap();
-        [from, to].iter().for_each(|f| std::fs::remove_file(f).unwrap());
-        Listing::of(&code)
+        Listing::of(&compiled(&source))
     };
     let reads = |body: &str| listing(body).split_reads();
     // By a constant, by a pixel's place, and by what another read says.

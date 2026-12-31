@@ -15,8 +15,10 @@
 //!
 //! ```text
 //! rounds n              how often, each time with other values (from the second half on with odd ones, see `edges`)
-//! dispatch x y z        groups; `target w h` for a pixel program; `again n`: how often in a row for the time
-//! front surface         a pixel program is handed what the game's surfaces are (`shaders/alike.hlsl`), not only where it stands
+//! dispatch x y z        groups; `target w h` for a pixel program; `again n`: how often in a row for the time; `within n`: how many runs lie between two
+//!                       readings of the clock then (for a card whose clock goes in large steps)
+//! front surface|leaves|coat|far   a pixel program is handed what the game's surfaces are, its foliage, a surface of one coat, or what stands far away as a
+//!                       picture of itself (`shaders/alike.hlsl`), not only where it stands
 //! first n               the first group in x, of a dispatch the renderer has cut in two
 //! root slot word value  a word of the title's root constants
 //! size what n | w h d   words of a buffer, or texels (and `mips what n`)
@@ -35,6 +37,12 @@
 //! | mod w by first | div w by first
 //! ```
 //!
+//! A depth that a pixel program works out itself is compared as its targets are. A sampler that it takes by its number in the heap reads 16 texels, as the renderer
+//! makes those of surfaces; which the title has there is not known here.
+//!
+//! What is compared is what comes out. Where a program thins out by noise, a small error in what it weighs shows only at a pixel that lies just on the noise's
+//! edge: the same pictures do not say that all inside is the same.
+//!
 //! The step counts in words; a texel has four (or one). Every raw view begins some words behind the multiple of 16 it is bound at, as in the game.
 use std::collections::BTreeMap;
 use std::mem::ManuallyDrop;
@@ -51,10 +59,17 @@ use super::super::testgpu::{Gpu, committed};
 use super::super::{rootsig, views};
 use super::*;
 
-const CORNER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/alike_corner.dxil"));
-const SURFACE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/alike_surface.dxil"));
+macro_rules! front {
+    ($name:literal) => {
+        include_bytes!(concat!(env!("OUT_DIR"), "/alike_", $name, ".dxil"))
+    };
+}
+/// What can stand in front of a pixel program, by the word a recipe has for it (none: the corners).
+const FRONTS: [(&str, &[u8]); 5] = [("", front!("corner")), ("surface", front!("surface")), ("leaves", front!("leaves")), ("coat", front!("coat")), ("far", front!("far"))];
 /// Where the views stand in the heap that no program looks for by number.
 const OURS: u32 = views::SYSTEM + 1000;
+/// Places in the samplers' heap, as many as the renderer has. (It keeps twins of some 1,024 further on.)
+const HEAP_SAMPLERS: u32 = 2048;
 /// Records of the tables' words a table of the title's has here.
 const TABLE: u32 = 1024;
 
@@ -91,8 +106,10 @@ struct Recipe {
     rounds: u64,
     dispatch: [u32; 3],
     target: [u32; 3],
-    surface: bool,
+    front: String,
     again: u32,
+    /// Runs between two readings of the clock, where it is the time that is asked for.
+    within: u32,
     first: u32,
     /// The views it both reads and writes, where every view is to count.
     each: Option<Vec<String>>,
@@ -120,7 +137,7 @@ fn real_number(s: &str) -> f32 {
 
 impl Recipe {
     fn read(text: &str) -> Self {
-        let mut r = Self { rounds: 8, dispatch: [1; 3], target: [256, 256, 1], again: 64, odd: ODD.map(f32::to_bits).to_vec(), ..Self::default() };
+        let mut r = Self { rounds: 8, dispatch: [1; 3], target: [256, 256, 1], again: 64, within: 1, odd: ODD.map(f32::to_bits).to_vec(), ..Self::default() };
         for line in text.lines() {
             let words: Vec<String> = line.split('#').next().unwrap().split_whitespace().map(str::to_owned).collect();
             let n = |i: usize| number(&words[i]);
@@ -128,6 +145,7 @@ impl Recipe {
                 None => {}
                 Some("rounds") => r.rounds = n(1).into(),
                 Some("again") => r.again = n(1),
+                Some("within") => r.within = n(1).max(1),
                 Some("first") => r.first = n(1),
                 Some("each") => r.each = Some(words[1..].to_vec()),
                 Some("idle") => r.idle = words[1..].to_vec(),
@@ -135,7 +153,10 @@ impl Recipe {
                 Some("odd") => r.odd = words[1..].iter().map(|w| number(w)).collect(),
                 Some("dispatch") => r.dispatch = [n(1), n(2), n(3)],
                 Some("target") => r.target = [n(1), n(2), 1],
-                Some("front") => r.surface = words[1] == "surface",
+                Some("front") => {
+                    assert!(FRONTS.iter().any(|f| f.0 == words[1]), "no front {}", words[1]);
+                    r.front = words[1].clone();
+                }
                 Some("root") => drop(r.root.insert((n(1) as u8, n(2)), n(3))),
                 Some(_) => r.lines.push(words),
             }
@@ -419,6 +440,11 @@ fn show(gpu: &Gpu, m: &Made, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     }
 }
 
+/// Of a program that binds nothing.
+fn nothing(stage: Stage) -> Bindings {
+    Bindings { stage, words: Vec::new(), static_samplers: Vec::new(), root_cbvs: Vec::new(), root_srvs: Vec::new(), root_uavs: Vec::new(), system: false, cbvs: Vec::new(), raw_srvs: Vec::new(), structures: Vec::new(), srvs: Vec::new(), bundle: 0, uavs: Vec::new(), samplers: Vec::new(), halves: Vec::new(), slot_entries: Vec::new() }
+}
+
 /// All a program is run with.
 struct Stand<'a> {
     gpu: &'a Gpu,
@@ -429,6 +455,8 @@ struct Stand<'a> {
     made: Vec<Made>,
     targets: Vec<Made>,
     target_views: ID3D12DescriptorHeap,
+    /// Where the depth goes that a pixel program works out itself, and its view.
+    depth: Option<(Made, ID3D12DescriptorHeap)>,
     words: Vec<u32>,
     /// Root parameter and the thing it is the address of (constants, else read).
     addresses: Vec<(u32, bool, usize)>,
@@ -444,7 +472,7 @@ impl<'a> Stand<'a> {
         let device = &gpu.device;
         // (Of a pixel program: it stands behind one of ours, whose word is in a space of its own.)
         let compute = stage == Stage::Compute;
-        let front = Bindings { stage: Stage::Vertex, words: Vec::new(), static_samplers: Vec::new(), root_cbvs: Vec::new(), root_srvs: Vec::new(), root_uavs: Vec::new(), system: false, cbvs: Vec::new(), raw_srvs: Vec::new(), structures: Vec::new(), srvs: Vec::new(), bundle: 0, uavs: Vec::new(), samplers: Vec::new(), halves: Vec::new(), slot_entries: Vec::new() };
+        let front = nothing(Stage::Vertex);
         let stages: &[(Stage, &Bindings)] = if compute { &[(stage, b)] } else { &[(Stage::Vertex, &front), (stage, b)] };
         let built = rootsig::build(stages, false, false).unwrap();
         // SAFETY: plain creations.
@@ -454,7 +482,7 @@ impl<'a> Stand<'a> {
                 device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: views::SLOTS, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 }).unwrap(),
             )
         };
-        let mut s = Self { gpu, recipe, plan: built.plan, signature, heap, made: Vec::new(), targets: Vec::new(), target_views: unsafe { device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 8, ..Default::default() }) }.unwrap(), words: Vec::new(), addresses: Vec::new(), tables: Vec::new(), samplers: unsafe { device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, NumDescriptors: 256, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 }) }.unwrap(), sampler_tables: Vec::new() };
+        let mut s = Self { gpu, recipe, plan: built.plan, signature, heap, made: Vec::new(), targets: Vec::new(), depth: None, target_views: unsafe { device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 8, ..Default::default() }) }.unwrap(), words: Vec::new(), addresses: Vec::new(), tables: Vec::new(), samplers: unsafe { device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, NumDescriptors: HEAP_SAMPLERS, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 }) }.unwrap(), sampler_tables: Vec::new() };
         let plan = s.plan.stages.last().unwrap().clone();
         let mut shifts = 0u32;
         let mut shift = |place: u8| {
@@ -472,6 +500,15 @@ impl<'a> Stand<'a> {
             s.addresses.push((r.param, false, s.made.len() - 1));
         }
         // (Each mixes the texels and the levels, so that a read at another level says something else; one in three as the engine has them for its upscaler.)
+        // SAFETY: plain queries.
+        let sampler_place = |n: u32| unsafe { D3D12_CPU_DESCRIPTOR_HANDLE { ptr: s.samplers.GetCPUDescriptorHandleForHeapStart().ptr + (n * device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)) as usize } };
+        // What a program takes by its number in the heap: 16 texels, as the renderer makes those of surfaces. (What the title has at each is not known here;
+        // through a place where none was made nobody can say what a picture gives, nor how long that takes.)
+        for n in 0..HEAP_SAMPLERS {
+            let desc = D3D12_SAMPLER_DESC { Filter: D3D12_FILTER_ANISOTROPIC, AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP, AddressV: D3D12_TEXTURE_ADDRESS_MODE_WRAP, AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP, MaxAnisotropy: 16, MaxLOD: f32::MAX, ..Default::default() };
+            // SAFETY: a place in our own heap.
+            unsafe { device.CreateSampler(&desc, sampler_place(n)) };
+        }
         let mut there = 0;
         for run in &plan.samplers {
             s.sampler_tables.push((run.param, there));
@@ -562,6 +599,15 @@ impl<'a> Stand<'a> {
                     device.CreateRenderTargetView(&there, None, s.target_place(n));
                     s.targets.push(Made { what: format!("target {n}"), thing: t, there });
                 }
+                if writes_a_depth(code) {
+                    let t = Thing { kind: Kind::Texture { dimension: 2, one: true }, whole: false, written: false, size: [recipe.target[0], recipe.target[1], 1], mips: 1, shift: 0, sorted: false, half: false, edges: Vec::new() };
+                    let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: t.size[0].into(), Height: t.size[1], DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_D32_FLOAT, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, ..Default::default() };
+                    let mut there: Option<ID3D12Resource> = None;
+                    device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_DEPTH_WRITE, None, &mut there).unwrap();
+                    let (there, view): (_, ID3D12DescriptorHeap) = (there.unwrap(), device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV, NumDescriptors: 1, ..Default::default() }).unwrap());
+                    device.CreateDepthStencilView(&there, None, view.GetCPUDescriptorHandleForHeapStart());
+                    s.depth = Some((Made { what: "depth".to_owned(), thing: t, there }, view));
+                }
             }
         }
         s
@@ -599,7 +645,7 @@ impl<'a> Stand<'a> {
             } else {
                 let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(&root),
-                    VS: bytes(if self.recipe.surface { SURFACE } else { CORNER }),
+                    VS: bytes(FRONTS.iter().find(|f| f.0 == self.recipe.front).unwrap().1),
                     PS: bytes(code),
                     SampleMask: u32::MAX,
                     RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, ..Default::default() },
@@ -611,6 +657,11 @@ impl<'a> Stand<'a> {
                 for (n, t) in self.targets.iter().enumerate() {
                     desc.RTVFormats[n] = t.thing.format();
                     desc.BlendState.RenderTarget[n].RenderTargetWriteMask = 15;
+                }
+                if self.depth.is_some() {
+                    // (Every pixel's is kept, whatever lies there.)
+                    desc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+                    desc.DepthStencilState = D3D12_DEPTH_STENCIL_DESC { DepthEnable: true.into(), DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL, DepthFunc: D3D12_COMPARISON_FUNC_ALWAYS, ..Default::default() };
                 }
                 self.gpu.device.CreateGraphicsPipelineState(&desc)
             }
@@ -630,7 +681,8 @@ impl<'a> Stand<'a> {
     }
 
     /// Runs it `again` times; the time of each in microseconds.
-    fn run(&self, pipeline: &ID3D12PipelineState, again: u32) -> Vec<f64> {
+    /// (`within`: that often between two readings of the clock. What counts in something it writes would count on: one, where the values are looked at.)
+    fn run(&self, pipeline: &ID3D12PipelineState, again: u32, within: u32) -> Vec<f64> {
         let compute = self.targets.is_empty();
         let stage = self.plan.stages.last().unwrap();
         let times = committed(&self.gpu.device, D3D12_HEAP_TYPE_DEFAULT, 8 * u64::from(again + 1), D3D12_RESOURCE_FLAG_NONE);
@@ -677,7 +729,11 @@ impl<'a> Stand<'a> {
                 if !compute {
                     let [w, h, _] = self.recipe.target;
                     let views: Vec<_> = (0..self.targets.len()).map(|n| self.target_place(n)).collect();
-                    l.OMSetRenderTargets(views.len() as u32, Some(views.as_ptr()), false, None);
+                    let depth = self.depth.as_ref().map(|d| d.1.GetCPUDescriptorHandleForHeapStart());
+                    l.OMSetRenderTargets(views.len() as u32, Some(views.as_ptr()), false, depth.as_ref().map(|d| &raw const *d));
+                    if let Some(depth) = depth {
+                        l.ClearDepthStencilView(depth, D3D12_CLEAR_FLAG_DEPTH, 0.125, 0, None);
+                    }
                     for v in &views {
                         l.ClearRenderTargetView(*v, &[0.25, 0.5, 7.0, 3.0], None);
                     }
@@ -687,13 +743,15 @@ impl<'a> Stand<'a> {
                 }
                 l.EndQuery(&asked, D3D12_QUERY_TYPE_TIMESTAMP, 0);
                 for n in 0..again {
-                    if compute {
-                        let [x, y, z] = self.recipe.dispatch;
-                        l.Dispatch(x, y, z);
-                        let all = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
-                        l.ResourceBarrier(&[all]);
-                    } else {
-                        l.DrawInstanced(4, 16, 0, 0);
+                    for _ in 0..within {
+                        if compute {
+                            let [x, y, z] = self.recipe.dispatch;
+                            l.Dispatch(x, y, z);
+                            let all = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+                            l.ResourceBarrier(&[all]);
+                        } else {
+                            l.DrawInstanced(4, 16, 0, 0);
+                        }
                     }
                     l.EndQuery(&asked, D3D12_QUERY_TYPE_TIMESTAMP, n + 1);
                 }
@@ -704,11 +762,14 @@ impl<'a> Stand<'a> {
                 for t in &self.targets {
                     l.ResourceBarrier(&[turn(&t.there, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON)]);
                 }
+                if let Some((d, _)) = &self.depth {
+                    l.ResourceBarrier(&[turn(&d.there, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COMMON)]);
+                }
             });
             let read = self.gpu.read_buffer(&times, 0, 8 * u64::from(again + 1));
             let at: Vec<u64> = read.as_chunks::<8>().0.iter().map(|t| u64::from_le_bytes(*t)).collect();
             let second = self.gpu.queue.GetTimestampFrequency().unwrap() as f64;
-            at.windows(2).map(|t| t[1].wrapping_sub(t[0]) as f64 * 1e6 / second).collect()
+            at.windows(2).map(|t| t[1].wrapping_sub(t[0]) as f64 * 1e6 / second / f64::from(within)).collect()
         }
     }
 
@@ -721,7 +782,7 @@ impl<'a> Stand<'a> {
             if let Some(wrong) = wrong {
                 self.show_wrong(wrong, round);
             }
-            self.run(pipeline, 1);
+            self.run(pipeline, 1, 1);
             self.written()
         };
         let mut left: Vec<&Made> = self.made.iter().filter(read).collect();
@@ -735,7 +796,7 @@ impl<'a> Stand<'a> {
 
     /// Everything it wrote.
     fn written(&self) -> Vec<(String, Thing, Vec<u32>)> {
-        let out = self.made.iter().filter(|m| m.thing.written).chain(&self.targets).map(|m| {
+        let out = self.made.iter().filter(|m| m.thing.written).chain(&self.targets).chain(self.depth.iter().map(|d| &d.0)).map(|m| {
             let mut words = get(self.gpu, m);
             if m.thing.sorted {
                 words.sort_unstable();
@@ -752,6 +813,10 @@ impl<'a> Stand<'a> {
             // SAFETY: a target of ours.
             self.gpu.run(|l| unsafe { l.ResourceBarrier(&[turn(&t.there, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET)]) });
         }
+        if let Some((d, _)) = &self.depth {
+            // SAFETY: a depth of ours.
+            self.gpu.run(|l| unsafe { l.ResourceBarrier(&[turn(&d.there, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_DEPTH_WRITE)]) });
+        }
     }
 }
 
@@ -766,9 +831,14 @@ fn turn(r: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE
     }
 }
 
+/// Whether a pixel program works out its depth itself.
+fn writes_a_depth(code: &[u8]) -> bool {
+    signature(code, b"OSG1").unwrap().iter().any(|(_, name, _)| name.starts_with(b"SV_DEPTH"))
+}
+
 /// For each target of a pixel program whether it takes whole numbers.
 fn signature_targets(code: &[u8]) -> Vec<bool> {
-    let mut targets: Vec<([u32; 6], bool)> = signature(code, b"OSG1").unwrap().into_iter().map(|(_, _, f)| (f, f[2] != 3)).collect();
+    let mut targets: Vec<([u32; 6], bool)> = signature(code, b"OSG1").unwrap().into_iter().filter(|(_, name, _)| name == b"SV_TARGET").map(|(_, _, f)| (f, f[2] != 3)).collect();
     targets.sort_unstable();
     targets.into_iter().map(|t| t.1).collect()
 }
@@ -828,7 +898,7 @@ fn the_card_makes_the_same_of_both() {
                 stand.fill(round, false);
                 let [a, b] = [0, 1].map(|n| {
                     stand.fill(round, true);
-                    stand.run(&both[n], 1);
+                    stand.run(&both[n], 1, 1);
                     stand.written()
                 });
                 let mut odd = false;
@@ -870,7 +940,7 @@ fn the_card_makes_the_same_of_both() {
                 for m in stand.made.iter().filter(|m| m.thing.written && m.thing.kind == Kind::Raw) {
                     put(&gpu, m, &recipe.fill(&m.what, &m.thing, 0));
                 }
-                let took = stand.run(&both[n], recipe.again);
+                let took = stand.run(&both[n], recipe.again, recipe.within);
                 stand.again();
                 took
             };
@@ -911,6 +981,32 @@ fn the_recipes_are_of_programs_that_are_here() {
     assert!(seen > 0);
 }
 
+/// A sampler that a program takes by its number mixes what it reads, and a depth that it works out itself is looked at as its pictures are. (By two programs of our
+/// own, which differ in the depth alone.)
+#[test]
+fn a_sampler_by_number_is_there_and_a_depth_is_looked_at() {
+    let Some(gpu) = Gpu::get() else { return };
+    let both = ["0.5", "0.625"].map(|right| {
+        listing::compiled(&format!(
+            "float4 main(float4 at : SV_Position, out float depth : SV_Depth) : SV_Target {{\n\
+             Texture2D<float4> t = ResourceDescriptorHeap[200]; SamplerState s = SamplerDescriptorHeap[82];\n\
+             depth = at.x < 8 ? 0.75 : {right}; return t.SampleLevel(s, float2(1.0, 0.5) / 64, 0); }}\n"
+        ))
+    });
+    let recipe = Recipe::read("target 16 16\nkind h200 2D\nh200 = 0.0 0.0 0.0 0.0 1.0 1.0 1.0 1.0");
+    let stand = Stand::new(&gpu, &recipe, Stage::Pixel, &nothing(Stage::Pixel), &both[0]);
+    stand.fill(0, false);
+    let [a, b] = both.each_ref().map(|code| {
+        stand.run(&stand.pipeline(code), 1, 1);
+        stand.written()
+    });
+    assert_eq!(a.iter().map(|w| w.0.as_str()).collect::<Vec<_>>(), ["target 0", "depth"]);
+    // Halfway between a texel of nought and one of one.
+    assert!(a[0].2.iter().all(|&w| (f32::from_bits(w) - 0.5).abs() < 0.01), "{}", f32::from_bits(a[0].2[0]));
+    assert!(a[1].2.len() == 256 && a[1].2.chunks(8).enumerate().all(|(n, w)| w.iter().all(|&w| w == [0.75f32, 0.5][n % 2].to_bits())));
+    assert_eq!([apart(&a[0].2, &b[0].2).is_some(), apart(&a[1].2, &b[1].2).is_some()], [false, true]);
+}
+
 #[test]
 fn a_step_of_a_half_float_is_not_counted() {
     let of = |v: [f32; 5]| v.map(f32::to_bits);
@@ -931,6 +1027,8 @@ fn a_recipe_says_what_lies_where() {
     assert_eq!([0.0, -1.0, 1.5, 65504.0, 1e9, f32::NEG_INFINITY, 1e-9, 6.103_515_6e-5].map(half), [0, 0xbc00, 0x3e00, 0x7bff, 0x7bff, 0xfc00, 0, 0x0400]);
     assert!(half(f32::NAN) & 0x7fff > 0x7c00);
     assert_eq!(Recipe::read("rounded 2 4\ns0 = 1").rounded, ["target 2", "target 4"]);
+    assert_eq!(["", "within 16", "within 0"].map(|r| Recipe::read(r).within), [1, 16, 1]);
+    assert_eq!(["", "front far"].map(|r| Recipe::read(r).front), ["", "far"]);
     let r = Recipe::read("first 2\neach u0\nhalf s1\nwrong b132 134 602");
     assert!(r.first == 2 && r.each == Some(vec!["u0".to_owned()]) && r.lines.len() == 2);
     let s = r.thing("s1", Kind::Texture { dimension: 2, one: false }, false, false, 0);
