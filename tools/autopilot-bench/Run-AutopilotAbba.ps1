@@ -68,7 +68,7 @@ function Measures($report) {
             $m['present 95th ms'] = [double]($Matches[1] -replace ',', '')
             $m['present 99th ms'] = [double]($Matches[2] -replace ',', '')
         }
-        if ($l -match '^windows \d+, fps avg ([\d.]+), fps 10th percentile ([\d.]+), ms/frame median ([\d.]+)$') {
+        if ($l -match '^windows \d+, fps avg ([\d.]+), fps 10th percentile ([\d.]+), ms/frame median ([\d.]+); dropped \d+ ') {
             $m['fps avg'] = [double]$Matches[1]; $m['fps 10th percentile'] = [double]$Matches[2]; $m['ms/frame'] = [double]$Matches[3]
         }
         if ($l -match "^card memory: in use median (\d+) MB, most (\d+) MB, .* shared with the card median (\d+) MB") {
@@ -82,6 +82,11 @@ function Measures($report) {
 # What a run's report says after these words; nothing when it has no such line.
 function Said($report, $words) {
     Get-Content $report -Encoding UTF8 -ErrorAction SilentlyContinue | Where-Object { $_.StartsWith($words) } | Select-Object -First 1 | ForEach-Object { $_.Substring($words.Length) }
+}
+
+# (`$null`: gone. .NET's own call leaves it there, empty, in PowerShell 7.)
+function Set-Env($name, $value) {
+    if ($null -eq $value) { Remove-Item "env:$name" -ErrorAction SilentlyContinue } else { Set-Item "env:$name" $value }
 }
 
 # Two-sided 95 % Student t by degrees of freedom 1..30, then 1.96.
@@ -199,8 +204,8 @@ New-Item -ItemType Directory -Force $session | Out-Null
     $A
     $B
 ) | Set-Content (Join-Path $session 'arms.txt') -Encoding utf8
-$names = @($arms.A.Keys) + @($arms.B.Keys) | Sort-Object -Unique
-$before = @{}; foreach ($n in $names + 'LEONIDA_BENCH_LEONIDA', 'LEONIDA_BENCH_OUT', 'LEONIDA_NATIVE_LOG_FILE') { $before[$n] = [Environment]::GetEnvironmentVariable($n) }
+$names = @(@($arms.A.Keys) + @($arms.B.Keys) | Sort-Object -Unique)
+$before = @{}; foreach ($n in $names + 'LEONIDA_BENCH_LEONIDA', 'LEONIDA_BENCH_OUT') { $before[$n] = [Environment]::GetEnvironmentVariable($n) }
 
 $runs = Join-Path $session 'runs.txt'
 '# n arm kind report' | Set-Content $runs -Encoding utf8
@@ -209,8 +214,8 @@ try {
     foreach ($step in $order) {
         $n++
         $arm, $kind = $step
-        foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name, $(if ($arms[$arm].Contains($name)) { $arms[$arm][$name] } else { $before[$name] })) }
-        [Environment]::SetEnvironmentVariable('LEONIDA_BENCH_LEONIDA', $(if ($exes[$arm]) { $exes[$arm] } else { $before['LEONIDA_BENCH_LEONIDA'] }))
+        foreach ($name in $names) { Set-Env $name $(if ($arms[$arm].Contains($name)) { $arms[$arm][$name] } else { $before[$name] }) }
+        Set-Env 'LEONIDA_BENCH_LEONIDA' $(if ($exes[$arm]) { $exes[$arm] } else { $before['LEONIDA_BENCH_LEONIDA'] })
         $env:LEONIDA_BENCH_OUT = Join-Path $session ('{0:D2}-{1}' -f $n, $arm)
         "run $n of $($order.Count): arm $arm ($kind)"
         $other = $proofs[$(if ($arm -eq 'A') { 'B' } else { 'A' })]
@@ -226,7 +231,7 @@ try {
         }
     }
 } finally {
-    foreach ($name in $before.Keys) { [Environment]::SetEnvironmentVariable($name, $before[$name]) }
+    foreach ($name in $before.Keys) { Set-Env $name $before[$name] }
 }
 $table = Table $session
 $table | Set-Content (Join-Path $session 'abba.txt') -Encoding utf8

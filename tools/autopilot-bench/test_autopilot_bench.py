@@ -9,6 +9,7 @@ PowerShell. All runs are made at once, for each waits five seconds.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -24,13 +25,14 @@ SETTING = "come back only after the card was full"
 # What stands in leonida.exe's place. FAKE_KIND says what goes wrong; LEONIDA_X=1 is the measured setting: each frame is 5 ms shorter.
 FAKE = r'''
 import os, pathlib, sys
+pathlib.Path(__file__).with_name("started").write_text("")
 kind, on = os.environ["FAKE_KIND"], os.environ.get("LEONIDA_X") == "1"
 native = os.environ.get("LEONIDA_NATIVE") == "1"
 NAME = "leonida_native_gpu::host" if native else "leonida_gpu::host"
 at = lambda second, target, text: f"2026-01-01T10:00:{second:02}.000000Z  INFO {target}: {text}\n"
-def figures(second, ms, used):
+def figures(second, ms, used, seconds=5):
     fps = f"{1000 / ms:.1f} fps, {ms:.1f} ms/frame"
-    times = f"times between presents over 99 frames: shortest 9.0 ms, median {ms:.1f}, 95th percentile {ms + 5:.1f}, 99th {ms + 9:.1f}, longest {ms + 50:.1f}"
+    times = f"times between presents over {seconds * 1000 / ms:.0f} frames: shortest 9.0 ms, median {ms:.1f}, 95th percentile {ms + 5:.1f}, 99th {ms + 9:.1f}, longest {ms + 50:.1f}"
     if not native:
         return at(second, NAME, times) + at(second, NAME, f"{fps} (7.5 ms preparing: copies 1.0 ms 2.0 MB)")
     memory = f"card memory: the card's own in use {used} MB of a budget of 7189 MB, the PC's shared with the card in use {used - 3000} MB"
@@ -41,11 +43,13 @@ if on and kind != "inactive":
     log += at(1, "leonida_native_pc::render", "PC renderer: textures come back only after the card was full (LEONIDA_X)")
 log += figures(5, 500.0, 6999)  # the menus: not of the laps
 log += at(10, "lua", "AUTOPILOT Benchmark start: at 1.0 2.0 3.0, the start is 1.0 2.0 3.0 (0.0 m apart)")
+log += figures(12, 500.0, 6999)  # said in the lap, but three of its five seconds were before it
 if kind != "nothing":
-    log += figures(15, ms, 5000) + figures(20, ms, 5010) + figures(25, ms * 2, 5100)
+    # (The last one is longer, as after a long frame: the mean of the windows is not that of the frames.)
+    log += figures(17, ms, 5000) + figures(22, ms, 5010) + figures(28, ms * 2, 5100, 6)
 if kind != "unfinished":
     log += at(30, "lua", "AUTOPILOT Benchmark: lap 1 in 20.0 s, 25.0 fps")
-log += figures(35, 500.0, 6999)
+log += figures(33, 500.0, 6999)  # begun in the lap, and gone on after it
 print("leonida        build test (a development build, not a release), commit 0123456789ab")
 if native:
     print("native engine  asked for (LEONIDA_NATIVE=1)")
@@ -65,19 +69,28 @@ if kind != "unfinished":
 class Run:
     """One start of a script of the bench, in a folder of its own."""
 
-    def __init__(self, script: str, kind: str, *args: str, out: str = "", **env: str):
+    def __init__(self, script: str, kind: str, *args: str, out: str = "", data: str | None = "data", before=None, shell: str = "", **env: str):
         self.folder = tempfile.TemporaryDirectory(prefix="leonida-bench-test-")
         self.at = Path(self.folder.name).resolve()
         (self.at / "fake.py").write_text(FAKE, encoding="utf-8")
         (self.at / "leonida.cmd").write_text(f'@"{sys.executable}" -I "%~dp0fake.py"\n', encoding="utf-8")
         (self.at / "game.exe").write_bytes(b"")
         self.out = Path(out) if out else self.at / "out"
+        if before:
+            before(self.at)
         ini = f"game = {self.at / 'game.exe'}\nleonida = {self.at / 'leonida.cmd'}\nout = {self.out}\nlaps = 1\nvehicle = sultan\nexit = true\nmax_minutes = 1\n"
         (self.at / "bench.ini").write_text(ini, encoding="utf-8")
         own = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
         command = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(HERE / script), "-Ini", str(self.at / "bench.ini"), *args]
         if script.endswith("Abba.ps1"):
             command += ["-Out", str(self.out), "-Pairs", "1"]
+        if shell:
+            # In a shell that goes on afterwards, whatever becomes of the script. ($0: the script with its words.)
+            asked = " ".join(word if word.startswith("-") else f"'{word}'" for word in command[5:])
+            command = [*command[:4], "-Command", shell.replace("$0", f"try {{ & {asked} }} catch {{ \"$_\" }}")]
+        # (The folders of this PC's player are none of a test's business: it has a player of its own.)
+        own |= {"APPDATA": str(self.at / "roaming"), "LOCALAPPDATA": str(self.at / "local")}
+        own |= {} if data is None else {"LEONIDA_DATA_DIR": str(self.at / data)}
         done = subprocess.run(command, env=own | env | {"FAKE_KIND": kind}, capture_output=True, stdin=subprocess.DEVNULL, timeout=300)
         # (The console's own code page, and it breaks the lines of an error where the window would end.)
         self.code, self.said = done.returncode, re.sub(r"\s+", " ", (done.stdout + done.stderr).decode("utf-8", "replace"))
@@ -92,6 +105,23 @@ def plain(text: str) -> str:
     return re.sub(r"(?<=\d),(?=\d\d\b)", ".", re.sub(r"(?<=\d)[\u00a0\u202f,](?=\d{3}\b)", "", text))
 
 
+def launcher_says(at: Path, **folders):
+    """The launcher's saved settings, with the player's own folder."""
+    config = at / "roaming" / "app.mandy.launcher" / "launcher-config.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(json.dumps({"paths": {"dataDir": str(at / "mine")}} | folders), encoding="utf-8")
+
+
+def linked(at: Path):
+    """`link` is another name of the folder the launcher has."""
+    launcher_says(at)
+    (at / "mine" / "7952987A").mkdir(parents=True)
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(at / "link"), str(at / "mine")], check=True, capture_output=True)
+
+
+# What the shell had before, and what it has after ($0: the script). A name it did not have is not there, not even empty.
+SHELL = "$env:LEONIDA_MODS = 'my mods'; $0; foreach ($n in 'GAME_ACTIONS', 'MODS', 'NATIVE_LOG_FILE', 'X', 'BENCH_OUT') { \"$n=[$(if (Test-Path env:LEONIDA_$n) { (Get-Item env:LEONIDA_$n).Value } else { 'none' })]\" }"
+AFTER = "GAME_ACTIONS=[none] MODS=[my mods] NATIVE_LOG_FILE=[none] X=[none] BENCH_OUT=[none]"
 NATIVE = {"LEONIDA_NATIVE": "1"}
 ARMS = ["-A", "LEONIDA_X=0", "-B", "LEONIDA_X=1"]
 BENCH, ABBA = "Run-AutopilotBench.ps1", "Run-AutopilotAbba.ps1"
@@ -104,6 +134,17 @@ CASES = {
     "native too much": lambda: Run(BENCH, "good", "-Without", SETTING, LEONIDA_X="1", **NATIVE),
     "native not used": lambda: Run(BENCH, "usual", **NATIVE),
     "native in the repository": lambda: Run(BENCH, "good", out=str(HERE / "bench-out"), **NATIVE),
+    "native no folder": lambda: Run(BENCH, "good", data=None, **NATIVE),
+    "native usual folder": lambda: Run(BENCH, "good", data="local/x/../LEONIDA/data", **NATIVE),
+    "native launcher's folder": lambda: Run(BENCH, "good", data="link", before=linked, **NATIVE),
+    "native folder of before": lambda: Run(BENCH, "good", data="old", before=lambda at: launcher_says(at, dataDirsUsed=[str(at / "old")]), **NATIVE),
+    "native package's folder": lambda: Run(BENCH, "good", before=lambda at: (at / "data" / "7952987A").mkdir(parents=True), **NATIVE),
+    "native unread launcher": lambda: Run(BENCH, "good", before=lambda at: (launcher_says(at), (at / "roaming/app.mandy.launcher/launcher-config.json").write_text("{")), **NATIVE),
+    "native own folder": lambda: Run(BENCH, "good", before=launcher_says, **NATIVE),
+    "native shell": lambda: Run(BENCH, "good", shell=SHELL, **NATIVE),
+    "native shell no start": lambda: Run(BENCH, "good", shell=SHELL, before=lambda at: (at / "leonida.cmd").rename(at / "gone.cmd"), **NATIVE),
+    "abba native shell": lambda: Run(ABBA, "nothing", *ARMS, "-ProofB", SETTING, shell=SHELL, **NATIVE),
+    "usual no folder": lambda: Run(BENCH, "good", data=None),
     "usual": lambda: Run(BENCH, "good"),
     "abba native": lambda: Run(ABBA, "good", *ARMS, "-ProofB", SETTING, **NATIVE),
     "abba native nothing": lambda: Run(ABBA, "nothing", *ARMS, "-ProofB", SETTING, **NATIVE),
@@ -142,8 +183,9 @@ class AutopilotBench(unittest.TestCase):
         run = self.runs["native"]
         report = run.text("report.txt")
         self.assertEqual(run.code, 0, run.said)
-        # (28.6, 28.6 and 14.3 fps: the windows of the menus and after the laps are not among them.)
-        self.assertIn("windows 3, fps avg 23.8, fps 10th percentile 14.3, ms/frame median 35.0\n", report)
+        # (143, 143 and 86 frames in 5.005, 5.005 and 6.02 s; the mean of 28.6, 28.6 and 14.3 fps would be 23.8. The two windows that
+        # are only partly in the lap are none of them.)
+        self.assertIn("windows 3, fps avg 23.2, fps 10th percentile 14.3, ms/frame median 35.0; dropped 2 (not wholly inside the laps)\n", report)
         self.assertIn("present times: 95th percentile median 40.0 ms, 99th median 44.0 ms, longest 120.0 ms\n", report)
         self.assertIn("card memory: in use median 5010 MB, most 5100 MB, budget at least 7189 MB; the PC's shared with the card median 2010 MB, most 2100 MB\n", report)
         self.assertRegex(report, rf"(?m)^# proof: 2026-01-01T10:00:01\S+ +INFO .*{SETTING}")
@@ -171,6 +213,33 @@ class AutopilotBench(unittest.TestCase):
         self.refused("native not used", "no measurement: the native engine did not play: no card for it")
         self.refused("abba both engines", "one arm is the native engine and the other is not")
 
+    def test_native_never_plays_with_the_player_s_own_saves(self):
+        for name, why in {
+            "native no folder": "LEONIDA_DATA_DIR is not set",
+            "native usual folder": "is the player's own",
+            "native launcher's folder": "is the player's own",
+            "native folder of before": "is the player's own",
+            "native package's folder": "is the player's own",
+            "native unread launcher": "could not be read",
+        }.items():
+            with self.subTest(name):
+                self.refused(name, why)
+                self.assertFalse((self.runs[name].at / "started").exists(), "it began")
+        self.assertEqual(self.runs["native own folder"].code, 0, self.runs["native own folder"].said)
+
+    def test_the_usual_engine_plays_with_them_and_says_so(self):
+        run = self.runs["usual no folder"]
+        self.assertEqual(run.code, 0, run.said)
+        self.assertIn("LEONIDA_DATA_DIR is not set", run.said)
+        self.assertIn("windows 4", run.text("report.txt"))
+        self.assertNotIn("LEONIDA_DATA_DIR", self.runs["usual"].said)
+
+    def test_a_shell_has_its_variables_back(self):
+        for name in ("native shell", "native shell no start", "abba native shell"):
+            with self.subTest(name):
+                self.assertIn(AFTER, self.runs[name].said)
+        self.assertIn("LEONIDA_GAME_ACTIONS=1", self.runs["native shell"].text("report.txt"))
+
     def test_native_writes_no_log_into_the_repository(self):
         self.refused("native in the repository", "is inside the source tree")
 
@@ -191,8 +260,9 @@ class AutopilotBench(unittest.TestCase):
         run = self.runs["usual"]
         self.assertEqual(run.code, 0, run.said)
         report = plain(re.sub(r"(\d),(\d)", r"\1.\2", run.text("report.txt")))
-        self.assertIn("windows 3. fps avg 20.8. fps 10th percentile 12.5. preparing median 7.5 ms\n".replace(". ", ", "), report)
-        self.assertIn("present times: 95th percentile median 45.0 ms, 99th median 49.0 ms, longest 130.0 ms\n", report)
+        # (Every window said in the lap, and the mean of theirs.)
+        self.assertIn("windows 4, fps avg 16.1, fps 10th percentile 2.0, preparing median 7.5 ms\n", report)
+        self.assertIn("present times: 95th percentile median 45.0 ms, 99th median 49.0 ms, longest 550.0 ms\n", report)
         self.assertNotIn("proof", report)
         abba = self.runs["abba usual"]
         self.assertEqual(abba.code, 0, abba.said)

@@ -7,6 +7,9 @@
 # -Proof: a pattern (a regular expression) that a line of the playing engine's log must match: the line that says the
 # measured setting is active. -Without: one that no line may match. A run that fails either has no figures in its
 # report, but `# no measurement:` and why, and the exit code is 1; so has one of the native engine that lacks any.
+#
+# The title saves as it is driven: LEONIDA_DATA_DIR is a folder of the bench's own, with a copy of the saves. The native
+# engine does not start without one, or with the player's own; the usual one starts, with a warning.
 param([string]$Ini = (Join-Path $PSScriptRoot 'bench.ini'), [string]$Proof = '', [string]$Without = '')
 $ErrorActionPreference = 'Stop'
 # (A pattern that is none ends it here, not after the laps.)
@@ -36,6 +39,63 @@ if (-not $leonida) {
     $leonida = if (Test-Path $built) { $built } else { (Get-Command leonida.exe).Source }
 }
 $out = if ($cfg['out']) { $cfg['out'] } else { Join-Path $PSScriptRoot 'bench-out' }
+
+# Where a folder really is, by whatever name it is asked for (a junction, a link, `..`, a short name): the part of it
+# that is there as Windows has it, and the rest.
+if (-not ('Bench.Files' -as [type])) {
+    Add-Type -Namespace Bench -Name Files -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+public static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint how, uint flags, IntPtr template);
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+public static extern uint GetFinalPathNameByHandleW(Microsoft.Win32.SafeHandles.SafeFileHandle file, System.Text.StringBuilder path, uint room, uint flags);
+'@
+}
+function Resolve-Folder($path) {
+    $rest = ''
+    for ($at = [IO.Path]::GetFullPath($path); $at; $at = [IO.Path]::GetDirectoryName($at)) {
+        # (No access but to its name, shared with everybody, one that is there, folders too.)
+        $file = [Bench.Files]::CreateFileW($at, 0, 7, [IntPtr]::Zero, 3, 0x02000000, [IntPtr]::Zero)
+        $name = New-Object Text.StringBuilder 32768
+        $known = -not $file.IsInvalid -and [Bench.Files]::GetFinalPathNameByHandleW($file, $name, 32768, 0)
+        $file.Dispose()
+        if ($known) { return $name.ToString().TrimEnd('\') + $rest }
+        $rest = '\' + [IO.Path]::GetFileName($at) + $rest
+    }
+    [IO.Path]::GetFullPath($path)
+}
+
+# Why LEONIDA_DATA_DIR is not a folder of the bench's own; nothing when it is.
+function Test-DataFolder {
+    $title = '7952987A'
+    # (As leonida.exe reads it: `env_path_value` in crates/leonida-core/src/config.rs.)
+    $asked = "$env:LEONIDA_DATA_DIR".Trim().Trim('"').Trim()
+    if (-not $asked) { return "LEONIDA_DATA_DIR is not set, so the title would play in the player's own folder, saves and all" }
+    if (-not [IO.Path]::IsPathRooted($asked)) { return "LEONIDA_DATA_DIR ($asked) is not a whole path" }
+    # The player's own: leonida.exe's when it is told none (`default_dir` there), and the launcher's: the ones it has
+    # saved, now and before, and those it takes by itself (`default_data_dir` in launcher/src-tauri/src/config.rs).
+    $beside = Split-Path (Resolve-Path $leonida).Path
+    $package = Split-Path $beside
+    $own = @(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'leonida\data' })
+    $own += @($beside, $package, (Split-Path (Resolve-Path $game).Path)) | Where-Object { $_ } | ForEach-Object { Join-Path $_ 'data' } |
+        Where-Object { Test-Path (Join-Path $_ $title) }
+    $launchers = @(if ($env:APPDATA) { Join-Path $env:APPDATA 'app.mandy.launcher' }) + $beside + $package + 'F:\UserData\leonida-launcher'
+    foreach ($launcher in $launchers | Where-Object { $_ }) {
+        $file = [IO.Path]::Combine($launcher, 'launcher-config.json')
+        if (-not [IO.File]::Exists($file)) { continue }
+        $own += Join-Path $launcher 'data'
+        try { $saved = Get-Content $file -Raw -Encoding UTF8 | ConvertFrom-Json }
+        catch { return "$file could not be read, so the player's own folder is not known" }
+        $own += @($saved.paths.dataDir) + @($saved.dataDirsUsed) | Where-Object { $_ -and [IO.Path]::IsPathRooted($_) }
+    }
+    $real = Resolve-Folder ([IO.Path]::Combine($asked, $title))
+    foreach ($folder in $own) {
+        if ((Resolve-Folder ([IO.Path]::Combine($folder, $title))) -eq $real) { return "LEONIDA_DATA_DIR ($asked) is the player's own folder ($folder)" }
+    }
+}
+$why = Test-DataFolder
+if ($why -and $native) { throw "${why}: set it to a folder of the bench's own, with a copy of the saves (README.md, `"The saves`")" }
+if ($why) { Write-Warning "${why}: this run drives and saves there. README.md, `"The saves`", has how to give the bench its own." }
+
 if ($native) {
     # That engine takes a whole path for its log, and none inside the source tree (`policy.rs` of its core).
     $out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($out)
@@ -69,16 +129,32 @@ $lines | Set-Content (Join-Path $modDir 'config.txt') -Encoding utf8
 $found = $lines | ForEach-Object { if ($_ -match '^([a-z_]+)\s*=') { $Matches[1] } }
 foreach ($key in $set.Keys) { if ($set[$key] -and $found -notcontains $key) { "warning: no ``$key`` line in the mod's config.txt: it keeps its own value" } }
 
-# The run: the game actions on, the mods from the copy; every other LEONIDA_* set before stays as it is.
-$env:LEONIDA_GAME_ACTIONS = '1'
-$env:LEONIDA_MODS = $mods
+# (`$null`: gone. .NET's own call leaves it there, empty, in PowerShell 7.)
+function Set-Env($name, $value) {
+    if ($null -eq $value) { Remove-Item "env:$name" -ErrorAction SilentlyContinue } else { Set-Item "env:$name" $value }
+}
+# The run: the game actions on, the mods from the copy; every other LEONIDA_* set before stays as it is. What is set here
+# is the started program's alone: the shell has its own back as soon as that has begun, or has not.
 $log = Join-Path $run 'leonida.log'
-if ($native) { $env:LEONIDA_NATIVE_LOG_FILE = Join-Path $run 'native.log' }
+$sets = @{ LEONIDA_GAME_ACTIONS = '1'; LEONIDA_MODS = $mods }
+if ($native) { $sets['LEONIDA_NATIVE_LOG_FILE'] = Join-Path $run 'native.log' }
+$before = @{}; foreach ($name in $sets.Keys) { $before[$name] = [Environment]::GetEnvironmentVariable($name) }
 $started = Get-Date
 "benchmark: $($cfg['laps']) lap(s), $($cfg['vehicle']), log in $log"
-$p = Start-Process -FilePath $leonida -ArgumentList @('run', "`"$game`"", '--execute', '--', '-skipToIIS') `
-    -WorkingDirectory (Split-Path $leonida) -NoNewWindow -PassThru `
-    -RedirectStandardOutput "$log.out" -RedirectStandardError $log
+try {
+    foreach ($name in $sets.Keys) { Set-Env $name $sets[$name] }
+    $vars = Get-ChildItem env:LEONIDA_* | Where-Object {
+            # No paths, and nothing that holds a place in the title (an address, a site, a watchdog's kick).
+            $_.Name -notmatch '_DIR$|_PATH$|_KICK$|_SITES?$|_ADDR(ESS)?$|_RVA$|^LEONIDA_MODS$|^LEONIDA_BENCH_' -and
+            $_.Value -notmatch '0x[0-9a-fA-F]{5,}|\+[0-9a-fA-F]{5,}|[\\/]'
+        } |
+        ForEach-Object { "$($_.Name)=$($_.Value)" }
+    $p = Start-Process -FilePath $leonida -ArgumentList @('run', "`"$game`"", '--execute', '--', '-skipToIIS') `
+        -WorkingDirectory (Split-Path $leonida) -NoNewWindow -PassThru `
+        -RedirectStandardOutput "$log.out" -RedirectStandardError $log
+} finally {
+    foreach ($name in $before.Keys) { Set-Env $name $before[$name] }
+}
 # leonida starts itself again once: the run lasts as long as a leonida of that path does.
 function Running { Get-Process leonida -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq (Resolve-Path $leonida).Path } }
 Start-Sleep 5
@@ -111,17 +187,31 @@ if ($native) {
 $from = $clean | Where-Object { $_ -match 'Benchmark start:' } | Select-Object -First 1 | ForEach-Object { At $_ }
 $to = $clean | Where-Object { $_ -match 'Benchmark: lap \d+ in' } | Select-Object -Last 1 | ForEach-Object { At $_ }
 $fps = @(); $prep = @(); $p95 = @(); $p99 = @(); $longest = 0.0
-$each = @(); $used = @(); $budget = @(); $shared = @()
 foreach ($l in $clean) {
     $t = At $l
-    if (-not $t -or -not $from -or -not $to -or $t -lt $from -or $t -gt $to) { continue }
+    if ($native -or -not $t -or -not $from -or -not $to -or $t -lt $from -or $t -gt $to) { continue }
     if ($l -match ' ([\d.]+) fps, [\d.]+ ms/frame \(([\d.]+) ms preparing') { $fps += [double]$Matches[1]; $prep += [double]$Matches[2] }
     if ($l -match 'times between presents over \d+ frames: .*95th percentile ([\d.]+), 99th ([\d.]+), longest ([\d.]+)') {
         $p95 += [double]$Matches[1]; $p99 += [double]$Matches[2]; $longest = [math]::Max($longest, [double]$Matches[3])
     }
-    if (-not $native) { continue }
-    if ($l -match ' ([\d.]+) fps, ([\d.]+) ms/frame, \d+ draws/frame') { $fps += [double]$Matches[1]; $each += [double]$Matches[2] }
-    if ($l -match "card memory: the card's own in use (\d+) MB of a budget of (\d+) MB, the PC's shared with the card in use (\d+) MB") {
+}
+# The native engine's: a window is said when it is over, in three lines (the presents' times with how many frames, the
+# rate, the card's memory: `figures` in its session.rs). Only those count that were wholly inside the laps: one said just
+# after the start is of the loading before it. (The times here are of whole seconds: so much is left at either end.)
+$each = @(); $used = @(); $budget = @(); $shared = @(); $frames = 0; $seconds = 0.0; $dropped = 0
+$second = [timespan]::FromSeconds(1)
+foreach ($l in $(if ($native -and $from -and $to) { $clean })) {
+    if ($l -match 'times between presents over (\d+) frames: .*95th percentile ([\d.]+), 99th ([\d.]+), longest ([\d.]+)') {
+        $n = [int]$Matches[1]; $times = [double]$Matches[2], [double]$Matches[3], [double]$Matches[4]; $whole = $false
+    } elseif ($l -match ' ([\d.]+) fps, ([\d.]+) ms/frame, \d+ draws/frame') {
+        $rate = [double]$Matches[1]; $ms = [double]$Matches[2]
+        $said = At $l; $began = $said.AddSeconds(-$n * $ms / 1000)
+        $whole = $began -ge $from + $second -and $said + $second -le $to
+        if ($whole) {
+            $fps += $rate; $each += $ms; $frames += $n; $seconds += $n * $ms / 1000
+            $p95 += $times[0]; $p99 += $times[1]; $longest = [math]::Max($longest, $times[2])
+        } elseif ($said -ge $from -and $began -le $to) { $dropped++ }
+    } elseif ($whole -and $l -match "card memory: the card's own in use (\d+) MB of a budget of (\d+) MB, the PC's shared with the card in use (\d+) MB") {
         $used += [double]$Matches[1]; $budget += [double]$Matches[2]; $shared += [double]$Matches[3]
     }
 }
@@ -148,12 +238,6 @@ if ($Without -and -not $why) {
 if ($native -and -not $shows.Count) { $shows += '# proof: not asked for (-Proof): nothing here shows which setting was active' }
 $errors = @($clean | Where-Object { $_ -match '^\S+\s+ERROR ' }).Count
 $lost = @($clean | Where-Object { $_ -match 'device (removed|lost|hung)' }).Count
-$vars = Get-ChildItem env:LEONIDA_* | Where-Object {
-        # No paths, and nothing that holds a place in the title (an address, a site, a watchdog's kick).
-        $_.Name -notmatch '_DIR$|_PATH$|_KICK$|_SITES?$|_ADDR(ESS)?$|_RVA$|^LEONIDA_MODS$|^LEONIDA_BENCH_' -and
-        $_.Value -notmatch '0x[0-9a-fA-F]{5,}|\+[0-9a-fA-F]{5,}|[\\/]'
-    } |
-    ForEach-Object { "$($_.Name)=$($_.Value)" }
 $head = @(
     "# autopilot benchmark $stamp, leonida $build"
     "# settings: $(($vars | Sort-Object) -join ' ')"
@@ -169,7 +253,7 @@ $summary = if ($why) { $head + "# no measurement: $why" + "errors $errors, devic
         # (With a point whatever the country: the ABBA reads these again.)
         $say = { [string]::Format([Globalization.CultureInfo]::InvariantCulture, $args[0], [object[]]$args[1]) }
         $most = { ($args[0] | Measure-Object -Maximum).Maximum }
-        & $say 'windows {0}, fps avg {1:F1}, fps 10th percentile {2:F1}, ms/frame median {3:F1}' @($fps.Count, ($fps | Measure-Object -Average).Average, (Tenth $fps), (Median $each))
+        & $say 'windows {0}, fps avg {1:F1}, fps 10th percentile {2:F1}, ms/frame median {3:F1}; dropped {4} (not wholly inside the laps)' @($fps.Count, ($frames / $seconds), (Tenth $fps), (Median $each), $dropped)
         & $say 'present times: 95th percentile median {0:F1} ms, 99th median {1:F1} ms, longest {2:F1} ms' @((Median $p95), (Median $p99), $longest)
         & $say "card memory: in use median {0:F0} MB, most {1:F0} MB, budget at least {2:F0} MB; the PC's shared with the card median {3:F0} MB, most {4:F0} MB" @((Median $used), (& $most $used), ($budget | Measure-Object -Minimum).Minimum, (Median $shared), (& $most $shared))
     } elseif ($fps.Count) {

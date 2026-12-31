@@ -20,6 +20,21 @@ the laps and ends the title. `bench-out\<date>\report.txt` then has:
 Compare runs on the same save, settings and laps. Keep the first run after a build or a cache wipe apart: it
 creates the pipelines.
 
+## The saves
+
+The title saves while it is driven. Without `LEONIDA_DATA_DIR` it plays in the player's own folder, on the player's own
+saves. Give the bench a folder of its own, with a copy of them (here from where the launcher keeps them unless told
+otherwise; `paths.dataDir` in its `launcher-config.json` says where that is):
+
+    New-Item -ItemType Directory -Force E:\bench\data | Out-Null
+    Copy-Item "$env:APPDATA\app.mandy.launcher\data\7952987A" E:\bench\data -Recurse
+    $env:LEONIDA_DATA_DIR = 'E:\bench\data'
+
+The native engine is not started without one, nor with a folder that is the player's own under any name (a junction, a
+relative part): the bench stops and says why. The usual engine starts all the same, with a warning.
+
+The variables the bench sets for the title are the title's alone: the shell has its own back, whatever becomes of the run.
+
 ## The native engine
 
 With `LEONIDA_NATIVE=1` set before the start, the same bench measures the native engine. That engine writes its own
@@ -27,6 +42,10 @@ log, `native.log` beside `report.txt` (one for each run), and the report's figur
 the milliseconds a frame, the presents' percentiles, and the card's memory in use (median and most), its budget and
 what the PC shares with the card. It has no preparation time.
 
+- `LEONIDA_DATA_DIR` must be a folder of the bench's own (above).
+- Its figures come from the windows that lie wholly inside the laps: one that began before the first lap, in the loading,
+  or ended after the last is left out, and the report says how many were (`dropped 2`). The average is all their frames
+  over all their seconds. A load in the middle of a lap is counted, in both arms of a comparison.
 - `out` must be outside the repository: the native engine writes no log inside it.
 - Its first start of a build prepares its programs and pipelines, which can take longer than `max_minutes`: start it
   once before, or set `LEONIDA_BENCH_MAX_MINUTES` higher.
@@ -55,11 +74,17 @@ sets takes back the value it had before the session. bench.ini and the LEONIDA_*
 the rest. `-DryRun` prints the order, `-Reread <session folder>` writes the table again from runs already made.
 
 Two settings of the native engine need `-ProofB` (or `-ProofA`), the pattern of the log line that says that arm's
-setting is active. Each run must have its own arm's line and not the other's: a warm-up run that fails this stops the
+setting is active. The other arm is only known by that line not being there, so write its setting out (`LEONIDA_NATIVE_X=0`)
+and do not leave it to the default. Each run must have its own arm's line and not the other's: a warm-up run that fails this stops the
 session, a measured one is left out with its pair. `abba.txt` has the line. The native engine is not compared with the
 usual one here.
 
+The whole of it, from the repository's root, with the copy of the saves made as above:
+
+    $env:LEONIDA_DATA_DIR = 'E:\bench\data'
     $env:LEONIDA_NATIVE = '1'
-    powershell -File tools\autopilot-bench\Run-AutopilotAbba.ps1 -A "LEONIDA_NATIVE_X=0" -B "LEONIDA_NATIVE_X=1" -ProofB "what the log says with it" -Out E:\bench\x
+    $env:LEONIDA_BENCH_GAME = 'E:\game\game_scarlett_master.exe'
+    $env:LEONIDA_BENCH_MAX_MINUTES = '90'
+    powershell -NoProfile -ExecutionPolicy Bypass -File tools\autopilot-bench\Run-AutopilotAbba.ps1 -LeonidaA E:\build\leonida.exe -LeonidaB E:\build\leonida.exe -A 'LEONIDA_NATIVE_X=0' -B 'LEONIDA_NATIVE_X=1' -ProofB 'what the log says with it' -Pairs 3 -Out E:\bench\x
 
 `python -I tools/autopilot-bench/test_autopilot_bench.py` tests both scripts without the game, on invented logs.
