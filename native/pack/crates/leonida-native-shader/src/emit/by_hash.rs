@@ -125,6 +125,10 @@ const fn cable(len: usize, fnv: u64, from: usize, words: &'static [u32]) -> Code
     Code { len, fnv, from, to: from + 4 * words.len(), words, every_host: true }
 }
 
+/// The program that places the light probes, where a card is to do without memory for its registers (`emit::probe_loop`): its two questions after a
+/// free cell as loops.
+pub(crate) const PROBES: &[Code] = &include!("by_hash/probes.rs");
+
 /// The programs of [`CABLES`] by their containers.
 const CABLE_PROGRAMS: [u64; 2] = [0xd42a_2d8a_9d2c_954a, 0xff25_dd14_b2e3_c94b];
 
@@ -135,13 +139,15 @@ pub fn draws_cables(h: u64) -> bool {
 
 const S_NOP: u32 = 0xBF80_0000;
 
-/// The rules of [`CODE`] (and [`CABLES`]) for a program's GFX10 code as stored, on this host, in the table's
+/// The rules of [`CODE`] (and [`CABLES`], [`PROBES`]) for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
     let cables = if super::cables() { CABLES } else { &[] };
+    let probes = if super::probe_loop() { PROBES } else { &[] };
     CODE.iter()
         .chain(cables)
+        .chain(probes)
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -1200,7 +1206,7 @@ mod tests {
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
         assert_eq!(scoped.len(), 9);
-        assert_eq!(aux.len(), 13);
+        assert_eq!(aux.len(), 14);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");
@@ -1511,7 +1517,7 @@ mod tests {
     /// Every replacement fits in its stretch, on whole instructions' words, inside the code.
     #[test]
     fn replacements_fit_their_stretch() {
-        for r in CODE {
+        for r in CODE.iter().chain(super::PROBES) {
             assert!(r.from < r.to && r.to <= r.len && r.from % 4 == 0 && r.to % 4 == 0);
             assert!(r.words.len() * 4 <= r.to - r.from, "{:x} at {:x}", r.fnv, r.from);
         }

@@ -1955,3 +1955,9 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-pc/src/render/rr/filters.rs` (`trust`)
 
 - From the usual engine (`../apps/leonida/src/raw_reflections.rs`): what the screen shows stays in the reflections with Ray Reconstruction, and is trusted at once.
+
+`pack/crates/leonida-native-shader/src/emit/leave.rs`, `lower.rs` (loops at their limit leave by their own end), `src/emit/by_hash/probes.rs` and `tests/light_probes.rs`
+(eight cells asked in a loop)
+
+- From Clancy 3.1.15 (`923634fc`, ka1qux, GPL-3.0-or-later), which has them from Darner (`1ac29631`, pull request 1354, and `336f2a70`, pull request 1346 by Avngr001,
+  GPL-3.0-or-later); the idea of the first and the shape of such loops from larp (`6becc5fc2`, cool_fox). Here on AMD's cards alone, each with a switch.

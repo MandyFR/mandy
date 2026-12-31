@@ -178,6 +178,12 @@ const REFUSED: [u64; 32] = [
     0xdafa_edf3_b3cf_3c09, 0xe510_f34f_4e2a_badb, 0xe71c_92f2_a86c_8760, 0xfb25_1bdc_3c45_0bd3,
 ];
 
+/// The programs `card`'s pack has in a plain form too: [`REFUSED`] where they are cleaned up, whole or in part (`emit::set_lean`, `emit::set_lean_parts`).
+/// No Radeon was seen to refuse one; none has had them cleaned up before.
+fn refused_on(card: Card) -> &'static [u64] {
+    if card.nvidia || card.amd { &REFUSED } else { &[] }
+}
+
 /// One that could not be made. `stage` is not known of what is no program at all.
 #[derive(Clone, Debug)]
 pub struct Missing {
@@ -258,6 +264,9 @@ pub fn set_card(card: Card) {
     emit::set_host_max_wave(card.lanes);
     // (Compared with a ready pack's on this kind of card alone.)
     emit::set_lean(card.nvidia);
+    // (AMD's have the parts of it that hold for waves of 64 lanes and leave alone what `set_radeon` asks for.)
+    emit::set_lean_parts(if card.amd { emit::lean_part::RADEON } else { 0 });
+    emit::set_less_scratch(card.amd);
     // (Without them such a card refuses a program that has one, whatever else that does.)
     emit::set_host_ray_queries(card.rays);
 }
@@ -433,13 +442,14 @@ fn anew(hash: u64, since: u32) -> bool {
 /// Whether every program is made otherwise on `card` than for its pack of number `since`, where the packs of other cards stay as they are.
 ///
 /// A Radeon's are all made anew behind a pack before number 5: 691 of its 2,682 compute programs are others, `emit::joins_apart`, and of every stage
-/// those that ask for a buffer's size, `emit::heap_indices_apart`.
+/// those that ask for a buffer's size, `emit::heap_indices_apart`. And again behind one before number 7: nearly all of theirs are cleaned up in part
+/// (`emit::set_lean_parts`), which their code does not tell beforehand. What else is other for them alone since then goes along with that.
 ///
 /// With number 6 the 64 that trace keep a ray without a place, a way or sound ends from Intel's cards (`emit::ray_sound`). Nothing has to be said of those:
 /// all are ours there, and ours are put into every new pack as this version has them ([`Before::has`]). So they are on every other card (but for the 23 that
 /// are translated on NVIDIA's), and come out the same, byte for byte.
 fn anew_on(card: Card, since: u32) -> bool {
-    card.amd && since < 5
+    card.amd && since < 7
 }
 
 /// [`anew`] of the programs that are another on some cards alone, on the card that [`set_card`] said. With number 6 one that counts rays adds for a whole
@@ -1003,6 +1013,14 @@ impl Before {
         there.into_iter().map(|(stage, entry)| self.one(hash, stage, entry)).collect()
     }
 
+    /// What a new pack for `card` takes from here of program `hash`: nothing of one in `anew_here`, nor of any where all come out otherwise.
+    fn taken(&self, card: Card, anew_here: &HashSet<u64>, hash: u64) -> Option<Vec<Made>> {
+        if anew_here.contains(&hash) || anew_on(card, self.since) {
+            return None;
+        }
+        self.has(hash)
+    }
+
     fn one(&self, hash: u64, stage: Stage, entry: Entry) -> Option<Made> {
         let mut bindings = vec![0; entry.bindings as usize + entry.code as usize];
         {
@@ -1136,8 +1154,8 @@ pub fn make<C: AsRef<[u8]> + Sync>(
             anew_here.extend(asked_once_now(&containers, threads).map_err(of)?);
         }
     }
-    let taken = |hash| before.as_ref().filter(|before| !anew_here.contains(&hash) && !anew_on(card, before.since)).and_then(|before| before.has(hash));
-    let refused: &[u64] = if card.nvidia { &REFUSED } else { &[] };
+    let taken = |hash| before.as_ref().and_then(|before| before.taken(card, &anew_here, hash));
+    let refused = refused_on(card);
     make_of(containers, card, &taken, refused, work, out, threads, check, tell, &|hash, container| program(hash, container, behind.contains(&hash)))
 }
 
@@ -1152,7 +1170,7 @@ pub fn make_others<C: AsRef<[u8]> + Sync>(
     check: Check<'_>,
     tell: &dyn Fn(u64, u64),
 ) -> Result<Went, String> {
-    let refused: &[u64] = if card.nvidia { &REFUSED } else { &[] };
+    let refused = refused_on(card);
     let pixel = |container: &[u8]| guarded(|| native(container)).is_ok_and(|native| native.stage == HwStage::Ps);
     make_of(containers, card, &|_| None, refused, work, out, threads, check, tell, &|hash, container| {
         program(hash, container, card.nvidia && pixel(container))
@@ -1314,6 +1332,31 @@ fn make_of<C: AsRef<[u8]> + Sync>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A whole pack of number 6 is there: a Radeon's programs are made again, and nobody else's. (`6697dff15287e544` and `39f0e9aeb156a61c` are among
+    /// those that differ most.)
+    #[test]
+    fn behind_a_pack_of_number_6_a_radeon_makes_all_anew_and_the_others_none() {
+        let hashes = [1, 0x6697_dff1_5287_e544, 0x39f0_e9ae_b156_a61c];
+        let radeons = [AMDS, Card { rdna2: true, ..AMDS }, Card { rdna3: true, ..AMDS }];
+        let others = [CARD, Card { nvidia: false, intel: true, ..CARD }, Card { nvidia: false, lanes: 16, ..CARD }];
+        for card in radeons.into_iter().chain(others) {
+            let at = Folder::new(&format!("number-6-{card}"));
+            let (work, old) = (at.0.join("work"), at.0.join("old.pack"));
+            std::fs::create_dir_all(&work).unwrap();
+            let mut pack = Pack::open(&work, card).unwrap();
+            hashes.iter().for_each(|&hash| pack.put(hash, &one(hash, Stage::Compute, b"as it was")).unwrap());
+            pack.finish(&old).unwrap();
+            // (Not by way of `make`: that says for the whole process which card it is.)
+            let taken = |since| {
+                let before = Before::open(&old, since).unwrap();
+                hashes.map(|hash| before.taken(card, &HashSet::new(), hash).is_some())
+            };
+            assert_eq!(taken(6), [!card.amd; 3], "{card}");
+            // What the program itself tells is made again for whoever it is.
+            assert!(Before::open(&old, 6).unwrap().taken(card, &HashSet::from([1]), 1).is_none());
+        }
+    }
 
     const CARD: Card = Card { nvidia: true, amd: false, rdna2: false, rdna3: false, intel: false, lanes: 32, rays: true };
     const AMDS: Card = Card { nvidia: false, amd: true, lanes: 64, ..CARD };
@@ -1658,7 +1701,8 @@ mod tests {
     #[test]
     fn a_radeon_alone_makes_all_anew_behind_an_old_pack() {
         for card in [CARD, AMDS, Card { rdna2: true, ..AMDS }, Card { rdna3: true, ..AMDS }, Card { nvidia: false, ..CARD }, Card { nvidia: false, intel: true, ..CARD }] {
-            assert_eq!([3, 4, 5, NOW].map(|since| anew_on(card, since)), [card.amd, card.amd, false, false], "{card}");
+            assert_eq!([3, 4, 5, NOW].map(|since| anew_on(card, since)), [card.amd, card.amd, card.amd, card.amd && NOW < 7], "{card}");
+            assert!(!anew_on(card, 7), "{card}: made once, not at every start");
         }
     }
 
