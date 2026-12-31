@@ -1,7 +1,7 @@
 //! What Windows was asked for of memory and has not done yet, for the report on a card that stands still (`standing.rs`, `system/ending.rs`).
 //!
 //! An Arc A750 stood still with none of its lists begun, twice not even on the queue for copies, which waits for nobody. Memory that Windows or the driver moves
-//! was the first suspect, and the log could not say whether something of ours was on its way there. So whoever asks for memory
+//! was thought of first, and the log could not say whether something of ours was on its way there. So whoever asks for memory
 //! says so here before the call and when it is back ([`begins`]); of a request whose end a fence tells, as soon as somebody looks ([`follows`]).
 //!
 //! These are the requests in play: heaps, textures the engine draws into, the title's memory, what comes back to the card or leaves it, and memory behind
