@@ -651,7 +651,8 @@ mod tests {
     }
 
     /// The card gets the same bytes whether each batch has memory of its own or goes on where the one before it ended. Then it takes less of it, and none is
-    /// lost or given to somebody else while a batch still has it.
+    /// lost or given to somebody else while a batch still has it. The card begins when all of them are written: bytes that were put over those of a batch
+    /// still on its way would be found in its place.
     #[test]
     fn batches_that_share_their_memory_bring_the_same() {
         const LEN: u64 = 2 * CHUNK;
@@ -664,10 +665,16 @@ mod tests {
             let mut model = vec![0; LEN as usize];
             // Three small ones, one that goes over into another piece of memory, and two over that.
             let all: [(u64, u8, usize); 6] = [(0, 1, 150), (100, 2, 150), (200, 3, 150), (3 << 20, 77, CHUNK as usize + 5), (50, 78, 5000), (60, 79, 10)];
+            // SAFETY: a plain creation.
+            let gate: ID3D12Fence = unsafe { gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
             for (at, value, len) in all {
                 put(&carrier, &to, &mut model, at, &vec![value; len]);
-                carrier.send(|_| Ok(())).expect("sent");
+                // SAFETY: a fence that lives until the queue is through, and is told of below.
+                carrier.send(|queue| unsafe { queue.Wait(&gate, 1) }.map_err(err("the gate"))).expect("sent");
             }
+            assert_eq!(carrier.done(), 0, "nothing was copied before all was written");
+            // SAFETY: our fence.
+            unsafe { gate.Signal(1) }.expect("the gate opens");
             carrier.settle();
             assert!(gpu.read_buffer(&to, 0, LEN) == model, "shared: {shares}");
             carrier.land(&mut carrier.under(), &mut Vec::new());
