@@ -549,6 +549,7 @@
     "menu.choice.ultra": "Ультра",
     "menu.choice.ultra_performance": "Ультрапроизводительность",
     "menu.choice.ultra_quality": "Ультракачество",
+    "menu.choice.ultrawide": "Ультраширокий",
     "menu.choice.unlimited": "Без лимита",
     "menu.choice.violet": "Фиолетовый",
     "menu.note.fixed_by_env": "Задано переменной {0}: здесь не меняется.",
