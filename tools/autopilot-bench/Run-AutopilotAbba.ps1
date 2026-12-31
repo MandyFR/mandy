@@ -14,6 +14,12 @@
 # the session folder (-Out, default bench-out\abba-<stamp>); `-Reread <session folder>` writes it again from runs
 # already made; -DryRun prints the runs' order and starts none.
 #
+# With the native engine (LEONIDA_NATIVE=1, for both arms) a run is told apart by its log: -ProofA/-ProofB is a pattern
+# (a regular expression) of the line by which that engine says the arm's setting is active. Each run must have its own
+# arm's line and not the other's, and abba.txt has the line. Two settings of that engine need one of them: a build that
+# does not know a setting says nothing of it, and would be compared with itself. -Out is outside the source tree then.
+#   -A 'LEONIDA_NATIVE_X=0' -B 'LEONIDA_NATIVE_X=1' -ProofB 'what the log says with it' -Out E:\bench\x
+#
 # Each measured run is checked from its report: it has measures (the laps driven to the end), its arm's -A/-B
 # settings show in its settings line (a value the line hides, a path, counts as shown), and its build is the one the
 # arm's first run had. A run that fails a check is left out with its pair, and abba.txt says which and why.
@@ -28,6 +34,8 @@ param(
     [string]$B = '',
     [string]$LeonidaA = '',
     [string]$LeonidaB = '',
+    [string]$ProofA = '',
+    [string]$ProofB = '',
     [int]$Pairs = 3,
     [int]$Warmup = 1,
     [string]$Ini = (Join-Path $PSScriptRoot 'bench.ini'),
@@ -60,9 +68,20 @@ function Measures($report) {
             $m['present 95th ms'] = [double]($Matches[1] -replace ',', '')
             $m['present 99th ms'] = [double]($Matches[2] -replace ',', '')
         }
+        if ($l -match '^windows \d+, fps avg ([\d.]+), fps 10th percentile ([\d.]+), ms/frame median ([\d.]+)$') {
+            $m['fps avg'] = [double]$Matches[1]; $m['fps 10th percentile'] = [double]$Matches[2]; $m['ms/frame'] = [double]$Matches[3]
+        }
+        if ($l -match "^card memory: in use median (\d+) MB, most (\d+) MB, .* shared with the card median (\d+) MB") {
+            $m['card memory MB'] = [double]$Matches[1]; $m['card memory most MB'] = [double]$Matches[2]; $m['shared memory MB'] = [double]$Matches[3]
+        }
         if ($l -match '^errors (\d+), device lost (\d+)') { $m['errors'] = [int]$Matches[1] + [int]$Matches[2] }
     }
     if ($m.Contains('fps avg')) { $m } else { $null }
+}
+
+# What a run's report says after these words; nothing when it has no such line.
+function Said($report, $words) {
+    Get-Content $report -Encoding UTF8 -ErrorAction SilentlyContinue | Where-Object { $_.StartsWith($words) } | Select-Object -First 1 | ForEach-Object { $_.Substring($words.Length) }
 }
 
 # Two-sided 95 % Student t by degrees of freedom 1..30, then 1.96.
@@ -80,7 +99,11 @@ function Table($session) {
     $measured = @($runs | Where-Object { $_.Kind -eq 'measured' })
     # The checks: measures, the arm's settings in the settings line, the arm's build.
     foreach ($r in $measured) {
-        if (-not $r.M) { $r.Why = 'no measures (the laps not driven to the end)'; continue }
+        if (-not $r.M) {
+            $said = Said $r.Report '# no measurement: '
+            $r.Why = if ($said) { $said } else { 'no measures (the laps not driven to the end)' }
+            continue
+        }
         $head = @(Get-Content $r.Report -TotalCount 2)
         $r.Build = if ($head[0] -match ', leonida (.*)$') { $Matches[1] } else { '' }
         $shown = if ($head.Count -gt 1) { " $($head[1] -replace '^# settings: ', '') " } else { ' ' }
@@ -99,6 +122,8 @@ function Table($session) {
             @{ Expression = { $name = $_.Name; @($all | Where-Object { $_.Build -eq $name }).Count }; Descending = $true },
             @{ Expression = { $name = $_.Name; [array]::IndexOf(@($ok | ForEach-Object { $_.Build }), $name) } })[0].Name
         $lines += "build $arm`: $most"
+        $proof = Said $ok[0].Report '# proof: '
+        if ($proof) { $lines += "proof $arm`: $proof" }
         foreach ($r in $ok | Where-Object { $_.Build -ne $most }) { $r.Why = "another build than most of its arm's runs: $($r.Build)" }
     }
     foreach ($r in $measured | Where-Object { $_.Why }) { $lines += "run $($r.N) ($($r.Arm)) left out with its pair: $($r.Why)" }
@@ -147,6 +172,18 @@ if ($Pairs -lt 1) { throw '-Pairs must be 1 or more' }
 $arms = @{ A = (Settings $A); B = (Settings $B) }
 $exes = @{ A = $LeonidaA; B = $LeonidaB }
 foreach ($arm in 'A', 'B') { if ($exes[$arm] -and -not (Test-Path $exes[$arm])) { throw "no leonida.exe at $($exes[$arm]) (arm $arm)" } }
+# Which engine each arm plays with, as leonida.exe reads the switch.
+$native = @{}
+foreach ($arm in 'A', 'B') {
+    $switch = if ($arms[$arm].Contains('LEONIDA_NATIVE')) { $arms[$arm]['LEONIDA_NATIVE'] } else { $env:LEONIDA_NATIVE }
+    $native[$arm] = "$switch".Trim() -notin '', '0', 'off', 'false', 'no'
+}
+if ($native.A -ne $native.B) { throw 'one arm is the native engine and the other is not: they do not say the same figures, and are not compared here' }
+# (Neither, or the same for both, would tell nothing apart.)
+if ($native.A -and $A -ne $B -and $ProofA -eq $ProofB) {
+    throw 'two settings of the native engine need -ProofA or -ProofB, not the same for both: a pattern of the log line that says the setting is active'
+}
+$proofs = @{ A = $ProofA; B = $ProofB }
 $order = @(@('A') * $Warmup + @('B') * $Warmup | ForEach-Object { , @($_, 'warmup') }) + @(1..$Pairs | ForEach-Object { 'A', 'B', 'B', 'A' } | ForEach-Object { , @($_, 'measured') })
 if ($DryRun) {
     $i = 0
@@ -163,7 +200,7 @@ New-Item -ItemType Directory -Force $session | Out-Null
     $B
 ) | Set-Content (Join-Path $session 'arms.txt') -Encoding utf8
 $names = @($arms.A.Keys) + @($arms.B.Keys) | Sort-Object -Unique
-$before = @{}; foreach ($n in $names + 'LEONIDA_BENCH_LEONIDA', 'LEONIDA_BENCH_OUT') { $before[$n] = [Environment]::GetEnvironmentVariable($n) }
+$before = @{}; foreach ($n in $names + 'LEONIDA_BENCH_LEONIDA', 'LEONIDA_BENCH_OUT', 'LEONIDA_NATIVE_LOG_FILE') { $before[$n] = [Environment]::GetEnvironmentVariable($n) }
 
 $runs = Join-Path $session 'runs.txt'
 '# n arm kind report' | Set-Content $runs -Encoding utf8
@@ -176,12 +213,17 @@ try {
         [Environment]::SetEnvironmentVariable('LEONIDA_BENCH_LEONIDA', $(if ($exes[$arm]) { $exes[$arm] } else { $before['LEONIDA_BENCH_LEONIDA'] }))
         $env:LEONIDA_BENCH_OUT = Join-Path $session ('{0:D2}-{1}' -f $n, $arm)
         "run $n of $($order.Count): arm $arm ($kind)"
-        $said = & (Join-Path $PSScriptRoot 'Run-AutopilotBench.ps1') -Ini $Ini
+        $other = $proofs[$(if ($arm -eq 'A') { 'B' } else { 'A' })]
+        if ($other -eq $proofs[$arm]) { $other = '' }
+        $said = & (Join-Path $PSScriptRoot 'Run-AutopilotBench.ps1') -Ini $Ini -Proof $proofs[$arm] -Without $other
         $report = $said | Where-Object { $_ -match '^report: (.*)$' } | Select-Object -Last 1 | ForEach-Object { $_ -replace '^report: ', '' }
         if (-not $report) { $report = '(none)' }
         "$n $arm $kind $report" | Add-Content $runs -Encoding utf8
         # A warm-up run with no report fails the same way the measured ones would: stop at once.
-        if ($kind -eq 'warmup' -and -not (Measures $report)) { throw "the warm-up run $n wrote no measures: $report" }
+        if ($kind -eq 'warmup' -and -not (Measures $report)) {
+            $why = Said $report '# no measurement: '
+            throw "the warm-up run $n wrote no measures: $(if ($why) { "$why; " })$report"
+        }
     }
 } finally {
     foreach ($name in $before.Keys) { [Environment]::SetEnvironmentVariable($name, $before[$name]) }

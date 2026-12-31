@@ -1,0 +1,204 @@
+"""The autopilot benchmark and its ABBA with a program that only writes logs in leonida.exe's place: no game, no card.
+
+    python -I tools/autopilot-bench/test_autopilot_bench.py
+
+Every line of those logs is invented, in the words of the code that writes the real ones (`native/crates/leonida-native-pc/src/session.rs`
+and `apps/leonida/src/native.rs` for the native engine, `crates/leonida-gpu/src/host.rs` for the usual one). Windows only: the bench is
+PowerShell. All runs are made at once, for each waits five seconds.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SETTING = "come back only after the card was full"
+
+# What stands in leonida.exe's place. FAKE_KIND says what goes wrong; LEONIDA_X=1 is the measured setting: each frame is 5 ms shorter.
+FAKE = r'''
+import os, pathlib, sys
+kind, on = os.environ["FAKE_KIND"], os.environ.get("LEONIDA_X") == "1"
+native = os.environ.get("LEONIDA_NATIVE") == "1"
+NAME = "leonida_native_gpu::host" if native else "leonida_gpu::host"
+at = lambda second, target, text: f"2026-01-01T10:00:{second:02}.000000Z  INFO {target}: {text}\n"
+def figures(second, ms, used):
+    fps = f"{1000 / ms:.1f} fps, {ms:.1f} ms/frame"
+    times = f"times between presents over 99 frames: shortest 9.0 ms, median {ms:.1f}, 95th percentile {ms + 5:.1f}, 99th {ms + 9:.1f}, longest {ms + 50:.1f}"
+    if not native:
+        return at(second, NAME, times) + at(second, NAME, f"{fps} (7.5 ms preparing: copies 1.0 ms 2.0 MB)")
+    memory = f"card memory: the card's own in use {used} MB of a budget of 7189 MB, the PC's shared with the card in use {used - 3000} MB"
+    return at(second, NAME, times) + at(second, NAME, f"{fps}, 5000 draws/frame") + at(second, NAME, memory)
+ms = 35.0 if on else 40.0
+log = ""
+if on and kind != "inactive":
+    log += at(1, "leonida_native_pc::render", "PC renderer: textures come back only after the card was full (LEONIDA_X)")
+log += figures(5, 500.0, 6999)  # the menus: not of the laps
+log += at(10, "lua", "AUTOPILOT Benchmark start: at 1.0 2.0 3.0, the start is 1.0 2.0 3.0 (0.0 m apart)")
+if kind != "nothing":
+    log += figures(15, ms, 5000) + figures(20, ms, 5010) + figures(25, ms * 2, 5100)
+if kind != "unfinished":
+    log += at(30, "lua", "AUTOPILOT Benchmark: lap 1 in 20.0 s, 25.0 fps")
+log += figures(35, 500.0, 6999)
+print("leonida        build test (a development build, not a release), commit 0123456789ab")
+if native:
+    print("native engine  asked for (LEONIDA_NATIVE=1)")
+if kind == "usual":
+    print("native engine  not used: no card for it. The usual engine starts (LEONIDA_NATIVE)")
+elif native:
+    pathlib.Path(os.environ["LEONIDA_NATIVE_LOG_FILE"]).write_text(log, encoding="utf-8")
+if kind == "usual" or not native:
+    native, NAME = False, "leonida_gpu::host"
+    sys.stderr.write(log if kind != "usual" else at(10, "lua", "Benchmark start:") + figures(15, ms, 0) + at(30, "lua", "Benchmark: lap 1 in 20.0 s"))
+if kind != "unfinished":
+    mod = pathlib.Path(os.environ["LEONIDA_MODS"], "autopilot", "benchmark-report.txt")
+    mod.write_text("lap        seconds   frames  avg fps\n1             20.0      500     25.0\n", encoding="utf-8")
+'''
+
+
+class Run:
+    """One start of a script of the bench, in a folder of its own."""
+
+    def __init__(self, script: str, kind: str, *args: str, out: str = "", **env: str):
+        self.folder = tempfile.TemporaryDirectory(prefix="leonida-bench-test-")
+        self.at = Path(self.folder.name).resolve()
+        (self.at / "fake.py").write_text(FAKE, encoding="utf-8")
+        (self.at / "leonida.cmd").write_text(f'@"{sys.executable}" -I "%~dp0fake.py"\n', encoding="utf-8")
+        (self.at / "game.exe").write_bytes(b"")
+        self.out = Path(out) if out else self.at / "out"
+        ini = f"game = {self.at / 'game.exe'}\nleonida = {self.at / 'leonida.cmd'}\nout = {self.out}\nlaps = 1\nvehicle = sultan\nexit = true\nmax_minutes = 1\n"
+        (self.at / "bench.ini").write_text(ini, encoding="utf-8")
+        own = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
+        command = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(HERE / script), "-Ini", str(self.at / "bench.ini"), *args]
+        if script.endswith("Abba.ps1"):
+            command += ["-Out", str(self.out), "-Pairs", "1"]
+        done = subprocess.run(command, env=own | env | {"FAKE_KIND": kind}, capture_output=True, stdin=subprocess.DEVNULL, timeout=300)
+        # (The console's own code page, and it breaks the lines of an error where the window would end.)
+        self.code, self.said = done.returncode, re.sub(r"\s+", " ", (done.stdout + done.stderr).decode("utf-8", "replace"))
+
+    def text(self, name: str) -> str:
+        """The files of that name, the first run's first."""
+        return "\n".join(file.read_text(encoding="utf-8-sig") for file in sorted(self.out.rglob(name)))
+
+
+def plain(text: str) -> str:
+    """A table's numbers as every country's Windows would have them."""
+    return re.sub(r"(?<=\d),(?=\d\d\b)", ".", re.sub(r"(?<=\d)[\u00a0\u202f,](?=\d{3}\b)", "", text))
+
+
+NATIVE = {"LEONIDA_NATIVE": "1"}
+ARMS = ["-A", "LEONIDA_X=0", "-B", "LEONIDA_X=1"]
+BENCH, ABBA = "Run-AutopilotBench.ps1", "Run-AutopilotAbba.ps1"
+CASES = {
+    "native": lambda: Run(BENCH, "good", "-Proof", SETTING, LEONIDA_X="1", **NATIVE),
+    "native unasked": lambda: Run(BENCH, "good", **NATIVE),
+    "native nothing": lambda: Run(BENCH, "nothing", **NATIVE),
+    "native unfinished": lambda: Run(BENCH, "unfinished", **NATIVE),
+    "native inactive": lambda: Run(BENCH, "inactive", "-Proof", SETTING, LEONIDA_X="1", **NATIVE),
+    "native too much": lambda: Run(BENCH, "good", "-Without", SETTING, LEONIDA_X="1", **NATIVE),
+    "native not used": lambda: Run(BENCH, "usual", **NATIVE),
+    "native in the repository": lambda: Run(BENCH, "good", out=str(HERE / "bench-out"), **NATIVE),
+    "usual": lambda: Run(BENCH, "good"),
+    "abba native": lambda: Run(ABBA, "good", *ARMS, "-ProofB", SETTING, **NATIVE),
+    "abba native nothing": lambda: Run(ABBA, "nothing", *ARMS, "-ProofB", SETTING, **NATIVE),
+    "abba native inactive": lambda: Run(ABBA, "inactive", *ARMS, "-ProofB", SETTING, **NATIVE),
+    "abba native unproved": lambda: Run(ABBA, "good", *ARMS, **NATIVE),
+    "abba native same proof": lambda: Run(ABBA, "good", *ARMS, "-ProofA", SETTING, "-ProofB", SETTING, **NATIVE),
+    "abba both engines": lambda: Run(ABBA, "good", "-A", "LEONIDA_NATIVE=0", "-B", "LEONIDA_NATIVE=1"),
+    "abba usual": lambda: Run(ABBA, "good", *ARMS),
+}
+
+
+@unittest.skipUnless(sys.platform == "win32", "the bench is PowerShell on Windows")
+class AutopilotBench(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with ThreadPoolExecutor(len(CASES)) as pool:
+            runs = {name: pool.submit(case) for name, case in CASES.items()}
+        cls.runs = {name: run.result() for name, run in runs.items()}
+
+    @classmethod
+    def tearDownClass(cls):
+        for run in cls.runs.values():
+            run.folder.cleanup()
+
+    def refused(self, name: str, why: str):
+        """It says why, ends as failed, and the run it is about (an ABBA's last one) has no figure; nor is there a table."""
+        run = self.runs[name]
+        self.assertIn(why, run.said)
+        self.assertEqual(run.code, 1, run.said)
+        self.assertEqual(run.text("abba.txt"), "")
+        last = [file.read_text(encoding="utf-8-sig") for file in sorted(run.out.rglob("report.txt"))][-1:]
+        for word in ("fps avg", "present times", "card memory: in use", "avg fps", "median A"):
+            self.assertNotIn(word, "".join([run.said, *last]))
+
+    def test_native_has_its_frame_times_and_the_card_s_memory(self):
+        run = self.runs["native"]
+        report = run.text("report.txt")
+        self.assertEqual(run.code, 0, run.said)
+        # (28.6, 28.6 and 14.3 fps: the windows of the menus and after the laps are not among them.)
+        self.assertIn("windows 3, fps avg 23.8, fps 10th percentile 14.3, ms/frame median 35.0\n", report)
+        self.assertIn("present times: 95th percentile median 40.0 ms, 99th median 44.0 ms, longest 120.0 ms\n", report)
+        self.assertIn("card memory: in use median 5010 MB, most 5100 MB, budget at least 7189 MB; the PC's shared with the card median 2010 MB, most 2100 MB\n", report)
+        self.assertRegex(report, rf"(?m)^# proof: 2026-01-01T10:00:01\S+ +INFO .*{SETTING}")
+        self.assertIn("avg fps", report)
+        self.assertEqual(len(list(run.out.rglob("native.log"))), 1)
+
+    def test_native_says_when_no_setting_was_asked_about(self):
+        run = self.runs["native unasked"]
+        self.assertEqual(run.code, 0, run.said)
+        self.assertIn("# proof: not asked for", run.text("report.txt"))
+
+    def test_native_without_a_measurement_says_so_and_gives_no_number(self):
+        self.refused("native nothing", "no measurement: the log has no frame times")
+        self.refused("native unfinished", "no measurement: 0 of 1 laps")
+        self.refused("abba native nothing", "the warm-up run 1 wrote no measures: the log has no frame times")
+
+    def test_a_setting_that_was_never_active_stops_it(self):
+        self.refused("native inactive", f'no measurement: no line of the log matches "{SETTING}"')
+        self.refused("native too much", "no measurement: the log has a line that must not be there")
+        self.refused("abba native inactive", f'the warm-up run 2 wrote no measures: no line of the log matches "{SETTING}"')
+        self.refused("abba native unproved", "-ProofA or -ProofB")
+        self.refused("abba native same proof", "-ProofA or -ProofB")
+
+    def test_the_usual_engine_s_figures_are_never_given_for_native(self):
+        self.refused("native not used", "no measurement: the native engine did not play: no card for it")
+        self.refused("abba both engines", "one arm is the native engine and the other is not")
+
+    def test_native_writes_no_log_into_the_repository(self):
+        self.refused("native in the repository", "is inside the source tree")
+
+    def test_abba_compares_native_runs(self):
+        run = self.runs["abba native"]
+        table = plain(run.text("abba.txt"))
+        self.assertEqual(run.code, 0, run.said)
+        self.assertIn("pairs: 1 (A B B A each), runs measured: 4, warm-up runs left out: 2", table)
+        self.assertIn(f'proof A: no line matches "{SETTING}"', table)
+        self.assertRegex(table, rf"(?m)^proof B: 2026.*{SETTING}")
+        self.assertIn("ms/frame: median A 40.00 B 35.00; B-A -5.00", table)
+        self.assertIn("present 95th ms: median A 45.00 B 40.00; B-A -5.00", table)
+        self.assertIn("card memory MB: median A 5010.00 B 5010.00; B-A 0.00", table)
+        self.assertIn("shared memory MB: median A 2010.00 B 2010.00; B-A 0.00", table)
+        self.assertEqual(len(list(run.out.rglob("native.log"))), 6)
+
+    def test_the_usual_engine_is_as_it_was(self):
+        run = self.runs["usual"]
+        self.assertEqual(run.code, 0, run.said)
+        report = plain(re.sub(r"(\d),(\d)", r"\1.\2", run.text("report.txt")))
+        self.assertIn("windows 3. fps avg 20.8. fps 10th percentile 12.5. preparing median 7.5 ms\n".replace(". ", ", "), report)
+        self.assertIn("present times: 95th percentile median 45.0 ms, 99th median 49.0 ms, longest 130.0 ms\n", report)
+        self.assertNotIn("proof", report)
+        abba = self.runs["abba usual"]
+        self.assertEqual(abba.code, 0, abba.said)
+        self.assertRegex(abba.text("abba.txt"), r"(?m)^preparing ms: median A ")
+        self.assertNotIn("proof", abba.text("abba.txt"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -20,6 +20,22 @@ the laps and ends the title. `bench-out\<date>\report.txt` then has:
 Compare runs on the same save, settings and laps. Keep the first run after a build or a cache wipe apart: it
 creates the pipelines.
 
+## The native engine
+
+With `LEONIDA_NATIVE=1` set before the start, the same bench measures the native engine. That engine writes its own
+log, `native.log` beside `report.txt` (one for each run), and the report's figures come from it: the frames per second,
+the milliseconds a frame, the presents' percentiles, and the card's memory in use (median and most), its budget and
+what the PC shares with the card. It has no preparation time.
+
+- `out` must be outside the repository: the native engine writes no log inside it.
+- Its first start of a build prepares its programs and pipelines, which can take longer than `max_minutes`: start it
+  once before, or set `LEONIDA_BENCH_MAX_MINUTES` higher.
+- `-Proof <pattern>` (a regular expression) is the log line that says the measured setting is active. The report has
+  that line behind `# proof:`. `-Without <pattern>` is one that must not be there. Take the words the engine says when
+  it uses the setting, not the variable's name alone. Both work for the usual engine too.
+- A run without its figures has none in its report, but `# no measurement:` and why (the laps not driven to the end, no
+  frame times, no line for the setting, or the usual engine played as the native one could not), and exit code 1.
+
 ## Two settings or two builds: ABBA
 
 `Run-AutopilotAbba.ps1` runs the benchmark in the order A B B A, `-Pairs` times (3 by default; after
@@ -37,3 +53,13 @@ Mandy's `scripts/game-abba.ps1` (tag `avant-fork-0912`) on this bench: her gate 
 `-A`/`-B` are `LEONIDA_NAME=value;...` (LEONIDA_* names only) for that arm's runs only; a name the other arm
 sets takes back the value it had before the session. bench.ini and the LEONIDA_* variables set before give
 the rest. `-DryRun` prints the order, `-Reread <session folder>` writes the table again from runs already made.
+
+Two settings of the native engine need `-ProofB` (or `-ProofA`), the pattern of the log line that says that arm's
+setting is active. Each run must have its own arm's line and not the other's: a warm-up run that fails this stops the
+session, a measured one is left out with its pair. `abba.txt` has the line. The native engine is not compared with the
+usual one here.
+
+    $env:LEONIDA_NATIVE = '1'
+    powershell -File tools\autopilot-bench\Run-AutopilotAbba.ps1 -A "LEONIDA_NATIVE_X=0" -B "LEONIDA_NATIVE_X=1" -ProofB "what the log says with it" -Out E:\bench\x
+
+`python -I tools/autopilot-bench/test_autopilot_bench.py` tests both scripts without the game, on invented logs.
