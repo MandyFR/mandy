@@ -1597,6 +1597,11 @@ called by the file it began in (never its folder). No thread is stopped for it, 
   A line by itself for each list that was begun and not finished names every program at which the card may be, once in the order the list came to it, with how often that was and `NEW` where
   no list before had it (`stood.rs`, `which`): a list of the world's things has more than three hundred pieces that wait for nothing, and any can be the one. Such lists have many programs in
   common anyway; what two or three reports have in common narrows it down. (Of a lost card such a list may only have been under way when Windows cut all queues off.)
+  In front of every 32nd of those pieces the card writes, too, when all before it is done; nothing waits for that. If a piece behind it was begun and that note is not there, one of the pieces
+  since the note before is not done: "ONE AT LEAST OF THE NEXT 32 IS NOT" stands before their names, and those begun behind them come after. `LEONIDA_NATIVE_CARD_MARKS_DONE=<n>`: in front of
+  every nth piece (1: each, 0: none); in the start after a card was lost it is each. It is on for every card. Not seen yet: that a card writes such a note as soon as the pieces before it
+  are done, for Direct3D promises only that it does not come earlier. If a card holds it back, the pieces named may be done. What a note costs where nothing waits is not measured yet either
+  (`barriers_cost.rs`, `what_notes_of_what_is_done_cost`).
   Of lists that were not begun it names the first by the order they were recorded, with all that is in it, and the programs no list recorded before had, forty of each at the most: a driver may have to do with a program as a list
   with it is given to a queue for the first time.
   A game that has stood still for half a minute says the same, though its card may well be

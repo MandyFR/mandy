@@ -87,6 +87,11 @@ pub(super) fn record(device: &ID3D12Device, ngx: &Ngx, list: &ID3D12GraphicsComm
     dlssnr::record(&ngx, &HostList::of(list), &mut draw::State, &inputs);
 }
 
+/// Whether [`record`] may record anything: it is wanted, and nothing it needs is missing.
+pub(super) fn may_record() -> bool {
+    !matches!(dlssnr::now(true), dlssnr::Now::Off | dlssnr::Now::Failed)
+}
+
 /// The player wants it, or not. (From the next picture on, as all that follows.)
 pub(crate) fn ask(on: bool) {
     dlssnr::ask(on);

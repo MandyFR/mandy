@@ -187,6 +187,96 @@ fn how_often_a_note_is_ahead_of_its_wait() {
     println!("a note behind a barrier for everything was there before the mark that the work in front of it is done: {ahead} of {times} times, by {longest:?} at the most");
 }
 
+/// What it costs that the card writes when all before a piece is done, where hundreds of pieces run side by side (`stood.rs`, "What is done"): 365 calls that wait for nothing, as
+/// one of the game's lists has them, two thirds of them for no groups. By turns, each way against the one of today in the same list. (`LEONIDA_NATIVE_TEST_ROUNDS=<n>`: 200.)
+#[test]
+#[ignore = "a measurement"]
+fn what_notes_of_what_is_done_cost() {
+    const CALLS: u32 = 365;
+    let rounds: usize = std::env::var("LEONIDA_NATIVE_TEST_ROUNDS").map_or(200, |n| n.parse().unwrap());
+    let Some(gpu) = Gpu::alone() else { return println!("no card: nothing was measured") };
+    let d = &gpu.device;
+    let Some(code) = compiled(
+        "cs_6_6",
+        "RWStructuredBuffer<uint> o : register(u0); [numthreads(32, 1, 1)] void main(uint3 i : SV_DispatchThreadID) { uint v = i.x * 3; [loop] for (uint n = 0; n < 400; n++) v = v * 1664525 + 1013904223; o[i.x & 1023] = v; }",
+    ) else {
+        return println!("no compiler: nothing was measured");
+    };
+    let root = signature(d);
+    // SAFETY: plain creations and lists of our own, run to their end before what they use goes.
+    unsafe {
+        let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        };
+        let pso: ID3D12PipelineState = d.CreateComputePipelineState(&desc).unwrap();
+        std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+        let buffer = committed(d, D3D12_HEAP_TYPE_DEFAULT, 65536, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        // (The memory the real ones go to: this process's, lent to the device.)
+        let (_words, _heap, noted) = super::stood::memory(d, 65536).unwrap();
+        let at = noted.GetGPUVirtualAddress();
+        let write = |l: &ID3D12GraphicsCommandList7, word: u64, value: u32, mode| l.WriteBufferImmediate(1, &D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at + 4 * word, Value: value }, Some(&mode));
+        // How often what is done is noted (0: never), and whether each piece waits for the one before.
+        let ways = [("begun alone, as it is", 0u32, false), ("done, in front of every 32nd", 32, false), ("done, in front of each", 1, false), ("a wait in front of each", 0, true)];
+        let mut queries: Option<ID3D12QueryHeap> = None;
+        d.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2 * ways.len() as u32, NodeMask: 0 }, &mut queries).unwrap();
+        let queries = queries.unwrap();
+        let bytes = 16 * ways.len() as u64;
+        let times = committed(d, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_FLAG_NONE);
+        let rate = gpu.queue.GetTimestampFrequency().unwrap() as f64;
+        let every = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_COMMON);
+        let mut took = vec![Vec::new(); ways.len()];
+        // (The first rounds find a card at rest, and are not counted.)
+        const FIRST: usize = 8;
+        for round in 0..FIRST + rounds {
+            gpu.run(|l| {
+                l.SetComputeRootSignature(&root);
+                l.SetPipelineState(&pso);
+                l.SetComputeRootUnorderedAccessView(0, buffer.GetGPUVirtualAddress());
+                for n in 0..ways.len() {
+                    // (Another one first each time.)
+                    let way = (n + round) % ways.len();
+                    let (_, done, waits) = ways[way];
+                    all(l, every, every, None, true);
+                    l.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 2 * way as u32);
+                    for call in 0..CALLS {
+                        if waits {
+                            all(l, every, every, None, true);
+                        }
+                        if done != 0 && call != 0 && call % done == 0 {
+                            write(l, 0, call, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT);
+                        }
+                        write(l, 1, call + 1, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN);
+                        l.Dispatch(if call % 3 == 0 { 40 + 7 * (call % 41) } else { 0 }, 1, 1);
+                    }
+                    all(l, every, every, None, true);
+                    l.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 2 * way as u32 + 1);
+                }
+                l.ResolveQueryData(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2 * ways.len() as u32, &times, 0);
+            });
+            let t: Vec<u64> = gpu.read_buffer(&times, 0, bytes).chunks(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
+            if round >= FIRST {
+                (0..ways.len()).for_each(|way| took[way].push((t[2 * way + 1] - t[2 * way]) as f64 / rate * 1e6));
+            }
+        }
+        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+        let card = {
+            let factory: windows::Win32::Graphics::Dxgi::IDXGIFactory4 = windows::Win32::Graphics::Dxgi::CreateDXGIFactory1().unwrap();
+            factory.EnumAdapterByLuid::<windows::Win32::Graphics::Dxgi::IDXGIAdapter1>(d.GetAdapterLuid()).and_then(|card| card.GetDesc1()).unwrap()
+        };
+        println!("{CALLS} calls side by side, {rounds} rounds, on {}:", String::from_utf16_lossy(&card.Description).trim_end_matches('\0'));
+        for (way, (name, ..)) in ways.iter().enumerate() {
+            let more: Vec<f64> = took[way].iter().zip(&took[0]).map(|(t, bare)| t - bare).collect();
+            let by = mean(&more);
+            let scatter = (more.iter().map(|m| (m - by).powi(2)).sum::<f64>() / (more.len().max(2) - 1) as f64).sqrt();
+            println!("  {:8.2} us ({by:+7.2}, by 95 % within {:.2} of that)  {name}", mean(&took[way]), 1.96 * scatter / (more.len() as f64).sqrt());
+        }
+    }
+    let said = gpu.complaints();
+    println!("{} complaints{}", said.len(), said.first().map_or(String::new(), |s| format!(": {s}")));
+}
+
 #[test]
 #[ignore = "a measurement"]
 fn what_barriers_cost() {
