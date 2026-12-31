@@ -99,6 +99,10 @@ until then, and macOS was never short of memory (its pressure level stayed 1).
 **Rosetta** is not on every Mac, and Wine needs it. PLAY looks for it first, by running a program for Intel that does nothing (`ensure_rosetta` in `mac_parts.rs`). Where that fails it says so, and puts the line that
 gets it on the clipboard: `softwareupdate --install-rosetta`. Seen with the answer turned round, on a Mac that has it.
 
+**macOS may say that support for Intel-based apps is ending**, as Mandy starts (seen on macOS 26.7.3). That is about Wine, D3DMetal and the game, which are x86-64 programs; `Mandy.app` itself is not one. Nothing
+has to be done about it now: [Apple has Rosetta](https://support.apple.com/en-us/102527) on every Mac with Apple Silicon up to macOS 27. From macOS 28 on it is to be there for certain older games alone, so Mandy as it is built today is
+not to be expected to start there.
+
 Nobody's certificate has signed the app. macOS says so at the first start and does not open it: System Settings, Privacy & Security, "Open Anyway".
 
 **The launcher updates itself** (`updater/mac_app.rs`), as on Windows: the same places say which version there is. They agree on the sum of
