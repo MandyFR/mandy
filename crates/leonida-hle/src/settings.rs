@@ -2983,7 +2983,7 @@ mod tests {
     /// (its Custom level, 4), and the player's takes the preset's.
     #[test]
     fn the_preset_has_its_value_whatever_the_titles_own() {
-        let mut opts = options_with(&[(PICTURE_PRESET, "ps5-pro"), ("reflection_quality", "ultra")]);
+        let mut opts = options_with(&[(PICTURE_PRESET, "ps5-pro"), ("reflection_quality", "high")]);
         take_preset(&mut opts, true, false);
         let title = [
             ("timecycle_quality", 3.0),
@@ -2996,7 +2996,7 @@ mod tests {
             ("reflection_quality", 1.0),
         ];
         let (after, s) = applied(opts, &title);
-        assert_eq!(after, [1.0, 1.0, 3.0, 2.0, 0.0, 2.0, 1.0, 3.0]);
+        assert_eq!(after, [1.0, 1.0, 3.0, 2.0, 2.0, 2.0, 1.0, 2.0]);
         assert_eq!(s.opts[at(&s.opts, "bvh_quality")].title, Some(2.0), "the console's own is still known");
     }
 
