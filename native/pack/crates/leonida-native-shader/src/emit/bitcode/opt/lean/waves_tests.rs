@@ -804,7 +804,7 @@ fn a_handle_that_says_its_place_differs_goes_on_saying_so_on_an_amd_card() {
 /// lost at a view past the heap's end. A mask that keeps the place below the bound does for it; behind a wider one the bound stays.
 #[test]
 fn a_view_keeps_its_bound_behind_every_part() {
-    use crate::emit::{TEST_LEAN_PARTS, shader::TEST_VIEW_LIMITS};
+    use crate::emit::{TEST_LEAN_PARTS, TEST_TIDY, shader::TEST_VIEW_LIMITS};
     const LAST: u32 = 999_999;
     type Place = fn(&mut Module, usize, V) -> V;
     let with: [(&str, Place, bool, &[(&str, u64)]); 6] = [
@@ -815,10 +815,10 @@ fn a_view_keeps_its_bound_behind_every_part() {
         ("20 bits", |m, b, x| { let k = m.i32(0xf_ffff); m.bin(b, Bin::And, x, k) }, false, &[("&", 0xf_ffff), ("<=", LAST as u64)]),
         ("10 bits", |m, b, x| { let k = m.i32(0x3ff); m.bin(b, Bin::And, x, k) }, false, &[("&", 0x3ff)]),
     ];
-    let way = |radeon: bool, pixel: bool, parts: u32, place: Place, sampler: bool| {
+    let way = |lanes: usize, radeon: bool, pixel: bool, parts: u32, place: Place, sampler: bool| {
         TEST_VIEW_LIMITS.set(Some((LAST, 0)));
         TEST_LEAN_PARTS.set(Some(parts));
-        let way = on(64, radeon, || {
+        let way = on(lanes, radeon, || {
             let mut s = Shader::new(pixel);
             s.threads = (!pixel).then_some([64, 1, 1]);
             let b = s.entry;
@@ -849,9 +849,14 @@ fn a_view_keeps_its_bound_behind_every_part() {
             // (On a card that is no Radeon too: `set_lean_parts` is for any that keeps the bounds.)
             for radeon in [true, false] {
                 for parts in (0..7).map(|n| 1 << n).chain([0, lean_part::RADEON, u32::MAX]) {
-                    assert_eq!(way(radeon, pixel, parts, place, sampler), expected, "{what}, pixel {pixel}, Radeon {radeon}, parts {parts:#x}");
+                    assert_eq!(way(64, radeon, pixel, parts, place, sampler), expected, "{what}, pixel {pixel}, Radeon {radeon}, parts {parts:#x}");
                 }
             }
+            // (All of it, as a Mac's programs have it: such a card may stand still behind a read past the heap, and macOS with it.)
+            TEST_TIDY.set(Some(true));
+            let a_macs = way(32, false, pixel, 0, place, sampler);
+            TEST_TIDY.set(None);
+            assert_eq!(a_macs, expected, "{what}, pixel {pixel}, a Mac's");
         }
     }
 }

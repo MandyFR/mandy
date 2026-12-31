@@ -185,7 +185,7 @@ const REFUSED: [u64; 32] = [
 ];
 
 /// The programs `card`'s pack has in a plain form too: [`REFUSED`] where they are cleaned up, whole or in part (`emit::set_lean`, `emit::set_lean_parts`).
-/// No Radeon was seen to refuse one; none has had them cleaned up before.
+/// No Radeon was seen to refuse one; none has had them cleaned up before. (A Mac has them cleaned up, and no plain ones: Metal took all it was asked for.)
 fn refused_on(card: Card) -> &'static [u64] {
     if card.nvidia || is_a_radeon(card) { &REFUSED } else { &[] }
 }
@@ -194,7 +194,8 @@ fn refused_on(card: Card) -> &'static [u64] {
 ///
 /// A Mac's card says it is a Radeon, and Apple's compiler reads them. On an M4 Max a frame of one street took the card, in milliseconds, twice each and by
 /// turns: by day 33.3 and 32.9 with the clean-up, 32.6 and 31.9 without; at night 36.8 and 34.7, 36.9 and 35.3; in the rain at night 38.7 and 35.7, 40.0 and
-/// 38.3; in the rain by day 36.5 and 35.1, 35.8 and 35.4. That is no gain anybody could name, and with it a Mac would make all of its programs anew.
+/// 38.3; in the rain by day 36.5 and 35.1, 35.8 and 35.4. That is no gain anybody could name. The whole clean-up is one there, and a Mac has that instead
+/// (`emit::set_tidy`): the parts leave out what AMD's compiler does not bear.
 fn is_a_radeon(card: Card) -> bool {
     card.amd && !card.mac
 }
@@ -283,6 +284,8 @@ pub fn set_card(card: Card) {
     // (AMD's have the parts of it that hold for waves of 64 lanes and leave alone what `set_radeon` asks for.)
     emit::set_lean_parts(if is_a_radeon(card) { emit::lean_part::RADEON } else { 0 });
     emit::set_less_scratch(is_a_radeon(card));
+    // (A Mac's Metal makes its own of a program, and is handed all that ours computes for nothing.)
+    emit::set_tidy(card.mac);
     // (Without them such a card refuses a program that has one, whatever else that does.)
     emit::set_host_ray_queries(card.rays);
 }
@@ -468,9 +471,9 @@ fn anew(hash: u64, since: u32) -> bool {
 /// all are ours there, and ours are put into every new pack as this version has them ([`Before::has`]). So they are on every other card (but for the 23 that
 /// are translated on NVIDIA's), and come out the same, byte for byte.
 ///
-/// A Mac's card says it is a Radeon and has none of that ([`is_a_radeon`]).
+/// A Mac's are, too, behind one before number 7: all of theirs are cleaned up whole since then (`emit::set_tidy`).
 fn anew_on(card: Card, since: u32) -> bool {
-    is_a_radeon(card) && since < 7
+    (is_a_radeon(card) || card.mac) && since < 7
 }
 
 /// [`anew`] of the programs that are another on some cards alone, on the card that [`set_card`] said. With number 6 one that counts rays adds for a whole
@@ -1381,10 +1384,10 @@ fn make_of<C: AsRef<[u8]> + Sync>(
 mod tests {
     use super::*;
 
-    /// A whole pack of number 6 is there: a Radeon's programs are made again, and nobody else's. (`6697dff15287e544` and `39f0e9aeb156a61c` are among
-    /// those that differ most.)
+    /// A whole pack of number 6 is there: a Radeon's programs are made again, and a Mac's, and nobody else's. (`6697dff15287e544` and `39f0e9aeb156a61c`
+    /// are among those that differ most.)
     #[test]
-    fn behind_a_pack_of_number_6_a_radeon_makes_all_anew_and_the_others_none() {
+    fn behind_a_pack_of_number_6_a_radeon_and_a_mac_make_all_anew_and_the_others_none() {
         let hashes = [1, 0x6697_dff1_5287_e544, 0x39f0_e9ae_b156_a61c];
         let radeons = [AMDS, Card { rdna2: true, ..AMDS }, Card { rdna3: true, ..AMDS }];
         let mac = Card { lanes: 32, mac: true, ..AMDS };
@@ -1401,7 +1404,7 @@ mod tests {
                 let before = Before::open(&old, since).unwrap();
                 hashes.map(|hash| before.taken(card, &HashSet::new(), hash).is_some())
             };
-            assert_eq!(taken(6), [!card.amd || card.mac; 3], "{card}");
+            assert_eq!((taken(6), taken(7)), ([!card.amd; 3], [true; 3]), "{card}");
             assert_eq!(refused_on(card).is_empty(), !card.nvidia && (!card.amd || card.mac), "{card}: a plain form is of what is cleaned up");
             // What the program itself tells is made again for whoever it is.
             assert!(Before::open(&old, 6).unwrap().taken(card, &HashSet::from([1]), 1).is_none());
@@ -1751,11 +1754,11 @@ mod tests {
         }
     }
 
-    /// Behind a pack of number 5 nobody makes every program anew; behind an older one a Radeon alone does. (What an Intel card has otherwise since number 6
+    /// Behind an old pack a Radeon and a Mac make every program anew, and nobody else does. (What an Intel card has otherwise since number 6
     /// is told from the program: `tests/counts.rs`.)
     #[test]
-    fn a_radeon_alone_makes_all_anew_behind_an_old_pack() {
-        for card in [CARD, AMDS, Card { rdna2: true, ..AMDS }, Card { rdna3: true, ..AMDS }, Card { nvidia: false, ..CARD }, Card { nvidia: false, intel: true, ..CARD }] {
+    fn a_radeon_and_a_mac_alone_make_all_anew_behind_an_old_pack() {
+        for card in [CARD, AMDS, Card { lanes: 32, mac: true, ..AMDS }, Card { rdna2: true, ..AMDS }, Card { rdna3: true, ..AMDS }, Card { nvidia: false, ..CARD }, Card { nvidia: false, intel: true, ..CARD }] {
             assert_eq!([3, 4, 5, NOW].map(|since| anew_on(card, since)), [card.amd, card.amd, card.amd, card.amd && NOW < 7], "{card}");
             assert!(!anew_on(card, 7), "{card}: made once, not at every start");
         }

@@ -447,6 +447,25 @@ pub(crate) fn lean_parts() -> u32 {
     parts & keep | on
 }
 
+static TIDY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The clean-up of [`lean`] programs alone (`bitcode::opt::lean`), and nothing else that comes with those: the numbers of views stay bounded
+/// (a Mac's card that reads past the heap may stand still, and macOS with it), a mesh program says its own counts, values are rounded as they were,
+/// and our own programs stand where they stood.
+pub fn set_tidy(on: bool) {
+    TIDY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local!(pub(crate) static TEST_TIDY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
+
+pub(crate) fn tidy() -> bool {
+    let on = TIDY.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    let on = TEST_TIDY.get().unwrap_or(on);
+    lean() || on && !PLAIN.get()
+}
+
 /// An AMD card programs are made for with the care its driver wants ([`set_radeon`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Radeon {

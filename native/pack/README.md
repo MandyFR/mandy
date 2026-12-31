@@ -301,6 +301,7 @@ release was for NVIDIA's cards alone; the next one (5 there, 4 elsewhere) change
 NVIDIA's programs get a clean-up of their own behind the usual one (`emit::set_lean`, `opt/lean.rs`). AMD's get parts of it (`emit::set_lean_parts`, `opt/lean/parts.rs`), each with a
 switch: `LEONIDA_NATIVE_SHADER_LEAN_` and the word below, `0` off, `1` on. `render.pack` for another card comes out byte for byte as before.
 A Mac's card says it is a Radeon and gets none of this, nor what the next section says: Apple's compiler reads its programs, and an M4 Max drew no faster with it (`is_a_radeon` in `lib.rs`).
+It gets the whole clean-up of NVIDIA's instead, without the rest that comes with that there (`emit::set_tidy`): 4 to 5 % more frames a second (`docs/macos.md`), and a pack that is 15 % smaller.
 
 | Part | What it does | Instructions, `amd-64-later` |
 | --- | --- | --- |

@@ -52,7 +52,8 @@ const PACK: &str = "render.pack";
 /// (7: the noise by which the reflections fade out on half-rough floors leaves no grain that stands, and three programs that gather the reflections over the
 /// frames draw no dark line every 8 pixels where every pixel is traced; the bridges' concrete reads its normal maps without the upscaler's finer level;
 /// on NVIDIA's cards what a program works out as a place in the heap of views ends with the game's own there, as on every other card, and two programs load
-/// elsewhere round a branch; every program of an AMD card's is cleaned up in part, `emit::set_lean_parts`, and its loops leave by their own end.)
+/// elsewhere round a branch; every program of an AMD card's is cleaned up in part, `emit::set_lean_parts`, and its loops leave by their own end; a Mac's are all cleaned up
+/// whole, `emit::set_tidy`.)
 const PACK_IS: u32 = 7;
 /// What spares the driver of one kind of card (the word begins so), by the switch of the converter that takes it off and its name here; for every card
 /// (no word) what a player may not want in the picture. `make-pack` reads the switches itself; a pack made with one off is another pack ([`without`]).

@@ -985,10 +985,10 @@ impl Shader {
         self.annotate(block, h, props0, props.1)
     }
 
-    /// The clean-up stage of the pack's programs behind the usual passes: all of it ([`super::set_lean`]), or the parts a card gets
+    /// The clean-up stage of the pack's programs behind the usual passes: all of it ([`super::set_lean`], [`super::set_tidy`]), or the parts a card gets
     /// ([`super::set_lean_parts`]). It leaves every view the bound [`Self::heap_handle`] gives it, but where the place cannot reach that.
     pub(crate) fn tidy_up(&mut self, passes: u32) {
-        let (lean, parts) = (super::lean(), super::lean_parts());
+        let (lean, parts) = (super::tidy(), super::lean_parts());
         if lean {
             self.m.optimise_lean(u32::MAX, self.threads.is_some() && self.mesh.is_none());
             self.m.lean_divide();
@@ -1156,7 +1156,7 @@ impl Shader {
             }
             // Nothing but its colours comes of the program, so the tests before it leave what tests after it would: said to the host for
             // every such program of the pack, as the ready pack does. (Coverage, depth, the two bounded depths, stencil.)
-            if super::lean()
+            if super::tidy()
                 && self.pixel
                 && !self.outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
                 && self.m.lean_writes_outputs_alone()

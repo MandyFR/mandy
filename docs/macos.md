@@ -257,6 +257,18 @@ program to blame: some thousand of them run, and the ten longest take 5 ms toget
 the pass into six targets gave back 2.0 ms, the shadows of 16 bits 1.5, the eight programs that trace rays 2.6. Barriers that name who waits for whom gave nothing that could be told from
 chance (0.2 ms at the most, day and night).
 
+**What the clean-up of the programs gives.** The pack's programs go through the whole clean-up NVIDIA's get (`emit::set_tidy`, since pack 7), without the rest that comes with it there: the
+numbers of views keep their bounds. The same street without people and cars, Series X, Quality, rays on, a still camera, no pictures generated, no limit of the frame rate, on 31 December 2026; four
+starts of one engine by turns, 25 s of each scene (the downpour 20). Frames a second:
+
+| | day | night | rain at night | downpour by day |
+|---|---|---|---|---|
+| without | 30.5, 30.8 | 27.7, 28.0 | 25.0 (a bus stood in the picture), 26.8 | 27.0 (the same bus), 28.3 |
+| with | 31.5, 32.1 | 29.0, 29.6 | 27.9, 28.6 | 29.3, 29.4 |
+
+That is 4 to 5 % more, the starts with the bus left out. With all tests of the converter translated as for a Mac, no value the card works out is another with it. Tests on the card want an empty
+cache of Metal's programs (`$(getconf DARWIN_USER_CACHE_DIR)d3dm/<program>.exe`): those of a test have no hash, and D3DMetal hands one the code of another of the same length.
+
 ## Two addresses of one memory
 
 What the card wrote at one of its addresses it does not see at another address of the same memory. A program of our own wrote bytes in one dispatch and read them in the next, by two
