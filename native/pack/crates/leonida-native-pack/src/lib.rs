@@ -393,6 +393,14 @@ const UNTRACED_RAYS: [u64; 11] = [
     0x70b2_05a9_bd63_b9f0, 0xcdaa_46da_629c_a631, 0x441c_0b39_40dd_fa2d, 0x1069_ceb5_74bc_92ca, 0x3499_2f2b_65a7_89a5,
 ];
 
+/// The programs that gather the traced reflections over the frames (the opaque's with the engine's counts and without, and the water's) and keep a column of
+/// 8 pixels beside each other, since number 7: with every pixel traced they drew a dark line every 8 pixels (`by_hash/code.rs` of the converter). The
+/// first of them, `0x4a91_3b36_d8c4_f41d` by its code, has that since the pack's first number.
+const GATHERED: [u64; 3] = [0x0ffd_3b91_1e35_e7d0, 0x6547_aeee_f562_cc81, 0xcdaa_46da_629c_a631];
+
+/// The concrete of the bridges, which reads its normal maps through the twin of a sampler since number 7 (`by_hash/code.rs`).
+const CONCRETE: u64 = 0xd4f7_cbbb_f181_e452;
+
 /// The programs the converter makes otherwise with each number of the pack, the oldest first (`PACK_IS` of `apps/game/src/play.rs`, where each number says
 /// why). A pack of an earlier number has all others as they are now, and the next one takes them from it ([`Before`]): so a number may stand here only if
 /// a whole pack was held against the one before it, and nothing else had changed. `|_| true` for one that changes them all, or where nobody looked.
@@ -406,6 +414,8 @@ const CHANGED: &[(u32, fn(u64) -> bool)] = &[
         let these = [&LIGHTS[..], &SHORT_PLACES, &CABLE_SHADOWS, &UNTRACED_RAYS];
         h == RAIN || h == WATER_RESOLVED || these.iter().any(|these| these.contains(&h))
     }),
+    // (And ours that says which pixels get a ray of the reflections: ours are put into every new pack as this version has them.)
+    (7, |h| h == CONCRETE || GATHERED.contains(&h)),
 ];
 
 /// Whether what changed since number `since` is known: every number behind it is in [`CHANGED`], and it is none of a later version.
@@ -1517,6 +1527,7 @@ mod tests {
         assert!(WIDE.into_iter().all(|h| anew(h, 4) && !anew(h, 5)));
         assert!(SHORT_PLACES.into_iter().all(|h| anew(h, 5) && !anew(h, 6)));
         assert!(LIGHTS.into_iter().all(|h| anew(h, 5) && !anew(h, 6) && ours::has_for(h, true, true)));
+        assert!(GATHERED.into_iter().chain([CONCRETE]).all(|h| anew(h, 6) && !anew(h, 7)));
     }
 
     /// The converter's two lists of programs that ask whether a ray was traced, and what is said of them here: the same programs.
@@ -1526,7 +1537,7 @@ mod tests {
         let here: HashSet<u64> = UNTRACED_RAYS.into_iter().chain([WATER_RESOLVED]).collect();
         let other: Vec<String> = listed.symmetric_difference(&here).map(|h| format!("{h:016x}")).collect();
         assert!(other.is_empty(), "{other:?}: in one of the lists alone. Name them in CHANGED, with another number if this one is out already");
-        assert!(here.into_iter().all(|h| anew(h, 5) && !anew(h, 6)));
+        assert!(here.into_iter().all(|h| anew(h, 5) && anew(h, 6) == GATHERED.contains(&h)));
     }
 
     #[test]

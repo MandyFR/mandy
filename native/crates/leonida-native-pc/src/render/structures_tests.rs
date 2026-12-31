@@ -323,6 +323,34 @@ fn a_geometry_without_corners_leaves_the_others_as_they_are() {
     s.d.quiet();
 }
 
+/// For the report on a lost card: what stands for constants nobody bound is named, and what lies among the structures.
+#[test]
+fn an_address_of_the_renderers_is_named() {
+    let Some(s) = Scene::new() else { return };
+    let r = &s.d.r;
+    let (from, bytes) = (r.nothing.va, r.nothing.bytes);
+    assert_eq!(r.what_is(from + 5).as_deref(), Some("0x5 bytes into what stands for constants and bytes nobody bound"));
+    assert!([from - 1, from + bytes].into_iter().all(|va| r.what_is(va).is_none_or(|said| !said.contains("nobody bound"))));
+    let at = r.rays.take(4096).expect("memory for a structure");
+    assert!(r.what_is(at).is_some_and(|said| said.contains("bytes into the structures for rays")));
+}
+
+/// Structures of instances with none in them are counted among the others, for the report on a lost card and in the regular line.
+#[test]
+fn structures_of_no_instances_are_counted() {
+    let Some(mut s) = Scene::new() else { return };
+    assert_eq!(s.d.r.rays.with_none(), "; of 0 structures of instances 0 were built with none in them");
+    let unbuilt = s.d.r.rays.take(4096).expect("memory for a structure");
+    for some in [&[][..], &[(0.0, 1, unbuilt)], &[]] {
+        s.top(some);
+    }
+    assert_eq!(s.hits(), [MISS; 8]);
+    let said = "; of 3 structures of instances 2 were built with none in them";
+    assert_eq!(s.d.r.rays.with_none(), said, "one with an instance that is left out is none of those");
+    assert!(s.d.r.rays.line().contains(&format!("looked up{said}; at most in a frame")), "{}", s.d.r.rays.line());
+    s.d.quiet();
+}
+
 /// What the log says of corners that are not counted: memory the card was not shown yet is memory, too.
 #[test]
 fn memory_is_there_before_the_card_sees_it() {
