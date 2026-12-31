@@ -1578,6 +1578,10 @@ called by the file it began in (never its folder). No thread is stopped for it, 
   there. So does the log once a card has stood for three seconds (`standing.rs`): it was given work, and none of its queues comes further. That line begins with `THE CARD STANDS`, is written
   eight times in a start at the most, and another says when the card goes on. A queue that waits for a word the game's processor writes late has it too, at a load for instance: the line says for
   what each queue waits.
+  On Intel's cards the card notes its work on structures for rays more finely (`steps.rs`): each build and each update by a number of its own, and each row of our
+  programs or copies by one. All of that is one piece else, of up to sixty commands and more, and two Arc A750 stood still in lists that had nothing else in them.
+  The report then says how many of the list's steps were begun, how many are done for sure, the last twelve with how much is in each, and what there is in all. It
+  costs four bytes written for each build and each row; on an Intel card that time was not measured, and no other card writes any.
 * **What nobody bound** gets 1 MiB of noughts, by an address alone, which has no end for the card (on Intel's cards 4 GiB of addresses without memory). A program that reads a root view of the
   title's own may read behind it at any place up to 2 GiB; all others stay in the first 2048 bytes. The log says once the world is up where the noughts lie and what of ours is behind them
   (`behind.rs`), and the line on what was recorded how many `root views named nothing`: as long as that is 0, nobody read there. A list is noted as it is closed: one that is not begun may wait behind another, or no queue was given it yet. The lists without programs of the game's have
