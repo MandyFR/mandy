@@ -970,7 +970,7 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   A thread that makes what a draw stands still for has a rank above the usual, also when the draw comes while it is at it.
 * **What the driver refuses in play may be asked for again** (`pipelines.rs`, `AGAIN`): 250 ms after the first refusal, then after 1, 4, 15 and 60 s, each time
   only if a draw still wants it. The PC may only have been out of memory for a moment, and what such a pipeline draws was missing until the game was
-  started again: black skin, for instance. Meanwhile those draws are left out and none waits. A description that is wrong (E_INVALIDARG) is not asked for
+  started again: black skin, for instance. Meanwhile those draws are left out and none waits, nor does any other: such a pipeline goes with what is made ahead, in front. A description that is wrong (E_INVALIDARG) is not asked for
   again, nor what we leave out by a rule or by the list of `broken.rs`, nor what the driver refused after more than ten seconds, nor anything once the
   card is gone. The log says `it is asked for again` at each refusal, and `there after <n> refusals` when it came. The step before play has its own way (below).
   Of the first 40 refusals each has its line, after that only every one at which their number has doubled.

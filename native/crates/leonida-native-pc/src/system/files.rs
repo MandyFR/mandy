@@ -324,7 +324,7 @@ const PIECE: u64 = 128 << 20;
 
 impl GameFile {
     /// Makes the engine's object of a file.
-    fn new(file: File) -> io::Result<GameFile> {
+    pub(super) fn new(file: File) -> io::Result<GameFile> {
         let mut start = vec![0; file.bytes.min(PART) as usize];
         file.read(0, &mut start)?;
         let sixteen = |bytes: &[u8]| {
@@ -352,6 +352,15 @@ impl GameFile {
             made.mark = sixteen(&head[table..]);
         }
         Ok(made)
+    }
+
+    /// The blocks of a packed one: the file, where each lies in it, how many bytes it has there and unpacked, and how it is packed.
+    pub(super) fn packed(&self) -> impl Iterator<Item = (&'static File, u64, u32, u32, Packing)> {
+        let file = self.file;
+        self.table().array_windows().filter_map(move |&[word, next]| {
+            let block = Block::between(word, next);
+            Some((file, block.place, u32::try_from(block.stored).ok()?, u32::try_from(block.bytes).ok()?, block.packing?))
+        })
     }
 
     fn table(&self) -> &[u64] {

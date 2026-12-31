@@ -56,6 +56,8 @@ export interface LayoutRow {
   range?: { min: number; max: number; step: number }
   /** The choices of a launch or app row; a `setting` row takes them from its definition. */
   options?: LayoutOption[]
+  /** Show a saved number outside the choices as an extra option with this unit. */
+  keptOptionUnit?: MessageId
 }
 
 export interface LayoutSection {
@@ -72,6 +74,7 @@ interface RowExtras {
   label?: MessageId
   range?: LayoutRow['range']
   options?: LayoutOption[]
+  keptOptionUnit?: MessageId
 }
 
 /** A row of a settings.rs key: its texts are `setting.<key>.*` (an empty hint text when the mockup shows none). */
@@ -79,7 +82,7 @@ function row(
   id: string,
   source: Extract<FieldSource, { kind: 'setting' }>,
   control: LayoutRow['control'],
-  extras: Omit<RowExtras, 'options'> = {},
+  extras: Omit<RowExtras, 'options' | 'keptOptionUnit'> = {},
 ): LayoutRow {
   const stem = `setting.${source.key}`
   const result: LayoutRow = {
@@ -113,6 +116,7 @@ function own(
   }
   if (extras.range) result.range = extras.range
   if (extras.options) result.options = extras.options
+  if (extras.keptOptionUnit) result.keptOptionUnit = extras.keptOptionUnit
   return result
 }
 
@@ -355,6 +359,7 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
         'segmented',
         { label: 'settings.advanced.dsCache.label', hint: 'settings.advanced.dsCache.hint' },
         {
+          keptOptionUnit: 'settings.unit.gb',
           options: [
             opt('', 'settings.advanced.dsCache.option.auto'),
             opt('0', 'settings.advanced.dsCache.option.0'),
@@ -362,6 +367,20 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
             opt('40', 'settings.advanced.dsCache.option.40'),
             opt('65', 'settings.advanced.dsCache.option.65'),
             opt('200', 'settings.advanced.dsCache.option.200'),
+          ],
+        },
+      ),
+      // Shown where the native engine's programs are (`TexturesStore.offered`); its buttons are under it (`TexturesAhead.svelte`).
+      own(
+        'texturesAhead',
+        launch('texturesAhead'),
+        'segmented',
+        { label: 'settings.paths.texturesAhead.label', hint: 'settings.paths.texturesAhead.hint' },
+        {
+          options: [
+            opt('no', 'settings.paths.texturesAhead.option.no'),
+            opt('large', 'settings.paths.texturesAhead.option.large'),
+            opt('all', 'settings.paths.texturesAhead.option.all'),
           ],
         },
       ),
