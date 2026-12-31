@@ -1685,7 +1685,7 @@
   "settings.graphics.gameDisplay.unnamed": "Display",
   "settings.graphics.rayTracing.hint": "Realistic light, shadows and reflections. Turning it off helps small graphics cards and Macs with 16 GB, but interiors are darker. The same setting as in F1; restart the game to apply it",
   "settings.graphics.rayTracing.label": "Ray tracing",
-  "settings.graphics.resolution.hint": "The size of the picture on your screen. Auto takes that of the screen the game opens on. A 16:10 size fills a 16:10 screen with the native engine; Stable shows 16:9 with bars",
+  "settings.graphics.resolution.hint": "The size of the picture on your screen. Auto takes that of the screen the game opens on, but stays at 16:9 on a 16:10 screen. A 16:10 size fills it with the native engine; Stable shows 16:9 with bars",
   "settings.graphics.resolution.label": "Resolution",
   "settings.graphics.resolution.option.1280x720": "1280 × 720",
   "settings.graphics.resolution.option.1280x800": "1280 × 800 · 16:10",
