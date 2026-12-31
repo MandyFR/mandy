@@ -284,9 +284,9 @@ The lines of the first commit that named somebody, with their numbers there. The
 
 - 503: Each thick slab repeats the whole chain (oVolkra, VODKA #991,
 - 504: larpcity/larp#4123). Thin layouts have one depth slice per slab.
-- 930: Multi-threaded row-band detile for large (>= 16 MiB) mips (`larpcity/larp#3635`).
-- 1992: larpcity/larp#3845. Per 16-slice slab, addrlib places one 64 KiB
-- 2054: Altroo's compiled addrlib case on larpcity/larp#4123. Coordinates
+- 976: Multi-threaded row-band detile for large (>= 16 MiB) mips (`larpcity/larp#3635`).
+- 2067: larpcity/larp#3845. Per 16-slice slab, addrlib places one 64 KiB
+- 2129: Altroo's compiled addrlib case on larpcity/larp#4123. Coordinates
 
 `crates/leonida-native-formats/src/xma.rs`
 
@@ -1745,6 +1745,10 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - From vodka-continued (`0288403d`, Sinkleberg, GPL-3.0-or-later): a last piece of the step's extension that ends with the frame is read, and none is
   counted twice. Written as the usual engine has it (`../crates/leonida-formats/src/xma.rs`), with its tests.
+
+`crates/leonida-native-formats/src/texture.rs` (the mip tail in `walk`, `copy_runs`)
+
+- As the usual engine has it (`../crates/leonida-formats/src/texture.rs`).
 
 `crates/leonida-native-formats/src/xma.rs` (`pcm`, `pcm_sse2`)
 
