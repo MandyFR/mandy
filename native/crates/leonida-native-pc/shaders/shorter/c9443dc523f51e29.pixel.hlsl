@@ -113,10 +113,13 @@ struct Footprint {
     float2 dx, dy;
 };
 
+// What the neighbours have, read above the branches. (`ddx_coarse` is the same number, but the card's compiler may work it out where it is used: behind a
+// branch that some of a quad's pixels take it is nought on NVIDIA's cards, and the read takes the finest level.)
 Footprint gradients(float2 uv) {
+    float2 origin = QuadReadLaneAt(uv, 0u);
     Footprint g;
-    g.dx = ddx_coarse(uv);
-    g.dy = ddy_coarse(uv);
+    g.dx = QuadReadLaneAt(uv, 1u) - origin;
+    g.dy = QuadReadLaneAt(uv, 2u) - origin;
     return g;
 }
 

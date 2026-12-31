@@ -295,6 +295,27 @@ in width. A light missing from a tile it reaches is a dark triangle there. The e
 **What a new version costs.** `make` takes the pack of the version before (`--before`), and only what has changed is converted. Version 4 of the last
 release was for NVIDIA's cards alone; the next one (5 there, 4 elsewhere) changes some sixty programs for everybody.
 
+## The level of a texture behind a branch (NVIDIA, version 7)
+
+A read that names no level takes it from how its coordinates change across the four pixels of a quad. The console's texture unit has the coordinates of all
+four from their registers, whichever of them took the branch. An NVIDIA card has the changes only where all four are at the read; else they are nought, and
+it reads the finest level: the layers of a road glitter as white grain under headlights at night, along every edge of such a branch.
+
+So a pixel program for NVIDIA's cards reads there by gradients (`leonida-native-shader`, `emit/bitcode/opt/quad_gradients.rs`). Where the card has changes of
+its own they are used, and nothing moves. Where it has none they come from the nearest block above that the whole quad runs. A read whose coordinates come
+from no such change stays as it is. `LEONIDA_NATIVE_LAYER_GRADIENTS=0` leaves all of them to the card. The programs for every other card are the same byte for
+byte.
+
+Behind a pack of number 6 or before every pixel program that asks a quad for a level is made again, for only the translation says which ones change.
+
+On NVIDIA's cards the renderer has a shorter program of its own in the place of some of the pack's (`leonida-native-pc`, `src/render/shorter/list.rs`), and no mend
+made here reaches those. Of the three this one changes, `3711fdad456538a1` had the fault in its short text as well and reads by gradients there now.
+`c9443dc523f51e29` did so from the start, but by `ddx_coarse` above its branches: that is the same number, but the card's compiler may work it out where it is
+used, and behind the branch it is nought again. Both read what their neighbours have now, as the pack's own do. `e819d0b31c213166` has its read behind a branch
+that all four pixels of a quad take together, for they ask their neighbours first. So that the next mend is not forgotten there, those that are made in whatever
+program has the fault stand in `general_mends.rs`, and a test of the renderer's asks each of the shorter programs for a word about each of them. Where a program
+gives a reason in the place of its name for it, the reason is the word of whoever read the source: the test sees only that one is needed.
+
 ## The clean-up on AMD's cards
 
 NVIDIA's programs get a clean-up of their own behind the usual one (`emit::set_lean`, `opt/lean.rs`). AMD's get parts of it (`emit::set_lean_parts`, `opt/lean/parts.rs`), each with a

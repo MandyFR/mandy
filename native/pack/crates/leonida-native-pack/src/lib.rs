@@ -443,6 +443,7 @@ const CHANGED: &[(u32, fn(u64) -> bool)] = &[
     }),
     // (On NVIDIA's cards those that work out places in the heap of views, too: told from the program, [`names_views`].)
     // (And ours that says which pixels get a ray of the reflections: ours are put into every new pack as this version has them.)
+    // (And on NVIDIA's cards the pixel programs that ask a quad for a texture's level: told from the program, [`read_at_the_quads_level_now`].)
     (7, |h| h == CONCRETE || h == LAMPS || GATHERED.contains(&h) || emit::loads_moved(h)),
 ];
 
@@ -866,6 +867,23 @@ fn names_views(containers: &[(u64, &[u8])], threads: usize) -> std::io::Result<H
     Ok(found.into_inner().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// The pixel programs of `containers` that may read a texture behind a branch otherwise on this card since number 7 of the pack
+/// ([`emit::layer_gradients`]). Which ones do only their translation says, so all that ask a quad for a level are made again; the others among them come
+/// out as they were.
+fn read_at_the_quads_level_now(containers: &[(u64, &[u8])], threads: usize) -> std::io::Result<HashSet<u64>> {
+    let found = Mutex::new(HashSet::new());
+    if emit::layer_gradients() {
+        let look = |n: usize| {
+            let (hash, container) = containers[n];
+            if guarded(|| Ok::<_, String>(emit::layer_gradients_may_change(container))).unwrap_or(true) {
+                found.lock().unwrap_or_else(|e| e.into_inner()).insert(hash);
+            }
+        };
+        each(containers.len(), threads, &look, &|_| ())?;
+    }
+    Ok(found.into_inner().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// The mesh programs of `containers`: 984 of the title's 8,765 have constants whose rows the driver does not know since number 6 of the pack
 /// ([`unknown_rows`]). Which ones only their translation says, so all are made again; the others come out as they were.
 fn meshes(containers: &[(u64, &[u8])], threads: usize) -> std::io::Result<HashSet<u64>> {
@@ -1181,12 +1199,15 @@ pub fn make<C: AsRef<[u8]> + Sync>(
         HashSet::new()
     };
     // (What a kind of Radeon has otherwise since packs of number 4, NVIDIA's and Intel's cards since number 6, and NVIDIA's again since number 7, is told
-    // from the program, not its hash alone.)
+    // from the program, not its hash alone. One for NVIDIA's cards has a line in `general_mends.rs` too, for the renderer's shorter programs, which it does
+    // not reach.)
     let mut anew_here = HashSet::new();
     let of = |e: std::io::Error| format!("{}: {e}", out.display());
     if card.nvidia && before.as_ref().is_some_and(|before| before.since < 7) {
+        set_card(card);
         let containers: Vec<(u64, &[u8])> = containers.iter().map(|c| (c.0, c.1.as_ref())).collect();
         anew_here.extend(names_views(&containers, threads).map_err(of)?);
+        anew_here.extend(read_at_the_quads_level_now(&containers, threads).map_err(of)?);
     }
     if let Some(before) = before.as_ref().filter(|before| before.since < 6) {
         set_card(card);
