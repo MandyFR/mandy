@@ -412,8 +412,10 @@ const LAMPS: u64 = 0x48e7_4d16_cbfa_45e3;
 /// The concrete of the bridges, which reads its normal maps through the twin of a sampler since number 7 (`by_hash/code.rs`).
 const CONCRETE: u64 = 0xd4f7_cbbb_f181_e452;
 
-/// The march through the volumetric fog for fifteen of its 32 kinds of tile, which is ours on NVIDIA's cards since number 8 (one source,
-/// `shaders/replace/fog_tiles.hlsli`, `alone` in the `.tabled` files). The other cards' are as they were.
+/// The march through the volumetric fog for fifteen of its 32 kinds of tile, which is ours on NVIDIA's cards since number 7 (one source,
+/// `shaders/replace/fog_tiles.hlsli`, `alone` in the `.tabled` files). The other cards' are as they were,
+/// and are made anew there all the same: [`CHANGED`] goes by the program, for every card.
+/// (`LEONIDA_NATIVE_SHADER_FOG_BURSTS=0` has the translations on NVIDIA's again.)
 const FOG_TILES: [u64; 15] = [
     0xc7fe_ccae_4e01_e454, 0xbc6c_a78d_5425_c179, 0x8bbc_bda6_008e_aa37, 0x915e_d81e_a580_a276, 0x2862_e80a_e0bf_bd1f,
     0xdf3a_ef23_e6df_0b24, 0x90f6_6a7c_e8cd_6085, 0x84ea_fa50_504b_c9ef, 0x8a7b_6807_6089_f7a8, 0x776d_835d_a5ff_a646,
@@ -437,8 +439,7 @@ const CHANGED: &[(u32, fn(u64) -> bool)] = &[
     }),
     // (On NVIDIA's cards those that work out places in the heap of views, too: told from the program, [`names_views`].)
     // (And ours that says which pixels get a ray of the reflections: ours are put into every new pack as this version has them.)
-    (7, |h| h == CONCRETE || h == LAMPS || GATHERED.contains(&h) || emit::loads_moved(h)),
-    (8, |h| FOG_TILES.contains(&h)),
+    (7, |h| h == CONCRETE || h == LAMPS || FOG_TILES.contains(&h) || GATHERED.contains(&h) || emit::loads_moved(h)),
 ];
 
 /// Whether what changed since number `since` is known: every number behind it is in [`CHANGED`], and it is none of a later version.
@@ -1638,7 +1639,7 @@ mod tests {
         assert!(SHORT_PLACES.into_iter().all(|h| anew(h, 5) && !anew(h, 6)));
         assert!(LIGHTS.into_iter().all(|h| anew(h, 5) && !anew(h, 6) && ours::has_for(h, true, true)));
         assert!(GATHERED.into_iter().chain([CONCRETE]).all(|h| anew(h, 6) && !anew(h, 7)));
-        assert!(FOG_TILES.into_iter().all(|h| anew(h, 7) && !anew(h, 8) && ours::has_for(h, true, false) && !ours::has_for(h, false, false)));
+        assert!(FOG_TILES.into_iter().all(|h| anew(h, 6) && !anew(h, 7) && ours::has_for(h, true, false) && !ours::has_for(h, false, false)));
     }
 
     /// The converter's two lists of programs that ask whether a ray was traced, and what is said of them here: the same programs.
