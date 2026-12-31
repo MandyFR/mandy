@@ -968,6 +968,11 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   never drawn with are the first to go. `LEONIDA_NATIVE_PRELOAD=<n>`: so many, whatever the PC has; `0`: only what was drawn with here and the usual ones.
 * **In play two threads at the most make what may be wanted**, the others wait for draws (`LEONIDA_NATIVE_PIPELINES_IN_PLAY=<n>`; `0`: six, as while it loads).
   A thread that makes what a draw stands still for has a rank above the usual, also when the draw comes while it is at it.
+* **What the driver refuses in play may be asked for again** (`pipelines.rs`, `AGAIN`): 250 ms after the first refusal, then after 1, 4, 15 and 60 s, each time
+  only if a draw still wants it. The PC may only have been out of memory for a moment, and what such a pipeline draws was missing until the game was
+  started again: black skin, for instance. Meanwhile those draws are left out and none waits. A description that is wrong (E_INVALIDARG) is not asked for
+  again, nor what we leave out by a rule or by the list of `broken.rs`, nor what the driver refused after more than ten seconds, nor anything once the
+  card is gone. The log says `it is asked for again` at each refusal, and `there after <n> refusals` when it came. The step before play has its own way (below).
 * **Not all stay.** The driver has 0.3 to 0.5 MB of ordinary memory for a state, none of the card's. The engine's 84,000 are out of the question, and all
   that was ever drawn with grows with every hour of play. So 4,096 stay at the most, 8,192 on a PC with 16 or 32 GB and 16,384 on one with more
   (`LEONIDA_NATIVE_RENDER_PIPELINES=<n>`): once a second

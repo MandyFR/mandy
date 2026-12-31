@@ -2005,3 +2005,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - From clancy-larp v3.1.17 (`d89b16bb`, ka1qux, GPL-3.0-or-later), its `engine/object_room.rs`: the pool, where the title asks for its places, how many it gets, and the
   count in the log. That the heap it lies in grows with it is ours.
+
+`crates/leonida-native-pc/src/render/pipelines.rs` (`AGAIN`, `may_pass`, `put_off`)
+
+- From clancy-larp v3.1.17 (`d89b16bb`, ka1qux, GPL-3.0-or-later): a pipeline the driver refuses for a moment is asked for again. That no draw waits meanwhile, and that what the
+  driver was at for long is not asked for again, is ours.
