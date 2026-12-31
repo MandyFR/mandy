@@ -1,4 +1,5 @@
-// `BY_HITS`: in order, as it is searched.
+// The entries of `by_hash::BY_HITS`: data only, in order, as it is searched there. Only with `LEONIDA_NATIVE_SHADER_VIEW_ENDS_ALL=0` do they
+// alter a translation; the switch is in every program's key, the entries in none.
 [
     0x008f_3e09_ac72_b1e0, 0x0158_32d7_2477_fb26, 0x015c_cbad_2657_9e10, 0x02af_016b_8128_4952, 0x043d_f98b_e027_0424, 0x04d4_6e79_34e1_fe24,
     0x04f9_0cb1_9f94_0759, 0x0512_c381_f84c_2ae9, 0x05b9_39a0_705f_27ed, 0x05d0_579c_2cac_d393, 0x05ef_21a2_132d_b12d, 0x0698_9306_fb3b_54c2,

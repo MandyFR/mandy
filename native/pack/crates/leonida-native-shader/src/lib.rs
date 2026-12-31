@@ -77,6 +77,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/abi.rs"),
         include_str!("emit/bitcode.rs"),
         include_str!("emit/leave.rs"),
+        include_str!("emit/bitcode/ahead.rs"),
         include_str!("emit/bitcode/fastfp.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/opt/both_words.rs"),
@@ -151,6 +152,7 @@ pub fn scoped_sources() -> &'static [&'static str] {
 /// go by (`revision.rs`).
 pub fn aux_sources() -> &'static [&'static str] {
     &[
+        include_str!("emit/bitcode/ahead/tests.rs"),
         include_str!("emit/bitcode/opt/guards/tests.rs"),
         include_str!("emit/bitcode/opt/lean/tests.rs"),
         include_str!("emit/bitcode/opt/lean/waves_tests.rs"),
