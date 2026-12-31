@@ -80,6 +80,7 @@
   let track = $state('virage-reference')
   /** Which board of PortWatch the track is flown for: its preset says everything else. */
   let board = $state<'off' | 'series-x' | 'series-s'>('off')
+  let length = $state<'full' | 'short'>('full')
   let repeats = $state(1)
   let warmup = $state(false)
   let uncapped = $state(true)
@@ -195,6 +196,7 @@
         note: '',
         variants: board === 'off' ? $state.snapshot(variants) : [],
         portwatch: board === 'off' ? null : board,
+        short: board !== 'off' && length === 'short',
       })
     } catch (reason) {
       error = messageOf(reason)
@@ -400,7 +402,7 @@
 
 <div class="head">
   <div class="identity">
-    <button type="button" class="brand" aria-label="VIrage 1.1.1 · GitHub · GPLv3+" onclick={openVirage}>
+    <button type="button" class="brand" aria-label="VIrage 1.1.2 · GitHub · GPLv3+" onclick={openVirage}>
       <img src={virageIcon} alt="" width="58" height="58" />
     </button>
     <div class="title">
@@ -413,7 +415,7 @@
             void openVirage()
           }}
         >
-          VIrage 1.1.1 · The VIrage Team · GPLv3+
+          VIrage 1.1.2 · The VIrage Team · GPLv3+
         </a>
       </p>
     </div>
@@ -448,7 +450,21 @@
             onchange={(value) => (board = value as typeof board)}
           />
         </div>
-        {#if board !== 'off'}<p>{t('benchmark.portwatchTrackAbout')}</p>{/if}
+        {#if board !== 'off'}
+          <div class="row">
+            {t('benchmark.portwatchLength')}
+            <Segmented
+              label={t('benchmark.portwatchLength')}
+              options={[
+                { value: 'full', label: t('benchmark.portwatchFull') },
+                { value: 'short', label: t('benchmark.portwatchDowntown') },
+              ]}
+              value={length}
+              onchange={(value) => (length = value as typeof length)}
+            />
+          </div>
+          <p>{t(length === 'short' ? 'benchmark.portwatchDowntownAbout' : 'benchmark.portwatchTrackAbout')}</p>
+        {/if}
       </fieldset>
       <fieldset disabled={active || board !== 'off'}>
         <div class="row">

@@ -1016,8 +1016,8 @@ impl Shared {
         // (Only what a draw waits for: where many threads are at the driver at once, all of them are slower.)
         let work = (now && matches!(result, Ok((_, true)))).then(|| worked(micros, at_work.share()));
         match &result {
-            Ok((_, false)) => slow::spent(On::Compiled, began.elapsed()),
-            Ok(_) if began.elapsed() >= LONG && at_work.share() < 50.0 => slow::spent(On::Stood, began.elapsed()),
+            Ok((_, false)) => _ = slow::spent(On::Compiled, began),
+            Ok(_) if began.elapsed() >= LONG && at_work.share() < 50.0 => _ = slow::spent(On::Stood, began),
             _ => {}
         }
         let result = result.map(|(state, from_disk)| {

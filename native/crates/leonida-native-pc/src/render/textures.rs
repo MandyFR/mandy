@@ -1417,7 +1417,9 @@ impl Textures {
         done.iter().for_each(Gone::goes);
         shed.iter().for_each(|(frame, t)| super::crash::goes(t.bytes, || format!("a depth texture's twins, let go in frame {frame}")));
         // (Freed outside the locks.)
-        super::slow::freed((done, shed));
+        if !done.is_empty() || !shed.is_empty() {
+            super::slow::freed((done, shed));
+        }
         if let Some(now) = stale::frame() {
             self.put_behind(now);
             if twins_when_written() && super::card::small() {

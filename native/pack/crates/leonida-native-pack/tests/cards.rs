@@ -6,7 +6,7 @@ fn an_intel_card_alone_takes_sound_rays_and_typed_counts() {
     if std::env::vars().any(|(name, _)| name.starts_with("LEONIDA_NATIVE_SHADER_")) {
         return;
     }
-    let nvidia = Card { nvidia: true, amd: false, rdna2: false, rdna3: false, intel: false, lanes: 32, rays: true };
+    let nvidia = Card { nvidia: true, amd: false, rdna2: false, rdna3: false, intel: false, lanes: 32, rays: true, barycentrics: true };
     let other = Card { nvidia: false, ..nvidia };
     let amd = Card { nvidia: false, amd: true, lanes: 64, ..nvidia };
     let intel = Card { nvidia: false, intel: true, ..nvidia };

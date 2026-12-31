@@ -2001,7 +2001,7 @@ impl Views {
         let n = if came { &c.brought } else { &c.without }.fetch_add(1, Relaxed);
         c.bringing.fetch_add(took, Relaxed);
         c.bringing_most.fetch_max(took, Relaxed);
-        slow::spent(On::Textures, began.elapsed());
+        slow::spent(On::Textures, began);
         if !came {
             let w = waits.fetch_and(!WORTH, Release);
             if n < 12 {

@@ -262,6 +262,7 @@ pub fn run(
     crate::old_page::install(&hash, image.base());
     crate::early_heap::install(&hash, image.base());
     crate::named_room::install(&hash, image.base());
+    crate::list_room::install(&hash, image.base());
     crate::tree_reflections::install(&hash, image.base());
     crate::sound_effects::install(&hash, image.base());
     crate::lists_of_returns::install(&hash, image.base());
@@ -384,6 +385,8 @@ pub fn run(
     crate::virage::title_mapped(exe, &image)?;
     // Everything of leonida's own is written into the title: the mods' turn.
     crate::mods::load_after_the_title(image.base(), image.info().size_of_image as usize);
+    // Ahead of what the title is going to ask Windows for.
+    leonida_gpu::page_file::grow_ahead();
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);

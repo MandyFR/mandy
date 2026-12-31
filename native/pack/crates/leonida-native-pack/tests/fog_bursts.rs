@@ -5,7 +5,7 @@ use leonida_native_pack::{Card, is_made_anew, set_card};
 fn a_switch_has_the_translations_of_the_fog_again() {
     // SAFETY: this program has one test, and nothing else has begun.
     unsafe { std::env::set_var("LEONIDA_NATIVE_SHADER_FOG_BURSTS", "0") };
-    let nvidia = Card { nvidia: true, amd: false, rdna2: false, rdna3: false, intel: false, lanes: 32, rays: true };
+    let nvidia = Card { nvidia: true, amd: false, rdna2: false, rdna3: false, intel: false, lanes: 32, rays: true, barycentrics: true };
     set_card(nvidia);
     let ours = |hash| is_made_anew(hash, nvidia, 7).ours;
     // The fog in rain and plain haze, two of the fifteen; and the light of the lamps, which has a source of the same kind.

@@ -1195,7 +1195,7 @@ pub(crate) fn ram_left() -> Option<(u64, u64)> {
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
-    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some((m.ullAvailPageFile, m.ullAvailPhys))
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then(|| (m.ullAvailPageFile + crate::page_file::held(), m.ullAvailPhys))
 }
 
 /// Whether the RAM is short now, for a heap emptied with

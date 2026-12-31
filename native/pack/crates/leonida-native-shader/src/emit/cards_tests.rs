@@ -2,8 +2,8 @@
 //!
 //! The program here kills one pixel of each quad in whole-quad mode, as the title's see-through surfaces do, and adds a number up over the quad.
 use super::container::SigElement;
-use super::{Kills, Radeon, TEST_INTEL, TEST_RADEON, kills, lower, shader};
-use crate::native::{NativeProgram, StageIo};
+use super::{Kills, Radeon, TEST_BARYCENTRICS, TEST_INTEL, TEST_RADEON, TEST_NO_WEIGHTS, TEST_SPARING, by_hash, container, kills, lower, shader, translate_built, without_barycentrics};
+use crate::native::{NativeProgram, PsInput, StageIo, Usage};
 use crate::{HwStage, io, ir, resource, structure};
 
 const V: u32 = 256;
@@ -344,4 +344,198 @@ fn an_amd_card_alone_gets_parts_of_the_clean_up() {
         let with = |value: &'static str| move |asked: &str| (asked == name).then(|| value.to_owned());
         assert_eq!([switched_parts(u32::MAX, with("0")), switched_parts(0, with("1")), switched_parts(part, |_| None)], [!part, part, part], "{name}");
     }
+}
+
+/// VINTRP `op vdst, vsrc, attr0.<chan>` (op 0: `v_interp_p1_f32`, op 1: `v_interp_p2_f32`, op 2: `v_interp_mov_f32`).
+const fn vintrp(op: u32, vdst: u32, chan: u32, vsrc: u32) -> u32 {
+    0xC800_0000 | vdst << 18 | op << 16 | chan << 8 | vsrc
+}
+
+const SCC0: u32 = 0xBF84_0000;
+const OUT: [u32; 3] = [0xF800_180F, 0x0707_0707, 0xBF81_0000]; // exp mrt0 v7 done vm; s_endpgm
+
+/// Parameter 0's x in `v7`, by the weights in `v0` and `v1`.
+const READ: [u32; 2] = [vintrp(0, 7, 0, 0), vintrp(1, 7, 0, 1)];
+
+/// Where the pixel's x is 0 (`s5`), `there` is run, else `else_there`.
+fn either(there: &[u32], else_there: &[u32]) -> Vec<u32> {
+    let mut words = vec![0xBF06_8005, SCC0 | (there.len() + 1) as u32]; // s_cmp_eq_u32 s5, 0; s_cbranch_scc0
+    words.extend(there);
+    words.push(0xBF82_0000 | else_there.len() as u32); // s_branch
+    words.extend(else_there);
+    words
+}
+
+/// A pixel program of one parameter (its weights in `v0` and `v1`) that runs `words` with the pixel's x in `s5`, and writes `v7`.
+fn weighing(words: &[u32]) -> NativeProgram {
+    let mut code = vec![vop1(0x07, 4, V + 2), vop1(0x02, 5, V + 4), vop1(0x01, 7, 0x80)]; // v_cvt_u32_f32 v4, v2; v_readfirstlane_b32 s5, v4; v_mov_b32 v7, 0
+    code.extend(words);
+    code.extend(OUT);
+    let parameter = PsInput { usage: Usage::Generic, row: 1, mask: 0xF, attr: 0, flat: false, fp16: false, pack2: false, row2: 0 };
+    NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 12,
+        layout: Vec::new(),
+        used: Vec::new(),
+        io: StageIo::Ps { inputs: vec![parameter], input_addr: 0x302, db_shader_control: 0, cb_shader_mask: 0xF, patches: Vec::new() },
+        code: code.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    }
+}
+
+/// [`weighing`] as it is made with barycentrics (`there`) or without ([`without_barycentrics`]): its code, what it was made of and what it asks of the
+/// card (barycentrics or not); or why it is not made.
+fn weighed(there: bool, words: &[u32]) -> Result<(Vec<u8>, Vec<String>, bool), String> {
+    let native = weighing(words);
+    let make = || {
+        let p = built(&native);
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let row = |name: &str, kind, interp, row| SigElement { name: name.into(), index: 0, kind, comp: 9, interp, row: Some(row), col: 0, cols: 4, usage: 0, half: false };
+        let (inputs, outputs) = (vec![row("SV_Position", 3, 4, 0), row("TEXCOORD", 0, 2, 1)], vec![row("SV_Target", 16, 0, 0)]);
+        shader::recording(|| lower::lower(&lower::Parts { native: &native, p: &p, st: &st, io: &io, res: &res, inputs, outputs, prims: Vec::new(), mesh_stride: 0 }))
+    };
+    let (lowered, ops) = if there { make() } else { without_barycentrics(make) };
+    let lowered = lowered.map_err(|e| format!("{e:?}"))?;
+    if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
+        v.validate(&mut lowered.dxil.clone()).expect("DXIL validation failed");
+    }
+    let asks = crate::dxbc::Container::parse(&lowered.dxil).expect("a container").part(crate::dxbc::FourCC::SFI0).is_some_and(|p| p.data[2] & 2 != 0);
+    Ok((lowered.dxil, ops, asks))
+}
+
+/// `v0` and `v1` written over where the pixel's x is 0, and read as weights everywhere else: the title's way to use its registers twice.
+fn written_over() -> Vec<u32> {
+    let mut words = either(&[vop1(0x01, 0, V + 2), vop1(0x01, 1, V + 3)], &[]);
+    words.extend(either(&[vop2(0x03, 7, 1, V)], &READ)); // v_add_f32 v7, v0, v1
+    words
+}
+
+/// A program that uses its weights' registers again reads by the card's own weights: without barycentrics the rasterizer interpolates, with them the
+/// corners are weighed as before.
+#[test]
+fn a_card_without_barycentrics_has_its_parameters_interpolated() {
+    let (_, ops, asks) = weighed(true, &written_over()).expect("made");
+    assert!(asks && count(&ops, "attributeAtVertex") > 0, "{ops:?}");
+    let (_, ops, asks) = weighed(false, &written_over()).expect("made");
+    assert!(!asks && count(&ops, "attributeAtVertex") == 0, "{ops:?}");
+    // The parameter is loaded as a plain read has it, beside the position's x and y.
+    let plain = count(&weighed(false, &READ).expect("made").1, "loadInput") - 1;
+    assert_eq!(count(&ops, "loadInput"), 2 + plain, "{ops:?}");
+}
+
+/// What is left of a weight in `v0` where nobody wrote it, added to the pixel's place.
+fn left_over() -> Vec<u32> {
+    either(&[vop1(0x01, 0, V + 2)], &[]).into_iter().chain([vop2(0x03, 7, 0, V + 2)]).collect() // v_add_f32 v7, v2, v0
+}
+
+/// Such a weight is zero there, and nothing is asked of the card for it.
+#[test]
+fn a_leftover_weight_is_zero_on_a_card_without_barycentrics() {
+    let words = left_over();
+    assert!(weighed(true, &words).expect("made").2);
+    let (_, ops, asks) = weighed(false, &words).expect("made");
+    assert!(!asks && count(&ops, "loadInput") == 1, "only the pixel's place: {ops:?}");
+}
+
+/// A weight that is reckoned is none the rasterizer knows, a negated one among them, and two that meet are not one: such a program is not made for that
+/// card, and says why.
+#[test]
+fn a_reckoned_weight_makes_no_program_for_a_card_without_barycentrics() {
+    let reckoned: Vec<u32> = [vop2(0x03, 0, 0, V + 2)].into_iter().chain(READ).collect(); // v_add_f32 v0, v2, v0
+    let other_way_round: Vec<u32> = either(&[vop1(0x01, 0, V + 1)], &[]).into_iter().chain(READ).collect(); // v_mov_b32 v0, v1
+    let negated: Vec<u32> = [0xD581_0000, 1 << 29 | V].into_iter().chain(READ).collect(); // v_mov_b32_e64 v0, -v0
+    for words in [reckoned, other_way_round, negated] {
+        assert!(weighed(true, &words).expect("made").2);
+        let why = weighed(false, &words).expect_err("not made");
+        assert!(why.contains("barycentrics"), "{why}");
+    }
+}
+
+/// Weights put aside in other registers and taken back on one path are the card's own still, and so is one that a write leaves in the lanes it does not
+/// run in.
+#[test]
+fn moved_and_kept_weights_are_the_cards_own() {
+    let aside = [vop1(0x01, 9, V), vop1(0x01, 10, V + 1)]; // v_mov_b32 v9, v0; v_mov_b32 v10, v1
+    let back = either(&[vop1(0x01, 0, V + 9), vop1(0x01, 1, V + 10)], &[]); // v_mov_b32 v0, v9; v_mov_b32 v1, v10
+    let moved: Vec<u32> = aside.into_iter().chain(back).chain(READ).collect();
+    // s_mov_b32 s6, exec_lo; v_cmpx_eq_u32 1, v4; v_mov_b32 v0, v2; v_mov_b32 v1, v0; s_mov_b32 exec_lo, s6
+    let kept = [sop1(0x03, 6, EXEC), 0x7C00_0000 | 0xD2 << 17 | 4 << 9 | 0x81, vop1(0x01, 0, V + 2), vop1(0x01, 1, V), sop1(0x03, EXEC, 6)];
+    let kept: Vec<u32> = kept.into_iter().chain(READ).collect();
+    for words in [moved, kept] {
+        let (_, ops, asks) = weighed(false, &words).expect("made");
+        assert!(!asks && count(&ops, "attributeAtVertex") == 0, "{ops:?}");
+    }
+}
+
+/// A join that is reached behind a move, where the lanes of that move alone count, and once more without one is looked at for each: what a write left there
+/// in the other lanes may be another weight.
+#[test]
+fn a_join_that_is_reached_two_ways_is_looked_at_for_both() {
+    // v_mov_b32 v9, v1; v_mov_b32 v10, v0; s_mov_b32 s6, exec_lo; v_cmpx_eq_u32 1, v4; v_mov_b32 v9, v0
+    let mut both = vec![vop1(0x01, 9, V + 1), vop1(0x01, 10, V), sop1(0x03, 6, EXEC), 0x7C00_0000 | 0xD2 << 17 | 4 << 9 | 0x81, vop1(0x01, 9, V)];
+    both.extend(either(&[vop1(0x01, 9, V)], &[])); // v_mov_b32 v9, v0: a join of two that are v0 in these lanes, and v1 in the others
+    both.extend([vop1(0x01, 10, V + 9), sop1(0x03, EXEC, 6)]); // v_mov_b32 v10, v9; s_mov_b32 exec_lo, s6
+    for [there, else_there] in [[9, 10], [10, 9]] {
+        let words: Vec<u32> = both.iter().copied().chain(either(&[vop1(0x01, 0, V + there)], &[vop1(0x01, 0, V + else_there)])).chain(READ).collect();
+        assert!(weighed(true, &words).expect("made").2);
+        let why = weighed(false, &words).expect_err("v1 may come to where v0 is read");
+        assert!(why.contains("barycentrics"), "{why}");
+    }
+    // (What went by way of the move alone is v0 in every lane.)
+    let words: Vec<u32> = both.iter().copied().chain([vop1(0x01, 0, V + 10)]).chain(READ).collect();
+    assert!(!weighed(false, &words).expect("made").2);
+}
+
+/// Cards with barycentrics get what they always got, and a plain read is the same program on both.
+#[test]
+fn a_plain_read_is_one_program_for_cards_with_and_without_barycentrics() {
+    let (with, _, asks) = weighed(true, &READ).expect("made");
+    assert!(!asks);
+    assert_eq!(with, weighed(false, &READ).expect("made").0);
+}
+
+/// [`weighing`] through all of [`super::translate`] behind the container, for a card with barycentrics or one without: its code. `listed`: whether it
+/// counts as one of the programs of [`by_hash::NO_WEIGHTS`].
+fn translated(there: bool, listed: bool, words: &[u32]) -> Result<Vec<u8>, String> {
+    let native = weighing(words);
+    let row = |name: &str, kind, interp, row| SigElement { name: name.into(), index: 0, kind, comp: 9, interp, row: Some(row), col: 0, cols: 4, usage: 0, half: false };
+    let inputs = container::signature(&[row("SV_Position", 3, 4, 0), row("TEXCOORD", 0, 2, 1)], true);
+    let outputs = container::signature(&[row("SV_Target", 16, 0, 0)], false);
+    let raw = container::build(&[(b"ISG1", &inputs), (b"OSG1", &outputs)]);
+    let c = crate::dxbc::Container::parse(&raw).expect("a container");
+    TEST_BARYCENTRICS.set(Some(there));
+    TEST_NO_WEIGHTS.set(listed.then(|| by_hash::hash(&c)));
+    TEST_SPARING.set(true);
+    let made = translate_built(&c, &native, &built(&native));
+    (TEST_BARYCENTRICS.set(None), TEST_NO_WEIGHTS.set(None), TEST_SPARING.set(false));
+    made.map(|shader| shader.dxil).map_err(|e| format!("{e:?}"))
+}
+
+/// The whole way: what asks for none is one program for every card. What does is made once more for a card without them if it is known to do without, by
+/// its own name in the list, whether it weighs by hand or keeps a leftover; and else not made.
+#[test]
+fn a_program_is_made_without_barycentrics_only_where_it_asks_for_them_and_the_card_has_none() {
+    let asks = |dxil: &[u8]| super::asks_for_barycentrics(dxil);
+    let with = |words: &[u32]| translated(true, false, words).expect("made");
+    assert_eq!(translated(false, false, &READ).expect("made"), with(&READ));
+    // A weight that a register keeps and nobody reads is not asked for in the end: the program stays what it is.
+    let kept: Vec<u32> = either(&[vop1(0x01, 9, V)], &[]).into_iter().chain(READ).collect(); // v_mov_b32 v9, v0
+    assert!(!asks(&with(&kept)));
+    for words in [READ.to_vec(), kept] {
+        for listed in [false, true] {
+            assert_eq!(translated(false, listed, &words).expect("made"), with(&words));
+        }
+    }
+    for words in [written_over(), left_over()] {
+        assert!(asks(&with(&words)));
+        let why = translated(false, false, &words).expect_err("not listed");
+        assert!(why.contains("not known to do without"), "{why}");
+        assert!(!asks(&translated(false, true, &words).expect("listed")));
+        assert_eq!(translated(true, true, &words).expect("made"), with(&words), "the list is for cards without them alone");
+    }
+    // Three of the title's may show a leftover, and nobody has compared the picture.
+    let open = [0x1a61_01f0_2414_8411, 0x1e94_7a3e_61b4_69b7, 0x84da_f764_998e_c15e];
+    assert!(by_hash::NO_WEIGHTS.len() == 337 && !open.iter().any(|h| by_hash::NO_WEIGHTS.contains(h)));
 }

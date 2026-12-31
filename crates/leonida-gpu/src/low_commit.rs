@@ -217,15 +217,15 @@ pub(crate) fn boxed(lines: &[&str]) -> Vec<leonida_menu::overlay::Cmd> {
 }
 
 /// Bytes Windows can still commit (`ullAvailPageFile`); `None` where the
-/// query fails.
-fn free_commit() -> Option<u64> {
+/// query fails. What is held for the title ([`crate::page_file`]) is there for it.
+pub(crate) fn free_commit() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPageFile)
+    ok.then(|| m.ullAvailPageFile + crate::page_file::held())
 }
 
 /// Bytes Windows can still promise: what is left with the page files at their
