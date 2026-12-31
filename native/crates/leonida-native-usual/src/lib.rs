@@ -121,6 +121,11 @@ pub fn last_step(what: &str) {
     leonida_loader::last_steps::said(format_args!("{what}"));
 }
 
+/// Whether drops of rain fall, whoever sees to the weather; none: not known, before [`install`] or on another build of the game.
+pub fn drops_fall() -> Option<bool> {
+    weather::drops_fall()
+}
+
 /// Who sees to the weather.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Weather {
@@ -149,6 +154,8 @@ pub unsafe fn ahead(base: usize) {
 pub unsafe fn install(base: usize, host: Host) {
     let weather = host.weather;
     let _ = HOST.set(host);
+    // SAFETY: by contract.
+    unsafe { crate::weather::drops_fall_at(BUILD, base) };
     if !leonida_core::switch::on_by_default("LEONIDA_USUAL_FIXES") {
         tracing::warn!("the usual engine's fixes of the game are left out (LEONIDA_USUAL_FIXES=0)");
         return;
