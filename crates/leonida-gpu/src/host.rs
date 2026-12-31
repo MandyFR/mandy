@@ -4770,6 +4770,8 @@ fn create() -> windows::core::Result<Host> {
             amd && desc.as_ref().is_some_and(|d| leonida_shader::emit::rx_9000_device(d.DeviceId)),
         );
         crate::arc::device_made(&device, vendor.unwrap_or(0), desc.as_ref().map_or(0, |d| d.DeviceId));
+        // (Before the first queue: each has such memory of the driver's.)
+        crate::drivers_own::stays(amd, on_wine());
         if amd {
             let forms = leonida_shader::emit::amd::forms().iter().map(|f| (f.name(), f.on()));
             let forms: Vec<String> = forms
@@ -23961,6 +23963,9 @@ pub(crate) mod pix_test_support {
         SetGraphicsRootSignature(usize),
         DispatchMesh([u32; 3]),
         DrawInstanced([u32; 4]),
+        Dispatch([u32; 3]),
+        /// The global barriers of one `Barrier` call.
+        Barrier(Vec<crate::barriers::Global>),
     }
 
     const VTBL_SLOTS: usize = size_of::<ID3D12GraphicsCommandList7_Vtbl>() / size_of::<*const ()>();
@@ -23973,6 +23978,8 @@ pub(crate) mod pix_test_support {
     const SLOT_SET_GRAPHICS_ROOT_SIGNATURE: usize =
         offset_of!(ID3D12GraphicsCommandList_Vtbl, SetGraphicsRootSignature) / size_of::<*const ()>();
     const SLOT_DISPATCH_MESH: usize = offset_of!(ID3D12GraphicsCommandList6_Vtbl, DispatchMesh) / size_of::<*const ()>();
+    const SLOT_DISPATCH: usize = offset_of!(ID3D12GraphicsCommandList_Vtbl, Dispatch) / size_of::<*const ()>();
+    const SLOT_BARRIER: usize = offset_of!(ID3D12GraphicsCommandList7_Vtbl, Barrier) / size_of::<*const ()>();
     const SLOT_DRAW_INSTANCED: usize = offset_of!(ID3D12GraphicsCommandList_Vtbl, DrawInstanced) / size_of::<*const ()>();
     const SLOT_OM_SET_RENDER_TARGETS: usize =
         offset_of!(ID3D12GraphicsCommandList_Vtbl, OMSetRenderTargets) / size_of::<*const ()>();
@@ -24070,6 +24077,24 @@ pub(crate) mod pix_test_support {
             .push(MockListPixOp::SetGraphicsRootSignature(signature as usize));
     }
 
+    unsafe extern "system" fn mock_dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
+        let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        obj.ops.lock().unwrap_or_else(|e| e.into_inner()).push(MockListPixOp::Dispatch([x, y, z]));
+    }
+
+    unsafe extern "system" fn mock_barrier(this: *mut c_void, count: u32, groups: *const D3D12_BARRIER_GROUP) {
+        let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        // SAFETY: the caller's groups, each with as many barriers of its kind as it says.
+        let globals = unsafe { std::slice::from_raw_parts(groups, count as usize) }
+            .iter()
+            .filter(|group| group.Type == D3D12_BARRIER_TYPE_GLOBAL)
+            .flat_map(|group| unsafe {
+                let first = group.Anonymous.pGlobalBarriers.cast::<crate::barriers::Global>();
+                std::slice::from_raw_parts(first, group.NumBarriers as usize)
+            });
+        obj.ops.lock().unwrap_or_else(|e| e.into_inner()).push(MockListPixOp::Barrier(globals.copied().collect()));
+    }
+
     unsafe extern "system" fn mock_dispatch_mesh(this: *mut c_void, x: u32, y: u32, z: u32) {
         let obj = unsafe { &*this.cast::<MockD3D12List>() };
         obj.ops
@@ -24165,6 +24190,8 @@ pub(crate) mod pix_test_support {
         t[SLOT_SET_PIPELINE_STATE] = mock_set_pipeline_state as *const ();
         t[SLOT_SET_GRAPHICS_ROOT_SIGNATURE] = mock_set_root_signature as *const ();
         t[SLOT_DISPATCH_MESH] = mock_dispatch_mesh as *const ();
+        t[SLOT_DISPATCH] = mock_dispatch as *const ();
+        t[SLOT_BARRIER] = mock_barrier as *const ();
         t[SLOT_DRAW_INSTANCED] = mock_draw_instanced as *const ();
         t[SLOT_OM_SET_RENDER_TARGETS] = mock_om_set_render_targets as *const ();
         t[SLOT_SET_MARKER] = mock_set_marker as *const ();

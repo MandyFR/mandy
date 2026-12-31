@@ -1169,6 +1169,22 @@ fn write_file_replaces_hard_link_without_changing_outside_file() {
     }
 }
 
+/// PowerShell 5's `-Encoding UTF8` and some editors start a file with U+FEFF, which is no Lua.
+#[test]
+fn a_script_and_a_module_saved_with_a_byte_order_mark_run() {
+    let code = "\u{feff}leonida.log(require('part'))";
+    let dir = folder(&[("marked", JSON, code)]);
+    let part = dir.path().join("marked/part.lua");
+    std::fs::write(part, "\u{feff}return 'read'").unwrap();
+    let fake = Fake::new();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
+    rt.load_dir(dir.path());
+    pass(&mut rt, 1);
+    let logs = fake.logs();
+    assert_eq!(status(&rt, "marked"), Status::Running, "{logs:?}");
+    assert!(logs.iter().any(|l| l.contains("read")), "{logs:?}");
+}
+
 #[test]
 fn require_loads_the_mods_own_modules_once() {
     let dir = folder(&[(

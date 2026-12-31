@@ -109,7 +109,7 @@ pub fn build(stages: &[(Stage, &Bindings)], inputs: bool, ends: bool) -> Result<
     let slot_ranges = ranges(&slot_entries);
     let samplers: Vec<D3D12_STATIC_SAMPLER_DESC> = stages.iter().flat_map(|&(stage, b)| static_samplers(b, visibility(stage))).collect();
     let bytes = serialize(&params, &samplers, flags(stages, inputs))?;
-    Ok(Signature { bytes, plan: Plan { slot_entries, slot_ranges, system, stages: plans, dwords } })
+    Ok(Signature { bytes, plan: Plan { slot_entries, slot_ranges, system, stages: plans, dwords, inputs } })
 }
 
 /// The stages whose words have to go behind a constant view for the rest to fit: the longest block first.
@@ -475,6 +475,8 @@ pub(crate) mod tests {
         let (first, pixel) = (first.read().unwrap(), full().read().unwrap());
         let stages = [(Stage::Mesh, &first), (Stage::Quad, &pixel)];
         let made = build(&stages, false, false).unwrap();
+        // (Who draws with it asks whether it reads vertex buffers.)
+        assert!(!made.plan.inputs && build(&stages, true, false).unwrap().plan.inputs);
         assert_agrees(&made, &stages);
         // The words of both stages come first, the shared table last; the entries of both stages stand together.
         assert_eq!([0, 1].map(|i| made.plan.stages[i].words.as_ref().unwrap().at), [WordsAt::Constants { param: 0 }, WordsAt::Constants { param: 1 }]);

@@ -26,6 +26,22 @@
 //! The log says that it is on, each program that is left out once with its map's size, and how much was left out now and
 //! then and in the report of a lost card ([`said`]). A run in which nothing was left out says nothing about the lamps, and
 //! the log says that too ([`second`]).
+//!
+//! **Every shadow map** (`LEONIDA_SHADOW_MAPS=0`): the same of the sun's too, whether the other switch is set or not. Cards
+//! were lost in lists of both. Taken for one is any 16-bit depth texture drawn with no colour target as geometry whose
+//! nearer pixel wins, with or without a pixel program ([`draws_a_shadow`]). Of our book's 99,511 pipelines 19,884 draw so:
+//! by their names all but one cast shadows, the sun's (cables, far trees and water among what does) or the lamps'. That
+//! one draws the outline of a boat's hull, from which the water in it is kept out. In 33 captured frames 36,442 draws surely
+//! did, every one a shadow's; of 4,916 more the programs do, but have pipelines of the next kind too.
+//!
+//! **Not left out,** and counted apart in the log: 54 pipelines draw into such a texture with no colour target and keep the
+//! FARTHER pixel. 48 are of programs that cast the sun's shadows, without the bias a shadow is drawn with; what they are
+//! for is not known, nor what [`LIT`] would mean there. And what has a colour target beside a 16-bit depth (1,301 draws in
+//! those frames): the shadows of see-through things, and small pictures from above of where puddles stand.
+//!
+//! So a card that is lost with it, and with none of the former counted, was not lost for a draw into a shadow map. The maps
+//! themselves are still there: the clear at each use, the title's own clears, barriers and reads of them. A card that is
+//! not lost with it says less: the copies between a map and its twin are gone too, and much of the frame's work.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -40,6 +56,9 @@ use crate::resource::HostTexture;
 
 const SWITCH: &str = "LEONIDA_LAMP_SHADOW_MAPS";
 
+/// The switch for every shadow map.
+const EVERY: &str = "LEONIDA_SHADOW_MAPS";
+
 /// The compute program that copies one of these maps into another: 2x2 texels a thread, each slice for itself.
 pub(crate) const COPY: &str = "ec982aaadc623a49";
 
@@ -50,20 +69,61 @@ pub(crate) const LIT: f32 = 1.0;
 /// Series X, the title has square 16-bit depths of 128 to 2048 with one, three or six slices.
 const WIDEST: u64 = 2048;
 
-/// Whether the lamps' shadow maps are left out.
-#[inline]
-pub(crate) fn left_out() -> bool {
-    static OUT: OnceLock<bool> = OnceLock::new();
+/// Which shadow maps are left out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Out {
+    /// None: all are drawn.
+    None,
+    /// The lamps' ([`SWITCH`]).
+    Lamps,
+    /// The sun's too ([`EVERY`]).
+    Every,
+}
+
+impl Out {
+    /// By whether every map is to be drawn, and the lamps'.
+    fn of(every: bool, lamps: bool) -> Out {
+        match (every, lamps) {
+            (false, _) => Out::Every,
+            (true, false) => Out::Lamps,
+            (true, true) => Out::None,
+        }
+    }
+
+    /// What the log calls them, with the switch that leaves them out.
+    fn named(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Out::None => None,
+            Out::Lamps => Some(("lamps' shadow maps", SWITCH)),
+            Out::Every => Some(("shadow maps", EVERY)),
+        }
+    }
+}
+
+fn out() -> Out {
+    static OUT: OnceLock<Out> = OnceLock::new();
     *OUT.get_or_init(|| {
-        let out = !leonida_core::switch::on_by_default(SWITCH);
-        if out {
-            tracing::info!(
+        let out = Out::of(leonida_core::switch::on_by_default(EVERY), leonida_core::switch::on_by_default(SWITCH));
+        match out {
+            Out::None => {}
+            Out::Lamps => tracing::info!(
                 "lamps' shadow maps: NOT drawn and not copied ({SWITCH}=0): lamps and headlights shine through walls. For a \
                  test of a card that is lost with them; take it away to have the shadows back"
-            );
+            ),
+            Out::Every => tracing::info!(
+                "shadow maps: NOT drawn, the sun's no more than the lamps' ({EVERY}=0), but for any that keeps the farther \
+                 pixel, which is counted: what is not traced has no shadow. For a test of a card that is lost with them; take \
+                 it away to have the shadows back"
+            ),
         }
         out
     })
+}
+
+/// Whether shadow maps are left out, the lamps' or every one.
+#[inline]
+pub(crate) fn left_out() -> bool {
+    out() != Out::None
 }
 
 /// A texture as the title describes it.
@@ -77,19 +137,19 @@ pub(crate) struct Map {
 }
 
 impl Map {
-    /// Whether it can be a lamp's shadow map: a square 16-bit depth texture of no more than [`WIDEST`].
-    pub(crate) fn of_a_lamp(&self) -> bool {
+    /// Whether it can be a shadow map at all: a 16-bit depth texture.
+    fn of_any_light(&self) -> bool {
         /// `D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL`.
         const DEPTH: u32 = 2;
         /// R16_TYPELESS and D16_UNORM.
         const BITS_16: [u32; 2] = [53, 55];
+        self.flat && self.flags & DEPTH != 0 && BITS_16.contains(&self.format) && self.samples <= 1
+    }
+
+    /// Whether it can be a lamp's: a square one of no more than [`WIDEST`].
+    pub(crate) fn of_a_lamp(&self) -> bool {
         let [width, height] = self.size;
-        self.flat
-            && self.flags & DEPTH != 0
-            && BITS_16.contains(&self.format)
-            && self.samples <= 1
-            && width == height
-            && (1..=WIDEST).contains(&width)
+        self.of_any_light() && width == height && (1..=WIDEST).contains(&width)
     }
 }
 
@@ -97,6 +157,12 @@ impl Map {
 /// geometry (`nearer_wins`) whose pixel program writes the depth.
 fn draws_a_lamps(map: Map, colours: usize, nearer_wins: impl FnOnce() -> bool, writes_depth: impl FnOnce() -> bool) -> bool {
     colours == 0 && map.of_a_lamp() && nearer_wins() && writes_depth()
+}
+
+/// Whether a draw is one of a shadow map of any light ([`EVERY`]): into such a texture (`map`), with no colour target
+/// (`colours`), as geometry (`nearer_wins`).
+fn draws_a_shadow(map: Map, colours: usize, nearer_wins: impl FnOnce() -> bool) -> bool {
+    colours == 0 && map.of_any_light() && nearer_wins()
 }
 
 /// Whether the console container `code` is of a pixel program that writes the depth: its output signature says so.
@@ -118,13 +184,59 @@ static DRAWS: AtomicU64 = AtomicU64::new(0);
 static COPIES: AtomicU64 = AtomicU64::new(0);
 /// The pixel programs seen with a lamp's map for their target: whether each writes the depth, and so was left out.
 static PROGRAMS: Mutex<BTreeMap<String, bool>> = Mutex::new(BTreeMap::new());
+/// With [`EVERY`]: the draws left out by the size of their map, and those into another 16-bit depth, which were drawn: with
+/// no colour target and keeping the farther pixel, and the rest.
+static SIZES: Mutex<BTreeMap<[u64; 2], u64>> = Mutex::new(BTreeMap::new());
+static FARTHER: AtomicU64 = AtomicU64::new(0);
+static DRAWN: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a draw into depth texture `depth`, beside `colours` colour targets, with the pixel program `pixel` (its hash
-/// and its container) is one of a lamp's map; `nearer_wins`: `crate::pipeline::nearer_wins` of its pipeline. It is counted
-/// then, and nothing goes through the map's twin from here on.
+/// and its container) is one of a map that is left out, a lamp's or any; `nearer_wins` and `farther_wins`: those of
+/// `crate::pipeline` of its pipeline. It is counted then, and nothing goes through the map's twin from here on.
 #[cold]
-pub(crate) fn takes_draw(depth: This, colours: usize, nearer_wins: impl FnOnce() -> bool, pixel: Option<(&str, &[u8])>) -> bool {
-    let (Some(map), Some((hash, code))) = (crate::resource::map_of(depth), pixel) else { return false };
+pub(crate) fn takes_draw(
+    depth: This,
+    colours: usize,
+    nearer_wins: impl FnOnce() -> bool,
+    farther_wins: impl FnOnce() -> bool,
+    pixel: Option<(&str, &[u8])>,
+) -> bool {
+    let Some(map) = crate::resource::map_of(depth) else { return false };
+    let taken = if out() == Out::Every {
+        takes_any(map, colours, nearer_wins, farther_wins)
+    } else {
+        takes_a_lamps(map, colours, nearer_wins, pixel)
+    };
+    if taken {
+        crate::resource::keep_lit(depth);
+        DRAWS.fetch_add(1, Relaxed);
+        say();
+    }
+    taken
+}
+
+/// [`takes_draw`] with every shadow map left out.
+fn takes_any(map: Map, colours: usize, nearer_wins: impl FnOnce() -> bool, farther_wins: impl FnOnce() -> bool) -> bool {
+    if !draws_a_shadow(map, colours, nearer_wins) {
+        if map.of_any_light() {
+            let kind = if colours == 0 && farther_wins() { &FARTHER } else { &DRAWN };
+            kind.fetch_add(1, Relaxed);
+        }
+        return false;
+    }
+    let mut sizes = SIZES.lock().unwrap_or_else(PoisonError::into_inner);
+    let draws = sizes.entry(map.size).or_insert(0);
+    *draws += 1;
+    if *draws == 1 {
+        let [width, height] = map.size;
+        tracing::info!("shadow maps: left out from here on: those of {width}x{height}");
+    }
+    true
+}
+
+/// [`takes_draw`] with the lamps' alone left out.
+fn takes_a_lamps(map: Map, colours: usize, nearer_wins: impl FnOnce() -> bool, pixel: Option<(&str, &[u8])>) -> bool {
+    let Some((hash, code)) = pixel else { return false };
     let mut new = false;
     let known = || {
         let mut programs = PROGRAMS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -141,9 +253,6 @@ pub(crate) fn takes_draw(depth: This, colours: usize, nearer_wins: impl FnOnce()
         let [width, height] = map.size;
         tracing::info!("lamps' shadow maps: left out from here on: pixel program {hash}, into a map of {width}x{height}");
     }
-    crate::resource::keep_lit(depth);
-    DRAWS.fetch_add(1, Relaxed);
-    say();
     true
 }
 
@@ -202,20 +311,27 @@ fn say() {
     }
 }
 
+/// Seconds with the world before the player after which the log says once how much was left out so far.
+const FIRST: u32 = 60;
+
 /// Seconds with the world before the player after which a run that left nothing out says so.
 const LONG_ENOUGH: u32 = 180;
 
-/// Once a second: with the maps left out, a run that has been in the world for a while and has met no lamp's map says
-/// that it proves nothing.
+/// Once a second: with the maps left out, how much was after the first minute in the world, so that a log shows whether the
+/// switch did its work; and a run that has been there for a while and has met none of them says that it proves nothing.
 pub(crate) fn second() {
     static IN_THE_WORLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    if !left_out() || !crate::rt_notice::in_the_world() {
+    let Some((what, switch)) = out().named() else { return };
+    if !crate::rt_notice::in_the_world() {
         return;
     }
     let seconds = IN_THE_WORLD.fetch_add(1, Relaxed) + 1;
+    if seconds == FIRST {
+        tracing::info!("after a minute in the world, {}", said().unwrap_or_default());
+    }
     if tells_of_none(seconds, DRAWS.load(Relaxed) + COPIES.load(Relaxed)) {
         tracing::warn!(
-            "lamps' shadow maps ({SWITCH}=0): no such map was met in {} minutes in the world. As long as that is so, this run \
+            "{what} ({switch}=0): no such map was met in {} minutes in the world. As long as that is so, this run \
              says nothing about them, whether the card is lost or not",
             LONG_ENOUGH / 60
         );
@@ -226,29 +342,42 @@ fn tells_of_none(seconds: u32, left_out: u64) -> bool {
     seconds == LONG_ENOUGH && left_out == 0
 }
 
-/// For the report of a lost card, and now and then in the log: how much of the lamps' maps was left out. None with
-/// them drawn.
+/// For the report of a lost card, and now and then in the log: how much of the maps was left out. None with them drawn.
 pub(crate) fn said() -> Option<String> {
-    // Not waited for: a lost card is told of by a thread that must not stand.
-    let programs = match PROGRAMS.try_lock() {
-        Ok(programs) => Some(programs.values().filter(|&&left| left).count()),
-        Err(TryLockError::Poisoned(e)) => Some(e.into_inner().values().filter(|&&left| left).count()),
-        Err(TryLockError::WouldBlock) => None,
+    /// Not waited for: a lost card is told of by a thread that must not stand.
+    fn look<T, R>(at: &Mutex<T>, read: impl FnOnce(&T) -> R) -> Option<R> {
+        match at.try_lock() {
+            Ok(it) => Some(read(&it)),
+            Err(TryLockError::Poisoned(e)) => Some(read(&e.into_inner())),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+    let (out, draws, copies) = (out(), DRAWS.load(Relaxed), COPIES.load(Relaxed));
+    let of = if out == Out::Every {
+        look(&SIZES, |sizes| sizes.iter().map(|([width, height], draws)| format!("{draws} of {width}x{height}")).collect::<Vec<_>>().join(", "))
+    } else {
+        look(&PROGRAMS, |programs| programs.values().filter(|&&left| left).count().to_string())
     };
-    told(left_out(), DRAWS.load(Relaxed), COPIES.load(Relaxed), programs)
+    told(out, draws, copies, of, [FARTHER.load(Relaxed), DRAWN.load(Relaxed)])
 }
 
-/// [`said`] of these counts, with the switch as `out` says.
-fn told(out: bool, draws: u64, copies: u64, programs: Option<usize>) -> Option<String> {
-    let programs = programs.map_or("some".to_owned(), |n| n.to_string());
-    if out && draws + copies == 0 {
-        return Some(format!("lamps' shadow maps ({SWITCH}=0): none was met in this run, so it says nothing about them"));
+/// [`said`] of these counts: `of`, the different programs of the lamps' draws or the sizes of the maps; `farther` and
+/// `drawn`, the draws into a 16-bit depth that were not left out ([`FARTHER`], [`DRAWN`]).
+fn told(out: Out, draws: u64, copies: u64, of: Option<String>, [farther, drawn]: [u64; 2]) -> Option<String> {
+    let (what, switch) = out.named()?;
+    if draws + copies == 0 {
+        let others = if farther == 0 { String::new() } else { format!("; {farther} draws that keep the farther pixel of such a map were drawn") };
+        return Some(format!("{what} ({switch}=0): none was met in this run, so it says nothing about them{others}"));
     }
-    out.then(|| {
+    let of = of.unwrap_or_else(|| "some".to_owned());
+    Some(if out == Out::Every {
         format!(
-            "lamps' shadow maps left out ({SWITCH}=0): {draws} draws of {programs} different pixel programs and {copies} \
-             copies in this run"
+            "{what} left out ({switch}=0): {draws} draws ({of}) and {copies} copies in this run. Drawn all the same: {farther} \
+             draws that keep the farther pixel of such a map, which may be shadows too, and {drawn} into another 16-bit depth, \
+             beside a colour target or over all of it"
         )
+    } else {
+        format!("{what} left out ({switch}=0): {draws} draws of {of} different pixel programs and {copies} copies in this run")
     })
 }
 
@@ -301,6 +430,40 @@ mod tests {
         assert!(!draws_a_lamps(depth(2560, 1440, 19), 3, asked, asked), "far trees in the scene");
     }
 
+    #[test]
+    fn a_shadow_map_of_any_light_is_a_16_bit_depth_of_any_size() {
+        for size in [[2048, 8192], [1280, 5120], [1024, 4096], [768, 768], [32, 8]] {
+            assert!(depth(size[0], size[1], R16_TYPELESS).of_any_light() && depth(size[0], size[1], D16).of_any_light(), "{size:?}");
+        }
+        for (what, other) in [
+            ("the scene's", depth(2560, 1440, 19)),
+            ("16 bits with a stencil", depth(512, 512, 118)),
+            ("32 bits", depth(2048, 8192, 39)),
+            ("a colour texture", Map { flags: 5, ..depth(2048, 8192, R16_TYPELESS) }),
+            ("several samples", Map { samples: 4, ..depth(2048, 8192, D16) }),
+            ("a volume or a buffer", Map { flat: false, ..depth(2048, 8192, D16) }),
+        ] {
+            assert!(!other.of_any_light(), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_shadow_is_drawn_with_no_colour_as_geometry_whatever_its_pixel_program() {
+        let suns = depth(2048, 8192, R16_TYPELESS);
+        assert!(draws_a_shadow(suns, 0, || true) && draws_a_shadow(depth(768, 768, D16), 0, || true));
+        assert!(!draws_a_shadow(suns, 0, || false), "a rectangle over all of it, or depth the other way round");
+        let asked = || panic!("asked for only where what is asked before it fits");
+        assert!(!draws_a_shadow(depth(1024, 4096, D16), 2, asked), "the shadows of see-through things");
+        assert!(!draws_a_shadow(depth(2560, 1440, 19), 0, asked), "the scene's depth ahead of its colours");
+    }
+
+    #[test]
+    fn every_map_goes_with_its_own_switch_whatever_the_lamps_says() {
+        assert_eq!([(true, true), (true, false), (false, true), (false, false)].map(|(every, lamps)| Out::of(every, lamps)),
+            [Out::None, Out::Lamps, Out::Every, Out::Every]);
+        assert_eq!((Out::None.named(), Out::Lamps.named().unwrap().1, Out::Every.named().unwrap().1), (None, SWITCH, EVERY));
+    }
+
     /// A container with an output signature of these names, as the console's compiler writes it.
     pub(super) fn container(outputs: &[&str]) -> Vec<u8> {
         let mut part = Vec::new();
@@ -347,17 +510,27 @@ mod tests {
     fn a_run_that_met_no_lamp_says_so_once() {
         assert!(tells_of_none(LONG_ENOUGH, 0));
         assert!(!tells_of_none(LONG_ENOUGH, 1) && !tells_of_none(LONG_ENOUGH - 1, 0) && !tells_of_none(LONG_ENOUGH + 1, 0));
-        let text = told(true, 0, 0, Some(0)).expect("said");
-        assert!(text.contains("none was met") && text.contains("says nothing"), "{text}");
+        for (out, switch) in [(Out::Lamps, "LEONIDA_LAMP_SHADOW_MAPS=0"), (Out::Every, "LEONIDA_SHADOW_MAPS=0")] {
+            let text = told(out, 0, 0, None, [0, 9]).expect("said");
+            assert!([switch, "none was met", "says nothing"].iter().all(|part| text.contains(part)), "{text}");
+            assert!(!text.contains("farther"), "{text}");
+        }
+        let text = told(Out::Every, 0, 0, None, [7, 9]).expect("said");
+        assert!(text.contains("none was met") && text.contains("7 draws that keep the farther"), "{text}");
     }
 
     #[test]
     fn a_lost_card_is_told_how_much_was_left_out() {
-        assert_eq!(told(false, 0, 0, Some(0)), None, "nothing to say with the maps drawn");
-        let text = told(true, 1200, 7, Some(31)).expect("said");
+        assert_eq!(told(Out::None, 0, 0, None, [0; 2]), None, "nothing to say with the maps drawn");
+        let text = told(Out::Lamps, 1200, 7, Some("31".to_owned()), [0; 2]).expect("said");
         for part in ["LEONIDA_LAMP_SHADOW_MAPS=0", "1200 draws", "31 different pixel programs", "7 copies"] {
             assert!(text.contains(part), "{part:?} in {text}");
         }
-        assert!(told(true, 1, 0, None).expect("said").contains("some different"), "the list of programs is held elsewhere");
+        assert!(told(Out::Lamps, 1, 0, None, [0; 2]).expect("said").contains("some different"), "the list of programs is held elsewhere");
+        let text = told(Out::Every, 900, 2, Some("880 of 2048x8192, 20 of 768x768".to_owned()), [3, 5]).expect("said");
+        let sizes = "900 draws (880 of 2048x8192, 20 of 768x768)";
+        for part in ["LEONIDA_SHADOW_MAPS=0", sizes, "2 copies", "3 draws that keep the farther", "5 into another"] {
+            assert!(text.contains(part), "{part:?} in {text}");
+        }
     }
 }

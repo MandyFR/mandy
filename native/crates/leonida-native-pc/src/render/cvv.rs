@@ -140,6 +140,11 @@ pub(super) fn has(device: &ID3D12Device) -> bool {
     MAKES.get().is_some() || by_windows(device)
 }
 
+/// What a buffer in one of [`heap`]'s counts as: `of`, or ordinary memory where there is none of the card's.
+pub(super) fn counts_as(device: &ID3D12Device, of: Kind) -> Kind {
+    if has(device) { of } else { Kind::Written }
+}
+
 /// For tests: with `LEONIDA_NATIVE_RENDER_GPU_UPLOAD=0` all of them try the driver's, with `off` they do without any (copies).
 #[cfg(test)]
 pub(super) fn tried(device: &ID3D12Device) {

@@ -167,6 +167,15 @@ impl Inbox {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).extend(said);
         self.1.store(true, Release);
     }
+    /// Those that wait in the engine's block at `b`.
+    ///
+    /// # Safety
+    /// As [`waiting`].
+    pub(crate) unsafe fn put_waiting(&self, b: usize) {
+        // SAFETY: the caller's.
+        unsafe { waiting(b, &mut self.0.lock().unwrap_or_else(|e| e.into_inner())) };
+        self.1.store(true, Release);
+    }
     fn take(&self, said: &mut Vec<Said>) {
         // (Asked first: to exchange it takes the line from whoever has it, and waits for all this thread has written, before every draw.)
         if self.1.load(Relaxed) && self.1.swap(false, Acquire) {
@@ -511,6 +520,12 @@ impl Renderer {
         }
     }
 
+    /// For the report on a card that stopped at an address: what of the renderer's lies there that has addresses without memory of its own, but for the space.
+    pub(super) fn what_is(&self, va: u64) -> Option<String> {
+        let nothing = va.wrapping_sub(self.nothing.va) < self.nothing.bytes;
+        self.rays.what_is(va).or_else(|| nothing.then(|| format!("{:#x} bytes into what stands for constants and bytes nobody bound", va - self.nothing.va)))
+    }
+
     /// The engine ended a frame. What is given back by the number of frames goes on if it counts ([`super::ends`]).
     pub(crate) fn frame(&self) {
         super::card::look();
@@ -610,6 +625,19 @@ const FAR_WINDOWS: u64 = 0xa09d_cf11_2c93_45a7;
 /// flash at night). Found by BUZZARDGTA, the wait by Obuk0: an earlier port 0.9.0 (origin: NOTICE.md), GPL-3.0-or-later.
 fn waits_for_windows(pixel: Option<u64>, work: Work) -> bool {
     pixel == Some(FAR_WINDOWS) && matches!(work, Work::Indirect { .. })
+}
+
+/// The programs that make a picture on the card and pack it into blocks: the one that paints a tile of the ground, the one that puts a skin together, and
+/// the packers (BC1 fast and slow, BC3, BC5, BC7).
+const PAINTS_A_TILE: u64 = 0x7684_dd77_8f02_c82f;
+const MAKES_BLOCKS: [u64; 6] =
+    [0x829c_b781_768e_05c0, 0x542c_f11d_9113_c8ad, 0x4e29_6b18_85c3_7b29, 0x9598_8cc1_e16f_1d89, 0xa2fb_d6dd_5d79_1513, 0xba2e_a928_faff_d2b0];
+
+/// Whether a draw or dispatch waits for all in front of it because it makes blocks. Tile after tile and map after map go through the same few textures:
+/// painted, packed, copied to where they stay. The engine's own barriers do not hold these steps apart, and single blocks of one map stood in another
+/// (coloured squares on the ground, blocks in tattoos). [`Recorder::texels`] waits for what was packed. (origin: NOTICE.md)
+fn waits_for_blocks([compute, _, pixel]: [Option<u64>; 3], dispatch: bool) -> bool {
+    if dispatch { compute.is_some_and(|hash| MAKES_BLOCKS.contains(&hash)) } else { pixel == Some(PAINTS_A_TILE) }
 }
 
 /// Where a table's entry leads.
@@ -1562,7 +1590,7 @@ impl Recorder {
                 return;
             }
             let in_turn = self.program.as_ref().map_or(InTurn::No, |(_, program)| program.in_turn);
-            if in_turn.waits(&mut self.in_turn) || waits_for_windows(self.hashes()[2], work) {
+            if in_turn.waits(&mut self.in_turn) || waits_for_windows(self.hashes()[2], work) || waits_for_blocks(self.hashes(), false) {
                 self.tracker.memory();
             }
             self.emit_for_draw(&list, made);
@@ -1720,7 +1748,7 @@ impl Recorder {
                 self.write_down(pipe, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
-            if self.program.as_ref().is_some_and(|(_, program)| program.adds_up) {
+            if self.program.as_ref().is_some_and(|(_, program)| program.adds_up) || waits_for_blocks(self.hashes(), true) {
                 self.tracker.memory();
             }
             self.emit(&list);
@@ -2168,10 +2196,11 @@ impl Recorder {
                 self.fixed.blend = Some(blend);
                 list.OMSetBlendFactor(Some(&blend.map(f32::from_bits)));
             }
-            let stencil: u32 = ctx!(self, at::STENCIL);
+            // (The byte the card takes: what else is in the word may change without it.)
+            let stencil = ctx!(self, at::STENCIL, u32) & 0xff;
             if self.fixed.stencil != Some(stencil) {
                 self.fixed.stencil = Some(stencil);
-                list.OMSetStencilRef(stencil & 0xff);
+                list.OMSetStencilRef(stencil);
             }
             let bounds = r.engine.depth_bounds(self.ctx).map(f32::to_bits);
             if self.fixed.bounds != Some(bounds) {
@@ -2181,7 +2210,10 @@ impl Recorder {
             if let Work::Groups { .. } | Work::Indirect { kind: 3, .. } = work {
                 return Some(work);
             }
-            self.vertex_buffers(list);
+            // (A program that takes its corners out of buffers by itself has no use for what is bound besides.)
+            if made.plan.inputs {
+                self.vertex_buffers(list);
+            }
             let topology: u8 = ctx!(self, at::TOPOLOGY);
             let (card, work) = match (topology, work) {
                 (engine::RECTANGLES, w) => (4, rectangles(made.rectangles, w).or_else(|| why(&r, "rectangles drawn in a way we cannot"))?),
@@ -2254,14 +2286,12 @@ impl Recorder {
             }
             n += 1;
         }
-        if self.vertices != views[..n] {
+        // (What lies in places behind them is not read, and with none the list keeps what it has.)
+        if n != 0 && self.vertices != views[..n] {
             self.vertices.clear();
             self.vertices.extend_from_slice(&views[..n]);
-            // (What lies in places behind them is not read.)
-            if n != 0 {
-                // SAFETY: views on our stack.
-                unsafe { list.IASetVertexBuffers(0, Some(&views[..n])) };
-            }
+            // SAFETY: views on our stack.
+            unsafe { list.IASetVertexBuffers(0, Some(&views[..n])) };
         }
     }
 

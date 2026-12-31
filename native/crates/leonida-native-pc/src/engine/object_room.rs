@@ -10,6 +10,10 @@
 //! A second pool ends the same way, at +0x3e425da: 40,000 entries of 16 bytes, one for each thing the engine has by its name while something names it.
 //! Three players' games ended there with 40,000 of 40,000 in use, two of them with details drawn four times as far and more (of the third it is
 //! not known). It has 60,000 now (0.3 MiB more); the table beside it is made after the pool's own number. Places have 16 bits.
+//!
+//! A third one, at +0xb03e31: entries of 3,984 bytes, whose use is not known. A player's game ended there 20 seconds after its start. The engine
+//! has 550 on both consoles; at most 380 were seen in use, while a world loads, and they go again. It has 1,100 places now (2.1 MiB more). What the engine
+//! keeps beside it grows with the number in use; its number is handed on in 16 bits.
 //! `LEONIDA_NATIVE_OBJECT_ROOM=0`: the engine's own numbers.
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
@@ -25,9 +29,15 @@ const NAMED_AT: usize = 0x05DC_1020;
 const NAMED_ASKS: [u8; 5] = [0xE8, 0x1B, 0xDF, 0x30, 0xFF]; // call +0x50cef40
 const NAMED_PLACES: u32 = 60_000;
 
+/// Where the engine asks for the third pool's, and how many there are now.
+const LARGE_AT: usize = 0x05D3_F7E7;
+const LARGE_ASKS: [u8; 5] = [0xE8, 0x54, 0xF7, 0x38, 0xFF]; // call +0x50cef40
+const LARGE_PLACES: u32 = 1_100;
+
 /// Where the engine has the pools' addresses, and in a pool: how many places there are, and how many are in use.
 const POOL: usize = 0x098F_1478;
 const NAMED_POOL: usize = 0x098D_26A0;
+const LARGE_POOL: usize = 0x0800_A290;
 const COUNT: usize = 0xC;
 const USED: usize = 0x10;
 
@@ -37,6 +47,9 @@ static MOST: AtomicU32 = AtomicU32::new(0);
 static EVER: AtomicU32 = AtomicU32::new(0);
 /// Of the second pool, in all.
 static NAMED_EVER: AtomicU32 = AtomicU32::new(0);
+/// Of the third: in use at the start of the last frame, how many places there are, and the most in use in all. (The engine gives this one back when
+/// a session ends, on the thread that begins its frames: only that one looks into it.)
+static LARGE: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 
 /// How many places are in use in the pool whose address is at `pool`, and how many there are; none before the engine has made it.
 ///
@@ -66,6 +79,12 @@ pub(super) fn look() {
     if let Some((used, _)) = unsafe { used(base, NAMED_POOL) } {
         NAMED_EVER.fetch_max(used, Relaxed);
     }
+    // SAFETY: as above.
+    if let Some((used, of)) = unsafe { used(base, LARGE_POOL) } {
+        LARGE[0].store(used, Relaxed);
+        LARGE[1].store(of, Relaxed);
+        LARGE[2].fetch_max(used, Relaxed);
+    }
 }
 
 /// How full the pool is, for the log.
@@ -79,7 +98,9 @@ pub(crate) fn line() -> Option<String> {
     let most = MOST.swap(0, Relaxed).max(now);
     // SAFETY: as above.
     let named = unsafe { used(base, NAMED_POOL) }.map_or_else(String::new, |(now, of)| format!("; things by name: {now} of {of}, at most {}", NAMED_EVER.load(Relaxed).max(now)));
-    Some(format!("the world's objects there in full: {now} of {of}, at most {most} since the last line and {} in all{named}", EVER.load(Relaxed).max(most)))
+    let [large, places, ever] = [0, 1, 2].map(|n: usize| LARGE[n].load(Relaxed));
+    let large = if places == 0 { String::new() } else { format!("; entries of 3,984 bytes: {large} of {places}, at most {ever}") };
+    Some(format!("the world's objects there in full: {now} of {of}, at most {most} since the last line and {} in all{named}{large}", EVER.load(Relaxed).max(most)))
 }
 
 /// The answer instead of the question.
@@ -99,6 +120,8 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     unsafe { super::mend(base, AT, &ASKS, &says(PLACES), "room for the world's objects") }?;
     // SAFETY: as above.
     unsafe { super::mend(base, NAMED_AT, &NAMED_ASKS, &says(NAMED_PLACES), "room for things by name") }?;
+    // SAFETY: as above.
+    unsafe { super::mend(base, LARGE_AT, &LARGE_ASKS, &says(LARGE_PLACES), "room for the entries of 3,984 bytes") }?;
     BASE.store(base, Relaxed);
     Ok(())
 }
@@ -118,6 +141,10 @@ mod tests {
         const { assert!(super::NAMED_PLACES > 40_000 && super::NAMED_PLACES < 0xFFFE) };
         let by = i32::from_le_bytes(super::NAMED_ASKS[1..].try_into().unwrap());
         assert_eq!((super::NAMED_AT + 5).wrapping_add_signed(by as isize), 0x050C_EF40);
+        // The third's: its number is handed on in 16 bits.
+        const { assert!(super::LARGE_PLACES > 550 && super::LARGE_PLACES < 0xFFFF) };
+        let by = i32::from_le_bytes(super::LARGE_ASKS[1..].try_into().unwrap());
+        assert_eq!((super::LARGE_AT + 5).wrapping_add_signed(by as isize), 0x050C_EF40);
     }
 
     #[test]

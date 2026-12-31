@@ -1,5 +1,5 @@
-//! On the card: what a lamp's shadow map holds with the maps left out, and that others are drawn as ever. Each test in a
-//! process of its own, for the switch is read once.
+//! What a shadow map holds with the maps left out, and that others are drawn as ever: on Windows' software card, nobody's
+//! own is touched. Each test in a process of its own, for the switches are read once.
 
 use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList;
 
@@ -7,7 +7,7 @@ use super::*;
 use crate::barriers::title_transition;
 use crate::draw::State;
 use crate::host::host;
-use crate::resource::latetwin::device_tests::{Card, DEPTH_WRITE, READ, UNORDERED, clear, copies, held_title_of};
+use crate::resource::latetwin::device_tests::{Card, DEPTH_WRITE, READ, UNORDERED, clear, copies, held_title_with};
 use crate::resource::{HostTexture, host_copy, twin_there};
 
 const SLICES: u16 = 3;
@@ -34,10 +34,16 @@ impl Drawn {
 
     /// [`Drawn::new`], the depth test passed by the nearer pixel or by every one.
     fn of(switch: &str, outputs: &[&str], nearer_wins: bool) -> Drawn {
+        Drawn::with((SWITCH, switch), [256, 256], Some(outputs), nearer_wins)
+    }
+
+    /// [`Drawn::of`] with the switch of this name, a map of this size, and a pixel program or none.
+    fn with((name, switch): (&str, &str), size: [u32; 2], outputs: Option<&[&str]>, nearer_wins: bool) -> Drawn {
+        crate::host::ON_SOFTWARE.store(true, Relaxed);
         // SAFETY: a process of its own, ahead of all that reads it.
-        unsafe { std::env::set_var(SWITCH, switch) };
+        unsafe { std::env::set_var(name, switch) };
         assert_eq!(left_out(), switch == "0");
-        let (card, (this, held)) = (Card::new(), held_title_of(53, SLICES));
+        let (card, (this, held)) = (Card::new(), held_title_with(53, SLICES, size, 6));
         let copy = host_copy(this as This).expect("a host copy").clone();
         let list = host().unwrap().new_list().expect("a list");
         let format = crate::depth16::depth(55) as i32;
@@ -46,12 +52,14 @@ impl Drawn {
         let mut slot = Box::new([0u64; 14]);
         let handle = view_of(&mut slot, this, 1);
         let mut state = State::default();
-        state.set_pipeline(crate::pipeline::title_pipeline_of_a_pixel_program_for_test(
-            "00000000000000000000000000000001",
-            "a lamp's",
-            super::tests::container(outputs),
-            nearer_wins,
-        ));
+        const KEY: &str = "00000000000000000000000000000001";
+        state.set_pipeline(match outputs {
+            Some(outputs) => {
+                let program = super::tests::container(outputs);
+                crate::pipeline::title_pipeline_of_a_pixel_program_for_test(KEY, "a lamp's", program, nearer_wins)
+            }
+            None => crate::pipeline::title_pipeline_without_a_pixel_program_for_test(KEY, nearer_wins),
+        });
         state.set_targets(&list, &[], handle);
         Drawn { this, copy, list, card, slot, state, _title: held }
     }
@@ -125,6 +133,74 @@ fn a_barrier_of_one_slice_lights_that_slice_alone() {
     title_transition(&d.list, d.this, 2, UNORDERED, DEPTH_WRITE);
     d.moves(DEPTH_WRITE, READ);
     near(&d.slices(), [OLD, OLD, LIT]);
+}
+
+/// One of the sun's: four times as high as wide, and most of what is drawn into it has no pixel program.
+#[test]
+#[ignore = "requires a D3D12 device and its own process"]
+fn with_every_map_left_out_the_suns_is_lit_where_it_would_have_been_drawn() {
+    let mut d = Drawn::with((EVERY, "0"), [64, 256], None, true);
+    d.state.dispatch_mesh(&d.list, 5);
+    d.state.draw(&d.list, 3, 1, 0, 0);
+    d.state.draw_indexed(&d.list, 3, 1, 0, 0, 0);
+    const MESH: u32 = 10;
+    assert!(d.state.execute_indirect(&d.list, (MESH, 12, 1), 0, None), "done: nothing of it is to be recorded");
+    assert_eq!((DRAWS.load(Relaxed), DRAWN.load(Relaxed)), (4, 0));
+    assert!(said().unwrap().contains("4 draws (4 of 64x256)"), "{:?}", said());
+    d.moves(DEPTH_WRITE, READ);
+    near(&d.slices(), [OLD, LIT, OLD]);
+}
+
+#[test]
+#[ignore = "requires a D3D12 device and its own process"]
+fn with_every_map_left_out_a_lamps_is_too() {
+    let mut d = Drawn::with((EVERY, "0"), [256, 256], Some(&["SV_Depth"]), true);
+    d.state.dispatch_mesh(&d.list, 5);
+    assert_eq!(DRAWS.load(Relaxed), 1);
+    d.moves(DEPTH_WRITE, UNORDERED);
+    assert!(takes_copy(d.this as This), "and its copy");
+    d.moves(UNORDERED, READ);
+    near(&d.slices(), [LIT; 3]);
+}
+
+/// The lamps' switch leaves the sun's maps alone.
+#[test]
+#[ignore = "requires a D3D12 device and its own process"]
+fn with_the_lamps_left_out_the_suns_is_drawn() {
+    let mut d = Drawn::with((SWITCH, "0"), [64, 256], None, true);
+    d.state.dispatch_mesh(&d.list, 5);
+    assert_eq!(DRAWS.load(Relaxed), 0);
+    d.moves(DEPTH_WRITE, READ);
+    near(&d.slices(), [OLD; 3]);
+}
+
+/// What keeps the farther pixel of such a map is not left out, and is counted apart; beside a colour target it is not of
+/// that kind.
+#[test]
+#[ignore = "requires a D3D12 device and its own process"]
+fn with_every_map_left_out_a_draw_that_keeps_the_farther_pixel_is_drawn_and_counted_apart() {
+    let mut d = Drawn::with((EVERY, "0"), [64, 256], None, true);
+    d.state.set_pipeline(crate::pipeline::title_pipeline_that_keeps_the_farther_for_test("00000000000000000000000000000002"));
+    d.state.dispatch_mesh(&d.list, 5);
+    let counts = || [&DRAWS, &FARTHER, &DRAWN].map(|count| count.load(Relaxed));
+    assert_eq!(counts(), [0, 1, 0]);
+    let farther = || panic!("asked for only with no colour target");
+    assert!(!takes_draw(d.this as This, 1, || false, farther, None));
+    assert_eq!(counts(), [0, 1, 1]);
+    d.moves(DEPTH_WRITE, READ);
+    near(&d.slices(), [OLD; 3]);
+}
+
+/// A rectangle over all of a 16-bit depth is no shadow's: it is not left out, and is counted as such. (The pipelines here
+/// are refused ones: what is not left out draws nothing either, but clears nothing.)
+#[test]
+#[ignore = "requires a D3D12 device and its own process"]
+fn with_every_map_left_out_a_pass_that_takes_every_pixel_is_drawn() {
+    let mut d = Drawn::with((EVERY, "0"), [64, 256], Some(&["SV_Depth"]), false);
+    d.state.draw(&d.list, 3, 1, 0, 0);
+    assert_eq!((DRAWS.load(Relaxed), DRAWN.load(Relaxed)), (0, 1));
+    d.moves(DEPTH_WRITE, READ);
+    near(&d.slices(), [OLD; 3]);
 }
 
 /// Every slice the title sets as its target is cleared, not the first one of a list alone.

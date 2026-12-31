@@ -394,10 +394,20 @@ const UNTRACED_RAYS: [u64; 11] = [
     0x70b2_05a9_bd63_b9f0, 0xcdaa_46da_629c_a631, 0x441c_0b39_40dd_fa2d, 0x1069_ceb5_74bc_92ca, 0x3499_2f2b_65a7_89a5,
 ];
 
+/// The programs that gather the traced reflections over the frames (the opaque's with the engine's counts and without, and the water's) and keep a column of
+/// 8 pixels beside each other, since number 7: with every pixel traced they drew a dark line every 8 pixels (`by_hash/code.rs` of the converter). The
+/// first of them, `0x4a91_3b36_d8c4_f41d` by its code, has that since the pack's first number.
+const GATHERED: [u64; 3] = [0x0ffd_3b91_1e35_e7d0, 0x6547_aeee_f562_cc81, 0xcdaa_46da_629c_a631];
+
+/// The concrete of the bridges, which reads its normal maps through the twin of a sampler since number 7 (`by_hash/code.rs`).
+const CONCRETE: u64 = 0xd4f7_cbbb_f181_e452;
+
 /// The programs the converter makes otherwise with each number of the pack, the oldest first (`PACK_IS` of `apps/game/src/play.rs`, where each number says
 /// why). A pack of an earlier number has all others as they are now, and the next one takes them from it ([`Before`]): so a number may stand here only if
 /// a whole pack was held against the one before it, and nothing else had changed. `|_| true` for one that changes them all, or where nobody looked.
-/// It goes by the program, for every card: what is another on some cards alone stands in [`anew_on`].
+/// It goes by the program, for every card: what is another on some cards alone stands in [`anew_on`] and [`anew_on_this_card`].
+///
+/// A test (`tests/released.rs`) fails where the converter holds a program otherwise than in the last release and nothing here says so.
 const CHANGED: &[(u32, fn(u64) -> bool)] = &[
     (4, |h| emit::fences_its_group(h) || emit::halves_meet(h) || emit::draws_cables(h) || WAITS.contains(&h) || SKIN.contains(&h)),
     (5, |h| emit::has_thirds(h) || emit::halves_meet(h) || h == PANES || WHOLE_WAVES.contains(&h) || WIDE.contains(&h)),
@@ -407,6 +417,8 @@ const CHANGED: &[(u32, fn(u64) -> bool)] = &[
         let these = [&LIGHTS[..], &SHORT_PLACES, &CABLE_SHADOWS, &UNTRACED_RAYS];
         h == RAIN || h == WATER_RESOLVED || these.iter().any(|these| these.contains(&h))
     }),
+    // (And ours that says which pixels get a ray of the reflections: ours are put into every new pack as this version has them.)
+    (7, |h| h == CONCRETE || GATHERED.contains(&h)),
 ];
 
 /// Whether what changed since number `since` is known: every number behind it is in [`CHANGED`], and it is none of a later version.
@@ -429,6 +441,33 @@ fn anew(hash: u64, since: u32) -> bool {
 /// are translated on NVIDIA's), and come out the same, byte for byte.
 fn anew_on(card: Card, since: u32) -> bool {
     card.amd && since < 5
+}
+
+/// [`anew`] of the programs that are another on some cards alone, on the card that [`set_card`] said. With number 6 one that counts rays adds for a whole
+/// wave on Intel's cards, and 22 ask for waves of 64 lanes on those of the kind `amd-64-later`. (Asked behind every pack: [`Before::has`].)
+fn anew_on_this_card(hash: u64, since: u32) -> bool {
+    since < 6 && (emit::joins_additions(hash) || emit::whole_waves(hash))
+}
+
+/// Why who has a pack of an earlier number gets a program as it is made now ([`is_made_anew`]).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Anew {
+    /// It is one of ours on this card: every pack has those anew.
+    pub ours: bool,
+    /// It is named, for every card ([`CHANGED`]).
+    pub named: bool,
+    /// It is named for this card ([`anew_on_this_card`]).
+    pub named_here: bool,
+    /// This card's are all made anew ([`anew_on`]).
+    pub all: bool,
+}
+
+/// What is said of program `hash` for who has a pack of number `since` for `card`, the one that [`set_card`] said. (Not what `make` tells from a program's
+/// code.) For the test that holds the converter against the last release's.
+#[doc(hidden)]
+pub fn is_made_anew(hash: u64, card: Card, since: u32) -> Anew {
+    Anew { ours: ours::has(hash), named: anew(hash, since), named_here: anew_on_this_card(hash, since), all: anew_on(card, since) }
 }
 
 /// Programs of the lit fog that the pack `amd-64-later` has without the fast floats (`emit::fog_exact`), which suppose that no number is infinite or
@@ -961,7 +1000,7 @@ impl Before {
     /// Program `hash` as it stands there, if it is whole and would come out the same.
     fn has(&self, hash: u64) -> Option<Vec<Made>> {
         // (Ours are only copied: always as this version has them.)
-        let there = whole_of(|stage| self.list.get(&(hash, stage)).copied()).filter(|_| !ours::has(hash) && !anew(hash, self.since))?;
+        let there = whole_of(|stage| self.list.get(&(hash, stage)).copied()).filter(|_| !ours::has(hash) && !anew(hash, self.since) && !anew_on_this_card(hash, self.since))?;
         there.into_iter().map(|(stage, entry)| self.one(hash, stage, entry)).collect()
     }
 
@@ -1520,6 +1559,7 @@ mod tests {
         assert!(WIDE.into_iter().all(|h| anew(h, 4) && !anew(h, 5)));
         assert!(SHORT_PLACES.into_iter().all(|h| anew(h, 5) && !anew(h, 6)));
         assert!(LIGHTS.into_iter().all(|h| anew(h, 5) && !anew(h, 6) && ours::has_for(h, true, true)));
+        assert!(GATHERED.into_iter().chain([CONCRETE]).all(|h| anew(h, 6) && !anew(h, 7)));
     }
 
     /// The converter's two lists of programs that ask whether a ray was traced, and what is said of them here: the same programs.
@@ -1529,7 +1569,7 @@ mod tests {
         let here: HashSet<u64> = UNTRACED_RAYS.into_iter().chain([WATER_RESOLVED]).collect();
         let other: Vec<String> = listed.symmetric_difference(&here).map(|h| format!("{h:016x}")).collect();
         assert!(other.is_empty(), "{other:?}: in one of the lists alone. Name them in CHANGED, with another number if this one is out already");
-        assert!(here.into_iter().all(|h| anew(h, 5) && !anew(h, 6)));
+        assert!(here.into_iter().all(|h| anew(h, 5) && anew(h, 6) == GATHERED.contains(&h)));
     }
 
     #[test]

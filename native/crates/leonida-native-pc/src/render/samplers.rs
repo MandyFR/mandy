@@ -34,20 +34,42 @@ impl Samplers {
 
     /// What the engine keeps for the sampler it describes. `None`: there is no room for another one.
     pub(super) fn record(&self, described: &[u32; 27]) -> Option<Record> {
-        let d = sharpened(plain(described), self.finer);
+        let as_it_is = sharpened(plain(described), self.finer);
         let d = match (self.bias)() {
-            Some(bias) => moved(d, bias),
-            None => for_its_upscaler(d, f32::from_bits(described[12])),
+            Some(bias) => moved(as_it_is, bias),
+            None => for_its_upscaler(as_it_is, f32::from_bits(described[12])),
         };
-        // SAFETY: 52 bytes of numbers.
-        let words = unsafe { (&raw const d).cast::<Desc>().read() };
-        Some([TAG, self.numbers.number(&words)?.into(), 0, 0])
+        let number = |d: &D3D12_SAMPLER_DESC| {
+            // SAFETY: 52 bytes of numbers.
+            let words = unsafe { (&raw const *d).cast::<Desc>().read() };
+            self.numbers.number(&words).map(u32::from)
+        };
+        let own = number(&d)?;
+        // (Without room for the twin the sampler is its own.)
+        let twin = if twins() { number(&as_it_is).unwrap_or(own) } else { own };
+        Some([TAG, own, twin, 0])
     }
 
     /// What a record says.
     pub(super) fn read(&self, r: &Record) -> Option<&Desc> {
         (r[0] == TAG).then(|| self.numbers.at(r[1] as usize)).flatten()
     }
+
+    /// The twin of the sampler a record says: the same, but nothing is added to its level for an upscaler, the engine's or ours ([`TWINS`]).
+    pub(super) fn twin(&self, r: &Record) -> Option<&Desc> {
+        (r[0] == TAG).then(|| self.numbers.at(r[2] as usize)).flatten()
+    }
+}
+
+/// So many places behind each of the title's samplers lies its twin. The concrete of the bridges (`d4f7cbbbf181e452`) reads the normal maps of its four layers through
+/// it, as the converter has it do (`by_hash/code.rs`): the grooves in there are a few texels wide, and read for a larger picture than the one drawn they alias at a low
+/// angle. Headlights make rings of that which no upscaler averages away. (As the usual engine has it, `LEONIDA_ROAD_NORMALS`.)
+pub(super) const TWINS: u32 = 1024;
+
+/// `LEONIDA_NATIVE_ROAD_NORMALS=0`: the twins are the samplers themselves.
+fn twins() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_NATIVE_ROAD_NORMALS").map_or(true, |v| !matches!(v.trim(), "0" | "off" | "false" | "no")))
 }
 
 /// The player leaves surfaces seen at a slant to be read finer than the engine asks (`anisotropic_16`).
@@ -89,15 +111,18 @@ fn in_programs(texels: u32, var: impl Fn(&str) -> Option<String>) -> bool {
 }
 
 /// What the player wants added to the level of every sampler of surfaces, the bits of it ([`leonida_native_game::settings::Target::MipBias`]).
-static BIAS: AtomicU32 = AtomicU32::new(0);
+static BIAS: AtomicU32 = AtomicU32::new(NOBODY);
+/// Nobody chose (the bits of no number).
+const NOBODY: u32 = u32::MAX;
 
 /// Counts for the samplers the engine makes from then on, which it does as it starts.
 pub(crate) fn set_bias(bias: Option<f64>) {
-    BIAS.store((bias.unwrap_or(0.0) as f32).to_bits(), Relaxed);
+    BIAS.store(bias.map_or(NOBODY, |bias| (bias as f32).to_bits()), Relaxed);
 }
 
 fn bias() -> Option<f32> {
-    let wanted = f32::from_bits(BIAS.load(Relaxed));
+    let chosen = Some(BIAS.load(Relaxed)).filter(|&bits| bits != NOBODY).map(f32::from_bits);
+    let wanted = wanted(chosen, super::upscaler::by_dlss().is_some_and(super::dlss::keeps_grain));
     if wanted == 0.0 {
         return None;
     }
@@ -106,6 +131,12 @@ fn bias() -> Option<f32> {
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| tracing::info!("PC renderer: {added:+.3} is added to the level of textures (part of the output that is drawn: {part:?})"));
     Some(added)
+}
+
+/// The player's; where nobody chose, textures in full, but a level less for the models of DLSS that keep their grain (`grainy`): under headlights at night
+/// a road then had 31 and 57 % fewer single bright points with model K in two views, and as many with M (RTX 4070 Laptop, 1440p, Quality).
+fn wanted(chosen: Option<f32>, grainy: bool) -> f32 {
+    chosen.unwrap_or(if grainy { MIP_AUTO_SOFT as f32 } else { 0.0 })
 }
 
 /// `part`: how much of the output's width is drawn for an upscaler of ours. The scene has fewer pixels than the screen then, and textures would be read
@@ -256,6 +287,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn by_itself_a_model_that_keeps_grain_gets_softer_textures() {
+        let soft = MIP_AUTO_SOFT as f32;
+        assert_eq!([wanted(None, false), wanted(None, true)], [0.0, soft]);
+        for grainy in [false, true] {
+            assert_eq!([0.0, soft, -1.5].map(|chosen| wanted(Some(chosen), grainy)), [0.0, soft, -1.5], "what the player chose stays");
+        }
+    }
+
     /// Without it the glass of a window was solid to every ray (its texture is 1024 texels wide, of which 128 are loaded).
     #[test]
     fn what_the_engine_adds_for_its_upscaler_is_kept_unless_the_player_chose() {
@@ -271,6 +311,24 @@ mod tests {
         assert_eq!(level(-9.0, || None), -2.5, "no more than the console's card can");
         assert_eq!(level(-1.75, || Some(-1.0)), -1.5, "the player's stands in its place, not on top");
         assert_eq!(level(-1.75, || Some(added(MIP_NONE as f32, Some(0.5)))), -0.5, "neither");
+    }
+
+    #[test]
+    fn a_twin_has_nothing_added_for_an_upscaler() {
+        for bias in [|| None, || Some(-1.0)] as [fn() -> Option<f32>; 2] {
+            let all = Samplers { numbers: Numbers::new(2), finer: (16, true), bias };
+            let mut w = described([1, 1, 2], 0, 0);
+            w[12] = (-1.75f32).to_bits();
+            let record = all.record(&w).unwrap();
+            let [own, twin]: [D3D12_SAMPLER_DESC; 2] = [all.read(&record), all.twin(&record)].map(|d| as_desc(d.unwrap()));
+            assert_eq!(twin.MipLODBias, -0.5, "the engine's first number stays");
+            assert!(own.MipLODBias < -1.0);
+            assert_eq!(format!("{:?}", D3D12_SAMPLER_DESC { MipLODBias: own.MipLODBias, ..twin }), format!("{own:?}"));
+            // (One nothing is added to is its own twin.)
+            let one = Samplers { numbers: Numbers::new(1), finer: (16, true), bias: || None };
+            let record = one.record(&described([1, 1, 2], 0, 0)).unwrap();
+            assert_eq!(record[1], record[2]);
+        }
     }
 
     #[test]

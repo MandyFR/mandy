@@ -96,6 +96,7 @@ mod translate;
 mod virage;
 #[cfg(windows)]
 mod warm;
+mod water_clock;
 mod water_order;
 mod weather;
 mod wide;

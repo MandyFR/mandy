@@ -8,6 +8,9 @@
 //!
 //! What a driver takes for itself goes by what it is asked to keep. So command allocators, lists, pipelines and descriptor heaps are counted too, as
 //! numbers: nobody but the driver knows their bytes.
+//!
+//! Where the card has a buffer that is counted is kept as well, as long as it is there: for the report on a card that stopped at an address ([`what_is`]).
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, PoisonError};
@@ -92,6 +95,71 @@ const FOR_THE_CARD: [(Kind, &str); 8] = [
     (Kind::Window, "the window's pictures"),
 ];
 
+/// What the log calls a kind.
+fn name(kind: Kind) -> &'static str {
+    BESIDE.iter().chain(&FOR_THE_CARD).find(|(of, _)| *of == kind).map_or("something of ours", |(_, name)| name)
+}
+
+/// Buffers by the address the card has them at: their bytes, what they are, and the number of the [`Tag`] that says so. (None lies inside another: whoever looks takes
+/// the nearest that begins below. Buffers over parts of the title's memory are the space's to know.)
+struct Places(Mutex<BTreeMap<u64, (u64, Kind, u64)>>);
+
+impl Places {
+    const fn new() -> Places {
+        Places(Mutex::new(BTreeMap::new()))
+    }
+
+    // (Nothing of Direct3D's is ever called with this lock held. So whoever frees an object may wait for it, whatever locks of Direct3D's that one has.)
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, (u64, Kind, u64)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn put(&self, at: u64, bytes: u64, kind: Kind, tag: u64) {
+        self.lock().insert(at, (bytes, kind, tag));
+    }
+
+    /// What `tag` said is over. (Another may be at that address by now, or the same buffer is called something else.)
+    fn gone(&self, at: u64, tag: u64) {
+        let mut all = self.lock();
+        if all.get(&at).is_some_and(|its| its.2 == tag) {
+            all.remove(&at);
+        }
+    }
+
+    /// (Nobody waits for long: this is asked when everything has stopped, perhaps with somebody in here. That nobody could look says [`Self::nearest_below`].)
+    fn what_is(&self, va: u64) -> Option<String> {
+        let all = super::stood::soon(&self.0)?;
+        let (at, (bytes, kind, _)) = all.range(..=va).next_back()?;
+        let into = va - at;
+        (into < *bytes).then(|| format!("{into:#x} bytes into a buffer of {bytes:#x}: {}", name(*kind)))
+    }
+
+    /// How far behind the end of the nearest one below it an address lies, and what that is; or why nobody could look.
+    fn nearest_below(&self, va: u64) -> Result<Option<(u64, String)>, &'static str> {
+        let all = super::stood::soon(&self.0).ok_or("it was not looked for among our own buffers, for another thread has the books of them")?;
+        let ends = all.iter().filter_map(|(at, (bytes, kind, _))| Some((va.checked_sub(at + bytes)?, *bytes, *kind)));
+        Ok(ends.min_by_key(|(far, ..)| *far).map(|(far, bytes, kind)| (far, format!("a buffer of {bytes:#x}: {}", name(kind)))))
+    }
+}
+
+/// Where the card has an object, if that is a buffer: nobody is told where a texture lies.
+fn place_of(object: &impl Interface) -> Option<u64> {
+    let buffer = object.cast::<ID3D12Resource>().ok()?;
+    // SAFETY: plain questions of a live object.
+    unsafe { (buffer.GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER).then(|| buffer.GetGPUVirtualAddress()) }.filter(|&at| at != 0)
+}
+
+/// What buffer of ours lies at one of the card's addresses. (Not here: buffers of addresses that get their memory later, [`super::space`] and [`super::field`] know
+/// those; and textures.)
+pub(crate) fn what_is(va: u64) -> Option<String> {
+    books().places.what_is(va)
+}
+
+/// Which of those buffers ends nearest below an address that nobody knows, and how far below it: for a read past the end of one.
+pub(crate) fn nearest_below(va: u64) -> Result<Option<(u64, String)>, &'static str> {
+    books().places.nearest_below(va)
+}
+
 /// What hangs on an object that is counted, by [`TAG`]. An object has one: the next takes its place.
 #[interface("8f0c6a3e-52d1-4b7e-9a64-c1f3e07d2b95")]
 unsafe trait ITag: IUnknown {}
@@ -103,14 +171,20 @@ struct Tag {
     books: &'static Books,
     kind: Kind,
     what: [u64; 3],
+    /// Where the card has it, if anybody may ask, and the number of this.
+    at: Option<u64>,
+    number: u64,
 }
 
 impl ITag_Impl for Tag_Impl {}
 
 impl Drop for Tag {
     fn drop(&mut self) {
-        // (On whatever thread the object went, perhaps with a lock of Direct3D's held: nothing else is done here.)
+        // (On whatever thread the object went, perhaps with a lock of Direct3D's held: nothing is done here that could wait for one, [`Places::lock`].)
         self.books.there[self.kind as usize].iter().zip(self.what).for_each(|(n, less)| _ = n.fetch_sub(less, Relaxed));
+        if let Some(at) = self.at {
+            self.books.places.gone(at, self.number);
+        }
     }
 }
 
@@ -119,6 +193,9 @@ pub(crate) struct Books {
     there: [[AtomicU64; 3]; KINDS],
     /// Things that did not take a [`Tag`]: they are counted nowhere.
     refused: AtomicU64,
+    places: Places,
+    /// How many tags there were.
+    tags: AtomicU64,
 }
 
 static OURS: Books = Books::new();
@@ -138,14 +215,22 @@ impl Kind {
 
 impl Books {
     pub(super) const fn new() -> Books {
-        Books { there: [const { [const { AtomicU64::new(0) }; 3] }; KINDS], refused: AtomicU64::new(0) }
+        Books { there: [const { [const { AtomicU64::new(0) }; 3] }; KINDS], refused: AtomicU64::new(0), places: Places::new(), tags: AtomicU64::new(0) }
     }
 
     /// `object`, with so many bytes and descriptors, is one of a kind until it goes.
     fn counted(&'static self, kind: Kind, object: &impl Interface, bytes: u64, descriptors: u64) {
-        let what = [1, bytes, descriptors];
+        self.hangs(kind, object, [1, bytes, descriptors], bytes);
+    }
+
+    /// `what` counts until `object` goes, and where the card has its `bytes` is known as long, if it is a buffer.
+    fn hangs(&'static self, kind: Kind, object: &impl Interface, what: [u64; 3], bytes: u64) {
         self.there[kind as usize].iter().zip(what).for_each(|(n, more)| _ = n.fetch_add(more, Relaxed));
-        let tag: IUnknown = Tag { books: self, kind, what }.into();
+        let (at, number) = (if bytes == 0 { None } else { place_of(object) }, self.tags.fetch_add(1, Relaxed));
+        if let Some(at) = at {
+            self.places.put(at, bytes, kind, number);
+        }
+        let tag: IUnknown = Tag { books: self, kind, what, at, number }.into();
         // SAFETY: a live object, and one of ours it holds from here on. The reference that one was made with goes back once: what is said then is how
         // many others hold it. (If nobody does, for the object did not take it, it is gone now and nothing is counted.)
         let held = unsafe {
@@ -198,6 +283,11 @@ fn mib(bytes: u64) -> u64 {
 /// `object` is one of these until it goes, with so many bytes. Once more: it is that instead.
 pub(crate) fn counted(kind: Kind, object: &impl Interface, bytes: u64) {
     books().counted(kind, object, bytes.next_multiple_of(PAGE), 0);
+}
+
+/// `buffer` lies in a heap that is counted itself: only where the card has it is kept ([`what_is`]).
+pub(crate) fn lies(kind: Kind, buffer: &ID3D12Resource, bytes: u64) {
+    books().hangs(kind, buffer, [0; 3], bytes);
 }
 
 /// `object` is put out of the card's reach (`Evict`): Windows does not count it, and nor do we until somebody calls it something again.
@@ -347,7 +437,7 @@ fn said_of_the_card(told: Told, books: &Books) -> String {
 
 /// What lies beside the card and what is on it, for the log.
 pub(super) fn lines() -> [String; 2] {
-    lines_of(
+    let mut lines = lines_of(
         Told {
             memory: card::memory(),
             moved: super::strayed::bytes(),
@@ -356,7 +446,11 @@ pub(super) fn lines() -> [String; 2] {
             free_for_textures: super::handles::files().map_or(0, |files| files.memory().1),
         },
         books(),
-    )
+    );
+    if let Some([given, refused]) = super::drivers_own::pieces() {
+        let _ = write!(lines[1], ". Of the driver's own, {given} pieces are to stay there, {refused} were refused that");
+    }
+    lines
 }
 
 /// The same with these numbers.

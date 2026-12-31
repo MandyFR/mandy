@@ -561,6 +561,34 @@ fn a_draw_waits_for_another_threads_pipeline_but_not_for_long() {
 }
 
 #[test]
+fn whatever_makes_blocks_waits_unasked() {
+    let of = |compute, pixel| [compute, None, pixel];
+    assert!(waits_for_blocks(of(None, Some(0x7684_dd77_8f02_c82f)), false) && !waits_for_blocks(of(None, Some(0x52)), false));
+    assert!(waits_for_blocks(of(Some(0x542c_f11d_9113_c8ad), None), true) && !waits_for_blocks(of(Some(0x54), None), true));
+    // (A context keeps the names of the last program of the other kind.)
+    assert!(!waits_for_blocks(of(Some(0x542c_f11d_9113_c8ad), Some(0x52)), false) && !waits_for_blocks(of(None, None), true));
+}
+
+/// A copy out of a texture shaders write waits for them, also where the engine has no barrier in between; one out of any other does not.
+#[test]
+fn a_copy_waits_for_the_shaders_that_wrote_its_source() {
+    let Some(mut d) = Desk::new("copy_waits", &[], &[]) else { return };
+    let (to, ..) = d.texture(28, 0, 1, false, 0x9_0000_0000);
+    let (written, ..) = d.texture(28, crate::render::textures::UNORDERED, 1, false, 0);
+    let (plain, ..) = d.texture(28, 0, 1, false, 0x9_0010_0000);
+    for (from, waits) in [(written, 1), (plain, 0), (written, 1)] {
+        let (to, from) = (d.end(0, to, [0; 2], [0; 6], 0), d.end(0, from, [0; 2], [0; 6], 0));
+        // Once so that all three are known, and then with nothing left to wait for.
+        d.copy(to, from);
+        let list = d.rec.list();
+        d.rec.tracker.emit(&list);
+        let before = d.rec.tracker.counts.emitted;
+        d.copy(to, from);
+        assert_eq!(d.rec.tracker.counts.emitted - before, waits);
+    }
+}
+
+#[test]
 fn only_the_far_windows_wait_unasked() {
     let indirect = Work::Indirect { kind: 0, address: HIGH };
     assert!(waits_for_windows(Some(0xa09d_cf11_2c93_45a7), indirect));
@@ -1290,7 +1318,7 @@ fn a_plain_table_word_reuses_the_cell_view_and_rejects_a_stale_one() {
     let second = shown(&mut d, piece + 0x200, [444, 555, 666]) as u64;
     // A table put together for the draw, with no numbered or halved entries: `words` takes its plain loop.
     d.rec.tables[1][0] = Table { run: NONE, cells: vec![Cell { record: first, known: false, ..EMPTY }], stamp: 1, ..Default::default() };
-    let plan = Plan { slot_entries: Vec::new(), slot_ranges: Vec::new(), system: None, stages: Vec::new(), dwords: 0 };
+    let plan = Plan { slot_entries: Vec::new(), slot_ranges: Vec::new(), system: None, stages: Vec::new(), dwords: 0, inputs: false };
     let stage = StagePlan {
         stage: super::super::desc::Stage::Compute,
         words: None,
@@ -2349,6 +2377,9 @@ fn a_vertex_buffer_without_memory_has_no_bytes() {
     unsafe {
         assert!(d.rec.begin());
         let list = d.rec.list();
+        d.rec.vertex_buffers(&list);
+        // (With none bound the list keeps the ones it has, and so do the books.)
+        d.set(at::VERTEX_COUNT, 0u32);
         d.rec.vertex_buffers(&list);
     }
     let views: Vec<_> = d.rec.vertices.iter().map(|v| (v.BufferLocation, v.SizeInBytes, v.StrideInBytes)).collect();
