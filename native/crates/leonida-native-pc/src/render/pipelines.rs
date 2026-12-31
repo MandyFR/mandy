@@ -3637,29 +3637,37 @@ pub(crate) mod tests {
         went.print(began);
     }
 
-    /// The mesh pipelines, one of each set of programs, made one after the other, each with the second it began and ended (UTC, since 1970). On a Mac
+    /// The pipelines of one stage, one of each set of programs, made one after the other, each with the second it began and ended (UTC, since 1970). On a Mac
     /// the card takes every one of them: that Metal made nothing of it only its log says, by the time. One at a time, so that a line there is of one
-    /// pipeline. `LEONIDA_NATIVE_PART=2/10` as above; `LEONIDA_NATIVE_ONLY=<hash>,<hash>`: those with one of these programs.
+    /// pipeline. `LEONIDA_NATIVE_STAGE=compute`, `pixel` or `vertex`: one with each such program, else those with a mesh program, each with its pixel
+    /// programs. `LEONIDA_NATIVE_PART=2/10` as above; `LEONIDA_NATIVE_ONLY=<hash>,<hash>`: those with one of these programs.
     #[test]
     #[ignore = "needs the card, the pack and the list of the game's pipelines; for a Mac"]
-    fn the_mesh_pipelines_one_at_a_time() {
+    fn the_pipelines_of_a_stage_one_at_a_time() {
         let asked = |name: &str| std::env::var(name).unwrap_or_default();
         let (part, of) = asked("LEONIDA_NATIVE_PART").split_once('/').map_or((1, 1), |(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()));
         let only: Vec<u64> = asked("LEONIDA_NATIVE_ONLY").split(',').filter(|h| !h.is_empty()).map(|h| u64::from_str_radix(h, 16).unwrap()).collect();
+        let stage = asked("LEONIDA_NATIVE_STAGE");
+        let of_the_stage = |p: &Pipeline| match stage.as_str() {
+            "compute" => p.compute.map(|h| (h, None)),
+            "pixel" => p.pixel.map(|h| (h, None)),
+            "vertex" => p.vertex.map(|h| (h, None)),
+            _ => p.mesh.map(|h| (h, p.pixel)),
+        };
         let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
         let device = chosen_device(false);
         let pack = Arc::new(Pack::open(&real()).unwrap());
         let pipelines = Pipelines::new(&device, pack.clone(), 0).unwrap();
         let all = created::pipelines(&created::real()).unwrap();
-        let mut pairs = std::collections::BTreeSet::new();
+        let mut sets = std::collections::BTreeSet::new();
         let these: Vec<&Pipeline> = all
             .iter()
-            .filter(|p| p.mesh.is_some() && (only.is_empty() || [p.mesh, p.pixel].iter().flatten().any(|h| only.contains(h))))
-            .filter(|p| pairs.insert((p.mesh, p.pixel)))
+            .filter(|p| only.is_empty() || [p.compute, p.mesh, p.vertex, p.pixel].iter().flatten().any(|h| only.contains(h)))
+            .filter(|p| of_the_stage(p).is_some_and(|set| sets.insert(set)))
             .skip(part - 1)
             .step_by(of)
             .collect();
-        println!("part {part} of {of}: {} mesh pipelines", these.len());
+        println!("part {part} of {of}: {} pipelines", these.len());
         for p in &these {
             let made = pipelines.shared.recipe(p, false).and_then(|(_, recipe)| {
                 let (first, pixel) = recipe.programs.code(&pack)?;
@@ -3667,10 +3675,10 @@ pub(crate) mod tests {
                 let state = recipe.make_of(&pipelines.shared.device, &first, pixel.as_deref(), None);
                 Ok((began, now(), first.len(), pixel.as_deref().map_or(0, <[u8]>::len), state.err()))
             });
-            let (mesh, pixel) = (p.mesh.unwrap(), p.pixel.unwrap_or(0));
+            let (before, pixel) = (p.compute.or(p.mesh).or(p.vertex).unwrap_or(0), p.pixel.unwrap_or(0));
             match made {
-                Ok((began, ended, first, second, why)) => println!("one {began:.3} {ended:.3} {mesh:016x} {pixel:016x} {first} {second} {}", why.unwrap_or_default()),
-                Err(why) => println!("none {mesh:016x} {pixel:016x} {why}"),
+                Ok((began, ended, first, second, why)) => println!("one {began:.3} {ended:.3} {before:016x} {pixel:016x} {first} {second} {}", why.unwrap_or_default()),
+                Err(why) => println!("none {before:016x} {pixel:016x} {why}"),
             }
         }
         assert!(!these.is_empty());
