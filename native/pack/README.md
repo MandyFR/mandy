@@ -148,6 +148,20 @@ them over into `render.more.bin` beside the packs and converts them within secon
 4. A program that fails is written down with its reason (`render.pack.missing.txt`) and left out; the rest goes on. Only a fault of the disk ends it.
 
 What is made stays in the step's folder with a row for each program and a digest, so a stopped start goes on behind the last whole program.
+
+**A pack goes on from the one before it.** Who had a pack keeps every program that `CHANGED` (`crates/leonida-native-pack/src/lib.rs`) does not name for a
+number since, so a program that comes out otherwise and is not named there stays the old one, for good. A test of that crate (`tests/released.rs`) holds
+the converter's source, without comments and tests, against that of the last release, which it has from git (the newest `v` tag; on the release's own
+commit the one before): it fails, with their numbers, for programs that a table of the converter names by number and holds otherwise, or of which ours was
+taken away, and that are not named. It translates nothing, for it has no program of the game. Which programs a change of the converter's code alters it
+cannot tell: whoever changes it holds two packs against each other for each kind of card, and says so in `kept/looked_at.txt`, as the test tells. For which
+kinds of card something is switched on or off, or some made-up programs come out otherwise, the test says. A changed text of ours (`shaders/replace`) needs
+another number of the packs and no name. Nothing has to be done at a release. Where git does not have the last release (a copy without git, a clone without
+tags) it says that it could not look, and does not fail.
+
+Which programs, and on which kinds of card, the packs' number makes anew so far for who has the last release's:
+`cargo test -p leonida-native-pack --test released what_the_number -- --ignored`, in `native`.
+
 The converter makes different programs for NVIDIA, AMD and others and for the most lanes of a wave, so a pack is for one kind of card
 (`nvidia-32`, `amd-64-rdna2`, `amd-64-rdna3`, `amd-64-later`, `intel-32`, `other-32`), and is made again when another is put in.
 
