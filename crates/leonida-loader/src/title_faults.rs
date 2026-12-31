@@ -126,6 +126,11 @@ const fn legs(at: usize, code: &'static [(usize, Code)]) -> Place {
     }
 }
 
+/// A read of the part with a vehicle's items, which the title's lookup gives from 0x10 on: without one it gives 0x10.
+const fn items(at: usize, field: u64, code: &'static [(usize, Code)], what: &'static str) -> Place {
+    Place { name: "dirt", at, fault: Fault::Reads { register: rax, holds: 0x10, field }, answer: Answer::Instead(&ZEROS), code, what }
+}
+
 /// Whether the parent in `rsi` has room for the object in `rdi` from its first matrix on: for this one frame its parts
 /// then stand in a neighbour's place.
 fn parent_has_room(ctx: &CONTEXT) -> bool {
@@ -175,7 +180,7 @@ fn context_free(ctx: &CONTEXT) -> bool {
         && u64::from_le_bytes(head) & 0xffff_ffff != NONE_FREE
 }
 
-static PLACES: [Place; 31] = [
+static PLACES: [Place; 34] = [
     // The kind of a streamed object: three tables are asked for its number, and only the first two answers are tested.
     // Met at the end of the loading, on some PCs at every start. The caller asks a table with the kind; 255 is the one
     // number that table answers "none" for, and the caller then leaves by its own way out. (But for one caller.)
@@ -447,6 +452,31 @@ static PLACES: [Place; 31] = [
         ],
         what: "a thread came to help with moving bodies when that work was over and gone: it leaves again",
     },
+    // The dirt on a vehicle. How it lies is left to chance, which begins at a number of the part with the vehicle's items,
+    // and whether the vehicle gets any is asked of what that part names. The title reads both without a look whether there
+    // is such a part. (A caller of it does look, for a use of its own, and goes on to here without one.) With 0 chance
+    // begins at 1, which is what the title makes of a 0 there, and the title takes its own way for a vehicle that gets no
+    // dirt: once as the dirt is made, and once as it is put on, right after. None of the three uses the register again.
+    // (A vehicle that has the part is asked for it a second time. Should it be gone by then, 0 is no answer, for the title
+    // reads through what it finds there: that stays a crash.)
+    items(
+        0x96_79b9,
+        0x1c,
+        &[(0x96_79b4, Code::new(21, 0x09d5_af8a_5123_2581))],
+        "a vehicle had not the part with its items as its dirt was made: chance begins at 0",
+    ),
+    items(
+        0x96_7af3,
+        0x10,
+        &[(0x96_7aee, Code::new(12, 0xc4ae_8afa_a933_2d19))],
+        "a vehicle had not the part with its items as its dirt was made: it gets none",
+    ),
+    items(
+        0x96_7c4e,
+        0x10,
+        &[(0x96_7c49, Code::new(12, 0x42f9_3310_7095_5756))],
+        "a vehicle had not the part with its items as dirt was put on it: it gets none",
+    ),
 ];
 
 /// Where the known image is, 0 without it or with the guard off.
@@ -794,6 +824,27 @@ mod tests {
         assert_eq!(unsafe { *((record + 0x1a) as *const u8) } & 0x20, 0);
     }
 
+    /// A vehicle without the part with its items: the reads are 0x10 behind nothing, and find 0. Behind 0 itself, or in other
+    /// code, they are another fault.
+    #[test]
+    fn a_vehicle_without_its_items_has_no_seed_and_gets_no_dirt() {
+        for (at, field) in [(0x96_79b9, 0x1c), (0x96_7af3, 0x10), (0x96_7c4e, 0x10)] {
+            let place = place(at);
+            let asked = |holds: u64, address: u64, stands: fn(usize, &Code) -> bool| {
+                let (mut fault, mut ctx) = faulting(place);
+                (ctx.Rax, fault.ExceptionInformation[1]) = (holds, address as usize);
+                let goes = answer(place, BASE_AT, &fault, &mut ctx, stands);
+                assert_eq!(ctx.Rip, (BASE_AT + at) as u64, "the same read again, or none");
+                assert_eq!(ctx.Rax, if goes { ZEROS.0.as_ptr() as u64 } else { holds });
+                goes
+            };
+            assert!(asked(0x10, 0x10 + field, there), "{at:#x}");
+            assert!(field as usize + 8 <= size_of::<Bytes>(), "{at:#x}: as far as there are zeros");
+            assert!(!asked(0, field, there) && !asked(0, 0x10 + field, there), "{at:#x}: nothing itself");
+            assert!(!asked(0x10, 0x10 + field, |_, _| false), "{at:#x}: other code");
+        }
+    }
+
     /// The list of contacts is gone: the two that ask for the ground answer no, the search its first place.
     #[test]
     fn a_character_without_contacts_stands_on_nothing() {
@@ -1054,6 +1105,41 @@ mod tests {
         }
     }
 
+    /// Runs the test that asks once more in a process of its own, as the handler stays, and is true there.
+    fn alone() -> bool {
+        const CHILD: &str = "LEONIDA_TEST_FAULT_GUARD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap(), "--test-threads=1", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&child.stdout).into_owned();
+        assert!(child.status.success() && said.contains("went on"), "{said}{}", String::from_utf8_lossy(&child.stderr));
+        false
+    }
+
+    /// Room for an image of which the pages with `parts` (where, how many bytes) alone are there, the title's own in them.
+    fn image_of(file: &[u8], parts: &[(usize, usize)]) -> usize {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc,
+        };
+        // SAFETY: the pages are committed right before they are written, and are nobody else's.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 0x620_0000, MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert_ne!(base, 0);
+            for &(at, length) in parts {
+                let page = (base + at) & !0xfff;
+                assert!(!VirtualAlloc(page as *const _, 0x2000, MEM_COMMIT, PAGE_EXECUTE_READWRITE).is_null());
+                let there = in_file(file, at, length).unwrap();
+                std::ptr::copy_nonoverlapping(there.as_ptr(), (base + at) as *mut u8, length);
+            }
+            base
+        }
+    }
+
     /// Goes to `at` with nothing in `rax`, as the lookup does after its last question; its own end takes the stack back
     /// and returns.
     #[unsafe(naked)]
@@ -1062,41 +1148,93 @@ mod tests {
     }
 
     /// The title's own lookup of a kind, from the player's copy, really reads through nothing and really goes on,
-    /// through the handler the game runs with. In a process of its own, as the handler stays.
+    /// through the handler the game runs with.
     #[test]
     fn the_title_s_own_lookup_goes_on_through_the_handler() {
-        const CHILD: &str = "LEONIDA_TEST_FAULT_GUARD";
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc,
-        };
         let Some(file) = player_copy() else { return };
-        if std::env::var_os(CHILD).is_none() {
-            let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", std::thread::current().name().unwrap(), "--test-threads=1", "--nocapture"])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            let said = String::from_utf8_lossy(&child.stdout).into_owned();
-            assert!(child.status.success() && said.contains("went on"), "{said}{}", String::from_utf8_lossy(&child.stderr));
+        if !alone() {
             return;
         }
-        // SAFETY: room for an image of which the pages with this place alone are there; the title's code in them.
-        let base = unsafe {
-            let base = VirtualAlloc(std::ptr::null(), 0x600_0000, MEM_RESERVE, PAGE_READWRITE) as usize;
-            assert_ne!(base, 0);
-            for (at, code) in place(0x56_edab).code {
-                let page = (base + at) & !0xfff;
-                assert!(!VirtualAlloc(page as *const _, 0x2000, MEM_COMMIT, PAGE_EXECUTE_READWRITE).is_null());
-                let there = in_file(&file, *at, code.length()).unwrap();
-                std::ptr::copy_nonoverlapping(there.as_ptr(), (base + at) as *mut u8, there.len());
-            }
-            base
-        };
+        let parts: Vec<_> = place(0x56_edab).code.iter().map(|(at, code)| (*at, code.length())).collect();
+        let base = image_of(&file, &parts);
         crate::crash::report_crashes();
         assert!(enable_title_faults(crate::hooks::BUILD_1_0_2_1, base, "").0);
         assert_eq!((kind_from(base + 0x56_edab), kind_from(base + 0x56_edab)), (0xff, 0xff), "none");
         assert!(title_fault_notice().is_some_and(|said| said.contains("(kind, title+0x56edab, 2 times)")));
         assert!(title_fault_notice().is_none(), "nothing new");
+        println!("went on");
+    }
+
+    /// So do the title's own functions that make a vehicle's dirt and put it on, for something that has no items: its
+    /// number is none of a vehicle's, for which the title's lookups find nothing.
+    #[test]
+    fn the_title_s_own_dirt_goes_on_through_the_handler() {
+        #[repr(C, align(16))]
+        struct Part([u32; 0x100]);
+        type Make = extern "system" fn(*mut Part, *const Part, u8, *mut Part);
+        type PutOn = extern "system" fn(*mut Part, f32, u32, u8, u8, *mut Part);
+        let Some(file) = player_copy() else { return };
+        if !alone() {
+            return;
+        }
+        // What makes the dirt and puts it on, chance, the lookups, the note that something changed, and three numbers.
+        let base = image_of(
+            &file,
+            &[
+                (0x96_7980, 0x930),
+                (0x4e5_23e0, 0x3f),
+                (0x542_fc00, 0x12),
+                (0x4e6_8150, 0x4b),
+                (0x205_fcf0, 0x9a),
+                (0x4e4_f2e0, 0x4b),
+                (0x50b_6bd0, 0x20),
+                (0x5fc_6ed8, 4),
+                (0x615_af0c, 0x4c),
+            ],
+        );
+        crate::crash::report_crashes();
+        assert!(enable_title_faults(crate::hooks::BUILD_1_0_2_1, base, "").0);
+        // Each is answered in this code, and stays a crash with another byte in it.
+        for at in [0x96_79b9, 0x96_7af3, 0x96_7c4e] {
+            let place = place(at);
+            let answered = || {
+                let (mut fault, mut ctx) = faulting(place);
+                ctx.Rip = (base + at) as u64;
+                fault.ExceptionAddress = ctx.Rip as *mut _;
+                answer(place, base, &fault, &mut ctx, stands)
+            };
+            let first = (base + place.code[0].0) as *mut u8;
+            assert!(answered(), "{at:#x}");
+            // SAFETY: a byte of the image made above, whose pages can be written.
+            unsafe { *first ^= 1 };
+            assert!(!answered(), "{at:#x}");
+            // SAFETY: as above.
+            unsafe { *first ^= 1 };
+        }
+        // SAFETY: the title's own functions, whole, with what they take.
+        let (make, put_on) = unsafe {
+            (std::mem::transmute::<usize, Make>(base + 0x96_7980), std::mem::transmute::<usize, PutOn>(base + 0x96_7b90))
+        };
+        let vehicle = Part([0; 0x100]);
+        let (mut dirt, mut look, mut drawn) = (Part([0; 0x100]), Part([0; 0x100]), Part([0; 0x100]));
+        let of = &raw const vehicle as u64;
+        (dirt.0[2], dirt.0[3]) = (of as u32, (of >> 32) as u32);
+        // From where to where chance may go, for three numbers.
+        look.0[..6].copy_from_slice(&[1_f32, 2., 3., 5., 4., 6.].map(f32::to_bits));
+        drawn.0[0x140 / 4] = 7;
+        make(&mut dirt, &look, 0, &mut drawn);
+        for (at, least, most) in [(0x68, 1., 2.), (0x60, 4., 6.), (0x64, 3., 5.)] {
+            let number = f32::from_bits(dirt.0[at / 4]);
+            assert!((least..=most).contains(&number), "{at:#x}: {number}");
+        }
+        assert_eq!(drawn.0[0x140 / 4], 0, "no dirt");
+        drawn.0[0x140 / 4] = 7;
+        put_on(&mut dirt, 0.5, 0, 0, 1, &mut drawn);
+        assert_eq!((f32::from_bits(dirt.0[0xa4 / 4]), drawn.0[0x140 / 4]), (0.5, 0), "it is noted, and not drawn");
+        let said = title_fault_notice().unwrap();
+        for at in ["0x9679b9", "0x967af3", "0x967c4e"] {
+            assert!(said.contains(&format!("(dirt, title+{at}, 1 times)")), "{said}");
+        }
         println!("went on");
     }
 }
