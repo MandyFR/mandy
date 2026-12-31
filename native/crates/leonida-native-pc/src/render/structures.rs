@@ -312,11 +312,16 @@ impl Recorder {
             crate::engine::order::builds();
             self.barriers();
             let r = self.shared();
+            let of = |instances: bool| jobs.iter().filter(move |j| (j.of.kind == TOP) == instances);
+            if of(true).next().is_some() && of(false).next().is_some() {
+                r.rays.counts.both_kinds.fetch_add(1, Relaxed);
+            }
             let mut batch = Batch::default();
-            for job in jobs {
-                // (Instances are looked up in front of all the builds of a batch, in what the card wrote behind those of the batch before. And what they name is not
-                // built anew beside them.)
-                if r.rays.card_keeps() && batch.builds.iter().any(|b| (b.of.kind == TOP) != (job.of.kind == TOP)) {
+            for job in of(false).chain(of(true)) {
+                // (Builds of a batch run beside each other: what instances name has to be built in one before theirs, whichever the call asks for first. The
+                // list of places says it is there as soon as it is recorded. And instances are looked up in front of all the builds of a batch: where the card
+                // keeps that list, in what it wrote behind those of the batch before.)
+                if batch.builds.iter().any(|b| (b.of.kind == TOP) != (job.of.kind == TOP)) {
                     self.finish(&mut batch);
                 }
                 if let Err(why) = self.prepare(&mut batch, job) {
