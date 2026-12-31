@@ -204,6 +204,7 @@ mod longsession;
 mod lostbefore;
 pub mod measured;
 mod low_commit;
+pub mod page_file;
 pub use low_commit::ask as ask_memory_warning;
 #[cfg(windows)]
 pub mod nvprofile;
