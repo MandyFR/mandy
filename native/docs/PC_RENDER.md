@@ -1134,6 +1134,10 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
   none: the program has a path for it.
 * **Smaller copies.** A finished size is written into the engine's own buffer for it; nought there means "not yet, ask again". On NVIDIA cards an update
   neither carries the flag for this nor asks for a size: the driver may hang.
+* **One call, two kinds.** Builds that are asked for in one call run beside each other, but structures of geometry and those of instances never do: those of
+  geometry are built first, whichever is asked for first, then comes a barrier, then the instances. (Should a call ever ask for both at one address, that of
+  instances is what stays: nobody has seen one.) The engine asks for them in two calls, as far as anybody has seen; the log's line of structures counts the
+  calls that ask for both.
 * **AMD's cards** (`Rays::may_be_updated`, `at_once`): a structure of instances is always built anew, never brought up to date, and so is one whose
   flag for a smaller copy is another than at its build; both can stop the card for good. On RX 6000 cards at most four builds run beside each other, and
   nothing of ours beside them.
