@@ -418,7 +418,7 @@ only by tests that build the DXIL on both hosts or check the form's condition.
 | Rule | Switch | What changes on an AMD host | Why | Confirmed by |
 |---|---|---|---|---|
 | Coherent views | `LEONIDA_COHERENT_VIEWS` | In a compute program with a group barrier, a view read and a view write or atomic, every heap UAV is annotated globally coherent (resource property bit 14). | The console runs a thread group on one compute unit; an RDNA host may run it on a work-group processor of two compute units with a vector cache each, so a write before the barrier may not be seen after it by a wave on the other unit. | `coherent_views_on_an_amd_host_only_for_programs_that_meet` (lower.rs): same DXIL on both hosts without the barrier, different with it. |
-| First-lane view index | `LEONIDA_HEAP_FIRST_LANE` | In a pixel program, a view index alike in every lane (handle not marked non-uniform) but not a constant is read with `WaveReadLaneFirst` before its clamp and handle. | AMD's Windows compiler (RDNA 2 to 4) was seen to make an address outside the view heap of such an index and remove the device. Every lane holds the same value (scalar registers on the console), so the read changes no result. | `only_a_pixel_programs_uniform_variable_index_is_read_from_the_first_lane` (shader.rs). |
+| First-lane view index | `LEONIDA_HEAP_FIRST_LANE` | In a pixel program, a view index alike in every lane (handle not marked non-uniform) but not a constant is read with `WaveReadLaneFirst` before its clamp and handle. | AMD's Windows compiler (RDNA 2 to 4) was seen to make an address outside the view heap of such an index and remove the device. Every lane holds the same value (scalar registers on the console), so the read changes no result. **Since v2.1.0 the read is gone from nearly every program**: see "The first-lane view index: hardly a read is left" below. | `only_a_pixel_programs_uniform_variable_index_is_read_from_the_first_lane` (amd.rs), which asks when the read is put in, not whether it is still there at the end. |
 | Structure builder fences | `LEONIDA_BVH_FENCES` | A device memory fence (`dx.op.barrier` mode 2, UAV global fence, no group wait) before each buffer or global atomic of a compute program reading a spilled user-data table (the console's ray tracing structure builder). | Another thread group was seen to read a node before its writes landed. | `only_the_structure_builders_atomics_get_a_fence_and_only_with_the_form` (lower.rs). |
 | 32-lane retry | `LEONIDA_WAVE32_RETRY` | A compute program refused for the host's 64-lane waves is translated again, IR included, with the 32-lane forms (those NVIDIA runs), declaring `WaveSize(32)` where its lanes matter. Compute only: the wave size of other stages is the driver's. | RDNA runs waves of 32 and 64; the 32-lane forms are the tested ones. A program that translates the first time is unchanged. | `a_refused_program_is_tried_for_32_lanes_only_on_a_64_lane_host_with_the_form` (mod.rs). |
 | No live quads | `LEONIDA_NO_LIVE_QUADS` (Intel cards under Windows too) | A pixel program's killed lanes do not go on with their quad by asking it (`isHelperLane`, quad reads at the kill): they leave at the kill, or every lane goes on (next rule). | With the asking form AMD's Windows driver removed the device seconds into the world, and Intel's compiler read a null pointer making the pipelines on an Arc B580, which ends the game. | Translation tests of both kill forms exist already (`structure::without_live_quads`); the switch only picks between them. |
@@ -462,6 +462,63 @@ multiplies here (other ports had `dx.op` forms of them that crashed `amdxc64`).
 Known open question for AMD hosts: a pixel program has no `WaveSize`; the translator
 lowers its cross-lane code for 64 lanes on a 64-lane host, while the driver picks the
 pixel stage's wave size. To be checked on a Radeon card first.
+
+#### The first-lane view index: hardly a read is left
+
+`LEONIDA_HEAP_FIRST_LANE` came with v2.0.3. Since v2.1.0 (`17a545b634`) two steps of the clean-up behind the
+translation, `fold_uniform_wave_reads` (`bitcode/opt.rs`) and `pass_wavesplit` (`bitcode/d2.rs`), take its read away
+again, each by itself: the value is alike in every lane, so to them the read changes nothing. 400 pixel programs drawn
+at random, as v2.2.5 translates them for an RX 7000, had 11,276 such indices (389 of them had one), and 113 of those
+still came from a first-lane read. In 368 of the 400 the form leaves no read at all behind: they have as many with the
+switch at `0` as at `1`. In the other 32 there are 206 more with it. Neither step has changed since v2.2.5.
+
+**What was measured.** 70 pixel programs, ten of them chosen and the rest drawn at random from each kind, as v2.2.5
+translates them with the form on, so nearly all without its read. They went through AMD's offline compiler (Radeon GPU
+Analyzer). It did not take six of them on any of the cards, one of the chosen ones among them, for they do
+not fit the root signature that was made for this.
+
+| Card | Release of the compiler | Programs | Views opened by a first-lane read | Of those, the read perhaps with no lane running |
+|---|---|---|---|---|
+| RX 6800, RX 6900 (`gfx1030`) | 2.13 | 64 | 1,187 | 9 |
+| RX 7600 (`gfx1102`) | 2.15.1 | 64 | 1,180 | 3 |
+| RX 9070 (`gfx1201`) | 2.15.1 | 64 | 1,009 | 3 |
+
+- In these programs, with this compiler, nothing was missing where the form's read is gone. Where an index is not in a scalar
+  register anyway, the compiler puts a first-lane read in by itself.
+- The 15 doubtful places lie in three programs. Nine were read by hand, by one reader: each stands in a part that is only
+  entered with a lane running. The other six are one of these programs again, on the two other cards, and were not read
+  there. The machine code was not kept.
+- The translator holds every index to the size of the view heap (`set_view_heap_limit`), with the form or without.
+- The form writes the read first and the limit behind it. With the clean-up switched off, so that the read stays, the
+  compiler moved the limit in front of it in nine programs of nine, for an RX 7600 and an RX 9070. For an RX 6000 this
+  was not measured.
+
+**What speaks against it.** The native engine has the same read with the limit behind it, but puts it in as the last
+thing done to a program, where no clean-up comes after it. `native/pack/README.md` ("AMD's cards") says why: with its
+packs from before, RX 6000 cards were lost within the first minutes, at addresses that belong to the view heaps and hold
+nothing, and AMD's compiler may work out a view's address from the number of a lane that does not run. The read came
+there together with other changes for those cards (killed lanes, coherent views, one program's indices), and which of
+them helped is not said. What the compiler makes of the native engine's programs was not measured here.
+
+**Not known.**
+- Whether the players' drivers do the same. They have a compiler of another version, and none was asked.
+- Whether the form cured anything in the ports it came from.
+- How a Radeon runs with the read and without it: no card was tried for this.
+
+So this says that the form's read is hardly there today, not that a Radeon can do without it.
+
+**Why it stays as it is.** Without it most of these programs have the code they have now, and still Radeon players would
+make nearly all of them again. The same 400 programs were translated with the switch at `0` and at `1`, for an RX 6000, an RX 7000 and
+an RX 9000: on each, 11 came out as the same file and 389 as another. Of those 389 (looked at for the RX 7000), 245 have
+the same code line by line, 53 the same lines in another order, the names of the values left out, and 91 other code: the
+32 with another number of reads, and 59 in which something else than the reads differs. What that is was not looked at.
+But a compiled pipeline is named by a hash of its programs' code (`pipeline/library.rs`), so with another file it is
+compiled again, whatever the difference is.
+Besides, a Radeon's translations are kept under a key that names each form (`emit::amd::key_sources`), so all of them are
+translated again, those that come out the same as well. So it is better taken out, or its read put in behind the clean-up,
+together with the next change of AMD's translation that asks this of players anyway. A read behind the clean-up would have
+two things to look at first: where only helper lanes run there is no first lane to read, and on an RX 9070 XT an index of
+16 bits is said to come back from it with bits above those (`native/pack/README.md`).
 
 ### Options the player sets
 
