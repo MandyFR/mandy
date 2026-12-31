@@ -405,7 +405,6 @@ fn died(ended: ExitStatus) -> bool {
 }
 
 /// How many programs `make-pack` has made, over all of its turns. Each counts from the first one again, and is soon where the one before it ended.
-/// (Where no launcher reads it, `make-pack` says it on its other output, which is not read here: it is begun once more then, and not again.)
 #[derive(Default)]
 struct Far(u64);
 
@@ -424,9 +423,20 @@ impl Far {
     }
 }
 
-/// Runs `make-pack` once to its end: how it ended, and how many programs this turn came to. `tell` gets its lines.
+/// Whether a launcher shows how far this start is.
+fn is_shown() -> bool {
+    std::env::var(SHOWS).is_ok_and(|v| v.trim() == "1")
+}
+
+/// Hands on a line of `make-pack`. One that says how far it is goes to a launcher alone: elsewhere it is for this program ([`one_turn`]).
+fn hand_on(line: &str, is_shown: bool, to: &mut dyn std::io::Write) -> std::io::Result<()> {
+    if is_shown || Far::said(line).is_none() { writeln!(to, "{line}") } else { Ok(()) }
+}
+
+/// Runs `make-pack` once to its end: how it ended, and how many programs this turn came to. `tell` gets its lines. (It says how many there are where it is
+/// told that somebody shows it, and this program wants to know whether anybody does or not.)
 fn one_turn(run: &mut Command, tell: &mut dyn FnMut(&str) -> std::io::Result<()>) -> std::io::Result<(ExitStatus, u64)> {
-    let mut run = run.stdin(Stdio::null()).stdout(Stdio::piped()).spawn()?;
+    let mut run = run.env(SHOWS, "1").stdin(Stdio::null()).stdout(Stdio::piped()).spawn()?;
     let mut far = 0;
     if let Some(says) = run.stdout.take() {
         lines_of(says, |line| {
@@ -452,7 +462,7 @@ fn to_its_end(mut turn: impl FnMut() -> std::io::Result<(ExitStatus, u64)>) -> s
         }
         let again = n < TURNS && before.is_none_or(|before| far >= before + FURTHER);
         let then = if again { "it goes on from there" } else { "it is not begun once more" };
-        let there = if far == 0 { "how far it was is not known here".to_owned() } else { format!("behind {far} of them") };
+        let there = if far == 0 { "before the first of them".to_owned() } else { format!("behind {far} of them") };
         println!("native: what makes the shaders ready died ({ended}), {there}, in its turn {n}: {then}");
         if !again {
             return Ok((ended, n));
@@ -485,8 +495,8 @@ fn make_pack(maker: &Path, game: &Path, made: &Path, [kind, off, made_for]: [&st
     run.args([game, &new]).args(["--threads", &threads.to_string(), "--card", kind]);
     // (What a program takes that is only copied is no measure of the others. Nor is one that a turn before made: those lines are not told.)
     let mut left = Left::new(&if since.is_none() { Times::read(times) } else { Times::default() }, all_due);
-    let mut all_turns = Far::default();
-    let mut tell = |line: &str| if all_turns.tells(line) { writeln!(std::io::stdout(), "{}", left.line(line, awake() - from)) } else { Ok(()) };
+    let (mut all_turns, is_shown) = (Far::default(), is_shown());
+    let mut tell = |line: &str| if all_turns.tells(line) { hand_on(&left.line(line, awake() - from), is_shown, &mut std::io::stdout()) } else { Ok(()) };
     let (ended, turns) = to_its_end(|| one_turn(&mut run, &mut tell)).map_err(|e| of(maker, e))?;
     if died(ended) {
         return Err(format!("the game's shaders were not made ready: what makes them died {turns} times ({ended}). The next start of the game goes on from there"));
@@ -610,8 +620,7 @@ fn run(at: &Folders, program: &Path, game: &Path, raw_by: &str, only_prepares: b
     }
     println!("native: {}, its log: {}", program.display(), at.log.display());
     let _ = std::io::stdout().flush();
-    let shows = std::env::var(SHOWS).is_ok_and(|v| v.trim() == "1");
-    let to = if shows { Stdio::piped() } else { Stdio::null() };
+    let to = if is_shown() { Stdio::piped() } else { Stdio::null() };
     let mut child = run.stdin(Stdio::null()).stdout(to).stderr(Stdio::piped()).spawn().map_err(|e| of(program, e))?;
     if let Some(says) = child.stdout.take() {
         // (Until the game and all it started are gone: one that begins anew has the same place to say it.)
@@ -827,7 +836,10 @@ mod tests {
     fn a_maker_for_the_test_below() {
         let Ok(what) = std::env::var("LEONIDA_TEST_MAKER") else { return };
         let (far, end) = what.split_once(' ').unwrap();
-        println!("\n@progress shaders 0 26422 0\n@progress shaders {far} 26422 0");
+        // (As `make-pack` does: only where it is told that somebody shows it.)
+        if is_shown() {
+            println!("\n@progress shaders 0 26422 0\n@progress shaders {far} 26422 0");
+        }
         match end {
             "dies" => std::process::abort(),
             code => std::process::exit(code.parse().unwrap()),
@@ -849,7 +861,7 @@ mod tests {
             // (A heap that is broken, as it was seen under Windows, and an address where nothing is, as on a Mac.)
             (&["5000 -1073740940", "26422 0"], 2, false, &[0, 5000, 26422]),
             (&["5000 -1073741819", "26422 0"], 2, false, &[0, 5000, 26422]),
-            // (Without a launcher: no turn says how far it is.)
+            // (Before the first program is made.)
             (&["0 dies", "0 dies", "26422 0"], 2, true, &[0; 4]),
         ];
         for (turns, wanted, dead, told) in cases {
@@ -863,12 +875,28 @@ mod tests {
             let turn = || {
                 let mut run = Command::new(std::env::current_exe()?);
                 run.args(["--exact", "play::tests::a_maker_for_the_test_below", "--nocapture"]).env("LEONIDA_TEST_MAKER", next.next().unwrap()).stderr(Stdio::null());
+                // (A start without a launcher: how far it is, is known all the same.)
+                run.env_remove(SHOWS);
                 one_turn(&mut run, &mut tell)
             };
             let (ended, n) = to_its_end(turn).unwrap();
             assert_eq!((n, died(ended), &says[..]), (wanted, dead, told), "{turns:?}: {ended}");
         }
         assert_eq!(["@progress shaders 65 26000 9", "@progress pipelines 65 26000 9", "26000 containers in 400 s: quad 1", ""].map(Far::said), [Some(65), None, None, None]);
+    }
+
+    /// How far it is, is for a launcher's bar. In a window with text, four such lines a second would push everything else out.
+    #[test]
+    fn a_launcher_alone_is_told_how_far_it_is() {
+        let told = |is_shown| {
+            let mut to = Vec::new();
+            for line in ["26422 containers in 400 s", "@progress shaders 65 26422 9", "0 not made"] {
+                hand_on(line, is_shown, &mut to).unwrap();
+            }
+            String::from_utf8(to).unwrap()
+        };
+        assert_eq!(told(true), "26422 containers in 400 s\n@progress shaders 65 26422 9\n0 not made\n");
+        assert_eq!(told(false), "26422 containers in 400 s\n0 not made\n");
     }
 
     /// A driver that begins to say that its card has barycentrics, and a player who puts another card in: the word is another, and the pack is made again,
