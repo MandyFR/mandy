@@ -171,20 +171,23 @@ pub(super) fn radeon_under_windows() -> bool {
 }
 
 /// Whether lists for a queue that only copies have barriers in them: the files' textures ([`super::files_card`]), and what the processor writes where that goes by
-/// copies ([`super::carry`]). Not with AMD's own driver: a global one on such a queue stopped the card (`0x887A0006`) in the classic renderer. What has to be behind something else is in a list handed in after that one's then:
+/// copies ([`super::carry`]). Not with AMD's own driver: a global one on such a queue stopped the card (`0x887A0006`) in the classic renderer. Nor with
+/// Intel's: in five of eight reports of a lost Arc card a copy of a texture was begun and not finished, in one of them with no other list begun, and in none
+/// of sixteen of other makers' cards. (That the barrier is why is not shown, and no Arc card has run without.) What has to be behind something else is in a list handed in after that one's then:
 /// Direct3D has all of the first be done and seen before the second begins. `LEONIDA_COPY_QUEUE_BARRIER`, the classic renderer's switch, says otherwise on
 /// any card.
 pub(super) fn copy_barriers() -> bool {
     static ASKED: OnceLock<Option<String>> = OnceLock::new();
-    copy_barriers_for(ASKED.get_or_init(|| std::env::var("LEONIDA_COPY_QUEUE_BARRIER").ok()).as_deref(), radeon_under_windows())
+    let spared = radeon_under_windows() || intel().is_some();
+    copy_barriers_for(ASKED.get_or_init(|| std::env::var("LEONIDA_COPY_QUEUE_BARRIER").ok()).as_deref(), spared)
 }
 
-/// [`copy_barriers`] with the switch saying `asked`, with AMD's own driver (`amds`) or not.
-fn copy_barriers_for(asked: Option<&str>, amds: bool) -> bool {
+/// [`copy_barriers`] with the switch saying `asked`, with a driver that is `spared` them or not.
+fn copy_barriers_for(asked: Option<&str>, spared: bool) -> bool {
     match asked.map(|word| word.trim().to_ascii_lowercase()).as_deref() {
         Some("0" | "off" | "false" | "no") => false,
         Some("1" | "on" | "true" | "yes") => true,
-        _ => !amds,
+        _ => !spared,
     }
 }
 
@@ -744,11 +747,12 @@ pub(super) fn make() -> Result<(), String> {
         if let Some(kind) = *RADEON.get_or_init(|| Radeon::of(said.VendorId, said.DeviceId)) {
             tracing::info!("PC renderer: one of AMD's cards ({kind:?}, {:#06x}): made for with the care its driver wants", said.DeviceId);
         }
-        if !copy_barriers() {
-            tracing::info!("PC renderer: copies that build on one another or overlap go in submissions of their own, with no barrier (LEONIDA_COPY_QUEUE_BARRIER)");
-        }
         if let Some(kind) = *INTEL.get_or_init(|| Intel::of(said.VendorId, said.DeviceId).filter(|_| !crate::panels::on_wine())) {
             tracing::info!("PC renderer: one of Intel's cards ({kind:?}, {:#06x}): made for with the care its driver wants", said.DeviceId);
+        }
+        // (Behind both makers' cards: it goes by them.)
+        if !copy_barriers() {
+            tracing::info!("PC renderer: copies that build on one another or overlap go in submissions of their own, with no barrier (LEONIDA_COPY_QUEUE_BARRIER)");
         }
         let shares = is_inside_the_processor(&device);
         let memory = memory_for(said.DedicatedVideoMemory as u64, said.SharedSystemMemory as u64, shares);
@@ -838,10 +842,10 @@ mod tests {
         }
     }
 
-    /// The classic renderer's words for it, and by itself every kind of AMD's cards and no other.
+    /// The classic renderer's words for it, and by itself every kind of AMD's cards and of Intel's, and no other.
     #[test]
-    fn lists_of_copies_have_no_barriers_with_amds_driver_or_as_the_switch_says() {
-        let said = |asked| [false, true].map(|amds| copy_barriers_for(asked, amds));
+    fn lists_of_copies_have_no_barriers_with_amds_driver_or_intels_or_as_the_switch_says() {
+        let said = |asked| [false, true].map(|spared| copy_barriers_for(asked, spared));
         for none in [None, Some(""), Some("?")] {
             assert_eq!(said(none), [true, false], "{none:?}");
         }
