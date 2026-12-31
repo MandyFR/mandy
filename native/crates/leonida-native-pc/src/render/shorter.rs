@@ -182,9 +182,12 @@ fn on(nvidia: bool, off: &Off, hash: u64, stage: Stage, bindings: &[u8], code: &
 
 #[cfg(test)]
 mod alike;
+#[cfg(test)]
+mod listing;
 
 #[cfg(test)]
 mod tests {
+    use super::listing::Listing;
     use super::*;
 
     #[test]
@@ -196,6 +199,16 @@ mod tests {
             assert!(ALL[..n].iter().all(|o| o.hash != s.hash || o.code != s.code), "{:016x}: {:?} has the code of its other form", s.hash, s.stage);
             assert!(declared(s.code).is_some_and(|d| !d.is_empty()), "{:016x}", s.hash);
         }
+    }
+
+    /// NVIDIA's driver returns stale values for some of the constants whose row it knows as it compiles a program of a mesh pipeline. So the pack's programs
+    /// that draw read every one at its row plus a nought the renderer hands in, but for that nought itself (`pack/README.md`, "Constants at rows the driver
+    /// does not know"). What runs in their place has to do the same.
+    #[test]
+    fn what_draws_reads_its_constants_as_the_packs_own_does() {
+        let named = |s: &&Shorter| (s.stage != Stage::Compute).then(|| Listing::of(s.code).known_rows()).filter(|&n| n > 0).map(|n| format!("{:016x} {:?}: {n}", s.hash, s.stage));
+        let wrong: Vec<String> = ALL.iter().filter_map(|s| named(&s)).collect();
+        assert!(wrong.is_empty(), "constants read at rows the driver knows: {wrong:?}");
     }
 
     /// One stands in for a program that binds and hands on the same, on its own cards, unless it is off.
