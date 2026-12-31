@@ -53,6 +53,7 @@ mod single_instance;
 mod start_check;
 mod start_error;
 mod stats;
+mod textures;
 mod updater;
 mod video_memory;
 #[cfg(windows)]
@@ -88,6 +89,8 @@ struct Launcher {
     settings_io: Arc<Mutex<()>>,
     runner: process::Runner,
     benchmark: Arc<benchmark::Control>,
+    /// The textures made ready ahead.
+    textures: textures::Control,
     /// The full game file check is running (PLAY waits for it).
     file_check: Arc<AtomicBool>,
     /// Asks the running full check to stop.
@@ -221,6 +224,52 @@ async fn native_engine(config: Config) -> Reply<native_engine::NativeEngine> {
     async_runtime::spawn_blocking(move || native_engine::look(&config, dir_size)).await.map_err(|error| error.to_string())
 }
 
+/// The textures made ready ahead for the native engine: what there is, and how far it is (`textures.rs`).
+#[tauri::command]
+async fn textures_ahead(state: State<'_, Launcher>, config: Config) -> Reply<textures::TexturesAhead> {
+    let textures = state.textures.clone();
+    async_runtime::spawn_blocking(move || textures.look(&config)).await.map_err(|error| error.to_string())
+}
+
+/// Begins to make them, or goes on: `textures-progress` events say how far it is.
+#[tauri::command]
+async fn start_textures(app: AppHandle, state: State<'_, Launcher>, config: Config, all: bool) -> Reply<()> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        use tauri::Emitter;
+        let _operation = state.operations.try_lock().map_err(|_| "Another operation is in progress".to_owned())?;
+        reply((|| {
+            // (A benchmark has moments without a game.)
+            ensure!(!a_game_runs(&state) && !state.benchmark.active.load(Ordering::Acquire), "Close the game first");
+            let tell = move |now| drop(app.emit("textures-progress", now));
+            state.textures.start(config, all, updater::any_game_runs, tell)
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn pause_textures(state: State<'_, Launcher>) -> Reply<()> {
+    let textures = state.textures.clone();
+    async_runtime::spawn_blocking(move || textures.pause()).await.map_err(|error| error.to_string())
+}
+
+/// Deletes what was made, and says how many bytes that were.
+#[tauri::command]
+async fn delete_textures(state: State<'_, Launcher>, config: Config) -> Reply<u64> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let _operation = state.operations.try_lock().map_err(|_| "Another operation is in progress".to_owned())?;
+        reply((|| {
+            ensure!(!a_game_runs(&state), "Close the game first");
+            state.textures.delete(&config)
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 #[tauri::command]
 fn check_path(key: String, path: PathBuf) -> Reply<()> {
     reply(validate_path(&key, &path))
@@ -328,6 +377,10 @@ fn start_process(
     if state.file_check.load(Ordering::SeqCst) {
         return Err("The game files are being checked: wait until the check ends, or cancel it in PC Setup.".to_owned());
     }
+    // (Play reads the same store.)
+    if kind != process::Kind::Profile {
+        state.textures.give_way();
+    }
     let _settings = state.settings_io.lock().unwrap();
     reply(state.runner.start(app, &state.base, config, kind, changes, diagnostic.unwrap_or(false)))
 }
@@ -348,6 +401,7 @@ async fn start_benchmark(state: State<'_, Launcher>, config: Config, request: be
         if prepared(&state.base, &config) != stats::PrepareState::Prepared {
             return Err("Prepare the shaders before starting VIrage.".into());
         }
+        state.textures.give_way();
         state.benchmark.cancel.store(false, Ordering::Release);
         state.benchmark.active.store(true, Ordering::Release);
         let result = benchmark::run(&state.base, &config, &request, &state.benchmark);
@@ -940,6 +994,8 @@ async fn install_update(
                 !state.runner.busy(),
                 "Stop Mandy before installing an update"
             );
+            // (Its program is one of the files that are replaced.)
+            state.textures.pause();
             updater::install_and_restart(&app, &state.base, &leonida_exe)
         })());
         if let Err(error) = &answer {
@@ -1019,6 +1075,7 @@ async fn install_zip(
                 .try_lock()
                 .map_err(|_| anyhow::anyhow!("Another installation or update is already in progress"))?;
             ensure!(!state.runner.busy(), "Stop Mandy before installing an update");
+            state.textures.pause();
             updater::install_zip(&app, &state.base, &leonida_exe, &path)
         })());
         if let Err(error) = &answer {
@@ -1538,6 +1595,8 @@ fn clear_shader_cache(state: State<'_, Launcher>, config: config::Config, native
     let _guard = state.operations.lock().unwrap_or_else(|e| e.into_inner());
     reply((|| {
         anyhow::ensure!(!state.runner.busy(), "Close the game first: its cache is in use.");
+        // (The textures made ready lie in the native engine's part of it.)
+        state.textures.pause();
         // Windows keeps the files of a game started elsewhere from being deleted; Linux and macOS do not.
         #[cfg(not(windows))]
         anyhow::ensure!(!updater::any_game_runs(), "Close the game first: its cache is in use.");
@@ -1775,6 +1834,7 @@ fn main() {
                 settings_io: Arc::default(),
                 runner: process::Runner::default(),
                 benchmark: Arc::default(),
+                textures: textures::Control::default(),
                 file_check: Arc::default(),
                 file_check_cancel: Arc::default(),
                 fix_cancel: Arc::default(),
@@ -1844,6 +1904,7 @@ fn main() {
             if matches!(event, WindowEvent::CloseRequested { .. }) {
                 // Out of sight at once: a game that finishes its save takes a moment.
                 let _ = window.hide();
+                window.state::<Launcher>().textures.pause();
                 window.state::<Launcher>().runner.stop_and_wait();
                 window.state::<Launcher>().benchmark.cancel.store(true, Ordering::Release);
                 window.state::<Launcher>().fix_cancel.store(true, Ordering::SeqCst);
@@ -1861,6 +1922,10 @@ fn main() {
             launcher_stats,
             prepare_status,
             native_engine,
+            textures_ahead,
+            start_textures,
+            pause_textures,
+            delete_textures,
             check_path,
             save_config,
             load_settings,
@@ -1957,6 +2022,7 @@ mod tests {
             settings_io: Arc::default(),
             runner: super::process::Runner::default(),
             benchmark: Arc::default(),
+            textures: super::textures::Control::default(),
             file_check: Arc::default(),
             file_check_cancel: Arc::default(),
             fix_cancel: Arc::default(),
@@ -2458,7 +2524,8 @@ mod tests {
             std::fs::write(native.join(file), "x").unwrap();
         }
         let is = |config: &Config| prepared(base.path(), config) == stats::PrepareState::Prepared;
-        assert!(!is(&config), "the usual engine, which made nothing here");
+        // (A Mac has the native engine alone.)
+        assert!(cfg!(target_os = "macos") || !is(&config), "the usual engine, which made nothing here");
         config.launch.engine = "native".into();
         assert!(is(&config), "the native engine, which made all of it");
         std::fs::remove_file(native.join("pipelines/pc/ready-1.bin")).unwrap();

@@ -170,7 +170,8 @@ export function crashMinutes(run: Failed, reachedPlaying: boolean): number | nul
  * general one; it is in the language when the backend's table has it (`tBackend`). A refused start the backend gave no
  * words for says so: the game never ran, so no crash sentence fits it. A card that was lost has the advice of its maker
  * (`vendor`, its PCI number): what helps one is wrong for another. Where its clocks are raised, that is said in its
- * place: a player's card stopped at one place every time with them, whatever else was tried, and never without.
+ * place: a player's card stopped at one place every time with them, whatever else was tried, and never without. Of a run in
+ * which a file of the game was found damaged that alone is told: whatever it stopped on, nothing else helps before.
  */
 export function crashBody(run: Failed, reachedPlaying: boolean, vendor?: number | null): string {
   const said = run.message.trim() !== ''
@@ -178,6 +179,12 @@ export function crashBody(run: Failed, reachedPlaying: boolean, vendor?: number 
   if (run.refused && run.message.startsWith('[installing] ')) return t('play.notice.installing')
   const windows = notStarted(run)
   if (windows !== null) return t('play.notice.exe_not_started', { reason: windows })
+  const minutes = crashMinutes(run, reachedPlaying)
+  if (run.damagedFile) {
+    const parts = [t('play.notice.damaged_file', { file: run.damagedFile })]
+    if (minutes !== null) parts.push(tn('play.notice.after_minutes', minutes))
+    return parts.join(' ')
+  }
   const own = run.reason === 'other' && said
   const reason = run.said
     ? gameSaid(run.said)
@@ -192,7 +199,6 @@ export function crashBody(run: Failed, reachedPlaying: boolean, vendor?: number 
             : own
               ? tBackend(run.message)
               : tId(crashMessageId(run.processKind, run.reason), run.message)
-  const minutes = crashMinutes(run, reachedPlaying)
   const parts = [reason]
   if (run.removed) parts.push(t('play.notice.removed_why', { why: run.removed }))
   if (minutes !== null) parts.push(tn('play.notice.after_minutes', minutes))

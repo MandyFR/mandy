@@ -34,6 +34,7 @@ import type {
   SetupCheck,
   StartCheck,
   TeamMessage,
+  TexturesAhead,
   UpdateInfo,
   Values,
   WrittenBack,
@@ -60,6 +61,10 @@ export const COMMAND_NAMES: readonly string[] = [
   'game_near',
   'clear_shader_cache',
   'native_engine',
+  'textures_ahead',
+  'start_textures',
+  'pause_textures',
+  'delete_textures',
   'hardware_info',
   'launcher_stats',
   'prepare_status',
@@ -224,6 +229,12 @@ export interface Commands {
   /** With `native`, only what the native engine made there. */
   clearShaderCache(config: Config, native?: boolean): Promise<number>
   nativeEngine(config: Config): Promise<NativeEngine>
+  texturesAhead(config: Config): Promise<TexturesAhead>
+  /** Begins to make the large textures ready, or `all`, or goes on (`onTexturesAhead` says how far). */
+  startTextures(config: Config, all: boolean): Promise<void>
+  pauseTextures(): Promise<void>
+  /** Deletes what was made; resolves with the bytes freed. */
+  deleteTextures(config: Config): Promise<number>
   copyInfo(config: Config, diagnostic: boolean): Promise<string>
   saveLogs(config: Config, diagnostic: boolean): Promise<SavedLogs>
   /** Makes the report to show, on the last run's crash or on nothing in particular; nothing is sent. */
@@ -332,6 +343,10 @@ export function createCommands(invoke: InvokeFn): Commands {
     usableSaveFolder: (savesDir, dataDir) => call('usable_save_folder', { savesDir, dataDir }),
     clearShaderCache: (config, native = false) => call('clear_shader_cache', { config, native }),
     nativeEngine: (config) => call('native_engine', { config }),
+    texturesAhead: (config) => call('textures_ahead', { config }),
+    startTextures: (config, all) => call('start_textures', { config, all }),
+    pauseTextures: () => call('pause_textures'),
+    deleteTextures: (config) => call('delete_textures', { config }),
     copyInfo: (config, diagnostic) => call('copy_info', { config, diagnostic }),
     saveLogs: (config, diagnostic) => call('save_logs', { config, diagnostic }),
     prepareReport: (config, diagnostic, crash) => call('prepare_report', { config, diagnostic, crash }),

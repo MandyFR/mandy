@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::LazyLock,
+    time::SystemTime,
 };
 
 use regex::Regex;
@@ -131,7 +132,7 @@ fn waits(dir: &Path) -> bool {
     FILES.iter().all(|file| dir.join(SHIPPED_IN).join(file).is_file())
 }
 
-fn folder(config: &Config) -> Option<PathBuf> {
+pub(crate) fn folder(config: &Config) -> Option<PathBuf> {
     let cache = process::run_cache_dir(config);
     (!cache.as_os_str().is_empty()).then(|| cache.join(FOLDER))
 }
@@ -397,9 +398,8 @@ pub fn mods(log: &str) -> Vec<String> {
 }
 
 /// [`mods`] of its last game.
-pub fn last_mods(config: &Config) -> Vec<String> {
-    let log = folder(config).and_then(|folder| fs::read(folder.join("logs/native.log")).ok());
-    log.map_or_else(Vec::new, |log| mods(&String::from_utf8_lossy(&log)))
+pub fn last_mods(config: &Config, before: &LogBefore) -> Vec<String> {
+    log_of_this_game(config, before).map_or_else(Vec::new, |log| mods(&log))
 }
 
 /// Pictures a second of a game by its log: what it computed, and what was shown with the generated ones; each the middle one of its five-second lines. (Its
@@ -434,10 +434,52 @@ fn says_damaged(log: &str) -> bool {
     log.lines().any(|line| line.contains(" are damaged in the PC's memory (") && line.contains("on the drive they are as they should be"))
 }
 
-/// [`says_damaged`] of its last game.
-pub fn memory_damaged(config: &Config) -> bool {
-    let log = folder(config).and_then(|folder| fs::read(folder.join("logs/native.log")).ok());
-    log.is_some_and(|log| says_damaged(&String::from_utf8_lossy(&log)))
+/// The game's file its log calls damaged on the drive (`reads.rs`, `tell_of`), by its name without the folders. Of several the last, which is the
+/// nearest to the game's end: the full check in PC Setup finds the others.
+fn says_damaged_file(log: &str) -> Option<String> {
+    let named = |line: &str| {
+        let name = line.split_once(" damaged game file: ")?.1.split_once("; the game may hang")?.0.rsplit(['\\', '/']).next()?;
+        (!name.is_empty()).then(|| name.to_owned())
+    };
+    log.lines().filter_map(named).next_back()
+}
+
+/// A mod changes what is read from files (`native/crates/leonida-native-pc/src/system/file_reads.rs`). The engine cannot ask the drive again then, so
+/// what it calls a damaged file may be fine there.
+fn says_a_mod_reads(log: &str) -> bool {
+    log.contains("mods: one of them changes what is read from files")
+}
+
+/// When its log was written last and how long it was, before a game is started: what is another then is that game's. (Not by the clock, which may have
+/// been set right between two games.)
+#[derive(PartialEq)]
+pub struct LogBefore(Option<(SystemTime, u64)>);
+
+pub fn log_before(config: &Config) -> LogBefore {
+    let log = folder(config).and_then(|folder| fs::metadata(folder.join("logs/native.log")).ok());
+    LogBefore(log.and_then(|log| Some((log.modified().ok()?, log.len()))))
+}
+
+/// Its log, if the game that was started after `before` wrote it: one that ended before it began a log leaves that of the game before it there.
+fn log_of_this_game(config: &Config, before: &LogBefore) -> Option<String> {
+    let log = (log_before(config) != *before).then(|| fs::read(folder(config)?.join("logs/native.log")).ok())??;
+    Some(String::from_utf8_lossy(&log).into_owned())
+}
+
+/// [`says_damaged`] of that game.
+pub fn memory_damaged(config: &Config, before: &LogBefore) -> bool {
+    log_of_this_game(config, before).is_some_and(|log| says_damaged(&log))
+}
+
+/// [`says_damaged_file`] of that game, unless a mod may be why.
+pub fn damaged_file(config: &Config, before: &LogBefore) -> Option<String> {
+    let log = log_of_this_game(config, before)?;
+    if says_a_mod_reads(&log) { None } else { says_damaged_file(&log) }
+}
+
+/// [`log_ends`] of that game: nothing where it wrote none.
+pub fn log_ends_since(config: &Config, before: &LogBefore, first: usize, lines: usize) -> Vec<String> {
+    if log_before(config) == *before { Vec::new() } else { log_ends(config, first, lines) }
 }
 
 /// Its log for the Console and a report, for what leonida.exe says of it is a few lines alone: the first `first` lines, with the card and the
@@ -479,6 +521,8 @@ pub fn log_since(config: &Config, began: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     /// The engine's own words, as its source has them.
@@ -488,6 +532,81 @@ mod tests {
         assert!(says_damaged(&format!("one\n{line}\ntwo")) && !says_damaged("files: 1 bytes of a.rpf at 0x10 are damaged"));
         let source = include_str!("../../../native/crates/leonida-native-pc/src/system/reads.rs");
         assert!(source.contains("are damaged in the PC's memory ({why}); on the drive they are as they should be, and were taken from there"));
+    }
+
+    #[test]
+    fn a_damaged_file_of_the_game_is_found_in_the_log_by_its_name() {
+        let line = |name: &str| format!("2026-12-31T10:21:53Z ERROR leonida_native_pc::system::reads: damaged game file: {name}; the game may hang until an undamaged copy is in its place\n");
+        let of = |log: &str| says_damaged_file(log);
+        assert_eq!(of(&format!("one\n{}two\n", line("a.rpf"))).as_deref(), Some("a.rpf"));
+        // The name alone, for a folder's can be the player's own.
+        for name in ["a folder\\another\\b c.rpf", "a folder/b c.rpf"] {
+            assert_eq!(of(&line(name)).as_deref(), Some("b c.rpf"), "{name}");
+        }
+        assert_eq!(of(&(line("a.rpf") + "one\n" + &line("b.rpf"))).as_deref(), Some("b.rpf"), "the nearest to the end");
+        // What was fine on the drive, and what could not be read for another reason, is no damaged file.
+        for other in [
+            "",
+            "files: 36359 bytes of a.rpf at 0x10 are damaged in the PC's memory (a packed stream: Error(1)); on the drive they are as they should be, and were taken from there",
+            "files: 36359 bytes of a.rpf at 0x10 (Zlib, 65536 unpacked) cannot be read: the file is gone",
+        ] {
+            assert_eq!(of(other), None, "{other}");
+        }
+        // The engine's own words.
+        let source = include_str!("../../../native/crates/leonida-native-pc/src/system/reads.rs");
+        assert!(source.contains("\"damaged game file: {name}; the game may hang until an undamaged copy is in its place\""));
+    }
+
+    /// A game that ended before it began its log is not told what the game before it had.
+    #[test]
+    fn an_older_games_log_says_nothing_of_this_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.paths.cache_dir = dir.path().to_owned();
+        let before = log_before(&config);
+        assert!(damaged_file(&config, &before).is_none() && !memory_damaged(&config, &before), "there is no log");
+        let logs = dir.path().join("native/logs");
+        fs::create_dir_all(&logs).unwrap();
+        let log = logs.join("native.log");
+        let said = " damaged game file: a.rpf; the game may hang until\nfiles: 1 bytes of b.rpf at 0x10 are damaged in the PC's memory (why); on the drive they are as they should be\n mod loaded mod_name=\"m\" path=m\n";
+        fs::write(&log, said).unwrap();
+        let named = |before: &LogBefore| (damaged_file(&config, before), memory_damaged(&config, before), last_mods(&config, before), log_ends_since(&config, before, 9, 9).len());
+        let all = |lines| (Some("a.rpf".to_owned()), true, vec!["m".to_owned()], lines);
+        assert_eq!(named(&before), all(3), "the first log there is");
+        // The next game ends before it begins one: that log is an older game's, whatever the clock says.
+        let written = |at: SystemTime| fs::File::options().write(true).open(&log).unwrap().set_modified(at).unwrap();
+        for at in [Duration::ZERO, Duration::from_secs(3600)] {
+            written(SystemTime::now() + at);
+            assert_eq!(named(&log_before(&config)), (None, false, Vec::new(), 0), "{at:?}");
+        }
+        // Another one writes it anew: with the clock set back since, and with as many bytes, or at the same moment.
+        let before = log_before(&config);
+        written(SystemTime::now() - Duration::from_secs(3600));
+        assert_eq!(named(&before), all(3));
+        let (before, at) = (log_before(&config), fs::metadata(&log).unwrap().modified().unwrap());
+        fs::write(&log, format!("{said}more\n")).unwrap();
+        written(at);
+        assert_eq!(named(&before), all(4));
+    }
+
+    /// With such a mod the engine calls a file damaged that may be fine on the drive: the mods are to be named then, and not the file.
+    #[test]
+    fn no_damaged_file_is_named_where_a_mod_changes_what_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.paths.cache_dir = dir.path().to_owned();
+        let before = log_before(&config);
+        let logs = dir.path().join("native/logs");
+        fs::create_dir_all(&logs).unwrap();
+        let mods = "mods: one of them changes what is read from files: no unpacked textures are kept or taken from before";
+        let file = "damaged game file: a.rpf; the game may hang until";
+        for (log, named) in [(format!(" {file}\n"), Some("a.rpf")), (format!(" {mods}\n {file}\n"), None)] {
+            fs::write(logs.join("native.log"), log).unwrap();
+            assert_eq!(damaged_file(&config, &before).as_deref(), named);
+        }
+        // The engine's own words.
+        let source = include_str!("../../../native/crates/leonida-native-pc/src/system/file_reads.rs");
+        assert!(source.contains(&format!("\"{mods}\"")));
     }
 
     /// After a way back to an older version and forth again the same files lie there: one that Windows would not let go is not
@@ -635,7 +754,7 @@ mod tests {
             r#""mandy: {what} {:#010x} at {}{detail}""#,
             r#""  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}""#,
             r#""  r8 {:#x} r9 {:#x} r10 {:#x} r11 {:#x} r12 {:#x} r13 {:#x} r14 {:#x} r15 {:#x}""#,
-            r##""  #{i:<2} {}""##,
+            r##""  #{i:<2} {place}""##,
             r#"" ({kind} {:#x}: {})""#,
             "MAX_FRAMES: usize = 40;",
         ] {

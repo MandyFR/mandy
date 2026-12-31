@@ -75,6 +75,8 @@
   "{mb} MiB": "{mb} MiB",
   "{mb} MiB (driver default)": "{mb} MiB (valeur du pilote)",
   "{ram} GB RAM": "{ram} Go de RAM",
+  "{ram} GB RAM, {card} GB of it for the card": "{ram} Go de RAM, dont {card} pour la carte graphique",
+  "{ram} GB RAM, {card} GB of it for the card · {free} GB free": "{ram} Go de RAM, dont {card} pour la carte graphique · {free} Go libres",
   "{ram} GB RAM · {free} GB free": "{ram} Go de RAM · {free} Go libres",
   "{ram} GB RAM · {swap} GB swap": "{ram} Go RAM · {swap} Go swap",
   "Microcode {version}": "Microcode {version}",

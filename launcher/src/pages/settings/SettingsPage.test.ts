@@ -4,7 +4,7 @@ import { flushSync } from 'svelte'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import App from '../../app/App.svelte'
 import type { Backend } from '../../lib/backend'
-import type { Config, Definition } from '../../lib/backend/types'
+import type { Config, Definition, TexturesAhead } from '../../lib/backend/types'
 import { i18n } from '../../lib/i18n/index.svelte'
 import { processStatus, testBackend, type TestBackendOptions } from '../../lib/state/fixtures/testBackend'
 import type { MotionEnv } from '../../lib/state/motion.svelte'
@@ -1735,6 +1735,116 @@ describe('Shortcuts', () => {
     await userEvent.setup().click(within(rowOf('Shortcuts')).getByRole('button', { name: 'Create shortcuts' }))
     await waitFor(() => expect(handle.calls.createShortcuts).toHaveLength(1))
     expect(await screen.findByText('Shortcuts created on the Desktop and in the Start menu')).toBeInTheDocument()
+  })
+})
+
+describe('Textures unpacked ahead', () => {
+  const GB = 1024 ** 3
+  const NAME = 'Unpack textures ahead'
+  /** What a backend says there is; its commands do nothing by themselves. */
+  const there = (more: Partial<TexturesAhead> = {}): TexturesAhead => ({
+    there: true,
+    made: 0,
+    drive: 'D:',
+    free: 100 * GB,
+    running: false,
+    done: 0,
+    of: 0,
+    left: 0,
+    ready: null,
+    why: null,
+    ...more,
+  })
+  const openWith = (more: Partial<TexturesAhead> = {}) =>
+    open({ scenario: 'native-ready', tab: /^Game/, commands: { texturesAhead: async () => there(more) } })
+  const row = () => within(rowOf(NAME))
+  const pick = (name: string) => userEvent.setup().click(row().getByRole('radio', { name }))
+
+  test('the row is not there without the native engine', async () => {
+    await open({ tab: /^Game/ })
+    expect(screen.queryByText(NAME, { selector: 'b' })).not.toBeInTheDocument()
+  })
+
+  test('is No at first, and a choice says its room and begins nothing by itself', async () => {
+    await openWith()
+    expect(row().getByRole('radio', { name: 'No' })).toBeChecked()
+    expect(row().queryByRole('button', { name: 'Start' })).not.toBeInTheDocument()
+    await pick('Large ones')
+    expect(rowOf(NAME)).toHaveTextContent('Takes about 17 GB. 100 GB are free on D:.')
+    expect(stores.settings.config.launch.texturesAhead).toBe('large')
+    expect(handle.calls.startTextures).toBeUndefined()
+    await userEvent.setup().click(row().getByRole('button', { name: 'Start' }))
+    await waitFor(() => expect(handle.calls.startTextures).toHaveLength(1))
+    expect(handle.calls.startTextures![0]![1]).toBe(false)
+  })
+
+  test('without the room, the 20 GB that stay free included, it cannot begin and says why', async () => {
+    await openWith()
+    await pick('All')
+    expect(rowOf(NAME)).toHaveTextContent('Not enough room: 172 GB are needed on D:, with 20 GB left free, and 100 GB')
+    expect(row().getByRole('button', { name: 'Start' })).toBeDisabled()
+    await pick('Large ones')
+    expect(row().getByRole('button', { name: 'Start' })).toBeEnabled()
+  })
+
+  test('nor where the game is told to use none of them', async () => {
+    await openWith()
+    await pick('Large ones')
+    stores.settings.setLaunch('dstorageCacheGb', 0)
+    await waitFor(() => expect(rowOf(NAME)).toHaveTextContent('the game would not use them'))
+    expect(row().getByRole('button', { name: 'Start' })).toBeDisabled()
+  })
+
+  test('says how far it is, is paused, and goes on', async () => {
+    await open({ scenario: 'native-ready', tab: /^Game/ })
+    await pick('Large ones')
+    const user = userEvent.setup()
+    await user.click(row().getByRole('button', { name: 'Start' }))
+    expect(await row().findByText('34% done, about 10 min left')).toBeInTheDocument()
+    expect(row().getByRole('progressbar')).toHaveAttribute('aria-valuenow', '34')
+    await user.click(row().getByRole('button', { name: 'Pause' }))
+    expect(await row().findByRole('button', { name: 'Go on' })).toBeEnabled()
+    expect(row().getByRole('button', { name: 'Delete (5.4 GB)' })).toBeInTheDocument()
+  })
+
+  test('another choice pauses the one that is being made', async () => {
+    await openWith({ running: true, done: 1, of: 9, left: 60 })
+    await pick('Large ones')
+    await waitFor(() => expect(handle.calls.pauseTextures).toHaveLength(1))
+  })
+
+  test('a game that paused it is named, and all of them hold the large ones', async () => {
+    await openWith({ why: 'game', done: 1, of: 9 })
+    await pick('Large ones')
+    expect(rowOf(NAME)).toHaveTextContent('Paused for the game')
+    cleanup()
+    await openWith({ ready: 'all', made: 142 * GB, free: 1 * GB })
+    await pick('Large ones')
+    expect(rowOf(NAME)).toHaveTextContent('These textures are ready.')
+    expect(row().queryByRole('button', { name: 'Start' })).not.toBeInTheDocument()
+  })
+
+  test('deleting asks once, with the size', async () => {
+    await openWith({ made: 16 * GB })
+    const user = userEvent.setup()
+    await user.click(row().getByRole('button', { name: 'Delete (16 GB)' }))
+    expect(handle.calls.deleteTextures).toBeUndefined()
+    await user.click(row().getByRole('button', { name: 'Click again to delete 16 GB' }))
+    await waitFor(() => expect(handle.calls.deleteTextures).toHaveLength(1))
+  })
+
+  test('a refusal is an error notice', async () => {
+    const startTextures = async () => {
+      throw new Error('Close the game first')
+    }
+    await open({
+      scenario: 'native-ready',
+      tab: /^Game/,
+      commands: { texturesAhead: async () => there(), startTextures },
+    })
+    await pick('Large ones')
+    await userEvent.setup().click(row().getByRole('button', { name: 'Start' }))
+    await waitFor(() => expect(stores.notices.items.map((n) => n.body)).toEqual(['Close the game first']))
   })
 })
 

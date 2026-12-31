@@ -66,6 +66,8 @@ struct Status {
     mod_at_fault: Option<String>,
     /// PLAY only, set when it crashed: the game's file whose copy did not finish (`diagnostics::cut_short`).
     short_file: Option<String>,
+    /// PLAY only, set when it failed: the game's file the native engine found damaged on the drive ([`by_damaged_file`]).
+    damaged_file: Option<String>,
     /// It ended on something the team can look into ([`Runner::crash`]): the interface offers to send a report.
     reportable: bool,
     /// What the game itself gave up with ([`last_words`]), for the interface to show before any general sentence.
@@ -1520,6 +1522,7 @@ fn run_end(
                 });
             }
             status.mods = blamed_mods(kind, &report);
+            status.damaged_file = by_damaged_file(&report).map(str::to_owned);
             status.said = (kind != Kind::Profile).then(|| last_words(&report)).flatten();
             let lost = status.reason == Some(CrashReason::DeviceLost);
             status.removed = report.removed.clone().filter(|_| lost);
@@ -1572,6 +1575,10 @@ struct RunReport {
     memory_refused: bool,
     /// The native engine found bytes of the game's files damaged in memory ([`native_engine::memory_damaged`]).
     memory_damaged: bool,
+    /// The game's file that it found damaged on the drive ([`native_engine::damaged_file`]).
+    damaged_file: Option<String>,
+    /// MFG Unlocker was on in this game ([`unlocker_on`]).
+    unlocker: bool,
     /// The last `Error: …` leonida.exe gave up with.
     error: Option<String>,
     /// The lines under it, after `Caused by:`.
@@ -2054,6 +2061,7 @@ impl Runner {
                 mods: Vec::new(),
                 mod_at_fault: None,
                 short_file: None,
+                damaged_file: None,
                 reportable: false,
                 said: None,
                 unmade_why: None,
@@ -2070,6 +2078,7 @@ impl Runner {
         };
         *active = Active { kind: Some(kind), ..Active::default() };
         drop(active);
+        let unlocker = config::data_dir(&config.paths.data_dir).is_ok_and(|data| unlocker_on(&first, &settings::load_menu(&data)));
         let runner = self.clone();
         let base_dir = base.to_owned();
         *self.crash.lock().unwrap() = None;
@@ -2092,12 +2101,16 @@ impl Runner {
                 .read_identity(&config, stats::Identity::of);
             output.taken.watch_memory(&config);
             let crashes = native_engine::crashes_written(&config);
+            let before = native_engine::log_before(&config);
             let mut result = runner.run(first, &config, &root, &base_dir, diagnostic, &mut output);
+            if let Ok(report) = &mut result {
+                report.unlocker = unlocker;
+            }
             if output.status.native {
                 // leonida.exe hands on a few lines of it alone: the Console and a report have the rest from here.
                 const FIRST: usize = 150;
                 const LINES: usize = 400;
-                let end = native_engine::log_ends(&config, FIRST, LINES);
+                let end = native_engine::log_ends_since(&config, &before, FIRST, LINES);
                 output.lines(&end.into_iter().map(|text| Line { source: "native", text }).collect::<Vec<_>>());
                 #[cfg(target_os = "macos")]
                 if let Some((made, shown)) = native_engine::last_pictures(&config)
@@ -2107,8 +2120,9 @@ impl Runner {
                     output.save_record();
                 }
                 if let Ok(report) = &mut result {
-                    report.memory_damaged = native_engine::memory_damaged(&config);
-                    report.mods.extend(native_engine::last_mods(&config).into_iter().take(5).map(|name| name.chars().take(40).collect::<String>()));
+                    report.memory_damaged = native_engine::memory_damaged(&config, &before);
+                    report.damaged_file = native_engine::damaged_file(&config, &before);
+                    report.mods.extend(native_engine::last_mods(&config, &before).into_iter().take(5).map(|name| name.chars().take(40).collect::<String>()));
                     // (Where Windows' own code, or a driver, was called from: the game's place is in the calls.)
                     if report.native.is_some() {
                         match native_engine::last_crash(&config, crashes, report.fault.first().map(String::as_str), report.code()) {
@@ -2125,13 +2139,12 @@ impl Runner {
             output.status.reportable = crash.is_some();
             *runner.crash.lock().unwrap() = crash;
             // (The game ended: its mods' files are looked at now, not while it played.)
-            let at_fault = result.as_ref().ok().filter(|report| !active.cancelled && kind == Kind::Play && !report.exit.success()).and_then(|report| {
+            let ended = result.as_ref().ok().filter(|report| !active.cancelled && asks_the_calls(kind, report));
+            let at_fault = ended.and_then(|report| {
                 let mods = crate::mods::mods_dir(config.paths.leonida_exe.parent()?);
                 mod_at_fault(report.last_calls(), &report.mods, &mods)
             });
-            let rivatuner = result.as_ref().ok().is_some_and(|report| {
-                !active.cancelled && kind == Kind::Play && !report.exit.success() && rivatuner_among(report.last_calls())
-            });
+            let rivatuner = ended.is_some_and(|report| rivatuner_among(report.last_calls()));
             let words = result.as_ref().ok().filter(|_| !active.cancelled && at_fault.is_none() && !rivatuner).and_then(RunReport::words);
             let mut message = run_end(
                 kind,
@@ -2471,6 +2484,8 @@ impl Runner {
             card_lost: card.is_some(),
             memory_refused,
             memory_damaged: false,
+            damaged_file: None,
+            unlocker: false,
             removed: card.and_then(|(line, next)| device_removed::reason(&line, next.as_deref())),
             raised_clocks,
             error,
@@ -2555,6 +2570,19 @@ fn by_damaged_memory(report: &RunReport) -> bool {
     report.memory_damaged && matches!(crash_reason(report.code(), report.panic.is_some()), AccessViolation | DeviceLost | CppException | FailFast | Other)
 }
 
+/// The game's file to name after a run in which one was damaged on the drive, whatever it ended on: the game can neither play nor load without what
+/// was in it, so this goes before any other advice. (Not where this PC cannot run the game at all, nor where Windows gave no memory: the engine calls a
+/// file damaged as well that it had no memory to unpack.)
+fn by_damaged_file(report: &RunReport) -> Option<&str> {
+    let runs = !matches!(crash_reason(report.code(), report.panic.is_some()), CrashReason::UnsupportedGpu | CrashReason::OldProcessor);
+    report.damaged_file.as_deref().filter(|_| runs && !no_memory_left(report))
+}
+
+/// (`play.notice.damaged_file` in the interface.)
+fn damaged_file_note(file: &str) -> String {
+    format!("A file of the game is damaged: {file}. Open PC Setup and press \"Check all files\": it shows every file that is not as it should be. Copy those again from your Xbox, then play again.")
+}
+
 const DAMAGED_MEMORY: &str = "Part of the game's files was damaged in this PC's memory, while it is fine on the drive. That is a sign of a processor or memory that is not stable, and the game can then close at any moment. Update the PC's BIOS, remove any overclock (XMP or EXPO too), and test the memory.";
 
 /// The game's pools are filled by memory that has to come from the system: where it gives none, they are not to blame.
@@ -2564,6 +2592,9 @@ const NO_MEMORY_LEFT: &str = "Windows had no memory left to give (0x80000003): t
 const NO_MEMORY_LEFT: &str = "The system had no memory left to give (0x80000003). Check Swap in PC Setup, and close other apps before you play.";
 
 fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -> String {
+    if let Some(file) = by_damaged_file(report) {
+        return damaged_file_note(file);
+    }
     if let Some(panic) = &report.panic {
         return diagnose_panic(kind, report.code(), panic);
     }
@@ -2588,9 +2619,9 @@ fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -
     }
     let mut said = if report.native.is_some() && report.code() == Some(CPP_EXCEPTION) {
         // (What it said names the cause at times. The advice is chosen by it, and is all that is written down.)
-        diagnose_cpp_exception(kind, &tail, &format!("{tail}\n{}", report.words.join("\n")), report.vendor)
+        diagnose_cpp_exception(kind, &tail, &format!("{tail}\n{}", report.words.join("\n")), report.vendor, names_unlocker(report))
     } else {
-        diagnose_exit_code(kind, report.code(), &tail, report.vendor)
+        diagnose_exit_code(kind, report.code(), &tail, report.vendor, names_unlocker(report))
     };
     // (The message of a fast fail names no place of its own.)
     if crash_reason(report.code(), false) == CrashReason::FailFast
@@ -2602,6 +2633,21 @@ fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -
         said.push_str(&format!(" The card is overclocked ({clocks}, core and memory): set it back to 0 before anything else."));
     }
     said
+}
+
+/// Whether MFG Unlocker is on in a game that `command` starts: what PLAY says of it, and where it says nothing the choice in the game's own menu, which
+/// stands then ([`mfg_off_said`]). The path of its file is an "on" too.
+fn unlocker_on(command: &Command, menu: &Values) -> bool {
+    let on = |value: &str| !matches!(value.trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "off" | "no");
+    match command.get_envs().find(|(name, _)| *name == "LEONIDA_MFG_UNLOCKER") {
+        Some((_, value)) => value.is_some_and(|value| on(&value.to_string_lossy())),
+        None => menu.get("mfg_unlocker").is_some_and(|value| on(value)),
+    }
+}
+
+/// Whether the advice on a crash may name MFG Unlocker: it was on, and the card is not an AMD or an Intel one, for which it does nothing.
+fn names_unlocker(report: &RunReport) -> bool {
+    report.unlocker && !matches!(report.vendor, Some(0x1002 | 0x8086))
 }
 
 /// What to try after the card was lost. Every maker's driver comes from the same two places on Linux, and the shader
@@ -2699,9 +2745,14 @@ fn rivatuner_among(calls: &[String]) -> bool {
 /// The Console's line then. (It may only have been on the way there, as a mod.)
 const RIVATUNER_NOTE: &str = "The game stopped in the middle of a call of RivaTuner Statistics Server, the overlay that comes with MSI Afterburner: close both first, then play again.";
 
-/// The mods to name for a failed run: PLAY's, unless the card cannot run the game at all.
+/// The mods to name for a failed run: PLAY's, unless the card cannot run the game at all, or a damaged file is named.
 fn blamed_mods(kind: Kind, report: &RunReport) -> Vec<String> {
-    if kind != Kind::Play || report.exit.code() == Some(78) { Vec::new() } else { report.mods.clone() }
+    if kind != Kind::Play || report.exit.code() == Some(78) || by_damaged_file(report).is_some() { Vec::new() } else { report.mods.clone() }
+}
+
+/// Whether the calls a run ended in are looked at for a mod or an overlay to name: a PLAY that failed, and of which no damaged file is named.
+fn asks_the_calls(kind: Kind, report: &RunReport) -> bool {
+    kind == Kind::Play && !report.exit.success() && by_damaged_file(report).is_none()
 }
 
 /// Mandy stopped on an internal error of its own (a Rust panic). Those also
@@ -2719,7 +2770,8 @@ fn diagnose_panic(kind: Kind, code: Option<i32>, panic: &str) -> String {
     )
 }
 
-fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str, vendor: Option<u32>) -> String {
+/// (`unlocker`: MFG Unlocker may be named, [`names_unlocker`].)
+fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str, vendor: Option<u32>, unlocker: bool) -> String {
     let Some(raw) = code else {
         return format!("{} ended unexpectedly", kind.label());
     };
@@ -2740,7 +2792,8 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str, vendor: O
             if lower.contains("amdxc64.dll") {
                 "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, delete the cache folder, and try Series S.".into()
             } else if lower.contains("nvwgf2umx.dll") || lower.contains("nvgpucomp64.dll") || lower.contains("sl.interposer") || lower.contains("mfgunlocker") {
-                "Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off Built-in MFG-Unlocker or Frame Generation, and update your NVIDIA driver.".into()
+                let also = if unlocker { "MFG Unlocker or " } else { "" };
+                format!("Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off {also}Frame Generation, and update your NVIDIA driver.")
             } else if lower.contains("leonida-image-") {
                 #[cfg(target_os = "linux")]
                 {
@@ -2751,13 +2804,14 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str, vendor: O
                     "Crash (0xC0000005 inside game code): Check that your Windows pagefile is System Managed (at least 2x RAM) and verify your game .rpf files are not corrupted.".into()
                 }
             } else {
+                let first = if unlocker { "Try turning off MFG Unlocker in Settings -> Upscaling. " } else { "" };
                 #[cfg(target_os = "linux")]
                 {
-                    "Crash (0xC0000005 access violation): Try disabling Built-in MFG-Unlocker in Settings -> Upscaling, check Swap and vm.max_map_count in PC Setup, and look at crashes.log in Open Logs Folder.".into()
+                    format!("Crash (0xC0000005 access violation): {first}Check Swap and vm.max_map_count in PC Setup, and look at crashes.log in Open Logs Folder.")
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
-                    "Crash (0xC0000005 access violation): Try disabling Built-in MFG-Unlocker in Settings -> Upscaling, ensure Windows pagefile is System Managed, and check crashes.log in Open Logs Folder.".into()
+                    format!("Crash (0xC0000005 access violation): {first}Make sure that the Windows pagefile is System Managed, and check crashes.log in Open Logs Folder.")
                 }
             }
         }
@@ -2790,7 +2844,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str, vendor: O
                 "Game Assertion / Breakpoint (0x80000003): Check data\\7952987A\\crashes.log for the +0x offset, or verify your game files.".into()
             }
         }
-        0xE06D_7363 => diagnose_cpp_exception(kind, crash_tail, crash_tail, vendor),
+        0xE06D_7363 => diagnose_cpp_exception(kind, crash_tail, crash_tail, vendor, unlocker),
         NOT_RESPONDING => {
             "Windows closed the game because it had stopped responding (0xCFFFFFFF). Most often shaders were not ready yet: Compile only prepares them before you play.".into()
         }
@@ -2809,7 +2863,7 @@ fn old_processor(lacks: &str) -> String {
 /// An unhandled C++ exception (0xE06D7363): thrown by the game or by a graphics
 /// component (driver, Streamline, frame generation). Mandy's crash line names
 /// what was thrown; it is shown, with a hint for the causes that `heard` points to.
-fn diagnose_cpp_exception(kind: Kind, crash_tail: &str, heard: &str, vendor: Option<u32>) -> String {
+fn diagnose_cpp_exception(kind: Kind, crash_tail: &str, heard: &str, vendor: Option<u32>, unlocker: bool) -> String {
     let lower = heard.to_ascii_lowercase();
     let thrown = crash_tail
         .lines()
@@ -2846,9 +2900,15 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str, heard: &str, vendor: Opt
             "Windows ran out of memory: set your pagefile to System Managed and close other heavy apps."
         }
     } else if names_streamline(&lower) || lower.contains("mfgunlocker") || lower.contains("nvngx") {
-        "It came from DLSS / Frame Generation: turn off Built-in MFG-Unlocker or Frame Generation and update your NVIDIA driver."
+        if unlocker {
+            "It came from DLSS / Frame Generation: turn off MFG Unlocker or Frame Generation and update your NVIDIA driver."
+        } else {
+            "It came from DLSS / Frame Generation: turn off Frame Generation and update your NVIDIA driver."
+        }
+    } else if unlocker {
+        "Update your GPU driver, try with Frame Generation and MFG Unlocker off, and click Play again. If it keeps happening, report it on Mandy's GitHub with your logs (Log → Open logs folder)."
     } else {
-        "Update your GPU driver, try with Frame Generation and Built-in MFG-Unlocker off, and click Play again. If it keeps happening, report it on Mandy's GitHub with your logs (Log → Open logs folder)."
+        "Update your GPU driver, try with Frame Generation off, and click Play again. If it keeps happening, report it on Mandy's GitHub with your logs (Log → Open logs folder)."
     };
     message.push_str(hint);
     message
@@ -2982,7 +3042,7 @@ mod tests {
         assert_eq!(r(0x8000_0003, false), CrashReason::Other);
         assert_eq!(r(0xCFFF_FFFF, false), CrashReason::NotResponding);
         assert_eq!(serde_json::to_value(CrashReason::NotResponding).unwrap(), "not_responding");
-        let message = diagnose_exit_code(Kind::Play, Some(0xCFFF_FFFF_u32 as i32), "", None);
+        let message = diagnose_exit_code(Kind::Play, Some(0xCFFF_FFFF_u32 as i32), "", None, false);
         assert!(message.contains("0xCFFFFFFF") && message.contains("Compile only"), "{message}");
         assert_eq!(crash_reason(None, false), CrashReason::Other);
     }
@@ -3031,8 +3091,8 @@ mod tests {
         let tail = "unhandled exception 0xe06d7363 at a.dll+0x1 (C++ 0x887a0005 thrown)";
         for vendor in [None, Some(0x10de), Some(0x1002), Some(0x8086)] {
             for said in [
-                diagnose_exit_code(Kind::Play, lost, "", vendor),
-                diagnose_exit_code(Kind::Play, Some(0xE06D_7363_u32 as i32), tail, vendor),
+                diagnose_exit_code(Kind::Play, lost, "", vendor, true),
+                diagnose_exit_code(Kind::Play, Some(0xE06D_7363_u32 as i32), tail, vendor, true),
             ] {
                 assert!(said.contains("Mesa, and Proton") && !said.contains("shader memory"), "{said}");
             }
@@ -3046,8 +3106,8 @@ mod tests {
         let tail = "unhandled exception 0xe06d7363 at a.dll+0x1 (C++ 0x887a0005 thrown)";
         for (vendor, wants) in [(0x10de, "NVIDIA shader memory"), (0x1002, "Radeon driver"), (0x8086, "Intel Arc driver"), (0x1414, "graphics driver")] {
             for said in [
-                diagnose_exit_code(Kind::Play, lost, "", Some(vendor)),
-                diagnose_exit_code(Kind::Play, Some(0xE06D_7363_u32 as i32), tail, Some(vendor)),
+                diagnose_exit_code(Kind::Play, lost, "", Some(vendor), true),
+                diagnose_exit_code(Kind::Play, Some(0xE06D_7363_u32 as i32), tail, Some(vendor), true),
             ] {
                 assert!(said.contains(wants), "{said}");
                 assert_eq!(said.contains("NVIDIA"), vendor == 0x10de, "{said}");
@@ -3116,7 +3176,7 @@ mod tests {
     fn a_fail_fast_is_told_as_one_with_its_common_causes_as_hints() {
         let code = Some(0xC000_0409_u32 as i32);
         assert_eq!(serde_json::to_value(crash_reason(code, false)).unwrap(), "fail_fast");
-        let message = diagnose_exit_code(Kind::Play, code, "", None);
+        let message = diagnose_exit_code(Kind::Play, code, "", None, true);
         assert!(message.contains("0xC0000409"), "{message}");
         assert!(!message.starts_with("Out of"), "{message}");
         assert!(message.contains("Common causes"), "{message}");
@@ -3146,6 +3206,7 @@ mod tests {
             mods: Vec::new(),
             mod_at_fault: None,
             short_file: None,
+            damaged_file: None,
             reportable: false,
             said: None,
             unmade_why: None,
@@ -3414,10 +3475,10 @@ mod tests {
     #[test]
     fn cpp_exceptions_show_what_was_thrown() {
         let tail = "unhandled exception 0xe06d7363 at KERNELBASE.dll+0xc569a (C++ .J = 0x887e0003 thrown)\ntitle said: D3D12 XDXR Error:";
-        let message = diagnose_exit_code(Kind::Play, Some(0xE06D_7363_u32 as i32), tail, None);
+        let message = diagnose_exit_code(Kind::Play, Some(0xE06D_7363_u32 as i32), tail, None, true);
         assert!(message.contains("0xE06D7363"), "{message}");
         assert!(message.contains("D3D12 XDXR Error:"), "{message}");
-        let message = diagnose_exit_code(Kind::Play, Some(0xE06D_7363_u32 as i32), "", None);
+        let message = diagnose_exit_code(Kind::Play, Some(0xE06D_7363_u32 as i32), "", None, true);
         assert!(message.contains("Update your GPU driver"), "{message}");
         assert!(!message.contains("exit code"), "{message}");
     }
@@ -3492,7 +3553,7 @@ mod tests {
 
     #[test]
     fn shader_prepare_crashes_get_their_own_advice() {
-        let message = diagnose_exit_code(Kind::Shaders, Some(0xC000_0005_u32 as i32), "", None);
+        let message = diagnose_exit_code(Kind::Shaders, Some(0xC000_0005_u32 as i32), "", None, true);
         assert!(message.contains("Prepare Shaders again"), "{message}");
         assert!(!message.contains("MFG"), "{message}");
     }
@@ -3597,6 +3658,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
                 mods: Vec::new(),
                 mod_at_fault: None,
                 short_file: None,
+                damaged_file: None,
                 reportable: false,
                 said: None,
                 unmade_why: None,
@@ -3633,6 +3695,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             mods: Vec::new(),
             mod_at_fault: None,
             short_file: None,
+            damaged_file: None,
             reportable: false,
             said: None,
             unmade_why: None,
@@ -4113,6 +4176,90 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         assert_eq!(end(78, true).1, Some(CrashReason::UnsupportedGpu));
     }
 
+    /// A player's game ended a moment after its engine had called a file damaged, and the advice was on frame generation.
+    #[test]
+    fn a_damaged_file_of_the_game_is_named_before_any_other_advice() {
+        let temp = tempfile::tempdir().unwrap();
+        let fault = |place: &str| vec![format!("unhandled exception 0xc0000005 at {place}")];
+        let end = |report: RunReport| {
+            let mut status = active(Kind::Play);
+            let report = RunReport { damaged_file: Some("a b.rpf".into()), mods: vec!["one".into()], ..report };
+            let asks = asks_the_calls(Kind::Play, &report);
+            let message = run_end(Kind::Play, false, Ok(report), None, &mut status, temp.path(), temp.path());
+            (message, status, asks)
+        };
+        let native = |code: u32| RunReport { native: Some(Some(code as i32)), unlocker: true, ..exited(1) };
+        for report in [
+            RunReport { fault: fault("game.exe+0x10"), vendor: Some(0x1002), ..native(0xC000_0005) },
+            RunReport { fault: fault("nvwgf2umx.dll+0x10"), memory_damaged: true, ..native(0xC000_0005) },
+            RunReport { fault: vec!["unhandled exception 0x80000003 at game+0x2219650".into()], ..native(0x8000_0003) },
+            RunReport { raised_clocks: Some("+1 / +2 MHz".into()), ..native(0x887A_0005) },
+            RunReport { panic: Some("panicked at a.rs:1:2:".into()), ..native(101) },
+            RunReport { error: Some("Error: a word".into()), ..exited(1) },
+            native(0xE06D_7363),
+            native(0xC000_0409),
+            native(NOT_RESPONDING),
+        ] {
+            let code = report.code();
+            let (message, status, asks) = end(report);
+            assert_eq!(message, damaged_file_note("a b.rpf"), "{code:x?}");
+            assert_eq!(status.damaged_file.as_deref(), Some("a b.rpf"), "{code:x?}");
+            assert!(status.failed && status.mods.is_empty() && !asks, "{code:x?}: no mod is named beside it");
+        }
+        // What this PC cannot run at all has no use for a better file, and without one all is as before.
+        let (message, status, asks) = end(native(78));
+        assert!(message.contains("exit 78") && status.damaged_file.is_none() && asks, "{message}");
+        // Nor where Windows gave the game no memory: the file may only have found no room to be unpacked in.
+        let (message, status, _) = end(RunReport { fault: vec!["unhandled exception 0x80000003 at game+0x2219650".into()], memory_refused: true, ..native(0x8000_0003) });
+        assert!(message == NO_MEMORY_LEFT && status.damaged_file.is_none(), "{message}");
+        let whole = RunReport { mods: vec!["one".into()], ..native(0xC000_0005) };
+        assert!(asks_the_calls(Kind::Play, &whole) && !asks_the_calls(Kind::Shaders, &whole) && !asks_the_calls(Kind::Play, &exited(0)));
+        assert_eq!(blamed_mods(Kind::Play, &whole), ["one"]);
+        assert!(by_damaged_file(&whole).is_none() && !diagnose_exit(Kind::Play, &whole, temp.path(), temp.path()).contains("damaged"));
+        // It names the page and the button as they are named there.
+        let note = damaged_file_note("a b.rpf");
+        let words: std::collections::BTreeMap<String, String> = serde_json::from_str(include_str!("../../src/lib/i18n/locales/en.json")).unwrap();
+        assert!(note.contains(&format!("press \"{}\"", words["setup.files.check"])) && note.contains(&words["nav.setup"]), "{note}");
+        assert_eq!(serde_json::to_value(active(Kind::Play)).unwrap()["damagedFile"], serde_json::Value::Null);
+    }
+
+    /// MFG Unlocker is for NVIDIA's cards, and one that is off made no crash.
+    #[test]
+    fn mfg_unlocker_is_named_only_where_it_was_on_and_can_be() {
+        let temp = tempfile::tempdir().unwrap();
+        let said = |code: u32, tail: &str, vendor, unlocker| {
+            let report = RunReport { native: Some(Some(code as i32)), fault: vec![tail.to_owned()], vendor, unlocker, ..exited(1) };
+            diagnose_exit(Kind::Play, &report, temp.path(), temp.path())
+        };
+        let cases = [
+            (0xC000_0005, "at game.exe+0x4e8b302", "access violation"),
+            (0xC000_0005, "at nvwgf2umx.dll+0x10", "update your NVIDIA driver"),
+            (0xC000_0005, "at MFGUnlocker.dll+0x10", "update your NVIDIA driver"),
+            (0xE06D_7363, "in sl.interposer.dll", "It came from DLSS / Frame Generation"),
+            (0xE06D_7363, "at game.exe+0x10", "Update your GPU driver, try"),
+        ];
+        for (code, tail, right) in cases {
+            for (vendor, unlocker, named) in [
+                (Some(0x10de), true, true),
+                (None, true, true),
+                (Some(0x10de), false, false),
+                (None, false, false),
+                (Some(0x1002), true, false),
+                (Some(0x8086), true, false),
+            ] {
+                let said = said(code, tail, vendor, unlocker);
+                assert!(said.contains(right), "{tail}: {said}");
+                assert_eq!(said.contains("MFG"), named, "{tail}, {vendor:x?}, {unlocker}: {said}");
+                assert!(!said.contains("  ") && !said.contains(": ,"), "{said}");
+            }
+        }
+        // By the name its switch has.
+        let words: std::collections::BTreeMap<String, String> = serde_json::from_str(include_str!("../../src/lib/i18n/locales/en.json")).unwrap();
+        for (code, tail, _) in cases {
+            assert!(said(code, tail, None, true).contains(&words["settings.upscaling.useMfgUnlocker.label"]), "{tail}");
+        }
+    }
+
     fn exited_like(report: &RunReport) -> Option<Crash> {
         RunReport { fault: report.fault.clone(), ..exited(0xC000_0005) }.crash(Kind::Play)
     }
@@ -4160,7 +4307,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         let exit = std::os::windows::process::ExitStatusExt::from_raw(code);
         #[cfg(unix)]
         let exit = std::os::unix::process::ExitStatusExt::from_raw((code as i32) << 8);
-        RunReport { exit, unknown_prepare: false, compatibility_mode: false, panic: None, panic_said: None, fault: Vec::new(), removed: None, raised_clocks: None, card_lost: false, memory_refused: false, memory_damaged: false, frames: Vec::new(), words: Vec::new(), chance: None, error: None, causes: Vec::new(), mods: Vec::new(), vendor: None, native: None }
+        RunReport { exit, unknown_prepare: false, compatibility_mode: false, panic: None, panic_said: None, fault: Vec::new(), removed: None, raised_clocks: None, card_lost: false, memory_refused: false, memory_damaged: false, damaged_file: None, unlocker: false, frames: Vec::new(), words: Vec::new(), chance: None, error: None, causes: Vec::new(), mods: Vec::new(), vendor: None, native: None }
     }
 
     /// A pool that ran full where Windows gave no memory is not the settings' fault, and one that ran full by itself is not Windows'.
@@ -5240,6 +5387,34 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         assert_eq!(env_value(&child, "LEONIDA_MFG_UNLOCKER").as_deref(), Some("0"));
     }
 
+    /// For the advice on a crash: PLAY's word, the menu's where PLAY says none, and what is typed over both.
+    #[test]
+    fn whether_mfg_unlocker_is_on_is_read_from_what_play_says() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, _, _, mut config) = fixture(temp.path());
+        let data = config::data_dir(&config.paths.data_dir).unwrap();
+        let on = |config: &Config| unlocker_on(&prepare_command(config, &root, Kind::Play).unwrap(), &settings::load_menu(&data));
+        config.launch.use_mfg_unlocker = false;
+        assert!(!on(&config));
+        config.launch.use_mfg_unlocker = true;
+        assert!(on(&config));
+        config.launch.advanced = "LEONIDA_FRAME_GENERATION=off".into();
+        assert!(!on(&config), "nothing in the run needs it");
+        config.launch.advanced = "LEONIDA_MFG_UNLOCKER=0".into();
+        assert!(!on(&config), "typed over the switch");
+        config.launch.use_mfg_unlocker = false;
+        config.launch.advanced = "LEONIDA_MFG_UNLOCKER=1".into();
+        assert!(on(&config), "typed over the switch");
+        config.launch.advanced.clear();
+        settings::save_menu(&data, &Values::from([("mfg_unlocker".into(), "1".into())])).unwrap();
+        assert!(on(&config), "the menu's choice stands");
+        settings::save_menu(&data, &Values::from([("mfg_unlocker".into(), "0".into())])).unwrap();
+        assert!(!on(&config), "the menu's choice stands");
+        let said = |value: &str| unlocker_on(Command::new("leonida.exe").env("LEONIDA_MFG_UNLOCKER", value), &Values::new());
+        assert!(said("a folder/MFGUnlocker.dll") && said("on") && !said(" Off ") && !said("") && !said("no") && !said("false"));
+        assert!(!unlocker_on(&Command::new("leonida.exe"), &Values::new()));
+    }
+
     /// The unlocker is left out only where the run holds frame generation off; settings.ini's "off", which F1 can change
     /// while the game runs, leaves it as before.
     #[test]
@@ -5740,7 +5915,7 @@ mod run_end_and_precompile_lines {
             removed: None,
             raised_clocks: None,
             card_lost: false,
-            memory_refused: false, memory_damaged: false,
+            memory_refused: false, memory_damaged: false, damaged_file: None, unlocker: false,
             error: None,
             causes: Vec::new(),
             mods: Vec::new(),
@@ -5764,6 +5939,7 @@ mod run_end_and_precompile_lines {
             mods: Vec::new(),
             mod_at_fault: None,
             short_file: None,
+            damaged_file: None,
             reportable: false,
             said: None,
             unmade_why: None,

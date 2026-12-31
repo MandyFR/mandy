@@ -164,6 +164,7 @@ const defaultLaunch: LaunchOptions = {
   dlssPreset: 'default',
   subrenderWorkers: 6,
   dstorageCacheGb: null,
+  texturesAhead: 'no',
   useMfgUnlocker: false,
   mfgUnlocker: '',
   displayMode: 'default',

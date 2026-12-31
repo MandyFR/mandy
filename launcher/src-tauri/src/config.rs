@@ -63,6 +63,8 @@ pub struct LaunchOptions {
     /// The game's recording threads, one of [`WORKERS`].
     pub subrender_workers: u8,
     pub dstorage_cache_gb: Option<u64>,
+    /// "no", "large" or "all": the textures a button makes ready ahead for the native engine (textures.rs).
+    pub textures_ahead: String,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
     /// "default" (the game's own choice: F1, Alt+Enter), "borderless" or "windowed": LEONIDA_DISPLAY_MODE.
@@ -99,6 +101,7 @@ impl Default for LaunchOptions {
             dlss_preset: DEFAULT.into(),
             subrender_workers: 8,
             dstorage_cache_gb: None,
+            textures_ahead: crate::textures::NO.into(),
             use_mfg_unlocker: false,
             mfg_unlocker: PathBuf::new(),
             display_mode: DEFAULT.into(),
@@ -475,6 +478,10 @@ impl Config {
                 .dstorage_cache_gb
                 .is_none_or(|amount| amount <= (u64::MAX >> 30)),
             "DirectStorage cache cap is too large"
+        );
+        ensure!(
+            matches!(options.textures_ahead.as_str(), "no" | "large" | "all"),
+            "Choose which textures are made ready"
         );
         ensure!(
             self.language.is_empty() || LANGUAGES.contains(&self.language.as_str()),

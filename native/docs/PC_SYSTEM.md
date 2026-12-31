@@ -333,6 +333,14 @@ never asked for.
   file is damaged (40 seconds over the picture): the engine may wait for what was in it for good, and only show black.
 - **A read into a texture** goes to the renderer's memory for it (`render::landing`), which hears when it is there (`render::landed`).
 
+### Textures unpacked before play
+
+`leonida-native textures <the game's exe> <GB at the most> [<part of a file's name>]` fills the store below before anybody plays (`system/prepare.rs`). The textures
+lie in 57 files of their own beside the archives (`data/ttdb` and the packs', `.ttpf`, 57.9 GiB), each with a table of its blocks at the beginning, and
+the engine reads such a block whole or not at all: so a block of the table is a read of play's. Of 17,753 textures that a game had kept, 17,752 are found there, with the
+same place and lengths. The 108,605 packed the console's own way are 15.6 GiB unpacked, and only those are done, as only those are kept; the 918,223 others are zlib's and
+would be 125.5 GiB more. No archive is opened. Two threads are left to others; whoever ends it goes on there the next time. With `MANDY_LAUNCHER=1` it says how far it is.
+
 ### Textures kept unpacked
 
 Unpacking a texture takes longer than reading it. `<cache>/dstorage/data.bin` and `index.bin` keep them as they are once unpacked, by file (name, size,

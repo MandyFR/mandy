@@ -34,6 +34,8 @@ export function commitRow(stores: Stores, row: LayoutRow, input: RowInput): void
         stores.settings.setGraphicsPreset(String(input), stores.hardware.current)
         return
       }
+      // Another choice than the one that is being made: its button begins that.
+      if (source.key === 'texturesAhead' && stores.textures.now?.running) void stores.textures.pause().catch(() => {})
       if (source.key === 'gameDisplay') {
         // Its name is kept with it, to show while it is not connected.
         const display = stores.displays.current?.find(({ id }) => id.toLowerCase() === String(input).toLowerCase())

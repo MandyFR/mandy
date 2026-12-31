@@ -20,19 +20,8 @@
   import ThisPc from './ThisPc.svelte'
   import { copyText, messageOf } from '../../lib/util'
 
-  const {
-    setup,
-    run,
-    prepare,
-    engine,
-    stats,
-    runtimes,
-    motion,
-    notices,
-    hardware,
-    profileActive,
-    recommend,
-  } = useStores()
+  const { setup, run, prepare, engine, stats, runtimes, motion, notices, hardware, profileActive, recommend } =
+    useStores()
 
   /**
    * An install just ended with a package this card uses still missing (or, after an install by id, still not verified):

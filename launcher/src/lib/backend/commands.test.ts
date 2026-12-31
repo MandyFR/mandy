@@ -262,6 +262,15 @@ const rows: Row[] = [
     command: 'native_engine',
     args: { config },
   },
+  { method: 'texturesAhead', run: (c) => c.texturesAhead(config), command: 'textures_ahead', args: { config } },
+  {
+    method: 'startTextures',
+    run: (c) => c.startTextures(config, true),
+    command: 'start_textures',
+    args: { config, all: true },
+  },
+  { method: 'pauseTextures', run: (c) => c.pauseTextures(), command: 'pause_textures', args: undefined },
+  { method: 'deleteTextures', run: (c) => c.deleteTextures(config), command: 'delete_textures', args: { config } },
   {
     method: 'copyInfo',
     run: (c) => c.copyInfo(config, false),
@@ -350,7 +359,7 @@ describe('commands', () => {
   test('the table covers every command exactly once', () => {
     expect(rows.map((r) => r.command).sort()).toEqual([...COMMAND_NAMES].sort())
     expect(new Set(rows.map((r) => r.method)).size).toBe(rows.length)
-    expect(COMMAND_NAMES).toHaveLength(77)
+    expect(COMMAND_NAMES).toHaveLength(81)
   })
 
   test.each(rows)('$method sends $command with the exact arguments', async (row) => {

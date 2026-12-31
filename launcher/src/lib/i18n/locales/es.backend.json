@@ -75,6 +75,8 @@
   "{mb} MiB": "{mb} MiB",
   "{mb} MiB (driver default)": "{mb} MiB (por defecto del controlador)",
   "{ram} GB RAM": "{ram} GB de RAM",
+  "{ram} GB RAM, {card} GB of it for the card": "{ram} GB de RAM, {card} GB de ellos para la tarjeta gráfica",
+  "{ram} GB RAM, {card} GB of it for the card · {free} GB free": "{ram} GB de RAM, {card} GB de ellos para la tarjeta gráfica · {free} GB libres",
   "{ram} GB RAM · {free} GB free": "{ram} GB de RAM · {free} GB libres",
   "{ram} GB RAM · {swap} GB swap": "{ram} GB RAM · {swap} GB swap",
   "Microcode {version}": "Microcódigo {version}",

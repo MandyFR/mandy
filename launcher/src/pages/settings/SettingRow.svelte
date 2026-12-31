@@ -55,6 +55,7 @@
   import PlaytimeButton from './PlaytimeButton.svelte'
   import Row from './Row.svelte'
   import ShortcutsButton from './ShortcutsButton.svelte'
+  import TexturesAhead from './TexturesAhead.svelte'
   import { useTouch } from './saveContext'
   import ThemeSwatches from './ThemeSwatches.svelte'
   import { messageOf, onMac } from '../../lib/util'
@@ -465,6 +466,7 @@
     {/if}
   {/if}
   {#snippet foot()}
+    {#if row.id === 'texturesAhead'}<TexturesAhead />{/if}
     {#if row.id === 'givenZip' && !stores.knowsPlaces}
       <p class="note">{t('update.error.no_places')}</p>
     {/if}

@@ -109,17 +109,26 @@ pub struct Family(std::os::windows::io::OwnedHandle);
 impl Family {
     /// The family of a process that was only just started. `None`: Windows makes none, and the process stands for itself.
     pub fn of(process: &std::process::Child) -> Option<Self> {
+        // It holds nobody back and ends nobody by itself: a game goes on without its launcher, as it always did.
+        Self::with(process, windows::Win32::System::JobObjects::JOB_OBJECT_LIMIT_BREAKAWAY_OK)
+    }
+
+    /// The same for a program that ends with this one, however this one ends.
+    pub fn bound(process: &std::process::Child) -> Option<Self> {
+        Self::with(process, windows::Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+    }
+
+    fn with(process: &std::process::Child, limit: windows::Win32::System::JobObjects::JOB_OBJECT_LIMIT) -> Option<Self> {
         use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
         use windows::Win32::{
             Foundation::HANDLE,
             System::JobObjects::{
-                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-                JobObjectExtendedLimitInformation, SetInformationJobObject,
+                AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+                SetInformationJobObject,
             },
         };
-        // It holds nobody back and ends nobody by itself: a game goes on without its launcher, as it always did.
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        limits.BasicLimitInformation.LimitFlags = limit;
         // SAFETY: a job without a name that this owns, its limits with their size, and the live process's own handle.
         unsafe {
             let job = CreateJobObjectW(None, windows::core::PCWSTR::null()).ok()?;
@@ -164,6 +173,10 @@ pub struct Family;
 #[cfg(not(windows))]
 impl Family {
     pub fn of(_process: &std::process::Child) -> Option<Self> {
+        None
+    }
+
+    pub fn bound(_process: &std::process::Child) -> Option<Self> {
         None
     }
 

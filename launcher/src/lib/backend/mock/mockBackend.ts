@@ -13,6 +13,7 @@ import type {
   Package,
   ProcessStatus,
   RuntimeProgress,
+  TexturesAhead,
   UpdateProgress,
 } from '../types'
 import type { WindowControls } from '../window'
@@ -140,6 +141,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
   const updateBus = bus<UpdateProgress>()
   const statsBus = bus<LauncherStats>()
   const modBus = bus<ModProgress>()
+  const texturesBus = bus<TexturesAhead>()
 
   let timers: ReturnType<typeof setTimeout>[] = []
   let lastKind: ProcessStatus['kind'] = 'play'
@@ -147,6 +149,18 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
   let packages: Package[] = scenario.packages
   let settings = scenario.settings
   let mods: ModsReport = options.mods ? catalogueMods(options.mods) : sampleMods()
+  let textures: TexturesAhead = {
+    there: scenario.nativeEngine.there,
+    made: 0,
+    drive: 'C:',
+    free: 120 * 1024 ** 3,
+    running: false,
+    done: 0,
+    of: 0,
+    left: 0,
+    ready: null,
+    why: null,
+  }
   let looked: ModLook | null = null
   // 14 h 32 min.
   let played = 52379
@@ -501,6 +515,22 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
       }),
     clearShaderCache: () => Promise.resolve(1234),
     nativeEngine: () => Promise.resolve(scenario.nativeEngine),
+    texturesAhead: () => Promise.resolve(textures),
+    startTextures: () => {
+      textures = { ...textures, running: true, done: 34_000, of: 100_000, left: 600, why: null }
+      texturesBus.emit(textures)
+      return Promise.resolve()
+    },
+    pauseTextures: () => {
+      textures = { ...textures, running: false, made: 5.4 * 1024 ** 3 }
+      texturesBus.emit(textures)
+      return Promise.resolve()
+    },
+    deleteTextures: () => {
+      const { made } = textures
+      textures = { ...textures, running: false, made: 0, ready: null, why: null }
+      return Promise.resolve(made)
+    },
     copyInfo: () => Promise.resolve('Sample diagnostics text.'),
     saveLogs: () => Promise.resolve({ path: 'C:\\Example\\Logs\\sample.zip', warning: null }),
     prepareReport: (_config, _diagnostic, crash) => Promise.resolve(sampleReport(crash)),
@@ -550,6 +580,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
     onPlaytimeChanged: () => Promise.resolve(() => {}),
     onSelfInstallProgress: () => Promise.resolve(() => {}),
     onPcFixProgress: () => Promise.resolve(() => {}),
+    onTexturesAhead: (h) => Promise.resolve(texturesBus.on(h)),
   }
 
   const window: WindowControls = {
