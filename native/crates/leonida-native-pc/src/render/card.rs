@@ -705,7 +705,7 @@ pub fn enough(say: impl Fn(&str)) -> Result<Enough, String> {
         if lacks.is_empty() {
             // SAFETY: a plain query with the structure it is for.
             let lanes = unsafe { asked::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>(&device, D3D12_FEATURE_D3D12_OPTIONS1) }.WaveLaneCountMax;
-            let kind = can.kind([said.VendorId, said.DeviceId], lanes, leaves_barycentrics_out(), crate::panels::on_wine());
+            let kind = can.kind([said.VendorId, said.DeviceId], lanes, crate::panels::on_mac(), leaves_barycentrics_out(), crate::panels::on_wine());
             let memory = memory_for(said.DedicatedVideoMemory as u64, said.SharedSystemMemory as u64, is_inside_the_processor(&device));
             return Ok(Enough { name, memory, kind, in_place: can.in_place, passed: refused });
         }
@@ -716,8 +716,8 @@ pub fn enough(say: impl Fn(&str)) -> Result<Enough, String> {
 
 impl Can {
     /// The word for the programs of a card of this maker and number that can do this. `left_out`: it is to do without barycentrics ([`leaves_barycentrics_out`]).
-    fn kind(&self, [vendor, device]: [u32; 2], lanes: u32, left_out: bool, wine: bool) -> String {
-        kind_of(vendor, device, lanes, crate::panels::on_mac(), self.rays >= D3D12_RAYTRACING_TIER_1_1.0, self.barycentrics && !left_out, wine)
+    fn kind(&self, [vendor, device]: [u32; 2], lanes: u32, mac: bool, left_out: bool, wine: bool) -> String {
+        kind_of(vendor, device, lanes, mac, self.rays >= D3D12_RAYTRACING_TIER_1_1.0, self.barycentrics && !left_out, wine)
     }
 }
 
@@ -873,10 +873,10 @@ mod tests {
         assert!(Can { barycentrics: false, ..enough }.lacks().is_empty(), "programs are made without");
         // What it says of itself is in the word for its programs, and so is the switch that has one do without.
         let (a750, rtx) = ([0x8086, 0x56a1], [0x10de, 1]);
-        assert_eq!(Can { barycentrics: false, ..enough }.kind(a750, 32, false, false), "intel-32-without-barycentrics");
-        assert_eq!([enough.kind(a750, 32, false, false), enough.kind(rtx, 32, false, false)], ["intel-32", "nvidia-32"]);
-        assert_eq!(enough.kind(rtx, 32, true, false), "nvidia-32-without-barycentrics");
-        assert_eq!(Can { rays: 0, ..enough }.kind(rtx, 32, false, false), "nvidia-32-without-rays");
+        assert_eq!(Can { barycentrics: false, ..enough }.kind(a750, 32, false, false, false), "intel-32-without-barycentrics");
+        assert_eq!([enough.kind(a750, 32, false, false, false), enough.kind(rtx, 32, false, false, false)], ["intel-32", "nvidia-32"]);
+        assert_eq!(enough.kind(rtx, 32, false, true, false), "nvidia-32-without-barycentrics");
+        assert_eq!(Can { rays: 0, ..enough }.kind(rtx, 32, false, false, false), "nvidia-32-without-rays");
         assert!(Can { in_place: false, ..enough }.lacks().is_empty(), "what the processor writes goes by copies there");
     }
 
