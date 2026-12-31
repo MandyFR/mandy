@@ -47,6 +47,8 @@ pub(crate) struct Broken {
     all: Mutex<HashMap<Name, String>>,
     /// Those of the list before ([`BEFORE`]), for the game alone.
     before: HashSet<Name>,
+    /// Those the PC had no memory for ([`Self::stands_back`]). Not on the disk.
+    for_now: Mutex<HashSet<Name>>,
     /// What the driver compiles now, the one it began with first in front.
     now: Mutex<Vec<(Name, String, Instant)>>,
 }
@@ -117,7 +119,7 @@ impl Broken {
             let _ = std::fs::remove_file(&path);
             HashMap::new()
         });
-        Broken { path, title, all: Mutex::new(all), before: HashSet::new(), now: Mutex::default() }
+        Broken { path, title, all: Mutex::new(all), before: HashSet::new(), for_now: Mutex::default(), now: Mutex::default() }
     }
 
     fn all(&self) -> MutexGuard<'_, HashMap<Name, String>> {
@@ -139,7 +141,17 @@ impl Broken {
     }
 
     pub(super) fn has(&self, name: Name) -> bool {
-        self.before.contains(&name) || self.all().contains_key(&name)
+        self.before.contains(&name) || self.all().contains_key(&name) || self.for_now.lock().unwrap_or_else(PoisonError::into_inner).contains(&name)
+    }
+
+    /// The PC had no memory for this one, which has another form. It counts as on the list as long as this process lives, and the next start tries it again.
+    pub(super) fn stands_back(&self, name: Name) {
+        self.for_now.lock().unwrap_or_else(PoisonError::into_inner).insert(name);
+    }
+
+    /// Whether any did.
+    pub(super) fn has_stood_back(&self) -> bool {
+        !self.for_now.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
     }
 
     pub(super) fn names(&self) -> Vec<Name> {
