@@ -1949,6 +1949,11 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After Xiaohu 4.2.0 (`2cd9da2`, larpxiaohu, GPL-3.0-or-later), its `engine/water_clock.rs`: the three calls, and that the water's step is the time a frame took. Written anew for both engines.
 
+`../apps/leonida/src/street_lamps.rs` (both engines)
+
+- After recompdev/tequila (`607b68eb`, freshdyn0, GPL-3.0-or-later), its `street_lamps.rs`, which has it from LarpSandwich Native (`engine/lamps.rs`, GPL-3.0-or-later) and that from
+  crsN's Nightlight Fix (GPL-3.0-or-later): where the title keeps its distant lights, by what a street lamp is known, and how others keep their places in the list. Written anew for both engines.
+
 `../crates/leonida-gpu/src/drivers_own.rs` (both engines)
 
 - From clancy-larp v3.1.15 (`923634fc`, ka1qux, GPL-3.0-or-later), its `render/drivers_own.rs`: what AMD's driver makes for itself has the highest rank on the card.

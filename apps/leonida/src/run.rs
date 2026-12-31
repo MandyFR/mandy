@@ -270,6 +270,7 @@ pub fn run(
     crate::record_sets::install(&hash, image.base());
     crate::water_order::install(&hash, image.base());
     crate::water_clock::install(&hash, image.base());
+    crate::street_lamps::install(&hash, image.base());
     crate::occlusion_stats::install(&hash, image.base());
     // After it: the functions it times stay the title's.
     // SAFETY: the image is mapped there and none of its code runs yet.

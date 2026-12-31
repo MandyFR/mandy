@@ -87,6 +87,7 @@ mod sooner;
 mod sound_effects;
 mod spare_jobs;
 mod stream_speed;
+mod street_lamps;
 mod subrender;
 mod reset_pass;
 mod texture_room;
