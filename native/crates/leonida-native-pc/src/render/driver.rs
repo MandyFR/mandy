@@ -408,8 +408,8 @@ fn its_threads() -> impl Iterator<Item = u32> {
 }
 
 /// Puts the new ones among them aside, if that is asked for ([`super::driver_aside`]).
-pub(super) fn put_aside(placed: &mut Vec<u32>) {
-    super::driver_aside::put(its_threads(), placed);
+pub(super) fn put_aside() {
+    super::driver_aside::put(its_threads());
 }
 
 /// The time they took.
