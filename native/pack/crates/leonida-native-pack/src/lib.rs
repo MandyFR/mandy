@@ -415,7 +415,7 @@ const CHANGED: &[(u32, fn(u64) -> bool)] = &[
         h == RAIN || h == WATER_RESOLVED || these.iter().any(|these| these.contains(&h))
     }),
     // (And ours that says which pixels get a ray of the reflections: ours are put into every new pack as this version has them.)
-    (7, |h| h == CONCRETE || GATHERED.contains(&h)),
+    (7, |h| h == CONCRETE || GATHERED.contains(&h) || emit::loads_moved(h)),
 ];
 
 /// Whether what changed since number `since` is known: every number behind it is in [`CHANGED`], and it is none of a later version.

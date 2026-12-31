@@ -463,6 +463,17 @@ on leaves, all eleven things written are the same. At 2560x1440 a run took 0.77 
 light 1.16, with none at all 1.21, against 0.85 for both. NVIDIA's cards had the translated program in their pack until version 5; it has a form with its views
 at registers now (`.compute.tabled`). Nobody has yet looked at leaves with it in the game.
 
+Its mean of the light round a point reads four places at a time. One after the other each is waited for, and all eight at once take so many registers that it is
+slower again. Beside itself as it was, with made-up inputs and the same words written, it takes 4 to 18 % less (RTX 4070 Laptop).
+
+### Views at registers, and loads round a branch
+
+The sun's shadow in its cascades (`191ecaed66eea3b1`) is ours too, and looked its views up in the descriptor heap by number, constants as raw words among them. NVIDIA's
+cards now have it with its views at registers and its constants as constants (`.compute.tabled`): 24 % less where a tile has all kinds of surfaces, 45 % on plain
+ground, the same words written. Two translated programs have their loads elsewhere (`emit/by_hash.rs`, `LOADS_MOVED`): `a53a7977fe762268` asks ahead of a branch
+for the first four loads behind it, 7 to 8 % less; `2dc364df5d3278b8` loads what one side of a branch alone reads on that side, 2 to 6 % less. It is a matter of the
+program: the same moves gave nothing in `940c2635dc1312f4`, and cost up to 3 % in the fog's march. All off the game, with made-up inputs (RTX 4070 Laptop).
+
 At the lowest setting of the indirect light the program compares no directions (its tolerance is 0). The title then leaves the weight of the light of the
 frame before at nought, so every frame starts from nothing: grain that crawls. Ours keeps the weight there.
 
@@ -1773,7 +1784,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_VSYNC=1` | every present waits for the screen's refresh (as `sync_interval`) |
 | `LEONIDA_NATIVE_NO_TEARING=1` | presents are left to the desktop, which shows them with the refresh (the menu's VSync, `LEONIDA_VSYNC` of the usual engine); pictures of Streamline's frame generation wait for the refresh, where it says that they can |
 | `LEONIDA_FPS_PANEL=off`, `=small`, `=full` | what F3 shows from the start, whatever it was left at |
-| `LEONIDA_NATIVE_SHORTER=0`, `=1`, `=<hash>[,...]` | 56 shorter versions of 45 of the game's programs, on with NVIDIA's cards and off with others until they were looked at there; `1`: all, hashes: all but those. Each is used only where its bindings, signatures and wanted features fit the pack's own. `render/shorter/alike.rs` sets one beside the game's own on the card. Five of them, the usual engine's, take 35 to 88 % less than the pack's own there (RTX 4070 Laptop, made-up inputs): the local exposure's grid `fd46520032208bed`, the sun's shadow outside the cascades `65de113e23fa4fdd` and `804b342cb4b9d1e9`, the bins of rays `2809db6c31de483d` and `9d1d228b02e56a96`; not measured in the game. The light from the probes for leaves, cloth and skin (`940c2635dc1312f4`) takes 7 to 12 % less there where a surface is large, and the same where every pixel is another one. The journal names once, with the reason, those that are on and that the pack has no place for |
+| `LEONIDA_NATIVE_SHORTER=0`, `=1`, `=<hash>[,...]` | 57 shorter versions of 46 of the game's programs, on with NVIDIA's cards and off with others until they were looked at there; `1`: all, hashes: all but those. Each is used only where its bindings, signatures and wanted features fit the pack's own. `render/shorter/alike.rs` sets one beside the game's own on the card. Five of them, the usual engine's, take 35 to 88 % less than the pack's own there (RTX 4070 Laptop, made-up inputs): the local exposure's grid `fd46520032208bed`, the sun's shadow outside the cascades `65de113e23fa4fdd` and `804b342cb4b9d1e9`, the bins of rays `2809db6c31de483d` and `9d1d228b02e56a96`; not measured in the game. The light from the probes for leaves, cloth and skin (`940c2635dc1312f4`) takes 7 to 12 % less there where a surface is large, and the same where every pixel is another one. The light that bounces (`34fb51b8a0312e82`) is ours in the pack already; the one here reads the light round a point four places at a time, for 4 to 18 % less with the same words written. The journal names once, with the reason, those that are on and that the pack has no place for |
 | `LEONIDA_NATIVE_SHADER_LANES=1`, `=0` | NVIDIA's cards under Windows: some mesh programs take several of the console's lanes in a thread (on; "Several lanes in a thread"). The first start with it makes `render.woven.pack` within seconds and compiles the pipelines of those programs; `0` is the way back, and finds the usual pipelines as they were |
 | `LEONIDA_NATIVE_HALF_PAIRS=1`, `=0` | NVIDIA's cards under Windows: 16-bit values go from mesh to pixel programs two to a dword (on; "16-bit values two to a dword"). The first start with it makes `render.packed.pack` and compiles the pipelines of those pairs; `0` is the way back, and finds the usual pipelines as they were |
 | `LEONIDA_NATIVE_ANISO=<0 to 16>`, `LEONIDA_NATIVE_ANISO_ALL=0` | samples for surfaces seen at a slant (16); only where the engine's sampler asks for several itself |

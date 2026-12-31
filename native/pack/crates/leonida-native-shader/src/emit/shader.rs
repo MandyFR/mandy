@@ -1126,6 +1126,12 @@ impl Shader {
             if super::lower::host_uses_wave64() && !wave32 {
                 self.m.look_at_both_ballot_words();
             }
+            // (Behind all that joins loads and takes branches out: what is left of both is what it goes by.)
+            match super::by_hash::current_lowering().loads_moved {
+                Some(super::by_hash::Loads::Ahead(most)) => drop(self.m.ask_ahead(most)),
+                Some(super::by_hash::Loads::WhereRead) => drop(self.m.load_where_read()),
+                None => {}
+            }
             let used = self.m.usage();
             // (A skip is a wave operation the lowering knew nothing of.)
             if used.wave_ops {
