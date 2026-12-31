@@ -262,6 +262,7 @@ pub fn run(
     crate::old_page::install(&hash, image.base());
     crate::early_heap::install(&hash, image.base());
     crate::named_room::install(&hash, image.base());
+    crate::list_room::install(&hash, image.base());
     crate::tree_reflections::install(&hash, image.base());
     crate::sound_effects::install(&hash, image.base());
     crate::lists_of_returns::install(&hash, image.base());
