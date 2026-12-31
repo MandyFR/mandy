@@ -13,6 +13,21 @@ mod ground;
 mod rain;
 mod schedule;
 
+#[allow(unused_imports)]
+pub use ground::drops_fall;
+
+/// Has [`drops_fall`] know, whatever of this is in place, for the image mapped at `base` for good.
+///
+/// # Safety
+/// It is: the build of that hash.
+#[allow(dead_code)]
+pub unsafe fn drops_fall_at(blake3_hex: &str, base: usize) {
+    if let Some(table) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.weather) {
+        // SAFETY: by contract.
+        unsafe { ground::look_at(&table, base) };
+    }
+}
+
 /// The title's update as it was.
 static UPDATE: AtomicUsize = AtomicUsize::new(0);
 
