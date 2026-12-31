@@ -17,6 +17,8 @@ const AMD: u32 = 0x1002;
 pub(crate) enum Rdna {
     /// RX 5000: no ray tracing.
     One,
+    /// An ASRock BC-250: RDNA 1 with instructions for ray tracing (GFX1013). Linux alone has a driver for it.
+    OneAndRays,
     /// RX 6000, and the processors with a Radeon 680M or 660M, a Steam Deck's, a desktop Ryzen's own graphics.
     Two,
     /// RX 7000, and the processors with a Radeon 780M, 760M or 740M.
@@ -32,6 +34,7 @@ impl Rdna {
     fn name(self) -> &'static str {
         match self {
             Rdna::One => "RDNA 1 (RX 5000)",
+            Rdna::OneAndRays => "RDNA 1 with ray tracing (BC-250)",
             Rdna::Two => "RDNA 2 (RX 6000)",
             Rdna::Three => "RDNA 3 (RX 7000)",
             Rdna::ThreeAndHalf => "RDNA 3.5",
@@ -58,6 +61,8 @@ impl Card {
         let (generation, integrated) = match device {
             // Navi 10, 14, 12.
             0x7310..=0x731F | 0x7340..=0x734F | 0x7360..=0x736F => (Some(One), false),
+            // Cyan Skillfish, the BC-250's (two).
+            0x13FE | 0x143F => (Some(OneAndRays), true),
             // Navi 33's laptop part, among Navi 23's ids (RX 7600M XT).
             0x73F0 => (Some(Three), false),
             // Navi 21, 22, 23; Navi 24.
@@ -83,9 +88,15 @@ impl Card {
     }
 
     /// Whether its graphics are of RDNA 2 or later: those that trace rays, on which other ports measured the defaults
-    /// that ask this. False for an id the table does not know.
+    /// that ask this. False for an id the table does not know, and for a BC-250, on which nobody measured them.
     pub(crate) fn traces(&self) -> bool {
         self.generation.is_some_and(|g| g >= Rdna::Two)
+    }
+
+    /// An ASRock BC-250: what its player is told of a driver that lacks something is another thing
+    /// ([`crate::refusal`]).
+    pub(crate) fn is_bc_250(&self) -> bool {
+        self.generation == Some(Rdna::OneAndRays)
     }
 }
 
@@ -149,6 +160,8 @@ mod tests {
         for (id, generation) in [
             (0x731F, Rdna::One),            // RX 5700 XT
             (0x7340, Rdna::One),            // RX 5500 XT
+            (0x13FE, Rdna::OneAndRays),     // BC-250
+            (0x143F, Rdna::OneAndRays),     // the same chip
             (0x73BF, Rdna::Two),            // RX 6800 XT, 6900 XT
             (0x73A5, Rdna::Two),            // RX 6950 XT
             (0x73DF, Rdna::Two),            // RX 6700 XT
@@ -180,7 +193,7 @@ mod tests {
 
     #[test]
     fn a_processors_own_graphics_are_known_as_such() {
-        for id in [0x1681, 0x163F, 0x164E, 0x15BF, 0x164F, 0x1900, 0x150E, 0x1586, 0x1902] {
+        for id in [0x1681, 0x163F, 0x164E, 0x15BF, 0x164F, 0x1900, 0x150E, 0x1586, 0x1902, 0x13FE] {
             assert!(Card::of(id).integrated, "{id:#06x}");
         }
         for id in [0x73BF, 0x7480, 0x7550, 0x731F] {
@@ -220,8 +233,18 @@ mod tests {
         for id in [0x73FF, 0x7480, 0x7550, 0x1586, 0x1681] {
             assert!(Card::of(id).traces(), "{id:#06x}");
         }
-        for id in [0x731F, 0x67DF, 0x1234] {
+        for id in [0x731F, 0x67DF, 0x1234, 0x13FE] {
             assert!(!Card::of(id).traces(), "{id:#06x}");
+        }
+    }
+
+    #[test]
+    fn a_bc_250_is_known_and_no_other_card_is_one() {
+        for id in 0..=0xFFFF {
+            assert_eq!(Card::of(id).is_bc_250(), matches!(id, 0x13FE | 0x143F), "{id:#06x}");
+        }
+        for vendor in [0x10DE, 0x8086, 0] {
+            assert!(of_ids(vendor, 0x13FE).is_none(), "{vendor:#06x}");
         }
     }
 
@@ -240,6 +263,7 @@ mod tests {
     fn the_line_names_the_card() {
         assert_eq!(line(Card::of(0x7480)), "AMD card: RDNA 3 (RX 7000), device 0x7480");
         assert_eq!(line(Card::of(0x1586)), "AMD card: RDNA 3.5, a processor's own graphics, device 0x1586");
+        assert_eq!(line(Card::of(0x13FE)), "AMD card: RDNA 1 with ray tracing (BC-250), a processor's own graphics, device 0x13fe");
         assert_eq!(line(Card::of(0x1234)), "AMD card: of a generation this version does not know, device 0x1234");
     }
 }
