@@ -2090,6 +2090,12 @@ pub struct BrokenHalves {
     pub unsure: &'static [usize],
     /// Those whose callers have one: a bone without a name, or with nothing below it.
     pub unsure_or_none: &'static [usize],
+    /// `(skeleton, number)`, no result: something is noted for a bone of the other half, by the number its name has in the
+    /// first one.
+    pub noted: CallSite,
+    /// `(skeleton, 1, (table, its length), who has the list, 0)`: the places of all bones go into a table on the stack, one for
+    /// each. The caller then reads it by the numbers in the list, which nobody compared with the length.
+    pub places: CallSite,
 }
 
 /// A hit nobody survives, and the part of an object it needs without a look at whether it is there (`apps/leonida`
@@ -3035,6 +3041,8 @@ const HOOKS: &[Hooks] = &[Hooks {
             0x532_F385, 0x532_F66A, 0x542_B9F3, 0x5BE_7405, 0x5D8_9B1D,
         ],
         unsure_or_none: &[0x40A_EDF2, 0x43C_02BF, 0x43C_034D, 0x522_919C, 0x528_A96E],
+        noted: CallSite { rva: 0x208_E91D, target: 0x6_E9F0 },
+        places: CallSite { rva: 0x50B_7751, target: 0x3_4860 },
     }),
     missing_part: Some(MissingPart {
         // push r15; push r14; push r12.
