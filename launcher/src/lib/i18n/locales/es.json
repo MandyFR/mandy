@@ -1606,7 +1606,7 @@
   "setting.world_height_shadow_quality.choice.3": "3",
   "setting.world_height_shadow_quality.hint": "",
   "setting.world_height_shadow_quality.label": "Calidad de las sombras del terreno",
-  "settings.advanced.dsCache.hint": "Se descomprimen una vez y luego se leen del disco: algo menos de trabajo para el procesador. Se añaden al jugar. Auto: hasta 20 GB con el motor nativo, según el espacio libre.",
+  "settings.advanced.dsCache.hint": "Se descomprimen una vez y luego se leen del disco: algo menos de trabajo para el procesador. Se añaden al jugar. Auto: hasta 20 GB con el motor Nativo o 256 GB con el Estable, según el espacio libre.",
   "settings.advanced.dsCache.label": "Texturas listas",
   "settings.advanced.dsCache.option.0": "No",
   "settings.advanced.dsCache.option.20": "20 GB",

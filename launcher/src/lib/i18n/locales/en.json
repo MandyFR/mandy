@@ -1606,7 +1606,7 @@
   "setting.world_height_shadow_quality.choice.3": "3",
   "setting.world_height_shadow_quality.hint": "",
   "setting.world_height_shadow_quality.label": "Terrain shadow quality",
-  "settings.advanced.dsCache.hint": "Unpacked once, then read from the disk: a little less work for the processor. They fill up as you play. Auto: up to 20 GB with the native engine, by the free space.",
+  "settings.advanced.dsCache.hint": "Unpacked once, then read from the disk: a little less work for the processor. They fill up as you play. Auto: up to 20 GB on Native or 256 GB on Stable, depending on free space.",
   "settings.advanced.dsCache.label": "Textures kept ready",
   "settings.advanced.dsCache.option.0": "Off",
   "settings.advanced.dsCache.option.20": "20 GB",
