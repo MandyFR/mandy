@@ -20,6 +20,7 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
 use windows::core::Interface;
 
+use super::asked;
 use super::decode::{self, family, members, pc_format, typeless};
 use super::files::Name;
 use super::files_spares::{self as spares, Place, Shape, Spares};
@@ -1161,6 +1162,7 @@ impl Card {
             };
             let mut heap: Option<ID3D12Heap> = None;
             // SAFETY: a plain creation.
+            let _call = asked::begins(asked::What::Heap, "textures of the files", size);
             unsafe { self.device.CreateHeap(&desc, &mut heap) }.map(|()| heap)
         };
         let ordinary = (full && limit::ordinary_has(size)).then(|| make(limit::ordinary(), D3D12_HEAP_FLAG_NONE).ok().flatten()).flatten();
@@ -1173,7 +1175,7 @@ impl Card {
                 // made as any other. (origin: NOTICE.md))
                 let later = || {
                     let heap = make(cards, D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT).ok().flatten()?;
-                    self.comes(&heap).map(|ready| (heap, ready))
+                    self.comes(&heap, size).map(|ready| (heap, ready))
                 };
                 let made = if self.keep_heaps.load(Relaxed) || !self.heaps_later.load(Relaxed) { None } else { later() };
                 let made = match made {
@@ -1196,13 +1198,16 @@ impl Card {
     }
 
     /// Windows is to find memory for a heap that has none yet: the value of [`Self::resident`] when it has. `None`: it will not.
-    fn comes(&self, heap: &ID3D12Heap) -> Option<u64> {
+    fn comes(&self, heap: &ID3D12Heap, bytes: u64) -> Option<u64> {
         let its = [Some(heap.cast::<ID3D12Pageable>().ok()?)];
         // (The values are signalled in the order they were asked for.)
         let mut asked = lock(&self.asked);
+        let call = asked::begins(asked::What::Later, "textures of the files", bytes);
         // SAFETY: a live heap and our fence.
         unsafe { self.device.EnqueueMakeResident(D3D12_RESIDENCY_FLAG_NONE, &its, &self.resident, *asked + 1) }.ok()?;
+        drop(call);
         *asked += 1;
+        asked::follows(asked::What::Later, "textures of the files", bytes, &self.resident, *asked);
         Some(*asked)
     }
 
