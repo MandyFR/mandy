@@ -2000,3 +2000,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After this repository's own `crates/leonida-shader/src/emit/bitcode/opt/quad_gradients.rs`: a texture read behind a branch that only some pixels of a quad take is
   one at the level the whole quad asks for. Which values all lanes have alike is told by this converter's own rules.
+
+`crates/leonida-native-pc/src/render/pipelines.rs` (`AGAIN`, `may_pass`, `put_off`)
+
+- From clancy-larp v3.1.17 (`d89b16bb`, ka1qux, GPL-3.0-or-later): a pipeline the driver refuses for a moment is asked for again. That no draw waits meanwhile, and that what the
+  driver was at for long is not asked for again, is ours.

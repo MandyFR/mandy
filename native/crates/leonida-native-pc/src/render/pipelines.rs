@@ -112,6 +112,9 @@ pub struct Made {
     last: AtomicU32,
     /// Since when a thread makes it, by [`clock`]. 0: none does.
     since: AtomicU64,
+    /// How often the driver refused it since it was there last, and when it may be asked again, by [`clock`] ([`AGAIN`]).
+    tries: AtomicU8,
+    again: AtomicU64,
     /// What the card notes when a list goes on with it ([`super::stood`]).
     marked: OnceLock<u32>,
 }
@@ -140,6 +143,35 @@ fn too_long() -> Duration {
         return Duration::ZERO;
     }
     TOO_LONG
+}
+
+/// So long after a refusal that may pass (the PC was out of memory for a moment, say) the driver is asked again, the second time after the second of
+/// these, and so on. After the last the pipeline has failed for good. What such a pipeline draws is missing meanwhile: a skin is black. (origin: NOTICE.md)
+const AGAIN: [Duration; 5] = [Duration::from_millis(250), Duration::from_secs(1), Duration::from_secs(4), Duration::from_secs(15), Duration::from_secs(60)];
+/// What the driver refuses after more than this is not asked for again: the longest that players' draws waited for took 3.3 s, and a compiler that was at
+/// work for so long may have been what took the PC's memory ([`super::filling`]).
+const AT_WORK_ON_IT: Duration = Duration::from_secs(10);
+
+/// `LEONIDA_NATIVE_PIPELINES_AGAIN=0`: what the driver refuses once has failed for good, as up to 2.2.6.
+const ASKED_AGAIN: &str = "LEONIDA_NATIVE_PIPELINES_AGAIN";
+
+/// Whether it is asked again at all, by what [`ASKED_AGAIN`] says.
+fn asks_again(said: Option<&str>) -> bool {
+    !said.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Whether the driver may take what it refused with these words after so long another time. (What is wrong with the description, E_INVALIDARG, stays
+/// wrong; and what we leave out by a rule the driver was never asked for.)
+fn may_pass(why: &str, took: Duration) -> bool {
+    why.contains("the card refuses it") && !why.contains("(0x80070057)") && took <= AT_WORK_ON_IT
+}
+
+/// So many refusals the log has one by one. (A PC out of memory has hundreds refused at once.)
+const TOLD_REFUSED: u64 = 40;
+
+/// Whether the log is told of this one, the how-manyth of all: of the first each, then of every one at which their number has doubled.
+fn tells(refusal: u64) -> bool {
+    refusal <= TOLD_REFUSED || refusal.is_power_of_two()
 }
 
 /// Milliseconds, and never few.
@@ -277,12 +309,32 @@ impl Made {
         match result {
             Ok(state) => {
                 let state = State { state, used: OnceLock::new(), born: Instant::now(), sets: AtomicU32::new(0) };
+                // (First: whoever finds the state finds it put off no more.)
+                self.tries.store(0, Ordering::Release);
                 self.state.store(Box::into_raw(Box::new(state)), Ordering::SeqCst);
             }
             Err(why) => drop(self.failed.set(why)),
         }
         *done = true;
         self.told.notify_all();
+    }
+
+    /// For whoever began to make it: the driver refused it, and is asked again later. `false`: it was asked often enough.
+    fn put_off(&self) -> bool {
+        let mut done = lock(&self.done);
+        let Some(after) = AGAIN.get(usize::from(self.tries.fetch_add(1, Ordering::AcqRel))) else { return false };
+        self.since.store(0, Ordering::Release);
+        self.again.store(clock() + after.as_millis() as u64, Ordering::Release);
+        self.asked.store(NOT_ASKED, Ordering::Release);
+        *done = true;
+        self.told.notify_all();
+        true
+    }
+
+    /// The driver refused it, and it is asked for again when its time comes ([`AGAIN`]). No draw waits for that, nor while it is made again: each would, in
+    /// every frame.
+    pub(super) fn is_put_off(&self) -> bool {
+        self.tries.load(Ordering::Acquire) > 0
     }
 
     /// For one thread alone: whether it is to make it now. (It stands in two queues when it was asked for ahead of its time first.)
@@ -353,6 +405,8 @@ impl Made {
             name,
             last: AtomicU32::new(0),
             since: AtomicU64::new(0),
+            tries: AtomicU8::new(0),
+            again: AtomicU64::new(0),
             marked: OnceLock::new(),
         }
     }
@@ -372,6 +426,7 @@ pub struct Stats {
     pub from_disk: u64,
     pub from_disk_milliseconds: f64,
     pub made: u64,
+    /// Refused, each time it was ([`AGAIN`]).
     pub failed: u64,
     /// Asked for and not made yet.
     pub waiting: u64,
@@ -405,6 +460,11 @@ struct Shared {
     broken: OnceLock<Broken>,
     /// The most threads that make things ahead at a time, while somebody plays and else ([`most_ahead`]): a draw that waits finds another.
     most_ahead: [usize; 2],
+    /// What the driver refuses for a moment is asked for again ([`ASKED_AGAIN`]).
+    asks_again: AtomicBool,
+    /// How often the driver refused something that is asked for again, and how often such a one came.
+    put_off: AtomicU64,
+    came_after: AtomicU64,
     /// Those that do.
     makers: Mutex<Vec<Maker>>,
     /// How many of them a draw came to wait for.
@@ -493,6 +553,9 @@ impl Pipelines {
             finished: OnceLock::new(),
             broken: OnceLock::new(),
             most_ahead: most_ahead(threads, std::env::var(IN_PLAY).ok().as_deref()),
+            asks_again: AtomicBool::new(asks_again(std::env::var(ASKED_AGAIN).ok().as_deref())),
+            put_off: AtomicU64::new(0),
+            came_after: AtomicU64::new(0),
             makers: Mutex::default(),
             raised: AtomicU64::new(0),
             formats: Formats::of(device),
@@ -813,6 +876,9 @@ impl Shared {
         let before = {
             // (Its state is being taken away now, perhaps: that is over, or not begun, with this.)
             let _whole = lock(&made.done);
+            if made.again.load(Ordering::Acquire) > clock() {
+                return made.clone();
+            }
             made.asked.fetch_max(urgency, Ordering::AcqRel)
         };
         if before < urgency {
@@ -1006,11 +1072,17 @@ impl Shared {
     }
 
     fn make_one(&self, made: &Arc<Made>) {
-        let now = made.asked.load(Ordering::Acquire) == NOW;
+        let tries = made.tries.load(Ordering::Acquire);
+        // (No draw waits for one that was refused before.)
+        let now = made.asked.load(Ordering::Acquire) == NOW && tries == 0;
         let Some(recipe) = made.recipe.as_ref().filter(|_| made.begin()) else { return };
         let (began, at_work) = (Instant::now(), AtWork::now());
         // (A panic, whatever it were, must not leave a draw waiting for ever.)
-        let make = || recipe.make(&self.device, &self.pack, self.compiled.as_ref(), self.broken.get(), &self.leave_out);
+        let make = || {
+            #[cfg(test)]
+            tests::refuse_for_a_moment(&recipe.programs, tries)?;
+            recipe.make(&self.device, &self.pack, self.compiled.as_ref(), self.broken.get(), &self.leave_out)
+        };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|_| Err("its making panicked".to_owned()));
         let micros = began.elapsed().as_micros() as u64;
         if now && began.elapsed() >= LONG && self.long.fetch_add(1, Ordering::AcqRel) < TOLD {
@@ -1042,6 +1114,25 @@ impl Shared {
         // (Before whoever waits for it is woken: with too many states [`Pipelines::turn`] goes by this list, and a waiter may end a turn at once.)
         if there {
             lock(&self.there).push(made.clone());
+        }
+        // SAFETY: a plain query. (A device that is gone refuses everything.)
+        if let Err(why) = &result
+            && self.asks_again.load(Ordering::Acquire)
+            && may_pass(why, began.elapsed())
+            && unsafe { self.device.GetDeviceRemovedReason() }.is_ok()
+            && made.put_off()
+        {
+            let all = self.put_off.fetch_add(1, Ordering::AcqRel) + 1;
+            if tells(all) {
+                tracing::warn!("PC renderer: {why}; it is asked for again (refused {} times; number {all} of such refusals)", tries + 1);
+            }
+            return;
+        }
+        if there && tries > 0 {
+            let all = self.came_after.fetch_add(1, Ordering::AcqRel) + 1;
+            if tells(all) {
+                tracing::info!("PC renderer: {}: there after {tries} refusals (number {all} of those that came)", recipe.programs);
+            }
         }
         made.finish(result);
         // (The draw has it by now: this may write a file.)
@@ -2749,6 +2840,162 @@ pub(crate) mod tests {
         drop(idle);
         assert_eq!(never.failed(), Some("given up: the renderer ends"));
         assert!(never.wait(Duration::from_secs(20)).is_none());
+    }
+
+    /// Pipelines with this program are refused so many times first, with this error. (Whoever sets it has [`ONE_REFUSES`].)
+    static REFUSED: Mutex<Option<(u64, u8, windows::core::HRESULT)>> = Mutex::new(None);
+    static ONE_REFUSES: Mutex<()> = Mutex::new(());
+    /// The driver does not come back from a pipeline with this program that it refused before, for as long as this stands; and whether it is at one.
+    static NOT_BACK: AtomicU64 = AtomicU64::new(0);
+    static AT_IT: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn refuse_for_a_moment(programs: &Programs, tries: u8) -> Result<(), String> {
+        let began = Instant::now();
+        while tries > 0 && NOT_BACK.load(Ordering::Acquire) == programs.first.hash && began.elapsed() < Duration::from_secs(60) {
+            AT_IT.store(true, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        match *lock(&REFUSED) {
+            Some((hash, times, why)) if tries < times && programs.first.hash == hash => Err(format!("{programs}: the card refuses it: {}", windows::core::Error::from(why))),
+            _ => Ok(()),
+        }
+    }
+
+    #[test]
+    fn what_the_driver_refuses_for_a_moment_is_there_soon_after() {
+        use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+        // (A program of its own: other tests run beside this one.)
+        const V_MOMENT: u64 = 0x77;
+        let _alone = lock(&ONE_REFUSES);
+        let (Some(device), Some(code)) = (device(), compiled("vs_6_0", TRIANGLE)) else { return };
+        let words = Data { words: vec![[1, 1, 0, 3]], ..Data::of(VERTEX) }.written();
+        let pack = Arc::new(pack("moment", &[(V_MOMENT, 1, 0, words, code)]));
+        let of = described(V_MOMENT, None, depth_alone());
+        let long = Duration::from_secs(20);
+        for (times, why, comes) in [(2, E_OUTOFMEMORY, true), (u8::MAX, E_OUTOFMEMORY, false), (1, E_INVALIDARG, false)] {
+            *lock(&REFUSED) = Some((V_MOMENT, times, why));
+            let pipelines = Pipelines::new(&device, pack.clone(), 1).unwrap();
+            let began = Instant::now();
+            let made = pipelines.get(&of, false);
+            assert!(made.wait(long).is_none() && began.elapsed() < long / 2, "whoever waits is told at once");
+            if why == E_INVALIDARG {
+                assert!(made.failed().is_some() && !made.is_put_off(), "what is wrong stays wrong");
+                continue;
+            }
+            assert!(made.failed().is_none() && made.is_put_off());
+            // Asked for before its time it is not made.
+            made.again.store(u64::MAX, Ordering::Release);
+            let _ = pipelines.get(&of, false);
+            assert!(made.asked.load(Ordering::Acquire) == NOT_ASKED && lock(&pipelines.shared.queues).now.is_empty());
+            // (Without the long waits: each time its time has come.)
+            while made.state().is_none() && made.failed().is_none() && began.elapsed() < long {
+                made.again.store(0, Ordering::Release);
+                let _ = pipelines.get(&of, false);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let s = pipelines.stats();
+            if comes {
+                assert!(made.state().is_some() && made.failed().is_none() && !made.is_put_off(), "one that goes later is waited for as any other");
+                assert_eq!((s.made, s.failed, s.waiting), (1, 2, 0));
+            } else {
+                assert!(made.failed().is_some_and(|why| why.contains("(0x8007000E)")));
+                assert_eq!((s.made, s.failed, s.waiting), (0, AGAIN.len() as u64 + 1, 0));
+            }
+        }
+        *lock(&REFUSED) = None;
+    }
+
+    /// A program of a test's own, and what the engine says of a pipeline with it.
+    fn of_its_own(test: &str, hash: u64) -> Option<(ID3D12Device, Arc<Pack>, Arc<[u8]>)> {
+        let (device, code) = (device()?, compiled("vs_6_0", TRIANGLE)?);
+        let words = Data { words: vec![[1, 1, 0, 3]], ..Data::of(VERTEX) }.written();
+        let part = |kind: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, value: u32| [kind.0 as u32, 4, value].map(u32::to_le_bytes).concat();
+        let of = [
+            part(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, DXGI_FORMAT_D32_FLOAT.0 as u32),
+            part(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0 as u32),
+        ];
+        Some((device, Arc::new(pack(test, &[(hash, 1, 0, words, code)])), [&[1, 0][..], &hash.to_le_bytes(), &[1], &of.concat()].concat().into()))
+    }
+
+    /// No draw waits for what the driver refused: not until it is asked for again, and not while the driver is at it again. It is left out, and drawn once it
+    /// is there.
+    #[test]
+    fn no_draw_waits_for_what_is_asked_for_again() {
+        use super::super::programs::Programs;
+        use windows::Win32::Foundation::E_OUTOFMEMORY;
+        const V_LATER: u64 = 0x78;
+        let _alone = lock(&ONE_REFUSES);
+        let Some((device, pack, words)) = of_its_own("later", V_LATER) else { return };
+        // (Whoever waited for it would stand here for so long.)
+        let long = Duration::from_secs(20);
+        *lock(&REFUSED) = Some((V_LATER, 2, E_OUTOFMEMORY));
+        NOT_BACK.store(V_LATER, Ordering::Release);
+        AT_IT.store(false, Ordering::Release);
+        let programs = Programs::new(Pipelines::new(&device, pack, 1).unwrap(), Box::new(move |_| Some(words.clone())), long);
+        let program = programs.of(1).expect("described");
+        let began = Instant::now();
+        let draw = || {
+            let began = Instant::now();
+            let drawn = programs.ready(&program, false).is_some();
+            assert!(began.elapsed() < long / 4, "a draw stood still for {:.1} s", began.elapsed().as_secs_f64());
+            drawn
+        };
+        assert!(!draw(), "refused, and told so at once");
+        // Until it is asked for again, and then while the driver is at it and does not come back.
+        while !AT_IT.load(Ordering::Acquire) {
+            assert!(!draw() && began.elapsed() < long, "it is never asked for again");
+        }
+        assert!((0..20).all(|_| !draw()) && NOT_BACK.load(Ordering::Acquire) == V_LATER);
+        assert_eq!((programs.pipelines.stats().failed, programs.counts.without.load(Ordering::Relaxed)), (1, 0), "it has not failed for good");
+        NOT_BACK.store(0, Ordering::Release);
+        // Refused once more, and then it is there.
+        while !draw() {
+            assert!(began.elapsed() < long, "it never came");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let s = programs.pipelines.stats();
+        assert_eq!((s.made, s.failed, s.waiting), (1, 2, 0));
+        *lock(&REFUSED) = None;
+    }
+
+    /// The first forty refusals are told one by one, and of a hundred thousand fewer than sixty.
+    #[test]
+    fn the_log_has_few_lines_of_many_refusals() {
+        assert!((1..=TOLD_REFUSED).all(tells) && !tells(TOLD_REFUSED + 1));
+        let told: Vec<u64> = (TOLD_REFUSED + 1..=100_000).filter(|n| tells(*n)).collect();
+        assert_eq!((told.first(), told.last(), told.len()), (Some(&64), Some(&65_536), 11));
+    }
+
+    #[test]
+    fn with_the_switch_off_a_refusal_is_for_good() {
+        use windows::Win32::Foundation::E_OUTOFMEMORY;
+        assert_eq!([None, Some("1"), Some(""), Some("0"), Some(" Off ")].map(asks_again), [true, true, true, false, false]);
+        const V_ONCE: u64 = 0x79;
+        let _alone = lock(&ONE_REFUSES);
+        let Some((device, pack, _)) = of_its_own("once", V_ONCE) else { return };
+        *lock(&REFUSED) = Some((V_ONCE, 1, E_OUTOFMEMORY));
+        let pipelines = Pipelines::new(&device, pack, 1).unwrap();
+        pipelines.shared.asks_again.store(false, Ordering::Release);
+        let made = pipelines.get(&described(V_ONCE, None, depth_alone()), false);
+        assert!(made.wait(Duration::from_secs(20)).is_none() && !made.is_put_off());
+        assert!(made.failed().is_some_and(|why| why.contains("(0x8007000E)")));
+        let s = pipelines.stats();
+        assert_eq!((s.made, s.failed, s.waiting), (0, 1, 0));
+        *lock(&REFUSED) = None;
+    }
+
+    #[test]
+    fn only_a_refusal_that_may_pass_is_asked_for_again() {
+        let at_once = Duration::from_millis(5);
+        assert!(may_pass("x: the card refuses it: Not enough memory (0x8007000E)", at_once));
+        assert!(!may_pass("x: the card refuses it: Not enough memory (0x8007000E)", AT_WORK_ON_IT + at_once), "a compiler that finds no end");
+        // What is wrong, and all that is left out by a rule.
+        for why in ["the card refuses it: wrong (0x80070057)", "a program is on the renderer's leave-out list", "this driver's compiler crashes on it, so it is left out (07)", "its making panicked", "given up: the renderer ends"] {
+            assert!(!may_pass(why, at_once), "{why}");
+        }
+        assert!([GLASS, LAMP_LENS].iter().all(|&hash| !may_pass(left_out(hash, Some(Radeon::Later), false).unwrap(), at_once)));
+        // Each wait is longer than the one before, and all of them are over after a minute and a half.
+        assert!(AGAIN.is_sorted() && AGAIN.iter().sum::<Duration>() < Duration::from_secs(90));
     }
 
     #[test]

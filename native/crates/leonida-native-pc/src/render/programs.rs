@@ -347,8 +347,13 @@ impl Programs {
             self.say(&format!("{of}: the driver has been compiling it for more than half a minute; what it draws is left out until it is there"));
             return None;
         }
+        // (The driver refused it for now, and is asked again later: nobody waits for that.)
+        if made.is_put_off() {
+            self.counts.late.fetch_add(1, Relaxed);
+            return None;
+        }
         let began = Instant::now();
-        let there = !self.wait.is_zero() && comes(self.wait, |most| made.wait(most).is_some(), || made.failed().is_some());
+        let there = !self.wait.is_zero() && comes(self.wait, |most| made.wait(most).is_some(), || made.failed().is_some() || made.is_put_off());
         self.counts.waited_us.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         slow::spent(On::Programs, began);
         if !there {
