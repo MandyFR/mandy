@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 use leonida_native_shader::emit::sites::{RTAS_VIEWS, SLOT_RTAS};
 use leonida_native_shader::emit::{
-    self, EVERY_ENTRY, HostShader, ROOT_CBV_SPACE, ROOTED_CBV, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_GROUP_BASE, USER_RAW_SHIFTS, UserData,
+    self, EVERY_ENTRY, HostShader, ROOT_CBV_SPACE, ROOTED_CBV, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_GROUP_BASE, USER_RAW_SHIFTS, USER_ZERO, UserData,
 };
 use leonida_native_shader::{Container, FourCC, HwStage, NativeProgram, ResourceType, RootType};
 
@@ -80,6 +80,14 @@ const TRANSLATED: [u64; 23] = [
 /// `LEONIDA_NATIVE_SHADER_FOG_TRANSLATED=0` has ours again.)
 pub(crate) const TRANSLATED_LATER: [u64; 1] = [0x7c14_19b5_888b_6d38];
 
+/// Programs of which every AMD card's pack takes the plain translation: the sun's shadows from its maps, tile by tile.
+///
+/// Ours is the console's program written anew for NVIDIA's compiler, and has nothing the translation lacks. AMD's compiler makes half as many instructions of
+/// the translation, with half the registers, and it was the faster one wherever an earlier port timed the two on a Radeon; the usual engine has it there
+/// too. The sun's traced shadows are not here: ours cut the leaves out of their cards (`sun_uv_alpha.hlsli`), which the translations do not.
+/// (`LEONIDA_NATIVE_SHADER_SUN_TRANSLATED=0` has ours again.)
+pub(crate) const TRANSLATED_AMD: [u64; 1] = [0x191e_caed_66ee_a3b1];
+
 fn name(stage: HwStage) -> &'static str {
     match stage {
         HwStage::Vs => "vertex",
@@ -97,12 +105,13 @@ pub(crate) fn of(hash: u64, stage: HwStage) -> Option<&'static Ours> {
 
 /// Whether one of ours stands for program `hash` in this card's pack.
 pub(crate) fn has(hash: u64) -> bool {
-    has_for(hash, emit::lean(), emit::fog_translated())
+    has_for(hash, emit::lean(), emit::fog_translated()) && !(emit::sun_translated() && TRANSLATED_AMD.contains(&hash))
 }
 
 /// [`has`] for a card of NVIDIA's (`lean`), one with that program of the fog translated (`later`, [`emit::fog_translated`]), or any other.
+/// (One that is there with its views at registers alone was written for the registers of NVIDIA's cards: [`Ours::alone`].)
 pub(crate) fn has_for(hash: u64, lean: bool, later: bool) -> bool {
-    OURS.iter().any(|o| o.hash == hash) && !(lean && TRANSLATED.contains(&hash)) && !(later && TRANSLATED_LATER.contains(&hash))
+    OURS.iter().any(|o| o.hash == hash && (lean || !o.alone())) && !(lean && TRANSLATED.contains(&hash)) && !(later && TRANSLATED_LATER.contains(&hash))
 }
 
 /// Whether a compiled program asks for a card that traces rays out of it.
@@ -236,6 +245,12 @@ impl Ours {
         Ok((host, structures))
     }
 
+    /// Whether the form with its views at registers is the only one (`alone` in the `.tabled` file): where its registers do not fit, the
+    /// translation stands.
+    pub(crate) fn alone(&self) -> bool {
+        self.registers.is_some_and(|text| lines(text).any(|line| line == ["alone"]))
+    }
+
     /// The form with its views at registers, for a pack that binds so.
     pub(crate) fn has_registers(&self) -> bool {
         emit::lean() && self.tabled.is_some()
@@ -249,6 +264,7 @@ impl Ours {
             let n = |at: usize| line.get(at).ok_or_else(|| format!("a register's line: {line:?}")).and_then(|w| number::<u32>(w));
             let b = |at: usize| n(at).and_then(|v| u8::try_from(v).map_err(|e| e.to_string()));
             let there = match line[0] {
+                "alone" => true,
                 "user" => {
                     let at = n(1)?;
                     host.user_data.iter().any(|u| {
@@ -257,6 +273,7 @@ impl Ours {
                                 Some(&"constant") => u.root == RootType::Constants,
                                 Some(&"group") => u.root == RootType::Other(USER_GROUP_BASE),
                                 Some(&"shifts") => u.root == RootType::Other(USER_RAW_SHIFTS),
+                                Some(&"zero") => u.root == RootType::Other(USER_ZERO),
                                 _ => false,
                             }
                     })

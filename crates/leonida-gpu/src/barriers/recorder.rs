@@ -1654,7 +1654,7 @@ impl Recorder {
 }
 
 #[cfg(test)]
-mod deferred_tests;
+pub(crate) mod deferred_tests;
 
 #[cfg(test)]
 mod tests {

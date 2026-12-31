@@ -115,6 +115,7 @@ pub mod ffx;
 pub mod fsr;
 mod fsrfg;
 mod fgcar;
+mod firstalone;
 mod mvfg;
 pub mod capture;
 pub mod photo;

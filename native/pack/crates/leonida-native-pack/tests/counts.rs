@@ -66,7 +66,7 @@ fn an_intel_card_alone_makes_anew_what_counts_in_a_buffer_of_a_format() {
     let amd = Card { nvidia: false, amd: true, lanes: 64, ..nvidia };
     let intel = Card { nvidia: false, intel: true, ..nvidia };
     let at = std::env::temp_dir().join(format!("leonida-pack-counts-{}", std::process::id()));
-    for (card, anew) in [(intel, changed), (Card { rays: false, ..intel }, changed), (nvidia, 0), (Card { nvidia: false, ..nvidia }, 0), (Card { rdna3: true, ..amd }, 0), (amd, 0)] {
+    for (card, anew) in [(intel, changed), (Card { rays: false, ..intel }, changed), (nvidia, 0), (Card { nvidia: false, ..nvidia }, 0), (Card { rdna3: true, ..amd }, programs.len()), (amd, programs.len())] {
         let of = |name: &str, before| {
             let work = at.join(format!("work-{name}"));
             std::fs::create_dir_all(&work).unwrap();
@@ -79,7 +79,9 @@ fn an_intel_card_alone_makes_anew_what_counts_in_a_buffer_of_a_format() {
         let (old, taken) = of("old", None);
         assert_eq!(taken, 0);
         assert_eq!(of("behind-5", Some((old.as_path(), 5))).1, programs.len() - anew, "{card}: behind a pack of number 5");
-        assert_eq!(of("behind-6", Some((old.as_path(), 6))).1, programs.len(), "{card}: behind one of this number");
+        // (A Radeon's are all made anew behind that one too.)
+        let kept = if card.amd { 0 } else { programs.len() };
+        assert_eq!(of("behind-6", Some((old.as_path(), 6))).1, kept, "{card}: behind one of number 6");
         // The same code, by what its container says of the buffer: two programs on an Intel card, one on every other.
         set_card(card);
         let code = |n: usize| program(programs[n].0, &programs[n].1, false).into_iter().next().unwrap().map(|made| made.code).ok().unwrap();
