@@ -39,11 +39,24 @@ struct Shorter {
     /// It counts on waves of 32, or on how these cards round.
     nvidia: bool,
     code: &'static [u8],
+    /// What it says of the pack's general mends: the name, and why it needs none.
+    #[cfg(test)]
+    mends: &'static [(&'static str, Option<&'static str>)],
 }
 
 macro_rules! shorter {
-    ($(($hash:literal, $stage:ident, $binds:literal, $nvidia:literal, $name:literal, $profile:literal, $source:literal, [$($more:literal),*])),* $(,)?) => {
-        &[$(Shorter { hash: $hash, stage: Stage::$stage, binds: $binds, nvidia: $nvidia, code: include_bytes!(concat!(env!("OUT_DIR"), "/shorter-", $name, ".dxil")) }),*]
+    (@why) => { None };
+    (@why $why:literal) => { Some($why) };
+    ($(($hash:literal, $stage:ident, $binds:literal, $nvidia:literal, $name:literal, $profile:literal, $source:literal, [$($more:literal),*] $(, [$($mend:ident $(: $why:literal)?),*])?)),* $(,)?) => {
+        &[$(Shorter {
+            hash: $hash,
+            stage: Stage::$stage,
+            binds: $binds,
+            nvidia: $nvidia,
+            code: include_bytes!(concat!(env!("OUT_DIR"), "/shorter-", $name, ".dxil")),
+            #[cfg(test)]
+            mends: &[$($((stringify!($mend), shorter!(@why $($why)?))),*)?],
+        }),*]
     };
 }
 
@@ -182,9 +195,12 @@ fn on(nvidia: bool, off: &Off, hash: u64, stage: Stage, bindings: &[u8], code: &
 
 #[cfg(test)]
 mod alike;
+#[cfg(test)]
+mod listing;
 
 #[cfg(test)]
 mod tests {
+    use super::listing::Listing;
     use super::*;
 
     #[test]
@@ -196,6 +212,50 @@ mod tests {
             assert!(ALL[..n].iter().all(|o| o.hash != s.hash || o.code != s.code), "{:016x}: {:?} has the code of its other form", s.hash, s.stage);
             assert!(declared(s.code).is_some_and(|d| !d.is_empty()), "{:016x}", s.hash);
         }
+    }
+
+    /// NVIDIA's driver returns stale values for some of the constants whose row it knows as it compiles a program of a mesh pipeline. So the pack's programs
+    /// that draw read every one at its row plus a nought the renderer hands in, but for that nought itself (`pack/README.md`, "Constants at rows the driver
+    /// does not know"). What runs in their place has to do the same.
+    #[test]
+    fn what_draws_reads_its_constants_as_the_packs_own_does() {
+        let named = |s: &&Shorter| (s.stage != Stage::Compute).then(|| Listing::of(s.code).known_rows()).filter(|&n| n > 0).map(|n| format!("{:016x} {:?}: {n}", s.hash, s.stage));
+        let wrong: Vec<String> = ALL.iter().filter_map(|s| named(&s)).collect();
+        assert!(wrong.is_empty(), "constants read at rows the driver knows: {wrong:?}");
+    }
+
+    /// A mend the pack makes in whatever program has the fault does not reach what runs here in the place of one. So each says what it has of those
+    /// (`general_mends.rs` of the pack), or why it needs none, and what can be told from its code is held against that.
+    #[test]
+    fn each_says_what_it_has_of_the_packs_general_mends() {
+        macro_rules! general_mends {
+            ($(($mend:ident, $since:literal, $cards:literal, $switch:literal, [$($stage:ident),*])),* $(,)?) => { [$((stringify!($mend), &[$(Stage::$stage),*][..])),*] };
+        }
+        let mends: &[(&str, &[Stage])] = &include!("../../../../pack/crates/leonida-native-pack/src/general_mends.rs");
+        let mut wrong = Vec::new();
+        for s in ALL {
+            let of_its = |name: &str| mends.iter().any(|(mend, stages)| *mend == name && stages.contains(&s.stage));
+            let mut say = |what: String| wrong.push(format!("{:016x} {:?} {what}", s.hash, s.stage));
+            s.mends.iter().filter(|m| !of_its(m.0)).for_each(|m| say(format!("speaks of {}, which is no mend for its stage", m.0)));
+            let listing = mends.iter().any(|m| m.1.contains(&s.stage)).then(|| Listing::of(s.code));
+            for (mend, _) in mends.iter().filter(|m| of_its(m.0)) {
+                let fault = listing.as_ref().and_then(|l| match *mend {
+                    "Rows" => Some(l.known_rows() > 0),
+                    "Level" => Some(l.split_reads() > 0),
+                    _ => None,
+                });
+                let said: Vec<_> = s.mends.iter().filter(|m| m.0 == *mend).map(|m| m.1).collect();
+                match (&said[..], fault) {
+                    ([], _) => say(format!("says nothing of {mend}: look whether it has the fault, and name the mend in `shorter/list.rs`")),
+                    ([None], Some(true)) => say(format!("says it has {mend}, and its code has the fault")),
+                    ([Some(_)], Some(false)) => say(format!("says why it is without {mend}, and nothing in its code asks for that")),
+                    ([Some(why)], _) if why.len() < 20 => say(format!("gives no reason why it is without {mend}")),
+                    ([_], _) => {}
+                    _ => say(format!("speaks of {mend} twice")),
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// One stands in for a program that binds and hands on the same, on its own cards, unless it is off.

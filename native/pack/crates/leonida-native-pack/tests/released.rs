@@ -688,6 +688,7 @@ fn by_card() -> Vec<String> {
             ("sparing-barycentrics", emit::host_sparing_barycentrics()),
             ("no-barycentrics", !emit::host_barycentrics()),
             ("mesh-rows-unknown", emit::mesh_rows_unknown()),
+            ("layer-gradients", emit::layer_gradients()),
             ("helper-at-entry", emit::helper_at_entry()),
             ("fog-translated", emit::fog_translated()),
             ("fog-exact", emit::fog_exact()),

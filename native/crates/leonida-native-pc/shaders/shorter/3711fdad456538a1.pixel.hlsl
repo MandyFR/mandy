@@ -100,32 +100,48 @@ float angle(float scale, float x) {
     const float cycles = mad(scale, x, -trunc(scale * x));
     return (cycles - round(cycles)) * 6.28318548;
 }
-float3 detailMap(uint id, float2 uv, float layer, bool vary) {
+
+// What a value changes by across and down the four pixels of a quad. An NVIDIA card has that only where all four are there. Behind a branch that some of
+// them take it is nought, and a read that names no level takes the finest: the layers glitter along every edge of such a branch. So those reads are by
+// gradients here, from what the neighbours have above the branches, as in the pack's own program (number 7; its converter's `quad_gradients.rs`).
+// (`ddx_coarse` is the same number, but the card's compiler may work it out where it is used, and there it is nought again.)
+struct Changes { float2 x, y; };
+Changes changes(float2 v) {
+    const float2 q0 = QuadReadLaneAt(v, 0);
+    Changes c;
+    c.x = QuadReadLaneAt(v, 1) - q0;
+    c.y = QuadReadLaneAt(v, 2) - q0;
+    return c;
+}
+float3 detailMap(uint id, float2 uv, float layer, bool vary, Changes by) {
     Texture2DArray<float4> detail = ResourceDescriptorHeap[slot(id)];
-    if (!vary) return detail.Sample(surface, float3(uv, layer)).xyz;
+    if (!vary) return detail.SampleGrad(surface, float3(uv, layer), by.x, by.y).xyz;
 
     const float seed = 8 * noise.SampleLevel(nearest, float3(0.0199999996 * uv, 0), 0).x;
     const float bucket = floor(seed);
-    const float2 q0 = QuadReadLaneAt(uv, 0);
-    const float2 dx = QuadReadLaneAt(uv, 1) - q0, dy = QuadReadLaneAt(uv, 2) - q0;
     const float2 uv0 = sin(angle(0.477464795, bucket)) + uv;
     const float2 uv1 = sin(angle(0.477464795, bucket + 1)) + uv;
-    const float3 a = detail.SampleGrad(surface, float3(uv0, layer), dx, dy).xyz;
-    const float3 b = detail.SampleGrad(surface, float3(uv1, layer), dx, dy).xyz;
+    const float3 a = detail.SampleGrad(surface, float3(uv0, layer), by.x, by.y).xyz;
+    const float3 b = detail.SampleGrad(surface, float3(uv1, layer), by.x, by.y).xyz;
     // Keep the running sum in order without propagating precise into UVs.
     const float one = asfloat(0x3f800000u | ZERO);
     const float delta = mad(-one, b.x, mad(-one, b.z, mad(one, a.y, a.x + a.z))) - b.y;
     return mad(b - a, saturate(mad(-0.100000001, delta, fraction(seed))), a);
 }
 
-float3 detailNormal(uint id, float2 uv, float scale, float2 data, uint row, bool second) {
+// Where the detail is read: turned and laid by the material alone, so every pixel of a quad can tell, whether it takes the layer or not.
+float2 detailAt(float2 uv, float scale, uint row) {
     const float4 tile = M(row), params = M(row + 1);
-    if (all(tile.zw == 24)) return float3(0, 0, 0.5);
     if (asuint(params.w) != 0) {
         const float theta = angle(0.00277777761, params.w);
         const float sn = sin(theta), cs = cos(theta);
         uv = mad(cs, uv, float2(-sn * uv.y, sn * uv.x));
     }
+    return float2(kept(tile.z, scale), kept(tile.w, scale)) * uv;
+}
+float3 detailNormal(uint id, float2 at, Changes by, float2 data, uint row, bool second) {
+    const float4 tile = M(row), params = M(row + 1);
+    if (all(tile.zw == 24)) return float3(0, 0, 0.5);
     float layer = params.y;
     if (!(layer >= 0)) {
         const uint shift = (uint(16 * data.y) << 1) & 31;
@@ -133,8 +149,7 @@ float3 detailNormal(uint id, float2 uv, float scale, float2 data, uint row, bool
         layer = float(bits2.x | (bits2.y << 2) | (bits2.z << 4));
     }
     const float weight = mad(params.x < 0 ? 0.0 : 1.0, params.x - data.x, data.x);
-    const float2 scaled = float2(kept(tile.z, scale), kept(tile.w, scale)) * uv;
-    const float3 sample0 = detailMap(id, scaled, round(trunc(layer)), params.z != 0);
+    const float3 sample0 = detailMap(id, at, round(trunc(layer)), params.z != 0, by);
     const float2 xy = mad(sample0.xy, 2, -1);
     float2 normal = kept(tile.y, weight) * xy;
     if (second) {
@@ -201,14 +216,18 @@ Surface layers(In i, Textures ids0, uint mask, float cutoff) {
     const float blend = saturate(mad(ramp, factor, m9.w));
     const float w = independent ? blend : upper.w * blend;
     const float3 eye = unit(i.eye);
+    // (All four pixels of a quad are here.)
+    const Changes by = changes(uv), by2 = changes(uv2);
+    const float2 at = detailAt(uv, i.scale, 21), at2 = detailAt(uv2, i.scale, 26);
+    const Changes byAt = changes(at), byAt2 = changes(at2);
     Surface a = (Surface)0;
 
     [branch]
     if (base.w != 0) {
-        const float4 data = tex(ids0.b.w).Sample(channels, uv);
-        const float2 normal = tex(ids0.b.z).Sample(surface, uv).xy;
-        const float2 spec = tex(ids0.d.y).Sample(channels, uv).xy;
-        const float3 detail = detailNormal(ids0.a.w, uv, i.scale, data.xy, 21, false);
+        const float4 data = tex(ids0.b.w).SampleGrad(channels, uv, by.x, by.y);
+        const float2 normal = tex(ids0.b.z).SampleGrad(surface, uv, by.x, by.y).xy;
+        const float2 spec = tex(ids0.d.y).SampleGrad(channels, uv, by.x, by.y).xy;
+        const float3 detail = detailNormal(ids0.a.w, at, byAt, data.xy, 21, false);
         a.color = tinted(i, base.xyz, m3.y, m1.x, data.w, base.xyz, cutoff);
         a.n = unit(mapped(i, firstUV, normal, detail.xy, M(0).w, false));
         a.metal = spec.x;
@@ -224,10 +243,10 @@ Surface layers(In i, Textures ids0, uint mask, float cutoff) {
 
     [branch]
     if ((m17.z != 0 || !independent ? upper.w : base.w) != 0) {
-        const float2 normal = tex(ids0.d.z).Sample(surface, uv2).xy;
-        const float4 data = tex(ids0.b.y).Sample(channels, uv2);
-        const float2 spec = tex(ids0.a.z).Sample(channels, uv2).xy;
-        const float3 detail = detailNormal(ids0.a.w, uv2, i.scale, data.xy, 26, true);
+        const float2 normal = tex(ids0.d.z).SampleGrad(surface, uv2, by2.x, by2.y).xy;
+        const float4 data = tex(ids0.b.y).SampleGrad(channels, uv2, by2.x, by2.y);
+        const float2 spec = tex(ids0.a.z).SampleGrad(channels, uv2, by2.x, by2.y).xy;
+        const float3 detail = detailNormal(ids0.a.w, at2, byAt2, data.xy, 26, true);
         const float3 v = mapped(i, secondUV, normal, detail.xy, m4.x, true);
         const float invLen = rsqrt(len2(v));
         const float nw = select(i.mixMask.y < w, w - i.mixMask.y, max(0.0, w - i.mixMask.y));

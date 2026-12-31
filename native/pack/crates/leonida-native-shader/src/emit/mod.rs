@@ -667,6 +667,39 @@ pub fn called_by_hits(hash: u64) -> bool {
     by_hash::BY_HITS.binary_search(&hash).is_ok()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// [`layer_gradients`] on this thread, whatever the card and the environment say (tests).
+    pub(crate) static TEST_LAYER_GRADIENTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LEONIDA_NATIVE_LAYER_GRADIENTS` (on; `0` off, [`on_by_default`]): on an NVIDIA card a pixel program's texture read behind a branch that only some
+/// pixels of a quad take is one at the level the whole quad asks for (`bitcode/opt/quad_gradients.rs`). Such a card reads the finest level there, and
+/// the layers of a road glitter at night along every edge of such a branch. For the pack's programs ([`lean`]). In [`crate::SWITCHES`].
+pub fn layer_gradients() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LAYER_GRADIENTS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    host_nvidia() && lean() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_LAYER_GRADIENTS").ok().as_deref()))
+}
+
+/// Whether [`layer_gradients`] may make another program of `container`: whether it is a pixel program that reads a texture without saying at which
+/// level. Most of those come out as they were. (Code that does not decode may have such a read.)
+pub fn layer_gradients_may_change(container: &[u8]) -> bool {
+    let programs = Container::parse(container).ok().and_then(|c| crate::native_programs(c.part(FourCC::DXIL)?.data).ok());
+    let asks = |i: &crate::gfx10::Instruction| i.name().is_some_and(takes_the_quads_level);
+    programs.is_some_and(|all| {
+        all.iter().filter(|p| p.stage == HwStage::Ps).any(|p| crate::gfx10::decode(&p.patched_code()).map_or(true, |code| code.iter().any(asks)))
+    })
+}
+
+/// Whether the texture unit takes the level of a read by the instruction `name` from the quad: not of one with a level or changes of its own.
+fn takes_the_quads_level(name: &str) -> bool {
+    name.strip_prefix("image_sample").is_some_and(|how| !how.split('_').any(|part| matches!(part, "l" | "lz" | "d" | "cd")))
+}
+
 /// `LEONIDA_NATIVE_SHADER_BYTES_APART` (on; `0` off, [`on_by_default`]): on an Intel card a `v_perm_b32` that puts bytes together from more than one
 /// distance, a swap of a word's bytes among them, takes each by itself (`lower/perm.rs`, `bytes_apart`). Intel's compiler knows a byte swap in the
 /// shifts and masks of the whole word, and made a wrong one of it on the B series, the low byte twice. In [`crate::SWITCHES`]. (Origin: NOTICE.md.)

@@ -1176,6 +1176,10 @@ impl Shader {
                 Some(super::by_hash::Loads::WhereRead) => drop(self.m.load_where_read()),
                 None => {}
             }
+            // (Behind all other passes too, which know nothing of where a quad's changes are to be taken.)
+            if self.pixel && super::layer_gradients() {
+                self.m.layer_gradients();
+            }
             #[cfg(test)]
             VIEW_BOUNDS.with_borrow_mut(|all| all.extend(self.m.bounds_of_views()));
             let used = self.m.usage();
