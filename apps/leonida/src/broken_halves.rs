@@ -284,6 +284,10 @@ unsafe extern "system" fn places(skeleton: *const u8, one: usize, table: *const 
     unsafe {
         // (The length is asked for before: the title's function has the table for its own.)
         let room = (*table).length;
+        if room == 0 {
+            // The title's function asks for half a gigabyte of stack for no bones, before it looks at whether there is a list.
+            return missing("listed for a table without places", skeleton, 0);
+        }
         let before = listed_within(of, room);
         std::mem::transmute::<usize, Places>(PLACES.load(Ordering::Relaxed))(skeleton, one, table, of, none);
         if let Some(number) = before.or(listed_within(of, room)) {
@@ -546,6 +550,11 @@ mod tests {
         assert_eq!(numbers(&four), [0, 0, 0, 0, 11], "and after it");
         assert_eq!(FILLED.load(Ordering::Relaxed), 9 << 48 | 1 << 32 | 7);
         assert!(four.chunks(LISTED).all(|entry| entry.iter().filter(|b| **b == 0x77).count() == LISTED - 2), "nothing else is written");
+        // With no places at all the title's function is not called: it would end the game.
+        FILLED.store(0, Ordering::Relaxed);
+        // SAFETY: as above.
+        unsafe { places(std::ptr::null(), 1, &Table { at: std::ptr::null_mut(), length: 0 }, of.0.as_mut_ptr(), 9) };
+        assert_eq!(FILLED.load(Ordering::Relaxed), 0);
         // A number that fits stays.
         let mut fits = list(&[5, 9, 6]);
         of.set(LIST_LENGTH_AT, &3u32.to_le_bytes());
