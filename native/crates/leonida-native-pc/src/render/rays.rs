@@ -757,6 +757,7 @@ fn answer(device: &ID3D12Device5, inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_S
 /// A buffer of the card's own memory that builds work in: programs of ours and the builder read some of it and write some at the same time.
 /// (It is made without a state for the whole of it, which would be one or the other.)
 pub(super) fn own_buffer(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Resource, String> {
+    let _call = super::asked::begins(super::asked::What::Heap, "room for builds", bytes);
     let desc = D3D12_RESOURCE_DESC1 {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: bytes,
@@ -937,6 +938,14 @@ impl Rays {
     }
     pub(super) fn places(&self) -> (u64, [u32; 3]) {
         (self.places.at(), [self.structures.va as u32, (self.structures.va >> 32) as u32, ENTRIES])
+    }
+
+    /// The two stretches of addresses, with what each is ([`super::behind`]).
+    pub(super) fn stretches(&self) -> [super::behind::Stretch; 2] {
+        [(&self.structures, "structures for rays"), (&self.pool, "what is kept beside them")].map(|(field, what)| {
+            let all = field.addresses();
+            (all.start, all.end - all.start, what)
+        })
     }
 
     /// An address lies in the structures' memory.

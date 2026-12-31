@@ -48,8 +48,21 @@ pub(super) fn says_none_left(why: &str) -> bool {
     why.contains("(0x8007000E)")
 }
 
-/// When [`watch`] saw last that the PC had next to nothing left ([`Memory::has_nothing`]).
+/// Whether a pipeline begun at `began` could not be made (`why`) for want of memory, and the PC did lack it. (Older drivers of NVIDIA's say "no memory" of 32
+/// programs at every start, with enough of it.) In play the PC is looked at once a second alone, so what was seen shortly before counts as well.
+pub(super) fn found_none(why: &str, began: Instant) -> bool {
+    says_none_left(why) && was_short(began.checked_sub(2 * LOOK_IN_PLAY).unwrap_or(began))
+}
+
+/// When [`watch`] or [`guard`] saw last that the PC had next to nothing left ([`Memory::has_nothing`]).
 static SHORT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// One look at the PC's memory, for [`was_short`].
+fn note(now: &Memory) {
+    if now.has_nothing() {
+        *SHORT.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    }
+}
 
 /// Whether the PC had next to nothing left at some time since `since`. (A driver may say "no memory" of a pipeline its compiler merely failed on. And what did fail
 /// for want of memory has given its own back by the time it says so: how it is now is not enough.)
@@ -213,6 +226,7 @@ pub(super) fn guard<T: Send + Sync + 'static>(of: Weak<T>, broken: fn(&T) -> Opt
             let Some(broken) = broken(&all) else { return };
             let longest = broken.longest();
             let Some(now) = Memory::now() else { continue };
+            note(&now);
             if !since.looks(longest.as_ref().map(|(name, _, long)| (*name, *long)), now) {
                 continue;
             }
@@ -239,9 +253,7 @@ pub(super) fn watch(too_much: impl Fn(&Memory) -> bool + Send + 'static) {
         loop {
             std::thread::sleep(LOOK);
             let Some(now) = Memory::now() else { continue };
-            if now.has_nothing() {
-                *SHORT.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
-            }
+            note(&now);
             if !too_much(&now) {
                 continue;
             }
@@ -265,9 +277,50 @@ pub(super) mod tests {
     /// With this a process of the tests finds its PC nearly full as often as [`watch`] looks, and at no other time.
     pub(in crate::render) const FULL: &str = "LEONIDA_NATIVE_TEST_FULL";
 
+    /// Held by a test that says whether this PC was short, which counts for the whole process.
+    pub(in crate::render) static ALONE: Mutex<()> = Mutex::new(());
+
+    /// As if this PC had never been short.
+    pub(in crate::render) fn never_short() {
+        *SHORT.lock().unwrap() = None;
+    }
+
+    /// As if this PC had been looked at just now, and had next to nothing.
+    pub(in crate::render) fn has_nothing_now() {
+        note(&Memory { own: 0, all: 1, free: 0, promise: 0 });
+    }
+
     pub(super) fn as_told(now: Memory) -> Memory {
         let watches = std::thread::current().name() == Some("pc-memory");
         if watches && std::env::var_os(FULL).is_some_and(|v| !v.is_empty()) { Memory { free: 0, ..now } } else { now }
+    }
+
+    /// In play somebody looks as well, and that the PC was short is remembered: in a process of its own, whose PC is nearly full whenever that one looks.
+    #[test]
+    fn a_shortage_in_play_is_remembered() {
+        struct Plays(Broken);
+        if std::env::var_os(FULL).is_none() {
+            let mut again = std::process::Command::new(std::env::current_exe().unwrap());
+            let ran = again.args(["--exact", "render::filling::tests::a_shortage_in_play_is_remembered", "--nocapture"]).env(FULL, "1").output().unwrap();
+            let said = String::from_utf8_lossy(&ran.stdout);
+            return assert!(ran.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&ran.stderr));
+        }
+        let at = std::env::temp_dir().join(format!("leonida_native_pc_short_{}", std::process::id()));
+        let plays = std::sync::Arc::new(Plays(Broken::slow(&at, &[1])));
+        let began = Instant::now();
+        assert!(SHORT.lock().unwrap().is_none());
+        guard(std::sync::Arc::downgrade(&plays), |plays| Some(&plays.0), |_| ());
+        while SHORT.lock().unwrap().is_none() {
+            assert!(began.elapsed() < Duration::from_secs(20), "nobody has seen it");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let none = "the card refuses it: ... (0x8007000E)";
+        assert!(found_none(none, began) && !found_none("the card refuses it: ... (0x80070057)", began));
+        // What was seen a second before counts; what was seen three before was another one's. (With nobody who looks any more.)
+        drop(plays);
+        std::thread::sleep(2 * LOOK_IN_PLAY);
+        *SHORT.lock().unwrap() = Some(began);
+        assert!(found_none(none, began + Duration::from_secs(1)) && !found_none(none, began + Duration::from_secs(3)));
     }
 
     #[test]
