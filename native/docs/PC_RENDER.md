@@ -486,11 +486,14 @@ without the two height ramps but one, `7c1419b5888b6d38`, which stays the transl
 `481d8caa494c661c` in rain at night, and the dispatch then takes about as long as its longest ray. So what a step reads goes out in a few bursts, not one read
 behind the other. Off the game, with made-up inputs, as many tiles as the game was seen to have and rays of at most 40 units: 24 to 34 % less for the kinds with
 clouds, lamps or the clouds' sheet, 13 and 17 % for plain haze; 15 to 32 % with rays of up to 500. The code keeps its fast floats, as the translation in the
-pack has them: exact, `481d8caa494c661c` won 19 % and not 26, and was no nearer. Beside the exact translation, 13.6 million values a kind: 305 of 204 million
-are more than 1 part in 1,000 off, 268 of them slices where a step ends on the other side of a slice's edge. And where the translation stops a ray after 4,096
-steps, both leave the point empty, but ours has written the point of half the resolution on its way (5,204 points). They are compute programs without
-derivatives, so quads that are cut do not touch them. A tile is one wave of 32, and both ask the same of it: which lamps any of its lanes has, and values that
-are the same in all. `LEONIDA_NATIVE_SHADER_FOG_BURSTS=0` has the translations back. The other cards have the translations.
+pack has them: exact, `481d8caa494c661c` won 19 % and not 26, and was no nearer. Beside the exact translation, with two sets of inputs, 12.5 million numbers a
+kind and set, the second for what the first did not reach (rays that end in water, that begin behind the nearest depth, steps with four and more reads of the
+shadow in two cascades): of 376 million numbers 49 of a point's own are more than 1 part in 1,000 off, all below 0.005 in size but one distance, 48.16 for
+48.22. Slices of the fog's volume differ where two points of a cell are equally far: both write them then, in the title's program as well, whose own two runs
+differ there too; elsewhere by at most four steps of a half float. And where the translation stops a ray after 4,096 steps, both leave the point empty, but ours
+has written the point of half the resolution on its way (5,204 points). They are compute programs without derivatives, so quads that are cut do not touch them.
+A tile is one wave of 32, and both ask the same of it: which lamps any of its lanes has, and values that are the same in all.
+`LEONIDA_NATIVE_SHADER_FOG_BURSTS=0` has the translations back. The other cards have the translations.
 
 At the lowest setting of the indirect light the program compares no directions (its tolerance is 0). The title then leaves the weight of the light of the
 frame before at nought, so every frame starts from nothing: grain that crawls. Ours keeps the weight there.
