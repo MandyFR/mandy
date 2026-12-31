@@ -78,7 +78,7 @@ fn memory() -> Option<[u64; 2]> {
         }
         let mut all: MEMORYSTATUSEX = std::mem::zeroed();
         all.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-        (GlobalMemoryStatusEx(&mut all) != 0).then_some([game.PrivateUsage as u64, all.ullAvailPhys])
+        (GlobalMemoryStatusEx(&mut all) != 0).then_some([(game.PrivateUsage as u64).saturating_sub(crate::render::page_file::held()), all.ullAvailPhys])
     }
 }
 

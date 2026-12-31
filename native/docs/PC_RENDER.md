@@ -749,6 +749,15 @@ shares the PC's memory, and not under Wine. On a card that was only told to be s
 it kept 5.4 GB there and not 6.5, and cost a fifth of the frames, for the bus is slower than room that was there all along. What it gains where a card
 runs over is not measured.
 
+**A limit that falls.** Another program that takes memory of the card's lowers what Windows gives the game, at once. The files' textures then go by the lower
+limit for two minutes after it fell, so that the card is not filled up again just before the next one comes; a limit that is lower for less than half a second or
+so has not fallen. `LEONIDA_NATIVE_CARD_STEADY=0` goes by the limit of the moment (`limit.rs`).
+
+**The page file.** What the game asks Windows for is promised out of the PC's memory and the page file. On a PC with 16 GB Windows has to make that
+file larger while a save loads, in small steps, and the game waits for each. So 24 GiB in all are seen to while the game starts, on a thread of its own, where
+less than that is left and the page file may still grow: they are asked for in pieces nobody writes to, and given back as the game asks. The log says how much and how long
+it took. `LEONIDA_NATIVE_PAGE_FILE_AHEAD` is how many GiB, `0` none (`page_file.rs`). What it gains is not measured here: it needs such a PC.
+
 **The driver's own memory.** A program with more values than the card has registers keeps the rest in scratch memory. AMD's driver makes that for each queue
 (three pieces of 128, 128 and 26 MiB on an RX 7800 XT), and to Windows it counts least of all: off a full card it went first, and the programs that use it took
 20 to 40 times as long until gigabytes were free again. So the runtime's way to Windows' call for memory (`NtGdiDdDDICreateAllocation`) leads through
@@ -1135,6 +1144,10 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
   none: the program has a path for it.
 * **Smaller copies.** A finished size is written into the engine's own buffer for it; nought there means "not yet, ask again". On NVIDIA cards an update
   neither carries the flag for this nor asks for a size: the driver may hang.
+* **One call, two kinds.** Builds that are asked for in one call run beside each other, but structures of geometry and those of instances never do: those of
+  geometry are built first, whichever is asked for first, then comes a barrier, then the instances. (Should a call ever ask for both at one address, that of
+  instances is what stays: nobody has seen one.) The engine asks for them in two calls, as far as anybody has seen; the log's line of structures counts the
+  calls that ask for both.
 * **AMD's cards** (`Rays::may_be_updated`, `at_once`): a structure of instances is always built anew, never brought up to date, and so is one whose
   flag for a smaller copy is another than at its build; both can stop the card for good. On RX 6000 cards at most four builds run beside each other, and
   nothing of ours beside them.
@@ -1188,6 +1201,12 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
   then stays, whichever of two lists the card runs first. Its last eight bits are a number for that, which no old structure at that address has. With the crash record on (`LEONIDA_NATIVE_D3D12_DRED=1`) the processor goes through the
   lists as well, and writes the first bad instance of each kind down with its reason. It asks its own books, in which a structure is built once its build is
   recorded, so it does not find those the card has not come to yet: the card's own count has them, where the card keeps the list.
+  For those it follows the lists as they go to the queues (`unbuilt.rs`): an instance counts if the build of what it names has not gone, or has gone to another
+  queue and nothing was waited for since (that one may be there all the same: nobody knows when the card is through with it). Every frame until the world has been drawn for ten seconds, then one in 31; the report on a lost card and a line of
+  the log (then, and once a minute) say how many there were, of how many looked at, and in which frame the last. Beside them: those behind a wait for a word
+  nobody was seen to write yet (nobody can tell), those of a structure nobody built (they get the empty one above and do no harm), and those of one that was built and given back. It
+  knows the order the lists were given in, not what the card did; and where another structure of geometry begins at the address of one that was given back, it
+  takes a name for the new one's. A structure of instances that is left out in the end, for want of room, has its instances counted all the same.
 * **Addresses as numbers.** The 13 programs that trace also read their structure's address (they compare it to tell what a hit is in). The word
   comes out of the same view (`Source::Address`).
 

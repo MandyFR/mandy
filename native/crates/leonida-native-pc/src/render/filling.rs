@@ -123,7 +123,10 @@ impl Memory {
             let mut all: MEMORYSTATUSEX = std::mem::zeroed();
             all.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
             let known = GlobalMemoryStatusEx(&mut all) != 0;
-            known.then_some(Memory { own: own.PrivateUsage as u64, all: all.ullTotalPhys, free: all.ullAvailPhys, promise: all.ullAvailPageFile })
+            // (What is held for the game counts as ours, and is there for it.)
+            let held = crate::render::page_file::held();
+            let own = (own.PrivateUsage as u64).saturating_sub(held);
+            known.then_some(Memory { own, all: all.ullTotalPhys, free: all.ullAvailPhys, promise: all.ullAvailPageFile + held })
         }
     }
 
