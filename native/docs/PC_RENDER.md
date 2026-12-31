@@ -474,6 +474,12 @@ ground, the same words written. The projected decals' tiles (`e4a9f58e3acfcf7b`)
 for the first four loads behind it, 7 to 8 % less; `2dc364df5d3278b8` loads what one side of a branch alone reads on that side, 2 to 6 % less. It is a matter of the
 program: the same moves gave nothing in `940c2635dc1312f4`, and cost up to 3 % in the fog's march. All off the game, with made-up inputs (RTX 4070 Laptop).
 
+The light of the lamps on the picture (`48e74d16cbfa45e3`, one draw over all of it) is ours on NVIDIA's cards: 41 to 45 % less than the translation, with 96 lamps
+made up over 256 by 256 pixels, 16 rounds. It is compiled exact, which costs nothing here. Of 4.2 million values of light 85 are not those of the exact
+translation, by the last bits, and none once it is the half float the picture keeps. The translation it stands for has fast floats, and 1,461 half floats (0.035 %)
+other than the exact one; so has the pack now beside the pack before. (One round of inputs gives NaN in 10,516 values where the exact translation has a number: the pack before did too, in as many.) The word that is always 0 is added to the rows of its constants, as the translation does (`USER_ZERO`);
+without it 51 % less was measured. The other cards have the translation.
+
 At the lowest setting of the indirect light the program compares no directions (its tolerance is 0). The title then leaves the weight of the light of the
 frame before at nought, so every frame starts from nothing: grain that crawls. Ours keeps the weight there.
 
