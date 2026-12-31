@@ -2798,13 +2798,21 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str, heard: &str, vendor: Opt
         {
             "Windows ran out of memory: set your pagefile to System Managed and close other heavy apps."
         }
-    } else if lower.contains("sl.") || lower.contains("mfgunlocker") || lower.contains("nvngx") {
+    } else if names_streamline(&lower) || lower.contains("mfgunlocker") || lower.contains("nvngx") {
         "It came from DLSS / Frame Generation: turn off Built-in MFG-Unlocker or Frame Generation and update your NVIDIA driver."
     } else {
         "Update your GPU driver, try with Frame Generation and Built-in MFG-Unlocker off, and click Play again. If it keeps happening, report it on Mandy's GitHub with your logs (Log → Open logs folder)."
     };
     message.push_str(hint);
     message
+}
+
+/// Whether one of Streamline's files or functions (`sl.interposer.dll`) is named in `lower`: `sl.` where a name begins, and
+/// more of the name behind it. (`hlsl.` and `openssl.` have the same letters.)
+fn names_streamline(lower: &str) -> bool {
+    let begins = |at: usize| !lower[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_');
+    let goes_on = |at: usize| lower[at + 3..].starts_with(|c: char| c.is_ascii_alphabetic());
+    lower.match_indices("sl.").any(|(at, _)| begins(at) && goes_on(at))
 }
 
 /// `launcher.log` past this size is moved aside before a run appends to it.
@@ -3409,13 +3417,26 @@ mod tests {
             ("a word", "Out of memory in a word", "ut of memory: "),
             ("bad allocation", "", "ut of memory: "),
             ("a word", "nvngx has a word", "It came from DLSS / Frame Generation"),
+            ("a word", "a word in sl.dlss_g.dll", "It came from DLSS / Frame Generation"),
+            ("a word of lit.hlsl.", "openssl.cnf has a word", "Update your GPU driver, try"),
             ("a word", "a word", "Update your GPU driver, try"),
         ] {
             let said = advice(message, title);
             assert!(said.contains(right), "{message}, {title}: {said}");
-            for left in ["a word", "bad allocation", "hello", "HRESULT", "887A0005", "887a0006", "8007000E", "nvngx"] {
+            for left in ["a word", "bad allocation", "hello", "HRESULT", "887A0005", "887a0006", "8007000E", "nvngx", "sl."] {
                 assert!(!said.contains(left), "{left}: {said}");
             }
+        }
+    }
+
+    /// The letters of `sl.` end other names, too.
+    #[test]
+    fn streamline_is_known_by_a_name_of_its_own() {
+        for named in ["sl.interposer.dll+0x10", "#2  sl.dlss_g.dll+0xabc", "c:\\a folder\\sl.common.dll", "in sl.api/sl.cpp", "(sl.reflex)", "hlsl. and sl.pcl.dll"] {
+            assert!(names_streamline(named), "{named}");
+        }
+        for other in ["", "lit.hlsl.", "lit.hlsl.dxil", "openssl.cnf", "wsl.exe", "my_sl.dll", "\u{e9}sl.dll", "the end of ssl. a word", "a word sl. a word", "sl."] {
+            assert!(!names_streamline(other), "{other}");
         }
     }
 
