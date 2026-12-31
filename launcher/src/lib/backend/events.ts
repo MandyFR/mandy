@@ -5,6 +5,7 @@ import type {
   ModProgress,
   ProcessStatus,
   RuntimeProgress,
+  TexturesAhead,
   UpdateProgress,
 } from './types'
 
@@ -22,6 +23,7 @@ export const EVENT_NAMES = [
   'playtime-changed',
   'selfinstall-progress',
   'pcfix-progress',
+  'textures-progress',
 ] as const
 
 export interface Events {
@@ -38,6 +40,8 @@ export interface Events {
   onSelfInstallProgress(h: (p: UpdateProgress) => void): Promise<Unlisten>
   /** What a PC Setup fix that downloads is doing (Linux); its id is the check's. */
   onPcFixProgress(h: (p: RuntimeProgress) => void): Promise<Unlisten>
+  /** While textures are made ready ahead, and once that ended. */
+  onTexturesAhead(h: (now: TexturesAhead) => void): Promise<Unlisten>
 }
 
 export function createEvents(listen: ListenFn): Events {
@@ -52,5 +56,6 @@ export function createEvents(listen: ListenFn): Events {
     onPlaytimeChanged: (h) => listen<void>('playtime-changed', h),
     onSelfInstallProgress: (h) => listen<UpdateProgress>('selfinstall-progress', h),
     onPcFixProgress: (h) => listen<RuntimeProgress>('pcfix-progress', h),
+    onTexturesAhead: (h) => listen<TexturesAhead>('textures-progress', h),
   }
 }

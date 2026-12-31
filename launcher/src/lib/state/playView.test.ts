@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 import type { ProcessStatus } from '../backend/types'
-import { i18n } from '../i18n/index.svelte'
+import { i18n, t } from '../i18n/index.svelte'
 import { statusChip } from './chip'
 import { processStatus } from './fixtures/testBackend'
 import { playScreen, type PlayScreen } from './playScreen'
@@ -335,6 +335,31 @@ describe('the crash notice text', () => {
       'A file of your game is not complete: levels.rpf (20.6 / 76.2 GB).',
     )
   })
+
+  test('a damaged file of the game is all that is told, whatever the run stopped on', () => {
+    const damagedFile = 'a b.rpf'
+    const told =
+      'A file of your game is damaged: a b.rpf. In PC Setup, press “Check all files”: it shows every file that is not as it should be. Copy those again from your Xbox, then play again.'
+    for (const run of [
+      failed({ damagedFile }),
+      failed({ damagedFile, reason: 'access_violation', driver: 'nvwgf2umx.dll', nvidiaCompiler: true }),
+      failed({ damagedFile, reason: 'damaged_memory', said: 'a word', mods: ['one'], modAtFault: 'one' }),
+      failed({ damagedFile, reason: 'not_responding', native: true }),
+      failed({ damagedFile, reason: 'other', shortFile: 'a b.rpf (1.0 / 2.0 GB)' }),
+    ]) {
+      expect(crashBody(run, false, 0x1002)).toBe(told)
+      expect(crashBody(run, true, 0x1002)).toBe(`${told} It closed after 14 minutes of play.`)
+    }
+  })
+
+  test.each(['en', 'fr', 'de', 'es', 'pt', 'ru'] as const)(
+    '%s: a damaged file is named, with the page and the button by their names',
+    (lang) => {
+      i18n.setLang(lang)
+      const body = crashBody(failed({ damagedFile: 'a b.rpf' }), false)
+      for (const word of ['a b.rpf', 'Xbox', t('nav.setup'), t('setup.files.check')]) expect(body).toContain(word)
+    },
+  )
 
   test('what the game itself gave up with comes before any general sentence', () => {
     const said = 'the disk is full'

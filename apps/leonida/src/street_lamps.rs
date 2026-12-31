@@ -77,6 +77,8 @@ static CLOCK: AtomicUsize = AtomicUsize::new(0);
 /// How many places the lamps of others took of late, and how many ours took in this frame.
 static OTHERS: AtomicUsize = AtomicUsize::new(PLACES);
 static OURS: AtomicUsize = AtomicUsize::new(0);
+/// Those of others in the frame before, for the log.
+static LISTED_NOW: AtomicUsize = AtomicUsize::new(0);
 
 /// # Safety
 /// There is a `T` at `at`.
@@ -132,6 +134,29 @@ fn is_lamp(colour: u32, power: f32, preset: u16) -> bool {
 /// What others may need, who needed `were` places before and `are` now: more at once, less only bit by bit.
 fn needed(were: usize, are: usize) -> usize {
     are.max(were.saturating_sub(1)).min(PLACES)
+}
+
+/// The most lamps there were at once so far, ours and others', for the log: what is worth a line is told, each time it has grown by this many.
+const WORTH_A_LINE: usize = 32;
+
+#[derive(Default)]
+struct Most {
+    ours: usize,
+    others: usize,
+    /// What the last line said.
+    said: [usize; 2],
+}
+
+impl Most {
+    /// Whether there is a new line, with `ours` and `others` in this frame.
+    fn look(&mut self, ours: usize, others: usize) -> bool {
+        (self.ours, self.others) = (self.ours.max(ours), self.others.max(others));
+        let grew = self.ours >= self.said[0] + WORTH_A_LINE || self.others >= self.said[1] + WORTH_A_LINE;
+        if grew {
+            self.said = [self.ours, self.others];
+        }
+        grew
+    }
 }
 
 /// How far out ours may reach with `room` places for them, given how far off each is, nearest first: a fifth of the room is for those that fade.
@@ -205,7 +230,9 @@ extern "system" fn city() {
             return;
         }
         let rows = (0..count).map(|n| rows + n * CITY_ROW).filter(|row| get::<u32>(row + CITY_NUMBER) != u32::MAX);
-        OTHERS.store(needed(OTHERS.load(Relaxed), before.saturating_sub(ours) + rows.clone().count()), Relaxed);
+        let others = before.saturating_sub(ours) + rows.clone().count();
+        LISTED_NOW.store(others, Relaxed);
+        OTHERS.store(needed(OTHERS.load(Relaxed), others), Relaxed);
         // (The title looks whether the list is full behind each lamp, so one was put in at any rate.)
         let mut left = rows.skip(PLACES.saturating_sub(before).max(1)).peekable();
         if left.peek().is_none() {
@@ -296,7 +323,13 @@ unsafe fn light() {
                 draw(&Vector([x, y, z, 0.0]), red, green, blue, RANGE, lamp.power * fades);
             }
         }
-        OURS.store(get::<u32>(base + LISTED).saturating_sub(before) as usize, Relaxed);
+        let ours = get::<u32>(base + LISTED).saturating_sub(before) as usize;
+        OURS.store(ours, Relaxed);
+        static MOST: Mutex<Most> = Mutex::new(Most { ours: 0, others: 0, said: [0; 2] });
+        let mut most = MOST.lock().unwrap_or_else(PoisonError::into_inner);
+        if most.look(ours, LISTED_NOW.load(Relaxed)) {
+            tracing::info!("street lamps: at the most {} distant ones at once so far, beside {} other lights, of {PLACES}", most.ours, most.others);
+        }
     }
 }
 
@@ -393,6 +426,15 @@ mod tests {
     fn they_are_lit_from_the_evening_to_the_morning() {
         assert_eq!([0, 4, 5, 6, 7, 12, 17, 18, 19].map(|h| evening([h, 0, 0])), [1.0, 1.0, 1.0, 0.5, 0.0, 0.0, 0.0, 0.5, 1.0]);
         assert_eq!([evening([99, 0, 0]), evening([22, -1, 0])], [0.0; 2], "no time of day");
+    }
+
+    #[test]
+    fn the_log_says_how_many_there_were_and_not_each_time() {
+        let mut most = Most::default();
+        let said = [(10, 20), (40, 20), (41, 21), (0, 0), (50, 60), (71, 60), (72, 60)].map(|(ours, others)| most.look(ours, others));
+        assert_eq!(said, [false, true, false, false, true, false, false]);
+        assert_eq!((most.ours, most.others, most.said), (72, 60, [50, 60]));
+        assert!(most.look(82, 0));
     }
 
     #[test]

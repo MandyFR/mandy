@@ -370,6 +370,20 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
           ],
         },
       ),
+      // Shown where the native engine's programs are (`TexturesStore.offered`); its buttons are under it (`TexturesAhead.svelte`).
+      own(
+        'texturesAhead',
+        launch('texturesAhead'),
+        'segmented',
+        { label: 'settings.paths.texturesAhead.label', hint: 'settings.paths.texturesAhead.hint' },
+        {
+          options: [
+            opt('no', 'settings.paths.texturesAhead.option.no'),
+            opt('large', 'settings.paths.texturesAhead.option.large'),
+            opt('all', 'settings.paths.texturesAhead.option.all'),
+          ],
+        },
+      ),
       own('nvProfile', action('nvProfile'), 'button', {
         label: 'settings.paths.nvProfile.label',
         hint: 'settings.paths.nvProfile.hint',
