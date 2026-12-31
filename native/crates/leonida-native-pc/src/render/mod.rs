@@ -42,6 +42,7 @@ pub(crate) mod crawl;
 pub(crate) use crash::after_loss as watch_the_card;
 pub(crate) mod cvv;
 mod driver;
+mod drops;
 mod driver_aside;
 /// Both engines have it.
 #[path = "../../../../../crates/leonida-gpu/src/drivers_own.rs"]
