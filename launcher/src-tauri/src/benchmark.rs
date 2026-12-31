@@ -20,16 +20,16 @@ use crate::{
     stats::PrepareState,
 };
 
-const VERSION: &str = "1.1.1";
-const PACKAGE: &str = "virage-v1.1.1-win-x64";
+const VERSION: &str = "1.1.2";
+const PACKAGE: &str = "virage-v1.1.2-win-x64";
 const URL: &str =
-    "https://github.com/VIrage-bench/VIrage/releases/download/v1.1.1/virage-v1.1.1-win-x64.zip";
-const SHA256: &str = "797c37c021bf0358cfcfa32870d0919e8400d7ef978a423c3b641886c981d382";
+    "https://github.com/VIrage-bench/VIrage/releases/download/v1.1.2/virage-v1.1.2-win-x64.zip";
+const SHA256: &str = "387703bc62c8e44c2cbf9a6fe3af3fd9f782b0f5963d8e18be1a2893b0bc84b7";
 /// The same release without its own runner: the library alone, which has the presets of PortWatch and flies its track in one game ([`portwatch`]).
-const HEADLESS: &str = "virage-v1.1.1-headless-win-x64";
+const HEADLESS: &str = "virage-v1.1.2-headless-win-x64";
 const HEADLESS_URL: &str =
-    "https://github.com/VIrage-bench/VIrage/releases/download/v1.1.1/virage-v1.1.1-headless-win-x64.zip";
-const HEADLESS_SHA256: &str = "f40fad8390513efa2aa9063183c0e9fbace63ae14910a0535cf532b4d47d33f8";
+    "https://github.com/VIrage-bench/VIrage/releases/download/v1.1.2/virage-v1.1.2-headless-win-x64.zip";
+const HEADLESS_SHA256: &str = "ad61aef92d75afbdf7e4d49d50f48e9afc232d759b5cf028362a84e3d6b9a0d3";
 const TRACKS: &[&str] = &[
     "virage-reference",
     "atlantic",
@@ -58,6 +58,9 @@ pub struct Request {
     uncapped: bool,
     note: String,
     variants: Vec<Variant>,
+    /// Only the downtown pass of PortWatch's track ([`SHORT`]).
+    #[serde(default)]
+    short: bool,
     /// The board of PortWatch the track is for, `series-x` or `series-s`: its preset, and nothing else of the request.
     #[serde(default)]
     portwatch: Option<String>,
@@ -552,7 +555,7 @@ mod tests {
         let (x, set) = of(&[("upscaler", "dlss")], &BOARDS[0]);
         assert_eq!((x.launch.console.as_str(), x.launch.resolution.as_str()), ("series-x", "3840x2160"));
         assert_eq!((set["upscaler"].as_str(), set["upscaler_mode"].as_str()), ("dlss", "quality"));
-        assert_eq!((set["rt_directional_shadows"].as_str(), set["rt_local_shadows"].as_str()), ("ultra", "ultra"));
+        assert_eq!((set["rt_directional_shadows"].as_str(), set["rt_local_shadows"].as_str()), ("low", "low"));
         assert_eq!((set["motion_blur"].as_str(), set["frame_generation"].as_str()), ("off", "off"));
         let (s, set) = of(&[("upscaler", "off")], &BOARDS[1]);
         assert_eq!((s.launch.console.as_str(), s.launch.resolution.as_str()), ("series-s", "1920x1080"));
@@ -575,13 +578,17 @@ mod tests {
                     "rated": why.is_none(), "reasons": why.filter(|why| !why.is_empty()).into_iter().collect::<Vec<_>>() } } });
                 fs::write(dir.join("run_01.json"), flight.to_string()).unwrap();
             }
-            track_outcome(temp.path())
+            track_outcome(temp.path(), if passes == 1 { &SHORT } else { &FULL })
         };
         assert_eq!(of(&[], 7), (true, "7 of 7 passes are good for PortWatch.".into()));
         assert_eq!(of(&[(7, "")], 7), (true, "6 of 7 passes are good for PortWatch. pass 7: not valid".into()));
-        let low = "RT local shadows Low, expected Ultra";
+        let low = "RT local shadows Ultra, expected Low";
         assert_eq!(of(&[(2, low)], 7), (false, format!("6 of 7 passes are good for PortWatch. pass 2: {low}")));
         assert!(!of(&[], 6).0 && !of(&[], 0).0);
+        // The short one has no pass that may fail.
+        assert_eq!(of(&[], 1), (true, "The pass is good for PortWatch.".into()));
+        assert_eq!(of(&[(1, low)], 1), (false, format!("The pass is not good for PortWatch. pass 1: {low}")));
+        assert_eq!(of(&[(1, "")], 1), (false, "The pass is not good for PortWatch. pass 1: not valid".into()));
     }
 
     #[test]
@@ -740,13 +747,23 @@ fn supervise(_command: Command, _control: &Control) -> Result<Option<i32>> {
 struct Board {
     console: &'static str,
     resolution: &'static str,
-    shadows: &'static str,
 }
 
-const BOARDS: [Board; 2] = [
-    Board { console: "series-x", resolution: "3840x2160", shadows: "ultra" },
-    Board { console: "series-s", resolution: "1920x1080", shadows: "low" },
-];
+const BOARDS: [Board; 2] = [Board { console: "series-x", resolution: "3840x2160" }, Board { console: "series-s", resolution: "1920x1080" }];
+
+/// A track the presets of PortWatch fly.
+struct Course {
+    /// What stands before the board in the preset's name.
+    preset: &'static str,
+    file: &'static str,
+    passes: usize,
+    /// How many of them, from the first, have to be good. (The full track's last pass, at 220 km/h, may fail: PortWatch counts the others.)
+    needed: usize,
+}
+
+const FULL: Course = Course { preset: "portwatch-", file: "virage-reference", passes: 7, needed: 6 };
+/// The full one's downtown pass alone, some four minutes: on a board of its own.
+const SHORT: Course = Course { preset: "portwatch-short-", file: "portwatch-short", passes: 1, needed: 1 };
 
 /// What a run for `board` changes in the player's own settings, the rest of which stays: two thirds of the output's lines are drawn, by the upscaler
 /// that is chosen or FSR, which every card has. (XeSS has other steps.)
@@ -763,8 +780,9 @@ fn board_config(base: &Config, values: &Values, board: &Board) -> Result<(Config
         ("motion_blur", "off"),
         ("upscaler", if upscaler == "dlss" { "dlss" } else { "fsr" }),
         ("upscaler_mode", "quality"),
-        ("rt_directional_shadows", board.shadows),
-        ("rt_local_shadows", board.shadows),
+        // (As on both consoles.)
+        ("rt_directional_shadows", "low"),
+        ("rt_local_shadows", "low"),
     ];
     Ok((config, changes.map(|(key, value)| (key.to_owned(), value.to_owned())).into()))
 }
@@ -788,8 +806,8 @@ struct Compliance {
     reasons: Vec<String>,
 }
 
-/// How a track ended, for the history: whether PortWatch can take it, and why not. (The last pass, at 220 km/h, may fail: PortWatch counts the others.)
-fn track_outcome(series: &Path) -> (bool, String) {
+/// How `track` ended, for the history: whether PortWatch can take it, and why not.
+fn track_outcome(series: &Path, track: &Course) -> (bool, String) {
     let mut passes = directories(series);
     passes.retain(|dir| dir.file_name().is_some_and(|name| name.to_string_lossy().starts_with("pass_")));
     passes.sort();
@@ -804,17 +822,21 @@ fn track_outcome(series: &Path) -> (bool, String) {
             _ => wrong.push(format!("pass {}: not valid", n + 1)),
         }
     }
-    let enough = passes.len() == 7 && good.len() >= 6 && good[..6] == [1, 2, 3, 4, 5, 6];
-    let mut says = format!("{} of 7 passes are good for PortWatch.", good.len());
+    let enough = passes.len() == track.passes && (1..=track.needed).all(|pass| good.contains(&pass));
+    let mut says = match (track.passes, good.len()) {
+        (1, 1) => "The pass is good for PortWatch.".to_owned(),
+        (1, _) => "The pass is not good for PortWatch.".to_owned(),
+        (all, good) => format!("{good} of {all} passes are good for PortWatch."),
+    };
     if !wrong.is_empty() {
         says += &format!(" {}", wrong.join("; "));
     }
     (enough, says)
 }
 
-/// VIrage's reference track with a preset of PortWatch, in one game: seven passes, each once to warm up and once measured, some 25 minutes. The folder
+/// `track` with a preset of PortWatch, in one game: each pass once to warm up and once measured, some 25 minutes for the full one. The folder
 /// of its files is shown at the end; the player sends it.
-fn portwatch(base: &Path, config: &Config, board: &Board, control: &Control) -> Result<()> {
+fn portwatch(base: &Path, config: &Config, board: &Board, track: &Course, control: &Control) -> Result<()> {
     diagnostics::play_gate(&config.paths.game_dir, &config.launch.advanced)?;
     let core = std::path::absolute(&config.paths.leonida_exe)?;
     let game = std::path::absolute(config.paths.game_dir.join(GAME_EXE))?;
@@ -856,7 +878,7 @@ fn portwatch(base: &Path, config: &Config, board: &Board, control: &Control) -> 
         warmed: true,
         started: now(),
         duration: None,
-        track: "virage-reference".into(),
+        track: track.file.into(),
         note: String::new(),
         status: "running".into(),
         message: None,
@@ -883,8 +905,8 @@ fn portwatch(base: &Path, config: &Config, board: &Board, control: &Control) -> 
         .env("VIRAGE_AUTO", "1")
         .env("VIRAGE_EXIT", "1")
         .env("VIRAGE_OVERLAY", "off")
-        .env("VIRAGE_PRESET", format!("portwatch-{}", board.console))
-        .env("VIRAGE_ROUTE", "tracks/virage-reference.toml")
+        .env("VIRAGE_PRESET", format!("{}{}", track.preset, board.console))
+        .env("VIRAGE_ROUTE", format!("tracks/{}.toml", track.file))
         .env("VIRAGE_RUNS", "1")
         .env("VIRAGE_WARMUP_RUNS", "1")
         .env("VIRAGE_SERIES_DIR", &series)
@@ -904,7 +926,7 @@ fn portwatch(base: &Path, config: &Config, board: &Board, control: &Control) -> 
         meta.status = "cancelled".into();
         return write_metadata(&dir, &meta);
     }
-    let (mut good, mut says) = track_outcome(&series);
+    let (mut good, mut says) = track_outcome(&series, track);
     match &ended {
         Ok(code) if !series.is_dir() => says = format!("VIrage flew nothing: the game ended with code {}. See victory.log.", code.unwrap_or(-1)),
         Ok(_) => {
@@ -944,7 +966,7 @@ fn copy_folder(from: &Path, to: &Path) -> Result<()> {
 pub fn run(base: &Path, config: &Config, request: &Request, control: &Control) -> Result<()> {
     if let Some(board) = &request.portwatch {
         let board = BOARDS.iter().find(|one| one.console == board).context("Unknown PortWatch board")?;
-        return portwatch(base, config, board, control);
+        return portwatch(base, config, board, if request.short { &SHORT } else { &FULL }, control);
     }
     ensure!(
         TRACKS.contains(&request.track.as_str()),
