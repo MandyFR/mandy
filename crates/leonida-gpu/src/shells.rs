@@ -35,7 +35,7 @@ pub(crate) const MESH: &str = "6ce785f9a3e65af2";
 const SWITCH: &str = "LEONIDA_RTX50_SHELLS";
 
 /// What holds on an RTX 50 with the switch not set.
-const BY_ITSELF: Shells = Shells::AsTheyAre;
+const BY_ITSELF: Shells = Shells::WithoutWideProducts;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Shells {
