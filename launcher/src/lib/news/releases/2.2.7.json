@@ -37,7 +37,7 @@
       "items": [
         {
           "name": "Vitesse",
-          "text": "Sur une RTX en Natif, le brouillard prend environ un tiers de temps en moins à la carte. Shaders Radeon 8 % plus courts"
+          "text": "Sur une RTX en Natif, le brouillard prend environ un tiers de temps en moins à la carte. Shaders Radeon 8 % plus courts"
         },
         {
           "name": "Plantages",
@@ -53,7 +53,7 @@
         },
         {
           "name": "Textures",
-          "text": "Le Natif peut les décompresser à l’avance, dans les réglages. Rien ne démarre sans toi : environ 17 ou 152 Go"
+          "text": "Le Natif peut les décompresser à l’avance, dans les réglages. Rien ne démarre sans toi : environ 17 ou 152 Go"
         },
         {
           "name": "Launcher",

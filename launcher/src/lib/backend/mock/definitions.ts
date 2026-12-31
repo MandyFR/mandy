@@ -77,6 +77,7 @@ export const definitions: Definition[] = [
   def('scaling_mode', ['1/1', '1/2', '2/3', '3/4']),
   def('taa', ['0', '1', '2']),
   def('motion_blur', SWITCH),
+  def('full_reflections', SWITCH),
   def('motion_blur_limit', ['4', '8', '12', '16', '24', '32'], { description: 'The title’s default is 16.' }),
   def('motion_blur_scale', ['0.25', '0.5', '0.75', '1', '1.5', '2'], { description: 'The title’s default is 1.' }),
   def(
