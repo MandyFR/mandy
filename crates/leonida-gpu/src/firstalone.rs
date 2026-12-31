@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 use crate::list::Detached;
 use crate::pipeline::host::HostPipeline;
 
-const PROGRAMS: [&str; 2] = ["6ce785f9a3e65af2", "6004555f2283c316"];
+pub(crate) const PROGRAMS: [&str; 2] = ["6ce785f9a3e65af2", "6004555f2283c316"];
 /// After so many indirect draws alone a pipeline is taken for drawn.
 const INDIRECT: u32 = 8;
 const SWITCH: &str = "LEONIDA_FIRST_DRAW_ALONE";
