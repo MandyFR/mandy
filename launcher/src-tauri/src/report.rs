@@ -2,8 +2,8 @@
 //! of Send, and the window shows what will, word for word. `tools/live-count/README.md` ("Bug reports") has the relay
 //! and the format.
 //!
-//! Sent: the version, which bug it is, the PC in a few lines, the last game's log without its middle (`report_log.rs`),
-//! and what the player wrote.
+//! Sent: the version, which bug it is, the PC in a few lines, the last game's log without its middle (`report_log.rs`; at
+//! its end the native engine's crash, `native_engine::Crash`), and what the player wrote.
 //! What names the player or belongs to the game is taken out first (`scrub.rs`). The report shown is kept here and is
 //! the one sent. A development build builds it and shows it, but sends nothing (`live_count::released`); a launcher built
 //! without the relay's address (`address_book::relay`) can only save it as a file ([`can_send`]).
@@ -647,6 +647,29 @@ mod tests {
         assert_eq!(report.title, "Error: at <address>, token=<removed>, room <invite>, <folder>_");
         assert_eq!(report.bug, "error:at-address-token-removed-room-invite-folder");
         assert_eq!(report.log, format!("{clean}\n[game data left out]"));
+    }
+
+    /// A native game's crash is in its report with where it was, what it read, its registers and its calls, and with nothing
+    /// else of the file they are from.
+    #[test]
+    fn a_native_crash_is_in_the_report_with_its_registers_and_calls() {
+        const RAX: &str = "rax 0x10 rbx 0x7ff612345678 rcx 0x7ff612345678 rdx 0x7ff612345678 rsi 0x1f0 rdi 0x1f1 rsp 0xd3f5aff0 rbp 0x0";
+        const R8: &str = "r8 0x0 r9 0x1 r10 0x2 r11 0x246 r12 0x0 r13 0x0 r14 0x3 r15 0xffffffffffffffff";
+        let calls: String = (0..40).map(|n| format!("  #{n:<2} leonida-native-game.exe+{:#x}\n", 0x96_79b9 + 0x100 * n)).collect();
+        let written = format!(
+            "unix time 7, process 3\nmandy: unhandled exception 0xc0000005 at leonida-native-game.exe+0x9679b9 (read 0x2c: nothing mapped there)\n  {RAX}\n  {R8}\n\
+             {calls}  at rbx: 0x6d6f6d 0x7463 [C:\\Users\\Jane Doe\\a.dll+0x9] - (the player's car)\n  title said: the last words\n\n"
+        );
+        let crash = native_engine::crashes_in(&written).remove(0);
+        let log: String = crash.told().map(|line| format!("[native] {line}\n")).collect();
+        let report = build("2.2.6", None, "", &run(&format!("{}{log}", "[native] a line of before\n".repeat(3000))), &nobody());
+        assert!(report.log.contains("[native] unhandled exception 0xc0000005 at leonida-native-game.exe+0x9679b9 (read 0x2c: nothing mapped there)\n"));
+        let whole: String = calls.lines().map(|call| format!("[native] {}\n", call.trim())).collect();
+        assert!(report.log.ends_with(format!("(read 0x2c: nothing mapped there)\n[native] {RAX}\n[native] {R8}\n{whole}").trim_end()), "{}", report.log);
+        assert_eq!(crash.told().count(), 43);
+        for left in ["at rbx", "0x6d6f6d", "Jane", "car", "last words", "unix time", "process 3"] {
+            assert!(!report.log.contains(left), "{left}");
+        }
     }
 
     fn sent(report: &Report, said: &str, answer: &str) -> (Result<Sent>, serde_json::Value) {
