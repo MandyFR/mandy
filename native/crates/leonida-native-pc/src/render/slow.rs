@@ -9,8 +9,8 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::panic::Location;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::{busy, whose};
@@ -106,16 +106,49 @@ pub(crate) fn spent(on: On, began: Instant) -> Duration {
 
 fn noted(on: On, time: Duration) {
     LONGEST[on as usize].fetch_max(time.as_nanos() as u64, Relaxed);
+    beside(on, time);
+}
+
+/// The same for a thread that no frame waits for: it is in the sum of all threads alone.
+fn beside(on: On, time: Duration) {
     let [all, times] = &SPENT[on as usize];
     all.fetch_add(time.as_nanos() as u64, Relaxed);
     times.fetch_add(1, Relaxed);
 }
 
-/// Lets go of memory of the card's, and notes how long Windows took to take it back.
-pub(super) fn freed<T>(it: T) {
-    let began = Instant::now();
-    drop(it);
-    spent(On::Freeing, began);
+/// So much waits to go back at the most. With more, whoever has the next one lets it go himself: the card is to have its memory.
+const GOES_BACK: usize = 64;
+/// How many wait.
+static GOING: AtomicUsize = AtomicUsize::new(0);
+
+/// Lets go of memory of the card's, on a thread for that. Windows takes a few milliseconds to take a heap back, and some hundred or more while it moves
+/// memory about on a full card; the threads that find out that nothing uses one any more are those a frame waits for.
+pub(super) fn freed<T: Send + 'static>(it: T) {
+    static BACK: OnceLock<Option<mpsc::Sender<Box<dyn Send>>>> = OnceLock::new();
+    let back = BACK.get_or_init(|| {
+        let (back, gone) = mpsc::channel::<Box<dyn Send>>();
+        let goes = move || {
+            for it in gone {
+                let began = Instant::now();
+                drop(it);
+                GOING.fetch_sub(1, Relaxed);
+                beside(On::Freeing, began.elapsed());
+            }
+        };
+        std::thread::Builder::new().name("pc-frees".into()).spawn(goes).ok().map(|_| back)
+    });
+    let mut it: Option<Box<dyn Send>> = Some(Box::new(it));
+    if let Some(back) = back
+        && GOING.load(Relaxed) < GOES_BACK
+    {
+        GOING.fetch_add(1, Relaxed);
+        it = back.send(it.take().expect("just put there")).err().map(|e| e.0);
+    }
+    if it.is_some() {
+        let began = Instant::now();
+        drop(it);
+        spent(On::Freeing, began);
+    }
 }
 
 /// Locks books, and counts the time if somebody else has them.
@@ -473,6 +506,30 @@ fn ms(time: Duration) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whoever finds out that something is used no more does not let it go himself.
+    #[test]
+    fn what_goes_back_goes_on_a_thread_of_its_own() {
+        struct Heap(mpsc::Sender<std::thread::ThreadId>);
+        impl Drop for Heap {
+            fn drop(&mut self) {
+                self.0.send(std::thread::current().id()).unwrap();
+            }
+        }
+        let (gone, by) = mpsc::channel();
+        let sum = || SPENT[On::Freeing as usize][1].load(Relaxed);
+        let before = sum();
+        freed(vec![Heap(gone.clone()), Heap(gone)]);
+        let by = [(); 2].map(|()| by.recv_timeout(Duration::from_secs(20)).expect("it goes"));
+        assert_eq!(by[0], by[1]);
+        assert_ne!(by[0], std::thread::current().id());
+        // (Counted right behind.)
+        let since = Instant::now();
+        while sum() == before {
+            assert!(since.elapsed() < Duration::from_secs(20), "it is in the sum of all threads");
+            std::thread::yield_now();
+        }
+    }
 
     #[test]
     fn a_long_call_into_the_driver_is_told_of_once_somebody_asks() {
