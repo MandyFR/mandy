@@ -530,6 +530,11 @@ which every view shows from then on, and once no list has the picture any more i
 (`MakeResident`), with all that was in it. One picture at a time, of 1 MiB and more, no depth; the log's line of the textures counts them ("old pictures ... left a full card").
 `LEONIDA_NATIVE_PICTURES_SLEEP=0`: they stay.
 
+They need room in the PC's memory, of which 2 GiB were to stay free. The textures kept there for later (`host_cache.rs`) fill it until just that much is free, so on
+a PC with 16 GB there was next to never room. For old pictures a sixteenth of the memory stays free now, 1 GiB of 16 and 2 GiB from 32 on, and the textures kept for
+later give way to them. What Windows can still promise keeps its 2 GiB. What old pictures have does not count against others who ask for room there. Worked out and
+tested by numbers, not seen in the game on such a PC. `LEONIDA_NATIVE_PICTURES_SLEEP_CLOSER=0`: 2 GiB for them as well.
+
 Measured on an RTX 4070 Laptop of 8 GB that had 800 MiB too much, five pictures of 3840x2160 (160 MiB) among it, by a pass that reads all the rest
 (`asleep_tests.rs`, `what_a_full_card_gains`; the medians of two runs each):
 
@@ -1868,6 +1873,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_BUILDS_ROOM_MB=<n>` | each context that records has so many MiB for the builds of structures for rays to work in, at first; without it 32, and 8 on a card with at most 10 GiB (there are eight contexts: 64 MiB of the card and not 256). A build that needs more gets it (`structures.rs`) |
 | `LEONIDA_NATIVE_TWINS_WHEN_WRITTEN=0` | a depth texture shaders may write has the second one for that from the beginning and as long as it is there, as it was, not from the first time one does (`Textures::to_be_written`; the log's line "textures" says what this saves) |
 | `LEONIDA_NATIVE_PICTURES_SLEEP=0` | on a card with at most 10 GiB that is short of memory old pictures stay on it (`asleep.rs`) |
+| `LEONIDA_NATIVE_PICTURES_SLEEP_CLOSER=0` | old pictures leave such a card only while the PC has 2 GiB free besides, however little memory it has (`limit.rs`) |
 | `LEONIDA_NATIVE_NOUGHTS_REST=0` | on a card with at most 10 GiB textures the card finds nothing but noughts in keep their memory (`noughts.rs`) |
 | `LEONIDA_NATIVE_SHOWN_IN_ONE=0` | on a card with at most 10 GiB the two pictures the window shows in turn, and the two of the interface, are textures of their own, as they were, and not one each (`Textures::share`) |
 | `LEONIDA_NATIVE_RENDER_TABLES_MB=<n>` | the buffer for the draws' tables has so many MiB (32 to 256); without it 64, and 32 on a card with at most 10 GiB (the log's "pieces: at most 23 a frame, 0 too many" says whether that lasts: there are about 100 for each frame) |

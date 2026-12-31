@@ -896,7 +896,7 @@ impl Textures {
 
     /// A texture for the texels of `t`, in ordinary memory: whoever reads it finds them there.
     pub(super) fn stand_beside(&self, t: &Tex) -> Result<Tex, String> {
-        if !super::limit::ordinary_has(t.bytes) {
+        if !super::limit::ordinary_has_for_asleep(t.bytes) {
             return Err("the PC has no memory to spare".into());
         }
         let list: Vec<DXGI_FORMAT> = t.casts.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();
@@ -984,6 +984,7 @@ impl Textures {
                 drop(call);
                 these.iter().flatten().filter(|_| gone.is_ok()).for_each(super::ours::away);
             }
+            super::limit::set_asleep(asleep.values().map(|a| a.tex.bytes).sum());
         }
         for object in written {
             if self.awake(object, |_| true).is_some()
