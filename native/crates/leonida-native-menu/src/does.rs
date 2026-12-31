@@ -563,6 +563,13 @@ mod tests {
     }
 
     #[test]
+    fn how_sharp_textures_are_is_told_only_where_it_was_chosen() {
+        let of = |ini: &str| given(ini, "", None, Asked::default()).into_iter().rev().find(|(k, _)| *k == "mip_bias").unwrap().1;
+        let said = ["", "texture_sharpness = default\n", "texture_sharpness = off\n", "texture_sharpness = soft\n", "texture_sharpness = full\n"];
+        assert_eq!(said.map(of), ["default", "default", "0", "auto-soft", "off"]);
+    }
+
+    #[test]
     fn the_consoles_row_gives_the_pros_picture_to_what_is_left_at_its_default() {
         let ini = "picture_preset = ps5-pro\nwater_quality = low\n";
         let of = |menu: &str, key: &str| given(ini, menu, None, Asked::default()).into_iter().find(|(k, _)| *k == key).unwrap().1;

@@ -136,7 +136,9 @@ The same `settings.ini` gives the same picture with both engines, but for two ro
 the usual engine, and **Sharpening** (`upscaler_sharpening`) 0.2 here and off there. The launcher shows the default of the engine chosen.
 
 One exception: with DLSS' models J and K (K is what RTX 20 and 30 cards get by themselves) textures nobody chose are *soft* here too. Those models keep the
-grain of a road under headlights, which model M averages. *Full*, chosen in F1 or in the launcher, is full with every model.
+grain of a road under headlights, which model M averages. F1 says *Auto* where
+nothing is chosen; *Full*, chosen there or in the launcher, is full with every model. The level is taken when the game starts: another model chosen in play
+changes it at the next start.
 
 ## Rows of the F1 menu that only this engine has
 
