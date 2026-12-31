@@ -1,5 +1,5 @@
 //! What stands in a program of ours, as the compiler that made it says it back (`dxc -dumpbin`). For the tests of [`super`]: no file of the game's is needed.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
@@ -47,11 +47,163 @@ impl Listing {
         let [named, others] = self.rows();
         named - usize::from(named > 0 && others > 0)
     }
+
+    /// How many times something that takes all four pixels of a quad stands behind a branch that only some of them may take: a read of a texture that names no
+    /// level, a question for the level, and a change across or down the quad, which a read by gradients may be given. On an NVIDIA card there is none there,
+    /// and the read takes the finest level (`pack/README.md`, "The level of a texture behind a branch"). A read by gradients there counts too if they are
+    /// such a change from above the branch: the card's own compiler may work that out where it is used (`quad_gradients.rs` of the converter, `taken_at`).
+    /// By what the program itself read of its neighbours above the branch it is right; behind the branch they need not be there either.
+    ///
+    /// Another value from pixel to pixel is what a program is handed, whether a pixel is a helper and what a neighbour has; what is made of such a one; and
+    /// what joins behind a branch that hangs on one. What a program puts away and reads again (`load`) counts as such too, for what it was is not followed.
+    /// (A branch the whole quad takes, for its pixels asked their neighbours first, looks the same here.)
+    pub(super) fn split_reads(&self) -> usize {
+        let program = Blocks::of(&self.0);
+        let behind = program.split();
+        const WHOLE: [&str; 6] = [" @dx.op.sample.", " @dx.op.sampleBias.", " @dx.op.sampleCmp.", " @dx.op.sampleCmpBias.", " @dx.op.calculateLOD.", " @dx.op.writeSamplerFeedback"];
+        let asks = |line: &str| WHOLE.iter().any(|call| line.contains(call)) || is_a_change(line) || program.is_given_a_change(line, &behind);
+        behind.iter().map(|&b| program.lines[b].iter().filter(|line| asks(line)).count()).sum()
+    }
+}
+
+/// Calls of the compiler's whose value is a pixel's own.
+const OWN: [&str; 10] = ["loadInput.", "attributeAtVertex.", "barycentrics", "isHelperLane.", "quadOp.", "coverage.", "innerCoverage.", "waveGetLaneIndex.", "sampleIndex.", "eval"];
+
+/// A program by its blocks.
+#[derive(Default)]
+struct Blocks<'a> {
+    names: HashMap<&'a str, usize>,
+    lines: Vec<Vec<&'a str>>,
+    next: Vec<Vec<usize>>,
+    /// The line that makes a value.
+    made: HashMap<&'a str, &'a str>,
+}
+
+/// Whether a line is a change across or down the quad (`call float @dx.op.unary.f32(i32 83, …)`: 83 to 86, coarse and fine).
+fn is_a_change(line: &str) -> bool {
+    let code = |line: &str| line.split_once(" @dx.op.unary.")?.1.split_once("(i32 ")?.1.split(',').next()?.parse::<u32>().ok();
+    code(line).is_some_and(|code| (83..=86).contains(&code))
+}
+
+/// The values a line names, that of its own too.
+fn values(line: &str) -> impl Iterator<Item = &str> {
+    line.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '%' | '_' | '.'))).filter(|word| word.starts_with('%'))
+}
+
+impl<'a> Blocks<'a> {
+    fn of(program: &'a str) -> Self {
+        let mut all = Self { names: [("0", 0)].into(), lines: vec![Vec::new()], ..Self::default() };
+        for line in program.lines().skip(1) {
+            let numbered = line.strip_prefix("; <label>:").map(|rest| &rest[..rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len())]);
+            let named = || line.split_once(':').map(|(name, _)| name).filter(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.')));
+            if let Some(name) = numbered.or_else(named) {
+                all.names.insert(name, all.lines.len());
+                all.lines.push(Vec::new());
+                continue;
+            }
+            // (Without the compiler's notes behind it.)
+            let line = line.split("  ;").next().unwrap_or_default().split(", !").next().unwrap_or_default().trim();
+            if let Some((value, _)) = line.split_once(" = ").filter(|(value, _)| value.starts_with('%')) {
+                all.made.insert(value, line);
+            }
+            all.lines.last_mut().expect("the first is there").push(line);
+        }
+        let to = |line: &&'a str| line.match_indices("label %").map(|(at, found)| values(&line[at + found.len() - 1..]).next().expect("a label has a name")).collect::<Vec<_>>();
+        all.next = all.lines.iter().map(|lines| lines.iter().flat_map(to).map(|name| all.names[&name[1..]]).collect::<HashSet<_>>().into_iter().collect()).collect();
+        all
+    }
+
+    /// The value a block goes by where it has more than one to follow.
+    fn asked(&self, block: usize) -> Option<&'a str> {
+        let last = self.lines[block].iter().find(|line| line.starts_with("br i1 ") || line.starts_with("switch "))?;
+        values(last).next().filter(|_| self.next[block].len() > 1)
+    }
+
+    /// For each block those that every way from it to the end comes through, itself among them.
+    fn always_after(&self) -> Vec<Vec<bool>> {
+        let count = self.lines.len();
+        let mut after: Vec<Vec<bool>> = (0..count).map(|b| (0..count).map(|x| x == b || !self.next[b].is_empty()).collect()).collect();
+        loop {
+            let before = after.clone();
+            for b in (0..count).rev().filter(|&b| !self.next[b].is_empty()) {
+                after[b] = (0..count).map(|x| x == b || self.next[b].iter().all(|&n| after[n][x])).collect();
+            }
+            if after == before {
+                return after;
+            }
+        }
+    }
+
+    /// The blocks that maybe not all pixels of a quad come to together.
+    fn split(&self) -> HashSet<usize> {
+        let (count, after) = (self.lines.len(), self.always_after());
+        let asked: Vec<(usize, &str)> = (0..count).filter_map(|b| Some((b, self.asked(b)?))).collect();
+        // (A block hangs on a branch if one way out of that always leads to it, and the branch itself does not.)
+        let hangs = |x: usize, b: usize| self.next[b].iter().any(|&n| after[n][x]) && (x == b || !after[b][x]);
+        let (mut behind, mut joined) = (HashSet::new(), HashSet::new());
+        loop {
+            let split: HashSet<usize> = asked.iter().filter(|(_, by)| self.is_a_pixels_own(by, &joined)).map(|a| a.0).collect();
+            let mut now: HashSet<usize> = HashSet::new();
+            loop {
+                let more: Vec<usize> = (0..count).filter(|x| !now.contains(x) && asked.iter().any(|&(b, _)| (split.contains(&b) || now.contains(&b)) && hangs(*x, b))).collect();
+                if more.is_empty() {
+                    break;
+                }
+                now.extend(more);
+            }
+            // (`phi i32 [ 0, %12 ], [ 1, %15 ]`: a value for each block it may come from.)
+            let comes_from = |line: &str| line.split('[').skip(1).filter_map(|part| part.split(']').next()?.rsplit('%').next()).any(|name| self.names.get(name.trim()).is_some_and(|b| now.contains(b) || split.contains(b)));
+            let joins: HashSet<&str> = self.made.iter().filter(|(_, line)| line.contains(" = phi ") && comes_from(line)).map(|(value, _)| *value).collect();
+            if (&now, &joins) == (&behind, &joined) {
+                return behind;
+            }
+            (behind, joined) = (now, joins);
+        }
+    }
+
+    /// Whether a line is a read by gradients, and those are made of a change ([`is_a_change`]), or of what was read of the neighbours in one of the blocks
+    /// `behind`, not above them.
+    fn is_given_a_change(&self, line: &'a str, behind: &HashSet<usize>) -> bool {
+        if ![" @dx.op.sampleGrad.", " @dx.op.sampleCmpGrad."].iter().any(|call| line.contains(call)) {
+            return false;
+        }
+        // (The last seven it is handed: three across, three down, and the finest level it may take.)
+        let handed: Vec<&str> = line.rsplit(", ").take(7).skip(1).flat_map(values).collect();
+        let (mut seen, mut left) = (HashSet::new(), handed);
+        while let Some(value) = left.pop() {
+            let Some(line) = self.made.get(value).filter(|_| seen.insert(value)) else { continue };
+            if is_a_change(line) || line.contains(" = load ") {
+                return true;
+            }
+            if !line.contains(" @dx.op.quadReadLaneAt.") {
+                left.extend(values(line).skip(1));
+            } else if behind.iter().any(|&b| self.lines[b].contains(&line)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_a_pixels_own(&self, value: &'a str, joined: &HashSet<&str>) -> bool {
+        let (mut seen, mut left) = (HashSet::new(), vec![value]);
+        while let Some(value) = left.pop() {
+            let Some(line) = self.made.get(value).filter(|_| seen.insert(value)) else { continue };
+            let call = line.split_once(" @dx.op.").map(|(_, call)| call);
+            if joined.contains(value) || line.contains(" = load ") || call.is_some_and(|call| OWN.iter().any(|own| call.starts_with(own))) {
+                return true;
+            }
+            // (One pixel's value, told to all four, is the same for them.)
+            if call.is_none_or(|call| !call.starts_with("quadReadLaneAt.")) {
+                left.extend(values(line).skip(1));
+            }
+        }
+        false
+    }
 }
 
 /// What is told of a program, by small ones of which it is known.
 #[test]
-fn it_tells_how_constants_are_read() {
+fn it_tells_what_stands_behind_a_branch() {
     let listing = |body: &str| {
         let source = format!(
             "cbuffer C : register(b0) {{ uint4 c[8]; }} Texture2D<float4> t : register(t0); SamplerState s : register(s0);\n\
@@ -65,6 +217,32 @@ fn it_tells_how_constants_are_read() {
         [from, to].iter().for_each(|f| std::fs::remove_file(f).unwrap());
         Listing::of(&code)
     };
+    let reads = |body: &str| listing(body).split_reads();
+    // By a constant, by a pixel's place, and by what another read says.
+    assert_eq!(reads("[branch] if (c[1].x != 0) o = t.Sample(s, uv);"), 0);
+    assert_eq!(reads("[branch] if (uv.x > 0.5) o = t.Sample(s, uv);"), 1);
+    assert_eq!(reads("o = t.Sample(s, uv); [branch] if (o.w != 0) { o += t.SampleBias(s, uv * 2, 1); o += t.Sample(s, uv * 3); }"), 2);
+    // By gradients that the program made of its neighbours above the branch, and there beside a branch of nobody's own.
+    let made = "float2 a = QuadReadLaneAt(uv, 0), x = QuadReadLaneAt(uv, 1) - a, y = QuadReadLaneAt(uv, 2) - a;";
+    assert_eq!(reads(&format!("{made} [branch] if (uv.x > 0.5) o = t.SampleGrad(s, uv, x, y);")), 0);
+    assert_eq!(reads("float2 x = ddx(uv), y = ddy(uv); [branch] if (c[1].x != 0) o = t.SampleGrad(s, uv, x, y);"), 0);
+    // Made of them behind it.
+    assert_eq!(reads(&format!("[branch] if (uv.x > 0.5) {{ {made} o = t.SampleGrad(s, uv, x, y); }}")), 1);
+    // By a change from above it: one that the read alone uses the compiler moves down into it (four, and the read); one that is used above too it leaves there.
+    assert_eq!(reads("float2 x = ddx(uv), y = ddy(uv); [branch] if (uv.x > 0.5) o = t.SampleGrad(s, uv, x, y);"), 5);
+    assert_eq!(reads("float2 x = ddx(uv), y = ddy(uv); o = t.SampleGrad(s, uv, x, y); [branch] if (uv.x > 0.5) o += t.SampleGrad(s, uv * 2, x * 2, y * 2);"), 1);
+    // Changes taken behind the branch are none either, whoever gets them: nor is the level that is asked for there.
+    assert_eq!(reads("[branch] if (uv.x > 0.5) o = t.SampleGrad(s, uv, ddx(uv), ddy(uv));"), 5);
+    assert_eq!(reads("[branch] if (uv.x > 0.5) o = t.SampleGrad(s, uv, ddx_fine(uv), ddy_fine(uv));"), 5);
+    assert_eq!(reads("[branch] if (uv.x > 0.5) o = t.CalculateLevelOfDetail(s, uv);"), 1);
+    // By what joins behind such a branch, and one inside of another that is none.
+    assert_eq!(reads("uint n = 0; [branch] if (uv.x > 0.5) { [loop] for (uint i = 0; i < c[2].y; ++i) if (t.Load(int3(i, 0, 0)).x > 1) { n = 1; break; } } [branch] if (n != 0) o = t.Sample(s, uv);"), 1);
+    assert_eq!(reads("[branch] if (uv.x > 0.5) { o = 1; [branch] if (c[1].x != 0) o = t.Sample(s, uv); }"), 1);
+    // By what the program put away for itself, whatever that was.
+    assert_eq!(reads("float a[4]; for (uint i = 0; i < 4; ++i) a[i] = uv.x * i; [branch] if (a[c[1].x & 3] > 1) o = t.Sample(s, uv);"), 1);
+    // What the first pixel of the quad says is the same for all; whether any of them wants it is too, but that is not seen.
+    assert_eq!(reads("[branch] if (QuadReadLaneAt(uv.x, 0) > 0.5) o = t.Sample(s, uv);"), 0);
+    assert_eq!(reads("uint w = uv.x > 0.5; w |= QuadReadAcrossX(w); w |= QuadReadAcrossY(w); [branch] if (w != 0) o = t.Sample(s, uv);"), 1);
     // Words of constants at rows that are named, and not; the second of the last is beside the one that has to be.
     assert_eq!(listing("o = asfloat(c[2].x + c[3].y);").rows(), [2, 0]);
     assert_eq!(listing("uint z = c[4].y; o = asfloat(c[z + 2].x + c[z + 3].y);").rows(), [1, 2]);

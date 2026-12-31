@@ -91,8 +91,10 @@ fn an_nvidia_card_alone_makes_anew_what_asks_a_quad_for_a_level() {
         let (old, _) = of("old", None);
         // Each program has two forms, without the quad mask and with it.
         // (Of an AMD card's nothing is taken from a pack of before number 7, `anew_on`.)
-        assert_eq!(of("behind-5", Some((old.as_path(), 5))).1, if card.nvidia { 4 } else if card.amd { 0 } else { 8 }, "{card}: behind a pack of number 5");
-        assert_eq!(of("behind-6", Some((old.as_path(), 6))).1, 8, "{card}: behind one of this number");
+        for (name, number) in [("behind-5", 5), ("behind-6", 6)] {
+            assert_eq!(of(name, Some((old.as_path(), number))).1, if card.nvidia { 4 } else if card.amd { 0 } else { 8 }, "{card}: behind a pack of number {number}");
+        }
+        assert_eq!(of("behind-7", Some((old.as_path(), 7))).1, 8, "{card}: behind one of this number");
         set_card(card);
         assert_eq!(layer_gradients(), card.nvidia, "{card}");
         let by_gradients = |n: usize| {

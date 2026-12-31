@@ -193,6 +193,7 @@ const PROGRAMS: &[(&str, &str, &str, &str, &[&str])] = &[
     ("rays_instances", "rays", "cs_6_6", "instances", &[]),
     ("rays_places", "rays", "cs_6_6", "places", &[]),
     ("alike_corner", "alike", "vs_6_6", "corner", &[]),
+    ("alike_surface", "alike", "vs_6_6", "surface", &[]),
     ("rectangles", "rectangles", "gs_6_0", "main", &[]),
     ("rectangles_c4_t2", "rectangles", "gs_6_0", "main", &["-DCOLOUR=float4", "-DFIRST=float2"]),
     ("noughts", "noughts", "cs_6_6", "main", &[]),
@@ -263,7 +264,7 @@ fn compiler() -> PathBuf {
 type Made = (&'static str, &'static str, &'static str, &'static str, &'static [&'static str]);
 
 macro_rules! shorter {
-    ($(($hash:literal, $stage:ident, $binds:literal, $nvidia:literal, $name:literal, $profile:literal, $source:literal, [$($more:literal),*])),* $(,)?) => {
+    ($(($hash:literal, $stage:ident, $binds:literal, $nvidia:literal, $name:literal, $profile:literal, $source:literal, [$($more:literal),*] $(, [$($says:tt)*])?)),* $(,)?) => {
         &[$((concat!("shorter-", $name), concat!("shorter/", $source), $profile, "main", &["-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug", $($more),*])),*]
     };
 }
@@ -311,6 +312,10 @@ fn programs(out: &Path) {
     let (dxc, next, failed) = (compiler(), AtomicUsize::new(0), Mutex::new(Vec::new()));
     // (For tests alone, which ask it what stands in a program: `render/shorter/listing.rs`.)
     println!("cargo:rustc-env=LEONIDA_NATIVE_DXC={}", dxc.display());
+    // (Without its switch a form for the quad mask is the plain one: it leaves no pixel out, and reads its words at other rows.)
+    for (name, .., more) in SHORTER {
+        assert_eq!(name.contains("quad-mask"), more.iter().any(|m| m.starts_with("-DQUAD")), "{name}: a form for the quad mask has its switch, and no other form has");
+    }
     let all: Vec<&Made> = PROGRAMS.iter().chain(SHORTER).collect();
     std::thread::scope(|s| {
         for _ in 0..4 {
