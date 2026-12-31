@@ -788,14 +788,20 @@ fn memory_for(facts: &Facts, config: &Config, free: impl FnOnce(&Path) -> Option
 }
 
 /// Whether the card is inside the processor and has what Windows lacks of the PC's memory. (What a fault or a setting keeps from
-/// Windows is not the card's: it has to be as much as the card says it has, but for what the firmware holds.)
+/// Windows is not the card's: it has to be as much as the card says it has, but for what the firmware holds.) A card of its own has
+/// its own memory: one of NVIDIA's is that, and so may be one of two. And of 16 GB too little is left, whatever the card has of them.
 fn lends_to_the_card(facts: &Facts) -> bool {
     let missing = facts.installed_gb - facts.ram_gb;
-    facts.ram_gb > 0.0 && missing >= 1.0 && (missing - facts.vram_gb).abs() < 1.0
+    facts.adapters == 1
+        && facts.vendor != 0x10de
+        && facts.installed_gb > 20.0
+        && facts.ram_gb > 0.0
+        && missing >= 1.0
+        && (missing - facts.vram_gb).abs() < 1.0
 }
 
 /// Beside such a card this is enough for Windows and the game. (Nobody measured where it begins to be too little: an ROG Xbox Ally X
-/// keeps 14 of its 24 GB with 10 for the card, and a PC with 16 GB that lends 4 or more is told as before.)
+/// keeps 14 of its 24 GB with 10 for the card. A PC with 16 GB is told as before, whatever it lends.)
 const ENOUGH_BESIDE_THE_CARD_GB: f64 = 12.0;
 
 fn check_memory(facts: &Facts, cache_dir: &Path, free: impl FnOnce(&Path) -> Option<f64>) -> Check {
@@ -2403,10 +2409,12 @@ mod tests {
     /// for the card says 14 of its 24.
     #[test]
     fn what_the_card_has_of_the_pcs_memory_is_not_missing() {
-        let row = |[installed_gb, ram_gb, vram_gb]: [f64; 3], free: Option<f64>| {
-            let facts = Facts { installed_gb, ram_gb, vram_gb, ..Facts::default() };
+        let told = |facts: Facts, free: Option<f64>| {
             let check = check_memory(&facts, Path::new("C:/cache"), |_| free);
             (check.status, check.measured.unwrap())
+        };
+        let row = |[installed_gb, ram_gb, vram_gb]: [f64; 3], free: Option<f64>| {
+            told(Facts { installed_gb, ram_gb, vram_gb, adapters: 1, vendor: 0x1002, ..Facts::default() }, free)
         };
         let lent = |ram: &str, card: &str| {
             let vars = [("ram", ram.into()), ("card", card.into()), ("free", "363".into())];
@@ -2424,6 +2432,12 @@ mod tests {
         assert_eq!(row([24.0, 13.7, 0.5], None), (Status::Warn, plain("14")));
         assert_eq!(row([0.0, 13.7, 10.0], None), (Status::Warn, plain("14")));
         assert_eq!(row([32.0, 31.8, 12.0], None), (Status::Ok, plain("32")));
+        // Of 16 GB too little is left, however little the card has of them.
+        assert_eq!(row([16.0, 13.7, 2.0], None), (Status::Warn, plain("14")));
+        assert_eq!(row([16.0, 12.7, 3.0], None), (Status::Warn, plain("13")));
+        // Half the memory is missing beside a card of its own, which happens to have as much.
+        let own = Facts { installed_gb: 32.0, ram_gb: 15.9, vram_gb: 16.0, adapters: 1, vendor: 0x10de, ..Facts::default() };
+        assert_eq!(told(own, None), (Status::Ok, plain("16")));
     }
 
     #[test]
