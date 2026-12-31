@@ -24,11 +24,16 @@ const FRAMES: u64 = 6;
 /// Pieces kept for later.
 const KEPT: usize = 8;
 
-#[derive(Default)]
-struct Chunks {
-    open: Option<(Arc<Mapped>, u64)>,
-    used: VecDeque<(u64, Arc<Mapped>)>,
-    free: Vec<Arc<Mapped>>,
+struct Chunks<B = Arc<Mapped>> {
+    open: Option<(B, u64)>,
+    used: VecDeque<(u64, B)>,
+    free: Vec<B>,
+}
+
+impl<B> Default for Chunks<B> {
+    fn default() -> Self {
+        Chunks { open: None, used: VecDeque::new(), free: Vec::new() }
+    }
 }
 
 /// How many lists came to the card before their draw, and their bytes ([`Recorder::list_near`]).
@@ -66,30 +71,9 @@ impl Uploads {
             c.used.push_back((self.frame.load(Relaxed), m.clone()));
             return Ok((m, 0));
         }
-        let mut made: Option<Arc<Mapped>> = None;
-        loop {
-            let mut c = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((m, used)) = &mut c.open {
-                let at = used.next_multiple_of(align);
-                if at + bytes <= CHUNK {
-                    *used = at + bytes;
-                    let m = m.clone();
-                    // (Another list had a new one meanwhile: ours is for the next that wants one.)
-                    c.free.extend(made);
-                    return Ok((m, at));
-                }
-            }
-            let Some(next) = made.take().or_else(|| c.free.pop()) else {
-                drop(c);
-                // (Under no lock, as above. It takes the driver a while, and most lists still have room in what is open.)
-                made = Some(Arc::new(Mapped::new(&self.device, CHUNK)?));
-                continue;
-            };
-            if let Some((full, _)) = c.open.replace((next.clone(), bytes)) {
-                c.used.push_back((self.frame.load(Relaxed), full));
-            }
-            return Ok((next, 0));
-        }
+        take_chunk(&self.chunks, &self.frame, bytes, align, || {
+            Mapped::new(&self.device, CHUNK).map(Arc::new)
+        })
     }
 
     pub(super) fn frame(&self) {
@@ -103,6 +87,65 @@ impl Uploads {
         drop(c);
         // (Freed outside the lock.)
         drop(gone);
+    }
+}
+
+/// Room for one take among the chunks, making a new chunk through `make` when neither the open one nor a free one has room. The making runs with the lock
+/// off, so another list may open a chunk or give one back meanwhile. If it fails, the open chunk and the free ones are looked at once more, and the error
+/// goes out only when neither has a buffer.
+fn take_chunk<B: Clone>(
+    chunks: &Mutex<Chunks<B>>,
+    frame: &AtomicU64,
+    bytes: u64,
+    align: u64,
+    mut make: impl FnMut() -> Result<B, String>,
+) -> Result<(B, u64), String> {
+    let mut made: Option<B> = None;
+    loop {
+        let mut c = chunks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((m, used)) = &mut c.open {
+            let at = used.next_multiple_of(align);
+            if at + bytes <= CHUNK {
+                *used = at + bytes;
+                let m = m.clone();
+                // (Another list had a new one meanwhile: ours is for the next that wants one.)
+                c.free.extend(made);
+                return Ok((m, at));
+            }
+        }
+        let Some(next) = made.take().or_else(|| c.free.pop()) else {
+            drop(c);
+            // (Under no lock, as above. It takes the driver a while, and most lists still have room in what is open.)
+            match make() {
+                Ok(next) => {
+                    made = Some(next);
+                    continue;
+                }
+                Err(why) => {
+                    // (The lock was off while it was made: another list may have opened one or given one back. Look at open then free once, and only with
+                    // nothing does the error go out.)
+                    let mut c = chunks.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((m, used)) = &mut c.open {
+                        let at = used.next_multiple_of(align);
+                        if at + bytes <= CHUNK {
+                            *used = at + bytes;
+                            return Ok((m.clone(), at));
+                        }
+                    }
+                    let Some(next) = c.free.pop() else {
+                        return Err(why);
+                    };
+                    if let Some((full, _)) = c.open.replace((next.clone(), bytes)) {
+                        c.used.push_back((frame.load(Relaxed), full));
+                    }
+                    return Ok((next, 0));
+                }
+            }
+        };
+        if let Some((full, _)) = c.open.replace((next.clone(), bytes)) {
+            c.used.push_back((frame.load(Relaxed), full));
+        }
+        return Ok((next, 0));
     }
 }
 
@@ -1300,5 +1343,97 @@ mod fitting_tests {
         }
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+}
+
+/// While a new chunk is made the lock is off: if the making fails, a chunk another list opened or gave back meanwhile is used before the error goes out.
+#[cfg(test)]
+mod take_retry_tests {
+    use super::*;
+
+    /// The taking moves buffers and counts their room only.
+    #[derive(Clone, PartialEq, Debug)]
+    struct Buf(u32);
+
+    fn room() -> Mutex<Chunks<Buf>> {
+        Mutex::new(Chunks::default())
+    }
+
+    fn frame() -> AtomicU64 {
+        AtomicU64::new(0)
+    }
+
+    /// Another list opens a chunk with room in it while ours is made: the failure does not lose that room.
+    #[test]
+    fn an_open_chunk_appeared_while_the_buffer_was_made() {
+        let room = room();
+        let frame = frame();
+        let make = || -> Result<Buf, String> {
+            let mut c = room.lock().unwrap_or_else(|e| e.into_inner());
+            c.open = Some((Buf(7), 0));
+            Err("no memory".to_owned())
+        };
+        let (buffer, at) = take_chunk(&room, &frame, 100, 256, make).expect("the open chunk is used");
+        assert_eq!((buffer, at), (Buf(7), 0));
+        assert_eq!(room.lock().unwrap_or_else(|e| e.into_inner()).open.as_ref().map(|(_, used)| *used), Some(100));
+    }
+
+    /// Another list gives a chunk back while ours is made: it is opened for this take.
+    #[test]
+    fn a_free_chunk_was_given_back_while_the_buffer_was_made() {
+        let room = room();
+        let frame = frame();
+        let make = || -> Result<Buf, String> {
+            room.lock().unwrap_or_else(|e| e.into_inner()).free.push(Buf(9));
+            Err("no memory".to_owned())
+        };
+        let (buffer, at) = take_chunk(&room, &frame, 100, 256, make).expect("the free chunk is used");
+        assert_eq!((buffer, at), (Buf(9), 0));
+        let c = room.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(c.open.as_ref().is_some_and(|(b, used)| b == &Buf(9) && *used == 100));
+        assert!(c.used.is_empty());
+    }
+
+    /// The open chunk is full: the free one given back meanwhile takes its place, and the full one goes to `used`.
+    #[test]
+    fn a_full_open_chunk_is_replaced_by_the_one_given_back() {
+        let room = room();
+        let frame = frame();
+        room.lock().unwrap_or_else(|e| e.into_inner()).open = Some((Buf(1), CHUNK));
+        let make = || -> Result<Buf, String> {
+            room.lock().unwrap_or_else(|e| e.into_inner()).free.push(Buf(2));
+            Err("no memory".to_owned())
+        };
+        let (buffer, at) = take_chunk(&room, &frame, 100, 256, make).expect("the free chunk is used");
+        assert_eq!((buffer, at), (Buf(2), 0));
+        let c = room.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(c.open.as_ref().is_some_and(|(b, _)| b == &Buf(2)));
+        assert_eq!(c.used.len(), 1);
+        assert_eq!(c.used[0].1, Buf(1));
+    }
+
+    /// With no chunk appeared, the making's error goes back out, and nothing is invented.
+    #[test]
+    fn the_error_returns_when_nothing_appeared() {
+        let room = room();
+        let frame = frame();
+        let make = || -> Result<Buf, String> { Err("still no memory".to_owned()) };
+        let why = take_chunk(&room, &frame, 100, 256, make).expect_err("the error is returned");
+        assert!(why.contains("still no memory"), "{why}");
+        let c = room.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(c.open.is_none() && c.free.is_empty() && c.used.is_empty());
+    }
+
+    /// A made chunk opens as before, and the next take packs into the room it leaves without another making.
+    #[test]
+    fn a_made_chunk_is_opened_and_packs_the_next_take() {
+        let room = room();
+        let frame = frame();
+        let (first, at) = take_chunk(&room, &frame, 100, 256, || -> Result<Buf, String> { Ok(Buf(1)) }).unwrap();
+        assert_eq!((first, at), (Buf(1), 0));
+        // A wrong buffer shows the maker was called when the open chunk already had room.
+        let (second, at) = take_chunk(&room, &frame, 100, 256, || -> Result<Buf, String> { Ok(Buf(99)) }).unwrap();
+        assert_eq!((second, at), (Buf(1), 256));
+        assert_eq!(room.lock().unwrap_or_else(|e| e.into_inner()).open.as_ref().map(|(_, used)| *used), Some(356));
     }
 }
