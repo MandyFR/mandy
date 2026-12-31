@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use super::cached::{Cached, Unsaid};
 use super::engine::rva;
-use super::slow::{self, On};
 use crate::title::get;
 
 /// The engine sleeps a millisecond at a time; what takes longer than this did.
@@ -44,7 +43,6 @@ impl Stock {
     /// A context has a page of the frames' memory, after `time`.
     pub(super) fn page(&self, time: Duration) {
         let ns = time.as_nanos() as u64;
-        slow::spent(On::Pages, time);
         self.pages.fetch_add(1, Relaxed);
         self.took.fetch_add(ns, Relaxed);
         self.longest.fetch_max(ns, Relaxed);

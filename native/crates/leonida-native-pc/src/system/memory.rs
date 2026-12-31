@@ -64,7 +64,7 @@ pub(super) fn commit(at: usize, bytes: usize) -> bool {
     if !done {
         tracing::error!("memory: Windows gave none for {bytes:#x} bytes at {at:#x}: {}", windows::core::Error::from_thread());
     }
-    slow::spent(On::Memory, began.elapsed());
+    slow::spent(On::Memory, began);
     done
 }
 
@@ -133,7 +133,7 @@ pub(super) fn empty(at: usize, bytes: usize) {
              same range in previous {HISTORY} failures: {prior}, retained address heaps: {retained}"
         );
     }
-    slow::spent(On::Memory, began.elapsed());
+    slow::spent(On::Memory, began);
 }
 
 /// In place of the console's function for ranges of addresses. The game also says there which processor uses the range and how, which makes no

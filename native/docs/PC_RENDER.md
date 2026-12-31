@@ -1529,12 +1529,30 @@ last frame is kept; with the rate, every five seconds, the log has the four long
 was of each kind. All threads count together, so it can be more than the frame took. What is usual is the middle one of the last ninety.
 
 A frame of the world over 50 ms has a line at once, `long frame <n>`: the longest wait of each kind and how many there were, what is left unexplained
-when the usual time and the longest of all are taken away, the card's memory against its budget, and how much the driver's own threads work (they compile
+when the usual time and the longer of two are taken away (the longest wait of all, or all waits of the thread that waited most), the card's memory against its budget, and how much the driver's own threads work (they compile
 again what it learnt: `LEONIDA_NATIVE_RENDER_LEARN=0`). Then what the PC did meanwhile: the longest of the engine's last ticks and how much of it its thread was
 at work (`tick.rs`), and (`meanwhile.rs`) how many processors this program and all others had, the pages Windows put in place for it and what it read. Many
 pages at once mean memory that was taken away or is new; a tick mostly not at work waited for somebody. `compiling programs`: a pipeline that was not on disk; `programs from disk that stood still`: Windows'
 lock; `lines for the log`: the many lines every 300 frames, which are spread over 35 frames in play, one part in each: made in one frame, with every lock of the
 renderer, they were a hitch of their own every few seconds (`LEONIDA_NATIVE_REPORT_SPREAD=0`: all in one).
+
+`waited most: thread 4711 (engine: records lists), 178.6 ms in 70 waits: waiting for graphics programs 177.0 ms (64), buffers 1.6 ms (6)`: the thread whose
+waits in this frame, one after the other, were the longest together, with up to three kinds (`whose.rs`). Seventy waits of a few milliseconds hold a frame up
+as one long one does, and the longest of them does not show it. A wait inside another counts once, as what it was itself. Threads of ours that work beside
+the frame (files, textures, pipelines, copies) are not named, nor is a thread that waited less than a millisecond. The words are those of the line "busy
+threads", with the same numbers.
+
+A frame here is the time between two pictures of the window, for all threads. Threads are ahead of the window by a frame or two, so waits are told apart by
+the clock and not by whose picture they were for: of a wait that began before the last picture was shown only the rest counts, and one that still goes on
+when the next is shown did not keep that one and counts in the frame it ends in. So the line does not say that the picture waited for that thread: it may have
+waited for work of the next frame, and what it waited before the last picture was shown is missing. A note costs no look at the clock that was not there
+before, no lock and no call to Windows, but for the first of a thread.
+
+`the main thread's longest wait in it was 45.0 ms for its jobs, at +0x67b779 < +0x...`, behind the longest tick: where in the engine its main thread stood
+longest in that tick, if that was more than 5 ms (`engine/waits.rs`): for `its jobs`, or for `the render thread`. The places are the engine's functions that led
+there, the nearest first, as addresses in the program. `outside of that tick the main thread waited ...`: one that was longer still and ended between ticks or in
+another one, since about then. Only its waits for jobs and for the render thread are seen: a lock, a sleep or a file it reads have no such words, and why
+the jobs took that long the line does not say. Neither is taken off what is unexplained. `LEONIDA_NATIVE_WAIT_PLACES=0`: they are not looked at.
 
 Whoever waits for a lock can say how long, and not for whom. Two locks of the files' textures, the books and the jobs, remember where in the code they were
 locked last (`slow::Kept`; a write of eight bytes each time). A wait of 50 ms or more for one of them has a line with the next frame, for each of the two
@@ -1730,6 +1748,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_PHASE_STATS=1` | a line every ten seconds, `phases: ...`: for how long the render thread waits for the frame's recording jobs and for which, when each of the longest is queued, taken, begun and done, how much of it is in calls of ours, and what no order of the jobs could go below (`engine/phases.rs`, which says how to read it). Off without it; it is only there to measure with |
 | `LEONIDA_NATIVE_JOB_SHARE=0` | the engine's own numbers count again: without it every job counts for a whole worker when the engine decides how many to wake, so jobs that can run side by side do (`engine/job_share.rs`); the engine has five sixteenths for most |
 | `LEONIDA_NATIVE_WAIT_LOOK=<microseconds>` | the main thread looks on for so long whether its jobs are done before it sleeps (`engine/waits.rs`; it keeps a processor busy). Without it 50 where the lighting's lists are noted by themselves (12 logical processors, six fast cores), else 0; `0`: it sleeps at once, as the engine has it |
+| `LEONIDA_NATIVE_WAIT_PLACES=0` | a long frame's line does not say where the engine's main thread waited longest (`engine/waits.rs`, "Long frames") |
 | `LEONIDA_NATIVE_WAITS=1` | says with the log's other lines where the main and the render thread wait, for how long a frame, and what the engine's workers do meanwhile (`waits: ...`). Off without it; it is only there to measure with |
 | `LEONIDA_SPARE_JOBS=0` | a thread that finds the engine's pool of jobs empty waits for one, and the engine ends the game after 10,000 looks (the usual engine's fix, `leonida-native-usual`: without this the job is one of 16,384 of ours) |
 | `LEONIDA_SCRIPT_READS=0` | what a script reads through nothing ends the game, where this engine's own guard (`LEONIDA_NATIVE_SCRIPT_NULL`) has no answer (the usual engine's: the value is 0 at 49 places of the interpreter, and two copies onto the script's stack leave zeros) |
@@ -1820,6 +1839,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more, so that it compiles none again beside the game (`driver.rs`) |
 | `LEONIDA_NATIVE_RENDER_LEARN=enough`, `1` | `enough` tells it every ten seconds that it has learnt enough, which ends that work: so by itself while DLSS generates pictures, for NVIDIA's compiler can fail in it then and end the game. `1`: it is told nothing |
 | `LEONIDA_NATIVE_DRIVER_ASIDE=<0\|1>` | on by itself on Intel's cards, and with any card on a processor with four slow cores or more: what the driver compiles behind the game goes on on the slow cores, or on the last eighth of twelve or more of one kind, in Windows' efficiency mode (`driver_aside.rs`). RTX 4070 Laptop, 22 processors of two kinds, one run between two without it: 1, 0 and 6 frames over 50 ms in its three laps, against 6, 3, 13 and 13, 6, 28; as many frames a second |
+| `LEONIDA_NATIVE_DRIVER_ASIDE_WAITS=0` | these threads stay aside also while a draw waits for its program. By itself they get back their processors, full speed and a usual rank once a draw has waited 4 ms, for 250 ms at the most and once a second at the most: one of them may have the lock of Windows' file ("And Windows' file is not always at hand"), and aside it goes on slowly with it. In the players' logs of v2.2.5 and v2.2.6 the six frames that stood 168 ms to 1.9 s at a program from disk were all on PCs with the threads aside, and without that none stood longer than 107 ms. The log says how often it was done. Not measured in the game yet |
 | `LEONIDA_NATIVE_SCALE=<0.2 to 1>` | how much of the output's width and height the title draws itself under its own upscaler (`scale.rs`). Its own is two thirds: 1706x960 for 2560x1440. 1 draws every pixel |
 | `LEONIDA_NATIVE_RENDER_RESERVE_IN_HOLES=0` | the reserve for buffers is empty heaps on a card with little memory too, and not the holes in the others |
 | `LEONIDA_NATIVE_RENDER_HEAP_MB=1`, `2`, `4` | the size of the heaps buffers are dealt out of |

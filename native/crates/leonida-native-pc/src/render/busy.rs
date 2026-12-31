@@ -160,8 +160,14 @@ fn line(before: &Reading, now: &Reading, frames: u64, name: impl Fn(u32) -> Stri
     ))
 }
 
+/// Whether a thread is one of ours that works beside the frame: it reads files, makes textures and pipelines, copies. (`pc-noted` is not: the frame waits
+/// for what it does.)
+pub(super) fn beside(thread: u32) -> bool {
+    named(thread).is_some_and(|name| (name.starts_with("pc-") || name.starts_with("pipelines ")) && name != "pc-noted")
+}
+
 /// How the line names a thread: by its name, what it does for the engine, or the file it began in (a mod's has neither of the first two).
-fn name(thread: u32) -> String {
+pub(super) fn name(thread: u32) -> String {
     let (name, roles) = (named(thread).unwrap_or_default(), roles_of(thread));
     match (name.is_empty(), roles.is_empty()) {
         (false, true) => format!("\"{name}\""),
