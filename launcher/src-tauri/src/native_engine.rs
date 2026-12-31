@@ -729,7 +729,7 @@ mod tests {
             r#""mandy: {what} {:#010x} at {}{detail}""#,
             r#""  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}""#,
             r#""  r8 {:#x} r9 {:#x} r10 {:#x} r11 {:#x} r12 {:#x} r13 {:#x} r14 {:#x} r15 {:#x}""#,
-            r##""  #{i:<2} {}""##,
+            r##""  #{i:<2} {place}""##,
             r#"" ({kind} {:#x}: {})""#,
             "MAX_FRAMES: usize = 40;",
         ] {
