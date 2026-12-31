@@ -150,6 +150,7 @@ mod both_words;
 mod guards;
 mod lean;
 mod more;
+mod quad_gradients;
 #[cfg(test)]
 pub(crate) use more::tests::run_as;
 

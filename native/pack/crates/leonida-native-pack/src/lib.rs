@@ -400,8 +400,8 @@ const UNTRACED_RAYS: [u64; 11] = [
 const CHANGED: &[(u32, fn(u64) -> bool)] = &[
     (4, |h| emit::fences_its_group(h) || emit::halves_meet(h) || emit::draws_cables(h) || WAITS.contains(&h) || SKIN.contains(&h)),
     (5, |h| emit::has_thirds(h) || emit::halves_meet(h) || h == PANES || WHOLE_WAVES.contains(&h) || WIDE.contains(&h)),
-    // (On NVIDIA's cards the mesh programs, too, and on Intel's what counts in the title's buffers of a format: told from the program, [`meshes`],
-    // [`counted_typed_now`].)
+    // (On NVIDIA's cards the mesh programs, too, and the pixel programs that ask a quad for a texture's level; on Intel's what counts in the title's
+    // buffers of a format: told from the program, [`meshes`], [`read_at_the_quads_level_now`], [`counted_typed_now`].)
     (6, |h| {
         let these = [&LIGHTS[..], &SHORT_PLACES, &CABLE_SHADOWS, &UNTRACED_RAYS];
         h == RAIN || h == WATER_RESOLVED || these.iter().any(|these| these.contains(&h))
@@ -776,6 +776,23 @@ fn counted_typed_now(containers: &[(u64, &[u8])], threads: usize) -> std::io::Re
     Ok(found.into_inner().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// The pixel programs of `containers` that may read a texture behind a branch otherwise on this card since number 6 of the pack
+/// ([`emit::layer_gradients`]). Which ones do only their translation says, so all that ask a quad for a level are made again; the others among them come
+/// out as they were.
+fn read_at_the_quads_level_now(containers: &[(u64, &[u8])], threads: usize) -> std::io::Result<HashSet<u64>> {
+    let found = Mutex::new(HashSet::new());
+    if emit::layer_gradients() {
+        let look = |n: usize| {
+            let (hash, container) = containers[n];
+            if guarded(|| Ok::<_, String>(emit::layer_gradients_may_change(container))).unwrap_or(true) {
+                found.lock().unwrap_or_else(|e| e.into_inner()).insert(hash);
+            }
+        };
+        each(containers.len(), threads, &look, &|_| ())?;
+    }
+    Ok(found.into_inner().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// The mesh programs of `containers`: 984 of the title's 8,765 have constants whose rows the driver does not know since number 6 of the pack
 /// ([`unknown_rows`]). Which ones only their translation says, so all are made again; the others come out as they were.
 fn meshes(containers: &[(u64, &[u8])], threads: usize) -> std::io::Result<HashSet<u64>> {
@@ -1091,6 +1108,7 @@ pub fn make<C: AsRef<[u8]> + Sync>(
         if emit::mesh_rows_unknown() {
             anew_here = meshes(&containers, threads).map_err(of)?;
         }
+        anew_here.extend(read_at_the_quads_level_now(&containers, threads).map_err(of)?);
         anew_here.extend(counted_typed_now(&containers, threads).map_err(of)?);
         anew_here.extend(containers.iter().map(|c| c.0).filter(|&hash| emit::joins_additions(hash) || emit::whole_waves(hash)));
         if before.since < 4 {

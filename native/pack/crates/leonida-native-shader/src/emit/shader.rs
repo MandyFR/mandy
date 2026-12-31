@@ -1126,6 +1126,10 @@ impl Shader {
             if super::lower::host_uses_wave64() && !wave32 {
                 self.m.look_at_both_ballot_words();
             }
+            // (Behind all other passes too, which know nothing of where a quad's changes are to be taken.)
+            if self.pixel && super::layer_gradients() {
+                self.m.layer_gradients();
+            }
             let used = self.m.usage();
             // (A skip is a wave operation the lowering knew nothing of.)
             if used.wave_ops {
