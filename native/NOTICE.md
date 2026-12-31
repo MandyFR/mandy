@@ -12,6 +12,7 @@ first one of this folder.
   the renderer that records Direct3D 12 itself, the system beneath it), and the planner of root signatures and the clean-up of programs in the converter.
 - **larp** by CNF and **LarpCity** (`github.com/larpcity/larp`): the loader, the formats, the converter and the tables below those.
 - **VODKA** by skuza and contributors (`github.com/skuza-oss/vodka`): many passes of the converter and programs in `shaders/replace`.
+- **The bridges' concrete without rings under headlights** (`render/samplers.rs`, `by_hash/code.rs` of the converter): Vodka's `1951ae2` and `31f7b40` (GPL-3.0-or-later) trace them to the normal maps of one material, read with the title's level for its upscaler. Its shader is not taken; the twin of the sampler is the classic engine's.
 - **DLSS 5 on an RTX 20, 30 or 40** (`crates/leonida-gpu/src/dlssnr/{direct,caller,digest}.rs`, which this engine has in it): Vodka by skuza (`github.com/skuza-oss/vodka`,
   `926b76cb0`, GPL-3.0-or-later). That it must not share the card with DLSS frame generation above 2x, and has to wait 24 frames (`dlssnr/apart.rs`): Anachronic by LITH
   (GPL-3.0-or-later); no code taken.
@@ -283,9 +284,9 @@ The lines of the first commit that named somebody, with their numbers there. The
 
 - 503: Each thick slab repeats the whole chain (oVolkra, VODKA #991,
 - 504: larpcity/larp#4123). Thin layouts have one depth slice per slab.
-- 930: Multi-threaded row-band detile for large (>= 16 MiB) mips (`larpcity/larp#3635`).
-- 1992: larpcity/larp#3845. Per 16-slice slab, addrlib places one 64 KiB
-- 2054: Altroo's compiled addrlib case on larpcity/larp#4123. Coordinates
+- 976: Multi-threaded row-band detile for large (>= 16 MiB) mips (`larpcity/larp#3635`).
+- 2067: larpcity/larp#3845. Per 16-slice slab, addrlib places one 64 KiB
+- 2129: Altroo's compiled addrlib case on larpcity/larp#4123. Coordinates
 
 `crates/leonida-native-formats/src/xma.rs`
 
@@ -1744,6 +1745,10 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - From vodka-continued (`0288403d`, Sinkleberg, GPL-3.0-or-later): a last piece of the step's extension that ends with the frame is read, and none is
   counted twice. Written as the usual engine has it (`../crates/leonida-formats/src/xma.rs`), with its tests.
+
+`crates/leonida-native-formats/src/texture.rs` (the mip tail in `walk`, `copy_runs`)
+
+- As the usual engine has it (`../crates/leonida-formats/src/texture.rs`).
 
 `crates/leonida-native-formats/src/xma.rs` (`pcm`, `pcm_sse2`)
 

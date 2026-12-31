@@ -179,6 +179,65 @@ fn on_the_card(device: &ID3D12Device) -> u64 {
     said.CurrentUsage
 }
 
+/// Whose an address is: what was said last of the buffer that is there now, and nobody's once it is gone.
+#[test]
+fn an_address_is_whose_it_is_now() {
+    let places = Places::new();
+    let said = |va| places.what_is(va);
+    assert_eq!(said(0x1_0000), None, "there is none");
+    places.put(0x1_0000, 0x2_0000, Kind::Rays, 1);
+    places.put(0x5_0000, 0x1_0000, Kind::Tables, 2);
+    assert_eq!(said(0x1_0000).unwrap(), "0x0 bytes into a buffer of 0x20000: structures for rays and what their builds work in");
+    assert_eq!(said(0x2_ffff).unwrap(), "0x1ffff bytes into a buffer of 0x20000: structures for rays and what their builds work in");
+    assert!(said(0x5_0010).unwrap().ends_with(": tables of views and constants"));
+    assert!([0, 0xffff, 0x3_0000, 0x4_ffff, 0x6_0000, u64::MAX].into_iter().all(|va| said(va).is_none()), "before, between and behind them");
+    // Another is made at the same address before the first is heard to be gone.
+    places.put(0x1_0000, 0x1_0000, Kind::Programs, 3);
+    places.gone(0x1_0000, 1);
+    assert!(said(0x1_0000).unwrap().ends_with("0x10000: what our own programs read and write") && said(0x2_0000).is_none());
+    places.gone(0x1_0000, 3);
+    assert_eq!(said(0x1_0000), None);
+    // Past the end of one: which, and how far.
+    places.put(0x1_0000, 0x1_0000, Kind::Programs, 4);
+    let near = |va| places.nearest_below(va).unwrap().map(|(far, what)| (far, what.ends_with(name(Kind::Programs))));
+    assert_eq!([0x1_ffff, 0x2_0004, 0x5_0000, 0x6_0001].map(near), [None, Some((4, true)), Some((0x3_0000, true)), Some((1, false))]);
+    // Whoever is in there keeps nobody waiting for good, and it is said that nobody could look.
+    let _in_there = places.lock();
+    assert!(said(0x5_0000).is_none() && places.nearest_below(0x5_0000).unwrap_err().starts_with("it was not looked for among our own buffers"));
+}
+
+/// What is counted is found at its address as long as it is there. (Another test looks for what is made and not counted.)
+#[test]
+fn a_buffer_is_found_at_its_address_until_it_goes() {
+    let Some(gpu) = Gpu::get() else { return };
+    let books = own_books();
+    let bench = super::super::rays::own_buffer(&gpu.device, 100_000).unwrap();
+    // SAFETY: a plain question.
+    let at = unsafe { bench.GetGPUVirtualAddress() };
+    assert!(what_is(at + 99_999).unwrap().ends_with("structures for rays and what their builds work in"));
+    counted(Kind::Programs, &bench, 100_000);
+    assert!(what_is(at).unwrap().ends_with("what our own programs read and write"), "what it was called last");
+    let other = bench.clone();
+    drop(bench);
+    assert!(what_is(at).is_some());
+    drop(other);
+    assert_eq!(what_is(at), None);
+    // One in a heap that is counted is found as well, and counts for nothing.
+    let (all, mut inside) = (heap(&gpu.device, 4 * PAGE), None::<ID3D12Resource>);
+    counted(Kind::Written, &all, 4 * PAGE);
+    let desc = super::super::space::buffer_desc(PAGE, D3D12_RESOURCE_FLAG_NONE);
+    // SAFETY: a plain creation inside the heap, and a plain question.
+    let at = unsafe {
+        gpu.device.CreatePlacedResource(&all, PAGE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut inside).expect("a buffer in a heap");
+        inside.as_ref().expect("a buffer").GetGPUVirtualAddress()
+    };
+    lies(Kind::Tables, inside.as_ref().expect("a buffer"), PAGE);
+    assert_eq!((books.of(Kind::Written), books.of(Kind::Tables)), ([1, 4 * PAGE, 0], [0; 3]));
+    assert!(what_is(at + PAGE - 1).unwrap().ends_with("tables of views and constants") && what_is(at + PAGE).is_none());
+    drop(inside);
+    assert_eq!(what_is(at), None);
+}
+
 #[test]
 fn what_is_made_counts_until_it_goes() {
     let Some(gpu) = Gpu::get() else { return };

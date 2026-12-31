@@ -182,8 +182,9 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let programs = Programs::new(pipelines, Box::new(device::described), wait).noted_in(drawn).with_raw_of(pack.clone());
     super::clock::start(&device);
     {
-        let (space, views, all) = (space.clone(), views.clone(), space.clone());
-        super::crash::ask(Box::new(move |va| space.what_is(va).or_else(|| views.beside(va)).or_else(|| space.nearest_below(va))), Box::new(move || all.whereabouts()));
+        let (space, views, near, all) = (space.clone(), views.clone(), space.clone(), space.clone());
+        let there = move |va| space.what_is(va).or_else(|| super::ours::what_is(va)).or_else(|| views.beside(va));
+        super::crash::ask(Box::new(there), Box::new(move |va| super::crash::nearest(near.nearest_below(va), super::ours::nearest_below(va))), Box::new(move || all.whereabouts()));
     }
     let lists = Arc::new(Submission::new(&device, graphics.clone(), space.mapper().clone())?);
     let screen = Arc::new(Screen::new(&device, lists.queue(0).clone(), textures.clone(), Box::new(Asked), |_| window::handle(), crate::panels::over)?);
@@ -202,6 +203,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     }));
     super::libraries::device_is(made.address());
     let r = Arc::new(Renderer::new(&device, engine, space, textures, views.clone(), programs, lists.clone())?);
+    {
+        let (there, all, also) = (r.clone(), r.clone(), r.clone());
+        super::crash::ask_too(Box::new(move |va| there.what_is(va)), Box::new(move || all.rays.addresses()), Box::new(move || also.rays.with_none() + &also.views.written_over()));
+    }
     let thread = |name: String, f: Box<dyn FnOnce() + Send>| {
         std::thread::Builder::new().name(name).spawn(f).map(drop).map_err(|e| format!("PC renderer: a thread: {e}"))
     };
