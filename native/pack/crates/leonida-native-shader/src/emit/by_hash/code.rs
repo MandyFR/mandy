@@ -1297,8 +1297,8 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0xD481_0008, // 928 v_cmp_lt_i32 s8, 3, v13 (v_cmp_lt_u32), its first word: "more than eight blocks" is a signed test
         ],
     },
-    // The other temporal resolves with this cache, CS_TemporalResolve1_Opaque_FrameStatistics
-    // (0ffd3b911e35e7d0), CS_TemporalResolve1_Opaque (6547aeeef562cc81) and CS_TemporalResolve1_Water
+    // The other programs that gather the reflections over the frames with this cache, the opaque's
+    // with the engine's counts (0ffd3b911e35e7d0) and without (6547aeeef562cc81) and the water's
     // (cdaa46da629ca631): the same cache, of 8 entries a column, with the same dark lines every 8
     // pixels where the reflections are traced on the full grid (`full_reflections` in F1, or the
     // level above the console's), and the same rule. Checked against each program's code: every

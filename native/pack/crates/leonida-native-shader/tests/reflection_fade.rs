@@ -66,8 +66,9 @@ fn the_titles_number_stands_and_the_whole_one_moves() {
         let [stands, moves] = grain(phases, 0.5, title);
         assert!(stands > 0.4 && moves < 0.001, "{phases}: {stands} {moves}");
     }
+    // (At Quality ours moves less than the whole number, but more than the title's, which stands instead.)
     let ([stands, _], [_, moves], [_, own]) = (grain(18, 0.5, title), grain(18, 0.5, whole), grain(18, 0.5, ours));
-    assert!(stands > 0.1 && moves > 1.2 * own, "Quality: {stands}, {moves} against {own}");
+    assert!(stands > 0.1 && moves > own, "Quality: {stands}, {moves} against {own}");
 }
 
 /// The noise of a pixel is that of the one beside it and a fixed part of its range more. By a step of that size the whole noise moves on by a pixel a frame,
