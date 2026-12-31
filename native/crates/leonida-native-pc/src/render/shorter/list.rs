@@ -7,6 +7,7 @@ shorter! {
     (0x18bb_b989_c875_c8fb, Mesh, 0x1ba8_627a_cbc9_b0ea, false, "18bbb989c875c8fb.mesh", "ms_6_6", "18bbb989c875c8fb.mesh.hlsl", []),
     (0x2809_db6c_31de_483d, Compute, 0xd591_ffeb_d2ef_7228, false, "2809db6c31de483d.compute", "cs_6_6", "2809db6c31de483d.compute.hlsl", []),
     (0x2f03_a2df_1050_3cef, Compute, 0x262d_988e_3534_7c52, true, "2f03a2df10503cef.compute", "cs_6_6", "2f03a2df10503cef.compute.hlsl", []),
+    (0x34fb_51b8_a031_2e82, Compute, 0xe25d_c54d_31fb_790a, false, "34fb51b8a0312e82.compute", "cs_6_6", "34fb51b8a0312e82.compute.hlsl", ["-DLEONIDA_NATIVE_VIEW_HEAP_SIZE=1000000u", "-DLEONIDA_NATIVE_PACK_TABLES"]),
     (0x3711_fdad_4565_38a1, Pixel, 0x29de_5d2d_c6a5_a9cc, true, "3711fdad456538a1.pixel", "ps_6_6", "3711fdad456538a1.pixel.hlsl", []),
     (0x3711_fdad_4565_38a1, Quad, 0x2b5a_498b_7e77_4c44, true, "3711fdad456538a1.quad-mask-pixel", "ps_6_6", "3711fdad456538a1.pixel.hlsl", ["-DQUAD=1"]),
     (0x3b47_1c12_2be7_9b3e, Compute, 0x2b57_9996_9c90_5409, false, "3b471c122be79b3e.compute", "cs_6_6", "3b471c122be79b3e.compute.hlsl", []),
