@@ -22,8 +22,8 @@ struct Out {
 [numthreads(128, 1, 1)]
 [outputtopology("triangle")]
 void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out verts[128], out indices uint3 tris[128]) {
-    const uint a0 = (c[2].x >> 5) << 2, a1 = (c[2].y >> 5) << 2, a2 = (c[2].z >> 5) << 2;
-    const uint shift = (c[4].z >> 28) & 12;
+    const uint a0 = (ROOT(2).x >> 5) << 2, a1 = (ROOT(2).y >> 5) << 2, a2 = (ROOT(2).z >> 5) << 2;
+    const uint shift = (ROOT(4).z >> 28) & 12;
     const uint4 meta = tables.Load4(a0 + 344), streams = tables.Load4(a1 + 4);
     const uint wCam = tables.Load(a1 + 20), wRow = tables.Load(a0 + 292), wK = tables.Load(a2);
     const Piece p = promotedPiece(group.x, tid, shift);
@@ -36,7 +36,7 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out v
     const uint4 h = vertices_.Load4(0), h44 = vertices_.Load4(44), lo = vertices_.Load4(96);
     const uint h16 = vertices_.Load(16);
     const float4 scale = vertices_.Load<float4>(112);
-    const Palette lut = paletteOf(meta.x, c[3].z + 4);
+    const Palette lut = paletteOf(meta.x, ROOT(3).z + 4);
     const Buf props = buf(meta.w), world = buf(streams.w), cam = cbv(wCam);
     const uint prop = props.L(min(buf(streams.x).L(20) * 48, LIMIT - props.base));
     const float row = (float)(uint)rowOf(wRow, prop, row1(cbv(wK), 0));

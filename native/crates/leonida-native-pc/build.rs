@@ -309,6 +309,8 @@ fn programs(out: &Path) {
     println!("cargo:rerun-if-changed=src/render/shorter/list.rs");
     println!("cargo:rerun-if-env-changed=DXC");
     let (dxc, next, failed) = (compiler(), AtomicUsize::new(0), Mutex::new(Vec::new()));
+    // (For tests alone, which ask it what stands in a program: `render/shorter/listing.rs`.)
+    println!("cargo:rustc-env=LEONIDA_NATIVE_DXC={}", dxc.display());
     let all: Vec<&Made> = PROGRAMS.iter().chain(SHORTER).collect();
     std::thread::scope(|s| {
         for _ in 0..4 {
