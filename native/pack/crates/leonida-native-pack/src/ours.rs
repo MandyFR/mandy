@@ -105,7 +105,8 @@ pub(crate) fn of(hash: u64, stage: HwStage) -> Option<&'static Ours> {
 
 /// Whether one of ours stands for program `hash` in this card's pack.
 pub(crate) fn has(hash: u64) -> bool {
-    has_for(hash, emit::lean(), emit::fog_translated()) && !(emit::sun_translated() && TRANSLATED_AMD.contains(&hash))
+    let translated = emit::sun_translated() && TRANSLATED_AMD.contains(&hash) || !emit::fog_bursts() && crate::FOG_TILES.contains(&hash);
+    has_for(hash, emit::lean(), emit::fog_translated()) && !translated
 }
 
 /// [`has`] for a card of NVIDIA's (`lean`), one with that program of the fog translated (`later`, [`emit::fog_translated`]), or any other.
@@ -264,7 +265,7 @@ impl Ours {
             let n = |at: usize| line.get(at).ok_or_else(|| format!("a register's line: {line:?}")).and_then(|w| number::<u32>(w));
             let b = |at: usize| n(at).and_then(|v| u8::try_from(v).map_err(|e| e.to_string()));
             let there = match line[0] {
-                "alone" => true,
+                "alone" | "fast" => true,
                 "user" => {
                     let at = n(1)?;
                     host.user_data.iter().any(|u| {

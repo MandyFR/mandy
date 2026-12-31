@@ -1405,6 +1405,11 @@ The lines of the first commit that named somebody, with their numbers there. The
 - 1761: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
 - 2044: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
 
+`shaders/replace/fog_tiles.hlsli`, `shaders/replace/fog_tiles_burst.hlsli` and the fifteen programs that include them
+
+- From recompdev/tequila v1.0.0 (`4132e909`, and `f5398173` for the look-up of the clouds' shadow; GPL-3.0-or-later), its `shaders/replace/gather_classified.hlsli` and
+  `gather_classified_burst.hlsli`. Ours: the precise length of a step, the registers of this pack by names a program defines, and the lamps' rows as constants.
+
 `shaders/replace/no_rays.hlsli`
 
 - 4: before the replacement's own source (`apps/darner/build.rs`).
@@ -1542,6 +1547,10 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 `crates/leonida-native-pc/src/engine/bvh_pool.rs` (`corners`, `size_small`)
 
 - From recompdev/tequila (`f98d88b1`, after Ememas07's `ff6eb5b0`, GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/engine/bvh_pool.rs` (`bytes`)
+
+- From recompdev/tequila (`e861afa0`, GPL-3.0-or-later), which has it from Darner (`5c4ab2d7`, pull request 1392 by Avngr001, GPL-3.0-or-later). Here only with memory to spare.
 
 `crates/leonida-native-pc/src/render/pool.rs` (`take`), `decode.rs` (`FAMILY`)
 
@@ -1946,6 +1955,20 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `../apps/leonida/src/water_clock.rs`
 
 - After Xiaohu 4.2.0 (`2cd9da2`, larpxiaohu, GPL-3.0-or-later), its `engine/water_clock.rs`: the three calls, and that the water's step is the time a frame took. Written anew for both engines.
+
+`../crates/leonida-loader/src/title_faults.rs` (`gone`, `junction`), `../apps/leonida/src/wheel_contacts.rs`, `../apps/leonida/src/game_actions/world.rs` (`clears`) (both engines)
+
+- After recompdev/tequila (GPL-3.0-or-later): `2bbae26c` (Elinchi), `eee046ad` and `173a6399` (napfkuchen1), and `scene/hold.rs` of v1.1.0. The first two are answers to the fault here and
+  change nothing of the game's code; the places, and where the game goes on, are theirs.
+
+`../apps/leonida/src/drawn_beside.rs` (both engines)
+
+- From recompdev/tequila (`340a3b4c`, r3d, GPL-3.0-or-later), its `engine/drawn_steps.rs`: the place, and which kind of thing it is about.
+
+`../apps/leonida/src/street_lamps.rs` (both engines)
+
+- After recompdev/tequila (`607b68eb`, freshdyn0, GPL-3.0-or-later), its `street_lamps.rs`, which has it from LarpSandwich Native (`engine/lamps.rs`, GPL-3.0-or-later) and that from
+  crsN's Nightlight Fix (GPL-3.0-or-later): where the title keeps its distant lights, by what a street lamp is known, and how others keep their places in the list. Written anew for both engines.
 
 `../crates/leonida-gpu/src/drivers_own.rs` (both engines)
 

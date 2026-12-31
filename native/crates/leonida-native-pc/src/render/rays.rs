@@ -571,6 +571,9 @@ pub(crate) struct Counts {
     /// The most bytes the engine counted in a frame for its own structures, and how many it allows.
     counted: AtomicU64,
     allowed: AtomicU64,
+    /// The structures that were left out of a frame for want of room, all of them so far, and the frames that left some out.
+    left_out_bytes: AtomicU64,
+    bytes_full: AtomicU64,
     /// Geometries with nothing to build, each time one is built or brought up to date: by the engine's record, and because they lack their corners.
     pub(super) empty: AtomicU64,
     pub(super) bare: AtomicU64,
@@ -1424,14 +1427,15 @@ impl Rays {
         self.old.lock().unwrap_or_else(|e| e.into_inner()).push((self.frame.load(Relaxed), buffer));
     }
 
-    /// How full the engine's own lists for rays were in a frame ([`Counts`]).
-    pub(super) fn full(&self, materials: u64, files: [u64; 2], bytes: [u64; 2]) {
+    /// How full the engine's own lists for rays were in a frame ([`Counts`]). `left_out`: the engine's own count of what found no room, which only grows.
+    pub(super) fn full(&self, materials: u64, files: [u64; 2], bytes: [u64; 2], left_out: u64) {
         let c = &self.counts;
         c.materials.fetch_max(materials, Relaxed);
         c.files_new.fetch_max(files[0], Relaxed);
         c.files_full.fetch_add(u64::from(files[0] != 0 && files[0] >= files[1]), Relaxed);
         c.counted.fetch_max(bytes[0], Relaxed);
         c.allowed.store(bytes[1], Relaxed);
+        c.bytes_full.fetch_add(u64::from(left_out > c.left_out_bytes.fetch_max(left_out, Relaxed)), Relaxed);
     }
 
     pub(super) fn frame(&self) {
@@ -1495,7 +1499,7 @@ impl Rays {
              {} sizes asked, {} taken, {} given back, {} without memory; geometries with nothing to build: {} by their records, {} for want of corners, beside full ones in {} structures; {} times one was named before it was built, {} times none was named; \
              of files {} given back that were no more, {} named that were another's; \
              {}; at most in a frame since the last line: \
-             {} materials (16384 fit), {} new of files; {} frames with as many new ones as may be; {} of the engine's {} MiB counted; \
+             {} materials (16384 fit), {} new of files; {} frames with as many new ones as may be; {} of the engine's {} MiB counted; {} frames left structures out for want of room there, {} in all; \
              the builds work in {} buffers of {} MiB{}",
             n(&c.built),
             n(&c.of_files),
@@ -1532,6 +1536,8 @@ impl Rays {
             n(&c.files_full),
             c.counted.swap(0, Relaxed) >> 20,
             n(&c.allowed) >> 20,
+            n(&c.bytes_full),
+            n(&c.left_out_bytes),
             n(&c.benches),
             n(&c.bench_bytes) >> 20,
             crate::engine::bvh_pool::corners_line(),

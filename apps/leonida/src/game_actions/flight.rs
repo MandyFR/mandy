@@ -282,6 +282,19 @@ pub(super) fn waits() -> bool {
     ARRIVING.try_lock().is_ok_and(|a| a.is_some())
 }
 
+/// Whether the player is being taken somewhere: by the menu, or by the title's own teleport as its missions have it.
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+pub(super) unsafe fn under_way(game: &Game) -> bool {
+    let titles = || {
+        game.natives.find(IS_PLAYER_TELEPORT_ACTIVE).is_some()
+            // SAFETY: forwarded from this function's contract; it takes nothing.
+            && unsafe { game.native(IS_PLAYER_TELEPORT_ACTIVE, &[]) }.is_ok_and(|said| said[0] & 0xFF != 0)
+    };
+    waits() || titles()
+}
+
 /// Whether an arrival held since `waited` ends now.
 fn landed(ground: bool, far: bool, waited: Duration) -> bool {
     waited >= GROUND_WAIT || ground && (!far || waited >= FAR_WAIT)

@@ -52,8 +52,11 @@ const PACK: &str = "render.pack";
 /// (7: the noise by which the reflections fade out on half-rough floors leaves no grain that stands, and three programs that gather the reflections over the
 /// frames draw no dark line every 8 pixels where every pixel is traced; the bridges' concrete reads its normal maps without the upscaler's finer level;
 /// on NVIDIA's cards what a program works out as a place in the heap of views ends with the game's own there, as on every other card, two programs load
-/// elsewhere round a branch, and a texture read behind a branch that only some pixels of a quad take is one at the level of the whole quad; every program of
-/// an AMD card's is cleaned up in part, `emit::set_lean_parts`, and its loops leave by their own end; a Mac's are all cleaned up whole, `emit::set_tidy`.)
+/// elsewhere round a branch, a texture read behind a branch that only some pixels of a quad take is one at the level of the whole quad, and twenty-five
+/// that blend the reflections' rays keep the console's rule for one of endless light;
+/// the march through the fog is ours for fifteen of its 32 kinds of tile;
+/// every program of an AMD card's is cleaned up in part, `emit::set_lean_parts`, and its loops leave by their own end; a Mac's are all cleaned up
+/// whole, `emit::set_tidy`.)
 const PACK_IS: u32 = 7;
 /// What spares the driver of one kind of card (the word begins so), by the switch of the converter that takes it off and its name here; for every card
 /// (no word) what a player may not want in the picture. `make-pack` reads the switches itself; a pack made with one off is another pack ([`without`]).
@@ -86,6 +89,8 @@ const SPARED: &[(&str, &str, &str)] = &[
     ("nvidia-", "LEONIDA_NATIVE_SHADER_VIEW_ENDS", "-ends"),
     ("nvidia-", "LEONIDA_NATIVE_SHADER_VIEW_ENDS_ALL", "-hits"),
     ("nvidia-", "LEONIDA_NATIVE_LAYER_GRADIENTS", "-gradients"),
+    ("nvidia-", "LEONIDA_NATIVE_SHADER_ENDLESS_LIGHT", "-endless"),
+    ("nvidia-", "LEONIDA_NATIVE_SHADER_FOG_BURSTS", "-bursts"),
     ("", "LEONIDA_NATIVE_SHADER_CABLES", "-cables"),
 ];
 /// The kinds of card whose packs changed when nobody else's did: with which number, and what goes behind it for them. The last ones of a number stay
@@ -924,7 +929,8 @@ mod tests {
     #[test]
     fn a_switch_has_the_pack_made_again_for_its_own_cards() {
         let all = |value: &'static str| move |_: &str| Some(value.to_owned());
-        for (kind, off) in [("nvidia-32", "-rows-ends-hits-gradients-cables"), ("nvidia-32-without-rays", "-rows-ends-hits-gradients-cables"), ("other-32", "-cables")] {
+        let nvidia = "-rows-ends-hits-gradients-endless-bursts-cables";
+        for (kind, off) in [("nvidia-32", nvidia), ("nvidia-32-without-rays", nvidia), ("other-32", "-cables")] {
             assert_eq!((without(kind, all("0")).as_str(), again(6, kind), again(3, kind)), (off, ".1", ""), "{kind}");
         }
         assert_eq!(without("intel-32-without-barycentrics", all("0")), without("intel-32", all("0")), "a card without them is one of Intel's all the same");
@@ -947,9 +953,16 @@ mod tests {
             ($(($mend:ident, $since:literal, $cards:literal, $switch:literal, [$($stage:ident),*])),* $(,)?) => { [$(($since, $cards, $switch)),*] };
         }
         let listed: &[(u32, &str, &str)] = &include!("../../../pack/crates/leonida-native-pack/src/general_mends.rs");
-        // (The first goes by a list of hashes. The end of a place in the heap of views stands in the text of each shorter program since it was written: all 57 were
-        // followed as compiled, with a number far too high. Two compute programs open views without one, by numbers of the renderer's own lists.)
-        const NOT_ASKED: [&str; 3] = ["LEONIDA_NATIVE_SHADER_CABLES", "LEONIDA_NATIVE_SHADER_VIEW_ENDS", "LEONIDA_NATIVE_SHADER_VIEW_ENDS_ALL"];
+        // (The first three go by lists of hashes; no shorter program stands for one of the second's or the third's. The end of a place in the heap of views
+        // stands in the text of each shorter program since it was written: all 57 were followed as compiled, with a number far too high. Two compute
+        // programs open views without one, by numbers of the renderer's own lists.)
+        const NOT_ASKED: [&str; 5] = [
+            "LEONIDA_NATIVE_SHADER_CABLES",
+            "LEONIDA_NATIVE_SHADER_ENDLESS_LIGHT",
+            "LEONIDA_NATIVE_SHADER_FOG_BURSTS",
+            "LEONIDA_NATIVE_SHADER_VIEW_ENDS",
+            "LEONIDA_NATIVE_SHADER_VIEW_ENDS_ALL",
+        ];
         for (cards, switch, _) in SPARED.iter().filter(|s| (s.0.is_empty() || s.0.starts_with("nvidia")) && !NOT_ASKED.contains(&s.1)) {
             assert!(listed.iter().any(|l| (l.1, l.2) == (*cards, *switch)), "{switch} is not in `general_mends.rs` of the pack");
         }

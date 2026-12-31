@@ -24,8 +24,11 @@ const GIB: u64 = 1 << 30;
 /// The game had 17 to 21 GiB in short drives, the card's included.
 const MOST: u64 = 24;
 const PIECE: u64 = 256 << 20;
-/// A piece goes back as soon as less than this is left to promise.
-const FREE: u64 = 3 * GIB;
+/// A piece goes back as soon as less than this is left to promise. (The title asks for 6.1 GiB in one request, `leonida-hle`
+/// `modules/xmem.rs`: with less than that left Windows would have to make the file larger again while the title waits, or
+/// refuse what is held here for it. The file is made larger for all of [`MOST`] where Windows can promise 32 GiB or more in
+/// all, and below that for as much as leaves this.)
+const FREE: u64 = 8 * GIB;
 /// Whatever is left by then goes back: the world is long up.
 const LASTS: Duration = Duration::from_secs(600);
 
@@ -36,9 +39,35 @@ pub(crate) fn held() -> u64 {
     HELD.load(Relaxed)
 }
 
-/// How many pieces are taken so that `most` bytes can be promised, of which `left` can be as things are and `more` with a larger page file.
+/// What this process uses of the `committed` bytes Windows charges it with: not what is only held for the title. (The title is
+/// told such a figure and goes by it: with up to [`MOST`] too much it believes it is far over its limit.)
+pub fn used(committed: u64) -> u64 {
+    used_beside(committed, held())
+}
+
+fn used_beside(committed: u64, held: u64) -> u64 {
+    committed.saturating_sub(held)
+}
+
+/// How many pieces are taken so that `most` bytes can be promised, of which `left` can be as things are and `more` with a
+/// larger page file. Where that is all Windows can promise, [`FREE`] of it stays: this program and every other one asks for
+/// memory while it is taken. None where that is no more than there is already: the file would not grow by it.
 fn pieces(most: u64, left: u64, more: u64) -> u64 {
-    if left >= most || more < PIECE { 0 } else { most.min(left.saturating_add(more)) / PIECE }
+    let take = most.min(left.saturating_add(more).saturating_sub(FREE));
+    if take <= left { 0 } else { take / PIECE }
+}
+
+/// Why nothing is asked for ahead, for the log: a player's log says otherwise nothing of why it did not help.
+fn nothing(most: u64, left: u64, more: u64) -> Option<String> {
+    if pieces(most, left, more) != 0 {
+        return None;
+    }
+    let [least, now, grows, free] = [most, left, more, FREE].map(|bytes| bytes >> 20);
+    Some(if left >= most {
+        format!("{now} MB can be promised as things are, and {least} are seen to")
+    } else {
+        format!("{now} MB can be promised, and it may grow by {grows} MB: too little beside the {free} MB that stay free")
+    })
 }
 
 /// How many of `held` pieces stay with `left` bytes to promise.
@@ -87,25 +116,34 @@ pub fn grow_ahead() {
 
 /// What Windows can promise as things are, and what the page files may still grow by.
 fn as_it_is() -> Option<(u64, u64)> {
-    let left = crate::low_commit::free_commit()?.saturating_sub(held());
-    Some((left, crate::pipeline::page_files_may_grow()))
+    Some((left_now()?, crate::pipeline::page_files_may_grow()))
+}
+
+fn left_now() -> Option<u64> {
+    Some(crate::low_commit::free_commit()?.saturating_sub(held()))
 }
 
 fn see_to(most: u64) {
     let Some((left, more)) = as_it_is() else { return };
-    let began = Instant::now();
-    let mut held: Vec<Piece> = (0..pieces(most, left, more)).map_while(|_| Piece::new()).collect();
-    if held.is_empty() {
+    if let Some(why) = nothing(most, left, more) {
+        tracing::info!("the page file: nothing is asked for ahead of the title: {why}");
         return;
     }
-    let [left, more, took] = [left, more, held.len() as u64 * PIECE].map(|bytes| bytes >> 20);
-    tracing::info!("the page file: made larger ahead of the title in {} ms: {took} MB asked for, with {left} MB left and {more} MB it may grow by", began.elapsed().as_millis());
+    let (began, wanted) = (Instant::now(), pieces(most, left, more));
+    let mut held: Vec<Piece> = (0..wanted).map_while(|_| Piece::new()).collect();
+    let [left, more, took, wanted] = [left, more, held.len() as u64 * PIECE, wanted * PIECE].map(|bytes| bytes >> 20);
+    tracing::info!("the page file: made larger ahead of the title in {} ms: {took} of {wanted} MB asked for, with {left} MB left and {more} MB it may grow by", began.elapsed().as_millis());
+    let (all, mut first) = (held.len(), None);
     while !held.is_empty() && began.elapsed() < LASTS {
         std::thread::sleep(Duration::from_millis(10));
-        let Some((left, _)) = as_it_is() else { break };
+        let Some(left) = left_now() else { break };
         held.truncate(stay(held.len(), left));
+        if held.len() < all {
+            first.get_or_insert_with(|| began.elapsed());
+        }
     }
-    tracing::info!("the page file: all that was asked for ahead is given back, {} s after", began.elapsed().as_secs());
+    let first = first.unwrap_or_else(|| began.elapsed());
+    tracing::info!("the page file: all that was asked for ahead is given back, {} s after, the first of it {:.1} s after", began.elapsed().as_secs(), first.as_secs_f64());
 }
 
 #[cfg(test)]
@@ -116,9 +154,42 @@ mod tests {
     fn only_a_pc_that_lacks_it_asks_and_never_for_more_than_the_page_file_may_hold() {
         assert_eq!(pieces(24 * GIB, 39 * GIB, 20 * GIB), 0, "plenty");
         assert_eq!(pieces(24 * GIB, 13 * GIB, 30 * GIB), 96);
-        assert_eq!(pieces(24 * GIB, 13 * GIB, 4 * GIB), 68, "as far as it may grow");
+        assert_eq!(pieces(24 * GIB, 13 * GIB, 12 * GIB), 68, "as far as it may grow, and what stays free is not taken");
+        assert_eq!(pieces(24 * GIB, 13 * GIB, 4 * GIB), 0, "less than there is: it would not grow");
+        assert_eq!(pieces(24 * GIB, GIB, 7 * GIB), 0, "that is all there is");
         assert_eq!(pieces(24 * GIB, 13 * GIB, 0), 0, "a page file of a fixed size");
         assert_eq!(pieces(0, 0, 4 * GIB), 0);
+    }
+
+    #[test]
+    fn the_log_says_why_nothing_is_asked_for() {
+        let why = |left, more| nothing(24 * GIB, left, more);
+        assert_eq!(why(39 * GIB, 20 * GIB).unwrap(), "39936 MB can be promised as things are, and 24576 are seen to");
+        assert_eq!(why(13 * GIB, 0).unwrap(), "13312 MB can be promised, and it may grow by 0 MB: too little beside the 8192 MB that stay free");
+        assert_eq!(why(GIB, 7 * GIB).unwrap(), "1024 MB can be promised, and it may grow by 7168 MB: too little beside the 8192 MB that stay free");
+        assert_eq!([why(13 * GIB, 30 * GIB), why(13 * GIB, 12 * GIB)], [None, None]);
+    }
+
+    /// The title asks for 6.1 GiB in one request: that has to be there while the rest is held.
+    #[test]
+    fn the_titles_largest_request_finds_room_beside_what_is_held() {
+        let largest = 61 * GIB / 10;
+        assert_eq!(stay(96, largest + GIB), 96 - 4, "it is there before it is asked for");
+        assert!(FREE >= largest + GIB);
+        let words = include_str!("../../leonida-hle/src/modules/xmem.rs");
+        assert!(words.contains("the title asks for 6.1 GiB"));
+    }
+
+    /// Whoever says what this process uses leaves out what is only held: the title is told so, and the log says so.
+    #[test]
+    fn what_is_held_is_in_no_figure_of_what_is_used() {
+        assert_eq!([used_beside(27 * GIB, 21 * GIB), used_beside(27 * GIB, 0), used_beside(GIB, 2 * GIB)], [6 * GIB, 27 * GIB, 0]);
+        for (file, times) in [("src/host.rs", 1), ("src/copystat.rs", 1), ("src/ram.rs", 1), ("../leonida-hle/src/modules/xmem.rs", 1)] {
+            let text = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file)).unwrap();
+            let said: Vec<_> = text.lines().filter(|line| line.contains(".PagefileUsage as u64") || line.contains("= counters.PagefileUsage")).collect();
+            assert_eq!(said.len(), times, "{file}: {said:?}");
+            assert!(said.iter().all(|line| line.contains("page_file::used(")), "{file}: {said:?}");
+        }
     }
 
     #[test]
@@ -134,7 +205,7 @@ mod tests {
         // (The one test that holds any.)
         assert_eq!(held(), 0);
         let some: Vec<_> = (0..3).map_while(|_| Piece::new()).collect();
-        assert_eq!(held(), some.len() as u64 * PIECE);
+        assert_eq!((held(), used(GIB)), (some.len() as u64 * PIECE, GIB - some.len() as u64 * PIECE));
         drop(some);
         assert_eq!(held(), 0);
     }

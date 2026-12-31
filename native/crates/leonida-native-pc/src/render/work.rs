@@ -7,6 +7,9 @@
 //!
 //! The log asks too, with each of its regular lines, for the three seconds behind it ([`line`]): with a limit of the frame rate, a card that needs longer
 //! and longer for a frame shows in nothing else until it is over the limit.
+//!
+//! On Intel's cards nobody is answered but who has the card's time taken by the variable ([`super::clock::may_be_taken`]). Their driver is not asked how busy the card
+//! is either ([`super::driver_profile::busy`] is NVIDIA's), so F3 and F1 say there that it is not measured ([`super::card_is_measured`]).
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::*};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -223,9 +226,17 @@ pub(super) fn frame() {
     }
 }
 
+/// Somebody asks: from here on, for so long, lists have a clock. `false`: not on this card.
+fn wants(lasts: Duration) -> bool {
+    let may = super::clock::may_be_taken();
+    if may {
+        UNTIL.fetch_max(time() + lasts.as_millis() as u64, Relaxed);
+    }
+    may
+}
+
 fn ask(lasts: Duration) -> Option<&'static Work> {
-    let device = &super::card::get()?.device;
-    UNTIL.fetch_max(time() + lasts.as_millis() as u64, Relaxed);
+    let device = &super::card::get().filter(|_| wants(lasts))?.device;
     WORK.get_or_init(|| Work::new(device).inspect_err(|why| tracing::warn!("PC renderer: the card's work is not timed: {why}")).ok()).as_ref()
 }
 
@@ -310,6 +321,25 @@ mod tests {
         let told = sums.told().unwrap();
         assert_eq!((told.0.round(), told.1), (12.0, 3 * FRAMES + 1));
         assert_eq!(sums.told(), None);
+    }
+
+    /// On Intel's cards a question starts nothing: no list has a clock behind it, whoever asked. On every other card it does.
+    #[test]
+    fn nobody_who_asks_starts_a_clock_on_intels_cards() {
+        if std::env::var_os("LEONIDA_NATIVE_RENDER_TIMES").is_some() {
+            return;
+        }
+        use super::super::card::{Intel, TEST_INTEL};
+        for card in [Intel::First, Intel::Second, Intel::Other] {
+            TEST_INTEL.set(Some(card));
+            let before = UNTIL.load(Relaxed);
+            assert!(!wants(ASKED) && UNTIL.load(Relaxed) == before, "{card:?}: nobody has asked");
+            assert!(share().is_none() && line().is_none() && lately().is_none(), "{card:?}");
+            assert!(!super::super::card_is_measured(), "{card:?}: and F3 and F1 say so");
+        }
+        TEST_INTEL.set(None);
+        UNTIL.store(0, Relaxed);
+        assert!(wants(ASKED) && asked() && super::super::card_is_measured(), "whoever asks is answered");
     }
 
     #[test]

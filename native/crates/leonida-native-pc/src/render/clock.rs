@@ -5,6 +5,11 @@
 //! take longer after an hour can be held against those before. A few are looked at as well once frames stay slow ([`SLOW`]): a PC with half a frame a
 //! second never came to the next time. Between them there are no timestamps. (`LEONIDA_NATIVE_RENDER_TIMES=0`: none at all.)
 //!
+//! On Intel's cards with Intel's driver nothing of this begins by itself, and neither does [`super::work`] ([`unasked`]). Four reports of a lost Arc B580, one of an Arc 140V and
+//! three of an A750 that stood still end in the same way: all else of the list the card was in was done, and it was, or most likely was, at the timestamps at the end or at reading them back. Why is not
+//! known, and it is not all there is to it: every timestamp that is read back is written in the same list, the A750 stood five times more in none of our lists, and a B580 was lost with
+//! no list of the game's begun. In the reports we have no other maker's card stopped there. (`LEONIDA_NATIVE_RENDER_TIMES=auto`: as on all other cards.)
+//!
 //! A list takes a timestamp of the card's wherever the kind of its work changes, and one at its end. When the card is through with it
 //! ([`super::submit`] knows), the time between two of them is added to what the work was. Nothing waits for a timestamp. Work of two kinds that
 //! overlaps on the card counts for the later one, and a queue's time holds whatever the other queue's work took from it.
@@ -16,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+use super::card::intel;
 use super::recorder::Open;
 use crate::d3d::err;
 
@@ -267,6 +273,48 @@ fn variable() -> Option<u32> {
     *WANTED.get_or_init(|| std::env::var("LEONIDA_NATIVE_RENDER_TIMES").ok().and_then(|v| v.trim().parse().ok()))
 }
 
+/// Whether the card's time may be taken by itself, or was asked for: not by itself on a card that is `spared` it (see the module).
+fn unasked(asked: Option<u32>, spared: bool) -> bool {
+    asked.unwrap_or(0) > 0 || !spared
+}
+
+/// Whether the card is one of Intel's with Intel's driver, and nobody wants it measured as others are.
+fn spared() -> bool {
+    static AS_OTHERS: OnceLock<bool> = OnceLock::new();
+    intel().is_some() && !*AS_OTHERS.get_or_init(|| as_others(std::env::var("LEONIDA_NATIVE_RENDER_TIMES").ok().as_deref()))
+}
+
+/// `LEONIDA_NATIVE_RENDER_TIMES=auto`.
+fn as_others(said: Option<&str>) -> bool {
+    said.is_some_and(|said| said.trim().eq_ignore_ascii_case("auto"))
+}
+
+/// The same for [`super::work`], on the renderer's card.
+pub(super) fn may_be_taken() -> bool {
+    unasked(variable(), spared())
+}
+
+/// How large the clock is (`None`: there is none), by what the variable says and whether the card is spared it.
+fn size(asked: Option<u32>, spared: bool) -> Option<(usize, usize, [usize; 2])> {
+    match asked {
+        Some(0) => None,
+        Some(_) => Some((MARKS, LISTS, NAMED)),
+        None => unasked(asked, spared).then_some((MARKS_THEN, LISTS_THEN, NAMED_THEN)),
+    }
+}
+
+/// What the log says of it on a card of Intel's.
+fn says(asked: Option<u32>) -> &'static str {
+    if asked.unwrap_or(0) > 0 {
+        "PC renderer: the card's time is taken, for LEONIDA_NATIVE_RENDER_TIMES asks for it. On Intel's cards it is not by itself: some were lost or stood still in lists that ended with that, \
+         nobody knows why. Should this one be, start without it"
+    } else {
+        "PC renderer: on Intel's cards the card's time is not taken by itself, for some were lost or stood still in lists that ended with that, nobody knows why. So three things are missing here: F3 and F1 \
+         do not say how busy the card is, the log has no line of the card's time, and a card that reads the processor's memory far too slowly is not noticed (LEONIDA_NATIVE_RENDER_TIMES=auto: as on \
+         other cards)"
+    }
+}
+
 /// 0: no clock is wanted for all frames.
 pub(crate) fn wanted() -> u32 {
     variable().unwrap_or(0)
@@ -275,14 +323,15 @@ pub(crate) fn wanted() -> u32 {
 /// Starts the clock, for all frames or for a few of them.
 pub(crate) fn start(device: &ID3D12Device) {
     CLOCK.get_or_init(|| {
-        let size = match variable() {
-            None => (MARKS_THEN, LISTS_THEN, NAMED_THEN),
-            Some(0) => return None,
-            Some(_) => {
-                let named = std::env::var("LEONIDA_NATIVE_RENDER_TIMES_NAMED").ok().and_then(|n| n.trim().parse().ok());
-                (MARKS, LISTS, named.map_or(NAMED, |n| [n; 2]))
-            }
-        };
+        if spared() {
+            tracing::info!("{}", says(variable()));
+        }
+        let mut size = size(variable(), spared())?;
+        if wanted() > 0
+            && let Some(named) = std::env::var("LEONIDA_NATIVE_RENDER_TIMES_NAMED").ok().and_then(|n| n.trim().parse().ok())
+        {
+            size.2 = [named; 2];
+        }
         let clock = Clock::new(device, size).inspect_err(|why| tracing::warn!(why, "PC renderer: no clock of the card's")).ok()?;
         ON.store(wanted() > 0, Relaxed);
         Some(clock)
@@ -509,6 +558,26 @@ mod tests {
         assert!(line.contains("in 2 kinds more than these") && line.contains("kind "), "{line}");
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    /// On Intel's cards neither measurement begins by itself, and both do for whoever asks. On every other card all is as it was.
+    #[test]
+    fn a_card_of_intels_is_measured_only_for_who_asks() {
+        let (few, all) = (Some((MARKS_THEN, LISTS_THEN, NAMED_THEN)), Some((MARKS, LISTS, NAMED)));
+        assert_eq!([None, Some(0), Some(1), Some(2)].map(|asked| size(asked, false)), [few, None, all, all]);
+        assert_eq!([None, Some(0), Some(1), Some(2)].map(|asked| size(asked, true)), [None, None, all, all]);
+        assert_eq!([None, Some(0), Some(1), Some(2)].map(|asked| unasked(asked, false)), [true; 4]);
+        assert_eq!([None, Some(0), Some(1), Some(2)].map(|asked| unasked(asked, true)), [false, false, true, true]);
+        use super::super::card::{Intel, TEST_INTEL};
+        for card in [Some(Intel::First), Some(Intel::Second), Some(Intel::Other), None] {
+            TEST_INTEL.set(card);
+            assert!(as_others(std::env::var("LEONIDA_NATIVE_RENDER_TIMES").ok().as_deref()) || may_be_taken() == (wanted() > 0 || card.is_none()), "{card:?}");
+        }
+        TEST_INTEL.set(None);
+        assert_eq!([None, Some("0"), Some("1"), Some(" AUTO "), Some("")].map(as_others), [false, false, false, true, false]);
+        // (Whoever did not ask is told what is missing, and how to have it; whoever did, to start without it if the card stands still.)
+        assert_eq!([None, Some(0), Some(1)].map(|asked| says(asked).contains("three things are missing")), [true, true, false]);
+        assert_eq!([None, Some(0), Some(1)].map(|asked| says(asked).contains("start without it")), [false, false, true]);
     }
 
     /// What the timestamps cost the card: 4000 small copies with one between any two, and without.

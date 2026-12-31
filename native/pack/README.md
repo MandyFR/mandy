@@ -91,6 +91,7 @@ What `bindings.rs` of `crates/leonida-native-pack` bridges:
    (`LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS=0`: as they are for the others).
    On AMD's cards, but not on a Mac's, the program of the sun's shadows from its maps is the translation too (`LEONIDA_NATIVE_SHADER_SUN_TRANSLATED=0`: ours).
    In `amd-64-later` one program of the fog is the translation in place of ours (`LEONIDA_NATIVE_SHADER_FOG_TRANSLATED=0`: ours).
+   For NVIDIA's cards alone the march through the fog is ours for fifteen of its 32 kinds of tile (`LEONIDA_NATIVE_SHADER_FOG_BURSTS=0`: the translations).
    Of the 28 that count in the game's buffers of a format 21 did so by raw atomics; for Intel's cards under Windows each is compiled with `TYPED_COUNTS`
    too, which counts through the typed view (`heap_atomics.hlsli`): with every ray, with sound rays alone and without rays
    (`LEONIDA_NATIVE_SHADER_TYPED_COUNTS=0`: as they are for the others, and the translations too).
@@ -195,6 +196,14 @@ Since version 6 the same goes for `90f66a7ce8cd6085`, the fog's tiles of class 7
 the same 32 programs, stays as it is: with exact floats RX 9000 cards are said to have stopped in it. Neither was seen here.
 There 22 compute programs, whose lanes never meet, ask for waves of 64 lanes since version 6 (`WHOLE_WAVE_PROGRAMS` of `emit/mod.rs`;
 `LEONIDA_NATIVE_SHADER_WHOLE_WAVES=0`: as before), as in the classic renderer.
+
+On NVIDIA's cards 25 programs behind the traced reflections keep the console's rule that 0 times anything is 0 whole since version 7
+(`emit::whole_products`; `LEONIDA_NATIVE_SHADER_ENDLESS_LIGHT=0`: as every other program). They weigh a ray's light by `1 / (1 + s * its brightness)`. For
+endless light that is 0, and on the console the ray is left out. The clean-up of these cards' programs takes what a picture holds for finite and kept the
+rule at the light alone, so such a ray gave no number, which these programs then blend over neighbours and frames. They are 14 % longer in all. Six of
+them ran in four places on an RTX 3090; by what they cost there that is 0.049 ms of a frame in the rain, a sum over the lengths. What the driver loses
+beside it is not measured: nothing that such a product is made of has the `fast` flag any more, and 5,214 of the 5,774 operations that had it are without
+it now. Where the weight meets the light directly the programs of other cards have the whole rule; all of theirs are as they were.
 
 Which kind a card is goes by its number (`leonida_native_pack::is_rdna2`, and `Radeon::of` in the renderer's `card.rs`). NVIDIA's programs are the same as before, byte for byte.
 

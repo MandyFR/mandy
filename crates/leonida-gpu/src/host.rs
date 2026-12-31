@@ -3856,7 +3856,7 @@ pub(crate) fn process_memory() -> (u64, u64) {
     };
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    (c.WorkingSetSize as u64, c.PagefileUsage as u64)
+    (c.WorkingSetSize as u64, crate::page_file::used(c.PagefileUsage as u64))
 }
 
 /// The system's commit charge and its limit, in bytes (`CommitTotal` and

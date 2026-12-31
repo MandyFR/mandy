@@ -40,9 +40,10 @@ impl Holds {
     /// Within this share of the limit it is reached.
     const AT_LIMIT: f64 = 0.96;
 
-    fn sample(&mut self, busy: Option<f64>, fps: f64, most: Option<u32>) {
+    /// `measured`: how busy the card is will be known, if it is not yet.
+    fn sample(&mut self, busy: Option<f64>, measured: bool, fps: f64, most: Option<u32>) {
         let Some(share) = busy else {
-            *self = Holds::default();
+            *self = Holds { busy: None, now: (!measured).then_some(Limit::NotMeasured) };
             return;
         };
         let busy = self.busy.map_or(share, |before| (before * 5.0 + share) / 6.0);
@@ -202,7 +203,7 @@ impl Shown {
             return true;
         }
         self.load.fill(&mut self.numbers, now);
-        self.holds.sample(self.numbers.card.map(|percent| f64::from(percent) / 100.0), self.fps(), render::frames::most());
+        self.holds.sample(self.numbers.card.map(|percent| f64::from(percent) / 100.0), render::card_is_measured(), self.fps(), render::frames::most());
         self.changed = true;
         true
     }
@@ -286,11 +287,23 @@ mod tests {
         }
     }
 
+    /// Where nobody measures how busy the card is, that is said in the place of what holds the frames; where it is only not known yet, nothing is.
+    #[test]
+    fn a_card_that_is_not_measured_is_said_not_to_be() {
+        let mut holds = Holds::default();
+        holds.sample(None, true, 60.0, Some(60));
+        assert_eq!((holds.busy, holds.now), (None, None));
+        holds.sample(None, false, 60.0, Some(60));
+        assert_eq!((holds.busy, holds.now), (None, Some(Limit::NotMeasured)));
+        holds.sample(Some(0.97), true, 42.0, Some(60));
+        assert_eq!((holds.busy, holds.now), (Some(0.97), Some(Limit::Card)));
+    }
+
     #[test]
     fn what_holds_the_frame_rate_does_not_waver() {
         let after = |seconds: &[(f64, f64)]| {
             let mut holds = Holds::default();
-            seconds.iter().for_each(|&(busy, fps)| holds.sample(Some(busy), fps, Some(60)));
+            seconds.iter().for_each(|&(busy, fps)| holds.sample(Some(busy), true, fps, Some(60)));
             holds.now
         };
         assert_eq!(after(&[(0.97, 42.0); 6]), Some(Limit::Card));
@@ -298,7 +311,7 @@ mod tests {
         assert_eq!(after(&[(0.6, 59.8); 6]), Some(Limit::Cap));
         assert_eq!(after(&[(0.95, 42.0), (0.95, 42.0), (0.84, 42.0), (0.84, 42.0)]), Some(Limit::Card));
         let mut holds = Holds::default();
-        holds.sample(None, 40.0, None);
+        holds.sample(None, true, 40.0, None);
         assert!(holds.now.is_none());
     }
 

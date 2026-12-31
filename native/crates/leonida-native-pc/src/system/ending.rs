@@ -52,7 +52,7 @@ const KNOWN_ENDS: [(usize, &str); 4] = [
     (0x4DA_6315, "what a file of the game holds could not be unpacked; it may be damaged"),
 ];
 
-/// What the log says of an end at `at`: why, if that is known, and where. (What was in the registers is in `crashes.log`.)
+/// What the log says of an end at `at`: why, if that is known, and where. (What was in the registers and who called is said after it.)
 fn ends_here(at: usize, base: usize) -> String {
     let place = at.wrapping_sub(base);
     match KNOWN_ENDS.iter().find(|stop| stop.0 == place) {
@@ -75,7 +75,12 @@ fn crashed(at: usize) {
     if STOOD_STILL.contains(&at.wrapping_sub(super::base())) {
         within(Duration::from_secs(4), stood_still);
     } else {
-        within(Duration::from_secs(4), move || tracing::error!("{}", ends_here(at, super::base())));
+        within(Duration::from_secs(4), move || {
+            tracing::error!("{}", ends_here(at, super::base()));
+            if let Some(calls) = leonida_native_loader::calls_of_the_crash() {
+                tracing::error!("in the registers then: {calls}");
+            }
+        });
     }
     within(Duration::from_secs(4), leonida_native_core::logging::written);
     within(Duration::from_secs(4), last_things);
