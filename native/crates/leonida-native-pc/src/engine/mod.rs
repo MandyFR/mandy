@@ -184,7 +184,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     record_guard::install(crate::title::BUILD, base);
     record_room::install(crate::title::BUILD, base);
     instance_list::install(crate::title::BUILD, base);
-    // (Only if it is asked for: `LEONIDA_NATIVE_FAST_SIM=1`, or `LEONIDA_NATIVE_SOONER_SIMULATION=1` for its first part alone.)
+    // (Only if it is asked for: `LEONIDA_NATIVE_FAST_SIM=1`.)
     // SAFETY: all engine sites are still idle. Abort startup on a partial installation.
     unsafe { fast_sim::install(base)? };
     // SAFETY: by contract.
