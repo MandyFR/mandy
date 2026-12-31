@@ -2002,6 +2002,10 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After Suspect 3.3.0 (`12b1eae`, DKSus17, GPL-3.0-or-later), its patch 221: threads that pipelines are made on have a stack of 64 MiB.
 
+`crates/leonida-native-pc/src/render/limit.rs` (`fits`, `fits_asleep`, `sixteenth`)
+
+- After Suspect 3.3.0 (`12b1eae`, DKSus17, GPL-3.0-or-later), its patch 204: old pictures leave a full card on a PC with 16 GB too, and take no room from others there.
+
 `crates/leonida-native-pc/src/render/recorder.rs` (`nothing`, `only_addresses`)
 
 - After Suspect 3.2.1 (`1076cd5`, DKSus17, GPL-3.0), which has it from Xiaohu Native 4.1.2 (larpxiaohu, GPL-3.0-or-later): what nobody bound is addresses without memory. Here on Intel's cards alone.
