@@ -44,6 +44,7 @@ mod light_cache;
 mod late_unsubscribe;
 #[cfg(test)]
 mod launcher_contract;
+mod list_room;
 mod list_search;
 mod lists_of_returns;
 mod many_doors;

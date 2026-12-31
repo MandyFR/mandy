@@ -1196,7 +1196,10 @@ impl State {
             18 => other(crate::system::others()),
             19 => other(crate::engine::order::line()),
             20 => other(crate::engine::bones::line()),
-            21 => other(crate::engine::object_room::line()),
+            21 => {
+                other(crate::engine::object_room::line());
+                other(crate::engine::list_room::line());
+            }
             22 => other(super::reflex::line()),
             23 => other(super::lead::line()),
             24 => other(super::tick::line()),

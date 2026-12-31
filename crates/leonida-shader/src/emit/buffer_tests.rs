@@ -2118,6 +2118,98 @@ mod gpu {
         }
     }
 
+    /// [`run`] on Windows' software card alone: whole numbers are the same on every card.
+    fn run_on_software(shader: &HostShader, cases: &[[u32; 4]]) -> Vec<u32> {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(true).expect("Windows' software card");
+        cases.chunks(1024).flat_map(|cases| run(&host, shader, cases, None).expect("ran")).collect()
+    }
+
+    /// `body` as it is and with its products made of halves (`halved_products`).
+    fn both_products(body: &[u32]) -> [HostShader; 2] {
+        use super::super::halved_products::TEST;
+        [false, true].map(|halved| {
+            TEST.set(halved);
+            let shader = build_valu_cs(body);
+            TEST.set(false);
+            shader
+        })
+    }
+
+    /// Whether the card is asked for 64-bit whole numbers.
+    fn asks_for_64_bits(shader: &HostShader) -> bool {
+        let parsed = crate::dxbc::Container::parse(&shader.dxil).expect("a container");
+        let features = parsed.part(crate::dxbc::FourCC::SFI0).map_or(0, |part| u64::from_le_bytes(part.data.try_into().expect("eight bytes")));
+        features & 0x8000 != 0
+    }
+
+    /// The numbers a carry could go wrong at, and `n` others.
+    fn numbers(n: usize) -> Vec<u32> {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let edges = [0, 1, 2, 3, 0x7FFF, 0x8000, 0xFFFE, 0xFFFF, 0x1_0000, 0x1_0001, 0x1_FFFF, 0x7FFF_FFFF, 0x8000_0000, 0xFFFE_FFFF, 0xFFFF_0000, 0xFFFF_0001, 0xFFFF_FFFE, u32::MAX];
+        let others = std::iter::repeat_with(|| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            // (as many small ones as large ones)
+            (state >> 32) as u32 >> (state as u32 % 32)
+        });
+        edges.into_iter().chain(others.take(n)).collect()
+    }
+
+    /// The high half of a product of two numbers, without a 64-bit one in the program: the same for every pair of the edges and
+    /// for some thousand others. One with a sign stays as it is.
+    #[test]
+    fn the_high_half_of_a_product_needs_no_64_bit_number() {
+        let [wide, halved] = both_products(&[0xD56A_0000, 257 | 258 << 9]); // v_mul_hi_u32 v0, v1, v2
+        assert_eq!([&wide, &halved].map(asks_for_64_bits), [true, false]);
+        let edges = numbers(0);
+        let others = numbers(8192);
+        let mut cases: Vec<[u32; 4]> = edges.iter().flat_map(|&a| edges.iter().map(move |&b| [a, b, 0, 0])).collect();
+        cases.extend(others[edges.len()..].chunks(2).map(|n| [n[0], n[1], 0, 0]));
+        let want: Vec<u32> = cases.iter().map(|c| ((u64::from(c[0]) * u64::from(c[1])) >> 32) as u32).collect();
+        for (what, shader) in [("as it is", &wide), ("of halves", &halved)] {
+            let got = run_on_software(shader, &cases);
+            if let Some(n) = (0..cases.len()).find(|&n| got[n] != want[n]) {
+                panic!("{what}: {:#x} x {:#x} is {:#x}, not {:#x}", cases[n][0], cases[n][1], want[n], got[n]);
+            }
+        }
+        let [wide, same] = both_products(&[0xD56C_0000, 257 | 258 << 9]); // v_mul_hi_i32
+        assert_eq!(wide.dxil, same.dxil);
+    }
+
+    /// The division the listed program makes, what is left over and what it gives by nought: the same to the bit.
+    #[test]
+    fn a_division_is_the_same_with_products_of_halves() {
+        const fn vop2(op: u32, vdst: u32, vsrc1: u32, src0: u32) -> u32 {
+            op << 25 | vdst << 17 | vsrc1 << 9 | src0
+        }
+        let vop3 = |op: u32, vdst: u32, a: u32, b: u32| [0xD400_0000 | op << 16 | vdst, a | b << 9];
+        // v1 by v2: a reciprocal of v2 times the largest float below 2^32, made whole; made better by what it misses; the
+        // quotient; what is left (up to two times v2 too much, which the program takes off behind it).
+        let mut body = vec![vop1(0x006, 5, vgpr(2)), vop1(0x02A, 5, vgpr(5)), vop2(0x08, 5, 5, 255), 0x4F7F_FFFE, vop1(0x007, 5, vgpr(5)), vop2(0x26, 6, 2, 128)];
+        body.extend(vop3(0x169, 6, 256 + 6, 256 + 5)); // v6 = -v2 * v5
+        body.extend(vop3(0x16A, 6, 256 + 5, 256 + 6)); // the high half of v5 * v6
+        body.push(vop2(0x25, 5, 6, 256 + 5));
+        body.extend(vop3(0x16A, 5, 256 + 1, 256 + 5)); // the high half of v1 * v5
+        body.extend(vop3(0x169, 5, 256 + 5, 256 + 2));
+        body.push(vop2(0x26, 0, 5, 256 + 1));
+        let [wide, halved] = both_products(&body);
+        assert_eq!([&wide, &halved].map(asks_for_64_bits), [true, false]);
+        let numbers = numbers(300);
+        // (17 bits: what the program has for the number it divides by.)
+        let by = [0u32, 1, 2, 3, 5, 7, 63, 64, 127, 128, 255, 1000, 0xFFFF, 0x1_0000, 0x1_FFFE, 0x1_FFFF];
+        let cases: Vec<[u32; 4]> = numbers.iter().flat_map(|&n| by.iter().map(move |&by| [n, by, 0, 0])).collect();
+        let [as_it_is, of_halves] = [&wide, &halved].map(|shader| run_on_software(shader, &cases));
+        for ((case, was), is) in cases.iter().zip(as_it_is).zip(of_halves) {
+            assert_eq!(is, was, "{case:x?}");
+            let [n, by, ..] = *case;
+            if by != 0 {
+                assert!(is % by == n % by && is < 3 * by, "{case:x?}: {is:#x} left");
+            }
+        }
+    }
+
     /// The history of the indirect light at Low: a multiplication becomes a branch to unused words behind the program's
     /// end, which do it or leave it out and come back to the instruction after it.
     #[test]
