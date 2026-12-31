@@ -51,13 +51,15 @@ fn a_night_is_taken_to_be_brighter_and_a_bright_day_to_be_darker() {
     for (light, want) in [(LIGHTS[0] - 0.01, 0.0075), (LIGHTS[0] + 0.01, -0.01), (-2.0, -1.0), (-1.0, -2.0), (4.0, -7.0), (5.0, -8.0), (7.0, LEAST), (12.0, LEAST)] {
         near(light, want);
     }
-    // Who wants 1 for the whole of a day has it, and nights and dusks are the same to the bit either way.
-    let dark = [look(&night, 1.0, true), look(&dusk, 1.0, true), look(&day, 1.0, true)].map(f32::to_bits);
+    // Who wants 1 for the whole of a day has it, and nights and dusks are the same to the bit either way. (The first of day itself is on the line: a card's
+    // logarithm may fall a hair above it, so the picture here is a little darker.)
+    let dawn = picture(&gpu, |_, _| (LIGHTS[0] - 0.01).exp2());
+    let dark = [&night, &dusk, &dawn].map(|of| look(of, 1.0, true).to_bits());
     LEAST_HERE.set(Some(0.0));
     for light in [-1.0, 4.0, 12.0] {
         near(light, 0.0);
     }
-    assert_eq!([look(&night, 1.0, true), look(&dusk, 1.0, true), look(&day, 1.0, true)].map(f32::to_bits), dark);
+    assert_eq!([&night, &dusk, &dawn].map(|of| look(of, 1.0, true).to_bits()), dark);
     LEAST_HERE.set(None);
     // What the engine multiplied the picture by is taken out again.
     is(look(&day, 256.0, true), 8.0);
