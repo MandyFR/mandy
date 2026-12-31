@@ -352,9 +352,10 @@ bool eval_rt_stochastic(
 {
     float4 cb256 = asfloat(cb5504_d(16));
     // The title moves the noise by the frame's number modulo 8, and an upscaler's jitter comes round after 8 frames or a multiple of them: each of its places
-    // met one number for good, a grain that stood on the floor. Here one noise goes round by 0.3014 of its range a frame. By that step whoever sees every
-    // frame, or one in 8, 18, 24, 32 or 72, meets high and low by turns (`tests/reflection_fade.rs`), so neither a grain that stands nor much of one that moves is left.
-    float ign = frac(eval_ign(pCenter, 4.0f) + (float)(frameIdx5504 * 0x4D2891EFu) * 2.3283064365386963e-10f);
+    // met one number for good, a grain that stood on the floor. Here one noise goes round by 0.6031 of its range a frame. By that step whoever sees every
+    // frame, or one in 8, 18, 24, 32 or 72, meets high and low by turns, so neither a grain that stands nor much of one that moves is left. Nor is it what lies
+    // between a pixel and one beside it: the noise would seem to flow over the floor (`tests/reflection_fade.rs`).
+    float ign = frac(eval_ign(pCenter, 4.0f) + (float)(frameIdx5504 * 0x9A618125u) * 2.3283064365386963e-10f);
     float ndv = dot(V, specN);
     float2 sc = gbufBit3 ? rtCurve.xy : rtCurve.zw;
     float2 c2 = gbufBit3 ? cb256.xy   : cb256.zw;
