@@ -112,6 +112,7 @@ mod counted;
 pub mod handed;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
+mod leave;
 mod lower;
 mod made;
 mod meshexact;
@@ -546,6 +547,42 @@ pub fn has_sound_rays(amd: bool, intel: bool) -> bool {
 pub fn exact_replacements() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     lower::host_amd() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS").ok().as_deref()))
+}
+
+static LESS_SCRATCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says the programs are for a card whose compiler puts what it has no register for into memory of each lane's own, at a high price where the card is
+/// full: [`loops_leave`] and [`probe_loop`] hold there. For [`crate`]'s caller, before the first program; every AMD card's pack says so.
+pub fn set_less_scratch(on: bool) {
+    LESS_SCRATCH.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`set_less_scratch`] on this thread (tests).
+    pub(crate) static TEST_LESS_SCRATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn less_scratch() -> bool {
+    #[cfg(test)]
+    if TEST_LESS_SCRATCH.get() {
+        return true;
+    }
+    LESS_SCRATCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `LEONIDA_NATIVE_SHADER_LOOPS_LEAVE` (on; `0` off, [`on_by_default`]): with [`set_less_scratch`], a lane at a loop's limit in a compute program leaves by
+/// the loop's own end ([`leave`]). In [`crate::SWITCHES`].
+fn loops_leave() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    less_scratch() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_LOOPS_LEAVE").ok().as_deref()))
+}
+
+/// `LEONIDA_NATIVE_SHADER_PROBE_LOOP` (on; `0` off, [`on_by_default`]): with [`set_less_scratch`], the program that places the light probes asks its eight
+/// cells in a loop (`by_hash::PROBES`). In [`crate::SWITCHES`].
+fn probe_loop() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    less_scratch() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_PROBE_LOOP").ok().as_deref()))
 }
 
 /// `LEONIDA_NATIVE_SHADER_CABLES` (on; `0` off, [`on_by_default`]): a power cable keeps all of its pixels (`by_hash::CABLES`).

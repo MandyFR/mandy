@@ -300,6 +300,18 @@ What `emit::set_radeon` asks for stays behind every part: a handle that says its
 place each, and no branch is on a negated condition. The tests of `opt/lean/waves.rs` run random programs as waves of 32 and of 64 lanes, and each lane stores what it did.
 No Radeon was at hand: what it is worth in a frame is not known.
 
+## What an AMD compiler has no register for
+
+It puts that into memory of each lane's own, and a program that works out of it is many times slower once the card is full. Two things in the programs asked for much of it,
+and are otherwise on AMD's cards (`emit::set_less_scratch`; no other card's programs change):
+
+* **Loops that leave by their own end** (`emit/leave.rs`; `LEONIDA_NATIVE_SHADER_LOOPS_LEAVE=0`: as before). Each loop is held to a number of rounds. A lane that got there returned
+  from the program out of the middle of the loop, and the compiler kept the values of the whole program for that way out. In a compute program it takes the loop's own way out now, and
+  the loops around end with it. Below the limit nothing is different. At the limit what comes after the loop runs, with what the lane has by then.
+* **Eight cells in a loop** (`by_hash/probes.rs`; `LEONIDA_NATIVE_SHADER_PROBE_LOOP=0`: as before). The program that places the light probes (`39f0e9aeb156a61c`) asks in two places
+  whether one of the eight cells about a point is free, written out for every way it can go: 320 of its 326 KiB. A loop of 77 instructions stands in either place, with the same answer
+  (`tests/light_probes.rs` walks through every way the eight can lie and be used).
+
 ## Programs a driver refuses (NVIDIA, version 4)
 
 Some older drivers refuse the 32 forms of the pass that gathers the light of lamps (`REFUSED` in `leonida-native-pack`), on RTX 30 and 40 cards alone: 0x8007000E, which is Windows' word for

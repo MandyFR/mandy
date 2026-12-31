@@ -96,6 +96,7 @@ pub const RULES: &[&str] = &[
     include_str!("emit/by_hash/ordered_views.rs"),
     include_str!("emit/by_hash/own_barriers.rs"),
     include_str!("emit/by_hash/own_part_lds.rs"),
+    include_str!("emit/by_hash/probes.rs"),
     include_str!("emit/by_hash/rounded_point_samples.rs"),
     include_str!("emit/by_hash/rules.rs"),
     include_str!("emit/by_hash/stripped_gone.rs"),

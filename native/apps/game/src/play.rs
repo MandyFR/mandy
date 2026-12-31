@@ -74,6 +74,8 @@ const SPARED: &[(&str, &str, &str)] = &[
     ("amd-", "LEONIDA_NATIVE_SHADER_LEAN_READS", "-reads"),
     ("amd-", "LEONIDA_NATIVE_SHADER_LEAN_WAVES", "-votes"),
     ("amd-", "LEONIDA_NATIVE_SHADER_SUN_TRANSLATED", "-sun"),
+    ("amd-", "LEONIDA_NATIVE_SHADER_LOOPS_LEAVE", "-loops"),
+    ("amd-", "LEONIDA_NATIVE_SHADER_PROBE_LOOP", "-probes"),
     ("amd-64-later", "LEONIDA_NATIVE_SHADER_FOG_TRANSLATED", "-fog"),
     ("amd-64-later", "LEONIDA_NATIVE_SHADER_FOG_EXACT", "-floats"),
     ("amd-64-later", "LEONIDA_NATIVE_SHADER_WHOLE_WAVES", "-waves"),

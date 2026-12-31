@@ -296,6 +296,22 @@ fn the_later_radeons_alone_have_the_fog_exact() {
     assert!(!on(true, None, super::fog_exact), "an Intel card");
 }
 
+/// Loops that leave by their own end, and the light probes' cells in a loop, are for a card that is said to want them: nobody else's programs change.
+#[test]
+fn only_a_card_that_is_to_do_with_less_scratch_gets_what_spares_it() {
+    use super::{TEST_LESS_SCRATCH, by_hash, loops_leave, probe_loop};
+    assert!(!loops_leave() && !probe_loop());
+    TEST_LESS_SCRATCH.set(true);
+    let there = (loops_leave(), probe_loop());
+    TEST_LESS_SCRATCH.set(false);
+    assert_eq!(there, (true, true));
+    // The probes' program is in no table that holds for every card.
+    assert!(by_hash::PROBES.len() == 2 && by_hash::PROBES.iter().all(|p| !by_hash::CODE.iter().any(|c| (c.len, c.fnv) == (p.len, p.fnv))));
+    for name in ["LEONIDA_NATIVE_SHADER_LOOPS_LEAVE", "LEONIDA_NATIVE_SHADER_PROBE_LOOP"] {
+        assert!(crate::SWITCHES.contains(&name), "{name}");
+    }
+}
+
 /// An AMD card alone gets parts of the clean-up, none in a program that is to be as it was; a switch puts one on or takes one off.
 #[test]
 fn an_amd_card_alone_gets_parts_of_the_clean_up() {

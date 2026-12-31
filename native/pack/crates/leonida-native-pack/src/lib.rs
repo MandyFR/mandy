@@ -266,6 +266,7 @@ pub fn set_card(card: Card) {
     emit::set_lean(card.nvidia);
     // (AMD's have the parts of it that hold for waves of 64 lanes and leave alone what `set_radeon` asks for.)
     emit::set_lean_parts(if card.amd { emit::lean_part::RADEON } else { 0 });
+    emit::set_less_scratch(card.amd);
     // (Without them such a card refuses a program that has one, whatever else that does.)
     emit::set_host_ray_queries(card.rays);
 }
