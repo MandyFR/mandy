@@ -1949,6 +1949,10 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After Xiaohu 4.2.0 (`2cd9da2`, larpxiaohu, GPL-3.0-or-later), its `engine/water_clock.rs`: the three calls, and that the water's step is the time a frame took. Written anew for both engines.
 
+`../apps/leonida/src/drawn_beside.rs` (both engines)
+
+- From recompdev/tequila (`340a3b4c`, r3d, GPL-3.0-or-later), its `engine/drawn_steps.rs`: the place, and which kind of thing it is about.
+
 `../apps/leonida/src/street_lamps.rs` (both engines)
 
 - After recompdev/tequila (`607b68eb`, freshdyn0, GPL-3.0-or-later), its `street_lamps.rs`, which has it from LarpSandwich Native (`engine/lamps.rs`, GPL-3.0-or-later) and that from

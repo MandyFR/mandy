@@ -15,6 +15,7 @@ mod dark_edges;
 mod detail_points;
 mod draw_records;
 #[cfg(windows)]
+mod drawn_beside;
 mod drawn_first;
 mod fgtools;
 #[cfg(windows)]

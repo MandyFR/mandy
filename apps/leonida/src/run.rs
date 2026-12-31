@@ -245,6 +245,7 @@ pub fn run(
     crate::texture_room::install(&hash, image.base());
     crate::reset_pass::install(&hash, image.base());
     crate::first_move::install(&hash, image.base());
+    crate::drawn_beside::install(&hash, image.base());
     // SAFETY: the title has not run. The build check precedes reading the instruction.
     unsafe {
         keep_timer_fraction(
