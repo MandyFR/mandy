@@ -125,7 +125,7 @@ unsafe fn put_rows(from: *const u8, to: *mut u8, row: usize, pitch: usize, count
 #[cfg(test)]
 #[test]
 fn room_for_many_lists_at_once_is_everybodys_own() {
-    let Some(gpu) = super::testgpu::Gpu::get() else { return };
+    let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
     const EACH: u64 = CHUNK / 5;
     let uploads = Uploads::new(&gpu.device);
     let mut all: Vec<(Arc<Mapped>, u64)> = std::thread::scope(|s| {
