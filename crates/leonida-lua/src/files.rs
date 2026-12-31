@@ -36,6 +36,16 @@ pub enum Files {
     BuiltIn(&'static BuiltIn),
 }
 
+/// The Lua in the file at `path`, without the byte order mark an editor may have put before it
+/// (`mod.json` may have one too).
+fn read_code(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut code = std::fs::read(path)?;
+    if code.starts_with(b"\xEF\xBB\xBF") {
+        code.drain(..3);
+    }
+    Ok(code)
+}
+
 impl Files {
     /// The folder's name.
     pub fn name(&self) -> String {
@@ -68,7 +78,7 @@ impl Files {
         if len > MAX_SCRIPT {
             return Err(format!("{name} is larger than {MAX_SCRIPT} bytes"));
         }
-        std::fs::read(&path).map_err(|e| format!("cannot read {name}: {e}"))
+        read_code(&path).map_err(|e| format!("cannot read {name}: {e}"))
     }
 
     /// The code of module `name` (`name.lua` or `name/init.lua`, dots as folders).
@@ -99,7 +109,7 @@ impl Files {
         if std::fs::metadata(&file).map_err(|e| e.to_string())?.len() > MAX_SCRIPT {
             return Err(format!("module `{name}` is too large"));
         }
-        std::fs::read(&file).map_err(|e| e.to_string())
+        read_code(&file).map_err(|e| e.to_string())
     }
 
     /// The mod's folder on the disk; `None` for one of the executable's own.
