@@ -38,8 +38,26 @@ struct Plan {
     reads: Vec<ClockRead>,
 }
 
-fn enabled(value: Option<&str>) -> bool {
-    value == Some("1")
+/// What of it is put in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Parts {
+    /// The same work with the same outcome, shared out and fetched better ([`simulation`]).
+    simulation: bool,
+    /// Work that is left out in some frames ([`entity_rates`]), and a list in another order.
+    rates: bool,
+}
+
+/// By `LEONIDA_NATIVE_FAST_SIM` (`1`: all of it) and `LEONIDA_NATIVE_SOONER_SIMULATION` (`1`: its first part, also alone; `0`: without that part).
+fn parts(fast: Option<&str>, sooner: Option<&str>) -> Parts {
+    let rates = fast == Some("1");
+    Parts {
+        simulation: match sooner {
+            Some("1") => true,
+            Some("0") => false,
+            _ => rates,
+        },
+        rates,
+    }
 }
 
 /// All ranges must belong to mapped, readable code. No concurrent patchers.
@@ -66,13 +84,18 @@ unsafe fn same(base: usize, start: usize, end: usize, expected: &str) -> bool {
 }
 
 impl Plan {
-    unsafe fn prepare(base: usize) -> Result<Self, String> {
+    unsafe fn prepare(base: usize, parts: Parts) -> Result<Self, String> {
         let mut plan = Plan::default();
         // SAFETY: install checked the build. Modules only populate the plan and their
         // private state here, and have no callers until all hooks have been placed.
         unsafe {
-            simulation::prepare(base, &mut plan)?;
-            entity_rates::prepare(base, &mut plan)?;
+            if parts.simulation {
+                simulation::prepare(base, &mut plan)?;
+            }
+            if parts.rates {
+                simulation::prepare_ranks(base, &mut plan)?;
+                entity_rates::prepare(base, &mut plan)?;
+            }
         }
         let mut sites = Vec::new();
         for call in &plan.calls {
@@ -98,7 +121,7 @@ impl Plan {
         Ok(plan)
     }
 
-    unsafe fn apply(self) -> Result<(), String> {
+    unsafe fn apply(self, parts: Parts) -> Result<(), String> {
         let failed = |what: &str, e| format!("fast simulation: {what}: {e}");
         // SAFETY: all sites were checked together, are disjoint, and the loader checks
         // each again. Detours displace whole, position-independent instructions. The
@@ -122,6 +145,8 @@ impl Plan {
             }
         }
         tracing::info!(
+            simulation = parts.simulation,
+            rates = parts.rates,
             calls = self.calls.len(),
             replacements = self.entries.len(),
             detours = self.detours.len(),
@@ -135,15 +160,20 @@ impl Plan {
 /// # Safety
 /// Called once on the first thread with the verified Native image, before the engine runs.
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {
-    if !enabled(std::env::var("LEONIDA_NATIVE_FAST_SIM").ok().as_deref()) {
+    let of = |name| std::env::var(name).ok();
+    let parts = parts(
+        of("LEONIDA_NATIVE_FAST_SIM").as_deref(),
+        of("LEONIDA_NATIVE_SOONER_SIMULATION").as_deref(),
+    );
+    if !parts.simulation && !parts.rates {
         return Ok(());
     }
     if crate::title::BUILD != BUILD {
         tracing::warn!("fast simulation: unsupported build, left off");
         return Ok(());
     }
-    match unsafe { Plan::prepare(base) } {
-        Ok(plan) => unsafe { plan.apply() },
+    match unsafe { Plan::prepare(base, parts) } {
+        Ok(plan) => unsafe { plan.apply(parts) },
         Err(reason) => {
             tracing::warn!(%reason, "fast simulation: left off");
             Ok(())
@@ -156,7 +186,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_explicit_one_enables_both_modules() {
+    fn each_part_has_a_switch_and_only_one_or_nought_moves_it() {
+        let on = |simulation, rates| Parts { simulation, rates };
+        assert_eq!(parts(None, Some("1")), on(true, false));
+        assert_eq!(parts(Some("1"), Some("0")), on(false, true));
+        assert_eq!(parts(Some("1"), Some("1")), on(true, true));
+        assert_eq!(parts(Some("1"), Some("true")), on(true, true));
         for value in [
             None,
             Some(""),
@@ -165,9 +200,10 @@ mod tests {
             Some(" 1"),
             Some("1 "),
         ] {
-            assert!(!enabled(value));
+            assert_eq!(parts(value, None), on(false, false), "{value:?}");
+            assert_eq!(parts(value, Some("0")), on(false, false), "{value:?}");
         }
-        assert!(enabled(Some("1")));
+        assert_eq!(parts(Some("1"), None), on(true, true));
     }
 
     #[test]

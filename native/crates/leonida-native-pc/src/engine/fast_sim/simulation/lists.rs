@@ -98,7 +98,8 @@ unsafe extern "win64" fn requests(queue: *const u8, context: usize, bucket: i32)
     }
 }
 
-// The title's comparator for this list is `(b[1] & 3) - (a[1] & 3)`, and its `qsort` keeps equals in place.
+// The title's comparator for this list is `(b[1] & 3) - (a[1] & 3)`. What sorts by it is the `qsort` of the C runtime it finds, which on a PC is
+// Windows' own: that one does not keep equals in their order, ours does. So the order among equals is another one here than without this.
 unsafe extern "win64" fn by_rank(list: *mut *const u32, count: usize) {
     if count < 2 {
         return;
@@ -125,11 +126,10 @@ unsafe extern "win64" fn by_rank(list: *mut *const u32, count: usize) {
     }
 }
 
-pub(super) fn paths(
+pub(super) fn requests_first(
     base: usize,
     same: impl Fn(usize, usize, &str) -> bool,
     calls: &mut Vec<Call>,
-    entries: &mut Vec<Entry>,
 ) -> Result<(), String> {
     if same(
         0x9d93f0,
@@ -153,6 +153,14 @@ pub(super) fn paths(
     } else {
         return Err("simulation requests: code differs".into());
     }
+    Ok(())
+}
+
+pub(super) fn ranks(
+    base: usize,
+    same: impl Fn(usize, usize, &str) -> bool,
+    entries: &mut Vec<Entry>,
+) -> Result<(), String> {
     if same(
         0x55ab1d0,
         0x55ab1e5,
