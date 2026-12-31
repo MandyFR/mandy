@@ -287,6 +287,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
             }
         };
         thread("pc-alive".into(), Box::new(turns))?;
+        if let Some(beats) = beats {
+            let l = lists.clone();
+            thread("pc-put-off".into(), Box::new(move || super::put_off::work(&l, beats, super::card::intel())))?;
+        }
     }
     {
         let (r, own, lists) = (r.clone(), prepare::own_list(places), known(places));

@@ -365,6 +365,15 @@ impl Marks {
         }
     }
 
+    /// See [`begun`].
+    fn begun(&self) -> Option<usize> {
+        let (sent, aside) = (soon(&self.sent)?, soon(&self.aside)?);
+        let any = self.unmarked.load(Relaxed) == 0 && sent.iter().any(Option::is_some);
+        let is_begun = |place, number| self.word(place, BEGUN) == number && self.word(place, ENDED) != number;
+        let ours = aside.values().filter(|l| l.given.is_some() && is_begun(l.place, l.number)).count();
+        any.then(|| ours + sent.iter().enumerate().filter(|(i, s)| s.as_ref().is_some_and(|s| is_begun(*i, s.number))).count())
+    }
+
     fn says(&self, sent: &[Option<Sent>], known: &[Known], through: bool) -> String {
         if sent.iter().all(Option::is_none) {
             return NO_MARKS.into();
@@ -643,6 +652,17 @@ pub(super) fn aside_given(list: &ID3D12GraphicsCommandList7, of: Aside) {
 /// Said where the card noted nothing of our lists: they are off, or its driver takes none.
 const NO_MARKS: &str = "; none of its lists has marks: where it stands is not known";
 
+/// How many of our lists the card has begun and not finished, those without programs of the game's among them. `None`: that is not known, for lists have no marks, or
+/// another thread has our notes of them. (Of those without programs of the game's, [`bare`] says how many have none.)
+pub(super) fn begun() -> Option<usize> {
+    MARKS.get()?.as_ref()?.begun()
+}
+
+/// How many lists without programs of the game's went to a queue without marks since the start.
+pub(super) fn bare() -> u32 {
+    MARKS.get().and_then(Option::as_ref).map_or(0, |marks| marks.bare.iter().map(|n| n.load(Relaxed)).sum())
+}
+
 /// For the report on a lost card, and on a game that stands still.
 pub(super) fn told() -> String {
     told_of(MARKS.get().and_then(Option::as_ref))
@@ -843,7 +863,16 @@ pub(crate) mod tests {
         // SAFETY: lists of ours, complete.
         unsafe { l.list.Close().and_then(|()| copies.1.Close()) }.unwrap();
         gpu.execute(&l.list);
+        assert_eq!(marks.begun(), Some(0), "one of ours waits, and is not begun");
         gpu.execute(&copies.1);
+        // For whoever asks whether waiting may help it is begun as any other. One without marks among the game's lists, or our notes in another's hands: not known.
+        assert_eq!(marks.begun(), Some(1));
+        let books = held(&marks.aside);
+        assert_eq!(std::thread::scope(|s| s.spawn(|| marks.begun()).join().unwrap()), None);
+        drop(books);
+        marks.unmarked.store(1, Relaxed);
+        assert_eq!(marks.begun(), None);
+        marks.unmarked.store(0, Relaxed);
         let told = "; of the lists it had, the card had finished 1, begun and not finished 0, and not begun 0: it was at none of them; lists without programs of the \
                     game's: copies of textures: 1 given, 1 BEGUN AND NOT FINISHED";
         assert_eq!(marks.told(), told);
@@ -907,6 +936,7 @@ pub(crate) mod tests {
         all[..2].iter().for_each(|(_, l)| gpu.execute(&l.list));
         let told = marks.told();
         assert!(told.starts_with("; of the lists it had, the card had finished 1, begun and not finished 1, and not begun 1; list "), "{told}");
+        assert_eq!(marks.begun(), Some(1));
         // The same of a card that is still there, in a game that stands still. A thread that stands with our notes in its hands keeps them: the report says
         // so, and does not stand there too.
         assert_eq!(marks.told(), told);
@@ -914,6 +944,7 @@ pub(crate) mod tests {
         let not_said = "; in which of its lists the card stands is not said: another thread has our notes of them";
         let lists = held(&marks.sent);
         assert_eq!(elsewhere(), not_said);
+        assert_eq!(std::thread::scope(|s| s.spawn(|| marks.begun()).join().unwrap()), None, "it is not known then");
         drop(lists);
         let programs = held(&KNOWN);
         assert_eq!(elsewhere(), not_said);
@@ -934,6 +965,7 @@ pub(crate) mod tests {
         marks.sent(l);
         // SAFETY: as above.
         unsafe { l.list.Close() }.unwrap();
+        assert_eq!(marks.begun(), Some(0), "one is finished, two were not begun");
         // In none of them: that alone does not say that it waits in front of one.
         let in_none = "; of the lists it had, the card had finished 1, begun and not finished 0, and not begun 2: it is in none of them. Those not begun may \
                        wait behind something, or no queue was given them yet; or the card is at work of another kind, told of behind this, or at some that has no marks at all";

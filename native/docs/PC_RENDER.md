@@ -1575,19 +1575,18 @@ called by the file it began in (never its folder). No thread is stopped for it, 
   that those ran beside it and any of the six can be the one. (Reports from before 12-30 name the last one alone, and their mark stood in front of the
   barriers: what they name may never have run, and the work before it is as likely.)
   A game that has stood still for half a minute says the same, though its card may well be
-  there. So does the log once a card has stood for three seconds (`standing.rs`): it was given work, and none of its queues comes further. That line begins with `THE CARD STANDS`, is written
-  eight times in a start at the most, and another says when the card goes on. A queue that waits for a word the game's processor writes late has it too, at a load for instance: the line says for
-  what each queue waits.
+  there. So does the log once a card has stood for three seconds (`standing.rs`): it was given work, and none of the engine's five queues comes further. (Those for textures, mappings and copies are
+  not looked at for that.) The line begins with `THE CARD STANDS` and says to which signal each queue has come; the next says for what it waits. It is written once a minute at the most, or when the card has stood for ten, and
+  another says when the card goes on. A queue that waits for a word the game's processor writes late has it too, at a load for instance.
   Both say as well what memory Windows was asked for and has not given (`asked.rs`): the call or the fence it waits for, how much, for what, by which thread and for how long; then the last that
-  was done, and how often each was asked for since the start. An Arc A750 stood still with no list begun on any queue, not even on the one for copies of textures, which waits for nobody. The next
-  line, by itself, says how much of the card's memory is in use then and how much Windows gives.
+  was done, and how often each was asked for since the start. (Not followed: small buffers of our own, and the title's memory as it is opened once at the start.) The next line, by itself, says how
+  much of the card's memory is in use then and how much Windows gives.
   On Intel's cards the card notes its work on structures for rays more finely (`steps.rs`): each build and each update by a number of its own, and each row of our
-  programs or copies by one. All of that is one piece else, of up to sixty commands and more, and two Arc A750 stood still in lists that had nothing else in them.
+  programs or copies by one. All of that is one piece else, of up to sixty commands and more, and an Arc A750 stood still in a list of which the report named nothing else.
   The report then says how many of the list's steps were begun, how many are done for sure, the last twelve with how much is in each, and what there is in all. It
-  costs four bytes written for each build and each row; on an Intel card that time was not measured, and no other card writes any.
-* **What nobody bound** gets 1 MiB of noughts, by an address alone, which has no end for the card (on Intel's cards 4 GiB of addresses without memory). A program that reads a root view of the
-  title's own may read behind it at any place up to 2 GiB; all others stay in the first 2048 bytes. The log says once the world is up where the noughts lie and what of ours is behind them
-  (`behind.rs`), and the line on what was recorded how many `root views named nothing`: as long as that is 0, nobody read there. A list is noted as it is closed: one that is not begun may wait behind another, or no queue was given it yet. The lists without programs of the game's have
+  costs four bytes written for each build and each row; on an Intel card that time was not measured, and no other card writes any. `LEONIDA_NATIVE_CARD_STEPS=0` leaves
+  these writes out and nothing else: they stand between the builds, and may change what a card does there. The log says at its beginning which it is.
+  A list is noted as it is closed: one that is not begun may wait behind another, or no queue was given it yet. The lists without programs of the game's have
   marks too, and are told of by name behind the others: the window's picture, generated pictures, copies of textures, copies of what the processor wrote
   (those only where it cannot write into the card's memory itself). They are noted as a queue is given them. Where the driver takes no marks, or they are off, the line says that the place is not known. (No lock is waited for
   there: if a thread that stands has these notes, the line says that.)
@@ -1608,7 +1607,16 @@ called by the file it began in (never its folder). No thread is stopped for it, 
   A lost card says of every signal that it has come. So its report has what our own thread saw before: "for the last 2013 ms before the loss was seen no signal
   came: its queues had come to signal 130 of 435". Windows cuts all queues off at once, so of a lost card a list "BEGUN AND NOT FINISHED" may only have been under
   way; of one that is still there after half a minute it is where it stands. (The word of a wait is compared with the memory then, which has what the processor wrote; what another queue was to write may be on its way.)
-
+* **The end is put off on Intel's cards while the card has begun nothing** (`put_off.rs`). The engine ends itself when no frame got anywhere for 30 s. Of the reports of Arc A750s that stood still
+  with rays on, four had no list begun, and in all of them the driver's own threads were at work in its compiler half a minute after the last picture; whether the one is for the other nobody has
+  seen. So where a card of Intel's has stood for 15 s with work, is still there and has no list begun, the engine is told that it gets on: for three minutes in one start at the most, whether it
+  stands as the world comes or later. The engine then counts its half minute anew. The log says every ten seconds how far the queues are, how much each of the driver's threads worked, and how large the files are in which finished code is kept; the window's
+  title asks the player to wait. With a list begun and not finished, one without programs of the game's among them, or where every queue with work waits for a word the game has yet to write, or
+  where either is not known, nothing is put off, and the game ends after 30 s as before. Nobody has seen an Arc go on after that.
+* **What nobody bound** gets 1 MiB of noughts, by an address alone, which has no end for the card (on Intel's cards 4 GiB of addresses without memory). A program that reads a root view of the
+  title's own may read behind it at any place up to 2 GiB; all others stay in the first 2048 bytes. The log says once the world is up where the noughts lie and what of ours is behind them
+  (`behind.rs`), and the line on what was recorded how many `root views named nothing`, or an address that could not be reached. (A structure without places and a constant view of the title's that
+  named nothing get the same noughts, and are not counted.)
 * `LEONIDA_NATIVE_D3D12_DRED=1` (by itself in the one start after a lost card, where a frame takes the card about a fifth longer, without the slow look at ray lists, not under Wine, where the record stays empty and each draw takes four times as long; `0`: never): when the card is lost, the host's failure line says which command of which of our lists it was at, by name (an indirect one with the size the card read for it), what other list (the window's, Streamline's) it stopped in, and where it stood in none the end of the last list it finished and the beginning of the first it did not; and which textures' memory went in the 8 s before (`crash.rs`:
   a marker in front of every draw, dispatch and build), and the address it could not read, if it kept one, with what lies there and what went
   lately. (What lies there is known of the title's memory and its windows, of every buffer of ours that is counted or lies in a heap that is (`ours.rs`), of the descriptor
