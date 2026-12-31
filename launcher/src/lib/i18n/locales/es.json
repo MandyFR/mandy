@@ -398,6 +398,7 @@
   "play.notice.installing": "Mandy está instalando algo: una actualización, componentes o un mod. Vuelve a iniciar cuando termine.",
   "play.notice.mod_at_fault": "El juego se detuvo en plena llamada del mod {mod}: desactívalo primero en la página Mods y vuelve a jugar.",
   "play.notice.short_file": "Un archivo de tu juego está incompleto: {file}. Su copia probablemente no terminó: cópialo otra vez desde tu Xbox y vuelve a jugar.",
+  "play.notice.damaged_file": "Un archivo de tu juego está dañado: {file}. En Configuración del PC, pulsa «Comprobar todos los archivos»: muestra todos los que no están bien. Cópialos otra vez desde tu Xbox y vuelve a jugar.",
   "play.notice.mods_loaded": "Había mods cargados ({mods}): prueba primero una vez sin ellos, un mod puede ser la causa.",
   "play.notice.compile_refused": "No se pudo iniciar la compilación",
   "play.notice.crashed": "El juego se cerró de forma inesperada",
