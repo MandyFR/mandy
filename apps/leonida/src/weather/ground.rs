@@ -25,7 +25,7 @@
 //!
 //! What the title has by itself is said in the log at each change and once a minute.
 
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -274,6 +274,37 @@ impl What {
 const SETTLED: Duration = Duration::from_secs(10);
 const AGAIN: Duration = Duration::from_secs(60);
 
+/// Whether drops fell at the title's last look at its weather: 1 no, 2 yes, 0 before the first.
+static FALLS: AtomicU8 = AtomicU8::new(0);
+
+fn falls_now(falls: Option<f32>) {
+    FALLS.store(1 + u8::from(falls.is_some()), Ordering::Relaxed);
+}
+
+/// Where the title keeps how hard it rains at the camera, for whoever has nothing of this in place (0: not known).
+static LEVEL: AtomicUsize = AtomicUsize::new(0);
+
+/// Tells [`drops_fall`] where to look when this is switched off, or another sees to the weather.
+///
+/// # Safety
+/// `table` is that of the image mapped at `base` for good.
+#[allow(dead_code)]
+pub unsafe fn look_at(table: &Weather, base: usize) {
+    LEVEL.store(base + table.rain.level, Ordering::Release);
+}
+
+/// Whether drops of rain fall; none: not known. By what this found last, or else by the title's own value.
+/// (For the Native engine, which works on the drops in the picture only while there are any.)
+#[allow(dead_code)]
+pub fn drops_fall() -> Option<bool> {
+    match (FALLS.load(Ordering::Relaxed), LEVEL.load(Ordering::Acquire)) {
+        (0, 0) => None,
+        // SAFETY: [`look_at`]'s: an aligned word of the image's data, which stays mapped as long as the process.
+        (0, level) => Some(f32::from_bits(unsafe { AtomicU32::from_ptr(level as *mut u32) }.load(Ordering::Relaxed)) > RAINS),
+        (falls, _) => Some(falls == 2),
+    }
+}
+
 /// One frame of the title's weather, right after its own update; `asked` is how hard [`rain`] asked it to rain.
 ///
 /// # Safety
@@ -286,6 +317,7 @@ pub unsafe fn after_update(asked: Option<f32>) {
     let camera = unsafe { ((title.base + title.rain.camera) as *const usize).read_volatile() };
     let level = title.float(title.rain.level);
     let falls = asked.or((level.is_finite() && level > RAINS).then_some(level.min(1.0)));
+    falls_now(falls);
     let overhead = if falls.is_some() { rain_overhead(title.clouds()) } else { 0 };
     let sky = match falls {
         _ if camera != 0 && rain::read_word(camera) == Some(title.rain.camera_dry) => Sky::Hidden,
@@ -368,6 +400,26 @@ mod tests {
             }
             self.frame(sky, true, NONE)
         }
+    }
+
+    #[test]
+    fn whether_drops_fall_is_the_titles_to_say_until_this_knows() {
+        assert_eq!(drops_fall(), None);
+        // (An image of one word: how hard it rains, at its very beginning.)
+        let level: &'static AtomicU32 = Box::leak(Box::new(AtomicU32::new(0)));
+        let mut table = leonida_game::hooks::hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93").and_then(|h| h.weather).unwrap();
+        table.rain.level = 0;
+        // SAFETY: that word, which stays.
+        unsafe { look_at(&table, level as *const AtomicU32 as usize) };
+        for (now, falls) in [(0.0, false), (0.3, true), (f32::NAN, false), (0.005, false)] {
+            level.store(f32::to_bits(now), Ordering::Relaxed);
+            assert_eq!(drops_fall(), Some(falls), "{now}");
+        }
+        level.store(f32::to_bits(1.0), Ordering::Relaxed);
+        falls_now(Some(0.4));
+        assert_eq!(drops_fall(), Some(true));
+        falls_now(None);
+        assert_eq!(drops_fall(), Some(false));
     }
 
     #[test]
