@@ -196,7 +196,9 @@ describe('the rows', () => {
   })
   test('the two buttons of "Driver and cache" are action rows: no value, no options', () => {
     const driver = SETTINGS_LAYOUT.paths.find((section) => section.id === 'driver')!.rows
-    expect(driver.map((r) => [r.id, r.source, r.control])).toEqual([
+    // Before them: how much of what the game keeps on the disk is unpacked textures.
+    expect(driver[0]!.source).toEqual({ kind: 'launch', key: 'dstorageCacheGb' })
+    expect(driver.slice(1).map((r) => [r.id, r.source, r.control])).toEqual([
       ['nvProfile', { kind: 'action', key: 'nvProfile' }, 'button'],
       ['clearCache', { kind: 'action', key: 'clearCache' }, 'button'],
     ])
