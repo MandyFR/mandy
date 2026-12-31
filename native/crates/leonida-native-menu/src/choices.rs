@@ -176,7 +176,7 @@ pub(crate) fn default_of(o: usize, instead: Option<&str>, own: Option<f64>, dlss
         return Some(v);
     }
     // (By itself it goes by DLSS' model: the row says Auto, and Full can be chosen with any model.)
-    if def.key == "texture_sharpness" {
+    if leonida_native_game::settings::USUAL_BY_ITSELF.contains(&def.key) {
         return None;
     }
     match def.target {
