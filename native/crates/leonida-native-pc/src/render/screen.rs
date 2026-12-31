@@ -207,7 +207,7 @@ impl Screen {
         // SAFETY: as above.
         s.last_shown(unsafe { std::slice::from_raw_parts(first, count as usize) }, done.is_ok());
         s.microseconds += began.elapsed().as_micros() as u64;
-        slow::spent(On::Screen, began.elapsed());
+        slow::spent(On::Screen, began);
         if let Err(why) = done {
             ends_if_gone(&s.device, &why);
             note(&mut s.whys, why);

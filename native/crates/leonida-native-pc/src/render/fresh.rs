@@ -163,7 +163,7 @@ impl Behind {
             }
             std::thread::sleep(LOOK);
         }
-        slow::spent(On::Fresh, began.elapsed());
+        slow::spent(On::Fresh, began);
         let took = began.elapsed().as_micros() as u64;
         let [times, all, longest] = &self.waits[of as usize];
         times.fetch_add(1, Relaxed);

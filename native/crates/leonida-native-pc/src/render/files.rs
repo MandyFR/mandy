@@ -2195,7 +2195,7 @@ impl Files {
                 shut = None;
                 ready(&mut books)
             });
-            slow::spent(On::Textures, began.elapsed());
+            slow::spent(On::Textures, began);
             if came || shut.is_none() {
                 return;
             }

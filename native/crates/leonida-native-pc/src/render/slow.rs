@@ -4,12 +4,16 @@
 //! ([`On`]). When the window shows a frame that took much longer than those before it, the log says how much of each kind there was since the last.
 //! Together that can be more than the frame took, for many threads work on one; and what the engine itself was slow with is not in it: a long frame
 //! with next to nothing noted is the engine's (or Windows').
+//!
+//! What each thread waited in one frame is in [`super::whose`]: many short waits of one thread hold a frame up as one long one does.
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::panic::Location;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use super::{busy, whose};
 
 /// What can hold a frame up.
 #[derive(Clone, Copy)]
@@ -91,19 +95,76 @@ static LONGEST: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.l
 /// A frame of the world that takes longer than this has a line of its own.
 const FELT: Duration = Duration::from_millis(50);
 
-/// A frame may have been held up for so long.
-pub(crate) fn spent(on: On, time: Duration) {
+/// A frame may have been held up since `began`, by the calling thread's wait. How long that was.
+pub(crate) fn spent(on: On, began: Instant) -> Duration {
+    let over = Instant::now();
+    let time = over.saturating_duration_since(began);
+    noted(on, time);
+    // (Those two are work of threads beside the frame. Whoever waits for it says so himself.)
+    if !matches!(on, On::Compiled | On::Stood) {
+        whose::waited(on as usize, began, over);
+    }
+    time
+}
+
+fn noted(on: On, time: Duration) {
     LONGEST[on as usize].fetch_max(time.as_nanos() as u64, Relaxed);
+    beside(on, time);
+}
+
+/// The same for a thread that no frame waits for: it is in the sum of all threads alone.
+fn beside(on: On, time: Duration) {
     let [all, times] = &SPENT[on as usize];
     all.fetch_add(time.as_nanos() as u64, Relaxed);
     times.fetch_add(1, Relaxed);
 }
 
-/// Lets go of memory of the card's, and notes how long Windows took to take it back.
-pub(super) fn freed<T>(it: T) {
-    let began = Instant::now();
-    drop(it);
-    spent(On::Freeing, began.elapsed());
+/// So much waits to go back at the most. With more, whoever has the next one lets it go himself: the card is to have its memory.
+const GOES_BACK: usize = 64;
+/// How many wait.
+static GOING: AtomicUsize = AtomicUsize::new(0);
+
+/// Lets go of memory of the card's, on a thread for that. Windows takes a few milliseconds to take a heap back, and some hundred or more while it moves
+/// memory about on a full card; the threads that find out that nothing uses one any more are those a frame waits for. While the card's memory is short it
+/// goes at once: whatever is made next is to find the room, and not to be put beside the card for a heap that is about to go.
+pub(super) fn freed<T: Send + 'static>(it: T) {
+    // (Tests count what is there right behind.)
+    if cfg!(test) || super::card::short() {
+        let began = Instant::now();
+        drop(it);
+        spent(On::Freeing, began);
+        return;
+    }
+    goes_beside(it);
+}
+
+/// [`freed`] on the thread for that.
+fn goes_beside<T: Send + 'static>(it: T) {
+    static BACK: OnceLock<Option<mpsc::Sender<Box<dyn Send>>>> = OnceLock::new();
+    let back = BACK.get_or_init(|| {
+        let (back, gone) = mpsc::channel::<Box<dyn Send>>();
+        let goes = move || {
+            for it in gone {
+                let began = Instant::now();
+                drop(it);
+                GOING.fetch_sub(1, Relaxed);
+                beside(On::Freeing, began.elapsed());
+            }
+        };
+        std::thread::Builder::new().name("pc-frees".into()).spawn(goes).ok().map(|_| back)
+    });
+    let mut it: Option<Box<dyn Send>> = Some(Box::new(it));
+    if let Some(back) = back
+        && GOING.load(Relaxed) < GOES_BACK
+    {
+        GOING.fetch_add(1, Relaxed);
+        it = back.send(it.take().expect("just put there")).err().map(|e| e.0);
+    }
+    if it.is_some() {
+        let began = Instant::now();
+        drop(it);
+        spent(On::Freeing, began);
+    }
 }
 
 /// Locks books, and counts the time if somebody else has them.
@@ -115,7 +176,7 @@ pub(super) fn locked<T>(books: &std::sync::Mutex<T>, on: On) -> std::sync::Mutex
         Err(std::sync::TryLockError::WouldBlock) => {
             let began = Instant::now();
             let books = books.lock().unwrap_or_else(|e| e.into_inner());
-            spent(on, began.elapsed());
+            spent(on, began);
             books
         }
     }
@@ -257,10 +318,7 @@ impl<T> Kept<T> {
         // (At once: whoever begins to wait from now on waits for this one.)
         let last = locked().filter(|&last| Some(last) != by);
         self.locked_at(here);
-        let took = began.elapsed();
-        if let Some(on) = self.on {
-            spent(on, took);
-        }
+        let took = self.on.map_or_else(|| began.elapsed(), |on| spent(on, began));
         if took >= LONG {
             let one = Waited { what: self.what, took, over: SystemTime::now(), here, by, last };
             WAITS.lock().unwrap_or_else(|e| e.into_inner()).entry(self.what).or_default().add(one);
@@ -295,14 +353,15 @@ pub(super) fn begins() -> Option<Instant> {
 /// It is over. `says`: what it was, if it took long.
 #[inline]
 pub(super) fn is_over(began: Option<Instant>, says: impl FnOnce() -> String) {
-    let Some(took) = began.map(|b| b.elapsed()).filter(|&t| t >= HELD) else { return };
-    spent(On::Driver, took);
+    let Some(began) = began.filter(|b| b.elapsed() >= HELD) else { return };
+    let took = spent(On::Driver, began);
     if SPENT[On::Driver as usize][1].load(Relaxed) <= MOST {
         tracing::info!("PC renderer: the driver took {:.1} ms {}", ms(took), says());
     }
 }
 
-type Sums = [[u64; 2]; NAMES.len()];
+/// Of each kind how long (nanoseconds) and how often.
+pub(super) type Sums = [[u64; 2]; KINDS];
 
 /// A frame that took long.
 struct Long {
@@ -334,6 +393,7 @@ impl Slow {
     /// A frame is over. If a player felt it: what it went to, in a line.
     pub(super) fn frame(&mut self, number: u64, took: Duration, usual: Duration) -> Option<String> {
         let longest = LONGEST.each_ref().map(|n| Duration::from_nanos(n.swap(0, Relaxed)));
+        let over = whose::BOOKS.next(whose::clock(Instant::now()));
         let now = SPENT.each_ref().map(|s| s.each_ref().map(|n| n.load(Relaxed)));
         let mut of = now;
         for (new, old) in of.iter_mut().flatten().zip(self.before.iter().flatten()) {
@@ -348,7 +408,10 @@ impl Slow {
             self.longest.insert(at, Long { number, took, over: SystemTime::now(), of });
             self.longest.truncate(TOLD);
         }
-        (took > FELT).then(|| went_to(number, took, usual, &longest, &of))
+        (took > FELT).then(|| {
+            let most = whose::BOOKS.threads(over).into_iter().find(|(thread, _)| !busy::beside(*thread));
+            went_to(number, took, usual, &longest, &of, most.map(|(thread, waited)| (name(thread), waited)).as_ref())
+        })
     }
 
     /// The longest since the last call, one a line.
@@ -371,7 +434,7 @@ pub(super) struct Worst {
 impl Worst {
     /// So many are kept, with so many letters of each line.
     const KEPT: usize = 5;
-    const LETTERS: usize = 420;
+    const LETTERS: usize = 640;
     const EVERY: Duration = Duration::from_secs(30);
 
     /// One that took so long had this line.
@@ -397,17 +460,35 @@ impl Worst {
     }
 }
 
-/// What a long frame's time went to: of each kind the longest one, for those side by side do not add up, and how many there were. What is left when
-/// the usual time and the longest of all are taken away is the engine's own, the card's or Windows'.
-fn went_to(number: u64, took: Duration, usual: Duration, longest: &[Duration; NAMES.len()], of: &Sums) -> String {
+/// How a long frame's line names the thread that waited most.
+fn name(thread: u32) -> String {
+    let main = crate::engine::waits::main_thread() == Some(thread);
+    if main { format!("{thread}, the engine's main thread") } else { format!("{thread} {}", busy::name(thread)) }
+}
+
+/// What a long frame's time went to: of each kind the longest one, for those side by side do not add up, and how many there were. Then `most`, the
+/// thread that waited most and what for, all its waits together: one after the other they do add up. What is left when the usual time and the longer
+/// of the two, the longest wait of all or that thread's, are taken away is the engine's own, the card's or Windows'.
+fn went_to(number: u64, took: Duration, usual: Duration, longest: &[Duration; KINDS], of: &Sums, most: Option<&(String, Sums)>) -> String {
+    /// A thread that waited less in all is not worth a word, and no more kinds of its waits are named.
+    const LEAST: Duration = Duration::from_millis(1);
+    const KINDS_NAMED: usize = 3;
     let mut held: Vec<_> = longest.iter().zip(of).zip(NAMES).map(|((&time, &[_, n]), name)| (time, n, name)).filter(|h| h.0 >= LITTLE).collect();
     held.sort_by_key(|h| std::cmp::Reverse(h.0));
-    let left = took.saturating_sub(usual).saturating_sub(held.first().map_or(Duration::ZERO, |h| h.0));
+    let waited = most.map_or(Duration::ZERO, |(_, waited)| Duration::from_nanos(waited.iter().map(|[time, _]| time).sum())).min(took);
+    let left = took.saturating_sub(usual).saturating_sub(held.first().map_or(waited, |h| h.0.max(waited)));
     let mut line = format!("long frame {number}: {:.1} ms, usual {:.1}; the longest of each kind:", ms(took), ms(usual));
     for (time, n, name) in &held {
         let _ = write!(line, " {name} {:.1} ms ({n}),", ms(*time));
     }
     let _ = write!(line, " unexplained {:.1} ms", ms(left));
+    if let Some((who, all)) = most.filter(|_| waited >= LEAST) {
+        let mut kinds: Vec<_> = all.iter().zip(NAMES).map(|(&[time, n], name)| (Duration::from_nanos(time), n, name)).filter(|k| k.0 >= LITTLE).collect();
+        kinds.sort_by_key(|k| std::cmp::Reverse(k.0));
+        let kinds: Vec<_> = kinds.iter().take(KINDS_NAMED).map(|(time, n, name)| format!("{name} {:.1} ms ({n})", ms(*time))).collect();
+        let times: u64 = all.iter().map(|[_, n]| n).sum();
+        let _ = write!(line, "; waited most: thread {who}, {:.1} ms in {times} waits: {}", ms(waited), kinds.join(", "));
+    }
     line
 }
 
@@ -442,6 +523,30 @@ fn ms(time: Duration) -> f64 {
 mod tests {
     use super::*;
 
+    /// Whoever finds out that something is used no more does not let it go himself.
+    #[test]
+    fn what_goes_back_goes_on_a_thread_of_its_own() {
+        struct Heap(mpsc::Sender<std::thread::ThreadId>);
+        impl Drop for Heap {
+            fn drop(&mut self) {
+                self.0.send(std::thread::current().id()).unwrap();
+            }
+        }
+        let (gone, by) = mpsc::channel();
+        let sum = || SPENT[On::Freeing as usize][1].load(Relaxed);
+        let before = sum();
+        goes_beside(vec![Heap(gone.clone()), Heap(gone)]);
+        let by = [(); 2].map(|()| by.recv_timeout(Duration::from_secs(20)).expect("it goes"));
+        assert_eq!(by[0], by[1]);
+        assert_ne!(by[0], std::thread::current().id());
+        // (Counted right behind.)
+        let since = Instant::now();
+        while sum() == before {
+            assert!(since.elapsed() < Duration::from_secs(20), "it is in the sum of all threads");
+            std::thread::yield_now();
+        }
+    }
+
     #[test]
     fn a_long_call_into_the_driver_is_told_of_once_somebody_asks() {
         let sum = || SPENT[On::Driver as usize].each_ref().map(|n| n.load(Relaxed));
@@ -472,7 +577,7 @@ mod tests {
         assert_eq!(worst.line(began + ms(29_000)), None);
         assert_eq!(worst.line(began + ms(30_000)).as_deref(), Some(line), "and once more, with nothing new");
         worst.add(ms(400), &"x".repeat(2000));
-        assert!(worst.line(began + ms(60_000)).is_some_and(|line| line.contains("longest: xxx") && line.len() < 600));
+        assert!(worst.line(began + ms(60_000)).is_some_and(|line| line.contains("longest: xxx") && line.len() < 800));
     }
 
     #[test]
@@ -482,21 +587,21 @@ mod tests {
         let mut slow = Slow::default();
         slow.frame(1, ms(500), Duration::ZERO);
         assert!(slow.told().is_empty(), "nobody knows yet what is usual");
-        spent(On::Programs, ms(7));
+        noted(On::Programs, ms(7));
         slow.frame(2, ms(17), ms(16));
         assert!(slow.told().is_empty(), "a usual frame");
         // What was spent in the usual one is not the next one's.
-        spent(On::Programs, ms(20));
-        spent(On::Programs, ms(5));
-        spent(On::Pages, Duration::from_micros(40));
+        noted(On::Programs, ms(20));
+        noted(On::Programs, ms(5));
+        noted(On::Pages, Duration::from_micros(40));
         slow.frame(3, ms(48), ms(16));
         slow.frame(4, ms(70), ms(16));
         // One that is felt has a line at once, with the longest of each kind and not the sum. (Others' tests may add to what is unexplained here.)
-        spent(On::Compiled, ms(300));
-        spent(On::Compiled, ms(290));
+        noted(On::Compiled, ms(300));
+        noted(On::Compiled, ms(290));
         let line = slow.frame(5, ms(340), ms(16)).expect("a line");
         assert!(line.starts_with("long frame 5: 340.0 ms, usual 16.0; the longest of each kind: compiling programs 300.0 ms (2),"), "{line}");
-        assert!(line.ends_with(" unexplained 24.0 ms"), "{line}");
+        assert!(line.contains(" unexplained 24.0 ms"), "{line}");
         assert!(slow.frame(6, ms(45), ms(16)).is_none(), "long, but not felt");
         slow.longest.retain(|l| l.number < 5);
         let told = slow.told();
@@ -511,6 +616,43 @@ mod tests {
         let told = slow.told();
         assert_eq!(told.len(), TOLD);
         assert!(told[0].starts_with("frame 18 ") && told[TOLD - 1].starts_with("frame 15 "));
+    }
+
+    /// The line of a frame of 200 ms where 16.7 are usual, whose longest waits were these and which has one thread that waited so long, so often.
+    fn line_of(longest: &[(On, f64)], thread: Option<&[(On, f64, u64)]>) -> String {
+        let time = |ms: f64| Duration::from_secs_f64(ms / 1000.0);
+        let (mut each, mut of, mut waited) = ([Duration::ZERO; KINDS], Sums::default(), Sums::default());
+        for &(on, ms) in longest {
+            (each[on as usize], of[on as usize]) = (time(ms), [time(ms).as_nanos() as u64, 1]);
+        }
+        for &(on, ms, n) in thread.into_iter().flatten() {
+            waited[on as usize] = [time(ms).as_nanos() as u64, n];
+            of[on as usize][1] = n;
+        }
+        went_to(7, time(200.0), time(16.7), &each, &of, thread.map(|_| ("12 (engine: records lists)".to_owned(), waited)).as_ref())
+    }
+
+    #[test]
+    fn many_short_waits_of_one_thread_have_a_name() {
+        let line = line_of(&[(On::Programs, 10.3), (On::Buffers, 0.5)], Some(&[(On::Programs, 177.0, 64), (On::Buffers, 1.6, 6)]));
+        assert_eq!(
+            line,
+            "long frame 7: 200.0 ms, usual 16.7; the longest of each kind: waiting for graphics programs 10.3 ms (64), buffers 0.5 ms (6), unexplained 4.7 ms; \
+             waited most: thread 12 (engine: records lists), 178.6 ms in 70 waits: waiting for graphics programs 177.0 ms (64), buffers 1.6 ms (6)"
+        );
+    }
+
+    #[test]
+    fn what_is_unexplained_stays_so() {
+        assert_eq!(line_of(&[], None), "long frame 7: 200.0 ms, usual 16.7; the longest of each kind: unexplained 183.3 ms");
+        // A thread that hardly waited is not worth a word.
+        assert_eq!(line_of(&[], Some(&[(On::Buffers, 0.7, 90)])), "long frame 7: 200.0 ms, usual 16.7; the longest of each kind: unexplained 182.6 ms");
+        // The longest wait of all may be another thread's, and longer than all of this one's together.
+        let line = line_of(&[(On::Card, 100.0)], Some(&[(On::Textures, 20.0, 2)]));
+        assert!(line.contains(" unexplained 83.3 ms; waited most: thread 12 (engine: records lists), 20.0 ms in 2 waits: waiting for textures 20.0 ms (2)"), "{line}");
+        // Nobody waited longer than the frame took, and no more than three kinds are named.
+        let line = line_of(&[], Some(&[(On::Lists, 100.0, 1), (On::Card, 90.0, 1), (On::Buffers, 80.0, 1), (On::Screen, 70.0, 1)]));
+        assert!(line.contains(" unexplained 0.0 ms; ") && line.contains(", 200.0 ms in 4 waits: ") && line.ends_with(" 80.0 ms (1)"), "{line}");
     }
 
     /// One thread has it for so long, and another waits for it meanwhile. The lines of the code they lock it at, how long the other stood there at the most,

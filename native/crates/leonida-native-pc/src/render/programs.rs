@@ -25,6 +25,12 @@ const NAMED: usize = 3;
 /// After so many turns what was drawn with in them is written down ([`Drawn::lately`]).
 const LATELY: u32 = 120;
 
+/// Waits up to `most` with `wait`, which says whether the state is there: whether it is by then. One that `failed` never will be, and nobody waits on for
+/// it. (What the driver compiles behind the game is not held back meanwhile: [`super::driver_aside`].)
+fn comes(most: Duration, wait: impl Fn(Duration) -> bool, failed: impl Fn() -> bool) -> bool {
+    super::driver_aside::while_waiting(most, |most| wait(most) || failed()) && !failed()
+}
+
 /// What the engine's object stands for.
 pub(crate) struct Program {
     of: Pipeline,
@@ -342,9 +348,9 @@ impl Programs {
             return None;
         }
         let began = Instant::now();
-        let there = !self.wait.is_zero() && made.wait(self.wait).is_some();
+        let there = !self.wait.is_zero() && comes(self.wait, |most| made.wait(most).is_some(), || made.failed().is_some());
         self.counts.waited_us.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-        slow::spent(On::Programs, began.elapsed());
+        slow::spent(On::Programs, began);
         if !there {
             // (Whoever asks only once would else never hear why.)
             made.failed().inspect(|why| self.say(why));
@@ -386,7 +392,7 @@ impl Programs {
         format!(
             "pipelines: {} objects of the engine's ({} not understood), {} made in {:.0} ms of threads (longest {:.0} ms), {} of them from disk in {:.0} ms, {} gone again ({} \
              may stay), {} waiting, {} failed; \
-             {} draws left out until theirs is there, {} for good{on_purpose}; waited {} ms, {} of them were being made ahead; {} root signatures; {}; {} drawn with so far, in all runs{}{never}",
+             {} draws left out until theirs is there, {} for good{on_purpose}; waited {} ms, {} of them were being made ahead, {}; {} root signatures; {}; {} drawn with so far, in all runs{}{never}",
             n(&c.objects),
             n(&c.unknown),
             s.made,
@@ -402,6 +408,7 @@ impl Programs {
             n(&c.without),
             n(&c.waited_us) / 1000,
             s.raised,
+            super::driver_aside::line(),
             s.signatures,
             self.pipelines.kept(),
             self.drawn.as_ref().map_or(0, Drawn::len),
@@ -413,6 +420,26 @@ impl Programs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A draw that waits is known to whoever keeps the driver's threads aside, and one whose program was refused does not go on waiting.
+    #[test]
+    fn a_draw_waits_where_the_drivers_threads_are_let_go() {
+        let long = Duration::from_secs(20);
+        let (began, asked) = (Instant::now(), std::cell::Cell::new(0));
+        let wait = |most: Duration| {
+            asked.set(asked.get() + 1);
+            std::thread::sleep(most.min(Duration::from_millis(5)));
+            asked.get() == 3
+        };
+        assert!(comes(long, wait, || false) && asked.get() == 3);
+        assert!(super::super::driver_aside::line().contains(" waited longer than 4 ms, and "), "{}", super::super::driver_aside::line());
+        // Refused before, and refused while it waits.
+        assert!(!comes(long, |_| false, || true));
+        asked.set(0);
+        assert!(!comes(long, |_| { asked.set(asked.get() + 1); false }, || asked.get() > 1) && asked.get() == 2);
+        assert!(!comes(Duration::from_millis(30), |most| { std::thread::sleep(most); false }, || false), "it is not there in time");
+        assert!(began.elapsed() < long / 2);
+    }
 
     /// The draws of two mesh programs wait on an RX 7000 alone: all of the plants', and of the cables' shadows the first eight of a list, then one in eight.
     #[test]

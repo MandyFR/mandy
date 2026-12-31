@@ -259,7 +259,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         let frames = r.clone();
         super::left::watch(Box::new(move |when| of.through(when)), Box::new(move || frames.ends.all()));
         let turns = move || {
-            let (mut driver_last, mut put_aside) = (None, Vec::new());
+            let mut driver_last = None;
             for turn in 0u64.. {
                 for _ in 0..10 {
                     std::thread::sleep(TURN / 10);
@@ -267,7 +267,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 }
                 if turn.is_multiple_of(5) {
                     driver::look(&mut driver_last);
-                    driver::put_aside(&mut put_aside);
+                    driver::put_aside();
                 }
                 learning.turn(turn);
                 // SAFETY: a draw has a pipeline in its list, or is through with it, within microseconds; or the title stands still for good.

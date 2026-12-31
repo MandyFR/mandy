@@ -129,7 +129,7 @@ impl Word {
             late = unsafe { WaitOnAddress(self.value.as_ptr().cast(), (&raw const now).cast(), 8, Some(ASLEEP)) }.is_err();
         }
         SLEPT.fetch_add(since.elapsed().as_micros() as u64, Relaxed);
-        slow::spent(On::Card, since.elapsed());
+        slow::spent(On::Card, since);
         over(if late { 3 } else { 2 });
     }
 
@@ -482,7 +482,7 @@ impl Submission {
         labels::went("called", which, began.elapsed().as_micros() as u64, sent as u64);
         self.counts.calls[which].fetch_add(1, Relaxed);
         self.counts.microseconds.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-        slow::spent(On::Lists, began.elapsed());
+        slow::spent(On::Lists, began);
     }
 
     /// Which list of what goes out runs on the queue beside, and while which: the first of those, its own place, and behind the last of them.
