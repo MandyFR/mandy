@@ -89,14 +89,16 @@ pub fn install(blake3_hex: &str, base: usize) {
 mod tests {
     use super::*;
 
-    /// Two threads at the same wheels, over and over: one ends the object, once.
+    /// Two threads at the same wheels, over and over: one ends the object, once. What goes wrong is counted and told at the end: a thread that stopped in the
+    /// middle would leave the other waiting for good. And whatever keeps them, the test is over after [`LONGEST`].
     #[test]
     fn of_two_threads_one_ends_the_object() {
         const TIMES: usize = 2000;
+        const LONGEST: std::time::Duration = std::time::Duration::from_secs(30);
         static ENDED: AtomicUsize = AtomicUsize::new(0);
         unsafe extern "system" fn end(_: usize, with_memory: u32) -> usize {
-            assert_eq!(with_memory, 1);
-            ENDED.fetch_add(1, Ordering::Relaxed)
+            // (Without its memory counts as many.)
+            ENDED.fetch_add(if with_memory == 1 { 1 } else { 100 }, Ordering::Relaxed)
         }
         /// The title's own as it is: it ends what it finds, and then says that there is none.
         unsafe extern "system" fn title(wheels: usize) {
@@ -105,34 +107,42 @@ mod tests {
                 let touched = &*((wheels + TOUCHED) as *const AtomicUsize);
                 let object = touched.load(Ordering::Relaxed);
                 if object != 0 {
+                    std::hint::spin_loop();
                     std::mem::transmute::<usize, End>(*((*(object as *const usize) + 8) as *const usize))(object, 1);
                 }
                 touched.store(0, Ordering::Relaxed);
             }
         }
         ORIGINAL.store(title as *const () as usize, Ordering::Release);
-        let table = [0, end as *const () as usize];
-        let object = [table.as_ptr() as usize];
-        let wheels: [AtomicUsize; 0x20] = std::array::from_fn(|_| AtomicUsize::new(0));
-        let (at, both) = (wheels.as_ptr() as usize, std::sync::Barrier::new(3));
-        std::thread::scope(|s| {
-            for _ in 0..2 {
-                s.spawn(|| {
-                    for _ in 0..TIMES {
-                        both.wait();
-                        // SAFETY: the test's wheels, as long as a vehicle's up to the object.
-                        unsafe { let_go(at) };
-                        both.wait();
+        // (Kept for good: threads that hang may still look at them when the test is over.)
+        let table: &'static [usize; 2] = Box::leak(Box::new([0, end as *const () as usize]));
+        let object: &'static usize = Box::leak(Box::new(table.as_ptr() as usize));
+        let wheels: &'static [AtomicUsize; 0x20] = Box::leak(Box::new(std::array::from_fn(|_| AtomicUsize::new(0))));
+        let both: &'static std::sync::Barrier = Box::leak(Box::new(std::sync::Barrier::new(2)));
+        let (says, hears) = std::sync::mpsc::channel();
+        for first in [true, false] {
+            let says = says.clone();
+            std::thread::spawn(move || {
+                let mut wrong = 0;
+                for _ in 0..TIMES {
+                    if first {
+                        ENDED.store(0, Ordering::Relaxed);
+                        wheels[TOUCHED / 8].store(std::ptr::from_ref(object) as usize, Ordering::Release);
                     }
-                });
-            }
-            for n in 1..=TIMES {
-                wheels[TOUCHED / 8].store(object.as_ptr() as usize, Ordering::Release);
-                both.wait();
-                both.wait();
-                assert_eq!((ENDED.load(Ordering::Relaxed), wheels[TOUCHED / 8].load(Ordering::Acquire)), (n, 0));
-            }
-        });
+                    both.wait();
+                    // SAFETY: the test's wheels, as long as a vehicle's up to the object.
+                    unsafe { let_go(wheels.as_ptr() as usize) };
+                    both.wait();
+                    if first {
+                        wrong += u32::from((ENDED.load(Ordering::Relaxed), wheels[TOUCHED / 8].load(Ordering::Acquire)) != (1, 0));
+                    }
+                }
+                let _ = says.send(wrong);
+            });
+        }
+        let until = std::time::Instant::now() + LONGEST;
+        let wrong: u32 = (0..2).map(|_| hears.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).expect("both threads come to their end")).sum();
+        assert_eq!(wrong, 0, "of {TIMES} times, those the object was not ended once");
     }
 
     /// With the player's own copy at `LEONIDA_GAME_DIR`; skipped without. It is only read.
