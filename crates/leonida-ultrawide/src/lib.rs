@@ -61,6 +61,11 @@ pub fn is_wide((w, h): (u32, u32)) -> bool {
     h != 0 && u64::from(w) * 90 > u64::from(h) * 176
 }
 
+/// A size taller than 16:9, as 16:10. Nobody has seen the title with these changes there: it gets one of its own, between bars.
+pub fn is_tall((w, h): (u32, u32)) -> bool {
+    u64::from(w) * 9 < u64::from(h) * 16
+}
+
 /// Whether the changes take this size at all.
 fn takes(res: (u32, u32)) -> bool {
     (640..=7680).contains(&res.0)
@@ -120,7 +125,7 @@ pub fn way(res: (u32, u32), on: bool, centred: bool) -> Way {
         Way::Listed
     } else if (centred || !on) && CENTRED_SIZES.contains(&res) {
         Way::Centred
-    } else if on && takes(res) {
+    } else if on && takes(res) && !is_tall(res) {
         Way::Whole
     } else {
         Way::No

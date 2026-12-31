@@ -857,15 +857,20 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
             c("5120x2160", size(5120, 2160)),
+            c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
             c("5120x1440", size(5120, 1440)),
             c("3840x1600", size(3840, 1600)),
             c("3440x1440", size(3440, 1440)),
             c("3840x1080", size(3840, 1080)),
+            c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
             c("2560x1080", size(2560, 1080)),
+            c("1920x1200", size(1920, 1200)),
             c("1920x1080", size(1920, 1080)),
+            c("1680x1050", size(1680, 1050)),
             c("1664x936", size(1664, 936)),
+            c("1280x800", size(1280, 800)),
             c("1280x720", size(1280, 720)),
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
@@ -1873,7 +1878,7 @@ mod auto_output_tests {
     }
 
     #[test]
-    fn every_size_offered_is_the_titles_or_a_wide_one() {
+    fn every_size_offered_is_the_titles_a_wide_or_a_16_10_one() {
         use super::{SETTINGS, TITLE_SIZES, listed_within, size_of, title_lists};
         let choices = SETTINGS.iter().find(|s| s.key == "resolution").unwrap().choices;
         let sizes: Vec<(u32, u32)> = choices.iter().map(|c| size_of(c.value)).collect();
@@ -1881,11 +1886,13 @@ mod auto_output_tests {
         assert!(TITLE_SIZES.iter().all(|s| sizes.contains(s)));
         for (c, (w, h)) in choices.iter().zip(sizes) {
             assert_eq!(c.text, format!("{w}x{h}"));
-            assert!(title_lists(w, h) || w * 9 > h * 16, "{}", c.text);
+            // (16:10: the native engine's; this one gives the title the largest of its own that fits, between bars.)
+            assert!(title_lists(w, h) || w * 9 > h * 16 || w * 10 == h * 16, "{}", c.text);
             assert!(title_lists(listed_within(w, h).0, listed_within(w, h).1));
         }
         assert_eq!(listed_within(3440, 1440), (2560, 1440));
         assert_eq!(listed_within(2560, 1080), (1920, 1080));
+        assert_eq!([(3840, 2400), (2560, 1600), (1920, 1200), (1280, 800)].map(|(w, h)| listed_within(w, h)), [(3840, 2160), (2560, 1440), (1920, 1080), (1280, 720)]);
         assert_eq!(listed_within(640, 480), (1280, 720));
     }
 
