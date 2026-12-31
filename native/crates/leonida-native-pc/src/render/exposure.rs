@@ -1,10 +1,14 @@
 //! How bright DLSS is to take the picture. NVIDIA's library can find that by itself, as the engine asks of its own upscaler. At night it then takes the picture
 //! for so much brighter that model K keeps a surface's black samples instead of averaging them with its lit ones: dark specks on roads under headlights. A
 //! number that is always the same is no better. 8 is right at night (at 1 whoever runs there leaves copies of themselves behind); by day 8 makes stairs of
-//! cables and dark specks around cars, where 1 is right.
+//! cables and dark specks around cars, where 1 is better.
 //!
-//! So it is found here: a small program looks at the light of the engine's picture (`shaders/exposure.hlsl`) and writes a number between those two into a
-//! texture of one texel, which the library gets in place of its own. It follows the light within a second, and at once after a cut.
+//! And 1 is still too much for most of a day: a picture sixteen times as bright as white is all glare to model K, and what is thin and dark or moves over a
+//! bright sky leaves dark specks in it (drops of rain, cables). So the number goes on below 1 as the light goes on above [`LIGHTS`]' day, twice the light
+//! for half the number, which is about what the library finds for a day by itself.
+//!
+//! So it is found here: a small program looks at the light of the engine's picture (`shaders/exposure_by_day.hlsl`) and writes that number into a
+//! texture of one texel, which the library gets in place of its own. It follows the light within a second or two, and at once after a cut.
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -14,11 +18,13 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::passes::{Is, Pass, Seen, texture, turn};
 use super::sheet::buffer;
 
-const CODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/exposure.dxil"));
+const CODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/exposure_by_day.dxil"));
 /// The logarithms (base 2) of the light at which it is day, and night.
 const LIGHTS: [f32; 2] = [-3.0, -7.0];
 /// The largest number, a logarithm: 8.
 const MOST: f32 = 3.0;
+/// The smallest number, a logarithm: a picture a thousand times brighter than the first of day.
+const LEAST: f32 = -10.0;
 /// How long it takes to follow the light for the most part.
 const FOLLOWS: f32 = 0.35;
 /// Longer ago than this, what was there before says nothing any more.
@@ -71,9 +77,19 @@ fn lights() -> [f32; 2] {
     })
 }
 
+/// `LEONIDA_NATIVE_DLSS_EXPOSURE_BY_DAY=0`: 1 for the whole of a day, as before 2.2.6.
+fn least() -> f32 {
+    #[cfg(test)]
+    if let Some(least) = tests::LEAST_HERE.get() {
+        return least;
+    }
+    static READ: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *READ.get_or_init(|| if std::env::var("LEONIDA_NATIVE_DLSS_EXPOSURE_BY_DAY").is_ok_and(|v| v.trim() == "0") { 0.0 } else { LEAST })
+}
+
 impl Kept {
     fn new(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7) -> Result<Kept, String> {
-        let pass = Pass::with_buffers(device, CODE, 7, 1, 1, [0, 1])?;
+        let pass = Pass::with_buffers(device, CODE, 8, 1, 1, [0, 1])?;
         let texel = texture(device, [1, 1], DXGI_FORMAT_R32_FLOAT)?;
         let (words, back) = (buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT)?, buffer(device, 256, D3D12_HEAP_TYPE_READBACK)?);
         turn(list, &texel, Is::Home, Is::Home);
@@ -115,7 +131,7 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, p
     let since = kept.last.replace(now).map(|last| now - last).filter(|since| !reset && *since <= GAP);
     let [day, night] = lights();
     let before = if before.is_finite() && before > 0.0 { before } else { 1.0 };
-    let numbers = [before, day, night, MOST, since.map_or(1.0, |since| weight(since.as_secs_f32()))];
+    let numbers = [before, day, night, MOST, since.map_or(1.0, |since| weight(since.as_secs_f32())), least()];
     let words: Vec<u32> = size.into_iter().chain(numbers.map(f32::to_bits)).collect();
     turn(list, &kept.texel, Is::Home, Is::Written);
     // SAFETY: a plain question.
@@ -147,7 +163,7 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, p
         && kept.said.is_none_or(|said| now - said >= SAYS)
         && let Some([light, number]) = kept.read(kept.pictures % BACK)
     {
-        tracing::info!("PC renderer: DLSS takes the picture to be {number:.2} times as bright: its light is 2^{light:.2}, the engine multiplied it by {before} ({day} and more: a day, 1; {night} and less: a night, 8)");
+        tracing::info!("PC renderer: DLSS takes the picture to be 2^{:.2} times as bright: its light is 2^{light:.2}, the engine multiplied it by {before} ({day}: the first of day, 1, and less above it; {night} and less: a night, 8)", number.log2());
         kept.said = Some(now);
     }
     Some(kept.texel.clone())
