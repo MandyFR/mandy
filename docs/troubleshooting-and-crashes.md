@@ -168,7 +168,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 ### `+0x3de5cea` or `+0x3de39f1` — Crashes in a Mission's Script
 - **Seen on:** any card, with `0xC0000005`. `+0x3de5cea` reads `0x0`; `+0x3de39f1` reads `0x8`, once before the world was there.
 - **Exact Cause:** The game's script interpreter calls a method of an object that is gone, or reads an entry of a list that is not there, and looks for neither.
-- **Fix:** Since Leonida 2.2.1 the script gets 0 for an answer, "no", and goes its own way for that (`LEONIDA_SCRIPT_GUARD`, on). `play.log` says `answered 0 for a call on an object that is gone N times`, with the script. A call whose answer the script does not look at next still ends the game: send us the report.
+- **Fix:** Since Leonida 2.2.1 the script gets 0 for an answer, "no", and goes its own way for that (`LEONIDA_SCRIPT_GUARD`, on). `play.log` says `answered 0 for a call on an object that is gone N times`, with the script. Where the script's next steps do not show how many answers the call has, it still ends the game, and the report says which steps they are (`the script goes on with step ...`): send it to us.
 
 ### `+0x2279daa` — Crashes Minutes Into Play at a Scripted Streaming Wait
 - **Seen on:** 6 GB and 8 GB cards with the streaming budget set well below the title's own.
