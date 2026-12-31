@@ -96,7 +96,7 @@ describe('preview scenarios hold launch values the real configuration accepts', 
       const launch = scenarios[name].bootstrap.config.launch
       for (const row of rows) {
         if (row.source.kind !== 'launch') continue
-        const value = String(launch[row.source.key])
+        const value = String(launch[row.source.key] ?? '')
         if (!row.options?.some((option) => option.value === value)) stray.push(`${name}: ${row.id} = ${value}`)
       }
     }
