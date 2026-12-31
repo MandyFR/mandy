@@ -524,6 +524,15 @@ pub(crate) fn nearer_wins(p: &Pending) -> bool {
     })
 }
 
+/// [`nearer_wins`] the other way round: the farther pixel wins.
+pub(crate) fn farther_wins(p: &Pending) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_COMPARISON_FUNC_GREATER, D3D12_COMPARISON_FUNC_GREATER_EQUAL};
+    p.graphics_state().is_some_and(|g| {
+        g.depth.DepthEnable.as_bool()
+            && matches!(g.depth.DepthFunc, D3D12_COMPARISON_FUNC_GREATER | D3D12_COMPARISON_FUNC_GREATER_EQUAL)
+    })
+}
+
 /// Whether the pixel program in `container` draws decorations onto a character's skin or clothes, by the
 /// name the title's compiler left in it: 322 of its programs are `PS_BakeDecorations_*` and 17
 /// `PS_DecorationBlend_*`, over its two consoles, and which of them a player's characters need shows only
@@ -3071,9 +3080,20 @@ pub(crate) fn refused_for_a_list(key: &str) -> Arc<Pending> {
 #[cfg(test)]
 pub(crate) fn refused_with_a_depth_test(key: &str, nearer: bool) -> Arc<Pending> {
     use windows::Win32::Graphics::Direct3D12::{D3D12_COMPARISON_FUNC_ALWAYS, D3D12_COMPARISON_FUNC_LESS_EQUAL};
+    refused_with_the_test(key, if nearer { D3D12_COMPARISON_FUNC_LESS_EQUAL } else { D3D12_COMPARISON_FUNC_ALWAYS })
+}
+
+/// [`refused_with_a_depth_test`] whose depth test the farther pixel passes.
+#[cfg(test)]
+pub(crate) fn refused_keeping_the_farther(key: &str) -> Arc<Pending> {
+    refused_with_the_test(key, windows::Win32::Graphics::Direct3D12::D3D12_COMPARISON_FUNC_GREATER_EQUAL)
+}
+
+#[cfg(test)]
+fn refused_with_the_test(key: &str, test: windows::Win32::Graphics::Direct3D12::D3D12_COMPARISON_FUNC) -> Arc<Pending> {
     let mut g = GraphicsState::default();
     g.depth.DepthEnable = true.into();
-    g.depth.DepthFunc = if nearer { D3D12_COMPARISON_FUNC_LESS_EQUAL } else { D3D12_COMPARISON_FUNC_ALWAYS };
+    g.depth.DepthFunc = test;
     refused_with(key, Some(Arc::new(g)))
 }
 
@@ -6014,6 +6034,20 @@ mod tests {
         assert!(!of(true, D3D12_COMPARISON_FUNC_ALWAYS) && !of(true, D3D12_COMPARISON_FUNC_GREATER_EQUAL));
         assert!(!of(false, D3D12_COMPARISON_FUNC_LESS), "no depth test");
         assert!(!nearer_wins(&Pending::new(Vec::new(), None)), "a pipeline of no graphics state");
+    }
+
+    #[test]
+    fn the_farther_pixel_wins_with_greater_or_greater_equal_and_a_depth_test() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let of = |test: bool, func| {
+            let mut g = state(test, true, 0);
+            g.depth.DepthFunc = func;
+            farther_wins(&graphics("p", g))
+        };
+        assert!(of(true, D3D12_COMPARISON_FUNC_GREATER) && of(true, D3D12_COMPARISON_FUNC_GREATER_EQUAL));
+        assert!(!of(true, D3D12_COMPARISON_FUNC_ALWAYS) && !of(true, D3D12_COMPARISON_FUNC_LESS_EQUAL));
+        assert!(!of(false, D3D12_COMPARISON_FUNC_GREATER_EQUAL), "no depth test");
+        assert!(!farther_wins(&Pending::new(Vec::new(), None)), "a pipeline of no graphics state");
     }
 
     /// Depth-tested geometry is drawn into colour targets it writes, with a depth format; a pass with no colour

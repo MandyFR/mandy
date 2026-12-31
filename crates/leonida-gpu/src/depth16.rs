@@ -74,6 +74,9 @@ fn bias_32(bias: i32) -> i32 {
 }
 
 #[cfg(test)]
+mod device_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -3839,6 +3839,48 @@ mod pix_table_tests {
         }
     }
 
+    /// A long list is cut between a dispatch that writes what a draw is to do and that draw. The title's wait between the
+    /// two is put off until the next command, and the cut comes ahead of that one: it stands whole at the end of the first
+    /// part, behind the dispatch, and the second part begins behind it. (The wait is put off here by hand, not read from a
+    /// barrier call of the title's. In a process of its own, whose host is the software
+    /// card: what the title set so far is set on the second part, which asks for the host.)
+    #[test]
+    fn a_wait_put_off_stands_whole_ahead_of_a_cut() {
+        const CHILD: &str = "LEONIDA_TEST_CUT_WAIT";
+        if crate::cardwrite::tests::software_adapter().is_none() {
+            return;
+        }
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "list::pix_table_tests::a_wait_put_off_stands_whole_ahead_of_a_cut", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && said.contains("whole and once"), "{said}");
+            return;
+        }
+        crate::host::ON_SOFTWARE.store(true, std::sync::atomic::Ordering::Relaxed);
+        let ((host, first), (part, second)) = (mock_host_list(), mock_host_list());
+        let mut list = test_list(host);
+        let this: This = std::ptr::from_mut::<List>(&mut *list).cast();
+        let host = list.host.as_ref().unwrap();
+        // (What tells a list with work from one of state alone.)
+        host.defer(|| {});
+        // SAFETY: an open list of the test's, which only writes down what it is given.
+        unsafe { host.list.Dispatch(4, 1, 1) };
+        let wait = crate::barriers::owe_an_indirect_call_its_wait(host);
+        let ops = |log: &crate::host::pix_test_support::MockListLog| log.ops.lock().unwrap().clone();
+        assert_eq!(ops(&first), [MockListPixOp::Dispatch([4, 1, 1])], "put off");
+
+        cut_long_with(this, DRAW, 0, DRAW, || Some(part));
+        assert_eq!(list.earlier.len(), 1);
+        assert_eq!(ops(&first), [MockListPixOp::Dispatch([4, 1, 1]), MockListPixOp::Barrier(vec![wait]), MockListPixOp::Close]);
+        assert!(!ops(&second).iter().any(|op| matches!(op, MockListPixOp::Barrier(_))), "not once more: {:?}", ops(&second));
+        first.assert_no_failures();
+        eprintln!("whole and once");
+    }
+
     #[test]
     fn lists_are_cut_on_an_arc_of_the_b_series_and_on_no_other_card_unless_asked() {
         let card = crate::arc::of_ids;

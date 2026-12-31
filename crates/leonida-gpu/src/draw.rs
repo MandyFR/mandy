@@ -3918,9 +3918,9 @@ impl State {
         }
     }
 
-    /// With `LEONIDA_LAMP_SHADOW_MAPS=0`: whether the draw about to be recorded goes into a lamp's shadow map. It is left
-    /// out then, and the view it would have drawn into cleared to what says that nothing is in the way, once for each
-    /// time the title sets it (`crate::lamp_maps`).
+    /// With `LEONIDA_LAMP_SHADOW_MAPS=0`: whether the draw about to be recorded goes into a lamp's shadow map; with
+    /// `LEONIDA_SHADOW_MAPS=0`, into any light's. It is left out then, and the view it would have drawn into cleared to
+    /// what says that nothing is in the way, once for each time the title sets it (`crate::lamp_maps`).
     #[inline]
     fn into_a_lamps_map(&mut self, list: &HostList) -> bool {
         crate::lamp_maps::left_out() && self.lamps_map_left(list)
@@ -3931,7 +3931,8 @@ impl State {
         let Some(record) = self.depth_view.filter(|_| self.depth != 0) else { return false };
         let pixel = crate::pipeline::pixel_program(self.pipeline as This);
         let nearer_wins = || crate::pipeline::nearer_wins(self.pipeline as This);
-        if !crate::lamp_maps::takes_draw(record.resource, self.targets.len(), nearer_wins, pixel) {
+        let farther_wins = || crate::pipeline::farther_wins(self.pipeline as This);
+        if !crate::lamp_maps::takes_draw(record.resource, self.targets.len(), nearer_wins, farther_wins, pixel) {
             return false;
         }
         if !self.lamps_lit
