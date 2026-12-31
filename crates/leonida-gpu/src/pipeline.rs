@@ -1068,6 +1068,20 @@ pub(crate) fn title_pipeline_of_a_pixel_program_for_test(key: &str, hash: &str, 
     depth_tested_title_pipeline_for_test(key, vec![pixel], nearer_wins)
 }
 
+/// Leonida (tests): the depth format on the host of a pipeline the title creates with its format `title`, as the game
+/// reads that creation.
+#[cfg(test)]
+pub(crate) fn depth_format_for_test(title: u32) -> u32 {
+    /// A subobject of a stream: its type, then its data.
+    #[repr(C)]
+    struct Sub(u32, u32);
+    let depth = Sub(16, title);
+    let mut g = host::GraphicsState::default();
+    // SAFETY: a whole subobject of this type.
+    assert!(unsafe { g.read(16, (&raw const depth).cast()) });
+    g.depth_format.0 as u32
+}
+
 /// [`title_pipeline_of_a_pixel_program_for_test`] with no pixel program.
 #[cfg(test)]
 pub(crate) fn title_pipeline_without_a_pixel_program_for_test(key: &str, nearer_wins: bool) -> This {
