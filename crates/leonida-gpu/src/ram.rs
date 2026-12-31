@@ -89,7 +89,7 @@ fn process() -> (u64, u64) {
     let mut p = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
     // SAFETY: our own process and a sized structure the call fills in.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut p, p.cb) };
-    (p.WorkingSetSize as u64, p.PagefileUsage as u64)
+    (p.WorkingSetSize as u64, crate::page_file::used(p.PagefileUsage as u64))
 }
 
 /// Where memory given back came from. (The driver's cache has no count: which of
