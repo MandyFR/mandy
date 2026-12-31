@@ -407,6 +407,8 @@ const UNTRACED_RAYS: [u64; 11] = [
 /// first of them, `0x4a91_3b36_d8c4_f41d` by its code, has that since the pack's first number.
 const GATHERED: [u64; 3] = [0x0ffd_3b91_1e35_e7d0, 0x6547_aeee_f562_cc81, 0xcdaa_46da_629c_a631];
 
+/// The light of the lamps on the picture, which is ours on NVIDIA's cards since number 7 (`alone` in its `.tabled` file). The other cards' is as it was.
+const LAMPS: u64 = 0x48e7_4d16_cbfa_45e3;
 /// The concrete of the bridges, which reads its normal maps through the twin of a sampler since number 7 (`by_hash/code.rs`).
 const CONCRETE: u64 = 0xd4f7_cbbb_f181_e452;
 
@@ -427,7 +429,7 @@ const CHANGED: &[(u32, fn(u64) -> bool)] = &[
     }),
     // (On NVIDIA's cards those that work out places in the heap of views, too: told from the program, [`names_views`].)
     // (And ours that says which pixels get a ray of the reflections: ours are put into every new pack as this version has them.)
-    (7, |h| h == CONCRETE || GATHERED.contains(&h) || emit::loads_moved(h)),
+    (7, |h| h == CONCRETE || h == LAMPS || GATHERED.contains(&h) || emit::loads_moved(h)),
 ];
 
 /// Whether what changed since number `since` is known: every number behind it is in [`CHANGED`], and it is none of a later version.
@@ -587,6 +589,13 @@ fn form(hash: u64, container: &[u8], raw: bool, behind_mesh: bool) -> Vec<Result
             let own = ours::of(hash, native.stage).filter(|_| stage != Stage::Quad);
             let of_raw = own.filter(|_| raw).map(|own| own.raw().ok_or("ours has no raw form")).transpose()?;
             match of_raw.as_ref().or(own) {
+                Some(own) if own.alone() => {
+                    let usual = translated(false, true)?;
+                    match own.put_into_registers(usual.clone()) {
+                        Ok(host) => finish(host, &[], true),
+                        Err(_) => finish(usual, &[], false),
+                    }
+                }
                 Some(own) => {
                     let (host, structures) = put_own(
                         own,
@@ -1738,6 +1747,17 @@ mod tests {
     fn each_of_ours_that_traces_has_a_form_that_does_not() {
         let (tracing, fit) = ours::tracing();
         assert!(tracing == 64 && fit, "{tracing} trace");
+    }
+
+    /// The lamps' light on the picture was written for the registers of NVIDIA's cards: no other card's pack has it, and none of its forms is another.
+    #[test]
+    fn a_program_with_registers_alone_is_nvidias_alone() {
+        let hash = LAMPS;
+        assert!(ours::has_for(hash, true, false) && !ours::has_for(hash, false, false) && !ours::has_for(hash, false, true));
+        set_card(CARD);
+        assert!(ours::of(hash, HwStage::Ps).expect("the lamps' light").alone());
+        assert!(!ours::of(0xf0c9_1b4d_2578_f5bf, HwStage::Cs).expect("material masks replacement").alone());
+        assert!(emit::without_lean(|| ours::of(hash, HwStage::Ps).is_none()));
     }
 
     #[test]
