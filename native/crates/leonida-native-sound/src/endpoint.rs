@@ -71,7 +71,7 @@ unsafe fn begin_with(engines: Begin, this: *mut c_void, output: *mut c_void, wor
     guard((), || rich_again(named));
     let there = guard(None, || named.and_then(speakers));
     let worn = heard(worn, there);
-    let unsteady = lock(&BREAKS).again(Instant::now());
+    let unsteady = lock(&BREAKS).again(Instant::now(), named.and_then(id_of).as_deref());
     if unsteady && let Some(named) = named {
         // SAFETY: the engine's switch.
         let answer = unsafe { in_stereo(program::stereo_switch(), || begin(output, worn)) };
@@ -83,11 +83,12 @@ unsafe fn begin_with(engines: Begin, this: *mut c_void, output: *mut c_void, wor
             });
             became(this, Now::Plays);
             FAILED.store(0, Relaxed);
-            lock(&BREAKS).began(Instant::now());
+            lock(&BREAKS).began(Instant::now(), id_of(named));
             return answer;
         }
     }
     let mut answer = begin(output, worn);
+    let mut played = None;
     if yes(answer) {
         tracing::info!("sound: plays on the output Windows names (worn on the head: {}, another than before: {})", yes(worn), yes(changed));
         if let Some(named) = named {
@@ -96,17 +97,19 @@ unsafe fn begin_with(engines: Begin, this: *mut c_void, output: *mut c_void, wor
                 tracing::info!("sound: {} (form {:?}, {} spatial formats): {}", output.name(), output.form, output.formats, layout(there, program::layout()));
             });
         }
+        played = named.and_then(id_of);
         became(this, Now::Plays);
     } else if let (true, say) = others_too(FAILED.fetch_add(1, Relaxed)) {
         answer = guard(0, || {
-            let (answer, now) = elsewhere(named, worn, program::stereo_switch(), &begin, say);
+            let (answer, now, began) = elsewhere(named, worn, program::stereo_switch(), &begin, say);
+            played = began;
             became(this, now);
             answer
         });
     }
     if yes(answer) {
         FAILED.store(0, Relaxed);
-        lock(&BREAKS).began(Instant::now());
+        lock(&BREAKS).began(Instant::now(), played);
     }
     answer
 }
@@ -116,28 +119,35 @@ unsafe fn begin_with(engines: Begin, this: *mut c_void, output: *mut c_void, wor
 #[derive(Default)]
 struct Breaks {
     began: Option<Instant>,
+    output: Option<String>,
     in_a_row: u32,
 }
 
-static BREAKS: Mutex<Breaks> = Mutex::new(Breaks { began: None, in_a_row: 0 });
+static BREAKS: Mutex<Breaks> = Mutex::new(Breaks { began: None, output: None, in_a_row: 0 });
 /// So many times in a row, none of which held for so long, are no accident.
 const OFTEN: u32 = 4;
 const HELD: Duration = Duration::from_secs(6);
 
 impl Breaks {
-    /// The engine begins again; whether what it has breaks off all the time.
-    fn again(&mut self, now: Instant) -> bool {
+    /// The engine begins again on `output`; whether what it has breaks off all the time.
+    fn again(&mut self, now: Instant, output: Option<&str>) -> bool {
         match self.began.take() {
             Some(began) if now.duration_since(began) < HELD => self.in_a_row += 1,
             Some(_) => self.in_a_row = 0,
             // (It could not begin meanwhile: that is another matter, [`FAILED`].)
             None => {}
         }
-        self.in_a_row >= OFTEN
+        let same = self.output.as_deref().zip(output).is_none_or(|(was, is)| was.eq_ignore_ascii_case(is));
+        self.in_a_row >= OFTEN && same
     }
 
-    fn began(&mut self, now: Instant) {
+    fn began(&mut self, now: Instant, output: Option<String>) {
+        let other = self.output.as_deref().zip(output.as_deref()).is_some_and(|(was, is)| !was.eq_ignore_ascii_case(is));
+        if other {
+            self.in_a_row = 0;
+        }
         self.began = Some(now);
+        self.output = output;
     }
 }
 
@@ -360,7 +370,7 @@ unsafe fn in_stereo(switch: *mut u8, begin: impl FnOnce() -> u32) -> u32 {
     }
 }
 
-fn elsewhere(named: Option<&IMMDevice>, worn: u32, switch: *mut u8, begin: &dyn Fn(*mut c_void, u32) -> u32, say: bool) -> (u32, Now) {
+fn elsewhere(named: Option<&IMMDevice>, worn: u32, switch: *mut u8, begin: &dyn Fn(*mut c_void, u32) -> u32, say: bool) -> (u32, Now, Option<String>) {
     let mut failed = None;
     if let Some(named) = named {
         let (output, why) = look_at(named);
@@ -374,7 +384,7 @@ fn elsewhere(named: Option<&IMMDevice>, worn: u32, switch: *mut u8, begin: &dyn 
             if yes(answer) {
                 tracing::info!("sound: plays on {} in stereo", output.name());
                 stereo_for(&output);
-                return (answer, Now::Plays);
+                return (answer, Now::Plays, output.id);
             }
         }
         failed = output.id;
@@ -385,7 +395,7 @@ fn elsewhere(named: Option<&IMMDevice>, worn: u32, switch: *mut u8, begin: &dyn 
             if say {
                 tracing::warn!("sound: Windows does not tell which other outputs there are: {e}");
             }
-            return (0, Now::Silent);
+            return (0, Now::Silent, None);
         }
     };
     let outputs: Vec<Output> = devices.iter().map(|device| look_at(device).0).collect();
@@ -404,13 +414,13 @@ fn elsewhere(named: Option<&IMMDevice>, worn: u32, switch: *mut u8, begin: &dyn 
             tracing::info!("sound: plays on {} instead (form {:?}, worn on the head: {})", output.name(), output.form, yes(worn));
             // (Only what is in the way of the right one can go.)
             let right = failed.filter(|_| named.is_some_and(|named| !lets_others(named)));
-            return (answer, right.map_or(Now::Plays, Now::Elsewhere));
+            return (answer, right.map_or(Now::Plays, Now::Elsewhere), output.id.clone());
         }
     }
     if say {
         tracing::error!("sound: none of {} outputs has spatial sound: the game is silent until one has", outputs.len());
     }
-    (0, Now::Silent)
+    (0, Now::Silent, None)
 }
 
 /// The outputs that are there.
@@ -565,13 +575,61 @@ mod tests {
         let start = Instant::now();
         let play = |lasts: &[u64]| {
             let (mut breaks, mut at) = (Breaks::default(), start);
-            assert!(!breaks.again(at), "the first time");
-            breaks.began(at);
-            lasts.iter().map(|&s| (at += Duration::from_secs(s), breaks.again(at), breaks.began(at)).1).collect::<Vec<_>>()
+            assert!(!breaks.again(at, None), "the first time");
+            breaks.began(at, None);
+            lasts.iter().map(|&s| (at += Duration::from_secs(s), breaks.again(at, None), breaks.began(at, None)).1).collect::<Vec<_>>()
         };
         assert_eq!(play(&[2, 2, 2, 2, 2]), [false, false, false, true, true]);
         assert_eq!(play(&[2, 2, 2, 60, 2, 2, 2]), [false; 7], "it held once");
         assert_eq!(play(&[600, 3, 1800, 1]), [false; 4], "headphones that come and go");
+    }
+
+    #[test]
+    fn breaks_of_one_output_are_not_those_of_the_next() {
+        let (mut breaks, mut at) = (Breaks::default(), Instant::now());
+        breaks.began(at, Some("A".into()));
+        let mut step = |id: &str, lasted: u64, began: bool| {
+            at += Duration::from_secs(lasted);
+            let unsteady = breaks.again(at, Some(id));
+            if began {
+                breaks.began(at, Some(id.into()));
+            }
+            unsteady
+        };
+        // A breaks off after two seconds, three times.
+        assert_eq!([step("A", 2, true), step("A", 2, true), step("A", 2, true)], [false; 3]);
+        // Windows names B: its one break is not A's fourth.
+        assert!(!step("B", 2, true));
+        assert_eq!([step("B", 2, true), step("B", 2, true), step("B", 2, true), step("B", 2, true)], [false, false, false, true]);
+    }
+
+    #[test]
+    fn output_ids_are_compared_without_case() {
+        let (mut breaks, mut at) = (Breaks::default(), Instant::now());
+        breaks.began(at, Some("A".into()));
+        let mut play = |id: &str| {
+            at += Duration::from_secs(2);
+            let unsteady = breaks.again(at, Some(id));
+            breaks.began(at, Some(id.into()));
+            unsteady
+        };
+        assert_eq!([play("a"), play("A"), play("a")], [false; 3]);
+        assert!(play("a"));
+    }
+
+    #[test]
+    fn breaks_are_counted_for_the_output_that_really_began() {
+        // Windows names B, which never begins; elsewhere begins C instead, and C breaks.
+        let (mut breaks, mut at) = (Breaks::default(), Instant::now());
+        breaks.began(at, Some("C".into()));
+        for _ in 0..4 {
+            at += Duration::from_secs(2);
+            assert!(!breaks.again(at, Some("B")), "B is not the one that broke");
+            breaks.began(at, Some("C".into()));
+        }
+        // When Windows names C, the breaks it made are known.
+        at += Duration::from_secs(2);
+        assert!(breaks.again(at, Some("C")));
     }
 
     #[test]
