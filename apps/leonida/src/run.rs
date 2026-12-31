@@ -256,6 +256,7 @@ pub fn run(
     }
     crate::broken_halves::install(&hash, image.base());
     crate::missing_part::install(&hash, image.base());
+    crate::wheel_contacts::install(&hash, image.base());
     crate::script_end::install(&hash, image.base());
     crate::cutscene_question::install(&hash, image.base());
     crate::many_doors::install(&hash, image.base());

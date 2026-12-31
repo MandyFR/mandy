@@ -179,6 +179,7 @@ pub unsafe fn install(base: usize, host: Host) {
         reset_pass::install,
         broken_halves::install,
         missing_part::install,
+        wheel_contacts::install,
         script_end::install,
         cutscene_question::install,
         many_doors::install,
