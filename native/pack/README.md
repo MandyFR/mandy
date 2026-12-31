@@ -258,6 +258,20 @@ in width. A light missing from a tile it reaches is a dark triangle there. The e
 **What a new version costs.** `make` takes the pack of the version before (`--before`), and only what has changed is converted. Version 4 of the last
 release was for NVIDIA's cards alone; the next one (5 there, 4 elsewhere) changes some sixty programs for everybody.
 
+## The level of a texture behind a branch (NVIDIA, version 6)
+
+A read that names no level takes it from how its coordinates change across the four pixels of a quad. The console's texture unit has the coordinates of all
+four from their registers, whichever of them took the branch. An NVIDIA card has the changes only where all four are at the read; else they are nought, and
+it reads the finest level: the layers of a road glitter as white grain under headlights at night, along every edge of such a branch.
+
+So a pixel program for NVIDIA's cards reads there by gradients (`leonida-native-shader`, `emit/bitcode/opt/quad_gradients.rs`). Where the card has changes of
+its own they are used, and nothing moves. Where it has none they come from the nearest block above that the whole quad runs. A read whose coordinates come
+from no such change stays as it is. `LEONIDA_NATIVE_LAYER_GRADIENTS=0` leaves all of them to the card. The programs for every other card are the same byte for
+byte.
+
+Behind a pack of number 5 every pixel program that asks a quad for a level is made again, for only the translation says which ones change; a pack of number
+6 from before this (`nvidia-32 6.1`) is made again whole.
+
 ## Programs a driver refuses (NVIDIA, version 4)
 
 Some older drivers refuse the 32 forms of the pass that gathers the light of lamps (`REFUSED` in `leonida-native-pack`), on RTX 30 and 40 cards alone: 0x8007000E, which is Windows' word for
