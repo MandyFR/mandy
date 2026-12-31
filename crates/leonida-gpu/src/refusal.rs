@@ -13,6 +13,8 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::Interface;
 
+use crate::radeon::{self, Card};
+
 /// The process's exit code for a card or a driver that cannot run the game (not 3: that is `abort()`'s on Windows and
 /// under Wine).
 pub const EXIT: i32 = 78;
@@ -66,9 +68,24 @@ fn missing(code: u32, message: &str) -> String {
     }
 }
 
+/// What a player is told to do about it.
+const UPDATE: &str = "Update the graphics driver first: an old one hides what a card can do. The game needs an NVIDIA \
+                      RTX 20, an AMD RX 6000, an Intel Arc B or a newer card.";
+
+/// The same on an ASRock BC-250, which a newer driver does not help (by Mesa's source, main of 30 December 2026).
+const BC_250: &str = "An ASRock BC-250 needs a Vulkan driver changed for it, a RADV with DirectMesh: Mesa's own RADV had no \
+                      mesh shaders and no barycentrics for this chip in December 2026. Mandy does not bring that driver, \
+                      and nobody of the project has tried the game on this board.";
+
+/// What the player of a PC with these cards is told to do.
+fn advice(cards: &[Option<Card>]) -> &'static str {
+    if cards.iter().flatten().any(Card::is_bc_250) { BC_250 } else { UPDATE }
+}
+
 /// Ends the run: `what` the card lacks (`it has no ...`).
 pub(crate) fn stop(what: &str) -> ! {
-    let line = line(what, &cards());
+    let (names, radeons): (Vec<_>, Vec<_>) = cards().into_iter().unzip();
+    let line = line(what, advice(&radeons), &names);
     tracing::error!("host device: {line}");
     // As `main` ends a run that failed: the launcher keeps the last line that begins so.
     eprintln!("Error: {line}");
@@ -79,33 +96,30 @@ pub(crate) fn stop(what: &str) -> ! {
     std::process::exit(EXIT);
 }
 
-fn line(what: &str, cards: &[String]) -> String {
+fn line(what: &str, advice: &str, cards: &[String]) -> String {
     let cards = match cards {
         [] => "no graphics card was found".to_owned(),
         cards => cards.join("; "),
     };
-    format!(
-        "the graphics card of this PC cannot run the game: {what}. Update the graphics driver first: an old one hides \
-         what a card can do. The game needs an NVIDIA RTX 20, an AMD RX 6000, an Intel Arc B or a newer card. This PC: \
-         {cards}."
-    )
+    format!("the graphics card of this PC cannot run the game: {what}. {advice} This PC: {cards}.")
 }
 
-/// The cards of the PC with their drivers, the software one left out.
-fn cards() -> Vec<String> {
+/// The cards of the PC with their drivers, and which of AMD's each is, the software one left out.
+fn cards() -> Vec<(String, Option<Card>)> {
     // SAFETY: plain queries.
     let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else { return Vec::new() };
     (0..).map_while(|n| unsafe { factory.EnumAdapters1(n) }.ok()).filter_map(|adapter| card(&adapter)).collect()
 }
 
-fn card(adapter: &IDXGIAdapter1) -> Option<String> {
+fn card(adapter: &IDXGIAdapter1) -> Option<(String, Option<Card>)> {
     // SAFETY: plain queries of a live adapter.
     let (desc, driver) = unsafe { (adapter.GetDesc1().ok()?, adapter.CheckInterfaceSupport(&IDXGIDevice::IID)) };
     if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
         return None;
     }
     let name = String::from_utf16_lossy(&desc.Description);
-    Some(named(name.trim_end_matches('\0').trim(), desc.VendorId, driver.ok().map(|v| v as u64)))
+    let named = named(name.trim_end_matches('\0').trim(), desc.VendorId, driver.ok().map(|v| v as u64));
+    Some((named, radeon::of_ids(desc.VendorId, desc.DeviceId)))
 }
 
 fn named(name: &str, vendor: u32, driver: Option<u64>) -> String {
@@ -149,7 +163,7 @@ mod tests {
             named("Intel(R) UHD Graphics 630", 0x8086, Some(0x001b_0014_0064_2571)),
             named("A card", 0x1002, None),
         ];
-        let said = line("it has no mesh shaders (SM 6.6)", &cards);
+        let said = line("it has no mesh shaders (SM 6.6)", UPDATE, &cards);
         for part in [
             "cannot run the game: it has no mesh shaders (SM 6.6).",
             "Update the graphics driver",
@@ -161,6 +175,22 @@ mod tests {
             assert!(said.contains(part), "{part} in {said}");
         }
         assert!(!said.contains("ray tracing"), "{said}");
-        assert!(line("it gave no DirectX 12 device", &[]).ends_with("This PC: no graphics card was found."));
+        assert!(line("it gave no DirectX 12 device", UPDATE, &[]).ends_with("This PC: no graphics card was found."));
+    }
+
+    /// Of every maker's cards and every other of AMD's the words are those they were.
+    #[test]
+    fn a_bc_250_is_told_the_driver_it_needs_and_no_other_card_is() {
+        let of = |ids: &[(u32, u32)]| advice(&ids.iter().map(|&(vendor, id)| radeon::of_ids(vendor, id)).collect::<Vec<_>>());
+        for id in [0x13FE, 0x143F] {
+            let said = line("it has no mesh shaders (SM 6.6)", of(&[(0x1002, id)]), &["A card, driver not known".to_owned()]);
+            for part in ["it has no mesh shaders (SM 6.6). An ASRock BC-250 needs", "DirectMesh", "nobody of the project has tried", "This PC: A card"] {
+                assert!(said.contains(part), "{part} in {said}");
+            }
+            assert!(!said.contains("Update the graphics driver") && !said.contains("http"), "{said}");
+        }
+        for ids in [&[(0x1002, 0x731F)][..], &[(0x1002, 0x73BF)], &[(0x1002, 0x163F)], &[(0x1002, 1)], &[(0x10DE, 0x13FE), (0x8086, 0x143F)], &[]] {
+            assert_eq!(of(ids), UPDATE, "{ids:x?}");
+        }
     }
 }

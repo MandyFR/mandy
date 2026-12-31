@@ -59,9 +59,10 @@ const LATER: &str = "-later";
 /// What a Mac's card has behind that ([`Card::mac`]).
 const MAC: &str = "-mac";
 
-/// Whether AMD's card with this number is of the RX 6000 kind, those inside a processor among them. (0x73f0 lies between them and is a later one.)
+/// Whether AMD's card with this number is of the RX 6000 kind, those inside a processor among them. (0x73f0 lies between them and is a later one.) So is
+/// an ASRock BC-250, 0x13fe and 0x143f: it is older, and nearer to them than to the later ones.
 pub fn is_rdna2(device: u32) -> bool {
-    device != 0x73f0 && matches!(device, 0x73a0..=0x73ff | 0x7420..=0x743f | 0x163f | 0x1435 | 0x1681 | 0x164e | 0x13c0 | 0x1506)
+    device != 0x73f0 && matches!(device, 0x73a0..=0x73ff | 0x7420..=0x743f | 0x163f | 0x1435 | 0x1681 | 0x164e | 0x13c0 | 0x1506 | 0x13fe | 0x143f)
 }
 
 impl std::fmt::Display for Card {
@@ -1446,6 +1447,8 @@ mod tests {
     fn the_cards_of_the_older_kind_are_known() {
         // (RX 6750 XT, 6600, 6650 XT, 6500; then RX 7900 XTX, 7600M XT, 9070 XT, 9060 XT.)
         assert_eq!([0x73df, 0x73ff, 0x73ef, 0x743f, 0x744c, 0x73f0, 0x7550, 0x7590].map(is_rdna2), [true, true, true, true, false, false, false, false]);
+        // (A BC-250, two numbers; then an RX 5700 XT, 5500 XT.)
+        assert_eq!([0x13fe, 0x143f, 0x731f, 0x7340].map(is_rdna2), [true, true, false, false]);
     }
 
     struct Folder(PathBuf);

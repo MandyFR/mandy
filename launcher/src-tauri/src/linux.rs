@@ -542,15 +542,23 @@ pub fn prefix_command(runner: &DetectedRunner, prefix: &Path) -> Command {
 const NVIDIA_VKD3D_CONFIG: &str = "single_queue";
 const NVIDIA_VKD3D_DISABLE_EXTENSIONS: &str = "VK_NV_raw_access_chains";
 
+/// Whether vkd3d-proton is to use one queue ([`NVIDIA_VKD3D_CONFIG`]) on `card`: NVIDIA's, and an ASRock BC-250 (two
+/// numbers). Mesa calls the compute queue of that chip broken and leaves it out. The RADV with DirectMesh, which the game
+/// needs there, has it again, for a kernel with fixes of its own, and nothing here can see whether this is one.
+/// vkd3d-proton puts copies on that queue too. Read in their source, not tried on the board.
+fn wants_one_queue(card: &LinuxGpu) -> bool {
+    card.vendor == 0x10de || matches!((card.vendor, card.device), (0x1002, 0x13fe | 0x143f))
+}
+
 /// What vkd3d-proton needs for the native engine. Its preparation is a process beside the game's and hands it what the card's
 /// compiler made in a file of its own (`pipelines.bin`). Without this vkd3d puts next to nothing in there, 112 bytes to a
 /// pipeline, and leaves it to the driver's cache, where NVIDIA's gives each process that runs a file of its own.
 const NATIVE_VKD3D_CONFIG: &str = "pipeline_library_app_cache";
 
-/// `VKD3D_CONFIG`: what the player has `chosen`, else ours for an `nvidia` card. `native`: the native engine plays;
+/// `VKD3D_CONFIG`: what the player has `chosen`, else ours for a card with `one_queue`. `native`: the native engine plays;
 /// `diagnostic` adds vkd3d-proton's fault report. None: nothing to say.
-fn vkd3d_config(chosen: Option<&str>, nvidia: bool, native: bool, diagnostic: bool) -> Option<String> {
-    let base = chosen.or(nvidia.then_some(NVIDIA_VKD3D_CONFIG));
+fn vkd3d_config(chosen: Option<&str>, one_queue: bool, native: bool, diagnostic: bool) -> Option<String> {
+    let base = chosen.or(one_queue.then_some(NVIDIA_VKD3D_CONFIG));
     let added: Vec<&str> = native.then_some(NATIVE_VKD3D_CONFIG).into_iter().chain(diagnostic.then_some("fault")).collect();
     (base.is_some() || !added.is_empty()).then(|| merge_env_tokens(base, &added, ','))
 }
@@ -769,8 +777,8 @@ pub fn wrap_windows_command(
 
     let gpus = detect_gpus();
     let vkd3d_chosen = vkd3d_override.or_else(|| std::env::var("VKD3D_CONFIG").ok());
-    let nvidia = gpus.first().is_some_and(|gpu| gpu.vendor == 0x10de);
-    if let Some(options) = vkd3d_config(vkd3d_chosen.as_deref(), nvidia, crate::native_engine::chosen(config), diagnostic) {
+    let one_queue = gpus.first().is_some_and(wants_one_queue);
+    if let Some(options) = vkd3d_config(vkd3d_chosen.as_deref(), one_queue, crate::native_engine::chosen(config), diagnostic) {
         cmd.env("VKD3D_CONFIG", options);
     }
     let chosen = |name: &str| std::env::var_os(name).is_some() || envs.iter().any(|(key, _)| key == name);
@@ -2036,6 +2044,19 @@ Device Extensions: count = 1
 
     fn card(vendor: u32, device: u32, vram_gb: Option<usize>, integrated: bool) -> LinuxGpu {
         LinuxGpu { vendor, device, vram_bytes: vram_gb.map(|gb| gb << 30), integrated, ..LinuxGpu::default() }
+    }
+
+    #[test]
+    fn one_queue_is_for_nvidias_cards_and_a_bc_250() {
+        for (vendor, device) in [(0x10de, 0x2504), (0x1002, 0x13fe), (0x1002, 0x143f)] {
+            assert!(wants_one_queue(&card(vendor, device, None, false)), "{vendor:#06x}:{device:#06x}");
+        }
+        for (vendor, device) in [(0x1002, 0x731f), (0x1002, 0x73bf), (0x1002, 0x7550), (0x1002, 0x163f), (0x1002, 0), (0x8086, 0x13fe)] {
+            assert!(!wants_one_queue(&card(vendor, device, None, false)), "{vendor:#06x}:{device:#06x}");
+        }
+        // Mesa is told nothing else for it, and the player's own word stays.
+        assert!(card_variables(&[card(0x1002, 0x13fe, None, true)], |_| false).is_empty());
+        assert_eq!(vkd3d_config(Some("dxr"), true, false, false).as_deref(), Some("dxr"));
     }
 
     /// A Ryzen desktop: the screen hangs off the Radeon, so `DRI_PRIME=1` ("not the default one") would be the
