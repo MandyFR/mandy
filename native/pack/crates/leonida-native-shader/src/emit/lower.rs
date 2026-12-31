@@ -6360,8 +6360,10 @@ impl<'a> Lower<'a> {
         // `LEONIDA_NATIVE_FAST_FP`: a plain product where the program tests no float class and
         // neither factor is made by an operation that gives infinities (0 times an
         // infinity must stay 0: the water foam's `log2(0)` path); elsewhere as below.
+        // (That takes what is read from memory for finite: not in `super::whole_products`.)
         if super::fast_fp()
             && !self.has_class_check
+            && !super::whole_products()
             && !self.s.m.may_be_non_finite(a, 3)
             && !self.s.m.may_be_non_finite(b, 3)
         {

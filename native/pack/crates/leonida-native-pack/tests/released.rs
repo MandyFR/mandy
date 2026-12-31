@@ -695,6 +695,7 @@ fn by_card() -> Vec<String> {
             // (Each of programs of its own: one of them.)
             ("whole-waves", emit::whole_waves(0x8cb2_7ccf_2d50_c606)),
             ("joined-additions", emit::joins_additions(0xcb6a_dcc6_da26_13ff)),
+            ("endless-light", emit::has_whole_products(0x7188_3e40_620a_567a)),
         ];
         let mut code = blake3::Hasher::new();
         for made in programs.iter().flat_map(|container| program(1, container, false)) {
@@ -1065,6 +1066,20 @@ mod reading {
                 assert_eq!(of("next", Some((old.as_path(), since))).1, programs.len() - anew, "{kind}, behind number {since}");
             }
             std::fs::remove_dir_all(&at).unwrap();
+        }
+    }
+
+    /// The programs that leave endless light out are made anew behind a pack of number 6 on NVIDIA's cards, with rays and without, and on no other kind.
+    #[test]
+    fn what_leaves_endless_light_out_is_made_anew_on_nvidias_cards_alone() {
+        let _one = ONE_CARD.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(emit::leave_endless_light_out().count(), 25);
+        for kind in CARDS.into_iter().chain(["nvidia-32-without-rays"]) {
+            let card: Card = kind.parse().expect("a kind of card");
+            set_card(card);
+            for hash in emit::leave_endless_light_out() {
+                assert_eq!([6, 7].map(|since| is_made_anew(hash, card, since).named_here), [kind.starts_with("nvidia-"), false], "{hash:016x}, {kind}");
+            }
         }
     }
 

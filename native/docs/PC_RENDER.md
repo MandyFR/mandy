@@ -484,16 +484,22 @@ without it 51 % less was measured. The other cards have the translation.
 The march through the volumetric fog is 32 programs of one source, one for each kind of tile. Fifteen are ours on NVIDIA's cards (`fog_tiles.hlsli`): every kind
 without the two height ramps but one, `7c1419b5888b6d38`, which stays the translation. A kind has often a few dozen tiles on the picture, 40 of
 `481d8caa494c661c` in rain at night, and the dispatch then takes about as long as its longest ray. So what a step reads goes out in a few bursts, not one read
-behind the other. Off the game, with made-up inputs, as many tiles as the game was seen to have and rays of at most 40 units: 24 to 34 % less for the kinds with
-clouds, lamps or the clouds' sheet, 13 and 17 % for plain haze; 15 to 32 % with rays of up to 500. The code keeps its fast floats, as the translation in the
-pack has them: exact, `481d8caa494c661c` won 19 % and not 26, and was no nearer. Beside the exact translation, with two sets of inputs, 12.5 million numbers a
-kind and set, the second for what the first did not reach (rays that end in water, that begin behind the nearest depth, steps with four and more reads of the
-shadow in two cascades): of 376 million numbers 49 of a point's own are more than 1 part in 1,000 off, all below 0.005 in size but one distance, 48.16 for
-48.22. Slices of the fog's volume differ where two points of a cell are equally far: both write them then, in the title's program as well, whose own two runs
-differ there too; elsewhere by at most four steps of a half float. And where the translation stops a ray after 4,096 steps, both leave the point empty, but ours
-has written the point of half the resolution on its way (5,204 points). They are compute programs without derivatives, so quads that are cut do not touch them.
-A tile is one wave of 32, and both ask the same of it: which lamps any of its lanes has, and values that are the same in all.
-`LEONIDA_NATIVE_SHADER_FOG_BURSTS=0` has the translations back. The other cards have the translations.
+behind the other. In the game, on one RTX 5070 Ti (3840x2160 with DLSS Quality and its model K, the Series X's settings, rays on, no generated frames), the
+fifteen together took, in two drives with the translations and two with ours: 2.28 and 2.20 ms, then 1.39 and 1.41, in a storm at 15:00; 1.26 and 1.26, then
+0.80 and 0.81, in a street in rain at 13:00; 1.18 and 1.14, then 0.76 and 0.76, there at 21:30; 1.10 and 1.10, then 0.78 and 0.78, under clouds at noon; 0.70
+and 0.71, then 0.54 and 0.55, by lamps at 23:00; 0.40 and 0.40, then 0.27 and 0.27, in the city at noon. The whole frame took 20.56 and 20.29 ms in the storm,
+then 19.39 and 19.76; by the lamps and in the city at noon it gains no more than two drives differ. No dark tiles and no flicker were seen in nine places. What
+`85f8e9aba7fde2a6` draws was not seen in a still picture yet, thick mist uses other programs than these, and of older cards only an RTX 4070 Laptop was looked
+at, no RTX 3090. Off the game (RTX 4070 Laptop), with made-up inputs, as many tiles as the game was seen to have and rays of at most 40 units: 24 to 34 % less
+for the kinds with clouds, lamps or the clouds' sheet, 13 and 17 % for plain haze; 15 to 32 % with rays of up to 500. The code keeps its fast floats, as the
+translation in the pack has them: exact, `481d8caa494c661c` won 19 % and not 26, and was no nearer. Beside the exact translation, 401 million numbers: two sets
+of inputs for all fifteen and a third for two of them. The second and third are for what the first did not reach: rays that end in water, rays that begin behind
+the nearest depth, and steps with four and more reads of the shadow in two cascades. 51 of a point's own numbers are more than 1 part in 1,000 off, all of them
+below 0.005 in size but one distance, 48.16 for 48.22, which two programs have. Slices of the fog's volume differ where two points of a cell are equally far:
+both write them then, in the title's program as well, whose own two runs differ there too; elsewhere by at most four steps of a half float. And where the
+translation stops a ray after 4,096 steps, both leave the point empty, but ours has written the point of half the resolution on its way (5,204 points). They are
+compute programs without derivatives, so quads that are cut do not touch them. A tile is one wave of 32, and both ask the same of it: which lamps any of its
+lanes has, and values that are the same in all. `LEONIDA_NATIVE_SHADER_FOG_BURSTS=0` has the translations back. The other cards have the translations.
 
 At the lowest setting of the indirect light the program compares no directions (its tolerance is 0). The title then leaves the weight of the light of the
 frame before at nought, so every frame starts from nothing: grain that crawls. Ours keeps the weight there.
@@ -1836,6 +1842,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_SHADER_CABLES=0` | power cables are as the game has them: a thin one up to half again as wide as it is, with the pixels that are too many taken away by a noise of the frame, which is made for the game's own filter and which an upscaler makes a frayed rope of; by itself a cable of the main picture keeps all of its pixels (another pack, made at the next start) |
 | `LEONIDA_NATIVE_SHADER_VIEW_ENDS=0` | on NVIDIA's cards a program takes a view from wherever in the heap the number says that it read from the game's memory, past the heap's end, too; by itself such a place ends with the game's own views, at one that is empty, as on every other card (another pack, made at the next start) |
 | `LEONIDA_NATIVE_SHADER_VIEW_ENDS_ALL=0` | the same for all but the 318 programs that a ray's hits call |
+| `LEONIDA_NATIVE_SHADER_ENDLESS_LIGHT=0` | on NVIDIA's cards 25 programs that blend the traced reflections' rays over neighbours and frames, the water's among them, take every light they read for finite, as all others do; by itself they keep the console's rule that 0 times anything is 0, by which a ray of infinite light counts for nothing; without it such a ray gave no number, which can spread as black or bright points (another pack, made at the next start) |
 | `LEONIDA_NATIVE_SHADER_MESH_ROWS=0` | on NVIDIA's cards the mesh programs read the constants of their tables at the rows their code names; by itself at rows the driver does not know, as the pixel programs behind them do, for the driver returns stale values for some of the others (another pack, made at the next start; `pack/README.md`, "Constants at rows the driver does not know") |
 | `LEONIDA_NATIVE_LAYER_GRADIENTS=0` | on NVIDIA's cards a texture read behind a branch that only some pixels of a quad take is left to the card, which reads the finest level there: the layers of a road glitter as white grain under headlights at night; by itself it is read at the level the whole quad asks for, as on the console (another pack, made at the next start; `pack/README.md`, "The level of a texture behind a branch") |
 | `LEONIDA_NATIVE_SHADER_LIGHT_APART=0` | on RX 6000 cards the light around says that its lanes have one place in the heap together; by itself that they differ, for a card was lost in it |
