@@ -10,8 +10,10 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEM_TOP_DOWN, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
+/// (Windows' number: the crate has no name for it.)
+const MEM_TOP_DOWN: u32 = 0x0010_0000;
 const GIB: u64 = 1 << 30;
 /// The game had 17 to 21 GiB in short drives, the card's included.
 const MOST: u64 = 24;
