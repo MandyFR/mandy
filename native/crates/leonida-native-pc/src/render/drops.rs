@@ -20,6 +20,8 @@ use super::passes::{Is, Pass, Seen, texture, turn};
 const PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/drops.dxil"));
 /// The last drops are down so long after it has stopped to rain.
 const LAST: Duration = Duration::from_secs(3);
+/// After a texture could not be made, how long before another try: not once a frame.
+const TEXTURE_AGAIN: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 enum Program {
@@ -43,12 +45,25 @@ struct All {
     ours: Option<Ours>,
     /// When drops were last known to fall.
     fell: Option<Instant>,
+    /// When making the texture last failed; another try waits for [`TEXTURE_AGAIN`].
+    texture_at: Option<Instant>,
 }
 
 impl All {
     fn refuse(&mut self, why: &str) {
         tracing::warn!("PC renderer: rain may leave small crosses with DLSS until the next start: {why}");
         self.program = Program::Refused;
+    }
+
+    /// Whether another try at the texture is due at `now`: at once until a try fails, then no more often than [`TEXTURE_AGAIN`].
+    fn texture_due(&self, now: Instant) -> bool {
+        self.texture_at.is_none_or(|at| now.saturating_duration_since(at) >= TEXTURE_AGAIN)
+    }
+
+    /// The texture was not made. Unlike the program itself, that may pass, so the program is not refused; another try waits for [`TEXTURE_AGAIN`].
+    fn texture_failed(&mut self, now: Instant, why: &str) {
+        tracing::warn!("PC renderer: rain may leave small crosses with DLSS for a while: its texture could not be made ({why}); it is tried again later");
+        self.texture_at = Some(now);
     }
 
     /// The texture is not wanted now.
@@ -153,10 +168,17 @@ pub(super) fn record(
     let of = ([desc.Width as u32, desc.Height], ways.1);
     if !all.ours.as_ref().is_some_and(|ours| ours.of == of) {
         all.leave();
+        let now = Instant::now();
+        if !all.texture_due(now) {
+            return None;
+        }
         match texture(device, of.0, of.1) {
-            Ok(texture) => all.ours = Some(Ours { texture, of }),
+            Ok(texture) => {
+                all.texture_at = None;
+                all.ours = Some(Ours { texture, of });
+            }
             Err(why) => {
-                all.refuse(&why);
+                all.texture_failed(now, &why);
                 return None;
             }
         }

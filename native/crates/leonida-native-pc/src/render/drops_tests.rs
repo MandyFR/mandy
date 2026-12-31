@@ -185,6 +185,34 @@ fn dry_weather_has_no_drops() {
     assert!(!may_be_there(Some(false), None) && !may_be_there(Some(false), ago(4.0)));
 }
 
+/// A texture the card once does not make is tried again later, but not in every frame; a program that is really refused stays so.
+#[test]
+fn a_failed_texture_is_tried_again_later_but_not_at_once() {
+    let mut all = All::default();
+    let start = Instant::now();
+    // The first try is at once, before any failure is remembered.
+    assert!(all.texture_due(start));
+    all.texture_failed(start, "a test failure");
+    assert!(!all.texture_due(start), "not again at once");
+    assert!(!all.texture_due(start + TEXTURE_AGAIN - Duration::from_millis(1)), "still within the pause");
+    assert!(all.texture_due(start + TEXTURE_AGAIN), "after the pause, another try");
+    // Each failed try starts the pause again from its own time.
+    let later = start + TEXTURE_AGAIN;
+    all.texture_failed(later, "again");
+    assert!(!all.texture_due(later + TEXTURE_AGAIN - Duration::from_secs(1)));
+    assert!(all.texture_due(later + TEXTURE_AGAIN));
+    // A texture that is made clears the pause.
+    all.texture_at = None;
+    assert!(all.texture_due(later));
+    // A texture failure does not change the program's state.
+    let mut refused = All { program: Program::Refused, ..All::default() };
+    refused.texture_failed(Instant::now(), "x");
+    assert!(matches!(refused.program, Program::Refused), "a really refused program stays refused");
+    let mut fresh = All::default();
+    fresh.texture_failed(Instant::now(), "x");
+    assert!(matches!(fresh.program, Program::NotAsked), "the program is not refused by a texture");
+}
+
 /// The frame that asks for the program does not wait for it: DLSS gets the engine's own until it is there. It is asked for once.
 #[test]
 fn no_frame_waits_for_the_program() {
@@ -270,4 +298,16 @@ fn it_is_for_dlss_alone() {
     assert_eq!(source.matches("calm_ways").count(), 2);
     assert!(source.contains("drops::rains(&renderer.device, drops::wanted(found.is_some(), vectors_at_output, TAKEN_BY.contains(&model))) {"));
     assert!(source.contains("map.resource(c\"MotionVectors\", calm_ways.as_ref().unwrap_or(vectors_given).as_raw());"));
+}
+
+/// A texture the card does not make once is not the program refused until the next start: `record` notes the failure for a later, limited try instead. The
+/// making needs a card, so the call site is read as text, as the upscaler wiring tests above read `dlss.rs`.
+#[test]
+fn a_failed_texture_does_not_refuse_the_program_for_good() {
+    let source = include_str!("drops.rs").replace('\r', "");
+    let record = source.split("pub(super) fn record(").nth(1).expect("record");
+    let body = record.split("\n}\n").next().expect("record body");
+    assert!(!body.contains(".refuse("), "a texture failure refuses the program until the next start");
+    assert!(body.contains("texture_due"), "the next try is not held to a pause");
+    assert!(body.contains("texture_failed"), "the failure is noted for the pause");
 }
