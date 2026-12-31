@@ -107,6 +107,12 @@ fn unfilled() -> bool {
     EMPTY.load(Ordering::Relaxed) || leonida_hle::online::own_streets_away()
 }
 
+/// Whether the place around the player is cleared at this update. Not while the player is being taken somewhere (`travels`): what is around goes and comes by
+/// itself then, and to clear it at the same time ended the title, which took a thing off a list that was not there any more (`+0x50b2645`).
+fn clears(travels: impl FnOnce() -> bool) -> bool {
+    EMPTY.load(Ordering::Relaxed) && !travels()
+}
+
 /// Whether there is something to give the title at this update.
 pub(super) fn waits() -> bool {
     speed() != 1.0
@@ -134,8 +140,9 @@ pub(super) unsafe fn step(game: &Game) {
     if unfilled {
         calls.extend(DENSITIES.map(|hash| (hash, vec![float(0.0)])));
     }
-    if EMPTY.load(Ordering::Relaxed) {
-        // SAFETY: forwarded from this function's contract.
+    // SAFETY: forwarded from this function's contract.
+    if clears(|| unsafe { super::flight::under_way(game) }) {
+        // SAFETY: as above.
         if let Some([x, y, z]) = unsafe { game.world_position() } {
             let place = [u64::from(x.to_bits()) | u64::from(y.to_bits()) << 32, float(z)];
             calls.push((CLEAR_AREA, vec![place[0], place[1], float(CLEAR_RADIUS), CLEAR_FLAGS]));
@@ -169,7 +176,8 @@ mod tests {
         assert!(value("world.fires").is_none());
         assert!(apply("world.empty", Value::Bool(true)).is_some_and(|r| r.is_ok()));
         assert!(waits() && value("world.empty") == Some(Value::Bool(true)));
+        assert_eq!([clears(|| false), clears(|| true)], [true, false], "nothing is cleared while the player is taken somewhere");
         apply("world.empty", Value::Bool(false));
-        assert!(!waits());
+        assert!(!waits() && !clears(|| false));
     }
 }
