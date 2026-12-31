@@ -125,6 +125,13 @@ const fn cable(len: usize, fnv: u64, from: usize, words: &'static [u32]) -> Code
     Code { len, fnv, from, to: from + 4 * words.len(), words, every_host: true }
 }
 
+/// The compute programs that a ray's hits call, and the one that goes on where rays hit nothing, in order (`emit::view_places_end`).
+pub(crate) const BY_HITS: [u64; 318] = include!("by_hash/hits.rs");
+
+/// The program that places the light probes, where a card is to do without memory for its registers (`emit::probe_loop`): its two questions after a
+/// free cell as loops.
+pub(crate) const PROBES: &[Code] = &include!("by_hash/probes.rs");
+
 /// The programs of [`CABLES`] by their containers.
 const CABLE_PROGRAMS: [u64; 2] = [0xd42a_2d8a_9d2c_954a, 0xff25_dd14_b2e3_c94b];
 
@@ -135,13 +142,15 @@ pub fn draws_cables(h: u64) -> bool {
 
 const S_NOP: u32 = 0xBF80_0000;
 
-/// The rules of [`CODE`] (and [`CABLES`]) for a program's GFX10 code as stored, on this host, in the table's
+/// The rules of [`CODE`] (and [`CABLES`], [`PROBES`]) for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
     let cables = if super::cables() { CABLES } else { &[] };
+    let probes = if super::probe_loop() { PROBES } else { &[] };
     CODE.iter()
         .chain(cables)
+        .chain(probes)
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -514,6 +523,8 @@ pub(super) struct Lowering {
     pub ray_checked: Option<RayChecked>,
     /// [`UNTRACED_RAYS`].
     pub untraced_ray: Option<usize>,
+    /// [`LOADS_MOVED`], on NVIDIA's cards.
+    pub loads_moved: Option<Loads>,
 }
 
 /// A read of light that keeps its texel only where the ray ID at the same place says that a ray wrote it.
@@ -580,6 +591,29 @@ pub fn ask_for_the_ray() -> impl Iterator<Item = u64> {
     RAY_CHECKED_TAPS.iter().map(|e| e.0).chain(UNTRACED_RAYS.iter().map(|e| e.0))
 }
 
+/// How a program's loads are moved round its branches (`bitcode/ahead.rs`), whatever they give staying what it is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Loads {
+    /// So many of the first loads behind a branch are asked for ahead of it.
+    Ahead(usize),
+    /// What one side of a branch alone reads is loaded there.
+    WhereRead,
+}
+
+/// Programs that take less time so on NVIDIA's cards, as far as that was timed: beside themselves as they were, with made-up inputs and the same
+/// words written (RTX 4070 Laptop, `shorter/alike.rs` of the renderer). It is a matter of the program: others got slower.
+const LOADS_MOVED: &[(u64, Loads)] = &[
+    // The irradiance cache's shading: -7 to -8 %.
+    (0xa53a_7977_fe76_2268, Loads::Ahead(4)),
+    // The light a point gets from the probes on the screen round it: -2 to -6 %.
+    (0x2dc3_64df_5d32_78b8, Loads::WhereRead),
+];
+
+/// Whether program `h` is one of [`LOADS_MOVED`].
+pub fn loads_moved(h: u64) -> bool {
+    LOADS_MOVED.iter().any(|e| e.0 == h)
+}
+
 /// The mark of a ray that was not traced this frame (all ones, no ray at all, has it too).
 pub(super) const NOT_TRACED: u32 = 1 << 29;
 
@@ -632,6 +666,7 @@ pub(super) fn lowering_of(h: u64) -> Lowering {
         halves_meet: HALVES_MEET.iter().find(|e| e.0 == h && super::host_uses_wave32()).map_or(&[], |e| e.1),
         ray_checked: RAY_CHECKED_TAPS.iter().find(|e| e.0 == h).map(|e| e.1),
         untraced_ray: UNTRACED_RAYS.iter().find(|e| e.0 == h).map(|e| e.1),
+        loads_moved: LOADS_MOVED.iter().find(|e| e.0 == h && super::host_nvidia()).map(|e| e.1),
     }
 }
 
@@ -664,6 +699,7 @@ thread_local! {
             halves_meet: &[],
             ray_checked: None,
             untraced_ray: None,
+            loads_moved: None,
         }) };
 }
 
@@ -944,7 +980,7 @@ fn rules_digest_with_scoped(
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
             bounded_scalar_reads, cube_array_sample, rounded_points, uint_buffer, own_part, uncounted, group_fence, halves_meet,
-            ray_checked, untraced_ray,
+            ray_checked, untraced_ray, loads_moved,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -1005,6 +1041,13 @@ fn rules_digest_with_scoped(
         if let Some(at) = untraced_ray {
             f.u64(30);
             f.usize(at);
+        }
+        if let Some(moved) = loads_moved {
+            f.u64(31);
+            f.usize(match moved {
+                Loads::Ahead(most) => most,
+                Loads::WhereRead => 0,
+            });
         }
         any = true;
     }
@@ -1166,7 +1209,7 @@ mod tests {
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
         assert_eq!(scoped.len(), 9);
-        assert_eq!(aux.len(), 13);
+        assert_eq!(aux.len(), 15);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");
@@ -1477,7 +1520,7 @@ mod tests {
     /// Every replacement fits in its stretch, on whole instructions' words, inside the code.
     #[test]
     fn replacements_fit_their_stretch() {
-        for r in CODE {
+        for r in CODE.iter().chain(super::PROBES) {
             assert!(r.from < r.to && r.to <= r.len && r.from % 4 == 0 && r.to % 4 == 0);
             assert!(r.words.len() * 4 <= r.to - r.from, "{:x} at {:x}", r.fnv, r.from);
         }

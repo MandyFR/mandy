@@ -1,0 +1,40 @@
+name = "mandy-status"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+# No request logs: they would hold the visitors' addresses.
+[observability]
+enabled = false
+
+[assets]
+directory = "./public"
+
+[vars]
+# id|address, with ";" between two: what is asked each minute.
+WATCH = "site|https://getmandy.ch/;forge|https://git.getmandy.ch/api/healthz;github|https://github.com/MandyFR/mandy/releases/latest;gtahub|https://git.gtahub.st/Mandy/Mandy"
+# The places with downloads, counted every ten minutes.
+RELEASES = "forge|https://git.getmandy.ch/api/v1/repos/Mandy/Mandy/releases?limit=30;github|https://api.github.com/repos/MandyFR/mandy/releases?per_page=30;gtahub|https://git.gtahub.st/api/v1/repos/Mandy/Mandy/releases?limit=30"
+# The server's own numbers: its past, once, and what only it can see.
+ITS_OWN = "https://getmandy.ch/etat/donnees"
+# Work that was announced: when it began, and until when it is said while the site is down (ISO times); empty: none.
+NOTICE_FROM = "2026-12-31T12:30:00+01:00"
+NOTICE_UNTIL = "2026-12-31T18:30:00+01:00"
+NOTICE_FR = "Maintenance prévue chez notre hébergeur, retour attendu à 18 h."
+NOTICE_EN = "Planned maintenance at our host, back by 6 PM Paris time."
+
+[triggers]
+crons = ["* * * * *"]
+
+# The count of players. Workers of one account cannot reach each other by their addresses.
+[[services]]
+binding = "COUNT"
+service = "mandy-live-count"
+
+[[durable_objects.bindings]]
+name = "LOOKS"
+class_name = "Looks"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Looks"]

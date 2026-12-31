@@ -20,6 +20,8 @@
 //! game's own arithmetic gives; the pack's has fast floats for these cards, and up to 0.07 % of its pixels end on other last bits.
 //! A sixth (940c2635, the light from the probes for what light goes through) has the values of the game's own arithmetic too, for 7 to 12 % less where
 //! surfaces are large and nothing less where every pixel is another one.
+//! A seventh (34fb51b8, the light that bounces) is the pack's own source as it is now, for packs made before it: it reads the light round a point four
+//! places at a time, for 4 to 18 % less, and writes the same words.
 //! With other cards they are off until they were looked at there. `LEONIDA_NATIVE_SHORTER=0` turns them off, `=1` on, `=<hash>[,...]` all but those named.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};

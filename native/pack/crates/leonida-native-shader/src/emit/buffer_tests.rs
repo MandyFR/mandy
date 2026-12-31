@@ -1866,6 +1866,99 @@ pub(super) mod gpu {
         body
     }
 
+    /// [`build_valu_cs`] as for a card whose loops leave by their own end at the limit.
+    fn leaving(body: &[u32]) -> HostShader {
+        super::super::TEST_LESS_SCRATCH.set(true);
+        let made = build_valu_cs(body);
+        super::super::TEST_LESS_SCRATCH.set(false);
+        made
+    }
+
+    /// [`run_cases`] on the processor alone (WARP): loops at their limit are not for the card somebody sits at.
+    fn run_on_software(shader: &HostShader, cases: &[[u32; 4]], mut check: impl FnMut(&str, [u32; 4], u32)) {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(true).expect("WARP");
+        let got = run(&host, shader, cases, None).unwrap_or_else(|e| panic!("warp: {e}"));
+        cases.iter().zip(got).for_each(|(case, got)| check("warp", *case, got));
+    }
+
+    /// `inner` over and over, by a counter of the wave's (`s<count>`), until as many rounds are done as `s<rounds>` says; with 0 there, not in
+    /// this life. The round's end is a jump back on its own (`jumps`), as the title's compiler mostly has it, or a branch that goes back.
+    fn rounds_of(inner: &[u32], count: u8, rounds: u8, jumps: bool) -> Vec<u32> {
+        let (count, rounds) = (u32::from(count), u32::from(rounds));
+        let mut body = vec![s_mov_b32(count as u8, 128)];
+        body.extend_from_slice(inner);
+        body.push(0x8000_0000 | 0x02 << 23 | count << 16 | 129 << 8 | count); // s_add_i32 s<count>, s<count>, 1
+        body.push(0xBF00_0000 | 0x06 << 16 | rounds << 8 | count); // s_cmp_eq_u32 s<count>, s<rounds>
+        let back = -(inner.len() as i32 + 3);
+        if jumps {
+            body.push(0xBF80_0000 | 0x05 << 16 | 1); // s_cbranch_scc1 behind the loop
+            body.push(0xBF80_0000 | 0x02 << 16 | (back - 1) as u32 & 0xFFFF); // s_branch the round
+        } else {
+            body.push(0xBF80_0000 | 0x04 << 16 | back as u32 & 0xFFFF); // s_cbranch_scc0 the round
+        }
+        body
+    }
+
+    /// A loop with a limit is left through its own end when it gets there, not out of the middle of the program: what comes after it runs, here the
+    /// store of the rounds done. The loops around it end with it, so that three without an end are not 4,096 times 4,096 times 4,096 rounds.
+    #[test]
+    fn a_loop_at_its_limit_leaves_by_its_end_and_so_do_those_around_it() {
+        const LIMIT: u32 = 4096;
+        for middle_jumps in [true, false] {
+            let mut body = vec![vop1(0x001, 0, 128)]; // v_mov_b32 v0, 0
+            let inner = rounds_of(&[vop2(V_ADD_NC_U32, 0, 129, 0)], 22, 2, true);
+            body.extend(rounds_of(&rounds_of(&inner, 21, 1, middle_jumps), 20, 0, true));
+            let shader = leaving(&body);
+            let mut cases = vec![[3, 4, 5], [1, 1, 1], [7, 1, 300], [2, 3, 0], [0, 3, 5], [0, 0, 0]];
+            // (A branch that goes back stops its own loop alone when that gets to the limit by itself, as ever.)
+            if middle_jumps {
+                cases.extend([[3, 0, 5], [0, 0, 2]]);
+            }
+            run_on_software(&shader, &cases.iter().map(|&[a, b, c]| [a, b, c, 0]).collect::<Vec<_>>(), |backend, [a, b, c, _], got| {
+                // (The innermost loop without an end is the one that stops them all.)
+                let want = match [a, b, c] {
+                    [_, _, 0] => LIMIT,
+                    [_, 0, c] => LIMIT * c,
+                    [0, b, c] => LIMIT * b * c,
+                    [a, b, c] => a * b * c,
+                };
+                assert_eq!(got, want, "{backend}: {a} times {b} times {c}, the middle one jumps back: {middle_jumps}");
+            });
+        }
+    }
+
+    /// Loops that stay below the limit give the same to the bit, left at the limit by their own end or, as before, out of the program: three
+    /// inside each other, about a sum that depends on every round and on their order.
+    #[test]
+    fn loops_below_their_limit_give_what_they_gave() {
+        for middle_jumps in [true, false] {
+            // v1 = v1 * 0.5 + (the rounds so far, as a float), v0 = those rounds.
+            let step = [vop2(V_ADD_NC_U32, 0, 129, 0), vop1(0x006, 2, 256), vop2(0x08, 1, 240, 1), vop2(0x03, 1, 257, 2)];
+            let mut body = vec![vop1(0x001, 0, 128), vop1(0x001, 1, 128)];
+            let inner = rounds_of(&step, 22, 2, true);
+            body.extend(rounds_of(&rounds_of(&inner, 21, 1, middle_jumps), 20, 0, true));
+            body.push(vop1(0x001, 0, 257)); // v_mov_b32 v0, v1
+            let new = leaving(&body);
+            let old = build_valu_cs(&body);
+            assert_ne!(new.dxil, old.dxil, "the two forms are one");
+            let counts = [1, 2, 3, 7, 16, 33];
+            let mut cases: Vec<[u32; 4]> = counts.iter().flat_map(|&a| counts.iter().flat_map(move |&b| counts.map(|c| [a, b, c, 0]))).collect();
+            cases.extend([[4095, 1, 1, 0], [1, 4095, 1, 0], [1, 1, 4095, 0], [2, 3, 4095, 0]]);
+            let mut gave = Vec::new();
+            run_on_software(&old, &cases, |backend, case, got| {
+                let want = (1..=case[0] * case[1] * case[2]).fold(0f32, |sum, round| sum * 0.5 + round as f32);
+                assert_eq!(got, want.to_bits(), "{backend}: {case:?} rounds as before");
+                gave.push(got);
+            });
+            let mut gave = gave.into_iter();
+            run_on_software(&new, &cases, |backend, case, got| {
+                assert_eq!(Some(got), gave.next(), "{backend}: {case:?} rounds, the middle one jumps back: {middle_jumps}");
+            });
+            assert!(gave.next().is_none());
+        }
+    }
+
     /// The LDS meetings (made, left out) of `body` in a group that is one console wave64, on a
     /// host of 32-lane waves; `own_part`: as a program of `by_hash::OWN_PART_LDS`.
     fn meetings(body: &[u32], own_part: bool) -> [u32; 2] {
@@ -3260,6 +3353,37 @@ pub(super) mod gpu {
             let ops = atomic_ops(op, false);
             assert!(!ops.iter().any(|o| o.starts_with("handle 0x100a")), "no typed handle: {ops:?}");
             assert_eq!(ops.iter().filter(|o| *o == name).count(), 1, "{ops:?}");
+        }
+    }
+
+    /// Every view a program opens on an AMD card has the bound of the heap, and one it picks itself that of the title's slots, whichever parts of the
+    /// clean-up it gets: cards were lost at reads past the heap's end.
+    #[test]
+    fn an_amd_cards_programs_bound_their_views_with_every_part_of_the_clean_up_on() {
+        use super::super::shader::{TEST_VIEW_LIMITS, bounds_of_views};
+        use super::super::{Radeon, TEST_LEAN_PARTS, TEST_RADEON, lean_part, lower::TEST_HOST_WAVE32};
+        const LAST: u32 = 999_999;
+        const TITLE: u32 = 606_782;
+        let bounds = |parts: u32, heap: bool| {
+            TEST_VIEW_LIMITS.set(Some((LAST, TITLE)));
+            TEST_RADEON.set(Some(Radeon::Later));
+            TEST_HOST_WAVE32.set(Some(false));
+            TEST_LEAN_PARTS.set(Some(parts));
+            let bounds = bounds_of_views(|| {
+                atomic_ops(0x32, heap);
+            });
+            TEST_VIEW_LIMITS.set(None);
+            TEST_RADEON.set(None);
+            TEST_HOST_WAVE32.set(None);
+            TEST_LEAN_PARTS.set(None);
+            bounds
+        };
+        for parts in (0..7).map(|n| 1 << n).chain([0, lean_part::RADEON, u32::MAX]) {
+            for heap in [false, true] {
+                let bounds = bounds(parts, heap);
+                assert!(!bounds.is_empty() && bounds.iter().all(|b| b.is_some_and(|b| b <= u64::from(LAST))), "parts {parts:#x}: {bounds:?}");
+                assert_eq!(bounds.contains(&Some(u64::from(TITLE))), heap, "parts {parts:#x}: {bounds:?}");
+            }
         }
     }
 
