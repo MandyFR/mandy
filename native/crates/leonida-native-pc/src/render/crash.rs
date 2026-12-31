@@ -140,7 +140,9 @@ impl Sizes {
             };
             let mut buffer: Option<ID3D12Resource> = None;
             device.CreatePlacedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut buffer)?;
-            Ok(Self { at: at.cast(), buffer: buffer.expect("made"), next: AtomicU32::new(0) })
+            let buffer = buffer.expect("made");
+            super::ours::lies(super::ours::Kind::ReadBack, &buffer, bytes as u64);
+            Ok(Self { at: at.cast(), buffer, next: AtomicU32::new(0) })
         }
     }
 
@@ -263,15 +265,49 @@ fn went() -> String {
 
 /// Who can say what lies at one of the card's addresses.
 type Where = Box<dyn Fn(u64) -> Option<String> + Send + Sync>;
-static WHERE: OnceLock<Where> = OnceLock::new();
+static WHERE: OnceLock<(Where, Where)> = OnceLock::new();
 
 /// Who can say where the card has what is ours.
 type All = Box<dyn Fn() -> String + Send + Sync>;
 static ALL: OnceLock<All> = OnceLock::new();
 
-/// `says` is asked what lies at the address a card could not read, `all` where everything is if nobody knows that address.
-pub(crate) fn ask(says: Where, all: All) {
-    let _ = WHERE.set(says);
+/// The same of what is only there once the renderer is.
+static MORE: OnceLock<(Where, All, All)> = OnceLock::new();
+
+/// `also`: what else the renderer has to say of the time before the loss.
+pub(crate) fn ask_too(says: Where, all: All, also: All) {
+    let _ = MORE.set((says, all, also));
+}
+
+/// What this log says of an address it cannot name. (Not that nothing of ours is there: a texture has an address, too, and nobody is told which.)
+const UNKNOWN: &str = "in nothing this log knows (it does not know where textures lie, nor what the driver or a library made)";
+
+/// The nearest of what ends below an address, in words: of the title's memory and of our buffers. (Of those also why nobody could look.)
+pub(crate) fn nearest(titles: Option<(u64, String)>, ours: Result<Option<(u64, String)>, &str>) -> Option<String> {
+    let (ours, unseen) = ours.map_or_else(|why| (None, Some(why.to_owned())), |ours| (ours, None));
+    let near = [titles, ours].into_iter().flatten().min_by_key(|(far, _)| *far).map(|(far, what)| format!("{far:#x} past the end of {what}"));
+    let said: Vec<String> = unseen.into_iter().chain(near).collect();
+    (!said.is_empty()).then(|| said.join("; "))
+}
+
+/// What is said of an address the card could not read: what lies there, or that nobody knows, and then what else helps to find it (`near`: what of the title's memory
+/// or of our buffers ends below it, `all`: where everything is. Something nearly always ends below, however far, so it is not said in place of the rest).
+fn placed(there: Option<String>, near: Option<String>, all: impl FnOnce() -> String) -> String {
+    match there {
+        Some(what) => format!(": {what}"),
+        None => format!(": {UNKNOWN}{}; addresses of the card's: {}", near.map_or_else(String::new, |near| format!("; {near}")), all()),
+    }
+}
+
+/// Where the card has everything whose place is known.
+fn everything() -> Option<String> {
+    let all: Vec<String> = ALL.get().into_iter().chain(MORE.get().map(|more| &more.1)).map(|all| all()).collect();
+    (!all.is_empty()).then(|| all.join("; "))
+}
+
+/// `says` is asked what lies at the address a card could not read, `near` what ends below it if nobody knows, and `all` where everything is.
+pub(crate) fn ask(says: Where, near: Where, all: All) {
+    let _ = WHERE.set((says, near));
     let _ = ALL.set(all);
 }
 
@@ -312,6 +348,9 @@ fn to_blame(known: &str) -> &'static [&'static str] {
 /// What the runtime kept, as far as it was to.
 fn known(device: &ID3D12Device) -> String {
     let mut text = super::stood::told() + &super::hooks::before_the_loss() + &super::rays::told();
+    if let Some(more) = MORE.get() {
+        text += &more.2();
+    }
     if watched() {
         text += &fault(device);
         text += &went();
@@ -320,9 +359,9 @@ fn known(device: &ID3D12Device) -> String {
         text += &lists_of(device);
     }
     if !text.contains(COULD_NOT_READ)
-        && let Some(all) = ALL.get()
+        && let Some(all) = everything()
     {
-        let _ = write!(text, "; addresses of the card's: {}", all());
+        let _ = write!(text, "; addresses of the card's: {all}");
     }
     text
 }
@@ -346,11 +385,8 @@ fn fault(device: &ID3D12Device) -> String {
         };
         let va = whole(found.PageFaultVA);
         let mut text = format!("{COULD_NOT_READ}{va:#x}");
-        match (WHERE.get().and_then(|says| says(va)), ALL.get()) {
-            (Some(what), _) => _ = write!(text, ": {what}"),
-            (None, Some(all)) => _ = write!(text, ", where nothing of ours is; addresses of the card's: {}", all()),
-            _ => {}
-        }
+        let there = MORE.get().and_then(|more| more.0(va)).or_else(|| WHERE.get().and_then(|says| says.0(va)));
+        text += &placed(there, WHERE.get().and_then(|says| says.1(va)), || everything().unwrap_or_default());
         if let Some(what) = crate::system::pieces::at_card(va) {
             let _ = write!(text, "; of the pieces of the title's memory: {what}");
         }
@@ -491,6 +527,21 @@ mod tests {
     fn an_address_of_intels_gets_its_upper_bits_back() {
         assert_eq!(whole(0xb804_251f_a000), 0xffff_b804_251f_a000);
         assert_eq!([0x12_0000_0000, 0x7fff_ffff_f000, 0xffff_8004_040d_0000].map(whole), [0x12_0000_0000, 0x7fff_ffff_f000, 0xffff_8004_040d_0000]);
+    }
+
+    /// The log claims no more than it looked at. (It said "nothing of ours", and that was read as if the address were in no structure for rays, where it had not looked.)
+    #[test]
+    fn an_address_nobody_knows_is_said_to_be_that_and_no_more() {
+        let all = || "windows at 0x1 to 0x2".to_owned();
+        assert_eq!(placed(Some("a structure".into()), Some("behind a window".into()), all), ": a structure");
+        let [near, far] = [Some("0x10 past the end of a window".to_owned()), None].map(|near| placed(None, near, all));
+        for said in [&near, &far] {
+            assert!(said.contains("in nothing this log knows") && said.contains("textures") && !said.contains("nothing of ours"), "{said}");
+        }
+        let ends = |far: [Option<u64>; 2]| nearest(far[0].map(|far| (far, "a window".to_owned())), Ok(far[1].map(|far| (far, "a buffer".to_owned()))));
+        assert_eq!(nearest(Some((9, "a window".to_owned())), Err("nobody could look")).unwrap(), "nobody could look; 0x9 past the end of a window", "and that comes before the addresses");
+        assert_eq!([[Some(9), Some(4)], [Some(3), Some(4)], [None, Some(4)], [None; 2]].map(ends), [Some("0x4 past the end of a buffer"), Some("0x3 past the end of a window"), Some("0x4 past the end of a buffer"), None].map(|said| said.map(str::to_owned)));
+        assert!(near.contains("; 0x10 past the end of a window; ") && [&near, &far].iter().all(|said| said.ends_with("; addresses of the card's: windows at 0x1 to 0x2")), "{near} {far}");
     }
 
     #[test]

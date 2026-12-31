@@ -511,6 +511,12 @@ impl Renderer {
         }
     }
 
+    /// For the report on a card that stopped at an address: what of the renderer's lies there that has addresses without memory of its own, but for the space.
+    pub(super) fn what_is(&self, va: u64) -> Option<String> {
+        let nothing = va.wrapping_sub(self.nothing.va) < self.nothing.bytes;
+        self.rays.what_is(va).or_else(|| nothing.then(|| format!("{:#x} bytes into what stands for constants and bytes nobody bound", va - self.nothing.va)))
+    }
+
     /// The engine ended a frame. What is given back by the number of frames goes on if it counts ([`super::ends`]).
     pub(crate) fn frame(&self) {
         super::card::look();

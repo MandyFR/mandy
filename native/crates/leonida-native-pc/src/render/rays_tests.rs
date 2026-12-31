@@ -105,6 +105,37 @@ fn memory_goes_to_who_gives_it_back() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
+/// What the report on a card that stopped says of an address among the structures and beside them.
+#[test]
+fn an_address_among_the_structures_is_named() {
+    let Some((_gpu, r)) = rays() else { return };
+    let said = |va| r.what_is(va).unwrap_or_default();
+    let at = r.take(5000).unwrap();
+    assert!(said(at + 300).ends_with(", by our books memory is behind it now, in a piece of 5000 bytes that nothing was built in yet"), "{}", said(at + 300));
+    r.built(at, Built { flags: 0, sum: 0, small: false, top: false }, 0, false, &mut Vec::new());
+    assert!(said(at + 300).ends_with("now, in a structure of 5000 bytes"), "{}", said(at + 300));
+    r.given_back(at, "");
+    r.frame();
+    assert!(said(at + 300).ends_with("in a structure given back 1 frames ago"), "{}", said(at + 300));
+    let never = r.take(3 << 20).unwrap();
+    assert!(r.line().contains(" MiB of memory, the last ends at 3 MiB, triangles beside them 0 of 2 MiB, the last end at 0 MiB; "), "{}", r.line());
+    r.given_back(never, "");
+    assert!(said(never + 300).ends_with("in a piece given back 0 frames ago that nothing was ever built in"), "{}", said(never + 300));
+    let end = r.structures.va + SPAN;
+    assert!(said(end - 1).starts_with(&format!("{:#x} bytes into the structures for rays, by our books NO MEMORY IS BEHIND IT now, in nobody's piece", SPAN - 1)), "{}", said(end - 1));
+    assert_eq!(said(r.pool()), "0x0 bytes into what is kept beside the structures for rays, by our books memory is behind it now");
+    assert!([0, r.structures.va - 1].into_iter().all(|va| r.what_is(va).is_none()));
+    let all = r.addresses();
+    assert!(all.contains(&format!("{:#x} to {end:#x}", r.structures.va)) && all.contains(&format!("{:#x} to {:#x}", r.pool(), r.pool() + POOL)), "{all}");
+    // Somebody stopped with the books: the rest is said, and that nobody could look, not that it is nobody's.
+    let unseen = ", by our books memory is behind it now, whose piece it is in is not known, for another thread has the books";
+    let old = r.fading();
+    assert!(said(at).ends_with(unseen), "{}", said(at));
+    drop(old);
+    let _in_there = r.taken();
+    assert!(said(at).ends_with(unseen), "{}", said(at));
+}
+
 /// The engine's cubes and quads take their memory through a function that ends the game if it gets no address.
 #[test]
 fn with_ray_tracing_off_only_who_can_go_on_without_memory_gets_none() {
