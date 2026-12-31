@@ -1949,6 +1949,11 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After Xiaohu 4.2.0 (`2cd9da2`, larpxiaohu, GPL-3.0-or-later), its `engine/water_clock.rs`: the three calls, and that the water's step is the time a frame took. Written anew for both engines.
 
+`../crates/leonida-loader/src/title_faults.rs` (`gone`, `junction`), `../apps/leonida/src/wheel_contacts.rs`, `../apps/leonida/src/game_actions/world.rs` (`clears`) (both engines)
+
+- After recompdev/tequila (GPL-3.0-or-later): `2bbae26c` (Elinchi), `eee046ad` and `173a6399` (napfkuchen1), and `scene/hold.rs` of v1.1.0. The first two are answers to the fault here and
+  change nothing of the game's code; the places, and where the game goes on, are theirs.
+
 `../apps/leonida/src/drawn_beside.rs` (both engines)
 
 - From recompdev/tequila (`340a3b4c`, r3d, GPL-3.0-or-later), its `engine/drawn_steps.rs`: the place, and which kind of thing it is about.
