@@ -726,7 +726,7 @@ pub(super) fn make() -> Result<(), String> {
         }
         hear(&device);
         // (Before the first queue: each has such memory of the driver's.)
-        drivers_own::stays(said.VendorId == 0x1002, crate::panels::on_wine());
+        super::drivers_own::stays(said.VendorId == 0x1002, crate::panels::on_wine());
         // (What the game's heaps are made of is opened from here on, before the game has it.)
         crate::system::pieces::open_with(&device)?;
         // (Before anything else is made with the device.)
