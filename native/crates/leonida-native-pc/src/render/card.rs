@@ -181,7 +181,8 @@ pub(super) fn radeon_under_windows() -> bool {
 /// Whether lists for a queue that only copies have barriers in them: the files' textures ([`super::files_card`]), and what the processor writes where that goes by
 /// copies ([`super::carry`]). Not with AMD's own driver: a global one on such a queue stopped the card (`0x887A0006`) in the classic renderer. Nor with
 /// Intel's: in five of eight reports of a lost Arc card a copy of a texture was begun and not finished, in one of them with no other list begun, and in none
-/// of sixteen of other makers' cards. (That the barrier is why is not shown, and no Arc card has run without.) What has to be behind something else is in a list handed in after that one's then:
+/// of sixteen of other makers' cards. (It is not why all of them were lost: one of those cards, an Arc B580, ran without
+/// and was lost as before, with all copies finished and a list of the game's begun.) What has to be behind something else is in a list handed in after that one's then:
 /// Direct3D has all of the first be done and seen before the second begins. `LEONIDA_COPY_QUEUE_BARRIER`, the classic renderer's switch, says otherwise on
 /// any card.
 pub(super) fn copy_barriers() -> bool {
