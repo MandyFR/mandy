@@ -40,7 +40,8 @@ const PACK: &str = "render.pack";
 /// twenty compute programs run as whole console waves, as in the usual engine, and the six that cull far trees keep all of them;
 /// thirteen programs keep the shape of what they show on a picture wider than 16:9, and one leaves the interface's alpha alone in the opening credits;
 /// our own programs are exact on AMD's cards, and one of the fog is the translation, with exact floats, on the RX 9000 ones.)
-/// (6: on NVIDIA's cards the mesh programs, too, read the constants of their tables at rows the driver does not know; a second program of the fog, which rain
+/// (6: on NVIDIA's cards the mesh programs, too, read the constants of their tables at rows the driver does not know, and a texture read behind a branch
+/// that only some pixels of a quad take is one at the level of the whole quad; a second program of the fog, which rain
 /// is said to ask for, has exact floats on the RX 9000 cards; four of the lamps' shadows no longer read what other lanes have
 /// not written yet, and
 /// the indirect light is gathered over the frames at the lowest setting too; on AMD's cards three programs, painted weapons among them, no longer open
@@ -84,6 +85,7 @@ const SPARED: &[(&str, &str, &str)] = &[
     ("nvidia-", "LEONIDA_NATIVE_SHADER_MESH_ROWS", "-rows"),
     ("nvidia-", "LEONIDA_NATIVE_SHADER_VIEW_ENDS", "-ends"),
     ("nvidia-", "LEONIDA_NATIVE_SHADER_VIEW_ENDS_ALL", "-hits"),
+    ("nvidia-", "LEONIDA_NATIVE_LAYER_GRADIENTS", "-gradients"),
     ("", "LEONIDA_NATIVE_SHADER_CABLES", "-cables"),
 ];
 /// The kinds of card whose packs changed when nobody else's did: with which number, and what goes behind it for them. The last ones of a number stay
@@ -92,9 +94,10 @@ const SPARED: &[(&str, &str, &str)] = &[
 /// cards' packs were new with that version. With number 5 the RX 9000 cards had a program of the fog as we wrote it, before they had the translation.)
 /// (Intel's: a pack of number 6 made while that number was in the making has not the typed counts, and is made again whole. Behind one of number 5 this
 /// changes nothing: that is gone on from as by any other card. The same once more for every card: such a pack may be without the programs behind the
-/// reflections that take no colour of a ray that was not traced, and no later number would name them. The first that fits a card counts.)
+/// reflections that take no colour of a ray that was not traced, and no later number would name them. And once more for NVIDIA's: the last such pack
+/// reads textures behind a branch at the finest level. The first that fits a card counts.)
 const AGAIN: &[(u32, &str, &str)] =
-    &[(3, "amd-64-rdna2", ".1"), (3, "amd-64-later", ".1"), (5, "amd-64-later", ".1"), (6, "intel-", ".2"), (6, "", ".1")];
+    &[(3, "amd-64-rdna2", ".1"), (3, "amd-64-later", ".1"), (5, "amd-64-later", ".1"), (6, "intel-", ".2"), (6, "nvidia-", ".2"), (6, "", ".1")];
 /// The same for the packed forms beside it (`render/packed.rs`), which are made for whoever wants them and leave the pack as it is.
 const PACKED_IS: u32 = 1;
 /// And for the mesh programs with several lanes in a thread (`render/woven.rs`).
@@ -805,8 +808,10 @@ mod tests {
     #[test]
     fn a_switch_has_the_pack_made_again_for_its_own_cards() {
         let all = |value: &'static str| move |_: &str| Some(value.to_owned());
-        for (kind, off) in [("nvidia-32", "-rows-ends-hits-cables"), ("nvidia-32-without-rays", "-rows-ends-hits-cables"), ("other-32", "-cables")] {
-            assert_eq!((without(kind, all("0")).as_str(), again(6, kind), again(3, kind)), (off, ".1", ""), "{kind}");
+        for (kind, off, word) in
+            [("nvidia-32", "-rows-ends-hits-gradients-cables", ".2"), ("nvidia-32-without-rays", "-rows-ends-hits-gradients-cables", ".2"), ("other-32", "-cables", ".1")]
+        {
+            assert_eq!((without(kind, all("0")).as_str(), again(6, kind), again(3, kind)), (off, word, ""), "{kind}");
         }
         assert_eq!(without("intel-32-without-barycentrics", all("0")), without("intel-32", all("0")), "a card without them is one of Intel's all the same");
         // Another number for the kinds of card whose packs changed alone.
@@ -830,11 +835,11 @@ mod tests {
             (pack_is_there(&at.0, &made_for("1.0", kind, PACK_IS, "")), earlier(&at.0, "1.0", kind, ""))
         };
         assert_eq!(["intel-32", "nvidia-32", "amd-64-later"].map(|kind| is(kind, "7")), [(true, None); 3]);
-        for kind in ["intel-32", "intel-32-without-rays", "intel-32-without-barycentrics"] {
+        for kind in ["intel-32", "intel-32-without-rays", "intel-32-without-barycentrics", "nvidia-32", "nvidia-32-without-rays"] {
             assert_eq!([is(kind, "6"), is(kind, "6.1"), is(kind, "6.2")], [(false, None), (false, None), (false, Some(6))], "{kind}");
             assert_eq!(is(kind, "5"), (false, Some(5)), "{kind}");
         }
-        for kind in ["nvidia-32", "nvidia-32-without-rays", "other-32", "amd-64-rdna2", "amd-64-rdna3", "amd-64-later"] {
+        for kind in ["other-32", "amd-64-rdna2", "amd-64-rdna3", "amd-64-later"] {
             let five = format!("5{}", again(5, kind));
             assert_eq!([is(kind, "6"), is(kind, "6.1"), is(kind, &five)], [(false, None), (false, Some(6)), (false, Some(5))], "{kind}");
         }
