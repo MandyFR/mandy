@@ -28,7 +28,6 @@
     stats,
     runtimes,
     motion,
-    settings,
     notices,
     hardware,
     profileActive,

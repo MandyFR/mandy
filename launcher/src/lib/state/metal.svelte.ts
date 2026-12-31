@@ -32,7 +32,7 @@ export class MetalStore {
   #play: () => void = () => {}
   #timer: ReturnType<typeof setTimeout> | undefined
   /** Those that would not do. */
-  readonly #refused = new Set<string>()
+  readonly #refused: string[] = []
   readonly #deps: MetalDeps
 
   constructor(deps: MetalDeps) {
@@ -96,7 +96,7 @@ export class MetalStore {
   /** Whether one was there, whatever became of it. */
   async #look(): Promise<boolean> {
     const image = await this.#deps.image().catch(() => null)
-    if (!image || this.#refused.has(image)) return false
+    if (!image || this.#refused.includes(image)) return false
     if (this.#state.kind !== 'asked' && this.#state.kind !== 'waiting') return true
     await this.#take(image)
     return true
@@ -107,7 +107,7 @@ export class MetalStore {
     try {
       await this.#deps.take(image)
     } catch (error) {
-      this.#refused.add(image)
+      this.#refused.push(image)
       this.#state = { kind: 'asked', why: messageOf(error) }
       return
     }

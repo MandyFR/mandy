@@ -5,7 +5,7 @@ const IMAGE = '/Users/me/Downloads/Game_Porting_Toolkit_4.0_beta_4.dmg'
 
 function setup(fetch: () => Promise<void> = () => Promise.reject(new Error('[offline] Nobody answers'))) {
   const image = vi.fn(async (): Promise<string | null> => null)
-  const take = vi.fn(async (_image: string): Promise<void> => {})
+  const take = vi.fn<(image: string) => Promise<void>>(async () => {})
   const [open, play] = [vi.fn(async () => {}), vi.fn()]
   const pick = vi.fn(async (): Promise<string | null> => null)
   const store = new MetalStore({ fetch, image, take, open, pick })
