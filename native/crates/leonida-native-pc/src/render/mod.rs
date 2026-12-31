@@ -144,6 +144,7 @@ pub(crate) mod rays;
 pub(crate) mod read_back;
 pub(crate) mod recorder;
 mod rectangles;
+mod reserve;
 pub(crate) mod reflex;
 pub(crate) mod records;
 pub(crate) mod renewed;
