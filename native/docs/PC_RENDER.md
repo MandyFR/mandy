@@ -1603,7 +1603,10 @@ called by the file it began in (never its folder). No thread is stopped for it, 
   heaps, of what stands for constants nobody bound, and of the structures for rays and what is kept beside them: with whether memory is behind the address by our books at the time of
   the report, which need not be what the card had. Where textures lie nobody is told. So "in nothing this log knows" does not say that nothing of ours is there.) The report also
   counts the slots of the table that got another view since the last second or the one before began because a texture of the files had come or moved. Nothing waits for lists
-  on their way for that. Direct3D does not allow it where one of them reads the slot just then; whether one ever does nobody has looked. (Windows' system log has the driver's own record beside it, source `nvlddmkm`: the same `ESR` address in two losses is the same
+  on their way for that. Direct3D does not allow it where one of them reads the slot just then; whether one ever does nobody has looked. It counts the structures of instances the
+  engine had built with none in them as well. On Intel's cards an address below 2^44 is looked up a second time, as a place among the tiled addresses at the top (`crash.rs`): there our
+  windows, the structures for rays and what is kept beside them lie, and that such an address has lost its upper bits is inferred, not known. A hit there proves little: there are many of those
+  buffers, 2 to 4 GiB each, so a small multiple of 4 GiB easily falls into one, also if it is only two numbers read as an address. (Windows' system log has the driver's own record beside it, source `nvlddmkm`: the same `ESR` address in two losses is the same
   instruction.) With it the lists of instances are also gone through on the processor, slowly, and the first bad instance of each kind is
   written down.
 * The scene runner's `shot` also asks for a contact sheet (`sheet.rs`): `<shot>-targets1.bmp` and on, every texture we draw into in a tile of 320 x

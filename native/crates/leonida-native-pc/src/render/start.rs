@@ -205,7 +205,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let r = Arc::new(Renderer::new(&device, engine, space, textures, views.clone(), programs, lists.clone())?);
     {
         let (there, all, also) = (r.clone(), r.clone(), r.clone());
-        super::crash::ask_too(Box::new(move |va| there.what_is(va)), Box::new(move || all.rays.addresses()), Box::new(move || also.views.written_over()));
+        super::crash::ask_too(Box::new(move |va| there.what_is(va)), Box::new(move || all.rays.addresses()), Box::new(move || also.rays.with_none() + &also.views.written_over()));
     }
     let thread = |name: String, f: Box<dyn FnOnce() + Send>| {
         std::thread::Builder::new().name(name).spawn(f).map(drop).map_err(|e| format!("PC renderer: a thread: {e}"))

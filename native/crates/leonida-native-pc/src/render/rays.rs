@@ -544,6 +544,8 @@ pub(crate) struct Counts {
     pub(super) anew: AtomicU64,
     pub(super) of_files: AtomicU64,
     pub(super) of_instances: AtomicU64,
+    /// Of those: how many the engine had built with none in them.
+    pub(super) of_none: AtomicU64,
     pub(super) instances: AtomicU64,
     pub(super) made_small: AtomicU64,
     pub(super) unpacked: AtomicU64,
@@ -1237,6 +1239,13 @@ impl Rays {
         Some(format!("{at:#x} bytes into the structures for rays, {memory}, {whose}"))
     }
 
+    /// For the report on a lost card: how many structures of instances the engine had built with none in them. (They go to the card as they are. Radeon cards stopped for good walking
+    /// one, [`far`]; and the regular line comes too late for a card that goes a second into the world.)
+    pub(super) fn with_none(&self) -> String {
+        let [none, all] = [&self.counts.of_none, &self.counts.of_instances].map(|n| n.load(Relaxed));
+        format!("; of {all} structures of instances {none} were built with none in them")
+    }
+
     /// Where the card has all that, for the report on one that stopped where nobody says at which address.
     pub(super) fn addresses(&self) -> String {
         let [of, beside] = [&self.structures, &self.pool].map(Field::addresses);
@@ -1482,7 +1491,7 @@ impl Rays {
             n(&c.nameless),
             n(&c.stale),
             n(&c.renewed),
-            in_words(self.left_out()),
+            in_words(self.left_out()) + &self.with_none(),
             c.materials.swap(0, Relaxed),
             c.files_new.swap(0, Relaxed),
             n(&c.files_full),

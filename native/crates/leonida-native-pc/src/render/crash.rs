@@ -299,6 +299,11 @@ fn placed(there: Option<String>, near: Option<String>, all: impl FnOnce() -> Str
     }
 }
 
+/// All that is said of the address `va`: what lies there, and what else is known of it (`rest`); and behind all that what lies where one of Intel's cards may have meant.
+fn of_address(va: u64, intels: bool, says: impl Fn(u64) -> Option<String>, near: Option<String>, all: impl FnOnce() -> String, rest: &str) -> String {
+    placed(says(va), near, all) + rest + &if intels { tiled(va, says) } else { String::new() }
+}
+
 /// Where the card has everything whose place is known.
 fn everything() -> Option<String> {
     let all: Vec<String> = ALL.get().into_iter().chain(MORE.get().map(|more| &more.1)).map(|all| all()).collect();
@@ -373,6 +378,21 @@ fn whole(va: u64) -> u64 {
     if va >> 47 == 1 { va | 0xffff << 48 } else { va }
 }
 
+/// The same address as a place among Intel's tiled ones, as if its upper bits had been cut off: A GUESS. Intel's cards have a space of 44 bits for buffers that get their memory by tiles (tiles
+/// of 64 KiB, 28 bits for which one), and in thirty logs of Arc cards our structures for rays lie at 0xfffff00100000000 or 0xfffff00200000000. One such card, a B570, could not read 0xa00000000
+/// and 0x1e00000000, and a B580 0xdbe00000000. They may be such places without the bits above. They may as well be two numbers read as one address, 0 and 10, 0 and 30, 0 and 3518: then
+/// nothing was cut, and what lies at the other place has nothing to do with it.
+fn among_tiles(va: u64) -> Option<u64> {
+    (va < 1 << 44).then_some(va | 0xf_ffff << 44)
+}
+
+/// What `says` knows of that place, for one of Intel's cards.
+fn tiled(va: u64, says: impl Fn(u64) -> Option<String>) -> String {
+    let Some(there) = among_tiles(va) else { return String::new() };
+    let what = says(there).unwrap_or_else(|| "nothing this log knows".into());
+    format!("; if its upper bits were cut off it would be {there:#x} among Intel's tiled addresses (a guess): {what}")
+}
+
 /// The address the card could not read, what is there now, and what was there and went lately.
 fn fault(device: &ID3D12Device) -> String {
     let Ok(kept) = device.cast::<ID3D12DeviceRemovedExtendedData>() else { return "; the runtime keeps nothing".into() };
@@ -384,11 +404,11 @@ fn fault(device: &ID3D12Device) -> String {
             Err(e) => return format!("; nothing of an address it could not read ({e})"),
         };
         let va = whole(found.PageFaultVA);
-        let mut text = format!("{COULD_NOT_READ}{va:#x}");
-        let there = MORE.get().and_then(|more| more.0(va)).or_else(|| WHERE.get().and_then(|says| says.0(va)));
-        text += &placed(there, WHERE.get().and_then(|says| says.1(va)), || everything().unwrap_or_default());
+        let text = format!("{COULD_NOT_READ}{va:#x}");
+        let says = |va| MORE.get().and_then(|more| more.0(va)).or_else(|| WHERE.get().and_then(|says| says.0(va)));
+        let mut rest = String::new();
         if let Some(what) = crate::system::pieces::at_card(va) {
-            let _ = write!(text, "; of the pieces of the title's memory: {what}");
+            let _ = write!(rest, "; of the pieces of the title's memory: {what}");
         }
         for (what, mut node) in [("there now", found.pHeadExistingAllocationNode), ("gone lately", found.pHeadRecentFreedAllocationNode)] {
             let mut all = Vec::new();
@@ -399,9 +419,9 @@ fn fault(device: &ID3D12Device) -> String {
                 all.push(format!("{name} (kind {})", n.AllocationType.0));
                 node = n.pNext;
             }
-            let _ = write!(text, "; {what}: {}", if all.is_empty() { "nothing".into() } else { all.join(", ") });
+            let _ = write!(rest, "; {what}: {}", if all.is_empty() { "nothing".into() } else { all.join(", ") });
         }
-        text
+        text + &of_address(va, super::card::intels(), says, WHERE.get().and_then(|says| says.1(va)), || everything().unwrap_or_default(), &rest)
     }
 }
 
@@ -527,6 +547,20 @@ mod tests {
     fn an_address_of_intels_gets_its_upper_bits_back() {
         assert_eq!(whole(0xb804_251f_a000), 0xffff_b804_251f_a000);
         assert_eq!([0x12_0000_0000, 0x7fff_ffff_f000, 0xffff_8004_040d_0000].map(whole), [0x12_0000_0000, 0x7fff_ffff_f000, 0xffff_8004_040d_0000]);
+    }
+
+    #[test]
+    fn a_low_address_of_intels_is_looked_up_among_the_tiled_ones_too() {
+        assert_eq!([0xa_0000_0000, 0x1e_0000_0000, 0xdbe_0000_0000].map(among_tiles), [Some(0xffff_f00a_0000_0000), Some(0xffff_f01e_0000_0000), Some(0xffff_fdbe_0000_0000)]);
+        assert_eq!([1 << 44, 0xffff_b804_8e9a_e000, 0xffff_f001_0000_0000].map(among_tiles), [None; 3], "these have all their bits");
+        let window = |va| (va == 0xffff_f00a_0000_0000).then(|| "a window".to_owned());
+        assert_eq!(tiled(0xa_0000_0000, window), "; if its upper bits were cut off it would be 0xfffff00a00000000 among Intel's tiled addresses (a guess): a window");
+        assert!(tiled(0x4000, window).ends_with("0xfffff00000004000 among Intel's tiled addresses (a guess): nothing this log knows"));
+        assert_eq!(tiled(0xffff_b804_8e9a_e000, window), "");
+        // What is said of the address itself comes first, and is not said of the other.
+        let said = |intels| of_address(0xa_0000_0000, intels, window, None, || "windows".to_owned(), "; there now: nothing");
+        assert!(said(true).starts_with(": in nothing this log knows") && said(true).ends_with("; addresses of the card's: windows; there now: nothing; if its upper bits were cut off it would be 0xfffff00a00000000 among Intel's tiled addresses (a guess): a window"), "{}", said(true));
+        assert!(!said(false).contains("tiled"), "{}", said(false));
     }
 
     /// The log claims no more than it looked at. (It said "nothing of ours", and that was read as if the address were in no structure for rays, where it had not looked.)

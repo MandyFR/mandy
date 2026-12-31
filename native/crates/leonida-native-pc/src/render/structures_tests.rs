@@ -335,6 +335,22 @@ fn an_address_of_the_renderers_is_named() {
     assert!(r.what_is(at).is_some_and(|said| said.contains("bytes into the structures for rays")));
 }
 
+/// Structures of instances with none in them are counted among the others, for the report on a lost card and in the regular line.
+#[test]
+fn structures_of_no_instances_are_counted() {
+    let Some(mut s) = Scene::new() else { return };
+    assert_eq!(s.d.r.rays.with_none(), "; of 0 structures of instances 0 were built with none in them");
+    let unbuilt = s.d.r.rays.take(4096).expect("memory for a structure");
+    for some in [&[][..], &[(0.0, 1, unbuilt)], &[]] {
+        s.top(some);
+    }
+    assert_eq!(s.hits(), [MISS; 8]);
+    let said = "; of 3 structures of instances 2 were built with none in them";
+    assert_eq!(s.d.r.rays.with_none(), said, "one with an instance that is left out is none of those");
+    assert!(s.d.r.rays.line().contains(&format!("looked up{said}; at most in a frame")), "{}", s.d.r.rays.line());
+    s.d.quiet();
+}
+
 /// What the log says of corners that are not counted: memory the card was not shown yet is memory, too.
 #[test]
 fn memory_is_there_before_the_card_sees_it() {
