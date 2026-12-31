@@ -1,0 +1,185 @@
+{
+  "version": "2.2.7",
+  "texts": {
+    "en": {
+      "title": "Lighter fog, fewer crashes",
+      "lead": "The first start makes Native’s shaders again, once only. It takes a few minutes.",
+      "items": [
+        {
+          "name": "Speed",
+          "text": "On an RTX in Native, fog takes about a third less of the card’s time. Radeon shaders are about 8 % shorter"
+        },
+        {
+          "name": "Crashes",
+          "text": "More room for people and cars in a crowd, and repairs for games with several players"
+        },
+        {
+          "name": "Shaders",
+          "text": "If their preparation stops on its own in Native, it goes on by itself from where it was"
+        },
+        {
+          "name": "Picture",
+          "text": "In Native, rain leaves fewer small crosses with DLSS models J and K, and reflections lose their grain"
+        },
+        {
+          "name": "Textures",
+          "text": "Native can unpack them ahead of play, in the settings. Off until you start it: about 17 or 152 GB"
+        },
+        {
+          "name": "Launcher",
+          "text": "It names a damaged game file, and the benchmark is VIrage 1.1.2"
+        }
+      ]
+    },
+    "fr": {
+      "title": "Brouillard allégé, moins de plantages",
+      "lead": "Le premier démarrage refait les shaders du Natif, une seule fois. Compte quelques minutes.",
+      "items": [
+        {
+          "name": "Vitesse",
+          "text": "Sur une RTX en Natif, le brouillard prend environ un tiers de temps en moins à la carte. Shaders Radeon 8 % plus courts"
+        },
+        {
+          "name": "Plantages",
+          "text": "Plus de place pour les gens et les voitures dans la foule, et des réparations pour les parties à plusieurs"
+        },
+        {
+          "name": "Shaders",
+          "text": "Si leur préparation s’arrête toute seule en Natif, elle repart d’elle-même d’où elle en était"
+        },
+        {
+          "name": "Image",
+          "text": "En Natif, la pluie laisse moins de petites croix avec les modèles DLSS J et K, et les reflets n’ont plus de grain"
+        },
+        {
+          "name": "Textures",
+          "text": "Le Natif peut les décompresser à l’avance, dans les réglages. Rien ne démarre sans toi : environ 17 ou 152 Go"
+        },
+        {
+          "name": "Launcher",
+          "text": "Il donne le nom d’un fichier du jeu abîmé, et le banc d’essai est VIrage 1.1.2"
+        }
+      ]
+    },
+    "de": {
+      "title": "Leichterer Nebel, weniger Abstürze",
+      "lead": "Der erste Start erstellt die Shader von Native neu, nur einmal. Das dauert einige Minuten.",
+      "items": [
+        {
+          "name": "Tempo",
+          "text": "Auf einer RTX in Native braucht Nebel etwa ein Drittel weniger Zeit der Karte. Radeon-Shader sind rund 8 % kürzer"
+        },
+        {
+          "name": "Abstürze",
+          "text": "Mehr Platz für Menschen und Autos in einer Menge, und Reparaturen für Spiele zu mehreren"
+        },
+        {
+          "name": "Shader",
+          "text": "Bricht ihre Vorbereitung in Native von selbst ab, geht sie allein dort weiter, wo sie war"
+        },
+        {
+          "name": "Bild",
+          "text": "In Native lässt Regen mit den DLSS-Modellen J und K weniger kleine Kreuze zurück, und Spiegelungen rauschen nicht mehr"
+        },
+        {
+          "name": "Texturen",
+          "text": "Native kann sie vor dem Spielen entpacken, in den Einstellungen. Aus, bis du es startest: etwa 17 oder 152 GB"
+        },
+        {
+          "name": "Launcher",
+          "text": "Er nennt eine beschädigte Spieldatei, und der Benchmark ist VIrage 1.1.2"
+        }
+      ]
+    },
+    "es": {
+      "title": "Niebla más ligera, menos cierres",
+      "lead": "El primer inicio vuelve a crear los shaders de Native, una sola vez. Tarda unos minutos.",
+      "items": [
+        {
+          "name": "Velocidad",
+          "text": "En una RTX con Native, la niebla ocupa cerca de un tercio menos de tiempo de la tarjeta. Shaders de Radeon un 8 % más cortos"
+        },
+        {
+          "name": "Cierres",
+          "text": "Más sitio para gente y coches entre la multitud, y reparaciones para las partidas de varios jugadores"
+        },
+        {
+          "name": "Shaders",
+          "text": "Si su preparación se detiene sola en Native, continúa por sí misma desde donde estaba"
+        },
+        {
+          "name": "Imagen",
+          "text": "En Native, la lluvia deja menos cruces pequeñas con los modelos J y K de DLSS, y los reflejos ya no tienen grano"
+        },
+        {
+          "name": "Texturas",
+          "text": "Native puede descomprimirlas antes de jugar, en los ajustes. No empieza hasta que tú quieras: unos 17 o 152 GB"
+        },
+        {
+          "name": "Launcher",
+          "text": "Dice qué archivo del juego está dañado, y el benchmark es VIrage 1.1.2"
+        }
+      ]
+    },
+    "pt": {
+      "title": "Neblina mais leve, menos travamentos",
+      "lead": "O primeiro início refaz os shaders do Native, uma única vez. Leva alguns minutos.",
+      "items": [
+        {
+          "name": "Velocidade",
+          "text": "Em uma RTX no Native, a neblina usa cerca de um terço a menos do tempo da placa. Shaders de Radeon 8 % mais curtos"
+        },
+        {
+          "name": "Travamentos",
+          "text": "Mais espaço para pessoas e carros na multidão, e reparos para partidas com vários jogadores"
+        },
+        {
+          "name": "Shaders",
+          "text": "Se a preparação parar sozinha no Native, ela continua por conta própria de onde estava"
+        },
+        {
+          "name": "Imagem",
+          "text": "No Native, a chuva deixa menos cruzes pequenas com os modelos J e K do DLSS, e os reflexos perdem o grão"
+        },
+        {
+          "name": "Texturas",
+          "text": "O Native pode descompactá-las antes de jogar, nas configurações. Só começa quando você quiser: cerca de 17 ou 152 GB"
+        },
+        {
+          "name": "Launcher",
+          "text": "Ele diz qual arquivo do jogo está danificado, e o benchmark é o VIrage 1.1.2"
+        }
+      ]
+    },
+    "ru": {
+      "title": "Туман легче, меньше вылетов",
+      "lead": "При первом запуске шейдеры Native создаются заново, один раз. Это займёт несколько минут.",
+      "items": [
+        {
+          "name": "Скорость",
+          "text": "На RTX в Native туман занимает примерно на треть меньше времени видеокарты. Шейдеры для Radeon короче на 8 %"
+        },
+        {
+          "name": "Вылеты",
+          "text": "Больше места для людей и машин в толпе, и исправления для игры вместе"
+        },
+        {
+          "name": "Шейдеры",
+          "text": "Если их подготовка в Native остановится сама, она сама продолжится с того же места"
+        },
+        {
+          "name": "Изображение",
+          "text": "В Native дождь оставляет меньше мелких крестиков с моделями DLSS J и K, а отражения больше не зернистые"
+        },
+        {
+          "name": "Текстуры",
+          "text": "Native может распаковать их до игры, в настройках. Ничего не начнётся без вас: около 17 или 152 ГБ"
+        },
+        {
+          "name": "Лаунчер",
+          "text": "Он называет повреждённый файл игры, а бенчмарк теперь VIrage 1.1.2"
+        }
+      ]
+    }
+  }
+}
