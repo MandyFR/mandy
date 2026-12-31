@@ -27,6 +27,7 @@
 //! sorted what           a list whose order is luck: compared as a set
 //! each [what...]        every view it reads counts, and of those it writes the ones named: with one after the other shown a word off, ours is to
 //!                       write something else
+//! idle what...          views the game's own reads and makes nothing of: shown wrong they may go unseen, if they do with the game's too
 //! wrong what word value what is shown wrong of one that has the number of a view in it: this word alone
 //! <what> [@first[+step[*count]]] [bits at width] f lo hi | u lo hi | log lo hi | one v... | = v... | seq first step
 //! | mod w by first | div w by first
@@ -91,6 +92,7 @@ struct Recipe {
     first: u32,
     /// The views it both reads and writes, where every view is to count.
     each: Option<Vec<String>>,
+    idle: Vec<String>,
     root: BTreeMap<(u8, u32), u32>,
     odd: Vec<u32>,
     lines: Vec<Vec<String>>,
@@ -123,6 +125,7 @@ impl Recipe {
                 Some("again") => r.again = n(1),
                 Some("first") => r.first = n(1),
                 Some("each") => r.each = Some(words[1..].to_vec()),
+                Some("idle") => r.idle = words[1..].to_vec(),
                 Some("odd") => r.odd = words[1..].iter().map(|w| number(w)).collect(),
                 Some("dispatch") => r.dispatch = [n(1), n(2), n(3)],
                 Some("target") => r.target = [n(1), n(2), 1],
@@ -822,7 +825,11 @@ fn the_card_makes_the_same_of_both() {
                 wrong.push(format!("{hash:016x} {stage:?}: nothing to look at"));
             }
             if let Some(written) = &recipe.each {
-                let unseen = stand.not_seen(&both[1], written);
+                let mut unseen = stand.not_seen(&both[1], written);
+                if !recipe.idle.is_empty() {
+                    let theirs = stand.not_seen(&both[0], written);
+                    unseen.retain(|w| !theirs.contains(w) || !recipe.idle.iter().any(|i| i == w));
+                }
                 println!("  of what it reads, shown wrong and not seen: {unseen:?}");
                 if !unseen.is_empty() {
                     wrong.push(format!("{named} {stage:?}: {unseen:?} not seen"));

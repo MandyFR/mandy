@@ -3,13 +3,17 @@
 //!
 //! * Its two **filters** follow two values. The engine writes them when it reads its settings; those writes go to memory of ours instead
 //!   ([`KeptValue`]), so that what it wants is known, and the value its frames read is ours to set.
-//! * What it keeps of **earlier frames**, and rays of **screen space**: one instruction each, which lies in eight bytes that are written at once.
+//! * What it keeps of **earlier frames**: one instruction, which lies in eight bytes that are written at once.
+//! * What the **screen** shows stays: rays look there first, and a point they hit in the scene is lit as the picture is where the screen has it. A lit sign is
+//!   bright in the picture alone, so without the screen it was missing in the puddle before it. The engine trusts the screen for more of the points with
+//!   each frame of the eight behind a cut; with nothing of earlier frames it never would, so it is told to at once ([`trust`]).
+//!   `LEONIDA_NATIVE_RR_SCREEN_RAYS=0`: neither, as it was. (From the usual engine's `raw_reflections.rs`.)
 //! * **A ray for each pixel**: numbers of its presets, which it reads when it likes. They stay until the game ends.
 //!
 //! The change is made where the engine ended a frame ([`frame`]). (Classic never puts any of it back.)
 use std::sync::OnceLock;
 
-use leonida_native_game::{CodePatch, KeptValue, KnownBuild};
+use leonida_native_game::{CodePatch, KeptValue, KnownBuild, NOT_ON_SCREEN, TRUST_AT_ONCE};
 
 use super::*;
 
@@ -38,6 +42,8 @@ struct Placed {
     swaps: Vec<(usize, &'static [u8], &'static [u8])>,
     /// Everything there is to it could be done.
     all: bool,
+    /// Where the engine has how many frames it takes to trust the screen; none: that stays its own.
+    trust: Option<usize>,
 }
 
 static PLACED: OnceLock<Placed> = OnceLock::new();
@@ -115,6 +121,28 @@ impl Value {
     }
 }
 
+/// `LEONIDA_NATIVE_RR_SCREEN_RAYS`: on without a word.
+fn screen_rays(asked: Option<&str>) -> bool {
+    !asked.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// How many frames the engine takes to trust the screen, at `value`: none while its reflections are `raw`, or as many as `were` when that began. It may have
+/// written its own anew since, with its settings.
+fn trust(value: &AtomicU32, were: &AtomicU32, raw: bool) {
+    let at_once = TRUST_AT_ONCE.to_bits();
+    if raw {
+        let now = value.swap(at_once, Relaxed);
+        if now != at_once {
+            were.store(now, Relaxed);
+        }
+    } else {
+        let were = were.swap(0, Relaxed);
+        if were != 0 {
+            _ = value.compare_exchange(at_once, were, Relaxed, Relaxed);
+        }
+    }
+}
+
 /// Gets it all ready and off, before the engine runs.
 ///
 /// # Safety
@@ -122,19 +150,25 @@ impl Value {
 pub(in crate::render) unsafe fn off(base: usize) {
     NOW.store(STAY, Relaxed);
     let Some(build) = leonida_native_game::identify(crate::title::BUILD) else { return };
+    let screen = screen_rays(std::env::var("LEONIDA_NATIVE_RR_SCREEN_RAYS").ok().as_deref());
     // SAFETY: by contract.
-    if let Some(placed) = unsafe { place(base, build) } {
+    if let Some(placed) = unsafe { place(base, build, screen) } {
         placed.values.iter().for_each(|v| v.set(true));
         NOW.store(OFF, Relaxed);
         if placed.all {
-            tracing::info!("Ray Reconstruction: the engine's reflections: no filters, a ray for each pixel as far as its budget goes, none of screen space, nothing of earlier frames");
+            let screen = if placed.trust.is_some() { "what the screen shows as it is there" } else { "none of screen space" };
+            tracing::info!("Ray Reconstruction: the engine's reflections: no filters, a ray for each pixel as far as its budget goes, {screen}, nothing of earlier frames");
         }
         _ = PLACED.set(placed);
     }
 }
 
-unsafe fn place(base: usize, build: &KnownBuild) -> Option<Placed> {
-    let mut placed = Placed { values: Vec::new(), swaps: Vec::new(), all: true };
+/// `screen`: what the screen shows stays.
+///
+/// # Safety
+/// As [`off`].
+unsafe fn place(base: usize, build: &KnownBuild, screen: bool) -> Option<Placed> {
+    let mut placed = Placed { values: Vec::new(), swaps: Vec::new(), all: true, trust: None };
     for v in build.denoiser_filters {
         // SAFETY: the caller's.
         match unsafe { keep(base, v) } {
@@ -156,9 +190,11 @@ unsafe fn place(base: usize, build: &KnownBuild) -> Option<Placed> {
         }
         done.is_ok()
     };
-    let swaps: Vec<_> = build.raw_reflections.iter().filter(|p| one(p)).map(|p| (base + p.rva, p.expect, p.write)).collect();
+    let raw = build.raw_reflections.iter().filter(|p| !(screen && p.name == NOT_ON_SCREEN));
+    let swaps: Vec<_> = raw.filter(|p| one(p)).map(|p| (base + p.rva, p.expect, p.write)).collect();
     build.full_reflections.iter().for_each(|p| _ = one(p));
     placed.swaps = swaps;
+    placed.trust = screen.then_some(base + build.screen_trust);
     Some(placed)
 }
 
@@ -168,6 +204,11 @@ pub(in crate::render) fn frame() {
     let was = now();
     let off = on() && super::super::upscaler::is_dlss() && UNUSED.fetch_add(1, Relaxed) < PATIENCE;
     placed.values.iter().for_each(|v| v.set(off));
+    if let Some(at) = placed.trust {
+        static WERE: AtomicU32 = AtomicU32::new(0);
+        // SAFETY: a number of this build's on its own size, which stays for as long as the program does; the engine reads and writes it whole.
+        trust(unsafe { &*(at as *const AtomicU32) }, &WERE, off);
+    }
     if off == (was == OFF) {
         return;
     }
@@ -208,6 +249,29 @@ mod tests {
         assert_eq!(value.load(Relaxed), 0x0505_0500);
         v.set(false);
         assert_eq!(value.load(Relaxed), 0x0505_0501);
+    }
+
+    /// The screen is trusted at once while the reflections are raw, and as the engine has it behind them, also where it wrote its own meanwhile.
+    #[test]
+    fn the_screen_is_trusted_at_once_or_as_the_engine_has_it() {
+        let (value, were) = (AtomicU32::new(8f32.to_bits()), AtomicU32::new(0));
+        let now = || f32::from_bits(value.load(Relaxed));
+        trust(&value, &were, false);
+        assert_eq!(now(), 8.0, "nothing to give back");
+        for _ in 0..3 {
+            trust(&value, &were, true);
+            assert_eq!(now(), -1.0);
+        }
+        value.store(4f32.to_bits(), Relaxed);
+        trust(&value, &were, true);
+        assert_eq!(now(), -1.0);
+        trust(&value, &were, false);
+        assert_eq!(now(), 4.0);
+        trust(&value, &were, true);
+        value.store(6f32.to_bits(), Relaxed);
+        trust(&value, &were, false);
+        assert_eq!(now(), 6.0, "what the engine wrote last");
+        assert!(screen_rays(None) && screen_rays(Some("1")) && !screen_rays(Some(" 0 ")) && !screen_rays(Some("off")));
     }
 
     /// The engine's writes go elsewhere, and the instruction is otherwise the same.
@@ -256,14 +320,14 @@ mod tests {
         let last = places().last().unwrap();
         write(last.rva, &vec![0xCC; last.expect.len()]);
         // SAFETY: nothing of it runs.
-        assert!(unsafe { place(base, build) }.is_none());
+        assert!(unsafe { place(base, build, false) }.is_none());
         write(last.rva, last.expect);
         assert!(places().all(|p| read(p.rva, p.expect.len()) == p.expect));
         assert!(build.raw_reflections.iter().all(|p| read(p.rva, p.expect.len()) == p.expect));
 
         // SAFETY: as above.
-        let placed = unsafe { place(base, build) }.unwrap();
-        assert!(placed.all && placed.values.len() == build.denoiser_filters.len() && placed.swaps.len() == build.raw_reflections.len());
+        let placed = unsafe { place(base, build, false) }.unwrap();
+        assert!(placed.trust.is_none() && placed.all && placed.values.len() == build.denoiser_filters.len() && placed.swaps.len() == build.raw_reflections.len());
         assert!(build.raw_reflections.iter().chain(build.full_reflections).all(|p| read(p.rva, p.write.len()) == p.write));
         for (v, at) in placed.values.iter().zip(build.denoiser_filters) {
             v.set(true);
@@ -276,6 +340,19 @@ mod tests {
             unsafe { leonida_native_loader::swap(*at, raw, engine) }.unwrap();
         }
         assert!(build.raw_reflections.iter().all(|p| read(p.rva, p.expect.len()) == p.expect));
+
+        // With what the screen shows: that place is left as it is, and the number beside it is known.
+        for v in build.denoiser_filters {
+            write(v.rva, &[1, 0, 0, 0][..v.bytes]);
+        }
+        places().for_each(|p| write(p.rva, p.expect));
+        build.full_reflections.iter().for_each(|p| write(p.rva, p.expect));
+        // SAFETY: as above.
+        let placed = unsafe { place(base, build, true) }.unwrap();
+        assert_eq!((placed.trust, placed.all, placed.swaps.len()), (Some(base + build.screen_trust), true, build.raw_reflections.len() - 1));
+        for p in build.raw_reflections {
+            assert_eq!(read(p.rva, p.write.len()), if p.name == NOT_ON_SCREEN { p.expect } else { p.write }, "{}", p.name);
+        }
     }
 
     #[test]
