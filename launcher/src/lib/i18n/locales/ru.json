@@ -1613,7 +1613,7 @@
   "setting.world_height_shadow_quality.choice.3": "3",
   "setting.world_height_shadow_quality.hint": "",
   "setting.world_height_shadow_quality.label": "Качество теней рельефа",
-  "settings.advanced.dsCache.hint": "Распаковываются один раз, затем читаются с диска: чуть меньше работы процессору. Добавляются во время игры. Авто: до 20 ГБ с нативным движком, по свободному месту.",
+  "settings.advanced.dsCache.hint": "Распаковываются один раз, затем читаются с диска: чуть меньше работы процессору. Добавляются во время игры. Авто: до 20 ГБ на нативном движке или 256 ГБ на стабильном, в зависимости от свободного места.",
   "settings.advanced.dsCache.label": "Готовые текстуры",
   "settings.advanced.dsCache.option.0": "Выкл.",
   "settings.advanced.dsCache.option.20": "20 ГБ",

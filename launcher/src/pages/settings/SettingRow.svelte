@@ -193,6 +193,9 @@
         label: kept ? t('settings.f1.default_kept', { default: named(option), value: named(kept) }) : named(option),
       }
     })
+    if (row.keptOptionUnit && typeof current.value === 'number' && !own.some((option) => option.value === text)) {
+      own.push({ value: text, label: `${text} ${t(row.keptOptionUnit)}` })
+    }
     if (row.id !== 'gameDisplay') return own
     return [...own, ...displayChoices(ctx.config.launch, stores.displays.current)]
   })
