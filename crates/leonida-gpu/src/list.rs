@@ -507,6 +507,14 @@ fn cut_long_with(this: This, units: u32, room: u32, most: u32, make_fresh: impl 
         ONCE.call_once(|| tracing::warn!("command lists: no host list to go on in, a long one stays whole (said once)"));
         return;
     };
+    go_on_in(list, fresh);
+    list.length = units;
+}
+
+/// The calls of the title's go on in the host list `fresh`, which runs right behind the one so far and takes what the title
+/// set so far.
+fn go_on_in(list: &mut List, fresh: crate::host::HostList) {
+    let Some(current) = list.host.as_ref() else { return };
     // The title's queries open here go on in the next part.
     let open = crate::query::hand_over(current);
     current.close();
@@ -514,7 +522,6 @@ fn cut_long_with(this: This, units: u32, room: u32, most: u32, make_fresh: impl 
         let waits = std::mem::take(&mut list.gate);
         list.earlier.push(Part { waits, host: done });
     }
-    list.length = units;
     if let Some(host) = list.host.as_ref() {
         list.state
             .lock()
@@ -523,6 +530,70 @@ fn cut_long_with(this: This, units: u32, room: u32, most: u32, make_fresh: impl 
         crate::query::take_over(host, open);
         replay_open_pix_if(list, host, crate::pix::forward_enabled());
     }
+}
+
+/// Records a mesh draw of the title's into list `this` by `draw`. Where the first one with a program runs alone on the card
+/// (`crate::firstalone`), that one goes into a host list of its own: it is not recorded the first time, and made again there.
+fn mesh_draw(this: This, kind: crate::firstalone::Kind, draw: impl Fn(&crate::host::HostList, &mut crate::draw::State)) {
+    if crate::firstalone::on() {
+        mesh_draw_with(this, kind, draw, fresh_list);
+    } else {
+        with_state(this, draw);
+    }
+}
+
+fn mesh_draw_with(
+    this: This,
+    kind: crate::firstalone::Kind,
+    draw: impl Fn(&crate::host::HostList, &mut crate::draw::State),
+    make_fresh: impl Fn() -> Option<crate::host::HostList>,
+) {
+    let mut asked = false;
+    with_state(this, |list, s| {
+        s.alone.may_ask(kind);
+        draw(list, s);
+        asked = s.alone.asked();
+    });
+    if !asked {
+        return;
+    }
+    let own = has_nothing_yet(this, &make_fresh);
+    let mut alone = false;
+    with_state(this, |list, s| {
+        if own {
+            crate::barriers::everything(list);
+            s.alone.has_its_own();
+        }
+        draw(list, s);
+        if let Some(drawn) = s.alone.drawn() {
+            crate::barriers::everything(list);
+            list.runs_alone(drawn);
+            alone = true;
+        }
+    });
+    if alone {
+        has_nothing_yet(this, &make_fresh);
+    }
+}
+
+/// Whether the host list of `this` has nothing but state, another one put in its place for that where it has: false where
+/// there is none.
+fn has_nothing_yet(this: This, make_fresh: impl Fn() -> Option<crate::host::HostList>) -> bool {
+    // SAFETY: the title passes one of our lists; a list is recorded by one
+    // thread at a time and is not submitted while it records.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let Some(current) = list.host.as_ref() else { return false };
+    if current.untouched() {
+        return true;
+    }
+    let Some(fresh) = make_fresh() else {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!("command lists: no host list for a draw that runs alone, or for what comes behind it (said once)"));
+        return false;
+    };
+    go_on_in(list, fresh);
+    list.length = 0;
+    true
 }
 
 /// Draw states of lists that have run, cleared (`State::clear`), for the
@@ -2958,7 +3029,11 @@ mod state {
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
         }
         super::cut_long_mesh(this);
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        // (One of no groups is no first draw.)
+        if x == 0 {
+            return with_state(this, |list, s| s.dispatch_mesh(list, x));
+        }
+        super::mesh_draw(this, crate::firstalone::Kind::Direct(x), |list, s| s.dispatch_mesh(list, x));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -2979,7 +3054,11 @@ mod state {
             return;
         }
         super::cut_long_mesh(this);
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        // (One of no groups is no first draw.)
+        if x == 0 {
+            return with_state(this, |list, s| s.dispatch_mesh(list, x));
+        }
+        super::mesh_draw(this, crate::firstalone::Kind::Direct(x), |list, s| s.dispatch_mesh(list, x));
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -3059,12 +3138,15 @@ extern "system" fn execute_indirect(
         }
         let further = crate::barriers::weight::further(kind == MESH, max);
         if kind == MESH { cut_long_meshes(this, further) } else { cut_long(this, || DRAW.saturating_add(further)) }
-        with_state(this, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
-            if kind != DISPATCH {
-                s.queried(list, ran);
+        let drew = std::cell::Cell::new(false);
+        let draw = |list: &crate::host::HostList, s: &mut crate::draw::State| {
+            drew.set(s.execute_indirect(list, (kind, stride, max), address, counter));
+            if kind != DISPATCH && !s.alone.asks() {
+                s.queried(list, drew.get());
             }
-        });
+        };
+        if kind == MESH { mesh_draw(this, crate::firstalone::Kind::Indirect, draw) } else { with_state(this, draw) }
+        ran = drew.get();
     } else {
         #[cfg(feature = "diagnostics")]
         crate::pipeline::note_why(format!(
@@ -3615,6 +3697,8 @@ static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
 static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 
 #[cfg(test)]
+mod alone_tests;
+#[cfg(test)]
 mod wait_tests;
 
 #[cfg(test)]
@@ -3623,7 +3707,7 @@ mod pix_table_tests {
     use crate::host::pix_test_support::{MockListPixOp, mock_host_list};
     use crate::pix::{DecodedMarker, EventKind, MAX_LIST_EVENT_DEPTH, MarkerColor};
 
-    fn test_list(host: crate::host::HostList) -> Box<List> {
+    pub(super) fn test_list(host: crate::host::HostList) -> Box<List> {
         Box::new(List {
             object: Object::new(&NEWER_LIST_FUNCTIONS),
             kind: 0,
