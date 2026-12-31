@@ -964,7 +964,7 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
 * **In play two threads at the most make what may be wanted**, the others wait for draws (`LEONIDA_NATIVE_PIPELINES_IN_PLAY=<n>`; `0`: six, as while it loads).
   A thread that makes what a draw stands still for has a rank above the usual, also when the draw comes while it is at it.
 * **Not all stay.** The driver has 0.3 to 0.5 MB of ordinary memory for a state, none of the card's. The engine's 84,000 are out of the question, and all
-  that was ever drawn with grows with every hour of play. So 4,096 stay at the most, 8,192 on a PC with 32 GB and 16,384 on one with more
+  that was ever drawn with grows with every hour of play. So 4,096 stay at the most, 8,192 on a PC with 16 or 32 GB and 16,384 on one with more
   (`LEONIDA_NATIVE_RENDER_PIPELINES=<n>`): once a second
   (`Pipelines::turn`, the thread `pc-pipelines`) those nobody wanted for longest go, but none that a draw wanted within the last minute. When a
   draw wants one again it is made from disk, in two thousandths of a second. The driver does not give the memory back to Windows, but takes it for the
@@ -1756,6 +1756,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_SCRIPT_RATE=0` | with no limit of the frame rate the game's scripts are told 1,000 frames a second, and wait too long by it (the usual engine's fix) |
 | `LEONIDA_NATIVE_PARTICLES_BOUND=0` | the program of the screen's particles (`186de5778eb555c8`) is dispatched with whatever count the engine has, not with 65,535 groups along an axis at the most and none past 2^20 (`runaway.rs`; dispatches whose numbers the card reads are the engine's either way) |
 | `LEONIDA_NATIVE_LAMP_SHADOWS=0` | with "Ray-traced local shadows" above Low the pack's own seven programs of the lamps' shadows run, as they did: the lighting reads the root of the visibility (`renewed.rs`, "The lamps' shadows") |
+| `LEONIDA_NATIVE_RR_SCREEN_RAYS=0` | with Ray Reconstruction, mirrored rays do not look at the picture first, and what they hit is not lit as the picture is, as it was: a lit sign is missing in the puddle before it (`rr/filters.rs`) |
 | `LEONIDA_NATIVE_RR_ENDLESS=0` | with Ray Reconstruction, a mirrored sample that is endlessly bright is black, as it was, not the brightest the picture holds (`rr/energy.rs`) |
 | `LEONIDA_NATIVE_RR_RAW_GRAIN=0` | with raw reflections (`rr_raw`), each point of a dull surface shows its own ray alone, as it was, not the average of its surface's rays around it: more grain at rest (`rr/energy.rs`) |
 | `LEONIDA_MESH_PLAIN_RASTER` | `0`: an RX 7000 under Windows draws mesh pipelines with the conservative rasterization the engine asks for, with which AMD's driver was seen to hang there; `1`: every card goes without. The classic renderer's switch |
@@ -1839,7 +1840,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_VSYNC=1` | every present waits for the screen's refresh (as `sync_interval`) |
 | `LEONIDA_NATIVE_NO_TEARING=1` | presents are left to the desktop, which shows them with the refresh (the menu's VSync, `LEONIDA_VSYNC` of the usual engine); pictures of Streamline's frame generation wait for the refresh, where it says that they can |
 | `LEONIDA_FPS_PANEL=off`, `=small`, `=full` | what F3 shows from the start, whatever it was left at |
-| `LEONIDA_NATIVE_SHORTER=0`, `=1`, `=<hash>[,...]` | 55 shorter versions of 44 of the game's programs, on with NVIDIA's cards and off with others until they were looked at there; `1`: all, hashes: all but those. Each is used only where its bindings, signatures and wanted features fit the pack's own. `render/shorter/alike.rs` sets one beside the game's own on the card. Five of them, the usual engine's, take 35 to 88 % less than the pack's own there (RTX 4070 Laptop, made-up inputs): the local exposure's grid `fd46520032208bed`, the sun's shadow outside the cascades `65de113e23fa4fdd` and `804b342cb4b9d1e9`, the bins of rays `2809db6c31de483d` and `9d1d228b02e56a96`; not measured in the game |
+| `LEONIDA_NATIVE_SHORTER=0`, `=1`, `=<hash>[,...]` | 56 shorter versions of 45 of the game's programs, on with NVIDIA's cards and off with others until they were looked at there; `1`: all, hashes: all but those. Each is used only where its bindings, signatures and wanted features fit the pack's own. `render/shorter/alike.rs` sets one beside the game's own on the card. Five of them, the usual engine's, take 35 to 88 % less than the pack's own there (RTX 4070 Laptop, made-up inputs): the local exposure's grid `fd46520032208bed`, the sun's shadow outside the cascades `65de113e23fa4fdd` and `804b342cb4b9d1e9`, the bins of rays `2809db6c31de483d` and `9d1d228b02e56a96`; not measured in the game. The light from the probes for leaves, cloth and skin (`940c2635dc1312f4`) takes 7 to 12 % less there where a surface is large, and the same where every pixel is another one. The journal names once, with the reason, those that are on and that the pack has no place for |
 | `LEONIDA_NATIVE_SHADER_LANES=1`, `=0` | NVIDIA's cards under Windows: some mesh programs take several of the console's lanes in a thread (on; "Several lanes in a thread"). The first start with it makes `render.woven.pack` within seconds and compiles the pipelines of those programs; `0` is the way back, and finds the usual pipelines as they were |
 | `LEONIDA_NATIVE_HALF_PAIRS=1`, `=0` | NVIDIA's cards under Windows: 16-bit values go from mesh to pixel programs two to a dword (on; "16-bit values two to a dword"). The first start with it makes `render.packed.pack` and compiles the pipelines of those pairs; `0` is the way back, and finds the usual pipelines as they were |
 | `LEONIDA_NATIVE_ANISO=<0 to 16>`, `LEONIDA_NATIVE_ANISO_ALL=0` | samples for surfaces seen at a slant (16); only where the engine's sampler asks for several itself |
@@ -1933,7 +1934,10 @@ went, and the camera; all of those are the engine's, found by the formats of its
 makes them alone. That takes memory of its own, up to half a gigabyte at 3840x2160, which goes back once Ray Reconstruction has made every
 picture for five seconds (or 300 pictures, if those are over sooner). It can be switched while the game runs, but the engine's own two
 filters of mirrored light can only be left off if it is on at the start. With them goes what else keeps
-the model from seeing the rays themselves (`raw_reflections` in `leonida-native-game`): light of earlier frames, rays of screen space, and one ray for four points. The
+the model from seeing the rays themselves (`raw_reflections` in `leonida-native-game`): light of earlier frames, and one ray for four points. (Until version
+2.2.6 the rays of screen space went too. But a lit sign is bright in the picture and dark in the rays' scene: it was missing on the wet road before it. So
+rays look at the picture first, and a point the picture shows is lit as it is there; the engine would trust the picture for that only eight frames behind a
+cut, so it is told to at once.) The
 engine's own budget still says how many of the points get a ray, but its passes for reflections work on four times as many, and up to four times the rays
 are traced where the budget allows it. The last of the engine's four presets has that grid by itself. What it costs is not measured.
 Once Ray Reconstruction is off, given up, DLSS is not the upscaler, or it made no picture for 300 frames, the filters and all of that are back from the next

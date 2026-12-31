@@ -1474,6 +1474,7 @@ threads), `files.rs`, `files_card.rs` (what goes ahead, buffers given back, work
 - `fd46520032208bed`, `65de113e23fa4fdd`, `804b342cb4b9d1e9`, `tiled_sun_shadow.hlsli`, `2809db6c31de483d`, `9d1d228b02e56a96` and `ray_bin_offsets.hlsli` are from later
   versions of it (`b2c61554`, `c94d54f4`, `a2451538`, `89c98171`), by way of the usual engine's `../shaders/replace`.
 - `4fb416369fc50b6e` and `meshlets.hlsli` are from COROQ (`a4ce2e71`, `7e7c01b1`, GPL-3.0-or-later), copyright (C) 2026 the Coroq contributors.
+- So is `940c2635dc1312f4` (`a4ce2e71`, its `diffuse_gather.hlsli`); that nought times what is endless or no number stays nought, as on the console, was put back here.
 
 Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 
@@ -1946,3 +1947,11 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-pc/src/render/recorder.rs` (`waits_for_blocks`), `src/render/transfer.rs` (`texels`)
 
 - From clancy-larp v3.1.15 (`923634fc`, ka1qux, GPL-3.0-or-later): what paints and packs blocks waits, and a copy out of a texture shaders write.
+
+`crates/leonida-native-pc/src/render/pipelines.rs` (`kept_with`)
+
+- From clancy-larp v3.1.16 (`3bac0c75`, ka1qux, GPL-3.0-or-later): a PC with 16 GB keeps as many pipelines as one with 32.
+
+`crates/leonida-native-pc/src/render/rr/filters.rs` (`trust`)
+
+- From the usual engine (`../apps/leonida/src/raw_reflections.rs`): what the screen shows stays in the reflections with Ray Reconstruction, and is trusted at once.

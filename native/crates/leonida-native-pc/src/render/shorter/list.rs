@@ -33,6 +33,7 @@ shorter! {
     (0x8f9e_b68d_0c6d_d5cf, Compute, 0x27bc_6fbc_e3a1_3894, false, "8f9eb68d0c6dd5cf.compute", "cs_6_6", "8f9eb68d0c6dd5cf.compute.hlsl", []),
     (0x9146_291b_38ea_9ce1, Compute, 0x0e5f_8ae5_df1a_1bca, false, "9146291b38ea9ce1.compute", "cs_6_6", "9146291b38ea9ce1.compute.hlsl", ["-Gis"]),
     (0x93cb_d0fb_e56c_13e3, Compute, 0x9abb_fed6_490d_9af0, false, "93cbd0fbe56c13e3.compute", "cs_6_6", "93cbd0fbe56c13e3.compute.hlsl", []),
+    (0x940c_2635_dc13_12f4, Compute, 0x7839_8ee0_a297_3488, false, "940c2635dc1312f4.compute", "cs_6_6", "940c2635dc1312f4.compute.hlsl", ["-Gis"]),
     (0x983a_4ff5_b7f5_e8b6, Pixel, 0xef64_99b7_57d0_72a5, false, "983a4ff5b7f5e8b6.pixel", "ps_6_6", "983a4ff5b7f5e8b6.pixel.hlsl", []),
     (0x983a_4ff5_b7f5_e8b6, Quad, 0xf74e_a57b_3291_0587, false, "983a4ff5b7f5e8b6.quad-mask-pixel", "ps_6_6", "983a4ff5b7f5e8b6.pixel.hlsl", ["-DQUAD_MASK=1"]),
     (0x9c4c_292a_e0e2_57c9, Pixel, 0x9712_4834_b3ba_304e, false, "9c4c292ae0e257c9.pixel", "ps_6_6", "9c4c292ae0e257c9.pixel.hlsl", []),
