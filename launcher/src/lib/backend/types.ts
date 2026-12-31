@@ -32,6 +32,8 @@ export interface BenchmarkRequest {
   variants: BenchmarkVariant[]
   /** The PortWatch board the reference track is flown for; its preset takes the place of the options above. */
   portwatch?: 'series-x' | 'series-s' | null
+  /** Only the downtown pass of PortWatch's track. */
+  short?: boolean
 }
 
 export interface BenchmarkSummary {
