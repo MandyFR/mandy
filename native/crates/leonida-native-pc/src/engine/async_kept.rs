@@ -101,6 +101,10 @@ extern "system" fn make(what: usize) -> usize {
         return original(what);
     }
     let nth = MADE.fetch_add(1, Ordering::Relaxed);
+    if nth == TRACKS - SPARE.load(Ordering::Relaxed) {
+        // (Not seen so far: what is lent would still be the contexts of the threads before.)
+        tracing::warn!("async compute: the title makes its recording threads anew, and the contexts to lend are those of the ones before");
+    }
     let pool = || POOL.0.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: what it is made of has the thread's first context at 8; the title takes and gives these bits with atomic instructions as well.
     let track = |context: usize| unsafe { ((context + TRACK) as *mut i32).replace(-1) };
