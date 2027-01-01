@@ -214,6 +214,17 @@ pub(crate) fn kept_here() -> usize {
     };
     kept_with(memory)
 }
+/// The same with the card in mind, and whether more may stay while there is memory to spare ([`with_spare`]). AMD's driver has some 70 KiB of the card's
+/// memory for each state besides the PC's: players' logs say 166 to 322 MiB for 3,076 of them as the game begins, 424 to 450 for 6,146 and 929 for
+/// 14,288 on a card of 10 GB (other PCs each time, and a few far off those). So no more than [`KEPT`] stay on an AMD card of 12 GB or less, whatever
+/// memory the PC has.
+pub(super) fn kept_on(kept: usize, amd: bool, card: u64) -> (usize, bool) {
+    match amd && card < 13 << 30 {
+        true => (kept.min(KEPT), false),
+        false => (kept, kept == KEPT),
+    }
+}
+
 /// On a PC that keeps [`KEPT`] of them as many again may stay while nobody misses the memory: a long trip there made hundreds of states anew that had been
 /// there minutes before, and each of them may stop a frame. So much stays free beside them, of the PC's memory and of what Windows can still promise.
 /// (Origin: NOTICE.md.) `LEONIDA_NATIVE_PIPELINES_SPARE=0`: never more than [`KEPT`].
@@ -2558,6 +2569,10 @@ pub(crate) mod tests {
         // Windows says a little less than there is.
         assert_eq!([8, 16, 32, 64].map(|gb: u64| kept_with((gb << 30) - (900 << 20))), [KEPT, KEPT, 2 * KEPT, 4 * KEPT]);
         assert!(kept_here() >= KEPT);
+        let (gib, all) = (1u64 << 30, [KEPT, 2 * KEPT, 4 * KEPT]);
+        assert_eq!(all.map(|n| kept_on(n, true, 10 * gib)), [(KEPT, false); 3], "each has some of an AMD card's memory");
+        assert_eq!(all.map(|n| kept_on(n, true, 16 * gib)), [(KEPT, true), (2 * KEPT, false), (4 * KEPT, false)]);
+        assert_eq!(all.map(|n| kept_on(n, false, 8 * gib)), [(KEPT, true), (2 * KEPT, false), (4 * KEPT, false)]);
         // A thread that sleeps is not at work.
         let at_work = AtWork::now();
         std::thread::sleep(Duration::from_millis(30));

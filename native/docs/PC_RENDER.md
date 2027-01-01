@@ -1085,11 +1085,11 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   card is gone. The log says `it is asked for again` at each refusal, and `there after <n> refusals` when it came. The step before play has its own way (below).
   Of the first 40 refusals each has its line, after that only every one at which their number has doubled.
   `LEONIDA_NATIVE_PIPELINES_AGAIN=0`: one refusal is for good, as up to 2.2.6.
-* **Not all stay.** The driver has 0.3 to 0.5 MB of ordinary memory for a state, none of the card's. The engine's 84,000 are out of the question, and all
+* **Not all stay.** The driver has 0.3 to 0.5 MB of ordinary memory for a state, and AMD's some 70 KiB of the card's besides (from players' logs). The engine's 84,000 are out of the question, and all
   that was ever drawn with grows with every hour of play. So 4,096 stay at the most on a PC with 16 GB, 8,192 on one with 32 and 16,384 on one with more
   (`LEONIDA_NATIVE_RENDER_PIPELINES=<n>`). A long trip draws with some 4,500, so a PC that keeps 4,096 keeps up to twice as many as long as 3 GiB of its memory are
   free beside them, and 4 GiB of what Windows can promise; what the cache of textures has in ordinary memory counts as free, for it makes room by itself.
-  Where less is free as many go as were too many (`LEONIDA_NATIVE_PIPELINES_SPARE=0`: never more than 4,096). Once a second
+  Where less is free as many go as were too many (`LEONIDA_NATIVE_PIPELINES_SPARE=0`: never more than 4,096). On an AMD card of 12 GB or less it is 4,096 whatever the PC has (`kept_on`). Once a second
   (`Pipelines::turn`, the thread `pc-pipelines`) those nobody wanted for longest go, but none that a draw wanted within the last minute. When a
   draw wants one again it is made from disk, in two thousandths of a second. The driver does not give the memory back to Windows, but takes it for the
   next ones: 4,454 pipelines made one after the other took 1.1 GB when 1,000 could stay, and all of them together 2.0 (`ahead.rs` has the test that
