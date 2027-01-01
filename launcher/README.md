@@ -24,7 +24,7 @@ generation during benchmarks. The history and notes are stored locally.
   file that lacks a language or whose text does not fit. An item with `"needs": "liveCount"` shows only in a launcher
   that counts its games. `"draft": true` marks a text that still has to be read over: take it out once it was.
 - **A message to every player**, without a release: [docs/launcher-message.md](../docs/launcher-message.md).
-- **How many people play.** While a game runs the launcher tells the team's relay its version, every ten minutes, unless
+- **How many people play.** While a game runs the launcher tells the team's relay its version, every hour, and when it ends, unless
   the player turned _Count me as a player_ off (SETTINGS › Launcher, or the button of the notice that says so once). PLAY
   asks the same relay how many are in game now, every five minutes at most while it is in view, and shows it under the
   headline; without that switch nothing is asked or shown. A player who turns it off is told of once: that somebody
