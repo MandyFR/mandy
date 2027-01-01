@@ -62,4 +62,17 @@ shorter! {
     (0xe819_d0b3_1c21_3166, Quad, 0xa0a5_13b3_cd5a_8f0f, false, "e819d0b31c213166.quad-mask-pixel", "ps_6_6", "e819d0b31c213166.pixel.hlsl", ["-DQUAD_MASK=1"], [Rows, Level: "all four pixels of a quad take the branch in which it reads at their level, and reads its neighbours for the read behind the next"]),
     (0xea2e_adde_5509_0b27, Mesh, 0x57c2_1e59_23ad_785c, false, "ea2eadde55090b27.mesh", "ms_6_6", "ea2eadde55090b27.mesh.hlsl", [], [Rows]),
     (0xfd46_5200_3220_8bed, Compute, 0x57ce_4a0c_8920_b75d, false, "fd46520032208bed.compute", "cs_6_6", "fd46520032208bed.compute.hlsl", ["-Gis"]),
+    // Compute programs timed beside the pack's own off the game (`shorter/alike`). Those that use waves are for NVIDIA alone.
+    (0x10ef_cf59_eb60_cca7, Compute, 0xe8b6_848c_928d_4088, false, "10efcf59eb60cca7.compute", "cs_6_6", "10efcf59eb60cca7.compute.hlsl", []),
+    (0x11ee_b27c_2d15_980d, Compute, 0x4b58_a0e4_e9ce_62c2, true, "11eeb27c2d15980d.compute", "cs_6_6", "11eeb27c2d15980d.compute.hlsl", []),
+    (0x17e7_3620_4a05_a105, Compute, 0x7727_8025_954d_bb08, true, "17e736204a05a105.compute", "cs_6_6", "17e736204a05a105.compute.hlsl", []),
+    (0x2918_22a2_79c0_7067, Compute, 0xf5c4_9d1c_092d_711c, true, "291822a279c07067.compute", "cs_6_6", "291822a279c07067.compute.hlsl", []),
+    (0x34d8_8edf_583f_3778, Compute, 0x931d_05f2_0b12_9aa3, true, "34d88edf583f3778.compute", "cs_6_6", "34d88edf583f3778.compute.hlsl", []),
+    (0x3811_b073_4e38_9cd6, Compute, 0x4e33_9294_aa10_49ca, false, "3811b0734e389cd6.compute", "cs_6_6", "3811b0734e389cd6.compute.hlsl", []),
+    (0x3d00_2bca_5106_9e01, Compute, 0xcd39_bcaa_4eb6_882c, false, "3d002bca51069e01.compute", "cs_6_6", "3d002bca51069e01.compute.hlsl", []),
+    (0x51e1_9585_b475_3814, Compute, 0x78f7_086f_197c_e741, true, "51e19585b4753814.compute", "cs_6_6", "51e19585b4753814.compute.hlsl", []),
+    (0x764c_a63d_aec9_c616, Compute, 0xc2ee_60c6_72aa_3234, true, "764ca63daec9c616.compute", "cs_6_6", "764ca63daec9c616.compute.hlsl", []),
+    (0x87bf_9e3f_2bf2_f052, Compute, 0x44fe_5e03_144f_35ac, true, "87bf9e3f2bf2f052.compute", "cs_6_6", "87bf9e3f2bf2f052.compute.hlsl", []),
+    (0xd3e5_b737_ea7c_c150, Compute, 0x1d2a_df8d_a902_19a1, false, "d3e5b737ea7cc150.compute", "cs_6_6", "d3e5b737ea7cc150.compute.hlsl", []),
+    (0xf753_697c_1c03_772b, Compute, 0xcd39_bcaa_4eb6_882c, false, "f753697c1c03772b.compute", "cs_6_6", "f753697c1c03772b.compute.hlsl", []),
 }

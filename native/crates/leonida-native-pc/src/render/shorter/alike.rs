@@ -20,12 +20,14 @@
 //! first n               the first group in x, of a dispatch the renderer has cut in two
 //! root slot word value  a word of the title's root constants
 //! size what n | w h d   words of a buffer, or texels (and `mips what n`)
-//! kind what 2D|3D|2DA|cube|buf|raw   what a view a program finds itself is, with a `u` behind for whole numbers, `w` for one to write
-//! one what              one channel of 32 bits, not four (for comparing samplers)
+//! kind what 2D|3D|2DA|cube|buf|raw|cbv   what a view a program finds itself is, with a `u` behind for whole numbers, `w` for one to write
+//! one what              one channel of 32 bits, not four (for comparing samplers, and for a buffer whose words are counted in)
 //! half what             four channels of 16 bits, not 32, as the game has most of its pictures: a card samples those faster
 //! edges what...         one word of 64 is nought, less than nothing, endless, not a number, tiny or huge in the odd rounds; `what@first-last` for only those words
 //! odd v...              the odd words are these instead
 //! sorted what           a list whose order is luck: compared as a set
+//! whole what...         a view of whole numbers, where the pack's data says only that its texels are four
+//! exact what...         its words are no numbers but bits: of two that would be no number as such each counts too
 //! each [what...]        every view it reads counts, and of those it writes the ones named: with one after the other shown a word off, ours is to
 //!                       write something else
 //! rounded n...          these targets of a pixel program may end on other last bits: what is more than a step of the 16-bit number it is kept in counts
@@ -69,7 +71,7 @@ const ODD: [f32; 12] = [0.0, -0.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 1
 enum Kind {
     Constants,
     Raw,
-    Typed,
+    Typed { one: bool },
     Texture { dimension: u8, one: bool },
 }
 
@@ -82,6 +84,7 @@ struct Thing {
     mips: u32,
     shift: u32,
     sorted: bool,
+    exact: bool,
     half: bool,
     edges: Vec<(usize, usize)>,
 }
@@ -145,19 +148,22 @@ impl Recipe {
 
     /// What the recipe says of `what` itself.
     fn thing(&self, what: &str, kind: Kind, whole: bool, written: bool, shift: u32) -> Thing {
-        let mut t = Thing { kind, whole, written, size: [0; 3], mips: 1, shift, sorted: false, half: false, edges: Vec::new() };
+        let mut t = Thing { kind, whole, written, size: [0; 3], mips: 1, shift, sorted: false, exact: false, half: false, edges: Vec::new() };
         for w in self.lines.iter().filter(|w| w.get(1..).is_some_and(|of| of.iter().any(|w| w.split('@').next() == Some(what)))) {
             match w[0].as_str() {
                 "kind" => {
                     (t.whole, t.written) = (w[3..].iter().any(|w| w == "u"), w[3..].iter().any(|w| w == "w"));
                     t.kind = match w[2].as_str() {
                         "raw" => Kind::Raw,
-                        "buf" => Kind::Typed,
+                        "cbv" => Kind::Constants,
+                        "buf" => Kind::Typed { one: false },
                         d => Kind::Texture { dimension: match d { "2D" => 2, "3D" => 4, "cube" => 5, "2DA" => 7, _ => panic!("{d}") }, one: false },
                     };
                 }
-                "one" => if let Kind::Texture { one, .. } = &mut t.kind { *one = true },
+                "one" => if let Kind::Texture { one, .. } | Kind::Typed { one } = &mut t.kind { *one = true },
                 "sorted" => t.sorted = true,
+                "exact" => t.exact = true,
+                "whole" => t.whole = true,
                 "half" => t.half = true,
                 "edges" => t.edges.extend(w[1..].iter().filter(|w| w.split('@').next() == Some(what)).map(|w| match w.split_once('@') {
                     Some((_, at)) => at.split_once('-').map(|(a, b)| (number(a) as usize, number(b) as usize)).unwrap(),
@@ -240,7 +246,7 @@ impl Recipe {
 
 impl Thing {
     fn channels(&self) -> usize {
-        if let Kind::Texture { one: true, .. } = self.kind { 1 } else { 4 }
+        if let Kind::Texture { one: true, .. } | Kind::Typed { one: true } = self.kind { 1 } else { 4 }
     }
 
     /// Bytes of a texel.
@@ -272,8 +278,8 @@ impl Thing {
     fn format(&self) -> DXGI_FORMAT {
         match (self.kind, self.whole) {
             _ if self.half => DXGI_FORMAT_R16G16B16A16_FLOAT,
-            (Kind::Texture { one: true, .. }, false) => DXGI_FORMAT_R32_FLOAT,
-            (Kind::Texture { one: true, .. }, true) => DXGI_FORMAT_R32_UINT,
+            (Kind::Texture { one: true, .. } | Kind::Typed { one: true }, false) => DXGI_FORMAT_R32_FLOAT,
+            (Kind::Texture { one: true, .. } | Kind::Typed { one: true }, true) => DXGI_FORMAT_R32_UINT,
             (_, false) => DXGI_FORMAT_R32G32B32A32_FLOAT,
             (_, true) => DXGI_FORMAT_R32G32B32A32_UINT,
         }
@@ -395,12 +401,16 @@ fn show(gpu: &Gpu, m: &Made, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let (raw, words) = (t.kind == Kind::Raw, (t.size[0] + 32) & !31);
     // SAFETY: views of what is there, in our own heap.
     unsafe {
+        if t.kind == Kind::Constants {
+            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: m.there.GetGPUVirtualAddress(), SizeInBytes: (t.size[0] * 4).next_multiple_of(256) };
+            return gpu.device.CreateConstantBufferView(Some(&desc), at);
+        }
         if t.written {
             let (dimension, what) = match t.kind {
                 Kind::Texture { dimension: 2, .. } => (D3D12_UAV_DIMENSION_TEXTURE2D, D3D12_UNORDERED_ACCESS_VIEW_DESC_0::default()),
                 Kind::Texture { dimension: 4, .. } => (D3D12_UAV_DIMENSION_TEXTURE3D, D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture3D: D3D12_TEX3D_UAV { WSize: t.size[2], ..Default::default() } }),
                 Kind::Texture { .. } => (D3D12_UAV_DIMENSION_TEXTURE2DARRAY, D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_UAV { ArraySize: t.size[2], ..Default::default() } }),
-                _ => (D3D12_UAV_DIMENSION_BUFFER, D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { NumElements: if raw { words } else { t.size[0] / 4 }, Flags: if raw { D3D12_BUFFER_UAV_FLAG_RAW } else { D3D12_BUFFER_UAV_FLAG_NONE }, ..Default::default() } }),
+                _ => (D3D12_UAV_DIMENSION_BUFFER, D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { NumElements: if raw { words } else { t.size[0] / t.channels() as u32 }, Flags: if raw { D3D12_BUFFER_UAV_FLAG_RAW } else { D3D12_BUFFER_UAV_FLAG_NONE }, ..Default::default() } }),
             };
             let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: if raw { DXGI_FORMAT_R32_TYPELESS } else { t.format() }, ViewDimension: dimension, Anonymous: what };
             return gpu.device.CreateUnorderedAccessView(&m.there, None, Some(&desc), at);
@@ -412,7 +422,7 @@ fn show(gpu: &Gpu, m: &Made, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             Kind::Texture { dimension: 4, .. } => (D3D12_SRV_DIMENSION_TEXTURE3D, D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture3D: D3D12_TEX3D_SRV { MipLevels: mip, ..Default::default() } }),
             Kind::Texture { dimension: 5, .. } => (D3D12_SRV_DIMENSION_TEXTURECUBE, D3D12_SHADER_RESOURCE_VIEW_DESC_0 { TextureCube: D3D12_TEXCUBE_SRV { MipLevels: mip, ..Default::default() } }),
             Kind::Texture { .. } => (D3D12_SRV_DIMENSION_TEXTURE2DARRAY, D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MipLevels: mip, ArraySize: t.size[2], ..Default::default() } }),
-            _ => (D3D12_SRV_DIMENSION_BUFFER, D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { NumElements: if raw { words } else { t.size[0] / 4 }, Flags: if raw { D3D12_BUFFER_SRV_FLAG_RAW } else { D3D12_BUFFER_SRV_FLAG_NONE }, ..Default::default() } }),
+            _ => (D3D12_SRV_DIMENSION_BUFFER, D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { NumElements: if raw { words } else { t.size[0] / t.channels() as u32 }, Flags: if raw { D3D12_BUFFER_SRV_FLAG_RAW } else { D3D12_BUFFER_SRV_FLAG_NONE }, ..Default::default() } }),
         };
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: if raw { DXGI_FORMAT_R32_TYPELESS } else { t.format() }, ViewDimension: dimension, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, Anonymous: what };
         gpu.device.CreateShaderResourceView(&m.there, Some(&desc), at);
@@ -492,7 +502,7 @@ impl<'a> Stand<'a> {
             views.sort_by_key(|v| v.0);
             for (n, (at, v)) in views.into_iter().enumerate() {
                 let what = if written { format!("u{}", b.uavs[n].0) } else { format!("s{}", registers.next().unwrap().0) };
-                let kind = match v.shape & 0x7f { 10 => Kind::Typed, 11 => Kind::Raw, dimension => Kind::Texture { dimension, one: false } };
+                let kind = match v.shape & 0x7f { 10 => Kind::Typed { one: false }, 11 => Kind::Raw, dimension => Kind::Texture { dimension, one: false } };
                 let by = if v.shift_index == 0xff { 0 } else { shift(v.shift_index) };
                 s.stand(what, kind, v.shape & 0x80 != 0, written, by);
                 show(gpu, s.made.last().unwrap(), s.place(slot + at));
@@ -519,13 +529,14 @@ impl<'a> Stand<'a> {
             show(gpu, s.made.last().unwrap(), s.place(number));
             let by = s.made.last().unwrap().thing.shift;
             shift_list[number as usize] = by * 4;
-            strides[number as usize] = 1;
+            // (A buffer that was made as constants has none, and is read as such.)
+            strides[number as usize] = u32::from(s.made.last().unwrap().thing.kind != Kind::Constants);
             if let Some((slot, entry)) = what.strip_prefix('e').and_then(|e| e.split_once('.')) {
                 tables[(slot.parse::<u32>().unwrap() * TABLE + entry.parse::<u32>().unwrap()) as usize] = if packed { number | by << 28 } else { number };
             }
         }
         for (n, list) in [&tables, &shift_list, &tables, &strides].into_iter().enumerate() {
-            let t = Thing { kind: Kind::Raw, whole: false, written: false, size: [list.len() as u32, 1, 1], mips: 1, shift: 0, sorted: false, half: false, edges: Vec::new() };
+            let t = Thing { kind: Kind::Raw, whole: false, written: false, size: [list.len() as u32, 1, 1], mips: 1, shift: 0, sorted: false, exact: false, half: false, edges: Vec::new() };
             let m = Made { what: format!("system {n}"), there: make(device, &t), thing: t };
             put(gpu, &m, list);
             show(gpu, &m, s.place(views::SYSTEM + n as u32));
@@ -553,7 +564,7 @@ impl<'a> Stand<'a> {
             // SAFETY: targets of ours.
             unsafe {
                 for (n, target) in signature_targets(code).into_iter().enumerate() {
-                    let t = Thing { kind: Kind::Texture { dimension: 2, one: false }, whole: target, written: false, size: [recipe.target[0], recipe.target[1], 1], mips: 1, shift: 0, sorted: false, half: false, edges: Vec::new() };
+                    let t = Thing { kind: Kind::Texture { dimension: 2, one: false }, whole: target, written: false, size: [recipe.target[0], recipe.target[1], 1], mips: 1, shift: 0, sorted: false, exact: false, half: false, edges: Vec::new() };
                     let format = t.format();
                     let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: t.size[0].into(), Height: t.size[1], DepthOrArraySize: 1, MipLevels: 1, Format: format, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default() };
                     let mut there: Option<ID3D12Resource> = None;
@@ -782,6 +793,12 @@ fn apart(a: &[u32], b: &[u32]) -> Option<(usize, u64, usize)> {
     Some((odd.len(), far, odd[0]))
 }
 
+/// The same where the words are no numbers.
+fn other_bits(a: &[u32], b: &[u32]) -> Option<(usize, u64, usize)> {
+    let odd: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
+    Some((odd.len(), u64::MAX, *odd.first()?))
+}
+
 /// Which words are more than one step apart in the half floats that the pictures are kept in, or are no number only once: how many, and the farthest.
 fn apart_when_kept(a: &[u32], b: &[u32]) -> (usize, Option<usize>) {
     let nan = |w: u32| w & 0x7fff_ffff > 0x7f80_0000;
@@ -836,7 +853,7 @@ fn the_card_makes_the_same_of_both() {
                     let before = if what.starts_with('t') { vec![] } else { let mut w = recipe.fill(what, thing, round); if thing.sorted { w.sort_unstable() } w };
                     let touched = a.iter().zip(&before).filter(|(a, b)| a != b).count();
                     let kinds = a.iter().collect::<std::collections::HashSet<_>>().len();
-                    let said = apart(a, b);
+                    let said = if thing.exact { other_bits(a, b) } else { apart(a, b) };
                     if round == 0 || said.is_some() {
                         let (kept, worst) = apart_when_kept(a, b);
                         println!("  round {round} {what}: {touched} of {} words written, {kinds} values; {}", a.len(), said.map_or("the same".to_owned(), |(n, far, first)| format!("{n} OTHERS, {kept} of them more than a step of a half float{}, up to {far} apart, first at {first}: {:08x} and {:08x} ({} and {})", worst.map_or(String::new(), |w| format!(" (the worst {} and {})", f32::from_bits(a[w]), f32::from_bits(b[w]))), a[first], b[first], f32::from_bits(a[first]), f32::from_bits(b[first]))));
@@ -938,4 +955,6 @@ fn a_recipe_says_what_lies_where() {
     // The same values for the same round, others for another.
     assert!(r.fill("b128", &b, 1) == r.fill("b128", &b, 1) && w != r.fill("b128", &b, 1));
     assert_eq!(apart(&[1, 0x7fc0_0000, 5], &[1, 0xffc0_0001, 7]), Some((1, 2, 2)));
+    assert_eq!(other_bits(&[1, 0x7fc0_0000, 5], &[1, 0xffc0_0001, 7]), Some((2, u64::MAX, 1)));
+    assert!(other_bits(&[1, 0x7fc0_0000], &[1, 0x7fc0_0000]).is_none() && Recipe::read("exact u0").thing("u0", Kind::Typed { one: false }, false, true, 0).exact);
 }

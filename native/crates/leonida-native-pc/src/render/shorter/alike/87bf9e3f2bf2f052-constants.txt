@@ -1,0 +1,69 @@
+# 2048 meshlets of 128 instances, whose records are constants.
+
+rounds 4
+again 16
+dispatch 2048 1 1
+root 1 0 0x18000010
+root 1 1 700
+root 1 2 703
+root 1 3 704
+t128 = 0
+t128 @17 = 512.0 512.0
+# The view: where the lists are, the light's view and picture, its reach, its planes.
+s0 = 0
+s0 @0 = 0 16384 32768
+s0 @3 = 1.0 0.0 0.0 0.0  0.0 1.0 0.0 0.0  0.0 0.0 1.0 0.0  0.0 0.0 0.0 1.0
+s0 @19 = 1.0 0.0 0.0 0.0  0.0 1.0 0.0 0.0  0.0 0.0 0.0 -1.0  0.0 0.0 0.1 0.0
+s0 @61 = 0.0 0.0 -18.0 16.0
+s0 @65+4*12 f -1 1
+s0 @66+4*12 f -1 1
+s0 @67+4*12 f -1 1
+s0 @68+4*12 f 5 30
+s0 @113 one 0 3 6 12
+size s1 512 512
+one s1
+mips s1 10
+s1 log 0.003 0.02
+size u0 64
+u0 = 0
+size u1 262144
+sorted u1
+u1 = 0
+kind h700 cbv
+size h700 10240
+h700 = 0
+h700 @0+6*128 = 701
+h700 @0+6*128 bits 24 8 u 0 7
+h700 @1+6*128 u 0 127
+h700 @3+6*128 one 0x20000000 0x10000400 0x00000800 0x21000000 0x11000400 0x01000800
+h700 @4+6*128 one 0 0x00102000 0x00204000 0x00306000 0x00408000 0x0050a000 0x0060c000 0x0070e000
+h700 @4096+1*1536 f -0.02 0.02
+h700 @4096+12*128 = 0.5
+h700 @4101+12*128 = 0.4
+h700 @4106+12*128 = 0.5
+h700 @4099+12*128 f -14 14
+h700 @4103+12*128 f -14 14
+h700 @4107+12*128 f -40 -4
+h700 @8192+1*2048 bits 0 16 u 0 127
+h700 @8192+1*2048 bits 16 16 u 0 63
+# The mesh: how many meshlets, each one's vertices and triangles, the triangles, the vertices' places.
+kind h701 raw
+size h701 2560
+h701 u 0 0x001fffff
+h701 @0 = 64 1200 0
+h701 @3+4*64 bits 0 7 u 20 127
+h701 @3+4*64 bits 7 7 u 20 127
+h701 @3+4*64 bits 14 18 = 0
+h701 @4+4*64 bits 0 16 u 0 900
+h701 @4+4*64 bits 16 16 u 0 900
+h701 @1459+1*1024 bits 0 16 u 0 511
+h701 @1459+1*1024 bits 16 16 u 0 511
+kind h703 raw
+size h703 12288
+h703 u 0 0xffffffff
+h703 @0+1*4096 f -3 3
+kind h704 raw
+size h704 12288
+h704 u 0 0xffffffff
+h704 @0+1*4096 f -3 3
+h704 @8 = 0xffffffff 0xffffffff 0xffffffff

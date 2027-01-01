@@ -5,7 +5,7 @@
 //! meant when it was written. Three things have to hold, or the pack's own runs ([`Shorter::fits`]):
 //! * the binding data the pack has for the program is, byte for byte, what the source was written against (its BLAKE3 is in the list);
 //! * both declare the same signatures: what a mesh program hands on is what the pixel program behind it takes;
-//! * it declares nothing to bind, and asks nothing of the card, that the pack's own does not.
+//! * it declares nothing to bind, and asks nothing of the card, that the pack's own does not (one for NVIDIA alone may use waves: all of those cards have them).
 //!
 //! A pack of another kind of card, one made by another version, or a program of ours in the pack therefore keeps what it has. A driver that refuses
 //! one gets the pack's ([`super::pack::Pack::own`]).
@@ -18,6 +18,8 @@
 //! made-up inputs (RTX 4070 Laptop, `shorter/alike.rs`): the local exposure's grid (fd465200) -53 %, the sun's shadow outside the cascades (65de113e,
 //! 804b342c) -35 to -67 %, the bins of rays (2809db6c, 9d1d228b) -69 to -88 %. The bins and the grid come out the same bit for bit. The shadow is what the
 //! game's own arithmetic gives; the pack's has fast floats for these cards, and up to 0.07 % of its pixels end on other last bits.
+//! Twelve more were timed in the same way, and come out the same bit for bit: 10efcf59 -92 %, 11eeb27c -73 %, 34d88edf -46 to -66 %, 3811b073 -54 %,
+//! 17e73620 -49 %, d3e5b737 -42 to -48 %, 3d002bca -40 %, 764ca63d -35 %, 291822a2 -31 %, f753697c -19 %, 87bf9e3f -11 to -16 %, 51e19585 -12 to -17 %.
 //! A sixth (940c2635, the light from the probes for what light goes through) has the values of the game's own arithmetic too, for 7 to 12 % less where
 //! surfaces are large and nothing less where every pixel is another one.
 //! A seventh (34fb51b8, the light that bounces) is the pack's own source as it is now, for packs made before it: it reads the light round a point four
@@ -133,6 +135,10 @@ fn asks(code: &[u8]) -> u64 {
     part(code, b"SFI0").and_then(|p| p.first_chunk()).map_or(0, |b| u64::from_le_bytes(*b))
 }
 
+/// What every NVIDIA card with ray tracing can do, so a program for them alone may ask for it where the pack's own does not: waves
+/// (`D3D_SHADER_REQUIRES_WAVE_OPS`).
+const ALL_OF_NVIDIA: u64 = 0x4000;
+
 impl Shorter {
     /// Whether it may run in the place of `code`, which binds what `bindings` says.
     fn fits(&self, bindings: &[u8], code: &[u8]) -> bool {
@@ -143,7 +149,7 @@ impl Shorter {
     fn why_not(&self, bindings: &[u8], code: &[u8]) -> Option<&'static str> {
         if blake3::hash(bindings).as_bytes()[..8] != self.binds.to_be_bytes() {
             Some("other binding data")
-        } else if asks(self.code) & !asks(code) != 0 {
+        } else if asks(self.code) & !(asks(code) | if self.nvidia { ALL_OF_NVIDIA } else { 0 }) != 0 {
             Some("it asks more of the card")
         } else if ![b"ISG1", b"OSG1", b"PSG1"].iter().all(|name| signature(self.code, name).is_some_and(|own| Some(own) == signature(code, name))) {
             Some("another signature")
