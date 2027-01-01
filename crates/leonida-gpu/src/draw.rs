@@ -601,9 +601,9 @@ pub(crate) struct State {
     /// asked the list about: a bind of the same takes no lock of the list's.
     /// Cached `(list_id, heaps, gpu)` for `heap_buffers` ([0]) and `view_shifts` ([1]).
     heap_tables: [(u64, [usize; 2], u64); 2],
-    /// The dynamic slots the list holds: title heap, first, count; given
-    /// back when the list has run, is reset or released.
-    dynamic: Vec<(usize, u32, u32)>,
+    /// The dynamic slots the list holds: host heap's number, first, count;
+    /// given back when the list has run, is reset or released.
+    dynamic: Vec<(u64, u32, u32)>,
     /// The host resources of the views made at single slots of the list's
     /// own that its tables' lists name (views not staged, unsigned twins):
     /// held until the list has run.
@@ -5591,17 +5591,16 @@ impl State {
             0 => None,
             h => Some(crate::descriptor::heap(h as This)),
         };
-        let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
+        let Some(host) = heap.and_then(|h| h.host()) else {
             once!("draw: dropped, its replacement binds table views without a bound view heap");
             return None;
         };
-        let heap_key = std::ptr::from_ref(heap) as usize;
         let n = promoted.tables.len() as u32;
         let Some(first) = host.dynamic(n) else {
             once!(n, "draw: dropped, no free run of slots for its replacement's table views");
             return None;
         };
-        self.dynamic.push((heap_key, first, n));
+        self.dynamic.push((host.serial, first, n));
         for (at, t) in promoted.tables.iter().enumerate() {
             let index = first + at as u32;
             let view = self.promoted_view(compute, t.table, t.entry);
@@ -5745,7 +5744,7 @@ impl State {
                 };
                 #[cfg(feature = "diagnostics")]
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS, 1);
-                self.dynamic.push((key.0, index, 1));
+                self.dynamic.push((host.serial, index, 1));
                 if let Some((a, s)) = &shadow {
                     // SAFETY: a live buffer.
                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
@@ -9211,7 +9210,7 @@ impl State {
             Some(first) => (first, SINGLES_AT_ONCE),
             None => (host.dynamic(each)?, each),
         };
-        self.dynamic.push((heap_key, first, n));
+        self.dynamic.push((host.serial, first, n));
         #[cfg(feature = "diagnostics")]
         crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_SINGLES, u64::from(n));
         self.singles.1.extend((first..first + n).step_by(each as usize).skip(1).rev());
@@ -11846,7 +11845,7 @@ pub(crate) mod tests {
         state.set_pipeline(0x1234 as crate::object::This);
         state.upload_block(0x1000, 64);
         // (Slots of no heap there is: given back to nobody.)
-        state.dynamic.push((7, 16, 4));
+        state.dynamic.push((u64::MAX, 16, 4));
         let serial = state.live.begin();
         state.tables_gone = true;
         let mut bare = State::bare();
@@ -11854,7 +11853,7 @@ pub(crate) mod tests {
         state.clear_for_recycle();
         assert!(state.dynamic.is_empty() && state.live.serial() == 0 && !state.tables_gone && !state.is_bare());
         assert!(state.upload_blocks.is_empty() && state.pipeline == 0);
-        assert!(bare.is_bare() && bare.dynamic == [(7, 16, 4)] && bare.live.serial() == serial && bare.tables_gone);
+        assert!(bare.is_bare() && bare.dynamic == [(u64::MAX, 16, 4)] && bare.live.serial() == serial && bare.tables_gone);
 
         // The next list in the same state has a place of its own in the order of lists.
         let next = state.live.begin();

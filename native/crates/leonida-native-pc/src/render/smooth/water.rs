@@ -4,13 +4,13 @@
 //!
 //! All it takes is in the table of the engine's step, right behind which it runs. Points that are no water keep what the engine wrote.
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::super::clock;
 use super::super::engine::Pipe;
+use super::super::left::Left;
 use super::super::passes::{Is, Pass, texture, turn};
 use super::super::rays;
 use super::super::recorder::Recorder;
@@ -218,13 +218,13 @@ struct Kept {
     pass: Option<Pass>,
     history: Option<History>,
     /// Those that lists on their way may still use.
-    left: Vec<(Instant, History)>,
+    left: Left<History>,
 }
 
 // SAFETY: D3D12's objects are free-threaded.
 unsafe impl Send for Kept {}
 
-static KEPT: Mutex<Kept> = Mutex::new(Kept { pass: None, history: None, left: Vec::new() });
+static KEPT: Mutex<Kept> = Mutex::new(Kept { pass: None, history: None, left: Left::new("water") });
 
 /// Records it; all textures are at home, before and after.
 pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, w: &Water) -> Result<(), String> {
@@ -232,9 +232,9 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, w
     let of = size(w.lit);
     let mut kept = held(&KEPT);
     let kept = &mut *kept;
-    kept.left.retain(|(since, _)| since.elapsed() < Duration::from_secs(5));
+    drop(kept.left.done());
     if kept.history.as_ref().is_some_and(|h| h.size != of) {
-        kept.left.extend(kept.history.take().map(|h| (Instant::now(), h)));
+        kept.left.put(kept.history.take());
     }
     if kept.history.is_none() {
         let [a, b] = [(); 2].map(|()| texture(device, of, FORMAT));

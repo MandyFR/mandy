@@ -14,8 +14,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16_UINT};
 use windows::core::{HRESULT, Interface};
 
-use super::{COPY_NEXT, ComputePass, RT_AFTER, RT_BETWEEN, Recorder, Stamped};
-use crate::barriers::{Global, LAYOUT_UNDEFINED, Texture};
+use super::{COPY_NEXT, ComputePass, RT_AFTER, RT_BEFORE, RT_BETWEEN, Recorder, Stamped};
+use crate::barriers::{FULL, Global, LAYOUT_UNDEFINED, Texture};
 use crate::deferrec::Broken;
 
 // ---- objects that count their references ----
@@ -954,6 +954,23 @@ fn noting_ends_at_a_direct_use_and_begins_again() {
     let none = mock.recorder(false);
     assert!(!none.noting() && none.section().is_none());
     closed(&r);
+}
+
+/// A title's wait for everything, put off behind a batch of builds: the wait
+/// that names the builds is recorded first, in a call of its own.
+#[test]
+fn a_wait_for_everything_comes_behind_the_one_that_names_the_builds() {
+    let (want, got) = (MockList::new(), MockList::new());
+    let (a, b) = (want.recorder(false), got.recorder(false));
+    for wait in [RT_BEFORE, RT_AFTER, FULL] {
+        a.barrier(&[wait], &[]);
+    }
+    assert!(!b.rt_batch(&[(0, 10)], false));
+    b.rt_before();
+    b.rt_batch_done(&[(0, 10)], false);
+    b.owe(&[FULL], &[]);
+    b.settle();
+    assert_eq!(want.taken(), got.taken());
 }
 
 /// A list of builds and draws by turns waits for what was noted once, at the

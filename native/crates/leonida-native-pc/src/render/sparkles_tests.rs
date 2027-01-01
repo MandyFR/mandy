@@ -88,7 +88,7 @@ fn a_point_that_flashes_is_brought_down_and_nothing_else() {
     assert_eq!(after.iter().position(|&there| there), Some(rule::RELEASE as usize - 1), "{after:?}");
     ask(Some(false));
     assert!(look(&flashes).is_none());
-    assert!(ALL.lock().unwrap().as_ref().is_some_and(|all| all.kept.is_none() && !all.left.is_empty()));
+    assert!(ALL.lock().unwrap().as_ref().is_some_and(|all| all.kept.is_none()) && LEFT.has_any());
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
 }

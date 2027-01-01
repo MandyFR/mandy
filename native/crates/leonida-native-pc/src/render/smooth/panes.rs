@@ -8,13 +8,13 @@
 //! Mostly there is no such glass on the screen, and that costs next to nothing: a first step looks at one point of each eight by eight, and writes down that it
 //! found some. The rest runs only while it did a moment ago. (The processor reads that some frames late, which nobody sees.)
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::super::clock;
 use super::super::engine::Pipe;
+use super::super::left::Left;
 use super::super::passes::{Is, Pass, texture, turn};
 use super::super::recorder::Recorder;
 use super::super::records::Says;
@@ -74,7 +74,7 @@ struct Kept {
     /// What the engine's layer is made anew in, and its size.
     between: Option<([u32; 2], ID3D12Resource)>,
     /// Those that lists on their way may still use.
-    left: Vec<(Instant, ID3D12Resource)>,
+    left: Left<ID3D12Resource>,
     /// How many looks there were, and how often two panes got one direction.
     looked: u32,
     evened: u64,
@@ -83,7 +83,7 @@ struct Kept {
 // SAFETY: D3D12's objects are free-threaded; the mapped word is only read.
 unsafe impl Send for Kept {}
 
-static KEPT: Mutex<Kept> = Mutex::new(Kept { looks: None, evens: None, found: None, between: None, left: Vec::new(), looked: 0, evened: 0 });
+static KEPT: Mutex<Kept> = Mutex::new(Kept { looks: None, evens: None, found: None, between: None, left: Left::new("panes"), looked: 0, evened: 0 });
 
 /// Whether the engine chooses the rays of glass with this program.
 pub(super) fn before(hash: u64) -> bool {
@@ -118,7 +118,7 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, l
     let of = size(layer);
     let mut kept = held(&KEPT);
     let kept = &mut *kept;
-    kept.left.retain(|(since, _)| since.elapsed() < Duration::from_secs(5));
+    drop(kept.left.done());
     if kept.looks.is_none() {
         kept.looks = Some(Pass::new(device, LOOKS, 3, 1, 1)?);
         kept.found = Some(Found::new(device)?);
@@ -139,7 +139,7 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, l
 
     let there = since(last, now, COUNTS);
     if kept.between.as_ref().is_some_and(|(size, _)| *size != of || !since(last, now, RESTS)) {
-        kept.left.extend(kept.between.take().map(|(_, t)| (Instant::now(), t)));
+        kept.left.put(kept.between.take().map(|(_, t)| t));
     }
     if !there {
         return Ok(false);

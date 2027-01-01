@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use leonida_time_left::{Countdown, Pace, Times, awake, step, tells};
+use leonida_time_left::{Countdown, Pace, Times, awake, plausible, step, tells};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
@@ -428,7 +428,7 @@ fn compiled_for(head: &[u8], places: &Places, files: &[PathBuf], amd: bool) -> b
     }
     // (What earlier starts took, beside the folder of the pipelines: `apps/game/src/play.rs` goes by it, too.)
     let times = places.pipelines.with_file_name(Times::FILE);
-    let (began, from, mut speed) = (Instant::now(), awake(), Speed::new(Times::read(&times).each(step::NATIVE_PIPELINES)));
+    let (began, from, mut speed) = (Instant::now(), awake(), Speed::of(&Times::read(&times)));
     let (mut tried, mut shown, mut said, mut last) = (false, false, false, Far::default());
     // The launcher that started all this shows it too (`apps/game/src/play.rs` hands it on).
     let shows = std::env::var("MANDY_LAUNCHER").is_ok_and(|v| v.trim() == "1");
@@ -497,7 +497,7 @@ fn compiled_for(head: &[u8], places: &Places, files: &[PathBuf], amd: bool) -> b
         Ok((true, names, _)) => {
             Broken::gone_over(&folder);
             tracing::info!("PC renderer: everything is compiled before play: {missing} pipelines, {minutes:.1} minutes");
-            let _ = Times::add(&times, &took(last, awake() - from));
+            let _ = Times::take(&times, &took(last, awake() - from));
             let place = Place::among(&names, amd);
             if amd && place.is_none() && driver::of_amd(&names) {
                 tracing::warn!("PC renderer: AMD's driver had no first archive for what was compiled: the next start looks again");
@@ -583,7 +583,7 @@ fn depends(places: &Places) -> Vec<PathBuf> {
     let own = own_list(places);
     // (Named only where it is: nobody without mods looks through everything again for it.)
     let more = Some(places.more()).filter(|more| more.is_file());
-    std::iter::once(places.programs.clone()).chain(more).chain(places.packed().and_then(Result::ok)).chain(known(places).into_iter().filter(|list| *list != own)).collect()
+    std::iter::once(places.programs.clone()).chain(more).chain(places.packed().and_then(Result::ok)).chain(places.woven().and_then(Result::ok)).chain(known(places).into_iter().filter(|list| *list != own)).collect()
 }
 
 /// This PC's own list ([`super::met`]).
@@ -947,6 +947,20 @@ impl Stands {
     }
 }
 
+/// How much of the time that `work` takes is over when `done` of it is, as so much of the work: for the whole list, whose first pipelines are the largest and whose
+/// small ones come in one go. (Two starts of an M4 Max with nothing in D3DMetal's store, 368 and 333 s, went like this to within two in a hundred all the way. An
+/// RTX 5070 Ti's of 583 s had 33, 68, 137 and 326 s behind it by this where it was at 31, 60, 120 and 300.)
+fn over(done: u32, work: u32) -> u32 {
+    const AT: [(f64, f64); 13] =
+        [(0.0, 0.0), (0.05, 0.071), (0.1, 0.128), (0.2, 0.235), (0.3, 0.357), (0.4, 0.47), (0.5, 0.569), (0.6, 0.649), (0.7, 0.729), (0.72, 0.79), (0.8, 0.865), (0.9, 0.931), (1.0, 1.0)];
+    let is = f64::from(done) / f64::from(work.max(1));
+    let part = AT.windows(2).find(|two| is <= two[1].0).map_or(1.0, |two| {
+        let ((from, low), (to, high)) = (two[0], two[1]);
+        low + (high - low) * (is - from) / (to - from)
+    });
+    (part * f64::from(work)) as u32
+}
+
 /// How long it still takes: as it went on this PC before, and more and more as it goes now ([`Pace`]).
 #[derive(Default)]
 struct Speed {
@@ -957,18 +971,27 @@ struct Speed {
 }
 
 impl Speed {
+    /// By what a start before took here, and by what the programs of this one tell, so that a time is known at a PC's first start, too
+    /// (`apps/game/src/play.rs` notes it behind them).
+    fn of(times: &Times) -> Speed {
+        let (known, foreseen) = (times.each(step::NATIVE_PIPELINES), times.each(step::NATIVE_FORESEEN));
+        Speed::new(foreseen.map_or(known, |foreseen| Some(plausible(known, foreseen))))
+    }
+
     fn new(known: Option<f64>) -> Speed {
         Speed { known, ..Speed::default() }
     }
 
     /// How long the rest takes at `secs`; nothing: that is not known yet.
-    fn left(&mut self, secs: f64, Far { done, work, .. }: Far) -> Option<Duration> {
+    fn left(&mut self, secs: f64, Far { done, work, missing, looked, .. }: Far) -> Option<Duration> {
         if work == 0 {
             return None;
         }
         if done >= work {
             return Some(Duration::ZERO);
         }
+        // (Of a whole list it is known which part of the time is over when so much of the work is done.)
+        let done = if tells(missing as usize, looked as usize) { over(done, work) } else { done };
         let pace = self.goes.get_or_insert_with(|| Pace::new(self.known, f64::from(work), secs));
         let left = pace.left(secs, f64::from(done), f64::from(work - done));
         // (0: it never was known.)
@@ -1292,13 +1315,10 @@ fn all(
         let Some(_begun) = turn_of.begins(&tight, &|| over.load(Relaxed)) else { return drop(skipped.fetch_add(1, Relaxed)) };
         let (_, (of, quad)) = &wanted[i];
         let (began, suspect) = (Instant::now(), first.get(&i).copied());
-        let (mut place, mut without) = (suspect, false);
+        let (mut place, mut without) = (None, false);
         let mut begins = |name, of: &dyn std::fmt::Display| {
             if let Some(hand) = hand {
-                match suspect {
-                    Some(at) => hand.alone(at),
-                    None => place = hand.begins(name, of),
-                }
+                place = begins_form(hand, suspect, place, name, of);
             }
         };
         let kept = pipelines.keep_told(of, *quad, &mut begins);
@@ -1326,7 +1346,8 @@ fn all(
             let since = Instant::now();
             driver::quiet(&mut |_| since.elapsed() < CALM);
         }
-        match hand.zip(place) {
+        // (A suspect of which no form was begun still has its place.)
+        match hand.zip(place.or(suspect)) {
             Some((hand, at)) if without => hand.has_no_memory(at),
             Some((hand, at)) => hand.ends(at),
             None => {}
@@ -1350,6 +1371,23 @@ fn all(
         tracing::warn!("PC renderer: what is compiled cannot be written: is the disk full?");
     }
     Ok((said(at), whole && has_list))
+}
+
+/// The place in `hand` of the form `name` of a pipeline, which is begun now; `before` is that of the form tried before it, and is given back. A `suspect`'s
+/// first form is the one it has its place for; every one is made alone.
+fn begins_form(hand: &InHand, suspect: Option<usize>, before: Option<usize>, name: Name, of: &dyn std::fmt::Display) -> Option<usize> {
+    if let (Some(at), None) = (suspect, before) {
+        hand.alone(at);
+        return suspect;
+    }
+    if let Some(at) = before {
+        hand.ends(at);
+    }
+    let place = hand.begins(name, of);
+    if let Some(at) = place.filter(|_| suspect.is_some()) {
+        hand.alone(at);
+    }
+    place
 }
 
 /// The pipelines that are a program of the pack and nothing else: those of compute. (What draws has a state besides, which only the engine says.) The

@@ -26,7 +26,7 @@ fn every_program_that_asks_for_barycentrics_is_known() {
     // (What it refuses is missing, with these words.)
     let asks = |made: &Made| if asks_for_barycentrics(&made.code) { Err("it asks for barycentrics".to_owned()) } else { Ok(()) };
     let pack = std::env::var_os("LEONIDA_NATIVE_TEST_PACK").map_or_else(|| at.join("whole.pack"), Into::into);
-    let went = make(&all, card, None, &work, &pack, threads, &asks, &|_, _| ());
+    let went = make(&all, card, None, &work, &pack, threads, &asks, &|_| ());
     let _ = std::fs::remove_dir_all(&at);
     let went = went.expect("a pack");
     let missing: BTreeSet<String> = went.missing.iter().map(|m| format!("{:016x}: {}", m.hash, m.why)).collect();

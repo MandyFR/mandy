@@ -43,6 +43,15 @@ class SignBook(unittest.TestCase):
             self.assertEqual(json.loads(again["signed"]), {"seq": 2})
             self.assertNotEqual(first["signature"], again["signature"])
 
+    def test_a_seq_says_one_thing_only(self):
+        with tempfile.TemporaryDirectory() as folder:
+            key = made_up_key(folder)
+            first = sign_book.sealed({"seq": 2, "version": "2.3.0", "size": 1}, key)
+            self.assertEqual(sign_book.sealed(first, key), first)
+            for changed, message in (({"version": "2.4.0"}, None), ({"size": True}, None), ({"seq": 1}, None), ({}, b"{}")):
+                with self.assertRaisesRegex(SystemExit, "Put seq 3 or more"):
+                    sign_book.sealed({**first, **changed}, key, message)
+
     def test_a_key_is_never_written_over(self):
         with tempfile.TemporaryDirectory() as folder:
             key = made_up_key(folder)

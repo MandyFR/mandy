@@ -194,6 +194,8 @@ static GAVE_UP: AtomicBool = AtomicBool::new(false);
 /// The most frames Streamline generates to each of the title's on this card,
 /// as it takes them (0: not known yet).
 static MOST: AtomicU32 = AtomicU32::new(0);
+/// The most it generates natively, as [`read_most`] read it (0: not read).
+static NATIVE_MOST: AtomicU32 = AtomicU32::new(0);
 /// The card Streamline's support was checked on ([`default_adapter`]).
 static CHECKED_ON: OnceLock<windows::Win32::Foundation::LUID> = OnceLock::new();
 
@@ -951,11 +953,21 @@ fn read_most() {
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     // SAFETY: a structure to fill, no options.
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
-    if (code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM) && state.num_frames_to_generate_max != 0 {
-        let most = most_taken(state.num_frames_to_generate_max);
+    let native = native_reported(code, state.num_frames_to_generate_max, 0);
+    if native != 0 {
+        NATIVE_MOST.store(native, Relaxed);
+        let most = most_taken(native);
         MOST.store(most, Relaxed);
         tracing::info!(reported = state.num_frames_to_generate_max, most, "Streamline: most frames generated to each on this card");
     }
+}
+
+/// The most the card generates natively after an answer of `slDLSSGGetState`:
+/// its `max` where it answered (a warning of full memory is an answer) and
+/// said one, else what was known `before`.
+fn native_reported(code: i32, max: u32, before: u32) -> u32 {
+    let answered = code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM;
+    if answered && max != 0 { max.min(5) } else { before }
 }
 
 /// The most frames generated to each that are asked of Streamline, where it
@@ -1962,7 +1974,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32) {
         // SAFETY: a structure to fill, options informing the estimate.
         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
         crate::mfg::try_unlock_loaded_providers();
-        let native_most = if code == 0 { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
+        let native_most = native_reported(code, s.num_frames_to_generate_max, NATIVE_MOST.load(Relaxed)).max(1);
         state.native_most = native_most;
         state.most = most_taken(native_most);
         MOST.store(state.most, Relaxed);
@@ -3083,6 +3095,17 @@ mod tests {
         assert_eq!(most_taken_with(5, 1, false), 1, "the gate of the model itself is shut");
         assert_eq!(most_taken_with(1, 5, true), 5);
         assert_eq!(most_taken_with(0, 0, false), 1);
+    }
+
+    #[test]
+    fn only_an_answer_with_a_most_replaces_the_one_known() {
+        let (ok, full, error) = (abi::RESULT_OK, abi::RESULT_WARN_OUT_OF_VRAM, -1);
+        assert_eq!(native_reported(ok, 3, 0), 3);
+        assert_eq!(native_reported(full, 3, 0), 3);
+        assert_eq!(native_reported(full, 0, 3), 3);
+        assert_eq!(native_reported(error, 0, 3), 3);
+        assert_eq!(native_reported(error, 0, 0), 0);
+        assert_eq!(native_reported(ok, 1, 3), 1, "a true 2x is believed");
     }
 
     #[test]

@@ -17,6 +17,22 @@ const EVERY_PROCESSOR: &str = "LEONIDA_NATIVE_TEST_EVERY_PROCESSOR";
 const OTHER: &str = "LEONIDA_NATIVE_TEST_COMPILES";
 
 #[test]
+fn a_pipeline_has_one_place_in_hand_whatever_form_of_it_is_tried() {
+    // SAFETY: noughts are an empty one.
+    let hand: Box<InHand> = unsafe { Box::new(std::mem::zeroed()) };
+    let said = |alone, name: Name| [(alone, format!("{name:032x} p"))];
+    let first = begins_form(&hand, None, None, 1, &"p");
+    let next = begins_form(&hand, None, first, 2, &"p");
+    assert_eq!(hand.held(), said(false, 2));
+    hand.ends(next.unwrap());
+    let suspect = hand.begins(3, &"p");
+    let first = begins_form(&hand, suspect, None, 3, &"p");
+    assert_eq!(hand.held(), said(true, 3));
+    begins_form(&hand, suspect, first, 4, &"p");
+    assert_eq!(hand.held(), said(true, 4));
+}
+
+#[test]
 fn a_preparation_goes_by_the_samplers_in_programs() {
     let [usual, finer] = [false, true].map(|finer| goes_by_with(b"a card", finer));
     assert!(finer.len() > usual.len() && finer.starts_with(&usual), "without them the last version's stays whole");
@@ -80,6 +96,20 @@ fn nothing_is_missing_only_for_what_was_looked_at() {
         file(&name, bytes);
         assert!(!ready(b"a card").is(), "{bytes} bytes");
     }
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn a_preparation_goes_by_the_files_beside_the_pack() {
+    let folder = test_folder("beside-forms");
+    std::fs::create_dir_all(&folder).unwrap();
+    let files = [super::super::packed::FILE, super::super::woven::FILE].map(|name| folder.join(name));
+    files.iter().for_each(|file| std::fs::write(file, b"1").unwrap());
+    let places = Places { programs: folder.join("render.pack"), pipelines: folder.clone() };
+    crate::render::beside::TEST_WANTED.set(Some(true));
+    let of = depends(&places);
+    crate::render::beside::TEST_WANTED.set(None);
+    assert!(files.iter().all(|file| of.contains(file)), "one that comes later is looked at");
     let _ = std::fs::remove_dir_all(&folder);
 }
 
@@ -174,7 +204,7 @@ fn how_long_it_takes_is_measured_where_nobody_knows() {
 /// As it went before on this PC, from the first second, and then as it goes now.
 #[test]
 fn how_long_it_takes_is_known_from_the_start_before() {
-    let far = |done, work| Far { looked: 110_000, missing: 110_000, made: 1, work, done };
+    let far = |done, work| Far { looked: 110_000, missing: 60_000, made: 1, work, done };
     let (mut speed, begun) = (Speed::new(Some(0.07)), 50.0);
     let mut at = |s: u32, done, work| speed.left(begun + f64::from(s), far(done, work)).map(|l| l.as_secs());
     assert_eq!(at(0, 0, 0), None, "what is missing is still looked for");
@@ -203,6 +233,35 @@ fn a_few_pipelines_say_nothing_of_the_list() {
     assert_eq!(took(Far { looked: 40, missing: 40, ..whole }, 5.0), [], "nor does a list of a few");
     let told = [(step::NATIVE_PIPELINES, 702.0, 10_691_183.0), (step::NATIVE_LIST, 702.0, step::NATIVE_LIST_PARTS)];
     assert_eq!(took(whole, 702.0), told);
+}
+
+/// At a PC's first start the time the programs tell is there at once, and what is said stays right. (An RTX 5070 Ti's 583 s, as its log had them.)
+#[test]
+fn a_first_list_is_foreseen() {
+    use leonida_time_left::Measured;
+    const WORK: u32 = 10_914_941;
+    const RUN: &[(f64, f64)] = &[(1.0, 0.0), (31.0, 0.04), (60.0, 0.09), (120.0, 0.2), (300.0, 0.49)];
+    let times = |slower: f64| {
+        let file = test_folder("foreseen").join(Times::FILE);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        Times::put(&file, step::NATIVE_FORESEEN, Measured::of("nvidia-32").unit / 26.0 * slower * 1e6, 1e6).unwrap();
+        Times::read(&file)
+    };
+    // Told right, and told half and twice of what it takes.
+    for (told, allowed) in [(1.0, 0.2), (0.5, 0.5), (2.0, 0.5)] {
+        let mut speed = Speed::of(&times(told));
+        let mut at = RUN[0];
+        for &next in RUN {
+            for second in at.0 as u32..=next.0 as u32 {
+                let part = at.1 + (next.1 - at.1) * (f64::from(second) - at.0) / (next.0 - at.0).max(1.0);
+                let left = speed.left(f64::from(second), Far { looked: 110_150, missing: 110_150, made: 1, work: WORK, done: (part * f64::from(WORK)) as u32 });
+                let Some(left) = left.filter(|_| [31, 60, 120, 300].contains(&second)) else { continue };
+                let off = left.as_secs_f64() / (583.0 - f64::from(second)) - 1.0;
+                assert!(off.abs() < allowed, "told {told}, {second} s: {off:+.2}");
+            }
+            at = next;
+        }
+    }
 }
 
 #[test]

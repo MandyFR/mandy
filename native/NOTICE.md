@@ -112,6 +112,7 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
   job from going ahead"; `apps/leonida/src/subrender/wakes.rs`, which it has in as it stands): as in the classic engine, after Vodka by skuza (`github.com/skuza-oss/vodka`,
   v0.7.6 and v0.9.0) and larp-more-better by cuddlyblanket (`v0.8.1`), GPL-3.0-or-later; `docs/credits.md` has the rest.
 - **One thread at a time for an animated object** (`leonida-native-pc` `engine/bones.rs`): Hustler AMD (its development branch, 27 December 2026, GPL-3.0-or-later).
+- **No memory at all is no answer** (`leonida-native-pc` `render/card.rs`, `given`): the idea is Sinkleberg's (`github.com/Sinkleberg/vodka-continued`, `2616370c`, GPL-3.0-or-later).
 - **The memory of a card inside a processor** (`leonida-native-pc` `render/card.rs`, `memory_for`): Hustler AMD (`5378dc8`, GPL-3.0-or-later).
 - **A target masked whole that is written with what it holds** (`leonida-native-pc` `render/pipelines.rs`, `HELD`): as in the classic renderer, after Zum0DePapaya's
   larp#3990 (GPL-3.0-or-later).
@@ -1956,6 +1957,11 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After vodka-continued 1.1.6-beta.1 (`52de571f`, Eduard Suroviy, GPL-3.0-or-later): the inputs of generated frames are given out once their list is with the card.
 
+`crates/leonida-native-pc/src/render/views/heaps.rs`, `views.rs`, `recorder.rs` (`newest`)
+
+- After vodka-continued (`a982fa3a`, `12aaa7d6`, `4edb3d12`, `e642d19f`, `d30978e4`, `b2ce0df3`, `017a88e8`, Alexey Ivanov; `8b18e3c0`, Eduard Suroviy; GPL-3.0-or-later): a view is not
+  written over while a list that may read it is on its way. Written anew: three heaps made at the start, marks for what they lack, and copies each recorder has for itself are ours.
+
 `crates/leonida-native-pc/src/render/submit.rs` (`is_there`)
 
 - After vodka-continued 1.1.6-beta.1 (`42230667`, lixonik, GPL-3.0-or-later): a wait that is over does not end a call. That a word which once fell is waited for is ours.
@@ -1971,6 +1977,10 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-pc/src/render/transfer.rs` (`Uploads::take`)
 
 - After vodka-continued 1.1.6-beta.1 (`42230667`, lixonik, GPL-3.0-or-later): new room for uploads is made under no lock.
+
+`crates/leonida-native-pc/src/render/carry.rs` (`Books::take`, `make_room`, `land`)
+
+- After Suspect 3.3.0 (`12b1eae`, DKSus17, GPL-3.0-or-later), its patch 213: lists of copies share the memory their bytes wait in, and none is made or let go behind a lock others need.
 
 `crates/leonida-native-pc/src/render/driver.rs` (`thread`, `stack_of`)
 

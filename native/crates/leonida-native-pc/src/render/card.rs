@@ -333,8 +333,14 @@ pub(super) fn memory_used() -> Option<[u64; 2]> {
     memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL).map(|[used, room]| [used, super::limit::of(room)])
 }
 
+/// What Windows gives us of the card's memory. Nothing at all is no answer: taken for one, the card would count as overfull for good, and
+/// everything would go beside it. (origin: NOTICE.md)
+pub(super) fn given(room: u64) -> Option<u64> {
+    (room != 0).then(|| pretended(room))
+}
+
 /// Tests: as if Windows gave us no more of the card's memory than so much (`LEONIDA_NATIVE_PRETEND_BUDGET_MB`), as on a smaller card.
-pub(super) fn pretended(room: u64) -> u64 {
+fn pretended(room: u64) -> u64 {
     static MOST: OnceLock<u64> = OnceLock::new();
     room.min(*MOST.get_or_init(|| {
         std::env::var("LEONIDA_NATIVE_PRETEND_BUDGET_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&mb| mb > 0).map_or(u64::MAX, |mb| mb << 20)
@@ -483,7 +489,7 @@ pub(super) fn reserve(bytes: u64) -> Result<(), String> {
 /// What this process has of one kind of memory, and what Windows gives it.
 fn memory_of(kind: DXGI_MEMORY_SEGMENT_GROUP) -> Option<[u64; 2]> {
     let said = asked_of(kind)?;
-    let room = if kind == DXGI_MEMORY_SEGMENT_GROUP_LOCAL { pretended(said.Budget) } else { said.Budget };
+    let room = if kind == DXGI_MEMORY_SEGMENT_GROUP_LOCAL { given(said.Budget)? } else { said.Budget };
     Some([said.CurrentUsage, room])
 }
 
@@ -850,6 +856,12 @@ mod tests {
         let with_left = |was, left| is_short(was, room - left, room);
         assert_eq!([with_left(false, SHORT), with_left(false, SHORT - 1)], [false, true]);
         assert_eq!([with_left(true, SHORT), with_left(true, NOT_SHORT - 1), with_left(true, NOT_SHORT)], [true, true, false]);
+    }
+
+    /// A card nobody says anything of is not a full one.
+    #[test]
+    fn no_memory_at_all_is_no_answer() {
+        assert_eq!((given(0), given(7000 << 20)), (None, Some(7000 << 20)));
     }
 
     /// Empty heaps go back from a small card when it is short, from a larger one when there is no room left.

@@ -179,6 +179,11 @@ function Table($session) {
     }
     $lines += "pairs: $($pairs.Count) (A B B A each), runs measured: $($measured.Count), warm-up runs left out: $(@($runs | Where-Object { $_.Kind -eq 'warmup' }).Count)"
     if (-not $pairs.Count) { return $lines + 'no whole pair: nothing to compare' }
+    $lights = @($pairs | ForEach-Object { $_ | ForEach-Object {
+        $light = Said $_.Report '# lighting: '
+        if ($light) { $light } else { 'unknown' }
+    } } | Sort-Object -Unique)
+    if ($lights.Count -gt 1) { $lines += "warning: lighting differs between compared runs ($($lights -join ', '))" }
     $script:compared = $true
     foreach ($name in $names) {
         $a = @($pairs | ForEach-Object { $_ | Where-Object { $_.Arm -eq 'A' } | ForEach-Object { $_.M[$name] } })

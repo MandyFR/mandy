@@ -91,6 +91,7 @@
   "check.d3dcompiler.fix": "Jetzt einrichten",
   "check.d3dcompiler.title": "Natives d3dcompiler_47.dll",
   "check.driver.fix": "Neuesten Treiber holen",
+  "check.drive.title": "Laufwerk des Spiels",
   "check.driver.title": "NVIDIA-Treiber",
   "check.gamefiles.title": "Spieldateien",
   "check.gamemode.fix": "Einschalten",

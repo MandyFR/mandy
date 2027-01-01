@@ -640,6 +640,11 @@ impl Pipelines {
         self.shared.ask(of, quad, AHEAD, true)
     }
 
+    /// How many were made so far. (No lock: the report on a lost card asks.)
+    pub(crate) fn made_so_far(&self) -> u64 {
+        self.shared.made.load(Ordering::Relaxed)
+    }
+
     pub fn stats(&self) -> Stats {
         let s = &*self.shared;
         let [made, failed, asked, micros, longest] = [&s.made, &s.failed, &s.asked, &s.micros, &s.longest_micros].map(|n| n.load(Ordering::Acquire));
@@ -1415,6 +1420,20 @@ impl std::ops::Deref for Taken {
     }
 }
 
+/// `attempt`, once more each time it says that the driver's refusal has led to another form of the programs. Three at most: a pair with values packed, the
+/// usual pair, and what stands behind it ([`Programs::behind`]).
+fn try_forms<T>(mut attempt: impl FnMut(&Cell<bool>) -> Result<T, String>) -> Result<T, String> {
+    let retry = Cell::new(false);
+    let mut made = attempt(&retry);
+    for _ in 1..3 {
+        if !retry.replace(false) {
+            break;
+        }
+        made = attempt(&retry);
+    }
+    made
+}
+
 /// What a pipeline state is made of.
 struct Recipe {
     signature: ID3D12RootSignature,
@@ -1431,8 +1450,7 @@ struct Recipe {
 impl Recipe {
     /// The pipeline, and whether the driver had made it before and only had to be given that back.
     fn make(&self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>, broken: Option<&Broken>, leave_out: &leave_out::LeaveOut) -> Result<(ID3D12PipelineState, bool), String> {
-        let own = Cell::new(false);
-        let make = || {
+        let make = |retry: &Cell<bool>| {
             if self.is_unwanted(leave_out) {
                 return Err("a program is on the renderer's leave-out list".into());
             }
@@ -1440,7 +1458,6 @@ impl Recipe {
                 return Err(why.into());
             }
             let (first, pixel, name, is) = self.code(pack, broken)?;
-            own.set(is);
             if self.lasting && broken.is_some_and(|b| b.has(name)) {
                 return Err(format!("this driver's compiler crashes on it, so it is left out ({name:032x})"));
             }
@@ -1453,36 +1470,36 @@ impl Recipe {
             }
             let began = Instant::now();
             let made = self.compile(device, &first, pixel.as_deref(), compiled, broken, name);
-            if let Err(why) = &made
-                && !is
-            {
-                self.refused(device, pack, broken, name, filling::found_none(why, began));
+            if let Err(why) = &made {
+                // (Behind the first choice, what may pass is not written down.)
+                let passes = filling::found_none(why, began) || is && may_pass(why, began.elapsed());
+                retry.set(self.refused(device, pack, broken, name, passes));
             }
             made.map(|state| (state, false))
         };
-        // (One that has just gone on the list may have another form of the program behind it.)
-        make().or_else(|why| if !own.get() && self.is_own(pack, broken) { make() } else { Err(why) }).map_err(|why: String| self.wrong(pack, &why))
+        try_forms(make).map_err(|why| self.wrong(pack, &why))
     }
 
     /// The driver refused pipeline `name`. Where there is another form of its programs ([`Programs::behind`]), or it was a pair with values packed, that form
     /// or the usual pair is taken from now on: with this card, driver and build of Direct3D, for the list is of those. But as long as this process lives alone where
-    /// the PC had no memory for it (`for_memory`): that says nothing of the driver.
-    fn refused(&self, device: &ID3D12Device2, pack: &Pack, broken: Option<&Broken>, name: Name, for_memory: bool) {
-        let behind = || self.programs.code(pack).is_ok_and(|(first, pixel)| self.programs.behind(pack, &first, pixel.as_ref()).is_some());
-        let other = || behind() || self.is_packed(pack);
+    /// what the driver said may pass (`passes`): the PC had no memory for it, say. `true`: there is another form to try now.
+    fn refused(&self, device: &ID3D12Device2, pack: &Pack, broken: Option<&Broken>, name: Name, passes: bool) -> bool {
+        let leads_to_another = |b: &Broken| self.code_with(pack, |of| of == name || b.has(of)).is_ok_and(|(.., next, _)| next != name && !b.has(next));
         // SAFETY: a plain query. (A device that is gone refuses everything.)
-        if let Some(broken) = broken.filter(|_| other() && unsafe { device.GetDeviceRemovedReason() }.is_ok()) {
-            if for_memory {
+        if let Some(broken) = broken.filter(|b| leads_to_another(b) && unsafe { device.GetDeviceRemovedReason() }.is_ok()) {
+            if passes {
                 // (Unless it was listed just now, for taking more than a minute.)
                 if !broken.has(name) {
-                    tracing::warn!("PC renderer: this PC has no memory for {}, so another form is made; the next start tries this one again ({name:032x})", self.programs);
+                    tracing::warn!("PC renderer: the refusal of {} may pass (no memory, say), so another form is made; the next start tries this one again ({name:032x})", self.programs);
                     broken.stands_back(name);
                 }
-                return;
+                return true;
             }
             tracing::warn!("PC renderer: the driver refuses {}, so another form is made ({name:032x})", self.programs);
             broken.add(name, &self.programs.to_string());
+            return true;
         }
+        false
     }
 
     /// What it is made of, and the name it is kept under. In the place of one this driver cannot compile it is another form of the program (then
@@ -1490,17 +1507,22 @@ impl Recipe {
     /// lanes in a thread ([`super::woven`]) the pack's own, else the plain one,
     /// if the pack has it.
     fn code(&self, pack: &Pack, broken: Option<&Broken>) -> Result<(Code, Option<Taken>, Name, bool), String> {
+        self.code_with(pack, |name| broken.is_some_and(|b| b.has(name)))
+    }
+
+    /// [`Self::code`] where `is_out` says which names are not to be taken.
+    fn code_with(&self, pack: &Pack, is_out: impl Fn(Name) -> bool) -> Result<(Code, Option<Taken>, Name, bool), String> {
         let (first, pixel) = self.programs.code(pack)?;
         let mut packed_is_out = false;
         if let Some((first, pixel)) = self.packed(pack, &first)? {
             let name = self.name_with(&first, Some(&*pixel));
-            if !(self.lasting && broken.is_some_and(|b| b.has(name))) {
+            if !is_out(name) {
                 return Ok((first, Some(pixel), name, false));
             }
             packed_is_out = true;
         }
         let name = self.name_with(&first, pixel.as_deref());
-        if self.lasting && broken.is_some_and(|b| b.has(name)) {
+        if self.lasting && is_out(name) {
             if let Some((own, own_pixel)) = self.programs.behind(pack, &first, pixel.as_ref()) {
                 let (first, pixel) = (own.unwrap_or(first), own_pixel.map(Taken::Of).or(pixel));
                 let name = self.name_with(&first, pixel.as_deref());
@@ -1537,12 +1559,8 @@ impl Recipe {
         leave_out.has(&[Some(self.programs.first.hash), pixel])
     }
 
-    /// Whether it is a pair with values packed as long as the driver takes it.
-    fn is_packed(&self, pack: &Pack) -> bool {
-        self.programs.code(pack).and_then(|(first, _)| self.packed(pack, &first)).is_ok_and(|packed| packed.is_some())
-    }
-
-    /// Whether it would be that other form now.
+    /// Whether it would be another form now.
+    #[cfg(test)]
     fn is_own(&self, pack: &Pack, broken: Option<&Broken>) -> bool {
         self.code(pack, broken).is_ok_and(|(.., own)| own)
     }
@@ -1562,10 +1580,8 @@ impl Recipe {
     /// Has the driver do what is missing. `Ok(false)`: nothing was, or it never will be made.
     fn keep(&self, s: &Shared, compiled: &Compiled, begins: &mut dyn FnMut(Name, &dyn std::fmt::Display)) -> Result<bool, String> {
         let (device, finished) = (&s.device, s.finished.get());
-        let own = Cell::new(false);
-        let mut keep = || {
+        let keep = |retry: &Cell<bool>| {
             let (first, pixel, name, is) = self.code(&s.pack, s.broken.get())?;
-            own.set(is);
             let missing = self.missing(name, compiled, finished, s.broken.get(), &s.leave_out);
             if matches!(missing, Missing::Nothing | Missing::Never) {
                 return Ok(false);
@@ -1577,17 +1593,16 @@ impl Recipe {
             if half.is_none_or(|half| self.make_of(device, &first, pixel.as_deref(), Some(&half)).is_err()) {
                 let began = Instant::now();
                 let made = self.compile(device, &first, pixel.as_deref(), compiled, s.broken.get(), name);
-                if let Err(why) = &made
-                    && !is
-                {
-                    self.refused(device, &s.pack, s.broken.get(), name, filling::found_none(why, began));
+                if let Err(why) = &made {
+                    let passes = filling::found_none(why, began) || is && may_pass(why, began.elapsed());
+                    retry.set(self.refused(device, &s.pack, s.broken.get(), name, passes));
                 }
                 made?;
             }
             finished.inspect(|f| f.add(name));
             Ok(true)
         };
-        keep().or_else(|why| if !own.get() && self.is_own(&s.pack, s.broken.get()) { keep() } else { Err(why) }).map_err(|why: String| self.wrong(&s.pack, &why))
+        try_forms(keep).map_err(|why| self.wrong(&s.pack, &why))
     }
 
     fn wrong(&self, pack: &Pack, why: &str) -> String {
@@ -3127,6 +3142,12 @@ pub(crate) mod tests {
         // That one on the list, too: there is nothing behind it.
         broken.add(other, "compute 0e90505eff274aa4");
         assert!(pipelines.missing(&of, false).unwrap().0 == Missing::Never);
+        // One the complementary pack alone has: its own stands behind it there.
+        let more = at.join("render.more.pack");
+        std::fs::write(&more, super::super::pack::tests::written(&[(RENEWED, 3, 0, Data::of(COMPUTE).written(), own.clone())])).unwrap();
+        let with_more = super::super::pack::tests::pack("own_in_more", &[]).with_more(&more);
+        assert!(with_more.own(RENEWED, Stage::Compute, ours).is_some_and(|code| *code == *own));
+        drop(with_more);
         let _ = std::fs::remove_dir_all(&at);
     }
 
@@ -3714,6 +3735,65 @@ pub(crate) mod tests {
         let (first, pixel, name, is) = recipe.code(&pack, Some(broken)).unwrap();
         assert!(*first == *m && pixel.as_deref() == Some(&p[..]) && is && name == before);
         assert_eq!(pipelines.missing(&of(P, 1), false).unwrap(), (Missing::Whole, before));
+        drop((pipelines, pack));
+
+        // The usual pair has one of ours too: packed, ours, then the pack's own, each refused under its own name, and no fourth one.
+        let m_woven = mesh("float a : A; float b : B;", "v[n].a = x.y; v[n].b = x.x;").expect("as the usual one");
+        let woven = folder.join("woven.pack");
+        std::fs::write(&woven, written(&[(M, 4, 5, of_mesh.clone(), m_woven.clone())])).unwrap();
+        let pack = Arc::new(whole().with_woven(Some(&woven)));
+        let _alone = filling::tests::ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+        use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
+        // (How many the driver refuses, and whether it is in play, where the packed pair is on the list already; with what, which for E_FAIL may pass.)
+        for (refusals, in_play, why) in [(0usize, false, E_INVALIDARG), (1, false, E_INVALIDARG), (2, false, E_INVALIDARG), (3, false, E_INVALIDARG), (1, true, E_INVALIDARG), (2, false, E_FAIL), (1, true, E_FAIL)] {
+            let case = format!("{refusals} refused, in play: {in_play}, {why:?}");
+            let at = folder.join(format!("{refusals}_{in_play}_{}", why == E_FAIL));
+            std::fs::create_dir_all(&at).unwrap();
+            let kept = Compiled::open(&at, card(&device).expect("the card")).expect("the files");
+            let pipelines = Pipelines::with(&device, pack.clone(), 0, Some(kept)).unwrap().without(Some(Broken::open(&at, &head)));
+            let s = &pipelines.shared;
+            let recipe = s.recipe(&of(P, 1), false).unwrap().1;
+            let broken = pipelines.broken().unwrap();
+            let packed = recipe.code(&pack, None).unwrap().2;
+            let names = [packed, recipe.name_with(&m_woven, Some(&p)), recipe.name_with(&m, Some(&p))];
+            let mut tried = Vec::new();
+            let made = if in_play {
+                broken.add(packed, "packed");
+                *REFUSED_FOR.lock().unwrap() = Some((names[1], why));
+                recipe.make(&s.device, &pack, s.compiled.as_ref(), Some(broken), &s.leave_out).map(|_| true)
+            } else {
+                pipelines.keep_told(&of(P, 1), false, &mut |name, _| {
+                    *REFUSED_FOR.lock().unwrap() = (tried.len() < refusals).then_some((name, why));
+                    tried.push(name);
+                })
+            };
+            *REFUSED_FOR.lock().unwrap() = None;
+            if !in_play {
+                assert_eq!(tried, &names[..(refusals + 1).min(3)], "{case}");
+            }
+            assert_eq!(made.is_ok(), refusals < 3, "{case}: {made:?}");
+            // (The last one has nothing behind it, so it does not go on the list.)
+            let listed = if in_play { 2 } else { refusals.min(2) };
+            assert_eq!(names.map(|n| broken.has(n)), [listed > 0, listed > 1, false], "{case}");
+            // (On the disk: what is behind the first choice only if its refusal cannot pass.)
+            let written_down = if why == E_FAIL { listed.min(1) } else { listed };
+            assert_eq!(names.map(|n| broken.names().contains(&n)), [written_down > 0, written_down > 1, false], "{case}");
+        }
+
+        // The pack's own is on the list already, so nothing is left to try: the refusal of ours is what the caller hears, and ours does not stand back.
+        let at = folder.join("own_is_out");
+        std::fs::create_dir_all(&at).unwrap();
+        let kept = Compiled::open(&at, card(&device).expect("the card")).expect("the files");
+        let pipelines = Pipelines::with(&device, pack.clone(), 0, Some(kept)).unwrap().without(Some(Broken::open(&at, &head)));
+        let recipe = pipelines.shared.recipe(&of(P, 1), false).unwrap().1;
+        let broken = pipelines.broken().unwrap();
+        let ours = recipe.name_with(&m_woven, Some(&p));
+        broken.add(recipe.code(&pack, None).unwrap().2, "packed");
+        broken.add(recipe.name_with(&m, Some(&p)), "the pack's own");
+        *REFUSED_FOR.lock().unwrap() = Some((ours, E_FAIL));
+        let made = pipelines.keep_told(&of(P, 1), false, &mut |_, _| {});
+        *REFUSED_FOR.lock().unwrap() = None;
+        assert!(made.is_err() && !broken.has(ours), "{made:?}");
         drop((pipelines, pack));
         let _ = std::fs::remove_dir_all(&folder);
     }

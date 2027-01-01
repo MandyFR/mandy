@@ -705,14 +705,17 @@ fn waits_in_words(named: bool) -> &'static str {
 }
 
 /// Builds and smaller copies of structures, with the programs beside them; and all that comes before or behind such work.
+/// (A build writes how large its smaller copy gets, too. The specification has a stage of its own for that, and does not say whether "build" holds it.)
 const BUILDING: i32 = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
     | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
-    | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0;
+    | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0
+    | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0;
 const AROUND: i32 = D3D12_BARRIER_SYNC_ALL_SHADING.0
     | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
     | D3D12_BARRIER_SYNC_COPY.0
     | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
-    | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0;
+    | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0
+    | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0;
 /// What builds write: structures, and the memory they work in. And what they read and write.
 const BUILT: i32 = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0;
 const IN_A_BUILD: i32 = D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0 | BUILT;
@@ -729,10 +732,11 @@ const fn wait(sync: [i32; 2], access: [i32; 2]) -> D3D12_GLOBAL_BARRIER {
 /// The waits that name builds: in front of a batch of builds or smaller copies, between two that share memory or of which the second reads the first, and behind
 /// a batch.
 ///
-/// They are the classic renderer's, bit for bit: `RT_BEFORE`, `RT_BETWEEN` and `RT_AFTER` of `crates/leonida-gpu/src/barriers/recorder.rs`. So they name clears of
-/// views as well, which this renderer has none of. They stand beside [`barrier`], which says "all" for what has to wait: Microsoft's specification of these barriers
-/// says in words that this is all work, but its table of what "all" stands for ("Aggregate Synchronization Scopes") leaves out building structures and copying them.
-/// Which of the two a driver goes by is not known here. One Arc B570 was lost in this renderer with rays on and not in the classic one; that the waits are why is not
+/// They are the classic renderer's, `RT_BEFORE`, `RT_BETWEEN` and `RT_AFTER` of `crates/leonida-gpu/src/barriers/recorder.rs`, and name the stage that writes sizes.
+/// So they name clears of views as well, which this renderer has none of. They stand beside [`barrier`], which says "all" for what has to wait: Microsoft's
+/// specification of these barriers says in words that this is all work, but its table of what "all" stands for ("Aggregate Synchronization Scopes") leaves out
+/// building structures, copying them and telling their sizes. Which of the two a driver goes by is not known here.
+/// One Arc B570 was lost in this renderer with rays on and not in the classic one; that the waits are why is not
 /// shown.
 pub(super) const BEFORE: D3D12_GLOBAL_BARRIER = wait([AROUND, BUILDING], [BUILT | D3D12_BARRIER_ACCESS_COPY_DEST.0, IN_A_BUILD]);
 pub(super) const BETWEEN: D3D12_GLOBAL_BARRIER = wait([BUILDING, BUILDING], [BUILT, IN_A_BUILD]);

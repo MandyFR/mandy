@@ -133,7 +133,7 @@ impl<'a> Swap<'a> {
         fs::create_dir_all(root).map_err(|error| said(&error, root))?;
         let entries = files.iter().map(|(file, bytes)| {
             let at = root.join(file);
-            let old = at.exists().then(|| fs::read(&at).map(|bytes| digest(&bytes))).transpose();
+            let old = at.exists().then(|| patiently(|| fs::read(&at)).map(|bytes| digest(&bytes))).transpose();
             Ok(Entry { file: file.clone(), old: old.map_err(|error| said(&error, &at))?, new: digest(bytes) })
         });
         let swap = Self { root, entries: entries.collect::<Result<_>>()? };
@@ -283,7 +283,7 @@ fn rename(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// `step`, again for a moment while another program holds the file.
-fn patiently(step: impl Fn() -> io::Result<()>) -> io::Result<()> {
+fn patiently<T>(step: impl Fn() -> io::Result<T>) -> io::Result<T> {
     let mut tries = 1;
     loop {
         match step() {

@@ -510,6 +510,7 @@ pub(crate) extern "system" fn wait(
         crate::pipeline::apart::frame_begins();
         // (Two lines of the log about one pair of programs.)
         crate::pairdrawn::frame_begins(frame);
+        crate::shells::frame_begins(frame);
         crate::stall::start();
         // Reflex: the frame begins here; its submission is marked at its
         // first work (`crate::reflex::StartPending`).
