@@ -1327,6 +1327,18 @@ impl Space {
         address < SPAN && self.shown(address).is_some()
     }
 
+    /// The card sees the title's own memory in some of the 64 KiB these bytes touch.
+    pub(super) fn any_shown(&self, address: u64, len: u64) -> bool {
+        Self::holds(address, len) && Self::touched(address, len).any(|(g, _)| self.shown_at(g) != 0)
+    }
+
+    /// Nothing is mapped where the card finds these bytes, not even what a buffer left behind that is gone ([`Self::frame`]): they read as noughts.
+    pub(super) fn shows_nothing(&self, address: u64, len: u64) -> bool {
+        let (b, own) = (self.lock(), address / STEP);
+        let there = |g: u64| b.shown.contains_key(&(own as u32, 0, (g - own * PER) as u32)) || self.seen_earlier(g).next().is_some();
+        Self::holds(address, len) && !Self::touched(address, len).any(|(g, _)| there(g))
+    }
+
     /// `asks`: who, for the log.
     fn show_locked(&self, address: u64, len: u64, asks: &dyn std::fmt::Debug) -> Result<(), String> {
         let end = address + len.max(1);
