@@ -2126,3 +2126,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After recompdev/tequila (`6c821b9a`, recompdev, GPL-3.0-or-later), which has both from LarpSandwich Native by MochaMishu (GPL-3.0-or-later): what is streamed in close by
   fades in, and which of the engine's pictures lie in the same memory is looked up in a table of bits. The places, the numbers and the way into the comparison are theirs.
+
+`crates/leonida-native-pc/src/system/streams.rs`
+
+- After vodka-continued (`8ae467a1`, Sinkleberg, GPL-3.0-or-later): a stream that has reads not handed in yet is not through, whoever asks. The test follows theirs.
