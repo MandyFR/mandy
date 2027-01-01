@@ -847,7 +847,7 @@ bit for each slot. At the end of each frame of the engine's, if something came, 
   that does not end for ten seconds no longer keeps alive what its heap shows, as it keeps nothing else then ("When memory goes back"); its heap is still not written.
 
 Three heaps, because the card is up to two frames behind: with two nearly every second change would have to wait, and one list that stays open would stop them all. A heap has 1,000,000 descriptors, 32 MB with
-the 32 bytes NVIDIA's and AMD's cards have for each: 64 MB more than with one. In play some 1,300 slots are copied for a change. The line "views:" of the log says how many changes there were and what they took,
+the 32 bytes NVIDIA's and AMD's cards have for each: 64 MB more than with one. A heap lacks what was written in the two frames before, some 2,600 slots in play. The line "views:" of the log says how many changes there were and what they took,
 how often one was put off and for how many frames in a row, how many slots got another view for a texture since the last line, and how often the engine's own writes put something else in place
 of one at once. `LEONIDA_NATIVE_RENDER_VIEWS_AT_ONCE=1`: one heap, written over at once, as before. (The way of it is from an earlier port, see NOTICE.md.)
 
