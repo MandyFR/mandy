@@ -45,6 +45,7 @@ shorter! {
     (0x940c_2635_dc13_12f4, Compute, 0x7839_8ee0_a297_3488, false, "940c2635dc1312f4.compute", "cs_6_6", "940c2635dc1312f4.compute.hlsl", ["-Gis"]),
     (0x983a_4ff5_b7f5_e8b6, Pixel, 0xef64_99b7_57d0_72a5, false, "983a4ff5b7f5e8b6.pixel", "ps_6_6", "983a4ff5b7f5e8b6.pixel.hlsl", [], [Rows, Level]),
     (0x983a_4ff5_b7f5_e8b6, Quad, 0xf74e_a57b_3291_0587, false, "983a4ff5b7f5e8b6.quad-mask-pixel", "ps_6_6", "983a4ff5b7f5e8b6.pixel.hlsl", ["-DQUAD_MASK=1"], [Rows, Level]),
+    (0x9b33_0a4c_15bc_3e97, Mesh, 0x0c26_7d97_231c_6c06, true, "9b330a4c15bc3e97.mesh", "ms_6_6", "9b330a4c15bc3e97.mesh.hlsl", ["-Gis", "@fused"], [Rows]),
     (0x9c4c_292a_e0e2_57c9, Pixel, 0x9712_4834_b3ba_304e, false, "9c4c292ae0e257c9.pixel", "ps_6_6", "9c4c292ae0e257c9.pixel.hlsl", [], [Rows, Level]),
     (0x9c4c_292a_e0e2_57c9, Quad, 0xae67_163e_d032_a663, false, "9c4c292ae0e257c9.quad-mask-pixel", "ps_6_6", "9c4c292ae0e257c9.pixel.hlsl", ["-DQUAD_MASK=1"], [Rows, Level]),
     (0x9d1d_228b_02e5_6a96, Compute, 0x196a_f64c_828f_c2d9, false, "9d1d228b02e56a96.compute", "cs_6_6", "9d1d228b02e56a96.compute.hlsl", []),
@@ -68,4 +69,5 @@ shorter! {
     (0xe819_d0b3_1c21_3166, Quad, 0xa0a5_13b3_cd5a_8f0f, false, "e819d0b31c213166.quad-mask-pixel", "ps_6_6", "e819d0b31c213166.pixel.hlsl", ["-DQUAD_MASK=1"], [Rows, Level: "all four pixels of a quad take the branch in which it reads at their level, and reads its neighbours for the read behind the next"]),
     (0xea2e_adde_5509_0b27, Mesh, 0x57c2_1e59_23ad_785c, false, "ea2eadde55090b27.mesh", "ms_6_6", "ea2eadde55090b27.mesh.hlsl", [], [Rows]),
     (0xfd46_5200_3220_8bed, Compute, 0x57ce_4a0c_8920_b75d, false, "fd46520032208bed.compute", "cs_6_6", "fd46520032208bed.compute.hlsl", ["-Gis"]),
+    (0xff2a_fa5e_9a46_0ff0, Mesh, 0xf285_7f06_6919_4944, true, "ff2afa5e9a460ff0.mesh", "ms_6_6", "ff2afa5e9a460ff0.mesh.hlsl", ["-Gis", "@fused"], [Rows]),
 }

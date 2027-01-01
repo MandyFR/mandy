@@ -30,6 +30,8 @@
 //! had 17 (other cards keep that one); places, clip distances and colours are bit for bit the pack's. Coordinates and directions end on other last bits, in fewer vertices than before.
 //! Two more (0a2ea81c and 29f7805f, things hung on bones) ask for all they can at a time. They have a packed form as well ([`packed`]), for the pack's pairs run
 //! packed and what is handed on weighs most: 3 to 37 % and 19 to 24 % less than the pack's packed form, with the same values bit for bit.
+//! The shadows of the foliage with bones (9b330a4c, and ff2afa5e, whose leaves flutter) share the wind in the same way: 45 to 51 % less than the pack's where there is
+//! wind, a third less with sixteen things to a group, 3 to 10 % less without wind.
 //! With other cards they are off until they were looked at there. `LEONIDA_NATIVE_SHORTER=0` turns them off, `=1` on, `=<hash>[,...]` all but those named.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -389,6 +391,6 @@ mod tests {
             assert!(whole.packed(s.hash, s.stage, &runs.code).is_some_and(|code| *code == *s.code), "{:016x}, packed", s.hash);
         }
         // And the pack's own is there for a driver that refuses one.
-        assert!(ALL.iter().all(|s| pack.own(s.hash, s.stage, s.code).is_some_and(|own| *own != *s.code)));
+        assert!(on_a_card(true, ALL).all(|s| pack.own(s.hash, s.stage, s.code).is_some_and(|own| *own != *s.code)));
     }
 }

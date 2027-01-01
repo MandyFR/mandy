@@ -186,7 +186,6 @@ Swayed windsOf(uint tid, Part part, uint4 draw, uint sceneTable, Views views, ui
     Swayed wind = (Swayed)0;
     Found found = (Found)0;
     uint3 seeds = 0u;
-#if FEW
     [branch] if (part.slots <= FEW) {
         const uint slot = tid / JOBS;
         if (slot < part.slots) {
@@ -203,9 +202,7 @@ Swayed windsOf(uint tid, Part part, uint4 draw, uint sceneTable, Views views, ui
         }
         GroupMemoryBarrierWithGroupSync();
         wind = windsOfGroup(min(part.vertexSlot, FEW - 1u));
-    } else
-#endif
-    {
+    } else {
         const uint end = WaveActiveMax(select(part.hasVertex, part.vertexSlot + 1u, 0u)), lane = WaveGetLaneIndex();
         uint first = WaveActiveMin(part.vertexSlot);
         // Once round, but for things of so few vertices that a wave has more of them than it can work for. What a draw says for
@@ -223,7 +220,12 @@ Swayed windsOf(uint tid, Part part, uint4 draw, uint sceneTable, Views views, ui
             if (at < PLACES)
                 wind = there;
             first += PLACES;
+#ifdef LAST_FRAME
         } while ((1u << (draw.y >> 29u)) > PLACES && first < end);
+#else
+        // (With two winds a thing a wave has too many things only where they have one vertex each, and no triangle.)
+        } while (false);
+#endif
     }
     return wind;
 }
