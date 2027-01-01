@@ -37,6 +37,7 @@ import { SessionClock } from './session.svelte'
 import { SettingsStore } from './settings.svelte'
 import { SetupStore } from './setup.svelte'
 import { TexturesStore } from './textures.svelte'
+import { CardTexturesStore } from './cardTextures.svelte'
 import { UiScale } from './uiscale.svelte'
 import { UpdateStore } from './update.svelte'
 import { messageOf } from '../util'
@@ -48,6 +49,8 @@ export interface Stores {
   engine: EngineStore
   /** The game's textures made ready ahead, for the native one. */
   textures: TexturesStore
+  /** Those the card unpacks itself. */
+  cardTextures: CardTexturesStore
   setup: SetupStore
   /** The first steps, on PLAY. */
   firstSteps: FirstSteps
@@ -232,6 +235,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
       void stats.refresh()
       void engine.refresh()
       void textures.refresh()
+      void cardTextures.refresh()
       void setup.refresh()
       void saves.readCurrent()
       // The game's own menu can change settings.ini while it runs.
@@ -244,6 +248,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
   })
   const processActive = () => profileActive.current || ACTIVE_RUNS.has(run.state.kind)
   const runtimes: RuntimesStore = new RuntimesStore({ commands, events, dialogs, config, processActive, notify })
+  const cardTextures = new CardTexturesStore({ commands, settings, runtimes })
   const mods = new ModsStore({
     commands,
     events,
@@ -331,6 +336,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     settings,
     engine,
     textures,
+    cardTextures,
     setup,
     firstSteps,
     gamefiles: new GameFilesStore({ commands, events, config }),

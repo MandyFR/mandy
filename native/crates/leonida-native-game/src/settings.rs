@@ -1512,7 +1512,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "weather",
         page: Page::Picture,
         label: "Weather",
-        about: "Rain: wet weathers bring rain that falls. Varied: every weather in turn too, seasons and story not followed.",
+        about: "Game: the title's weathers, with our fixes for rain and wet ground. Rain: wet weathers bring rain that falls. Varied: every weather in turn too, seasons and story not followed.",
         target: Target::WeatherLook,
         choices: &[c("game", 0.0), c("rain", 1.0), c("varied", 2.0)],
         when: When::Start("the title's code is patched for it once, before it runs"),

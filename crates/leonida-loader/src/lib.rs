@@ -53,7 +53,7 @@ mod pattern;
 
 pub use crash::{
     card_wait_from, locate, log_crash, log_crashes_to, log_note, note_title_output, report_crashes, report_unhandled,
-    reports_first_chance,
+    reports_first_chance, rooms_from,
 };
 pub use after::call_after;
 pub use detour::{DetourError, branch_site, call_before, call_site, call_stub, detour, jump_site, near_data, patch, patch_part, replace};

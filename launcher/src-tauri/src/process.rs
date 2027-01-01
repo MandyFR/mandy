@@ -80,6 +80,8 @@ struct Status {
     raised_clocks: Option<String>,
     /// It crashed in the shader compiler of NVIDIA's driver.
     nvidia_compiler: bool,
+    /// It crashed in NVIDIA's driver with its Smooth Motion at work.
+    smooth_motion: bool,
     /// The part of the graphics card's driver it crashed in: `nvgpucomp64.dll`.
     driver: Option<String>,
     /// PLAY only: DLSS's frame generation was on and made no picture in all this game ([`generated_none`]).
@@ -695,6 +697,9 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     // DLSS 5 (Neural Rendering): where NVIDIA's DLL is, once the `dlss-nr` runtime is installed (`dlssnr\`). On or off
     // is settings.ini's `neural_rendering`, shared with the game's F1 menu.
     for (name, value) in dlss_nr_env(root, &paths.game_dir) {
+        child.env(name, value);
+    }
+    for (name, value) in crate::card_textures::env(config, root) {
         child.env(name, value);
     }
     // Nothing is passed at the default, the most there are: the game then takes as many as the processor has room for.
@@ -1528,6 +1533,7 @@ fn run_end(
             status.removed = report.removed.clone().filter(|_| lost);
             status.raised_clocks = report.raised_clocks.clone().filter(|_| lost);
             let crash = report.crash(kind);
+            status.smooth_motion = crash.as_ref().is_some_and(Crash::in_smooth_motion);
             status.nvidia_compiler = crash.as_ref().is_some_and(Crash::in_nvidia_compiler);
             status.driver = crash.as_ref().and_then(Crash::in_driver);
             if kind == Kind::Profile && report.exit.code() == Some(2) {
@@ -1872,7 +1878,7 @@ impl Taken {
 
 impl Output {
     /// The native engine says when its game begins, and nothing while it goes on: once a minute the count of who plays hears of it from here. (It sends
-    /// every ten minutes, and nothing for a player who does not want to be counted.)
+    /// every hour, and nothing for a player who does not want to be counted.)
     fn still_plays(&mut self, now: Instant) {
         const EVERY: Duration = Duration::from_secs(60);
         let due = self.beat.is_none_or(|at| now.duration_since(at) >= EVERY);
@@ -2068,6 +2074,7 @@ impl Runner {
                 removed: None,
                 raised_clocks: None,
                 nvidia_compiler: false,
+                smooth_motion: false,
                 driver: None,
                 generated_none: false,
                 native: false,
@@ -2161,6 +2168,8 @@ impl Runner {
                 message = at_fault_note(name);
             } else if rivatuner {
                 message = RIVATUNER_NOTE.to_owned();
+            } else if output.status.smooth_motion {
+                message = SMOOTH_MOTION_NOTE.to_owned();
             }
             output.note(&message);
             if let Some(words) = words {
@@ -2450,6 +2459,11 @@ impl Runner {
                 exit = polled?;
                 if exit.is_some() {
                     exited_at = Some(Instant::now());
+                    if output.status.kind == Kind::Play
+                        && let Some((base, _)) = &output.taken.record
+                    {
+                        live_count::ended(base);
+                    }
                 }
             }
             if exited_at.is_some_and(|time| time.elapsed() > Duration::from_secs(1)) {
@@ -2623,6 +2637,9 @@ fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -
     } else {
         diagnose_exit_code(kind, report.code(), &tail, report.vendor, names_unlocker(report))
     };
+    if report.removed.as_deref().is_some_and(|why| why.contains("0x887A002B")) && crash_reason(report.code(), false) == CrashReason::DeviceLost {
+        said = LOST_DENIED.into();
+    }
     // (The message of a fast fail names no place of its own.)
     if crash_reason(report.code(), false) == CrashReason::FailFast
         && let Some((at, _)) = report.fault.first().and_then(|line| line.split_once(" at ")?.1.split_once(' '))
@@ -2744,6 +2761,13 @@ fn rivatuner_among(calls: &[String]) -> bool {
 
 /// The Console's line then. (It may only have been on the way there, as a mod.)
 const RIVATUNER_NOTE: &str = "The game stopped in the middle of a call of RivaTuner Statistics Server, the overlay that comes with MSI Afterburner: close both first, then play again.";
+
+/// The Console's line on a card that was lost for a picture it may not write to (DXGI_ERROR_ACCESS_DENIED): told of by three players, each with a mod menu
+/// and frame generation on.
+const LOST_DENIED: &str = "GPU Driver Reset / Device Removed (0x887A002B, access denied): something else probably drew into the game's picture while frame generation was using it. Turn frame generation off, or play without a mod menu or an overlay.";
+
+/// The Console's line on a crash in NVIDIA's driver with its Smooth Motion at work.
+const SMOOTH_MOTION_NOTE: &str = "The game crashed in NVIDIA's driver with Smooth Motion on, the driver's own frame generation: turn Smooth Motion off in the NVIDIA App (Graphics, for Mandy and in the global settings), then play again. Mandy's frame generation can stay on.";
 
 /// The mods to name for a failed run: PLAY's, unless the card cannot run the game at all, or a damaged file is named.
 fn blamed_mods(kind: Kind, report: &RunReport) -> Vec<String> {
@@ -3213,6 +3237,7 @@ mod tests {
             removed: None,
             raised_clocks: None,
             nvidia_compiler: false,
+            smooth_motion: false,
             driver: None,
             generated_none: false, native: false, native_unused: None,
         };
@@ -3665,6 +3690,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
                 removed: None,
                 raised_clocks: None,
                 nvidia_compiler: false,
+                smooth_motion: false,
                 driver: None,
                 generated_none: false, native: false, native_unused: None,
             };
@@ -3702,6 +3728,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             removed: None,
             raised_clocks: None,
             nvidia_compiler: false,
+            smooth_motion: false,
             driver: None,
             generated_none: false, native: false, native_unused: None,
         }
@@ -5946,6 +5973,7 @@ mod run_end_and_precompile_lines {
             removed: None,
             raised_clocks: None,
             nvidia_compiler: false,
+            smooth_motion: false,
             driver: None,
             generated_none: false, native: false, native_unused: None,
         }

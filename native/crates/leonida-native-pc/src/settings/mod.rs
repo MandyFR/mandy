@@ -55,6 +55,12 @@ struct Opt {
     own: Option<f64>,
 }
 
+/// Whether the engine makes work for its compute queue. That queue is off with the recording threads we add (`engine/threads.rs`: its contexts are theirs).
+/// Left on then, as the console has it, the engine changes the state of more textures, all on the one queue there is. So it goes to the engine as off,
+/// whatever anybody says. With the engine's own five threads the queue is there, and the player chooses.
+/// (origin: NOTICE.md)
+const OFF_HERE: &str = "async_compute_enabled";
+
 impl Opt {
     fn value(&self) -> Option<f64> {
         let least = || (WITHOUT_RAYS.load(Relaxed) && RAYS_WORK.contains(&self.def.key)).then(|| self.def.choices.first().map(|c| c.value)).flatten();
@@ -65,6 +71,9 @@ impl Opt {
     /// cuts the edges of leaves with is the same in every one: DLSS and FSR average nothing then, and what moves flickers. So 0 is for the engine's own
     /// upscaler alone (its pass for that does not run under DLSS and FSR anyway).
     fn for_engine(&self, upscaled: bool) -> Option<f64> {
+        if idle(self.def) {
+            return Some(0.0);
+        }
         self.value().filter(|&v| !(upscaled && self.def.key == TAA && v == 0.0))
     }
 
@@ -321,6 +330,10 @@ pub fn load(path: PathBuf, mandys: &[(&'static str, &'static str)], turns_off: i
         crate::render::watch_the_card();
         tracing::info!("the card was lost lately: this start alone writes down what it is at, and the card needs about a fifth longer for a frame; the next one is as fast as ever (LEONIDA_NATIVE_D3D12_DRED=0: not)");
     }
+    if by_engine(&path).exists() {
+        crate::render::lost_to_a_guest();
+        tracing::info!("the card was lost once as somebody drew over the picture: with generated pictures the window's buffers stay on the engine's queue (without {} no more)", by_engine(&path).display());
+    }
     let set = opts.iter().filter(|o| o.value().is_some());
     let (later, now): (Vec<_>, Vec<_>) = set.partition(|o| idle(o.def));
     let [now, later] = [now, later].map(|some| some.into_iter().filter_map(|o| Some((o.def.key, o.text(o.value()?)))).collect::<Vec<_>>());
@@ -336,6 +349,19 @@ pub fn of_the_card(path: &Path, mandys: &[(&'static str, &'static str)]) {
     let mut opts = options(path, &file::File::parse(&text));
     follow(&mut opts, mandys);
     opts.iter().filter(|o| matches!(o.def.target, Target::NvapiCvv | Target::Anisotropic16)).for_each(tell);
+}
+
+/// For `play`, before it asks the cards: the one the game will draw with, as the variable and the file have it. Writes nothing.
+/// (Mandy's files have no row for it.)
+pub fn choose_card_as_set(path: &Path) {
+    crate::render::choose_card(card_as_set(path));
+}
+
+/// By its place in the list of cards, from 1; none: Windows' choice.
+fn card_as_set(path: &Path) -> Option<usize> {
+    let text = read(path).ok().flatten().unwrap_or_default();
+    let opts = options(path, &file::File::parse(&text));
+    opts.iter().find(|o| o.def.target == Target::Ours(Ours::Adapter))?.value().map(|which| which as usize)
 }
 
 /// What the player should know of the file.
@@ -380,6 +406,21 @@ pub(crate) fn watch_next_start() {
     let Some(path) = STATE.try_lock().ok().and_then(|s| s.as_ref().map(|s| watch(&s.path))) else { return };
     if let Err(e) = std::fs::write(&path, "1") {
         tracing::warn!("settings: the next start does not know that the card was lost: {e}");
+    }
+}
+
+/// Beside the settings: the window's buffers stay on the engine's queue (`render::guests`).
+fn by_engine(path: &Path) -> PathBuf {
+    path.with_file_name("window-by-engine.txt")
+}
+
+/// The card's device is gone because somebody drew into the window's buffers by another queue than theirs. Every start from the next one on has them on
+/// the engine's, for who did it once does it again. (The program ends now.)
+pub(crate) fn window_by_engine() {
+    let Some(path) = STATE.try_lock().ok().and_then(|s| s.as_ref().map(|s| by_engine(&s.path))) else { return };
+    match std::fs::write(&path, "1") {
+        Ok(()) => tracing::warn!("settings: the card was lost as somebody drew over the picture, as a mod's menu does: from the next start on the window is ready for that"),
+        Err(e) => tracing::warn!("settings: the next start does not know that somebody draws over the picture: {e}"),
     }
 }
 
@@ -653,10 +694,9 @@ fn in_vain(target: Target, (width, height): (u32, u32)) -> bool {
     }
 }
 
-/// This program has nothing for it to change (yet).
-fn idle(_of: &Setting) -> bool {
-    // (Every option has something by now.)
-    false
+/// This program has nothing for it to change.
+fn idle(of: &Setting) -> bool {
+    of.key == OFF_HERE && crate::engine::threads::one_queue()
 }
 
 /// The player chooses for an option: one of its choices, or none. It counts at once where that is possible; the file keeps it. An error says why it
@@ -1420,6 +1460,17 @@ mod tests {
         }
     }
 
+    /// The menu writes `#2`. Read as a comment, the choice was gone at every start.
+    #[test]
+    fn the_card_chosen_in_the_menu_is_read_again() {
+        for (line, value) in [("adapter = #2", Some(2.0)), ("adapter = #2 ; mine", Some(2.0)), ("adapter = #2 # mine", Some(2.0)), ("adapter = # 2", None), ("adapter = default # 2", None)] {
+            assert_eq!(opt(&mut opts(line), "adapter").value(), value, "{line}");
+        }
+        for (line, value) in [("frame_rate = 60 # 2", Some(60.0)), ("frame_rate = 60 #2", Some(60.0)), ("frame_rate = 60;", Some(60.0))] {
+            assert_eq!(opt(&mut opts(line), "frame_rate").value(), value, "{line}");
+        }
+    }
+
     /// Else a card that has such memory by NVIDIA's driver alone is refused where the pipelines are made, and every one is made in the game.
     #[test]
     fn who_only_compiles_hears_of_the_cards_memory_and_writes_nothing() {
@@ -1440,6 +1491,38 @@ mod tests {
         of_the_card(&path, &[]);
         assert!(!path.exists() && !crate::render::cvv::asked() && crate::render::samplers::finer_asked());
         std::fs::remove_dir(&folder).unwrap();
+    }
+
+    /// Else `play` makes the programs for one card and the game draws with another.
+    #[test]
+    fn the_card_in_the_file_is_known_before_the_game() {
+        // (The variable counts before the file.)
+        if std::env::var_os("LEONIDA_NATIVE_ADAPTER").is_some() {
+            return;
+        }
+        let folder = std::env::temp_dir().join(format!("leonida-native-card-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("settings.ini");
+        assert_eq!(card_as_set(&path), None);
+        assert!(!path.exists());
+        for (text, which) in [("[picture]\nadapter = #2\n", Some(2)), ("adapter = default\n", None), ("frame_rate = 60\n", None)] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(card_as_set(&path), which, "{text}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&folder).unwrap();
+    }
+
+    #[test]
+    fn the_engine_makes_no_work_for_a_queue_that_is_not_there() {
+        let mut all = opts("[untested]\nasync_compute_enabled = on\n");
+        let of = opt(&mut all, OFF_HERE);
+        crate::engine::threads::TEST_ONE_QUEUE.set(true);
+        assert!([false, true].iter().all(|&upscaled| of.for_engine(upscaled) == Some(0.0)), "whatever the file says");
+        assert!(opt(&mut opts(""), OFF_HERE).for_engine(true) == Some(0.0), "and if it says nothing");
+        assert!(idle(setting(OFF_HERE)) && !idle(setting("vignette")));
+        crate::engine::threads::TEST_ONE_QUEUE.set(false);
+        assert_eq!(of.for_engine(true), Some(1.0), "the queue is there: the player's word counts");
     }
 
     #[test]
@@ -1732,6 +1815,14 @@ mod tests {
         std::fs::write(watch(&path), "what").unwrap();
         assert!(!watched_start(&path));
         std::fs::remove_dir_all(&at).unwrap();
+    }
+
+    #[test]
+    fn what_stands_beside_the_settings_has_a_name_of_its_own() {
+        let path = Path::new("a").join("settings.ini");
+        let beside = [by_engine(&path), watch(&path), loss(&path)];
+        assert!(beside.iter().all(|p| p.parent() == path.parent() && *p != path));
+        assert!(beside[0] != beside[1] && beside[1] != beside[2] && beside[0] != beside[2]);
     }
 
     #[test]

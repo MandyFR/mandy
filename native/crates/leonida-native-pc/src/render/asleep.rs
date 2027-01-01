@@ -7,6 +7,7 @@
 //!
 //! Only on a card with little memory that is short of it ([`card::small`], [`card::short`]). `LEONIDA_NATIVE_PICTURES_SLEEP=0`: never.
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList7;
 
@@ -15,7 +16,7 @@ use super::recorder::Recorder;
 use super::textures::Tex;
 use super::{card, stale};
 
-/// Frames until the card is through with a copy for certain.
+/// Frames a copy stays at the least. (The card is asked besides whether it is through with it.)
 const FRAMES: u32 = 8;
 /// So many frames nobody is looked for where nobody was found.
 const QUIET: u32 = 300;
@@ -32,6 +33,8 @@ struct Job {
     last: u32,
     beside: Arc<Tex>,
     frames: u32,
+    /// Behind its recording.
+    since: Instant,
 }
 
 /// See the module.
@@ -57,6 +60,7 @@ impl Beds {
         if let Some(job) = &mut self.job {
             job.frames += 1;
             if job.frames >= FRAMES
+                && r.renderer().lists.through(job.since)
                 && let Some(job) = self.job.take()
             {
                 r.renderer().textures.sleeps(job.object, &job.tex, job.last, job.beside);
@@ -92,7 +96,7 @@ impl Beds {
         };
         // SAFETY: the caller's.
         if unsafe { r.aside(&[], copy) } {
-            self.job = Some(Job { object, tex, last, beside, frames: 0 });
+            self.job = Some(Job { object, tex, last, beside, frames: 0, since: Instant::now() });
         }
     }
 }

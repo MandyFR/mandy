@@ -36,7 +36,7 @@ const NAMED: [usize; 2] = [36, 14];
 /// Without the variable: from so many frames so many are looked at, and the line comes so many later, when the card is through with them. (Lists are
 /// recorded ahead of the frame that ends, so of the first and the last one only a part is: with more of them that matters less.)
 pub(super) const EVERY: u64 = 3600;
-const LOOKED_AT: u64 = 8;
+pub(super) const LOOKED_AT: u64 = 8;
 const LATER: u64 = 12;
 /// So many frames in a row of at least this length are looked at too, and then none for that reason for so long. (One of a second or more counts for
 /// four: nobody waits for twenty of those.)
@@ -57,6 +57,8 @@ pub(crate) const ASIDE: u64 = 4;
 pub(crate) const STRUCTURES: u64 = 5;
 pub(crate) const ROWS: u64 = 6;
 pub(crate) const DOTS: u64 = 7;
+/// (8 to 10 are others': the marks of a list, `stood.rs`.)
+pub(crate) const HITS: u64 = 11;
 
 pub(crate) struct Clock {
     heap: ID3D12QueryHeap,
@@ -248,12 +250,17 @@ thread_local! {
 
 /// Runs `f`, which records a list of our own into `open`: what it does counts by its parts ([`part`]), and the card notes them ([`super::stood`]).
 pub(crate) fn parts(clock: Option<&'static Clock>, open: &mut Open, f: impl FnOnce()) {
-    let lent = Open { list: open.list.clone(), number: open.number, name: open.name, marks: std::mem::take(&mut open.marks), crumbs: Vec::new(), aside: false, job: None, stood: std::mem::take(&mut open.stood) };
+    let lent = Open { list: open.list.clone(), number: open.number, name: open.name, heap: open.heap.take(), marks: std::mem::take(&mut open.marks), crumbs: Vec::new(), aside: false, job: None, stood: std::mem::take(&mut open.stood) };
     OWN.set(Some((clock, lent)));
     f();
     if let Some((_, lent)) = OWN.take() {
-        (open.marks, open.stood) = (lent.marks, lent.stood);
+        (open.heap, open.marks, open.stood) = (lent.heap, lent.marks, lent.stood);
     }
+}
+
+/// The heap of views of the list of our own that this thread records ([`parts`]), for work of ours that puts views into the ring.
+pub(super) fn views_here() -> Option<std::sync::Arc<super::views::Visible>> {
+    OWN.with_borrow(|own| own.as_ref()?.1.heap.as_ref().map(|bound| bound.heap().clone()))
 }
 
 /// What this thread records from here on into a list of our own is this part of it. (Anywhere else it says nothing.)
@@ -309,9 +316,8 @@ fn says(asked: Option<u32>) -> &'static str {
         "PC renderer: the card's time is taken, for LEONIDA_NATIVE_RENDER_TIMES asks for it. On Intel's cards it is not by itself: some were lost or stood still in lists that ended with that, \
          nobody knows why. Should this one be, start without it"
     } else {
-        "PC renderer: on Intel's cards the card's time is not taken by itself, for some were lost or stood still in lists that ended with that, nobody knows why. So three things are missing here: F3 and F1 \
-         do not say how busy the card is, the log has no line of the card's time, and a card that reads the processor's memory far too slowly is not noticed (LEONIDA_NATIVE_RENDER_TIMES=auto: as on \
-         other cards)"
+        "PC renderer: on Intel's cards the card's time is not taken by itself, for some were lost or stood still in lists that ended with that, nobody knows why. So two things are missing here: F3 and F1 \
+         do not say how busy the card is, and the log has no line of the card's time (LEONIDA_NATIVE_RENDER_TIMES=auto: as on other cards)"
     }
 }
 
@@ -374,7 +380,7 @@ pub(crate) fn landed(queue: usize, number: usize, marks: &[u64]) {
 
 /// What happens at the end of a frame when only a few are looked at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Then {
+pub(super) enum Then {
     Nothing,
     Begins,
     /// It was one of them; `true`: the last.
@@ -383,7 +389,7 @@ enum Then {
 }
 
 /// Which frames are looked at.
-struct Looks {
+pub(super) struct Looks {
     frame: u64,
     /// The frame the look that is under way began with.
     from: Option<u64>,
@@ -394,10 +400,10 @@ struct Looks {
 }
 
 impl Looks {
-    const NEW: Looks = Looks { frame: 0, from: None, slow: 0, rest: Duration::ZERO };
+    pub(super) const NEW: Looks = Looks { frame: 0, from: None, slow: 0, rest: Duration::ZERO };
 
     /// A frame is over that took so long.
-    fn then(&mut self, took: Duration) -> Then {
+    pub(super) fn then(&mut self, took: Duration) -> Then {
         let frame = self.frame;
         self.frame += 1;
         self.rest = self.rest.saturating_sub(took);
@@ -470,7 +476,7 @@ mod tests {
         for number in [3usize, 7] {
             let mut marks = Vec::new();
             gpu.run(|list| {
-                let mut open = Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), aside: false, job: None, stood: Default::default() };
+                let mut open = Open { list: list.cast().unwrap(), number, name: 0, heap: None, marks: Vec::new(), crumbs: Vec::new(), aside: false, job: None, stood: Default::default() };
                 clock.mark(&mut open, 11, || "a large copy".into());
                 // SAFETY: buffers of this size; nobody else uses them.
                 unsafe { open.list.CopyBufferRegion(&to, 0, &from, 0, bytes) };
@@ -545,7 +551,7 @@ mod tests {
         let mut all = Vec::new();
         for (number, kinds) in [(0usize, 0u64), (7, 9), (8, 2)] {
             gpu.run(|list| {
-                let mut open = Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), aside: false, job: None, stood: Default::default() };
+                let mut open = Open { list: list.cast().unwrap(), number, name: 0, heap: None, marks: Vec::new(), crumbs: Vec::new(), aside: false, job: None, stood: Default::default() };
                 (0..kinds).for_each(|kind| clock.mark(&mut open, kind, || format!("kind {kind}")));
                 clock.close(&mut open);
                 all.push((number, open.marks));
@@ -576,7 +582,7 @@ mod tests {
         TEST_INTEL.set(None);
         assert_eq!([None, Some("0"), Some("1"), Some(" AUTO "), Some("")].map(as_others), [false, false, false, true, false]);
         // (Whoever did not ask is told what is missing, and how to have it; whoever did, to start without it if the card stands still.)
-        assert_eq!([None, Some(0), Some(1)].map(|asked| says(asked).contains("three things are missing")), [true, true, false]);
+        assert_eq!([None, Some(0), Some(1)].map(|asked| says(asked).contains("two things are missing")), [true, true, false]);
         assert_eq!([None, Some(0), Some(1)].map(|asked| says(asked).contains("start without it")), [false, false, true]);
     }
 
@@ -593,7 +599,7 @@ mod tests {
             let with = round % 2;
             let mut marks = Vec::new();
             gpu.run(|list| {
-                let mut open = Open { list: list.cast().unwrap(), number: with, name: 0, marks: Vec::new(), crumbs: Vec::new(), aside: false, job: None, stood: Default::default() };
+                let mut open = Open { list: list.cast().unwrap(), number: with, name: 0, heap: None, marks: Vec::new(), crumbs: Vec::new(), aside: false, job: None, stood: Default::default() };
                 clock.mark(&mut open, 1000, String::new);
                 for i in 0..4000u64 {
                     if with == 1 {
@@ -619,7 +625,7 @@ mod tests {
         let clock = Clock::new(&gpu.device, (MARKS, 8, NAMED)).expect("a clock");
         let mut marks = Vec::new();
         gpu.run(|list| {
-            let mut open = Open { list: list.cast().unwrap(), number: 1, name: 0, marks: Vec::new(), crumbs: Vec::new(), aside: false, job: None, stood: Default::default() };
+            let mut open = Open { list: list.cast().unwrap(), number: 1, name: 0, heap: None, marks: Vec::new(), crumbs: Vec::new(), aside: false, job: None, stood: Default::default() };
             (0..900).for_each(|kind| clock.mark(&mut open, kind, || "one of many".into()));
             clock.close(&mut open);
             marks = open.marks;
@@ -635,7 +641,7 @@ mod tests {
         let clock: &'static Clock = Box::leak(Box::new(Clock::new(&gpu.device, (MARKS, 8, NAMED)).expect("a clock")));
         let mut marks = Vec::new();
         gpu.run(|list| {
-            let mut open = Open { list: list.cast().unwrap(), number: 5, name: 0, marks: Vec::new(), crumbs: Vec::new(), aside: false, job: None, stood: Default::default() };
+            let mut open = Open { list: list.cast().unwrap(), number: 5, name: 0, heap: None, marks: Vec::new(), crumbs: Vec::new(), aside: false, job: None, stood: Default::default() };
             clock.mark(&mut open, ASIDE, || "lists of our own".into());
             parts(Some(clock), &mut open, || ["one", "another", "another"].into_iter().for_each(part));
             part("nobody's");

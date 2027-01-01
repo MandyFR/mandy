@@ -36,6 +36,8 @@ export function commitRow(stores: Stores, row: LayoutRow, input: RowInput): void
       }
       // Another choice than the one that is being made: its button begins that.
       if (source.key === 'texturesAhead' && stores.textures.now?.running) void stores.textures.pause().catch(() => {})
+      // Its files come by themselves with the choice, if they are not there.
+      if (source.key === 'cardTextures' && input !== 'no') void stores.cardTextures.fetch()
       if (source.key === 'gameDisplay') {
         // Its name is kept with it, to show while it is not connected.
         const display = stores.displays.current?.find(({ id }) => id.toLowerCase() === String(input).toLowerCase())

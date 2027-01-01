@@ -552,20 +552,22 @@ fn forget_in(local: &Path, names: &[String]) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::render::testgpu::Gpu;
+
+    /// How many bytes of addresses the stack of the thread that asks has.
+    pub(in super::super) fn stack_here() -> usize {
+        let (mut low, mut high) = (0, 0);
+        // SAFETY: a plain question about this thread, with two numbers for the answer.
+        unsafe { windows::Win32::System::Threading::GetCurrentThreadStackLimits(&mut low, &mut high) };
+        high - low
+    }
 
     #[test]
     fn a_thread_that_makes_pipelines_has_a_large_stack() {
         assert_eq!([None, Some("much"), Some("0"), Some(" 8 "), Some("4096")].map(stack_of), [Some(64 << 20), Some(64 << 20), None, Some(8 << 20), Some(1 << 30)]);
-        let room = || {
-            let (mut low, mut high) = (0, 0);
-            // SAFETY: a plain question about this thread, with two numbers for the answer.
-            unsafe { windows::Win32::System::Threading::GetCurrentThreadStackLimits(&mut low, &mut high) };
-            high - low
-        };
-        let has = thread().spawn(room).unwrap().join().unwrap();
+        let has = thread().spawn(stack_here).unwrap().join().unwrap();
         assert!(has >= 64 << 20, "{has:#x}");
     }
 

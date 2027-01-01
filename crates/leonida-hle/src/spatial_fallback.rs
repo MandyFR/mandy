@@ -6,9 +6,9 @@
 //! the title's initializer returns 0, leaving `manager+0x52C == 0` and running
 //! completely silent.
 //!
-//! Fast path: calls the original initializer untouched and returns immediately
-//! on non-zero return, with one log line (no behavior change on working
-//! setups).
+//! Fast path: calls the original initializer and returns on success. If the
+//! same endpoint repeatedly breaks off after a short time, try it in stereo
+//! first. This preference ends when the output changes.
 //!
 //! Failure path (`ret == 0`):
 //! 1. Probes the failed `IMMDevice` to emit one structured `tracing::warn!`
@@ -19,7 +19,8 @@
 //!    (`hresult = unavailable`) when all read-only probes succeed.
 //! 2. If the device passed `Activate(ISpatialAudioClient)` and reported
 //!    `GetCount() > 0`, retries once on the same device with `*force_stereo = 1`
-//!    (restoring the previous byte on failure).
+//!    (restoring the previous byte on failure, or at the next
+//!    initialization).
 //! 3. Otherwise enumerates active render endpoints, ranks working spatial
 //!    physical endpoints (headphones/headsets, speakers, other physical outputs,
 //!    then virtual/unknown) ahead of broken/virtual ones, and retries the
@@ -216,15 +217,15 @@ fn guarded() -> bool {
     })
 }
 
-/// Whether stereo was forced because the title plays on a controller.
-static CONTROLLER_STEREO: AtomicBool = AtomicBool::new(false);
+/// Whether this module forced stereo for the output the title was last set up on.
+static TEMPORARY_STEREO: AtomicBool = AtomicBool::new(false);
 
-/// The next output is chosen anew: a controller's stereo does not stay on it.
+/// Give the title back its stereo switch before it chooses its next output.
 ///
 /// # Safety
 /// As [`retry_with_force_stereo`].
-unsafe fn end_controller_stereo(force_stereo_ptr: *mut u8) {
-    if CONTROLLER_STEREO.swap(false, Ordering::AcqRel) && !force_stereo_ptr.is_null() {
+unsafe fn end_temporary_stereo(force_stereo_ptr: *mut u8) {
+    if TEMPORARY_STEREO.swap(false, Ordering::AcqRel) && !force_stereo_ptr.is_null() {
         // SAFETY: the caller's.
         unsafe { force_stereo_ptr.write_volatile(0) };
     }
@@ -242,9 +243,18 @@ unsafe fn open_controller(force_stereo_ptr: *mut u8, call: impl FnOnce() -> u32)
         return call();
     }
     // SAFETY: as above.
+    unsafe { retry_with_temporary_stereo(force_stereo_ptr, call) }
+}
+
+/// Like [`retry_with_force_stereo`], but gives the switch back at the next init.
+///
+/// # Safety
+/// As [`retry_with_force_stereo`].
+unsafe fn retry_with_temporary_stereo(force_stereo_ptr: *mut u8, call: impl FnOnce() -> u32) -> u32 {
+    // SAFETY: the caller's.
     let ret = unsafe { retry_with_force_stereo(force_stereo_ptr, call) };
     if ret & 0xFF != 0 {
-        CONTROLLER_STEREO.store(true, Ordering::Release);
+        TEMPORARY_STEREO.store(true, Ordering::Release);
     }
     ret
 }
@@ -379,7 +389,7 @@ unsafe fn open<T>(
                 match init(&output) {
                     ret if ret & 0xFF != 0 => ret,
                     _ if !may_reenter(this) => return Opened::LeftBehind,
-                    _ => retry_with_force_stereo(force_stereo_ptr, || init(&output)),
+                    _ => retry_with_temporary_stereo(force_stereo_ptr, || init(&output)),
                 }
             };
             if ret & 0xFF != 0 {
@@ -511,6 +521,56 @@ fn with_backoff(
     ret
 }
 
+#[cfg(any(windows, test))]
+const SHORT_PLAY: Duration = Duration::from_secs(6);
+#[cfg(any(windows, test))]
+const SHORT_PLAYS: u8 = 4;
+
+/// Counts short plays on the same endpoint, as in the native sound engine.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct Breaks {
+    output: Option<(String, u32)>,
+    began: Option<Instant>,
+    in_a_row: u8,
+    stereo: bool,
+}
+
+#[cfg(any(windows, test))]
+impl Breaks {
+    fn again(&mut self, id: Option<&str>, headphones: u32, now: Instant) -> bool {
+        let same = self.output.as_ref().is_some_and(|(before, worn)| {
+            *worn == headphones && id.is_some_and(|id| before.eq_ignore_ascii_case(id))
+        });
+        if !same {
+            *self = Self::default();
+            return false;
+        }
+        if let Some(began) = self.began.take() {
+            if now.saturating_duration_since(began) < SHORT_PLAY {
+                self.in_a_row = self.in_a_row.saturating_add(1);
+            } else {
+                self.in_a_row = 0;
+            }
+        }
+        let prefer_stereo = self.stereo || self.in_a_row >= SHORT_PLAYS;
+        if prefer_stereo {
+            // A failed stereo init must earn another try with short plays.
+            (self.stereo, self.in_a_row) = (false, 0);
+        }
+        prefer_stereo
+    }
+
+    fn began(&mut self, id: Option<String>, headphones: u32, now: Instant, stereo: bool) {
+        self.output = id.map(|id| (id, headphones));
+        self.began = Some(now);
+        self.stereo = stereo;
+    }
+}
+
+#[cfg(windows)]
+static BREAKS: Mutex<Breaks> = Mutex::new(Breaks { output: None, began: None, in_a_row: 0, stereo: false });
+
 /// The title's initializer, after a look at the speakers of the device it is
 /// given (`crate::rear_speakers`).
 unsafe extern "system" fn init_on(
@@ -542,8 +602,9 @@ unsafe extern "system" fn hook_spatial_init(
         return 0;
     }
     let orig: SpatialInitFn = init_on;
+    let force_stereo_ptr = FORCE_STEREO_ADDR.load(Ordering::Acquire) as *mut u8;
     // SAFETY: the title's flag, set when the detour was made, or null.
-    unsafe { end_controller_stereo(FORCE_STEREO_ADDR.load(Ordering::Acquire) as *mut u8) };
+    unsafe { end_temporary_stereo(force_stereo_ptr) };
     // A controller plugged in is a new playback device, which Windows may make
     // the default one: the game's sound stays off it, unless the player listens
     // there. Nothing of this falls through to the title's own call below,
@@ -555,6 +616,7 @@ unsafe extern "system" fn hook_spatial_init(
             unsafe { win_probe::controller(device) }
         }));
         if let Ok(Some(controller)) = selected {
+            *BREAKS.lock().unwrap_or_else(PoisonError::into_inner) = Breaks::default();
             let ret = with_backoff(&CONTROLLER_BACKOFF, Instant::now, 0, || {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     // SAFETY: inside the title's audio init call with valid arguments.
@@ -573,20 +635,58 @@ unsafe extern "system" fn hook_spatial_init(
         *CHOICE.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    // Fast path (99% of users): run the title's initializer untouched.
     // SAFETY: forwarding the title's exact arguments to the original function.
-    let ret = unsafe { orig(this, device, headphones, device_changed, config) };
+    let init = || unsafe { orig(this, device, headphones, device_changed, config) };
+    #[cfg(windows)]
+    let (ret, id, stereo) = {
+        let id = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: the title's device, for the length of its call.
+            unsafe { win_probe::endpoint_id(device) }
+        }))
+        .ok()
+        .flatten();
+        let now = Instant::now();
+        let unsteady = BREAKS.lock().unwrap_or_else(PoisonError::into_inner).again(id.as_deref(), headphones, now);
+        // SAFETY: the title's switch, or null; only try if we can change it.
+        let try_stereo = unsteady && !force_stereo_ptr.is_null() && unsafe { force_stereo_ptr.read_volatile() } == 0;
+        if try_stereo {
+            // SAFETY: the flag and arguments are the title's, as above.
+            let ret = unsafe { retry_with_temporary_stereo(force_stereo_ptr, init) };
+            if ret & 0xFF != 0 {
+                (ret, id, true)
+            } else {
+                // SAFETY: the title's manager is live. A failed stereo init
+                // may only be followed by the normal init after cleanup.
+                if !unsafe { may_reenter(this) } {
+                    return ret;
+                }
+                (init(), id, false)
+            }
+        } else {
+            (init(), id, false)
+        }
+    };
+    #[cfg(not(windows))]
+    let ret = init();
     if ret & 0xFF != 0 {
         BACKOFF.lock().unwrap_or_else(PoisonError::into_inner).failed_at = None;
         #[cfg(windows)]
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // SAFETY: the title's device, for the length of its call.
-            unsafe { win_probe::remember(device, headphones) }
-        }));
+        {
+            let now = Instant::now();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: the title's device, for the length of its call.
+                unsafe { win_probe::remember(device, id.as_deref(), headphones) }
+            }));
+            BREAKS.lock().unwrap_or_else(PoisonError::into_inner).began(id, headphones, now, stereo);
+            if stereo {
+                leonida_gpu::outside::note("the title set its sound up again, in stereo on an unstable output");
+                tracing::info!("audio: the title set up its output in stereo after repeated short plays");
+                return ret;
+            }
+        }
         // Said each time (the start, and each change of playback device): a
         // report of missing sounds otherwise cannot tell this path from the
         // fallback below (#3794).
-        let force_stereo_ptr = FORCE_STEREO_ADDR.load(Ordering::Acquire) as *const u8;
         // SAFETY: the title's own flag byte in its mapped image, or null.
         let force_stereo = (!force_stereo_ptr.is_null()).then(|| unsafe { force_stereo_ptr.read_volatile() });
         leonida_gpu::outside::note("the title set its sound up again, as when Windows' playback devices change");
@@ -740,7 +840,7 @@ mod win_probe {
     use super::{
         CandidateInfo, FORCE_STEREO_ADDR, Opened, SpatialInitFn, SpatialStep, Text,
         headphones_flag_for_form_factor, may_reenter, open, open_controller, rank_fallback_candidates,
-        retry_with_force_stereo,
+        retry_with_temporary_stereo,
     };
     use crate::modules::gameinput::endpoint::{Container, container, is_controller, is_dualsense_output};
 
@@ -814,19 +914,24 @@ mod win_probe {
         (super::said_of(form_factor, read), form_factor)
     }
 
+    /// # Safety
+    /// `device` is a live `IMMDevice` pointer or null.
+    pub(super) unsafe fn endpoint_id(device: *mut c_void) -> Option<String> {
+        // SAFETY: the caller's; `GetId` allocates with CoTaskMemAlloc.
+        let device = unsafe { IMMDevice::from_raw_borrowed(&device) }?;
+        let pwstr = unsafe { device.GetId() }.ok()?;
+        let id = unsafe { pwstr.to_string() }.ok();
+        unsafe { CoTaskMemFree(Some(pwstr.0 as *const c_void)) };
+        id.filter(|id| !id.is_empty())
+    }
+
     /// Probes an `IMMDevice` for diagnostics and spatial capability.
     ///
     /// # Safety
     /// `device` must be a valid COM `IMMDevice` interface pointer.
     unsafe fn probe_device(device: &IMMDevice) -> DeviceProbe {
-        // SAFETY: valid COM interface; `GetId` allocates with CoTaskMemAlloc.
-        let id = unsafe {
-            device.GetId().ok().map(|pwstr| {
-                let s = pwstr.to_string().unwrap_or_default();
-                CoTaskMemFree(Some(pwstr.0 as *const c_void));
-                s
-            })
-        };
+        // SAFETY: a valid endpoint.
+        let id = unsafe { endpoint_id(device.as_raw()) };
 
         // SAFETY: the caller's.
         let (said, form_factor) = unsafe { properties(device) };
@@ -900,16 +1005,14 @@ mod win_probe {
     ///
     /// # Safety
     /// `device` is the title's `IMMDevice`, or null.
-    pub(super) unsafe fn remember(device: *mut c_void, headphones: u32) {
+    pub(super) unsafe fn remember(device: *mut c_void, id: Option<&str>, headphones: u32) {
         // SAFETY: the caller's.
         let Some(device) = (unsafe { IMMDevice::from_raw_borrowed(&device) }) else {
             return;
         };
         // SAFETY: a valid endpoint.
-        let probe = unsafe { probe_device(device) };
-        // SAFETY: as above.
-        if let Some(id) = probe.id.filter(|_| unsafe { !is_controller(device) }) {
-            *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, headphones));
+        if let Some(id) = id.filter(|_| unsafe { !is_controller(device) }) {
+            *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((id.to_owned(), headphones));
         }
     }
 
@@ -1162,7 +1265,7 @@ mod win_probe {
                     return 0;
                 }
                 let ret = unsafe {
-                    retry_with_force_stereo(force_stereo_ptr, || {
+                    retry_with_temporary_stereo(force_stereo_ptr, || {
                         orig(this, device, headphones, device_changed, config)
                     })
                 };
@@ -1251,7 +1354,7 @@ mod win_probe {
                 continue;
             }
             let stereo_ret = unsafe {
-                retry_with_force_stereo(force_stereo_ptr, || {
+                retry_with_temporary_stereo(force_stereo_ptr, || {
                     orig(this, raw, fallback_headphones, device_changed, config)
                 })
             };
@@ -1276,6 +1379,57 @@ use win_probe::recover_spatial_init;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn four_short_plays_on_one_output_make_it_unsteady() {
+        let start = Instant::now();
+        let mut breaks = Breaks::default();
+        for n in 0..=4 {
+            let now = start + Duration::from_secs(2 * n);
+            assert_eq!(breaks.again(Some("speakers"), 0, now), n == 4);
+            breaks.began(Some("Speakers".into()), 0, now, false);
+        }
+    }
+
+    #[test]
+    fn a_long_play_resets_the_count_and_failed_attempts_do_not_add_to_it() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut breaks = Breaks::default();
+        breaks.began(Some("speakers".into()), 0, at(0), false);
+        assert!(!breaks.again(Some("speakers"), 0, at(2)));
+        for _ in 0..5 {
+            assert!(!breaks.again(Some("speakers"), 0, at(3)));
+        }
+        for (began, next) in [(3, 5), (5, 7), (7, 13), (13, 15)] {
+            breaks.began(Some("speakers".into()), 0, at(began), false);
+            assert!(!breaks.again(Some("speakers"), 0, at(next)));
+        }
+    }
+
+    #[test]
+    fn a_failed_stereo_init_does_not_keep_stereo_preferred() {
+        let start = Instant::now();
+        let now = start + Duration::from_secs(2);
+        let mut breaks = Breaks::default();
+        breaks.began(Some("speakers".into()), 0, start, true);
+        assert!(breaks.again(Some("speakers"), 0, now));
+        assert!(!breaks.again(Some("speakers"), 0, now));
+    }
+
+    #[test]
+    fn stereo_stays_preferred_only_on_the_same_output() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(60);
+        for (id, headphones) in [(Some("other"), 0), (None, 0), (Some("speakers"), 1)] {
+            let mut breaks = Breaks::default();
+            breaks.began(Some("speakers".into()), 0, start, true);
+            assert!(breaks.again(Some("SPEAKERS"), 0, later));
+            breaks.began(Some("speakers".into()), 0, later, true);
+            assert!(!breaks.again(id, headphones, later));
+            assert!(!breaks.again(Some("speakers"), 0, later));
+        }
+    }
 
     #[test]
     fn the_title_chooses_again_when_headphones_are_not_as_it_was_told() {
@@ -1373,15 +1527,15 @@ mod tests {
         let _hook = HOOK.lock().unwrap_or_else(PoisonError::into_inner);
         let mut flag = 0u8;
         // Another device, with nothing forced: untouched.
-        unsafe { end_controller_stereo(&raw mut flag) };
+        unsafe { end_temporary_stereo(&raw mut flag) };
         assert_eq!(flag, 0);
         flag = 1;
-        unsafe { end_controller_stereo(&raw mut flag) };
-        assert_eq!(flag, 1, "the player's own, or the fallback's");
-        CONTROLLER_STEREO.store(true, Ordering::Release);
-        unsafe { end_controller_stereo(&raw mut flag) };
+        unsafe { end_temporary_stereo(&raw mut flag) };
+        assert_eq!(flag, 1, "the player's own");
+        TEMPORARY_STEREO.store(true, Ordering::Release);
+        unsafe { end_temporary_stereo(&raw mut flag) };
         assert_eq!(flag, 0);
-        unsafe { end_controller_stereo(std::ptr::null_mut()) };
+        unsafe { end_temporary_stereo(std::ptr::null_mut()) };
     }
 
     /// Tests that put their own initializer behind the hook.
@@ -1688,7 +1842,7 @@ mod tests {
         assert_eq!(title.open(&[("pad", true)], |_, stereo| !stereo), Opened::No);
         assert_eq!(title.calls, [("pad", true)]);
         assert_eq!(flag, 0, "given back");
-        assert!(!CONTROLLER_STEREO.load(Ordering::Acquire));
+        assert!(!TEMPORARY_STEREO.load(Ordering::Acquire));
 
         // Stereo cannot be asked for: not called at all.
         let mut title = Title { stereo: std::ptr::null_mut(), calls: Vec::new() };
@@ -1700,7 +1854,7 @@ mod tests {
         assert_eq!(title.open(&[("pad", true)], |_, stereo| stereo), Opened::On("pad", 1));
         assert_eq!(flag, 1);
         // SAFETY: the test's own flag.
-        unsafe { end_controller_stereo(&raw mut flag) };
+        unsafe { end_temporary_stereo(&raw mut flag) };
         assert_eq!(flag, 0);
 
         // In stereo already, by the player or an earlier retry: opened, and
@@ -1710,7 +1864,7 @@ mod tests {
         assert_eq!(title.open(&[("pad", true)], |_, stereo| stereo), Opened::On("pad", 1));
         assert_eq!(title.calls, [("pad", true)]);
         // SAFETY: as above.
-        unsafe { end_controller_stereo(&raw mut flag) };
+        unsafe { end_temporary_stereo(&raw mut flag) };
         assert_eq!(flag, 1);
     }
 
@@ -1741,13 +1895,29 @@ mod tests {
         assert_eq!(title.calls.last(), Some(&("{pad}", true)));
         assert!(!title.calls.contains(&("{pad}", false)));
         // SAFETY: the test's own flag.
-        unsafe { end_controller_stereo(&raw mut flag) };
+        unsafe { end_temporary_stereo(&raw mut flag) };
         assert_eq!(flag, 0);
 
         // And it does not open in stereo: the title is not on it otherwise.
         let mut title = Title { stereo: &raw mut flag, calls: Vec::new() };
         assert_eq!(title.open(&outputs, |name, stereo| name == "{pad}" && !stereo), Opened::No);
         assert_eq!(flag, 0);
+    }
+
+    /// An output that opens in stereo only: the next one is not held to it.
+    #[test]
+    fn stereo_forced_for_a_fallback_ends_at_the_next_init() {
+        let _hook = HOOK.lock().unwrap_or_else(PoisonError::into_inner);
+        for before in [0u8, 1] {
+            let mut flag = before;
+            let mut title = Title { stereo: &raw mut flag, calls: Vec::new() };
+            let opened = title.open(&[("speakers", false)], |_, stereo| stereo);
+            assert_eq!(opened, Opened::On("speakers", 1));
+            assert_eq!(flag, 1);
+            // SAFETY: the test's own flag.
+            unsafe { end_temporary_stereo(&raw mut flag) };
+            assert_eq!(flag, before);
+        }
     }
 
     /// Streams or rings left by a failed call end it, for a controller too.

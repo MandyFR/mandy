@@ -165,6 +165,8 @@ const defaultLaunch: LaunchOptions = {
   subrenderWorkers: 6,
   dstorageCacheGb: null,
   texturesAhead: 'no',
+  cardTextures: 'no',
+  cardTexturesDir: '',
   useMfgUnlocker: false,
   mfgUnlocker: '',
   displayMode: 'default',

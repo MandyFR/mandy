@@ -411,9 +411,11 @@ fn next_steps(next: [u8; NEXT]) -> (u16, Option<u16>) {
 
 /// Whether a single 0 is the right answer of the call before the steps at `next`.
 ///
-/// How many values the method would have left is not known: the object that knows it is gone. One too many lies on the
-/// stack until the script's function ends and does nothing there, as every step goes by the top and the function's own
-/// values lie elsewhere (the thread's `+0x70`). One too few makes a later step take what is not its own.
+/// How many values the method would have left is not known: the object that knows it is gone. One too few makes a later step
+/// take what is not its own. One too many makes none run short: what a step takes off it takes from the top, and what is left
+/// over lies below until the script's function ends (whose parameters lie further down and go by their place, and whose other
+/// values lie elsewhere, the thread's `+0x70`). But the step that takes the top takes our 0 then, where a method without an
+/// answer would have left it what lay below. Before `0x90`, which takes nothing, one too many makes no difference at all.
 ///
 /// - A jump on the top of the stack; or a small number pushed (0 to 9, or -1) and a jump on the two compared, for which
 ///   the interpreter has 32 steps. The script asks for one value. (That the method left no more is not shown by it, but likely:
@@ -428,12 +430,10 @@ fn next_steps(next: [u8; NEXT]) -> (u16, Option<u16>) {
 /// three (a place in the world is three) it looks the same, and the rest would be missing. Two in a row, or several at once
 /// (`0x81`), are such a method's. A function that ends with several (`0x92`) would hand on what lies below.
 fn one_answer_is_right(next: [u8; NEXT]) -> bool {
-    match next_steps(next) {
-        (0x9f..=0xa4 | 0x90 | 0x91, _) => true,
-        (0x21..=0x2b, Some(0xa5..=0xc4)) => true,
-        (0x80 | 0x09 | 0x17..=0x1e, Some(0x90)) => true,
-        _ => false,
-    }
+    matches!(
+        next_steps(next),
+        (0x9f..=0xa4 | 0x90 | 0x91, _) | (0x21..=0x2b, Some(0xa5..=0xc4)) | (0x80 | 0x09 | 0x17..=0x1e, Some(0x90))
+    )
 }
 
 /// The script's thread by the interpreter's frame, whose stack `r13` is the place of.
@@ -779,35 +779,42 @@ mod tests {
         (0..=u16::MAX).map(u16::to_le_bytes).find(|&bytes| super::number(bytes) == number).unwrap()
     }
 
-    /// Two steps, the first with a byte of its own where it has one: 0x80, which taken for a step's would be none of these.
-    fn steps(first: u16, second: u16) -> [u8; NEXT] {
-        let ([a, b], [c, d]) = (step(first), step(second));
+    /// Two steps as they stand in a script, by the number of the first and the bytes of both: the first with a byte of its own where it has
+    /// one, 0x80, which taken for a step's would be none of these.
+    fn laid(first: u16, [a, b]: [u8; 2], [c, d]: [u8; 2]) -> [u8; NEXT] {
         if matches!(first, 0x09 | 0x17 | 0x20 | 0x81) { [a, b, 0x80, c, d] } else { [a, b, c, d, 0] }
+    }
+
+    fn steps(first: u16, second: u16) -> [u8; NEXT] {
+        laid(first, step(first), step(second))
+    }
+
+    /// Every step the interpreter has, before every other: 0x212, the entries of its table (title+0x6553900). (Each one's bytes are looked
+    /// for once.)
+    fn every_pair() -> impl Iterator<Item = (u16, u16, [u8; NEXT])> {
+        let bytes: Vec<_> = (0..0x212).map(step).collect();
+        (0..0x212 * 0x212usize).map(move |n| (n / 0x212, n % 0x212)).map(move |(first, second)| {
+            (first as u16, second as u16, laid(first as u16, bytes[first], bytes[second]))
+        })
     }
 
     /// Every step the interpreter has, before every other: the pairs for which one answer is right are these and no more.
     #[test]
     fn one_answer_is_right_before_these_steps_alone() {
-        // (Each step's bytes once: `steps` looks for them.)
-        let known: Vec<_> = (0..0x200).map(|number| steps(number, 0)).collect();
-        let bytes: Vec<_> = (0..0x200).map(step).collect();
-        let before = |first: u16, second: usize| {
-            let (mut next, at) = (known[usize::from(first)], if matches!(first, 0x09 | 0x17 | 0x20 | 0x81) { 3 } else { 2 });
-            next[at..at + 2].copy_from_slice(&bytes[second]);
-            next
-        };
+        let all: Vec<_> = every_pair().collect();
         let compared: Vec<u16> = vec![
             0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf, 0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8,
             0xb9, 0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4,
         ];
-        let any: Vec<u16> = (0..0x200).collect();
-        for first in 0..0x200u16 {
-            let right: Vec<u16> = (0..0x200).filter(|&second| one_answer_is_right(before(first, usize::from(second)))).collect();
+        let any: Vec<u16> = (0..0x212).collect();
+        for pairs in all.chunks(0x212) {
+            let first = pairs[0].0;
+            let right: Vec<u16> = pairs.iter().filter(|(_, _, next)| one_answer_is_right(*next)).map(|pair| pair.1).collect();
             let these: &[u16] = match first {
                 // Jumps on the answer; ends of the function, with nothing and with the answer.
                 0x9f | 0xa0 | 0xa1 | 0xa2 | 0xa3 | 0xa4 | 0x90 | 0x91 => &any,
                 // -1 to 9 pushed: a jump on the two compared.
-                0x21 | 0x22 | 0x23 | 0x24 | 0x25 | 0x26 | 0x27 | 0x28 | 0x29 | 0x2a | 0x2b => &compared,
+                0x21..=0x2b => &compared,
                 // Thrown away, or stored: the function's end with nothing.
                 0x80 | 0x09 | 0x17 | 0x18 | 0x19 | 0x1a | 0x1b | 0x1c | 0x1d | 0x1e => &[0x90],
                 _ => &[],
@@ -833,36 +840,54 @@ mod tests {
                 0x21..=0x2b => (0, 1),
                 0xa5..=0xc4 => (2, 0),
                 // The function ends: back to where it began, and its own answer.
-                0x90 => { on = 0; continue }
+                0x90 => {
+                    on = 0;
+                    continue;
+                }
                 0x91 => (1, 1),
-                other => panic!("{other:#x}"),
+                other => panic!("{other:#x} has no place here"),
             };
             if on < takes {
                 return Err(takes - on);
             }
-            on += puts - takes;
-            if step == 0x91 {
-                on = 1;
-            }
+            on = if step == 0x91 { 1 } else { on + puts - takes };
         }
         Ok(on)
     }
 
-    /// A method that leaves one value, two, or three (a place in the world), and one 0 in their stead.
+    /// Whatever the guard answers, held against a method that leaves one value, two, or three (a place in the world), with one 0 in their
+    /// stead. It is asked for every pair of steps there is. What passes here is what it answers and no pair more: one let in is found by
+    /// its steps, one left out by the number.
     #[test]
-    fn one_answer_in_the_place_of_three() {
-        // The function ends: the same stack, however many there were.
-        for ends in [&[0x90][..], &[0x91], &[0x80, 0x90], &[0x17, 0x90], &[0x1e, 0x90], &[0x09, 0x90]] {
-            assert!((1..=3).all(|values| left_after(1, ends) == left_after(values, ends)), "{ends:x?}");
+    fn what_is_answered_runs_no_step_short() {
+        let mut answered = 0;
+        for (first, second, next) in every_pair() {
+            if !one_answer_is_right(next) {
+                continue;
+            }
+            answered += 1;
+            // (Behind a jump on the answer, or the end of the function, the second step is not this call's any more.)
+            let both = [first, second];
+            let steps = if matches!(first, 0x9f..=0xa4 | 0x90 | 0x91) { &both[..1] } else { &both[..] };
+            let left = [1, 2, 3].map(|values| left_after(values, steps));
+            if matches!(steps, [.., 0x90 | 0x91]) {
+                // The function ends: the same stack, however many there were.
+                assert!(left[0].is_ok() && left.iter().all(|one| *one == left[0]), "{steps:x?} {left:?}");
+                // (A small number pushed and then the end would hold too: the guard leaves it alone.)
+                assert!(!matches!(first, 0x21..=0x2b), "{steps:x?}");
+            } else {
+                // The script asks: right for one value. A method of three would leave two behind the jump that are not there with one answer:
+                // a script would have to take such a one apart first (0x81, 0x82). The jump itself does not show it.
+                assert_eq!(left, [Ok(0), Ok(1), Ok(2)], "{steps:x?}");
+            }
         }
-        // The script asks: right for one value. A method of three would leave two behind the jump that are not there with one answer: a
-        // script would have to take such a one apart first (0x81, 0x82), and those are none of these steps. (The jump itself does not show it.)
-        for asks in [&[0x9f][..], &[0x21, 0xb6]] {
-            assert_eq!([1, 2, 3].map(|values| left_after(values, asks)), [Ok(0), Ok(1), Ok(2)], "{asks:x?}");
-        }
+        // Six jumps on the answer and two ends of the function, before any step; eleven small numbers before 32 jumps on two compared; ten
+        // that take one value, before the function's end.
+        assert_eq!(answered, 8 * 0x212 + 11 * 32 + 10);
         // Why the others stay a crash: three thrown away or stored one by one, where one is there.
-        for several in [&[0x80, 0x80, 0x80][..], &[0x18, 0x19, 0x1a]] {
-            assert_eq!((left_after(3, several), left_after(1, several)), (Ok(0), Err(1)), "{several:x?}");
+        for several in [[0x80, 0x80, 0x80], [0x18, 0x19, 0x1a]] {
+            assert_eq!((left_after(3, &several), left_after(1, &several)), (Ok(0), Err(1)), "{several:x?}");
+            assert!(!one_answer_is_right(steps(several[0], several[1])), "{several:x?}");
         }
     }
 

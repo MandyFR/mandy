@@ -70,7 +70,7 @@ impl Lists for AtOnce {
             let number = self.next.fetch_add(1, Relaxed);
             self.open.lock().unwrap().insert(number, (a, Instant::now()));
             let list = self.told.clone().unwrap_or_else(|| list.cast().unwrap());
-            let mut open = Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new(), aside: false, job: None, stood: Default::default() };
+            let mut open = Open { list, number, name: 0, heap: None, marks: Vec::new(), crumbs: Vec::new(), aside: false, job: None, stood: Default::default() };
             if let Some(at) = super::super::stood::tests::AS_IF.get() {
                 super::super::stood::tests::as_if_marked(&mut open, at);
             }
@@ -1331,6 +1331,46 @@ fn tables_that_change_places_show_what_they_hold_now() {
     unsafe { d.rec.dispatch([1, 1, 1], None) };
     let fresh_list = d.results(18);
     assert_eq!(same_list, fresh_list, "a list goes on with what a new one would show");
+    // The first way round its views are copied into a run.
+    put(program + 0x108 + 2, [TABLE_A, TABLE_B]);
+    next_frame(&mut d);
+    // SAFETY: as above.
+    unsafe { d.rec.dispatch([1, 1, 1], None) };
+    let whole = d.results(18);
+    assert_ne!(whole, fresh_list);
+    // There is no room in the ring for it, for this list is open: it is left out, and nothing of it is kept for the next one.
+    next_frame(&mut d);
+    d.write(RESULTS, &[0; 18]);
+    // SAFETY: the context's thread.
+    assert!(unsafe { d.rec.begin() });
+    let heap = d.rec.heap.clone();
+    while d.r.block(&heap).is_some() {}
+    d.rec.ring.1 = BLOCK;
+    let left = |d: &Desk| d.r.counts.left_out.load(Relaxed);
+    let before = left(&d);
+    // SAFETY: as above.
+    unsafe { d.rec.dispatch([1, 1, 1], None) };
+    assert_eq!((left(&d), d.rec.runs.len(), d.rec.no_room), (before + 1, 0, false));
+    assert_eq!(d.results(18), [0; 18], "nothing was drawn with somebody else's views");
+    assert!(d.r.line().contains("no room in the ring of views"), "{}", d.r.line());
+    let said = d.r.as_of_now();
+    assert!(said.contains(" too many (not handed out); pieces of the tables' buffer ") && said.contains(" frames did not count"), "{said}");
+    // (In the same list, too.)
+    // SAFETY: as above.
+    assert!(unsafe { d.rec.begin() });
+    d.rec.ring.1 = BLOCK;
+    // SAFETY: as above.
+    unsafe { d.rec.dispatch([1, 1, 1], None) };
+    d.rec.ring.1 = 0;
+    // SAFETY: as above.
+    unsafe { d.rec.dispatch([1, 1, 1], None) };
+    assert_eq!((left(&d), d.results(18)), (before + 2, whole.clone()));
+    // Once the card is through with older frames there is room again, and nobody had to wait for more of them.
+    next_frame(&mut d);
+    next_frame(&mut d);
+    // SAFETY: as above.
+    unsafe { d.rec.dispatch([1, 1, 1], None) };
+    assert_eq!((left(&d), d.results(18)), (before + 2, whole));
     d.rec.segment();
     d.r.frame();
 }
@@ -3199,7 +3239,7 @@ fn what_the_driver_takes_for_each_setting() {
                 time(&format!("{n} root constants"), &|i| list.SetComputeRoot32BitConstants(words, n, [i; 8].as_ptr().cast(), from));
             }
             time("a root view", &|i| list.SetComputeRootConstantBufferView(view, va + 256 * u64::from(i % 64)));
-            time("a table", &|i| list.SetComputeRootDescriptorTable(table, s.d.r.views.card(i % 4096)));
+            time("a table", &|i| list.SetComputeRootDescriptorTable(table, s.d.rec.heap.card(i % 4096)));
             time("eight root constants and a dispatch", &|i| {
                 list.SetComputeRoot32BitConstants(words, 8, [i; 8].as_ptr().cast(), 0);
                 list.Dispatch(1, 1, 1);
@@ -3232,10 +3272,13 @@ fn an_old_picture_goes_to_sleep_by_itself() {
     frames(&mut d, 2);
     assert!(d.r.textures.line().contains("; 0 old pictures with "), "there is room");
     card::TEST_SHORT.set(Some((true, 8 << 30)));
+    let slow = d.r.lists.open(false).expect("a list");
     frames(&mut d, 1);
     assert_eq!(old.used.last(), now - stale::OLD, "it is only read");
-    assert!(d.r.textures.get(0xb000).is_some(), "until the card is through with the copy");
-    frames(&mut d, 8);
+    frames(&mut d, 100);
+    assert!(d.r.textures.get(0xb000).is_some(), "until the card is through with the copy, however many frames go by");
+    d.r.lists.waste(slow);
+    frames(&mut d, 1);
     card::TEST_SHORT.set(None);
     assert!(d.r.textures.get(0xb000).is_none());
     assert!(d.r.textures.line().contains("; 1 old pictures with "), "{}", d.r.textures.line());
@@ -3323,4 +3366,400 @@ fn what_nobody_bound_is_nought_wherever_a_program_looks_on_intels_cards() {
         assert_eq!(gpu.read_buffer(&nothing.resource, at, 16), [0; 16], "{at:#x}");
     }
     assert_eq!(gpu.complaints(), Vec::<String>::new());
+}
+
+/// Where the engine has its calls of what rays hit, and those of a second kind.
+const HIT_CALLS: u64 = HIGH + 0x1000;
+const MORE_CALLS: u64 = HIGH + 0x2000;
+/// What the log says where nobody bound what was hit.
+const NOT_KNOWN: &str = "calls made of what rays hit, and what was hit is not known";
+/// And the rays that hit each of eight materials, for either.
+const HIT_COUNTS: u64 = HIGH + 0x3000;
+const MORE_COUNTS: u64 = HIGH + 0x4000;
+
+/// A desk with the program that makes calls of what rays hit, one that is called, the one the engine runs behind the first, and any other: their objects. Three calls are bound; the second kind's place is as the
+/// engine has it where it counts one kind of ray, a view of no buffer.
+fn desk_of_hits(told: Option<ID3D12GraphicsCommandList7>) -> Option<(Desk, [usize; 4])> {
+    const MAKES: u64 = 0x8dd8_d739_047f_e557;
+    const CALLED: u64 = 0xc0de;
+    const BESIDE: u64 = 0xcc6c_9f45_e334_afb7;
+    const OTHER: u64 = 0x07e4;
+    let code = compiled("cs_6_6", "RWByteAddressBuffer o : register(u4, space1); [numthreads(1, 1, 1)] void main() { o.InterlockedAdd(0, 1); }")?;
+    let data = || Data { stage: COMPUTE, roots: [vec![], vec![], vec![ROOT_UAV]], ..Data::default() }.written();
+    let objects = [MAKES, CALLED, BESIDE, OTHER].map(|hash| Object { programs: vec![(5, hash)], parts: vec![] });
+    let programs = [MAKES, CALLED, BESIDE, OTHER].map(|hash| (hash, 3, 0, data(), code.clone()));
+    let name = if told.is_some() { "calls-of-hits-told" } else { "calls-of-hits" };
+    let mut d = Desk::with(Gpu::get()?, name, &programs, &objects, false, told)?;
+    let layout = d.layout(7, &[(2, 1), (4, 0)], &[(2, 4), (3, 6)], &[]);
+    let all = [1usize, 2, 3, 4].map(|object| {
+        let program = d.m.take(0x130);
+        if object == 1 {
+            put(program + 0xe8, layout);
+        }
+        put(program + 0x108, [if object == 1 { TABLE_B } else { 0xff }, 0xff, 0xff, 0xff]);
+        put(program + 0x112, [ROOT_UAV, 1]);
+        put(program + 0x120, object);
+        program
+    });
+    let first = shows(&mut d, Name::of(api::buffer(HIT_CALLS, 96)));
+    let empty = shows(&mut d, Name::default());
+    d.bind(1, 2, first);
+    d.bind(1, 3, empty);
+    d.set(Pipe::Compute.values().3, RESULTS);
+    Some((d, all))
+}
+
+/// The record of a view of a whole buffer that programs write.
+fn shows(d: &mut Desk, buffer: Name) -> usize {
+    use super::super::records;
+    d.m.of(records::of_object(true, buffer, None, records::NOWHERE).expect("a record"))
+}
+
+/// The calls the engine's program makes of what rays hit are held to the limits, where its table of views has them, before the next one takes its groups from
+/// there; and that one is recorded as if nothing had been between.
+#[test]
+fn calls_made_of_hits_are_cut_before_they_are_made() {
+    let Some((mut d, [makes, called, ..])) = desk_of_hits(None) else { return };
+    let second = shows(&mut d, Name::of(api::buffer(MORE_CALLS, 64)));
+    let made = |d: &mut Desk, calls: [[u32; 3]; 3], more: [[u32; 3]; 2], call: u64| {
+        for (at, calls) in [(HIT_CALLS, &calls[..]), (MORE_CALLS, &more[..])] {
+            let words: Vec<u32> = calls.iter().flat_map(|&[x, y, z]| [x, y, z, 1, 2, 3, 4, 5]).collect();
+            d.write(at, &words);
+        }
+        d.write(RESULTS, &[0]);
+        // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+        unsafe {
+            d.set(at::PROGRAM, makes);
+            d.raise(engine::table_bits(0));
+            d.rec.dispatch([1, 1, 1], None);
+            d.set(at::PROGRAM, called);
+            d.rec.dispatch([0; 3], Some(call));
+        }
+        d.results(1)[0] - 1
+    };
+    let (honest, wrong, none) = ([[5, 2, 1], [3, 7, 1], [0, 9, 1]], [[5, 2, 1], [3, 7, 7], [0, 9, 1]], [[0; 3]; 2]);
+    assert_eq!(made(&mut d, honest, none, HIT_CALLS), 10);
+    assert_eq!(made(&mut d, honest, none, HIT_CALLS + 32), 21);
+    // (Not one of its seven parts too many: it asked for 147 and can have 21.)
+    assert_eq!(made(&mut d, wrong, none, HIT_CALLS + 32), 21);
+    assert_eq!(made(&mut d, wrong, none, HIT_CALLS), 10);
+    // What lies where no second table is shown is not looked at; where one is, it is held like the first.
+    assert_eq!(made(&mut d, honest, [[1, 1, 1], [2, 3, 4]], MORE_CALLS + 32), 24);
+    d.bind(1, 3, second);
+    assert_eq!(made(&mut d, honest, [[1, 1, 1], [2, 3, 1]], MORE_CALLS + 32), 6);
+    assert_eq!(made(&mut d, honest, [[1, 1, 1], [2, 3, 4]], MORE_CALLS + 32), 6);
+    assert!(!d.r.line().contains("not looked at"), "{}", d.r.line());
+    // The log has it within two frames, and the program when it is called the next time.
+    d.r.frame();
+    d.r.frame();
+    assert!(d.r.hits.asks());
+    d.set(at::PROGRAM, called);
+    // SAFETY: as above.
+    unsafe { d.rec.dispatch([0; 3], Some(HIT_CALLS + 32)) };
+    assert!(!d.r.hits.asks() && d.r.line().contains("; 9 tables of calls made of what rays hit looked at, 3 of them cut, 0 of them of other materials than were hit,"), "{}", d.r.line());
+    d.rec.segment();
+    // (Nobody bound what was hit: nine tables, each told of.)
+    assert_eq!(d.r.whys.lock().unwrap().remove(NOT_KNOWN), Some(9));
+    d.quiet();
+}
+
+/// No call asks for more than was hit, as the engine's table of views and its constants have it: each table by its own counts. Where those are not there the
+/// limits by time are all there is, and that is told of.
+#[test]
+fn calls_made_of_hits_are_held_to_what_was_hit() {
+    let Some((mut d, [makes, called, ..])) = desk_of_hits(None) else { return };
+    let second = shows(&mut d, Name::of(api::buffer(MORE_CALLS, 32)));
+    d.bind(1, 3, second);
+    let counts = |d: &mut Desk, buffer: Name| d.m.of(super::super::records::of_object(false, buffer, None, super::super::records::NOWHERE).expect("a record"));
+    // 65 rays on one material and one on another: three groups along x at 32 rays each, two materials. Of the second kind one ray on one.
+    d.write(HIT_COUNTS, &[0, 65, 0, 1, 0, 0, 0, 0]);
+    d.write(MORE_COUNTS, &[0, 0, 0, 0, 0, 0, 0, 1]);
+    d.set(Pipe::Compute.values().1, [3u32, 32, 1, 8]);
+    let mut runs = |known: bool, calls: [[u32; 3]; 3], more: [u32; 3]| -> [u32; 2] {
+        for (slot, at) in [(2, HIT_COUNTS), (4, MORE_COUNTS)] {
+            let place = counts(&mut d, if known { Name::of(api::buffer(at, 32)) } else { Name::default() });
+            d.bind(0, slot, place);
+        }
+        [HIT_CALLS, MORE_CALLS].map(|call| {
+            for (at, calls) in [(HIT_CALLS, &calls[..]), (MORE_CALLS, &[more][..])] {
+                d.write(at, &calls.iter().flat_map(|&[x, y, z]| [x, y, z, 1, 2, 3, 4, 5]).collect::<Vec<u32>>());
+            }
+            d.write(RESULTS, &[0]);
+            // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+            unsafe {
+                d.set(at::PROGRAM, makes);
+                d.raise(engine::table_bits(0));
+                d.rec.dispatch([1, 1, 1], None);
+                d.set(at::PROGRAM, called);
+                d.rec.dispatch([0; 3], Some(call));
+            }
+            d.results(1)[0] - 1
+        })
+    };
+    let (honest, one) = ([[3, 1, 1], [1, 1, 1], [0, 0, 1]], [1, 1, 1]);
+    assert_eq!(runs(true, honest, one), [3, 1]);
+    // (A y of another frame; more groups than any rays fill; and the second kind by its own counts.)
+    assert_eq!(runs(true, [[3, 200, 1], [1, 1, 1], [0, 0, 1]], [1, 7, 1]), [6, 1]);
+    assert_eq!(runs(true, [[90, 1, 1], [1, 1, 1], [0, 0, 1]], [3, 2, 1]), [3, 1]);
+    // Without the counts all that is within the time.
+    assert_eq!(runs(false, [[3, 200, 1], [1, 1, 1], [0, 0, 1]], [1, 7, 1]), [600, 7]);
+    assert_eq!(d.r.whys.lock().unwrap().remove(NOT_KNOWN), Some(4), "two tables of two dispatches");
+    d.rec.segment();
+    d.quiet();
+}
+
+/// The calls are held behind a wait for the program that made them, and what takes its groups from them waits for that: whatever the engine records in between,
+/// and whether it asks for waits or not. Where it does as in every frame that was seen no wait is ours. What was hit is counted beside the program that makes
+/// the calls, and nothing but the one program that touches none of it runs beside what holds them.
+#[test]
+fn a_cut_stands_between_two_waits() {
+    let (all, list) = super::super::noted::tests::told(false, Duration::ZERO);
+    let Some((mut d, [makes, called, beside, other])) = desk_of_hits(Some(list)) else { return };
+    let second = shows(&mut d, Name::of(api::buffer(MORE_CALLS, 64)));
+    let empty = shows(&mut d, Name::default());
+    let counted = [HIT_COUNTS, MORE_COUNTS].map(|at| d.m.of(super::super::records::of_object(false, Name::of(api::buffer(at, 32)), None, super::super::records::NOWHERE).expect("a record")));
+    let nothing = d.m.of(super::super::records::of_object(false, Name::default(), None, super::super::records::NOWHERE).expect("a record"));
+    let alone = |d: &Desk| {
+        let line = d.r.line();
+        line.split("than were hit, with ").nth(1).map_or(0, |rest| rest.split(' ').next().unwrap().parse::<u64>().unwrap())
+    };
+    // How many tables, whether what was hit is known; what the engine does; what stands in the list; and how many of its waits only we asked for.
+    #[rustfmt::skip]
+    let orders: [(usize, bool, &str, &str, u64); 13] = [
+        (1, true, "makes wait beside wait call", "makes ours wait ours beside wait call", 0),
+        (2, true, "makes wait beside wait call", "makes ours ours wait ours ours beside wait call", 0),
+        (1, false, "makes wait beside wait call", "makes wait ours beside wait call", 0),
+        // A wait is missing, in front of it, behind it, or both.
+        (1, true, "makes beside wait call", "makes ours wait ours beside wait call", 1),
+        (1, true, "makes wait beside call", "makes ours wait ours beside wait call", 1),
+        (1, true, "makes beside call", "makes ours wait ours beside wait call", 2),
+        // Another program comes there, or none at all.
+        (1, true, "makes wait other wait call", "makes ours wait ours wait other wait call", 1),
+        (1, true, "makes wait other wait beside wait call", "makes ours wait ours wait other wait beside wait call", 1),
+        (1, true, "makes wait call", "makes ours wait ours wait call", 1),
+        (1, true, "makes call", "makes ours wait ours wait call", 2),
+        // Something that is no dispatch.
+        (1, true, "makes wait anything wait call", "makes ours wait ours wait call", 0),
+        // Two runs, one behind the other.
+        (1, true, "makes wait makes wait beside wait call", "makes ours wait ours wait makes ours wait ours beside wait call", 1),
+        (1, true, "makes makes call", "makes ours wait ours wait makes ours wait ours wait call", 4),
+    ];
+    let mut runs = |tables: usize, known: bool, steps: &str| -> (String, u64) {
+        d.bind(1, 3, if tables == 2 { second } else { empty });
+        for (slot, place) in [2, 4].into_iter().zip(counted) {
+            d.bind(0, slot, if known { place } else { nothing });
+        }
+        // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+        unsafe {
+            // (What the last order left is over.)
+            assert!(d.rec.begin());
+            all.lock().unwrap().clear();
+            let before = alone(&d);
+            for step in steps.split(' ') {
+                let (program, groups, from) = match step {
+                    // (The engine's barriers lie in the inbox until the next piece of work.)
+                    "wait" => {
+                        d.rec.inbox.put([super::Said::Memory]);
+                        continue;
+                    }
+                    "anything" => {
+                        assert!(d.rec.begin());
+                        continue;
+                    }
+                    "makes" => (makes, [3, 1, 1], None),
+                    "beside" => (beside, [4, 1, 1], None),
+                    "other" => (other, [5, 1, 1], None),
+                    "call" => (called, [0; 3], Some(HIT_CALLS)),
+                    _ => unreachable!("{step}"),
+                };
+                d.set(at::PROGRAM, program);
+                d.raise(engine::table_bits(0));
+                d.rec.dispatch(groups, from);
+            }
+            let told = all.lock().unwrap();
+            let named = told.iter().filter_map(|s| match s.as_str() {
+                "dispatch 1 1 1" => Some("ours"),
+                "dispatch 3 1 1" => Some("makes"),
+                "dispatch 4 1 1" => Some("beside"),
+                "dispatch 5 1 1" => Some("other"),
+                s if s.starts_with("barriers") => Some("wait"),
+                s if s.starts_with("indirect") => Some("call"),
+                _ => None,
+            });
+            let work: Vec<&str> = named.skip_while(|s| *s != "makes").collect();
+            (work.join(" "), alone(&d) - before)
+        }
+    };
+    for (tables, known, steps, wanted, ours) in orders {
+        // (Other tests of this process turn on what records something of its own behind every dispatch, for a while. Then there are more waits, never fewer.)
+        let mut last = Default::default();
+        let exact = (0..200).any(|_| {
+            last = runs(tables, known, steps);
+            let work: Vec<&str> = last.0.split(' ').collect();
+            let holds = work.iter().rposition(|s| *s == "ours").expect("what holds them");
+            assert!(work[..holds].iter().rev().find(|s| **s != "ours") == Some(&"wait"), "{steps}: no wait in front: {work:?}");
+            assert!(work[holds..].contains(&"wait"), "{steps}: no wait behind: {work:?}");
+            let is = (last.0.as_str(), last.1) == (wanted, ours);
+            if !is {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            is
+        });
+        assert!(exact, "{tables} tables, known {known}, {steps}: {last:?}, not {:?}", (wanted, ours));
+    }
+    // A list that ends right behind the program: they are held in it, and the list's end waits.
+    all.lock().unwrap().clear();
+    // SAFETY: as above.
+    unsafe {
+        d.set(at::PROGRAM, makes);
+        d.raise(engine::table_bits(0));
+        d.rec.dispatch([3, 1, 1], None);
+    }
+    d.rec.segment();
+    let told: Vec<String> = all.lock().unwrap().iter().map(|s| s.split(' ').take(2).collect::<Vec<_>>().join(" ")).filter(|s| s.starts_with("dispatch") || s.starts_with("barriers")).collect();
+    let short: Vec<&str> = told.iter().map(|s| if s.starts_with("barriers") { "wait" } else { s }).skip_while(|s| *s != "dispatch 3").collect();
+    assert!(short.starts_with(&["dispatch 3", "dispatch 1", "wait", "dispatch 1", "wait"]), "{short:?}");
+}
+
+/// The second table is passed over in silence only where the engine left its place empty. What is there and cannot be looked at is told of, as it is of the first;
+/// and the first is held all the same.
+#[test]
+fn a_second_table_that_is_gone_is_told_of() {
+    const NOT_LOOKED_AT: &str = "calls made of what rays hit that are not looked at";
+    let (all, list) = super::super::noted::tests::told(false, Duration::ZERO);
+    let Some((mut d, [makes, ..])) = desk_of_hits(Some(list)) else { return };
+    let gone = Name::of(api::buffer(MORE_CALLS, 64));
+    let gone = Name { turn: gone.turn.wrapping_add(1), ..gone };
+    let places = [
+        ("empty", Name::default(), false, 1),
+        ("two calls", Name::of(api::buffer(MORE_CALLS, 64)), false, 2),
+        ("a buffer that is gone", gone, true, 1),
+        ("an address of nought", Name::of(api::buffer(0, 64)), true, 1),
+        ("where nothing was ever put", Name::of(api::buffer(HIGH + (1 << 34), 64)), true, 1),
+        ("beside the memory", Name::of(api::buffer(HIGH + (1 << 20), 64)), true, 1),
+        ("too many calls", Name::of(api::buffer(MORE_CALLS, 1025 * 32)), true, 1),
+    ];
+    let mut before = 0;
+    for (what, buffer, told_of, held) in places {
+        let place = shows(&mut d, buffer);
+        d.bind(1, 3, place);
+        all.lock().unwrap().clear();
+        // SAFETY: as in the tests above.
+        unsafe {
+            d.set(at::PROGRAM, makes);
+            d.raise(engine::table_bits(0));
+            d.rec.dispatch([3, 1, 1], None);
+            // (They are held in front of whatever comes next.)
+            assert!(d.rec.begin());
+        }
+        let said = d.r.whys.lock().unwrap().get(NOT_LOOKED_AT).copied().unwrap_or(0);
+        assert_eq!((said - before, all.lock().unwrap().iter().filter(|s| *s == "dispatch 1 1 1").count()), (u64::from(told_of), held), "{what}");
+        before = said;
+    }
+    d.rec.segment();
+}
+
+/// Something comes for a lasting slot while a list is open. A call that names the slot itself has it from then on, by a copy in the list's own heap, and not by what was copied
+/// before; a dispatch that waits for it has what it waited for. The next list finds it in the slot.
+#[test]
+fn what_comes_while_a_list_is_open_is_bound_from_a_copy() {
+    use super::super::files_tiles::{self as tiles, tests as painted};
+    use super::super::plan::{Reads, ranges};
+    let Some(mut d) = Desk::new("comes", &[], &[]) else { return };
+    let files = d.r.views.files.clone();
+    let shape = painted::described(3, 256, 256, 1, 1, 28);
+    let (mut texels, _) = painted::painted(&tiles::layout(&shape).expect("a layout"), 3);
+    let address = texels.as_ptr() as u64;
+    let layout = d.layout(4, &[], &[], &[]);
+    let roots = Roots::at([TABLE_A, 0xff, 0xff, 0xff]);
+    let entries = vec![(TABLE_A, 0)];
+    let plan = Plan { slot_ranges: ranges(&entries), slot_entries: entries, system: None, stages: Vec::new(), dwords: 0, inputs: false };
+    let stage = StagePlan {
+        stage: super::super::desc::Stage::Compute,
+        words: None,
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_cbvs: Vec::new(),
+        cbvs: Vec::new(),
+        raw_srvs: Vec::new(),
+        structures: Vec::new(),
+        pool: None,
+        srvs: Vec::new(),
+        uavs: Vec::new(),
+        samplers: Vec::new(),
+        halves: Vec::new(),
+        half_ranges: Vec::new(),
+        asks: Default::default(),
+    };
+    let views = [0u32, 1].map(|e| Ask { entry: e, at: e as u16, slot: TABLE_A, how: Ask::SHIFT });
+    let reads = Reads::of(2, &views);
+    // SAFETY: the context's thread.
+    assert!(unsafe { d.rec.begin() });
+    // A ready table at place 60 for draws, and one put together of the same two places for dispatches.
+    let lasting = |place: u32| Cell { record: d.record(place) as u64, slot: place, lasting: true, ..EMPTY };
+    let cells = vec![lasting(60), lasting(61)];
+    let bind = |d: &mut Desk| {
+        for n in [0, 1] {
+            d.rec.tables[n][0] = Table { layout, run: 60, stamp: 1 << 40 | 60, ..Default::default() };
+        }
+        d.rec.tables[1][1] = Table { layout, run: NONE, cells: cells.clone(), stamp: 5, ..Default::default() };
+    };
+    bind(&mut d);
+    // What the run names, and what the words of the three tables name for the entry.
+    let bound = |d: &mut Desk| {
+        // SAFETY: tables of lasting records, on the context's thread.
+        unsafe {
+            let (run, shifts) = d.rec.run(0, &roots, 2, &views, Some(&reads));
+            assert_eq!(shifts, 0);
+            let words = [(0, 0), (1, 0), (1, 1)].map(|(n, i)| {
+                let at = d.rec.words(n, i, TABLE_A, false, &plan, 0, &stage);
+                let word = d.gpu.read_buffer(&d.r.views.tables.resource, at, 4);
+                (at == Views::table(60, false), u32::from_le_bytes(word.try_into().unwrap()))
+            });
+            (run, words)
+        }
+    };
+    let own = (60, [(true, 60), (true, 60), (false, 60)]);
+    assert_eq!(bound(&mut d), own);
+    let mut desc = [0; 16];
+    (desc[0], desc[1], desc[2], desc[5], desc[10], desc[11]) = (28, 4, 0x1688, 1, address as u32, (address >> 32) as u32);
+    d.r.views.describe(60, &Says::Placed { unordered: false, resource: shape, desc });
+    assert!(d.r.views.is_coming(60));
+    // The dispatch waits for it, and has it: not what the same table's words named before.
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(20));
+            files.settle();
+        });
+        // SAFETY: as above.
+        let at = unsafe { d.rec.words(1, 1, TABLE_A, false, &plan, 0, &stage) };
+        let (run, words) = bound(&mut d);
+        let word = d.gpu.read_buffer(&d.r.views.tables.resource, at, 4);
+        assert_eq!(word, words[2].1.to_le_bytes(), "it was not waited for");
+        assert!(!d.r.views.is_coming(60) && d.rec.heap.is_behind(60));
+        let copy = words[0].1;
+        assert!(copy > SYSTEM && words == [(false, copy); 3], "{words:?}");
+        assert!(run > SYSTEM && run != copy);
+    });
+    let first = bound(&mut d);
+    let made = d.rec.tally.came;
+    assert_eq!((bound(&mut d), made, d.rec.tally.came), (first, 1, 1), "one copy for all of them");
+    // Another one comes, and neither a record nor a table changed.
+    texels.fill(0x7f);
+    files.memory_written(address);
+    files.settle();
+    let second = bound(&mut d);
+    assert!(second.0 != first.0 && second.0 > SYSTEM && second.1[0].1 != first.1[0].1, "{first:?} {second:?}");
+    assert_eq!((second.1, d.rec.tally.came), ([second.1[0]; 3], 2));
+    // A view alone.
+    // SAFETY: as above.
+    let slot = unsafe { d.rec.slot_of(1, 0, 0) };
+    assert_eq!((slot, d.rec.newest(slot), d.rec.newest(61)), (60, second.1[0].1, 61));
+    // The next list has a heap with all of it.
+    let before = d.rec.heap.clone();
+    next_frame(&mut d);
+    assert!(!Arc::ptr_eq(&before, &d.rec.heap) && before.is_behind(60) && !d.rec.heap.is_behind(60));
+    bind(&mut d);
+    assert_eq!(bound(&mut d), own);
+    d.quiet();
 }

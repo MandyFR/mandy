@@ -414,6 +414,7 @@ dependencies = [
  "leonida-game",
  "leonida-lua",
  "leonida-menu",
+ "leonida-packed",
  "leonida-pipeline",
  "leonida-shader",
  "leonida-tracy",
@@ -506,6 +507,15 @@ name = "leonida-mp-relay"
 version = "2.2.7"
 dependencies = [
  "leonida-mp",
+]
+
+[[package]]
+name = "leonida-packed"
+version = "2.2.7"
+dependencies = [
+ "blake3",
+ "brotli-decompressor",
+ "tempfile",
 ]
 
 [[package]]

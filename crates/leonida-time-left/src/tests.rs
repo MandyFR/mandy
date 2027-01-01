@@ -1,4 +1,4 @@
-use super::{Countdown, Pace, Times, awake, step};
+use super::{Countdown, Measured, Pace, Times, awake, plausible, step};
 
 /// A folder of its own for a test, gone with it.
 struct Folder(std::path::PathBuf);
@@ -352,4 +352,65 @@ fn only_most_of_a_large_list_tells_its_time() {
     assert_eq!(Times::read(&folder.file()), Times::default());
     preparation.note_list(step::LOOK_OVER, 10.0, 95_000, 100_000);
     assert_eq!(Times::read(&folder.file()).each(step::LOOK_OVER), Some(10.0 / 95_000.0));
+}
+
+/// The pace of another PC is there for the first seconds alone: nothing is said in them, and from then on it goes by what this one does.
+#[test]
+fn another_pcs_pace_gives_way_within_seconds() {
+    let all = 26_422.0;
+    for slower in [0.5, 1.0, 2.5] {
+        let (theirs, here) = (0.0175, 0.0175 * slower);
+        let mut pace = Pace::of_another(theirs);
+        for second in 1..=300 {
+            let done = f64::from(second) / here;
+            match pace.left(f64::from(second), done, all - done) {
+                None => assert!(second < 10, "{second}"),
+                Some(left) => {
+                    let (off, allowed) = (left / (here * (all - done)) - 1.0, if second < 30 { 0.35 } else if second < 60 { 0.2 } else { 0.12 });
+                    assert!(second >= 10 && off.abs() < allowed, "{slower} times as slow, {second} s: {off:+.2}");
+                }
+            }
+        }
+    }
+}
+
+/// How long the pipelines take is told from the programs: twice as slow a PC takes twice as long for both, whatever its threads.
+#[test]
+fn what_comes_behind_goes_by_how_fast_a_pc_is() {
+    for kind in ["nvidia-32", "nvidia-32-without-rays", "amd-64-rdna3", "amd-64-later", "intel-32", "other-32"] {
+        let pc = Measured::of(kind);
+        // (An RTX 5070 Ti's took 583 s, an RTX 4060's 918 and an RTX 5090's 474, and the pack between them 46 and 75; the last one's was timed with the programs, 230 s.)
+        for (programs, threads, beside, list) in [(192.0, 27, 46.0, 583.0), (320.0, 15, 75.0, 918.0), (186.0, 31, 44.0, 474.0)] {
+            let each = programs / 26_422.0;
+            let told = [pc.list_behind(each, threads, threads - 1) / list, each * pc.beside / beside];
+            assert!(told.iter().all(|part| (0.9..1.1).contains(part)), "{kind}: {told:?}");
+        }
+    }
+    // An M4 Max took 333 and 368 s behind programs that took it 464.
+    for kind in ["amd-32-later-mac", "amd-32-later-mac-without-rays"] {
+        let (mac, each) = (Measured::of(kind), 464.0 / 26_422.0);
+        assert!([mac.list_behind(each, 13, 12), 11.04e6 * mac.unit_behind(each, 13, 12)].iter().all(|secs| (315.0..385.0).contains(secs)) && mac.beside == 0.0, "{kind}: {mac:?}");
+    }
+    // A time from before goes first, but for one that was none.
+    assert_eq!([plausible(Some(120.0), 330.0), plausible(Some(900.0), 330.0), plausible(Some(52.0), 330.0), plausible(None, 330.0)], [120.0, 900.0, 330.0, 330.0]);
+}
+
+/// A list the driver had already, 52 s, is not what the next one takes; nor does such a one spoil what is known.
+#[test]
+fn what_a_driver_had_already_is_not_kept_as_its_time() {
+    let folder = Folder::new("had-already");
+    let (file, list) = (folder.file(), |secs: f64| [(step::NATIVE_LIST, secs, step::NATIVE_LIST_PARTS)]);
+    let known = || Times::read(&file).each(step::NATIVE_LIST).map(|part| part * step::NATIVE_LIST_PARTS);
+    Times::take(&file, &list(52.0)).unwrap();
+    Times::take(&file, &list(333.0)).unwrap();
+    assert!(near(known(), 333.0), "{:?}", known());
+    Times::take(&file, &list(52.0)).unwrap();
+    assert!(near(known(), 333.0), "{:?}", known());
+    Times::take(&file, &list(360.0)).unwrap();
+    assert!(known().is_some_and(|secs| (333.0..360.0).contains(&secs)), "{:?}", known());
+    // What nobody timed is there as it was put last.
+    Times::put(&file, step::NATIVE_FORESEEN, 30.0, 1e6).unwrap();
+    Times::put(&file, step::NATIVE_FORESEEN, 70.0, 1e6).unwrap();
+    assert!(near(Times::read(&file).each(step::NATIVE_FORESEEN).map(|each| each * 1e6), 70.0));
+    assert!(known().is_some());
 }

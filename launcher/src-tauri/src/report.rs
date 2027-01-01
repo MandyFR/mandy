@@ -3,7 +3,8 @@
 //! and the format.
 //!
 //! Sent: the version, which bug it is, the PC in a few lines, the last game's log without its middle (`report_log.rs`; at
-//! its end the native engine's crash, `native_engine::Crash`), and what the player wrote.
+//! its end the native engine's crash, `native_engine::Crash`, and the lines on slowness of two mods' logs, `slow_mods.rs`), and
+//! what the player wrote.
 //! What names the player or belongs to the game is taken out first (`scrub.rs`). The report shown is kept here and is
 //! the one sent. A development build builds it and shows it, but sends nothing (`live_count::released`); a launcher built
 //! without the relay's address (`address_book::relay`) can only save it as a file ([`can_send`]).
@@ -31,6 +32,7 @@ use crate::{
     report_log::Run,
     scrub::Private,
     settings::{self, Values},
+    slow_mods,
     updater,
 };
 
@@ -147,8 +149,17 @@ impl Crash {
         Self { native, ..self }
     }
 
-    /// The driver's shader compiler crashed, at one of the places known for it.
+    /// It crashed in the graphics card's driver while that showed a picture by its Smooth Motion.
+    pub fn in_smooth_motion(&self) -> bool {
+        self.in_driver().is_some() && device_removed::smooth_motion_among(&self.end.frames)
+    }
+
+    /// The driver's shader compiler crashed, at one of the places known for it. (Not while Smooth Motion showed a picture: the driver goes through one of
+    /// them then, too.)
     pub fn in_nvidia_compiler(&self) -> bool {
+        if self.in_smooth_motion() {
+            return false;
+        }
         let at = self.end.fault.as_deref().and_then(fault).and_then(|(_, at)| place(at));
         at.is_some_and(|(module, offset)| {
             u64::from_str_radix(&offset, 16).is_ok_and(|offset| device_removed::in_nvidia_compiler(&module, offset))
@@ -195,7 +206,11 @@ fn name(end: &Ending) -> (String, String) {
         return match outside(at).or_else(|| end.frames.iter().find_map(under)) {
             Some((module, offset)) => {
                 let compiler = u64::from_str_radix(&offset, 16).is_ok_and(|at| device_removed::in_nvidia_compiler(&module, at));
-                let of = if compiler { ", NVIDIA's shader compiler" } else { "" };
+                let of = match compiler || device_removed::is_driver(&module) {
+                    true if device_removed::smooth_motion_among(&end.frames) => ", with NVIDIA's Smooth Motion",
+                    true if compiler => ", NVIDIA's shader compiler",
+                    _ => "",
+                };
                 (format!("crash:{module}+{offset}"), format!("Crash {said} in {module}+0x{offset}{of}"))
             }
             // Windows' own code ended the program for somebody it does not name (`abort`): the same end as with no place.
@@ -295,10 +310,16 @@ pub fn prepare(config: &Config, base: &Path, diagnostic: bool, crash: Option<&Cr
     let cpu = pcsetup::reg_value(r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString");
     let pc = pc_text(&diagnostics::pc_facts(), cpu.as_deref(), config, &values, diagnostic);
     let kinds = crash.map_or_else(|| vec![Kind::Play, Kind::Shaders], |crash| vec![crash.kind]);
-    let log = fs::File::open(base.join("logs").join("launcher.log")).and_then(|log| Run::last(BufReader::new(log), &kinds, MAX_LOG));
+    build(updater::CURRENT_VERSION, crash, &pc, &last_run(config, base, &kinds), &Private::of(config, base))
+}
+
+/// The last run of one of `kinds`, with what the native engine's own log and the mods' say of it.
+fn last_run(config: &Config, base: &Path, kinds: &[Kind]) -> Run {
+    let log = fs::File::open(base.join("logs").join("launcher.log")).and_then(|log| Run::last(BufReader::new(log), kinds, MAX_LOG));
     let mut log = log.unwrap_or_default();
     log.hears(MAX_LOG, |began| native_engine::log_since(config, began));
-    build(updater::CURRENT_VERSION, crash, &pc, &log, &Private::of(config, base))
+    log.hears_of_mods(MAX_LOG, |began| slow_mods::lines(&config.paths.leonida_exe, began));
+    log
 }
 
 fn build(version: &str, crash: Option<&Crash>, pc: &str, log: &Run, private: &Private) -> Report {
@@ -504,6 +525,24 @@ mod tests {
     }
 
     #[test]
+    fn a_crash_with_smooth_motion_at_work_is_not_the_drivers_compilers() {
+        let at = |place: &str, calls: &[&str]| {
+            let frames = calls.iter().enumerate().map(|(n, call)| format!("#{n}  {call}")).collect();
+            let end = Ending { fault: Some(format!("unhandled exception 0xc0000005 at {place} (read 0x1ab)")), frames, ..Ending::default() };
+            (name(&end), Crash::of(Kind::Play, end).unwrap())
+        };
+        let (place, shown) = ("nvwgf2umx.dll+0xb1722c", ["nvwgf2umx.dll+0xb1722c", "dxgi.dll+0x4f7a", "NvPresent64.dll+0x4a944"]);
+        let ((bug, title), crash) = at(place, &shown);
+        assert_eq!((bug.as_str(), crash.in_smooth_motion(), crash.in_nvidia_compiler()), ("crash:nvwgf2umx.dll+b1722c", true, false));
+        assert_eq!(title, "Crash 0xc0000005 in nvwgf2umx.dll+0xb1722c, with NVIDIA's Smooth Motion");
+        let ((same, title), crash) = at(place, &shown[..2]);
+        assert_eq!((same, crash.in_smooth_motion(), crash.in_nvidia_compiler()), (bug, false, true));
+        assert!(title.ends_with(", NVIDIA's shader compiler"), "{title}");
+        // A crash of the game's own, with it loaded: nothing of the driver's.
+        assert!(!at("leonida-native-game.exe+0x18908e", &shown).1.in_smooth_motion());
+    }
+
+    #[test]
     fn an_exception_raised_by_windows_belongs_to_its_caller() {
         let thrown = "unhandled exception 0xe06d7363 at KERNELBASE.dll+0x12345 (C++ std::bad_alloc thrown)";
         let calls = frames(&["#0  KERNELBASE.dll+0x12345", "#1  VCRUNTIME140.dll+0x66", "#2  sl.dlss_g.dll+0xabc", "#3  ntdll.dll+0x1"]);
@@ -647,6 +686,44 @@ mod tests {
         assert_eq!(report.title, "Error: at <address>, token=<removed>, room <invite>, <folder>_");
         assert_eq!(report.bug, "error:at-address-token-removed-room-invite-folder");
         assert_eq!(report.log, format!("{clean}\n[game data left out]"));
+    }
+
+    /// The plugin a mod's log calls slow is in the report of that game, cleaned as all of it is, and nothing else of that log is; what the
+    /// game said last stands right before it.
+    #[test]
+    fn what_a_mods_log_says_of_slowness_is_in_the_report_cleaned() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        let mut config = Config::default();
+        config.paths.leonida_exe = dir.path().join("bin").join("leonida.exe");
+        let log_with = |config: &Config, kinds: &[Kind]| build("2.2.8", None, "", &last_run(config, dir.path(), kinds), &nobody()).log;
+        let game = "[launcher] Play • leonida.exe\n[stderr] 2026-12-28T17:35:47.850154Z  INFO a: the game begins\n[stdout] the last words\n";
+        write("logs/launcher.log", game);
+        let without = log_with(&config, &[Kind::Play]);
+        assert!(without.ends_with("the game begins\n[stdout] the last words"), "{without}");
+        write(
+            "mods/ViceHook.log",
+            "[16:57:05.000] Jane said hello from C:\\Users\\Jane\\x\n\
+             [16:57:06.755] plugin C:\\Users\\Jane Doe\\mods\\Fast.asi takes 5.2 ms a frame (over 5 ms): the game may stutter (console: perf)\n\
+             [16:57:07.001] plugin for 192.168.1.20.asi takes 9.9 ms a frame (over 5 ms): the game may stutter (console: perf)\n",
+        );
+        write("mods/vise/vise.log", "[WARN] perf hitch: severe 92123us top vise-luau 90000us, VImenu 2100us\n[INFO] room K7M-9P2\n");
+        let said = "ViceHook.log 16:57:07.001 (local time): plugin for <address>.asi takes 9.9 ms a frame (over 5 ms): the game may stutter (console: perf)\n\
+                    vise.log: perf hitch: severe 92123us top vise-luau 90000us, VImenu 2100us";
+        assert_eq!(log_with(&config, &[Kind::Play]), format!("{without}\n{said}"));
+        // ViceHook says it once, early, and the game goes on for long after that.
+        let later = "[stderr] 2099-12-28T17:35:47.850154Z  INFO a: long after that\n";
+        write("logs/launcher.log", &format!("{game}{later}"));
+        assert!(log_with(&config, &[Kind::Play]).ends_with(said));
+        // A run nobody knows the time of, and one that came after that game.
+        write("logs/launcher.log", "[launcher] Play • leonida.exe\n[stdout] no time\n");
+        assert!(!log_with(&config, &[Kind::Play]).contains("perf hitch"));
+        write("logs/launcher.log", &format!("{game}[launcher] Play • leonida.exe\n{later}"));
+        assert!(!log_with(&config, &[Kind::Play]).contains("perf hitch"));
     }
 
     /// A native game's crash is in its report with where it was, what it read, its registers and its calls, and with nothing

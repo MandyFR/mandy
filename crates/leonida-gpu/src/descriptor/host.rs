@@ -64,6 +64,8 @@ fn null_kind_buf_uav(view: &View) -> u8 {
 
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
+    /// This heap's number, never another's ([`super::release_dynamic`]).
+    pub(crate) serial: u64,
     cpu: usize,
     /// The heap's first shader-visible handle (`GetGPUDescriptorHandleForHeapStart`).
     gpu: u64,
@@ -640,8 +642,10 @@ impl HostHeap {
         });
         let mode = stripes::mode_of(std::env::var("LEONIDA_DESCRIPTOR_STRIPES").ok().as_deref());
         let stripes = Stripes::new(count as usize, mode);
+        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let h = HostHeap {
             heap,
+            serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             cpu,
             gpu,
             step,

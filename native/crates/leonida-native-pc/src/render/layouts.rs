@@ -225,6 +225,34 @@ struct Change {
     to: Layout,
     /// `None`: all of it.
     range: Option<Range>,
+    /// Of these planes the texels stay behind: what writes the twins next writes all of them, whatever was there ([`Tracker::writes_all`]).
+    anew: [bool; 2],
+}
+
+/// `LEONIDA_NATIVE_RENDER_HAND_ALL=1`: every copy is made that the title's barriers alone would ask for.
+pub(crate) fn hands_all() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_NATIVE_RENDER_HAND_ALL").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// A program of the title's that writes every texel of a depth texture, as its code says.
+pub(crate) struct Whole {
+    /// The entries of its table 1 that show one.
+    pub(crate) entries: &'static [u32],
+    /// How many texels each way a group writes.
+    pub(crate) texels: u32,
+    /// The entry of table 1 whose first two words say how large the picture is, where it leaves out what lies outside of that.
+    pub(crate) within: Option<u32>,
+}
+
+/// Those there are. The masks of materials (f0c91b4d) write depth and stencil of each pixel of their groups, whichever way they go. What makes the depth as
+/// large as the screen (53bf43a0) writes the depth of those inside the size it is told. (One that sorts water, bad01f53, writes some pixels alone.)
+pub(crate) fn whole(program: u64) -> Option<Whole> {
+    match program {
+        0xf0c9_1b4d_2578_f5bf => Some(Whole { entries: &[2, 6], texels: 8, within: None }),
+        0x53bf_43a0_abcc_da0e => Some(Whole { entries: &[1], texels: 8, within: Some(2) }),
+        _ => None,
+    }
 }
 
 /// The texture barriers to come. Those of one batch go into one call, in no order; what changes a part a second time waits for the next.
@@ -375,6 +403,9 @@ fn hand_over(list: &ID3D12GraphicsCommandList7, c: &Change) {
     let [mips, slices] = c.of;
     for i in c.parts().each(mips, slices) {
         let (plane, of_plane) = (i as u32 / (mips * slices), i as u32 % (mips * slices));
+        if c.is_anew(plane) {
+            continue;
+        }
         let place = |resource: usize, part: u32| D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: as in [`barrier`].
             pResource: unsafe { std::mem::transmute::<usize, std::mem::ManuallyDrop<Option<ID3D12Resource>>>(resource) },
@@ -398,6 +429,17 @@ impl Change {
     /// It hands the texels to the twins or back.
     fn hands_over(&self) -> bool {
         self.twins[0] != 0 && (self.from == Layout::Written) != (self.to == Layout::Written)
+    }
+
+    /// Of this plane nothing is copied.
+    fn is_anew(&self, plane: u32) -> bool {
+        self.to == Layout::Written && self.anew[plane as usize]
+    }
+
+    /// It copies something.
+    fn copies(&self) -> bool {
+        let [first, count] = self.parts().planes;
+        self.hands_over() && !(first..first + count).all(|plane| self.is_anew(plane))
     }
 
     /// The part it is of, of a texture with twins.
@@ -441,6 +483,9 @@ pub(crate) struct Tracker {
     pending: Pending,
     /// What was written before must be seen by what comes.
     memory: bool,
+    /// Only we asked for that ([`Self::memory_for_us`]), and whether such a wait went into the list ([`Self::was_alone`]).
+    ours: bool,
+    alone: bool,
     /// Scratch lists of barriers, kept between emits.
     before: Vec<D3D12_TEXTURE_BARRIER>,
     after: Vec<D3D12_TEXTURE_BARRIER>,
@@ -467,7 +512,7 @@ impl Tracker {
         if alike {
             if from != target {
                 let whole = range == Range::whole(&state.tex);
-                *memory |= pending.push(Change { resource, near, twins, of, from, to: target, range: (!whole).then_some(range) });
+                *memory |= pending.push(Change { resource, near, twins, of, from, to: target, range: (!whole).then_some(range), anew: [false; 2] });
                 range.each(mips, slices).for_each(|i| state.now[i] = target);
             }
             return;
@@ -475,7 +520,7 @@ impl Tracker {
         for i in range.each(mips, slices) {
             let (from, to) = (state.now[i], to(&state.want, i));
             if from != to {
-                *memory |= pending.push(Change { resource, near, twins, of, from, to, range: Some(Range::one(i as u32, mips, slices)) });
+                *memory |= pending.push(Change { resource, near, twins, of, from, to, range: Some(Range::one(i as u32, mips, slices)), anew: [false; 2] });
                 state.now[i] = to;
             }
         }
@@ -512,9 +557,36 @@ impl Tracker {
         }
     }
 
+    /// The dispatch that comes next, in front of whose barriers this is said, writes every texel of these planes of a texture with twins: what was there is
+    /// not brought to them first.
+    pub(crate) fn writes_all(&mut self, tex: &Tex, planes: [bool; 2]) {
+        if shape(tex)[..2] != [1, 1] {
+            return;
+        }
+        let resource = windows::core::Interface::as_raw(&tex.resource) as usize;
+        let changes = &mut self.pending.changes;
+        // (Two of one part: it went to and fro since the last command. Then it is as the title says.)
+        let plain = |(n, c): (usize, &Change)| c.to == Layout::Written && c.hands_over() && !changes[..n].iter().any(|o| o.resource == resource && o.meets(c));
+        if changes.iter().enumerate().filter(|(_, c)| c.resource == resource).all(plain) {
+            changes.iter_mut().filter(|c| c.resource == resource).for_each(|c| c.anew = planes);
+        }
+    }
+
     /// What was written before is seen by what comes.
     pub(crate) fn memory(&mut self) {
         self.memory = true;
+        self.ours = false;
+    }
+
+    /// The same for work of our own. Where the engine asks as well, before or behind this, it is one wait and the engine's.
+    pub(crate) fn memory_for_us(&mut self) {
+        self.ours |= !self.memory;
+        self.memory = true;
+    }
+
+    /// Whether a wait went into the list that only we had asked for. It is said once.
+    pub(crate) fn was_alone(&mut self) -> bool {
+        std::mem::take(&mut self.alone)
     }
 
     /// The next draw's targets. (Told again for every draw: nothing to do as long as they are the same and nothing moved them.)
@@ -611,6 +683,7 @@ impl Tracker {
     /// A list begins: what the engine said of textures in this segment holds for it too.
     pub(crate) fn enter(&mut self) {
         self.memory = true;
+        self.ours = false;
         self.settled = false;
         debug_assert!(self.pending.changes.is_empty());
         // Each state owns a distinct live resource (Textures::make), visited once per list boundary.
@@ -630,6 +703,7 @@ impl Tracker {
         self.bound.clear();
         self.settled = false;
         self.memory = true;
+        self.ours = false;
         let mut pending = self.pending.disjoint();
         for state in self.states.values_mut() {
             let whole = Range::whole(&state.tex);
@@ -724,6 +798,7 @@ impl Tracker {
 
     /// Puts the barriers that wait into the list.
     pub(crate) fn emit(&mut self, list: &ID3D12GraphicsCommandList7) {
+        self.alone |= std::mem::take(&mut self.ours);
         if settles() {
             self.settle();
         }
@@ -766,10 +841,13 @@ impl Tracker {
                     }
                 }
             }
-            let hands = of.iter().filter(|c| c.hands_over()).count() as u64;
+            let hands = of.iter().filter(|c| c.copies()).count() as u64;
+            if hands == 0 {
+                before.append(&mut after);
+            }
             self.counts.emitted += u64::from(put(list, self.memory && n == 0 || hands != 0, &before));
             if hands != 0 {
-                of.iter().filter(|c| c.hands_over()).for_each(|c| hand_over(list, c));
+                of.iter().filter(|c| c.copies()).for_each(|c| hand_over(list, c));
                 self.counts.handed += hands;
                 self.counts.emitted += u64::from(put(list, true, &after));
             }
@@ -825,7 +903,7 @@ pub(in crate::render) mod tests {
 
     #[test]
     fn disjoint_changes_find_older_entries_after_cancellations() {
-        let change = |resource| Change { resource, near: false, twins: [0; 2], of: [1, 1], from: Layout::Home, to: Layout::Target, range: None };
+        let change = |resource| Change { resource, near: false, twins: [0; 2], of: [1, 1], from: Layout::Home, to: Layout::Target, range: None, anew: [false; 2] };
         let home = |resource| Change { from: Layout::Target, to: Layout::Home, ..change(resource) };
         let mut p = Pending::default();
         {
@@ -857,7 +935,7 @@ pub(in crate::render) mod tests {
 
     #[test]
     fn disjoint_mips_split_from_a_whole_texture_only_once() {
-        let whole = Change { resource: 7, near: false, twins: [8, 0], of: [4, 1], from: Layout::Home, to: Layout::Written, range: None };
+        let whole = Change { resource: 7, near: false, twins: [8, 0], of: [4, 1], from: Layout::Home, to: Layout::Written, range: None, anew: [false; 2] };
         let mip = |i| Change { range: Some(Range::one(i, 4, 1)), from: Layout::Written, to: Layout::Home, ..whole };
         let mut p = Pending::default();
         p.disjoint().push(whole);
@@ -1771,6 +1849,118 @@ pub(in crate::render) mod tests {
         for y in [0, 63] {
             assert_eq!((row(0, y), row(1, y), row(2, y), row(3, y)), (depth(3), depth(254), vec![7; 64], vec![0x85; 64]), "row {y}");
         }
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    /// Of a program that is known to write all of a plane nothing is brought to where it writes, and the rest comes as it did.
+    #[test]
+    fn what_is_written_all_over_is_not_brought_there_first() {
+        const PART: u64 = 64 * 256;
+        let Some(gpu) = Gpu::get() else { return };
+        let device = &gpu.device;
+        let textures = Textures::new(device).expect("textures");
+        let tex = texture(&textures, 1, 1, 118, DEPTH | UNORDERED);
+        textures.to_be_written(0, &tex);
+        let twin = |plane: u32| tex.viewed(true, plane).expect("one for shaders to write");
+        let bytes = crate::render::testgpu::committed(device, D3D12_HEAP_TYPE_DEFAULT, 2 * PART, D3D12_RESOURCE_FLAG_NONE);
+        // SAFETY: heaps of our own, views of live textures.
+        let (seen, plain, step) = unsafe {
+            let heap = |flags| -> ID3D12DescriptorHeap {
+                let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 2, Flags: flags, NodeMask: 0 };
+                device.CreateDescriptorHeap(&desc).expect("a heap")
+            };
+            let (seen, plain) = (heap(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE), heap(D3D12_DESCRIPTOR_HEAP_FLAG_NONE));
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            for plane in 0..2 {
+                let (w, of) = tex.view(Some(&[[0, 62][plane as usize], 4, 0, plane, 0, 0, 0, 0, 0, 0]), true).expect("a view");
+                assert_eq!(of.plane, plane);
+                let w = crate::render::textures::as_desc::<D3D12_UNORDERED_ACCESS_VIEW_DESC, 10>(&w);
+                for h in [&seen, &plain] {
+                    let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: h.GetCPUDescriptorHandleForHeapStart().ptr + (plane * step) as usize };
+                    device.CreateUnorderedAccessView(&twin(plane), None, Some(&w), at);
+                }
+            }
+            (seen, plain, step)
+        };
+        let write = |l: &ID3D12GraphicsCommandList7, plane: u32, value: u32| {
+            // SAFETY: the views just made; the heap stays until the work is done.
+            unsafe {
+                l.SetDescriptorHeaps(&[Some(seen.clone())]);
+                let card = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: seen.GetGPUDescriptorHandleForHeapStart().ptr + u64::from(plane * step) };
+                let here = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: plain.GetCPUDescriptorHandleForHeapStart().ptr + (plane * step) as usize };
+                let bits = if plane == 0 { (value as f32 / 256.0).to_bits() } else { value };
+                l.ClearUnorderedAccessViewUint(card, here, &twin(plane), &[bits; 4], &[]);
+            }
+        };
+        let has = || {
+            gpu.run(|l| {
+                for plane in 0..2 {
+                    let side = |r: &ID3D12Resource, to: Option<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>| D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::ManuallyDrop::new(Some(r.clone())),
+                        Type: if to.is_some() { D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT } else { D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX },
+                        Anonymous: to.map_or(D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: plane }, |place| D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: place }),
+                    };
+                    let format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(if plane == 0 { 39 } else { 60 });
+                    let place = D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: u64::from(plane) * PART, Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: 64, Height: 64, Depth: 1, RowPitch: 256 } };
+                    // SAFETY: whole parts, both sides at home.
+                    unsafe { l.CopyTextureRegion(&side(&bytes, Some(place)), 0, 0, 0, &side(&tex.resource, None), None) };
+                }
+            });
+            let (d, s) = (gpu.read_buffer(&bytes, 0, PART), gpu.read_buffer(&bytes, PART, PART));
+            assert!((0..64).all(|y| d[y * 256..][..256] == d[..4].repeat(64)[..] && s[y * 256..][..64] == [s[0]; 64]), "all alike");
+            ((f32::from_le_bytes([d[0], d[1], d[2], d[3]]) * 256.0) as u32, u32::from(s[0]))
+        };
+        let (mut t, whole) = (Tracker::default(), Range::whole(&tex));
+        // What is written all over, how many copies there are for it, what is written, and what is there in the end.
+        let all = [
+            ([false, false], 1, [Some(3), Some(7)], (3, 7)),
+            ([true, true], 0, [Some(11), Some(5)], (11, 5)),
+            ([true, false], 1, [Some(12), None], (12, 5)),
+            ([false, true], 1, [None, Some(6)], (12, 6)),
+            ([false, false], 1, [None, None], (12, 6)),
+        ];
+        // (The title says it of both planes at once, or of each.)
+        for apart in [false, true] {
+            for (anew, copied, writes, then) in all {
+                t.segment();
+                t.enter();
+                let before = t.counts.handed;
+                gpu.run(|l| {
+                    if apart {
+                        (0..2).for_each(|plane| t.state(&tex, Range { planes: [plane, 1], ..whole }, true, true));
+                    } else {
+                        t.state(&tex, whole, true, true);
+                    }
+                    t.writes_all(&tex, anew);
+                    t.emit(l);
+                    let copied = if apart { anew.iter().filter(|a| !**a).count() as u64 } else { copied };
+                    assert_eq!(t.counts.handed - before, copied, "{anew:?}, {apart}");
+                    assert_eq!([0, 1].map(|i| t.layout(&tex, i)), [Layout::Written; 2]);
+                    (0..2).filter_map(|p| Some((p, writes[p as usize]?))).for_each(|(p, value)| write(l, p, value));
+                    t.state(&tex, whole, false, true);
+                    t.emit(l);
+                    t.leave();
+                    t.emit(l);
+                });
+                assert_eq!(has(), then, "{anew:?}, {apart}");
+            }
+        }
+        // One that went to and fro since the last command is as the title says.
+        t.segment();
+        t.enter();
+        let before = t.counts.handed;
+        gpu.run(|l| {
+            t.state(&tex, Range { planes: [0, 1], ..whole }, true, true);
+            t.state(&tex, whole, false, true);
+            t.state(&tex, whole, true, true);
+            t.writes_all(&tex, [true; 2]);
+            t.emit(l);
+            t.leave();
+            t.emit(l);
+        });
+        assert!(t.counts.handed > before);
+        assert_eq!(has(), (12, 6));
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
     }

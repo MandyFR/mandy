@@ -27,16 +27,20 @@ use std::{
     fs,
     io::Write,
     path::Path,
+    sync::Mutex,
     time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{
     message,
     place::{self, Place, Program, host},
-    scramble, settings, stats,
+    scramble,
+    seal::Seal,
+    settings, stats,
     updater::{self, Log},
 };
 
@@ -93,6 +97,13 @@ pub(crate) struct Book {
     /// The hosts that are no longer Mandy's: a name takes all that is under it, `github.com` Mandy's page there.
     #[serde(default)]
     gone: Vec<String>,
+    /// The same for a launcher from 2.2.8 on, which goes by this one where it is there: an account or a repository lost is
+    /// not the whole site ([`place::can_be_gone`]). The launchers before refuse a book whose `gone` has an address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gone_links: Option<Vec<String>>,
+    /// The SHA-256 of the team's message of now, as its text is (`message.rs`): a launcher that has a key shows no other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
 }
 
 impl Book {
@@ -104,15 +115,18 @@ impl Book {
         book.sha256 = updater::sha256_of(&book.sha256).context("its SHA-256 is not one")?;
         ensure!((1..=MAX_ADDRESSES).contains(&book.hosts.len()), "it has {} hosts", book.hosts.len());
         ensure!(book.books.len() <= MAX_ADDRESSES && book.files.len() <= MAX_ADDRESSES, "it has too many books");
+        book.message = book.message.map(|sum| updater::sha256_of(&sum).context("the SHA-256 of its message is not one")).transpose()?;
         let zip = |address: &String| host(address).is_some() && address.ends_with(".zip");
         ensure!(book.hosts.iter().all(zip), "one of its hosts is not the address of a zip");
         let folder = |address: &String| host(address).is_some() && address.ends_with('/');
         ensure!(book.books.iter().all(folder), "one of its books is not the address of a folder");
         let file = |address: &String| host(address).is_some() && !address.ends_with('/');
         ensure!(book.files.iter().all(file), "one of its files is not the address of a file");
+        if let Some(links) = book.gone_links.take() {
+            book.gone = links;
+        }
         ensure!(book.gone.len() <= MAX_GONE, "it has {} hosts gone", book.gone.len());
-        let name = |name: &String| host(&format!("https://{name}/")) == Some(name);
-        ensure!(book.gone.iter().all(name), "one of its hosts gone is not the name of a host");
+        ensure!(book.gone.iter().all(|of| place::can_be_gone(of)), "one of its hosts gone is neither the name of a host nor an address there");
         ensure!(!book.hosts.iter().all(|address| place::is_gone(address, &book.gone)), "all its hosts are gone");
         // Said in any order, it is the same.
         book.gone.sort();
@@ -167,6 +181,10 @@ fn agreed(said: &[(String, Book)], gone: &[String]) -> Option<Book> {
     newest.next().filter(|_| newest.next().is_none())
 }
 
+fn sha256(of: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(of))
+}
+
 /// What is known of the book at a launch.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Known {
@@ -175,11 +193,20 @@ pub(crate) struct Known {
     since: BTreeMap<String, u64>,
     /// The places agreed on it just now; otherwise it is the last one they agreed on.
     pub fresh: bool,
+    /// The signature the book came with, for a launcher that has a key.
+    seal: Option<Seal>,
+    /// This launcher has a key: what is not signed counts for nothing, not even what every place says.
+    pub signed_only: bool,
 }
 
 impl Known {
     pub fn book(&self) -> Option<&Book> {
         self.book.as_ref()
+    }
+
+    /// Whether `text` is the team's message, as far as the book says: any is, for a launcher without a key.
+    pub fn vouches_for(&self, text: &[u8]) -> bool {
+        !self.signed_only || self.book.as_ref().and_then(|book| book.message.as_ref()).is_some_and(|sum| *sum == sha256(text))
     }
 
     /// The hosts that are no longer Mandy's.
@@ -249,15 +276,19 @@ pub(crate) fn nowhere(base: &Path) -> bool {
     PROGRAM.places.is_empty() && last(base).book.is_none()
 }
 
-/// What to go by after the last book agreed on (`kept`) and what the places say now: never one with a lower `seq`.
-fn settle(kept: Known, now: Option<Book>, at: u64) -> Known {
-    let Some(now) = now.filter(|now| kept.book.as_ref().is_none_or(|kept| now.seq >= kept.seq)) else {
+/// What to go by after the last book agreed on (`kept`) and what the places say now: never one with a lower `seq`, and,
+/// with a key, none that says something else under the same one: which of the two is the old one cannot be told.
+fn settle(kept: Known, now: Option<Book>, seal: Option<Seal>, at: u64) -> Known {
+    let newer = |now: &Book| {
+        kept.book.as_ref().is_none_or(|book| now.seq > book.seq || now.seq == book.seq && (!kept.signed_only || now == book))
+    };
+    let Some(now) = now.filter(newer) else {
         return Known { fresh: false, ..kept };
     };
     let since = now.hosts.iter().filter_map(|address| host(address)).map(|site| {
         (site.to_owned(), kept.since.get(site).copied().unwrap_or(at))
     });
-    Known { since: since.collect(), book: Some(now), fresh: true }
+    Known { since: since.collect(), book: Some(now), fresh: true, seal, signed_only: kept.signed_only }
 }
 
 /// What is kept of the last agreement.
@@ -266,20 +297,28 @@ struct Kept {
     book: serde_json::Value,
     #[serde(default)]
     since: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seal: Option<Seal>,
 }
 
 /// The last book agreed on, without asking anybody; one that is not as it should be is none.
 pub(crate) fn last(base: &Path) -> Known {
+    last_of(PROGRAM.keys, base)
+}
+
+/// The same for a launcher that has `keys`: a book kept by one that had none is none, whatever its `seq`.
+fn last_of(keys: &[&str], base: &Path) -> Known {
+    let signed_only = !keys.is_empty();
     let read = || {
         let kept: Kept = serde_json::from_slice(&fs::read(base.join(FILE)).ok()?).ok()?;
-        let book = Book::read(kept.book.to_string().as_bytes()).ok()?;
-        Some(Known { book: Some(book), since: kept.since, fresh: false })
+        let book = if signed_only { kept.seal.as_ref()?.open(keys).ok()? } else { kept.book.to_string().into_bytes() };
+        Some(Known { book: Some(Book::read(&book).ok()?), since: kept.since, fresh: false, seal: kept.seal, signed_only })
     };
-    read().unwrap_or_default()
+    read().unwrap_or(Known { signed_only, ..Known::default() })
 }
 
 fn keep(base: &Path, known: &Known) -> Result<()> {
-    let kept = Kept { book: serde_json::to_value(&known.book)?, since: known.since.clone() };
+    let kept = Kept { book: serde_json::to_value(&known.book)?, since: known.since.clone(), seal: known.seal.clone() };
     let mut file = tempfile::NamedTempFile::new_in(base)?;
     file.write_all(&serde_json::to_vec_pretty(&kept)?)?;
     file.persist(base.join(FILE))?;
@@ -320,11 +359,11 @@ fn spots(more: &[Spot], kept: &Known) -> Vec<Spot> {
     all
 }
 
-/// Whether enough voices are left to agree on a book after this one. Without them nothing could ever be said again, not
-/// even that a host is back.
-fn leaves_enough(more: &[Spot], book: &Book) -> bool {
+/// Whether enough voices are left to agree on a book after this one (`voices`). Without them nothing could ever be said
+/// again, not even that a host is back.
+fn leaves_enough(more: &[Spot], book: &Book, voices: usize) -> bool {
     let after = spots(more, &Known { book: Some(book.clone()), ..Known::default() });
-    after.iter().filter_map(|spot| voice(&spot.at)).collect::<BTreeSet<_>>().len() >= VOICES
+    after.iter().filter_map(|spot| voice(&spot.at)).collect::<BTreeSet<_>>().len() >= voices
 }
 
 /// The addresses of the team's message, `file` where it has no other name: at the program's places, then in the folders of
@@ -369,22 +408,54 @@ pub(crate) fn current(base: &Path, log: Log<'_>) -> Known {
 }
 
 fn current_with(base: &Path, more: &[Spot], log: Log<'_>, fetch: &(dyn Fn(&str) -> Result<Option<Vec<u8>>> + Sync)) -> Known {
-    let kept = last(base);
-    let spots = spots(more, &kept);
+    current_of(PROGRAM.keys, base, more, log, fetch)
+}
+
+/// The book in a file of a place, and its signature for a launcher that has `keys`: one that is not signed is an error.
+fn read_file(keys: &[&str], bytes: &[u8]) -> Result<(Book, Option<Seal>)> {
+    if keys.is_empty() {
+        return Ok((Book::read(bytes)?, None));
+    }
+    let seal = Seal::read(&scramble::plain(bytes))?;
+    Ok((Book::read(&seal.open(keys)?)?, Some(seal)))
+}
+
+/// One reading at a time chooses and keeps: two run at once at the start, and the one that ends last must see what the
+/// other kept. Never held while a place is asked.
+static CHOOSING: Mutex<()> = Mutex::new(());
+
+/// The same for a launcher that has `keys`. With one, a signed book needs no second voice: the last of those read is it.
+/// Of two with the same `seq`: the one kept, else that of the first place of the list that answers.
+fn current_of(keys: &[&str], base: &Path, more: &[Spot], log: Log<'_>, fetch: &(dyn Fn(&str) -> Result<Option<Vec<u8>>> + Sync)) -> Known {
+    let voices = if keys.is_empty() { VOICES } else { 1 };
+    let spots = spots(more, &last_of(keys, base));
     // The first file that is there: when it is no good, the old name does not stand in for it.
     let ask = |spot: &Spot| spot.files.iter().map(|file| fetch(file)).find(|answer| !matches!(answer, Ok(None))).unwrap_or(Ok(None));
     let answers: Vec<_> = std::thread::scope(|scope| {
         let asked: Vec<_> = spots.iter().map(|spot| scope.spawn(move || ask(spot))).collect();
         asked.into_iter().map(|one| one.join().unwrap_or(Ok(None))).collect()
     });
-    let mut said = Vec::new();
+    let _one = CHOOSING.lock().unwrap_or_else(|e| e.into_inner());
+    // Read now: another reading may have kept a book while this one waited for its places.
+    let kept = last_of(keys, base);
+    let (mut said, mut signed) = (Vec::new(), None::<(Book, Seal)>);
     for (Spot { at, .. }, answer) in spots.into_iter().zip(answers) {
         let public = is_public(&at);
         let place = if public { host(&at).unwrap_or_default().to_owned() } else { "another place".to_owned() };
         // No file there: there is no book yet, or that place is no longer Mandy's.
-        match answer.and_then(|bytes| bytes.map(|bytes| Book::read(&bytes)).transpose()) {
-            Ok(Some(book)) => {
+        match answer.and_then(|bytes| bytes.map(|bytes| read_file(keys, &bytes)).transpose()) {
+            Ok(Some((book, seal))) => {
                 log(&format!("Where Mandy is, {place}: book {}, v{} ({})", book.seq, book.version, book.sha256));
+                if let Some(seal) = seal {
+                    let as_kept = kept.book.as_ref() == Some(&book);
+                    if !as_kept && kept.book.as_ref().is_some_and(|kept| kept.seq == book.seq) {
+                        log(&format!("Where Mandy is, {place}: book {} says something else than the one kept, which stays: \
+                            a new book needs a higher seq", book.seq));
+                    }
+                    if signed.as_ref().is_none_or(|(other, _)| book.seq > other.seq || book.seq == other.seq && as_kept) {
+                        signed = Some((book.clone(), seal));
+                    }
+                }
                 said.push((at, book));
             }
             Ok(None) => {}
@@ -393,19 +464,26 @@ fn current_with(base: &Path, more: &[Spot], log: Log<'_>, fetch: &(dyn Fn(&str) 
             Err(_) => log(&format!("Where Mandy is, {place}: no answer, or no good file")),
         }
     }
-    let mut now = agreed(&said, kept.gone());
-    if now.as_ref().is_some_and(|book| !book.gone.is_empty() && !leaves_enough(more, book)) {
-        log(&format!("Where Mandy is: a book that leaves fewer than {VOICES} places able to agree is refused"));
+    let mut now = match &signed {
+        Some((book, _)) => Some(book.clone()),
+        None => agreed(&said, kept.gone()),
+    };
+    if now.as_ref().is_some_and(|book| !book.gone.is_empty() && !leaves_enough(more, book, voices)) {
+        log(&format!("Where Mandy is: a book that leaves fewer than {voices} places able to agree is refused"));
         now = None;
     }
-    let known = settle(kept, now, stats::now());
+    let known = settle(kept, now, signed.map(|(_, seal)| seal), stats::now());
     if known.fresh {
         if !known.gone().is_empty() {
-            log(&format!("Where Mandy is: no longer at {}", known.gone().join(", ")));
+            // (Of an account its site alone: whose it was is not for a log.)
+            let gone: Vec<String> = known.gone().iter().map(|of| host(of).map_or_else(|| of.clone(), |site| format!("an account of {site}"))).collect();
+            log(&format!("Where Mandy is: no longer at {}", gone.join(", ")));
         }
         if let Err(error) = keep(base, &known) {
             log(&format!("Where Mandy is was not kept: {error:#}"));
         }
+    } else if !said.is_empty() && !keys.is_empty() {
+        log("Where Mandy is: the last signed book stays");
     } else if !said.is_empty() {
         log(&format!("Where Mandy is: no {VOICES} places agree on a new book, the last one agreed on stays"));
     }
@@ -418,6 +496,7 @@ pub(crate) mod tests {
     use crate::{
         place::{List, Listed},
         scramble::tests::scrambled,
+        seal::tests::{key, sealed},
     };
 
     /// The program's list in the tests: a forge that writes to GitHub, both with releases, and a page.
@@ -441,6 +520,7 @@ pub(crate) mod tests {
         ],
         links: &["https://forge.example/"],
         relay: Some("https://relay.example/"),
+        keys: &[],
     };
 
     const FORGE: &str = "https://git.forge.example/Mandy/Mandy/raw/branch/news/";
@@ -462,12 +542,12 @@ pub(crate) mod tests {
     /// The book `seq` of `version`, its zip being `zip`, to download from `hosts`.
     fn book(seq: u64, version: &str, zip: &str, hosts: &[&str]) -> Book {
         let hosts = hosts.iter().map(|address| (*address).to_owned()).collect();
-        Book { seq, version: version.into(), size: 100, sha256: sha(zip), hosts, books: vec![], files: vec![], gone: vec![] }
+        Book { seq, version: version.into(), size: 100, sha256: sha(zip), hosts, books: vec![], files: vec![], gone: vec![], gone_links: None, message: None }
     }
 
     /// What the tests of `updater.rs` go by.
     pub(crate) fn known(version: &str, sha256: &str, hosts: &[&str], fresh: bool) -> Known {
-        Known { book: Some(Book { sha256: sha256.into(), ..book(1, version, "", hosts) }), since: BTreeMap::new(), fresh }
+        Known { book: Some(Book { sha256: sha256.into(), ..book(1, version, "", hosts) }), since: BTreeMap::new(), fresh, ..Known::default() }
     }
 
     /// The same, some hosts being gone.
@@ -588,7 +668,7 @@ pub(crate) mod tests {
     fn a_book_older_than_the_last_one_is_not_taken() {
         let (old, new) = (book(6, "2.2.1", "old", &[NEW]), book(7, "2.3.0", "zip", &[NEW]));
         let after = |kept: Option<&Book>, now: Option<&Book>| {
-            let known = settle(Known { book: kept.cloned(), ..Known::default() }, now.cloned(), 0);
+            let known = settle(Known { book: kept.cloned(), ..Known::default() }, now.cloned(), None, 0);
             (known.book, known.fresh)
         };
         assert_eq!(after(Some(&new), Some(&old)), (Some(new.clone()), false));
@@ -604,8 +684,8 @@ pub(crate) mod tests {
     fn a_new_host_can_be_made_to_wait() {
         const OLD: &str = "https://old.example/mandy-win64.zip";
         let (day, wait) = (24 * 60 * 60, Duration::from_secs(48 * 60 * 60));
-        let first = settle(Known::default(), Some(book(1, "2.3.0", "zip", &[OLD])), 10 * day);
-        let known = settle(first, Some(book(2, "2.4.0", "next", &[NEW, OLD])), 20 * day);
+        let first = settle(Known::default(), Some(book(1, "2.3.0", "zip", &[OLD])), None, 10 * day);
+        let known = settle(first, Some(book(2, "2.4.0", "next", &[NEW, OLD])), None, 20 * day);
         assert_eq!(known.downloads_after(wait, 21 * day), [OLD]);
         assert_eq!(known.downloads_after(wait, 22 * day), [NEW, OLD]);
         assert_eq!(known.downloads_after(NEW_HOST_WAITS, 20 * day), [NEW, OLD]);
@@ -624,6 +704,10 @@ pub(crate) mod tests {
         for (key, value) in [
             ("seq", serde_json::json!(-1)),
             ("gone", serde_json::json!(["https://forge.example/"])),
+            ("gone", serde_json::json!(["http://forge.example/team"])),
+            ("gone", serde_json::json!(["forge.example/team"])),
+            ("gone_links", serde_json::json!(["https://forge.example/"])),
+            ("gone_links", serde_json::json!(["new.example"])),
             ("gone", serde_json::json!(["ch"])),
             ("gone", serde_json::json!(["new.example"])),
             ("version", serde_json::json!("latest")),
@@ -774,6 +858,56 @@ pub(crate) mod tests {
         assert!(!is_gone("https://forge.example.evil.example/", &["forge.example"]));
     }
 
+    /// An account lost takes what is its own, and the rest of the site stays.
+    #[test]
+    fn a_link_gone_takes_itself_and_leaves_the_site() {
+        let is_gone = |address: &str, gone: &str| place::is_gone(address, &names(&[gone]));
+        for link in ["https://hub.example/lost", "https://hub.example/lost/", "https://hub.example/Lost"] {
+            for address in ["https://hub.example/lost", "https://hub.example/lost/", "https://hub.example/LOST/book/raw/branch/main/", "https://hub.example/api/v1/repos/lost/book/releases/latest"] {
+                assert!(is_gone(address, link), "{address} {link}");
+            }
+            for address in ["https://hub.example/", "https://hub.example/lost-2/book", "https://hub.example/Mandy/Mandy", "https://git.hub.example/lost"] {
+                assert!(!is_gone(address, link), "{address} {link}");
+            }
+        }
+        // GitHub's other names for the same repository, and for nothing else of that team.
+        for address in [
+            "https://github.com/sample-team/lost/releases",
+            "https://raw.githubusercontent.com/sample-team/lost/news/",
+            "https://api.github.com/repos/sample-team/lost",
+            "https://cdn.jsdelivr.net/gh/sample-team/lost@news/",
+            "https://sample-team.github.io/lost/",
+        ] {
+            assert!(is_gone(address, "https://github.com/sample-team/lost") && is_gone(address, "https://github.com/sample-team"), "{address}");
+            assert!(!is_gone(&address.replace("lost", "mandy"), "https://github.com/sample-team/lost"), "{address}");
+        }
+        assert!(!is_gone(GITHUB, "https://github.com/sample"));
+    }
+
+    /// The same book for the launchers before, which ban the site, and for this one, which bans the account and downloads from
+    /// the rest of that site.
+    #[test]
+    fn a_book_bans_a_site_for_the_launchers_before_and_an_account_from_now_on() {
+        const ZIP: &str = "https://hub.example/Mandy/Mandy/releases/download/v2.3.0/mandy-win64.zip";
+        let base = tempfile::tempdir().unwrap();
+        let of = Book { gone: names(&["hub.example"]), gone_links: Some(names(&["https://hub.example/lost"])), ..book(8, "2.3.0", "zip", &[NEW, ZIP]) };
+        let file = serde_json::to_vec(&of).unwrap();
+        let lines = std::cell::RefCell::new(Vec::new());
+        let lost = also(&["https://hub.example/lost/book/", ONE, TWO]);
+        let read = || current_with(base.path(), &lost, &|line| lines.borrow_mut().push(line.to_owned()), &|_| Ok(Some(file.clone())));
+        let known = read();
+        assert_eq!((known.fresh, known.downloads()), (true, names(&[NEW, ZIP])));
+        assert!(known.is_gone("https://hub.example/lost/book/") && !known.is_gone("https://hub.example/Mandy/Mandy"));
+        // Kept as it is, and the lost place is not read any more.
+        assert_eq!(last(base.path()).gone(), names(&["https://hub.example/lost"]));
+        assert!(!spots(&lost, &last(base.path())).iter().any(|spot| spot.at.contains("lost")));
+        let log = lines.borrow().join("\n");
+        assert!(log.contains("no longer at an account of hub.example") && !log.contains("example/lost"), "{log}");
+        // None at all: the site is banned for the others alone.
+        let none = Book { gone_links: Some(vec![]), ..of };
+        assert!(Book::read(&serde_json::to_vec(&none).unwrap()).unwrap().gone.is_empty());
+    }
+
     /// The forge taken over, launch after launch: it lies, two others say it is gone, it is not read any more, not even
     /// without a network; then a later book takes it back.
     #[test]
@@ -883,7 +1017,7 @@ pub(crate) mod tests {
         assert_eq!((list.places.as_slice(), list.links.as_slice()), (places.as_slice(), names(&["https://forge.example/"]).as_slice()));
         assert_eq!(list.voices(), 2);
         assert_eq!(list.relay.as_deref(), Some("https://relay.example/"));
-        assert!(list.code().ends_with(r#", relay: Some("https://relay.example/") }"#), "{}", list.code());
+        assert!(list.code().ends_with(r#", relay: Some("https://relay.example/"), keys: &[] }"#), "{}", list.code());
         assert!(list.code().contains(&format!("folder: \"{ONE}\", book: None, message: None, voice: None, releases: None")));
         // The names of the two files, the same at the places of one voice.
         let named = format!("{FORGE} voice=forge book=a.dat message=b.dat\n{GITHUB} voice=forge book=a.dat\n{ONE} book=c.dat\n");
@@ -893,7 +1027,7 @@ pub(crate) mod tests {
         let twice = List::read(&format!("{ONE} book=a.dat\n{TWO} message=a.dat\n")).unwrap_err();
         assert!(twice.starts_with("line 2: ") && twice.contains("gives the other away"), "{twice}");
         assert_eq!(List::read("# none\n").unwrap(), List::default());
-        assert_eq!(List::default().code(), "crate::place::Program { places: &[], links: &[], relay: None }");
+        assert_eq!(List::default().code(), "crate::place::Program { places: &[], links: &[], relay: None, keys: &[] }");
 
         for (line, why) in [
             ("http://three.example/", "address of a folder"),
@@ -918,6 +1052,10 @@ pub(crate) mod tests {
             ("relay https://three.example/", "one relay"),
             ("relay http://three.example/", "one relay"),
             ("relay", "one relay"),
+            ("key", "a key is"),
+            ("key 00ff", "a key is"),
+            (&format!("key {}", "AB".repeat(32)), "a key is"),
+            (&format!("key {} more", "ab".repeat(32)), "a key is"),
         ] {
             let error = List::read(&format!("{text}{line}\n")).unwrap_err();
             assert!(error.starts_with("line 8: ") && error.contains(why), "{line}: {error}");
@@ -948,8 +1086,153 @@ pub(crate) mod tests {
     #[ignore = "needs MANDY_BOOK, a where-is-mandy.json"]
     fn book_file_is_good() {
         let file = std::env::var("MANDY_BOOK").expect("set MANDY_BOOK to the file");
-        let book = Book::read(&fs::read(file).unwrap()).unwrap();
+        let file = fs::read(file).unwrap();
+        // And signed, when MANDY_BOOK_KEY has the public half of the key.
+        let key = std::env::var("MANDY_BOOK_KEY").unwrap_or_default();
+        let keys = [key.as_str()];
+        let (book, seal) = read_file(if key.is_empty() { &[] } else { &keys }, &file).unwrap();
+        println!("signed: {}, message: {}", seal.is_some(), book.message.is_some());
         println!("ok: book {}, v{}, {} hosts, {} books", book.seq, book.version, book.hosts.len(), book.books.len());
+    }
+
+    /// What a place answers: `book` signed with the made-up key `seed`, its plain fields being `plain`'s.
+    fn signed_file(book: &Book, plain: &Book, seed: u8) -> Vec<u8> {
+        let seal = sealed(&serde_json::to_string(book).unwrap(), seed);
+        let mut file = serde_json::to_value(plain).unwrap();
+        file.as_object_mut().unwrap().extend(serde_json::to_value(seal).unwrap().as_object().unwrap().clone());
+        file.to_string().into_bytes()
+    }
+
+    /// A launcher that has a key, launch after launch: every place but one is somebody else's.
+    #[test]
+    fn with_a_key_only_what_is_signed_counts_however_many_say_otherwise() {
+        let base = tempfile::tempdir().unwrap();
+        let (ours, spare) = (key(1), key(2));
+        let keys = [ours.as_str(), spare.as_str()];
+        let answers = std::sync::Mutex::new(std::collections::HashMap::<String, Vec<u8>>::new());
+        let put = |at: &str, file: Vec<u8>| drop(answers.lock().unwrap().insert(format!("{at}{FILE}"), file));
+        let fetch = |url: &str| Ok(answers.lock().unwrap().get(url).cloned());
+        let read = || current_of(&keys, base.path(), &also(&[ONE, TWO]), &|_| {}, &fetch);
+        let every = |file: &[u8]| [FORGE, GITHUB, ONE, TWO].iter().for_each(|at| put(at, file.to_vec()));
+
+        // A book that two places made an older launcher keep, out of reach of any other: it is not kept on.
+        let evil = book(u64::MAX, "9.9.9", "evil", &[EVIL]);
+        keep(base.path(), &Known { book: Some(evil.clone()), ..Known::default() }).unwrap();
+        assert!(last(base.path()).book().is_some() && last_of(&keys, base.path()).book().is_none());
+        // Every place says it, unsigned, then signed by somebody else, then with the signature of another book of ours.
+        let good = book(7, "2.3.0", "zip", &[NEW]);
+        let mut borrowed: serde_json::Value = serde_json::from_slice(&signed_file(&good, &good, 1)).unwrap();
+        borrowed["signed"] = serde_json::to_string(&evil).unwrap().into();
+        for file in [serde_json::to_vec(&evil).unwrap(), signed_file(&evil, &evil, 3), borrowed.to_string().into_bytes()] {
+            every(&file);
+            let known = read();
+            assert!(known.book().is_none() && !known.fresh && known.signed_only && known.downloads().is_empty());
+        }
+
+        // One place alone has the signed one: it is heard, and the fields beside what is signed are not.
+        put(TWO, signed_file(&good, &evil, 1));
+        let known = read();
+        assert_eq!((known.book(), known.fresh), (Some(&good), true));
+        // Kept with its signature: it holds without a network, and not when the file is changed on this PC.
+        assert_eq!(last_of(&keys, base.path()).book(), Some(&good));
+        let kept = fs::read_to_string(base.path().join(FILE)).unwrap();
+        fs::write(base.path().join(FILE), kept.replace("2.3.0", "9.9.9")).unwrap();
+        assert!(last_of(&keys, base.path()).book().is_none());
+        fs::write(base.path().join(FILE), kept).unwrap();
+
+        // The one of the spare key counts as well, scrambled as it is at the places, and the last of two is taken.
+        let next = book(8, "2.4.0", "next", &[NEW]);
+        put(ONE, scrambled(&signed_file(&next, &next, 2), [5; 8]));
+        assert_eq!(read().book(), Some(&next));
+        // An old one of ours, said again everywhere, takes nobody back.
+        every(&signed_file(&good, &good, 1));
+        let known = read();
+        assert_eq!((known.book(), known.fresh), (Some(&next), false));
+        // A launcher without a key reads the fields as ever.
+        let other = tempfile::tempdir().unwrap();
+        assert_eq!(current_with(other.path(), &also(&[ONE, TWO]), &|_| {}, &fetch).book(), Some(&good));
+    }
+
+    /// Signed twice under one `seq`, by a mistake of publication.
+    #[test]
+    fn with_a_key_a_seq_signed_twice_does_not_undo_the_book_kept() {
+        let ours = key(1);
+        let old = book(7, "2.3.0", "zip", &[NEW]);
+        let new = Book { message: Some(sha("now")), ..old.clone() };
+        let said = std::sync::Mutex::new(String::new());
+        let read = |base: &Path, first: Option<&Book>, second: Option<&Book>| {
+            let fetch = |url: &str| {
+                let book = if url.starts_with(FORGE) { first } else if url.starts_with(ONE) { second } else { None };
+                Ok(book.map(|book| signed_file(book, book, 1)))
+            };
+            current_of(&[&ours], base, &also(&[ONE]), &|line| said.lock().unwrap().push_str(line), &fetch)
+        };
+        let base = tempfile::tempdir().unwrap();
+        read(base.path(), Some(&new), None);
+        // The old one alone, at a place that was not brought up to date.
+        let known = read(base.path(), Some(&old), None);
+        assert_eq!((known.book(), known.fresh), (Some(&new), false));
+        assert!(said.lock().unwrap().contains("book 7 says something else than the one kept"));
+        // The one kept is still somewhere, after the old one in the list.
+        let known = read(base.path(), Some(&old), Some(&new));
+        assert_eq!((known.book(), known.fresh), (Some(&new), true));
+        assert_eq!(last_of(&[&ours], base.path()).book(), Some(&new));
+        // Nothing kept: the first place of the list.
+        let other = tempfile::tempdir().unwrap();
+        assert_eq!(read(other.path(), Some(&old), Some(&new)).book(), Some(&old));
+        // A higher `seq` is taken as ever.
+        let next = Book { seq: 8, ..old.clone() };
+        assert_eq!(read(base.path(), Some(&old), Some(&next)).book(), Some(&next));
+    }
+
+    /// Two readings at once: the one that ends last started before the other kept its book.
+    #[test]
+    fn with_a_key_a_reading_that_ends_last_does_not_undo_the_other() {
+        let ours = key(1);
+        let keys = [ours.as_str()];
+        let old = book(7, "2.3.0", "zip", &[NEW]);
+        let ban = Book { seq: 8, gone: vec!["evil.example".into()], ..old.clone() };
+        let without = Book { seq: 8, ..old.clone() };
+        let base = tempfile::tempdir().unwrap();
+        // `then` runs while the place has not answered.
+        let read = |book: &Book, then: &(dyn Fn() + Sync)| {
+            let fetch = |url: &str| {
+                Ok(url.starts_with(FORGE).then(|| {
+                    then();
+                    signed_file(book, book, 1)
+                }))
+            };
+            current_of(&keys, base.path(), &[], &|_| {}, &fetch)
+        };
+        read(&old, &|| {});
+        let known = read(&without, &|| drop(read(&ban, &|| {})));
+        assert_eq!((known.book(), known.fresh), (Some(&ban), false));
+        assert_eq!(last_of(&keys, base.path()).book(), Some(&ban));
+    }
+
+    /// One place left is enough for a signed book; none is not.
+    #[test]
+    fn a_signed_book_leaves_one_place_at_least() {
+        let ours = key(1);
+        let of = |gone: &[&str]| Book { gone: names(gone), ..book(8, "2.3.0", "zip", &[NEW]) };
+        for (gone, taken) in [(&["forge.example", "github.com"][..], true), (&["forge.example", "github.com", "files.one.example"], false)] {
+            let base = tempfile::tempdir().unwrap();
+            let file = signed_file(&of(gone), &of(gone), 1);
+            let known = current_of(&[&ours], base.path(), &also(&[ONE]), &|_| {}, &|_| Ok(Some(file.clone())));
+            assert_eq!(known.fresh, taken, "{gone:?}");
+        }
+    }
+
+    #[test]
+    fn with_a_key_the_message_is_the_one_the_book_names() {
+        let named = |message: Option<&str>| Book { message: message.map(sha), ..book(8, "2.3.0", "zip", &[NEW]) };
+        let known = |message, signed_only| Known { book: Some(named(message)), signed_only, ..Known::default() };
+        assert!(known(Some("text"), true).vouches_for(b"text"));
+        assert!(!known(Some("text"), true).vouches_for(b"other") && !known(None, true).vouches_for(b"text"));
+        assert!(!Known { signed_only: true, ..Known::default() }.vouches_for(b"text"));
+        assert!(known(None, false).vouches_for(b"text"));
+        let bad = serde_json::to_vec(&Book { message: Some("abc".into()), ..named(None) }).unwrap();
+        assert!(Book::read(&bad).is_err());
     }
 
     /// The example of the documentation is a good one, but for its made-up addresses.

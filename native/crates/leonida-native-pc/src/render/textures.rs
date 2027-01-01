@@ -11,7 +11,7 @@ use std::sync::atomic::{
     AtomicBool, AtomicU8, AtomicU32, AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed},
 };
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -179,6 +179,8 @@ pub(crate) struct Tex {
     looked: AtomicU32,
     /// More than one object has it, or had ([`Textures::share`]).
     shared: AtomicBool,
+    /// It goes, or sleeps, [`FRAMES`] from when this was said ([`Tex::still`]).
+    going: AtomicBool,
 }
 
 /// A depth texture of this format has so many planes: its depth, and what stencils are.
@@ -235,6 +237,12 @@ fn twin_format(format: u32, plane: u32) -> u32 {
 }
 
 impl Tex {
+    /// One remembered from a frame before, for a list that is recorded now; `None` if it is gone, or going. One that goes is there for [`FRAMES`] more, for
+    /// the lists that have it already: one begun with it now may reach the card after that.
+    pub(super) fn still(of: &Weak<Tex>) -> Option<Arc<Tex>> {
+        of.upgrade().filter(|t| !t.going.load(Relaxed))
+    }
+
     /// Something is written into it or copied out of it from here on ([`stale`]).
     #[inline]
     pub(super) fn touch(&self) {
@@ -910,6 +918,7 @@ impl Textures {
             used: stale::Used::now(),
             looked: AtomicU32::new(0),
             shared: AtomicBool::new(false),
+            going: AtomicBool::new(false),
         }
     }
 
@@ -960,6 +969,7 @@ impl Textures {
                 return;
             }
             all.remove(&object);
+            t.going.store(true, Relaxed);
             asleep.insert(object, Asleep { tex: t.clone(), last, since: self.frame.load(Relaxed), out: false });
         }
         self.counts.sleeps.fetch_add(1, Relaxed);
@@ -991,6 +1001,7 @@ impl Textures {
             super::ours::texture(super::ours::Kind::Drawn, &its.tex.resource);
         }
         let t = asleep.remove(&object)?.tex;
+        t.going.store(false, Relaxed);
         self.by_object.write().unwrap_or_else(|e| e.into_inner()).insert(object, t.clone());
         self.counts.awake.fetch_add(1, Relaxed);
         self.counts.bytes.fetch_add(t.bytes, Relaxed);
@@ -1065,6 +1076,7 @@ impl Textures {
                 if all.contains_key(&object) {
                     continue;
                 }
+                g.tex.going.store(false, Relaxed);
                 all.insert(object, g.tex.clone());
             }
             self.counts.woken.fetch_add(1, Relaxed);
@@ -1109,7 +1121,7 @@ impl Textures {
         }
         let twins = Twinned { bytes: of_twins, ..Default::default() };
         let tex =
-            Tex { resource, near: self.near(flags), id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twinned, twins, bytes, in_place: None, laid: 0, since: super::fresh::now(), used: stale::Used::now(), looked: AtomicU32::new(0), shared: AtomicBool::new(false) };
+            Tex { resource, near: self.near(flags), id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twinned, twins, bytes, in_place: None, laid: 0, since: super::fresh::now(), used: stale::Used::now(), looked: AtomicU32::new(0), shared: AtomicBool::new(false), going: AtomicBool::new(false) };
         if twinned && !twins_when_written() {
             let twins = self.make_twins(&tex)?;
             *tex.twins.there.write().unwrap_or_else(|e| e.into_inner()) = Some(twins);
@@ -1332,6 +1344,7 @@ impl Textures {
     }
 
     fn retire_as(&self, t: Arc<Tex>, empty: Option<(usize, u32)>) {
+        t.going.store(true, Relaxed);
         if let Some(p) = &t.in_place {
             // (Nobody reads it there any more, and by the frame's end the memory may be somebody else's.)
             self.wrote.lock().unwrap_or_else(|e| e.into_inner()).retain(|o| o.id != t.id);

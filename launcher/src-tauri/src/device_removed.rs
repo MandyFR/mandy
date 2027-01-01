@@ -85,6 +85,12 @@ pub fn in_nvidia_compiler(module: &str, offset: u64) -> bool {
     module.eq_ignore_ascii_case("nvwgf2umx.dll") && NVIDIA_COMPILER.contains(&offset)
 }
 
+/// Whether NVIDIA's Smooth Motion, the frame generation of its driver, is among `calls` (`#3  <module>+<offset>`): it shows the pictures then, of the game
+/// and of the game's own frame generation.
+pub fn smooth_motion_among(calls: &[String]) -> bool {
+    calls.iter().any(|call| call.to_ascii_lowercase().contains("nvpresent64.dll+"))
+}
+
 /// Whether `module` is a part of a graphics card's driver under Windows: what draws, and what makes its programs.
 pub fn is_driver(module: &str) -> bool {
     const PARTS: &[&str] = &[
@@ -160,6 +166,13 @@ mod tests {
         }
         // A line that was over is not gone on with.
         assert_eq!(reason(&format!("{first}; debug layer: other"), Some(second)), None);
+    }
+
+    #[test]
+    fn smooth_motion_is_known_by_its_file_among_the_calls() {
+        let calls = |of: &[&str]| of.iter().enumerate().map(|(n, module)| format!("#{n}  {module}+0x1a2b")).collect::<Vec<_>>();
+        assert!(smooth_motion_among(&calls(&["nvwgf2umx.dll", "dxgi.dll", "NvPresent64.dll"])));
+        assert!(!smooth_motion_among(&calls(&["nvwgf2umx.dll", "dxgi.dll", "sl.dlss_g.dll"])) && !smooth_motion_among(&[]));
     }
 
     #[test]

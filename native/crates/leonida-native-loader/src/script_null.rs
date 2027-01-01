@@ -74,12 +74,10 @@ fn next_steps(next: [u8; NEXT]) -> (u16, Option<u16>) {
 /// given there (`leonida-loader`, `script_guard.rs`). A jump on the answer, or on it and a small number compared (32 such jumps); the
 /// function ends (`0x90`, `0x91`), which puts the stack back whatever lies on it; or one value is thrown away or stored and then it ends.
 fn one_answer_is_right(next: [u8; NEXT]) -> bool {
-    match next_steps(next) {
-        (0x9f..=0xa4 | 0x90 | 0x91, _) => true,
-        (0x21..=0x2b, Some(0xa5..=0xc4)) => true,
-        (0x80 | 0x09 | 0x17..=0x1e, Some(0x90)) => true,
-        _ => false,
-    }
+    matches!(
+        next_steps(next),
+        (0x9f..=0xa4 | 0x90 | 0x91, _) | (0x21..=0x2b, Some(0xa5..=0xc4)) | (0x80 | 0x09 | 0x17..=0x1e, Some(0x90))
+    )
 }
 
 /// Whether `LEONIDA_NATIVE_SCRIPT_NULL` (its value) leaves the crash.
@@ -325,11 +323,89 @@ fn call_of(ctx: &CONTEXT) -> Option<Call> {
 mod tests {
     use super::*;
 
-    /// Two steps, by their numbers; the first with a byte of its own where it has one.
-    fn steps(first: u16, second: u16) -> [u8; NEXT] {
-        let bytes = |number| (0..=u16::MAX).map(u16::to_le_bytes).find(|&b| step(b) == number).unwrap();
-        let ([a, b], [c, d]) = (bytes(first), bytes(second));
+    /// The bytes of the step `number`.
+    fn bytes_of(number: u16) -> [u8; 2] {
+        (0..=u16::MAX).map(u16::to_le_bytes).find(|&bytes| step(bytes) == number).unwrap()
+    }
+
+    /// Two steps as they stand in a script, by the number of the first and the bytes of both: the first with a byte of its own where it has
+    /// one, 0x80, which taken for a step's would be none of these.
+    fn laid(first: u16, [a, b]: [u8; 2], [c, d]: [u8; 2]) -> [u8; NEXT] {
         if matches!(first, 0x09 | 0x17 | 0x20 | 0x81) { [a, b, 0x80, c, d] } else { [a, b, c, d, 0] }
+    }
+
+    fn steps(first: u16, second: u16) -> [u8; NEXT] {
+        laid(first, bytes_of(first), bytes_of(second))
+    }
+
+    /// Every step the interpreter has, before every other: 0x212, the entries of its table (title+0x6553900). (Each one's bytes are looked
+    /// for once.)
+    fn every_pair() -> impl Iterator<Item = (u16, u16, [u8; NEXT])> {
+        let bytes: Vec<_> = (0..0x212).map(bytes_of).collect();
+        (0..0x212 * 0x212usize).map(move |n| (n / 0x212, n % 0x212)).map(move |(first, second)| {
+            (first as u16, second as u16, laid(first as u16, bytes[first], bytes[second]))
+        })
+    }
+
+    /// What lies on the script's stack above where its function began, as the interpreter's own steps leave it: after `steps`, with
+    /// `values` left by the call. `Err`: how many a step took that were not there.
+    fn left_after(values: i32, steps: &[u16]) -> Result<i32, i32> {
+        let mut on = values;
+        for &step in steps {
+            let (takes, puts) = match step {
+                0x9f..=0xa4 | 0x80 | 0x09 | 0x17..=0x1e => (1, 0),
+                0x21..=0x2b => (0, 1),
+                0xa5..=0xc4 => (2, 0),
+                // The function ends: back to where it began, and its own answer.
+                0x90 => {
+                    on = 0;
+                    continue;
+                }
+                0x91 => (1, 1),
+                other => panic!("{other:#x} has no place here"),
+            };
+            if on < takes {
+                return Err(takes - on);
+            }
+            on = if step == 0x91 { 1 } else { on + puts - takes };
+        }
+        Ok(on)
+    }
+
+    /// Whatever the guard answers, held against a method that leaves one value, two, or three (a place in the world), with one 0 in their
+    /// stead. It is asked for every pair of steps there is. What passes here is what it answers and no pair more: one let in is found by
+    /// its steps, one left out by the number.
+    #[test]
+    fn what_is_answered_runs_no_step_short() {
+        let mut answered = 0;
+        for (first, second, next) in every_pair() {
+            if !one_answer_is_right(next) {
+                continue;
+            }
+            answered += 1;
+            // (Behind a jump on the answer, or the end of the function, the second step is not this call's any more.)
+            let both = [first, second];
+            let steps = if matches!(first, 0x9f..=0xa4 | 0x90 | 0x91) { &both[..1] } else { &both[..] };
+            let left = [1, 2, 3].map(|values| left_after(values, steps));
+            if matches!(steps, [.., 0x90 | 0x91]) {
+                // The function ends: the same stack, however many there were.
+                assert!(left[0].is_ok() && left.iter().all(|one| *one == left[0]), "{steps:x?} {left:?}");
+                // (A small number pushed and then the end would hold too: the guard leaves it alone.)
+                assert!(!matches!(first, 0x21..=0x2b), "{steps:x?}");
+            } else {
+                // The script asks: right for one value. A method of three would leave two behind the jump that are not there with one answer:
+                // a script would have to take such a one apart first (0x81, 0x82). The jump itself does not show it.
+                assert_eq!(left, [Ok(0), Ok(1), Ok(2)], "{steps:x?}");
+            }
+        }
+        // Six jumps on the answer and two ends of the function, before any step; eleven small numbers before 32 jumps on two compared; ten
+        // that take one value, before the function's end.
+        assert_eq!(answered, 8 * 0x212 + 11 * 32 + 10);
+        // Why the others stay a crash: three thrown away or stored one by one, where one is there.
+        for several in [[0x80, 0x80, 0x80], [0x18, 0x19, 0x1a]] {
+            assert_eq!((left_after(3, &several), left_after(1, &several)), (Ok(0), Err(1)), "{several:x?}");
+            assert!(!one_answer_is_right(steps(several[0], several[1])), "{several:x?}");
+        }
     }
 
     #[test]

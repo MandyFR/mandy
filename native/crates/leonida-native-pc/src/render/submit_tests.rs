@@ -911,3 +911,45 @@ fn a_thread_follows_the_queues() {
     println!("{:.0} us for a batch there and back", began.elapsed().as_micros() as f64 / 200.0);
     b.quiet();
 }
+
+/// A list has its heap of views until its own queue is through with it, whatever the other queue did meanwhile.
+#[test]
+fn a_heap_of_views_waits_for_both_queues() {
+    use super::super::views::heaps::tests::{comes, views};
+    let Some(b) = Bench::new() else { return };
+    let v = views(&b.gpu.device);
+    let held = v.present();
+    let record = |compute: bool| {
+        let mut open = b.s.open(compute).unwrap();
+        let mut heap = v.bind(&open.list);
+        // SAFETY: a fresh list of ours.
+        unsafe { open.list.Close().unwrap() };
+        heap.is_recorded();
+        open.heap = Some(heap);
+        Order::Run(open)
+    };
+    let (graphics, dispatches, unsent, wasted) = (record(false), record(true), record(false), record(true));
+    let done = Arc::new(Word::default());
+    // Whether the heap gets its turn among the next ones.
+    let comes_back = || (0..6).any(|_| {
+        comes(&v, 70);
+        Arc::ptr_eq(&v.present(), &held)
+    });
+    comes(&v, 70);
+    b.s.go(0, vec![graphics]);
+    b.s.signal(0, &done, 1);
+    b.until("the batch", || done.now() == 1);
+    b.s.forgotten(vec![unsent]);
+    if let Order::Run(open) = wasted {
+        b.s.waste(open);
+    }
+    assert!(!comes_back(), "the dispatches are still to be sent");
+    b.s.go(1, vec![dispatches]);
+    b.s.sent(1);
+    assert!(!comes_back(), "nobody knows yet that the card is through with them");
+    b.s.signal(1, &done, 2);
+    b.until("the dispatches' batch", || done.now() == 2);
+    assert!(comes_back());
+    assert_eq!(lock(&b.s.pairs).iter().filter(|p| p.begun).count(), 0);
+    b.quiet();
+}

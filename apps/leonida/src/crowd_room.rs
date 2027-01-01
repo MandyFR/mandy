@@ -12,12 +12,19 @@
 //! What has a place in one of these tables takes more in other pools as it is made, and with none left there the title stops itself: so these have to grow
 //! with the tables ([`WITH`]). Seven reports of 2.2.6, six of the Native engine and one of this, end at `+0xB03E31`, where a pool of 550 entries has one for
 //! each vehicle and each of the people that is there in full. Two more were found by reading what the title does with such a part, as it makes it and in play;
-//! no report ends at those. A fourth holds what people are asked to do: report 501 ends at `+0xF20D57`, where it had no place left. The log says how many places
-//! each of them has, how many the title gives it, and the most that were seen taken, at one look a second. It says the same of four more that people take
-//! places of and that stay as they are ([`Grows::Stays`]): nobody has seen yet how full those get, and no report is known to end there.
+//! no report ends at those. A fourth holds what people are asked to do: report 501 ends at `+0xF20D57`, where it had no place left. Two more were seen to fill
+//! with the people around, and would be about full with as many as a session has; no report is known to end there. The log says how many places each of them
+//! has, how many the title gives it, and the most that were seen taken, at one look a second. It says the same of two more that people take places of and that
+//! stay as they are ([`Grows::Stays`]): those were seen to be far from full. And of the six pools of the title's models, with the table in which each model has
+//! a place as well ([`SHARE`]); the one of weapons has more places here too, and the table as many more. It says it all once more when the title crashes, in
+//! the usual engine in the crash report: whoever sends one may send no log.
+//!
+//! Two pools have nothing to do with the tables and are here because the title asks for them in the same way: its lists of files that something wants. Report
+//! 621 of 2.2.7 ends where the first had no place left, after almost an hour. It has more places here ([`PIECES`]), and the log says how full both were,
+//! the most and at the last look: if that one climbs from line to line and never falls, lists are not let go, and more places only put the end off.
 //!
 //! The tables, and lists the title makes as long as they are, come out of one heap of its own, which its start leaves nearly full: with the tables larger
-//! and the heap as it was, the title stopped while it loaded. So the heap is made larger by more than they take, 80 MiB of the PC's memory, none of the
+//! and the heap as it was, the title stopped while it loaded. So the heap is made larger by more than they take, 100 MiB of the PC's memory, none of the
 //! card's. Its size is a number in the title's data for each console. Where one of them is not what it should be, the tables stay the title's too.
 //!
 //! `LEONIDA_CROWD_ROOM=0`: the title's numbers; another number: so many places, 300 at the most. The pool of 550 has 1,100 places all the same: the title's own
@@ -74,11 +81,13 @@ enum Grows {
     To(u32),
     /// By this many for each place more that this table has.
     Each(u32, u32),
+    /// By what is missing to `most`, and by none with `LEONIDA_CROWD_ROOM=0`. `had`: what the title gives it at the least, for which its heap has room.
+    Over { had: u32, most: u32 },
     /// By none: it is only looked at, for the log.
     Stays,
 }
 
-const WITH: [With; 9] = [
+const WITH: [With; 16] = [
     // The title has room for 700 vehicles, and each of the people with an entry has a place in one of the tables above: 1,000 can be wanted. (The Native
     // engine gives this pool as many itself, whatever is said here: `object_room.rs`.)
     With { which: 0x37e6_2f4d, pool: 0x0800_a290, bytes: 3_984, grows: Grows::To(1_100), what: "one for each vehicle and person" },
@@ -95,18 +104,67 @@ const WITH: [With; 9] = [
     // count. Of 116 functions that take a place 97 do not look whether there is one, and each has a stop of its own: so it is the pool that has to be larger.
     // (It grows with one of the smallest tables of people's parts, which has 150 places in the title: `leonida_places.rs`. The one above has 180.)
     With { which: 0xc1c1_ee50, pool: 0x0a9e_8ad0, bytes: 1_536, grows: Grows::Each(0x3b8a_bd91, 16), what: "what people are asked to do" },
-    // These four people take places of as well, mostly in functions that do not look whether there is one (54 of the 269 of the last ask first). How many
-    // each of them takes was not counted.
-    With { which: 0xdffc_5283, pool: 0x0ab5_6668, bytes: 3_040, grows: Grows::Stays, what: "what people do" },
+    // What people do. None of the functions that take a place looks whether there is one. How many a person takes was seen and not counted in the code: in the
+    // streets, one player, at most 1,007 of the title's 2,500 with 110 people at the most, so nine each at the least. A session stops at 275 people: worked out
+    // from that one game, not seen, they would take them all. With 16 more for each place there are 17 for each of those. (What asks how long this pool is,
+    // `0x540fe90` and `0x5d54c70`, goes by its own count.)
+    With { which: 0xdffc_5283, pool: 0x0ab5_6668, bytes: 3_040, grows: Grows::Each(0x3b8a_bd91, 16), what: "what people do" },
+    // The same: 103 of the title's 250 were taken there, about one each.
+    With { which: 0x859a_b12d, pool: 0x0ab6_cae0, bytes: 2_064, grows: Grows::Each(0x3b8a_bd91, 2), what: "0x859ab12d" },
+    // These two people take places of as well, mostly in functions that do not look whether there is one (54 of the 269 of the last ask first). There, 17 of
+    // 390 and 68 of 320 were taken.
     With { which: 0x2870_a6d4, pool: 0x0a95_1410, bytes: 8_256, grows: Grows::Stays, what: "ways people walk" },
-    With { which: 0x859a_b12d, pool: 0x0ab6_cae0, bytes: 2_064, grows: Grows::Stays, what: "0x859ab12d" },
     With { which: 0xd5cb_b7e8, pool: 0x0a9b_3f48, bytes: 3_872, grows: Grows::Stays, what: "0xd5cbb7e8" },
-    // Not of people or vehicles: what the title's worker threads take. With none of its 55,000 left the title stops itself (+0x5248f91). Another port tells of a
-    // player's game that ended there; no report of ours is known to. (origin: NOTICE.md)
-    With { which: 0x1efc_75e3, pool: 0x098f_14d0, bytes: 192, grows: Grows::Stays, what: "the workers' objects" },
+    // Not of people or vehicles: the six pools the title's models are in, by what they are. One function takes a place of the first and of the last two
+    // (`0x5248d70`), and with none left in the one it wants the title stops itself, for all three at +0x5248f91. Another port tells of a player's game that
+    // ended there, and of the first pool; no report of ours is known to. In 70 minutes alone in 25 places at most 45,044 of its 55,000 were taken, for a
+    // second or two at an arrival, and no more in the last of four rounds than in the first; of the last two at most 35 of 110 and 2 of 5. (In 13 players'
+    // games of 2.2.7 at most 51,409, and 55,336 of the 60,000 of the table below; 51,365 in one of 85 minutes, 51,242 in one of twelve.) Of the three
+    // between, 2,714 of 3,500, 327 of 350 and 863 of 900 were, all the time, without a mod: each of them has a stop of its own (+0x183130c, +0x32e4e04,
+    // +0x377ce77), and with more models than are left the title would end there. Those of weapons have 1,500 now, for 37 were left. Only four of
+    // the title's functions touch that pool: they make it, give a place, take one back and end it. So nothing goes through it into a list of its own. A model
+    // says its kind itself as well: of 14 loops that ask whether it is a weapon's one collects them, in a list that grows (`0x254fef0`). So no list of fixed
+    // length was found, by reading. A place's number has 17 bits. Vehicles stay, with 23 left: a function (`0x1db89e0`) goes through theirs, sorts them into
+    // lists of 256 and 512 on its stack and does not look whether one is full. (origin: NOTICE.md)
+    With { which: 0x1efc_75e3, pool: 0x098f_14d0, bytes: 192, grows: Grows::Stays, what: "models of 192 bytes" },
+    With { which: 0x7459_9d94, pool: 0x0a9e_90e0, bytes: 672, grows: Grows::Stays, what: "models of people" },
+    With { which: 0xcc6d_84e1, pool: 0x0a4b_9c40, bytes: 1_072, grows: Grows::Stays, what: "models of vehicles" },
+    With { which: 0xe593_fecb, pool: 0x092e_0458, bytes: 208, grows: Grows::Over { had: 900, most: 1_500 }, what: "models of weapons" },
+    With { which: 0xda79_3f18, pool: 0x098f_14d8, bytes: 544, grows: Grows::Stays, what: "models of 544 bytes" },
+    With { which: 0x89fd_a7d2, pool: 0x098f_14e0, bytes: 224, grows: Grows::Stays, what: "models of 224 bytes" },
+    // The title's lists of files that something wants: who asks for some files at once gets one list, kept in pieces of up to four names (`0x3e42c80` makes a
+    // piece and those under it), and it goes when nobody wants it any more (`0x4daba20`, once each of its four counts of who does is nought: `0x4dab720`).
+    // With no piece left the title stops itself (+0x3e42d40), as in report 621: the register with the next free place says that there was none. It played
+    // with the Series S's settings, for which the title gives 70,000 places and not the 104,000 of the Series X. Its player's mods bring no files of their
+    // own. Here at most 36,379 were taken with those settings, in 14 places one after another (10 minutes), and 36,715 with the others, in 31 (22 minutes),
+    // and no more in the last 13 of them. What filled the pool there is not known. A piece is named by its number and one, in 18 bits, wherever that was
+    // read (`0x3e42b70` writes it). Nothing goes through the pool: what reads a piece has its number, and only what makes the pool, takes a place, gives
+    // one back or ends it touches its counts. (If lists are lost, and have as many pieces as those had that were seen here, the pool below is full first,
+    // with some 156,000 of these taken: worked out from the two numbers.)
+    With { which: PIECES.0, pool: 0x098c_c210, bytes: 48, grows: Grows::Over { had: PIECES.1, most: PIECES.2 }, what: "pieces of the lists of files" },
+    // And one entry for each list, by a number of 16 bits. The title stops itself there as well (+0x3e42a8d). At most 13,190 of its 56,000 were taken.
+    With { which: 0x7dba_9e3a, pool: 0x098c_c208, bytes: 16, grows: Grows::Stays, what: "lists of files" },
 ];
+/// The pool of pieces: its number, how many places the title gives it for the Series S (104,000 for the other: the heap gets what the one with fewer needs)
+/// and how many it gets.
+const PIECES: (u32, u32, u32) = (0x77e9_2dfa, 70_000, 200_000);
+/// From here on [`WITH`] has the two pools of the lists of files. (The log has what they had at the last look as well.)
+const FILES: usize = 14;
 /// In a pool: how many places it has, and behind that how many are taken.
 const COUNT: usize = 0xc;
+
+/// What has a place in the title's table of models beside that in its pool: the numbers of the six pools of models, and how many places the title gives each.
+/// That is 59,865, and the table has 60,000. So the table gets as many more as they get in all ([`models`]), or it could be full first, and the title
+/// stops itself there as well (+0x2677612). A place's number has 22 bits in a model's handle, and the six lists beside the table ask for its size when they
+/// are made. (That it is these six and nothing else is from reading the title's code. In one game what they had taken was what the table had, at each of 183
+/// looks.)
+const SHARE: [(u32, u32); 6] =
+    [(0x1efc_75e3, 55_000), (0x7459_9d94, 3_500), (0xcc6d_84e1, 350), (0xe593_fecb, 900), (0xda79_3f18, 110), (0x89fd_a7d2, 5)];
+/// That table's number and places, and where the title has it: itself, not its address.
+const SHARED: (u32, u32) = (0x76bc_4f20, 60_000);
+const SHARED_AT: usize = 0x076d_5c98;
+/// What a place more in that table takes: eight bytes, two in a list beside it and a bit in each of six more, one of them its own. Worked out, not seen.
+const SHARED_BYTES: u32 = 11;
 
 /// The size of that heap, for each console, and what may stand there: the title's own two (the Native engine gives the smaller console the larger one's).
 const HEAP: [usize; 2] = [0x618_6280, 0x618_62d0];
@@ -119,10 +177,17 @@ const EACH: u64 = 160 << 10;
 static WANTED: AtomicU32 = AtomicU32::new(0);
 /// Of each of [`WITH`]: how many places it was given, and how many the title gives it. Nothing before it was asked for.
 static GIVEN: [[AtomicU32; 2]; WITH.len()] = [const { [const { AtomicU32::new(0) }; 2] }; WITH.len()];
+/// Of each of [`WITH`]: the most places that were seen taken. And of the table of [`SHARE`]: that, and how many it has.
+static SEEN: [AtomicU32; WITH.len()] = [const { AtomicU32::new(0) }; WITH.len()];
+static SEEN_SHARED: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+/// Of each of [`WITH`]: how many were taken at the last look.
+static NOW: [AtomicU32; WITH.len()] = [const { AtomicU32::new(0) }; WITH.len()];
 
-/// How often the pools are looked at, and after how many looks the log has a line, if more was taken than it said.
+/// How often the pools are looked at, and after how many looks the log has a line, if more was taken than it said. And after how many times that it has one
+/// all the same, for what is taken now.
 const LOOK: Duration = Duration::from_secs(1);
 const LOOKS: u32 = 60;
+const QUIET: u32 = 10;
 
 /// An entry of the title's table of sizes: which, how many (-1: nobody says), and the next of its bucket.
 #[repr(C)]
@@ -166,8 +231,27 @@ fn beside(grows: Grows, many: u32, wanted: u32, says: impl FnOnce(u32) -> u32) -
             let had = says(table);
             many.saturating_add(each * (room(table, had, wanted) - had))
         }
+        Grows::Over { most, .. } => if wanted == 0 { many } else { many.max(most) },
         Grows::Stays => many,
     }
+}
+
+/// How many places the table of models gets, of which the title says `many`: more by what the pools of [`SHARE`] get in all, and never fewer than they have
+/// together, for who plays may have given one of them more and not the table. (With `LEONIDA_CROWD_ROOM=0` what the title says stays, whatever that is.)
+fn models(many: u32, wanted: u32, says: impl Fn(u32, u32) -> u32) -> u32 {
+    if wanted == 0 {
+        return many;
+    }
+    let [mut had, mut have] = [0_u32; 2];
+    for with in WITH.iter().filter(|with| SHARE.iter().any(|(which, _)| *which == with.which)) {
+        // (One of which nothing is said gets the one place the title asks with.)
+        let (title, ours) = match says(with.which, u32::MAX) {
+            u32::MAX => (1, 1),
+            title => (title, beside(with.grows, title, wanted, |table| says(table, 1))),
+        };
+        (had, have) = (had.saturating_add(title), have.saturating_add(ours));
+    }
+    many.saturating_add(have - had).max(have)
 }
 
 /// What is answered in place of the title's function, where the tables are to have `wanted` places. `given`: called with a pool of [`WITH`], how many
@@ -178,6 +262,12 @@ fn beside(grows: Grows, many: u32, wanted: u32, says: impl FnOnce(u32) -> u32) -
 unsafe fn answer(table: *const *const Entry, buckets: u32, which: u32, otherwise: u32, wanted: u32, given: impl FnOnce(usize, u32, u32)) -> u32 {
     // SAFETY: by contract.
     let says = |which, otherwise| unsafe { title_says(table, buckets, which, otherwise) };
+    // (The title asks for it each time it looks whether there is a place.)
+    if which == SHARED.0 {
+        let many = says(which, u32::MAX);
+        // (It asks with 1, and could not start with that, whatever the pools have.)
+        return if many == u32::MAX { otherwise } else { models(many, wanted, says) };
+    }
     let Some(n) = WITH.iter().position(|with| with.which == which) else { return room(which, says(which, otherwise), wanted) };
     // (Some are asked for twice, the second time with the first answer for `otherwise`: what the title does not say stays, or it would grow twice.)
     let many = says(which, u32::MAX);
@@ -210,11 +300,45 @@ fn taken(pool: usize, places: u32) -> Option<u32> {
     (count == places && taken <= places).then_some(taken)
 }
 
-/// What the log says of the pools: of each that was asked for, the most places `taken`, how many it has and how many the title gives it.
-fn line(taken: [u32; WITH.len()], given: [[u32; 2]; WITH.len()]) -> Option<String> {
-    let of = |n: usize| (given[n][0] != 0).then(|| format!("{}: at most {} of {} (the title's: {})", WITH[n].what, taken[n], given[n][0], given[n][1]));
-    let all: Vec<String> = (0..WITH.len()).filter_map(of).collect();
-    (!all.is_empty()).then(|| format!("crowd: places seen taken so far in the pools that go with the tables, at one look a second; {}", all.join("; ")))
+/// How many places of the table of [`SHARE`] at `table` are taken, and how many it has, once it is made.
+fn taken_shared(table: usize) -> Option<(u32, u32)> {
+    let both = crate::player::mem::read_u64(table + COUNT)?;
+    let (count, taken) = (both as u32, (both >> 32) as u32);
+    (count != 0 && taken <= count).then_some((taken, count))
+}
+
+/// What the log says of the pools: of each that was asked for, the most places `taken`, how many it has and how many the title gives it; of the last two
+/// those taken `now` as well. And of the table of models the most, and how many it has.
+fn line(taken: [u32; WITH.len()], now: [u32; WITH.len()], given: [[u32; 2]; WITH.len()], shared: [u32; 2]) -> Option<String> {
+    let last = |n: usize| if n < FILES { String::new() } else { format!("{} at the last look, ", now[n]) };
+    let of = |n: usize| (given[n][0] != 0).then(|| format!("{}: {}at most {} of {} (the title's: {})", WITH[n].what, last(n), taken[n], given[n][0], given[n][1]));
+    let table = || (shared[1] != 0).then(|| format!("the table of all models: at most {} of {}", shared[0], shared[1]));
+    let all: Vec<String> = (0..WITH.len()).filter_map(of).chain(std::iter::once_with(table).flatten()).collect();
+    (!all.is_empty()).then(|| format!("crowd: places seen taken so far in the title's pools, at one look a second; {}", all.join("; ")))
+}
+
+/// The same of what [`watch`] has seen up to now: for the log, and for the report of a crash. (It reads our own numbers alone: a thread that has faulted asks.)
+pub(crate) fn seen() -> Option<String> {
+    seen_with(NOW.each_ref().map(|now| now.load(Relaxed)))
+}
+
+fn seen_with(now: [u32; WITH.len()]) -> Option<String> {
+    let given = std::array::from_fn(|n| [0, 1].map(|of: usize| GIVEN[n][of].load(Relaxed)));
+    line(SEEN.each_ref().map(|most| most.load(Relaxed)), now, given, SEEN_SHARED.each_ref().map(|of| of.load(Relaxed)))
+}
+
+/// A look found `now` places of pool `n` taken: whether that is more than was ever seen.
+fn note(n: usize, now: u32) -> bool {
+    // (The most first: a crash between the two would report more now than ever.)
+    let more = now > SEEN[n].fetch_max(now, Relaxed);
+    NOW[n].store(now, Relaxed);
+    more
+}
+
+/// Whether the log is to have a line, where `most` is what it would say but for what is taken now, `said` that of its last line, and `quiet` how many times
+/// it could have had one since.
+fn due(most: &Option<String>, said: &Option<String>, quiet: u32) -> bool {
+    most.is_some() && (most != said || quiet >= QUIET)
 }
 
 /// What the log says at the start.
@@ -227,16 +351,16 @@ fn begins(places: u32) -> String {
 }
 
 /// Whether so many `taken` are said at once and not in the log's next line, which had `said`: in the last tenth, for the title stops itself when the pool is
-/// full. There with every hundredth more. (It can still fill between two looks, with nothing said.)
+/// full. There with every hundredth more. (It can still fill between two looks, with nothing said. Of five places the last tenth is the last one.)
 fn at_once(taken: u32, said: u32, places: u32) -> bool {
-    let last_tenth = |taken: u32| taken > places - places / 10;
+    let last_tenth = |taken: u32| taken > places - places.div_ceil(10);
     last_tenth(taken) && (!last_tenth(said) || taken - said > places / 100)
 }
 
-/// Looks how full the pools of the image at `base` are, and says it whenever that is more than it was. (On a thread of its own: the log's other end can keep
-/// whoever writes to it waiting.)
+/// Looks how full the pools of the image at `base` are, and says it whenever that is more than it was, and now and then without. (On a thread of its own: the
+/// log's other end can keep whoever writes to it waiting.)
 fn watch(base: usize) {
-    let (mut most, mut told, mut said) = ([0; WITH.len()], [0; WITH.len()], None);
+    let (mut told, mut told_shared, mut said, mut quiet) = ([0; WITH.len()], 0, None, 0);
     loop {
         for _ in 0..LOOKS {
             std::thread::sleep(LOOK);
@@ -244,22 +368,28 @@ fn watch(base: usize) {
             for (n, with) in WITH.iter().enumerate() {
                 let places = GIVEN[n][0].load(Relaxed);
                 let now = taken(base + with.pool, places).unwrap_or(0);
-                if now > most[n] {
-                    most[n] = now;
+                if note(n, now) {
                     now_or_never |= at_once(now, told[n], places);
+                }
+            }
+            if let Some((now, places)) = taken_shared(base + SHARED_AT) {
+                SEEN_SHARED[1].store(places, Relaxed);
+                if now > SEEN_SHARED[0].fetch_max(now, Relaxed) {
+                    now_or_never |= at_once(now, told_shared, places);
                 }
             }
             if now_or_never {
                 break;
             }
         }
-        told = most;
-        let now = line(most, std::array::from_fn(|n| [0, 1].map(|of: usize| GIVEN[n][of].load(Relaxed))));
-        if now != said {
-            if let Some(now) = &now {
+        (told, told_shared) = (SEEN.each_ref().map(|most| most.load(Relaxed)), SEEN_SHARED[0].load(Relaxed));
+        let most = seen_with([0; WITH.len()]);
+        quiet += 1;
+        if due(&most, &said, quiet) {
+            if let Some(now) = seen() {
                 tracing::info!("{now}");
             }
-            said = now;
+            (said, quiet) = (most, 0);
         }
     }
 }
@@ -279,14 +409,17 @@ fn wanted(value: Option<&str>) -> u32 {
     }
 }
 
-/// What the pools of [`WITH`] take more for so many places at the most, by the bytes of their entries and the four beside each: worked out, not seen.
+/// What the pools of [`WITH`], and the table of models, take more for so many places at the most, by the bytes of their entries and the four beside each:
+/// worked out, not seen.
 fn beside_takes(places: u32) -> u64 {
     let more = |with: &With| match with.grows {
         Grows::To(most) => most,
         Grows::Each(_, each) => each * places,
+        Grows::Over { had, most } => if places == 0 { 0 } else { most - had },
         Grows::Stays => 0,
     };
-    WITH.iter().map(|with| u64::from(more(with)) * u64::from(with.bytes + 4)).sum()
+    let models: u32 = WITH.iter().filter(|with| SHARE.iter().any(|(which, _)| *which == with.which)).map(more).sum();
+    u64::from(models * SHARED_BYTES) + WITH.iter().map(|with| u64::from(more(with)) * u64::from(with.bytes + 4)).sum::<u64>()
 }
 
 /// What the heap gets more for so many places.
@@ -332,6 +465,7 @@ pub fn install(blake3_hex: &str, base: usize) {
     match unsafe { leonida_loader::replace(base + ASKED.0, &BEGINS, asked as *const () as usize) } {
         Ok(()) => {
             tracing::info!("{}", begins(places));
+            leonida_loader::rooms_from(seen);
             if let Err(e) = std::thread::Builder::new().name("leonida-crowd-room".into()).spawn(move || watch(base)) {
                 tracing::warn!("crowd: how full the pools get is not said: {e}");
             }
@@ -354,11 +488,11 @@ mod tests {
 
     #[test]
     fn the_heap_grows_with_the_tables_or_neither_does() {
-        assert_eq!((more(PLACES), more(1)), (80 << 20, 6 << 20));
-        assert_eq!(larger(HEAP_IS, more(PLACES)), Some([0x1520_0000, 0x2a40_0000]));
+        assert_eq!((more(PLACES), more(1)), (100 << 20, 12 << 20));
+        assert_eq!(larger(HEAP_IS, more(PLACES)), Some([0x1660_0000, 0x2b80_0000]));
         // (The first of the pools gets as many whatever is wanted: that is not a matter of places.)
         assert_eq!(beside_takes(0), 1_100 * 3_988);
-        assert_eq!(beside_takes(300) - beside_takes(0), 300 * (8 * 7_716 + 72 * 116 + 16 * 1_540));
+        assert_eq!(beside_takes(300) - beside_takes(0), 300 * (8 * 7_716 + 72 * 116 + 16 * 1_540 + 16 * 3_044 + 2 * 2_068) + 600 * (212 + 11) + 130_000 * 52);
         assert!((1..=MOST).all(|places| more(places) >= u64::from(places) * EACH + beside_takes(places)));
         assert_eq!(larger([HEAP_IS[1]; 2], PAGE), Some([0x2560_0000; 2]));
         assert_eq!(larger([HEAP_IS[0], 0], PAGE), None);
@@ -391,11 +525,11 @@ mod tests {
         // SAFETY: a table of our own, whose entries stay where they are: there was room for all of them.
         let ours = |which| unsafe { answer(all.as_ptr(), 1, which, 1, asks_for(Some("0"), true).unwrap(), |_, _, _| ()) };
         assert!(TABLES.iter().all(|table| ours(*table) == 150), "the title's own");
-        assert_eq!(WITH.each_ref().map(|with| ours(with.which)), [1_100, 550, 550, 550, 550, 550, 550, 550, 550]);
+        assert_eq!(WITH.each_ref().map(|with| ours(with.which)), std::array::from_fn(|n| if n == 0 { 1_100 } else { 550 }));
         // It lies in the same heap, which gets what it takes, in whole pages.
         assert_eq!((more(0), larger(HEAP_IS, more(0))), (6 << 20, Some([0x1080_0000, 0x25a0_0000])));
         assert!(begins(0).ends_with("but for the pool with an entry for each of them, and its heap 6 MiB more"));
-        assert_eq!(begins(300), "crowd: 23 tables of the title's have 300 places at the least, and their heap 80 MiB more (LEONIDA_CROWD_ROOM)");
+        assert_eq!(begins(300), "crowd: 23 tables of the title's have 300 places at the least, and their heap 100 MiB more (LEONIDA_CROWD_ROOM)");
     }
 
     /// The title's own number for the table and for the pool may be any.
@@ -412,6 +546,13 @@ mod tests {
                 // 700 vehicles, and as many people as have a place.
                 Grows::To(most) => assert!(most > 700 + MOST && most < 0xffff),
                 Grows::Each(table, each) => assert!(TABLES.contains(&table) && each * MOST < 0x1_fffe / 2, "{table:#x}"),
+                Grows::Over { had, most } => {
+                    assert_eq!([had, most, most + 1].map(|many| beside(with.grows, many, 300, |_| 150)), [most, most, most + 1], "{:#x}", with.which);
+                    assert_eq!(beside(with.grows, had, 0, |_| 150), had, "with the title's own tables");
+                    // (A piece is named by its number and one.)
+                    let bits = if with.which == PIECES.0 { 18 } else { 17 };
+                    assert!(most < (1 << bits) - 2, "{:#x}: a place's number has {bits} bits", with.which);
+                }
                 Grows::Stays => assert_eq!(beside(with.grows, 400, 300, |_| 150), 400, "{:#x}", with.which),
             }
         }
@@ -466,10 +607,17 @@ mod tests {
             (0x57e_2750, 0x98),
             (0x5ad_86c0, 0x7c),
             (0x5ad_a360, 0x98),
-            (0x5b6_43c0, 0x7c),
             (0x5b7_a350, 0x98),
+            (0x5b6_43c0, 0x7c),
             (0x5a6_80a0, 0x98),
             (0x5ab_b920, 0x80),
+            (0x5ab_bca0, 0x80),
+            (0x5ab_bd20, 0x80),
+            (0x5ab_bda0, 0x80),
+            (0x5ab_ba20, 0x80),
+            (0x5ab_be20, 0x80),
+            (0x1d4_b870, 0x5f),
+            (0x5b1_3b00, 0x7f),
         ]) {
             let makes = code(maker, len);
             assert!(calls(&makes).contains(&(ASKED.0 as u64)), "+{maker:#x}");
@@ -509,19 +657,160 @@ mod tests {
         assert_eq!([0, 372, 990, 991, 1_100].map(|taken| at_once(taken, 0, 1_100)), [false, false, false, true, true]);
         assert_eq!([992, 1_002, 1_003, 1_100].map(|taken| at_once(taken, 991, 1_100)), [false, false, true, true]);
         assert!(at_once(991, 990, 1_100) && !at_once(0, 0, 0));
+        assert!(!at_once(4, 0, 5) && at_once(5, 4, 5) && !at_once(99, 0, 110) && at_once(100, 99, 110), "small ones, too");
+    }
+
+    #[test]
+    fn the_table_of_models_is_read_where_it_is() {
+        let table = [0u32, 0, 8, 60_000, 48_969, 0];
+        assert_eq!(taken_shared(table.as_ptr() as usize), Some((48_969, 60_000)));
+        let others = [[0, 0, 8, 0, 0, 0], [0, 0, 8, 60_000, 60_001, 0u32]];
+        assert_eq!(others.map(|table| taken_shared(table.as_ptr() as usize)), [None; 2], "not made yet, or something else");
+        assert_eq!(taken_shared(16), None, "nothing is there");
+    }
+
+    /// Nobody gives one of the six pools more places here without as many more in the table: it has 135 more than at least these six have together.
+    #[test]
+    fn the_table_of_models_has_room_for_what_is_in_its_pools() {
+        assert_eq!((SHARE.iter().map(|(_, many)| many).sum::<u32>(), SHARED.1), (59_865, 60_000));
+        // What the six get, and the table, where the title says so much.
+        let told = |said: &[(u32, u32)], wanted: u32| {
+            let mut entries: Vec<Entry> = Vec::with_capacity(said.len());
+            for &(which, many) in said {
+                let next = entries.last().map_or(std::ptr::null(), |last| &raw const *last);
+                entries.push(Entry { which, many, next });
+            }
+            let all = [&raw const *entries.last().unwrap()];
+            // SAFETY: a table of our own, whose entries stay where they are: there was room for all of them.
+            let ours = |which| unsafe { answer(all.as_ptr(), 1, which, 1, wanted, |_, _, _| ()) };
+            (SHARE.map(|(which, _)| ours(which)), ours(SHARED.0))
+        };
+        let own: Vec<_> = SHARE.into_iter().chain([SHARED]).collect();
+        for wanted in 0..=MOST {
+            let (pools, table) = told(&own, wanted);
+            let all = pools.iter().sum::<u32>();
+            assert!((59_865..=table).contains(&all), "{all} places in the pools, {table} in the table: give it as many more");
+            assert_eq!((pools[3], table), if wanted == 0 { (900, 60_000) } else { (1_500, 60_600) });
+        }
+        // Who plays has given the weapons more, or the table, or both; or another pool.
+        let given = |weapons, table, wanted| {
+            let mut said = own.clone();
+            (said[3].1, said[6].1) = (weapons, table);
+            let (pools, table) = told(&said, wanted);
+            (pools[3], table)
+        };
+        assert_eq!([given(1_200, 70_000, PLACES), given(2_000, 70_000, PLACES), given(900, 70_000, PLACES)], [(1_500, 70_300), (2_000, 70_000), (1_500, 70_600)]);
+        assert_eq!(given(2_000, 60_000, PLACES), (2_000, 60_965), "no fewer than are in the pools");
+        assert_eq!(given(2_000, 60_000, 0), (2_000, 60_000), "what the title says stays, fewer or not");
+        let mut said = own.clone();
+        said[0].1 = 70_000;
+        assert_eq!(told(&said, PLACES).1, 75_465, "the title is asked for each of the six");
+        assert_eq!(told(&own[..6], PLACES).1, 1, "nothing is said of the table");
+        let (pools, table) = told(&[&own[..3], &own[4..]].concat(), PLACES);
+        assert_eq!((pools[3], table), (1, 60_000), "nothing is said of the weapons");
+        assert!(SHARE.iter().all(|(which, _)| WITH.iter().any(|with| with.which == *which)), "all six are looked at");
+        // What the title's own code says: the table's number, and that it is made where we look.
+        let Some(file) = leonida_core::title_code::player_copy() else { return };
+        let code = |at: usize, len: usize| {
+            let bytes = leonida_core::title_code::in_file(&file, at, len).expect("in the file");
+            Decoder::with_ip(64, bytes, at as u64, DecoderOptions::NONE).into_iter().collect::<Vec<_>>()
+        };
+        let asks = code(0x96_2df0, 31);
+        assert!(asks.iter().any(|i| i.op0_register() == Register::R8D && i.op1_kind() == OpKind::Immediate32 && i.immediate32() == SHARED.0));
+        assert_eq!(asks.last().map(|i| (i.flow_control(), i.near_branch64())), Some((FlowControl::UnconditionalBranch, ASKED.0 as u64)));
+        let makes = code(0x1d2_7ff5, 12);
+        assert_eq!((makes[0].near_branch64(), makes[1].mnemonic(), makes[1].ip_rel_memory_address()), (0x96_2df0, Mnemonic::Lea, SHARED_AT as u64));
+        // And where it stops itself with none left: in any of three pools, two ways there from each, and in the table.
+        assert_eq!([0x524_8f91, 0x267_7612].map(|at| code(at, 1)[0].mnemonic()), [Mnemonic::Int3; 2]);
+        let mut from = std::collections::BTreeMap::new();
+        let mut pool = 0;
+        for i in code(0x524_8d70, 0x221) {
+            if i.is_ip_rel_memory_operand() && i.op0_register() == Register::RCX && i.mnemonic() == Mnemonic::Mov {
+                pool = i.ip_rel_memory_address() as usize;
+            }
+            if i.flow_control() == FlowControl::ConditionalBranch && i.near_branch64() == 0x524_8f91 {
+                *from.entry(pool).or_insert(0) += 1;
+            }
+        }
+        assert!(from.into_iter().eq([WITH[8].pool, WITH[12].pool, WITH[13].pool].map(|pool| (pool, 2))), "these three, which are looked at");
+        // The other three have a stop each, and no other pool leads there.
+        for (from, stop, n) in [(0x183_10f2, 0x183_130c, 9), (0x32e_4b06, 0x32e_4e04, 10), (0x377_ccbf, 0x377_ce77, 11)] {
+            let takes = code(from, stop + 1 - from);
+            assert_eq!((takes[0].ip_rel_memory_address(), takes.last().unwrap().mnemonic()), (WITH[n].pool as u64, Mnemonic::Int3), "+{stop:#x}");
+            let there = takes.iter().filter(|i| i.flow_control() == FlowControl::ConditionalBranch && i.near_branch64() == stop as u64).count();
+            assert_eq!(there, 2, "+{stop:#x}");
+        }
+    }
+
+    /// Report 621: how many places the pool of pieces gets, and where the title stops itself. (That it gives 70,000 itself, or 104,000, is what it said in
+    /// games with the one console's settings and the other's: its code does not have these numbers, and nothing here checks them.) With the player's copy;
+    /// skipped without.
+    #[test]
+    fn the_lists_of_files_have_room_for_more_pieces() {
+        for many in [PIECES.1, 104_000] {
+            let entry = Entry { which: PIECES.0, many, next: std::ptr::null() };
+            let all = [&raw const entry];
+            // SAFETY: a table of our own.
+            let ours = |wanted| unsafe { answer(all.as_ptr(), 1, PIECES.0, 1, wanted, |_, _, _| ()) };
+            assert_eq!((ours(PLACES), ours(0)), (200_000, many));
+        }
+        let Some(file) = leonida_core::title_code::player_copy() else { return };
+        let code = |at: usize, len: usize| {
+            let bytes = leonida_core::title_code::in_file(&file, at, len).expect("in the file");
+            Decoder::with_ip(64, bytes, at as u64, DecoderOptions::NONE).into_iter().collect::<Vec<_>>()
+        };
+        // Each of the two pools has its stop, and two ways there: no place left, and no pool.
+        for (from, stop, with) in [(0x3e4_2ca1, 0x3e4_2d40, &WITH[14]), (0x3e4_29d6, 0x3e4_2a8d, &WITH[15])] {
+            let takes = code(from, stop + 1 - from);
+            assert_eq!((takes[0].ip_rel_memory_address(), takes.last().unwrap().mnemonic()), (with.pool as u64, Mnemonic::Int3), "+{stop:#x}");
+            let there = takes.iter().filter(|i| i.flow_control() == FlowControl::ConditionalBranch && i.near_branch64() == stop as u64).count();
+            assert_eq!(there, 2, "+{stop:#x}");
+        }
+        // The bits a piece's number has where a list keeps its first. (Those of the numbers in the pieces, and what reads any of them: by reading alone.)
+        let keeps = &code(0x3e4_2c43, 5)[0];
+        assert_eq!((keeps.mnemonic(), keeps.immediate32()), (Mnemonic::And, (1 << 18) - 1));
+        const { assert!(PIECES.2 < (1 << 18) - 1) };
     }
 
     #[test]
     fn the_log_says_how_full_each_pool_was() {
-        assert_eq!(line([0; WITH.len()], [[0; 2]; WITH.len()]), None);
+        let none = [0; WITH.len()];
+        assert_eq!(line(none, none, [[0; 2]; WITH.len()], [0; 2]), None);
         // (The first is not asked for in the Native engine, which has a line of its own for it.)
-        let (mut taken, mut given) = ([0; WITH.len()], [[0; 2]; WITH.len()]);
+        let (mut taken, mut given) = (none, [[0; 2]; WITH.len()]);
         (taken[1], given[1]) = (312, [1_600, 400]);
         (taken[2], given[2]) = (3_600, [15_200, 4_400]);
-        let two = line(taken, given).unwrap();
-        assert_eq!(two, "crowd: places seen taken so far in the pools that go with the tables, at one look a second; two and more for each vehicle: at most 312 of 1600 (the title's: 400); 24 and more for each person: at most 3600 of 15200 (the title's: 4400)");
+        let two = line(taken, none, given, [0; 2]).unwrap();
+        assert_eq!(line(taken, none, given, [45_044, 60_000]), Some(two.clone() + "; the table of all models: at most 45044 of 60000"));
+        assert_eq!(two, "crowd: places seen taken so far in the title's pools, at one look a second; two and more for each vehicle: at most 312 of 1600 (the title's: 400); 24 and more for each person: at most 3600 of 15200 (the title's: 4400)");
         taken[0] = 372;
-        assert!(line(taken, [[1_100, 550]; WITH.len()]).unwrap().contains("one for each vehicle and person: at most 372 of 1100 (the title's: 550)"));
+        let all = line(taken, [4; WITH.len()], [[1_100, 550]; WITH.len()], [0; 2]).unwrap();
+        assert!(all.contains("one for each vehicle and person: at most 372 of 1100 (the title's: 550)"));
+        // What is taken now of the two that are last, and of no other.
+        assert!(WITH[FILES..].iter().map(|with| with.which).eq([PIECES.0, 0x7dba_9e3a]));
+        assert_eq!(all.matches("4 at the last look, at most 0 of 1100").count(), 2, "{all}");
+        assert_eq!(all.matches("at the last look").count(), 2, "{all}");
+    }
+
+    #[test]
+    fn the_log_has_a_line_when_more_was_taken_and_now_and_then_without() {
+        let [less, more] = ["less", "more"].map(|of| Some(of.to_string()));
+        assert!(due(&less, &None, 1) && due(&more, &less, 1));
+        assert!(!due(&less, &less, QUIET - 1) && due(&less, &less, QUIET));
+        assert!(!due(&None, &None, QUIET), "nothing was asked for yet");
+    }
+
+    /// (No other test writes what this one does.)
+    #[test]
+    fn a_crash_report_says_what_was_seen_up_to_then() {
+        assert_eq!(seen(), None, "nothing was asked for yet");
+        let last = WITH.len() - 1;
+        for (of, says) in [(&GIVEN[last][0], 7), (&GIVEN[last][1], 5), (&SEEN_SHARED[0], 48_969), (&SEEN_SHARED[1], 60_000)] {
+            of.store(says, Relaxed);
+        }
+        assert!(note(last, 3) && !note(last, 2));
+        let says = seen().unwrap();
+        assert!(says.ends_with("a second; lists of files: 2 at the last look, at most 3 of 7 (the title's: 5); the table of all models: at most 48969 of 60000"), "{says}");
     }
 
     #[test]
@@ -541,7 +830,8 @@ mod tests {
         let pool = entry(0x8d97_a242, 400, &raw const vehicles);
         let smallest = entry(0x3b8a_bd91, 150, &raw const pool);
         let asked_to_do = entry(0xc1c1_ee50, 1_000, &raw const smallest);
-        let looked_at = entry(0xdffc_5283, 2_000, &raw const asked_to_do);
+        let done = entry(0xdffc_5283, 2_000, &raw const asked_to_do);
+        let looked_at = entry(0x2870_a6d4, 390, &raw const done);
         let all = [&raw const looked_at];
         let given = std::cell::Cell::new(None);
         // SAFETY: a table of our own.
@@ -550,7 +840,9 @@ mod tests {
         assert_eq!((ours(0x8d97_a242, 1), given.take()), (1_600, Some((1, 1_600, 400))));
         assert_eq!(ours(0x8d97_a242, 1_600), 1_600, "asked for again with the first answer");
         assert_eq!((ours(0xc1c1_ee50, 1), given.take()), (1_000 + 150 * 16, Some((3, 3_400, 1_000))), "with the table that had 150, not that with 120");
-        assert_eq!((ours(0xdffc_5283, 1), given.take()), (2_000, Some((4, 2_000, 2_000))), "it stays, and the log knows it");
+        assert_eq!((ours(0xdffc_5283, 1), given.take()), (4_400, Some((4, 4_400, 2_000))));
+        assert_eq!(ours(0xdffc_5283, 4_400), 4_400, "asked for again with the first answer");
+        assert_eq!((ours(0x2870_a6d4, 1), given.take()), (390, Some((6, 390, 390))), "it stays, and the log knows it");
         assert_eq!((ours(0x37e6_2f4d, 550), ours(0x3cf9_c7e1, 1), ours(0x3cf9_c7e1, 9)), (550, 1, 9), "what the title does not say stays");
         // The title's own code, on the same table.
         use leonida_core::title_code::{in_file, player_copy};

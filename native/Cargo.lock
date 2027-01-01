@@ -476,6 +476,7 @@ name = "leonida-native-recipes"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "leonida-packed",
  "tracing",
  "windows",
 ]
@@ -496,6 +497,7 @@ dependencies = [
 name = "leonida-native-sound"
 version = "0.1.0"
 dependencies = [
+ "leonida-core",
  "leonida-native-formats",
  "leonida-native-loader",
  "leonida-native-opus",
@@ -503,6 +505,7 @@ dependencies = [
  "tracing",
  "windows",
  "windows-core",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -528,6 +531,14 @@ dependencies = [
  "leonida-native-online",
  "tracing",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "leonida-packed"
+version = "2.2.7"
+dependencies = [
+ "blake3",
+ "brotli-decompressor",
 ]
 
 [[package]]

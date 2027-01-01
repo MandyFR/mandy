@@ -3,12 +3,13 @@
 //! The title makes five textures finer in a frame at the most, a number for the console: a card with memory to spare
 //! stays on coarse ones for seconds behind a turn or a load. While there is room the cap goes up to 10, on a card of
 //! 16 GB to 20, and back to the title's as soon as there is none ([`step`]). The player's own number, in F1 or in the
-//! launcher, stands above it.
+//! launcher, stands above it. Off in a benchmark, unless the variable asks for it ([`enabled`]).
 //!
 //! What a burst of them costs in one frame is bounded apart (`LEONIDA_MIPS_PACED`, `leonida_gpu` `mips/pace.rs`).
 //!
 //! The steps are after a GPL-3.0-or-later port (docs/credits.md).
 
+use std::ffi::OsStr;
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
 
@@ -37,7 +38,20 @@ fn step(was: u32, card: u64, room: Option<(u64, u64)>) -> u32 {
 
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_TEX_UPGRADES_BY_ROOM"))
+    *ON.get_or_init(|| {
+        let benchmark = std::env::var_os("LEONIDA_BENCHMARK_DLL").is_some();
+        let on = enabled(benchmark, std::env::var_os("LEONIDA_TEX_UPGRADES_BY_ROOM").as_deref());
+        if benchmark && !on {
+            tracing::info!("settings: the texture upgrades a frame do not go by the card's free memory in this benchmark (LEONIDA_TEX_UPGRADES_BY_ROOM)");
+        }
+        on
+    })
+}
+
+/// What the variable's `value` comes to. A benchmark's passes are to run with one number: there, unset or empty is off.
+/// A value reads as anywhere else: an off word is off, an on word is on, and so is an unknown one, with a warning.
+fn enabled(benchmark: bool, value: Option<&OsStr>) -> bool {
+    (!benchmark && value.is_none_or(|v| v.to_string_lossy().trim().is_empty())) || leonida_core::switch::value_on("LEONIDA_TEX_UPGRADES_BY_ROOM", value)
 }
 
 /// Every frame, where changes are given to the title ([`super::asking`]): the cap that goes with the card's memory, as
@@ -109,6 +123,14 @@ mod tests {
         assert_eq!([69, 71, 85].map(|p| at(20, 16376, p)), [20, 10, 0]);
         assert_eq!(step(20, 16376, None), 0);
         assert_eq!(step(20, 16376, Some((0, 0))), 0);
+    }
+
+    #[test]
+    fn off_in_a_benchmark_unless_asked_for() {
+        let values = [None, Some(""), Some("1"), Some("0")];
+        let at = |benchmark| values.map(|v| enabled(benchmark, v.map(OsStr::new)));
+        assert_eq!(at(false), [true, true, true, false]);
+        assert_eq!(at(true), [false, false, true, false]);
     }
 
     #[test]

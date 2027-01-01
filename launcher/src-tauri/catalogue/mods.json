@@ -6,7 +6,7 @@
       "name": "VISE",
       "author": "letilav0",
       "kind": "menu",
-      "version": "v1.2.2",
+      "version": "v1.2.5",
       "repo": "https://github.com/letilav0/VISE",
       "licence": "MIT",
       "pitch": {
@@ -30,6 +30,7 @@
         "Insert",
         "F4"
       ],
+      "tried": "2.2.8",
       "needs": [],
       "settings": [
         {
@@ -39,10 +40,10 @@
       ],
       "assets": [
         {
-          "name": "VISE-Runner-Bundle-1.2.2-windows-x64.zip",
-          "url": "https://github.com/letilav0/VISE/releases/download/v1.2.2/VISE-Runner-Bundle-1.2.2-windows-x64.zip",
-          "size": 19569618,
-          "sha256": "06f92c6684e45f3eb51930889db33a2e8033fbecb0dd18bd5c2ab4086c249cdd",
+          "name": "VISE-Runner-Bundle-1.2.5-windows-x64.zip",
+          "url": "https://github.com/letilav0/VISE/releases/download/v1.2.5/VISE-Runner-Bundle-1.2.5-windows-x64.zip",
+          "size": 20660367,
+          "sha256": "060867d6dd20eacb64e6b5ac77b8efaa1f78482935c7a5521ff3dd65cc79ad53",
           "files": [
             {
               "from": "vise_core.dll",
@@ -73,6 +74,10 @@
               "to": "vise/plugins/vise-vfs.asi"
             },
             {
+              "from": "plugins/vise_table_merge.dll",
+              "to": "vise/plugins/vise_table_merge.dll"
+            },
+            {
               "from": "plugins/locales/",
               "to": "vise/plugins/locales/"
             },
@@ -97,7 +102,7 @@
       "name": "ViceHook",
       "author": "0x000NULL",
       "kind": "menu",
-      "version": "v0.31.0",
+      "version": "v0.39.0",
       "repo": "https://github.com/0x000NULL/vicehook",
       "licence": "MIT",
       "pitch": {
@@ -118,14 +123,14 @@
       },
       "key": "F4",
       "keys": ["F4", "Insert"],
-      "tried": "2.2.0",
+      "tried": "2.2.8",
       "needs": [],
       "assets": [
         {
-          "name": "ViceHook-0.31.0-windows-x64.zip",
-          "url": "https://github.com/0x000NULL/vicehook/releases/download/v0.31.0/ViceHook-0.31.0-windows-x64.zip",
-          "size": 16602907,
-          "sha256": "f28c4b142b94ff1127463a40ebeed7840bb9ad4f5985aed4bb51d05098b0f367",
+          "name": "ViceHook-0.39.0-windows-x64.zip",
+          "url": "https://github.com/0x000NULL/vicehook/releases/download/v0.39.0/ViceHook-0.39.0-windows-x64.zip",
+          "size": 25368798,
+          "sha256": "1c322784289e9fc24600fcab7280ac341d2c7e4a4065412f10748af4b399379f",
           "files": [
             { "from": "ViceHook.dll", "to": "ViceHook.dll" },
             { "from": "ViceMenu.asi", "to": "ViceMenu.asi" },
@@ -282,8 +287,7 @@
       "name": "First-person drive camera",
       "author": "reqlay",
       "kind": "camera",
-      "version": "v0.5.0",
-      "latest": "v0.6.3",
+      "version": "v0.6.3",
       "repo": "https://github.com/reqlay/fp-drivecam",
       "licence": "MIT",
       "pitch": {
@@ -302,13 +306,14 @@
         "pt": "Ative primeiro a primeira pessoa do Mandy no F1: este mod a faz mexer com a estrada, nas curvas, nos solavancos, ao frear ou ao cair. Sem ela, ele não faz nada. Uma única DLL na pasta de mods.",
         "ru": "Сначала включите в F1 вид от первого лица Mandy: этот мод заставляет его двигаться вместе с дорогой — в поворотах, на ухабах, при торможении и приземлении. Без него мод ничего не делает. Одна DLL в папке модов."
       },
+      "tried": "2.2.8",
       "needs": [],
       "assets": [
         {
           "name": "fp_drivecam.dll",
-          "url": "https://github.com/reqlay/fp-drivecam/releases/download/v0.5.0/fp_drivecam.dll",
-          "size": 289792,
-          "sha256": "ae9355ed5bb513b0d2e91da0c86a716e4e146d548f3ecee90f22b66f30a06efc",
+          "url": "https://github.com/reqlay/fp-drivecam/releases/download/v0.6.3/fp_drivecam.dll",
+          "size": 338432,
+          "sha256": "cf7395202cf005eb28953e67298e04211b70c992219dc92201e2110ff3b61c6c",
           "to": "fp_drivecam.dll"
         }
       ]
@@ -394,8 +399,7 @@
       "name": "ViceNativeELS",
       "author": "paulohenriquekavasouza",
       "kind": "driving",
-      "version": "v1.0.0",
-      "latest": "v1.1.1",
+      "version": "v1.1.1",
       "repo": "https://github.com/paulohenriquekavasouza/vicenativeels",
       "licence": "MIT",
       "pitch": {
@@ -416,13 +420,14 @@
       },
       "key": "J, K, L, I, U, O, Y",
       "keys": ["J", "K", "L", "I", "U", "O", "Y"],
+      "tried": "2.2.8",
       "needs": ["ViceHook.dll"],
       "assets": [
         {
           "name": "ViceNativeELS.asi",
-          "url": "https://github.com/paulohenriquekavasouza/vicenativeels/releases/download/v1.0.0/ViceNativeELS.asi",
-          "size": 156160,
-          "sha256": "c373ebbe2e6dabb948420f58cd62323c28aa3271d70e84cad966a6e14004e00d",
+          "url": "https://github.com/paulohenriquekavasouza/vicenativeels/releases/download/v1.1.1/ViceNativeELS.asi",
+          "size": 161280,
+          "sha256": "5eb87b7be001c037c48680148925558a689dc0790387247f2add0e087b5db9ed",
           "to": "ViceNativeELS.asi"
         }
       ]
@@ -475,8 +480,7 @@
       "name": "Persistent Bodyguards",
       "author": "affifuddin-hazam",
       "kind": "world",
-      "version": "v1.0.2",
-      "latest": "v1.2.0",
+      "version": "v1.2.0",
       "repo": "https://github.com/affifuddin-hazam/persistent-bodyguard",
       "licence": "GPL-3.0",
       "pitch": {
@@ -488,25 +492,26 @@
         "ru": "Телохранители, которые идут за вами и защищают"
       },
       "description": {
-        "en": "Bodyguards that follow you, fight for you and stay with you between areas. F9 opens their menu (F3 is Mandy's performance panel; if you had them already, it stays on F3: change it in PersistentBodyguards.ini). Aim at a guard, and T, G, Y and H give orders. A plugin for ViceHook.",
-        "fr": "Des gardes du corps qui te suivent, se battent pour toi et restent avec toi d’une zone à l’autre. F9 ouvre leur menu (F3 est le panneau de performances de Mandy ; si tu les avais déjà, il reste sur F3 : change-la dans PersistentBodyguards.ini). Vise un garde : T, G, Y et H lui donnent des ordres. Un plugin pour ViceHook.",
-        "de": "Leibwächter, die Ihnen folgen, für Sie kämpfen und zwischen Gebieten bei Ihnen bleiben. F9 öffnet ihr Menü (F3 ist Mandys Leistungsanzeige; hatten Sie die Mod schon, bleibt es bei F3: Ändern Sie das in PersistentBodyguards.ini). Zielen Sie auf einen Leibwächter, geben T, G, Y und H Befehle. Ein Plugin für ViceHook.",
-        "es": "Guardaespaldas que te siguen, luchan por ti y se quedan contigo entre zonas. F9 abre su menú (F3 es el panel de rendimiento de Mandy; si ya los tenías, sigue en F3: cámbiala en PersistentBodyguards.ini). Apunta a un guardaespaldas y T, G, Y y H le dan órdenes. Un plugin para ViceHook.",
-        "pt": "Guarda-costas que seguem você, lutam por você e ficam com você entre áreas. F9 abre o menu deles (F3 é o painel de desempenho do Mandy; se você já os tinha, continua no F3: mude em PersistentBodyguards.ini). Mire num guarda-costas, e T, G, Y e H dão ordens a ele. Um plugin para o ViceHook.",
-        "ru": "Телохранители, которые следуют за вами, сражаются за вас и остаются рядом при переходе между районами. Меню открывается по F9 (F3 — панель производительности Mandy; если мод уже был у вас, останется F3: смените её в PersistentBodyguards.ini). Наведите прицел на телохранителя: T, G, Y и H отдают приказы. Плагин для ViceHook."
+        "en": "Bodyguards that follow you, fight for you and stay with you between areas. F9 opens their menu (F3 is Mandy's performance panel; if you had them already, it stays on F3: change it in PersistentBodyguards.ini). Aim at a guard, and T, G, Y and H give orders. Aim at somebody else: O marks them, U sends the guards after them. Aim at a car, and a guard can bring it to you or drive you. A plugin for ViceHook.",
+        "fr": "Des gardes du corps qui te suivent, se battent pour toi et restent avec toi d’une zone à l’autre. F9 ouvre leur menu (F3 est le panneau de performances de Mandy ; si tu les avais déjà, il reste sur F3 : change-la dans PersistentBodyguards.ini). Vise un garde : T, G, Y et H lui donnent des ordres. Vise quelqu’un d’autre : O le marque, U envoie les gardes sur lui. Vise une voiture : un garde peut te l’amener ou te conduire. Un plugin pour ViceHook.",
+        "de": "Leibwächter, die Ihnen folgen, für Sie kämpfen und zwischen Gebieten bei Ihnen bleiben. F9 öffnet ihr Menü (F3 ist Mandys Leistungsanzeige; hatten Sie die Mod schon, bleibt es bei F3: Ändern Sie das in PersistentBodyguards.ini). Zielen Sie auf einen Leibwächter, geben T, G, Y und H Befehle. Zielen Sie auf jemand anderen: O markiert ihn, U schickt die Leibwächter los. Zielen Sie auf ein Auto, kann ein Leibwächter es Ihnen bringen oder Sie fahren. Ein Plugin für ViceHook.",
+        "es": "Guardaespaldas que te siguen, luchan por ti y se quedan contigo entre zonas. F9 abre su menú (F3 es el panel de rendimiento de Mandy; si ya los tenías, sigue en F3: cámbiala en PersistentBodyguards.ini). Apunta a un guardaespaldas y T, G, Y y H le dan órdenes. Apunta a otra persona: O la marca, U manda a los guardaespaldas a por ella. Apunta a un coche y uno de ellos puede traértelo o llevarte. Un plugin para ViceHook.",
+        "pt": "Guarda-costas que seguem você, lutam por você e ficam com você entre áreas. F9 abre o menu deles (F3 é o painel de desempenho do Mandy; se você já os tinha, continua no F3: mude em PersistentBodyguards.ini). Mire num guarda-costas, e T, G, Y e H dão ordens a ele. Mire em outra pessoa: O a marca, U manda os guarda-costas atrás dela. Mire num carro, e um deles pode trazê-lo ou dirigir para você. Um plugin para o ViceHook.",
+        "ru": "Телохранители, которые следуют за вами, сражаются за вас и остаются рядом при переходе между районами. Меню открывается по F9 (F3 — панель производительности Mandy; если мод уже был у вас, останется F3: смените её в PersistentBodyguards.ini). Наведите прицел на телохранителя: T, G, Y и H отдают приказы. Прицельтесь в другого человека: O ставит на него метку, U посылает к нему телохранителей. Прицельтесь в машину, и телохранитель пригонит её или отвезёт вас. Плагин для ViceHook."
       },
       "key": "F9",
-      "keys": ["F9", "T", "G", "Y", "H"],
+      "keys": ["F9", "T", "G", "Y", "H", "U", "O"],
+      "tried": "2.2.8",
       "needs": ["ViceHook.dll"],
       "settings": [
         { "to": "PersistentBodyguards/PersistentBodyguards.ini", "text": "; Written by Mandy's launcher: F3 is the key of Mandy's performance panel.\nmenu = F9\n" }
       ],
       "assets": [
         {
-          "name": "PersistentBodyguard-v1.0.2.zip",
-          "url": "https://github.com/affifuddin-hazam/persistent-bodyguard/releases/download/v1.0.2/PersistentBodyguard-v1.0.2.zip",
-          "size": 973980,
-          "sha256": "48aa023dfa0616c81e50434a3be07076addce3c9ab5c260d0e6c7acd9d9df00f",
+          "name": "PersistentBodyguard-v1.2.0.zip",
+          "url": "https://github.com/affifuddin-hazam/persistent-bodyguard/releases/download/v1.2.0/PersistentBodyguard-v1.2.0.zip",
+          "size": 1997616,
+          "sha256": "5bc82d281dffc8772fba1da3d1b36dd1a5ad90b206fb1610dec508113c25e200",
           "files": [{ "from": "mods/", "to": "" }]
         }
       ]
@@ -516,8 +521,7 @@
       "name": "Spotify radio",
       "author": "c4k3ss",
       "kind": "sound",
-      "version": "v0.3.1",
-      "latest": "v0.3.3",
+      "version": "v0.3.5",
       "repo": "https://github.com/c4k3ss/GTA-VI-Spotify-Radio",
       "licence": "MIT",
       "pitch": {
@@ -543,9 +547,9 @@
       "assets": [
         {
           "name": "vi_radio.asi",
-          "url": "https://github.com/c4k3ss/GTA-VI-Spotify-Radio/releases/download/v0.3.1/vi_radio.asi",
-          "size": 699392,
-          "sha256": "1c8969abb3a1ef08da22320d33a4e056bec09a5c155efa9c75f58e0d8f872732",
+          "url": "https://github.com/c4k3ss/GTA-VI-Spotify-Radio/releases/download/v0.3.5/vi_radio.asi",
+          "size": 1206272,
+          "sha256": "d67ad040871cc89c125218a319880bcdfdcbf9b2325ad7434c2ce5cd9802b7a0",
           "to": "vi_radio.asi"
         }
       ]
@@ -630,7 +634,7 @@
       "author": "Kindeeer",
       "kind": "comfort",
       "version": "v1.0.0",
-      "latest": "v4.2.0",
+      "latest": "v6.0.0",
       "repo": "https://github.com/Kindeeer/local-achievements",
       "licence": "GPL-3.0",
       "pitch": {
@@ -670,33 +674,33 @@
       "name": "French Touch",
       "author": "frenchievi",
       "kind": "sound",
-      "version": "v0.3.0",
-      "latest": "v0.6.2",
+      "version": "v0.6.2",
       "repo": "https://github.com/frenchievi/french-touch",
       "licence": "GPL-3.0",
       "pitch": {
-        "en": "The first scene dubbed in French, by fans",
-        "fr": "La première scène doublée en français, par des fans",
-        "de": "Die erste Szene auf Französisch, von Fans gesprochen",
-        "es": "La primera escena doblada al francés, por fans",
-        "pt": "A primeira cena dublada em francês, por fãs",
-        "ru": "Первая сцена на французском, озвучка фанатов"
+        "en": "The first scenes dubbed in French, by fans",
+        "fr": "Les premières scènes doublées en français, par des fans",
+        "de": "Die ersten Szenen auf Französisch, von Fans gesprochen",
+        "es": "Las primeras escenas dobladas al francés, por fans",
+        "pt": "As primeiras cenas dubladas em francês, por fãs",
+        "ru": "Первые сцены на французском, озвучка фанатов"
       },
       "description": {
-        "en": "A French dub by fans, with its French subtitles. This version dubs the first scene, less than four minutes; the rest of the game stays in English. Start a new game to hear it. Nothing on disk is changed: it is mixed in as the game reads its own files.",
-        "fr": "Un doublage français fait par des fans, avec ses sous-titres. Cette version double la première scène, moins de quatre minutes ; le reste du jeu reste en anglais. Commence une nouvelle partie pour l’entendre. Rien n’est modifié sur le disque : il se glisse dans les fichiers du jeu au moment où il les lit.",
-        "de": "Eine französische Fan-Synchronisation mit französischen Untertiteln. Diese Version spricht die erste Szene, weniger als vier Minuten; der Rest des Spiels bleibt englisch. Zu hören in einem neuen Spiel. Auf der Festplatte wird nichts geändert: Sie wird eingemischt, während das Spiel seine eigenen Dateien liest.",
-        "es": "Un doblaje francés hecho por fans, con sus subtítulos en francés. Esta versión dobla la primera escena, menos de cuatro minutos; el resto del juego sigue en inglés. Empieza una partida nueva para oírlo. No se cambia nada en el disco: se mezcla mientras el juego lee sus propios archivos.",
-        "pt": "Uma dublagem francesa feita por fãs, com legendas em francês. Esta versão dubla a primeira cena, menos de quatro minutos; o resto do jogo continua em inglês. Comece um jogo novo para ouvir. Nada é alterado no disco: ela é misturada enquanto o jogo lê os próprios arquivos.",
-        "ru": "Французский фанатский дубляж с французскими субтитрами. В этой версии озвучена первая сцена, меньше четырёх минут; остальная игра остаётся на английском. Чтобы услышать его, начните новую игру. На диске ничего не меняется: озвучка подмешивается, когда игра читает свои файлы."
+        "en": "A French dub by fans, with its French subtitles. This version dubs the first scenes of the story, but for some lines; the rest of the game stays in English. Start a new game to hear it. Nothing on disk is changed: it is mixed in as the game reads its own files.",
+        "fr": "Un doublage français fait par des fans, avec ses sous-titres. Cette version double les premières scènes de l’histoire, sauf quelques répliques ; le reste du jeu reste en anglais. Commence une nouvelle partie pour l’entendre. Rien n’est modifié sur le disque : il se glisse dans les fichiers du jeu au moment où il les lit.",
+        "de": "Eine französische Fan-Synchronisation mit französischen Untertiteln. Diese Version spricht die ersten Szenen der Geschichte, bis auf einige Sätze; der Rest des Spiels bleibt englisch. Zu hören in einem neuen Spiel. Auf der Festplatte wird nichts geändert: Sie wird eingemischt, während das Spiel seine eigenen Dateien liest.",
+        "es": "Un doblaje francés hecho por fans, con sus subtítulos en francés. Esta versión dobla las primeras escenas de la historia, salvo algunas frases; el resto del juego sigue en inglés. Empieza una partida nueva para oírlo. No se cambia nada en el disco: se mezcla mientras el juego lee sus propios archivos.",
+        "pt": "Uma dublagem francesa feita por fãs, com legendas em francês. Esta versão dubla as primeiras cenas da história, menos algumas falas; o resto do jogo continua em inglês. Comece um jogo novo para ouvir. Nada é alterado no disco: ela é misturada enquanto o jogo lê os próprios arquivos.",
+        "ru": "Французский фанатский дубляж с французскими субтитрами. В этой версии озвучены первые сцены истории, кроме нескольких реплик; остальная игра остаётся на английском. Чтобы услышать его, начните новую игру. На диске ничего не меняется: озвучка подмешивается, когда игра читает свои файлы."
       },
+      "tried": "2.2.8",
       "needs": [],
       "assets": [
         {
-          "name": "french-touch-0.3.0.zip",
-          "url": "https://github.com/frenchievi/french-touch/releases/download/v0.3.0/french-touch-0.3.0.zip",
-          "size": 3691769,
-          "sha256": "ba39da16d362340ab3edfaf0282303c3b095d2b96b6a7c8f0cbc7548dfc27d47",
+          "name": "french-touch-0.6.2.zip",
+          "url": "https://github.com/frenchievi/french-touch/releases/download/v0.6.2/french-touch-0.6.2.zip",
+          "size": 13769535,
+          "sha256": "85ed422870ae23513027c325540f8b9de6ddbf3dc3ed8dbf1053ea9059b65ff4",
           "files": [{ "from": "mods/", "to": "" }]
         }
       ]
@@ -744,7 +748,7 @@
       "name": "Garage",
       "author": "0x000NULL",
       "kind": "driving",
-      "version": "v0.31.0",
+      "version": "v0.39.0",
       "repo": "https://github.com/0x000NULL/vicehook",
       "licence": "MIT",
       "pitch": {
@@ -765,14 +769,14 @@
       },
       "key": "F11",
       "keys": ["F11"],
-      "tried": "2.2.0",
+      "tried": "2.2.8",
       "needs": ["ViceHook.dll", "ViceMenu.asi"],
       "assets": [
         {
           "name": "garage-1.2.0.zip",
-          "url": "https://github.com/0x000NULL/vicehook/releases/download/v0.31.0/garage-1.2.0.zip",
+          "url": "https://github.com/0x000NULL/vicehook/releases/download/v0.39.0/garage-1.2.0.zip",
           "size": 9315,
-          "sha256": "8c810c01901d716ac26b7254f3e61049bde9d92ab59d8747fe49d3fd74af710a",
+          "sha256": "366f06fd9491aac60ce67fe7ded6d5d5f48ea3a24ad47eef26c19173aaced7e2",
           "files": [{ "from": "scripts/garage/", "to": "scripts/garage/" }]
         }
       ]
@@ -818,7 +822,7 @@
       "name": "VI-CopBlips",
       "author": "IkBrian",
       "kind": "driving",
-      "version": "v1.1.0",
+      "version": "v1.3.0",
       "repo": "https://github.com/IkBrian/VI-CopBlips",
       "licence": "MIT",
       "pitch": {
@@ -830,20 +834,20 @@
         "ru": "Полиция рядом с вами на мини-карте"
       },
       "description": {
-        "en": "Shows the police near you on the minimap: dots that flash red and blue, with a bigger one for a patrol car. A plugin for ViceHook, with nothing to set.",
-        "fr": "Montre la police proche de toi sur la mini-carte : des points qui clignotent en rouge et bleu, un plus gros pour une voiture de patrouille. Un plugin pour ViceHook, sans rien à régler.",
-        "de": "Zeigt die Polizei in Ihrer Nähe auf der Minikarte: Punkte, die rot und blau blinken, ein größerer für einen Streifenwagen. Ein Plugin für ViceHook, ohne Einstellungen.",
-        "es": "Muestra en el minimapa a la policía que tienes cerca: puntos que parpadean en rojo y azul, uno más grande para un coche patrulla. Un plugin para ViceHook, sin nada que ajustar.",
-        "pt": "Mostra no minimapa a polícia perto de você: pontos que piscam em vermelho e azul, um maior para uma viatura. Um plugin para o ViceHook, sem nada para ajustar.",
-        "ru": "Показывает на мини-карте полицию рядом с вами: точки мигают красным и синим, для патрульной машины точка крупнее. Плагин для ViceHook, настраивать нечего."
+        "en": "Shows the police near you on the minimap: a red dot sees you, one that flashes red and blue is looking for you, a blue one is not after you. A patrol car has a bigger dot. A plugin for ViceHook.",
+        "fr": "Montre la police proche de toi sur la mini-carte : un point rouge te voit, un point qui clignote en rouge et bleu te cherche, un point bleu ne te veut rien. Une voiture de patrouille a un point plus gros. Un plugin pour ViceHook.",
+        "de": "Zeigt die Polizei in Ihrer Nähe auf der Minikarte: Ein roter Punkt sieht Sie, ein rot und blau blinkender sucht Sie, ein blauer will nichts von Ihnen. Ein Streifenwagen hat einen größeren Punkt. Ein Plugin für ViceHook.",
+        "es": "Muestra en el minimapa a la policía que tienes cerca: un punto rojo te ve, uno que parpadea en rojo y azul te busca, uno azul no va a por ti. Un coche patrulla tiene un punto más grande. Un plugin para ViceHook.",
+        "pt": "Mostra no minimapa a polícia perto de você: um ponto vermelho vê você, um que pisca em vermelho e azul procura você, um azul não está atrás de você. Uma viatura tem um ponto maior. Um plugin para o ViceHook.",
+        "ru": "Показывает на мини-карте полицию рядом с вами: красная точка вас видит, мигающая красным и синим ищет, синей вы не нужны. У патрульной машины точка крупнее. Плагин для ViceHook."
       },
       "waits": "source",
       "needs": ["ViceHook.dll"],
       "assets": [
         {
           "name": "VI-CopBlips.asi",
-          "url": "https://github.com/IkBrian/VI-CopBlips/releases/download/v1.1.0/VI-CopBlips.asi",
-          "size": 146944,
+          "url": "https://github.com/IkBrian/VI-CopBlips/releases/download/v1.3.0/VI-CopBlips.asi",
+          "size": 207360,
           "sha256": "pending",
           "to": "VI-CopBlips.asi"
         }
@@ -969,7 +973,7 @@
       "name": "VI-Presence",
       "author": "IkBrian",
       "kind": "comfort",
-      "version": "v1.6.0",
+      "version": "v1.6.1",
       "repo": "https://github.com/IkBrian/VI-Presence",
       "licence": "MIT",
       "pitch": {
@@ -995,8 +999,8 @@
       "assets": [
         {
           "name": "VI-Presence.dll",
-          "url": "https://github.com/IkBrian/VI-Presence/releases/download/v1.6.0/VI-Presence.dll",
-          "size": 1990656,
+          "url": "https://github.com/IkBrian/VI-Presence/releases/download/v1.6.1/VI-Presence.dll",
+          "size": 1996288,
           "sha256": "pending",
           "to": "VI-Presence.dll"
         }
@@ -1007,7 +1011,7 @@
       "name": "gVIro Aim",
       "author": "SixEyedVixen",
       "kind": "comfort",
-      "version": "v0.3.0",
+      "version": "v0.5.5",
       "repo": "https://github.com/SixEyedVixen/gVIro-Aim",
       "licence": "GPL-3.0",
       "pitch": {
@@ -1035,9 +1039,9 @@
       ],
       "assets": [
         {
-          "name": "GyroAim-v0.3.0-win64.zip",
-          "url": "https://github.com/SixEyedVixen/gVIro-Aim/releases/download/v0.3.0/GyroAim-v0.3.0-win64.zip",
-          "size": 349161,
+          "name": "GyroAim-v0.5.5-win64.zip",
+          "url": "https://github.com/SixEyedVixen/gVIro-Aim/releases/download/v0.5.5/GyroAim-v0.5.5-win64.zip",
+          "size": 421654,
           "sha256": "pending",
           "files": [{ "from": "GyroAim.dll", "to": "GyroAim.dll" }]
         }
@@ -1130,7 +1134,7 @@
       "name": "Radio Wheel",
       "author": "qub3d2",
       "kind": "sound",
-      "version": "v0.12.1",
+      "version": "v0.13.0",
       "repo": "https://github.com/qub3d2/gta6-radio-wheel",
       "licence": "MIT",
       "pitch": {
@@ -1142,12 +1146,12 @@
         "ru": "Все станции на одном колесе, с названием песни"
       },
       "description": {
-        "en": "Hold N (set by the launcher), or D-pad Left on a controller, point at a station and let go: they are all on one wheel, with the song and the artist. You can order them, keep favorites and go on with your podcasts. The game's logos do not come with it: named badges take their place. A plugin for ViceHook.",
-        "fr": "Maintiens N (mise par le launcher), ou la croix à gauche sur la manette, montre une station et relâche : elles sont toutes sur une roue, avec le titre et l’artiste. Tu peux les ranger, garder tes préférées et reprendre tes podcasts. Les logos du jeu ne sont pas fournis : des pastilles avec le nom les remplacent. Un plugin pour ViceHook.",
-        "de": "Halten Sie N (vom Launcher gesetzt) oder das Steuerkreuz links gedrückt, zeigen Sie auf einen Sender und lassen Sie los: Alle liegen auf einem Rad, mit Titel und Interpret. Sie können sie ordnen, Favoriten merken und Podcasts fortsetzen. Die Logos des Spiels sind nicht dabei: Plaketten mit Namen ersetzen sie. Ein Plugin für ViceHook.",
-        "es": "Mantén N (puesta por el launcher), o la cruceta a la izquierda en el mando, señala una emisora y suelta: están todas en una rueda, con la canción y el artista. Puedes ordenarlas, guardar favoritas y seguir tus podcasts. Los logos del juego no vienen incluidos: los sustituyen insignias con el nombre. Un plugin para ViceHook.",
-        "pt": "Segure N (definida pelo launcher), ou o direcional para a esquerda no controle, aponte uma estação e solte: todas ficam numa roda, com a música e o artista. Você pode ordenar, guardar favoritas e continuar seus podcasts. Os logos do jogo não vêm junto: emblemas com o nome ficam no lugar. Um plugin para o ViceHook.",
-        "ru": "Удерживайте N (её поставил лаунчер) или крестовину влево, укажите станцию и отпустите: все они на одном колесе, с песней и исполнителем. Их можно расставить по порядку, отметить любимые и дослушать подкасты. Логотипов игры в комплекте нет: вместо них значки с названием. Плагин для ViceHook."
+        "en": "Hold N (set by the launcher), or D-pad Left on a controller, point at a station and let go: they are all on one wheel, with the song and the artist. You can order them, keep favorites and go on with your podcasts. In a vehicle it also switches the engine, the lights, the windows and the trunk. It makes the stations' logos from your own copy of the game, the first time you play. A plugin for ViceHook.",
+        "fr": "Maintiens N (mise par le launcher), ou la croix à gauche sur la manette, montre une station et relâche : elles sont toutes sur une roue, avec le titre et l’artiste. Tu peux les ranger, garder tes préférées et reprendre tes podcasts. En véhicule, elle commande aussi le moteur, les phares, les vitres et le coffre. Elle fabrique les logos des stations à partir de ta copie du jeu, la première fois que tu joues. Un plugin pour ViceHook.",
+        "de": "Halten Sie N (vom Launcher gesetzt) oder das Steuerkreuz links gedrückt, zeigen Sie auf einen Sender und lassen Sie los: Alle liegen auf einem Rad, mit Titel und Interpret. Sie können sie ordnen, Favoriten merken und Podcasts fortsetzen. Im Fahrzeug schaltet es auch Motor, Licht, Fenster und Kofferraum. Die Logos der Sender erstellt es beim ersten Spielen aus Ihrer eigenen Kopie des Spiels. Ein Plugin für ViceHook.",
+        "es": "Mantén N (puesta por el launcher), o la cruceta a la izquierda en el mando, señala una emisora y suelta: están todas en una rueda, con la canción y el artista. Puedes ordenarlas, guardar favoritas y seguir tus podcasts. En un vehículo también maneja el motor, las luces, las ventanillas y el maletero. Crea los logos de las emisoras con tu propia copia del juego, la primera vez que juegas. Un plugin para ViceHook.",
+        "pt": "Segure N (definida pelo launcher), ou o direcional para a esquerda no controle, aponte uma estação e solte: todas ficam numa roda, com a música e o artista. Você pode ordenar, guardar favoritas e continuar seus podcasts. Num veículo, ela também comanda o motor, os faróis, os vidros e o porta-malas. Ela cria os logos das estações a partir da sua cópia do jogo, na primeira vez que você joga. Um plugin para o ViceHook.",
+        "ru": "Удерживайте N (её поставил лаунчер) или крестовину влево, укажите станцию и отпустите: все они на одном колесе, с песней и исполнителем. Их можно расставить по порядку, отметить любимые и дослушать подкасты. В машине оно управляет ещё двигателем, фарами, окнами и багажником. Логотипы станций оно создаёт из вашей копии игры при первом запуске. Плагин для ViceHook."
       },
       "key": "N",
       "keys": ["N"],
@@ -1158,13 +1162,12 @@
       ],
       "assets": [
         {
-          "name": "RadioWheel-v0.12.1.zip",
-          "url": "https://github.com/qub3d2/gta6-radio-wheel/releases/download/v0.12.1/RadioWheel-v0.12.1.zip",
-          "size": 331423,
+          "name": "RadioWheel-v0.13.0.zip",
+          "url": "https://github.com/qub3d2/gta6-radio-wheel/releases/download/v0.13.0/RadioWheel-v0.13.0.zip",
+          "size": 465224,
           "sha256": "pending",
           "files": [
-            { "from": "RadioWheel.asi", "to": "RadioWheel.asi" },
-            { "from": "RadioWheel/", "to": "RadioWheel/" }
+            { "from": "RadioWheel.asi", "to": "RadioWheel.asi" }
           ]
         }
       ]
@@ -1291,7 +1294,7 @@
       "name": "ViceX",
       "author": "Draco",
       "kind": "menu",
-      "version": "v2.2.0",
+      "version": "v2.2.3",
       "repo": "https://github.com/DracoZs/ViceX",
       "licence": "Proprietary",
       "pitch": {
@@ -1319,9 +1322,9 @@
       "needs": [],
       "assets": [
         {
-          "name": "ViceX-2.2.0.zip",
-          "url": "https://github.com/DracoZs/ViceX/releases/download/v2.2.0/ViceX-2.2.0.zip",
-          "size": 6469022,
+          "name": "ViceX-2.2.3.zip",
+          "url": "https://github.com/DracoZs/ViceX/releases/download/v2.2.3/ViceX-2.2.3.zip",
+          "size": 6948348,
           "sha256": "pending",
           "files": [
             {

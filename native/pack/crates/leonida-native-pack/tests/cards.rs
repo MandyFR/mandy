@@ -18,7 +18,7 @@ fn an_intel_card_alone_takes_sound_rays_and_typed_counts() {
     let others = |a: &[(u64, &[u8], bool)], b: &[(u64, &[u8], bool)]| a.iter().zip(b).filter(|(a, b)| a.0 == b.0 && a.1 != b.1).count();
     let asks = |all: &[(u64, &[u8], bool)]| all.iter().filter(|p| p.2).count();
     let (plain, no_rays) = (of(nvidia), of(without(nvidia)));
-    assert!(plain.len() == 109 && of(other) == plain && of(without(other)) == no_rays);
+    assert!(plain.len() == 111 && of(other) == plain && of(without(other)) == no_rays);
     // The 64 that trace have sound rays alone, and 21 of those count through typed views. On a card that traces none 19 still do: two count what rays meet.
     let (its, its_without) = (of(intel), of(without(intel)));
     assert_eq!((others(&its, &plain), others(&its_without, &no_rays)), (64, 19));

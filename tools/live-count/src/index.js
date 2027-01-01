@@ -1,9 +1,13 @@
 // Counts how many people play Mandy, by version, and writes it in the names of a few Discord channels.
 //
-// The launcher sends `{"v": "2.2.0", "last": "2026-12-21"}` when a game starts and every ten minutes while it runs:
+// The launcher sends `{"v": "2.2.8", "last": "2026-12-21", "for": 60}` when a game starts and every hour while it runs
+// (every ten minutes up to 2.2.7, without `for`, the minutes until it sends again):
 // its version, and the last day this relay counted it under (left out the first time). The answer is the day it is
-// counted under now. Nothing tells one player from another: who plays now is the number of messages of the last ten
-// minutes, and a day's players are the messages whose `last` is another day.
+// counted under now. Nothing tells one player from another: who plays now is the number of messages that still
+// hold, and a day's players are the messages whose `last` is another day.
+//
+// When the game ends it sends `{"stop": 1260, "for": 60}`, how many seconds ago it sent its last message and how long that one
+// was to hold. A PC that is switched off says nothing: its game is counted until then.
 //
 // A player who asks not to be counted is told of once, by `{"refused": true}` and nothing else, and once more if they
 // change their mind (`false`): how many refused, less how many came back, is how many stand by it. Only the team reads it.
@@ -14,6 +18,7 @@ import { MAX_BACK, MAX_REPORT, readBack, readReport, Reports, STATES } from './r
 import { Watch } from './watch.js'
 
 const PLAY = '/v1/play'
+const STOP = '/v1/stop'
 const REPORT = '/v1/report'
 const REFUSED = '/v1/refused'
 /** The team reads the reports back here, with the key `READ_KEY` holds; without that secret the page does not exist. */
@@ -32,6 +37,10 @@ const MAX_BODY = 128
 const MAX_ANSWER = 1500
 /** The launcher's own interval, in minutes: what "now" covers. */
 export const EVERY = 10
+/** What a launcher from 2.2.8 on is told to wait before it sends again, and the most one may say that it waits. The Free plan
+ *  takes 100,000 requests a day: every ten minutes, 700 games at once were all of them. */
+const NEXT = 60
+const MOST_EVERY = 120
 /** Messages are counted by slots of this long. "Now" is the slots of the last ten minutes and one more: a game sends again
  *  a few seconds late at most, and is neither missed before it does nor counted twice for long after. By whole minutes, a
  *  part of the players was gone for up to a minute in ten, and the count went up and down by itself. */
@@ -72,7 +81,25 @@ export function readPlay(text) {
   if (typeof play !== 'object' || play === null || typeof play.v !== 'string' || !VERSION.test(play.v)) return null
   const last = play.last ?? null
   if (last !== null && (typeof last !== 'string' || !DAY.test(last))) return null
-  return { version: play.v, last }
+  // How long it stands for a game: until the launcher sends again.
+  const minutes = play.for ?? EVERY
+  if (!Number.isInteger(minutes) || minutes < EVERY || minutes > MOST_EVERY || minutes % EVERY !== 0) return null
+  return { version: play.v, last, minutes }
+}
+
+/** How long ago the game that ended was last told of, in seconds, and for how many minutes; null for anything else. */
+export function readStop(text) {
+  if (text.length > MAX_BODY) return null
+  let said
+  try {
+    said = JSON.parse(text)
+  } catch {
+    return null
+  }
+  const { stop, for: minutes } = said ?? {}
+  if (!Number.isInteger(minutes) || minutes <= EVERY || minutes > MOST_EVERY || minutes % EVERY !== 0) return null
+  if (!Number.isInteger(stop) || stop < 0 || stop >= minutes * 60) return null
+  return { stop, minutes }
 }
 
 /** Whether the player refused or came back, or null for anything else: a refusal says nothing more, so nothing more is taken. */
@@ -91,6 +118,7 @@ export function readRefused(text) {
 /** What is sent here, by path: its most bytes, what reads it, and where it goes in the object. */
 const SENT = {
   [PLAY]: { most: MAX_BODY, read: readPlay, to: 'https://counts/' },
+  [STOP]: { most: MAX_BODY, read: readStop, to: 'https://counts/stop' },
   [REFUSED]: { most: MAX_BODY, read: readRefused, to: 'https://counts/refused' },
   [REPORT]: { most: 2 * MAX_REPORT, read: readReport, to: 'https://counts/report' },
   [BACK]: { most: MAX_BACK, read: readBack, to: 'https://counts/back' },
@@ -123,7 +151,7 @@ export default {
       if (!(await holdsKey(request, env.READ_KEY))) return answer(404)
       if (url.pathname === READ && request.method === 'POST') {
         const { done, say = '', state, version, copy = false } = (await request.json().catch(() => null)) ?? {}
-        if (typeof done !== 'string' || done.length > 80 || typeof say !== 'string' || say.length > MAX_ANSWER || !(state === undefined || Object.hasOwn(STATES, state))) return answer(400)
+        if (typeof done !== 'string' || done.length > 160 || typeof say !== 'string' || say.length > MAX_ANSWER || !(state === undefined || Object.hasOwn(STATES, state))) return answer(400)
         // What is fixed is so in a version, and the player is told in which.
         if ((state === 'Fixed') !== (typeof version === 'string' && VERSION.test(version))) return answer(400)
         // `copy`: into the channel the players read, for a bug from before it was there; nothing else is done to it.
@@ -213,6 +241,9 @@ export class Counts {
     this.send = (url, init) => fetch(url, init)
     this.senders = { since: 0, all: 0, by: new Map() }
     this.sql.exec('CREATE TABLE IF NOT EXISTS slots (slot INTEGER PRIMARY KEY, plays INTEGER NOT NULL)')
+    // A game told of for longer than one window: one more from its slot on, one less from the slot where that ends. The slots
+    // gone by are folded into `turned` (`kept`).
+    this.sql.exec('CREATE TABLE IF NOT EXISTS turns (slot INTEGER PRIMARY KEY, more INTEGER NOT NULL)')
     // Counted by minutes before: those of the last ones go on in the middle of theirs.
     this.sql.exec('CREATE TABLE IF NOT EXISTS minutes (minute INTEGER PRIMARY KEY, plays INTEGER NOT NULL)')
     this.sql.exec('INSERT OR IGNORE INTO slots SELECT minute * 6 + 3, plays FROM minutes')
@@ -326,6 +357,13 @@ export class Counts {
         return answer(503)
       }
     }
+    if (url.pathname === '/stop') {
+      const { stop, minutes, from } = await request.json()
+      const at = this.now()
+      if (!this.allowed(from, at)) return answer(429)
+      this.turn(Math.floor(at / SLOT_MS), endOf(at - stop * 1000, minutes), -1)
+      return answer(200, { counted: true })
+    }
     if (url.pathname === '/refused') {
       const { refused, from } = await request.json()
       const at = this.now()
@@ -338,20 +376,33 @@ export class Counts {
       )
       return answer(200, { counted: true })
     }
-    const { version, last, from } = await request.json()
+    const { version, last, minutes = EVERY, from } = await request.json()
     const at = this.now()
     if (!this.allowed(from, at)) return answer(429)
     const day = dayOf(at, this.zone)
-    this.sql.exec(
-      'INSERT INTO slots VALUES (?, 1) ON CONFLICT (slot) DO UPDATE SET plays = plays + 1',
-      Math.floor(at / SLOT_MS),
-    )
+    const slot = Math.floor(at / SLOT_MS)
+    if (minutes > EVERY) this.turn(slot, endOf(at, minutes), 1)
+    else this.sql.exec('INSERT INTO slots VALUES (?, 1) ON CONFLICT (slot) DO UPDATE SET plays = plays + 1', slot)
     const since = this.everyoneSince(day)
     // Never counted before, or only on a day before this total began: each launcher once, and nothing says which.
     if (last === null || last < since) this.keep('everyone', Number(this.kept('everyone')) + 1)
     if (last !== day) this.countPlayer(day, version)
     if ((await this.storage.getAlarm()) === null) await this.storage.setAlarm(at + FIRST_REFRESH_MS)
-    return answer(200, { day })
+    return answer(200, { day, every: NEXT })
+  }
+
+  /** So many more from `slot` on, until `end`. */
+  turn(slot, end, more) {
+    if (end <= slot) return
+    for (const [at, by] of [[slot, more], [end, -more]]) {
+      this.sql.exec('INSERT INTO turns VALUES (?, ?) ON CONFLICT (slot) DO UPDATE SET more = more + excluded.more', at, by)
+    }
+  }
+
+  /** The games told of for longer than one window, at `slot`. Made-up stops take nobody else below none. */
+  turned(slot) {
+    const since = this.sql.exec('SELECT SUM(more) AS n FROM turns WHERE slot <= ?', slot).toArray()[0].n ?? 0
+    return Number(this.kept('turned') ?? 0) + since
   }
 
   /** The first day of the total of all players. It begins with that day's players, each of them counted once already. */
@@ -383,9 +434,10 @@ export class Counts {
   }
 
   numbers(at) {
-    const since = Math.floor(at / SLOT_MS) - SLOTS
+    const slot = Math.floor(at / SLOT_MS)
+    const sent = this.sql.exec('SELECT SUM(plays) AS n FROM slots WHERE slot > ?', slot - SLOTS).toArray()[0].n ?? 0
     return {
-      playing: this.sql.exec('SELECT SUM(plays) AS n FROM slots WHERE slot > ?', since).toArray()[0].n ?? 0,
+      playing: sent + Math.max(0, this.turned(slot)),
       versions: this.sql
         .exec('SELECT version, players FROM days WHERE day = ? ORDER BY players DESC, version DESC', dayOf(at, this.zone))
         .toArray(),
@@ -397,6 +449,9 @@ export class Counts {
     this.everyoneSince(dayOf(at, this.zone))
     const numbers = { ...this.numbers(at), everyone: Number(this.kept('everyone')) }
     this.sql.exec('DELETE FROM slots WHERE slot <= ?', Math.floor(at / SLOT_MS) - SLOTS)
+    const slot = Math.floor(at / SLOT_MS)
+    this.keep('turned', Math.max(0, this.turned(slot)))
+    this.sql.exec('DELETE FROM turns WHERE slot <= ?', slot)
     this.sql.exec('DELETE FROM days WHERE day < ?', dayOf(at - KEPT_DAYS * 86_400_000, this.zone))
     let wait = REFRESH_MS
     let shown = false
@@ -436,6 +491,9 @@ export class Counts {
     return { shown, wait: 0 }
   }
 }
+
+/** The slot from which a message sent at `at` holds no more: a few seconds past its minutes, as the next one is late at most. */
+const endOf = (at, minutes) => Math.floor((at + minutes * 60_000) / SLOT_MS) + 1
 
 /** The channels a setting names: one, or several with commas between them, for the same counts on more than one server. */
 export const channels = setting => (setting ?? '').split(',').map(id => id.trim()).filter(id => CHANNEL.test(id))

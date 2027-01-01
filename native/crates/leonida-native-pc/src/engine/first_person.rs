@@ -559,6 +559,12 @@ mod tests {
         buf
     }
 
+    /// The option and what the menu is still to hear of it are there once: one test at a time.
+    fn alone() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn rd32(buf: &[u8], off: usize) -> u32 {
         u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
     }
@@ -573,6 +579,7 @@ mod tests {
 
     #[test]
     fn native_view_state_toggle_handles_suppressions_prompt_sync_and_exit() {
+        let _alone = alone();
         let mut vs = make_vs();
         let ext_flag = AtomicU8::new(1);
         set(false);
@@ -684,6 +691,7 @@ mod tests {
 
     #[test]
     fn a_direct_setting_racing_the_prompt_leaves_no_stale_menu_sync() {
+        let _alone = alone();
         // The prompt switched first person on (`store`), a direct `set(false)`
         // from F7 or F10 landed, and only then was the sync queued.
         store(true);

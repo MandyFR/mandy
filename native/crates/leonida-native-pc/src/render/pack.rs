@@ -50,8 +50,8 @@ const JOINED: u8 = 2;
 const PLAIN: u8 = 3;
 
 /// A mesh or a pixel program that hands on, or takes, 16-bit values two to a dword. With its bindings, which are to be those of the usual form.
-const PACKED: u8 = 4;
-const WOVEN: u8 = 5;
+pub(super) const PACKED: u8 = 4;
+pub(super) const WOVEN: u8 = 5;
 /// A pixel program that leaves pixels out by their depth ([`super::by_depth`]). It reads the bindings of its usual form.
 const BY_DEPTH: u8 = 6;
 
@@ -287,13 +287,26 @@ impl Pack {
     }
 
     /// The packed form of program `hash` of `stage`, where `runs` is what would run of it. Only of this pack's own code, and only if both bind the very
-    /// same: one of ours, a mod's or a raw one that runs in its place has no packed form, and neither has a program of another version. (One with several
-    /// lanes in a thread is its own: the packed form is made the same way.)
+    /// same: a mod's or a raw one that runs in its place has no packed form, and a program of another version has none either. (One with several lanes in a
+    /// thread is its own: the packed form is made the same way.) A shorter one of ours has one only where it was made
+    /// ([`super::shorter::packed`]); where that does not fit, the pack's runs: what a mesh program hands on weighs more than what it does.
     pub(super) fn packed(&self, hash: u64, stage: Stage, runs: &Code) -> Option<Code> {
         let packed = self.packed.as_deref()?;
         let (own, entry) = (self.entry((hash, stage, USUAL))?, packed.entry((hash, stage, PACKED))?);
-        let is_own = runs.is(&self.code(own)) || self.is_woven(hash, stage, runs);
-        (is_own && self.binds(own) == packed.binds(entry)).then(|| packed.code(entry))
+        if self.binds(own) != packed.binds(entry) {
+            return None;
+        }
+        let (usual, code) = (self.code(own), packed.code(entry));
+        if runs.is(&usual) || self.is_woven(hash, stage, runs) {
+            return Some(code);
+        }
+        if stage != Stage::Mesh || !super::shorter::is_also_packed(hash, runs) {
+            return None;
+        }
+        Some(match super::shorter::packed(hash, packed.binds(entry), &code) {
+            Some(shorter) => Code { map: Arc::new(Map::ours(shorter)), at: 0, len: shorter.len() },
+            None => code,
+        })
     }
 
     fn binds(&self, entry: &Entry) -> &[u8] {
@@ -388,8 +401,30 @@ impl Pack {
         });
     }
 
+    /// The programs of `stage` it has in `form`.
+    #[cfg(test)]
+    pub(super) fn all(&self, stage: Stage, form: u8) -> Vec<u64> {
+        self.programs.iter().filter(|e| e.stage == stage && e.form == form).map(|e| e.hash).collect()
+    }
+
+    /// The binding data and the code the file has for a program in its usual form.
+    #[cfg(test)]
+    pub(super) fn parts(&self, hash: u64, stage: Stage) -> Option<(&[u8], &[u8])> {
+        let entry = self.entry((hash, stage, USUAL))?;
+        Some(self.map.bytes()[entry.at..entry.at + entry.bindings + entry.code].split_at(entry.bindings))
+    }
+
+    /// What the file has of a program in `form`.
+    #[cfg(test)]
+    pub(super) fn form(&self, hash: u64, stage: Stage, form: u8) -> Option<Code> {
+        self.entry((hash, stage, form)).map(|entry| self.code(entry))
+    }
+
     /// The pack's own code of program `hash`, where `ours` is the newer one that runs in its place, or the one with several lanes in a thread.
     pub(super) fn own(&self, hash: u64, stage: Stage, ours: &[u8]) -> Option<Code> {
+        if let Some(more) = self.behind((hash, stage, USUAL)) {
+            return more.own(hash, stage, ours);
+        }
         let entry = self.entry((hash, stage, USUAL))?;
         let code = self.code(entry);
         let is_other = match self.newer(entry, &code) {
@@ -397,6 +432,12 @@ impl Pack {
             None => *self.woven(entry)? == *ours,
         };
         (is_other && *code != *ours).then_some(code)
+    }
+
+    /// Whether `code` is what the pack itself has for program `hash`.
+    #[cfg(test)]
+    pub(super) fn is_its_own(&self, hash: u64, stage: Stage, code: &[u8]) -> bool {
+        self.entry((hash, stage, USUAL)).is_some_and(|entry| *self.code(entry) == *code)
     }
 
     /// The code of a joined program: of `stage` `Mesh` under a key of [`super::joined`], of `Pixel` or `Quad` under the program's hash.
@@ -617,6 +658,33 @@ pub(crate) mod tests {
         std::fs::write(dir.join("broken.pack"), b"nothing of the kind, but long enough").unwrap();
         assert!(own().with_more(&dir.join("broken.pack")).has(1, Stage::Pixel));
         drop(both);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A new version has made its pack, and what the one before made beside it is still there. The game and its preparation take the same files, and so do
+    /// the names of what is prepared.
+    #[test]
+    fn other_forms_are_taken_where_they_were_made_for_it() {
+        use super::super::{beside, packed, start::Places, woven};
+        let dir = std::env::temp_dir().join(format!("leonida_native_pc_render_beside_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let places = Places { programs: dir.join("render.pack"), pipelines: dir.clone() };
+        let bytes = written(&[(1, 2, 0, Data::of(PIXEL).with_words(3).written(), b"one".to_vec())]);
+        let note = |name: &str, words: &str| std::fs::write(dir.join(format!("{name}.from")), format!("{words} {}", bytes.len())).unwrap();
+        ["render.pack", packed::FILE, woven::FILE].iter().for_each(|name| std::fs::write(dir.join(name), &bytes).unwrap());
+        note("render.pack", "game nvidia-32 7.1");
+        let taken = |wanted, forms: &str| {
+            note(packed::FILE, &packed::made_for(forms));
+            note(woven::FILE, &woven::made_for(forms));
+            beside::TEST_WANTED.set(Some(wanted));
+            let pack = places.with_other_forms(Pack::open(&places.programs).unwrap());
+            let named = places.packed().is_some_and(|file| file.is_ok());
+            beside::TEST_WANTED.set(None);
+            [pack.packed.is_some(), pack.woven.is_some(), named]
+        };
+        assert_eq!(taken(true, "game nvidia-32 7.1"), [true; 3]);
+        assert_eq!(taken(true, "game nvidia-32 6.1"), [false; 3], "of the version before");
+        assert_eq!(taken(false, "game nvidia-32 7.1"), [false; 3], "nobody wants them");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

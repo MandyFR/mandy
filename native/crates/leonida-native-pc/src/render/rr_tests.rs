@@ -101,6 +101,59 @@ fn half(h: u16) -> f32 {
     if h >> 15 != 0 { -v } else { v }
 }
 
+/// What the engine let go goes a few frames later, whoever was told of it: no list is begun with it any more, however lately it was told.
+#[test]
+fn what_the_engine_let_go_is_in_no_picture() {
+    let gpu = Gpu::software();
+    let all = Textures::new(&gpu.device).unwrap();
+    let [colour, facing, head_on] = [0x100usize, 0x200, 0x300].map(|o| Arc::downgrade(&made(&all, o, SIZE, 28, 5)));
+    let (depth, vectors) = (made(&all, 0x400, SIZE, 20, 2), made(&all, 0x500, SIZE, 34, 5));
+    let mut told = Told::default();
+    told.surfaces.push_back(Surfaces { frame: 100, depth: depth.id, size: SIZE, textures: [colour, facing.clone(), head_on] });
+    let wanted = Wanted { render: SIZE, jitter: [0.0; 2], depth: &depth, vectors: &vectors, hdr: true, vectors_at_output: false };
+    let why = |told: &Told| look(told, &wanted, 101, false).err().unwrap_or_default();
+    assert!(why(&told).contains("camera"), "the surfaces are found");
+
+    // (Another size at the same object: the one before is let go, and is there for the lists that have it.)
+    made(&all, 0x200, [64, 64], 28, 5);
+    assert!(facing.upgrade().is_some());
+    assert!(why(&told).contains("surfaces are gone"));
+}
+
+/// The same of what water and glass were told: a picture goes without them, and has them again once they are told anew.
+#[test]
+fn water_and_glass_the_engine_let_go_are_in_no_picture() {
+    let gpu = Gpu::software();
+    let all = Textures::new(&gpu.device).unwrap();
+    let tell = |o: usize, format: u32| Arc::downgrade(&made(&all, o, SIZE, format, 5));
+    // (Another size at the same object, as above.)
+    let let_go = |o: usize, format: u32, was: &Weak<Tex>| {
+        made(&all, o, [64, 64], format, 5);
+        assert!(was.upgrade().is_some());
+    };
+
+    for gone in 0..3 {
+        let objects = [(0x100usize, 28u32), (0x200, 41), (0x300, 34)];
+        let textures = objects.map(|(o, format)| tell(o, format));
+        let told = Told { water: Some(water::Water { frame: 100, textures: textures.clone(), rougher: 0.1 }), ..Default::default() };
+        assert!(water::look(&told, SIZE, 100).unwrap().is_some());
+        let_go(objects[gone].0, objects[gone].1, &textures[gone]);
+        assert!(water::look(&told, SIZE, 100).unwrap().is_none(), "water's {gone}");
+    }
+
+    for gone in 0..3 {
+        let objects = [(0x400usize, 17u32), (0x500, 34), (0x600, 42)];
+        let textures = objects.map(|(o, format)| tell(o, format));
+        let [layer, far, whose] = textures.clone();
+        let told = Told { glass: Some(glass::Glass { frame: 100, layer, far, whose: Some(whose) }), ..Default::default() };
+        assert!(glass::look(&told, SIZE, 100).unwrap().unwrap().whose.is_some());
+        let_go(objects[gone].0, objects[gone].1, &textures[gone]);
+        // (Whose the rays are can be missing.)
+        let pane = glass::look(&told, SIZE, 100).unwrap();
+        assert_eq!(pane.map(|p| p.whose.is_some()), (gone == 2).then_some(false), "glass's {gone}");
+    }
+}
+
 #[test]
 fn what_was_told_becomes_the_guides_of_the_picture_it_fits() {
     let Some(gpu) = Gpu::get() else { return };

@@ -11,6 +11,9 @@
 //!    is not waited for. The last book agreed on still holds for a version they do not go beyond.
 //! 4. With nobody, the last book kept decides, if it is newer than this launcher; else there is no update.
 //!
+//! **A launcher that has a key (`seal.rs`) goes by the signed book alone**, 2 and 3 are not for it: the places of releases
+//! are where its file is taken from, and what they announce by themselves is not offered.
+//!
 //! Never a version older than this launcher's. A host that a book says is no longer Mandy's has no part in any of it.
 //! Wherever the zip comes from, it is kept only with the SHA-256 decided on. The standalone install (`selfinstall.rs`)
 //! follows the same rules, and so does a zip the player has ([`look_at_zip`]). launcher.log says which way was taken.
@@ -1018,6 +1021,20 @@ pub(crate) fn decide(fetch: &dyn Fetch, sides: &Sides, current: &str, known: &Kn
     let book = known.book().filter(|book| is_newer(current, &book.version));
     let beyond = book.map_or(current, |book| &book.version);
     let silent = sides.forge.silence().zip(sides.github.silence());
+    if known.signed_only {
+        for version in sides.newer_than(beyond) {
+            log(&format!("v{version}: announced, and in no signed address book: not offered"));
+        }
+        // Nobody reached at all is said as it is, not as "up to date".
+        return match (book, silent) {
+            (Some(book), _) => {
+                log(&format!("The signed address book decides: v{}", book.version));
+                Ok(Some(from_book(sides, known)))
+            }
+            (None, Some((forge, github))) if !known.fresh => Err(sides.no_answer(&forge, &github)),
+            _ => Ok(None),
+        };
+    }
     let found = match &silent {
         Some((forge, github)) => Err(sides.no_answer(forge, github)),
         None => find(fetch, sides, &sides.newer_than(beyond), log),
@@ -1068,6 +1085,9 @@ pub(crate) fn find_own(fetch: &dyn Fetch, version: &str, known: &Known, log: Log
     }
     if known.book().is_some_and(|book| book.version == version) {
         return Ok(Some((from_book(&sides, known), false)));
+    }
+    if known.signed_only {
+        return Ok(decide(fetch, &sides, version, known, log)?.map(|offer| (offer, true)));
     }
     match find(fetch, &sides, &[version.to_owned()], log) {
         Ok(Some(offer)) => return Ok(Some((offer, false))),
@@ -1783,7 +1803,11 @@ fn own_release(base: &Path) -> Result<Option<Offer>> {
     let log = |line: &str| log_line(base, line);
     let known = address_book::current(base, &log);
     let fetch = HttpFetch::new(http_client(Duration::from_secs(20))?, &known);
-    find(&fetch, &Sides::ask(&fetch, &known), &[CURRENT_VERSION.to_owned()], &log).map_err(|error| with_places(base, error))
+    let sides = Sides::ask(&fetch, &known);
+    if known.signed_only {
+        return Ok(known.book().filter(|book| book.version == CURRENT_VERSION).map(|_| from_book(&sides, &known)));
+    }
+    find(&fetch, &sides, &[CURRENT_VERSION.to_owned()], &log).map_err(|error| with_places(base, error))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -2188,6 +2212,10 @@ fn origin_of(fetch: &dyn Fetch, version: &str, sha256: &str, known: &Known, log:
     let same = |official: &str| if official == sha256 { Origin::Official } else { Origin::Another };
     if let Some(book) = known.book().filter(|book| book.version == version) {
         return same(&book.sha256);
+    }
+    if known.signed_only {
+        let written = OLDER.iter().find(|(older, ..)| *older == version);
+        return written.map_or(Origin::Unknown, |(_, _, official)| same(official));
     }
     match find(fetch, &Sides::ask(fetch, known), &[version.to_owned()], log) {
         Ok(Some(offer)) => same(&offer.sha256),
@@ -2878,6 +2906,38 @@ pub(crate) mod tests {
             assert!(log.ends_with("No address book agreed on now: the last one decides, v9.0.0"), "{log}");
         }
         assert_eq!(decided(&alone(CURRENT_VERSION), &Known::default()).0, None);
+    }
+
+    /// A launcher that has a key: what the forge and GitHub announce together is not offered, whatever it is.
+    #[test]
+    fn with_a_key_the_places_of_releases_decide_nothing() {
+        let signed = |mut book: Known| {
+            book.signed_only = true;
+            book
+        };
+        let both = Table::new().publishes(Host::Forge, "9.9.9", EVIL).publishes(Host::GitHub, "9.9.9", EVIL);
+        for (book, offered) in [
+            (Known::default(), None),
+            (book(CURRENT_VERSION, ZIP, true), None),
+            (book("9.0.0", ZIP, true), Some("9.0.0")),
+            (book("9.0.0", ZIP, false), Some("9.0.0")),
+        ] {
+            let (offer, log) = decided(&both, &signed(book.clone()));
+            assert_eq!(offer, offered.map(|version| (version.to_owned(), sha256(ZIP))));
+            assert!(log.contains("v9.9.9: announced, and in no signed address book: not offered"), "{log}");
+            // The standalone launcher, whose own version they give another file, and a zip given by hand.
+            let own = find_own(&both, "9.9.9", &signed(book.clone()), &|_| {});
+            assert!(own.unwrap().is_none());
+            assert_eq!(origin_of(&both, "9.9.9", &sha256(EVIL), &signed(book), &|_| {}), Origin::Unknown);
+        }
+        let (version, _, official) = OLDER[0];
+        assert_eq!(origin_of(&both, version, official, &signed(Known::default()), &|_| {}), Origin::Official);
+        assert_eq!(origin_of(&both, version, &sha256(EVIL), &signed(Known::default()), &|_| {}), Origin::Another);
+        // Nobody reached: said, and not taken for "up to date".
+        let nobody = Table::new();
+        let sides = Sides::ask(&nobody, &Known::default());
+        let silent = decide(&nobody, &sides, CURRENT_VERSION, &signed(Known::default()), &|_| {});
+        assert!(no_answer(&silent.unwrap_err()).is_some());
     }
 
     /// A first start, on an empty folder, the forge and GitHub both dead: the other places are enough to find the version, and
@@ -3850,9 +3910,14 @@ pub(crate) mod tests {
         for other in ["native/another.dll", "native/D3D12/d3d12SDKLayers.dll", "native/program/render.pack", "native/x/leonida-native.exe", "native"] {
             assert_eq!(allowed_release_entry(other), None, "{other}");
         }
-        // The compiled replacement shaders, under shader-replace/ where the game reads them beside leonida.exe.
-        assert!(script.contains("$entries[\"shader-replace/$relative\"]"), "the release holds shader-replace");
-        assert!(allowed_release_entry("shader-replace/heap-2097152/0123456789abcdef.compute.dxil").is_some());
+        // The compiled replacement shaders, in one file under shader-replace/ where the game reads them beside leonida.exe; and the small ones of the
+        // releases up to 2.2.7, for who goes back to one.
+        const PACKED: &str = "shader-replace/packed/all.bin";
+        assert!(script.contains(&format!("$entries['{PACKED}']")), "the release holds shader-replace");
+        assert!(linux.contains(&format!("put \"${{in[shader-pack]}}\" {PACKED}")) && !linux.contains("\"$files/shader-replace\""), "on Linux, too");
+        for name in [PACKED, "shader-replace/heap-2097152/0123456789abcdef.compute.dxil"] {
+            assert_eq!(allowed_release_entry(name), Some(PathBuf::from(name)), "{name}");
+        }
         assert!(script.contains("\"$hash  $AssetName`n\""), "SHA256SUMS.txt line");
         assert!(script.contains(&format!("$entries['{}']", linux_launcher::SUM_ENTRY)) && script.contains(LINUX_NAME));
         assert!(script.contains(&format!("$entries['{}']", mac_app::SUM_ENTRY)) && script.contains(MAC_NAME));
@@ -3926,7 +3991,8 @@ pub(crate) mod tests {
             assert!(names.iter().any(|n| n == required), "{required} missing: {names:?}");
         }
         assert!(!names.iter().any(|n| n.eq_ignore_ascii_case("mandy.exe")), "{names:?}");
-        assert!(names.iter().any(|n| n == "shader-replace/shadow-atlas-layout"), "{names:?}");
+        let replacements: Vec<_> = names.iter().filter(|n| n.starts_with("shader-replace/")).collect();
+        assert_eq!(replacements, ["shader-replace/packed/all.bin"]);
 
         let install = tempfile::tempdir().unwrap();
         let (launcher, installed_mandy_exe) = apply_archive(File::open(&zip_path).unwrap(), install.path()).unwrap();

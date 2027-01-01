@@ -5,6 +5,7 @@ mod address_book;
 #[cfg(target_os = "linux")]
 mod bc250;
 mod benchmark;
+mod card_textures;
 mod closing;
 mod config;
 mod device_removed;
@@ -12,6 +13,7 @@ mod diagnostics;
 mod displays;
 #[cfg(windows)]
 mod dll_search;
+mod drive;
 mod foreground;
 mod hardware;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -46,12 +48,14 @@ mod report_log;
 mod runtimes;
 mod scramble;
 mod scrub;
+mod seal;
 mod selfinstall;
 mod settings;
 mod shortcuts;
 #[cfg(any(windows, target_os = "linux"))]
 #[cfg_attr(target_os = "linux", path = "single_instance_linux.rs")]
 mod single_instance;
+mod slow_mods;
 mod start_check;
 mod start_error;
 mod stats;
@@ -231,6 +235,27 @@ async fn native_engine(config: Config) -> Reply<native_engine::NativeEngine> {
 async fn textures_ahead(state: State<'_, Launcher>, config: Config) -> Reply<textures::TexturesAhead> {
     let textures = state.textures.clone();
     async_runtime::spawn_blocking(move || textures.look(&config)).await.map_err(|error| error.to_string())
+}
+
+/// The textures the card unpacks itself: how large their cache is, and where (`card_textures.rs`).
+#[tauri::command]
+async fn card_textures(config: Config) -> Reply<card_textures::CardTextures> {
+    async_runtime::spawn_blocking(move || card_textures::look(&config)).await.map_err(|error| error.to_string())
+}
+
+/// Deletes that cache, and says how many bytes it was.
+#[tauri::command]
+async fn clear_card_textures(state: State<'_, Launcher>, config: Config) -> Reply<u64> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let _operation = state.operations.try_lock().map_err(|_| "Another operation is in progress".to_owned())?;
+        reply((|| {
+            ensure!(!a_game_runs(&state), "Close the game first");
+            card_textures::delete(&config)
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// Begins to make them, or goes on: `textures-progress` events say how far it is.
@@ -1096,6 +1121,8 @@ const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("discord", "https://discord.gg/GrandTheftPC"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
     // The licence Intel's XeSS DLLs (the `xess` and `xess-sr` runtimes) are under.
+    // The licence of Microsoft's DirectStorage DLLs (the `dstorage` runtime).
+    ("dstorage-license", "https://www.nuget.org/packages/Microsoft.Direct3D.DirectStorage/1.4.0/License"),
     ("xess-license", "https://github.com/intel/xess/blob/v3.0.2/LICENSE.txt"),
     // Where Apple gives out the image a Mac's Mandy takes D3DMetal from (an Apple account is asked for).
     ("d3dmetal", "https://developer.apple.com/games/game-porting-toolkit/"),
@@ -1399,20 +1426,6 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
         selfinstall::Mode::Download => {
             #[cfg(windows)]
             let (_, sha256) = selfinstall::file_digest(&places.exe)?;
-            // The running exe is the very mandy-launcher.exe the release puts there (a standalone saved under that
-            // name in its install folder): it moves aside first (Windows lets a running exe be renamed; the next
-            // start removes the .old), and comes back if the download fails. Nothing is then left to clean up.
-            #[cfg(windows)]
-            let installed_exe = target.join(selfinstall::LAUNCHER_EXE);
-            #[cfg(windows)]
-            let is_installed_exe = selfinstall::same_dir(&places.exe, &installed_exe);
-            #[cfg(windows)]
-            let aside = places.exe.with_extension("exe.old");
-            #[cfg(windows)]
-            if is_installed_exe {
-                let _ = fs::remove_file(&aside);
-                fs::rename(&places.exe, &aside).with_context(|| format!("Moving {} aside", places.exe.display()))?;
-            }
             // Its own release, or a newer one when that one is not there: the box says so before the download.
             let log = |line: &str| updater::log_line(&state.base, line);
             updater::ensure_places(&state.base)?;
@@ -1441,22 +1454,18 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
                 updater::note_runtime_version(&target, &release.offer.version)?;
                 Ok(())
             });
-            #[cfg(windows)]
-            if let Err(error) = download {
-                if is_installed_exe && !installed_exe.exists() {
-                    let _ = fs::rename(&aside, &places.exe);
-                }
-                return Err(error);
-            }
+            download?;
             #[cfg(not(windows))]
             {
-                download?;
                 let _ = fs::remove_file(target.join(selfinstall::LAUNCHER_EXE));
                 install_native_binary(&places.exe, &target)?;
             }
             #[cfg(windows)]
             {
-                (!is_installed_exe).then(|| selfinstall::Leftover::Standalone { exe: places.exe.clone(), sha256 })
+                // A standalone saved as mandy-launcher.exe in its install folder: the release's has taken its place
+                // (`replace` does so while it runs), and nothing is left to clean up.
+                (!selfinstall::same_dir(&places.exe, &target.join(selfinstall::LAUNCHER_EXE)))
+                    .then(|| selfinstall::Leftover::Standalone { exe: places.exe.clone(), sha256 })
             }
             #[cfg(not(windows))]
             {
@@ -1921,6 +1930,7 @@ fn main() {
                 // The launcher ends right after: what sets Proton up (tar, umu-run) is stopped first, not left behind.
                 #[cfg(target_os = "linux")]
                 proton_setup::wait_for_its_end(std::time::Duration::from_secs(4));
+                live_count::closing(&window.state::<Launcher>().base);
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -1933,6 +1943,8 @@ fn main() {
             prepare_status,
             native_engine,
             textures_ahead,
+            card_textures,
+            clear_card_textures,
             start_textures,
             pause_textures,
             delete_textures,

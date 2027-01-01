@@ -39,6 +39,7 @@ leonida-native-shader = { path = "pack/crates/leonida-native-shader" }
 
 # How long the steps before the game take, for the launcher: the usual engine's, too.
 leonida-sooner = { path = "../crates/leonida-sooner" }
+leonida-packed = { path = "../crates/leonida-packed" }
 leonida-time-left = { path = "../crates/leonida-time-left" }
 # What the game lays out for 16:9, on a wider picture: the usual engine's, too.
 leonida-wide = { path = "../crates/leonida-wide" }

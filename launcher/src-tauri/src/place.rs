@@ -28,6 +28,9 @@ pub struct Program {
     pub links: &'static [&'static str],
     /// Where the games are counted and the bug reports go (`tools/live-count`); without it neither is done.
     pub relay: Option<&'static str>,
+    /// The public halves of the keys that sign the address book (`seal.rs`), two at most: the one in use, and a spare kept
+    /// apart. With one, nothing unsigned is listened to; without any, two voices that agree are.
+    pub keys: &'static [&'static str],
 }
 
 /// A name with nothing an address gives a meaning to.
@@ -70,9 +73,35 @@ pub fn on_github(repository: &str) -> bool {
     host(repository) == Some(GITHUB)
 }
 
-/// Whether an address of Mandy is on one of the hosts of `gone`, which are no longer Mandy's: that host, or one under it.
+/// What of `gone` says that something is no longer Mandy's: the name of a host (`forge.example`), which takes the whole site,
+/// or the address of an account or a repository there (`https://forge.example/team`), which takes that alone.
+#[allow(dead_code)]
+pub fn can_be_gone(of: &str) -> bool {
+    let name = host(&format!("https://{of}/")) == Some(of);
+    name || host(of).is_some_and(|host| of.trim_end_matches('/').len() > "https://".len() + host.len())
+}
+
+/// Whether `address` is at `link`, an account or a repository, or under it. One of GitHub is the same under its other names, one
+/// of a forge in its API.
+fn is_under(address: &str, link: &str) -> bool {
+    let (address, link) = (address.to_ascii_lowercase(), link.trim_end_matches('/').to_ascii_lowercase());
+    let at = |start: &str| address.strip_prefix(start).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '@']));
+    let Some(path) = link.strip_prefix("https://github.com/") else {
+        let of_api = link.strip_prefix("https://").and_then(|link| link.split_once('/')).map(|(host, path)| format!("https://{host}/api/v1/repos/{path}"));
+        return at(&link) || of_api.is_some_and(|link| at(&link));
+    };
+    let (team, repository) = path.split_once('/').unwrap_or((path, ""));
+    let same = ["https://github.com", "https://raw.githubusercontent.com", "https://api.github.com/repos", "https://cdn.jsdelivr.net/gh"];
+    same.iter().any(|start| at(&format!("{start}/{path}"))) || at(format!("https://{team}.github.io/{repository}").trim_end_matches('/'))
+}
+
+/// Whether an address of Mandy is on one of the hosts of `gone`, which are no longer Mandy's: that host, or one under it; or at
+/// one of its links ([`can_be_gone`]).
 #[allow(dead_code)] // `build.rs` has no use for it.
 pub fn is_gone(address: &str, gone: &[String]) -> bool {
+    if gone.iter().any(|of| of.starts_with("https://") && is_under(address, of)) {
+        return true;
+    }
     let name = address.strip_prefix("https://").and_then(|rest| rest.split('/').next()).unwrap_or(address);
     let under = |of: &str| name == of || name.strip_suffix(of).is_some_and(|start| start.ends_with('.'));
     gone.iter().any(|of| under(of) || of == GITHUB && OF_GITHUB.iter().any(|copy| under(copy)))
@@ -94,13 +123,16 @@ pub struct List {
     pub places: Vec<Listed>,
     pub links: Vec<String>,
     pub relay: Option<String>,
+    pub keys: Vec<String>,
 }
+
+const MAX_KEYS: usize = 2;
 
 #[allow(dead_code)] // `build.rs` calls these, the launcher's tests check them.
 impl List {
     /// Reads the list: one place a line, a folder over https that ends with `/`, then, if need be, `voice=<name>`,
     /// `releases=<repository>`, and `book=<file>` and `message=<file>`, the names the two files have there; or `link` and a
-    /// page of Mandy; or, once, `relay` and its address. An empty line and what follows a `#` are nothing. An error names the line and not what is in it: a build's output is read by others.
+    /// page of Mandy; or, once, `relay` and its address; or `key` and a public key. An empty line and what follows a `#` are nothing. An error names the line and not what is in it: a build's output is read by others.
     pub fn read(text: &str) -> Result<Self, String> {
         let mut list = Self::default();
         for (at, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
@@ -119,6 +151,14 @@ impl List {
                 match (words.next(), words.next()) {
                     (Some(address), None) if folder(address) && list.relay.is_none() => list.relay = Some(address.to_owned()),
                     _ => return wrong("there is one relay, and it is one address: https://, a host name, and a / at the end"),
+                }
+                continue;
+            }
+            if first == "key" {
+                let plain = |key: &&str| key.len() == 64 && key.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'));
+                match (words.next().filter(plain), words.next()) {
+                    (Some(key), None) if list.keys.len() < MAX_KEYS && !list.keys.iter().any(|known| known == key) => list.keys.push(key.to_owned()),
+                    _ => return wrong("a key is the public half of one: 64 digits from 0 to f, two keys at most"),
                 }
                 continue;
             }
@@ -197,6 +237,6 @@ impl List {
             )
         });
         let places = places.collect::<Vec<_>>().join(", ");
-        format!("crate::place::Program {{ places: &[{places}], links: &{:?}, relay: {:?} }}", self.links, self.relay)
+        format!("crate::place::Program {{ places: &[{places}], links: &{:?}, relay: {:?}, keys: &{:?} }}", self.links, self.relay, self.keys)
     }
 }

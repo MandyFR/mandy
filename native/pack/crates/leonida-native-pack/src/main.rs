@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
 use leonida_native_shader::emit::validator::Validator;
-use leonida_native_pack::{Card, Made, has_raw, hash, make, make_packed, make_raw, make_woven, of_game, of_game_raw, of_game_woven};
+use leonida_native_pack::{Card, Far, Made, has_raw, hash, make, make_packed, make_raw, make_woven, of_game, of_game_raw, of_game_woven};
 
 /// The containers of an earlier port's file: `LNPSHD01`, then each behind its length.
 fn collected(data: &[u8]) -> Result<Vec<&[u8]>, String> {
@@ -45,8 +45,8 @@ fn validator() -> Option<PathBuf> {
 }
 
 /// How long the rest takes, going by what is done; 0: that is not known yet, or nothing is left.
-fn seconds_left(gone: f64, done: u64, all: u64) -> u64 {
-    if done == 0 || gone < 5.0 { 0 } else { (gone * all.saturating_sub(done) as f64 / done as f64).ceil() as u64 }
+fn seconds_left(gone: f64, done: f64, all: f64) -> u64 {
+    if done <= 0.0 || gone < 5.0 { 0 } else { (gone * (all - done).max(0.0) / done).ceil() as u64 }
 }
 
 fn run() -> Result<(), String> {
@@ -112,10 +112,11 @@ fn run() -> Result<(), String> {
     // (For the launcher that shows it: `apps/game/src/play.rs`.)
     let shows = std::env::var("MANDY_LAUNCHER").is_ok_and(|v| v.trim() == "1");
     let shown = std::cell::Cell::new(None::<Instant>);
-    let tell = |done: u64, all: u64| {
+    let tell = |far: Far| {
+        let Far { done, all, made, to_make, same } = far;
         if shows && all > 0 && (done >= all || shown.get().is_none_or(|at| at.elapsed().as_millis() >= 250)) {
             shown.set(Some(Instant::now()));
-            println!("@progress shaders {done} {all} {}", seconds_left(began.elapsed().as_secs_f64(), done, all));
+            println!("@progress shaders {done} {all} {} {made:.1} {to_make:.1} {same}", seconds_left(began.elapsed().as_secs_f64(), made, to_make));
         }
         if 10 * done / all.max(1) > said.replace(10 * done / all.max(1)) {
             eprintln!("{done} of {all}, {:.0} s", began.elapsed().as_secs_f64());
@@ -163,7 +164,7 @@ fn run() -> Result<(), String> {
 mod tests {
     #[test]
     fn the_rest_goes_by_what_is_done() {
-        assert_eq!([super::seconds_left(60.0, 100, 400), super::seconds_left(60.0, 400, 400), super::seconds_left(60.0, 0, 400), super::seconds_left(1.0, 10, 400)], [180, 0, 0, 0]);
+        assert_eq!([(60.0, 100.0), (60.0, 400.0), (60.0, 0.0), (1.0, 10.0)].map(|(gone, done)| super::seconds_left(gone, done, 400.0)), [180, 0, 0, 0]);
     }
 }
 

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 
-import worker, { channels, Counts, dayOf, names, readPlay, readRefused, householdOf } from '../src/index.js'
+import worker, { channels, Counts, dayOf, names, readPlay, readRefused, readStop, householdOf } from '../src/index.js'
 
 const ENV = {
   DISCORD_BOT_TOKEN: 'secret-token',
@@ -60,11 +60,15 @@ function relay(env = ENV) {
       }
       return said
     },
-    async play(v, last = null, from = '192.0.2.1') {
+    async play(v, last = null, from = '192.0.2.1', minutes) {
       const response = await box.counts.fetch(
-        new Request('https://counts/', { method: 'POST', body: JSON.stringify({ version: v, last, from }) }),
+        new Request('https://counts/', { method: 'POST', body: JSON.stringify({ version: v, last, minutes, from }) }),
       )
       return { status: response.status, body: response.status === 200 ? await response.json() : null }
+    },
+    async stop(stop, minutes = 60, from = '192.0.2.1') {
+      const response = await box.counts.fetch(new Request('https://counts/stop', { method: 'POST', body: JSON.stringify({ stop, minutes, from }) }))
+      return response.status
     },
     async refuse(refused, from = '192.0.2.1') {
       const response = await box.counts.fetch(new Request('https://counts/refused', { method: 'POST', body: JSON.stringify({ refused, from }) }))
@@ -77,8 +81,8 @@ function relay(env = ENV) {
 }
 
 test('only a version and a day are read', () => {
-  assert.deepEqual(readPlay('{"v":"2.2.0"}'), { version: '2.2.0', last: null })
-  assert.deepEqual(readPlay('{"v":"2.2.0","last":"2026-12-21","gpu":"x"}'), { version: '2.2.0', last: '2026-12-21' })
+  assert.deepEqual(readPlay('{"v":"2.2.0"}'), { version: '2.2.0', last: null, minutes: 10 })
+  assert.deepEqual(readPlay('{"v":"2.2.0","last":"2026-12-21","gpu":"x"}'), { version: '2.2.0', last: '2026-12-21', minutes: 10 })
   for (const bad of ['', '[]', 'null', '{}', '{"v":2}', '{"v":"@everyone"}', '{"v":"2.2.0\\n**x**"}', '{"v":"2.2.0","last":"x"}'])
     assert.equal(readPlay(bad), null, bad)
   assert.equal(readPlay(`{"v":"2.2.0","x":"${'a'.repeat(200)}"}`), null)
@@ -92,7 +96,7 @@ test('a day begins at midnight in Paris', () => {
 test('a player counts once a day and plays while messages come', async () => {
   const box = relay()
   const first = await box.play('2.2.0')
-  assert.deepEqual(first, { status: 200, body: { day: '2026-12-22' } })
+  assert.deepEqual(first, { status: 200, body: { day: '2026-12-22', every: 60 } })
   await box.play('2.2.0', null, '192.0.2.2')
   await box.play('2.2.1', '2026-12-21', '192.0.2.3')
   assert.deepEqual(await box.ring(), [])
@@ -142,6 +146,75 @@ test('players who keep playing are counted all the time, once each, but for one 
   assert.ok(Math.max(...seen) <= 42, `${Math.max(...seen)} at the most`)
   // They stop: none is left eleven minutes later.
   assert.equal(box.counts.numbers(box.at + 11 * 60_000).playing, 0)
+})
+
+test('a launcher that sends every half hour counts as long, among those that send every ten minutes', async () => {
+  const box = relay()
+  const games = Array.from({ length: 40 }, (_, i) => ({ next: START + i * 44_300, late: (i * 1_300) % 5_000, from: `192.0.2.${i}`, every: i % 4 ? 30 : undefined }))
+  const seen = []
+  let sent = 0
+  for (let at = START; at < START + 120 * 60_000; at += 1_000) {
+    box.at = at
+    for (const game of games) {
+      if (at < game.next) continue
+      const response = await box.play('2.2.8', '2026-12-22', game.from, game.every)
+      assert.equal(response.body.every, 60)
+      game.next = at + (game.every ?? 10) * 60_000 + game.late
+      sent += 1
+    }
+    if (at >= START + 35 * 60_000) seen.push(box.counts.numbers(at).playing)
+  }
+  assert.ok(Math.min(...seen) >= 39, `${Math.min(...seen)} at the least`)
+  assert.ok(Math.max(...seen) <= 43, `${Math.max(...seen)} at the most`)
+  assert.ok(sent < 260, `${sent} messages, 480 by every ten minutes`)
+  assert.equal(box.counts.numbers(box.at + 31 * 60_000).playing, 0, 'they stop')
+  // The day's players are not counted again in the slots to come.
+  assert.equal(box.counts.numbers(START).versions.length, 0)
+})
+
+test('a game that ends is not counted any more, one whose PC went off is until its hour is over', async () => {
+  const box = relay()
+  const playing = () => box.counts.numbers(box.at).playing
+  for (const n of [1, 2, 3]) await box.play('2.2.8', null, `192.0.2.${n}`, 60)
+  await box.play('2.2.7', null, '192.0.2.4')
+  assert.equal(playing(), 4)
+  box.at += 21 * 60_000
+  // (That of 2.2.7 did not send again.)
+  assert.equal(playing(), 3)
+  assert.equal(await box.stop(21 * 60), 200)
+  assert.equal(playing(), 2, 'at once')
+  // Written down and begun again in between: the same.
+  await box.ring()
+  box.sleep()
+  assert.equal(playing(), 2)
+  // One goes on, and says so at its hour; the other never says anything again.
+  box.at = START + 60 * 60_000 + 3_000
+  await box.play('2.2.8', '2026-12-22', '192.0.2.2', 60)
+  box.at += 20_000
+  assert.equal(playing(), 1)
+  box.at = START + 90 * 60_000
+  await box.stop(30 * 60 - 3)
+  for (const minutes of [0, 31, 120]) assert.equal(box.counts.numbers(box.at + minutes * 60_000).playing, 0, `${minutes} minutes later`)
+  assert.equal(box.counts.numbers(box.at).versions[0].players, 3, "the day's players stay")
+})
+
+test('made-up stops take the count no lower than none, nor for longer than a message holds', async () => {
+  const box = relay()
+  for (let n = 0; n < 5; n++) await box.stop(10)
+  await box.play('2.2.7')
+  assert.equal(box.counts.numbers(box.at).playing, 1)
+  box.at += 2 * 60 * 60_000
+  await box.play('2.2.8', '2026-12-22', '192.0.2.9', 60)
+  assert.equal(box.counts.numbers(box.at).playing, 1)
+  for (const bad of ['{}', '{"stop":5}', '{"stop":-1,"for":60}', '{"stop":3600,"for":60}', '{"stop":1.5,"for":60}', '{"stop":5,"for":10}', '{"stop":5,"for":61}', 'x']) assert.equal(readStop(bad), null, bad)
+  assert.deepEqual(readStop('{"stop":5,"for":60}'), { stop: 5, minutes: 60 })
+})
+
+test('how long a message stands for is ten minutes or a few times that', () => {
+  const said = minutes => readPlay(JSON.stringify({ v: '2.2.8', for: minutes }))
+  assert.equal(readPlay('{"v":"2.2.7"}').minutes, 10)
+  assert.deepEqual([10, 30, 120].map(n => said(n).minutes), [10, 30, 120])
+  for (const bad of [0, 5, 25, 130, -30, 30.5, '30', [30]]) assert.equal(said(bad), null, String(bad))
 })
 
 test('what was counted by minutes goes on after the change', () => {
@@ -285,7 +358,7 @@ test('the door takes one path, one method and small bodies', async () => {
   assert.equal(await ask('/v1/play', { method: 'POST', body: 'x' }), 400)
   assert.equal(await ask('/v1/play', { method: 'POST', body: 'x'.repeat(5000) }), 413)
   assert.equal(await ask('/v1/play', { method: 'POST', body: '{"v":"2.2.0"}', headers }), 200)
-  assert.deepEqual(passed, [{ version: '2.2.0', last: null, from: '192.0.2.1' }])
+  assert.deepEqual(passed, [{ version: '2.2.0', last: null, minutes: 10, from: '192.0.2.1' }])
 })
 
 test('what is behind the count is said in numbers, never with an address', async () => {
@@ -442,4 +515,19 @@ test('the door of the refusals is as narrow as that of the games', async () => {
   assert.deepEqual(passed, [])
   assert.equal(await ask('/v1/refused', { method: 'POST', body: '{"refused":true}', headers }), 200)
   assert.deepEqual(passed, [['https://counts/refused', { refused: true, from: '192.0.2.1' }]])
+})
+
+test('the door takes the end of a game, and nothing else there', async () => {
+  const passed = []
+  const env = {
+    COUNTS: { idFromName: n => n, get: () => ({ fetch: async (url, init) => (passed.push([url, JSON.parse(init.body)]), Response.json({})) }) },
+  }
+  const ask = (path, init) => worker.fetch(new Request(`https://relay${path}`, init), env).then(r => r.status)
+  const headers = { 'cf-connecting-ip': '192.0.2.1' }
+  assert.equal(await ask('/v1/stop', {}), 405)
+  assert.equal(await ask('/v1/stop', { method: 'POST', body: '{"v":"2.2.0"}' }), 400)
+  assert.equal(await ask('/v1/stop', { method: 'POST', body: 'x'.repeat(5000) }), 413)
+  assert.deepEqual(passed, [])
+  assert.equal(await ask('/v1/stop', { method: 'POST', body: '{"stop":1260,"for":60}', headers }), 200)
+  assert.deepEqual(passed, [['https://counts/stop', { stop: 1260, minutes: 60, from: '192.0.2.1' }]])
 })

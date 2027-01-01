@@ -3,7 +3,7 @@
 //!
 //! The defaults of the two engines' own settings differ, so an option left at its default is said here too: the same `settings.ini` gives the same picture
 //! with both, but for what [`native::USUAL_DEFAULTS_HERE`] names.
-use leonida_game::settings::{self as usual_settings, PS5_PRO, PS5_PRO_KEPT_BY_TITLE, SETTINGS, Setting, Target};
+use leonida_game::settings::{self as usual_settings, PS5_PRO_KEPT_BY_TITLE, SETTINGS, Setting, Target, of_ps5_pro};
 use leonida_native_game::settings as native;
 
 use crate::usual::{CONTROLS, IN_CONSOLE_ROW, STARTS, Store, in_mb};
@@ -249,9 +249,18 @@ pub(crate) fn told(def: &Setting, r#as: As, key: &str, pick: Option<usize>, inst
     if pick.is_none() { told.or(Some("default")) } else { told }
 }
 
-/// The picture of the PS5 Pro's row for an option left at its default.
+/// The kind of card the game's programs are made for (`amd-64-rdna2`), as whoever starts the game says it.
+pub const CARD: &str = "LEONIDA_NATIVE_CARD";
+
+/// (A Mac's programs are of a kind made from a Radeon's, `amd-32-later-mac`, and its card is none.)
+fn is_radeon(card: &str) -> bool {
+    card.starts_with("amd-") && !card.ends_with("-mac")
+}
+
+/// The picture of the PS5 Pro's row for an option left at its default, on the card this start has.
 pub(crate) fn of_the_pro(key: &str) -> Option<&'static str> {
-    PS5_PRO.iter().find(|(of, _)| *of == key).map(|(_, text)| *text)
+    static RADEON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    of_ps5_pro(key, *RADEON.get_or_init(|| std::env::var(CARD).is_ok_and(|card| is_radeon(&card))))
 }
 
 /// What the console has by itself for an option the game keeps in a file of its own, where the PS5 Pro's value may have stayed behind from a start before.
@@ -271,6 +280,8 @@ pub struct Asked {
     pub small: Option<bool>,
     /// The PS5 Pro's picture (`LEONIDA_PICTURE_PRESET`, by its words).
     pub pro: Option<bool>,
+    /// The card is a Radeon ([`CARD`]).
+    pub radeon: bool,
     /// Options the usual engine's variables say, by their keys (`LEONIDA_TEXTURE_DETAIL` and its like, as players write them into the launcher's own line).
     picks: Vec<(&'static str, Option<usize>)>,
 }
@@ -280,7 +291,8 @@ impl Asked {
     pub fn by(of: impl Fn(&str) -> Option<String>) -> Asked {
         let pick = |def: &'static Setting| Some((def.key, crate::files::choice(def, of(def.env?)?.trim())?));
         let picks = SETTINGS.iter().filter(|def| def.key != IN_CONSOLE_ROW).filter_map(pick).collect();
-        Asked { picks, ..Asked::of(of("LEONIDA_NATIVE_CONSOLE").as_deref(), of("LEONIDA_PICTURE_PRESET").as_deref()) }
+        let radeon = of(CARD).is_some_and(|card| is_radeon(&card));
+        Asked { picks, radeon, ..Asked::of(of("LEONIDA_NATIVE_CONSOLE").as_deref(), of("LEONIDA_PICTURE_PRESET").as_deref()) }
     }
 
     /// The same on a Mac with 16 or 18 GB, or not.
@@ -377,7 +389,7 @@ pub fn given(settings_ini: &str, menu_style_ini: &str, screen: Option<(u32, u32)
     let mut all = Vec::new();
     for def in SETTINGS {
         let instead = for_screen(def, screen, mac, asked.small_mac)
-            .or_else(|| of_the_pro(def.key).filter(|_| pro && (rays || !of_rays(def.key))))
+            .or_else(|| of_ps5_pro(def.key, asked.radeon).filter(|_| pro && (rays || !of_rays(def.key))))
             .or_else(|| of_the_console(def.key).filter(|_| pro || ran));
         for (key, r#as) in settings_of(of_option(def.key), def.key) {
             all.push((key, told(def, r#as, key, pick(def), instead).unwrap_or("default")));
@@ -626,7 +638,7 @@ mod tests {
     #[test]
     fn all_of_the_pros_picture_arrives() {
         let all = given("picture_preset = ps5-pro\n", "", None, false, Asked::default());
-        for (key, text) in PS5_PRO {
+        for (key, text) in leonida_game::settings::PS5_PRO {
             let def = SETTINGS.iter().find(|d| d.key == *key).unwrap_or_else(|| panic!("{key} is no option"));
             let wanted = def.choices.iter().find(|c| c.text == *text).unwrap_or_else(|| panic!("{key} is never {text}")).value;
             let settings = settings_of(of_option(key), def.key);
@@ -637,6 +649,20 @@ mod tests {
                 assert_eq!(is, Some(wanted), "{key} = {text}: {ours} = {said}");
             }
         }
+    }
+
+    /// (Three Radeons were lost in the programs of these shadows.) What the player says counts there, too.
+    #[test]
+    fn a_radeon_has_the_suns_ray_traced_shadows_low_in_the_pros_picture() {
+        let of = |ini: &str, card: &str| {
+            let asked = Asked::by(|name| (name == CARD).then(|| card.to_owned()));
+            given(ini, "", None, false, asked).into_iter().find(|(k, _)| *k == "rt_directional_shadows").unwrap().1
+        };
+        let pro = "picture_preset = ps5-pro\n";
+        assert_eq!(["amd-64-rdna2", "amd-64-later", "nvidia-32", "intel-16", ""].map(|card| of(pro, card)), ["low", "low", "high", "high", "high"]);
+        assert_eq!(of(pro, "amd-32-later-mac"), "high", "a Mac is no Radeon");
+        assert_eq!(of("picture_preset = ps5-pro\nrt_directional_shadows = ultra\n", "amd-64-rdna3"), "ultra");
+        assert_eq!(of("", "amd-64-rdna3"), "default", "only in that picture");
     }
 
     /// What the game keeps in its own file of the PS5 Pro's picture is put right by the start after it.

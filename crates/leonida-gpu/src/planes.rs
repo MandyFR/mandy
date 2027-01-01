@@ -668,6 +668,23 @@ pub(crate) fn record(
     viewed: DXGI_FORMAT,
     blend: bool,
 ) -> bool {
+    record_framed(host, list, back, size, format, plane, viewed, blend, aspect_viewport(size))
+}
+
+/// [`record`] with the frame given: the part of `back` the planes are drawn
+/// in, black around it, or None for the whole of it (a picture of our own,
+/// which no window stretches).
+pub(crate) fn record_framed(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    blend: bool,
+    window_viewport: Option<D3D12_VIEWPORT>,
+) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
     if blend {
         OVER.store(true, Ordering::Relaxed);
@@ -675,7 +692,6 @@ pub(crate) fn record(
         APART.store(OVER.swap(false, Ordering::Relaxed), Ordering::Relaxed);
     }
     let hdr = crate::hdr::hdr_active();
-    let window_viewport = aspect_viewport(size);
     let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
         TopLeftX: 0.0,
         TopLeftY: 0.0,

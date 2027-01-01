@@ -51,7 +51,7 @@ pub(super) const TITLES_CLOCK: u32 = 8;
 pub(super) const MEASURED: u32 = 9;
 /// What the title asked of its draws goes where it reads it.
 pub(super) const ANSWERS: u32 = 10;
-const OURS: [&str; 11] = [
+const OURS: [&str; 12] = [
     "",
     "the way back to the layouts between lists",
     "copies",
@@ -63,6 +63,7 @@ const OURS: [&str; 11] = [
     "the title's own clock",
     "our measurement of the list",
     "answers to the title's queries",
+    "calls made of what rays hit, counted or held",
 ];
 /// So many lists the card stood in are told of, and so many programs of each, the last begun first.
 const TOLD: usize = 6;
@@ -128,6 +129,8 @@ struct Known {
     name: String,
     /// The number of the first list that was.
     first: u32,
+    /// How many frames were over then.
+    frame: u64,
 }
 
 struct Marks {
@@ -449,6 +452,18 @@ impl Marks {
 /// So many programs of a list are named at the most by [`each_once`]: some sixty letters each.
 const EACH: usize = 300;
 
+/// A program that is in use for fewer frames than this is young. (At 60 a second it is a quarter of a minute.)
+const YOUNG: u64 = 1000;
+
+/// How long a program is in use, for the list `number` and after so many frames: nothing if that is long.
+fn age(k: &Known, number: u32, frames: u64) -> String {
+    match frames.saturating_sub(k.frame) {
+        _ if k.first == number => " NEW".into(),
+        n if n < YOUNG => format!(" ~{n}"),
+        _ => String::new(),
+    }
+}
+
 /// See [`Marks::which`]. The card had begun so many pieces of the list's work (`begun`).
 fn each_once(s: &Sent, begun: u32, known: &[Known]) -> String {
     let queue = if s.queue == D3D12_COMMAND_LIST_TYPE_COMPUTE { "compute" } else { "graphics" };
@@ -470,13 +485,13 @@ fn each_once(s: &Sent, begun: u32, known: &[Known]) -> String {
     }
     let told = |(name, times): &(String, u32)| {
         // (The first of that name is the first that any list went on with.)
-        let new = known.iter().find(|k| k.name == *name).is_some_and(|k| k.first == s.number);
-        format!("{name}{}{}", if *times == 1 { String::new() } else { format!(" x{times}") }, if new { " NEW" } else { "" })
+        let age = known.iter().find(|k| k.name == *name).map_or(String::new(), |k| age(k, s.number, super::first_drawn::frames()));
+        format!("{name}{}{age}", if *times == 1 { String::new() } else { format!(" x{times}") })
     };
     let more = each.len().saturating_sub(EACH);
     format!(
         "{list}, at one of {} pieces of work of {} kinds, or at a wait or a copy of ours between them; each kind once, in the order the list came to it (x: so often; NEW: no list \
-         before had it): {}{}",
+         before had it; ~: for so many frames some had, if that is less than {YOUNG}): {}{}",
         last + 1 - done,
         each.len(),
         each.iter().take(EACH).map(told).collect::<Vec<_>>().join(", "),
@@ -692,7 +707,7 @@ pub(super) fn goes_on_with_ours(open: &mut Open, kind: u64) {
 /// The number of a program that `open` is the first list to be set to.
 pub(super) fn number(open: &Open, name: impl FnOnce() -> String) -> u32 {
     let mut known = held(&KNOWN);
-    known.push(Known { name: name(), first: open.stood.number });
+    known.push(Known { name: name(), first: open.stood.number, frame: super::first_drawn::frames() });
     FIRST + known.len() as u32 - 1
 }
 
@@ -826,7 +841,7 @@ pub(crate) mod tests {
         unsafe {
             let memory: ID3D12CommandAllocator = gpu.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
             let list: ID3D12GraphicsCommandList7 = gpu.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &memory, None).unwrap();
-            (memory, Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new(), aside: false, job: None, stood: Stood::default() })
+            (memory, Open { list, number, name: 0, heap: None, marks: Vec::new(), crumbs: Vec::new(), aside: false, job: None, stood: Stood::default() })
         }
     }
 
@@ -1127,8 +1142,8 @@ pub(crate) mod tests {
         let second = all[1].1.stood.number;
         let told = format!(
             "list {second} (graphics queue), at one of 6 pieces of work of 4 kinds, or at a wait or a copy of ours between them; each kind once, in the order the list came to it (x: so \
-             often; NEW: no list before had it): \
-             ms 1111111111111111 with ps 2222222222222222 x3, ms 5555555555555555 with ps 6666666666666666 NEW, copies, ms 3333333333333333"
+             often; NEW: no list before had it; ~: for so many frames some had, if that is less than 1000): \
+             ms 1111111111111111 with ps 2222222222222222 x3 ~0, ms 5555555555555555 with ps 6666666666666666 NEW, copies, ms 3333333333333333 ~0"
         );
         assert_eq!(marks.which(), [&*told]);
         let books = held(&marks.sent);
@@ -1139,9 +1154,11 @@ pub(crate) mod tests {
         let lists = held(&marks.sent);
         let known = held(&KNOWN);
         let s = lists[1].as_ref().expect("the second");
-        assert!(each_once(s, 4, &known).ends_with(": ms 1111111111111111 with ps 2222222222222222, ms 5555555555555555 with ps 6666666666666666 NEW"), "{}", each_once(s, 4, &known));
-        assert!(each_once(s, 2, &known).ends_with(": cs 4444444444444444, ms 3333333333333333"), "no wait yet: {}", each_once(s, 2, &known));
+        assert!(each_once(s, 4, &known).ends_with(": ms 1111111111111111 with ps 2222222222222222 ~0, ms 5555555555555555 with ps 6666666666666666 NEW"), "{}", each_once(s, 4, &known));
+        assert!(each_once(s, 2, &known).ends_with(": cs 4444444444444444 ~0, ms 3333333333333333 ~0"), "no wait yet: {}", each_once(s, 2, &known));
         assert!(each_once(s, 0, &known).ends_with("(graphics queue), at none of its programs yet"));
+        let k = |first, frame| Known { name: String::new(), first, frame };
+        assert_eq!([age(&k(9, 50), 9, 50), age(&k(8, 50), 9, 53), age(&k(8, 50), 9, 1049), age(&k(8, 50), 9, 1050)], [" NEW", " ~3", " ~999", ""]);
         // One with more kinds than are named.
         let programs = (0..EACH as u32 + 2).map(|n| FIRST + n).collect();
         let long = each_once(&Sent { number: 9, queue: D3D12_COMMAND_LIST_TYPE_DIRECT, programs, steps: Vec::new() }, u32::MAX, &[]);
@@ -1228,7 +1245,7 @@ pub(crate) mod tests {
     #[test]
     fn a_piece_is_noted_where_its_barriers_end() {
         let (all, list) = super::super::noted::tests::told(false, std::time::Duration::ZERO);
-        let mut l = Open { list, number: 0, name: 0, marks: Vec::new(), crumbs: Vec::new(), aside: false, job: None, stood: Stood::default() };
+        let mut l = Open { list, number: 0, name: 0, heap: None, marks: Vec::new(), crumbs: Vec::new(), aside: false, job: None, stood: Stood::default() };
         let marks = |l: &mut Open, f: &dyn Fn(&mut Open)| {
             f(l);
             std::mem::take(&mut *all.lock().unwrap())

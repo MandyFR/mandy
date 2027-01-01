@@ -1,4 +1,11 @@
 {
+  "Microsoft's DirectStorage (dstorage.dll, dstoragecore.dll), from its NuGet package: the card then unpacks the textures the native engine kept. Downloaded only when those are turned on; under Microsoft's licence (LICENSE.txt).": "Microsoft's DirectStorage (dstorage.dll, dstoragecore.dll), from its NuGet package: the card then unpacks the textures the native engine kept. Downloaded only when those are turned on; under Microsoft's licence (LICENSE.txt).",
+  "USB drive": "USB drive",
+  "On a USB drive: many are too slow for this game, and textures then stay blurred or roads are missing. If you see that, move the game's folder to an SSD inside the PC, then choose it in Settings → Game & Paths.": "On a USB drive: many are too slow for this game, and textures then stay blurred or roads are missing. If you see that, move the game's folder to an SSD inside the PC, then choose it in Settings → Game & Paths.",
+  "On an SSD.": "On an SSD.",
+  "SSD": "SSD",
+  "Hard disk": "Hard disk",
+  "On a hard disk: the game's files come from it seconds late, so textures stay blurred and even roads can be missing. Move the game's folder to an SSD, then choose it in Settings → Game & Paths.": "On a hard disk: the game's files come from it seconds late, so textures stay blurred and even roads can be missing. Move the game's folder to an SSD, then choose it in Settings → Game & Paths.",
   "VK_DRIVER_FILES or VK_ICD_FILENAMES names a driver without mesh shaders for this board. Unset it, and Mandy can install one that has them.": "VK_DRIVER_FILES or VK_ICD_FILENAMES names a driver without mesh shaders for this board. Unset it, and Mandy can install one that has them.",
   "The one in VK_DRIVER_FILES or VK_ICD_FILENAMES has none: unset that variable": "The one in VK_DRIVER_FILES or VK_ICD_FILENAMES has none: unset that variable",
   "The game needs mesh shaders, which Mesa's own driver does not have for this board. Mandy can install one that has them, for the game alone.": "The game needs mesh shaders, which Mesa's own driver does not have for this board. Mandy can install one that has them, for the game alone.",

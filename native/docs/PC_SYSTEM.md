@@ -185,6 +185,8 @@ would want one. **Their number must stay 0009000000000001: the saves are filed u
 - Once the new version is in its place and has been looked at, the last one is called `v<n>.old-<which took its place>` until the next save, as the usual
   engine has it (`xgamesave.rs`), and the one before that goes. Anything else (a damaged one, another PC's in a folder that is synchronised) is moved as it is
   to `saves-set-aside` beside `saves`. The saves of the evenings before are in `saves-before-native`.
+- A save goes on from the version the game wrote or read last in this run, not from the highest number. Where the two are not the same, where its own is
+  gone or has another date, or where it read one that came behind its back, nothing is removed: all that was there goes to `saves-set-aside`.
 - **What somebody else has open** just then is waited for, up to five seconds for one thing the game asks (`system/patience.rs`). A new version does not wait
   for that: a virus scanner or a backup looks into every file that is a moment old, and Windows renames no folder as long as anybody has a file of it open, so
   the files get a second name in the version's folder instead, the manifest last.
@@ -493,6 +495,8 @@ are tried, each also in plain stereo. The engine looks again only when Windows r
 while there is no sound at all, and when the right output can be had again.
 How many loudspeakers there are the engine asks Windows itself, and picks its layout by that. The log says both ("Windows mixes for … channels").
 On headphones it takes two channels or eight, so an output that says it is headphones and is set to 5.1 (some sound cards) counts as loudspeakers.
+
+On a 5.1 output whose surround speakers are rear ones, Windows drops the side channels the engine asks for: they are asked for as rear ones there (`LEONIDA_AUDIO_51_REAR`, on unless `0`; the usual engine's `rear_speakers.rs`, built into `leonida-native-sound`).
 
 ## What nobody has
 

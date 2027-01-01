@@ -1,0 +1,27 @@
+# A cascade of 2048 x 2048, a cell for 8 x 8 of its texels.
+each
+rounds 8
+again 32
+dispatch 32 32 1
+b128 = 0 2047
+b129 f 0 1
+b129 @84 = 2048.0
+size s0 256 256
+s0 f 0 1
+s0 @0+4 f 0 0.6
+s0 @1+4 f 0.5 1
+edges s0
+size u0 256 256
+u0 = 7.0
+size u1 32 32
+u1 = 7.0
+size u2 64 64
+u2 = 7.0
+size u3 128 128
+u3 = 7.0
+size u4 32 32
+u4 = 7.0
+size u5 64 64
+u5 = 7.0
+size u6 128 128
+u6 = 7.0

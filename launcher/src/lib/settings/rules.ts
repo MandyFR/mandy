@@ -331,6 +331,9 @@ export function xessUpscalerWanting(values: Values, packages: readonly Package[]
   )
 }
 
+/** The package of Microsoft's DirectStorage, which the textures for the card need (card_textures.rs has the same name). */
+export const DIRECTSTORAGE_PACKAGE = 'dstorage'
+
 /** The packages only an NVIDIA card can use: DLSS (its variants), Streamline and the MFG Unlocker. */
 const NVIDIA_PACKAGES = /^(dlss|streamline|mfg)/
 

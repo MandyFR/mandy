@@ -1,0 +1,18 @@
+# Without a vector: 30 rows of nought. 
+rounds 2
+again 32
+dispatch 2 1 1
+b128 = 2 64 128 0  0 112 30 0
+kind e0.0 buf w u
+size e0.0 32768
+e0.0 bits 0 15 u 0x3000 0x3e00
+e0.0 bits 15 1 u 0 1
+e0.0 @0+997 one 0 0x0001 0x7bff 0x8000
+kind e0.1 buf w u
+size e0.1 1024
+e0.1 bits 0 15 u 0x2c00 0x4400
+e0.1 bits 15 1 u 0 1
+e0.1 @0+37 = 0
+kind e0.2 buf w u
+size e0.2 1024
+e0.2 = 7

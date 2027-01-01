@@ -1333,15 +1333,44 @@ fn asked(value: Option<&std::ffi::OsStr>) -> Option<Option<PathBuf>> {
     Some(named_folder(value))
 }
 
+/// The one file a release ships in the place of the folder's small ones, under the folder: a build leaves them as they are.
+const PACK: &str = "packed/all.bin";
+
+/// `dir`, or where what [`PACK`] holds is unpacked for it: in the cache, once for a release. Files beside it, left by the
+/// release before, are not looked at, not even when it cannot be unpacked: they read other bindings than this build's.
+fn unpacked(dir: PathBuf) -> PathBuf {
+    static DONE: std::sync::Mutex<Option<(PathBuf, PathBuf)>> = std::sync::Mutex::new(None);
+    let pack = dir.join(PACK);
+    if !pack.is_file() {
+        return dir;
+    }
+    let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, to)) = done.as_ref().filter(|(of, _)| *of == dir) {
+        return to.clone();
+    }
+    let cache = leonida_core::Config::load().and_then(|config| config.cache_subdir("shader-replace"));
+    let places = [cache.ok(), Some(std::env::temp_dir().join("mandy-shader-replace"))];
+    for into in places.into_iter().flatten() {
+        match leonida_packed::folder(&pack, &into) {
+            Ok(to) => {
+                *done = Some((dir, to.clone()));
+                return to;
+            }
+            Err(e) => tracing::warn!(pack = %pack.display(), into = %into.display(), "shader replacements: not unpacked: {e}"),
+        }
+    }
+    pack.parent().map(Path::to_path_buf).unwrap_or(dir)
+}
+
 /// The replacements' folder: the one `LEONIDA_SHADER_REPLACE` names, none
 /// when it is an off value, else the first of [`candidates`] that exists.
 /// `None`: no shader is replaced.
 fn folder() -> Option<PathBuf> {
     if let Some(named) = asked(std::env::var_os("LEONIDA_SHADER_REPLACE").as_deref()) {
-        return named;
+        return named.map(unpacked);
     }
     let exe = std::env::current_exe().ok()?;
-    candidates(exe.parent()?).into_iter().find(|dir| dir.is_dir())
+    candidates(exe.parent()?).into_iter().find(|dir| dir.is_dir()).map(unpacked)
 }
 
 /// Where the replacements' folder should be when there is none although nothing switched it off
@@ -2840,6 +2869,22 @@ mod tests {
 
     /// Without a variable: `shader-replace` beside the executable, then the build tree's when the executable is in
     /// `target\<profile>`; a test binary in `deps` takes the folder beside it only.
+    /// The pipelines made with the replacements are known by this: a release that ships them in one file makes none anew for it.
+    #[test]
+    fn an_unpacked_folder_is_the_same_as_the_loose_one() {
+        let at = tempfile::tempdir().unwrap();
+        let (loose, pack) = (at.path().join("loose"), at.path().join("all.bin"));
+        std::fs::create_dir_all(loose.join("raw")).unwrap();
+        for (name, bytes) in [("a.dxil", &b"one"[..]), ("raw/a.dxil", b"one more"), ("raw/empty", b"")] {
+            std::fs::write(loose.join(name), bytes).unwrap();
+        }
+        std::fs::write(&pack, include_bytes!("../../../launcher/scripts/pack.example.bin")).unwrap();
+        let unpacked = leonida_packed::folder(&pack, &at.path().join("cache")).unwrap();
+        assert_eq!(super::folder_identity(&unpacked), super::folder_identity(&loose));
+        std::fs::write(loose.join("a.dxil"), b"two").unwrap();
+        assert_ne!(super::folder_identity(&unpacked), super::folder_identity(&loose));
+    }
+
     #[test]
     fn the_default_folders_are_beside_the_exe_then_the_build_trees() {
         use std::path::Path;

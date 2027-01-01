@@ -108,8 +108,6 @@ struct Average {
     passes: Option<[Pass; 2]>,
     /// The first average, of this size.
     made: Option<([u32; 2], ID3D12Resource)>,
-    /// Those that lists on their way may still use.
-    left: Vec<(Instant, ID3D12Resource)>,
 }
 
 /// What is made for one device. (The game has one. Tests have the card and the software adapter in one process, and what one of them made brings the
@@ -137,9 +135,8 @@ fn kept_for<'a>(all: &'a mut Vec<Kept>, device: &ID3D12Device) -> &'a mut Kept {
 impl Average {
     /// Has all of it made for a picture of `size`.
     fn ready(&mut self, device: &ID3D12Device, size: [u32; 2]) -> Result<(&mut [Pass; 2], &ID3D12Resource), String> {
-        self.left.retain(|(since, _)| since.elapsed() < Duration::from_secs(5));
         if self.made.as_ref().is_some_and(|m| m.0 != size) {
-            self.left.extend(self.made.take().map(|m| (Instant::now(), m.1)));
+            LEFT.put(self.made.take().map(|(_, made)| Old(vec![made])));
         }
         if self.passes.is_none() {
             let pass = |code, writes| Pass::with_buffers(device, code, WORDS as u32 + 12, 6, writes, [2, 0]);
@@ -248,7 +245,7 @@ impl Recorder {
             let grained = super::raw() && grain();
             let more = if grained { seen(DEPTH.0, DEPTH.1, false).zip(seen(1, WENT, false)).map(|((depth, _), (went, _))| (depth, went)) } else { None };
             let now = r.space.frames();
-            let rays = held(&RAYS).as_ref().filter(|(frame, _)| now.abs_diff(*frame) <= 1).and_then(|(_, t)| t.upgrade()).ok_or_else(|| missing("whose the rays are is"))?;
+            let rays = held(&RAYS).as_ref().filter(|(frame, _)| now.abs_diff(*frame) <= 1).and_then(|(_, t)| Tex::still(t)).ok_or_else(|| missing("whose the rays are is"))?;
             let of = size(&lit);
             if [&samples, &material, &rays].iter().any(|t| size(t) != of) {
                 return Err(format!("the engine writes {of:?}, from {:?}, {:?} and {:?}", size(&samples), size(&material), size(&rays)));

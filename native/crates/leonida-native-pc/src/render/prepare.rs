@@ -13,7 +13,7 @@
 //!
 //! Whether something is missing takes two seconds to find out. So once nothing is, that is written down with all it depends on ([`Ready`]).
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::os::windows::{io::AsRawHandle, process::CommandExt};
 use std::path::{Path, PathBuf};
@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use leonida_time_left::{Countdown, Pace, Times, awake, step, tells};
+use leonida_time_left::{Countdown, Pace, Times, awake, plausible, step, tells};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
@@ -47,10 +47,10 @@ use super::filling::{self, Memory};
 use super::finished::{self, Finished, Mark};
 use super::pack::Pack;
 use super::pipelines::{Missing, Pipelines, QUAD_MASK_SHADER};
-use super::start::{ONLY_PREPARES, Places, broken as known_broken, folder, kept, known};
+use super::start::{NOT_WHOLE, ONLY_PREPARES, Places, broken as known_broken, folder, kept, known};
 use super::{card, created, driver, renewed, stuck, trial, unused, usual};
 use crate::panels::waiting::{self, Wish};
-use crate::system::{gone, log_beside, roomy};
+use crate::system::{free_on_disk, gone, lacking, log_beside};
 
 /// So many threads do it (1: all of the processor's but two), and then the process ends.
 const COMPILES: &str = "LEONIDA_NATIVE_RENDER_COMPILE";
@@ -222,15 +222,6 @@ fn gone_from(folder: &Path, all: bool) -> std::io::Result<usize> {
 
 /// How many threads compile before play; nought: all but two.
 static THREADS: AtomicU32 = AtomicU32::new(0);
-
-/// The same as a number.
-fn threads_to_compile() -> u32 {
-    let all = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
-    match THREADS.load(Relaxed) {
-        0 => all.saturating_sub(2).max(1),
-        n => n,
-    }
-}
 
 pub(crate) fn set_threads(n: u32) {
     THREADS.store(n, Relaxed);
@@ -438,15 +429,21 @@ fn compiled_for(head: &[u8], places: &Places, files: &[PathBuf], amd: bool) -> b
         return is;
     }
     let lost = mark.as_ref().zip(said.as_ref()).is_some_and(|(mark, was)| finished::repairs() && mark.is_stale(was));
+    // (What is kept for another driver goes when the files are opened ([`Compiled::open`]): that room counts.)
+    let roomy = || lacking(free_on_disk(&folder).saturating_add(compiled::goes_at_open(&folder, head))) == 0;
     // (Without room for more what is there has to do.)
-    if let Some(place) = place.filter(|_| !lost || !roomy(&folder)) {
+    if let Some(place) = place.filter(|_| !lost || !roomy()) {
         Broken::gone_over(&folder);
         finished::watch(mark);
         reads_ahead(place);
         return true;
     }
-    if !roomy(&folder) {
+    if !roomy() {
         tracing::warn!("PC renderer: whether pipelines are missing is not looked at: there is too little room for them in {}", folder.display());
+        let free = free_on_disk(&folder).saturating_add(compiled::goes_at_open(&folder, head));
+        if let Some([about, text]) = told_of_room(&folder, free) {
+            crate::panels::lasting_notice(about, text);
+        }
         return false;
     }
     ready.no_longer();
@@ -456,8 +453,7 @@ fn compiled_for(head: &[u8], places: &Places, files: &[PathBuf], amd: bool) -> b
     // (What earlier starts took, beside the folder of the pipelines: `apps/game/src/play.rs` goes by it, too.)
     let times = places.pipelines.with_file_name(Times::FILE);
     let mac = crate::panels::on_mac();
-    let known = Times::read(&times).each(step::NATIVE_PIPELINES);
-    let (began, from, mut speed) = (Instant::now(), awake(), if mac { Speed::on_a_mac(known, threads_to_compile()) } else { Speed::new(known) });
+    let (began, from, mut speed) = (Instant::now(), awake(), Speed::of(&Times::read(&times)));
     let (mut tried, mut shown, mut said, mut last) = (false, false, false, Far::default());
     // The launcher that started all this shows it too (`apps/game/src/play.rs` hands it on).
     let shows = std::env::var("MANDY_LAUNCHER").is_ok_and(|v| v.trim() == "1");
@@ -529,7 +525,7 @@ fn compiled_for(head: &[u8], places: &Places, files: &[PathBuf], amd: bool) -> b
         Ok((true, names, _)) => {
             Broken::gone_over(&folder);
             tracing::info!("PC renderer: everything is compiled before play: {missing} pipelines, {minutes:.1} minutes");
-            let _ = Times::add(&times, &took(last, awake() - from));
+            let _ = Times::take(&times, &took(last, awake() - from));
             let place = Place::among(&names, amd);
             if amd && place.is_none() && driver::of_amd(&names) {
                 tracing::warn!("PC renderer: AMD's driver had no first archive for what was compiled: the next start looks again");
@@ -554,12 +550,16 @@ fn compiled_for(head: &[u8], places: &Places, files: &[PathBuf], amd: bool) -> b
             tracing::warn!(why, "PC renderer: pipelines are not compiled before play");
         }
     }
+    // (The disk may have filled while they were made: then the process that compiles kept no more of them.)
+    if let Some([about, text]) = told_of_room(&folder, free_on_disk(&folder)).filter(|_| !whole) {
+        crate::panels::lasting_notice(about, text);
+    }
     if let Some([about, text]) = says.map(|keys| keys.map(leonida_native_usual::words)) {
         crate::panels::lasting_notice(about, text);
     }
     if shown && waiting::wish() == Wish::End {
         tracing::info!("the player closed the window before the game had begun");
-        gone(0);
+        gone(closed_with(only_prepares, whole));
     }
     // (It goes when the game's own window is there.)
     waiting::begins();
@@ -615,7 +615,7 @@ fn depends(places: &Places) -> Vec<PathBuf> {
     let own = own_list(places);
     // (Named only where it is: nobody without mods looks through everything again for it.)
     let more = Some(places.more()).filter(|more| more.is_file());
-    std::iter::once(places.programs.clone()).chain(more).chain(places.packed()).chain(known(places).into_iter().filter(|list| *list != own)).collect()
+    std::iter::once(places.programs.clone()).chain(more).chain(places.packed().and_then(Result::ok)).chain(places.woven().and_then(Result::ok)).chain(known(places).into_iter().filter(|list| *list != own)).collect()
 }
 
 /// This PC's own list ([`super::met`]).
@@ -913,6 +913,25 @@ fn says_what_was_in_hand(held: &[(bool, String)], goes_on: bool, code: u32) {
     }
 }
 
+/// The code the game ends with when the window is closed before it has begun. Where only the preparation was asked for, 0 says that all of it is done.
+fn closed_with(only_prepares: bool, whole: bool) -> u32 {
+    if only_prepares && !whole { NOT_WHOLE } else { 0 }
+}
+
+/// What the player reads where the disk of `folder`, with `free` bytes, has no room for the pipelines: how much is to be freed, and where. The usual engine's
+/// texts, in every language.
+fn told_of_room(folder: &Path, free: u64) -> Option<[String; 2]> {
+    let lacks = Some(lacking(free)).filter(|&lacks| lacks > 0)?;
+    // (Up to the next tenth: so much is enough.)
+    let tenths = (lacks as f64 * 10.0 / f64::from(1 << 30)).ceil();
+    let gigabytes = leonida_core::i18n::decimal(&format!("{:.1}", tenths / 10.0));
+    let drive = match folder.components().next() {
+        Some(std::path::Component::Prefix(drive)) => drive.as_os_str().to_string_lossy().trim_start_matches(r"\\?\").to_owned(),
+        _ => folder.display().to_string(),
+    };
+    Some(["notice.disk.lacks", "notice.disk.free_some"].map(|key| leonida_core::i18n::format(key, &[&drive, &gigabytes])))
+}
+
 /// What the player reads behind the step before play that came to this ([`by_another`]), if anything.
 fn told_after(came: &Result<(bool, Vec<String>, u32), String>) -> Option<[&'static str; 2]> {
     match came {
@@ -979,6 +998,20 @@ impl Stands {
     }
 }
 
+/// How much of the time that `work` takes is over when `done` of it is, as so much of the work: for the whole list, whose first pipelines are the largest and whose
+/// small ones come in one go. (Two starts of an M4 Max with nothing in D3DMetal's store, 368 and 333 s, went like this to within two in a hundred all the way. An
+/// RTX 5070 Ti's of 583 s had 33, 68, 137 and 326 s behind it by this where it was at 31, 60, 120 and 300.)
+fn over(done: u32, work: u32) -> u32 {
+    const AT: [(f64, f64); 13] =
+        [(0.0, 0.0), (0.05, 0.071), (0.1, 0.128), (0.2, 0.235), (0.3, 0.357), (0.4, 0.47), (0.5, 0.569), (0.6, 0.649), (0.7, 0.729), (0.72, 0.79), (0.8, 0.865), (0.9, 0.931), (1.0, 1.0)];
+    let is = f64::from(done) / f64::from(work.max(1));
+    let part = AT.windows(2).find(|two| is <= two[1].0).map_or(1.0, |two| {
+        let ((from, low), (to, high)) = (two[0], two[1]);
+        low + (high - low) * (is - from) / (to - from)
+    });
+    (part * f64::from(work)) as u32
+}
+
 /// How long it still takes: as it went on this PC before, and more and more as it goes now ([`Pace`]).
 #[derive(Default)]
 struct Speed {
@@ -986,27 +1019,21 @@ struct Speed {
     known: Option<f64>,
     goes: Option<Pace>,
     said: Countdown,
-    /// On a Mac: the seconds for a unit to begin with, and what was done when, lately.
-    mac: Option<f64>,
-    seen: VecDeque<(f64, u32)>,
-    first: Option<f64>,
-    /// When it began, and how much of the time was over when that was asked last.
+    /// When it began, and how much of the time was over when that was asked last ([`Self::share`]).
     began: Option<f64>,
     share: u32,
 }
 
 impl Speed {
-    fn new(known: Option<f64>) -> Speed {
-        Speed { known, ..Speed::default() }
+    /// By what a start before took here, and by what the programs of this one tell, so that a time is known at a PC's first start, too
+    /// (`apps/game/src/play.rs` notes it behind them).
+    fn of(times: &Times) -> Speed {
+        let (known, foreseen) = (times.each(step::NATIVE_PIPELINES), times.each(step::NATIVE_FORESEEN));
+        Speed::new(foreseen.map_or(known, |foreseen| Some(plausible(known, foreseen))))
     }
 
-    /// On a Mac the first are the largest, and they count once they are done: what goes by the last seconds has it wrong by twice as much and more. So it
-    /// begins with what a start before took there, else with what an M4 Max does (a quarter of a millisecond of a thread for each of [`Pipelines::work`]),
-    /// and goes over to what this one does within some minutes.
-    fn on_a_mac(known: Option<f64>, threads: u32) -> Speed {
-        const OF_A_THREAD: f64 = 0.25e-3;
-        let known = known.filter(|secs| (1e-7..1.0).contains(secs));
-        Speed { mac: Some(known.unwrap_or(OF_A_THREAD / f64::from(threads.max(1)))), ..Speed::default() }
+    fn new(known: Option<f64>) -> Speed {
+        Speed { known, ..Speed::default() }
     }
 
     /// How much of the time it takes is over at `secs` when so much is `left`, in thousandths. It never goes back.
@@ -1018,30 +1045,15 @@ impl Speed {
     }
 
     /// How long the rest takes at `secs`; nothing: that is not known yet.
-    fn left(&mut self, secs: f64, Far { done, work, .. }: Far) -> Option<Duration> {
+    fn left(&mut self, secs: f64, Far { done, work, missing, looked, .. }: Far) -> Option<Duration> {
         if work == 0 {
             return None;
         }
         if done >= work {
             return Some(Duration::ZERO);
         }
-        if let Some(each) = self.mac {
-            const GOES_OVER: f64 = 120.0;
-            const BACK: f64 = 60.0;
-            let over = secs - *self.first.get_or_insert(secs);
-            if self.seen.back().is_none_or(|(then, _)| secs - then >= 1.0) {
-                self.seen.push_back((secs, done));
-            }
-            // (The half of the time so far: a minute says little where the large ones come first.)
-            while self.seen.get(1).is_some_and(|(then, _)| secs - then >= BACK.max(over / 2.0)) {
-                self.seen.pop_front();
-            }
-            let &(then, was) = self.seen.front()?;
-            // What it began with counts less and less.
-            let begun = GOES_OVER * GOES_OVER / (GOES_OVER + over);
-            let speed = (f64::from(done.saturating_sub(was)) + begun / each) / (secs - then + begun);
-            return Duration::try_from_secs_f64(f64::from(work - done) / speed).ok();
-        }
+        // (Of a whole list it is known which part of the time is over when so much of the work is done.)
+        let done = if tells(missing as usize, looked as usize) { over(done, work) } else { done };
         let pace = self.goes.get_or_insert_with(|| Pace::new(self.known, f64::from(work), secs));
         let left = pace.left(secs, f64::from(done), f64::from(work - done));
         // (0: it never was known.)
@@ -1115,7 +1127,8 @@ pub fn compile_everything(places: &Places, threads: usize) -> Result<(), String>
     let finished = finished(device, folder(places).as_deref());
     // (Without it nobody knows which of those that are kept AMD's driver has finished: then it is not said that all are.)
     let known_finished = finished.is_some() || !card::amds_driver();
-    let pack = Pack::open(&places.programs)?.with_others(std::env::var_os("LEONIDA_NATIVE_RENDER_SWAP").map(Into::into)).with_more(&places.more()).with_packed(places.packed().as_deref()).with_woven(places.woven().as_deref());
+    let pack = Pack::open(&places.programs)?.with_others(std::env::var_os("LEONIDA_NATIVE_RENDER_SWAP").map(Into::into)).with_more(&places.more());
+    let pack = places.with_other_forms(pack);
     pack.read_ahead();
     let pack = Arc::new(pack);
     let broken = known_broken(device, folder(places).as_deref(), false);
@@ -1364,13 +1377,10 @@ fn all(
         let Some(_begun) = turn_of.begins(&tight, &|| over.load(Relaxed)) else { return drop(skipped.fetch_add(1, Relaxed)) };
         let (_, (of, quad)) = &wanted[i];
         let (began, suspect) = (Instant::now(), first.get(&i).copied());
-        let (mut place, mut without) = (suspect, false);
+        let (mut place, mut without) = (None, false);
         let mut begins = |name, of: &dyn std::fmt::Display| {
             if let Some(hand) = hand {
-                match suspect {
-                    Some(at) => hand.alone(at),
-                    None => place = hand.begins(name, of),
-                }
+                place = begins_form(hand, suspect, place, name, of);
             }
         };
         let kept = pipelines.keep_told(of, *quad, &mut begins);
@@ -1398,7 +1408,8 @@ fn all(
             let since = Instant::now();
             driver::quiet(&mut |_| since.elapsed() < CALM);
         }
-        match hand.zip(place) {
+        // (A suspect of which no form was begun still has its place.)
+        match hand.zip(place.or(suspect)) {
             Some((hand, at)) if without => hand.has_no_memory(at),
             Some((hand, at)) => hand.ends(at),
             None => {}
@@ -1422,6 +1433,23 @@ fn all(
         tracing::warn!("PC renderer: what is compiled cannot be written: is the disk full?");
     }
     Ok((said(at), whole && has_list))
+}
+
+/// The place in `hand` of the form `name` of a pipeline, which is begun now; `before` is that of the form tried before it, and is given back. A `suspect`'s
+/// first form is the one it has its place for; every one is made alone.
+fn begins_form(hand: &InHand, suspect: Option<usize>, before: Option<usize>, name: Name, of: &dyn std::fmt::Display) -> Option<usize> {
+    if let (Some(at), None) = (suspect, before) {
+        hand.alone(at);
+        return suspect;
+    }
+    if let Some(at) = before {
+        hand.ends(at);
+    }
+    let place = hand.begins(name, of);
+    if let Some(at) = place.filter(|_| suspect.is_some()) {
+        hand.alone(at);
+    }
+    place
 }
 
 /// The pipelines that are a program of the pack and nothing else: those of compute. (What draws has a state besides, which only the engine says.) The

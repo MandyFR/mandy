@@ -5,7 +5,8 @@
 //! work may touch when the work is sent. What is made later that work does not know, and if it reads a texture there macOS ends it ("GPU Address Fault"), and after a
 //! second one it runs nothing of the game's any more (docs/macos.md, "When the card gives up"). A texture in a heap that was there already does no harm, nor does a buffer.
 //!
-//! So such a view stands aside when it is written ([`super::views::Views`]) and is shown just before the next lists are sent, which are the first that need it: by then
+//! What comes for the next heap of views has nothing to wait for: lists that get that one are sent later ([`super::views::heaps`]). But what the engine writes goes into heaps that lists
+//! have. So such a view stands aside there when it is written ([`super::views::Views`]) and is shown just before the next lists are sent, which are the first that need it: by then
 //! the card is mostly through with those that do not know its memory, and if it is not, whoever sends lists waits for it ([`Behind::wait`]). (Whoever wrote the view
 //! waited at first. That was a thread that records the frame, and half a second of every minute.)
 use std::collections::VecDeque;

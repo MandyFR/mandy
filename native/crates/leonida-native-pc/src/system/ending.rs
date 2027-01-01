@@ -45,11 +45,19 @@ pub(super) fn imports() -> Vec<Ours> {
 const STOOD_STILL: [usize; 4] = [0x23C_F683, 0x221_5C35, 0x221_5DA9, 0x258_B000];
 
 /// Where the engine stops the game itself (int3), and why, as far as that is known. The launcher says the same if it was at the start.
-const KNOWN_ENDS: [(usize, &str); 4] = [
+const KNOWN_ENDS: [(usize, &str); 12] = [
     (0x247_3E88, "the picture needs more room at one time than there is; a lower DLSS mode or lower quality options need less"),
     (0x3_1F50, "a frame's memory was full"),
     (0x1CE_6E13, "a file of the game is damaged, or not the original one"),
     (0x4DA_6315, "what a file of the game holds could not be unpacked; it may be damaged"),
+    (0x32E_4E04, "it had no room for one more model of a vehicle; mods that add vehicles take of that room"),
+    (0x377_CE77, "it had no room for one more model of a weapon; mods that add weapons take of that room"),
+    (0x183_130C, "it had no room for one more model of a person; mods that add people take of that room"),
+    (0x524_8F91, "it had no room for one more of its models, in one of three pools"),
+    (0x267_7612, "it had no room for one more of its models, in the table of them all"),
+    (0x3E4_2D40, "it had no room for one more piece of its lists of files that are wanted"),
+    (0x3E4_2A8D, "it had no room for one more list of files that are wanted"),
+    (0x3E4_25DA, "it had no room for one more of the things it has by name while something names them"),
 ];
 
 /// What the log says of an end at `at`: why, if that is known, and where. (What was in the registers and who called is said after it.)
@@ -79,6 +87,9 @@ fn crashed(at: usize) {
             tracing::error!("{}", ends_here(at, super::base()));
             if let Some(calls) = leonida_native_loader::calls_of_the_crash() {
                 tracing::error!("in the registers then: {calls}");
+            }
+            if let Some(rooms) = leonida_native_usual::rooms() {
+                tracing::error!("{rooms}");
             }
         });
     }
@@ -197,6 +208,7 @@ fn end_then(why: &str, then: impl FnOnce() + Send + 'static) {
 fn last_things() {
     // (Friends hear of it at once, not after twenty seconds of silence.)
     leonida_native_online::goodbye(GOODBYE);
+    crate::render::flush_gdeflate();
     if !saves::shut(SAVES) {
         tracing::warn!("saves: not everything handed in is on disk yet, and the game ends");
     }

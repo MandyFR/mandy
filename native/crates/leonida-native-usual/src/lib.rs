@@ -121,6 +121,11 @@ pub fn last_step(what: &str) {
     leonida_loader::last_steps::said(format_args!("{what}"));
 }
 
+/// How full the game's pools were seen that it ends itself for when one is full, for what the log says of a crash. (Nothing of the game is read.)
+pub fn rooms() -> Option<String> {
+    crowd_room::seen()
+}
+
 /// Whether drops of rain fall, whoever sees to the weather; none: not known, before [`install`] or on another build of the game.
 pub fn drops_fall() -> Option<bool> {
     weather::drops_fall()
@@ -205,6 +210,8 @@ pub unsafe fn install(base: usize, host: Host) {
     }
     if weather == Weather::Ours {
         crate::weather::install(BUILD, base);
+    } else {
+        tracing::warn!("weather: this engine's own weather is asked for (`weather` on rain or varied, LEONIDA_NATIVE_RAIN_FIX or LEONIDA_NATIVE_WEATHER_FIX), so LEONIDA_RAIN_FIX, LEONIDA_WEATHER_FIX and LEONIDA_WET_GROUND do nothing");
     }
     // SAFETY: the caller's promise.
     unsafe { mapmark::install_for(BUILD, base) };

@@ -158,10 +158,15 @@ if ($shaderFiles.Count -eq 0) { throw "-ShaderReplace holds no file: $ShaderRepl
 if (-not (Test-Path -LiteralPath (Join-Path $shaderRoot 'shadow-atlas-layout') -PathType Leaf)) {
   throw "-ShaderReplace has no shadow-atlas-layout mark (not a build of this tree): $ShaderReplace"
 }
-foreach ($file in $shaderFiles) {
-  $relative = $file.FullName.Substring($shaderRoot.Length).TrimStart('\', '/') -replace '\\', '/'
-  $entries["shader-replace/$relative"] = Get-InputFile $file.FullName "-ShaderReplace $relative"
+# Both pressed (pack.mjs): a zip alone makes 23 MB more of them, and some hosts take no file over 100 MB.
+$pressed = Join-Path ([System.IO.Path]::GetTempPath()) "mandy-pressed-$PID"
+New-Item -ItemType Directory -Force -Path $pressed | Out-Null
+foreach ($one in @(@('folder', $shaderRoot, 'all.bin'), @('file', $entries['pipeline-recipes.bin'], 'pipeline-recipes.bin'))) {
+  & node (Join-Path $PSScriptRoot 'pack.mjs') $one[0] $one[1] (Join-Path $pressed $one[2])
+  if ($LASTEXITCODE -ne 0) { throw "pack.mjs did not press $($one[1])" }
 }
+$entries['shader-replace/packed/all.bin'] = Join-Path $pressed 'all.bin'
+$entries['pipeline-recipes.bin'] = Join-Path $pressed 'pipeline-recipes.bin'
 
 $linuxLine = ''
 $linuxSums = $null
@@ -249,6 +254,7 @@ finally {
   $zip.Dispose()
   if ($linuxSums) { Remove-Item -LiteralPath $linuxSums -Force }
   if ($macSums) { Remove-Item -LiteralPath $macSums -Force }
+  Remove-Item -LiteralPath $pressed -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 $zipItem = Get-Item -LiteralPath $zipPath

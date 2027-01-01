@@ -21,6 +21,8 @@ first one of this folder.
 
 - **Tequila** (GPL-3.0-or-later): the new streamed texture creation budget in `files_card.rs`, by **Marc Mas**
   (`9fa07076`), with later adjustments by **recompdev** (`6c821b9a`).
+- **Vodka** by skuza (`github.com/skuza-oss/vodka`, GPL-3.0-or-later): its `ff08ad6` and `e9debac` (vodka#4069, reported in vodka#4921) are the source of the
+  raw mouse input looked at once a second and taken back from an overlay (`leonida-native-input` `mouselook.rs`, `keep_raw_mouse`), by way of the classic engine's.
 - **Darner**, what its `native/`, `crates/darner-pack`, `crates/darner-shader` and `shaders/replace` had new up to commit
   `0efee44de` (26 December 2026), without TrueKeys, its F1 menu and its own frame generation by XeSS. What those files say of their origins:
 
@@ -112,6 +114,7 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
   job from going ahead"; `apps/leonida/src/subrender/wakes.rs`, which it has in as it stands): as in the classic engine, after Vodka by skuza (`github.com/skuza-oss/vodka`,
   v0.7.6 and v0.9.0) and larp-more-better by cuddlyblanket (`v0.8.1`), GPL-3.0-or-later; `docs/credits.md` has the rest.
 - **One thread at a time for an animated object** (`leonida-native-pc` `engine/bones.rs`): Hustler AMD (its development branch, 27 December 2026, GPL-3.0-or-later).
+- **No memory at all is no answer** (`leonida-native-pc` `render/card.rs`, `given`): the idea is Sinkleberg's (`github.com/Sinkleberg/vodka-continued`, `2616370c`, GPL-3.0-or-later).
 - **The memory of a card inside a processor** (`leonida-native-pc` `render/card.rs`, `memory_for`): Hustler AMD (`5378dc8`, GPL-3.0-or-later).
 - **A target masked whole that is written with what it holds** (`leonida-native-pc` `render/pipelines.rs`, `HELD`): as in the classic renderer, after Zum0DePapaya's
   larp#3990 (GPL-3.0-or-later).
@@ -1409,7 +1412,7 @@ The lines of the first commit that named somebody, with their numbers there. The
 - 1761: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
 - 2044: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
 
-`shaders/replace/fog_tiles.hlsli`, `shaders/replace/fog_tiles_burst.hlsli` and the fifteen programs that include them
+`shaders/replace/fog_tiles.hlsli`, `shaders/replace/fog_tiles_burst.hlsli` and the seventeen programs that include them
 
 - From recompdev/tequila v1.0.0 (`4132e909`, and `f5398173` for the look-up of the clouds' shadow; GPL-3.0-or-later), its `shaders/replace/gather_classified.hlsli` and
   `gather_classified_burst.hlsli`. Ours: the precise length of a step, the registers of this pack by names a program defines, and the lamps' rows as constants.
@@ -1488,7 +1491,21 @@ threads), `files.rs`, `files_card.rs` (what goes ahead, buffers given back, work
 - `fd46520032208bed`, `65de113e23fa4fdd`, `804b342cb4b9d1e9`, `tiled_sun_shadow.hlsli`, `2809db6c31de483d`, `9d1d228b02e56a96` and `ray_bin_offsets.hlsli` are from later
   versions of it (`b2c61554`, `c94d54f4`, `a2451538`, `89c98171`), by way of the usual engine's `../shaders/replace`.
 - `4fb416369fc50b6e` and `meshlets.hlsli` are from COROQ (`a4ce2e71`, `7e7c01b1`, GPL-3.0-or-later), copyright (C) 2026 the Coroq contributors.
+- `adc5c689b0552cc2`, `89a622617919c92a`, `9b330a4c15bc3e97`, `ff2afa5e9a460ff0`, `foliage_props.hlsli`, `foliage_shadows.hlsli`, `foliage_mesh.hlsli` and `foliage_wind.hlsli` are from a later version of the first (`44d64963`, as of `156812b6`;
+  GPL-3.0-or-later), after the ideas of EngineHook's `ray_jobs`, `late_lines` and `early_reads` (GPL-3.0-or-later). Ours say one count for a whole group, and make
+  numbers of bytes as our pack does. So is the step behind the compiler (`build.rs`, `@fused`), its `restore_mad`, written anew.
+  The reads in stages and the four vertices of a thread in `da22b2adfd4f76d3` are after its `rigid_fours.hlsli` (`1ad86a98`).
+- So are `0a2ea81ca59d6510`, `29f7805ffefc2e63` and `boned.hlsli` (`341218a1`); the registers of their packed form are put in place by our own step (`build.rs`, `@at`).
 - So is `940c2635dc1312f4` (`a4ce2e71`, its `diffuse_gather.hlsli`); that nought times what is endless or no number stays nought, as on the console, was put back here.
+- From later versions of recompdev/tequila (GPL-3.0-or-later): `10efcf59eb60cca7`, `764ca63daec9c616`, `87bf9e3f2bf2f052` and `shadow_cull.hlsli` (`ac303652`);
+  `3811b0734e389cd6`, `3d002bca51069e01`, `f753697c1c03772b` and `bright_blur.hlsli` (`04ff0b4f`); `7ddd1b511732d145`, `11eeb27c2d15980d`, `d3e5b737ea7cc150` and
+  `cluster_lights.hlsli` (`0ffc7737`); `51e19585b4753814`, `291822a279c07067` (`c2c7fc66`); `34d88edf583f3778` (`fa45b384`); `8cb27ccf2d50c606` (`d01013de`);
+  `be6ce5d849d51127` (`39028e69`), whose order of sums and products was put back to the title's here, and `922e1d0ee1e19a85` after it; `tiled_lighting.hlsli`,
+  `1cd9bc634417a981` and `a9a0b814cd938ec0` (`8307ddfb`), and `48e74d16cbfa45e3` and `1702071f810bed34` after them, whose panes of light with a front and an upward side that are not square to each other were made the title's;
+  the later forms of `84cab312955c0693` and `93cbd0fbe56c13e3` (`98e82491`);
+  `17e736204a05a105` (`9b730e56`, `36f9d011`), in which lanes without work of their own take on others', after EngineHook's
+  `ray_jobs.rs` and, before it, PengVIn, and a zero the compiler cannot see is from EngineHook's `early_reads.rs` (GPL-3.0-or-later).
+  What they bind was fitted to the packs here, and each was compared with the pack's own again.
 
 Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 
@@ -1571,10 +1588,16 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 - From recompdev/tequila (`f804bb17`, `ca3dfe5e`, GPL-3.0-or-later): generated pictures on a queue that computes, beside the next frame, and
   presented without the window's lock.
 
+`crates/leonida-native-pc/src/render/layouts.rs` (`Whole`, `Tracker::writes_all`), `recorder.rs` (`writes_depth_anew`)
+
+- From recompdev/tequila (`2181b3ed`, GPL-3.0-or-later): a depth texture is not copied for a program that writes all of it. Which programs do, and the
+  look at the size one of them goes by, are ours.
+
 `crates/leonida-native-pc/src/render/rings.rs`, `transfer.rs` (`bytes_back`)
 
 - From recompdev/tequila (`252087f5`, GPL-3.0-or-later): the bounds of the particles' emitters in the card's memory, and their way back. The switch,
   and that a function which is not as expected leaves things as they were, are ours.
+- From recompdev/tequila (`985fd302`, GPL-3.0-or-later): the list of what the reflections' rays hit in the card's memory too.
 
 `crates/leonida-native-pc/src/render/cached.rs` (`Piece`), `files_card.rs` (`Sizes`), `transfer.rs` (`Uploads::take`, `put_rows`)
 
@@ -1936,6 +1959,11 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After vodka-continued 1.1.6-beta.1 (`52de571f`, Eduard Suroviy, GPL-3.0-or-later): the inputs of generated frames are given out once their list is with the card.
 
+`crates/leonida-native-pc/src/render/views/heaps.rs`, `views.rs`, `recorder.rs` (`newest`)
+
+- After vodka-continued (`a982fa3a`, `12aaa7d6`, `4edb3d12`, `e642d19f`, `d30978e4`, `b2ce0df3`, `017a88e8`, Alexey Ivanov; `8b18e3c0`, Eduard Suroviy; GPL-3.0-or-later): a view is not
+  written over while a list that may read it is on its way. Written anew: three heaps made at the start, marks for what they lack, and copies each recorder has for itself are ours.
+
 `crates/leonida-native-pc/src/render/submit.rs` (`is_there`)
 
 - After vodka-continued 1.1.6-beta.1 (`42230667`, lixonik, GPL-3.0-or-later): a wait that is over does not end a call. That a word which once fell is waited for is ours.
@@ -1951,6 +1979,10 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-pc/src/render/transfer.rs` (`Uploads::take`)
 
 - After vodka-continued 1.1.6-beta.1 (`42230667`, lixonik, GPL-3.0-or-later): new room for uploads is made under no lock.
+
+`crates/leonida-native-pc/src/render/carry.rs` (`Books::take`, `make_room`, `land`)
+
+- After Suspect 3.3.0 (`12b1eae`, DKSus17, GPL-3.0-or-later), its patch 213: lists of copies share the memory their bytes wait in, and none is made or let go behind a lock others need.
 
 `crates/leonida-native-pc/src/render/driver.rs` (`thread`, `stack_of`)
 
@@ -1986,6 +2018,14 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - From clancy-larp v3.1.15 (`923634fc`, ka1qux, GPL-3.0-or-later): what paints and packs blocks waits, and a copy out of a texture shaders write.
 
+`crates/leonida-native-pc/src/settings/mod.rs` (`OFF_HERE`)
+
+- After h-amd (`25231ec`, GPL-3.0-or-later): the title's field for asynchronous compute goes to it as off where its queue is.
+
+`crates/leonida-native-pc/src/render/textures.rs` (`still`)
+
+- After Darner (`fdfb78aa`, trustno1-coder, GPL-3.0-or-later), by way of recompdev/tequila (`92369937`): Ray Reconstruction takes no texture the engine let go.
+
 `crates/leonida-native-pc/src/render/transfer.rs` (`what_fits`)
 
 - From clancy-larp (`b4b6486a`, ka1qux, GPL-3.0-or-later): a copy is cut to the level it goes into, and its tests. Found by edsuuu (VI-BR-PORT `7377418`).
@@ -2009,12 +2049,32 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 - After this repository's own `crates/leonida-shader/src/emit/bitcode/opt/quad_gradients.rs`: a texture read behind a branch that only some pixels of a quad take is
   one at the level the whole quad asks for. Which values all lanes have alike is told by this converter's own rules.
 
+`crates/leonida-native-pc/src/render/detile_fast.rs`, `files_tiles.rs` (`Read::lay`) (`LEONIDA_NATIVE_DETILE_FAST=0`: not)
+
+- From recompdev/tequila (`314ca8e0`, recompdev, GPL-3.0-or-later), its `render/detile_eh.rs`, which adapts EngineHook (`dfd0ad8`, GPL-3.0-or-later): fixed-size runs and row
+  bands written past the processor's caches straight into the upload memory. EngineHook credits VIctory and Leila (Darner) for the texture walk and records the
+  contributions of larp, ReVIctory and VK. The switch and the comparison over these layouts, are ours.
+
 `crates/leonida-native-pc/src/render/pipelines.rs` (`AGAIN`, `may_pass`, `put_off`)
 
 - From clancy-larp v3.1.17 (`d89b16bb`, ka1qux, GPL-3.0-or-later): a pipeline the driver refuses for a moment is asked for again. That no draw waits meanwhile, and that what the
   driver was at for long is not asked for again, is ours.
 
-`crates/leonida-native-pc/src/engine/object_room.rs` (`TASKS_POOL`), `../apps/leonida/src/crowd_room.rs` (the workers' objects) (both engines)
+`crates/leonida-native-pc/src/engine/object_room.rs` (`TASKS_POOL`), `../apps/leonida/src/crowd_room.rs` (models of 192 bytes) (both engines)
 
 - From clancy-larp v3.1.17 (`d89b16bb`, ka1qux, GPL-3.0-or-later), its `engine/object_room.rs`: the pool and the count in the log. The larger number it gives the pool
   is not taken over; the look into the table beside it is ours.
+
+`crates/leonida-native-pc/src/scale.rs` (`off`, `is_lit_whole`)
+
+- After recompdev's Tequila 1.2 (`059a684e`, thefrizzynero, GPL-3.0-or-later), which names EngineHook: a player who turns the upscaler off gets every pixel drawn, and a
+  picture over 4,096 pixels keeps the engine's size. Ours goes by the place where the engine asks for its size, which was there already.
+
+`crates/leonida-native-pc/src/render/gdeflate_*.rs`, `render/gdeflate_store/`, and their part in `files.rs`, `files_card.rs` and `limit.rs`
+
+- From recompdev's Tequila 1.2 (`9df44be1`, `9d977d1f`, `2bb22426`, thefrizzynero, GPL-3.0-or-later): textures packed for the card once and unpacked by the card itself
+  through DirectStorage, with the store on the disk, what fills it and the way back to the game's files. It names EngineHook's `enginehook-cache` and
+  EngineHook-Revamped's store with a cap,
+  and for the loader EngineHook's queue of requests (SavageCore, `crates/enginehook-d3d12/src/storage/`) and EngineHook-Revamped's way back to the files (Volteone,
+  `crates/enginehook-adapter/src/dstorage/tern.rs`), all GPL-3.0-or-later. Ours: the key by the game's archives and the mods' files, one switch for all of it, and how it goes through this
+  program's own copies of textures.

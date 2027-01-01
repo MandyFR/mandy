@@ -10,8 +10,10 @@
 //!   A loader that wants to know where the game is in memory is told (`mod_files::start_the_menu_host`). (origin: NOTICE.md)
 //! - **Mods made for a host that loads the game** wait for that call of the host's, which nobody makes here: it is made once for whoever stands in its place
 //!   ([`Awaited`]).
-//! - Left out, and said: MFG Unlocker and OptiScaler, which stand in for libraries of NVIDIA's that this engine has its own way with.
-use std::path::Path;
+//! - Left out, and said: MFG Unlocker and OptiScaler, which stand in for libraries of NVIDIA's that this engine has its own way with. So are the other files beside `leonida.exe` that go by a name of Windows' (`dxgi.dll`,
+//!   `version.dll`, `dinput8.dll`...): they act with the usual engine only, and the log names them ([`under_windows_names`]).
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HANDLE, HMODULE};
@@ -41,6 +43,13 @@ fn off(name: &str) -> bool {
 pub unsafe fn begin(base: usize, size: u32, entry: u32) {
     leonida_lua::set_image(base, size as usize);
     leonida_lua::set_memory_host(leonida_lua::MemoryHost { read: mem::read, write: mem::write });
+    // (Said with `LEONIDA_NO_MODS`, too: with the usual engine Windows takes them all the same.)
+    if let Some(dir) = std::env::var_os("LEONIDA_PROGRAM_DIR") {
+        let left = under_windows_names(Path::new(&dir));
+        if !left.is_empty() {
+            tracing::warn!("mods: beside leonida.exe, under names of Windows', and not loaded by this engine: {}", left.join(", "));
+        }
+    }
     if off("LEONIDA_NO_MODS") {
         tracing::info!("mods: none are loaded (LEONIDA_NO_MODS)");
     } else {
@@ -49,6 +58,13 @@ pub unsafe fn begin(base: usize, size: u32, entry: u32) {
     leonida_lua::start();
 }
 
+/// The files of the mods that were loaded, which may change what the game shows: the name, the length and the date of each.
+pub fn files_of_mods() -> &'static [String] {
+    MARKS.get().map_or(&[], Vec::as_slice)
+}
+
+static MARKS: OnceLock<Vec<String>> = OnceLock::new();
+
 /// A picture was made: the Lua mods have their turn. (One look at a number while there are none.)
 pub fn tick() {
     leonida_lua::tick();
@@ -56,14 +72,6 @@ pub fn tick() {
 
 fn files(base: usize, size: u32, entry: u32) {
     let dirs = mod_files::dirs();
-    let is_mod = |file: &Path| file.is_file() && (mod_files::has_ext(file, "dll") || mod_files::has_ext(file, "asi"));
-    let names: Vec<String> = dirs
-        .iter()
-        .filter_map(|dir| std::fs::read_dir(dir).ok())
-        .flat_map(|files| files.flatten().map(|file| file.path()))
-        .filter(|file| is_mod(file))
-        .map(|file| mod_files::file_stem(&file))
-        .collect();
     let beside = std::env::var_os("LEONIDA_PROGRAM_DIR").map(std::path::PathBuf::from);
     let mut loaders = Vec::new();
     if let Some(proxy) = beside.as_ref().map(|dir| dir.join("winmm.dll")).filter(|file| file.is_file()) {
@@ -72,12 +80,11 @@ fn files(base: usize, size: u32, entry: u32) {
             Some(is) => tracing::warn!("mods: {} is {:?}, which works with the usual engine only: it is not loaded", proxy.display(), is.tool),
         }
     }
-    let menu = mod_files::fills_the_pause_menu();
-    if names.is_empty() && loaders.is_empty() && menu.is_none() {
-        return;
-    }
+    let Some(all) = what_is_loaded(beside.as_deref(), &dirs, &loaders, mod_files::fills_the_pause_menu()) else { return };
+    let menus = beside.iter().chain(&dirs).map(|dir| dir.join("plugins"));
+    let _ = MARKS.set(loaders.iter().cloned().chain(dirs.iter().cloned().chain(menus).flat_map(|dir| files_in(&dir, WITH_CONTENT))).filter_map(|file| marked(&file)).collect());
     // (Before them: one that ends the program as it is loaded is then the last thing the log has.)
-    tracing::info!("mods: loading {}", loaders.iter().map(|file| file.display().to_string()).chain(menu.map(str::to_owned)).chain(names).collect::<Vec<_>>().join(", "));
+    tracing::info!("mods: loading {all}");
     let before = ours(base);
     let awaited = Awaited::before_the_mods(base);
     let host = crate::host_name::apply();
@@ -95,23 +102,72 @@ fn files(base: usize, size: u32, entry: u32) {
     }
     mod_files::start_the_menu_host(beside.as_deref(), &dirs, base, size as usize);
     // (That loader was given the size as it is.)
-    let header = if mod_files::is_loaded("vise_core.dll") { None } else { Header::as_its_maker_made_it(base, size, entry) };
+    if !mod_files::is_loaded("vise_core.dll") {
+        as_its_maker_made_it(base, size, entry);
+    }
     mod_files::load_dirs(&dirs, |_| true);
     drop(shown);
     drop(host);
-    // (By its own name again: under another one Windows would map the program a second time. And while the header has its maker's size.)
+    // (By its own name again: under another one Windows would map the program a second time. And once the header has its maker's numbers.)
     if let Some(awaited) = awaited {
         awaited.comes(base);
     }
     let watches = move || {
-        // (Threads they began look at it too, right away.)
-        std::thread::sleep(HEADER_STAYS);
-        drop(header);
+        // (Threads they began change it right away.)
+        std::thread::sleep(CHANGES_COME);
         watch(base, &before)
     };
     if let Err(e) = std::thread::Builder::new().name("mods' changes".into()).stack_size(256 << 10).spawn(watches) {
         tracing::warn!("mods: what they change in vain is not said: {e}");
     }
+}
+
+/// The files in `dir` under a name by which a tool stands in for a library of Windows' beside a program (OptiScaler, ReShade, a loader of `.asi` files),
+/// each with what it is where that is known. `winmm.dll` is not among them: [`files`] loads it or says why not.
+fn under_windows_names(dir: &Path) -> Vec<String> {
+    // (OptiScaler's two files by its own name are no names of Windows'.)
+    let names = tools::OPTISCALER_NAMES.into_iter().filter(|name| *name != "winmm.dll" && !name.starts_with("OptiScaler.")).chain(["dinput8.dll"]);
+    let there = names.map(|name| (name, dir.join(name))).filter(|(_, file)| file.is_file());
+    there.map(|(name, file)| tools::identify(&file).map_or_else(|| name.to_owned(), |is| format!("{name} ({:?})", is.tool))).collect()
+}
+
+/// The mods there are, for the log; `None` for none: the loaders beside `leonida.exe`, the one with a menu, and the files of the mods folders `dirs`.
+fn what_is_loaded(beside: Option<&Path>, dirs: &[PathBuf], loaders: &[PathBuf], menu: Option<&str>) -> Option<String> {
+    let menu = menu.map(|menu| match plugins(beside, dirs).join(", ") {
+        none if none.is_empty() => menu.to_owned(),
+        plugins => format!("{menu} (its plugins: {plugins})"),
+    });
+    let names = dirs.iter().flat_map(|dir| mods_in(dir, &["dll", "asi"]));
+    let all: Vec<String> = loaders.iter().map(|file| file.display().to_string()).chain(menu).chain(names).collect();
+    (!all.is_empty()).then(|| all.join(", "))
+}
+
+/// The plugins of the loader with a menu, which loads them itself: the `.asi` files in `plugins` of its folder, and that is no folder with mods. It is started
+/// from beside `leonida.exe` where both its files are there, or else from the first of `dirs` that has it (`mod_files::start_the_menu_host`).
+fn plugins(beside: Option<&Path>, dirs: &[PathBuf]) -> Vec<String> {
+    let is_there = |dir: &&Path| ["vise_core.dll", "xinput1_4.dll"].iter().all(|file| dir.join(file).is_file());
+    let home = beside.filter(is_there).map(Path::to_owned).or_else(|| mod_files::menu_hosts(dirs).next());
+    home.map_or_else(Vec::new, |home| mods_in(&home.join("plugins"), &["asi"]))
+}
+
+/// The names of the files of these `kinds` that lie right in `dir`.
+fn mods_in(dir: &Path, kinds: &[&str]) -> Vec<String> {
+    files_in(dir, kinds).iter().map(|file| mod_files::file_stem(file)).collect()
+}
+
+fn files_in(dir: &Path, kinds: &[&str]) -> Vec<PathBuf> {
+    let is_mod = |file: &PathBuf| file.is_file() && kinds.iter().any(|kind| mod_files::has_ext(file, kind));
+    let files = std::fs::read_dir(dir).into_iter().flat_map(|files| files.flatten().map(|file| file.path()));
+    files.filter(is_mod).collect()
+}
+
+/// What a mod is made of but for what it writes itself (its settings, its log).
+const WITH_CONTENT: &[&str] = &["dll", "asi", "lua", "rpf", "ytd"];
+
+fn marked(file: &Path) -> Option<String> {
+    let is = file.metadata().ok()?;
+    let date = is.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    Some(format!("{} {} {date}", file.display().to_string().to_lowercase(), is.len()))
 }
 
 /// The call by which a host loads the game, `LoadLibraryExW`: where the main program has that function's address, what stood there before the mods came, and
@@ -202,40 +258,27 @@ fn slot_of(base: usize, function: &str) -> Option<usize> {
     None
 }
 
-/// How long the mods' own threads have to look at the header.
-const HEADER_STAYS: Duration = Duration::from_secs(3);
+/// How long the mods' own threads have to change the game's code before it is looked at.
+const CHANGES_COME: Duration = Duration::from_secs(3);
 
-/// In the header of the game's program in memory: its size and where it begins, as its maker made them. Ours is larger, with a part of our own at its end,
-/// and begins elsewhere; mods that know the game's build by those two numbers would take it for another. The size is put back when this is dropped: what
-/// lies in that part must count as the program's own again.
-struct Header {
-    size: usize,
-    was: u32,
-}
-
-impl Header {
-    /// `None` where the header is not such a one.
-    fn as_its_maker_made_it(base: usize, size: u32, entry: u32) -> Option<Header> {
-        const BEGINS: usize = 0x28;
-        const SIZE: usize = 0x50;
-        let u32_at = |at: usize| Some(u32::from_le_bytes(mem::read_vec(at, 4)?.try_into().ok()?));
+/// The header of the game's program in memory says its size and where it begins as its maker made them. Ours is larger, with a part of our own at its end, and
+/// begins elsewhere; mods that know the game's build by those two numbers would take it for another. It stays so: some look only once the world is there.
+/// (Windows goes by the size it read when it mapped the program, and we by the file's.) `false` where the header is not such a one.
+fn as_its_maker_made_it(base: usize, size: u32, entry: u32) -> bool {
+    const BEGINS: usize = 0x28;
+    const SIZE: usize = 0x50;
+    let u32_at = |at: usize| Some(u32::from_le_bytes(mem::read_vec(at, 4)?.try_into().ok()?));
+    let place = || {
         let head = base + usize::try_from(u32_at(base + 0x3c)?).ok().filter(|at| *at < 0xf00)?;
         let was = u32_at(head + SIZE)?;
-        if u32_at(head)? != u32::from_le_bytes(*b"PE\0\0") || size == 0 || was <= size {
-            return None;
-        }
-        let header = Header { size: head + SIZE, was };
-        (put(header.size, size) && put(head + BEGINS, entry)).then(|| {
-            tracing::info!("mods: for {} s the game's program says it has {size:#x} bytes, as it was made, not {was:#x}", HEADER_STAYS.as_secs());
-            header
-        })
+        (u32_at(head)? == u32::from_le_bytes(*b"PE\0\0") && size != 0 && was > size).then_some((head, was))
+    };
+    let Some((head, was)) = place() else { return false };
+    let done = put(head + SIZE, size) && put(head + BEGINS, entry);
+    if done {
+        tracing::info!("mods: the game's program says it has {size:#x} bytes, as it was made, not {was:#x}");
     }
-}
-
-impl Drop for Header {
-    fn drop(&mut self) {
-        put(self.size, self.was);
-    }
+    done
 }
 
 /// Writes a number into the program's header, which is for reading otherwise.
@@ -333,9 +376,9 @@ fn module_of(address: usize) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// A header of a page of ours: the maker's two numbers stand in it for a while, then the size is ours again.
+    /// A header of a page of ours: the maker's two numbers stand in it.
     #[test]
-    fn the_header_has_its_makers_numbers_for_a_while() {
+    fn the_header_has_its_makers_numbers() {
         #[repr(align(4096))]
         struct Page([u8; 4096]);
         let mut page = Box::new(Page([0; 4096]));
@@ -345,12 +388,11 @@ mod tests {
         page.0[0xd0..0xd4].copy_from_slice(&0xa000u32.to_le_bytes());
         let base = &raw const *page as usize;
         let numbers = || [0xa8, 0xd0].map(|at| u32::from_le_bytes(mem::read_vec(base + at, 4).unwrap().try_into().unwrap()));
-        assert!(Header::as_its_maker_made_it(base, 0xa000, 0x1000).is_none(), "it is as large");
-        let header = Header::as_its_maker_made_it(base, 0x8000, 0x1000).expect("a larger one");
+        assert!(!as_its_maker_made_it(base, 0xa000, 0x1000), "it is as large");
+        assert!(!as_its_maker_made_it(base + 0x10, 0x8000, 0x1000), "no header");
+        assert_eq!(numbers(), [0x9000, 0xa000]);
+        assert!(as_its_maker_made_it(base, 0x8000, 0x1000), "a larger one");
         assert_eq!(numbers(), [0x1000, 0x8000]);
-        drop(header);
-        assert_eq!(numbers(), [0x1000, 0xa000]);
-        assert!(Header::as_its_maker_made_it(base + 0x10, 0x8000, 0x1000).is_none(), "no header");
     }
 
     #[test]
@@ -369,6 +411,19 @@ mod tests {
         assert_eq!((leads_to(8), module_of(8)), (None, None));
         assert!(tools::identify(Path::new(r"C:\Windows\System32\winmm.dll")).is_none(), "Windows' own is no tool");
         assert_eq!((changed(&[1, 2, 3], &[1, 2, 3]), changed(&[1, 2, 3], &[1, 9, 3])), (None, Some(1)));
+    }
+
+    /// A folder beside the program: the tools under a name of Windows' are named, and neither `winmm.dll` nor what Mandy puts there.
+    #[test]
+    fn the_tools_under_windows_names_are_named() {
+        let dir = std::env::temp_dir().join(format!("leonida-native-beside-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["dxgi.dll", "dinput8.dll", "winmm.dll", "OptiScaler.dll", "vcruntime140.dll", "msvcp140.dll", "leonida.exe"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let named = under_windows_names(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(named, ["dxgi.dll", "dinput8.dll"]);
     }
 
     /// What stands in the slot is called where it is code, and with the program's file; anything else is left alone.
@@ -417,6 +472,54 @@ mod tests {
         assert_eq!((slot_of(base, "LoadLibraryEx"), slot_of(base, "GetProcAddress")), (None, None));
         put(0x40 + 0x90, &0u32.to_le_bytes());
         assert_eq!(slot_of(base, "LoadLibraryExW"), None, "it asks for nothing");
+    }
+
+    /// The loader with a menu loads what lies in its folder `plugins` by itself, and its name alone does not say which of them a game had.
+    #[test]
+    fn the_plugins_of_the_loader_with_a_menu_are_named() {
+        const CORE: &str = "vise_core.dll";
+        let root = std::env::temp_dir().join(format!("leonida-plugins-are-named-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let put = |name: &str| {
+            let file = root.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"").unwrap();
+        };
+        let (beside, dirs) = (root.join("bin"), [root.join("mods"), root.join("bin/mods")]);
+        let said = |menu| what_is_loaded(Some(&beside), &dirs, &[], menu);
+        assert_eq!(said(None), None, "no mods, and no folder for them");
+        put("mods/b.dll");
+        put("mods/a.txt");
+        put("mods/vise/plugins/alone.asi");
+        assert_eq!(said(None).unwrap(), "b", "its plugins without it are nobody's");
+        // Without the folder, and with nothing in it that is loaded, all is as it was.
+        put("bin/mods/vise/vise_core.dll");
+        assert_eq!(said(Some(CORE)).unwrap(), "vise_core.dll, b");
+        put("bin/mods/vise/plugins/locales/fr.json");
+        put("bin/mods/vise/plugins/folder.asi/x");
+        put("bin/mods/vise/plugins/off.asi.disabled");
+        assert_eq!(said(Some(CORE)).unwrap(), "vise_core.dll, b");
+        for name in ["VImenu.asi", "Jörg's cars, v1.2.ASI", "ä 日本 (2).asi", "helper.dll"] {
+            put(&format!("bin/mods/vise/plugins/{name}"));
+        }
+        let all = said(Some(CORE)).unwrap();
+        let (named, rest) = all.strip_prefix("vise_core.dll (its plugins: ").unwrap().split_once("), ").unwrap();
+        assert_eq!(rest, "b");
+        for name in ["VImenu", "Jörg's cars, v1.2", "ä 日本 (2)"] {
+            assert!(format!(", {named}, ").contains(&format!(", {name}, ")), "{name} in {named}");
+        }
+        assert_eq!(named.matches(", ").count(), 3, "a library a plugin brings along is none: {named}");
+        assert!(!all.contains(['\\', '/']), "names alone: {all}");
+        // The folder above comes first, as it is started, and the one beside `leonida.exe` before both, where its two files are.
+        put("mods/vise/vise_core.dll");
+        assert_eq!(said(Some(CORE)).unwrap(), "vise_core.dll (its plugins: alone), b");
+        put("bin/vise_core.dll");
+        put("bin/plugins/near.asi");
+        assert_eq!(said(Some(CORE)).unwrap(), "vise_core.dll (its plugins: alone), b");
+        put("bin/xinput1_4.dll");
+        assert_eq!(said(Some(CORE)).unwrap(), "vise_core.dll (its plugins: near), b");
+        assert_eq!(what_is_loaded(Some(&beside), &[], &[root.join("winmm.dll")], None).unwrap(), root.join("winmm.dll").display().to_string());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// `name` of a library that is loaded, called with one number (functions that take none pass over it).

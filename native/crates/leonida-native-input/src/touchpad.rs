@@ -437,6 +437,10 @@ impl TouchpadTracker {
         if mode == TouchpadMode::Off {
             return out;
         }
+        if let Some(last) = packets.as_slice().last() {
+            self.last_frame = Some(*last);
+        }
+
         if settings_open {
             self.pan = None;
             self.pinch = None;
@@ -444,7 +448,9 @@ impl TouchpadTracker {
             self.locked_click_right = false;
             self.last_clicked = touchpad_clicked;
             self.last_map_open = map_open;
-            self.suppress_until_lift = true;
+            self.suppress_until_lift =
+                touchpad_clicked || self.last_frame.is_none_or(|frame| frame.first_active().is_some());
+            self.was_multitouch = false;
             out.clear_pulse = true;
             return out;
         }
@@ -456,10 +462,6 @@ impl TouchpadTracker {
             self.end_swipe();
             self.suppress_until_lift = true;
             out.clear_pulse = true;
-        }
-
-        if let Some(last) = packets.as_slice().last() {
-            self.last_frame = Some(*last);
         }
 
         // Latch left/right half on physical click press so lifting a finger
@@ -1061,6 +1063,41 @@ mod tests {
         let mut tracker = held();
         tracker.reset();
         assert_eq!(tracker.update(TouchpadMode::Full, &one, false, false, false, later), TouchOutput::default());
+    }
+
+    #[test]
+    fn settings_menu_cancels_the_swipe_and_rearms_after_lift() {
+        let _swipes = swipes();
+        let t = Instant::now();
+        let step = |tracker: &mut TouchpadTracker, (at, finger): Step, settings_open| {
+            let packets = parse_report(Sony::DualSense, &ds_usb_report(finger, None), false);
+            tracker.update_with(
+                TouchpadMode::Full,
+                &packets,
+                false,
+                false,
+                settings_open,
+                t + Duration::from_millis(at),
+                || false,
+            )
+        };
+
+        for lift_in_menu in [true, false] {
+            let mut tracker = TouchpadTracker::new();
+            step(&mut tracker, START, false);
+            let opened = step(&mut tracker, SWIPED, true);
+            assert_eq!(opened, TouchOutput { clear_pulse: true, ..Default::default() });
+
+            if !lift_in_menu {
+                assert_eq!(step(&mut tracker, (80, START.1), false), TouchOutput::default());
+                assert_eq!(step(&mut tracker, (100, FINGER), false), TouchOutput::default());
+            }
+            let lifted = step(&mut tracker, (120, None), lift_in_menu);
+            assert_eq!(lifted, TouchOutput { clear_pulse: lift_in_menu, ..Default::default() });
+
+            assert_eq!(step(&mut tracker, (140, START.1), false), TouchOutput::default());
+            assert_eq!(step(&mut tracker, (200, FINGER), false).pulse_buttons, RIGHT);
+        }
     }
 
     #[test]
