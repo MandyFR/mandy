@@ -202,7 +202,7 @@ fn a_failed_texture_is_tried_again_later_but_not_at_once() {
     assert!(!all.texture_due(later + TEXTURE_AGAIN - Duration::from_secs(1)));
     assert!(all.texture_due(later + TEXTURE_AGAIN));
     // A texture that is made clears the pause.
-    all.texture_at = None;
+    all.texture_made();
     assert!(all.texture_due(later));
     // A texture failure does not change the program's state.
     let mut refused = All { program: Program::Refused, ..All::default() };
@@ -211,6 +211,22 @@ fn a_failed_texture_is_tried_again_later_but_not_at_once() {
     let mut fresh = All::default();
     fresh.texture_failed(Instant::now(), "x");
     assert!(matches!(fresh.program, Program::NotAsked), "the program is not refused by a texture");
+}
+
+/// A texture made after a failure clears the pause, so a new drop gets a try at once instead of waiting out the old failure.
+#[test]
+fn a_texture_made_after_a_failure_clears_the_pause() {
+    let mut all = All::default();
+    let start = Instant::now();
+    all.texture_failed(start, "a test failure");
+    assert!(!all.texture_due(start + Duration::from_secs(1)), "still in the pause");
+    all.texture_made();
+    assert!(all.texture_due(start + Duration::from_secs(1)), "a success cleared the pause");
+    // The next failure starts a fresh pause from its own time.
+    let again = start + Duration::from_secs(2);
+    all.texture_failed(again, "again");
+    assert!(!all.texture_due(again + Duration::from_secs(1)));
+    assert!(all.texture_due(again + TEXTURE_AGAIN));
 }
 
 /// The frame that asks for the program does not wait for it: DLSS gets the engine's own until it is there. It is asked for once.

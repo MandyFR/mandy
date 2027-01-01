@@ -242,6 +242,22 @@ fn rows_lie_where_the_card_wants_them() {
     }
 }
 
+/// A make that fails gives the open chunk a second look, aligned: another list may have opened room in it while the lock was off.
+#[cfg(test)]
+#[test]
+fn a_failed_make_looks_at_the_open_chunk_again_aligned() {
+    let chunks: Mutex<Chunks<u32>> = Mutex::default();
+    let frame = AtomicU64::new(0);
+    let (buf, at) = take_chunk(&chunks, &frame, 16, 256, || {
+        chunks.lock().unwrap().open = Some((7, 100));
+        Err("the making failed".into())
+    })
+    .unwrap();
+    assert_eq!((buf, at), (7, 256));
+    let c = chunks.lock().unwrap();
+    assert_eq!(c.open.as_ref().unwrap().1, 272);
+}
+
 /// The card's queries.
 #[derive(Default)]
 pub(crate) struct Queries {

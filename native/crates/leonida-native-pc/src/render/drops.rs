@@ -60,9 +60,16 @@ impl All {
         self.texture_at.is_none_or(|at| now.saturating_duration_since(at) >= TEXTURE_AGAIN)
     }
 
+    /// The texture was made: the pause is over.
+    fn texture_made(&mut self) {
+        self.texture_at = None;
+    }
+
     /// The texture was not made. Unlike the program itself, that may pass, so the program is not refused; another try waits for [`TEXTURE_AGAIN`].
     fn texture_failed(&mut self, now: Instant, why: &str) {
-        tracing::warn!("PC renderer: rain may leave small crosses with DLSS for a while: its texture could not be made ({why}); it is tried again later");
+        if self.texture_at.is_none() {
+            tracing::warn!("PC renderer: rain may leave small crosses with DLSS for a while: its texture could not be made ({why}); it is tried again later");
+        }
         self.texture_at = Some(now);
     }
 
@@ -174,11 +181,11 @@ pub(super) fn record(
         }
         match texture(device, of.0, of.1) {
             Ok(texture) => {
-                all.texture_at = None;
+                all.texture_made();
                 all.ours = Some(Ours { texture, of });
             }
             Err(why) => {
-                all.texture_failed(now, &why);
+                all.texture_failed(Instant::now(), &why);
                 return None;
             }
         }
