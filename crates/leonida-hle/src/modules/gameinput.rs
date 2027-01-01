@@ -216,6 +216,7 @@ fn install_console_ctrl_handler() {
             shutdown();
         }
         // The process ends when this returns: a save under way is written first (3 s at most, Windows gives 5).
+        // (5 and 6 do not reach a program that has loaded user32: `lifecycle` waits on `WM_ENDSESSION`.)
         crate::modules::xgamesave::settle();
         0 // FALSE: continue to default handler after pads are released and the save is written.
     }
