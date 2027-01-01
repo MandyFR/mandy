@@ -147,8 +147,17 @@ impl Crash {
         Self { native, ..self }
     }
 
-    /// The driver's shader compiler crashed, at one of the places known for it.
+    /// It crashed in the graphics card's driver while that showed a picture by its Smooth Motion.
+    pub fn in_smooth_motion(&self) -> bool {
+        self.in_driver().is_some() && device_removed::smooth_motion_among(&self.end.frames)
+    }
+
+    /// The driver's shader compiler crashed, at one of the places known for it. (Not while Smooth Motion showed a picture: the driver goes through one of
+    /// them then, too.)
     pub fn in_nvidia_compiler(&self) -> bool {
+        if self.in_smooth_motion() {
+            return false;
+        }
         let at = self.end.fault.as_deref().and_then(fault).and_then(|(_, at)| place(at));
         at.is_some_and(|(module, offset)| {
             u64::from_str_radix(&offset, 16).is_ok_and(|offset| device_removed::in_nvidia_compiler(&module, offset))
@@ -195,7 +204,11 @@ fn name(end: &Ending) -> (String, String) {
         return match outside(at).or_else(|| end.frames.iter().find_map(under)) {
             Some((module, offset)) => {
                 let compiler = u64::from_str_radix(&offset, 16).is_ok_and(|at| device_removed::in_nvidia_compiler(&module, at));
-                let of = if compiler { ", NVIDIA's shader compiler" } else { "" };
+                let of = match compiler || device_removed::is_driver(&module) {
+                    true if device_removed::smooth_motion_among(&end.frames) => ", with NVIDIA's Smooth Motion",
+                    true if compiler => ", NVIDIA's shader compiler",
+                    _ => "",
+                };
                 (format!("crash:{module}+{offset}"), format!("Crash {said} in {module}+0x{offset}{of}"))
             }
             // Windows' own code ended the program for somebody it does not name (`abort`): the same end as with no place.
@@ -501,6 +514,24 @@ mod tests {
             at("Leonida: unhandled exception 0x80000003 at leonida-image-b99f876b74d4a77f.dll+0x2279daa"),
             named("crash:game+2279daa", "Crash 0x80000003 in game+0x2279daa")
         );
+    }
+
+    #[test]
+    fn a_crash_with_smooth_motion_at_work_is_not_the_drivers_compilers() {
+        let at = |place: &str, calls: &[&str]| {
+            let frames = calls.iter().enumerate().map(|(n, call)| format!("#{n}  {call}")).collect();
+            let end = Ending { fault: Some(format!("unhandled exception 0xc0000005 at {place} (read 0x1ab)")), frames, ..Ending::default() };
+            (name(&end), Crash::of(Kind::Play, end).unwrap())
+        };
+        let (place, shown) = ("nvwgf2umx.dll+0xb1722c", ["nvwgf2umx.dll+0xb1722c", "dxgi.dll+0x4f7a", "NvPresent64.dll+0x4a944"]);
+        let ((bug, title), crash) = at(place, &shown);
+        assert_eq!((bug.as_str(), crash.in_smooth_motion(), crash.in_nvidia_compiler()), ("crash:nvwgf2umx.dll+b1722c", true, false));
+        assert_eq!(title, "Crash 0xc0000005 in nvwgf2umx.dll+0xb1722c, with NVIDIA's Smooth Motion");
+        let ((same, title), crash) = at(place, &shown[..2]);
+        assert_eq!((same, crash.in_smooth_motion(), crash.in_nvidia_compiler()), (bug, false, true));
+        assert!(title.ends_with(", NVIDIA's shader compiler"), "{title}");
+        // A crash of the game's own, with it loaded: nothing of the driver's.
+        assert!(!at("leonida-native-game.exe+0x18908e", &shown).1.in_smooth_motion());
     }
 
     #[test]

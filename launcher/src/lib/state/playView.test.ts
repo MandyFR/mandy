@@ -284,6 +284,19 @@ describe('the crash notice text', () => {
     expect(crashBody(failed({ reason: 'access_violation' }), false)).not.toMatch(/driver/)
   })
 
+  test('Smooth Motion at work is named, before what else is known of that place', () => {
+    const run = failed({ reason: 'access_violation', driver: 'nvwgf2umx.dll', nvidiaCompiler: true, smoothMotion: true })
+    expect(crashBody(run, false)).toMatch(/^The game crashed in NVIDIA’s driver with Smooth Motion on/)
+    expect(crashBody(run, false)).not.toMatch(/621\.47/)
+  })
+
+  test('a card lost for a picture it may not write to has advice of its own', () => {
+    const removed = 'DXGI_ERROR_ACCESS_DENIED (0x887A002B)'
+    const said = crashBody(failed({ removed }), false, 0x10de)
+    expect(said).toMatch(/without a mod menu or an overlay/)
+    expect(said).not.toMatch(/shader memory/)
+  })
+
   test('a lost card has the advice of its maker, and no other', () => {
     const lost = (vendor?: number) => crashBody(failed(), false, vendor)
     expect(lost(0x10de)).toMatch(/PC Setup checks the shader memory/)
