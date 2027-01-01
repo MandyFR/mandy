@@ -12,6 +12,66 @@ mod color;
 #[allow(dead_code)]
 #[path = "../../../crates/leonida-gpu/src/finish.rs"]
 mod finish;
+/// For what the source of a program cannot say ([`mended`]).
+#[cfg(windows)]
+#[path = "src/render/shorter/assembled.rs"]
+mod assembled;
+/// The same on a Mac (`docs/macos.md`): the compiler's libraries are Windows' own. So that file is made into a small program for Windows, which does it under the Wine that runs the tests.
+#[cfg(not(windows))]
+mod assembled {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+    const MAIN: &str = r#"
+fn main() {
+    let of: Vec<std::path::PathBuf> = std::env::args_os().skip(1).map(Into::into).collect();
+    let made = std::fs::read_to_string(&of[1]).map_err(|e| e.to_string()).and_then(|text| assembled::assembled(&of[0], &text));
+    if let Err(e) = made.and_then(|program| std::fs::write(&of[2], program).map_err(|e| e.to_string())) {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+}
+"#;
+
+    /// A file by the name it has under Wine.
+    pub fn there(path: &Path) -> String {
+        format!("Z:{}", std::path::absolute(path).unwrap_or_else(|_| path.to_owned()).display())
+    }
+
+    fn done(run: &mut Command) -> Result<(), String> {
+        let said = run.output().map_err(|e| format!("{}: {e}", run.get_program().display()))?;
+        if said.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&said.stderr).into_owned()) }
+    }
+
+    fn program(out: &Path) -> Result<PathBuf, String> {
+        let var = |name: &str| std::env::var(name).map_err(|_| format!("{name} is not said"));
+        let (source, made) = (out.join("assemble.rs"), out.join("assemble.exe"));
+        let file = std::path::absolute("src/render/shorter/assembled.rs").map_err(|e| e.to_string())?;
+        std::fs::write(&source, format!("#[path = {file:?}]\nmod assembled;\n{MAIN}")).map_err(|e| e.to_string())?;
+        let mut rustc = Command::new(var("RUSTC")?);
+        rustc.args(["--edition", "2024", "--target", &var("TARGET")?]).arg(&source).arg("-o").arg(&made);
+        // (As cargo has it for this target.)
+        if let Ok(linker) = var("RUSTC_LINKER") {
+            rustc.args(["-C", &format!("linker={linker}")]);
+        }
+        done(&mut rustc).map(|()| made)
+    }
+
+    /// `dxc`: what runs the compiler here. The libraries lie beside [`super::compiler_itself`].
+    pub fn assembled(dxc: &Path, text: &str) -> Result<Vec<u8>, String> {
+        static PROGRAM: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let out = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("OUT_DIR is not said")?);
+        let program = PROGRAM.get_or_init(|| program(&out)).as_ref().map_err(String::clone)?;
+        let n = NEXT.fetch_add(1, Relaxed);
+        let [listing, made] = ["ll", "dxil"].map(|end| out.join(format!("assembled-{n}.{end}")));
+        std::fs::write(&listing, text).map_err(|e| e.to_string())?;
+        done(Command::new("../../../tools/macos/wine-run.sh").arg(program).args([&super::compiler_itself(dxc), &listing, &made].map(|path| there(path))))?;
+        std::fs::read(&made).map_err(|e| e.to_string())
+    }
+}
 /// What they ask of the rest of that engine, which nobody calls here.
 #[allow(dead_code)]
 mod hdr {
@@ -198,6 +258,8 @@ const PROGRAMS: &[(&str, &str, &str, &str, &[&str])] = &[
     ("rectangles_c4_t2", "rectangles", "gs_6_0", "main", &["-DCOLOUR=float4", "-DFIRST=float2"]),
     ("noughts", "noughts", "cs_6_6", "main", &[]),
     ("exposure_by_day", "exposure_by_day", "cs_6_0", "main", &[]),
+    ("hits", "hits", "cs_6_0", "main", &[]),
+    ("hits_counted", "hits_counted", "cs_6_0", "main", &[]),
     ("rectangles_t2", "rectangles", "gs_6_0", "main", &["-DFIRST=float2"]),
     ("rectangles_t4", "rectangles", "gs_6_0", "main", &["-DFIRST=float4"]),
     ("rectangles_t4_t4", "rectangles", "gs_6_0", "main", &["-DFIRST=float4", "-DSECOND=float4"]),
@@ -260,6 +322,14 @@ fn compiler() -> PathBuf {
     newest.unwrap_or_else(|| "dxc".into())
 }
 
+/// The compiler, beside which its libraries lie. On a Mac `DXC` names a script, and `DXC_EXE` what that runs (`tools/macos/dxc-wine.sh`).
+fn compiler_itself(dxc: &Path) -> PathBuf {
+    if cfg!(windows) {
+        return dxc.to_owned();
+    }
+    std::env::var_os("DXC_EXE").filter(|d| !d.is_empty()).map_or_else(|| "../../../target/dxc/bin/x64/dxc.exe".into(), Into::into)
+}
+
 /// What is made of a source: its name, source, profile, where it begins, what else the compiler is told.
 type Made = (&'static str, &'static str, &'static str, &'static str, &'static [&'static str]);
 
@@ -303,27 +373,84 @@ fn lamps(dxc: &Path, out: &Path) {
 
 /// The game's programs in a shorter form (`render/shorter.rs`).
 const SHORTER: &[Made] = include!("src/render/shorter/list.rs");
+const SHORTER_PACKED: &[Made] = include!("src/render/shorter/packed.rs");
+
+/// Stands among what the compiler is told of a program whose products and sums are to come out as they stand in its source (`-Gis`) and whose `mad`s may be
+/// done in one step, as the game's are. The compiler knows all or nothing of that: `-Gis` marks the `mad`s too, and NVIDIA's cards then take two steps.
+const FUSED: &str = "@fused";
+
+/// Begins what says where the outputs of a mesh program go, one behind the other as its source has them: `@at 0.0 1.0 3.1`, register and first component. The
+/// compiler leaves no gaps; the pack's packed forms have them, and both sides of a pipeline have to agree on the registers.
+const PLACED: &str = "@at ";
+
+/// Does to the program what [`FUSED`] and [`PLACED`] ask for, by its listing.
+fn mended(dxc: &Path, program: &Path, more: &[&str]) -> Result<(), String> {
+    let said = Command::new(dxc).arg("-dumpbin").arg(program).output().map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&said.stdout).replace('\r', "");
+    let fuse = more.contains(&FUSED);
+    let mut places: Vec<(&str, &str)> = more.iter().filter_map(|m| m.strip_prefix(PLACED)).flat_map(str::split_whitespace).filter_map(|p| p.split_once('.')).collect();
+    places.reverse();
+    let (mut out, mut many) = (String::with_capacity(text.len()), 0);
+    for line in text.lines() {
+        // An output: `!n = !{i32 number, !"NAME", i8 type, i8 meaning, !indices, i8 how, i32 rows, i8 components, i32 register, i8 first component, ...}`.
+        // (They stand in the listing in the order of their numbers.)
+        let of_it: Vec<&str> = line.split(", ").collect();
+        if let [_, name, kind, _, _, _, _, _, register, first, ..] = of_it[..] && line.starts_with('!') && name.starts_with("!\"") && kind.starts_with("i8 ") && !places.is_empty() {
+            let (to, at) = places.pop().unwrap();
+            let (to, at) = (format!("i32 {to}"), format!("i8 {at}"));
+            if !(register.starts_with("i32 ") && first.starts_with("i8 ")) {
+                return Err(format!("what is this output? {line}"));
+            }
+            let mut of_it = of_it;
+            (of_it[8], of_it[9]) = (&to, &at);
+            out += &of_it.join(", ");
+            out.push('\n');
+            continue;
+        }
+        match line.split_once(", !dx.precise !").filter(|_| fuse && line.contains("@dx.op.tertiary.f32(i32 46,")) {
+            Some((before, behind)) => {
+                many += 1;
+                out.extend([before, behind.trim_start_matches(|c: char| c.is_ascii_digit())]);
+            }
+            None => out += line,
+        }
+        out.push('\n');
+    }
+    if fuse && many == 0 {
+        return Err("no `mad` of it was marked".to_owned());
+    }
+    if !places.is_empty() {
+        return Err(format!("{} places for outputs are left over", places.len()));
+    }
+    std::fs::write(program, assembled::assembled(dxc, &out)?).map_err(|e| e.to_string())
+}
 
 fn programs(out: &Path) {
     println!("cargo:rerun-if-changed=shaders");
     println!("cargo:rerun-if-changed=../../../crates/leonida-gpu/src/fgcar.hlsl");
     println!("cargo:rerun-if-changed=src/render/shorter/list.rs");
+    println!("cargo:rerun-if-changed=src/render/shorter/packed.rs");
     println!("cargo:rerun-if-env-changed=DXC");
     let (dxc, next, failed) = (compiler(), AtomicUsize::new(0), Mutex::new(Vec::new()));
     // (For tests alone, which ask it what stands in a program: `render/shorter/listing.rs`.)
     println!("cargo:rustc-env=LEONIDA_NATIVE_DXC={}", dxc.display());
+    println!("cargo:rerun-if-env-changed=DXC_EXE");
+    let itself = compiler_itself(&dxc);
+    #[cfg(not(windows))]
+    let itself = PathBuf::from(assembled::there(&itself));
+    println!("cargo:rustc-env=LEONIDA_NATIVE_DXC_ITSELF={}", itself.display());
     // (Without its switch a form for the quad mask is the plain one: it leaves no pixel out, and reads its words at other rows.)
     for (name, .., more) in SHORTER {
         assert_eq!(name.contains("quad-mask"), more.iter().any(|m| m.starts_with("-DQUAD")), "{name}: a form for the quad mask has its switch, and no other form has");
     }
-    let all: Vec<&Made> = PROGRAMS.iter().chain(SHORTER).collect();
+    let all: Vec<&Made> = PROGRAMS.iter().chain(SHORTER).chain(SHORTER_PACKED).collect();
     std::thread::scope(|s| {
         for _ in 0..4 {
             s.spawn(|| {
                 while let Some((name, source, kind, begins, more)) = all.get(next.fetch_add(1, Relaxed)) {
                     let run = Command::new(&dxc)
                         .args(["-nologo", "-T", kind, "-E", begins])
-                        .args(*more)
+                        .args(more.iter().filter(|m| !m.starts_with('@')))
                         .args(["-I", "shaders/programs", "-I"])
                         .arg(out)
                         .arg("-Fo")
@@ -331,6 +458,11 @@ fn programs(out: &Path) {
                         .arg(format!("shaders/{}.hlsl", source.trim_end_matches(".hlsl")))
                         .output();
                     match run {
+                        Ok(run) if run.status.success() && more.iter().any(|m| m.starts_with('@')) => {
+                            if let Err(e) = mended(&dxc, &out.join(format!("{name}.dxil")), more) {
+                                failed.lock().unwrap().push(format!("{name}: {e}"));
+                            }
+                        }
                         Ok(run) if run.status.success() => {}
                         Ok(run) => failed.lock().unwrap().push(format!("{name}: {}", String::from_utf8_lossy(&run.stderr))),
                         Err(e) => failed.lock().unwrap().push(format!("{}: {e}; name the compiler in DXC", dxc.display())),

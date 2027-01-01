@@ -1054,7 +1054,7 @@ mod reading {
             let of = |name: &str, before| {
                 let work = at.join(format!("work-{name}"));
                 std::fs::create_dir_all(&work).unwrap();
-                let went = make(&programs, card, before, &work, &at.join(name), 1, &|_| Ok(()), &|_, _| ()).unwrap();
+                let went = make(&programs, card, before, &work, &at.join(name), 1, &|_| Ok(()), &|_| ()).unwrap();
                 assert!(went.missing.is_empty(), "{kind}: {}", went.missing.iter().map(|m| m.why.as_str()).collect::<Vec<_>>().join("; "));
                 (at.join(name), went.taken)
             };

@@ -6,9 +6,11 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::Path;
 
+mod first;
 mod pipelines;
 mod preparation;
 
+pub use first::{Measured, plausible};
 pub use pipelines::{Pipelines, WorkLeft};
 pub use preparation::{Preparation, ToDo, tells};
 
@@ -35,6 +37,8 @@ pub mod step {
     pub const NATIVE_PIPELINES: &str = "native-pipelines";
     pub const NATIVE_LIST: &str = "native-list";
     pub const NATIVE_LIST_PARTS: f64 = 100.0;
+    /// What its pipelines should take here, by what they cost, as told from the programs of this start ([`crate::Measured`]).
+    pub const NATIVE_FORESEEN: &str = "native-pipelines-foreseen";
 }
 
 /// What the steps of earlier preparations took on this PC: for each, the seconds and for how many units of its work.
@@ -95,8 +99,34 @@ impl Times {
         for &(what, secs, units) in took {
             times.note(what, secs, units);
         }
+        times.write(file)
+    }
+
+    /// [`Self::add`] of steps that a driver does, which may have all of it from somewhere already: that says nothing of the next time. So what took less than a third
+    /// of what is known is not noted, and where that was so before, what is known goes.
+    pub fn take(file: &Path, took: &[(&str, f64, f64)]) -> io::Result<()> {
+        let known = Times::read(file);
+        for &(what, secs, units) in took {
+            match known.each(what).map(|each| secs / units / each) {
+                Some(slower) if slower * 3.0 < 1.0 => {}
+                Some(slower) if slower > 3.0 => Times::put(file, what, secs, units)?,
+                _ => Times::add(file, &[(what, secs, units)])?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Has `what` in `file` as it is now, whatever was there: for what nobody timed.
+    pub fn put(file: &Path, what: &str, secs: f64, units: f64) -> io::Result<()> {
+        let mut times = Times::read(file);
+        times.0.remove(what);
+        times.note(what, secs, units);
+        times.write(file)
+    }
+
+    fn write(&self, file: &Path) -> io::Result<()> {
         let text: String =
-            times.0.iter().map(|(what, (secs, units))| format!("{what} {secs:.3} {units:.0}\n")).collect();
+            self.0.iter().map(|(what, (secs, units))| format!("{what} {secs:.3} {units:.0}\n")).collect();
         // (Whole or not at all: a preparation can be ended at any time.)
         let new = file.with_extension(format!("{}.tmp", std::process::id()));
         std::fs::write(&new, text).and_then(|()| std::fs::rename(&new, file)).inspect_err(|_| {
@@ -156,12 +186,17 @@ pub struct Pace {
     /// The time and the work done of the first call, and of each second of the last half minute.
     first: Option<(f64, f64)>,
     seen: VecDeque<(f64, f64)>,
+    /// No time is known before.
+    silent: f64,
 }
 
 impl Pace {
     /// A remembered pace counts as much as so many seconds of the step itself: at least, for in its first ones much is
     /// begun and little done, and at most, for one that is far too slow makes the step look long.
     const TRUSTED: (f64, f64) = (20.0, 70.0);
+    /// And that of another PC.
+    const OF_ANOTHER: f64 = 2.0;
+    const SILENT: f64 = 10.0;
     /// After this many seconds what was measured counts a third.
     const FORGETS: f64 = 300.0;
     /// What goes so many times faster than it did was there already, from a start that was stopped or of an earlier
@@ -191,7 +226,16 @@ impl Pace {
             out: 0.0,
             first: None,
             seen: VecDeque::new(),
+            silent: 0.0,
         }
+    }
+
+    /// One that nobody timed on this PC: `each` is another's. It counts for a few seconds alone, in which much is begun and little done, and nothing is said in them.
+    pub fn of_another(each: f64) -> Pace {
+        let mut pace = Pace::new(Some(each), 0.0, 0.0);
+        pace.from = (Self::OF_ANOTHER, Self::OF_ANOTHER / each);
+        pace.silent = Self::SILENT;
+        pace
     }
 
     /// The seconds `more` work takes, at `secs` with `work` done so far; none while the pace is not known.
@@ -213,7 +257,7 @@ impl Pace {
             Some(known) => self.remembered(known),
             None => self.measured(now, work),
         }?;
-        Some(more * lately.map_or(whole, |lately| whole.min(lately)))
+        (now >= self.silent).then(|| more * lately.map_or(whole, |lately| whole.min(lately)))
     }
 
     /// The seconds a unit takes, by what is remembered (`known`) and measured. None in the first second, nor while it

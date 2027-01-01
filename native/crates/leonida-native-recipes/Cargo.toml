@@ -12,6 +12,9 @@ name = "make-pipelines"
 path = "src/main.rs"
 test = false
 
+[dependencies]
+leonida-packed.workspace = true
+
 # The tests read what is written with the engine's own reader (`tests/render/mod.rs`), which needs these.
 [target.'cfg(windows)'.dev-dependencies]
 blake3.workspace = true

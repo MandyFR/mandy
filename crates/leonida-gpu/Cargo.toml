@@ -16,6 +16,7 @@ leonida-tracy.workspace = true
 anyhow.workspace = true
 leonida-formats.workspace = true
 leonida-menu.workspace = true
+leonida-packed.workspace = true
 leonida-pipeline.workspace = true
 leonida-shader.workspace = true
 leonida-lua.workspace = true

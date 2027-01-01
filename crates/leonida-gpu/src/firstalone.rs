@@ -212,6 +212,7 @@ impl Alone {
     pub(crate) fn goes(&self, idle: bool) {
         let what = self.says();
         tracing::info!("{}", before_it(&what, idle));
+        crate::shells::first_goes(&self.told.name);
         *now() = Some(Sent { what, at: Instant::now(), idle });
     }
 
@@ -221,6 +222,7 @@ impl Alone {
         let line = behind_it(&self.says(), took);
         *now() = None;
         THROUGH.fetch_add(1, Relaxed);
+        crate::shells::first_ran(&self.told.name);
         match self.kind {
             Kind::Ahead => {}
             Kind::Direct(_) => self.told.done.store(true, Release),

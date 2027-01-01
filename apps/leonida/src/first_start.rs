@@ -110,9 +110,10 @@ fn note_path(game: &Path) -> Option<PathBuf> {
     Some(pipelines_of(game)?.join(MARK))
 }
 
+/// By what the list says, pressed or not: the same list shipped the other way is not made again.
 fn list_id(file: &Path) -> Option<String> {
     let bytes = std::fs::read(file).ok()?;
-    Some(blake3::hash(&bytes).to_hex().to_string())
+    Some(blake3::hash(&leonida_hle::known_pipelines::recipes::plain(&bytes).ok()?).to_hex().to_string())
 }
 
 /// Held while a note file is written, or read and written again ([`forget_made`] is on a thread of its own).

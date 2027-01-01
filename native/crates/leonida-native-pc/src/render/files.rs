@@ -119,6 +119,11 @@ impl FileTexture {
     pub(crate) fn since(&self) -> u64 {
         self.there.since()
     }
+
+    /// Whether the other is the same view of it in the same place. (A texture that is moved is another one there.)
+    pub(super) fn same_view(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.there, &other.there) && self.words == other.words
+    }
 }
 
 /// Who writes the views of the files' textures into slots. A slot has a turn, which ends when something else is written into it.

@@ -23,7 +23,7 @@ the loader relies on. `.cargo/config.toml` names the linker, the C compiler and 
 | | |
 |---|---|
 | `gnullvm-cc.sh` | Homebrew's clang and lld with its mingw-w64: `brew install llvm lld mingw-w64` |
-| `dxc-wine.sh` | Microsoft's `dxc.exe` under Wine: it signs what it compiles, which the layer asks for |
+| `dxc-wine.sh` | Microsoft's `dxc.exe` under Wine: it signs what it compiles, which the layer asks for. A few programs are changed behind it with the two libraries beside it (`mended` in `leonida-native-pc`'s `build.rs`), which goes by way of `wine-run.sh` |
 | `wine-run.sh` | runs what `cargo test` and `cargo run` built, with D3DMetal's `d3d12` |
 
 They look for Wine in `target/wine-cx` and for the compiler in `target/dxc` (a release of DirectXShaderCompiler); `WINE`, `WINEPREFIX` and `DXC_EXE` name others. Wine is
@@ -201,7 +201,7 @@ Measured on the Mac above unless it says otherwise.
   block after it had let go of the heap's lock, and another thread that gave back or took the block before it changed the same byte then. One of the two was lost, and the heap took a block in use for a free one. A program of
   our own with nothing but `HeapAlloc`, `HeapReAlloc` and `HeapFree` on 13 threads broke it after 62 thousand million steps, and five times of five within 15 seconds where that moment was made longer; with the mark
   under the lock it held. The Wine given out since 2.2.7 has it so (`tools/macos/patches/ntdll-heap-group-flag.patch`); Wine 12.0-rc3 has not. One without it does not look whether its heap is whole, so there `make-pack` goes round in that list for ever, and says all the while how far it is. Started again it goes on where
-  it was, and the game's start does that by itself: one that dies, or on a Mac has made nothing new for three minutes, is begun again, three times in all at the most (`play.rs`, `to_its_end`, `ends_what_stands`).
+  it was, and the game's start does that by itself: one that dies, or has made no program more for ten minutes, is begun again, three times in all at the most (`play.rs`, `to_its_end`, `one_turn`).
   The one pack that was finished behind such a stop has the same 38,088 programs as one made in one go.
 * **The test of depth bounds is said to be there and is not done** (WinMac found it too): `draws_of_every_kind_make_the_picture_they_should` fails for it. 226 of the 99,323 pipelines ask
   for it, all with a stencil. In play they draw: 107,120 of 50 million draws had bounds that keep something out. The log names whose (`bounds of the depth that nothing tests`).
@@ -324,8 +324,9 @@ program of our own, one read in each process, showed which reads end the work:
 | the same in a heap that was there already; a texture there before and shown then; one let go then | no fault |
 
 In play the card had come to the program that puts fog and clouds into the picture and not to what lies behind it, both times that was looked at. So a view of a texture whose memory
-is new stands aside when it is written, and is shown just before the next lists are sent, once the card is through with those sent before that memory was made (`render/fresh.rs`,
-`Views::before_sending`). A texture with more levels for a place that shows one already waits for nobody: it comes some frames later. Of 19 starts since the first form of this, one of
+is new goes into no heap of views that a list sent before that may have ("Views that stand still" in PC_RENDER.md). A texture of the files that comes is for the next heap, which only later lists get: nobody waits for
+it. What the engine writes itself would go into the present heap at once: it stands aside, and is shown there just before the next lists are sent, once the card is through with those sent before that memory was made
+(`render/fresh.rs`, `Views::before_sending`). A texture with more levels for a place that shows one already waits for nobody there either: it comes some frames later. Of 19 starts since the first form of this, one of
 32 minutes through three tours of the city at noon, by night in rain and in fog, none had such an address; before, 12 of 25. At first whoever wrote the view waited, a thread that
 records the frame: 6 to 8 s in some 200 s of driving about and 39 to 63 long frames. Now it is 2 s and 22. What the program of our own did not show is an address of nought or 0x40, which
 was seen in play as often as the others; it has not come again either.

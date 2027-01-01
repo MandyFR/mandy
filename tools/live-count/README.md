@@ -14,23 +14,30 @@ The names change every ten minutes at most: Discord takes two new names in ten m
 
 ## What the launcher sends
 
-When a game starts, and every ten minutes while it runs, `POST /v1/play` with
+When a game starts, and every hour while it runs, `POST /v1/play` with
 
 ```json
-{ "v": "2.2.0", "last": "2026-12-21" }
+{ "v": "2.2.8", "last": "2026-12-21", "for": 60 }
 ```
 
 - `v`: the version.
+- `for`: the minutes until it sends again, for which it is counted as in game. The launchers up to 2.2.7 send every ten
+  minutes, and leave it out.
 - `last`: the last day this relay counted this launcher under, as it answered then. Left out the first time.
 
-The answer, `{ "day": "2026-12-22" }`, is the day it is counted under now, which the launcher keeps for next time. That
-is all: no name, no number for the player or the installation, no hardware. "Now" is the messages of the last ten
-minutes, by slots of ten seconds; a day's players are the messages whose `last` is another day; all players, since the
+The answer, `{ "day": "2026-12-22", "every": 60 }`, is the day it is counted under now, which the launcher keeps for next time,
+and how many minutes it is to wait before that (10 to 120, by tens; 60 when the relay does not say). That
+is all: no name, no number for the player or the installation, no hardware. "Now" is the messages that still stand for a
+game, by slots of ten seconds; a day's players are the messages whose `last` is another day; all players, since the
 day that total began, are those who were never counted before or only before it.
 
 The sender's address reaches Cloudflare as with any web request. The relay holds it in memory (of an IPv6 one, its first
 64 bits) to refuse floods, for ten minutes, or an hour for a bug report, and two more at most; it writes it nowhere and
 has request logs off.
+
+When the game ends, `POST /v1/stop` with `{ "stop": 1260, "for": 60 }`: its last message was so many seconds ago, and stood for
+so many minutes. It is not counted from then on. Nobody says so when a PC is switched off: that game is counted until its
+hour is over.
 
 Somebody who wants to can send made-up counts: these are figures to look at, not proof of anything.
 
@@ -125,7 +132,7 @@ twice in a row is said once in `CHANNEL_ALERTS` (else in the reports' channel), 
    else, never in the repository or the launcher.
 
 A relay without the secret counts and shows nothing. The Free plan allows 100 000 requests a day: with games of two
-hours, about 7 000 players a day. Past it the launcher's messages are refused and the game does not notice.
+hours, about 25 000 players a day (7 000 with the launchers up to 2.2.7, which send every ten minutes). Past it the launcher's messages are refused and the game does not notice.
 
 ## Tests
 

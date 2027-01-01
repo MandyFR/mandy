@@ -9,11 +9,11 @@ use super::{
 };
 use crate::engine::path_tracing as title;
 use crate::render::{
-    hooks, ours,
+    clock, hooks, ours,
     passes::{self, Is, Seen, turn},
     recorder::Renderer,
     space::{self, Space},
-    views::{Mapped, SLOTS, Views},
+    views::{Mapped, SLOTS, Views, Visible},
 };
 use std::{
     mem::ManuallyDrop,
@@ -331,8 +331,8 @@ pub(super) struct Live {
     pub(super) exposure: Option<title::Exposure>,
 }
 
-/// `first`: a place in the renderer's ring for views of nothing.
-fn prepare(pool: &mut Pool, r: &Renderer, frame: &Frame<'_>, flight: &mut Flight, first: u32, scene: Scene, s: &SceneHandle, live: &Live) -> Result<Given, String> {
+/// `first`: a place in the renderer's ring for views of nothing, in the list's own `heap`.
+fn prepare(pool: &mut Pool, r: &Renderer, frame: &Frame<'_>, flight: &mut Flight, (heap, first): (&Visible, u32), scene: Scene, s: &SceneHandle, live: &Live) -> Result<Given, String> {
     let (device, v) = (&r.device, &r.views);
     let constants = flight.constants.va;
     let program = match frame.lane {
@@ -415,9 +415,9 @@ fn prepare(pool: &mut Pool, r: &Renderer, frame: &Frame<'_>, flight: &mut Flight
         *table = if slots[i] == 0 {
             let n = first + i as u32;
             no_view(device, i, v.at(n));
-            v.card(n)
+            heap.card(n)
         } else {
-            v.card(slots[i])
+            heap.card(slots[i])
         };
     }
     if !slots[..4].contains(&0) && exposure.is_some() {
@@ -492,8 +492,9 @@ pub(super) fn record(r: &Renderer, list: &List, frame: &Frame<'_>, reads: [Seen<
     let device = &r.device;
     let mut done = || -> Result<(), String> {
         let mut flight = pool.flight(device, frame.lane, frame.size)?;
-        let first = Views::ring_slot(r.views.blocks.take(), 0);
-        let given = prepare(pool, r, frame, &mut flight, first + 4, scene, s, live)?;
+        let heap = clock::views_here().ok_or("no list of ours")?;
+        let first = Views::ring_slot(r.block(&heap).ok_or("no room in the ring of views")?, 0);
+        let given = prepare(pool, r, frame, &mut flight, (&heap, first + 4), scene, s, live)?;
         let program = given.program as usize;
         if pool.programs[program].is_none() {
             pool.programs[program] = Some(pass(device, given.program)?);
@@ -501,11 +502,11 @@ pub(super) fn record(r: &Renderer, list: &List, frame: &Frame<'_>, reads: [Seen<
         let pass = pool.programs[program].as_ref().ok_or("no program")?;
         let target = flight.target(device, &reads, out)?;
         write_views(device, reads, (&target, frame.lane.format()), |n| r.views.at(first + n));
-        // SAFETY: the heaps every list of ours has. (In one of DLSS's others may be set.)
-        unsafe { list.SetDescriptorHeaps(&r.views.heaps()) };
+        // (In a list of DLSS's others may be set.)
+        r.views.set_heaps(list, &heap);
         reads.iter().for_each(|(t, _)| turn(list, t, Is::Home, Is::Read));
         turn(list, &target, Is::Home, Is::Written);
-        run(list, pass, &flight, &given, &scene, [0, 1, 2, 3].map(|n| r.views.card(first + n)));
+        run(list, pass, &flight, &given, &scene, [0, 1, 2, 3].map(|n| heap.card(first + n)));
         reads.iter().for_each(|(t, _)| turn(list, t, Is::Read, Is::Home));
         turn(list, &target, Is::Written, Is::Home);
         if target != *out {

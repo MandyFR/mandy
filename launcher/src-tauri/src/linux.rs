@@ -750,10 +750,11 @@ pub fn wrap_windows_command(
 
     // Ensure native d3dcompiler_47 is used instead of Wine's stub (black world / RT shader compile issues).
     // Under `runinprefix`, Proton skips `setup_session` overrides, so we also force DXVK (`dxgi=n`) and vkd3d-proton (`d3d12=n;d3d12core=n`).
+    // (DXVK's whole: a mod that draws with Direct3D 11 got Wine's `d3d11` on DXVK's `dxgi`, which has nothing for it, and the game ended.)
     let base_overrides = wine_dll_override.or_else(|| std::env::var("WINEDLLOVERRIDES").ok());
     let dll_tokens: &[&str] = match runner.kind {
         RunnerKind::Umu | RunnerKind::Proton => {
-            &["dxgi=n", "d3d12=n", "d3d12core=n", "d3dcompiler_47=n,b"]
+            &["dxgi=n", "d3d11=n,b", "d3d10core=n,b", "d3d12=n", "d3d12core=n", "d3dcompiler_47=n,b"]
         }
         RunnerKind::Wine => &["d3dcompiler_47=n,b"],
     };

@@ -196,7 +196,7 @@ pub fn merge_bytes(inputs: &[Input]) -> Result<(Vec<u8>, Exported), String> {
                 }
             }
             Input::Recipes(bytes) => {
-                for (origin, tags, record) in entries(bytes)? {
+                for (origin, tags, record) in entries(&plain(bytes)?)? {
                     take(origin, tags, record);
                 }
             }
@@ -238,8 +238,10 @@ pub fn export_inputs(inputs: &[Input], out: &Path) -> std::io::Result<Exported> 
     Ok(counts)
 }
 
-/// The recipes of a file's bytes; the whole file is refused if any part of it is not a recipe.
+/// The recipes of a file's bytes, pressed (as a release ships them) or not; the whole file is refused if any part of it is not
+/// a recipe.
 pub fn read(bytes: &[u8]) -> Result<Vec<Recipe>, String> {
+    let bytes = &*plain(bytes)?;
     let mut all = Vec::new();
     for (origin, tags, record) in entries(bytes)? {
         if origin > 1 {
@@ -250,6 +252,11 @@ pub fn read(bytes: &[u8]) -> Result<Vec<Recipe>, String> {
         all.push(Recipe { key: *record.first_chunk::<16>().expect("checked"), learned: origin == 1, tags, record, shaders });
     }
     Ok(all)
+}
+
+/// The bytes of a file as an export writes them: what a release ships is pressed (`leonida-packed`).
+pub fn plain(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+    leonida_packed::plain(bytes).map_err(|e| format!("a pressed file that does not open: {e}"))
 }
 
 /// A file's entries (origin, tags, record), cut by their lengths and nothing more checked; an error if the bytes

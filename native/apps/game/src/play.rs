@@ -12,12 +12,12 @@ use std::io::Write as _;
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::os::windows::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use leonida_native_pc::{render, title};
-use leonida_time_left::{Countdown, Pace, Times, awake, step};
+use leonida_time_left::{Countdown, Measured, Pace, Times, awake, plausible, step};
 
 /// What `play` ends with when the game did not begin: whoever asked goes on without this engine. The last line says why, behind [`WHY`].
 const CANNOT: u8 = 77;
@@ -58,7 +58,8 @@ const PACK: &str = "render.pack";
 /// the march through the fog is ours for fifteen of its 32 kinds of tile;
 /// every program of an AMD card's is cleaned up in part, `emit::set_lean_parts`, and its loops leave by their own end; a Mac's are all cleaned up
 /// whole, `emit::set_tidy`.)
-const PACK_IS: u32 = 7;
+/// (8: on NVIDIA's cards the march through the fog is ours for two more kinds of tile, which thick mist is made of: two of the sixteen with the height ramps.)
+const PACK_IS: u32 = 8;
 /// What spares the driver of one kind of card (the word begins so), by the switch of the converter that takes it off and its name here; for every card
 /// (no word) what a player may not want in the picture. `make-pack` reads the switches itself; a pack made with one off is another pack ([`without`]).
 const SPARED: &[(&str, &str, &str)] = &[
@@ -104,10 +105,6 @@ const SPARED: &[(&str, &str, &str)] = &[
 /// (And once more for every card: a pack from when number 7 was in the making may be without a part of what that number changed.)
 const AGAIN: &[(u32, &str, &str)] =
     &[(3, "amd-64-rdna2", ".1"), (3, "amd-64-later", ".1"), (5, "amd-64-later", ".1"), (6, "intel-", ".2"), (6, "", ".1"), (7, "", ".1")];
-/// The same for the packed forms beside it (`render/packed.rs`), which are made for whoever wants them and leave the pack as it is.
-const PACKED_IS: u32 = 1;
-/// And for the mesh programs with several lanes in a thread (`render/woven.rs`).
-const WOVEN_IS: u32 = 1;
 /// In front of what the launcher shows of a start that takes minutes: `@progress <shaders | pipelines> <done> <of so many> <seconds left>`, the one
 /// form it reads. Its own process says so with this variable.
 const PROGRESS: &str = "@progress ";
@@ -187,6 +184,9 @@ fn begin(exe: &Path, only_prepares: bool) -> Said<u8> {
     let off = again(PACK_IS, &card.kind).to_owned() + &without;
     let made_for = made_for(build.as_str(), &card.kind, PACK_IS, &without);
     let has_pack = pack_is_there(&at.made, &made_for);
+    let times = at.config.cache_dir.join(Times::FILE);
+    let packs = [render::woven::is_wanted_for(&card.kind), render::packed::is_wanted_for(&card.kind)];
+    let mut left = Left::new(&Times::read(&times), &card.kind, threads(), packs[1]);
     let has_pipelines = at.config.cache_dir.join("pipelines").is_dir();
     room(&at.made, u64::from(!has_pack) * ROOM[0] + u64::from(!has_pipelines) * ROOM[1])?;
     // (Before the minutes that follow: without a copy they would be for nothing.)
@@ -194,24 +194,24 @@ fn begin(exe: &Path, only_prepares: bool) -> Said<u8> {
         println!("native: the saves as they are now are kept in {}", copy.display());
     }
     if !has_pack {
-        // (Only where none is compiled yet is it known how many pipelines come after it: all of them.)
-        let file = at.config.cache_dir.join(Times::FILE);
         let since = earlier(&at.made, build.as_str(), &card.kind, &without);
-        make_pack(&parts.maker, game, &at.made, [&card.kind, &off, &made_for], since, &file, !has_pipelines)?;
+        if has_pipelines {
+            left.behind = Behind::of(&at.made, &made_for, since);
+        }
+        make_pack(&parts.maker, game, &at.made, [&card.kind, &off, &made_for], since, &times, &mut left)?;
     }
-    if render::woven::is_wanted_for(&card.kind) {
-        // (Without them everything runs as it did.)
-        let woven = Beside { file: render::woven::FILE, word: "--woven", switch: "LEONIDA_NATIVE_SHADER_LANES" };
-        if let Err(why) = make_beside(&woven, &parts.maker, game, &at.made, &card.kind, &format!("{made_for} {WOVEN_IS}")) {
+    foresee(&times, &card.kind, threads());
+    if packs[0] {
+        // (Without them everything runs from the pack alone. What another version left there is not opened: `render/beside.rs`.)
+        let woven = Beside { file: render::woven::FILE, word: "--woven", switch: "LEONIDA_NATIVE_SHADER_LANES", still: STILL };
+        if let Err(why) = make_beside(&woven, &parts.maker, game, &at.made, [&card.kind, &render::woven::made_for(&made_for)], &mut left) {
             println!("native: no mesh programs with several lanes in a thread: {why}");
         }
     }
-    // (They are made with several lanes in a thread too, or without.)
-    let lanes = if render::woven::is_wanted_for(&card.kind) { "-lanes" } else { "" };
-    if render::packed::is_wanted_for(&card.kind)
-        && let Err(why) = make_beside(&PACKED, &parts.maker, game, &at.made, &card.kind, &format!("{made_for} {PACKED_IS}{lanes}"))
+    if packs[1]
+        && let Err(why) = make_beside(&PACKED, &parts.maker, game, &at.made, [&card.kind, &render::packed::made_for(&made_for)], &mut left)
     {
-        // (Without them everything runs as it did.)
+        // (As with those.)
         println!("native: no programs with 16-bit values two to a dword: {why}");
     }
     let program = at.made.join(PROGRAM);
@@ -220,7 +220,7 @@ fn begin(exe: &Path, only_prepares: bool) -> Said<u8> {
     list(&at.here, &at.made);
     // (Once more: somebody may have played with the other engine meanwhile.)
     keep_saves(&at.data)?;
-    run(&at, &program, game, &format!("{}|{}|{made_for}", parts.maker.display(), game.display()), only_prepares)
+    run(&at, &program, game, &card.kind, &format!("{}|{}|{made_for}", parts.maker.display(), game.display()), only_prepares)
 }
 
 /// Unpacks the textures of the game's files into the store play has them from, until that has so many GB. Whoever ends it goes on there the next time.
@@ -309,38 +309,6 @@ fn pack_is_there(made: &Path, made_for: &str) -> bool {
     !made.join("render.pack.damaged").exists() && std::fs::read_to_string(note(made)).is_ok_and(|n| n.trim() == format!("{made_for} {}", pack.len()))
 }
 
-/// So long the maker makes nothing new on a Mac, and it is taken for dead. (It takes some six minutes there, with something new every second.)
-const STILL: Duration = Duration::from_secs(180);
-/// What one that stood still is said to have ended with: Windows' own number for what may wait for itself for ever.
-const STOOD_STILL: u32 = 0xC000_0194;
-
-/// Bytes of what is made at `part`, and of the pieces of what is not whole yet.
-fn so_far(part: &Path) -> u64 {
-    let mut work = part.as_os_str().to_owned();
-    work.push(".work");
-    let pieces = std::fs::read_dir(work).into_iter().flatten().flatten().filter_map(|e| e.metadata().ok());
-    std::fs::metadata(part).map_or(0, |m| m.len()) + pieces.map(|m| m.len()).sum::<u64>()
-}
-
-/// Stays beside `run` until that has ended. One that has nothing new (`grown`) for `still` is ended here: whether it was.
-/// (Under Wine on a Mac a broken heap is not seen: `make-pack` goes round in it for ever, and says all the while how far it is. Its lines are no sign.)
-fn ends_what_stands(run: &Mutex<Child>, grown: &(dyn Fn() -> u64 + Sync), still: Duration) -> bool {
-    let (mut now, mut since) = (grown(), Instant::now());
-    loop {
-        std::thread::sleep(Duration::from_millis(200));
-        let is = grown();
-        let mut run = run.lock().unwrap_or_else(|e| e.into_inner());
-        if !matches!(run.try_wait(), Ok(None)) {
-            return false;
-        }
-        if is != now {
-            (now, since) = (is, Instant::now());
-        } else if since.elapsed() >= still && run.kill().is_ok() {
-            return true;
-        }
-    }
-}
-
 /// What a pack is noted for: the game's version, the kind of card and what it was made with.
 fn made_for(build: &str, kind: &str, number: u32, without: &str) -> String {
     format!("{build} {kind} {number}{}{without}", again(number, kind))
@@ -364,48 +332,121 @@ fn earlier(made: &Path, build: &str, kind: &str, without: &str) -> Option<u32> {
     })
 }
 
-/// The time left of both steps that take minutes, the programs and behind them the pipelines, as they went on this PC before. `make-pack` knows only its
-/// own: how many programs are made.
+/// How many of the pipelines are compiled behind the programs, as far as that can be told here.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Behind {
+    /// Every one of the list: none is there yet.
+    All,
+    /// Those of the programs that came out otherwise than in the pack before.
+    OfTheOthers,
+    /// None: the pack had come to harm and is made again as it was.
+    Nothing,
+}
+
+impl Behind {
+    /// Where pipelines are there, by why the pack is made: `since` as [`earlier`] says it. One of this very name came to harm. One for another card or another version
+    /// of the game is another pack: its pipelines are of no use to this one.
+    fn of(made: &Path, made_for: &str, since: Option<u32>) -> Behind {
+        /// Up to this number a Mac's pipelines went where the game does not look (`render/compiled.rs`): all of them are compiled once more.
+        const LOST_ON_A_MAC: u32 = 7;
+        let is_noted = || std::fs::read_to_string(note(made)).is_ok_and(|n| n.strip_prefix(made_for).is_some_and(|bytes| bytes.starts_with(' ')));
+        match since {
+            Some(number) if number <= LOST_ON_A_MAC && made_for.contains("-mac") => Behind::All,
+            Some(_) => Behind::OfTheOthers,
+            None if is_noted() => Behind::Nothing,
+            None => Behind::All,
+        }
+    }
+}
+
+/// The time left of both steps that take minutes, the programs and behind them the pipelines. Said from a PC's first start on: how fast it makes the programs is
+/// seen within seconds, and tells how long the pipelines take it ([`Measured`]). What a start before took here goes before that.
 struct Left {
-    /// The seconds a program took, and those of the pipelines that come after them all, if both are known.
-    known: Option<(f64, f64)>,
-    pace: Option<Pace>,
+    measured: Measured,
+    /// The threads that make the programs, and those that compile behind them.
+    threads: [usize; 2],
+    /// The seconds all of the pipelines took here before.
+    list: Option<f64>,
+    behind: Behind,
+    /// Whether a pack beside this one comes between them ([`PACKED`]).
+    beside: bool,
+    /// The seconds of all that comes behind the programs, as far as it is known.
+    later: f64,
+    pace: Pace,
     said: Countdown,
-    /// So many programs it is making.
-    all: f64,
+    /// The seconds a program takes, as it goes now, and how many were made by then: those of the turns that died, and of this one.
+    each: Option<f64>,
+    before: f64,
+    made: f64,
 }
 
 impl Left {
-    /// `all_due`: every pipeline of the list is to be compiled after it. (Most may be there already, as behind a pack that came to harm: their time
-    /// would be said for nothing.) `mac`: the threads it is done with on a Mac, where a time is said from the first start on: by what an M4 Max took, until
-    /// a start took its own there. [`Pace`] goes over to how fast this one is.
-    fn new(times: &Times, all_due: bool, mac: Option<usize>) -> Left {
-        // (The seconds of one thread: 26422 programs in 349 s with 13 of them, and 106627 pipelines in 187 s with 12.)
-        const A_PROGRAM: f64 = 0.172;
-        const THE_LIST: f64 = 2240.0;
-        let of_a_mac = |of_a_thread: f64| mac.map(|threads| of_a_thread / threads.max(1) as f64);
-        let list = if all_due {
-            times.each(step::NATIVE_LIST).map(|part| part * step::NATIVE_LIST_PARTS).or_else(|| of_a_mac(THE_LIST))
-        } else {
-            // (Behind an update 2223 of 110206 were missing there: half a minute's.)
-            mac.map(|_| 0.0)
+    fn new(times: &Times, kind: &str, threads: [usize; 2], beside: bool) -> Left {
+        let measured = Measured::of(kind);
+        let list = times.each(step::NATIVE_LIST).map(|part| part * step::NATIVE_LIST_PARTS);
+        let pace = match times.each(step::NATIVE_PROGRAMS) {
+            Some(each) => Pace::new(Some(each), ALL, 0.0),
+            None => Pace::of_another(measured.program / threads[0].max(1) as f64),
         };
-        let each = times.each(step::NATIVE_PROGRAMS).or_else(|| of_a_mac(A_PROGRAM));
-        Left { known: each.zip(list), pace: None, said: Countdown::default(), all: 0.0 }
+        Left { measured, threads, list, behind: Behind::All, beside, later: 0.0, pace, said: Countdown::default(), each: None, before: 0.0, made: 0.0 }
     }
 
-    /// A line of `make-pack`, `secs` after it was started, as the launcher is to get it: without a time (0) while one of the two is not known.
+    /// A line of `make-pack`, `secs` after it was started, as the launcher is to get it: with the seconds of both steps, 0 while nobody knows.
     fn line(&mut self, line: &str, secs: f64) -> String {
         let words: Vec<&str> = line.split_whitespace().collect();
-        let &["@progress", "shaders", done, all, _] = &words[..] else { return line.to_owned() };
-        let (Ok(done), Ok(all)) = (done.parse::<f64>(), all.parse::<f64>()) else { return line.to_owned() };
-        self.all = all;
-        let left = self.known.and_then(|(each, list)| {
-            let pace = self.pace.get_or_insert_with(|| Pace::new(Some(each), all, 0.0));
-            pace.left(secs, done, (all - done).max(0.0)).map(|own| own + list)
+        let &["@progress", "shaders", done, all, _, made, to_make, same] = &words[..] else { return line.to_owned() };
+        let [Ok(done), Ok(made), Ok(to_make), Ok(same)] = [done, made, to_make, same].map(str::parse::<f64>) else { return line.to_owned() };
+        if made < self.made {
+            self.before += self.made;
+        }
+        self.made = made;
+        self.each = self.pace.left(secs, self.before + made, 1.0);
+        let left = self.each.zip(self.share(done, same)).map(|(each, share)| {
+            let [threads, compile] = self.threads;
+            let beside = if self.beside { each * self.measured.beside } else { 0.0 };
+            self.later = share * plausible(self.list, self.measured.list_behind(each, threads, compile));
+            each * (to_make - made).max(0.0) + beside + self.later
         });
         format!("@progress shaders {done} {all} {:.0}", self.said.say(secs, left))
     }
+
+    /// The same of a pack that is made beside the other: with its own seconds, as `make-pack` has them, and those of the pipelines.
+    fn line_beside(&mut self, line: &str) -> String {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let &["@progress", "shaders", done, all, own, ..] = &words[..] else { return line.to_owned() };
+        let left = own.parse::<f64>().ok().filter(|own| *own > 0.0 || done == all).map_or(0.0, |own| own + self.later);
+        format!("@progress shaders {done} {all} {left:.0}")
+    }
+
+    /// How much of the list comes behind the programs; none while too few are done to tell. (They come in the order of their names, which have nothing to do with
+    /// what is in them.)
+    fn share(&self, done: f64, same: f64) -> Option<f64> {
+        const TELL: f64 = 200.0;
+        match self.behind {
+            Behind::All => Some(1.0),
+            Behind::Nothing => Some(0.0),
+            Behind::OfTheOthers => (done >= TELL).then(|| ((done - same) / done).clamp(0.0, 1.0)),
+        }
+    }
+}
+
+/// A whole pack has so many programs, by what they take, and so many tell how long one takes.
+const ALL: f64 = 26_422.0;
+const TELLS_ALL: f64 = 2000.0;
+
+/// Notes for the step behind this one how long it should take on this PC: that one only sees pipelines (`render/prepare.rs`).
+fn foresee(file: &Path, kind: &str, [threads, compile]: [usize; 2]) {
+    let measured = Measured::of(kind);
+    let each = Times::read(file).each(step::NATIVE_PROGRAMS).unwrap_or(measured.program / threads as f64);
+    const UNITS: f64 = 1e6;
+    // (Only an estimate's.)
+    let _ = Times::put(file, step::NATIVE_FORESEEN, measured.unit_behind(each, threads, compile) * UNITS, UNITS);
+}
+
+/// The threads that make the programs, and those that compile the pipelines (`render/prepare.rs`).
+fn threads() -> [usize; 2] {
+    let all = std::thread::available_parallelism().map_or(4, |n| n.get());
+    [1, 2].map(|spared| all.saturating_sub(spared).max(1))
 }
 
 /// What of [`SPARED`] is switched off for this kind of card; nothing, as with nearly everybody: the pack is the usual one.
@@ -442,14 +483,52 @@ const TURNS: u32 = 3;
 /// One that dies at one program every time is a little further each time all the same, for it has several threads. So it has to be so many programs further.
 const FURTHER: u64 = 250;
 
-/// Whether a program died: in a broken heap, at an address where nothing is, or of its own as it saw that it cannot go on. Not one that ended with an error
-/// it says (1: a full disk, a file that is not there), nor one that was ended (`0xC000013A`: its window was closed). One that stood still is as good as dead.
+/// After so many seconds without one more program `make-pack` stands still. The longest one takes 28 s of a slow core, 34 s by the clock. With many threads it
+/// was 8 s, 11 s, and 35 s on four processors until the next where the count was looked at. It is far more than that for the PC nobody measured: where one
+/// program takes longer than this, its player never gets behind it. (The end counts too, when the pack is written out to the disk and no more programs come:
+/// on this project's PCs that took less than a second.)
+const STILL: f64 = 600.0;
+/// How one ended that stood still and was ended here for that: Windows' own word for threads that wait for each other.
+const STOOD_STILL: u32 = 0xC000_0194;
+
+/// Whether a program died: in a broken heap, at an address where nothing is, at an instruction that is none, with a full stack, or of its own as it saw that
+/// it cannot go on (two ways). One that stood still counts as one, too. Not one that ended with an error it says (1: a full disk, a file that is not there),
+/// nor one that was ended (`0xC000013A`: its window was closed).
 fn died(ended: ExitStatus) -> bool {
-    matches!(ended.code().map(|code| code as u32), Some(0xC000_0374 | 0xC000_0005 | 0xC000_0409 | STOOD_STILL))
+    matches!(ended.code().map(|code| code as u32), Some(0xC000_0374 | 0xC000_0005 | 0xC000_001D | 0xC000_00FD | 0xC000_0409 | 0x8000_0003 | STOOD_STILL))
+}
+
+/// How a program ended that [`died`], in words.
+fn how(ended: ExitStatus) -> String {
+    let did = if ended.code() == Some(STOOD_STILL as i32) { "stood still and was ended" } else { "died" };
+    format!("{did} ({ended})")
+}
+
+/// How long `make-pack` has made no more programs. Its lines go on all the same where it stands still, each with the same number: a thread of its own
+/// says them. And it has work for the processor then, as a healthy one has: in Wine's broken heap one thread went round for ever, and all others waited.
+#[derive(Default)]
+struct Silence {
+    far: u64,
+    secs: f64,
+    /// When it was looked at last.
+    at: f64,
+}
+
+impl Silence {
+    /// So much of the time between two looks counts at the most. There are some each second: where more went by, the PC slept.
+    const LOOK: f64 = 2.0;
+
+    /// It has made `far` at `now`, in seconds of whatever clock: for how long already. Before the first one it reads the game's files, and nobody knows
+    /// how long a slow disk takes for them: that does not count.
+    fn is(&mut self, far: u64, now: f64) -> f64 {
+        let more = (now - self.at).clamp(0.0, Silence::LOOK);
+        self.secs = if far == 0 || far != self.far { 0.0 } else { self.secs + more };
+        (self.far, self.at) = (far, now);
+        self.secs
+    }
 }
 
 /// How many programs `make-pack` has made, over all of its turns. Each counts from the first one again, and is soon where the one before it ended.
-/// (Where no launcher reads it, `make-pack` says it on its other output, which is not read here: it is begun once more then, and not again.)
 #[derive(Default)]
 struct Far(u64);
 
@@ -468,27 +547,53 @@ impl Far {
     }
 }
 
-/// Runs `make-pack` once to its end: how it ended, and how many programs this turn came to. `tell` gets its lines. `still`: what has grown so far, and how
-/// long that may stay as it is ([`ends_what_stands`]).
-fn one_turn(run: &mut Command, tell: &mut dyn FnMut(&str) -> std::io::Result<()>, still: Option<(&(dyn Fn() -> u64 + Sync), Duration)>) -> std::io::Result<(ExitStatus, u64)> {
-    let mut run = run.stdin(Stdio::null()).stdout(Stdio::piped()).spawn()?;
-    let (says, run, mut far) = (run.stdout.take(), Mutex::new(run), 0);
-    let stood = std::thread::scope(|beside| {
-        let watch = still.map(|(grown, still)| beside.spawn({ let run = &run; move || ends_what_stands(run, grown, still) }));
-        if let Some(says) = says {
-            lines_of(says, |line| {
-                far = far.max(Far::said(line).unwrap_or(0));
-                tell(line)
-            });
-        }
-        watch.is_some_and(|watch| watch.join().unwrap_or(false))
-    });
-    let ended = run.into_inner().unwrap_or_else(|e| e.into_inner()).wait()?;
-    Ok((if stood { ExitStatus::from_raw(STOOD_STILL) } else { ended }, far))
+/// Whether a launcher shows how far this start is.
+fn is_shown() -> bool {
+    std::env::var(SHOWS).is_ok_and(|v| v.trim() == "1")
 }
 
-/// Runs `turn` ([`one_turn`]), and again if that died, for it goes on where it was: how the last one ended, and how many there were. Not if one comes no
-/// further than the one before it, and [`TURNS`] at the most.
+/// Hands on a line of `make-pack`. One that says how far it is goes to a launcher alone: elsewhere it is for this program ([`one_turn`]).
+fn hand_on(line: &str, is_shown: bool, to: &mut dyn std::io::Write) -> std::io::Result<()> {
+    if is_shown || Far::said(line).is_none() { writeln!(to, "{line}") } else { Ok(()) }
+}
+
+/// Runs `make-pack` once to its end: how it ended, and how many programs this turn came to. `tell` gets its lines. (It says how many there are where it is
+/// told that somebody shows it, and this program wants to know whether anybody does or not.) After `still` seconds without one more it is ended here
+/// ([`STOOD_STILL`]).
+fn one_turn(run: &mut Command, still: f64, tell: &mut dyn FnMut(&str) -> std::io::Result<()>) -> std::io::Result<(ExitStatus, u64)> {
+    let mut run = run.env(SHOWS, "1").stdin(Stdio::null()).stdout(Stdio::piped()).spawn()?;
+    let (mut far, mut is_heard, mut stood_still) = (0, true, false);
+    if let Some(says) = run.stdout.take() {
+        // (Read on a thread of its own: nobody comes back from waiting for a line that does not come.)
+        let (reads, lines) = mpsc::channel::<String>();
+        std::thread::spawn(move || lines_of(says, |line| reads.send(line.to_owned()).map_err(std::io::Error::other)));
+        let mut silence = Silence::default();
+        loop {
+            match lines.recv_timeout(Duration::from_secs(1)) {
+                Ok(line) => {
+                    far = far.max(Far::said(&line).unwrap_or(0));
+                    // (Nobody listens any more: it is made to the end all the same.)
+                    is_heard = is_heard && tell(&line).is_ok();
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            if silence.is(far, awake()) >= still && run.kill().is_ok() {
+                stood_still = true;
+                break;
+            }
+        }
+    }
+    Ok((as_it_ended(run.wait()?, stood_still), far))
+}
+
+/// How it ended, where it was ended here because it stood still or was not. (It may have come to a good end just then.)
+fn as_it_ended(ended: ExitStatus, stood_still: bool) -> ExitStatus {
+    if stood_still && !ended.success() { ExitStatus::from_raw(STOOD_STILL) } else { ended }
+}
+
+/// Runs `turn` ([`one_turn`]), and again if that died or stood still, for it goes on where it was: how the last one ended, and how many there were. Not if
+/// one comes no further than the one before it, and [`TURNS`] at the most.
 ///
 /// (`make-pack` has died in its heap: three times under Wine on a Mac on 27 December 2026, once under Windows on the 31st. Why is not known. What it had
 /// made by then is on the disk, each program with its hash. A heap that is broken may have broken a program before it was written: its hash fits then, too,
@@ -502,8 +607,8 @@ fn to_its_end(mut turn: impl FnMut() -> std::io::Result<(ExitStatus, u64)>) -> s
         }
         let again = n < TURNS && before.is_none_or(|before| far >= before + FURTHER);
         let then = if again { "it goes on from there" } else { "it is not begun once more" };
-        let there = if far == 0 { "how far it was is not known here".to_owned() } else { format!("behind {far} of them") };
-        println!("native: what makes the shaders ready died ({ended}), {there}, in its turn {n}: {then}");
+        let there = if far == 0 { "before the first of them".to_owned() } else { format!("behind {far} of them") };
+        println!("native: what makes the shaders ready {}, {there}, in its turn {n}: {then}", how(ended));
         if !again {
             return Ok((ended, n));
         }
@@ -513,9 +618,8 @@ fn to_its_end(mut turn: impl FnMut() -> std::io::Result<(ExitStatus, u64)>) -> s
 }
 
 /// The game's programs, out of the player's own files. What is begun is kept, and the next time goes on there. `since`: the number of the pack that is
-/// there, whose programs are taken where they have not changed ([`earlier`]). `times`: what it took before, and `all_due`: whether every pipeline
-/// comes after it ([`Left`]).
-fn make_pack(maker: &Path, game: &Path, made: &Path, [kind, off, made_for]: [&str; 3], since: Option<u32>, times: &Path, all_due: bool) -> Said<()> {
+/// there, whose programs are taken where they have not changed ([`earlier`]). `times`: where it is noted how long that took; `left` says how long it goes on.
+fn make_pack(maker: &Path, game: &Path, made: &Path, [kind, off, made_for]: [&str; 3], since: Option<u32>, times: &Path, left: &mut Left) -> Said<()> {
     match since {
         Some(number) => println!("native: some of the game's shaders are made ready anew for this card, once (the others are there since {number})"),
         None => println!("native: the game's shaders are made ready for this card, once: this takes minutes"),
@@ -525,32 +629,25 @@ fn make_pack(maker: &Path, game: &Path, made: &Path, [kind, off, made_for]: [&st
     forget_older_work(made, off);
     let (began, from) = (Instant::now(), awake());
     // (One thread is left to whatever else the player does meanwhile.)
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).max(1);
-    // (Programs a start before this one had made take no time.)
-    let goes_on = made.join(format!("{}.work", unfinished(off))).exists();
     let mut run = Command::new(maker);
     if let Some(number) = since {
         run.arg("--before").arg(&pack).args(["--since", &number.to_string()]);
     }
-    run.args([game, &new]).args(["--threads", &threads.to_string(), "--card", kind]);
-    // (What a program takes that is only copied is no measure of the others: no time is said then. Nor is one that a turn before made: those lines are not told.)
-    let known = if since.is_none() { Times::read(times) } else { Times::default() };
-    let mac = kind.contains("-mac");
-    let mut left = Left::new(&known, all_due, (mac && since.is_none()).then_some(threads));
-    let grown = || so_far(&new);
-    let still = mac.then_some((&grown as &(dyn Fn() -> u64 + Sync), STILL));
-    let mut all_turns = Far::default();
-    let mut tell = |line: &str| if all_turns.tells(line) { writeln!(std::io::stdout(), "{}", left.line(line, awake() - from)) } else { Ok(()) };
-    let (ended, turns) = to_its_end(|| one_turn(&mut run, &mut tell, still)).map_err(|e| of(maker, e))?;
+    run.args([game, &new]).args(["--threads", &threads()[0].to_string(), "--card", kind]);
+    // (What a turn before made is no measure of the others: those lines are not told.)
+    let (mut all_turns, is_shown) = (Far::default(), is_shown());
+    let mut tell = |line: &str| if all_turns.tells(line) { hand_on(&left.line(line, awake() - from), is_shown, &mut std::io::stdout()) } else { Ok(()) };
+    let (ended, turns) = to_its_end(|| one_turn(&mut run, STILL, &mut tell)).map_err(|e| of(maker, e))?;
     if died(ended) {
-        return Err(format!("the game's shaders were not made ready: what makes them died {turns} times ({ended}). The next start of the game goes on from there"));
+        return Err(format!("the game's shaders were not made ready: what makes them did not come to its end in {turns} turns, and in the last one it {}. The next start of the game goes on from there", how(ended)));
     }
     if !ended.success() {
         return Err(format!("the game's shaders were not made ready ({ended})"));
     }
-    if !goes_on && turns == 1 && since.is_none() {
-        // (Only an estimate's.)
-        let _ = Times::add(times, &[(step::NATIVE_PROGRAMS, awake() - from, left.all)]);
+    if let Some(each) = left.each.filter(|_| left.before + left.made >= TELLS_ALL) {
+        // (Only an estimate's. What was copied took next to nothing, and a turn that died is none of it: how the last one went counts.)
+        let made = left.before + left.made;
+        let _ = Times::add(times, &[(step::NATIVE_PROGRAMS, each * made, made)]);
     }
     for old in [note(made), made.join("render.pack.damaged")] {
         let _ = std::fs::remove_file(old);
@@ -562,18 +659,19 @@ fn make_pack(maker: &Path, game: &Path, made: &Path, [kind, off, made_for]: [&st
     Ok(())
 }
 
-/// Other forms of some programs in a file beside the pack: its name, the word `make-pack` makes it for, and the switch.
+/// Other forms of some programs in a file beside the pack: its name, the word `make-pack` makes it for, the switch, and [`STILL`].
 struct Beside {
     file: &'static str,
     word: &'static str,
     switch: &'static str,
+    still: f64,
 }
 
 /// The packed forms of the mesh programs and of those behind them.
-const PACKED: Beside = Beside { file: render::packed::FILE, word: "--packed", switch: "LEONIDA_NATIVE_HALF_PAIRS" };
+const PACKED: Beside = Beside { file: render::packed::FILE, word: "--packed", switch: "LEONIDA_NATIVE_HALF_PAIRS", still: STILL };
 
 /// Makes such a file. Nothing is done where it is there already; a word that it came to harm (`render/pack.rs`) has it made again.
-fn make_beside(what: &Beside, maker: &Path, game: &Path, made: &Path, kind: &str, made_for: &str) -> Said<()> {
+fn make_beside(what: &Beside, maker: &Path, game: &Path, made: &Path, [kind, made_for]: [&str; 2], left: &mut Left) -> Said<()> {
     let of_it = |end: &str| made.join(format!("{}{end}", what.file));
     let (file, note, harmed, new) = (of_it(""), of_it(".from"), of_it(".damaged"), of_it(".part"));
     let is = |bytes: u64| format!("{made_for} {bytes}");
@@ -585,18 +683,11 @@ fn make_beside(what: &Beside, maker: &Path, game: &Path, made: &Path, kind: &str
     let began = Instant::now();
     // (What a stopped start left is of no use: it takes a minute or so.)
     let _ = std::fs::remove_dir_all(of_it(".part.work"));
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).max(1);
-    let mut run = Command::new(maker)
-        .args([game, &new])
-        .args([what.word, "--threads", &threads.to_string(), "--card", kind])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| of(maker, e))?;
-    if let Some(says) = run.stdout.take() {
-        lines_of(says, |line| writeln!(std::io::stdout(), "{line}"));
-    }
-    let ended = run.wait().map_err(|e| of(maker, e))?;
+    let mut run = Command::new(maker);
+    run.args([game, &new]).args([what.word, "--threads", &threads()[0].to_string(), "--card", kind]);
+    run.env("LEONIDA_NATIVE_SHADER_LANES", if render::woven::is_wanted_for(kind) { "1" } else { "0" });
+    let is_shown = is_shown();
+    let (ended, _) = one_turn(&mut run, what.still, &mut |line| hand_on(&left.line_beside(line), is_shown, &mut std::io::stdout())).map_err(|e| of(maker, e))?;
     if !ended.success() {
         return Err(format!("they were not made ready ({ended})"));
     }
@@ -635,9 +726,9 @@ fn keep_saves(data: &Path) -> Said<Option<PathBuf>> {
     super::kept::keep(data).map_err(|e| format!("the saves could not be copied first, and without that this engine does not touch them: {e}"))
 }
 
-/// Runs the game to its end. An error: it ended before it began. `raw_by`: how the game has the raw forms of some programs made, should the player want
+/// Runs the game to its end. An error: it ended before it began. `kind`: of the card, which the player's settings go by. `raw_by`: how the game has the raw forms of some programs made, should the player want
 /// raw reflections (`render/rr/made.rs`).
-fn run(at: &Folders, program: &Path, game: &Path, raw_by: &str, only_prepares: bool) -> Said<u8> {
+fn run(at: &Folders, program: &Path, game: &Path, kind: &str, raw_by: &str, only_prepares: bool) -> Said<u8> {
     let _ = std::fs::create_dir_all(at.log.parent().unwrap_or(&at.made));
     let _ = std::fs::remove_file(&at.log);
     let mut run = Command::new(program);
@@ -647,7 +738,7 @@ fn run(at: &Folders, program: &Path, game: &Path, raw_by: &str, only_prepares: b
         ("LEONIDA_NATIVE_CACHE_DIR", &at.config.cache_dir),
         ("LEONIDA_NATIVE_DATA_DIR", &at.config.data_dir),
     ]);
-    run.env("LEONIDA_NATIVE_RAW_BY", raw_by);
+    run.env("LEONIDA_NATIVE_RAW_BY", raw_by).env("LEONIDA_NATIVE_CARD", kind);
     if only_prepares {
         run.env(render::ONLY_PREPARES, "1");
     }
@@ -658,8 +749,7 @@ fn run(at: &Folders, program: &Path, game: &Path, raw_by: &str, only_prepares: b
     }
     println!("native: {}, its log: {}", program.display(), at.log.display());
     let _ = std::io::stdout().flush();
-    let shows = std::env::var(SHOWS).is_ok_and(|v| v.trim() == "1");
-    let to = if shows { Stdio::piped() } else { Stdio::null() };
+    let to = if is_shown() { Stdio::piped() } else { Stdio::null() };
     let mut child = run.stdin(Stdio::null()).stdout(to).stderr(Stdio::piped()).spawn().map_err(|e| of(program, e))?;
     if let Some(says) = child.stdout.take() {
         // (Until the game and all it started are gone: one that begins anew has the same place to say it.)
@@ -750,6 +840,9 @@ fn unpacked(free: u64, there: u64) -> u64 {
     (free.saturating_add(there) / GIB).saturating_sub(40).div_euclid(2).min(20).max(there.div_ceil(GIB))
 }
 
+/// What Windows ends a program with that it does not let run, or a library of it: Smart App Control, or a rule of whoever looks after the PC.
+const NOT_LET: u32 = 0xC0E9_0002;
+
 fn outcome(ended: ExitStatus, log: &str) -> Said<u8> {
     let why = || {
         let after = |line: &str| ["the game cannot start: ", "the game ends here: "].iter().find_map(|mark| Some(line.split_once(mark)?.1.trim().to_owned()));
@@ -762,6 +855,10 @@ fn outcome(ended: ExitStatus, log: &str) -> Said<u8> {
             println!("native: the game ended with {ended}{}", why().map_or(String::new(), |why| format!(": {why}")));
             Ok(1)
         }
+        (false, false) if ended.code() == Some(NOT_LET as i32) => Err(format!(
+            "Windows did not let the game's program run ({ended}): Smart App Control, or a rule of this PC, blocks programs it does not know. It is in Windows \
+             Security, under App & browser control"
+        )),
         (false, false) => Err(why().unwrap_or_else(|| format!("the game's program ended before it began ({ended})"))),
     }
 }
@@ -785,32 +882,53 @@ mod tests {
         }
     }
 
-    /// The launcher gets the time of both steps once this PC has been through them, and none before: the first one's alone would be a third of it. Every
-    /// other line stays as it is.
+    /// A player's start ended so on the first day of 2027, and all it said was a number.
+    #[test]
+    fn a_program_windows_blocks_is_told_of_as_that() {
+        let said = |code: u32, log: &str| outcome(ExitStatus::from_raw(code), log);
+        let why = said(NOT_LET, "").unwrap_err();
+        assert!(why.contains("Smart App Control") && why.contains("0xc0e90002"), "{why}");
+        assert!(said(0xC000_0135, "").unwrap_err().contains("ended before it began"));
+        // (One that was played is no such thing, whatever it ended with.)
+        assert_eq!(said(NOT_LET, BEGINS), Ok(1));
+    }
+
+    fn nobody_timed() -> Left {
+        Left::new(&Times::default(), "nvidia-32", [15, 14], true)
+    }
+
+    /// What stands in a line for the player.
+    fn said(line: &str) -> f64 {
+        let words: Vec<&str> = line.split(' ').collect();
+        assert!(words.len() == 5 && words[..2] == ["@progress", "shaders"], "the launcher knows five words: {line}");
+        words[4].parse().unwrap()
+    }
+
+    /// The launcher gets the time of both steps: by what a start before took here, from the first second on. Every other line stays as it is.
     #[test]
     fn the_programs_lines_have_the_time_of_the_pipelines_too() {
-        let mut first = Left::new(&Times::default(), true, None);
-        assert_eq!(first.line("@progress shaders 100 400 180", 60.0), "@progress shaders 100 400 0");
-        assert_eq!(first.all, 400.0);
         let mut times = Times::default();
         times.note(step::NATIVE_PROGRAMS, 400.0, 26_000.0);
-        let mut alone = Left::new(&times, true, None);
-        assert_eq!(alone.line("@progress shaders 65 26000 9", 1.0), "@progress shaders 65 26000 0");
         times.note(step::NATIVE_LIST, 700.0, step::NATIVE_LIST_PARTS);
-        // A pack that is made again, most pipelines being there: how many come after it nobody knows here.
-        let mut again = Left::new(&times, false, None);
-        assert_eq!(again.line("@progress shaders 65 26000 9", 1.0), "@progress shaders 65 26000 0");
-        let mut both = Left::new(&times, true, None);
-        assert_eq!(both.line("@progress shaders 65 26000 9", 1.0), "@progress shaders 65 26000 1099");
+        let mut both = Left::new(&times, "nvidia-32", [15, 14], false);
+        let line = |s: f64| format!("@progress shaders {0} 26000 9 {0} 26000 0", 65.0 * s);
+        assert_eq!(both.line(&line(1.0), 1.0), "@progress shaders 65 26000 1099");
         for s in 2..400 {
-            both.line(&format!("@progress shaders {} 26000 9", 65 * s), f64::from(s));
+            both.line(&line(f64::from(s)), f64::from(s));
         }
-        let left = both.line("@progress shaders 26000 26000 0", 400.0);
-        let left: f64 = left.strip_prefix("@progress shaders 26000 26000 ").unwrap().parse().unwrap();
+        let left = said(&both.line(&line(400.0), 400.0));
         assert!((690.0..715.0).contains(&left), "{left}");
-        for other in ["26000 containers in 400 s: quad 1", "@progress shaders x 5 9", "@progress pipelines 1 2 3", ""] {
+        for other in ["26000 containers in 400 s: quad 1", "@progress shaders x 5 9 1 2 3", "@progress pipelines 1 2 3", ""] {
             assert_eq!(both.line(other, 401.0), other);
         }
+        // The pack that NVIDIA's cards have beside it counts, and while that is made the pipelines are still to come.
+        let mut three = Left::new(&times, "nvidia-32", [15, 14], true);
+        let more = said(&three.line(&line(1.0), 1.0)) - 1099.0;
+        assert!((80.0..110.0).contains(&more), "{more}");
+        assert_eq!(three.line_beside("@progress shaders 10 100 90 10 100 0"), "@progress shaders 10 100 790");
+        assert_eq!(three.line_beside("@progress shaders 1 100 0 1 100 0"), "@progress shaders 1 100 0", "not known yet");
+        assert_eq!(three.line_beside("@progress shaders 100 100 0 100 100 0"), "@progress shaders 100 100 700");
+        assert_eq!(three.line_beside("native: something"), "native: something");
         let mut heard = Vec::new();
         lines_of(&b"one\r\ntwo\n\xff three"[..], |line| {
             heard.push(line.to_owned());
@@ -819,26 +937,125 @@ mod tests {
         assert_eq!(heard, ["one", "two", "\u{fffd} three"]);
     }
 
-    /// A Mac's first start says a time at once, by what one took, and goes over to its own: here one that is half as fast.
+    /// The same of a Mac, by what an M4 Max took with nothing in D3DMetal's store: its programs as its log had them, and the pipelines behind in 333 and in 368 s.
     #[test]
     fn a_macs_first_start_says_how_long_it_takes() {
-        let said = |line: String| line.rsplit(' ').next().unwrap().parse::<f64>().unwrap();
-        let mut left = Left::new(&Times::default(), true, Some(13));
-        let first = said(left.line("@progress shaders 73 26422 0", 1.0));
-        assert!((480.0..680.0).contains(&first), "{first}");
-        let half = |s: u32| format!("@progress shaders {} 26422 0", 36 * s);
-        let later = (2..300).map(|s| said(left.line(&half(s), f64::from(s)))).last().unwrap();
-        // (It has 435 s of its own left then, and 172 of the pipelines behind them: right by a tenth.)
-        assert!((later - 607.0).abs() < 60.7, "{later}");
-        // Fewer cores take longer; and what a start took there goes before what another Mac did.
-        assert!(said(Left::new(&Times::default(), true, Some(7)).line("@progress shaders 40 26422 0", 1.0)) > 1.6 * first);
-        let mut times = Times::default();
-        times.note(step::NATIVE_PROGRAMS, 100.0, 26_422.0);
-        times.note(step::NATIVE_LIST, 50.0, step::NATIVE_LIST_PARTS);
-        assert!((140.0..160.0).contains(&said(Left::new(&times, true, Some(13)).line("@progress shaders 264 26422 0", 1.0))));
-        // Behind an update nearly every pipeline is there already (2223 of 110206 were not, half a minute's): the programs' own time is said.
-        let update = said(Left::new(&Times::default(), false, Some(13)).line("@progress shaders 73 26422 0", 1.0));
-        assert!((300.0..400.0).contains(&update), "{update}");
+        const MADE: [(f64, f64); 11] = [
+            (0.0, 0.0), (46.0, 2646.0), (93.0, 5288.0), (138.0, 7927.0), (178.0, 10_574.0), (223.0, 13_212.0), (265.0, 15_855.0), (311.0, 18_503.0), (355.0, 21_138.0), (401.0, 23_781.0),
+            (464.0, 26_422.0),
+        ];
+        for slower in [1.0, 1.5, 3.0] {
+            let mut left = Left::new(&Times::default(), "amd-32-later-mac", [13, 12], false);
+            let (made_in, mut off) = (464.0 * slower, 0.0f64);
+            for second in 1..made_in as u32 {
+                let (now, at) = (f64::from(second), f64::from(second) / slower);
+                let two = MADE.windows(2).find(|two| at <= two[1].0).unwrap();
+                let done = two[0].1 + (two[1].1 - two[0].1) * (at - two[0].0) / (two[1].0 - two[0].0);
+                let line = left.line(&format!("@progress shaders {done:.0} 26422 0 {done:.1} 26422.0 0"), now);
+                if second < 10 {
+                    continue;
+                }
+                let wrong = said(&line) / (made_in - now + 350.0 * slower) - 1.0;
+                assert!(wrong.abs() < if second < 60 { 0.4 } else { 0.25 }, "{slower} times as slow, {second} s: {wrong:+.2}");
+                off += wrong.abs();
+            }
+            let mean = off / (made_in - 10.0);
+            assert!(mean < 0.12, "{slower} times as slow: {mean}");
+        }
+    }
+
+    /// A PC that was never timed is told how long all of it takes within ten seconds, and from the first minute on right to a quarter of what is left, to an eighth in the
+    /// middle. The starts are real ones: the programs, and the pipelines behind them.
+    #[test]
+    fn a_first_start_says_how_long_it_takes() {
+        // (An RTX 5070 Ti beside 28 threads, with the 46 s of the pack beside it.)
+        const PC: &[(f64, f64)] = &[(0.0, 0.0), (192.0, 26_422.0)];
+        // (And an RTX 4060 beside 16.)
+        const SMALL: &[(f64, f64)] = &[(0.0, 0.0), (320.0, 26_422.0)];
+        for (kind, threads, run, behind) in
+            [("nvidia-32", [27, 26], PC, 46.0 + 583.0), ("nvidia-32", [15, 14], SMALL, 75.0 + 918.0)]
+        {
+            // As they were, and on PCs that take so many times as long for both steps.
+            for slower in [1.0, 0.6, 2.0, 4.0] {
+                let mut left = Left::new(&Times::default(), kind, threads, kind.starts_with("nvidia"));
+                let (made_in, mut off) = (run.last().unwrap().0 * slower, 0.0f64);
+                for second in 1..made_in as u32 {
+                    let (now, at) = (f64::from(second), f64::from(second) / slower);
+                    let two = run.windows(2).find(|two| at <= two[1].0).unwrap();
+                    let done = two[0].1 + (two[1].1 - two[0].1) * (at - two[0].0) / (two[1].0 - two[0].0);
+                    let line = left.line(&format!("@progress shaders {done:.0} 26422 0 {done:.1} 26422.0 0"), now);
+                    if second < 10 {
+                        assert_eq!(said(&line), 0.0, "not known yet: {line}");
+                        continue;
+                    }
+                    let truly = made_in - now + behind * slower;
+                    let wrong = said(&line) / truly - 1.0;
+                    // (Ten seconds more until the time said, which goes slowly, has come to another.)
+                    assert!(wrong.abs() < if second < 60 { 0.4 } else { 0.25 }, "{kind}, {slower} times as slow, {second} s: {wrong:+.2}");
+                    off += wrong.abs();
+                }
+                let mean = off / (made_in - 10.0);
+                assert!(mean < 0.12, "{kind}, {slower} times as slow: {mean}");
+            }
+        }
+    }
+
+    /// Behind an update as many pipelines are compiled as there are programs that came out otherwise: all of them, a few, or none. That is seen while they are made.
+    #[test]
+    fn an_update_says_the_time_of_what_it_changes() {
+        let times = |secs: f64| {
+            let mut times = Times::default();
+            times.note(step::NATIVE_PROGRAMS, 400.0, 26_422.0);
+            times.note(step::NATIVE_LIST, secs, step::NATIVE_LIST_PARTS);
+            times
+        };
+        let of = |behind, secs, line: &str| {
+            let mut left = Left::new(&times(secs), "amd-64-later", [13, 12], false);
+            left.behind = behind;
+            said(&left.line(line, 1.0))
+        };
+        // (So it is behind a version that alters every program. No time at all was said of it.)
+        let all = of(Behind::OfTheOthers, 900.0, "@progress shaders 300 26422 0 66.0 26422.0 0");
+        assert!((1260.0..1310.0).contains(&all), "{all}");
+        // One in twenty is made, and comes out otherwise.
+        let some = of(Behind::OfTheOthers, 900.0, "@progress shaders 1000 26422 0 50.0 1321.0 950");
+        assert!((58.0..71.0).contains(&some), "{some}");
+        // The first few say nothing of the others.
+        assert_eq!(of(Behind::OfTheOthers, 900.0, "@progress shaders 100 26422 0 66.0 1321.0 0"), 0.0);
+        // A pack that had come to harm: the pipelines are there.
+        let again = of(Behind::Nothing, 900.0, "@progress shaders 300 26422 0 66.0 26422.0 0");
+        assert!((380.0..410.0).contains(&again), "{again}");
+        // The time of a list that was there already, 52 s, is not believed.
+        let all = of(Behind::All, 52.0, "@progress shaders 66 26422 0 66.0 26422.0 0");
+        assert!(all > 1400.0, "{all}");
+    }
+
+    /// The pipelines that are there say nothing for a pack of another card or another version of the game: all of its own are to come, and their time is said.
+    #[test]
+    fn what_comes_behind_a_pack_goes_by_why_it_is_made() {
+        let at = Scratch::new("behind");
+        let (ours, others) = (made_for("game", "nvidia-32", PACK_IS, ""), [made_for("game", "nvidia-32-without-rays", PACK_IS, ""), made_for("another", "nvidia-32", PACK_IS, "")]);
+        let of = |since| Behind::of(&at.0, &ours, since);
+        assert_eq!(of(None), Behind::All, "nothing says what was there");
+        std::fs::write(note(&at.0), format!("{ours} 1000")).unwrap();
+        assert_eq!([of(None), of(Some(1))], [Behind::Nothing, Behind::OfTheOthers]);
+        for other in others {
+            std::fs::write(note(&at.0), format!("{other} 1000")).unwrap();
+            assert_eq!(of(None), Behind::All, "{other}");
+        }
+        let macs = made_for("game", "amd-32-later-mac", PACK_IS, "");
+        assert_eq!([7, 8].map(|since| Behind::of(&at.0, &macs, Some(since))), [Behind::All, Behind::OfTheOthers], "a Mac compiles them once more");
+    }
+
+    /// A turn that died, and another that goes on: what the first had made counts, and the time does not begin anew.
+    #[test]
+    fn a_second_turn_goes_on_with_the_time() {
+        let mut left = Left::new(&Times::default(), "amd-64-later", [13, 12], false);
+        let mut at = |s: u32, made: f64, to_make: f64| said(&left.line(&format!("@progress shaders {0:.0} 26422 0 {made} {to_make} 0", 26_422.0 - to_make + made), f64::from(s)));
+        let first = (1..=200).map(|s| at(s, 56.0 * f64::from(s), 26_422.0)).last().unwrap();
+        let second = (1..=60).map(|s| at(200 + s, 56.0 * f64::from(s), 26_422.0 - 11_200.0)).last().unwrap();
+        assert!((first - second - 60.0).abs() < 12.0, "{first}, {second}");
+        assert!((left.before - 11_200.0).abs() < 1.0);
     }
 
     #[test]
@@ -865,7 +1082,7 @@ mod tests {
         };
         let (makes, fails) = (maker("makes.cmd", "@echo %3 %6 %7>\"%~2\"\r\n"), maker("fails.cmd", "@exit /b 1\r\n"));
         let there = || std::fs::read_to_string(at.0.join(render::packed::FILE)).ok();
-        let make = |by: &Path, made_for| make_beside(&PACKED, by, Path::new("game"), &at.0, "nvidia-32", made_for);
+        let make = |by: &Path, made_for| make_beside(&PACKED, by, Path::new("game"), &at.0, ["nvidia-32", made_for], &mut Left::new(&Times::default(), "nvidia-32", [1, 1], true));
         assert!(make(&fails, "game nvidia-32 3 1").is_err() && there().is_none());
         make(&makes, "game nvidia-32 3 1").unwrap();
         assert!(there().is_some_and(|said| said.trim() == "--packed --card nvidia-32"));
@@ -875,6 +1092,36 @@ mod tests {
         assert!(make(&fails, "game nvidia-32 3 1").is_err());
         make(&makes, "game nvidia-32 3 1").unwrap();
         make(&fails, "game nvidia-32 3 1").expect("and the word is gone");
+        // (One that stands still: it would say "late" in the end.)
+        let stands = maker("stands.cmd", "@echo @progress shaders 5 10 0\r\n@ping -n 15 127.0.0.1 >nul\r\n@echo late>\"%~2\"\r\n");
+        let ended = make_beside(&Beside { still: 3.0, ..PACKED }, &stands, Path::new("game"), &at.0, ["nvidia-32", "game nvidia-32 4 1"], &mut nobody_timed());
+        assert!(ended.as_ref().is_err_and(|why| why.contains("0xc0000194")), "{ended:?}");
+    }
+
+    /// A new version has made its pack, and its maker ends half way through the packed forms. Those of the version before are still there, with their note:
+    /// the renderer opened them beside the new pack, and the player was told that there are none.
+    #[test]
+    fn packed_forms_of_another_pack_are_not_opened() {
+        let at = Scratch::new("half");
+        let maker = |name: &str, text: &str| {
+            std::fs::write(at.0.join(name), text).unwrap();
+            at.0.join(name)
+        };
+        let (makes, ends) = (maker("makes.cmd", "@echo %3 %6 %7>\"%~2\"\r\n"), maker("ends.cmd", "@echo half>\"%~2\"\r\n@exit /b 1\r\n"));
+        let pack = |number| {
+            std::fs::write(at.0.join(PACK), b"12345").unwrap();
+            std::fs::write(note(&at.0), format!("game nvidia-32 {number} 5")).unwrap();
+            render::packed::made_for(&format!("game nvidia-32 {number}"))
+        };
+        let make = |by: &Path, made_for: &str| make_beside(&PACKED, by, Path::new("game"), &at.0, ["nvidia-32", made_for], &mut nobody_timed());
+        let opened = || render::beside::file(&at.0.join(PACK), render::packed::FILE, render::packed::made_for).is_some_and(|file| file.is_ok());
+        assert!(!opened(), "there are none");
+        make(&makes, &pack("6.1")).unwrap();
+        assert!(opened());
+        let new = pack("7.1");
+        assert!(make(&ends, &new).is_err() && at.0.join(render::packed::FILE).is_file() && !opened());
+        make(&makes, &new).unwrap();
+        assert!(opened());
     }
 
     #[test]
@@ -892,32 +1139,61 @@ mod tests {
         assert!(!pack_is_there(&at.0, "game nvidia-32 1"));
     }
 
-    /// Stands for `make-pack` where a test of [`to_its_end`] runs this program: says how far it is, and dies there, or ends.
+    /// Stands for `make-pack` where a test of [`to_its_end`] runs this program: says how far it is, and dies there, or stands still, or ends.
     #[test]
     fn a_maker_for_the_test_below() {
         let Ok(what) = std::env::var("LEONIDA_TEST_MAKER") else { return };
         let (far, end) = what.split_once(' ').unwrap();
-        println!("\n@progress shaders 0 26422 0\n@progress shaders {far} 26422 0");
+        // (As `make-pack` does: only where it is told that somebody shows it.)
+        if is_shown() {
+            println!("\n@progress shaders 0 26422 0\n@progress shaders {far} 26422 0");
+        }
         match end {
             "dies" => std::process::abort(),
-            "late" => std::thread::sleep(Duration::from_secs(3)),
-            // (It would for ever.)
+            // (As under Wine: the lines go on. Not for ever: nobody may be there to end it.)
             "stands" => {
-                for s in 0..200 {
-                    println!("@progress shaders {far} 26422 {s}");
+                for _ in 0..200 {
+                    println!("@progress shaders {far} 26422 0");
                     std::thread::sleep(Duration::from_millis(100));
                 }
-                std::process::exit(1);
             }
+            "stands, silent" => std::thread::sleep(Duration::from_secs(20)),
             code => std::process::exit(code.parse().unwrap()),
         }
+    }
+
+    /// A line comes every quarter of a second, whether it goes on or not.
+    #[test]
+    fn it_stands_still_where_its_number_stays_and_the_pc_is_awake() {
+        // (Each: so many looks, the seconds between two, and how many programs there are then.)
+        let still = |looks: &[(u32, f64, u64)]| {
+            let (mut silence, mut now, mut longest) = (Silence::default(), 5000.0, 0.0_f64);
+            for &(times, secs, far) in looks {
+                for _ in 0..times {
+                    now += secs;
+                    longest = longest.max(silence.is(far, now));
+                }
+            }
+            longest
+        };
+        assert_eq!([still(&[(401, 0.25, 5293)]), still(&[(101, 1.0, 5293)])], [100.0; 2], "with lines and without");
+        assert_eq!(still(&[(40_000, 0.25, 0)]), 0.0, "the game's files are read");
+        assert_eq!(still(&[(201, 0.25, 5293), (241, 0.25, 5294), (201, 0.25, 26_940)]), 60.0, "one more each time");
+        assert_eq!(still(&[(21, 1.0, 5293), (1, 30_000.0, 5293), (20, 1.0, 5293)]), 40.0 + Silence::LOOK, "a night asleep");
+        assert_eq!(still(&[(21, 1.0, 5293), (1, -30.0, 5293), (20, 1.0, 5293)]), 40.0, "a clock that goes back");
+    }
+
+    /// Every other test here gives a time of its own: none of them would see another number.
+    #[test]
+    fn it_has_ten_minutes_for_one_program() {
+        assert_eq!([STILL, PACKED.still], [600.0; 2]);
     }
 
     /// It died in its heap now and then. What it had made was there, and the player was told that something was wrong.
     #[test]
     fn a_maker_that_died_goes_on_and_one_that_gave_up_does_not() {
         // (Each turn: how far it comes, and how it ends. Then how many turns there are, whether the last one died, and what the player is told of.)
-        let cases: [(&[&str], u32, bool, &[u64]); 10] = [
+        let cases: [(&[&str], u32, bool, &[u64]); 17] = [
             (&["26422 0"], 1, false, &[0, 26422]),
             (&["5000 dies", "18497 dies", "26422 0"], 3, false, &[0, 5000, 18497, 26422]),
             (&["18497 dies", "18520 dies", "26422 0"], 2, true, &[0, 18497, 18520]),
@@ -928,21 +1204,37 @@ mod tests {
             // (A heap that is broken, as it was seen under Windows, and an address where nothing is, as on a Mac.)
             (&["5000 -1073740940", "26422 0"], 2, false, &[0, 5000, 26422]),
             (&["5000 -1073741819", "26422 0"], 2, false, &[0, 5000, 26422]),
-            // (Without a launcher: no turn says how far it is.)
-            (&["0 dies", "0 dies", "26422 0"], 2, true, &[0; 4]),
+            // (An instruction that is none, and a breakpoint: so ends what saw a fault of its own.)
+            (&["5000 -1073741795", "26422 0"], 2, false, &[0, 5000, 26422]),
+            (&["5000 -2147483645", "26422 0"], 2, false, &[0, 5000, 26422]),
+            // (A full stack.)
+            (&["5000 -1073741571", "26422 0"], 2, false, &[0, 5000, 26422]),
+            // (Before the first program is made.)
+            (&["0 dies", "0 dies", "26422 0"], 2, true, &[0]),
+            // (Its lines go on, or not even those come.)
+            (&["5293 stands", "26422 0"], 2, false, &[0, 5293, 26422]),
+            (&["5293 stands, silent", "26422 0"], 2, false, &[0, 5293, 26422]),
+            (&["5293 stands", "5300 stands", "26422 0"], 2, true, &[0, 5293, 5300]),
+            (&["5293 stands", "9000 dies", "26422 0"], 3, false, &[0, 5293, 9000, 26422]),
         ];
         for (turns, wanted, dead, told) in cases {
+            let still = if turns.iter().any(|turn| turn.contains("stands")) { 3.0 } else { STILL };
             let (mut next, mut far, mut says) = (turns.iter(), Far::default(), Vec::new());
             let mut tell = |line: &str| {
-                if far.tells(line) {
-                    says.extend(Far::said(line));
+                if far.tells(line)
+                    && let Some(done) = Far::said(line)
+                    && says.last() != Some(&done)
+                {
+                    says.push(done);
                 }
                 Ok(())
             };
             let turn = || {
                 let mut run = Command::new(std::env::current_exe()?);
                 run.args(["--exact", "play::tests::a_maker_for_the_test_below", "--nocapture"]).env("LEONIDA_TEST_MAKER", next.next().unwrap()).stderr(Stdio::null());
-                one_turn(&mut run, &mut tell, None)
+                // (A start without a launcher: how far it is, is known all the same.)
+                run.env_remove(SHOWS);
+                one_turn(&mut run, still, &mut tell)
             };
             let (ended, n) = to_its_end(turn).unwrap();
             assert_eq!((n, died(ended), &says[..]), (wanted, dead, told), "{turns:?}: {ended}");
@@ -950,29 +1242,36 @@ mod tests {
         assert_eq!(["@progress shaders 65 26000 9", "@progress pipelines 65 26000 9", "26000 containers in 400 s: quad 1", ""].map(Far::said), [Some(65), None, None, None]);
     }
 
-    /// Under Wine on a Mac one whose heap was broken went round in it for ever, and said all the while how far it was.
     #[test]
-    fn a_maker_that_stands_still_on_a_mac_is_as_good_as_dead() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        let made = AtomicU64::new(0);
-        let (nothing_new, more) = (|| 7, || made.fetch_add(1, Ordering::Relaxed));
-        let (as_it_was, grows): (&(dyn Fn() -> u64 + Sync), &(dyn Fn() -> u64 + Sync)) = (&nothing_new, &more);
-        let one = |what: &str, grown: Option<&(dyn Fn() -> u64 + Sync)>| {
+    fn a_good_end_that_came_first_counts() {
+        let of = |code, stood_still| as_it_ended(ExitStatus::from_raw(code), stood_still).code().map(|code| code as u32);
+        assert_eq!([of(0, true), of(1, true), of(1, false), of(0xC000_0374, false)], [Some(0), Some(STOOD_STILL), Some(1), Some(0xC000_0374)]);
+    }
+
+    /// Nobody listens any more. It is not left alone for that, whether it comes to its end or not.
+    #[test]
+    fn a_maker_nobody_hears_is_watched_too() {
+        let turn = |what| {
             let mut run = Command::new(std::env::current_exe().unwrap());
             run.args(["--exact", "play::tests::a_maker_for_the_test_below", "--nocapture"]).env("LEONIDA_TEST_MAKER", what).stderr(Stdio::null());
-            let (ended, far) = one_turn(&mut run, &mut |_| Ok(()), grown.map(|grown| (grown, Duration::from_millis(1500)))).unwrap();
-            (died(ended), ended.success(), far)
+            let (ended, far) = one_turn(&mut run, 3.0, &mut |_| Err(std::io::ErrorKind::BrokenPipe.into())).unwrap();
+            (ended.success(), died(ended), far)
         };
-        assert_eq!(one("5293 stands", Some(as_it_was)), (true, false, 5293), "its lines are no sign of life");
-        assert_eq!(one("5293 late", Some(grows)), (false, true, 5293), "one that makes something is left alone");
-        assert_eq!(one("5293 late", None), (false, true, 5293), "on a PC nobody looks");
-        let at = Scratch::new("grown");
-        let part = at.0.join("render.pack.part");
-        assert_eq!(so_far(&part), 0);
-        std::fs::write(&part, b"12345").unwrap();
-        std::fs::create_dir_all(at.0.join("render.pack.part.work")).unwrap();
-        std::fs::write(at.0.join("render.pack.part.work").join("a"), b"123").unwrap();
-        assert_eq!(so_far(&part), 8, "what is made, and the pieces of what is not");
+        assert_eq!([turn("26422 0"), turn("5293 stands")], [(true, false, 26422), (false, true, 5293)]);
+    }
+
+    /// How far it is, is for a launcher's bar. In a window with text, four such lines a second would push everything else out.
+    #[test]
+    fn a_launcher_alone_is_told_how_far_it_is() {
+        let told = |is_shown| {
+            let mut to = Vec::new();
+            for line in ["26422 containers in 400 s", "@progress shaders 65 26422 9", "0 not made"] {
+                hand_on(line, is_shown, &mut to).unwrap();
+            }
+            String::from_utf8(to).unwrap()
+        };
+        assert_eq!(told(true), "26422 containers in 400 s\n@progress shaders 65 26422 9\n0 not made\n");
+        assert_eq!(told(false), "26422 containers in 400 s\n0 not made\n");
     }
 
     /// A driver that begins to say that its card has barycentrics, and a player who puts another card in: the word is another, and the pack is made again,
@@ -1044,7 +1343,7 @@ mod tests {
             at.0.join(name)
         };
         let (makes, fails) = (maker("makes.cmd", "@echo %1 %3 %4 >\"%~6\"\r\n"), maker("fails.cmd", "@exit /b 1\r\n"));
-        let make = |by: &Path| make_pack(by, Path::new("game"), &at.0, ["amd-64-rdna2", "", "game amd-64-rdna2 4"], Some(3), &at.0.join("times"), false);
+        let make = |by: &Path| make_pack(by, Path::new("game"), &at.0, ["amd-64-rdna2", "", "game amd-64-rdna2 4"], Some(3), &at.0.join("times"), &mut Left::new(&Times::default(), "amd-64-rdna2", [1, 1], false));
         assert!(make(&fails).is_err());
         assert_eq!(since("amd-64-rdna2", ""), Some(3), "what is there stays until the new one is whole");
         make(&makes).unwrap();
@@ -1116,7 +1415,7 @@ mod tests {
         }
     }
 
-    /// A pack from when its number, 6 or 7, was in the making is not gone on from, on any card. The finished one of number 6 is, and one of number 5,
+    /// A pack from when its number, 6 or 7, was in the making is not gone on from, on any card. The finished ones of 6 and 7 are, and one of number 5,
     /// on every card.
     #[test]
     fn a_pack_from_when_its_number_was_in_the_making_is_made_again() {
@@ -1126,7 +1425,8 @@ mod tests {
             std::fs::write(note(&at.0), format!("1.0 {kind} {number} 6")).unwrap();
             (pack_is_there(&at.0, &made_for("1.0", kind, PACK_IS, "")), earlier(&at.0, "1.0", kind, ""))
         };
-        assert_eq!(["intel-32", "nvidia-32", "amd-64-later"].map(|kind| [is(kind, "7"), is(kind, "7.1")]), [[(false, None), (true, None)]; 3]);
+        let cards = ["intel-32", "nvidia-32", "amd-64-later"];
+        assert_eq!(cards.map(|kind| [is(kind, "7"), is(kind, "7.1"), is(kind, "8")]), [[(false, None), (false, Some(7)), (true, None)]; 3]);
         for kind in ["intel-32", "intel-32-without-rays", "intel-32-without-barycentrics"] {
             assert_eq!([is(kind, "6"), is(kind, "6.1"), is(kind, "6.2")], [(false, None), (false, None), (false, Some(6))], "{kind}");
             assert_eq!(is(kind, "5"), (false, Some(5)), "{kind}");

@@ -28,7 +28,7 @@ runner, which flies the other tracks and compares settings, needs Windows.
   file that lacks a language or whose text does not fit. An item with `"needs": "liveCount"` shows only in a launcher
   that counts its games. `"draft": true` marks a text that still has to be read over: take it out once it was.
 - **A message to every player**, without a release: [docs/launcher-message.md](../docs/launcher-message.md).
-- **How many people play.** While a game runs the launcher tells the team's relay its version, every ten minutes, unless
+- **How many people play.** While a game runs the launcher tells the team's relay its version, every hour, and when it ends, unless
   the player turned _Count me as a player_ off (SETTINGS › Launcher, or the button of the notice that says so once). PLAY
   asks the same relay how many are in game now, every five minutes at most while it is in view, and shows it under the
   headline; without that switch nothing is asked or shown. A player who turns it off is told of once: that somebody
@@ -41,13 +41,15 @@ runner, which flies the other tracks and compares settings, needs Windows.
 
 ## Bug reports
 
-After a crash, _Send the report_ in its notice, or _Report a bug_ on PC SETUP: a window with two optional fields, the
-text that would leave, and _Send_. Nothing leaves without that press. `src-tauri/src/report.rs` makes it: the version,
-which bug it is (a module and an offset, or a panic without what changes from one PC to the next), the PC, and the last
-game's log within the relay's limits: its beginning (settings, card, memory) and its end, without the middle, a line said
-over and over being said once and counted (`report_log.rs`). `src-tauri/src/scrub.rs` first takes out what names the player and
-what belongs to the game; each rule has a test there, and **a new line of the game's log that names a player, a folder
-or an address needs one**. To read what a log becomes, from `src-tauri`:
+After a crash, _Send the report_ in its notice, or _Report a bug_ on PC SETUP: a window with two optional fields, the text
+that would leave, and _Send_. Nothing leaves without that press. `src-tauri/src/report.rs` makes it: the version, which bug
+it is (a module and an offset, or a panic without what changes from one PC to the next), the PC, and the last game's log
+within the relay's limits: its beginning (settings, card, memory) and its end, without the middle, a line said over and over
+being said once and counted (`report_log.rs`). Behind it stand the lines on slowness of VISE's and ViceHook's own logs,
+twenty at the most: those in the exact forms these two write, and nothing else of them, for anybody's words may be in there
+(`slow_mods.rs`). `src-tauri/src/scrub.rs` first takes out what names the player and what belongs to the game; each rule has
+a test there, and **a new line of the game's log that names a player, a folder or an address needs one**. To read what a log
+becomes, from `src-tauri`:
 
 ```powershell
 $env:MANDY_LOG = 'C:\path\launcher.log'; $env:MANDY_LOG_OUT = 'C:\path\report.txt'
@@ -63,6 +65,8 @@ which `MANDY_BOOK_PLACES` names and which is not in the repository, and the addr
 [docs/where-is-mandy.md](../docs/where-is-mandy.md) has both, and how a version is decided on: by the book, and by the places
 of releases (a forge and a GitHub repository, at most one of each) when no book is agreed on or one was forgotten. In short:
 
+- **Built with a key** (`key` in that list, every release from now on), the launcher goes by a book signed with it and by
+  nothing else: no place, nor all of them together, can offer a version. Without a key:
 - A book that two voices agree on decides: its version, its SHA-256, its hosts.
 - Without one, a version is offered when **every place of releases that answers has it with the same SHA-256** for
   `mandy-win64.zip`. On one alone it waits for the other; with another SHA-256 on each it is refused, with an error. One that

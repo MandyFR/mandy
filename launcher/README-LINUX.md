@@ -68,8 +68,10 @@ Then start **Mandy** from the menu. As with the zip on Windows, the first start 
 ## Making the packages
 
 ```sh
+node launcher/scripts/pack.mjs folder <repo>/target/shader-replace <all.bin>
 launcher/scripts/make-release-linux.sh --launcher <Mandy> --leonida <leonida.exe> --recipes <pipeline-recipes.bin> \
-  --shader-replace <repo>/target/shader-replace --runtime <folder with the three DLLs> --out <folder> [--native <folder with the native engine's programs>] \
+  --shader-replace <repo>/target/shader-replace --shader-pack <all.bin> --runtime <folder with the three DLLs> --out <folder> \
+  [--native <folder with the native engine's programs>] \
   [--bc250-driver <bc250-directmesh-1.4.tar.gz>]
 ```
 

@@ -15,6 +15,9 @@ The file is on a branch of its own, `news`, so a message is not a commit of the 
 file. The mirror deletes every branch of GitHub that the forge does not have, so a `news` made or changed on GitHub alone
 is lost at the next copy.
 
+**A launcher that has the key of the address book shows the message that book names, and no other**: after each change of
+this file, sign a new book with `--message` ([where-is-mandy.md](where-is-mandy.md#the-signature)).
+
 While the branch or the file is not there, the launcher shows nothing, and no error either. Each player sees a message once (its `id` is kept in their configuration), in a
 small window with "Got it" and, if the message has one, a button that opens a page.
 

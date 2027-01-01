@@ -9,13 +9,12 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+use super::left::Left;
 use super::passes::{Is, Pass, plain, texture, turn};
 use crate::classic::firefly::temporal::{self as rule, Clamps};
 
 /// Longer ago than this, what was there before says nothing any more.
 const GAP: Duration = Duration::from_millis(250);
-/// The card is through with everything recorded so long ago.
-const GONE: Duration = Duration::from_secs(5);
 
 /// The player wants fewer of them (none: as the usual engine has it by itself, which is not).
 pub(crate) fn ask(on: Option<bool>) {
@@ -52,11 +51,12 @@ struct Kept {
 #[derive(Default)]
 struct All {
     kept: Option<Kept>,
-    left: Vec<(Instant, Kept)>,
     refused: bool,
 }
 
 static ALL: Mutex<Option<All>> = Mutex::new(None);
+/// Those that lists on their way may still use.
+static LEFT: Left<Kept> = Left::new("reflection_sparkles");
 
 // SAFETY: D3D12's objects are free-threaded.
 unsafe impl Send for Kept {}
@@ -98,9 +98,9 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, o
         return None;
     }
     let all = all.get_or_insert_default();
-    all.left.retain(|(since, _)| since.elapsed() < GONE);
+    drop(LEFT.done());
     let Some(clamps) = wanted.filter(|_| !all.refused && !of.vectors_at_output) else {
-        all.left.extend(all.kept.take().map(|kept| (Instant::now(), kept)));
+        LEFT.put(all.kept.take());
         return None;
     };
     // SAFETY: a plain question.
@@ -108,7 +108,7 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, o
     let size = ([desc.Width as u32, desc.Height], of.colour.1);
     let render = [0, 1].map(|i| of.render[i].min(size.0[i]).max(1));
     if !all.kept.as_ref().is_some_and(|kept| kept.of == clamps && kept.size == size && kept.render == render) {
-        all.left.extend(all.kept.take().map(|kept| (Instant::now(), kept)));
+        LEFT.put(all.kept.take());
         match Kept::new(device, list, clamps, size, render) {
             Ok(kept) => all.kept = Some(kept),
             Err(why) => {

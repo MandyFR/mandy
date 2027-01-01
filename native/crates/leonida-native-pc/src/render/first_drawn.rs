@@ -1,19 +1,20 @@
 //! Two lines of the log about programs that were in lists lost cards were at: when one is first drawn with, and that the game went on ten frames later.
 //!
 //! In the usual engine's reports of lost GeForce RTX 50 cards the list the card was at nearly always had one pair of programs in it, the first of [`WATCHED`]; most that tell its age say
-//! that it was new there. A second mesh program, for the same animated models, was as new in one of them. In this engine's reports neither was named so far, and they name only the last
-//! pieces of a list. If the second line is missing the game ended within ten frames of that draw, for whatever reason. (The usual engine's `pairdrawn.rs`.)
+//! that it was new there. The third pair was in lists that RX 7000 cards were lost at, in both engines. A second mesh program, for the same animated models, was as new in one of them. In this engine's reports neither of those two was named so far, and they name only
+//! the last pieces of a list. If the second line is missing the game ended within ten frames of that draw, for whatever reason. (The usual engine's `pairdrawn.rs`.)
 //!
-//! What the launcher sends of a long game's log lacks its middle, and these lines with it. So the report on a lost card says itself how it stood with the two ([`told`]).
+//! What the launcher sends of a long game's log lacks its middle, and these lines with it. So the report on a lost card says itself how it stood with them ([`told`]).
 //!
 //! On every card, once each in a start. It is looked for when a pipeline gets its number for the marks, as the first list goes on with it, and never again: a draw pays for it with one
-//! word written, whether its count is the card's. Each frame looks at two.
+//! word written, whether its count is the card's. Each frame looks at three.
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// A mesh program, the pixel program it is drawn with (`None`: with any), and what is known of the two.
-const WATCHED: [(u64, Option<u64>, &str); 2] = [
+const WATCHED: [(u64, Option<u64>, &str); 3] = [
     (0x6ce7_85f9_a3e6_5af2, Some(0xa565_0efa_ef27_41c6), "in the usual engine lost RTX 50 cards were at a list with this pair, new in it as a rule"),
     (0x6004_555f_2283_c316, None, "in one report of a lost RTX 50 card, in the usual engine, it was new in the list the card was at"),
+    (0xc5ff_a556_ab92_6155, Some(0xc4a2_69f4_eeba_3cac), "lost RX 7000 cards were at a list with this pair, in both engines"),
 ];
 /// The second line comes so many frames after the first: more than are ever recorded ahead of the card.
 const LATER: u64 = 10;
@@ -66,7 +67,7 @@ impl First {
 
 /// For the report on a lost card.
 pub(super) fn told() -> String {
-    format!("; of the {} programs watched for lost RTX 50 cards: {}", WATCHED.len(), FIRST.told(FRAMES.load(Relaxed)))
+    format!("; of the {} programs watched, which were in lists that lost cards were at: {}", WATCHED.len(), FIRST.told(FRAMES.load(Relaxed)))
 }
 
 fn name(mesh: u64, pixel: Option<u64>) -> String {
@@ -80,6 +81,11 @@ pub(super) fn drawn(mesh: u64, pixel: Option<u64>, indirect: bool) {
         let none = if indirect { "; how much is drawn the card says, and that may be nothing" } else { "" };
         tracing::info!(frame, indirect, "PC renderer: {} drawn for the first time in this run ({}{none})", name(mesh, pixel), WATCHED[which].2);
     }
+}
+
+/// How many frames are over.
+pub(super) fn frames() -> u64 {
+    FRAMES.load(Relaxed)
 }
 
 /// So many frames are over.

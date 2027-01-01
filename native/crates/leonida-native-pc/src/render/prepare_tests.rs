@@ -25,6 +25,22 @@ fn only_the_launchers_word_ends_a_start_behind_its_preparation() {
 }
 
 #[test]
+fn a_pipeline_has_one_place_in_hand_whatever_form_of_it_is_tried() {
+    // SAFETY: noughts are an empty one.
+    let hand: Box<InHand> = unsafe { Box::new(std::mem::zeroed()) };
+    let said = |alone, name: Name| [(alone, format!("{name:032x} p"))];
+    let first = begins_form(&hand, None, None, 1, &"p");
+    let next = begins_form(&hand, None, first, 2, &"p");
+    assert_eq!(hand.held(), said(false, 2));
+    hand.ends(next.unwrap());
+    let suspect = hand.begins(3, &"p");
+    let first = begins_form(&hand, suspect, None, 3, &"p");
+    assert_eq!(hand.held(), said(true, 3));
+    begins_form(&hand, suspect, first, 4, &"p");
+    assert_eq!(hand.held(), said(true, 4));
+}
+
+#[test]
 fn a_preparation_goes_by_the_samplers_in_programs() {
     let [usual, finer] = [false, true].map(|finer| goes_by_with(b"a card", finer));
     assert!(finer.len() > usual.len() && finer.starts_with(&usual), "without them the last version's stays whole");
@@ -88,6 +104,20 @@ fn nothing_is_missing_only_for_what_was_looked_at() {
         file(&name, bytes);
         assert!(!ready(b"a card").is(), "{bytes} bytes");
     }
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn a_preparation_goes_by_the_files_beside_the_pack() {
+    let folder = test_folder("beside-forms");
+    std::fs::create_dir_all(&folder).unwrap();
+    let files = [super::super::packed::FILE, super::super::woven::FILE].map(|name| folder.join(name));
+    files.iter().for_each(|file| std::fs::write(file, b"1").unwrap());
+    let places = Places { programs: folder.join("render.pack"), pipelines: folder.clone() };
+    crate::render::beside::TEST_WANTED.set(Some(true));
+    let of = depends(&places);
+    crate::render::beside::TEST_WANTED.set(None);
+    assert!(files.iter().all(|file| of.contains(file)), "one that comes later is looked at");
     let _ = std::fs::remove_dir_all(&folder);
 }
 
@@ -182,7 +212,7 @@ fn how_long_it_takes_is_measured_where_nobody_knows() {
 /// As it went before on this PC, from the first second, and then as it goes now.
 #[test]
 fn how_long_it_takes_is_known_from_the_start_before() {
-    let far = |done, work| Far { looked: 110_000, missing: 110_000, made: 1, work, done };
+    let far = |done, work| Far { looked: 110_000, missing: 60_000, made: 1, work, done };
     let (mut speed, begun) = (Speed::new(Some(0.07)), 50.0);
     let mut at = |s: u32, done, work| speed.left(begun + f64::from(s), far(done, work)).map(|l| l.as_secs());
     assert_eq!(at(0, 0, 0), None, "what is missing is still looked for");
@@ -213,52 +243,66 @@ fn a_few_pipelines_say_nothing_of_the_list() {
     assert_eq!(took(whole, 702.0), told);
 }
 
-/// The largest go first and count once they are done, so the work of the last half minute says little: that of two whole runs on an M4 Max, at the seconds
-/// given, had it wrong by 192 and 72 in a hundred.
+/// At a PC's first start the time the programs tell is there at once, and what is said stays right. (An RTX 5070 Ti's 583 s, as its log had them.)
 #[test]
-fn on_a_mac_it_begins_with_what_was_measured_on_one() {
-    const GOING_ON: &[(u64, u32)] = &[(11, 8745), (21, 72603), (31, 107839), (41, 122286), (51, 139285), (61, 156131), (71, 179887), (81, 588498), (91, 1330757), (101, 1992637), (111, 2388225), (121, 2841207), (131, 3323765), (141, 3517439), (151, 3919557), (161, 4333944), (171, 4805403), (181, 5239746), (191, 5818751), (201, 6571183), (211, 7166575), (217, 7173349)];
-    const FROM_ITS_CACHE: &[(u64, u32)] = &[(10, 2494170), (20, 3111989), (30, 4052330), (40, 4970912), (50, 5411283), (60, 5843860), (70, 6296058), (80, 6889330), (90, 7020703), (100, 7094551), (110, 7174270), (120, 7528991), (130, 7923197), (140, 8392728), (150, 8824878), (160, 9354328), (170, 10132345), (180, 10814433), (187, 10825077)];
-    for (run, threads) in [(GOING_ON, 10), (FROM_ITS_CACHE, 12)] {
-        let &(whole, work) = run.last().unwrap();
-        let mut speed = Speed::on_a_mac(None, threads);
-        let far = |done| Far { looked: 7, missing: 5, made: 1, work, done };
-        let first = speed.left(0.0, far(0)).unwrap();
-        speed.share(0.0, first);
-        let first = first.as_secs();
-        assert!((100..400).contains(&first), "said at once: {first}");
-        let (mut wrong, mut shares) = (Vec::new(), vec![0]);
-        for &(at, done) in run {
-            let now = at as f64;
-            let left = speed.left(now, far(done)).unwrap();
-            wrong.push((left.as_secs_f64() - (whole - at) as f64).abs() / (whole - at).max(15) as f64);
-            shares.push(speed.share(now, left));
-        }
-        let mean = wrong.iter().sum::<f64>() / wrong.len() as f64;
-        assert!(mean < 0.4, "{mean} {wrong:?}");
-        assert!(shares.windows(2).all(|two| two[0] <= two[1]) && *shares.last().unwrap() == 1000, "{shares:?}");
-        // The bar goes by the time and not by how many there are, of which most take next to none.
-        let half = shares[run.iter().position(|&(at, _)| at >= whole / 2).unwrap() + 1];
-        assert!((350..700).contains(&half), "{half}");
-        // Another Mac has its own pace, and says it the next time; one that makes no sense is not taken.
-        let said = |known| Speed::on_a_mac(known, threads).left(0.0, far(0)).unwrap().as_secs();
-        assert_eq!((said(Some(60e-6)), said(Some(f64::NAN)), said(Some(0.0))), ((f64::from(work) * 60e-6) as u64, first, first));
-        // The same on a slower one, of which nothing is known: after two and a half minutes it goes by that Mac's own pace. (An M3 Air said 12 minutes, and went on
-        // saying about as many.)
-        for slower in [1.5, 2.0, 3.0] {
-            let (mut speed, whole) = (Speed::on_a_mac(None, threads), whole as f64 * slower);
-            speed.left(0.0, far(0));
-            let mut off = Vec::new();
-            for &(at, done) in &run[..run.len() - 1] {
-                let now = at as f64 * slower;
-                let left = speed.left(now, far(done)).unwrap().as_secs_f64();
-                if now > 150.0 {
-                    off.push((left - (whole - now)) / (whole - now).max(15.0));
-                }
+fn a_first_list_is_foreseen() {
+    use leonida_time_left::Measured;
+    const WORK: u32 = 10_914_941;
+    const RUN: &[(f64, f64)] = &[(1.0, 0.0), (31.0, 0.04), (60.0, 0.09), (120.0, 0.2), (300.0, 0.49)];
+    let times = |slower: f64| {
+        let file = test_folder("foreseen").join(Times::FILE);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        Times::put(&file, step::NATIVE_FORESEEN, Measured::of("nvidia-32").unit / 26.0 * slower * 1e6, 1e6).unwrap();
+        Times::read(&file)
+    };
+    // Told right, and told half and twice of what it takes.
+    for (told, allowed) in [(1.0, 0.2), (0.5, 0.5), (2.0, 0.5)] {
+        let mut speed = Speed::of(&times(told));
+        let mut at = RUN[0];
+        for &next in RUN {
+            for second in at.0 as u32..=next.0 as u32 {
+                let part = at.1 + (next.1 - at.1) * (f64::from(second) - at.0) / (next.0 - at.0).max(1.0);
+                let left = speed.left(f64::from(second), Far { looked: 110_150, missing: 110_150, made: 1, work: WORK, done: (part * f64::from(WORK)) as u32 });
+                let Some(left) = left.filter(|_| [31, 60, 120, 300].contains(&second)) else { continue };
+                let off = left.as_secs_f64() / (583.0 - f64::from(second)) - 1.0;
+                assert!(off.abs() < allowed, "told {told}, {second} s: {off:+.2}");
             }
-            let mean = off.iter().sum::<f64>() / off.len() as f64;
-            assert!(mean.abs() < 0.2, "{slower} times slower: {mean} {off:?}");
+            at = next;
         }
+    }
+}
+
+/// The same of a Mac's: an M4 Max's 330 s on 12 threads with nothing in D3DMetal's store, as its log had them every ten seconds. And its bar goes by the time, not by how
+/// many there are, of which most take next to none.
+#[test]
+fn a_macs_first_list_is_foreseen_and_its_bar_goes_by_the_time() {
+    use leonida_time_left::Measured;
+    const DONE: [u32; 34] = [
+        0, 224_949, 523_348, 860_285, 1_176_821, 1_505_599, 1_854_722, 2_245_947, 2_489_603, 2_801_791, 2_993_853, 3_296_894, 3_627_753, 3_937_263, 4_275_407, 4_577_717, 4_896_282, 5_233_573,
+        5_584_409, 5_984_061, 6_448_435, 6_935_015, 7_510_711, 7_833_506, 7_931_075, 8_176_263, 8_631_902, 9_093_222, 9_520_593, 9_997_871, 10_792_820, 11_443_763, 11_452_997, 11_457_980,
+    ];
+    // That Mac, and one that takes twice as long, and was seen to do so by its programs.
+    for slower in [1.0, 2.0] {
+        let mut speed = Speed::new(Some(Measured::of("amd-32-later-mac").unit / 12.0 * slower));
+        let (whole, mut shares) = (330.0 * slower, vec![0]);
+        for second in 0..=whole as u32 {
+            let (now, at) = (f64::from(second), f64::from(second) / slower / 10.0);
+            let [from, to] = [at as usize, (at as usize + 1).min(DONE.len() - 1)].map(|n| f64::from(DONE[n]));
+            let done = (from + (to - from) * at.fract()) as u32;
+            let Some(left) = speed.left(now, Far { looked: 116_693, missing: 116_627, made: 1, work: DONE[33], done }) else {
+                assert_eq!(second, 0, "known from the first second on");
+                continue;
+            };
+            shares.push(speed.share(now, left));
+            let truly = whole - now;
+            let off = left.as_secs_f64() - truly;
+            // (Behind that most of the small ones go by in one go, 70 in a hundred of the work being done, and for a minute it says too little. The last twenty seconds have no work that counts.)
+            assert!(at > 25.0 || off.abs() < 0.3 * truly, "{slower} times as slow, {second} s: {off:+.0} s of {truly:.0}");
+            assert!(off < 30.0 * slower, "{slower} times as slow, {second} s: {off:+.0} s of {truly:.0}");
+        }
+        assert!(shares.windows(2).all(|two| two[0] <= two[1]) && *shares.last().unwrap() == 1000, "{shares:?}");
+        let half = shares[(whole / 2.0) as usize + 1];
+        assert!((400..600).contains(&half), "{half}");
     }
 }
 
@@ -1194,4 +1238,13 @@ fn a_new_beginning_is_not_kept_from_looking() {
     assert_eq!(std::env::var(LOOKS).unwrap_or_default(), std::env::var("STAYS").unwrap());
     assert!(std::env::var(ANEW).is_err());
     assert_eq!((not_now("later: 5 GB are free"), not_now("0"), not_now("")), (Some("5 GB are free"), None, None));
+}
+
+/// Those that prepare ask the driver on a large stack, too ([`super::super::driver::thread`]).
+#[test]
+fn the_threads_that_prepare_have_a_large_stack() {
+    let stacks = Mutex::new(Vec::new());
+    assert!(each(6, 2, &mut |_| true, &|_| lock(&stacks).push(crate::render::driver::tests::stack_here())));
+    let stacks = lock(&stacks);
+    assert!(stacks.len() == 6 && stacks.iter().all(|&has| has >= 64 << 20), "{stacks:x?}");
 }

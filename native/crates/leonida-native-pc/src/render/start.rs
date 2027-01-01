@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::ahead::{Drawn, Wanted};
+use super::beside;
 use super::broken::Broken;
 use super::card;
 use super::compiled::{self, Compiled};
@@ -68,14 +69,20 @@ impl Places {
         self.programs.with_file_name("render.more.pack")
     }
 
-    /// The pack beside it with 16-bit values two to a dword ([`super::packed`]), where they are wanted.
-    pub(super) fn packed(&self) -> Option<PathBuf> {
-        super::packed::wanted().then(|| self.programs.with_file_name(super::packed::FILE)).filter(|file| file.is_file())
+    /// The pack beside it with 16-bit values two to a dword ([`super::packed`]), where they are wanted; or why it is left out ([`beside`]).
+    pub(super) fn packed(&self) -> Option<Result<PathBuf, String>> {
+        super::packed::wanted().then(|| beside::file(&self.programs, super::packed::FILE, super::packed::made_for))?
     }
 
-    /// The pack beside it with several lanes in a thread ([`super::woven`]), where they are wanted.
-    pub(super) fn woven(&self) -> Option<PathBuf> {
-        super::woven::wanted().then(|| self.programs.with_file_name(super::woven::FILE)).filter(|file| file.is_file())
+    /// The pack beside it with several lanes in a thread ([`super::woven`]), where they are wanted; or why it is left out.
+    pub(super) fn woven(&self) -> Option<Result<PathBuf, String>> {
+        super::woven::wanted().then(|| beside::file(&self.programs, super::woven::FILE, super::woven::made_for))?
+    }
+
+    /// `pack` with both, for the game and for what prepares it alike.
+    pub(super) fn with_other_forms(&self, pack: Pack) -> Pack {
+        let opened = |file: Option<Result<PathBuf, String>>| file?.inspect_err(|why| tracing::warn!(why, "PC renderer: other forms of its programs are left out")).ok();
+        pack.with_packed(opened(self.packed()).as_deref()).with_woven(opened(self.woven()).as_deref())
     }
 }
 
@@ -164,7 +171,8 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     }
     let (compiled, drawn, before) = kept(&device, graphics, folder.as_deref());
     super::rr::made::if_wanted(&places.programs.with_file_name("render.raw.pack"));
-    let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("LEONIDA_NATIVE_RENDER_SWAP").map(Into::into)).with_raw(&places.programs.with_file_name("render.raw.pack")).with_more(&places.more()).with_packed(places.packed().as_deref()).with_woven(places.woven().as_deref()));
+    let pack = Pack::open(&places.programs)?.with_others(std::env::var_os("LEONIDA_NATIVE_RENDER_SWAP").map(Into::into));
+    let pack = Arc::new(places.with_other_forms(pack.with_raw(&places.programs.with_file_name("render.raw.pack")).with_more(&places.more())));
     super::rr::raw_is_there(pack.any_raw());
     pack.say_what_is_not_shorter();
     let most = std::env::var("LEONIDA_NATIVE_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
@@ -210,7 +218,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let r = Arc::new(Renderer::new(&device, engine, space, textures, views.clone(), programs, lists.clone())?);
     {
         let (there, all, also) = (r.clone(), r.clone(), r.clone());
-        super::crash::ask_too(Box::new(move |va| there.what_is(va)), Box::new(move || all.rays.addresses()), Box::new(move || also.rays.with_none() + &also.views.written_over()));
+        super::crash::ask_too(Box::new(move |va| there.what_is(va)), Box::new(move || all.rays.addresses()), Box::new(move || also.rays.with_none() + &also.views.written_over() + &also.as_of_now()));
     }
     let thread = |name: String, f: Box<dyn FnOnce() + Send>| {
         std::thread::Builder::new().name(name).spawn(f).map(drop).map_err(|e| format!("PC renderer: a thread: {e}"))

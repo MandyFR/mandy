@@ -2,7 +2,7 @@
 //! "Frame generation through Streamline"). The other way is ours ([`super::dlssg`], `screen_generated.rs`); there is never more than one at once.
 //!
 //! Streamline has to be there before the card is opened, the queue for graphics comes from its device, and the window's buffers from its factory. So who
-//! does it is settled once, at the start ([`before_device`], [`stays_out`]), and where it is ours nothing of Streamline is loaded. What fails on the way,
+//! does it is settled at the start ([`before_device`], [`stays_out`]), and where it is ours nothing of Streamline is loaded. What fails on the way,
 //! and what goes wrong for [`ENOUGH`] frames later ([`retire`]), leaves it to ours until the next start; the log and the menu's row say why.
 //!
 //! From an earlier port's `leonida-native-gpu/src/slfg.rs` (GPL-3.0-or-later). What Streamline's functions and structures are like is that crate's `slfg/abi.rs` itself,
@@ -510,11 +510,15 @@ impl Late {
     }
 }
 
-/// Whether it stands still so often that ours is better: not where the player chose it by name.
+/// Whether it stands still so often that ours is better: not where the player chose it by name, nor with MFG Unlocker's file.
 fn stands_still() -> Option<String> {
-    let kept = NAMED.load(Relaxed);
-    let often = !kept && LATE.lock().unwrap_or_else(|e| e.into_inner()).too_often();
+    let often = !stays_on(NAMED.load(Relaxed), UNLOCKED.load(Relaxed)) && LATE.lock().unwrap_or_else(|e| e.into_inner()).too_often();
     often.then(|| format!("it stood still for half a second {} times in a minute, waiting for the card", Late::OFTEN))
+}
+
+/// However often it stands still: with MFG Unlocker an RTX 20 or 30 has no other way to DLSS's pictures, and would be without until the next start.
+fn stays_on(named: bool, unlocked: bool) -> bool {
+    named || unlocked
 }
 
 unsafe extern "C" fn says(kind: u32, text: *const c_char) {
@@ -608,13 +612,19 @@ fn shut_down(sl: &Sl) {
     tracing::info!("Streamline: shut down again: {}", abi::result_name(code));
 }
 
-/// Settles who makes the pictures, and loads Streamline if that does. Before the device of the card that is tried first; once.
+/// Keeps the one try for the first NVIDIA card. Other cards cannot start Streamline.
+fn considers_card(tried_nvidia: &AtomicBool, nvidia: bool) -> bool {
+    if nvidia { !tried_nvidia.swap(true, Relaxed) } else { !tried_nvidia.load(Relaxed) }
+}
+
+/// Settles who makes the pictures before creating the candidate's device.
 pub(super) fn before_device(card: &DXGI_ADAPTER_DESC1, name: &str) {
-    static ONCE: AtomicBool = AtomicBool::new(false);
-    if super::only_compiles().is_some() || ONCE.swap(true, Relaxed) {
+    static TRIED_NVIDIA: AtomicBool = AtomicBool::new(false);
+    let nvidia = card.VendorId == NVIDIA;
+    if super::only_compiles().is_some() || !considers_card(&TRIED_NVIDIA, nvidia) {
         return;
     }
-    let kind = if card.VendorId == NVIDIA { arch::of_name(name) } else { Arch::Other };
+    let kind = if nvidia { arch::of_name(name) } else { Arch::Other };
     super::unlocker::card_is(card.AdapterLuid);
     let older = kind == Arch::AmpereTuring;
     let unlocker = unlocker(std::env::var_os("LEONIDA_MFG_UNLOCKER").as_deref(), nvidia_files::above().as_deref()).or_else(super::unlocker::found);
@@ -623,7 +633,7 @@ pub(super) fn before_device(card: &DXGI_ADAPTER_DESC1, name: &str) {
     let start = Start {
         unlocked: unlocker.is_some(),
         wish: wish(std::env::var("LEONIDA_NATIVE_FG_BACKEND").ok().as_deref()),
-        nvidia: card.VendorId == NVIDIA,
+        nvidia,
         card: kind,
         wine: crate::panels::on_wine(),
         dlss: generate::dlss_chosen(),
@@ -636,7 +646,7 @@ pub(super) fn before_device(card: &DXGI_ADAPTER_DESC1, name: &str) {
     NAMED.store(start.wish == Wish::Streamline, Relaxed);
     super::unlocker::is_meant(start.unlocked);
     let folders = folders();
-    if unlocker.is_none() {
+    if nvidia && unlocker.is_none() {
         super::unlocker::raise(&folders);
     }
     if let Some(why) = stays_out(&start) {
@@ -658,6 +668,7 @@ pub(super) fn before_device(card: &DXGI_ADAPTER_DESC1, name: &str) {
     match begin(&folder, &folders, card.AdapterLuid) {
         Ok(()) => {
             tracing::info!("Streamline: loaded from {} for {name}", folder.display());
+            held(&WHY).clear();
             PHASE.store(LOADED, Release);
         }
         Err(why) => {

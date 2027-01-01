@@ -395,7 +395,7 @@ test('an answer goes through the same door as the mark: with the key alone, word
   const ask = (body, authorization = `Bearer ${key}`) =>
     worker.fetch(new Request('https://relay/v1/reports', { method: 'POST', headers: { authorization }, body: JSON.stringify(body) }), env)
   assert.equal((await ask({ done: 'manual-13', say: 'Fixed.' }, 'Bearer wrong')).status, 404)
-  for (const body of [null, {}, { say: 'x' }, { done: 13 }, { done: 'x'.repeat(81) }, { done: 'manual-13', say: 5 }, { done: 'manual-13', say: 'x'.repeat(1501) }, { done: 'manual-13', state: 'Solved' }, { done: 'manual-13', state: 'Fixed' }, { done: 'manual-13', state: 'Fixed', version: 'soon' }, { done: 'manual-13', version: '2.2.2' }])
+  for (const body of [null, {}, { say: 'x' }, { done: 13 }, { done: 'x'.repeat(161) }, { done: 'manual-13', say: 5 }, { done: 'manual-13', say: 'x'.repeat(1501) }, { done: 'manual-13', state: 'Solved' }, { done: 'manual-13', state: 'Fixed' }, { done: 'manual-13', state: 'Fixed', version: 'soon' }, { done: 'manual-13', version: '2.2.2' }])
     assert.equal((await ask(body)).status, 400, JSON.stringify(body))
   assert.deepEqual(passed, [])
   assert.equal((await ask({ done: 'manual-13', say: '  Fixed. ' })).status, 200)

@@ -195,7 +195,7 @@ impl Recorder {
                 continue;
             };
             match fits(&far.0, &light.0, &clear.0, picture) {
-                Ok(size) => found.push(([far.1, light.1, clear.1].map(|slot| r.views.card(slot)), picture, size)),
+                Ok(size) => found.push(([far.1, light.1, clear.1].map(|slot| self.heap.card(slot)), picture, size)),
                 Err(not) => why = Err(not),
             }
         }

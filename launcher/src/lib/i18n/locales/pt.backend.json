@@ -1,4 +1,10 @@
 {
+  "USB drive": "Unidade USB",
+  "On a USB drive: many are too slow for this game, and textures then stay blurred or roads are missing. If you see that, move the game's folder to an SSD inside the PC, then choose it in Settings → Game & Paths.": "Em uma unidade USB: muitas são lentas demais para este jogo, e então as texturas ficam borradas ou faltam ruas. Se isso acontecer, mova a pasta do jogo para um SSD dentro do PC e escolha-a em Configurações → Jogo e pastas.",
+  "On an SSD.": "Em um SSD.",
+  "SSD": "SSD",
+  "Hard disk": "Disco rígido",
+  "On a hard disk: the game's files come from it seconds late, so textures stay blurred and even roads can be missing. Move the game's folder to an SSD, then choose it in Settings → Game & Paths.": "Em um disco rígido: os arquivos do jogo chegam com segundos de atraso, as texturas ficam borradas e até ruas podem faltar. Mova a pasta do jogo para um SSD e escolha-a em Configurações → Jogo e pastas.",
   "VK_DRIVER_FILES or VK_ICD_FILENAMES names a driver without mesh shaders for this board. Unset it, and Mandy can install one that has them.": "VK_DRIVER_FILES ou VK_ICD_FILENAMES indica um driver sem mesh shaders para esta placa. Remova essa variável, e o Mandy poderá instalar um que os tem.",
   "The one in VK_DRIVER_FILES or VK_ICD_FILENAMES has none: unset that variable": "O de VK_DRIVER_FILES ou VK_ICD_FILENAMES não os tem: remova essa variável",
   "The game needs mesh shaders, which Mesa's own driver does not have for this board. Mandy can install one that has them, for the game alone.": "O jogo precisa de mesh shaders, que o driver do Mesa não tem para esta placa. O Mandy pode instalar um que os tem, só para o jogo.",

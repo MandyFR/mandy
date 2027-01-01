@@ -476,6 +476,7 @@ name = "leonida-native-recipes"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "leonida-packed",
  "tracing",
  "windows",
 ]
@@ -528,6 +529,14 @@ dependencies = [
  "leonida-native-online",
  "tracing",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "leonida-packed"
+version = "2.2.7"
+dependencies = [
+ "blake3",
+ "brotli-decompressor",
 ]
 
 [[package]]

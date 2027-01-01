@@ -1,0 +1,17 @@
+# A picture of 635 x 357: value and depth, most neighbours about as far away.
+
+rounds 12
+again 16
+dispatch 80 45 1
+root 2 0 0
+b128 f 0 1
+b128 @21 one 0.01 0.1 0
+b129 f 0 1
+b129 @128 = 635.0 357.0
+b129 @131 f 0.5 1
+size s0 640 360
+s0 f 0 1
+s0 @1+4 one 10.0 10.1 10.2 9.9 10.05 10.0 0 30.0
+edges s0
+size u0 640 360
+u0 = 7.0

@@ -561,7 +561,7 @@ fn to_blame(known: &str) -> &'static [&'static str] {
 
 /// What the runtime kept, as far as it was to.
 fn known(device: &ID3D12Device) -> String {
-    let mut text = super::stood::told() + &super::first_drawn::told() + &super::hooks::before_the_loss() + &super::rays::told();
+    let mut text = super::stood::told() + &super::first_drawn::told() + &super::hooks::before_the_loss() + &super::rays::told() + &super::hits::told();
     text += &super::unbuilt::report();
     if let Some(more) = MORE.get() {
         text += &more.2();

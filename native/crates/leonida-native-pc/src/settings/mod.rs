@@ -55,6 +55,12 @@ struct Opt {
     own: Option<f64>,
 }
 
+/// Whether the engine makes work for its compute queue. That queue is off with the recording threads we add (`engine/threads.rs`: its contexts are theirs).
+/// Left on then, as the console has it, the engine changes the state of more textures, all on the one queue there is. So it goes to the engine as off,
+/// whatever anybody says. With the engine's own five threads the queue is there, and the player chooses.
+/// (origin: NOTICE.md)
+const OFF_HERE: &str = "async_compute_enabled";
+
 impl Opt {
     fn value(&self) -> Option<f64> {
         let least = || (WITHOUT_RAYS.load(Relaxed) && RAYS_WORK.contains(&self.def.key)).then(|| self.def.choices.first().map(|c| c.value)).flatten();
@@ -65,6 +71,9 @@ impl Opt {
     /// cuts the edges of leaves with is the same in every one: DLSS and FSR average nothing then, and what moves flickers. So 0 is for the engine's own
     /// upscaler alone (its pass for that does not run under DLSS and FSR anyway).
     fn for_engine(&self, upscaled: bool) -> Option<f64> {
+        if idle(self.def) {
+            return Some(0.0);
+        }
         self.value().filter(|&v| !(upscaled && self.def.key == TAA && v == 0.0))
     }
 
@@ -653,10 +662,9 @@ fn in_vain(target: Target, (width, height): (u32, u32)) -> bool {
     }
 }
 
-/// This program has nothing for it to change (yet).
-fn idle(_of: &Setting) -> bool {
-    // (Every option has something by now.)
-    false
+/// This program has nothing for it to change.
+fn idle(of: &Setting) -> bool {
+    of.key == OFF_HERE && crate::engine::threads::one_queue()
 }
 
 /// The player chooses for an option: one of its choices, or none. It counts at once where that is possible; the file keeps it. An error says why it
@@ -1440,6 +1448,18 @@ mod tests {
         of_the_card(&path, &[]);
         assert!(!path.exists() && !crate::render::cvv::asked() && crate::render::samplers::finer_asked());
         std::fs::remove_dir(&folder).unwrap();
+    }
+
+    #[test]
+    fn the_engine_makes_no_work_for_a_queue_that_is_not_there() {
+        let mut all = opts("[untested]\nasync_compute_enabled = on\n");
+        let of = opt(&mut all, OFF_HERE);
+        crate::engine::threads::TEST_ONE_QUEUE.set(true);
+        assert!([false, true].iter().all(|&upscaled| of.for_engine(upscaled) == Some(0.0)), "whatever the file says");
+        assert!(opt(&mut opts(""), OFF_HERE).for_engine(true) == Some(0.0), "and if it says nothing");
+        assert!(idle(setting(OFF_HERE)) && !idle(setting("vignette")));
+        crate::engine::threads::TEST_ONE_QUEUE.set(false);
+        assert_eq!(of.for_engine(true), Some(1.0), "the queue is there: the player's word counts");
     }
 
     #[test]

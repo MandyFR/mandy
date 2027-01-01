@@ -994,6 +994,7 @@ fn portwatch(base: &Path, config: &Config, board: &Board, track: &Course, contro
         Err(error) => says = format!("{error:#}"),
     }
     if let Some([mean, median, low]) = figures_of(&series) {
+        says += if says.ends_with('.') { "" } else { "." };
         says += &format!(" {mean:.1} fps on average, {median:.1} the median, {low:.1} in the slowest hundredth.");
     }
     meta.status = if good { "complete" } else { "failed" }.into();

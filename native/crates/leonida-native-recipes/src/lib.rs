@@ -371,7 +371,8 @@ pub fn turn(recipes: &[u8]) -> Result<(Vec<u8>, Turned), String> {
 /// another date has the engine look at every pipeline again (`render/prepare.rs`). On an error what was there stays.
 pub fn make(recipes: &Path, list: &Path) -> Result<(Turned, bool), String> {
     let of = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
-    let (bytes, turned) = turn(&std::fs::read(recipes).map_err(|e| of(recipes, e))?).map_err(|why| format!("{}: {why}", recipes.display()))?;
+    let shipped = std::fs::read(recipes).map_err(|e| of(recipes, e))?;
+    let (bytes, turned) = turn(&leonida_packed::plain(&shipped).map_err(|e| of(recipes, e))?).map_err(|why| format!("{}: {why}", recipes.display()))?;
     if turned.written == 0 {
         return Err(format!("{}: there is no pipeline in it", recipes.display()));
     }
