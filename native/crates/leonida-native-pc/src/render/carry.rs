@@ -8,8 +8,8 @@
 //! the latest when lists are submitted.
 //!
 //! There are some ten such batches a frame, most of them far smaller than the pieces of memory they wait in. With a piece for each, all that are kept are soon
-//! on their way, and the next one is made while everybody who writes stands behind it, for milliseconds. `LEONIDA_NATIVE_COPY_ROOM_SHARED=1`: a batch goes on
-//! in the piece the one before it ended in ([`Books::take`]), and pieces are made and let go of under no lock that others need. (origin: NOTICE.md)
+//! on their way, and the next one is made while everybody who writes stands behind it, for milliseconds. So a batch goes on
+//! in the piece the one before it ended in ([`Books::take`]), and pieces are made and let go of under no lock that others need. `LEONIDA_NATIVE_COPY_ROOM_SHARED=0`: a piece for each, as it was. (origin: NOTICE.md)
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -35,8 +35,9 @@ const KEPT: usize = 8;
 const GATHER: Duration = Duration::from_micros(300);
 
 const SHARED: &str = "LEONIDA_NATIVE_COPY_ROOM_SHARED";
-/// Whether batches share pieces where nobody says anything. Not before somebody has driven by copies (`LEONIDA_NATIVE_RENDER_GPU_UPLOAD=0`), with and without.
-const SHARED_BY_ITSELF: bool = false;
+/// Whether batches share pieces where nobody says anything. (Driven by copies, `LEONIDA_NATIVE_RENDER_GPU_UPLOAD=0`, twice with and twice without: as fast, and fewer
+/// pieces are made meanwhile, `docs/PC_RENDER.md`.)
+const SHARED_BY_ITSELF: bool = true;
 
 struct Chunk {
     buffer: ID3D12Resource,
@@ -659,7 +660,6 @@ mod tests {
     #[test]
     fn batches_that_share_their_memory_bring_the_same() {
         const LEN: u64 = 2 * CHUNK;
-        const { assert!(!SHARED_BY_ITSELF, "whoever turns it on has driven by copies with it and without") };
         let Some(gpu) = Gpu::get() else { return };
         for shares in [false, true] {
             let mut carrier = Carrier::new(&gpu.device).expect("a carrier");

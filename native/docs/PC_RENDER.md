@@ -183,9 +183,10 @@ six frames after the last one went (frames that count, see below). It is card me
   elsewhere. `LEONIDA_NATIVE_RENDER_GPU_UPLOAD=0` without `nvapi_cvv` does the same on any card.
   The bytes wait for their copy in pieces of memory of 8 MiB, a piece or more for each list of copies, however small. Eight are kept; when all are on their way,
   the next is made while every thread that writes stands behind it. (That such pieces are in long frames, of 7 to 15 ms in one call, others report from an
-  RTX 3070; we have not measured it.) The log's `space:` line says how many were made and how long the longest took. `LEONIDA_NATIVE_COPY_ROOM_SHARED=1`: a list
-  goes on in the piece the one before it ended in, eight are made at the start, and more are made and let go of while nobody has to wait for that. Not on by
-  itself before it was driven with and without.
+  RTX 3070; we have not measured it.) The log's `space:` line says how many were made and how long the longest took. So a list
+  goes on in the piece the one before it ended in, eight are made at the start, and more are made and let go of while nobody has to wait for that. On an RTX 4070
+  Laptop made to go by copies, four games in the order without, with, with, without: 32.4, 32.1, 29.5 and 31.6 ms a frame, so no slower; 34 and 53 pieces
+  made without it, the longest in 13.9 and 29.9 ms with every writer behind it, and nine in each game with it, the longest in 5.4 ms with nobody behind it. `LEONIDA_NATIVE_COPY_ROOM_SHARED=0`: as before.
   The part of the frames' data that the processor reads too, 100 MiB, has its like in the card's own memory (`mirror.rs`;
   `LEONIDA_NATIVE_RENDER_FRAMES_ON_CARD=0`: not). The copy beside the card stays: what the engine says it is done with goes there and is marked, in lines of
   64 bytes, and the marked bytes go along with the next lists or the count of the frame, before either. All of it goes, not only what is another now:
@@ -2025,7 +2026,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_RENDER_BUFFERS_BESIDE=0` | no buffer goes beside a card of 8 GB that is short of memory |
 | `LEONIDA_NATIVE_RENDER_FIRST_HEAPS=0` | no heaps are made ahead for the first buffers |
 | `LEONIDA_NATIVE_RENDER_GPU_UPLOAD=0` | Windows is taken not to have heaps of the card's that the processor writes, to try those of NVIDIA's driver (`LEONIDA_NATIVE_CVV=1`), or copies in their place |
-| `LEONIDA_NATIVE_COPY_ROOM_SHARED=1` | by copies, lists of them share the pieces of memory their bytes wait in, and those are made while nobody waits for it (`carry.rs`) |
+| `LEONIDA_NATIVE_COPY_ROOM_SHARED=0` | by copies, each list of them has pieces of memory of its own for the bytes that wait, made while others wait for it (`carry.rs`) |
 | `LEONIDA_NATIVE_RENDER_FRAMES_ON_CARD=0` | by copies, the card reads the frames' data that the processor reads too over the bus, and not in its own memory (`mirror.rs`); the pages of the next line too |
 | `LEONIDA_NATIVE_RENDER_PAGES_ON_CARD=0` | by copies, the card reads the pages that contexts fill while they record over the bus, and not in its own memory (`filled.rs`) |
 | `LEONIDA_NATIVE_RENDER_TABLES_AGAIN=0` | by copies, the tables a pass goes on filling behind a list closed in its middle go to the card only as far as they were filled then, as before (`filled.rs`) |
