@@ -21,6 +21,13 @@
 // translated word by word without any liberty it gives the same words; the pack's own, which is free to join what it likes, does not.
 
 cbuffer UserData : register(b0, space0) { uint4 ud[3]; };          // ud[1].y table 1, ud[1].w group base, ud[2].x byte biases
+// (922e1d0ee1e19a85 is this program too, with SEE_THROUGH: things stand in the way of the sun that let coloured light through. Its pictures have other places.)
+#ifdef SEE_THROUGH
+#define AT(here, there) t##there
+#else
+#define AT(here, there) t##here
+#endif
+
 cbuffer Cb128 : register(b128, space1) { float4 cb128[4096]; };    // table 1 entry 9: the view, the settings of the contact shadow
 cbuffer Cb129 : register(b129, space1) { float4 cb129[4096]; };    // table 1 entry 7: the cascades, the clouds
 cbuffer Cb130 : register(b130, space1) { float4 cb130[4096]; };    // table 1 entry 8: the camera
@@ -39,24 +46,24 @@ ByteAddressBuffer t2 : register(t2, space2);                       // table 0 en
 ByteAddressBuffer t3 : register(t3, space2);                       // table 0 entry 19: entities
 ByteAddressBuffer t4 : register(t4, space2);                       // table 1 entry 1
 Texture2D<float4> cascades : register(t5, space2);                 // table 0 entry 27
-Texture2D<uint4> half_light : register(t6, space2);                // table 0 entry 55
-Texture2D<float4> half_depth : register(t7, space2);               // table 0 entry 53
-Texture2D<float4> depth_signed : register(t8, space2);             // table 0 entry 42: below nought, something thin and near
-Texture2D<float4> coarse_depth : register(t9, space2);             // table 0 entry 41
-Texture2DArray<float4> noise : register(t10, space2);              // table 0 entry 47
-Texture2D<float4> depth_front : register(t11, space2);             // table 0 entry 37
-Texture2D<float4> air_near_b : register(t12, space2);              // table 0 entry 26
-Texture2D<float4> air_near_a : register(t13, space2);              // table 0 entry 28
-Texture2D<float4> air_far_a : register(t14, space2);               // table 0 entry 38
-Texture2D<float4> cloud_map : register(t15, space2);               // table 0 entry 39
-Texture2D<float4> air_far_b : register(t16, space2);               // table 0 entry 57
-Texture2D<float4> softness : register(t17, space2);                // table 0 entry 59
-Buffer<float4> overlay_bits : register(t18, space2);               // table 0 entry 5
-Texture2D<float4> ripples : register(t19, space2);                 // table 0 entry 22
-Texture2D<uint4> stencil : register(t20, space2);                  // table 0 entry 25
-Texture2D<float4> gbuffer_material : register(t21, space2);        // table 0 entry 30
-Texture2D<float4> tint_color : register(t22, space2);              // table 0 entry 31
-Texture2D<float4> tint_depth : register(t23, space2);              // table 0 entry 33
+Texture2D<uint4> half_light : register(AT(6, 7), space2);          // table 0 entry 55
+Texture2D<float4> half_depth : register(AT(7, 9), space2);         // table 0 entry 53
+Texture2D<float4> depth_signed : register(AT(8, 10), space2);      // table 0 entry 42: below nought, something thin and near
+Texture2D<float4> coarse_depth : register(AT(9, 11), space2);      // table 0 entry 41
+Texture2DArray<float4> noise : register(AT(10, 12), space2);       // table 0 entry 47
+Texture2D<float4> depth_front : register(AT(11, 13), space2);      // table 0 entry 37
+Texture2D<float4> air_near_b : register(AT(12, 14), space2);       // table 0 entry 26
+Texture2D<float4> air_near_a : register(AT(13, 15), space2);       // table 0 entry 28
+Texture2D<float4> air_far_a : register(AT(14, 16), space2);        // table 0 entry 38
+Texture2D<float4> cloud_map : register(AT(15, 17), space2);        // table 0 entry 39
+Texture2D<float4> air_far_b : register(AT(16, 18), space2);        // table 0 entry 57
+Texture2D<float4> softness : register(AT(17, 19), space2);         // table 0 entry 59
+Buffer<float4> overlay_bits : register(AT(18, 20), space2);        // table 0 entry 5
+Texture2D<float4> ripples : register(AT(19, 21), space2);          // table 0 entry 22
+Texture2D<uint4> stencil : register(AT(20, 22), space2);           // table 0 entry 25
+Texture2D<float4> gbuffer_material : register(AT(21, 23), space2); // table 0 entry 30
+Texture2D<float4> tint_color : register(AT(22, 8), space2);        // table 0 entry 31
+Texture2D<float4> tint_depth : register(AT(23, 6), space2);        // table 0 entry 33
 Texture2D<float4> gbuffer_sub : register(t24, space2);             // table 0 entry 34
 Texture2D<float4> overlay_normal : register(t25, space2);          // table 0 entry 36
 Texture2D<float4> gbuffer_rough : register(t26, space2);           // table 0 entry 43
@@ -153,8 +160,13 @@ float3 octahedral(float3 rgb, bool second)
 // ---------------------------------------------------------------------------------------------------
 // The shadow map's edge, at one angle as in the pack's.
 
+#ifdef SEE_THROUGH
+static const uint TAPS = 20u;
+#else
+static const uint TAPS = 8u;
+#endif
 // The eight samples of the search (sin and cos parts of the offset, distance, weight) and their rings.
-static const float4 EDGE_TAPS[8] = {
+static const float4 EDGE_TAPS[TAPS] = {
     asfloat(uint4(0xbf6c835eu, 0x3ec3ef15u, 0x3da646e2u, 0x3f6b3724u)),
     asfloat(uint4(0x3ec3ef15u, 0xbf6c835eu, 0x3e32e2adu, 0x3f534755u)),
     asfloat(uint4(0x3ec3ef06u, 0x3f6c8362u, 0x3e94297eu, 0x3f35eb41u)),
@@ -163,8 +175,23 @@ static const float4 EDGE_TAPS[8] = {
     asfloat(uint4(0xbec3ef25u, 0x3f6c835bu, 0x3f3b7d19u, 0x3e8905ceu)),
     asfloat(uint4(0xbec3ef05u, 0xbf6c8362u, 0x3f686106u, 0x3dbcf7d0u)),
     asfloat(uint4(0x3f6c835bu, 0x3ec3ef25u, 0x3f8c2f83u, 0xbdc2f830u)),
+#ifdef SEE_THROUGH
+    // ...and twelve of a finer one.
+    asfloat(uint4(0xbf7746eau, 0x3e8483efu, 0x3d3504f3u, 0x3f74afb1u)),
+    asfloat(uint4(0x3f3504f5u, 0xbf3504f1u, 0x3dc2beedu, 0x3f67a822u)),
+    asfloat(uint4(0xbe8483f2u, 0x3f7746eau, 0x3e214c66u, 0x3f57ace6u)),
+    asfloat(uint4(0xbe8483fbu, 0xbf7746e8u, 0x3e6b26a9u, 0x3f453656u)),
+    asfloat(uint4(0x3f3504f3u, 0x3f3504f4u, 0x3e9edebeu, 0x3f3090a1u)),
+    asfloat(uint4(0xbf7746e8u, 0xbe8483fdu, 0x3ecc1ca0u, 0x3f19f1b0u)),
+    asfloat(uint4(0x3f7746f2u, 0xbe8483b2u, 0x3efcfb72u, 0x3f018247u)),
+    asfloat(uint4(0xbf3504f8u, 0x3f3504efu, 0x3f189d5fu, 0x3ecec542u)),
+    asfloat(uint4(0x3e848408u, 0xbf7746e7u, 0x3f3452f1u, 0x3e975a1eu)),
+    asfloat(uint4(0x3e848388u, 0x3f7746f8u, 0x3f518867u, 0x3e39de64u)),
+    asfloat(uint4(0xbf3504e0u, 0xbf350507u, 0x3f702af7u, 0x3d7d5090u)),
+    asfloat(uint4(0x3f7746e9u, 0x3e8483f4u, 0x3f88152fu, 0xbd8152f0u)),
+#endif
 };
-static const float2 EDGE_RINGS[8] = {
+static const float2 EDGE_RINGS[TAPS] = {
     asfloat(uint2(0xba800000u, 0x3bd80001u)),
     asfloat(uint2(0xbbd80001u, 0x3cfa0003u)),
     asfloat(uint2(0xbcfa0003u, 0x3dab8001u)),
@@ -173,11 +200,47 @@ static const float2 EDGE_RINGS[8] = {
     asfloat(uint2(0xbea66000u, 0x3f095000u)),
     asfloat(uint2(0xbf095000u, 0x3f52f000u)),
     asfloat(uint2(0xbf52f000u, 0x3f998800u)),
+#ifdef SEE_THROUGH
+    asfloat(uint2(0xba800000u, 0x3affffffu)),
+    asfloat(uint2(0xbaffffffu, 0x3c1425eeu)),
+    asfloat(uint2(0xbc1425eeu, 0x3ccb425eu)),
+    asfloat(uint2(0xbccb425eu, 0x3d580000u)),
+    asfloat(uint2(0xbd580000u, 0x3dc52f69u)),
+    asfloat(uint2(0xbdc52f69u, 0x3e22bda2u)),
+    asfloat(uint2(0xbe22bda2u, 0x3e79ffffu)),
+    asfloat(uint2(0xbe79ffffu, 0x3eb5f683u)),
+    asfloat(uint2(0xbeb5f683u, 0x3efe097cu)),
+    asfloat(uint2(0xbefe097cu, 0x3f2b8001u)),
+    asfloat(uint2(0xbf2b8001u, 0x3f615096u)),
+    asfloat(uint2(0xbf615096u, 0x3f90ad07u)),
+#endif
 };
 
 // A sample's place is the sum of two products, and the title joins one of them with the sum, now this one and now that: a bit for every
 // sample where it is the one with the sin part, across and down.
 static const uint2 EDGE_BY_X = uint2(0xdeu, 0x7bu);
+
+#ifdef SEE_THROUGH
+static const uint2 FINE_BY_X = uint2(0x56au, 0x56au);
+
+// The six looks at the colour of what lets light through (as above, but the weight is which part is joined), and their rings.
+static const float4 COLOR_TAPS[6] = {
+    float4(asfloat(uint3(0xbf000001u, 0xbf5db3d7u, 0x3e000000u)), 1.0f),
+    float4(asfloat(uint3(0xbf800000u, 0xb4b5563du, 0x3e89b4c0u)), 0.0f),
+    float4(asfloat(uint3(0xbf000004u, 0x3f5db3d5u, 0x3ee41c45u)), 0.0f),
+    float4(asfloat(uint3(0x3f00000cu, 0x3f5db3d1u, 0x3f2646e1u)), 0.0f),
+    float4(asfloat(uint3(0x3f800000u, 0x33800addu, 0x3f60ad1eu)), 0.0f),
+    float4(asfloat(uint3(0x3f00000du, 0xbf5db3d0u, 0x3f905430u)), 1.0f),
+};
+static const float2 COLOR_RINGS[6] = {
+    asfloat(uint2(0xba800000u, 0x3c800000u)),
+    asfloat(uint2(0xbc800000u, 0x3d9425eau)),
+    asfloat(uint2(0xbd9425eau, 0x3e4b425eu)),
+    asfloat(uint2(0xbe4b425eu, 0x3ed7ffffu)),
+    asfloat(uint2(0xbed7ffffu, 0x3f452f6au)),
+    asfloat(uint2(0xbf452f6au, 0x3fa2bda3u)),
+};
+#endif
 
 struct ShadowEdge
 {
@@ -196,25 +259,81 @@ struct ShadowEdge
 
 float edge_compare(ShadowEdge e, float2 d, float z) { return cascades.SampleCmpLevelZero(smp3, joined(e.texel, d, e.at), z); }
 
+#ifdef SEE_THROUGH
+// The colour of the light behind things that let some through, by what a search in their own depth has found (`hits`, and the sums of its weights).
+float3 light_color(ShadowEdge e, float s, float c, float2 across, float2 down, float light, uint hits, float sum_wd, float sum_w)
+{
+    float3 whole = 1.0f;
+    if (e.depth > tint_depth.SampleLevel(smp2, e.at, 0.0f).x) {
+        // (The title asks for the level by the receiver's depth.)
+        whole = tint_color.SampleLevel(smp1, mad(e.texel, float2(-c, s), e.at), e.depth).xyz;
+        whole += tint_color.SampleLevel(smp1, mad(e.texel, float2(2.0f * s, 2.0f * c), e.at), e.depth).xyz;
+        whole += tint_color.SampleLevel(smp1, mad(e.texel, float2(0.5f * s, -0.5f * c), e.at), e.depth).xyz;
+        whole = mad(mad(asfloat(0x3eaaaaabu), whole, -1.0f), light, 1.0f);
+    }
+    float pen = 0.0f < sum_w || 0.0f > sum_w ? times(mad(sum_wd, -(1.0f / max(asfloat(0x3727c5acu), sum_w)), e.depth), e.z_mul, true) : 0.0f;
+    pen = max(0.03125f, saturate(times(pen, 1.0f / e.pen_r, true)));
+    const float pen2 = pen * pen;
+    float3 sum = 0.0f;
+    [loop]
+    for (uint k = 0u; k < 6u; ++k) {
+        const float4 tap = COLOR_TAPS[k];
+        const float2 d = tap.w != 0.0f ? float2(mad(tap.x, across.x, tap.y * across.y), mad(-tap.x, down.y, tap.y * down.x))
+                                       : float2(mad(tap.y, across.y, tap.x * across.x), mad(tap.y, down.x, -(tap.x * down.y)));
+        const float ring = saturate(COLOR_RINGS[k].x + min(COLOR_RINGS[k].y, pen2));
+        float3 part = ring;
+        if ((hits & (1u << k)) != 0u) part = times(tint_color.SampleLevel(smp2, mad(tap.z, d, e.at), 0.0f).xyz, ring, true);
+        sum = k == 0u ? mad(asfloat(0x3a800000u), whole, part) : sum + part;
+    }
+    return times(sum, 1.0f / pen2, true);
+}
+#endif
+
 // Three compares and, for a wide penumbra, a search with 8 samples and their rings.
+#ifdef SEE_THROUGH
+// `fine`: with 12. `tinted`: something lets coloured light through near here; then the penumbra need not be wide, and the first pixel gets its colour.
+float edge_light(ShadowEdge e, float turn, bool second, bool fine, bool tinted, out float3 color)
+{
+    const uint from = fine ? 8u : 0u, taps = fine ? 12u : 8u;
+    const uint2 joined_by_x = fine ? FINE_BY_X : EDGE_BY_X;
+    const bool coloured = tinted && !second;
+    uint color_hits = 0u;
+    float color_wd = 0.0f, color_w = 0.0f;
+    color = 1.0f;
+#else
 float edge_light(ShadowEdge e, float turn, bool second)
 {
+    const uint from = 0u, taps = 8u;
+    const uint2 joined_by_x = EDGE_BY_X;
+    const bool tinted = false;
+#endif
     float s = hwsin(turn), c = hwcos(turn);
     float light = asfloat(0x3eaaaaabu) * (edge_compare(e, float2(2.0f * s, 2.0f * c), e.depth) + edge_compare(e, float2(-c, s), e.depth) + edge_compare(e, float2(0.5f * s, -0.5f * c), e.depth));
-    if (!e.wide) return light;
+    if (!e.wide && !tinted) return light;
     if (e.away && !(FAINT <= light)) return 0.0f;
     float2 across = e.texel.x * (e.pen_r * float2(s, c)), down = e.texel.y * (e.pen_r * float2(s, c));
     float deep = joined(e.blend, 0.5f, 0.5f), dz = second ? (e.pen_r * (deep * 2.0f)) * e.z_step : e.pen_r * (deep * (e.z_step + e.z_step));
     float sum_wd = 0.0f, sum_w = 0.0f;
     uint hits = 0u;
     [loop]
-    for (uint k = 0u; k < 8u; ++k) {
-        float4 tap = EDGE_TAPS[k];
-        const bool2 by_x = (EDGE_BY_X >> k) & 1u;
+    for (uint k = 0u; k < taps; ++k) {
+        float4 tap = EDGE_TAPS[from + k];
+        const bool2 by_x = (joined_by_x >> k) & 1u;
         float2 d = float2(by_x.x ? joined(tap.x, across.x, tap.y * across.y) : joined(tap.y, across.y, tap.x * across.x),
                           by_x.y ? joined(-tap.x, down.y, tap.y * down.x) : joined(tap.y, down.x, -(tap.x * down.y)));
         float depth = cascades.SampleLevel(smp2, joined(tap.z, d, e.at), 0.0f).x;
-        bool hit = joined(-tap.z, dz, e.depth) > depth;
+        const float mine = joined(-tap.z, dz, e.depth);
+        bool hit = mine > depth;
+#ifdef SEE_THROUGH
+        if (coloured) {
+            const float other = tint_depth.SampleLevel(smp2, joined(tap.z, d, e.at), 0.0f).x;
+            const bool there = mine > other;
+            const float part = there ? tap.w : 0.0f;
+            color_hits |= there ? 1u << k : 0u;
+            color_wd = k == 0u ? times(part, other, true) : mad(part, other, color_wd);
+            color_w += part;
+        }
+#endif
         hits |= hit ? 1u << k : 0u;
         float w = hit ? tap.w : 0.0f;
         sum_wd = second && k == 0u ? times(w, depth, true) : joined(w, depth, sum_wd);
@@ -225,8 +344,11 @@ float edge_light(ShadowEdge e, float turn, bool second)
     float pen2 = pen * pen;
     float seen = e.away ? asfloat(0x3a800000u) : asfloat(0x3a800000u) * light;
     [loop]
-    for (uint n = 0u; n < 8u; ++n)
-        seen += (hits & (1u << n)) != 0u ? 0.0f : saturate(EDGE_RINGS[n].x + min(EDGE_RINGS[n].y, pen2));
+    for (uint n = 0u; n < taps; ++n)
+        seen += (hits & (1u << n)) != 0u ? 0.0f : saturate(EDGE_RINGS[from + n].x + min(EDGE_RINGS[from + n].y, pen2));
+#ifdef SEE_THROUGH
+    if (coloured) color = light_color(e, s, c, across, down, light, color_hits, color_wd, color_w);
+#endif
     seen *= 1.0f / pen2;
     if (e.away) seen *= light;
     float sq = seen * seen;
@@ -558,7 +680,11 @@ Sunlight sunlight(inout Surface s, float gloss, Frame f, bool second, out float 
         pen_r = pen_r * joined(how_soft, pen0.z + -1.0f, 1.0f);
     }
     float2 at = float2(0.5f + p.x, second ? 0.25f * ((0.5f + cf) + p.y) : joined(0.25f, p.y, 0.25f * (0.5f + cf)));
+#ifdef SEE_THROUGH
+    l.tinted = !all(tint_color.SampleLevel(smp1, at, 0.0f).xyz == 1.0f);
+#else
     l.tinted = !second && tint_depth.SampleLevel(smp2, at, 0.0f).x < z;
+#endif
     // The coarse map knows where there is nothing but light or nothing but shadow.
     bool narrow = c == 3u || 2.0f > pen_r;
     if (!narrow && asuint(cb128[18].y) != 0u) {
@@ -820,8 +946,17 @@ groupshared uint first_light[4][6];
 groupshared uint first_walks[4];       // ...for whom something near stands at the walks' far end, and whether a lane has searched
 groupshared uint second_light[4][8];   // the same for the pixels shared out anew, by the console's wave and path
 groupshared uint second_walks[4];
+#ifdef SEE_THROUGH
+groupshared uint tints[4];             // for which paths, then for whose pixels shared out anew, something coloured stands in the way
+#endif
 groupshared uint left_count;
 groupshared uint left[128];            // the threads whose second pixel shows another surface
+
+#ifdef SEE_THROUGH
+#define LIGHT_BESIDE(second) light.y = edge_light(l.edge, turn_beside(p, f, second), second, false, false, none)
+#else
+#define LIGHT_BESIDE(second) light.y = edge_light(l.edge, turn_beside(p, f, second), second)
+#endif
 
 [numthreads(8, 16, 1)]
 [WaveSize(32)]
@@ -856,10 +991,22 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     }
     if (lit) {
         l = sunlight(s, gloss, f, false, jitter);
+#ifndef SEE_THROUGH
         if (l.on) first = edge_light(l.edge, turn_of(jitter, false), false);
+#endif
     }
     const bool votes = lit && l.on;
     const uint path = (s.flags & BOTH_SIDES) != 0u ? 1u : 0u;
+#ifdef SEE_THROUGH
+    // Where one lane of the console's wave has something coloured in its way, all on its path look for the colour.
+    float3 through = 1.0f, none;
+    {
+        const uint tinted = WaveActiveBitOr(votes && l.tinted ? 1u << path : 0u);
+        if (WaveIsFirstLane()) tints[wave] = tinted;
+        GroupMemoryBarrierWithGroupSync();
+        if (votes) first = edge_light(l.edge, turn_of(jitter, false), false, true, (((tinted | tints[sister]) >> path) & 1u) != 0u, through);
+    }
+#endif
     const bool2 on_path = bool2(votes && path == 0u, votes && path == 1u);
     uint2 any_bits = WaveActiveBitOr(select(on_path, asuint(first), 0u)), all_bits = WaveActiveBitAnd(select(on_path, asuint(first), 0xffffffffu));
     float z_least = min(z2.y, z2.x), z_most = max(z2.y, z2.x);
@@ -901,8 +1048,12 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
         color = 1.0f;
         float faded = 1.0f;
         if (l.on) {
-            if ((any_bits[path] | first_light[sister][path]) != (all_bits[path] & first_light[sister][2u + path])) light.y = edge_light(l.edge, turn_beside(p, f, false), false);
+            if ((any_bits[path] | first_light[sister][path]) != (all_bits[path] & first_light[sister][2u + path])) LIGHT_BESIDE(false);
+#ifdef SEE_THROUGH
+            color = through;
+#else
             if (l.tinted) color = tint_color.SampleLevel(smp1, l.edge.at, 0.0f).xyz;
+#endif
             light = saturate(light + l.fade_add) * saturate(l.fade_add + 1.0f) * l.shade;
             color = saturate(l.fade_add + color);
             faded = 1.0f - l.fade;
@@ -952,10 +1103,23 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
         lit = read_surface(p, f, true, s, gloss);
         if (lit) {
             l = sunlight(s, gloss, f, true, jitter);
+#ifndef SEE_THROUGH
             if (l.on) first = edge_light(l.edge, turn_of(jitter, true), true);
+#endif
         }
         key = ((thread >> 6u) << 1u) | ((s.flags & BOTH_SIDES) != 0u ? 1u : 0u);
     }
+#ifdef SEE_THROUGH
+    {
+        const uint tinted = WaveActiveBitOr(lit && l.on && l.tinted ? 1u << key : 0u);
+        if (WaveIsFirstLane()) tints[wave] = tinted;
+        GroupMemoryBarrierWithGroupSync();
+        if (lit && l.on) {
+            const bool any = (((tints[0] | tints[1] | tints[2] | tints[3]) >> key) & 1u) != 0u;
+            first = edge_light(l.edge, turn_of(jitter, true), true, any, any, none);
+        }
+    }
+#endif
     const bool4 on_key = and(lit && l.on, key == uint4(0u, 1u, 2u, 3u));
     const uint4 any_key = WaveActiveBitOr(select(on_key, asuint(first), 0u)), all_key = WaveActiveBitAnd(select(on_key, asuint(first), 0xffffffffu));
     if (WaveIsFirstLane()) {
@@ -977,7 +1141,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                 any_of |= second_light[i][key];
                 all_of &= second_light[i][4u + key];
             }
-            if (any_of != all_of) light.y = edge_light(l.edge, turn_beside(p, f, true), true);
+            if (any_of != all_of) LIGHT_BESIDE(true);
             light = saturate(light + l.fade_add) * saturate(l.fade_add + 1.0f) * l.shade;
             faded = 1.0f - l.fade;
         }
