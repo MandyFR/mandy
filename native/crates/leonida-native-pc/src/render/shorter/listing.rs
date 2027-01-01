@@ -9,18 +9,23 @@ fn scratch(end: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("leonida-listing-{}-{}.{end}", std::process::id(), NEXT.fetch_add(1, Relaxed)))
 }
 
+/// All that the compiler says of a finished program.
+pub(super) fn dumped(code: &[u8]) -> String {
+    let file = scratch("dxil");
+    std::fs::write(&file, code).unwrap();
+    let said = Command::new(env!("LEONIDA_NATIVE_DXC")).arg("-dumpbin").arg(&file).output();
+    std::fs::remove_file(&file).unwrap();
+    let said = said.unwrap_or_else(|e| panic!("{}: {e}; name the compiler in DXC", env!("LEONIDA_NATIVE_DXC")));
+    assert!(said.status.success(), "{}", String::from_utf8_lossy(&said.stderr));
+    String::from_utf8_lossy(&said.stdout).replace('\r', "")
+}
+
 /// The lines between the program's braces.
 pub(super) struct Listing(String);
 
 impl Listing {
     pub(super) fn of(code: &[u8]) -> Self {
-        let file = scratch("dxil");
-        std::fs::write(&file, code).unwrap();
-        let said = Command::new(env!("LEONIDA_NATIVE_DXC")).arg("-dumpbin").arg(&file).output();
-        std::fs::remove_file(&file).unwrap();
-        let said = said.unwrap_or_else(|e| panic!("{}: {e}; name the compiler in DXC", env!("LEONIDA_NATIVE_DXC")));
-        assert!(said.status.success(), "{}", String::from_utf8_lossy(&said.stderr));
-        let text = String::from_utf8_lossy(&said.stdout).replace('\r', "");
+        let text = dumped(code);
         let from = text.find("\ndefine void @").expect("a program begins") + 1;
         let long = text[from..].find("\n}").expect("and ends");
         Self(text[from..from + long].to_owned())
