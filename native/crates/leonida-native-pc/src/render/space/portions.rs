@@ -174,7 +174,7 @@ impl Space {
     }
 
     /// The number of the block that stands for an address.
-    fn block_at(&self, address: u64) -> Option<usize> {
+    pub(super) fn block_at(&self, address: u64) -> Option<usize> {
         usize::from(self.shown_at(address / GRANULE) & BLOCK).checked_sub(1)
     }
 

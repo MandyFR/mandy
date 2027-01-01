@@ -1355,23 +1355,77 @@ impl Space {
     /// `asks`: who, for the log.
     fn show_locked(&self, b: &mut Backing, address: u64, len: u64, asks: &dyn std::fmt::Debug) -> Result<(), String> {
         let end = address + len.max(1);
-        let blocks = self.counts.shows.load(Relaxed) as usize;
-        // (Opened already, while the card had memory of its own for these bytes.)
-        if let Some(n) = self.shown.iter().take(blocks).position(|s| s.get().is_some_and(|s| s.from <= address && end <= s.to)) {
+        let (low, high, has) = self.with_what_it_touches(address, end);
+        // (Opened already, maybe while the card had memory of its own for these bytes.)
+        if let Some(n) = has {
             self.open_portions(b, n, address, end)?;
+            self.goes_to(b, n, low, high);
             self.lies_in(n, address, end);
             return Ok(());
         }
+        let blocks = self.counts.shows.load(Relaxed) as usize;
         let cell = self.shown.get(blocks).ok_or("too many blocks of the title's memory")?;
-        let made = self.open(address, end, asks)?;
+        // (Some of what was shown may be gone by now: then only what is asked for.)
+        let made = match self.open(low, high, asks) {
+            Err(_) if (low, high) != (address, end) => {
+                if let Some(n) = self.block_with(address, end) {
+                    self.open_portions(b, n, address, end)?;
+                    self.lies_in(n, address, end);
+                    return Ok(());
+                }
+                self.open(address, end, asks)?
+            }
+            made => made?,
+        };
+        let (from, to) = (made.from, made.to);
         // (Of what is opened by portions those are counted that are open.)
-        let whole = if matches!(made.memory, Behind::Whole(_)) { made.to - made.from } else { 0 };
+        let whole = if matches!(made.memory, Behind::Whole(_)) { to - from } else { 0 };
         let _ = cell.set(made);
         self.counts.shows.fetch_add(1, Relaxed);
         self.counts.shown.fetch_add(whole, Relaxed);
         self.open_portions(b, blocks, address, end)?;
+        self.goes_to(b, blocks, low.max(from), high.min(to));
         self.lies_in(blocks, address, end);
         Ok(())
+    }
+
+    /// The first block that has all of these bytes.
+    fn block_with(&self, from: u64, to: u64) -> Option<usize> {
+        let blocks = self.counts.shows.load(Relaxed) as usize;
+        self.shown.iter().take(blocks).position(|s| s.get().is_some_and(|s| s.from <= from && to <= s.to))
+    }
+
+    /// The bytes one block has to have for these to be shown, and which has them. What is shown already stays in one block with all it was shown with: a
+    /// thing may lie over the end of its granule, and would begin in a block that ends there if another took the next granule alone. The card then read on
+    /// behind the block, and was lost. (Most often all that is touched lies in the one block that has these bytes, and there is nothing to bring along.)
+    fn with_what_it_touches(&self, address: u64, end: u64) -> (u64, u64, Option<usize>) {
+        let (mut low, mut high) = (address, end);
+        loop {
+            let (mut first, mut one, mut from, mut to) = (None, true, low, high);
+            for g in low / GRANULE..high.div_ceil(GRANULE) {
+                let Some((n, s)) = self.block_at(g * GRANULE).and_then(|n| Some((n, self.shown[n].get()?))) else { continue };
+                one &= *first.get_or_insert(n) == n;
+                (from, to) = (from.min(s.from), to.max(s.to));
+            }
+            match first.filter(|_| one).and_then(|n| Some((n, self.shown[n].get()?))) {
+                Some((n, s)) if s.from <= low && high <= s.to => return (low, high, Some(n)),
+                _ if (from, to) == (low, high) => return (low, high, self.block_with(low, high)),
+                _ => (low, high) = (from, to),
+            }
+        }
+    }
+
+    /// What is shown of these bytes is so in block `n` from now on. Who needs it stays as it was.
+    fn goes_to(&self, b: &mut Backing, n: usize, from: u64, to: u64) {
+        for g in from / GRANULE..to.div_ceil(GRANULE) {
+            let before = self.shown_at(g);
+            if before & BLOCK != 0 && before & BLOCK != n as u16 + 1 {
+                // (It says itself what it cannot open.)
+                let _ = self.open_portions(b, n, g * GRANULE, (g + 1) * GRANULE);
+                self.part_of(g / PER).shown_at[(g % PER) as usize].store((n as u16 + 1) | before & !BLOCK, Release);
+                self.gone.fetch_add(1, Release);
+            }
+        }
     }
 
     /// These bytes are those of block `n` of the title's memory from now on, but for the granules the card has memory of its own for. As far as
@@ -4020,6 +4074,45 @@ mod tests {
         assert_eq!((space.show(at(40), 2 * GRANULE, Wants::Always("a test")), space.hold(at(40), GRANULE + 8)), (Ok(true), Ok(false)), "more was named");
         let c = &space.counts;
         assert_eq!([&c.instead, &c.with_others, &c.shows].map(|n| n.load(Relaxed)), [3 + 4, 3 + 1, 1], "{}", space.line());
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// Things that lie over the end of a granule, each opened by its address after another: every one of them keeps a block it lies in as a whole. (The order
+    /// and the sizes are those of the log of a lost RX 9070 XT: the fourth took the granule in the middle from the second, which then began in a block that
+    /// ended before it did.)
+    #[test]
+    fn what_lies_over_two_granules_stays_in_one_block() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        const AT: u64 = 0x5_2100_0000;
+        // SAFETY: new memory of the test's, at addresses nobody has.
+        let there = unsafe { VirtualAlloc(Some(AT as *const _), 16 * GRANULE as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_eq!(there, AT, "the test's addresses are free");
+        let bytes = bytes_of(3, 16 * GRANULE as u32);
+        // SAFETY: inside of it.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), AT as *mut u8, bytes.len()) };
+        let whole = |(from, len): (u64, u64)| {
+            let (buffer, place) = space.place(AT + from).expect("a place");
+            space.backed(AT + from, len) && space.room(AT + from) >= len && gpu.read_buffer(buffer, place, len) == bytes[from as usize..][..len as usize]
+        };
+        assert_eq!(space.show(AT + 0x2_5c40, 7804, Wants::Always("a ray structure's input")), Ok(true));
+        let held = [(0x2_7300, 14576), (0x1_d140, 21792), (0x2_de50, 10560), (0x1_4030, 37136), (0x2_abf0, 12896), (0, 81968), (0x2_2660, 19616)];
+        for (n, &(from, len)) in held.iter().enumerate() {
+            assert_eq!(space.hold(AT + from, len), Ok(false), "{n}");
+            // (None of those before is cut short by the next.)
+            for &one in &held[..=n] {
+                assert!(whole(one), "{:#x} after {from:#x}", one.0);
+            }
+        }
+        assert!(whole((0x2_5c40, 7804)));
+        // One more inside takes none of them out of it either.
+        assert_eq!(space.show(AT + 0x2_0010, 64, Wants::Always("a test")), Ok(true));
+        assert!(held.into_iter().all(whole));
+        // What lies apart from them has a block of its own, and they stay where they are.
+        let (va, blocks) = (space.va(AT + 0x1_d140), space.counts.shows.load(Relaxed));
+        assert_eq!(space.show(AT + 9 * GRANULE, 64, Wants::Always("a test")), Ok(true));
+        assert_eq!((space.va(AT + 0x1_d140), space.counts.shows.load(Relaxed)), (va, blocks + 1));
+        assert!(!space.is_shown(AT + 5 * GRANULE));
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
