@@ -75,7 +75,7 @@ The other `LEONIDA_MENU_*` variables belong to the F1 settings menu and its laun
   texts are in `crates/leonida-menu/src/i18n_trainer/table.rs`, by their English wording. A text or a language that
   is not there shows the English. Names of people, vehicles and models stay as they are.
 - Appearance: the player takes the looks of any of 798 people and animals (`crates/leonida-menu/src/peds.rs`, from
-  the GTA VI NativeDB of ScriptHook VI, CC BY 4.0), or of the NPC closest to them (15 m), by SET_PLAYER_MODEL. On
+  the NativeDB of ScriptHook VI, CC BY 4.0), or of the NPC closest to them (15 m), by SET_PLAYER_MODEL. On
   foot only. "Be yourself again" gives back the model there was before.
 - NPCs: the same models spawned 3 m ahead of the player, one to 50 at once and 80 at most, who then walk around,
   stay, follow, put their hands up or attack; the closest NPC duplicated; those within 15 m frozen. The title's
@@ -104,7 +104,7 @@ The other `LEONIDA_MENU_*` variables belong to the F1 settings menu and its laun
   a variable of its own: it is used only where that native was not found, and then writes the ped's position for
   some frames, a write of the title's memory not seen to be safe, which no player gets without asking for it.
 - Vehicles > Spawn vehicle: "Spawn inside", a search by name, every vehicle model by name in 13 categories
-  (`crates/leonida-menu/src/vehicles.rs`; models and keys from the GTA VI NativeDB of ScriptHook VI, CC BY 4.0),
+  (`crates/leonida-menu/src/vehicles.rs`; models and keys from the NativeDB of ScriptHook VI, CC BY 4.0),
   then the title's nine vehicle cheats. The title's own spawn makes it (the vehicle spawned before is removed).
   It is then stood ahead of the player, 4 m for a car, motorcycle or bicycle and up to 14 m for a plane (where the
   player is with "Spawn inside", who is then put at the wheel), facing the player's way, on the ground

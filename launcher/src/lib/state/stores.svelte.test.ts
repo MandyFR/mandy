@@ -110,10 +110,10 @@ describe('createStores', () => {
   })
 
   test('the folder taken in the place of the one chosen is said', async () => {
-    const { stores } = await setup({ commands: { gameNear: () => Promise.resolve('D:\\Games\\GTA VI') } })
+    const { stores } = await setup({ commands: { gameNear: () => Promise.resolve('D:\\Games\\The game') } })
     expect(await stores.settings.setPath('gameDir', 'D:\\Games')).toBeNull()
     expect(stores.notices.items).toHaveLength(1)
-    expect(stores.notices.items[0]?.body).toMatch(/^Mandy uses D:\\Games\\GTA VI: /)
+    expect(stores.notices.items[0]?.body).toMatch(/^Mandy uses D:\\Games\\The game: /)
   })
 
   test('what the stores notify is pushed to the notice store', async () => {

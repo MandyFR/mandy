@@ -1133,8 +1133,10 @@ fn an_update_finds_its_triangles_as_they_were_unpacked() {
         let (place, beside, packed, other) = (HIGH + 0x100, HIGH + 0x200, HIGH + 0xc04, HIGH + 0xd04);
         // (As in `rays_hit_what_was_described`: triangle 0 is the second three corners, triangle 1 the first.)
         let blocks = [2, 2, 9, 0, 1, 0, 0, 0, 4, 0, 0, 1 << 21 | 1 << 7 | 2 << 14, 1 << 7 | 2 << 14];
-        s.d.write(packed, &blocks);
-        s.d.write(other, &blocks);
+        for at in [packed, other] {
+            s.d.write(at, &blocks);
+            s.d.write(at + 52, &[7, 1 | 2 << 16, 3 | 4 << 16, 5]);
+        }
         let moved = |s: &Scene, z: f32| {
             for (at, x) in [(place, 0.0), (beside, 4.0)] {
                 let all = [corners(x, z), corners(x + 2.0, z + 1.0)].concat();

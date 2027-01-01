@@ -526,7 +526,7 @@ mod tests {
             assert!(native(key).is_some_and(|choices| choices.len() > 1), "{key}");
         }
         let defaults = |key: &str| all.iter().find(|def| def.key == key).map(|def| (def.default_detail, def.native_default)).unwrap();
-        assert_eq!(defaults("texture_sharpness"), (Some("soft"), Some("auto")), "by DLSS' model there");
+        assert_eq!(defaults("texture_sharpness"), (Some("full"), Some("auto")), "by DLSS' model there");
         assert_eq!(defaults("upscaler_sharpening"), (Some("off"), Some("0.2")));
         assert_eq!(defaults("upscaler_mode"), (Some("quality"), None), "the same with both");
     }

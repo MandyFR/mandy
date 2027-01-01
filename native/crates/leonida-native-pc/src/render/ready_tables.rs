@@ -367,7 +367,7 @@ mod tests {
             let v = &self.views;
             let of = v.of(place);
             // SAFETY: a record of the test's.
-            let (view, words) = (descriptor(v.at(of).ptr), unsafe { get::<Words>(self.record(place as usize)) });
+            let (view, words) = (descriptor(v.beside_all(of).ptr), unsafe { get::<Words>(self.record(place as usize)) });
             (of.wrapping_sub(if of == place { place } else { 0 }), of == place, view, words, v.va(of), v.shift(of), v.is_short(of))
         }
     }

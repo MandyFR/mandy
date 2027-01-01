@@ -3,8 +3,8 @@ import type { Paths } from '../backend/types'
 import { setupProblems } from './setupRules'
 
 const PATHS: Paths = {
-  gameDir: 'C:\\Jeux\\GTA VI — copie',
-  leonidaExe: 'C:\\Jeux\\GTA VI — copie\\leonida.exe',
+  gameDir: 'C:\\Jeux\\The game — copie',
+  leonidaExe: 'C:\\Jeux\\The game — copie\\leonida.exe',
   dataDir: '',
   cacheDir: '',
   shaderReplace: '',

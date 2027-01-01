@@ -1,6 +1,6 @@
 //! The weapons given one at a time: those the title's inventory takes from a pickup (seen in a run of "Get all
 //! weapons"), by kind. The names and the items' hashes come from modpapi/scripthook-vi's native database
-//! (CC BY 4.0; "GTA VI NativeDB from ScriptHook VI"), build 1.0.2.1.
+//! (CC BY 4.0; "NativeDB from ScriptHook VI"), build 1.0.2.1.
 //!
 //! One of them is left out: the long revolver the public pages name among what a paid edition of the title brings. Whether
 //! the title has one of its own beside it is not known, and nothing here gives what is sold.
