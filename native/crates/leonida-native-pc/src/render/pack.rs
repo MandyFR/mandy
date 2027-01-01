@@ -287,9 +287,9 @@ impl Pack {
     }
 
     /// The packed form of program `hash` of `stage`, where `runs` is what would run of it. Only of this pack's own code, and only if both bind the very
-    /// same: a mod's or a raw one that runs in its place has no packed form, one of ours only where it was made ([`super::shorter::packed`]), and a program of
-    /// another version has none either. (One with several
-    /// lanes in a thread is its own: the packed form is made the same way.)
+    /// same: a mod's or a raw one that runs in its place has no packed form, and a program of another version has none either. (One with several lanes in a
+    /// thread is its own: the packed form is made the same way.) A shorter one of ours has one only where it was made
+    /// ([`super::shorter::packed`]); where that does not fit, the pack's runs: what a mesh program hands on weighs more than what it does.
     pub(super) fn packed(&self, hash: u64, stage: Stage, runs: &Code) -> Option<Code> {
         let packed = self.packed.as_deref()?;
         let (own, entry) = (self.entry((hash, stage, USUAL))?, packed.entry((hash, stage, PACKED))?);
@@ -300,10 +300,13 @@ impl Pack {
         if runs.is(&usual) || self.is_woven(hash, stage, runs) {
             return Some(code);
         }
-        // (A shorter one that runs in its place may have a packed form of its own.)
-        let is_shorter = stage == Stage::Mesh && self.newer(own, &usual).is_some_and(|newer| *newer == **runs);
-        let shorter = super::shorter::packed(hash, packed.binds(entry), &code).filter(|_| is_shorter)?;
-        Some(Code { map: Arc::new(Map::ours(shorter)), at: 0, len: shorter.len() })
+        if stage != Stage::Mesh || !super::shorter::is_also_packed(hash, runs) {
+            return None;
+        }
+        Some(match super::shorter::packed(hash, packed.binds(entry), &code) {
+            Some(shorter) => Code { map: Arc::new(Map::ours(shorter)), at: 0, len: shorter.len() },
+            None => code,
+        })
     }
 
     fn binds(&self, entry: &Entry) -> &[u8] {
@@ -396,6 +399,12 @@ impl Pack {
             let (bindings, code) = of.map.bytes()[entry.at..entry.at + entry.bindings + entry.code].split_at(entry.bindings);
             super::renewed::of(hash, stage, code).is_none().then_some((bindings, code))
         });
+    }
+
+    /// The programs of `stage` it has in `form`.
+    #[cfg(test)]
+    pub(super) fn all(&self, stage: Stage, form: u8) -> Vec<u64> {
+        self.programs.iter().filter(|e| e.stage == stage && e.form == form).map(|e| e.hash).collect()
     }
 
     /// What the file has of a program in `form`.

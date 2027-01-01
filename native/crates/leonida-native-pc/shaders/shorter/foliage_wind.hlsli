@@ -799,7 +799,7 @@ Shifts flutterOf(Shifts s, float green, float blue, float3 tangent, float3 bitan
 // again). In a group of more things each wave works for those its own lanes stand for.
 // (NVIDIA's cards have waves of 32.)
 #ifndef FEW
-#define FEW 4
+#define FEW 4u
 #endif
 #ifdef LAST_FRAME
 static const uint JOBS = 4u;
@@ -808,11 +808,9 @@ static const uint JOBS = 2u;
 #endif
 static const uint PLACES = 32u / JOBS;  // How many things a wave can work for at a time.
 static const uint WINDY = 0x80000000u;
-#if FEW
 groupshared float4 sharedWinds[FEW * JOBS];
 groupshared float2 sharedWeights[FEW * JOBS];
 groupshared uint3 sharedSeeds[FEW];
-#endif
 
 struct Standing {
     Place now;
@@ -853,7 +851,6 @@ Found windFor(uint job, Standing it, Scene scene)
     return f;
 }
 
-#if FEW
 // The winds of the thing at place `slot`, out of the memory of the group.
 Swayed windsOfGroup(uint slot)
 {
@@ -878,7 +875,6 @@ Swayed windsOfGroup(uint slot)
 #endif
     return s;
 }
-#endif
 
 // The same out of the wave, for a place of this round.
 Swayed windsAt(uint slot, Found f, uint3 seeds)
