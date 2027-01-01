@@ -132,7 +132,7 @@ const HELD: Duration = Duration::from_secs(6);
 struct On {
     /// Windows' id of it, if it could be read.
     id: Option<String>,
-    /// It is one of the others ([`elsewhere`] found it), not the one Windows names.
+    /// It was found among the others ([`elsewhere`]). Without an id it may be the one Windows names all the same.
     elsewhere: bool,
 }
 
