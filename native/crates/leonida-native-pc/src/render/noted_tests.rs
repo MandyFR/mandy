@@ -228,7 +228,7 @@ impl ID3D12GraphicsCommandList4_Impl for Told_Impl {
     fn CopyRaytracingAccelerationStructure(&self, to: u64, from: u64, how: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE) {
         self.is(format!("structure {to:x} {from:x} {how:?}"));
     }
-    fn BuildRaytracingAccelerationStructure(&self, d: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, _: u32, _: *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC) {
+    fn BuildRaytracingAccelerationStructure(&self, d: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, n: u32, sizes: *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC) {
         // SAFETY: what the list was given: geometries one behind the other, of the kind each says it is.
         let text = unsafe {
             let of = &(*d).Inputs;
@@ -247,6 +247,8 @@ impl ID3D12GraphicsCommandList4_Impl for Told_Impl {
         // SAFETY: as above.
         let d = unsafe { &*d };
         self.is(format!("its places: {:x} {:x} {:x} {:x}", d.DestAccelerationStructureData, d.SourceAccelerationStructureData, d.ScratchAccelerationStructureData, d.Inputs.Flags.0));
+        // SAFETY: as above: so many of them.
+        (0..n as usize).for_each(|k| self.is(format!("its size goes to {:x}", unsafe { (*sizes.add(k)).DestBuffer })));
     }
     no! {
         BeginRenderPass(n: u32, t: *const D3D12_RENDER_PASS_RENDER_TARGET_DESC, d: *const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC, f: D3D12_RENDER_PASS_FLAGS);
