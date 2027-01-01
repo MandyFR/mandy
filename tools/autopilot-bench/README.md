@@ -17,8 +17,14 @@ the laps and ends the title. `bench-out\<date>\report.txt` then has:
   preparation time, the presents' 95th and 99th percentiles and the longest present;
 - the errors and device losses in the log, and the LEONIDA_* variables of the run (no paths).
 
-The bench does not start while a leonida.exe of the same path runs, and after `max_minutes` it stops only what began with
-the run. Do not start that same leonida.exe yourself meanwhile: it would be taken for the run's.
+The bench does not start if it sees a `leonida.exe` of the same path running, and after `max_minutes` it stops only what
+began with the run. Do not start that same leonida.exe yourself meanwhile: it would be taken for the run's.
+
+It does not see every one: not one whose path Windows keeps from it (started as administrator), nor one started through a
+link, whose path is another. Such a one would be measured beside: end it yourself first. The program must be named
+`leonida.exe`, or the bench refuses it: two builds are two folders, not two names. (`leonida.cmd` passes too: it is what
+stands in for it in the bench's tests, not for a measurement.) The same `leonida.exe`, opened by the player during a
+measurement, may be stopped at the maximum delay.
 
 Compare runs on the same save, settings and laps. Keep the first run after a build or a cache wipe apart: it
 creates the pipelines.
@@ -53,6 +59,10 @@ what the PC shares with the card. It has no preparation time.
   or ended after the last is left out, and the report says how many were (`dropped 2`). One that the rounding of its
   figures could have begun too early is out too; a log without fractions of a second has a second left at either end. The average is all their frames
   over all their seconds. A load in the middle of a lap is counted, in both arms of a comparison.
+- A drive that was begun anew counts from its last start: the laps before that are not of it. The classic mode counts
+  from the first start.
+- A game that begins anew goes on in `native-again2.log` and so on, beside `native.log`. The figures come from one of
+  them, which can be a `native-againN.log`: one with the benchmark's start, and `native.log` if it has one too.
 - `out` must be outside the repository: the native engine writes no log inside it.
 - Its first start of a build prepares its programs and pipelines, which can take longer than `max_minutes`: start it
   once before, or set `LEONIDA_BENCH_MAX_MINUTES` higher.
@@ -74,7 +84,8 @@ is left out with its pair, and `abba.txt` says why. Exit code 0 with a compariso
 Mandy's `scripts/game-abba.ps1` (tag `avant-fork-0912`) on this bench: her gate runs and
 `d3d12_ab_compare.py` are not on this base, and a failed run's slot is not run again.
 
-No run starts while a `leonida.exe` of either arm runs: the comparison ends there and says which one it is.
+Before each run the comparison looks for a `leonida.exe` of either arm. If it sees one it ends there and says which; one
+that the bench cannot see (above) is not seen here either, and no promise is made about it.
 
     powershell -File tools\autopilot-bench\Run-AutopilotAbba.ps1 -A "LEONIDA_X=0" -B "LEONIDA_X=1" -Pairs 3
     powershell -File tools\autopilot-bench\Run-AutopilotAbba.ps1 -LeonidaA <a\leonida.exe> -LeonidaB <b\leonida.exe>
@@ -85,8 +96,9 @@ the rest. The figures of reports and tables are written with a point on every Wi
 usual engine's reports of before that say `42,5` or `1 234,5`. `-DryRun` prints the order, `-Reread <session folder>` writes the table again from runs already made.
 
 Two settings of the native engine need `-ProofB` (or `-ProofA`), the pattern of the log line that says that arm's
-setting is active. The other arm is only known by that line not being there, so write its setting out (`LEONIDA_NATIVE_X=0`)
-and do not leave it to the default. Each run must have its own arm's line and not the other's: a warm-up run that fails this stops the
+setting is active. With one of them alone, the other arm is only known by that line not being there: that tells on from
+off, and its setting is written out (`LEONIDA_NATIVE_X=0`), not left to the default. Two modes that are both active (DLSS
+against FSR) need both, `-ProofA` and `-ProofB`, each the line of its own mode. Each run must have its own arm's line and not the other's: a warm-up run that fails this stops the
 session, a measured one is left out with its pair. `abba.txt` has the line. The native engine is not compared with the
 usual one here.
 

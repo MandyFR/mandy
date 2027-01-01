@@ -59,6 +59,14 @@ if kind in ("fractions", "whole seconds"):
     log += figures(16, 49.0, 6999, 4.998) if kind == "fractions" else figures(16, 50.0, 6999)
     log += figures(21.9, 35.0, 5000) + figures(26.9, 35.0, 5010) + figures(end - 0.05, 35.0, 5100)
     log += at(end, "lua", "AUTOPILOT Benchmark: lap 1 in 20.0 s, 25.0 fps") + figures(36, 500.0, 6999)
+if kind == "begun anew":
+    # (Another start and its lap, after the first's. What was at 33 s is none of the second's.)
+    log += at(34, "lua", "AUTOPILOT Benchmark start: at 1.0 2.0 3.0") + figures(40, 40.0, 5000) + figures(45, 40.0, 5010)
+    log += at(50, "lua", "AUTOPILOT Benchmark: lap 1 in 16.0 s, 25.0 fps")
+if kind == "begun again":
+    # (The drive is in the second log of the run; native.log has only the line of a start that the player saves.)
+    pathlib.Path(os.environ["LEONIDA_NATIVE_LOG_FILE"]).with_name("native-again2.log").write_text(log, encoding="utf-8")
+    log = at(3, "lua", "AUTOPILOT Benchmark start: 1 2 3, heading 90")
 if kind == "whole seconds":
     log = re.sub(r"(?m)^(\S+)\.\d+Z", r"\1Z", log)
 print("leonida        build test (a development build, not a release), commit 0123456789ab")
@@ -106,6 +114,7 @@ class Run:
         # (The folders of this PC's player are none of a test's business: it has a player of its own.)
         own |= {"APPDATA": str(self.at / "roaming"), "LOCALAPPDATA": str(self.at / "local")}
         own |= {} if data is None else {"LEONIDA_DATA_DIR": str(self.at / data)}
+        env = {name: value.replace("$at", str(self.at)) for name, value in env.items()}
         done = subprocess.run(command, env=own | env | {"FAKE_KIND": kind}, capture_output=True, stdin=subprocess.DEVNULL, timeout=300)
         # (The console's own code page, and it breaks the lines of an error where the window would end.)
         self.code, self.said = done.returncode, re.sub(r"\s+", " ", (done.stdout + done.stderr).decode("utf-8", "replace"))
@@ -181,6 +190,16 @@ def two_stand_ins(at: Path):
     shutil.copy(at / "leonida.exe", at / "b")
 
 
+def other_name(at: Path):
+    """A leonida-A.exe that does no harm: Windows' own hostname.exe, which ends at once."""
+    shutil.copy(Path(os.environ["WINDIR"], "System32", "hostname.exe"), at / "leonida-A.exe")
+
+
+# A Windows where each run begins in the same second, and the folder of another run of that second.
+SECOND = "function Get-Date { if ($args) { '20260101-100000' } else { Microsoft.PowerShell.Utility\\Get-Date } }; $0"
+another_run = lambda at: (at / "out" / "20260101-100000").mkdir(parents=True)
+
+
 # What the shell had before, and what it has after ($0: the script). A name it did not have is not there, not even empty.
 SHELL = "$env:LEONIDA_MODS = 'my mods'; $0; foreach ($n in 'GAME_ACTIONS', 'MODS', 'NATIVE_LOG_FILE', 'X', 'BENCH_OUT') { \"$n=[$(if (Test-Path env:LEONIDA_$n) { (Get-Item env:LEONIDA_$n).Value } else { 'none' })]\" }"
 AFTER = "GAME_ACTIONS=[none] MODS=[my mods] NATIVE_LOG_FILE=[none] X=[none] BENCH_OUT=[none]"
@@ -195,6 +214,9 @@ CASES = {
     "native": lambda: Run(BENCH, "good", "-Proof", SETTING, LEONIDA_X="1", **NATIVE),
     "native fractions": lambda: Run(BENCH, "fractions", **NATIVE),
     "native whole seconds": lambda: Run(BENCH, "whole seconds", **NATIVE),
+    "native begun anew": lambda: Run(BENCH, "begun anew", **NATIVE),
+    "native begun again": lambda: Run(BENCH, "begun again", **NATIVE),
+    "native begun anew, two laps": lambda: Run(BENCH, "begun anew", LEONIDA_BENCH_LAPS="2", **NATIVE),
     "native unasked": lambda: Run(BENCH, "good", **NATIVE),
     "native nothing": lambda: Run(BENCH, "nothing", **NATIVE),
     "native unfinished": lambda: Run(BENCH, "unfinished", **NATIVE),
@@ -220,6 +242,9 @@ CASES = {
     "bench's goes on": lambda: Run(BENCH, "good", before=stand_in, shell=PLAYER.replace("WHEN", GOES_ON)),
     # (Arm A's is the one of bench.ini.)
     "abba beside the other arm's": lambda: Run(ABBA, "good", "-LeonidaB", "$at/b/leonida.exe", "-Warmup", "0", before=two_stand_ins, shell=PLAYER.replace("WHEN", GOES_ON) + OTHER),
+    "other name": lambda: Run(BENCH, "good", before=other_name, LEONIDA_BENCH_LEONIDA="$at/leonida-A.exe"),
+    "abba other name": lambda: Run(ABBA, "good", "-LeonidaB", "$at/leonida-A.exe", before=other_name),
+    "same second": lambda: Run(BENCH, "good", before=another_run, shell=SECOND),
     "usual no folder": lambda: Run(BENCH, "good", data=None),
     "usual unmarked folder": lambda: Run(BENCH, "good", marked=False),
     "usual": lambda: Run(BENCH, "good", shell=FRENCH),
@@ -283,6 +308,33 @@ class AutopilotBench(unittest.TestCase):
         }.items():
             with self.subTest(name):
                 self.assertIn(line, self.runs[name].text("report.txt"))
+
+    def test_native_counts_the_laps_after_the_last_start(self):
+        with self.subTest("one lap asked: the second drive's figures"):
+            run = self.runs["native begun anew"]
+            self.assertEqual(run.code, 0, run.said)
+            self.assertIn("windows 2, fps avg 25.0, fps 10th percentile 25.0, ms/frame median 40.0; dropped 0 (", run.text("report.txt"))
+        with self.subTest("two laps asked: one of each drive is not two"):
+            self.refused("native begun anew, two laps", "no measurement: 1 of 2 laps were driven to the end")
+
+    def test_native_reads_the_log_that_has_the_start(self):
+        run = self.runs["native begun again"]
+        self.assertEqual(run.code, 0, run.said)
+        # (No setting asked: 40 ms a frame, 325 frames in 16 s.)
+        self.assertIn("windows 3, fps avg 20.3,", run.text("report.txt"))
+
+    def test_a_program_of_another_name_is_refused(self):
+        """Windows would not show it among the leonidas, so nothing would wait for it or stop it."""
+        for name in ("other name", "abba other name"):
+            with self.subTest(name):
+                self.refused(name, "the bench only sees a program named leonida.exe")
+                self.assertEqual(list(self.runs[name].out.rglob("leonida.log")), [], "it began")
+
+    def test_a_run_takes_no_folder_of_another(self):
+        run = self.runs["same second"]
+        self.assertIn("the run's own folder could not be made", run.said)
+        self.assertFalse((run.at / "started").exists(), "it began")
+        self.assertEqual(list((run.out / "20260101-100000").iterdir()), [])
 
     def test_native_says_when_no_setting_was_asked_about(self):
         run = self.runs["native unasked"]

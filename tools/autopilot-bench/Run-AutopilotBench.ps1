@@ -38,6 +38,8 @@ if (-not $leonida) {
     if (-not (Test-Path $built)) { $built = Join-Path $repo 'target\release\leonida.exe' }
     $leonida = if (Test-Path $built) { $built } else { (Get-Command leonida.exe).Source }
 }
+# (Windows is asked for its processes by that name. A leonida.cmd is what stands in its place in this bench's tests.)
+if ((Split-Path $leonida -Leaf) -notin 'leonida.exe', 'leonida.cmd') { throw "the bench only sees a program named leonida.exe, which $leonida is not: give it that name, in a folder of its own" }
 if ($Which) { return (Resolve-Path $leonida).Path }
 $game = $cfg['game']
 if (-not $game) { $game = Read-Host "The title's executable (game_scarlett_master.exe)" }
@@ -118,7 +120,9 @@ if ($native) {
 }
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $run = Join-Path $out $stamp
-New-Item -ItemType Directory -Force $run | Out-Null
+New-Item -ItemType Directory -Force $out | Out-Null
+# (Without -Force: a folder that is there is that of another run, begun in the same second.)
+try { New-Item -ItemType Directory $run -ErrorAction Stop | Out-Null } catch { throw "the run's own folder could not be made, so nothing is started: $_" }
 
 # The mod, enabled, with the benchmark asked of it.
 $mods = Join-Path $run 'mods'
@@ -200,14 +204,22 @@ if ($native) {
     $why = $clean | Where-Object { $_ -match '^native engine\s+not used: (.*)$' } | Select-Object -First 1 | ForEach-Object { "the native engine did not play: $($Matches[1])" }
     # A game that begins anew goes on in `native-again2.log` and so on: the one with the laps counts.
     $clean = @()
-    foreach ($file in Get-ChildItem $run -Filter 'native*.log' | Where-Object { $_.Name -match '^native(-again\d+)?\.log$' }) {
+    # (Only NTFS lists a folder by name. `native.log` is looked at last.)
+    foreach ($file in Get-ChildItem $run -Filter 'native*.log' | Where-Object { $_.Name -match '^native(-again\d+)?\.log$' } | Sort-Object { $_.Name -eq 'native.log' }, Name) {
         $text = @(Get-Content $file.FullName -Encoding UTF8)
-        if (-not $clean.Count -or $text -match 'Benchmark start:') { $clean = $text }
+        if (-not $clean.Count -or $text -match 'Benchmark start: at ') { $clean = $text }
     }
     if (-not $why -and -not $clean.Count) { $why = 'the native engine wrote no log' }
 }
-$from = $clean | Where-Object { $_ -match 'Benchmark start:' } | Select-Object -First 1 | ForEach-Object { At $_ }
-$to = $clean | Where-Object { $_ -match 'Benchmark: lap \d+ in' } | Select-Object -Last 1 | ForEach-Object { At $_ }
+# The native engine's laps are those after the last start: the ones before it are of a drive that was begun anew. (`at`:
+# the mod has another line of these words, for a start that the player saves.)
+$laps = $clean
+if ($native) {
+    for ($i = $clean.Count - 1; $i -ge 0 -and $clean[$i] -notmatch 'Benchmark start: at '; $i--) { }
+    $laps = @(if ($i -ge 0) { $clean[$i..($clean.Count - 1)] })
+}
+$from = $laps | Where-Object { $_ -match 'Benchmark start:' } | Select-Object -First 1 | ForEach-Object { At $_ }
+$to = $laps | Where-Object { $_ -match 'Benchmark: lap \d+ in' } | Select-Object -Last 1 | ForEach-Object { At $_ }
 $fps = @(); $prep = @(); $p95 = @(); $p99 = @(); $longest = 0.0
 foreach ($l in $clean) {
     $t = At $l
@@ -243,7 +255,7 @@ $say = { [string]::Format([Globalization.CultureInfo]::InvariantCulture, $args[0
 function Median($a) { if ($a.Count) { $s = $a | Sort-Object; $s[[int][math]::Floor(($s.Count - 1) / 2)] } else { [double]::NaN } }
 function Tenth($a) { if ($a.Count) { $s = $a | Sort-Object; $s[[int][math]::Floor(($s.Count - 1) * 0.1)] } else { [double]::NaN } }
 if ($native -and -not $why) {
-    $driven = @($clean | Where-Object { $_ -match 'Benchmark: lap \d+ in' }).Count
+    $driven = @($laps | Where-Object { $_ -match 'Benchmark: lap \d+ in' }).Count
     $asked = [math]::Max(1, [int]$cfg['laps'])
     if ($driven -lt $asked) { $why = "$driven of $asked laps were driven to the end" }
     elseif (-not ($fps.Count -and $p95.Count -and $used.Count)) {

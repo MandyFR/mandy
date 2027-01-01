@@ -30,8 +30,9 @@
 # `d3d12_ab_compare.py`, which this base has not (the bench and its report.txt take their place); a failed run's slot
 # is not run again (-Retry); the memory stops of her gate.
 #
-# No run starts while a leonida.exe of either arm runs, one that could not be stopped or the player's: it ends there, and
-# -Reread has the table of the runs made. Do not start either yourself meanwhile: it would be taken for the run's.
+# Before each run it looks for a leonida.exe of either arm, one that could not be stopped or the player's. If it sees one it
+# ends there, and -Reread has the table of the runs made. (README.md has which ones it cannot see.) Do not start either
+# yourself meanwhile: it would be taken for the run's.
 param(
     [string]$A = '',
     [string]$B = '',
