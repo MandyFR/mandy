@@ -8,6 +8,11 @@
 //! Atomics over the bus are slow. The bounds of the particles' emitters (3 of 512 with 28 bytes) are seven of them for each particle, and the program
 //! that moves the particles (660814153af43185) took 0.30 to 0.55 ms with them in the title's memory in a storm, and 0.033 to 0.043 with them in the card's
 //! (measured by the port this is from, `NOTICE.md`, on an RTX 4080). `LEONIDA_NATIVE_RENDER_RINGS=0`: they stay in the title's memory, as before.
+//!
+//! The list of what the rays of the reflections hit (8192 with 8 bytes) goes the same way: an entry for each material, which a ray that hits it writes,
+//! with the number of the frame. Programs alone write it. The engine reads one of its ring once a frame, right behind its note ([`stamped`]), and takes
+//! the entries of two frames before alone: what came late would be left out, and the next frame writes it again. Over the bus its program (6d7fe7745ab9c6d8) took 2.5 to 2.8 ms with every ray traced and a door of glass all over the picture, and 0.4 to 0.5 in
+//! the card's memory (measured there too, on an RTX 5090).
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -23,9 +28,10 @@ const PLACES: usize = 64;
 /// The function that says when the card's work on one is recorded is watched, so what the card writes comes back.
 static WATCHED: AtomicBool = AtomicBool::new(false);
 
-/// Whether a buffer both use is better off in the card's memory: the bounds of the particles' emitters.
+/// Whether a buffer both use is better off in the card's memory: the bounds of the particles' emitters, and what the rays of the reflections hit (one of
+/// these fills a [`PLACE`]).
 fn is_one(count: u32, stride: u16, bind: u16) -> bool {
-    (count, stride & 0xfff, bind) == (512, 28, 0x88)
+    matches!((count, stride & 0xfff, bind), (512, 28, 0x88) | (8192, 8, 0x88))
 }
 
 /// [`is_one`], and its processor would be told what the card writes there.
@@ -190,13 +196,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_bounds_of_the_particles_are_the_cards_alone() {
-        assert!(is_one(512, 28, 0x88));
+    fn only_the_bounds_of_the_particles_and_what_rays_hit_are_the_cards_alone() {
+        assert!(is_one(512, 28, 0x88) && is_one(8192, 8, 0x88));
         // (The engine keeps other things in the upper bits of a stride.)
-        assert!(is_one(512, 0x1000 | 28, 0x88));
-        for (count, stride, bind) in [(3584, 4, 0x88), (512, 28, 0x188), (511, 28, 0x88), (512, 32, 0x88)] {
+        assert!(is_one(512, 0x1000 | 28, 0x88) && is_one(8192, 0x1000 | 8, 0x88));
+        for (count, stride, bind) in [(3584, 4, 0x88), (512, 28, 0x188), (511, 28, 0x88), (512, 32, 0x88), (8192, 8, 0x188), (8191, 8, 0x88), (8192, 4, 0x88), (512, 8, 0x88)] {
             assert!(!is_one(count, stride, bind), "{count} of {stride}, {bind:#x}");
         }
+        assert!([512 * 28, 8192 * 8].iter().all(|&len| len <= PLACE), "a copy of one fits in a place");
     }
 
     #[test]

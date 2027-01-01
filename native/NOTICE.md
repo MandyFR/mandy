@@ -1581,6 +1581,7 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 
 - From recompdev/tequila (`252087f5`, GPL-3.0-or-later): the bounds of the particles' emitters in the card's memory, and their way back. The switch,
   and that a function which is not as expected leaves things as they were, are ours.
+- From recompdev/tequila (`985fd302`, GPL-3.0-or-later): the list of what the reflections' rays hit in the card's memory too.
 
 `crates/leonida-native-pc/src/render/cached.rs` (`Piece`), `files_card.rs` (`Sizes`), `transfer.rs` (`Uploads::take`, `put_rows`)
 
