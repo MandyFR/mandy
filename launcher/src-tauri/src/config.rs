@@ -759,6 +759,14 @@ pub struct GameSearch<'a> {
     pub roots: Vec<PathBuf>,
     /// When to stop looking further.
     pub until: Option<Instant>,
+    /// Whether a folder is on a drive the game is too slow from ([`is_on_a_slow_drive`]).
+    pub slow: fn(&Path) -> bool,
+}
+
+/// On a hard disk or at a USB port (`drive.rs`). A drive that does not say what it is counts as fast.
+fn is_on_a_slow_drive(dir: &Path) -> bool {
+    use crate::drive::Kind;
+    matches!(crate::drive::kind(dir), Some(Kind::HardDisk | Kind::Usb))
 }
 
 impl GameSearch<'static> {
@@ -781,10 +789,12 @@ impl GameSearch<'static> {
             nearby: Vec::new(),
             roots: Vec::new(),
             until: None,
+            slow: is_on_a_slow_drive,
         };
         if cfg!(test) {
             search.env_dir = None;
             search.skip_check = false;
+            search.slow = |_| false;
             return search;
         }
         let beside = env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_owned));
@@ -808,22 +818,40 @@ impl GameSearch<'_> {
     }
 
     /// The game's folder: the first folder with the whole game (the launcher's folders first, then the usual
-    /// places); without one, the first folder holding the game's exe; `None` when no folder has the exe.
+    /// places; [`Self::whole`]); without one, the first folder holding the game's exe; `None` when no folder has the exe.
     pub fn find(&self) -> Option<PathBuf> {
         let mut first_exe = None;
-        self.walk(|dir| {
+        let whole = self.whole(|dir| {
+            first_exe.get_or_insert_with(|| dir.to_owned());
+        });
+        whole.or(first_exe)
+    }
+
+    /// The first folder with the whole game ([`Self::whole`]), or `None`.
+    pub fn find_complete(&self) -> Option<PathBuf> {
+        self.whole(|_| ())
+    }
+
+    /// The first folder with the whole game on a fast drive; where the look ends without one, the first on a slow drive. (A
+    /// player with the game on the PC's SSD and a copy on a drive at a USB port was given the copy, and played with blurred
+    /// textures.) `has_exe` is told each folder with the game's exe.
+    fn whole(&self, mut has_exe: impl FnMut(&Path)) -> Option<PathBuf> {
+        let mut slow = None;
+        let fast = self.walk(|dir| {
             if !Self::has_exe(dir) {
                 return false;
             }
-            first_exe.get_or_insert_with(|| dir.to_owned());
-            self.is_complete(dir)
-        })
-        .or(first_exe)
-    }
-
-    /// The first folder with the whole game, or `None`.
-    pub fn find_complete(&self) -> Option<PathBuf> {
-        self.walk(|dir| self.is_complete(dir))
+            has_exe(dir);
+            if !self.is_complete(dir) {
+                return false;
+            }
+            let fast = !(self.slow)(dir);
+            if !fast {
+                slow.get_or_insert_with(|| dir.to_owned());
+            }
+            fast
+        });
+        fast.or(slow)
     }
 
     /// The folder with the whole game near `dir`, chosen by the player and without the game in it: one of the three above
@@ -837,7 +865,7 @@ impl GameSearch<'_> {
             return None;
         }
         let look = |nearby: Vec<PathBuf>, roots: Vec<PathBuf>| {
-            GameSearch { files: self.files, env_dir: None, skip_check: self.skip_check, nearby, roots, until: self.until }
+            GameSearch { files: self.files, env_dir: None, skip_check: self.skip_check, nearby, roots, until: self.until, slow: |_| false }
                 .find_complete()
         };
         let beside = || {
@@ -969,7 +997,7 @@ mod tests {
         assert!(older.count_plays && older.messages_seen.is_empty() && older.own_settings.is_none());
         assert!(!older.count_said, "told once that they are counted");
         let files: Vec<crate::diagnostics::ManifestFile> = Vec::new();
-        let search = GameSearch { files: &files, env_dir: None, skip_check: false, nearby: Vec::new(), roots: Vec::new(), until: None };
+        let search = GameSearch { files: &files, env_dir: None, skip_check: false, nearby: Vec::new(), roots: Vec::new(), until: None, slow: |_| false };
         let first = Config::initial_with(dir.path(), &search, None);
         assert_eq!(first.news_seen, crate::updater::CURRENT_VERSION);
         assert!(first.count_plays && !first.count_said);
@@ -1213,7 +1241,7 @@ mod tests {
     fn the_first_config_takes_its_console_from_the_video_memory_and_a_saved_one_keeps_its_own() {
         let gib = |gb: u64| Some((gb << 30) as usize);
         let files: Vec<crate::diagnostics::ManifestFile> = Vec::new();
-        let search = GameSearch { files: &files, env_dir: None, skip_check: false, nearby: Vec::new(), roots: Vec::new(), until: None };
+        let search = GameSearch { files: &files, env_dir: None, skip_check: false, nearby: Vec::new(), roots: Vec::new(), until: None, slow: |_| false };
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(Config::initial_with(dir.path(), &search, gib(8)).launch.console, "series-s");
         assert_eq!(Config::initial_with(dir.path(), &search, gib(16)).launch.console, "series-x");
@@ -1429,7 +1457,7 @@ mod tests {
         let games = temp.path().join("games");
         let whole = games.join("copy").join("GTA VI");
         write_game(&whole, &files, true);
-        let search = GameSearch { files: &files, env_dir: None, skip_check: false, nearby: Vec::new(), roots: Vec::new(), until: None };
+        let search = GameSearch { files: &files, env_dir: None, skip_check: false, nearby: Vec::new(), roots: Vec::new(), until: None, slow: |_| false };
         let beside = whole.with_file_name("Mandy");
         fs::create_dir_all(&beside).unwrap();
         // A folder too far in, too far out, and the one beside it.
@@ -1498,7 +1526,29 @@ mod tests {
             nearby: nearby.iter().map(|dir| dir.to_path_buf()).collect(),
             roots: roots.iter().map(|dir| dir.to_path_buf()).collect(),
             until: None,
+            slow: |_| false,
         }
+    }
+
+    /// The same game twice: on a drive that is too slow for it, found first, and deeper on a fast one.
+    #[test]
+    fn the_game_on_a_fast_drive_is_taken_before_a_copy_on_a_slow_one() {
+        let root = tempfile::tempdir().unwrap();
+        let files = game_files();
+        let (usb, inside) = (root.path().join("usb"), root.path().join("inside"));
+        let (copy, game) = (usb.join("GTA6"), inside.join("Games").join("Rockstar").join("GTA6"));
+        write_game(&copy, &files, true);
+        write_game(&game, &files, true);
+        let slow = |dir: &Path| dir.components().any(|part| part.as_os_str() == "usb");
+        let search = GameSearch { slow, ..search_in(&files, &[], &[&usb, &inside]) };
+        assert_eq!((search.find(), search.find_complete()), (Some(game.clone()), Some(game.clone())));
+        // With none of it known to be slow: the first one, as ever.
+        assert_eq!(search_in(&files, &[], &[&usb, &inside]).find(), Some(copy.clone()));
+        // The fast drive has only a part of it, or nothing: the slow one's is the game's folder all the same.
+        fs::write(game.join("appdata0.rpf"), b"1").unwrap();
+        assert_eq!((search.find(), search.find_complete()), (Some(copy.clone()), Some(copy.clone())));
+        fs::remove_dir_all(&inside).unwrap();
+        assert_eq!(search.find(), Some(copy));
     }
 
     /// Mandy started from Downloads, which holds a lone copy of the game's exe: the whole game found elsewhere is the

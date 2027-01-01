@@ -91,6 +91,7 @@
   "check.d3dcompiler.fix": "Настроить сейчас",
   "check.d3dcompiler.title": "Нативный d3dcompiler_47.dll",
   "check.driver.fix": "Скачать новый драйвер",
+  "check.drive.title": "Диск с игрой",
   "check.driver.title": "Драйвер NVIDIA",
   "check.gamefiles.title": "Файлы игры",
   "check.gamemode.fix": "Включить",

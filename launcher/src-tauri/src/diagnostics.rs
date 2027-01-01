@@ -542,6 +542,15 @@ pub fn info_text(version: &str, pc: &PcFacts, config: &Config, values: &Values, 
     let game = &config.paths.game_dir;
     let found = !game.as_os_str().is_empty() && game.join(GAME_EXE).is_file();
     lines.push(format!("Game folder found: {}", if found { "yes" } else { "no" }));
+    if let Some(kind) = found.then(|| crate::drive::kind(game)).flatten() {
+        use crate::drive::Kind;
+        let kind = match kind {
+            Kind::Ssd => "SSD",
+            Kind::HardDisk => "hard disk",
+            Kind::Usb => "USB",
+        };
+        lines.push(format!("Game drive: {kind}"));
+    }
     lines.push(format!("leonida.exe found: {}", if config.paths.leonida_exe.is_file() { "yes" } else { "no" }));
     lines.extend(files.iter().cloned());
     lines.join("\n") + "\n"
