@@ -16045,10 +16045,7 @@ pub fn clear_peer_entity_ptrs_for_streaming(peer_id: u32) {
         peer.spawned_ped_ptr = 0;
         peer.spawned_veh_ptr = 0;
         peer.spawned_veh_model = 0;
-        peer.parked_veh_ptr = 0;
-        peer.parked_veh_model = 0;
-        peer.parked_veh_pos = [0.0; 3];
-        peer.parked_veh_door_mask = 0;
+        // Leonida: not the parked one: it stays until this player is far from it, or its owner leaves.
         peer.applied_weapon_hash = 0;
         peer.live_world_pos = None;
         peer.live_world_pos_ms = 0;
@@ -25729,8 +25726,8 @@ mod tests {
         let act_reenter = tick_network_and_peers(&local);
         assert!(act_reenter.peers[0].has_valid_pose);
         assert_eq!(act_reenter.peers[0].ped_model, 0xABCD_0001);
-        assert_eq!(act_reenter.peers[0].parked_veh_ptr, 0);
-        assert_eq!(act_reenter.peers[0].door_mask, 0);
+        assert_eq!(act_reenter.peers[0].parked_veh_ptr, veh_ptr);
+        assert_eq!(act_reenter.peers[0].door_mask, DOOR_BIT_FR | DOOR_BIT_TRUNK);
 
         // 9. Explicit `set_local_veh_door_mask` override + immediate `request_immediate_state_sync`!
         set_local_veh_door_mask(Some(DOOR_BIT_RL | DOOR_BIT_RR));
