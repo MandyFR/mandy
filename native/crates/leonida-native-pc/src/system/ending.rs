@@ -45,7 +45,7 @@ pub(super) fn imports() -> Vec<Ours> {
 const STOOD_STILL: [usize; 4] = [0x23C_F683, 0x221_5C35, 0x221_5DA9, 0x258_B000];
 
 /// Where the engine stops the game itself (int3), and why, as far as that is known. The launcher says the same if it was at the start.
-const KNOWN_ENDS: [(usize, &str); 9] = [
+const KNOWN_ENDS: [(usize, &str); 12] = [
     (0x247_3E88, "the picture needs more room at one time than there is; a lower DLSS mode or lower quality options need less"),
     (0x3_1F50, "a frame's memory was full"),
     (0x1CE_6E13, "a file of the game is damaged, or not the original one"),
@@ -55,6 +55,9 @@ const KNOWN_ENDS: [(usize, &str); 9] = [
     (0x183_130C, "it had no room for one more model of a person; mods that add people take of that room"),
     (0x524_8F91, "it had no room for one more of its models, in one of three pools"),
     (0x267_7612, "it had no room for one more of its models, in the table of them all"),
+    (0x3E4_2D40, "it had no room for one more piece of its lists of files that are wanted"),
+    (0x3E4_2A8D, "it had no room for one more list of files that are wanted"),
+    (0x3E4_25DA, "it had no room for one more of the things it has by name while something names them"),
 ];
 
 /// What the log says of an end at `at`: why, if that is known, and where. (What was in the registers and who called is said after it.)
