@@ -594,11 +594,26 @@ fn in_turn() -> Result<Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)>, String> {
 /// If the card that comes first is one of AMD's: its name and its driver's version, in bytes, before there is a device.
 pub(super) fn amd_comes_first() -> Option<Vec<u8>> {
     let (card, said) = in_turn().ok()?.into_iter().next()?;
-    Radeon::of(said.VendorId, said.DeviceId)?;
     // SAFETY: a plain query.
     let driver = unsafe { card.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0);
+    named_early(&said, driver, programs_go_by)
+}
+
+/// The same of a card with this description. Whose it is goes to `say` first: what it is for has the names of the programs of ours that run on it.
+fn named_early(said: &DXGI_ADAPTER_DESC1, driver: i64, say: impl FnOnce(u32)) -> Option<Vec<u8>> {
+    Radeon::of(said.VendorId, said.DeviceId)?;
+    say(said.VendorId);
     let words = [said.VendorId, said.DeviceId, said.SubSysId, said.Revision].map(u32::to_le_bytes).concat();
     Some([words, driver.to_le_bytes().to_vec()].concat())
+}
+
+/// Says whose card it is to all that have programs of ours for some cards alone. Before the first of those is asked for, or named.
+fn programs_go_by(vendor: u32) {
+    let wine = crate::panels::on_wine();
+    renewed::drawn_with(vendor, wine);
+    super::shorter::drawn_with(vendor);
+    super::packed::drawn_with(vendor, wine);
+    super::woven::drawn_with(vendor, wine);
 }
 
 /// What is to watch over the device has to be there before it: the debug layer (`LEONIDA_NATIVE_D3D12_DEBUG`) and the record of what the card was at when
@@ -818,10 +833,7 @@ pub(super) fn make() -> Result<(), String> {
             None => Queue::of_kind(&device, D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err("the queue for graphics"))?,
         };
         tracing::info!("PC renderer: the card: {name}, {} MiB, driver {version}; {can:x?}{}", said.DedicatedVideoMemory >> 20, STOPS.get_or_init(|| stops(&device)));
-        renewed::drawn_with(said.VendorId, crate::panels::on_wine());
-        super::shorter::drawn_with(said.VendorId);
-        super::packed::drawn_with(said.VendorId, crate::panels::on_wine());
-        super::woven::drawn_with(said.VendorId, crate::panels::on_wine());
+        programs_go_by(said.VendorId);
         RX_9000.get_or_init(|| of_rx_9000(said.VendorId, said.DeviceId) && !crate::panels::on_wine());
         if let Some(kind) = *RADEON.get_or_init(|| Radeon::of(said.VendorId, said.DeviceId)) {
             tracing::info!("PC renderer: one of AMD's cards ({kind:?}, {:#06x}): made for with the care its driver wants", said.DeviceId);
@@ -848,6 +860,17 @@ pub(super) fn make() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A preparation is named by what of ours runs in it, before there is a device. Which of the shorter programs are on was asked there first, and answered for
+    /// the whole run before anybody had said whose card it is: on AMD's cards none was.
+    #[test]
+    fn whose_card_it_is_is_said_before_the_programs_are_named() {
+        let told = |vendor: u32, device: u32| {
+            let (mut told, card) = (None, DXGI_ADAPTER_DESC1 { VendorId: vendor, DeviceId: device, ..Default::default() });
+            (named_early(&card, 0, |whose| told = Some(whose)).is_some(), told)
+        };
+        assert_eq!([told(0x1002, 0x744c), told(0x10de, 0x2684)], [(true, Some(0x1002)), (false, None)]);
+    }
 
     #[test]
     fn a_card_is_short_until_there_is_some_more_room() {

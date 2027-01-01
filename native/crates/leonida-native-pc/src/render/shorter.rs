@@ -48,11 +48,11 @@
 //! The shadows of the foliage with bones (9b330a4c, and ff2afa5e, whose leaves flutter) share the wind in the same way: 45 to 51 % less than the pack's where there is
 //! wind, a third less with sixteen things to a group, 3 to 10 % less without wind.
 //!
-//! With AMD's and Intel's cards a few compute programs are on: those that count on nothing an NVIDIA card does (no number of lanes, no order among threads, no `fast` flag
+//! With Intel's cards a few compute programs are on: those that count on nothing an NVIDIA card does (no number of lanes, no order among threads, no `fast` flag
 //! by which a driver may take sums apart) and came out the same bit for bit as what the pack has there. Held against the pack of Intel's Arc A cards, on an RTX 4070
 //! Laptop: 10efcf59 -89 to -92 %, 2809db6c -71 to -85 %, 9d1d228b -73 to -88 %, fd465200 -53 %. No Intel or AMD card was timed. The first three work with whole numbers and with the
-//! least and greatest of some, so AMD's cards have them too; that pack's own asks for waves of 64 lanes and did not run beside them here. Its grid is another
-//! program, in whose place ours does not fit. Intel's cards have five more:
+//! least and greatest of some, and would do for AMD's cards too; that pack's own asks for waves of 64 lanes and did not run beside them here, two of the three are longer than what the
+//! pack of an RX 6000 has, and nobody has run them on a Radeon: so none is on there (`ON_AMD`). Intel's cards have five more:
 //! * d3e5b737, the lights of each cell, with what the program read in a street by night and by day (117 and 60 lights, most of them cones), and with made-up
 //!   lights. The packs of NVIDIA's and Intel's cards part at one thing alone: a tube whose axis is nought, endless or no number. By the game's own rule it is in
 //!   reach of every cell; the clean-up NVIDIA's pack gets has a least number before the root (`lean_simplify_legacy_muls`), and without its four such bounds that
@@ -122,8 +122,10 @@ pub(super) fn all() -> Vec<(u64, Stage)> {
     on_a_card(true, ALL).map(|s| (s.hash, s.stage)).collect()
 }
 
-/// Those that are on with AMD's cards where nothing is said (see the module), and with Intel's.
-const ON_AMD: &[u64] = &[0x10ef_cf59_eb60_cca7, 0x2809_db6c_31de_483d, 0x9d1d_228b_02e5_6a96];
+/// Those that are on with AMD's cards where nothing is said: none yet. Three were meant to be from 1 January 2027 on and never ran there, for whose card it is
+/// was said too late. Each comes back once somebody has timed it on a Radeon.
+const ON_AMD: &[u64] = &[];
+/// And with Intel's (see the module).
 const ON_INTEL: &[u64] = &[
     0x10ef_cf59_eb60_cca7, 0x2809_db6c_31de_483d, 0x2f03_a2df_1050_3cef, 0x65de_113e_23fa_4fdd, 0x804b_342c_b4b9_d1e9, 0x9d1d_228b_02e5_6a96,
     0xb22a_16a1_7897_6e1b, 0xd3e5_b737_ea7c_c150, 0xfd46_5200_3220_8bed,
@@ -179,10 +181,10 @@ fn off() -> &'static Off {
     static OFF: OnceLock<Off> = OnceLock::new();
     OFF.get_or_init(|| {
         let off = Off::read(std::env::var("LEONIDA_NATIVE_SHORTER").ok().as_deref(), VENDOR.load(Relaxed));
-        if let Off::AllBut(on) = off {
-            tracing::info!("PC renderer: {} programs of the game in a shorter form, those that are on with this kind of card (LEONIDA_NATIVE_SHORTER=0: none, =1: all there are)", on.len());
-        } else if off != Off::All {
-            tracing::info!(but = ?off, "PC renderer: programs of the game in a shorter form (LEONIDA_NATIVE_SHORTER)");
+        match &off {
+            Off::All | Off::AllBut([]) => {}
+            Off::AllBut(on) => tracing::info!("PC renderer: {} programs of the game in a shorter form, those that are on with this kind of card (LEONIDA_NATIVE_SHORTER=0: none, =1: all there are)", on.len()),
+            _ => tracing::info!(but = ?off, "PC renderer: programs of the game in a shorter form (LEONIDA_NATIVE_SHORTER)"),
         }
         off
     })
@@ -445,7 +447,7 @@ mod tests {
         assert_eq!(unsaid(NVIDIA), [Off::None, Off::None]);
         assert_eq!(unsaid(SOFTWARE), [Off::All, Off::All]);
         for (vendor, grid) in [(AMD, false), (INTEL, true)] {
-            assert!(unsaid(vendor).iter().all(|off| !off.has(0x2809_db6c_31de_483d) && off.has(0x3b47_1c12_2be7_9b3e) && off.has(0xfd46_5200_3220_8bed) != grid && off.has(0xd3e5_b737_ea7c_c150) != grid), "{vendor:x}");
+            assert!(unsaid(vendor).iter().all(|off| off.has(0x2809_db6c_31de_483d) != grid && off.has(0x3b47_1c12_2be7_9b3e) && off.has(0xfd46_5200_3220_8bed) != grid && off.has(0xd3e5_b737_ea7c_c150) != grid), "{vendor:x}");
         }
     }
 
