@@ -169,10 +169,22 @@ const LANES: [(u64, u32); 25] = [
 
 /// How many lanes a thread of mesh program `hash` takes in the forms that are not the usual one.
 fn lanes(hash: u64) -> u32 {
-    LANES.iter().find(|of| of.0 == hash).map_or(1, |of| of.1)
+    static TRIED: std::sync::OnceLock<Vec<(u64, u32)>> = std::sync::OnceLock::new();
+    let tried = TRIED.get_or_init(|| tried_lanes(&std::env::var("LEONIDA_NATIVE_PACK_LANES").unwrap_or_default()));
+    tried.iter().chain(&LANES).find(|of| of.0 == hash).map_or(1, |of| of.1)
 }
 
-/// `LEONIDA_NATIVE_SHADER_LANES`, as `render/woven.rs` reads it: whether the packed forms are made with several lanes in a thread too.
+/// `LEONIDA_NATIVE_PACK_LANES=<hash>:<lanes>,...`, to measure with: mesh programs that take so many lanes in a thread (1, 2 or 4) whatever [`LANES`] says.
+fn tried_lanes(said: &str) -> Vec<(u64, u32)> {
+    let one = |word: &str| {
+        let (hash, lanes) = word.trim().split_once(':')?;
+        Some((u64::from_str_radix(hash, 16).ok()?, lanes.parse().ok().filter(|n| matches!(n, 1 | 2 | 4))?))
+    };
+    said.split(',').filter_map(one).collect()
+}
+
+/// `LEONIDA_NATIVE_SHADER_LANES=1`: whether the packed forms are made with several lanes in a thread too. (`leonida-native` says so, either way, to the
+/// one it starts: what a player leaves unsaid it alone knows.)
 fn lanes_are_wanted() -> bool {
     std::env::var("LEONIDA_NATIVE_SHADER_LANES").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
@@ -1479,6 +1491,7 @@ mod tests {
     fn a_program_with_several_lanes_in_a_thread_is_listed_once() {
         assert!(LANES.is_sorted_by(|a, b| a.0 < b.0) && LANES.iter().all(|of| matches!(of.1, 2 | 4) && lanes(of.0) == of.1 && !ours::has(of.0)));
         assert_eq!(lanes(0), 1);
+        assert_eq!(tried_lanes("adc5c689b0552cc2:4, 1:2,2:3,x:2,,7"), [(0xadc5_c689_b055_2cc2, 4), (1, 2)]);
     }
 
     #[test]
