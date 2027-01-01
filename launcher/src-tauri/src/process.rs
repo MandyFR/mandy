@@ -1065,6 +1065,10 @@ fn advanced_name(name: &str) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
+        // (Mesa's own options have small letters. This one the launcher sets itself: whoever wants another value can say so.)
+        if name == crate::linux::MESA_WAITS.0 {
+            return true;
+        }
         for prefix in [
             "VKD3D_", "PROTON_", "WINE", "DXVK_", "RADV_", "MESA_", "AMD_", "DRI_PRIME", "MANGOHUD", "__GL_", "__NV_",
         ] {
