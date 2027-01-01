@@ -74,6 +74,8 @@ is left out with its pair, and `abba.txt` says why. Exit code 0 with a compariso
 Mandy's `scripts/game-abba.ps1` (tag `avant-fork-0912`) on this bench: her gate runs and
 `d3d12_ab_compare.py` are not on this base, and a failed run's slot is not run again.
 
+No run starts while a `leonida.exe` of either arm runs: the comparison ends there and says which one it is.
+
     powershell -File tools\autopilot-bench\Run-AutopilotAbba.ps1 -A "LEONIDA_X=0" -B "LEONIDA_X=1" -Pairs 3
     powershell -File tools\autopilot-bench\Run-AutopilotAbba.ps1 -LeonidaA <a\leonida.exe> -LeonidaB <b\leonida.exe>
 

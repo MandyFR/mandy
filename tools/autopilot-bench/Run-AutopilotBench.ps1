@@ -11,7 +11,9 @@
 # The title saves as it is driven: LEONIDA_DATA_DIR is a folder of the bench's own, with a copy of the saves and the
 # file bench-folder.txt, which says that it is the bench's. The native engine does not start without one, or with the
 # player's own; the usual one starts, with a warning.
-param([string]$Ini = (Join-Path $PSScriptRoot 'bench.ini'), [string]$Proof = '', [string]$Without = '')
+#
+# -Which: says which leonida.exe it would start, and starts none.
+param([string]$Ini = (Join-Path $PSScriptRoot 'bench.ini'), [string]$Proof = '', [string]$Without = '', [switch]$Which)
 $ErrorActionPreference = 'Stop'
 # (A pattern that is none ends it here, not after the laps.)
 $null = [regex]$Proof; $null = [regex]$Without
@@ -30,15 +32,16 @@ foreach ($name in @($cfg.Keys)) {
     if ($over) { $cfg[$name] = $over }
 }
 
-$game = $cfg['game']
-if (-not $game) { $game = Read-Host "The title's executable (game_scarlett_master.exe)" }
-if (-not (Test-Path $game)) { throw "the title's executable is not at $game" }
 $leonida = $cfg['leonida']
 if (-not $leonida) {
     $built = Join-Path $repo 'target\x86_64-pc-windows-msvc\release\leonida.exe'
     if (-not (Test-Path $built)) { $built = Join-Path $repo 'target\release\leonida.exe' }
     $leonida = if (Test-Path $built) { $built } else { (Get-Command leonida.exe).Source }
 }
+if ($Which) { return (Resolve-Path $leonida).Path }
+$game = $cfg['game']
+if (-not $game) { $game = Read-Host "The title's executable (game_scarlett_master.exe)" }
+if (-not (Test-Path $game)) { throw "the title's executable is not at $game" }
 $out = if ($cfg['out']) { $cfg['out'] } else { Join-Path $PSScriptRoot 'bench-out' }
 
 # The leonidas of that path. One that is there before the bench is somebody's, and the bench could not tell it from its own.

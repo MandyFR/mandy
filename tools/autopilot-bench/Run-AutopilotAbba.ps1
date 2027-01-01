@@ -29,6 +29,9 @@
 # check left out, a warm-up that fails stopping everything. Not here: her gate runs (`game-gate.ps1`) and
 # `d3d12_ab_compare.py`, which this base has not (the bench and its report.txt take their place); a failed run's slot
 # is not run again (-Retry); the memory stops of her gate.
+#
+# No run starts while a leonida.exe of either arm runs, one that could not be stopped or the player's: it ends there, and
+# -Reread has the table of the runs made. Do not start either yourself meanwhile: it would be taken for the run's.
 param(
     [string]$A = '',
     [string]$B = '',
@@ -242,17 +245,26 @@ $before = @{}; foreach ($n in $names + 'LEONIDA_BENCH_LEONIDA', 'LEONIDA_BENCH_O
 $runs = Join-Path $session 'runs.txt'
 '# n arm kind report' | Set-Content $runs -Encoding utf8
 $n = 0
+$bench = Join-Path $PSScriptRoot 'Run-AutopilotBench.ps1'
 try {
+    # Each arm's leonida.exe, from wherever the bench takes it.
+    $paths = foreach ($arm in 'A', 'B') {
+        Set-Env 'LEONIDA_BENCH_LEONIDA' $(if ($exes[$arm]) { $exes[$arm] } else { $before['LEONIDA_BENCH_LEONIDA'] })
+        & $bench -Ini $Ini -Which
+    }
     foreach ($step in $order) {
         $n++
         $arm, $kind = $step
+        # (The bench looks for the one it starts, and does not know the other arm's.)
+        $there = @(Get-Process leonida -ErrorAction SilentlyContinue | Where-Object { $_.Path -in $paths })
+        if ($there.Count) { throw "run $n (arm $arm) does not start: $($there[0].Path) still runs (process $($there.Id -join ', ')), and would be measured beside it. End it first. The runs made are in $session" }
         foreach ($name in $names) { Set-Env $name $(if ($arms[$arm].Contains($name)) { $arms[$arm][$name] } else { $before[$name] }) }
         Set-Env 'LEONIDA_BENCH_LEONIDA' $(if ($exes[$arm]) { $exes[$arm] } else { $before['LEONIDA_BENCH_LEONIDA'] })
         $env:LEONIDA_BENCH_OUT = Join-Path $session ('{0:D2}-{1}' -f $n, $arm)
         "run $n of $($order.Count): arm $arm ($kind)"
         $other = $proofs[$(if ($arm -eq 'A') { 'B' } else { 'A' })]
         if ($other -eq $proofs[$arm]) { $other = '' }
-        $said = & (Join-Path $PSScriptRoot 'Run-AutopilotBench.ps1') -Ini $Ini -Proof $proofs[$arm] -Without $other
+        $said = & $bench -Ini $Ini -Proof $proofs[$arm] -Without $other
         $report = $said | Where-Object { $_ -match '^report: (.*)$' } | Select-Object -Last 1 | ForEach-Object { $_ -replace '^report: ', '' }
         if (-not $report) { $report = '(none)' }
         "$n $arm $kind $report" | Add-Content $runs -Encoding utf8

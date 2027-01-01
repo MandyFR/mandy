@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -158,13 +159,26 @@ PLAYER = """$later = 0
 function Start-Sleep { $global:later += 60; Microsoft.PowerShell.Utility\\Start-Sleep 1 }
 function Get-Date { if ($args) { Microsoft.PowerShell.Utility\\Get-Date @args } else { (Microsoft.PowerShell.Utility\\Get-Date).AddSeconds($later) } }
 function Play { $global:player = Start-Process '$at\\leonida.exe' player -WindowStyle Hidden -PassThru; while (-not (Test-Path '$at\\player.pid')) { [Threading.Thread]::Sleep(50) } }
+function Left($file) { if (Test-Path $file) { Get-Process -Id (Get-Content $file) -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '$at\\*' } } }
 WHEN
 $0
-$run = if (Test-Path '$at\\run.pid') { Get-Process -Id (Get-Content '$at\\run.pid') -ErrorAction SilentlyContinue }
+$run = Left '$at\\run.pid'
 "the player's=[$(-not $player.HasExited)] the bench's=[$(if (Test-Path '$at\\run.pid') { [bool]$run } else { 'never began' })]"
 @($player) + $run | Where-Object { $_ -and -not $_.HasExited } | Microsoft.PowerShell.Management\\Stop-Process -Force"""
 # Windows' own answer where a process cannot be stopped: as it is ending at that very moment (END: it does), or for good.
 NO_STOP = "function Stop-Process { [CmdletBinding()] param([Parameter(ValueFromPipeline)]$InputObject, [switch]$Force) process { END; Write-Error 'Access is denied' } }"
+GOES_ON = NO_STOP.replace("END; ", "") + "; function Wait-Process { }"
+# (The leonida.exe of the other arm, in `b`.)
+OTHER = """
+$other = Left '$at\\b\\run.pid'
+"the other arm's=[$(if (Test-Path '$at\\b\\run.pid') { [bool]$other } else { 'never began' })]"
+$other | Microsoft.PowerShell.Management\\Stop-Process -Force"""
+
+
+def two_stand_ins(at: Path):
+    stand_in(at)
+    (at / "b").mkdir()
+    shutil.copy(at / "leonida.exe", at / "b")
 
 
 # What the shell had before, and what it has after ($0: the script). A name it did not have is not there, not even empty.
@@ -203,7 +217,9 @@ CASES = {
     # (Between the bench's look and its own start, as it copies the mod.)
     "player begins": lambda: Run(BENCH, "good", before=stand_in, shell=PLAYER.replace("WHEN", "function Copy-Item { Play; Microsoft.PowerShell.Management\\Copy-Item @args }")),
     "bench's ends by itself": lambda: Run(BENCH, "good", before=stand_in, shell=PLAYER.replace("WHEN", NO_STOP.replace("END", "$InputObject.Kill(); $InputObject.WaitForExit()"))),
-    "bench's goes on": lambda: Run(BENCH, "good", before=stand_in, shell=PLAYER.replace("WHEN", NO_STOP.replace("END; ", "") + "; function Wait-Process { }")),
+    "bench's goes on": lambda: Run(BENCH, "good", before=stand_in, shell=PLAYER.replace("WHEN", GOES_ON)),
+    # (Arm A's is the one of bench.ini.)
+    "abba beside the other arm's": lambda: Run(ABBA, "good", "-LeonidaB", "$at/b/leonida.exe", "-Warmup", "0", before=two_stand_ins, shell=PLAYER.replace("WHEN", GOES_ON) + OTHER),
     "usual no folder": lambda: Run(BENCH, "good", data=None),
     "usual unmarked folder": lambda: Run(BENCH, "good", marked=False),
     "usual": lambda: Run(BENCH, "good", shell=FRENCH),
@@ -334,6 +350,13 @@ class AutopilotBench(unittest.TestCase):
             self.assertIn("no window between", goes_on.text("report.txt"))
             self.assertRegex(goes_on.said, r"still runs \(process \d+\)")
         self.assertNotIn("still runs", self.runs["player begins"].said)
+
+    def test_an_abba_starts_no_run_beside_the_other_arm_s_leonida(self):
+        run = self.runs["abba beside the other arm's"]
+        self.assertIn("the bench's=[True]", run.said)
+        self.assertIn("the other arm's=[never began]", run.said)
+        self.assertRegex(run.said, r"run 2 \(arm B\) does not start: .*leonida\.exe still runs \(process \d+\)")
+        self.assertEqual(len(list(run.out.glob("0*"))), 1)
 
     def test_a_shell_has_its_variables_back(self):
         for name in ("native shell", "native shell no start", "abba native shell"):
