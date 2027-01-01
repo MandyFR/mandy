@@ -766,10 +766,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
             float lSR = lm2(ex2, sdR);
             float lB = lm2(ex2, g820);
             float lSB = lm2(ex2, sdB);
-            float lMB = lm2(ex2, mB);
+            float lumB_M = lm2(ex2, mB);
             float y0 = mad(LUM_B, lB, mad(LUM_R, lR, LUM_G * lG));
             float y1 = mad(LUM_B, lSB, mad(LUM_R, lSR, LUM_G * lSG));
-            float y2 = mad(LUM_B, lMB, mad(LUM_R, lMR, LUM_G * lMG));
+            float y2 = mad(LUM_B, lumB_M, mad(LUM_R, lMR, LUM_G * lMG));
             float cR = clamp(g822, mad(nR, ic, -sdR), mad(nR, ic, sdR));
             float cG = clamp(g821, mad(nG, ic, -sdG), mad(nG, ic, sdG));
             float cB = clamp(g820, mad(nB, ic, -sdB), mad(nB, ic, sdB));
