@@ -7,6 +7,7 @@
 //! LEONIDA_NATIVE_ALIKE=<hash>[,...]     only these
 //! LEONIDA_NATIVE_ALIKE_CODE=<folder>    <hash>.<stage>.dxil from there in the place of ours, if it is there
 //! LEONIDA_NATIVE_ALIKE_RECIPES=<folder> the recipes from there
+//! LEONIDA_NATIVE_ALIKE_WORDS=<folder>   what is not the same goes there, <recipe>-<round>-<what>.a and .b, word by word as it was read
 //! ```
 //!
 //! What a program binds is what its binding data in the pack says; the root signature is the renderer's own ([`rootsig::build`]). What lies there says
@@ -886,6 +887,7 @@ fn the_card_makes_the_same_of_both() {
     let from = |name: &str| std::env::var_os(name).map(PathBuf::from);
     let recipes = from("LEONIDA_NATIVE_ALIKE_RECIPES").unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src/render/shorter/alike")));
     let folder = from("LEONIDA_NATIVE_ALIKE_CODE");
+    let words = from("LEONIDA_NATIVE_ALIKE_WORDS");
     let only: Option<Vec<u64>> = std::env::var("LEONIDA_NATIVE_ALIKE").ok().map(|v| v.split(',').map(|h| u64::from_str_radix(h.trim(), 16).unwrap()).collect());
     let mut files: Vec<PathBuf> = std::fs::read_dir(&recipes).unwrap().map(|f| f.unwrap().path()).filter(|f| f.extension().is_some_and(|e| e == "txt")).collect();
     files.sort();
@@ -921,6 +923,11 @@ fn the_card_makes_the_same_of_both() {
                     let touched = a.iter().zip(&before).filter(|(a, b)| a != b).count();
                     let kinds = a.iter().collect::<std::collections::HashSet<_>>().len();
                     let said = if thing.exact { other_bits(a, b) } else { apart(a, b) };
+                    if let (Some(to), true) = (&words, said.is_some()) {
+                        for (end, words) in [("a", a), ("b", b)] {
+                            std::fs::write(to.join(format!("{named}-{round}-{what}.{end}")), words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+                        }
+                    }
                     if round == 0 || said.is_some() {
                         let (kept, worst) = apart_when_kept(a, b);
                         println!("  round {round} {what}: {touched} of {} words written, {kinds} values; {}", a.len(), said.map_or("the same".to_owned(), |(n, far, first)| format!("{n} OTHERS, {kept} of them more than a step of a half float{}, up to {far} apart, first at {first}: {:08x} and {:08x} ({} and {})", worst.map_or(String::new(), |w| format!(" (the worst {} and {})", f32::from_bits(a[w]), f32::from_bits(b[w]))), a[first], b[first], f32::from_bits(a[first]), f32::from_bits(b[first]))));

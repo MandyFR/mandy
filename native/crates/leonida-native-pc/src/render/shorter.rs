@@ -23,6 +23,9 @@
 //! Two come out the same but where the pack's own cannot be held to its last bit. 7ddd1b51, -74 %: with a ball of fog bent by 0.00001 two cells of 786432,
 //! within 0.07 % of its edge, went the other way. 8cb27ccf, -33 %: a light without end gives no number in the pack's own, and counts for nothing in ours,
 //! as by the title's rule.
+//! The sun's shadow in the tiles that are lit in part (be6ce5d8), -77 %, is the title's arithmetic where the pack's own is not: beside a pack made without fast
+//! floats (`LEONIDA_NATIVE_FAST_FP=0`) every word is the same. Beside the usual one 1 to 3 % of the words end on other last bits, and up to 21 pixels of 131072
+//! differ by more than a step of a half float.
 //! A sixth (940c2635, the light from the probes for what light goes through) has the values of the game's own arithmetic too, for 7 to 12 % less where
 //! surfaces are large and nothing less where every pixel is another one.
 //! A seventh (34fb51b8, the light that bounces) is the pack's own source as it is now, for packs made before it: it reads the light round a point four
