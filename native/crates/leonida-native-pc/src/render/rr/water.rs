@@ -85,7 +85,7 @@ pub(super) fn look(told: &Told, render: [u32; 2], now: u64) -> Result<Option<Sea
     if surface.view_format(28, false, 0) != Some(28) || deep.view_format(41, false, 0) != Some(41) || far.view_format(34, false, 0) != Some(34) {
         return Err(format!("water is of other formats ({}, {} and {})", surface.format, deep.format, far.format));
     }
-    let whose = told.whose_water.as_ref().filter(|(frame, _)| now.abs_diff(*frame) <= FRESH).and_then(|(_, w)| w.upgrade());
+    let whose = told.whose_water.as_ref().filter(|(frame, _)| now.abs_diff(*frame) <= FRESH).and_then(|(_, w)| Tex::still(w));
     let whose = whose.filter(|w| size(w) == size(&far) && w.view_format(42, false, 0) == Some(42));
     Ok(Some(Sea { textures: [surface, deep, far], whose, rougher: w.rougher }))
 }
