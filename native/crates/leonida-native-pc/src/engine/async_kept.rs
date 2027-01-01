@@ -10,6 +10,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 use super::threads::BUILT;
 
@@ -29,9 +30,9 @@ const ASKS: usize = 0x522_DDA0;
 /// In a context: the other context of its thread. What hands one to its queue hands that one over too, so a lent one is tied to its borrower's.
 const OTHER: usize = 0x12188;
 /// The tracks there are, less the render thread's two.
-const TRACKS: usize = 10;
+pub(super) const TRACKS: usize = 10;
 
-/// Whether the contexts are lent: asked for, and all of it is in place.
+/// Whether the contexts are lent: asked for, and all of it is in place. Does not change once title code runs.
 static ON: AtomicBool = AtomicBool::new(false);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static MADE: AtomicUsize = AtomicUsize::new(0);
@@ -55,7 +56,7 @@ static NUMBERS: AtomicU32 = AtomicU32::new(0x1000);
 const MADE_FOR: [usize; 2] = [0x75E_7EC0, 0x75E_7F20];
 static KEEPS: Mutex<BTreeMap<usize, [usize; 2]>> = Mutex::new(BTreeMap::new());
 /// The jobs for the compute queue that may be ahead of their turn at once: with the others that may, they leave tracks for those that keep it.
-const MOST_AHEAD: usize = 2;
+pub(super) const MOST_AHEAD: usize = 2;
 /// How many jobs for the compute queue, not done yet, went ahead of their turn.
 static AHEAD: AtomicUsize = AtomicUsize::new(0);
 /// The kinds that in none of very many runs asked whether the queue is on. All others are lent a context, also those that asked and recorded nothing
@@ -93,9 +94,13 @@ fn callee(at: (usize, [u8; 5])) -> usize {
 }
 
 extern "system" fn make(what: usize) -> usize {
-    let nth = MADE.fetch_add(1, Ordering::Relaxed);
     // SAFETY: what the title's call named.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(callee(MAKE)) };
+    // (Not all of it was placed: the title keeps its own threads, with what is theirs.)
+    if !ON.load(Ordering::Relaxed) {
+        return original(what);
+    }
+    let nth = MADE.fetch_add(1, Ordering::Relaxed);
     let pool = || POOL.0.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: what it is made of has the thread's first context at 8; the title takes and gives these bits with atomic instructions as well.
     let track = |context: usize| unsafe { ((context + TRACK) as *mut i32).replace(-1) };
@@ -151,11 +156,22 @@ pub(super) fn taken(kind: u32, ahead: bool) {
     TOOK.set(number);
 }
 
-/// Waits for the turn of the job `number` and gives it a track, and with `wants` a context and a track for that.
-fn lend(number: Option<u64>, wants: bool) -> (i32, usize, i32) {
+/// Waits for the turn of the job `number`, of this kind, and gives it a track, and with `wants` a context and a track for that. A wait that is as long as
+/// none should be is told of once: where it stands says why a game stands still.
+fn lend(number: Option<u64>, kind: u32, wants: bool) -> (i32, usize, i32) {
+    let mut said = false;
     let mut pool = POOL.0.lock().unwrap_or_else(|e| e.into_inner());
     while number.is_some_and(|n| n != pool.turn) || pool.tracks.len() < 1 + usize::from(wants) || (wants && pool.contexts.is_empty()) {
-        pool = POOL.1.wait(pool).unwrap_or_else(|e| e.into_inner());
+        let (now, waited) = POOL.1.wait_timeout(pool, Duration::from_secs(2)).unwrap_or_else(|e| e.into_inner());
+        pool = now;
+        if waited.timed_out() && !std::mem::replace(&mut said, true) {
+            let (turn, tracks, contexts) = (pool.turn, pool.tracks.len(), pool.contexts.len());
+            tracing::warn!(
+                "async compute: job {number:?} of phase {kind} waits for more than 2 s, with a context: {wants}. It is the turn of {turn}; there are {tracks} tracks and \
+                 {contexts} contexts, and {} jobs went ahead",
+                AHEAD.load(Ordering::Relaxed)
+            );
+        }
     }
     pool.turn += u64::from(number.is_some());
     let first = pool.tracks.pop().unwrap_or(-1);
@@ -218,10 +234,15 @@ unsafe fn tie(context: usize, other: usize) {
 
 extern "system" fn run(task: usize, first: usize, own: usize) {
     static SEEN: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    // SAFETY: what the title's call named, with what it was given or another of the same kind for the second context.
+    let original: extern "system" fn(usize, usize, usize) = unsafe { std::mem::transmute(callee(RUN)) };
+    if !ON.load(Ordering::Relaxed) {
+        return original(task, first, own);
+    }
     // SAFETY: a task of the title's: its phase, whose kind is at 0x1C.
     let kind = unsafe { *((*(task as *const usize) + 0x1C) as *const u32) };
     let took = TOOK.take();
-    let given = lend(took.map(|t| t.0), needs(kind) && own != 0);
+    let given = lend(took.map(|t| t.0), kind, needs(kind) && own != 0);
     let lent = given.1 != 0;
     let second = if lent { given.1 } else { own };
     // SAFETY: this thread's own first context, and the one it was just lent: no other thread has them.
@@ -241,8 +262,6 @@ extern "system" fn run(task: usize, first: usize, own: usize) {
     if first_time(&SEEN, kind) {
         tracing::info!("async compute: phase {kind} begins {} a context for it", if lent { "with" } else { "without" });
     }
-    // SAFETY: what the title's call named, with what it was given or another of the same kind for the second context.
-    let original: extern "system" fn(usize, usize, usize) = unsafe { std::mem::transmute(callee(RUN)) };
     original(task, first, second);
     NOW.set((u32::MAX, true));
     // SAFETY: as before the call.
@@ -304,7 +323,7 @@ mod tests {
                 let order = &order;
                 s.spawn(move || {
                     // (The middle one records nothing for the compute queue, and still has its turn.)
-                    let given = super::lend(Some(n), n != 1);
+                    let given = super::lend(Some(n), 41, n != 1);
                     order.lock().unwrap().push((n, given.1, given.2 >= 0));
                     super::give_back(given);
                 });

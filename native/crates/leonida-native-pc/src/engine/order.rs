@@ -715,6 +715,17 @@ mod tests {
         (threads.iter().map(|t| t.0).max().unwrap(), first)
     }
 
+    /// Each job that went ahead has a track, those with a context for the compute queue one more, and whoever has the turn wants two: if there were fewer, all would stand.
+    #[test]
+    fn the_jobs_ahead_leave_what_the_one_whose_turn_it_is_wants() {
+        use crate::engine::async_kept::{MOST_AHEAD, TRACKS};
+        for threads in crate::engine::threads::BUILT as u32 + 1..=8 {
+            let most = (0..).find(|&ahead| may(ahead, threads, true) == May::None).unwrap() as usize;
+            assert!(most + MOST_AHEAD.min(most) + 2 <= TRACKS, "{threads} threads: {most} ahead");
+        }
+        assert!(MOST_AHEAD < crate::engine::threads::BUILT);
+    }
+
     #[test]
     fn the_lighting_no_longer_ends_the_frame() {
         // The city as measured (tenths of a millisecond), in the ring's order: the lighting (98) and the water (65), which can begin after 2.7 ms.
