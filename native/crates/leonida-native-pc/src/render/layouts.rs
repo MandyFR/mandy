@@ -441,6 +441,9 @@ pub(crate) struct Tracker {
     pending: Pending,
     /// What was written before must be seen by what comes.
     memory: bool,
+    /// Only we asked for that ([`Self::memory_for_us`]), and whether such a wait went into the list ([`Self::was_alone`]).
+    ours: bool,
+    alone: bool,
     /// Scratch lists of barriers, kept between emits.
     before: Vec<D3D12_TEXTURE_BARRIER>,
     after: Vec<D3D12_TEXTURE_BARRIER>,
@@ -515,6 +518,18 @@ impl Tracker {
     /// What was written before is seen by what comes.
     pub(crate) fn memory(&mut self) {
         self.memory = true;
+        self.ours = false;
+    }
+
+    /// The same for work of our own. Where the engine asks as well, before or behind this, it is one wait and the engine's.
+    pub(crate) fn memory_for_us(&mut self) {
+        self.ours |= !self.memory;
+        self.memory = true;
+    }
+
+    /// Whether a wait went into the list that only we had asked for. It is said once.
+    pub(crate) fn was_alone(&mut self) -> bool {
+        std::mem::take(&mut self.alone)
     }
 
     /// The next draw's targets. (Told again for every draw: nothing to do as long as they are the same and nothing moved them.)
@@ -611,6 +626,7 @@ impl Tracker {
     /// A list begins: what the engine said of textures in this segment holds for it too.
     pub(crate) fn enter(&mut self) {
         self.memory = true;
+        self.ours = false;
         self.settled = false;
         debug_assert!(self.pending.changes.is_empty());
         // Each state owns a distinct live resource (Textures::make), visited once per list boundary.
@@ -630,6 +646,7 @@ impl Tracker {
         self.bound.clear();
         self.settled = false;
         self.memory = true;
+        self.ours = false;
         let mut pending = self.pending.disjoint();
         for state in self.states.values_mut() {
             let whole = Range::whole(&state.tex);
@@ -724,6 +741,7 @@ impl Tracker {
 
     /// Puts the barriers that wait into the list.
     pub(crate) fn emit(&mut self, list: &ID3D12GraphicsCommandList7) {
+        self.alone |= std::mem::take(&mut self.ours);
         if settles() {
             self.settle();
         }
