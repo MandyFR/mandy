@@ -575,3 +575,15 @@ fn webs_that_do_not_all_get_a_pair_keep_none() {
     // (53 even codes named, and each web's six sites alone)
     assert_eq!(instructions(&short, "s_mov_b32").len(), 53 + 2 * 6);
 }
+
+#[test]
+fn the_switches_of_the_branches_come_back_behind_a_panic() {
+    use crate::switched::assert_comes_back;
+    assert_comes_back("gone", &super::GONE, |f| super::with_gone(true, f));
+    assert_comes_back("stall guard", &super::STALL_GUARD_OFF, |f| { super::without_stall_guard(f); });
+    // (What a program says inside is handed on, and is not there for the one behind it.)
+    super::STILL_WIDE.set(true);
+    assert_comes_back("still wide", &super::STILL_WIDE, |f| { super::without_stall_guard(f); });
+    assert!(super::without_stall_guard(super::note_still_wide).1 && !super::without_stall_guard(|| ()).1 && super::STILL_WIDE.get());
+    super::STILL_WIDE.set(false);
+}

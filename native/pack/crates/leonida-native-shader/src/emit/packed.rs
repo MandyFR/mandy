@@ -30,10 +30,7 @@ thread_local! {
 
 /// Runs `f` with this thread's mesh and pixel programs in the packed form.
 pub fn with<T>(f: impl FnOnce() -> T) -> T {
-    let before = ON.replace(true);
-    let out = f();
-    ON.set(before);
-    out
+    crate::switched::with(&ON, true, f)
 }
 
 /// By the first row of a packed parameter: its element's place in the signature, and its dwords.
