@@ -608,7 +608,7 @@ impl Renderer {
         rr::frame();
         // (Whether it counts or not. A card that is lost before two more frames end does not come here: `hits::told` is for its report.)
         self.hits.frame();
-        self.unusual.lock().unwrap_or_else(|e| e.into_inner()).frame(Instant::now(), || self.totals());
+        self.unusual.lock().unwrap_or_else(|e| e.into_inner()).frame(Instant::now(), self.totals());
         // (This too: what comes for a loading screen is to be seen, though a list stays open behind it. It looks for itself which heap lists have.)
         self.views.turn_heaps();
         if !self.ends.frame(Instant::now(), |when| self.lists.through(when)) {
