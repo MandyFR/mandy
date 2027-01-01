@@ -21,7 +21,7 @@
 //! (+0x5248f91, and there as well with none left in one of two small pools of other models: `crowd_room.rs` looks at all there are). Another port tells of a
 //! player's game (16 GB of memory, a card with 8) that ended there after an hour and 24 minutes; no report of ours is known to. The log says how many are in
 //! use and the most there were, and the same of the table in which each model has a place. In 70 minutes in 25 places it was at most 45,044 here and 48,969
-//! of 60,000 there: more places here would need as many more there. (origin: NOTICE.md)
+//! of 60,000 there, and in 13 players' games of 2.2.7 at most 51,409 and 55,336: more places here would need as many more there. (origin: NOTICE.md)
 //!
 //! `LEONIDA_NATIVE_OBJECT_ROOM=0`: the engine's own numbers. (The third pool's own only with `LEONIDA_CROWD_ROOM=0` too, for `crowd_room.rs` says 1,100
 //! as well where it is asked.)
