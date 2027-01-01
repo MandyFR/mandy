@@ -767,6 +767,12 @@ pub fn joins_additions(hash: u64) -> bool {
 /// The program that sorts the rays of the indirect light by their ways ([`joins_additions`]).
 const BINNED_RAYS: u64 = 0xcb6a_dcc6_da26_13ff;
 
+/// On RX 6000 cards: the program that cuts out the projected decals, whose places in the heap are said to differ between the lanes and keep saying so
+/// through every clean-up (`shader.rs`, `places_differ`). The other one of which that is said opens no place there in its finished form.
+pub fn says_its_places_apart(hash: u64) -> bool {
+    radeon() == Some(Radeon::Rdna2) && hash == shader::DECALS_CUT
+}
+
 /// `LEONIDA_NATIVE_SHADER_WHOLE_WAVES` (on; `0` off, [`on_by_default`]): on AMD's cards from the RX 9000 on (and under Wine those of the kind
 /// `amd-64-later`) the compute programs [`WHOLE_WAVE_PROGRAMS`], whose lanes never meet, ask for waves of 64 lanes and do not leave the width to the
 /// driver. The same threads run the same code. In [`crate::SWITCHES`]. (Origin: NOTICE.md.)

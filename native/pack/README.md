@@ -182,7 +182,8 @@ for AMD's cards (`emit::set_radeon`, all of it an earlier port's, see `NOTICE.md
   write is thrown away;
 * what the threads of a group hand each other through a view behind a barrier is coherent for the whole card;
 * `3e28ebd6128bd351` says of its places that they differ between lanes, on RX 6000 cards; and since version 3.1 of the packs,
-  which AMD's cards alone have, `3e7c51f5a390d0f0` too, the light around, in which an RX 6800 XT was lost (`LEONIDA_NATIVE_SHADER_LIGHT_APART=0`: as before);
+  which AMD's cards alone have, `3e7c51f5a390d0f0` too, the light around, in which an RX 6800 XT was lost (`LEONIDA_NATIVE_SHADER_LIGHT_APART=0`: as before).
+  Every clean-up leaves that word where it stands, also at places the code shows to be one: one of them (`fold_uniform_wave_reads`) took it from four of the first one's nine;
 * since version 3.1 64-bit whole numbers are compared by their dwords, on all of them: AMD's compiler gets the order wrong where both sides have a dword
   alike (`LEONIDA_NATIVE_SHADER_DWORD_COMPARES=0`: as before);
 * since version 5 a compute program that goes on with a descriptor of either side of a branch lets each lane go its own way there, and the handle says that

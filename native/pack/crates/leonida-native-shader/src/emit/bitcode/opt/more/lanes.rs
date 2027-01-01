@@ -368,7 +368,8 @@ impl Module {
     pub(super) fn fold_uniform_wave_reads(&mut self) -> bool {
         let uni = self.wave_uniform_set();
         let places = self.places();
-        let mut keep_nu = vec![false; self.insts.len()];
+        // (What is said of such a program is said for the driver, whatever its code says.)
+        let mut keep_nu = vec![crate::emit::shader::places_differ(crate::emit::by_hash::current_hash()); self.insts.len()];
         for blk in &self.blocks {
             for &id in &blk.body {
                 if let Op::Call(f, args) = &self.insts[id as usize].op
