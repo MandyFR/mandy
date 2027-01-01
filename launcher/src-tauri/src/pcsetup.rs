@@ -720,13 +720,20 @@ fn check_game_files(game_dir: &Path, advanced: &str) -> Check {
     check.facts(Some(measured), expected)
 }
 
-/// The drive the game's folder is on (`drive.rs`); no row where it does not say what it is. A player's hard disk took two
-/// seconds and more for what the SSDs of 48 others had in a few thousandths of one, and the textures were blurred.
+/// The drive the game's folder is on (`drive.rs`); no row where it does not say what it is. One player's took two seconds
+/// and more for what those of 48 others had in a few thousandths of one, and the textures were blurred.
 fn check_drive(kind: Option<crate::drive::Kind>) -> Option<Check> {
     use crate::drive::Kind;
     let title = "Drive of the game";
     Some(match kind? {
         Kind::Ssd => Check::new("drive", title, Status::Ok, "On an SSD.").facts(Some(fact("SSD", [])), fact("SSD", [])),
+        Kind::Usb => Check::new(
+            "drive",
+            title,
+            Status::Info,
+            "On a USB drive: many are too slow for this game, and textures then stay blurred or roads are missing. If you see that, move the game's folder to an SSD inside the PC, then choose it in Settings → Game & Paths.",
+        )
+        .facts(Some(fact("USB drive", [])), fact("SSD", [])),
         Kind::HardDisk => Check::new(
             "drive",
             title,
@@ -2554,6 +2561,7 @@ mod tests {
         use crate::drive::Kind;
         assert!(check_drive(None).is_none());
         assert_eq!(check_drive(Some(Kind::Ssd)).unwrap().status, Status::Ok);
+        assert_eq!(check_drive(Some(Kind::Usb)).unwrap().status, Status::Info, "some are fast");
         let slow = check_drive(Some(Kind::HardDisk)).unwrap();
         assert!(slow.status == Status::Warn && slow.fix.is_none() && slow.measured == Some(fact("Hard disk", [])), "{slow:?}");
     }
