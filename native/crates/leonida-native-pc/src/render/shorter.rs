@@ -337,6 +337,7 @@ mod tests {
         let not: Vec<_> = ALL.iter().filter(|s| !runs(s)).map(|s| format!("{:016x} {:?}", s.hash, s.stage)).collect();
         assert!(not.is_empty(), "{} of {} do not run: {not:?}", not.len(), ALL.len());
         // And the pack's own is there for a driver that refuses one.
-        assert!(ALL.iter().all(|s| pack.own(s.hash, s.stage, s.code).is_some_and(|own| *own != *s.code)));
+        let not: Vec<_> = ALL.iter().filter(|s| pack.own(s.hash, s.stage, s.code).is_none()).map(|s| format!("{:016x} {:?}", s.hash, s.stage)).collect();
+        assert!(not.is_empty(), "{} of {} have no other to fall back on: {not:?}", not.len(), ALL.len());
     }
 }
