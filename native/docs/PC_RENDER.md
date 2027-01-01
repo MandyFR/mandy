@@ -760,7 +760,9 @@ through with every list begun before it was left (`render/left.rs`), which is as
 upscaler or begins the next: that is when a full card needs it. The log says of each how many ms later that was. If a list was begun and
 does not end, it goes after ten seconds and a hundred frames of the engine's all the same, as in `ends.rs`, and the log warns that a list
 was still open. XeSS's contexts stay five seconds besides: the library works on the card by itself as it makes one, and does not say until
-when. `clean.rs`, `smooth/`, `sparkles.rs`, `neural.rs` and `rr/energy.rs` look at theirs only when they record again: until then they stay.
+when. So do the copies frame generation reads, on other queues too, and what neural rendering had. `clean.rs`, `smooth/`, `sparkles.rs` and `neural.rs`
+wait for the card the same way, but look at theirs only when they record again: until then they stay. (Those, `generate.rs` and `rr/energy.rs` went by the
+clock alone once, five seconds after another size of the picture: a frame that stood still for longer, its list not yet sent, read what was gone.)
 
 Both lines stand in the log once more at each moment of a start: when the device is just made, when the first pipelines that were asked for are there, when the
 world is up, and when the card is over its budget for the first time (what Windows gives the game, or the player's limit). So it also says when the rest came.

@@ -157,6 +157,25 @@ mod tests {
         }
     }
 
+    /// Eight of them went five seconds after another size of the picture, whether or not the card was through with them: a frame that stood still for
+    /// longer, its list not yet sent, read what was no longer there.
+    #[test]
+    fn nobody_gives_textures_back_by_the_clock_alone() {
+        for (name, text) in [
+            ("clean.rs", include_str!("clean.rs")),
+            ("generate.rs", include_str!("generate.rs")),
+            ("neural.rs", include_str!("neural.rs")),
+            ("rr/energy.rs", include_str!("rr/energy.rs")),
+            ("smooth/fog.rs", include_str!("smooth/fog.rs")),
+            ("smooth/panes.rs", include_str!("smooth/panes.rs")),
+            ("smooth/water.rs", include_str!("smooth/water.rs")),
+            ("sparkles.rs", include_str!("sparkles.rs")),
+        ] {
+            assert!(!text.contains("(since, _)| since.elapsed()"), "{name}");
+            assert!(text.contains(".put("), "{name}");
+        }
+    }
+
     #[test]
     fn what_a_library_may_still_work_on_by_itself_stays_by_the_clock_as_well() {
         let left = Left::of_its_own_work("a test");
