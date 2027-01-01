@@ -330,6 +330,10 @@ pub fn load(path: PathBuf, mandys: &[(&'static str, &'static str)], turns_off: i
         crate::render::watch_the_card();
         tracing::info!("the card was lost lately: this start alone writes down what it is at, and the card needs about a fifth longer for a frame; the next one is as fast as ever (LEONIDA_NATIVE_D3D12_DRED=0: not)");
     }
+    if by_engine(&path).exists() {
+        crate::render::lost_to_a_guest();
+        tracing::info!("the card was lost once as somebody drew over the picture: with generated pictures the window's buffers stay on the engine's queue (without {} no more)", by_engine(&path).display());
+    }
     let set = opts.iter().filter(|o| o.value().is_some());
     let (later, now): (Vec<_>, Vec<_>) = set.partition(|o| idle(o.def));
     let [now, later] = [now, later].map(|some| some.into_iter().filter_map(|o| Some((o.def.key, o.text(o.value()?)))).collect::<Vec<_>>());
@@ -402,6 +406,21 @@ pub(crate) fn watch_next_start() {
     let Some(path) = STATE.try_lock().ok().and_then(|s| s.as_ref().map(|s| watch(&s.path))) else { return };
     if let Err(e) = std::fs::write(&path, "1") {
         tracing::warn!("settings: the next start does not know that the card was lost: {e}");
+    }
+}
+
+/// Beside the settings: the window's buffers stay on the engine's queue (`render::guests`).
+fn by_engine(path: &Path) -> PathBuf {
+    path.with_file_name("window-by-engine.txt")
+}
+
+/// The card's device is gone because somebody drew into the window's buffers by another queue than theirs. Every start from the next one on has them on
+/// the engine's, for who did it once does it again. (The program ends now.)
+pub(crate) fn window_by_engine() {
+    let Some(path) = STATE.try_lock().ok().and_then(|s| s.as_ref().map(|s| by_engine(&s.path))) else { return };
+    match std::fs::write(&path, "1") {
+        Ok(()) => tracing::warn!("settings: the card was lost as somebody drew over the picture, as a mod's menu does: from the next start on the window is ready for that"),
+        Err(e) => tracing::warn!("settings: the next start does not know that somebody draws over the picture: {e}"),
     }
 }
 
@@ -1796,6 +1815,14 @@ mod tests {
         std::fs::write(watch(&path), "what").unwrap();
         assert!(!watched_start(&path));
         std::fs::remove_dir_all(&at).unwrap();
+    }
+
+    #[test]
+    fn what_stands_beside_the_settings_has_a_name_of_its_own() {
+        let path = Path::new("a").join("settings.ini");
+        let beside = [by_engine(&path), watch(&path), loss(&path)];
+        assert!(beside.iter().all(|p| p.parent() == path.parent() && *p != path));
+        assert!(beside[0] != beside[1] && beside[1] != beside[2] && beside[0] != beside[2]);
     }
 
     #[test]

@@ -75,6 +75,8 @@ pub(super) enum Row {
     /// What a session shows over the game (`crate::online_hud`): the names over the players, the
     /// card that lists them, the messages.
     Names,
+    /// Whether the friends stand on the minimap, the map and the compass.
+    Marks,
     /// When a friend has the title's own pin on the picture, seen through everything.
     Pin,
     Card,
@@ -105,7 +107,7 @@ impl Row {
     /// What a switch is until the player says otherwise; none for one a session sets as it begins.
     pub(super) fn default_on(self) -> Option<bool> {
         match self {
-            Row::Share | Row::Streets | Row::World | Row::Names | Row::Card | Row::Messages => Some(true),
+            Row::Share | Row::Streets | Row::World | Row::Names | Row::Marks | Row::Card | Row::Messages => Some(true),
             Row::OpenPort | Row::Shoot | Row::Stars => Some(false),
             _ => None,
         }
@@ -301,7 +303,7 @@ fn rows(now: &Now, place: &Place) -> Vec<Row> {
         } else {
             out.push(Row::Share);
         }
-        out.extend([Row::Names, Row::Pin, Row::Card, Row::Messages]);
+        out.extend([Row::Names, Row::Marks, Row::Pin, Row::Card, Row::Messages]);
     }
     out
 }
@@ -638,6 +640,7 @@ fn key(row: Row) -> &'static str {
         Row::Leave => "leave",
         Row::Untouched => "untouched",
         Row::Names => "names",
+        Row::Marks => "marks",
         Row::Pin => "pin",
         Row::Card => "card",
         Row::Messages => "messages",
@@ -771,6 +774,7 @@ pub(super) fn switch(s: &State, row: Row) -> bool {
         Row::Streets => if is.on { is.streets } else { c.streets },
         Row::World => if is.on { is.world } else { c.world },
         Row::Names => c.screen.names,
+        Row::Marks => c.marks,
         Row::Card => c.screen.card,
         Row::Messages => c.screen.messages,
         Row::Shoot if is.on => is.shooting,
@@ -790,6 +794,7 @@ pub(super) fn set_switch(s: &mut State, row: Row, on: bool) {
         }
         Row::Stars | Row::Streets | Row::World => make_everybodys(&mut to, row, on),
         Row::Names => to.screen.names = on,
+        Row::Marks => to.marks = on,
         Row::Card => to.screen.card = on,
         Row::Messages => to.screen.messages = on,
         Row::Shoot => {
@@ -1364,6 +1369,8 @@ struct Config {
     world: bool,
     /// `names`, `card`, `messages`: what a session shows over the game. On unless the file says `0`.
     screen: online_hud::Screen,
+    /// `marks`: whether the friends stand on the maps and the compass. On unless the file says `0`.
+    marks: bool,
     /// `pin`: when a friend has a pin on the picture; `0` never, `1` when far, `2` always.
     pin: FriendPin,
 }
@@ -1388,6 +1395,7 @@ fn parse(text: &str) -> Config {
         streets: true,
         world: true,
         screen: online_hud::Screen::default(),
+        marks: true,
         pin: FriendPin::default(),
     };
     for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
@@ -1411,6 +1419,7 @@ fn parse(text: &str) -> Config {
             "names" => c.screen.names = value.trim() != "0",
             "card" => c.screen.card = value.trim() != "0",
             "messages" => c.screen.messages = value.trim() != "0",
+            "marks" => c.marks = value.trim() != "0",
             "pin" => {
                 let read = value.trim().parse::<usize>().ok().and_then(|n| FriendPin::ALL.get(n));
                 c.pin = read.copied().unwrap_or_default();
@@ -1428,6 +1437,7 @@ fn config(settings: &Path) -> Config {
     let read = || {
         let c = parse(&std::fs::read_to_string(settings.with_file_name("online.ini")).unwrap_or_default());
         online_hud::set_screen(c.screen);
+        online::set_friends_marked(c.marks);
         online::set_friend_pin(c.pin);
         c
     };
@@ -1437,6 +1447,7 @@ fn config(settings: &Path) -> Config {
 fn set_config(settings: &Path, to: Config) -> std::io::Result<()> {
     let text = written(&to);
     online_hud::set_screen(to.screen);
+    online::set_friends_marked(to.marks);
     online::set_friend_pin(to.pin);
     *lock(&CONFIG) = Some(to);
     super::save(&settings.with_file_name("online.ini"), &text)
@@ -1445,7 +1456,7 @@ fn set_config(settings: &Path, to: Config) -> std::io::Result<()> {
 fn written(c: &Config) -> String {
     format!(
         "name = {}\nport = {}\nupnp = {}\nplayers = {}\nshare = {}\nstars = {}\ntraffic = {}\nworld = {}\n\
-         names = {}\ncard = {}\nmessages = {}\npin = {}\n",
+         names = {}\ncard = {}\nmessages = {}\nmarks = {}\npin = {}\n",
         c.name,
         c.port,
         u8::from(c.open_port),
@@ -1457,6 +1468,7 @@ fn written(c: &Config) -> String {
         u8::from(c.screen.names),
         u8::from(c.screen.card),
         u8::from(c.screen.messages),
+        u8::from(c.marks),
         c.pin as u8,
     )
 }
@@ -1662,6 +1674,7 @@ pub(super) mod tests {
             streets: true,
             world: true,
             screen: online_hud::Screen::default(),
+            marks: true,
             pin: FriendPin::Never,
         };
         assert_eq!(parse(""), c("Player", online::PORT));
@@ -1709,8 +1722,9 @@ pub(super) mod tests {
         for text in ["", "pin = 0", "pin = 3", "pin = x", "pin = -1"] {
             assert_eq!(pin(text), FriendPin::Never, "{text}");
         }
+        assert!(parse("").marks && parse("marks = 1").marks && !parse("marks = 0").marks, "friends are on the maps unless the file says not");
         let hosts = "stars = 1\ntraffic = 0\nworld = 0";
-        for text in ["", "pin = 1", "pin = 2\nnames = 0", "names = 0", "share = 0", hosts, "card = 0\nupnp = 1\nplayers = 3", "messages = 0\nname = Dave\nport = 9000"] {
+        for text in ["", "pin = 1", "pin = 2\nnames = 0", "names = 0", "marks = 0\npin = 1", "share = 0", hosts, "card = 0\nupnp = 1\nplayers = 3", "messages = 0\nname = Dave\nport = 9000"] {
             let c = parse(text);
             assert_eq!(parse(&written(&c)), c, "{text}");
         }
@@ -2079,6 +2093,7 @@ pub(super) mod tests {
             Row::Leave,
             Row::Untouched,
             Row::Names,
+            Row::Marks,
             Row::Pin,
             Row::Card,
             Row::Messages,

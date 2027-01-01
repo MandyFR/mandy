@@ -1500,6 +1500,9 @@ threads), `files.rs`, `files_card.rs` (what goes ahead, buffers given back, work
 - From later versions of recompdev/tequila (GPL-3.0-or-later): `10efcf59eb60cca7`, `764ca63daec9c616`, `87bf9e3f2bf2f052` and `shadow_cull.hlsli` (`ac303652`);
   `3811b0734e389cd6`, `3d002bca51069e01`, `f753697c1c03772b` and `bright_blur.hlsli` (`04ff0b4f`); `7ddd1b511732d145`, `11eeb27c2d15980d`, `d3e5b737ea7cc150` and
   `cluster_lights.hlsli` (`0ffc7737`); `51e19585b4753814`, `291822a279c07067` (`c2c7fc66`); `34d88edf583f3778` (`fa45b384`); `8cb27ccf2d50c606` (`d01013de`);
+  `be6ce5d849d51127` (`39028e69`), whose order of sums and products was put back to the title's here, and `922e1d0ee1e19a85` after it; `tiled_lighting.hlsli`,
+  `1cd9bc634417a981` and `a9a0b814cd938ec0` (`8307ddfb`), and `48e74d16cbfa45e3` and `1702071f810bed34` after them, whose panes of light with a front and an upward side that are not square to each other were made the title's;
+  the later forms of `84cab312955c0693` and `93cbd0fbe56c13e3` (`98e82491`);
   `17e736204a05a105` (`9b730e56`, `36f9d011`), in which lanes without work of their own take on others', after EngineHook's
   `ray_jobs.rs` and, before it, PengVIn, and a zero the compiler cannot see is from EngineHook's `early_reads.rs` (GPL-3.0-or-later).
   What they bind was fitted to the packs here, and each was compared with the pack's own again.
@@ -2061,3 +2064,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - From clancy-larp v3.1.17 (`d89b16bb`, ka1qux, GPL-3.0-or-later), its `engine/object_room.rs`: the pool and the count in the log. The larger number it gives the pool
   is not taken over; the look into the table beside it is ours.
+
+`crates/leonida-native-pc/src/scale.rs` (`off`, `is_lit_whole`)
+
+- After recompdev's Tequila 1.2 (`059a684e`, thefrizzynero, GPL-3.0-or-later), which names EngineHook: a player who turns the upscaler off gets every pixel drawn, and a
+  picture over 4,096 pixels keeps the engine's size. Ours goes by the place where the engine asks for its size, which was there already.

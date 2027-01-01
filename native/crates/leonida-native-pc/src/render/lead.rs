@@ -100,6 +100,14 @@ static LEAD: Mutex<Lead> = Mutex::new(Lead::new(8.0));
 /// from its tick's beginning until the card was through with it.
 static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// How long the graphics queue had work since the start, in microseconds of the processor's clock: from when a batch was given to it, or the one before was
+/// done, until it was done. (No less than the card worked on it: what the queue waited for in the middle is in it.)
+static HAD: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn had() -> Duration {
+    Duration::from_micros(HAD.load(Relaxed))
+}
+
 fn lead() -> MutexGuard<'static, Lead> {
     LEAD.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -162,7 +170,9 @@ impl Lead {
             self.first.get_or_insert(b.sent);
             self.early = self.early.min(ms(before.saturating_duration_since(b.sent)) - ms(b.sent.saturating_duration_since(before)));
             self.stood += ms(b.sent.saturating_duration_since(before));
-            self.worked += ms(now.saturating_duration_since(before.max(b.sent)));
+            let worked = now.saturating_duration_since(before.max(b.sent));
+            HAD.fetch_add(worked.as_micros() as u64, Relaxed);
+            self.worked += ms(worked);
             self.done = Some(now);
             if let Some(frame) = b.ends {
                 self.frame(frame, now);
