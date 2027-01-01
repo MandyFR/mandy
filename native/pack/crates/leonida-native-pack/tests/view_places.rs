@@ -40,7 +40,7 @@ fn an_nvidia_card_alone_makes_anew_what_works_out_places_in_the_heap() {
             let work = at.join(format!("work-{name}"));
             std::fs::create_dir_all(&work).unwrap();
             let out = at.join(name);
-            let went = make(&programs, card, before, &work, &out, 2, &|_| Ok(()), &|_, _| ()).unwrap();
+            let went = make(&programs, card, before, &work, &out, 2, &|_| Ok(()), &|_| ()).unwrap();
             assert!(went.missing.is_empty(), "{card}: {}", went.missing.iter().map(|m| m.why.as_str()).collect::<Vec<_>>().join("; "));
             (out, went.taken)
         };

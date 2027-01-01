@@ -174,7 +174,7 @@ fn how_long_it_takes_is_measured_where_nobody_knows() {
 /// As it went before on this PC, from the first second, and then as it goes now.
 #[test]
 fn how_long_it_takes_is_known_from_the_start_before() {
-    let far = |done, work| Far { looked: 110_000, missing: 110_000, made: 1, work, done };
+    let far = |done, work| Far { looked: 110_000, missing: 60_000, made: 1, work, done };
     let (mut speed, begun) = (Speed::new(Some(0.07)), 50.0);
     let mut at = |s: u32, done, work| speed.left(begun + f64::from(s), far(done, work)).map(|l| l.as_secs());
     assert_eq!(at(0, 0, 0), None, "what is missing is still looked for");
@@ -203,6 +203,35 @@ fn a_few_pipelines_say_nothing_of_the_list() {
     assert_eq!(took(Far { looked: 40, missing: 40, ..whole }, 5.0), [], "nor does a list of a few");
     let told = [(step::NATIVE_PIPELINES, 702.0, 10_691_183.0), (step::NATIVE_LIST, 702.0, step::NATIVE_LIST_PARTS)];
     assert_eq!(took(whole, 702.0), told);
+}
+
+/// At a PC's first start the time the programs tell is there at once, and what is said stays right. (An RTX 5070 Ti's 583 s, as its log had them.)
+#[test]
+fn a_first_list_is_foreseen() {
+    use leonida_time_left::Measured;
+    const WORK: u32 = 10_914_941;
+    const RUN: &[(f64, f64)] = &[(1.0, 0.0), (31.0, 0.04), (60.0, 0.09), (120.0, 0.2), (300.0, 0.49)];
+    let times = |slower: f64| {
+        let file = test_folder("foreseen").join(Times::FILE);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        Times::put(&file, step::NATIVE_FORESEEN, Measured::of("nvidia-32").unit / 26.0 * slower * 1e6, 1e6).unwrap();
+        Times::read(&file)
+    };
+    // Told right, and told half and twice of what it takes.
+    for (told, allowed) in [(1.0, 0.2), (0.5, 0.5), (2.0, 0.5)] {
+        let mut speed = Speed::of(&times(told));
+        let mut at = RUN[0];
+        for &next in RUN {
+            for second in at.0 as u32..=next.0 as u32 {
+                let part = at.1 + (next.1 - at.1) * (f64::from(second) - at.0) / (next.0 - at.0).max(1.0);
+                let left = speed.left(f64::from(second), Far { looked: 110_150, missing: 110_150, made: 1, work: WORK, done: (part * f64::from(WORK)) as u32 });
+                let Some(left) = left.filter(|_| [31, 60, 120, 300].contains(&second)) else { continue };
+                let off = left.as_secs_f64() / (583.0 - f64::from(second)) - 1.0;
+                assert!(off.abs() < allowed, "told {told}, {second} s: {off:+.2}");
+            }
+            at = next;
+        }
+    }
 }
 
 #[test]

@@ -22,7 +22,7 @@ What it reads of `leonida.exe` (`launcher/src-tauri/src/native_engine.rs`; a tes
 |---|---|
 | `native engine  asked for (LEONIDA_NATIVE=1)` | it is started |
 | `native: the game's shaders are made ready for this card…` | `render.pack` is made |
-| `@progress shaders <done> <all> <seconds left>`, `@progress pipelines …` | the bar under PLAY, the one form there is. `make-pack.exe` and the game's process say it with `MANDY_LAUNCHER=1`; `leonida-native.exe play` hands the first one's lines on without a time, for how many pipelines come after it is not known there (but where the `pipelines` folder was deleted by hand). What the steps took is kept in `preparation-times.txt` in this engine's cache folder, which goes with it when that is cleared |
+| `@progress shaders <done> <all> <seconds left>`, `@progress pipelines …` | the bar under PLAY, the one form there is. `make-pack.exe` and the game's process say it with `MANDY_LAUNCHER=1`; `leonida-native.exe play` hands the first one's lines on with the time of all steps, from ten seconds after the first line on, at a PC's first start too: how fast it makes the programs tells how long the pipelines take it (`Measured` in `crates/leonida-time-left`), and behind an update as many are counted as there are programs that came out otherwise. What the steps took is kept in `preparation-times.txt` in this engine's cache folder, which goes with it when that is cleared |
 | `native: the game begins` | play counts from here |
 | `native: the game ended with exit code: <code>[: <why>]` | a crash of this engine: its report is titled "Native engine: …" |
 | `native engine  not used: <why>. The usual engine starts (LEONIDA_NATIVE)` | a notice with the reason, and a button back to the usual engine |

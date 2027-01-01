@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use leonida_native_pc::{render, title};
-use leonida_time_left::{Countdown, Pace, Times, awake, step};
+use leonida_time_left::{Countdown, Measured, Pace, Times, awake, plausible, step};
 
 /// What `play` ends with when the game did not begin: whoever asked goes on without this engine. The last line says why, behind [`WHY`].
 const CANNOT: u8 = 77;
@@ -182,6 +182,9 @@ fn begin(exe: &Path, only_prepares: bool) -> Said<u8> {
     let off = again(PACK_IS, &card.kind).to_owned() + &without;
     let made_for = made_for(build.as_str(), &card.kind, PACK_IS, &without);
     let has_pack = pack_is_there(&at.made, &made_for);
+    let times = at.config.cache_dir.join(Times::FILE);
+    let packs = [render::woven::is_wanted_for(&card.kind), render::packed::is_wanted_for(&card.kind)];
+    let mut left = Left::new(&Times::read(&times), &card.kind, threads(), packs[1]);
     let has_pipelines = at.config.cache_dir.join("pipelines").is_dir();
     room(&at.made, u64::from(!has_pack) * ROOM[0] + u64::from(!has_pipelines) * ROOM[1])?;
     // (Before the minutes that follow: without a copy they would be for nothing.)
@@ -189,20 +192,22 @@ fn begin(exe: &Path, only_prepares: bool) -> Said<u8> {
         println!("native: the saves as they are now are kept in {}", copy.display());
     }
     if !has_pack {
-        // (Only where none is compiled yet is it known how many pipelines come after it: all of them.)
-        let file = at.config.cache_dir.join(Times::FILE);
         let since = earlier(&at.made, build.as_str(), &card.kind, &without);
-        make_pack(&parts.maker, game, &at.made, [&card.kind, &off, &made_for], since, &file, !has_pipelines)?;
+        if has_pipelines {
+            left.behind = if since.is_some() { Behind::OfTheOthers } else { Behind::Nothing };
+        }
+        make_pack(&parts.maker, game, &at.made, [&card.kind, &off, &made_for], since, &times, &mut left)?;
     }
-    if render::woven::is_wanted_for(&card.kind) {
+    foresee(&times, &card.kind, threads());
+    if packs[0] {
         // (Without them everything runs from the pack alone. What another version left there is not opened: `render/beside.rs`.)
         let woven = Beside { file: render::woven::FILE, word: "--woven", switch: "LEONIDA_NATIVE_SHADER_LANES", still: STILL };
-        if let Err(why) = make_beside(&woven, &parts.maker, game, &at.made, &card.kind, &render::woven::made_for(&made_for)) {
+        if let Err(why) = make_beside(&woven, &parts.maker, game, &at.made, [&card.kind, &render::woven::made_for(&made_for)], &mut left) {
             println!("native: no mesh programs with several lanes in a thread: {why}");
         }
     }
-    if render::packed::is_wanted_for(&card.kind)
-        && let Err(why) = make_beside(&PACKED, &parts.maker, game, &at.made, &card.kind, &render::packed::made_for(&made_for))
+    if packs[1]
+        && let Err(why) = make_beside(&PACKED, &parts.maker, game, &at.made, [&card.kind, &render::packed::made_for(&made_for)], &mut left)
     {
         // (As with those.)
         println!("native: no programs with 16-bit values two to a dword: {why}");
@@ -325,37 +330,105 @@ fn earlier(made: &Path, build: &str, kind: &str, without: &str) -> Option<u32> {
     })
 }
 
-/// The time left of both steps that take minutes, the programs and behind them the pipelines, as they went on this PC before. `make-pack` knows only its
-/// own: how many programs are made.
+/// How many of the pipelines are compiled behind the programs, as far as that can be told here.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Behind {
+    /// Every one of the list: none is there yet.
+    All,
+    /// Those of the programs that came out otherwise than in the pack before.
+    OfTheOthers,
+    /// None: the pack had come to harm and is made again as it was.
+    Nothing,
+}
+
+/// The time left of both steps that take minutes, the programs and behind them the pipelines. Said from a PC's first start on: how fast it makes the programs is
+/// seen within seconds, and tells how long the pipelines take it ([`Measured`]). What a start before took here goes before that.
 struct Left {
-    /// The seconds a program took, and those of the pipelines that come after them all, if both are known.
-    known: Option<(f64, f64)>,
-    pace: Option<Pace>,
+    measured: Measured,
+    /// The threads that make the programs, and those that compile behind them.
+    threads: [usize; 2],
+    /// The seconds all of the pipelines took here before.
+    list: Option<f64>,
+    behind: Behind,
+    /// Whether a pack beside this one comes between them ([`PACKED`]).
+    beside: bool,
+    /// The seconds of all that comes behind the programs, as far as it is known.
+    later: f64,
+    pace: Pace,
     said: Countdown,
-    /// So many programs it is making.
-    all: f64,
+    /// The seconds a program takes, as it goes now, and how many were made by then: those of the turns that died, and of this one.
+    each: Option<f64>,
+    before: f64,
+    made: f64,
 }
 
 impl Left {
-    /// `all_due`: every pipeline of the list is to be compiled after it. (Most may be there already, as behind a pack that came to harm: their time
-    /// would be said for nothing.)
-    fn new(times: &Times, all_due: bool) -> Left {
-        let list = times.each(step::NATIVE_LIST).filter(|_| all_due).map(|part| part * step::NATIVE_LIST_PARTS);
-        Left { known: times.each(step::NATIVE_PROGRAMS).zip(list), pace: None, said: Countdown::default(), all: 0.0 }
+    fn new(times: &Times, kind: &str, threads: [usize; 2], beside: bool) -> Left {
+        let measured = Measured::of(kind);
+        let list = times.each(step::NATIVE_LIST).map(|part| part * step::NATIVE_LIST_PARTS);
+        let pace = match times.each(step::NATIVE_PROGRAMS) {
+            Some(each) => Pace::new(Some(each), ALL, 0.0),
+            None => Pace::of_another(measured.program / threads[0].max(1) as f64),
+        };
+        Left { measured, threads, list, behind: Behind::All, beside, later: 0.0, pace, said: Countdown::default(), each: None, before: 0.0, made: 0.0 }
     }
 
-    /// A line of `make-pack`, `secs` after it was started, as the launcher is to get it: without a time (0) while one of the two is not known.
+    /// A line of `make-pack`, `secs` after it was started, as the launcher is to get it: with the seconds of both steps, 0 while nobody knows.
     fn line(&mut self, line: &str, secs: f64) -> String {
         let words: Vec<&str> = line.split_whitespace().collect();
-        let &["@progress", "shaders", done, all, _] = &words[..] else { return line.to_owned() };
-        let (Ok(done), Ok(all)) = (done.parse::<f64>(), all.parse::<f64>()) else { return line.to_owned() };
-        self.all = all;
-        let left = self.known.and_then(|(each, list)| {
-            let pace = self.pace.get_or_insert_with(|| Pace::new(Some(each), all, 0.0));
-            pace.left(secs, done, (all - done).max(0.0)).map(|own| own + list)
+        let &["@progress", "shaders", done, all, _, made, to_make, same] = &words[..] else { return line.to_owned() };
+        let [Ok(done), Ok(made), Ok(to_make), Ok(same)] = [done, made, to_make, same].map(str::parse::<f64>) else { return line.to_owned() };
+        if made < self.made {
+            self.before += self.made;
+        }
+        self.made = made;
+        self.each = self.pace.left(secs, self.before + made, 1.0);
+        let left = self.each.zip(self.share(done, same)).map(|(each, share)| {
+            let [threads, compile] = self.threads;
+            let beside = if self.beside { each * self.measured.beside } else { 0.0 };
+            self.later = share * plausible(self.list, self.measured.list_behind(each, threads, compile));
+            each * (to_make - made).max(0.0) + beside + self.later
         });
         format!("@progress shaders {done} {all} {:.0}", self.said.say(secs, left))
     }
+
+    /// The same of a pack that is made beside the other: with its own seconds, as `make-pack` has them, and those of the pipelines.
+    fn line_beside(&mut self, line: &str) -> String {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let &["@progress", "shaders", done, all, own, ..] = &words[..] else { return line.to_owned() };
+        let left = own.parse::<f64>().ok().filter(|own| *own > 0.0 || done == all).map_or(0.0, |own| own + self.later);
+        format!("@progress shaders {done} {all} {left:.0}")
+    }
+
+    /// How much of the list comes behind the programs; none while too few are done to tell. (They come in the order of their names, which have nothing to do with
+    /// what is in them.)
+    fn share(&self, done: f64, same: f64) -> Option<f64> {
+        const TELL: f64 = 200.0;
+        match self.behind {
+            Behind::All => Some(1.0),
+            Behind::Nothing => Some(0.0),
+            Behind::OfTheOthers => (done >= TELL).then(|| ((done - same) / done).clamp(0.0, 1.0)),
+        }
+    }
+}
+
+/// A whole pack has so many programs, by what they take, and so many tell how long one takes.
+const ALL: f64 = 26_422.0;
+const TELLS_ALL: f64 = 2000.0;
+
+/// Notes for the step behind this one how long it should take on this PC: that one only sees pipelines (`render/prepare.rs`).
+fn foresee(file: &Path, kind: &str, [threads, compile]: [usize; 2]) {
+    let measured = Measured::of(kind);
+    let each = Times::read(file).each(step::NATIVE_PROGRAMS).unwrap_or(measured.program / threads as f64);
+    const UNITS: f64 = 1e6;
+    // (Only an estimate's.)
+    let _ = Times::put(file, step::NATIVE_FORESEEN, measured.unit_behind(each, threads, compile) * UNITS, UNITS);
+}
+
+/// The threads that make the programs, and those that compile the pipelines (`render/prepare.rs`).
+fn threads() -> [usize; 2] {
+    let all = std::thread::available_parallelism().map_or(4, |n| n.get());
+    [1, 2].map(|spared| all.saturating_sub(spared).max(1))
 }
 
 /// What of [`SPARED`] is switched off for this kind of card; nothing, as with nearly everybody: the pack is the usual one.
@@ -527,9 +600,8 @@ fn to_its_end(mut turn: impl FnMut() -> std::io::Result<(ExitStatus, u64)>) -> s
 }
 
 /// The game's programs, out of the player's own files. What is begun is kept, and the next time goes on there. `since`: the number of the pack that is
-/// there, whose programs are taken where they have not changed ([`earlier`]). `times`: what it took before, and `all_due`: whether every pipeline
-/// comes after it ([`Left`]).
-fn make_pack(maker: &Path, game: &Path, made: &Path, [kind, off, made_for]: [&str; 3], since: Option<u32>, times: &Path, all_due: bool) -> Said<()> {
+/// there, whose programs are taken where they have not changed ([`earlier`]). `times`: where it is noted how long that took; `left` says how long it goes on.
+fn make_pack(maker: &Path, game: &Path, made: &Path, [kind, off, made_for]: [&str; 3], since: Option<u32>, times: &Path, left: &mut Left) -> Said<()> {
     match since {
         Some(number) => println!("native: some of the game's shaders are made ready anew for this card, once (the others are there since {number})"),
         None => println!("native: the game's shaders are made ready for this card, once: this takes minutes"),
@@ -539,16 +611,12 @@ fn make_pack(maker: &Path, game: &Path, made: &Path, [kind, off, made_for]: [&st
     forget_older_work(made, off);
     let (began, from) = (Instant::now(), awake());
     // (One thread is left to whatever else the player does meanwhile.)
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).max(1);
-    // (Programs a start before this one had made take no time.)
-    let goes_on = made.join(format!("{}.work", unfinished(off))).exists();
     let mut run = Command::new(maker);
     if let Some(number) = since {
         run.arg("--before").arg(&pack).args(["--since", &number.to_string()]);
     }
-    run.args([game, &new]).args(["--threads", &threads.to_string(), "--card", kind]);
-    // (What a program takes that is only copied is no measure of the others. Nor is one that a turn before made: those lines are not told.)
-    let mut left = Left::new(&if since.is_none() { Times::read(times) } else { Times::default() }, all_due);
+    run.args([game, &new]).args(["--threads", &threads()[0].to_string(), "--card", kind]);
+    // (What a turn before made is no measure of the others: those lines are not told.)
     let (mut all_turns, is_shown) = (Far::default(), is_shown());
     let mut tell = |line: &str| if all_turns.tells(line) { hand_on(&left.line(line, awake() - from), is_shown, &mut std::io::stdout()) } else { Ok(()) };
     let (ended, turns) = to_its_end(|| one_turn(&mut run, STILL, &mut tell)).map_err(|e| of(maker, e))?;
@@ -558,9 +626,10 @@ fn make_pack(maker: &Path, game: &Path, made: &Path, [kind, off, made_for]: [&st
     if !ended.success() {
         return Err(format!("the game's shaders were not made ready ({ended})"));
     }
-    if !goes_on && turns == 1 && since.is_none() {
-        // (Only an estimate's.)
-        let _ = Times::add(times, &[(step::NATIVE_PROGRAMS, awake() - from, left.all)]);
+    if let Some(each) = left.each.filter(|_| left.before + left.made >= TELLS_ALL) {
+        // (Only an estimate's. What was copied took next to nothing, and a turn that died is none of it: how the last one went counts.)
+        let made = left.before + left.made;
+        let _ = Times::add(times, &[(step::NATIVE_PROGRAMS, each * made, made)]);
     }
     for old in [note(made), made.join("render.pack.damaged")] {
         let _ = std::fs::remove_file(old);
@@ -584,7 +653,7 @@ struct Beside {
 const PACKED: Beside = Beside { file: render::packed::FILE, word: "--packed", switch: "LEONIDA_NATIVE_HALF_PAIRS", still: STILL };
 
 /// Makes such a file. Nothing is done where it is there already; a word that it came to harm (`render/pack.rs`) has it made again.
-fn make_beside(what: &Beside, maker: &Path, game: &Path, made: &Path, kind: &str, made_for: &str) -> Said<()> {
+fn make_beside(what: &Beside, maker: &Path, game: &Path, made: &Path, [kind, made_for]: [&str; 2], left: &mut Left) -> Said<()> {
     let of_it = |end: &str| made.join(format!("{}{end}", what.file));
     let (file, note, harmed, new) = (of_it(""), of_it(".from"), of_it(".damaged"), of_it(".part"));
     let is = |bytes: u64| format!("{made_for} {bytes}");
@@ -596,12 +665,11 @@ fn make_beside(what: &Beside, maker: &Path, game: &Path, made: &Path, kind: &str
     let began = Instant::now();
     // (What a stopped start left is of no use: it takes a minute or so.)
     let _ = std::fs::remove_dir_all(of_it(".part.work"));
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).max(1);
     let mut run = Command::new(maker);
-    run.args([game, &new]).args([what.word, "--threads", &threads.to_string(), "--card", kind]);
+    run.args([game, &new]).args([what.word, "--threads", &threads()[0].to_string(), "--card", kind]);
     run.env("LEONIDA_NATIVE_SHADER_LANES", if render::woven::is_wanted_for(kind) { "1" } else { "0" });
     let is_shown = is_shown();
-    let (ended, _) = one_turn(&mut run, what.still, &mut |line| hand_on(line, is_shown, &mut std::io::stdout())).map_err(|e| of(maker, e))?;
+    let (ended, _) = one_turn(&mut run, what.still, &mut |line| hand_on(&left.line_beside(line), is_shown, &mut std::io::stdout())).map_err(|e| of(maker, e))?;
     if !ended.success() {
         return Err(format!("they were not made ready ({ended})"));
     }
@@ -807,38 +875,125 @@ mod tests {
         assert_eq!(said(NOT_LET, BEGINS), Ok(1));
     }
 
-    /// The launcher gets the time of both steps once this PC has been through them, and none before: the first one's alone would be a third of it. Every
-    /// other line stays as it is.
+    fn nobody_timed() -> Left {
+        Left::new(&Times::default(), "nvidia-32", [15, 14], true)
+    }
+
+    /// What stands in a line for the player.
+    fn said(line: &str) -> f64 {
+        let words: Vec<&str> = line.split(' ').collect();
+        assert!(words.len() == 5 && words[..2] == ["@progress", "shaders"], "the launcher knows five words: {line}");
+        words[4].parse().unwrap()
+    }
+
+    /// The launcher gets the time of both steps: by what a start before took here, from the first second on. Every other line stays as it is.
     #[test]
     fn the_programs_lines_have_the_time_of_the_pipelines_too() {
-        let mut first = Left::new(&Times::default(), true);
-        assert_eq!(first.line("@progress shaders 100 400 180", 60.0), "@progress shaders 100 400 0");
-        assert_eq!(first.all, 400.0);
         let mut times = Times::default();
         times.note(step::NATIVE_PROGRAMS, 400.0, 26_000.0);
-        let mut alone = Left::new(&times, true);
-        assert_eq!(alone.line("@progress shaders 65 26000 9", 1.0), "@progress shaders 65 26000 0");
         times.note(step::NATIVE_LIST, 700.0, step::NATIVE_LIST_PARTS);
-        // A pack that is made again, most pipelines being there: how many come after it nobody knows here.
-        let mut again = Left::new(&times, false);
-        assert_eq!(again.line("@progress shaders 65 26000 9", 1.0), "@progress shaders 65 26000 0");
-        let mut both = Left::new(&times, true);
-        assert_eq!(both.line("@progress shaders 65 26000 9", 1.0), "@progress shaders 65 26000 1099");
+        let mut both = Left::new(&times, "nvidia-32", [15, 14], false);
+        let line = |s: f64| format!("@progress shaders {0} 26000 9 {0} 26000 0", 65.0 * s);
+        assert_eq!(both.line(&line(1.0), 1.0), "@progress shaders 65 26000 1099");
         for s in 2..400 {
-            both.line(&format!("@progress shaders {} 26000 9", 65 * s), f64::from(s));
+            both.line(&line(f64::from(s)), f64::from(s));
         }
-        let left = both.line("@progress shaders 26000 26000 0", 400.0);
-        let left: f64 = left.strip_prefix("@progress shaders 26000 26000 ").unwrap().parse().unwrap();
+        let left = said(&both.line(&line(400.0), 400.0));
         assert!((690.0..715.0).contains(&left), "{left}");
-        for other in ["26000 containers in 400 s: quad 1", "@progress shaders x 5 9", "@progress pipelines 1 2 3", ""] {
+        for other in ["26000 containers in 400 s: quad 1", "@progress shaders x 5 9 1 2 3", "@progress pipelines 1 2 3", ""] {
             assert_eq!(both.line(other, 401.0), other);
         }
+        // The pack that NVIDIA's cards have beside it counts, and while that is made the pipelines are still to come.
+        let mut three = Left::new(&times, "nvidia-32", [15, 14], true);
+        let more = said(&three.line(&line(1.0), 1.0)) - 1099.0;
+        assert!((80.0..110.0).contains(&more), "{more}");
+        assert_eq!(three.line_beside("@progress shaders 10 100 90 10 100 0"), "@progress shaders 10 100 790");
+        assert_eq!(three.line_beside("@progress shaders 1 100 0 1 100 0"), "@progress shaders 1 100 0", "not known yet");
+        assert_eq!(three.line_beside("@progress shaders 100 100 0 100 100 0"), "@progress shaders 100 100 700");
+        assert_eq!(three.line_beside("native: something"), "native: something");
         let mut heard = Vec::new();
         lines_of(&b"one\r\ntwo\n\xff three"[..], |line| {
             heard.push(line.to_owned());
             Ok(())
         });
         assert_eq!(heard, ["one", "two", "\u{fffd} three"]);
+    }
+
+    /// A PC that was never timed is told how long all of it takes within ten seconds, and from the first minute on right to a quarter of what is left, to an eighth in the
+    /// middle. The starts are real ones: the programs, and the pipelines behind them.
+    #[test]
+    fn a_first_start_says_how_long_it_takes() {
+        // (An RTX 5070 Ti beside 28 threads, with the 46 s of the pack beside it.)
+        const PC: &[(f64, f64)] = &[(0.0, 0.0), (192.0, 26_422.0)];
+        // (And an RTX 4060 beside 16.)
+        const SMALL: &[(f64, f64)] = &[(0.0, 0.0), (320.0, 26_422.0)];
+        for (kind, threads, run, behind) in
+            [("nvidia-32", [27, 26], PC, 46.0 + 583.0), ("nvidia-32", [15, 14], SMALL, 75.0 + 918.0)]
+        {
+            // As they were, and on PCs that take so many times as long for both steps.
+            for slower in [1.0, 0.6, 2.0, 4.0] {
+                let mut left = Left::new(&Times::default(), kind, threads, kind.starts_with("nvidia"));
+                let (made_in, mut off) = (run.last().unwrap().0 * slower, 0.0f64);
+                for second in 1..made_in as u32 {
+                    let (now, at) = (f64::from(second), f64::from(second) / slower);
+                    let two = run.windows(2).find(|two| at <= two[1].0).unwrap();
+                    let done = two[0].1 + (two[1].1 - two[0].1) * (at - two[0].0) / (two[1].0 - two[0].0);
+                    let line = left.line(&format!("@progress shaders {done:.0} 26422 0 {done:.1} 26422.0 0"), now);
+                    if second < 10 {
+                        assert_eq!(said(&line), 0.0, "not known yet: {line}");
+                        continue;
+                    }
+                    let truly = made_in - now + behind * slower;
+                    let wrong = said(&line) / truly - 1.0;
+                    // (Ten seconds more until the time said, which goes slowly, has come to another.)
+                    assert!(wrong.abs() < if second < 60 { 0.4 } else { 0.25 }, "{kind}, {slower} times as slow, {second} s: {wrong:+.2}");
+                    off += wrong.abs();
+                }
+                let mean = off / (made_in - 10.0);
+                assert!(mean < 0.12, "{kind}, {slower} times as slow: {mean}");
+            }
+        }
+    }
+
+    /// Behind an update as many pipelines are compiled as there are programs that came out otherwise: all of them, a few, or none. That is seen while they are made.
+    #[test]
+    fn an_update_says_the_time_of_what_it_changes() {
+        let times = |secs: f64| {
+            let mut times = Times::default();
+            times.note(step::NATIVE_PROGRAMS, 400.0, 26_422.0);
+            times.note(step::NATIVE_LIST, secs, step::NATIVE_LIST_PARTS);
+            times
+        };
+        let of = |behind, secs, line: &str| {
+            let mut left = Left::new(&times(secs), "amd-64-later", [13, 12], false);
+            left.behind = behind;
+            said(&left.line(line, 1.0))
+        };
+        // (So it is behind a version that alters every program. No time at all was said of it.)
+        let all = of(Behind::OfTheOthers, 900.0, "@progress shaders 300 26422 0 66.0 26422.0 0");
+        assert!((1260.0..1310.0).contains(&all), "{all}");
+        // One in twenty is made, and comes out otherwise.
+        let some = of(Behind::OfTheOthers, 900.0, "@progress shaders 1000 26422 0 50.0 1321.0 950");
+        assert!((58.0..71.0).contains(&some), "{some}");
+        // The first few say nothing of the others.
+        assert_eq!(of(Behind::OfTheOthers, 900.0, "@progress shaders 100 26422 0 66.0 1321.0 0"), 0.0);
+        // A pack that had come to harm: the pipelines are there.
+        let again = of(Behind::Nothing, 900.0, "@progress shaders 300 26422 0 66.0 26422.0 0");
+        assert!((380.0..410.0).contains(&again), "{again}");
+        // The time of a list that was there already, 52 s, is not believed.
+        let all = of(Behind::All, 52.0, "@progress shaders 66 26422 0 66.0 26422.0 0");
+        assert!(all > 1400.0, "{all}");
+    }
+
+    /// A turn that died, and another that goes on: what the first had made counts, and the time does not begin anew.
+    #[test]
+    fn a_second_turn_goes_on_with_the_time() {
+        let mut left = Left::new(&Times::default(), "amd-64-later", [13, 12], false);
+        let mut at = |s: u32, made: f64, to_make: f64| said(&left.line(&format!("@progress shaders {0:.0} 26422 0 {made} {to_make} 0", 26_422.0 - to_make + made), f64::from(s)));
+        let first = (1..=200).map(|s| at(s, 56.0 * f64::from(s), 26_422.0)).last().unwrap();
+        let second = (1..=60).map(|s| at(200 + s, 56.0 * f64::from(s), 26_422.0 - 11_200.0)).last().unwrap();
+        assert!((first - second - 60.0).abs() < 12.0, "{first}, {second}");
+        assert!((left.before - 11_200.0).abs() < 1.0);
     }
 
     #[test]
@@ -865,7 +1020,7 @@ mod tests {
         };
         let (makes, fails) = (maker("makes.cmd", "@echo %3 %6 %7>\"%~2\"\r\n"), maker("fails.cmd", "@exit /b 1\r\n"));
         let there = || std::fs::read_to_string(at.0.join(render::packed::FILE)).ok();
-        let make = |by: &Path, made_for| make_beside(&PACKED, by, Path::new("game"), &at.0, "nvidia-32", made_for);
+        let make = |by: &Path, made_for| make_beside(&PACKED, by, Path::new("game"), &at.0, ["nvidia-32", made_for], &mut Left::new(&Times::default(), "nvidia-32", [1, 1], true));
         assert!(make(&fails, "game nvidia-32 3 1").is_err() && there().is_none());
         make(&makes, "game nvidia-32 3 1").unwrap();
         assert!(there().is_some_and(|said| said.trim() == "--packed --card nvidia-32"));
@@ -877,7 +1032,7 @@ mod tests {
         make(&fails, "game nvidia-32 3 1").expect("and the word is gone");
         // (One that stands still: it would say "late" in the end.)
         let stands = maker("stands.cmd", "@echo @progress shaders 5 10 0\r\n@ping -n 15 127.0.0.1 >nul\r\n@echo late>\"%~2\"\r\n");
-        let ended = make_beside(&Beside { still: 3.0, ..PACKED }, &stands, Path::new("game"), &at.0, "nvidia-32", "game nvidia-32 4 1");
+        let ended = make_beside(&Beside { still: 3.0, ..PACKED }, &stands, Path::new("game"), &at.0, ["nvidia-32", "game nvidia-32 4 1"], &mut nobody_timed());
         assert!(ended.as_ref().is_err_and(|why| why.contains("0xc0000194")), "{ended:?}");
     }
 
@@ -896,7 +1051,7 @@ mod tests {
             std::fs::write(note(&at.0), format!("game nvidia-32 {number} 5")).unwrap();
             render::packed::made_for(&format!("game nvidia-32 {number}"))
         };
-        let make = |by: &Path, made_for: &str| make_beside(&PACKED, by, Path::new("game"), &at.0, "nvidia-32", made_for);
+        let make = |by: &Path, made_for: &str| make_beside(&PACKED, by, Path::new("game"), &at.0, ["nvidia-32", made_for], &mut nobody_timed());
         let opened = || render::beside::file(&at.0.join(PACK), render::packed::FILE, render::packed::made_for).is_some_and(|file| file.is_ok());
         assert!(!opened(), "there are none");
         make(&makes, &pack("6.1")).unwrap();
@@ -1126,7 +1281,7 @@ mod tests {
             at.0.join(name)
         };
         let (makes, fails) = (maker("makes.cmd", "@echo %1 %3 %4 >\"%~6\"\r\n"), maker("fails.cmd", "@exit /b 1\r\n"));
-        let make = |by: &Path| make_pack(by, Path::new("game"), &at.0, ["amd-64-rdna2", "", "game amd-64-rdna2 4"], Some(3), &at.0.join("times"), false);
+        let make = |by: &Path| make_pack(by, Path::new("game"), &at.0, ["amd-64-rdna2", "", "game amd-64-rdna2 4"], Some(3), &at.0.join("times"), &mut Left::new(&Times::default(), "amd-64-rdna2", [1, 1], false));
         assert!(make(&fails).is_err());
         assert_eq!(since("amd-64-rdna2", ""), Some(3), "what is there stays until the new one is whole");
         make(&makes).unwrap();
