@@ -583,7 +583,7 @@ fn depends(places: &Places) -> Vec<PathBuf> {
     let own = own_list(places);
     // (Named only where it is: nobody without mods looks through everything again for it.)
     let more = Some(places.more()).filter(|more| more.is_file());
-    std::iter::once(places.programs.clone()).chain(more).chain(places.packed().and_then(Result::ok)).chain(known(places).into_iter().filter(|list| *list != own)).collect()
+    std::iter::once(places.programs.clone()).chain(more).chain(places.packed().and_then(Result::ok)).chain(places.woven().and_then(Result::ok)).chain(known(places).into_iter().filter(|list| *list != own)).collect()
 }
 
 /// This PC's own list ([`super::met`]).
