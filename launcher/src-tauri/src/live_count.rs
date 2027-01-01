@@ -1,8 +1,8 @@
-//! How many people play, by version: while a game runs, the launcher tells a relay of the team its version, every ten
-//! minutes. `tools/live-count/README.md` has the relay and the format.
+//! How many people play, by version: while a game runs, the launcher tells a relay of the team its version, every
+//! hour, and that it is over when it ends. `tools/live-count/README.md` has the relay and the format.
 //!
-//! Sent: the version, and the day the relay answered last time (so that a player is counted once a day). Nothing else:
-//! no name, no number for the player or this installation, nothing about the PC. The player turns it off in SETTINGS ›
+//! Sent: the version, how long until it sends again, and the day the relay answered last time (so that a player is counted
+//! once a day). At the end of a game: how long ago the last of these was, nothing more. Nothing else: no name, no number for the player or this installation, nothing about the PC. The player turns it off in SETTINGS ›
 //! Launcher (config.rs `count_plays`), and it never runs in a development build or without a relay, whose address comes
 //! with the places the launcher is built with (`address_book::relay`).
 //!
@@ -33,6 +33,8 @@ use crate::{address_book, message, settings, stats, updater};
 
 /// At the relay.
 const PATH: &str = "v1/play";
+/// The game that was told of is over.
+const STOP: &str = "v1/stop";
 /// Who turned the count off, or on again.
 const REFUSED: &str = "v1/refused";
 /// How many are in game, which it says to anybody.
@@ -40,8 +42,12 @@ const PLAYING_NOW: &str = "v1/now";
 
 /// What is kept between two sends, beside the launcher's config.
 const FILE: &str = "live-count.json";
-/// Never two sends closer than this, in seconds, whatever restarted in between.
-const EVERY: u64 = 10 * 60;
+/// Never two sends closer than this, in minutes, whatever restarted in between, unless the relay asks for another wait
+/// ([`Kept::every`]), within [`WAITS`]. Each says how long it stands for, and the relay counts the game as running until then.
+const EVERY: u64 = 60;
+/// After a game that ended, in seconds: one that does not get to start, again and again, is not told of each time.
+const AFTER_ONE: u64 = 60;
+const WAITS: std::ops::RangeInclusive<u64> = 10..=120;
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// `{"day":"2026-12-22"}` and some room.
 const MAX_ANSWER: u64 = 256;
@@ -66,6 +72,18 @@ struct Kept {
     /// up to 2.2.1, which did not say that a refusal is counted: they are not told of.
     #[serde(skip_serializing_if = "Option::is_none")]
     refusal: Option<Refusal>,
+    /// The wait the relay asked for with its last answer, in minutes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    every: Option<u64>,
+    /// The minutes that the last message said it stands for, once the relay counted it, until the game's end is told.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stands: Option<u64>,
+}
+
+impl Kept {
+    fn every(&self) -> u64 {
+        self.every.filter(|minutes| WAITS.contains(minutes) && minutes % 10 == 0).unwrap_or(EVERY)
+    }
 }
 
 /// Each step is told once in the life of this launcher, whatever the player does with the switch afterwards.
@@ -87,11 +105,15 @@ struct Play<'a> {
     v: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     last: Option<&'a str>,
+    #[serde(rename = "for")]
+    minutes: u64,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct Answer {
     day: String,
+    #[serde(default)]
+    every: Option<u64>,
 }
 
 /// One writer of [`FILE`] at a time: the game's lines and the thread that waits for the answer.
@@ -126,23 +148,59 @@ pub fn playing(base: &Path) {
 
 /// [`playing`] at `now` to `relay`; the thread that sends, or `None` when it is not time or the player turned it off.
 fn tell(base: &Path, relay: String, version: &'static str, now: u64) -> Option<thread::JoinHandle<()>> {
-    let last = {
+    let (last, minutes) = {
         let _one = KEPT.lock().unwrap_or_else(|e| e.into_inner());
         let mut kept = load(base);
         // A clock set back by a lot is a new start, not a wait of years.
-        if now.abs_diff(kept.sent_at) < EVERY || !wanted(base) {
+        if now.abs_diff(kept.sent_at) < kept.every() * 60 || !wanted(base) {
             return None;
         }
         // Written first: a message that cannot be noted could be sent again at once.
-        kept.sent_at = now;
+        (kept.sent_at, kept.stands) = (now, None);
         save(base, &kept).ok()?;
-        kept.day
+        (kept.day.clone(), kept.every())
     };
     let base = base.to_owned();
     Some(thread::spawn(move || {
-        let Ok(day) = send(&relay, version, last.as_deref()) else { return };
+        let Ok(Answer { day, every }) = send(&relay, version, last.as_deref(), minutes) else { return };
         let _one = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = save(&base, &Kept { day: Some(day), ..load(&base) });
+        let _ = save(&base, &Kept { day: Some(day), every, stands: Some(minutes), ..load(&base) });
+    }))
+}
+
+/// The game ended: the relay is told, if it counts that game still. Called once, as the game's process is gone.
+pub fn ended(base: &Path) {
+    if let Some(relay) = address_book::relay(STOP).filter(|_| released()) {
+        let _ = tell_end(base, relay, stats::now());
+    }
+}
+
+/// [`ended`] at `now` to `relay`; the thread that sends, or `None` when nothing of this game stands there.
+fn tell_end(base: &Path, relay: String, now: u64) -> Option<thread::JoinHandle<()>> {
+    #[derive(Serialize)]
+    struct End {
+        stop: u64,
+        #[serde(rename = "for")]
+        minutes: u64,
+    }
+    let end = {
+        let _one = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = load(base);
+        let minutes = kept.stands.take()?;
+        let stop = now.checked_sub(kept.sent_at).filter(|ago| *ago < minutes * 60)?;
+        // The next game is told of as it starts, or a minute from now.
+        kept.sent_at = (now + AFTER_ONE).saturating_sub(kept.every() * 60);
+        save(base, &kept).ok()?;
+        if !wanted(base) {
+            return None;
+        }
+        End { stop, minutes }
+    };
+    Some(thread::spawn(move || {
+        let _ = client(&relay).and_then(|client| {
+            let message = client.post(&relay).header("Content-Type", "application/json").header("User-Agent", NO_VERSION);
+            answer(message.body(serde_json::to_vec(&end)?), MAX_ANSWER)
+        });
     }))
 }
 
@@ -296,15 +354,15 @@ fn answer(asked: RequestBuilder, most: u64) -> Result<Vec<u8>> {
 }
 
 /// One message to `relay`, and the day it answers.
-fn send(relay: &str, version: &str, last: Option<&str>) -> Result<String> {
+fn send(relay: &str, version: &str, last: Option<&str>, minutes: u64) -> Result<Answer> {
     let message = client(relay)?
         .post(relay)
         .header("Content-Type", "application/json")
-        .body(serde_json::to_vec(&Play { v: version, last })?);
+        .body(serde_json::to_vec(&Play { v: version, last, minutes })?);
     let bytes = answer(message, MAX_ANSWER)?;
-    let Answer { day } = serde_json::from_slice(&bytes)?;
-    ensure!(message::parse_day(&day).is_some(), "not a day");
-    Ok(day)
+    let said: Answer = serde_json::from_slice(&bytes)?;
+    ensure!(message::parse_day(&said.day).is_some(), "not a day");
+    Ok(said)
 }
 
 /// That somebody refused to be counted, or came back, to `relay`: nothing else is in it.
@@ -380,6 +438,8 @@ mod tests {
     use fake::ok;
 
     const NOW: u64 = 1_797_940_800;
+    /// Until the next message, in seconds.
+    const AGAIN: u64 = EVERY * 60;
 
     fn relay(answers: &[&str]) -> (&'static str, thread::JoinHandle<Vec<String>>) {
         fake::relay("/v1/play", answers)
@@ -391,13 +451,13 @@ mod tests {
     }
 
     #[test]
-    fn the_message_is_the_version_and_the_last_day_and_nothing_else() {
+    fn the_message_is_the_version_the_last_day_and_its_wait_and_nothing_else() {
         let base = tempfile::tempdir().unwrap();
         let (address, server) = relay(&[&ok(r#"{"day":"2026-12-22"}"#), &ok(r#"{"day":"2026-12-23"}"#)]);
         assert!(told(base.path(), address, NOW));
-        assert!(told(base.path(), address, NOW + EVERY));
+        assert!(told(base.path(), address, NOW + AGAIN));
         let asked = server.join().unwrap();
-        for (text, body) in asked.iter().zip([r#"{"v":"2.2.0"}"#, r#"{"v":"2.2.0","last":"2026-12-22"}"#]) {
+        for (text, body) in asked.iter().zip([r#"{"v":"2.2.0","for":60}"#, r#"{"v":"2.2.0","last":"2026-12-22","for":60}"#]) {
             let (head, sent) = text.split_once("\r\n\r\n").unwrap();
             assert_eq!(sent, body);
             let mut lines: Vec<String> = head.lines().map(str::to_ascii_lowercase).collect();
@@ -415,26 +475,81 @@ mod tests {
                 ]
             );
         }
-        assert_eq!(load(base.path()), Kept { day: Some("2026-12-23".into()), sent_at: NOW + EVERY, refusal: None });
+        assert_eq!(load(base.path()), Kept { day: Some("2026-12-23".into()), sent_at: NOW + AGAIN, refusal: None, stands: Some(EVERY), ..Kept::default() });
     }
 
     #[test]
-    fn never_two_messages_within_ten_minutes_even_after_a_restart() {
+    fn never_two_messages_within_the_hour_even_after_a_restart() {
         let base = tempfile::tempdir().unwrap();
         // Refused, and nobody there: a message that failed counts, it is not sent again.
         let (address, server) = relay(&["HTTP/1.1 429 Too Many\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"]);
         assert!(told(base.path(), address, NOW));
         assert_eq!(server.join().unwrap().len(), 1);
-        for later in [0, 1, EVERY - 1] {
+        for later in [0, 1, AGAIN - 1] {
             assert!(!told(base.path(), address, NOW + later), "{later} s later");
         }
         // Everything that lasts is in the file: this is what another launcher, or the next game, reads.
-        assert_eq!(load(base.path()), Kept { day: None, sent_at: NOW, refusal: None });
-        assert!(told(base.path(), "http://127.0.0.1:9/v1/play", NOW + EVERY), "tried, with no relay there");
-        assert!(!told(base.path(), address, NOW + EVERY + 5));
+        assert_eq!(load(base.path()), Kept { day: None, sent_at: NOW, refusal: None, ..Kept::default() });
+        assert!(told(base.path(), "http://127.0.0.1:9/v1/play", NOW + AGAIN), "tried, with no relay there");
+        assert!(!told(base.path(), address, NOW + AGAIN + 5));
         // The clock put right by a few seconds, then set back by a day.
-        assert!(!told(base.path(), address, NOW + EVERY - 3));
+        assert!(!told(base.path(), address, NOW + AGAIN - 3));
         assert!(told(base.path(), "http://127.0.0.1:9/v1/play", NOW - 86_400));
+    }
+
+    /// The relay can ask for another wait, for the day it has too many of them or none to spare; not for one out of reason.
+    #[test]
+    fn the_relay_says_how_long_to_wait() {
+        let base = tempfile::tempdir().unwrap();
+        let said = |every: &str| ok(&format!(r#"{{"day":"2026-12-22","every":{every}}}"#));
+        let (answers, mut at) = (["60", "10", "5", "25", "100000", "30"], NOW);
+        let replies: Vec<String> = answers.iter().map(|every| said(every)).collect();
+        let (address, server) = relay(&replies.iter().map(String::as_str).collect::<Vec<_>>());
+        for wait in [60, 10, 60, 60, 60, 30] {
+            assert!(told(base.path(), address, at));
+            assert!(!told(base.path(), address, at + wait * 60 - 1), "{wait}");
+            at += wait * 60;
+        }
+        let stood: Vec<String> = server.join().unwrap().iter().map(|sent| sent.rsplit_once("\"for\":").unwrap().1.to_owned()).collect();
+        assert_eq!(stood, ["60}", "60}", "10}", "60}", "60}", "60}"]);
+    }
+
+    /// `tell_end`, waited for; whether a message left.
+    fn end_told(base: &Path, relay: &str, now: u64) -> bool {
+        tell_end(base, relay.to_owned(), now).map(|sent| sent.join().unwrap()).is_some()
+    }
+
+    #[test]
+    fn the_end_of_a_game_is_told_once_and_the_next_one_a_minute_later() {
+        let base = tempfile::tempdir().unwrap();
+        let day = ok(r#"{"day":"2026-12-22","every":60}"#);
+        let counted = ok(r#"{"counted":true}"#);
+        let (address, server) = relay(&[&day, &counted, &day, &day]);
+        // Nothing was said of a game: nothing of its end.
+        assert!(!end_told(base.path(), address, NOW));
+        assert!(told(base.path(), address, NOW));
+        assert!(end_told(base.path(), address, NOW + 1_260));
+        assert!(!end_told(base.path(), address, NOW + 1_261), "once");
+        assert!(!told(base.path(), address, NOW + 1_260 + AFTER_ONE - 1));
+        assert!(told(base.path(), address, NOW + 1_260 + AFTER_ONE));
+        // The PC slept through the hour it stood for: the relay counts that game no more.
+        let late = NOW + 1_260 + AFTER_ONE + AGAIN;
+        assert!(!end_told(base.path(), address, late));
+        assert!(told(base.path(), address, late));
+        let asked = server.join().unwrap();
+        assert!(asked[1].ends_with("\r\n\r\n{\"stop\":1260,\"for\":60}"), "{}", asked[1]);
+        assert!(!asked[1].contains(updater::CURRENT_VERSION), "without the version: {}", asked[1]);
+    }
+
+    /// A message the relay did not take stands for nothing there, and a player who refused meanwhile is told of no more.
+    #[test]
+    fn the_end_of_a_game_nobody_counted_is_not_told() {
+        let base = tempfile::tempdir().unwrap();
+        assert!(told(base.path(), "http://127.0.0.1:9/v1/play", NOW));
+        assert!(!end_told(base.path(), "http://127.0.0.1:9/v1/stop", NOW + 60));
+        save(base.path(), &Kept { sent_at: NOW, stands: Some(60), ..Kept::default() }).unwrap();
+        fs::write(base.path().join("launcher-config.json"), r#"{"countPlays":false}"#).unwrap();
+        assert!(!end_told(base.path(), "http://127.0.0.1:9/v1/stop", NOW + 60));
     }
 
     #[test]
@@ -456,13 +571,13 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let (address, server) = relay(&answers.iter().map(String::as_str).collect::<Vec<_>>());
         for i in 0..answers.len() as u64 {
-            assert!(told(base.path(), address, NOW + i * EVERY));
+            assert!(told(base.path(), address, NOW + i * AGAIN));
             assert_eq!(load(base.path()).day.as_deref(), Some("2026-12-22"), "answer {i}");
         }
         assert_eq!(server.join().unwrap().len(), answers.len());
         // A day written by hand that is not one is not sent.
         fs::write(path(base.path()), r#"{"day":"<script>","sentAt":3}"#).unwrap();
-        assert_eq!(load(base.path()), Kept { day: None, sent_at: 3, refusal: None });
+        assert_eq!(load(base.path()), Kept { day: None, sent_at: 3, refusal: None, ..Kept::default() });
     }
 
     #[test]
@@ -479,7 +594,7 @@ mod tests {
         fs::write(&config, r#"{"language":"fr"}"#).unwrap();
         assert!(told(base.path(), nobody, NOW));
         fs::write(&config, r#"{"countPlays":true}"#).unwrap();
-        assert!(told(base.path(), nobody, NOW + EVERY));
+        assert!(told(base.path(), nobody, NOW + AGAIN));
     }
 
     #[test]
@@ -552,7 +667,7 @@ mod tests {
     fn a_refusal_is_told_once_and_says_nothing_but_that() {
         let base = tempfile::tempdir().unwrap();
         // A player counted until now: neither the day nor the time of it goes along.
-        save(base.path(), &Kept { day: Some("2026-12-25".into()), sent_at: NOW, refusal: None }).unwrap();
+        save(base.path(), &Kept { day: Some("2026-12-25".into()), sent_at: NOW, refusal: None, ..Kept::default() }).unwrap();
         let (address, server) = fake::relay("/v1/refused", &[&ok(COUNTED)]);
         turn(base.path(), false, address);
         let asked = server.join().unwrap();
@@ -572,14 +687,14 @@ mod tests {
                 "user-agent: mandy-launcher".to_owned(),
             ]
         );
-        assert_eq!(load(base.path()), Kept { day: Some("2026-12-25".into()), sent_at: NOW, refusal: Some(Refusal::Told) });
+        assert_eq!(load(base.path()), Kept { day: Some("2026-12-25".into()), sent_at: NOW, refusal: Some(Refusal::Told), ..Kept::default() });
         // Then nothing any more: not at the next starts, nor with another setting saved, nor for a game.
         for _ in 0..3 {
             assert!(tell_refusal(base.path(), NOBODY.to_owned()).is_none());
         }
         note(base.path(), false, false);
         assert!(tell_refusal(base.path(), NOBODY.to_owned()).is_none());
-        assert!(!told(base.path(), "http://127.0.0.1:9/v1/play", NOW + EVERY));
+        assert!(!told(base.path(), "http://127.0.0.1:9/v1/play", NOW + AGAIN));
     }
 
     #[test]
@@ -690,7 +805,7 @@ mod tests {
         let (address, server) = relay(&[&ok(r#"{"day":"2026-12-26"}"#)]);
         assert!(told(base.path(), address, NOW));
         server.join().unwrap();
-        assert_eq!(load(base.path()), Kept { day: Some("2026-12-26".into()), sent_at: NOW, refusal: Some(Refusal::Back) });
+        assert_eq!(load(base.path()), Kept { day: Some("2026-12-26".into()), sent_at: NOW, refusal: Some(Refusal::Back), stands: Some(EVERY), ..Kept::default() });
     }
 
     #[test]
@@ -719,13 +834,13 @@ mod tests {
     #[test]
     fn no_test_can_reach_the_teams_relay() {
         const RELAY: &str = "https://relay.example/v1/play";
-        let error = send(RELAY, "2.2.0", None).unwrap_err();
+        let error = send(RELAY, "2.2.0", None, EVERY).unwrap_err();
         assert!(error.to_string().starts_with("a test reached for"), "{error}");
         assert!(send_refusal("https://relay.example/v1/refused", true).unwrap_err().to_string().starts_with("a test reached for"));
         assert!(ask("https://relay.example/v1/now").unwrap_err().to_string().starts_with("a test reached for"));
         // Nor through the thread a game starts.
         let base = tempfile::tempdir().unwrap();
         assert!(told(base.path(), RELAY, NOW));
-        assert_eq!(load(base.path()), Kept { day: None, sent_at: NOW, refusal: None }, "nothing answered");
+        assert_eq!(load(base.path()), Kept { day: None, sent_at: NOW, refusal: None, ..Kept::default() }, "nothing answered");
     }
 }

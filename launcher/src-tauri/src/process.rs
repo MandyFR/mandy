@@ -1843,7 +1843,7 @@ impl Taken {
 
 impl Output {
     /// The native engine says when its game begins, and nothing while it goes on: once a minute the count of who plays hears of it from here. (It sends
-    /// every ten minutes, and nothing for a player who does not want to be counted.)
+    /// every hour, and nothing for a player who does not want to be counted.)
     fn still_plays(&mut self, now: Instant) {
         const EVERY: Duration = Duration::from_secs(60);
         let due = self.beat.is_none_or(|at| now.duration_since(at) >= EVERY);
@@ -2403,6 +2403,11 @@ impl Runner {
                 exit = polled?;
                 if exit.is_some() {
                     exited_at = Some(Instant::now());
+                    if output.status.kind == Kind::Play
+                        && let Some((base, _)) = &output.taken.record
+                    {
+                        live_count::ended(base);
+                    }
                 }
             }
             if exited_at.is_some_and(|time| time.elapsed() > Duration::from_secs(1)) {
