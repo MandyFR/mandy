@@ -14,6 +14,18 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// Beside the pack.
 pub const FILE: &str = "render.woven.pack";
+/// The version of these forms, as with [`super::packed`]'s.
+const VERSION: u32 = 2;
+
+/// What the file is made for, beside a pack that is made for `pack` ([`super::beside`]).
+pub fn made_for(pack: &str) -> String {
+    format!("{pack} {VERSION}{}", tried())
+}
+
+/// What was asked for to measure with (`LEONIDA_NATIVE_PACK_LANES`): files made with it are others.
+pub(super) fn tried() -> String {
+    std::env::var("LEONIDA_NATIVE_PACK_LANES").map_or_else(|_| String::new(), |said| format!("-{}", said.replace(char::is_whitespace, "")))
+}
 
 const NVIDIA: u32 = 0x10de;
 
@@ -47,6 +59,10 @@ pub fn is_wanted_for(kind: &str) -> bool {
 }
 
 pub(super) fn wanted() -> bool {
+    #[cfg(test)]
+    if let Some(wanted) = super::beside::TEST_WANTED.get() {
+        return wanted;
+    }
     FOR_IT.load(Relaxed) && is_asked()
 }
 

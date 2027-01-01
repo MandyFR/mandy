@@ -103,10 +103,6 @@ const SPARED: &[(&str, &str, &str)] = &[
 /// (And once more for every card: a pack from when number 7 was in the making may be without a part of what that number changed.)
 const AGAIN: &[(u32, &str, &str)] =
     &[(3, "amd-64-rdna2", ".1"), (3, "amd-64-later", ".1"), (5, "amd-64-later", ".1"), (6, "intel-", ".2"), (6, "", ".1"), (7, "", ".1")];
-/// The same for the packed forms beside it (`render/packed.rs`), which are made for whoever wants them and leave the pack as it is.
-const PACKED_IS: u32 = 1;
-/// And for the mesh programs with several lanes in a thread (`render/woven.rs`).
-const WOVEN_IS: u32 = 2;
 /// In front of what the launcher shows of a start that takes minutes: `@progress <shaders | pipelines> <done> <of so many> <seconds left>`, the one
 /// form it reads. Its own process says so with this variable.
 const PROGRESS: &str = "@progress ";
@@ -199,19 +195,16 @@ fn begin(exe: &Path, only_prepares: bool) -> Said<u8> {
         make_pack(&parts.maker, game, &at.made, [&card.kind, &off, &made_for], since, &file, !has_pipelines)?;
     }
     if render::woven::is_wanted_for(&card.kind) {
-        // (Without them everything runs as it did.)
+        // (Without them everything runs from the pack alone. What another version left there is not opened: `render/beside.rs`.)
         let woven = Beside { file: render::woven::FILE, word: "--woven", switch: "LEONIDA_NATIVE_SHADER_LANES", still: STILL };
-        if let Err(why) = make_beside(&woven, &parts.maker, game, &at.made, &card.kind, &format!("{made_for} {WOVEN_IS}{}", tried_lanes())) {
+        if let Err(why) = make_beside(&woven, &parts.maker, game, &at.made, &card.kind, &render::woven::made_for(&made_for)) {
             println!("native: no mesh programs with several lanes in a thread: {why}");
         }
     }
-    // (They are made with several lanes in a thread too, or without. Those made before 2.2.8 had one lane in a thread for whoever had not set the switch; they
-    // are not made anew for that alone.)
-    let lanes = if render::woven::is_wanted_for(&card.kind) { format!("-lanes{}", tried_lanes()) } else { String::new() };
     if render::packed::is_wanted_for(&card.kind)
-        && let Err(why) = make_beside(&PACKED, &parts.maker, game, &at.made, &card.kind, &format!("{made_for} {PACKED_IS}{lanes}"))
+        && let Err(why) = make_beside(&PACKED, &parts.maker, game, &at.made, &card.kind, &render::packed::made_for(&made_for))
     {
-        // (Without them everything runs as it did.)
+        // (As with those.)
         println!("native: no programs with 16-bit values two to a dword: {why}");
     }
     let program = at.made.join(PROGRAM);
@@ -590,11 +583,6 @@ struct Beside {
 /// The packed forms of the mesh programs and of those behind them.
 const PACKED: Beside = Beside { file: render::packed::FILE, word: "--packed", switch: "LEONIDA_NATIVE_HALF_PAIRS", still: STILL };
 
-/// What was asked for to measure with (`LEONIDA_NATIVE_PACK_LANES`): files made with it are others.
-fn tried_lanes() -> String {
-    std::env::var("LEONIDA_NATIVE_PACK_LANES").map_or_else(|_| String::new(), |said| format!("-{}", said.replace(char::is_whitespace, "")))
-}
-
 /// Makes such a file. Nothing is done where it is there already; a word that it came to harm (`render/pack.rs`) has it made again.
 fn make_beside(what: &Beside, maker: &Path, game: &Path, made: &Path, kind: &str, made_for: &str) -> Said<()> {
     let of_it = |end: &str| made.join(format!("{}{end}", what.file));
@@ -873,6 +861,32 @@ mod tests {
         let stands = maker("stands.cmd", "@echo @progress shaders 5 10 0\r\n@ping -n 15 127.0.0.1 >nul\r\n@echo late>\"%~2\"\r\n");
         let ended = make_beside(&Beside { still: 3.0, ..PACKED }, &stands, Path::new("game"), &at.0, "nvidia-32", "game nvidia-32 4 1");
         assert!(ended.as_ref().is_err_and(|why| why.contains("0xc0000194")), "{ended:?}");
+    }
+
+    /// A new version has made its pack, and its maker ends half way through the packed forms. Those of the version before are still there, with their note:
+    /// the renderer opened them beside the new pack, and the player was told that there are none.
+    #[test]
+    fn packed_forms_of_another_pack_are_not_opened() {
+        let at = Scratch::new("half");
+        let maker = |name: &str, text: &str| {
+            std::fs::write(at.0.join(name), text).unwrap();
+            at.0.join(name)
+        };
+        let (makes, ends) = (maker("makes.cmd", "@echo %3 %6 %7>\"%~2\"\r\n"), maker("ends.cmd", "@echo half>\"%~2\"\r\n@exit /b 1\r\n"));
+        let pack = |number| {
+            std::fs::write(at.0.join(PACK), b"12345").unwrap();
+            std::fs::write(note(&at.0), format!("game nvidia-32 {number} 5")).unwrap();
+            render::packed::made_for(&format!("game nvidia-32 {number}"))
+        };
+        let make = |by: &Path, made_for: &str| make_beside(&PACKED, by, Path::new("game"), &at.0, "nvidia-32", made_for);
+        let opened = || render::beside::file(&at.0.join(PACK), render::packed::FILE, render::packed::made_for).is_some_and(|file| file.is_ok());
+        assert!(!opened(), "there are none");
+        make(&makes, &pack("6.1")).unwrap();
+        assert!(opened());
+        let new = pack("7.1");
+        assert!(make(&ends, &new).is_err() && at.0.join(render::packed::FILE).is_file() && !opened());
+        make(&makes, &new).unwrap();
+        assert!(opened());
     }
 
     #[test]
