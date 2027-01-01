@@ -946,7 +946,7 @@ pub(crate) fn one_queue() -> bool {
     if TEST_ONE_QUEUE.get() {
         return true;
     }
-    recording() > BUILT
+    recording() > BUILT && !super::async_kept::wanted()
 }
 
 #[cfg(test)]
@@ -1002,7 +1002,7 @@ pub fn recording_threads(base: usize) {
     match place(s, base, tls, threads) {
         Ok(replayed) => {
             THREADS.store(threads, Ordering::Relaxed);
-            tracing::info!("recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off");
+            tracing::info!("recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute {}", if one_queue() { "off" } else { "on" });
         }
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }
@@ -1112,7 +1112,12 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    if super::async_kept::wanted() {
+        // SAFETY: as for the patches above.
+        unsafe { super::async_kept::place(base, threads, detour) }?;
+    } else {
+        patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    }
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
 }

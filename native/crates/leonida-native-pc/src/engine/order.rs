@@ -479,6 +479,7 @@ impl State {
                     }
                     // (Another stays where it is, and still keeps the others busy.)
                     w.ready &= may != May::Longest || is as u32 == awaited;
+                    w.ready &= super::async_kept::may_go_ahead(is as u32);
                 }
                 n += 1;
             }
@@ -504,6 +505,7 @@ impl State {
             }
             super::phases::takes(job(0));
             let kind = kind(job(0));
+            super::async_kept::taken(kind as u32, chosen > 0);
             let its = self.kinds.get(kind)?;
             its.taken.store(now, Relaxed);
             if kind as u32 == awaited {
