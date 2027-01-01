@@ -174,6 +174,7 @@ pub(crate) mod streamline;
 mod stretch;
 mod stuck;
 pub(crate) mod submit;
+mod target_spares;
 pub(crate) mod targets;
 mod targets_ahead;
 pub(crate) mod textures;

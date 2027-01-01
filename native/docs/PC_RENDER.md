@@ -368,6 +368,17 @@ shaders to write through show nothing until then, and whoever records waits unti
 either, between the copy back and the next one there. The log's line of the textures says how many have twins, and how much those without save.
 `LEONIDA_NATIVE_TWINS_WHEN_WRITTEN=0`: all from the beginning, for good.
 
+### Textures ahead of need
+
+What the entry to the world wants, some 650 at once, a thread makes while the game loads, from what the last run wanted (`targets_ahead.rs`).
+
+In play the engine first draws into a small texture when it is needed: a shadow map of a lamp that comes near, above all. Whoever records made it then and
+stood for it, a tenth of a millisecond as a rule and many when Windows was busy with the card's memory. So one or two of each kind that comes again lie ready
+(`target_spares.rs`): of a lamp's square shadow maps after the first, of anything else after the second. Nobody ever did anything with them, so one that is
+handed out is what would have been made. They take 24 MiB in all at the most, 6 on a card with at most 10 GiB, 2 when that one is short of memory and none
+when another is full; none that would take more than a third of that. A minute after the last of a kind was wanted they go. Who takes one
+waits for nobody. The log's line of the textures says how many were made and used. `LEONIDA_NATIVE_TARGET_SPARES=0`: each is made when it is needed.
+
 ### What the processor reads
 
 The game's code reads a few textures the card draws (the exposure, what lies under the crosshair, a map's tiles). It lays exactly those out in plain rows
@@ -2083,6 +2094,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_INSIDE_AS_RX7000=0` | a Radeon 740M to 890M or 8000S inside a processor is not spared what an RX 7000 is (thin cables drawn wider, plants thrown up all at once, a question asked in every round of a loop), and has the shaders of the newer cards |
 | `LEONIDA_NATIVE_PATCH_INSERTQ=0` | on processors without `insertq` (Intel's) each one the game runs is an exception done in software, some 4 microseconds each; without this the first one at a place makes that place a call to native code, some 4 nanoseconds |
 | `LEONIDA_NATIVE_TARGETS_AHEAD=0` | the engine's own pictures for the entry to the world, some 650 at once, are each made when they are needed; without this a thread makes those of the last run while the game loads, as long as 2 GiB of the card stay free, and lets go what nobody wanted |
+| `LEONIDA_NATIVE_TARGET_SPARES=0` | a small texture the engine draws into (a lamp's shadow map) is always made when it is needed; without this one or two of each kind that comes again lie ready (`target_spares.rs`) |
 | `LEONIDA_NATIVE_HAIR_PIECES=0` | the engine's buffer of hair strands has memory as a whole, and not where its parts lie (`hair_pieces.rs`) |
 | `LEONIDA_NATIVE_FADES_FIRST=0` | the forms with the quad mask of what the start makes are made when something first fades, where no list has them (`Programs::fades`) |
 | `LEONIDA_NATIVE_UPSCALER_ANSWERS_AT_ONCE=0` | the engine's questions to the upscaler (where the next picture lies within a pixel, and how many such places there are) wait until nobody records a picture with it, as before; without this only those to AMD's FSR, which answers them itself (`dlss.rs`, `asks_context`) |

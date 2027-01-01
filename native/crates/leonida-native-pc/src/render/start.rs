@@ -225,6 +225,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         thread("pc-targets".into(), Box::new(move || super::targets_ahead::work(&textures, &folder, &budget)))?;
     }
     {
+        let textures = r.textures.clone();
+        thread("pc-target-spares".into(), Box::new(move || super::target_spares::work(&textures)))?;
+    }
+    {
         let f = files.clone();
         thread("pc-files".into(), Box::new(move || f.work()))?;
     }

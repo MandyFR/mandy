@@ -567,6 +567,8 @@ pub(crate) struct Textures {
     left: OnceLock<Box<dyn Fn(u64, u64) + Send + Sync>>,
     /// Those that were made before anybody wanted them.
     pub(super) ahead: super::targets_ahead::Ahead,
+    /// Small ones of kinds that come again.
+    pub(super) spares: super::target_spares::Spares,
 }
 
 #[derive(Default)]
@@ -636,6 +638,7 @@ impl Textures {
             sharing: OnceLock::new(),
             left: OnceLock::new(),
             ahead: Default::default(),
+            spares: Default::default(),
         })
     }
 
@@ -1143,8 +1146,9 @@ impl Textures {
             }
             return Some(t);
         }
-        match self.ahead.take(&shape).map_or_else(|| self.make(shape), Ok) {
+        match self.ahead.take(&shape).or_else(|| self.spares.take(&shape)).map_or_else(|| self.make(shape), Ok) {
             Ok(mut t) => {
+                self.spares.ask(&shape, t.bytes);
                 (t.laid, t.in_place) = (words[11], self.in_place(&t, object, words));
                 let t = Arc::new(t);
                 #[cfg(test)]
@@ -1544,7 +1548,7 @@ impl Textures {
         );
         format!(
             "textures: {there} there with {} MiB; {} made ({} at a used address, {} released, {} failed, {} in place of a file's), {} MiB asked for in all; {twins}; {} the title's processor \
-             reads, for which {} copies carried {} MiB ({} put off by a frame){}",
+             reads, for which {} copies carried {} MiB ({} put off by a frame){}{}",
             bytes >> 20,
             c.made.load(Relaxed),
             c.again.load(Relaxed),
@@ -1556,7 +1560,8 @@ impl Textures {
             c.rows.load(Relaxed),
             c.row_bytes.load(Relaxed) >> 20,
             c.rows_later.load(Relaxed),
-            self.old_ones()
+            self.old_ones(),
+            self.spares.line()
         )
     }
 }
