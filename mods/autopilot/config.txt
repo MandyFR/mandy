@@ -17,6 +17,7 @@ key = none               # a key that turns the autopilot on and off: F9, K, Num
 autopilot_benchmark = false   # start the benchmark by itself once the player is in the world
 benchmark_laps = 1            # how many laps
 benchmark_exit = false        # end the title once the report is written
+benchmark_fixed_day = false   # hold noon and am_sunny during the benchmark
 # While the benchmark runs (true by default; false to turn one off):
 no_damages = true             # the vehicle and the player take no damage
 infinite_fuel = true          # the tank is kept full and cannot leak, the engine stays whole

@@ -32,6 +32,7 @@ foreach ($name in @($cfg.Keys)) {
     if ($over) { $cfg[$name] = $over }
 }
 
+$fixedDay = $cfg['fixed_day'] -in 'true', '1', 'on', 'yes'
 $leonida = $cfg['leonida']
 if (-not $leonida) {
     $built = Join-Path $repo 'target\x86_64-pc-windows-msvc\release\leonida.exe'
@@ -106,7 +107,7 @@ function Test-DataFolder {
     if (-not [IO.File]::Exists([IO.Path]::Combine($asked, 'bench-folder.txt'))) { return "LEONIDA_DATA_DIR ($asked) has no bench-folder.txt, the file that says it is the bench's own and not a player's" }
 }
 $why = Test-DataFolder
-if ($why -and $native) { throw "${why}: set it to a folder of the bench's own, with a copy of the saves (README.md, `"The saves`")" }
+if ($why -and ($native -or $fixedDay)) { throw "${why}: set it to a folder of the bench's own, with a copy of the saves (README.md, `"The saves`")" }
 if ($why) { Write-Warning "${why}: this run drives and saves there. README.md, `"The saves`", has how to give the bench its own." }
 
 if ($native) {
@@ -133,6 +134,7 @@ $json = Join-Path $modDir 'mod.json'
 $set = [ordered]@{
     skip_menus = 'true'; autopilot_benchmark = 'true'; benchmark_laps = $cfg['laps']; benchmark_exit = $cfg['exit']
     vehicle = $cfg['vehicle']; style = $cfg['style']; no_npc = $cfg['no_npc']; no_damages = $cfg['no_damages']
+    benchmark_fixed_day = if ($fixedDay) { 'true' } else { 'false' }
     infinite_fuel = 'true'; spawn_vehicle = 'false'; start_on = 'false'
 }
 $lines = foreach ($line in Get-Content (Join-Path $modDir 'config.txt')) {
@@ -219,7 +221,18 @@ if ($native) {
     $laps = @(if ($i -ge 0) { $clean[$i..($clean.Count - 1)] })
 }
 $from = $laps | Where-Object { $_ -match 'Benchmark start:' } | Select-Object -First 1 | ForEach-Object { At $_ }
-$to = $laps | Where-Object { $_ -match 'Benchmark: lap \d+ in' } | Select-Object -Last 1 | ForEach-Object { At $_ }
+$lastLap = $laps | Where-Object { $_ -match 'Benchmark: lap \d+ in' } | Select-Object -Last 1
+$to = At $lastLap
+$light = 'unknown'
+if ($native -and -not $why -and $from -and $to -and $from -le $to) {
+    $light = 'probably day'
+    # Keep the last drive and stop at its last lap, even when two lines share a timestamp.
+    $last = [array]::LastIndexOf($laps, $lastLap)
+    foreach ($l in $laps[0..$last] -match 'street lamps: at the most ') {
+        $t = At $l
+        if ($t -and $t -ge $from -and $t -le $to) { $light = 'night seen'; break }
+    }
+}
 $fps = @(); $prep = @(); $p95 = @(); $p99 = @(); $longest = 0.0
 foreach ($l in $clean) {
     $t = At $l
@@ -278,6 +291,8 @@ $lost = @($clean | Where-Object { $_ -match 'device (removed|lost|hung)' }).Coun
 $head = @(
     "# autopilot benchmark $stamp, leonida $build"
     "# settings: $(($vars | Sort-Object) -join ' ')"
+    "# lighting: $light"
+    if ($fixedDay) { "# fixed day: requested" }
 )
 $summary = if ($why) { $head + "# no measurement: $why" + "errors $errors, device lost $lost" } else { @(
     $head
