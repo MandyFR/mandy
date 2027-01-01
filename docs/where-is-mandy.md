@@ -66,6 +66,7 @@ launcher works**: it asks nothing of anybody, offers no update, and says so in i
 | `books` | more folders to read this file from, eight at most: the places renew themselves. They end with `/` |
 | `files` | the same, each the whole address of the file, whatever its name. The launchers up to 2.2.0 leave it aside |
 | `gone` | the hosts that are no longer Mandy's, sixteen at most: `forge.example` (and all under it), `github.com` (Mandy's page there, and what copies it) |
+| `gone_links` | the same for the launchers from 2.2.8 on, which go by it instead of `gone` where it is there: besides a host, it can have the address of one account or repository, `https://hub.example/team`, and the rest of that site stays. The launchers before leave it aside, and would refuse the whole book for an address in `gone` |
 | `message` | the SHA-256 of the team's message of now, if there is one |
 | `signed`, `signature` | the whole book once more, as a text, and its signature |
 
@@ -157,6 +158,8 @@ A dead place does no harm: it says nothing. One that somebody else has taken ove
 2. Take its address out of `hosts` and `books`, add one to `seq`, and put the file at the places that are left.
 3. Two voices must say it (a signed book needs one), that host and, for the first of a voice, what it writes to not counting. From then on, and from
    the first moment of every later start, the launchers do not read it, ask it, download from it or link to it.
+   **An account lost is not the site**: put the site in `gone`, for the launchers up to 2.2.7, which know no better, and the
+   account's address alone in `gone_links`, for the later ones. `"gone_links": []` bans nothing for these.
 4. A book that would leave fewer than two voices able to agree is refused: open another place first, and name it in `books`.
 5. To take a host back, publish a later book without it in `gone`.
 
