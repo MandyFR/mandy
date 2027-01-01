@@ -7,8 +7,14 @@
 //! behind the other, and the first that does not fit fills the room up, so whoever comes behind it is in no reflection either. A card of 8 GB with memory
 //! to spare gets Medium's room for them: 40 MiB, in two buffers the engine makes from this number right after it has set it.
 //! `LEONIDA_NATIVE_BVH_LOW_CORNERS=0` keeps the engine's. (origin: NOTICE.md)
+//!
+//! The structures the engine builds itself may take 250 MiB at Low, and at Medium with the smaller console's settings, and 500 on the larger console. One
+//! that finds no room is left out of the frame, given back and asked for again in the next: in a crowd as many as a frame may have are built anew in every
+//! frame, and the picture waits for them. Such a card gets the 500 as well, under the same condition as the corners. It is a limit: memory comes behind the
+//! pieces as they are dealt out, but more of them do stay on the card then, so a card that is full already keeps 250.
+//! `LEONIDA_NATIVE_BVH_LOW_ROOM=0` keeps the engine's. (origin: NOTICE.md)
 
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use super::image;
 
@@ -63,7 +69,21 @@ const CORNERS_GUARDS: &[(usize, &[u8])] = &[
     (0x04ee_03b0, &[0x03, 0x7e, 0x1c, 0x89, 0x3d, 0x53, 0xd5, 0x52, 0x03]),
 ];
 
+/// How many bytes the structures of a frame may take. The engine makes its stretch from it right behind the call.
+const BYTES: usize = 0x0842_07e0;
+const LOW_BYTES: u64 = 250 << 20;
+const LARGER_BYTES: u64 = 500 << 20;
+/// Who writes that number at Low, and at the tiers above it (both of them, one chosen by the console), and who reads it.
+const BYTES_GUARDS: &[(usize, &[u8])] = &[
+    (0x0325_e763, &[0x48, 0xc7, 0x05, 0x72, 0x20, 0x1c, 0x05, 0x00, 0x00, 0xa0, 0x0f]),
+    (0x0325_e7e1, &[0xb8, 0x00, 0x00, 0xa0, 0x0f, 0xb9, 0x00, 0x00, 0x40, 0x1f]),
+    (0x00bf_b46b, &[0x48, 0x8b, 0x35, 0x6e, 0x53, 0x82, 0x07]),
+];
+
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// Which of the two rooms are asked for on such a card.
+static MORE_CORNERS: AtomicBool = AtomicBool::new(false);
+static MORE_BYTES: AtomicBool = AtomicBool::new(false);
 
 fn eligible(card_bytes: u64, enabled: bool) -> bool {
     enabled && card_bytes >= ROOMY_CARD
@@ -74,31 +94,52 @@ fn small(card_bytes: u64, enabled: bool) -> bool {
     enabled && (CORNERS_CARD..ROOMY_CARD).contains(&card_bytes)
 }
 
-/// The room for corners where the engine has set `own` for `tier`. `taken`: what other programs hold of the card past the usual (nothing: nobody knows);
-/// `left`: what the game can still put on it.
-fn corners(tier: u32, own: u32, taken: Option<u64>, left: Option<i64>) -> u32 {
-    let spare = taken == Some(0) && left.is_some_and(|left| left >= CORNERS_LEFT);
+/// Whether the card has memory to spare. `taken`: what other programs hold of it past the usual (nothing: nobody knows); `left`: what the game can still put
+/// on it.
+fn spare(taken: Option<u64>, left: Option<i64>) -> bool {
+    taken == Some(0) && left.is_some_and(|left| left >= CORNERS_LEFT)
+}
+
+/// The room for structures where the engine has set `own`, at whatever tier.
+fn bytes(own: u64, spare: bool) -> u64 {
+    if own == LOW_BYTES && spare { LARGER_BYTES } else { own }
+}
+
+/// The room for corners where the engine has set `own` for `tier`.
+fn corners(tier: u32, own: u32, spare: bool) -> u32 {
     if tier == 0 && own == LOW_CORNERS && spare { MEDIUM_CORNERS } else { own }
 }
 
 unsafe extern "system" fn size_small(tier: u32) {
     let base = BASE.load(Ordering::Acquire);
-    // SAFETY: the verified retail function, and the number it has just written, on its thread: the buffers are made from it behind this call.
+    // SAFETY: the verified retail function, and the numbers it has just written, on its thread: the buffers and the stretch are made from them behind this call.
     unsafe {
         let original: unsafe extern "system" fn(u32) = std::mem::transmute(base + SIZE_STRUCTURES);
         original(tier);
-        if tier != 0 || !crate::render::finds_with_rays() {
+        if !crate::render::finds_with_rays() {
             return;
         }
-        let room = (base + CORNERS) as *mut u32;
-        let own = room.read();
         let left = crate::render::card_memory_left().map(|(left, _)| left);
-        let now = corners(tier, own, crate::system::taken_by_others(), left);
-        if now != own {
-            room.write(now);
-        }
+        let spare = spare(crate::system::taken_by_others(), left);
         let left = left.map_or("an unknown number of".into(), |left| (left >> 20).to_string());
-        tracing::info!("BVH pool: room for {now} corners of moving objects a frame (the engine's: {own}), with {left} MiB left on the card");
+        if MORE_CORNERS.load(Ordering::Acquire) && tier == 0 {
+            let room = (base + CORNERS) as *mut u32;
+            let own = room.read();
+            let now = corners(tier, own, spare);
+            if now != own {
+                room.write(now);
+            }
+            tracing::info!("BVH pool: room for {now} corners of moving objects a frame (the engine's: {own}), with {left} MiB left on the card");
+        }
+        if MORE_BYTES.load(Ordering::Acquire) {
+            let room = (base + BYTES) as *mut u64;
+            let own = room.read();
+            let now = bytes(own, spare);
+            if now != own {
+                room.write(now);
+            }
+            tracing::info!("BVH pool: structures may take {} MiB (the engine's: {}), with {left} MiB left on the card", now >> 20, own >> 20);
+        }
     }
 }
 
@@ -170,11 +211,14 @@ unsafe extern "system" fn size_structures(tier: u32) {
 /// The title is mapped at base, hash verified, before startup.
 pub(super) unsafe fn install(hash: &str, base: usize, card_bytes: u64) {
     let large = eligible(card_bytes, super::enabled("LEONIDA_NATIVE_BVH_LARGE_POOL"));
-    let small = small(card_bytes, super::enabled("LEONIDA_NATIVE_BVH_LOW_CORNERS"));
+    let more = |name| small(card_bytes, super::enabled(name));
+    let (more_corners, more_bytes) = (more("LEONIDA_NATIVE_BVH_LOW_CORNERS"), more("LEONIDA_NATIVE_BVH_LOW_ROOM"));
+    let small = more_corners || more_bytes;
     if hash != image::BUILD || base == 0 || !(large || small) {
         return;
     }
-    let guards = GUARDS.iter().chain(if small { CORNERS_GUARDS } else { &[] });
+    let of = |on: bool, guards: &'static [(usize, &'static [u8])]| if on { guards } else { &[] };
+    let guards = GUARDS.iter().chain(of(more_corners, CORNERS_GUARDS)).chain(of(more_bytes, BYTES_GUARDS));
     for &(rva, bytes) in guards {
         if !image::matches(base, rva, bytes) {
             tracing::warn!(
@@ -184,6 +228,8 @@ pub(super) unsafe fn install(hash: &str, base: usize, card_bytes: u64) {
         }
     }
     BASE.store(base, Ordering::Release);
+    MORE_CORNERS.store(more_corners, Ordering::Release);
+    MORE_BYTES.store(more_bytes, Ordering::Release);
     // SAFETY: verified original call, same signature, no running title threads.
     match unsafe {
         leonida_native_loader::call_site(
@@ -192,7 +238,7 @@ pub(super) unsafe fn install(hash: &str, base: usize, card_bytes: u64) {
             if small { size_small as *const () as usize } else { size_structures as *const () as usize },
         )
     } {
-        Ok(()) if small => WATCHED.store(base, Ordering::Release),
+        Ok(()) if small => WATCHED.store(if more_corners { base } else { 0 }, Ordering::Release),
         Ok(()) => tracing::info!(
             "BVH pool: 1024 moving objects, {} MiB of dedicated memory",
             card_bytes >> 20
@@ -211,14 +257,28 @@ mod tests {
         assert_eq!(cards.map(|card| small(card, true)), [false, false, true, true, false, false]);
         assert!(!small(8188 << 20, false));
         assert!(cards.iter().all(|&card| !(small(card, true) && eligible(card, true))), "one call, one of them");
-        let room = |tier, taken, left| corners(tier, LOW_CORNERS, taken, left);
+        let room = |tier, taken, left| corners(tier, LOW_CORNERS, spare(taken, left));
         assert_eq!(room(0, Some(0), Some(CORNERS_LEFT)), MEDIUM_CORNERS);
         for (taken, left) in [(Some(1), Some(CORNERS_LEFT)), (None, Some(CORNERS_LEFT)), (Some(0), Some(CORNERS_LEFT - 1)), (Some(0), Some(-1)), (Some(0), None)] {
             assert_eq!(room(0, taken, left), LOW_CORNERS, "{taken:?} {left:?}");
         }
         assert_eq!([1, 2, 3].map(|tier| room(tier, Some(0), Some(i64::MAX))), [LOW_CORNERS; 3]);
         // Nothing but the engine's own number for Low is changed, so it never gets smaller.
-        assert_eq!([0, MEDIUM_CORNERS, 0x60_0000].map(|own| corners(0, own, Some(0), Some(i64::MAX))), [0, MEDIUM_CORNERS, 0x60_0000]);
+        assert_eq!([0, MEDIUM_CORNERS, 0x60_0000].map(|own| corners(0, own, true)), [0, MEDIUM_CORNERS, 0x60_0000]);
+    }
+
+    #[test]
+    fn structures_get_the_larger_consoles_room_only_where_the_card_has_it() {
+        let room = |own, taken, left| bytes(own, spare(taken, left));
+        assert_eq!(room(LOW_BYTES, Some(0), Some(CORNERS_LEFT)), LARGER_BYTES);
+        for (taken, left) in [(Some(1), Some(CORNERS_LEFT)), (None, Some(CORNERS_LEFT)), (Some(0), Some(CORNERS_LEFT - 1)), (Some(0), None)] {
+            assert_eq!(room(LOW_BYTES, taken, left), LOW_BYTES, "a full card keeps the engine's: {taken:?} {left:?}");
+        }
+        // Medium's own, Ultra's, and a number nobody knows.
+        assert_eq!([LARGER_BYTES, 700 << 20, 0].map(|own| bytes(own, true)), [LARGER_BYTES, 700 << 20, 0]);
+        // What the engine writes is what is looked for.
+        let number = |code: &[u8]| u64::from(u32::from_le_bytes(code[code.len() - 4..].try_into().unwrap()));
+        assert_eq!([number(BYTES_GUARDS[0].1), number(&BYTES_GUARDS[1].1[..5]), number(BYTES_GUARDS[1].1)], [LOW_BYTES, LOW_BYTES, LARGER_BYTES]);
     }
 
     #[test]
@@ -245,13 +305,17 @@ mod tests {
             let own = (0..half(header + 6)).map(|n| sections + 40 * n).find(|&s| (word(s + 12)..word(s + 12) + word(s + 16)).contains(&rva)).expect("a section");
             word(own + 20) + rva - word(own + 12)
         };
-        for &(rva, bytes) in GUARDS.iter().chain(CORNERS_GUARDS) {
+        for &(rva, bytes) in GUARDS.iter().chain(CORNERS_GUARDS).chain(BYTES_GUARDS) {
             assert_eq!(&file[of(rva)..][..bytes.len()], bytes, "+{rva:#x}");
         }
         // Both say how far it is to the number from where they end.
         for (rva, bytes) in &CORNERS_GUARDS[..2] {
             let far = i32::from_le_bytes(bytes[2..6].try_into().unwrap());
             assert_eq!((rva + bytes.len()).wrapping_add_signed(far as isize), CORNERS);
+        }
+        for (rva, bytes) in [BYTES_GUARDS[0], BYTES_GUARDS[2]] {
+            let far = i32::from_le_bytes(bytes[3..7].try_into().unwrap());
+            assert_eq!((rva + bytes.len()).wrapping_add_signed(far as isize), BYTES);
         }
     }
 

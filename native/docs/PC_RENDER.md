@@ -111,7 +111,7 @@ counts. Unlimited unless the player chooses.
 for the same number of them: it goes after the refresh it is due after, and is seen at the next. One that comes up to a refresh later is seen as soon, and
 the next is counted from the same place. `auto` looks at how fast frames come while none is held (96 of them): if four of five come within a whole number of
 refreshes, and holding all that come sooner makes them take less than 12 % longer, they are held for it; else they are shown as they come, and `frame_pacer`
-does its part. At 144 Hz 51 frames a second become 48, and 44 stay. They are let go when more than a quarter of them is late, and when the card needs 15 %
+does its part. At 144 Hz 51 frames a second become 48, and 44 stay. They are let go when more than a quarter of them is late, and (not on Intel's cards, where nobody measures it) when the card needs 15 %
 less than the time it is given (`work.rs`): then 32 frames are looked at, and if they come no faster, the processor is the limit, and it is tried less and
 less often, every 768 frames at the least. Without that, too, it is seen now and then what the PC can do by now. More frames than the screen shows are held
 at one for each refresh, and let go only for being late: with `auto` there are never more than the screen shows. It holds no frame longer than 60 ms, so at
@@ -702,7 +702,8 @@ first 45 minutes. Later up to 860 MiB were, with about 2 GB free on the card, an
 
 Windows does not say what it took. So when 192 MiB or more are outside, and 384 MiB of the budget have been free for ten seconds, all textures of the
 files move into new heaps, one heap of each kind at a time (`Card::fetch_back`). What is outside after that is something else, and only more than that
-starts it again. When less than 16 MiB are left meanwhile (or, with `LEONIDA_NATIVE_RRB=1`, new heaps would lie beside the card), they stop, and begin again after ten
+starts it again. With `LEONIDA_NATIVE_FETCH_BACK_CALM=1` only once the card was full, and not within five minutes after they last all had: all of it is copied while the game goes
+on. (Not measured, and off by itself: where Windows moves them out once more within that time, the game is slow until it is over.) When less than 16 MiB are left meanwhile (or, with `LEONIDA_NATIVE_RRB=1`, new heaps would lie beside the card), they stop, and begin again after ten
 more seconds with room; `LEONIDA_NATIVE_FETCH_BACK=whole` goes on regardless. The log says when it begins and what is left; the line of the files' textures and those
 about the card's memory say how much is outside now. Not under Wine, which has no
 such counter. `LEONIDA_NATIVE_FETCH_BACK=0` leaves it outside. On Intel's cards it stays there by itself, and `1` brings it back: of 14 lost ones whose logs players sent 4 had brought textures back, 3 were in the middle of it, and none of 9 of other makes had. That new heaps bring it back is not yet measured in the game.
@@ -772,12 +773,12 @@ runs over is not measured.
 
 **A limit that falls.** Another program that takes memory of the card's lowers what Windows gives the game, at once. The files' textures then go by the lower
 limit for two minutes after it fell, so that the card is not filled up again just before the next one comes; a limit that is lower for less than half a second or
-so has not fallen. `LEONIDA_NATIVE_CARD_STEADY=0` goes by the limit of the moment (`limit.rs`).
+so has not fallen, nor has one the player sets. `LEONIDA_NATIVE_CARD_STEADY=0` goes by the limit of the moment (`limit.rs`).
 
 **The page file.** What the game asks Windows for is promised out of the PC's memory and the page file. On a PC with 16 GB Windows has to make that
 file larger while a save loads, in small steps, and the game waits for each. So 24 GiB in all are seen to while the game starts, on a thread of its own, where
-less than that is left and the page file may still grow: they are asked for in pieces nobody writes to, and given back as the game asks. The log says how much and how long
-it took. `LEONIDA_NATIVE_PAGE_FILE_AHEAD` is how many GiB, `0` none (`page_file.rs`). What it gains is not measured here: it needs such a PC.
+less than that is left and the page file may still grow: they are asked for in pieces nobody writes to, and given back as the game asks. 3 GiB of what Windows can promise are
+never held. The log says how much was asked for and how long it took, or why nothing was. `LEONIDA_NATIVE_PAGE_FILE_AHEAD` is how many GiB, `0` none (`page_file.rs`). What it gains is not measured here: it needs such a PC.
 
 **The driver's own memory.** A program with more values than the card has registers keeps the rest in scratch memory. AMD's driver makes that for each queue
 (three pieces of 128, 128 and 26 MiB on an RX 7800 XT), and to Windows it counts least of all: off a full card it went first, and the programs that use it took
@@ -969,6 +970,13 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   never drawn with are the first to go. `LEONIDA_NATIVE_PRELOAD=<n>`: so many, whatever the PC has; `0`: only what was drawn with here and the usual ones.
 * **In play two threads at the most make what may be wanted**, the others wait for draws (`LEONIDA_NATIVE_PIPELINES_IN_PLAY=<n>`; `0`: six, as while it loads).
   A thread that makes what a draw stands still for has a rank above the usual, also when the draw comes while it is at it.
+* **What the driver refuses in play may be asked for again** (`pipelines.rs`, `AGAIN`): 250 ms after the first refusal, then after 1, 4, 15 and 60 s, each time
+  only if a draw still wants it. The PC may only have been out of memory for a moment, and what such a pipeline draws was missing until the game was
+  started again: black skin, for instance. Meanwhile those draws are left out and none waits, nor does any other: such a pipeline goes with what is made ahead, in front. A description that is wrong (E_INVALIDARG) is not asked for
+  again, nor what we leave out by a rule or by the list of `broken.rs`, nor what the driver refused after more than ten seconds, nor anything once the
+  card is gone. The log says `it is asked for again` at each refusal, and `there after <n> refusals` when it came. The step before play has its own way (below).
+  Of the first 40 refusals each has its line, after that only every one at which their number has doubled.
+  `LEONIDA_NATIVE_PIPELINES_AGAIN=0`: one refusal is for good, as up to 2.2.6.
 * **Not all stay.** The driver has 0.3 to 0.5 MB of ordinary memory for a state, none of the card's. The engine's 84,000 are out of the question, and all
   that was ever drawn with grows with every hour of play. So 4,096 stay at the most, 8,192 on a PC with 16 or 32 GB and 16,384 on one with more
   (`LEONIDA_NATIVE_RENDER_PIPELINES=<n>`): once a second
@@ -1627,12 +1635,19 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 
 * Every `LEONIDA_NATIVE_RENDER_EVERY` frames (300) each part writes a line of counts. What was refused, and why, is in the first and the last line.
 * F3 and F1 say how busy the card is: the driver's word, or how much of a usual frame the graphics queue worked on our lists (`work.rs`),
-  whichever is more. A pause makes the driver's far too little. Lists have that clock only while one of these is open.
+  whichever is more. A pause makes the driver's far too little. Lists have that clock only while one of these is open, and for three seconds after each of
+  the log's regular lines.
 * `LEONIDA_NATIVE_RENDER_TIMES=1`: the card's own time for each program, target and kind of work (`clock.rs`); `=2` names more. Without it eight frames of every
   3,600 are looked at, and the log says "the card's time per frame over 8 frames": a session that gets slower can be held against its own beginning.
   Eight are looked at as well once 20 in a row took 150 ms or more (or five a second or more), at most every five minutes: at half a frame a second the
   3,600th never came.
   `=0`: never.
+  **On Intel's cards with Intel's driver neither this nor the clock of the line above begins by itself**, only with `=1` or `=2`, or with `=auto` as on all other cards; the log says so.
+  Four reports of a lost Arc B580, one of an Arc 140V and three of an A750 that stood still end in the same way: all else in the list the card was in was done, and it was, or most likely was, at these
+  timestamps or at reading them back. Why is not known, and this mends no fault that was found: every timestamp that is read back is written in the same list, with ray tracing off an A750 ran for
+  570 s with both, it stood five times more in none of our lists (once for certain without them), a B580 was lost with no list of the game's begun, and one drove for long with rays and both of these, generated pictures off. What these cards lose by it: F3
+  and F1 say that how busy the card is, is not measured (only NVIDIA's driver is asked for that); `pace` on `auto` does not learn how long the card works for a frame, so a lower rate is held on to for longer after a scene has become lighter; the advisor (`perf_alerts` 2) does not say that the card or the processor holds the frames; the log has no line of the card's
+  time; and "Crawling" (`crawl.rs`), which lives off the same looks, writes no note. What the game itself asks of its card's clock, and the times of generated pictures (`even.rs`), stay.
 * "the card worked 28.3 ms for a frame" in the regular lines (`work.rs`): with a limit of the frame rate, a card that needs longer and longer shows in nothing else.
 * `shot` also writes `<shot>-list.txt`: each draw and dispatch with its programs and what was bound, the order the lists ran in (`RAN`) and what was
   left out (`LEFT OUT`). `t2.5=` is entry 5 of the table in slot 2; `n2.5=` one a program takes by its number alone.
@@ -1754,7 +1769,9 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_PIPELINES_ELSEWHERE=0` | pipelines met on other PCs, which a build can carry, are not compiled before play |
 | `LEONIDA_NATIVE_PIPELINES_SOON=0` | a pipeline no list has is made when a draw wants it, not when the engine creates it |
 | `LEONIDA_NATIVE_PRELOAD=<n>` | so many likely pipelines come from disk while the game loads (by itself: as the PC's memory allows); `0`: only those drawn with here and the usual ones |
+| `LEONIDA_WORKER_STACK_MB=<n>` | the threads pipelines are made on, before play and in it, have a stack of so many MiB (64); `0`: the 2 MiB of any thread (`driver.rs`) |
 | `LEONIDA_NATIVE_PIPELINES_IN_PLAY=<n>` | so many threads at the most make pipelines ahead in play (2); `0`: as many as while it loads |
+| `LEONIDA_NATIVE_PIPELINES_AGAIN=0` | a pipeline the driver refuses in play has failed for good; without this it is asked for again up to five times within a minute and a half, unless its description is wrong, and what it draws is left out meanwhile |
 | `LEONIDA_NATIVE_FILES_NEW_MS=<ms>` | once the world has been drawn, new streamed textures get 4 ms per frame by default in `CreatePlacedResource2`. A creation already started runs to completion. Urgent jobs, cache hits and finer levels do not spend this budget. A deferred job keeps later work for the same handle behind it. The worker retries while jobs are deferred and renews the budget after 100 ms without a new frame. `0` or `off` disables the limit. |
 | `LEONIDA_NATIVE_FILES_AHEAD=0` | first views of textures and urgent reads do not go before finer levels and reads that may wait |
 | `LEONIDA_NATIVE_ROWS_GO=0` | buffers a rush of textures needed stay as long as any texture comes |
@@ -1867,9 +1884,12 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_OTHERS_MB=<n>` | on a card with less than 10 GiB other programs are taken to hold so many MiB of it when the game decides how much to stream at first; `0`: as before, a third of the card whatever they hold (`system/aim.rs`) |
 | `LEONIDA_NATIVE_ROOM_IN_HEAPS=0` | on a card with less than 10 GiB what is free in the heaps the files' textures lie in counts as full when the budgets of what is streamed follow the room (`Card::room_in_heaps`; without this the long free stretches count as room) |
 | `LEONIDA_NATIVE_BVH_LOW_CORNERS=0` | on a card of 8 GB with memory to spare, structures for rays at Low have the engine's own room for the corners of moving objects, 1,048,576 a frame, and not Medium's 3,145,728 for 40 MiB of the card (`engine/bvh_pool.rs`); then cars can leave the reflections while others are near the camera |
+| `LEONIDA_NATIVE_BVH_LOW_ROOM=0` | on a card of 8 GB with memory to spare the structures for rays the engine builds itself may take 250 MiB at Low, as it has it, and not the larger console's 500 (`engine/bvh_pool.rs`); what finds no room is left out of the frame and built anew in the next, in a crowd up to 256 a frame. It is a limit, not memory in use. The log's line about structures says how much of it was counted, how many frames left some out and how many those were |
 | `LEONIDA_NATIVE_RENDER_SHORTCUTS=0` | a format's family is looked for in a list each time, and materials' constants are marked as taken 16 bytes at a time, not by a table and by whole words (`decode.rs`, `pool.rs`; the results are the same) |
 | `LEONIDA_NATIVE_FILES_AGAIN=0` | every texture of the files is made anew; without this one that nobody has any more is the next of its shape for three seconds (`files_spares.rs`; the log's line about the files' textures counts them) |
 | `LEONIDA_NATIVE_FETCH_BACK=whole` | textures on their way back into the card's memory do not stop when the room runs out; `0`: none come back (so by itself on Intel's cards), `1`: they do |
+| `LEONIDA_NATIVE_FETCH_BACK_CALM=1` | they begin to come back only after the card was full, and not within five minutes after they last all had (`files_card.rs`, `MayBack`) |
+| `LEONIDA_VRAM_RESERVE=0` | Without it, Windows is asked to hold the card's memory for the game when other programs want some, on any card with memory of its own (`reserve.rs`): no more than it says it can, and no more than the player allows. No byte is taken by it, and it helps where other programs want the card, not where the game alone is too large for it. What it can cost: another program loses its place on the card first. On by itself on cards of 8 GB and smaller, as in the usual engine (`leonida.exe`), which goes by the same word; `1` turns it on for larger ones |
 | `LEONIDA_NATIVE_RAYS_DROP=0` | buffers of old builds of structures are freed at the end of a frame, not on a thread beside it |
 | `LEONIDA_NATIVE_RAY_SCENE_REST=0` | with ray tracing off the engine still prepares its scene for the rays in every frame |
 | `LEONIDA_NATIVE_REPORT_SPREAD=0` | the lines of the log are all made in one frame of 300 |
@@ -1914,7 +1934,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_WRITTEN_PARTS=0`, `=check` | large buffers the engine fills in part only are copied whole at each unlock, as they were; or it is looked at whether anything had changed behind what was copied, and the `buffers:` line says how often (`written.rs`) |
 | `LEONIDA_NATIVE_LISTS_NEAR=0` | a list in the title's own memory that a vertex program reads itself, by an address the title sets, is read over the bus, and not copied to the card before the draw (`transfer.rs`, `list_near`: the lights of the city at night are 25 such lists; 0.21 ms a frame less, give or take 0.11, where this is from, on an RTX 5080) |
 | `LEONIDA_NATIVE_RENDER_RINGS=0` | the bounds of the particles' emitters stay in the title's memory, across the bus, as they were; without this they are the card's own and come back by a copy (`rings.rs`) |
-| `LEONIDA_NATIVE_RENDER_TIMES=1`, `=2`, `=0` | the card's clock for all frames, or for none (else a few of every 3,600) |
+| `LEONIDA_NATIVE_RENDER_TIMES=1`, `=2`, `=0`, `=auto` | the card's clock for all frames, or for none; `=auto`: on Intel's cards as on all others (else a few of every 3,600, and on Intel's none) |
 | `LEONIDA_NATIVE_RENDER_TIMES_NAMED=<n>` | how many kinds of work it names (36, and 14 kinds of draws) |
 | `LEONIDA_NATIVE_RENDER_TOP_BUILD=1` | a trial: structures of instances are built as the engine asks (fast to build), not to be traced fast |
 | `LEONIDA_NATIVE_INSIDE_AS_RX7000=0` | a Radeon 740M to 890M or 8000S inside a processor is not spared what an RX 7000 is (thin cables drawn wider, plants thrown up all at once, a question asked in every round of a loop), and has the shaders of the newer cards |

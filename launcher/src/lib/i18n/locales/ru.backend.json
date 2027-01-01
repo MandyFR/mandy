@@ -65,6 +65,8 @@
   "{mb} MiB": "{mb} МиБ",
   "{mb} MiB (driver default)": "{mb} МиБ (значение драйвера)",
   "{ram} GB RAM": "{ram} ГБ ОЗУ",
+  "{ram} GB RAM, {card} GB of it for the card": "{ram} ГБ ОЗУ, из них {card} ГБ для видеокарты",
+  "{ram} GB RAM, {card} GB of it for the card · {free} GB free": "{ram} ГБ ОЗУ, из них {card} ГБ для видеокарты · {free} ГБ свободно",
   "{ram} GB RAM · {free} GB free": "{ram} ГБ ОЗУ · {free} ГБ свободно",
   "{ram} GB RAM · {swap} GB swap": "{ram} ГБ ОЗУ · {swap} ГБ swap",
   "Microcode {version}": "Микрокод {version}",

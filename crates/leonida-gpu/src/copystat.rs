@@ -565,7 +565,7 @@ fn process_memory() -> (u64, u64) {
     };
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    (c.WorkingSetSize as u64, c.PagefileUsage as u64)
+    (c.WorkingSetSize as u64, crate::page_file::used(c.PagefileUsage as u64))
 }
 
 /// The PC's memory in bytes: physical memory free, and what is left to
@@ -577,7 +577,7 @@ fn system_memory() -> (u64, u64) {
     m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
     unsafe { GlobalMemoryStatusEx(&mut m) };
-    (m.ullAvailPhys, m.ullAvailPageFile)
+    (m.ullAvailPhys, m.ullAvailPageFile + crate::page_file::held())
 }
 
 /// Asks which of the pages in `asked` (address, answer) are in physical

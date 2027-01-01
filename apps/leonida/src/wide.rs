@@ -186,7 +186,9 @@ pub fn output(image: &LoadedImage, hash: &str, original: &[u8], series_s: bool) 
             Err(why) => listed_instead(image, hash, series_s, res, &why),
         },
         Way::No => {
-            let why = if settings::wide_on() {
+            let why = if leonida_ultrawide::is_tall(res) {
+                "only the native engine fills a screen taller than 16:9"
+            } else if settings::wide_on() {
                 "too large for the game's memory"
             } else {
                 "LEONIDA_ULTRAWIDE is off"

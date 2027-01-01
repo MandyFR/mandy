@@ -4,11 +4,11 @@
 //! The title's script interpreter reads a called object's class at `+0x3de5cea` without looking
 //! whether there is an object. Mission scripts whose object is gone by then end the game there
 //! (three scripts seen, each at the same place of its script every time). Where the
-//! script's next step tests the call's answer, a call without an object is given the answer 0: the
-//! arguments are taken off the script's stack but for the first slot, which is the missing object
-//! itself and so already 0, and the interpreter goes on as after any call. The script then takes the
-//! way it has for "no". A call whose answer is not tested at once is left alone: whether it has an
-//! answer at all is not known there, and a stack off by one would do harm later.
+//! script's next steps show that one answer is right ([`one_answer_is_right`]), a call without an object
+//! is given the answer 0: the arguments are taken off the script's stack but for the first slot, which is
+//! the missing object itself and so already 0, and the interpreter goes on as after any call. The script
+//! then takes the way it has for "no". Every other call is left alone, and the log says which steps
+//! follow it: how many answers it has is not known there, and one too few would do harm.
 //!
 //! The place, the stack's layout and the way back in are those of an earlier port 0.8.1's guard for one such
 //! call (`parachute_guard.rs`, GPL-3.0-or-later); the reading of the next steps is an earlier port's
@@ -56,13 +56,28 @@ fn step(b: [u8; 2]) -> u16 {
     u16::from_le_bytes(b).wrapping_mul(0x3315)
 }
 
-/// Whether the steps at `next` test the one answer of the call before them: a jump on the top of
-/// the stack (`0x9f` to `0xa4`), or a small number pushed (`0x21` to `0x2b`, no operands) and a
-/// jump on the two compared (`0xa5` to `0xb5`).
-fn tests_the_answer(next: [u8; 4]) -> bool {
-    match step([next[0], next[1]]) {
-        0x9f..=0xa4 => true,
-        0x21..=0x2b => (0xa5..=0xb5).contains(&step([next[2], next[3]])),
+/// What is read of the script's next steps: a step's number, a byte of its own at the most, and the number of the one behind it.
+const NEXT: usize = 5;
+
+/// The numbers of the two steps at `next`; the second behind one alone whose length is known here.
+fn next_steps(next: [u8; NEXT]) -> (u16, Option<u16>) {
+    let at = |at: usize| step([next[at], next[at + 1]]);
+    let second = match at(0) {
+        0x18..=0x1e | 0x21..=0x2b | 0x80 => Some(at(2)),
+        0x09 | 0x17 | 0x20 | 0x81 => Some(at(3)),
+        _ => None,
+    };
+    (at(0), second)
+}
+
+/// Whether a single 0 is the right answer of the call before the steps at `next`: the same steps as in the Stable, for the reasons
+/// given there (`leonida-loader`, `script_guard.rs`). A jump on the answer, or on it and a small number compared (32 such jumps); the
+/// function ends (`0x90`, `0x91`), which puts the stack back whatever lies on it; or one value is thrown away or stored and then it ends.
+fn one_answer_is_right(next: [u8; NEXT]) -> bool {
+    match next_steps(next) {
+        (0x9f..=0xa4 | 0x90 | 0x91, _) => true,
+        (0x21..=0x2b, Some(0xa5..=0xc4)) => true,
+        (0x80 | 0x09 | 0x17..=0x1e, Some(0x90)) => true,
         _ => false,
     }
 }
@@ -118,8 +133,8 @@ fn recover_at(base: usize, record: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool
     }
     let Some(call) = call_of(ctx) else { return false };
     let (kind, method, at, script) = (ctx.Rbx as u32, ctx.Rbp as u32, call.at, call.script);
-    if !call.tested {
-        tracing::warn!("script {script:#010x}: method {method} of type {kind:#x} called at {at:#x} on an object that is gone, answer not tested: left to crash");
+    if !one_answer_is_right(call.next) {
+        tracing::warn!("script {script:#010x}: method {method} of type {kind:#x} called at {at:#x} on an object that is gone, left to crash: {}", goes_on(call.next));
         return false;
     }
     let top = call.args + 8;
@@ -270,14 +285,20 @@ fn recover_field(base: usize, record: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> b
     true
 }
 
+/// What the script does next, for the log.
+fn goes_on(next: [u8; NEXT]) -> String {
+    let (first, second) = next_steps(next);
+    format!("the script goes on with step {first:#x}{}", second.map_or(String::new(), |second| format!(" and {second:#x}")))
+}
+
 /// A call as the interpreter holds it: the script's state, the first argument's address, the
-/// script's number and the place in it, and whether its answer is tested next.
+/// script's number and the place in it, and its next steps.
 struct Call {
     vm: usize,
     args: usize,
     script: u32,
     at: usize,
-    tested: bool,
+    next: [u8; NEXT],
 }
 
 fn call_of(ctx: &CONTEXT) -> Option<Call> {
@@ -296,7 +317,7 @@ fn call_of(ctx: &CONTEXT) -> Option<Call> {
         args,
         script: u32::from_le_bytes(read(program.checked_add(0x10)?)?),
         at: pc.checked_sub(word(program, 0xe8)?)?,
-        tested: tests_the_answer(read(pc)?),
+        next: read(pc)?,
     })
 }
 
@@ -304,16 +325,39 @@ fn call_of(ctx: &CONTEXT) -> Option<Call> {
 mod tests {
     use super::*;
 
+    /// Two steps, by their numbers; the first with a byte of its own where it has one.
+    fn steps(first: u16, second: u16) -> [u8; NEXT] {
+        let bytes = |number| (0..=u16::MAX).map(u16::to_le_bytes).find(|&b| step(b) == number).unwrap();
+        let ([a, b], [c, d]) = (bytes(first), bytes(second));
+        if matches!(first, 0x09 | 0x17 | 0x20 | 0x81) { [a, b, 0x80, c, d] } else { [a, b, c, d, 0] }
+    }
+
     #[test]
-    fn only_steps_that_test_the_answer_count() {
+    fn one_answer_is_right_before_these_steps_alone() {
         // The two scripts whose steps are known: a jump on the answer, and 2 pushed and compared.
-        assert!(tests_the_answer([0x20, 0xa6, 0xc7, 0x7a]));
-        assert!(tests_the_answer([0x57, 0x14, 0x45, 0x4c]));
-        // The number pushed, then something else; and neither.
-        assert!(!tests_the_answer([0x57, 0x14, 0x57, 0x14]));
-        assert!(!tests_the_answer([0, 0, 0x45, 0x4c]));
-        assert!(!tests_the_answer([0x45, 0x4c, 0x57, 0x14]));
+        assert!(one_answer_is_right([0x20, 0xa6, 0xc7, 0x7a, 0]));
+        assert!(one_answer_is_right([0x57, 0x14, 0x45, 0x4c, 0]));
         assert_eq!((step([0x57, 0x14]), step([0x45, 0x4c]), step([0x20, 0xa6])), (0x23, 0xa9, 0xa0));
+        assert!(!one_answer_is_right([0; NEXT]));
+        // Each kind, and the numbers beside it. (The reasons and every pair: the Stable's test of the same name.)
+        for (first, second, right) in [
+            (0x9e, 0x90, false), (0x9f, 0x23, true), (0xa4, 0x23, true), (0xa5, 0x23, false),
+            (0x20, 0xa9, false), (0x21, 0xa5, true), (0x2b, 0xc4, true), (0x2c, 0xa9, false),
+            (0x23, 0xa4, false), (0x23, 0xb5, true), (0x23, 0xb6, true), (0x23, 0xc4, true), (0x23, 0xc5, false), (0x23, 0x23, false),
+            (0x8f, 0x23, false), (0x90, 0x23, true), (0x91, 0x23, true), (0x92, 0x23, false),
+            (0x80, 0x90, true), (0x80, 0x8f, false), (0x80, 0x91, false), (0x80, 0x80, false), (0x80, 0x23, false), (0x81, 0x90, false), (0x7f, 0x90, false),
+            (0x08, 0x90, false), (0x09, 0x90, true), (0x0a, 0x90, false), (0x16, 0x90, false), (0x17, 0x90, true), (0x18, 0x90, true), (0x1e, 0x90, true),
+            (0x1f, 0x90, false), (0x20, 0x90, false), (0x17, 0x17, false), (0x18, 0x19, false), (0x17, 0x91, false),
+        ] {
+            assert_eq!(one_answer_is_right(steps(first, second)), right, "{first:#x} {second:#x}");
+        }
+    }
+
+    #[test]
+    fn the_log_says_what_the_script_goes_on_with() {
+        assert_eq!(goes_on(steps(0x80, 0x23)), "the script goes on with step 0x80 and 0x23");
+        assert_eq!(goes_on(steps(0x81, 0x35)), "the script goes on with step 0x81 and 0x35");
+        assert_eq!(goes_on(steps(0x35, 0x80)), "the script goes on with step 0x35");
     }
 
     #[test]
@@ -330,7 +374,7 @@ mod tests {
         image[..READ.1.len()].copy_from_slice(&READ.1);
         image[gap..].copy_from_slice(&GO_ON.1);
         let base = image.as_ptr() as usize - READ.0;
-        let mut code = [0u8, 0, 0, 0, 0x57, 0x14, 0x45, 0x4c];
+        let mut code = [0u8, 0, 0, 0, 0x57, 0x14, 0x45, 0x4c, 0];
         let first = code.as_mut_ptr();
         let pc = first as usize + 4;
         // SAFETY: a byte of `code`, which outlives every call.

@@ -109,13 +109,16 @@ data**: its values are another project's preset of that name, all but one ([cred
 
 Chosen in the launcher, it also writes these settings, which show there and stay the player's to change: DLSS at
 *Quality* with its model at the default (FSR at *Quality* on a card without DLSS), frame generation 2x (DLSS's on an RTX
-40 or 50, FSR's on any other card), Reflex *Boost* (NVIDIA) and no frame-rate cap (the frame clock still paces by 240 a second at most).
+40 or 50, FSR's on any other card), Reflex *Boost* (NVIDIA), reflections in full detail (since 2.2.7) and no frame-rate cap (the frame clock still paces by 240 a second at most).
 Series X or Series S chosen again puts back what each of them was, except one changed since. Chosen in F1, it sets the
 picture alone.
 
 | Option | Value | Series X's own, where it is known |
 | --- | --- | --- |
 | `bvh_quality` | ultra | high |
+| `rt_directional_shadows` | high (low before 2.2.7) | |
+| `reflection_quality` | ultra (high before 2.2.7): the one that costs, about 1.3 ms a frame in rain on an RTX 4070 laptop at 1440p, DLSS Quality | |
+| `people_texture_limit`, `people_props_texture_limit` | ultra (high before 2.2.7) | people's: ultra |
 | `rt_lod_light_shadows`, `shadow_long_shadows` | on | off |
 | `volumetrics_raymarch_resolution_unclamped` | not set: the console's own (on in the other project's preset) | off |
 | `map_msaa` | on | off; never checked in a run on this layer |
@@ -124,16 +127,15 @@ picture alone.
 | `water_quality` | high | 4, above high |
 | `volumetrics_quality` | medium | 4, above medium |
 | `directional_shadow_quality`, `local_shadow_quality`, `shadow_alpha_shadow_quality`, `shadow_grass_shadows`, `shadow_soft_shadows` | high | |
-| `global_illumination_quality`, `reflection_quality`, `mirror_quality`, `lighting_quality`, `subsurface_scatter_quality` | high | |
+| `global_illumination_quality`, `mirror_quality`, `lighting_quality`, `subsurface_scatter_quality` | high | |
 | `particle_quality`, `pom_quality`, `tessellation`, `fur_display_quality`, `decal_quality`, `deepsurface_quality` | high | |
 | `hair_gpu_memory_budget`, `hair_simulation_quality` | high | |
 | `water_lighting_quality`, `water_simulation_quality`, `water_surface_wave_sim_quality` | high | |
-| `people_texture_limit`, `people_props_texture_limit` | high | people's: ultra |
 | `texture_quality` | high | no reader of it was found in the title |
 | `vehicle_texture_limit` | ultra | |
 | `weapon_texture_limit`, `texture_streaming_quality`, `timecycle_quality`, `volumetrics_lighting_quality` | medium | |
-| `rt_directional_shadows` low, `rt_dynamic_shadows` on, `shadow_alpha_tinted_shadows` on, `shadow_particle_shadows` on, `vehicle_hd_count` 2, `damage_models_enabled` on, `decoration_texture_shift` 0, `tree_tessellation_enabled` off | as written | the same |
+| `rt_dynamic_shadows` on, `shadow_alpha_tinted_shadows` on, `shadow_particle_shadows` on, `vehicle_hd_count` 2, `damage_models_enabled` on, `decoration_texture_shift` 0, `tree_tessellation_enabled` off | as written | the same |
 | `vrs_enabled` | on | off |
 
-Its cost and its picture have not been measured yet. On a card under 12 GB the launcher and F1 say it may be too
+What the whole of it costs has not been measured. On a card under 12 GB the launcher and F1 say it may be too
 heavy; it is still offered.

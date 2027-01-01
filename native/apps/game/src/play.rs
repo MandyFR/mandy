@@ -221,6 +221,24 @@ fn begin(exe: &Path, only_prepares: bool) -> Said<u8> {
     run(&at, &program, game, &format!("{}|{}|{made_for}", parts.maker.display(), game.display()), only_prepares)
 }
 
+/// Unpacks the textures of the game's files into the store play has them from, until that has so many GB. Whoever ends it goes on there the next time.
+pub fn textures(exe: &Path, gigabytes: &std::ffi::OsStr, only: Option<&str>, every: bool) -> Said<()> {
+    let most = gigabytes.to_str().and_then(|gb| gb.trim().parse::<u64>().ok()).filter(|&gb| gb > 0).ok_or("how many GB at the most?")?;
+    let game = exe.parent().ok_or("this is no file of the game's")?;
+    let kept = folders()?.config.cache_subdir("dstorage").map_err(|e| format!("{e:#}"))?;
+    let (began, shows) = (std::time::Instant::now(), std::env::var(SHOWS).is_ok_and(|v| v.trim() == "1"));
+    let says = |far: leonida_native_pc::system::Prepared| {
+        if shows {
+            let left = if far.bytes == 0 { 0 } else { (began.elapsed().as_secs_f64() * (far.of_bytes - far.bytes) as f64 / far.bytes as f64) as u64 };
+            println!("{PROGRESS}textures {} {} {left}", far.done, far.of);
+        }
+    };
+    let far = leonida_native_pc::system::prepare_textures(game, &kept, most.saturating_mul(GIB), only, every, &Default::default(), &says)?;
+    let (mb, of) = (far.bytes >> 20, far.of_bytes >> 20);
+    println!("native: {} of {} textures ({mb} of {of} MB) looked at in {:.0} s, {} could not be unpacked; they are in {}", far.done, far.of, began.elapsed().as_secs_f64(), far.failed, kept.display());
+    Ok(())
+}
+
 fn folders() -> Said<Folders> {
     let here = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_owned())).ok_or("this program does not know where it is")?;
     // (`leonida.exe` says where the player keeps things; without it they are where it has them by itself.)
@@ -374,6 +392,75 @@ fn forget_older_work(made: &Path, off: &str) {
     }
 }
 
+/// `make-pack` is begun so often at the most, in one start of the game.
+const TURNS: u32 = 3;
+/// One that dies at one program every time is a little further each time all the same, for it has several threads. So it has to be so many programs further.
+const FURTHER: u64 = 250;
+
+/// Whether a program died: in a broken heap, at an address where nothing is, or of its own as it saw that it cannot go on. Not one that ended with an error
+/// it says (1: a full disk, a file that is not there), nor one that was ended (`0xC000013A`: its window was closed).
+fn died(ended: ExitStatus) -> bool {
+    matches!(ended.code().map(|code| code as u32), Some(0xC000_0374 | 0xC000_0005 | 0xC000_0409))
+}
+
+/// How many programs `make-pack` has made, over all of its turns. Each counts from the first one again, and is soon where the one before it ended.
+/// (Where no launcher reads it, `make-pack` says it on its other output, which is not read here: it is begun once more then, and not again.)
+#[derive(Default)]
+struct Far(u64);
+
+impl Far {
+    /// What a line says of it: `@progress shaders 65 26000 9`.
+    fn said(line: &str) -> Option<u64> {
+        line.strip_prefix(PROGRESS)?.strip_prefix("shaders ")?.split(' ').next()?.parse().ok()
+    }
+
+    /// Whether the player is told a line: not one that counts what was counted before.
+    fn tells(&mut self, line: &str) -> bool {
+        let done = Far::said(line);
+        let new = done.is_none_or(|done| done >= self.0);
+        self.0 = self.0.max(done.unwrap_or(0));
+        new
+    }
+}
+
+/// Runs `make-pack` once to its end: how it ended, and how many programs this turn came to. `tell` gets its lines.
+fn one_turn(run: &mut Command, tell: &mut dyn FnMut(&str) -> std::io::Result<()>) -> std::io::Result<(ExitStatus, u64)> {
+    let mut run = run.stdin(Stdio::null()).stdout(Stdio::piped()).spawn()?;
+    let mut far = 0;
+    if let Some(says) = run.stdout.take() {
+        lines_of(says, |line| {
+            far = far.max(Far::said(line).unwrap_or(0));
+            tell(line)
+        });
+    }
+    Ok((run.wait()?, far))
+}
+
+/// Runs `turn` ([`one_turn`]), and again if that died, for it goes on where it was: how the last one ended, and how many there were. Not if one comes no
+/// further than the one before it, and [`TURNS`] at the most.
+///
+/// (`make-pack` has died in its heap: three times under Wine on a Mac on 27 December 2026, once under Windows on the 31st. Why is not known. What it had
+/// made by then is on the disk, each program with its hash. A heap that is broken may have broken a program before it was written: its hash fits then, too,
+/// as it does where the player starts the game again by himself. The one pack of which it is known came out as the one made in one go.)
+fn to_its_end(mut turn: impl FnMut() -> std::io::Result<(ExitStatus, u64)>) -> std::io::Result<(ExitStatus, u32)> {
+    let mut before = None;
+    for n in 1.. {
+        let (ended, far) = turn()?;
+        if !died(ended) {
+            return Ok((ended, n));
+        }
+        let again = n < TURNS && before.is_none_or(|before| far >= before + FURTHER);
+        let then = if again { "it goes on from there" } else { "it is not begun once more" };
+        let there = if far == 0 { "how far it was is not known here".to_owned() } else { format!("behind {far} of them") };
+        println!("native: what makes the shaders ready died ({ended}), {there}, in its turn {n}: {then}");
+        if !again {
+            return Ok((ended, n));
+        }
+        before = Some(far);
+    }
+    unreachable!("the last turn returns")
+}
+
 /// The game's programs, out of the player's own files. What is begun is kept, and the next time goes on there. `since`: the number of the pack that is
 /// there, whose programs are taken where they have not changed ([`earlier`]). `times`: what it took before, and `all_due`: whether every pipeline
 /// comes after it ([`Left`]).
@@ -394,23 +481,19 @@ fn make_pack(maker: &Path, game: &Path, made: &Path, [kind, off, made_for]: [&st
     if let Some(number) = since {
         run.arg("--before").arg(&pack).args(["--since", &number.to_string()]);
     }
-    let mut run = run
-        .args([game, &new])
-        .args(["--threads", &threads.to_string(), "--card", kind])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| of(maker, e))?;
-    // (What a program takes that is only copied is no measure of the others.)
+    run.args([game, &new]).args(["--threads", &threads.to_string(), "--card", kind]);
+    // (What a program takes that is only copied is no measure of the others. Nor is one that a turn before made: those lines are not told.)
     let mut left = Left::new(&if since.is_none() { Times::read(times) } else { Times::default() }, all_due);
-    if let Some(says) = run.stdout.take() {
-        lines_of(says, |line| writeln!(std::io::stdout(), "{}", left.line(line, awake() - from)));
+    let mut all_turns = Far::default();
+    let mut tell = |line: &str| if all_turns.tells(line) { writeln!(std::io::stdout(), "{}", left.line(line, awake() - from)) } else { Ok(()) };
+    let (ended, turns) = to_its_end(|| one_turn(&mut run, &mut tell)).map_err(|e| of(maker, e))?;
+    if died(ended) {
+        return Err(format!("the game's shaders were not made ready: what makes them died {turns} times ({ended}). The next start of the game goes on from there"));
     }
-    let ended = run.wait().map_err(|e| of(maker, e))?;
     if !ended.success() {
         return Err(format!("the game's shaders were not made ready ({ended})"));
     }
-    if !goes_on && since.is_none() {
+    if !goes_on && turns == 1 && since.is_none() {
         // (Only an estimate's.)
         let _ = Times::add(times, &[(step::NATIVE_PROGRAMS, awake() - from, left.all)]);
     }
@@ -515,7 +598,8 @@ fn run(at: &Folders, program: &Path, game: &Path, raw_by: &str, only_prepares: b
     }
     if std::env::var_os("LEONIDA_NATIVE_DSTORAGE_CACHE_GB").is_none() {
         // Unpacked textures are kept on the disk to save the processor work: only where there is plenty.
-        run.env("LEONIDA_NATIVE_DSTORAGE_CACHE_GB", unpacked(free(&at.made).unwrap_or(0)).to_string());
+        let there = at.config.cache_dir.join("dstorage").join("data.bin").metadata().map_or(0, |data| data.len());
+        run.env("LEONIDA_NATIVE_DSTORAGE_CACHE_GB", unpacked(free(&at.made).unwrap_or(0), there).to_string());
     }
     println!("native: {}, its log: {}", program.display(), at.log.display());
     let _ = std::io::stdout().flush();
@@ -606,9 +690,9 @@ fn lines_of(says: impl std::io::Read, mut tell: impl FnMut(&str) -> std::io::Res
     }
 }
 
-/// So many GB, of a disk with so many bytes free.
-fn unpacked(free: u64) -> u64 {
-    (free / GIB).saturating_sub(40).div_euclid(2).min(20)
+/// So many GB, of a disk with so many bytes free where `there` are kept already: those are used however full the disk is, and no more come.
+fn unpacked(free: u64, there: u64) -> u64 {
+    (free.saturating_add(there) / GIB).saturating_sub(40).div_euclid(2).min(20).max(there.div_ceil(GIB))
 }
 
 fn outcome(ended: ExitStatus, log: &str) -> Said<u8> {
@@ -729,6 +813,55 @@ mod tests {
         std::fs::write(at.0.join(PACK), b"12345").unwrap();
         std::fs::write(at.0.join("render.pack.damaged"), b"").unwrap();
         assert!(!pack_is_there(&at.0, "game nvidia-32 1"));
+    }
+
+    /// Stands for `make-pack` where a test of [`to_its_end`] runs this program: says how far it is, and dies there, or ends.
+    #[test]
+    fn a_maker_for_the_test_below() {
+        let Ok(what) = std::env::var("LEONIDA_TEST_MAKER") else { return };
+        let (far, end) = what.split_once(' ').unwrap();
+        println!("\n@progress shaders 0 26422 0\n@progress shaders {far} 26422 0");
+        match end {
+            "dies" => std::process::abort(),
+            code => std::process::exit(code.parse().unwrap()),
+        }
+    }
+
+    /// It died in its heap now and then. What it had made was there, and the player was told that something was wrong.
+    #[test]
+    fn a_maker_that_died_goes_on_and_one_that_gave_up_does_not() {
+        // (Each turn: how far it comes, and how it ends. Then how many turns there are, whether the last one died, and what the player is told of.)
+        let cases: [(&[&str], u32, bool, &[u64]); 10] = [
+            (&["26422 0"], 1, false, &[0, 26422]),
+            (&["5000 dies", "18497 dies", "26422 0"], 3, false, &[0, 5000, 18497, 26422]),
+            (&["18497 dies", "18520 dies", "26422 0"], 2, true, &[0, 18497, 18520]),
+            (&["18497 dies", "9000 dies", "26422 0"], 2, true, &[0, 18497]),
+            (&["5000 dies", "9000 dies", "13000 dies", "26422 0"], 3, true, &[0, 5000, 9000, 13000]),
+            (&["5000 1", "26422 0"], 1, false, &[0, 5000]),
+            (&["5000 -1073741510", "26422 0"], 1, false, &[0, 5000]),
+            // (A heap that is broken, as it was seen under Windows, and an address where nothing is, as on a Mac.)
+            (&["5000 -1073740940", "26422 0"], 2, false, &[0, 5000, 26422]),
+            (&["5000 -1073741819", "26422 0"], 2, false, &[0, 5000, 26422]),
+            // (Without a launcher: no turn says how far it is.)
+            (&["0 dies", "0 dies", "26422 0"], 2, true, &[0; 4]),
+        ];
+        for (turns, wanted, dead, told) in cases {
+            let (mut next, mut far, mut says) = (turns.iter(), Far::default(), Vec::new());
+            let mut tell = |line: &str| {
+                if far.tells(line) {
+                    says.extend(Far::said(line));
+                }
+                Ok(())
+            };
+            let turn = || {
+                let mut run = Command::new(std::env::current_exe()?);
+                run.args(["--exact", "play::tests::a_maker_for_the_test_below", "--nocapture"]).env("LEONIDA_TEST_MAKER", next.next().unwrap()).stderr(Stdio::null());
+                one_turn(&mut run, &mut tell)
+            };
+            let (ended, n) = to_its_end(turn).unwrap();
+            assert_eq!((n, died(ended), &says[..]), (wanted, dead, told), "{turns:?}: {ended}");
+        }
+        assert_eq!(["@progress shaders 65 26000 9", "@progress pipelines 65 26000 9", "26000 containers in 400 s: quad 1", ""].map(Far::said), [Some(65), None, None, None]);
     }
 
     /// A driver that begins to say that its card has barycentrics, and a player who puts another card in: the word is another, and the pack is made again,
@@ -955,7 +1088,8 @@ mod tests {
 
     #[test]
     fn unpacked_textures_are_kept_only_where_there_is_plenty() {
-        assert_eq!([0, 40, 44, 60, 500].map(|gib| unpacked(gib * GIB)), [0, 0, 2, 10, 20]);
+        assert_eq!([0, 40, 44, 60, 500].map(|gib| unpacked(gib * GIB, 0)), [0, 0, 2, 10, 20]);
+        assert_eq!([5, 42, 500].map(|gib| unpacked(gib * GIB, 16 * GIB + 1)), [17, 17, 20], "prepared ones are used on a disk that is nearly full");
         assert_eq!([8, 7, 10, 12].map(|gib| short_of_memory(gib * GIB)), [Some(8), Some(7), None, None]);
     }
 
