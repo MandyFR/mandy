@@ -1,6 +1,6 @@
 # Mandy Launcher — Linux Guide
 
-The native Linux build of the **Mandy Launcher** (Tauri 2 + Svelte) runs `leonida.exe` and Grand Theft Auto VI via **`umu-run`**, **Proton**, or **Wine** with `vkd3d-proton`.
+The native Linux build of the **Mandy Launcher** (Tauri 2 + Svelte) runs `leonida.exe` and the game via **`umu-run`**, **Proton**, or **Wine** with `vkd3d-proton`.
 
 ## How Windows settings were adapted for Linux
 
@@ -36,6 +36,8 @@ One launcher runs at a time: a second one brings the first to the front. Mods, i
 ## The native engine (experimental)
 
 The choice over PLAY is there as on Windows, wherever `native/leonida-native.exe` lies beside `leonida.exe` ([docs](../docs/native-engine.md)). It runs under the same Proton. Its first preparation is long, and is done once for a card and driver. vkd3d-proton gets `VKD3D_CONFIG=pipeline_library_app_cache` for it, beside what else is set there, so that the game has what the preparation compiled.
+
+On an AMD card it also gets `radv_wait_for_vm_map_updates=true`, which has Mesa wait until memory is mapped before the card reads it. Where the engine finds that, it opens only those parts of the game's memory to the card that are in use, because Linux's driver looks through all that is open each time work goes to the card. Set the variable to another value, in the environment or in the advanced options, and yours stays; `LEONIDA_NATIVE_PIECES_LATER=0` leaves the engine's part out. Both come from a port that measured them on an RX 9070; **nobody of this project has tried them on a Radeon under Linux yet**.
 
 ## Getting the game's runtime, and its updates
 

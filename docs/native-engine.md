@@ -97,7 +97,8 @@ Further changes of this engine's own to the game, each with a switch that leaves
 | `LEONIDA_NATIVE_FETCH_BACK=0` | textures Windows moved out of the card's memory are laid into it again when there is room (not on Intel's cards, unless it is `1`) |
 | `LEONIDA_NATIVE_OVER_GOES_FIRST=0` | pictures a frame no longer uses leave a full card before its textures do |
 | `LEONIDA_NATIVE_DRAW_AT_ONCE=0` | what is drawn for the first time is there at once, not a frame or a few later |
-| `LEONIDA_NATIVE_PIECES_STAY=0`, `=1`, `=<MiB>` | with one of AMD's cards up to 3 GiB of the game's memory stay in reach of the card from when they are new; 1: all, 0: none |
+| `LEONIDA_NATIVE_PIECES_STAY=0`, `=1`, `=<MiB>` | with one of AMD's cards up to 3 GiB of the game's memory stay in reach of the card from when they are new; 1: all, 0: none. (Not under Linux where the next row is on) |
+| `LEONIDA_NATIVE_PIECES_LATER=0`, `=1` | with one of AMD's cards under Linux the card has only those portions of the game's memory open that somebody uses: each list that goes out costs by what is open. On by itself where `radv_wait_for_vm_map_updates=true` is set, which the launcher does. Not tried on such a card in this tree yet |
 | `LEONIDA_NATIVE_RENDER_RAYS_WAIT=0`, `=1` | with one of AMD's cards work whose structure for rays is not built yet is left out until it is |
 | `LEONIDA_NATIVE_RENDER_RAYS_UNNAMED=0`, `=1` | with one of the RX 6000 cards work that names no structure for rays is left out, too |
 | `LEONIDA_NATIVE_FAST_SIM=1` | a trial, off by itself: what is far or unseen is simulated less often |
@@ -133,11 +134,11 @@ F3 shows how the game runs, as with the usual engine. `LEONIDA_NATIVE_SCENE=<fil
 
 ## Rows of the F1 menu with another default here
 
-The same `settings.ini` gives the same picture with both engines, but for two rows nobody has touched
-(`USUAL_DEFAULTS_HERE` in `leonida-native-game/src/settings.rs`): **Texture sharpness** (`texture_sharpness`) is *full* here and *soft* with
-the usual engine, and **Sharpening** (`upscaler_sharpening`) 0.2 here and off there. The launcher shows the default of the engine chosen.
+The same `settings.ini` gives the same picture with both engines, but for one row nobody has touched
+(`USUAL_DEFAULTS_HERE` in `leonida-native-game/src/settings.rs`): **Sharpening** (`upscaler_sharpening`) is 0.2 here and off there. **Texture
+sharpness** (`texture_sharpness`) is *full* with both, and stands in that list for what follows. The launcher shows the default of the engine chosen.
 
-One exception: with DLSS' models J and K (K is what RTX 20 and 30 cards get by themselves) textures nobody chose are *soft* here too. Those models keep the
+One exception: with DLSS' models J and K (K is what RTX 20 and 30 cards get by themselves) textures nobody chose are *soft* here. Those models keep the
 grain of a road under headlights, which model M averages. F1 and the launcher say *Auto* where
 nothing is chosen; *Full*, chosen there, is full with every model. The level is taken when the game starts: another model chosen in play
 changes it at the next start.

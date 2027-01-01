@@ -867,7 +867,7 @@
         "setting.desired_fps.label": "Fréquence d’images souhaitée",
         "setting.directional_screen_space_shadow_quality.about": "Finesse des petites ombres du soleil, au ras des objets.",
         "setting.directional_screen_space_shadow_quality.label": "Ombres du soleil en espace écran",
-        "setting.directional_shadow_quality.about": "La finesse des ombres du soleil.",
+        "setting.directional_shadow_quality.about": "La finesse des ombres du soleil. Avec le ray tracing, c'est « Ombres du soleil en ray tracing » qui compte.",
         "setting.directional_shadow_quality.label": "Qualité des ombres du soleil",
         "setting.dlss_rr.about": "Nettoie le grain des lumières et des reflets en ray tracing. Coûte des images par seconde. Cartes NVIDIA RTX avec DLSS.",
         "setting.dlss_rr.label": "DLSS Ray Reconstruction",

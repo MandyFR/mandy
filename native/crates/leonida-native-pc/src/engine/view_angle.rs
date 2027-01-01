@@ -3,7 +3,7 @@
 //! The view is the title's actual mode (2 first person, 0 third person); in a vehicle is
 //! `leonida_native_input::player_in_vehicle`, read only when the two angles of that view differ.
 //!
-//! References (MIT, no code imported): a contributor/gta6-fov-wheel,
+//! References (MIT, no code imported): two, named in NOTICE.md,
 //! 83a740dc, README (nominal vertical FOV and lens scaling), and
 //! erfet/VI-FirstPerson, 03f6642e, src/main.cpp (final frame vs feedback).
 //! The director selection and stack call site below come from the local build.

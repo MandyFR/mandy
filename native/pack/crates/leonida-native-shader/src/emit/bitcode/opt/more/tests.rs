@@ -2379,6 +2379,32 @@ fn a_common_place_is_read_of_the_first_lane_in_an_amd_cards_finished_pixel_progr
     assert_eq!(made(None, 0, true, false), bounded(false), "another maker's");
 }
 
+/// A program of which it is said, for the driver, that its places differ between the lanes says so of each of them in its finished form, also of those
+/// its code shows to be one: every clean-up leaves the word. In another program, and in the same one for
+/// another card, a place of the whole wave's is read as the one it is.
+#[test]
+fn a_program_said_to_have_a_place_for_each_lane_keeps_saying_so() {
+    use crate::emit::by_hash::enter_hash;
+    use crate::emit::shader::{DECALS_CUT, TEST_VIEW_LIMITS, common_places};
+    use crate::emit::{Radeon, TEST_LEAN_PARTS, TEST_RADEON, lean_part};
+    let in_common = |card: Option<Radeon>, parts: u32, hash: u64| {
+        TEST_VIEW_LIMITS.set(Some((999_999, 606_782)));
+        TEST_RADEON.set(card);
+        TEST_LEAN_PARTS.set(Some(parts));
+        let _program = enter_hash(hash);
+        let places = common_places(|| drop(opens_places(false, false).finish()));
+        TEST_VIEW_LIMITS.set(None);
+        TEST_RADEON.set(None);
+        TEST_LEAN_PARTS.set(None);
+        places.len()
+    };
+    for parts in (0..7).map(|n| 1 << n).chain([0, lean_part::RADEON, u32::MAX]) {
+        assert_eq!(in_common(Some(Radeon::Rdna2), parts, DECALS_CUT), 0, "parts {parts:#x}");
+        assert_ne!(in_common(Some(Radeon::Rdna2), parts, 1), 0, "parts {parts:#x}, another program");
+        assert_ne!(in_common(Some(Radeon::Rdna3), parts, DECALS_CUT), 0, "parts {parts:#x}, another card");
+    }
+}
+
 /// What stands between the first lane's place and the view it opens, in order (`&`: what it is masked with, `<`: its bound), where the program takes it
 /// from a word as `of` does.
 fn behind_the_first_lane(sampler: bool, of: impl Fn(&mut Shader, usize, V) -> V) -> Vec<(char, u64)> {

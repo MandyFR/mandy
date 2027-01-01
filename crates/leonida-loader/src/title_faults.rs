@@ -205,7 +205,7 @@ const fn junction(at: usize, then: usize, code: &'static [(usize, Code)], what: 
     Place { name: "junction", at, fault: reads(rax, 0x8c), answer: Answer::At(then, None), code, what }
 }
 
-static PLACES: [Place; 43] = [
+static PLACES: [Place; 44] = [
     // The kind of a streamed object: three tables are asked for its number, and only the first two answers are tested.
     // Met at the end of the loading, on some PCs at every start. The caller asks a table with the kind; 255 is the one
     // number that table answers "none" for, and the caller then leaves by its own way out. (But for one caller.)
@@ -560,6 +560,21 @@ static PLACES: [Place; 43] = [
         &[(0x4f4_a5ee, Code::new(55, 0xacb3_67ff_494c_009a)), (0x4f4_a742, Code::new(7, 0x5236_6b1c_4c91_b3f1))],
         "a vehicle's junction was gone as the vehicle set out for it: as one without a way in",
     ),
+    // What an object has of its own in one of the title's tables. The title asks by way of the object and has an answer for one that has nothing there, which
+    // nearly all who ask look at; who asks for an object found by its number may come with none. Met once, on a player's PC. One that does not look at the
+    // answer stops there, as it did here.
+    Place {
+        name: "absent",
+        at: 0x501_ee55,
+        fault: reads(rcx, 0x58c),
+        answer: Answer::At(0x501_ef2c, None),
+        code: &[
+            (0x501_ee50, Code::new(34, 0xbe29_c39d_6e0f_a50f)),
+            (0x501_ef2c, Code::new(7, 0x820e_18a3_67db_85cf)),
+            (0x501_eeae, Code::new(6, 0xad76_53aa_e1c4_d663)),
+        ],
+        what: "an object that was not there was asked for what it has in a table: nothing",
+    },
 ];
 
 /// Where the known image is, 0 without it or with the guard off.
@@ -996,6 +1011,21 @@ mod tests {
         }
     }
 
+    /// An object that is not there has nothing in the table, which is the title's own answer; one that is there is no business of ours.
+    #[test]
+    fn an_object_that_is_not_there_has_nothing_in_the_table() {
+        let place = place(0x501_ee55);
+        assert_eq!(goes_on(place.at).0, 0x501_ef2c);
+        for (holds, address) in [(0u64, 0x588), (0x7777, 0x7777 + 0x58c)] {
+            let (mut fault, mut ctx) = faulting(place);
+            (ctx.Rcx, fault.ExceptionInformation[1]) = (holds, address as usize);
+            assert!(!answer(place, BASE_AT, &fault, &mut ctx, there), "{holds:#x} {address:#x}");
+            assert_eq!(ctx.Rip, (BASE_AT + place.at) as u64);
+        }
+        let (fault, mut ctx) = faulting(place);
+        assert!(!answer(place, BASE_AT, &fault, &mut ctx, |_, _| false), "other code");
+    }
+
     /// The list of contacts is gone: the two that ask for the ground answer no, the search its first place.
     #[test]
     fn a_character_without_contacts_stands_on_nothing() {
@@ -1317,6 +1347,23 @@ mod tests {
         assert_eq!((kind_from(base + 0x56_edab), kind_from(base + 0x56_edab)), (0xff, 0xff), "none");
         assert!(title_fault_notice().is_some_and(|said| said.contains("(kind, title+0x56edab, 2 times)")));
         assert!(title_fault_notice().is_none(), "nothing new");
+        println!("went on");
+    }
+
+    /// So does the title's own question what an object has in a table, whole, for an object that is not there.
+    #[test]
+    fn the_title_s_own_table_has_nothing_for_no_object() {
+        let Some(file) = player_copy() else { return };
+        if !alone() {
+            return;
+        }
+        let base = image_of(&file, &[(0x501_ee50, 0xea)], &[]);
+        crate::crash::report_crashes();
+        assert!(enable_title_faults(crate::hooks::BUILD_1_0_2_1, base, "").0);
+        // SAFETY: the title's own function, whole. Without an object it calls nothing.
+        let ask = unsafe { std::mem::transmute::<usize, extern "system" fn(u64) -> u64>(base + 0x501_ee50) };
+        assert_eq!((ask(0), ask(0)), (0, 0), "nothing");
+        assert!(title_fault_notice().is_some_and(|said| said.contains("(absent, title+0x501ee55, 2 times)")));
         println!("went on");
     }
 

@@ -866,7 +866,7 @@
         "setting.desired_fps.label": "期望幀率",
         "setting.directional_screen_space_shadow_quality.about": "物體近旁細小日光陰影的精細度。",
         "setting.directional_screen_space_shadow_quality.label": "太陽螢幕陰影",
-        "setting.directional_shadow_quality.about": "太陽陰影的精細程度。",
+        "setting.directional_shadow_quality.about": "太陽陰影的精細程度。開啟光線追蹤時，以「光追太陽陰影」為準。",
         "setting.directional_shadow_quality.label": "太陽陰影品質",
         "setting.dlss_rr.about": "清除光線追蹤光照和反射中的噪點。會降低幀率。需 NVIDIA RTX 和 DLSS。",
         "setting.dlss_rr.label": "DLSS 光線重建",

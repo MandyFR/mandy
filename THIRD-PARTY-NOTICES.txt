@@ -51,7 +51,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 --- THIRD_PARTY_NOTICES.md: what fast-bcpack embeds (bcpack-rs, Microsoft
-silicon-rans, Xbox2Windows, gta6x, bcdec) ---
+silicon-rans, Xbox2Windows, HolyRoses, bcdec) ---
 
 
 # Third-party notices
@@ -150,21 +150,21 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## gta6x BC6H reconstruction
+## BC6H reconstruction by HolyRoses
 
-The BC6H reconstruction is adapted from gta6x by HolyRoses
-(https://github.com/HolyRoses/gta6-explorer), under MIT.
-Copyright (c) 2026 HolyRoses. The complete notice is in `LICENSE-gta6x`.
+The BC6H reconstruction is adapted from the work of HolyRoses
+(https://github.com/HolyRoses), under MIT.
+Copyright (c) 2026 HolyRoses. The complete notice is in `LICENSE-HolyRoses`.
 
 ## bcdec BC6H layouts
 
 The public BC6H field layouts are adapted through
-gta6x from bcdec by Sergii "iOrange" Kudlai (https://github.com/iOrange/bcdec),
+that work from bcdec by Sergii "iOrange" Kudlai (https://github.com/iOrange/bcdec),
 Copyright (c) 2022 Sergii Kudlai, MIT or Unlicense. See `LICENSE-bcdec`.
 This attribution covers the public BC6H layouts, not BCPack predictor tables.
 
 
---- LICENSE-gta6x ---
+--- LICENSE-HolyRoses ---
 
 MIT License
 
