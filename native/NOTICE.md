@@ -2056,3 +2056,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - From clancy-larp v3.1.17 (`d89b16bb`, ka1qux, GPL-3.0-or-later), its `engine/object_room.rs`: the pool and the count in the log. The larger number it gives the pool
   is not taken over; the look into the table beside it is ours.
+
+`crates/leonida-native-pc/src/scale.rs` (`off`, `is_lit_whole`)
+
+- After recompdev's Tequila 1.2 (`059a684e`, thefrizzynero, GPL-3.0-or-later), which names EngineHook: a player who turns the upscaler off gets every pixel drawn, and a
+  picture over 4,096 pixels keeps the engine's size. Ours goes by the place where the engine asks for its size, which was there already.
