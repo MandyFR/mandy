@@ -103,6 +103,8 @@ pub struct Host {
     /// Pads, keys and mouse are kept from the game: a panel of ours has them. Nothing else may ever do that, no test either: whoever sits there can
     /// always take over. Asked once a frame and for every message.
     pub held_out: fn() -> bool,
+    /// Whether the settings menu is open. Read on the HID thread.
+    pub settings_open: fn() -> bool,
     /// Does what the player asked. On the thread that makes the frame, which it must not hold up.
     pub ask: fn(Asked),
     /// Shows for a moment what a key just did. From any thread; it must not wait.
@@ -162,6 +164,10 @@ fn hold(controls: &[u32]) {
 
 fn held_out() -> bool {
     HOST.get().is_some_and(|host| (host.held_out)())
+}
+
+fn settings_open() -> bool {
+    HOST.get().is_some_and(|host| (host.settings_open)())
 }
 
 fn ask(what: Asked) {

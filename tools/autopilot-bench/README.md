@@ -29,6 +29,14 @@ measurement, may be stopped at the maximum delay.
 Compare runs on the same save, settings and laps. Keep the first run after a build or a cache wipe apart: it
 creates the pipelines.
 
+Each report gives the lap window's lighting: `night seen` when the native log reports distant lamp counts during
+the laps, `probably day` when there is a native lap window without that report, or `unknown` for the usual
+engine or without a usable native window. A night can go unreported because the count only logs new highs.
+
+To ask for noon and `am_sunny` on either engine, set `fixed_day = true` in bench.ini or
+`LEONIDA_BENCH_FIXED_DAY=1`. The mod queues the commands at the wheel before the first lap and releases the hold
+when the benchmark stops. Use the bench's own save folder (below). The report records that the hold was requested.
+
 ## The saves
 
 The title saves while it is driven. Without `LEONIDA_DATA_DIR` it plays in the player's own folder, on the player's own
@@ -80,7 +88,8 @@ what the PC shares with the card. It has no preparation time.
 it is a real gap or not told from noise (two pairs at least). Each measured run is checked from its report
 (every line of its figures read, each measure that another run has, its arm's settings in the settings line, the build
 most of its arm's runs had); a run that fails
-is left out with its pair, and `abba.txt` says why. Exit code 0 with a comparison, 1 without a whole pair.
+is left out with its pair, and `abba.txt` says why. It also warns if the compared runs have different lighting
+labels. Exit code 0 with a comparison, 1 without a whole pair.
 Mandy's `scripts/game-abba.ps1` (tag `avant-fork-0912`) on this bench: her gate runs and
 `d3d12_ab_compare.py` are not on this base, and a failed run's slot is not run again.
 
