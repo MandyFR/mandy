@@ -601,6 +601,17 @@ and the word it had not written yet says "nothing". `LEONIDA_NATIVE_NOUGHTS_REST
 Depth with a stencil stays too: the card makes no texture without memory of that (25 of the 243 MiB).
 What holds something and is not used stays, whatever it is: maps of shadows and of the world are read without being written.
 
+### Tables that stay
+
+Before the picture is shown the engine fills ten volumes of 33 and one of 64 texels a side, in every frame: how each light is brought to what the screen can
+show, and the curves of a place. In two frames written down at 2560x1440, in a street by day and in the rain at night, nine of the eleven held the very same
+numbers, and six of them were read by nobody. These nine come from three programs that read nothing but some numbers: two words of their constants, 1,840
+bytes of them, and 48 with a raw view of some hundreds. `again.rs` keeps what went into each volume, byte for byte, and leaves the dispatch out while the next
+one is given the same and nobody else had the volume opened for writing since (the engine opens each once a frame, in front of its dispatch). Every 240 frames
+all are filled again whatever is known. The two that depend on how bright the place is are not looked at. By the card's clock the nine took 0.06 to 0.07 ms of
+a frame on an RTX 4070 for laptops; what a frame gains was not measured in the game. The line "recorded" says how many stood.
+`LEONIDA_NATIVE_TABLES_STAY=0`: all are filled in every frame.
+
 ### What the window shows in turn
 
 The engine has two pictures for the window and two for the interface over them (3840x2160 at an output of 2560x1440), and draws into one of each in turn: the console's
@@ -1957,6 +1968,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_SPARE_JOBS=0` | a thread that finds the engine's pool of jobs empty waits for one, and the engine ends the game after 10,000 looks (the usual engine's fix, `leonida-native-usual`: without this the job is one of 16,384 of ours) |
 | `LEONIDA_SCRIPT_READS=0` | what a script reads through nothing ends the game, where this engine's own guard (`LEONIDA_NATIVE_SCRIPT_NULL`) has no answer (the usual engine's: the value is 0 at 49 places of the interpreter, and two copies onto the script's stack leave zeros) |
 | `LEONIDA_SCRIPT_GUARD=0` | a part of an object that goes between two looks at it (`+0x19bb7f5`) ends the game (the usual engine's guard, asked after this engine's own; the crashes of the scripts are only all back with this, `LEONIDA_SCRIPT_READS=0` and `LEONIDA_NATIVE_SCRIPT_NULL=0`) |
+| `LEONIDA_NATIVE_TABLES_STAY=0` | the nine volumes of curves that hardly ever change are filled in every frame, as the engine has it (`again.rs`, "Tables that stay") |
 | `LEONIDA_NATIVE_NO_EFFECTS=0` | in every frame the target of the effects is cleared and the picture's tiles are sorted by what it holds, also when no effect was drawn into it, as the engine does (`engine/no_effects.rs`) |
 | `LEONIDA_NATIVE_HAIR_SHADOW=0` | no hair stands in the sun's shadow, as the engine has it where lamps' traced shadows are not at a high level: with the sun behind a head all of its hair glows (`engine/hair_shadow.rs`) |
 | `LEONIDA_DETAIL_POINTS=0` | the list of points a car's detail goes by grows without end while the game is paused, and past 35 the function that reads it writes over its own way back (the usual engine's fix; in place before `LEONIDA_NATIVE_FAST_SIM=1`, which leaves that function out in most frames for cars that stand) |

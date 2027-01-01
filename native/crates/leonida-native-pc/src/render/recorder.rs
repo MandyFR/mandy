@@ -355,6 +355,8 @@ counts! {
     own_again,
     /// Copies of views that came for lasting slots since the open list's heap was made up ([`Recorder::newest`]).
     came,
+    /// Dispatches left out because what they fill stands ([`super::again`]).
+    stand,
 }
 
 /// Said once, and counted from there on ([`Renderer::why`]).
@@ -679,6 +681,7 @@ impl Renderer {
             + &format!("; {} runs of views known by their tables", n(&c.runs_kept))
             + &format!("; {} views of draws' own that were there", n(&c.own_again))
             + &format!("; {} root views named nothing", n(&c.rootless))
+            + &format!("; {} tables stood and were not filled again", n(&c.stand))
             + &self.hits.line()
     }
 }
@@ -1929,6 +1932,15 @@ impl Recorder {
                 self.write_down(pipe, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
+            let fills = if indirect.is_none() { self.fills(pipe, groups) } else { None };
+            if let Some((volume, from)) = &fills
+                && volume.again.holds(from)
+            {
+                volume.touch();
+                r.counts.stand.fetch_add(1, Relaxed);
+                self.write_down(pipe, "LEFT OUT (what it fills stands)", None, None, None);
+                return;
+            }
             if self.program.as_ref().is_some_and(|(_, program)| program.adds_up) || waits_for_blocks(self.hashes(), true) {
                 self.tracker.memory();
             }
@@ -1951,7 +1963,12 @@ impl Recorder {
             }
             let began = slow::begins();
             match indirect {
-                None => list.Dispatch(groups[0], groups[1], groups[2]),
+                None => {
+                    list.Dispatch(groups[0], groups[1], groups[2]);
+                    if let Some((volume, from)) = &fills {
+                        volume.again.filled(from);
+                    }
+                }
                 Some(address) => {
                     if r.hits.asks() {
                         r.hits.called(address, || self.program.as_ref().map(|(_, p)| p.names()).unwrap_or_default());
@@ -2002,6 +2019,38 @@ impl Recorder {
                 self.own_rays(pipe);
             }
             self.smooth(pipe);
+        }
+    }
+
+    /// If the dispatch which comes fills a volume from a few numbers alone ([`super::again`]): the volume, and all that goes into it. `None` as well where
+    /// that cannot be read.
+    ///
+    /// # Safety
+    /// As [`Self::dispatch`], behind [`Self::arguments`].
+    unsafe fn fills(&mut self, pipe: Pipe, groups: [u32; 3]) -> Option<(Arc<Tex>, Vec<u8>)> {
+        let of = self.program.as_ref()?.1.fills?;
+        let program = self.hashes()[0]?;
+        // SAFETY: the caller's.
+        unsafe {
+            let Some(Says::Unordered { resource, desc }) = self.says(pipe, 1, of.volume) else { return None };
+            let volume = self.r.textures.get(resource.object).filter(|t| t.one_volume())?;
+            let mut from = program.to_le_bytes().to_vec();
+            groups.iter().chain(desc.iter().flatten()).for_each(|word| from.extend(word.to_le_bytes()));
+            let (at, rows) = &of.constants;
+            let (address, bytes) = self.bytes_said(pipe, 1, *at)?;
+            let mut parts = vec![(address + rows.start, bytes.min(rows.end).checked_sub(rows.start)?)];
+            if let Some(at) = of.bytes {
+                parts.push(self.bytes_said(pipe, 1, at).filter(|(_, bytes)| *bytes <= super::again::BYTES)?);
+            }
+            for (address, bytes) in parts {
+                let begin = from.len();
+                from.extend(bytes.to_le_bytes());
+                from.resize(begin + 8 + bytes as usize, 0);
+                if !super::files::copied(address, &mut from[begin + 8..]) {
+                    return None;
+                }
+            }
+            Some((volume, from))
         }
     }
 

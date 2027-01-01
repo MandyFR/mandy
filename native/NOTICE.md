@@ -2056,6 +2056,11 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
   that somebody uses, and memory it has open does not go back. Found, written and measured by Michael, one of Suspect's testers, on an RX 9070. That a closed portion is opened
   by whoever asks whether it is there, that nobody keeps an address in one, and that the launcher sets Mesa's word are ours. Not tried on such a card here.
 
+`crates/leonida-native-pc/src/render/again.rs` and the lines that ask it in `src/render/recorder.rs`, `src/render/layouts.rs` and `src/render/textures.rs`
+
+- The idea alone, that the end of the picture makes its tables only when they change, is from the notes on `lean_post` in CNF 2.0's `settings.md`. Its source is not
+  published; which volumes these are, how they are told and the code are ours.
+
 `crates/leonida-native-pc/src/engine/object_room.rs` (`TASKS_POOL`), `../apps/leonida/src/crowd_room.rs` (models of 192 bytes) (both engines)
 
 - From clancy-larp v3.1.17 (`d89b16bb`, ka1qux, GPL-3.0-or-later), its `engine/object_room.rs`: the pool and the count in the log. The larger number it gives the pool
