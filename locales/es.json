@@ -1167,6 +1167,7 @@
         "status.fg_fsr_active": "FSR genera {0} por fotograma ({1}x), con {2}.",
         "status.fg_held_optiscaler": "En pausa durante esta sesión: OptiScaler ya genera fotogramas por su cuenta, y dos generadores a la vez harían que la imagen tartamudee. Elige un valor aquí para usarla igualmente, o define LEONIDA_FRAME_GENERATION.",
         "status.fg_instead": "{0} no genera fotogramas aquí, así que lo hace {1} (el registro dice por qué).",
+        "status.fg_instead_now": "{0} ha fallado aquí y queda fuera hasta el próximo inicio, así que lo hace {1} (el registro dice por qué).",
         "status.fg_more_unlocker": "Para más: {0} › {1}, activado antes de iniciar el juego.",
         "status.fg_most": "Su máximo es {0}x.",
         "status.fg_mvfg_active": "MVFG genera {0} por cada frame ({1}×).",

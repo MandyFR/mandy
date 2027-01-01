@@ -80,6 +80,8 @@ pub trait Engine: Send {
     fn not_here(&self, _key: &str) -> Option<&'static str> {
         None
     }
+    /// The player picks a value only the next start takes: the variable that start is given it by, and what it says then.
+    fn next_start(&self, _variable: &str, _value: &str) {}
     fn pad(&self, what: does::Pad, value: &str) -> bool;
     /// All the keys, as `controls.ini` would have them if it said every one.
     fn controls(&self, whole: &str) -> Result<(), String>;

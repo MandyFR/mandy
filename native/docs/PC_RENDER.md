@@ -1638,19 +1638,21 @@ start on. It is settled once, before the card is opened, because Streamline has 
   `mfg/MFGUnlocker.dll` beside `leonida.exe`). It is loaded before Streamline and works through that alone, so automatic is Streamline then, with Frame Warp and
   under Wine too; loaded at the start even if frame generation is off then, DLSS-G off until F1 asks for it, so F1 turns frame generation on live. It asks NVIDIA's `nvcuda.dll` which card this is. Under Linux that is GE-Proton's, which the launcher has it set up; without it nothing is loaded.
   Under Wine the window's buffers then keep the size they were made with, and the picture is fitted into them: made anew, they faulted an RTX 3060 (Xid 31).
-* Turned on in F1 after a start where Streamline was not loaded, frame generation is ours until the next start. On an RTX 20 or 30 with MFG Unlocker there is no own path for DLSS: it then waits for DLSS at the next start instead of using FSR in its place, and the menu says so. `LEONIDA_SL_PRELOAD=1` loads Streamline at the start on an RTX 40 or 50 whose backend is automatic. Where Streamline was loaded at the start (named, with MFG Unlocker on an RTX 20 or 30, or preloaded), F1 turns it on and off live.
+* Turned on in F1 after a start where Streamline was not loaded, frame generation is ours until the next start. On an RTX 20 or 30 with MFG Unlocker there is no own path for DLSS: it then waits for DLSS at the next start instead of using FSR in its place, and the menu says so. It does the same where Streamline gives up while the game runs: the window's buffers stay its own, and nobody else's pictures are shown in them. `LEONIDA_SL_PRELOAD=1` loads Streamline at the start on an RTX 40 or 50 whose backend is automatic. Where Streamline was loaded at the start (named, with MFG Unlocker on an RTX 20 or 30, or preloaded), F1 turns it on and off live.
 
 The queue for graphics is then the one behind Streamline's, and the window has four buffers, made by its factory. Before each present it is told the frame's
 constants (camera, jitter, scale of the movements) and given depth, movements and the picture without interface and panels, if there are any over it. Reflex and its
 markers go through it, and Reflex is on while it generates, whatever the setting says. It rests while another window is in front, in menus, films and loads.
 
 What fails at the start leaves all of it to ours. A failed present, buffers that are refused, or 60 frames one after the other that should have had pictures and
-got none, do so while the game runs: the window's buffers are made anew without it. So does a Streamline that stands still again and again: five times in a minute
-it said that it had waited half a second for the card, for which the window shows nothing (`Late`). Not where it was chosen by name, nor with an MFG Unlocker's file on an RTX 20 or 30, which has no other DLSS pictures. A start that does not come to its 60th present, or to 60 frames with
-pictures, is counted in `streamline-tries.txt` beside the pipelines; after two before its first pictures, or one at them, automatic is ours until `streamline` is chosen by name and goes well (the player's own end is none).
+got none, do so while the game runs: the window's buffers are made anew without it (not with MFG Unlocker on an RTX 20 or 30: see above). So does a Streamline that stands still again and again: five times in a minute
+it said that it had waited half a second for the card, for which the window shows nothing (`Late`). Not where it was chosen by name, nor with MFG Unlocker on an RTX 20 or 30: the log says once that it stays, and why. A start that does not come to its 60th present, or to 60 frames with
+pictures, is counted in `streamline-tries.txt` beside the pipelines; after two before its first pictures, or one at them (two on an RTX 20 or 30 with MFG Unlocker, which has no other way to DLSS's pictures: the game can end there twice before it is left out), the next ones go without it, `streamline` chosen by name or not, until the player picks
+Streamline in F1 again ("Frame generation pacing"; a click on it counts where the row says so already; with the keys or a controller, one step away and one back) or deletes that file. The player's own end is none, but only a
+start that came to its pictures forgets that they ended an earlier one.
 Frame Warp turns the picture first and names its field (a tag as well) where Streamline was chosen by name; with automatic, Frame Warp has ours. With black beside the picture in the window (1440 lines on
 a screen of 1600) the window's buffer has a tag of its own that names the picture's part: pictures are made of that part, and the rest is copied as it is. With
-Frame Warp on as well it gives up as above, because the field is for a picture that fills the window. (With MFG Unlocker it goes on, and such a
+Frame Warp on as well it gives up as above, because the field is for a picture that fills the window. (With MFG Unlocker on an RTX 20 or 30 it goes on, and such a
 picture is not turned: ours makes none there.) "Out of VRAM" is a warning of its own that comes with every
 answer while Windows gives this program no more of the card's memory than it has: its pictures go on, and the log says it once. The log says `Streamline:` for
 all of this, and has a line with the other figures. `files of others in the game` (`strangers.rs`) names every
@@ -2264,7 +2266,7 @@ them. Both count while the game runs.
 | Cards | those the driver offers it for | those AMD's library has a version for: the log's line `FSR: ready` names them | any the library takes; on those that are not Intel's it makes one picture |
 | To a frame | as many as the driver says, at most 5 | 1 | as many as its swap chain says, at most 3 |
 
-Not set, it is DLSS where that is offered, else FSR where its library is there. `dlss` is the same, and F1 says who does it instead (FSR, or MVFG where AMD's library is not there). If one fails eight times in a row it is given up until the next start, with
+Not set, it is DLSS where that is offered, else FSR where its library is there. `dlss` is the same, and F1 says who does it instead (FSR, or MVFG where AMD's library is not there; the usual engine has nobody then). If one fails eight times in a row it is given up until the next start, with
 the reason in the log; the other goes on only if none was named, or DLSS was. A size a library refuses to begin with is not tried again, and the menu says so.
 
 * Depth, movements and camera are gathered where the engine calls DLSS or FSR to make its picture as large as the screen; it does not matter which of the two. With

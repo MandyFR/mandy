@@ -13,7 +13,39 @@ pub(in super::super) fn unlock(file: &Path) -> Result<(), String> {
     super::unlock(file).inspect(|()| UNLOCKED.store(true, Relaxed))
 }
 
-const PLAIN: Start = Start { wish: Wish::Auto, nvidia: true, card: Arch::Blackwell, wine: false, dlss: true, generates: true, upscaled: true, warp: false, unlocked: false, unfinished: false, preload: false };
+const PLAIN: Start = Start { wish: Wish::Auto, nvidia: true, card: Arch::Blackwell, wine: false, dlss: true, generates: true, upscaled: true, warp: false, unlocked: false, tries: Tries { starts: 0, pictures: 0 }, preload: false };
+
+/// Too many, whatever the card.
+const ENDED: Tries = Tries { starts: 0, pictures: 2 };
+
+/// The counts of a test, in a folder of its own. (One test at a time: there is one count.)
+pub(crate) struct Counted(PathBuf, #[expect(dead_code, reason = "held")] MutexGuard<'static, ()>);
+
+impl Counted {
+    pub(crate) fn new(starts: u32, pictures: u32) -> Counted {
+        static ONE: Mutex<()> = Mutex::new(());
+        let one = held(&ONE);
+        let folder = std::env::temp_dir().join(format!("mandy-streamline-tries-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        remembers_in(&folder);
+        tries(|t| *t = Tries { starts: 9, pictures: 9 });
+        tries(|t| *t = Tries { starts, pictures });
+        Counted(folder, one)
+    }
+
+    /// As they are on disk.
+    pub(crate) fn kept(&self) -> (u32, u32) {
+        let Tries { starts, pictures } = Tries::read(&std::fs::read_to_string(self.0.join("streamline-tries.txt")).unwrap());
+        (starts, pictures)
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        *held(&TRIES) = None;
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 #[test]
 fn the_row_says_who() {
@@ -73,7 +105,7 @@ fn by_itself_it_is_streamline_on_cards_that_have_it() {
         older,
         Start { wine: true, ..PLAIN },
         Start { warp: true, ..PLAIN },
-        Start { unfinished: true, ..PLAIN },
+        Start { tries: ENDED, ..PLAIN },
         Start { dlss: false, ..PLAIN },
         Start { generates: false, ..PLAIN },
         Start { upscaled: false, ..PLAIN },
@@ -128,9 +160,15 @@ fn an_older_card_has_it_with_mfg_unlocker() {
         Start { wish: Wish::Own, ..older },
         Start { dlss: false, ..older },
         Start { upscaled: false, ..older },
-        Start { unfinished: true, ..older },
+        Start { tries: ENDED, ..older },
     ] {
         assert!(stays_out(&start).is_some(), "{start:?}");
+    }
+    // One early end at its pictures does not leave it out where there is no other way to them; the unlocker of a card that has another changes nothing.
+    let once = Tries { starts: 0, pictures: 1 };
+    assert_eq!(stays_out(&Start { tries: once, ..older }), None);
+    for start in [PLAIN, Start { unlocked: true, ..PLAIN }, Start { card: Arch::Ada, unlocked: true, ..PLAIN }] {
+        assert!(!start.only_way() && stays_out(&Start { tries: once, ..start }).is_some(), "{start:?}");
     }
     // Left out of this start for what the menu changes in play: the next one has it.
     let (fsr, no_upscaler) = (Start { dlss: false, generates: false, ..older }, Start { upscaled: false, ..older });
@@ -143,7 +181,7 @@ fn an_older_card_has_it_with_mfg_unlocker() {
         Start { generates: false, ..older },
         Start { unlocked: false, ..fsr },
         Start { wish: Wish::Own, ..fsr },
-        Start { unfinished: true, ..fsr },
+        Start { tries: ENDED, ..fsr },
         Start { card: Arch::Blackwell, ..fsr },
     ] {
         assert!(!comes_next_start(&start), "{start:?}");
@@ -190,7 +228,7 @@ fn chosen_by_name_it_is_tried_wherever_it_could_be() {
     assert!(stays_out(&Start { dlss: false, generates: false, ..named }).is_some());
     assert!(stays_out(&Start { upscaled: false, ..named }).is_some());
     // It ended the last start: not again and again.
-    assert!(stays_out(&Start { unfinished: true, ..named }).is_some_and(|why| why.contains("Pick Streamline again")));
+    assert!(stays_out(&Start { tries: ENDED, ..named }).is_some_and(|why| why.contains("Pick Streamline again")));
 }
 
 #[test]
@@ -240,28 +278,28 @@ fn all_of_its_files_have_to_be_there_and_signed() {
 
 #[test]
 fn an_end_at_its_first_pictures_or_two_before_them_are_enough() {
+    // Where nobody else makes DLSS's pictures (MFG Unlocker on an RTX 20 or 30) it takes two at its pictures as well.
+    assert_eq!([0, 1, 2].map(|pictures| Tries { starts: 0, pictures }.too_many(true)), [false, false, true]);
+    assert_eq!([0, 1, 2].map(|starts| Tries { starts, pictures: 1 }.too_many(true)), [false, false, true]);
     assert_eq!(Tries::read("1 2\n"), Tries { starts: 1, pictures: 2 });
     assert_eq!([Tries::read(""), Tries::read("x")], [Tries::default(); 2]);
-    assert!(!Tries { starts: 1, pictures: 0 }.too_many());
-    assert!(Tries { starts: 2, pictures: 0 }.too_many() && Tries { starts: 0, pictures: 1 }.too_many());
+    assert!(!Tries { starts: 1, pictures: 0 }.too_many(false));
+    assert!(Tries { starts: 2, pictures: 0 }.too_many(false) && Tries { starts: 0, pictures: 1 }.too_many(false));
     // The player's own end is none, and what is on disk says so.
-    let folder = std::env::temp_dir().join(format!("mandy-streamline-tries-{}", std::process::id()));
-    std::fs::create_dir_all(&folder).unwrap();
-    remembers_in(&folder);
-    let kept = || Tries::read(&std::fs::read_to_string(folder.join("streamline-tries.txt")).unwrap());
-    tries(|t| (t.starts, t.pictures) = (1, 1));
-    assert!(kept().too_many());
-    // A start without it, ended well: what its pictures did is still known, whatever else went wrong is not held against it.
+    let counted = Counted::new(1, 1);
+    // A start that made none, with it or without, ended well: what its pictures did is still known, whatever else went wrong is not held against it.
     ended(false);
-    assert_eq!(kept(), Tries { starts: 0, pictures: 1 });
-    assert!(kept().too_many());
+    assert_eq!(counted.kept(), (0, 1));
     ended(true);
-    assert_eq!(kept(), Tries::default());
-    tries(|t| t.pictures = 1);
-    picked();
-    assert_eq!(kept(), Tries::default());
-    *held(&TRIES) = None;
-    std::fs::remove_dir_all(&folder).unwrap();
+    assert_eq!(counted.kept(), (0, 0));
+    // Another try is the player's to give: by its name, in its row, and by nothing else.
+    tries(|t| t.pictures = 2);
+    for (variable, value) in [(BACKEND, ""), (BACKEND, "mandy"), ("LEONIDA_MFG_UNLOCKER", "1"), ("LEONIDA_MFG_UNLOCKER", "streamline")] {
+        picked(variable, value);
+        assert_eq!(counted.kept(), (0, 2), "{variable}={value}");
+    }
+    picked(BACKEND, "streamline");
+    assert_eq!(counted.kept(), (0, 0));
 }
 
 #[test]
@@ -398,6 +436,8 @@ fn it_is_asked_again_how_many_it_makes_once_another_number_is_picked() {
 
 #[test]
 fn without_it_nothing_is_wanted_of_it_and_nothing_changes() {
+    // (`retire` counts, and there is one count.)
+    let _counted = Counted::new(0, 0);
     assert!(!live() && !has_reflex() && !needs_reflex() && !on() && !is_over());
     assert_eq!((wants(), after_present(), does(), line()), (0, 0, None, None));
     // It cannot be left alone before it is there.
@@ -481,4 +521,81 @@ fn it_goes_off_first_and_its_memory_goes_once_the_card_is_through() {
     s.gives_back(&f);
     s.gives_back(&f);
     assert_eq!((asked(), s.retained), (vec![freed], false));
+    // It is asked for its first picture: counted before it makes one, and this start came to them.
+    let counted = Counted::new(0, 1);
+    let mut first = State::NEW;
+    first.switch(&f, 1, [1280, 720], "").unwrap();
+    assert_eq!((counted.kept(), PICTURES.load(Relaxed)), ((0, 2), true));
+}
+
+/// What the window's buffers are is known to whoever chooses the generator, and the menu says it: with MFG Unlocker nobody else's pictures are shown in
+/// Streamline's. (In a process of its own: all of this is settled for a whole run.)
+#[test]
+fn the_menu_knows_whose_the_windows_buffers_are() {
+    const HERE: &str = "LEONIDA_NATIVE_TEST_WHOSE_BUFFERS";
+    if std::env::var_os(HERE).is_none() {
+        let test = concat!(module_path!(), "::the_menu_knows_whose_the_windows_buffers_are").split_once("::").unwrap().1;
+        let ran = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", test, "--nocapture"]).env(HERE, "1").output().unwrap();
+        let said = String::from_utf8_lossy(&ran.stdout);
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&ran.stderr));
+        return;
+    }
+    use generate::Generator::{Dlss, Fsr};
+    use leonida_core::i18n::{format, text};
+    // An RTX 30 with MFG Unlocker, and AMD's library. DLSS is named.
+    UNLOCKED.store(true, Relaxed);
+    generate::offered(Dlss, Err("an older card".into()));
+    generate::offered(Fsr, Ok(1));
+    generate::ask(1);
+    generate::ask_generator(Some(1));
+    PHASE.store(READY, Release);
+    buffers_made();
+    assert!(live() && !keeps_window());
+    assert_eq!(generate::stands().1, Dlss);
+    // An earlier start ended at its first pictures. This one makes none: whether it ends well or gives up, that stays known.
+    let counted = Counted::new(1, 1);
+    ended_in_good_order();
+    assert_eq!(counted.kept(), (0, 1));
+    retire("a test");
+    assert_eq!(counted.kept(), (0, 1));
+    PICTURES.store(true, Relaxed);
+    ended_in_good_order();
+    assert_eq!(counted.kept(), (0, 0));
+    assert!(keeps_window());
+    let (_, who, wanted) = generate::stands();
+    assert!(who == Dlss && wanted.is_err(), "{who}: {wanted:?}");
+    assert_eq!(generate::status(), text("status.taken_next_start"));
+    // Buffers of ours: FSR does it, and the menu says in whose place, and that the next start tries DLSS again.
+    buffers_are_others();
+    assert!(!keeps_window());
+    let (_, who, wanted) = generate::stands();
+    assert_eq!((who, wanted), (Fsr, Ok(1)));
+    let instead = |key| format(key, &[&"DLSS", &"FSR"]);
+    assert!(generate::status().ends_with(&instead("status.fg_instead_now")), "{}", generate::status());
+    // (Without the unlocker it is not Streamline's failure that leaves them out.)
+    UNLOCKED.store(false, Relaxed);
+    assert!(generate::status().ends_with(&instead("status.fg_instead")), "{}", generate::status());
+    generate::ask_generator(None);
+    assert!(!generate::status().contains(&instead("status.fg_instead")));
+    // However often it stands still: with the unlocker nobody else makes DLSS's pictures.
+    let now = Instant::now();
+    (0..Late::OFTEN).for_each(|n| LATE.lock().unwrap().again(now + Late::APART * n as u32));
+    assert!(stands_still().is_some());
+    UNLOCKED.store(true, Relaxed);
+    assert!(stands_still().is_none());
+    // It fails as well, as all do where no thread shows them.
+    generate::offered(generate::Generator::Mvfg, Ok(1));
+    generate::offered(generate::Generator::Ditto, Ok(1));
+    generate::ask_generator(Some(3));
+    assert_eq!(generate::wanted(), Ok(1));
+    generate::ask_generator(None);
+    let mut paced = true;
+    super::super::screen::generated::is_paced(&mut paced, Err(std::io::Error::other("none is left")));
+    assert!(!paced);
+    let none = "no thread shows them: none is left";
+    assert_eq!(generate::wanted(), Err(format!("DLSS: {none}; FSR: {none}")));
+    for named in 1..=4 {
+        generate::ask_generator(Some(named));
+        assert!(generate::wanted().is_err(), "{named}");
+    }
 }
