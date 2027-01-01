@@ -50,8 +50,8 @@ const JOINED: u8 = 2;
 const PLAIN: u8 = 3;
 
 /// A mesh or a pixel program that hands on, or takes, 16-bit values two to a dword. With its bindings, which are to be those of the usual form.
-const PACKED: u8 = 4;
-const WOVEN: u8 = 5;
+pub(super) const PACKED: u8 = 4;
+pub(super) const WOVEN: u8 = 5;
 /// A pixel program that leaves pixels out by their depth ([`super::by_depth`]). It reads the bindings of its usual form.
 const BY_DEPTH: u8 = 6;
 
@@ -287,13 +287,23 @@ impl Pack {
     }
 
     /// The packed form of program `hash` of `stage`, where `runs` is what would run of it. Only of this pack's own code, and only if both bind the very
-    /// same: one of ours, a mod's or a raw one that runs in its place has no packed form, and neither has a program of another version. (One with several
+    /// same: a mod's or a raw one that runs in its place has no packed form, one of ours only where it was made ([`super::shorter::packed`]), and a program of
+    /// another version has none either. (One with several
     /// lanes in a thread is its own: the packed form is made the same way.)
     pub(super) fn packed(&self, hash: u64, stage: Stage, runs: &Code) -> Option<Code> {
         let packed = self.packed.as_deref()?;
         let (own, entry) = (self.entry((hash, stage, USUAL))?, packed.entry((hash, stage, PACKED))?);
-        let is_own = runs.is(&self.code(own)) || self.is_woven(hash, stage, runs);
-        (is_own && self.binds(own) == packed.binds(entry)).then(|| packed.code(entry))
+        if self.binds(own) != packed.binds(entry) {
+            return None;
+        }
+        let (usual, code) = (self.code(own), packed.code(entry));
+        if runs.is(&usual) || self.is_woven(hash, stage, runs) {
+            return Some(code);
+        }
+        // (A shorter one that runs in its place may have a packed form of its own.)
+        let is_shorter = stage == Stage::Mesh && self.newer(own, &usual).is_some_and(|newer| *newer == **runs);
+        let shorter = super::shorter::packed(hash, packed.binds(entry), &code).filter(|_| is_shorter)?;
+        Some(Code { map: Arc::new(Map::ours(shorter)), at: 0, len: shorter.len() })
     }
 
     fn binds(&self, entry: &Entry) -> &[u8] {
@@ -386,6 +396,12 @@ impl Pack {
             let (bindings, code) = of.map.bytes()[entry.at..entry.at + entry.bindings + entry.code].split_at(entry.bindings);
             super::renewed::of(hash, stage, code).is_none().then_some((bindings, code))
         });
+    }
+
+    /// What the file has of a program in `form`.
+    #[cfg(test)]
+    pub(super) fn form(&self, hash: u64, stage: Stage, form: u8) -> Option<Code> {
+        self.entry((hash, stage, form)).map(|entry| self.code(entry))
     }
 
     /// The pack's own code of program `hash`, where `ours` is the newer one that runs in its place, or the one with several lanes in a thread.

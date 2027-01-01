@@ -12,6 +12,9 @@ mod color;
 #[allow(dead_code)]
 #[path = "../../../crates/leonida-gpu/src/finish.rs"]
 mod finish;
+/// For what the source of a program cannot say ([`fused`]).
+#[path = "src/render/shorter/assembled.rs"]
+mod assembled;
 /// What they ask of the rest of that engine, which nobody calls here.
 #[allow(dead_code)]
 mod hdr {
@@ -305,11 +308,38 @@ fn lamps(dxc: &Path, out: &Path) {
 
 /// The game's programs in a shorter form (`render/shorter.rs`).
 const SHORTER: &[Made] = include!("src/render/shorter/list.rs");
+const SHORTER_PACKED: &[Made] = include!("src/render/shorter/packed.rs");
+
+/// Stands among what the compiler is told of a program whose products and sums are to come out as they stand in its source (`-Gis`) and whose `mad`s may be
+/// done in one step, as the game's are. The compiler knows all or nothing of that: `-Gis` marks the `mad`s too, and NVIDIA's cards then take two steps.
+const FUSED: &str = "@fused";
+
+/// Takes that mark from the `mad`s of a program.
+fn fused(dxc: &Path, program: &Path) -> Result<(), String> {
+    let said = Command::new(dxc).arg("-dumpbin").arg(program).output().map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&said.stdout).replace('\r', "");
+    let (mut out, mut many) = (String::with_capacity(text.len()), 0);
+    for line in text.lines() {
+        match line.split_once(", !dx.precise !").filter(|_| line.contains("@dx.op.tertiary.f32(i32 46,")) {
+            Some((before, behind)) => {
+                many += 1;
+                out.extend([before, behind.trim_start_matches(|c: char| c.is_ascii_digit())]);
+            }
+            None => out += line,
+        }
+        out.push('\n');
+    }
+    if many == 0 {
+        return Err("no `mad` of it was marked".to_owned());
+    }
+    std::fs::write(program, assembled::assembled(dxc, &out)?).map_err(|e| e.to_string())
+}
 
 fn programs(out: &Path) {
     println!("cargo:rerun-if-changed=shaders");
     println!("cargo:rerun-if-changed=../../../crates/leonida-gpu/src/fgcar.hlsl");
     println!("cargo:rerun-if-changed=src/render/shorter/list.rs");
+    println!("cargo:rerun-if-changed=src/render/shorter/packed.rs");
     println!("cargo:rerun-if-env-changed=DXC");
     let (dxc, next, failed) = (compiler(), AtomicUsize::new(0), Mutex::new(Vec::new()));
     // (For tests alone, which ask it what stands in a program: `render/shorter/listing.rs`.)
@@ -318,14 +348,14 @@ fn programs(out: &Path) {
     for (name, .., more) in SHORTER {
         assert_eq!(name.contains("quad-mask"), more.iter().any(|m| m.starts_with("-DQUAD")), "{name}: a form for the quad mask has its switch, and no other form has");
     }
-    let all: Vec<&Made> = PROGRAMS.iter().chain(SHORTER).collect();
+    let all: Vec<&Made> = PROGRAMS.iter().chain(SHORTER).chain(SHORTER_PACKED).collect();
     std::thread::scope(|s| {
         for _ in 0..4 {
             s.spawn(|| {
                 while let Some((name, source, kind, begins, more)) = all.get(next.fetch_add(1, Relaxed)) {
                     let run = Command::new(&dxc)
                         .args(["-nologo", "-T", kind, "-E", begins])
-                        .args(*more)
+                        .args(more.iter().filter(|m| **m != FUSED))
                         .args(["-I", "shaders/programs", "-I"])
                         .arg(out)
                         .arg("-Fo")
@@ -333,6 +363,11 @@ fn programs(out: &Path) {
                         .arg(format!("shaders/{}.hlsl", source.trim_end_matches(".hlsl")))
                         .output();
                     match run {
+                        Ok(run) if run.status.success() && more.contains(&FUSED) => {
+                            if let Err(e) = fused(&dxc, &out.join(format!("{name}.dxil"))) {
+                                failed.lock().unwrap().push(format!("{name}: {e}"));
+                            }
+                        }
                         Ok(run) if run.status.success() => {}
                         Ok(run) => failed.lock().unwrap().push(format!("{name}: {}", String::from_utf8_lossy(&run.stderr))),
                         Err(e) => failed.lock().unwrap().push(format!("{}: {e}; name the compiler in DXC", dxc.display())),

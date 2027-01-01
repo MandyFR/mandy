@@ -1,5 +1,5 @@
 // The programs of `render/shorter.rs`, for it and for `build.rs`: hash, stage, the first eight bytes of the BLAKE3 of the binding data that
-// the program they stand in for must have, NVIDIA alone, name, profile, source, what else the compiler is told. Behind that, for one that draws, what it says of
+// the program they stand in for must have, NVIDIA alone, name, profile, source, what else the compiler is told (`@fused`: see `build.rs`). Behind that, for one that draws, what it says of
 // each mend the pack makes in whatever program has the fault, for such a mend does not reach what is here (`native/pack/crates/leonida-native-pack/src/general_mends.rs`):
 // the mend's name where it is without the fault, and `Name: "why"` where it looks as if it had it and needs no mend. A test asks for a word about each
 // mend that is for its stage. A name alone it holds against the code, where that can be told. Of a reason it knows only that the code asks for one: whether it
@@ -35,6 +35,7 @@ shorter! {
     (0x84ca_b312_955c_0693, Compute, 0xabc0_ab29_a968_e087, false, "84cab312955c0693.compute", "cs_6_6", "84cab312955c0693.compute.hlsl", []),
     (0x84fa_3f0e_36ec_63f4, Pixel, 0x2bdb_0c86_d8e9_552f, true, "84fa3f0e36ec63f4.pixel", "ps_6_6", "84fa3f0e36ec63f4.pixel.hlsl", [], [Rows, Level]),
     (0x84fa_3f0e_36ec_63f4, Quad, 0xe3e9_03d3_dc6f_b99b, true, "84fa3f0e36ec63f4.quad-mask-pixel", "ps_6_6", "84fa3f0e36ec63f4.pixel.hlsl", ["-DQUAD_MASK=1"], [Rows, Level]),
+    (0x89a6_2261_7919_c92a, Mesh, 0x4906_68ec_f489_479e, true, "89a622617919c92a.mesh", "ms_6_6", "89a622617919c92a.mesh.hlsl", ["-Gis", "@fused"], [Rows]),
     (0x8f9e_b68d_0c6d_d5cf, Compute, 0x27bc_6fbc_e3a1_3894, false, "8f9eb68d0c6dd5cf.compute", "cs_6_6", "8f9eb68d0c6dd5cf.compute.hlsl", []),
     (0x9146_291b_38ea_9ce1, Compute, 0x0e5f_8ae5_df1a_1bca, false, "9146291b38ea9ce1.compute", "cs_6_6", "9146291b38ea9ce1.compute.hlsl", ["-Gis"]),
     (0x93cb_d0fb_e56c_13e3, Compute, 0x9abb_fed6_490d_9af0, false, "93cbd0fbe56c13e3.compute", "cs_6_6", "93cbd0fbe56c13e3.compute.hlsl", []),
@@ -48,6 +49,7 @@ shorter! {
     (0x9e67_b86c_ed35_7358, Quad, 0x5f72_798d_0d7c_7d22, false, "9e67b86ced357358.quad-mask-pixel", "ps_6_6", "9e67b86ced357358.pixel.hlsl", ["-DQUAD_MASK=1"], [Rows, Level]),
     (0xadb3_ace5_98f9_5ee2, Mesh, 0xf70a_7a1b_8bf5_30f5, false, "adb3ace598f95ee2.mesh", "ms_6_6", "adb3ace598f95ee2.mesh.hlsl", [], [Rows]),
     (0xb7a8_1f5b_96f4_ca93, Mesh, 0xefd5_dfb6_6201_29fb, false, "b7a81f5b96f4ca93.mesh", "ms_6_6", "b7a81f5b96f4ca93.mesh.hlsl", [], [Rows]),
+    (0xadc5_c689_b055_2cc2, Mesh, 0xb974_cd88_f8f2_504e, true, "adc5c689b0552cc2.mesh", "ms_6_6", "adc5c689b0552cc2.mesh.hlsl", ["-Gis", "@fused"], [Rows]),
     (0xbfad_8c67_43ac_5977, Compute, 0x2904_c4dd_54a5_9909, false, "bfad8c6743ac5977.compute", "cs_6_6", "bfad8c6743ac5977.compute.hlsl", []),
     (0xc944_3dc5_23f5_1e29, Pixel, 0x0dab_370b_0cb2_3469, false, "c9443dc523f51e29.pixel", "ps_6_6", "c9443dc523f51e29.pixel.hlsl", ["-Gis"], [Rows, Level]),
     (0xc944_3dc5_23f5_1e29, Quad, 0x308f_3798_35fd_e5ee, false, "c9443dc523f51e29.quad-mask-pixel", "ps_6_6", "c9443dc523f51e29.pixel.hlsl", ["-Gis", "-DQUAD_MASK=1"], [Rows, Level]),
