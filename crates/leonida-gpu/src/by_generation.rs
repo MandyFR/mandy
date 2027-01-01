@@ -13,7 +13,8 @@
 use std::ffi::OsString;
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIDevice, IDXGIFactory4};
+use windows::core::Interface;
 
 /// A generation of NVIDIA's cards.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,11 +136,12 @@ pub(crate) fn is_blackwell() -> bool {
 /// translator what it does on this host.
 pub(crate) fn device_made(device: &ID3D12Device) {
     // SAFETY: plain queries of a live device and of its adapter.
-    let desc = unsafe {
-        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+    let (desc, driver) = unsafe {
+        let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
-            .and_then(|adapter| adapter.GetDesc1())
-            .ok()
+            .ok();
+        let driver = adapter.as_ref().and_then(|adapter| adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok());
+        (adapter.and_then(|adapter| adapter.GetDesc1().ok()), driver)
     };
     // (Not as a frame generation tool may have it.)
     let desc = desc.map(crate::real_card::of);
@@ -153,7 +155,7 @@ pub(crate) fn device_made(device: &ID3D12Device) {
         tracing::info!(card = ?card, as_on = ?asked, "host device: NVIDIA generation");
     }
     BLACKWELL.store(card == Some(Generation::Blackwell), std::sync::atomic::Ordering::Relaxed);
-    crate::shells::card_is(card == Some(Generation::Blackwell));
+    crate::shells::card_is(card == Some(Generation::Blackwell), driver);
     apply(asked.or(card));
     // Always, and as the translator has them, not as the variables say: a process started by another has the variables of
     // that one, and sets nothing.
@@ -178,7 +180,7 @@ fn tables_line(generation: Option<Generation>, root_tables: bool, packed_shifts:
 /// whether it names one.
 pub fn as_on() -> bool {
     let generation = asked();
-    crate::shells::card_is(generation == Some(Generation::Blackwell));
+    crate::shells::card_is(generation == Some(Generation::Blackwell), None);
     apply(generation);
     generation.is_some()
 }
@@ -295,7 +297,7 @@ mod tests {
         let text = include_str!("by_generation.rs").replace("\r\n", "\n");
         let body = text.split_once("pub(crate) fn device_made(").expect("the function").1.split_once("\n}\n").expect("its end").0;
         let at = |what: &str| body.find(what).unwrap_or_else(|| panic!("`{what}`"));
-        let told = "crate::shells::card_is(card == Some(Generation::Blackwell));";
+        let told = "crate::shells::card_is(card == Some(Generation::Blackwell), driver);";
         assert_eq!(body.matches("shells::card_is(").count(), 1);
         assert!(at("BLACKWELL.store(") < at(told) && at(told) < at("apply(") && at(told) < at("leonida_shader::"));
     }

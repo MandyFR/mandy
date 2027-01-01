@@ -1820,8 +1820,9 @@ called by the file it began in (never its folder). No thread is stopped for it, 
   front of a name says that this is no list the card was at.
 * **What was unusual** (`unusual.rs`): the report on a lost card holds the last one or two seconds against every second before them in the same run, an hour back at the most. For
   each of twelve totals (frames, draws, slots that got another view, pipelines and textures made, memory put behind addresses and given back, structures for rays...) it says how much
-  there was by the second, in brackets in how many of the seconds before there was as much, and the most; `NEVER SO MANY` where there was none. Loading screens count like all else. The
-  time ends with the last frame, for a card may stand for seconds before it is given up. With less than twenty seconds before there is no habit, and nothing is said. Of each program in
+  there was, in brackets in how many of the times two seconds before there was as much, and the most; `NEVER SO MANY` if there is more now than ever. They are amounts and not rates, so a
+  burst like those before it is no news; one that is a little larger can go unnoticed. Loading screens count like all else. It ends with the last frame, for a card may stand for seconds
+  before it is given up; what was counted since is told behind it. With less than twenty seconds before there is no habit, and nothing is said. Of each program in
   the list the card was at the report says `NEW` if no list had it before, and `~n` if some had it for `n` frames and that is less than a thousand.
 * **What nobody bound** gets 1 MiB of noughts, by an address alone, which has no end for the card (on Intel's cards 4 GiB of addresses without memory). A program that reads a root view of the
   title's own may read behind it at any place up to 2 GiB; all others stay in the first 2048 bytes. The log says once the world is up where the noughts lie and what of ours is behind them
