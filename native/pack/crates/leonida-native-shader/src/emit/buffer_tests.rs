@@ -3479,7 +3479,7 @@ pub(super) mod gpu {
             TEST_LEAN_PARTS.set(None);
             bounds
         };
-        for parts in (0..7).map(|n| 1 << n).chain([0, lean_part::RADEON, u32::MAX]) {
+        for parts in (0..7).map(|n| 1 << n).chain([0, lean_part::USUAL, u32::MAX]) {
             for heap in [false, true] {
                 let bounds = bounds(parts, heap);
                 assert!(!bounds.is_empty() && bounds.iter().all(|b| b.is_some_and(|b| b <= u64::from(LAST))), "parts {parts:#x}: {bounds:?}");

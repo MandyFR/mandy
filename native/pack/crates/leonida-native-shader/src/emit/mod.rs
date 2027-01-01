@@ -402,8 +402,8 @@ pub mod lean_part {
     pub const WAVES: u32 = 1 << 5;
     /// Two branches in a row on one condition are one.
     pub const REPEATED_TESTS: u32 = 1 << 6;
-    /// What an AMD card has.
-    pub const RADEON: u32 = BOUNDS | VALUES | GUARDS | READS | WAVES;
+    /// What every card has that does not get all of it: an AMD card, one of Intel's, one of a maker nobody knows here.
+    pub const USUAL: u32 = BOUNDS | VALUES | GUARDS | READS | WAVES;
 }
 
 #[cfg(test)]

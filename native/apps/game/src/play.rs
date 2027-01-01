@@ -68,6 +68,11 @@ const SPARED: &[(&str, &str, &str)] = &[
     ("intel-", "LEONIDA_NATIVE_SHADER_RAY_SOUND", "-rays"),
     ("intel-", "LEONIDA_NATIVE_SHADER_TYPED_COUNTS", "-counts"),
     ("intel-", "LEONIDA_NATIVE_SHADER_JOINED_ADDITIONS", "-adds"),
+    ("intel-", "LEONIDA_NATIVE_SHADER_LEAN_BOUNDS", "-bounds"),
+    ("intel-", "LEONIDA_NATIVE_SHADER_LEAN_VALUES", "-values"),
+    ("intel-", "LEONIDA_NATIVE_SHADER_LEAN_GUARDS", "-guards"),
+    ("intel-", "LEONIDA_NATIVE_SHADER_LEAN_READS", "-reads"),
+    ("intel-", "LEONIDA_NATIVE_SHADER_LEAN_WAVES", "-votes"),
     ("amd-64-rdna3", "LEONIDA_NATIVE_SHADER_HELPER_AT_ENTRY", "-helper"),
     ("amd-64-rdna2", "LEONIDA_NATIVE_SHADER_LIGHT_APART", "-light"),
     ("amd-", "LEONIDA_NATIVE_SHADER_DWORD_COMPARES", "-dwords"),
@@ -92,6 +97,11 @@ const SPARED: &[(&str, &str, &str)] = &[
     ("nvidia-", "LEONIDA_NATIVE_LAYER_GRADIENTS", "-gradients"),
     ("nvidia-", "LEONIDA_NATIVE_SHADER_ENDLESS_LIGHT", "-endless"),
     ("nvidia-", "LEONIDA_NATIVE_SHADER_FOG_BURSTS", "-bursts"),
+    ("other-", "LEONIDA_NATIVE_SHADER_LEAN_BOUNDS", "-bounds"),
+    ("other-", "LEONIDA_NATIVE_SHADER_LEAN_VALUES", "-values"),
+    ("other-", "LEONIDA_NATIVE_SHADER_LEAN_GUARDS", "-guards"),
+    ("other-", "LEONIDA_NATIVE_SHADER_LEAN_READS", "-reads"),
+    ("other-", "LEONIDA_NATIVE_SHADER_LEAN_WAVES", "-votes"),
     ("", "LEONIDA_NATIVE_SHADER_CABLES", "-cables"),
 ];
 /// The kinds of card whose packs changed when nobody else's did: with which number, and what goes behind it for them. The last ones of a number stay
@@ -1323,7 +1333,8 @@ mod tests {
     fn a_switch_has_the_pack_made_again_for_its_own_cards() {
         let all = |value: &'static str| move |_: &str| Some(value.to_owned());
         let nvidia = "-rows-ends-hits-gradients-endless-bursts-cables";
-        for (kind, off) in [("nvidia-32", nvidia), ("nvidia-32-without-rays", nvidia), ("other-32", "-cables")] {
+        let other = "-bounds-values-guards-reads-votes-cables";
+        for (kind, off) in [("nvidia-32", nvidia), ("nvidia-32-without-rays", nvidia), ("other-32", other)] {
             assert_eq!((without(kind, all("0")).as_str(), again(6, kind), again(3, kind)), (off, ".1", ""), "{kind}");
         }
         assert_eq!(without("intel-32-without-barycentrics", all("0")), without("intel-32", all("0")), "a card without them is one of Intel's all the same");
@@ -1348,7 +1359,8 @@ mod tests {
         let listed: &[(u32, &str, &str)] = &include!("../../../pack/crates/leonida-native-pack/src/general_mends.rs");
         // (The first three go by lists of hashes; no shorter program stands for one of the second's or the third's. The end of a place in the heap of views
         // stands in the text of each shorter program since it was written: all 57 were followed as compiled, with a number far too high. Two compute
-        // programs open views without one, by numbers of the renderer's own lists.)
+        // programs open views without one, by numbers of the renderer's own lists. What is done once on both sides of a branch or for
+        // all rounds, how bits are taken, where a vertex is handed on, and how a quad is asked, are no mends: the program gives what it gave.)
         const NOT_ASKED: [&str; 5] = [
             "LEONIDA_NATIVE_SHADER_CABLES",
             "LEONIDA_NATIVE_SHADER_ENDLESS_LIGHT",

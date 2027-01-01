@@ -1,4 +1,4 @@
-//! The clean-up of [`super`] in parts, for AMD's cards (`emit::set_lean_parts`): the passes that hold for a wave of any width and that keep what
+//! The clean-up of [`super`] in parts, for every card but NVIDIA's (`emit::set_lean_parts`): the passes that hold for a wave of any width and that keep what
 //! `emit::set_radeon` asks for. Each is exact: no float is folded, joined or reassociated (`fast_fp` is off while they run), so nothing here is as
 //! `fast` lets it be.
 //!

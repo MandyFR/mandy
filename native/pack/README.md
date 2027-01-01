@@ -325,10 +325,10 @@ that all four pixels of a quad take together, for they ask their neighbours firs
 program has the fault stand in `general_mends.rs`, and a test of the renderer's asks each of the shorter programs for a word about each of them. Where a program
 gives a reason in the place of its name for it, the reason is the word of whoever read the source: the test sees only that one is needed.
 
-## The clean-up on AMD's cards
+## The clean-up on the other cards
 
-NVIDIA's programs get a clean-up of their own behind the usual one (`emit::set_lean`, `opt/lean.rs`). AMD's get parts of it (`emit::set_lean_parts`, `opt/lean/parts.rs`), each with a
-switch: `LEONIDA_NATIVE_SHADER_LEAN_` and the word below, `0` off, `1` on. `render.pack` for another card comes out byte for byte as before.
+NVIDIA's programs get a clean-up of their own behind the usual one (`emit::set_lean`, `opt/lean.rs`). Every other card's get parts of it (`emit::set_lean_parts`,
+`opt/lean/parts.rs`), each with a switch: `LEONIDA_NATIVE_SHADER_LEAN_` and the word below, `0` off, `1` on. AMD's had them first; no part asks for an AMD card.
 
 | Part | What it does | Instructions, `amd-64-later` |
 | --- | --- | --- |
@@ -348,9 +348,10 @@ Each part is exact: no float is folded, joined or reordered on the word of the `
 * What the other cards' clean-up does besides is named with its reason at the top of `opt/lean/parts.rs`.
 * Every view keeps its bound, in the lists of the tables as in the title's heap: RX 7000 cards were lost at reads past the heap's end (`emit/shader.rs`, `VIEW_LIMIT`).
 
-What `emit::set_radeon` asks for stays behind every part: a handle that says its place differs between the lanes goes on saying so, a view that differs and one that does not keep a
-place each, and no branch is on a negated condition. The tests of `opt/lean/waves_tests.rs` run random programs as waves of 32 and of 64 lanes, and each lane stores what it did.
-No Radeon was at hand: what it is worth in a frame is not known.
+What `emit::set_radeon` and `emit::set_intel` ask for stays behind every part: a handle that says its place differs between the lanes goes on saying so, a view that differs and one
+that does not keep a place each, no branch is on a negated condition, a byte is taken alone, and a fence before a group's memory stays where it is. The tests of
+`opt/lean/waves_tests.rs` run random programs as waves of 32 and of 64 lanes, and each lane stores what it did. Neither a Radeon nor an Arc was at hand: what it is worth in a frame is
+not known.
 
 ## What an AMD compiler has no register for
 
@@ -371,7 +372,7 @@ no memory, after a fifth of a second. In 69 starts with such a card and driver w
 far as can be told. RTX 50 cards with the same drivers take them, and so do newer drivers. The same drivers take the programs from an earlier port's classic way, whose converter does not
 run the clean-up that the pack's programs get (`emit::set_lean`). Which of its steps it is was not found out: no such card was at hand.
 
-AMD's packs have the 32 twice as well since their programs get parts of that clean-up (`refused_on`). No Radeon was seen to refuse one.
+Every other card's pack has the 32 twice as well, since its programs get parts of that clean-up. No Radeon and no Arc was seen to refuse one.
 
 So the pack has these programs twice: as they are, and as form 3 without that clean-up (`emit::without_lean`), with the same bindings. The renderer takes the second when the driver
 refuses the first (PC_RENDER.md, "When the driver's compiler crashes").

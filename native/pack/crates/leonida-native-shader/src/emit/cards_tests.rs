@@ -322,23 +322,23 @@ fn only_a_card_that_is_to_do_with_less_scratch_gets_what_spares_it() {
     }
 }
 
-/// An AMD card alone gets parts of the clean-up, none in a program that is to be as it was; a switch puts one on or takes one off.
+/// Every card that does not get all of the clean-up gets parts of it, none in a program that is to be as it was; a switch puts one on or takes one off.
 #[test]
-fn an_amd_card_alone_gets_parts_of_the_clean_up() {
+fn the_cards_without_the_whole_clean_up_get_parts_of_it() {
     use super::{TEST_LEAN_PARTS, lean_part, lean_parts, switched_parts};
     assert_eq!(on(false, None, lean_parts), 0);
-    TEST_LEAN_PARTS.set(Some(lean_part::RADEON));
-    for (card, parts) in [(Some(Radeon::Rdna2), lean_part::RADEON), (Some(Radeon::Rdna3), lean_part::RADEON), (Some(Radeon::Later), lean_part::RADEON)] {
-        assert_eq!(on(false, card, lean_parts), parts, "{card:?}");
-        assert_eq!(on(false, card, || super::without_lean(lean_parts)), 0, "{card:?}");
-        assert!(!on(false, card, super::lean) && !on(false, card, super::class_cone), "{card:?}");
+    TEST_LEAN_PARTS.set(Some(lean_part::USUAL));
+    for (intel, card) in [(false, Some(Radeon::Rdna2)), (false, Some(Radeon::Rdna3)), (false, Some(Radeon::Later)), (true, None), (false, None)] {
+        assert_eq!(on(intel, card, lean_parts), lean_part::USUAL, "{intel} {card:?}");
+        assert_eq!(on(intel, card, || super::without_lean(lean_parts)), 0, "{intel} {card:?}");
+        assert!(!on(intel, card, super::lean) && !on(intel, card, super::class_cone), "{intel} {card:?}");
         for held in super::OPT_MORE_HELD {
-            assert_eq!(on(false, card, || { let _held = super::by_hash::enter_hash(held); lean_parts() }), 0, "{card:?} {held:016x}");
+            assert_eq!(on(intel, card, || { let _held = super::by_hash::enter_hash(held); lean_parts() }), 0, "{intel} {card:?} {held:016x}");
         }
     }
     TEST_LEAN_PARTS.set(None);
     // A legacy product keeps its rule: nothing says that what a program reads from memory is finite. And two tests stay two.
-    assert_eq!(lean_part::RADEON & (lean_part::PRODUCTS | lean_part::REPEATED_TESTS), 0);
+    assert_eq!(lean_part::USUAL & (lean_part::PRODUCTS | lean_part::REPEATED_TESTS), 0);
     for (part, name) in super::LEAN_SWITCHES {
         assert!(crate::SWITCHES.contains(&name), "{name}");
         let with = |value: &'static str| move |asked: &str| (asked == name).then(|| value.to_owned());

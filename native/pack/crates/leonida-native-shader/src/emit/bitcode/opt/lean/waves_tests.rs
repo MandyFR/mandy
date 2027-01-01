@@ -741,7 +741,7 @@ fn each_part_leaves_what_the_lanes_of_a_wave_store() {
 #[test]
 fn all_parts_behind_the_usual_passes_leave_what_the_lanes_of_a_wave_store() {
     for lanes in [64, 32] {
-        for (what, parts) in [("an AMD card's", lean_part::RADEON), ("all", u32::MAX)] {
+        for (what, parts) in [("the usual ones", lean_part::USUAL), ("all", u32::MAX)] {
             let clean = |m: &mut Module| {
                 m.optimise_for(ALL, lanes == 32, lanes == 64);
                 m.optimise_lean_parts(parts);
@@ -767,7 +767,7 @@ fn no_branch_is_on_a_negated_condition() {
         for seed in 1..=300 {
             let mut m = program(seed);
             before += negated(&m);
-            m.optimise_lean_parts(lean_part::RADEON);
+            m.optimise_lean_parts(lean_part::USUAL);
             assert_eq!(negated(&m), 0, "seed {seed}");
         }
     });
@@ -848,7 +848,7 @@ fn a_view_keeps_its_bound_behind_every_part() {
         for pixel in [true, false] {
             // (On a card that is no Radeon too: `set_lean_parts` is for any that keeps the bounds.)
             for radeon in [true, false] {
-                for parts in (0..7).map(|n| 1 << n).chain([0, lean_part::RADEON, u32::MAX]) {
+                for parts in (0..7).map(|n| 1 << n).chain([0, lean_part::USUAL, u32::MAX]) {
                     assert_eq!(way(radeon, pixel, parts, place, sampler), expected, "{what}, pixel {pixel}, Radeon {radeon}, parts {parts:#x}");
                 }
             }
