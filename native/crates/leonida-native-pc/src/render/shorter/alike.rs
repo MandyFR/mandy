@@ -35,6 +35,7 @@
 //! each [what...]        every view it reads counts, and of those it writes the ones named: with one after the other shown a word off, ours is to
 //!                       write something else
 //! rounded n...          these targets of a pixel program may end on other last bits: what is more than a step of the 16-bit number it is kept in counts
+//! beside                a mesh program may keep back a triangle no pixel can have: all corners beyond one side of the picture, or in one point
 //! lower 6.y...          of these words (register and component) a packed mesh program hands on, the lower half alone is a value
 //! idle what...          views the game's own reads and makes nothing of: shown wrong they may go unseen, if they do with the game's too
 //! wrong what word value what is shown wrong of one that has the number of a view in it: this word alone
@@ -111,6 +112,7 @@ struct Recipe {
     each: Option<Vec<String>>,
     idle: Vec<String>,
     rounded: Vec<String>,
+    beside: bool,
     lower: Vec<String>,
     root: BTreeMap<(u8, u32), u32>,
     odd: Vec<u32>,
@@ -147,6 +149,7 @@ impl Recipe {
                 Some("idle") => r.idle = words[1..].to_vec(),
                 Some("rounded") => r.rounded = words[1..].iter().map(|n| format!("target {n}")).collect(),
                 Some("lower") => r.lower = words[1..].to_vec(),
+                Some("beside") => r.beside = true,
                 Some("odd") => r.odd = words[1..].iter().map(|w| number(w)).collect(),
                 Some("dispatch") => r.dispatch = [n(1), n(2), n(3)],
                 Some("target") => r.target = [n(1), n(2), 1],
