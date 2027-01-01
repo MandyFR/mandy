@@ -867,7 +867,7 @@
         "setting.desired_fps.label": "期望帧率",
         "setting.directional_screen_space_shadow_quality.about": "物体近旁细小日光阴影的精细度。",
         "setting.directional_screen_space_shadow_quality.label": "太阳屏幕阴影",
-        "setting.directional_shadow_quality.about": "太阳阴影的精细程度。",
+        "setting.directional_shadow_quality.about": "太阳阴影的精细程度。开启光线追踪时，以“光追太阳阴影”为准。",
         "setting.directional_shadow_quality.label": "太阳阴影品质",
         "setting.dlss_rr.about": "清除光线追踪光照和反射中的噪点。会降低帧率。需 NVIDIA RTX 和 DLSS。",
         "setting.dlss_rr.label": "DLSS 光线重建",

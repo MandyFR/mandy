@@ -214,6 +214,23 @@ pub(crate) fn kept_here() -> usize {
     };
     kept_with(memory)
 }
+/// On a PC that keeps [`KEPT`] of them as many again may stay while nobody misses the memory: a long trip there made hundreds of states anew that had been
+/// there minutes before, and each of them may stop a frame. So much stays free beside them, of the PC's memory and of what Windows can still promise.
+/// (Origin: NOTICE.md.) `LEONIDA_NATIVE_PIPELINES_SPARE=0`: never more than [`KEPT`].
+pub(super) const SPARE: &str = "LEONIDA_NATIVE_PIPELINES_SPARE";
+const BESIDE_THEM: [u64; 2] = [3 << 30, 4 << 30];
+/// What a state is counted with there, a little more than it takes.
+const EACH: u64 = 512 << 10;
+
+/// How many states stay with `free` bytes (of the PC's memory, and of what can be promised) where `most` stay whatever is free, and `there` are made.
+fn with_spare(most: usize, there: usize, free: [u64; 2]) -> usize {
+    let spare = [0, 1].map(|i| free[i].saturating_sub(BESIDE_THEM[i]) / EACH);
+    match spare[0].min(spare[1]) as usize {
+        0 => most,
+        more => (there + more).clamp(most, 2 * most),
+    }
+}
+
 /// So many turns a state stays at least after a draw wanted it.
 pub(crate) const STAYS: u32 = 60;
 
@@ -439,6 +456,8 @@ pub struct Pipelines {
     threads: Vec<JoinHandle<()>>,
     /// So many states stay ([`KEPT`]).
     most: usize,
+    /// And more while there is memory for them ([`SPARE`]).
+    spare: bool,
 }
 
 struct Shared {
@@ -579,7 +598,7 @@ impl Pipelines {
             super::driver::thread().name(format!("pipelines {n}")).spawn(move || shared.make_all()).map_err(|e| format!("a thread for pipelines: {e}"))
         };
         let threads = (0..threads).map(start).collect::<Result<_, _>>()?;
-        Ok(Self { shared, threads, most: KEPT })
+        Ok(Self { shared, threads, most: KEPT, spare: false })
     }
 
     pub(super) fn leave_out(&self) -> Arc<leave_out::LeaveOut> {
@@ -620,8 +639,28 @@ impl Pipelines {
         self
     }
 
+    /// More than that stay while the PC has memory to spare, if `more` ([`SPARE`]).
+    pub(super) fn and_more(mut self, more: bool) -> Self {
+        self.spare = more;
+        self
+    }
+
     pub(crate) fn most(&self) -> usize {
         self.most
+    }
+
+    /// How many stay at the moment, with `there` of them made.
+    fn most_now(&self, there: usize) -> usize {
+        if !self.spare || there <= self.most {
+            return self.most;
+        }
+        #[cfg(test)]
+        if let Some(free) = tests::FREE.get() {
+            return with_spare(self.most, there, free);
+        }
+        // (What the cache of textures has in ordinary memory makes room by itself where less is free.)
+        let cache = super::host_cache::stats().used;
+        filling::Memory::now().map_or(self.most, |m| with_spare(self.most, there, [m.free, m.promise].map(|free| free + cache)))
     }
 
     /// The pipeline of description `of`, for a draw or dispatch that wants it now. `quad`: the form that leaves out pixels of each four by
@@ -774,6 +813,7 @@ impl Pipelines {
         if resident.len() <= self.most || now <= STAYS || ALL_STAY.load(Ordering::Relaxed) {
             return now;
         }
+        let most = self.most_now(resident.len());
         // A frame has to wait for the full compute pipeline, so it stays when RAM is short (origin: NOTICE.md).
         let counts = |m: &Made| {
             !keep_compute
@@ -787,11 +827,11 @@ impl Pipelines {
         } else {
             resident.len()
         };
-        if count <= self.most {
+        if count <= most {
             return now;
         }
         // (Some more than need be, or every new one would bring the next look at all of them.)
-        let over = (count - self.most + self.most / 16).min(AT_A_TIME);
+        let over = (count - most + most / 16).min(AT_A_TIME);
         let mut there = std::mem::take(&mut *resident);
         drop(resident);
         let until = now - STAYS;
@@ -2614,7 +2654,45 @@ pub(crate) mod tests {
         assert_eq!(there(), [0, 1, 1, 0, 1, 0]);
     }
 
+    /// Twice as many at the most, as long as enough is free beside them; where it is not, as many go as were ever too many.
+    #[test]
+    fn more_of_them_stay_while_there_is_memory_to_spare() {
+        const GIB: u64 = 1 << 30;
+        let stay = |there, free: [u64; 2]| with_spare(KEPT, there, free);
+        assert_eq!(stay(KEPT + 1, [3 * GIB, 20 * GIB]), KEPT, "none to spare");
+        assert_eq!(stay(KEPT + 1, [12 * GIB, 4 * GIB]), KEPT, "nothing that can be promised");
+        assert_eq!(stay(KEPT + 100, [4 * GIB, 20 * GIB]), KEPT + 100 + 2048, "a GiB is good for 2,048");
+        assert_eq!(stay(KEPT + 100, [3 * GIB + 50 * EACH, 20 * GIB]), KEPT + 150);
+        assert_eq!(stay(KEPT + 3000, [12 * GIB, 20 * GIB]), 2 * KEPT);
+
+        let (Some(device), Some(pack)) = (device(), small_pack("spare")) else { return };
+        let all_of = |more: bool| {
+            let pipelines = Pipelines::new(&device, pack.clone(), 1).unwrap().at_most(3).and_more(more);
+            let all: Vec<_> = (0..5).map(|n| pipelines.prepare(&described(V_TRIANGLE, None, Graphics { sample_mask: n, ..depth_alone() }), false)).collect();
+            assert!(all.iter().all(|m| m.wait(Duration::from_secs(20)).is_some()));
+            (pipelines, all)
+        };
+        let there = |all: &[Arc<Made>]| all.iter().filter(|m| m.state().is_some()).count();
+        // SAFETY: nothing here has a state in a list.
+        let turns = |pipelines: &Pipelines, n: u32| (0..n).for_each(|_| _ = unsafe { pipelines.turn(&|_| true) });
+        FREE.set(Some([12 * GIB, 20 * GIB]));
+        let (pipelines, all) = all_of(true);
+        turns(&pipelines, 2 * STAYS);
+        assert_eq!(there(&all), 5);
+        FREE.set(Some([2 * GIB, 20 * GIB]));
+        turns(&pipelines, 1);
+        assert_eq!(there(&all), 3);
+        // Without that they go whatever is free.
+        FREE.set(Some([12 * GIB, 20 * GIB]));
+        let (pipelines, all) = all_of(false);
+        turns(&pipelines, 2 * STAYS);
+        assert_eq!(there(&all), 3);
+        FREE.set(None);
+    }
+
     thread_local! {
+        /// What is free of the PC's memory and of what can be promised, for this thread ([`Pipelines::most_now`]).
+        pub(super) static FREE: std::cell::Cell<Option<[u64; 2]>> = const { std::cell::Cell::new(None) };
         /// For this thread no time is short enough for the driver to give up ([`TOO_LONG`]).
         pub(super) static AT_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// What this thread does once at each place of [`meanwhile`].
@@ -3089,7 +3167,7 @@ pub(crate) mod tests {
     #[ignore = "wants a pack of the game's programs"]
     fn behind_each_shorter_program_stands_the_packs_own() {
         let pack = Pack::open(&super::super::pack::tests::real()).unwrap();
-        super::super::shorter::drawn_with(0x10de);
+        super::super::shorter::drawn_with(0x10de, false);
         let all = super::super::shorter::all();
         let shader = |hash, stage| pack.program(hash, stage).map(|p| Shader { stage, hash, code: p.code, bindings: p.bindings }).unwrap();
         let (mesh, _) = all.iter().find(|(_, stage)| *stage == Stage::Mesh).unwrap();

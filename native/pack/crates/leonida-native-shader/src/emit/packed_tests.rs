@@ -1211,3 +1211,8 @@ mod gpu {
         }
     }
 }
+
+#[test]
+fn the_packed_form_is_off_again_behind_a_panic() {
+    crate::switched::assert_comes_back("packed", &super::ON, |f| super::with(f));
+}

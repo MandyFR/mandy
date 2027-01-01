@@ -9,7 +9,8 @@
 //! that began there before. One that was built before and is built again where it is counts as there, and so does a smaller copy, whatever became of what it
 //! was made from. Where two queues write the same word, whoever waits for it is taken to go on behind the first of them that wrote enough; so it is too if
 //! a word fell and the card still had what it said before, or if one queue waits for another that waited for somebody unseen (the log counts both beside its
-//! waits). And of a word only the last [`VALUES`] writes are known.
+//! waits), and if memory said enough as the word was first written: that lets a queue go on ahead of that write. And of a word only the last [`VALUES`] writes
+//! are known.
 //!
 //! An instance is written down as its list is prepared. If that structure of instances is left out in the end, for want of room, it is counted all the same.
 //!

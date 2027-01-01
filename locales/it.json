@@ -864,7 +864,7 @@
         "setting.desired_fps.label": "Frame rate desiderato",
         "setting.directional_screen_space_shadow_quality.about": "Finezza delle piccole ombre del sole vicino agli oggetti.",
         "setting.directional_screen_space_shadow_quality.label": "Ombre screen-space del sole",
-        "setting.directional_shadow_quality.about": "La finezza delle ombre del sole.",
+        "setting.directional_shadow_quality.about": "La finezza delle ombre del sole. Con il ray tracing conta «Ombre del sole con ray tracing».",
         "setting.directional_shadow_quality.label": "Qualità delle ombre del sole",
         "setting.dlss_rr.about": "Pulisce la grana di luci e riflessi in ray tracing. Costa fotogrammi al secondo. NVIDIA RTX con DLSS.",
         "setting.dlss_rr.label": "DLSS Ray Reconstruction",
