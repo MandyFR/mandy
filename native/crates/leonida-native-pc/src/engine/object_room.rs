@@ -17,10 +17,11 @@
 //! 1,000 can never be wanted: there is room for 700 vehicles, and 300 people have a place in the table such an entry comes with. A log with more in use
 //! than that says that entries are lost. What the engine keeps beside it grows with the number in use; its number is handed on in 16 bits.
 //!
-//! A fourth is only looked at, nothing about it is changed: 55,000 objects of 192 bytes that the engine's worker threads take. The engine ends itself with none
-//! left (+0x5248f91). Another port tells of a player's game (16 GB of memory, a card with 8) that ended there after an hour and 24 minutes; no report of ours is
-//! known to. The log says how many are in use and the most there were, and the same of a second table in which each of them takes a place: whether more places
-//! would help is known when both numbers are. (origin: NOTICE.md)
+//! A fourth is only looked at, nothing about it is changed: 55,000 entries of 192 bytes, most of the engine's models. The engine ends itself with none left
+//! (+0x5248f91, and there as well with none left in one of two small pools of other models: `crowd_room.rs` looks at all there are). Another port tells of a
+//! player's game (16 GB of memory, a card with 8) that ended there after an hour and 24 minutes; no report of ours is known to. The log says how many are in
+//! use and the most there were, and the same of the table in which each model has a place. In 70 minutes in 25 places it was at most 45,044 here and 48,969
+//! of 60,000 there: more places here would need as many more there. (origin: NOTICE.md)
 //!
 //! `LEONIDA_NATIVE_OBJECT_ROOM=0`: the engine's own numbers. (The third pool's own only with `LEONIDA_CROWD_ROOM=0` too, for `crowd_room.rs` says 1,100
 //! as well where it is asked.)
@@ -48,8 +49,7 @@ const POOL: usize = 0x098F_1478;
 const NAMED_POOL: usize = 0x098D_26A0;
 const LARGE_POOL: usize = 0x0800_A290;
 const TASKS_POOL: usize = 0x098F_14D0;
-/// Of the table in which each object of the fourth pool takes a place: how many it has, and behind that how many are taken. (Read in the engine's code; never
-/// seen in a game yet.)
+/// Of the table in which each of the engine's models has a place, those of the fourth pool as well: how many it has, and behind that how many are taken.
 const TASKS_TABLE: usize = 0x076D_5CA4;
 const COUNT: usize = 0xC;
 const USED: usize = 0x10;
@@ -129,7 +129,7 @@ pub(crate) fn line() -> Option<String> {
     let most = MOST.swap(0, Relaxed).max(now);
     // SAFETY: as above.
     let named = unsafe { used(base, NAMED_POOL) }.map_or_else(String::new, |(now, of)| format!("; things by name: {now} of {of}, at most {}", NAMED_EVER.load(Relaxed).max(now)));
-    let (large, tasks) = (seen("entries of 3,984 bytes", &LARGE), seen("the workers' objects", &TASKS) + &seen("their table", &TABLE));
+    let (large, tasks) = (seen("entries of 3,984 bytes", &LARGE), seen("models of 192 bytes", &TASKS) + &seen("the table of all models", &TABLE));
     Some(format!("the world's objects there in full: {now} of {of}, at most {most} since the last line and {} in all{named}{large}{tasks}", EVER.load(Relaxed).max(most)))
 }
 
