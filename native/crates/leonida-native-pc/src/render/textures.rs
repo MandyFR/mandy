@@ -125,6 +125,8 @@ impl InPlace {
     /// has memory of its own there yet.
     pub(crate) fn show(&self, space: &Space) -> Result<bool, String> {
         if self.stage.load(Acquire) == Self::SHOWN {
+            // (The buffer keeps it open. When that goes, lists that write there now are still under way.)
+            space.also(self.rows.address, self.rows.bytes);
             return Ok(true);
         }
         let shown = space.show(self.rows.address, self.rows.bytes, Wants::Buffer)?;

@@ -624,6 +624,9 @@ impl Renderer {
         self.kept.frame();
         self.uploads.frame();
         self.space.frame();
+        if crate::system::pieces::later() && self.ends.sure() {
+            self.space.close_unused();
+        }
         self.textures.frame();
         self.views.frame();
         self.rays.frame();
@@ -3282,7 +3285,14 @@ impl Recorder {
                     if i < count {
                         address = r.space.title_address(ctx!(self, values + 8 * usize::from(i)));
                         let near = if stage.stage == Stage::Vertex && matches!(kind, Kind::Shader) { self.list_near(list, address) } else { None };
-                        va = near.unwrap_or_else(|| self.reached("a root address", address, 4));
+                        va = near.unwrap_or_else(|| {
+                            let va = self.reached("a root address", address, 4);
+                            if crate::system::pieces::later() {
+                                // (Nobody says how much is read there.)
+                                r.space.ahead(address);
+                            }
+                            va
+                        });
                     }
                     // (Address nought has a place of its own where the title has memory in the first 2 GiB: the window's beginning, with nothing behind it.)
                     self.tally.rootless += u64::from(address == 0 || va == 0);

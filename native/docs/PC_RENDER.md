@@ -238,6 +238,21 @@ six frames after the last one went (frames that count, see below). It is card me
 * Until 12-23 the whole piece stayed shown for good: after a few changes of the lighting's settings its work buffers lay behind the bus, or partly nowhere,
   and the picture was blurred, dark, and took up to five times as long. The log's `space:` line counts what is named and which buffers lie with
   others; `LEONIDA_NATIVE_RENDER_SPACE=1` writes down each (`vtest\named_memory.py` reads that).
+* **With one of AMD's cards under Linux it is opened portion by portion** (`space/portions.rs`, `pieces::later`). There the system's driver looks through every
+  page that was opened by its address each time a list goes out, and nothing of it can be put away (`Evict` is for the card's own memory under Wine). So what
+  is open costs with every submission: on an RX 9070 some 9 µs for each MiB, 5 frames a second with all 3.7 GB open, and 54 to 57 with this, as measured where it comes
+  from. **In this tree it was not tried on such a card.** A block of the title's memory is a reserved buffer, and portions of 512 KiB are opened and laid into it
+  as somebody asks for bytes in them; its addresses on the card stay the same, and what is closed reads as noughts. A portion is closed when nobody has asked for 300 frames,
+  and after twice as many each time it came back, 4,800 at the most (`Space::close_unused`; only while the card is known to be through with older lists).
+  What does not ask anew each time keeps its portions open: a view in one of the engine's slots (`Space::pin`) and a buffer that both use. An address given to the
+  card without a length opens the 4 MiB behind it (`Space::ahead`). For the same reason files go to the card with one list at a time there, not three.
+  It is on by itself where Mesa waits for its mappings (`radv_wait_for_vm_map_updates=true`, which the launcher sets for such a card), for without that a list may read a portion before
+  it is there; the log has a warning where the word is missing. `LEONIDA_NATIVE_PIECES_LATER=1` does it all the same, `0` never; `LEONIDA_NATIVE_PIECES_CLOSE=0` closes nothing. The log's
+  `space:` line says how much is open, and for whom. On Windows nothing of this is ever so: a heap opened by its address does not go into a reserved buffer there, and the card is lost with the first.
+* **There, memory the card has open does not go back.** What is no piece (the rows of a texture that the processor reads, in streamed memory) is opened by its
+  address too. From the moment such pages are given back that driver refuses every list, whatever is in it: the picture stands still and the sound goes on. So they are lent for as long
+  as they are open (`pieces::lend`), and `memory::empty` leaves them. They are opened by 64 KiB, for Linux keeps pages that came at different times as several mappings, and
+  what lies in two of them cannot be opened as one. If the card is lost all the same, the log says what is open and not there (`Space::not_there`).
 * **Memory goes back.** Granules are dealt out of heaps of 4 MiB, the first heaps first; one that nothing was in for 300 frames or five seconds
   goes back to the card (all but twelve), and at once when the card's memory is short. Places in the windows still show a heap's tiles after their buffers went, so before a heap goes those are pointed at
   nothing: they read as noughts, and no stray read finds memory that is somebody else's or nobody's. The field that structures for rays lie in
@@ -2042,6 +2057,9 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_RENDER_HEAP_MB=1`, `2`, `4` | the size of the heaps buffers are dealt out of |
 | `LEONIDA_NATIVE_RENDER_BUFFERS_BESIDE=0` | no buffer goes beside a card of 8 GB that is short of memory |
 | `LEONIDA_NATIVE_RENDER_FIRST_HEAPS=0` | no heaps are made ahead for the first buffers |
+| `LEONIDA_NATIVE_PIECES_LATER=0`, `=1` | with one of AMD's cards under Linux the title's own memory is opened as a whole when it is new (`0`), or portion by portion also where `radv_wait_for_vm_map_updates=true` is not set (`1`); on Windows it says nothing |
+| `LEONIDA_NATIVE_PIECES_CLOSE=0` | there, a portion that was opened stays open |
+| `LEONIDA_NATIVE_FILES_LISTS=<1 to 16>` | so many lists with textures of the files are on their way at most (3; 1 where the title's memory is opened by portions) |
 | `LEONIDA_NATIVE_RENDER_GPU_UPLOAD=0` | Windows is taken not to have heaps of the card's that the processor writes, to try those of NVIDIA's driver (`LEONIDA_NATIVE_CVV=1`), or copies in their place |
 | `LEONIDA_NATIVE_COPY_ROOM_SHARED=0` | by copies, each list of them has pieces of memory of its own for the bytes that wait, made while others wait for it (`carry.rs`) |
 | `LEONIDA_NATIVE_RENDER_FRAMES_ON_CARD=0` | by copies, the card reads the frames' data that the processor reads too over the bus, and not in its own memory (`mirror.rs`); the pages of the next line too |

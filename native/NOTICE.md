@@ -2049,6 +2049,13 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 - From clancy-larp v3.1.17 (`d89b16bb`, ka1qux, GPL-3.0-or-later): a pipeline the driver refuses for a moment is asked for again. That no draw waits meanwhile, and that what the
   driver was at for long is not asked for again, is ours.
 
+`crates/leonida-native-pc/src/render/space/portions.rs`, `src/render/space.rs`, `src/render/views.rs` (`lasts`), `src/render/files_card.rs` (`flying`), `src/system/pieces.rs`
+(`later`, `lend`, `not_lent`) and their tests; `../launcher/src-tauri/src/linux.rs` (`MESA_WAITS`)
+
+- After Suspect 3.3.1 (DKSus17, GPL-3.0-or-later), its patches 162 to 165, 167 and 181: one of AMD's cards under Linux has only those portions of the title's memory open
+  that somebody uses, and memory it has open does not go back. Found, written and measured by Michael, one of Suspect's testers, on an RX 9070. That a closed portion is opened
+  by whoever asks whether it is there, that nobody keeps an address in one, and that the launcher sets Mesa's word are ours. Not tried on such a card here.
+
 `crates/leonida-native-pc/src/engine/object_room.rs` (`TASKS_POOL`), `../apps/leonida/src/crowd_room.rs` (models of 192 bytes) (both engines)
 
 - From clancy-larp v3.1.17 (`d89b16bb`, ka1qux, GPL-3.0-or-later), its `engine/object_room.rs`: the pool and the count in the log. The larger number it gives the pool
