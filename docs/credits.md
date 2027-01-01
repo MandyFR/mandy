@@ -267,7 +267,7 @@ What Mandy takes from each project, file by file. The short list is in the READM
   `crates/leonida-gpu/src/heapfeed.rs`, `Gather`). Written here: the gathering under our one feed lock, runs of
   ranges that touch or overlap only (no gap filled), a later range's bytes over an earlier one's, the queuing ahead
   of a longer range and at every send with upload memory made unlocked, the frame line's counts and the tests.
-- **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
+- **[NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)**
   ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), by modpapi: the vehicle names, models and keys of
   the F4 menu (`crates/leonida-menu/src/vehicles.rs`), from its `vehicles.tsv` for build 1.0.2.1, converted to a
   table; the people and animals of its Appearance and NPCs pages (`crates/leonida-menu/src/peds.rs`), from its

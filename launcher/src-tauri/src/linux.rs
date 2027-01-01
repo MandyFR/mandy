@@ -1770,7 +1770,7 @@ mod tests {
     fn a_game_is_told_from_its_wrappers_and_the_launchers_questions() {
         let told = |words: &[&str]| leonida_started_as(words.iter().flat_map(|w| [w.as_bytes(), b"\0"].concat()).collect::<Vec<_>>().as_slice());
         let exe = r"X:\Games\Mandy\leonida.exe";
-        let xex = r"X:\Games\GTA6\default.exe";
+        let xex = r"X:\Games\TheGame\default.exe";
         assert_eq!(told(&[exe, "run", xex, "--execute", "--console", "x", "--", "config", "", ""]).as_deref(), Some(exe));
         assert_eq!(told(&[exe, "first-start", xex]).as_deref(), Some(exe));
         assert_eq!(told(&[exe, "warm", "--part", "3"]).as_deref(), Some(exe));
@@ -2085,8 +2085,8 @@ Device Extensions: count = 1
     fn a_file_uri_escapes_what_means_something_in_it() {
         assert_eq!(file_uri(Path::new("/home/player/logs/a-1_2.zip")), "file:///home/player/logs/a-1_2.zip");
         assert_eq!(
-            file_uri(Path::new("/home/player/GTA, 100% & more #1?/é.zip")),
-            "file:///home/player/GTA%2C%20100%25%20%26%20more%20%231%3F/%C3%A9.zip"
+            file_uri(Path::new("/home/player/Game, 100% & more #1?/é.zip")),
+            "file:///home/player/Game%2C%20100%25%20%26%20more%20%231%3F/%C3%A9.zip"
         );
     }
 

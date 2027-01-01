@@ -602,14 +602,14 @@ mod tests {
     #[test]
     fn the_folders_of_a_linux_pc_go_too() {
         let private = Private::new(
-            &[(PathBuf::from("/home/jane/Games/Mandy"), "<mandy>"), (PathBuf::from("/mnt/Disk of Jane/GTA6"), "<game>")],
+            &[(PathBuf::from("/home/jane/Games/Mandy"), "<mandy>"), (PathBuf::from("/mnt/Disk of Jane/TheGame"), "<game>")],
             &[PathBuf::from("/home/jane")],
             Names { user: vec!["jane".into()], pc: vec!["tower-7".into()], ..Names::default() },
         );
         for (text, want) in [
             ("run /home/jane/Games/Mandy/leonida.exe", "run <mandy>/leonida.exe"),
             (r"run Z:\home\jane\Games\Mandy\leonida.exe", r"run <mandy>\leonida.exe"),
-            ("dir=/mnt/Disk of Jane/GTA6/x.rpf", "dir=<game>/x.rpf"),
+            ("dir=/mnt/Disk of Jane/TheGame/x.rpf", "dir=<game>/x.rpf"),
             ("on tower-7, by Jane", "on <pc>, by <user>"),
         ] {
             assert_eq!(private.scrub(text), want, "{text}");
