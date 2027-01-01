@@ -1,0 +1,19 @@
+# A picture of 640 x 360, whose size is the third of a list.
+each
+rounds 12
+again 32
+dispatch 80 45 1
+root 2 0 2
+b128 u 0 1
+b128 @14 one 0 1
+t128 = 1.5 0.7
+s0 = 0
+s0 @16 = 635 357
+size s1 640 360
+half s1
+s1 log 0.001 50
+size s2 4 4
+s2 f 0.1 2
+edges s1
+size u0 640 360
+u0 = 7.0

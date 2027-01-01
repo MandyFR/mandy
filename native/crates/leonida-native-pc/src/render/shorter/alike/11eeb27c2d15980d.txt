@@ -1,0 +1,33 @@
+# A picture of 2560 x 1440: 320 x 180 tiles, 80 x 45 columns of 32 clusters.
+each
+rounds 8
+again 16
+dispatch 40 23 1
+b128 u 0 1
+b128 @15 one 0 1 1
+t128 = 0
+t128 @324 = 45 32
+size s0 49152
+s0 u 0 0xffffffff
+size s1 5990400
+s1 = 0
+s1 @0+4 one 0 0 0 0 1 0x80000001 0x00100400 0xffffffff
+size s2 320 180
+one s2
+s2 u 0 100
+size s3 320 180
+one s3
+s3 u 90 400
+kind e1.2 2D
+one e1.2
+size e1.2 320 180
+e1.2 one 0 3 0x10 0x700 1 0x80 0x3000
+kind e1.3 2D u
+one e1.3
+size e1.3 160 90
+e1.3 u 0 31
+kind e1.4 3D w
+one e1.4
+size e1.4 320 184 13
+e1.4 = 7.0
+exact e1.4

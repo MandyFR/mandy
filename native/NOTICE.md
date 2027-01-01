@@ -1493,6 +1493,12 @@ threads), `files.rs`, `files_card.rs` (what goes ahead, buffers given back, work
   numbers of bytes as our pack does. So is the step behind the compiler (`build.rs`, `@fused`), its `restore_mad`, written anew.
   The reads in stages and the four vertices of a thread in `da22b2adfd4f76d3` are after its `rigid_fours.hlsli` (`1ad86a98`).
 - So is `940c2635dc1312f4` (`a4ce2e71`, its `diffuse_gather.hlsli`); that nought times what is endless or no number stays nought, as on the console, was put back here.
+- From later versions of recompdev/tequila (GPL-3.0-or-later): `10efcf59eb60cca7`, `764ca63daec9c616`, `87bf9e3f2bf2f052` and `shadow_cull.hlsli` (`ac303652`);
+  `3811b0734e389cd6`, `3d002bca51069e01`, `f753697c1c03772b` and `bright_blur.hlsli` (`04ff0b4f`); `11eeb27c2d15980d`, `d3e5b737ea7cc150` and
+  `cluster_lights.hlsli` (`0ffc7737`); `51e19585b4753814`, `291822a279c07067` (`c2c7fc66`); `34d88edf583f3778` (`fa45b384`);
+  `17e736204a05a105` (`9b730e56`, `36f9d011`), in which lanes without work of their own take on others', after EngineHook's
+  `ray_jobs.rs` and, before it, PengVIn, and a zero the compiler cannot see is from EngineHook's `early_reads.rs` (GPL-3.0-or-later).
+  What they bind was fitted to the packs here, and each was compared with the pack's own again.
 
 Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 
@@ -1575,10 +1581,16 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 - From recompdev/tequila (`f804bb17`, `ca3dfe5e`, GPL-3.0-or-later): generated pictures on a queue that computes, beside the next frame, and
   presented without the window's lock.
 
+`crates/leonida-native-pc/src/render/layouts.rs` (`Whole`, `Tracker::writes_all`), `recorder.rs` (`writes_depth_anew`)
+
+- From recompdev/tequila (`2181b3ed`, GPL-3.0-or-later): a depth texture is not copied for a program that writes all of it. Which programs do, and the
+  look at the size one of them goes by, are ours.
+
 `crates/leonida-native-pc/src/render/rings.rs`, `transfer.rs` (`bytes_back`)
 
 - From recompdev/tequila (`252087f5`, GPL-3.0-or-later): the bounds of the particles' emitters in the card's memory, and their way back. The switch,
   and that a function which is not as expected leaves things as they were, are ours.
+- From recompdev/tequila (`985fd302`, GPL-3.0-or-later): the list of what the reflections' rays hit in the card's memory too.
 
 `crates/leonida-native-pc/src/render/cached.rs` (`Piece`), `files_card.rs` (`Sizes`), `transfer.rs` (`Uploads::take`, `put_rows`)
 

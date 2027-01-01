@@ -1,0 +1,23 @@
+# The second cascade of 1024 x 1024 in a map of two, one below the other.
+rounds 4
+again 32
+dispatch 16 16 1
+b128 = 1024 2047
+b129 f 0 1
+b129 @84 = 1024.0
+size s0 128 256
+s0 f 0 1
+size u0 128 256
+u0 = 7.0
+size u1 16 32
+u1 = 7.0
+size u2 32 64
+u2 = 7.0
+size u3 64 128
+u3 = 7.0
+size u4 16 32
+u4 = 7.0
+size u5 32 64
+u5 = 7.0
+size u6 64 128
+u6 = 7.0
