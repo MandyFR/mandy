@@ -574,7 +574,8 @@ On a card with at most 10 GiB the card itself looks through one such texture at 
 wrote for 1,200 frames, while a frame's pictures are being drawn. If there is nothing but noughts, its memory goes (`Textures::rests`). Its views show a texture of the same size and
 format that has no memory behind it (a reserved resource none of whose tiles lead anywhere), which reads as noughts and gives its size as before. Whoever writes the texture has a new
 one made, as when something was first done with it, and that begins with noughts too. One somebody wrote in the moment it went comes back with what is in it. The log's line of the
-textures counts them. `LEONIDA_NATIVE_NOUGHTS_REST=0`: they stay. Not seen in the game yet.
+textures counts them. What the card found is read once it is through with that list, and not only eight frames later: on a loading screen those went by sooner,
+and the word it had not written yet says "nothing". `LEONIDA_NATIVE_NOUGHTS_REST=0`: they stay. Not seen in the game yet.
 
 Depth with a stencil stays too: the card makes no texture without memory of that (25 of the 243 MiB).
 What holds something and is not used stays, whatever it is: maps of shadows and of the world are read without being written.
@@ -767,7 +768,9 @@ through with every list begun before it was left (`render/left.rs`), which is as
 upscaler or begins the next: that is when a full card needs it. The log says of each how many ms later that was. If a list was begun and
 does not end, it goes after ten seconds and a hundred frames of the engine's all the same, as in `ends.rs`, and the log warns that a list
 was still open. XeSS's contexts stay five seconds besides: the library works on the card by itself as it makes one, and does not say until
-when. `clean.rs`, `smooth/`, `sparkles.rs`, `neural.rs` and `rr/energy.rs` look at theirs only when they record again: until then they stay.
+when. So do the copies frame generation reads, on other queues too, and what neural rendering had. `clean.rs`, `smooth/`, `sparkles.rs` and `neural.rs`
+wait for the card the same way, but look at theirs only when they record again: until then they stay. (Those, `generate.rs` and `rr/energy.rs` went by the
+clock alone once, five seconds after another size of the picture: a frame that stood still for longer, its list not yet sent, read what was gone.)
 
 Both lines stand in the log once more at each moment of a start: when the device is just made, when the first pipelines that were asked for are there, when the
 world is up, and when the card is over its budget for the first time (what Windows gives the game, or the player's limit). So it also says when the rest came.

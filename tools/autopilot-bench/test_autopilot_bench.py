@@ -474,5 +474,107 @@ class AutopilotBench(unittest.TestCase):
         self.assertNotIn("median A", said)
 
 
+@unittest.skipUnless(sys.platform == "win32", "the bench is PowerShell on Windows")
+class LapLighting(unittest.TestCase):
+    START = "AUTOPILOT Benchmark start: at 1.0 2.0 3.0"
+    END = "AUTOPILOT Benchmark: lap 1 in 20.0 s, 25.0 fps"
+    LAMPS = "street lamps: at the most 80 distant ones at once so far, beside 90 other lights, of 384"
+
+    def report(self, *entries, native=True, native_log=True):
+        # Run the production report section alone, without starting an executable
+        # or building the bench's Windows process and folder fixtures.
+        command = r"""
+$ErrorActionPreference = 'Stop'
+$run = $env:LIGHT_TEST_RUN
+$native = $env:LIGHT_TEST_NATIVE -eq '1'
+$log = Join-Path $run 'leonida.log'
+$report = Join-Path $run 'benchmark-report.txt'
+$cfg = @{ laps = '1' }
+$Proof = ''; $Without = ''
+$script = Get-Content $env:LIGHT_TEST_SCRIPT -Raw -Encoding UTF8
+& ([scriptblock]::Create($script.Substring($script.IndexOf('# The report: the renderer'))))
+"""
+        log = "".join(f"2026-01-01T10:00:{second:09.6f}Z  INFO title: {line}\n" for second, line in entries)
+        with tempfile.TemporaryDirectory(prefix="leonida-light-test-") as folder:
+            run = Path(folder)
+            (run / "leonida.log").write_text(log if not native else "", encoding="utf-8")
+            if native and native_log:
+                (run / "native.log").write_text(log, encoding="utf-8")
+            env = os.environ | {"LIGHT_TEST_RUN": folder, "LIGHT_TEST_NATIVE": str(int(native)), "LIGHT_TEST_SCRIPT": str(HERE / BENCH)}
+            done = subprocess.run(["powershell", "-NoProfile", "-Command", command], env=env, capture_output=True, timeout=30)
+            self.assertTrue((run / "report.txt").exists(), done.stderr.decode(errors="replace"))
+            return (run / "report.txt").read_text(encoding="utf-8-sig")
+
+    def test_probable_day_ignores_startup_and_lamps_outside_last_drive(self):
+        report = self.report((1, "street lamps: the distant ones light the road too (LEONIDA_STREET_LAMPS)"),
+                             (2, self.START), (5, self.LAMPS), (9, self.END),
+                             (10, self.START), (30, self.END), (30, self.LAMPS))
+        self.assertIn("# lighting: probably day\n", report)
+
+    def test_night_seen_during_laps(self):
+        report = self.report((10, self.START), (20, self.LAMPS), (30, self.END))
+        self.assertIn("# lighting: night seen\n", report)
+
+    def test_unknown_for_stable(self):
+        report = self.report((10, self.START), (20, self.LAMPS), (30, self.END), native=False)
+        self.assertIn("# lighting: unknown\n", report)
+
+    def test_unknown_without_native_log(self):
+        self.assertIn("# lighting: unknown\n", self.report(native_log=False))
+
+    def test_unknown_without_a_finished_lap(self):
+        self.assertIn("# lighting: unknown\n", self.report((10, self.START), (20, self.LAMPS)))
+
+    def test_fixed_day_is_opt_in(self):
+        command = r"""
+$ErrorActionPreference = 'Stop'
+$script = Get-Content $env:LIGHT_TEST_SCRIPT -Raw -Encoding UTF8
+$ini = $env:LIGHT_TEST_INI
+$modDir = $env:LIGHT_TEST_RUN
+$first = $script.IndexOf('# bench.ini, then')
+$last = $script.IndexOf('$leonida = $cfg')
+. ([scriptblock]::Create($script.Substring($first, $last - $first)))
+$first = $script.IndexOf('$set = [ordered]')
+$last = $script.IndexOf('function Set-Env')
+. ([scriptblock]::Create($script.Substring($first, $last - $first)))
+$first = $script.IndexOf('$vars = Get-ChildItem')
+$last = $script.IndexOf('$p = Start-Process')
+. ([scriptblock]::Create($script.Substring($first, $last - $first)))
+$vars
+"""
+        config = HERE.parents[1] / "mods" / "autopilot" / "config.txt"
+        with tempfile.TemporaryDirectory(prefix="leonida-light-test-") as folder:
+            bare = Path(folder) / "bare.ini"
+            bare.write_text("laps = 1\n", encoding="utf-8")
+            shipped = HERE / "bench.ini"
+            for ini, override, wanted in ((shipped, "", "false"), (shipped, "1", "true"), (bare, "", "false"), (bare, "1", "true")):
+                with self.subTest(ini=ini.name, override=override):
+                    target = Path(folder) / "config.txt"
+                    shutil.copyfile(config, target)
+                    env = os.environ | {"LIGHT_TEST_RUN": folder, "LIGHT_TEST_SCRIPT": str(HERE / BENCH),
+                                        "LIGHT_TEST_INI": str(ini), "LEONIDA_BENCH_FIXED_DAY": override}
+                    done = subprocess.run(["powershell", "-NoProfile", "-Command", command], env=env, capture_output=True, check=True, timeout=30)
+                    if override:
+                        # (The ABBA looks for each arm's setting in the report's settings line, made of these.)
+                        self.assertIn(f"LEONIDA_BENCH_FIXED_DAY={override}", done.stdout.decode("utf-8", "replace").split())
+                    self.assertIn(f"benchmark_fixed_day = {wanted}\n", target.read_text(encoding="utf-8-sig"))
+
+    def test_abba_warns_only_for_mixed_labels(self):
+        day = "# lighting: probably day\n" + report_of()
+        night = "# lighting: night seen\n" + report_of()
+        for other, warning in ((night, "night seen, probably day"), (report_of(), "probably day, unknown"), (day, "")):
+            with self.subTest(warning=warning):
+                run = reread(day, other, other, day)
+                try:
+                    self.assertEqual(run.code, 0, run.said)
+                    table = (run.at / "old" / "abba.txt").read_text(encoding="utf-8-sig")
+                    if warning:
+                        self.assertIn(f"warning: lighting differs between compared runs ({warning})", table)
+                    else:
+                        self.assertNotIn("warning: lighting", table)
+                finally:
+                    run.folder.cleanup()
+
+
 if __name__ == "__main__":
     unittest.main()

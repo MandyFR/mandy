@@ -6,7 +6,6 @@
 //! grid of dots, which shows where fog lies before something, in rain above all. Why is not known. There ([`lone`]) no point is brighter or darker than
 //! all those three points around it that are about as far away, whether the pattern is evened out or not.
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -14,6 +13,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::super::card;
 use super::super::clock;
 use super::super::engine::Pipe;
+use super::super::left::Left;
 use super::super::passes::{Is, Pass, texture, turn};
 use super::super::rays;
 use super::super::recorder::Recorder;
@@ -85,13 +85,13 @@ struct Kept {
     pass: Option<Pass>,
     between: Option<Between>,
     /// Those that lists on their way may still use.
-    left: Vec<(Instant, Between)>,
+    left: Left<Between>,
 }
 
 // SAFETY: D3D12's objects are free-threaded.
 unsafe impl Send for Kept {}
 
-static KEPT: Mutex<Kept> = Mutex::new(Kept { pass: None, between: None, left: Vec::new() });
+static KEPT: Mutex<Kept> = Mutex::new(Kept { pass: None, between: None, left: Left::new("fog") });
 
 /// Whether fog is ready behind a program with this sum: how many places further its textures are.
 pub(super) fn after(hash: u64) -> Option<u32> {
@@ -124,9 +124,9 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, l
     let size = size(light);
     let mut kept = held(&KEPT);
     let kept = &mut *kept;
-    kept.left.retain(|(since, _)| since.elapsed() < Duration::from_secs(5));
+    drop(kept.left.done());
     if kept.between.as_ref().is_some_and(|b| b.size != size) {
-        kept.left.extend(kept.between.take().map(|b| (Instant::now(), b)));
+        kept.left.put(kept.between.take());
     }
     if kept.between.is_none() {
         let [a, b] = FORMATS.map(|f| texture(device, size, f));

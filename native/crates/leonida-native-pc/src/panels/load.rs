@@ -112,7 +112,8 @@ mod tests {
         load.fill(&mut figures, t);
         assert_eq!(figures.processor, None);
         let before = Spent::now().unwrap();
-        while Spent::now().unwrap() == before {
+        // (The game's time and the whole PC's do not go on together: the share is of the second.)
+        while Spent::now().unwrap().all == before.all {
             std::hint::spin_loop();
         }
         load.fill(&mut figures, t + Duration::from_secs(1));

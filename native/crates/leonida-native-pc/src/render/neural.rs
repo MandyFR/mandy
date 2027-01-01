@@ -4,9 +4,7 @@
 //! An RTX 50 has it by NVIDIA's own `nvngx_dlssnr.dll`, which the driver's part loads from the folder of the player's DLSS files or the one
 //! `LEONIDA_DLSS_NR_DIR` names. An RTX 20, 30 or 40 has it by the library the launcher fetches for them, which NVIDIA did not sign: checked and loaded
 //! as the usual engine does, from the folder `LEONIDA_DLSS_NR_COMPAT_DIR` names.
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::{Duration, Instant};
 
 use leonida_native_game::settings::Neural;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -14,6 +12,7 @@ use windows::core::Interface;
 
 use super::arch::{Arch, arch};
 use super::dlss::Ngx;
+use super::left::Left;
 use super::nvidia_files;
 use crate::classic::dlss::{Layout, Ngx as Theirs};
 use crate::classic::host::HostList;
@@ -21,22 +20,15 @@ use crate::classic::{dlssnr, draw, host};
 
 pub(super) const DLL: &str = "nvngx_dlssnr.dll";
 
-/// The card is through with everything recorded so long ago.
-const GONE: Duration = Duration::from_secs(5);
-static HELD: Mutex<Vec<(Instant, Box<dyn std::any::Any + Send>)>> = Mutex::new(Vec::new());
+static HELD: Left<Box<dyn std::any::Any + Send>> = Left::of_its_own_work("neural rendering");
 
 /// It stays until the card is through with the list that is recorded now.
 pub(crate) fn hold(what: Box<dyn std::any::Any + Send>) {
-    HELD.lock().unwrap_or_else(|e| e.into_inner()).push((Instant::now(), what));
+    HELD.put([what]);
 }
 
 fn sweep() {
-    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-    let (stay, go): (Vec<_>, Vec<_>) = std::mem::take(&mut *held).into_iter().partition(|(since, _)| since.elapsed() < GONE);
-    *held = stay;
-    drop(held);
-    // (What goes asks the library, which must find nobody at the list above.)
-    drop(go);
+    drop(HELD.done());
 }
 
 /// Whether the card is of the series NVIDIA made it for.

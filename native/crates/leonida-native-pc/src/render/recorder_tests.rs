@@ -3266,10 +3266,13 @@ fn an_old_picture_goes_to_sleep_by_itself() {
     frames(&mut d, 2);
     assert!(d.r.textures.line().contains("; 0 old pictures with "), "there is room");
     card::TEST_SHORT.set(Some((true, 8 << 30)));
+    let slow = d.r.lists.open(false).expect("a list");
     frames(&mut d, 1);
     assert_eq!(old.used.last(), now - stale::OLD, "it is only read");
-    assert!(d.r.textures.get(0xb000).is_some(), "until the card is through with the copy");
-    frames(&mut d, 8);
+    frames(&mut d, 100);
+    assert!(d.r.textures.get(0xb000).is_some(), "until the card is through with the copy, however many frames go by");
+    d.r.lists.waste(slow);
+    frames(&mut d, 1);
     card::TEST_SHORT.set(None);
     assert!(d.r.textures.get(0xb000).is_none());
     assert!(d.r.textures.line().contains("; 1 old pictures with "), "{}", d.r.textures.line());

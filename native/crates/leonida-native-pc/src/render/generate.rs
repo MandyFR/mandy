@@ -17,6 +17,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
+use super::left::Left;
 use super::textures::Tex;
 use crate::d3d::err;
 
@@ -566,7 +567,7 @@ pub(super) struct Inputs {
 
 static COPIES: Mutex<Option<Arc<Copies>>> = Mutex::new(None);
 /// Copies nobody makes any more, which lists on their way may still use.
-static LEFT: Mutex<Vec<(Instant, Arc<Copies>)>> = Mutex::new(Vec::new());
+static LEFT: Left<Arc<Copies>> = Left::of_its_own_work("frame generation's copies");
 
 /// How a texture lies, for a list of ours. All rest [`Lie::Home`].
 #[derive(Clone, Copy, PartialEq)]
@@ -647,7 +648,7 @@ fn copies(device: &ID3D12Device, depth: &ID3D12Resource, vectors: &ID3D12Resourc
     }
     let made = Arc::new(Copies::like(device, depth, vectors)?);
     tracing::info!("copies of a frame's depth and movement (width, height, format): {of:?}");
-    held(&LEFT).extend(now.replace(made.clone()).map(|old| (Instant::now(), old)));
+    LEFT.put(now.replace(made.clone()));
     Ok(made)
 }
 
@@ -780,9 +781,9 @@ pub(super) fn take() -> Option<Inputs> {
     held(&WAY).ran.take()
 }
 
-/// Copies left long ago go. (Once a frame.)
+/// Copies the card is through with go. (Once a frame. Whoever makes the pictures reads them on other queues too, so they stay by the clock as well.)
 pub(super) fn sweep() {
-    held(&LEFT).retain(|(since, _)| since.elapsed() < Duration::from_secs(5));
+    drop(LEFT.done());
 }
 
 /// Nobody wants any more pictures.
@@ -797,7 +798,7 @@ pub(super) fn let_go() {
 /// Nobody wants the copies; who still does has them made anew.
 pub(super) fn copies_go() {
     let last = held(&COPIES).take();
-    held(&LEFT).extend(last.map(|old| (Instant::now(), old)));
+    LEFT.put(last);
 }
 
 // ---- When each is shown --------------------------------------------------------------------------------------------------------------------

@@ -6,17 +6,15 @@
 //! `LEONIDA_NATIVE_RENDER_CLEAN=0`: the engine's own.
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::dlss::held;
+use super::left::Left;
 use super::passes::{Is, Pass, Seen, texture, turn};
 
 const PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/clean.dxil"));
-/// The card is through with everything recorded so long ago.
-const GONE: Duration = Duration::from_secs(5);
 
 /// A texture of ours, and what it was made for.
 struct Copy {
@@ -29,14 +27,16 @@ struct Kept {
     pass: Option<Pass>,
     /// The picture's and the movement's.
     copies: [Option<Copy>; 2],
-    /// Those that lists on their way may still use.
-    left: Vec<(Instant, Copy)>,
 }
 
 // SAFETY: D3D12's objects are free-threaded.
 unsafe impl Send for Kept {}
+// SAFETY: as above.
+unsafe impl Send for Copy {}
 
 static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+/// Those that lists on their way may still use.
+static LEFT: Left<Copy> = Left::new("broken points");
 static REFUSED: AtomicBool = AtomicBool::new(false);
 
 fn on() -> bool {
@@ -70,7 +70,7 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, g
 
 impl Kept {
     fn record(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, given: [Option<Seen>; 2], render: [u32; 2]) -> Result<[Option<ID3D12Resource>; 2], String> {
-        self.left.retain(|(since, _)| since.elapsed() < GONE);
+        drop(LEFT.done());
         if self.pass.is_none() {
             self.pass = Some(Pass::new(device, PROGRAM, 5, 1, 1)?);
         }
@@ -82,7 +82,7 @@ impl Kept {
             let desc = unsafe { theirs.GetDesc() };
             let of = ([desc.Width as u32, desc.Height], format);
             if self.copies[n].as_ref().is_some_and(|copy| copy.of != of) {
-                self.left.extend(self.copies[n].take().map(|copy| (Instant::now(), copy)));
+                LEFT.put(self.copies[n].take());
             }
             if self.copies[n].is_none() {
                 self.copies[n] = Some(Copy { of, ours: texture(device, of.0, format)? });

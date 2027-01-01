@@ -2612,7 +2612,7 @@ mod host {
                             &packets,
                             click_held,
                             crate::menumouse::map_open(),
-                            false, // An earlier port: no F1 settings overlay
+                            crate::settings_open(),
                             now,
                             || !crate::held_out() && super::super::seat::now().gameplay,
                         );

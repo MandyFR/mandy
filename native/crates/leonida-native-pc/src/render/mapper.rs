@@ -595,7 +595,8 @@ pub(super) mod tests {
         unsafe { gate.Signal(1) }.unwrap();
         m.settle();
         assert!(piece.is_ok() && told.is_ok());
-        assert_eq!(on_its_way, (1, 4 << 20), "two blocks of 2 MiB in one go");
+        // (One go, or two: a test beside this one that submits has every mapper of the card say what it has, [`ALL`], maybe between the two blocks.)
+        assert!(matches!(on_its_way, (1 | 2, 0x40_0000)), "two blocks of 2 MiB: {on_its_way:?}");
         assert_eq!(asks::tests::open_behind(&m.fence), (0, 0));
     }
 
