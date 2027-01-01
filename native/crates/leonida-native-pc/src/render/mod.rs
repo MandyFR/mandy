@@ -51,6 +51,7 @@ mod driver_profile;
 pub(crate) mod created;
 pub mod desc;
 mod depth16;
+mod detile_fast;
 pub(crate) mod dlss;
 mod dlssg;
 mod many;

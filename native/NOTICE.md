@@ -2044,6 +2044,12 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 - After this repository's own `crates/leonida-shader/src/emit/bitcode/opt/quad_gradients.rs`: a texture read behind a branch that only some pixels of a quad take is
   one at the level the whole quad asks for. Which values all lanes have alike is told by this converter's own rules.
 
+`crates/leonida-native-pc/src/render/detile_fast.rs`, `files_tiles.rs` (`Read::lay`) (`LEONIDA_NATIVE_DETILE_FAST`, off unless asked)
+
+- From recompdev/tequila (`314ca8e0`, recompdev, GPL-3.0-or-later), its `render/detile_eh.rs`, which adapts EngineHook (`dfd0ad8`, GPL-3.0-or-later): fixed-size runs and row
+  bands written past the processor's caches straight into the upload memory. EngineHook credits VIctory and Leila (Darner) for the texture walk and records the
+  contributions of larp, ReVIctory and VK. The switch and its being off, and the comparison over these layouts, are ours.
+
 `crates/leonida-native-pc/src/render/pipelines.rs` (`AGAIN`, `may_pass`, `put_off`)
 
 - From clancy-larp v3.1.17 (`d89b16bb`, ka1qux, GPL-3.0-or-later): a pipeline the driver refuses for a moment is asked for again. That no draw waits meanwhile, and that what the
