@@ -1138,3 +1138,12 @@ fn a_new_beginning_is_not_kept_from_looking() {
     assert!(std::env::var(ANEW).is_err());
     assert_eq!((not_now("later: 5 GB are free"), not_now("0"), not_now("")), (Some("5 GB are free"), None, None));
 }
+
+/// Those that prepare ask the driver on a large stack, too ([`super::super::driver::thread`]).
+#[test]
+fn the_threads_that_prepare_have_a_large_stack() {
+    let stacks = Mutex::new(Vec::new());
+    assert!(each(6, 2, &mut |_| true, &|_| lock(&stacks).push(crate::render::driver::tests::stack_here())));
+    let stacks = lock(&stacks);
+    assert!(stacks.len() == 6 && stacks.iter().all(|&has| has >= 64 << 20), "{stacks:x?}");
+}

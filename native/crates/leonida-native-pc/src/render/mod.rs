@@ -58,6 +58,7 @@ pub(crate) mod neural;
 mod asked;
 mod asleep;
 mod behind;
+pub mod beside;
 mod noughts;
 mod nvidia_files;
 pub(crate) use nvidia_files::signed as is_signed;
