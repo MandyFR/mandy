@@ -1,0 +1,92 @@
+# Listed things with a palette and a texture. The pieces of one thing behind those of the other. All of it is made up; what each view holds and where is what the program makes of it.
+rounds 12
+again 64
+dispatch 32 1 1
+lower 3.y
+pixel 1c2d53655ffc42d6
+kind e0.50 raw
+kind e1.5 raw
+kind e1.7 raw
+kind e1.6 raw
+kind e1.2 raw
+kind e0.89 raw
+kind e1.9 numbers
+kind e2.0 numbers
+root 4 0 0
+root 4 1 0
+# The vertices, and the pieces they make.
+size t3 12352
+t3 u 0 0xffffffff
+t3 @0 = 32832 1081382 1605664 2129952 5799968 0 3178528 0 3702821 0 0 4227104 2654240 4751392 5275680 2654240
+t3 @24 = -3.0 -3.0 0.0
+t3 @27 one 0 1 2
+t3 @28 = 3.5e-7 3.5e-7 7.6e-5 3.0
+size s0 6307
+s0 u 0 0xffffffff
+s0 @0 = 32 4096
+s0 @3+4*32 u 0 0
+s0 @3+4*32 bits 0 7 u 60 127
+s0 @3+4*32 bits 7 7 u 60 127
+s0 @4+4*32 seq 0 8388736
+s0 @131+1*4096 bits 0 7 u 0 66
+s0 @131+1*4096 bits 7 7 u 0 66
+s0 @131+1*4096 bits 14 7 u 0 66
+s0 @4227+1*2048 bits 0 16 u 0 1023
+s0 @4227+1*2048 bits 16 16 u 0 1023
+# The palette: four rows of 256.
+kind h300 1D
+size h300 1024
+h300 f 0 1
+# What the draw names: its palette; for small pieces which list has them, and how many there are.
+size s4 16
+s4 u 0 0
+s4 @2 = 300
+s4 @5 = 3932161
+s4 @6 = 4128767
+size e0.50 520
+e0.50 u 0 0
+e0.50 @510 = 302
+kind h302 buf
+size h302 4096
+h302 u 0 0
+h302 @0+4*1024 bits 16 15 u 0 150
+# Which things, where they stand now and where they stood, which are hidden.
+size e1.6 160
+e1.6 u 0 0xffffffff
+e1.6 bits 0 16 u 0 15
+size e1.7 2
+e1.7 one 0 0x11 0x8420
+size s1 256
+s1 f -1 1
+s1 @3+16*16 f -140 140
+s1 @7+16*16 f -140 140
+s1 @11+16*16 f -3 3
+s1 @13+16*16 u 0 0xffffffff
+s1 @13+16*16 bits 24 7 u 0 7
+s1 @15+16*16 u 0 0xffffffff
+size s2 256
+s2 f -1 1
+s2 @3+16*16 f -140 140
+s2 @7+16*16 f -140 140
+s2 @11+16*16 f -3 3
+s2 @13+16*16 u 0 0xffffffff
+s2 @13+16*16 bits 24 7 u 0 7
+s2 @15+16*16 u 0 0xffffffff
+# The material, and the rows its texture is moved with.
+size e1.2 8
+e1.2 u 0 3
+size e0.89 64
+e0.89 u 0 0xffffffff
+e0.89 @1+12*4 bits 16 16 u 0 3
+size s3 128
+s3 f -2 2
+size e2.0 64
+e2.0 f -1 1
+e2.0 @9 one 0.0 1.0 2.0 3.0 -1.0
+# The camera.
+size e1.5 32
+e1.5 f -1 1
+size e1.9 128
+e1.9 f -1 1
+e1.9 @52+1*3 f -50 50
+e1.9 @55 one 0 1 0x10000 0xffff 0xffff0002

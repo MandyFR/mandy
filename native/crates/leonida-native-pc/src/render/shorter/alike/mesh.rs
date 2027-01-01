@@ -259,7 +259,10 @@ fn the_meshes_hand_on_the_same() {
 
 /// Words of packed forms that have the third of three values of 16 bits in the lower half, and nothing in the upper one: by the name of what is handed on, and
 /// its components. The pack's programs leave there what the register had before, ours (`shaders/shorter/boned.hlsli`) a nought.
-const ABOVE_IS_NOTHING: [(&str, &[&str]); 2] = [("HALVES_BAILKMKNBEFNCMNN", &["1", "3"]), ("HALVES_HELDKEIHDCEPKAKE", &["1"])];
+const ABOVE_IS_NOTHING: [(&str, &[&str]); 7] = [
+    ("HALVES_BAILKMKNBEFNCMNN", &["1", "3"]), ("HALVES_HELDKEIHDCEPKAKE", &["1"]), ("HALVES_LMFIPNIDAJEDBELL", &["1"]), ("HALVES_ILLDKKMCHNCIOGDL", &["1"]),
+    ("HALVES_MIIJKEJOHGBONGGP", &["1", "3"]), ("HALVES_OAPPMCJPABPCBHOF", &["3"]), ("HALVES_ACFIFEHCMEHEKOMJ", &["1"]),
+];
 
 /// No pixel program may look at that upper half, or ours would not draw the same. (Of the pack of 1 January 2027: 1102 programs take such a word.)
 #[test]
