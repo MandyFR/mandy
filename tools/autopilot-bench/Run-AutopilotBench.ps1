@@ -168,9 +168,11 @@ if (Running) { "stopped after $limit min"; Running | Stop-Process -Force }
 
 # The report: the renderer's 5 s windows between the mod's first and last benchmark lines.
 $clean = Get-Content $log, "$log.out" -ErrorAction SilentlyContinue | ForEach-Object { $_ -replace "$([char]27)\[[0-9;]*m", '' }
+# (With the fractions of its second for the native engine; the usual one's windows are told by the second, as ever.)
 function At($l) {
-    if ($l -match '^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)') {
-        [datetime]::ParseExact($Matches[1], 'yyyy-MM-ddTHH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
+    if ($l -match '^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,7}))?') {
+        $t = [datetime]::ParseExact($Matches[1], 'yyyy-MM-ddTHH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
+        if ($native -and $Matches[2]) { $t.AddTicks([long]$Matches[2].PadRight(7, '0')) } else { $t }
     }
 }
 # The build as the run's own log gives it (`leonida build ..., commit ...`), not the repository's.
@@ -200,16 +202,17 @@ foreach ($l in $clean) {
 }
 # The native engine's: a window is said when it is over, in three lines (the presents' times with how many frames, the
 # rate, the card's memory: `figures` in its session.rs). Only those count that were wholly inside the laps: one said just
-# after the start is of the loading before it. (The times here are of whole seconds: so much is left at either end.)
+# after the start is of the loading before it. (A log whose times are of whole seconds: so much is left at either end.)
 $each = @(); $used = @(); $budget = @(); $shared = @(); $frames = 0; $seconds = 0.0; $dropped = 0
-$second = [timespan]::FromSeconds(1)
+$edge = [timespan]::FromSeconds($(if ($clean -match '^\S+:\d\d\.\d.*Benchmark start:') { 0 } else { 1 }))
 foreach ($l in $(if ($native -and $from -and $to) { $clean })) {
     if ($l -match 'times between presents over (\d+) frames: .*95th percentile ([\d.]+), 99th ([\d.]+), longest ([\d.]+)') {
-        $n = [int]$Matches[1]; $times = [double]$Matches[2], [double]$Matches[3], [double]$Matches[4]; $whole = $false
+        $n = [int]$Matches[1]; $times = [double]$Matches[2], [double]$Matches[3], [double]$Matches[4]; $whole = $false; $said = At $l
     } elseif ($l -match ' ([\d.]+) fps, ([\d.]+) ms/frame, \d+ draws/frame') {
         $rate = [double]$Matches[1]; $ms = [double]$Matches[2]
-        $said = At $l; $began = $said.AddSeconds(-$n * $ms / 1000)
-        $whole = $began -ge $from + $second -and $said + $second -le $to
+        # (As early as it can have begun: the milliseconds a frame are rounded to a tenth, and one more is for the writing of it.)
+        $began = $said.AddTicks(-[long](($n * ($ms + 0.05) + 1) * 10000))
+        $whole = $began -ge $from + $edge -and $said + $edge -le $to
         if ($whole) {
             $fps += $rate; $each += $ms; $frames += $n; $seconds += $n * $ms / 1000
             $p95 += $times[0]; $p99 += $times[1]; $longest = [math]::Max($longest, $times[2])

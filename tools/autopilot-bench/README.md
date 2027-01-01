@@ -47,7 +47,8 @@ what the PC shares with the card. It has no preparation time.
 
 - `LEONIDA_DATA_DIR` must be a folder of the bench's own (above).
 - Its figures come from the windows that lie wholly inside the laps: one that began before the first lap, in the loading,
-  or ended after the last is left out, and the report says how many were (`dropped 2`). The average is all their frames
+  or ended after the last is left out, and the report says how many were (`dropped 2`). One that the rounding of its
+  figures could have begun too early is out too; a log without fractions of a second has a second left at either end. The average is all their frames
   over all their seconds. A load in the middle of a lap is counted, in both arms of a comparison.
 - `out` must be outside the repository: the native engine writes no log inside it.
 - Its first start of a build prepares its programs and pipelines, which can take longer than `max_minutes`: start it

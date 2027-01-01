@@ -24,12 +24,12 @@ SETTING = "come back only after the card was full"
 
 # What stands in leonida.exe's place. FAKE_KIND says what goes wrong; LEONIDA_X=1 is the measured setting: each frame is 5 ms shorter.
 FAKE = r'''
-import os, pathlib, sys
+import os, pathlib, re, sys
 pathlib.Path(__file__).with_name("started").write_text("")
 kind, on = os.environ["FAKE_KIND"], os.environ.get("LEONIDA_X") == "1"
 native = os.environ.get("LEONIDA_NATIVE") == "1"
 NAME = "leonida_native_gpu::host" if native else "leonida_gpu::host"
-at = lambda second, target, text: f"2026-01-01T10:00:{second:02}.000000Z  INFO {target}: {text}\n"
+at = lambda second, target, text: f"2026-01-01T10:00:{second:09.6f}Z  INFO {target}: {text}\n"
 def figures(second, ms, used, seconds=5):
     fps = f"{1000 / ms:.1f} fps, {ms:.1f} ms/frame"
     times = f"times between presents over {seconds * 1000 / ms:.0f} frames: shortest 9.0 ms, median {ms:.1f}, 95th percentile {ms + 5:.1f}, 99th {ms + 9:.1f}, longest {ms + 50:.1f}"
@@ -50,6 +50,16 @@ if kind != "nothing":
 if kind != "unfinished":
     log += at(30, "lua", "AUTOPILOT Benchmark: lap 1 in 20.0 s, 25.0 fps")
 log += figures(33, 500.0, 6999)  # begun in the lap, and gone on after it
+if kind in ("fractions", "whole seconds"):
+    # The first window began in the loading by what the rounding hides: 102 frames of 49.0 ms are 4.998 s, and up to 5.003 s;
+    # 100 of 50.0 ms up to 5.005 s. The last but one is said 50 ms before the lap is over.
+    first, end = (10.999, 31.95) if kind == "fractions" else (10, 30)
+    log = at(first, "lua", "AUTOPILOT Benchmark start: at 1.0 2.0 3.0")
+    log += figures(16, 49.0, 6999, 4.998) if kind == "fractions" else figures(16, 50.0, 6999)
+    log += figures(21.9, 35.0, 5000) + figures(26.9, 35.0, 5010) + figures(end - 0.05, 35.0, 5100)
+    log += at(end, "lua", "AUTOPILOT Benchmark: lap 1 in 20.0 s, 25.0 fps") + figures(36, 500.0, 6999)
+if kind == "whole seconds":
+    log = re.sub(r"(?m)^(\S+)\.\d+Z", r"\1Z", log)
 print("leonida        build test (a development build, not a release), commit 0123456789ab")
 if native:
     print("native engine  asked for (LEONIDA_NATIVE=1)")
@@ -144,6 +154,8 @@ FRENCH_ONE, ENGLISH_ONE = report_of("42,5", "45,5", "49,0"), report_of("45.0", "
 reread = lambda *reports: Run(ABBA, "good", "-Reread", "$at/old", shell=FRENCH, before=lambda at: session(at, *reports))
 CASES = {
     "native": lambda: Run(BENCH, "good", "-Proof", SETTING, LEONIDA_X="1", **NATIVE),
+    "native fractions": lambda: Run(BENCH, "fractions", **NATIVE),
+    "native whole seconds": lambda: Run(BENCH, "whole seconds", **NATIVE),
     "native unasked": lambda: Run(BENCH, "good", **NATIVE),
     "native nothing": lambda: Run(BENCH, "nothing", **NATIVE),
     "native unfinished": lambda: Run(BENCH, "unfinished", **NATIVE),
@@ -216,6 +228,15 @@ class AutopilotBench(unittest.TestCase):
         self.assertRegex(report, rf"(?m)^# proof: 2026-01-01T10:00:01\S+ +INFO .*{SETTING}")
         self.assertIn("avg fps", report)
         self.assertEqual(len(list(run.out.rglob("native.log"))), 1)
+
+    def test_native_counts_no_window_that_only_rounding_puts_inside(self):
+        """Nor does it leave out one that the log's fractions of a second show to be inside."""
+        for name, line in {
+            "native fractions": "windows 3, fps avg 28.6, fps 10th percentile 28.6, ms/frame median 35.0; dropped 2 (",
+            "native whole seconds": "windows 3, fps avg 28.6, fps 10th percentile 28.6, ms/frame median 35.0; dropped 1 (",
+        }.items():
+            with self.subTest(name):
+                self.assertIn(line, self.runs[name].text("report.txt"))
 
     def test_native_says_when_no_setting_was_asked_about(self):
         run = self.runs["native unasked"]
