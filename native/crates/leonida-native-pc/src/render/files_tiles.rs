@@ -155,12 +155,22 @@ impl Read<'_> {
     }
 
     /// Lays pieces out in rows: each at its place in `to`. Which of them could be.
+    /// (`LEONIDA_NATIVE_DETILE_FAST=1`: whole tiles by [`super::detile_fast`] where it can; all else, and without it, by `Layout::detile`.)
     pub(super) fn lay(&self, pieces: &[(u32, u32)], rows: &[(u64, Rows)], to: &mut [u8]) -> Vec<bool> {
+        static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        self.lay_with(pieces, rows, to, *FAST.get_or_init(|| leonida_native_core::switch::on("LEONIDA_NATIVE_DETILE_FAST")))
+    }
+
+    fn lay_with(&self, pieces: &[(u32, u32)], rows: &[(u64, Rows)], to: &mut [u8], fast: bool) -> Vec<bool> {
         let whole = self.whole();
         // Of a part of the bytes, one slice at a time as if there were no other: its levels where they lie in this part.
         let mut cut: Option<(u32, Layout)> = None;
         let mut lay = |&(level, slice): &(u32, u32), &(at, r): &(u64, Rows)| -> Result<(), String> {
             let own = level - self.shift;
+            let to = to.get_mut(at as usize..(at + r.bytes()) as usize).ok_or("no room")?;
+            if fast && super::detile_fast::lay(self, own, slice, r, to) {
+                return Ok(());
+            }
             let (layout, slice) = if whole {
                 (self.image, slice)
             } else {
@@ -175,7 +185,6 @@ impl Read<'_> {
                 }
                 (&cut.as_ref().expect("just made").1, 0)
             };
-            let to = to.get_mut(at as usize..(at + r.bytes()) as usize).ok_or("no room")?;
             layout.detile(self.bytes, own, slice, to, r.pitch as usize, r.pitch as usize * r.rows as usize).map_err(|e| format!("{e:?}"))
         };
         pieces.iter().zip(rows).map(|(p, r)| lay(p, r).is_ok()).collect()
@@ -293,6 +302,131 @@ pub(in super::super) mod tests {
         }
         assert!(from_level(&k, 10).is_none());
         assert!(layout(&[1; 14]).is_none(), "a buffer");
+    }
+
+    /// A texture of `slices` slices and all its levels, `wide` by `high` elements at the finest, in the given tiles.
+    fn tiles_of(wide: u32, high: u32, slices: u32, format: u32, swizzle: Swizzle) -> Layout {
+        let block = if matches!(format, 71 | 98) { 4 } else { 1 };
+        let (width, height) = (wide * block, high * block);
+        let mut k = described(3, width, height, slices, width.max(height).ilog2() + 1, format);
+        k[11] = 0x100 | swizzle.0;
+        layout(&k).expect("a layout")
+    }
+
+    /// Where pieces go as `Card::lay` places them, and how many bytes that is.
+    fn placed(l: &Layout, pieces: &[(u32, u32)]) -> (Vec<(u64, Rows)>, usize) {
+        let mut at = 0u64;
+        let rows = pieces
+            .iter()
+            .map(|&(level, _)| {
+                let r = Rows::of(l, level, 256);
+                let from = at;
+                at += r.bytes().next_multiple_of(512);
+                (from, r)
+            })
+            .collect();
+        (rows, at as usize)
+    }
+
+    /// The same bytes by both walks, the gaps between rows and pieces included: both tilings, elements of 2, 4, 8 and 16 bytes, wide and high
+    /// textures, a read of all and of a part, and a destination off a line.
+    #[test]
+    fn both_walks_lay_the_same_bytes() {
+        for swizzle in [Swizzle::SW_4KB_S, Swizzle::SW_64KB_S] {
+            for format in [56, 28, 71, 98] {
+                for (wide, high) in [(768, 384), (256, 640)] {
+                    let l = tiles_of(wide, high, 2, format, swizzle);
+                    let (tiled, painted) = painted(&l, format);
+                    let all = Read { bytes: &tiled, offset: 0, image: &l, shift: 0 };
+                    let (from, to) = place(&l, 0, 1);
+                    let part = Read { bytes: &tiled[from as usize..to as usize], offset: from, image: &l, shift: 0 };
+                    for (read, new) in [(all, (0, l.desc.mips)), (part, (0, 1))] {
+                        let (pieces, wrong) = read.pieces(new);
+                        assert!(!wrong && !pieces.is_empty());
+                        let (rows, bytes) = placed(&l, &pieces);
+                        let mut old = vec![0xcd; bytes + 1024];
+                        let mut fast = old.clone();
+                        for off in [0, 1] {
+                            let a = old.as_ptr().align_offset(512) + off;
+                            let b = fast.as_ptr().align_offset(512) + off;
+                            old.fill(0xcd);
+                            fast.fill(0xcd);
+                            let said = read.lay_with(&pieces, &rows, &mut old[a..][..bytes], false);
+                            assert!(said.iter().all(|&ok| ok));
+                            assert_eq!(read.lay_with(&pieces, &rows, &mut fast[b..][..bytes], true), said);
+                            assert!(old[a..][..bytes] == fast[b..][..bytes], "{swizzle:?}, format {format}, {wide}x{high}, off {off}");
+                            assert!(fast[..b].iter().chain(&fast[b + bytes..]).all(|&n| n == 0xcd), "written outside");
+                        }
+                    }
+                    // The finest level is one the fast walk takes where the processor can, or the above compared one walk with itself.
+                    let r = Rows::of(&l, 0, 256);
+                    let mut room = vec![0u8; r.bytes() as usize + 64];
+                    let start = room.as_ptr().align_offset(64);
+                    let out = &mut room[start..][..r.bytes() as usize];
+                    assert_eq!(super::super::detile_fast::lay(&all, 0, 1, r, out), std::arch::is_x86_feature_detected!("avx2"));
+                    if std::arch::is_x86_feature_detected!("avx2") {
+                        assert!(*out == painted[&(0, 1)][..]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Old walk against new over the same placements, all levels, the small ones left to `Layout::detile` included. "reuse": the same input and
+    /// output again and again; "turns": through 32 MiB of them. Each time is the middle one of nine, per texture. To be run optimized:
+    /// `cargo test --release -p leonida-native-pc -- --ignored --nocapture --test-threads=1 what_the_walks_cost`
+    #[test]
+    #[ignore = "a measurement"]
+    fn what_the_walks_cost() {
+        use std::hint::black_box;
+
+        for (wide, high, format, swizzle) in [
+            (512, 512, 98, Swizzle::SW_64KB_S),
+            (256, 256, 98, Swizzle::SW_64KB_S),
+            (256, 256, 71, Swizzle::SW_64KB_S),
+            (128, 128, 98, Swizzle::SW_64KB_S),
+            (256, 256, 98, Swizzle::SW_4KB_S),
+            (768, 384, 71, Swizzle::SW_4KB_S),
+            (512, 512, 28, Swizzle::SW_64KB_S),
+            (512, 512, 56, Swizzle::SW_4KB_S),
+        ] {
+            let l = tiles_of(wide, high, 1, format, swizzle);
+            let (tiled, _) = painted(&l, 1);
+            let read = Read { bytes: &tiled, offset: 0, image: &l, shift: 0 };
+            let (pieces, _) = read.pieces((0, l.desc.mips));
+            let (rows, at) = placed(&l, &pieces);
+            for (mode, copies) in [("reuse", 1), ("turns", (32usize << 20).div_ceil(tiled.len()))] {
+                let input = tiled.repeat(copies);
+                let mut storage = vec![0u8; copies * at + 511];
+                let start = storage.as_ptr().align_offset(512);
+                let output = &mut storage[start..][..copies * at];
+                let repeats = (32usize << 20).div_ceil(input.len());
+                let mut run = |fast| {
+                    let began = std::time::Instant::now();
+                    for _ in 0..repeats {
+                        for (bytes, to) in input.chunks_exact(tiled.len()).zip(output.chunks_exact_mut(at)) {
+                            let read = Read { bytes, ..read };
+                            black_box(read.lay_with(&pieces, &rows, to, fast));
+                            black_box(to);
+                        }
+                    }
+                    began.elapsed().as_secs_f64()
+                };
+                run(false);
+                run(true);
+                let mut times = [[0.0; 9]; 2];
+                for i in 0..9 {
+                    for fast in [i % 2 == 0, i % 2 != 0] {
+                        times[usize::from(fast)][i] = run(fast);
+                    }
+                }
+                let [old, new] = times.map(|mut t| {
+                    t.sort_unstable_by(f64::total_cmp);
+                    t[4] * 1e6 / (copies * repeats) as f64
+                });
+                println!("{mode} {wide}x{high} elements, DXGI {format}, {} KiB tiles: {old:.2} -> {new:.2} us ({:.2}x)", l.alignment >> 10, old / new);
+            }
+        }
     }
 
     /// `cargo test -- --ignored --nocapture what_untiling_costs`
