@@ -598,14 +598,16 @@ A handle has a row of **changes**: the levels it is to have next. The way of one
    and with the levels the older texture has. If a read failed, or levels in between never came, the older one stays. What is whole is never given
    up for something that is not.
 4. The thread `pc-files` makes the texture and sends the copies to a **copy queue** of its own. When that has passed its fence, the slots that show
-   the handle are written anew (`Shows::arrived`). No list of the frame waits for it, and no slot shows a texture that is not finished.
+   the handle are written anew (`Shows::arrived`), for the lists that begin from the next frame on ("Views that stand still"). No list of the frame waits for
+   it, and no slot shows a texture that is not finished.
 
 Such a texture is written by nobody once it can be seen. It lies in the layout COMMON for good: no barriers.
 
 **Work that is done only once** must not find a texture that is still on its way. The engine copies tiles of a map out of a texture it has just
 loaded, once, and lets go of it; on the console the bytes are there by then. A tile copied from nothing stays empty (a patch of the sea was
 missing at the beach, in two visits of ten). So a slot says that something is coming (`Views::is_coming`), and a draw or dispatch that is about to
-read it waits (`Views::bring`), up to 50 ms, for one that is on its way; never for one that is not there at all.
+read it waits (`Views::bring`), up to 50 ms, for one that is on its way; never for one that is not there at all. What it waited for is not in the heap its list
+has: it is given a copy (`Recorder::newest`).
 `LEONIDA_NATIVE_RENDER_LATE_FILES=<ms>` makes all of them late, to see what depends on it.
 
 What somebody waits for goes before everything that is not on its way to the card yet (`Card::first`), with what it builds on: whatever comes before it
@@ -799,7 +801,7 @@ Windows gives (one of 24 GB up to 3.3 GiB below), and goes first when anything n
 
 ## Views
 
-`views.rs`. The engine names a view by its number in one heap of its own; slot `n` of the card's heap is view `n`, written when the engine writes
+`views.rs`. The engine names a view by its number in one heap of its own; slot `n` of the card's heaps is view `n`, written when the engine writes
 the view's record. Programs read a table of words, one for each entry: the slot, or the short address of constants. The words of all persistent
 views lie in the engine's order, so its ready tables need no copy at all. A table the engine puts together for a draw is a run of words of ours.
 
@@ -815,6 +817,36 @@ Where the engine has no object, a view shows nothing: programs read noughts, and
 or a texture, to read or to write (`Views::nothing`): what a program finds in a view of another kind Direct3D does not say.
 
 A raw view on the PC begins at a multiple of 16 bytes; the rest is a shift, which stands in the word of a table and in `t253`.
+
+### Views that stand still
+
+`views/heaps.rs`. Direct3D does not let a view be written over that a list may read which is being recorded or is on the card. The engine keeps to that for what it writes
+itself, or nearly so. But textures of the files come and move whenever they do, 60 times a frame in a fast drive, and their slots are read by every list. They were written over
+at once. Whether that ever lost a card is not known.
+
+There are three heaps with the same slots, and a fourth for the processor alone (the plain one), which always has the latest views. A list gets the **present** heap as it begins, and
+has it until its own queue is through with it (`Bound`, which goes with the list to the queue's landing). A view that comes is written into the plain heap and marked in the others, a
+bit for each slot. At the end of each frame of the engine's, if something came, a heap that no list has is brought up to date, neighbours in one call, and becomes the present one
+(`Views::turn_heaps`). Lists begin and views are written meanwhile; only the last of it, a few slots and the change itself, is done while nobody else may.
+
+* **What the engine writes** goes into the present heap at once, for a draw of the same frame wants it, and into an older one in which a list is still recorded. It writes a place when
+  nobody reads what was there. There is one exception: the record of a single view of a texture that it streams, which it writes anew in place with each level more or less. That waits
+  for the next heap, if the slot shows a texture of the files. A place that was given back shows nothing at once, and one that is to show a texture still to come
+  shows nothing until then if it showed anything but a texture of the files.
+* **What a call names itself** (a view alone, one of a run, an entry of a table that its program takes as a slot's number) is asked whether something came for it that is not in the list's heap:
+  one bit. If so, the recorder copies it into the ring of the list's heap and names that (`Recorder::newest`). A ready table then gets words of its own. What programs look up by numbers out of
+  the game's data shows what it did until the next list with another heap: one to three frames.
+* **The ring** is one for all heaps: a block's number is nobody else's, and its views are written into the heap of whoever took it (`Views::block`). Recorders forget copies and views of draws
+  when they get another heap. Every slot of it shows nothing at the start, in each heap, for programs do read slots by wrong numbers.
+* **What was shown** is kept until no list has a heap that shows it (`Heaps::oldest`), and no less than six frames that count.
+* **If lists have the other two heaps**, the present one stays, and what came waits. Frames go on, and no heap that a list has is written for what comes. A list that stays open while a loading screen
+  goes by keeps one; the others take turns. If two such lists held both, textures that came would show only where a call names them itself, and those they replace would stay in memory. A list
+  that does not end for ten seconds no longer keeps alive what its heap shows, as it keeps nothing else then ("When memory goes back"); its heap is still not written.
+
+Three heaps, because the card is up to two frames behind: with two nearly every second change would have to wait, and one list that stays open would stop them all. A heap has 1,000,000 descriptors, 32 MB with
+the 32 bytes NVIDIA's and AMD's cards have for each: 64 MB more than with one. In play some 1,300 slots are copied for a change. The line "views:" of the log says how many changes there were and what they took,
+how often one was put off and for how many frames in a row, how many slots got another view for a texture since the last line, and how often the engine's own writes put something else in place
+of one at once. `LEONIDA_NATIVE_RENDER_VIEWS_AT_ONCE=1`: one heap, written over at once, as before. (The way of it is from an earlier port, see NOTICE.md.)
 
 ### Records
 
@@ -890,7 +922,7 @@ one piece of memory in the order it is taken (`plan::Asks`), not a list for each
 (`slots::soon`) while the engine's objects are gone through, before anybody waits for one.
 
 **What is kept, and what ends it.** Where a buffer lies on the card is kept by each recorder (`Near`) until `Space::gone` is another number: it changes behind
-every granule that loses its memory or gets other memory. A view made for one draw is written into the heap programs see alone; it is written into the other one, runs are
+every granule that loses its memory or gets other memory. A view made for one draw is written into its list's heap alone; it is written into the plain one, runs are
 copied from, only when a run has it (`Recorder::slot_to_copy`), from the same decoded view, which goes with its frame. The programs of a segment stay with the
 recorder until the segment ends.
 
@@ -902,7 +934,7 @@ again because their buffer got the card's memory (`Views::moved`), for copies of
 
 What came of a run of views is known by what the run says and by the stamps of the tables it reads (`Recorder::known_run`), not of all four of the draw: one of those is another for
 nearly every draw. Such an answer has to be the one the views would give if they were gone through again. So it goes with the copies it names, at each frame and when textures went
-from under the views (`Views::went`). It is given for tables put together for draws alone, and only where every lasting record in them names its own slot: entries of ready tables
+from under the views (`Views::went`), and when the next list has another heap of views. It is given for tables put together for draws alone, and only where every lasting record in them names its own slot: entries of ready tables
 name now this one, now that, and when a place becomes such an entry all answers go (`Views::turned`). Views that lie in a row already, and those shown another way, are gone through each time.
 
 Corner cases that are the console's: rectangles are three corners (`Rectangles`), fans and quads use the engine's own index buffers, a part of
@@ -1782,8 +1814,9 @@ called by the file it began in (never its folder). No thread is stopped for it, 
   lately. (What lies there is known of the title's memory and its windows, of every buffer of ours that is counted or lies in a heap that is (`ours.rs`), of the descriptor
   heaps, of what stands for constants nobody bound, and of the structures for rays and what is kept beside them: with whether memory is behind the address by our books at the time of
   the report, which need not be what the card had. Where textures lie nobody is told. So "in nothing this log knows" does not say that nothing of ours is there.) The report also
-  counts the slots of the table that got another view since the last second or the one before began because a texture of the files had come or moved. Nothing waits for lists
-  on their way for that. Direct3D does not allow it where one of them reads the slot just then; whether one ever does nobody has looked. It counts the structures of instances the
+  says that no slot of the table was written over for a texture of the files in a heap that a list had, how many got another view for the next heap since the last second or the one before
+  began, and how often the engine's own writes replaced such a texture at once. (With `LEONIDA_NATIVE_RENDER_VIEWS_AT_ONCE=1`: how many were written over without waiting for lists on their
+  way. The line "views:" has both numbers, and the most within a second, to compare with.) Of an address in a heap of views it says in which of the three. It counts the structures of instances the
   engine had built with none in them as well. On Intel's cards an address below 2^44 is looked up a second time, as a place among the tiled addresses at the top (`crash.rs`): there our
   windows, the structures for rays and what is kept beside them lie, and that such an address has lost its upper bits is inferred, not known. A hit there proves little: there are many of those
   buffers, 2 to 4 GiB each, so a small multiple of 4 GiB easily falls into one, also if it is only two numbers read as an address. (Windows' system log has the driver's own record beside it, source `nvlddmkm`: the same `ESR` address in two losses is the same
@@ -1852,6 +1885,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_RENDER_VIEWS_APART=0` | a view of a buffer made for one draw is written into both heaps at once; without this into the one runs are copied from only when it is copied (the line "recorded" counts both) |
 | `LEONIDA_NATIVE_RENDER_RUNS_KEPT=0` | the views of a run are gone through for every draw; without this what came of it is known by the tables it reads, until the frame ends or a view goes (`Recorder::known_run`; the line "recorded" counts them) |
 | `LEONIDA_NATIVE_RENDER_VIEWS_ONCE=0` | a view of a buffer that a draw brings itself is made for that draw alone; without this once for a frame and a recorder, until memory or a view goes (`Recorder::own`; the line "recorded" counts them) |
+| `LEONIDA_NATIVE_RENDER_VIEWS_AT_ONCE=1` | there is one heap of views, and when a texture of the files comes or moves its slots are written over at once, whatever list reads them, as before; without this it goes into the heap of the next lists (`views/heaps.rs`, "Views that stand still") |
 | `LEONIDA_NATIVE_RENDER_LIST_COUNTED=1` | every call counts a reference to the list it records into, as before |
 | `LEONIDA_NATIVE_RENDER_DRAWN_BESIDE=0` | the thread that draws with a new pipeline writes it into `drawn.bin` itself, as before; without this a thread of its own does |
 | `LEONIDA_NATIVE_JOB_ORDER=0` | the recording threads take the frame's jobs in the engine's order, not the longest first (`engine/order.rs`); the lists are handed over in the engine's order either way |

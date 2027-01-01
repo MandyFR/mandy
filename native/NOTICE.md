@@ -1936,6 +1936,11 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After vodka-continued 1.1.6-beta.1 (`52de571f`, Eduard Suroviy, GPL-3.0-or-later): the inputs of generated frames are given out once their list is with the card.
 
+`crates/leonida-native-pc/src/render/views/heaps.rs`, `views.rs`, `recorder.rs` (`newest`)
+
+- After vodka-continued (`a982fa3a`, `12aaa7d6`, `4edb3d12`, `e642d19f`, `d30978e4`, `b2ce0df3`, `017a88e8`, Alexey Ivanov; `8b18e3c0`, Eduard Suroviy; GPL-3.0-or-later): a view is not
+  written over while a list that may read it is on its way. Written anew: three heaps made at the start, marks for what they lack, and copies each recorder has for itself are ours.
+
 `crates/leonida-native-pc/src/render/submit.rs` (`is_there`)
 
 - After vodka-continued 1.1.6-beta.1 (`42230667`, lixonik, GPL-3.0-or-later): a wait that is over does not end a call. That a word which once fell is waited for is ours.
