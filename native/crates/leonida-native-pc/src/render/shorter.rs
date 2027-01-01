@@ -23,8 +23,10 @@
 //! A seventh (34fb51b8, the light that bounces) is the pack's own source as it is now, for packs made before it: it reads the light round a point four
 //! places at a time, for 4 to 18 % less, and writes the same words.
 //! Two mesh programs, the foliage of props without and with bones (adc5c689, 89a62261), work the wind out once for a thing and not in every thread. They hand on the
-//! triangles and vertices of the pack's, bit for bit (`alike/mesh.rs`; where a vertex was in the frame before is a last bit off in one of ten thousand), for
-//! 40 to 50 % less than the pack's two-lane form where there is wind, 5 to 12 % less with sixteen things to a group, and about the same without wind.
+//! triangles and vertices of the pack's, bit for bit (`alike/mesh.rs`; where a vertex was in the frame before is a last bit off in a few of ten thousand), for
+//! 39 to 50 % less than the pack's two-lane form where there is wind, 5 to 13 % less with sixteen things to a group, and about the same without wind.
+//! A third (da22b2ad, rigid things behind a clip plane) has four vertices to a thread and its reads in stages: 41 % less than the pack's, where the one before it
+//! had 17; places, clip distances and colours are bit for bit the pack's. Coordinates and directions end on other last bits, in fewer vertices than before.
 //! With other cards they are off until they were looked at there. `LEONIDA_NATIVE_SHORTER=0` turns them off, `=1` on, `=<hash>[,...]` all but those named.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};

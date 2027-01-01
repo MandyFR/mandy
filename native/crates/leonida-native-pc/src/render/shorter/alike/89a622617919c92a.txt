@@ -1,7 +1,7 @@
 # Foliage of props with up to four bones a vertex, in the wind (see adc5c689b0552cc2.txt).
 rounds 12
 again 32
-rounded 9                    # where it was in the frame before: a last bit in one vertex of ten thousand
+rounded 9                    # where it was in the frame before: a last bit in a few vertices of ten thousand
 dispatch 32 1 1
 pixel 6539386abadf88c7
 each

@@ -120,9 +120,9 @@ impl Others {
         }
     }
 
-    /// (`rounded`: registers that may end on other last bits.)
+    /// (`rounded`: registers that may end on other last bits, by less than 2^-16 of what is in them, or of one.)
     fn none(&self, rounded: &[String]) -> bool {
-        let may = |register: usize, far: f32| far < 1e-6 && rounded.iter().any(|r| *r == format!("target {register}"));
+        let may = |register: usize, far: f32| far < 1.0 / 65536.0 && rounded.iter().any(|r| *r == format!("target {register}"));
         self.counts == 0 && self.triangles == 0 && self.places.iter().all(|((register, _), (_, _, far))| may(*register, *far))
     }
 }

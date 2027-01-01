@@ -1491,6 +1491,7 @@ threads), `files.rs`, `files_card.rs` (what goes ahead, buffers given back, work
 - `adc5c689b0552cc2`, `89a622617919c92a`, `foliage_props.hlsli`, `foliage_mesh.hlsli` and `foliage_wind.hlsli` are from a later version of the first (`44d64963`, as of `156812b6`;
   GPL-3.0-or-later), after the ideas of EngineHook's `ray_jobs`, `late_lines` and `early_reads` (GPL-3.0-or-later). Ours say one count for a whole group, and make
   numbers of bytes as our pack does. So is the step behind the compiler (`build.rs`, `@fused`), its `restore_mad`, written anew.
+  The reads in stages and the four vertices of a thread in `da22b2adfd4f76d3` are after its `rigid_fours.hlsli` (`1ad86a98`).
 - So is `940c2635dc1312f4` (`a4ce2e71`, its `diffuse_gather.hlsli`); that nought times what is endless or no number stays nought, as on the console, was put back here.
 
 Parts of `crates/leonida-native-pc/src`, each with the commit it is after

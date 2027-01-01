@@ -55,7 +55,7 @@ shorter! {
     (0xc944_3dc5_23f5_1e29, Quad, 0x308f_3798_35fd_e5ee, false, "c9443dc523f51e29.quad-mask-pixel", "ps_6_6", "c9443dc523f51e29.pixel.hlsl", ["-Gis", "-DQUAD_MASK=1"], [Rows, Level]),
     (0xc962_201c_ddbd_d7dd, Mesh, 0x04bb_b28c_8274_2bd2, false, "c962201cddbdd7dd.mesh", "ms_6_6", "c962201cddbdd7dd.mesh.hlsl", [], [Rows]),
     (0xd9fc_b8a4_425f_c59b, Quad, 0x18a7_f397_01bc_0114, true, "d9fcb8a4425fc59b.quad-mask-pixel", "ps_6_6", "d9fcb8a4425fc59b.pixel.hlsl", ["-DQUAD_MASK=1"], [Rows, Level]),
-    (0xda22_b2ad_fd4f_76d3, Mesh, 0x61c3_0b48_f019_d267, false, "da22b2adfd4f76d3.mesh", "ms_6_6", "da22b2adfd4f76d3.mesh.hlsl", [], [Rows]),
+    (0xda22_b2ad_fd4f_76d3, Mesh, 0x61c3_0b48_f019_d267, true, "da22b2adfd4f76d3.mesh", "ms_6_6", "da22b2adfd4f76d3.mesh.hlsl", [], [Rows]),
     (0xe535_cfd7_baac_93b8, Compute, 0x1476_ca82_9c20_3beb, true, "e535cfd7baac93b8.compute", "cs_6_6", "e535cfd7baac93b8.compute.hlsl", []),
     (0xe5e9_af2b_bd2c_006a, Pixel, 0x98e7_05dc_77e7_7434, true, "e5e9af2bbd2c006a.pixel", "ps_6_6", "e5e9af2bbd2c006a.pixel.hlsl", [], [Rows, Level]),
     (0xe5e9_af2b_bd2c_006a, Quad, 0x9b1b_8957_a186_8ca4, true, "e5e9af2bbd2c006a.quad-mask-pixel", "ps_6_6", "e5e9af2bbd2c006a.pixel.hlsl", ["-DQUAD_MASK=1"], [Rows, Level]),
