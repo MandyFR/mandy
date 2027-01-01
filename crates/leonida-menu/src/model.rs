@@ -465,7 +465,7 @@ impl Menu {
                     Ok(line) => (line, false),
                     Err(why) => (why, true),
                 };
-                self.made_again();
+                self.made_again_on_the_line();
                 self.message = Some((line, warns));
                 true
             }
@@ -484,7 +484,25 @@ impl Menu {
         };
         // What was done can change a list: one of its lines deleted.
         if self.list().is_some() {
-            self.made_again();
+            self.made_again_on_the_line();
+        }
+    }
+
+    /// [`Menu::made_again`] after something was done on the page: the cursor follows the selected item to where
+    /// it is now. An item shown twice is taken under as many headings as before, else the nearest.
+    fn made_again_on_the_line(&mut self) {
+        let from = self.cursor().selected;
+        let id = self.selected().map(|i| i.id);
+        let headings = |items: &[Item], to: usize| items.iter().take(to).filter(|i| i.kind == Kind::Section).count();
+        let part = headings(self.items(), from);
+        self.made_again();
+        let items = self.items();
+        let to = (0..items.len())
+            .filter(|&i| Some(items[i].id) == id)
+            .min_by_key(|&i| (headings(items, i) != part, i.abs_diff(from)));
+        if let Some(to) = to {
+            self.cursor_mut().selected = to;
+            self.scroll_to_selection();
         }
     }
 
@@ -903,6 +921,60 @@ mod tests {
         assert!(m.selected().is_none());
         assert!(!m.handle(Input::Down, &mut b));
         assert_eq!(m.view(&b).counter, "0 / 0");
+    }
+
+    #[test]
+    fn the_cursor_follows_its_line_when_a_list_is_made_again() {
+        thread_local! {
+            static LINES: std::cell::RefCell<Vec<Id>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        /// `-` is a heading.
+        fn made() -> Vec<Item> {
+            let kind = |id: Id| if id == "-" { Kind::Section } else { Kind::Action };
+            LINES.with_borrow(|l| l.iter().map(|&id| Item::new(id, id, "", kind(id))).collect())
+        }
+        /// What the list becomes once something is done on it.
+        struct Then(&'static [Id]);
+        impl Backend for Then {
+            fn value(&self, _: Id) -> Value {
+                Value::None
+            }
+            fn set(&mut self, _: Id, _: Value) -> Result<Option<String>, String> {
+                LINES.set(self.0.to_vec());
+                Ok(None)
+            }
+            fn available(&self, _: Id) -> Result<(), String> {
+                Ok(())
+            }
+            fn flip_favourite(&mut self, _: Id) -> Result<String, String> {
+                LINES.set(self.0.to_vec());
+                Ok(String::new())
+            }
+        }
+        let cases: [(&[Id], usize, Input, &'static [Id], usize); 5] = [
+            // The last spawned spawned again goes to the top.
+            (&["-", "a", "b", "c"], 3, Input::Select, &["-", "c", "a", "b"], 1),
+            // Made a favourite: the line stays under its heading.
+            (&["-", "a", "b"], 2, Input::Favourite, &["b", "-", "a", "b"], 3),
+            // The favourite of one shown twice stays a favourite.
+            (&["b", "-", "a", "b"], 0, Input::Select, &["b", "-", "b", "a"], 0),
+            // Taken off the favourites: to where it still is.
+            (&["a", "b", "-", "c", "a"], 0, Input::Favourite, &["b", "-", "c", "a"], 3),
+            // Gone: the cursor stays where it was.
+            (&["a", "b", "c"], 1, Input::Select, &["a", "c"], 1),
+        ];
+        for (before, at, input, after, to) in cases {
+            LINES.set(before.to_vec());
+            let mut b = Then(after);
+            let mut m = Menu::new(vec![Page { title: "List", items: Vec::new() }], 5);
+            m.add_list(0, made, "");
+            m.handle(Input::Toggle, &mut b);
+            while m.cursor().selected != at {
+                m.handle(Input::Down, &mut b);
+            }
+            m.handle(input, &mut b);
+            assert_eq!(m.cursor().selected, to, "{before:?} {after:?}");
+        }
     }
 
     #[test]
