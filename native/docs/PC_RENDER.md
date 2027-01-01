@@ -701,7 +701,8 @@ first 45 minutes. Later up to 860 MiB were, with about 2 GB free on the card, an
 
 Windows does not say what it took. So when 192 MiB or more are outside, and 384 MiB of the budget have been free for ten seconds, all textures of the
 files move into new heaps, one heap of each kind at a time (`Card::fetch_back`). What is outside after that is something else, and only more than that
-starts it again. When less than 16 MiB are left meanwhile (or, with `LEONIDA_NATIVE_RRB=1`, new heaps would lie beside the card), they stop, and begin again after ten
+starts it again. With `LEONIDA_NATIVE_FETCH_BACK_CALM=1` only once the card was full, and not within five minutes after they last all had: all of it is copied while the game goes
+on. (Not measured, and off by itself: where Windows moves them out once more within that time, the game is slow until it is over.) When less than 16 MiB are left meanwhile (or, with `LEONIDA_NATIVE_RRB=1`, new heaps would lie beside the card), they stop, and begin again after ten
 more seconds with room; `LEONIDA_NATIVE_FETCH_BACK=whole` goes on regardless. The log says when it begins and what is left; the line of the files' textures and those
 about the card's memory say how much is outside now. Not under Wine, which has no
 such counter. `LEONIDA_NATIVE_FETCH_BACK=0` leaves it outside. On Intel's cards it stays there by itself, and `1` brings it back: of 14 lost ones whose logs players sent 4 had brought textures back, 3 were in the middle of it, and none of 9 of other makes had. That new heaps bring it back is not yet measured in the game.
@@ -1767,6 +1768,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_PIPELINES_ELSEWHERE=0` | pipelines met on other PCs, which a build can carry, are not compiled before play |
 | `LEONIDA_NATIVE_PIPELINES_SOON=0` | a pipeline no list has is made when a draw wants it, not when the engine creates it |
 | `LEONIDA_NATIVE_PRELOAD=<n>` | so many likely pipelines come from disk while the game loads (by itself: as the PC's memory allows); `0`: only those drawn with here and the usual ones |
+| `LEONIDA_WORKER_STACK_MB=<n>` | the threads pipelines are made on, before play and in it, have a stack of so many MiB (64); `0`: the 2 MiB of any thread (`driver.rs`) |
 | `LEONIDA_NATIVE_PIPELINES_IN_PLAY=<n>` | so many threads at the most make pipelines ahead in play (2); `0`: as many as while it loads |
 | `LEONIDA_NATIVE_PIPELINES_AGAIN=0` | a pipeline the driver refuses in play has failed for good; without this it is asked for again up to five times within a minute and a half, unless its description is wrong, and what it draws is left out meanwhile |
 | `LEONIDA_NATIVE_FILES_NEW_MS=<ms>` | once the world has been drawn, new streamed textures get 4 ms per frame by default in `CreatePlacedResource2`. A creation already started runs to completion. Urgent jobs, cache hits and finer levels do not spend this budget. A deferred job keeps later work for the same handle behind it. The worker retries while jobs are deferred and renews the budget after 100 ms without a new frame. `0` or `off` disables the limit. |
@@ -1885,6 +1887,8 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_RENDER_SHORTCUTS=0` | a format's family is looked for in a list each time, and materials' constants are marked as taken 16 bytes at a time, not by a table and by whole words (`decode.rs`, `pool.rs`; the results are the same) |
 | `LEONIDA_NATIVE_FILES_AGAIN=0` | every texture of the files is made anew; without this one that nobody has any more is the next of its shape for three seconds (`files_spares.rs`; the log's line about the files' textures counts them) |
 | `LEONIDA_NATIVE_FETCH_BACK=whole` | textures on their way back into the card's memory do not stop when the room runs out; `0`: none come back (so by itself on Intel's cards), `1`: they do |
+| `LEONIDA_NATIVE_FETCH_BACK_CALM=1` | they begin to come back only after the card was full, and not within five minutes after they last all had (`files_card.rs`, `MayBack`) |
+| `LEONIDA_VRAM_RESERVE=0` | Without it, Windows is asked to hold the card's memory for the game when other programs want some, on any card with memory of its own (`reserve.rs`): no more than it says it can, and no more than the player allows. No byte is taken by it, and it helps where other programs want the card, not where the game alone is too large for it. What it can cost: another program loses its place on the card first. On by itself on cards of 8 GB and smaller, as in the usual engine (`leonida.exe`), which goes by the same word; `1` turns it on for larger ones |
 | `LEONIDA_NATIVE_RAYS_DROP=0` | buffers of old builds of structures are freed at the end of a frame, not on a thread beside it |
 | `LEONIDA_NATIVE_RAY_SCENE_REST=0` | with ray tracing off the engine still prepares its scene for the rays in every frame |
 | `LEONIDA_NATIVE_REPORT_SPREAD=0` | the lines of the log are all made in one frame of 300 |

@@ -53,6 +53,10 @@ const REST: Duration = Duration::from_secs(20);
 const OUTSIDE: u64 = 192 << 20;
 const ROOM: u64 = 384 << 20;
 const STEADY: Duration = Duration::from_secs(10);
+/// From the end of one such move of all textures to the next there is so much time at the least.
+const APART: Duration = Duration::from_secs(300);
+/// Whether that counts where nobody says. Not before somebody has driven with it on a card that is too full, and without.
+const LATER_BY_ITSELF: bool = false;
 /// The card is short of memory when Windows lets us have less than so much more.
 const SHORT: u64 = 768 << 20;
 /// Textures beside the card come back when there is room for them and so much more.
@@ -298,9 +302,40 @@ fn comes_back(asked: Option<&str>, intel: bool) -> (bool, bool) {
     }
 }
 
+/// Whether the textures may begin to come back at all ([`Card::fetch_back`]): always, or later with `LEONIDA_NATIVE_FETCH_BACK_CALM=1`. (Not by itself before
+/// somebody has driven with it: where Windows moves them out once more soon after, the game is slow until the time is over.)
+#[derive(Clone, Copy, Default)]
+struct MayBack {
+    /// It is asked for.
+    calm: bool,
+    /// The card was full since they last began to, or since the start: only then has Windows moved out what is drawn.
+    was_full: bool,
+    /// When they last all had. (Not when they stopped for want of room: what is outside then is no less wanted.)
+    ended: Option<Instant>,
+}
+
+impl MayBack {
+    fn asked() -> MayBack {
+        const SWITCH: &str = "LEONIDA_NATIVE_FETCH_BACK_CALM";
+        let calm = if std::env::var_os(SWITCH).is_none() { LATER_BY_ITSELF } else { leonida_native_core::switch::on(SWITCH) };
+        if calm {
+            tracing::info!("PC renderer: textures Windows moved out of the card's memory come back only after the card was full, and not within {} s after they last all had ({SWITCH})", APART.as_secs());
+        }
+        MayBack { calm, ..MayBack::default() }
+    }
+
+    fn look(&mut self, used: u64, room: u64) -> bool {
+        if !self.calm {
+            return true;
+        }
+        self.was_full |= used + ROOM > room;
+        self.was_full && self.ended.is_none_or(|at| at.elapsed() >= APART)
+    }
+}
+
 /// What comes after `now` in [`Card::fetch_back`], and how much is left outside as it is; nothing: it stays as it is. (origin: NOTICE.md)
-fn back_step(now: Back, stayed: u64, outside: u64, has: ForBack) -> Option<(Back, u64)> {
-    let wanted = outside >= stayed + OUTSIDE && has.begin;
+fn back_step(now: Back, stayed: u64, outside: u64, has: ForBack, may: bool) -> Option<(Back, u64)> {
+    let wanted = outside >= stayed + OUTSIDE && has.begin && may;
     Some(match now {
         Back::No if wanted => (Back::Wanted(Instant::now()), stayed),
         Back::No => (Back::No, stayed.min(outside)),
@@ -952,6 +987,7 @@ pub(super) struct Card {
     keep_heaps: AtomicBool,
     /// What Windows moved out comes back, and how much of it did not the last time.
     back: Mutex<(Back, u64)>,
+    may_back: Mutex<MayBack>,
     /// What is left until textures go beside the card ([`limit::left`]), less what was made since that was looked at.
     left: AtomicI64,
     fullness: Mutex<limit::Fullness>,
@@ -1037,6 +1073,7 @@ impl Card {
                 short: AtomicBool::new(false),
                 keep_heaps: AtomicBool::new(crate::panels::on_wine()),
                 back: Mutex::default(),
+                may_back: Mutex::new(MayBack::asked()),
                 left: AtomicI64::new(i64::MAX),
                 fullness: Mutex::default(),
                 room: Mutex::default(),
@@ -1387,7 +1424,8 @@ impl Card {
     /// does not say which. So when there is room again all textures of the files, which go first, move into new heaps, a few at a time: new memory is the
     /// card's. What stays outside after that is something else, or does not fit: only when more comes to it is it tried again. When the room runs out
     /// meanwhile they stop, and begin again once there is some for as long as the first time. (`LEONIDA_NATIVE_FETCH_BACK=0`: it stays there; `whole`: they
-    /// never stop.) On Intel's cards only if it is asked for (`1`): of 14 whose players sent the log of a lost card 4 had done it, 3 of them were in the
+    /// never stop. `LEONIDA_NATIVE_FETCH_BACK_CALM=1`: only after the card was full, and not again for [`APART`], for all of it is moved while the game goes on.)
+    /// On Intel's cards only if it is asked for (`1`): of 14 whose players sent the log of a lost card 4 had done it, 3 of them were in the
     /// middle of it; none of 9 of other makes had.
     pub(super) fn fetch_back(&self, outside: u64, used: u64, room: u64) {
         /// Whether they move at all, and whether they stop for want of room.
@@ -1399,15 +1437,22 @@ impl Card {
         let mut back = lock(&self.back);
         let (now, stayed) = *back;
         let has = ForBack::of(used, room, limit::beside(), stops);
-        let Some(next) = back_step(now, stayed, outside, has) else { return };
+        let mut may = lock(&self.may_back);
+        let Some(next) = back_step(now, stayed, outside, has, may.look(used, room)) else { return };
         match (now, next.0) {
             (Back::Wanted(_), Back::Moving(..)) => {
+                may.was_full = false;
                 tracing::info!("PC renderer: Windows moved {} MiB of the card's memory out, and there is room again: the files' textures move into new memory", outside >> 20);
             }
             (Back::Moving(..), Back::No) => {
+                may.was_full = true;
                 tracing::info!("PC renderer: the files' textures stop moving into new memory: the card has {} of {} MiB in use", used >> 20, room >> 20);
             }
-            (Back::Over(_, before), Back::No) => tracing::info!("PC renderer: of {} MiB outside the card {} are left", before >> 20, outside >> 20),
+            (Back::Over(at, before), Back::No) => {
+                // (The move itself has the card look full: new heaps lie beside the old ones for a while. If it really is, the next look says so.)
+                (may.ended, may.was_full) = (Some(at), false);
+                tracing::info!("PC renderer: of {} MiB outside the card {} are left", before >> 20, outside >> 20);
+            }
             _ => {}
         }
         *back = next;
@@ -3708,15 +3753,107 @@ mod tests {
         let moving = Back::Moving(Instant::now(), much);
         // 512 MiB are enough, but not where new heaps would lie beside the card by then.
         assert_eq!((with(512 * MIB, false), with(512 * MIB, true)), (ForBack { begin: true, go_on: true }, ForBack { begin: false, go_on: false }));
-        assert!(matches!(back_step(Back::No, 0, much, with(512 * MIB, false)), Some((Back::Wanted(_), 0))));
-        assert!(matches!(back_step(Back::No, 0, much, with(512 * MIB, true)), Some((Back::No, 0))));
+        assert!(matches!(back_step(Back::No, 0, much, with(512 * MIB, false), true), Some((Back::Wanted(_), 0))));
+        assert!(matches!(back_step(Back::No, 0, much, with(512 * MIB, true), true), Some((Back::No, 0))));
         // Those under way go on with less than it takes to begin, and stop when there is none for a heap.
-        assert!(back_step(moving, 0, much, with(100 * MIB, false)).is_none());
-        let stopped = back_step(moving, 0, much, with(HEAP[1] - 1, false));
+        assert!(back_step(moving, 0, much, with(100 * MIB, false), true).is_none());
+        let stopped = back_step(moving, 0, much, with(HEAP[1] - 1, false), true);
         assert!(matches!(stopped, Some((Back::No, 0))));
         // They are wanted again as soon as there is room.
-        assert!(matches!(back_step(Back::No, 0, much, with(2048 * MIB, true)), Some((Back::Wanted(_), 0))));
-        assert!(back_step(moving, 0, much, ForBack::of(room, room, true, false)).is_none(), "asked never to stop");
+        assert!(matches!(back_step(Back::No, 0, much, with(2048 * MIB, true), true), Some((Back::Wanted(_), 0))));
+        assert!(back_step(moving, 0, much, ForBack::of(room, room, true, false), true).is_none(), "asked never to stop");
+    }
+
+    /// Nothing is decided otherwise than before where the later return is not asked for, whatever was seen meanwhile.
+    #[test]
+    fn textures_come_back_as_before_unless_they_are_to_do_so_later() {
+        const MIB: u64 = 1 << 20;
+        // (The decision as it was, line for line, before there was a word about that.)
+        fn before(now: Back, stayed: u64, outside: u64, has: ForBack) -> Option<(Back, u64)> {
+            let wanted = outside >= stayed + OUTSIDE && has.begin;
+            Some(match now {
+                Back::No if wanted => (Back::Wanted(Instant::now()), stayed),
+                Back::No => (Back::No, stayed.min(outside)),
+                Back::Wanted(_) if !wanted => (Back::No, stayed),
+                Back::Wanted(since) if since.elapsed() >= STEADY => (Back::Moving(Instant::now(), outside), stayed),
+                Back::Moving(..) if !has.go_on => (Back::No, stayed),
+                Back::Over(at, _) if at.elapsed() >= STEADY => (Back::No, outside),
+                _ => return None,
+            })
+        }
+        let what = |next: Option<(Back, u64)>| next.map(|(back, left)| (std::mem::discriminant(&back), left));
+        let now = Instant::now();
+        let (room, long_ago) = (8192 * MIB, now.checked_sub(STEADY + REST).unwrap());
+        let (mut looked, mut later) = (0, 0);
+        for was_full in [false, true] {
+            for ended in [None, Some(now), Some(long_ago)] {
+                for back in [Back::No, Back::Wanted(now), Back::Wanted(long_ago), Back::Moving(long_ago, 900 * MIB), Back::Over(now, 900 * MIB), Back::Over(long_ago, 900 * MIB)] {
+                    for (stayed, outside) in [(0, 0), (0, OUTSIDE - 1), (0, OUTSIDE), (0, 900 * MIB), (800 * MIB, 900 * MIB), (900 * MIB, 100 * MIB)] {
+                        for used in [0, room - ROOM, room - ROOM + 1, room] {
+                            for (begin, go_on) in [(false, false), (false, true), (true, false), (true, true)] {
+                                let has = ForBack { begin, go_on };
+                                let decided = |calm: bool| what(back_step(back, stayed, outside, has, MayBack { calm, was_full, ended }.look(used, room)));
+                                let was = what(before(back, stayed, outside, has));
+                                assert_eq!(decided(false), was, "{was_full} {ended:?} {stayed} {outside} {used} {has:?}");
+                                later += u32::from(decided(true) != was);
+                                looked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        const { assert!(!LATER_BY_ITSELF, "whoever turns it on has driven with it on a card that is too full") };
+        // (With it so many are: else the rows would say nothing.)
+        assert_eq!((looked, later), (3456, 216));
+    }
+
+    /// Asked to come back later, they do so after the card was full, and not again so soon.
+    #[test]
+    fn textures_come_back_later_where_that_is_asked_for() {
+        let room = 8192 << 20;
+        let mut may = MayBack { calm: true, ..MayBack::default() };
+        assert!(!may.look(0, room), "the card was not full yet");
+        assert!(!may.look(room - ROOM, room) && may.look(room - ROOM + 1, room), "full: less than what it takes to begin is left");
+        assert!(may.look(0, room), "it stays so until they begin");
+        (may.was_full, may.ended) = (false, Some(Instant::now()));
+        assert!(!may.look(0, room) && !may.look(room, room), "full again, but too soon");
+        may.ended = Instant::now().checked_sub(APART);
+        assert!(may.look(0, room));
+        may.was_full = false;
+        assert!(!may.look(0, room), "long ago, but not full since");
+    }
+
+    /// What that goes by is kept as the card goes through it: that it was full, that they began, that they stopped for want of room, that all did.
+    #[test]
+    fn a_card_keeps_in_mind_when_its_textures_may_come_back() {
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        lock(&card.may_back).calm = true;
+        let (much, room, long_ago) = (900 << 20, 8 << 30, Instant::now().checked_sub(STEADY).unwrap());
+        let goes = |outside: u64, used: u64| {
+            card.fetch_back(outside, used, room);
+            lock(&card.back).0
+        };
+        assert!(matches!(goes(much, 0), Back::No), "the card was not full yet");
+        goes(much, room);
+        assert!(matches!(goes(much, 0), Back::Wanted(_)));
+        lock(&card.back).0 = Back::Wanted(long_ago);
+        assert!(matches!(goes(much, 0), Back::Moving(..)) && !lock(&card.may_back).was_full, "they began");
+        assert!(matches!(goes(much, room), Back::No));
+        assert!(matches!(goes(much, 0), Back::Wanted(_)), "what stopped for want of room may begin again");
+        lock(&card.back).0 = Back::Moving(long_ago, much);
+        assert!(matches!(goes(much, room - HEAP[1]), Back::Moving(..)) && lock(&card.may_back).was_full, "the move itself has the card look full");
+        lock(&card.back).0 = Back::Over(long_ago, much);
+        assert!(matches!(goes(much, 0), Back::No) && lock(&card.may_back).ended == Some(long_ago), "all did, and since when is kept");
+        let since = |ago: Duration| lock(&card.may_back).ended = Some(Instant::now().checked_sub(ago).expect("the PC runs for longer"));
+        since(APART);
+        assert!(matches!(goes(2 * much, 0), Back::No), "long ago, and more is outside, but the card was not full since");
+        since(Duration::ZERO);
+        goes(2 * much, room);
+        assert!(matches!(goes(2 * much, 0), Back::No), "full, but too soon");
+        since(APART);
+        assert!(matches!(goes(2 * much, 0), Back::Wanted(_)));
     }
 
     #[test]
