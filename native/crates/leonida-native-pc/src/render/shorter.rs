@@ -51,7 +51,7 @@
 //! With AMD's and Intel's cards a few compute programs are on: those that count on nothing an NVIDIA card does (no number of lanes, no order among threads, no `fast` flag
 //! by which a driver may take sums apart) and came out the same bit for bit as what the pack has there. Held against the pack of Intel's Arc A cards, on an RTX 4070
 //! Laptop: 10efcf59 -89 to -92 %, 2809db6c -71 to -85 %, 9d1d228b -73 to -88 %, fd465200 -53 %. No Intel or AMD card was timed. The first three work with whole numbers and with the
-//! least and greatest of some, so AMD's cards have them too; that pack's own asks for waves of 64 lanes and did not run beside them here. Its grid is another
+//! least and greatest of some, and AMD's cards have 10efcf59 (the other two are longer than what their pack has); that pack's own asks for waves of 64 lanes and did not run beside them here. Its grid is another
 //! program, in whose place ours does not fit. Intel's cards have five more:
 //! * d3e5b737, the lights of each cell, with what the program read in a street by night and by day (117 and 60 lights, most of them cones), and with made-up
 //!   lights. The packs of NVIDIA's and Intel's cards part at one thing alone: a tube whose axis is nought, endless or no number. By the game's own rule it is in
@@ -122,8 +122,9 @@ pub(super) fn all() -> Vec<(u64, Stage)> {
     on_a_card(true, ALL).map(|s| (s.hash, s.stage)).collect()
 }
 
-/// Those that are on with AMD's cards where nothing is said (see the module), and with Intel's.
-const ON_AMD: &[u64] = &[0x10ef_cf59_eb60_cca7, 0x2809_db6c_31de_483d, 0x9d1d_228b_02e5_6a96];
+/// Those that are on with AMD's cards where nothing is said (see the module), and with Intel's. (2809db6c and 9d1d228b were on with AMD's too: they have twice the
+/// lines and six times the reads of what the pack of the RX 6000 has in their place, and no such card has timed them.)
+const ON_AMD: &[u64] = &[0x10ef_cf59_eb60_cca7];
 const ON_INTEL: &[u64] = &[
     0x10ef_cf59_eb60_cca7, 0x2809_db6c_31de_483d, 0x2f03_a2df_1050_3cef, 0x65de_113e_23fa_4fdd, 0x804b_342c_b4b9_d1e9, 0x9d1d_228b_02e5_6a96,
     0xb22a_16a1_7897_6e1b, 0xd3e5_b737_ea7c_c150, 0xfd46_5200_3220_8bed,
@@ -456,7 +457,7 @@ mod tests {
         let out: Vec<u64> = on_a_card(true, ALL).map(|s| s.hash).filter(|&hash| rtx50.has(hash)).collect();
         assert_eq!((out.len(), out.iter().all(|hash| NOT_ON_RTX50.contains(hash)), asked), (2, true, Off::None));
         for (vendor, grid) in [(AMD, false), (INTEL, true)] {
-            assert!(unsaid(vendor).iter().all(|off| !off.has(0x2809_db6c_31de_483d) && off.has(0x3b47_1c12_2be7_9b3e) && off.has(0xfd46_5200_3220_8bed) != grid && off.has(0xd3e5_b737_ea7c_c150) != grid), "{vendor:x}");
+            assert!(unsaid(vendor).iter().all(|off| !off.has(0x10ef_cf59_eb60_cca7) && off.has(0x2809_db6c_31de_483d) != grid && off.has(0x3b47_1c12_2be7_9b3e) && off.has(0xfd46_5200_3220_8bed) != grid && off.has(0xd3e5_b737_ea7c_c150) != grid), "{vendor:x}");
         }
     }
 
