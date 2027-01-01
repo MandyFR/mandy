@@ -101,9 +101,9 @@ const SPARED: &[(&str, &str, &str)] = &[
 /// (Intel's: a pack of number 6 made while that number was in the making has not the typed counts, and is made again whole. Behind one of number 5 this
 /// changes nothing: that is gone on from as by any other card. The same once more for every card: such a pack may be without the programs behind the
 /// reflections that take no colour of a ray that was not traced, and no later number would name them. The first that fits a card counts.)
-/// (And once more for every card: a pack from when number 7 was in the making may be without a part of what that number changed.)
+/// (And once more for every card: a pack from when number 7 was in the making may be without a part of what that number changed. The same for number 8.)
 const AGAIN: &[(u32, &str, &str)] =
-    &[(3, "amd-64-rdna2", ".1"), (3, "amd-64-later", ".1"), (5, "amd-64-later", ".1"), (6, "intel-", ".2"), (6, "", ".1"), (7, "", ".1")];
+    &[(3, "amd-64-rdna2", ".1"), (3, "amd-64-later", ".1"), (5, "amd-64-later", ".1"), (6, "intel-", ".2"), (6, "", ".1"), (7, "", ".1"), (8, "", ".2")];
 /// In front of what the launcher shows of a start that takes minutes: `@progress <shaders | pipelines> <done> <of so many> <seconds left>`, the one
 /// form it reads. Its own process says so with this variable.
 const PROGRESS: &str = "@progress ";
