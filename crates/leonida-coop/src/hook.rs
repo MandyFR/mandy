@@ -55154,13 +55154,18 @@ fn step_coop_native_remote_player_blips(
     let Ok(mut blips) = COOP_REMOTE_PLAYER_NATIVE_BLIPS.try_lock() else {
         return;
     };
+    // (Leonida: the player wants nobody on their map, so the marks there are go. F1 > Online, `leonida_pins.rs`.)
+    let marked = friends_marked();
     blips.retain(|b| {
-        let keep = peers.iter().any(|p| p.peer_id == b.peer_id && p.has_valid_pose);
+        let keep = marked && peers.iter().any(|p| p.peer_id == b.peer_id && p.has_valid_pose);
         if !keep {
             destroy_native_blip_direct(base, rvas, b.local_handle);
         }
         keep
     });
+    if !marked {
+        return;
+    }
     for p in peers {
         if !p.has_valid_pose {
             continue;
