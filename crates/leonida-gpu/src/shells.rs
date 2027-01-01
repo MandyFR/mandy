@@ -22,9 +22,17 @@
 //! - `0`: left out.
 //! - `1`: drawn as it is.
 //!
+//! In 2.2.7, with `32bit` and the draw alone, two cards were lost at it all the same, 4 and 6 ms after it was sent; so neither
+//! the 64-bit products nor what runs beside it is the reason. In the 17 losses at it with the page fault data kept, the
+//! system told of no page fault. Its sister for things that stand still was drawn with the same pixel program, outputs and
+//! states for thousands of frames on a card that was then lost at this one. With the switch not set a card is therefore lost
+//! at it once, and the next start leaves it out ([`kept`]).
+//!
 //! Left out, nothing is drawn with it and nothing else changes. No player has said yet whether the card holds then, nor
 //! whether the thing under the shells is still there. The log says when the first such draw was left out: a game that goes on
 //! behind that line came past the place where the others were lost.
+
+mod kept;
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -34,7 +42,7 @@ pub(crate) const MESH: &str = "6ce785f9a3e65af2";
 
 const SWITCH: &str = "LEONIDA_RTX50_SHELLS";
 
-/// What holds on an RTX 50 with the switch not set.
+/// What holds on an RTX 50 with the switch not set, until a card was lost at it ([`kept`]).
 const BY_ITSELF: Shells = Shells::WithoutWideProducts;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,10 +55,16 @@ pub(crate) enum Shells {
 /// The words of the switch.
 const WORDS: [(&str, Shells); 3] = [("0", Shells::LeftOut), ("32bit", Shells::WithoutWideProducts), ("1", Shells::AsTheyAre)];
 
-/// On an RTX 50 or not, with the switch at `asked`. Every other card draws them as they are, whatever it says.
-fn of(rtx_50: bool, asked: Option<&str>) -> Shells {
+/// On an RTX 50 or not, with the switch at `asked`, where a run before this one ended at such a draw or not. Every other card
+/// draws them as they are, whatever the switch says.
+fn of(rtx_50: bool, asked: Option<&str>, lost_before: bool) -> Shells {
     let asked = asked.and_then(|word| WORDS.iter().find(|w| w.0 == word)).map(|w| w.1);
-    if rtx_50 { asked.unwrap_or(BY_ITSELF) } else { Shells::AsTheyAre }
+    match (rtx_50, asked) {
+        (false, _) => Shells::AsTheyAre,
+        (true, Some(asked)) => asked,
+        (true, None) if lost_before => Shells::LeftOut,
+        (true, None) => BY_ITSELF,
+    }
 }
 
 fn said(shells: Shells) -> String {
@@ -69,14 +83,46 @@ thread_local! {
 }
 
 static HERE: OnceLock<Shells> = OnceLock::new();
+/// For a run that draws on an RTX 50.
+static KEPT: OnceLock<kept::Kept> = OnceLock::new();
 
 /// The card is an RTX 50 or not: settles what holds, for good, tells the translator, and says it in the log. Called before
-/// anything asks the translator what it does on this host.
-pub(crate) fn card_is(rtx_50: bool) {
-    let shells = *HERE.get_or_init(|| of(rtx_50, leonida_core::switch::word(SWITCH, &WORDS.map(|w| w.0))));
+/// anything asks the translator what it does on this host. `driver`: the version of its driver, where there is a device.
+pub(crate) fn card_is(rtx_50: bool, driver: Option<i64>) {
+    let kept = driver.filter(|_| rtx_50).and_then(|driver| {
+        let data = leonida_core::Config::load().ok()?.data_subdir("card").ok()?;
+        Some(KEPT.get_or_init(|| kept::Kept::of(&data, driver)))
+    });
+    let lost_before = kept.is_some_and(kept::Kept::lost_before);
+    let shells = *HERE.get_or_init(|| of(rtx_50, leonida_core::switch::word(SWITCH, &WORDS.map(|w| w.0)), lost_before));
     leonida_shader::emit::set_halved_products(shells == Shells::WithoutWideProducts);
     if rtx_50 {
         tracing::info!("{}", said(shells));
+        if lost_before {
+            tracing::info!("GeForce RTX 50: a run before this one ended at the first draw with mesh program {MESH}, with this driver; left out from then on, unless {SWITCH} is set");
+        }
+    }
+}
+
+/// A first draw with the pipeline `name` is the next thing sent to the card, alone (`crate::firstalone`).
+pub(crate) fn first_goes(name: &str) {
+    if let Some(kept) = KEPT.get().filter(|_| name.contains(MESH)) {
+        kept.goes();
+    }
+}
+
+/// The card is through with it.
+pub(crate) fn first_ran(name: &str) {
+    if let Some(kept) = KEPT.get().filter(|_| name.contains(MESH)) {
+        kept.ran(crate::frame::current());
+    }
+}
+
+/// A frame of the title's begins.
+#[inline]
+pub(crate) fn frame_begins(frame: u64) {
+    if KEPT.get().is_some_and(|kept| kept.frame_begins(frame)) {
+        tracing::info!(frame, "GeForce RTX 50: the game goes on after the first draw with mesh program {MESH}");
     }
 }
 
@@ -125,9 +171,12 @@ mod tests {
 
     #[test]
     fn an_rtx_50_does_what_the_switch_says_and_no_other_card_does() {
-        let rtx_50 = [Some("0"), Some("32bit"), Some("1"), None, Some("")].map(|asked| of(true, asked));
+        let rtx_50 = [Some("0"), Some("32bit"), Some("1"), None, Some("")].map(|asked| of(true, asked, false));
         assert_eq!(rtx_50, [Shells::LeftOut, Shells::WithoutWideProducts, Shells::AsTheyAre, BY_ITSELF, BY_ITSELF]);
-        assert_eq!([Some("0"), Some("32bit"), Some("1"), None].map(|asked| of(false, asked)), [Shells::AsTheyAre; 4]);
+        assert_eq!([Some("0"), Some("32bit"), Some("1"), None].map(|asked| of(false, asked, true)), [Shells::AsTheyAre; 4]);
+        // Where a card was lost at it, it is left out, but what the player says holds.
+        let lost = [Some("0"), Some("32bit"), Some("1"), None, Some("")].map(|asked| of(true, asked, true));
+        assert_eq!(lost, [Shells::LeftOut, Shells::WithoutWideProducts, Shells::AsTheyAre, Shells::LeftOut, Shells::LeftOut]);
     }
 
     /// The card settles it once, and the translator is told: each time in a process of its own, with no device.
