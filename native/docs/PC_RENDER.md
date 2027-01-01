@@ -268,7 +268,10 @@ six frames after the last one went (frames that count, see below). It is card me
 * **When there is not enough**, Windows puts some of it away into ordinary memory, and what it put away stays there for a while after there is
   room again. It begins with what counts least, and by itself Direct3D counts only textures that are drawn to for more than the rest: structures
   for rays in a heap of ours went first, and the light then read them from there, at 3 frames a second. So those come above everything, the
-  engine's buffers beside the drawn textures (`card::stays`), and the textures of the files are the first to go. Every five seconds the
+  engine's buffers beside the drawn textures (`card::stays`), and the textures of the files are the first to go. For that they count a step
+  less than what Windows leaves as it is (`card::goes_first`; not with 6 GB, inside a processor or under Wine): what DLSS, frame generation and the driver
+  make for themselves, and textures only shaders write, were level with them, and Windows took either. (Where this is from, with 12 GB asked for more than they
+  have, a frame had taken 764 ms with DLSS's own memory put away, and 50 without; not measured here.) Every five seconds the
   log says what lies on the card and beside it.
 * **The old pictures go before the new ones come.** After a change of some settings the engine gives up 2 GB of pictures and makes as much in one
   frame. A texture that is given up otherwise waits for six frames to pass; both sets were more than the card had, and who went through such
@@ -2104,6 +2107,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_INSIDE_AS_RX7000=0` | a Radeon 740M to 890M or 8000S inside a processor is not spared what an RX 7000 is (thin cables drawn wider, plants thrown up all at once, a question asked in every round of a loop), and has the shaders of the newer cards |
 | `LEONIDA_NATIVE_PATCH_INSERTQ=0` | on processors without `insertq` (Intel's) each one the game runs is an exception done in software, some 4 microseconds each; without this the first one at a place makes that place a call to native code, some 4 nanoseconds |
 | `LEONIDA_NATIVE_TARGETS_AHEAD=0` | the engine's own pictures for the entry to the world, some 650 at once, are each made when they are needed; without this a thread makes those of the last run while the game loads, as long as 2 GiB of the card stay free, and lets go what nobody wanted |
+| `LEONIDA_NATIVE_FILES_GO_FIRST=0` | the files' textures count as much as what DLSS, frame generation and the driver make for themselves when Windows puts something away for want of room; `=1`: they count less with every card, not only those of 8 GB and more |
 | `LEONIDA_NATIVE_TARGET_SPARES=0` | a small texture the engine draws into (a lamp's shadow map) is always made when it is needed; without this one or two of each kind that comes again lie ready (`target_spares.rs`) |
 | `LEONIDA_NATIVE_HAIR_PIECES=0` | the engine's buffer of hair strands has memory as a whole, and not where its parts lie (`hair_pieces.rs`) |
 | `LEONIDA_NATIVE_FADES_FIRST=0` | the forms with the quad mask of what the start makes are made when something first fades, where no list has them (`Programs::fades`) |

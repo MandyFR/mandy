@@ -1239,6 +1239,7 @@ impl Card {
                     None => (make(cards, D3D12_HEAP_FLAG_NONE).map_err(err("a heap for textures"))?.ok_or("no heap for textures")?, 0),
                 };
                 self.left.fetch_sub(size as i64, Relaxed);
+                super::card::goes_first(&self.device, &made.0);
                 made
             }
         };
