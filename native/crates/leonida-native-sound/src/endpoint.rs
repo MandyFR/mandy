@@ -88,7 +88,7 @@ unsafe fn begin_with(engines: Begin, this: *mut c_void, output: *mut c_void, wor
         }
     }
     let mut answer = begin(output, worn);
-    let mut played = None;
+    let mut elsewhere_began = None;
     if yes(answer) {
         tracing::info!("sound: plays on the output Windows names (worn on the head: {}, another than before: {})", yes(worn), yes(changed));
         if let Some(named) = named {
@@ -97,19 +97,18 @@ unsafe fn begin_with(engines: Begin, this: *mut c_void, output: *mut c_void, wor
                 tracing::info!("sound: {} (form {:?}, {} spatial formats): {}", output.name(), output.form, output.formats, layout(there, program::layout()));
             });
         }
-        played = named.and_then(id_of);
         became(this, Now::Plays);
     } else if let (true, say) = others_too(FAILED.fetch_add(1, Relaxed)) {
         answer = guard(0, || {
             let (answer, now, began) = elsewhere(named, worn, program::stereo_switch(), &begin, say);
-            played = began;
+            elsewhere_began = Some(began);
             became(this, now);
             answer
         });
     }
     if yes(answer) {
         FAILED.store(0, Relaxed);
-        lock(&BREAKS).began(Instant::now(), played);
+        lock(&BREAKS).began(Instant::now(), began_on(|| named.and_then(id_of), elsewhere_began));
     }
     answer
 }
@@ -128,6 +127,11 @@ static BREAKS: Mutex<Breaks> = Mutex::new(Breaks { began: None, output: None, in
 const OFTEN: u32 = 4;
 const HELD: Duration = Duration::from_secs(6);
 
+/// `Some(None)` means elsewhere began successfully, but its id could not be read.
+fn began_on(named: impl FnOnce() -> Option<String>, elsewhere: Option<Option<String>>) -> Option<String> {
+    elsewhere.unwrap_or_else(named)
+}
+
 impl Breaks {
     /// The engine begins again on `output`; whether what it has breaks off all the time.
     fn again(&mut self, now: Instant, output: Option<&str>) -> bool {
@@ -137,17 +141,23 @@ impl Breaks {
             // (It could not begin meanwhile: that is another matter, [`FAILED`].)
             None => {}
         }
-        let same = self.output.as_deref().zip(output).is_none_or(|(was, is)| was.eq_ignore_ascii_case(is));
-        self.in_a_row >= OFTEN && same
+        self.in_a_row >= OFTEN && same(self.output.as_deref(), output)
     }
 
     fn began(&mut self, now: Instant, output: Option<String>) {
-        let other = self.output.as_deref().zip(output.as_deref()).is_some_and(|(was, is)| !was.eq_ignore_ascii_case(is));
-        if other {
+        if !same(self.output.as_deref(), output.as_deref()) {
             self.in_a_row = 0;
         }
         self.began = Some(now);
         self.output = output;
+    }
+}
+
+fn same(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (None, None) => true,
+        _ => false,
     }
 }
 
@@ -615,6 +625,58 @@ mod tests {
         };
         assert_eq!([play("a"), play("A"), play("a")], [false; 3]);
         assert!(play("a"));
+    }
+
+    #[test]
+    fn began_on_prefers_the_output_elsewhere_started() {
+        assert_eq!(began_on(|| Some("B".into()), Some(Some("C".into()))), Some("C".into()));
+    }
+
+    #[test]
+    fn began_on_does_not_fall_back_when_elsewhere_started_without_a_readable_id() {
+        assert_eq!(began_on(|| Some("B".into()), Some(None)), None);
+    }
+
+    #[test]
+    fn began_on_uses_the_named_output_when_elsewhere_was_not_tried() {
+        assert_eq!(began_on(|| Some("B".into()), None), Some("B".into()));
+    }
+
+    #[test]
+    fn alternating_outputs_reset_the_break_streak() {
+        let (mut breaks, mut at) = (Breaks::default(), Instant::now());
+        breaks.began(at, Some("A".into()));
+        for id in ["B", "A", "B", "A", "B", "A"] {
+            at += Duration::from_secs(2);
+            assert!(!breaks.again(at, Some(id)));
+            breaks.began(at, Some(id.into()));
+            assert_eq!(breaks.in_a_row, 0, "a different output starts a new streak");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_elsewhere_output_does_not_make_the_named_output_unsteady() {
+        let (mut breaks, mut at) = (Breaks::default(), Instant::now());
+        // C began elsewhere, but Windows could not give us C's id.
+        breaks.began(at, None);
+        for _ in 0..5 {
+            at += Duration::from_secs(2);
+            assert!(!breaks.again(at, Some("B")), "B is not the output with the unreadable id");
+            breaks.began(at, None);
+        }
+    }
+
+    #[test]
+    fn two_unreadable_output_ids_still_reach_the_stereo_threshold() {
+        let (mut breaks, mut at) = (Breaks::default(), Instant::now());
+        breaks.began(at, None);
+        let mut unsteady = Vec::new();
+        for _ in 0..5 {
+            at += Duration::from_secs(2);
+            unsteady.push(breaks.again(at, None));
+            breaks.began(at, None);
+        }
+        assert_eq!(unsteady, [false, false, false, true, true]);
     }
 
     #[test]
