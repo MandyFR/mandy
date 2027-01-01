@@ -257,7 +257,12 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         float corrected = mad(rcp(mad(scale * delta, -denom, nearZ)), -(nearZ * denom), k);
         float outZ = apply[i] ? corrected : z[i];
         bool flip = or(mat[i] == 6, and(mat[i] == 5, kind[i] == 3));
+#ifdef AS_WRITTEN
+        // (As by the title's rule, nought by anything is nought. NVIDIA's pack writes it with the sign.)
+        signedDepth[pixel + taps[i]] = outZ == 0 ? 0.0 : outZ * (flip ? -1.0 : 1.0);
+#else
         signedDepth[pixel + taps[i]] = outZ * (flip ? -1.0 : 1.0);
+#endif
         m = min(m, outZ);
         uint classes = ((f[i] >> 1) & 4) | uint(type1[i]) | (kind[i] == 7 ? 2 : 0) | (kind[i] == 3 ? 8 : 0);
         present |= classes;

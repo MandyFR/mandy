@@ -42,13 +42,21 @@
 //! by which a driver may take sums apart) and came out the same bit for bit as what the pack has there. Held against the pack of Intel's Arc A cards, on an RTX 4070
 //! Laptop: 10efcf59 -89 to -92 %, 2809db6c -71 to -85 %, 9d1d228b -73 to -88 %, fd465200 -53 %. No Intel or AMD card was timed. The first three work with whole numbers and with the
 //! least and greatest of some, so AMD's cards have them too; that pack's own asks for waves of 64 lanes and did not run beside them here. Its grid is another
-//! program, in whose place ours does not fit. What the others are left out for:
-//! * 65de113e and 804b342c come to the game's own arithmetic bit for bit (a pack made with `LEONIDA_NATIVE_FAST_FP=0`), and to other last bits than the
-//!   packs' own, which have fast floats;
+//! program, in whose place ours does not fit. Intel's cards have five more:
+//! * d3e5b737, the lights of each cell, with what the program read in a street by night and by day (117 and 60 lights, most of them cones), and with made-up
+//!   lights. The packs of NVIDIA's and Intel's cards part at one thing alone: a tube whose axis is nought, endless or no number. By the game's own rule it is in
+//!   reach of every cell; the clean-up NVIDIA's pack gets has a least number before the root (`lean_simplify_legacy_muls`), and without its four such bounds that
+//!   pack's program comes to what Intel's does. No light of the two scenes had such an axis. Each card's form goes as its pack (`AS_WRITTEN`);
+//! * 2f03a2df, depth and what stands in a tile, with made-up pictures. It counts on waves of 32 as the pack's own does, and says so. NVIDIA's form and pack write
+//!   a depth of nought with a sign where Intel's has none, so there are two forms here as well;
+//! * b22a16a1, a matrix by a vector in numbers of 16 bits, with made-up ones: two barriers for the 20 of the pack's. NVIDIA's cards keep the pack's own, which
+//!   rounds less often and ends on other last bits;
+//! * 65de113e and 804b342c come to the game's own arithmetic bit for bit (a pack made with `LEONIDA_NATIVE_FAST_FP=0`). The pack's own has fast floats, with
+//!   which a driver may end on other last bits: ours stays within what the pack leaves it.
+//!
+//! What the others are left out for:
 //! * 3811b073, 4fb41636 and 7ddd1b51 come out otherwise for odd inputs (nought, endless, no number), 3811b073 with no number where the pack's has one;
 //! * 3d002bca and f753697c do as the program in NVIDIA's pack, which leaves out what rounds to 16 bits on the way: that of other packs rounds;
-//! * d3e5b737, the lights of each cell, leaves out lights that the program in the pack of Intel's cards keeps, on the same card with the same inputs; with
-//!   NVIDIA's pack the two are the same. Which is right is not known;
 //! * 940c2635 has other binding data there; 34fb51b8 is the pack's own already; 5c6224a6 and bfad8c67 want waves of 32, and 3e28ebd6 takes a table's place
 //!   from the first lane;
 //! * 3b471c12, 4e65e428, 565cc0b3, 68029c67, 84cab312, 8f9eb68d, 9146291b, 93cbd0fb and e6d8226a were never held against the pack's own off the game.
@@ -105,7 +113,12 @@ pub(super) fn all() -> Vec<(u64, Stage)> {
 
 /// Those that are on with AMD's cards where nothing is said (see the module), and with Intel's.
 const ON_AMD: &[u64] = &[0x10ef_cf59_eb60_cca7, 0x2809_db6c_31de_483d, 0x9d1d_228b_02e5_6a96];
-const ON_INTEL: &[u64] = &[0x10ef_cf59_eb60_cca7, 0x2809_db6c_31de_483d, 0x9d1d_228b_02e5_6a96, 0xfd46_5200_3220_8bed];
+const ON_INTEL: &[u64] = &[
+    0x10ef_cf59_eb60_cca7, 0x2809_db6c_31de_483d, 0x2f03_a2df_1050_3cef, 0x65de_113e_23fa_4fdd, 0x804b_342c_b4b9_d1e9, 0x9d1d_228b_02e5_6a96,
+    0xb22a_16a1_7897_6e1b, 0xd3e5_b737_ea7c_c150, 0xfd46_5200_3220_8bed,
+];
+/// Those that are for other cards alone: the one in NVIDIA's pack ends on other last bits.
+const NOT_ON_NVIDIA: &[u64] = &[0xb22a_16a1_7897_6e1b];
 
 /// The renderer's card is NVIDIA's.
 static ON_NVIDIA: AtomicBool = AtomicBool::new(false);
@@ -259,7 +272,7 @@ fn named_by(nvidia: bool, off: &Off, lists: &[&[Shorter]]) -> super::compiled::N
 
 /// Those of `all` for a card. Of a program with two rows NVIDIA's cards have the first and others the second.
 fn on_a_card(nvidia: bool, all: &[Shorter]) -> impl Iterator<Item = &Shorter> {
-    let may = move |s: &Shorter| nvidia || !s.nvidia;
+    let may = move |s: &Shorter| if nvidia { !NOT_ON_NVIDIA.contains(&s.hash) } else { !s.nvidia };
     all.iter().enumerate().filter(move |(n, s)| may(s) && !all[..*n].iter().any(|o| (o.hash, o.stage) == (s.hash, s.stage) && may(o))).map(|(_, s)| s)
 }
 
@@ -421,12 +434,19 @@ mod tests {
         assert_eq!(unsaid(NVIDIA), [Off::None, Off::None]);
         assert_eq!(unsaid(SOFTWARE), [Off::All, Off::All]);
         for (vendor, grid) in [(AMD, false), (INTEL, true)] {
-            assert!(unsaid(vendor).iter().all(|off| !off.has(0x2809_db6c_31de_483d) && off.has(0xd3e5_b737_ea7c_c150) && off.has(0xfd46_5200_3220_8bed) != grid), "{vendor:x}");
+            assert!(unsaid(vendor).iter().all(|off| !off.has(0x2809_db6c_31de_483d) && off.has(0x3b47_1c12_2be7_9b3e) && off.has(0xfd46_5200_3220_8bed) != grid && off.has(0xd3e5_b737_ea7c_c150) != grid), "{vendor:x}");
+        }
+    }
+
+    #[test]
+    fn what_is_not_for_nvidias_cards_is_on_others_alone() {
+        for hash in NOT_ON_NVIDIA {
+            assert!(ON_INTEL.contains(hash) && on_a_card(true, ALL).all(|s| s.hash != *hash) && on_a_card(false, ALL).any(|s| s.hash == *hash), "{hash:016x}");
         }
     }
 
     /// What runs by itself on AMD's and Intel's cards is a compute program there is a row for, and none whose numbers hang on the card: neither on how many
-    /// lanes a wave has, nor on a driver that may take its sums apart (a `fast` flag).
+    /// lanes a wave has (but where it says how many it wants), nor on a driver that may take its sums apart (a `fast` flag).
     #[test]
     fn what_amds_and_intels_cards_have_hangs_on_no_card() {
         assert!(ON_AMD.iter().all(|hash| ON_INTEL.contains(hash)));
@@ -438,7 +458,7 @@ mod tests {
             let fast = listing.lines().filter(|l| l.contains(" fast ") && !l.trim_start().starts_with(';')).count();
             assert_eq!(fast, 0, "{hash:016x}: operations a driver may take apart");
             for lanes in ["waveGetLaneIndex", "waveGetLaneCount", "wavePrefix", "waveReadLaneAt", "waveReadLaneFirst", "waveActiveBallot", "waveMatch"] {
-                assert!(!listing.contains(&format!("@dx.op.{lanes}")), "{hash:016x} asks {lanes}");
+                assert!(!listing.contains(&format!("@dx.op.{lanes}")) || listing.contains("; WaveSize=32"), "{hash:016x} asks {lanes}");
             }
         }
     }
