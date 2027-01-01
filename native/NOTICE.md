@@ -2061,6 +2061,12 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 - The idea alone, that the end of the picture makes its tables only when they change, is from the notes on `lean_post` in CNF 2.0's `settings.md`. Its source is not
   published; which volumes these are, how they are told and the code are ours.
 
+`crates/leonida-native-pc/src/render/rays.rs` (`Stands`) and `src/render/structures.rs` (`prepare`)
+
+- After Darner (`ae9de618`, GPL-3.0-or-later): a structure that is brought up to date finds its triangles unpacked and the driver's sizes as they were. There they lie
+  in a buffer of their own and go by what the record says; that they lie behind the structure's corners and go with it, and go along with its smaller copy, is ours.
+  That the driver is asked once for each number of instances is as in Tequila (`render/rays/prebuild.rs`, GPL-3.0-or-later).
+
 `crates/leonida-native-pc/src/engine/object_room.rs` (`TASKS_POOL`), `../apps/leonida/src/crowd_room.rs` (models of 192 bytes) (both engines)
 
 - From clancy-larp v3.1.17 (`d89b16bb`, ka1qux, GPL-3.0-or-later), its `engine/object_room.rs`: the pool and the count in the log. The larger number it gives the pool
