@@ -151,7 +151,7 @@ export default {
       if (!(await holdsKey(request, env.READ_KEY))) return answer(404)
       if (url.pathname === READ && request.method === 'POST') {
         const { done, say = '', state, version, copy = false } = (await request.json().catch(() => null)) ?? {}
-        if (typeof done !== 'string' || done.length > 80 || typeof say !== 'string' || say.length > MAX_ANSWER || !(state === undefined || Object.hasOwn(STATES, state))) return answer(400)
+        if (typeof done !== 'string' || done.length > 160 || typeof say !== 'string' || say.length > MAX_ANSWER || !(state === undefined || Object.hasOwn(STATES, state))) return answer(400)
         // What is fixed is so in a version, and the player is told in which.
         if ((state === 'Fixed') !== (typeof version === 'string' && VERSION.test(version))) return answer(400)
         // `copy`: into the channel the players read, for a bug from before it was there; nothing else is done to it.
