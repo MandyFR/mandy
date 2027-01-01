@@ -173,9 +173,11 @@ while ((Ours) -and ((Get-Date) - $started).TotalMinutes -lt $limit) { Start-Slee
 $left = @(Ours)
 if ($left.Count) {
     "stopped after $limit min"
-    $left | Stop-Process -Force
-    # (Gone before the next run of an ABBA looks.)
+    # (One that ends by itself meanwhile is no error. Gone before the next run of an ABBA looks.)
+    $left | Stop-Process -Force -ErrorAction SilentlyContinue
     $left | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
+    $left = @(Ours)
+    if ($left.Count) { Write-Warning "$leonida still runs (process $($left.Id -join ', ')): it could not be stopped. End it before the next run, which does not start beside it." }
 }
 
 # The report: the renderer's 5 s windows between the mod's first and last benchmark lines.

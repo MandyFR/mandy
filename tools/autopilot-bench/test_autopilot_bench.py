@@ -162,7 +162,9 @@ WHEN
 $0
 $run = if (Test-Path '$at\\run.pid') { Get-Process -Id (Get-Content '$at\\run.pid') -ErrorAction SilentlyContinue }
 "the player's=[$(-not $player.HasExited)] the bench's=[$(if (Test-Path '$at\\run.pid') { [bool]$run } else { 'never began' })]"
-@($player) + $run | Where-Object { $_ -and -not $_.HasExited } | Stop-Process -Force"""
+@($player) + $run | Where-Object { $_ -and -not $_.HasExited } | Microsoft.PowerShell.Management\\Stop-Process -Force"""
+# Windows' own answer where a process cannot be stopped: as it is ending at that very moment (END: it does), or for good.
+NO_STOP = "function Stop-Process { [CmdletBinding()] param([Parameter(ValueFromPipeline)]$InputObject, [switch]$Force) process { END; Write-Error 'Access is denied' } }"
 
 
 # What the shell had before, and what it has after ($0: the script). A name it did not have is not there, not even empty.
@@ -200,6 +202,8 @@ CASES = {
     "player plays": lambda: Run(BENCH, "good", before=stand_in, shell=PLAYER.replace("WHEN", "Play")),
     # (Between the bench's look and its own start, as it copies the mod.)
     "player begins": lambda: Run(BENCH, "good", before=stand_in, shell=PLAYER.replace("WHEN", "function Copy-Item { Play; Microsoft.PowerShell.Management\\Copy-Item @args }")),
+    "bench's ends by itself": lambda: Run(BENCH, "good", before=stand_in, shell=PLAYER.replace("WHEN", NO_STOP.replace("END", "$InputObject.Kill(); $InputObject.WaitForExit()"))),
+    "bench's goes on": lambda: Run(BENCH, "good", before=stand_in, shell=PLAYER.replace("WHEN", NO_STOP.replace("END; ", "") + "; function Wait-Process { }")),
     "usual no folder": lambda: Run(BENCH, "good", data=None),
     "usual unmarked folder": lambda: Run(BENCH, "good", marked=False),
     "usual": lambda: Run(BENCH, "good", shell=FRENCH),
@@ -318,6 +322,18 @@ class AutopilotBench(unittest.TestCase):
         with self.subTest("before the bench's own: only that one is stopped"):
             self.assertIn("the player's=[True] the bench's=[False]", begins.said)
             self.assertIn("stopped after 1 min", begins.said)
+
+    def test_the_report_is_written_whatever_becomes_of_the_stop(self):
+        ends, goes_on = self.runs["bench's ends by itself"], self.runs["bench's goes on"]
+        with self.subTest("it ends by itself meanwhile"):
+            self.assertIn("the bench's=[False]", ends.said)
+            self.assertIn("no window between", ends.text("report.txt"))
+            self.assertNotIn("still runs", ends.said)
+        with self.subTest("it goes on"):
+            self.assertIn("the bench's=[True]", goes_on.said)
+            self.assertIn("no window between", goes_on.text("report.txt"))
+            self.assertRegex(goes_on.said, r"still runs \(process \d+\)")
+        self.assertNotIn("still runs", self.runs["player begins"].said)
 
     def test_a_shell_has_its_variables_back(self):
         for name in ("native shell", "native shell no start", "abba native shell"):
