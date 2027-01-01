@@ -161,7 +161,9 @@ struct Steady {
     steps: [u64; 3],
     began: Option<Instant>,
     level: u64,
-    low: Option<(u64, Instant)>,
+    /// The falls that still count, with what was left after each and when that was: the oldest and deepest first, each later one less deep than the one
+    /// before it. (One that is as deep or deeper takes the place of those, and it takes a second at the least to fall: so there are never many.)
+    low: Vec<(u64, Instant)>,
 }
 
 const WAVERS: Duration = Duration::from_millis(500);
@@ -178,12 +180,14 @@ impl Steady {
         }
         let level = self.steps.into_iter().max().unwrap_or(room);
         let fell = level + FELL <= std::mem::replace(&mut self.level, level);
-        self.low = match self.low {
-            low if fell => Some((low.map_or(level, |(low, _)| low.min(level)), now)),
-            Some((low, since)) if now.saturating_duration_since(since) < STAYS_LOW => Some((low.min(level), since)),
-            _ => None,
-        };
-        self.low.map_or(room, |(low, _)| low.min(room))
+        self.low.retain(|&(_, since)| now.saturating_duration_since(since) < STAYS_LOW);
+        // (Where it sinks a little at a time that is no fall, and the last one that is not deeper keeps its time.)
+        let mut since = fell.then_some(now);
+        while let Some((_, at)) = self.low.pop_if(|&mut (low, _)| level <= low) {
+            since = since.or(Some(at));
+        }
+        self.low.extend(since.map(|since| (level, since)));
+        self.low.first().map_or(room, |&(low, _)| low.min(room))
     }
 }
 
@@ -200,11 +204,13 @@ pub(super) fn steady(room: u64) -> u64 {
     }
     let mut seen = seen();
     let seen = seen.get_or_insert_default();
-    let was = seen.low.is_some();
+    let was = seen.low.first().map(|low| low.0);
     let goes_by = seen.step(room, Instant::now());
-    if seen.low.is_some() != was {
+    let is = seen.low.first().map(|low| low.0);
+    // (It fell, the lowest is over and another counts, or all are. Not where it only sinks further.)
+    if is > was || is.is_none() && was.is_some() {
         let (room, goes_by) = (room >> 20, goes_by >> 20);
-        tracing::info!("PC renderer: Windows gives {room} MiB of the card; the textures go by {goes_by}{}", if was { " again" } else { " for two minutes: it fell" });
+        tracing::info!("PC renderer: Windows gives {room} MiB of the card; the textures go by {goes_by}{}", if is.is_none() { " again" } else if was.is_some() { " still: a later fall counts" } else { " for two minutes: it fell" });
     }
     goes_by
 }
@@ -347,21 +353,66 @@ mod tests {
         assert_eq!(until(6400, 2700, 2800), 6400, "more is taken at once");
     }
 
+    /// One that fell far once and wavers a little from then on is held as low as it was then for two minutes, not for as long as it wavers.
+    #[test]
+    fn a_fall_counts_for_its_own_two_minutes_whatever_comes_after_it() {
+        let begins = Instant::now();
+        // The limits in MiB, each up to a second, asked ten times in each; what is gone by at the end of each.
+        let goes_by = |limits: &[(u64, u64)]| {
+            let (mut seen, mut at) = (Steady::default(), 0);
+            limits.iter().map(|&(room, until)| (10 * std::mem::replace(&mut at, until)..10 * until).map(|t| seen.step(room << 20, begins + Duration::from_millis(100 * t)) >> 20).last().unwrap()).collect::<Vec<_>>()
+        };
+        // Something small comes once a minute, for ten seconds.
+        let wavers = goes_by(&[(7168, 10), (4096, 20), (7168, 70), (7065, 80), (7168, 130), (7065, 140), (7168, 190), (7065, 200), (7168, 250), (7065, 260), (7168, 370), (7168, 390)]);
+        assert_eq!(wavers, [7168, 4096, 4096, 4096, 4096, 7065, 7065, 7065, 7065, 7065, 7065, 7168]);
+        // As deep once more: from then on.
+        assert_eq!(goes_by(&[(7168, 10), (4096, 20), (7168, 110), (4096, 120), (7168, 220), (7168, 240)]), [7168, 4096, 4096, 4096, 4096, 7168]);
+        // Deeper: the same, and the first is not come back to.
+        assert_eq!(goes_by(&[(7168, 10), (6144, 20), (7168, 110), (4096, 120), (7168, 220), (7168, 240)]), [7168, 6144, 6144, 4096, 4096, 7168]);
+        // Less deep just before the first is over: that one counts for its own two minutes.
+        assert_eq!(goes_by(&[(7168, 10), (4096, 20), (7168, 110), (6144, 120), (7168, 130), (7168, 140), (7168, 230), (7168, 250)]), [7168, 4096, 4096, 4096, 4096, 6144, 6144, 7168]);
+        // Less deep than the first and deeper than the second: the second is forgotten, the first is not.
+        assert_eq!(
+            goes_by(&[(7168, 10), (4096, 20), (7168, 50), (6144, 60), (7168, 90), (5120, 100), (7168, 125), (7168, 140), (7168, 205), (7168, 220)]),
+            [7168, 4096, 4096, 4096, 4096, 4096, 4096, 5120, 5120, 7168]
+        );
+        // It sinks by less than a fall at a time: as low as it came, and no longer than the fall counts.
+        assert_eq!(goes_by(&[(7168, 10), (4096, 20), (4050, 30), (4000, 40), (7168, 120), (7168, 140)]), [7168, 4096, 4050, 4000, 4000, 7168]);
+    }
+
+    /// However often it falls, few of the falls are kept: one of all that are as deep, and of those that are each less deep no more than two minutes hold.
+    #[test]
+    fn few_falls_are_kept_however_often_it_falls() {
+        let begins = Instant::now();
+        let most = |depth: &dyn Fn(u64) -> u64| {
+            let mut seen = Steady::default();
+            // Up for two seconds and down for two, for ten minutes.
+            (0..6000).map(|t| {
+                let room = if t / 20 % 2 == 0 { 7168 } else { depth(t / 40) };
+                seen.step(room << 20, begins + Duration::from_millis(100 * t));
+                seen.low.len()
+            }).max()
+        };
+        assert_eq!(most(&|_| 4096), Some(1));
+        assert_eq!(most(&|n| 6000 - n), Some(1), "each deeper than all before it");
+        assert_eq!(most(&|n| 4096 + n), Some(30), "each less deep: those of two minutes");
+    }
+
     /// The player lowers the number and raises it again: that is no limit that fell.
     #[test]
     fn a_number_the_player_changes_is_not_held_low() {
         // (Numbers no card has, so that no test beside this one goes by them.)
         let most = |tib: u64| set_most(Some(tib << 20));
-        let fell = || Some(Steady { steps: [5500 << 20; 3], began: Some(Instant::now()), level: 5500 << 20, low: Some((5500 << 20, Instant::now())) });
+        let fell = || Some(Steady { steps: [5500 << 20; 3], began: Some(Instant::now()), level: 5500 << 20, low: vec![(5500 << 20, Instant::now())] });
         most(2);
         *seen() = fell();
         most(2);
-        assert!(seen().as_ref().is_some_and(|seen| seen.low.is_some()), "the same number changes nothing");
+        assert!(seen().as_ref().is_some_and(|seen| !seen.low.is_empty()), "the same number changes nothing");
         most(1);
-        assert!(seen().as_ref().is_none_or(|seen| seen.low.is_none()), "lowered");
+        assert!(seen().as_ref().is_none_or(|seen| seen.low.is_empty()), "lowered");
         *seen() = fell();
         set_most(None);
-        assert!(seen().as_ref().is_none_or(|seen| seen.low.is_none()), "and taken away");
+        assert!(seen().as_ref().is_none_or(|seen| seen.low.is_empty()), "and taken away");
     }
 
     #[test]

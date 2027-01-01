@@ -49,3 +49,15 @@ test('the one that is chosen stays, wherever the game opens', () => {
     others: ['3840x2160', '2560x1440', '2304x1440', '1920x1080'],
   })
 })
+
+test("a PC's sizes of that shape are offered everywhere, and fill a MacBook's own screen", () => {
+  const all = ['3840x2400', '2560x1600', '2304x1440', '1920x1200', '1920x1080']
+  expect(sizesHere(all, on('last'), [{ ...BESIDE, builtin: undefined, primary: true }])).toEqual({
+    own: [],
+    others: ['3840x2400', '2560x1600', '1920x1200', '1920x1080'],
+  })
+  expect(sizesHere(all, on('last'), [OWN])).toEqual({
+    own: ['2560x1600', '2304x1440', '1920x1200'],
+    others: ['3840x2400', '1920x1080'],
+  })
+})

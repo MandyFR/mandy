@@ -29,7 +29,7 @@ export const DLSS_PRESET = 'dlssPreset'
 /**
  * What choosing PS5 Pro in the launcher sets besides the picture, as settings of the player's: the upscaler at Quality
  * (DLSS with the model the game picks for it, FSR on a card without DLSS), frame generation 2× (DLSS's on an RTX 40 or 50, FSR's on any
- * other card), Reflex Boost on NVIDIA and no frame-rate cap. On a Mac: MetalFX, by DLSS's name, and FSR's.
+ * other card), Reflex Boost on NVIDIA, no frame-rate cap and reflections in full detail. On a Mac: MetalFX, by DLSS's name, and FSR's.
  */
 export function ps5ProWrites(hardware: Card | null | undefined): Values {
   const dlss = hasDlss(hardware)
@@ -40,6 +40,7 @@ export function ps5ProWrites(hardware: Card | null | undefined): Values {
     frame_generation: '2x',
     frame_generator: !mac && isRtx40or50(hardware) ? 'dlss' : 'fsr',
     frame_rate: 'unlimited',
+    full_reflections: 'on',
     ...(dlss && !mac ? { [DLSS_PRESET]: 'default', reflex: 'boost' } : {}),
   }
 }

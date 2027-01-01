@@ -101,8 +101,9 @@ const SPARED: &[(&str, &str, &str)] = &[
 /// (Intel's: a pack of number 6 made while that number was in the making has not the typed counts, and is made again whole. Behind one of number 5 this
 /// changes nothing: that is gone on from as by any other card. The same once more for every card: such a pack may be without the programs behind the
 /// reflections that take no colour of a ray that was not traced, and no later number would name them. The first that fits a card counts.)
+/// (And once more for every card: a pack from when number 7 was in the making may be without a part of what that number changed.)
 const AGAIN: &[(u32, &str, &str)] =
-    &[(3, "amd-64-rdna2", ".1"), (3, "amd-64-later", ".1"), (5, "amd-64-later", ".1"), (6, "intel-", ".2"), (6, "", ".1")];
+    &[(3, "amd-64-rdna2", ".1"), (3, "amd-64-later", ".1"), (5, "amd-64-later", ".1"), (6, "intel-", ".2"), (6, "", ".1"), (7, "", ".1")];
 /// The same for the packed forms beside it (`render/packed.rs`), which are made for whoever wants them and leave the pack as it is.
 const PACKED_IS: u32 = 1;
 /// And for the mesh programs with several lanes in a thread (`render/woven.rs`).
@@ -1115,7 +1116,8 @@ mod tests {
         }
     }
 
-    /// A pack from when number 6 was in the making is not gone on from, on any card. The finished one of number 6 is, and one of number 5, on every card.
+    /// A pack from when its number, 6 or 7, was in the making is not gone on from, on any card. The finished one of number 6 is, and one of number 5,
+    /// on every card.
     #[test]
     fn a_pack_from_when_its_number_was_in_the_making_is_made_again() {
         let at = Scratch::new("making");
@@ -1124,7 +1126,7 @@ mod tests {
             std::fs::write(note(&at.0), format!("1.0 {kind} {number} 6")).unwrap();
             (pack_is_there(&at.0, &made_for("1.0", kind, PACK_IS, "")), earlier(&at.0, "1.0", kind, ""))
         };
-        assert_eq!(["intel-32", "nvidia-32", "amd-64-later"].map(|kind| is(kind, "7")), [(true, None); 3]);
+        assert_eq!(["intel-32", "nvidia-32", "amd-64-later"].map(|kind| [is(kind, "7"), is(kind, "7.1")]), [[(false, None), (true, None)]; 3]);
         for kind in ["intel-32", "intel-32-without-rays", "intel-32-without-barycentrics"] {
             assert_eq!([is(kind, "6"), is(kind, "6.1"), is(kind, "6.2")], [(false, None), (false, None), (false, Some(6))], "{kind}");
             assert_eq!(is(kind, "5"), (false, Some(5)), "{kind}");

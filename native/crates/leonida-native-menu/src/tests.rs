@@ -392,8 +392,8 @@ fn what_waits_for_the_next_start_says_so_until_it_is_taken_back() {
     assert_eq!((menu.all_waiting(), entry(&menu).changed), (0, false));
 }
 
-/// The screen of a MacBook is 16:10 below its camera, and no PC's size fills it: a Mac is offered some that do, up to as wide as its screen. On a screen
-/// beside it, which is wider than that, and on a PC they are not offered; one that stands in the file is shown everywhere.
+/// The screen of a MacBook is 16:10 below its camera: a Mac is offered some sizes made for it beside a PC's of that shape, up to as wide as its screen. On a
+/// screen beside it and on a PC there are a PC's alone; one that stands in the file is shown everywhere.
 #[test]
 fn a_mac_is_offered_pictures_of_its_screens_shape() {
     let _one = one();
@@ -402,15 +402,16 @@ fn a_mac_is_offered_pictures_of_its_screens_shape() {
     let offered = |mac: Mac, settings: &str| -> Vec<String> {
         let at = Folder::new("mac-sizes");
         let (menu, _) = menu_on(&at, settings, mac);
-        let names = menu.choices(size).unwrap().list.into_iter().map(|c| c.name.replace(" \u{d7} ", "x").replace(" \u{b7} MacBook", ""));
+        let names = menu.choices(size).unwrap().list.into_iter().map(|c| c.name.replace(" \u{d7} ", "x").replace(" \u{b7} MacBook", "").replace(" \u{b7} 16:10", ""));
         names.filter(|name| name.split_once('x').and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))).is_some_and(|(w, h)| w * 10 == h * 16)).collect()
     };
-    assert_eq!(offered(Some((3456, 2234)), ""), ["3456x2160", "3024x1890", "2304x1440", "1728x1080"]);
-    assert_eq!(offered(Some((3024, 1964)), ""), ["3024x1890", "2304x1440", "1728x1080"]);
-    assert_eq!(offered(Some((1728, 1117)), ""), ["1728x1080"], "one that is not drawn for in its own pixels");
+    // (The last is wider than the screen: it stands with those that leave bars.)
+    assert_eq!(offered(Some((3456, 2234)), ""), ["3456x2160", "3024x1890", "2560x1600", "2304x1440", "1920x1200", "1728x1080", "1680x1050", "1280x800", "3840x2400"]);
+    assert_eq!(offered(Some((3024, 1964)), "")[..3], ["3024x1890", "2560x1600", "2304x1440"]);
+    assert_eq!(offered(Some((1728, 1117)), "")[..3], ["1728x1080", "1680x1050", "1280x800"], "one that is not drawn for in its own pixels");
     for other in [None, Some((3840, 2160)), Some((5120, 2880)), Some((3440, 1440))] {
-        assert!(offered(other, "").is_empty(), "{other:?}");
-        assert_eq!(offered(other, "resolution = 2304x1440\n"), ["2304x1440"], "{other:?}");
+        assert_eq!(offered(other, ""), ["3840x2400", "2560x1600", "1920x1200", "1680x1050", "1280x800"], "{other:?}");
+        assert_eq!(offered(other, "resolution = 2304x1440\n"), ["3840x2400", "2560x1600", "2304x1440", "1920x1200", "1680x1050", "1280x800"], "{other:?}");
     }
     // What is chosen goes into the file, and to the engine at the next start.
     let at = Folder::new("mac-size");
@@ -418,7 +419,8 @@ fn a_mac_is_offered_pictures_of_its_screens_shape() {
     i18n::set_language(Some("en")); // (The menu took the player's.)
     // They are told from the others, and come before them.
     let names: Vec<_> = menu.choices(size).unwrap().list.into_iter().map(|c| c.name).collect();
-    assert_eq!(names[..5], ["3456 \u{d7} 2160 \u{b7} MacBook", "3024 \u{d7} 1890 \u{b7} MacBook", "2304 \u{d7} 1440 \u{b7} MacBook", "1728 \u{d7} 1080 \u{b7} MacBook", "5120 \u{d7} 2160 \u{b7} Ultrawide"], "{names:?}");
+    assert_eq!(names[..4], ["3456 \u{d7} 2160 \u{b7} MacBook", "3024 \u{d7} 1890 \u{b7} MacBook", "2560 \u{d7} 1600 \u{b7} 16:10", "2304 \u{d7} 1440 \u{b7} MacBook"], "{names:?}");
+    assert_eq!(names[8], "5120 \u{d7} 2160 \u{b7} Ultrawide", "{names:?}");
     let to = names.iter().position(|name| name.starts_with("3024")).unwrap();
     menu.set_to(size, to);
     let [settings, ..] = files(&at);

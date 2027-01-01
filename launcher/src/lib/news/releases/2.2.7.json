@@ -1,0 +1,83 @@
+{
+  "version": "2.2.7",
+  "texts": {
+    "en": {
+      "title": "Lighter fog, more room in crowds",
+      "lead": "Native prepares shaders again at the first start, once only. Let it finish: 3 to 22 minutes in our tests.",
+      "items": [
+        { "name": "Fog", "text": "In Native on an RTX, it takes about a third less of the card’s time, except in thick mist" },
+        { "name": "Crowds", "text": "More room where a full crowd could end the game, and two more checks in games with several players" },
+        { "name": "Shaders", "text": "If preparing them breaks off in Native, it goes on by itself, up to twice" },
+        { "name": "Picture", "text": "In Native, rain leaves fewer small crosses with DLSS models J and K. Street lamps light the road from farther away" },
+        { "name": "PS5 Pro", "text": "Now with Ultra reflections: about 1.3 ms a frame in rain on an RTX 4070 laptop. High takes it back" },
+        { "name": "8 GB cards", "text": "Native asks Windows to hold the card’s memory for the game. A browser or recorder gives way first" },
+        { "name": "Textures", "text": "Native can unpack them ahead of play: about 17 or 152 GB, off until you start it. No FPS gain measured" }
+      ]
+    },
+    "fr": {
+      "title": "Brouillard allégé, place pour la foule",
+      "lead": "Au premier démarrage, le Natif refait des shaders, une fois. Laisse-le finir\u00a0: 3 à 22 min dans nos essais.",
+      "items": [
+        { "name": "Brouillard", "text": "En Natif sur une RTX, il prend environ un tiers de temps en moins à la carte, sauf en brume épaisse" },
+        { "name": "Foule", "text": "Plus de place là où une foule pleine pouvait arrêter le jeu, et deux contrôles de plus à plusieurs" },
+        { "name": "Shaders", "text": "Si leur préparation s’arrête en Natif, elle repart d’elle-même, deux fois au plus" },
+        { "name": "Image", "text": "En Natif, la pluie laisse moins de petites croix avec DLSS J et K. Les lampadaires éclairent la route de plus loin" },
+        { "name": "PS5 Pro", "text": "Reflets maintenant en Ultra\u00a0: environ 1,3 ms par image sous la pluie, sur une RTX 4070 portable. Élevé les remet comme avant" },
+        { "name": "Cartes de 8 Go", "text": "Le Natif demande à Windows de garder la mémoire de la carte pour le jeu. Un navigateur ou un enregistreur cède d’abord" },
+        { "name": "Textures", "text": "Le Natif peut les décompresser à l’avance\u00a0: environ 17 ou 152 Go, si tu le lances. Aucun gain de FPS mesuré" }
+      ]
+    },
+    "de": {
+      "title": "Leichterer Nebel, mehr Platz in Mengen",
+      "lead": "Beim ersten Start erstellt Native Shader neu, einmal. Lass es laufen: 3 bis 22 Min. in unseren Tests.",
+      "items": [
+        { "name": "Nebel", "text": "In Native auf einer RTX braucht er etwa ein Drittel weniger Zeit der Karte, außer wenn er dicht ist" },
+        { "name": "Mengen", "text": "Mehr Platz, wo eine volle Menge das Spiel beenden konnte, und zwei Prüfungen mehr im Spiel zu mehreren" },
+        { "name": "Shader", "text": "Bricht ihre Vorbereitung in Native ab, geht sie von selbst weiter, höchstens zweimal" },
+        { "name": "Bild", "text": "In Native lässt Regen mit DLSS J und K weniger kleine Kreuze zurück. Straßenlaternen beleuchten die Straße von weiter weg" },
+        { "name": "PS5 Pro", "text": "Spiegelungen jetzt Ultra: etwa 1,3 ms pro Bild bei Regen, auf einer RTX 4070 Laptop. Hoch nimmt es zurück" },
+        { "name": "Karten mit 8 GB", "text": "Native bittet Windows, den Kartenspeicher für das Spiel zu halten. Ein Browser oder Rekorder weicht zuerst" },
+        { "name": "Texturen", "text": "Native kann sie vorab entpacken: etwa 17 oder 152 GB, nur wenn du es startest. Kein FPS-Gewinn gemessen" }
+      ]
+    },
+    "es": {
+      "title": "Niebla ligera, más sitio en multitudes",
+      "lead": "En el primer inicio, Native rehace shaders, una sola vez. Déjalo terminar: de 3 a 22 min en nuestras pruebas.",
+      "items": [
+        { "name": "Niebla", "text": "En Native con una RTX, ocupa cerca de un tercio menos de tiempo de la tarjeta, salvo si es espesa" },
+        { "name": "Multitudes", "text": "Más sitio donde una multitud llena podía cerrar el juego, y dos controles más con varios jugadores" },
+        { "name": "Shaders", "text": "Si su preparación se corta en Native, continúa por sí misma, dos veces como máximo" },
+        { "name": "Imagen", "text": "En Native, la lluvia deja menos cruces pequeñas con DLSS J y K. Las farolas iluminan la calle desde más lejos" },
+        { "name": "PS5 Pro", "text": "Reflejos ahora en Ultra: unos 1,3 ms por imagen con lluvia, en una RTX 4070 portátil. Alto los deja como antes" },
+        { "name": "Tarjetas de 8 GB", "text": "Native pide a Windows reservar la memoria de la tarjeta para el juego. Un navegador o un grabador cede primero" },
+        { "name": "Texturas", "text": "Native puede descomprimirlas antes: unos 17 o 152 GB, solo si lo inicias. Sin mejora de FPS medida" }
+      ]
+    },
+    "pt": {
+      "title": "Neblina leve, mais espaço na multidão",
+      "lead": "No primeiro início, o Native refaz shaders, uma única vez. Deixe terminar: 3 a 22 min nos nossos testes.",
+      "items": [
+        { "name": "Neblina", "text": "No Native com uma RTX, usa cerca de um terço a menos do tempo da placa, exceto quando é densa" },
+        { "name": "Multidões", "text": "Mais espaço onde uma multidão cheia podia fechar o jogo, e duas verificações a mais com vários jogadores" },
+        { "name": "Shaders", "text": "Se a preparação for interrompida no Native, ela continua sozinha, no máximo duas vezes" },
+        { "name": "Imagem", "text": "No Native, a chuva deixa menos cruzes pequenas com DLSS J e K. Os postes iluminam a rua de mais longe" },
+        { "name": "PS5 Pro", "text": "Reflexos agora em Ultra: cerca de 1,3 ms por quadro na chuva, em uma RTX 4070 de notebook. Alto desfaz" },
+        { "name": "Placas de 8 GB", "text": "O Native pede ao Windows que reserve a memória da placa para o jogo. Um navegador ou gravador cede primeiro" },
+        { "name": "Texturas", "text": "O Native pode descompactá-las antes: cerca de 17 ou 152 GB, só se você iniciar. Nenhum ganho de FPS medido" }
+      ]
+    },
+    "ru": {
+      "title": "Туман легче, больше места в толпе",
+      "lead": "При первом запуске Native заново готовит шейдеры, один раз. Дождитесь конца: 3–22 мин в наших тестах.",
+      "items": [
+        { "name": "Туман", "text": "В Native на RTX он занимает примерно на треть меньше времени видеокарты, кроме густого тумана" },
+        { "name": "Толпа", "text": "Больше места там, где полная толпа могла закрыть игру, и ещё две проверки в игре вместе" },
+        { "name": "Шейдеры", "text": "Если их подготовка в Native прервётся, она продолжится сама, не больше двух раз" },
+        { "name": "Изображение", "text": "В Native дождь оставляет меньше мелких крестиков с DLSS J и K. Фонари светят на дорогу и издалека" },
+        { "name": "PS5 Pro", "text": "Отражения теперь «Ультра»: около 1,3 мс на кадр в дождь, на ноутбуке с RTX 4070. «Высокое» вернёт как было" },
+        { "name": "Карты с 8 ГБ", "text": "Native просит Windows держать память видеокарты для игры. Браузер или запись экрана уступают первыми" },
+        { "name": "Текстуры", "text": "Native может распаковать их заранее: около 17 или 152 ГБ, только если запустите. Прироста FPS не измерено" }
+      ]
+    }
+  }
+}

@@ -35,15 +35,20 @@ export const QUICK_ROWS: LayoutRow[] = QUICK_IDS.map((id) => {
 /** The sizes the backend accepts (settings.rs), for when the definitions are not there. */
 const RESOLUTIONS = [
   '5120x2160',
+  '3840x2400',
   '3840x2160',
   '5120x1440',
   '3840x1600',
   '3440x1440',
   '3840x1080',
+  '2560x1600',
   '2560x1440',
   '2560x1080',
+  '1920x1200',
   '1920x1080',
+  '1680x1050',
   '1664x936',
+  '1280x800',
   '1280x720',
 ]
 

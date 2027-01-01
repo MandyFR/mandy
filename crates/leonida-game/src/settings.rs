@@ -373,18 +373,21 @@ pub fn title_lists(width: u32, height: u32) -> bool {
     TITLE_SIZES.contains(&(width, height))
 }
 
-/// Whether a size is one for the screen of a MacBook, which is 16:10 below its
-/// camera: no other size of the list has that shape. (They are in it with the
-/// feature `mac-sizes` and in a program for macOS alone.)
+/// The sizes made for the screens of MacBooks, which are 16:10 below their
+/// camera. (They are in the list with the feature `mac-sizes` and in a program
+/// for macOS alone.)
+const MACBOOKS: [(u32, u32); 4] = [(3456, 2160), (3024, 1890), (2304, 1440), (1728, 1080)];
+
+/// Whether a size is one of those: PCs are not offered it.
 pub fn for_macs(width: u32, height: u32) -> bool {
-    width * 10 == height * 16
+    MACBOOKS.contains(&(width, height))
 }
 
-/// Whether such a size suits a Mac's screen of `screen` pixels. The Mac's own
+/// Whether a size suits a Mac's screen of `screen` pixels: any that is 16:10. The Mac's own
 /// is no wider than 16:10, with or without a camera in its upper edge; one
 /// beside it is wider, and the other sizes are for that.
 pub fn suits_a_macs_own_screen((width, height): (u32, u32), screen: (u32, u32)) -> bool {
-    for_macs(width, height) && screen.0 * 10 <= screen.1 * 16 && width <= screen.0
+    width * 10 == height * 16 && screen.0 * 10 <= screen.1 * 16 && width <= screen.0
 }
 
 /// The size for a Mac's own screen of `screen` pixels where none is chosen:
@@ -753,14 +756,16 @@ pub const PICTURE_PRESET: &str = "picture_preset";
 /// The values are another project's preset of that name, all of them but one
 /// (docs/credits.md): `volumetrics_raymarch_resolution_unclamped`, on there,
 /// is left at the console's off, for sunlit fog and exhaust turned to noise
-/// in motion with the preset (issue 3850; not reproduced here). They are not
+/// in motion with the preset (issue 3850; not reproduced here). The sun's
+/// ray-traced shadows, the reflections and the textures of people are above
+/// that preset since 2.2.7, as others have them now. They are not
 /// read from a PS5 Pro nor from the title's data. Each takes the place of the
 /// title's own, a higher one too
 /// (`leonida_hle::settings::applying`): the Series X has 4 (its Custom level)
 /// for water and volumetrics, and asynchronous compute on.
 ///
 /// What that preset sets outside the title's settings (the upscaler, frame
-/// generation, Reflex, the frame rate) the launcher writes when it is chosen
+/// generation, Reflex, the frame rate) and the reflections in full detail the launcher writes when it is chosen
 /// there, as settings of the player's (`launcher/src/lib/settings/profile.ts`).
 pub const PS5_PRO: &[(&str, &str)] = &[
     // Never checked in a run on this layer: this line alone takes it out.
@@ -776,11 +781,11 @@ pub const PS5_PRO: &[(&str, &str)] = &[
     // Reported to break the picture above the console's 0.
     ("directional_screen_space_shadow_quality", "2"),
     ("bvh_quality", "ultra"),
-    ("rt_directional_shadows", "low"),
+    ("rt_directional_shadows", "high"),
     ("rt_dynamic_shadows", "on"),
     ("rt_lod_light_shadows", "on"),
     ("global_illumination_quality", "high"),
-    ("reflection_quality", "high"),
+    ("reflection_quality", "ultra"),
     ("mirror_quality", "high"),
     ("lighting_quality", "high"),
     ("volumetrics_quality", "medium"),
@@ -805,8 +810,8 @@ pub const PS5_PRO: &[(&str, &str)] = &[
     // (No reader of it was found in the title.)
     ("texture_quality", "high"),
     ("texture_streaming_quality", "medium"),
-    ("people_texture_limit", "high"),
-    ("people_props_texture_limit", "high"),
+    ("people_texture_limit", "ultra"),
+    ("people_props_texture_limit", "ultra"),
     ("vehicle_texture_limit", "ultra"),
     ("vehicle_hd_count", "2"),
     ("weapon_texture_limit", "medium"),
@@ -929,6 +934,7 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
             c("5120x2160", size(5120, 2160)),
+            c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
             #[cfg(any(feature = "mac-sizes", target_os = "macos"))]
             c("3456x2160", size(3456, 2160)),
@@ -938,14 +944,18 @@ pub const SETTINGS: &[Setting] = &[
             c("3024x1890", size(3024, 1890)),
             c("3440x1440", size(3440, 1440)),
             c("3840x1080", size(3840, 1080)),
+            c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
             #[cfg(any(feature = "mac-sizes", target_os = "macos"))]
             c("2304x1440", size(2304, 1440)),
             c("2560x1080", size(2560, 1080)),
+            c("1920x1200", size(1920, 1200)),
             c("1920x1080", size(1920, 1080)),
             #[cfg(any(feature = "mac-sizes", target_os = "macos"))]
             c("1728x1080", size(1728, 1080)),
+            c("1680x1050", size(1680, 1050)),
             c("1664x936", size(1664, 936)),
+            c("1280x800", size(1280, 800)),
             c("1280x720", size(1280, 720)),
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
@@ -1953,7 +1963,7 @@ mod auto_output_tests {
     }
 
     #[test]
-    fn every_size_offered_is_the_titles_or_a_wide_one() {
+    fn every_size_offered_is_the_titles_a_wide_or_a_16_10_one() {
         use super::{SETTINGS, TITLE_SIZES, listed_within, size_of, title_lists};
         let choices = SETTINGS.iter().find(|s| s.key == "resolution").unwrap().choices;
         let sizes: Vec<(u32, u32)> = choices.iter().map(|c| size_of(c.value)).collect();
@@ -1961,11 +1971,13 @@ mod auto_output_tests {
         assert!(TITLE_SIZES.iter().all(|s| sizes.contains(s)));
         for (c, (w, h)) in choices.iter().zip(sizes) {
             assert_eq!(c.text, format!("{w}x{h}"));
-            assert!(title_lists(w, h) || w * 9 > h * 16 || super::for_macs(w, h), "{}", c.text);
+            // (16:10: the native engine's, a MacBook's own among them; this one gives the title the largest of its own that fits, between bars.)
+            assert!(title_lists(w, h) || w * 9 > h * 16 || w * 10 == h * 16, "{}", c.text);
             assert!(title_lists(listed_within(w, h).0, listed_within(w, h).1));
         }
         assert_eq!(listed_within(3440, 1440), (2560, 1440));
         assert_eq!(listed_within(2560, 1080), (1920, 1080));
+        assert_eq!([(3840, 2400), (2560, 1600), (1920, 1200), (1280, 800)].map(|(w, h)| listed_within(w, h)), [(3840, 2160), (2560, 1440), (1920, 1080), (1280, 720)]);
         assert_eq!(listed_within(640, 480), (1280, 720));
     }
 

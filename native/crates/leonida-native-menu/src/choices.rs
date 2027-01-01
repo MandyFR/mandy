@@ -83,7 +83,7 @@ pub(crate) fn name_of(def: &Setting, i: usize) -> String {
     match def.target {
         Target::OutputSize { .. } => {
             let (width, height) = size_of(c.value);
-            format!("{}{}", size_name(c.text, c.value), if for_macs(width, height) { " \u{b7} MacBook" } else { "" })
+            if for_macs(width, height) { format!("{} \u{b7} MacBook", c.text.replacen('x', " \u{d7} ", 1)) } else { size_name(c.text, c.value) }
         }
         Target::Color(Color::Warmth) if c.value > 0.0 => format!("+{}", percent(c.value)),
         Target::FirstPersonFov | Target::FrameWarpReach => figure(format!("{}\u{b0}", c.text)),
@@ -108,8 +108,8 @@ fn most(def: &Setting) -> Option<f64> {
 /// The screen of the Mac the game is on, where its size is known; none: it is on no Mac.
 type Mac = Option<Option<(u32, u32)>>;
 
-/// The values of an option which has `pick`, and `default` when nothing is chosen (none: not known). A size for Macs' own screens is offered on one alone, before
-/// the others, which leave black bars there, and what a Mac has not is left out; one that is chosen is shown everywhere.
+/// The values of an option which has `pick`, and `default` when nothing is chosen (none: not known). A size for MacBooks is offered on a Mac's own screen alone. What
+/// fills that stands before the others, which leave black bars there, and what a Mac has not is left out; one that is chosen is shown everywhere.
 pub(crate) fn of_option(def: &'static Setting, pick: Option<usize>, default: Option<f64>, mac: Mac) -> Choices {
     let offered = most(def).map_or(def.choices.len(), |most| def.choices.iter().take_while(|c| c.value <= most).count());
     let all = &def.choices[..offered];
