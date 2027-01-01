@@ -122,7 +122,7 @@ impl Far {
         };
         // SAFETY: the caller's list; memory of ours for all of it.
         unsafe { list.BuildRaytracingAccelerationStructure(&desc, None) };
-        barrier(list);
+        barrier_at_builds(list, BETWEEN);
     }
 }
 
