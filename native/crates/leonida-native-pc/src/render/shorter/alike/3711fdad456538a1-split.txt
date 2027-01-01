@@ -1,0 +1,104 @@
+# Two textured layers with detail normals and an overlay. Where their pictures are clear (seven texels of eight), the pixels
+# leave the branch of a layer out: most quads along those places take it with some of their pixels alone. Every level of a picture has other noise, so a read at
+# another level is another colour. The detail is left out here: the title makes its coordinates in the branch, so the level of a split quad comes from what the
+# others had in that place, and the shorter program takes the one its own coordinates ask for.
+rounds 16
+again 8
+target 256 256
+front surface
+rounded 2                    # the roots of the mirrored colour: another last bit on cards that round them otherwise
+# The material: anything first, then what has to be one of a few things.
+b128 f 0.1 0.9
+b128 @5 one 1.0 0.0          # which pair of coordinates the first layer takes, and the second, and the weights
+b128 @18 one 1.0 0.0
+b128 @29 one 1.0 0.0
+b128 @14 one 3.0 7.0         # the layers' kinds
+b128 @28 one 2.0 5.0
+b128 @20 = 1.3 0.7 0.2 0.6   # how the second pair is laid
+b128 @37 one 0.0 1.0 0.4
+b128 @41 one 0.0 0.5
+b128 @54 one 0.0 0.5
+b128 @69 one 0.0 1.0         # whether the second layer goes by its own picture
+b128 @70 one 0.0 1.0
+b128 @86 = 24.0             # no detail on the first layer, and none on the second
+b128 @87 = 24.0
+b128 @89 one 0.0 2.0 5.0 -1.0
+b128 @90 one 0.0 0.0 1.0
+b128 @91 one 0.0 30.0
+b128 @106 = 24.0
+b128 @107 = 24.0
+b128 @109 one 1.0 6.0 -1.0
+b128 @110 one 0.0 0.0 1.0
+b128 @111 one 0.0 75.0
+b129 f -1 1
+# Weather, frame, instance, jitter.
+t128 f 0 1
+t128 @134 = 0.01
+t128 @137 = 0x3c003800
+t128 @126 = 0x34000000
+t129 f 0 1
+t129 @76 = 0.7 1.3 0.2 3.0 0.3 0.5
+t129 @380 u 0 63
+t129 @432 = 0.1 0.8
+t130 f 0 1
+t130 @3 u 0 0xfff
+t130 @5 u 0 3
+t131 f -0.4 0.4
+# The pictures by their numbers: the first layer's, nothing, the second's marks, the detail; the second's, its data, the first's normal, its data; the overlay, the
+# first's marks, the second's normal, the weights.
+s0 u 0 0
+s0 @0 = 200 0 201 202 203 204 205 206 207 208 209 210
+s1 f 0 1
+s2 u 0 0xffffffff
+s3 one 0 1 2 0xffffffff
+s4 u 0 0
+s4 @3+12 u 0 0x0003ffff
+s4 @4+12 u 0 3
+s5 f 0 1
+s6 f 0 1
+kind h200 2D
+mips h200 7
+half h200
+h200 f 0 1
+h200 @3+4 one 0.0 0.0 0.0 0.0 0.0 0.0 0.0 1.0
+kind h201 2D
+mips h201 7
+half h201
+h201 f 0 1
+kind h202 2DA
+mips h202 6
+half h202
+h202 f 0 1
+kind h203 2D
+mips h203 7
+half h203
+h203 f 0 1
+h203 @3+4 one 0.0 0.0 0.0 0.0 0.0 0.0 0.0 1.0
+kind h204 2D
+mips h204 7
+half h204
+h204 f 0 1
+kind h205 2D
+mips h205 7
+half h205
+h205 f 0 1
+kind h206 2D
+mips h206 7
+half h206
+h206 f 0 1
+kind h207 2D
+mips h207 7
+half h207
+h207 f 0 1
+kind h208 2D
+mips h208 7
+half h208
+h208 f 0 1
+kind h209 2D
+mips h209 7
+half h209
+h209 f 0 1
+kind h210 2D
+mips h210 7
+half h210
+h210 f 0 1

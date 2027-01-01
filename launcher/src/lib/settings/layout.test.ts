@@ -198,7 +198,12 @@ describe('the rows', () => {
     const driver = SETTINGS_LAYOUT.paths.find((section) => section.id === 'driver')!.rows
     // Before them: how much of what the game keeps on the disk is unpacked textures.
     expect(driver[0]!.source).toEqual({ kind: 'launch', key: 'dstorageCacheGb' })
-    expect(driver.slice(1).map((r) => [r.id, r.source, r.control])).toEqual([
+    // And which of them are made ready before anybody plays.
+    expect(driver[1]!.source).toEqual({ kind: 'launch', key: 'texturesAhead' })
+    expect(driver[1]!.options!.map((o) => o.value)).toEqual(
+      LAUNCH_FIELDS.find((f) => f.key === 'texturesAhead')!.choices,
+    )
+    expect(driver.slice(2).map((r) => [r.id, r.source, r.control])).toEqual([
       ['nvProfile', { kind: 'action', key: 'nvProfile' }, 'button'],
       ['clearCache', { kind: 'action', key: 'clearCache' }, 'button'],
     ])

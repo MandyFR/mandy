@@ -288,8 +288,9 @@ fn table_of(title: &Title) -> Option<RvaTable> {
     let table = RvaTable::leonida_embedded();
     let there = |at: u64| -> Option<[u8; 5]> {
         let at = usize::try_from(at).ok().filter(|at| at + 5 <= title.size)?;
+        // (A repair of ours may have made this very call go to itself first: the title's own bytes count.)
         // SAFETY: five bytes inside the title's mapped image.
-        Some(unsafe { ((title.base + at) as *const [u8; 5]).read_unaligned() })
+        leonida_loader::call_before(title.base + at).or_else(|| Some(unsafe { ((title.base + at) as *const [u8; 5]).read_unaligned() }))
     };
     (title.known && table.loaded && table.leonida_matches(there)).then_some(table)
 }
@@ -1416,6 +1417,42 @@ mod tests {
         assert!(table_of(&title(&image, true)).is_some_and(|t| t.cash_pocket_slot != 0 && t.currency_cash_hash != 0));
         assert!(table_of(&title(&image, false)).is_none() && table_of(&title(&image[..site], true)).is_none());
         assert!(!attached() && !hook::is_installed() && hook::leonida_attached().is_none());
+    }
+
+    /// The call the title is known by may go to a hook of ours by then (the distant street lamps' does): it is still this title. One that somebody else
+    /// changed is not.
+    #[test]
+    fn the_title_is_known_where_a_repair_has_taken_the_call() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        extern "system" fn ours() {}
+        let table = RvaTable::leonida_embedded();
+        let (site, target) = (table.main_tick_callsite as usize, table.main_tick_orig_target as i64);
+        let size = site + 5;
+        // SAFETY: new memory, written within its size; nothing runs in it.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
+            assert!(!base.is_null());
+            let title = Title {
+                base: base as usize,
+                size,
+                known: true,
+                gets_into: || None,
+                gets_out: || false,
+                lamps: |_| None,
+                set_lamps: |_, _| {},
+                hook: Box::new(|| panic!("hooked")),
+            };
+            let at = base.add(site).cast::<[u8; 5]>();
+            let mut call = [0xE8u8; 5];
+            call[1..].copy_from_slice(&((target - site as i64 - 5) as i32).to_le_bytes());
+            at.write_unaligned([0xE8, 1, 0, 0, 0]);
+            assert!(table_of(&title).is_none(), "another call");
+            at.write_unaligned(call);
+            leonida_loader::call_site(at as usize, &call, ours as *const () as usize).expect("ours");
+            assert_ne!(at.read_unaligned(), call, "it goes to ours now");
+            assert!(table_of(&title).is_some(), "and the title is known as before");
+            VirtualFree(base.cast(), 0, MEM_RELEASE);
+        }
     }
 
     /// This process's sockets, as Windows lists them: UDP, and TCP in any state.

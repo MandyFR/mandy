@@ -119,7 +119,7 @@ fn short_of_room(
     })
 }
 
-fn drive_of(path: &Path) -> String {
+pub(crate) fn drive_of(path: &Path) -> String {
     match path.components().next() {
         Some(Component::Prefix(prefix)) => prefix.as_os_str().to_string_lossy().trim_start_matches(r"\\?\").to_owned(),
         _ => path.display().to_string(),

@@ -156,7 +156,7 @@ pub(crate) fn memory() -> Option<[u64; 3]> {
         (GlobalMemoryStatusEx(&mut m) != 0).then_some([
             m.ullTotalPhys,
             m.ullAvailPhys,
-            m.ullAvailPageFile,
+            m.ullAvailPageFile + crate::page_file::held(),
         ])
     }
 }

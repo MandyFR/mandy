@@ -252,6 +252,7 @@ fn set_up() -> Result<Option<usize>, String> {
         unsafe { benchmark.title_mapped(base, image.info().size_of_image as usize, &at.game.join(title::PROGRAM)) }?;
     }
     system::file_reads::look();
+    crate::render::page_file::grow_ahead();
     tracing::info!("everything is in place; the game begins");
     leonida_native_core::logging::write_behind();
     // (Only with `LEONIDA_NATIVE_STACKS`.)

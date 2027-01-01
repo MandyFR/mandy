@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::ErrorKind;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use leonida_native_formats::bcpack::{self, Tables};
@@ -16,7 +16,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::files::File;
-use super::store::{Key, Store};
+use super::store::{Key, STREAM, Store};
 use crate::render::{Landing, landed, landing};
 
 #[path = "../../../../../crates/leonida-hle/src/modules/dstorage/paint.rs"]
@@ -59,6 +59,25 @@ impl Read {
         let fits = !matches!(self.packing, Packing::Blocks(_)) && self.stored > 0 && self.bytes > 0 && self.to != 0;
         fits.then(|| (file, at, at + u64::from(self.stored)))
     }
+}
+
+/// How the files of textures end.
+pub(super) const TEXTURES: &str = ".ttpf";
+
+/// `LEONIDA_NATIVE_DSTORAGE_KEEP=all`: whatever play unpacks of the files of textures is kept, for trials.
+fn keeps_all() -> bool {
+    static ALL: LazyLock<bool> = LazyLock::new(|| std::env::var("LEONIDA_NATIVE_DSTORAGE_KEEP").is_ok_and(|said| said.trim() == "all"));
+    *ALL
+}
+
+/// Unpacks a stream of zlib's, and says how many bytes it had.
+pub(super) fn stream(unpacker: &mut Option<leonida_native_deflate::Decompressor>, packed: &[u8], out: &mut [u8]) -> Result<usize, String> {
+    if unpacker.is_none() {
+        *unpacker = leonida_native_deflate::Decompressor::new();
+    }
+    let n = unpacker.as_mut().ok_or("no memory to unpack it")?.zlib(packed, out).map_err(|e| format!("a packed stream: {e:?}"))?;
+    paint::correct(packed.len(), &mut out[..n]);
+    Ok(n)
 }
 
 /// How many reads somebody waits for are still on their way.
@@ -438,7 +457,7 @@ impl Reads {
                     let wakes = if helps { &self.help } else { &self.more };
                     lanes = wakes.wait(lanes).unwrap_or_else(|e| e.into_inner());
                 };
-                let behind = if lanes.waiting() > self.enough { lanes.behind(lane, &next.read) } else { Vec::new() };
+                let behind = if lanes.waiting() > self.enough && !self.is_kept(&next.read) { lanes.behind(lane, &next.read) } else { Vec::new() };
                 (lane, next, behind, lanes.spare())
             };
             if !helps {
@@ -567,6 +586,22 @@ impl Reads {
         })
     }
 
+    /// What it is kept under once unpacked, where that is done: a texture the console's way, and one of zlib's if any of those are there.
+    fn key<'a>(&'a self, read: &Read) -> Option<(&'a Store, Key, &'static File)> {
+        let (Source::File(file, at), Some(store)) = (read.from, &self.store) else { return None };
+        let format = match read.packing {
+            Packing::Blocks(format) => format,
+            Packing::Stream if (store.has_streams() || keeps_all()) && file.name.ends_with(TEXTURES) => STREAM,
+            _ => return None,
+        };
+        Some((store, Key::new(file, at, read.stored, read.bytes, format), file))
+    }
+
+    /// Whether it is there unpacked: then it is read by itself, and not with what is packed beside it.
+    fn is_kept(&self, read: &Read) -> bool {
+        read.packing == Packing::Stream && self.key(read).is_some_and(|(store, key, _)| keeps_all() || store.has(&key))
+    }
+
     /// Fills `out` from its beginning on, and says how far.
     fn unpacked(&self, read: &Read, out: &mut [u8], room: &mut Room) -> Result<usize, Wrong> {
         let stored = read.stored as usize;
@@ -576,20 +611,16 @@ impl Reads {
             return Ok(stored);
         }
         let Room { packed, other, unpacker, unpacks_at, .. } = room;
-        let key = match (read.packing, read.from, &self.store) {
-            (Packing::Blocks(format), Source::File(file, at), Some(store)) => {
-                let key = Key::new(file, at, read.stored, read.bytes, format);
-                let began = Instant::now();
-                let n = store.get(&key, &file.name, out, other);
-                self.counts.reading.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-                if let Some(n) = n {
-                    self.counts.kept.fetch_add(1, Relaxed);
-                    return Ok(n);
-                }
-                Some((store, key, file))
+        let key = self.key(read);
+        if let Some((store, key, file)) = &key {
+            let began = Instant::now();
+            let n = store.get(key, &file.name, out, other);
+            self.counts.reading.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            if let Some(n) = n {
+                self.counts.kept.fetch_add(1, Relaxed);
+                return Ok(n);
             }
-            _ => None,
-        };
+        }
         let packed = match read.from {
             // SAFETY: the engine's memory, which has as many bytes until the read has landed, or what `do_it` was given.
             Source::Memory(at) => unsafe { std::slice::from_raw_parts(at as *const u8, stored) },
@@ -608,19 +639,15 @@ impl Reads {
                 let tables = self.tables.as_ref().ok_or("there are no tables for it")?;
                 bcpack::decode(format, packed, out, tables).map(|()| out.len()).map_err(|e| format!("a packed texture: {e:?}"))
             }
-            _ => {
-                if unpacker.is_none() {
-                    *unpacker = leonida_native_deflate::Decompressor::new();
-                }
-                unpacker.as_mut().ok_or("no memory to unpack it")?.zlib(packed, out).map_err(|e| format!("a packed stream: {e:?}")).inspect(|&n| paint::correct(stored, &mut out[..n]))
-            }
+            _ => stream(unpacker, packed, out),
         };
         if unpacks_at.is_some() {
             stand(READS_AT);
         }
         let n = n?;
         self.counts.unpacking.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-        if let Some((store, key, file)) = key {
+        // (Streams are many and small: play keeps none by itself.)
+        if let Some((store, key, file)) = key.filter(|_| read.packing != Packing::Stream || keeps_all()) {
             store.keep(key, &file.name, &out[..n]);
         }
         Ok(n)

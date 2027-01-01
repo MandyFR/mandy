@@ -153,6 +153,7 @@ pub(crate) fn device_made(device: &ID3D12Device) {
         tracing::info!(card = ?card, as_on = ?asked, "host device: NVIDIA generation");
     }
     BLACKWELL.store(card == Some(Generation::Blackwell), std::sync::atomic::Ordering::Relaxed);
+    crate::shells::card_is(card == Some(Generation::Blackwell));
     apply(asked.or(card));
     // Always, and as the translator has them, not as the variables say: a process started by another has the variables of
     // that one, and sets nothing.
@@ -177,6 +178,7 @@ fn tables_line(generation: Option<Generation>, root_tables: bool, packed_shifts:
 /// whether it names one.
 pub fn as_on() -> bool {
     let generation = asked();
+    crate::shells::card_is(generation == Some(Generation::Blackwell));
     apply(generation);
     generation.is_some()
 }
@@ -285,6 +287,17 @@ mod tests {
         assert_eq!(of(Some(Generation::Ampere), &[]).len(), 3);
         let by_hand = [("LEONIDA_ROOT_TABLES", "1"), ("LEONIDA_PACKED_SHIFTS", "")];
         assert_eq!(of(Some(Generation::Ampere), &by_hand), [("LEONIDA_PACKED_SHIFTS", "0"), ("LEONIDA_NAMED_CONSTANTS", "0")]);
+    }
+
+    /// The game's own way: where the device is made the card is told of before anything is set or asked, and once.
+    #[test]
+    fn the_shells_are_settled_where_the_device_is_made() {
+        let text = include_str!("by_generation.rs").replace("\r\n", "\n");
+        let body = text.split_once("pub(crate) fn device_made(").expect("the function").1.split_once("\n}\n").expect("its end").0;
+        let at = |what: &str| body.find(what).unwrap_or_else(|| panic!("`{what}`"));
+        let told = "crate::shells::card_is(card == Some(Generation::Blackwell));";
+        assert_eq!(body.matches("shells::card_is(").count(), 1);
+        assert!(at("BLACKWELL.store(") < at(told) && at(told) < at("apply(") && at(told) < at("leonida_shader::"));
     }
 
     /// What is in the table is read late enough, and the generations most players have keep their translations.

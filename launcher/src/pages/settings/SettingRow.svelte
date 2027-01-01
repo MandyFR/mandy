@@ -54,6 +54,7 @@
   import PlaytimeButton from './PlaytimeButton.svelte'
   import Row from './Row.svelte'
   import ShortcutsButton from './ShortcutsButton.svelte'
+  import TexturesAhead from './TexturesAhead.svelte'
   import { useTouch } from './saveContext'
   import ThemeSwatches from './ThemeSwatches.svelte'
   import { messageOf } from '../../lib/util'
@@ -193,6 +194,9 @@
         label: kept ? t('settings.f1.default_kept', { default: named(option), value: named(kept) }) : named(option),
       }
     })
+    if (row.keptOptionUnit && typeof current.value === 'number' && !own.some((option) => option.value === text)) {
+      own.push({ value: text, label: `${text} ${t(row.keptOptionUnit)}` })
+    }
     if (row.id !== 'gameDisplay') return own
     return [...own, ...displayChoices(ctx.config.launch, stores.displays.current)]
   })
@@ -450,6 +454,7 @@
     {/if}
   {/if}
   {#snippet foot()}
+    {#if row.id === 'texturesAhead'}<TexturesAhead />{/if}
     {#if row.id === 'givenZip' && !stores.knowsPlaces}
       <p class="note">{t('update.error.no_places')}</p>
     {/if}

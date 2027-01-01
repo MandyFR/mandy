@@ -52,6 +52,8 @@ const REACH: usize = 0x6000_0000;
 
 /// Our pages and how much of each is used.
 static PAGES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+/// The calls that go to a hook now ([`call_site`]), and the bytes each had before.
+static CALLS: Mutex<Vec<(usize, [u8; 5])>> = Mutex::new(Vec::new());
 
 #[derive(Debug, thiserror::Error)]
 pub enum DetourError {
@@ -298,7 +300,16 @@ pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(),
     let mut new = [0xE8u8; 5];
     new[1..].copy_from_slice(&to.to_le_bytes());
     // SAFETY: as this function's contract.
-    unsafe { patch(target, old, &new) }
+    unsafe { patch(target, old, &new) }?;
+    CALLS.lock().unwrap_or_else(|e| e.into_inner()).push((target, *old));
+    Ok(())
+}
+
+/// The bytes the title has at `target`, where [`call_site`] made that call go to a hook: for who tells a title by its code. None: no such call was changed.
+pub fn call_before(target: usize) -> Option<[u8; 5]> {
+    let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+    // (The first: a call that was changed twice had the title's bytes then.)
+    calls.iter().find(|(at, _)| *at == target).map(|(_, bytes)| *bytes)
 }
 
 /// [`call_site`] for a direct jump (`E9`), as a function ends in another's

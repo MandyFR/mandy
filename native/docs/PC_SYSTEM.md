@@ -106,7 +106,7 @@ instruction each that reads a number of ours. It has not been measured in the ga
 | `threads` | eight recording threads instead of five |
 | `jobs` | workers look a moment longer for the next job before they sleep (below) |
 | `job_share` | every job counts for a whole worker when the engine wakes them (`LEONIDA_NATIVE_JOB_SHARE=0`: as the engine has it) |
-| `waits` | only when asked for: where a frame waits, and a main thread that looks before it sleeps (`LEONIDA_NATIVE_WAITS=1`, `LEONIDA_NATIVE_WAIT_LOOK`) |
+| `waits` | where the main thread waits long, for a long frame's line (`LEONIDA_NATIVE_WAIT_PLACES=0`: not); a main thread that looks before it sleeps (`LEONIDA_NATIVE_WAIT_LOOK`); only when asked for, where every frame waits (`LEONIDA_NATIVE_WAITS=1`) |
 | `ranges`, `tables` | two races between recording threads that a PC's speed brings out |
 | `textures` | streaming of textures names files and levels instead of memory |
 | `small` | the upscaler there is only on the console; a limit on how far the camera turns in a frame; how far reflected light reaches at the finest quality; the limit on how far apart the light's probes are, which the engine overwrote (after "ultra" every other quality was dark, dotted and slow); probes twice as far apart at "ultra" in pictures so large that a ray's 16 bits cannot name them all (above 2560x1440 the lower part had no light but that of lamps); the dark edges when aiming |
@@ -332,6 +332,14 @@ never asked for.
   nought. Whoever waits goes on. If they make no sense or the file ends before them, and it is one of the game's archives, the player is told once which
   file is damaged (40 seconds over the picture): the engine may wait for what was in it for good, and only show black.
 - **A read into a texture** goes to the renderer's memory for it (`render::landing`), which hears when it is there (`render::landed`).
+
+### Textures unpacked before play
+
+`leonida-native textures <the game's exe> <GB at the most> [<part of a file's name>]` fills the store below before anybody plays (`system/prepare.rs`). The textures
+lie in 57 files of their own beside the archives (`data/ttdb` and the packs', `.ttpf`, 57.9 GiB), each with a table of its blocks at the beginning, and
+the engine reads such a block whole or not at all: so a block of the table is a read of play's. Of 17,753 textures that a game had kept, 17,752 are found there, with the
+same place and lengths. The 108,605 packed the console's own way are 15.6 GiB unpacked, and only those are done, as only those are kept; the 918,223 others are zlib's and
+would be 125.5 GiB more. No archive is opened. Two threads are left to others; whoever ends it goes on there the next time. With `MANDY_LAUNCHER=1` it says how far it is.
 
 ### Textures kept unpacked
 

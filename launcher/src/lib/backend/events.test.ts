@@ -24,10 +24,11 @@ const table = [
   ['onPlaytimeChanged', 'playtime-changed'],
   ['onSelfInstallProgress', 'selfinstall-progress'],
   ['onPcFixProgress', 'pcfix-progress'],
+  ['onTexturesAhead', 'textures-progress'],
 ] as const
 
 describe('events', () => {
-  test('the ten names', () => {
+  test('the eleven names', () => {
     expect([...EVENT_NAMES].sort()).toEqual(table.map((r) => r[1]).sort())
   })
 

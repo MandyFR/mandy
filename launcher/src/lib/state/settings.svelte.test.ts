@@ -14,6 +14,7 @@ const launch: LaunchOptions = {
   dlssPreset: 'default',
   subrenderWorkers: 8,
   dstorageCacheGb: null,
+  texturesAhead: 'no',
   useMfgUnlocker: false,
   mfgUnlocker: '',
   displayMode: 'default',
@@ -268,6 +269,7 @@ describe('setGraphicsPreset', () => {
     frame_generation: '2x',
     frame_generator: 'dlss',
     frame_rate: 'unlimited',
+    full_reflections: 'on',
     reflex: 'boost',
     picture_preset: 'ps5-pro',
   }
@@ -955,9 +957,11 @@ describe('resetTab', () => {
 
 describe('resetAll', () => {
   const start = async () => {
+    // (One no row shows, which the Advanced tab lists because the game has it.)
+    const { definitions } = boot()
     const { store, commands } = setup(
       {},
-      {},
+      { definitions: [...definitions, { ...definitions[1]!, key: 'full_reflections' }] },
       { frame_rate: '60', upscaler: 'dlss', texture_quality: 'high', 'menu_style.skip_intro': '1' },
     )
     await store.loadValues()

@@ -45,19 +45,31 @@ pub struct Card {
     pub lanes: u32,
     /// It traces rays out of ordinary programs (DXR 1.1). Else no program for it does: every ray hits nothing.
     pub rays: bool,
+    /// It has barycentrics (`emit::set_host_barycentrics`): Intel's Arc A series has none.
+    pub barycentrics: bool,
 }
 
 /// The end of the word for a card without rays.
 const NO_RAYS: &str = "-without-rays";
+/// And before that for one without barycentrics.
+const NO_BARYCENTRICS: &str = "-without-barycentrics";
 /// What stands behind the lanes of AMD's, by [`Card::rdna2`]. (Programs made before there were two kinds had nothing there: they are made again.)
 const RDNA2: &str = "-rdna2";
 /// (RX 7000 cards were `-later` until there was care for them alone, and are made again; the others of that kind keep what they have.)
 const RDNA3: &str = "-rdna3";
 const LATER: &str = "-later";
 
-/// Whether AMD's card with this number is of the RX 6000 kind, those inside a processor among them. (0x73f0 lies between them and is a later one.)
+/// Whether AMD's card with this number is of the RX 6000 kind, those inside a processor among them. (0x73f0 lies between them and is a later one.) So is
+/// an ASRock BC-250, 0x13fe and 0x143f: it is older, and nearer to them than to the later ones.
 pub fn is_rdna2(device: u32) -> bool {
-    device != 0x73f0 && matches!(device, 0x73a0..=0x73ff | 0x7420..=0x743f | 0x163f | 0x1435 | 0x1681 | 0x164e | 0x13c0 | 0x1506)
+    device != 0x73f0 && matches!(device, 0x73a0..=0x73ff | 0x7420..=0x743f | 0x163f | 0x1435 | 0x1681 | 0x164e | 0x13c0 | 0x1506 | 0x13fe | 0x143f)
+}
+
+impl Card {
+    /// Whether the card refuses a program for what it asks of it (`emit::asks_for_barycentrics`).
+    fn refuses(self, code: &[u8]) -> bool {
+        !self.barycentrics && emit::asks_for_barycentrics(code)
+    }
 }
 
 impl std::fmt::Display for Card {
@@ -66,7 +78,7 @@ impl std::fmt::Display for Card {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let maker = if self.nvidia { "nvidia" } else if self.amd { "amd" } else if self.intel { "intel" } else { "other" };
         let kind = if !self.amd { "" } else if self.rdna2 { RDNA2 } else if self.rdna3 { RDNA3 } else { LATER };
-        write!(f, "{maker}-{}{kind}{}", self.lanes, if self.rays { "" } else { NO_RAYS })
+        write!(f, "{maker}-{}{kind}{}{}", self.lanes, if self.barycentrics { "" } else { NO_BARYCENTRICS }, if self.rays { "" } else { NO_RAYS })
     }
 }
 
@@ -75,6 +87,7 @@ impl std::str::FromStr for Card {
 
     fn from_str(word: &str) -> Result<Self, ()> {
         let (word, rays) = word.strip_suffix(NO_RAYS).map_or((word, true), |word| (word, false));
+        let (word, barycentrics) = word.strip_suffix(NO_BARYCENTRICS).map_or((word, true), |word| (word, false));
         let (word, rdna2) = word.strip_suffix(RDNA2).map_or((word, false), |word| (word, true));
         let (word, rdna3) = word.strip_suffix(RDNA3).map_or((word, false), |word| (word, true));
         let (word, later) = word.strip_suffix(LATER).map_or((word, false), |word| (word, true));
@@ -83,7 +96,7 @@ impl std::str::FromStr for Card {
             return Err(());
         }
         let lanes = lanes.parse().map_err(|_| ())?;
-        let card = Self { nvidia: maker == "nvidia", amd: maker == "amd", rdna2, rdna3, intel: maker == "intel", lanes, rays };
+        let card = Self { nvidia: maker == "nvidia", amd: maker == "amd", rdna2, rdna3, intel: maker == "intel", lanes, rays, barycentrics };
         matches!(maker, "nvidia" | "amd" | "intel" | "other").then_some(card).ok_or(())
     }
 }
@@ -260,7 +273,8 @@ pub fn set_card(card: Card) {
     emit::set_radeon(card.amd.then_some(radeon));
     emit::set_intel(card.intel);
     // (Intel's Arc A series has none, and refused two programs in five for asking.)
-    emit::set_host_sparing_barycentrics(!card.nvidia && !card.amd);
+    emit::set_host_sparing_barycentrics(!card.nvidia && !card.amd || !card.barycentrics);
+    emit::set_host_barycentrics(card.barycentrics);
     emit::set_host_max_wave(card.lanes);
     // (Compared with a ready pack's on this kind of card alone.)
     emit::set_lean(card.nvidia);
@@ -412,6 +426,16 @@ const LAMPS: u64 = 0x48e7_4d16_cbfa_45e3;
 /// The concrete of the bridges, which reads its normal maps through the twin of a sampler since number 7 (`by_hash/code.rs`).
 const CONCRETE: u64 = 0xd4f7_cbbb_f181_e452;
 
+/// The march through the volumetric fog for fifteen of its 32 kinds of tile, which is ours on NVIDIA's cards since number 7 (one source,
+/// `shaders/replace/fog_tiles.hlsli`, `alone` in the `.tabled` files). The other cards' are as they were,
+/// and are made anew there all the same: [`CHANGED`] goes by the program, for every card.
+/// (`LEONIDA_NATIVE_SHADER_FOG_BURSTS=0` has the translations on NVIDIA's again.)
+const FOG_TILES: [u64; 15] = [
+    0xc7fe_ccae_4e01_e454, 0xbc6c_a78d_5425_c179, 0x8bbc_bda6_008e_aa37, 0x915e_d81e_a580_a276, 0x2862_e80a_e0bf_bd1f,
+    0xdf3a_ef23_e6df_0b24, 0x90f6_6a7c_e8cd_6085, 0x84ea_fa50_504b_c9ef, 0x8a7b_6807_6089_f7a8, 0x776d_835d_a5ff_a646,
+    0x87df_9971_1607_dd60, 0x85f8_e9ab_a7fd_e2a6, 0xdb18_772f_ff8e_2c62, 0x481d_8caa_494c_661c, 0xa764_02b7_1586_13cf,
+];
+
 /// The programs the converter makes otherwise with each number of the pack, the oldest first (`PACK_IS` of `apps/game/src/play.rs`, where each number says
 /// why). A pack of an earlier number has all others as they are now, and the next one takes them from it ([`Before`]): so a number may stand here only if
 /// a whole pack was held against the one before it, and nothing else had changed. `|_| true` for one that changes them all, or where nobody looked.
@@ -429,7 +453,8 @@ const CHANGED: &[(u32, fn(u64) -> bool)] = &[
     }),
     // (On NVIDIA's cards those that work out places in the heap of views, too: told from the program, [`names_views`].)
     // (And ours that says which pixels get a ray of the reflections: ours are put into every new pack as this version has them.)
-    (7, |h| h == CONCRETE || h == LAMPS || GATHERED.contains(&h) || emit::loads_moved(h)),
+    // (And on NVIDIA's cards the pixel programs that ask a quad for a texture's level: told from the program, [`read_at_the_quads_level_now`].)
+    (7, |h| h == CONCRETE || h == LAMPS || FOG_TILES.contains(&h) || GATHERED.contains(&h) || emit::loads_moved(h)),
 ];
 
 /// Whether what changed since number `since` is known: every number behind it is in [`CHANGED`], and it is none of a later version.
@@ -457,9 +482,11 @@ fn anew_on(card: Card, since: u32) -> bool {
 
 /// [`anew`] of the programs that are another on some cards alone, on the card that [`set_card`] said. With number 6 one that counts rays adds for a whole
 /// wave on Intel's cards, and 22 ask for waves of 64 lanes on those of the kind `amd-64-later`; with number 7 on NVIDIA's cards 318 that rays call end their
-/// places in the heap of views (these stand in a table; all others that do are told by [`names_views`]). (Asked behind every pack: [`Before::has`].)
+/// places in the heap of views (these stand in a table; all others that do are told by [`names_views`]), and 25 behind the reflections keep the console's
+/// rule for endless light; and 337 ask for no barycentrics on a card that has none. (Asked behind every pack: [`Before::has`].)
 fn anew_on_this_card(hash: u64, since: u32) -> bool {
-    since < 6 && (emit::joins_additions(hash) || emit::whole_waves(hash)) || since < 7 && emit::lean() && emit::called_by_hits(hash)
+    since < 6 && (emit::joins_additions(hash) || emit::whole_waves(hash))
+        || since < 7 && (emit::lean() && (emit::called_by_hits(hash) || emit::leaves_endless_light_out(hash)) || emit::made_without_barycentrics(hash))
 }
 
 /// Why who has a pack of an earlier number gets a program as it is made now ([`is_made_anew`]).
@@ -851,6 +878,23 @@ fn names_views(containers: &[(u64, &[u8])], threads: usize) -> std::io::Result<H
     Ok(found.into_inner().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// The pixel programs of `containers` that may read a texture behind a branch otherwise on this card since number 7 of the pack
+/// ([`emit::layer_gradients`]). Which ones do only their translation says, so all that ask a quad for a level are made again; the others among them come
+/// out as they were.
+fn read_at_the_quads_level_now(containers: &[(u64, &[u8])], threads: usize) -> std::io::Result<HashSet<u64>> {
+    let found = Mutex::new(HashSet::new());
+    if emit::layer_gradients() {
+        let look = |n: usize| {
+            let (hash, container) = containers[n];
+            if guarded(|| Ok::<_, String>(emit::layer_gradients_may_change(container))).unwrap_or(true) {
+                found.lock().unwrap_or_else(|e| e.into_inner()).insert(hash);
+            }
+        };
+        each(containers.len(), threads, &look, &|_| ())?;
+    }
+    Ok(found.into_inner().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// The mesh programs of `containers`: 984 of the title's 8,765 have constants whose rows the driver does not know since number 6 of the pack
 /// ([`unknown_rows`]). Which ones only their translation says, so all are made again; the others come out as they were.
 fn meshes(containers: &[(u64, &[u8])], threads: usize) -> std::io::Result<HashSet<u64>> {
@@ -1044,7 +1088,8 @@ impl Before {
         if anew_here.contains(&hash) || anew_on(card, self.since) {
             return None;
         }
-        self.has(hash)
+        // (It may be the usual one of the card's maker: then what this card refuses is in it, and made anew, and all others are the same for both.)
+        self.has(hash).filter(|made| !made.iter().any(|m| card.refuses(&m.code)))
     }
 
     fn one(&self, hash: u64, stage: Stage, entry: Entry) -> Option<Made> {
@@ -1165,12 +1210,15 @@ pub fn make<C: AsRef<[u8]> + Sync>(
         HashSet::new()
     };
     // (What a kind of Radeon has otherwise since packs of number 4, NVIDIA's and Intel's cards since number 6, and NVIDIA's again since number 7, is told
-    // from the program, not its hash alone.)
+    // from the program, not its hash alone. One for NVIDIA's cards has a line in `general_mends.rs` too, for the renderer's shorter programs, which it does
+    // not reach.)
     let mut anew_here = HashSet::new();
     let of = |e: std::io::Error| format!("{}: {e}", out.display());
     if card.nvidia && before.as_ref().is_some_and(|before| before.since < 7) {
+        set_card(card);
         let containers: Vec<(u64, &[u8])> = containers.iter().map(|c| (c.0, c.1.as_ref())).collect();
         anew_here.extend(names_views(&containers, threads).map_err(of)?);
+        anew_here.extend(read_at_the_quads_level_now(&containers, threads).map_err(of)?);
     }
     if let Some(before) = before.as_ref().filter(|before| before.since < 6) {
         set_card(card);
@@ -1388,21 +1436,35 @@ mod tests {
         }
     }
 
-    const CARD: Card = Card { nvidia: true, amd: false, rdna2: false, rdna3: false, intel: false, lanes: 32, rays: true };
+    const CARD: Card = Card { nvidia: true, amd: false, rdna2: false, rdna3: false, intel: false, lanes: 32, rays: true, barycentrics: true };
     const AMDS: Card = Card { nvidia: false, amd: true, lanes: 64, ..CARD };
+
+    /// The card is said for the whole process ([`set_card`]): tests that make programs for one, or ask what is made anew there, run one after the other, and begin with this one.
+    fn one_card() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: Mutex<()> = Mutex::new(());
+        let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        set_card(CARD);
+        one
+    }
 
     #[test]
     fn a_kind_of_card_is_one_word() {
         let other = Card { nvidia: false, lanes: 16, ..CARD };
         let all = [CARD, AMDS, Card { rdna2: true, ..AMDS }, Card { rdna3: true, ..AMDS }, other, Card { intel: true, ..other }];
         for card in all.into_iter().chain(all.map(|card| Card { rays: false, ..card })) {
-            assert_eq!(card.to_string().parse(), Ok(card));
+            for card in [card, Card { barycentrics: false, ..card }] {
+                assert_eq!(card.to_string().parse(), Ok(card));
+            }
         }
+        // (An Arc A750, and an RTX card made to do without: `LEONIDA_NATIVE_BARYCENTRICS=0`.)
+        let without = |card: Card| Card { barycentrics: false, ..card }.to_string();
+        assert_eq!(without(Card { intel: true, lanes: 32, ..other }), "intel-32-without-barycentrics");
+        assert_eq!(without(Card { rays: false, ..CARD }), "nvidia-32-without-barycentrics-without-rays");
         // (The name of the files that are there already.)
         assert_eq!((CARD.to_string(), Card { rays: false, ..CARD }.to_string()), ("nvidia-32".into(), "nvidia-32-without-rays".into()));
         assert_eq!("".parse::<Card>(), Err(()));
         assert_eq!(Card { intel: true, ..other }.to_string(), "intel-16");
-        for no in ["matrox-32", "amd-64", "nvidia-32-rdna2", "intel-32-later", "amd-64-later-rdna2", "amd-64-rdna3-rdna2", "nvidia-32-rdna3"] {
+        for no in ["matrox-32", "amd-64", "nvidia-32-rdna2", "intel-32-later", "amd-64-later-rdna2", "amd-64-rdna3-rdna2", "nvidia-32-rdna3", "intel-32-without-rays-without-barycentrics"] {
             assert_eq!(no.parse::<Card>(), Err(()), "{no}");
         }
         assert_eq!(Card { rdna2: true, rays: false, ..AMDS }.to_string(), "amd-64-rdna2-without-rays");
@@ -1423,6 +1485,8 @@ mod tests {
     fn the_cards_of_the_older_kind_are_known() {
         // (RX 6750 XT, 6600, 6650 XT, 6500; then RX 7900 XTX, 7600M XT, 9070 XT, 9060 XT.)
         assert_eq!([0x73df, 0x73ff, 0x73ef, 0x743f, 0x744c, 0x73f0, 0x7550, 0x7590].map(is_rdna2), [true, true, true, true, false, false, false, false]);
+        // (A BC-250, two numbers; then an RX 5700 XT, 5500 XT.)
+        assert_eq!([0x13fe, 0x143f, 0x731f, 0x7340].map(is_rdna2), [true, true, false, false]);
     }
 
     struct Folder(PathBuf);
@@ -1448,6 +1512,7 @@ mod tests {
 
     #[test]
     fn what_is_no_program_is_missing_and_the_pack_is_still_made() {
+        let _one = one_card();
         let at = Folder::new("missing");
         let out = at.0.join("render.pack");
         let told = std::cell::Cell::new((0, 0));
@@ -1571,6 +1636,7 @@ mod tests {
 
     #[test]
     fn what_comes_out_the_same_is_taken_from_the_pack_before() {
+        let _one = one_card();
         let at = Folder::new("before");
         let (work, old) = (at.0.join("work"), at.0.join("old.pack"));
         std::fs::create_dir_all(&work).unwrap();
@@ -1619,6 +1685,56 @@ mod tests {
         assert!(Before::open(&old, 3).is_err() && Before::open(&at.0.join("none"), 3).is_err());
     }
 
+    /// What is made without barycentrics is made anew on a card that has none, behind every pack from before number 7, and on no other; and the converter is told
+    /// what the card has.
+    #[test]
+    fn a_card_without_barycentrics_alone_makes_what_is_listed_anew() {
+        let _one = one_card();
+        // (One of the list, and a number that is nobody's.)
+        let (listed, nobodys) = (0x68c1_14bb_68fd_1528, 1);
+        let intel = Card { nvidia: false, intel: true, ..CARD };
+        for card in [CARD, AMDS, intel, Card { barycentrics: false, ..CARD }, Card { barycentrics: false, ..intel }] {
+            set_card(card);
+            assert_eq!(emit::host_barycentrics(), card.barycentrics, "{card}");
+            let anew = [(listed, 6), (listed, 7), (nobodys, 6)].map(|(hash, since)| anew_on_this_card(hash, since));
+            assert_eq!(anew, [!card.barycentrics, false, false], "{card}");
+        }
+        set_card(CARD);
+    }
+
+    /// A card without barycentrics goes on from its maker's usual pack: what asks for them is made anew, in both its forms, and nothing else is.
+    #[test]
+    fn what_the_card_refuses_is_not_taken_from_the_pack_before() {
+        let _one = one_card();
+        let asking = |bits: u32| {
+            let words = [0, 0, 0, 0, 1, 0x34, 1, 0x24, u32::from_le_bytes(*b"SFI0"), 8, bits, 0].map(u32::to_le_bytes);
+            [b"DXBC".as_slice(), words[..4].as_flattened(), words[4..].as_flattened()].concat()
+        };
+        assert_eq!([1 << 17, 1 << 14 | 1 << 17, 1 << 14, 0].map(|bits| emit::asks_for_barycentrics(&asking(bits))), [true, true, false, false]);
+        let at = Folder::new("refused");
+        let (work, old, containers) = (at.0.join("work"), at.0.join("old.pack"), [1, 2, 3].map(|hash| (hash, b"no container")));
+        std::fs::create_dir_all(&work).unwrap();
+        let usual = Card { nvidia: false, intel: true, ..CARD };
+        let mut pack = Pack::open(&work, usual).unwrap();
+        let bound = |hash, stage, code: Vec<u8>| Made { bindings: binds(false), code, ..one(hash, stage, b"") };
+        for m in [
+            bound(1, Stage::Pixel, asking(1 << 14)),
+            bound(1, Stage::Quad, asking(1 << 14)),
+            bound(2, Stage::Pixel, asking(1 << 14)),
+            bound(2, Stage::Quad, asking(1 << 17)),
+            bound(3, Stage::Compute, asking(0)),
+        ] {
+            pack.put(m.hash, &m).unwrap();
+        }
+        pack.finish(&old).unwrap();
+        for (card, taken, missing) in [(usual, 5, vec![]), (Card { barycentrics: false, ..usual }, 3, vec![2])] {
+            let next = at.0.join(card.to_string());
+            std::fs::create_dir_all(&next).unwrap();
+            let went = make(&containers, card, Some((&old, NOW)), &next, &at.0.join("new.pack"), 1, &|_| Ok(()), &|_, _| ()).unwrap();
+            assert_eq!((went.taken, went.missing.iter().map(|m| m.hash).collect::<Vec<_>>()), (taken, missing), "{card}");
+        }
+    }
+
     /// The numbers go up by one, so that none between two is forgotten.
     #[test]
     fn every_number_since_the_first_says_what_it_changed() {
@@ -1629,11 +1745,13 @@ mod tests {
         assert!(SHORT_PLACES.into_iter().all(|h| anew(h, 5) && !anew(h, 6)));
         assert!(LIGHTS.into_iter().all(|h| anew(h, 5) && !anew(h, 6) && ours::has_for(h, true, true)));
         assert!(GATHERED.into_iter().chain([CONCRETE]).all(|h| anew(h, 6) && !anew(h, 7)));
+        assert!(FOG_TILES.into_iter().all(|h| anew(h, 6) && !anew(h, 7) && ours::has_for(h, true, false) && !ours::has_for(h, false, false)));
     }
 
     /// The converter's two lists of programs that ask whether a ray was traced, and what is said of them here: the same programs.
     #[test]
     fn what_asks_for_the_ray_is_made_anew() {
+        let _one = one_card();
         let listed: HashSet<u64> = emit::ask_for_the_ray().collect();
         let here: HashSet<u64> = UNTRACED_RAYS.into_iter().chain([WATER_RESOLVED]).collect();
         let other: Vec<String> = listed.symmetric_difference(&here).map(|h| format!("{h:016x}")).collect();
@@ -1677,7 +1795,7 @@ mod tests {
     /// The programs of a pipeline with a mesh program read their tables' constants at rows the driver does not know, on NVIDIA's cards.
     #[test]
     fn the_rows_of_a_mesh_pipelines_constants_are_unknown() {
-        set_card(CARD);
+        let _one = one_card();
         assert_eq!([(true, false), (false, true), (false, false)].map(|(mesh, behind)| unknown_rows(mesh, behind)), [true, true, false]);
     }
 
@@ -1762,7 +1880,7 @@ mod tests {
 
     #[test]
     fn a_tabled_mismatch_falls_back_to_the_heap_form() {
-        set_card(CARD);
+        let _one = one_card();
         let own = ours::of(0xf0c9_1b4d_2578_f5bf, HwStage::Cs).expect("material masks replacement");
         assert!(own.has_registers());
         let empty = || HostShader {

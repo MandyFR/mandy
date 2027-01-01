@@ -13,7 +13,7 @@
   /** Only what the native engine made: its size is on the button. */
   let { native = false }: { native?: boolean } = $props()
 
-  const { commands, settings, prepare, notices, engine } = useStores()
+  const { commands, settings, prepare, notices, engine, textures } = useStores()
 
   type Phase = 'idle' | 'armed' | 'busy' | 'done'
   let phase = $state<Phase>('idle')
@@ -35,7 +35,7 @@
     try {
       await settings.flush()
       await commands.clearShaderCache($state.snapshot(settings.config) as Config, native)
-      await Promise.all([prepare.refresh(), engine.refresh()])
+      await Promise.all([prepare.refresh(), engine.refresh(), textures.refresh()])
       phase = 'done'
     } catch (error) {
       phase = 'idle'

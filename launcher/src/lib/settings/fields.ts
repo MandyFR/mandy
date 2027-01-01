@@ -135,6 +135,13 @@ export const LAUNCH_FIELDS: readonly LaunchField[] = [
     unit: 'GB',
   },
   {
+    key: 'texturesAhead',
+    label: 'settings.paths.texturesAhead.label',
+    hint: 'settings.paths.texturesAhead.hint',
+    control: 'segmented',
+    choices: ['no', 'large', 'all'],
+  },
+  {
     key: 'mfgUnlocker',
     label: 'settings.advanced.mfgDll.label',
     hint: 'settings.advanced.mfgDll.hint',

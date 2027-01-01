@@ -3856,7 +3856,7 @@ pub(crate) fn process_memory() -> (u64, u64) {
     };
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    (c.WorkingSetSize as u64, c.PagefileUsage as u64)
+    (c.WorkingSetSize as u64, crate::page_file::used(c.PagefileUsage as u64))
 }
 
 /// The system's commit charge and its limit, in bytes (`CommitTotal` and
@@ -3874,7 +3874,9 @@ pub(crate) fn system_commit() -> Option<(u64, u64)> {
         return None;
     }
     let page = info.PageSize as u64;
-    Some(((info.CommitTotal as u64).saturating_mul(page), (info.CommitLimit as u64).saturating_mul(page)))
+    // (What is held for the title is not used yet.)
+    let used = (info.CommitTotal as u64).saturating_mul(page).saturating_sub(crate::page_file::held());
+    Some((used, (info.CommitLimit as u64).saturating_mul(page)))
 }
 
 /// The memory line's commit fields, appended after its other fields (tools

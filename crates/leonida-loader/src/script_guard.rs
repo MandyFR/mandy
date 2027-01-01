@@ -8,9 +8,10 @@
 //! 2. A search among entities (title+0x4aad563). One of them has no model, and the search reads through it. It leaves
 //!    by its own "none matches".
 //! 3. Any script calls a method of an object that is gone (title+0x3de5cea): the interpreter reads the object's class
-//!    without looking whether there is one. The call is answered 0, "no", where the script's next step tests the
-//!    answer ([`tests_the_answer`]), and the script goes its own way for that. Where it does not, whether the call has
-//!    an answer at all is not known here, and a stack off by one would do harm later: that stays a crash.
+//!    without looking whether there is one. The call is answered 0, "no", where the script's next steps show that one
+//!    answer is right ([`one_answer_is_right`]), and the script goes its own way for that. Where they do not, how many
+//!    answers the call has is not known here, and one too few would do harm: that stays a crash, and the report says
+//!    which steps they are.
 //! 4. Any script reads an entry of a list that is not there (title+0x3de39f1). It is answered 0, what the interpreter
 //!    itself gives for a number past a list's end.
 //! 5. Something of the title's asks twice in a row for a part of an object (title+0x19bb7f5): it looks whether there is one
@@ -212,6 +213,16 @@ pub(crate) fn for_the_report(fault: &EXCEPTION_RECORD, ctx: &CONTEXT) -> Option<
         && let Some((id, at)) = script(ctx)
     {
         text.push_str(&format!("\n  in the script {id:#010x} at {at:#x}"));
+        // (Which steps a call is left alone for: with them the next report says by itself what is missing here.)
+        if (ctx.Rip as usize).wrapping_sub(base) == CALL_FAULT
+            && let Some((first, second)) = read(ctx.Rsi as usize).map(next_steps)
+        {
+            let second = second.map_or(String::new(), |second| format!(" and {second:#x}"));
+            text.push_str(&format!(
+                "\n  a call on the object at {:#x}, with {} arguments; the script goes on with step {first:#x}{second}",
+                ctx.R15, ctx.R14
+            ));
+        }
     }
     Some(text)
 }
@@ -384,12 +395,43 @@ fn number([low, high]: [u8; 2]) -> u16 {
     u16::from_le_bytes([low, high]).wrapping_mul(0x3315)
 }
 
-/// Whether the steps at `next` test the one answer of the call before them: a jump on the top of the stack, or a small
-/// number pushed (0 to 9, or -1: steps without operands) and a jump on the two compared.
-fn tests_the_answer(next: [u8; 4]) -> bool {
-    match number([next[0], next[1]]) {
-        0x9f..=0xa4 => true,
-        0x21..=0x2b => (0xa5..=0xb5).contains(&number([next[2], next[3]])),
+/// What is read of the script's next steps: a step's number, a byte of its own at the most, and the number of the one behind it.
+const NEXT: usize = 5;
+
+/// The numbers of the two steps at `next`; the second behind one alone whose length is known here.
+fn next_steps(next: [u8; NEXT]) -> (u16, Option<u16>) {
+    let at = |at: usize| number([next[at], next[at + 1]]);
+    let second = match at(0) {
+        0x18..=0x1e | 0x21..=0x2b | 0x80 => Some(at(2)),
+        0x09 | 0x17 | 0x20 | 0x81 => Some(at(3)),
+        _ => None,
+    };
+    (at(0), second)
+}
+
+/// Whether a single 0 is the right answer of the call before the steps at `next`.
+///
+/// How many values the method would have left is not known: the object that knows it is gone. One too many lies on the
+/// stack until the script's function ends and does nothing there, as every step goes by the top and the function's own
+/// values lie elsewhere (the thread's `+0x70`). One too few makes a later step take what is not its own.
+///
+/// - A jump on the top of the stack; or a small number pushed (0 to 9, or -1) and a jump on the two compared, for which
+///   the interpreter has 32 steps. The script asks for one value. (That the method left no more is not shown by it, but likely:
+///   the rest would lie on the stack on both ways the jump can go.)
+/// - The function ends, with nothing (`0x90`) or with the top as its own answer (`0x91`): the interpreter puts the stack
+///   back to where the function began, whatever lies on it (title+0x3de5b30, +0x3de6d1e). Right for any number with the
+///   first, and for one or more with the second.
+/// - One value is thrown away (`0x80`) or stored (`0x09`, `0x17` to `0x1e`), and then the function ends with nothing. The
+///   same.
+///
+/// Everything else stays a crash. One value thrown away or stored, and then another step: after a method that leaves two or
+/// three (a place in the world is three) it looks the same, and the rest would be missing. Two in a row, or several at once
+/// (`0x81`), are such a method's. A function that ends with several (`0x92`) would hand on what lies below.
+fn one_answer_is_right(next: [u8; NEXT]) -> bool {
+    match next_steps(next) {
+        (0x9f..=0xa4 | 0x90 | 0x91, _) => true,
+        (0x21..=0x2b, Some(0xa5..=0xc4)) => true,
+        (0x80 | 0x09 | 0x17..=0x1e, Some(0x90)) => true,
         _ => false,
     }
 }
@@ -400,7 +442,7 @@ fn thread(ctx: &CONTEXT) -> Option<usize> {
     (thread.checked_add(0x90)? == ctx.R13 as usize && thread.is_multiple_of(8)).then_some(thread)
 }
 
-/// For a method's call on an object that is gone, whose answer the script tests next: the script's thread, and the top
+/// For a method's call on an object that is gone, for which one answer is right: the script's thread, and the top
 /// of its stack with the arguments taken off and the answer on it. That is their first place, where the missing object
 /// lies as the 0 it is.
 fn gone_object(base: usize, known: &Known, address: usize, ctx: &CONTEXT) -> Option<(usize, usize)> {
@@ -419,7 +461,7 @@ fn gone_object(base: usize, known: &Known, address: usize, ctx: &CONTEXT) -> Opt
         && first.is_multiple_of(8)
         && word(first)? == 0
         && read::<10>(next).is_some()
-        && tests_the_answer(read(next)?);
+        && one_answer_is_right(read(next)?);
     sound.then_some((thread, first + 8))
 }
 
@@ -611,11 +653,11 @@ mod tests {
 
         /// The script calls a method on nothing with `arguments`, the object among them, and `next` is what it does
         /// then.
-        fn calls_on_nothing(&mut self, arguments: usize, next: [u8; 4]) -> (EXCEPTION_RECORD, CONTEXT) {
+        fn calls_on_nothing(&mut self, arguments: usize, next: [u8; NEXT]) -> (EXCEPTION_RECORD, CONTEXT) {
             self.values = [7, 0].into_iter().chain(2..=arguments).collect();
             self.values.push(9);
             self.set(0x90, self.values.as_ptr() as usize + (1 + arguments) * 8);
-            self.code[20..24].copy_from_slice(&next);
+            self.code[20..20 + NEXT].copy_from_slice(&next);
             // (Where the interpreter leaves how far the script is.)
             self.frame[0] = self.code.as_ptr() as usize + 20;
             self.set(0x48, self.frame.as_ptr() as usize);
@@ -737,28 +779,90 @@ mod tests {
         (0..=u16::MAX).map(u16::to_le_bytes).find(|&bytes| super::number(bytes) == number).unwrap()
     }
 
-    fn steps(first: u16, second: u16) -> [u8; 4] {
+    /// Two steps, the first with a byte of its own where it has one: 0x80, which taken for a step's would be none of these.
+    fn steps(first: u16, second: u16) -> [u8; NEXT] {
         let ([a, b], [c, d]) = (step(first), step(second));
-        [a, b, c, d]
+        if matches!(first, 0x09 | 0x17 | 0x20 | 0x81) { [a, b, 0x80, c, d] } else { [a, b, c, d, 0] }
     }
 
+    /// Every step the interpreter has, before every other: the pairs for which one answer is right are these and no more.
     #[test]
-    fn only_steps_that_test_the_answer_count() {
-        for (first, second, tested) in [
-            (0x9f, 0, true),
-            (0xa4, 0, true),
-            (0x21, 0xa5, true),
-            (0x2b, 0xb5, true),
-            (0x9e, 0xa5, false),
-            (0x20, 0xa5, false),
-            (0x2c, 0xa5, false),
-            // A number pushed, then something else.
-            (0x23, 0x23, false),
-            (0x23, 0xb6, false),
-            // A jump on two compared, of which one alone is there.
-            (0xa9, 0x23, false),
+    fn one_answer_is_right_before_these_steps_alone() {
+        // (Each step's bytes once: `steps` looks for them.)
+        let known: Vec<_> = (0..0x200).map(|number| steps(number, 0)).collect();
+        let bytes: Vec<_> = (0..0x200).map(step).collect();
+        let before = |first: u16, second: usize| {
+            let (mut next, at) = (known[usize::from(first)], if matches!(first, 0x09 | 0x17 | 0x20 | 0x81) { 3 } else { 2 });
+            next[at..at + 2].copy_from_slice(&bytes[second]);
+            next
+        };
+        let compared: Vec<u16> = vec![
+            0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf, 0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8,
+            0xb9, 0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4,
+        ];
+        let any: Vec<u16> = (0..0x200).collect();
+        for first in 0..0x200u16 {
+            let right: Vec<u16> = (0..0x200).filter(|&second| one_answer_is_right(before(first, usize::from(second)))).collect();
+            let these: &[u16] = match first {
+                // Jumps on the answer; ends of the function, with nothing and with the answer.
+                0x9f | 0xa0 | 0xa1 | 0xa2 | 0xa3 | 0xa4 | 0x90 | 0x91 => &any,
+                // -1 to 9 pushed: a jump on the two compared.
+                0x21 | 0x22 | 0x23 | 0x24 | 0x25 | 0x26 | 0x27 | 0x28 | 0x29 | 0x2a | 0x2b => &compared,
+                // Thrown away, or stored: the function's end with nothing.
+                0x80 | 0x09 | 0x17 | 0x18 | 0x19 | 0x1a | 0x1b | 0x1c | 0x1d | 0x1e => &[0x90],
+                _ => &[],
+            };
+            assert_eq!(right, these, "{first:#x}");
+        }
+        // Those next to them, by name: stored and kept, thrown away twice, stored twice, several thrown away, turned round, a function's
+        // end with several, yes made of no, one of two chosen, a call.
+        for (first, second) in [
+            (0x20, 0x90), (0x80, 0x80), (0x17, 0x17), (0x18, 0x19), (0x09, 0x80), (0x81, 0x90), (0x82, 0x90), (0x92, 0), (0xc5, 0x9f), (0xea, 0x9f), (0x87, 0x90),
         ] {
-            assert_eq!(tests_the_answer(steps(first, second)), tested, "{first:#x} {second:#x}");
+            assert!(!one_answer_is_right(steps(first, second)), "{first:#x} {second:#x}");
+        }
+    }
+
+    /// What lies on the script's stack above where its function began, as the interpreter's own steps leave it: after `steps`, with
+    /// `values` left by the call. `Err`: how many a step took that were not there.
+    fn left_after(values: i32, steps: &[u16]) -> Result<i32, i32> {
+        let mut on = values;
+        for &step in steps {
+            let (takes, puts) = match step {
+                0x9f..=0xa4 | 0x80 | 0x09 | 0x17..=0x1e => (1, 0),
+                0x21..=0x2b => (0, 1),
+                0xa5..=0xc4 => (2, 0),
+                // The function ends: back to where it began, and its own answer.
+                0x90 => { on = 0; continue }
+                0x91 => (1, 1),
+                other => panic!("{other:#x}"),
+            };
+            if on < takes {
+                return Err(takes - on);
+            }
+            on += puts - takes;
+            if step == 0x91 {
+                on = 1;
+            }
+        }
+        Ok(on)
+    }
+
+    /// A method that leaves one value, two, or three (a place in the world), and one 0 in their stead.
+    #[test]
+    fn one_answer_in_the_place_of_three() {
+        // The function ends: the same stack, however many there were.
+        for ends in [&[0x90][..], &[0x91], &[0x80, 0x90], &[0x17, 0x90], &[0x1e, 0x90], &[0x09, 0x90]] {
+            assert!((1..=3).all(|values| left_after(1, ends) == left_after(values, ends)), "{ends:x?}");
+        }
+        // The script asks: right for one value. A method of three would leave two behind the jump that are not there with one answer: a
+        // script would have to take such a one apart first (0x81, 0x82), and those are none of these steps. (The jump itself does not show it.)
+        for asks in [&[0x9f][..], &[0x21, 0xb6]] {
+            assert_eq!([1, 2, 3].map(|values| left_after(values, asks)), [Ok(0), Ok(1), Ok(2)], "{asks:x?}");
+        }
+        // Why the others stay a crash: three thrown away or stored one by one, where one is there.
+        for several in [&[0x80, 0x80, 0x80][..], &[0x18, 0x19, 0x1a]] {
+            assert_eq!((left_after(3, several), left_after(1, several)), (Ok(0), Err(1)), "{several:x?}");
         }
     }
 
@@ -767,6 +871,13 @@ mod tests {
         let mut image = image();
         let base = image.as_ptr() as usize;
         let asks = steps(0x23, 0xa9);
+        // The function ends, with nothing or with the answer; the answer is thrown away or stored, and then it ends.
+        for next in [steps(0x24, 0xc4), steps(0xa0, 0), steps(0x90, 0), steps(0x91, 0), steps(0x80, 0x90), steps(0x17, 0x90), steps(0x18, 0x90)] {
+            let mut script = Script::new(base);
+            let (record, mut ctx) = script.calls_on_nothing(3, next);
+            assert_eq!(answer(base, &known(), &record, &mut ctx, Instant::now), Some(CALLS), "{next:x?}");
+            assert_eq!((script.top(), script.values[1]), (script.values.as_ptr() as usize + 16, 0));
+        }
         for arguments in [1, 2, 9, 255] {
             let mut script = Script::new(base);
             let (record, mut ctx) = script.calls_on_nothing(arguments, asks);
@@ -780,6 +891,10 @@ mod tests {
         let mut script = Script::new(base);
         let (record, ctx) = script.calls_on_nothing(4, steps(0x23, 0x23));
         script.refuses(&record, ctx, "the answer is not asked for");
+        for next in [steps(0x80, 0x80), steps(0x80, 0x23), steps(0x18, 0x19), steps(0x81, 0x90), steps(0x92, 0)] {
+            let (record, ctx) = script.calls_on_nothing(4, next);
+            script.refuses(&record, ctx, "more than one may be missing");
+        }
         let (mut record, ctx) = script.calls_on_nothing(4, asks);
         let registers: [(&str, fn(&mut CONTEXT)); 8] = [
             ("an object", |c| c.R15 = 8),
@@ -961,6 +1076,13 @@ mod tests {
         assert!(!recover_as(&record, &mut { ctx }, &known()));
         let report = for_the_report(&record, &ctx).unwrap();
         assert!(report.contains(&format!("in the script 0x6c653e50 at {:#x}", BLOCK + READ_AT)), "{report}");
+        // A call that is left alone: and what the script does next.
+        for (next, says) in [(steps(0x80, 0x23), "step 0x80 and 0x23"), (steps(0x81, 0x35), "step 0x81 and 0x35"), (steps(0x35, 0x80), "step 0x35")] {
+            let (record, ctx) = script.calls_on_nothing(3, next);
+            assert!(!recover_as(&record, &mut { ctx }, &known()));
+            let report = for_the_report(&record, &ctx).unwrap();
+            assert!(report.ends_with(&format!("at 0x14\n  a call on the object at 0x0, with 3 arguments; the script goes on with {says}")), "{report}");
+        }
         // An answer to a script names it.
         let (record, mut ctx) = script.reads_no_list();
         assert!(recover_as(&record, &mut ctx, &known()));

@@ -1,5 +1,6 @@
 // adb3ace598f95ee2, mesh. Rigid geometry with a clip plane and a 10:10:10 normal.
 #define RIGID_HELPERS_ONLY
+#define NOUGHT c[4].x
 #include "b7a81f5b96f4ca93.mesh.hlsl"
 
 struct Out {
@@ -14,7 +15,7 @@ struct Out {
 [numthreads(128, 1, 1)]
 [outputtopology("triangle")]
 void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out verts[128], out indices uint3 tris[128]) {
-    const uint a1 = (c[2].y >> 5) << 2, shift = (c[4].y >> 28) & 12;
+    const uint a1 = (ROOT(2).y >> 5) << 2, shift = (ROOT(4).y >> 28) & 12;
     const uint4 streams = tables.Load4(a1 + 8);
     const uint wPlane = tables.Load(a1 + 24);
     const Buf mesh = buf(streams.x), cam = cbv(streams.w);

@@ -20,7 +20,7 @@
 //!
 //!   Nothing counts as named while the number of the packs (`PACK_IS`) is that of the release: nobody's pack is made again then.
 //! - **The rest**, all the source without those entries. Which programs a change there alters, nobody can say from here: whoever changes it looks at two
-//!   packs, and says so in `kept/looked_at.txt`. Which of the six kinds of card takes an entry is said in code, so that is in here as well, and so are the
+//!   packs, and says so in `kept/looked_at.txt`. Which of the kinds of card takes an entry is said in code, so that is in here as well, and so are the
 //!   tables that go by a program's code and not by its number ([`BY_CODE`]), and the steps of the pack through which a program goes ([`STEPS`]).
 //!   Which kinds of card a change touches it does say, as far as that shows: by what each kind has switched on, and by some programs made up here
 //!   that are translated for each ([`by_card`]).
@@ -46,8 +46,8 @@ const NO_PROGRAMS: [u64; 3] = [0xcbf2_9ce4_8422_2325, 0x0000_0100_0000_01b3, 0x5
 /// Programs whose entry is another than in a release and whose translation is the same, by the number of that release's packs: a table that got another
 /// name, say. Only where the two translations were held against each other.
 const AS_BEFORE: &[(u32, u64)] = &[];
-/// The kinds of card there are packs for.
-const CARDS: [&str; 6] = ["nvidia-32", "amd-64-rdna2", "amd-64-rdna3", "amd-64-later", "intel-32", "other-32"];
+/// The kinds of card there are packs for, and that of a card without barycentrics, which gets programs of its own. (One without rays has a kind of its own as well.)
+const CARDS: [&str; 7] = ["nvidia-32", "amd-64-rdna2", "amd-64-rdna3", "amd-64-later", "intel-32", "intel-32-without-barycentrics", "other-32"];
 /// The files of the pack that have tables of programs of their own, by the names they have here.
 const OF_THE_PACK: [(&str, &str); 3] =
     [("pack/lib.rs", "leonida-native-pack/src/lib.rs"), ("pack/ours.rs", "leonida-native-pack/src/ours.rs"), (BINDINGS, "leonida-native-pack/src/bindings.rs")];
@@ -686,13 +686,16 @@ fn by_card() -> Vec<String> {
             ("waves-of-32", emit::host_uses_wave32()),
             ("rays", emit::host_ray_queries()),
             ("sparing-barycentrics", emit::host_sparing_barycentrics()),
+            ("no-barycentrics", !emit::host_barycentrics()),
             ("mesh-rows-unknown", emit::mesh_rows_unknown()),
+            ("layer-gradients", emit::layer_gradients()),
             ("helper-at-entry", emit::helper_at_entry()),
             ("fog-translated", emit::fog_translated()),
             ("fog-exact", emit::fog_exact()),
             // (Each of programs of its own: one of them.)
             ("whole-waves", emit::whole_waves(0x8cb2_7ccf_2d50_c606)),
             ("joined-additions", emit::joins_additions(0xcb6a_dcc6_da26_13ff)),
+            ("endless-light", emit::has_whole_products(0x7188_3e40_620a_567a)),
         ];
         let mut code = blake3::Hasher::new();
         for made in programs.iter().flat_map(|container| program(1, container, false)) {
@@ -1066,6 +1069,20 @@ mod reading {
         }
     }
 
+    /// The programs that leave endless light out are made anew behind a pack of number 6 on NVIDIA's cards, with rays and without, and on no other kind.
+    #[test]
+    fn what_leaves_endless_light_out_is_made_anew_on_nvidias_cards_alone() {
+        let _one = ONE_CARD.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(emit::leave_endless_light_out().count(), 25);
+        for kind in CARDS.into_iter().chain(["nvidia-32-without-rays"]) {
+            let card: Card = kind.parse().expect("a kind of card");
+            set_card(card);
+            for hash in emit::leave_endless_light_out() {
+                assert_eq!([6, 7].map(|since| is_made_anew(hash, card, since).named_here), [kind.starts_with("nvidia-"), false], "{hash:016x}, {kind}");
+            }
+        }
+    }
+
     /// A kind of card whose line is another is named, with both.
     #[test]
     fn the_kinds_of_card_that_a_change_touches_are_named() {
@@ -1100,7 +1117,8 @@ mod reading {
         on[1].iter_mut().for_each(|of| of.all = true);
         let text = touches("v1", 6, 7, &programs, &on);
         let want = "Number 7 so far, for who has the pack of v1 (number 6):\n  nvidia-32: 1 programs by name\n  amd-64-rdna2: every program\n  \
-                    amd-64-rdna3: 1 programs by name\n  amd-64-later: 1 programs by name\n  intel-32: 2 programs by name\n  other-32: 1 programs by name\n  \
+                    amd-64-rdna3: 1 programs by name\n  amd-64-later: 1 programs by name\n  intel-32: 2 programs by name\n  intel-32-without-barycentrics: 1 programs by name\n  \
+                    other-32: 1 programs by name\n  \
                     0000000000000001: every kind of card (TWICE)\n  0000000000000002: intel-32\nNot in here";
         assert!(text.starts_with(want), "{text}");
         assert!(touches("v1", 6, 6, &programs, &on).starts_with("Number 6 is out with v1, and the packs have no later one"));

@@ -164,6 +164,7 @@ pub fn scoped_sources() -> &'static [&'static str] {
         SCOPED_COUNTED,
         // option-only: begin
         include_str!("emit/class_bits.rs"),
+        include_str!("emit/halved_products.rs"),
         include_str!("emit/lifted_limits.rs"),
         include_str!("emit/postfx.rs"),
         RAW_REFLECTIONS[0],

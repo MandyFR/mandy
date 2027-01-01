@@ -245,6 +245,7 @@ pub fn run(
     crate::texture_room::install(&hash, image.base());
     crate::reset_pass::install(&hash, image.base());
     crate::first_move::install(&hash, image.base());
+    crate::drawn_beside::install(&hash, image.base());
     // SAFETY: the title has not run. The build check precedes reading the instruction.
     unsafe {
         keep_timer_fraction(
@@ -255,6 +256,7 @@ pub fn run(
     }
     crate::broken_halves::install(&hash, image.base());
     crate::missing_part::install(&hash, image.base());
+    crate::wheel_contacts::install(&hash, image.base());
     crate::script_end::install(&hash, image.base());
     crate::cutscene_question::install(&hash, image.base());
     crate::many_doors::install(&hash, image.base());
@@ -262,6 +264,7 @@ pub fn run(
     crate::old_page::install(&hash, image.base());
     crate::early_heap::install(&hash, image.base());
     crate::named_room::install(&hash, image.base());
+    crate::list_room::install(&hash, image.base());
     crate::tree_reflections::install(&hash, image.base());
     crate::sound_effects::install(&hash, image.base());
     crate::lists_of_returns::install(&hash, image.base());
@@ -270,6 +273,7 @@ pub fn run(
     crate::record_sets::install(&hash, image.base());
     crate::water_order::install(&hash, image.base());
     crate::water_clock::install(&hash, image.base());
+    crate::street_lamps::install(&hash, image.base());
     crate::occlusion_stats::install(&hash, image.base());
     // After it: the functions it times stay the title's.
     // SAFETY: the image is mapped there and none of its code runs yet.
@@ -384,6 +388,8 @@ pub fn run(
     crate::virage::title_mapped(exe, &image)?;
     // Everything of leonida's own is written into the title: the mods' turn.
     crate::mods::load_after_the_title(image.base(), image.info().size_of_image as usize);
+    // Ahead of what the title is going to ask Windows for.
+    leonida_gpu::page_file::grow_ahead();
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);

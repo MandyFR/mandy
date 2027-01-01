@@ -93,7 +93,7 @@ pub(super) fn fill(at: usize, bytes: usize) -> bool {
             None
         }
     });
-    slow::spent(On::Memory, began.elapsed());
+    slow::spent(On::Memory, began);
     if heap.is_some() {
         let n = COUNT.fetch_add(1, Relaxed) + 1;
         let all = ALL.fetch_add(bytes as u64, Relaxed) + bytes as u64;

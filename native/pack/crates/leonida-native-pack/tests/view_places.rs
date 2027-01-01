@@ -32,7 +32,7 @@ fn an_nvidia_card_alone_makes_anew_what_works_out_places_in_the_heap() {
     }
     // (The second has the heap and takes nothing from it: made anew for nothing, and comes out as it was.)
     let programs = [(0x11, container(&ADDS, true)), (0x12, container(&[], true)), (0x13, container(&[], false))];
-    let nvidia = Card { nvidia: true, amd: false, rdna2: false, rdna3: false, intel: false, lanes: 32, rays: true };
+    let nvidia = Card { nvidia: true, amd: false, rdna2: false, rdna3: false, intel: false, lanes: 32, rays: true, barycentrics: true };
     let amd = Card { nvidia: false, amd: true, lanes: 64, ..nvidia };
     let at = std::env::temp_dir().join(format!("leonida-pack-places-{}", std::process::id()));
     for (card, anew) in [(nvidia, 2), (Card { nvidia: false, intel: true, ..nvidia }, 0), (Card { nvidia: false, ..nvidia }, 0), (amd, 0)] {

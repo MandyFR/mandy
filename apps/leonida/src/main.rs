@@ -15,6 +15,7 @@ mod dark_edges;
 mod detail_points;
 mod draw_records;
 #[cfg(windows)]
+mod drawn_beside;
 mod drawn_first;
 mod fgtools;
 #[cfg(windows)]
@@ -44,6 +45,7 @@ mod light_cache;
 mod late_unsubscribe;
 #[cfg(test)]
 mod launcher_contract;
+mod list_room;
 mod list_search;
 mod lists_of_returns;
 mod many_doors;
@@ -87,6 +89,7 @@ mod sooner;
 mod sound_effects;
 mod spare_jobs;
 mod stream_speed;
+mod street_lamps;
 mod subrender;
 mod reset_pass;
 mod texture_room;
@@ -99,6 +102,7 @@ mod warm;
 mod water_clock;
 mod water_order;
 mod weather;
+mod wheel_contacts;
 mod wide;
 mod title_fixes;
 mod vehicle_search;

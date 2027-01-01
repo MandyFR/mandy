@@ -416,8 +416,9 @@ struct Fading {
     since: u64,
     at: u64,
     len: u64,
-    /// A structure was built there. (Else only its memory was somebody's.)
+    /// A structure was built there. (Else only its memory was somebody's.) And whether it was one of instances.
     built: bool,
+    top: bool,
     /// Its word in the list of places, by which it is taken away. (No newer one at that place has it: [`Rays::word`].)
     word: u32,
     /// In which frame its time had come and the card was told so ([`Rays::gone`]); and in which it was told last, then or because something is built over it.
@@ -547,6 +548,8 @@ pub(crate) struct Counts {
     /// Of those: how many the engine had built with none in them.
     pub(super) of_none: AtomicU64,
     pub(super) instances: AtomicU64,
+    /// Calls that asked for structures of geometry and of instances at once.
+    pub(super) both_kinds: AtomicU64,
     pub(super) made_small: AtomicU64,
     pub(super) unpacked: AtomicU64,
     pub(super) triangles: AtomicU64,
@@ -565,6 +568,9 @@ pub(crate) struct Counts {
     /// The most bytes the engine counted in a frame for its own structures, and how many it allows.
     counted: AtomicU64,
     allowed: AtomicU64,
+    /// The structures that were left out of a frame for want of room, all of them so far, and the frames that left some out.
+    left_out_bytes: AtomicU64,
+    bytes_full: AtomicU64,
     /// Geometries with nothing to build, each time one is built or brought up to date: by the engine's record, and because they lack their corners.
     pub(super) empty: AtomicU64,
     pub(super) bare: AtomicU64,
@@ -1163,7 +1169,8 @@ impl Rays {
         if !self.card_keeps() {
             fading.retain(|f| f.at != at);
         }
-        fading.push(Fading { since: now, at, len: t.len, built: t.built.is_some(), word: if t.built.is_some() { t.word } else { NOWHERE }, gone: None, told: now });
+        let (built, top) = (t.built.is_some(), t.built.is_some_and(|b| b.top));
+        fading.push(Fading { since: now, at, len: t.len, built, top, word: if built { t.word } else { NOWHERE }, gone: None, told: now });
         drop(fading);
         if let Some((place, bytes)) = t.beside {
             self.pool.leave(place, bytes, now);
@@ -1185,6 +1192,16 @@ impl Rays {
             return None;
         }
         self.taken().get(&(address - self.structures.va)).map(|t| (t.len, t.built))
+    }
+
+    /// Whether no structure of geometry lies there now, nor one that was given back and is still whole. (Asked where every instance is looked at:
+    /// [`super::unbuilt`].)
+    pub(super) fn is_anothers(&self, address: u64) -> bool {
+        let at = address.wrapping_sub(self.structures.va);
+        match self.at(address) {
+            Some((_, Some(built))) => built.top,
+            _ => !self.fading().iter().any(|f| f.built && !f.top && f.at == at),
+        }
     }
 
     /// Whether rays may be traced through what lies there: something was built, and of instances. (An address goes from one structure to the next, and a view
@@ -1399,14 +1416,15 @@ impl Rays {
         self.old.lock().unwrap_or_else(|e| e.into_inner()).push((self.frame.load(Relaxed), buffer));
     }
 
-    /// How full the engine's own lists for rays were in a frame ([`Counts`]).
-    pub(super) fn full(&self, materials: u64, files: [u64; 2], bytes: [u64; 2]) {
+    /// How full the engine's own lists for rays were in a frame ([`Counts`]). `left_out`: the engine's own count of what found no room, which only grows.
+    pub(super) fn full(&self, materials: u64, files: [u64; 2], bytes: [u64; 2], left_out: u64) {
         let c = &self.counts;
         c.materials.fetch_max(materials, Relaxed);
         c.files_new.fetch_max(files[0], Relaxed);
         c.files_full.fetch_add(u64::from(files[0] != 0 && files[0] >= files[1]), Relaxed);
         c.counted.fetch_max(bytes[0], Relaxed);
         c.allowed.store(bytes[1], Relaxed);
+        c.bytes_full.fetch_add(u64::from(left_out > c.left_out_bytes.fetch_max(left_out, Relaxed)), Relaxed);
     }
 
     pub(super) fn frame(&self) {
@@ -1465,12 +1483,12 @@ impl Rays {
         let stretch: u64 = self.dealt.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|s| s.1).sum();
         let ((taken, memory), (kept, pool)) = (self.structures.bytes(), self.pool.bytes());
         format!(
-            "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
+            "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} calls for both kinds at once, {} made smaller; {} buffers unpacked, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, the last ends at {} MiB, triangles beside them {} of {} MiB, the last end at {} MiB; \
              {} sizes asked, {} taken, {} given back, {} without memory; geometries with nothing to build: {} by their records, {} for want of corners, beside full ones in {} structures; {} times one was named before it was built, {} times none was named; \
              of files {} given back that were no more, {} named that were another's; \
              {}; at most in a frame since the last line: \
-             {} materials (16384 fit), {} new of files; {} frames with as many new ones as may be; {} of the engine's {} MiB counted; \
+             {} materials (16384 fit), {} new of files; {} frames with as many new ones as may be; {} of the engine's {} MiB counted; {} frames left structures out for want of room there, {} in all; \
              the builds work in {} buffers of {} MiB{}",
             n(&c.built),
             n(&c.of_files),
@@ -1478,6 +1496,7 @@ impl Rays {
             n(&c.updated),
             n(&c.of_instances),
             n(&c.instances),
+            n(&c.both_kinds),
             n(&c.made_small),
             n(&c.unpacked),
             n(&c.triangles),
@@ -1506,6 +1525,8 @@ impl Rays {
             n(&c.files_full),
             c.counted.swap(0, Relaxed) >> 20,
             n(&c.allowed) >> 20,
+            n(&c.bytes_full),
+            n(&c.left_out_bytes),
             n(&c.benches),
             n(&c.bench_bytes) >> 20,
             crate::engine::bvh_pool::corners_line(),

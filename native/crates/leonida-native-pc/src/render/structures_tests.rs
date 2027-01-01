@@ -513,22 +513,74 @@ fn each_step_of_work_on_structures_is_noted_on_intels_cards_alone() {
     }
 }
 
-/// The other way round: the instances find the structure that is there, and the next one is built in its place once they are done with it.
-#[test]
-fn a_structure_asked_for_behind_instances_waits_for_them() {
-    let (all, list) = super::super::super::noted::tests::told(false, std::time::Duration::ZERO);
-    let Some(mut s) = kept_by_the_card(Some(list)) else { return };
+/// Where structures were built, in that order.
+fn places_in(all: &std::sync::Mutex<Vec<String>>) -> Vec<u64> {
+    let place = |said: &String| u64::from_str_radix(said.strip_prefix("its places: ")?.split(' ').next()?, 16).ok();
+    all.lock().unwrap().iter().filter_map(place).collect()
+}
+
+/// What was recorded between the first build and the second.
+fn between_builds(all: &std::sync::Mutex<Vec<String>>) -> Vec<String> {
+    let said = all.lock().unwrap();
+    let mut builds = said.iter().enumerate().filter(|(_, said)| said.starts_with("build ")).map(|(i, _)| i);
+    let (one, other) = (builds.next().expect("a build"), builds.next().expect("a second"));
+    said[one + 1..other].to_vec()
+}
+
+/// Whether a build reads behind this what builds before it wrote: a barrier for memory alone says nothing of structures.
+fn holds_structures(said: &str) -> bool {
+    let has = |word: u32, bits: i32| word & bits as u32 != 0;
+    // (Barriers of no texture and no buffer: what they wait for and who waits, then what was done and what will be.)
+    let groups = said.strip_prefix("barriers ").into_iter().flat_map(|all| all.split("D3D12_BARRIER_TYPE("));
+    groups.filter_map(|group| group.strip_prefix("0) ")?.split_once(": ")).any(|(_, words)| {
+        let words: Vec<u32> = words.split_whitespace().map(|word| u32::from_str_radix(word, 16).expect("a word")).collect();
+        words.chunks_exact(4).any(|b| {
+            has(b[0], D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0)
+                && has(b[1], D3D12_BARRIER_SYNC_ALL.0 | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0)
+                && has(b[2], D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0)
+                && has(b[3], D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0)
+        })
+    })
+}
+
+/// A structure nobody has built yet, asked for behind the instances that name it: it is built in front of them all the same, and they wait until it is.
+fn built_in_front_of_its_instances(mut s: Scene, all: &std::sync::Mutex<Vec<String>>) {
     let ([record, top], [at, to]) = one_and_its_instances(&mut s);
+    all.lock().unwrap().clear();
     // SAFETY: records of the test's.
-    unsafe {
-        s.d.rec.build(&[record], &[at], &[]);
+    unsafe { s.d.rec.build(&[top, record], &[to, at], &[]) };
+    assert_eq!(places_in(all), [at, to], "what is named, and then who names it");
+    assert!(between_builds(all).iter().any(|said| holds_structures(said)), "{:?}", between_builds(all));
+    assert_eq!(s.d.r.rays.counts.both_kinds.load(Relaxed), 1);
+}
+
+#[test]
+fn a_structure_asked_for_behind_instances_is_built_in_front_of_them() {
+    let (all, list) = super::super::super::noted::tests::told(false, std::time::Duration::ZERO);
+    let Some(s) = kept_by_the_card(Some(list)) else { return };
+    built_in_front_of_its_instances(s, all);
+}
+
+/// Structures of one call are built beside each other, also where the call asks for instances between them: those alone wait.
+#[test]
+fn structures_of_one_call_are_built_beside_each_other() {
+    for with_instances in [false, true] {
+        let (all, list) = super::super::super::noted::tests::told(false, std::time::Duration::ZERO);
+        let Some(mut s) = Scene::with(Some(list)) else { return };
+        let ([record, top], [at, to]) = one_and_its_instances(&mut s);
+        let geometry = s.geometry([57, 6], [3, 3], 0, HIGH + 0x400, HIGH + 0x100, 12);
+        let (second, beside) = s.record(4, &[geometry], 0);
         all.lock().unwrap().clear();
-        s.d.rec.build(&[top, record], &[to, at], &[]);
+        // SAFETY: records of the test's.
+        match with_instances {
+            false => unsafe { s.d.rec.build(&[record, second], &[at, beside], &[]) },
+            true => unsafe { s.d.rec.build(&[record, top, second], &[at, to, beside], &[]) },
+        }
+        assert_eq!(places_in(all), [at, beside, to][..2 + usize::from(with_instances)]);
+        assert!(!between_builds(all).iter().any(|said| said.starts_with("barriers")), "{:?}", between_builds(all));
+        assert_eq!(s.d.r.rays.counts.both_kinds.load(Relaxed), u64::from(with_instances));
+        assert!(s.d.r.rays.line().contains(&format!("), {} calls for both kinds at once, ", u8::from(with_instances))), "{}", s.d.r.rays.line());
     }
-    let order = kinds_in(&all);
-    let builds: Vec<_> = order.iter().enumerate().filter(|(_, kind)| **kind == "build").map(|(i, _)| i).collect();
-    assert_eq!(builds.len(), 2, "{order:?}");
-    assert!(order[builds[0]..builds[1]].contains(&"barriers"), "{order:?}");
 }
 
 /// Where the card says itself which structures are there, instances are looked up once it has said so of what is built in the same call.
@@ -547,15 +599,22 @@ fn instances_wait_for_a_structure_of_the_same_call() {
     assert_eq!(dispatches, 4, "{order:?}");
 }
 
-/// Without the switch the processor keeps that list, as it always did, and not one program, barrier or list more is recorded for it.
+/// Where the processor keeps that list a structure and the instances that name it are built one behind the other as well, whichever is asked for first,
+/// and no program is recorded for the list.
 #[test]
-fn nothing_more_is_recorded_where_the_processor_keeps_the_list() {
+fn instances_and_a_structure_of_one_call_are_not_built_beside_each_other() {
     let (all, list) = super::super::super::noted::tests::told(false, std::time::Duration::ZERO);
     let Some(s) = Scene::with(Some(list)).filter(|_| super::super::super::rays::tests::nobody_asked()) else { return };
     assert!(!s.d.r.rays.card_keeps());
-    // (As main had it before the card could keep that list: the instances are looked up and counted, what is kept beside the structure is written, and both are built.)
-    let as_ever = ["barriers", "dispatch", "barriers", "copy", "barriers", "dispatch", "build", "build", "barriers"];
-    assert_eq!(asked_for_in_one_call(s, &all), as_ever);
+    let mut order = asked_for_in_one_call(s, &all);
+    order.dedup();
+    // (What is kept beside the structure is written and it is built; then the instances are looked up and counted, and theirs is built.)
+    let wanted = ["barriers", "dispatch", "build", "barriers", "dispatch", "barriers", "copy", "barriers", "build", "barriers"];
+    assert_eq!(order, wanted);
+
+    let (all, list) = super::super::super::noted::tests::told(false, std::time::Duration::ZERO);
+    let Some(s) = Scene::with(Some(list)) else { return };
+    built_in_front_of_its_instances(s, all);
 }
 
 /// What it costs that the card itself says which structures are there: beside so many builds in one call, and for the thread that records.
@@ -817,7 +876,7 @@ fn rays_hit_what_was_described() {
     assert_eq!((got[0], got[1]), (MISS, hit(50000, 2.0, 3, 0.0)));
     s.d.rec.tell();
     let line = s.d.r.rays.line();
-    assert!(line.contains("2 built (0 of the game's files, 0 in place of an update), 2 brought up to date, 4 of instances (6 instances), 1 made smaller; 2 buffers unpacked"), "{line}");
+    assert!(line.contains("2 built (0 of the game's files, 0 in place of an update), 2 brought up to date, 4 of instances (6 instances), 0 calls for both kinds at once, 1 made smaller; 2 buffers unpacked"), "{line}");
 
     // Instances the card's builder must not see (it may never come back from them): of a structure that was given back, of memory nothing was
     // built in, of an address that is not ours or in the middle of ours, and one that lies nowhere. The good one behind them is hit.

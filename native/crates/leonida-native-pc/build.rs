@@ -61,6 +61,10 @@ const INSTEAD: &[(&str, &str, &str)] = &[
         "#[path = \"dlssnr/apart.rs\"]\npub(crate) mod apart;\n#[path = \"dlssnr/backoff.rs\"]\nmod backoff;\n#[path = \"dlssnr/caller.rs\"]\nmod caller;\n#[path = \"dlssnr/digest.rs\"]\nmod digest;\n#[path = \"dlssnr/direct.rs\"]\nmod direct;\n",
     ),
     ("dlssnr.rs", "    let _direct = list.list.section();\n", ""),
+    // (Where a lost card stood is noted by `render/stood.rs` here.)
+    ("dlssnr.rs", "/// What a lost card's report calls its work (`crate::standing`).\npub(crate) const CARD: &str = \"layer: DLSS 5\";\n", ""),
+    ("dlssnr.rs", "            // (For a lost card's report: whether it stood in this.)\n            let noted = l.upscales(CARD);\n", ""),
+    ("dlssnr.rs", "            l.upscaled(noted);\n", ""),
     ("xess.rs", "std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf))", "crate::folder_with(\"xess\", LIBRARY)"),
     (
         "xefg.rs",
@@ -189,6 +193,7 @@ const PROGRAMS: &[(&str, &str, &str, &str, &[&str])] = &[
     ("rays_instances", "rays", "cs_6_6", "instances", &[]),
     ("rays_places", "rays", "cs_6_6", "places", &[]),
     ("alike_corner", "alike", "vs_6_6", "corner", &[]),
+    ("alike_surface", "alike", "vs_6_6", "surface", &[]),
     ("rectangles", "rectangles", "gs_6_0", "main", &[]),
     ("rectangles_c4_t2", "rectangles", "gs_6_0", "main", &["-DCOLOUR=float4", "-DFIRST=float2"]),
     ("noughts", "noughts", "cs_6_6", "main", &[]),
@@ -259,7 +264,7 @@ fn compiler() -> PathBuf {
 type Made = (&'static str, &'static str, &'static str, &'static str, &'static [&'static str]);
 
 macro_rules! shorter {
-    ($(($hash:literal, $stage:ident, $binds:literal, $nvidia:literal, $name:literal, $profile:literal, $source:literal, [$($more:literal),*])),* $(,)?) => {
+    ($(($hash:literal, $stage:ident, $binds:literal, $nvidia:literal, $name:literal, $profile:literal, $source:literal, [$($more:literal),*] $(, [$($says:tt)*])?)),* $(,)?) => {
         &[$((concat!("shorter-", $name), concat!("shorter/", $source), $profile, "main", &["-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug", $($more),*])),*]
     };
 }
@@ -305,6 +310,12 @@ fn programs(out: &Path) {
     println!("cargo:rerun-if-changed=src/render/shorter/list.rs");
     println!("cargo:rerun-if-env-changed=DXC");
     let (dxc, next, failed) = (compiler(), AtomicUsize::new(0), Mutex::new(Vec::new()));
+    // (For tests alone, which ask it what stands in a program: `render/shorter/listing.rs`.)
+    println!("cargo:rustc-env=LEONIDA_NATIVE_DXC={}", dxc.display());
+    // (Without its switch a form for the quad mask is the plain one: it leaves no pixel out, and reads its words at other rows.)
+    for (name, .., more) in SHORTER {
+        assert_eq!(name.contains("quad-mask"), more.iter().any(|m| m.starts_with("-DQUAD")), "{name}: a form for the quad mask has its switch, and no other form has");
+    }
     let all: Vec<&Made> = PROGRAMS.iter().chain(SHORTER).collect();
     std::thread::scope(|s| {
         for _ in 0..4 {
