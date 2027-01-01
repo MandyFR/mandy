@@ -864,7 +864,7 @@
         "setting.desired_fps.label": "Desired frame rate",
         "setting.directional_screen_space_shadow_quality.about": "How fine the sun’s small shadows are, close to things.",
         "setting.directional_screen_space_shadow_quality.label": "Sun screen-space shadows",
-        "setting.directional_shadow_quality.about": "How fine the shadows cast by the sun are.",
+        "setting.directional_shadow_quality.about": "How fine the shadows cast by the sun are. With ray tracing on, “Ray-traced sun shadows” counts.",
         "setting.directional_shadow_quality.label": "Sun shadow quality",
         "setting.dlss_rr.about": "Cleans the grain of ray-traced light and reflections. Costs some frames a second. NVIDIA RTX cards with DLSS.",
         "setting.dlss_rr.label": "DLSS Ray Reconstruction",

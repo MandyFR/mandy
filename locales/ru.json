@@ -866,7 +866,7 @@
     "setting.desired_fps.label": "Желаемая частота кадров",
     "setting.directional_screen_space_shadow_quality.about": "Чёткость мелких теней от солнца вплотную к предметам.",
     "setting.directional_screen_space_shadow_quality.label": "Экранные тени солнца",
-    "setting.directional_shadow_quality.about": "Чёткость теней от солнца.",
+    "setting.directional_shadow_quality.about": "Чёткость теней от солнца. С трассировкой лучей важна настройка «Тени солнца с трассировкой лучей».",
     "setting.directional_shadow_quality.label": "Качество теней солнца",
     "setting.dlss_rr.about": "Убирает зерно света и отражений с трассировкой лучей. Стоит части кадров. NVIDIA RTX с DLSS.",
     "setting.dlss_rr.label": "DLSS Ray Reconstruction",
