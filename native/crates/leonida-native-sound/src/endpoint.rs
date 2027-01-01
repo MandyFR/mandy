@@ -146,12 +146,9 @@ impl On {
     }
 }
 
-/// `elsewhere` is `Some` if the others were tried; the id in it may be one that could not be read.
-fn began_on(named: impl FnOnce() -> Option<String>, elsewhere: Option<Option<String>>) -> On {
-    match elsewhere {
-        Some(id) => On { id, elsewhere: true },
-        None => On { id: named(), elsewhere: false },
-    }
+/// `elsewhere` is what [`elsewhere`] began on, if it was asked.
+fn began_on(named: impl FnOnce() -> Option<String>, elsewhere: Option<On>) -> On {
+    elsewhere.unwrap_or_else(|| On { id: named(), elsewhere: false })
 }
 
 impl Breaks {
@@ -394,7 +391,7 @@ unsafe fn in_stereo(switch: *mut u8, begin: impl FnOnce() -> u32) -> u32 {
     }
 }
 
-fn elsewhere(named: Option<&IMMDevice>, worn: u32, switch: *mut u8, begin: &dyn Fn(*mut c_void, u32) -> u32, say: bool) -> (u32, Now, Option<String>) {
+fn elsewhere(named: Option<&IMMDevice>, worn: u32, switch: *mut u8, begin: &dyn Fn(*mut c_void, u32) -> u32, say: bool) -> (u32, Now, On) {
     let mut failed = None;
     if let Some(named) = named {
         let (output, why) = look_at(named);
@@ -408,7 +405,7 @@ fn elsewhere(named: Option<&IMMDevice>, worn: u32, switch: *mut u8, begin: &dyn 
             if yes(answer) {
                 tracing::info!("sound: plays on {} in stereo", output.name());
                 stereo_for(&output);
-                return (answer, Now::Plays, output.id);
+                return (answer, Now::Plays, On { id: output.id, elsewhere: false });
             }
         }
         failed = output.id;
@@ -419,7 +416,7 @@ fn elsewhere(named: Option<&IMMDevice>, worn: u32, switch: *mut u8, begin: &dyn 
             if say {
                 tracing::warn!("sound: Windows does not tell which other outputs there are: {e}");
             }
-            return (0, Now::Silent, None);
+            return (0, Now::Silent, On::default());
         }
     };
     let outputs: Vec<Output> = devices.iter().map(|device| look_at(device).0).collect();
@@ -438,13 +435,13 @@ fn elsewhere(named: Option<&IMMDevice>, worn: u32, switch: *mut u8, begin: &dyn 
             tracing::info!("sound: plays on {} instead (form {:?}, worn on the head: {})", output.name(), output.form, yes(worn));
             // (Only what is in the way of the right one can go.)
             let right = failed.filter(|_| named.is_some_and(|named| !lets_others(named)));
-            return (answer, right.map_or(Now::Plays, Now::Elsewhere), output.id.clone());
+            return (answer, right.map_or(Now::Plays, Now::Elsewhere), On { id: output.id.clone(), elsewhere: true });
         }
     }
     if say {
         tracing::error!("sound: none of {} outputs has spatial sound: the game is silent until one has", outputs.len());
     }
-    (0, Now::Silent, None)
+    (0, Now::Silent, On::default())
 }
 
 /// The outputs that are there.
@@ -643,12 +640,12 @@ mod tests {
 
     #[test]
     fn began_on_prefers_the_output_elsewhere_started() {
-        assert_eq!(began_on(|| Some("B".into()), Some(Some("C".into()))), elsewhere_on(Some("C")));
+        assert_eq!(began_on(|| Some("B".into()), Some(elsewhere_on(Some("C")))), elsewhere_on(Some("C")));
     }
 
     #[test]
     fn began_on_does_not_fall_back_when_elsewhere_started_without_a_readable_id() {
-        assert_eq!(began_on(|| Some("B".into()), Some(None)), elsewhere_on(None));
+        assert_eq!(began_on(|| Some("B".into()), Some(elsewhere_on(None))), elsewhere_on(None));
     }
 
     #[test]
