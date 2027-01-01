@@ -9,7 +9,8 @@
 # A package has the release files in /usr/share/mandy; the launcher offers to install them in ~/Mandy (selfinstall.rs).
 #
 # make-release-linux.sh --launcher <Mandy> --leonida <leonida.exe> --recipes <pipeline-recipes.bin>
-#   --shader-replace <folder> --runtime <folder with the three DLLs> --out <folder> [--version <x.y.z>]
+#   --shader-replace <folder> --shader-pack <all.bin, as pack.mjs presses that folder> --runtime <folder with the three DLLs>
+#   --out <folder> [--version <x.y.z>]
 #   [--native <folder with the native engine's programs, as scripts/build_native.ps1 leaves them>]
 #   [--bc250-driver <bc250-directmesh-1.4.tar.gz, as tools/bc250-driver/build.sh makes it>]
 #
@@ -24,13 +25,13 @@ version=$(sed -n 's/^  "version": "\(.*\)",$/\1/p' "$launcher_dir/src-tauri/taur
 declare -A in=()
 while [ $# -gt 0 ]; do
   case $1 in
-    --launcher | --leonida | --recipes | --shader-replace | --runtime | --out | --native | --bc250-driver) in[${1#--}]=$(realpath -m "${2:?$1}") ;;
+    --launcher | --leonida | --recipes | --shader-replace | --shader-pack | --runtime | --out | --native | --bc250-driver) in[${1#--}]=$(realpath -m "${2:?$1}") ;;
     --version) version=${2:?} ;;
     *) die "unknown option $1" ;;
   esac
   shift 2
 done
-for key in launcher leonida recipes shader-replace runtime out; do [ -n "${in[$key]:-}" ] || die "--$key is missing"; done
+for key in launcher leonida recipes shader-replace shader-pack runtime out; do [ -n "${in[$key]:-}" ] || die "--$key is missing"; done
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(\+[0-9A-Za-z.]+)?$ ]] || die "not a version: $version"
 [ "$(head -c4 "${in[launcher]}" | tail -c3)" = ELF ] || die "not a Linux launcher: ${in[launcher]}"
 [ "$(head -c2 "${in[leonida]}")" = MZ ] || die "not a Windows program: ${in[leonida]}"
@@ -40,6 +41,9 @@ if [ -n "${in[bc250-driver]:-}" ]; then
   echo "$wanted  ${in[bc250-driver]}" | sha256sum -c --quiet - || die "not the driver bc250.rs names: ${in[bc250-driver]}"
 fi
 [ -f "${in[shader-replace]}/shadow-atlas-layout" ] || die "no shadow-atlas-layout mark in ${in[shader-replace]}: not a build of this tree"
+[ "$(head -c8 "${in[shader-pack]}")" = MANDYBR1 ] || die "not made by pack.mjs: ${in[shader-pack]}"
+[ -z "$(find "${in[shader-replace]}" -type f ! -name '*.part' -newer "${in[shader-pack]}" -print -quit)" ] ||
+  die "${in[shader-replace]} has files newer than ${in[shader-pack]}: press it again"
 
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 files=$work/mandy-linux64; mkdir -p "$files/licenses" "${in[out]}"
@@ -49,7 +53,10 @@ put "${in[recipes]}" pipeline-recipes.bin
 for dll in vcruntime140.dll vcruntime140_1.dll msvcp140.dll; do put "${in[runtime]}/$dll" $dll; done
 put "$repo/LICENSE" LICENSE
 put "$repo/THIRD-PARTY-NOTICES.txt" licenses/THIRD-PARTY-NOTICES.txt
-cp -r --no-preserve=mode "${in[shader-replace]}" "$files/shader-replace"
+# As in the zip for Windows, in one file: the game takes that one before any beside it, so a package with loose ones, put over an
+# install that had it, would leave the programs of the release before in use.
+mkdir -p "$files/shader-replace/packed"
+put "${in[shader-pack]}" shader-replace/packed/all.bin
 if [ -n "${in[native]:-}" ]; then
   # (In scripts/, as in the zip for Windows: launchers up to 2.2.1 take it from nowhere else. The launcher puts it in its place.)
   mkdir -p "$files/scripts/native/D3D12" "$files/licenses/native"
