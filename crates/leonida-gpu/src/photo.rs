@@ -250,9 +250,11 @@ fn read(host: &Host, shown: &Shown) -> Option<Picture> {
         }
         crate::barriers::record_textures(&list.list, &read);
         let first = &shown.first.texture;
-        let mut drawn = crate::planes::record(host, &list.list, &target, [width, height], format, first, format, false);
+        // The whole of our picture: the window's frame (`planes::aspect_viewport`) makes up for DWM's stretch, which a
+        // file does not get.
+        let mut drawn = crate::planes::record_framed(host, &list.list, &target, [width, height], format, first, format, false, None);
         for plane in &over {
-            drawn &= crate::planes::record(host, &list.list, &target, [width, height], format, &plane.0.texture, plane.1, true);
+            drawn &= crate::planes::record_framed(host, &list.list, &target, [width, height], format, &plane.0.texture, plane.1, true, None);
         }
         list.list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
         let back = crate::capture::read_back(&host.device, &list.list, &target);
