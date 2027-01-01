@@ -11,7 +11,7 @@
 //! - **Mods made for a host that loads the game** wait for that call of the host's, which nobody makes here: it is made once for whoever stands in its place
 //!   ([`Awaited`]).
 //! - Left out, and said: MFG Unlocker and OptiScaler, which stand in for libraries of NVIDIA's that this engine has its own way with.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HANDLE, HMODULE};
@@ -56,14 +56,6 @@ pub fn tick() {
 
 fn files(base: usize, size: u32, entry: u32) {
     let dirs = mod_files::dirs();
-    let is_mod = |file: &Path| file.is_file() && (mod_files::has_ext(file, "dll") || mod_files::has_ext(file, "asi"));
-    let names: Vec<String> = dirs
-        .iter()
-        .filter_map(|dir| std::fs::read_dir(dir).ok())
-        .flat_map(|files| files.flatten().map(|file| file.path()))
-        .filter(|file| is_mod(file))
-        .map(|file| mod_files::file_stem(&file))
-        .collect();
     let beside = std::env::var_os("LEONIDA_PROGRAM_DIR").map(std::path::PathBuf::from);
     let mut loaders = Vec::new();
     if let Some(proxy) = beside.as_ref().map(|dir| dir.join("winmm.dll")).filter(|file| file.is_file()) {
@@ -72,12 +64,9 @@ fn files(base: usize, size: u32, entry: u32) {
             Some(is) => tracing::warn!("mods: {} is {:?}, which works with the usual engine only: it is not loaded", proxy.display(), is.tool),
         }
     }
-    let menu = mod_files::fills_the_pause_menu();
-    if names.is_empty() && loaders.is_empty() && menu.is_none() {
-        return;
-    }
+    let Some(all) = what_is_loaded(beside.as_deref(), &dirs, &loaders, mod_files::fills_the_pause_menu()) else { return };
     // (Before them: one that ends the program as it is loaded is then the last thing the log has.)
-    tracing::info!("mods: loading {}", loaders.iter().map(|file| file.display().to_string()).chain(menu.map(str::to_owned)).chain(names).collect::<Vec<_>>().join(", "));
+    tracing::info!("mods: loading {all}");
     let before = ours(base);
     let awaited = Awaited::before_the_mods(base);
     let host = crate::host_name::apply();
@@ -113,6 +102,32 @@ fn files(base: usize, size: u32, entry: u32) {
     if let Err(e) = std::thread::Builder::new().name("mods' changes".into()).stack_size(256 << 10).spawn(watches) {
         tracing::warn!("mods: what they change in vain is not said: {e}");
     }
+}
+
+/// The mods there are, for the log; `None` for none: the loaders beside `leonida.exe`, the one with a menu, and the files of the mods folders `dirs`.
+fn what_is_loaded(beside: Option<&Path>, dirs: &[PathBuf], loaders: &[PathBuf], menu: Option<&str>) -> Option<String> {
+    let menu = menu.map(|menu| match plugins(beside, dirs).join(", ") {
+        none if none.is_empty() => menu.to_owned(),
+        plugins => format!("{menu} (its plugins: {plugins})"),
+    });
+    let names = dirs.iter().flat_map(|dir| mods_in(dir, &["dll", "asi"]));
+    let all: Vec<String> = loaders.iter().map(|file| file.display().to_string()).chain(menu).chain(names).collect();
+    (!all.is_empty()).then(|| all.join(", "))
+}
+
+/// The plugins of the loader with a menu, which loads them itself: the `.asi` files in `plugins` of its folder, and that is no folder with mods. It is started
+/// from beside `leonida.exe` where both its files are there, or else from the first of `dirs` that has it (`mod_files::start_the_menu_host`).
+fn plugins(beside: Option<&Path>, dirs: &[PathBuf]) -> Vec<String> {
+    let is_there = |dir: &&Path| ["vise_core.dll", "xinput1_4.dll"].iter().all(|file| dir.join(file).is_file());
+    let home = beside.filter(is_there).map(Path::to_owned).or_else(|| mod_files::menu_hosts(dirs).next());
+    home.map_or_else(Vec::new, |home| mods_in(&home.join("plugins"), &["asi"]))
+}
+
+/// The names of the files of these `kinds` that lie right in `dir`.
+fn mods_in(dir: &Path, kinds: &[&str]) -> Vec<String> {
+    let is_mod = |file: &PathBuf| file.is_file() && kinds.iter().any(|kind| mod_files::has_ext(file, kind));
+    let files = std::fs::read_dir(dir).into_iter().flat_map(|files| files.flatten().map(|file| file.path()));
+    files.filter(is_mod).map(|file| mod_files::file_stem(&file)).collect()
 }
 
 /// The call by which a host loads the game, `LoadLibraryExW`: where the main program has that function's address, what stood there before the mods came, and
@@ -404,6 +419,54 @@ mod tests {
         assert_eq!((slot_of(base, "LoadLibraryEx"), slot_of(base, "GetProcAddress")), (None, None));
         put(0x40 + 0x90, &0u32.to_le_bytes());
         assert_eq!(slot_of(base, "LoadLibraryExW"), None, "it asks for nothing");
+    }
+
+    /// The loader with a menu loads what lies in its folder `plugins` by itself, and its name alone does not say which of them a game had.
+    #[test]
+    fn the_plugins_of_the_loader_with_a_menu_are_named() {
+        const CORE: &str = "vise_core.dll";
+        let root = std::env::temp_dir().join(format!("leonida-plugins-are-named-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let put = |name: &str| {
+            let file = root.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"").unwrap();
+        };
+        let (beside, dirs) = (root.join("bin"), [root.join("mods"), root.join("bin/mods")]);
+        let said = |menu| what_is_loaded(Some(&beside), &dirs, &[], menu);
+        assert_eq!(said(None), None, "no mods, and no folder for them");
+        put("mods/b.dll");
+        put("mods/a.txt");
+        put("mods/vise/plugins/alone.asi");
+        assert_eq!(said(None).unwrap(), "b", "its plugins without it are nobody's");
+        // Without the folder, and with nothing in it that is loaded, all is as it was.
+        put("bin/mods/vise/vise_core.dll");
+        assert_eq!(said(Some(CORE)).unwrap(), "vise_core.dll, b");
+        put("bin/mods/vise/plugins/locales/fr.json");
+        put("bin/mods/vise/plugins/folder.asi/x");
+        put("bin/mods/vise/plugins/off.asi.disabled");
+        assert_eq!(said(Some(CORE)).unwrap(), "vise_core.dll, b");
+        for name in ["VImenu.asi", "Jörg's cars, v1.2.ASI", "ä 日本 (2).asi", "helper.dll"] {
+            put(&format!("bin/mods/vise/plugins/{name}"));
+        }
+        let all = said(Some(CORE)).unwrap();
+        let (named, rest) = all.strip_prefix("vise_core.dll (its plugins: ").unwrap().split_once("), ").unwrap();
+        assert_eq!(rest, "b");
+        for name in ["VImenu", "Jörg's cars, v1.2", "ä 日本 (2)"] {
+            assert!(format!(", {named}, ").contains(&format!(", {name}, ")), "{name} in {named}");
+        }
+        assert_eq!(named.matches(", ").count(), 3, "a library a plugin brings along is none: {named}");
+        assert!(!all.contains(['\\', '/']), "names alone: {all}");
+        // The folder above comes first, as it is started, and the one beside `leonida.exe` before both, where its two files are.
+        put("mods/vise/vise_core.dll");
+        assert_eq!(said(Some(CORE)).unwrap(), "vise_core.dll (its plugins: alone), b");
+        put("bin/vise_core.dll");
+        put("bin/plugins/near.asi");
+        assert_eq!(said(Some(CORE)).unwrap(), "vise_core.dll (its plugins: alone), b");
+        put("bin/xinput1_4.dll");
+        assert_eq!(said(Some(CORE)).unwrap(), "vise_core.dll (its plugins: near), b");
+        assert_eq!(what_is_loaded(Some(&beside), &[], &[root.join("winmm.dll")], None).unwrap(), root.join("winmm.dll").display().to_string());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// `name` of a library that is loaded, called with one number (functions that take none pass over it).
