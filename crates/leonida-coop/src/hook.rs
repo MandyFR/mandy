@@ -44243,6 +44243,12 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             if p_ptr > 0x10000 || v_ptr > 0x10000 {
                 crate::coop::clear_peer_entity_ptrs_for_streaming(peer.peer_id);
             }
+            // Leonida: the parked one stays known, unless the title has taken it.
+            if peer.parked_veh_ptr > 0x10000
+                && !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, peer.parked_veh_ptr)
+            {
+                crate::coop::clear_peer_parked_veh_ptr(peer.peer_id);
+            }
             release_coop_veh_pin_for_peer(base, rvas, coop_peer_spawn_key(peer.peer_id));
             release_coop_ped_pin_for_peer(base, rvas, coop_peer_spawn_key(peer.peer_id));
             crate::creation::cancel(coop_peer_spawn_key(peer.peer_id));
