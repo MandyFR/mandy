@@ -1360,8 +1360,11 @@ impl Views {
     unsafe fn give_views(&self, place: u32, sum: u64, record: u64) {
         for borrower in self.places.written(place, sum) {
             self.counts.given.fetch_add(1, Relaxed);
+            let ready = &self.slots[borrower as usize].ready;
+            _ = ready.compare_exchange(1, heaps::GIVEN, AcqRel, Relaxed);
             // SAFETY: the caller's. (If the engine writes it just now, it says so afterwards, and the view is made again.)
             unsafe { self.own_view(borrower, record - 32 * u64::from(place) + 32 * u64::from(borrower), false) };
+            _ = ready.compare_exchange(heaps::GIVEN, 1, AcqRel, Relaxed);
         }
     }
 

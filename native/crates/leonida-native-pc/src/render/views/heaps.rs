@@ -8,6 +8,10 @@
 //!
 //! What the engine writes goes into the present heap at once: it writes a place when nobody reads what was there, and a draw of the same frame wants
 //! it. A list that is still recorded may have an older heap, which gets it too. The others are marked.
+//!
+//! What a borrower is given goes into every heap a list has: an entry of a ready table may borrow another place's view, and the word that tells programs whose
+//! is one for all heaps. Where that other place is written anew, the entry gets a view of its own and another word at once ([`GIVEN`]), and a list on its way with
+//! an older heap reads that word, and finds its view with it. (Nobody was given the entry's own slot while it borrowed, or not for some frames: `Vacant`.)
 use std::sync::RwLock;
 use std::sync::RwLockReadGuard;
 use std::sync::atomic::fence;
@@ -26,6 +30,9 @@ fn at_once() -> bool {
     static IS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| leonida_native_core::switch::on("LEONIDA_NATIVE_RENDER_VIEWS_AT_ONCE"));
     *IS
 }
+
+/// Of an entry of a ready table ([`Slot::ready`]): it borrowed a view and is given its own just now.
+pub(super) const GIVEN: u8 = 2;
 
 /// Where a view is written. (Beside the plain heap, but for the last two.)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,6 +283,7 @@ impl Views {
         if behind {
             h.coming.fetch_add(1 << 32, AcqRel);
         }
+        let given = !behind && self.slots[slot as usize].ready.load(Acquire) == GIVEN;
         {
             let present = h.present();
             create(self.plain.at(slot));
@@ -287,6 +295,9 @@ impl Views {
                         v.behind[word].fetch_and(!bit, AcqRel);
                     }
                 } else {
+                    if given && v.held.load(Acquire) != 0 {
+                        self.copy_into(&v.heap, slot, slot, 1);
+                    }
                     // (Always, though it may be marked: who brings that heap up to date may have taken the mark just now, with the view from before.)
                     v.behind[word].fetch_or(bit, AcqRel);
                 }
@@ -587,6 +598,48 @@ pub(in crate::render) mod tests {
         v.turn_heaps();
         assert_eq!(v.present().serial(), third.serial + 1);
         assert!((70..75).all(|slot| !v.present().is_behind(slot)));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// An entry of a ready table borrows a place's view. That place is written anew while a list is on its way with an older heap: by the entry's new word it finds
+    /// what the entry showed all along.
+    #[test]
+    fn a_list_on_its_way_finds_the_view_a_borrower_was_given() {
+        let Some(gpu) = Gpu::get() else { return };
+        let v = views(&gpu.device);
+        let number = numbers(&gpu, &v);
+        let memory = vec![0u64; 4 * 6000];
+        let heap = memory.as_ptr() as u64;
+        let device = Writer::new(v.clone(), (&raw const heap) as usize);
+        let at = |slot: u32| heap + 32 * u64::from(slot);
+        let lender = |n: u32| {
+            let (mut desc, BufferView { address, .. }) = ([0u32; 16], number(0));
+            (desc[0], desc[1], desc[2], desc[4], desc[6], desc[8]) = (39, 1, 0x1688, 4 * n, 16, 1);
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            device.placed(at(100), false, &[1; 14], &desc);
+            // SAFETY: a record in memory of this test's.
+            unsafe { v.record(100, at(100)) };
+        };
+        lender(1);
+        // SAFETY: as before.
+        unsafe {
+            std::ptr::copy_nonoverlapping(at(100) as *const Words, at(5000) as *mut Words, 1);
+            v.entry(5000, at(5000));
+        }
+        assert_eq!(v.of(5000), 100);
+        let mut list = bound(&gpu, &v);
+        list.is_recorded();
+        assert_eq!(comes(&v, 70), list.serial + 1);
+        lender(2);
+        assert_eq!((v.of(5000), v.counts.given.load(Relaxed)), (5000, 1));
+        let Some(read) = words(&gpu, &v, list.heap(), &[5000, 100]) else { return };
+        assert_eq!((read, words(&gpu, &v, &v.present(), &[5000, 100]).unwrap()), (vec![1004, 1004], vec![1004, 1008]));
+        // And every heap has both, once its turn comes.
+        drop(list);
+        for _ in 0..HEAPS {
+            comes(&v, 70);
+            assert_eq!(words(&gpu, &v, &v.present(), &[5000, 100]).unwrap(), [1004, 1008]);
+        }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
