@@ -100,6 +100,20 @@ fn nothing_is_missing_only_for_what_was_looked_at() {
 }
 
 #[test]
+fn a_preparation_goes_by_the_files_beside_the_pack() {
+    let folder = test_folder("beside-forms");
+    std::fs::create_dir_all(&folder).unwrap();
+    let files = [super::super::packed::FILE, super::super::woven::FILE].map(|name| folder.join(name));
+    files.iter().for_each(|file| std::fs::write(file, b"1").unwrap());
+    let places = Places { programs: folder.join("render.pack"), pipelines: folder.clone() };
+    crate::render::beside::TEST_WANTED.set(Some(true));
+    let of = depends(&places);
+    crate::render::beside::TEST_WANTED.set(None);
+    assert!(files.iter().all(|file| of.contains(file)), "one that comes later is looked at");
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
 fn both_see_the_same_sheet() {
     let one = Shared::new().unwrap();
     // (The other process has a handle of its own for the same memory.)

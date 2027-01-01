@@ -75,7 +75,7 @@ impl Places {
     }
 
     /// The pack beside it with several lanes in a thread ([`super::woven`]), where they are wanted; or why it is left out.
-    fn woven(&self) -> Option<Result<PathBuf, String>> {
+    pub(super) fn woven(&self) -> Option<Result<PathBuf, String>> {
         super::woven::wanted().then(|| beside::file(&self.programs, super::woven::FILE, super::woven::made_for))?
     }
 
