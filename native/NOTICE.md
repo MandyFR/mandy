@@ -2014,7 +2014,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 - From clancy-larp v3.1.17 (`d89b16bb`, ka1qux, GPL-3.0-or-later): a pipeline the driver refuses for a moment is asked for again. That no draw waits meanwhile, and that what the
   driver was at for long is not asked for again, is ours.
 
-`crates/leonida-native-pc/src/engine/object_room.rs` (`TASKS_POOL`), `../apps/leonida/src/crowd_room.rs` (the workers' objects) (both engines)
+`crates/leonida-native-pc/src/engine/object_room.rs` (`TASKS_POOL`), `../apps/leonida/src/crowd_room.rs` (models of 192 bytes) (both engines)
 
 - From clancy-larp v3.1.17 (`d89b16bb`, ka1qux, GPL-3.0-or-later), its `engine/object_room.rs`: the pool and the count in the log. The larger number it gives the pool
   is not taken over; the look into the table beside it is ours.
