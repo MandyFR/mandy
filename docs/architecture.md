@@ -107,7 +107,9 @@ is counted by reason above it, and does not make the command fail.
 
 Hand-written replacements for some shaders live in [`shaders/replace`](../shaders/replace). A release holds them
 compiled in `shader-replace` beside `leonida.exe`, which the game reads unless `LEONIDA_SHADER_REPLACE=0` (or names
-another folder; a source build takes `target\shader-replace`). Which sources make up the translation's cache key is listed in
+another folder; a source build takes `target\shader-replace`). In a release they are one file pressed with Brotli,
+`shader-replace\packed\all.bin` (`launcher/scripts/pack.mjs`), which the first start unpacks into `cache\shader-replace`
+(`crates/leonida-packed`); loose files beside it are an older release's and are not read. Which sources make up the translation's cache key is listed in
 `leonida_shader::sources()` (`crates/leonida-shader/src/lib.rs`): a change there invalidates the players' translated
 shaders ([releases.md](releases.md) has the `NONE` / `PARTIAL` / `FULL` labels).
 
