@@ -313,7 +313,8 @@ impl State {
             system::end("its window is gone");
             return Ok(());
         }
-        if self.chain.as_ref().is_some_and(|c| (c.size, c.format) != (size, shown)) {
+        // (One whose buffers could not be had again after a change is changed anew, back to the size it was too: nothing is drawn into a missing one.)
+        if self.chain.as_ref().is_some_and(|c| (c.size, c.format) != (size, shown) || c.targets.len() != c.buffers as usize) {
             self.catch_up()?;
             let _its = lock(&turn);
             self.settle()?;
