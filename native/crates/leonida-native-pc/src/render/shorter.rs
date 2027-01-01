@@ -49,6 +49,10 @@
 //! wind, a third less with sixteen things to a group, 3 to 10 % less without wind.
 //! Seven more rigid ones have four vertices to a thread and all their reads in front: 9bfc2a16, 8f690b0f, 41746154, 3a087a87, 89036e16, ba8d52f4 and cf43bdbf take
 //! 25 to 53 % less than the pack's, and packed 28 to 54 % less than its packed form, with the same words (made-up draws with a real pixel program behind, RTX 4070 Laptop).
+//! Fifteen that draw rigid things into the depth and the shadow maps (`rigid_depth_one.hlsli`, `rigid_depth_many.hlsli`) keep back what cannot be in the picture they draw: a group
+//! hands on nothing if the box of its thing, or all its vertices, lie beyond one side of that very picture, which for a shadow is the light's. What is merely in front or behind is
+//! handed on, for a shadow falls from there. Of what the pack's hand on, every triangle whose corners are not all beyond one and the same side is there, word for
+//! word (`beside` in `alike/mesh.rs`: views from anywhere, a light's far and near). 12 to 24 % less where nearly all is in the picture, 17 to 61 % where most is not.
 //!
 //! With AMD's and Intel's cards a few compute programs are on: those that count on nothing an NVIDIA card does (no number of lanes, no order among threads, no `fast` flag
 //! by which a driver may take sums apart) and came out the same bit for bit as what the pack has there. Held against the pack of Intel's Arc A cards, on an RTX 4070
