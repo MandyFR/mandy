@@ -1,16 +1,18 @@
 // The programs of `render/shorter.rs`, for it and for `build.rs`: hash, stage, the first eight bytes of the BLAKE3 of the binding data that
-// the program they stand in for must have, NVIDIA alone, name, profile, source, what else the compiler is told (`@fused`: see `build.rs`). Behind that, for one that draws, what it says of
+// the program they stand in for must have, NVIDIA alone, name, profile, source, what else the compiler is told (`@fused`, `@at`: see `build.rs`). Behind that, for one that draws, what it says of
 // each mend the pack makes in whatever program has the fault, for such a mend does not reach what is here (`native/pack/crates/leonida-native-pack/src/general_mends.rs`):
 // the mend's name where it is without the fault, and `Name: "why"` where it looks as if it had it and needs no mend. A test asks for a word about each
 // mend that is for its stage. A name alone it holds against the code, where that can be told. Of a reason it knows only that the code asks for one: whether it
 // is true is the word of whoever wrote it, by reading the source.
 // A program may have two rows: first the one for NVIDIA's cards, then the one for the others.
 shorter! {
+    (0x0a2e_a81c_a59d_6510, Mesh, 0x1ba8_627a_cbc9_b0ea, true, "0a2ea81ca59d6510.mesh", "ms_6_6", "0a2ea81ca59d6510.mesh.hlsl", ["@at 0.0 1.0 2.0 3.0 3.1 4.0 5.0 5.2 6.0 7.0 8.0 9.0 10.0 11.0 11.3 12.0"], [Rows]),
     (0x0d9d_1c59_733d_6340, Mesh, 0x70d0_4ed6_ba0c_f474, false, "0d9d1c59733d6340.mesh", "ms_6_6", "0d9d1c59733d6340.mesh.hlsl", ["-Gis"], [Rows]),
     (0x0e67_2d60_a143_115e, Pixel, 0x0285_2f92_f061_92a1, false, "0e672d60a143115e.pixel", "ps_6_6", "0e672d60a143115e.pixel.hlsl", [], [Rows, Level]),
     (0x0e67_2d60_a143_115e, Quad, 0x8f33_ed18_b7ee_8f98, false, "0e672d60a143115e.quad-mask-pixel", "ps_6_6", "0e672d60a143115e.pixel.hlsl", ["-DQUAD_MASK=1"], [Rows, Level]),
     (0x18bb_b989_c875_c8fb, Mesh, 0x1ba8_627a_cbc9_b0ea, false, "18bbb989c875c8fb.mesh", "ms_6_6", "18bbb989c875c8fb.mesh.hlsl", [], [Rows]),
     (0x2809_db6c_31de_483d, Compute, 0xd591_ffeb_d2ef_7228, false, "2809db6c31de483d.compute", "cs_6_6", "2809db6c31de483d.compute.hlsl", []),
+    (0x29f7_805f_fefc_2e63, Mesh, 0x1ba8_627a_cbc9_b0ea, true, "29f7805ffefc2e63.mesh", "ms_6_6", "29f7805ffefc2e63.mesh.hlsl", ["@at 0.0 1.0 2.0 3.0 3.1 4.0 5.0 5.2 6.0 7.0 8.0 9.0 10.0 11.0 11.3 12.0"], [Rows]),
     (0x2f03_a2df_1050_3cef, Compute, 0x262d_988e_3534_7c52, true, "2f03a2df10503cef.compute", "cs_6_6", "2f03a2df10503cef.compute.hlsl", []),
     (0x34fb_51b8_a031_2e82, Compute, 0xe25d_c54d_31fb_790a, false, "34fb51b8a0312e82.compute", "cs_6_6", "34fb51b8a0312e82.compute.hlsl", ["-DLEONIDA_NATIVE_VIEW_HEAP_SIZE=1000000u", "-DLEONIDA_NATIVE_PACK_TABLES"]),
     (0x3711_fdad_4565_38a1, Pixel, 0x29de_5d2d_c6a5_a9cc, true, "3711fdad456538a1.pixel", "ps_6_6", "3711fdad456538a1.pixel.hlsl", [], [Rows, Level]),

@@ -28,6 +28,8 @@
 //! pack's plain one; ours is 6 % quicker than the plain one without bones, and within 3 % of it with them.
 //! A third (da22b2ad, rigid things behind a clip plane) has four vertices to a thread and its reads in stages: 41 % less than the pack's, where the one before it
 //! had 17 (other cards keep that one); places, clip distances and colours are bit for bit the pack's. Coordinates and directions end on other last bits, in fewer vertices than before.
+//! Two more (0a2ea81c and 29f7805f, things hung on bones) ask for all they can at a time. They have a packed form as well ([`packed`]), for the pack's pairs run
+//! packed and what is handed on weighs most: 3 to 37 % and 19 to 24 % less than the pack's packed form, with the same values bit for bit.
 //! With other cards they are off until they were looked at there. `LEONIDA_NATIVE_SHORTER=0` turns them off, `=1` on, `=<hash>[,...]` all but those named.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -171,6 +173,12 @@ pub(super) fn of(hash: u64, stage: Stage, bindings: &[u8], code: &[u8]) -> Optio
 /// The same of mesh program `hash` with its 16-bit values two to a dword, of which a pack has `code` in that form.
 pub(super) fn packed(hash: u64, bindings: &[u8], code: &[u8]) -> Option<&'static [u8]> {
     on(ON_NVIDIA.load(Relaxed), off(), ALL_PACKED, hash, Stage::Mesh, bindings, code)
+}
+
+/// Whether `code`, which runs as mesh program `hash`, is one of these that there is in a packed form too.
+pub(super) fn is_also_packed(hash: u64, code: &[u8]) -> bool {
+    let has = |all: &[Shorter], is: &dyn Fn(&Shorter) -> bool| all.iter().any(|s| s.hash == hash && s.stage == Stage::Mesh && is(s));
+    has(ALL_PACKED, &|_| true) && has(ALL, &|s| s.code == code)
 }
 
 /// Says once which of those that are on the pack leaves aside, and why. `there`: the binding data and the code it has for a program, if a shorter one
@@ -374,6 +382,12 @@ mod tests {
         let runs = |s: &&Shorter| pack.program(s.hash, s.stage).is_ok_and(|p| *p.code == *s.code);
         let not: Vec<_> = on_a_card(true, ALL).filter(|s| !runs(s)).map(|s| format!("{:016x} {:?}", s.hash, s.stage)).collect();
         assert!(not.is_empty(), "{} of {} do not run: {not:?}", not.len(), ALL.len());
+        // The packed ones too, in the place of the pack's packed ones.
+        let whole = super::super::pack::Pack::open(&super::super::pack::tests::real()).unwrap().with_packed(Some(&super::super::pack::tests::real().with_file_name(super::super::packed::FILE)));
+        for s in on_a_card(true, ALL_PACKED) {
+            let runs = whole.program(s.hash, s.stage).unwrap();
+            assert!(whole.packed(s.hash, s.stage, &runs.code).is_some_and(|code| *code == *s.code), "{:016x}, packed", s.hash);
+        }
         // And the pack's own is there for a driver that refuses one.
         assert!(ALL.iter().all(|s| pack.own(s.hash, s.stage, s.code).is_some_and(|own| *own != *s.code)));
     }
