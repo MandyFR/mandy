@@ -4,7 +4,7 @@
   import { LOCALES, i18n, t, type MessageId } from '../../lib/i18n/index.svelte'
   import { useStores } from '../../lib/state/context'
   import Button from '../../lib/ui/Button.svelte'
-  import { messageOf } from '../../lib/util'
+  import { messageOf, onMac } from '../../lib/util'
 
   import PageTitle from '../PageTitle.svelte'
   import virageIcon from '../../assets/logo/virage-icon.png'
@@ -77,9 +77,12 @@
     interrupted: 'benchmark.interrupted',
   }
 
+  /** A Mac flies PortWatch's track alone: VIrage's own runner, which flies the others and compares, needs Windows. */
+  const onlyPortWatch = onMac()
+
   let track = $state('virage-reference')
   /** Which board of PortWatch the track is flown for: its preset says everything else. */
-  let board = $state<'off' | 'series-x' | 'series-s'>('off')
+  let board = $state<'off' | 'series-x' | 'series-s'>(onMac() ? 'series-s' : 'off')
   let length = $state<'full' | 'short'>('full')
   let repeats = $state(1)
   let warmup = $state(false)
@@ -433,7 +436,7 @@
     <p role="status">{t('benchmark.prepareShaders')}</p>
   {/if}
   {#if error}<p class="error" role="alert">{error}</p>{/if}
-  <div class="columns">
+  <div class="columns" class:alone={onlyPortWatch}>
     <section class="panel">
       <h2>{t('benchmark.runOptions')}</h2>
       <fieldset disabled={active}>
@@ -442,7 +445,7 @@
           <Segmented
             label={t('benchmark.portwatchTrack')}
             options={[
-              { value: 'off', label: t('benchmark.portwatchOff') },
+              ...(onlyPortWatch ? [] : [{ value: 'off', label: t('benchmark.portwatchOff') }]),
               { value: 'series-x', label: 'Series X' },
               { value: 'series-s', label: 'Series S' },
             ]}
@@ -466,138 +469,142 @@
           <p>{t(length === 'short' ? 'benchmark.portwatchDowntownAbout' : 'benchmark.portwatchTrackAbout')}</p>
         {/if}
       </fieldset>
-      <fieldset disabled={active || board !== 'off'}>
-        <div class="row">
-          {t('benchmark.track')}
-          <Select
-            label={t('benchmark.track')}
-            value={track}
-            onchange={(value) => (track = value)}
-            options={tracks.map((value) => ({
-              value,
-              label:
-                value === 'virage-reference'
-                  ? 'VIrage Reference'
-                  : value
-                      .split('-')
-                      .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
-                      .join(' '),
-            }))}
-          />
-        </div>
-        <div class="row">
-          {t('benchmark.repeats')}
-          <Segmented
-            label={t('benchmark.repeats')}
-            options={['1', '3', '5'].map((value) => ({ value, label: value }))}
-            value={String(repeats)}
-            onchange={(value) => (repeats = Number(value))}
-          />
-        </div>
-        <div class="row">
-          {t('benchmark.warmup')}
-          <Switch label={t('benchmark.warmup')} checked={warmup} onchange={(value) => (warmup = value)} />
-        </div>
-        <div class="row">
-          {t('benchmark.uncapped')}
-          <Switch label={t('benchmark.uncapped')} checked={uncapped} onchange={(value) => (uncapped = value)} />
-        </div>
-      </fieldset>
-    </section>
-    <section class="panel comparison">
-      <h2>{t('benchmark.comparisonMode')}</h2>
-      <div class="comparison-scroll" bind:this={comparisonScroll}>
-        <p>{t('benchmark.configHelp')}</p>
-        <div class="variant">
-          <div class="heading">
-            <h3>
-              <button
-                type="button"
-                class="variant-toggle"
-                aria-expanded={openVariant === 'default'}
-                aria-controls={`${variantPanelPrefix}-baseline`}
-                onclick={() => (openVariant = openVariant === 'default' ? undefined : 'default')}
-              >
-                <svg class="variant-chevron" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 4l4 4 4-4" /></svg>
-                {t('benchmark.defaultMode')}
-                <span class="summary" title={variantSummary()}>{variantSummary()}</span>
-              </button>
-            </h3>
+      {#if !onlyPortWatch}
+        <fieldset disabled={active || board !== 'off'}>
+          <div class="row">
+            {t('benchmark.track')}
+            <Select
+              label={t('benchmark.track')}
+              value={track}
+              onchange={(value) => (track = value)}
+              options={tracks.map((value) => ({
+                value,
+                label:
+                  value === 'virage-reference'
+                    ? 'VIrage Reference'
+                    : value
+                        .split('-')
+                        .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+                        .join(' '),
+              }))}
+            />
           </div>
-          <dl class="variant-body" id={`${variantPanelPrefix}-baseline`} hidden={openVariant !== 'default'}>
-            {#each fields as field (field.key)}
-              {@const key = field.key.replace(/[A-Z]/g, (letter) => '_' + letter.toLowerCase())}
-              {#if field.key !== 'upscalerMode' || baseline.upscaler !== 'off'}
-                <dt>{t(field.label)}</dt>
-                <dd>{displayValue(key, baseline[key] ?? 'default')}</dd>
-              {/if}
-            {/each}
-          </dl>
-        </div>
-        {#each variants as variant, index (variant)}
-          {@const expanded = openVariant === variant}
-          {@const panelId = `${variantPanelPrefix}-variant-${index}`}
+          <div class="row">
+            {t('benchmark.repeats')}
+            <Segmented
+              label={t('benchmark.repeats')}
+              options={['1', '3', '5'].map((value) => ({ value, label: value }))}
+              value={String(repeats)}
+              onchange={(value) => (repeats = Number(value))}
+            />
+          </div>
+          <div class="row">
+            {t('benchmark.warmup')}
+            <Switch label={t('benchmark.warmup')} checked={warmup} onchange={(value) => (warmup = value)} />
+          </div>
+          <div class="row">
+            {t('benchmark.uncapped')}
+            <Switch label={t('benchmark.uncapped')} checked={uncapped} onchange={(value) => (uncapped = value)} />
+          </div>
+        </fieldset>
+      {/if}
+    </section>
+    {#if !onlyPortWatch}
+      <section class="panel comparison">
+        <h2>{t('benchmark.comparisonMode')}</h2>
+        <div class="comparison-scroll" bind:this={comparisonScroll}>
+          <p>{t('benchmark.configHelp')}</p>
           <div class="variant">
             <div class="heading">
               <h3>
                 <button
                   type="button"
                   class="variant-toggle"
-                  aria-expanded={expanded}
-                  aria-controls={panelId}
-                  onclick={() => {
-                    openVariant = expanded ? undefined : variant
-                    if (!expanded) void revealVariant(index)
-                  }}
+                  aria-expanded={openVariant === 'default'}
+                  aria-controls={`${variantPanelPrefix}-baseline`}
+                  onclick={() => (openVariant = openVariant === 'default' ? undefined : 'default')}
                 >
                   <svg class="variant-chevron" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 4l4 4 4-4" /></svg>
-                  {variantName(index + 1)}
-                  <span class="summary" title={variantSummary(variant)}>{variantSummary(variant)}</span>
+                  {t('benchmark.defaultMode')}
+                  <span class="summary" title={variantSummary()}>{variantSummary()}</span>
                 </button>
               </h3>
-              <Button
-                small
-                variant="ghost"
-                disabled={active}
-                onclick={() => {
-                  if (expanded) openVariant = undefined
-                  variants.splice(index, 1)
-                }}
-              >
-                {t('benchmark.remove')}
-              </Button>
             </div>
-            <fieldset class="variant-body" id={panelId} hidden={!expanded} disabled={active}>
+            <dl class="variant-body" id={`${variantPanelPrefix}-baseline`} hidden={openVariant !== 'default'}>
               {#each fields as field (field.key)}
                 {@const key = field.key.replace(/[A-Z]/g, (letter) => '_' + letter.toLowerCase())}
-                {#if field.key !== 'upscalerMode' || variant.upscaler !== 'off'}
-                  <div class="row">
-                    {t(field.label)}
-                    <Select
-                      label={t(field.label)}
-                      value={variant[field.key]}
-                      onchange={(value) => (variant[field.key] = value)}
-                      options={[
-                        { value: 'current', label: t('benchmark.currentValue') },
-                        ...field.choices.map((value) => ({
-                          value,
-                          label: displayValue(key, value),
-                        })),
-                      ]}
-                    />
-                  </div>
+                {#if field.key !== 'upscalerMode' || baseline.upscaler !== 'off'}
+                  <dt>{t(field.label)}</dt>
+                  <dd>{displayValue(key, baseline[key] ?? 'default')}</dd>
                 {/if}
               {/each}
-            </fieldset>
+            </dl>
           </div>
-        {/each}
-      </div>
-      <div class="add">
-        <Button variant="ghost" disabled={active || variants.length >= 3} onclick={() => void addVariant()}>
-          {t('benchmark.add')}
-        </Button>
-      </div>
-    </section>
+          {#each variants as variant, index (variant)}
+            {@const expanded = openVariant === variant}
+            {@const panelId = `${variantPanelPrefix}-variant-${index}`}
+            <div class="variant">
+              <div class="heading">
+                <h3>
+                  <button
+                    type="button"
+                    class="variant-toggle"
+                    aria-expanded={expanded}
+                    aria-controls={panelId}
+                    onclick={() => {
+                      openVariant = expanded ? undefined : variant
+                      if (!expanded) void revealVariant(index)
+                    }}
+                  >
+                    <svg class="variant-chevron" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 4l4 4 4-4" /></svg>
+                    {variantName(index + 1)}
+                    <span class="summary" title={variantSummary(variant)}>{variantSummary(variant)}</span>
+                  </button>
+                </h3>
+                <Button
+                  small
+                  variant="ghost"
+                  disabled={active}
+                  onclick={() => {
+                    if (expanded) openVariant = undefined
+                    variants.splice(index, 1)
+                  }}
+                >
+                  {t('benchmark.remove')}
+                </Button>
+              </div>
+              <fieldset class="variant-body" id={panelId} hidden={!expanded} disabled={active}>
+                {#each fields as field (field.key)}
+                  {@const key = field.key.replace(/[A-Z]/g, (letter) => '_' + letter.toLowerCase())}
+                  {#if field.key !== 'upscalerMode' || variant.upscaler !== 'off'}
+                    <div class="row">
+                      {t(field.label)}
+                      <Select
+                        label={t(field.label)}
+                        value={variant[field.key]}
+                        onchange={(value) => (variant[field.key] = value)}
+                        options={[
+                          { value: 'current', label: t('benchmark.currentValue') },
+                          ...field.choices.map((value) => ({
+                            value,
+                            label: displayValue(key, value),
+                          })),
+                        ]}
+                      />
+                    </div>
+                  {/if}
+                {/each}
+              </fieldset>
+            </div>
+          {/each}
+        </div>
+        <div class="add">
+          <Button variant="ghost" disabled={active || variants.length >= 3} onclick={() => void addVariant()}>
+            {t('benchmark.add')}
+          </Button>
+        </div>
+      </section>
+    {/if}
   </div>
   {#if latestGroups.length}
     <section class="panel">
@@ -937,6 +944,9 @@
   .comparison-scroll::-webkit-scrollbar-thumb {
     background: var(--ui-scroll-thumb);
     border-radius: var(--r-bar);
+  }
+  .columns.alone {
+    grid-template-columns: minmax(0, 1fr);
   }
   @media (max-width: 860px) {
     .columns {

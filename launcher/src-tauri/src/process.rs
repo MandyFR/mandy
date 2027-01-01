@@ -768,7 +768,7 @@ const ASK_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
 const ASK_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[cfg(not(windows))]
-fn wrap_prepared(
+pub(crate) fn wrap_prepared(
     prepared: &Command,
     config: &Config,
     base: &Path,

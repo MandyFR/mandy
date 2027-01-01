@@ -155,6 +155,13 @@ pub fn wrap_windows_command(
     Ok(child)
 }
 
+/// A Windows program of somebody else's with `args`, in the Wine the game runs in. (Those of its arguments that are paths have to be Wine's.)
+pub fn in_wine(config: &Config, program: &Path, args: &[OsString]) -> Result<Command> {
+    let mut child = mandy(config, "exec")?;
+    child.arg(to_wine_path(program)).args(args);
+    Ok(child)
+}
+
 /// Writes what a first start's picture begins with (`mandy.sh options`), so that the launcher shows it. Nothing when the player
 /// has settings, or when something is still missing.
 pub fn first_options(config: &Config) {
@@ -499,6 +506,22 @@ mod tests {
         assert_eq!(of("LEONIDA_DLSS_PATH"), None, "mandy.sh names Apple's");
         assert_eq!(of("LEONIDA_FSR_PATH"), None, "AMD's lie in Mandy's own folder there, and mandy.sh names it");
         assert_eq!((of("MANDY_GAME_DIR").as_deref(), of("MANDY_PROGRAM").as_deref()), (Some("/the game"), Some("/a program")));
+    }
+
+    /// VIrage is a library in the game's process: it takes what it is told of files as Windows names them.
+    #[test]
+    fn a_benchmark_is_told_of_its_files_as_windows_names_them() {
+        let config = Config { ..Default::default() };
+        let envs = ["LEONIDA_BENCHMARK_DLL", "BENCHMARK_RUN_DIR", "BENCHMARK_GAME_EXE", "BENCHMARK_PORT_MANIFEST", "VIRAGE_SERIES_DIR", "VIRAGE_ROUTE"];
+        let told: Vec<_> = envs.iter().map(|key| ((*key).to_owned(), OsString::from(if *key == "VIRAGE_ROUTE" { "tracks/one.toml" } else { "/a run/it" }))).collect();
+        let child = wrap_windows_command(&config, Path::new("/base"), Path::new("/a program/leonida.exe"), Path::new("/a program"), &[], &told, false).unwrap();
+        let of = |name: &str| child.get_envs().find(|(key, _)| *key == name).and_then(|(_, value)| Some(value?.to_string_lossy().into_owned())).unwrap();
+        for key in &envs[..5] {
+            assert_eq!(of(key), r"Z:\a run\it", "{key}");
+        }
+        assert_eq!(of("VIRAGE_ROUTE"), "tracks/one.toml", "beside the library");
+        let check = in_wine(&config, Path::new("/tools/VIrage-App.exe"), &["verify".into(), r"Z:\a run".into()]).unwrap();
+        assert_eq!(check.get_args().skip(1).collect::<Vec<_>>(), ["exec", r"Z:\tools\VIrage-App.exe", "verify", r"Z:\a run"]);
     }
 
     #[test]
