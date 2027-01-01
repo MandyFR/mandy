@@ -79,6 +79,21 @@ fn by_itself_it_is_streamline_on_cards_that_have_it() {
     assert!(stays_out(&Start { generates: false, preload: true, wine: true, ..PLAIN }).is_some());
 }
 
+#[test]
+fn the_first_nvidia_card_is_considered_after_other_cards() {
+    let tried_nvidia = AtomicBool::new(false);
+    let other = Start { nvidia: false, card: Arch::Other, ..PLAIN };
+    let ada = Start { card: Arch::Ada, ..PLAIN };
+    for start in [other, other] {
+        assert!(considers_card(&tried_nvidia, start.nvidia));
+        assert!(stays_out(&start).is_some());
+    }
+    assert!(considers_card(&tried_nvidia, ada.nvidia));
+    assert_eq!(stays_out(&ada), None);
+    assert!(!considers_card(&tried_nvidia, ada.nvidia));
+    assert!(!considers_card(&tried_nvidia, other.nvidia));
+}
+
 /// In a window of another shape, with Frame Warp on, an RTX 30 lost its generated pictures for the rest of the run.
 #[test]
 fn bars_with_frame_warp_go_to_ours_only_where_ours_makes_pictures() {
