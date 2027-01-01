@@ -567,7 +567,8 @@ On a card with at most 10 GiB the card itself looks through one such texture at 
 wrote for 1,200 frames, while a frame's pictures are being drawn. If there is nothing but noughts, its memory goes (`Textures::rests`). Its views show a texture of the same size and
 format that has no memory behind it (a reserved resource none of whose tiles lead anywhere), which reads as noughts and gives its size as before. Whoever writes the texture has a new
 one made, as when something was first done with it, and that begins with noughts too. One somebody wrote in the moment it went comes back with what is in it. The log's line of the
-textures counts them. `LEONIDA_NATIVE_NOUGHTS_REST=0`: they stay. Not seen in the game yet.
+textures counts them. What the card found is read once it is through with that list, and not only eight frames later: on a loading screen those went by sooner,
+and the word it had not written yet says "nothing". `LEONIDA_NATIVE_NOUGHTS_REST=0`: they stay. Not seen in the game yet.
 
 Depth with a stencil stays too: the card makes no texture without memory of that (25 of the 243 MiB).
 What holds something and is not used stays, whatever it is: maps of shadows and of the world are read without being written.
