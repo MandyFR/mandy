@@ -353,6 +353,15 @@ that does not keep a place each, no branch is on a negated condition, a byte is 
 `opt/lean/waves_tests.rs` run random programs as waves of 32 and of 64 lanes, and each lane stores what it did. Neither a Radeon nor an Arc was at hand: what it is worth in a frame is
 not known.
 
+## What is done once
+
+What the console did twice because it had to, a program can do once (`emit/bitcode/opt/sides.rs`, and what is named below):
+
+* **In front of a branch** (`LEONIDA_NATIVE_SHADER_ONCE_AHEAD`): a read both sides make at one place, with what its place is worked out from. No lane reads what it did not read before.
+  Only for a branch the lanes may take differently: those of one side waited while the others read, and then read the same. A view comes along only where both sides open it alike.
+* **Behind it** (`LEONIDA_NATIVE_SHADER_ONCE_BEHIND`): what both sides end with alike, of operands that may differ and are joined. Only where that makes fewer instructions, the joins among
+  them, or spares a read at the price of a few joins.
+
 ## What an AMD compiler has no register for
 
 It puts that into memory of each lane's own, and a program that works out of it is many times slower once the card is full. Two things in the programs asked for much of it,

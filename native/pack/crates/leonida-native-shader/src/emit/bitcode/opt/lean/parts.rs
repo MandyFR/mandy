@@ -75,6 +75,7 @@ impl Module {
             self.lean_merge_linear_blocks();
             self.lean_merge(passes, CONFIG);
         }
+        self.lean_share_sides(passes, CONFIG);
         if has(GUARDED) {
             self.lean_drop_dead();
             let mut any = false;

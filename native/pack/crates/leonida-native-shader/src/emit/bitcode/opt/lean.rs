@@ -72,7 +72,7 @@ mod parts;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod waves_tests;
+pub(super) mod waves_tests;
 
 const PROMOTED_SRV_BASE: u8 = 128;
 
@@ -2328,7 +2328,14 @@ impl Module {
     }
 
 
-
+    /// What both sides of a branch do is done once ([`super::sides`]), and what that leaves is folded.
+    fn lean_share_sides(&mut self, passes: u32, cfg: OptConfig) {
+        if self.once_on_both_sides() {
+            self.lean_drop_dead();
+            self.lean_merge(passes, cfg);
+            self.lean_simplify_cfg(None);
+        }
+    }
 
     fn lean_optimise_as(
         &mut self,
@@ -2402,6 +2409,7 @@ impl Module {
                 self.lean_merge_linear_blocks();
                 self.lean_merge(passes, cfg);
             }
+            self.lean_share_sides(passes, cfg);
         }
         if passes & (GUARDS | DEAD) == (GUARDS | DEAD) && !self.blocks.is_empty() {
             self.lean_drop_dead();

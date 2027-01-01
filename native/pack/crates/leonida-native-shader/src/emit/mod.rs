@@ -456,6 +456,17 @@ pub(crate) fn lean_parts() -> u32 {
     parts & keep | on
 }
 
+/// `LEONIDA_NATIVE_SHADER_ONCE_AHEAD` and `LEONIDA_NATIVE_SHADER_ONCE_BEHIND` (on; `0` off, [`on_by_default`]): with [`set_lean`], and with any part of it, a read
+/// both sides of a branch make is made once in front of it, and what two sides end with alike stands once behind them (`bitcode/opt/sides.rs`). In
+/// [`crate::SWITCHES`].
+pub(crate) fn sides_shared() -> (bool, bool) {
+    static ON: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = |name: &str| on_by_default(std::env::var(name).ok().as_deref());
+        (on("LEONIDA_NATIVE_SHADER_ONCE_AHEAD"), on("LEONIDA_NATIVE_SHADER_ONCE_BEHIND"))
+    })
+}
+
 /// `LEONIDA_NATIVE_SHADER_QUADS_IN_TWO` (on; `0` off, [`on_by_default`]): a pixel that asks its quad whether one of the four is still alive behind a kill does
 /// so in two steps, across and then down, and not by reading all four (`lower.rs`, `Lower::quad_live`). In [`crate::SWITCHES`].
 fn quads_in_two() -> bool {
