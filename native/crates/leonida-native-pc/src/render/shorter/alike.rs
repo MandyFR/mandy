@@ -39,7 +39,7 @@
 //! idle what...          views the game's own reads and makes nothing of: shown wrong they may go unseen, if they do with the game's too
 //! wrong what word value what is shown wrong of one that has the number of a view in it: this word alone
 //! <what> [@first[+step[*count]]] [bits at width] f lo hi | u lo hi | log lo hi | one v... | = v... | seq first step
-//! | mod w by first | div w by first
+//! | mod w by first | div w by first | file <path>   (the words of a file, such as a `shot` saves with `LEONIDA_NATIVE_RENDER_LOOK`: nothing of the game's belongs beside the recipes)
 //! ```
 //!
 //! The step counts in words; a texel has four (or one). Every raw view begins some words behind the multiple of 16 it is bound at, as in the game.
@@ -222,6 +222,11 @@ impl Recipe {
                     count = if w[1] == "=" { w.len() - 2 } else { 1 };
                 }
                 w = &w[1..];
+            }
+            if w[0] == "file" {
+                let saved = std::fs::read(&w[1]).unwrap_or_else(|e| panic!("{what}: {}: {e}", w[1]));
+                words.iter_mut().skip(first).step_by(step).take(count).zip(saved.chunks_exact(4)).for_each(|(word, b)| *word = u32::from_le_bytes(b.try_into().unwrap()));
+                continue;
             }
             let mut field = (0, 32);
             if w[0] == "bits" {
