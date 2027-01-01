@@ -40,6 +40,8 @@ function desk(env = ENV) {
     },
   }
   box.sql = sql
+  /** How a question is answered: SCAN reads the whole table. */
+  box.plan = (query, values) => db.prepare(`EXPLAIN QUERY PLAN ${query}`).all(...values).map(step => step.detail)
   box.wake = () => void (box.reports = new Reports(sql, env, () => box.at, box.send))
   box.wake()
   box.take = (report = REPORT, from = '192.0.2.1') => box.reports.take(readReport(JSON.stringify(report)), from)
@@ -669,4 +671,32 @@ test('a bug looked into has its mark, which goes when it is reported again', asy
     return send(url, init)
   }
   assert.deepEqual(numbered(await box.take()), { status: 200, number: 3 }, 'a mark that stays does not lose the report')
+})
+
+test('what is asked often, and every answer of ours, looks at the rows it is about and no others', () => {
+  const box = desk()
+  const asked = []
+  const exec = box.sql.exec
+  box.sql.exec = (query, ...values) => {
+    if (/^(SELECT|UPDATE|DELETE)/.test(query)) asked.push([query, values])
+    return exec(query, ...values)
+  }
+  // Another start, now that the last number is kept.
+  box.wake()
+  box.reports.followed([1, 2, 3])
+  box.reports.postsOf('crash:x')
+  box.reports.moveOn('crash:x', 'Repaired', 'Fixed', '2.2.0')
+  box.reports.read(5)
+  assert.ok(asked.length >= 6, String(asked.length))
+  for (const [query, values] of asked) {
+    const plan = box.plan(query, values)
+    assert.ok(!plan.some(step => /^SCAN/.test(step)), `${query}: ${plan}`)
+  }
+})
+
+test('an answer to a bug is for its own reports, not for those of a bug whose name begins the same', async () => {
+  const box = desk()
+  for (const bug of ['crash:x', 'crash:x#1', 'crash:x#12', 'crash:x2#3', 'crash:x$', 'crash:x"']) box.sql.exec("INSERT INTO posts VALUES (?, 'p')", bug)
+  assert.deepEqual(box.reports.postsOf('crash:x').map(p => p.bug), ['crash:x', 'crash:x#1', 'crash:x#12'])
+  assert.deepEqual(box.reports.postsOf('crash:x#1').map(p => p.bug), ['crash:x#1'])
 })
