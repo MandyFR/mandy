@@ -1517,6 +1517,9 @@ threads), `files.rs`, `files_card.rs` (what goes ahead, buffers given back, work
   `ba8d52f4ea1a1bac`, `cf43bdbfc75c9296`, `rigid_things.hlsli` and `rigid_fours.hlsli`, which are after EngineHook's `early_reads` and `ray_jobs` (GPL-3.0-or-later). Ours
   make numbers of bytes and of 16 bits as the pack does, and say one count for a whole group.
 - So are (`9c9d6fdf`) `rigid.hlsli`, `rigid_depth_one.hlsli`, `rigid_depth_many.hlsli` and the fifteen programs that include one of the two.
+- So are `55157e536826fe12`, `93b71ecaee341239` and `910b4be059bfb28f` (`44d64963`), for which `foliage_shadows.hlsli` takes a lamp too; `fd08d25a8c755b78` (`341218a1`); `3e6992c064c72c10`
+  and, for NVIDIA's cards, `792314eae4f7da77` (`5690cba8`), written again with four vertices to a thread in `rigid_layers.hlsli`; `903776ba469c8bac` (`ba524e3b`), written again over
+  `foliage_mesh.hlsli`. Each says one count for a whole group here, and makes numbers of bytes as the pack does.
 
 Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 

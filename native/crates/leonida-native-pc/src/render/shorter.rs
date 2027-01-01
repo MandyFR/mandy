@@ -53,6 +53,13 @@
 //! hands on nothing if the box of its thing, or all its vertices, lie beyond one side of that very picture, which for a shadow is the light's. What is merely in front or behind is
 //! handed on, for a shadow falls from there. Of what the pack's hand on, every triangle whose corners are not all beyond one and the same side is there, word for
 //! word (`beside` in `alike/mesh.rs`: views from anywhere, a light's far and near). 12 to 24 % less where nearly all is in the picture, 17 to 61 % where most is not.
+//! Three more shadows of foliage share the wind in that way (55157e53 and 93b71eca, props that stand still; 910b4be0, with bones, by a lamp): 31 to 58 % less in wind (one draw of 910b4be0
+//! 8 %), 8 to 15 % less without. With 32 things of three vertices to a group 910b4be0 and 93b71eca are 3 and 7 % slower, as the two before them.
+//! Plants that sway in layers, in the picture (903776ba): 50 to 84 % less in wind, as the pack's without, packed or not. Every place and every triangle is the same; a direction
+//! ends on another last bit of its half in up to 33 of ten thousands of vertices, and the place of the frame before on one of its float in up to 10.
+//! fd08d25a is 0a2ea81c with a second set of directions: 23 to 39 % less, packed 10 to 38 % less than the pack's packed form.
+//! Rigid things in layers that fade with distance (`rigid_layers.hlsli`, four vertices to a thread): 3e6992c0, 34 % less, and 792314ea, 31 to 32 %, with the same words. Cards of
+//! other makers keep the form 792314ea had before.
 //!
 //! With AMD's and Intel's cards a few compute programs are on: those that count on nothing an NVIDIA card does (no number of lanes, no order among threads, no `fast` flag
 //! by which a driver may take sums apart) and came out the same bit for bit as what the pack has there. Held against the pack of Intel's Arc A cards, on an RTX 4070

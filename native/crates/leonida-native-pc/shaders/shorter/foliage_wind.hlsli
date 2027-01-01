@@ -325,7 +325,9 @@ Wind windOf(uint job, Place place, Scene scene)
                 float squared = len2(wave);
                 float3 heading = select(MILLI < squared, scaled(wave, inverse(squared, before), before), 0.0f);
 #ifdef LAST_FRAME
+#ifndef GUSTS_THEN_BOUND
                 const uint oldView = last ? descriptors.Load(scene.table + GUSTS_THEN) : 0u;
+#endif
 #endif
                 // At most 256 records from the first on. The last dword including the view shift is below 16 KiB.
                 uint gust = 0u;
@@ -334,8 +336,12 @@ Wind windOf(uint job, Place place, Scene scene)
                     float2 r3;
 #ifdef LAST_FRAME
                     if (last) {
+#ifdef GUSTS_THEN_BOUND   // the program has them in a register, as `previousGusts`
+                        uint o = gust * 60u + ((scene.viewBits >> 24u) & 12u);
+#else
                         uint o = gust * 60u + buf(oldView).base;
                         ByteAddressBuffer previousGusts = ResourceDescriptorHeap[NonUniformResourceIndex(buf(oldView).slot)];
+#endif
                         r0 = previousGusts.Load<float4>(o);
                         r1 = previousGusts.Load<float4>(o + 16u);
                         r2 = previousGusts.Load<float4>(o + 32u);
