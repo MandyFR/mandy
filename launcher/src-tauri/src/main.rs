@@ -12,6 +12,7 @@ mod diagnostics;
 mod displays;
 #[cfg(windows)]
 mod dll_search;
+mod drive;
 mod foreground;
 mod hardware;
 #[cfg(target_os = "linux")]

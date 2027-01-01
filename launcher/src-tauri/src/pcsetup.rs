@@ -720,6 +720,23 @@ fn check_game_files(game_dir: &Path, advanced: &str) -> Check {
     check.facts(Some(measured), expected)
 }
 
+/// The drive the game's folder is on (`drive.rs`); no row where it does not say what it is. A player's hard disk took two
+/// seconds and more for what the SSDs of 48 others had in a few thousandths of one, and the textures were blurred.
+fn check_drive(kind: Option<crate::drive::Kind>) -> Option<Check> {
+    use crate::drive::Kind;
+    let title = "Drive of the game";
+    Some(match kind? {
+        Kind::Ssd => Check::new("drive", title, Status::Ok, "On an SSD.").facts(Some(fact("SSD", [])), fact("SSD", [])),
+        Kind::HardDisk => Check::new(
+            "drive",
+            title,
+            Status::Warn,
+            "On a hard disk: the game's files come from it seconds late, so textures stay blurred and even roads can be missing. Move the game's folder to an SSD, then choose it in Settings → Game & Paths.",
+        )
+        .facts(Some(fact("Hard disk", [])), fact("SSD", [])),
+    })
+}
+
 /// Programs that remap controllers (and can swap or double buttons) and
 /// overlays that hook the game's presentation.
 const REMAPPERS: &[(&str, &str)] = &[
@@ -1210,6 +1227,7 @@ pub fn run_checks(config: &Config, root: &Path, _base: &Path, console: &str, tex
     checks.extend(game_mode_check(reg_value(GAME_BAR_KEY, "AutoGameModeEnabled").and_then(|d| dword(&d))));
     checks.extend(check_rebar(facts.vendor, rebar::state(facts.vendor, facts.device, facts.vram_gb, crate::hardware::windows_build())));
     checks.push(check_game_files(&config.paths.game_dir, &config.launch.advanced));
+    checks.extend(check_drive(crate::drive::kind(&config.paths.game_dir)));
     checks.push(check_controllers(&procs));
     checks.extend(check_overlays(&procs));
     checks.push(memory_for(&facts, config, free_gb));
@@ -1243,6 +1261,7 @@ pub fn run_checks(config: &Config, _root: &Path, base: &Path, console: &str, tex
         checks.extend(check_rebar(vendor, rebar::state(vendor, device, facts.vram_gb, None)));
     }
     checks.push(check_game_files(&config.paths.game_dir, &config.launch.advanced));
+    checks.extend(check_drive(crate::drive::kind(&config.paths.game_dir)));
     checks.push(check_linux_controllers(&procs));
     checks.extend(check_linux_overlays(&procs));
     checks.push(memory_for(&facts, config, free_gb));
@@ -2530,6 +2549,15 @@ mod tests {
     }
 
     /// Off is said with where it is turned on, never as a fault of the PC; a card without it has no row.
+    #[test]
+    fn a_hard_disk_under_the_game_is_told_and_an_unknown_drive_is_not() {
+        use crate::drive::Kind;
+        assert!(check_drive(None).is_none());
+        assert_eq!(check_drive(Some(Kind::Ssd)).unwrap().status, Status::Ok);
+        let slow = check_drive(Some(Kind::HardDisk)).unwrap();
+        assert!(slow.status == Status::Warn && slow.fix.is_none() && slow.measured == Some(fact("Hard disk", [])), "{slow:?}");
+    }
+
     #[test]
     fn resizable_bar_is_told_and_accuses_nobody() {
         use rebar::State;

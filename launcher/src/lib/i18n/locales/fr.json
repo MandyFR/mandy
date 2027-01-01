@@ -91,6 +91,7 @@
   "check.d3dcompiler.fix": "Configurer maintenant",
   "check.d3dcompiler.title": "d3dcompiler_47.dll natif",
   "check.driver.fix": "Obtenir le dernier pilote",
+  "check.drive.title": "Disque du jeu",
   "check.driver.title": "Pilote NVIDIA",
   "check.gamefiles.title": "Fichiers du jeu",
   "check.gamemode.fix": "Activer",

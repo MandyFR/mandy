@@ -1,4 +1,8 @@
 {
+  "On an SSD.": "En un SSD.",
+  "SSD": "SSD",
+  "Hard disk": "Disco duro",
+  "On a hard disk: the game's files come from it seconds late, so textures stay blurred and even roads can be missing. Move the game's folder to an SSD, then choose it in Settings → Game & Paths.": "En un disco duro: los archivos del juego llegan con segundos de retraso, las texturas se quedan borrosas e incluso pueden faltar carreteras. Mueve la carpeta del juego a un SSD y elígela en Ajustes → Juego y carpetas.",
   "VK_DRIVER_FILES or VK_ICD_FILENAMES names a driver without mesh shaders for this board. Unset it, and Mandy can install one that has them.": "VK_DRIVER_FILES o VK_ICD_FILENAMES indica un controlador sin mesh shaders para esta placa. Quita esa variable y Mandy podrá instalar uno que sí los tiene.",
   "The one in VK_DRIVER_FILES or VK_ICD_FILENAMES has none: unset that variable": "El de VK_DRIVER_FILES o VK_ICD_FILENAMES no los tiene: quita esa variable",
   "The game needs mesh shaders, which Mesa's own driver does not have for this board. Mandy can install one that has them, for the game alone.": "El juego necesita mesh shaders, que el controlador de Mesa no tiene para esta placa. Mandy puede instalar uno que sí los tiene, solo para el juego.",
