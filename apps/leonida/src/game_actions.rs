@@ -1377,7 +1377,8 @@ const WEATHER_SITES: &[Site] = &[
 /// The title goes on, and our turn does not come: a mod has put a function of its own in the place of the whole cheat input
 /// function, or taken the call of it away. It is told by the title's clock. That goes on in a step of the same update, right
 /// behind the one we are in, and stands still in every pause, the player's, a menu's and the system's: in a pause neither it
-/// nor our count goes on. (Read in the title's code. Not seen in a game yet.)
+/// nor our count goes on. Where the clock itself is stopped, by a mission, by our menu or by a mod, nothing is said. (Read in the
+/// title's code. Not seen in a game yet.)
 #[derive(Default)]
 struct KeptOut {
     /// Our updates and the title's clock at the last look.
@@ -1461,6 +1462,8 @@ impl Game {
         });
         let mut look = self.kept_out.lock().unwrap_or_else(|e| e.into_inner());
         let first = look.look(frames, clock) && !std::mem::replace(&mut look.said, true);
+        // (The menu asks for it too, and shall not wait for the log.)
+        drop(look);
         if first {
             say_err!(
                 "game actions   the title goes on and does not come by here (updates so far: {frames}): a mod has taken its \
