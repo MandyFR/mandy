@@ -1358,6 +1358,8 @@ impl Space {
         if wants != Wants::Buffer && in_one() && Self::touched(address, len).all(there) {
             return Ok(true);
         }
+        // (Where pages are lent: see there.)
+        let _still = self.lent.may_come(address).then(|| self.changes());
         let mut b = self.lock();
         if Self::touched(address, len).any(|(g, _)| b.places.contains_key(&g)) {
             return Ok(false);

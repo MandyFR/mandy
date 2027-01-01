@@ -22,6 +22,8 @@ pub(super) struct Lent {
     pub(super) bytes: AtomicU64,
     given: AtomicU64,
     back: AtomicU64,
+    /// Held while pages go from one memory to the other ([`Space::changes`]).
+    between: Mutex<()>,
     /// Where such runs can come: whether all of some bytes was handed out for the card. Nothing: they are not asked for.
     pub(super) can_come: OnceLock<fn(u64, u64) -> bool>,
 }
@@ -57,7 +59,7 @@ struct Leaving {
 impl Lent {
     pub(super) fn new() -> Lent {
         let none = || AtomicPtr::new(std::ptr::null_mut());
-        Lent { slots: (0..MOST).map(|_| none()).collect(), books: Mutex::default(), runs: AtomicU64::new(0), bytes: AtomicU64::new(0), given: AtomicU64::new(0), back: AtomicU64::new(0), can_come: OnceLock::new() }
+        Lent { slots: (0..MOST).map(|_| none()).collect(), books: Mutex::default(), between: Mutex::default(), runs: AtomicU64::new(0), bytes: AtomicU64::new(0), given: AtomicU64::new(0), back: AtomicU64::new(0), can_come: OnceLock::new() }
     }
 
     /// The run with a number ([`Space::shown_at`]), counted from the first behind those that stay.
@@ -217,7 +219,15 @@ impl Space {
         (run.shown && g < first + run.count).then_some((first, run.count))
     }
 
+    /// Whoever has this may have pages that lie nowhere for a moment: they are shown no more, and the card's memory is not behind them yet ([`Self::take_back`], then
+    /// [`Self::hold`]). Meanwhile nobody else opens them by their address ([`Self::show`]): that would be for good, and a buffer that begins in the page before would
+    /// have its end in another memory.
+    pub(crate) fn changes(&self) -> MutexGuard<'_, ()> {
+        self.lent.between.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// The runs with any of these bytes are shown no more: a buffer that lies there needs memory of the card's again. All of their bytes, and whether they had been shown.
+    /// ([`Self::changes`] first.)
     pub(crate) fn take_back(&self, address: u64, len: u64) -> Vec<(u64, u64, bool)> {
         let (first, last) = (address / GRANULE, (address + len.max(1) - 1) / GRANULE);
         let mut books = self.lent.books();

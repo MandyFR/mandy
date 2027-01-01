@@ -514,8 +514,7 @@ impl Buffers {
     /// The pages with any of these bytes are not the card's to read where they lie any more: the buffers in them get memory of the card's again. All bytes that lie
     /// elsewhere on the card now: whoever has views of them has to be told, when nobody has `pages`.
     fn take_back(&self, pages: &mut Pages, address: u64, len: u64) -> Vec<(u64, u64)> {
-        let frame = self.space.frames();
-        let mut went = Vec::new();
+        let (frame, mut went, _still) = (self.space.frames(), Vec::new(), self.space.changes());
         for (from, bytes, shown) in self.space.take_back(address, len) {
             pages.mark(from / GRANULE..(from + bytes) / GRANULE, false, frame);
             if !shown {
@@ -937,6 +936,35 @@ pub(super) mod tests {
         }
         frames(&buffers, 20, true);
         assert_eq!((space.held_bytes(), gpu.complaints()), (0, Vec::<String>::new()));
+    }
+
+    /// Between the two memories a page lies nowhere. Whoever looks for its bytes then waits, and does not open it by its address: that is for good. (In a game it was, once
+    /// in three minutes, and 608 bytes began in the card's memory and ended in the title's.)
+    #[test]
+    fn on_a_mac_nobody_opens_a_page_that_is_on_its_way_back() {
+        let Some(gpu) = Gpu::get().filter(|_| crate::panels::on_mac()) else { return };
+        let space = Arc::new(Space::new(&gpu.device).expect("the space"));
+        let buffers = in_pages(&space, Box::new(|_, _| ()));
+        let m = memory(0x9_5300_0000, 2 * GRANULE as usize);
+        let o = object(m, 64, 4, 9, 0x1601);
+        put(m, 7u32);
+        // SAFETY: an object of the test's.
+        unsafe { buffers.created(o.as_ptr() as usize) };
+        frames(&buffers, SETTLED + 2, true);
+        assert!(space.is_shown(m as u64));
+        // As `Buffers::take_back` does it, but slowly.
+        let still = space.changes();
+        assert_eq!(space.take_back(m as u64, 64).len(), 1);
+        let (told, hears) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let space = &space;
+            s.spawn(move || told.send(space.show(m as u64 + 0x20, 4, Wants::Always("a root address"))));
+            assert!(hears.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "it was opened meanwhile");
+            space.hold(m as u64, 64).unwrap();
+            drop(still);
+            assert_eq!(hears.recv().unwrap(), Ok(false), "the card's memory is there");
+        });
+        assert!(!space.is_shown(m as u64) && space.backed(m as u64, 64));
     }
 
     /// Buffers of all kinds come and go in any order, close to each other: each always lies in one memory, and the card reads there what was written last.
