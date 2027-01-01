@@ -1516,6 +1516,7 @@ threads), `files.rs`, `files_card.rs` (what goes ahead, buffers given back, work
 - From a later version of recompdev/tequila (`64ab2bee`, GPL-3.0-or-later): `9bfc2a16c35cb95b`, `8f690b0f5dbbce02`, `41746154e1045330`, `3a087a87f2a2ad3c`, `89036e16fa081505`,
   `ba8d52f4ea1a1bac`, `cf43bdbfc75c9296`, `rigid_things.hlsli` and `rigid_fours.hlsli`, which are after EngineHook's `early_reads` and `ray_jobs` (GPL-3.0-or-later). Ours
   make numbers of bytes and of 16 bits as the pack does, and say one count for a whole group.
+- So are (`9c9d6fdf`) `rigid.hlsli`, `rigid_depth_one.hlsli`, `rigid_depth_many.hlsli` and the fifteen programs that include one of the two.
 
 Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 
