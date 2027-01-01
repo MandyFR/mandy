@@ -516,3 +516,18 @@ test('the door of the refusals is as narrow as that of the games', async () => {
   assert.equal(await ask('/v1/refused', { method: 'POST', body: '{"refused":true}', headers }), 200)
   assert.deepEqual(passed, [['https://counts/refused', { refused: true, from: '192.0.2.1' }]])
 })
+
+test('the door takes the end of a game, and nothing else there', async () => {
+  const passed = []
+  const env = {
+    COUNTS: { idFromName: n => n, get: () => ({ fetch: async (url, init) => (passed.push([url, JSON.parse(init.body)]), Response.json({})) }) },
+  }
+  const ask = (path, init) => worker.fetch(new Request(`https://relay${path}`, init), env).then(r => r.status)
+  const headers = { 'cf-connecting-ip': '192.0.2.1' }
+  assert.equal(await ask('/v1/stop', {}), 405)
+  assert.equal(await ask('/v1/stop', { method: 'POST', body: '{"v":"2.2.0"}' }), 400)
+  assert.equal(await ask('/v1/stop', { method: 'POST', body: 'x'.repeat(5000) }), 413)
+  assert.deepEqual(passed, [])
+  assert.equal(await ask('/v1/stop', { method: 'POST', body: '{"stop":1260,"for":60}', headers }), 200)
+  assert.deepEqual(passed, [['https://counts/stop', { stop: 1260, minutes: 60, from: '192.0.2.1' }]])
+})

@@ -15,7 +15,7 @@
   "The driver named in VK_DRIVER_FILES or VK_ICD_FILENAMES is used.": "Используется драйвер из VK_DRIVER_FILES или VK_ICD_FILENAMES.",
   "Mesh shaders": "Mesh-шейдеры",
   "No mesh shaders": "Нет mesh-шейдеров",
-  "DirectMesh, installed by Mandy": "DirectMesh, установлен Mandy",
+  "DirectMesh, installed by Mandy": "DirectMesh, установленный Mandy",
   "This PC's own driver": "Драйвер этого ПК",
   "The one in VK_DRIVER_FILES or VK_ICD_FILENAMES": "Из VK_DRIVER_FILES или VK_ICD_FILENAMES",
   "A compatibility build (310.9.16) of nvngx_dlssnr.dll that NVIDIA did not sign, made by third parties, for DLSS 5 (Neural Rendering) on GeForce RTX 20, 30 and 40 cards. Experimental. The game loads it itself, from its own folder, only if its SHA-256 is the one pinned here. Taken from a third-party release (192 MB download) and not redistributed by the launcher. Downloaded only on request.": "Совместимая сборка (310.9.16) файла nvngx_dlssnr.dll, не подписанная NVIDIA и сделанная сторонними разработчиками, для DLSS 5 (Neural Rendering) на видеокартах GeForce RTX 20, 30 и 40. Экспериментальная. Игра загружает её сама, из собственной папки, и только если её SHA-256 совпадает с закреплённым здесь. Берётся из стороннего выпуска (скачать нужно 192 МБ), лаунчер её не распространяет. Скачивается только по запросу.",

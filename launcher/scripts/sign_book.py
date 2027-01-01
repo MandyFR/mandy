@@ -42,10 +42,22 @@ def sign(text, key):
 
 
 def sealed(book, key, message=None):
-    """The book with its signature, and the SHA-256 of `message`, the text of the team's message, if there is one."""
+    """The book with its signature, and the SHA-256 of `message`, the text of the team's message, if there is one.
+
+    A book signed before is signed again under the same `seq` only when it says the same: a launcher keeps the first it read.
+    """
+    before = book.get("signed")
     book = {name: value for name, value in book.items() if name not in ADDED + ("message",)}
     if message is not None:
         book["message"] = hashlib.sha256(message).hexdigest()
+    if before is not None:
+        before = json.loads(before)
+        # As texts: to Python 1 is true, to the launcher it is not.
+        if json.dumps(book, sort_keys=True) != json.dumps(before, sort_keys=True) and book["seq"] <= before["seq"]:
+            raise SystemExit(
+                "Not signed: this book says something else than the one signed before in this file, and its seq (%s) is not "
+                "higher than that one's (%s). Put seq %s or more." % (book["seq"], before["seq"], before["seq"] + 1)
+            )
     text = json.dumps(book, ensure_ascii=False, separators=(",", ":"))
     return {**book, "signed": text, "signature": sign(text, key)}
 

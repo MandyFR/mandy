@@ -583,7 +583,7 @@ fn depends(places: &Places) -> Vec<PathBuf> {
     let own = own_list(places);
     // (Named only where it is: nobody without mods looks through everything again for it.)
     let more = Some(places.more()).filter(|more| more.is_file());
-    std::iter::once(places.programs.clone()).chain(more).chain(places.packed().and_then(Result::ok)).chain(known(places).into_iter().filter(|list| *list != own)).collect()
+    std::iter::once(places.programs.clone()).chain(more).chain(places.packed().and_then(Result::ok)).chain(places.woven().and_then(Result::ok)).chain(known(places).into_iter().filter(|list| *list != own)).collect()
 }
 
 /// This PC's own list ([`super::met`]).
@@ -1315,13 +1315,10 @@ fn all(
         let Some(_begun) = turn_of.begins(&tight, &|| over.load(Relaxed)) else { return drop(skipped.fetch_add(1, Relaxed)) };
         let (_, (of, quad)) = &wanted[i];
         let (began, suspect) = (Instant::now(), first.get(&i).copied());
-        let (mut place, mut without) = (suspect, false);
+        let (mut place, mut without) = (None, false);
         let mut begins = |name, of: &dyn std::fmt::Display| {
             if let Some(hand) = hand {
-                match suspect {
-                    Some(at) => hand.alone(at),
-                    None => place = hand.begins(name, of),
-                }
+                place = begins_form(hand, suspect, place, name, of);
             }
         };
         let kept = pipelines.keep_told(of, *quad, &mut begins);
@@ -1349,7 +1346,8 @@ fn all(
             let since = Instant::now();
             driver::quiet(&mut |_| since.elapsed() < CALM);
         }
-        match hand.zip(place) {
+        // (A suspect of which no form was begun still has its place.)
+        match hand.zip(place.or(suspect)) {
             Some((hand, at)) if without => hand.has_no_memory(at),
             Some((hand, at)) => hand.ends(at),
             None => {}
@@ -1373,6 +1371,23 @@ fn all(
         tracing::warn!("PC renderer: what is compiled cannot be written: is the disk full?");
     }
     Ok((said(at), whole && has_list))
+}
+
+/// The place in `hand` of the form `name` of a pipeline, which is begun now; `before` is that of the form tried before it, and is given back. A `suspect`'s
+/// first form is the one it has its place for; every one is made alone.
+fn begins_form(hand: &InHand, suspect: Option<usize>, before: Option<usize>, name: Name, of: &dyn std::fmt::Display) -> Option<usize> {
+    if let (Some(at), None) = (suspect, before) {
+        hand.alone(at);
+        return suspect;
+    }
+    if let Some(at) = before {
+        hand.ends(at);
+    }
+    let place = hand.begins(name, of);
+    if let Some(at) = place.filter(|_| suspect.is_some()) {
+        hand.alone(at);
+    }
+    place
 }
 
 /// The pipelines that are a program of the pack and nothing else: those of compute. (What draws has a state besides, which only the engine says.) The

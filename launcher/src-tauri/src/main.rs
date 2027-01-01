@@ -1328,20 +1328,6 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
         selfinstall::Mode::Download => {
             #[cfg(windows)]
             let (_, sha256) = selfinstall::file_digest(&places.exe)?;
-            // The running exe is the very mandy-launcher.exe the release puts there (a standalone saved under that
-            // name in its install folder): it moves aside first (Windows lets a running exe be renamed; the next
-            // start removes the .old), and comes back if the download fails. Nothing is then left to clean up.
-            #[cfg(windows)]
-            let installed_exe = target.join(selfinstall::LAUNCHER_EXE);
-            #[cfg(windows)]
-            let is_installed_exe = selfinstall::same_dir(&places.exe, &installed_exe);
-            #[cfg(windows)]
-            let aside = places.exe.with_extension("exe.old");
-            #[cfg(windows)]
-            if is_installed_exe {
-                let _ = fs::remove_file(&aside);
-                fs::rename(&places.exe, &aside).with_context(|| format!("Moving {} aside", places.exe.display()))?;
-            }
             // Its own release, or a newer one when that one is not there: the box says so before the download.
             let log = |line: &str| updater::log_line(&state.base, line);
             updater::ensure_places(&state.base)?;
@@ -1370,22 +1356,18 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
                 updater::note_runtime_version(&target, &release.offer.version)?;
                 Ok(())
             });
-            #[cfg(windows)]
-            if let Err(error) = download {
-                if is_installed_exe && !installed_exe.exists() {
-                    let _ = fs::rename(&aside, &places.exe);
-                }
-                return Err(error);
-            }
+            download?;
             #[cfg(not(windows))]
             {
-                download?;
                 let _ = fs::remove_file(target.join(selfinstall::LAUNCHER_EXE));
                 install_native_binary(&places.exe, &target)?;
             }
             #[cfg(windows)]
             {
-                (!is_installed_exe).then(|| selfinstall::Leftover::Standalone { exe: places.exe.clone(), sha256 })
+                // A standalone saved as mandy-launcher.exe in its install folder: the release's has taken its place
+                // (`replace` does so while it runs), and nothing is left to clean up.
+                (!selfinstall::same_dir(&places.exe, &target.join(selfinstall::LAUNCHER_EXE)))
+                    .then(|| selfinstall::Leftover::Standalone { exe: places.exe.clone(), sha256 })
             }
             #[cfg(not(windows))]
             {
@@ -1831,6 +1813,7 @@ fn main() {
                 // The launcher ends right after: what sets Proton up (tar, umu-run) is stopped first, not left behind.
                 #[cfg(target_os = "linux")]
                 proton_setup::wait_for_its_end(std::time::Duration::from_secs(4));
+                live_count::closing(&window.state::<Launcher>().base);
             }
         })
         .invoke_handler(tauri::generate_handler![

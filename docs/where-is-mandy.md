@@ -102,6 +102,9 @@ own. So a launcher whose list has a `key` listens to what is signed with it, and
 
 - **one place is enough** for a signed book, and every place together is not for one that is unsigned. Of several signed ones,
   the highest `seq` is taken, never a lower one than that of the last book kept;
+- **a new book needs a higher `seq`**: one that says something else under the number of the book kept is not taken
+  (`launcher.log` says so), and without a kept book the first place of the list that answers wins. `sign_book.py` does not
+  sign such a book over the one signed before in the same file; it signs the same one again;
 - it reads the text in `signed`, never the fields beside it. Those are for the launchers without a key;
 - **what the forge and GitHub announce by themselves is not offered**: the book decides, they are only where its file is;
 - the team's message is shown when the book names its SHA-256, so a new message needs a new book.

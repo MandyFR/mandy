@@ -12,6 +12,8 @@
 
 use std::mem::offset_of;
 
+use windows::Win32::Graphics::Direct3D12::D3D12_BOX;
+
 use crate::object::{
     self, ALLOCATOR, E_INVALIDARG, HRESULT, Iid, LIST, Object, S_OK, Table, This, guid,
 };
@@ -1801,6 +1803,87 @@ fn rows_read_now(dst: *const CopyLocation, src: *const CopyLocation) -> bool {
 /// memory; more take an upload buffer of their own.
 const FOOTPRINT_SCRATCH_MOST: u64 = 64 << 10;
 
+/// The size of one host colour subresource, in texels, and its block width.
+fn texture_copy_size(
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    index: u32,
+) -> Option<([u32; 3], u32)> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+    };
+    // SAFETY: a plain query of a live texture.
+    let desc = unsafe { texture.GetDesc() };
+    let format = desc.Format.0 as u32;
+    // Depth families and packed 4:2:2 formats do not use this box math.
+    if desc.SampleDesc.Count != 1
+        || (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL).0 != 0
+        || matches!(format, 19..=22 | 40 | 44..=47 | 55 | 68..=69)
+    {
+        return None;
+    }
+    let (_, block) = crate::resource::element(format)?;
+    let layers = u32::from(desc.DepthOrArraySize);
+    let (slices, depth) = match desc.Dimension {
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D | D3D12_RESOURCE_DIMENSION_TEXTURE2D => (layers, 1),
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => (1, layers),
+        _ => return None,
+    };
+    let mips = u32::from(desc.MipLevels).max(1);
+    // Mip first, then array slice. Leave other planes alone.
+    if index / mips >= slices {
+        return None;
+    }
+    let mip = index % mips;
+    let base = [u32::try_from(desc.Width).ok()?, desc.Height, depth];
+    Some((base.map(|n| n.checked_shr(mip).unwrap_or(0).max(1)), block as u32))
+}
+
+/// The part of the title's copy that fits the destination level. `None` if
+/// there is no room, `Some(None)` to use the title's box as it was given.
+/// A compressed block takes one texel when copied into an uncompressed one.
+fn what_fits(
+    to: ([u32; 3], u32),
+    at: [u32; 3],
+    from: ([u32; 3], u32),
+    cut: Option<D3D12_BOX>,
+) -> Option<Option<D3D12_BOX>> {
+    let [right, bottom, back] = from.0;
+    let asked = cut.unwrap_or(D3D12_BOX { left: 0, top: 0, front: 0, right, bottom, back });
+    let end = |axis: usize, first: u32, last: u32, into: u32, of: u32| {
+        let room = to.0[axis].div_ceil(into).saturating_sub(at[axis] / into);
+        (at[axis] < to.0[axis] && room != 0 && first < last).then(|| {
+            if (last - first).div_ceil(of) <= room { last } else { first + room * of }
+        })
+    };
+    let right = end(0, asked.left, asked.right, to.1, from.1)?;
+    let bottom = end(1, asked.top, asked.bottom, to.1, from.1)?;
+    let back = end(2, asked.front, asked.back, 1, 1)?;
+    Some(([right, bottom, back] != [asked.right, asked.bottom, asked.back])
+        .then_some(D3D12_BOX { right, bottom, back, ..asked }))
+}
+
+#[cfg(test)]
+#[test]
+fn a_texture_copy_is_cut_to_its_destination_level() {
+    let bounds = |cut: D3D12_BOX| [cut.left, cut.top, cut.front, cut.right, cut.bottom, cut.back];
+    let fit = |to, at, from, cut| what_fits(to, at, from, cut).map(|box_| box_.map(bounds));
+
+    let scratch = ([32, 16, 1], 1);
+    assert_eq!(fit(scratch, [0; 3], scratch, None), Some(None));
+    assert_eq!(fit(([8, 4, 1], 1), [0; 3], scratch, None), Some(Some([0, 0, 0, 8, 4, 1])));
+    assert_eq!(fit(([8, 4, 1], 1), [8, 0, 0], scratch, None), None);
+
+    let part = D3D12_BOX { left: 4, top: 2, front: 1, right: 12, bottom: 8, back: 5 };
+    assert_eq!(fit(([16, 16, 8], 1), [0; 3], ([16, 16, 8], 1), Some(part)), Some(None));
+    assert_eq!(fit(([8, 8, 4], 1), [2, 4, 3], ([16, 16, 8], 1), Some(part)), Some(Some([4, 2, 1, 10, 6, 2])));
+
+    let blocks = ([32, 16, 1], 4);
+    assert_eq!(fit(([2, 1, 1], 4), [0; 3], blocks, None), Some(Some([0, 0, 0, 4, 4, 1])));
+    assert_eq!(fit(([2, 1, 1], 1), [0; 3], blocks, None), Some(Some([0, 0, 0, 8, 4, 1])));
+    assert_eq!(fit(([8, 4, 1], 4), [0; 3], scratch, None), Some(Some([0, 0, 0, 2, 1, 1])));
+}
+
 /// Texture to texture on the GPU; buffer to texture through an upload
 /// buffer filled at submission; texture to buffer is [`read_back`]'s.
 extern "system" fn copy_texture_region(
@@ -1815,7 +1898,7 @@ extern "system" fn copy_texture_region(
     let _zone = leonida_tracy::zone_fine!("list: copy texture region");
     let _work = crate::phasework::enter(crate::phasework::Kind::Copies);
     cut_long(this, || COPY);
-    use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
+    use windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_COPY_LOCATION;
     use windows::core::Interface;
     const FOOTPRINT: u32 = 1;
     // SAFETY: the title passes both locations (null is tolerated).
@@ -1861,6 +1944,8 @@ extern "system" fn copy_texture_region(
         return;
     }
     let mut from = src;
+    let mut clipped = None;
+    let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
     let _upload; // keeps the source alive while this call records it
     #[cfg(feature = "diagnostics")]
     let mut read = None;
@@ -1910,6 +1995,23 @@ extern "system" fn copy_texture_region(
         let Some(texture) = crate::resource::host_resource(src.resource) else {
             return;
         };
+        // Both copy locations must name subresources. The low word of the
+        // footprint union's offset is then the subresource index. The
+        // unlike check above has already matched both substitution flags.
+        if src.kind == 0
+            && dst.kind == 0
+            && !crate::resource::stands_in(dst.resource)
+            && !crate::resource::widened(dst.resource)
+            && let Some(to_size) = texture_copy_size(to, dst.footprint.offset as u32)
+            && let Some(from_size) = texture_copy_size(texture, src.footprint.offset as u32)
+        {
+            // SAFETY: the title's box, if present, has the host's layout.
+            let cut = host_box.map(|b| unsafe { *b });
+            let Some(fits) = what_fits(to_size, [x, y, z], from_size, cut) else {
+                return;
+            };
+            clipped = fits;
+        }
         #[cfg(feature = "diagnostics")]
         if crate::texture::title_written(texture) {
             crate::texture::used(src.resource);
@@ -1921,11 +2023,11 @@ extern "system" fn copy_texture_region(
     crate::texture::host_written(dst.resource);
     let mut to_location = dst;
     to_location.resource = to.as_raw().cast_const().cast();
-    let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
+    let host_box = clipped.as_ref().map(std::ptr::from_ref).or(host_box);
     #[cfg(feature = "diagnostics")]
     {
         let text = || {
-            // SAFETY: a live texture; the box is the title's or null.
+            // SAFETY: a live texture; the box is local, the title's, or null.
             let (d, b) = unsafe { (to.GetDesc(), host_box.map(|b| *b)) };
             format!(
                 "copy to {:?} {}x{} f{} sub/kind {} at {x},{y},{z} from {:?} kind {} footprint {:?} box {b:?}",
@@ -1946,7 +2048,7 @@ extern "system" fn copy_texture_region(
     }
     const _: () = assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
     // SAFETY: an open list; both locations in the host's layout, naming
-    // live resources; the box is the title's (same layout).
+    // live resources; the box is local or the title's (same layout).
     unsafe {
         list.list.CopyTextureRegion(
             (&raw const to_location).cast(),
