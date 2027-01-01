@@ -17,6 +17,22 @@ const EVERY_PROCESSOR: &str = "LEONIDA_NATIVE_TEST_EVERY_PROCESSOR";
 const OTHER: &str = "LEONIDA_NATIVE_TEST_COMPILES";
 
 #[test]
+fn a_pipeline_has_one_place_in_hand_whatever_form_of_it_is_tried() {
+    // SAFETY: noughts are an empty one.
+    let hand: Box<InHand> = unsafe { Box::new(std::mem::zeroed()) };
+    let said = |alone, name: Name| [(alone, format!("{name:032x} p"))];
+    let first = begins_form(&hand, None, None, 1, &"p");
+    let next = begins_form(&hand, None, first, 2, &"p");
+    assert_eq!(hand.held(), said(false, 2));
+    hand.ends(next.unwrap());
+    let suspect = hand.begins(3, &"p");
+    let first = begins_form(&hand, suspect, None, 3, &"p");
+    assert_eq!(hand.held(), said(true, 3));
+    begins_form(&hand, suspect, first, 4, &"p");
+    assert_eq!(hand.held(), said(true, 4));
+}
+
+#[test]
 fn a_preparation_goes_by_the_samplers_in_programs() {
     let [usual, finer] = [false, true].map(|finer| goes_by_with(b"a card", finer));
     assert!(finer.len() > usual.len() && finer.starts_with(&usual), "without them the last version's stays whole");
