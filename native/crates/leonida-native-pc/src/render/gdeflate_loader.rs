@@ -27,7 +27,7 @@ use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Device, ID3D12Fence, ID3D12Resource};
@@ -1277,7 +1277,7 @@ mod tests {
             });
         }
         fn settle(&mut self) {
-            let since = Instant::now();
+            let since = std::time::Instant::now();
             while !self.worker.idle(&self.card) {
                 assert!(since.elapsed() < Duration::from_secs(20), "it never ends");
                 self.turn();

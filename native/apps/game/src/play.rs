@@ -1432,7 +1432,8 @@ mod tests {
             (pack_is_there(&at.0, &made_for("1.0", kind, PACK_IS, "")), earlier(&at.0, "1.0", kind, ""))
         };
         let cards = ["intel-32", "nvidia-32", "amd-64-later"];
-        assert_eq!(cards.map(|kind| [is(kind, "7"), is(kind, "7.1"), is(kind, "8")]), [[(false, None), (false, Some(7)), (true, None)]; 3]);
+        assert_eq!(cards.map(|kind| [is(kind, "7"), is(kind, "7.1"), is(kind, "8")]), [[(false, None), (false, Some(7)), (false, None)]; 3]);
+        assert_eq!(cards.map(|kind| is(kind, "8.2")), [(true, None); 3]);
         for kind in ["intel-32", "intel-32-without-rays", "intel-32-without-barycentrics"] {
             assert_eq!([is(kind, "6"), is(kind, "6.1"), is(kind, "6.2")], [(false, None), (false, None), (false, Some(6))], "{kind}");
             assert_eq!(is(kind, "5"), (false, Some(5)), "{kind}");
