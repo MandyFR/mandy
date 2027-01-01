@@ -1986,6 +1986,14 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - From clancy-larp v3.1.15 (`923634fc`, ka1qux, GPL-3.0-or-later): what paints and packs blocks waits, and a copy out of a texture shaders write.
 
+`crates/leonida-native-pc/src/settings/mod.rs` (`OFF_HERE`)
+
+- After h-amd (`25231ec`, GPL-3.0-or-later): the title's field for asynchronous compute goes to it as off where its queue is.
+
+`crates/leonida-native-pc/src/render/textures.rs` (`still`)
+
+- After Darner (`fdfb78aa`, trustno1-coder, GPL-3.0-or-later), by way of recompdev/tequila (`92369937`): Ray Reconstruction takes no texture the engine let go.
+
 `crates/leonida-native-pc/src/render/transfer.rs` (`what_fits`)
 
 - From clancy-larp (`b4b6486a`, ka1qux, GPL-3.0-or-later): a copy is cut to the level it goes into, and its tests. Found by edsuuu (VI-BR-PORT `7377418`).
