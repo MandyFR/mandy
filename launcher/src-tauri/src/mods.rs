@@ -1406,7 +1406,7 @@ mod tests {
 
     /// The mods the launcher offered before a new one had to be tried in the game first. None of them is pending again:
     /// players have them. The page says which ones nobody here tried, and one that must go is withdrawn.
-    const OFFERED: [&str; 14] = [
+    const OFFERED: [&str; 13] = [
         "vicehook",
         "palmline",
         "vimenu",
