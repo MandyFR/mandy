@@ -3853,6 +3853,7 @@ pub(crate) mod tests {
         // releases up to 2.2.7, for who goes back to one.
         const PACKED: &str = "shader-replace/packed/all.bin";
         assert!(script.contains(&format!("$entries['{PACKED}']")), "the release holds shader-replace");
+        assert!(linux.contains(&format!("put \"${{in[shader-pack]}}\" {PACKED}")) && !linux.contains("\"$files/shader-replace\""), "on Linux, too");
         for name in [PACKED, "shader-replace/heap-2097152/0123456789abcdef.compute.dxil"] {
             assert_eq!(allowed_release_entry(name), Some(PathBuf::from(name)), "{name}");
         }
@@ -3937,7 +3938,8 @@ pub(crate) mod tests {
             assert!(names.iter().any(|n| n == required), "{required} missing: {names:?}");
         }
         assert!(!names.iter().any(|n| n.eq_ignore_ascii_case("mandy.exe")), "{names:?}");
-        assert!(names.iter().any(|n| n == "shader-replace/shadow-atlas-layout"), "{names:?}");
+        let replacements: Vec<_> = names.iter().filter(|n| n.starts_with("shader-replace/")).collect();
+        assert_eq!(replacements, ["shader-replace/packed/all.bin"]);
 
         let install = tempfile::tempdir().unwrap();
         let (launcher, installed_mandy_exe) = apply_archive(File::open(&zip_path).unwrap(), install.path()).unwrap();
