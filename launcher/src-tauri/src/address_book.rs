@@ -27,6 +27,7 @@ use std::{
     fs,
     io::Write,
     path::Path,
+    sync::Mutex,
     time::Duration,
 };
 
@@ -275,9 +276,13 @@ pub(crate) fn nowhere(base: &Path) -> bool {
     PROGRAM.places.is_empty() && last(base).book.is_none()
 }
 
-/// What to go by after the last book agreed on (`kept`) and what the places say now: never one with a lower `seq`.
+/// What to go by after the last book agreed on (`kept`) and what the places say now: never one with a lower `seq`, and,
+/// with a key, none that says something else under the same one: which of the two is the old one cannot be told.
 fn settle(kept: Known, now: Option<Book>, seal: Option<Seal>, at: u64) -> Known {
-    let Some(now) = now.filter(|now| kept.book.as_ref().is_none_or(|kept| now.seq >= kept.seq)) else {
+    let newer = |now: &Book| {
+        kept.book.as_ref().is_none_or(|book| now.seq > book.seq || now.seq == book.seq && (!kept.signed_only || now == book))
+    };
+    let Some(now) = now.filter(newer) else {
         return Known { fresh: false, ..kept };
     };
     let since = now.hosts.iter().filter_map(|address| host(address)).map(|site| {
@@ -415,18 +420,25 @@ fn read_file(keys: &[&str], bytes: &[u8]) -> Result<(Book, Option<Seal>)> {
     Ok((Book::read(&seal.open(keys)?)?, Some(seal)))
 }
 
+/// One reading at a time chooses and keeps: two run at once at the start, and the one that ends last must see what the
+/// other kept. Never held while a place is asked.
+static CHOOSING: Mutex<()> = Mutex::new(());
+
 /// The same for a launcher that has `keys`. With one, a signed book needs no second voice: the last of those read is it.
+/// Of two with the same `seq`: the one kept, else that of the first place of the list that answers.
 fn current_of(keys: &[&str], base: &Path, more: &[Spot], log: Log<'_>, fetch: &(dyn Fn(&str) -> Result<Option<Vec<u8>>> + Sync)) -> Known {
-    let kept = last_of(keys, base);
     let voices = if keys.is_empty() { VOICES } else { 1 };
-    let spots = spots(more, &kept);
+    let spots = spots(more, &last_of(keys, base));
     // The first file that is there: when it is no good, the old name does not stand in for it.
     let ask = |spot: &Spot| spot.files.iter().map(|file| fetch(file)).find(|answer| !matches!(answer, Ok(None))).unwrap_or(Ok(None));
     let answers: Vec<_> = std::thread::scope(|scope| {
         let asked: Vec<_> = spots.iter().map(|spot| scope.spawn(move || ask(spot))).collect();
         asked.into_iter().map(|one| one.join().unwrap_or(Ok(None))).collect()
     });
-    let (mut said, mut signed) = (Vec::new(), None::<(u64, Seal)>);
+    let _one = CHOOSING.lock().unwrap_or_else(|e| e.into_inner());
+    // Read now: another reading may have kept a book while this one waited for its places.
+    let kept = last_of(keys, base);
+    let (mut said, mut signed) = (Vec::new(), None::<(Book, Seal)>);
     for (Spot { at, .. }, answer) in spots.into_iter().zip(answers) {
         let public = is_public(&at);
         let place = if public { host(&at).unwrap_or_default().to_owned() } else { "another place".to_owned() };
@@ -434,8 +446,15 @@ fn current_of(keys: &[&str], base: &Path, more: &[Spot], log: Log<'_>, fetch: &(
         match answer.and_then(|bytes| bytes.map(|bytes| read_file(keys, &bytes)).transpose()) {
             Ok(Some((book, seal))) => {
                 log(&format!("Where Mandy is, {place}: book {}, v{} ({})", book.seq, book.version, book.sha256));
-                if let Some(seal) = seal.filter(|_| signed.as_ref().is_none_or(|(seq, _)| book.seq > *seq)) {
-                    signed = Some((book.seq, seal));
+                if let Some(seal) = seal {
+                    let as_kept = kept.book.as_ref() == Some(&book);
+                    if !as_kept && kept.book.as_ref().is_some_and(|kept| kept.seq == book.seq) {
+                        log(&format!("Where Mandy is, {place}: book {} says something else than the one kept, which stays: \
+                            a new book needs a higher seq", book.seq));
+                    }
+                    if signed.as_ref().is_none_or(|(other, _)| book.seq > other.seq || book.seq == other.seq && as_kept) {
+                        signed = Some((book.clone(), seal));
+                    }
                 }
                 said.push((at, book));
             }
@@ -446,7 +465,7 @@ fn current_of(keys: &[&str], base: &Path, more: &[Spot], log: Log<'_>, fetch: &(
         }
     }
     let mut now = match &signed {
-        Some((seq, _)) => said.iter().find(|(_, book)| book.seq == *seq).map(|(_, book)| book.clone()),
+        Some((book, _)) => Some(book.clone()),
         None => agreed(&said, kept.gone()),
     };
     if now.as_ref().is_some_and(|book| !book.gone.is_empty() && !leaves_enough(more, book, voices)) {
@@ -464,7 +483,7 @@ fn current_of(keys: &[&str], base: &Path, more: &[Spot], log: Log<'_>, fetch: &(
             log(&format!("Where Mandy is was not kept: {error:#}"));
         }
     } else if !said.is_empty() && !keys.is_empty() {
-        log("Where Mandy is: no signed book newer than the last one, which stays");
+        log("Where Mandy is: the last signed book stays");
     } else if !said.is_empty() {
         log(&format!("Where Mandy is: no {VOICES} places agree on a new book, the last one agreed on stays"));
     }
@@ -1132,6 +1151,63 @@ pub(crate) mod tests {
         // A launcher without a key reads the fields as ever.
         let other = tempfile::tempdir().unwrap();
         assert_eq!(current_with(other.path(), &also(&[ONE, TWO]), &|_| {}, &fetch).book(), Some(&good));
+    }
+
+    /// Signed twice under one `seq`, by a mistake of publication.
+    #[test]
+    fn with_a_key_a_seq_signed_twice_does_not_undo_the_book_kept() {
+        let ours = key(1);
+        let old = book(7, "2.3.0", "zip", &[NEW]);
+        let new = Book { message: Some(sha("now")), ..old.clone() };
+        let said = std::sync::Mutex::new(String::new());
+        let read = |base: &Path, first: Option<&Book>, second: Option<&Book>| {
+            let fetch = |url: &str| {
+                let book = if url.starts_with(FORGE) { first } else if url.starts_with(ONE) { second } else { None };
+                Ok(book.map(|book| signed_file(book, book, 1)))
+            };
+            current_of(&[&ours], base, &also(&[ONE]), &|line| said.lock().unwrap().push_str(line), &fetch)
+        };
+        let base = tempfile::tempdir().unwrap();
+        read(base.path(), Some(&new), None);
+        // The old one alone, at a place that was not brought up to date.
+        let known = read(base.path(), Some(&old), None);
+        assert_eq!((known.book(), known.fresh), (Some(&new), false));
+        assert!(said.lock().unwrap().contains("book 7 says something else than the one kept"));
+        // The one kept is still somewhere, after the old one in the list.
+        let known = read(base.path(), Some(&old), Some(&new));
+        assert_eq!((known.book(), known.fresh), (Some(&new), true));
+        assert_eq!(last_of(&[&ours], base.path()).book(), Some(&new));
+        // Nothing kept: the first place of the list.
+        let other = tempfile::tempdir().unwrap();
+        assert_eq!(read(other.path(), Some(&old), Some(&new)).book(), Some(&old));
+        // A higher `seq` is taken as ever.
+        let next = Book { seq: 8, ..old.clone() };
+        assert_eq!(read(base.path(), Some(&old), Some(&next)).book(), Some(&next));
+    }
+
+    /// Two readings at once: the one that ends last started before the other kept its book.
+    #[test]
+    fn with_a_key_a_reading_that_ends_last_does_not_undo_the_other() {
+        let ours = key(1);
+        let keys = [ours.as_str()];
+        let old = book(7, "2.3.0", "zip", &[NEW]);
+        let ban = Book { seq: 8, gone: vec!["evil.example".into()], ..old.clone() };
+        let without = Book { seq: 8, ..old.clone() };
+        let base = tempfile::tempdir().unwrap();
+        // `then` runs while the place has not answered.
+        let read = |book: &Book, then: &(dyn Fn() + Sync)| {
+            let fetch = |url: &str| {
+                Ok(url.starts_with(FORGE).then(|| {
+                    then();
+                    signed_file(book, book, 1)
+                }))
+            };
+            current_of(&keys, base.path(), &[], &|_| {}, &fetch)
+        };
+        read(&old, &|| {});
+        let known = read(&without, &|| drop(read(&ban, &|| {})));
+        assert_eq!((known.book(), known.fresh), (Some(&ban), false));
+        assert_eq!(last_of(&keys, base.path()).book(), Some(&ban));
     }
 
     /// One place left is enough for a signed book; none is not.
