@@ -76,7 +76,8 @@ shorter! {
     (0xe819_d0b3_1c21_3166, Pixel, 0xc6aa_697d_ee81_4573, false, "e819d0b31c213166.pixel", "ps_6_6", "e819d0b31c213166.pixel.hlsl", [], [Rows, Level: "all four pixels of a quad take the branch in which it reads at their level, and reads its neighbours for the read behind the next"]),
     (0xe819_d0b3_1c21_3166, Quad, 0xa0a5_13b3_cd5a_8f0f, false, "e819d0b31c213166.quad-mask-pixel", "ps_6_6", "e819d0b31c213166.pixel.hlsl", ["-DQUAD_MASK=1"], [Rows, Level: "all four pixels of a quad take the branch in which it reads at their level, and reads its neighbours for the read behind the next"]),
     (0xea2e_adde_5509_0b27, Mesh, 0x57c2_1e59_23ad_785c, false, "ea2eadde55090b27.mesh", "ms_6_6", "ea2eadde55090b27.mesh.hlsl", [], [Rows]),
-    (0xfd46_5200_3220_8bed, Compute, 0x57ce_4a0c_8920_b75d, false, "fd46520032208bed.compute", "cs_6_6", "fd46520032208bed.compute.hlsl", ["-Gis"]),
+    (0xfd46_5200_3220_8bed, Compute, 0x57ce_4a0c_8920_b75d, true, "fd46520032208bed.compute", "cs_6_6", "fd46520032208bed.compute.hlsl", ["-Gis"]),
+    (0xfd46_5200_3220_8bed, Compute, 0x57ce_4a0c_8920_b75d, false, "fd46520032208bed.any-card.compute", "cs_6_6", "fd46520032208bed.compute.hlsl", ["-Gis", "@fused"]),
     (0xff2a_fa5e_9a46_0ff0, Mesh, 0xf285_7f06_6919_4944, true, "ff2afa5e9a460ff0.mesh", "ms_6_6", "ff2afa5e9a460ff0.mesh.hlsl", ["-Gis", "@fused"], [Rows]),
     // Compute programs timed beside the pack's own off the game (`shorter/alike`). Those that use waves are for NVIDIA alone.
     (0x10ef_cf59_eb60_cca7, Compute, 0xe8b6_848c_928d_4088, false, "10efcf59eb60cca7.compute", "cs_6_6", "10efcf59eb60cca7.compute.hlsl", []),

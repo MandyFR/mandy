@@ -46,14 +46,32 @@
 //! packed and what is handed on weighs most: 3 to 37 % and 19 to 24 % less than the pack's packed form, with the same values bit for bit.
 //! The shadows of the foliage with bones (9b330a4c, and ff2afa5e, whose leaves flutter) share the wind in the same way: 45 to 51 % less than the pack's where there is
 //! wind, a third less with sixteen things to a group, 3 to 10 % less without wind.
-//! With other cards they are off until they were looked at there. `LEONIDA_NATIVE_SHORTER=0` turns them off, `=1` on, `=<hash>[,...]` all but those named.
+//!
+//! With AMD's and Intel's cards a few compute programs are on: those that count on nothing an NVIDIA card does (no number of lanes, no order among threads, no `fast` flag
+//! by which a driver may take sums apart) and came out the same bit for bit as what the pack has there. Held against the pack of Intel's Arc A cards, on an RTX 4070
+//! Laptop: 10efcf59 -89 to -92 %, 2809db6c -71 to -85 %, 9d1d228b -73 to -88 %, fd465200 -53 %. No Intel or AMD card was timed. The first three work with whole numbers and with the
+//! least and greatest of some, so AMD's cards have them too; that pack's own asks for waves of 64 lanes and did not run beside them here. Its grid is another
+//! program, in whose place ours does not fit. What the others are left out for:
+//! * 65de113e and 804b342c come to the game's own arithmetic bit for bit (a pack made with `LEONIDA_NATIVE_FAST_FP=0`), and to other last bits than the
+//!   packs' own, which have fast floats;
+//! * 3811b073, 4fb41636 and 7ddd1b51 come out otherwise for odd inputs (nought, endless, no number), 3811b073 with no number where the pack's has one;
+//! * 3d002bca and f753697c do as the program in NVIDIA's pack, which leaves out what rounds to 16 bits on the way: that of other packs rounds;
+//! * d3e5b737, the lights of each cell, leaves out lights that the program in the pack of Intel's cards keeps, on the same card with the same inputs; with
+//!   NVIDIA's pack the two are the same. Which is right is not known;
+//! * 940c2635 has other binding data there; 34fb51b8 is the pack's own already; 5c6224a6 and bfad8c67 want waves of 32, and 3e28ebd6 takes a table's place
+//!   from the first lane;
+//! * 3b471c12, 4e65e428, 565cc0b3, 68029c67, 84cab312, 8f9eb68d, 9146291b, 93cbd0fb and e6d8226a were never held against the pack's own off the game.
+//!
+//! `LEONIDA_NATIVE_SHORTER=0` turns them off, `=1` on, `=<hash>[,...]` all but those named.
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use super::desc::Stage;
 use super::renewed::{declared, part};
 
 const NVIDIA: u32 = 0x10de;
+const AMD: u32 = 0x1002;
+const INTEL: u32 = 0x8086;
 
 struct Shorter {
     hash: u64,
@@ -94,12 +112,19 @@ pub(super) fn all() -> Vec<(u64, Stage)> {
     on_a_card(true, ALL).map(|s| (s.hash, s.stage)).collect()
 }
 
+/// Those that are on with AMD's cards where nothing is said (see the module), and with Intel's.
+const ON_AMD: &[u64] = &[0x10ef_cf59_eb60_cca7, 0x2809_db6c_31de_483d, 0x9d1d_228b_02e5_6a96];
+const ON_INTEL: &[u64] = &[0x10ef_cf59_eb60_cca7, 0x2809_db6c_31de_483d, 0x9d1d_228b_02e5_6a96, 0xfd46_5200_3220_8bed];
+
 /// The renderer's card is NVIDIA's.
 static ON_NVIDIA: AtomicBool = AtomicBool::new(false);
+/// Whose it is.
+static VENDOR: AtomicU32 = AtomicU32::new(0);
 
 /// Says whose card the renderer draws with, before the first program is asked for.
 pub(super) fn drawn_with(vendor: u32) {
     ON_NVIDIA.store(vendor == NVIDIA, Relaxed);
+    VENDOR.store(vendor, Relaxed);
 }
 
 /// Which are not to run.
@@ -108,14 +133,18 @@ enum Off {
     None,
     All,
     Some(Vec<u64>),
+    /// All but these.
+    AllBut(&'static [u64]),
 }
 
 impl Off {
-    /// `nvidia`: what it is where nothing is said.
-    fn read(value: Option<&str>, nvidia: bool) -> Self {
+    /// `vendor`: whose card, for where nothing is said.
+    fn read(value: Option<&str>, vendor: u32) -> Self {
         match value.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
             "1" | "on" | "true" | "yes" => Self::None,
-            "" if nvidia => Self::None,
+            "" if vendor == NVIDIA => Self::None,
+            "" if vendor == AMD => Self::AllBut(ON_AMD),
+            "" if vendor == INTEL => Self::AllBut(ON_INTEL),
             "" | "0" | "off" | "false" | "no" => Self::All,
             named => Self::Some(named.split(',').filter_map(|n| u64::from_str_radix(n.trim().trim_start_matches("0x"), 16).ok()).collect()),
         }
@@ -126,6 +155,7 @@ impl Off {
             Self::None => false,
             Self::All => true,
             Self::Some(named) => named.contains(&hash),
+            Self::AllBut(on) => !on.contains(&hash),
         }
     }
 }
@@ -133,8 +163,10 @@ impl Off {
 fn off() -> &'static Off {
     static OFF: OnceLock<Off> = OnceLock::new();
     OFF.get_or_init(|| {
-        let off = Off::read(std::env::var("LEONIDA_NATIVE_SHORTER").ok().as_deref(), ON_NVIDIA.load(Relaxed));
-        if off != Off::All {
+        let off = Off::read(std::env::var("LEONIDA_NATIVE_SHORTER").ok().as_deref(), VENDOR.load(Relaxed));
+        if let Off::AllBut(on) = off {
+            tracing::info!("PC renderer: {} programs of the game in a shorter form, those that are on with this kind of card (LEONIDA_NATIVE_SHORTER=0: none, =1: all there are)", on.len());
+        } else if off != Off::All {
             tracing::info!(but = ?off, "PC renderer: programs of the game in a shorter form (LEONIDA_NATIVE_SHORTER)");
         }
         off
@@ -360,7 +392,7 @@ mod tests {
     fn others_have_another_name() {
         let all = named_by(true, &Off::None, &[ALL]);
         assert_eq!(all, named_by(true, &Off::None, &[ALL]));
-        let other = [named_by(true, &Off::All, &[ALL]), named_by(false, &Off::None, &[ALL]), named_by(true, &Off::Some(vec![ALL[0].hash]), &[ALL]), named_by(true, &Off::None, &[&ALL[1..]])];
+        let other = [named_by(true, &Off::All, &[ALL]), named_by(false, &Off::None, &[ALL]), named_by(false, &Off::AllBut(ON_INTEL), &[ALL]), named_by(true, &Off::Some(vec![ALL[0].hash]), &[ALL]), named_by(true, &Off::None, &[&ALL[1..]])];
         assert!(other.iter().all(|o| *o != all));
     }
 
@@ -386,15 +418,61 @@ mod tests {
 
     #[test]
     fn the_switch_takes_words_and_programs() {
-        for nvidia in [false, true] {
-            assert_eq!([Some("1"), Some(" ON ")].map(|v| Off::read(v, nvidia)), [Off::None, Off::None]);
-            assert_eq!([Some("0"), Some("off")].map(|v| Off::read(v, nvidia)), [Off::All, Off::All]);
+        const SOFTWARE: u32 = 0x1414;
+        for vendor in [NVIDIA, AMD, INTEL, SOFTWARE] {
+            assert_eq!([Some("1"), Some(" ON ")].map(|v| Off::read(v, vendor)), [Off::None, Off::None]);
+            assert_eq!([Some("0"), Some("off")].map(|v| Off::read(v, vendor)), [Off::All, Off::All]);
+            let named = Off::read(Some("5c6224a6bc3a4066, 0x9e67b86ced357358"), vendor);
+            assert!(named.has(0x5c62_24a6_bc3a_4066) && named.has(0x9e67_b86c_ed35_7358) && !named.has(1));
         }
         // Where nothing is said it goes by the card.
-        assert_eq!([None, Some("")].map(|v| Off::read(v, true)), [Off::None, Off::None]);
-        assert_eq!([None, Some("")].map(|v| Off::read(v, false)), [Off::All, Off::All]);
-        let named = Off::read(Some("5c6224a6bc3a4066, 0x9e67b86ced357358"), false);
-        assert!(named.has(0x5c62_24a6_bc3a_4066) && named.has(0x9e67_b86c_ed35_7358) && !named.has(1));
+        let unsaid = |vendor| [None, Some("")].map(|v| Off::read(v, vendor));
+        assert_eq!(unsaid(NVIDIA), [Off::None, Off::None]);
+        assert_eq!(unsaid(SOFTWARE), [Off::All, Off::All]);
+        for (vendor, grid) in [(AMD, false), (INTEL, true)] {
+            assert!(unsaid(vendor).iter().all(|off| !off.has(0x2809_db6c_31de_483d) && off.has(0xd3e5_b737_ea7c_c150) && off.has(0xfd46_5200_3220_8bed) != grid), "{vendor:x}");
+        }
+    }
+
+    /// What runs by itself on AMD's and Intel's cards is a compute program there is a row for, and none whose numbers hang on the card: neither on how many
+    /// lanes a wave has, nor on a driver that may take its sums apart (a `fast` flag).
+    #[test]
+    fn what_amds_and_intels_cards_have_hangs_on_no_card() {
+        assert!(ON_AMD.iter().all(|hash| ON_INTEL.contains(hash)));
+        for (n, hash) in ON_INTEL.iter().enumerate() {
+            assert!(!ON_INTEL[..n].contains(hash), "{hash:016x} twice");
+            let rows: Vec<&Shorter> = on_a_card(false, ALL).filter(|s| s.hash == *hash).collect();
+            assert!(rows.len() == 1 && rows[0].stage == Stage::Compute, "{hash:016x}");
+            let listing = super::listing::dumped(rows[0].code);
+            let fast = listing.lines().filter(|l| l.contains(" fast ") && !l.trim_start().starts_with(';')).count();
+            assert_eq!(fast, 0, "{hash:016x}: operations a driver may take apart");
+            for lanes in ["waveGetLaneIndex", "waveGetLaneCount", "wavePrefix", "waveReadLaneAt", "waveReadLaneFirst", "waveActiveBallot", "waveMatch"] {
+                assert!(!listing.contains(&format!("@dx.op.{lanes}")), "{hash:016x} asks {lanes}");
+            }
+        }
+    }
+
+    /// With a real pack of another kind of card (`LEONIDA_NATIVE_TEST_PACK=<file>`): all that AMD's cards have run, and with one of Intel's all that those have,
+    /// with the pack's own behind them. It says what keeps each of the others from it too.
+    #[test]
+    #[ignore = "wants a pack of the game's programs, made for an AMD or Intel card"]
+    fn what_other_cards_have_stands_in_their_packs() {
+        let pack = super::super::pack::Pack::open(&super::super::pack::tests::real()).unwrap();
+        // (The exposure's grid is another program in the packs of AMD's cards.)
+        let grid = pack.parts(0xfd46_5200_3220_8bed, Stage::Compute).expect("the exposure's grid");
+        let amd = on_a_card(false, ALL).find(|s| s.hash == 0xfd46_5200_3220_8bed).unwrap().why_not(grid.0, grid.1) == Some("other binding data");
+        println!("a pack for {} cards", if amd { "AMD's" } else { "Intel's" });
+        let (on, mut not) = (if amd { ON_AMD } else { ON_INTEL }, Vec::new());
+        for s in on_a_card(false, ALL) {
+            let there = pack.parts(s.hash, s.stage);
+            let why = there.as_ref().map_or(Some("the pack has none"), |(bindings, code)| s.why_not(bindings, code));
+            let same = there.as_ref().is_some_and(|there| *there.1 == *s.code);
+            println!("{:016x} {:?}: {}{}", s.hash, s.stage, why.unwrap_or("fits"), if same { ", and is the pack's own" } else { "" });
+            if on.contains(&s.hash) && (why.is_some() || same) {
+                not.push(format!("{:016x}", s.hash));
+            }
+        }
+        assert!(not.is_empty(), "{not:?}");
     }
 
     /// With a real pack (`LEONIDA_NATIVE_TEST_PACK=<file>`, made for an NVIDIA card): every one runs.
