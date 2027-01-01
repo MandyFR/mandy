@@ -159,7 +159,9 @@ fn covers(a: Global, b: Global) -> bool {
 /// orders more than the two do in one call: the barriers of one call are not
 /// ordered among themselves, so where a stage that waits in `first` is
 /// waited for in `then`, what is before `first` is before what follows
-/// `then` only in two calls. None where no stage is in both.
+/// `then` only in two calls. None where no stage is in both. (ALL has none of
+/// the builds' own, [`stages`]: a wait that builds alone wait for would make no
+/// chain with it. Each of ours names shading as well.)
 fn chained(first: Global, then: Global) -> Option<Global> {
     (stages(first.sync[1]) & stages(then.sync[0]) != 0)
         .then_some(Global { sync: [first.sync[0], then.sync[1]], access: [first.access[0], then.access[1]] })
@@ -1994,6 +1996,38 @@ mod tests {
             assert!(g.sync[1] & SIZES != 0, "{g:x?}");
         }
         assert!(super::super::BUFFERS.sync[0] & super::super::BUFFERS_BEFORE_COPY.sync[0] & SIZES != 0);
+    }
+
+    /// The table of what ALL stands for ("Aggregate Synchronization Scopes")
+    /// has none of the builds' stages: where a wait for everything and one
+    /// that names builds are owed at once, both are recorded. The wait for
+    /// buffers names them itself and would cover theirs, if the two were ever
+    /// owed together. Today they are not.
+    #[test]
+    fn a_wait_for_everything_does_not_stand_for_one_that_names_builds() {
+        use super::super::{BUFFERS, FULL, SYNC_BUILD_RTAS, SYNC_COPY_RTAS};
+        // Each by itself, the one that writes sizes (0x4000) too; and nothing else is missing.
+        let of_builds = [SYNC_BUILD_RTAS, SYNC_COPY_RTAS, 0x4000];
+        for stage in of_builds {
+            assert_eq!(stages(SYNC_ALL) & stage, 0, "{stage:#x}");
+        }
+        assert_eq!(stages(SYNC_ALL) | of_builds.iter().fold(0, |all, stage| all | stage), u32::MAX);
+        for g in RT_WAITS {
+            assert!(!covers(FULL, g), "{g:x?}");
+            assert!(covers(BUFFERS, g), "{g:x?}");
+            assert!(covers(g, g));
+        }
+        assert!(covers(FULL, FULL));
+        let mut p = Pending::default();
+        p.rt_owes(&[(0, 10)], false);
+        assert!(!p.joins(&[FULL], &[]), "in turn: builds, then everything, then builds");
+        p.join(&[FULL], &[]);
+        assert_eq!(settled(&mut p), [(vec![FULL, RT_AFTER], 0)], "neither is dropped");
+        let mut p = Pending::default();
+        p.rt_owes(&[(0, 10)], false);
+        assert!(p.joins(&[BUFFERS], &[]));
+        p.join(&[BUFFERS], &[]);
+        assert_eq!(settled(&mut p), [(vec![BUFFERS], 0)]);
     }
 }
 
