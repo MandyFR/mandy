@@ -375,6 +375,9 @@ What the console did twice because it had to, a program can do once (`emit/bitco
 * **A row of a table** (`LEONIDA_NATIVE_SHADER_ROWS_ONCE`, `opt/lean/tables.rs`): the console loads a material's eight colours into registers and has an instruction that takes one by its
   number. Here that was eight reads, and seven questions for each part of the colour. The place of the one that is wanted is worked out as the places of the eight were.
   Not on AMD's cards, which read at one place for all lanes at little cost and at a place of each lane's own at more.
+* **A killed pixel's numbers** (`LEONIDA_NATIVE_SHADER_KILLS_FORGOTTEN`, `opt/lean/killed.rs`) are not made at all: the console takes its lane out of the mask, so each register written
+  behind that keeps what it held, and here each of them was a choice. A killed pixel writes no target and no depth. Only what its quad asks for, what goes to memory, what the program's way
+  and the place of a read hang on stays as it was. And what kills a pixel is said once, not again in front of each target.
 
 ## What an AMD compiler has no register for
 

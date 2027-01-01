@@ -502,6 +502,13 @@ pub(crate) fn rows_once() -> bool {
     *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_ROWS_ONCE").ok().as_deref()))
 }
 
+/// `LEONIDA_NATIVE_SHADER_KILLS_FORGOTTEN` (on; `0` off, [`on_by_default`]): with [`set_lean`], and with [`lean_part::VALUES`], a pixel program does not choose, for
+/// pixels it has killed, what they would hand on (`bitcode/opt/lean/killed.rs`). In [`crate::SWITCHES`].
+pub(crate) fn kills_forgotten() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_KILLS_FORGOTTEN").ok().as_deref()))
+}
+
 /// An AMD card programs are made for with the care its driver wants ([`set_radeon`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Radeon {
