@@ -481,7 +481,7 @@ const CHANGED: &[(u32, fn(u64) -> bool)] = &[
     // (And ours that says which pixels get a ray of the reflections: ours are put into every new pack as this version has them.)
     // (And on NVIDIA's cards the pixel programs that ask a quad for a texture's level: told from the program, [`read_at_the_quads_level_now`].)
     (7, |h| h == CONCRETE || h == LAMPS || FOG_TILES.contains(&h) || GATHERED.contains(&h) || emit::loads_moved(h)),
-    (8, |h| FOG_RAMPS.contains(&h) || h == SCREEN_TILES || h == TILE_BALANCE),
+    (8, |h| FOG_RAMPS.contains(&h) || h == SCREEN_TILES || h == TILE_BALANCE || emit::folds_groups(h)),
 ];
 
 /// Whether what changed since number `since` is known: every number behind it is in [`CHANGED`], and it is none of a later version.
@@ -1762,6 +1762,17 @@ mod tests {
     /// One that changed with number 4, and the last number.
     const FENCED: u64 = 0x208e_39fa_fbdf_639d;
     const NOW: u32 = CHANGED.last().expect("some").0;
+
+    /// The renderer folds the dispatches of the very program that puts the number of its group together again: with one side alone many groups would do
+    /// the same work.
+    #[test]
+    fn the_renderer_folds_what_the_converter_puts_together() {
+        let renderer = include_str!("../../../../crates/leonida-native-pc/src/render/folded.rs");
+        let leaves = renderer.lines().find_map(|line| line.strip_prefix("const LEAVES: u64 = 0x")?.strip_suffix(';')).expect("its number");
+        let leaves = u64::from_str_radix(&leaves.replace('_', ""), 16).expect("a number");
+        assert!(emit::folds_groups(leaves) && anew(leaves, NOW - 1) && !anew(leaves, NOW), "{leaves:#x}");
+        assert!(renderer.lines().any(|line| line == "    [x, y / k, k]") && !emit::folds_groups(leaves ^ 1));
+    }
 
     #[test]
     fn what_comes_out_the_same_is_taken_from_the_pack_before() {

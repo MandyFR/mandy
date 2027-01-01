@@ -786,6 +786,53 @@ fn a_copy_over_a_texture_waits_for_who_read_it() {
     assert!(!waits([2, 6]) && !waits([6, 3]));
 }
 
+/// The program that has leaves come off plants gets what it asks for in y in y and z, where that is more than a card may be given along one side, and each
+/// group has a number of its own. Up to there, for numbers the card reads, and for every other program the call is the engine's.
+#[test]
+fn too_many_groups_in_y_are_folded_into_z() {
+    let source = "RWByteAddressBuffer o : register(u4, space1);
+        [numthreads(1, 1, 1)] void main(uint3 g : SV_GroupID) { uint n = g.y | g.z << 16; o.InterlockedAdd(0, 1); o.InterlockedAdd(4, n); o.InterlockedMax(8, n); o.InterlockedMax(12, g.x); }";
+    let Some(code) = compiled("cs_6_6", source) else { return };
+    const LEAVES: u64 = 0xe75a_b410_050a_e3e0;
+    for (hash, folds) in [(LEAVES, true), (0xc0de, false)] {
+        let data = Data { stage: COMPUTE, roots: [vec![], vec![], vec![ROOT_UAV]], ..Data::default() }.written();
+        let object = Object { programs: vec![(5, hash)], parts: vec![] };
+        let Some(mut d) = Desk::new(if folds { "folded" } else { "not-folded" }, &[(hash, 3, 0, data, code.clone())], &[object]) else { return };
+        let program = d.m.take(0x130);
+        put(program + 0x108, [0xffu8; 4]);
+        put(program + 0x112, [ROOT_UAV, 1]);
+        put(program + 0x120, 1usize);
+        d.set(at::PROGRAM, program);
+        d.set(Pipe::Compute.values().3, RESULTS);
+        let numbers = HIGH + 0x2000;
+        d.write(numbers, &[3, 2, 1]);
+        let mut ran = |groups: [u32; 3], read: bool| {
+            d.write(RESULTS, &[0; 4]);
+            // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+            unsafe { d.rec.dispatch(groups, read.then_some(numbers)) };
+            let found = d.results(4);
+            [found[0], found[1], found[2], found[3]]
+        };
+        // How many run, the sum of their numbers and the last one where `y` of them lie in each of `z`, for so many along x.
+        let all = |x: u32, y: u32, z: u32| {
+            let sum = (0..z).flat_map(|z| (0..y).map(move |y| y | z << 16)).fold(0u32, u32::wrapping_add);
+            [x * y * z, sum.wrapping_mul(x), (y - 1) | (z - 1) << 16, x - 1]
+        };
+        assert_eq!(ran([2, 52, 1], false), all(2, 52, 1), "{hash:#x}");
+        assert_eq!(ran([1, 65_535, 1], false), all(1, 65_535, 1), "{hash:#x}");
+        assert_eq!(ran([0; 3], true), all(3, 2, 1), "{hash:#x}: the card's own numbers");
+        if folds {
+            assert_eq!(ran([1, 65_536, 1], false), all(1, 32_768, 2));
+            assert_eq!(ran([1, 140_559, 1], false), all(1, 46_853, 3));
+            assert_eq!(ran([17, 140_950, 1], false), all(17, 46_983, 3));
+        } else {
+            // (The software card runs all of them: nothing here holds another program's.)
+            assert_eq!(ran([1, 65_537, 1], false), all(1, 65_537, 1));
+        }
+        d.rec.segment();
+    }
+}
+
 #[test]
 fn a_dispatch_reads_everything_the_engine_bound() {
     // (It has the frame's list written, and all lists that run meanwhile name what that is written to.)

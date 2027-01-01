@@ -109,6 +109,7 @@ pub use by_hash::{ask_for_the_ray, code_key, draws_cables, fences_its_group, hal
 pub mod sites;
 mod container;
 mod counted;
+mod folded_groups;
 pub mod handed;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
@@ -134,6 +135,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use postfx::{Strips, postfx_asked, postfx_key, postfx_strip_flags, postfx_strips_for, with_postfx_strips};
 pub use sampler::StaticSampler;
+pub use folded_groups::folds_groups;
 pub use thirds::has_thirds;
 pub use lower::{with_agreed_branches, with_first_bits_of_nothing, with_idle_lds_reads, with_own_turns, with_rooted, with_tables, with_typed_counts, with_unknown_rows,
     host_amd, host_float_bits, host_nvidia, host_ray_queries, host_uses_wave32, set_host_amd, set_host_max_wave,
