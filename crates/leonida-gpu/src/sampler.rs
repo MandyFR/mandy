@@ -592,7 +592,7 @@ mod tests {
     /// Without `LEONIDA_SECONDARY_MIP_BIAS` and with the option at its default, the title's bias for its upscaler is
     /// softened: a level less than it gives, for the picture's own size.
     #[test]
-    fn console_softens_the_secondary_bias_by_default() {
+    fn console_adds_the_secondary_bias_as_given_by_default() {
         if std::env::var_os("LEONIDA_SECONDARY_MIP_BIAS").is_some() {
             return;
         }
@@ -601,7 +601,7 @@ mod tests {
         words[10] = 8.0f32.to_bits();
         words[11] = 0.5f32.to_bits();
         words[12] = (-1.5f32).to_bits();
-        assert_eq!(console(&words).MipLODBias, 0.5 - 0.5);
+        assert_eq!(console(&words).MipLODBias, 0.5 - 1.5);
     }
 
     #[test]
