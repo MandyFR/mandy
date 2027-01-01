@@ -173,36 +173,7 @@ impl<'a> Stand<'a> {
     }
 
     fn pipeline(&self, mesh: &[u8], pixel: Option<&[u8]>) -> Result<ID3D12PipelineState, String> {
-        #[repr(C, align(8))]
-        struct Part<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
-        #[repr(C)]
-        struct All {
-            root: Part<*mut std::ffi::c_void>,
-            mesh: Part<D3D12_SHADER_BYTECODE>,
-            pixel: Part<D3D12_SHADER_BYTECODE>,
-            raster: Part<D3D12_RASTERIZER_DESC>,
-            depth: Part<D3D12_DEPTH_STENCIL_DESC>,
-            topology: Part<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
-            targets: Part<D3D12_RT_FORMAT_ARRAY>,
-        }
-        let code = |c: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: if c.is_empty() { std::ptr::null() } else { c.as_ptr().cast() }, BytecodeLength: c.len() };
-        let mut targets = D3D12_RT_FORMAT_ARRAY::default();
-        for (n, whole) in pixel.map(targets_of).unwrap_or_default().into_iter().enumerate() {
-            targets.RTFormats[n] = if whole { DXGI_FORMAT_R32G32B32A32_UINT } else { DXGI_FORMAT_R16G16B16A16_FLOAT };
-            targets.NumRenderTargets = n as u32 + 1;
-        }
-        let mut all = All {
-            root: Part(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, self.signature.as_raw()),
-            mesh: Part(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, code(mesh)),
-            pixel: Part(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, code(pixel.unwrap_or_default())),
-            raster: Part(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_BACK, DepthClipEnable: true.into(), ..Default::default() }),
-            depth: Part(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, D3D12_DEPTH_STENCIL_DESC::default()),
-            topology: Part(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE),
-            targets: Part(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, targets),
-        };
-        let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: size_of::<All>(), pPipelineStateSubobjectStream: (&raw mut all).cast() };
-        // SAFETY: a description that is whole while this is asked.
-        unsafe { self.gpu.device.cast::<ID3D12Device2>().unwrap().CreatePipelineState(&desc) }.map_err(|e| e.to_string())
+        pipeline_of(&self.gpu.device, &self.signature, mesh, pixel)
     }
 
     /// Draws `times` times `groups` groups; the time in microseconds.
@@ -261,6 +232,40 @@ impl<'a> Stand<'a> {
     }
 }
 
+/// A pipeline of a mesh program, and of the pixel program behind it, if there is one.
+pub(super) fn pipeline_of(device: &ID3D12Device, signature: &ID3D12RootSignature, mesh: &[u8], pixel: Option<&[u8]>) -> Result<ID3D12PipelineState, String> {
+    #[repr(C, align(8))]
+    struct Part<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
+    #[repr(C)]
+    struct All {
+        root: Part<*mut std::ffi::c_void>,
+        mesh: Part<D3D12_SHADER_BYTECODE>,
+        pixel: Part<D3D12_SHADER_BYTECODE>,
+        raster: Part<D3D12_RASTERIZER_DESC>,
+        depth: Part<D3D12_DEPTH_STENCIL_DESC>,
+        topology: Part<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
+        targets: Part<D3D12_RT_FORMAT_ARRAY>,
+    }
+    let code = |c: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: if c.is_empty() { std::ptr::null() } else { c.as_ptr().cast() }, BytecodeLength: c.len() };
+    let mut targets = D3D12_RT_FORMAT_ARRAY::default();
+    for (n, whole) in pixel.map(targets_of).unwrap_or_default().into_iter().enumerate() {
+        targets.RTFormats[n] = if whole { DXGI_FORMAT_R32G32B32A32_UINT } else { DXGI_FORMAT_R16G16B16A16_FLOAT };
+        targets.NumRenderTargets = n as u32 + 1;
+    }
+    let mut all = All {
+        root: Part(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, signature.as_raw()),
+        mesh: Part(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, code(mesh)),
+        pixel: Part(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, code(pixel.unwrap_or_default())),
+        raster: Part(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_BACK, DepthClipEnable: true.into(), ..Default::default() }),
+        depth: Part(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, D3D12_DEPTH_STENCIL_DESC::default()),
+        topology: Part(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE),
+        targets: Part(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, targets),
+    };
+    let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: size_of::<All>(), pPipelineStateSubobjectStream: (&raw mut all).cast() };
+    // SAFETY: a description that is whole while this is asked.
+    unsafe { device.cast::<ID3D12Device2>().unwrap().CreatePipelineState(&desc) }.map_err(|e| e.to_string())
+}
+
 /// For each target of a pixel program whether it takes whole numbers.
 fn targets_of(code: &[u8]) -> Vec<bool> {
     let mut all: Vec<[u32; 6]> = shorter::signature(code, b"OSG1").unwrap().into_iter().filter(|o| o.1 == b"SV_TARGET").map(|o| o.2).collect();
@@ -301,14 +306,14 @@ impl std::fmt::Display for Others {
     }
 }
 
-fn wait_for_others() {
+pub(super) fn wait_for_others() {
     let files = std::env::var("LEONIDA_NATIVE_TEST_WAITS").unwrap_or_default();
     while files.split(';').any(|f| !f.is_empty() && std::path::Path::new(f).exists()) {
         std::thread::sleep(std::time::Duration::from_secs(2));
     }
 }
 
-fn middle(mut all: Vec<f64>) -> [f64; 3] {
+pub(super) fn middle(mut all: Vec<f64>) -> [f64; 3] {
     all.sort_by(f64::total_cmp);
     [1, 2, 3].map(|q| all[(all.len() * q / 4).min(all.len() - 1)])
 }

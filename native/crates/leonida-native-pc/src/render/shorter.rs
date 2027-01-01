@@ -22,6 +22,11 @@
 //! surfaces are large and nothing less where every pixel is another one.
 //! A seventh (34fb51b8, the light that bounces) is the pack's own source as it is now, for packs made before it: it reads the light round a point four
 //! places at a time, for 4 to 18 % less, and writes the same words.
+//! Two mesh programs, the foliage of props without and with bones (adc5c689, 89a62261), work the wind out once for a thing and not in every thread. They hand on the
+//! triangles and vertices of the pack's, bit for bit (`alike/mesh.rs`; where a vertex was in the frame before is a last bit off in a few of ten thousand), for
+//! 39 to 50 % less than the pack's two-lane form where there is wind, 5 to 13 % less with sixteen things to a group, and about the same without wind.
+//! A third (da22b2ad, rigid things behind a clip plane) has four vertices to a thread and its reads in stages: 41 % less than the pack's, where the one before it
+//! had 17; places, clip distances and colours are bit for bit the pack's. Coordinates and directions end on other last bits, in fewer vertices than before.
 //! With other cards they are off until they were looked at there. `LEONIDA_NATIVE_SHORTER=0` turns them off, `=1` on, `=<hash>[,...]` all but those named.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -61,6 +66,8 @@ macro_rules! shorter {
 }
 
 static ALL: &[Shorter] = include!("shorter/list.rs");
+/// Mesh programs again, which hand on their 16-bit values two to a dword ([`super::packed`]).
+static ALL_PACKED: &[Shorter] = include!("shorter/packed.rs");
 
 /// The renderer's card is NVIDIA's.
 static ON_NVIDIA: AtomicBool = AtomicBool::new(false);
@@ -157,7 +164,12 @@ impl Shorter {
 
 /// The shorter code of program `hash`, of which a pack has `code` and `bindings`.
 pub(super) fn of(hash: u64, stage: Stage, bindings: &[u8], code: &[u8]) -> Option<&'static [u8]> {
-    on(ON_NVIDIA.load(Relaxed), off(), hash, stage, bindings, code)
+    on(ON_NVIDIA.load(Relaxed), off(), ALL, hash, stage, bindings, code)
+}
+
+/// The same of mesh program `hash` with its 16-bit values two to a dword, of which a pack has `code` in that form.
+pub(super) fn packed(hash: u64, bindings: &[u8], code: &[u8]) -> Option<&'static [u8]> {
+    on(ON_NVIDIA.load(Relaxed), off(), ALL_PACKED, hash, Stage::Mesh, bindings, code)
 }
 
 /// Says once which of those that are on the pack leaves aside, and why. `there`: the binding data and the code it has for a program, if a shorter one
@@ -179,24 +191,28 @@ fn left_out<'a>(nvidia: bool, off: &Off, all: &[Shorter], there: impl Fn(u64, St
 
 /// Another name when others of these run: a preparation from before has their pipelines with other programs ([`super::prepare`]).
 pub(super) fn named() -> super::compiled::Name {
-    named_by(ON_NVIDIA.load(Relaxed), off(), ALL)
+    named_by(ON_NVIDIA.load(Relaxed), off(), ALL.iter().chain(ALL_PACKED))
 }
 
-fn named_by(nvidia: bool, off: &Off, all: &[Shorter]) -> super::compiled::Name {
+fn named_by<'a>(nvidia: bool, off: &Off, all: impl IntoIterator<Item = &'a Shorter>) -> super::compiled::Name {
     use super::compiled::{NAMELESS, name};
-    let run = all.iter().filter(|s| (nvidia || !s.nvidia) && !off.has(s.hash));
+    let run = all.into_iter().filter(|s| (nvidia || !s.nvidia) && !off.has(s.hash));
     run.fold(NAMELESS, |of, s| name(name(of, &s.hash.to_le_bytes()), blake3::hash(s.code).as_bytes()))
 }
 
-fn on(nvidia: bool, off: &Off, hash: u64, stage: Stage, bindings: &[u8], code: &[u8]) -> Option<&'static [u8]> {
-    let one = ALL.iter().find(|s| s.hash == hash && s.stage == stage && (nvidia || !s.nvidia))?;
+fn on(nvidia: bool, off: &Off, all: &'static [Shorter], hash: u64, stage: Stage, bindings: &[u8], code: &[u8]) -> Option<&'static [u8]> {
+    let one = all.iter().find(|s| s.hash == hash && s.stage == stage && (nvidia || !s.nvidia))?;
     (!off.has(hash) && one.fits(bindings, code)).then_some(one.code)
 }
 
 #[cfg(test)]
 mod alike;
 #[cfg(test)]
+mod assembled;
+#[cfg(test)]
 mod listing;
+#[cfg(test)]
+mod told;
 
 #[cfg(test)]
 mod tests {
@@ -220,7 +236,7 @@ mod tests {
     #[test]
     fn what_draws_reads_its_constants_as_the_packs_own_does() {
         let named = |s: &&Shorter| (s.stage != Stage::Compute).then(|| Listing::of(s.code).known_rows()).filter(|&n| n > 0).map(|n| format!("{:016x} {:?}: {n}", s.hash, s.stage));
-        let wrong: Vec<String> = ALL.iter().filter_map(|s| named(&s)).collect();
+        let wrong: Vec<String> = ALL.iter().chain(ALL_PACKED).filter_map(|s| named(&s)).collect();
         assert!(wrong.is_empty(), "constants read at rows the driver knows: {wrong:?}");
     }
 
@@ -233,7 +249,7 @@ mod tests {
         }
         let mends: &[(&str, &[Stage])] = &include!("../../../../pack/crates/leonida-native-pack/src/general_mends.rs");
         let mut wrong = Vec::new();
-        for s in ALL {
+        for s in ALL.iter().chain(ALL_PACKED) {
             let of_its = |name: &str| mends.iter().any(|(mend, stages)| *mend == name && stages.contains(&s.stage));
             let mut say = |what: String| wrong.push(format!("{:016x} {:?} {what}", s.hash, s.stage));
             s.mends.iter().filter(|m| !of_its(m.0)).for_each(|m| say(format!("speaks of {}, which is no mend for its stage", m.0)));
@@ -273,7 +289,7 @@ mod tests {
         assert!(!of(mesh).fits(bindings, pixel.code) && !of(pixel).fits(bindings, mesh.code));
         // Of a program whose binding data is not known, nothing runs in its place, whatever the card.
         for s in ALL {
-            assert!([false, true].iter().all(|&nvidia| on(nvidia, &Off::None, s.hash, s.stage, bindings, s.code).is_none()), "{:016x}", s.hash);
+            assert!([false, true].iter().all(|&nvidia| on(nvidia, &Off::None, ALL, s.hash, s.stage, bindings, s.code).is_none()), "{:016x}", s.hash);
         }
     }
 
