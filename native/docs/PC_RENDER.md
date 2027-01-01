@@ -956,6 +956,10 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   * On a Mac D3DMetal says that all went well and gives a blob of no bytes: it finds what it compiled by itself, in a file of its own that goes by the
     program's `HASH` part and length. So there only the name is written down, with no bytes behind it (`Compiled::by_the_driver`): the next start knows
     that this one was compiled. If somebody empties D3DMetal's file, nobody here hears of it, and draws wait for the compiler again.
+    D3DMetal has such a store for each process of one program that has a device at the same time, by a number (`MTLGPUFamilyApple9_0`, `…_1`), and each
+    process reads its own alone. So the step before play runs before the game has a device, as with AMD's driver (`before_the_card`). Up to 2.2.7 it ran
+    behind that: all of it went into store 1 and the game read store 0. In five minutes of play right behind such a step draws waited 133 times for the compiler,
+    47 s in all, up to two seconds at a time. The names of what those versions compiled are not believed (`IN_THE_GAMES_STORE`), and it is compiled once more.
 * **The other half is with Windows.** The blob has the first half of the compiler's work, five sixths of it. The code the card runs is the second. The driver
   gives that to Windows, which keeps it in a folder that belongs to the path of the program (`D3DSCache\<number>` in the user's `AppData\Local`), and
   no call says whether it has one. Where it is missing, a pipeline with a blob takes 14 ms in the middle and up to 660, and for each the driver's own threads

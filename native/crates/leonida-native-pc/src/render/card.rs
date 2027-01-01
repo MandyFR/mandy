@@ -594,14 +594,11 @@ fn in_turn() -> Result<Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)>, String> {
     Ok(all)
 }
 
-/// If the card that comes first is one of AMD's: its name and its driver's version, in bytes, before there is a device.
-pub(super) fn amd_comes_first() -> Option<Vec<u8>> {
-    // (See [`amds_driver`].)
-    if crate::panels::on_mac() {
-        return None;
-    }
+/// The card that comes first: its name and its driver's version, in bytes, before there is a device. None where nobody needs it that early: it is for AMD's
+/// cards and a Mac's ([`super::prepare::before_the_card`]).
+pub(super) fn comes_first() -> Option<Vec<u8>> {
     let (card, said) = in_turn().ok()?.into_iter().next()?;
-    Radeon::of(said.VendorId, said.DeviceId)?;
+    Radeon::of(said.VendorId, said.DeviceId).map(drop).or(crate::panels::on_mac().then_some(()))?;
     // SAFETY: a plain query.
     let driver = unsafe { card.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0);
     let words = [said.VendorId, said.DeviceId, said.SubSysId, said.Revision].map(u32::to_le_bytes).concat();
