@@ -215,6 +215,13 @@ fn twins_when_written() -> bool {
     *ON.get_or_init(|| super::stays_on("LEONIDA_NATIVE_TWINS_WHEN_WRITTEN"))
 }
 
+/// How twins get their memory: as it is. Whatever is in one is copied there from the depth texture, or written all over, before anybody reads it
+/// (`layouts.rs`), and who records waits while it is made. (Origin: NOTICE.md.) `LEONIDA_NATIVE_TWINS_NOT_ZEROED=0`: with noughts all over, as all others.
+fn twins_memory() -> D3D12_HEAP_FLAGS {
+    static HOW: OnceLock<D3D12_HEAP_FLAGS> = OnceLock::new();
+    *HOW.get_or_init(|| if super::stays_on("LEONIDA_NATIVE_TWINS_NOT_ZEROED") { D3D12_HEAP_FLAG_CREATE_NOT_ZEROED } else { D3D12_HEAP_FLAG_NONE })
+}
+
 /// The plain numbers shaders write in place of plane `plane` of a depth texture made in the typeless `format`.
 fn twin_format(format: u32, plane: u32) -> u32 {
     match (format, plane) {
@@ -729,8 +736,8 @@ impl Textures {
         self.cards.one_queue && flags & (TARGET | DEPTH) != 0
     }
 
-    /// Memory of the card's for a texture, and the texture in it, at home.
-    fn create(&self, title: &Shape, format: u32, flags: u32, casts: &[u32]) -> windows::core::Result<Option<ID3D12Resource>> {
+    /// Memory of the card's for a texture, and the texture in it, at home. `memory`: whether Windows is to write noughts all over it first.
+    fn create(&self, title: &Shape, format: u32, flags: u32, casts: &[u32], memory: D3D12_HEAP_FLAGS) -> windows::core::Result<Option<ID3D12Resource>> {
         let list: Vec<DXGI_FORMAT> = casts.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();
         let at_home = if self.near(flags) { D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON } else { D3D12_BARRIER_LAYOUT_COMMON };
         #[cfg(test)]
@@ -741,7 +748,7 @@ impl Textures {
         unsafe {
             self.cards.device.CreateCommittedResource3(
                 &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-                D3D12_HEAP_FLAG_NONE,
+                memory,
                 &Self::describe(title, format, flags),
                 at_home,
                 None,
@@ -763,7 +770,7 @@ impl Textures {
     fn make_twins(&self, t: &Tex) -> Result<Arc<Twins>, String> {
         let mut of = [None, None];
         for (plane, twin) in of.iter_mut().enumerate().take(t.planes as usize) {
-            let made = self.create(&t.title, family(twin_format(t.format, plane as u32)), UNORDERED, &[]);
+            let made = self.create(&t.title, family(twin_format(t.format, plane as u32)), UNORDERED, &[], twins_memory());
             *twin = Some(made.map_err(|e| format!("{:?}, the one shaders write: {e}", t.title))?.ok_or("nothing came back")?);
         }
         if super::crash::watched() {
@@ -1058,12 +1065,12 @@ impl Textures {
     pub(crate) fn make(&self, title: Shape) -> Result<Tex, String> {
         let (format, mut casts, flags) = self.plan(&title);
         let mut used = format;
-        let mut made = self.create(&title, format, flags, &casts);
+        let mut made = self.create(&title, format, flags, &casts, D3D12_HEAP_FLAG_NONE);
         if !matches!(made, Ok(Some(_))) && !casts.is_empty() {
             // Typeless shows as all of its family; only what other families read is lost.
             casts.clear();
             used = family(format);
-            made = self.create(&title, used, flags, &[]);
+            made = self.create(&title, used, flags, &[], D3D12_HEAP_FLAG_NONE);
         }
         let resource = match made {
             Ok(Some(r)) => r,
