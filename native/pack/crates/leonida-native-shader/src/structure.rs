@@ -1181,7 +1181,11 @@ impl<'a> Lanes<'a> {
                 .enumerate()
                 .map(|(n, a)| {
                     let (q, taken) = self.incoming[pj.block][n];
-                    let e = self.edge(cond[q], q, taken);
+                    // Both ways of a branch back to one header are written as one edge: what
+                    // it brings is the block's, whichever way a lane took.
+                    let one = matches!(self.p.blocks[q].exit, Exit::Branch { taken, not_taken } if taken == pj.block && not_taken == pj.block)
+                        && self.index[pj.block] <= self.index[q];
+                    let e = if one { cond[q] } else { self.edge(cond[q], q, taken) };
                     let m = self.mask(a).0;
                     if !sites.is_empty() {
                         brought.push(self.b.and(m, e));

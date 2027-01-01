@@ -250,6 +250,113 @@ pub(crate) enum Term {
     Ret,
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum TestBoolOp {
+    Cmp(u8),
+    And(V, V),
+    Or(V, V),
+    Xor(V, V),
+    Select(V, V, V),
+}
+
+#[cfg(test)]
+pub(super) struct TestBlock {
+    pub term: Option<Term>,
+    pub condition_select: Option<(V, V, V)>,
+    pub report_offsets: Vec<i64>,
+}
+
+#[cfg(test)]
+pub(super) struct TestModule {
+    pub blocks: Vec<TestBlock>,
+    reachable: Vec<bool>,
+    /// Each select of another type than a bool: its condition, and the constant it takes where that holds.
+    pub selects: Vec<(V, Option<i64>)>,
+    bool_ops: HashMap<V, TestBoolOp>,
+    bool_constants: HashMap<V, bool>,
+    phi_predecessors: HashMap<V, Vec<usize>>,
+    phi_values: HashMap<V, Vec<V>>,
+    pub xor_of_compare: bool,
+    /// [`Module::well_formed`] of the module it was taken of.
+    pub well_formed: bool,
+}
+
+#[cfg(test)]
+impl TestModule {
+    pub fn phi_predecessors(&self, phi: V) -> Option<&[usize]> {
+        self.phi_predecessors.get(&phi).map(Vec::as_slice)
+    }
+
+    /// Every phi with its incoming values and their blocks.
+    pub fn phis(&self) -> impl Iterator<Item = (V, &[V], &[usize])> {
+        self.phi_values.iter().map(|(&phi, values)| (phi, values.as_slice(), self.phi_predecessors[&phi].as_slice()))
+    }
+
+    /// One entry per edge: a branch with both targets `target` is there twice.
+    pub fn predecessors(&self, target: usize) -> Vec<usize> {
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(from, block)| {
+                if !self.reachable[from] {
+                    return None;
+                }
+                let edges = match block.term {
+                    Some(Term::Br(to)) => usize::from(to == target),
+                    Some(Term::CondBr(_, taken, not_taken)) => {
+                        usize::from(taken == target) + usize::from(not_taken == target)
+                    }
+                    Some(Term::Ret) | None => 0,
+                };
+                Some(std::iter::repeat_n(from, edges))
+            })
+            .flatten()
+            .collect()
+    }
+
+    pub fn comparisons_in(&self, value: V) -> Vec<(V, u8)> {
+        fn visit(module: &TestModule, value: V, found: &mut Vec<(V, u8)>) {
+            if found.iter().any(|(seen, _)| *seen == value) {
+                return;
+            }
+            match module.bool_ops.get(&value) {
+                Some(TestBoolOp::Cmp(predicate)) => found.push((value, *predicate)),
+                Some(TestBoolOp::And(left, right) | TestBoolOp::Or(left, right) | TestBoolOp::Xor(left, right)) => {
+                    visit(module, *left, found);
+                    visit(module, *right, found);
+                }
+                Some(TestBoolOp::Select(condition, yes, no)) => {
+                    visit(module, *condition, found);
+                    visit(module, *yes, found);
+                    visit(module, *no, found);
+                }
+                None => {}
+            }
+        }
+
+        let mut found = Vec::new();
+        visit(self, value, &mut found);
+        found
+    }
+
+    pub fn eval_bool(&self, value: V, comparisons: &[(V, bool)]) -> Option<bool> {
+        if let Some(&value) = self.bool_constants.get(&value) {
+            return Some(value);
+        }
+        match self.bool_ops.get(&value)? {
+            TestBoolOp::Cmp(_) => comparisons.iter().find(|(cmp, _)| *cmp == value).map(|(_, answer)| *answer),
+            TestBoolOp::And(left, right) => Some(self.eval_bool(*left, comparisons)? && self.eval_bool(*right, comparisons)?),
+            TestBoolOp::Or(left, right) => Some(self.eval_bool(*left, comparisons)? || self.eval_bool(*right, comparisons)?),
+            TestBoolOp::Xor(left, right) => Some(self.eval_bool(*left, comparisons)? ^ self.eval_bool(*right, comparisons)?),
+            TestBoolOp::Select(condition, yes, no) => {
+                let selected = if self.eval_bool(*condition, comparisons)? { *yes } else { *no };
+                self.eval_bool(selected, comparisons)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct Block {
     phis: Vec<u32>,
@@ -324,6 +431,110 @@ pub(crate) struct Module {
 }
 
 impl Module {
+    #[cfg(test)]
+    pub(super) fn test_snapshot(&self) -> TestModule {
+        let mut bool_ops = HashMap::new();
+        let mut phi_predecessors = HashMap::new();
+        let mut phi_values = HashMap::new();
+        let mut xor_of_compare = false;
+        let mut selects = Vec::new();
+        for (index, inst) in self.insts.iter().enumerate() {
+            let value = V::Inst(index as u32);
+            if self.types[inst.ty.0 as usize] == TypeDef::Int(1) {
+                let op = match &inst.op {
+                    Op::Cmp(predicate, _, _) => Some(TestBoolOp::Cmp(*predicate)),
+                    Op::Bin(Bin::And, left, right) => Some(TestBoolOp::And(*left, *right)),
+                    Op::Bin(Bin::Or, left, right) => Some(TestBoolOp::Or(*left, *right)),
+                    Op::Bin(Bin::Xor, left, right) => Some(TestBoolOp::Xor(*left, *right)),
+                    Op::Select(condition, yes, no) => Some(TestBoolOp::Select(*condition, *yes, *no)),
+                    _ => None,
+                };
+                if let Some(op) = op {
+                    bool_ops.insert(value, op);
+                }
+            } else if let Op::Select(condition, yes, _) = &inst.op {
+                selects.push((*condition, self.int_value(*yes)));
+            }
+            match &inst.op {
+                Op::Phi(incoming) => {
+                    phi_predecessors.insert(value, incoming.iter().map(|(_, block)| *block).collect());
+                    phi_values.insert(value, incoming.iter().map(|(incoming, _)| *incoming).collect());
+                }
+                Op::Bin(Bin::Xor, left, right)
+                    if matches!(left, V::Inst(i) if matches!(&self.insts[*i as usize].op, Op::Cmp(..)))
+                        || matches!(right, V::Inst(i) if matches!(&self.insts[*i as usize].op, Op::Cmp(..))) =>
+                {
+                    xor_of_compare = true;
+                }
+                _ => {}
+            }
+        }
+        let bool_constants = self
+            .consts
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (ty, value))| {
+                if self.types[ty.0 as usize] != TypeDef::Int(1) {
+                    return None;
+                }
+                match value {
+                    Const::Int(value) => Some((V::Const(index as u32), *value != 0)),
+                    _ => None,
+                }
+            })
+            .collect();
+        let blocks: Vec<TestBlock> = self
+            .blocks
+            .iter()
+            .map(|block| {
+                let condition_select = match block.term {
+                    Some(Term::CondBr(V::Inst(index), _, _)) => match &self.insts[index as usize].op {
+                        Op::Select(condition, yes, no) => Some((condition, yes, no)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                TestBlock {
+                    term: block.term,
+                    condition_select: condition_select.map(|(condition, yes, no)| (*condition, *yes, *no)),
+                    report_offsets: block
+                        .body
+                        .iter()
+                        .filter_map(|&index| match &self.insts[index as usize].op {
+                            Op::Call(func, args) if self.funcs[*func as usize].name.contains("rawBufferStore") => {
+                                args.get(6).and_then(|&offset| self.int_value(offset))
+                            }
+                            _ => None,
+                        })
+                        .collect(),
+                }
+            })
+            .collect();
+        let mut reachable = vec![false; blocks.len()];
+        let mut pending = vec![0];
+        while let Some(block) = pending.pop() {
+            if std::mem::replace(&mut reachable[block], true) {
+                continue;
+            }
+            match blocks[block].term {
+                Some(Term::Br(to)) => pending.push(to),
+                Some(Term::CondBr(_, taken, not_taken)) => pending.extend([taken, not_taken]),
+                Some(Term::Ret) | None => {}
+            }
+        }
+        TestModule {
+            blocks,
+            reachable,
+            selects,
+            bool_ops,
+            bool_constants,
+            phi_predecessors,
+            phi_values,
+            xor_of_compare,
+            well_formed: self.well_formed().is_ok(),
+        }
+    }
+
     /// Block `b` of a pixel program runs for whole quads.
     pub fn mark_whole_quad(&mut self, b: usize) {
         self.whole_quad.insert(b);
@@ -784,6 +995,41 @@ impl Module {
         let pair = self.ty(TypeDef::Struct(None, vec![i32t, i1]));
         let r = self.push(block, pair, Op::CmpXchg(ptr, expected, new));
         self.extract(block, r, 0)
+    }
+
+    /// `block` has one edge from `from` where the program has two: each of its phis keeps one of the two entries. `false` if the two of a phi are
+    /// not one value: neither can then be chosen.
+    pub fn one_entry_from(&mut self, block: usize, from: usize) -> bool {
+        for k in 0..self.blocks[block].phis.len() {
+            let i = self.blocks[block].phis[k] as usize;
+            let Op::Phi(incoming) = &self.insts[i].op else { continue };
+            let mut there = incoming.iter().filter(|x| x.1 == from).map(|x| x.0);
+            let Some(first) = there.next() else { continue };
+            if !there.all(|other| self.alike(first, other)) {
+                return false;
+            }
+            let Op::Phi(incoming) = &mut self.insts[i].op else { continue };
+            let mut seen = false;
+            incoming.retain(|&(_, q)| q != from || !std::mem::replace(&mut seen, true));
+        }
+        true
+    }
+
+    /// Whether `a` and `b` are one value: the same, or worked out in the same way from values that are.
+    fn alike(&self, a: V, b: V) -> bool {
+        if a == b {
+            return true;
+        }
+        let (V::Inst(x), V::Inst(y)) = (a, b) else { return false };
+        let (x, y) = (&self.insts[x as usize], &self.insts[y as usize]);
+        x.ty == y.ty
+            && match (&x.op, &y.op) {
+                (&Op::Bin(o, a, b), &Op::Bin(p, c, d)) => o == p && self.alike(a, c) && self.alike(b, d),
+                (&Op::Cmp(o, a, b), &Op::Cmp(p, c, d)) => o == p && self.alike(a, c) && self.alike(b, d),
+                (&Op::Select(a, b, c), &Op::Select(d, e, f)) => self.alike(a, d) && self.alike(b, e) && self.alike(c, f),
+                (&Op::Cast(o, a), &Op::Cast(p, c)) => o == p && self.alike(a, c),
+                _ => false,
+            }
     }
 
     pub fn set_phi(&mut self, phi: V, incoming: Vec<(V, usize)>) {
