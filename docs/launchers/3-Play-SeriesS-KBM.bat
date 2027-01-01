@@ -23,7 +23,7 @@ set "LEONIDA_GAME_EXE=%LEONIDA_GAME_DIR%\game_scarlett_master.exe"
 
 if not exist "%LEONIDA_GAME_EXE%" (
     echo ERROR: game_scarlett_master.exe not found at:
-    echo   %LEONIDA_GAME_EXE%
+    echo   "%LEONIDA_GAME_EXE%"
     echo Please re-run 1-Select-Game-Folder.bat and pick the correct folder.
     pause
     exit /b 1
@@ -47,10 +47,10 @@ set "LEONIDA_VEHICLE_AUTO_CENTER=0"
 set "LEONIDA_PRELOAD_THREADS=high"
 
 echo Starting Leonida (Series S, Keyboard + Mouse)...
-echo Game:     %LEONIDA_GAME_DIR%
+echo Game:     "%LEONIDA_GAME_DIR%"
 echo Mode:     Keyboard + Mouse (PC key prompts, direct 1:1 mouse, keyboard driving)
-echo Data:     %LEONIDA_DATA_DIR%
-echo Cache:    %LEONIDA_CACHE_DIR%
+echo Data:     "%LEONIDA_DATA_DIR%"
+echo Cache:    "%LEONIDA_CACHE_DIR%"
 echo In-game:  F1 = Settings, F3 = Overlay, F7 = 1st-Person, Alt+Enter = Fullscreen
 echo.
 

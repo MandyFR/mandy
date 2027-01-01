@@ -1,0 +1,18 @@
+# The second pass over a matrix of 303 columns: the last of its columns alone, added to what the first left. And numbers that are none, or endless.
+rounds 16
+again 32
+dispatch 5 1 1
+b128 = 3 64 8 1  1 303 69 1
+kind e0.0 buf w u
+size e0.0 32768
+e0.0 bits 0 15 u 0x3000 0x3e00
+e0.0 bits 15 1 u 0 1
+e0.0 @0+2999 one 0x7c00 0xfc00 0x7e00
+kind e0.1 buf w u
+size e0.1 1024
+e0.1 bits 0 15 u 0x2c00 0x4400
+e0.1 bits 15 1 u 0 1
+kind e0.2 buf w u
+size e0.2 1024
+e0.2 bits 0 15 u 0x3000 0x4800
+e0.2 bits 15 1 u 0 1

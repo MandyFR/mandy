@@ -495,6 +495,8 @@ while there is no sound at all, and when the right output can be had again.
 How many loudspeakers there are the engine asks Windows itself, and picks its layout by that. The log says both ("Windows mixes for … channels").
 On headphones it takes two channels or eight, so an output that says it is headphones and is set to 5.1 (some sound cards) counts as loudspeakers.
 
+On a 5.1 output whose surround speakers are rear ones, Windows drops the side channels the engine asks for: they are asked for as rear ones there (`LEONIDA_AUDIO_51_REAR`, on unless `0`; the usual engine's `rear_speakers.rs`, built into `leonida-native-sound`).
+
 ## What nobody has
 
 `system/absent.rs`. A few functions the program names and never needs, or only for tools and reports: the console's library for requests over the

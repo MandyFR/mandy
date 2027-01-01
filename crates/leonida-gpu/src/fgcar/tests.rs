@@ -1623,6 +1623,7 @@ fn mvfg_frame<'a>(
         size: road.picture,
         format: PICTURE,
         render: road.render,
+        depth_size: road.render,
         vectors_scale: [1.0, 1.0],
         planes: [FAR, NEAR],
         depth_inverted: true,

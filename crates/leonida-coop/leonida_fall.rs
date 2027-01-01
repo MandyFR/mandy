@@ -200,6 +200,9 @@ fn falls_with_its_player(
     }
     let air = if parachutes_are_shown() { crate::coop::leonida_air_of(peer_id) } else { 0 };
     let mut all = FALLS.lock().unwrap_or_else(|e| e.into_inner());
+    // One not looked at for longer than it takes to land (their body loose, swimming, climbing, in a car) is over: where
+    // it was then says nothing of where it is now.
+    all.retain(|x| x.along.last.is_none_or(|(_, _, ms)| now_ms.saturating_sub(ms) <= LANDS_WITHIN_MS));
     let at = all.iter().position(|x| (x.peer_id, x.ped) == (peer_id, ped));
     let was = at.is_some_and(|i| all[i].down_ms.is_none());
     // (Under a parachute they may come down as slowly as they like.)

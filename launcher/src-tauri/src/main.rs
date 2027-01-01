@@ -5,6 +5,7 @@ mod address_book;
 #[cfg(target_os = "linux")]
 mod bc250;
 mod benchmark;
+mod card_textures;
 mod closing;
 mod config;
 mod device_removed;
@@ -221,6 +222,27 @@ async fn native_engine(config: Config) -> Reply<native_engine::NativeEngine> {
 async fn textures_ahead(state: State<'_, Launcher>, config: Config) -> Reply<textures::TexturesAhead> {
     let textures = state.textures.clone();
     async_runtime::spawn_blocking(move || textures.look(&config)).await.map_err(|error| error.to_string())
+}
+
+/// The textures the card unpacks itself: how large their cache is, and where (`card_textures.rs`).
+#[tauri::command]
+async fn card_textures(config: Config) -> Reply<card_textures::CardTextures> {
+    async_runtime::spawn_blocking(move || card_textures::look(&config)).await.map_err(|error| error.to_string())
+}
+
+/// Deletes that cache, and says how many bytes it was.
+#[tauri::command]
+async fn clear_card_textures(state: State<'_, Launcher>, config: Config) -> Reply<u64> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let _operation = state.operations.try_lock().map_err(|_| "Another operation is in progress".to_owned())?;
+        reply((|| {
+            ensure!(!a_game_runs(&state), "Close the game first");
+            card_textures::delete(&config)
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// Begins to make them, or goes on: `textures-progress` events say how far it is.
@@ -1028,6 +1050,8 @@ const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("discord", "https://discord.gg/GrandTheftPC"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
     // The licence Intel's XeSS DLLs (the `xess` and `xess-sr` runtimes) are under.
+    // The licence of Microsoft's DirectStorage DLLs (the `dstorage` runtime).
+    ("dstorage-license", "https://www.nuget.org/packages/Microsoft.Direct3D.DirectStorage/1.4.0/License"),
     ("xess-license", "https://github.com/intel/xess/blob/v3.0.2/LICENSE.txt"),
     // NVIDIA's RTX Remix 1.6.1 release, where the `dlss-nr` runtime takes nvngx_dlssnr.dll from.
     ("dlssnr-source", "https://github.com/NVIDIAGameWorks/rtx-remix/releases/tag/remix-1.6.1"),
@@ -1826,6 +1850,8 @@ fn main() {
             prepare_status,
             native_engine,
             textures_ahead,
+            card_textures,
+            clear_card_textures,
             start_textures,
             pause_textures,
             delete_textures,

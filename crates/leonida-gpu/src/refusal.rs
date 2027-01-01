@@ -12,6 +12,8 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
 };
 use windows::core::Interface;
+use windows_sys::Win32::Foundation::FreeLibrary;
+use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 
 use crate::radeon::{self, Card};
 
@@ -55,6 +57,38 @@ fn end() -> ! {
     stop(&why.unwrap_or_else(|| missing(0, "")))
 }
 
+/// Media Foundation's libraries, which the title asks Windows for. An N edition of Windows has neither, nor a Server
+/// without the feature: the run ended in `abort()` at the first call, and the launcher spoke of memory.
+const MEDIA: [&str; 2] = ["mfplat.dll", "mfreadwrite.dll"];
+
+/// The line for the player if one of [`MEDIA`] does not load.
+fn no_media(loads: impl Fn(&str) -> bool) -> Option<String> {
+    let dll = MEDIA.into_iter().find(|dll| !loads(dll))?;
+    Some(format!(
+        "Windows Media Foundation is missing on this PC ({dll}), and the game needs it. Install \"Media Feature Pack\" \
+         (Windows Settings, Optional features; on Windows Server, add the Media Foundation feature), then restart the PC."
+    ))
+}
+
+/// Ends the process, as for a card ([`EXIT`]), if Media Foundation is not there. Asked of the system's folder.
+pub fn require_media() {
+    let loads = |dll: &str| {
+        let wide: Vec<u16> = dll.encode_utf16().chain([0]).collect();
+        // SAFETY: a name with its end; the library is one of Windows' own, and is let go at once.
+        unsafe {
+            let library = LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+            !library.is_null() && {
+                FreeLibrary(library);
+                true
+            }
+        }
+    };
+    if let Some(line) = no_media(loads) {
+        tracing::error!("{line}");
+        leave(&line);
+    }
+}
+
 /// What a card that gave no device lacks, by the error `code` and its `message`.
 fn missing(code: u32, message: &str) -> String {
     const UNSUPPORTED: u32 = 0x887A_0004;
@@ -87,6 +121,11 @@ pub(crate) fn stop(what: &str) -> ! {
     let (names, radeons): (Vec<_>, Vec<_>) = cards().into_iter().unzip();
     let line = line(what, advice(&radeons), &names);
     tracing::error!("host device: {line}");
+    leave(&line)
+}
+
+/// Says `line` to the player and ends the process with [`EXIT`].
+fn leave(line: &str) -> ! {
     // As `main` ends a run that failed: the launcher keeps the last line that begins so.
     eprintln!("Error: {line}");
     // A test on such a PC fails instead of leaving.
@@ -154,6 +193,18 @@ mod tests {
         let said = *ends.unwrap_err().downcast::<String>().unwrap();
         assert!(said.contains("cannot run the game: its driver is too old") && said.contains("This PC: "), "{said}");
         NO_DEVICE.lock().unwrap().take();
+    }
+
+    #[test]
+    fn a_windows_without_media_foundation_is_told_the_remedy() {
+        assert_eq!(no_media(|_| true), None);
+        for gone in MEDIA {
+            let said = no_media(|dll| dll != gone).expect("refused");
+            let parts = [gone, "Optional features", "Media Feature Pack", "restart"];
+            for part in parts {
+                assert!(said.contains(part), "{part} in {said}");
+            }
+        }
     }
 
     #[test]

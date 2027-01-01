@@ -43282,7 +43282,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     true,
                 );
                 tracing::debug!(
-                    "[coop] Summoned by {host_name} to ({:.1}, {:.1}, {:.1})",
+                    "[coop] Summoned by the host to ({:.1}, {:.1}, {:.1})",
                     spos[0],
                     spos[1],
                     spos[2]
@@ -43293,9 +43293,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 );
             }
             Err(reason) => {
-                // Leonida: the player's name only in a diagnostics log.
                 tracing::warn!("[coop] Blocked unsafe summon: {reason}");
-                tracing::debug!("[coop] The summon blocked came from {host_name}");
                 push_coop_toast(
                     "Online Co-Op".to_owned(),
                     format!("Blocked unsafe summon from {host_name} ({reason})"),
@@ -44242,6 +44240,12 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             }
             if p_ptr > 0x10000 || v_ptr > 0x10000 {
                 crate::coop::clear_peer_entity_ptrs_for_streaming(peer.peer_id);
+            }
+            // Leonida: the parked one stays known, unless the title has taken it.
+            if peer.parked_veh_ptr > 0x10000
+                && !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, peer.parked_veh_ptr)
+            {
+                crate::coop::clear_peer_parked_veh_ptr(peer.peer_id);
             }
             release_coop_veh_pin_for_peer(base, rvas, coop_peer_spawn_key(peer.peer_id));
             release_coop_ped_pin_for_peer(base, rvas, coop_peer_spawn_key(peer.peer_id));
@@ -55154,13 +55158,18 @@ fn step_coop_native_remote_player_blips(
     let Ok(mut blips) = COOP_REMOTE_PLAYER_NATIVE_BLIPS.try_lock() else {
         return;
     };
+    // (Leonida: the player wants nobody on their map, so the marks there are go. F1 > Online, `leonida_pins.rs`.)
+    let marked = friends_marked();
     blips.retain(|b| {
-        let keep = peers.iter().any(|p| p.peer_id == b.peer_id && p.has_valid_pose);
+        let keep = marked && peers.iter().any(|p| p.peer_id == b.peer_id && p.has_valid_pose);
         if !keep {
             destroy_native_blip_direct(base, rvas, b.local_handle);
         }
         keep
     });
+    if !marked {
+        return;
+    }
     for p in peers {
         if !p.has_valid_pose {
             continue;
