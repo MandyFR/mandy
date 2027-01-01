@@ -84,7 +84,9 @@
 //!   from the first lane;
 //! * 3b471c12, 4e65e428, 565cc0b3, 68029c67, 84cab312, 8f9eb68d, 9146291b, 93cbd0fb and e6d8226a were never held against the pack's own off the game.
 //!
-//! Of 31 more of the game's programs the pack's code is, word for word, that of one of these, and so is what they bind: ours runs in their place too.
+//! Of many more of the game's programs the pack's code is, word for word, that of one of these, and so is what they bind. 31 have rows of their own; the others are found
+//! in the pack by the digest it has of both (`Pack::shorter_name`), and with NVIDIA's cards ours runs in their place too. Left out are mesh programs the pack has a packed
+//! form of where ours has none: what is handed on weighs more.
 //! `LEONIDA_NATIVE_SHORTER=0` turns them off, `=1` on, `=<hash>[,...]` all but those named.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -259,6 +261,17 @@ impl Shorter {
     }
 }
 
+/// Every program there is one for on this card, for what the game has under further hashes (`Pack::shorter_name`). With other cards than NVIDIA's those stay as they are.
+pub(super) fn names() -> impl Iterator<Item = (u64, Stage)> {
+    let nvidia = ON_NVIDIA.load(Relaxed);
+    on_a_card(nvidia, ALL).filter(move |_| nvidia).map(|s| (s.hash, s.stage))
+}
+
+/// Whether mesh program `hash` is there in a packed form too.
+pub(super) fn has_packed(hash: u64) -> bool {
+    ALL_PACKED.iter().any(|s| s.hash == hash)
+}
+
 /// The shorter code of program `hash`, of which a pack has `code` and `bindings`.
 pub(super) fn of(hash: u64, stage: Stage, bindings: &[u8], code: &[u8]) -> Option<&'static [u8]> {
     on(ON_NVIDIA.load(Relaxed), off(), ALL, hash, stage, bindings, code)
@@ -298,8 +311,10 @@ pub(super) fn named() -> super::compiled::Name {
 
 fn named_by(nvidia: bool, off: &Off, lists: &[&[Shorter]]) -> super::compiled::Name {
     use super::compiled::{NAMELESS, name};
-    let run = lists.iter().flat_map(|all| on_a_card(nvidia, all)).filter(|s| !off.has(s.hash));
-    run.fold(NAMELESS, |of, s| name(name(of, &s.hash.to_le_bytes()), blake3::hash(s.code).as_bytes()))
+    let mut run = lists.iter().flat_map(|all| on_a_card(nvidia, all)).filter(|s| !off.has(s.hash)).peekable();
+    // (The word is there since a program runs under all the hashes the game has it under.)
+    let begins = if nvidia && run.peek().is_some() { name(NAMELESS, b"and its twins") } else { NAMELESS };
+    run.fold(begins, |of, s| name(name(of, &s.hash.to_le_bytes()), blake3::hash(s.code).as_bytes()))
 }
 
 /// Those of `all` for a card. Of a program with two rows NVIDIA's cards have the first and others the second.
@@ -539,6 +554,20 @@ mod tests {
             let runs = whole.program(s.hash, s.stage).unwrap();
             assert!(whole.packed(s.hash, s.stage, &runs.code).is_some_and(|code| *code == *s.code), "{:016x}, packed", s.hash);
         }
+        // A program the game has under several hashes runs under all of them, and only where the pack's two are the same bytes and bind the same.
+        let named: std::collections::HashMap<(u64, Stage), &Shorter> = on_a_card(true, ALL).map(|s| ((s.hash, s.stage), s)).collect();
+        let mut twins = Vec::new();
+        for (hash, stage) in whole.programs().filter(|of| !named.contains_key(of)) {
+            let code = whole.program(hash, stage).unwrap().code;
+            let Some(ours) = whole.own(hash, stage, &code).and_then(|_| named.values().find(|s| s.stage == stage && *s.code == *code)) else { continue };
+            let parts = pack.parts(hash, stage);
+            assert!(named.values().any(|s| s.stage == stage && s.code == ours.code && pack.parts(s.hash, stage) == parts), "{hash:016x} runs as {:016x} and is another", ours.hash);
+            // (What an RTX 50 does without has no other way in.)
+            assert!(!NOT_ON_RTX50.iter().any(|out| pack.parts(*out, stage) == parts) || NOT_ON_RTX50.contains(&ours.hash), "{hash:016x}");
+            twins.push(hash);
+        }
+        println!("{} programs, and {} more the game has under another hash", named.len(), twins.len());
+        assert!(!twins.is_empty());
         // And the pack's own is there for a driver that refuses one.
         // (Unless it is the same: a pack made since has one of our sources itself.)
         let none = |s: &&Shorter| pack.own(s.hash, s.stage, s.code).is_none() && !pack.is_its_own(s.hash, s.stage, s.code);
