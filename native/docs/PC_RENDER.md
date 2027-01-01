@@ -400,7 +400,9 @@ then, and a copy with the old one would undo that. `renewed/leaves.rs` runs the 
 The console's mesh programs pass 16-bit values two to a dword. In the pack each is a component of 32 bits of its own, and NVIDIA's cards keep room for every
 component a mesh program declares. On NVIDIA's cards under Windows (`LEONIDA_NATIVE_HALF_PAIRS=0`: not) `leonida-native` makes a second file beside the pack,
 `render.packed.pack` (`make-pack --packed`): the mesh programs with such values, and the pixel programs behind them, in a form that passes the dwords as they
-are. The pixel program weighs the halves of the three corners itself. The pack is not touched, and no player has to make it again.
+are. The pixel program weighs the halves of the three corners itself. The pack is not touched, and no player has to make it again. The renderer opens this file, and the one
+of the next section, only where the notes beside both say that it was made for the pack that is there (`render/beside.rs`): when a new version has made its pack
+and not yet such a file, or could not, the one of the version before is left out, and the log says so.
 
 A pipeline takes both forms or neither (`render/packed.rs`, `Recipe::packed`):
 
