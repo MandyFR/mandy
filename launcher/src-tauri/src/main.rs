@@ -47,6 +47,7 @@ mod shortcuts;
 #[cfg(any(windows, target_os = "linux"))]
 #[cfg_attr(target_os = "linux", path = "single_instance_linux.rs")]
 mod single_instance;
+mod slow_mods;
 mod start_check;
 mod start_error;
 mod stats;
