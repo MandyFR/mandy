@@ -1206,6 +1206,8 @@ const VK_ESCAPE: u8 = 0x1B;
 const VK_V: u8 = b'V';
 /// Shift, Ctrl, Alt, the Windows keys and the menu's F1 type nothing.
 const CTRL: [u8; 3] = [0x11, 0xA2, 0xA3];
+/// AltGr is the left Ctrl with this one, and types: it is no Ctrl.
+const RIGHT_ALT: u8 = 0xA5;
 
 #[derive(Debug, PartialEq)]
 enum Typed {
@@ -1247,7 +1249,7 @@ impl Typing {
         if by_pad & CONFIRM != 0 {
             return Typed::Taken;
         }
-        let ctrl = keys.iter().any(|k| CTRL.contains(k));
+        let ctrl = keys.iter().any(|k| CTRL.contains(k)) && !keys.contains(&RIGHT_ALT);
         for &key in keys.iter().filter(|k| !down.contains(k)) {
             match key {
                 VK_RETURN => return Typed::Taken,
@@ -2141,6 +2143,19 @@ pub(super) mod tests {
             Typed::Changed
         );
         assert_eq!(typed.text, "ABdefghijklm");
+        assert_eq!(typed.step(0, &[], char_of, none), Typed::Same);
+        // AltGr+V types what the layout has there, and pastes nothing.
+        typed.text.clear();
+        let alt_gr = [0x11, 0xA2, RIGHT_ALT, VK_V];
+        let pasted = || Some("secret".into());
+        assert_eq!(
+            typed.step(0, &alt_gr, |k| (k == VK_V).then_some('@'), pasted),
+            Typed::Changed
+        );
+        assert_eq!(typed.text, "@");
+        assert_eq!(typed.step(0, &[], char_of, none), Typed::Same);
+        assert_eq!(typed.step(0, &alt_gr, |_| None, pasted), Typed::Same);
+        assert_eq!(typed.text, "@");
         assert_eq!(typed.step(0, &[], char_of, none), Typed::Same);
         assert_eq!(
             typed.step(CONFIRM, &[VK_RETURN], char_of, none),
