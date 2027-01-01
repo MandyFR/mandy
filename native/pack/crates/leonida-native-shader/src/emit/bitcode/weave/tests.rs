@@ -158,6 +158,67 @@ fn random_mesh(seed: u64) -> Module {
     g.s.m
 }
 
+/// A random mesh program as the game's are: what the group draws is read first, one read by another; a thread with a vertex goes on, and makes one. In half of
+/// them the group may have no vertex at all, and in half of those it often has none.
+fn counted_mesh(seed: u64) -> Module {
+    let mut s = Shader::new(false);
+    s.threads = Some([128, 1, 1]);
+    s.mesh = Some(Mesh { max_vertices: 128, max_primitives: 128, topology: 2 });
+    let (b, void, i32t) = (s.entry, s.t.void, s.t.i32);
+    let n = s.m.i32(128);
+    s.op(b, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[n, n]);
+    let thread = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+    let [zero, one, few, all] = [0, 1, 3, 127].map(|k| s.m.i32(k));
+    s.op(b, "emitIndices", Attr::NoUnwind, void, 169, &[thread, zero, zero, zero]);
+    let first = s.op(b, "loadInput.i32", Attr::ReadNone, i32t, 4, &[few]);
+    // (By what the group draws it finds its numbers in one place or in another.)
+    let [yes, no, join] = [(); 3].map(|()| s.m.new_block());
+    let odd = s.m.bin(b, Bin::And, first, one);
+    let c = s.m.cmp(b, pred::EQ, odd, zero);
+    s.m.terminate(b, Term::CondBr(c, yes, no));
+    let there = s.op(yes, "loadInput.i32", Attr::ReadNone, i32t, 4, &[first]);
+    let there = s.op(yes, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[there]);
+    let other = s.m.bin(no, Bin::Add, first, few);
+    s.m.terminate(yes, Term::Br(join));
+    s.m.terminate(no, Term::Br(join));
+    let found = s.m.phi(join, i32t);
+    s.m.set_phi(found, vec![(there, yes), (other, no)]);
+    let second = s.op(join, "loadInput.i32", Attr::ReadNone, i32t, 4, &[found]);
+    let (few_or_many, more) = (if seed & 2 == 0 { all } else { one }, s.m.i32(seed as u32 & 1));
+    let count = s.m.bin(join, Bin::And, second, few_or_many);
+    let count = s.m.bin(join, Bin::Add, count, more);
+    // (Its vertex, by the console's wave and lane.)
+    let (six, sixty_three, fifteen) = (s.m.i32(6), s.m.i32(63), s.m.i32(15));
+    let wave = s.m.bin(join, Bin::LShr, thread, six);
+    let wave = s.m.bin(join, Bin::And, wave, fifteen);
+    let wave = s.m.bin(join, Bin::Shl, wave, six);
+    let lane = s.m.bin(join, Bin::And, thread, sixty_three);
+    let vertex = s.m.bin(join, Bin::Add, wave, lane);
+    let [on, out] = [(); 2].map(|()| s.m.new_block());
+    let there = s.m.cmp(join, pred::IUGT, count, vertex);
+    s.m.terminate(join, Term::CondBr(there, on, out));
+    let third = s.op(on, "loadInput.i32", Attr::ReadNone, i32t, 4, &[second]);
+    // (Some groups read one number more for all their vertices, and one of it for each.)
+    let [more, behind] = [(); 2].map(|()| s.m.new_block());
+    let odd = s.m.bin(on, Bin::And, third, one);
+    let c = s.m.cmp(on, pred::EQ, odd, zero);
+    s.m.terminate(on, Term::CondBr(c, more, behind));
+    let row = s.m.bin(more, Bin::Add, third, few);
+    let fourth = s.op(more, "cbufferLoadLegacy.i32", Attr::ReadOnly, i32t, 59, &[row]);
+    let own = s.m.bin(more, Bin::Xor, fourth, vertex);
+    s.m.terminate(more, Term::Br(behind));
+    let fifth = s.m.phi(behind, i32t);
+    s.m.set_phi(fifth, vec![(own, more), (third, on)]);
+    let mut g = Gen { s, rng: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1, regs: vec![vertex, fifth, found, count], cur: behind };
+    g.code(thread, 3);
+    g.output(thread);
+    let (last, x) = (g.cur, g.reg());
+    g.s.op(last, "emitIndices", Attr::NoUnwind, void, 169, &[thread, x, zero, thread]);
+    g.s.m.terminate(last, Term::Br(out));
+    g.s.m.terminate(out, Term::Ret);
+    g.s.m
+}
+
 /// A random mesh program that asks twice whether its thread has a vertex, as the game's do: it makes it, makes its triangle, and then hands the vertex on.
 /// `more`: how many vertices there are for a count of none, 1 as in the game's.
 fn asked_twice(seed: u64, more: u32) -> Module {
@@ -242,6 +303,36 @@ fn random_mesh_programs_that_ask_twice_hand_on_the_same() {
     println!("joins: {joins:?}");
     // (Each program joins at least one number for the vertex where the two are two.)
     assert!((0..2).all(|n| joins[1][n] + 150 <= joins[0][n]), "{joins:?}");
+}
+
+/// Folded into rounds of 32 threads, with what those do alike in front of them and without: the same outputs, and of what the group draws nothing is asked twice.
+#[test]
+fn random_mesh_programs_in_rounds_hand_on_the_same() {
+    let asked = |m: &Module, inputs: &[u32]| (0..32).map(|thread| run_as(m, inputs, thread).len()).sum::<usize>();
+    let mut less = 0;
+    for seed in 1..=150u64 {
+        for program in [random_mesh, counted_mesh] {
+            let plain = program(seed);
+            let [mut m, mut without] = [(); 2].map(|()| program(seed));
+            let i32t = m.int(32);
+            assert!(m.lean_fold_mesh_as(4, i32t, true) && without.lean_fold_mesh_as(4, i32t, false));
+            m.well_formed().unwrap();
+            let mut cleaned = program(seed);
+            cleaned.optimise_for(super::super::opt::DEFAULT, false, false);
+            cleaned.optimise_lean(u32::MAX, false);
+            assert!(cleaned.lean_fold_mesh_as(4, i32t, true));
+            cleaned.well_formed().unwrap();
+            for n in 0..3u32 {
+                let inputs: Vec<u32> = (0..13).map(|i: u32| (seed as u32 ^ n).wrapping_mul(0x9e37_79b9).rotate_left(i * 5) >> (n * 9)).collect();
+                let want = handed_on(&plain, 128, &inputs);
+                for (what, form) in [("ahead", &m), ("as before", &without), ("cleaned", &cleaned)] {
+                    assert_eq!(handed_on(form, 32, &inputs), want, "seed {seed}, {what}");
+                }
+                less += usize::from(asked(&m, &inputs) < asked(&without, &inputs));
+            }
+        }
+    }
+    println!("{less} of 900 write less down in all");
 }
 
 /// What `threads` threads hand on, each output with all it says, in one order.

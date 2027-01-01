@@ -361,6 +361,11 @@ What the console did twice because it had to, a program can do once (`emit/bitco
   Only for a branch the lanes may take differently: those of one side waited while the others read, and then read the same. A view comes along only where both sides open it alike.
 * **Behind it** (`LEONIDA_NATIVE_SHADER_ONCE_BEHIND`): what both sides end with alike, of operands that may differ and are joined. Only where that makes fewer instructions, the joins among
   them, or spares a read at the price of a few joins.
+* **In front of the rounds** of a mesh program (`LEONIDA_NATIVE_SHADER_ONCE_FOR_ROUNDS`; NVIDIA alone, for only there 128 threads are 32 that go round four times): which instance and which
+  part of the mesh the group draws, how many vertices that has and where they lie. Each of these reads waits for the one before, and each round made all of them again. Nothing in such a
+  program writes to memory. It goes in front only where the group's first thread comes to it for certain, so no group reads what it did not read before. A branch the whole group takes
+  alike goes with both of its sides; where one of them does something of each vertex' own, the same is asked in front of the rounds too, and what the sides read for the group is read there.
+  And where a group may have no vertex at all, what one with some reads stands in front behind that question.
 * **The question whether a thread of a mesh program has a vertex** (`LEONIDA_NATIVE_SHADER_OUTPUTS_ONCE`): the console's programs ask it to make the vertex, go on to the triangles, and ask it
   again to hand the vertex on. In between some thirty numbers wait in registers, halves of them packed in pairs, joined with noughts for the threads that have none. What is handed on goes to
   where it is made: outputs may come in any order. That the two questions are one shows once the one between them (is the count nought, or more than a group may have?) is answered by how

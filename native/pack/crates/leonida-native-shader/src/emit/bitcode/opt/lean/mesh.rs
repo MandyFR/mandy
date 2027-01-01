@@ -4,14 +4,19 @@
 use std::collections::HashSet;
 
 use super::super::super::map_operands;
+use super::rounds::Rounds;
 use super::{Attr, Bin, Effect, Module, Op, Term, Ty, V, for_each_operand, pred, successors};
 
 impl Module {
     /// The thread's number in its group is then its lane's and 32 for each round. Only where no thread can tell: no group memory, barrier,
     /// store or atomic; of the wave operations the read of the first lane alone, which is of 32 lanes either way; one
     /// `setMeshOutputCounts`, in the entry block and with constants; every other write one of the mesh's outputs. Whether it was done;
-    /// where not, nothing is changed.
+    /// where not, nothing is changed. What the rounds then read and work out alike goes in front of them ([`super::rounds`]; `LEONIDA_NATIVE_SHADER_ONCE_FOR_ROUNDS`).
     pub(crate) fn lean_fold_mesh(&mut self, passes: u32, i32t: Ty) -> bool {
+        self.lean_fold_mesh_as(passes, i32t, crate::emit::once_for_rounds())
+    }
+
+    pub(crate) fn lean_fold_mesh_as(&mut self, passes: u32, i32t: Ty, ahead: bool) -> bool {
         if !(2..=4).contains(&passes) || self.blocks.is_empty() {
             return false;
         }
@@ -238,6 +243,13 @@ impl Module {
                         *v = flat;
                     }
                 });
+            }
+        }
+        if ahead {
+            let rounds = Rounds { before: 0, after: loop_header, head: loop_header, last: loop_latch, entry: old_entry, lane, thread: flat, threads: 32 * passes };
+            if self.lean_ahead_of_rounds(rounds) > 0 {
+                self.lean_drop_dead();
+                self.lean_merge_linear_blocks();
             }
         }
         true

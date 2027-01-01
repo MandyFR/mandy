@@ -474,6 +474,13 @@ pub(crate) fn fields_once() -> bool {
     *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_FIELDS_ONCE").ok().as_deref()))
 }
 
+/// `LEONIDA_NATIVE_SHADER_ONCE_FOR_ROUNDS` (on; `0` off, [`on_by_default`]): with [`set_lean`], what a mesh program that goes round several times in one thread
+/// would read and work out alike in each round stands once in front of them (`bitcode/opt/lean/rounds.rs`). In [`crate::SWITCHES`].
+pub(crate) fn once_for_rounds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_ONCE_FOR_ROUNDS").ok().as_deref()))
+}
+
 /// `LEONIDA_NATIVE_SHADER_OUTPUTS_ONCE` (on; `0` off, [`on_by_default`]): with [`set_lean`], and with [`lean_part::VALUES`], a mesh program that asks a second time
 /// whether its thread has a vertex, to hand it on, hands it on where it was made (`bitcode/opt/lean/outputs.rs`). In [`crate::SWITCHES`].
 pub(crate) fn outputs_once() -> bool {
