@@ -131,13 +131,19 @@ const ON_INTEL: &[u64] = &[
 /// Those that are for other cards alone: the one in NVIDIA's pack ends on other last bits.
 const NOT_ON_NVIDIA: &[u64] = &[0xb22a_16a1_7897_6e1b];
 
+/// Those an RTX 50 does without where nothing is said: nobody has seen one compile them. Of the usual engine's versions of the same two, other sources, the
+/// compiler of drivers 616.00 to 620.99 saw no end on these cards (`LEONIDA_NVIDIA_SHADOW_REPLACE`).
+const NOT_ON_RTX50: &[u64] = &[0xbe6c_e5d8_49d5_1127, 0x922e_1d0e_e1e1_9a85];
+
 /// The renderer's card is NVIDIA's.
 static ON_NVIDIA: AtomicBool = AtomicBool::new(false);
 /// Whose it is.
 static VENDOR: AtomicU32 = AtomicU32::new(0);
+static ON_RTX50: AtomicBool = AtomicBool::new(false);
 
 /// Says whose card the renderer draws with, before the first program is asked for.
-pub(super) fn drawn_with(vendor: u32) {
+pub(super) fn drawn_with(vendor: u32, rtx50: bool) {
+    ON_RTX50.store(rtx50, Relaxed);
     ON_NVIDIA.store(vendor == NVIDIA, Relaxed);
     VENDOR.store(vendor, Relaxed);
 }
@@ -154,9 +160,10 @@ enum Off {
 
 impl Off {
     /// `vendor`: whose card, for where nothing is said.
-    fn read(value: Option<&str>, vendor: u32) -> Self {
+    fn read(value: Option<&str>, vendor: u32, rtx50: bool) -> Self {
         match value.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
             "1" | "on" | "true" | "yes" => Self::None,
+            "" if vendor == NVIDIA && rtx50 => Self::Some(NOT_ON_RTX50.to_vec()),
             "" if vendor == NVIDIA => Self::None,
             "" if vendor == AMD => Self::AllBut(ON_AMD),
             "" if vendor == INTEL => Self::AllBut(ON_INTEL),
@@ -178,7 +185,7 @@ impl Off {
 fn off() -> &'static Off {
     static OFF: OnceLock<Off> = OnceLock::new();
     OFF.get_or_init(|| {
-        let off = Off::read(std::env::var("LEONIDA_NATIVE_SHORTER").ok().as_deref(), VENDOR.load(Relaxed));
+        let off = Off::read(std::env::var("LEONIDA_NATIVE_SHORTER").ok().as_deref(), VENDOR.load(Relaxed), ON_RTX50.load(Relaxed));
         if let Off::AllBut(on) = off {
             tracing::info!("PC renderer: {} programs of the game in a shorter form, those that are on with this kind of card (LEONIDA_NATIVE_SHORTER=0: none, =1: all there are)", on.len());
         } else if off != Off::All {
@@ -435,15 +442,19 @@ mod tests {
     fn the_switch_takes_words_and_programs() {
         const SOFTWARE: u32 = 0x1414;
         for vendor in [NVIDIA, AMD, INTEL, SOFTWARE] {
-            assert_eq!([Some("1"), Some(" ON ")].map(|v| Off::read(v, vendor)), [Off::None, Off::None]);
-            assert_eq!([Some("0"), Some("off")].map(|v| Off::read(v, vendor)), [Off::All, Off::All]);
-            let named = Off::read(Some("5c6224a6bc3a4066, 0x9e67b86ced357358"), vendor);
+            assert_eq!([Some("1"), Some(" ON ")].map(|v| Off::read(v, vendor, false)), [Off::None, Off::None]);
+            assert_eq!([Some("0"), Some("off")].map(|v| Off::read(v, vendor, false)), [Off::All, Off::All]);
+            let named = Off::read(Some("5c6224a6bc3a4066, 0x9e67b86ced357358"), vendor, false);
             assert!(named.has(0x5c62_24a6_bc3a_4066) && named.has(0x9e67_b86c_ed35_7358) && !named.has(1));
         }
         // Where nothing is said it goes by the card.
-        let unsaid = |vendor| [None, Some("")].map(|v| Off::read(v, vendor));
+        let unsaid = |vendor| [None, Some("")].map(|v| Off::read(v, vendor, false));
         assert_eq!(unsaid(NVIDIA), [Off::None, Off::None]);
         assert_eq!(unsaid(SOFTWARE), [Off::All, Off::All]);
+        // An RTX 50 has all but the two nobody has tried there, and those too where somebody asks for them.
+        let (rtx50, asked) = (Off::read(None, NVIDIA, true), Off::read(Some("1"), NVIDIA, true));
+        let out: Vec<u64> = on_a_card(true, ALL).map(|s| s.hash).filter(|&hash| rtx50.has(hash)).collect();
+        assert_eq!((out.len(), out.iter().all(|hash| NOT_ON_RTX50.contains(hash)), asked), (2, true, Off::None));
         for (vendor, grid) in [(AMD, false), (INTEL, true)] {
             assert!(unsaid(vendor).iter().all(|off| !off.has(0x2809_db6c_31de_483d) && off.has(0x3b47_1c12_2be7_9b3e) && off.has(0xfd46_5200_3220_8bed) != grid && off.has(0xd3e5_b737_ea7c_c150) != grid), "{vendor:x}");
         }
