@@ -19,7 +19,8 @@
 //!    (`hresult = unavailable`) when all read-only probes succeed.
 //! 2. If the device passed `Activate(ISpatialAudioClient)` and reported
 //!    `GetCount() > 0`, retries once on the same device with `*force_stereo = 1`
-//!    (restoring the previous byte on failure).
+//!    (restoring the previous byte on failure, or at the next
+//!    initialization).
 //! 3. Otherwise enumerates active render endpoints, ranks working spatial
 //!    physical endpoints (headphones/headsets, speakers, other physical outputs,
 //!    then virtual/unknown) ahead of broken/virtual ones, and retries the
@@ -216,7 +217,7 @@ fn guarded() -> bool {
     })
 }
 
-/// Whether this module forced stereo for the current controller or unstable output.
+/// Whether this module forced stereo for the output the title was last set up on.
 static TEMPORARY_STEREO: AtomicBool = AtomicBool::new(false);
 
 /// Give the title back its stereo switch before it chooses its next output.
@@ -388,7 +389,7 @@ unsafe fn open<T>(
                 match init(&output) {
                     ret if ret & 0xFF != 0 => ret,
                     _ if !may_reenter(this) => return Opened::LeftBehind,
-                    _ => retry_with_force_stereo(force_stereo_ptr, || init(&output)),
+                    _ => retry_with_temporary_stereo(force_stereo_ptr, || init(&output)),
                 }
             };
             if ret & 0xFF != 0 {
@@ -839,7 +840,7 @@ mod win_probe {
     use super::{
         CandidateInfo, FORCE_STEREO_ADDR, Opened, SpatialInitFn, SpatialStep, Text,
         headphones_flag_for_form_factor, may_reenter, open, open_controller, rank_fallback_candidates,
-        retry_with_force_stereo,
+        retry_with_temporary_stereo,
     };
     use crate::modules::gameinput::endpoint::{Container, container, is_controller, is_dualsense_output};
 
@@ -1264,7 +1265,7 @@ mod win_probe {
                     return 0;
                 }
                 let ret = unsafe {
-                    retry_with_force_stereo(force_stereo_ptr, || {
+                    retry_with_temporary_stereo(force_stereo_ptr, || {
                         orig(this, device, headphones, device_changed, config)
                     })
                 };
@@ -1353,7 +1354,7 @@ mod win_probe {
                 continue;
             }
             let stereo_ret = unsafe {
-                retry_with_force_stereo(force_stereo_ptr, || {
+                retry_with_temporary_stereo(force_stereo_ptr, || {
                     orig(this, raw, fallback_headphones, device_changed, config)
                 })
             };
@@ -1530,7 +1531,7 @@ mod tests {
         assert_eq!(flag, 0);
         flag = 1;
         unsafe { end_temporary_stereo(&raw mut flag) };
-        assert_eq!(flag, 1, "the player's own, or the fallback's");
+        assert_eq!(flag, 1, "the player's own");
         TEMPORARY_STEREO.store(true, Ordering::Release);
         unsafe { end_temporary_stereo(&raw mut flag) };
         assert_eq!(flag, 0);
@@ -1901,6 +1902,22 @@ mod tests {
         let mut title = Title { stereo: &raw mut flag, calls: Vec::new() };
         assert_eq!(title.open(&outputs, |name, stereo| name == "{pad}" && !stereo), Opened::No);
         assert_eq!(flag, 0);
+    }
+
+    /// An output that opens in stereo only: the next one is not held to it.
+    #[test]
+    fn stereo_forced_for_a_fallback_ends_at_the_next_init() {
+        let _hook = HOOK.lock().unwrap_or_else(PoisonError::into_inner);
+        for before in [0u8, 1] {
+            let mut flag = before;
+            let mut title = Title { stereo: &raw mut flag, calls: Vec::new() };
+            let opened = title.open(&[("speakers", false)], |_, stereo| stereo);
+            assert_eq!(opened, Opened::On("speakers", 1));
+            assert_eq!(flag, 1);
+            // SAFETY: the test's own flag.
+            unsafe { end_temporary_stereo(&raw mut flag) };
+            assert_eq!(flag, before);
+        }
     }
 
     /// Streams or rings left by a failed call end it, for a controller too.
