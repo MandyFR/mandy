@@ -503,10 +503,12 @@ fn anew_on(card: Card, since: u32) -> bool {
 /// [`anew`] of the programs that are another on some cards alone, on the card that [`set_card`] said. With number 6 one that counts rays adds for a whole
 /// wave on Intel's cards, and 22 ask for waves of 64 lanes on those of the kind `amd-64-later`; with number 7 on NVIDIA's cards 318 that rays call end their
 /// places in the heap of views (these stand in a table; all others that do are told by [`names_views`]), and 25 behind the reflections keep the console's
-/// rule for endless light; and 337 ask for no barycentrics on a card that has none. (Asked behind every pack: [`Before::has`].)
+/// rule for endless light; and 337 ask for no barycentrics on a card that has none. With number 8 the one that cuts out the
+/// projected decals says on RX 6000 cards of every one of its places that it differs between the lanes. (Asked behind every pack: [`Before::has`].)
 fn anew_on_this_card(hash: u64, since: u32) -> bool {
     since < 6 && (emit::joins_additions(hash) || emit::whole_waves(hash))
         || since < 7 && (emit::lean() && (emit::called_by_hits(hash) || emit::leaves_endless_light_out(hash)) || emit::made_without_barycentrics(hash))
+        || since < 8 && emit::says_its_places_apart(hash)
 }
 
 /// Why who has a pack of an earlier number gets a program as it is made now ([`is_made_anew`]).
@@ -1791,6 +1793,20 @@ mod tests {
             assert_eq!(emit::host_barycentrics(), card.barycentrics, "{card}");
             let anew = [(listed, 6), (listed, 7), (nobodys, 6)].map(|(hash, since)| anew_on_this_card(hash, since));
             assert_eq!(anew, [!card.barycentrics, false, false], "{card}");
+        }
+        set_card(CARD);
+    }
+
+    /// The program that cuts out the projected decals is made anew on RX 6000 cards behind a pack from before number 8, and on no other card.
+    #[test]
+    fn rx_6000_cards_alone_make_the_decals_program_anew() {
+        let _one = one_card();
+        let (decals, nobodys) = (0x3e28_ebd6_128b_d351, 1);
+        let rx6000 = Card { rdna2: true, ..AMDS };
+        for card in [CARD, AMDS, rx6000, Card { rdna3: true, ..AMDS }] {
+            set_card(card);
+            let anew = [(decals, 7), (decals, 8), (nobodys, 7)].map(|(hash, since)| anew_on_this_card(hash, since));
+            assert_eq!(anew, [card == rx6000, false, false], "{card}");
         }
         set_card(CARD);
     }
