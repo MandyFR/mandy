@@ -190,7 +190,8 @@ pub unsafe fn install(hash: &str, base: usize, game: Game) -> Result<(), String>
         taken: taken.unwrap_or(0),
         // (What the player says, counts.)
         follows: game.stream_budget.is_none(),
-        awaited: reads::into,
+        // (Or the card may still read what lay there.)
+        awaited: |at, bytes| reads::into(at, bytes) || crate::render::memory_is_still_read(at, bytes),
     };
     let store = game.unpacked.as_ref().and_then(|(folder, bytes)| {
         let store = store::Store::open(folder, *bytes);
@@ -253,6 +254,11 @@ pub(crate) fn taken_by_others() -> Option<u64> {
 /// The engine begins a frame: once a second what it aims to have follows the room on the card, if that has little memory.
 pub(crate) fn frame() {
     streamed::follow();
+}
+
+/// Whether all of these bytes were handed out for the card ([`streamed::is_the_cards`]).
+pub(crate) fn streamed_for_the_card(address: u64, len: u64) -> bool {
+    streamed::is_the_cards(address, len)
 }
 
 /// Bytes of what is streamed that are in use, and how many the engine aims for.

@@ -8,7 +8,7 @@
 //! that is a multiple of the next power of two: that makes it easy to find room and to join what comes back, and wastes nothing but addresses.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::aim::{self, Aim, KINDS, Press, TEXTURES};
@@ -337,9 +337,29 @@ struct Shared {
     used: u16,
 }
 
+/// Which pages were handed out for the card, a byte each: read by who has not the pool.
+struct ForTheCard {
+    at: usize,
+    pages: Box<[AtomicU8]>,
+}
+
+impl ForTheCard {
+    fn set(&self, page: u32, pages: u32, yes: bool) {
+        self.pages[page as usize..][..pages as usize].iter().for_each(|p| p.store(yes.into(), Relaxed));
+    }
+
+    /// Whether all of these bytes lie in such pages.
+    fn has(&self, address: usize, bytes: usize) -> bool {
+        let Some(from) = address.checked_sub(self.at) else { return false };
+        let pages = from / PAGE..=(from + bytes.max(1) - 1) / PAGE;
+        self.pages.get(pages).is_some_and(|all| all.iter().all(|p| p.load(Relaxed) != 0))
+    }
+}
+
 struct Pool {
     at: usize,
     pages: u32,
+    cards: Arc<ForTheCard>,
     free: Free,
     kept: Kept,
     blocks: BTreeMap<u32, Block>,
@@ -370,6 +390,7 @@ impl Pool {
         Pool {
             at,
             pages,
+            cards: Arc::new(ForTheCard { at, pages: (0..pages).map(|_| AtomicU8::new(0)).collect() }),
             free: Free::new(pages),
             kept: Kept::new(pages, (KEPT / PAGE) as u32),
             blocks: BTreeMap::new(),
@@ -430,6 +451,7 @@ impl Pool {
 
     /// Pages that nobody has any more.
     fn give(&mut self, page: u32, order: usize, pages: u32) {
+        self.cards.set(page, pages, false);
         self.discharge(pages);
         if (self.awaited)(self.address(page), pages as usize * PAGE) {
             self.counts.landed_late += 1;
@@ -464,6 +486,7 @@ impl Pool {
         let order = Free::order_for(pages);
         let page = self.take(order, pages)?;
         self.blocks.insert(page, Block { order, slots: slots_of(bytes), side });
+        self.cards.set(page, pages, side == Side::Card);
         Some(self.address(page))
     }
 
@@ -479,6 +502,7 @@ impl Pool {
         } else {
             room[longest_run(used) as usize].insert(page);
             self.shared.insert(page, Shared { side, used });
+            self.cards.set(page, 1, side == Side::Card);
         }
     }
 
@@ -652,6 +676,13 @@ pub struct Asked {
     pub awaited: fn(usize, usize) -> bool,
 }
 
+static CARDS: OnceLock<Arc<ForTheCard>> = OnceLock::new();
+
+/// Whether all of these bytes were handed out for the card: then the processor wrote them before, and nothing else lies in their pages.
+pub(super) fn is_the_cards(address: u64, len: u64) -> bool {
+    CARDS.get().is_some_and(|cards| cards.has(address as usize, len as usize))
+}
+
 fn pool() -> Option<MutexGuard<'static, Pool>> {
     Some(POOL.get()?.lock().unwrap_or_else(PoisonError::into_inner))
 }
@@ -705,7 +736,9 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
             }
         }
         let awaited = asked.map_or((|_, _| false) as fn(usize, usize) -> bool, |asked| asked.awaited);
-        POOL.set(Mutex::new(Pool::new(at, bytes, figures, awaited))).is_ok()
+        let pool = Pool::new(at, bytes, figures, awaited);
+        let _ = CARDS.set(pool.cards.clone());
+        POOL.set(Mutex::new(pool)).is_ok()
     }
 }
 
