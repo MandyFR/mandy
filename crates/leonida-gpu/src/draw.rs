@@ -6574,6 +6574,7 @@ impl State {
         if [x, y, z] != given {
             once!(?given, run = ?[x, y, z], "dispatch: the screen's particles ask for more groups than one dispatch runs, cut");
         }
+        let [x, y, z] = if p.folds && y > crate::indirect::PART { fold([x, y, z]) } else { [x, y, z] };
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -10167,6 +10168,25 @@ fn split_report(frames: f64) {
     );
 }
 
+/// [`crate::indirect::fold`] of a dispatch of too many groups in y, said in the log the first time, and the first time
+/// that not all of them are given.
+#[cold]
+fn fold(asked: [u32; 3]) -> [u32; 3] {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let run = crate::indirect::fold(asked);
+    SAID.call_once(|| {
+        tracing::info!(
+            ?asked,
+            ?run,
+            "dispatch: the leaves that come off plants ask for more than 65,535 groups in y, which come in z as well (said once)"
+        );
+    });
+    if crate::indirect::is_held(asked, run) {
+        once!(?asked, ?run, "dispatch: the leaves that come off plants ask for more groups than are given, there are fewer leaves (said once)");
+    }
+    run
+}
+
 /// Where a compute pipeline's program takes the number of its first thread
 /// group (`leonida_shader::emit::USER_GROUP_BASE`): the root parameter of
 /// its user data and the dword in it.
@@ -11180,6 +11200,7 @@ pub(crate) mod tests {
             quad_stage: false,
             hair_views: None,
             capped: false,
+            folds: false,
             far_windows: false,
             exposure: None,
             glass_rays: false,

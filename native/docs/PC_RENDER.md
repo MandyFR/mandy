@@ -1758,6 +1758,25 @@ A frame has two to three thousand dispatches. In a few places, most of all where
 card takes a third longer. After a frame with 6,000 and more the next one is looked at (`many.rs`), at most once in 1,800 frames and 40 times in a run: "very
 many dispatches: 16715 in a frame, of 212 programs: 8210x cs=<program> (4 groups each), ..." with the eight programs that have the most.
 
+## Leaves off plants: too many groups on one side
+
+`folded.rs`, and `emit/folded_groups.rs` of the pack's converter. Direct3D promises 65,535 groups along each axis of a dispatch. One program of the engine's is given more: the
+leaves that come off plants where something goes through them (`e75ab410050ae3e0`), once for each box that does, a group for each 64 plants in x and one for each random point of
+the box in y. That is the box's volume times the effect's density, and nothing bounds it. That this call is this program's goes by what it binds and by its shape in recorded frames
+(2 x 52), not by watching it. Another project met 1 x 140,559 at the end of the airport's heist, where an RTX 5070 ran none of them (`native/NOTICE.md`); that it was this program
+there is a second conclusion, from the shape of that call.
+
+* Such a dispatch is folded: `(1, 140559, 1)` runs as `(1, 46853, 3)`, and the program reads the number of its group in y as `y | z << 16`. No side is over the promise, on any card.
+* Up to 65,535 in y nothing is folded and z is 0: what the program leaves behind is the same to the bit.
+* Over that the numbers are others than the engine's 0, 1, 2 and so on: each comes up once, not in one row. The program takes its number as the seed of the point and for nothing
+  else, so the points are other random ones, as many.
+* Rounded down: at most one point less than there are folds is missing (140,949 of 140,950), and no group runs that was not asked for. The program could not leave early by the
+  true number, which nothing tells it.
+* More than 2^22 groups in all are not given, but never fewer than 65,535 in y: such a card ran nothing of a count gone wild, and would run all of it now. The log says so once, and the
+  first fold as well.
+* Numbers the card reads stay as they are, and nobody here would see one over the limit: to look at them takes a wait. This program is not known to be called so. (The usual engine
+  looks at one record in two hundred of all programs' and names one that is over.)
+
 ## Long frames
 
 `render/slow.rs`. A player feels the few long frames. Whatever of ours can hold one up adds how long it did to a sum of its kind: a draw that waits for its

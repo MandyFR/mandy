@@ -37,7 +37,8 @@
 //! A dispatch of the title's may ask for more groups in x than Direct3D 12 allows (65,535). A card
 //! may run them all the same, and is asked at the start ([`whole`]); where it does not, the programs
 //! whose record can pass the limit ([`LONG`]) run in parts ([`bound_split`]). What a record asks in
-//! play is looked at now and then ([`watch`]).
+//! play is looked at now and then ([`watch`]). One program's direct dispatch can ask for more in y: it
+//! is folded into z ([`fold`]).
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -533,6 +534,33 @@ pub(crate) fn cap_direct(groups: [u32; 3]) -> [u32; 3] {
     // (Three axes of 16 bits each: the product fits.)
     let all: u64 = groups.into_iter().map(u64::from).product();
     if all > MOST_GROUPS { [0; 3] } else { groups }
+}
+
+/// The most groups of a dispatch that is folded, in all: one of more has its y held ([`fold`]), but never under [`PART`].
+const MOST_FOLDED: u32 = 1 << 22;
+
+/// A direct dispatch of more than [`PART`] groups in y, for a program that puts the number of its group together from y
+/// and z (`leonida_shader::emit::folds_groups`): a `k`th of them in y, `k` times in z, so that no side is over what
+/// Direct3D 12 promises on every card. Up to [`PART`] it stays as it is.
+///
+/// Rounded down, so that no group runs that was not asked for: up to `k - 1` of them are missing, one of 140,950. The
+/// program cannot leave early by the true number, for nothing tells it that. It takes its group's number as the seed of a
+/// random point and for nothing else, and the title itself adds a random fraction before it cuts that number to a whole one.
+///
+/// Its y is a box's volume times a density, which nothing bounds. A card that ran none of so many would run them all now: so
+/// one of more than [`MOST_FOLDED`] groups gets fewer points.
+pub(crate) fn fold([x, y, z]: [u32; 3]) -> [u32; 3] {
+    if y <= PART || z != 1 {
+        return [x, y, z];
+    }
+    let y = y.min((MOST_FOLDED / x.max(1)).max(PART));
+    let k = y.div_ceil(PART);
+    [x, y / k, k]
+}
+
+/// Whether `run` is [`fold`]'s of `asked` with its y held: more is missing than its rounding leaves out.
+pub(crate) fn is_held(asked: [u32; 3], run: [u32; 3]) -> bool {
+    run != asked && u64::from(run[1]) * u64::from(run[2]) + u64::from(run[2]) <= u64::from(asked[1])
 }
 
 /// The one record at `src` of [`CAPPED`], clamped into a place of the list's scratch memory: as [`bound_split`], not in
@@ -1091,6 +1119,65 @@ mod parts_tests {
     fn the_capped_program_is_in_no_other_list() {
         assert!(super::capped(super::CAPPED) && !super::capped("0000000000000000"));
         assert_eq!(super::bounded(super::CAPPED), Some(super::Bound::Unread));
+    }
+
+    /// Nothing else than today where Direct3D 12's promise holds, whatever x and z are.
+    #[test]
+    fn a_dispatch_within_the_promise_is_not_folded() {
+        use super::{PART, fold, is_held};
+        for groups in [[0; 3], [1; 3], [2, 52, 1], [17, 3000, 1], [1, PART, 1], [1024, PART, 1], [PART; 3], [259_200, 1, 1]] {
+            assert_eq!(fold(groups), groups);
+            assert!(!is_held(groups, fold(groups)));
+        }
+        // (No title's: its z is 1, and the program would take another for a fold.)
+        for groups in [[1, 70_000, 0], [1, 70_000, 2]] {
+            assert!(fold(groups) == groups && !is_held(groups, groups), "{groups:?}");
+        }
+    }
+
+    /// No side over the promise, no group that was not asked for, fewer missing than there are folds, and a number of its own
+    /// for each group: every y from the first over the promise to some millions.
+    #[test]
+    fn a_folded_dispatch_is_within_the_promise_and_never_more_than_asked() {
+        use super::{MOST_FOLDED, PART, fold, is_held};
+        for x in [0, 1, 2, 17, 29, 64, 1024] {
+            let room = (MOST_FOLDED / x.max(1)).max(PART);
+            for y in PART + 1..=5_000_000 {
+                let run = fold([x, y, 1]);
+                let [_, rows, k] = run;
+                let points = rows * k;
+                assert!(run[0] == x && rows <= PART && k <= 255, "{x} x {y}: {run:?}");
+                let most = y.min(room);
+                assert!(points <= most && most - points < k, "{x} x {y}: {run:?}");
+                assert_eq!(is_held([x, y, 1], run), y > room && y - points >= k, "{x} x {y}: {run:?}");
+            }
+        }
+        assert_eq!(fold([1, 65_536, 1]), [1, 32_768, 2]);
+        assert_eq!(fold([1, 65_537, 1]), [1, 32_768, 2]);
+        assert_eq!(fold([1, 140_559, 1]), [1, 46_853, 3]);
+        assert_eq!(fold([1, 140_950, 1]), [1, 46_983, 3]);
+        assert_eq!(fold([17, 140_559, 1]), [17, 46_853, 3]);
+        assert_eq!(fold([1024, 140_559, 1]), [1024, PART, 1]);
+        assert_eq!(fold([1, u32::MAX, 1]), [1, MOST_FOLDED / 65, 65]);
+        assert_eq!(fold([u32::MAX, u32::MAX, 1]), [u32::MAX, PART, 1]);
+    }
+
+    /// The fold stands ahead of the call and of all that goes by its numbers, and only for a program whose translation puts
+    /// its group's number together again.
+    #[test]
+    fn a_direct_dispatch_is_folded_before_it_is_made() {
+        let source = include_str!("draw.rs").replace("\r\n", "\n");
+        let text = &source[source.find("    pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {").expect("the dispatch")..];
+        let place = |what: &str| text.find(what).unwrap_or_else(|| panic!("{what}"));
+        let fold = place("let [x, y, z] = if p.folds && y > crate::indirect::PART { fold([x, y, z]) } else { [x, y, z] };");
+        assert!(place("crate::indirect::cap_direct(given)") < fold && fold < place("self.twins_aside(list, p, [x, y, z])"));
+        assert!(fold < place("list.list.Dispatch("));
+        // (The whole expression: nothing else may stand beside it.)
+        let source = include_str!("pipeline/host.rs").split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(source.contains(
+            "folds: bound.first().is_some_and(|s| { u64::from_str_radix(&s.shader.hash, 16)\
+             .is_ok_and(leonida_shader::emit::folds_groups) && !s.translated().replaced }),"
+        ));
     }
 
     #[test]
