@@ -155,10 +155,10 @@ impl Read<'_> {
     }
 
     /// Lays pieces out in rows: each at its place in `to`. Which of them could be.
-    /// (`LEONIDA_NATIVE_DETILE_FAST=1`: whole tiles by [`super::detile_fast`] where it can; all else, and without it, by `Layout::detile`.)
+    /// (Whole tiles by [`super::detile_fast`] where it can; all else, and with `LEONIDA_NATIVE_DETILE_FAST=0`, by `Layout::detile`.)
     pub(super) fn lay(&self, pieces: &[(u32, u32)], rows: &[(u64, Rows)], to: &mut [u8]) -> Vec<bool> {
         static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        self.lay_with(pieces, rows, to, *FAST.get_or_init(|| leonida_native_core::switch::on("LEONIDA_NATIVE_DETILE_FAST")))
+        self.lay_with(pieces, rows, to, *FAST.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_NATIVE_DETILE_FAST")))
     }
 
     fn lay_with(&self, pieces: &[(u32, u32)], rows: &[(u64, Rows)], to: &mut [u8], fast: bool) -> Vec<bool> {

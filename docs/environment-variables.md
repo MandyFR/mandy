@@ -40,7 +40,7 @@ integration. The runtime acknowledges the DLL before first-start preparation and
 | `LEONIDA_NATIVE_FOLDER` | `<folder>` | `native\` beside `leonida.exe` | Where the second engine's programs are, for whoever builds them. |
 | `LEONIDA_NATIVE_RENDER_KEEP_EMPTY_UAV` | `1` to enable | off | Keeps the format and dimension of writable texture views when their descriptors are cleared or their described textures are unavailable. For comparison tests on RTX 50. |
 | `LEONIDA_NATIVE_FILES_NEW_MS` | Whole milliseconds, or `0` / `off` to disable | `4` | Per-frame elapsed-time budget for creating new streamed textures once the world has been drawn. The first creation can exceed the budget. Loading, urgent jobs and cache hits are exempt, subject to upload order. |
-| `LEONIDA_NATIVE_DETILE_FAST` | `1`, `on`, `true`, `yes` to enable (takes effect on restart) | off | Lays the whole tiles of the game's streamed textures into upload rows with AVX2 writes that bypass the processor's caches: 2D textures in 4 KiB or 64 KiB standard tiles, elements of 2 to 16 bytes, levels from 256 KiB to under 8 MiB. Everything else, and a processor without AVX2, takes the usual way. The bytes are the same either way. Off until measured. |
+| `LEONIDA_NATIVE_DETILE_FAST` | `0`, `off`, `false`, `no` to disable (takes effect on restart) | on | Lays the whole tiles of the game's streamed textures into upload rows with AVX2 writes that bypass the processor's caches: 2D textures in 4 KiB or 64 KiB standard tiles, elements of 2 to 16 bytes, levels from 256 KiB to under 8 MiB. Everything else, and a processor without AVX2, takes the usual way. The bytes are the same either way. |
 
 ### Input, Mouse & DualSense
 | Variable | Values | Default | Description |
