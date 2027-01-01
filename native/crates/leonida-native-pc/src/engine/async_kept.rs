@@ -1,5 +1,5 @@
-//! The title's compute queue with more recording threads than the build's five: `LEONIDA_NATIVE_ASYNC_KEPT=1`. Off unless asked for: one card was
-//! measured.
+//! The title's compute queue with more recording threads than the build's five. By itself on NVIDIA's cards under Windows, where four were measured
+//! (two of them gain 5 to 9 %, one nothing to 10, one nothing); `LEONIDA_NATIVE_ASYNC_KEPT=1` asks for it on any other, `=0` leaves it out.
 //!
 //! Each recording thread has two contexts, one for each queue, and a context that records follows the textures' states in a track of its own: a
 //! texture's record has twelve. The render thread's two and ten are all the build needs for its five threads. But a track says nothing once a job is
@@ -72,10 +72,22 @@ thread_local! {
     static TOOK: Cell<Option<(u64, bool)>> = const { Cell::new(None) };
 }
 
+/// What the player says goes first; else by the kind of card, as whoever starts the game says it.
+fn by_itself(says: Option<&str>, card: Option<&str>, wine: bool) -> bool {
+    match says.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => !wine && card.is_some_and(|card| card.starts_with("nvidia")),
+    }
+}
+
 /// Whether the added threads are to leave the queue on.
 pub(super) fn wanted() -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
-    *ASKED.get_or_init(|| std::env::var("LEONIDA_NATIVE_ASYNC_KEPT").is_ok_and(|v| v.trim() == "1"))
+    *ASKED.get_or_init(|| {
+        let of = |name| std::env::var(name).ok();
+        by_itself(of("LEONIDA_NATIVE_ASYNC_KEPT").as_deref(), of(leonida_native_menu::does::CARD).as_deref(), crate::panels::on_wine())
+    })
 }
 
 /// Whether this kind of phase is lent a context for the compute queue.
@@ -318,6 +330,15 @@ pub(super) unsafe fn place(base: usize, threads: usize, detour: impl Fn(&str, us
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn it_is_on_by_itself_with_nvidias_cards_under_windows_alone() {
+        let on = |card| by_itself(None, Some(card), false);
+        assert_eq!(["nvidia-32", "amd-64-rdna2", "amd-64-later", "intel-16", ""].map(on), [true, false, false, false, false]);
+        assert!(!by_itself(None, None, false) && !by_itself(None, Some("nvidia-32"), true));
+        assert!(by_itself(Some("1"), Some("amd-64-later"), true) && !by_itself(Some(" 0 "), Some("nvidia-32"), false));
+        assert!(by_itself(Some("yes"), Some("nvidia-32"), false), "what is neither says nothing");
+    }
+
     #[test]
     fn jobs_are_served_in_the_order_they_were_taken_in() {
         let order = std::sync::Mutex::new(Vec::new());
