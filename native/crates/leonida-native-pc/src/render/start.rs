@@ -296,6 +296,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 std::thread::sleep(Duration::from_millis(250));
                 since = beats.and_then(|beats| alive(beats, r.programs.waiting(), since));
                 super::ours::follow(r.programs.made(), r.programs.waiting());
+                r.views.one_more_heap();
             }
         };
         thread("pc-alive".into(), Box::new(turns))?;

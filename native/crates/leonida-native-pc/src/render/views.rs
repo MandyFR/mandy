@@ -710,7 +710,7 @@ impl Views {
         }
         v.says(ARENA, 0, 0, 0, 1);
         // (Nobody has any of them yet.)
-        v.heaps.all().iter().for_each(|h| v.copy_into(&h.heap, 0, 0, SLOTS));
+        v.heaps.all().for_each(|h| v.copy_into(&h.heap, 0, 0, SLOTS));
         Ok(v)
     }
 
@@ -755,7 +755,7 @@ impl Views {
                 Some(at) => format!("behind the end of the heap of {what}, as place {} of {count}", at / step),
             })
         };
-        let views = self.heaps.all().iter().enumerate().map(|(n, h)| (&h.heap, SLOTS, format!("views {}", n + 1)));
+        let views = self.heaps.all().enumerate().map(|(n, h)| (&h.heap, SLOTS, format!("views {}", n + 1)));
         let all: Vec<_> = views.chain([(&self.samplers, SAMPLER_SLOTS, "samplers".to_owned())]).filter_map(|(heap, count, what)| of(heap, count, &what)).collect();
         (!all.is_empty()).then(|| all.join("; "))
     }

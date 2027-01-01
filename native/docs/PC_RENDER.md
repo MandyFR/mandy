@@ -902,6 +902,10 @@ bit for each slot. At the end of each frame of the engine's, if something came, 
   goes by keeps one; the others take turns. If two such lists held both, textures that came would show only where a call names them itself, and those they replace would stay in memory. A list
   that does not end for ten seconds no longer keeps alive what its heap shows, as it keeps nothing else then ("When memory goes back"); its heap is still not written.
 
+On a card with no more than 10 GiB there are two from the start, which is 30 MiB less: what comes waits a frame or two longer then, and is copied for a draw that names it
+itself meanwhile. No heap a list has is written for it either way. Once something has waited for a quarter of a second, for a list that stays open has one of them, a thread nobody
+waits for makes the third (`Views::one_more_heap`), and it stays. `LEONIDA_NATIVE_RENDER_VIEW_HEAPS=3` or `2`: so many from the start on any card.
+
 Three heaps, because the card is up to two frames behind: with two nearly every second change would have to wait, and one list that stays open would stop them all. A heap has 1,000,000 descriptors, 32 MB with
 the 32 bytes NVIDIA's and AMD's cards have for each: 64 MB more than with one. A heap lacks what was written in the two frames before, some 2,600 slots in play. The line "views:" of the log says how many changes there were and what they took,
 how often one was put off and for how many frames in a row, how many slots got another view for a texture since the last line, and how often the engine's own writes put something else in place
@@ -2131,6 +2135,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_FILES_GO_FIRST=0` | the files' textures count as much as what DLSS, frame generation and the driver make for themselves when Windows puts something away for want of room; `=1`: they count less with every card, not only those of 8 GB and more |
 | `LEONIDA_NATIVE_TARGET_SPARES=0` | a small texture the engine draws into (a lamp's shadow map) is always made when it is needed; without this one or two of each kind that comes again lie ready (`target_spares.rs`) |
 | `LEONIDA_NATIVE_HAIR_PIECES=0` | the engine's buffer of hair strands has memory as a whole, and not where its parts lie (`hair_pieces.rs`) |
+| `LEONIDA_NATIVE_RENDER_VIEW_HEAPS=3` | three heaps of views from the start on a card with 10 GiB or less too, 30 MiB of it each; `=2`: two on any card, and one more when it is missed (`views/heaps.rs`) |
 | `LEONIDA_NATIVE_FADES_FIRST=0` | the forms with the quad mask of what the start makes are made when something first fades, where no list has them (`Programs::fades`) |
 | `LEONIDA_NATIVE_UPSCALER_ANSWERS_AT_ONCE=0` | the engine's questions to the upscaler (where the next picture lies within a pixel, and how many such places there are) wait until nobody records a picture with it, as before; without this only those to AMD's FSR, which answers them itself (`dlss.rs`, `asks_context`) |
 | `LEONIDA_NATIVE_UNHELD=0` | the last job of a view looks without end for a thing the frame's map does not have, which stops the game; without this such a thing is left out of that view for the frame |
