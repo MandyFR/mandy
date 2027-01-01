@@ -2247,6 +2247,12 @@ impl Views {
     }
 
     /// How many slots got another view because a texture of the files had come or lay elsewhere, and how many of those showed one before.
+    /// The totals [`super::unusual`] looks at: slots that got another view for a texture of the files, those of them that showed one until then, and blocks of the ring. (No lock.)
+    pub(super) fn so_far(&self) -> [u64; 3] {
+        let [wrote, over] = self.shown_so_far();
+        [wrote, over, self.blocks.next.load(Relaxed)]
+    }
+
     fn shown_so_far(&self) -> [u64; 2] {
         [&self.counts.files_wrote, &self.counts.files_over].map(|n| n.load(Relaxed))
     }

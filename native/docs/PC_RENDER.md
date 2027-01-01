@@ -1807,11 +1807,17 @@ called by the file it began in (never its folder). No thread is stopped for it, 
   stands as the world comes or later. The engine then counts its half minute anew. The log says every ten seconds how far the queues are, how much each of the driver's threads worked, and how much finished code is kept by Windows and Intel's driver and when it last grew; the window's
   title asks the player to wait. With a list begun and not finished, one without programs of the game's among them, or where every queue with work waits for a word the game has yet to write, or
   where either is not known, nothing is put off, and the game ends after 30 s as before. Nobody has seen an Arc go on after that.
-* **Two lines for programs that were in lists lost cards were at** (`first_drawn.rs`): when `6ce785f9a3e65af2` with `a5650efaef2741c6`, or `6004555f2283c316` with any pixel program, is first drawn with in
-  a start, and ten frames later that the game goes on. In the usual engine lost RTX 50 cards were at lists with the first of them, new there as a rule. If the second line is missing, the game ended
+* **Two lines for programs that were in lists lost cards were at** (`first_drawn.rs`): when `6ce785f9a3e65af2` with `a5650efaef2741c6`, `6004555f2283c316` with any pixel program, or
+  `c5ffa556ab926155` with `c4a269f4eeba3cac` is first drawn with in a start, and ten frames later that the game goes on. In the usual engine lost RTX 50 cards were at lists with the first
+  of them, new there as a rule; the last was in lists that RX 7000 cards were lost at, in both engines. A run that goes on says that the pair alone does not lose that card. If the second line is missing, the game ended
   within ten frames of that draw, for whatever reason. `indirect`: how much is drawn the card says; if that was nothing, the second line proves nothing. What the launcher sends of a long log lacks
   its middle, and these lines with it; so the report on a lost card says itself of each that was drawn how many frames before if that was fewer than ten. It names none that was not, and `WATCHED` in
   front of a name says that this is no list the card was at.
+* **What was unusual** (`unusual.rs`): the report on a lost card holds the last one or two seconds against every second before them in the same run, an hour back at the most. For
+  each of twelve totals (frames, draws, slots that got another view, pipelines and textures made, memory put behind addresses and given back, structures for rays...) it says how much
+  there was by the second, in brackets in how many of the seconds before there was as much, and the most; `NEVER SO MANY` where there was none. Loading screens count like all else. The
+  time ends with the last frame, for a card may stand for seconds before it is given up. With less than twenty seconds before there is no habit, and nothing is said. Of each program in
+  the list the card was at the report says `NEW` if no list had it before, and `~n` if some had it for `n` frames and that is less than a thousand.
 * **What nobody bound** gets 1 MiB of noughts, by an address alone, which has no end for the card (on Intel's cards 4 GiB of addresses without memory). A program that reads a root view of the
   title's own may read behind it at any place up to 2 GiB; all others stay in the first 2048 bytes. The log says once the world is up where the noughts lie and what of ours is behind them
   (`behind.rs`), and the line on what was recorded how many `root views named nothing`, or an address that could not be reached. (Where the title has memory in its first 2 GiB, a view of

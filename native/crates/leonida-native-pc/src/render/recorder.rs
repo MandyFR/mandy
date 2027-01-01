@@ -52,6 +52,7 @@ use super::textures::{Shape, Tex, Textures};
 use super::work;
 use super::decode::BufferView;
 use super::desc::Stage;
+use super::unusual::Unusual;
 use super::views::{BLOCK, Blocks, Mapped, NULL, RawView, SYSTEM, TITLE, Views, Visible, WORDS, short_word};
 use crate::d3d::err;
 use crate::title::get;
@@ -254,9 +255,26 @@ pub(crate) struct Renderer {
     pub(crate) rays: Rays,
     pub(super) hits: super::hits::Hits,
     estimate: Estimate,
+    unusual: Mutex<Unusual<{ WATCHED.len() }>>,
     pub(crate) counts: Counts,
     whys: Mutex<HashMap<String, u64>>,
 }
+
+/// What the report on a lost card holds against the rest of the run ([`super::unusual`]), in the order of [`Renderer::totals`].
+const WATCHED: [super::unusual::Of; 12] = [
+    ("frames", 1),
+    ("draws", 1),
+    ("dispatches", 1),
+    ("slots with another view for a texture", 1),
+    ("those of them that showed one", 1),
+    ("blocks of the ring of views", 1),
+    ("pipelines made", 1),
+    ("textures made", 1),
+    ("textures released", 1),
+    ("MiB of memory put behind addresses", 1 << 20),
+    ("MiB of it given back", 1 << 20),
+    ("structures for rays built or updated", 1),
+];
 
 /// Makes the numbers since the start ([`Counts`], for all recorders) and those a recorder has counted since it gave its own in ([`Tally`]). A line
 /// of the processor's cache that several threads write costs each of them more than the work that is counted there.
@@ -413,6 +431,7 @@ impl Renderer {
             rays: Rays::new(device, space.mapper())?,
             hits: super::hits::Hits::new(device),
             estimate: Estimate::default(),
+            unusual: Mutex::new(Unusual::new(WATCHED)),
             uploads: Uploads::new(device),
             queries: Queries::default(),
             device: device.clone(),
@@ -552,12 +571,34 @@ impl Renderer {
     /// For the report on a card that is lost: what might have been somebody else's while a list read it, as of now. (The same is in lines of the log, but those
     /// are written every 300 frames.)
     pub(super) fn as_of_now(&self) -> String {
+        let unusual = super::stood::soon(&self.unusual).map(|u| u.told(self.totals())).unwrap_or_default();
         format!(
-            "; just now: blocks of the ring of views {} (not handed out); pieces of the tables' buffer {} (handed out all the same); {}",
+            "; just now: blocks of the ring of views {} (not handed out); pieces of the tables' buffer {} (handed out all the same); {}{unusual}",
             self.views.blocks.says(),
             self.pieces.says(),
             self.ends.line()
         )
+    }
+
+    /// What [`WATCHED`] names, since the start. (No lock: the report on a lost card asks.)
+    fn totals(&self) -> [u64; WATCHED.len()] {
+        let n = |v: &AtomicU64| v.load(Relaxed);
+        let (c, t, rays) = (&self.counts, &self.textures.counts, &self.rays.counts);
+        let [slots, showed, blocks] = self.views.so_far();
+        [
+            super::first_drawn::frames(),
+            n(&c.draws),
+            n(&c.dispatches),
+            slots,
+            showed,
+            blocks,
+            self.programs.pipelines.made_so_far(),
+            n(&t.made),
+            n(&t.released),
+            n(&self.space.counts.backed),
+            n(&self.space.counts.given_back),
+            n(&rays.built) + n(&rays.updated),
+        ]
     }
 
     /// The engine ended a frame. What is given back by the number of frames goes on if it counts ([`super::ends`]).
@@ -567,6 +608,7 @@ impl Renderer {
         rr::frame();
         // (Whether it counts or not. A card that is lost before two more frames end does not come here: `hits::told` is for its report.)
         self.hits.frame();
+        self.unusual.lock().unwrap_or_else(|e| e.into_inner()).frame(Instant::now(), || self.totals());
         // (This too: what comes for a loading screen is to be seen, though a list stays open behind it. It looks for itself which heap lists have.)
         self.views.turn_heaps();
         if !self.ends.frame(Instant::now(), |when| self.lists.through(when)) {

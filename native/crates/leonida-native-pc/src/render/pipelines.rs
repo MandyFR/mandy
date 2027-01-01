@@ -640,6 +640,11 @@ impl Pipelines {
         self.shared.ask(of, quad, AHEAD, true)
     }
 
+    /// How many were made so far. (No lock: the report on a lost card asks.)
+    pub(crate) fn made_so_far(&self) -> u64 {
+        self.shared.made.load(Ordering::Relaxed)
+    }
+
     pub fn stats(&self) -> Stats {
         let s = &*self.shared;
         let [made, failed, asked, micros, longest] = [&s.made, &s.failed, &s.asked, &s.micros, &s.longest_micros].map(|n| n.load(Ordering::Acquire));

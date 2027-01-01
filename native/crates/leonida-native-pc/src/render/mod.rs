@@ -183,6 +183,7 @@ mod tokens;
 mod trial;
 mod unbuilt;
 mod unused;
+mod unusual;
 mod usual;
 mod tick;
 mod turns;
