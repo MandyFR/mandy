@@ -37,6 +37,10 @@
 //! where it lies: -27 to -48 %. (Pairs with the last three ran packed, [`super::packed`], and are usual ones with these.) What is written is within a step of a 16-bit number of the
 //! pack's own, in whole and in split quads (`front own` of a recipe hands them their values). Two more with holes (3847458f, ee8a4445) stay as they are: they leave at a
 //! hole, and what stands beside it depends on values of pixels that are gone.
+//! The paint of cars (b3d05023, 345dcf88, 81f23cdc with detail maps; 3bdb7917, 687c4d95, 166fb96b, 0d28ae16, 8866d7d1, 7333603e without) asks once what
+//! kind of surface a pixel is, and not for each kind in turn: -35 %, with the same words as the pack's own in all six targets. (These pairs ran packed too.)
+//! One light without a shadow (c94c4c7b) goes by its reach before it reads the surface: -23 % where it reaches every pixel, -64 % where it reaches some. What it
+//! writes is as far from the pack's own as a pack made without fast floats.
 //! A sixth (940c2635, the light from the probes for what light goes through) has the values of the game's own arithmetic too, for 7 to 12 % less where
 //! surfaces are large and nothing less where every pixel is another one.
 //! A seventh (34fb51b8, the light that bounces) is the pack's own source as it is now, for packs made before it: it reads the light round a point four
@@ -51,7 +55,7 @@
 //! packed and what is handed on weighs most: 3 to 37 % and 19 to 24 % less than the pack's packed form, with the same values bit for bit.
 //! The shadows of the foliage with bones (9b330a4c, and ff2afa5e, whose leaves flutter) share the wind in the same way: 45 to 51 % less than the pack's where there is
 //! wind, a third less with sixteen things to a group, 3 to 10 % less without wind.
-//! Of 34 more of the game's programs the pack's code is, word for word, that of one of these, and so is what they bind: ours runs in their place too.
+//! Of 41 more of the game's programs the pack's code is, word for word, that of one of these, and so is what they bind: ours runs in their place too.
 //! With other cards they are off until they were looked at there. `LEONIDA_NATIVE_SHORTER=0` turns them off, `=1` on, `=<hash>[,...]` all but those named.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
