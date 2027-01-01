@@ -34,6 +34,7 @@ pub(super) unsafe fn record(
         size,
         format,
         render: said.vectors_size,
+        depth_size: said.render,
         vectors_scale: said.vectors_scale.map(|v| if v == 0.0 { 1.0 } else { v }),
         planes: said.planes,
         depth_inverted: said.inverted,

@@ -4166,7 +4166,8 @@ pub(crate) fn present(
     let wanted = Made {
         generator,
         picture,
-        render: inputs.render,
+        // (MVFG goes by the texels of the motion vectors, which may be at the output's size.)
+        render: if generator == Generator::Mvfg { inputs.vectors_size } else { inputs.render },
         flags: match generator {
             Generator::Dlss | Generator::Mvfg => 0,
             Generator::Fsr | Generator::Ditto => {
@@ -4376,6 +4377,7 @@ pub(crate) fn present(
                             size,
                             format,
                             render: inputs.vectors_size,
+                            depth_size: inputs.render,
                             vectors_scale: inputs.vectors_scale,
                             planes: inputs.planes,
                             depth_inverted: inputs.depth_inverted,
