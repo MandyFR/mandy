@@ -168,6 +168,8 @@ pub(super) struct Menu {
     values: Option<std::collections::BTreeMap<String, String>>,
     /// The file could not be written last: `values` has what it lacks.
     unwritten: bool,
+    /// The options changed here that `settings.ini` does not have yet, by their place in the state's options.
+    pending: std::collections::BTreeMap<usize, Pick>,
     /// Where the cursor is.
     pub(super) look: super::look::Place,
     /// NVIDIA's shader heap, which Windows asks the player about.
@@ -887,13 +889,32 @@ pub(super) fn change_all(s: &mut State, to: &[(usize, Pick)]) {
         }
         changed.push((o, to, opt.text(opt.wanted)));
         opt.wanted = to;
-        let text = to.map_or("default", |i| opt.def.choices[i].text);
-        s.file.set(opt.def.key, text, opt.def.page);
+        s.menu.pending.insert(o, to);
     }
     if changed.is_empty() {
         return;
     }
-    let saved = match save(&s.path, &s.file.text()) {
+    // The file is read just before it is written: the launcher and the player write it too, with the game open. Only
+    // what was changed here goes in, and waits while the file cannot be read or written.
+    let read = match super::read_text(&s.path) {
+        Ok(text) => {
+            s.file = super::file::File::parse(&text);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    };
+    let written = read.and_then(|()| {
+        for (&o, &to) in &s.menu.pending {
+            let def = s.opts[o].def;
+            s.file.set(def.key, to.map_or("default", |i| def.choices[i].text), def.page);
+        }
+        save(&s.path, &s.file.text())
+    });
+    if written.is_ok() {
+        s.menu.pending.clear();
+    }
+    let saved = match written {
         Ok(()) => format!("written to {}", s.path.display()),
         Err(e) => format!("not written to {} ({e})", s.path.display()),
     };

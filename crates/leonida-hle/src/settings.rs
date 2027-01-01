@@ -3115,6 +3115,75 @@ mod tests {
         assert_eq!(kept, text.replace("gamma = 18", "gamma = 20"));
     }
 
+    /// A state on `settings.ini` in a scratch folder of its own, and that folder.
+    fn state_on_disk(name: &str) -> (State, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("leonida-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = state_of(options_with(&[("gamma", "18"), ("reflection_quality", "low")]));
+        s.path = dir.join("settings.ini");
+        (s, dir)
+    }
+
+    const AT_START: &str = "[picture]\ngamma = 18\n\n[untested]\nreflection_quality = low\n";
+    const OUTSIDE: &str =
+        "; mine\n[picture]\ngamma = 18\nmotion_blur = off ; launcher\n\n[untested]\nreflection_quality = low\n";
+
+    fn gamma_to_20(s: &mut State) {
+        let gamma = at(&s.opts, "gamma");
+        let other = parse(s.opts[gamma].def, "20").expect("a gamma");
+        menu::change(s, gamma, other);
+    }
+
+    /// What the launcher or the player writes while the game is open stays: a change in the menu reads the file first.
+    #[test]
+    fn a_change_keeps_what_was_written_to_the_file_meanwhile() {
+        let (mut s, dir) = state_on_disk("outside");
+        s.file = file::File::parse(AT_START);
+        std::fs::write(&s.path, OUTSIDE).expect("written");
+        gamma_to_20(&mut s);
+        let kept = std::fs::read_to_string(&s.path).expect("written");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(kept, OUTSIDE.replace("gamma = 18", "gamma = 20"));
+    }
+
+    /// A change that could not be written goes in with the next one, on the file as it is by then.
+    #[test]
+    fn a_failed_write_keeps_the_change_and_what_was_written_since() {
+        let (mut s, dir) = state_on_disk("unwritten");
+        std::fs::write(&s.path, AT_START).expect("written");
+        // A folder where the new file would be written.
+        let new = s.path.with_extension("ini.new");
+        std::fs::create_dir(&new).expect("a folder");
+        gamma_to_20(&mut s);
+        assert_eq!(std::fs::read_to_string(&s.path).expect("read"), AT_START);
+        std::fs::write(&s.path, OUTSIDE).expect("written");
+        std::fs::remove_dir(&new).expect("removed");
+        let reflections = at(&s.opts, "reflection_quality");
+        menu::change(&mut s, reflections, None);
+        let kept = std::fs::read_to_string(&s.path).expect("written");
+        let _ = std::fs::remove_dir_all(&dir);
+        let want = OUTSIDE.replace("gamma = 18", "gamma = 20");
+        assert_eq!(kept, want.replace("reflection_quality = low", "reflection_quality = default"));
+    }
+
+    /// A file that cannot be read (here: a folder in its place) is not written; the change goes in once it can be.
+    #[test]
+    fn a_failed_read_keeps_the_change_for_the_next_write() {
+        let (mut s, dir) = state_on_disk("unread");
+        std::fs::create_dir(&s.path).expect("a folder in the file's place");
+        gamma_to_20(&mut s);
+        assert!(!s.path.with_extension("ini.new").exists(), "no write is tried");
+        std::fs::remove_dir(&s.path).expect("removed");
+        std::fs::write(&s.path, OUTSIDE).expect("written");
+        let reflections = at(&s.opts, "reflection_quality");
+        menu::change(&mut s, reflections, None);
+        let kept = std::fs::read_to_string(&s.path).expect("written");
+        let _ = std::fs::remove_dir_all(&dir);
+        let want = OUTSIDE.replace("gamma = 18", "gamma = 20");
+        assert_eq!(kept, want.replace("reflection_quality = low", "reflection_quality = default"));
+    }
+
     #[test]
     fn gi_ultra_stays_clamped_at_high_unless_opted_in() {
         use super::{Free, clamp_ultra_setting};
