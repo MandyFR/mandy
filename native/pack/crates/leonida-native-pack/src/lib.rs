@@ -156,14 +156,17 @@ const STOPPED: [u64; 7] = [
 /// lanes at a time. In the usual form 32 threads go round the program four times, and each round waits for its own reads; with four lanes in a
 /// thread the reads of all go out together, and what the lanes compute alike is computed once. A program with much behind branches, or that needs more
 /// registers then than there are, loses by it: so only those are here that were quicker with all the made-up inputs they were timed with
-/// (`render/mesh_forms.rs` of `leonida-native-pc`; docs/PC_RENDER.md, "Several lanes in a thread").
-const LANES: [(u64, u32); 25] = [
+/// (`render/mesh_forms.rs` of `leonida-native-pc`; docs/PC_RENDER.md, "Several lanes in a thread"). Four are here for what was
+/// gained in the game with them: `89a6`, `a6a6`, `adc5` and `df4b` draw much of a street, and the pass they stand in took 2.9 ms in place of 3.1 on that card
+/// (four lanes: 3.1).
+const LANES: [(u64, u32); 29] = [
     (0x351e_6df7_2de6_b425, 2), (0x3839_9c46_0697_b9ae, 2), (0x3c06_7b19_9b10_fea2, 2), (0x4f23_fd8d_9948_2703, 2),
     (0x53a2_a19c_f91c_6088, 2), (0x5b8b_7845_4467_9a76, 4), (0x5cbc_ffe7_dfa1_8da4, 2), (0x6937_838f_6f0a_9992, 2),
-    (0x8321_0228_2628_1144, 2), (0x84f2_6a52_a0d1_6172, 4), (0x8827_97cb_b499_9358, 2), (0x9417_2d16_747e_d84e, 2),
-    (0x9735_6b4f_cf9f_bb3f, 2), (0x9c7a_8b08_e9fa_748a, 2), (0xa4fc_ba22_59cd_aae0, 2), (0xadb3_ace5_98f9_5ee2, 4),
-    (0xb7a8_1f5b_96f4_ca93, 2), (0xbb25_605b_faf6_2070, 2), (0xc9de_e8dc_4ad0_7dd4, 2), (0xd27a_28b2_a81e_6227, 2),
-    (0xd463_2447_5c33_409b, 2), (0xda22_b2ad_fd4f_76d3, 2), (0xea2e_adde_5509_0b27, 2), (0xecfe_2f83_17bd_a619, 2),
+    (0x8321_0228_2628_1144, 2), (0x84f2_6a52_a0d1_6172, 4), (0x8827_97cb_b499_9358, 2), (0x89a6_2261_7919_c92a, 2),
+    (0x9417_2d16_747e_d84e, 2), (0x9735_6b4f_cf9f_bb3f, 2), (0x9c7a_8b08_e9fa_748a, 2), (0xa4fc_ba22_59cd_aae0, 2),
+    (0xa6a6_702e_5c2a_8ba9, 2), (0xadb3_ace5_98f9_5ee2, 4), (0xadc5_c689_b055_2cc2, 2), (0xb7a8_1f5b_96f4_ca93, 2),
+    (0xbb25_605b_faf6_2070, 2), (0xc9de_e8dc_4ad0_7dd4, 2), (0xd27a_28b2_a81e_6227, 2), (0xd463_2447_5c33_409b, 2),
+    (0xda22_b2ad_fd4f_76d3, 2), (0xdf4b_2c77_98c1_4c90, 2), (0xea2e_adde_5509_0b27, 2), (0xecfe_2f83_17bd_a619, 2),
     (0xf841_ad74_ec6e_7367, 2),
 ];
 

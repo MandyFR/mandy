@@ -426,7 +426,7 @@ The classic renderer has the same as `LEONIDA_HALF_PAIRS`; `docs/design.md` has 
 
 NVIDIA's cards run a mesh group 32 lanes at a time. In the pack a group of 128 threads is one of 32 that go round the whole program four times, one round behind
 the other, each waiting for its own reads. On NVIDIA's cards under Windows (`LEONIDA_NATIVE_SHADER_LANES=0`: not) `leonida-native` makes a file beside the pack
-within seconds, `render.woven.pack` (`make-pack --woven`): 25 mesh programs whose threads take two or four of those lanes side by side (`emit/bitcode/weave.rs`). Their reads go
+within seconds, `render.woven.pack` (`make-pack --woven`): 29 mesh programs whose threads take two or four of those lanes side by side (`emit/bitcode/weave.rs`). Their reads go
 out together, and what the lanes compute alike is computed once. (NVIDIA's own advice is a group of 32 threads that loop over the vertices, with the loop unrolled
 so that the reads overlap. Direct3D ties no thread to an output: which thread writes a vertex makes no difference.) The pack is not touched.
 
@@ -437,8 +437,13 @@ forms (`LEONIDA_NATIVE_HALF_PAIRS`) are made this way too with both switches on.
 Whether a program gains depends on what it does: one with much behind branches, or with loops whose length its data says, can take three times as long with four
 lanes. So the list (`LANES` in `leonida-native-pack`) has those alone that were quicker with each of four kinds of made-up inputs on an RTX 4070 Laptop, in two runs, both forms
 and the usual one by turns: three measurements in four below 0.99 of the usual form's time (`render/mesh_forms.rs`, run by hand). There they take 11 to 48 % less
-time, 21 % in the middle; the usual form against itself was within 2 %. 161 programs were looked at, those a frame spends most on among them. **It has
-not been measured in the game yet**, whose data is other data; the time of a program that is not the card's limit just then is not saved. So it is off by itself.
+time, 21 % in the middle; the usual form against itself was within 2 %. 161 programs were looked at, those a frame spends most on among them.
+
+In the game, whose data is other data, four more gain by it: `adc5c689b0552cc2`, `89a622617919c92a`, `a6a6702e5c2a8ba9` and `df4b2c7798c14c90`, which draw much of a
+street. By day, at 1440p with DLSS Quality and rays on an RTX 4070 Laptop, the pass they stand in (three targets and the depth) took 2.89 and 2.92 ms with two lanes, 3.08
+with four, and 3.13 to 3.16 in four runs with one. The time of a program that is not the card's limit just then is not saved: with two lanes for six of the dearest of
+the pass with six targets, that one took as long as before. It is on by itself. `LEONIDA_NATIVE_PACK_LANES=<hash>:<lanes>,...` has the file made with others, to
+measure with.
 
 The pipelines of these programs (some 190 of the 99,323 in the list) have another name, so they are compiled once more; the usual ones stay on the disk: `=0` has them back at once.
 
