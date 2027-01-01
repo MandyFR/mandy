@@ -111,6 +111,15 @@ fn is_modifier(vk: u8) -> bool {
     matches!(vk, 0x10..=0x12 | 0xA0..=0xA5)
 }
 
+/// The modifier to keep of the keys down, `before` the one kept so far. AltGr is a Ctrl with the right Alt: the Alt is
+/// the key, and stays it while the two are let go one after the other.
+fn held_modifier(raw_vks: &[u8], before: Option<u8>) -> Option<u8> {
+    let ctrl = |vk: u8| matches!(vk, 0x11 | 0xA2);
+    let found = raw_vks.iter().copied().find(|&vk| is_modifier(vk))?;
+    let alt_gr = raw_vks.contains(&0xA5) && raw_vks.iter().any(|&vk| ctrl(vk));
+    Some(if alt_gr || before == Some(0xA5) && ctrl(found) { 0xA5 } else { found })
+}
+
 impl Rebind {
     /// The key among the `button` of the mouse just pressed and the keys down: a button, an ordinary key, or Shift, Ctrl
     /// or Alt alone once let go (held, it can be the start of Alt+Tab). The Windows keys are the system's.
@@ -611,7 +620,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             stop(s);
             bind(s, rb.control, vk);
             show(s);
-        } else if let Some(vk) = raw_vks.iter().copied().find(|&vk| is_modifier(vk)) {
+        } else if let Some(vk) = held_modifier(raw_vks, rb.modifier) {
             rb.modifier = Some(vk);
             s.menu.rebind = Some(rb);
         }
@@ -1200,6 +1209,10 @@ mod dialog_cap_tests {
         assert_eq!(rb.key(None, &[0xA0, 0x5B], at(600)), None, "Shift while it is held, and the system's key");
         rb.modifier = Some(0xA0);
         assert_eq!((rb.key(None, &[0xA0], at(600)), rb.key(None, &[], at(600))), (None, Some(0xA0)));
+        // AltGr is the right Alt, whichever of its two keys is let go first.
+        assert_eq!(held_modifier(&[0xA2, 0xA5], None), Some(0xA5));
+        assert_eq!(held_modifier(&[0xA2], Some(0xA5)), Some(0xA5));
+        assert_eq!(held_modifier(&[0xA2], None), Some(0xA2));
     }
 
     /// While Windows asks the player for the shader heap (as long as they like, its window perhaps behind the game's), the
