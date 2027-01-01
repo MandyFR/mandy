@@ -580,7 +580,15 @@ fn pipeline_on(
     removed_reason: impl Fn() -> windows::core::Result<()>,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    let create = |blob: Option<&[u8]>| create(blob).map_err(|e| super::blobs::creation_failure(e, &removed_reason));
+    let create = |blob: Option<&[u8]>| {
+        let once = || create(blob).map_err(|e| super::blobs::creation_failure(e, &removed_reason));
+        // A blob refused for memory is not asked again: the making without it follows, and that one is.
+        if blob.is_some() {
+            return once();
+        }
+        use super::blobs::{SHORTAGE_RETRIES, again_if_short, pause_for_memory};
+        again_if_short(&SHORTAGE_RETRIES, &removed_reason, pause_for_memory, once)
+    };
     if naming() {
         // Named only ([`name_only`]), or passed over ([`unless_kept`]): nothing is asked of the driver.
         return Err(windows::Win32::Foundation::E_ABORT.into());
