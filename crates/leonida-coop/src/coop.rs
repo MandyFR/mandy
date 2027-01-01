@@ -1746,6 +1746,8 @@ struct RaceRuntime {
     last_progress_tx_ms: u64,
     peer_progress: Vec<RacePeerProgress>,
     standings: Vec<RaceStanding>,
+    /// Leonida: the last race word taken: who said it, its number among their party packets, when it came.
+    said: Option<(u32, u16, u64)>,
 }
 
 #[derive(Default)]
@@ -2116,6 +2118,7 @@ impl CoopRuntime {
                 last_progress_tx_ms: 0,
                 peer_progress: Vec::new(),
                 standings: Vec::new(),
+                said: None,
             },
             tag: TagRuntime {
                 active: false,
@@ -9508,7 +9511,10 @@ pub fn start_street_race(start_pos: [f32; 3], finish_pos: [f32; 3]) -> bool {
         last_progress_tx_ms: 0,
         peer_progress: Vec::new(),
         standings: Vec::new(),
+        said: None,
     };
+    // (Of the race before: its 15 s would end this one at once.)
+    rt.race_first_finish_ms = 0;
     rt.party_seq = rt.party_seq.wrapping_add(1);
     let pkt = PartySyncPacket {
         peer_id: rt.local_peer_id,
@@ -9569,6 +9575,22 @@ pub fn stop_street_race() -> bool {
     update_party_hud_flag_locked(&rt);
     let _ = send_raw_to_all_locked(&rt, &pkt.encode());
     true
+}
+
+/// Leonida: what a new arrival is told of the race. One back from a silence may still show a race
+/// that has ended since, so "none now" is said too, once there has been one.
+fn race_told_to_an_arrival(phase: u8, race_id: u32) -> Option<u8> {
+    let under_way = phase == RACE_PHASE_COUNTDOWN || phase == RACE_PHASE_LIVE;
+    (race_id != 0).then_some(if under_way { phase } else { RACE_PHASE_IDLE })
+}
+
+/// Leonida: whether a race word was said before the one taken last, by the same player. Their party packets are
+/// counted up whatever race they are of, and another player's count is never taken over (the race's number is). Past
+/// [`STATE_LIVES_MS`] nothing older is still said again, and the count may have gone round.
+fn race_word_is_stale(said: Option<(u32, u16, u64)>, from: u32, seq: u16, now_ms: u64) -> bool {
+    said.is_some_and(|(who, last, at_ms)| {
+        who == from && (seq.wrapping_sub(last) as i16) < 0 && now_ms.saturating_sub(at_ms) <= u64::from(STATE_LIVES_MS)
+    })
 }
 
 /// Party Mode 3: Starts Car Sumo / Infected Tag (`[IT]` crown, `5.5 m` bump transfer, countdown timer)!
@@ -20391,6 +20413,14 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         countdown_ms,
                         race_id,
                     } => {
+                        // Leonida: come late, it is not to undo what was said since. Not on a dedicated server, which
+                        // may give one who comes back the same id, and their count begins again.
+                        if !rt.is_dedicated_server
+                            && race_word_is_stale(rt.race.said, party_pkt.peer_id, party_pkt.seq, now_ms)
+                        {
+                            continue;
+                        }
+                        rt.race.said = Some((party_pkt.peer_id, party_pkt.seq, now_ms));
                         let prev_phase = rt.race.phase;
                         let prev_race_id = rt.race.race_id;
                         rt.race.phase = phase;
@@ -20425,13 +20455,23 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                 rt.race_first_finish_ms = 0;
                                 rt.race.peer_progress.clear();
                                 rt.race.standings.clear();
+                                // Leonida: not run: timed from here, this player would "win" it.
+                                rt.race.phase = RACE_PHASE_IDLE;
+                                actions.toasts.push((
+                                    "Street Race".to_owned(),
+                                    "A race is under way: you are in the next one.".to_owned(),
+                                ));
                             }
                         } else if phase == RACE_PHASE_IDLE {
                             rt.race_first_finish_ms = 0;
                             rt.race.peer_progress.clear();
                             rt.race.standings.clear();
                         } else if phase == RACE_PHASE_FINISHED {
-                            rt.race.finish_banner_until_ms = now_ms + 6_000;
+                            if prev_phase == RACE_PHASE_IDLE {
+                                rt.race.phase = RACE_PHASE_IDLE; // Leonida: no race shown, none to end.
+                            } else {
+                                rt.race.finish_banner_until_ms = now_ms + 6_000;
+                            }
                         }
                         update_party_hud_flag_locked(&rt);
                     }
@@ -20949,7 +20989,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         let _ = send_raw_to_peer_locked(&rt, tpid, taddr, &env_bytes);
                     }
                 }
-                if rt.race.phase == RACE_PHASE_COUNTDOWN || rt.race.phase == RACE_PHASE_LIVE {
+                if let Some(phase) = race_told_to_an_arrival(rt.race.phase, rt.race.race_id) {
                     let rem_cd = rt.race.countdown_end_ms.saturating_sub(now_ms).min(30_000) as u16;
                     rt.party_seq = rt.party_seq.wrapping_add(1);
                     let race_bytes = PartySyncPacket {
@@ -20957,7 +20997,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                         seq: rt.party_seq,
                         flags: 0,
                         msg: PartySyncMsg::RaceControl {
-                            phase: rt.race.phase,
+                            phase,
                             start_pos: rt.race.start_pos,
                             finish_pos: rt.race.finish_pos,
                             countdown_ms: rem_cd,
@@ -20966,7 +21006,11 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                     }
                     .encode();
                     for &(tpid, taddr) in &late_join_party_targets {
-                        let _ = send_raw_to_peer_locked(&rt, tpid, taddr, &race_bytes);
+                        // Leonida: "none now" goes until it is there, where the session can do that. Not a
+                        // countdown: one said again late would start its clock late.
+                        if phase != RACE_PHASE_IDLE || say_surely_to(&rt, Some(tpid), &race_bytes).is_none() {
+                            let _ = send_raw_to_peer_locked(&rt, tpid, taddr, &race_bytes);
+                        }
                     }
                 }
                 if rt.tag.active && rt.tag.round_end_ms > now_ms {
@@ -31635,6 +31679,16 @@ mod tests {
             );
         }
 
+        // The next race of the session is not ended by the 15 s of the one before.
+        assert!(start_street_race([0.0; 3], [200.0, 0.0, 5.0]));
+        {
+            let mut rt = COOP_RUNTIME.lock().unwrap();
+            assert_eq!(rt.race_first_finish_ms, 0);
+            rt.race.countdown_end_ms = coop_now_ms();
+        }
+        let _ = tick_network_and_peers(&LocalCoopFrame::default());
+        assert_eq!(COOP_RUNTIME.lock().unwrap().race.phase, RACE_PHASE_LIVE);
+
         // P1-12: reset_runtime_session_fields zeroes room_pass_hash64 cleanly!
         let _ = leave_lobby();
         assert_eq!(COOP_RUNTIME.lock().unwrap().room_pass_hash64, 0);
@@ -31712,11 +31766,37 @@ mod tests {
             COOP_RUNTIME.lock().unwrap().race.race_start_ms > 0,
             "P1-9: late-joining RACE_PHASE_LIVE must initialize race_start_ms"
         );
+        // Leonida: and it is not run by the one who came late.
+        assert_eq!(COOP_RUNTIME.lock().unwrap().race.phase, RACE_PHASE_IDLE);
         assert_eq!(
             a_guest.party_spooner_batches.len(),
             1,
             "P1-9: duplicate Spooner chunk (batch_id=77, chunk_index=0) must be deduplicated"
         );
+        // Leonida: the countdown and the end of race 9, come after the countdown of race 10, change nothing.
+        for (seq, phase, race_id) in
+            [(14, RACE_PHASE_COUNTDOWN, 10), (12, RACE_PHASE_COUNTDOWN, 9), (13, RACE_PHASE_IDLE, 9)]
+        {
+            let word = PartySyncPacket {
+                peer_id: 0xAAAA_0001,
+                seq,
+                flags: 0,
+                msg: PartySyncMsg::RaceControl {
+                    phase,
+                    start_pos: [0.0; 3],
+                    finish_pos: [500.0, 0.0, 5.0],
+                    countdown_ms: 3_000,
+                    race_id,
+                },
+            };
+            fake_host.send_to(&word.encode(), c_sa).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(15));
+        let _ = tick_network_and_peers(&LocalCoopFrame::default());
+        {
+            let rt = COOP_RUNTIME.lock().unwrap();
+            assert_eq!((rt.race.phase, rt.race.race_id), (RACE_PHASE_COUNTDOWN, 10));
+        }
 
         let _ = leave_lobby();
         set_local_ped_appearance_flags(0);
@@ -32122,5 +32202,73 @@ mod tests {
         set_session_mode(CoopSessionMode::SharedWorld);
         let _ = drain_pending_despawns();
         let _ = drain_async_toasts();
+    }
+}
+
+#[cfg(test)]
+mod leonida_race_arrival_tests {
+    use super::*;
+
+    #[test]
+    fn an_arrival_hears_that_a_race_is_over_too() {
+        assert_eq!(race_told_to_an_arrival(RACE_PHASE_IDLE, 0), None);
+        assert_eq!(race_told_to_an_arrival(RACE_PHASE_LIVE, 3), Some(RACE_PHASE_LIVE));
+        assert_eq!(race_told_to_an_arrival(RACE_PHASE_IDLE, 3), Some(RACE_PHASE_IDLE));
+        assert_eq!(race_told_to_an_arrival(RACE_PHASE_FINISHED, 3), Some(RACE_PHASE_IDLE));
+    }
+
+    #[test]
+    fn only_an_older_word_of_the_same_player_is_stale() {
+        let said = Some((7, 500, 1_000));
+        // The countdown of the race before, come late.
+        assert!(race_word_is_stale(said, 7, 499, 2_000));
+        // What they say since, and the same packet twice.
+        assert!(!race_word_is_stale(said, 7, 501, 2_000));
+        assert!(!race_word_is_stale(said, 7, 500, 2_000));
+        // A new host, whose countdown was missed and whose race has a low number: its end is taken.
+        assert!(!race_word_is_stale(said, 8, 1, 2_000));
+        // The count goes round.
+        assert!(!race_word_is_stale(Some((7, u16::MAX, 1_000)), 7, 2, 2_000));
+        assert!(race_word_is_stale(Some((7, 2, 1_000)), 7, u16::MAX, 2_000));
+        // Long after, and before any word.
+        assert!(!race_word_is_stale(said, 7, 499, 1_001 + u64::from(STATE_LIVES_MS)));
+        assert!(!race_word_is_stale(None, 7, 499, 2_000));
+    }
+
+    /// On the sure way, a word left out here is still answered for, and it is one that a later word replaced.
+    #[test]
+    fn a_stale_word_on_the_sure_way_is_answered_for() {
+        let word = |seq, phase| {
+            PartySyncPacket {
+                peer_id: 1,
+                seq,
+                flags: 0,
+                msg: PartySyncMsg::RaceControl {
+                    phase,
+                    start_pos: [0.0; 3],
+                    finish_pos: [0.0; 3],
+                    countdown_ms: 0,
+                    race_id: 9,
+                },
+            }
+            .encode()
+        };
+        let (mut host, mut guest) = (Sure::default(), Sure::default());
+        let older = host.say((1, 2), &word(7, RACE_PHASE_COUNTDOWN), 0, STATE_LIVES_MS).unwrap();
+        let newer = host.say((1, 2), &word(8, RACE_PHASE_IDLE), 0, STATE_LIVES_MS).unwrap();
+        let (mut said, mut taken) = (None, Vec::new());
+        for bytes in [newer, older] {
+            let inside = guest.hear(SurePacket::decode(&bytes).unwrap()).unwrap();
+            let Some(MycpPacket::PartySync(p)) = MycpPacket::decode(&inside) else { panic!("a party packet") };
+            if !race_word_is_stale(said, p.peer_id, p.seq, 0) {
+                said = Some((p.peer_id, p.seq, 0));
+                taken.push(p.seq);
+            }
+        }
+        assert_eq!(taken, [8]);
+        for answer in guest.due((2, 1), 1, 20) {
+            host.hear(SurePacket::decode(&answer).unwrap());
+        }
+        assert_eq!(host.waits(), 0);
     }
 }
