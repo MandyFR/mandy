@@ -456,6 +456,13 @@ pub(crate) fn lean_parts() -> u32 {
     parts & keep | on
 }
 
+/// `LEONIDA_NATIVE_SHADER_QUADS_IN_TWO` (on; `0` off, [`on_by_default`]): a pixel that asks its quad whether one of the four is still alive behind a kill does
+/// so in two steps, across and then down, and not by reading all four (`lower.rs`, `Lower::quad_live`). In [`crate::SWITCHES`].
+fn quads_in_two() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_QUADS_IN_TWO").ok().as_deref()))
+}
+
 /// An AMD card programs are made for with the care its driver wants ([`set_radeon`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Radeon {
