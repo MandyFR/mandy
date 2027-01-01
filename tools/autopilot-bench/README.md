@@ -17,6 +17,9 @@ the laps and ends the title. `bench-out\<date>\report.txt` then has:
   preparation time, the presents' 95th and 99th percentiles and the longest present;
 - the errors and device losses in the log, and the LEONIDA_* variables of the run (no paths).
 
+The bench does not start while a leonida.exe of the same path runs, and after `max_minutes` it stops only what began with
+the run. Do not start that same leonida.exe yourself meanwhile: it would be taken for the run's.
+
 Compare runs on the same save, settings and laps. Keep the first run after a build or a cache wipe apart: it
 creates the pipelines.
 

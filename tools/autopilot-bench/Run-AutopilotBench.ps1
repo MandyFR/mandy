@@ -41,6 +41,11 @@ if (-not $leonida) {
 }
 $out = if ($cfg['out']) { $cfg['out'] } else { Join-Path $PSScriptRoot 'bench-out' }
 
+# The leonidas of that path. One that is there before the bench is somebody's, and the bench could not tell it from its own.
+function Running { Get-Process leonida -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq (Resolve-Path $leonida).Path } }
+$there = @(Running)
+if ($there.Count) { throw "$leonida is already running (process $($there.Id -join ', ')): end it first, the bench leaves it alone" }
+
 # Where a folder really is, by whatever name it is asked for (a junction, a link, `..`, a short name): the part of it
 # that is there as Windows has it, and the rest.
 if (-not ('Bench.Files' -as [type])) {
@@ -158,13 +163,20 @@ try {
 } finally {
     foreach ($name in $before.Keys) { Set-Env $name $before[$name] }
 }
-# leonida starts itself again once: the run lasts as long as a leonida of that path does.
-function Running { Get-Process leonida -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq (Resolve-Path $leonida).Path } }
+# leonida starts itself again once: the run lasts as long as a leonida of that path does that began with it or after.
+# (The one started here by its number: Windows' clock for a start can be some milliseconds behind.)
+function Ours { Running | Where-Object { $_.Id -eq $p.Id -or $_.StartTime -ge $started } }
 Start-Sleep 5
 $report = Join-Path $modDir 'benchmark-report.txt'
 $limit = if ([int]$cfg['max_minutes'] -gt 0) { [int]$cfg['max_minutes'] } else { 30 }
-while ((Running) -and ((Get-Date) - $started).TotalMinutes -lt $limit) { Start-Sleep 5 }
-if (Running) { "stopped after $limit min"; Running | Stop-Process -Force }
+while ((Ours) -and ((Get-Date) - $started).TotalMinutes -lt $limit) { Start-Sleep 5 }
+$left = @(Ours)
+if ($left.Count) {
+    "stopped after $limit min"
+    $left | Stop-Process -Force
+    # (Gone before the next run of an ABBA looks.)
+    $left | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
+}
 
 # The report: the renderer's 5 s windows between the mod's first and last benchmark lines.
 $clean = Get-Content $log, "$log.out" -ErrorAction SilentlyContinue | ForEach-Object { $_ -replace "$([char]27)\[[0-9;]*m", '' }

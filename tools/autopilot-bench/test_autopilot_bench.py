@@ -91,7 +91,8 @@ class Run:
         if data and marked:
             (self.at / data).mkdir(parents=True, exist_ok=True)
             (self.at / data / "bench-folder.txt").touch()
-        ini = f"game = {self.at / 'game.exe'}\nleonida = {self.at / 'leonida.cmd'}\nout = {self.out}\nlaps = 1\nvehicle = sultan\nexit = true\nmax_minutes = 1\n"
+        leonida = self.at / ("leonida.exe" if (self.at / "leonida.exe").exists() else "leonida.cmd")
+        ini = f"game = {self.at / 'game.exe'}\nleonida = {leonida}\nout = {self.out}\nlaps = 1\nvehicle = sultan\nexit = true\nmax_minutes = 1\n"
         (self.at / "bench.ini").write_text(ini, encoding="utf-8")
         own = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
         command = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(HERE / script), "-Ini", str(self.at / "bench.ini"), *(word.replace("$at", str(self.at)) for word in args)]
@@ -100,7 +101,7 @@ class Run:
         if shell:
             # In a shell that goes on afterwards, whatever becomes of the script. ($0: the script with its words.)
             asked = " ".join(word if word.startswith("-") else f"'{word}'" for word in command[5:])
-            command = [*command[:4], "-Command", shell.replace("$0", f"try {{ & {asked} }} catch {{ \"$_\" }}")]
+            command = [*command[:4], "-Command", shell.replace("$at", str(self.at)).replace("$0", f"try {{ & {asked} }} catch {{ \"$_\" }}")]
         # (The folders of this PC's player are none of a test's business: it has a player of its own.)
         own |= {"APPDATA": str(self.at / "roaming"), "LOCALAPPDATA": str(self.at / "local")}
         own |= {} if data is None else {"LEONIDA_DATA_DIR": str(self.at / data)}
@@ -142,6 +143,28 @@ def linked(at: Path):
     subprocess.run(["cmd", "/c", "mklink", "/J", str(at / "link"), str(at / "mine")], check=True, capture_output=True)
 
 
+def stand_in(at: Path):
+    """A leonida.exe that only waits, and ends by itself. What it is started with first is the name of its file with its number."""
+    (at / "wait.cs").write_text(
+        "class Wait { static void Main(string[] a) { System.IO.File.WriteAllText(System.IO.Path.Combine(System.AppDomain.CurrentDomain.BaseDirectory, a[0] + \".pid\"), "
+        "System.Diagnostics.Process.GetCurrentProcess().Id.ToString()); System.Threading.Thread.Sleep(90000); } }", encoding="utf-8")
+    csc = Path(os.environ["WINDIR"], "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe")
+    subprocess.run([csc, "/nologo", f"/out:{at / 'leonida.exe'}", str(at / "wait.cs")], check=True, capture_output=True)
+
+
+# A shell where the player starts a leonida.exe of that path (Play), and that says which of the two is there afterwards. It ends what is left of them, and
+# nothing else. Each wait of the script is a second and counts as one minute, so that the bench's limit comes soon.
+PLAYER = """$later = 0
+function Start-Sleep { $global:later += 60; Microsoft.PowerShell.Utility\\Start-Sleep 1 }
+function Get-Date { if ($args) { Microsoft.PowerShell.Utility\\Get-Date @args } else { (Microsoft.PowerShell.Utility\\Get-Date).AddSeconds($later) } }
+function Play { $global:player = Start-Process '$at\\leonida.exe' player -WindowStyle Hidden -PassThru; while (-not (Test-Path '$at\\player.pid')) { [Threading.Thread]::Sleep(50) } }
+WHEN
+$0
+$run = if (Test-Path '$at\\run.pid') { Get-Process -Id (Get-Content '$at\\run.pid') -ErrorAction SilentlyContinue }
+"the player's=[$(-not $player.HasExited)] the bench's=[$(if (Test-Path '$at\\run.pid') { [bool]$run } else { 'never began' })]"
+@($player) + $run | Where-Object { $_ -and -not $_.HasExited } | Stop-Process -Force"""
+
+
 # What the shell had before, and what it has after ($0: the script). A name it did not have is not there, not even empty.
 SHELL = "$env:LEONIDA_MODS = 'my mods'; $0; foreach ($n in 'GAME_ACTIONS', 'MODS', 'NATIVE_LOG_FILE', 'X', 'BENCH_OUT') { \"$n=[$(if (Test-Path env:LEONIDA_$n) { (Get-Item env:LEONIDA_$n).Value } else { 'none' })]\" }"
 AFTER = "GAME_ACTIONS=[none] MODS=[my mods] NATIVE_LOG_FILE=[none] X=[none] BENCH_OUT=[none]"
@@ -174,6 +197,9 @@ CASES = {
     "native shell": lambda: Run(BENCH, "good", shell=SHELL, **NATIVE),
     "native shell no start": lambda: Run(BENCH, "good", shell=SHELL, before=lambda at: (at / "leonida.cmd").rename(at / "gone.cmd"), **NATIVE),
     "abba native shell": lambda: Run(ABBA, "nothing", *ARMS, "-ProofB", SETTING, shell=SHELL, **NATIVE),
+    "player plays": lambda: Run(BENCH, "good", before=stand_in, shell=PLAYER.replace("WHEN", "Play")),
+    # (Between the bench's look and its own start, as it copies the mod.)
+    "player begins": lambda: Run(BENCH, "good", before=stand_in, shell=PLAYER.replace("WHEN", "function Copy-Item { Play; Microsoft.PowerShell.Management\\Copy-Item @args }")),
     "usual no folder": lambda: Run(BENCH, "good", data=None),
     "usual unmarked folder": lambda: Run(BENCH, "good", marked=False),
     "usual": lambda: Run(BENCH, "good", shell=FRENCH),
@@ -282,6 +308,16 @@ class AutopilotBench(unittest.TestCase):
                 self.assertIn(why, run.said)
                 self.assertIn("windows 4", run.text("report.txt"))
         self.assertNotIn("LEONIDA_DATA_DIR", self.runs["usual"].said)
+
+    def test_a_leonida_of_the_player_s_is_never_stopped(self):
+        plays, begins = self.runs["player plays"], self.runs["player begins"]
+        with self.subTest("before the bench: it does not start"):
+            self.assertIn("the player's=[True] the bench's=[never began]", plays.said)
+            self.assertIn("is already running", plays.said)
+            self.assertFalse(plays.out.exists())
+        with self.subTest("before the bench's own: only that one is stopped"):
+            self.assertIn("the player's=[True] the bench's=[False]", begins.said)
+            self.assertIn("stopped after 1 min", begins.said)
 
     def test_a_shell_has_its_variables_back(self):
         for name in ("native shell", "native shell no start", "abba native shell"):
