@@ -131,7 +131,7 @@ fn with_mfg_unlocker_off_at_the_start_dlss_waits_for_the_next_start_not_fsr() {
 
 #[test]
 fn the_menu_says_what_is_made_or_why_not() {
-    let said = |asked, who, wanted, refused| told(&(asked, who, wanted), refused, 0);
+    let said = |asked, who, wanted, refused| told(&(asked, who, wanted), refused, 0, false);
     use leonida_core::i18n::{format, text};
     assert_eq!(said(0, Generator::Fsr, Ok(0), false), text("menu.choice.off"));
     let twice = format("status.fg_mvfg_active", &[&1, &2]);
@@ -145,19 +145,25 @@ fn the_menu_says_what_is_made_or_why_not() {
         assert_eq!(said(1, who, Err(later(who)), false), text("status.taken_next_start"));
         assert_eq!(said(1, who, Err(OWN.into()), false), text("status.fg_needs_upscaler"));
     }
-    // DLSS was named, and FSR makes them.
-    let instead = format("status.fg_instead", &[&"DLSS", &"FSR"]);
-    assert!(instead.contains("DLSS") && instead.contains("FSR") && !instead.contains('{'), "{instead}");
-    for asked in [1, 3] {
-        assert_eq!(told(&(asked, Generator::Fsr, Ok(1)), false, 1), said(asked, Generator::Fsr, Ok(1), false) + " " + &instead);
+    // DLSS was named, and FSR makes them: DLSS cannot here, or it failed in this start.
+    let never = "this card or its driver has none (0xbad00001)";
+    assert!(super::super::dlssg::never(never));
+    let is = [(None, false), (Some(never), false), (Some("8 failures"), false), (None, true), (Some(never), true)].map(|(why, alone)| failed(why, alone));
+    assert_eq!(is, [false, false, true, true, true]);
+    for (gave_up, key) in [(false, "status.fg_instead"), (true, "status.fg_instead_now")] {
+        let instead = format(key, &[&"DLSS", &"FSR"]);
+        assert!(instead.contains("DLSS") && instead.contains("FSR") && !instead.contains('{'), "{instead}");
+        for asked in [1, 3] {
+            assert_eq!(told(&(asked, Generator::Fsr, Ok(1)), false, 1, gave_up), said(asked, Generator::Fsr, Ok(1), false) + " " + &instead);
+        }
+        // Nothing of it where FSR makes none either, where DLSS does it itself, and where FSR was named.
+        for (wanted, refused) in [(Ok(1), true), (Err("no library".into()), false), (Err(OWN.into()), false), (Err(later(Generator::Fsr)), false)] {
+            assert_eq!(told(&(1, Generator::Fsr, wanted.clone()), refused, 1, gave_up), said(1, Generator::Fsr, wanted, refused));
+        }
+        assert_eq!(told(&(0, Generator::Fsr, Ok(0)), false, 1, gave_up), text("menu.choice.off"));
+        assert_eq!(told(&(1, Generator::Dlss, Ok(1)), false, 1, gave_up), said(1, Generator::Dlss, Ok(1), false));
+        assert_eq!(told(&(1, Generator::Fsr, Ok(1)), false, 2, gave_up), said(1, Generator::Fsr, Ok(1), false));
     }
-    // Nothing of it where FSR makes none either, where DLSS does it itself, and where FSR was named.
-    for (wanted, refused) in [(Ok(1), true), (Err("no library".into()), false), (Err(OWN.into()), false), (Err(later(Generator::Fsr)), false)] {
-        assert_eq!(told(&(1, Generator::Fsr, wanted.clone()), refused, 1), said(1, Generator::Fsr, wanted, refused));
-    }
-    assert_eq!(told(&(0, Generator::Fsr, Ok(0)), false, 1), text("menu.choice.off"));
-    assert_eq!(told(&(1, Generator::Dlss, Ok(1)), false, 1), said(1, Generator::Dlss, Ok(1), false));
-    assert_eq!(told(&(1, Generator::Fsr, Ok(1)), false, 2), said(1, Generator::Fsr, Ok(1), false));
 }
 
 /// An RTX 20 or 30, whose DLSS is Streamline's alone, with AMD's library there.
