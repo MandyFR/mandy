@@ -1410,7 +1410,7 @@ The lines of the first commit that named somebody, with their numbers there. The
 - 1761: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
 - 2044: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
 
-`shaders/replace/fog_tiles.hlsli`, `shaders/replace/fog_tiles_burst.hlsli` and the fifteen programs that include them
+`shaders/replace/fog_tiles.hlsli`, `shaders/replace/fog_tiles_burst.hlsli` and the seventeen programs that include them
 
 - From recompdev/tequila v1.0.0 (`4132e909`, and `f5398173` for the look-up of the clouds' shadow; GPL-3.0-or-later), its `shaders/replace/gather_classified.hlsli` and
   `gather_classified_burst.hlsli`. Ours: the precise length of a step, the registers of this pack by names a program defines, and the lamps' rows as constants.

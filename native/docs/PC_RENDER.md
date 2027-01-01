@@ -494,16 +494,17 @@ translation, by the last bits, and none once it is the half float the picture ke
 other than the exact one; so has the pack now beside the pack before. (One round of inputs gives NaN in 10,516 values where the exact translation has a number: the pack before did too, in as many.) The word that is always 0 is added to the rows of its constants, as the translation does (`USER_ZERO`);
 without it 51 % less was measured. The other cards have the translation.
 
-The march through the volumetric fog is 32 programs of one source, one for each kind of tile. Fifteen are ours on NVIDIA's cards (`fog_tiles.hlsli`): every kind
-without the two height ramps but one, `7c1419b5888b6d38`, which stays the translation. A kind has often a few dozen tiles on the picture, 40 of
-`481d8caa494c661c` in rain at night, and the dispatch then takes about as long as its longest ray. So what a step reads goes out in a few bursts, not one read
-behind the other. In the game, on one RTX 5070 Ti (3840x2160 with DLSS Quality and its model K, the Series X's settings, rays on, no generated frames), the
-fifteen together took, in two drives with the translations and two with ours: 2.28 and 2.20 ms, then 1.39 and 1.41, in a storm at 15:00; 1.26 and 1.26, then
-0.80 and 0.81, in a street in rain at 13:00; 1.18 and 1.14, then 0.76 and 0.76, there at 21:30; 1.10 and 1.10, then 0.78 and 0.78, under clouds at noon; 0.70
-and 0.71, then 0.54 and 0.55, by lamps at 23:00; 0.40 and 0.40, then 0.27 and 0.27, in the city at noon. The whole frame took 20.56 and 20.29 ms in the storm,
-then 19.39 and 19.76; by the lamps and in the city at noon it gains no more than two drives differ. No dark tiles and no flicker were seen in nine places. What
+The march through the volumetric fog is 32 programs of one source, one for each kind of tile. Seventeen are ours on NVIDIA's cards (`fog_tiles.hlsli`): every
+kind without the two height ramps but one, `7c1419b5888b6d38`, which stays the translation, and two with them (below). A kind has often a few dozen tiles on the
+picture, 40 of `481d8caa494c661c` in rain at night, and the dispatch then takes about as long as its longest ray. So what a step reads goes out in a few bursts,
+not one read behind the other. In the game, on one RTX 5070 Ti (3840x2160 with DLSS Quality and its model K, the Series X's settings, rays on, no generated
+frames), the fifteen without the ramps together took, in two drives with the translations and two with ours: 2.28 and 2.20 ms, then 1.39 and 1.41, in a storm at
+15:00; 1.26 and 1.26, then 0.80 and 0.81, in a street in rain at 13:00; 1.18 and 1.14, then 0.76 and 0.76, there at 21:30; 1.10 and 1.10, then 0.78 and 0.78,
+under clouds at noon; 0.70 and 0.71, then 0.54 and 0.55, by lamps at 23:00; 0.40 and 0.40, then 0.27 and 0.27, in the city at noon. The whole frame took 20.56
+and 20.29 ms in the storm, then 19.39 and 19.76; by the lamps and in the city at noon it gains no more than two drives differ. No dark tiles and no flicker were
+seen in nine places. What
 `85f8e9aba7fde2a6` draws was looked at in two still views (RTX 5070 Ti, one start of each form): no dark block and no flicker; that the picture is the same is
-not shown. Thick mist uses other programs than these, and of older cards only an RTX 4070 Laptop was looked at, no RTX 3090. Off the game (RTX 4070 Laptop),
+not shown. Of older cards only an RTX 4070 Laptop was looked at, no RTX 3090. Off the game (RTX 4070 Laptop),
 with made-up inputs, as many tiles as the game was seen to have and rays of at most 40 units: 24 to 34 % less for the kinds with clouds, lamps or the clouds'
 sheet, 13 and 17 % for plain haze; 15 to 32 % with rays of up to 500. The code keeps its fast floats, as the translation in the pack has them: exact,
 `481d8caa494c661c` won 19 % and not 26, and was no nearer. Beside the exact translation, 401 million numbers: two sets of inputs for all fifteen and a third for
@@ -514,6 +515,18 @@ program as well, whose own two runs differ there too; elsewhere by at most four 
 both leave the point empty, but ours has written the point of half the resolution on its way (5,204 points). They are compute programs without derivatives, so
 quads that are cut do not touch them. A tile is one wave of 32, and both ask the same of it: which lamps any of its lanes has, and values that are the same in
 all. `LEONIDA_NATIVE_SHADER_FOG_BURSTS=0` has the translations back. The other cards have the translations.
+
+Thick mist is made of two kinds with both ramps, `ce30cb330ef34306` and `919bafe017d59512` (the second has the lamps as well); ours since pack 8. In the game,
+on the same card and with the same settings, one source of the engine and a pack with each form, two games each: the two together took 0.70 and 0.70 ms with the
+translations and 0.53 and 0.53 with ours in mist by day, 0.65 and 0.66, then 0.48 and 0.50, by lamps at night, 0.68 and 0.61, then 0.46 and 0.50, on a road, and
+0.82 and 0.82, then 0.51 and 0.54, in the thickest. The whole march gains 17 to 25 % there: in the thickest less than the two do, for its other kinds were at
+0.23 ms in both games before, and at 0.35 and 0.33 with ours. (Why was not looked into.) Light mist has next to none of it. The frame gains 0.1 ms in mist by
+day and elsewhere no more than two games differ. Four still views in each of five places, averaged by place: in four the two forms are no further apart (34 to
+37 dB) than two games of one form (32 to 38); in light mist, where these programs hardly run, they are at 34.4 dB and two games of one form at 35.0 and 36.1. By
+eye no dark tile and no other halo of a lamp was seen in four of them. Off the game (RTX 5070 Ti), with the made-up inputs of the fifteen and values for the
+ramps on top, two sets of four rounds: 14 of a point's own numbers are more than one step of a half float off, by six at most; of the slices 8, all among those
+that differ between two runs of the translations, or between these and the translations without the fast floats, as well. 667 and 117 points, each time in one
+round, are of rays stopped after 4,096 steps, as above. There the two take 27 to 35 % less. These two were seen on no other card.
 
 At the lowest setting of the indirect light the program compares no directions (its tolerance is 0). The title then leaves the weight of the light of the
 frame before at nought, so every frame starts from nothing: grain that crawls. Ours keeps the weight there.
@@ -1975,7 +1988,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_SHADER_LOOPS_LEAVE=0`, `LEONIDA_NATIVE_SHADER_PROBE_LOOP=0` | on AMD's cards a lane at a loop's limit in a compute program returns from the program again, not by the loop's own end; and the program that places the light probes asks its eight cells as the title wrote it out. Both ask AMD's compiler for much memory of each lane's own, which is slow once the card is full (another pack each, made at the next start; `pack/README.md`, "What an AMD compiler has no register for") |
 | `LEONIDA_NATIVE_SHADER_FOG_TRANSLATED=0` | on RX 9000 cards (under Wine on RX 7000 ones too) one program of the fog, that of its tiles of class 4, is ours as on other AMD cards; by itself it is the translation, as on NVIDIA's: tried against blue points in the fog, one place in each group of 8 x 4, seen on an RX 9070 XT; whether it helps is not known (another pack, made at the next start) |
 | `LEONIDA_NATIVE_SHADER_FOG_EXACT=0` | on RX 9000 cards (under Wine on RX 7000 ones too) that translation, and since version 6 of the pack a second one of the fog (`90f66a7ce8cd6085`, the tiles of class 7, for which only rain is said to ask), have the fast floats every other one has, which suppose that no number is infinite or none; by itself they are made as with `LEONIDA_NATIVE_FAST_FP=0`: tried against the same blue points; whether it helps is not known, and what it costs was not measured on such a card. It is one switch for both: the second alone cannot be tried with it (another pack, made at the next start) |
-| `LEONIDA_NATIVE_SHADER_FOG_BURSTS=0` | on NVIDIA's cards the march through the fog is the translation for all of its 32 kinds of tile, as on every other card; by itself it is ours for fifteen of them, which asks for what a step reads in a few bursts (another pack, made at the next start) |
+| `LEONIDA_NATIVE_SHADER_FOG_BURSTS=0` | on NVIDIA's cards the march through the fog is the translation for all of its 32 kinds of tile, as on every other card; by itself it is ours for seventeen of them, which asks for what a step reads in a few bursts (another pack, made at the next start) |
 | `LEONIDA_NATIVE_SHADER_CABLES=0` | power cables are as the game has them: a thin one up to half again as wide as it is, with the pixels that are too many taken away by a noise of the frame, which is made for the game's own filter and which an upscaler makes a frayed rope of; by itself a cable of the main picture keeps all of its pixels (another pack, made at the next start) |
 | `LEONIDA_NATIVE_SHADER_VIEW_ENDS=0` | on NVIDIA's cards a program takes a view from wherever in the heap the number says that it read from the game's memory, past the heap's end, too; by itself such a place ends with the game's own views, at one that is empty, as on every other card (another pack, made at the next start) |
 | `LEONIDA_NATIVE_SHADER_VIEW_ENDS_ALL=0` | the same for all but the 318 programs that a ray's hits call |

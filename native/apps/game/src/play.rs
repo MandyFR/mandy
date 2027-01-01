@@ -57,7 +57,8 @@ const PACK: &str = "render.pack";
 /// that blend the reflections' rays keep the console's rule for one of endless light;
 /// the march through the fog is ours for fifteen of its 32 kinds of tile;
 /// every program of an AMD card's is cleaned up in part, `emit::set_lean_parts`, and its loops leave by their own end.)
-const PACK_IS: u32 = 7;
+/// (8: on NVIDIA's cards the march through the fog is ours for two more kinds of tile, which thick mist is made of: two of the sixteen with the height ramps.)
+const PACK_IS: u32 = 8;
 /// What spares the driver of one kind of card (the word begins so), by the switch of the converter that takes it off and its name here; for every card
 /// (no word) what a player may not want in the picture. `make-pack` reads the switches itself; a pack made with one off is another pack ([`without`]).
 const SPARED: &[(&str, &str, &str)] = &[
@@ -1381,7 +1382,7 @@ mod tests {
         }
     }
 
-    /// A pack from when its number, 6 or 7, was in the making is not gone on from, on any card. The finished one of number 6 is, and one of number 5,
+    /// A pack from when its number, 6 or 7, was in the making is not gone on from, on any card. The finished ones of 6 and 7 are, and one of number 5,
     /// on every card.
     #[test]
     fn a_pack_from_when_its_number_was_in_the_making_is_made_again() {
@@ -1391,7 +1392,8 @@ mod tests {
             std::fs::write(note(&at.0), format!("1.0 {kind} {number} 6")).unwrap();
             (pack_is_there(&at.0, &made_for("1.0", kind, PACK_IS, "")), earlier(&at.0, "1.0", kind, ""))
         };
-        assert_eq!(["intel-32", "nvidia-32", "amd-64-later"].map(|kind| [is(kind, "7"), is(kind, "7.1")]), [[(false, None), (true, None)]; 3]);
+        let cards = ["intel-32", "nvidia-32", "amd-64-later"];
+        assert_eq!(cards.map(|kind| [is(kind, "7"), is(kind, "7.1"), is(kind, "8")]), [[(false, None), (false, Some(7)), (true, None)]; 3]);
         for kind in ["intel-32", "intel-32-without-rays", "intel-32-without-barycentrics"] {
             assert_eq!([is(kind, "6"), is(kind, "6.1"), is(kind, "6.2")], [(false, None), (false, None), (false, Some(6))], "{kind}");
             assert_eq!(is(kind, "5"), (false, Some(5)), "{kind}");

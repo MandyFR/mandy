@@ -91,7 +91,7 @@ What `bindings.rs` of `crates/leonida-native-pack` bridges:
    (`LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS=0`: as they are for the others).
    On AMD's cards the program of the sun's shadows from its maps is the translation too (`LEONIDA_NATIVE_SHADER_SUN_TRANSLATED=0`: ours).
    In `amd-64-later` one program of the fog is the translation in place of ours (`LEONIDA_NATIVE_SHADER_FOG_TRANSLATED=0`: ours).
-   For NVIDIA's cards alone the march through the fog is ours for fifteen of its 32 kinds of tile (`LEONIDA_NATIVE_SHADER_FOG_BURSTS=0`: the translations).
+   For NVIDIA's cards alone the march through the fog is ours for seventeen of its 32 kinds of tile (`LEONIDA_NATIVE_SHADER_FOG_BURSTS=0`: the translations).
    Of the 28 that count in the game's buffers of a format 21 did so by raw atomics; for Intel's cards under Windows each is compiled with `TYPED_COUNTS`
    too, which counts through the typed view (`heap_atomics.hlsli`): with every ray, with sound rays alone and without rays
    (`LEONIDA_NATIVE_SHADER_TYPED_COUNTS=0`: as they are for the others, and the translations too).

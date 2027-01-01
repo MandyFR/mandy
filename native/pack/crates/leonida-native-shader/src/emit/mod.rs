@@ -810,9 +810,9 @@ pub fn fog_translated() -> bool {
     radeon() == Some(Radeon::Later) && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_FOG_TRANSLATED").ok().as_deref()))
 }
 
-/// `LEONIDA_NATIVE_SHADER_FOG_BURSTS` (on; `0` off, [`on_by_default`]): on NVIDIA's cards ([`set_lean`]) the march through the fog is ours for fifteen of
-/// its 32 kinds of tile (`FOG_TILES` in the pack's `lib.rs`), which asks for what a step reads in a few bursts; off, it is the translation there too,
-/// as on every other card. In [`crate::SWITCHES`].
+/// `LEONIDA_NATIVE_SHADER_FOG_BURSTS` (on; `0` off, [`on_by_default`]): on NVIDIA's cards ([`set_lean`]) the march through the fog is ours for seventeen of
+/// its 32 kinds of tile (`FOG_TILES` and `FOG_RAMPS` in the pack's `lib.rs`), which asks for what a step reads in a few bursts; off, it is the
+/// translation there too, as on every other card. In [`crate::SWITCHES`].
 pub fn fog_bursts() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     lean() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_FOG_BURSTS").ok().as_deref()))

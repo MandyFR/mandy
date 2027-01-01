@@ -105,7 +105,8 @@ pub(crate) fn of(hash: u64, stage: HwStage) -> Option<&'static Ours> {
 
 /// Whether one of ours stands for program `hash` in this card's pack.
 pub(crate) fn has(hash: u64) -> bool {
-    let translated = emit::sun_translated() && TRANSLATED_AMD.contains(&hash) || !emit::fog_bursts() && crate::FOG_TILES.contains(&hash);
+    let fog = crate::FOG_TILES.contains(&hash) || crate::FOG_RAMPS.contains(&hash);
+    let translated = emit::sun_translated() && TRANSLATED_AMD.contains(&hash) || !emit::fog_bursts() && fog;
     has_for(hash, emit::lean(), emit::fog_translated()) && !translated
 }
 
