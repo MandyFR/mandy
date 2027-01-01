@@ -596,7 +596,7 @@ pub struct PanelData {
 
 /// Panel sizes at a 1080-line picture.
 pub mod panel {
-    pub const WIDTH: f32 = 256.0;
+    pub const WIDTH: f32 = 264.0;
     pub const PAD: f32 = 12.0;
     /// The room over the first line and under the last.
     pub const PAD_Y: f32 = 8.0;
@@ -746,7 +746,7 @@ fn parts(data: &PanelData, height: u32, say: Say) -> Vec<Part> {
     let wrong = |name: &str, value: String| line(name, None, value, ink::WARN, String::new());
     let per = data.per.max(1);
     let mut out = vec![
-        Part::Title { engine: format!("{} {}", say(data.engine), env!("CARGO_PKG_VERSION")), console: console(data.preset) },
+        Part::Title { engine: format!("Mandy {} {}", say(data.engine), env!("CARGO_PKG_VERSION")), console: console(data.preset) },
         Part::Head {
             shown: format!("{:.0}", data.fps * f64::from(per)),
             rendered: (per > 1).then(|| say_with(say, "f3.rendered", &format!("{:.0}", data.fps))),
@@ -1396,7 +1396,7 @@ mod tests {
     fn the_panel_is_as_high_as_its_parts_and_under_half_of_what_it_was() {
         let mut fonts = Type::new(Box::new(Dots));
         let c = paint_panel(&full(), 1080, keys, &mut fonts);
-        assert_eq!((c.w, c.h), (256, panel_height(&parts(&full(), 1080, keys), 1.0) as i32));
+        assert_eq!((c.w, c.h), (panel::WIDTH as i32, panel_height(&parts(&full(), 1080, keys), 1.0) as i32));
         // (376 x 715 pixels before, on a 1080-line picture.)
         assert!(c.w * c.h * 100 <= 376 * 715 * 45, "{}x{}", c.w, c.h);
         // Rounded: the corner is clear, the ground is painted.
