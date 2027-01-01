@@ -20,6 +20,9 @@
 //! game's own arithmetic gives; the pack's has fast floats for these cards, and up to 0.07 % of its pixels end on other last bits.
 //! Twelve more were timed in the same way, and come out the same bit for bit: 10efcf59 -92 %, 11eeb27c -73 %, 34d88edf -46 to -66 %, 3811b073 -54 %,
 //! 17e73620 -49 %, d3e5b737 -42 to -48 %, 3d002bca -40 %, 764ca63d -35 %, 291822a2 -31 %, f753697c -19 %, 87bf9e3f -11 to -16 %, 51e19585 -12 to -17 %.
+//! Two come out the same but where the pack's own cannot be held to its last bit. 7ddd1b51, -74 %: with a ball of fog bent by 0.00001 two cells of 786432,
+//! within 0.07 % of its edge, went the other way. 8cb27ccf, -33 %: a light without end gives no number in the pack's own, and counts for nothing in ours,
+//! as by the title's rule.
 //! A sixth (940c2635, the light from the probes for what light goes through) has the values of the game's own arithmetic too, for 7 to 12 % less where
 //! surfaces are large and nothing less where every pixel is another one.
 //! A seventh (34fb51b8, the light that bounces) is the pack's own source as it is now, for packs made before it: it reads the light round a point four

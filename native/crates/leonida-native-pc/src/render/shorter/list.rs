@@ -72,7 +72,9 @@ shorter! {
     (0x3d00_2bca_5106_9e01, Compute, 0xcd39_bcaa_4eb6_882c, false, "3d002bca51069e01.compute", "cs_6_6", "3d002bca51069e01.compute.hlsl", []),
     (0x51e1_9585_b475_3814, Compute, 0x78f7_086f_197c_e741, true, "51e19585b4753814.compute", "cs_6_6", "51e19585b4753814.compute.hlsl", []),
     (0x764c_a63d_aec9_c616, Compute, 0xc2ee_60c6_72aa_3234, true, "764ca63daec9c616.compute", "cs_6_6", "764ca63daec9c616.compute.hlsl", []),
+    (0x7ddd_1b51_1732_d145, Compute, 0x4aed_c817_ebf4_7e30, false, "7ddd1b511732d145.compute", "cs_6_6", "7ddd1b511732d145.compute.hlsl", []),
     (0x87bf_9e3f_2bf2_f052, Compute, 0x44fe_5e03_144f_35ac, true, "87bf9e3f2bf2f052.compute", "cs_6_6", "87bf9e3f2bf2f052.compute.hlsl", []),
+    (0x8cb2_7ccf_2d50_c606, Compute, 0x6634_4cbd_f059_f0d4, true, "8cb27ccf2d50c606.compute", "cs_6_6", "8cb27ccf2d50c606.compute.hlsl", []),
     (0xd3e5_b737_ea7c_c150, Compute, 0x1d2a_df8d_a902_19a1, false, "d3e5b737ea7cc150.compute", "cs_6_6", "d3e5b737ea7cc150.compute.hlsl", []),
     (0xf753_697c_1c03_772b, Compute, 0xcd39_bcaa_4eb6_882c, false, "f753697c1c03772b.compute", "cs_6_6", "f753697c1c03772b.compute.hlsl", []),
 }
