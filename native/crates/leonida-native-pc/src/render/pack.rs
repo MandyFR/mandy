@@ -415,6 +415,9 @@ impl Pack {
 
     /// The pack's own code of program `hash`, where `ours` is the newer one that runs in its place, or the one with several lanes in a thread.
     pub(super) fn own(&self, hash: u64, stage: Stage, ours: &[u8]) -> Option<Code> {
+        if let Some(more) = self.behind((hash, stage, USUAL)) {
+            return more.own(hash, stage, ours);
+        }
         let entry = self.entry((hash, stage, USUAL))?;
         let code = self.code(entry);
         let is_other = match self.newer(entry, &code) {
