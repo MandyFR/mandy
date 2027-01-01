@@ -1514,7 +1514,7 @@ impl Card {
         unsafe { self.adapter.as_ref()?.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok()?;
         // (Heaps whose memory is still on its way are in there: on an RTX 3090 it had grown by 1 GiB 0.7 ms after a heap of that size was asked for, whose
         // memory came after 30 ms.)
-        let (room, used) = (limit::of(super::card::pretended(info.Budget)), info.CurrentUsage);
+        let (room, used) = (limit::of(super::card::given(info.Budget)?), info.CurrentUsage);
         self.short.store(used + SHORT > room, Relaxed);
         if !self.keep_heaps.load(Relaxed) {
             lock(&self.fullness).look([used, room]);

@@ -8,7 +8,7 @@ use std::io::{Read as _, Seek, SeekFrom, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
 use leonida_native_shader::emit::handed::{self, Value};
@@ -1006,7 +1006,12 @@ impl Pack {
         Ok(Self { path, file, journal, at, list })
     }
 
-    /// What was made of program `hash` before, if all of it was.
+    /// Whether all of program `hash` was made before.
+    fn has(&self, hash: u64) -> bool {
+        whole_of(|stage| self.list.get(&(hash, stage, USUAL)).copied()).is_some()
+    }
+
+    /// What was made of it then.
     fn kept(&mut self, hash: u64) -> std::io::Result<Option<Vec<Made>>> {
         let Some(there) = whole_of(|stage| self.list.get(&(hash, stage, USUAL)).copied()) else { return Ok(None) };
         let mut out = Vec::new();
@@ -1091,20 +1096,34 @@ impl Before {
         Ok(Self { file: Mutex::new(file), since, list })
     }
 
-    /// Program `hash` as it stands there, if it is whole and would come out the same.
-    fn has(&self, hash: u64) -> Option<Vec<Made>> {
+    /// Where program `hash` stands, if all of it does and would come out the same.
+    fn stands(&self, hash: u64) -> Option<Vec<(Stage, Entry)>> {
         // (Ours are only copied: always as this version has them.)
-        let there = whole_of(|stage| self.list.get(&(hash, stage)).copied()).filter(|_| !ours::has(hash) && !anew(hash, self.since) && !anew_on_this_card(hash, self.since))?;
-        there.into_iter().map(|(stage, entry)| self.one(hash, stage, entry)).collect()
+        whole_of(|stage| self.list.get(&(hash, stage)).copied()).filter(|_| !ours::has(hash) && !anew(hash, self.since) && !anew_on_this_card(hash, self.since))
     }
 
-    /// What a new pack for `card` takes from here of program `hash`: nothing of one in `anew_here`, nor of any where all come out otherwise.
+    /// It, if it is whole.
+    fn has(&self, hash: u64) -> Option<Vec<Made>> {
+        self.stands(hash)?.into_iter().map(|(stage, entry)| self.one(hash, stage, entry)).collect()
+    }
+
+    /// Whether a new pack for `card` is to take program `hash` from here, going by its name alone: none of `anew_here`, nor any where all come out otherwise.
+    fn is_to_be_taken(&self, card: Card, anew_here: &HashSet<u64>, hash: u64) -> bool {
+        !anew_here.contains(&hash) && !anew_on(card, self.since) && self.stands(hash).is_some()
+    }
+
+    /// What it does take of it.
     fn taken(&self, card: Card, anew_here: &HashSet<u64>, hash: u64) -> Option<Vec<Made>> {
-        if anew_here.contains(&hash) || anew_on(card, self.since) {
+        if !self.is_to_be_taken(card, anew_here, hash) {
             return None;
         }
         // (It may be the usual one of the card's maker: then what this card refuses is in it, and made anew, and all others are the same for both.)
         self.has(hash).filter(|made| !made.iter().any(|m| card.refuses(&m.code)))
+    }
+
+    /// Whether this is what stands here of it.
+    fn is_same(&self, made: &Made) -> bool {
+        self.list.get(&(made.hash, made.stage)).is_some_and(|entry| entry.mark == mark(&made.bindings, &made.code))
     }
 
     fn one(&self, hash: u64, stage: Stage, entry: Entry) -> Option<Made> {
@@ -1132,6 +1151,31 @@ struct State<'c> {
 
 /// Asked for every program before it goes in; what it refuses is missing.
 pub type Check<'a> = &'a (dyn Fn(&Made) -> Result<(), String> + Sync);
+
+/// How far a pack is.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Far {
+    /// So many programs are done, of so many. Most of them may only be copied, which takes next to no time.
+    pub done: u64,
+    pub all: u64,
+    /// What takes the time: those that were made since this start, and all that it has to make, by their [`weight`]. (As many as there are, if all are made.
+    /// How much there is to make is known before the first.)
+    pub made: f64,
+    pub to_make: f64,
+    /// So many of those done came out as they are in the pack of the version before. (Who has that one has their pipelines.)
+    pub same: u64,
+}
+
+/// What [`make`] tells how far it is.
+pub type Tell<'a> = &'a dyn Fn(Far);
+
+/// How long a program takes beside the others, by the bytes of its container: known before it is made.
+fn weight(container: &[u8]) -> u64 {
+    container.len() as u64
+}
+
+/// The pairs at the end take one part in so many of what all the programs take.
+const PAIRS_ARE: u64 = 25;
 
 impl State<'_> {
     fn add(&mut self, made: Result<Made, Missing>, is_kept: bool) {
@@ -1214,7 +1258,7 @@ pub fn make<C: AsRef<[u8]> + Sync>(
     out: &Path,
     threads: usize,
     check: Check<'_>,
-    tell: &dyn Fn(u64, u64),
+    tell: Tell<'_>,
 ) -> Result<Went, String> {
     let before = before.and_then(|(path, since)| Before::open(path, since).ok());
     // (The others' programs do not depend on it.)
@@ -1247,9 +1291,9 @@ pub fn make<C: AsRef<[u8]> + Sync>(
             anew_here.extend(asked_once_now(&containers, threads).map_err(of)?);
         }
     }
-    let taken = |hash| before.as_ref().and_then(|before| before.taken(card, &anew_here, hash));
+    let before = before.as_ref().map(|before| (before, &anew_here));
     let refused = refused_on(card);
-    make_of(containers, card, &taken, refused, work, out, threads, check, tell, &|hash, container| program(hash, container, behind.contains(&hash)))
+    make_of(containers, card, before, refused, work, out, threads, check, tell, &|hash, container| program(hash, container, behind.contains(&hash)))
 }
 
 /// [`make`] of programs that did not come with the game's own: what a pixel program of these stands behind cannot be told from them alone (a mod
@@ -1261,11 +1305,11 @@ pub fn make_others<C: AsRef<[u8]> + Sync>(
     out: &Path,
     threads: usize,
     check: Check<'_>,
-    tell: &dyn Fn(u64, u64),
+    tell: Tell<'_>,
 ) -> Result<Went, String> {
     let refused = refused_on(card);
     let pixel = |container: &[u8]| guarded(|| native(container)).is_ok_and(|native| native.stage == HwStage::Ps);
-    make_of(containers, card, &|_| None, refused, work, out, threads, check, tell, &|hash, container| {
+    make_of(containers, card, None, refused, work, out, threads, check, tell, &|hash, container| {
         program(hash, container, card.nvidia && pixel(container))
     })
 }
@@ -1289,9 +1333,9 @@ pub fn make_raw<C: AsRef<[u8]> + Sync>(
     out: &Path,
     threads: usize,
     check: Check<'_>,
-    tell: &dyn Fn(u64, u64),
+    tell: Tell<'_>,
 ) -> Result<Went, String> {
-    make_of(containers, card, &|_| None, &[], work, out, threads, check, tell, &raw_program)
+    make_of(containers, card, None, &[], work, out, threads, check, tell, &raw_program)
 }
 
 /// [`make`] of the packed forms ([`packed_program`]) of the mesh programs and of the pixel programs that may stand behind one of those: a pack to stand
@@ -1303,7 +1347,7 @@ pub fn make_packed<C: AsRef<[u8]> + Sync>(
     out: &Path,
     threads: usize,
     check: Check<'_>,
-    tell: &dyn Fn(u64, u64),
+    tell: Tell<'_>,
 ) -> Result<Went, String> {
     if !card.nvidia {
         return Err(format!("no packed forms for {card}: they are for NVIDIA's cards"));
@@ -1313,7 +1357,7 @@ pub fn make_packed<C: AsRef<[u8]> + Sync>(
     let behind = behind_meshes_that(&all, threads, &has).map_err(|e| format!("{}: {e}", out.display()))?;
     let is_mesh = |container: &[u8]| guarded(|| native(container)).is_ok_and(|native| native.stage == HwStage::Ms);
     let look = |hash: u64, container: &[u8]| behind.contains(&hash) || is_mesh(container);
-    make_of(containers, card, &|_| None, &[], work, out, threads, check, tell, &|hash, container| {
+    make_of(containers, card, None, &[], work, out, threads, check, tell, &|hash, container| {
         if look(hash, container) { packed_program(hash, container) } else { Vec::new() }
     })
 }
@@ -1327,25 +1371,25 @@ pub fn make_woven<C: AsRef<[u8]> + Sync>(
     out: &Path,
     threads: usize,
     check: Check<'_>,
-    tell: &dyn Fn(u64, u64),
+    tell: Tell<'_>,
 ) -> Result<Went, String> {
     if !card.nvidia {
         return Err(format!("no mesh programs with several lanes in a thread for {card}: they are for NVIDIA's cards"));
     }
-    make_of(containers, card, &|_| None, &[], work, out, threads, check, tell, &|hash, container| if lanes(hash) > 1 { vec![woven_program(hash, container)] } else { Vec::new() })
+    make_of(containers, card, None, &[], work, out, threads, check, tell, &|hash, container| if lanes(hash) > 1 { vec![woven_program(hash, container)] } else { Vec::new() })
 }
 
 #[allow(clippy::too_many_arguments)]
 fn make_of<C: AsRef<[u8]> + Sync>(
     containers: &[(u64, C)],
     card: Card,
-    taken: &(dyn Fn(u64) -> Option<Vec<Made>> + Sync),
+    before: Option<(&Before, &HashSet<u64>)>,
     refused: &[u64],
     work: &Path,
     out: &Path,
     threads: usize,
     check: Check<'_>,
-    tell: &dyn Fn(u64, u64),
+    tell: Tell<'_>,
     of_container: &(dyn Fn(u64, &[u8]) -> Vec<Result<Made, Missing>> + Sync),
 ) -> Result<Went, String> {
     set_card(card);
@@ -1355,6 +1399,15 @@ fn make_of<C: AsRef<[u8]> + Sync>(
     // (The pairs, which take as long as a few hundred programs.)
     let total = (containers.len() + containers.len() / 50) as u64;
     let pack = Pack::open(work, card).map_err(of)?;
+    // (What is there from a stopped start, or comes from the pack before, is only copied.)
+    let is_copied = |hash| pack.has(hash) || before.is_some_and(|(before, anew)| before.is_to_be_taken(card, anew, hash));
+    let of_all = |is: &dyn Fn(u64) -> bool| containers.iter().filter(|c| is(c.0)).map(|c| weight(c.1)).sum::<u64>();
+    // (The pairs are made anew by every start, whatever was there.)
+    let (whole, least) = (of_all(&|_| true), of_all(&|hash| !is_copied(hash)));
+    let pairs_weigh = whole / PAIRS_ARE;
+    let (so_far, to_make, same) = (AtomicU64::new(0), AtomicU64::new(least + pairs_weigh), AtomicU64::new(0));
+    let programs = |weigh: u64| weigh as f64 * total as f64 / (whole + pairs_weigh).max(1) as f64;
+    let far = |done, pairs| Far { done, all: total, made: programs(so_far.load(Relaxed) + pairs), to_make: programs(to_make.load(Relaxed)), same: same.load(Relaxed) };
     let state = Mutex::new(State { pack, went: Went::default(), failed: None, forms: HashMap::new(), pixels: BTreeMap::new(), large: BTreeMap::new() });
     let hold = || state.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -1371,11 +1424,18 @@ fn make_of<C: AsRef<[u8]> + Sync>(
             })
         };
         let is_kept = kept.is_some();
-        let taken = if is_kept { None } else { taken(hash) };
+        let may = before.filter(|(before, anew)| !is_kept && before.is_to_be_taken(card, anew, hash));
+        let taken = may.and_then(|(before, anew)| before.taken(card, anew, hash));
         let taken_of_it = taken.as_ref().map_or(0, Vec::len);
+        let is_made = !is_kept && taken.is_none();
+        if is_made && may.is_some() {
+            // (It came to harm there, or this card refuses it.)
+            to_make.fetch_add(weight(container), Relaxed);
+        }
         let made = kept.or(taken).map_or_else(|| of_container(hash, container).into_iter().map(|m| checked(m, check)).collect(), |there| there.into_iter().map(Ok).collect::<Vec<_>>());
         // (Ours are the whole program and stand in no pair that needs this.)
         let good = || made.iter().filter_map(|m| m.as_ref().ok());
+        let is_same = before.is_some_and(|(before, _)| !made.is_empty() && made.iter().all(|m| m.as_ref().is_ok_and(|m| before.is_same(m))));
         let plain = good().next().filter(|m| !m.ours && refused.contains(&hash)).map(|m| checked(plain(hash, container, m), check));
         let first = good().next().filter(|m| !m.ours && m.form == USUAL);
         let pixel = first.filter(|m| m.stage == Stage::Pixel);
@@ -1399,8 +1459,10 @@ fn make_of<C: AsRef<[u8]> + Sync>(
         state.went.taken += taken_of_it;
         made.into_iter().for_each(|m| state.add(m, is_kept));
         plain.into_iter().chain(depths).for_each(|m| state.add(m, false));
+        same.fetch_add(is_same.into(), Relaxed);
+        so_far.fetch_add(if is_made { weight(container) } else { 0 }, Relaxed);
     };
-    let mut all = each(containers.len(), threads, &program, &|done| tell(done as u64, total));
+    let mut all = each(containers.len(), threads, &program, &|done| tell(far(done as u64, 0)));
 
     if all.is_ok() {
         let (pixels, large) = {
@@ -1412,12 +1474,15 @@ fn make_of<C: AsRef<[u8]> + Sync>(
         hold().went.missing.extend(missing);
         let half = |n: usize| checked(halves[n].made(), check);
         let from = containers.len() as u64;
-        all = add_in_order(&state, halves.len(), threads, &half, &|done| tell(from + (total - from) * done as u64 / halves.len().max(1) as u64, total));
+        all = add_in_order(&state, halves.len(), threads, &half, &|done| {
+            let share = |of: u64| of * done as u64 / halves.len().max(1) as u64;
+            tell(far(from + share(total - from), share(pairs_weigh)));
+        });
     }
 
     let State { pack, mut went, failed, .. } = state.into_inner().unwrap_or_else(|e| e.into_inner());
     all.and(failed.map_or(Ok(()), Err)).and_then(|()| pack.finish(out)).map_err(of)?;
-    tell(total, total);
+    tell(far(total, pairs_weigh));
     went.missing.sort_by_key(|m| (m.hash, m.stage));
     Ok(went)
 }
@@ -1531,11 +1596,12 @@ mod tests {
         let _one = one_card();
         let at = Folder::new("missing");
         let out = at.0.join("render.pack");
-        let told = std::cell::Cell::new((0, 0));
+        let told = std::cell::Cell::new(Far::default());
         let containers = [(1, b"no container"), (2, b"no container"), (1, b"no container")];
-        let went = make(&containers, CARD, None, &at.0, &out, 2, &|_| Ok(()), &|done, total| told.set((done, total))).unwrap();
+        let went = make(&containers, CARD, None, &at.0, &out, 2, &|_| Ok(()), &|far| told.set(far)).unwrap();
         assert_eq!(went.missing.iter().map(|m| m.hash).collect::<Vec<_>>(), [1, 2]);
-        assert_eq!(told.get(), (2, 2));
+        // (Without a pack before it all there is has to be made, and nothing is as it was.)
+        assert_eq!(told.get(), Far { done: 2, all: 2, made: 2.0, to_make: 2.0, same: 0 });
         let pack = std::fs::read(&out).unwrap();
         assert_eq!((&pack[..8], &pack[8..16]), (&TAG[..], &[0; 8][..]));
     }
@@ -1685,17 +1751,23 @@ mod tests {
         let (next, out) = (at.0.join("next"), at.0.join("new.pack"));
         std::fs::create_dir_all(&next).unwrap();
         let containers = [1, 3, 4, 5].map(|hash| (hash, b"no container"));
-        let went = make(&containers, CARD, Some((&old, 3)), &next, &out, 2, &|_| Ok(()), &|_, _| ()).unwrap();
+        let told = std::cell::RefCell::new(Vec::new());
+        let went = make(&containers, CARD, Some((&old, 3)), &next, &out, 2, &|_| Ok(()), &|far| told.borrow_mut().push(far)).unwrap();
         assert_eq!((went.taken, went.missing.iter().map(|m| m.hash).collect::<Vec<_>>()), (4, vec![4]));
+        // How long it takes goes by the one that is made (and the pairs, whatever there is), not by the three that are copied. That is known from the first.
+        let (first, last) = (told.borrow()[0], *told.borrow().last().unwrap());
+        assert!((first.to_make - last.to_make).abs() < 1e-9 && (1.0..1.2).contains(&last.to_make), "{first:?} {last:?}");
+        assert_eq!((last.done, last.all, last.same, last.made), (4, 4, 3, last.to_make));
         let new = Before::open(&out, 4).unwrap();
         assert_eq!(new.has(3).unwrap().into_iter().map(|m| m.code).collect::<Vec<_>>(), [&b"not rooted"[..], b"not rooted, masked"]);
+        drop(new);
         // One of a number whose changes nobody wrote down, or of a later version: everything is made.
         for since in [0, 1, 2, NOW + 1, u32::MAX] {
             assert!(Before::open(&old, since).is_err(), "{since}");
         }
         std::fs::remove_dir_all(&next).unwrap();
         std::fs::create_dir_all(&next).unwrap();
-        assert_eq!(make(&containers, CARD, Some((&old, 2)), &next, &out, 2, &|_| Ok(()), &|_, _| ()).unwrap().taken, 0);
+        assert_eq!(make(&containers, CARD, Some((&old, 2)), &next, &out, 2, &|_| Ok(()), &|_| ()).unwrap().taken, 0);
         // No pack at all, or something else: the same.
         std::fs::write(&old, b"something else").unwrap();
         assert!(Before::open(&old, 3).is_err() && Before::open(&at.0.join("none"), 3).is_err());
@@ -1746,7 +1818,7 @@ mod tests {
         for (card, taken, missing) in [(usual, 5, vec![]), (Card { barycentrics: false, ..usual }, 3, vec![2])] {
             let next = at.0.join(card.to_string());
             std::fs::create_dir_all(&next).unwrap();
-            let went = make(&containers, card, Some((&old, NOW)), &next, &at.0.join("new.pack"), 1, &|_| Ok(()), &|_, _| ()).unwrap();
+            let went = make(&containers, card, Some((&old, NOW)), &next, &at.0.join("new.pack"), 1, &|_| Ok(()), &|_| ()).unwrap();
             assert_eq!((went.taken, went.missing.iter().map(|m| m.hash).collect::<Vec<_>>()), (taken, missing), "{card}");
         }
     }
