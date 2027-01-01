@@ -36,6 +36,7 @@ use super::recorder::{Lists, Open};
 use super::slow::{self, On};
 use super::stood::soon;
 use super::unbuilt;
+use super::views::Bound;
 use crate::d3d::err;
 
 /// The engine's queues: the one for graphics, four for dispatches alone.
@@ -160,13 +161,22 @@ struct Pair {
     noted: bool,
 }
 
+/// A list that went out.
+struct Ran {
+    pair: usize,
+    /// What was in it ([`Open::marks`]).
+    marks: Vec<u64>,
+    /// Its heap of views is its own until the card is through with it, on whatever queue ([`super::views`]).
+    heap: Option<Bound>,
+}
+
 /// What goes out with the next call, and what is told of with the next signal.
 #[derive(Default)]
 struct Going {
     group: Vec<Option<ID3D12CommandList>>,
     /// What those lists are called ([`Open::name`]).
     names: Vec<u64>,
-    ran: Vec<(usize, Vec<u64>)>,
+    ran: Vec<Ran>,
     notes: Vec<(u64, u32)>,
     signalled: u64,
 }
@@ -174,8 +184,8 @@ struct Going {
 /// What happens when a queue has come to signal `n`.
 struct Landing {
     n: u64,
-    /// The pairs that are free again, and what was in them ([`Open::marks`]).
-    ran: Vec<(usize, Vec<u64>)>,
+    /// The lists whose pairs are free again.
+    ran: Vec<Ran>,
     notes: Vec<(u64, u32)>,
     word: Arc<Word>,
     value: u64,
@@ -327,7 +337,7 @@ impl Submission {
                             labels::went("run", which, open.name, 0);
                             g.group.push(Some(list));
                             g.names.push(open.name);
-                            g.ran.push((open.number, open.marks));
+                            g.ran.push(Ran { pair: open.number, marks: open.marks, heap: open.heap });
                             self.counts.ran[which].fetch_add(1, Relaxed);
                         }
                         _ => self.lost(open, &self.counts.wrong),
@@ -379,7 +389,7 @@ impl Submission {
             super::lead::sent(g.signalled + 1);
         }
         // (Those that went since the last signal are the last of `ran`.)
-        let numbers = g.ran[g.ran.len().saturating_sub(g.group.len())..].iter().map(|(number, _)| *number);
+        let numbers = g.ran[g.ran.len().saturating_sub(g.group.len())..].iter().map(|ran| ran.pair);
         unbuilt::went(which, numbers, || self.done(), |address, value| self.signals.says(address, value));
         // SAFETY: closed lists of the queue's kind, which nobody records into before the card is through with them.
         unsafe { queue.ExecuteCommandLists(&g.group) };
@@ -535,11 +545,13 @@ impl Submission {
                     }
                     landing.pop_front().expect("just seen")
                 };
-                for (pair, marks) in &l.ran {
-                    clock::landed(card.kind, *pair, marks);
-                    super::work::landed(card.kind, *pair);
-                    super::rings::landed(*pair);
-                    self.give_back(*pair);
+                for Ran { pair, marks, heap } in l.ran {
+                    clock::landed(card.kind, pair, &marks);
+                    super::work::landed(card.kind, pair);
+                    super::rings::landed(pair);
+                    // (Before its pair is free: where no list is begun, none has a heap of views.)
+                    drop(heap);
+                    self.give_back(pair);
                 }
                 for &(address, value) in &l.notes {
                     if word(address & !7).is_some() {
@@ -673,11 +685,12 @@ impl Submission {
                 (pair.noted, list) = (true, stands.clone());
             }
         }
-        Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new(), stood: Default::default() }
+        Open { list, number, name: 0, heap: None, marks: Vec::new(), crumbs: Vec::new(), stood: Default::default() }
     }
 
     /// A list of ours that will not run.
-    fn lost(&self, open: Open, how: &AtomicU64) {
+    fn lost(&self, mut open: Open, how: &AtomicU64) {
+        open.heap = None;
         self.is_closed(open.number);
         how.fetch_add(1, Relaxed);
         self.give_back(open.number);
@@ -775,7 +788,8 @@ impl Lists for Submission {
         }
     }
 
-    fn waste(&self, open: Open) {
+    fn waste(&self, mut open: Open) {
+        open.heap = None;
         super::rings::wasted(open.number);
         self.is_closed(open.number);
         self.give_back(open.number);
