@@ -23,6 +23,8 @@ Before PLAY and Prepare Shaders (`src-tauri/src/proton_setup.rs`), each step onl
 3. **The Wine prefix**, in the launcher's own folder (`~/.config/app.mandy.launcher/prefix`), made again for another Proton build. Its log is `logs/proton-setup.log`.
 4. **Microsoft's `d3dcompiler_47.dll`** in that prefix: with Wine's own, the world is black. It is downloaded from Mozilla's [fxc2](https://github.com/mozilla/fxc2) repository and checked by SHA-256 (Microsoft offers it only inside its SDK's installer).
 
+**Only when you say yes, and on an ASRock BC-250 alone** (`src-tauri/src/bc250.rs`): a Vulkan driver with the mesh shaders the game needs, which Mesa's own has not for that board. The launcher asks once; **PC Setup** installs it later, and removes it. It goes to `~/.local/share/mandy/compat` and is named to the game alone (`VK_DRIVER_FILES`), so the system keeps its driver. It is taken from this launcher's own release and checked by SHA-256; a `bc250-directmesh-1.4.tar.gz` beside `leonida.exe` goes before the download. Nobody of the project has the board: [what it needs and what it risks](../docs/troubleshooting-and-crashes.md).
+
 On every start, folders outside the home folder (a game on another drive) are shared with the Steam runtime's container. On NVIDIA cards vkd3d-proton gets `VKD3D_CONFIG=single_queue` and `VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains`, against GPU faults seen on an RTX 3060; set either variable in the advanced options to replace it. An ASRock BC-250 gets `VKD3D_CONFIG=single_queue` too, for its compute queue ([what that board needs](../docs/troubleshooting-and-crashes.md), under Linux / Proton: not tried on one).
 
 NVIDIA's driver should be **595.45 or later**, the first with that descriptor heap on Linux; PC Setup says when it is older.
@@ -67,8 +69,11 @@ Then start **Mandy** from the menu. As with the zip on Windows, the first start 
 
 ```sh
 launcher/scripts/make-release-linux.sh --launcher <Mandy> --leonida <leonida.exe> --recipes <pipeline-recipes.bin> \
-  --shader-replace <repo>/target/shader-replace --runtime <folder with the three DLLs> --out <folder> [--native <folder with the native engine's programs>]
+  --shader-replace <repo>/target/shader-replace --runtime <folder with the three DLLs> --out <folder> [--native <folder with the native engine's programs>] \
+  [--bc250-driver <bc250-directmesh-1.4.tar.gz>]
 ```
+
+`tools/bc250-driver/build.sh <folder>` builds that last file in a container (Docker or Podman, x86-64). The launcher takes only the one whose SHA-256 is in `src-tauri/src/bc250.rs`, and so does this script: attach it to **every** release, for a launcher looks for it in the release of its own version.
 
 It makes the pacman package where `makepkg` is, the rpm where `rpmbuild` is, and the others anywhere. **Build the launcher on the oldest system it is for**: it does not start on one with an older glibc than the PC it was built on.
 

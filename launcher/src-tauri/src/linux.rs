@@ -615,7 +615,12 @@ const NVIDIA_VKD3D_DISABLE_EXTENSIONS: &str = "VK_NV_raw_access_chains";
 /// needs there, has it again, for a kernel with fixes of its own, and nothing here can see whether this is one.
 /// vkd3d-proton puts copies on that queue too. Read in their source, not tried on the board.
 fn wants_one_queue(card: &LinuxGpu) -> bool {
-    card.vendor == 0x10de || matches!((card.vendor, card.device), (0x1002, 0x13fe | 0x143f))
+    card.vendor == 0x10de || is_bc_250(card)
+}
+
+/// An ASRock BC-250, by its chip's two numbers.
+pub fn is_bc_250(card: &LinuxGpu) -> bool {
+    matches!((card.vendor, card.device), (0x1002, 0x13fe | 0x143f))
 }
 
 /// What vkd3d-proton needs for the native engine. Its preparation is a process beside the game's and hands it what the card's
@@ -833,10 +838,12 @@ pub fn wrap_windows_command(
     if runner.kind == RunnerKind::Umu {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let paths = &config.paths;
+        // (There on a BC-250 alone, and outside the home folder only when XDG_DATA_HOME is.)
+        let driver = crate::bc250::folder().unwrap_or_default();
         let shares = container_shares(
             std::env::var("PRESSURE_VESSEL_FILESYSTEMS_RW").ok().as_deref(),
             home.as_deref(),
-            &[&paths.game_dir, root, &paths.data_dir, &paths.cache_dir, &paths.shader_replace, &prefix],
+            &[&paths.game_dir, root, &paths.data_dir, &paths.cache_dir, &paths.shader_replace, &prefix, &driver],
         );
         if let Some(shares) = shares {
             cmd.env("PRESSURE_VESSEL_FILESYSTEMS_RW", shares);
@@ -851,6 +858,9 @@ pub fn wrap_windows_command(
     }
     let chosen = |name: &str| std::env::var_os(name).is_some() || envs.iter().any(|(key, _)| key == name);
     cmd.envs(card_variables(&gpus, chosen));
+    if let Some(driver) = gpus.first().and_then(|card| crate::bc250::driver(card, chosen)) {
+        cmd.envs(crate::bc250::variables(driver, chosen));
+    }
 
     // Put child in its own process group so stopping the launcher/run terminates Wine/wineserver children cleanly.
     {
@@ -920,6 +930,8 @@ pub struct LinuxGpu {
     pub driver: Option<String>,
     pub driver_id: u64,
     pub has_rt: Option<bool>,
+    /// Whether its driver has `VK_EXT_mesh_shader`; none when nobody said.
+    pub has_mesh: Option<bool>,
     /// Part of the processor: never picked before a card of its own.
     pub integrated: bool,
 }
@@ -965,6 +977,8 @@ struct VulkanDevice {
     is_discrete: bool,
     /// Whether it has `VK_KHR_ray_tracing_pipeline` and `VK_KHR_ray_query`; none when the extensions were not listed.
     has_rt: Option<bool>,
+    /// Whether it has `VK_EXT_mesh_shader`; none likewise.
+    has_mesh: Option<bool>,
     /// Its largest memory of its own, in bytes; 0 when it was not said.
     local_memory: usize,
 }
@@ -990,7 +1004,9 @@ fn parse_vulkaninfo(text: &str) -> Vec<VulkanDevice> {
         }
         let Some(dev) = found.last_mut() else { continue };
         if line.starts_with("Device Extensions:") {
-            dev.has_rt = Some(false);
+            (dev.has_rt, dev.has_mesh) = (Some(false), Some(false));
+        } else if line.starts_with("VK_EXT_mesh_shader ") {
+            dev.has_mesh = Some(true);
         } else if line.starts_with("VK_KHR_ray_tracing_pipeline ") || line.starts_with("VK_KHR_ray_query ") {
             pipeline |= line.starts_with("VK_KHR_ray_tracing_pipeline ");
             query |= line.starts_with("VK_KHR_ray_query ");
@@ -1205,6 +1221,7 @@ fn ask_gpus() -> (bool, Vec<LinuxGpu>) {
             driver: driver.filter(|s| !s.is_empty()),
             driver_id,
             has_rt: vk.and_then(|vk| vk.has_rt),
+            has_mesh: vk.and_then(|vk| vk.has_mesh),
             integrated,
         });
     }
@@ -1225,6 +1242,7 @@ fn ask_gpus() -> (bool, Vec<LinuxGpu>) {
                 driver_id: encode_driver_id(vk.vendor, &vk.driver_version),
                 driver: (!drv.is_empty()).then_some(drv),
                 has_rt: vk.has_rt,
+                has_mesh: vk.has_mesh,
                 integrated: !vk.is_discrete,
             });
         }
@@ -1999,7 +2017,8 @@ VkPhysicalDeviceProperties:
 \tdeviceName        = Intel(R) Arc(tm) B580 Graphics (BMG G21)
 VkPhysicalDeviceVulkan12Properties:
 \tdriverInfo                                           = Mesa 26.3.1-arch3.5
-Device Extensions: count = 3
+Device Extensions: count = 4
+\tVK_EXT_mesh_shader                            : extension revision 1
 \tVK_KHR_ray_query                              : extension revision 1
 \tVK_KHR_ray_tracing_pipeline                   : extension revision 1
 \tVK_KHR_ray_tracing_position_fetch             : extension revision 1
@@ -2035,6 +2054,7 @@ Device Extensions: count = 1
             devices.iter().map(|d| (d.device, d.driver_version.as_str(), d.is_discrete, d.has_rt, d.local_memory)).collect();
         assert_eq!(facts, [(0xe20b, "26.3.1", true, Some(true), 12_733_906_944), (0x4680, "", false, Some(false), 0)]);
         assert_eq!(devices[0].driver_info, "Mesa 26.3.1-arch3.5");
+        assert_eq!([devices[0].has_mesh, devices[1].has_mesh], [Some(true), Some(false)]);
     }
 
     /// The real one of this PC: the card is not asked again, and what is told of it did not change.

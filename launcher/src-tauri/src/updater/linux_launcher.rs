@@ -43,11 +43,16 @@ pub(super) fn sum_in(zip: File) -> Result<Option<String>> {
 
 /// The Linux launcher's file of the release in `offer`: beside its zip at each of its sources.
 pub(super) fn offer_of(offer: &Offer, sha256: String) -> Offer {
+    beside(offer, LINUX_NAME, sha256)
+}
+
+/// Another `file` of the release in `offer`, beside its zip at each of its sources.
+pub(super) fn beside(offer: &Offer, file: &'static str, sha256: String) -> Offer {
     let beside = |source: &Source| match source {
         Source::Host(host) => Some(Source::Host(*host)),
-        Source::Address(address) => address.strip_suffix(ASSET_NAME).map(|folder| Source::Address(format!("{folder}{LINUX_NAME}"))),
+        Source::Address(address) => address.strip_suffix(ASSET_NAME).map(|folder| Source::Address(format!("{folder}{file}"))),
     };
-    Offer { file: LINUX_NAME, sha256, sources: offer.sources.iter().filter_map(beside).collect(), size: None, ..offer.clone() }
+    Offer { file, sha256, sources: offer.sources.iter().filter_map(beside).collect(), size: None, ..offer.clone() }
 }
 
 /// The new launcher's bytes, out of its file, downloaded and checked.

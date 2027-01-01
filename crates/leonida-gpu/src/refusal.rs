@@ -74,8 +74,8 @@ const UPDATE: &str = "Update the graphics driver first: an old one hides what a 
 
 /// The same on an ASRock BC-250, which a newer driver does not help (by Mesa's source, main of 30 December 2026).
 const BC_250: &str = "An ASRock BC-250 needs a Vulkan driver changed for it, a RADV with DirectMesh: Mesa's own RADV had no \
-                      mesh shaders and no barycentrics for this chip in December 2026. Mandy does not bring that driver, \
-                      and nobody of the project has tried the game on this board.";
+                      mesh shaders and no barycentrics for this chip in December 2026. On Linux Mandy's launcher installs \
+                      that driver from PC Setup, and nobody of the project has tried the game on this board.";
 
 /// What the player of a PC with these cards is told to do.
 fn advice(cards: &[Option<Card>]) -> &'static str {
@@ -184,7 +184,7 @@ mod tests {
         let of = |ids: &[(u32, u32)]| advice(&ids.iter().map(|&(vendor, id)| radeon::of_ids(vendor, id)).collect::<Vec<_>>());
         for id in [0x13FE, 0x143F] {
             let said = line("it has no mesh shaders (SM 6.6)", of(&[(0x1002, id)]), &["A card, driver not known".to_owned()]);
-            for part in ["it has no mesh shaders (SM 6.6). An ASRock BC-250 needs", "DirectMesh", "nobody of the project has tried", "This PC: A card"] {
+            for part in ["it has no mesh shaders (SM 6.6). An ASRock BC-250 needs", "DirectMesh", "Mandy's launcher installs that driver from PC Setup", "nobody of the project has tried", "This PC: A card"] {
                 assert!(said.contains(part), "{part} in {said}");
             }
             assert!(!said.contains("Update the graphics driver") && !said.contains("http"), "{said}");

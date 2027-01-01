@@ -4,6 +4,7 @@ import type { Hardware, Paths, RuntimeProgress, SavedLogs, SetupCheck } from '..
 import { t, tBackend } from '../i18n/index.svelte'
 import type { Notify } from './notify'
 import type { SettingsStore } from './settings.svelte'
+import { releaseError } from './releaseError'
 import { setupProblems } from './setupRules'
 import { copyText, messageOf } from '../util'
 
@@ -40,7 +41,31 @@ export function recommendedPreset(hardware: Hardware | null): { console: string;
 const LINK_CHECKS: Readonly<Record<string, string>> = { gpu: 'mandy-releases', driver: 'nvidia-driver' }
 
 /** The fixes that set Proton up (Linux): a download of minutes, with its progress and a Stop. */
-const LONG_FIXES: ReadonlySet<string> = new Set(['runner', 'd3dcompiler'])
+const LONG_FIXES: ReadonlySet<string> = new Set(['runner', 'd3dcompiler', 'bc250'])
+
+/** An ASRock BC-250 without a driver that draws the game (Linux): the player is asked before it is installed. */
+export const DRIVER_CHECK = 'bc250'
+/** The same row once Mandy's driver lies there: its button takes it away. "Fix all" leaves both to the player. */
+export const DRIVER_REMOVE = 'bc250_own'
+const DRIVER_FIXES: ReadonlySet<string> = new Set([DRIVER_CHECK, DRIVER_REMOVE])
+/** Asked once by itself, whatever the answer: this PC's own, like the window's other marks. */
+const DRIVER_ASKED_KEY = 'mandy.bc250Asked'
+
+/** Why the driver was not changed: the codes of an update, in words that are true of a driver. */
+function driverError(error: unknown): string {
+  const message = messageOf(error)
+  if (message.startsWith('[game-running] ')) return t('driver.game_running')
+  if (message.startsWith('[unreachable] ')) return t('driver.unreachable')
+  return releaseError(error)
+}
+
+function driverAsked(): boolean {
+  try {
+    return window.localStorage.getItem(DRIVER_ASKED_KEY) === '1'
+  } catch {
+    return false
+  }
+}
 
 /** The PC checks (PC Setup), their fixes, and the help tools (copy info, save logs). */
 export class SetupStore {
@@ -51,6 +76,9 @@ export class SetupStore {
   #fixProgress = $state<RuntimeProgress | null>(null)
   /** Stop was pressed on the fix under way: the ones after it ("Fix all") are left too. */
   #stopped = $state(false)
+  /** The question about the driver was asked before; its button in PC Setup asks it again (`#askingDriver`). */
+  #driverAsked = $state(driverAsked())
+  #askingDriver = $state(false)
   /** "Diagnostic mode" for the next PLAY and for copy and save logs. */
   diagnostic = $state(false)
   readonly #deps: SetupDeps
@@ -89,6 +117,38 @@ export class SetupStore {
   /** What each fix answered (Rust's text, or its message when it failed), by check id. */
   get results(): Readonly<Record<string, FixResult>> {
     return this.#results
+  }
+
+  get #driverOffered(): boolean {
+    return this.#busy === null && this.#checks.some((c) => c.id === DRIVER_CHECK && c.fix)
+  }
+
+  /** Whether the launcher is to ask about the driver by itself: once, when the board is found. */
+  get asksDriver(): boolean {
+    return this.#driverOffered && !this.#driverAsked
+  }
+
+  /** Whether the player asked to be asked (`askDriver`). */
+  get driverAskedFor(): boolean {
+    return this.#driverOffered && this.#askingDriver
+  }
+
+  /** Its button in PC Setup. */
+  askDriver(): void {
+    this.#askingDriver = true
+  }
+
+  /** The player's answer: only a yes installs it, and one that came to nothing is asked for again at the next start. */
+  async answerDriver(yes: boolean): Promise<void> {
+    this.#askingDriver = false
+    this.#driverAsked = true
+    if (yes) await this.fix(DRIVER_CHECK)
+    if (yes && this.#results[DRIVER_CHECK]?.failed) return
+    try {
+      window.localStorage.setItem(DRIVER_ASKED_KEY, '1')
+    } catch {
+      // Not kept: it is asked again at the next opening.
+    }
   }
 
   /** First run: the game folder or leonida.exe is missing or was refused. */
@@ -147,12 +207,23 @@ export class SetupStore {
     this.#stopped = false
     const result = await this.#fix(id)
     await this.refresh()
+    if (result && DRIVER_FIXES.has(id)) this.#sayDriver(result)
     return result?.text ?? ''
   }
 
-  /** The fixes of every check that offers one, in the order of the list; the gpu and driver links are left out. */
+  /** The yes may come from any page, and the row turns into the other one: a notice says how it went, the row only why it failed. */
+  #sayDriver(result: FixResult): void {
+    if (result.failed) {
+      this.#deps.notify({ tone: 'error', title: t('driver.failed'), body: result.text })
+      return
+    }
+    this.#results = Object.fromEntries(Object.entries(this.#results).filter(([id]) => !DRIVER_FIXES.has(id)))
+    this.#deps.notify({ tone: 'info', title: result.text })
+  }
+
+  /** The fixes of every check that offers one, in the order of the list; the gpu and driver links and the BC-250's driver are left out. */
   async fixAll(): Promise<void> {
-    const fixable = this.#checks.filter((c) => c.fix && !(c.id in LINK_CHECKS))
+    const fixable = this.#checks.filter((c) => c.fix && !(c.id in LINK_CHECKS) && !DRIVER_FIXES.has(c.id))
     const failures: string[] = []
     let reboot = false
     this.#stopped = false
@@ -242,7 +313,8 @@ export class SetupStore {
       const text = await this.#runFix(id)
       result = text === null ? null : { text, failed: false }
     } catch (error) {
-      result = this.#stopped ? null : { text: messageOf(error), failed: true }
+      const text = DRIVER_FIXES.has(id) ? driverError(error) : messageOf(error)
+      result = this.#stopped ? null : { text, failed: true }
     } finally {
       unlisten?.()
       this.#busy = null
@@ -270,6 +342,9 @@ export class SetupStore {
       await commands.openLink(link)
       return null
     }
-    return await commands.pcFix(settings.config, id)
+    const said = await commands.pcFix(settings.config, id)
+    if (id === DRIVER_CHECK) return t('driver.installed')
+    if (id === DRIVER_REMOVE) return t('driver.removed')
+    return said
   }
 }

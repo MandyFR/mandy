@@ -2,6 +2,8 @@
 #![cfg_attr(not(any(test, debug_assertions)), windows_subsystem = "windows")]
 
 mod address_book;
+#[cfg(target_os = "linux")]
+mod bc250;
 mod benchmark;
 mod closing;
 mod config;
@@ -1066,6 +1068,7 @@ async fn pc_fix(app: AppHandle, state: State<'_, Launcher>, config: Config, id: 
         bytes: u64,
         total: Option<u64>,
     }
+    fix_waits_for_the_game(&state, &id).map_err(|error| error.to_string())?;
     let (base, cancel) = (state.base.clone(), state.fix_cancel.clone());
     cancel.store(false, Ordering::SeqCst);
     let result = async_runtime::spawn_blocking(move || {
@@ -1078,6 +1081,13 @@ async fn pc_fix(app: AppHandle, state: State<'_, Launcher>, config: Config, id: 
     .await
     .map_err(|error| error.to_string())?;
     reply(result)
+}
+
+/// The driver of an ASRock BC-250 is not taken from under what draws with it, or prepares to: their next process would find none.
+#[cfg(not(windows))]
+fn fix_waits_for_the_game(state: &Launcher, id: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(id != "bc250_own" || !a_game_runs(state), "[game-running] Close the game first: it uses this driver.");
+    Ok(())
 }
 
 /// Stop, on a fix that shows its progress. The others end by themselves.
@@ -1947,6 +1957,28 @@ mod tests {
         game.wait().unwrap();
         assert!(!touched, "the mods folder was changed under the game");
         assert!(refused.unwrap_err().to_string().starts_with("[game-running] "));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_driver_of_a_bc_250_is_not_taken_away_while_a_game_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = launcher(dir.path());
+        assert!(super::fix_waits_for_the_game(&state, "bc250_own").is_ok());
+        let mut game = super::updater::tests::a_game(dir.path());
+        // (An emulated PC takes a moment to show a process under its name.)
+        let refused = (0..100).find_map(|_| {
+            let refused = super::fix_waits_for_the_game(&state, "bc250_own").err();
+            if refused.is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            refused
+        });
+        let others = super::fix_waits_for_the_game(&state, "bc250");
+        game.kill().unwrap();
+        game.wait().unwrap();
+        assert!(refused.unwrap().to_string().starts_with("[game-running] "));
+        assert!(others.is_ok());
     }
 
     /// A download takes its time: a game started meanwhile is seen before a file of the mods folder is touched.
