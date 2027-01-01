@@ -790,7 +790,12 @@ pub fn set_world(on: bool) {
 
 pub use hook::FriendPin;
 
-/// When a friend has the title's pin on the picture; the minimap and the map show them either way.
+/// Whether the other players stand on the minimap, the map and the compass.
+pub fn set_friends_marked(on: bool) {
+    hook::set_friends_marked(on);
+}
+
+/// When a friend has the title's pin on the picture; it hangs on their mark, so without that there is none.
 pub fn set_friend_pin(when: FriendPin) {
     hook::set_friend_pin(when);
 }

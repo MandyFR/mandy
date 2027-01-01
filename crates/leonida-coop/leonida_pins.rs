@@ -43,6 +43,17 @@ pub fn friend_pin() -> FriendPin {
     FriendPin::ALL.get(usize::from(FRIEND_PIN.load(Ordering::Relaxed))).copied().unwrap_or_default()
 }
 
+static FRIENDS_MARKED: AtomicBool = AtomicBool::new(true);
+
+/// Whether the other players have a mark on the minimap, the pause map and the compass (F1 > Online).
+pub fn set_friends_marked(on: bool) {
+    FRIENDS_MARKED.store(on, Ordering::Relaxed);
+}
+
+pub fn friends_marked() -> bool {
+    FRIENDS_MARKED.load(Ordering::Relaxed)
+}
+
 /// Whether a friend this far has their pin; `had`: they have it now.
 fn pin_wanted(when: FriendPin, had: bool, away_m: f32) -> bool {
     match when {
