@@ -95,18 +95,19 @@ fn files(base: usize, size: u32, entry: u32) {
     }
     mod_files::start_the_menu_host(beside.as_deref(), &dirs, base, size as usize);
     // (That loader was given the size as it is.)
-    let header = if mod_files::is_loaded("vise_core.dll") { None } else { Header::as_its_maker_made_it(base, size, entry) };
+    if !mod_files::is_loaded("vise_core.dll") {
+        as_its_maker_made_it(base, size, entry);
+    }
     mod_files::load_dirs(&dirs, |_| true);
     drop(shown);
     drop(host);
-    // (By its own name again: under another one Windows would map the program a second time. And while the header has its maker's size.)
+    // (By its own name again: under another one Windows would map the program a second time. And once the header has its maker's numbers.)
     if let Some(awaited) = awaited {
         awaited.comes(base);
     }
     let watches = move || {
-        // (Threads they began look at it too, right away.)
-        std::thread::sleep(HEADER_STAYS);
-        drop(header);
+        // (Threads they began change it right away.)
+        std::thread::sleep(CHANGES_COME);
         watch(base, &before)
     };
     if let Err(e) = std::thread::Builder::new().name("mods' changes".into()).stack_size(256 << 10).spawn(watches) {
@@ -202,40 +203,27 @@ fn slot_of(base: usize, function: &str) -> Option<usize> {
     None
 }
 
-/// How long the mods' own threads have to look at the header.
-const HEADER_STAYS: Duration = Duration::from_secs(3);
+/// How long the mods' own threads have to change the game's code before it is looked at.
+const CHANGES_COME: Duration = Duration::from_secs(3);
 
-/// In the header of the game's program in memory: its size and where it begins, as its maker made them. Ours is larger, with a part of our own at its end,
-/// and begins elsewhere; mods that know the game's build by those two numbers would take it for another. The size is put back when this is dropped: what
-/// lies in that part must count as the program's own again.
-struct Header {
-    size: usize,
-    was: u32,
-}
-
-impl Header {
-    /// `None` where the header is not such a one.
-    fn as_its_maker_made_it(base: usize, size: u32, entry: u32) -> Option<Header> {
-        const BEGINS: usize = 0x28;
-        const SIZE: usize = 0x50;
-        let u32_at = |at: usize| Some(u32::from_le_bytes(mem::read_vec(at, 4)?.try_into().ok()?));
+/// The header of the game's program in memory says its size and where it begins as its maker made them. Ours is larger, with a part of our own at its end, and
+/// begins elsewhere; mods that know the game's build by those two numbers would take it for another. It stays so: some look only once the world is there.
+/// (Windows goes by the size it read when it mapped the program, and we by the file's.) `false` where the header is not such a one.
+fn as_its_maker_made_it(base: usize, size: u32, entry: u32) -> bool {
+    const BEGINS: usize = 0x28;
+    const SIZE: usize = 0x50;
+    let u32_at = |at: usize| Some(u32::from_le_bytes(mem::read_vec(at, 4)?.try_into().ok()?));
+    let place = || {
         let head = base + usize::try_from(u32_at(base + 0x3c)?).ok().filter(|at| *at < 0xf00)?;
         let was = u32_at(head + SIZE)?;
-        if u32_at(head)? != u32::from_le_bytes(*b"PE\0\0") || size == 0 || was <= size {
-            return None;
-        }
-        let header = Header { size: head + SIZE, was };
-        (put(header.size, size) && put(head + BEGINS, entry)).then(|| {
-            tracing::info!("mods: for {} s the game's program says it has {size:#x} bytes, as it was made, not {was:#x}", HEADER_STAYS.as_secs());
-            header
-        })
+        (u32_at(head)? == u32::from_le_bytes(*b"PE\0\0") && size != 0 && was > size).then_some((head, was))
+    };
+    let Some((head, was)) = place() else { return false };
+    let done = put(head + SIZE, size) && put(head + BEGINS, entry);
+    if done {
+        tracing::info!("mods: the game's program says it has {size:#x} bytes, as it was made, not {was:#x}");
     }
-}
-
-impl Drop for Header {
-    fn drop(&mut self) {
-        put(self.size, self.was);
-    }
+    done
 }
 
 /// Writes a number into the program's header, which is for reading otherwise.
@@ -333,9 +321,9 @@ fn module_of(address: usize) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// A header of a page of ours: the maker's two numbers stand in it for a while, then the size is ours again.
+    /// A header of a page of ours: the maker's two numbers stand in it.
     #[test]
-    fn the_header_has_its_makers_numbers_for_a_while() {
+    fn the_header_has_its_makers_numbers() {
         #[repr(align(4096))]
         struct Page([u8; 4096]);
         let mut page = Box::new(Page([0; 4096]));
@@ -345,12 +333,11 @@ mod tests {
         page.0[0xd0..0xd4].copy_from_slice(&0xa000u32.to_le_bytes());
         let base = &raw const *page as usize;
         let numbers = || [0xa8, 0xd0].map(|at| u32::from_le_bytes(mem::read_vec(base + at, 4).unwrap().try_into().unwrap()));
-        assert!(Header::as_its_maker_made_it(base, 0xa000, 0x1000).is_none(), "it is as large");
-        let header = Header::as_its_maker_made_it(base, 0x8000, 0x1000).expect("a larger one");
+        assert!(!as_its_maker_made_it(base, 0xa000, 0x1000), "it is as large");
+        assert!(!as_its_maker_made_it(base + 0x10, 0x8000, 0x1000), "no header");
+        assert_eq!(numbers(), [0x9000, 0xa000]);
+        assert!(as_its_maker_made_it(base, 0x8000, 0x1000), "a larger one");
         assert_eq!(numbers(), [0x1000, 0x8000]);
-        drop(header);
-        assert_eq!(numbers(), [0x1000, 0xa000]);
-        assert!(Header::as_its_maker_made_it(base + 0x10, 0x8000, 0x1000).is_none(), "no header");
     }
 
     #[test]
