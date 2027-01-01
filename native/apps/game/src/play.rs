@@ -407,11 +407,11 @@ const STILL: f64 = 600.0;
 /// How one ended that stood still and was ended here for that: Windows' own word for threads that wait for each other.
 const STOOD_STILL: u32 = 0xC000_0194;
 
-/// Whether a program died: in a broken heap, at an address where nothing is, or of its own as it saw that it cannot go on. One that stood still counts as
-/// one, too. Not one that ended with an error it says (1: a full disk, a file that is not there), nor one that was ended (`0xC000013A`: its window was
-/// closed).
+/// Whether a program died: in a broken heap, at an address where nothing is, at an instruction that is none, with a full stack, or of its own as it saw that
+/// it cannot go on (two ways). One that stood still counts as one, too. Not one that ended with an error it says (1: a full disk, a file that is not there),
+/// nor one that was ended (`0xC000013A`: its window was closed).
 fn died(ended: ExitStatus) -> bool {
-    matches!(ended.code().map(|code| code as u32), Some(0xC000_0374 | 0xC000_0005 | 0xC000_0409 | STOOD_STILL))
+    matches!(ended.code().map(|code| code as u32), Some(0xC000_0374 | 0xC000_0005 | 0xC000_001D | 0xC000_00FD | 0xC000_0409 | 0x8000_0003 | STOOD_STILL))
 }
 
 /// How a program ended that [`died`], in words.
@@ -944,7 +944,7 @@ mod tests {
     #[test]
     fn a_maker_that_died_goes_on_and_one_that_gave_up_does_not() {
         // (Each turn: how far it comes, and how it ends. Then how many turns there are, whether the last one died, and what the player is told of.)
-        let cases: [(&[&str], u32, bool, &[u64]); 14] = [
+        let cases: [(&[&str], u32, bool, &[u64]); 17] = [
             (&["26422 0"], 1, false, &[0, 26422]),
             (&["5000 dies", "18497 dies", "26422 0"], 3, false, &[0, 5000, 18497, 26422]),
             (&["18497 dies", "18520 dies", "26422 0"], 2, true, &[0, 18497, 18520]),
@@ -955,6 +955,11 @@ mod tests {
             // (A heap that is broken, as it was seen under Windows, and an address where nothing is, as on a Mac.)
             (&["5000 -1073740940", "26422 0"], 2, false, &[0, 5000, 26422]),
             (&["5000 -1073741819", "26422 0"], 2, false, &[0, 5000, 26422]),
+            // (An instruction that is none, and a breakpoint: so ends what saw a fault of its own.)
+            (&["5000 -1073741795", "26422 0"], 2, false, &[0, 5000, 26422]),
+            (&["5000 -2147483645", "26422 0"], 2, false, &[0, 5000, 26422]),
+            // (A full stack.)
+            (&["5000 -1073741571", "26422 0"], 2, false, &[0, 5000, 26422]),
             // (Before the first program is made.)
             (&["0 dies", "0 dies", "26422 0"], 2, true, &[0]),
             // (Its lines go on, or not even those come.)
