@@ -1975,6 +1975,10 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After vodka-continued 1.1.6-beta.1 (`42230667`, lixonik, GPL-3.0-or-later): new room for uploads is made under no lock.
 
+`crates/leonida-native-pc/src/render/carry.rs` (`Books::take`, `make_room`, `land`)
+
+- After Suspect 3.3.0 (`12b1eae`, DKSus17, GPL-3.0-or-later), its patch 213: lists of copies share the memory their bytes wait in, and none is made or let go behind a lock others need.
+
 `crates/leonida-native-pc/src/render/driver.rs` (`thread`, `stack_of`)
 
 - After Suspect 3.3.0 (`12b1eae`, DKSus17, GPL-3.0-or-later), its patch 221: threads that pipelines are made on have a stack of 64 MiB.
