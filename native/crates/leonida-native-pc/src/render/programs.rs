@@ -15,6 +15,7 @@ use super::desc::Pipeline;
 use super::fast::Map;
 use super::leave_out::LeaveOut;
 use super::light;
+use super::list_bias;
 use super::pipelines::{KEPT, Made, Pipelines};
 use super::slow::{self, On};
 use super::submit::lock;
@@ -43,6 +44,8 @@ pub(crate) struct Program {
     raw: Option<Arc<Made>>,
     pub(crate) samples: u32,
     pub(crate) sample_mask: u32,
+    /// Its depth bias, where the list is to set that ([`list_bias`]).
+    pub(super) bias: Option<list_bias::Bias>,
     /// Which of the passes a player can leave out it is of ([`light::part_of`]).
     light: u8,
     /// One of its programs is among those somebody has left out ([`leave_out`](super::leave_out)).
@@ -303,7 +306,7 @@ impl Programs {
                 let (samples, sample_mask) = of.graphics.as_ref().map_or((1, 1), |g| (g.samples.Count.max(1), g.sample_mask));
                 self.counts.objects.fetch_add(1, Relaxed);
                 let light = light::part_of(&of);
-                Some(Arc::new(Program { light, unwanted, on_purpose: of.pixel.is_some_and(super::pipelines::on_purpose), role: super::recorder::estimate::role_of(&of), adds_up: adds_up(&of), bounded: super::runaway::bounds(of.compute), makes_calls: super::hits::makes_calls(of.compute), alone: super::rays::far::gathers(of.compute), in_turn: in_turn(&of), of, words: words.clone(), whole, quad: OnceLock::new(), raw, samples, sample_mask }))
+                Some(Arc::new(Program { light, bias: of.graphics.as_ref().and_then(list_bias::of), unwanted, on_purpose: of.pixel.is_some_and(super::pipelines::on_purpose), role: super::recorder::estimate::role_of(&of), adds_up: adds_up(&of), bounded: super::runaway::bounds(of.compute), makes_calls: super::hits::makes_calls(of.compute), alone: super::rays::far::gathers(of.compute), in_turn: in_turn(&of), of, words: words.clone(), whole, quad: OnceLock::new(), raw, samples, sample_mask }))
             }
             Err(why) => {
                 self.counts.unknown.fetch_add(1, Relaxed);

@@ -35,6 +35,7 @@ use super::clock;
 use super::crash;
 use super::stood;
 use super::layouts::{self, Bound, Range, Tracker};
+use super::list_bias;
 use super::listing;
 use super::many;
 use super::pipelines::{Made, Rectangles};
@@ -992,6 +993,9 @@ pub(crate) struct Recorder {
     spare: u64,
     /// A mesh pipeline is in place that must not stay there ([`mesh_rest`]).
     mesh: bool,
+    /// The depth bias of the next draw, where its pipeline leaves that to the list, and what the list was told.
+    bias: Option<list_bias::Bias>,
+    told: list_bias::Told,
     near: Near,
     /// How long the open list is, and how long one gets ([`list_cut`]).
     pub(super) units: u32,
@@ -1200,6 +1204,8 @@ impl Recorder {
             too_long: false,
             no_room: false,
             mesh: false,
+            bias: None,
+            told: Default::default(),
             near: Near::new(),
             units: 0,
             cut: list_cut(),
@@ -1761,6 +1767,11 @@ impl Recorder {
                 self.tracker.memory();
             }
             self.emit_for_draw(&list, made);
+            if made.listed && !self.tell_bias() {
+                r.counts.left_out.fetch_add(1, Relaxed);
+                self.write_down(Pipe::Graphics, "LEFT OUT (depth bias)", None, None, None);
+                return;
+            }
             let counted = if listing::on() { listing::count(&list) } else { None };
             let mut drawn = true;
             let began = slow::begins();
@@ -2347,6 +2358,7 @@ impl Recorder {
                 r.counts.masked.fetch_add(1, Relaxed);
                 return None;
             }
+            self.bias = p.bias;
             let made = r.programs.ready(p, quad.is_some())?;
             Some((made, quad.unwrap_or(0xf)))
         }
@@ -2526,6 +2538,22 @@ impl Recorder {
         }
     }
 
+    /// Sets the depth bias of the engine's pipeline behind one of ours that has none of its own ([`list_bias`]). `false`: that cannot be, and a shadow without
+    /// it would lie on what casts it.
+    fn tell_bias(&mut self) -> bool {
+        let (Some(bias), Some(open)) = (self.bias, &mut self.open) else { return false };
+        if self.told.has(bias) || self.told.tell(&open.list, bias) {
+            return true;
+        }
+        // (One that is noted has no such call: from here on it is the list itself.)
+        self.r.lists.plain(open);
+        let told = self.told.tell(&open.list, bias);
+        if !told {
+            self.r.why("a list without a call for the depth bias");
+        }
+        told
+    }
+
     /// Sets a pipeline, its root signature and everything its plan names. `false`: it cannot run.
     unsafe fn arguments(&mut self, list: &ID3D12GraphicsCommandList7, pipe: Pipe, made: &Made, quad: u32) -> bool {
         let (Some(state), Some(signature)) = (made.state(), made.signature.as_ref()) else { return false };
@@ -2549,6 +2577,7 @@ impl Recorder {
             if self.state != state.as_raw() as usize && !self.sets_later(made) {
                 (self.state, self.mesh) = (state.as_raw() as usize, false);
                 made.set(&list);
+                self.told.forget();
             }
             if self.sets[n].signature != signature.as_raw() as usize {
                 self.sets[n].anew(signature.as_raw() as usize);

@@ -1067,6 +1067,12 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
 * **And what these fade with.** What is drawn whole fades in or out some time, and that is a pipeline of its own (the quad mask), which the first draw that fades stood
   still for where no list had it. Behind the two above the start makes up to 512 of them, of the kinds that fade (the world's, and those something of these lists
   faded in), which count against the same room as `preload.rs`. Not where only 4,096 may stay. `LEONIDA_NATIVE_FADES_FIRST=0`: when one is drawn with.
+* **`list_bias.rs`: a shadow's shape is one pipeline, whatever its depth bias.** The engine has one for each depth bias, clamp and slope it draws a shape with,
+  twenty for each shape: a quarter of all that draw. Where the card and Windows take the three values from the list (`DynamicDepthBiasSupported`,
+  `RSSetDepthBias`) a shape is compiled, kept and held once, without a bias and under a name of its own, and the recorder sets the values behind it. The depth
+  is the same to the bit (`list_bias_tests.rs`, on the card and on Windows' software device). Where this is from (RTX 4080) a first start had 77,164 pipelines to make and not
+  100,914, which is 99 s of threads and 570 MiB of disk; in play nothing is faster or slower for it. The first start with this compiles the shapes, and what was kept of
+  them before stays for `LEONIDA_NATIVE_BIAS_IN_LISTS=0`.
 * **What was met on other PCs** and the list of `leonida.exe` does not have can be handed in when it is built, too (`LEONIDA_NATIVE_ELSEWHERE=<file>`, in the
   form of `created.rs`: hashes of programs and states, no program). The step before play makes them with the rest
   (`LEONIDA_NATIVE_PIPELINES_ELSEWHERE=0`: not). Neither file is kept in the source; without them there are none.
@@ -2136,6 +2142,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_TARGET_SPARES=0` | a small texture the engine draws into (a lamp's shadow map) is always made when it is needed; without this one or two of each kind that comes again lie ready (`target_spares.rs`) |
 | `LEONIDA_NATIVE_HAIR_PIECES=0` | the engine's buffer of hair strands has memory as a whole, and not where its parts lie (`hair_pieces.rs`) |
 | `LEONIDA_NATIVE_RENDER_VIEW_HEAPS=3` | three heaps of views from the start on a card with 10 GiB or less too, 30 MiB of it each; `=2`: two on any card, and one more when it is missed (`views/heaps.rs`) |
+| `LEONIDA_NATIVE_BIAS_IN_LISTS=0` | every depth bias of a shadow is a pipeline of its own again (`list_bias.rs`) |
 | `LEONIDA_NATIVE_FADES_FIRST=0` | the forms with the quad mask of what the start makes are made when something first fades, where no list has them (`Programs::fades`) |
 | `LEONIDA_NATIVE_UPSCALER_ANSWERS_AT_ONCE=0` | the engine's questions to the upscaler (where the next picture lies within a pixel, and how many such places there are) wait until nobody records a picture with it, as before; without this only those to AMD's FSR, which answers them itself (`dlss.rs`, `asks_context`) |
 | `LEONIDA_NATIVE_UNHELD=0` | the last job of a view looks without end for a thing the frame's map does not have, which stops the game; without this such a thing is left out of that view for the frame |
