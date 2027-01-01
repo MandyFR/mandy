@@ -1946,6 +1946,7 @@ impl Recorder {
             if groups != asked {
                 r.why_of("the screen's particles asked for more groups than a card may be given", || format!("{asked:?}, run as {groups:?}"));
             }
+            let groups = super::folded::given(groups, indirect.is_some(), || self.program.as_ref().is_some_and(|(_, program)| program.folds));
             let began = slow::begins();
             match indirect {
                 None => list.Dispatch(groups[0], groups[1], groups[2]),

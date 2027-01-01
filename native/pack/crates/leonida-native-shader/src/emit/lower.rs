@@ -4719,6 +4719,12 @@ impl<'a> Lower<'a> {
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
             Input::GroupId(c) => {
                 let id = self.compute_id("groupId.i32", 94, c);
+                if c == 1
+                    && super::folded_groups::of_this_program()
+                    && let (Val::I32(y), Val::I32(z)) = (&id, self.compute_id("groupId.i32", 94, 2))
+                {
+                    return Val::I32(super::folded_groups::joined(&mut self.s.m, self.s.entry, *y, z));
+                }
                 if !self.one_dimensional() {
                     return id;
                 }
