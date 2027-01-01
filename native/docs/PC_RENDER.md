@@ -902,6 +902,12 @@ borrower keeps to the slot only for as long as the view in it is made from the v
 lender's slot is written with other words. Nobody borrows from a place that changed within the last 120 frames. (Without this rule a table named
 whatever the scratch place held last: the sky's light came out orange.)
 
+**The shared tables are filled as a whole** (`ready_tables.rs`; `LEONIDA_NATIVE_RENDER_TABLES_WHOLE=0`: entry by entry). 62 tables are shared by the passes
+of a frame, and the engine fills each once a frame, some 4,500 entries. Its function (`0x4FD29E0`) goes entry by entry through one that has the device copy the
+record, and that one is listened to as well: so every entry was told to `views.rs` twice, and a view of its own was made twice, while other recorders wait for
+the table (`engine/tables.rs`). In its place the records are gathered in the same order, with what still has to be brought to the card, and handed over as one
+copy for each stretch of entries. A table outside the heap goes to the engine's function as before.
+
 ## Barriers
 
 `layouts.rs`. Every texture is at home at both ends of every list of ours: in the layout `COMMON`, or in the one below. In a list, three things leave it: what shaders write
@@ -2067,6 +2073,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_RENDER_ROWS_ASKED=0` | every row is carried to the title, as it was. Without it the rows of textures the game made without a processor view (function at 0x29134B0, water query targets excepted) are not carried to the title, until it asks for that view (`rows_asked.rs`; lines "rows asked") |
 | `LEONIDA_NATIVE_WRITTEN_PARTS=0`, `=check` | large buffers the engine fills in part only are copied whole at each unlock, as they were; or it is looked at whether anything had changed behind what was copied, and the `buffers:` line says how often (`written.rs`) |
 | `LEONIDA_NATIVE_LISTS_NEAR=0` | a list in the title's own memory that a vertex program reads itself, by an address the title sets, is read over the bus, and not copied to the card before the draw (`transfer.rs`, `list_near`: the lights of the city at night are 25 such lists; 0.21 ms a frame less, give or take 0.11, where this is from, on an RTX 5080) |
+| `LEONIDA_NATIVE_RENDER_TABLES_WHOLE=0` | the engine fills the tables its passes share entry by entry, and each entry is told of twice ("Copies of records") |
 | `LEONIDA_NATIVE_RENDER_RINGS=0` | the bounds of the particles' emitters and the list of what the reflections' rays hit stay in the title's memory, across the bus, as they were; without this they are the card's own and come back by a copy (`rings.rs`) |
 | `LEONIDA_NATIVE_RENDER_TIMES=1`, `=2`, `=0`, `=auto` | the card's clock for all frames, or for none; `=auto`: on Intel's cards as on all others (else a few of every 3,600, and on Intel's none) |
 | `LEONIDA_NATIVE_RENDER_TIMES_NAMED=<n>` | how many kinds of work it names (36, and 14 kinds of draws) |

@@ -21,6 +21,8 @@ first one of this folder.
 
 - **Tequila** (GPL-3.0-or-later): the new streamed texture creation budget in `files_card.rs`, by **Marc Mas**
   (`9fa07076`), with later adjustments by **recompdev** (`6c821b9a`).
+- **The engine's shared tables of views filled as a whole** (`render/ready_tables.rs`, with its tests): recompdev's **Tequila** (`2e7bb2b6`, GPL-3.0-or-later), after
+  `fill/descriptors` of **EngineHook** (`dfd0ad8`, GPL-3.0-or-later; `descriptors/walk.rs`, `fill_shared` and `FillBatch::submit_shared`).
 - **Darner**, what its `native/`, `crates/darner-pack`, `crates/darner-shader` and `shaders/replace` had new up to commit
   `0efee44de` (26 December 2026), without TrueKeys, its F1 menu and its own frame generation by XeSS. What those files say of their origins:
 

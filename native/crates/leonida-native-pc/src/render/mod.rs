@@ -144,6 +144,7 @@ mod put_off;
 pub(crate) mod queues;
 pub(crate) mod rays;
 pub(crate) mod read_back;
+mod ready_tables;
 pub(crate) mod recorder;
 mod rectangles;
 mod reserve;
@@ -380,7 +381,7 @@ pub(crate) fn memory_goes(address: usize, bytes: usize) {
 /// Where the renderer changes the game, and what is there before it does.
 #[cfg(test)]
 pub(crate) fn places_of_ours() -> Vec<(usize, &'static [u8])> {
-    hooks::places().into_iter().map(|(rva, code, _)| (rva, code)).chain(rows_asked::places()).collect()
+    hooks::places().into_iter().map(|(rva, code, _)| (rva, code)).chain(rows_asked::places()).chain([ready_tables::place()]).collect()
 }
 
 #[cfg(test)]

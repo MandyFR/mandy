@@ -334,6 +334,8 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     unsafe { super::path_tracing::install(base) }?;
     // SAFETY: as above.
     unsafe { hooks::install(base, r, lists, screen, made) }.map_err(|e| format!("PC renderer: {e}"))?;
+    // SAFETY: as above.
+    unsafe { super::ready_tables::install(base) };
     tracing::info!("PC renderer: it is in the engine's place");
     Ok(())
 }
