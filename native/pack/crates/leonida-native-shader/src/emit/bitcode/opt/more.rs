@@ -1340,7 +1340,7 @@ impl Module {
 
     /// Whether `view` is a handle annotated in place as no UAV (bit 12 of the first word of
     /// its properties clear).
-    fn read_only_view(&self, view: V) -> bool {
+    pub(super) fn read_only_view(&self, view: V) -> bool {
         let Some(Op::Call(f, args)) = self.op_of(view) else {
             return false;
         };

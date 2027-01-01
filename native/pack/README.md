@@ -372,6 +372,9 @@ What the console did twice because it had to, a program can do once (`emit/bitco
   small and how large a field of seven bits and one more can be.
 * **Bits of a word** (`LEONIDA_NATIVE_SHADER_FIELDS_ONCE`, `opt/lean/fields.rs`): a triangle's corners come out of memory in seven bits each, are laid out in ten for the console's export, and
   are read out of that again; halves are packed in pairs and unpacked. Each is one shift and one mask of the word that was read.
+* **A row of a table** (`LEONIDA_NATIVE_SHADER_ROWS_ONCE`, `opt/lean/tables.rs`): the console loads a material's eight colours into registers and has an instruction that takes one by its
+  number. Here that was eight reads, and seven questions for each part of the colour. The place of the one that is wanted is worked out as the places of the eight were.
+  Not on AMD's cards, which read at one place for all lanes at little cost and at a place of each lane's own at more.
 
 ## What an AMD compiler has no register for
 

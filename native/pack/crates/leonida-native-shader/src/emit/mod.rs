@@ -495,6 +495,13 @@ fn quads_in_two() -> bool {
     *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_QUADS_IN_TWO").ok().as_deref()))
 }
 
+/// `LEONIDA_NATIVE_SHADER_ROWS_ONCE` (on; `0` off, [`on_by_default`]): with [`set_lean`], and with [`lean_part::READS`] but on an AMD card, a program that reads
+/// every row of a small table and then picks one by its number reads that one (`bitcode/opt/lean/tables.rs`). In [`crate::SWITCHES`].
+pub(crate) fn rows_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_ROWS_ONCE").ok().as_deref()))
+}
+
 /// An AMD card programs are made for with the care its driver wants ([`set_radeon`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Radeon {

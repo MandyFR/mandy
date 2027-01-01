@@ -72,6 +72,7 @@ mod mesh;
 mod outputs;
 mod parts;
 mod rounds;
+mod tables;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -2402,6 +2403,10 @@ impl Module {
                 self.lean_fuse_cbuffer_rows(cfg.cse == CseScope::AllCrossBlock);
             }
             self.lean_coalesce_raw_loads(cfg.wide_shifted_loads);
+        }
+        if passes & (LOADS | DEAD) == (LOADS | DEAD) && crate::emit::rows_once() && self.lean_read_one_row() {
+            self.lean_drop_dead();
+            self.lean_merge(passes, cfg);
         }
         if passes & (FOLD | DEAD) == (FOLD | DEAD) && !self.blocks.is_empty() {
             if self.no_helper_lanes

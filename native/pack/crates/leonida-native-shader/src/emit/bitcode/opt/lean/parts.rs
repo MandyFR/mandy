@@ -69,6 +69,11 @@ impl Module {
                 break;
             }
         }
+        // (Not on an AMD card, where reads at one place for all lanes are cheap beside one at a place of each lane's own. Not measured.)
+        if has(READS) && crate::emit::radeon().is_none() && crate::emit::rows_once() && self.lean_read_one_row() {
+            self.lean_drop_dead();
+            self.lean_merge(passes, CONFIG);
+        }
         if has(WAVES) && self.no_helper_lanes && self.lean_fold_exec_masks() {
             self.lean_prune();
             self.lean_merge_linear_blocks();
