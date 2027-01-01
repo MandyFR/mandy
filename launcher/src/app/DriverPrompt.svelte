@@ -33,7 +33,7 @@
   >
     <b id="driver-title">{t('driver.ask.title')}</b>
     <p id="driver-body">{t('driver.ask.body', { page: t('nav.setup') })}</p>
-    <p id="driver-risk" class="risk">{t('driver.ask.risk')}</p>
+    <p id="driver-risk" class="risk">{t('driver.ask.risk', { page: t('nav.setup') })}</p>
     <div class="acts">
       <Button variant="ghost" small onclick={no}>{t('driver.ask.no')}</Button>
       <Button variant="primary" small onclick={() => void setup.answerDriver(true)}>{t('driver.ask.yes')}</Button>

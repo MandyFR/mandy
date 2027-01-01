@@ -68,7 +68,7 @@ describe('the question about the driver of an ASRock BC-250', () => {
     await waitFor(() => expect(box()).toBeInTheDocument())
     expect(box()).toHaveTextContent('you can remove it in PC Setup')
     expect(box()).toHaveAccessibleDescription(
-      /nobody has confirmed that the game works with it.*can freeze.*Save your work first/,
+      /Nobody has tried it on a real BC-250 yet.*can freeze.*Save your work first.*remove the driver in PC Setup before/,
     )
     expect(button('Not now')).toHaveFocus()
     expect(fixes()).toEqual([])

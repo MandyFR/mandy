@@ -160,7 +160,7 @@
   "crash.device_lost": "O driver de vídeo foi reiniciado (0x887A0005).",
   "driver.ask.body": "O jogo precisa de mesh shaders, que o driver gráfico do Mesa não tem para esta placa. O Mandy pode instalar um que os tem: DirectMesh, feito para a BC-250. Só o jogo o usa, o seu sistema mantém o próprio driver, e você pode removê-lo em {page}.",
   "driver.ask.no": "Agora não",
-  "driver.ask.risk": "Experimental: ninguém confirmou que o jogo funciona com ele. Partes da imagem podem faltar, e o PC inteiro pode travar até você reiniciá-lo. Salve o seu trabalho antes.",
+  "driver.ask.risk": "Ninguém o testou ainda em uma BC-250 de verdade. Partes da imagem podem faltar, e o PC inteiro pode travar. Salve o seu trabalho antes. Se travar, segure o botão de energia até o PC desligar, ligue-o de novo e remova o driver em {page} antes de abrir o jogo.",
   "driver.ask.title": "Este PC tem uma ASRock BC-250",
   "driver.ask.yes": "Instalar o driver",
   "driver.failed": "Não foi possível mudar o driver da BC-250.",

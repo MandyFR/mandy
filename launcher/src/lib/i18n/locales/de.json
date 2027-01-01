@@ -160,7 +160,7 @@
   "crash.device_lost": "Der Grafiktreiber wurde zurückgesetzt (0x887A0005).",
   "driver.ask.body": "Das Spiel braucht Mesh-Shader, die der Grafiktreiber von Mesa für dieses Board nicht hat. Mandy kann einen installieren, der sie hat: DirectMesh, für das BC-250 gemacht. Nur das Spiel benutzt ihn, Ihr System behält seinen eigenen Treiber, und Sie können ihn unter {page} wieder entfernen.",
   "driver.ask.no": "Nicht jetzt",
-  "driver.ask.risk": "Experimentell: Niemand hat bestätigt, dass das Spiel damit läuft. Teile des Bildes können fehlen, und der ganze PC kann einfrieren, bis Sie ihn neu starten. Speichern Sie vorher Ihre Arbeit.",
+  "driver.ask.risk": "Auf einem echten BC-250 hat ihn noch niemand ausprobiert. Teile des Bildes können fehlen, und der ganze PC kann einfrieren. Speichern Sie vorher Ihre Arbeit. Friert er ein, halten Sie den Einschaltknopf gedrückt, bis der PC aus ist, starten Sie ihn neu und entfernen Sie den Treiber unter {page}, bevor Sie das Spiel wieder starten.",
   "driver.ask.title": "Dieser PC hat ein ASRock BC-250",
   "driver.ask.yes": "Treiber installieren",
   "driver.failed": "Der Treiber für das BC-250 konnte nicht geändert werden.",

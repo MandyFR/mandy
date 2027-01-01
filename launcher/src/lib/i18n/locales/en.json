@@ -160,7 +160,7 @@
   "crash.device_lost": "The graphics driver reset (0x887A0005).",
   "driver.ask.body": "The game needs mesh shaders, which Mesa's own graphics driver does not have for this board. Mandy can install one that has them: DirectMesh, made for the BC-250. The game alone uses it, your system keeps its own driver, and you can remove it in {page}.",
   "driver.ask.no": "Not now",
-  "driver.ask.risk": "Experimental: nobody has confirmed that the game works with it. Parts of the picture can be missing, and the whole PC can freeze until you restart it. Save your work first.",
+  "driver.ask.risk": "Nobody has tried it on a real BC-250 yet. Parts of the picture can be missing, and the whole PC can freeze. Save your work first. If it freezes, hold the power button until the PC is off, start it again, and remove the driver in {page} before you start the game.",
   "driver.ask.title": "This PC has an ASRock BC-250",
   "driver.ask.yes": "Install the driver",
   "driver.failed": "The driver for the BC-250 could not be changed.",

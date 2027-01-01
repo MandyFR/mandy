@@ -160,7 +160,7 @@
   "crash.device_lost": "Le pilote graphique s’est réinitialisé (0x887A0005).",
   "driver.ask.body": "Le jeu a besoin des mesh shaders, que le pilote graphique de Mesa n’a pas pour cette carte. Mandy peut en installer un qui les a : DirectMesh, fait pour la BC-250. Seul le jeu l’utilise, ton système garde son propre pilote, et tu peux le retirer dans {page}.",
   "driver.ask.no": "Pas maintenant",
-  "driver.ask.risk": "Expérimental : personne n’a confirmé que le jeu marche avec. Des parties de l’image peuvent manquer, et tout le PC peut se figer jusqu’à ce que tu le redémarres. Enregistre ton travail avant.",
+  "driver.ask.risk": "Personne ne l’a encore essayé sur une vraie BC-250. Des parties de l’image peuvent manquer, et tout le PC peut se figer. Enregistre ton travail avant. S’il se fige, garde le bouton d’alimentation enfoncé jusqu’à l’arrêt, rallume, puis retire le pilote dans {page} avant de relancer le jeu.",
   "driver.ask.title": "Ce PC a une ASRock BC-250",
   "driver.ask.yes": "Installer le pilote",
   "driver.failed": "Le pilote de la BC-250 n’a pas pu être changé.",

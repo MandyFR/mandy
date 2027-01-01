@@ -160,7 +160,7 @@
   "crash.device_lost": "El controlador gráfico se reinició (0x887A0005).",
   "driver.ask.body": "El juego necesita mesh shaders, que el controlador gráfico de Mesa no tiene para esta placa. Mandy puede instalar uno que sí los tiene: DirectMesh, hecho para la BC-250. Solo lo usa el juego, tu sistema conserva su propio controlador y puedes quitarlo en {page}.",
   "driver.ask.no": "Ahora no",
-  "driver.ask.risk": "Experimental: nadie ha confirmado que el juego funcione con él. Pueden faltar partes de la imagen, y todo el PC puede quedarse congelado hasta que lo reinicies. Guarda antes tu trabajo.",
+  "driver.ask.risk": "Nadie lo ha probado aún en una BC-250 de verdad. Pueden faltar partes de la imagen, y todo el PC puede quedarse congelado. Guarda antes tu trabajo. Si se congela, mantén pulsado el botón de encendido hasta que se apague, vuelve a encenderlo y quita el controlador en {page} antes de abrir el juego.",
   "driver.ask.title": "Este PC tiene una ASRock BC-250",
   "driver.ask.yes": "Instalar el controlador",
   "driver.failed": "No se pudo cambiar el controlador de la BC-250.",
