@@ -21,6 +21,10 @@ first one of this folder.
 
 - **Tequila** (GPL-3.0-or-later): the new streamed texture creation budget in `files_card.rs`, by **Marc Mas**
   (`9fa07076`), with later adjustments by **recompdev** (`6c821b9a`).
+- **The engine's shared tables of views filled as a whole** (`render/ready_tables.rs`, with its tests): recompdev's **Tequila** (`2e7bb2b6`, GPL-3.0-or-later), after
+  `fill/descriptors` of **EngineHook** (`dfd0ad8`, GPL-3.0-or-later; `descriptors/walk.rs`, `fill_shared` and `FillBatch::submit_shared`).
+- **A slot that was found to keep the texture it shows is not looked at again until something of it changes** (`render/views.rs`, `SEEN_KEPT`): recompdev's
+  **Tequila** (`149c990d`, GPL-3.0-or-later). Its counts for each thread and its shorter ways for constants and tables are not taken.
 - **Vodka** by skuza (`github.com/skuza-oss/vodka`, GPL-3.0-or-later): its `ff08ad6` and `e9debac` (vodka#4069, reported in vodka#4921) are the source of the
   raw mouse input looked at once a second and taken back from an overlay (`leonida-native-input` `mouselook.rs`, `keep_raw_mouse`), by way of the classic engine's.
 - **Darner**, what its `native/`, `crates/darner-pack`, `crates/darner-shader` and `shaders/replace` had new up to commit
@@ -108,6 +112,9 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
 - **Sunlight in pictures more than 4096 pixels wide** (`leonida_native_shader` `emit/by_hash/code.rs`, "Lighting tiles", and the same word in
   sixteen programs of `shaders/replace`): the places in the title's programs and the wider word are kelvaroq's, by fablinoo and
   contributors (GPL-3.0-or-later), by way of Vodka (`github.com/skuza-oss/vodka` pull request 3916 by challi1337, GPL-3.0-or-later).
+- **The tile balance of the ray traced shadows held to its twelve slices** (`leonida_native_shader` `emit/by_hash/code.rs`, "What the tiles of the sun's ray
+  traced shadows cost"): larp-more-better by cuddlyblanket (`v0.8.1`, `82a3657`, `crates/larp-shader/src/emit/tile_balance.rs`, GPL-3.0-or-later), by way of
+  the classic engine, which has the same two words. Written here: the test.
 - **Room for every recording job, a thread that waits for its turn at a queue** (`leonida-native-pc` `engine/phase_room.rs`, `engine/queue_put.rs`,
   and `engine/mapped.rs` for their tests): Clancy 2.1 (GPL-3.0-or-later), by way of Hustler AMD (`6c78810`, GPL-3.0-or-later).
 - **When a recording job may go ahead of its turn, and recording threads that are woken late** (`leonida-native-pc` `engine/order.rs`, "What keeps a
@@ -225,7 +232,7 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
 - `crates/leonida-native-pc/shaders/nis`: NVIDIA Image Scaling, MIT, Copyright (c) 2022 NVIDIA CORPORATION & AFFILIATES (its `LICENSE.txt`).
 - `crates/leonida-native-pc/shaders/cas.hlsl`, `rcas.hlsl`: written out from AMD FidelityFX CAS and FSR 1, MIT, Copyright (c) Advanced Micro Devices, Inc.
 - `crates/leonida-native-pc/src/engine/rain.rs`: Larp-Universal-Rain-Fix by KetcappDev, MIT.
-- `crates/leonida-native-pc/src/engine/view_angle.rs`: written with gta6-fov-wheel by ChuangHoward902 (MIT) as a reference; no code of it.
+- `crates/leonida-native-pc/src/engine/view_angle.rs`: written with the fov-wheel mod by ChuangHoward902 (MIT) as a reference; no code of it.
 - `crates/leonida-native-formats` uses `fast-bcpack` by Sergey Aksenov, MIT or Apache-2.0.
 
 ## What each file said of its origin
@@ -735,7 +742,7 @@ The lines of the first commit that named somebody, with their numbers there. The
 
 `crates/leonida-native-pc/src/engine/view_angle.rs`
 
-- 3: References (MIT, no code imported): ChuangHoward902/gta6-fov-wheel,
+- 3: References (MIT, no code imported): the fov-wheel mod by ChuangHoward902,
 - 7: See also larpcity/larp#490 for the horizontal 16:9 convention.
 
 `crates/leonida-native-pc/src/engine/weather.rs`
@@ -2059,6 +2066,29 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - From clancy-larp v3.1.17 (`d89b16bb`, ka1qux, GPL-3.0-or-later): a pipeline the driver refuses for a moment is asked for again. That no draw waits meanwhile, and that what the
   driver was at for long is not asked for again, is ours.
+
+`crates/leonida-native-pc/src/render/space/portions.rs`, `src/render/space.rs`, `src/render/views.rs` (`lasts`), `src/render/files_card.rs` (`flying`), `src/system/pieces.rs`
+(`later`, `lend`, `not_lent`) and their tests; `../launcher/src-tauri/src/linux.rs` (`MESA_WAITS`)
+
+- After Suspect 3.3.1 (DKSus17, GPL-3.0-or-later), its patches 162 to 165, 167 and 181: one of AMD's cards under Linux has only those portions of the title's memory open
+  that somebody uses, and memory it has open does not go back. Found, written and measured by Michael, one of Suspect's testers, on an RX 9070. That a closed portion is opened
+  by whoever asks whether it is there, that nobody keeps an address in one, and that the launcher sets Mesa's word are ours. Not tried on such a card here.
+
+`crates/leonida-native-pc/src/render/again.rs` and the lines that ask it in `src/render/recorder.rs`, `src/render/layouts.rs` and `src/render/textures.rs`
+
+- The idea alone, that the end of the picture makes its tables only when they change, is from the notes on `lean_post` in CNF 2.0's `settings.md`. Its source is not
+  published; which volumes these are, how they are told and the code are ours.
+
+`crates/leonida-native-pc/src/render/rays.rs` (`Stands`) and `src/render/structures.rs` (`prepare`)
+
+- After Darner (`ae9de618`, GPL-3.0-or-later): a structure that is brought up to date finds its triangles unpacked and the driver's sizes as they were. There they lie
+  in a buffer of their own and go by what the record says; that they lie behind the structure's corners and go with it, and go along with its smaller copy, is ours.
+  That the driver is asked once for each number of instances is as in Tequila (`render/rays/prebuild.rs`, GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/render/pipelines.rs` (`with_spare`)
+
+- After Darner (`9e91b443`, GPL-3.0-or-later), which keeps 8,192 pipelines on a PC with 16 GB if 12 of them are free as it starts, and measured what it saves of waits. That it
+  goes by what is free from one second to the next is as in Suspect 3.3.0 (DKSus17, GPL-3.0-or-later). The code is ours.
 
 `crates/leonida-native-pc/src/engine/object_room.rs` (`TASKS_POOL`), `../apps/leonida/src/crowd_room.rs` (models of 192 bytes) (both engines)
 

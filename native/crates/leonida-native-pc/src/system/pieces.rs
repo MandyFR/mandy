@@ -7,10 +7,14 @@
 //! keeps the section for good, whatever is closed and even when the process is gone: each start of the game cost the PC 2 GB until its next.
 //!
 //! So a piece is opened by its address when it is new. Before anybody has it, there is nothing in it to lose.
+//!
+//! Not so with one of AMD's cards under Linux ([`later`]): there nothing is opened before the card is shown it, and then no more than the portions somebody
+//! needs (`render::space::portions`). Opening writes nothing into the pages there, so nothing can be lost. And what is open costs with every list that goes
+//! out: nothing of this kind can be put away, and the system's driver looks through all its pages each time.
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{OnceLock, PoisonError, RwLock};
+use std::sync::{Mutex, OnceLock, PoisonError, RwLock};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -26,7 +30,8 @@ use crate::d3d::err;
 use crate::render::ours;
 use crate::render::slow::{self, On};
 
-/// Whole pages of 64 KiB, and the heap they are for the card (none: there was no card when they were new). They stay as long as the process does.
+/// Whole pages of 64 KiB, and the heap they are for the card (none: there was no card when they were new, or it is [`later`]). They stay as long as the
+/// process does.
 #[derive(Clone, Debug)]
 pub(crate) struct Piece {
     pub(crate) from: usize,
@@ -60,8 +65,93 @@ static CARD: OnceLock<ID3D12Device13> = OnceLock::new();
 /// What is new from here on is opened with this device.
 pub(crate) fn open_with(device: &ID3D12Device) -> Result<(), String> {
     let device = device.cast().map_err(err("a device that opens memory in place"))?;
+    LATER.get_or_init(|| is_later(&device));
     CARD.get_or_init(|| device);
     Ok(())
+}
+
+/// See [`later`].
+static LATER: OnceLock<bool> = OnceLock::new();
+
+/// Whether memory is opened when the card is first shown it, and not when it is new: with one of AMD's cards under Wine, where Mesa waits for its mappings
+/// ([`WAITS`]). Without that a frame can read something before it is there. `LEONIDA_NATIVE_PIECES_LATER` says otherwise: `1` for it all the same there,
+/// `0` for never. On Windows it is never so, whatever anybody says.
+#[inline]
+pub(crate) fn later() -> bool {
+    LATER.get().is_some_and(|&later| later)
+}
+
+/// Mesa's option that lists wait until the memory they use is mapped. It has to be there when the driver is loaded, before this program runs: whoever
+/// starts it says so (the launcher does).
+const WAITS: &str = "radv_wait_for_vm_map_updates";
+
+fn is_later(card: &ID3D12Device13) -> bool {
+    if !crate::panels::on_wine() || maker(card) != AMD {
+        return false;
+    }
+    // (Mesa takes no other word for yes.)
+    let waits = std::env::var(WAITS).is_ok_and(|said| said == "true");
+    let later = opens_later(true, waits, std::env::var("LEONIDA_NATIVE_PIECES_LATER").ok().as_deref());
+    if !waits {
+        let slow = if later { "" } else { " all of the title's memory is open to the card at once, which costs with every list that goes out (some 5 frames a second were seen), and" };
+        tracing::warn!("memory: {WAITS}=true is not set. Without it{slow} the card's driver may read memory that is not mapped yet. The launcher sets it; by hand it goes in front of what starts Proton");
+    }
+    tracing::info!(
+        "memory: {} (LEONIDA_NATIVE_PIECES_LATER: 1 portion by portion, 0 never)",
+        if later { "the title's own is opened for the card portion by portion, as somebody asks for it" } else { "the title's own is opened for the card when it is new" }
+    );
+    later
+}
+
+fn opens_later(wine: bool, waits: bool, asked: Option<&str>) -> bool {
+    wine && match asked.map(str::trim) {
+        Some("1" | "on") => true,
+        Some("0" | "off") => false,
+        _ => waits,
+    }
+}
+
+/// Whether a portion that was opened so is closed again when nobody has used it for a while (`LEONIDA_NATIVE_PIECES_CLOSE=0`: it stays open).
+pub(crate) fn closes() -> bool {
+    static CLOSES: OnceLock<bool> = OnceLock::new();
+    *CLOSES.get_or_init(|| !matches!(std::env::var("LEONIDA_NATIVE_PIECES_CLOSE").ok().as_deref().map(str::trim), Some("0" | "off")))
+}
+
+/// Memory that is no piece and that the card has open all the same, by where it begins and ends, and how often. Linux's driver for AMD's cards refuses
+/// every list from the moment pages of something that is open are gone, whatever that list uses: the picture stands still for good. So they stay as long as
+/// they are in here ([`super::memory::empty`]).
+static LENT: Mutex<BTreeMap<[usize; 2], u32>> = Mutex::new(BTreeMap::new());
+
+/// The card is about to open memory that is no piece. Whoever does that looks afterwards whether it is there: from here on it stays.
+pub(crate) fn lend(of: [usize; 2]) {
+    *LENT.lock().unwrap_or_else(PoisonError::into_inner).entry(of).or_default() += 1;
+}
+
+/// The card does not have it open any more.
+pub(crate) fn returned(of: [usize; 2]) {
+    let mut lent = LENT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(times) = lent.get_mut(&of) {
+        *times -= 1;
+        if *times == 0 {
+            lent.remove(&of);
+        }
+    }
+}
+
+/// Does something with what the card does not have open of some memory, run by run. (Nobody opens any more of it meanwhile.)
+pub(crate) fn not_lent(at: usize, bytes: usize, mut each: impl FnMut(usize, usize)) {
+    let lent = LENT.lock().unwrap_or_else(PoisonError::into_inner);
+    let (mut from, end) = (at, at + bytes);
+    // (In the order of where they begin: what one that begins earlier covers is left out, whatever a later one says.)
+    for &[begin, to] in lent.keys().filter(|[begin, to]| *begin < end && *to > at) {
+        if begin > from {
+            each(from, begin - from);
+        }
+        from = from.max(to);
+    }
+    if from < end {
+        each(from, end - from);
+    }
 }
 
 /// The piece an address lies in. (None: nothing is there, or it came from somewhere else.)
@@ -97,7 +187,7 @@ pub(super) fn fill(at: usize, bytes: usize) -> bool {
     }
     let began = Instant::now();
     let (mut card_at, mut stayed) = (0, false);
-    let heap = CARD.get().and_then(|card| match opened(card, at, bytes, stay_budget(card)) {
+    let heap = CARD.get().filter(|_| !later()).and_then(|card| match opened(card, at, bytes, stay_budget(card)) {
         Ok((heap, va, kept)) => {
             (card_at, stayed) = (va, kept);
             Some(heap)
@@ -194,10 +284,12 @@ fn budget_for(maker: u32, asked: Option<&str>) -> u64 {
     match asked {
         Some("1") => u64::MAX,
         Some(mb) if mb.parse::<u64>().is_ok() => mb.parse::<u64>().map_or(0, |mb| mb.saturating_mul(1 << 20)),
-        _ if maker == 0x1002 => 3 << 30,
+        _ if maker == AMD => 3 << 30,
         _ => 0,
     }
 }
+
+const AMD: u32 = 0x1002;
 
 /// Who made the card (0: not to be had).
 fn maker(card: &ID3D12Device13) -> u32 {
@@ -259,6 +351,53 @@ mod tests {
         assert_eq!((budget_for(0x1002, None), budget_for(0x10de, None)), (3 << 30, 0));
         assert_eq!((budget_for(0x1002, Some("0")), budget_for(0x10de, Some("512")), budget_for(0, Some("1"))), (0, 512 << 20, u64::MAX));
         assert_eq!(budget_for(0x1002, Some("x")), 3 << 30);
+    }
+
+    #[test]
+    fn memory_is_opened_later_under_wine_alone_where_mesa_waits_or_it_is_asked_for() {
+        let asked = [None, Some("1"), Some(" on "), Some("0"), Some("off"), Some("")];
+        assert_eq!(asked.map(|asked| opens_later(true, true, asked)), [true, true, true, false, false, true]);
+        assert_eq!(asked.map(|asked| opens_later(true, false, asked)), [false, true, true, false, false, false]);
+        assert_eq!(asked.map(|asked| opens_later(false, true, asked)), [false; 6]);
+    }
+
+    /// On Windows a piece has its heap from when it is new, as ever.
+    #[test]
+    fn windows_opens_a_piece_when_it_is_new() {
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        open_with(&gpu.device).expect("a device that opens memory in place");
+        if crate::panels::on_wine() {
+            return;
+        }
+        let at = new(PAGE, 0).expect("a piece");
+        assert!(!later() && around(at).expect("the piece").heap.is_some());
+    }
+
+    #[test]
+    fn what_is_lent_stays() {
+        let runs = |at, bytes| {
+            let mut all = Vec::new();
+            not_lent(at, bytes, |at, bytes| all.push((at, bytes)));
+            all
+        };
+        // (Addresses nobody has.)
+        const A: usize = 0x7000_0000_0000;
+        assert_eq!(runs(A, 100), [(A, 100)]);
+        lend([A + 20, A + 40]);
+        lend([A + 20, A + 40]);
+        lend([A + 60, A + 80]);
+        assert_eq!(runs(A, 100), [(A, 20), (A + 40, 20), (A + 80, 20)]);
+        assert_eq!(runs(A + 30, 40), [(A + 40, 20)]);
+        assert_eq!((runs(A + 20, 20), runs(A + 40, 20), runs(A + 80, 5)), (vec![], vec![(A + 40, 20)], vec![(A + 80, 5)]));
+        // One within another: what the longer one covers stays.
+        lend([A + 15, A + 50]);
+        assert_eq!(runs(A, 100), [(A, 15), (A + 50, 10), (A + 80, 20)]);
+        returned([A + 15, A + 50]);
+        returned([A + 20, A + 40]);
+        assert_eq!(runs(A, 50), [(A, 20), (A + 40, 10)]);
+        returned([A + 20, A + 40]);
+        returned([A + 60, A + 80]);
+        assert_eq!(runs(A, 100), [(A, 100)]);
     }
 
     /// The log's line of what lies beside the card has what stays in reach, though the card was never shown it; what is put away takes nothing there.

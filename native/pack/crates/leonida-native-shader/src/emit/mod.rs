@@ -767,6 +767,12 @@ pub fn joins_additions(hash: u64) -> bool {
 /// The program that sorts the rays of the indirect light by their ways ([`joins_additions`]).
 const BINNED_RAYS: u64 = 0xcb6a_dcc6_da26_13ff;
 
+/// On RX 6000 cards: the program that cuts out the projected decals, whose places in the heap are said to differ between the lanes and keep saying so
+/// through every clean-up (`shader.rs`, `places_differ`). The other one of which that is said opens no place there in its finished form.
+pub fn says_its_places_apart(hash: u64) -> bool {
+    radeon() == Some(Radeon::Rdna2) && hash == shader::DECALS_CUT
+}
+
 /// `LEONIDA_NATIVE_SHADER_WHOLE_WAVES` (on; `0` off, [`on_by_default`]): on AMD's cards from the RX 9000 on (and under Wine those of the kind
 /// `amd-64-later`) the compute programs [`WHOLE_WAVE_PROGRAMS`], whose lanes never meet, ask for waves of 64 lanes and do not leave the width to the
 /// driver. The same threads run the same code. In [`crate::SWITCHES`]. (Origin: NOTICE.md.)
@@ -943,10 +949,7 @@ thread_local! {
 
 /// Runs `f` as if nobody had asked for [`set_lean`], on this thread: the other form of a program that some driver refuses as it is.
 pub fn without_lean<R>(f: impl FnOnce() -> R) -> R {
-    let before = PLAIN.replace(true);
-    let out = f();
-    PLAIN.set(before);
-    out
+    crate::switched::with(&PLAIN, true, f)
 }
 
 thread_local! {
@@ -960,10 +963,8 @@ thread_local! {
 /// against the depth that is there throws them away. Every other pixel writes its own depth. Only for a pipeline that tests for *greater* and has no
 /// use for a pixel that fails (`render/by_depth.rs` of the native renderer). `None`: this program cannot be made so. (Origin: NOTICE.md.)
 pub fn with_kills_by_depth(f: impl FnOnce() -> Result<HostShader, ShaderError>) -> Option<Result<HostShader, ShaderError>> {
-    let before = BY_DEPTH.replace(true);
     MADE_BY_DEPTH.set(false);
-    let out = f();
-    BY_DEPTH.set(before);
+    let out = crate::switched::with(&BY_DEPTH, true, f);
     (out.is_err() || MADE_BY_DEPTH.get()).then_some(out)
 }
 
@@ -1097,10 +1098,7 @@ thread_local! {
 /// Runs `f` with each thread of this thread's mesh programs taking `lanes` of the console's lanes at once, 2 or 4, where the program can be made so
 /// and a wave of the host's then still holds whole ones of the console's (`bitcode/weave.rs`).
 pub fn with_mesh_lanes<R>(lanes: u32, f: impl FnOnce() -> R) -> R {
-    let before = MESH_LANES.replace(lanes);
-    let out = f();
-    MESH_LANES.set(before);
-    out
+    crate::switched::with(&MESH_LANES, lanes, f)
 }
 
 pub(crate) fn mesh_lanes() -> u32 {

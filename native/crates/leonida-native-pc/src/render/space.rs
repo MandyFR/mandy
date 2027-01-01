@@ -25,6 +25,7 @@
 //! handles: opening memory by its address loses what others write there meanwhile ([`crate::system::pieces`]). But only the granules somebody
 //! asked for are the title's from then on, and who asked is kept ([`Wants`]): where nobody needs that memory (any more), a buffer that does not
 //! either gets the card's instead ([`Space::hold`]). Else the engine's largest buffers would end up behind the bus, one after the other.
+//! (With one of AMD's cards under Linux it is opened portion by portion: [`portions`].)
 //!
 //! The finished programs name constants by a short address, below 2 GiB ([`SHORT`]). Constants that lie higher get a second address there
 //! that shows the same memory ([`Space::short`]): addresses nobody else is given, because we take them from the process first. What is
@@ -58,6 +59,9 @@ use super::slow::{self, On};
 use super::views::Mapped;
 use crate::d3d::err;
 use crate::system::pieces;
+
+mod portions;
+use portions::{Behind, Opened};
 
 /// Title addresses lie below this, as all of a program's do. (The title's own heaps lie where Windows puts them: terabytes up.)
 pub(crate) const SPAN: u64 = 1 << 47;
@@ -324,6 +328,10 @@ struct Backing {
     left: Map<u64, u64>,
     /// Granules that have only what [`Space::copy_for_now`] put there: some bytes of the title's, and nothing around them.
     copied: BTreeSet<u64>,
+    /// The portions of the title's own memory that are open, by block and number ([`portions`]).
+    open: BTreeMap<(usize, usize), Opened>,
+    /// Those that were closed, which go when the queue has come so far.
+    closed: VecDeque<(u64, Opened)>,
 }
 
 /// Who needs the title's own memory in a granule.
@@ -480,9 +488,11 @@ struct Shown {
     to: u64,
     /// The same without its first granule, and without the first two, for views of 12-byte texels.
     later: [OnceLock<ID3D12Resource>; 2],
-    heap: ID3D12Heap,
-    /// When opening by address succeeded here. Pre-opened pieces have no timestamp.
+    memory: Behind,
+    /// When opening by address succeeded here. Pieces, and what is opened portion by portion, have no timestamp.
     opened: Option<Instant>,
+    /// It is no piece ([`pieces`]): the portions of it that are open are lent.
+    lent: bool,
     flags: D3D12_RESOURCE_FLAGS,
 }
 
@@ -560,6 +570,10 @@ pub(crate) struct Counts {
     pub(crate) no_second: AtomicU64,
     /// Granules seen from a window that begins earlier.
     pub(crate) earlier: AtomicU64,
+    /// Portions of the title's own memory that were opened, closed again, and could not be opened ([`portions`]).
+    portions_opened: AtomicU64,
+    portions_closed: AtomicU64,
+    portions_refused: AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the rest is atomics and a mutex.
@@ -793,6 +807,8 @@ impl Space {
                 leaving: VecDeque::new(),
                 left: Map::default(),
                 copied: BTreeSet::new(),
+                open: BTreeMap::new(),
+                closed: VecDeque::new(),
             }),
             mapper: if copies { Mapper::with_copies(device) } else { Mapper::new(device) }?,
             copies,
@@ -858,9 +874,9 @@ impl Space {
     }
 
     /// The bytes have memory behind them, and so has a stretch around them, in one piece for the card: from where to where, and the card's address of its
-    /// beginning. That is so until [`Self::gone`] is another number.
+    /// beginning. That is so until [`Self::gone`] is another number. (Of what is opened portion by portion nobody can say that.)
     pub(crate) fn lasting(&self, address: u64, len: u64) -> Option<(u64, u64, u64)> {
-        if len == 0 || !self.backed(address, len) {
+        if len == 0 || self.in_portions(address) || !self.backed(address, len) {
             return None;
         }
         let (whole, end) = granules(address, address + len);
@@ -994,9 +1010,11 @@ impl Space {
         }
         drop(b);
         // (What was not opened when it was new came from somewhere else, and may go again.)
-        for s in self.shown.iter().filter_map(OnceLock::get).filter(|s| s.opened.is_none()).take(BLOCKS) {
-            let granules = (s.to - s.from) / GRANULE;
-            for g in (0..granules).step_by(granules as usize / SOME + 1) {
+        let now = self.frames();
+        for s in self.shown.iter().filter_map(OnceLock::get).filter(|s| s.opened.is_none() && !s.lent).take(BLOCKS) {
+            // (Of a block that is opened by portions what was asked for lately: no other is sure to be there when the card looks.)
+            let granules = || (0..(s.to - s.from) / GRANULE).filter(move |g| s.asked_lately(s.from + g * GRANULE, now));
+            for g in granules().step_by(granules().count() / SOME + 1) {
                 let from = g * GRANULE;
                 all.push(super::alike::Both { what: "the title's own memory", resource: s.resource.clone(), at: from, cpu: (s.from + from) as usize, _holds: None });
             }
@@ -1205,8 +1223,13 @@ impl Space {
             }
             let cell = &s.later[later as usize - 1];
             if cell.get().is_none() {
-                let made = self.over(&s.heap, from, s.to - s.from - from, s.flags).ok()?;
-                let _ = cell.set(made);
+                match &s.memory {
+                    Behind::Whole(heap) => {
+                        let made = self.over(heap, from, s.to - s.from - from, s.flags).ok()?;
+                        let _ = cell.set(made);
+                    }
+                    Behind::Portions(_) => self.begins_later(s, later as usize - 1)?,
+                }
             }
             return Some((cell.get()?, at - from, room));
         }
@@ -1247,13 +1270,14 @@ impl Space {
         (address / GRANULE..=(address + len.max(1) - 1) / GRANULE).map(move |g| (g, g * GRANULE / STEP != own))
     }
 
-    /// Whether memory stands behind all of the bytes, in the window they begin in too.
+    /// Whether memory stands behind all of the bytes, in the window they begin in too. (What of the title's own was closed is open again then: who asks
+    /// this gives the card the address next. Not for one who has the lock: [`Self::backed_locked`].)
     pub(crate) fn backed(&self, address: u64, len: u64) -> bool {
         if !Self::holds(address, len) {
             return false;
         }
         if let Some(s) = self.shown(address) {
-            return address + len <= s.to;
+            return self.stays_open(s, address, len);
         }
         let first = address / GRANULE;
         let last = (address + len.max(1) - 1) / GRANULE;
@@ -1281,15 +1305,15 @@ impl Space {
         // (All of it is, and whoever needs it for good has said so.)
         let there = |(g, _)| self.shown_at(g) != 0 && (wants == Wants::Perhaps || self.shown_at(g) & LOOSE == 0);
         let end = address + len.max(1);
-        let in_one = || self.shown(address).is_some_and(|s| address + len <= s.to);
-        if wants != Wants::Buffer && in_one() && Self::touched(address, len).all(there) {
+        let in_one = || self.shown(address).is_some_and(|s| self.stays_open(s, address, len));
+        if wants != Wants::Buffer && Self::touched(address, len).all(there) && in_one() {
             return Ok(true);
         }
         let mut b = self.lock();
         if Self::touched(address, len).any(|(g, _)| b.places.contains_key(&g)) {
             return Ok(false);
         }
-        if let Err(why) = self.show_locked(address, len, &wants) {
+        if let Err(why) = self.show_locked(&mut b, address, len, &wants) {
             self.counts.not_shown.fetch_add(1, Relaxed);
             return Err(why);
         }
@@ -1323,6 +1347,7 @@ impl Space {
     /// The buffer is gone that both used ([`Wants::Buffer`]).
     pub(crate) fn no_longer(&self, address: u64, len: u64) {
         let mut b = self.lock();
+        self.was_used(address, len);
         if let Some((_, count)) = b.both.get_mut(&address) {
             *count -= 1;
             if *count == 0 {
@@ -1379,20 +1404,23 @@ impl Space {
     }
 
     /// `asks`: who, for the log.
-    fn show_locked(&self, address: u64, len: u64, asks: &dyn std::fmt::Debug) -> Result<(), String> {
+    fn show_locked(&self, b: &mut Backing, address: u64, len: u64, asks: &dyn std::fmt::Debug) -> Result<(), String> {
         let end = address + len.max(1);
         let blocks = self.counts.shows.load(Relaxed) as usize;
         // (Opened already, while the card had memory of its own for these bytes.)
         if let Some(n) = self.shown.iter().take(blocks).position(|s| s.get().is_some_and(|s| s.from <= address && end <= s.to)) {
+            self.open_portions(b, n, address, end)?;
             self.lies_in(n, address, end);
             return Ok(());
         }
         let cell = self.shown.get(blocks).ok_or("too many blocks of the title's memory")?;
         let made = self.open(address, end, asks)?;
-        let (from, to) = (made.from, made.to);
+        // (Of what is opened by portions those are counted that are open.)
+        let whole = if matches!(made.memory, Behind::Whole(_)) { made.to - made.from } else { 0 };
         let _ = cell.set(made);
         self.counts.shows.fetch_add(1, Relaxed);
-        self.counts.shown.fetch_add(to - from, Relaxed);
+        self.counts.shown.fetch_add(whole, Relaxed);
+        self.open_portions(b, blocks, address, end)?;
         self.lies_in(blocks, address, end);
         Ok(())
     }
@@ -1419,6 +1447,9 @@ impl Space {
         let device: ID3D12Device13 = self.device.cast().map_err(err("a device that opens memory in place"))?;
         let (from, to, heap, opened) = match pieces::around(address as usize) {
             Some(piece) if end > piece.to as u64 => return Err(format!("bytes in two pieces of the title's memory at {address:#x}, {} bytes", end - address)),
+            Some(pieces::Piece { from, to, .. }) if pieces::later() && (from | to) as u64 % GRANULE == 0 => {
+                return self.by_portions(from as u64, to as u64, false);
+            }
             Some(piece @ pieces::Piece { heap: Some(_), .. }) => {
                 let (from, to, heap) = (piece.from, piece.to, piece.heap.clone().expect("matched"));
                 // (It was opened when it was new, and let go until somebody wants to see it.)
@@ -1437,6 +1468,12 @@ impl Space {
                 const TOLD: u64 = 16;
                 let (from, to) = Self::committed(address, end)?;
                 let tell = self.counts.by_address.fetch_add(1, Relaxed) < TOLD || says();
+                if pieces::later() {
+                    if tell {
+                        tracing::info!("space: [{from:#x}, {to:#x}) is opened by its address while somebody uses it: {} bytes at {address:#x} for {asks:?}", end - address);
+                    }
+                    return self.by_portions(from, to, true);
+                }
                 let call = super::asked::begins(super::asked::What::Opened, "the title's memory", to - from);
                 // SAFETY: committed memory of the title's, whole granules of one allocation.
                 let heap: windows::core::Result<ID3D12Heap> = unsafe {
@@ -1474,8 +1511,9 @@ impl Space {
             from,
             to,
             later: Default::default(),
-            heap,
+            memory: Behind::Whole(heap),
             opened,
+            lent: false,
             flags,
         })
     }
@@ -1551,7 +1589,7 @@ impl Space {
             }
             // Then all of it is that, as far as it goes: a buffer has one address on the card. (Where that cannot be, what is left gets the card's.)
             self.counts.with_others.fetch_add(1, Relaxed);
-            if self.show_locked(address, len, &"what lies there with others").is_err() {
+            if self.show_locked(&mut b, address, len, &"what lies there with others").is_err() {
                 self.counts.not_shown.fetch_add(1, Relaxed);
             }
         }
@@ -1561,7 +1599,7 @@ impl Space {
             }
         }
         self.back_locked(&mut b, address, len, shown && !needed)?;
-        if needed && !self.backed(address, len) {
+        if needed && !self.backed_locked(&mut b, address, len) {
             /// How many are told of.
             const TOLD: u64 = 16;
             if self.counts.in_two.fetch_add(1, Relaxed) < TOLD {
@@ -1631,6 +1669,7 @@ impl Space {
             return;
         }
         let mut b = self.lock();
+        self.was_used(address, len);
         // (Under the lock: the frames of those that leave go up from first to last.)
         let frame = self.frame.load(Relaxed);
         for (g, _) in Self::touched(address, len) {
@@ -1673,6 +1712,7 @@ impl Space {
             }
         }
         self.heaps_go(&mut b, now);
+        let closed = self.closed(&mut b);
         if self.worker.load(Acquire) {
             let to_do = self.wants_more(&b) || b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done());
             drop(b);
@@ -1683,6 +1723,9 @@ impl Space {
             let gone = self.past(&mut b, usize::MAX);
             drop(b);
             self.let_heaps_go(gone);
+        }
+        if !closed.is_empty() {
+            slow::freed(closed);
         }
     }
 
@@ -1860,7 +1903,7 @@ impl Space {
             self.counts.outside.fetch_add(1, Relaxed);
             return Err(format!("{address:#x} and {len} bytes behind it have no window"));
         }
-        if !instead && self.backed(address, len) {
+        if !instead && self.backed_locked(b, address, len) {
             return Ok(());
         }
         let began = std::time::Instant::now();
@@ -2122,7 +2165,7 @@ impl Space {
         if !b.is_some_and(|b| b.apart && within(&b))
             && let Some(s) = self.shown(address)
         {
-            return (end <= s.to).then(|| (s.va + (address - s.from), 0));
+            return self.stays_open(s, address, len).then(|| (s.va + (address - s.from), 0));
         }
         let b = b.filter(within)?;
         let offset = address - b.address;
@@ -2474,7 +2517,7 @@ impl Space {
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
         let mib = |v: &AtomicU64| v.load(Relaxed) >> 20;
-        let (for_good, (dealt, empty, half)) = {
+        let (for_good, (dealt, empty, half), portions) = {
             let b = self.lock();
             let of = b.heaps.iter().filter(|t| t.heap.is_some() && !t.shows.is_empty());
             let heaps = of.fold((0, 0, 0), |(n, empty, half), t| {
@@ -2482,7 +2525,7 @@ impl Space {
                 let bytes = t.shows.len() as u64 * GRANULE;
                 (n + (bytes >> 20), empty + u64::from(used == 0), half + u64::from(used != 0 && used < bytes / 2))
             });
-            (b.meant.values().filter(|m| m.named.is_some()).count(), heaps)
+            (b.meant.values().filter(|m| m.named.is_some()).count(), heaps, self.open_for(&b))
         };
         format!(
             "space: {} MiB behind addresses, {} MiB in heaps ({dealt} of them dealt out in pieces: {empty} heaps empty, {half} not half full; {} MiB of heaps beside the card; {} made ahead, {} \
@@ -2515,7 +2558,7 @@ impl Space {
             c.second.load(Relaxed),
             c.no_second.load(Relaxed),
             c.earlier.load(Relaxed)
-        )
+        ) + &portions
             + &self.arena.get().map_or(String::new(), |b| {
                 let cached = b.cached.as_ref().map_or(String::new(), |c| format!(", the last {} MiB with a copy {}: {}", c.len() >> 20, if self.frames_on_card { "beside the card and another on it" } else { "on the card" }, c.line()));
                 format!("; the frames' data: {} MiB of the card's and {} MiB of ordinary memory{cached}", b.on_card >> 20, (b.len - b.on_card) >> 20)

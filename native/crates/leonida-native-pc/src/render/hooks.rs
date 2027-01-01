@@ -135,6 +135,12 @@ pub(super) fn space() -> Option<&'static super::space::Space> {
     STATE.get().map(|s| s.r.space.as_ref())
 }
 
+/// What the card has open of the title's memory although it is gone, for the log: nothing where that is not opened by portions.
+pub(super) fn not_there() -> String {
+    let gone = space().map(|space| space.not_there()).unwrap_or_default();
+    if gone.is_empty() { String::new() } else { format!("; memory it has open is not there any more: {}", gone.join(", ")) }
+}
+
 pub(super) fn textures() -> Option<&'static super::textures::Textures> {
     STATE.get().map(|s| &*s.r.textures)
 }

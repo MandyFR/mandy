@@ -24,7 +24,7 @@ use super::met::Met;
 use super::objects::Objects;
 use super::pace::Pace;
 use super::pack::Pack;
-use super::pipelines::{Pipelines, kept_here};
+use super::pipelines::{KEPT, Pipelines, SPARE, kept_here};
 use super::{preload, prepare};
 use super::programs::Programs;
 use super::recorder::Renderer;
@@ -175,9 +175,11 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let pack = Arc::new(places.with_other_forms(pack.with_raw(&places.programs.with_file_name("render.raw.pack")).with_more(&places.more())));
     super::rr::raw_is_there(pack.any_raw());
     pack.say_what_is_not_shorter();
-    let most = std::env::var("LEONIDA_NATIVE_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
+    let said = std::env::var("LEONIDA_NATIVE_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok());
+    let most = said.unwrap_or_else(kept_here);
     let preload = preload::asked(most);
-    let pipelines = Pipelines::with(&device, pack.clone(), PIPELINE_THREADS, compiled)?.at_most(most).without(broken(&device, folder.as_deref(), true)).guarded(without_it);
+    let more = said.is_none() && most == KEPT && super::stays_on(SPARE);
+    let pipelines = Pipelines::with(&device, pack.clone(), PIPELINE_THREADS, compiled)?.at_most(most).and_more(more).without(broken(&device, folder.as_deref(), true)).guarded(without_it);
     let space = Arc::new(Space::new(&device)?);
     let textures = Arc::new(textures(&device, std::env::var("LEONIDA_NATIVE_RENDER_NEAR").ok().as_deref())?);
     // (Before the first frame nobody has asked how much memory there is: [`card::small`] does not know yet.)
@@ -340,6 +342,8 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     unsafe { super::path_tracing::install(base) }?;
     // SAFETY: as above.
     unsafe { hooks::install(base, r, lists, screen, made) }.map_err(|e| format!("PC renderer: {e}"))?;
+    // SAFETY: as above.
+    unsafe { super::ready_tables::install(base) };
     tracing::info!("PC renderer: it is in the engine's place");
     Ok(())
 }
