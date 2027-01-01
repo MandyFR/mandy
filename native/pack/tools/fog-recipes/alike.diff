@@ -1,0 +1,129 @@
+--- native/crates/leonida-native-pc/src/render/shorter/alike.rs	2026-12-31 19:31:15.637426000 +0100
++++ alike-front.rs	2026-12-31 18:37:38.973681800 +0100
+@@ -174,9 +174,13 @@
+         t
+     }
+ 
++    fn like<'a>(&'a self, what: &'a str) -> &'a str {
++        self.lines.iter().find(|w| w[0] == "like" && w[1] == what).map_or(what, |w| &w[2])
++    }
++
+     fn fill(&self, what: &str, t: &Thing, round: u64) -> Vec<u32> {
+         let mut words = vec![0u32; t.words()];
+-        let mut dice = what.bytes().fold(round.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x1234_5678, |d, b| (d ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
++        let mut dice = self.like(what).bytes().fold(round.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x1234_5678, |d, b| (d ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+         let mut roll = move || {
+             dice = dice.wrapping_add(0x9e37_79b9_7f4a_7c15);
+             let d = (dice ^ dice >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+@@ -461,7 +465,7 @@
+             s.stand(format!("t{}", own.register), Kind::Raw, false, false, by);
+             s.addresses.push((r.param, false, s.made.len() - 1));
+         }
+-        assert!(plan.structures.is_empty() && plan.samplers.is_empty() && plan.root_srvs.is_empty() && plan.root_cbvs.is_empty() && plan.root_uavs.is_empty(), "nothing here makes these");
++        assert!(plan.structures.is_empty() && plan.root_srvs.is_empty() && plan.root_cbvs.is_empty() && plan.root_uavs.is_empty(), "nothing here makes these");
+         let mut slot = OURS;
+         // (The registers of a run rise by one.)
+         let mut registers = b.srvs.iter();
+@@ -571,6 +575,7 @@
+     fn pipeline(&self, code: &[u8]) -> ID3D12PipelineState {
+         let bytes = |code: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() };
+         let root = ManuallyDrop::new(Some(self.signature.clone()));
++        let front = std::env::var_os("ALIKE_FRONT").map(|at| std::fs::read(at).unwrap());
+         // SAFETY: descriptions that outlive the calls.
+         let made = unsafe {
+             if self.targets.is_empty() {
+@@ -578,7 +583,7 @@
+             } else {
+                 let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                     pRootSignature: std::mem::transmute_copy(&root),
+-                    VS: bytes(CORNER),
++                    VS: bytes(front.as_deref().unwrap_or(CORNER)),
+                     PS: bytes(code),
+                     SampleMask: u32::MAX,
+                     RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, ..Default::default() },
+@@ -624,7 +629,12 @@
+             self.gpu.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: again + 1, NodeMask: 0 }, &mut asked).unwrap();
+             let asked = asked.unwrap();
+             self.gpu.run(|l| {
+-                l.SetDescriptorHeaps(&[Some(self.heap.clone())]);
++                let many: ID3D12DescriptorHeap = self.gpu.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, NumDescriptors: 2048, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 }).unwrap();
++                for n in 0..2048 {
++                    let desc = D3D12_SAMPLER_DESC { Filter: D3D12_FILTER_ANISOTROPIC, AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP, AddressV: D3D12_TEXTURE_ADDRESS_MODE_WRAP, AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP, MaxAnisotropy: 4, MaxLOD: 16.0, ..Default::default() };
++                    self.gpu.device.CreateSampler(&desc, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: many.GetCPUDescriptorHandleForHeapStart().ptr + n * self.gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) as usize });
++                }
++                l.SetDescriptorHeaps(&[Some(self.heap.clone()), Some(many.clone())]);
+                 if compute { l.SetComputeRootSignature(&self.signature) } else { l.SetGraphicsRootSignature(&self.signature) }
+                 l.SetPipelineState(pipeline);
+                 if let Some(w) = &stage.words {
+@@ -644,6 +654,12 @@
+                     let at = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.heap.GetGPUDescriptorHandleForHeapStart().ptr + u64::from(slot) * step };
+                     if compute { l.SetComputeRootDescriptorTable(param, at) } else { l.SetGraphicsRootDescriptorTable(param, at) }
+                 }
++                for run in &stage.samplers {
++                    let step = u64::from(self.gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER));
++                    let at = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: many.GetGPUDescriptorHandleForHeapStart().ptr + u64::from(run.first) * step };
++                    if compute { l.SetComputeRootDescriptorTable(run.param, at) } else { l.SetGraphicsRootDescriptorTable(run.param, at) }
++                }
++                std::mem::forget(many);
+                 let written = self.made.iter().filter(|m| m.thing.written && m.thing.texture());
+                 for m in written.clone() {
+                     l.ResourceBarrier(&[turn(&m.there, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+@@ -795,16 +811,29 @@
+             let theirs = pack.own(hash, stage, &program.code).map_or_else(|| program.code.to_vec(), |own| own.to_vec());
+             // (The game's own in that folder: whether it does the same twice.)
+             let stand = Stand::new(&gpu, &recipe, stage, &program.bindings, &theirs);
+-            let both = [&theirs, &ours].map(|code| stand.pipeline(code));
++            let recipe2 = Recipe::read(&std::fs::read_to_string(from("ALIKE_RECIPES2").unwrap().join(file.file_name().unwrap())).unwrap());
++            let program2 = Pack::open(&from("ALIKE_PACK2").unwrap()).unwrap().program(hash, stage).unwrap_or_else(|_| panic!("not in the second pack"));
++            let stand2 = Stand::new(&gpu, &recipe2, stage, &program2.bindings, &ours);
++            let stands = [&stand, &stand2];
++            let both = [stand.pipeline(&theirs), stand2.pipeline(&ours)];
+             let (mut odd_rounds, mut last) = (0, Vec::new());
+             println!("{named} {stage:?}: {} and {} bytes", theirs.len(), ours.len());
+             for round in 0..recipe.rounds {
+                 stand.fill(round, false);
+-                let [a, b] = [0, 1].map(|n| {
+-                    stand.fill(round, true);
+-                    stand.run(&both[n], 1);
+-                    stand.written()
++                stand2.fill(round, false);
++                let [a, mut b] = [0, 1].map(|n| {
++                    stands[n].fill(round, true);
++                    stands[n].run(&both[n], 1);
++                    stands[n].written()
+                 });
++                b.sort_by_key(|b| a.iter().position(|a| a.0 == recipe2.like(&b.0)));
++                if let Some(to) = from("ALIKE_SAVE") {
++                    for (side, all) in [("a", &a), ("b", &b)] {
++                        for (what, _, words) in all {
++                            std::fs::write(to.join(format!("{hash:016x}-{round}-{}-{side}.bin", what.replace(' ', ""))), words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
++                        }
++                    }
++                }
+                 let mut odd = false;
+                 for ((what, thing, a), (_, _, b)) in a.iter().zip(&b) {
+                     let before = if what.starts_with('t') { vec![] } else { let mut w = recipe.fill(what, thing, round); if thing.sorted { w.sort_unstable() } w };
+@@ -825,7 +854,7 @@
+                 wrong.push(format!("{hash:016x} {stage:?}: nothing to look at"));
+             }
+             if let Some(written) = &recipe.each {
+-                let mut unseen = stand.not_seen(&both[1], written);
++                let mut unseen = stand2.not_seen(&both[1], written);
+                 if !recipe.idle.is_empty() {
+                     let theirs = stand.not_seen(&both[0], written);
+                     unseen.retain(|w| !theirs.contains(w) || !recipe.idle.iter().any(|i| i == w));
+@@ -839,12 +868,13 @@
+             // it works for a while before, and has little rest between.
+             let mut times = [Vec::new(), Vec::new()];
+             stand.fill(0, false);
++            stand2.fill(0, false);
+             let once = |n: usize| {
+                 // (A counter that went on would lead out of its list.)
+                 for m in stand.made.iter().filter(|m| m.thing.written && m.thing.kind == Kind::Raw) {
+                     put(&gpu, m, &recipe.fill(&m.what, &m.thing, 0));
+                 }
+-                let took = stand.run(&both[n], recipe.again);
++                let took = stands[n].run(&both[n], recipe.again);
+                 stand.again();
+                 took
+             };
