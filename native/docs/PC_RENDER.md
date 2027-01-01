@@ -1191,6 +1191,10 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
   Arc B570 was lost in this renderer with rays on and not in the classic one, which names builds; that the waits are why is not shown. Where a batch is cut on
   Intel's cards the next list begins with both as well. The debug layer does not look for waits that are missing. Every card has them;
   `LEONIDA_NATIVE_RAY_BUILDS_NAMED=0` leaves the old one alone, and the log says once which there are.
+* **A wait of the older kind on Intel's cards** (`waits_the_old_way`). Behind the waits above stands one of Direct3D's older kind, for all that was written
+  through views. The owner of an Arc B580 found it: with rays on the card was lost within seconds of the world at every try, and with this barrier it was not
+  in two (3 and 10 minutes). That was before the waits that name builds, so which of the two it takes is not known, nor what the driver makes of the newer
+  kind. Not tried on another card. `LEONIDA_NATIVE_RAY_OLD_WAIT=0` leaves it out, `=1` puts it in on every card.
 * **AMD's cards** (`Rays::may_be_updated`, `at_once`): a structure of instances is always built anew, never brought up to date, and so is one whose
   flag for a smaller copy is another than at its build; both can stop the card for good. On RX 6000 cards at most four builds run beside each other, and
   nothing of ours beside them.
@@ -1930,6 +1934,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_RENDER_WAITS_THERE=0` | a queue waits for a word also when the card has it by then, which ends a call of `ExecuteCommandLists`, as it was (`Signals::is_there`; the log's line "lists" counts them) |
 | `LEONIDA_NATIVE_RAY_FILES_OWN=0` | whatever lies at the address an entry of the engine's names is taken for that file's structure, and what the engine gives back for a file goes even if it is another's by then, as it was (`Rays::is_of`, `file_back`; the log's line "structures" counts both: "of files") |
 | `LEONIDA_NATIVE_RAY_BUILDS_NAMED=0` | around builds of structures for rays there is the old wait alone, which says "all" for what has to wait, without the one that names builds on both sides (`rays.rs`, `BEFORE`). For a comparison on a card that is lost with rays on |
+| `LEONIDA_NATIVE_RAY_OLD_WAIT=<0\|1>` | behind the waits around builds of structures for rays stands one of the older kind (`rays.rs`, `waits_the_old_way`): by itself on Intel's cards, where it kept an Arc B580 with rays on. `0`: on none, `1`: on all |
 | `LEONIDA_NATIVE_BUILDS_ROOM_MB=<n>` | each context that records has so many MiB for the builds of structures for rays to work in, at first; without it 32, and 8 on a card with at most 10 GiB (there are eight contexts: 64 MiB of the card and not 256). A build that needs more gets it (`structures.rs`) |
 | `LEONIDA_NATIVE_TWINS_WHEN_WRITTEN=0` | a depth texture shaders may write has the second one for that from the beginning and as long as it is there, as it was, not from the first time one does (`Textures::to_be_written`; the log's line "textures" says what this saves) |
 | `LEONIDA_NATIVE_PICTURES_SLEEP=0` | on a card with at most 10 GiB that is short of memory old pictures stay on it (`asleep.rs`) |
