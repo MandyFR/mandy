@@ -271,6 +271,13 @@ const rows: Row[] = [
   },
   { method: 'pauseTextures', run: (c) => c.pauseTextures(), command: 'pause_textures', args: undefined },
   { method: 'deleteTextures', run: (c) => c.deleteTextures(config), command: 'delete_textures', args: { config } },
+  { method: 'cardTextures', run: (c) => c.cardTextures(config), command: 'card_textures', args: { config } },
+  {
+    method: 'clearCardTextures',
+    run: (c) => c.clearCardTextures(config),
+    command: 'clear_card_textures',
+    args: { config },
+  },
   {
     method: 'copyInfo',
     run: (c) => c.copyInfo(config, false),
@@ -359,7 +366,7 @@ describe('commands', () => {
   test('the table covers every command exactly once', () => {
     expect(rows.map((r) => r.command).sort()).toEqual([...COMMAND_NAMES].sort())
     expect(new Set(rows.map((r) => r.method)).size).toBe(rows.length)
-    expect(COMMAND_NAMES).toHaveLength(81)
+    expect(COMMAND_NAMES).toHaveLength(83)
   })
 
   test.each(rows)('$method sends $command with the exact arguments', async (row) => {

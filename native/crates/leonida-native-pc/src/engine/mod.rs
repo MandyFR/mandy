@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicUsize;
 
 use leonida_native_game::hooks::{Function, Hooks};
 
+mod async_kept;
 mod audio_cmd_ring;
 pub(crate) mod bones;
 mod buffer_deadline;

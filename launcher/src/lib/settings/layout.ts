@@ -393,6 +393,22 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
           ],
         },
       ),
+      // Shown where the native engine is (`CardTexturesStore.offered`); its size and its folder are under it (`CardTextures.svelte`).
+      own(
+        'cardTextures',
+        launch('cardTextures'),
+        'segmented',
+        { label: 'settings.paths.cardTextures.label', hint: 'settings.paths.cardTextures.hint' },
+        {
+          options: [
+            opt('no', 'settings.paths.cardTextures.option.no'),
+            opt('8', 'settings.paths.cardTextures.option.8'),
+            opt('16', 'settings.paths.cardTextures.option.16'),
+            opt('32', 'settings.paths.cardTextures.option.32'),
+            opt('all', 'settings.paths.cardTextures.option.all'),
+          ],
+        },
+      ),
       own('nvProfile', action('nvProfile'), 'button', {
         label: 'settings.paths.nvProfile.label',
         hint: 'settings.paths.nvProfile.hint',

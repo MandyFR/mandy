@@ -203,7 +203,10 @@ describe('the rows', () => {
     expect(driver[1]!.options!.map((o) => o.value)).toEqual(
       LAUNCH_FIELDS.find((f) => f.key === 'texturesAhead')!.choices,
     )
-    expect(driver.slice(2).map((r) => [r.id, r.source, r.control])).toEqual([
+    // And those the card unpacks itself.
+    expect(driver[2]!.source).toEqual({ kind: 'launch', key: 'cardTextures' })
+    expect(driver[2]!.options!.map((o) => o.value)).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'cardTextures')!.choices)
+    expect(driver.slice(3).map((r) => [r.id, r.source, r.control])).toEqual([
       ['nvProfile', { kind: 'action', key: 'nvProfile' }, 'button'],
       ['clearCache', { kind: 'action', key: 'clearCache' }, 'button'],
     ])

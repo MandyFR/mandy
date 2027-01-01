@@ -1253,7 +1253,11 @@ impl Files {
     }
 
     pub(crate) fn new(device: &ID3D12Device) -> Result<Arc<Files>, String> {
-        let card = Card::new(device)?;
+        Self::over(Card::new(device)?)
+    }
+
+    /// The books of a card's side that is there already.
+    pub(super) fn over(card: Arc<Card>) -> Result<Arc<Files>, String> {
         host_cache::reset();
         let host_limit = HostCache::allowed_bytes(0);
         host_cache::set_limit(host_limit);
@@ -1574,11 +1578,11 @@ impl Files {
             self.counts.failed.fetch_add(1, Relaxed);
             self.odd("a read that failed", || format!("{} bytes at {:#x} of {:#x}", b.bytes, b.offset, b.handle));
         }
-        let (layout, image, tex, new, plain) = {
+        let (layout, image, tex, new, plain, content, key, shifted) = {
             let mut books = self.books();
             let Some(r) = books.get(b.handle) else { return };
             let front = r.changes.front().map(|c| c.id);
-            let (cpu_read, shifted, kind, key, held) = (r.cpu_read, r.shifted, r.kind, r.key, r.latest.as_ref().map(|t| t.held));
+            let (cpu_read, shifted, kind, key, held, content) = (r.cpu_read, r.shifted, r.kind, r.key, r.latest.as_ref().map(|t| t.held), r.content);
             let Some(c) = r.changes.iter_mut().find(|c| Some(c.id) == b.change) else { return };
             c.since.get_or_insert_with(Instant::now);
             match (r.layout.clone(), c.tex.clone()) {
@@ -1588,7 +1592,7 @@ impl Files {
                     let all = b.offset == 0 && b.bytes as u64 >= l.size && kind == Kind::InPlace && !shifted && !tiles::volume(&l);
                     let more = all && c.new.0 < c.new.1 && c.new.1 < l.desc.mips && (held.is_none_or(|h| h > c.new.1) || front != Some(c.id));
                     let new = if more { (c.first, l.desc.mips) } else { c.new };
-                    (l, image, tex, new, cpu_read)
+                    (l, image, tex, new, cpu_read, content, key, shifted)
                 }
                 _ => {
                     // (There is nothing to lay out: the change goes on without it.)
@@ -1613,6 +1617,9 @@ impl Files {
         } else {
             self.card.lay(&tex, &read, &pieces)
         };
+        if !pieces.is_empty() && image.is_none() {
+            super::gdeflate_bridge::note_live_read(content, key, plain, shifted, &layout, b.offset, bytes, &pieces);
+        }
         let slices: Vec<(u32, Vec<u8>)> = if plain { pieces.iter().filter(|p| p.0 == 0).filter_map(|&p| Some((p.1, plain_rows(&read, p)?))).collect() } else { Vec::new() };
         self.counts.laid.fetch_add(b.bytes as u64, Relaxed);
         self.counts.laying.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
@@ -1796,7 +1803,7 @@ impl Files {
 
     // ---- The card's end.
 
-    fn done(&self, what: Done) {
+    pub(super) fn done(&self, what: Done) {
         match what {
             Done::Filled(job) => self.publish(job),
             Done::Failed(job) => self.failed_job(job),

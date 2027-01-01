@@ -108,7 +108,10 @@ pub(super) fn key(vk: u8, first: bool) -> bool {
 /// A key went down or up while one is waited for. Shift, Ctrl and Alt count when they are let go: held, they may begin Alt+Tab.
 pub(super) fn key_to_bind(vk: u8, down: bool, first: bool) {
     let modifier = matches!(vk, 0x10..=0x12);
-    if modifier != down && (first || !down) {
+    // AltGr is a Ctrl with the right Alt: the Alt is the key, and its Ctrl, let go first, is none.
+    // SAFETY: a plain question about this thread's keys.
+    let alt_gr = vk == 0x11 && unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0xA5) } < 0;
+    if modifier != down && (first || !down) && !alt_gr {
         hear(Heard::Key(vk));
     }
 }

@@ -99,6 +99,9 @@ export interface LaunchOptions {
   dstorageCacheGb: number | null
   /** The textures a button makes ready ahead for the native engine: `no`, `large` or `all`. */
   texturesAhead: string
+  cardTextures: string
+  /** Where that cache is; empty: in the native engine's cache folder. */
+  cardTexturesDir: string
   useMfgUnlocker: boolean
   mfgUnlocker: string
   /** `default` (nothing passed: the game keeps its own choice, F1 or Alt+Enter), `borderless` or `windowed`. */
@@ -252,6 +255,17 @@ export interface TexturesAhead {
   ready: 'large' | 'all' | null
   /** Why the last one ended early: `game`, `room`, or the engine's own words; null after a pause. */
   why: string | null
+}
+
+/** The textures the card unpacks itself, kept by the native engine while one plays (card_textures.rs). */
+export interface CardTextures {
+  /** This PC's engine can use them. */
+  there: boolean
+  folder: string
+  bytes: number
+  /** `C:`, and the bytes free there; null when it does not say. */
+  drive: string
+  free: number | null
 }
 
 export interface Bootstrap {

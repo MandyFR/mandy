@@ -47,10 +47,10 @@ use super::filling::{self, Memory};
 use super::finished::{self, Finished, Mark};
 use super::pack::Pack;
 use super::pipelines::{Missing, Pipelines, QUAD_MASK_SHADER};
-use super::start::{ONLY_PREPARES, Places, broken as known_broken, folder, kept, known};
+use super::start::{NOT_WHOLE, ONLY_PREPARES, Places, broken as known_broken, folder, kept, known};
 use super::{card, created, driver, renewed, stuck, trial, unused, usual};
 use crate::panels::waiting::{self, Wish};
-use crate::system::{gone, log_beside, roomy};
+use crate::system::{free_on_disk, gone, lacking, log_beside};
 
 /// So many threads do it (1: all of the processor's but two), and then the process ends.
 const COMPILES: &str = "LEONIDA_NATIVE_RENDER_COMPILE";
@@ -429,15 +429,21 @@ fn compiled_for(head: &[u8], places: &Places, files: &[PathBuf], amd: bool) -> b
         return is;
     }
     let lost = mark.as_ref().zip(said.as_ref()).is_some_and(|(mark, was)| finished::repairs() && mark.is_stale(was));
+    // (What is kept for another driver goes when the files are opened ([`Compiled::open`]): that room counts.)
+    let roomy = || lacking(free_on_disk(&folder).saturating_add(compiled::goes_at_open(&folder, head))) == 0;
     // (Without room for more what is there has to do.)
-    if let Some(place) = place.filter(|_| !lost || !roomy(&folder)) {
+    if let Some(place) = place.filter(|_| !lost || !roomy()) {
         Broken::gone_over(&folder);
         finished::watch(mark);
         reads_ahead(place);
         return true;
     }
-    if !roomy(&folder) {
+    if !roomy() {
         tracing::warn!("PC renderer: whether pipelines are missing is not looked at: there is too little room for them in {}", folder.display());
+        let free = free_on_disk(&folder).saturating_add(compiled::goes_at_open(&folder, head));
+        if let Some([about, text]) = told_of_room(&folder, free) {
+            crate::panels::lasting_notice(about, text);
+        }
         return false;
     }
     ready.no_longer();
@@ -544,12 +550,16 @@ fn compiled_for(head: &[u8], places: &Places, files: &[PathBuf], amd: bool) -> b
             tracing::warn!(why, "PC renderer: pipelines are not compiled before play");
         }
     }
+    // (The disk may have filled while they were made: then the process that compiles kept no more of them.)
+    if let Some([about, text]) = told_of_room(&folder, free_on_disk(&folder)).filter(|_| !whole) {
+        crate::panels::lasting_notice(about, text);
+    }
     if let Some([about, text]) = says.map(|keys| keys.map(leonida_native_usual::words)) {
         crate::panels::lasting_notice(about, text);
     }
     if shown && waiting::wish() == Wish::End {
         tracing::info!("the player closed the window before the game had begun");
-        gone(0);
+        gone(closed_with(only_prepares, whole));
     }
     // (It goes when the game's own window is there.)
     waiting::begins();
@@ -901,6 +911,25 @@ fn says_what_was_in_hand(held: &[(bool, String)], goes_on: bool, code: u32) {
     if held.len() > NAMED {
         tracing::warn!("PC renderer: and {} more", held.len() - NAMED);
     }
+}
+
+/// The code the game ends with when the window is closed before it has begun. Where only the preparation was asked for, 0 says that all of it is done.
+fn closed_with(only_prepares: bool, whole: bool) -> u32 {
+    if only_prepares && !whole { NOT_WHOLE } else { 0 }
+}
+
+/// What the player reads where the disk of `folder`, with `free` bytes, has no room for the pipelines: how much is to be freed, and where. The usual engine's
+/// texts, in every language.
+fn told_of_room(folder: &Path, free: u64) -> Option<[String; 2]> {
+    let lacks = Some(lacking(free)).filter(|&lacks| lacks > 0)?;
+    // (Up to the next tenth: so much is enough.)
+    let tenths = (lacks as f64 * 10.0 / f64::from(1 << 30)).ceil();
+    let gigabytes = leonida_core::i18n::decimal(&format!("{:.1}", tenths / 10.0));
+    let drive = match folder.components().next() {
+        Some(std::path::Component::Prefix(drive)) => drive.as_os_str().to_string_lossy().trim_start_matches(r"\\?\").to_owned(),
+        _ => folder.display().to_string(),
+    };
+    Some(["notice.disk.lacks", "notice.disk.free_some"].map(|key| leonida_core::i18n::format(key, &[&drive, &gigabytes])))
 }
 
 /// What the player reads behind the step before play that came to this ([`by_another`]), if anything.

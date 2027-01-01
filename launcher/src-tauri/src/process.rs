@@ -699,6 +699,9 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     for (name, value) in dlss_nr_env(root, &paths.game_dir) {
         child.env(name, value);
     }
+    for (name, value) in crate::card_textures::env(config, root) {
+        child.env(name, value);
+    }
     // Nothing is passed at the default, the most there are: the game then takes as many as the processor has room for.
     if launch.subrender_workers != config::LaunchOptions::default().subrender_workers {
         child.env("LEONIDA_SUBRENDER_WORKERS", launch.subrender_workers.to_string());

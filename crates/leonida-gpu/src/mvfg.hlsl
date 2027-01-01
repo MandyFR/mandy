@@ -24,6 +24,8 @@ cbuffer Constants : register(b0)
     float nearp;    // the near and far plane distances
     float farp;
     uint pad0;
+    uint2 dsz;      // the part of B's depth in use: rsz, or less where the vectors are at the output's size
+    uint2 dszA;     // A's
 };
 
 // flags
@@ -67,8 +69,16 @@ float2 mv_of(Texture2D<float4> tex, int2 q, float2 s)
     const float2 m = tex.Load(int3(q, 0)).xy * s;
     return (flags & F_MVFLIP) != 0u ? -m : m;
 }
-float rzB(int2 q) { return rz_of(depthB.Load(int3(clamp(q, int2(0, 0), int2(rsz) - 1), 0)).x); }
-float rzA(int2 q) { return rz_of(depthA.Load(int3(clamp(q, int2(0, 0), int2(rszA) - 1), 0)).x); }
+// The depth's texel under the middle of texel `q` of the motion vectors' grid (`q` itself where both are as large).
+int3 in_depth(int2 q, uint2 grid, uint2 size)
+{
+    const uint2 c = uint2(clamp(q, int2(0, 0), int2(grid) - 1));
+    // (The usual case, spared the divisions.)
+    if (all(grid == size)) return int3(int2(c), 0);
+    return int3(int2((c * 2u + 1u) * size / (grid * 2u)), 0);
+}
+float rzB(int2 q) { return rz_of(depthB.Load(in_depth(q, rsz, dsz)).x); }
+float rzA(int2 q) { return rz_of(depthA.Load(in_depth(q, rszA, dszA)).x); }
 float2 mB(int2 q) { return mv_of(mvB, clamp(q, int2(0, 0), int2(rsz) - 1), vscale); }
 float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vscaleA); }
 // How much of its way from B back to A (`m`, from B's texel `q` with depth `rz`) a thing has at time t. What comes

@@ -162,7 +162,7 @@ static WATCH: Mutex<Watch> = Mutex::new(Watch {
 /// Where the notice's box starts, in pixels of a 1080-line picture: under
 /// what is drawn at the top (the autopilot's banner ends at 80) and the F3
 /// pill, and beside the F3 panel (`leonida_menu::hud::corner`).
-const AT: (f32, f32) = (344.0, 152.0);
+const AT: (f32, f32) = (352.0, 152.0);
 
 /// The notice's draw list, in pixels of a 1080-line picture: a dark box with
 /// the lines in it, at [`AT`].

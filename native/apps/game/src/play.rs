@@ -102,9 +102,9 @@ const SPARED: &[(&str, &str, &str)] = &[
 /// (Intel's: a pack of number 6 made while that number was in the making has not the typed counts, and is made again whole. Behind one of number 5 this
 /// changes nothing: that is gone on from as by any other card. The same once more for every card: such a pack may be without the programs behind the
 /// reflections that take no colour of a ray that was not traced, and no later number would name them. The first that fits a card counts.)
-/// (And once more for every card: a pack from when number 7 was in the making may be without a part of what that number changed.)
+/// (And once more for every card: a pack from when number 7 was in the making may be without a part of what that number changed. The same for number 8.)
 const AGAIN: &[(u32, &str, &str)] =
-    &[(3, "amd-64-rdna2", ".1"), (3, "amd-64-later", ".1"), (5, "amd-64-later", ".1"), (6, "intel-", ".2"), (6, "", ".1"), (7, "", ".1")];
+    &[(3, "amd-64-rdna2", ".1"), (3, "amd-64-later", ".1"), (5, "amd-64-later", ".1"), (6, "intel-", ".2"), (6, "", ".1"), (7, "", ".1"), (8, "", ".2")];
 /// In front of what the launcher shows of a start that takes minutes: `@progress <shaders | pipelines> <done> <of so many> <seconds left>`, the one
 /// form it reads. Its own process says so with this variable.
 const PROGRESS: &str = "@progress ";
@@ -155,6 +155,12 @@ fn begin(exe: &Path, only_prepares: bool) -> Said<u8> {
     }
     if somebody_plays(&at.data) {
         return Err("the game is running already".into());
+    }
+    // (The card the player chose draws the game, so its programs are the ones to make: read before the cards are asked.)
+    leonida_native_pc::settings::choose_card_as_set(&at.data.join(leonida_native_pc::start::SETTINGS));
+    // (Before the pack's minutes: the game cannot start without these.)
+    if let Some(why) = no_media(loads_from_system) {
+        return Err(why);
     }
     let card = render::enough(|can| println!("native: {can}"))?;
     for why in &card.passed {
@@ -221,6 +227,30 @@ fn begin(exe: &Path, only_prepares: bool) -> Said<u8> {
     // (Once more: somebody may have played with the other engine meanwhile.)
     keep_saves(&at.data)?;
     run(&at, &program, game, &card.kind, &format!("{}|{}|{made_for}", parts.maker.display(), game.display()), only_prepares)
+}
+
+/// The line for the player if a library of Media Foundation's, which the game asks Windows for, does not load: an N edition of Windows has none,
+/// nor a Server without the feature.
+fn no_media(loads: impl Fn(&str) -> bool) -> Option<String> {
+    let dll = ["mfplat.dll", "mfreadwrite.dll"].into_iter().find(|dll| !loads(dll))?;
+    Some(format!(
+        "Windows Media Foundation is missing on this PC ({dll}), and the game needs it. Install \"Media Feature Pack\" (Windows Settings, \
+         Optional features; on Windows Server, add the Media Foundation feature), then restart the PC."
+    ))
+}
+
+fn loads_from_system(dll: &str) -> bool {
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    let wide: Vec<u16> = dll.encode_utf16().chain([0]).collect();
+    // SAFETY: a name with its end; the library is one of Windows' own, and is let go at once.
+    unsafe {
+        let library = LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        !library.is_null() && {
+            FreeLibrary(library);
+            true
+        }
+    }
 }
 
 /// Unpacks the textures of the game's files into the store play has them from, until that has so many GB. Whoever ends it goes on there the next time.
@@ -882,6 +912,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_windows_without_media_foundation_is_told_the_remedy() {
+        assert_eq!(no_media(|_| true), None);
+        for gone in ["mfplat.dll", "mfreadwrite.dll"] {
+            let why = no_media(|dll| dll != gone).expect("refused");
+            assert!(why.contains(gone) && why.contains("Media Feature Pack") && why.contains("restart"), "{why}");
+        }
+    }
+
     /// A player's start ended so on the first day of 2027, and all it said was a number.
     #[test]
     fn a_program_windows_blocks_is_told_of_as_that() {
@@ -1426,7 +1465,8 @@ mod tests {
             (pack_is_there(&at.0, &made_for("1.0", kind, PACK_IS, "")), earlier(&at.0, "1.0", kind, ""))
         };
         let cards = ["intel-32", "nvidia-32", "amd-64-later"];
-        assert_eq!(cards.map(|kind| [is(kind, "7"), is(kind, "7.1"), is(kind, "8")]), [[(false, None), (false, Some(7)), (true, None)]; 3]);
+        assert_eq!(cards.map(|kind| [is(kind, "7"), is(kind, "7.1"), is(kind, "8")]), [[(false, None), (false, Some(7)), (false, None)]; 3]);
+        assert_eq!(cards.map(|kind| is(kind, "8.2")), [(true, None); 3]);
         for kind in ["intel-32", "intel-32-without-rays", "intel-32-without-barycentrics"] {
             assert_eq!([is(kind, "6"), is(kind, "6.1"), is(kind, "6.2")], [(false, None), (false, None), (false, Some(6))], "{kind}");
             assert_eq!(is(kind, "5"), (false, Some(5)), "{kind}");

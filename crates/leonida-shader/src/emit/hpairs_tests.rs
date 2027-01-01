@@ -105,6 +105,11 @@ pub(super) fn varyings() -> Vec<SigElement> {
 /// that number, (-1, -1), (3, -1) or (-1, 3), then parameters 0 and 1.
 fn producer_code(words: &mut Vec<u32>) {
     position_code(words);
+    parameter_code(words);
+}
+
+/// Parameters 0 and 1, and the program's end.
+fn parameter_code(words: &mut Vec<u32>) {
     words.extend([vop2(0x1D, 5, 0, 0xFF), PARAM0_DWORD0]); // v_xor_b32 v5, lit, v0
     words.extend([vop1(0x01, 6, 0xFF), PARAM0_DWORD1]);
     words.extend([vop1(0x01, 7, 0xFF), PARAM1[0]]);
@@ -224,7 +229,7 @@ fn try_lowered(
 }
 
 /// `native` lowered with these console signatures, or why it was not, not validated.
-fn lowered_as_is(
+pub(super) fn lowered_as_is(
     native: &NativeProgram,
     inputs: Vec<SigElement>,
     outputs: Vec<SigElement>,
@@ -311,6 +316,30 @@ pub(super) fn console_ms() -> (NativeProgram, Vec<SigElement>) {
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
     (native, varyings())
+}
+
+/// [`console_ms`] with the bits of its three corners' x, y, z and w from `corners`.
+pub(super) fn console_ms_at(corners: [[u32; 4]; 3]) -> (NativeProgram, Vec<SigElement>) {
+    const V: u32 = 256;
+    let (mut native, outputs) = console_ms();
+    // v_mbcnt_lo_u32_b32 v0, -1, 0; v_mov_b32 v9, (1, 2, 0); exp prim v9 done
+    let mut words = vec![0xD765_0000, 193 | 128 << 9, vop1(0x01, 9, 0xFF), 2 << 10 | 1];
+    words.extend(exp(20, 0x1, true, false, [9, 0, 0, 0]));
+    for (corner, n) in corners.iter().zip(0..) {
+        if n > 0 {
+            words.push(0x7C00_0000 | 0xC2 << 17 | (128 + n)); // v_cmp_eq_u32 vcc, n, v0
+        }
+        for (&bits, at) in corner.iter().zip(1..) {
+            words.extend([vop1(0x01, if n > 0 { 5 } else { at }, 0xFF), bits]); // v_mov_b32 v5 (or its place), lit
+            if n > 0 {
+                words.push(vop2(0x01, at, 5, V + at)); // v_cndmask_b32 v<at>, v<at>, v5, vcc
+            }
+        }
+    }
+    words.extend(exp(12, 0xF, true, false, [1, 2, 3, 4])); // exp pos0 v1, v2, v3, v4 done
+    parameter_code(&mut words);
+    native.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    (native, outputs)
 }
 
 /// `f` with the level `level` on this thread.
@@ -1428,7 +1457,7 @@ pub(super) mod gpu {
     }
 
     /// The default adapter (not the software one), or WARP: SM 6.6, and with `mesh` mesh shaders.
-    fn device(warp: bool, mesh: bool) -> Result<Host, String> {
+    pub(in super::super) fn device(warp: bool, mesh: bool) -> Result<Host, String> {
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
             let factory: IDXGIFactory4 =

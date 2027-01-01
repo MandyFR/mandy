@@ -102,6 +102,17 @@ pub(crate) fn beside() -> bool {
     BESIDE.load(Relaxed) || OVER.load(Relaxed)
 }
 
+/// Whether the card has room for what comes quicker than it has to ([`super::gdeflate_loader`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Pressure {
+    Normal,
+    Tight,
+}
+
+pub(super) fn pressure() -> Pressure {
+    if beside() { Pressure::Tight } else { Pressure::Normal }
+}
+
 /// Whether they go there only because the card is over its limit.
 fn unasked() -> bool {
     OVER.load(Relaxed) && !BESIDE.load(Relaxed)

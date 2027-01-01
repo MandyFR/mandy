@@ -1,0 +1,16 @@
+# A picture of 1280 x 720.
+# (The pack's own has fast floats, and is a few last bits off; beside a pack made with LEONIDA_NATIVE_FAST_FP=0 every word is the same.)
+each
+rounds 12
+again 16
+dispatch 92 52 1
+b128 f 0 1
+b128 @4 = 0.00078125 0.00138888888
+b128 @7 f 0 2
+t128 f 0.3 3
+size s0 1280 720
+half s0
+s0 log 0.001 50
+edges s0
+size u0 1280 720
+u0 = 7.0

@@ -186,6 +186,17 @@ fn heads(code: &File, list: &File, head: &[u8; HEAD]) -> bool {
     })
 }
 
+/// So many bytes [`Compiled::open`] with `head` empties: what is kept there for another card, driver or Direct3D. 0 where that cannot be told, as with a `head`
+/// that is not a whole one ([`super::card::amd_comes_first`]).
+pub(super) fn goes_at_open(folder: &Path, head: &[u8]) -> u64 {
+    let Ok(head) = <&[u8; HEAD]>::try_from(head) else { return 0 };
+    let (Ok(code), Ok(list)) = (File::open(folder.join(CODE)), File::open(folder.join(LIST))) else { return 0 };
+    if heads(&code, &list, head) {
+        return 0;
+    }
+    [code, list].iter().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum()
+}
+
 /// What the list names, up to the first entry that is not whole; how many entries those are, and where the last of their blobs ends.
 fn listed(code: &File, list: &File) -> std::io::Result<(HashMap<Name, Place>, usize, u64)> {
     let code_len = code.metadata()?.len();
@@ -531,6 +542,8 @@ pub(super) mod tests {
         assert!(kept.get(7).is_none() && kept.get(8).is_some() && kept.counts.damaged.load(Relaxed) == 1);
         drop(kept);
         // Another driver: nothing of it is of use.
+        let both = size(CODE) + size(LIST);
+        assert_eq!([goes_at_open(&at, &head(1)), goes_at_open(&at, &head(2)), goes_at_open(&at, &head(2)[..24])], [0, both, 0]);
         assert_eq!(open(2).len(), 0);
         assert_eq!((size(CODE), size(LIST)), (HEAD as u64, HEAD as u64));
         let _ = std::fs::remove_dir_all(&at);

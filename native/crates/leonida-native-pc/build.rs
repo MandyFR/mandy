@@ -443,7 +443,13 @@ fn programs(out: &Path) {
     for (name, .., more) in SHORTER {
         assert_eq!(name.contains("quad-mask"), more.iter().any(|m| m.starts_with("-DQUAD")), "{name}: a form for the quad mask has its switch, and no other form has");
     }
-    let all: Vec<&Made> = PROGRAMS.iter().chain(SHORTER).chain(SHORTER_PACKED).collect();
+    // (One of them may stand in several programs of the game: it is made once.)
+    let mut all: Vec<&Made> = PROGRAMS.iter().chain(SHORTER).chain(SHORTER_PACKED).collect();
+    all.sort_by_key(|made| made.0);
+    all.dedup_by(|made, before| {
+        assert!(made.0 != before.0 || *made == *before, "{}: two programs of one name", made.0);
+        made.0 == before.0
+    });
     std::thread::scope(|s| {
         for _ in 0..4 {
             s.spawn(|| {

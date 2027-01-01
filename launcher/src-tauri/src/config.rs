@@ -65,6 +65,10 @@ pub struct LaunchOptions {
     pub dstorage_cache_gb: Option<u64>,
     /// "no", "large" or "all": the textures a button makes ready ahead for the native engine (textures.rs).
     pub textures_ahead: String,
+    /// "no", "8", "16", "32" (GB) or "all": textures the card unpacks itself, kept as the native engine meets them (card_textures.rs).
+    pub card_textures: String,
+    /// Where that cache is; empty: in the native engine's cache folder.
+    pub card_textures_dir: PathBuf,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
     /// "default" (the game's own choice: F1, Alt+Enter), "borderless" or "windowed": LEONIDA_DISPLAY_MODE.
@@ -102,6 +106,8 @@ impl Default for LaunchOptions {
             subrender_workers: 8,
             dstorage_cache_gb: None,
             textures_ahead: crate::textures::NO.into(),
+            card_textures: crate::card_textures::NO.into(),
+            card_textures_dir: PathBuf::new(),
             use_mfg_unlocker: false,
             mfg_unlocker: PathBuf::new(),
             display_mode: DEFAULT.into(),
@@ -482,6 +488,14 @@ impl Config {
         ensure!(
             matches!(options.textures_ahead.as_str(), "no" | "large" | "all"),
             "Choose which textures are made ready"
+        );
+        ensure!(
+            matches!(options.card_textures.as_str(), "no" | "8" | "16" | "32" | "all"),
+            "Choose how many textures are kept for the card"
+        );
+        ensure!(
+            options.card_textures_dir.as_os_str().is_empty() || options.card_textures_dir.is_absolute(),
+            "The folder of the textures for the card needs its whole path"
         );
         ensure!(
             self.language.is_empty() || LANGUAGES.contains(&self.language.as_str()),

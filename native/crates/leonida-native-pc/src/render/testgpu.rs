@@ -396,6 +396,27 @@ fn who_has_the_card_alone_has_it_alone() {
     assert_eq!(now.load(SeqCst), 0);
 }
 
+/// A plain texture on the card, for copies and DirectStorage to fill.
+pub(crate) fn texture_2d(device: &ID3D12Device, width: u64, height: u32, mips: u16, format: u32) -> ID3D12Resource {
+    let mut r: Option<ID3D12Resource> = None;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: width,
+        Height: height,
+        DepthOrArraySize: 1,
+        MipLevels: mips,
+        Format: DXGI_FORMAT(format as i32),
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+        ..Default::default()
+    };
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    // SAFETY: a plain committed texture.
+    unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.expect("a texture");
+    r.expect("a texture")
+}
+
 pub(crate) fn committed(device: &ID3D12Device, heap: D3D12_HEAP_TYPE, bytes: u64, flags: D3D12_RESOURCE_FLAGS) -> ID3D12Resource {
     let mut r: Option<ID3D12Resource> = None;
     let desc = D3D12_RESOURCE_DESC {

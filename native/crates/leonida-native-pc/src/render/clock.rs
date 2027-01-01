@@ -36,7 +36,7 @@ const NAMED: [usize; 2] = [36, 14];
 /// Without the variable: from so many frames so many are looked at, and the line comes so many later, when the card is through with them. (Lists are
 /// recorded ahead of the frame that ends, so of the first and the last one only a part is: with more of them that matters less.)
 pub(super) const EVERY: u64 = 3600;
-const LOOKED_AT: u64 = 8;
+pub(super) const LOOKED_AT: u64 = 8;
 const LATER: u64 = 12;
 /// So many frames in a row of at least this length are looked at too, and then none for that reason for so long. (One of a second or more counts for
 /// four: nobody waits for twenty of those.)
@@ -316,9 +316,8 @@ fn says(asked: Option<u32>) -> &'static str {
         "PC renderer: the card's time is taken, for LEONIDA_NATIVE_RENDER_TIMES asks for it. On Intel's cards it is not by itself: some were lost or stood still in lists that ended with that, \
          nobody knows why. Should this one be, start without it"
     } else {
-        "PC renderer: on Intel's cards the card's time is not taken by itself, for some were lost or stood still in lists that ended with that, nobody knows why. So three things are missing here: F3 and F1 \
-         do not say how busy the card is, the log has no line of the card's time, and a card that reads the processor's memory far too slowly is not noticed (LEONIDA_NATIVE_RENDER_TIMES=auto: as on \
-         other cards)"
+        "PC renderer: on Intel's cards the card's time is not taken by itself, for some were lost or stood still in lists that ended with that, nobody knows why. So two things are missing here: F3 and F1 \
+         do not say how busy the card is, and the log has no line of the card's time (LEONIDA_NATIVE_RENDER_TIMES=auto: as on other cards)"
     }
 }
 
@@ -381,7 +380,7 @@ pub(crate) fn landed(queue: usize, number: usize, marks: &[u64]) {
 
 /// What happens at the end of a frame when only a few are looked at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Then {
+pub(super) enum Then {
     Nothing,
     Begins,
     /// It was one of them; `true`: the last.
@@ -390,7 +389,7 @@ enum Then {
 }
 
 /// Which frames are looked at.
-struct Looks {
+pub(super) struct Looks {
     frame: u64,
     /// The frame the look that is under way began with.
     from: Option<u64>,
@@ -401,10 +400,10 @@ struct Looks {
 }
 
 impl Looks {
-    const NEW: Looks = Looks { frame: 0, from: None, slow: 0, rest: Duration::ZERO };
+    pub(super) const NEW: Looks = Looks { frame: 0, from: None, slow: 0, rest: Duration::ZERO };
 
     /// A frame is over that took so long.
-    fn then(&mut self, took: Duration) -> Then {
+    pub(super) fn then(&mut self, took: Duration) -> Then {
         let frame = self.frame;
         self.frame += 1;
         self.rest = self.rest.saturating_sub(took);
@@ -583,7 +582,7 @@ mod tests {
         TEST_INTEL.set(None);
         assert_eq!([None, Some("0"), Some("1"), Some(" AUTO "), Some("")].map(as_others), [false, false, false, true, false]);
         // (Whoever did not ask is told what is missing, and how to have it; whoever did, to start without it if the card stands still.)
-        assert_eq!([None, Some(0), Some(1)].map(|asked| says(asked).contains("three things are missing")), [true, true, false]);
+        assert_eq!([None, Some(0), Some(1)].map(|asked| says(asked).contains("two things are missing")), [true, true, false]);
         assert_eq!([None, Some(0), Some(1)].map(|asked| says(asked).contains("start without it")), [false, false, true]);
     }
 

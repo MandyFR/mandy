@@ -25,6 +25,7 @@ use super::decode::{self, family, members, pc_format, typeless};
 use super::files::Name;
 use super::files_spares::{self as spares, Place, Shape, Spares};
 use super::files_tiles::{self as tiles, Key, Read, Rows};
+use super::gdeflate_loader::{self as gdeflate, Came, Loader, Supply};
 use super::limit;
 use super::ours::{self, Kind};
 use super::queues::Queue;
@@ -484,6 +485,8 @@ pub(super) struct Tex {
     failed: AtomicBool,
     /// Handles that have shown it. (Some do not any more.)
     pub(super) by: Mutex<Vec<u64>>,
+    /// Levels that DirectStorage brings, until they are there ([`gdeflate`]).
+    stored: Mutex<Option<Supply>>,
 }
 
 impl Tex {
@@ -519,6 +522,7 @@ impl Tex {
             base,
             held,
             levels: l.mips - base,
+            stored: Mutex::default(),
             made: Mutex::new(Stand::New),
             filled: AtomicBool::new(false),
             failed: AtomicBool::new(false),
@@ -1029,6 +1033,8 @@ pub(super) struct Card {
     adapter: Option<IDXGIAdapter3>,
     failures: Mutex<Vec<String>>,
     pub(super) counts: Counts,
+    /// Where textures may come from beside the game's files ([`gdeflate`]; `LEONIDA_NATIVE_GDEFLATE_GB`).
+    gdeflate: OnceLock<Arc<Loader>>,
 }
 
 /// Somebody makes a heap that others may find room in.
@@ -1073,7 +1079,8 @@ impl Card {
             let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS8::default();
             let asked = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS8, (&raw mut o).cast(), size_of_val(&o) as u32);
             let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).and_then(|f| f.EnumAdapterByLuid(device.GetAdapterLuid())).ok();
-            Ok(Arc::new(Card {
+            let card = Arc::new(Card {
+                gdeflate: OnceLock::new(),
                 queue,
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err("the files' fence"))?,
                 sent: Mutex::new(0),
@@ -1112,8 +1119,22 @@ impl Card {
                 failures: Mutex::default(),
                 counts: Counts::default(),
                 device: device.cast().map_err(err("the device is no ID3D12Device10"))?,
-            }))
+            });
+            if let Some(loader) = gdeflate::open(device) {
+                _ = card.gdeflate.set(loader);
+            }
+            Ok(card)
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn gdeflate(&self) -> Option<&Arc<Loader>> {
+        self.gdeflate.get()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_gdeflate(&self, loader: Arc<Loader>) {
+        assert!(self.gdeflate.set(loader).is_ok());
     }
 
     /// Keeps GPU resources of a failed, possibly submitted list alive while the device is still there; a gone device frees them.
@@ -1839,6 +1860,11 @@ impl Card {
 
     /// Lays pieces (level, slice) of a read out for `to`, and which of them could be.
     pub(super) fn lay(&self, to: &Tex, read: &Read<'_>, pieces: &[(u32, u32)]) -> Option<(Upload, Vec<(u32, u32)>)> {
+        if self.gdeflate.get().is_some()
+            && let Some(supply) = gdeflate::offered()
+        {
+            return self.lay_stored(to, read, pieces, supply);
+        }
         let mut bytes = 0u64;
         let rows: Vec<(u64, Rows)> = pieces
             .iter()
@@ -1861,6 +1887,17 @@ impl Card {
             }
         }
         Some((Upload { chunk, parts, bytes, blocks: Vec::new() }, done))
+    }
+
+    /// The same for pieces that DirectStorage brings: there are no rows, but the bytes count for the budgets as if there were.
+    fn lay_stored(&self, to: &Tex, read: &Read<'_>, pieces: &[(u32, u32)], mut supply: Supply) -> Option<(Upload, Vec<(u32, u32)>)> {
+        let parts: Option<Vec<_>> = pieces.iter().map(|&(level, slice)| Some((level, to.part(level, slice)?, Rows::of(read.image, level - read.shift, PITCH)))).collect();
+        let bytes = supply.takes(parts?.into_iter())?;
+        // (A copy of nothing names a buffer all the same.)
+        let (chunk, _) = self.room(1, false).map_err(|why| self.failed(&why)).ok()?;
+        *lock(&to.stored) = Some(supply);
+        gdeflate::taken();
+        Some((Upload { chunk, parts: Vec::new(), bytes, blocks: Vec::new() }, pieces.to_vec()))
     }
 
     /// Fills `to` again from a snapshot in GPU-visible system memory, without reading, detiling or copying rows with the CPU.
@@ -2082,6 +2119,16 @@ impl Card {
             waited.map_err(|e| SubmitError::Before(err("the wait for a heap's memory")(e)))?;
         }
         let mut sent = lock(&self.sent);
+        if let Some((fence, value)) = self.gdeflate.get().and_then(|loader| loader.close()) {
+            // The list, and with it the signal that says it is done, comes after what DirectStorage was asked for up to here. (If the queue will not
+            // wait, this thread does: it is the worker's, and no frame's.)
+            // SAFETY: a live fence, which passes this value whether the requests fail or not.
+            if fence.is_none_or(|fence| unsafe { self.queue.Wait(fence, value) }.is_err())
+                && let Some(loader) = self.gdeflate.get()
+            {
+                loader.wait(value);
+            }
+        }
         // SAFETY: a closed list of our own; whoever sends it keeps what it names until the fence has come so far.
         unsafe {
             stood::aside_given(own, Aside::Textures);
@@ -2160,11 +2207,12 @@ impl Card {
             (spares.len(), spares.bytes())
         };
         let (snapshot_bytes, snapshot_used) = self.snapshot_stats();
+        let gdeflate = self.gdeflate.get().map_or_else(String::new, |l| format!("; {}", l.line()));
         let cut = if self.barriers { String::new() } else { format!(", {} cut short for want of a barrier", n(&c.cut)) };
         format!(
             "{} textures there with {} MiB in {heaps} heaps and {small} small ones ({} MiB, {} free); {} made in {:.0} ms ({} failed, {} were one let go before; {rest} rest with {} MiB); {} lists ({} of them before finer levels{cut}) copied {} MiB in {} parts and {} \
              from older textures; {room} buffers for rows, {} waits for room; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not; {} MiB of heaps beside the card, {} MiB moved out by Windows; \
-             GPU-visible snapshots {} MiB ({} MiB used); {} heaps made in {:.1} ms, the longest since the last line {:.1}; {} lists waited for a heap's memory, {:.1} ms, the longest since the last line {:.1}",
+             GPU-visible snapshots {} MiB ({} MiB used); {} heaps made in {:.1} ms, the longest since the last line {:.1}; {} lists waited for a heap's memory, {:.1} ms, the longest since the last line {:.1}{gdeflate}",
             n(&c.alive),
             n(&c.alive_bytes) >> 20,
             all >> 20,
@@ -2334,6 +2382,10 @@ fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut
             }
         }
         if job.fills() {
+            if let Some(loader) = card.gdeflate.get() {
+                // (The list goes whatever is in it: it is what waits for them.)
+                loader.send(&into.resource, &job.into.stored);
+            }
             job.into.filled.store(true, Relaxed);
         }
         held.push(into);
@@ -2397,6 +2449,8 @@ pub(super) struct Worker {
     went_ahead: bool,
     new_textures: NewTextures,
     deferred: bool,
+    /// Textures that had other bytes until the files' fence came so far, because DirectStorage failed ([`Worker::proven`]).
+    mended: Vec<(u64, Arc<Tex>)>,
 }
 
 impl Worker {
@@ -2535,8 +2589,13 @@ impl Worker {
                             blocks.extend(u.blocks.iter().cloned());
                         }
                     }
+                    if let Some(loader) = card.gdeflate.get() {
+                        // (No list waits for what this one asked DirectStorage for, and the textures may go now.)
+                        loader.drain();
+                    }
                     self.land(card, u64::MAX, done);
                     jobs.into_iter().for_each(|j| {
+                        lock(&j.into.stored).take();
                         j.into.mark_failed();
                         done(Done::Failed(j));
                     });
@@ -2586,6 +2645,10 @@ impl Worker {
         let (mut moves, mut held) = (Vec::with_capacity(some.len()), Vec::with_capacity(some.len()));
         for (t, why) in some {
             let why = if since.is_none() && why == Moves::Together { why } else { Moves::Away(since) };
+            if card.gdeflate.get().is_some() && lock(&t.stored).is_some() {
+                // (It could fail yet, and its copy would be as wrong as it is.)
+                continue;
+            }
             let Some(old) = t.there() else { continue };
             // (Its heap goes on after all: then there is no reason to move.)
             if why == Moves::Together && !card.closes(old.place) {
@@ -2665,6 +2728,7 @@ impl Worker {
                         done(Done::Captured(Captured { name: c.name, key: c.key, snap: None, why: Some("completion could not be confirmed".into()), held_bytes: c.held_bytes, tick: c.tick }));
                     }
                     jobs.into_iter().for_each(|j| {
+                        lock(&j.into.stored).take();
                         j.into.mark_failed();
                         done(Done::Failed(j));
                     });
@@ -2677,7 +2741,11 @@ impl Worker {
                     continue;
                 }
             }
-            jobs.into_iter().for_each(|j| done(Done::Filled(j)));
+            if card.gdeflate.get().is_some() {
+                jobs.iter().for_each(|j| self.proven(card, j, value));
+                self.mended.retain(|(until, _)| *until > value);
+            }
+            jobs.into_iter().for_each(|j| done(if j.into.failed() { Done::Failed(j) } else { Done::Filled(j) }));
             for c in captures {
                 done(Done::Captured(c));
             }
@@ -2691,6 +2759,58 @@ impl Worker {
             }
             self.idle.push(recorded);
         }
+    }
+
+    /// Before anybody hears that a texture is filled: whether what DirectStorage was to bring is there. If not, the processor unpacks it, and this
+    /// thread waits for the copy. Whoever took levels from such a texture in a list up to then takes them again. `value`: the list's.
+    fn proven(&mut self, card: &Card, job: &Job, value: u64) {
+        let Some(loader) = card.gdeflate.get() else { return };
+        let supply = if job.fills() { lock(&job.into.stored).take() } else { None };
+        let failed = supply.filter(|_| !job.into.failed()).filter(|s| matches!(loader.settled(s), Came::Failed(_) | Came::Early));
+        let stale = job.kept.as_ref().is_some_and(|(old, parts)| !parts.is_empty() && self.mended.iter().any(|(until, t)| value <= *until && Arc::ptr_eq(t, old)));
+        if failed.is_none() && !stale {
+            return;
+        }
+        if let Err(why) = self.mend(card, job, failed.as_ref()) {
+            card.failed(&format!("of the cache on the disk: {why}"));
+            job.into.mark_failed();
+        }
+        let until = *lock(&card.sent);
+        self.mended.push((until, job.into.clone()));
+    }
+
+    fn mend(&mut self, card: &Card, job: &Job, supply: Option<&Supply>) -> Result<(), String> {
+        let into = job.into.there().ok_or("there is no texture")?;
+        let old = match job.kept.as_ref().filter(|(_, parts)| !parts.is_empty()) {
+            Some((old, parts)) => Some((old.there().ok_or("the one before it failed")?, parts)),
+            None => None,
+        };
+        let mut all = Vec::new();
+        if let (Some(loader), Some(supply)) = (card.gdeflate.get(), supply) {
+            for (p, raw) in loader.unpacked(supply)? {
+                let (chunk, at) = card.room(p.rows.bytes(), false)?;
+                // SAFETY: a stretch of a mapped buffer that is this call's alone, and no shorter than the rows.
+                unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), (chunk.cpu + at as usize) as *mut u8, raw.len().min(p.rows.bytes() as usize)) };
+                all.push((p.part, p.rows.footprint(job.into.desc.Format, at), chunk));
+            }
+        }
+        // SAFETY: the textures and buffers are held until the list has run, which is waited for.
+        let copies = |list: &ID3D12GraphicsCommandList7| unsafe {
+            if let Some((old, parts)) = &old {
+                for &(from, to) in *parts {
+                    list.CopyTextureRegion(&of_part(&into.resource, to), 0, 0, 0, &of_part(&old.resource, from), None);
+                }
+            }
+            for (part, rows, chunk) in &all {
+                list.CopyTextureRegion(&of_part(&into.resource, *part), 0, 0, 0, &of_rows(&chunk.resource, *rows), None);
+            }
+            last_ready(std::iter::once(&into.place).chain(old.iter().map(|(old, _)| &old.place)))
+        };
+        let (value, recorded) = self.record(card, copies).map_err(|why| why.into_parts().0)?;
+        // SAFETY: our fence; without an event the call returns when it has come so far.
+        unsafe { card.fence.SetEventOnCompletion(value, HANDLE::default()) }.map_err(err("the wait for it"))?;
+        self.idle.push(recorded);
+        Ok(())
     }
 
     /// `what` records, and says for which value of [`Card::resident`] the list has to wait.

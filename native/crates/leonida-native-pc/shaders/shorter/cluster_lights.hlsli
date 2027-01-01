@@ -22,6 +22,16 @@ groupshared uint4 held[256];   // four for each light, see hold()
 
 float along(float3 a, float3 v) { return mad(a.z, v.z, mad(a.x, v.x, a.y * v.y)); }
 float square(float3 v) { return along(v, v); }
+// One over the root of the square of a length. NVIDIA's pack never lets the square be nought, nor what is no number: a tube whose axis has no length that is a
+// number reaches only what it can. As the title has it (AS_WRITTEN) it reaches every cell.
+float over_root(float of)
+{
+#ifdef AS_WRITTEN
+    return rsqrt(of);
+#else
+    return rsqrt(max(of, TINY));
+#endif
+}
 uint offset() { return (draw[1].w >> 28) & 12u; }
 
 // The cells of a group in the order of the pack's lanes.
@@ -73,7 +83,7 @@ void hold(uint slot, uint light)
     const uint w44 = lights.Load(min(r + 44u, END)), w60 = lights.Load(min(r + 60u, END));
     const uint w68 = lights.Load(min(r + 68u, END)), w92 = lights.Load(min(r + 92u, END));
     const float3 raw = float3(f16tof32(b.y), f16tof32(b.y >> 16), f16tof32(b.z));
-    const float3 axis = rsqrt(max(square(raw), TINY)) * raw;
+    const float3 axis = over_root(square(raw)) * raw;
     precise const float one = 1.0f / f16tof32(b.w), k = -f16tof32(b.w >> 16) * one;
     const float first = f16tof32(w68 >> 16);
     held[slot * 4u] = uint4(a.xyz, asuint(f16tof32(a.w >> 16)));
@@ -109,8 +119,12 @@ bool reaches(uint slot, float3 p, float h, float cell, bool inside, out uint lig
     }
     if (!(square(max(0.0f, abs(p - centre) - h)) <= range * range)) return false;
 
-    // The pack's program says (p - h) - at for the first, and NVIDIA's driver makes this of it.
+    // The pack's program says (p - h) - at for the first, and NVIDIA's driver makes the other of it.
+#ifdef AS_WRITTEN
+    precise const float3 least = (p - h) - at, most = (h + p) - at;
+#else
     precise const float3 least = p - (at + h), most = (h + p) - at;
+#endif
     if (kind == 0x40000000u) {
         const float k = asfloat(two.x), s2 = asfloat(two.y), al = along(axis, d), wide = 0.866025f * cell;
         if (!(wide >= mad(sqrt(mad(-al, al, square(d))), k, -(sqrt(s2) * al)) && -wide <= al && al <= range + wide)) return false;
@@ -120,8 +134,13 @@ bool reaches(uint slot, float3 p, float h, float cell, bool inside, out uint lig
         if (!(s2 * (range * range) >= mad(-q, q, square(e)))) return false;
         const float4 shape = asfloat(held[slot * 4u + 3u]);
         const float3 aside = mad(-al, axis, d);
-        const float a2 = square(aside), turn = rsqrt(max(a2, TINY));
-        const float3 to = mad(min(wide, sqrt(a2)), -(turn * aside), p);
+        const float a2 = square(aside), turn = over_root(a2);
+#ifdef AS_WRITTEN
+        const float3 outward = select(or(aside == 0.0f, turn == 0.0f), 0.0f, turn * aside);   // (here nought by anything is nought)
+#else
+        const float3 outward = turn * aside;
+#endif
+        const float3 to = mad(min(wide, sqrt(a2)), -outward, p);
         if (0.0f >= edge(to - at, axis, shape) && 0.0f >= edge(mad(axis, wide, -at) + to, axis, shape)
             && !(0.0f < edge((to - wide * axis) - at, axis, shape))) return false;
     }

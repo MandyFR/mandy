@@ -1125,6 +1125,25 @@ fn the_player_reads_why_not_everything_is_prepared() {
     }
 }
 
+/// A preparation that was asked for alone, and whose window is closed before all is done, is not told as done.
+#[test]
+fn a_window_closed_while_only_preparing_says_that_not_all_is_done() {
+    let codes = [(true, false), (true, true), (false, false), (false, true)].map(|(only, whole)| closed_with(only, whole));
+    assert_eq!(codes, [NOT_WHOLE, 0, 0, 0]);
+}
+
+/// With too little room for the pipelines the player reads how much to free, and on which drive.
+#[test]
+fn the_player_reads_how_much_room_is_lacking_and_where() {
+    let folder = Path::new(r"D:\game\pipelines\pc");
+    assert_eq!([told_of_room(folder, 4 << 30), told_of_room(folder, u64::MAX)], [None, None]);
+    for (free, lacks) in [(1 << 30, "3.0"), ((4 << 30) - 1, "0.1")] {
+        let [about, text] = told_of_room(folder, free).unwrap();
+        assert!(about.contains("D:") && about.contains(&leonida_core::i18n::decimal(lacks)) && text.contains("D:"), "{about} / {text}");
+        assert!(!about.contains('{') && !text.contains('{') && !about.starts_with("notice.") && !text.starts_with("notice."));
+    }
+}
+
 /// What it costs to have the engine's pipelines compiled: one line for each of some of them, in the file `LEONIDA_NATIVE_TEST_COSTS`. For the order they are
 /// compiled in, and for saying how long it takes. It tells nothing in a program the driver already keeps something for: start it under a new name.
 /// `LEONIDA_NATIVE_TEST_HOW`: `random` (so many as `LEONIDA_NATIVE_TEST_COUNT`), or `same` (some of each pixel program's, one after another).

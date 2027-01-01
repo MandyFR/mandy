@@ -17,7 +17,7 @@ use crate::system::{self, Game};
 use crate::{benchmark, engine, panels, player, render, rows, scale, scene, session, settings, title};
 
 /// The player's settings for this engine, beside the other one's: that one has its own, and neither writes into the other's.
-const SETTINGS: &str = "native-settings.ini";
+pub const SETTINGS: &str = "native-settings.ini";
 
 /// Everything of ours is in place when this comes back: with where the thread goes on, at the engine's own entry point. If the game cannot start, the
 /// process ends here and says why.
@@ -247,6 +247,8 @@ fn set_up() -> Result<Option<usize>, String> {
     system::census::install(&programs)?;
     // SAFETY: as above; all of ours is in place.
     unsafe { leonida_native_usual::mods::begin(base, image.info().size_of_image, image.info().entry_rva) };
+    // (Once it is known which mods there are: what one of them may replace does not come from there.)
+    render::start_gdeflate(&at.cache.cache_dir, &at.game);
     if let Some(benchmark) = &benchmark {
         // SAFETY: as above.
         unsafe { benchmark.title_mapped(base, image.info().size_of_image as usize, &at.game.join(title::PROGRAM)) }?;

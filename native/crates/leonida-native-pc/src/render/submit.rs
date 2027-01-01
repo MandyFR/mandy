@@ -121,6 +121,7 @@ impl Word {
             }
         }
         let since = Instant::now();
+        let _asleep = super::crawl::asleep();
         let mut late = false;
         loop {
             let now = self.now();

@@ -1,4 +1,5 @@
 {
+  "Microsoft's DirectStorage (dstorage.dll, dstoragecore.dll), from its NuGet package: the card then unpacks the textures the native engine kept. Downloaded only when those are turned on; under Microsoft's licence (LICENSE.txt).": "DirectStorage от Microsoft (dstorage.dll, dstoragecore.dll) из пакета NuGet: видеокарта сама распаковывает текстуры, сохранённые движком Native. Загружается, только когда они включены; по лицензии Microsoft (LICENSE.txt).",
   "USB drive": "USB-диск",
   "On a USB drive: many are too slow for this game, and textures then stay blurred or roads are missing. If you see that, move the game's folder to an SSD inside the PC, then choose it in Settings → Game & Paths.": "На USB-диске: многие из них слишком медленные для этой игры, и тогда текстуры остаются размытыми или нет дорог. Если это так, перенесите папку игры на SSD внутри ПК и выберите её в разделе Настройки → Игра и папки.",
   "On an SSD.": "На SSD.",

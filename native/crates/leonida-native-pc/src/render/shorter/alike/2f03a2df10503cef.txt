@@ -1,0 +1,86 @@
+# A picture of 256 x 128: its depths by halves, what stands in each tile of 16 x 16, and the cells of the grids round the eye that are seen.
+rounds 24
+again 16
+dispatch 16 8 1
+# Depth, what each surface is, its material, its shade.
+kind e0.110 2D
+one e0.110
+size e0.110 256 128
+e0.110 f 0 0.99
+e0.110 @0+11 = 0
+kind e0.54 2D u
+size e0.54 256 128
+e0.54 @1+4 u 0 127
+kind e0.73 2D
+size e0.73 256 128
+e0.73 @3+4 one 0 0.0157 0.0197 0.0236 0.0825 0.0864 0.0903 0.1138 0.1216
+kind e0.125 2D
+size e0.125 256 128
+e0.125 f 0 1
+e0.125 @1+4 f -0.6 1
+# How far a surface is moved, the scene, the grids.
+kind e0.24 raw
+size e0.24 256
+e0.24 @77 = 0.05
+kind e0.22 raw
+size e0.22 1024
+e0.22 f 0 1
+e0.22 @126 = 0x34000000
+e0.22 @131 = 0x3c003c00 0x30003000
+e0.22 @133 one 0 4096
+e0.22 @258 = 32 16
+e0.22 @300+4*4 = 0.01
+e0.22 @301+4*4 = 0.02
+e0.22 @302+4*4 = 0.03
+e0.22 @303+4*4 = 0.5 0.25 0.1 0.03
+e0.22 @323+4*4 = 0.5 0.25 0.1 0.03
+e0.22 @459 = 4
+kind e0.169 buf w
+size e0.169 262144
+e0.169 = 7
+exact e0.169
+# The camera: the way from a place of the picture to space, how far it sees; where the other picture lies; near and far.
+kind e1.0 raw
+size e1.0 256
+e1.0 @4 = 1.0 0.0 0.1  0.0 0.6 0.0  0.0 0.1 -1.0
+e1.0 @14 = 800.0
+kind e1.11 numbers
+size e1.11 256
+e1.11 @48 = 0.5 0.25
+kind e1.12 numbers
+size e1.12 256
+e1.12 = 0.00390625 0.0078125 0.1 0.0
+kind e1.1 2D
+size e1.1 64 64
+e1.1 f 0 1
+# What it writes.
+kind e1.2 2D w
+size e1.2 16 8
+e1.2 = 7.0
+kind e1.3 2D w
+size e1.3 128 64
+e1.3 = 7.0
+kind e1.4 2D w
+size e1.4 16 8
+e1.4 = 7.0
+exact e1.4
+kind e1.5 2D w
+size e1.5 64 32
+e1.5 = 7.0
+kind e1.6 2D w u
+one e1.6
+size e1.6 8 4
+e1.6 = 0
+kind e1.7 2D w
+size e1.7 16 8
+e1.7 = 7.0
+kind e1.8 2D w
+size e1.8 16 8
+e1.8 = 7.0
+exact e1.8
+kind e1.9 2D w
+size e1.9 128 64
+e1.9 = 7.0
+kind e1.10 2D w
+size e1.10 256 128
+e1.10 = 7.0
