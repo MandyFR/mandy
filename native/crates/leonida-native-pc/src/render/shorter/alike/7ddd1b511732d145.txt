@@ -1,0 +1,33 @@
+# 32 x 32 x 32 cells of 320 m, and 64 volumes: boxes and bent balls.
+each
+rounds 96
+again 32
+dispatch 8 8 8
+b128 f -0.05 0.05
+b128 @5768 = 32.0 320.0 64.0
+# The centre, and the kind (bit 2: a box).
+b128 @5772+36*64 f -160 160
+b128 @5773+36*64 f -160 160
+b128 @5774+36*64 f -160 160
+b128 @5779+36*64 one 4 0 4 1
+# A ball's rows, its fades and its bend.
+# (No bend of 0.00001: the title takes two numbers from each other there that are the same in all but their last bits. A cell within 0.07 % of such a ball's
+# edge is in it or not as the card joins a product and a sum: 2 of 786432 did differ.)
+b128 @5795+36*64 f 0.5 2
+b128 @5799+36*64 f 0.5 2
+b128 @5803+36*64 f 0.5 2
+b128 @5804+36*64 f -0.5 0.5
+b128 @5805+36*64 f -0.5 0.5
+b128 @5806+36*64 one 0.0 0.3 -0.4 0.02
+b128 @5807+36*64 f -0.5 0.5
+size s0 4096
+s0 f -20 20
+s0 @24+34 f -0.9 0.9
+s0 @25+34 f -0.9 0.9
+s0 @26+34 f -0.9 0.9
+s0 @27+34 f 0 0.9
+edges s0
+size u0 32 32 64
+one u0
+u0 = 7.0
+exact u0

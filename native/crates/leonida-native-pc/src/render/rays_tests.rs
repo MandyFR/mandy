@@ -80,6 +80,14 @@ fn a_wait_of_the_older_kind_stands_behind_ours_on_intels_cards() {
     }
 }
 
+#[test]
+fn whoever_says_it_has_the_older_wait_on_any_card_or_on_none() {
+    for itself in [false, true] {
+        assert!(!said_or(Some("0"), || itself) && said_or(Some(" 1 "), || itself));
+        assert!([None, Some(""), Some("yes")].into_iter().all(|said| said_or(said, || itself) == itself));
+    }
+}
+
 /// The structures with nothing in them, as the renderer starts: two that are built in one memory, and on Radeon cards a third in front of them, each with the wait
 /// behind it that names builds. (Which waits there are, and how many. Where they stand in that list is not looked at.)
 #[test]

@@ -789,13 +789,17 @@ fn the_old_way(list: &ID3D12GraphicsCommandList7) {
 /// seconds at every try, and with this it was not in its two (3 and 10 minutes). What their driver makes of the newer kind is not known here.
 /// `LEONIDA_NATIVE_RAY_OLD_WAIT=0`: without it, `=1`: on every card.
 fn waits_the_old_way() -> bool {
-    static SAID: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    let said = SAID.get_or_init(|| match std::env::var("LEONIDA_NATIVE_RAY_OLD_WAIT").ok()?.trim() {
-        "0" => Some(false),
-        "1" => Some(true),
-        _ => None,
-    });
-    said.unwrap_or_else(|| super::card::intel().is_some())
+    static SAID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    said_or(SAID.get_or_init(|| std::env::var("LEONIDA_NATIVE_RAY_OLD_WAIT").ok()).as_deref(), || super::card::intel().is_some())
+}
+
+/// `0` and `1` are what somebody wants; anything else, and nothing, leaves it to `by_itself`.
+fn said_or(said: Option<&str>, by_itself: impl FnOnce() -> bool) -> bool {
+    match said.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => by_itself(),
+    }
 }
 
 /// Barriers of no texture and no buffer, in one call.

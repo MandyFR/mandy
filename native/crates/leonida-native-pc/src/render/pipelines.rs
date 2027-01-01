@@ -1339,6 +1339,19 @@ impl Programs {
         Ok(Self { first: shader(stage, hash)?, pixel })
     }
 
+    /// What runs in the place of `first` and `pixel` where the driver refuses the two: of one of ours ([`super::renewed`], [`super::shorter`]) or one with
+    /// several lanes in a thread ([`super::woven`]) the pack's own, else the plain form of the first. Nobody knows which of the two it refuses, so both go.
+    /// None: there is no other form of either.
+    fn behind(&self, pack: &Pack, first: &[u8], pixel: Option<&Taken>) -> Option<(Option<Code>, Option<Code>)> {
+        let of = &self.first;
+        let first = pack.own(of.hash, of.stage, first).or_else(|| pack.plain(of.hash, of.stage));
+        let pixel = match (&self.pixel, pixel) {
+            (Pixel::Of(p), Some(Taken::Of(code))) => pack.own(p.hash, p.stage, code),
+            _ => None,
+        };
+        (first.is_some() || pixel.is_some()).then_some((first, pixel))
+    }
+
     /// Has the pack look whether these are what was written in it, for something is wrong with them.
     fn look(&self, pack: &Pack) {
         pack.look_at(&self.first.code);
@@ -1451,14 +1464,13 @@ impl Recipe {
         make().or_else(|why| if !own.get() && self.is_own(pack, broken) { make() } else { Err(why) }).map_err(|why: String| self.wrong(pack, &why))
     }
 
-    /// The driver refused pipeline `name`. Where the pack has its program in a plain form too, or it was one with several lanes in a thread
-    /// ([`super::woven`]: the pack's own is the other form) or a pair with values packed, that form or the
-    /// usual pair is taken from now on: with this card, driver and build of Direct3D, for the list is of those. But as long as this process lives alone where
+    /// The driver refused pipeline `name`. Where there is another form of its programs ([`Programs::behind`]), or it was a pair with values packed, that form
+    /// or the usual pair is taken from now on: with this card, driver and build of Direct3D, for the list is of those. But as long as this process lives alone where
     /// the PC had no memory for it (`for_memory`): that says nothing of the driver.
     fn refused(&self, device: &ID3D12Device2, pack: &Pack, broken: Option<&Broken>, name: Name, for_memory: bool) {
-        let of = &self.programs.first;
+        let behind = || self.programs.code(pack).is_ok_and(|(first, pixel)| self.programs.behind(pack, &first, pixel.as_ref()).is_some());
+        let other = || behind() || self.is_packed(pack);
         // SAFETY: a plain query. (A device that is gone refuses everything.)
-        let other = || pack.plain(of.hash, of.stage).is_some() || pack.is_woven(of.hash, of.stage, &of.code) || self.is_packed(pack);
         if let Some(broken) = broken.filter(|_| other() && unsafe { device.GetDeviceRemovedReason() }.is_ok()) {
             if for_memory {
                 // (Unless it was listed just now, for taking more than a minute.)
@@ -1489,10 +1501,10 @@ impl Recipe {
         }
         let name = self.name_with(&first, pixel.as_deref());
         if self.lasting && broken.is_some_and(|b| b.has(name)) {
-            let of = &self.programs.first;
-            if let Some(own) = pack.own(of.hash, of.stage, &first).or_else(|| pack.plain(of.hash, of.stage)) {
-                let name = self.name_with(&own, pixel.as_deref());
-                return Ok((own, pixel, name, true));
+            if let Some((own, own_pixel)) = self.programs.behind(pack, &first, pixel.as_ref()) {
+                let (first, pixel) = (own.unwrap_or(first), own_pixel.map(Taken::Of).or(pixel));
+                let name = self.name_with(&first, pixel.as_deref());
+                return Ok((first, pixel, name, true));
             }
         }
         Ok((first, pixel, name, packed_is_out))
@@ -3057,6 +3069,32 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&at);
     }
 
+    /// With a real pack (`LEONIDA_NATIVE_TEST_PACK=<file>`) and `LEONIDA_NATIVE_SHORTER=1`: of each shorter program, whichever place it has in a pipeline.
+    #[test]
+    #[ignore = "wants a pack of the game's programs"]
+    fn behind_each_shorter_program_stands_the_packs_own() {
+        let pack = Pack::open(&super::super::pack::tests::real()).unwrap();
+        super::super::shorter::drawn_with(0x10de);
+        let all = super::super::shorter::all();
+        let shader = |hash, stage| pack.program(hash, stage).map(|p| Shader { stage, hash, code: p.code, bindings: p.bindings }).unwrap();
+        let (mesh, _) = all.iter().find(|(_, stage)| *stage == Stage::Mesh).unwrap();
+        for &(hash, stage) in &all {
+            let is_pixel = matches!(stage, Stage::Pixel | Stage::Quad);
+            let programs = if is_pixel {
+                Programs { first: shader(*mesh, Stage::Mesh), pixel: Pixel::Of(shader(hash, stage)) }
+            } else {
+                Programs { first: shader(hash, stage), pixel: Pixel::None }
+            };
+            let taken = if let Pixel::Of(p) = &programs.pixel { Some(Taken::Of(p.code.clone())) } else { None };
+            let (first, pixel) = programs.behind(&pack, &programs.first.code, taken.as_ref()).unwrap_or_default();
+            let (ours, behind) = if let Some(Taken::Of(pixel_code)) = &taken { (pixel_code, pixel) } else { (&programs.first.code, first) };
+            // (A pack made since has one of ours itself: it is the pack's own already.)
+            let same = pack.is_its_own(hash, stage, ours);
+            assert_eq!(behind.is_some(), !same, "{hash:016x} {stage:?}");
+            assert!(behind.is_none_or(|own| pack.is_its_own(hash, stage, &own)), "{hash:016x} {stage:?}");
+        }
+    }
+
     #[test]
     fn where_the_driver_cannot_compile_one_of_ours_the_packs_own_runs() {
         use super::super::compiled::{Compiled, card};
@@ -3079,7 +3117,10 @@ pub(crate) mod tests {
         let broken = pipelines.broken().unwrap();
         let (code, _, name, is) = recipe.code(&pack, Some(broken)).unwrap();
         assert!(*code == *ours && !is);
-        broken.add(name, "compute 0e90505eff274aa4");
+        // (The pack has no plain form of it: that it is one of ours is enough.)
+        assert!(pack.plain(RENEWED, Stage::Compute).is_none());
+        recipe.refused(&pipelines.shared.device, &pack, Some(broken), name, false);
+        assert!(broken.has(name));
         let (code, _, other, is) = recipe.code(&pack, Some(broken)).unwrap();
         assert!(*code == *own && other != name && is && recipe.is_own(&pack, Some(broken)));
         assert_eq!(pipelines.missing(&of, false).unwrap(), (Missing::Whole, other), "it is one to be made");
