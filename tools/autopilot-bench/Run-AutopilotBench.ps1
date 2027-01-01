@@ -22,7 +22,8 @@ $native = "$env:LEONIDA_NATIVE".Trim() -notin '', '0', 'off', 'false', 'no'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 
 # bench.ini, then LEONIDA_BENCH_<NAME> over it.
-$cfg = @{}
+# (A key that a bench.ini of one's own may lack: its LEONIDA_BENCH_ variable still counts.)
+$cfg = @{ fixed_day = 'false' }
 foreach ($line in Get-Content $Ini) {
     $text = ($line -replace '#.*$', '').Trim()
     if ($text -match '^([a-z_]+)\s*=\s*(.*)$') { $cfg[$Matches[1]] = $Matches[2].Trim() }
@@ -162,7 +163,7 @@ try {
     foreach ($name in $sets.Keys) { Set-Env $name $sets[$name] }
     $vars = Get-ChildItem env:LEONIDA_* | Where-Object {
             # No paths, and nothing that holds a place in the title (an address, a site, a watchdog's kick).
-            $_.Name -notmatch '_DIR$|_PATH$|_KICK$|_SITES?$|_ADDR(ESS)?$|_RVA$|^LEONIDA_MODS$|^LEONIDA_BENCH_' -and
+            $_.Name -notmatch '_DIR$|_PATH$|_KICK$|_SITES?$|_ADDR(ESS)?$|_RVA$|^LEONIDA_MODS$|^LEONIDA_BENCH_(?!FIXED_DAY$)' -and
             $_.Value -notmatch '0x[0-9a-fA-F]{5,}|\+[0-9a-fA-F]{5,}|[\\/]'
         } |
         ForEach-Object { "$($_.Name)=$($_.Value)" }

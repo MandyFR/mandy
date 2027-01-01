@@ -529,7 +529,7 @@ $script = Get-Content $env:LIGHT_TEST_SCRIPT -Raw -Encoding UTF8
         command = r"""
 $ErrorActionPreference = 'Stop'
 $script = Get-Content $env:LIGHT_TEST_SCRIPT -Raw -Encoding UTF8
-$ini = Join-Path (Split-Path $env:LIGHT_TEST_SCRIPT) 'bench.ini'
+$ini = $env:LIGHT_TEST_INI
 $modDir = $env:LIGHT_TEST_RUN
 $first = $script.IndexOf('# bench.ini, then')
 $last = $script.IndexOf('$leonida = $cfg')
@@ -537,16 +537,26 @@ $last = $script.IndexOf('$leonida = $cfg')
 $first = $script.IndexOf('$set = [ordered]')
 $last = $script.IndexOf('function Set-Env')
 . ([scriptblock]::Create($script.Substring($first, $last - $first)))
+$first = $script.IndexOf('$vars = Get-ChildItem')
+$last = $script.IndexOf('$p = Start-Process')
+. ([scriptblock]::Create($script.Substring($first, $last - $first)))
+$vars
 """
         config = HERE.parents[1] / "mods" / "autopilot" / "config.txt"
         with tempfile.TemporaryDirectory(prefix="leonida-light-test-") as folder:
-            for override, wanted in (("", "false"), ("1", "true")):
-                with self.subTest(override=override):
+            bare = Path(folder) / "bare.ini"
+            bare.write_text("laps = 1\n", encoding="utf-8")
+            shipped = HERE / "bench.ini"
+            for ini, override, wanted in ((shipped, "", "false"), (shipped, "1", "true"), (bare, "", "false"), (bare, "1", "true")):
+                with self.subTest(ini=ini.name, override=override):
                     target = Path(folder) / "config.txt"
                     shutil.copyfile(config, target)
                     env = os.environ | {"LIGHT_TEST_RUN": folder, "LIGHT_TEST_SCRIPT": str(HERE / BENCH),
-                                        "LEONIDA_BENCH_FIXED_DAY": override}
-                    subprocess.run(["powershell", "-NoProfile", "-Command", command], env=env, capture_output=True, check=True, timeout=30)
+                                        "LIGHT_TEST_INI": str(ini), "LEONIDA_BENCH_FIXED_DAY": override}
+                    done = subprocess.run(["powershell", "-NoProfile", "-Command", command], env=env, capture_output=True, check=True, timeout=30)
+                    if override:
+                        # (The ABBA looks for each arm's setting in the report's settings line, made of these.)
+                        self.assertIn(f"LEONIDA_BENCH_FIXED_DAY={override}", done.stdout.decode("utf-8", "replace").split())
                     self.assertIn(f"benchmark_fixed_day = {wanted}\n", target.read_text(encoding="utf-8-sig"))
 
     def test_abba_warns_only_for_mixed_labels(self):
