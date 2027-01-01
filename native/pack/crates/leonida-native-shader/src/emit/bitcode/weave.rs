@@ -269,10 +269,12 @@ impl Module {
         }
         self.single_latches();
         let (blocks, insts) = (self.blocks.clone(), self.insts.len());
+        let exact = self.exact_fp.len();
         let done = self.weave_in(n, threads / n as u32);
         if done.is_err() {
             self.blocks = blocks;
             self.insts.truncate(insts);
+            self.exact_fp.truncate(exact);
         }
         done
     }
@@ -958,13 +960,19 @@ impl Weave<'_> {
     /// Instruction `i` with `args` in place of its operands, once for each copy that differs.
     fn copies(&mut self, i: u32, args: &[Vals]) -> Vals {
         let Inst { ty, op } = self.m.insts[i as usize].clone();
+        let exact = self.m.is_kept_exact_float(i);
         self.each(
             |k| args.iter().map(|a| a[k]).collect::<Vec<V>>(),
             |s, k| {
                 let mut op = op.clone();
                 let mut a = args.iter();
                 map_operands(&mut op, |v| *v = a.next().expect("an operand")[k]);
-                s.push(ty, op)
+                let first = s.m.instruction_count();
+                let copy = s.push(ty, op);
+                if exact {
+                    s.m.keep_exact_from(first);
+                }
+                copy
             },
         )
     }

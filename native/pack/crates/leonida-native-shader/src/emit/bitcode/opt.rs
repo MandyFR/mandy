@@ -2016,7 +2016,8 @@ impl Module {
                         .is_some_and(|(every, ff)| self.fixed_read(i, *every, ff)),
                     _ => false,
                 };
-                if unchanging {
+                // A cached value outside the exact lowering could later get fast flags.
+                if unchanging && !self.is_kept_exact_float(i) {
                     match known.get_or_insert(&self.insts, &self.types, i) {
                         Lookup::Hit(first) if Self::may_be_one(&mut places, i, first) => {
                             repl[i as usize] = Some(first);
