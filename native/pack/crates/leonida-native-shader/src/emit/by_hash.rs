@@ -611,6 +611,11 @@ pub(super) enum Loads {
 const LOADS_MOVED: &[(u64, Loads)] = &[
     // The irradiance cache's shading: -7 to -8 %.
     (0xa53a_7977_fe76_2268, Loads::Ahead(4)),
+    // TRIAL, NOT TIMED YET: its four sisters, the same shading with nearly the same views.
+    (0x5a51_983c_7d66_607b, Loads::Ahead(4)),
+    (0xba8d_7e91_86d1_3c60, Loads::Ahead(4)),
+    (0x2fe0_7814_6e70_45ff, Loads::Ahead(4)),
+    (0xb80c_d30e_37e3_fa05, Loads::Ahead(4)),
     // The light a point gets from the probes on the screen round it: -2 to -6 %.
     (0x2dc3_64df_5d32_78b8, Loads::WhereRead),
 ];
