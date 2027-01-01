@@ -353,6 +353,8 @@ impl Recorder {
             }
             (self.slot_of(n, i, entry), self.r.views.read(record)?)
         };
+        // (As the program was given it.)
+        let slot = self.newest(slot);
         let (object, words) = match says {
             Says::Shader { resource, desc } | Says::Unordered { resource, desc } => (resource.object, desc),
             Says::Placed { resource, desc, .. } if resource[0] != D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 => {
@@ -429,7 +431,7 @@ impl Recorder {
     /// Passes of ours over `image`, with `depth` (a slot) and its size. The list's state for dispatches is ours then.
     unsafe fn run_passes(&mut self, list: &ID3D12GraphicsCommandList7, image: &Seen, depth: u32, [level, other]: [f32; 2], size: [u32; 2], parts: &[(Part, [u32; 2], u32)]) {
         let Some(p) = self.passes() else { return };
-        let views = self.r.views.clone();
+        let (depth, image) = (self.heap.card(depth), self.heap.card(image.slot));
         let words = [level.to_bits(), other.to_bits(), size[0], size[1], 0, 0];
         // SAFETY: a list with the views' heap; the engine's program has just used what the two slots show, in the layouts they need; buffers and
         // programs that live as long as the renderer.
@@ -437,8 +439,8 @@ impl Recorder {
             barrier(list, true);
             list.SetComputeRootSignature(&p.signature);
             list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
-            list.SetComputeRootDescriptorTable(1, views.card(depth));
-            list.SetComputeRootDescriptorTable(2, views.card(image.slot));
+            list.SetComputeRootDescriptorTable(1, depth);
+            list.SetComputeRootDescriptorTable(2, image);
             list.SetComputeRootUnorderedAccessView(3, p.cells.GetGPUVirtualAddress());
             list.SetComputeRootUnorderedAccessView(4, p.points.GetGPUVirtualAddress());
             for &(part, [x, y], z) in parts {
@@ -614,7 +616,7 @@ impl Recorder {
             list.SetGraphicsRootSignature(&p.signature);
             list.SetPipelineState(&pipeline);
             list.SetGraphicsRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
-            list.SetGraphicsRootDescriptorTable(1, r.views.card(slot));
+            list.SetGraphicsRootDescriptorTable(1, self.heap.card(slot));
             list.SetGraphicsRootUnorderedAccessView(3, p.cells.GetGPUVirtualAddress());
             list.SetGraphicsRootUnorderedAccessView(4, p.points.GetGPUVirtualAddress());
             list.OMSetRenderTargets(1, Some(&handle), false, None);
