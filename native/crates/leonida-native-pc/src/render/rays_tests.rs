@@ -63,6 +63,23 @@ fn the_waits_around_builds_are_the_classic_renderers() {
     assert!(waits_in_words(true).ends_with("name the builds") && waits_in_words(false).ends_with("(LEONIDA_NATIVE_RAY_BUILDS_NAMED=0)"));
 }
 
+/// On Intel's cards one wait of the older kind stands behind ours, for no resource by name; on others there is none.
+#[test]
+fn a_wait_of_the_older_kind_stands_behind_ours_on_intels_cards() {
+    use crate::render::card::TEST_INTEL;
+    let (all, list) = crate::render::noted::tests::told(false, std::time::Duration::ZERO);
+    for card in [None, Some(Intel::Second), Some(Intel::Other)] {
+        TEST_INTEL.set(card);
+        barrier(&list);
+        barrier_at_builds(&list, BETWEEN);
+        before_builds(&list);
+        TEST_INTEL.set(None);
+        let said = std::mem::take(&mut *all.lock().unwrap());
+        let older: Vec<bool> = said.iter().map(|line| line == "older barriers 1: 2 0 0 0 0 0 0 ").collect();
+        assert_eq!(older, if card.is_some() { [false, true].repeat(3) } else { vec![false; 3] }, "{card:?}: {said:?}");
+    }
+}
+
 /// The structures with nothing in them, as the renderer starts: two that are built in one memory, and on Radeon cards a third in front of them, each with the wait
 /// behind it that names builds. (Which waits there are, and how many. Where they stand in that list is not looked at.)
 #[test]

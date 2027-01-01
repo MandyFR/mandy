@@ -755,6 +755,7 @@ pub(super) fn before_builds(list: &ID3D12GraphicsCommandList7) {
     if names_builds() {
         put(list, &[BEFORE]);
     }
+    the_old_way(list);
 }
 
 fn barrier_with(list: &ID3D12GraphicsCommandList7, named: Option<D3D12_GLOBAL_BARRIER>) {
@@ -772,6 +773,29 @@ fn barrier_with(list: &ID3D12GraphicsCommandList7, named: Option<D3D12_GLOBAL_BA
     };
     let all = [memory, structures, named.unwrap_or_default()];
     put(list, &all[..2 + usize::from(named.is_some())]);
+    the_old_way(list);
+}
+
+/// The wait of [`waits_the_old_way`], where there is one. Behind ours: what was written before them is over by then.
+fn the_old_way(list: &ID3D12GraphicsCommandList7) {
+    if waits_the_old_way() {
+        let written = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+        // SAFETY: a list of the caller's; the barrier is of no resource: of all that was written through views.
+        unsafe { list.ResourceBarrier(&[written]) };
+    }
+}
+
+/// Behind [`barrier`]'s waits and [`before_builds`]'s stands one of the older kind, for all that was written through views: on Intel's cards. An Arc B580 was lost with rays on within
+/// seconds at every try, and with this it was not in its two (3 and 10 minutes). What their driver makes of the newer kind is not known here.
+/// `LEONIDA_NATIVE_RAY_OLD_WAIT=0`: without it, `=1`: on every card.
+fn waits_the_old_way() -> bool {
+    static SAID: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let said = SAID.get_or_init(|| match std::env::var("LEONIDA_NATIVE_RAY_OLD_WAIT").ok()?.trim() {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    });
+    said.unwrap_or_else(|| super::card::intel().is_some())
 }
 
 /// Barriers of no texture and no buffer, in one call.
@@ -888,7 +912,8 @@ impl Rays {
     fn on_a_card(device: &ID3D12Device, mapper: &Arc<Mapper>, tier: i32, radeon: Option<Radeon>, card_keeps: bool) -> Result<Rays, String> {
         let builds = tier >= D3D12_RAYTRACING_TIER_1_0.0;
         if builds {
-            tracing::info!("{}", waits_in_words(names_builds()));
+            let older = if waits_the_old_way() { ", and one of the older kind stands behind them (LEONIDA_NATIVE_RAY_OLD_WAIT)" } else { "" };
+            tracing::info!("{}{older}", waits_in_words(names_builds()));
         }
         let own: ID3D12Device5 = device.cast().map_err(err("the device's ray tracing"))?;
         let queue = Queue::of_kind(device, D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err("the structures' queue"))?;
