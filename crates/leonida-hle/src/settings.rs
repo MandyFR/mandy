@@ -43,7 +43,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use leonida_game::hooks::SettingsManager;
 use leonida_game::settings::{
-    BLOCK_SIZE, Color, Kind, Neural, OBJECT_DISTANCE, PS5_PRO, PS5_PRO_KEPT_BY_TITLE, SETTINGS, Setting, Target, When,
+    BLOCK_SIZE, Color, Kind, Neural, OBJECT_DISTANCE, PS5_PRO, PS5_PRO_KEPT_BY_TITLE, SETTINGS, Setting, Target, When, of_ps5_pro,
     size, size_of,
 };
 
@@ -1341,7 +1341,8 @@ pub fn load(path: PathBuf) {
     }
     let series_x = crate::console::current() == crate::console::Console::SeriesX;
     let ran_before = menu_value(&path, PRESET_RAN).is_some();
-    let preset = take_preset(&mut opts, series_x, ran_before);
+    let radeon = || recommend::hardware().vendor == leonida_gpu::hwinfo::Vendor::Amd;
+    let preset = take_preset(&mut opts, series_x, ran_before, radeon);
     let set: Vec<String> = opts
         .iter()
         .filter(|o| o.wanted.is_some())
@@ -1442,6 +1443,10 @@ enum Preset {
 /// The option's number for a text of the preset's tables.
 fn preset_value(def: &Setting, table: &[(&str, &str)]) -> Option<f64> {
     let (_, text) = table.iter().find(|(key, _)| *key == def.key)?;
+    text_value(def, text)
+}
+
+fn text_value(def: &Setting, text: &str) -> Option<f64> {
     parse(def, text)?.map(|i| def.choices[i].value)
 }
 
@@ -1449,17 +1454,18 @@ fn preset_value(def: &Setting, table: &[(&str, &str)]) -> Option<f64> {
 /// player's own values ([`Opt::written`]), and the console's own value where
 /// the title may have saved the preset's in a run before (`ran_before`).
 /// Neither the options' values nor the settings file are changed, so a start
-/// without the preset is as the player left it.
-fn take_preset(opts: &mut [Opt], series_x: bool, ran_before: bool) -> Preset {
+/// without the preset is as the player left it. `radeon`: whether the card is one, asked only where the preset is on.
+fn take_preset(opts: &mut [Opt], series_x: bool, ran_before: bool, radeon: impl FnOnce() -> bool) -> Preset {
     let asked = opts
         .iter()
         .find(|o| o.def.target == Target::PicturePreset)
         .and_then(Opt::written)
         .is_some_and(|v| v != 0.0);
     let on = asked && series_x;
+    let radeon = on && radeon();
     let mut given = 0;
     for o in opts {
-        o.preset = if on { preset_value(o.def, PS5_PRO) } else { None };
+        o.preset = if on { of_ps5_pro(o.def.key, radeon).and_then(|text| text_value(o.def, text)) } else { None };
         o.own = if on || ran_before { preset_value(o.def, PS5_PRO_KEPT_BY_TITLE) } else { None };
         given += usize::from(o.preset.is_some() && o.env.is_none() && o.running.is_none());
     }
@@ -2873,12 +2879,12 @@ mod tests {
     fn the_picture_preset_fills_only_the_defaults_and_goes_without_a_trace() {
         let player = [("reflection_quality", "low"), ("gamma", "18"), ("upscaler_mode", "balanced"), ("frame_generation", "3x")];
         let mut before = options_with(&player);
-        assert_eq!(take_preset(&mut before, true, false), Preset::None);
+        assert_eq!(take_preset(&mut before, true, false, || false), Preset::None);
 
         let mut with: Vec<(&str, &str)> = player.to_vec();
         with.push((PICTURE_PRESET, "ps5-pro"));
         let mut on = options_with(&with);
-        assert_eq!(take_preset(&mut on, true, false), Preset::Ps5Pro(PS5_PRO.len() - 1), "all but the player's reflections");
+        assert_eq!(take_preset(&mut on, true, false, || false), Preset::Ps5Pro(PS5_PRO.len() - 1), "all but the player's reflections");
         for (o, was) in on.iter().zip(&before) {
             let ours = PS5_PRO.iter().find(|(key, _)| *key == o.def.key);
             match ours {
@@ -2892,12 +2898,23 @@ mod tests {
             }
         }
 
+        // A Radeon has one line of its own, and the player's choice goes before it, too.
+        let sun = at(&on, "rt_directional_shadows");
+        let value = |opts: &mut Vec<super::Opt>| {
+            take_preset(opts, true, false, || true);
+            opts[sun].written()
+        };
+        assert_eq!((on[sun].written(), value(&mut options_with(&with))), (Some(2.0), Some(0.0)));
+        with.push(("rt_directional_shadows", "ultra"));
+        assert_eq!(value(&mut options_with(&with)), Some(3.0));
+        with.pop();
+
         // Back to the Series X, and to the Series S: everything as before.
         let mut off = options_with(&player);
-        assert_eq!(take_preset(&mut off, true, true), Preset::None);
+        assert_eq!(take_preset(&mut off, true, true, || false), Preset::None);
         assert_eq!(written(&off), written(&before));
         let mut series_s = options_with(&with);
-        assert_eq!(take_preset(&mut series_s, false, true), Preset::NotHere);
+        assert_eq!(take_preset(&mut series_s, false, true, || false), Preset::NotHere);
         let preset = at(&series_s, PICTURE_PRESET);
         series_s[preset].running = None;
         assert_eq!(written(&series_s), written(&before));
@@ -2964,7 +2981,7 @@ mod tests {
         ] {
             let (mut opts, mut before) = (options_with(player), options_with(player));
             for opts in [&mut opts, &mut before] {
-                take_preset(opts, true, false);
+                take_preset(opts, true, false, || false);
             }
             assert_eq!(take_without_rays(&mut opts), given);
             for (o, was) in opts.iter().zip(&before) {
@@ -2984,7 +3001,7 @@ mod tests {
     #[test]
     fn the_preset_has_its_value_whatever_the_titles_own() {
         let mut opts = options_with(&[(PICTURE_PRESET, "ps5-pro"), ("reflection_quality", "high")]);
-        take_preset(&mut opts, true, false);
+        take_preset(&mut opts, true, false, || false);
         let title = [
             ("timecycle_quality", 3.0),
             ("volumetrics_lighting_quality", 4.0),
@@ -3018,7 +3035,7 @@ mod tests {
         assert_ne!(presets, consoles);
         let run = |values: &[(&str, &str)], ran_before: bool| {
             let mut opts = options_with(values);
-            take_preset(&mut opts, true, ran_before);
+            take_preset(&mut opts, true, ran_before, || false);
             applied(opts, &saved).0
         };
         assert_eq!(run(&[], true), consoles);
