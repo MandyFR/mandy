@@ -77,6 +77,11 @@ impl<T> Left<T> {
         Left { what, least: GONE, all: Mutex::new(Vec::new()) }
     }
 
+    #[cfg(test)]
+    pub(super) fn has_any(&self) -> bool {
+        !self.all().is_empty()
+    }
+
     fn all(&self) -> MutexGuard<'_, Vec<(Since, T)>> {
         self.all.lock().unwrap_or_else(PoisonError::into_inner)
     }
