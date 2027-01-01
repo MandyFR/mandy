@@ -1303,8 +1303,8 @@ mod tests {
             ("vicehook", &["F4"]),
             // In a police car, an ambulance or a fire truck.
             ("vice-native-els", &["U", "Y"]),
-            // While a bodyguard is aimed at.
-            ("persistent-bodyguards", &["T", "G", "Y", "H"]),
+            // While somebody is aimed at; U also with nobody aimed at, once somebody is marked.
+            ("persistent-bodyguards", &["T", "G", "Y", "H", "U"]),
             ("nofilter", &["U"]),
             ("shiftworks", &["M", "T", "G", "R", "Ctrl", "F6", "F8"]),
             ("companion-pets", &["F6", "Mouse4", "Mouse5"]),
