@@ -676,8 +676,88 @@ unsafe impl Send for Rays {}
 // SAFETY: as above.
 unsafe impl Sync for Rays {}
 
+/// Around builds there is the wait that names them as well ([`BEFORE`], [`BETWEEN`], [`AFTER`]). `LEONIDA_NATIVE_RAY_BUILDS_NAMED=0`: [`barrier`] alone, as it
+/// was.
+fn names_builds() -> bool {
+    #[cfg(test)]
+    if let Some(named) = TEST_NAMED.get() {
+        return named;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::stays_on("LEONIDA_NATIVE_RAY_BUILDS_NAMED"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What the switch says, for this thread.
+    pub(super) static TEST_NAMED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// The barriers of this thread's lists, one behind the other, also of those a test does not get to see.
+    static TEST_PUT: std::cell::RefCell<Vec<D3D12_GLOBAL_BARRIER>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// For the log: which waits there are.
+fn waits_in_words(named: bool) -> &'static str {
+    if named {
+        "PC renderer: the waits around builds of structures for rays name the builds"
+    } else {
+        "PC renderer: the waits around builds of structures for rays say \"all\" for what has to wait (LEONIDA_NATIVE_RAY_BUILDS_NAMED=0)"
+    }
+}
+
+/// Builds and smaller copies of structures, with the programs beside them; and all that comes before or behind such work.
+const BUILDING: i32 = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+    | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+    | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0;
+const AROUND: i32 = D3D12_BARRIER_SYNC_ALL_SHADING.0
+    | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
+    | D3D12_BARRIER_SYNC_COPY.0
+    | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+    | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0;
+/// What builds write: structures, and the memory they work in. And what they read and write.
+const BUILT: i32 = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0;
+const IN_A_BUILD: i32 = D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0 | BUILT;
+
+const fn wait(sync: [i32; 2], access: [i32; 2]) -> D3D12_GLOBAL_BARRIER {
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC(sync[0]),
+        SyncAfter: D3D12_BARRIER_SYNC(sync[1]),
+        AccessBefore: D3D12_BARRIER_ACCESS(access[0]),
+        AccessAfter: D3D12_BARRIER_ACCESS(access[1]),
+    }
+}
+
+/// The waits that name builds: in front of a batch of builds or smaller copies, between two that share memory or of which the second reads the first, and behind
+/// a batch.
+///
+/// They are the classic renderer's, bit for bit: `RT_BEFORE`, `RT_BETWEEN` and `RT_AFTER` of `crates/leonida-gpu/src/barriers/recorder.rs`. So they name clears of
+/// views as well, which this renderer has none of. They stand beside [`barrier`], which says "all" for what has to wait: Microsoft's specification of these barriers
+/// says in words that this is all work, but its table of what "all" stands for ("Aggregate Synchronization Scopes") leaves out building structures and copying them.
+/// Which of the two a driver goes by is not known here. One Arc B570 was lost in this renderer with rays on and not in the classic one; that the waits are why is not
+/// shown.
+pub(super) const BEFORE: D3D12_GLOBAL_BARRIER = wait([AROUND, BUILDING], [BUILT | D3D12_BARRIER_ACCESS_COPY_DEST.0, IN_A_BUILD]);
+pub(super) const BETWEEN: D3D12_GLOBAL_BARRIER = wait([BUILDING, BUILDING], [BUILT, IN_A_BUILD]);
+pub(super) const AFTER: D3D12_GLOBAL_BARRIER = wait([BUILDING, AROUND], [BUILT, IN_A_BUILD | D3D12_BARRIER_ACCESS_COPY_SOURCE.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0]);
+
 /// What reads and writes structures, and what builds them, waits for what did before.
 pub(super) fn barrier(list: &ID3D12GraphicsCommandList7) {
+    barrier_with(list, None);
+}
+
+/// [`barrier`] where builds stand before or behind it, with the one of the three that names them there.
+pub(super) fn barrier_at_builds(list: &ID3D12GraphicsCommandList7, named: D3D12_GLOBAL_BARRIER) {
+    barrier_with(list, names_builds().then_some(named));
+}
+
+/// [`BEFORE`] alone, for builds that stand behind a wait of the tracker's: in front of a batch, and at the head of a list that goes on with one after a cut. (There
+/// it should not be needed: builds of one batch do not wait for each other, and the one in front of them counts for all lists of its call. Nobody knows here what
+/// the cards make of that whose batches are cut, and those are the ones all of this is for.)
+pub(super) fn before_builds(list: &ID3D12GraphicsCommandList7) {
+    if names_builds() {
+        put(list, &[BEFORE]);
+    }
+}
+
+fn barrier_with(list: &ID3D12GraphicsCommandList7, named: Option<D3D12_GLOBAL_BARRIER>) {
     let structures = D3D12_GLOBAL_BARRIER {
         SyncBefore: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
         SyncAfter: D3D12_BARRIER_SYNC_ALL,
@@ -690,7 +770,14 @@ pub(super) fn barrier(list: &ID3D12GraphicsCommandList7) {
         AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
         AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
     };
-    let all = [memory, structures];
+    let all = [memory, structures, named.unwrap_or_default()];
+    put(list, &all[..2 + usize::from(named.is_some())]);
+}
+
+/// Barriers of no texture and no buffer, in one call.
+fn put(list: &ID3D12GraphicsCommandList7, all: &[D3D12_GLOBAL_BARRIER]) {
+    #[cfg(test)]
+    TEST_PUT.with_borrow_mut(|said| said.extend_from_slice(all));
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_GLOBAL,
         NumBarriers: all.len() as u32,
@@ -800,6 +887,9 @@ impl Rays {
     /// `tier`: how much of ray tracing the card has. Below 1.1 rays hit nothing, below 1.0 nothing is ever built. `card_keeps`: the list of places ([`Places`]).
     fn on_a_card(device: &ID3D12Device, mapper: &Arc<Mapper>, tier: i32, radeon: Option<Radeon>, card_keeps: bool) -> Result<Rays, String> {
         let builds = tier >= D3D12_RAYTRACING_TIER_1_0.0;
+        if builds {
+            tracing::info!("{}", waits_in_words(names_builds()));
+        }
         let own: ID3D12Device5 = device.cast().map_err(err("the device's ray tracing"))?;
         let queue = Queue::of_kind(device, D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err("the structures' queue"))?;
         let (signature, programs) = programs(device, builds && card_keeps)?;
@@ -1717,7 +1807,7 @@ fn empty(device: &ID3D12Device, own: &ID3D12Device5, queue: &ID3D12CommandQueue,
             far.build(&list);
         }
         list.BuildRaytracingAccelerationStructure(&desc, None);
-        barrier(&list);
+        barrier_at_builds(&list, BETWEEN);
         list.BuildRaytracingAccelerationStructure(&D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC { DestAccelerationStructureData: nobody, Inputs: of_none, ..desc }, None);
         // (The point is nothing but noughts. Nobody promises what is in new memory.)
         list.CopyBufferRegion(left, 0, &point.resource, 0, LEFT);
@@ -1725,7 +1815,7 @@ fn empty(device: &ID3D12Device, own: &ID3D12Device5, queue: &ID3D12CommandQueue,
         if let Some((places, ones)) = &ones {
             (0..4 * u64::from(ENTRIES)).step_by(ONES as usize).for_each(|at| list.CopyBufferRegion(*places, at, &ones.resource, 0, ONES));
         }
-        barrier(&list);
+        barrier_at_builds(&list, AFTER);
         list.Close().map_err(err("the empty structure's list"))?;
         mapper.before(queue)?;
         queue.ExecuteCommandLists(&[Some(list.cast().map_err(err("a list"))?)]);

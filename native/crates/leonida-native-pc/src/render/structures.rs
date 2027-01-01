@@ -159,6 +159,7 @@ impl Recorder {
             let mut list = self.list();
             self.mark(clock::STRUCTURES, || "structures for rays".into());
             self.tracker.memory();
+            rays::before_builds(&list);
             self.emit(&list);
             self.step_waits();
             let (mut empty, mut says) = (Vec::new(), Vec::new());
@@ -180,11 +181,11 @@ impl Recorder {
                     unbuilt::builds(open.number, to, there.is_none_or(|b| b.top));
                 }
                 r.rays.counts.made_small.fetch_add(1, Relaxed);
-                if let Err(why) = self.grows(&mut list, BUILD) {
+                if let Err(why) = self.grows_in_builds(&mut list, BUILD) {
                     return r.why(&why);
                 }
             }
-            rays::barrier(&list);
+            rays::barrier_at_builds(&list, rays::AFTER);
             self.say(&list, says);
             self.tracker.memory();
             self.worked = true;
@@ -666,12 +667,18 @@ impl Recorder {
                     Step::Places => {}
                 }
                 rays::starts(list, &step.words, step.from, [step.to, if step.beside != 0 { step.beside } else { step.to }, r.rays.left_at().0], step.groups)?;
-                if self.grows(list, DRAW)? {
+                if self.grows_in_builds(list, DRAW)? {
                     last = None;
                 }
             }
         }
         Ok(())
+    }
+
+    /// [`Self::grows`] in the middle of a batch: the next list begins with the wait that names builds as well ([`rays::before_builds`]).
+    unsafe fn grows_in_builds(&mut self, list: &mut Borrowed, units: u32) -> Result<bool, String> {
+        // SAFETY: the caller's.
+        unsafe { self.grows_behind(list, units, rays::before_builds) }
     }
 
     /// What is recorded next is this step of it, for the report on a card that stands still there ([`super::super::steps`]).
@@ -687,9 +694,9 @@ impl Recorder {
         }
     }
 
-    /// What comes next of it waits for what is before ([`rays::barrier`]).
-    fn waits_here(&mut self, list: &ID3D12GraphicsCommandList7) {
-        rays::barrier(list);
+    /// What comes next of it waits for what is before ([`rays::barrier_at_builds`]).
+    fn waits_here(&mut self, list: &ID3D12GraphicsCommandList7, named: D3D12_GLOBAL_BARRIER) {
+        rays::barrier_at_builds(list, named);
         self.step_waits();
     }
 
@@ -706,6 +713,8 @@ impl Recorder {
         let mut list = self.list();
         self.mark(clock::STRUCTURES, || "structures for rays".into());
         self.tracker.memory();
+        // (In front of the tracker's: what the card notes of this work stands behind both.)
+        rays::before_builds(&list);
         self.emit(&list);
         self.step_waits();
         // SAFETY: the caller's list; buffers that live as long as it runs; programs of ours, whose root signature has these parameters.
@@ -716,12 +725,12 @@ impl Recorder {
                 if let Err(why) = self.run_steps(&mut list, &batch.unpacking) {
                     return r.why(&why);
                 }
-                self.waits_here(&list);
+                self.waits_here(&list, rays::BEFORE);
                 // (How many instances have nothing in them is told before anything is built of them, and nothing is built beside that: a card that stops there has
                 // told it.)
                 if batch.unpacking.iter().any(|r| r.step == Step::Instances) {
                     r.rays.tells(&list);
-                    self.waits_here(&list);
+                    self.waits_here(&list, rays::BEFORE);
                 }
                 r.rays.counts.unpacked.fetch_add(batch.unpacking.iter().filter(|r| r.step != Step::Instances).count() as u64, Relaxed);
             }
@@ -730,11 +739,11 @@ impl Recorder {
             }
             let at_once = r.rays.at_once();
             if at_once.is_some() && !batch.beside.is_empty() {
-                self.waits_here(&list);
+                self.waits_here(&list, rays::BEFORE);
             }
             for (i, b) in batch.builds.iter().enumerate() {
                 if at_once.is_some_and(|most| i != 0 && i % most == 0) {
-                    self.waits_here(&list);
+                    self.waits_here(&list, rays::BETWEEN);
                 }
                 self.crumb(|| format!("build {:#x} kind {} of {} flags {:#x}{}", b.to, b.of.kind, b.of.count, b.of.wanted(), if b.again { " again" } else { "" }));
                 let flags = if b.again { r.rays.again(b.of.wanted()) } else { b.of.wanted() };
@@ -755,11 +764,11 @@ impl Recorder {
                 if let (Some(first), Some(open)) = (b.first, &self.open) {
                     unbuilt::builds(open.number, b.to, first);
                 }
-                if let Err(why) = self.grows(&mut list, BUILD) {
+                if let Err(why) = self.grows_in_builds(&mut list, BUILD) {
                     return r.why(&why);
                 }
             }
-            self.waits_here(&list);
+            self.waits_here(&list, rays::AFTER);
             self.say(&list, batch.says);
             for b in batch.builds.iter().filter(|b| b.of.kind == TOP) {
                 if self.take_instances(&list, b.to, b.instances, b.of.count) {

@@ -36,6 +36,105 @@ fn kept_by_the_card() -> Option<(Gpu, Rays)> {
     Some((gpu, rays))
 }
 
+/// The waits that name builds are the classic renderer's to the bit, in one call with those there were; and the log says which there are.
+#[test]
+fn the_waits_around_builds_are_the_classic_renderers() {
+    // (`RT_BEFORE`, `RT_BETWEEN` and `RT_AFTER` of its `barriers/recorder.rs`, in the API's numbers.)
+    let classic = [[0x0180_9200, 0x0180_0080, 0x8410, 0xc090], [0x0180_0080, 0x0180_0080, 0x8010, 0xc090], [0x0180_0080, 0x0180_9200, 0x8010, 0xcc90]];
+    let old = "1 1 0 0 1800000 1 c000 c000 ";
+    let (all, list) = crate::render::noted::tests::told(false, std::time::Duration::ZERO);
+    let said = |does: &dyn Fn()| {
+        does();
+        std::mem::take(&mut *all.lock().unwrap())
+    };
+    for (named, words) in [BEFORE, BETWEEN, AFTER].into_iter().zip(classic) {
+        let of: String = words.iter().map(|word| format!("{word:x} ")).collect();
+        TEST_NAMED.set(Some(true));
+        assert_eq!(said(&|| barrier_at_builds(&list, named)), [format!("barriers D3D12_BARRIER_TYPE(0) 3: {old}{of}")]);
+        TEST_NAMED.set(Some(false));
+        assert_eq!(said(&|| barrier_at_builds(&list, named)), [format!("barriers D3D12_BARRIER_TYPE(0) 2: {old}")]);
+    }
+    assert_eq!(said(&|| before_builds(&list)), [""; 0]);
+    TEST_NAMED.set(Some(true));
+    assert_eq!(said(&|| before_builds(&list)), ["barriers D3D12_BARRIER_TYPE(0) 1: 1809200 1800080 8410 c090 "]);
+    // (Where no build stands it is as it was, whatever the switch says.)
+    assert_eq!(said(&|| barrier(&list)), [format!("barriers D3D12_BARRIER_TYPE(0) 2: {old}")]);
+    TEST_NAMED.set(None);
+    assert!(waits_in_words(true).ends_with("name the builds") && waits_in_words(false).ends_with("(LEONIDA_NATIVE_RAY_BUILDS_NAMED=0)"));
+}
+
+/// The structures with nothing in them, as the renderer starts: two that are built in one memory, and on Radeon cards a third in front of them, each with the wait
+/// behind it that names builds. (Which waits there are, and how many. Where they stand in that list is not looked at.)
+#[test]
+fn the_waits_around_builds_at_the_start_name_them() {
+    let Some(gpu) = Gpu::get() else { return };
+    let tier = crate::render::card::rays_of(&gpu.device);
+    for (radeon, wanted) in [(None, vec![BETWEEN, AFTER]), (Some(Radeon::Later), vec![BETWEEN, BETWEEN, AFTER])] {
+        for named in [true, false] {
+            TEST_NAMED.set(Some(named));
+            TEST_PUT.take();
+            let rays = Rays::on_a_card(&gpu.device, &crate::render::mapper::Mapper::new(&gpu.device).unwrap(), tier, radeon, false).expect("structures for rays");
+            TEST_NAMED.set(None);
+            let put = TEST_PUT.take();
+            let of_builds: Vec<_> = put.iter().copied().filter(|b| [BEFORE, BETWEEN, AFTER].contains(b)).collect();
+            assert!(rays.on() && put.len() - of_builds.len() == 2 * wanted.len(), "{radeon:?} {named}: {put:x?}");
+            assert_eq!(of_builds, if named { wanted.clone() } else { vec![] }, "{radeon:?}");
+        }
+    }
+}
+
+/// The waits that name builds, each in lists of its own for graphics and for compute: by themselves, joined with "all" in one barrier, and two that are wrong on
+/// purpose (a build writes no colours and no depth). Whether such a list closes, and what the debug layer says, where one listens.
+fn told_to_direct3d(gpu: &Gpu) -> [(&'static str, Vec<(bool, Vec<String>)>); 3] {
+    let (all, build) = (D3D12_BARRIER_SYNC_ALL.0, D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0);
+    let with_all = |b: D3D12_GLOBAL_BARRIER| wait([b.SyncBefore.0 | all, b.SyncAfter.0 | all], [b.AccessBefore.0, b.AccessAfter.0]);
+    let three = vec![BEFORE, BETWEEN, AFTER];
+    let wrong = [D3D12_BARRIER_ACCESS_RENDER_TARGET.0, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0].map(|access| wait([build; 2], [access; 2]));
+    let joined = three.iter().copied().map(with_all).collect();
+    let _ = gpu.complaints();
+    [("by itself", three), ("joined with all", joined), ("WRONG on purpose", wrong.to_vec())].map(|(what, waits)| {
+        let lists = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE].into_iter().flat_map(|kind| waits.iter().map(move |wait| (kind, *wait)));
+        let heard = lists.map(|(kind, wait)| {
+            // SAFETY: a list of the test's own that never runs.
+            let closes = unsafe {
+                let allocator: ID3D12CommandAllocator = gpu.device.CreateCommandAllocator(kind).expect("an allocator");
+                let list: ID3D12GraphicsCommandList7 = gpu.device.CreateCommandList(0, kind, &allocator, None).expect("a list");
+                put(&list, &[wait]);
+                list.Close().is_ok()
+            };
+            (closes, gpu.complaints())
+        });
+        (what, heard.collect())
+    })
+}
+
+/// Direct3D looks at the stages and accesses of a barrier itself, without a debug layer: a list with a wrong one does not close. It takes the waits that name builds,
+/// and would take them joined with "all". (It does not look for a wait that is missing.)
+#[test]
+fn direct3d_takes_the_waits_around_builds() {
+    let Some(gpu) = Gpu::get() else { return };
+    let [three, joined, wrong] = told_to_direct3d(&gpu).map(|(_, heard)| heard.iter().filter(|(closes, _)| *closes).count());
+    assert_eq!([three, joined, wrong], [6, 6, 0]);
+}
+
+/// The same question to Direct3D's debug layer, by name on a PC that has it (Windows' "Graphics Tools"), with `LEONIDA_NATIVE_TEST_CARD=software` and
+/// `LEONIDA_NATIVE_D3D_DEBUG=1`: red where nobody listens, or where a wrong barrier passes.
+#[test]
+#[ignore = "asks Direct3D's debug layer, which comes with Windows' \"Graphics Tools\""]
+fn what_the_layer_says_of_the_waits_around_builds() {
+    let gpu = Gpu::get().expect("NOT ASKED: no card (LEONIDA_NATIVE_TEST_CARD=software)");
+    let listens = gpu.device.cast::<ID3D12InfoQueue>().is_ok();
+    assert!(listens, "NOT ASKED: no debug layer listens here (LEONIDA_NATIVE_D3D_DEBUG=1, and Windows' \"Graphics Tools\")");
+    let heard = told_to_direct3d(&gpu);
+    for (what, of) in &heard {
+        of.iter().enumerate().for_each(|(n, (closes, said))| println!("LAYER {what} {n}: closes {closes}, says {said:?}"));
+    }
+    let [three, joined, wrong] = heard.map(|(_, of)| of.iter().filter(|(_, said)| said.is_empty()).count());
+    println!("ANSWER: the layer says nothing to {three} of 6 by themselves, to {joined} of 6 joined with all, and to {wrong} of 4 wrong ones");
+    assert_eq!(wrong, 0, "NO ANSWER: the layer says nothing to a barrier that is wrong");
+    assert_eq!(three, 6, "the layer finds fault with the waits as they are");
+}
+
 /// What builds work in, and a structure apart from the others, are in the log's line of what is on the card.
 #[test]
 fn buffers_for_builds_are_counted() {
