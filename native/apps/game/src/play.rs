@@ -105,6 +105,7 @@ const SPARED: &[(&str, &str, &str)] = &[
     ("", "LEONIDA_NATIVE_SHADER_ONCE_AHEAD", "-ahead"),
     ("", "LEONIDA_NATIVE_SHADER_ONCE_BEHIND", "-behind"),
     ("", "LEONIDA_NATIVE_SHADER_FIELDS_ONCE", "-fields"),
+    ("", "LEONIDA_NATIVE_SHADER_OUTPUTS_ONCE", "-outputs"),
     ("", "LEONIDA_NATIVE_SHADER_QUADS_IN_TWO", "-pairs"),
     ("", "LEONIDA_NATIVE_SHADER_CABLES", "-cables"),
 ];
@@ -1336,8 +1337,8 @@ mod tests {
     #[test]
     fn a_switch_has_the_pack_made_again_for_its_own_cards() {
         let all = |value: &'static str| move |_: &str| Some(value.to_owned());
-        let nvidia = "-rows-ends-hits-gradients-endless-bursts-ahead-behind-fields-pairs-cables";
-        let other = "-bounds-values-guards-reads-votes-ahead-behind-fields-pairs-cables";
+        let nvidia = "-rows-ends-hits-gradients-endless-bursts-ahead-behind-fields-outputs-pairs-cables";
+        let other = "-bounds-values-guards-reads-votes-ahead-behind-fields-outputs-pairs-cables";
         for (kind, off) in [("nvidia-32", nvidia), ("nvidia-32-without-rays", nvidia), ("other-32", other)] {
             assert_eq!((without(kind, all("0")).as_str(), again(6, kind), again(3, kind)), (off, ".1", ""), "{kind}");
         }
@@ -1365,13 +1366,14 @@ mod tests {
         // stands in the text of each shorter program since it was written: all 57 were followed as compiled, with a number far too high. Two compute
         // programs open views without one, by numbers of the renderer's own lists. What is done once on both sides of a branch or for
         // all rounds, how bits are taken, where a vertex is handed on, and how a quad is asked, are no mends: the program gives what it gave.)
-        const NOT_ASKED: [&str; 9] = [
+        const NOT_ASKED: [&str; 10] = [
             "LEONIDA_NATIVE_SHADER_CABLES",
             "LEONIDA_NATIVE_SHADER_ENDLESS_LIGHT",
             "LEONIDA_NATIVE_SHADER_FIELDS_ONCE",
             "LEONIDA_NATIVE_SHADER_FOG_BURSTS",
             "LEONIDA_NATIVE_SHADER_ONCE_AHEAD",
             "LEONIDA_NATIVE_SHADER_ONCE_BEHIND",
+            "LEONIDA_NATIVE_SHADER_OUTPUTS_ONCE",
             "LEONIDA_NATIVE_SHADER_QUADS_IN_TWO",
             "LEONIDA_NATIVE_SHADER_VIEW_ENDS",
             "LEONIDA_NATIVE_SHADER_VIEW_ENDS_ALL",

@@ -361,6 +361,10 @@ What the console did twice because it had to, a program can do once (`emit/bitco
   Only for a branch the lanes may take differently: those of one side waited while the others read, and then read the same. A view comes along only where both sides open it alike.
 * **Behind it** (`LEONIDA_NATIVE_SHADER_ONCE_BEHIND`): what both sides end with alike, of operands that may differ and are joined. Only where that makes fewer instructions, the joins among
   them, or spares a read at the price of a few joins.
+* **The question whether a thread of a mesh program has a vertex** (`LEONIDA_NATIVE_SHADER_OUTPUTS_ONCE`): the console's programs ask it to make the vertex, go on to the triangles, and ask it
+  again to hand the vertex on. In between some thirty numbers wait in registers, halves of them packed in pairs, joined with noughts for the threads that have none. What is handed on goes to
+  where it is made: outputs may come in any order. That the two questions are one shows once the one between them (is the count nought, or more than a group may have?) is answered by how
+  small and how large a field of seven bits and one more can be.
 * **Bits of a word** (`LEONIDA_NATIVE_SHADER_FIELDS_ONCE`, `opt/lean/fields.rs`): a triangle's corners come out of memory in seven bits each, are laid out in ten for the console's export, and
   are read out of that again; halves are packed in pairs and unpacked. Each is one shift and one mask of the word that was read.
 

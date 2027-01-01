@@ -158,6 +158,92 @@ fn random_mesh(seed: u64) -> Module {
     g.s.m
 }
 
+/// A random mesh program that asks twice whether its thread has a vertex, as the game's do: it makes it, makes its triangle, and then hands the vertex on.
+/// `more`: how many vertices there are for a count of none, 1 as in the game's.
+fn asked_twice(seed: u64, more: u32) -> Module {
+    let mut s = Shader::new(false);
+    s.threads = Some([128, 1, 1]);
+    s.mesh = Some(Mesh { max_vertices: 128, max_primitives: 128, topology: 2 });
+    let (b, void, i32t) = (s.entry, s.t.void, s.t.i32);
+    let n = s.m.i32(128);
+    s.op(b, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[n, n]);
+    let thread = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+    let [zero, few, seven, all, most] = [0, 3, 7, 127, 128].map(|k| s.m.i32(k));
+    s.op(b, "emitIndices", Attr::NoUnwind, void, 169, &[thread, zero, zero, zero]);
+    let counts = s.op(b, "loadInput.i32", Attr::ReadNone, i32t, 4, &[few]);
+    let (more, one) = (s.m.i32(more), s.m.i32(1));
+    let vertices = s.m.bin(b, Bin::And, counts, all);
+    let vertices = s.m.bin(b, Bin::Add, vertices, more);
+    let higher = s.m.bin(b, Bin::LShr, counts, seven);
+    let triangles = s.m.bin(b, Bin::And, higher, all);
+    let triangles = s.m.bin(b, Bin::Add, triangles, one);
+    let has = s.m.cmp(b, pred::IUGT, vertices, thread);
+    let [on, off, meet] = [(); 3].map(|()| s.m.new_block());
+    s.m.terminate(b, Term::CondBr(has, on, off));
+    s.m.terminate(off, Term::Br(meet));
+    let mut g = Gen { s, rng: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1, regs: vec![thread, counts, vertices, few], cur: on };
+    g.code(thread, 2);
+    let (end, made) = (g.cur, g.regs.clone());
+    g.s.m.terminate(end, Term::Br(meet));
+    g.cur = meet;
+    g.joins(meet, [(&made, end), (&[zero; 4], off)]);
+    let held = g.regs.clone();
+    // The triangle, where there is one; no group has more vertices than it may have.
+    let s = &mut g.s;
+    let none = s.m.cmp(meet, pred::EQ, vertices, zero);
+    let many = s.m.cmp(meet, pred::IULT, most, vertices);
+    let wrong = s.m.bin(meet, Bin::Or, none, many);
+    let has_one = s.m.cmp(meet, pred::IUGT, triangles, thread);
+    let yes = s.m.bool(true);
+    let without = s.m.select(meet, has_one, wrong, yes);
+    let [draws, behind, out, end] = [(); 4].map(|()| s.m.new_block());
+    s.m.terminate(meet, Term::CondBr(without, behind, draws));
+    s.op(draws, "emitIndices", Attr::NoUnwind, void, 169, &[thread, higher, counts, thread]);
+    s.m.terminate(draws, Term::Br(behind));
+    let without = s.m.select(behind, has, wrong, yes);
+    s.m.terminate(behind, Term::CondBr(without, end, out));
+    for (n, &v) in held.iter().enumerate() {
+        let (sig, col) = (s.m.i32(n as u32), s.m.i8(0));
+        let packed = s.m.bin(out, Bin::LShr, v, seven);
+        for (col, v) in [(col, v), (s.m.i8(1), packed)] {
+            s.op(out, "storeVertexOutput.i32", Attr::NoUnwind, void, 171, &[sig, zero, col, v, thread]);
+        }
+    }
+    s.m.terminate(out, Term::Br(end));
+    s.m.terminate(end, Term::Ret);
+    g.s.m
+}
+
+/// What is handed on is the same, and a vertex waits for no triangle.
+#[test]
+fn random_mesh_programs_that_ask_twice_hand_on_the_same() {
+    // (Where there may be no vertex at all, the two questions are two.)
+    let mut joins = [[0; 2]; 2];
+    for seed in 1..=150u64 {
+        for more in [0, 1] {
+            let plain = asked_twice(seed, more);
+            let mut m = asked_twice(seed, more);
+            m.optimise_for(super::super::opt::DEFAULT, false, false);
+            let mut parts = asked_twice(seed, more);
+            m.optimise_lean(u32::MAX, false);
+            parts.optimise_lean_parts(crate::emit::lean_part::USUAL);
+            for (n, m) in [&m, &parts].into_iter().enumerate() {
+                m.well_formed().unwrap();
+                joins[more as usize][n] += m.blocks.iter().map(|b| b.phis.len()).sum::<usize>();
+            }
+            for n in 0..3u32 {
+                let inputs: Vec<u32> = (0..13).map(|i: u32| (seed as u32 ^ n).wrapping_mul(0x9e37_79b9).rotate_left(i * 5) >> (n * 9)).collect();
+                let want = handed_on(&plain, 128, &inputs);
+                assert_eq!(handed_on(&m, 128, &inputs), want, "seed {seed}, {more}");
+                assert_eq!(handed_on(&parts, 128, &inputs), want, "seed {seed}, {more}, in parts");
+            }
+        }
+    }
+    println!("joins: {joins:?}");
+    // (Each program joins at least one number for the vertex where the two are two.)
+    assert!((0..2).all(|n| joins[1][n] + 150 <= joins[0][n]), "{joins:?}");
+}
+
 /// What `threads` threads hand on, each output with all it says, in one order.
 fn handed_on(m: &Module, threads: u32, inputs: &[u32]) -> Vec<(String, Vec<u64>)> {
     let mut all = Vec::new();

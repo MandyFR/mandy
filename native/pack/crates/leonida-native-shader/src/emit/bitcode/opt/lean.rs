@@ -69,6 +69,7 @@ mod fields;
 mod forms;
 mod guarded;
 mod mesh;
+mod outputs;
 mod parts;
 #[cfg(test)]
 mod tests;
@@ -2365,6 +2366,7 @@ impl Module {
                         None
                     };
                     changed |= self.lean_simplify_cfg(reached);
+                    changed |= crate::emit::outputs_once() && self.lean_outputs_home() > 0;
                 }
                 if passes & WIDE != 0 {
                     if cfg.wide_shifted_loads {
@@ -5343,6 +5345,11 @@ impl Module {
                             _ => None,
                         };
                     }
+                }
+                if crate::emit::outputs_once()
+                    && let Some(holds) = self.lean_compare_ranges(p, a, b)
+                {
+                    return Some(self.bool(holds));
                 }
                 // A bit widened and tested again is the bit.
                 if p == pred::NE

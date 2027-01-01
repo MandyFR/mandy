@@ -56,6 +56,7 @@ impl Module {
                 let effects = self.lean_effects();
                 let reached = self.lean_drop_dead_insts(&effects);
                 changed |= self.lean_simplify_cfg(Some(reached));
+                changed |= crate::emit::outputs_once() && self.lean_outputs_home() > 0;
             }
             if has(READS) {
                 changed |= self.lean_reassociate_aligned_add_or();
