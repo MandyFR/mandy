@@ -450,6 +450,8 @@ const FOG_TILES: [u64; 15] = [
     0xdf3a_ef23_e6df_0b24, 0x90f6_6a7c_e8cd_6085, 0x84ea_fa50_504b_c9ef, 0x8a7b_6807_6089_f7a8, 0x776d_835d_a5ff_a646,
     0x87df_9971_1607_dd60, 0x85f8_e9ab_a7fd_e2a6, 0xdb18_772f_ff8e_2c62, 0x481d_8caa_494c_661c, 0xa764_02b7_1586_13cf,
 ];
+/// The same for two more, since number 8, which thick mist is made of: two of the sixteen with the height ramps. (The switch is theirs, too.)
+const FOG_RAMPS: [u64; 2] = [0xce30_cb33_0ef3_4306, 0x919b_afe0_17d5_9512];
 
 /// The programs the converter makes otherwise with each number of the pack, the oldest first (`PACK_IS` of `apps/game/src/play.rs`, where each number says
 /// why). A pack of an earlier number has all others as they are now, and the next one takes them from it ([`Before`]): so a number may stand here only if
@@ -470,6 +472,7 @@ const CHANGED: &[(u32, fn(u64) -> bool)] = &[
     // (And ours that says which pixels get a ray of the reflections: ours are put into every new pack as this version has them.)
     // (And on NVIDIA's cards the pixel programs that ask a quad for a texture's level: told from the program, [`read_at_the_quads_level_now`].)
     (7, |h| h == CONCRETE || h == LAMPS || FOG_TILES.contains(&h) || GATHERED.contains(&h) || emit::loads_moved(h)),
+    (8, |h| FOG_RAMPS.contains(&h)),
 ];
 
 /// Whether what changed since number `since` is known: every number behind it is in [`CHANGED`], and it is none of a later version.
@@ -1833,7 +1836,8 @@ mod tests {
         assert!(SHORT_PLACES.into_iter().all(|h| anew(h, 5) && !anew(h, 6)));
         assert!(LIGHTS.into_iter().all(|h| anew(h, 5) && !anew(h, 6) && ours::has_for(h, true, true)));
         assert!(GATHERED.into_iter().chain([CONCRETE]).all(|h| anew(h, 6) && !anew(h, 7)));
-        assert!(FOG_TILES.into_iter().all(|h| anew(h, 6) && !anew(h, 7) && ours::has_for(h, true, false) && !ours::has_for(h, false, false)));
+        assert!(FOG_TILES.into_iter().all(|h| anew(h, 6) && !anew(h, 7)) && FOG_RAMPS.into_iter().all(|h| anew(h, 7) && !anew(h, 8)));
+        assert!(FOG_TILES.into_iter().chain(FOG_RAMPS).all(|h| ours::has_for(h, true, false) && !ours::has_for(h, false, false)));
     }
 
     /// The converter's two lists of programs that ask whether a ray was traced, and what is said of them here: the same programs.
