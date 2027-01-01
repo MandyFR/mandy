@@ -101,7 +101,7 @@ fn what_lies_behind_a_read_goes_with_it() {
         let reads: Vec<_> = line.iter().map(|&(file, at, stored, packing)| read_from(Source::File(file, at), stored, packing, &mut there)).collect();
         lanes.add(URGENT, reads.into_iter().map(|read| Underway::new(read, left.clone())));
         let (lane, first) = lanes.take().unwrap();
-        let (paid, all) = (lanes.paid[lane], lanes.behind(lane, &first.read));
+        let (paid, all) = (lanes.paid[lane], lanes.behind(lane, &first.read, &|_| false));
         assert_eq!(lanes.paid[lane] - paid, all.iter().map(Underway::cost).sum::<u64>());
         assert_eq!(all.len() + lanes.waiting() + 1, line.len());
         all.len()
@@ -122,7 +122,7 @@ fn what_lies_behind_a_read_goes_with_it() {
     let read = read_from(Source::Memory(1), 64, plain, &mut there);
     lanes = Lanes::default();
     lanes.add(SOON, (0..3).map(|_| Underway::new(read, left.clone())));
-    assert!(lanes.behind(SOON, &read).is_empty() && lanes.waiting() == 3);
+    assert!(lanes.behind(SOON, &read, &|_| false).is_empty() && lanes.waiting() == 3);
 }
 
 /// Pieces that were read together are as if each had been read by itself, also where one is damaged or the file ends too soon.
@@ -381,5 +381,38 @@ fn everything_lands_with_a_thread_kept_free() {
         }
         left.wait();
         assert!(out.iter().all(|&b| b == 7), "round {round}");
+    }
+}
+
+/// A read that is already kept is not grouped: it stays in its place in the line.
+#[test]
+fn grouping_stops_at_a_kept_read() {
+    let folder = Folder::new("kept-group");
+    let file = folder.file("a.bin", &bytes(100, 1)).file();
+    let mut there = [0; 64];
+    let left = Arc::new(Left::default());
+    let mut lanes = Lanes::default();
+    let mut at = |n: u64| read_from(Source::File(file, n), 100, Packing::Stream, &mut there);
+    for n in [0u64, 100, 200, 300] {
+        lanes.add(URGENT, std::iter::once(Underway::new(at(n), left.clone())));
+    }
+    let (lane, first) = lanes.take().unwrap();
+    let kept = |read: &Read| matches!(read.from, Source::File(_, at) if at == 200);
+    let behind = lanes.behind(lane, &first.read, &kept);
+    assert_eq!(behind.len(), 1);
+    match &behind[0].read.from {
+        Source::File(_, at) => assert_eq!(*at, 100),
+        Source::Memory(_) => panic!("expected file"),
+    }
+    assert_eq!(lanes.waiting(), 2);
+    let next = lanes.take().unwrap().1;
+    match next.read.from {
+        Source::File(_, at) => assert_eq!(at, 200),
+        Source::Memory(_) => panic!("expected file"),
+    }
+    let next = lanes.take().unwrap().1;
+    match next.read.from {
+        Source::File(_, at) => assert_eq!(at, 300),
+        Source::Memory(_) => panic!("expected file"),
     }
 }
