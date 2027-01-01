@@ -92,7 +92,19 @@ mod files_spares;
 mod files_tiles;
 pub mod frames;
 pub(crate) mod fsr;
-pub(crate) mod handles;
+#[path = "handles.rs"]
+mod handle_api;
+/// What the engine asks: the books' answers, and where those may have another source than the game's files, the cache's ([`gdeflate_loader`]).
+pub(crate) mod handles {
+    pub(crate) use super::gdeflate_loader::{hand_out, release, set_levels, wants_reads};
+    pub(crate) use super::handle_api::*;
+}
+mod gdeflate_bridge;
+pub(crate) mod gdeflate_encode;
+pub(crate) mod gdeflate_loader;
+mod gdeflate_mod_guard;
+mod gdeflate_store;
+pub(crate) use gdeflate_bridge::{flush as flush_gdeflate, start as start_gdeflate};
 pub(crate) mod hdr;
 mod hits;
 mod hooks;

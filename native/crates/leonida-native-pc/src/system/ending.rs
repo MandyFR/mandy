@@ -205,6 +205,7 @@ fn end_then(why: &str, then: impl FnOnce() + Send + 'static) {
 fn last_things() {
     // (Friends hear of it at once, not after twenty seconds of silence.)
     leonida_native_online::goodbye(GOODBYE);
+    crate::render::flush_gdeflate();
     if !saves::shut(SAVES) {
         tracing::warn!("saves: not everything handed in is on disk yet, and the game ends");
     }

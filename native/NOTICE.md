@@ -2053,3 +2053,10 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - From clancy-larp v3.1.17 (`d89b16bb`, ka1qux, GPL-3.0-or-later), its `engine/object_room.rs`: the pool and the count in the log. The larger number it gives the pool
   is not taken over; the look into the table beside it is ours.
+
+`crates/leonida-native-pc/src/render/gdeflate_*.rs`, `render/gdeflate_store/`, and their part in `files.rs`, `files_card.rs` and `limit.rs`
+
+- From recompdev's Tequila 1.2 (`9df44be1`, `9d977d1f`, `2bb22426`, thefrizzynero, GPL-3.0-or-later): textures packed for the card once and unpacked by the card itself
+  through DirectStorage, with the store on the disk, what fills it and the way back to the game's files. It names EngineHook's `enginehook-cache` and
+  EngineHook-Revamped's store with a cap. Ours: the key by the game's archives and the mods' files, one switch for all of it, and how it goes through this
+  program's own copies of textures.
