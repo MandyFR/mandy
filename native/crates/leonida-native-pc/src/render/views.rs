@@ -487,6 +487,9 @@ pub(crate) struct Views {
     vacant: Mutex<Vacant>,
     /// When the last two seconds began, and what [`Self::shown_so_far`] said then.
     seconds: Mutex<VecDeque<(Instant, [u64; 2])>>,
+    /// What [`Self::shown_so_far`] said at the last line of the log, and the most slots since then that had shown a texture and got another view within one second.
+    at_last_line: Mutex<[u64; 2]>,
+    most_over: AtomicU64,
     places: Places,
     shapes: Shapes,
     described: Samplers,
@@ -572,6 +575,8 @@ impl Views {
             texture_uavs: (0..tracked_uavs).map(|_| AtomicU32::new(0)).collect(),
             vacant: Mutex::default(),
             seconds: Mutex::default(),
+            at_last_line: Mutex::default(),
+            most_over: AtomicU64::new(0),
             shapes: Shapes::new(SHAPES),
             described: Samplers::new(),
             shows: (0..SHARDS).map(|_| Mutex::new(Map::default())).collect(),
@@ -2080,7 +2085,9 @@ impl Views {
         {
             let mut seconds = self.seconds.lock().unwrap_or_else(|e| e.into_inner());
             if seconds.back().is_none_or(|(began, _)| began.elapsed() >= Duration::from_secs(1)) {
-                seconds.push_back((Instant::now(), self.shown_so_far()));
+                let now = self.shown_so_far();
+                self.most_over.fetch_max(now[1] - seconds.back().map_or([0; 2], |(_, then)| *then)[1], Relaxed);
+                seconds.push_back((Instant::now(), now));
                 if seconds.len() > 2 {
                     seconds.pop_front();
                 }
@@ -2135,6 +2142,18 @@ impl Views {
         [&self.counts.files_wrote, &self.counts.files_over].map(|n| n.load(Relaxed))
     }
 
+    /// The same for the log: how many since its last line, and the most of the second kind within one second, to compare a lost card's report with.
+    fn shown_since_the_last_line(&self) -> String {
+        let now = self.shown_so_far();
+        let then = std::mem::replace(&mut *self.at_last_line.lock().unwrap_or_else(|e| e.into_inner()), now);
+        format!(
+            "; since the last line {} slots got another view because a texture of the files had come or moved, and {} of them showed a texture until then, at most {} within one second",
+            now[0] - then[0],
+            now[1] - then[1],
+            self.most_over.swap(0, Relaxed)
+        )
+    }
+
     /// For the report on a card that is lost: how many of those there were since the last second or the one before began. They are written as the textures come, and nothing
     /// waits for lists on their way. Direct3D does not allow that where one of them reads the slot just then, and nobody knows how often one does. (Nor does anybody wait
     /// for long here. What the engine writes itself, and slots that are emptied, are not among them.)
@@ -2173,7 +2192,7 @@ impl Views {
             format!("; {} typed empty texture UAVs written", c.empty_uavs_kept.load(Relaxed))
         };
         format!(
-            "views: {} own slots of borrowers emptied, {} slots found with a texture they did not keep; {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many; showing nothing: {n:?}; {naming} slots name something by a short address, in {named} granules of the second ones{kept}",
+            "views: {} own slots of borrowers emptied, {} slots found with a texture they did not keep; {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many; showing nothing: {n:?}; {naming} slots name something by a short address, in {named} granules of the second ones{kept}{}",
             c.vacated.load(Relaxed),
             c.stale.load(Relaxed),
             c.ended.load(Relaxed),
@@ -2207,6 +2226,7 @@ impl Views {
             self.blocks.most.load(Relaxed),
             self.blocks.count,
             self.blocks.over.load(Relaxed),
+            self.shown_since_the_last_line(),
         )
     }
 }
@@ -3015,6 +3035,10 @@ mod tests {
         assert_eq!(v.written_over(), "", "no frame has ended yet");
         v.frame();
         assert!(v.written_over().contains(" 0 slots of the table got another view"), "{}", v.written_over());
+        for (all, over, most) in [(2, 1, 1), (0, 0, 0)] {
+            let said = format!("since the last line {all} slots got another view because a texture of the files had come or moved, and {over} of them showed a texture until then, at most {most} within one second");
+            assert!(v.line().ends_with(&said), "{}", v.line());
+        }
         v.describe(55, &record(brought(2), 2));
         files.settle();
         let said = v.written_over();
