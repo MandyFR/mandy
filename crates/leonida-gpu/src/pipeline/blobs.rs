@@ -916,6 +916,42 @@ pub(super) fn creation_failure(
     }
 }
 
+/// How many creations of a run are asked again for lack of memory: with the
+/// pause before each, all of them together pause for a second at most.
+pub(super) static SHORTAGE_RETRIES: AtomicU64 = AtomicU64::new(10);
+
+/// The pause before that, on a pipeline worker; a title thread does not sleep.
+pub(super) fn pause_for_memory() {
+    if std::thread::current().name().is_some_and(|name| name.starts_with("leonida-pipelines-")) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// `create`, asked once more if it failed with `E_OUTOFMEMORY` and `left`
+/// still holds a retry, taken before the `pause`: a peak of memory in use
+/// passes, the `None` kept for a refused pipeline does not (`super::make`).
+/// The time the driver itself takes is not bounded.
+pub(super) fn again_if_short<T>(
+    left: &AtomicU64,
+    removed_reason: impl Fn() -> windows::core::Result<()>,
+    pause: impl FnOnce(),
+    create: impl Fn() -> windows::core::Result<T>,
+) -> windows::core::Result<T> {
+    let error = match create() {
+        Err(e) if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY => e,
+        made => return made,
+    };
+    if left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_err() {
+        return Err(error);
+    }
+    pause();
+    // Lost meanwhile: nothing more is asked, and the error is the removal's.
+    if removed_reason().is_err() {
+        return Err(creation_failure(error, &removed_reason));
+    }
+    create().inspect(|_| tracing::info!("pipeline creation: made when asked again, the driver had no memory for it"))
+}
+
 /// How [`make`] got its pipeline.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Came {
@@ -1664,6 +1700,36 @@ mod tests {
         assert_eq!(made, 7);
         assert!(matches!(came, Came::Made { why: "its blob was refused", .. }), "{came:?}");
         assert_eq!(calls.into_inner(), [true, false]);
+    }
+
+    #[test]
+    fn a_creation_short_of_memory_is_asked_again_once_while_retries_are_left() {
+        use windows::Win32::Foundation::E_OUTOFMEMORY;
+        use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_HUNG;
+        // A driver failing with `code` the first `fails` times, its card there, or `lost` during the pause:
+        // what came, the creations and whether it paused.
+        let run = |left: &AtomicU64, lost: bool, code: windows::core::HRESULT, fails: u32| {
+            let (asked, paused) = (std::cell::Cell::new(0), std::cell::Cell::new(false));
+            let made = again_if_short(
+                left,
+                || if lost && paused.get() { Err(DXGI_ERROR_DEVICE_HUNG.into()) } else { Ok(()) },
+                || paused.set(true),
+                || {
+                    asked.set(asked.get() + 1);
+                    if asked.get() <= fails { Err(code.into()) } else { Ok(()) }
+                },
+            );
+            (made.map_err(|e| e.code()), asked.get(), paused.get())
+        };
+        let left = AtomicU64::new(3);
+        // A shortage that passes, one that lasts, another error.
+        assert_eq!(run(&left, false, E_OUTOFMEMORY, 1), (Ok(()), 2, true));
+        assert_eq!(run(&left, false, E_OUTOFMEMORY, 9), (Err(E_OUTOFMEMORY), 2, true));
+        assert_eq!(run(&left, false, E_INVALIDARG, 9), (Err(E_INVALIDARG), 1, false));
+        // The card there before the pause and lost after it: the removal's reason.
+        assert_eq!(run(&left, true, E_OUTOFMEMORY, 9), (Err(DXGI_ERROR_DEVICE_HUNG), 1, true));
+        // No retry left: asked once, no pause.
+        assert_eq!(run(&left, false, E_OUTOFMEMORY, 1), (Err(E_OUTOFMEMORY), 1, false));
     }
 
     #[test]

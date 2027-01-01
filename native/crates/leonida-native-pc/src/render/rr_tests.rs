@@ -120,6 +120,40 @@ fn what_the_engine_let_go_is_in_no_picture() {
     assert!(why(&told).contains("surfaces are gone"));
 }
 
+/// The same of what water and glass were told: a picture goes without them, and has them again once they are told anew.
+#[test]
+fn water_and_glass_the_engine_let_go_are_in_no_picture() {
+    let gpu = Gpu::software();
+    let all = Textures::new(&gpu.device).unwrap();
+    let tell = |o: usize, format: u32| Arc::downgrade(&made(&all, o, SIZE, format, 5));
+    // (Another size at the same object, as above.)
+    let let_go = |o: usize, format: u32, was: &Weak<Tex>| {
+        made(&all, o, [64, 64], format, 5);
+        assert!(was.upgrade().is_some());
+    };
+
+    for gone in 0..3 {
+        let objects = [(0x100usize, 28u32), (0x200, 41), (0x300, 34)];
+        let textures = objects.map(|(o, format)| tell(o, format));
+        let told = Told { water: Some(water::Water { frame: 100, textures: textures.clone(), rougher: 0.1 }), ..Default::default() };
+        assert!(water::look(&told, SIZE, 100).unwrap().is_some());
+        let_go(objects[gone].0, objects[gone].1, &textures[gone]);
+        assert!(water::look(&told, SIZE, 100).unwrap().is_none(), "water's {gone}");
+    }
+
+    for gone in 0..3 {
+        let objects = [(0x400usize, 17u32), (0x500, 34), (0x600, 42)];
+        let textures = objects.map(|(o, format)| tell(o, format));
+        let [layer, far, whose] = textures.clone();
+        let told = Told { glass: Some(glass::Glass { frame: 100, layer, far, whose: Some(whose) }), ..Default::default() };
+        assert!(glass::look(&told, SIZE, 100).unwrap().unwrap().whose.is_some());
+        let_go(objects[gone].0, objects[gone].1, &textures[gone]);
+        // (Whose the rays are can be missing.)
+        let pane = glass::look(&told, SIZE, 100).unwrap();
+        assert_eq!(pane.map(|p| p.whose.is_some()), (gone == 2).then_some(false), "glass's {gone}");
+    }
+}
+
 #[test]
 fn what_was_told_becomes_the_guides_of_the_picture_it_fits() {
     let Some(gpu) = Gpu::get() else { return };

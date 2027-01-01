@@ -14,13 +14,15 @@
 //! minutes at most while the page is in view, and never for a player who does not count their own games.
 //!
 //! It is of no use to the game or the player, so it stays out of their way: a thread of its own, five seconds at most,
-//! no second try but that one, and a failure is not even logged.
+//! no second try but that one, and a failure is not even logged. A launcher that closes waits half a second at most for
+//! the end of its game to leave ([`closing`]).
 
 use std::{
+    collections::BTreeMap,
     fs,
     io::Read,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Mutex, OnceLock, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -57,6 +59,8 @@ const MAX_NOW: u64 = 16 * 1024;
 const NO_VERSION: &str = "Mandy-Launcher";
 /// Never two questions closer than this.
 const ASK_EVERY: Duration = Duration::from_secs(5 * 60);
+/// How long a launcher that closes, out of sight by then, waits for the end of its game to leave.
+const AT_CLOSE: Duration = Duration::from_millis(500);
 /// More than ever play a game at once: a number that is not a count.
 const TOO_MANY: u64 = 10_000_000;
 
@@ -116,8 +120,9 @@ struct Answer {
     every: Option<u64>,
 }
 
-/// One writer of [`FILE`] at a time: the game's lines and the thread that waits for the answer.
-static KEPT: Mutex<()> = Mutex::new(());
+/// One writer of [`FILE`] at a time: the game's lines and the thread that waits for the answer. It holds, by folder, the
+/// last message of a game of this launcher, which closes once its thread is done. Never held during a send.
+static KEPT: Mutex<BTreeMap<PathBuf, mpsc::Receiver<()>>> = Mutex::new(BTreeMap::new());
 
 /// There is a relay for this launcher to tell, and it is a released one: the switch is shown.
 pub fn available() -> bool {
@@ -148,8 +153,8 @@ pub fn playing(base: &Path) {
 
 /// [`playing`] at `now` to `relay`; the thread that sends, or `None` when it is not time or the player turned it off.
 fn tell(base: &Path, relay: String, version: &'static str, now: u64) -> Option<thread::JoinHandle<()>> {
-    let (last, minutes) = {
-        let _one = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let (last, minutes, done) = {
+        let mut sent = KEPT.lock().unwrap_or_else(|e| e.into_inner());
         let mut kept = load(base);
         // A clock set back by a lot is a new start, not a wait of years.
         if now.abs_diff(kept.sent_at) < kept.every() * 60 || !wanted(base) {
@@ -158,10 +163,14 @@ fn tell(base: &Path, relay: String, version: &'static str, now: u64) -> Option<t
         // Written first: a message that cannot be noted could be sent again at once.
         (kept.sent_at, kept.stands) = (now, None);
         save(base, &kept).ok()?;
-        (kept.day.clone(), kept.every())
+        let (done, answered) = mpsc::channel::<()>();
+        sent.insert(base.to_owned(), answered);
+        (kept.day.clone(), kept.every(), done)
     };
     let base = base.to_owned();
     Some(thread::spawn(move || {
+        // Dropped last, once the answer is noted or given up.
+        let _done = done;
         let Ok(Answer { day, every }) = send(&relay, version, last.as_deref(), minutes) else { return };
         let _one = KEPT.lock().unwrap_or_else(|e| e.into_inner());
         let _ = save(&base, &Kept { day: Some(day), every, stands: Some(minutes), ..load(&base) });
@@ -175,33 +184,79 @@ pub fn ended(base: &Path) {
     }
 }
 
-/// [`ended`] at `now` to `relay`; the thread that sends, or `None` when nothing of this game stands there.
+/// What the end of a game says.
+#[derive(Serialize)]
+struct End {
+    stop: u64,
+    #[serde(rename = "for")]
+    minutes: u64,
+}
+
+/// [`ended`] at `now` to `relay`; the thread that sends, or `None` when nothing of this game stands there. A game that
+/// dies before its message is answered has its end told by that thread once the answer is in.
 fn tell_end(base: &Path, relay: String, now: u64) -> Option<thread::JoinHandle<()>> {
-    #[derive(Serialize)]
-    struct End {
-        stop: u64,
-        #[serde(rename = "for")]
-        minutes: u64,
-    }
-    let end = {
-        let _one = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-        let mut kept = load(base);
-        let minutes = kept.stands.take()?;
-        let stop = now.checked_sub(kept.sent_at).filter(|ago| *ago < minutes * 60)?;
-        // The next game is told of as it starts, or a minute from now.
-        kept.sent_at = (now + AFTER_ONE).saturating_sub(kept.every() * 60);
-        save(base, &kept).ok()?;
-        if !wanted(base) {
-            return None;
-        }
-        End { stop, minutes }
+    let mut sent = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let on_its_way = sent.remove(base).filter(|answered| answered.try_recv() == Err(mpsc::TryRecvError::Empty));
+    let ready = match on_its_way {
+        Some(_) => None,
+        None => Some(end_of(base, now)?),
     };
+    let (done, over) = mpsc::channel::<()>();
+    sent.insert(base.to_owned(), over);
+    let base = base.to_owned();
     Some(thread::spawn(move || {
+        let _done = done;
+        let end = ready.or_else(|| {
+            let _ = on_its_way?.recv();
+            let _one = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+            end_of(&base, now)
+        });
+        let Some(end) = end else { return };
         let _ = client(&relay).and_then(|client| {
             let message = client.post(&relay).header("Content-Type", "application/json").header("User-Agent", NO_VERSION);
             answer(message.body(serde_json::to_vec(&end)?), MAX_ANSWER)
         });
     }))
+}
+
+/// What is to be said now of the game that ended at `now`, noted as said; [`KEPT`] is held by the caller.
+fn end_of(base: &Path, now: u64) -> Option<End> {
+    let mut kept = load(base);
+    let minutes = kept.stands.take()?;
+    let stop = now.checked_sub(kept.sent_at).filter(|ago| *ago < minutes * 60)?;
+    // The next game is told of as it starts, or a minute from now.
+    kept.sent_at = (now + AFTER_ONE).saturating_sub(kept.every() * 60);
+    save(base, &kept).ok()?;
+    wanted(base).then_some(End { stop, minutes })
+}
+
+/// The launcher closes, its game over: the end is said if the thread that watches the game has not got to it, and waited
+/// for, [`AT_CLOSE`] at most.
+pub fn closing(base: &Path) {
+    close(base, || address_book::relay(STOP).filter(|_| released()), stats::now(), AT_CLOSE);
+}
+
+/// [`closing`] at `now` to `relay`, back `within` at most: a lock or the disk can be as slow as the network, so all of it
+/// is done in a thread of its own.
+fn close(base: &Path, relay: impl FnOnce() -> Option<String> + Send + 'static, now: u64, within: Duration) {
+    let until = Instant::now() + within;
+    let (done, over) = mpsc::channel::<()>();
+    let base = base.to_owned();
+    thread::spawn(move || {
+        let _done = done;
+        // Nothing of a game of this launcher: what the file holds is another's, and is left alone.
+        if !KEPT.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&base) {
+            return;
+        }
+        let Some(relay) = relay() else { return };
+        let _ = tell_end(&base, relay, now);
+        // (Taken out first: the thread waited for needs the lock.)
+        let last = KEPT.lock().unwrap_or_else(|e| e.into_inner()).remove(&base);
+        if let Some(last) = last {
+            let _ = last.recv();
+        }
+    });
+    let _ = over.recv_timeout(until.saturating_duration_since(Instant::now()));
 }
 
 /// The player's choice was saved: `before`, and what it is `now`. One who refuses, or comes back, is told of once.
@@ -390,24 +445,48 @@ fn send_refusal(relay: &str, refused: bool) -> Result<()> {
 pub(crate) mod fake {
     use std::{
         io::{Read, Write},
+        sync::mpsc,
         thread,
+        time::{Duration, Instant},
     };
+
+    /// How long it waits to be let go, for a request, and for the rest of one.
+    const LIMIT: Duration = Duration::from_secs(30);
 
     /// A relay on this PC that answers `answers` in turn at `path` and gives the requests it was sent.
     pub fn relay(path: &str, answers: &[&str]) -> (&'static str, thread::JoinHandle<Vec<String>>) {
+        late(path, answers, mpsc::channel().1)
+    }
+
+    /// [`relay`], which takes nothing before `go` is dropped.
+    pub fn late(path: &str, answers: &[&str], go: mpsc::Receiver<()>) -> (&'static str, thread::JoinHandle<Vec<String>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}{path}", listener.local_addr().unwrap());
         let answers: Vec<String> = answers.iter().map(|&a| a.to_owned()).collect();
         let server = thread::spawn(move || {
+            assert!(go.recv_timeout(LIMIT) != Err(mpsc::RecvTimeoutError::Timeout), "the fake relay was never let go");
             answers
                 .into_iter()
                 .map(|answer| {
-                    let (mut stream, _) = listener.accept().unwrap();
+                    listener.set_nonblocking(true).unwrap();
+                    let until = Instant::now() + LIMIT;
+                    let mut stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < until => {
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                            Err(e) => panic!("no request reached the fake relay: {e}"),
+                        }
+                    };
+                    // (On Windows it is as the listener is.)
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(LIMIT)).unwrap();
                     let mut asked = Vec::new();
                     let mut buffer = [0u8; 1024];
                     // The headers, then as many bytes as they say.
                     loop {
-                        let n = stream.read(&mut buffer).unwrap();
+                        let n = stream.read(&mut buffer).expect("the fake relay got no whole request in time");
                         asked.extend_from_slice(&buffer[..n]);
                         let text = String::from_utf8_lossy(&asked).to_ascii_lowercase();
                         let whole = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
@@ -550,6 +629,120 @@ mod tests {
         save(base.path(), &Kept { sent_at: NOW, stands: Some(60), ..Kept::default() }).unwrap();
         fs::write(base.path().join("launcher-config.json"), r#"{"countPlays":false}"#).unwrap();
         assert!(!end_told(base.path(), "http://127.0.0.1:9/v1/stop", NOW + 60));
+    }
+
+    const SOON: Duration = Duration::from_secs(10);
+
+    fn body(server: thread::JoinHandle<Vec<String>>) -> String {
+        server.join().unwrap()[0].split_once("\r\n\r\n").unwrap().1.to_owned()
+    }
+
+    #[test]
+    fn a_game_that_dies_before_the_answer_has_its_end_told_once_it_is_in() {
+        let base = tempfile::tempdir().unwrap();
+        let (go, wait) = std::sync::mpsc::channel();
+        let (play, counting) = fake::late("/v1/play", &[&ok(r#"{"day":"2026-12-22"}"#)], wait);
+        let (stop, stopping) = fake::relay("/v1/stop", &[&ok(r#"{"counted":true}"#)]);
+        let sent = tell(base.path(), play.to_owned(), "2.2.0", NOW).unwrap();
+        let first = tell_end(base.path(), stop.to_owned(), NOW + 2).expect("the end waits for the answer");
+        // Another game at once: it is not told of yet, and its end takes nothing of the first one's.
+        assert!(tell(base.path(), play.to_owned(), "2.2.0", NOW + 3).is_none());
+        let second = tell_end(base.path(), stop.to_owned(), NOW + 4);
+        drop(go);
+        sent.join().unwrap();
+        first.join().unwrap();
+        if let Some(second) = second {
+            second.join().unwrap();
+        }
+        counting.join().unwrap();
+        assert_eq!(body(stopping), r#"{"stop":2,"for":60}"#);
+        assert_eq!(load(base.path()).stands, None);
+        assert_eq!(load(base.path()).sent_at, NOW + 2 + AFTER_ONE - AGAIN);
+    }
+
+    #[test]
+    fn a_launcher_that_closes_says_the_end_and_waits_for_it_to_leave() {
+        let base = tempfile::tempdir().unwrap();
+        let (play, counting) = relay(&[&ok(r#"{"day":"2026-12-22"}"#)]);
+        assert!(told(base.path(), play, NOW));
+        counting.join().unwrap();
+        // The watching thread said the end and the relay has not taken it yet; or it has not got to it at all.
+        for watched in [true, false] {
+            save(base.path(), &Kept { sent_at: NOW, stands: Some(60), ..Kept::default() }).unwrap();
+            let (done, answered) = std::sync::mpsc::channel::<()>();
+            KEPT.lock().unwrap().insert(base.path().to_owned(), answered);
+            drop(done);
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            let (stop, stopping) = fake::late("/v1/stop", &[&ok(r#"{"counted":true}"#)], wait);
+            if watched {
+                assert!(tell_end(base.path(), stop.to_owned(), NOW + 5).is_some());
+            }
+            let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = released.clone();
+            let later = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(100));
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                drop(go);
+            });
+            close(base.path(), move || Some(stop.to_owned()), NOW + 5, SOON);
+            assert!(released.load(std::sync::atomic::Ordering::SeqCst), "closed before the end left, {watched}");
+            later.join().unwrap();
+            assert_eq!(body(stopping), r#"{"stop":5,"for":60}"#);
+        }
+    }
+
+    fn nobody() -> Option<String> {
+        Some("http://127.0.0.1:9/v1/stop".to_owned())
+    }
+
+    /// Nor do the lock and what is done under it, the disk among it.
+    #[test]
+    fn a_lock_held_does_not_hold_the_launcher() {
+        let base = tempfile::tempdir().unwrap();
+        let held = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let start = Instant::now();
+        close(base.path(), nobody, NOW, Duration::from_millis(100));
+        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+        drop(held);
+    }
+
+    #[test]
+    fn a_relay_that_says_nothing_does_not_hold_the_launcher() {
+        let base = tempfile::tempdir().unwrap();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (play, counting) = fake::late("/v1/play", &[&ok(r#"{"day":"2026-12-22"}"#)], wait);
+        let sent = tell(base.path(), play.to_owned(), "2.2.0", NOW).unwrap();
+        let start = Instant::now();
+        close(base.path(), nobody, NOW + 1, Duration::from_millis(100));
+        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+        drop(go);
+        sent.join().unwrap();
+        counting.join().unwrap();
+    }
+
+    #[test]
+    fn refused_while_the_answer_is_awaited_the_end_is_not_told() {
+        let base = tempfile::tempdir().unwrap();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (play, counting) = fake::late("/v1/play", &[&ok(r#"{"day":"2026-12-22"}"#)], wait);
+        let stop = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        stop.set_nonblocking(true).unwrap();
+        let sent = tell(base.path(), play.to_owned(), "2.2.0", NOW).unwrap();
+        let end = tell_end(base.path(), format!("http://{}/v1/stop", stop.local_addr().unwrap()), NOW + 1).unwrap();
+        fs::write(base.path().join("launcher-config.json"), r#"{"countPlays":false}"#).unwrap();
+        drop(go);
+        sent.join().unwrap();
+        end.join().unwrap();
+        counting.join().unwrap();
+        assert!(stop.accept().is_err(), "something was sent");
+    }
+
+    #[test]
+    fn a_launcher_that_played_no_game_says_no_end_as_it_closes() {
+        let base = tempfile::tempdir().unwrap();
+        save(base.path(), &Kept { sent_at: NOW, stands: Some(60), ..Kept::default() }).unwrap();
+        close(base.path(), nobody, NOW + 1, SOON);
+        assert_eq!(load(base.path()).stands, Some(60));
     }
 
     #[test]

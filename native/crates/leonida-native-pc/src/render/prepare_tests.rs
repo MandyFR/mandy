@@ -17,6 +17,22 @@ const EVERY_PROCESSOR: &str = "LEONIDA_NATIVE_TEST_EVERY_PROCESSOR";
 const OTHER: &str = "LEONIDA_NATIVE_TEST_COMPILES";
 
 #[test]
+fn a_pipeline_has_one_place_in_hand_whatever_form_of_it_is_tried() {
+    // SAFETY: noughts are an empty one.
+    let hand: Box<InHand> = unsafe { Box::new(std::mem::zeroed()) };
+    let said = |alone, name: Name| [(alone, format!("{name:032x} p"))];
+    let first = begins_form(&hand, None, None, 1, &"p");
+    let next = begins_form(&hand, None, first, 2, &"p");
+    assert_eq!(hand.held(), said(false, 2));
+    hand.ends(next.unwrap());
+    let suspect = hand.begins(3, &"p");
+    let first = begins_form(&hand, suspect, None, 3, &"p");
+    assert_eq!(hand.held(), said(true, 3));
+    begins_form(&hand, suspect, first, 4, &"p");
+    assert_eq!(hand.held(), said(true, 4));
+}
+
+#[test]
 fn a_preparation_goes_by_the_samplers_in_programs() {
     let [usual, finer] = [false, true].map(|finer| goes_by_with(b"a card", finer));
     assert!(finer.len() > usual.len() && finer.starts_with(&usual), "without them the last version's stays whole");
@@ -80,6 +96,20 @@ fn nothing_is_missing_only_for_what_was_looked_at() {
         file(&name, bytes);
         assert!(!ready(b"a card").is(), "{bytes} bytes");
     }
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn a_preparation_goes_by_the_files_beside_the_pack() {
+    let folder = test_folder("beside-forms");
+    std::fs::create_dir_all(&folder).unwrap();
+    let files = [super::super::packed::FILE, super::super::woven::FILE].map(|name| folder.join(name));
+    files.iter().for_each(|file| std::fs::write(file, b"1").unwrap());
+    let places = Places { programs: folder.join("render.pack"), pipelines: folder.clone() };
+    crate::render::beside::TEST_WANTED.set(Some(true));
+    let of = depends(&places);
+    crate::render::beside::TEST_WANTED.set(None);
+    assert!(files.iter().all(|file| of.contains(file)), "one that comes later is looked at");
     let _ = std::fs::remove_dir_all(&folder);
 }
 

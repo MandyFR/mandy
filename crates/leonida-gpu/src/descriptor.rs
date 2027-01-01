@@ -477,14 +477,15 @@ impl Views {
     }
 }
 
-/// Gives back dynamic slots of the host heap behind the title heap at
-/// `heap`, if that heap still exists.
-pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
+/// Gives back dynamic slots of the host heap numbered `serial`, if its title
+/// heap still exists. By number: a later heap may have a dropped one's address.
+pub(crate) fn release_dynamic(serial: u64, first: u32, n: u32) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
+    let mut hosts = heaps.iter().filter_map(|&(_, _, heap)| {
         // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
-    {
+        unsafe { &*(heap as *const Heap) }.host.get()?.as_ref()
+    });
+    if let Some(host) = hosts.find(|host| host.serial == serial) {
         host.release(first, n);
     }
 }
