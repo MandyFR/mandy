@@ -97,7 +97,7 @@ impl Host {
     }
 
     /// The only addresses opened, over https, the exact host name (no port number, no user part). On the forge, the
-    /// description of the latest release and a release's zip, Linux launcher, Mac's installer and checksums. On GitHub, Mandy's repository: its releases
+    /// description of the latest release and a release's zip, Linux launcher, Mac's installer, driver for a BC-250 and checksums. On GitHub, Mandy's repository: its releases
     /// in the API, its release downloads and its latest release; the two hosts GitHub's downloads redirect to are taken
     /// whole (their paths are signed and change).
     fn allows(self, url: &str) -> bool {
@@ -108,7 +108,7 @@ impl Host {
                     .strip_prefix(home)
                     .and_then(|rest| rest.strip_prefix("/releases/download/"))
                     .and_then(|rest| rest.split_once('/'))
-                    .is_some_and(|(tag, file)| plain_name(tag) && [ASSET_NAME, LINUX_NAME, MAC_NAME, CHECKSUMS_NAME].contains(&file));
+                    .is_some_and(|(tag, file)| plain_name(tag) && [ASSET_NAME, LINUX_NAME, MAC_NAME, BC250_NAME, CHECKSUMS_NAME].contains(&file));
         }
         let Some((host, path)) = https_parts(url) else { return false };
         let releases = |start: &str| path.strip_prefix(start)?.strip_prefix(repository)?.strip_prefix("/releases/");
@@ -169,6 +169,8 @@ pub const ASSET_NAME: &str = "mandy-win64.zip";
 pub const LINUX_NAME: &str = "mandy-linux64.tar.gz";
 /// The same release for a Mac: the installer with the app (`updater/mac_app.rs`).
 pub const MAC_NAME: &str = "Mandy.pkg";
+/// The driver Linux's launcher offers on an ASRock BC-250 (bc250.rs), beside them.
+pub const BC250_NAME: &str = "bc250-directmesh-1.4.tar.gz";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -1871,6 +1873,29 @@ fn install_latest(app: &AppHandle, base: &Path, core_exe: &Path) -> Result<Updat
     }
     // Linux: when the launcher did not start again, its window is told that there is nothing left to install.
     Ok(UpdateInfo { update_available: cfg!(windows), installed, ..info })
+}
+
+/// Linux: `file`, which every release has beside its zip and whose SHA-256 this launcher knows itself: from the places of the
+/// address book, else from those of releases, where it is taken from this launcher's own version.
+#[cfg(target_os = "linux")]
+pub(crate) fn fetch_beside(base: &Path, file: &'static str, sha256: &str, size: u64, dir: &Path, progress: Progress<'_>) -> Result<NamedTempFile> {
+    ensure_places(base)?;
+    let book = address_book::current(base, &|line| log_line(base, line));
+    let offer = known_offer(&book, file, sha256, size);
+    ensure!(!offer.sources.is_empty(), "This launcher knows no place that has {file}");
+    let told = |stage: &str, message: String, bytes: u64, total: Option<u64>| {
+        if stage == SOURCE_STAGE { log_line(base, &message) } else { progress(stage, message, bytes, total) }
+    };
+    let fetch = HttpFetch::new(http_client(Duration::from_secs(300))?, &book).with(offer.addresses());
+    download_verified_zip_with(&fetch, &offer, Some(dir), &told).map_err(|error| with_places(base, error))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn known_offer(book: &Known, file: &'static str, sha256: &str, size: u64) -> Offer {
+    let addresses = book.downloads().into_iter().map(Source::Address);
+    let sources = addresses.chain(Host::BOTH.into_iter().filter(|host| host.repository().is_some()).map(Source::Host)).collect();
+    let zip = Offer { file: ASSET_NAME, version: CURRENT_VERSION.to_owned(), sha256: String::new(), sources, size: None, both: false };
+    Offer { size: Some(size), ..beside(&zip, file, sha256.to_owned()) }
 }
 
 /// Linux: the launcher of the release in `temp`, checked, and where it goes: in the place of this one. None: the release
@@ -3834,6 +3859,29 @@ pub(crate) mod tests {
         assert_eq!(allowed_release_entry(mac_app::SUM_ENTRY), None, "every other launcher passes over it");
         let line = format!("{}  {ASSET_NAME}\n", "ab".repeat(32));
         assert_eq!(parse_checksum(&line, ASSET_NAME), Some("ab".repeat(32)));
+    }
+
+    /// It is beside the zip of a release, with the sum this launcher has, and from no address that is not a zip's.
+    #[test]
+    fn the_driver_for_a_bc_250_is_taken_beside_a_release_and_only_with_its_sum() {
+        let known = address_book::tests::known("9.0.0", "", &["https://one.example/files/mandy-win64.zip", "https://two.example/other"], true);
+        let offer = known_offer(&known, BC250_NAME, &sha256(b"driver"), 6);
+        assert_eq!((offer.file, offer.size, offer.version.as_str()), (BC250_NAME, Some(6), CURRENT_VERSION));
+        let one = format!("https://one.example/files/{BC250_NAME}");
+        assert_eq!(offer.addresses(), [one.clone()]);
+        let dir = tempfile::tempdir().unwrap();
+        let take = |file: &[u8]| {
+            let only = Offer { sources: vec![Source::Address(one.clone())], ..offer.clone() };
+            let mut fake = Table::new().with(&one, file);
+            fake.known = only.addresses();
+            download_verified_zip_with(&fake, &only, Some(dir.path()), &|_, _, _, _| {})
+        };
+        assert_eq!(fs::read(take(b"driver").unwrap().path()).unwrap(), b"driver");
+        let error = format!("{:#}", take(b"other!").unwrap_err());
+        assert!(error.contains("SHA-256 mismatch") && error.contains(BC250_NAME), "{error}");
+        if let Some(repository) = Host::Forge.repository() {
+            assert_eq!(Host::of(&format!("{repository}/releases/download/v9.0.0/{BC250_NAME}")), Some(Host::Forge));
+        }
     }
 
     /// A zip make-release.ps1 made: `MANDY_RELEASE_DIR=<its -Out folder> cargo test -- --ignored release_zip`.

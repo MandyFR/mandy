@@ -3,6 +3,7 @@
   import { t, type MessageId } from '../../lib/i18n/index.svelte'
   import { autoInstallIds, optionalAndMissing, runtimeNeeded } from '../../lib/settings/rules'
   import { useStores } from '../../lib/state/context'
+  import { DRIVER_CHECK } from '../../lib/state/setup.svelte'
   import {
     checkRows,
     fixableCount,
@@ -93,6 +94,10 @@
   async function act(row: CheckRowModel, action: Action): Promise<void> {
     switch (action.kind) {
       case 'fix':
+        if (row.id === DRIVER_CHECK) {
+          setup.askDriver()
+          return
+        }
         // Never rejects: the answer stays on the row (setup.results).
         await setup.fix(row.id)
         return

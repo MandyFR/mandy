@@ -12,6 +12,7 @@
   import { onLinux } from '../lib/util'
   import { withViewTransition } from '../lib/ui/viewTransition'
   import type { FileDrag } from '../lib/backend/window'
+  import DriverPrompt from './DriverPrompt.svelte'
   import Intro from './Intro.svelte'
   import GivenZipPrompt from './GivenZipPrompt.svelte'
   import MessagePrompt from './MessagePrompt.svelte'
@@ -79,6 +80,10 @@
     quiet && stores.message.settled ? dueNews(stores.version, stores.settings.config.newsSeen ?? '') : null,
   )
   const news = $derived(reopened ?? due)
+  /** Nothing of the player's own is asked about over the page (those are drawn over the others). */
+  const unasked = $derived(
+    !stores.engine.asking && stores.givenZip.state.kind === 'idle' && stores.modImport.state.kind === 'idle',
+  )
 
   /** From the news of an update: the older versions are under the version, on the Play page. */
   function showOlder(): void {
@@ -253,6 +258,9 @@
   {:else if !introing && stores.report.open}
     <!-- The player asked for it: before what the launcher says by itself. -->
     <ReportDialog />
+  {:else if !introing && stores.setup.driverAskedFor}
+    <!-- From its button in PC Setup. -->
+    <DriverPrompt />
   {:else if !introing && message && !reopened}
     <MessagePrompt {message} />
   {:else if !introing && news}
@@ -262,6 +270,10 @@
       onclose={closeNews}
       onolder={stores.update.state.kind === 'available' ? undefined : showOlder}
     />
+  {:else if !introing && quiet && unasked && stores.setup.asksDriver}
+    <!-- An ASRock BC-250 (Linux): without another driver the game does not start there. After the others: the checks end late,
+         and it must not take the place of one the player is about to answer. -->
+    <DriverPrompt />
   {/if}
   {#if !introing && stores.engine.asking}
     <NativePrompt />

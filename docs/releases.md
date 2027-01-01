@@ -11,6 +11,8 @@ Mandy releases are on two pages, with the same files: [git.getmandy.ch](https://
 - For Linux, when the release has them: **`mandy_<version>_amd64.deb`**, **`mandy-<version>-1.x86_64.rpm`**,
   **`mandy-<version>-1-x86_64.pkg.tar.zst`** and **`mandy-linux64.tar.gz`**, with the same files and the Linux launcher
   ([Linux guide](../launcher/README-LINUX.md#installing-from-a-package)).
+- **`bc250-directmesh-1.4.tar.gz`**, with those: the graphics driver that the Linux launcher offers on an ASRock BC-250, and on no
+  other card. There is no need to download it yourself.
 - For Macs with Apple silicon, when the release has it: **`Mandy.pkg`**, the installer: it puts Mandy into the Applications folder of your home folder, and wants no password.
 - The forge's own **source code** archives.
 

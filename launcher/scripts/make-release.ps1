@@ -229,7 +229,7 @@ $zipPath = Join-Path $outDir $AssetName
 $sumsPath = Join-Path $outDir $ChecksumsName
 $packages = ''
 if (Test-Path -LiteralPath $sumsPath) {
-  $packages = -join @([System.IO.File]::ReadAllLines($sumsPath) | Where-Object { $_ -cmatch '^[0-9a-f]{64}  mandy[-_]\d\S*$' } | ForEach-Object { "$_`n" })
+  $packages = -join @([System.IO.File]::ReadAllLines($sumsPath) | Where-Object { $_ -cmatch '^[0-9a-f]{64}  (mandy[-_]\d|bc250-)\S*$' } | ForEach-Object { "$_`n" })
 }
 foreach ($old in @($zipPath, $sumsPath)) {
   if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Force }
@@ -279,4 +279,4 @@ Write-Host "SHA-256 : $hash"
 Write-Host "Sums    : $sumsPath"
 Show-Places $entries['mandy-launcher.exe']
 Write-Host ''
-Write-Host "Next: tag v$Version on Mandy's GitHub and attach both files to its release: $AssetName and $ChecksumsName. The launcher reads versions and checksums there only."
+Write-Host "Next: tag v$Version on Mandy's GitHub and attach $AssetName, $ChecksumsName and every other file it names to its release. The launcher reads versions and checksums there only."

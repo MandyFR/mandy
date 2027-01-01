@@ -272,7 +272,7 @@ impl Can {
 fn refusal(name: &str, bc_250: bool, lacks: &[&str]) -> String {
     let driver = if bc_250 {
         " (an ASRock BC-250 needs a Vulkan driver changed for it, a RADV with DirectMesh: Mesa's own RADV had no mesh shaders and no barycentrics for this \
-         chip in December 2026. Mandy does not bring that driver, and nobody of the project has tried the game on this board)"
+         chip in December 2026. On Linux Mandy's launcher installs that driver from PC Setup, and nobody of the project has tried the game on this board)"
     } else {
         ""
     };
@@ -911,7 +911,7 @@ mod tests {
         assert_eq!(lacks(with(0, false)).len(), 2, "with Mesa's own");
         assert_eq!(lacks(with(10, false)), ["where a pixel lies in its triangle (barycentrics)"], "with Mesa's own, and mesh shaders only said to be there");
         let said = refusal("A card", true, &["mesh shaders"]);
-        assert!(said.starts_with("A card does not have mesh shaders (an ASRock BC-250 needs") && said.contains("a RADV with DirectMesh") && !said.contains("http"), "{said}");
+        assert!(said.starts_with("A card does not have mesh shaders (an ASRock BC-250 needs") && said.contains("a RADV with DirectMesh") && said.contains("installs that driver from PC Setup") && !said.contains("http"), "{said}");
         assert_eq!(refusal("A card", false, &["mesh shaders", "enhanced barriers"]), "A card does not have mesh shaders, enhanced barriers");
         assert!([0x13fe, 0x143f].iter().all(|&device| is_bc_250(0x1002, device)));
         for (vendor, device) in [(0x1002, 0x731f), (0x1002, 0x73df), (0x1002, 0x163f), (0x1002, 0x13c0), (0x10de, 0x13fe), (0x8086, 0x143f)] {

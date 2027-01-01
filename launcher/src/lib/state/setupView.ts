@@ -52,8 +52,8 @@ export interface CheckRowsInput {
   hardware?: Pick<Hardware, 'gpu' | 'vendor' | 'series'> | null
 }
 
-/** The checks whose fix only opens a page (mirrors the store's `LINK_CHECKS`): "Fix all" leaves them to their buttons. */
-const LINK_FIX_IDS: ReadonlySet<string> = new Set(['gpu', 'driver'])
+/** "Fix all" leaves them to their buttons (as `SetupStore.fixAll` does): those that only open a page, and the driver the player is asked about. */
+const LINK_FIX_IDS: ReadonlySet<string> = new Set(['gpu', 'driver', 'bc250', 'bc250_own'])
 
 const TONES: Record<SetupCheck['status'], CheckRowModel['tone']> = { ok: 'ok', warn: 'warn', bad: 'bad', info: 'rec' }
 
@@ -252,6 +252,8 @@ const TOPIC: Record<string, CheckTopic> = {
   nvprofile: 'card',
   gpupref: 'card',
   vulkan_driver: 'card',
+  bc250: 'card',
+  bc250_own: 'card',
   hags: 'windows',
   gamemode: 'windows',
   rebar: 'card',

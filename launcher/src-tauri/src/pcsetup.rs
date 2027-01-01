@@ -1020,6 +1020,59 @@ fn check_linux_driver(facts: &Facts) -> Option<Check> {
     Some(check.facts(Some(measured), expected))
 }
 
+/// The driver of an ASRock BC-250, whose usual one cannot draw the game; no row on any other card. `installed`: Mandy's lies there, used or not.
+#[cfg(target_os = "linux")]
+fn check_bc250(driver: Option<&crate::bc250::Driver>, installed: bool) -> Option<Check> {
+    use crate::bc250::Driver;
+    let title = "Driver for the BC-250";
+    let (check, measured) = match driver? {
+        Driver::Missing => (
+            Check::new(
+                "bc250",
+                title,
+                Status::Bad,
+                "The game needs mesh shaders, and this PC's driver has none for this board. Mandy can install one that has them, for the game alone.",
+            )
+            .fix("Install the driver", false, false),
+            fact("No mesh shaders", []),
+        ),
+        Driver::Ours(_) => (
+            Check::new("bc250_own", title, Status::Ok, "Mandy installed a driver for this board (DirectMesh). The game alone uses it."),
+            fact("DirectMesh, installed by Mandy", []),
+        ),
+        Driver::Unknown => (
+            Check::new(
+                "bc250",
+                title,
+                Status::Warn,
+                "The game needs mesh shaders, which Mesa's own driver does not have for this board. Mandy can install one that has them, for the game alone.",
+            )
+            .fix("Install the driver", false, false),
+            fact("Not known: vulkaninfo gave no answer", []),
+        ),
+        Driver::Unfit => (
+            Check::new(
+                "bc250",
+                title,
+                Status::Bad,
+                "VK_DRIVER_FILES or VK_ICD_FILENAMES names a driver without mesh shaders for this board. Unset it, and Mandy can install one that has them.",
+            ),
+            fact("The one in VK_DRIVER_FILES or VK_ICD_FILENAMES has none: unset that variable", []),
+        ),
+        Driver::Theirs => (Check::new("bc250", title, Status::Ok, "This PC's own driver has mesh shaders."), fact("This PC's own driver", [])),
+        Driver::Chosen => {
+            let named = fact("The one in VK_DRIVER_FILES or VK_ICD_FILENAMES", []);
+            (Check::new("bc250", title, Status::Info, "The driver named in VK_DRIVER_FILES or VK_ICD_FILENAMES is used."), named)
+        }
+    };
+    let mut check = check.facts(Some(measured), fact("Mesh shaders", []));
+    // Another row than the one that offers it: its button takes the driver away again (`Check::fix` gives a row that is fine none).
+    if installed {
+        (check.id, check.fix) = ("bc250_own", Some("Remove the driver"));
+    }
+    Some(check)
+}
+
 #[cfg(target_os = "linux")]
 fn check_linux_gpupref(facts: &Facts) -> Option<Check> {
     if facts.adapters < 2 {
@@ -1227,6 +1280,11 @@ pub fn run_checks(config: &Config, _root: &Path, base: &Path, console: &str, tex
     let swap = crate::linux::read_swap_info();
     let mut checks = vec![check_gpu(&facts)];
     checks.extend(check_linux_driver(&facts));
+    #[cfg(target_os = "linux")]
+    if let Some(card) = crate::linux::detect_gpus().first() {
+        let driver = crate::bc250::driver(card, |name| std::env::var_os(name).is_some());
+        checks.extend(check_bc250(driver.as_ref(), crate::bc250::installed().is_some()));
+    }
     checks.extend(check_preset(&facts, console, texture));
     checks.push(check_swap(&swap));
     checks.push(check_max_map_count(crate::linux::read_max_map_count()));
@@ -1320,6 +1378,8 @@ pub fn apply(
             let runner = crate::proton_setup::ensure_ready(config, base, say, canceled)?;
             Ok(format!("{} is ready.", runner.label))
         }
+        "bc250" => crate::bc250::install(config, base, say, canceled),
+        "bc250_own" => crate::bc250::remove(),
         other => bail!("Nothing to apply for {other}"),
     }
 }
@@ -2695,6 +2755,27 @@ mod tests {
         assert!(old.fix.is_none(), "a download would not change the player's choice");
         assert_eq!(old.expected.unwrap().vars["version"], "11");
         assert_eq!(chosen("1796087067 GE-Proton11-16\n").status, Status::Ok);
+    }
+
+    /// The row that offers the driver, the one that takes it away, and none on any other card.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_bc_250_is_offered_its_driver_and_can_give_it_back() {
+        use crate::bc250::Driver;
+        assert!(check_bc250(None, false).is_none() && check_bc250(None, true).is_none());
+        let shown = |driver: Driver, installed| {
+            let check = check_bc250(Some(&driver), installed).unwrap();
+            (check.id, check.status, check.fix, check.admin)
+        };
+        assert_eq!(shown(Driver::Missing, false), ("bc250", Status::Bad, Some("Install the driver"), false));
+        assert_eq!(shown(Driver::Ours("x".into()), true), ("bc250_own", Status::Ok, Some("Remove the driver"), false));
+        // Not known is offered it too, and is not called wrong.
+        assert_eq!(shown(Driver::Unknown, false), ("bc250", Status::Warn, Some("Install the driver"), false));
+        // The PC's own has mesh shaders, or the player names one, even one without: nothing to install, and Mandy's can still go.
+        for (driver, status) in [(Driver::Theirs, Status::Ok), (Driver::Chosen, Status::Info), (Driver::Unfit, Status::Bad)] {
+            assert_eq!(shown(driver.clone(), false), ("bc250", status, None, false));
+            assert_eq!(shown(driver, true), ("bc250_own", status, Some("Remove the driver"), false));
+        }
     }
 
     #[cfg(target_os = "linux")]

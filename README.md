@@ -368,6 +368,7 @@ players who tested it and sent us their reports, and to the projects listed belo
 - [Tequila](https://github.com/recompdev/tequila) by recompdev, [larp-more-better](https://github.com/larp-more-better/larp-more-better), [Coroq](https://git.gtahub.st/InternalEXE/coroq), [Ravana](https://github.com/iamsandakelum/ravana), [yotikz](https://github.com/Kosko4578/yotikz), PengVIn, WingVIn, KittenSX and Hustler (GPL-3.0-or-later).
 - [Menyoo DX12](https://github.com/joeplenty/menyoo-dx12) (MIT), by joeplenty: the base of the online play.
 - [Mesa](https://gitlab.freedesktop.org/mesa/mesa) (MIT) and AMD's [D3D12 Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator) (MIT).
+- [DirectMesh](https://github.com/lonewolf0622/Mesh-Shaders-for-Rdna-1-) by lonewolf0622 (MIT): the driver the Linux launcher offers on an ASRock BC-250.
 - The files the launcher downloads (Agility SDK, DLSS, Streamline, FidelityFX, XeSS, SDL3…) come from their publishers' own releases, under their own licences.
 
 The third-party notices inside the files are kept. What each project contributed, file by file: [docs/credits.md](docs/credits.md).
