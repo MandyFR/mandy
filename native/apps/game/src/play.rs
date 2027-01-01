@@ -155,6 +155,8 @@ fn begin(exe: &Path, only_prepares: bool) -> Said<u8> {
     if somebody_plays(&at.data) {
         return Err("the game is running already".into());
     }
+    // (The card the player chose draws the game, so its programs are the ones to make: read before the cards are asked.)
+    leonida_native_pc::settings::choose_card_as_set(&at.data.join(leonida_native_pc::start::SETTINGS));
     let card = render::enough(|can| println!("native: {can}"))?;
     for why in &card.passed {
         println!("native: passed over: {why}");
