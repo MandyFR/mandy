@@ -78,6 +78,7 @@ fn heading(s: &State, limit: Option<Limit>) -> Option<(String, String)> {
         (Limit::Processor, false) => ("look.limit.processor", "look.limit.processor.advice"),
         (Limit::Processor, true) => ("look.limit.processor", "look.limit.processor.advice_fg"),
         (Limit::Cap, _) => ("look.limit.cap", "look.limit.cap.advice"),
+        (Limit::NotMeasured, _) => ("look.limit.not_measured", "look.limit.not_measured.advice"),
     };
     let t = |key: &str| leonida_core::i18n::text(key).to_owned();
     Some((t(title), t(advice)))

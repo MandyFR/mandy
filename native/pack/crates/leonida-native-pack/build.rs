@@ -66,18 +66,20 @@ fn main() {
         .filter(|(name, _)| name.split('.').count() == 2)
         .collect();
     sources.sort();
-    // One whose `.tabled` file says `alone` is there with its views at registers alone, and exact: every form of it is that one.
-    let alone = |name: &str| std::fs::read_to_string(root.join(format!("{name}.tabled"))).is_ok_and(|text| text.lines().any(|line| line.trim() == "alone"));
+    // One whose `.tabled` file says `alone` is there with its views at registers alone: every form of it is that one, and exact, unless it says `fast` too.
+    let says = |name: &str, word: &str| std::fs::read_to_string(root.join(format!("{name}.tabled"))).is_ok_and(|text| text.lines().any(|line| line.trim() == word));
+    let alone = |name: &str| says(name, "alone");
+    let alone_exact = |name: &str| alone(name) && !says(name, "fast");
     // Each as it is, and those with a `.tabled` file with their views at registers too.
-    let mut jobs: Vec<Job> = sources.iter().map(|(name, from)| Job { name: name.clone(), from, tabled: alone(name), raw: false, exact: alone(name), typed: false, behind: "" }).collect();
-    jobs.extend(sources.iter().filter(|(name, _)| root.join(format!("{name}.tabled")).is_file()).map(|(name, from)| Job { name: format!("{name}.tabled"), from, tabled: true, raw: false, exact: alone(name), typed: false, behind: "" }));
+    let mut jobs: Vec<Job> = sources.iter().map(|(name, from)| Job { name: name.clone(), from, tabled: alone(name), raw: false, exact: alone_exact(name), typed: false, behind: "" }).collect();
+    jobs.extend(sources.iter().filter(|(name, _)| root.join(format!("{name}.tabled")).is_file()).map(|(name, from)| Job { name: format!("{name}.tabled"), from, tabled: true, raw: false, exact: alone_exact(name), typed: false, behind: "" }));
     // And those that trace once more without, and with sound rays alone.
     let traces = |name: &str| root.join(format!("{name}.views")).is_file();
     for (form, behind) in [("no-rays", "no_rays.hlsli"), ("sound", "sound_rays.hlsli")] {
         jobs.extend(sources.iter().filter(|(name, _)| traces(name)).map(|(name, from)| Job { name: format!("{name}.{form}"), from, tabled: false, raw: false, exact: false, typed: false, behind }));
     }
     // And all of them once more for a Radeon: exact, with sound rays alone where one traces, and those that trace without rays.
-    jobs.extend(sources.iter().map(|(name, from)| Job { name: format!("{name}.exact"), from, tabled: alone(name), raw: false, exact: true, typed: false, behind: if traces(name) { "sound_rays.hlsli" } else { "" } }));
+    jobs.extend(sources.iter().map(|(name, from)| Job { name: format!("{name}.exact"), from, tabled: alone(name), raw: false, exact: !alone(name) || alone_exact(name), typed: false, behind: if traces(name) { "sound_rays.hlsli" } else { "" } }));
     jobs.extend(sources.iter().filter(|(name, _)| traces(name)).map(|(name, from)| Job { name: format!("{name}.no-rays.exact"), from, tabled: false, raw: false, exact: true, typed: false, behind: "no_rays.hlsli" }));
     // And those that count in the title's buffers of a format, for an Intel card: as they are, with sound rays alone, and without rays.
     let counts = |from: &Path| std::fs::read_to_string(from).expect("a source").contains("#include \"heap_atomics.hlsli\"");
@@ -142,10 +144,15 @@ fn main() {
     // All their code as one file, and where each has its own in it. As it is, not deflated: a program of which most is packed is what
     // an antivirus takes for one that hides something, and one took this for it. The archive of a release packs it anyway.
     let mut all: Vec<u8> = Vec::new();
+    // (The same code once: a program of one form names it three times.)
+    let mut there: std::collections::HashMap<Vec<u8>, String> = std::collections::HashMap::new();
     let mut put = |name: String| {
         let code = std::fs::read(out.join(format!("{name}.dxil"))).expect("a compiled program");
-        all.extend(&code);
-        format!("&all[{}..{}]", all.len() - code.len(), all.len())
+        let place = there.entry(code).or_insert_with_key(|code| {
+            all.extend(code);
+            format!("&all[{}..{}]", all.len() - code.len(), all.len())
+        });
+        place.clone()
     };
     let mut list = String::from("fn ours(all: &'static [u8]) -> Vec<Ours> {\n    vec![\n");
     for (name, _) in &sources {

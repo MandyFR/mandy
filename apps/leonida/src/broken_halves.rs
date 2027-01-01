@@ -21,10 +21,19 @@
 //! first bone, which every skeleton has. Not there: the poses of people and cars, whose skeletons do not shrink and which
 //! ask thousands of times a frame, and one function that counts from the answer to its neighbours.
 //!
+//! Two more places take a number for granted, both seen in games with several players. One finds a bone by its name in one
+//! half and notes something for the bone of the same number in the other: with no such bone there, nothing is noted now (a
+//! number that is there may still be another bone, as before). The other puts the places of all bones into a table on its
+//! stack, as long as the skeleton has bones, and reads it by numbers kept in a list: one that is too large becomes the first
+//! bone's before the table is read.
+//!
+//! The log says who asked, by where in the title, for which number, and how many bones and pieces there are: a person's, a
+//! car's and an object's are asked for in different places.
+//!
 //! On by default: a bone that is there is asked for as before. `LEONIDA_BROKEN_HALVES=0` (or `off`) leaves the title's
 //! code. Nothing is placed unless the code the table names is there.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 
 use leonida_game::hooks::BrokenHalves;
 
@@ -33,8 +42,13 @@ static BONE: AtomicUsize = AtomicUsize::new(0);
 static NAMED: AtomicUsize = AtomicUsize::new(0);
 static PART: AtomicUsize = AtomicUsize::new(0);
 static SKELETON: AtomicUsize = AtomicUsize::new(0);
+static NOTED: AtomicUsize = AtomicUsize::new(0);
+static PLACES: AtomicUsize = AtomicUsize::new(0);
 /// Answers given here.
 static MISSING: AtomicU64 = AtomicU64::new(0);
+/// Where the title is mapped, and how long its code and data are at most: an address in it is told by its offset.
+static BASE: AtomicUsize = AtomicUsize::new(0);
+const TITLE: usize = 0xC00_0000;
 
 /// `(skeleton, number, out) -> the bone's record`; `out` gets a number the title does not use here.
 type Bone = unsafe extern "system" fn(*const u8, i32, *mut u32) -> *const u8;
@@ -42,6 +56,10 @@ type Bone = unsafe extern "system" fn(*const u8, i32, *mut u32) -> *const u8;
 type Named = unsafe extern "system" fn(*const u8, *mut u8, u32) -> u8;
 /// `(part, object, number, kind) -> made`.
 type Part = unsafe extern "system" fn(*mut u8, *const u8, u32, *const u8) -> u8;
+/// `(skeleton, number)`.
+type Noted = unsafe extern "system" fn(*const u8, i32);
+/// `(skeleton, 1, table, who has the list, 0)`.
+type Places = unsafe extern "system" fn(*const u8, usize, *const Table, *mut u8, usize);
 /// `(the object's, its own) -> skeleton`.
 type Skeleton = unsafe extern "system" fn(usize, usize) -> *const u8;
 
@@ -55,6 +73,18 @@ const PIECE_RECORDS_AT: usize = 0x28;
 const OBJECTS_AT: usize = 0x170;
 const OWN_AT: usize = 0x1A0;
 const MOST_PIECES: u32 = 48;
+/// In who has it: how long the list is and where; in one of its entries, which are so long: the bone's number.
+const LIST_LENGTH_AT: usize = 0x154;
+const LIST_AT: usize = 0x158;
+const LISTED: usize = 0x18;
+const LISTED_NUMBER_AT: usize = 0x12;
+
+/// The table for the places of a skeleton's bones, and how many it has room for.
+#[repr(C)]
+struct Table {
+    at: *mut u8,
+    length: u32,
+}
 
 /// A bone's record is 80 bytes, its name 1Ch in it. This one's name is 0, the title's for no bone.
 #[repr(C, align(16))]
@@ -91,12 +121,42 @@ unsafe fn has(skeleton: *const u8, number: i32) -> bool {
     false
 }
 
-fn missing() {
+/// How many pieces and bones a skeleton says it has.
+///
+/// # Safety
+/// As [`has`].
+unsafe fn counts(skeleton: *const u8) -> (u32, i32) {
+    if skeleton.is_null() {
+        return (0, 0);
+    }
+    // SAFETY: by the contract.
+    unsafe { (skeleton.add(PIECES_AT).cast::<u32>().read(), skeleton.add(BONES_AT).cast::<i32>().read()) }
+}
+
+/// The places in the title among `frames`, the nearest first, as offsets.
+fn in_title(frames: &[*mut std::ffi::c_void], base: usize) -> Vec<String> {
+    let offsets = frames.iter().filter_map(|&at| (at as usize).checked_sub(base).filter(|&at| at < TITLE));
+    offsets.map(|at| format!("title+{at:#x}")).collect()
+}
+
+/// Counts an answer given here, and says so at the first, second, fourth, and so on.
+///
+/// # Safety
+/// As [`has`].
+unsafe fn missing(what: &str, skeleton: *const u8, number: i32) {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
     let n = MISSING.fetch_add(1, Ordering::Relaxed) + 1;
     if n.is_power_of_two() {
+        let mut frames = [std::ptr::null_mut(); 12];
+        // SAFETY: fills at most so many return addresses.
+        let there = unsafe { RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) };
+        let asked = in_title(&frames[..usize::from(there)], BASE.load(Ordering::Relaxed));
+        // SAFETY: by the contract.
+        let (pieces, bones) = unsafe { counts(skeleton) };
         tracing::warn!(
             "broken halves: a bone was asked for that is gone since the object broke, which the title dies of at times; \
-             {n} so far (LEONIDA_BROKEN_HALVES)"
+             {n} so far (LEONIDA_BROKEN_HALVES); {what} {number} of {bones} bones in {pieces} pieces, asked at {}",
+            asked.join(" < ")
         );
     }
 }
@@ -111,9 +171,11 @@ unsafe extern "system" fn bone(skeleton: *const u8, number: i32, out: *mut u32) 
         // SAFETY: the title's function, set before the hook was placed; its arguments as the title gave them.
         return unsafe { std::mem::transmute::<usize, Bone>(BONE.load(Ordering::Relaxed))(skeleton, number, out) };
     }
-    missing();
     // SAFETY: by the contract.
-    unsafe { out.write(0) };
+    unsafe {
+        missing("number", skeleton, number);
+        out.write(0);
+    }
     NO_BONE.0.as_ptr()
 }
 
@@ -127,7 +189,7 @@ unsafe extern "system" fn bone_or_first(skeleton: *const u8, number: i32, out: *
         if has(skeleton, number) || !has(skeleton, 0) {
             return bone(skeleton, number, out);
         }
-        missing();
+        missing("number (the first given)", skeleton, number);
         std::mem::transmute::<usize, Bone>(BONE.load(Ordering::Relaxed))(skeleton, 0, out)
     }
 }
@@ -141,9 +203,9 @@ unsafe extern "system" fn named(skeleton: *const u8, out: *mut u8, name: u32) ->
         // SAFETY: as in [`bone`].
         return unsafe { std::mem::transmute::<usize, Named>(NAMED.load(Ordering::Relaxed))(skeleton, out, name) };
     }
-    missing();
     // SAFETY: by the contract: not found, as the title's function says it.
     unsafe {
+        missing("a name in a half without a skeleton, number", skeleton, -1);
         out.write(0);
         out.add(4).write(0);
     }
@@ -163,9 +225,75 @@ unsafe extern "system" fn part(made: *mut u8, object: *const u8, number: u32, ki
         if i32::try_from(number).is_ok_and(|number| has(skeleton, number)) {
             return std::mem::transmute::<usize, Part>(PART.load(Ordering::Relaxed))(made, object, number, kind);
         }
+        missing("a part's number", skeleton, number as i32);
     }
-    missing();
     0
+}
+
+/// In place of what notes something for a bone of the other half: not for one that half does not have.
+///
+/// # Safety
+/// As [`bone`].
+unsafe extern "system" fn noted(skeleton: *const u8, number: i32) {
+    // SAFETY: by the contract; the title's function, set before the hook was placed.
+    unsafe {
+        if has(skeleton, number) {
+            return std::mem::transmute::<usize, Noted>(NOTED.load(Ordering::Relaxed))(skeleton, number);
+        }
+        missing("noted by the other half's number", skeleton, number);
+    }
+}
+
+/// Numbers in the list for which the table has no room become the first bone's. The first of them, if there is one.
+///
+/// The title may write the right number at the same time (a list made anew has its numbers last): only the number that was
+/// read is taken out, so that a right one stays.
+///
+/// # Safety
+/// `of` is null or has such a list, whose entries are there up to its length and are not taken away meanwhile.
+unsafe fn listed_within(of: *mut u8, room: u32) -> Option<u16> {
+    if of.is_null() || room == 0 {
+        return None;
+    }
+    let mut first = None;
+    // SAFETY: by the contract.
+    unsafe {
+        let (length, list) = (of.add(LIST_LENGTH_AT).cast::<u32>().read(), of.add(LIST_AT).cast::<*mut u8>().read());
+        if list.is_null() {
+            return None;
+        }
+        for i in 0..length as usize {
+            let number = AtomicU16::from_ptr(list.add(LISTED * i + LISTED_NUMBER_AT).cast::<u16>());
+            let there = number.load(Ordering::Relaxed);
+            if u32::from(there) >= room {
+                let _ = number.compare_exchange(there, 0, Ordering::Relaxed, Ordering::Relaxed);
+                first.get_or_insert(there);
+            }
+        }
+    }
+    first
+}
+
+/// In place of what fills the table of places: the numbers it is read by next are looked at first, and once more after it, for
+/// the list may have been made anew meanwhile. (Between that and the title's own reading it still may.)
+///
+/// # Safety
+/// As [`bone`]; `table` is the caller's, `of` as in [`listed_within`].
+unsafe extern "system" fn places(skeleton: *const u8, one: usize, table: *const Table, of: *mut u8, none: usize) {
+    // SAFETY: by the contract; the title's function, set before the hook was placed.
+    unsafe {
+        // (The length is asked for before: the title's function has the table for its own.)
+        let room = (*table).length;
+        if room == 0 {
+            // The title's function asks for half a gigabyte of stack for no bones, before it looks at whether there is a list.
+            return missing("listed for a table without places", skeleton, 0);
+        }
+        let before = listed_within(of, room);
+        std::mem::transmute::<usize, Places>(PLACES.load(Ordering::Relaxed))(skeleton, one, table, of, none);
+        if let Some(number) = before.or(listed_within(of, room)) {
+            missing("listed for a table of places, number", skeleton, i32::from(number));
+        }
+    }
 }
 
 /// Places all of them, or changes nothing.
@@ -177,14 +305,19 @@ unsafe fn place(table: &BrokenHalves, base: usize) -> Result<(), String> {
     if [table.bone_code, table.named_code, table.part_code, table.skeleton].iter().any(|f| unsafe { f.entry.read(base + f.rva) }.is_none()) {
         return Err("the title's code is not the one the table names".into());
     }
+    BASE.store(base, Ordering::Relaxed);
     BONE.store(base + table.bone.target, Ordering::Relaxed);
     NAMED.store(base + table.named.target, Ordering::Relaxed);
     PART.store(base + table.part.target, Ordering::Relaxed);
     SKELETON.store(base + table.skeleton.rva, Ordering::Relaxed);
+    NOTED.store(base + table.noted.target, Ordering::Relaxed);
+    PLACES.store(base + table.places.target, Ordering::Relaxed);
     let sites = [
         (table.bone, bone as *const () as usize),
         (table.named, named as *const () as usize),
         (table.part, part as *const () as usize),
+        (table.noted, noted as *const () as usize),
+        (table.places, places as *const () as usize),
     ];
     for (site, hook) in sites {
         // SAFETY: a direct call of this exact image (`call_site` compares it), of the function the hook stands in for; no
@@ -316,6 +449,16 @@ mod tests {
         assert_eq!(name(skeleton.0.as_ptr(), 0), (0, 0));
     }
 
+    /// Only what is in the title is told, by its offset, in the order of the calls.
+    #[test]
+    fn who_asked_is_told_by_its_place_in_the_title() {
+        let base = 0x1_4000_0000;
+        let frames = [0x7FF8_0000_1234usize, base + 0x10, base - 1, base + TITLE, base + 0x131_A8FF].map(|at| at as *mut std::ffi::c_void);
+        assert_eq!(in_title(&frames, base), ["title+0x10", "title+0x131a8ff"]);
+        // SAFETY: none.
+        assert_eq!(unsafe { counts(std::ptr::null()) }, (0, 0));
+    }
+
     /// Like [`title_s`], for what makes a part's: it is asked only for a bone that is there.
     unsafe extern "system" fn makes(_made: *mut u8, _object: *const u8, number: u32, _kind: *const u8) -> u8 {
         assert!(number < 3, "asked for a bone that is gone");
@@ -344,6 +487,90 @@ mod tests {
         assert_eq!([0, 2, 3, 14, u32::MAX].map(|number| made(&object, number)), [1, 1, 0, 0, 0]);
         object.set(OWN_AT, &0usize.to_le_bytes());
         assert_eq!(made(&object, 0), 0, "an object without a skeleton");
+    }
+
+    static NOTES: AtomicU64 = AtomicU64::new(0);
+
+    /// Something is noted for a bone the other half has, and for no other.
+    #[test]
+    fn nothing_is_noted_for_a_bone_the_other_half_lacks() {
+        unsafe extern "system" fn notes(_: *const u8, number: i32) {
+            NOTES.fetch_add(1 << (8 * number), Ordering::Relaxed);
+        }
+        let (first, _kept) = piece(3, 100);
+        let mut skeleton = Room::new();
+        skeleton.set(PIECES_AT, &1u32.to_le_bytes());
+        skeleton.set(PIECE_AT, &(first.0.as_ptr() as usize).to_le_bytes());
+        skeleton.set(PIECE_AT + 8, &0x10usize.to_le_bytes());
+        skeleton.set(BONES_AT, &3i32.to_le_bytes());
+        NOTED.store(notes as *const () as usize, Ordering::Relaxed);
+        for number in [0, 2, 3, 192, -1] {
+            // SAFETY: the skeleton above.
+            unsafe { noted(skeleton.0.as_ptr(), number) };
+        }
+        // SAFETY: none.
+        unsafe { noted(std::ptr::null(), 0) };
+        assert_eq!(NOTES.load(Ordering::Relaxed), 0x01_0001);
+    }
+
+    static FILLED: AtomicU64 = AtomicU64::new(0);
+
+    /// What the table is read by next is within it, a number nobody has set yet (0xFFFF) as well; the title's function gets
+    /// everything as it was given.
+    #[test]
+    fn a_table_of_places_is_read_within_its_length() {
+        unsafe extern "system" fn fills(_: *const u8, one: usize, table: *const Table, of: *mut u8, none: usize) {
+            // SAFETY: the test's. (Another thread of the title's makes the list anew meanwhile.)
+            unsafe {
+                FILLED.store(((one as u64) << 32) | u64::from((*table).length) | (none as u64) << 48, Ordering::Relaxed);
+                let list = of.add(LIST_AT).cast::<*mut u8>().read();
+                assert_eq!(list.add(LISTED * 2 + LISTED_NUMBER_AT).cast::<u16>().read(), 0, "looked at before it");
+                list.add(LISTED + LISTED_NUMBER_AT).cast::<u16>().write(300);
+            }
+        }
+        let list = |numbers: &[u16]| {
+            let mut list = vec![0x77u8; LISTED * numbers.len()];
+            for (entry, number) in list.chunks_mut(LISTED).zip(numbers) {
+                entry[LISTED_NUMBER_AT..LISTED_NUMBER_AT + 2].copy_from_slice(&number.to_le_bytes());
+            }
+            list
+        };
+        let numbers = |list: &[u8]| -> Vec<u16> {
+            list.chunks(LISTED).map(|entry| u16::from_le_bytes([entry[LISTED_NUMBER_AT], entry[LISTED_NUMBER_AT + 1]])).collect()
+        };
+        PLACES.store(fills as *const () as usize, Ordering::Relaxed);
+        let mut four = list(&[0, 6, 7, 0xFFFF, 11]);
+        let mut of = Room::new();
+        // (The last of them is behind the list's end.)
+        of.set(LIST_LENGTH_AT, &4u32.to_le_bytes());
+        of.set(LIST_AT, &(four.as_mut_ptr() as usize).to_le_bytes());
+        let table = Table { at: std::ptr::null_mut(), length: 7 };
+        // SAFETY: the test's list; no skeleton is looked at but for the log.
+        unsafe { places(std::ptr::null(), 1, &table, of.0.as_mut_ptr(), 9) };
+        assert_eq!(numbers(&four), [0, 0, 0, 0, 11], "and after it");
+        assert_eq!(FILLED.load(Ordering::Relaxed), 9 << 48 | 1 << 32 | 7);
+        assert!(four.chunks(LISTED).all(|entry| entry.iter().filter(|b| **b == 0x77).count() == LISTED - 2), "nothing else is written");
+        // With no places at all the title's function is not called: it would end the game.
+        FILLED.store(0, Ordering::Relaxed);
+        // SAFETY: as above.
+        unsafe { places(std::ptr::null(), 1, &Table { at: std::ptr::null_mut(), length: 0 }, of.0.as_mut_ptr(), 9) };
+        assert_eq!(FILLED.load(Ordering::Relaxed), 0);
+        // A number that fits stays.
+        let mut fits = list(&[5, 9, 6]);
+        of.set(LIST_LENGTH_AT, &3u32.to_le_bytes());
+        of.set(LIST_AT, &(fits.as_mut_ptr() as usize).to_le_bytes());
+        // SAFETY: the test's list.
+        assert_eq!(unsafe { listed_within(of.0.as_mut_ptr(), 7) }, Some(9));
+        assert_eq!(numbers(&fits), [5, 0, 6]);
+        // Nobody with a list, a list that is nowhere, and a table without room, whose numbers cannot be made to fit.
+        // SAFETY: as above.
+        unsafe {
+            assert_eq!(listed_within(std::ptr::null_mut(), 7), None);
+            assert_eq!((listed_within(of.0.as_mut_ptr(), 0), listed_within(of.0.as_mut_ptr(), 7)), (None, None));
+            of.set(LIST_AT, &0usize.to_le_bytes());
+            assert_eq!(listed_within(of.0.as_mut_ptr(), 1), None);
+        }
+        assert!(table.at.is_null());
     }
 
     #[test]
@@ -379,6 +606,9 @@ mod tests {
         assert_eq!((site[1].mnemonic(), site[1].memory_displacement64()), (Mnemonic::Mov, 0x1C));
         assert_eq!(decode(t.named.rva, 5)[0].near_branch64(), t.named.target as u64);
         assert_eq!(decode(t.part.rva, 5)[0].near_branch64(), t.part.target as u64);
+        for call in [t.noted, t.places] {
+            assert_eq!(decode(call.rva, 5)[0].near_branch64(), call.target as u64, "title+{:#x}", call.rva);
+        }
         for &rva in t.unsure.iter().chain(t.unsure_or_none) {
             assert_eq!(decode(rva, 5)[0].near_branch64(), t.bone.target as u64, "title+{rva:#x}");
         }

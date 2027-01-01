@@ -1216,7 +1216,7 @@ mod tests {
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
         assert_eq!(scoped.len(), 9);
-        assert_eq!(aux.len(), 15);
+        assert_eq!(aux.len(), 16);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");
@@ -1521,6 +1521,12 @@ mod tests {
             assert_eq!(lds_rule(len, fnv), Some(bytes));
             assert_eq!(lds_rule(len, fnv ^ 1), None);
             assert!(bytes % 512 == 0 && bytes >= 3332 + 4 * 256);
+        }
+        // And the other way: a rule that puts a word of group memory (`ds_write_b32`, `ds_read_b32`) further back than the least of
+        // these headers allocates needs its program's size here, or the group's array is too small for it.
+        let far = |word: &u32| matches!(word >> 16, 0xD834 | 0xD8D8) && word & 0xFFFF >= 1024;
+        for r in CODE.iter().filter(|r| r.words.iter().any(far)) {
+            assert!(lds_rule(r.len, r.fnv).is_some(), "{:016x} of {} bytes, at {:x}", r.fnv, r.len, r.from);
         }
     }
 

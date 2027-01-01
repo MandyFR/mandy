@@ -449,8 +449,8 @@ pub(super) fn moved_out(strayed: u64) -> String {
     if strayed < super::strayed::WORTH_A_WORD { String::new() } else { format!(" ({} MiB of the card's moved out by Windows)", strayed >> 20) }
 }
 
-/// What this process has of one kind of memory, and what Windows gives it.
-fn memory_of(kind: DXGI_MEMORY_SEGMENT_GROUP) -> Option<[u64; 2]> {
+/// The card as Windows' list has it.
+fn adapter() -> Option<&'static IDXGIAdapter3> {
     static ADAPTER: OnceLock<Option<IDXGIAdapter3>> = OnceLock::new();
     let device = &get()?.device;
     // SAFETY: plain creations and questions.
@@ -458,9 +458,31 @@ fn memory_of(kind: DXGI_MEMORY_SEGMENT_GROUP) -> Option<[u64; 2]> {
         let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
         factory.EnumAdapterByLuid(device.GetAdapterLuid()).ok()
     });
+    adapter.as_ref()
+}
+
+fn asked_of(kind: DXGI_MEMORY_SEGMENT_GROUP) -> Option<DXGI_QUERY_VIDEO_MEMORY_INFO> {
     let mut said = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-    // SAFETY: as above.
-    unsafe { adapter.as_ref()?.QueryVideoMemoryInfo(0, kind, &mut said) }.ok()?;
+    // SAFETY: a plain question.
+    unsafe { adapter()?.QueryVideoMemoryInfo(0, kind, &mut said) }.ok()?;
+    Some(said)
+}
+
+/// The budget of the card's own memory, what Windows would reserve of it for this process, and what it holds for it already.
+pub(super) fn reservable() -> Option<[u64; 3]> {
+    asked_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL).map(|said| [said.Budget, said.AvailableForReservation, said.CurrentReservation])
+}
+
+/// So much of it is this process's ([`super::reserve`]).
+pub(super) fn reserve(bytes: u64) -> Result<(), String> {
+    let adapter = adapter().ok_or("no card")?;
+    // SAFETY: a live adapter, its one node.
+    unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, bytes) }.map_err(|e| e.to_string())
+}
+
+/// What this process has of one kind of memory, and what Windows gives it.
+fn memory_of(kind: DXGI_MEMORY_SEGMENT_GROUP) -> Option<[u64; 2]> {
+    let said = asked_of(kind)?;
     let room = if kind == DXGI_MEMORY_SEGMENT_GROUP_LOCAL { pretended(said.Budget) } else { said.Budget };
     Some([said.CurrentUsage, room])
 }

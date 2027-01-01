@@ -17,6 +17,7 @@ use std::io::Read;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{CloseHandle, FILETIME};
@@ -42,6 +43,29 @@ pub(super) fn with_its_own(device: &ID3D12Device) -> &'static str {
     match device.cast::<ID3D12Device9>().and_then(|d| unsafe { d.ShaderCacheControl(kinds, D3D12_SHADER_CACHE_CONTROL_FLAG_ENABLE) }) {
         Ok(()) => "is switched on",
         Err(_) => "stays on",
+    }
+}
+
+/// The bytes of [`thread`]'s stack, where `LEONIDA_WORKER_STACK_MB` says this. None: as many as Rust gives any thread.
+fn stack_of(said: Option<&str>) -> Option<usize> {
+    match said.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(0) => None,
+        Some(mib) => Some(mib.min(1024) << 20),
+        None => Some(64 << 20),
+    }
+}
+
+/// A thread of ours that pipelines are made on. The driver compiles on the stack of whoever asks it to, and the 2 MiB Rust gives a thread can be too few:
+/// NVIDIA's compiler was seen to go over them on an RTX 5080 (`0xc00000fd` in nvgpucomp64.dll), others report, and then refused all it was given. Of a
+/// larger one Windows only sets the addresses aside; memory goes to what is used of it. (origin: NOTICE.md) The usual engine's variable, with its meaning:
+/// `LEONIDA_WORKER_STACK_MB=<n>`, `0`: Rust's own.
+pub(super) fn thread() -> std::thread::Builder {
+    static STACK: OnceLock<Option<usize>> = OnceLock::new();
+    let stack = *STACK.get_or_init(|| stack_of(std::env::var("LEONIDA_WORKER_STACK_MB").ok().as_deref()));
+    let thread = std::thread::Builder::new();
+    match stack {
+        Some(bytes) => thread.stack_size(bytes),
+        None => thread,
     }
 }
 
@@ -531,6 +555,19 @@ fn forget_in(local: &Path, names: &[String]) -> u64 {
 mod tests {
     use super::*;
     use crate::render::testgpu::Gpu;
+
+    #[test]
+    fn a_thread_that_makes_pipelines_has_a_large_stack() {
+        assert_eq!([None, Some("much"), Some("0"), Some(" 8 "), Some("4096")].map(stack_of), [Some(64 << 20), Some(64 << 20), None, Some(8 << 20), Some(1 << 30)]);
+        let room = || {
+            let (mut low, mut high) = (0, 0);
+            // SAFETY: a plain question about this thread, with two numbers for the answer.
+            unsafe { windows::Win32::System::Threading::GetCurrentThreadStackLimits(&mut low, &mut high) };
+            high - low
+        };
+        let has = thread().spawn(room).unwrap().join().unwrap();
+        assert!(has >= 64 << 20, "{has:#x}");
+    }
 
     #[test]
     fn what_the_driver_kept_for_one_program_goes_and_nothing_else() {

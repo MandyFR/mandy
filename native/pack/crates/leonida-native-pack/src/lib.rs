@@ -426,6 +426,16 @@ const LAMPS: u64 = 0x48e7_4d16_cbfa_45e3;
 /// The concrete of the bridges, which reads its normal maps through the twin of a sampler since number 7 (`by_hash/code.rs`).
 const CONCRETE: u64 = 0xd4f7_cbbb_f181_e452;
 
+/// The march through the volumetric fog for fifteen of its 32 kinds of tile, which is ours on NVIDIA's cards since number 7 (one source,
+/// `shaders/replace/fog_tiles.hlsli`, `alone` in the `.tabled` files). The other cards' are as they were,
+/// and are made anew there all the same: [`CHANGED`] goes by the program, for every card.
+/// (`LEONIDA_NATIVE_SHADER_FOG_BURSTS=0` has the translations on NVIDIA's again.)
+const FOG_TILES: [u64; 15] = [
+    0xc7fe_ccae_4e01_e454, 0xbc6c_a78d_5425_c179, 0x8bbc_bda6_008e_aa37, 0x915e_d81e_a580_a276, 0x2862_e80a_e0bf_bd1f,
+    0xdf3a_ef23_e6df_0b24, 0x90f6_6a7c_e8cd_6085, 0x84ea_fa50_504b_c9ef, 0x8a7b_6807_6089_f7a8, 0x776d_835d_a5ff_a646,
+    0x87df_9971_1607_dd60, 0x85f8_e9ab_a7fd_e2a6, 0xdb18_772f_ff8e_2c62, 0x481d_8caa_494c_661c, 0xa764_02b7_1586_13cf,
+];
+
 /// The programs the converter makes otherwise with each number of the pack, the oldest first (`PACK_IS` of `apps/game/src/play.rs`, where each number says
 /// why). A pack of an earlier number has all others as they are now, and the next one takes them from it ([`Before`]): so a number may stand here only if
 /// a whole pack was held against the one before it, and nothing else had changed. `|_| true` for one that changes them all, or where nobody looked.
@@ -443,7 +453,8 @@ const CHANGED: &[(u32, fn(u64) -> bool)] = &[
     }),
     // (On NVIDIA's cards those that work out places in the heap of views, too: told from the program, [`names_views`].)
     // (And ours that says which pixels get a ray of the reflections: ours are put into every new pack as this version has them.)
-    (7, |h| h == CONCRETE || h == LAMPS || GATHERED.contains(&h) || emit::loads_moved(h)),
+    // (And on NVIDIA's cards the pixel programs that ask a quad for a texture's level: told from the program, [`read_at_the_quads_level_now`].)
+    (7, |h| h == CONCRETE || h == LAMPS || FOG_TILES.contains(&h) || GATHERED.contains(&h) || emit::loads_moved(h)),
 ];
 
 /// Whether what changed since number `since` is known: every number behind it is in [`CHANGED`], and it is none of a later version.
@@ -471,10 +482,11 @@ fn anew_on(card: Card, since: u32) -> bool {
 
 /// [`anew`] of the programs that are another on some cards alone, on the card that [`set_card`] said. With number 6 one that counts rays adds for a whole
 /// wave on Intel's cards, and 22 ask for waves of 64 lanes on those of the kind `amd-64-later`; with number 7 on NVIDIA's cards 318 that rays call end their
-/// places in the heap of views (these stand in a table; all others that do are told by [`names_views`]), and 337 ask for no
-/// barycentrics on a card that has none. (Asked behind every pack: [`Before::has`].)
+/// places in the heap of views (these stand in a table; all others that do are told by [`names_views`]), and 25 behind the reflections keep the console's
+/// rule for endless light; and 337 ask for no barycentrics on a card that has none. (Asked behind every pack: [`Before::has`].)
 fn anew_on_this_card(hash: u64, since: u32) -> bool {
-    since < 6 && (emit::joins_additions(hash) || emit::whole_waves(hash)) || since < 7 && (emit::lean() && emit::called_by_hits(hash) || emit::made_without_barycentrics(hash))
+    since < 6 && (emit::joins_additions(hash) || emit::whole_waves(hash))
+        || since < 7 && (emit::lean() && (emit::called_by_hits(hash) || emit::leaves_endless_light_out(hash)) || emit::made_without_barycentrics(hash))
 }
 
 /// Why who has a pack of an earlier number gets a program as it is made now ([`is_made_anew`]).
@@ -866,6 +878,23 @@ fn names_views(containers: &[(u64, &[u8])], threads: usize) -> std::io::Result<H
     Ok(found.into_inner().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// The pixel programs of `containers` that may read a texture behind a branch otherwise on this card since number 7 of the pack
+/// ([`emit::layer_gradients`]). Which ones do only their translation says, so all that ask a quad for a level are made again; the others among them come
+/// out as they were.
+fn read_at_the_quads_level_now(containers: &[(u64, &[u8])], threads: usize) -> std::io::Result<HashSet<u64>> {
+    let found = Mutex::new(HashSet::new());
+    if emit::layer_gradients() {
+        let look = |n: usize| {
+            let (hash, container) = containers[n];
+            if guarded(|| Ok::<_, String>(emit::layer_gradients_may_change(container))).unwrap_or(true) {
+                found.lock().unwrap_or_else(|e| e.into_inner()).insert(hash);
+            }
+        };
+        each(containers.len(), threads, &look, &|_| ())?;
+    }
+    Ok(found.into_inner().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// The mesh programs of `containers`: 984 of the title's 8,765 have constants whose rows the driver does not know since number 6 of the pack
 /// ([`unknown_rows`]). Which ones only their translation says, so all are made again; the others come out as they were.
 fn meshes(containers: &[(u64, &[u8])], threads: usize) -> std::io::Result<HashSet<u64>> {
@@ -1181,12 +1210,15 @@ pub fn make<C: AsRef<[u8]> + Sync>(
         HashSet::new()
     };
     // (What a kind of Radeon has otherwise since packs of number 4, NVIDIA's and Intel's cards since number 6, and NVIDIA's again since number 7, is told
-    // from the program, not its hash alone.)
+    // from the program, not its hash alone. One for NVIDIA's cards has a line in `general_mends.rs` too, for the renderer's shorter programs, which it does
+    // not reach.)
     let mut anew_here = HashSet::new();
     let of = |e: std::io::Error| format!("{}: {e}", out.display());
     if card.nvidia && before.as_ref().is_some_and(|before| before.since < 7) {
+        set_card(card);
         let containers: Vec<(u64, &[u8])> = containers.iter().map(|c| (c.0, c.1.as_ref())).collect();
         anew_here.extend(names_views(&containers, threads).map_err(of)?);
+        anew_here.extend(read_at_the_quads_level_now(&containers, threads).map_err(of)?);
     }
     if let Some(before) = before.as_ref().filter(|before| before.since < 6) {
         set_card(card);
@@ -1713,6 +1745,7 @@ mod tests {
         assert!(SHORT_PLACES.into_iter().all(|h| anew(h, 5) && !anew(h, 6)));
         assert!(LIGHTS.into_iter().all(|h| anew(h, 5) && !anew(h, 6) && ours::has_for(h, true, true)));
         assert!(GATHERED.into_iter().chain([CONCRETE]).all(|h| anew(h, 6) && !anew(h, 7)));
+        assert!(FOG_TILES.into_iter().all(|h| anew(h, 6) && !anew(h, 7) && ours::has_for(h, true, false) && !ours::has_for(h, false, false)));
     }
 
     /// The converter's two lists of programs that ask whether a ray was traced, and what is said of them here: the same programs.

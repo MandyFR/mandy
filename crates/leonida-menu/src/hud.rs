@@ -296,6 +296,8 @@ pub enum Limit {
     Processor,
     /// The title's own frame-rate cap.
     Cap,
+    /// Nobody can say: how busy the card is, is not measured on this one.
+    NotMeasured,
 }
 
 impl Limit {
@@ -304,6 +306,7 @@ impl Limit {
             Limit::Card => "f3.limit.card",
             Limit::Processor => "f3.limit.processor",
             Limit::Cap => "f3.limit.cap",
+            Limit::NotMeasured => "f3.limit.not_measured",
         }
     }
 }
@@ -1452,6 +1455,7 @@ mod tests {
             PanelData { fps: 119.0, limit: Some(Limit::Processor), making: making(Up::Own, FgRun::Smooth, None), ..full() },
             PanelData { per: 1, limit: Some(Limit::Cap), ray_tracing: false, preset: "PS5 Pro", ..full() },
             PanelData { fps: 119.0, limit: None, shaders_left: 1234, ..full() },
+            PanelData { limit: Some(Limit::NotMeasured), card: None, ..full() },
             PanelData {
                 fps: 8.0,
                 processor: Some(1.0),

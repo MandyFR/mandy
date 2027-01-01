@@ -2083,7 +2083,8 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // recorded otherwise ([`tracking`]).
     let title = report_title_memory();
     let own = title.then(title_used).flatten();
-    let process = counters.PagefileUsage;
+    // (Not what is only held for the title: it is told what is used.)
+    let process = leonida_gpu::page_file::used(counters.PagefileUsage as u64) as usize;
     let stats = WorkingSet {
         title_limit: title_limit_bytes(gpu_optimal, standard, TRANSFERRED.load(Ordering::Relaxed)),
         title_used: told(own, process, title),

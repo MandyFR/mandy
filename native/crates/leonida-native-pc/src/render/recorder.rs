@@ -539,6 +539,7 @@ impl Renderer {
     /// The engine ended a frame. What is given back by the number of frames goes on if it counts ([`super::ends`]).
     pub(crate) fn frame(&self) {
         super::card::look();
+        super::reserve::look();
         rr::frame();
         // (Whether it counts or not. A card that is lost before two more frames end does not come here: `hits::told` is for its report.)
         self.hits.frame();

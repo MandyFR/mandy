@@ -145,6 +145,7 @@ pub(crate) mod rays;
 pub(crate) mod read_back;
 pub(crate) mod recorder;
 mod rectangles;
+mod reserve;
 pub(crate) mod reflex;
 pub(crate) mod records;
 pub(crate) mod renewed;
@@ -350,6 +351,11 @@ pub(crate) fn finds_with_rays() -> bool {
 /// How busy the card is, in percent, by its driver's word and by the time of our own lists ([`work`]).
 pub(crate) fn card_busy() -> Option<f32> {
     work::busier(driver_profile::busy(), work::share())
+}
+
+/// Whether anybody measures that. (On Intel's cards nobody does by itself: [`clock::may_be_taken`].)
+pub(crate) fn card_is_measured() -> bool {
+    clock::may_be_taken()
 }
 
 /// Where so many bytes of the game's files go that somebody wants at this address.

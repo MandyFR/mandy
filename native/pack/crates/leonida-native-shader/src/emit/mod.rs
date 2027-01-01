@@ -363,6 +363,12 @@ pub(crate) fn class_cone() -> bool {
 
 static LEAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: what [`set_lean`] was told.
+    pub(crate) static TEST_LEAN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// For the programs of the native renderer's pack, in this process: [`class_cone`] unless the environment says otherwise, and the
 /// bounds of a raw view's reads shared (`bitcode::opt::more`, `share_address_bounds`): for a host whose raw views begin less than 2 GiB
 /// early, short addresses in a table's word among them (the native renderer's end at 2 GiB). The programs of an earlier port's own renderer stay as
@@ -372,6 +378,10 @@ pub fn set_lean(on: bool) {
 }
 
 pub fn lean() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LEAN.get() {
+        return on && !PLAIN.get();
+    }
     LEAN.load(std::sync::atomic::Ordering::Relaxed) && !PLAIN.get()
 }
 
@@ -667,6 +677,39 @@ pub fn called_by_hits(hash: u64) -> bool {
     by_hash::BY_HITS.binary_search(&hash).is_ok()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// [`layer_gradients`] on this thread, whatever the card and the environment say (tests).
+    pub(crate) static TEST_LAYER_GRADIENTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LEONIDA_NATIVE_LAYER_GRADIENTS` (on; `0` off, [`on_by_default`]): on an NVIDIA card a pixel program's texture read behind a branch that only some
+/// pixels of a quad take is one at the level the whole quad asks for (`bitcode/opt/quad_gradients.rs`). Such a card reads the finest level there, and
+/// the layers of a road glitter at night along every edge of such a branch. For the pack's programs ([`lean`]). In [`crate::SWITCHES`].
+pub fn layer_gradients() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LAYER_GRADIENTS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    host_nvidia() && lean() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_LAYER_GRADIENTS").ok().as_deref()))
+}
+
+/// Whether [`layer_gradients`] may make another program of `container`: whether it is a pixel program that reads a texture without saying at which
+/// level. Most of those come out as they were. (Code that does not decode may have such a read.)
+pub fn layer_gradients_may_change(container: &[u8]) -> bool {
+    let programs = Container::parse(container).ok().and_then(|c| crate::native_programs(c.part(FourCC::DXIL)?.data).ok());
+    let asks = |i: &crate::gfx10::Instruction| i.name().is_some_and(takes_the_quads_level);
+    programs.is_some_and(|all| {
+        all.iter().filter(|p| p.stage == HwStage::Ps).any(|p| crate::gfx10::decode(&p.patched_code()).map_or(true, |code| code.iter().any(asks)))
+    })
+}
+
+/// Whether the texture unit takes the level of a read by the instruction `name` from the quad: not of one with a level or changes of its own.
+fn takes_the_quads_level(name: &str) -> bool {
+    name.strip_prefix("image_sample").is_some_and(|how| !how.split('_').any(|part| matches!(part, "l" | "lz" | "d" | "cd")))
+}
+
 /// `LEONIDA_NATIVE_SHADER_BYTES_APART` (on; `0` off, [`on_by_default`]): on an Intel card a `v_perm_b32` that puts bytes together from more than one
 /// distance, a swap of a word's bytes among them, takes each by itself (`lower/perm.rs`, `bytes_apart`). Intel's compiler knows a byte swap in the
 /// shifts and masks of the whole word, and made a wrong one of it on the B series, the low byte twice. In [`crate::SWITCHES`]. (Origin: NOTICE.md.)
@@ -767,6 +810,14 @@ pub fn fog_translated() -> bool {
     radeon() == Some(Radeon::Later) && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_FOG_TRANSLATED").ok().as_deref()))
 }
 
+/// `LEONIDA_NATIVE_SHADER_FOG_BURSTS` (on; `0` off, [`on_by_default`]): on NVIDIA's cards ([`set_lean`]) the march through the fog is ours for fifteen of
+/// its 32 kinds of tile (`FOG_TILES` in the pack's `lib.rs`), which asks for what a step reads in a few bursts; off, it is the translation there too,
+/// as on every other card. In [`crate::SWITCHES`].
+pub fn fog_bursts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    lean() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_FOG_BURSTS").ok().as_deref()))
+}
+
 /// `LEONIDA_NATIVE_SHADER_SUN_TRANSLATED` (on; `0` off, [`on_by_default`]): on every AMD card the program of the sun's shadows from its maps is the
 /// translation in place of ours (`TRANSLATED_AMD` in the pack's `ours.rs`). In [`crate::SWITCHES`].
 pub fn sun_translated() -> bool {
@@ -781,6 +832,52 @@ pub fn fog_exact() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     radeon() == Some(Radeon::Later) && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_FOG_EXACT").ok().as_deref()))
 }
+
+/// `LEONIDA_NATIVE_SHADER_ENDLESS_LIGHT` (on; `0` off, [`on_by_default`]): on NVIDIA's cards, whose programs alone are cleaned up whole ([`lean`]), a legacy
+/// product of the program at hand keeps its rule beside every factor that is not seen to be finite, a value read from a picture among them, if it is one of
+/// [`ENDLESS_LIGHT_PROGRAMS`]; and it is written without the `fast` flag, as is all that its factors are made of: by that flag the driver could take the rule out again
+/// (`bitcode/fastfp.rs`, `keep_products_whole`). In [`crate::SWITCHES`].
+pub(crate) fn whole_products() -> bool {
+    has_whole_products(by_hash::current_hash())
+}
+
+/// [`whole_products`] of program `hash`, on the card programs are made for.
+pub fn has_whole_products(hash: u64) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let asked = || *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_ENDLESS_LIGHT").ok().as_deref()));
+    lean() && leaves_endless_light_out(hash) && asked()
+}
+
+/// Whether program `hash` is one of [`ENDLESS_LIGHT_PROGRAMS`].
+pub fn leaves_endless_light_out(hash: u64) -> bool {
+    ENDLESS_LIGHT_PROGRAMS.contains(&hash)
+}
+
+/// Those programs. (For the test of who gets them anew.)
+pub fn leave_endless_light_out() -> impl Iterator<Item = u64> {
+    ENDLESS_LIGHT_PROGRAMS.into_iter()
+}
+
+/// Programs behind the traced reflections that blend the rays of a pixel's neighbours and of the frames before. Each weighs a ray's light by
+/// `1 / (1 + s * its brightness)`: where the light is endless the weight is nought, and as on the console nought times anything is nought, the ray is left
+/// out. The clean-up of NVIDIA's cards took what a picture holds for finite and asked for nought at the light alone, so nought times an endless light was
+/// no number, and went on over the neighbours and the frames.
+///
+/// Told by their code: in the packs before number 7 each has such a weight with the rule at the light's side alone, and a way from there to a picture it
+/// writes. That a picture holds endless light there in play is known where Ray Reconstruction gathers the rays (`shaders/rr_energy.hlsl` of the renderer), and
+/// not shown elsewhere. Other programs have such weights too; these alone were held against what they were.
+///
+/// Two of them add such a light up once more by products without the rule, on the console too. In `ca51795af843817e` the test behind that sum is false for no
+/// number, so the point keeps its own light, weighed with the rule: a point endless in every colour gives nought, one endless in a single colour no number
+/// (read in the title's own code; only where it stores the light plainly, for its other way makes nought of no number anyhow). In `9a33a94e28209a2f` it is
+/// two products of 280.
+const ENDLESS_LIGHT_PROGRAMS: [u64; 25] = [
+    0x0687_86c4_b7e0_4851, 0x0ffd_3b91_1e35_e7d0, 0x1069_ceb5_74bc_92ca, 0x2d16_a9b3_0ad8_b6bb, 0x3499_2f2b_65a7_89a5,
+    0x3c9d_23fa_83d6_3d43, 0x4031_c6c0_5fa7_ec48, 0x441c_0b39_40dd_fa2d, 0x5bd8_c98d_531f_1ffb, 0x6338_1c32_50b2_87fa,
+    0x6547_aeee_f562_cc81, 0x70b2_05a9_bd63_b9f0, 0x7188_3e40_620a_567a, 0x7805_46be_ec57_8f2c, 0x81c5_35cf_85fd_9fd5,
+    0x9a33_a94e_2820_9a2f, 0xa1e3_9804_6e06_4c21, 0xb1ef_93ea_4cf2_4e66, 0xc2e7_9432_ea3a_a5fe, 0xc6e2_5bcb_f786_246b,
+    0xca51_795a_f843_817e, 0xcdaa_46da_629c_a631, 0xdce0_85c0_7b94_14b6, 0xefa0_8e9c_39dd_660b, 0xff6f_df23_ce0b_9048,
+];
 
 /// `LEONIDA_NATIVE_SHADER_LIGHT_APART` (on; `0` off, [`on_by_default`]): on an RX 6000 card the light around, too, says of its places in the heap that
 /// they differ between the lanes (`shader.rs`, `LIGHT_AROUND`). In [`crate::SWITCHES`].

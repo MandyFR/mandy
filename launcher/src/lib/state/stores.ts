@@ -33,6 +33,7 @@ import { SelfInstallStore } from './selfInstall.svelte'
 import { SessionClock } from './session.svelte'
 import { SettingsStore } from './settings.svelte'
 import { SetupStore } from './setup.svelte'
+import { TexturesStore } from './textures.svelte'
 import { UiScale } from './uiscale.svelte'
 import { UpdateStore } from './update.svelte'
 import { messageOf } from '../util'
@@ -42,6 +43,8 @@ export interface Stores {
   settings: SettingsStore
   /** Which engine PLAY starts. */
   engine: EngineStore
+  /** The game's textures made ready ahead, for the native one. */
+  textures: TexturesStore
   setup: SetupStore
   /** The first steps, on PLAY. */
   firstSteps: FirstSteps
@@ -144,6 +147,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
 
   const prepare = new PrepareStore({ commands, config })
   const engine = new EngineStore({ commands, settings })
+  const textures = new TexturesStore({ commands, events, settings })
   const setup: SetupStore = new SetupStore({
     commands,
     events,
@@ -200,6 +204,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
       void prepare.refresh()
       void stats.refresh()
       void engine.refresh()
+      void textures.refresh()
       void setup.refresh()
       void saves.readCurrent()
       // The game's own menu can change settings.ini while it runs.
@@ -298,6 +303,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     run,
     settings,
     engine,
+    textures,
     setup,
     firstSteps,
     gamefiles: new GameFilesStore({ commands, events, config }),

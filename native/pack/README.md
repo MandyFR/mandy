@@ -91,6 +91,7 @@ What `bindings.rs` of `crates/leonida-native-pack` bridges:
    (`LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS=0`: as they are for the others).
    On AMD's cards the program of the sun's shadows from its maps is the translation too (`LEONIDA_NATIVE_SHADER_SUN_TRANSLATED=0`: ours).
    In `amd-64-later` one program of the fog is the translation in place of ours (`LEONIDA_NATIVE_SHADER_FOG_TRANSLATED=0`: ours).
+   For NVIDIA's cards alone the march through the fog is ours for fifteen of its 32 kinds of tile (`LEONIDA_NATIVE_SHADER_FOG_BURSTS=0`: the translations).
    Of the 28 that count in the game's buffers of a format 21 did so by raw atomics; for Intel's cards under Windows each is compiled with `TYPED_COUNTS`
    too, which counts through the typed view (`heap_atomics.hlsli`): with every ray, with sound rays alone and without rays
    (`LEONIDA_NATIVE_SHADER_TYPED_COUNTS=0`: as they are for the others, and the translations too).
@@ -196,6 +197,14 @@ the same 32 programs, stays as it is: with exact floats RX 9000 cards are said t
 There 22 compute programs, whose lanes never meet, ask for waves of 64 lanes since version 6 (`WHOLE_WAVE_PROGRAMS` of `emit/mod.rs`;
 `LEONIDA_NATIVE_SHADER_WHOLE_WAVES=0`: as before), as in the classic renderer.
 
+On NVIDIA's cards 25 programs behind the traced reflections keep the console's rule that 0 times anything is 0 whole since version 7
+(`emit::whole_products`; `LEONIDA_NATIVE_SHADER_ENDLESS_LIGHT=0`: as every other program). They weigh a ray's light by `1 / (1 + s * its brightness)`. For
+endless light that is 0, and on the console the ray is left out. The clean-up of these cards' programs takes what a picture holds for finite and kept the
+rule at the light alone, so such a ray gave no number, which these programs then blend over neighbours and frames. They are 14 % longer in all. Six of
+them ran in four places on an RTX 3090; by what they cost there that is 0.049 ms of a frame in the rain, a sum over the lengths. What the driver loses
+beside it is not measured: nothing that such a product is made of has the `fast` flag any more, and 5,214 of the 5,774 operations that had it are without
+it now. Where the weight meets the light directly the programs of other cards have the whole rule; all of theirs are as they were.
+
 Which kind a card is goes by its number (`leonida_native_pack::is_rdna2`, and `Radeon::of` in the renderer's `card.rs`). NVIDIA's programs are the same as before, byte for byte.
 
 **RX 7000 cards (`amd-64-rdna3`)** have the programs of the later ones, but for six pixel programs that ask once, as they begin, whether a lane is a helper, and
@@ -294,6 +303,27 @@ in width. A light missing from a tile it reaches is a dark triangle there. The e
 
 **What a new version costs.** `make` takes the pack of the version before (`--before`), and only what has changed is converted. Version 4 of the last
 release was for NVIDIA's cards alone; the next one (5 there, 4 elsewhere) changes some sixty programs for everybody.
+
+## The level of a texture behind a branch (NVIDIA, version 7)
+
+A read that names no level takes it from how its coordinates change across the four pixels of a quad. The console's texture unit has the coordinates of all
+four from their registers, whichever of them took the branch. An NVIDIA card has the changes only where all four are at the read; else they are nought, and
+it reads the finest level: the layers of a road glitter as white grain under headlights at night, along every edge of such a branch.
+
+So a pixel program for NVIDIA's cards reads there by gradients (`leonida-native-shader`, `emit/bitcode/opt/quad_gradients.rs`). Where the card has changes of
+its own they are used, and nothing moves. Where it has none they come from the nearest block above that the whole quad runs. A read whose coordinates come
+from no such change stays as it is. `LEONIDA_NATIVE_LAYER_GRADIENTS=0` leaves all of them to the card. The programs for every other card are the same byte for
+byte.
+
+Behind a pack of number 6 or before every pixel program that asks a quad for a level is made again, for only the translation says which ones change.
+
+On NVIDIA's cards the renderer has a shorter program of its own in the place of some of the pack's (`leonida-native-pc`, `src/render/shorter/list.rs`), and no mend
+made here reaches those. Of the three this one changes, `3711fdad456538a1` had the fault in its short text as well and reads by gradients there now.
+`c9443dc523f51e29` did so from the start, but by `ddx_coarse` above its branches: that is the same number, but the card's compiler may work it out where it is
+used, and behind the branch it is nought again. Both read what their neighbours have now, as the pack's own do. `e819d0b31c213166` has its read behind a branch
+that all four pixels of a quad take together, for they ask their neighbours first. So that the next mend is not forgotten there, those that are made in whatever
+program has the fault stand in `general_mends.rs`, and a test of the renderer's asks each of the shorter programs for a word about each of them. Where a program
+gives a reason in the place of its name for it, the reason is the word of whoever read the source: the test sees only that one is needed.
 
 ## The clean-up on AMD's cards
 
