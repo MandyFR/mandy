@@ -73,9 +73,35 @@ pub fn on_github(repository: &str) -> bool {
     host(repository) == Some(GITHUB)
 }
 
-/// Whether an address of Mandy is on one of the hosts of `gone`, which are no longer Mandy's: that host, or one under it.
+/// What of `gone` says that something is no longer Mandy's: the name of a host (`forge.example`), which takes the whole site,
+/// or the address of an account or a repository there (`https://forge.example/team`), which takes that alone.
+#[allow(dead_code)]
+pub fn can_be_gone(of: &str) -> bool {
+    let name = host(&format!("https://{of}/")) == Some(of);
+    name || host(of).is_some_and(|host| of.trim_end_matches('/').len() > "https://".len() + host.len())
+}
+
+/// Whether `address` is at `link`, an account or a repository, or under it. One of GitHub is the same under its other names, one
+/// of a forge in its API.
+fn is_under(address: &str, link: &str) -> bool {
+    let (address, link) = (address.to_ascii_lowercase(), link.trim_end_matches('/').to_ascii_lowercase());
+    let at = |start: &str| address.strip_prefix(start).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '@']));
+    let Some(path) = link.strip_prefix("https://github.com/") else {
+        let of_api = link.strip_prefix("https://").and_then(|link| link.split_once('/')).map(|(host, path)| format!("https://{host}/api/v1/repos/{path}"));
+        return at(&link) || of_api.is_some_and(|link| at(&link));
+    };
+    let (team, repository) = path.split_once('/').unwrap_or((path, ""));
+    let same = ["https://github.com", "https://raw.githubusercontent.com", "https://api.github.com/repos", "https://cdn.jsdelivr.net/gh"];
+    same.iter().any(|start| at(&format!("{start}/{path}"))) || at(format!("https://{team}.github.io/{repository}").trim_end_matches('/'))
+}
+
+/// Whether an address of Mandy is on one of the hosts of `gone`, which are no longer Mandy's: that host, or one under it; or at
+/// one of its links ([`can_be_gone`]).
 #[allow(dead_code)] // `build.rs` has no use for it.
 pub fn is_gone(address: &str, gone: &[String]) -> bool {
+    if gone.iter().any(|of| of.starts_with("https://") && is_under(address, of)) {
+        return true;
+    }
     let name = address.strip_prefix("https://").and_then(|rest| rest.split('/').next()).unwrap_or(address);
     let under = |of: &str| name == of || name.strip_suffix(of).is_some_and(|start| start.ends_with('.'));
     gone.iter().any(|of| under(of) || of == GITHUB && OF_GITHUB.iter().any(|copy| under(copy)))

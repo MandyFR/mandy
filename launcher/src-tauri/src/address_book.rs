@@ -96,6 +96,10 @@ pub(crate) struct Book {
     /// The hosts that are no longer Mandy's: a name takes all that is under it, `github.com` Mandy's page there.
     #[serde(default)]
     gone: Vec<String>,
+    /// The same for a launcher from 2.2.8 on, which goes by this one where it is there: an account or a repository lost is
+    /// not the whole site ([`place::can_be_gone`]). The launchers before refuse a book whose `gone` has an address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gone_links: Option<Vec<String>>,
     /// The SHA-256 of the team's message of now, as its text is (`message.rs`): a launcher that has a key shows no other.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     message: Option<String>,
@@ -117,9 +121,11 @@ impl Book {
         ensure!(book.books.iter().all(folder), "one of its books is not the address of a folder");
         let file = |address: &String| host(address).is_some() && !address.ends_with('/');
         ensure!(book.files.iter().all(file), "one of its files is not the address of a file");
+        if let Some(links) = book.gone_links.take() {
+            book.gone = links;
+        }
         ensure!(book.gone.len() <= MAX_GONE, "it has {} hosts gone", book.gone.len());
-        let name = |name: &String| host(&format!("https://{name}/")) == Some(name);
-        ensure!(book.gone.iter().all(name), "one of its hosts gone is not the name of a host");
+        ensure!(book.gone.iter().all(|of| place::can_be_gone(of)), "one of its hosts gone is neither the name of a host nor an address there");
         ensure!(!book.hosts.iter().all(|address| place::is_gone(address, &book.gone)), "all its hosts are gone");
         // Said in any order, it is the same.
         book.gone.sort();
@@ -450,7 +456,9 @@ fn current_of(keys: &[&str], base: &Path, more: &[Spot], log: Log<'_>, fetch: &(
     let known = settle(kept, now, signed.map(|(_, seal)| seal), stats::now());
     if known.fresh {
         if !known.gone().is_empty() {
-            log(&format!("Where Mandy is: no longer at {}", known.gone().join(", ")));
+            // (Of an account its site alone: whose it was is not for a log.)
+            let gone: Vec<String> = known.gone().iter().map(|of| host(of).map_or_else(|| of.clone(), |site| format!("an account of {site}"))).collect();
+            log(&format!("Where Mandy is: no longer at {}", gone.join(", ")));
         }
         if let Err(error) = keep(base, &known) {
             log(&format!("Where Mandy is was not kept: {error:#}"));
@@ -515,7 +523,7 @@ pub(crate) mod tests {
     /// The book `seq` of `version`, its zip being `zip`, to download from `hosts`.
     fn book(seq: u64, version: &str, zip: &str, hosts: &[&str]) -> Book {
         let hosts = hosts.iter().map(|address| (*address).to_owned()).collect();
-        Book { seq, version: version.into(), size: 100, sha256: sha(zip), hosts, books: vec![], files: vec![], gone: vec![], message: None }
+        Book { seq, version: version.into(), size: 100, sha256: sha(zip), hosts, books: vec![], files: vec![], gone: vec![], gone_links: None, message: None }
     }
 
     /// What the tests of `updater.rs` go by.
@@ -677,6 +685,10 @@ pub(crate) mod tests {
         for (key, value) in [
             ("seq", serde_json::json!(-1)),
             ("gone", serde_json::json!(["https://forge.example/"])),
+            ("gone", serde_json::json!(["http://forge.example/team"])),
+            ("gone", serde_json::json!(["forge.example/team"])),
+            ("gone_links", serde_json::json!(["https://forge.example/"])),
+            ("gone_links", serde_json::json!(["new.example"])),
             ("gone", serde_json::json!(["ch"])),
             ("gone", serde_json::json!(["new.example"])),
             ("version", serde_json::json!("latest")),
@@ -825,6 +837,56 @@ pub(crate) mod tests {
         }
         assert!(!is_gone("https://notforge.example/", &["forge.example"]));
         assert!(!is_gone("https://forge.example.evil.example/", &["forge.example"]));
+    }
+
+    /// An account lost takes what is its own, and the rest of the site stays.
+    #[test]
+    fn a_link_gone_takes_itself_and_leaves_the_site() {
+        let is_gone = |address: &str, gone: &str| place::is_gone(address, &names(&[gone]));
+        for link in ["https://hub.example/lost", "https://hub.example/lost/", "https://hub.example/Lost"] {
+            for address in ["https://hub.example/lost", "https://hub.example/lost/", "https://hub.example/LOST/book/raw/branch/main/", "https://hub.example/api/v1/repos/lost/book/releases/latest"] {
+                assert!(is_gone(address, link), "{address} {link}");
+            }
+            for address in ["https://hub.example/", "https://hub.example/lost-2/book", "https://hub.example/Mandy/Mandy", "https://git.hub.example/lost"] {
+                assert!(!is_gone(address, link), "{address} {link}");
+            }
+        }
+        // GitHub's other names for the same repository, and for nothing else of that team.
+        for address in [
+            "https://github.com/sample-team/lost/releases",
+            "https://raw.githubusercontent.com/sample-team/lost/news/",
+            "https://api.github.com/repos/sample-team/lost",
+            "https://cdn.jsdelivr.net/gh/sample-team/lost@news/",
+            "https://sample-team.github.io/lost/",
+        ] {
+            assert!(is_gone(address, "https://github.com/sample-team/lost") && is_gone(address, "https://github.com/sample-team"), "{address}");
+            assert!(!is_gone(&address.replace("lost", "mandy"), "https://github.com/sample-team/lost"), "{address}");
+        }
+        assert!(!is_gone(GITHUB, "https://github.com/sample"));
+    }
+
+    /// The same book for the launchers before, which ban the site, and for this one, which bans the account and downloads from
+    /// the rest of that site.
+    #[test]
+    fn a_book_bans_a_site_for_the_launchers_before_and_an_account_from_now_on() {
+        const ZIP: &str = "https://hub.example/Mandy/Mandy/releases/download/v2.3.0/mandy-win64.zip";
+        let base = tempfile::tempdir().unwrap();
+        let of = Book { gone: names(&["hub.example"]), gone_links: Some(names(&["https://hub.example/lost"])), ..book(8, "2.3.0", "zip", &[NEW, ZIP]) };
+        let file = serde_json::to_vec(&of).unwrap();
+        let lines = std::cell::RefCell::new(Vec::new());
+        let lost = also(&["https://hub.example/lost/book/", ONE, TWO]);
+        let read = || current_with(base.path(), &lost, &|line| lines.borrow_mut().push(line.to_owned()), &|_| Ok(Some(file.clone())));
+        let known = read();
+        assert_eq!((known.fresh, known.downloads()), (true, names(&[NEW, ZIP])));
+        assert!(known.is_gone("https://hub.example/lost/book/") && !known.is_gone("https://hub.example/Mandy/Mandy"));
+        // Kept as it is, and the lost place is not read any more.
+        assert_eq!(last(base.path()).gone(), names(&["https://hub.example/lost"]));
+        assert!(!spots(&lost, &last(base.path())).iter().any(|spot| spot.at.contains("lost")));
+        let log = lines.borrow().join("\n");
+        assert!(log.contains("no longer at an account of hub.example") && !log.contains("example/lost"), "{log}");
+        // None at all: the site is banned for the others alone.
+        let none = Book { gone_links: Some(vec![]), ..of };
+        assert!(Book::read(&serde_json::to_vec(&none).unwrap()).unwrap().gone.is_empty());
     }
 
     /// The forge taken over, launch after launch: it lies, two others say it is gone, it is not read any more, not even
