@@ -2058,5 +2058,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - From recompdev's Tequila 1.2 (`9df44be1`, `9d977d1f`, `2bb22426`, thefrizzynero, GPL-3.0-or-later): textures packed for the card once and unpacked by the card itself
   through DirectStorage, with the store on the disk, what fills it and the way back to the game's files. It names EngineHook's `enginehook-cache` and
-  EngineHook-Revamped's store with a cap. Ours: the key by the game's archives and the mods' files, one switch for all of it, and how it goes through this
+  EngineHook-Revamped's store with a cap,
+  and for the loader EngineHook's queue of requests (SavageCore, `crates/enginehook-d3d12/src/storage/`) and EngineHook-Revamped's way back to the files (Volteone,
+  `crates/enginehook-adapter/src/dstorage/tern.rs`), all GPL-3.0-or-later. Ours: the key by the game's archives and the mods' files, one switch for all of it, and how it goes through this
   program's own copies of textures.

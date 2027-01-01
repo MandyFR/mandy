@@ -14,10 +14,7 @@
 //!
 //! A crash costs at most what was not flushed. See [`disk`] for the order that makes this so.
 //!
-//! After EngineHook's `enginehook-cache` (a sorted manifest beside the payloads, compaction by moving them, a commit after the flush) and
-//! EngineHook-Revamped's on-demand store (a cap in GiB, free room that is left alone); see `ATTRIBUTION.md`. Nothing fills it yet.
-// The converter and the texture files that will use it come in changes of their own.
-#![allow(dead_code)]
+//! Where the idea is from: `NOTICE.md`.
 
 mod disk;
 mod journal;

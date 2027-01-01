@@ -19,8 +19,7 @@
 //! What a [`Store`] has to keep for a texture: each level as one GDeflate stream of its own, of rows that begin on multiples of 256 bytes, the last
 //! one with its padding or without. (What `GetCopyableFootprints` says of that one level is without.)
 //!
-//! The queue of requests with batches, a status and a fence each is after EngineHook (SavageCore, `crates/enginehook-d3d12/src/storage/`), and that
-//! a miss reads the original files after EngineHook-Revamped (Volteone, `crates/enginehook-adapter/src/dstorage/tern.rs`), both GPL-3.0-or-later.
+//! Where this is from: `NOTICE.md`.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
