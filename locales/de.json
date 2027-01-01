@@ -1169,6 +1169,7 @@
         "status.fg_fsr_active": "FSR erzeugt {0} pro Frame ({1}x), über {2}.",
         "status.fg_held_optiscaler": "Für diese Sitzung pausiert: OptiScaler erzeugt bereits selbst Frames, und zwei Generatoren gleichzeitig lassen das Bild ruckeln. Wähle hier einen Wert, um sie trotzdem zu nutzen, oder setze LEONIDA_FRAME_GENERATION.",
         "status.fg_instead": "{0} erzeugt hier keine Frames, deshalb macht es {1} (Grund im Log).",
+        "status.fg_instead_now": "{0} ist hier ausgefallen und bleibt bis zum nächsten Start aus, deshalb macht es {1} (Grund im Log).",
         "status.fg_more_unlocker": "Für mehr: {0} › {1}, vor dem Spielstart einschalten.",
         "status.fg_most": "Maximum ist {0}x.",
         "status.fg_mvfg_active": "MVFG erzeugt {0} pro Frame ({1}x).",
