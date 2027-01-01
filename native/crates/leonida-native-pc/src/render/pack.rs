@@ -407,6 +407,13 @@ impl Pack {
         self.programs.iter().filter(|e| e.stage == stage && e.form == form).map(|e| e.hash).collect()
     }
 
+    /// The binding data and the code the file has for a program in its usual form.
+    #[cfg(test)]
+    pub(super) fn parts(&self, hash: u64, stage: Stage) -> Option<(&[u8], &[u8])> {
+        let entry = self.entry((hash, stage, USUAL))?;
+        Some(self.map.bytes()[entry.at..entry.at + entry.bindings + entry.code].split_at(entry.bindings))
+    }
+
     /// What the file has of a program in `form`.
     #[cfg(test)]
     pub(super) fn form(&self, hash: u64, stage: Stage, form: u8) -> Option<Code> {

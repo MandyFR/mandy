@@ -847,6 +847,24 @@ fn a_mod_draws_smooth_shapes_and_sets_its_texts() {
 }
 
 #[test]
+fn a_rect_drawn_first_does_not_make_the_shapes_of_later_pictures_count_together() {
+    // 4000 points a picture: 20 pictures are past what one of them may hold (65 536).
+    let code = r##"
+        leonida.on("frame", function()
+            leonida.rect(0, 0, 1, 1)
+            leonida.path("M0 0" .. ("h1"):rep(3999), {stroke = 0x0000FF})
+        end)
+    "##;
+    let (_d, fake, mut rt) = rig(&[("a", code)]);
+    for frame in 1..=20 {
+        pass(&mut rt, frame);
+    }
+    assert_eq!(status(&rt, "a"), Status::Running, "{:?}", fake.logs());
+    let cmds = fake.overlay.borrow().last().unwrap().clone();
+    assert!(cmds.iter().any(|c| matches!(c, Cmd::Shape(_))), "{cmds:?}");
+}
+
+#[test]
 fn a_shape_that_cannot_be_read_is_a_mod_error() {
     for bad in [
         "leonida.path('M0 0X', {})",

@@ -15,7 +15,7 @@ use anyhow::{Context, Result};
 use leonida_gpu::pipeline::fallback::{self, Standing, listed_entry};
 use leonida_gpu::pipeline::precompile::{Memory, Worker};
 use leonida_hle::known_pipelines as known;
-use leonida_time_left::{Countdown, Pace, Pipelines, Preparation, Times, ToDo, WorkLeft, step};
+use leonida_time_left::{Countdown, Pace, Pipelines, Preparation, Times, ToDo, WorkLeft, awake, step};
 
 use crate::out::say;
 
@@ -2430,7 +2430,7 @@ fn child_with(
     };
     let at = AtomicUsize::new(NO_PIPELINE);
     // The driver-blobs step's process is ended past its time and a margin: no wait of the store's silence limit.
-    let deadline = present.filter(|_| store.is_some()).map(|left| Instant::now() + left + PRESENT_MARGIN);
+    let deadline = present.filter(|_| store.is_some()).map(|left| awake() + (left + PRESENT_MARGIN).as_secs_f64());
     // (The store's process holds thousands of them, and is large for that.)
     let watch = Watch { quiet_limit: silence_limit(store.is_some()), deadline, grows: store.is_some() || !ends_growing(), at: &at, begun };
     let (made, ended) = collect_child_at(process, these.len(), &watch, each);
@@ -2756,7 +2756,8 @@ fn memory_of(_: &Child) -> Option<(u64, u64, u64)> {
 /// pipeline it last began and has not made in `at`, all of those in `begun`.
 struct Watch<'a> {
     quiet_limit: Duration,
-    deadline: Option<Instant>,
+    /// In seconds of [`awake`], as the silence is counted: a PC asleep is not a compiler hung (an [`Instant`] counts it).
+    deadline: Option<f64>,
     grows: bool,
     at: &'a AtomicUsize,
     begun: &'a Mutex<HashSet<usize>>,
@@ -2811,12 +2812,12 @@ fn watch_child(
         log_child_line(line);
         is_stack_overflow(line)
     };
-    let heard = Cell::new(Instant::now());
+    let heard = Cell::new(awake());
     let mut weighed = Instant::now();
     let mut made = 0;
     let mut report_progress = |line: &[u8]| {
         if let Ok(line) = std::str::from_utf8(line) {
-            heard.set(Instant::now());
+            heard.set(awake());
             let mut words = line.trim_end_matches('\r').split(' ');
             let word = words.next();
             if word == Some("at") {
@@ -2853,10 +2854,10 @@ fn watch_child(
             Err(error) => break error.to_string(),
             Ok(None) => {}
         }
-        if heard.get().elapsed() > quiet_limit {
+        if awake() - heard.get() > quiet_limit.as_secs_f64() {
             break format!("hung for {} s", quiet_limit.as_secs());
         }
-        if deadline.is_some_and(|deadline| Instant::now() > deadline) {
+        if deadline.is_some_and(|deadline| awake() > deadline) {
             break PAST_ITS_TIME.to_owned();
         }
         if !grows && weighed.elapsed() >= WEIGHED_EVERY {
@@ -4015,6 +4016,16 @@ d x
             run_fixture("quiet", Duration::from_secs(2)),
             (1, Some("hung for 2 s".into()))
         );
+    }
+
+    #[test]
+    fn a_child_past_its_deadline_is_ended() {
+        let process = fixture_command("quiet").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let (at, begun) = (super::AtomicUsize::new(super::NO_PIPELINE), super::Mutex::default());
+        let deadline = Some(super::awake() + 2.0);
+        let watch = super::Watch { quiet_limit: Duration::from_secs(60), deadline, grows: true, at: &at, begun: &begun };
+        let result = super::collect_child_at(process, 2, &watch, |_, _, _| {});
+        assert_eq!(result, (1, Some(super::PAST_ITS_TIME.into())));
     }
 
     #[test]

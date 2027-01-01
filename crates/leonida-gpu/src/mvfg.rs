@@ -45,7 +45,7 @@ const SRVS: u32 = 6;
 const TABLES: u32 = 96;
 
 /// The constants' 32-bit values (`Constants` in the shader).
-const CONSTANTS: u32 = 16;
+const CONSTANTS: u32 = 20;
 
 /// The passes, by the shader's PASS number.
 const CLEAR: usize = 0;
@@ -108,6 +108,8 @@ struct Constants {
     near: f32,
     far: f32,
     pad: u32,
+    dsz: [u32; 2],
+    dsz_a: [u32; 2],
 }
 const _: () = assert!(size_of::<Constants>() == CONSTANTS as usize * 4);
 
@@ -122,8 +124,10 @@ pub(crate) struct Frame<'a> {
     pub outputs: &'a [ID3D12Resource],
     pub size: [u32; 2],
     pub format: DXGI_FORMAT,
-    /// The part of the depth and motion vectors in use, and the vectors' scale to its pixels.
+    /// The part of the motion vectors in use, their scale to its pixels, and the part of the depth in use (smaller
+    /// where the vectors are at the output's size).
     pub render: [u32; 2],
+    pub depth_size: [u32; 2],
     pub vectors_scale: [f32; 2],
     /// The two plane distances, in the title's order.
     pub planes: [f32; 2],
@@ -258,6 +262,7 @@ struct History {
     depth: Option<ID3D12Resource>,
     vectors: Option<ID3D12Resource>,
     render: [u32; 2],
+    depth_size: [u32; 2],
     vectors_scale: [f32; 2],
     valid: bool,
 }
@@ -389,6 +394,7 @@ impl Context {
                 depth: None,
                 vectors: None,
                 render: [0, 0],
+                depth_size: [0, 0],
                 vectors_scale: [0.0, 0.0],
                 valid: false,
             }),
@@ -449,6 +455,7 @@ impl Context {
             flags |= F_SHOW_B;
         }
         let a_render = if history.valid { history.render } else { f.render };
+        let a_depth = if history.valid { history.depth_size } else { f.depth_size };
         let a_scale = if history.valid { history.vectors_scale } else { f.vectors_scale };
         let base = Constants {
             rsz: [f.render[0].max(1), f.render[1].max(1)],
@@ -462,6 +469,8 @@ impl Context {
             near: f.planes[0],
             far: f.planes[1],
             pad: 0,
+            dsz: [f.depth_size[0].max(1), f.depth_size[1].max(1)],
+            dsz_a: [a_depth[0].max(1), a_depth[1].max(1)],
         };
 
         // The tables: one per generated frame, alike but for the output.
@@ -583,6 +592,7 @@ impl Context {
             copy(f.vectors, &vectors_a);
         }
         history.render = f.render;
+        history.depth_size = f.depth_size;
         history.vectors_scale = f.vectors_scale;
         history.valid = true;
         Ok(())

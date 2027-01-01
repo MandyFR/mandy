@@ -104,7 +104,8 @@ Further changes of this engine's own to the game, each with a switch that leaves
 
 Mods are looked for in the same folders. Lua mods have all they have with the usual engine ([lua-modding.md](lua-modding.md)).
 `.dll` and `.asi` files are loaded once this engine is in place. One that changes a function of the game's which this engine does itself has no effect there: the log
-names the mod and the function. Loaders beside `leonida.exe` (`winmm.dll`) are loaded too, but for MFG Unlocker and OptiScaler.
+names the mod and the function. Of the loaders beside `leonida.exe` only `winmm.dll` is loaded too, and not when it is
+MFG Unlocker or OptiScaler. A `dxgi.dll`, `version.dll`, `d3d12.dll`, `dinput8.dll`… there (OptiScaler, ReShade, an ASI loader) acts with the usual engine only: the log says so at the start, and names the files.
 (On an RTX 20 or 30 the launcher's option **MFG Unlocker** has this engine load that mod itself, before NVIDIA's Streamline: `native/docs/PC_RENDER.md`.)
 
 ## Measuring

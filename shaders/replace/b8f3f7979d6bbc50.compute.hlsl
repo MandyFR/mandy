@@ -34,8 +34,8 @@
 // are the console program's), with the translation
 // as its reference.
 //
-// The threads are numbered as the translation numbers them: dword 928 counts the host waves as they come, a
-// barrier, and each host wave's lanes are console threads first..first + 31. The console's counts are over
+// The threads are the group's own: each host wave asks which 32 of them it holds (the translation counts its waves as they come,
+// with a dword 928 and a barrier of its own). So each host wave's lanes are console threads first..first + 31. The console's counts are over
 // its wave of 64: here each host wave counts its own 32 lanes (WaveActiveCountBits, and WavePrefixCountBits
 // for the lanes below), and the two host waves of a console wave add theirs through xch: each writes its 25
 // counts and whether it has a live lane before the barrier 0xf34, and after it reads the other's. The upper
@@ -119,8 +119,8 @@ static const uint MAX_ELEMENT = 134217727u;
 
 // The console's group-shared dwords: 0..799 the counts, dword c * 32 + w for class c and console wave w
 // (0xf90, 0x1000), then their exclusive sums over the waves (0x101c); 800..824 the group's first element per
-// class (0x1048, offset 3200). 928: the translation's count of the group's host waves.
-groupshared uint lds[929];
+// class (0x1048, offset 3200).
+groupshared uint lds[825];
 // Per host wave h (0..31): dwords h * 26 + c its count of lanes in class c, h * 26 + 25 whether it has a live
 // lane; written before the barrier 0xf34, read after it by the other host wave of the console wave.
 groupshared uint xch[32 * 26];
@@ -145,19 +145,17 @@ void divide(uint n, uint d, out uint q, out uint r)
 
 [numthreads(1024, 1, 1)]
 [WaveSize(32)]
-void main(uint3 group_id : SV_GroupID)
+void main(uint3 group_id : SV_GroupID, uint thread : SV_GroupIndex)
 {
     uint4 u = ud[1u];
     uint table0 = u.x;
     uint table1 = u.y;
     uint group = group_id.x + u.z;              // s6
 
-    // The translation's numbering of the console's threads: host wave by host wave, in the order they come.
-    lds[928u] = 0u;
-    GroupMemoryBarrierWithGroupSync();
-    uint first;
-    InterlockedAdd(lds[928u], (WaveGetLaneIndex() == 0u) ? 32u : 0u, first);
-    uint t = (WaveReadLaneFirst(first) + WaveGetLaneIndex()) % 1024u;   // v0
+    // Which 32 of the console's threads this wave is, by those it holds: no counter hands them out, for some of AMD's
+    // drivers may do an atomic of one lane twice, and then 32 tiles were in no list and their places in it kept what was there.
+    uint first = WaveReadLaneFirst(thread) & ~31u;
+    uint t = first + WaveGetLaneIndex();   // v0
     uint lane = WaveGetLaneIndex();
     uint host_wave = t >> 5u;                   // 0..31
     uint w = t >> 6u;                           // the console wave, 0..15 (0xf38)

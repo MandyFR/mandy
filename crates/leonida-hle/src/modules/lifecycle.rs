@@ -360,6 +360,13 @@ extern "system" fn window_proc(
         end_title(why, Box::new(|| {}));
         return 0;
     }
+    // Windows shuts down, restarts or signs the user out: the process may be ended as soon as this returns, so a
+    // save being written beside this thread is waited for (3 s at most). No console control event says it to a
+    // program with a window. Then the message goes on to the title's procedure.
+    if message == wm::WM_ENDSESSION && wparam != 0 {
+        leonida_loader::last_steps::said(format_args!("the end: Windows ends the session"));
+        super::xgamesave::settle();
+    }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
     // loop on the thread that owns the window, which is the title's. The
     // title then stops (no frames, no input) until a key ends the loop, and

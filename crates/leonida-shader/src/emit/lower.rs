@@ -632,6 +632,8 @@ struct Lower<'a> {
     adds_together: bool,
     /// The high half of a product is made without a 64-bit number ([`super::halved_products`]).
     halved_products: bool,
+    /// A mesh program's corners are held within bounds ([`super::bounded_positions`]).
+    bounded_positions: bool,
     // option-only: end
     s: Shader,
     x: &'a Parts<'a>,
@@ -5008,6 +5010,7 @@ impl<'a> Lower<'a> {
             within_limit: None,
             adds_together: false,
             halved_products: super::halved_products::of_this_program(),
+            bounded_positions: super::bounded_positions::of_this_program(),
             // option-only: end
             s,
             x,
@@ -18693,6 +18696,15 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
+        // option-only: begin
+        if self.bounded_positions && mesh && matches!(e.target, Target::Position(0)) {
+            match stores.len() {
+                0 => {}
+                4 => self.store_bounded(std::mem::take(&mut stores))?,
+                _ => return Err("a corner given out in parts, where it is to be held within bounds"),
+            }
+        }
+        // option-only: end
         let (name, opcode) = match (mesh, primitive) {
             (false, _) => ("storeOutput", 5),
             (true, false) => ("storeVertexOutput", 171),
@@ -18752,6 +18764,25 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    // option-only: begin
+    /// The four `stores` of a mesh program's corner, with the corner held within bounds ([`super::bounded_positions`]).
+    fn store_bounded(&mut self, stores: Vec<(usize, u8, Value, Option<bool>)>) -> Result<(), Why> {
+        let mut corner = [self.s.m.i32(0); 4];
+        for (number, &(_, _, value, _)) in corner.iter_mut().zip(&stores) {
+            *number = self.i32_of(value)?;
+        }
+        let corner = super::bounded_positions::within(&mut self.s.m, self.cur, corner);
+        for ((id, col, ..), number) in stores.into_iter().zip(corner) {
+            self.s.outputs[id].usage |= 1 << col;
+            let number = self.as_float(number);
+            let args = [self.s.m.i32(id as u32), self.s.m.i32(0), self.s.m.i8(col), number, self.mesh_thread()];
+            self.s.op(self.cur, "storeVertexOutput.f32", Attr::NoUnwind, self.s.t.void, 171, &args);
+            self.mesh_wrote(0);
+        }
+        Ok(())
+    }
+
+    // option-only: end
     /// Mesh: `exp prim` as the lane's primitive. Bit 31 culls it (all
     /// indices 0: no area).
     fn emit_indices(&mut self, e: &Export, guard: Option<V>) -> Result<(), Why> {

@@ -1228,7 +1228,7 @@ pub(super) unsafe fn mine(game: &Game) -> Vec<usize> {
 ///
 /// # Safety
 /// On the title's thread, from the deferred call.
-unsafe fn entity_of(game: &Game, ped: [u64; 2]) -> usize {
+pub(super) unsafe fn entity_of(game: &Game, ped: [u64; 2]) -> usize {
     let Some(at) = game.removal() else { return 0 };
     // SAFETY: the function DELETE_PED looks its entity up with, found in its code.
     let entity_of =

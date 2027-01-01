@@ -346,6 +346,7 @@ impl Runtime {
         {
             let mut s = self.shared.borrow_mut();
             s.draw.clear();
+            s.points = 0;
             s.frame = frame;
         }
         let key_handlers = self.handlers(Event::Key);
@@ -440,6 +441,7 @@ impl Runtime {
             let draw = if !presented {
                 // Nothing a key or menu handler drew outlives this pass either: only frame handlers draw.
                 s.draw.clear();
+                s.points = 0;
                 None
             } else if s.draw.is_empty() && !self.drew {
                 None
@@ -493,6 +495,7 @@ impl Runtime {
         {
             let mut s = self.shared.borrow_mut();
             s.draw.clear();
+            s.points = 0;
             s.pages.clear();
             s.pages_dirty = true;
             s.held.iter_mut().for_each(Vec::clear);
