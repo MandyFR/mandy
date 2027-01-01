@@ -250,6 +250,7 @@ pub(crate) struct Renderer {
     mesh_rest: Option<ID3D12PipelineState>,
     pub(crate) kept: Kept,
     pub(crate) rays: Rays,
+    pub(super) hits: super::hits::Hits,
     estimate: Estimate,
     pub(crate) counts: Counts,
     whys: Mutex<HashMap<String, u64>>,
@@ -406,6 +407,7 @@ impl Renderer {
             mesh_rest: mesh_rest::pipeline(device),
             kept: Kept::new(space.clone()),
             rays: Rays::new(device, space.mapper())?,
+            hits: super::hits::Hits::new(device),
             estimate: Estimate::default(),
             uploads: Uploads::new(device),
             queries: Queries::default(),
@@ -539,6 +541,8 @@ impl Renderer {
         super::card::look();
         super::reserve::look();
         rr::frame();
+        // (Whether it counts or not. A card that is lost before two more frames end does not come here: `hits::told` is for its report.)
+        self.hits.frame();
         if !self.ends.frame(Instant::now(), |when| self.lists.through(when)) {
             return;
         }
@@ -597,6 +601,7 @@ impl Renderer {
             + &format!("; {} runs of views known by their tables", n(&c.runs_kept))
             + &format!("; {} views of draws' own that were there", n(&c.own_again))
             + &format!("; {} root views named nothing", n(&c.rootless))
+            + &self.hits.line()
     }
 }
 
@@ -842,7 +847,10 @@ pub(crate) struct Recorder {
     /// Room for what [`Self::barriers`] reads: empty between its calls.
     said: Vec<Said>,
     /// Something was recorded that is worth running.
-    worked: bool,
+    pub(super) worked: bool,
+    /// Tables of calls that are still to be held, and whether that was recorded beside the engine's last program ([`super::hits`]).
+    pub(super) due: Vec<super::hits::Due>,
+    pub(super) held_beside: bool,
     pub(crate) tracker: Tracker,
     /// How much the draw that is recorded now has the card says ([`super::first_drawn`]).
     indirect: bool,
@@ -901,7 +909,7 @@ pub(crate) struct Recorder {
     mesh: bool,
     near: Near,
     /// How long the open list is, and how long one gets ([`list_cut`]).
-    units: u32,
+    pub(super) units: u32,
     cut: u32,
     /// The same where our own loops over many structures or copies add to it ([`work_cut`]).
     work_cut: u32,
@@ -952,7 +960,7 @@ fn list_cut_for(asked: Option<u32>, card: Option<Intel>) -> u32 {
     asked.unwrap_or(if card.is_some_and(Intel::careful) { 256 } else { 0 })
 }
 
-const DRAW: u32 = 4;
+pub(super) const DRAW: u32 = 4;
 /// A mesh draw with the pipeline that is there already. Counted as [`DRAW`] a B570 was lost in the classic renderer in lists of such alone, in two routes
 /// of five where 40 went into one, and in none of fifteen where 20 did.
 const MESH: u32 = 12;
@@ -1068,6 +1076,8 @@ impl Recorder {
             inbox,
             said: Vec::new(),
             worked: false,
+            due: Vec::new(),
+            held_beside: false,
             tracker: Tracker::default(),
             indirect: false,
             tally: Tally::default(),
@@ -1129,9 +1139,18 @@ impl Recorder {
     pub(super) fn emit(&mut self, list: &ID3D12GraphicsCommandList7) {
         let waited = self.tracker.waits_for_all();
         self.tracker.emit(list);
+        if self.tracker.was_alone() {
+            self.r.hits.waited_alone();
+        }
         if let Some(open) = &mut self.open {
             stood::is_next(open, waited);
         }
+    }
+
+    /// The same into the list that is open.
+    pub(super) fn emit_here(&mut self) {
+        let list = self.list();
+        self.emit(&list);
     }
 
     /// What was to be recorded next is not: the card does not note it.
@@ -1213,6 +1232,20 @@ impl Recorder {
 
     /// The same for a draw, which may go on with the mesh pipeline that is in place ([`mesh_rest`]).
     unsafe fn begin_draw(&mut self) -> bool {
+        // SAFETY: the caller's.
+        let open = unsafe { self.begin_bare() };
+        if open && !self.due.is_empty() {
+            // (What the engine has asked for meanwhile first: a wait among it is the one this goes behind.)
+            // SAFETY: the caller's.
+            unsafe { self.barriers() };
+            self.settle_cuts(false);
+        }
+        open
+    }
+
+    /// The same where calls that are due to be held may wait for what comes next to be known.
+    unsafe fn begin_bare(&mut self) -> bool {
+        self.settle_beside();
         let r = self.shared();
         let list = self.block + block::LIST;
         let take = if self.compute_queue { r.engine.take_async } else { r.engine.take };
@@ -1334,6 +1367,10 @@ impl Recorder {
     pub(crate) fn end(&mut self) {
         self.loose = false;
         self.rest();
+        self.settle_beside();
+        if self.open.is_some() {
+            self.settle_cuts(false);
+        }
         let Some(mut open) = self.open.take() else { return };
         let r = self.shared();
         self.end_queries(&open.list);
@@ -1345,6 +1382,9 @@ impl Recorder {
                 clock.mark(&mut open, clock::HOME, || "back to the layouts between lists".into());
             }
             self.tracker.emit(&open.list);
+            if self.tracker.was_alone() {
+                r.hits.waited_alone();
+            }
             if self.compute_queue {
                 // (The frame's end is on the other queue, which this one need not have come to by then.)
                 read.iter().for_each(|t| self.put_in_place(&open.list, t));
@@ -1681,6 +1721,15 @@ impl Recorder {
         }
     }
 
+    /// One of the root constants the engine has set for a pipe.
+    ///
+    /// # Safety
+    /// As [`Self::says`].
+    pub(super) unsafe fn constant(&self, pipe: Pipe, n: usize) -> u32 {
+        let (_, constants, ..) = pipe.values();
+        ctx!(self, constants + 4 * n)
+    }
+
     /// Where the record of such an entry is.
     ///
     /// # Safety
@@ -1727,9 +1776,10 @@ impl Recorder {
     pub(crate) unsafe fn dispatch(&mut self, groups: [u32; 3], indirect: Option<u64>) {
         // SAFETY: the caller's, all the way down.
         unsafe {
-            if !self.begin() {
+            if !self.begin_bare() {
                 return;
             }
+            self.rest();
             let pipe = if self.compute_queue { Pipe::Async } else { Pipe::Compute };
             let (bits, before) = self.raised(pipe);
             if pipe == Pipe::Compute && before & engine::SHARED != 0 {
@@ -1752,6 +1802,7 @@ impl Recorder {
             if self.smooth_before(pipe) && !self.begin() {
                 return;
             }
+            self.settle_cuts(self.runs_beside(indirect.is_some()));
             let list = self.list();
             if clock::running().is_some() || crash::on() {
                 let names = self.program.as_ref().map(|(_, p)| p.names()).unwrap_or_default();
@@ -1783,6 +1834,9 @@ impl Recorder {
             match indirect {
                 None => list.Dispatch(groups[0], groups[1], groups[2]),
                 Some(address) => {
+                    if r.hits.asks() {
+                        r.hits.called(address, || self.program.as_ref().map(|(_, p)| p.names()).unwrap_or_default());
+                    }
                     let alone = self.program.as_ref().is_some_and(|(_, program)| program.alone);
                     if alone {
                         super::rays::barrier(&list);
@@ -1810,6 +1864,9 @@ impl Recorder {
             self.worked = true;
             self.units += DRAW - 1;
             self.tally.dispatches += 1;
+            if self.program.as_ref().is_some_and(|(_, program)| program.makes_calls) {
+                self.note_calls(pipe);
+            }
             if path_tracing::on() {
                 path_tracing::capture(self, pipe);
             }

@@ -42,7 +42,7 @@ pub(super) fn take_off(plain: Option<&ID3D12PipelineState>, list: &ID3D12Graphic
 impl Recorder {
     /// Something other than a draw is recorded next, or the list ends.
     #[inline]
-    pub(super) fn rest(&mut self) {
+    pub(in crate::render) fn rest(&mut self) {
         if self.mesh && let Some(open) = &self.open {
             take_off(self.r.mesh_rest.as_ref(), &open.list, &mut self.mesh, &mut self.state);
         }
