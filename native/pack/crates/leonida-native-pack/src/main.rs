@@ -2,6 +2,7 @@
 //! the game's files or collected containers. `--raw` makes the raw forms alone, for Ray Reconstruction (`render.raw.pack`), `--packed` the forms with
 //! 16-bit values two to a dword (`render.packed.pack`), `--woven` some mesh programs with several lanes in a thread (`render.woven.pack`). `--check` has each program looked at by Microsoft's validator (of the Windows SDK), `--against` says what a
 //! ready pack has and ours has not (it is only looked at for its list).
+//! `make-pack --count <a pack> [<another>]` says what the translated programs of a pack are made of, and how another one differs (`count.rs`).
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -52,7 +53,7 @@ fn seconds_left(gone: f64, done: f64, all: f64) -> u64 {
 fn run() -> Result<(), String> {
     let (mut files, mut check, mut against, mut threads) = (Vec::new(), false, None, std::thread::available_parallelism().map_or(4, |n| n.get()));
     let (mut raw, mut packed, mut woven, mut before) = (false, false, false, None);
-    let mut since = None;
+    let (mut since, mut count) = (None, false);
     let mut card = Card { nvidia: true, amd: false, rdna2: false, rdna3: false, intel: false, lanes: 32, rays: true, barycentrics: true };
     let mut arguments = std::env::args().skip(1);
     while let Some(a) = arguments.next() {
@@ -61,6 +62,7 @@ fn run() -> Result<(), String> {
             "--raw" => raw = true,
             "--packed" => packed = true,
             "--woven" => woven = true,
+            "--count" => count = true,
             "--against" => against = arguments.next(),
             // (The pack of an earlier version, for the same game and card, and its number: what has not changed since comes from it.)
             "--before" => before = arguments.next().map(PathBuf::from),
@@ -77,6 +79,14 @@ fn run() -> Result<(), String> {
             "--card" => card = arguments.next().and_then(|word| word.parse().ok()).ok_or("--card wants a kind of card, such as nvidia-32")?,
             _ => files.push(a),
         }
+    }
+    if count {
+        let packs: Vec<&std::path::Path> = files.iter().map(std::path::Path::new).collect();
+        if !matches!(packs.len(), 1 | 2) {
+            return Err("make-pack --count <pack> [<another>]".to_owned());
+        }
+        print!("{}", leonida_native_pack::count::report(&packs, threads).map_err(|e| e.to_string())?);
+        return Ok(());
     }
     let before = match (&before, since) {
         (Some(before), Some(since)) => Some((before.as_path(), since)),

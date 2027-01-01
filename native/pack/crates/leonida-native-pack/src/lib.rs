@@ -16,6 +16,7 @@ use leonida_native_shader::emit::{self, HostShader, packed};
 use leonida_native_shader::{Container, FourCC, HwStage, NativeProgram, RootType};
 
 pub mod bindings;
+pub mod count;
 mod ours;
 
 const TAG: &[u8; 8] = b"LNPACK02";
