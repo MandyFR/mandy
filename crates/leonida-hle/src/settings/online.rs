@@ -1790,10 +1790,10 @@ pub(super) mod tests {
         assert_eq!(both(story, true)[1][4..], [Share, Stars, Streets, HostDirect, OpenPort], "and the host's weather");
         assert_eq!(both(Now { connecting: true, ..off }, true)[0], [Cancel]);
         // A session: what it shows and shares is folded away.
-        let shown = [Untouched, Share, Names, Pin, Card, Messages];
+        let shown = [Untouched, Share, Names, Marks, Pin, Card, Messages];
         let [hosts, more] = both(host(), true);
         assert_eq!(hosts, [Invite, Say, Race, Shoot, Leave, More]);
-        assert_eq!(more, [&hosts[..], &[Untouched, Share, Stars, Streets, World, Names, Pin, Card, Messages]].concat());
+        assert_eq!(more, [&hosts[..], &[Untouched, Share, Stars, Streets, World, Names, Marks, Pin, Card, Messages]].concat());
         let in_a_story = Now { mode: Some(crate::online::Mode::Story(2)), ..host() };
         assert!(!both(in_a_story, false)[1].contains(&World));
         let [guests, more] = both(guest(), false);

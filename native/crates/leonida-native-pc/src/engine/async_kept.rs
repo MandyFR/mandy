@@ -330,6 +330,8 @@ pub(super) unsafe fn place(base: usize, threads: usize, detour: impl Fn(&str, us
 
 #[cfg(test)]
 mod tests {
+    use super::by_itself;
+
     #[test]
     fn it_is_on_by_itself_with_nvidias_cards_under_windows_alone() {
         let on = |card| by_itself(None, Some(card), false);
