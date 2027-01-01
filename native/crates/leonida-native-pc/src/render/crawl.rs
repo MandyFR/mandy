@@ -8,10 +8,19 @@
 //! Such a PC crawls from the first picture of the world on. A card that went well in it for minutes and crawls then is a full one, which copies do not
 //! help: nothing is written down. And NVIDIA's cards under Wine never go by copies for a note's sake: the frames' data would be ordinary memory, and one
 //! PC lost the card at both starts that did so. (origin: NOTICE.md)
+//!
+//! What the card takes is known from its own clock. On Intel's cards that is left alone ([`super::clock`]), and such a card was never noticed there. So on
+//! those the processor's clock has to do ([`frame`]): the same frames are looked at, and a frame took the card as long as the graphics queue had work
+//! ([`super::lead::had`]). That may be more than the card worked, for a queue also waits. So a frame counts as one the card crawled at only if
+//! somebody plays, the engine slept for the card through half of it at least, and little of it went to programs or textures that were not there yet.
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
+use super::clock::{LOOKED_AT, Looks, Then};
 use super::driver_profile::NVIDIA;
+use super::slow::{self, On};
 
 /// A frame that takes the card so many milliseconds is no slow card's. (One such PC had 3.5 to 4 frames a second, whatever the picture's size, and 30
 /// with the same version an hour later.)
@@ -173,9 +182,214 @@ pub(super) fn took(ms: f64) {
     }
 }
 
+/// Threads of the engine's that sleep until the card is so far: how many do, since when at least one did, and how long that was in all.
+struct Sleepers {
+    now: u32,
+    since: Option<Instant>,
+    slept: Duration,
+}
+
+impl Sleepers {
+    const NONE: Sleepers = Sleepers { now: 0, since: None, slept: Duration::ZERO };
+
+    fn one(&mut self, at: Instant) {
+        self.now += 1;
+        self.since.get_or_insert(at);
+    }
+
+    fn up(&mut self, at: Instant) {
+        self.now = self.now.saturating_sub(1);
+        if self.now == 0 {
+            self.slept += self.since.take().map_or(Duration::ZERO, |since| at.saturating_duration_since(since));
+        }
+    }
+}
+
+static SLEEPERS: Mutex<Sleepers> = Mutex::new(Sleepers::NONE);
+/// The processor's clock has to do here ([`frame`]).
+static BY_WAITS: AtomicBool = AtomicBool::new(false);
+
+fn sleepers() -> MutexGuard<'static, Sleepers> {
+    SLEEPERS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The calling thread sleeps for the card as long as this lives.
+pub(super) struct Asleep;
+
+/// (None where nobody asks: on every card whose own clock is read.)
+pub(super) fn asleep() -> Option<Asleep> {
+    BY_WAITS.load(Relaxed).then(|| {
+        sleepers().one(Instant::now());
+        Asleep
+    })
+}
+
+impl Drop for Asleep {
+    fn drop(&mut self) {
+        sleepers().up(Instant::now());
+    }
+}
+
+/// What is known without the card's clock, since the start: the time, how long the graphics queue had work, how long the engine slept for the card, and how long
+/// its threads waited for programs and textures (all together).
+#[derive(Clone, Copy)]
+struct Known {
+    at: Instant,
+    had: Duration,
+    slept: Duration,
+    missed: Duration,
+}
+
+impl Known {
+    fn now() -> Known {
+        let spent = slow::sums();
+        let missed = Duration::from_nanos(spent[On::Programs as usize] + spent[On::Textures as usize]);
+        Known { at: Instant::now(), had: super::lead::had(), slept: sleepers().slept, missed }
+    }
+}
+
+/// Of the frames that were looked at, each.
+#[derive(Debug, PartialEq)]
+struct Each {
+    took: f64,
+    had: f64,
+    slept: f64,
+    missed: f64,
+}
+
+impl Each {
+    fn of(from: Known, to: Known) -> Each {
+        let each = |time: Duration| time.as_secs_f64() * 1000.0 / LOOKED_AT as f64;
+        let more = |time: fn(&Known) -> Duration| each(time(&to).saturating_sub(time(&from)));
+        Each { took: each(to.at.saturating_duration_since(from.at)), had: more(|k| k.had), slept: more(|k| k.slept), missed: more(|k| k.missed) }
+    }
+
+    /// How long a frame took the card, as [`took`] wants it (nought: that is not known). A queue that had little work is one thing for certain; one that had it
+    /// for long may have waited for the processor, and is believed only where that waited for the card.
+    fn ms(&self, plays: bool) -> f64 {
+        let is_the_card = plays && self.slept >= self.took / 2.0 && self.missed <= self.took / 4.0;
+        if self.had < CRAWLS || is_the_card { self.had } else { 0.0 }
+    }
+}
+
+/// The looks where the card's clock is left alone.
+struct ByWaits {
+    looks: Looks,
+    before: Option<Instant>,
+    from: Option<Known>,
+}
+
+impl ByWaits {
+    const NEW: ByWaits = ByWaits { looks: Looks::NEW, before: None, from: None };
+
+    /// A frame is over. What is known of each of those that were looked at, if it was the last of them.
+    fn frame(&mut self, now: Known) -> Option<Each> {
+        let took = self.before.replace(now.at).map_or(Duration::ZERO, |before| now.at.saturating_duration_since(before));
+        match self.looks.then(took) {
+            Then::Begins => self.from = Some(now),
+            Then::Seen(true) => return self.from.take().map(|from| Each::of(from, now)),
+            Then::Seen(false) | Then::Nothing | Then::Says => {}
+        }
+        None
+    }
+}
+
+/// A frame is over. Nothing happens here on a card whose own clock is read.
+pub(super) fn frame() {
+    static LOOKS: Mutex<ByWaits> = Mutex::new(ByWaits::NEW);
+    if super::card::intel().is_none() || super::clock::may_be_taken() {
+        return;
+    }
+    BY_WAITS.store(true, Relaxed);
+    let Some(each) = LOOKS.lock().unwrap_or_else(PoisonError::into_inner).frame(Known::now()) else { return };
+    tracing::info!(
+        "PC renderer: by the processor's clock, each of {LOOKED_AT} frames: {:.1} ms, for {:.1} of them the graphics queue had work, and for {:.1} the engine slept until the card was so far",
+        each.took,
+        each.had,
+        each.slept
+    );
+    took(each.ms(super::frames::somebody_plays()));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Frames of these milliseconds, of which the graphics queue had work, the engine slept and its threads waited for what was missing.
+    fn each(took: f64, had: f64, slept: f64, missed: f64) -> Each {
+        Each { took, had, slept, missed }
+    }
+
+    #[test]
+    fn without_the_cards_clock_it_crawls_only_where_the_engine_waits_for_it() {
+        // (Such a frame of an Arc A750: 258 ms, of which the engine slept 205.)
+        assert_eq!(each(258.0, 250.0, 205.0, 0.0).ms(true), 250.0);
+        // At a menu or while the world loads nobody can tell.
+        assert_eq!(each(258.0, 250.0, 205.0, 0.0).ms(false), 0.0);
+        // The queue waited for lists that the processor was still at, or for programs that had to be compiled.
+        assert_eq!(each(258.0, 250.0, 40.0, 0.0).ms(true), 0.0);
+        assert_eq!(each(258.0, 250.0, 205.0, 90.0).ms(true), 0.0);
+        // A queue with little work is the card's good word whoever waited, and a long frame with none of it is not the card's.
+        assert_eq!(each(16.7, 15.0, 0.0, 30.0).ms(true), 15.0);
+        assert_eq!(each(900.0, 20.0, 0.0, 800.0).ms(true), 20.0);
+        // None of these is a note's reason.
+        for none in [each(258.0, 250.0, 205.0, 0.0).ms(false), each(258.0, 250.0, 40.0, 0.0).ms(true), each(900.0, 20.0, 0.0, 800.0).ms(true)] {
+            assert_eq!(Note::then(none, false, true, None, 0), None);
+        }
+        assert_eq!(well(1, 0.0, true), 1, "and what is not known is no good look");
+    }
+
+    #[test]
+    fn two_threads_that_sleep_for_the_card_at_once_sleep_once() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut s = Sleepers::NONE;
+        s.one(at(10));
+        s.one(at(20));
+        s.up(at(50));
+        assert_eq!(s.slept, Duration::ZERO);
+        s.up(at(60));
+        s.one(at(100));
+        s.up(at(105));
+        assert_eq!((s.now, s.slept), (0, Duration::from_millis(55)));
+        // One that began before anybody asked.
+        s.up(at(200));
+        assert_eq!((s.now, s.slept), (0, Duration::from_millis(55)));
+    }
+
+    /// The looks come as with the card's clock: for frames that stay slow after twenty of them, not before, and the mean is that of the frames looked at.
+    #[test]
+    fn slow_frames_are_looked_at_by_the_processors_clock() {
+        let start = Instant::now();
+        let mut by = ByWaits::NEW;
+        let mut seen = Vec::new();
+        for n in 0..60u32 {
+            // (Those before and behind the look are others: the queue has work all through.)
+            let ms = |each: u64| Duration::from_millis(each) * n;
+            seen.extend(by.frame(Known { at: start + ms(260), had: ms(250), slept: ms(200), missed: Duration::ZERO }).map(|e| (n, e)));
+        }
+        assert_eq!(seen.len(), 1, "then it rests");
+        let (n, each_) = &seen[0];
+        assert!((20..40).contains(n), "{n}");
+        assert!((each_.took - 260.0).abs() < 0.01 && (each_.had - 250.0).abs() < 0.01 && (each_.slept - 200.0).abs() < 0.01, "{each_:?}");
+        assert_eq!(Note::then(each_.ms(true), false, true, None, 0), Some(Note::Copies));
+        // Quick frames: one look in some minutes, and those are good ones.
+        let mut by = ByWaits::NEW;
+        let good = (0..=super::super::clock::EVERY as u32 + 8).filter_map(|n| {
+            let ms = |each: u64| Duration::from_millis(each) * n;
+            by.frame(Known { at: start + ms(20), had: ms(18), slept: ms(4), missed: Duration::ZERO })
+        });
+        assert_eq!(good.map(|e| well(0, e.ms(true), true)).collect::<Vec<_>>(), [1]);
+    }
+
+    /// On a card whose own clock is read nothing of this runs, and no thread that sleeps is counted.
+    #[test]
+    fn other_cards_go_by_their_own_clock_alone() {
+        frame();
+        if super::super::card::intel().is_none() {
+            assert!(!BY_WAITS.load(Relaxed) && asleep().is_none());
+        }
+    }
 
     #[test]
     fn copies_are_tried_once_where_the_card_crawls() {

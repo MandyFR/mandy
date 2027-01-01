@@ -212,6 +212,13 @@ six frames after the last one went (frames that count, see below). It is card me
   "copies" and "no use", which did not tell the two apart, no longer count: a player whose PC does need copies sees it crawl for one start more, until the new
   note is there, and one whose card was only full goes without copies again from the next start on. NVIDIA's cards under Wine never go by copies for a note's sake: the frames' data would be ordinary
   memory, and one PC lost the card at both starts that did so.
+  On Intel's cards with Intel's driver the card's clock is left alone (`LEONIDA_NATIVE_RENDER_TIMES`), and until 2.2.8 nothing of this came about there. The same frames are
+  looked at by the processor's clock now: a frame took the card as long as the graphics queue had work (from when a batch of lists was given to it, or the one before was done,
+  until it was done: `lead.rs`). That is never less than the card worked, so under 90 ms it is a good look as before. It can be more, for a queue also waits. So 180 ms or more count only
+  where somebody is at the world with no menu before it, threads of the engine slept for the card through half of those frames or more, and what they waited for programs and textures
+  that were not there yet, all together, is a quarter at the most. A full card is told apart as on other cards. The log has a line of each look: "by the processor's clock, each of 8 frames".
+  No such card is known that copies help. One A750 was played both ways with Resizable BAR: 8 to 11 frames a second in place and 7 to 10 by copies, in no more than 640x360. At some
+  100 ms a frame it is below the mark here, so no note is written for it, and it has another illness.
 * **Under Wine** Direct3D 12 is somebody else's, and tiles of a reserved buffer go another way through the driver than buffers of their own. Whether the
   card reads there what the processor wrote is looked at (`alike.rs`): once as the first frame is over, with memory that nobody else has, by each of a
   tile's 16 pages, through a window and as a buffer of its own ("at the start the card ..."); and later now and then in the memory in use. The log
@@ -1750,7 +1757,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
   timestamps or at reading them back. Why is not known, and this mends no fault that was found: every timestamp that is read back is written in the same list, with ray tracing off an A750 ran for
   570 s with both, it stood five times more in none of our lists (once for certain without them), a B580 was lost with no list of the game's begun, and one drove for long with rays and both of these, generated pictures off. What these cards lose by it: F3
   and F1 say that how busy the card is, is not measured (only NVIDIA's driver is asked for that), and F3 names the frame limit where that is reached; `pace` on `auto` does not learn how long the card works for a frame, so a lower rate is held on to for longer after a scene has become lighter; the advisor (`perf_alerts` 2) does not say that the card or the processor holds the frames; the log has no line of the card's
-  time; and "Crawling" (`crawl.rs`), which lives off the same looks, writes no note. What the game itself asks of its card's clock, and the times of generated pictures (`even.rs`), stay.
+  time. "Crawling" (`crawl.rs`), which lives off the same looks, goes by the processor's clock there. What the game itself asks of its card's clock, and the times of generated pictures (`even.rs`), stay.
 * "the card worked 28.3 ms for a frame" in the regular lines (`work.rs`): with a limit of the frame rate, a card that needs longer and longer shows in nothing else.
 * `shot` also writes `<shot>-list.txt`: each draw and dispatch with its programs and what was bound, the order the lists ran in (`RAN`) and what was
   left out (`LEFT OUT`). `t2.5=` is entry 5 of the table in slot 2; `n2.5=` one a program takes by its number alone.
