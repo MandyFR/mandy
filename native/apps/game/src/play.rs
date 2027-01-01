@@ -754,6 +754,9 @@ fn unpacked(free: u64, there: u64) -> u64 {
     (free.saturating_add(there) / GIB).saturating_sub(40).div_euclid(2).min(20).max(there.div_ceil(GIB))
 }
 
+/// What Windows ends a program with that it does not let run, or a library of it: Smart App Control, or a rule of whoever looks after the PC.
+const NOT_LET: u32 = 0xC0E9_0002;
+
 fn outcome(ended: ExitStatus, log: &str) -> Said<u8> {
     let why = || {
         let after = |line: &str| ["the game cannot start: ", "the game ends here: "].iter().find_map(|mark| Some(line.split_once(mark)?.1.trim().to_owned()));
@@ -766,6 +769,10 @@ fn outcome(ended: ExitStatus, log: &str) -> Said<u8> {
             println!("native: the game ended with {ended}{}", why().map_or(String::new(), |why| format!(": {why}")));
             Ok(1)
         }
+        (false, false) if ended.code() == Some(NOT_LET as i32) => Err(format!(
+            "Windows did not let the game's program run ({ended}): Smart App Control, or a rule of this PC, blocks programs it does not know. It is in Windows \
+             Security, under App & browser control"
+        )),
         (false, false) => Err(why().unwrap_or_else(|| format!("the game's program ended before it began ({ended})"))),
     }
 }
@@ -787,6 +794,17 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// A player's start ended so on the first day of 2027, and all it said was a number.
+    #[test]
+    fn a_program_windows_blocks_is_told_of_as_that() {
+        let said = |code: u32, log: &str| outcome(ExitStatus::from_raw(code), log);
+        let why = said(NOT_LET, "").unwrap_err();
+        assert!(why.contains("Smart App Control") && why.contains("0xc0e90002"), "{why}");
+        assert!(said(0xC000_0135, "").unwrap_err().contains("ended before it began"));
+        // (One that was played is no such thing, whatever it ended with.)
+        assert_eq!(said(NOT_LET, BEGINS), Ok(1));
     }
 
     /// The launcher gets the time of both steps once this PC has been through them, and none before: the first one's alone would be a third of it. Every
