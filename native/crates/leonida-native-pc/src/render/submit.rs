@@ -353,6 +353,11 @@ impl Submission {
         })
     }
 
+    /// The card is through with so many calls that sent lists ([`fresh::now`]). Only where that is followed: on a Mac.
+    pub(super) fn is_through(&self, calls: u64) -> bool {
+        self.fresh.as_ref().is_some_and(|behind| behind.look(calls))
+    }
+
     /// `shows` is called before lists are sent, where views of memory made anew have to wait for those sent before ([`fresh`]). Whether that is here.
     pub(super) fn on_sending(&self, shows: Box<dyn Fn(&fresh::Behind) + Send + Sync>) -> bool {
         self.fresh.is_some() && self.shows.set(shows).is_ok()

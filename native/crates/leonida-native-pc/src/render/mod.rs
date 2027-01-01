@@ -371,6 +371,11 @@ pub(crate) fn landed(landing: Landing, bytes: usize, ok: bool) {
     }
 }
 
+/// The card may still read some of these bytes where they lie: nobody else gets them yet.
+pub(crate) fn memory_is_still_read(address: usize, bytes: usize) -> bool {
+    hooks::still_read(address, bytes)
+}
+
 /// Streamed memory goes back to its pool, and others get it: nothing of it may be seen any more.
 pub(crate) fn memory_goes(address: usize, bytes: usize) {
     hooks::streamed_out(address, bytes);

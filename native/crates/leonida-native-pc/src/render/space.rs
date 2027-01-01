@@ -447,6 +447,9 @@ fn runs(mut all: Vec<(u64, u64)>) -> String {
     if text.is_empty() { "nowhere".into() } else { text.join(", ") }
 }
 
+#[path = "lent.rs"]
+mod lent;
+
 /// A buffer over a block of the title's own memory.
 struct Shown {
     resource: ID3D12Resource,
@@ -471,6 +474,8 @@ pub(crate) struct Space {
     /// One for every [`STEP`] of the span.
     parts: Box<[OnceLock<Box<Part>>]>,
     shown: Box<[OnceLock<Shown>]>,
+    /// Runs of pages that come and go.
+    lent: lent::Lent,
     backing: Mutex<Backing>,
     mapper: Arc<Mapper>,
     /// The processor cannot write the card's memory in place: what it writes goes by copies ([`Mapper::carry`]).
@@ -773,6 +778,7 @@ impl Space {
             wide: wide(crate::panels::on_mac()),
             parts: (0..SPAN / STEP).map(|_| OnceLock::new()).collect(),
             shown: (0..SHOWS).map(|_| OnceLock::new()).collect(),
+            lent: lent::Lent::new(),
             backing: Mutex::new(Backing {
                 second,
                 heaps: Vec::new(),
@@ -898,9 +904,10 @@ impl Space {
     /// The block of the title's own memory that stands for an address.
     #[inline]
     fn shown(&self, address: u64) -> Option<&Shown> {
-        match self.shown_at(address / GRANULE) & BLOCK {
+        match usize::from(self.shown_at(address / GRANULE) & BLOCK) {
             0 => None,
-            n => self.shown[usize::from(n) - 1].get(),
+            n if n > SHOWS => self.lent.get(n - SHOWS - 1),
+            n => self.shown[n - 1].get(),
         }
     }
 
@@ -1678,6 +1685,10 @@ impl Space {
     /// Shown in place, the page would be opened by its address for good. Whatever lies there next would be the title's memory too, and a buffer that
     /// begins in the 64 KiB before it, where the card has memory of its own, would have its end nowhere.
     pub(crate) fn copy_for_now(&self, address: u64, len: u64) -> Result<(), String> {
+        if Self::holds(address, len) && self.is_lent(address, len) {
+            // (The card reads it where it is.)
+            return Ok(());
+        }
         let mut there = vec![0; len as usize];
         if !files::copied(address, &mut there) {
             return Err(format!("no memory of the title's to copy at {address:#x}, {len} bytes"));
@@ -2607,6 +2618,7 @@ impl Space {
                 let cached = b.cached.as_ref().map_or(String::new(), |c| format!(", the last {} MiB with a copy {}: {}", c.len() >> 20, if self.frames_on_card { "beside the card and another on it" } else { "on the card" }, c.line()));
                 format!("; the frames' data: {} MiB of the card's and {} MiB of ordinary memory{cached}", b.on_card >> 20, (b.len - b.on_card) >> 20)
             })
+            + &self.lent_line()
             + "; "
             + &self.mapper.line()
             + &if self.copies { format!(", {} of their writes from other memory; {} MiB beside the card in place of its own", c.from_elsewhere.load(Relaxed), mib(&c.beside)) } else { String::new() }

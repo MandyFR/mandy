@@ -1019,6 +1019,11 @@ extern "system" fn view_given_back(record: u64) -> u64 {
     0
 }
 
+/// See [`super::memory_is_still_read`].
+pub(super) fn still_read(address: usize, bytes: usize) -> bool {
+    STATE.get().is_some_and(|s| s.r.space.still_read(address as u64, bytes as u64))
+}
+
 /// Streamed memory goes back to the pager.
 pub(super) fn streamed_out(address: usize, bytes: usize) {
     listening("streamed memory's end", |s| s.buffers.streamed_out(address as u64, bytes as u64));
@@ -1114,6 +1119,7 @@ extern "system" fn frame_ends() -> u64 {
             s.beds.lock().unwrap_or_else(|e| e.into_inner()).frame(r);
         });
         s.r.frame();
+        s.buffers.turn(&|calls| s.lists.is_through(calls));
         super::first_drawn::frame(s.r.ends.all());
         super::path_tracing::frame(&s.r);
         super::frames::ends(s.r.counts.draws.load(Relaxed));

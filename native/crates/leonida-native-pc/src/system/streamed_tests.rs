@@ -377,3 +377,36 @@ fn all_kinds_of_lists_in_any_order() {
     live.iter_mut().for_each(|(asks, _)| p.give_back(asks.list()));
     assert!(is_empty(&p) && WRONG.get() == 0);
 }
+
+#[test]
+fn what_is_for_the_card_is_told_from_what_is_for_the_processor() {
+    let mut p = pool(64 * MB, 32 * MB);
+    let cards = p.cards.clone();
+    let mut a = Asks::new(&[100, 200_000], &[5000, 200_000]);
+    assert!(p.hand_out(a.list()));
+    assert_eq!([0, 1, 2, 3].map(|i| cards.has(a.at(i), [100, 200_000, 5000, 200_000][i])), [false, false, true, true]);
+    assert!(!cards.has(a.at(3), 200_000 + 2 * PAGE) && !cards.has(0, 16) && !cards.has(p.at + 64 * MB, 16), "not past its end, nor what is no memory of the pool's");
+    p.give_back(a.list());
+    assert!([2, 3].iter().all(|&i| !cards.has(a.at(i), 100)) && is_empty(&p));
+}
+
+#[test]
+fn a_page_of_the_cards_is_nobody_elses_while_the_card_reads_it() {
+    let mut p = pool(64 * MB, 32 * MB);
+    let mut a = Asks::new(&[], &[200_000, 5000]);
+    assert!(p.hand_out(a.list()));
+    let [large, small] = [a.at(0), a.at(1)];
+    AWAITED.with_borrow_mut(|all| all.extend([large..large + 200_000, small..small + 5000]));
+    p.give_back(a.list());
+    assert_eq!(p.landing.len(), 2);
+    let mut b = Asks::new(&[], &[200_000, 5000]);
+    assert!(p.hand_out(b.list()));
+    assert!(![b.at(0), b.at(1)].iter().any(|at| [large / PAGE, small / PAGE].contains(&(at / PAGE))), "others, as long as it reads them");
+    AWAITED.with_borrow_mut(Vec::clear);
+    let mut c = Asks::new(&[], &[200_000, 5000]);
+    assert!(p.hand_out(c.list()));
+    assert_eq!((c.at(0), p.landing.len()), (large, 0));
+    p.give_back(b.list());
+    p.give_back(c.list());
+    assert!(is_empty(&p) && WRONG.get() == 0);
+}
