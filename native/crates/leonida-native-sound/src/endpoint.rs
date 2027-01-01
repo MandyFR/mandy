@@ -83,7 +83,7 @@ unsafe fn begin_with(engines: Begin, this: *mut c_void, output: *mut c_void, wor
             });
             became(this, Now::Plays);
             FAILED.store(0, Relaxed);
-            lock(&BREAKS).began(Instant::now(), id_of(named));
+            lock(&BREAKS).began(Instant::now(), On { id: id_of(named), elsewhere: false });
             return answer;
         }
     }
@@ -118,22 +118,44 @@ unsafe fn begin_with(engines: Begin, this: *mut c_void, output: *mut c_void, wor
 #[derive(Default)]
 struct Breaks {
     began: Option<Instant>,
-    output: Option<String>,
+    output: On,
     in_a_row: u32,
 }
 
-static BREAKS: Mutex<Breaks> = Mutex::new(Breaks { began: None, output: None, in_a_row: 0 });
+static BREAKS: Mutex<Breaks> = Mutex::new(Breaks { began: None, output: On { id: None, elsewhere: false }, in_a_row: 0 });
 /// So many times in a row, none of which held for so long, are no accident.
 const OFTEN: u32 = 4;
 const HELD: Duration = Duration::from_secs(6);
 
-/// `Some(None)` means elsewhere began successfully, but its id could not be read.
-fn began_on(named: impl FnOnce() -> Option<String>, elsewhere: Option<Option<String>>) -> Option<String> {
-    elsewhere.unwrap_or_else(named)
+/// The output the engine began on.
+#[derive(Debug, Default, PartialEq)]
+struct On {
+    /// Windows' id of it, if it could be read.
+    id: Option<String>,
+    /// It is one of the others ([`elsewhere`] found it), not the one Windows names.
+    elsewhere: bool,
+}
+
+impl On {
+    /// Two ids that could be read tell. Without one, only which of the two it was does.
+    fn same(&self, other: &On) -> bool {
+        match (&self.id, &other.id) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => self.elsewhere == other.elsewhere,
+        }
+    }
+}
+
+/// `elsewhere` is `Some` if the others were tried; the id in it may be one that could not be read.
+fn began_on(named: impl FnOnce() -> Option<String>, elsewhere: Option<Option<String>>) -> On {
+    match elsewhere {
+        Some(id) => On { id, elsewhere: true },
+        None => On { id: named(), elsewhere: false },
+    }
 }
 
 impl Breaks {
-    /// The engine begins again on `output`; whether what it has breaks off all the time.
+    /// The engine begins again on the output Windows names, `output` its id; whether what it has breaks off all the time.
     fn again(&mut self, now: Instant, output: Option<&str>) -> bool {
         match self.began.take() {
             Some(began) if now.duration_since(began) < HELD => self.in_a_row += 1,
@@ -141,23 +163,15 @@ impl Breaks {
             // (It could not begin meanwhile: that is another matter, [`FAILED`].)
             None => {}
         }
-        self.in_a_row >= OFTEN && same(self.output.as_deref(), output)
+        self.in_a_row >= OFTEN && self.output.same(&On { id: output.map(str::to_owned), elsewhere: false })
     }
 
-    fn began(&mut self, now: Instant, output: Option<String>) {
-        if !same(self.output.as_deref(), output.as_deref()) {
+    fn began(&mut self, now: Instant, output: On) {
+        if !self.output.same(&output) {
             self.in_a_row = 0;
         }
         self.began = Some(now);
         self.output = output;
-    }
-}
-
-fn same(a: Option<&str>, b: Option<&str>) -> bool {
-    match (a, b) {
-        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-        (None, None) => true,
-        _ => false,
     }
 }
 
@@ -586,8 +600,8 @@ mod tests {
         let play = |lasts: &[u64]| {
             let (mut breaks, mut at) = (Breaks::default(), start);
             assert!(!breaks.again(at, None), "the first time");
-            breaks.began(at, None);
-            lasts.iter().map(|&s| (at += Duration::from_secs(s), breaks.again(at, None), breaks.began(at, None)).1).collect::<Vec<_>>()
+            breaks.began(at, named(None));
+            lasts.iter().map(|&s| (at += Duration::from_secs(s), breaks.again(at, None), breaks.began(at, named(None))).1).collect::<Vec<_>>()
         };
         assert_eq!(play(&[2, 2, 2, 2, 2]), [false, false, false, true, true]);
         assert_eq!(play(&[2, 2, 2, 60, 2, 2, 2]), [false; 7], "it held once");
@@ -597,18 +611,18 @@ mod tests {
     #[test]
     fn breaks_of_one_output_are_not_those_of_the_next() {
         let (mut breaks, mut at) = (Breaks::default(), Instant::now());
-        breaks.began(at, Some("A".into()));
+        breaks.began(at, named(Some("A")));
         let mut step = |id: &str, lasted: u64, began: bool| {
             at += Duration::from_secs(lasted);
             let unsteady = breaks.again(at, Some(id));
             if began {
-                breaks.began(at, Some(id.into()));
+                breaks.began(at, named(Some(id)));
             }
             unsteady
         };
         // A breaks off after two seconds, three times.
         assert_eq!([step("A", 2, true), step("A", 2, true), step("A", 2, true)], [false; 3]);
-        // Windows names B: its one break is not A's fourth.
+        // A breaks off a fourth time, and Windows names B: B does not inherit A's count.
         assert!(!step("B", 2, true));
         assert_eq!([step("B", 2, true), step("B", 2, true), step("B", 2, true), step("B", 2, true)], [false, false, false, true]);
     }
@@ -616,11 +630,11 @@ mod tests {
     #[test]
     fn output_ids_are_compared_without_case() {
         let (mut breaks, mut at) = (Breaks::default(), Instant::now());
-        breaks.began(at, Some("A".into()));
+        breaks.began(at, named(Some("A")));
         let mut play = |id: &str| {
             at += Duration::from_secs(2);
             let unsteady = breaks.again(at, Some(id));
-            breaks.began(at, Some(id.into()));
+            breaks.began(at, named(Some(id)));
             unsteady
         };
         assert_eq!([play("a"), play("A"), play("a")], [false; 3]);
@@ -629,52 +643,73 @@ mod tests {
 
     #[test]
     fn began_on_prefers_the_output_elsewhere_started() {
-        assert_eq!(began_on(|| Some("B".into()), Some(Some("C".into()))), Some("C".into()));
+        assert_eq!(began_on(|| Some("B".into()), Some(Some("C".into()))), elsewhere_on(Some("C")));
     }
 
     #[test]
     fn began_on_does_not_fall_back_when_elsewhere_started_without_a_readable_id() {
-        assert_eq!(began_on(|| Some("B".into()), Some(None)), None);
+        assert_eq!(began_on(|| Some("B".into()), Some(None)), elsewhere_on(None));
     }
 
     #[test]
     fn began_on_uses_the_named_output_when_elsewhere_was_not_tried() {
-        assert_eq!(began_on(|| Some("B".into()), None), Some("B".into()));
+        assert_eq!(began_on(|| Some("B".into()), None), named(Some("B")));
     }
 
     #[test]
     fn alternating_outputs_reset_the_break_streak() {
         let (mut breaks, mut at) = (Breaks::default(), Instant::now());
-        breaks.began(at, Some("A".into()));
+        breaks.began(at, named(Some("A")));
         for id in ["B", "A", "B", "A", "B", "A"] {
             at += Duration::from_secs(2);
             assert!(!breaks.again(at, Some(id)));
-            breaks.began(at, Some(id.into()));
+            breaks.began(at, named(Some(id)));
             assert_eq!(breaks.in_a_row, 0, "a different output starts a new streak");
         }
+    }
+
+    fn named(id: Option<&str>) -> On {
+        On { id: id.map(str::to_owned), elsewhere: false }
+    }
+
+    fn elsewhere_on(id: Option<&str>) -> On {
+        On { id: id.map(str::to_owned), elsewhere: true }
     }
 
     #[test]
     fn an_unreadable_elsewhere_output_does_not_make_the_named_output_unsteady() {
         let (mut breaks, mut at) = (Breaks::default(), Instant::now());
-        // C began elsewhere, but Windows could not give us C's id.
-        breaks.began(at, None);
+        // C began elsewhere, and Windows could not give C's id, nor B's.
+        breaks.began(at, elsewhere_on(None));
         for _ in 0..5 {
             at += Duration::from_secs(2);
-            assert!(!breaks.again(at, Some("B")), "B is not the output with the unreadable id");
-            breaks.began(at, None);
+            assert!(!breaks.again(at, None), "B is not the one that broke");
+            breaks.began(at, elsewhere_on(None));
         }
+    }
+
+    #[test]
+    fn an_id_read_only_every_other_time_still_reaches_the_threshold() {
+        let (mut breaks, mut at) = (Breaks::default(), Instant::now());
+        breaks.began(at, named(Some("A")));
+        let mut unsteady = Vec::new();
+        for id in [None, Some("A"), None, Some("A"), None] {
+            at += Duration::from_secs(2);
+            unsteady.push(breaks.again(at, id));
+            breaks.began(at, named(id));
+        }
+        assert_eq!(unsteady, [false, false, false, true, true]);
     }
 
     #[test]
     fn two_unreadable_output_ids_still_reach_the_stereo_threshold() {
         let (mut breaks, mut at) = (Breaks::default(), Instant::now());
-        breaks.began(at, None);
+        breaks.began(at, named(None));
         let mut unsteady = Vec::new();
         for _ in 0..5 {
             at += Duration::from_secs(2);
             unsteady.push(breaks.again(at, None));
-            breaks.began(at, None);
+            breaks.began(at, named(None));
         }
         assert_eq!(unsteady, [false, false, false, true, true]);
     }
@@ -683,11 +718,11 @@ mod tests {
     fn breaks_are_counted_for_the_output_that_really_began() {
         // Windows names B, which never begins; elsewhere begins C instead, and C breaks.
         let (mut breaks, mut at) = (Breaks::default(), Instant::now());
-        breaks.began(at, Some("C".into()));
+        breaks.began(at, elsewhere_on(Some("C")));
         for _ in 0..4 {
             at += Duration::from_secs(2);
             assert!(!breaks.again(at, Some("B")), "B is not the one that broke");
-            breaks.began(at, Some("C".into()));
+            breaks.began(at, elsewhere_on(Some("C")));
         }
         // When Windows names C, the breaks it made are known.
         at += Duration::from_secs(2);
