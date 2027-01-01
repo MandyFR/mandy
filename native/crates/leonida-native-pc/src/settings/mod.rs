@@ -347,6 +347,19 @@ pub fn of_the_card(path: &Path, mandys: &[(&'static str, &'static str)]) {
     opts.iter().filter(|o| matches!(o.def.target, Target::NvapiCvv | Target::Anisotropic16)).for_each(tell);
 }
 
+/// For `play`, before it asks the cards: the one the game will draw with, as the variable and the file have it. Writes nothing.
+/// (Mandy's files have no row for it.)
+pub fn choose_card_as_set(path: &Path) {
+    crate::render::choose_card(card_as_set(path));
+}
+
+/// By its place in the list of cards, from 1; none: Windows' choice.
+fn card_as_set(path: &Path) -> Option<usize> {
+    let text = read(path).ok().flatten().unwrap_or_default();
+    let opts = options(path, &file::File::parse(&text));
+    opts.iter().find(|o| o.def.target == Target::Ours(Ours::Adapter))?.value().map(|which| which as usize)
+}
+
 /// What the player should know of the file.
 pub(crate) fn trouble() -> Option<String> {
     let guard = state();
@@ -1428,6 +1441,17 @@ mod tests {
         }
     }
 
+    /// The menu writes `#2`. Read as a comment, the choice was gone at every start.
+    #[test]
+    fn the_card_chosen_in_the_menu_is_read_again() {
+        for (line, value) in [("adapter = #2", Some(2.0)), ("adapter = #2 ; mine", Some(2.0)), ("adapter = #2 # mine", Some(2.0)), ("adapter = # 2", None), ("adapter = default # 2", None)] {
+            assert_eq!(opt(&mut opts(line), "adapter").value(), value, "{line}");
+        }
+        for (line, value) in [("frame_rate = 60 # 2", Some(60.0)), ("frame_rate = 60 #2", Some(60.0)), ("frame_rate = 60;", Some(60.0))] {
+            assert_eq!(opt(&mut opts(line), "frame_rate").value(), value, "{line}");
+        }
+    }
+
     /// Else a card that has such memory by NVIDIA's driver alone is refused where the pipelines are made, and every one is made in the game.
     #[test]
     fn who_only_compiles_hears_of_the_cards_memory_and_writes_nothing() {
@@ -1447,6 +1471,26 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         of_the_card(&path, &[]);
         assert!(!path.exists() && !crate::render::cvv::asked() && crate::render::samplers::finer_asked());
+        std::fs::remove_dir(&folder).unwrap();
+    }
+
+    /// Else `play` makes the programs for one card and the game draws with another.
+    #[test]
+    fn the_card_in_the_file_is_known_before_the_game() {
+        // (The variable counts before the file.)
+        if std::env::var_os("LEONIDA_NATIVE_ADAPTER").is_some() {
+            return;
+        }
+        let folder = std::env::temp_dir().join(format!("leonida-native-card-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("settings.ini");
+        assert_eq!(card_as_set(&path), None);
+        assert!(!path.exists());
+        for (text, which) in [("[picture]\nadapter = #2\n", Some(2)), ("adapter = default\n", None), ("frame_rate = 60\n", None)] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(card_as_set(&path), which, "{text}");
+        }
+        std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&folder).unwrap();
     }
 
