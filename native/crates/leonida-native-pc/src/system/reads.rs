@@ -215,16 +215,21 @@ impl Lanes {
     /// The engine asks for most things in pieces of 64 KB unpacked, one behind the other. A drive that is behind gives so many answers a second,
     /// and hardly fewer if each has more: a player's gave 4,000 reads of 35 KB and no more, however many stood in line. On a fast one 8 threads got
     /// 412 MB/s piece by piece, and 580 with three in each read.
-    fn behind(&mut self, lane: usize, first: &Read) -> Vec<Underway> {
+    fn behind(&mut self, lane: usize, first: &Read, is_kept: &impl Fn(&Read) -> bool) -> Vec<Underway> {
         /// Unpacking is done by one thread for all of them, so they are not too many.
         const TOGETHER: u64 = 256 << 10;
         /// What lies between two of them is read, too.
         const GAP: u64 = 4 << 10;
         let mut all = Vec::new();
         let Some((file, from, mut end)) = first.piece() else { return all };
-        while let Some((_, _, its_end)) = self.waiting[lane].front().and_then(|next| next.read.piece()).filter(|&(other, at, its_end)| {
-            std::ptr::eq(file, other) && (end..=end + GAP).contains(&at) && its_end - from <= TOGETHER
-        }) {
+        while let Some(next) = self.waiting[lane].front() {
+            let Some((other, at, its_end)) = next.read.piece() else { break };
+            if !std::ptr::eq(file, other) || !(end..=end + GAP).contains(&at) || its_end - from > TOGETHER {
+                break;
+            }
+            if is_kept(&next.read) {
+                break;
+            }
             let Some(next) = self.waiting[lane].pop_front() else { break };
             self.paid[lane] += next.cost() * Self::PRICE[lane];
             end = its_end;
@@ -396,6 +401,22 @@ fn background(threads: usize, on: bool) -> Option<usize> {
     (on && threads >= 3).then(|| threads - 1)
 }
 
+/// What it is kept under once unpacked, where that is done: a texture the console's way, and one of zlib's if any of those are there.
+fn key_for<'a>(store: &'a Option<Store>, read: &Read) -> Option<(&'a Store, Key, &'static File)> {
+    let (Source::File(file, at), Some(store)) = (read.from, store) else { return None };
+    let format = match read.packing {
+        Packing::Blocks(format) => format,
+        Packing::Stream if (store.has_streams() || keeps_all()) && file.name.ends_with(TEXTURES) => STREAM,
+        _ => return None,
+    };
+    Some((store, Key::new(file, at, read.stored, read.bytes, format), file))
+}
+
+/// Whether it is there unpacked: then it is read by itself, and not with what is packed beside it.
+fn is_kept_read(store: &Option<Store>, read: &Read) -> bool {
+    read.packing == Packing::Stream && key_for(store, read).is_some_and(|(store, key, _)| keeps_all() || store.has(&key))
+}
+
 impl Reads {
     /// With `threads` threads and [`helpers`].
     fn new(threads: usize, store: Option<Store>) -> Reads {
@@ -444,6 +465,7 @@ impl Reads {
         let mut room = Room { unpacks_at: Some(THREAD_PRIORITY_NORMAL), ..Room::default() };
         let mut done = None;
         loop {
+            let store = &self.store;
             let (lane, next, behind, spare) = {
                 let mut lanes = lock(&self.lanes);
                 if let Some(lane) = done.take() {
@@ -457,7 +479,11 @@ impl Reads {
                     let wakes = if helps { &self.help } else { &self.more };
                     lanes = wakes.wait(lanes).unwrap_or_else(|e| e.into_inner());
                 };
-                let behind = if lanes.waiting() > self.enough && !self.is_kept(&next.read) { lanes.behind(lane, &next.read) } else { Vec::new() };
+                let behind = if lanes.waiting() > self.enough && !is_kept_read(store, &next.read) {
+                    lanes.behind(lane, &next.read, &|read| is_kept_read(store, read))
+                } else {
+                    Vec::new()
+                };
                 (lane, next, behind, lanes.spare())
             };
             if !helps {
@@ -588,18 +614,7 @@ impl Reads {
 
     /// What it is kept under once unpacked, where that is done: a texture the console's way, and one of zlib's if any of those are there.
     fn key<'a>(&'a self, read: &Read) -> Option<(&'a Store, Key, &'static File)> {
-        let (Source::File(file, at), Some(store)) = (read.from, &self.store) else { return None };
-        let format = match read.packing {
-            Packing::Blocks(format) => format,
-            Packing::Stream if (store.has_streams() || keeps_all()) && file.name.ends_with(TEXTURES) => STREAM,
-            _ => return None,
-        };
-        Some((store, Key::new(file, at, read.stored, read.bytes, format), file))
-    }
-
-    /// Whether it is there unpacked: then it is read by itself, and not with what is packed beside it.
-    fn is_kept(&self, read: &Read) -> bool {
-        read.packing == Packing::Stream && self.key(read).is_some_and(|(store, key, _)| keeps_all() || store.has(&key))
+        key_for(&self.store, read)
     }
 
     /// Fills `out` from its beginning on, and says how far.
