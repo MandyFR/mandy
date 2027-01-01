@@ -516,8 +516,7 @@
       "name": "Spotify radio",
       "author": "c4k3ss",
       "kind": "sound",
-      "version": "v0.3.1",
-      "latest": "v0.3.3",
+      "version": "v0.3.5",
       "repo": "https://github.com/c4k3ss/GTA-VI-Spotify-Radio",
       "licence": "MIT",
       "pitch": {
@@ -543,9 +542,9 @@
       "assets": [
         {
           "name": "vi_radio.asi",
-          "url": "https://github.com/c4k3ss/GTA-VI-Spotify-Radio/releases/download/v0.3.1/vi_radio.asi",
-          "size": 699392,
-          "sha256": "1c8969abb3a1ef08da22320d33a4e056bec09a5c155efa9c75f58e0d8f872732",
+          "url": "https://github.com/c4k3ss/GTA-VI-Spotify-Radio/releases/download/v0.3.5/vi_radio.asi",
+          "size": 1206272,
+          "sha256": "d67ad040871cc89c125218a319880bcdfdcbf9b2325ad7434c2ce5cd9802b7a0",
           "to": "vi_radio.asi"
         }
       ]
