@@ -5,7 +5,7 @@
 //!
 //! These are the usual engine's files (`crates/leonida-hle/src/modules/xgamesave.rs`), and what is done with them is what it does, so that the player may go from
 //! one engine to the other: the version before the newest is called `v<n>.old-<which took its place>`, and what this game did not put there is set aside.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CString, c_char, c_void};
 use std::io::{Error, ErrorKind, Read as _, Result as Io, Write as _};
 use std::path::{Path, PathBuf};
@@ -435,6 +435,39 @@ enum Part<'a> {
 /// Versions another one took the place of, which somebody else held just then: they go with a later save.
 static LEFT: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
+/// For each slot, the version this run's game goes on from: number and [`mark`] of the one it wrote or read last (none: it took the slot away), and whether
+/// that one came behind its back (`told.rs` of the usual engine).
+type Own = (Option<(u64, u64)>, bool);
+static OWN: Mutex<BTreeMap<PathBuf, Own>> = Mutex::new(BTreeMap::new());
+
+/// That version, or the one before it where it is gone or damaged, if whole. But not that one where there is a whole one (`newest`) with a higher number than
+/// it, which may hold more. None also where one of its number has another date: that is it, touched by somebody, or another PC's.
+fn gone_on(slot: &Path, (number, own): (u64, u64), newest: u64) -> Io<Option<Saved>> {
+    let all = versions(slot)?;
+    let is_own = |v: &&Version| mark(v.number, &v.folder) == own;
+    if all.iter().any(|v| v.number == number && !is_own(&v)) {
+        return Ok(None);
+    }
+    for version in all.iter().filter(is_own).chain(all.iter().filter(|v| v.next == Some(own) && newest <= v.number)) {
+        if let Some(saved) = whole(&version.folder)? {
+            return Ok(Some(Saved { number: version.number, ..saved }));
+        }
+    }
+    Ok(None)
+}
+
+/// The game has read this version.
+fn seen(slot: &Path, saved: &Saved) {
+    let read = mark(saved.number, &saved.folder);
+    let next = saved.folder.file_name().and_then(|name| version(&name.to_string_lossy())?.1);
+    let mut own = lock(&OWN);
+    let held = own.get(slot).map(|&(own, _)| own.map(|(_, mark)| mark));
+    // (The one before its own is read where its own is damaged: it still goes on from that.)
+    if held.is_none_or(|own| own != Some(read) && (next.is_none() || next != own)) {
+        own.insert(slot.to_owned(), (Some((saved.number, read)), held.is_some()));
+    }
+}
+
 /// Writes a slot's next version beside the one there is, then puts it in its place.
 fn write(root: &Path, name: &str, shown: Option<&str>, changes: &Changes) -> Result<(), HRESULT> {
     let (slot, patience) = (slot_folder(root, name), Patience::of(PATIENCE));
@@ -446,6 +479,18 @@ fn write(root: &Path, name: &str, shown: Option<&str>, changes: &Changes) -> Res
         // (Or the slot could never be saved to again.)
         Err(e) if e.kind() == ErrorKind::InvalidData => (None, set_aside(&slot, &patience).map_err(|e| failed(name, &e))?),
         Err(e) => return Err(failed(name, &e)),
+    };
+    // Not the newest there is, but what the game goes on from. Where that is not the newest, is gone, or came behind its back, nothing is removed.
+    let held = lock(&OWN).get(&slot).copied();
+    let (before, late) = match (before, held) {
+        (Some(newest), Some((own, late))) => match own.map_or(Ok(None), |own| patience.with(|| gone_on(&slot, own, newest.number))).map_err(|e| failed(name, &e))? {
+            Some(own) => {
+                let late = late || own.folder != newest.folder;
+                (Some(own), late)
+            }
+            None => (Some(newest), true),
+        },
+        (before, _) => (before, false),
     };
     if before.as_ref().is_some_and(|before| before.name != name) {
         return Err(NO_ACCESS);
@@ -489,7 +534,8 @@ fn write(root: &Path, name: &str, shown: Option<&str>, changes: &Changes) -> Res
         }
         number += 1;
     }
-    put_away(&slot, before.as_ref(), number);
+    put_away(&slot, before.as_ref().filter(|_| !late), number);
+    lock(&OWN).insert(slot.clone(), (Some((number, mark(number, &slot.join(format!("v{number}"))))), false));
     Ok(())
 }
 
@@ -512,14 +558,18 @@ fn put_away(slot: &Path, before: Option<&Saved>, made: u64) {
             if !kept {
                 lock(&LEFT).insert(version.folder);
             }
-        } else if version.next.is_some() && version.next == old || lock(&LEFT).contains(&version.folder) {
+        } else if version.next.is_some() && version.next == old || before.is_some() && lock(&LEFT).contains(&version.folder) {
             if !kept || std::fs::remove_dir_all(&version.folder).is_err() {
                 lock(&LEFT).insert(version.folder);
             } else {
                 lock(&LEFT).remove(&version.folder);
             }
-        } else if let Err(e) = out_of_the_way(slot, &version.folder) {
-            tracing::warn!("saves: {} is not this game's to replace and stays: {e}", version.folder.display());
+        } else {
+            // (Nor does it go with a later save.)
+            lock(&LEFT).remove(&version.folder);
+            if let Err(e) = out_of_the_way(slot, &version.folder) {
+                tracing::warn!("saves: {} is not this game's to replace and stays: {e}", version.folder.display());
+            }
         }
     }
 }
@@ -623,6 +673,8 @@ fn remove(root: &Path, name: &str) -> Result<(), HRESULT> {
     match moved {
         Ok(()) => {
             let _ = std::fs::remove_dir_all(&gone);
+            // (What a program that synchronises folders brings back is not the game's own.)
+            lock(&OWN).insert(slot, (None, false));
             Ok(())
         }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
@@ -657,7 +709,9 @@ fn read(root: &Path, name: &str, wanted: Option<Vec<String>>) -> Result<Vec<(Str
         }
         Ok((part.clone(), bytes))
     };
-    wanted.into_iter().map(|n| patience.with(|| read(n))).collect::<Io<_>>().map_err(failed)
+    let parts = wanted.into_iter().map(|n| patience.with(|| read(n))).collect::<Io<_>>().map_err(failed)?;
+    seen(&slot, &saved);
+    Ok(parts)
 }
 
 // ---- As the game asks for it -------------------------------------------------------------------------------------------------------------
@@ -1143,6 +1197,99 @@ mod tests {
         assert_eq!(read(root, "Player", None), Err(NO_ACCESS));
         assert_eq!(write(root, "Player", None, &vec![new("one", b"6")]), Err(NO_ACCESS));
         assert_eq!(there(&slot), ["v5", "v4 old"]);
+    }
+
+    #[test]
+    fn another_pcs_version_is_set_aside_and_never_removed() {
+        let folder = Folder::new();
+        let root = &folder.0;
+        let slot = slot_folder(root, "Player");
+        let save = |n: u8| write(root, "Player", None, &vec![new("one", &[n])]).unwrap();
+        let theirs = |number| {
+            let parts = [("one", Part::New(b"theirs")), ("two", Part::New(b"theirs"))];
+            commit(&slot, number, "Player", "", &parts, &Patience::of(PATIENCE)).unwrap();
+        };
+        let holds = |one: &[u8], two: &[u8]| assert_eq!(all(root, "Player"), [("one".into(), one.to_vec()), ("two".into(), two.to_vec())]);
+        let aside = root.ancestors().nth(2).unwrap().join(ASIDE);
+        // (Versions, not the folders `aside` counts.)
+        let kept = || std::fs::read_dir(&aside).unwrap().flat_map(|of| std::fs::read_dir(of.unwrap().path()).unwrap()).count();
+        write(root, "Player", None, &vec![new("one", &[1]), new("two", b"ours")]).unwrap();
+        // Between two saves, with a higher number: what is not written again is still the game's own.
+        theirs(8);
+        save(2);
+        assert_eq!((there(&slot), kept()), (vec!["v9".into()], 2));
+        holds(&[2], b"ours");
+        save(3);
+        assert_eq!((there(&slot), kept()), (vec!["v10".into(), "v9 old".into()], 2));
+        // Read, it is what the game goes on from; but it came behind its back, so all of it stays.
+        theirs(20);
+        holds(b"theirs", b"theirs");
+        save(4);
+        assert_eq!((there(&slot), kept()), (vec!["v21".into()], 5));
+        holds(&[4], b"theirs");
+        // What comes back into a slot that was taken away.
+        remove(root, "Player").unwrap();
+        theirs(5);
+        save(6);
+        assert_eq!((there(&slot), kept()), (vec!["v6".into()], 6));
+    }
+
+    #[test]
+    fn what_was_left_to_go_stays_where_another_pcs_version_came() {
+        let folder = Folder::new();
+        let root = &folder.0;
+        let slot = slot_folder(root, "Player");
+        write(root, "Player", None, &vec![new("one", b"1")]).unwrap();
+        write(root, "Player", None, &vec![new("one", b"2")]).unwrap();
+        // As if somebody had held the first one when the second took its place.
+        let old = versions(&slot).unwrap().into_iter().find(|v| v.next.is_some()).unwrap().folder;
+        std::fs::rename(&old, slot.join("v1")).unwrap();
+        lock(&LEFT).insert(slot.join("v1"));
+        commit(&slot, 8, "Player", "", &[("one", Part::New(b"theirs"))], &Patience::of(PATIENCE)).unwrap();
+        write(root, "Player", None, &vec![new("one", b"3")]).unwrap();
+        assert_eq!(there(&slot), ["v9"]);
+        let aside = std::fs::read_dir(root.ancestors().nth(2).unwrap().join(ASIDE)).unwrap();
+        let mut kept: Vec<_> = aside.flat_map(|of| std::fs::read_dir(of.unwrap().path()).unwrap()).map(|v| v.unwrap().file_name()).collect();
+        kept.sort();
+        assert_eq!(kept, ["v1", "v2", "v8"]);
+        assert!(!lock(&LEFT).contains(&slot.join("v1")));
+    }
+
+    #[test]
+    fn a_damaged_version_does_not_lead_back_behind_a_newer_whole_one() {
+        let folder = Folder::new();
+        let root = &folder.0;
+        let slot = slot_folder(root, "Player");
+        write(root, "Player", None, &vec![new("one", b"old"), new("two", b"old")]).unwrap();
+        write(root, "Player", None, &vec![new("two", b"new")]).unwrap();
+        commit(&slot, 8, "Player", "", &[("one", Part::New(b"old")), ("two", Part::New(b"new"))], &Patience::of(PATIENCE)).unwrap();
+        std::fs::remove_file(slot.join("v2").join("1")).unwrap();
+        write(root, "Player", None, &vec![new("one", b"new")]).unwrap();
+        assert_eq!(all(root, "Player"), [("one".into(), b"new".to_vec()), ("two".into(), b"new".to_vec())]);
+        assert_eq!(there(&slot), ["v9"]);
+        // And where its number lies between the two, which a damaged one had set apart.
+        std::fs::create_dir(slot.join("v12")).unwrap();
+        write(root, "Player", None, &vec![new("two", b"newer")]).unwrap();
+        commit(&slot, 11, "Player", "", &[("one", Part::New(b"new")), ("two", Part::New(b"newer"))], &Patience::of(PATIENCE)).unwrap();
+        std::fs::remove_file(slot.join("v13").join("1")).unwrap();
+        write(root, "Player", None, &vec![new("one", b"newer")]).unwrap();
+        assert_eq!(all(root, "Player"), [("one".into(), b"newer".to_vec()), ("two".into(), b"newer".to_vec())]);
+        assert_eq!(there(&slot), ["v14"]);
+    }
+
+    #[test]
+    fn a_version_with_another_date_is_not_gone_back_from() {
+        let folder = Folder::new();
+        let root = &folder.0;
+        let slot = slot_folder(root, "Player");
+        write(root, "Player", None, &vec![new("one", b"old"), new("two", b"old")]).unwrap();
+        write(root, "Player", None, &vec![new("one", b"new")]).unwrap();
+        let manifest = std::fs::File::options().write(true).open(slot.join("v2").join(MANIFEST)).unwrap();
+        manifest.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(86_400 * 365 * 40)).unwrap();
+        drop(manifest);
+        write(root, "Player", None, &vec![new("two", b"new")]).unwrap();
+        assert_eq!(there(&slot), ["v3"]);
+        assert_eq!(all(root, "Player"), [("one".into(), b"new".to_vec()), ("two".into(), b"new".to_vec())]);
     }
 
     #[test]
