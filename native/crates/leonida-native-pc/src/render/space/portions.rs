@@ -626,7 +626,11 @@ mod tests {
         // Nothing leads to the heaps any more: they go.
         space.mapper.settle();
         frames(2);
-        assert_eq!((space.lock().closed.len(), space.lock().open.len()), (0, 1));
+        let heaps = {
+            let backing = space.lock();
+            (backing.closed.len(), backing.open.len())
+        };
+        assert_eq!(heaps, (0, 1));
         assert!(space.line().contains("portions of the title's memory: "), "{}", space.line());
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
@@ -714,7 +718,11 @@ mod tests {
         frames(&space, 3 * UNUSED);
         space.mapper.settle();
         frames(&space, LOOKED_AT);
-        assert!(space.lock().open.is_empty() && space.lock().closed.is_empty());
+        let none = {
+            let backing = space.lock();
+            backing.open.is_empty() && backing.closed.is_empty()
+        };
+        assert!(none);
         // (A driver may hold the pages for a moment longer than the heap over them is there.)
         let gone = (0..200).any(|n| {
             std::thread::sleep(std::time::Duration::from_millis(u64::from(n > 0) * 10));

@@ -593,6 +593,17 @@ mod tests {
 
     /// VIrage 1.1.2 puts the one pass of the short track into the series' own folder.
     #[test]
+    fn a_log_with_a_lost_card_is_told_from_another() {
+        let temp = tempfile::tempdir().unwrap();
+        let log = temp.path().join("victory.log");
+        assert!(!card_stopped(&log), "no log");
+        fs::write(&log, "host GPU device removed: a present (0x887A0005)").unwrap();
+        assert!(card_stopped(&log));
+        fs::write(&log, "the game ended (0xC0000005)").unwrap();
+        assert!(!card_stopped(&log));
+    }
+
+    #[test]
     fn the_short_tracks_pass_is_found_where_it_lies() {
         let temp = tempfile::tempdir().unwrap();
         assert!(!track_outcome(temp.path(), &SHORT).0 && figures_of(temp.path()).is_none(), "nothing was flown");
@@ -842,6 +853,13 @@ fn pass_folders(series: &Path) -> Vec<PathBuf> {
     passes
 }
 
+/// Whether the game's log says that the graphics card was lost: DXGI's numbers for it, as either engine writes them.
+fn card_stopped(log: &Path) -> bool {
+    let Ok(said) = fs::read(log) else { return false };
+    let said = String::from_utf8_lossy(&said).to_ascii_lowercase();
+    ["0x887a0005", "0x887a0006", "0x887a0007", "0x887a0020"].iter().any(|number| said.contains(number))
+}
+
 /// How `track` ended, for the history: whether PortWatch can take it, and why not.
 fn track_outcome(series: &Path, track: &Course) -> (bool, String) {
     let passes = pass_folders(series);
@@ -972,6 +990,9 @@ fn portwatch(base: &Path, config: &Config, board: &Board, track: &Course, contro
             }
         }
         Err(error) => says = format!("{error:#}"),
+    }
+    if !good && card_stopped(&dir.join("victory.log")) {
+        says = format!("The graphics card stopped during the run, so the game closed. A lighter board or lower settings may get through. {says}");
     }
     if let Some([mean, median, low]) = figures_of(&series) {
         says += if says.ends_with('.') { "" } else { "." };

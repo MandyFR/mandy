@@ -864,7 +864,7 @@
         "setting.desired_fps.label": "Hedef kare hızı",
         "setting.directional_screen_space_shadow_quality.about": "Güneşin nesnelere yakın küçük gölgelerinin inceliği.",
         "setting.directional_screen_space_shadow_quality.label": "Güneş ekran gölgeleri",
-        "setting.directional_shadow_quality.about": "Güneş gölgelerinin inceliği.",
+        "setting.directional_shadow_quality.about": "Güneş gölgelerinin inceliği. Işın izleme açıkken “RT güneş gölgeleri” geçerlidir.",
         "setting.directional_shadow_quality.label": "Güneş gölge kalitesi",
         "setting.dlss_rr.about": "Işın izlemeli ışık ve yansımalardaki greni temizler. Kare hızına mal olur. DLSS’li NVIDIA RTX.",
         "setting.dlss_rr.label": "DLSS Ray Reconstruction",
