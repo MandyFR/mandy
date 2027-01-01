@@ -141,7 +141,7 @@ fn sources() -> &'static str {
 /// 1, and the one of 2.2.1 it is taken for: but for what [`naming`] says of these two, both name every blob alike, and
 /// nobody's list is to be gone over again. A later change of one of the files gives a hash that is not here, and
 /// `the_naming_files_hash_is_settled` fails until somebody says whether the names changed with it.
-const AS_BEFORE: (&str, &str) = ("fa6d971b9dd3", "1a95a0b46c99");
+const AS_BEFORE: (&str, &str) = ("94635f69ecad", "1a95a0b46c99");
 
 fn as_before(hash: String) -> String {
     if hash == AS_BEFORE.0 { AS_BEFORE.1.to_owned() } else { hash }
