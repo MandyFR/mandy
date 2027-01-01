@@ -416,8 +416,13 @@ pub(crate) fn free_on_disk(folder: &Path) -> u64 {
 
 /// Whether the disk of a folder has room for what is kept only to save time. The last of it belongs to the saves, and to Windows.
 pub(crate) fn roomy(folder: &Path) -> bool {
+    lacking(free_on_disk(folder)) == 0
+}
+
+/// So many bytes are to be freed before a disk with `free` of them has that room.
+pub(crate) fn lacking(free: u64) -> u64 {
     const STAYS: u64 = 4 << 30;
-    free_on_disk(folder) >= STAYS
+    STAYS.saturating_sub(free)
 }
 
 fn room_left(root: &Path) -> u64 {
