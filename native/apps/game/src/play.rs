@@ -228,7 +228,7 @@ fn begin(exe: &Path, only_prepares: bool) -> Said<u8> {
     list(&at.here, &at.made);
     // (Once more: somebody may have played with the other engine meanwhile.)
     keep_saves(&at.data)?;
-    run(&at, &program, game, &card.kind, &format!("{}|{}|{made_for}", parts.maker.display(), game.display()), only_prepares)
+    run(&at, &program, game, (&card.kind, card.memory), &format!("{}|{}|{made_for}", parts.maker.display(), game.display()), only_prepares)
 }
 
 /// The line for the player if a library of Media Foundation's, which the game asks Windows for, does not load: an N edition of Windows has none,
@@ -755,9 +755,9 @@ fn keep_saves(data: &Path) -> Said<Option<PathBuf>> {
     super::kept::keep(data).map_err(|e| format!("the saves could not be copied first, and without that this engine does not touch them: {e}"))
 }
 
-/// Runs the game to its end. An error: it ended before it began. `kind`: of the card, which the player's settings go by. `raw_by`: how the game has the raw forms of some programs made, should the player want
+/// Runs the game to its end. An error: it ended before it began. `kind`: of the card, which the player's settings go by, and how many bytes of memory it has. `raw_by`: how the game has the raw forms of some programs made, should the player want
 /// raw reflections (`render/rr/made.rs`).
-fn run(at: &Folders, program: &Path, game: &Path, kind: &str, raw_by: &str, only_prepares: bool) -> Said<u8> {
+fn run(at: &Folders, program: &Path, game: &Path, (kind, memory): (&str, u64), raw_by: &str, only_prepares: bool) -> Said<u8> {
     let _ = std::fs::create_dir_all(at.log.parent().unwrap_or(&at.made));
     let _ = std::fs::remove_file(&at.log);
     let mut run = Command::new(program);
@@ -767,7 +767,7 @@ fn run(at: &Folders, program: &Path, game: &Path, kind: &str, raw_by: &str, only
         ("LEONIDA_NATIVE_CACHE_DIR", &at.config.cache_dir),
         ("LEONIDA_NATIVE_DATA_DIR", &at.config.data_dir),
     ]);
-    run.env("LEONIDA_NATIVE_RAW_BY", raw_by).env("LEONIDA_NATIVE_CARD", kind);
+    run.env("LEONIDA_NATIVE_RAW_BY", raw_by).env("LEONIDA_NATIVE_CARD", kind).env("LEONIDA_NATIVE_CARD_BYTES", memory.to_string());
     if only_prepares {
         run.env(render::ONLY_PREPARES, "1");
     }

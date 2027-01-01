@@ -86,7 +86,9 @@ pub(super) fn wanted() -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
     *ASKED.get_or_init(|| {
         let of = |name| std::env::var(name).ok();
-        by_itself(of("LEONIDA_NATIVE_ASYNC_KEPT").as_deref(), of(leonida_native_menu::does::CARD).as_deref(), crate::render::card_memory(), crate::panels::on_wine())
+        // (Asked before there is a device.)
+        let memory = of(leonida_native_menu::does::CARD_BYTES).and_then(|bytes| bytes.trim().parse().ok()).unwrap_or(0);
+        by_itself(of("LEONIDA_NATIVE_ASYNC_KEPT").as_deref(), of(leonida_native_menu::does::CARD).as_deref(), memory, crate::panels::on_wine())
     })
 }
 

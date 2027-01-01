@@ -251,6 +251,8 @@ pub(crate) fn told(def: &Setting, r#as: As, key: &str, pick: Option<usize>, inst
 
 /// The kind of card the game's programs are made for (`amd-64-rdna2`), as whoever starts the game says it.
 pub const CARD: &str = "LEONIDA_NATIVE_CARD";
+/// How many bytes of memory it has, by the same: known before the game's program has a card.
+pub const CARD_BYTES: &str = "LEONIDA_NATIVE_CARD_BYTES";
 
 fn is_radeon(card: &str) -> bool {
     card.starts_with("amd-")
