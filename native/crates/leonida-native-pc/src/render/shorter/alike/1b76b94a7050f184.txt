@@ -1,0 +1,318 @@
+# People's layered clothes and skin: finished axes, threads that lie one way. Each strip another layer of the eight; the pictures go over them from slowly to fast.
+# (Beside the pack's own a word or so in a quarter of the rounds ends on the next of the 127 steps the threads' direction is kept in. Beside one made
+# with LEONIDA_NATIVE_FAST_FP=0 (LEONIDA_NATIVE_TEST_PACK) none does.)
+rounds 12
+again 8
+target 256 256
+front own
+each
+rounded 0 1 2 3 4 5           # the pack's own may join a product with a sum where ours does not
+hand COLOR0 u 0 7            # the layer
+hand TEXCOORD0 along 1
+hand TEXCOORD1 f -1 1        # the normal, and how wet
+hand TEXCOORD1.3 f 0 1.1
+hand TEXCOORD2 along 0.7     # two decals
+hand TEXCOORD3.3 f -0.2 1.2  # snow
+hand TEXCOORD4 f -3 3        # from the eye
+hand TEXCOORD7 f 0 1.2       # blood
+hand TEXCOORD8 f 0 1.2
+hand TEXCOORD11 along 0.5    # where the four patterns lie
+hand TEXCOORD17 along 0.9
+hand TEXCOORD18 along 0.6    # the dirt's sheet
+hand TEXCOORD12 f 0 1        # the place, for the line water left
+hand TEXCOORD16 f 1 2
+# The draw: how many folds there are and how it burns, where the material begins, the folds' pictures.
+b128 f 0 1
+b128 @2 one 0x1200 0x0 0x4001200 0x1200
+b128 @7 = 32
+b128 @8 one 0 0 0x80000000
+b128 @9 = 220 221 222
+b129 f 0.1 1
+b129 @24 one 1.0 0.0
+kind e0.20 raw
+size e0.20 1100
+# The material, 64 words in. Its pictures: which layer, folds, masks, wear.
+e0.20 u 0 0xffffffff
+e0.20 @8 = 200 201 202 203
+# A layer: what it has, how it shines, its metal.
+e0.20 @12+4*8 one 0 4 0x10000 0x20000 0x30004 0x40004 4 0x50004
+e0.20 @13+4*8 f 0 1
+e0.20 @14+4*8 f 0 1
+e0.20 @44+4*8 f 0.2 1.4
+e0.20 @45+4*8 f 0.2 1.4
+e0.20 @76+4*8 one 0.0 0.5 1.0 1.5
+e0.20 @77+4*8 one 0.0 0.6 1.0
+e0.20 @78+4*8 one 0.0 0.5 -0.3
+e0.20 @108+4*8 f 0 1
+e0.20 @109+4*8 f 0 1
+e0.20 @110+4*8 f 0 1
+e0.20 @140+4*8 f -2 2
+e0.20 @141+4*8 f -2 2
+e0.20 @142+4*8 f -0.5 0.5
+e0.20 @172+4*8 f -2 2
+e0.20 @173+4*8 f -2 2
+e0.20 @174+4*8 f -0.5 0.5
+e0.20 @204+4*8 f -2 2
+e0.20 @205+4*8 f -2 2
+e0.20 @206+4*8 f -0.5 0.5
+e0.20 @236+4*8 f -2 2
+e0.20 @237+4*8 f -2 2
+e0.20 @238+4*8 f -0.5 0.5
+e0.20 @268+4*8 f -2 2
+e0.20 @269+4*8 f -2 2
+e0.20 @270+4*8 f -0.5 0.5
+e0.20 @300+4*8 f -2 2
+e0.20 @301+4*8 f -2 2
+e0.20 @302+4*8 f -0.5 0.5
+e0.20 @332+4*8 f -2 2
+e0.20 @333+4*8 f -2 2
+e0.20 @334+4*8 f -0.5 0.5
+e0.20 @364+4*8 f -2 2
+e0.20 @365+4*8 f -2 2
+e0.20 @366+4*8 f -0.5 0.5
+e0.20 @396+4*8 f -2 2
+e0.20 @397+4*8 f -2 2
+e0.20 @398+4*8 f -0.5 0.5
+e0.20 @428+4*8 f -2 2
+e0.20 @429+4*8 f -2 2
+e0.20 @430+4*8 f -0.5 0.5
+# Whether a pattern is turned over, and how strong it is.
+e0.20 @207+4*8 one 0 4
+e0.20 @271+4*8 one 0 4
+e0.20 @335+4*8 one 0 4
+e0.20 @399+4*8 one 0 4
+e0.20 @239+4*8 one 0.0 0.4 1.0 0.8
+e0.20 @303+4*8 one 0.0 0.4 1.0 0.8
+e0.20 @367+4*8 one 0.0 0.4 1.0 0.8
+e0.20 @431+4*8 one 0.0 0.4 1.0 0.8
+# The weave, the threads and how they lie; the patterns and their samplers.
+e0.20 @492+4*8 one 204 205
+e0.20 @493+4*8 one 206 207
+e0.20 @494+4*8 = 208
+e0.20 @524+4*8 one 209 210 211 212
+e0.20 @525+4*8 one 209 210 211 212
+e0.20 @526+4*8 one 209 210 211 212
+e0.20 @527+4*8 one 209 210 211 212
+e0.20 @556+4*8 u 0 200
+e0.20 @557+4*8 u 0 200
+e0.20 @558+4*8 u 0 200
+e0.20 @559+4*8 u 0 200
+# The second palette of worn places: none for some.
+e0.20 @621+4*8 one 0 0x80605040 0xff203040 0x40a0b0c0
+# The material as a whole.
+e0.20 @908 one 0 1 2 3
+e0.20 @909 f 0.2 0.8
+e0.20 @910 f 0.2 0.8
+e0.20 @911 f 0 1
+e0.20 @912 one 0.0 0.7 1.0
+e0.20 @916 one 0.0 0.9 1.0
+e0.20 @920+4*8 f 0 1
+e0.20 @923+4*8 f -1 1
+e0.20 @956 u 0 0xffffffff
+e0.20 @960 u 0 0xffffffff
+e0.20 @963 one 0.3 0.6 2.0
+e0.20 @964 one 0.0 0.5
+e0.20 @965 one 0.0 0.6 1.0 -0.4
+e0.20 @966 one 0.0 0.0 0.7
+e0.20 @967 f 0 0.6
+# The draw's own words: which record it has, which bit names the layer by a picture.
+t131 u 0 7
+t131 @5 u 0 7
+t131 @6 one 0 0 4
+t130 f 0 1
+t130 @18 u 0 3
+t130 @19 f 0 0.4
+t132 f -1 1
+size s3 128
+s3 u 0 3
+s3 @1+12 u 0 7
+s3 @7+12 bits 0 16 u 0 0xffff
+s3 @7+12 bits 16 16 u 0 3
+kind e0.82 raw
+size e0.82 1024
+e0.82 one 0 2 4 6 1 0xffffffff
+# A decal: three pictures or colours, its strength, three ramps, which part of the body.
+size s1 256
+s1 u 0 0xffffffff
+s1 @0+25 one 213 214 0 214
+s1 @1+25 one 215 0 215
+s1 @2+25 one 216 0 216
+s1 @16+25 one 1.0 0.4 1.6
+s1 @20+25 one 0 512 0x8200 0x700000 0x700200 0x11000 0x10000 0x1000
+s1 @24+25 one 0x40ff 0xff 0xffff 0x2003
+# What lies on the person: a line of water, snow, blood, burns.
+size s0 416
+s0 f 0 1
+s0 @0+104 f 0.1 0.9
+s0 @32+104 u 0 0xffffffff
+s0 @44+104 f 0 4
+s0 @65+104 f 0.2 1.5
+s0 @73+104 f 0 0.5
+s0 @76+104 f 0 0.3
+s0 @91+104 one 2 2 0 3
+s0 @93+104 one 0 1
+s0 @102+104 u 0x34002800 0x3bff3bff
+size s2 256
+s2 u 0 0xffffffff
+size s4 128
+s4 one 216 217
+# The surfaces' record and the frame's.
+t128 f 0.1 0.9
+t128 @1 f 0.2 0.9
+t128 @94 = 0x3400
+t128 @110 = 0x34003900 0x3a003000
+t128 @120 = 0x3c003800 0x34003000
+t128 @123 = 0x42000000
+t128 @126 = 0x37000000
+t128 @133 one 4 4 0
+t129 f 0.1 0.9
+t129 @76 = 0.01 0.06 0.5 4.0 0.4 0.3
+t129 @78 = 0.3 1.6 0.4 0.35
+t129 @373 = 0x60002000 0x50004000
+t129 @380 u 0 63
+t129 @432 = 0.1 0.8
+t129 @453 u 0 7
+# Pictures: of the material (200 to 212, 217), of the decals (213 to 216), of the folds (220 to 222), of what lies over it.
+# (One layer to a round, where a picture names it: see `-split` for quads with several.)
+kind h200 2D
+size h200 1 1
+half h200
+h200 f 0 1
+kind h201 2D
+size h201 64 64
+mips h201 7
+half h201
+h201 f 0 1
+kind h202 2D
+size h202 64 64
+mips h202 7
+half h202
+h202 f 0 1
+kind h203 2D
+size h203 64 64
+mips h203 7
+half h203
+h203 f 0 1
+kind h204 2D
+size h204 64 64
+mips h204 7
+half h204
+h204 f 0 1
+kind h205 2D
+size h205 64 64
+mips h205 7
+half h205
+h205 f 0 1
+kind h206 2D
+size h206 64 64
+mips h206 7
+half h206
+h206 f 0 1
+kind h207 2D
+size h207 64 64
+mips h207 7
+half h207
+h207 f 0 1
+kind h208 2D
+size h208 64 64
+mips h208 7
+half h208
+h208 f 0 1
+kind h209 2D
+size h209 64 64
+mips h209 7
+half h209
+h209 f 0 1
+kind h210 2D
+size h210 64 64
+mips h210 7
+half h210
+h210 f 0 1
+kind h211 2D
+size h211 64 64
+mips h211 7
+half h211
+h211 f 0 1
+kind h212 2D
+size h212 64 64
+mips h212 7
+half h212
+h212 f 0 1
+kind h213 2D
+size h213 64 64
+mips h213 7
+half h213
+h213 f 0 1
+kind h214 2D
+size h214 64 64
+mips h214 7
+half h214
+h214 f 0 1
+kind h215 2D
+size h215 64 64
+mips h215 7
+half h215
+h215 f 0 1
+kind h216 2D
+size h216 64 64
+mips h216 7
+half h216
+h216 f 0 1
+kind h217 2D
+size h217 64 64
+mips h217 7
+half h217
+h217 f 0 1
+h200 f 0 0.125
+kind h220 2DA
+size h220 32 32 2
+half h220
+h220 f 0 1
+kind h221 2DA
+size h221 32 32 2
+half h221
+h221 f 0 1
+kind h222 2DA
+size h222 32 32 2
+half h222
+h222 f 0 1
+h221 f 0 0.07
+size s5 64 64
+mips s5 7
+half s5
+s5 f 0 1
+size s6 64 64
+mips s6 7
+half s6
+s6 f 0 1
+size s7 64 64
+mips s7 7
+half s7
+s7 f 0 1
+size s8 64 64
+mips s8 7
+half s8
+s8 f 0 1
+size s9 64 64
+mips s9 7
+half s9
+s9 f 0 1
+size s10 64 64
+mips s10 7
+half s10
+s10 f 0 1
+kind e0.110 2D
+size e0.110 64 64
+mips e0.110 7
+half e0.110
+e0.110 f 0 1
+kind e0.143 2D
+size e0.143 64 64
+mips e0.143 7
+half e0.143
+e0.143 f 0 1
+kind e0.160 2D
+size e0.160 64 64
+mips e0.160 7
+half e0.160
+e0.160 f 0 1

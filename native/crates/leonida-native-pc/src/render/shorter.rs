@@ -33,6 +33,10 @@
 //! with 8, 3 % and more without any; for 48e74d16, of which the pack has a form of ours already, -26 to -28 % where there are lamps. Its sums are taken in another
 //! order. Beside a pack made without fast floats up to 19 of a million pixels differ by more than a thousandth of themselves (the pack's own: up to 11), none by
 //! more than 0.6 % (the pack's own: 1.4 %), and each has a number that has one there.
+//! The clothes and skin of people (1b76b94a, 5ab3a670, 06d8cea6; 94d28115; addd6405, with holes; c51614f3; 62f761fb, 87649fe3) come from one source, which reads a layer
+//! where it lies: -27 to -48 %. (Pairs with the last three ran packed, [`super::packed`], and are usual ones with these.) What is written is within a step of a 16-bit number of the
+//! pack's own, in whole and in split quads (`front own` of a recipe hands them their values). Two more with holes (3847458f, ee8a4445) stay as they are: they leave at a
+//! hole, and what stands beside it depends on values of pixels that are gone.
 //! A sixth (940c2635, the light from the probes for what light goes through) has the values of the game's own arithmetic too, for 7 to 12 % less where
 //! surfaces are large and nothing less where every pixel is another one.
 //! A seventh (34fb51b8, the light that bounces) is the pack's own source as it is now, for packs made before it: it reads the light round a point four
@@ -47,7 +51,7 @@
 //! packed and what is handed on weighs most: 3 to 37 % and 19 to 24 % less than the pack's packed form, with the same values bit for bit.
 //! The shadows of the foliage with bones (9b330a4c, and ff2afa5e, whose leaves flutter) share the wind in the same way: 45 to 51 % less than the pack's where there is
 //! wind, a third less with sixteen things to a group, 3 to 10 % less without wind.
-//! Of 31 more of the game's programs the pack's code is, word for word, that of one of these, and so is what they bind: ours runs in their place too.
+//! Of 34 more of the game's programs the pack's code is, word for word, that of one of these, and so is what they bind: ours runs in their place too.
 //! With other cards they are off until they were looked at there. `LEONIDA_NATIVE_SHORTER=0` turns them off, `=1` on, `=<hash>[,...]` all but those named.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -251,6 +255,8 @@ fn on(nvidia: bool, off: &Off, all: &'static [Shorter], hash: u64, stage: Stage,
 mod alike;
 #[cfg(test)]
 mod assembled;
+#[cfg(test)]
+mod front;
 #[cfg(test)]
 mod listing;
 #[cfg(test)]
