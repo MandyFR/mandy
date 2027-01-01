@@ -1311,6 +1311,12 @@ impl Short {
         (self.unkept == 0 || self.why.is_some()) && self.made > 0 && self.made * 10 >= self.planned
     }
 
+    /// Whether it brought the list on at all, where there was no memory: a hundredth of its work. A PC that makes less at each start would wait at hundreds of
+    /// them for it, so that counts like nothing. (One that makes a hundredth and less than a tenth goes on, and has less to do each time.)
+    pub(crate) fn gained(&self) -> bool {
+        self.made > 0 && self.made * 100 >= self.planned
+    }
+
     /// Whether it ended for want of memory: that says nothing of the list, nor of the driver.
     pub(crate) fn had_no_memory(&self) -> bool {
         self.why == Some(NoAnswer::NoMemory) && !self.stood

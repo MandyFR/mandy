@@ -16,7 +16,7 @@ const CARD: &str = "LEONIDA_TEST_FALSE_CARD";
 /// `<what>:<number>`, with commas between them: `lose`, `crash`, `short` (no memory for it), `stop` (the player stops it all there), `cut` (the same once
 /// it is said to be made, and before its blob is on the drive), `short-kept` (no memory in the last step, as it comes to that one), `crash-kept` and `lose-kept` (only while its blob is kept, the
 /// latter twice), `lose-kept-always`; `gone:<n>`: the card is gone for good once so many are made; `dry`: no memory again and again, behind one that was made;
-/// `low:<n>`: once so many are made there is memory for one process alone; `hangs`; `takes-long`: nothing, but the time in which one has to be finished is short.
+/// `low:<n>`: once so many are made there is memory for one process alone; `spent:<n>`: and for none at all; `hangs`; `takes-long`: nothing, but the time in which one has to be finished is short.
 const GOES_WRONG: &str = "LEONIDA_TEST_FALSE_CARD_WRONG";
 const THESE: &str = "LEONIDA_TEST_FALSE_CARD_THESE";
 const STORE: &str = "LEONIDA_TEST_FALSE_CARD_STORE";
@@ -139,6 +139,7 @@ fn a_process() {
     // (`made` has five bytes for each.)
     let gone = || size(at.join("lost")) != lost || gone_from.is_some_and(|from| size(at.join("made")) >= from * 5);
     let low_from = wrong("low").map(|n| n.parse::<u64>().unwrap());
+    let spent_from = wrong("spent").map(|n| n.parse::<u64>().unwrap());
     let hangs = wrong("hangs").is_some();
     for (nth, n) in these.into_iter().enumerate() {
         say(format!("at {n}"));
@@ -160,7 +161,7 @@ fn a_process() {
             unanswered(NoAnswer::CardLost)
         }
         let is_low = at.join("low").exists() && std::fs::read_dir(&runs).unwrap().count() > 1;
-        if is("short", n) || is_low {
+        if is("short", n) || is_low || spent_from.is_some_and(|from| size(at.join("made")) >= from * 5) {
             unanswered(NoAnswer::NoMemory)
         }
         if is("stop", n) {
@@ -324,6 +325,12 @@ const SCENES: &[Scene] = &[
     // good: with more memory it is tried again, and here it is.
     ("no-memory-at-all", ALL, &[("bone-dry", ""), ("bone-dry", ""), ("bone-dry", ""), ("", "")], |c| {
         c[..3].iter().all(|c| early(c) && c.done == 0) && c[..2].iter().all(|c| c.next == "Make") && c[2].next.starts_with("Dry") && well(&c[3], &[])
+    }),
+    // And where each start makes a few, here three to nine of 1,200: the PC would wait at each, hundreds of times. (Four at work: up to three more than `spent`.)
+    ("memory-for-a-few-at-each-start", 1_200, &[("spent:3", ""), ("spent:9", ""), ("spent:15", ""), ("", "")], |c| {
+        let made = [c[0].done, c[1].done.saturating_sub(c[0].done), c[2].done.saturating_sub(c[1].done)];
+        c[..3].iter().all(|c| early(c) && c.why.contains("close other programs")) && made.iter().all(|made| (3..=9).contains(made))
+            && c[..2].iter().all(|c| c.next == "Make") && c[2].next.starts_with("Dry") && c[3].why == "well" && c[3].done == 1_200
     }),
     // All are made, and only the last step never finds the memory: that step is given up after the second time, and nothing is due any more.
     ("no-memory-while-kept", ALL, &[("short-kept:33", ""), ("short-kept:33", ""), ("short-kept:33", ""), ("short-kept:33", "")], |c| {

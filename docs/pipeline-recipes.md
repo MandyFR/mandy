@@ -45,7 +45,7 @@ to is no such failure, and the next start goes on from there: the graphics card 
 (Windows restarts its driver, or another program brings it down). What was in hand then is made at the
 end, one at a time, and is never counted as a pipeline this PC has none of. A PC that is short of memory twenty times
 ends the making for that start. That is no failure of the list either, and the next start goes on; it helps to close
-other programs before it. But three such starts in a row that made nothing at all are enough: the game then begins
+other programs before it. But three such starts in a row, each of which made less than a hundredth of what was left, are enough: the game then begins
 without the list and makes what it needs while playing, until half as much memory again is free as those starts had at
 the most, or a week has passed since the last of them (`no-gain <id> <MiB> <day>` in `recipes-done.txt`). Where all is made and only the last step finds no memory, that
 step is given up for this translation after the second time, as when it fails: each process keeps what it made itself.

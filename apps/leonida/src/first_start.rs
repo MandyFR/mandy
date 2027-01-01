@@ -46,8 +46,8 @@ const WENT_ON: &str = "went-on";
 /// The word of an attempt that ended because the PC was short of memory ([`Short::why`]). That is no failure of the list, and may be another day: it does
 /// not count, and the next start makes one more attempt.
 const NO_MEMORY: &str = "no-memory";
-/// The word of one that ended so and made nothing at all, with how much memory was free as it began (MiB) and the day. After so many in a row the game starts
-/// without the list ([`Due::Dry`]): a PC that never has the memory would wait at every start, for nothing.
+/// The word of one that ended so and made next to nothing ([`Short::gained`]), with how much memory was free as it began (MiB) and the day. After so many in a
+/// row the game starts without the list ([`Due::Dry`]): a PC that never has the memory would wait at every start, for nothing.
 const NO_GAIN: &str = "no-gain";
 const DRY: usize = 3;
 /// But so many days behind the last one it is tried again whatever is free, so that no PC is shut out for good.
@@ -64,7 +64,7 @@ enum Due {
     Make,
     /// Failed `TRIES` times for this list: the game starts without it.
     GaveUp,
-    /// The last [`DRY`] attempts found no memory and made nothing. The game starts without it until clearly more is free than the most they had (MiB), or some
+    /// The last [`DRY`] attempts found no memory and made next to nothing. The game starts without it until clearly more is free than the most they had (MiB), or some
     /// days have passed since the last of them (on that day): [`is_worth_another`].
     Dry(u64, u64),
 }
@@ -73,7 +73,7 @@ enum Due {
 /// precompile returned an error. Only that one ([`FAILED`]) counts towards giving up: an attempt the player closed
 /// (the window, the launcher's Stop) leaves its `started` alone and is simply made again, so closing it twice never lets the game
 /// start without the list (it did: two closes on a 4070, 2026-12-09). Nor does one that did a good part of it
-/// ([`WENT_ON`]), nor one the PC had no memory for ([`NO_MEMORY`]); but [`DRY`] of those in a row that made nothing are enough for a while.
+/// ([`WENT_ON`]), nor one the PC had no memory for ([`NO_MEMORY`]); but [`DRY`] of those in a row that made next to nothing are enough for a while.
 fn due(note: &str, id: &str) -> Due {
     let (mut tried, mut dry, mut had, mut day) = (0, 0, 0, 0);
     for line in note.lines() {
@@ -928,14 +928,15 @@ fn folder_lock(dir: &Path, wait: bool) -> Option<std::fs::File> {
 
 /// What the note gets after a precompile that ended with `made`: `done`, `not-made`, or nothing when it was
 /// interrupted (the player's stop, Ctrl+C): that attempt leaves its `started` line alone ([`due`]). `went-on` for one
-/// that did a good part of it ([`Short::went_on`]), else `no-memory` where the PC was short of it, or `no-gain` if that made nothing.
+/// that did a good part of it ([`Short::went_on`]), else `no-memory` where the PC was short of it, or `no-gain` if that made next to nothing
+/// ([`Short::gained`]).
 fn note_after(made: &anyhow::Result<()>, interrupted: bool) -> Option<&'static str> {
     match (interrupted, made) {
         (true, _) => None,
         (false, Ok(())) => Some("done"),
         (false, Err(e)) if e.downcast_ref().is_some_and(Short::went_on) => Some(WENT_ON),
         (false, Err(e)) if e.downcast_ref().is_some_and(Short::had_no_memory) => {
-            Some(if e.downcast_ref().is_some_and(|short: &Short| short.made > 0) { NO_MEMORY } else { NO_GAIN })
+            Some(if e.downcast_ref().is_some_and(Short::gained) { NO_MEMORY } else { NO_GAIN })
         }
         (false, Err(_)) => Some(FAILED),
     }
@@ -1078,15 +1079,20 @@ mod tests {
         assert_eq!(due("not-made a\nwent-on b\nnot-made a\n", "a"), Due::GaveUp, "another list");
     }
 
-    /// A PC that was short of memory may have more of it tomorrow: however often, and however little was made, the next start tries again. What else failed
-    /// counts as before.
+    /// A PC that was short of memory may have more of it tomorrow: the next start tries again, and however often where each brings the list on. What else
+    /// failed counts as before.
     #[test]
     fn a_pc_short_of_memory_never_gives_the_list_up() {
         let short = |made, why| Err(anyhow::Error::from(Short { unmade: 1_000 - made, planned: 1_000, made, why, ..Default::default() }));
         let memory = Some(NoAnswer::NoMemory);
-        assert_eq!([0, 3, 300].map(|made| note_after(&short(made, memory), false)), [Some(NO_GAIN), Some(NO_MEMORY), Some(WENT_ON)]);
+        // (Of a thousand that were left.)
+        assert_eq!([0, 3, 9].map(|made| note_after(&short(made, memory), false)), [Some(NO_GAIN); 3], "next to nothing");
+        assert_eq!([10, 99, 100].map(|made| note_after(&short(made, memory), false)), [Some(NO_MEMORY), Some(NO_MEMORY), Some(WENT_ON)]);
         assert_eq!(note_after(&short(3, memory), true), None, "the player stopped it");
-        // But three in a row that made nothing are enough, until clearly more is free than the most they had.
+        // One is much of a short list, and nothing is no gain where nothing was left either (the last step alone found no memory).
+        let of = |made, planned| note_after(&Err(anyhow::Error::from(Short { unmade: planned - made, planned, made, why: memory, ..Default::default() })), false);
+        assert_eq!([of(1, 100), of(1, 101), of(0, 0)], [Some(NO_MEMORY), Some(NO_GAIN), Some(NO_GAIN)]);
+        // But three in a row that made next to nothing are enough, until clearly more is free than the most they had.
         let after = |note: &str| due(&note.replace(';', "\n"), "a");
         assert_eq!(after("no-gain a 3000;no-gain a 2000"), Due::Make);
         assert_eq!(after("no-gain a 3000 8;no-gain b 9000 9;no-gain a 2000 8;no-gain a 2500 9"), Due::Dry(3000, 9));
@@ -1856,18 +1862,30 @@ mod tests {
         assert!(!is_worth_another((0, 100), None, 100) && is_worth_another((0, 100), Some(GB), 100), "it was not known then");
     }
 
-    /// Three starts found no memory and made nothing: the game begins without the list at each one after that, and takes no time for it. With half as much
-    /// again as they had at the most it is tried once more; if that brings nothing either, that much is no longer enough.
+    /// Three starts found no memory and made nothing, or thirteen of a hundred thousand: the game begins without the list at each one after that, and takes no
+    /// time for it. With half as much again as they had at the most it is tried once more; if that brings nothing either, that much is no longer enough.
     #[test]
     fn a_pc_that_is_always_short_of_memory_does_not_wait_at_every_start() {
-        let root = sides_root("dry");
-        let said = side(&root, "dry", "dry", &[]);
-        let _ = std::fs::remove_dir_all(&root);
-        let (made, note) = said.split_once('#').unwrap();
-        // (The tenth is a week behind the seventh, and the last one a week behind that.)
-        assert_eq!(made, "mmm---m--m-m", "{note}");
-        let times = |word: &str| note.split(';').filter(|line| line.starts_with(word)).count();
-        assert_eq!((times("started"), times("no-gain"), times("done")), (6, 5, 1), "{note}");
+        for what in ["dry", "a-few"] {
+            let root = sides_root(what);
+            let said = side(&root, "dry", what, &[]);
+            let _ = std::fs::remove_dir_all(&root);
+            let (made, note) = said.split_once('#').unwrap();
+            // (The tenth is a week behind the seventh, and the last one a week behind that.)
+            assert_eq!(made, "mmm---m--m-m", "{what}: {note}");
+            let times = |word: &str| note.split(';').filter(|line| line.starts_with(word)).count();
+            assert_eq!((times("started"), times("no-gain"), times("done")), (6, 5, 1), "{what}: {note}");
+        }
+    }
+
+    /// The real steps count in days and in bytes: in seconds the week were over in seven of them, and in MiB there were never any memory.
+    #[test]
+    fn the_real_day_is_a_day_and_the_real_memory_is_in_bytes() {
+        let today = Real::default().today();
+        // (From October 2025 to the end of 2099.)
+        assert!((20_362..47_482).contains(&today), "{today}");
+        let left = Real::default().memory_left();
+        assert!(left.is_none_or(|left| left > 64 << 20), "{left:?}");
     }
 
     /// The shipped list on this PC with an empty cache: the count and the bytes a first start asks for are those of the
@@ -2398,8 +2416,9 @@ mod tests {
             return;
         }
         if mode == "dry" {
-            // `ensure` at starts of a PC with so many GiB free, on such a day: those that began to make the list, and the note. The last one is well.
-            struct Dry(u64, bool, bool, u64);
+            // `ensure` at starts of a PC with so many GiB free, on such a day, that makes none or so few: those that began to make the list, and the note. The
+            // last one is well.
+            struct Dry(u64, bool, bool, u64, usize);
             impl Steps for Dry {
                 fn identity(&mut self, _pipelines: &Path) -> anyhow::Result<String> {
                     Ok("B1".to_owned())
@@ -2423,14 +2442,15 @@ mod tests {
                     self.1 = true;
                     crate::warm::note_planned(true);
                     let why = Some(leonida_gpu::pipeline::unanswered::NoAnswer::NoMemory);
-                    if self.2 { Ok(()) } else { Err(crate::warm::Short { unmade: 9, planned: 9, why, ..Default::default() }.into()) }
+                    if self.2 { Ok(()) } else { Err(crate::warm::Short { unmade: 100_000 - self.4, planned: 100_000, made: self.4, why, ..Default::default() }.into()) }
                 }
             }
             let (game, list) = (root.join("title").join("title.exe"), root.join("list.bin"));
+            let few = if what == "a-few" { 13 } else { 0 };
             let mut made = String::new();
             let starts = [(4, 1), (3, 1), (4, 2), (4, 2), (3, 2), (5, 3), (6, 3), (6, 4), (8, 9), (2, 10), (3, 16), (3, 17)];
             for (start, (free, day)) in starts.into_iter().enumerate() {
-                let mut steps = Dry(free, false, start + 1 == starts.len(), day);
+                let mut steps = Dry(free, false, start + 1 == starts.len(), day, few);
                 ensure_with(&game, &list, &mut steps);
                 made.push(if steps.1 { 'm' } else { '-' });
             }
