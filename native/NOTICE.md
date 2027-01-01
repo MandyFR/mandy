@@ -2069,3 +2069,12 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After recompdev's Tequila 1.2 (`059a684e`, thefrizzynero, GPL-3.0-or-later), which names EngineHook: a player who turns the upscaler off gets every pixel drawn, and a
   picture over 4,096 pixels keeps the engine's size. Ours goes by the place where the engine asks for its size, which was there already.
+
+`crates/leonida-native-pc/src/render/gdeflate_*.rs`, `render/gdeflate_store/`, and their part in `files.rs`, `files_card.rs` and `limit.rs`
+
+- From recompdev's Tequila 1.2 (`9df44be1`, `9d977d1f`, `2bb22426`, thefrizzynero, GPL-3.0-or-later): textures packed for the card once and unpacked by the card itself
+  through DirectStorage, with the store on the disk, what fills it and the way back to the game's files. It names EngineHook's `enginehook-cache` and
+  EngineHook-Revamped's store with a cap,
+  and for the loader EngineHook's queue of requests (SavageCore, `crates/enginehook-d3d12/src/storage/`) and EngineHook-Revamped's way back to the files (Volteone,
+  `crates/enginehook-adapter/src/dstorage/tern.rs`), all GPL-3.0-or-later. Ours: the key by the game's archives and the mods' files, one switch for all of it, and how it goes through this
+  program's own copies of textures.

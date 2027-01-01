@@ -13,6 +13,7 @@
 //! - Left out, and said: MFG Unlocker and OptiScaler, which stand in for libraries of NVIDIA's that this engine has its own way with. So are the other files beside `leonida.exe` that go by a name of Windows' (`dxgi.dll`,
 //!   `version.dll`, `dinput8.dll`...): they act with the usual engine only, and the log names them ([`under_windows_names`]).
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HANDLE, HMODULE};
@@ -57,6 +58,13 @@ pub unsafe fn begin(base: usize, size: u32, entry: u32) {
     leonida_lua::start();
 }
 
+/// The files of the mods that were loaded, which may change what the game shows: the name, the length and the date of each.
+pub fn files_of_mods() -> &'static [String] {
+    MARKS.get().map_or(&[], Vec::as_slice)
+}
+
+static MARKS: OnceLock<Vec<String>> = OnceLock::new();
+
 /// A picture was made: the Lua mods have their turn. (One look at a number while there are none.)
 pub fn tick() {
     leonida_lua::tick();
@@ -73,6 +81,8 @@ fn files(base: usize, size: u32, entry: u32) {
         }
     }
     let Some(all) = what_is_loaded(beside.as_deref(), &dirs, &loaders, mod_files::fills_the_pause_menu()) else { return };
+    let menus = beside.iter().chain(&dirs).map(|dir| dir.join("plugins"));
+    let _ = MARKS.set(loaders.iter().cloned().chain(dirs.iter().cloned().chain(menus).flat_map(|dir| files_in(&dir, WITH_CONTENT))).filter_map(|file| marked(&file)).collect());
     // (Before them: one that ends the program as it is loaded is then the last thing the log has.)
     tracing::info!("mods: loading {all}");
     let before = ours(base);
@@ -142,9 +152,22 @@ fn plugins(beside: Option<&Path>, dirs: &[PathBuf]) -> Vec<String> {
 
 /// The names of the files of these `kinds` that lie right in `dir`.
 fn mods_in(dir: &Path, kinds: &[&str]) -> Vec<String> {
+    files_in(dir, kinds).iter().map(|file| mod_files::file_stem(file)).collect()
+}
+
+fn files_in(dir: &Path, kinds: &[&str]) -> Vec<PathBuf> {
     let is_mod = |file: &PathBuf| file.is_file() && kinds.iter().any(|kind| mod_files::has_ext(file, kind));
     let files = std::fs::read_dir(dir).into_iter().flat_map(|files| files.flatten().map(|file| file.path()));
-    files.filter(is_mod).map(|file| mod_files::file_stem(&file)).collect()
+    files.filter(is_mod).collect()
+}
+
+/// What a mod is made of but for what it writes itself (its settings, its log).
+const WITH_CONTENT: &[&str] = &["dll", "asi", "lua", "rpf", "ytd"];
+
+fn marked(file: &Path) -> Option<String> {
+    let is = file.metadata().ok()?;
+    let date = is.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    Some(format!("{} {} {date}", file.display().to_string().to_lowercase(), is.len()))
 }
 
 /// The call by which a host loads the game, `LoadLibraryExW`: where the main program has that function's address, what stood there before the mods came, and
