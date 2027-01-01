@@ -1596,6 +1596,13 @@ Now and then a present takes some tens of milliseconds in the driver. The thread
 only keeps the window's turn (`State::turn`), so the engine's next frame need not wait for that. Not with AMD's library.
 `LEONIDA_NATIVE_PRESENT_UNLOCKED=0`: it keeps the lock, as before.
 
+**With a mod that draws over the picture** (`guests.rs`). A mod's menu puts itself before the window's present and draws into the buffer that is about to be
+shown, by the queue it saw the engine's lists go to. Direct3D lets only the queue a window's buffers were made on write them, and removes the device for a
+list of another's (`DXGI_ERROR_ACCESS_DENIED`, 0x887A002B). So with generated pictures on, the game ends as such a menu comes up. Most menus draw in another
+way, and nobody can tell beforehand. So the loss itself is kept in `window-by-engine.txt` beside the settings, and from the next start on the buffers are made on
+the engine's queue. The pictures wait there behind what the engine drew and come out less evenly (on an RTX 4070 with FSR's: a tenth of them under 9 ms apart
+and a tenth over 23, where with a queue of its own they were 15 to 17 ms apart).
+
 ### Frame generation through Streamline
 
 `render/streamline.rs`. DLSS's pictures come from our own path (`dlssg.rs`, shown by a thread of ours: `screen_generated.rs`) or from NVIDIA's Streamline, which
@@ -2044,6 +2051,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_ANISO=<0 to 16>`, `LEONIDA_NATIVE_ANISO_ALL=0` | samples for surfaces seen at a slant (16); only where the engine's sampler asks for several itself |
 | `LEONIDA_NATIVE_STATIC_ANISO=0` | the anisotropic samplers in programs (the ground and other surfaces) keep the engine's 4 or 8 samples instead of 16. They keep them too where `LEONIDA_NATIVE_ANISO` or the player's `anisotropic_16` says something else than 16 |
 | `LEONIDA_NATIVE_ROAD_NORMALS=0` | the bridges' concrete reads its normal maps at the finer level the upscaler asks for, as the engine has it. Otherwise it reads them through a sampler without that (`render/samplers.rs`, `TWINS`): its grooves made rings under headlights |
+| `LEONIDA_NATIVE_WINDOW_QUEUE=1`, `=0` | while pictures are generated, the window has a queue of its own whatever happened, or never one. By itself it has one until the card was lost because somebody drew over the picture by the engine's queue (0x887A002B); from the next start on the buffers stay on that queue (`guests.rs`, `window-by-engine.txt` beside the settings) |
 | `LEONIDA_NATIVE_PRESENT_UNLOCKED=0` | the thread that shows generated pictures keeps the window's lock while it presents |
 | `LEONIDA_NATIVE_RENDER_PICTURES_BESIDE=<0\|1>` | generated pictures are made on the engine's queue (`0`) or beside its next frame (`1`); by itself beside it on cards with more than 10 GiB |
 | `LEONIDA_NATIVE_RENDER_WAIT=0` | a draw whose pipeline is not made yet is left out instead of waiting up to 5 s |

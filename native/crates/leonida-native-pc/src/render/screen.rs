@@ -28,7 +28,7 @@ use super::slow::{self, On};
 use super::stood::Aside;
 use super::submit::lock;
 use super::textures::{Tex, Textures};
-use super::{frames, generate, hdr, pictures, reflex, refresh, streamline, warp};
+use super::{frames, generate, guests, hdr, pictures, reflex, refresh, streamline, warp};
 use crate::classic::xefg;
 use crate::d3d::err;
 use crate::panels::Pane;
@@ -505,7 +505,9 @@ impl State {
         let through = self.chain.as_ref().is_some_and(|c| c.through) || self.chain.is_none() && streamline::has_reflex();
         // (Not for every film without generated pictures.)
         let wanted = !through && generate::wanted().is_ok_and(|each| each > 0 || self.front.is_some() && generate::stands().0 > 0);
-        if wanted == self.front.is_some() {
+        // (Or the engine's in the place of its own, for who draws into the buffers by that one.)
+        let wanted = wanted.then(guests::draw);
+        if wanted == self.front.as_ref().map(|f| f.engines) {
             return Ok(());
         }
         self.catch_up()?;
@@ -516,8 +518,12 @@ impl State {
         // (Numbers of the other queue's.)
         self.sheets.iter_mut().for_each(|s| s.until = 0);
         self.generated.anew();
-        self.front = if wanted { Some(Front::new(&self.device)?) } else { None };
-        reflex::generates(wanted);
+        self.front = match wanted {
+            Some(true) => Some(Front::by(&self.device, self.queue.clone())?),
+            Some(false) => Some(Front::new(&self.device)?),
+            None => None,
+        };
+        reflex::generates(wanted.is_some());
         Ok(())
     }
 }
@@ -792,6 +798,8 @@ struct Flight {
 struct Front {
     queue: Queue,
     air: Air,
+    /// The queue is the engine's after all ([`guests`]).
+    engines: bool,
 }
 
 impl Front {
@@ -802,7 +810,12 @@ impl Front {
     fn of(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE, priority: D3D12_COMMAND_QUEUE_PRIORITY, what: &'static str) -> Result<Front, String> {
         let desc = D3D12_COMMAND_QUEUE_DESC { Type: kind, Priority: priority.0, ..Default::default() };
         let queue = Queue::new(device, &desc).map_err(err(what))?;
-        Ok(Front { queue, air: Air { kind, ..Air::new(device)? } })
+        Ok(Front { queue, air: Air { kind, ..Air::new(device)? }, engines: false })
+    }
+
+    /// The engine's own in the place of one of the window's.
+    fn by(device: &ID3D12Device, queue: Queue) -> Result<Front, String> {
+        Ok(Front { queue, air: Air::new(device)?, engines: true })
     }
 }
 
