@@ -378,6 +378,8 @@ What the console did twice because it had to, a program can do once (`emit/bitco
 * **A killed pixel's numbers** (`LEONIDA_NATIVE_SHADER_KILLS_FORGOTTEN`, `opt/lean/killed.rs`) are not made at all: the console takes its lane out of the mask, so each register written
   behind that keeps what it held, and here each of them was a choice. A killed pixel writes no target and no depth. Only what its quad asks for, what goes to memory, what the program's way
   and the place of a read hang on stays as it was. And what kills a pixel is said once, not again in front of each target.
+* **A fraction** (`LEONIDA_NATIVE_SHADER_FRACTIONS_PLAIN`, `opt/lean/fractions.rs`) is not compared with one where the number cannot be below nought: only there can a card give one, which
+  the console never does. The noise the game makes of a pixel's place takes two at a time.
 
 ## What an AMD compiler has no register for
 

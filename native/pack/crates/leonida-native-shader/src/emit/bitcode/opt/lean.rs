@@ -68,6 +68,7 @@ use crate::emit::shader::{
 mod fields;
 mod killed;
 mod forms;
+mod fractions;
 mod guarded;
 mod mesh;
 mod outputs;
@@ -2360,6 +2361,7 @@ impl Module {
                 if passes & FOLD != 0 {
                     changed |= crate::emit::fields_once() && self.lean_take_fields_once();
                     changed |= crate::emit::kills_forgotten() && self.lean_forget_killed();
+                    changed |= crate::emit::fractions_plain() && self.lean_plain_fractions();
                     changed |= self.lean_simplify_select_trees();
                     changed |= self.lean_narrow_guarded_selects();
                     changed |= self.lean_prune();

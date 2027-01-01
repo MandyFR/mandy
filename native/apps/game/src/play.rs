@@ -110,6 +110,7 @@ const SPARED: &[(&str, &str, &str)] = &[
     ("", "LEONIDA_NATIVE_SHADER_QUADS_IN_TWO", "-pairs"),
     ("", "LEONIDA_NATIVE_SHADER_ROWS_ONCE", "-tables"),
     ("", "LEONIDA_NATIVE_SHADER_KILLS_FORGOTTEN", "-killed"),
+    ("", "LEONIDA_NATIVE_SHADER_FRACTIONS_PLAIN", "-fractions"),
     ("", "LEONIDA_NATIVE_SHADER_CABLES", "-cables"),
 ];
 /// The kinds of card whose packs changed when nobody else's did: with which number, and what goes behind it for them. The last ones of a number stay
@@ -1340,8 +1341,8 @@ mod tests {
     #[test]
     fn a_switch_has_the_pack_made_again_for_its_own_cards() {
         let all = |value: &'static str| move |_: &str| Some(value.to_owned());
-        let nvidia = "-rows-ends-hits-gradients-endless-bursts-rounds-ahead-behind-fields-outputs-pairs-tables-killed-cables";
-        let other = "-bounds-values-guards-reads-votes-ahead-behind-fields-outputs-pairs-tables-killed-cables";
+        let nvidia = "-rows-ends-hits-gradients-endless-bursts-rounds-ahead-behind-fields-outputs-pairs-tables-killed-fractions-cables";
+        let other = "-bounds-values-guards-reads-votes-ahead-behind-fields-outputs-pairs-tables-killed-fractions-cables";
         for (kind, off) in [("nvidia-32", nvidia), ("nvidia-32-without-rays", nvidia), ("other-32", other)] {
             assert_eq!((without(kind, all("0")).as_str(), again(6, kind), again(3, kind)), (off, ".1", ""), "{kind}");
         }
@@ -1369,10 +1370,11 @@ mod tests {
         // stands in the text of each shorter program since it was written: all 57 were followed as compiled, with a number far too high. Two compute
         // programs open views without one, by numbers of the renderer's own lists. What is done once on both sides of a branch or for
         // all rounds, how bits are taken, where a vertex is handed on, and how a quad is asked, are no mends: the program gives what it gave.)
-        const NOT_ASKED: [&str; 13] = [
+        const NOT_ASKED: [&str; 14] = [
             "LEONIDA_NATIVE_SHADER_CABLES",
             "LEONIDA_NATIVE_SHADER_ENDLESS_LIGHT",
             "LEONIDA_NATIVE_SHADER_FIELDS_ONCE",
+            "LEONIDA_NATIVE_SHADER_FRACTIONS_PLAIN",
             "LEONIDA_NATIVE_SHADER_KILLS_FORGOTTEN",
             "LEONIDA_NATIVE_SHADER_FOG_BURSTS",
             "LEONIDA_NATIVE_SHADER_ONCE_AHEAD",

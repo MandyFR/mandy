@@ -509,6 +509,13 @@ pub(crate) fn kills_forgotten() -> bool {
     *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_KILLS_FORGOTTEN").ok().as_deref()))
 }
 
+/// `LEONIDA_NATIVE_SHADER_FRACTIONS_PLAIN` (on; `0` off, [`on_by_default`]): with [`set_lean`], and with [`lean_part::VALUES`], the fraction of a number that
+/// cannot be below nought is not compared with one (`bitcode/opt/lean/fractions.rs`). In [`crate::SWITCHES`].
+pub(crate) fn fractions_plain() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_FRACTIONS_PLAIN").ok().as_deref()))
+}
+
 /// An AMD card programs are made for with the care its driver wants ([`set_radeon`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Radeon {
