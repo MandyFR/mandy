@@ -71,6 +71,13 @@
 //!   from the first lane;
 //! * 3b471c12, 4e65e428, 565cc0b3, 68029c67, 84cab312, 8f9eb68d, 9146291b, 93cbd0fb and e6d8226a were never held against the pack's own off the game.
 //!
+//! A Mac's card (`ON_A_MAC`) has those compute programs that were set beside its own pack's on an M4 Max, under Wine and Apple's D3DMetal. The same words, but for numbers so small
+//! that Metal makes nought of them: 10efcf59 -89 %, 11eeb27c -63 %, 2809db6c -80 to -91 %, 34d88edf -30 to -62 %, 3811b073 -50 %, 4fb41636 -24 %, 764ca63d -40 %, 7ddd1b51 -89 %,
+//! 87bf9e3f -13 to -23 %, 9d1d228b -77 to -90 %, d3e5b737 -47 to -58 %. Others end on other last bits, and a few words in a hundred thousand are more than a step of a half float apart:
+//! 17e73620 -63 %, 2f03a2df -55 %, 65de113e -62 to -69 %, 804b342c -61 to -72 %, 8cb27ccf -28 %, 922e1d0e -69 to -72 %, be6ce5d8 -64 %, fd465200 -47 %; of 291822a2, -39 %, it is one in
+//! a hundred, all of them below 0.0002. Left out there: 84cab312 and 93cbd0fb are slower (+4 and +49 %), 3d002bca, 51e19585 and f753697c no quicker; the lighting in tiles
+//! (1cd9bc63, 48e74d16, 1702071f, a9a0b814) has other binding data in that pack; mesh programs were not tried.
+//!
 //! Of 31 more of the game's programs the pack's code is, word for word, that of one of these, and so is what they bind: ours runs in their place too.
 //! `LEONIDA_NATIVE_SHORTER=0` turns them off, `=1` on, `=<hash>[,...]` all but those named.
 use std::sync::OnceLock;
@@ -82,6 +89,7 @@ use super::renewed::{declared, part};
 const NVIDIA: u32 = 0x10de;
 const AMD: u32 = 0x1002;
 const INTEL: u32 = 0x8086;
+const APPLE: u32 = 0x106b;
 
 struct Shorter {
     hash: u64,
@@ -128,18 +136,25 @@ const ON_INTEL: &[u64] = &[
     0x10ef_cf59_eb60_cca7, 0x2809_db6c_31de_483d, 0x2f03_a2df_1050_3cef, 0x65de_113e_23fa_4fdd, 0x804b_342c_b4b9_d1e9, 0x9d1d_228b_02e5_6a96,
     0xb22a_16a1_7897_6e1b, 0xd3e5_b737_ea7c_c150, 0xfd46_5200_3220_8bed,
 ];
+/// With a Mac's, which takes the rows made for NVIDIA's: its card has 32 lanes to a wave as well. Each was set beside the pack's own on an M4 Max (see the module).
+const ON_A_MAC: &[u64] = &[
+    0x10ef_cf59_eb60_cca7, 0x11ee_b27c_2d15_980d, 0x17e7_3620_4a05_a105, 0x2809_db6c_31de_483d, 0x2918_22a2_79c0_7067, 0x2f03_a2df_1050_3cef,
+    0x34d8_8edf_583f_3778, 0x3811_b073_4e38_9cd6, 0x4fb4_1636_9fc5_0b6e, 0x65de_113e_23fa_4fdd, 0x764c_a63d_aec9_c616, 0x7ddd_1b51_1732_d145,
+    0x804b_342c_b4b9_d1e9, 0x87bf_9e3f_2bf2_f052, 0x8cb2_7ccf_2d50_c606, 0x922e_1d0e_e1e1_9a85, 0x9d1d_228b_02e5_6a96, 0xbe6c_e5d8_49d5_1127,
+    0xd3e5_b737_ea7c_c150, 0xfd46_5200_3220_8bed,
+];
 /// Those that are for other cards alone: the one in NVIDIA's pack ends on other last bits.
 const NOT_ON_NVIDIA: &[u64] = &[0xb22a_16a1_7897_6e1b];
 
-/// The renderer's card is NVIDIA's.
+/// The renderer's card takes the rows made for NVIDIA's: one of theirs, or a Mac's.
 static ON_NVIDIA: AtomicBool = AtomicBool::new(false);
 /// Whose it is.
 static VENDOR: AtomicU32 = AtomicU32::new(0);
 
-/// Says whose card the renderer draws with, before the first program is asked for.
-pub(super) fn drawn_with(vendor: u32) {
-    ON_NVIDIA.store(vendor == NVIDIA, Relaxed);
-    VENDOR.store(vendor, Relaxed);
+/// Says whose card the renderer draws with, before the first program is asked for. A `mac`'s says it is AMD's.
+pub(super) fn drawn_with(vendor: u32, mac: bool) {
+    ON_NVIDIA.store(vendor == NVIDIA || mac, Relaxed);
+    VENDOR.store(if mac { APPLE } else { vendor }, Relaxed);
 }
 
 /// Which are not to run.
@@ -160,6 +175,7 @@ impl Off {
             "" if vendor == NVIDIA => Self::None,
             "" if vendor == AMD => Self::AllBut(ON_AMD),
             "" if vendor == INTEL => Self::AllBut(ON_INTEL),
+            "" if vendor == APPLE => Self::AllBut(ON_A_MAC),
             "" | "0" | "off" | "false" | "no" => Self::All,
             named => Self::Some(named.split(',').filter_map(|n| u64::from_str_radix(n.trim().trim_start_matches("0x"), 16).ok()).collect()),
         }
@@ -434,7 +450,7 @@ mod tests {
     #[test]
     fn the_switch_takes_words_and_programs() {
         const SOFTWARE: u32 = 0x1414;
-        for vendor in [NVIDIA, AMD, INTEL, SOFTWARE] {
+        for vendor in [NVIDIA, AMD, INTEL, APPLE, SOFTWARE] {
             assert_eq!([Some("1"), Some(" ON ")].map(|v| Off::read(v, vendor)), [Off::None, Off::None]);
             assert_eq!([Some("0"), Some("off")].map(|v| Off::read(v, vendor)), [Off::All, Off::All]);
             let named = Off::read(Some("5c6224a6bc3a4066, 0x9e67b86ced357358"), vendor);
@@ -447,6 +463,17 @@ mod tests {
         for (vendor, grid) in [(AMD, false), (INTEL, true)] {
             assert!(unsaid(vendor).iter().all(|off| !off.has(0x2809_db6c_31de_483d) && off.has(0x3b47_1c12_2be7_9b3e) && off.has(0xfd46_5200_3220_8bed) != grid && off.has(0xd3e5_b737_ea7c_c150) != grid), "{vendor:x}");
         }
+    }
+
+    /// What runs by itself on a Mac is a compute program with a row among NVIDIA's, each named once; and by that card's number alone.
+    #[test]
+    fn a_mac_has_the_compute_programs_that_were_set_beside_its_own() {
+        for (n, hash) in ON_A_MAC.iter().enumerate() {
+            assert!(!ON_A_MAC[..n].contains(hash), "{hash:016x} twice");
+            assert!(on_a_card(true, ALL).any(|s| s.hash == *hash && s.stage == Stage::Compute), "{hash:016x}");
+        }
+        let off = Off::read(None, APPLE);
+        assert!(off == Off::AllBut(ON_A_MAC) && ON_AMD.iter().all(|hash| !off.has(*hash)) && off.has(0x93cb_d0fb_e56c_13e3) && !ON_A_MAC.iter().all(|hash| !Off::read(None, AMD).has(*hash)));
     }
 
     #[test]

@@ -3128,7 +3128,7 @@ pub(crate) mod tests {
     #[ignore = "wants a pack of the game's programs"]
     fn behind_each_shorter_program_stands_the_packs_own() {
         let pack = Pack::open(&super::super::pack::tests::real()).unwrap();
-        super::super::shorter::drawn_with(0x10de);
+        super::super::shorter::drawn_with(0x10de, false);
         let all = super::super::shorter::all();
         let shader = |hash, stage| pack.program(hash, stage).map(|p| Shader { stage, hash, code: p.code, bindings: p.bindings }).unwrap();
         let (mesh, _) = all.iter().find(|(_, stage)| *stage == Stage::Mesh).unwrap();
