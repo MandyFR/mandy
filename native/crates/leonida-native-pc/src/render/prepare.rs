@@ -381,7 +381,7 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> bool {
 
 fn makes_what_is_missing(device: &ID3D12Device, places: &Places) -> bool {
     let amd = card::amds_driver();
-    if amd && BEFORE_THE_CARD.load(Relaxed) {
+    if (amd || crate::panels::on_mac()) && BEFORE_THE_CARD.load(Relaxed) {
         return NOTHING_IS_MISSING.load(Relaxed);
     }
     // (Why there is no card to name is said where what is kept is opened.)
@@ -389,28 +389,32 @@ fn makes_what_is_missing(device: &ID3D12Device, places: &Places) -> bool {
     compiled_for(&head, places, &depends(places), amd)
 }
 
-/// `0`: on AMD's cards, too, what is missing is compiled when the game has its device already.
+/// `0`: on AMD's cards and on a Mac, too, what is missing is compiled when the game has its device already.
 const AMD_FIRST: &str = "LEONIDA_NATIVE_RENDER_AMD_FIRST";
 /// [`before_the_card`] saw to it.
 static BEFORE_THE_CARD: AtomicBool = AtomicBool::new(false);
 /// And found, or made, all there is.
 static NOTHING_IS_MISSING: AtomicBool = AtomicBool::new(false);
 
-/// [`before_play`] for a PC whose first card is one of AMD's. Call it before this process has a device.
+/// [`before_play`] for a PC whose first card is one of AMD's, and for a Mac. Call it before this process has a device.
 ///
 /// AMD's driver gives each process that has the card open at the same time an archive of its own, by a number (`….0.parc`, `….1.parc`), and keeps nothing
 /// of one that had to make its archive while another had the first: all of the game's pipelines were compiled for minutes before play, and the
 /// game compiled them once more while one played. (From an earlier port, origin: NOTICE.md.)
+///
+/// Apple's D3DMetal does the same: the first process of a program's name to make a device has the store `…_0`, the next beside it `…_1`, and each reads its own
+/// alone. To list the cards opens none. (Seen with two small programs on an M4 Max, D3DMetal 4.0b4. In a game whose 109,956 pipelines were compiled beside it
+/// just before, draws waited 133 times for the compiler within five minutes, 47 s in all.)
 pub fn before_the_card(places: &Places) {
     if std::env::var(AMD_FIRST).is_ok_and(|v| v.trim() == "0") {
         return;
     }
-    let Some(head) = card::amd_comes_first() else { return };
+    let Some(head) = card::comes_first() else { return };
     // (Direct3D's build is only known behind the first device: so the file it comes from is looked at.)
     let direct3d = std::env::current_exe().ok().and_then(|program| Some(program.parent()?.join(r"D3D12\D3D12Core.dll")));
     let files: Vec<PathBuf> = depends(places).into_iter().chain(direct3d).collect();
     BEFORE_THE_CARD.store(true, Relaxed);
-    NOTHING_IS_MISSING.store(compiled_for(&head, places, &files, true), Relaxed);
+    NOTHING_IS_MISSING.store(compiled_for(&head, places, &files, !crate::panels::on_mac()), Relaxed);
 }
 
 /// `head` names the card, `files` are what the pipelines are made of. `amd`: it is one of AMD's.

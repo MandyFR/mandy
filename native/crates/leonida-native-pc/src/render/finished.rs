@@ -105,7 +105,7 @@ pub(super) struct Mark {
 }
 
 impl Mark {
-    /// `head`: names the card ([`super::compiled::card`], [`super::card::amd_comes_first`]). None if nobody knows where the finished half is.
+    /// `head`: names the card ([`super::compiled::card`], [`super::card::comes_first`]). None if nobody knows where the finished half is.
     pub(super) fn of(folder: &Path, head: &[u8], place: &Place) -> Option<Mark> {
         let file = |what: &str| folder.join(format!("{what}-{}.bin", place.name));
         let card = card_alone(head);

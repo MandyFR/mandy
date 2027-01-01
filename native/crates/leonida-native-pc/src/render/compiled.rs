@@ -34,6 +34,9 @@ pub(super) const LIST: &str = "pipelines.list";
 const TAG: &[u8; 8] = b"HPCPIPE1";
 /// The bytes in front, in both files.
 pub(super) const HEAD: usize = 64;
+/// On a Mac: that what is named here was compiled into the store the game reads. Up to version 2.2.7 it was another one ([`super::prepare::before_the_card`]), so
+/// that none of it is there, and all of it has to be compiled once more.
+const IN_THE_GAMES_STORE: &[u8; 8] = b"STORE 0\0";
 /// An entry: the blob's name (16), its place in the file and its length (8 each), its sum, and the sum of all that (8 each).
 const ENTRY: usize = 48;
 /// Blobs that wait to be written, at the most. Whoever has one more waits.
@@ -109,10 +112,13 @@ pub(super) fn card(device: &ID3D12Device) -> Result<[u8; HEAD], String> {
     }
     head[24..32].copy_from_slice(&driver.to_le_bytes());
     head[32..40].copy_from_slice(&runtime());
+    if crate::panels::on_mac() {
+        head[40..48].copy_from_slice(IN_THE_GAMES_STORE);
+    }
     Ok(head)
 }
 
-/// The card and its driver in what [`card`] says, which is all that [`super::card::amd_comes_first`] knows. Each begins with the card's maker.
+/// The card and its driver in what [`card`] says, which is all that [`super::card::comes_first`] knows. Each begins with the card's maker.
 pub(super) fn card_alone(head: &[u8]) -> &[u8] {
     head.strip_prefix(TAG).and_then(|head| head.get(..24)).unwrap_or(head)
 }
@@ -425,6 +431,18 @@ pub(super) mod tests {
         (0..len).map(|i| (i as u8).wrapping_mul(13) ^ n).collect()
     }
 
+    /// A step that compiles before the game has a device knows the card by the same words as the game does then. What a Mac has says besides that it lies in the
+    /// store the game reads.
+    #[test]
+    fn a_card_has_the_same_name_before_there_is_a_device() {
+        let Some(gpu) = super::super::testgpu::Gpu::seen() else { return };
+        let (head, before) = (card(&gpu.device).unwrap(), super::super::card::comes_first());
+        let mac = crate::panels::on_mac();
+        assert_eq!(head[40..48] == *IN_THE_GAMES_STORE, mac);
+        assert!(!mac || before.is_some(), "on a Mac it is always known");
+        assert!(before.is_none_or(|before| before == card_alone(&head)));
+    }
+
     /// D3DMetal (a Mac) hands out nothing to keep and finds by itself what it compiled: that it did is all there is to write down.
     #[test]
     fn what_the_driver_keeps_itself_is_known_the_next_time() {
@@ -581,7 +599,8 @@ pub(super) mod tests {
         println!("{head:02x?}");
         assert!(head[8..32].iter().any(|&b| b != 0));
         assert!(runtime()[..4] != [0; 4] && runtime()[4..] != [0; 4]);
-        assert_eq!((&head[..8], &head[32..40], &head[40..]), (&TAG[..], &runtime()[..], &[0; HEAD - 40][..]));
+        assert_eq!((&head[..8], &head[32..40], &head[48..]), (&TAG[..], &runtime()[..], &[0; HEAD - 48][..]));
+        assert_eq!(head[40..48], if crate::panels::on_mac() { *IN_THE_GAMES_STORE } else { [0; 8] });
     }
 
     #[test]
