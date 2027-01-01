@@ -2909,7 +2909,7 @@ mod tests {
             v.turn(slot, None);
             assert!(v.is_stale(slot));
         }
-        v.stands_in[1006].store(0xdead_beef, Release);
+        v.stands_in[1006].store(0xdead_bee0, Release);
         let mut found = v.stale_of(all.start..1399);
         found.sort_unstable();
         assert_eq!(found, all.clone().filter(|&slot| slot < 1399 && v.is_stale(slot)).collect::<Vec<_>>());
