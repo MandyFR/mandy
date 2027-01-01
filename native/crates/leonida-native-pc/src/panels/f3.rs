@@ -42,21 +42,28 @@ impl Holds {
 
     /// `measured`: how busy the card is will be known, if it is not yet.
     fn sample(&mut self, busy: Option<f64>, measured: bool, fps: f64, most: Option<u32>) {
+        let at_limit = most.is_some_and(|most| fps >= f64::from(most) * Self::AT_LIMIT);
         let Some(share) = busy else {
-            *self = Holds { busy: None, now: (!measured).then_some(Limit::NotMeasured) };
+            // (That the limit is reached is known without the card.)
+            *self = Holds { busy: None, now: (!measured).then_some(if at_limit { Limit::Cap } else { Limit::NotMeasured }) };
             return;
         };
         let busy = self.busy.map_or(share, |before| (before * 5.0 + share) / 6.0);
         self.busy = Some(busy);
         self.now = if busy >= Self::BUSY_FROM {
             Some(Limit::Card)
-        } else if most.is_some_and(|most| fps >= f64::from(most) * Self::AT_LIMIT) {
+        } else if at_limit {
             Some(Limit::Cap)
         } else if busy < Self::BUSY_UNDER {
             Some(Limit::Processor)
         } else {
             self.now.filter(|limit| *limit != Limit::Cap)
         };
+    }
+
+    /// The same for the settings menu, which says with a reached limit that the PC has room to spare: of a card that is not measured nobody knows that.
+    fn for_the_menu(&self) -> Option<Limit> {
+        self.now.map(|limit| if limit == Limit::Cap && self.busy.is_none() { Limit::NotMeasured } else { limit })
     }
 }
 
@@ -214,7 +221,7 @@ impl Shown {
     pub(super) fn live(&self) -> (Live, Option<Limit>) {
         let shown = (self.fps() * f64::from(render::figures::runs().each + 1)) as f32;
         let vram = self.numbers.card_memory.map(|[has, may]| (has >> 20, may >> 20));
-        (Live { fps: Some(shown).filter(|&fps| fps > 0.0), vram }, self.holds.now)
+        (Live { fps: Some(shown).filter(|&fps| fps > 0.0), vram }, self.holds.for_the_menu())
     }
 
     /// The counter, where it is to be painted anew; `Some(None)`: there is none.
@@ -284,16 +291,23 @@ mod tests {
         }
     }
 
-    /// Where nobody measures how busy the card is, that is said in the place of what holds the frames; where it is only not known yet, nothing is.
+    /// Where nobody measures how busy the card is, that is said in the place of what holds the frames; where it is only not known yet, nothing is. The counter
+    /// names a reached limit there too, the menu does not: it would say that the PC has room to spare.
     #[test]
     fn a_card_that_is_not_measured_is_said_not_to_be() {
         let mut holds = Holds::default();
         holds.sample(None, true, 60.0, Some(60));
-        assert_eq!((holds.busy, holds.now), (None, None));
-        holds.sample(None, false, 60.0, Some(60));
-        assert_eq!((holds.busy, holds.now), (None, Some(Limit::NotMeasured)));
+        assert_eq!((holds.busy, holds.now, holds.for_the_menu()), (None, None, None));
+        for (fps, most, says) in [(42.0, Some(60), Limit::NotMeasured), (59.8, Some(60), Limit::Cap), (59.8, None, Limit::NotMeasured)] {
+            holds.sample(None, false, fps, most);
+            assert_eq!((holds.busy, holds.now), (None, Some(says)), "{fps} of {most:?}");
+            assert_eq!(holds.for_the_menu(), Some(Limit::NotMeasured), "the menu, {fps} of {most:?}");
+        }
         holds.sample(Some(0.97), true, 42.0, Some(60));
-        assert_eq!((holds.busy, holds.now), (Some(0.97), Some(Limit::Card)));
+        assert_eq!((holds.busy, holds.now, holds.for_the_menu()), (Some(0.97), Some(Limit::Card), Some(Limit::Card)));
+        let mut spare = Holds::default();
+        spare.sample(Some(0.6), true, 59.8, Some(60));
+        assert_eq!((spare.now, spare.for_the_menu()), (Some(Limit::Cap), Some(Limit::Cap)), "a card with time to spare");
     }
 
     #[test]
