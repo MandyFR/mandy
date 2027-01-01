@@ -2064,6 +2064,29 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 - From clancy-larp v3.1.17 (`d89b16bb`, ka1qux, GPL-3.0-or-later): a pipeline the driver refuses for a moment is asked for again. That no draw waits meanwhile, and that what the
   driver was at for long is not asked for again, is ours.
 
+`crates/leonida-native-pc/src/render/space/portions.rs`, `src/render/space.rs`, `src/render/views.rs` (`lasts`), `src/render/files_card.rs` (`flying`), `src/system/pieces.rs`
+(`later`, `lend`, `not_lent`) and their tests; `../launcher/src-tauri/src/linux.rs` (`MESA_WAITS`)
+
+- After Suspect 3.3.1 (DKSus17, GPL-3.0-or-later), its patches 162 to 165, 167 and 181: one of AMD's cards under Linux has only those portions of the title's memory open
+  that somebody uses, and memory it has open does not go back. Found, written and measured by Michael, one of Suspect's testers, on an RX 9070. That a closed portion is opened
+  by whoever asks whether it is there, that nobody keeps an address in one, and that the launcher sets Mesa's word are ours. Not tried on such a card here.
+
+`crates/leonida-native-pc/src/render/again.rs` and the lines that ask it in `src/render/recorder.rs`, `src/render/layouts.rs` and `src/render/textures.rs`
+
+- The idea alone, that the end of the picture makes its tables only when they change, is from the notes on `lean_post` in CNF 2.0's `settings.md`. Its source is not
+  published; which volumes these are, how they are told and the code are ours.
+
+`crates/leonida-native-pc/src/render/rays.rs` (`Stands`) and `src/render/structures.rs` (`prepare`)
+
+- After Darner (`ae9de618`, GPL-3.0-or-later): a structure that is brought up to date finds its triangles unpacked and the driver's sizes as they were. There they lie
+  in a buffer of their own and go by what the record says; that they lie behind the structure's corners and go with it, and go along with its smaller copy, is ours.
+  That the driver is asked once for each number of instances is as in Tequila (`render/rays/prebuild.rs`, GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/render/pipelines.rs` (`with_spare`)
+
+- After Darner (`9e91b443`, GPL-3.0-or-later), which keeps 8,192 pipelines on a PC with 16 GB if 12 of them are free as it starts, and measured what it saves of waits. That it
+  goes by what is free from one second to the next is as in Suspect 3.3.0 (DKSus17, GPL-3.0-or-later). The code is ours.
+
 `crates/leonida-native-pc/src/engine/object_room.rs` (`TASKS_POOL`), `../apps/leonida/src/crowd_room.rs` (models of 192 bytes) (both engines)
 
 - From clancy-larp v3.1.17 (`d89b16bb`, ka1qux, GPL-3.0-or-later), its `engine/object_room.rs`: the pool and the count in the log. The larger number it gives the pool

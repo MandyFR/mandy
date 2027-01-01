@@ -62,6 +62,11 @@ impl Ends {
         true
     }
 
+    /// Whether the last frame that counted did so because the card was through with what is older, and not because nobody waits for that any more.
+    pub(crate) fn sure(&self) -> bool {
+        self.books.lock().unwrap_or_else(|e| e.into_inner()).waits.is_none()
+    }
+
     /// The engine's frames so far.
     pub(crate) fn all(&self) -> u64 {
         self.all.load(Relaxed)
@@ -123,9 +128,9 @@ mod tests {
         let held = (LONGEST.as_millis() / 4) as u32;
         assert_eq!(count(held), 0);
         // From then on each counts, as long as it is there ...
-        assert_eq!(count(50), 50);
+        assert_eq!((count(50), ends.sure()), (50, false));
         // ... and it is waited for anew when another one is late.
-        assert!(ends.frame(clock.next(), |_| true));
+        assert!(ends.frame(clock.next(), |_| true) && ends.sure());
         assert_eq!(count(50), 0);
         // (Somebody held the game's window for a minute: that is one long frame and no reason to give up.)
         clock.0.set(clock.0.get() + Duration::from_secs(60));

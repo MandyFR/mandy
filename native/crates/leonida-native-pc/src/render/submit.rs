@@ -580,7 +580,7 @@ impl Submission {
             let done = self.land();
             if done.contains(&u64::MAX) {
                 if !std::mem::replace(&mut gone, true) {
-                    tracing::error!("PC renderer: nothing that was sent to the card comes back{}", super::crash::told(&self.device));
+                    tracing::error!("PC renderer: nothing that was sent to the card comes back{}{}", super::crash::told(&self.device), super::hooks::not_there());
                 }
                 std::thread::sleep(Duration::from_millis(5));
                 continue;

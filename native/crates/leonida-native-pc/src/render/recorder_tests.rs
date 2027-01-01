@@ -3757,3 +3757,62 @@ fn what_comes_while_a_list_is_open_is_bound_from_a_copy() {
     assert_eq!(bound(&mut d), own);
     d.quiet();
 }
+
+/// A table filled from the same numbers as in the frame before is left as it is. It is filled again when one of them is another, when somebody else had it
+/// opened, and for another number of groups.
+#[test]
+fn a_table_that_stands_is_not_filled_again() {
+    use super::super::records;
+    const FILLS: u64 = 0x0560_ac64_6b35_8460;
+    const SOURCE: &str = "RWTexture3D<float4> o : register(u0, space2); RWByteAddressBuffer ran : register(u4, space1);
+        [numthreads(8, 8, 8)] void main(uint3 p : SV_DispatchThreadID) { if (all(p == 0)) ran.InterlockedAdd(0, 1); o[p] = 1; }";
+    let Some(code) = compiled("cs_6_6", SOURCE) else { return };
+    let data = Data { uavs: vec![[0, 1, 0, 4]], roots: [vec![], vec![], vec![ROOT_UAV]], ..Data::of(COMPUTE) }.written();
+    let Some(mut d) = Desk::new("stands", &[(FILLS, 3, 0, data, code)], &[Object { programs: vec![(5, FILLS)], parts: vec![] }]) else { return };
+    let volume = api::plain([4, 0, 0, 0, 8, 0, 8, 8 | 1 << 16, 10, 1, 0, 0, UNORDERED, 0], 0);
+    put(d.record(40), records::of_object(true, Name::of(volume), Some(&[10, 8, 0, 0, 8, 0, 0, 0, 0, 0]), 0).expect("a record"));
+    // SAFETY: the record written above.
+    unsafe { d.r.views.record(40, d.record(40) as u64) };
+    d.rec.first_use(volume, [0xffff; 3], true);
+    let none = d.layout(1, &[], &[], &[]);
+    let table = d.layout(2, &[], &[(4, 0)], &[(3, 1)]);
+    let program = d.m.take(0x130);
+    put(program + 0xe8, [none, table]);
+    put(program + 0x108, [0u8, 1, 0xff, 0xff]);
+    put(program + 0x112, [ROOT_UAV, 1]);
+    put(program + 0x120, 1usize);
+    d.set(at::PROGRAM, program);
+    d.bind(1, 4, d.record(40));
+    let numbers = d.m.take(0xa90);
+    d.constants(3, numbers as u64, 0xa90);
+    d.set(Pipe::Compute.values().3, RESULTS);
+    d.write(RESULTS, &[0]);
+    let whole = [u32::MAX, 0, 0, 0, 0, 0];
+    let ran = |d: &mut Desk, groups: [u32; 3]| {
+        d.raise(engine::table_bits(0) | engine::table_bits(1));
+        d.rec.texture_barrier([6, 3], volume, whole);
+        // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+        unsafe { d.rec.dispatch(groups, None) };
+        d.rec.texture_barrier([3, 6], volume, whole);
+        let ran = d.results(1)[0];
+        d.r.frame();
+        ran
+    };
+    assert_eq!([(); 3].map(|()| ran(&mut d, [1, 1, 1])), [1; 3]);
+    put(numbers + 0x724, 33u32);
+    assert_eq!([(); 2].map(|()| ran(&mut d, [1, 1, 1])), [2; 2]);
+    // (Of these bytes the program reads none.)
+    put(numbers + 0x100, 7u32);
+    put(numbers + 0x728, 7u32);
+    assert_eq!(ran(&mut d, [1, 1, 1]), 2);
+    // SAFETY: the context's thread.
+    assert!(unsafe { d.rec.begin() });
+    d.rec.texture_barrier([6, 3], volume, whole);
+    d.rec.texture_barrier([3, 6], volume, whole);
+    assert_eq!([(); 2].map(|()| ran(&mut d, [1, 1, 1])), [3; 2]);
+    assert_eq!([[1, 1, 2], [1, 1, 2], [1, 1, 1]].map(|groups| ran(&mut d, groups)), [4, 4, 5]);
+    d.rec.segment();
+    assert_eq!(d.count(|c| &c.stand), 6);
+    assert!(d.r.line().contains("; 6 tables stood"), "{}", d.r.line());
+    d.quiet();
+}
