@@ -1,0 +1,19 @@
+{
+  "seq": 1,
+  "version": "2.2.1",
+  "size": 102484203,
+  "sha256": "2eb994a69c66d9d6c1b5a1b6a4f0c1f0a7f7f6d3f4c5b6a798897a6b5c4d3e2f",
+  "hosts": [
+    "https://git.forge.example/team/mandy/releases/download/v2.2.1/mandy-win64.zip",
+    "https://files.example.org/mandy/mandy-win64.zip"
+  ],
+  "books": [
+    "https://files.example.org/mandy/"
+  ],
+  "files": [
+    "https://quiet.example.net/notes/tide.dat"
+  ],
+  "gone": [],
+  "signed": "{\"seq\":1,\"version\":\"2.2.1\",\"size\":102484203,\"sha256\":\"2eb994a69c66d9d6c1b5a1b6a4f0c1f0a7f7f6d3f4c5b6a798897a6b5c4d3e2f\",\"hosts\":[\"https://git.forge.example/team/mandy/releases/download/v2.2.1/mandy-win64.zip\",\"https://files.example.org/mandy/mandy-win64.zip\"],\"books\":[\"https://files.example.org/mandy/\"],\"files\":[\"https://quiet.example.net/notes/tide.dat\"],\"gone\":[]}",
+  "signature": "1a40b1e13e8d6d91cfab1ff178d801864f6ed7fd89b1b9b6fd84fe356daa114970f5147a5db87032b6517609d7763b8a1cb28e6de35e59c620db14c673a1630b"
+}

@@ -28,6 +28,9 @@ pub struct Program {
     pub links: &'static [&'static str],
     /// Where the games are counted and the bug reports go (`tools/live-count`); without it neither is done.
     pub relay: Option<&'static str>,
+    /// The public halves of the keys that sign the address book (`seal.rs`), two at most: the one in use, and a spare kept
+    /// apart. With one, nothing unsigned is listened to; without any, two voices that agree are.
+    pub keys: &'static [&'static str],
 }
 
 /// A name with nothing an address gives a meaning to.
@@ -94,13 +97,16 @@ pub struct List {
     pub places: Vec<Listed>,
     pub links: Vec<String>,
     pub relay: Option<String>,
+    pub keys: Vec<String>,
 }
+
+const MAX_KEYS: usize = 2;
 
 #[allow(dead_code)] // `build.rs` calls these, the launcher's tests check them.
 impl List {
     /// Reads the list: one place a line, a folder over https that ends with `/`, then, if need be, `voice=<name>`,
     /// `releases=<repository>`, and `book=<file>` and `message=<file>`, the names the two files have there; or `link` and a
-    /// page of Mandy; or, once, `relay` and its address. An empty line and what follows a `#` are nothing. An error names the line and not what is in it: a build's output is read by others.
+    /// page of Mandy; or, once, `relay` and its address; or `key` and a public key. An empty line and what follows a `#` are nothing. An error names the line and not what is in it: a build's output is read by others.
     pub fn read(text: &str) -> Result<Self, String> {
         let mut list = Self::default();
         for (at, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
@@ -119,6 +125,14 @@ impl List {
                 match (words.next(), words.next()) {
                     (Some(address), None) if folder(address) && list.relay.is_none() => list.relay = Some(address.to_owned()),
                     _ => return wrong("there is one relay, and it is one address: https://, a host name, and a / at the end"),
+                }
+                continue;
+            }
+            if first == "key" {
+                let plain = |key: &&str| key.len() == 64 && key.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'));
+                match (words.next().filter(plain), words.next()) {
+                    (Some(key), None) if list.keys.len() < MAX_KEYS && !list.keys.iter().any(|known| known == key) => list.keys.push(key.to_owned()),
+                    _ => return wrong("a key is the public half of one: 64 digits from 0 to f, two keys at most"),
                 }
                 continue;
             }
@@ -197,6 +211,6 @@ impl List {
             )
         });
         let places = places.collect::<Vec<_>>().join(", ");
-        format!("crate::place::Program {{ places: &[{places}], links: &{:?}, relay: {:?} }}", self.links, self.relay)
+        format!("crate::place::Program {{ places: &[{places}], links: &{:?}, relay: {:?}, keys: &{:?} }}", self.links, self.relay, self.keys)
     }
 }

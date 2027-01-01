@@ -59,6 +59,8 @@ which `MANDY_BOOK_PLACES` names and which is not in the repository, and the addr
 [docs/where-is-mandy.md](../docs/where-is-mandy.md) has both, and how a version is decided on: by the book, and by the places
 of releases (a forge and a GitHub repository, at most one of each) when no book is agreed on or one was forgotten. In short:
 
+- **Built with a key** (`key` in that list, every release from now on), the launcher goes by a book signed with it and by
+  nothing else: no place, nor all of them together, can offer a version. Without a key:
 - A book that two voices agree on decides: its version, its SHA-256, its hosts.
 - Without one, a version is offered when **every place of releases that answers has it with the same SHA-256** for
   `mandy-win64.zip`. On one alone it waits for the other; with another SHA-256 on each it is refused, with an error. One that

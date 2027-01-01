@@ -40,6 +40,7 @@ mod report_log;
 mod runtimes;
 mod scramble;
 mod scrub;
+mod seal;
 mod selfinstall;
 mod settings;
 mod shortcuts;

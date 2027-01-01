@@ -29,6 +29,9 @@ link https://mandy.example/
 
 # where the games are counted and the bug reports go
 relay https://relay.example/
+
+# the public half of the key that signs the book, and that of the spare one
+key 8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c
 ```
 
 - A folder is over https and ends with `/`. The launcher reads `<folder>where-is-mandy.json` and
@@ -42,6 +45,8 @@ relay https://relay.example/
 - `relay` is the address of [the team's relay](../tools/live-count/README.md), one at most: the launcher writes to `v1/play`,
   `v1/refused` and `v1/report` there. Without it no game is counted, the switch is not shown, and a bug report can only be
   saved as a file.
+- `key` is the public half of a key that signs the book, two at most ([below](#the-signature)). Without one, a launcher takes
+  a book that two voices agree on, signed or not.
 - What follows a `#` is a note.
 
 The build stops on a bad line and names its number, never what is in it. A release build without the file, or with fewer
@@ -61,6 +66,8 @@ launcher works**: it asks nothing of anybody, offers no update, and says so in i
 | `books` | more folders to read this file from, eight at most: the places renew themselves. They end with `/` |
 | `files` | the same, each the whole address of the file, whatever its name. The launchers up to 2.2.0 leave it aside |
 | `gone` | the hosts that are no longer Mandy's, sixteen at most: `forge.example` (and all under it), `github.com` (Mandy's page there, and what copies it) |
+| `message` | the SHA-256 of the team's message of now, if there is one |
+| `signed`, `signature` | the whole book once more, as a text, and its signature |
 
 An address is plain: https, a host name in small letters (no number, no port, no user), no `?`, no `%`. **What is written in
 the book can be read by everyone.**
@@ -87,7 +94,32 @@ without it: a name that was once in a repository stays in its history.
 This is against a search, not against somebody who reads the source or looks at the network. What guards the book is that
 two voices agree.
 
+## The signature
+
+Agreement guards against one place that is lost, not against two: whoever holds two accounts could announce a version of their
+own. So a launcher whose list has a `key` listens to what is signed with it, and to nothing else (`src-tauri/src/seal.rs`):
+
+- **one place is enough** for a signed book, and every place together is not for one that is unsigned. Of several signed ones,
+  the highest `seq` is taken, never a lower one than that of the last book kept;
+- it reads the text in `signed`, never the fields beside it. Those are for the launchers without a key;
+- **what the forge and GitHub announce by themselves is not offered**: the book decides, they are only where its file is;
+- the team's message is shown when the book names its SHA-256, so a new message needs a new book.
+
+`sign_book.py` makes the key and signs, with `openssl`:
+
+```powershell
+python -I launcher/scripts/sign_book.py --new-key <key.pem>
+python -I launcher/scripts/sign_book.py where-is-mandy.json <key.pem> --message launcher-message.json
+```
+
+The `.pem` file is the secret half. It is never at a place, in a repository or on a server. Whoever has it can speak for
+Mandy; without it, no launcher out there takes a new book again. Hence two keys: the second one, whose file is kept away from
+this PC, counts as much as the first. When the first is lost, or read by somebody else, sign with the spare one and build the
+next launcher without the lost key.
+
 ## How it is agreed on
+
+(For a launcher without a key.)
 
 At its start the launcher reads the book at every place it knows, all at once, eight seconds at most each. It groups the
 answers by what they say (`version`, `size`, `sha256`, `hosts`, `gone`) and counts the voices of each group:
@@ -101,6 +133,8 @@ Two numbers are in `launcher/src-tauri/src/address_book.rs`: `VOICES` (2), and `
 named before waits before a zip is downloaded from it (0 today).
 
 ## Which version is offered
+
+(With a key, the book alone: [the signature](#the-signature).)
 
 1. **The book decides**, when two voices agree on one now: its version, its SHA-256, its hosts, whatever the places of
    releases answer.
@@ -121,7 +155,7 @@ A dead place does no harm: it says nothing. One that somebody else has taken ove
 
 1. Put its host in `gone`: `"gone": ["forge.example"]`. The forge gone does not mean GitHub gone: each is named.
 2. Take its address out of `hosts` and `books`, add one to `seq`, and put the file at the places that are left.
-3. Two voices must say it, that host and, for the first of a voice, what it writes to not counting. From then on, and from
+3. Two voices must say it (a signed book needs one), that host and, for the first of a voice, what it writes to not counting. From then on, and from
    the first moment of every later start, the launchers do not read it, ask it, download from it or link to it.
 4. A book that would leave fewer than two voices able to agree is refused: open another place first, and name it in `books`.
 5. To take a host back, publish a later book without it in `gone`.
@@ -136,6 +170,7 @@ Take it out of the list of places too, for the launchers built from then on.
 
    ```powershell
    $env:MANDY_BOOK = 'C:\path\where-is-mandy.json'
+   $env:MANDY_BOOK_KEY = '<the public half, to check its signature too>'
    cargo test --offline book_file -- --ignored --nocapture
    ```
 
@@ -145,6 +180,14 @@ Take it out of the list of places too, for the launchers built from then on.
 Until two voices have it, the launchers go by the book before, or by both places of releases together (rule 2).
 
 ## What it does not protect from
+
+With a key in the launcher:
+
+- Somebody who has the secret half of a key, or the PC where it is.
+- Somebody who holds places back: a launcher is then told nothing new, and never anything false.
+- A `Mandy.exe` that is not ours: it has the key of whoever built it.
+
+Without one:
 
 - Somebody who speaks with two voices. Two passwords of one person, or one mailbox that resets them both, are one place.
 - Somebody who holds both places of releases while no book is agreed on, or one of them while the other is silent too.

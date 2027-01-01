@@ -8,7 +8,7 @@
 //! A file with anything unexpected in it is ignored whole ([`read`]). The request says nothing of the player: a GET with
 //! the updater's User-Agent. Nothing waits for it, and a failure is not shown.
 
-use std::{collections::BTreeMap, io::Read, path::Path, time::Duration};
+use std::{cell::Cell, collections::BTreeMap, io::Read, path::Path, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::blocking::Client;
@@ -223,12 +223,13 @@ pub(crate) fn fetch(url: &str, timeout: Duration) -> Result<Option<Vec<u8>>> {
 }
 
 /// The file at the first of `addresses` that gives one; `None` when none does and one at least says that it has none.
-fn fetch_first(addresses: &[String], timeout: Duration) -> Result<Option<Vec<u8>>> {
+/// One that `good` refuses is as a file that is not there.
+fn fetch_first(addresses: &[String], timeout: Duration, good: &dyn Fn(&[u8]) -> bool) -> Result<Option<Vec<u8>>> {
     let mut failures = Vec::new();
     for address in addresses {
         match fetch(address, timeout) {
-            Ok(Some(bytes)) => return Ok(Some(bytes)),
-            Ok(None) => {}
+            Ok(Some(bytes)) if good(&bytes) => return Ok(Some(bytes)),
+            Ok(_) => {}
             Err(error) if address_book::is_public(address) => failures.push(format!("{error:#}")),
             // An error can name the address, which is not for a log.
             Err(_) => failures.push("another place does not give it".to_owned()),
@@ -245,8 +246,24 @@ pub fn current(base: &Path) -> Result<Option<Message>> {
     if addresses.is_empty() {
         return Ok(None);
     }
-    let Some(bytes) = fetch_first(&addresses, TIMEOUT)? else { return Ok(None) };
-    read(&bytes, crate::stats::now() as i64, updater::CURRENT_VERSION, &address_book::last(base))
+    let refused = Cell::new(false);
+    let ask = |book: &Known| {
+        refused.set(false);
+        fetch_first(&addresses, TIMEOUT, &|bytes| {
+            let good = book.vouches_for(&scramble::plain(bytes));
+            refused.set(refused.get() || !good);
+            good
+        })
+    };
+    let mut book = address_book::last(base);
+    let mut found = ask(&book)?;
+    // A message the last book does not know: a later one may (a launcher that has a key shows no other).
+    if found.is_none() && refused.get() {
+        book = address_book::current(base, &|line| updater::log_line(base, line));
+        found = ask(&book)?;
+    }
+    let Some(bytes) = found else { return Ok(None) };
+    read(&bytes, crate::stats::now() as i64, updater::CURRENT_VERSION, &book)
 }
 
 #[cfg(test)]
@@ -527,7 +544,7 @@ mod tests {
                 None => ("http://127.0.0.1:9".to_owned(), std::thread::spawn(Vec::new)),
             };
             let ((forge_at, forge_server), (github_at, github_server)) = (place(&forge), place(&github));
-            let got = fetch_first(&[forge_at.clone(), github_at.clone()], Duration::from_millis(800));
+            let got = fetch_first(&[forge_at.clone(), github_at.clone()], Duration::from_millis(800), &|_| true);
             assert_eq!(got.map_err(drop), expected.map(|body| body.map(|b| b.as_bytes().to_vec())), "case {at}");
             forge_server.join().unwrap();
             if asks_github {
