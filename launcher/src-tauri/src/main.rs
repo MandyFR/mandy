@@ -1830,6 +1830,7 @@ fn main() {
                 // The launcher ends right after: what sets Proton up (tar, umu-run) is stopped first, not left behind.
                 #[cfg(target_os = "linux")]
                 proton_setup::wait_for_its_end(std::time::Duration::from_secs(4));
+                live_count::closing(&window.state::<Launcher>().base);
             }
         })
         .invoke_handler(tauri::generate_handler![
