@@ -93,6 +93,7 @@ pub mod frames;
 pub(crate) mod fsr;
 pub(crate) mod handles;
 pub(crate) mod hdr;
+mod hits;
 mod hooks;
 pub(crate) mod kept;
 pub(crate) mod labels;
@@ -262,10 +263,11 @@ pub(crate) fn pictures_given_up() -> u64 {
     hooks::pictures_given_up()
 }
 
-/// How far the card has come with what it was given, for a game that stands still: in which of our lists it is and at which program, and how many
-/// instances for rays had nothing in them; and what memory Windows was asked for and has not given.
+/// How far the card has come with what it was given, for a game that stands still: in which of our lists it is and at which program, what memory Windows was
+/// asked for and has not given, how many instances for rays had nothing in them, and what was cut of the calls the card makes of their hits.
 pub(crate) fn how_far() -> String {
-    hooks::how_far().unwrap_or_else(|| "the card has been given nothing".into()) + card::where_it_stops() + &stood::told() + &asked::told() + &rays::told()
+    let far = hooks::how_far().unwrap_or_else(|| "the card has been given nothing".into());
+    far + card::where_it_stops() + &stood::told() + &asked::told() + &rays::told() + &hits::told()
 }
 
 /// What the game has of the card's memory and what Windows gives it, for the same. (Windows is asked, and may stand as well.)
