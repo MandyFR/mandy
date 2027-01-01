@@ -591,6 +591,31 @@ mod tests {
         assert_eq!(of(&[(1, "")], 1), (false, "The pass is not good for PortWatch. pass 1: not valid".into()));
     }
 
+    /// VIrage 1.1.2 puts the one pass of the short track into the series' own folder.
+    #[test]
+    fn the_short_tracks_pass_is_found_where_it_lies() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(!track_outcome(temp.path(), &SHORT).0 && figures_of(temp.path()).is_none(), "nothing was flown");
+        let good = serde_json::json!({ "valid": true, "settings": { "compliance": { "rated": true, "reasons": [] } } });
+        fs::write(temp.path().join("run_01.json"), good.to_string()).unwrap();
+        fs::create_dir(temp.path().join("metrics")).unwrap();
+        assert_eq!(track_outcome(temp.path(), &SHORT), (true, "The pass is good for PortWatch.".into()));
+        assert!(!track_outcome(temp.path(), &FULL).0);
+    }
+
+    #[test]
+    fn the_figures_are_those_of_all_passes_together() {
+        let temp = tempfile::tempdir().unwrap();
+        for (pass, ms, frames) in [("pass_01_a", 20.0, 150), ("pass_02_b", 40.0, 48), ("pass_03_c", 100.0, 2)] {
+            let dir = temp.path().join(pass);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("run_01.json"), "{}").unwrap();
+            fs::write(dir.join("run_01.csv"), "# seal: x\nframe_idx,elapsed_ms,dt_ms\n".to_owned() + &format!("0,0,{ms}\n").repeat(frames)).unwrap();
+        }
+        let [mean, median, low] = figures_of(temp.path()).unwrap();
+        assert!((mean - 1000.0 * 200.0 / 5120.0).abs() < 1e-9 && median == 50.0 && low == 10.0, "{mean} {median} {low}");
+    }
+
     #[test]
     fn a_whole_runs_percentiles_come_from_the_frames_of_all_its_passes() {
         let temp = tempfile::tempdir().unwrap();
@@ -806,11 +831,20 @@ struct Compliance {
     reasons: Vec<String>,
 }
 
-/// How `track` ended, for the history: whether PortWatch can take it, and why not.
-fn track_outcome(series: &Path, track: &Course) -> (bool, String) {
+/// Where the passes of a series lie, in their order: each in a folder of its own, but one alone (the short track's) in the series' own.
+fn pass_folders(series: &Path) -> Vec<PathBuf> {
     let mut passes = directories(series);
     passes.retain(|dir| dir.file_name().is_some_and(|name| name.to_string_lossy().starts_with("pass_")));
     passes.sort();
+    if passes.is_empty() && series.join("run_01.json").is_file() {
+        passes.push(series.to_owned());
+    }
+    passes
+}
+
+/// How `track` ended, for the history: whether PortWatch can take it, and why not.
+fn track_outcome(series: &Path, track: &Course) -> (bool, String) {
+    let passes = pass_folders(series);
     let (mut good, mut wrong) = (Vec::new(), Vec::new());
     for (n, dir) in passes.iter().enumerate() {
         let flight: Option<Flight> = read_json(&dir.join("run_01.json"));
@@ -939,6 +973,10 @@ fn portwatch(base: &Path, config: &Config, board: &Board, track: &Course, contro
         }
         Err(error) => says = format!("{error:#}"),
     }
+    if let Some([mean, median, low]) = figures_of(&series) {
+        says += if says.ends_with('.') { "" } else { "." };
+        says += &format!(" {mean:.1} fps on average, {median:.1} the median, {low:.1} in the slowest hundredth.");
+    }
     meta.status = if good { "complete" } else { "failed" }.into();
     meta.message = Some(says);
     write_metadata(&dir, &meta)?;
@@ -947,6 +985,20 @@ fn portwatch(base: &Path, config: &Config, board: &Board, track: &Course, contro
         diagnostics::reveal(&series)?;
     }
     Ok(())
+}
+
+/// The frames a second of all passes together: on average, the median, and those of the slowest hundredth of the frames. None while no pass has its frames.
+fn figures_of(series: &Path) -> Option<[f64; 3]> {
+    let passes: Vec<Pass> = pass_folders(series)
+        .into_iter()
+        .filter(|dir| dir.join("run_01.csv").is_file())
+        .map(|dir| Pass { name: String::new(), summary: None, document: Some(dir.join("run_01.json")) })
+        .collect();
+    let mut frames = frames(series, &passes)?;
+    frames.sort_by(f64::total_cmp);
+    let slowest = &frames[frames.len() - (frames.len() / 100).max(1)..];
+    let mean = |some: &[f64]| 1000.0 * some.len() as f64 / some.iter().sum::<f64>();
+    Some([mean(&frames), 1000.0 / frames[frames.len() / 2], mean(slowest)])
 }
 
 fn copy_folder(from: &Path, to: &Path) -> Result<()> {
