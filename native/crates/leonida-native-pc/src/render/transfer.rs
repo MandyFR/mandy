@@ -1451,5 +1451,6 @@ mod take_retry_tests {
         let (second, at) = take_chunk(&room, &frame, 100, 256, || -> Result<Buf, String> { Ok(Buf(99)) }).unwrap();
         assert_eq!((second, at), (Buf(1), 256));
         assert_eq!(room.lock().unwrap_or_else(|e| e.into_inner()).open.as_ref().map(|(_, used)| *used), Some(356));
+        assert!(room.lock().unwrap_or_else(|e| e.into_inner()).free.is_empty(), "a buffer nothing asked for was made and kept");
     }
 }
