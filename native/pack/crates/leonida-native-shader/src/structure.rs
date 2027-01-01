@@ -808,10 +808,7 @@ thread_local! {
 /// lane-mask branch is taken ([`Atom::QuadLive`] not made): for a program whose form with
 /// them going on with their quad does not translate.
 pub fn without_live_quads<T>(f: impl FnOnce() -> T) -> T {
-    let was = LIVE_QUADS.replace(false);
-    let r = f();
-    LIVE_QUADS.set(was);
-    r
+    crate::switched::with(&LIVE_QUADS, false, f)
 }
 
 /// Builds the per-lane form of `program`.
@@ -1948,6 +1945,11 @@ fn check_reducible(p: &Program, order: &[usize], index: &[usize]) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_quads_are_on_again_behind_a_panic() {
+        crate::switched::assert_comes_back("live quads", &super::LIVE_QUADS, |f| super::without_live_quads(f));
+    }
 
     /// A small xorshift generator: the same operations on every run.
     fn next(state: &mut u64) -> u64 {
