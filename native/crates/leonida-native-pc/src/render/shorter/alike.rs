@@ -7,6 +7,8 @@
 //! LEONIDA_NATIVE_ALIKE=<hash>[,...]     only these
 //! LEONIDA_NATIVE_ALIKE_CODE=<folder>    <hash>.<stage>.dxil from there in the place of ours, if it is there
 //! LEONIDA_NATIVE_ALIKE_RECIPES=<folder> the recipes from there
+//! LEONIDA_NATIVE_ALIKE_WORDS=<folder>   what is not the same goes there, <recipe>-<round>-<what>.a and .b, word by word as it was read
+//! LEONIDA_NATIVE_ALIKE_OTHER_CARDS=1    the rows for other cards than NVIDIA's (with a pack made for one of those)
 //! ```
 //!
 //! What a program binds is what its binding data in the pack says; the root signature is the renderer's own ([`rootsig::build`]). What lies there says
@@ -48,6 +50,7 @@ use std::path::PathBuf;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 
 use super::super::bindings::Bindings;
 use super::super::pack::{Pack, name, tests::real};
@@ -881,11 +884,18 @@ fn apart_when_kept(a: &[u32], b: &[u32]) -> (usize, Option<usize>) {
 #[test]
 #[ignore = "wants a pack of the game's programs"]
 fn the_card_makes_the_same_of_both() {
+    // (A PC may have two, and Windows says which is the first: nobody is to take the times of one for the other's.)
+    // SAFETY: plain questions.
+    let first = unsafe { CreateDXGIFactory1::<IDXGIFactory1>().and_then(|all| all.EnumAdapters1(0)).and_then(|card| card.GetDesc1()) }.unwrap();
+    println!("the first card: {}", String::from_utf16_lossy(&first.Description).trim_end_matches('\0'));
+    assert!(first.VendorId != INTEL || std::env::var("LEONIDA_NATIVE_TEST_CARD").is_ok_and(|card| card == "intel"), "on an Intel card only for who asks for that");
     let Some(gpu) = Gpu::get() else { return };
     let pack = Pack::open(&real()).unwrap();
     let from = |name: &str| std::env::var_os(name).map(PathBuf::from);
     let recipes = from("LEONIDA_NATIVE_ALIKE_RECIPES").unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src/render/shorter/alike")));
     let folder = from("LEONIDA_NATIVE_ALIKE_CODE");
+    let words = from("LEONIDA_NATIVE_ALIKE_WORDS");
+    let nvidia = std::env::var_os("LEONIDA_NATIVE_ALIKE_OTHER_CARDS").is_none();
     let only: Option<Vec<u64>> = std::env::var("LEONIDA_NATIVE_ALIKE").ok().map(|v| v.split(',').map(|h| u64::from_str_radix(h.trim(), 16).unwrap()).collect());
     let mut files: Vec<PathBuf> = std::fs::read_dir(&recipes).unwrap().map(|f| f.unwrap().path()).filter(|f| f.extension().is_some_and(|e| e == "txt")).collect();
     files.sort();
@@ -900,7 +910,7 @@ fn the_card_makes_the_same_of_both() {
         let recipe = Recipe::read(&std::fs::read_to_string(&file).unwrap());
         for stage in [Stage::Compute, Stage::Pixel, Stage::Quad] {
             let ours = folder.as_ref().and_then(|f| std::fs::read(f.join(format!("{hash:016x}.{}.dxil", name(stage).replace(' ', "-")))).ok());
-            let ours = ours.or_else(|| ALL.iter().find(|s| s.hash == hash && s.stage == stage).map(|s| s.code.to_vec()));
+            let ours = ours.or_else(|| on_a_card(nvidia, ALL).find(|s| s.hash == hash && s.stage == stage).map(|s| s.code.to_vec()));
             let (Some(ours), Ok(program)) = (ours, pack.program(hash, stage)) else { continue };
             let theirs = pack.own(hash, stage, &program.code).map_or_else(|| program.code.to_vec(), |own| own.to_vec());
             // (The game's own in that folder: whether it does the same twice.)
@@ -921,6 +931,11 @@ fn the_card_makes_the_same_of_both() {
                     let touched = a.iter().zip(&before).filter(|(a, b)| a != b).count();
                     let kinds = a.iter().collect::<std::collections::HashSet<_>>().len();
                     let said = if thing.exact { other_bits(a, b) } else { apart(a, b) };
+                    if let (Some(to), true) = (&words, said.is_some()) {
+                        for (end, words) in [("a", a), ("b", b)] {
+                            std::fs::write(to.join(format!("{named}-{round}-{what}.{end}")), words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+                        }
+                    }
                     if round == 0 || said.is_some() {
                         let (kept, worst) = apart_when_kept(a, b);
                         println!("  round {round} {what}: {touched} of {} words written, {kinds} values; {}", a.len(), said.map_or("the same".to_owned(), |(n, far, first)| format!("{n} OTHERS, {kept} of them more than a step of a half float{}, up to {far} apart, first at {first}: {:08x} and {:08x} ({} and {})", worst.map_or(String::new(), |w| format!(" (the worst {} and {})", f32::from_bits(a[w]), f32::from_bits(b[w]))), a[first], b[first], f32::from_bits(a[first]), f32::from_bits(b[first]))));
