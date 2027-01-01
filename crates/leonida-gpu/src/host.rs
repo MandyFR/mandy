@@ -18049,7 +18049,7 @@ impl Host {
                 data.cast(),
             )),
             Err(e) => {
-                tracing::warn!(error = %e, size, "host buffers: no upload buffer");
+                crate::nobuffer::said("no upload buffer", &e, size);
                 None
             }
         }
