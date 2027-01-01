@@ -1221,8 +1221,10 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
   calls that ask for both.
 * **Waits that name builds.** In front of a batch of builds or smaller copies, between builds that must not run beside each other, and behind a batch there
   are two waits in one place: the one there always was, which says "all" for what has to wait, and one that names building, with the memory builds work in
-  (`BEFORE`, `BETWEEN`, `AFTER` in `rays.rs`; the classic renderer's own, bit for bit). Microsoft's specification of these barriers says in words that "all"
-  is all work; its table of what "all" stands for leaves out building structures and copying them. Which of the two a driver goes by is not known here. One
+  (`BEFORE`, `BETWEEN`, `AFTER` in `rays.rs`; the classic renderer's own). Microsoft's specification of these barriers says in words that "all"
+  is all work; its table of what "all" stands for leaves out building structures, copying them and telling how large a smaller copy gets. Which of the two a
+  driver goes by is not known here. The last is a stage apart from building, and nothing says whether "build" holds it where a build is asked for its size; so
+  the waits name it as well. One
   Arc B570 was lost in this renderer with rays on and not in the classic one, which names builds; that the waits are why is not shown. Where a batch is cut on
   Intel's cards the next list begins with both as well. The debug layer does not look for waits that are missing. Every card has them;
   `LEONIDA_NATIVE_RAY_BUILDS_NAMED=0` leaves the old one alone, and the log says once which there are.
