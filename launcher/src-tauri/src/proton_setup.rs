@@ -123,7 +123,7 @@ impl Seek for Stoppable {
 /// Runs `fetch` on a thread of its own, passing on the bytes it tells (and of how many), until it ends or the operation
 /// is canceled: Stop does not wait for a server that no longer answers, which is given up after minutes only. The fetch
 /// left behind then ends at its next write, or with its connection, and takes its unfinished file with it.
-fn stoppable<T: Send + 'static>(
+pub(crate) fn stoppable<T: Send + 'static>(
     fetch: impl FnOnce(Arc<AtomicBool>, &mut dyn FnMut(u64, Option<u64>)) -> Result<T> + Send + 'static,
     on_progress: &mut dyn FnMut(u64, Option<u64>),
     canceled: &dyn Fn() -> bool,
@@ -226,7 +226,7 @@ fn run_logged(mut command: Command, log: &Path, canceled: &dyn Fn() -> bool) -> 
 
 /// Unpacks `archive` into `parent`/`name`, by way of a temporary folder: a stopped or failed unpacking leaves nothing
 /// that looks like an install.
-fn unpack(
+pub(crate) fn unpack(
     archive: &Path,
     parent: &Path,
     name: &str,
@@ -326,7 +326,7 @@ fn ensure_d3dcompiler(
 }
 
 /// Waits for the set-up under way to end, if there is one: it may be a download of ten minutes, and Stop ends the wait too.
-fn one_at_a_time(
+pub(crate) fn one_at_a_time(
     say: &mut dyn FnMut(Step),
     canceled: &dyn Fn() -> bool,
 ) -> Result<MutexGuard<'static, ()>> {
@@ -355,7 +355,7 @@ pub fn wait_for_its_end(limit: Duration) {
 
 /// What a set-up that was cut short (the launcher killed, the PC turned off) left in the launcher's own folder (up to
 /// 2 GB) or in the prefix. Called while no other runs.
-fn clean_up(dir: &Path) {
+pub(crate) fn clean_up(dir: &Path) {
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();

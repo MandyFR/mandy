@@ -399,6 +399,134 @@ describe('SetupStore.fixAll', () => {
   })
 })
 
+describe('the driver for an ASRock BC-250 (Linux)', () => {
+  const OFFERED = check('bc250', { status: 'bad', fix: 'Install the driver' })
+  const OURS = check('bc250_own', { fix: 'Remove the driver' })
+
+  beforeEach(() => localStorage.clear())
+
+  test('nobody is asked but the owner of that board, and not while its driver is fine', async () => {
+    const others = [check('gpu', { status: 'bad', fix: 'x' }), check('d3dcompiler', { status: 'warn', fix: 'x' })]
+    for (const checks of [[], others, [check('bc250')], [OURS]]) {
+      const { store } = await setup({ checks })
+      expect(store.asksDriver).toBe(false)
+      await store.refresh()
+      expect(store.asksDriver).toBe(false)
+    }
+  })
+
+  test('a no installs nothing and is remembered, and the button asks again', async () => {
+    const first = await setup({ checks: [OFFERED] })
+    await first.store.refresh()
+    expect(first.store.asksDriver).toBe(true)
+    await first.store.answerDriver(false)
+    expect(first.store.asksDriver).toBe(false)
+    expect(first.pcFix).not.toHaveBeenCalled()
+    expect(first.notify).not.toHaveBeenCalled()
+
+    const later = await setup({ checks: [OFFERED] })
+    await later.store.refresh()
+    expect([later.store.asksDriver, later.store.driverAskedFor]).toEqual([false, false])
+    later.store.askDriver()
+    expect([later.store.asksDriver, later.store.driverAskedFor]).toEqual([false, true])
+    await later.store.answerDriver(false)
+    expect(later.store.driverAskedFor).toBe(false)
+  })
+
+  test('a yes installs it, asks nothing meanwhile, and says so wherever the player is', async () => {
+    let finish: (text: string) => void = () => {}
+    let checks = [OFFERED]
+    const { store, pcFix, notify } = await setup({
+      pcChecks: () => Promise.resolve(checks),
+      pcFix: () => new Promise((resolve) => (finish = resolve)),
+    })
+    await store.refresh()
+    const answering = store.answerDriver(true)
+    await vi.waitFor(() => expect(pcFix).toHaveBeenCalledTimes(1))
+    expect(pcFix.mock.calls[0]?.[1]).toBe('bc250')
+    store.askDriver()
+    expect([store.asksDriver, store.driverAskedFor]).toEqual([false, false])
+    checks = [OURS]
+    finish('in English')
+    await answering
+    expect(notify.mock.calls).toEqual([[{ tone: 'info', title: t('driver.installed') }]])
+    // Not kept for its row, which would still say it once the driver is taken away.
+    expect(store.results).toEqual({})
+    expect(store.asksDriver).toBe(false)
+  })
+
+  test('an install that fails is said with its reason, and is asked about again at the next start alone', async () => {
+    const { store, notify } = await setup({
+      checks: [OFFERED],
+      pcFix: () => Promise.reject(new BackendError('pc_fix', 'no network')),
+    })
+    await store.refresh()
+    await store.answerDriver(true)
+    expect(notify.mock.calls).toEqual([[{ tone: 'error', title: t('driver.failed'), body: 'no network' }]])
+    expect(store.results['bc250']).toEqual({ text: 'no network', failed: true })
+    expect(store.asksDriver).toBe(false)
+    const next = await setup({ checks: [OFFERED] })
+    await next.store.refresh()
+    expect(next.store.asksDriver).toBe(true)
+    await next.store.answerDriver(true)
+    const after = await setup({ checks: [OFFERED] })
+    await after.store.refresh()
+    expect(after.store.asksDriver).toBe(false)
+  })
+
+  test.each([
+    ['[unreachable] at git.example: [unreachable] nobody answers', 'driver.unreachable'],
+    ['[game-running] Close the game first', 'driver.game_running'],
+    ['[disk-full] No space left on device', 'update.error.disk_full'],
+  ] as const)('the code of a refusal is put in words: %s', async (message, id) => {
+    const { store, notify } = await setup({
+      checks: [OFFERED],
+      pcFix: () => Promise.reject(new BackendError('pc_fix', message)),
+    })
+    await store.refresh()
+    await store.answerDriver(true)
+    expect(notify.mock.calls[0]?.[0].body).toBe(t(id))
+    expect(store.results['bc250']?.text).toBe(t(id))
+  })
+
+  test('its removal is said too: the row it was asked from is gone by then', async () => {
+    let checks = [OURS]
+    const { store, pcFix, notify } = await setup({ pcChecks: () => Promise.resolve(checks) })
+    await store.refresh()
+    checks = [OFFERED]
+    await store.fix('bc250_own')
+    expect(pcFix.mock.calls.map((c) => c[1])).toEqual(['bc250_own'])
+    expect(notify.mock.calls).toEqual([[{ tone: 'info', title: t('driver.removed') }]])
+  })
+
+  test('"Fix all" neither installs nor removes it', async () => {
+    const { store, pcFix } = await setup({ checks: [OFFERED, OURS, check('swap', { status: 'warn', fix: 'x' })] })
+    await store.refresh()
+    await store.fixAll()
+    expect(pcFix.mock.calls.map((c) => c[1])).toEqual(['swap'])
+  })
+
+  test('it is a download: its progress is told and Stop ends it without a word', async () => {
+    let end: (error: Error) => void = () => {}
+    const { store, progress, notify } = await setup({
+      checks: [OFFERED],
+      pcFix: () => new Promise((_, reject) => (end = reject)),
+      cancelPcFix: () => {
+        end(new BackendError('pc_fix', 'Operation canceled'))
+        return Promise.resolve()
+      },
+    })
+    await store.refresh()
+    const answering = store.answerDriver(true)
+    await vi.waitFor(() => expect(progress.size).toBe(1))
+    for (const h of progress) h({ id: 'bc250', message: 'Downloading', bytes: 1, total: 4 })
+    expect(store.fixProgress?.bytes).toBe(1)
+    await store.stopFix()
+    await answering
+    expect(notify).not.toHaveBeenCalled()
+  })
+})
+
 describe('recommendedPreset', () => {
   // Same table as pcsetup::recommended_preset (Rust): keep the two in step.
   test.each([

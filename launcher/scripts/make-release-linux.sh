@@ -4,12 +4,14 @@
 #   mandy_<version>_amd64.deb    Debian, Ubuntu, Mint
 #   mandy-<version>-1.x86_64.rpm         Fedora, openSUSE (made where rpmbuild is)
 #   mandy-<version>-1-x86_64.pkg.tar.zst Arch and its like (made where makepkg is)
+#   bc250-directmesh-1.4.tar.gz  the driver the launcher offers on an ASRock BC-250 alone (--bc250-driver)
 #   SHA256SUMS.txt               their SHA-256
 # A package has the release files in /usr/share/mandy; the launcher offers to install them in ~/Mandy (selfinstall.rs).
 #
 # make-release-linux.sh --launcher <Mandy> --leonida <leonida.exe> --recipes <pipeline-recipes.bin>
 #   --shader-replace <folder> --runtime <folder with the three DLLs> --out <folder> [--version <x.y.z>]
 #   [--native <folder with the native engine's programs, as scripts/build_native.ps1 leaves them>]
+#   [--bc250-driver <bc250-directmesh-1.4.tar.gz, as tools/bc250-driver/build.sh makes it>]
 #
 # The launcher must be built on the oldest system it is for: it needs that system's glibc or a newer one.
 set -euo pipefail
@@ -22,7 +24,7 @@ version=$(sed -n 's/^  "version": "\(.*\)",$/\1/p' "$launcher_dir/src-tauri/taur
 declare -A in=()
 while [ $# -gt 0 ]; do
   case $1 in
-    --launcher | --leonida | --recipes | --shader-replace | --runtime | --out | --native) in[${1#--}]=$(realpath -m "${2:?$1}") ;;
+    --launcher | --leonida | --recipes | --shader-replace | --runtime | --out | --native | --bc250-driver) in[${1#--}]=$(realpath -m "${2:?$1}") ;;
     --version) version=${2:?} ;;
     *) die "unknown option $1" ;;
   esac
@@ -32,6 +34,11 @@ for key in launcher leonida recipes shader-replace runtime out; do [ -n "${in[$k
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(\+[0-9A-Za-z.]+)?$ ]] || die "not a version: $version"
 [ "$(head -c4 "${in[launcher]}" | tail -c3)" = ELF ] || die "not a Linux launcher: ${in[launcher]}"
 [ "$(head -c2 "${in[leonida]}")" = MZ ] || die "not a Windows program: ${in[leonida]}"
+if [ -n "${in[bc250-driver]:-}" ]; then
+  # The launcher takes that one file and no other, whoever built it.
+  wanted=$(sed -n 's/^const SHA256: &str = "\([0-9a-f]\{64\}\)";$/\1/p' "$launcher_dir/src-tauri/src/bc250.rs")
+  echo "$wanted  ${in[bc250-driver]}" | sha256sum -c --quiet - || die "not the driver bc250.rs names: ${in[bc250-driver]}"
+fi
 [ -f "${in[shader-replace]}/shadow-atlas-layout" ] || die "no shadow-atlas-layout mark in ${in[shader-replace]}: not a build of this tree"
 
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
@@ -120,9 +127,16 @@ fi
 
 install -m755 "${in[launcher]}" "$files/Mandy"
 packed -C "$work" -czf "${in[out]}/mandy-linux64.tar.gz" mandy-linux64
+driver=()
+if [ -n "${in[bc250-driver]:-}" ]; then
+  driver=(bc250-directmesh-1.4.tar.gz)
+  install -m644 "${in[bc250-driver]}" "${in[out]}/${driver[0]}.new" && mv "${in[out]}/${driver[0]}.new" "${in[out]}/${driver[0]}"
+else
+  echo "no --bc250-driver: Linux's launcher offers it on an ASRock BC-250 and will not find it in this release" >&2
+fi
 cd "${in[out]}"
 # Of the Windows files, when make-release.ps1 made them here: one list for the whole release.
 others=$(grep -E '  mandy-win64\.zip$' SHA256SUMS.txt 2> /dev/null || true)
 [ -n "$others" ] || echo "no line of mandy-win64.zip in ${in[out]}/SHA256SUMS.txt: Windows' launcher needs it, so add it before the release (or give make-release.ps1's folder as --out)" >&2
-{ [ -z "$others" ] || echo "$others"; sha256sum mandy-linux64.tar.gz mandy[-_][0-9]*; } > SHA256SUMS.new
+{ [ -z "$others" ] || echo "$others"; sha256sum mandy-linux64.tar.gz mandy[-_][0-9]* "${driver[@]}"; } > SHA256SUMS.new
 mv SHA256SUMS.new SHA256SUMS.txt; ls -l; cat SHA256SUMS.txt
