@@ -54,33 +54,40 @@ function Settings($text) {
     $map
 }
 
-# A number of the usual engine's report: 1,234.5; 42,5 is one of before, from a Windows that writes it so.
-function Number($text) { [double]$(if ($text -match '^\d+,\d$') { $text -replace ',', '.' } else { $text -replace ',', '' }) }
+# A number of a report: 1,234.5; 42,5 and 1 234,5 are of before, from a Windows that writes them so. (`\s` is any space,
+# also those that do not break: U+00A0, U+202F.)
+$figure = '(\d[\d.,\s]*)'
+function Number($text) {
+    $text = $text -replace '\s', ''
+    [double]$(if ($text -match '^\d+,\d$') { $text -replace ',', '.' } else { $text -replace ',', '' })
+}
 
 # Text with its numbers written the same in every country.
 function Say($text) { [string]::Format([Globalization.CultureInfo]::InvariantCulture, $text, [object[]]$args) }
 
 # A run's measures from its report.txt; $null when it has none (the laps not driven to the end).
 function Measures($report) {
-    $text = Get-Content $report -ErrorAction SilentlyContinue
+    $text = Get-Content $report -Encoding UTF8 -ErrorAction SilentlyContinue
     $m = [ordered]@{}
     foreach ($l in $text) {
-        if ($l -match '^windows \d+, fps avg ([\d.,]+), fps 10th percentile ([\d.,]+), preparing median ([\d.,]+) ms') {
+        if ($l -match "^windows \d+, fps avg $figure, fps 10th percentile $figure, preparing median $figure ms") {
             $said = $Matches
             $m['fps avg'] = Number $said[1]
             $m['fps 10th percentile'] = Number $said[2]
             $m['preparing ms'] = Number $said[3]
         }
-        if ($l -match '^present times: 95th percentile median ([\d.,]+) ms, 99th median ([\d.,]+) ms') {
+        if ($l -match "^present times: 95th percentile median $figure ms, 99th median $figure ms") {
             $said = $Matches
             $m['present 95th ms'] = Number $said[1]
             $m['present 99th ms'] = Number $said[2]
         }
-        if ($l -match '^windows \d+, fps avg ([\d.]+), fps 10th percentile ([\d.]+), ms/frame median ([\d.]+); dropped \d+ ') {
-            $m['fps avg'] = [double]$Matches[1]; $m['fps 10th percentile'] = [double]$Matches[2]; $m['ms/frame'] = [double]$Matches[3]
+        if ($l -match "^windows \d+, fps avg $figure, fps 10th percentile $figure, ms/frame median $figure; dropped \d+ ") {
+            $said = $Matches
+            $m['fps avg'] = Number $said[1]; $m['fps 10th percentile'] = Number $said[2]; $m['ms/frame'] = Number $said[3]
         }
-        if ($l -match "^card memory: in use median (\d+) MB, most (\d+) MB, .* shared with the card median (\d+) MB") {
-            $m['card memory MB'] = [double]$Matches[1]; $m['card memory most MB'] = [double]$Matches[2]; $m['shared memory MB'] = [double]$Matches[3]
+        if ($l -match "^card memory: in use median $figure MB, most $figure MB, .* shared with the card median $figure MB") {
+            $said = $Matches
+            $m['card memory MB'] = Number $said[1]; $m['card memory most MB'] = Number $said[2]; $m['shared memory MB'] = Number $said[3]
         }
         if ($l -match '^errors (\d+), device lost (\d+)') { $m['errors'] = [int]$Matches[1] + [int]$Matches[2] }
     }
@@ -90,6 +97,15 @@ function Measures($report) {
 # What a run's report says after these words; nothing when it has no such line.
 function Said($report, $words) {
     Get-Content $report -Encoding UTF8 -ErrorAction SilentlyContinue | Where-Object { $_.StartsWith($words) } | Select-Object -First 1 | ForEach-Object { $_.Substring($words.Length) }
+}
+
+# The first line of a report that is there for its measures and gave none, as it is written in a way not known here:
+# nothing when all are read. (A `NaN` is read: the run had nothing to say there. In French it was `Non Numérique`.)
+function Unread($report, $m) {
+    foreach ($line in @('windows ', 'fps avg'), @('present times: ', 'present 95th ms'), @('card memory: ', 'card memory MB')) {
+        $said = Said $report $line[0]
+        if ($said -and $said -notmatch 'NaN|Non Num' -and -not ($m -and $m.Contains($line[1]))) { return "a line of its report is not read: $($line[0])$said" }
+    }
 }
 
 # (`$null`: gone. .NET's own call leaves it there, empty, in PowerShell 7.)
@@ -112,6 +128,8 @@ function Table($session) {
     $measured = @($runs | Where-Object { $_.Kind -eq 'measured' })
     # The checks: measures, the arm's settings in the settings line, the arm's build.
     foreach ($r in $measured) {
+        $r.Why = Unread $r.Report $r.M
+        if ($r.Why) { continue }
         if (-not $r.M) {
             $said = Said $r.Report '# no measurement: '
             $r.Why = if ($said) { $said } else { 'no measures (the laps not driven to the end)' }
@@ -139,6 +157,13 @@ function Table($session) {
         if ($proof) { $lines += "proof $arm`: $proof" }
         foreach ($r in $ok | Where-Object { $_.Build -ne $most }) { $r.Why = "another build than most of its arm's runs: $($r.Build)" }
     }
+    # A measure that only some have would be compared with nothing.
+    $good = @($measured | Where-Object { -not $_.Why })
+    $names = @($good | ForEach-Object { $_.M.Keys } | Select-Object -Unique)
+    foreach ($r in $good) {
+        $lacks = @($names | Where-Object { -not $r.M.Contains($_) })
+        if ($lacks.Count) { $r.Why = "no $($lacks -join ', ') in its report, which other runs have" }
+    }
     foreach ($r in $measured | Where-Object { $_.Why }) { $lines += "run $($r.N) ($($r.Arm)) left out with its pair: $($r.Why)" }
     # A pair is A B B A in a row: B - A from the means of its two of each.
     $pairs = @()
@@ -151,7 +176,6 @@ function Table($session) {
     $lines += "pairs: $($pairs.Count) (A B B A each), runs measured: $($measured.Count), warm-up runs left out: $(@($runs | Where-Object { $_.Kind -eq 'warmup' }).Count)"
     if (-not $pairs.Count) { return $lines + 'no whole pair: nothing to compare' }
     $script:compared = $true
-    $names = $pairs[0][0].M.Keys
     foreach ($name in $names) {
         $a = @($pairs | ForEach-Object { $_ | Where-Object { $_.Arm -eq 'A' } | ForEach-Object { $_.M[$name] } })
         $b = @($pairs | ForEach-Object { $_ | Where-Object { $_.Arm -eq 'B' } | ForEach-Object { $_.M[$name] } })
@@ -233,8 +257,9 @@ try {
         if (-not $report) { $report = '(none)' }
         "$n $arm $kind $report" | Add-Content $runs -Encoding utf8
         # A warm-up run with no report fails the same way the measured ones would: stop at once.
-        if ($kind -eq 'warmup' -and -not (Measures $report)) {
-            $why = Said $report '# no measurement: '
+        $m = Measures $report; $why = Unread $report $m
+        if ($kind -eq 'warmup' -and ($why -or -not $m)) {
+            if (-not $why) { $why = Said $report '# no measurement: ' }
             throw "the warm-up run $n wrote no measures: $(if ($why) { "$why; " })$report"
         }
     }

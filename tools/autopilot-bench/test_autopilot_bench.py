@@ -103,17 +103,17 @@ class Run:
         return "\n".join(file.read_text(encoding="utf-8-sig") for file in sorted(self.out.rglob(name)))
 
 
-def session_of_before(at: Path):
-    """An ABBA's folder with reports as the bench wrote them on a French Windows (arm A) and on an English one (arm B)."""
+def report_of(fps="45.0", p95="45.5", p99="49.0") -> str:
+    return f"windows 4, fps avg {fps}, fps 10th percentile 31.0, preparing median 7.0 ms\npresent times: 95th percentile median {p95} ms, 99th median {p99} ms, longest 550.0 ms\n"
+
+
+def session(at: Path, *reports: str):
+    """An ABBA's folder, `old`, with these reports of its runs."""
     (at / "old").mkdir()
     (at / "old" / "arms.txt").write_text("LEONIDA_X=0\nLEONIDA_X=1\nLEONIDA_X=0\nLEONIDA_X=1\n", encoding="utf-8")
-    said = {
-        "A": "windows 4, fps avg 42,5, fps 10th percentile 30,0, preparing median 7,5 ms\npresent times: 95th percentile median 45,5 ms, 99th median 49,0 ms, longest 550,0 ms\n",
-        "B": "windows 4, fps avg 45.0, fps 10th percentile 31.0, preparing median 7.0 ms\npresent times: 95th percentile median 1,045.5 ms, 99th median 1,049.0 ms, longest 1,550.0 ms\n",
-    }
     runs = "# n arm kind report\n"
-    for n, arm in enumerate("ABBA", 1):
-        (at / "old" / f"{n}.txt").write_text(f"# autopilot benchmark, leonida test\n# settings: LEONIDA_X={int(arm == 'B')}\n{said[arm]}", encoding="utf-8")
+    for n, (arm, said) in enumerate(zip("ABBA" * 2, reports), 1):
+        (at / "old" / f"{n}.txt").write_text(f"# autopilot benchmark, leonida test\n# settings: LEONIDA_X={int(arm == 'B')}\n{said}", encoding="utf-8")
         runs += f"{n} {arm} measured {at / 'old' / f'{n}.txt'}\n"
     (at / "old" / "runs.txt").write_text(runs, encoding="utf-8")
 
@@ -140,6 +140,8 @@ FRENCH = "[Threading.Thread]::CurrentThread.CurrentCulture = 'fr-FR'; $0"
 NATIVE = {"LEONIDA_NATIVE": "1"}
 ARMS = ["-A", "LEONIDA_X=0", "-B", "LEONIDA_X=1"]
 BENCH, ABBA = "Run-AutopilotBench.ps1", "Run-AutopilotAbba.ps1"
+FRENCH_ONE, ENGLISH_ONE = report_of("42,5", "45,5", "49,0"), report_of("45.0", "1,045.5", "1,049.0")
+reread = lambda *reports: Run(ABBA, "good", "-Reread", "$at/old", shell=FRENCH, before=lambda at: session(at, *reports))
 CASES = {
     "native": lambda: Run(BENCH, "good", "-Proof", SETTING, LEONIDA_X="1", **NATIVE),
     "native unasked": lambda: Run(BENCH, "good", **NATIVE),
@@ -171,7 +173,11 @@ CASES = {
     "abba both engines": lambda: Run(ABBA, "good", "-A", "LEONIDA_NATIVE=0", "-B", "LEONIDA_NATIVE=1"),
     "abba usual": lambda: Run(ABBA, "good", *ARMS, shell=FRENCH),
     "abba native french": lambda: Run(ABBA, "good", *ARMS, "-ProofB", SETTING, shell=FRENCH, **NATIVE),
-    "abba of before": lambda: Run(ABBA, "good", "-Reread", "$at/old", shell=FRENCH, before=session_of_before),
+    "abba of before": lambda: reread(FRENCH_ONE, ENGLISH_ONE, ENGLISH_ONE, FRENCH_ONE),
+    # (A plain space, one that does not break, and a narrow one: what the thousands are parted with depends on the PowerShell.)
+    "abba spaces": lambda: reread(FRENCH_ONE, report_of("45,0", "1\u00a0045,5", "1 049,0"), report_of("45,0", "1\u202f045,5", "1\u00a0049,0"), FRENCH_ONE),
+    "abba lacking": lambda: reread(*[report_of()] * 7, report_of().split("present")[0]),
+    "abba unread": lambda: reread(*[report_of(p95="45;5")] * 4),
 }
 
 
@@ -302,6 +308,22 @@ class AutopilotBench(unittest.TestCase):
         for line in ("fps avg: median A 42.50 B 45.00; B-A +2.50", "present 95th ms: median A 45.50 B 1,045.50; B-A +1000.00"):
             with self.subTest("before: " + line):
                 self.assertIn(line, before.said)
+        for line in ("present 95th ms: median A 45.50 B 1,045.50; B-A +1000.00", "present 99th ms: median A 49.00 B 1,049.00; B-A +1000.00"):
+            with self.subTest("spaces: " + line):
+                self.assertIn(line, self.runs["abba spaces"].said)
+
+    def test_a_run_that_lacks_a_measure_is_left_out_and_says_why(self):
+        said = self.runs["abba lacking"].said
+        self.assertIn("run 8 (A) left out with its pair: no present 95th ms, present 99th ms in its report, which other runs have", said)
+        self.assertIn("pairs: 1 (A B B A each), runs measured: 8", said)
+        self.assertIn("present 95th ms: median A 45.50 B 45.50", said)
+
+    def test_a_line_that_is_not_read_is_no_measure_less(self):
+        """Not even when no run's is."""
+        said = self.runs["abba unread"].said
+        self.assertIn("run 1 (A) left out with its pair: a line of its report is not read: present times: 95th percentile median 45;5 ms", said)
+        self.assertIn("no whole pair: nothing to compare", said)
+        self.assertNotIn("median A", said)
 
 
 if __name__ == "__main__":
