@@ -141,3 +141,28 @@ test('the PortWatch track takes the place of every other option', async () => {
   await waitFor(() => expect(start).toHaveBeenCalledTimes(3))
   expect(start.mock.lastCall?.[1]).toMatchObject({ portwatch: 'series-x', short: true, variants: [] })
 })
+
+test('a Mac flies the PortWatch track alone, and begins with the one for Series S', async () => {
+  vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)',
+  )
+  const start = vi.fn((_config: unknown, _request: BenchmarkRequest) => Promise.resolve())
+  const backend = testBackend({
+    commands: {
+      benchmarkHistory: () => Promise.resolve({ active: false, runs: [] }),
+      startBenchmark: start,
+    },
+  })
+  render(App, { backend: backend.backend, motionEnv: env })
+  await screen.findByRole('tablist')
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole('tab', { name: 'Benchmark' }))
+  const button = await screen.findByRole('button', { name: 'Start benchmark' })
+  await waitFor(() => expect(button).toBeEnabled())
+  expect(screen.getByText(/Seven passes in one game/)).toBeInTheDocument()
+  expect(screen.queryByRole('switch', { name: 'Unlimited FPS' })).toBeNull()
+  expect(screen.queryByText('Comparison mode')).toBeNull()
+  await user.click(button)
+  await waitFor(() => expect(start).toHaveBeenCalledTimes(1))
+  expect(start.mock.lastCall?.[1]).toMatchObject({ portwatch: 'series-s', short: false, variants: [] })
+})

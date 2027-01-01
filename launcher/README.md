@@ -17,6 +17,9 @@ results and the adapter reported by the runtime. Only completed, measured runs o
 selected together in the comparison. VIrage captures presentation intervals, so the launcher turns off frame
 generation during benchmarks. The history and notes are stored locally.
 
+On a Mac the page flies PortWatch's track alone: VIrage's library is loaded into the game under Wine. VIrage's own
+runner, which flies the other tracks and compares settings, needs Windows.
+
 ## What the launcher says by itself
 
 - **The news of a version.** One file, `src/lib/news/releases/<version>.json`: a title, a line under it and up to seven

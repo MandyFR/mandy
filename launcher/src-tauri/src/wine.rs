@@ -67,6 +67,12 @@ const PATH_ENV_VARS: &[&str] = &[
     "LEONIDA_DLSS_NR_DIR",
     "LEONIDA_DLSS_NR_COMPAT_DIR",
     "LEONIDA_PIPELINE_CACHE_DIR",
+    // (A benchmark's: benchmark.rs.)
+    "LEONIDA_BENCHMARK_DLL",
+    "BENCHMARK_RUN_DIR",
+    "BENCHMARK_GAME_EXE",
+    "BENCHMARK_PORT_MANIFEST",
+    "VIRAGE_SERIES_DIR",
 ];
 
 pub fn should_translate_env_value(key: &str, value: &str) -> bool {
