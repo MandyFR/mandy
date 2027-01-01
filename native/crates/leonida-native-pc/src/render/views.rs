@@ -1913,6 +1913,12 @@ impl Views {
         self.ring_heap(slot).at(slot)
     }
 
+    /// Where a slot's view lies in the heap the card does not see, which has all of them.
+    #[cfg(test)]
+    pub(super) fn beside_all(&self, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        self.plain.at(slot)
+    }
+
     /// The texture a slot's view really shows, for people. (A slot of the ring does not say.)
     pub(crate) fn shown(&self, slot: u32) -> Option<String> {
         if Self::of_ring(slot) {
