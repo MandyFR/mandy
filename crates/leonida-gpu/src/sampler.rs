@@ -94,15 +94,15 @@ pub(crate) enum UpscalerBias {
     Off,
     /// One level less, never above 0: `log2(render / output)`, the level the picture's own size
     /// calls for. What shimmers at one level finer (woven cloth, gratings, wet tar under
-    /// headlights) shimmers less. The default.
+    /// headlights) shimmers less.
     Soft,
-    /// As the title gives it.
+    /// As the title gives it. The default.
     Title,
 }
 
 /// What the `texture_sharpness` option asks for ([`ask_texture_sharpness`]).
-static ASKED_BIAS: AtomicU32 = AtomicU32::new(SOFT);
-const SOFT: u32 = 1;
+static ASKED_BIAS: AtomicU32 = AtomicU32::new(WHOLE);
+const WHOLE: u32 = 2;
 
 /// The `texture_sharpness` option: 0 the title's bias for its upscaler left out, 1 softened, 2 whole. Given as
 /// the settings are loaded, ahead of the title's first sampler, and as F1 changes it; the variable goes ahead of it.
@@ -609,6 +609,6 @@ mod tests {
         for (word, number) in [("off", Some(0)), ("soft", Some(1)), ("full", Some(2)), ("title", Some(2)), ("sharp", None)] {
             assert_eq!(parse_texture_sharpness(word), number, "{word}");
         }
-        assert_eq!(UpscalerBias::asked(), UpscalerBias::Soft, "unless another is asked for");
+        assert_eq!(UpscalerBias::asked(), UpscalerBias::Title, "unless another is asked for");
     }
 }

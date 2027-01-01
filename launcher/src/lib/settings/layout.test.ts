@@ -188,7 +188,7 @@ describe('the rows', () => {
     expect(rust).toMatch(
       /TEXTURE_SHARPNESS: &\[Choice\] = &\[c\("off", 0\.0\), c\("soft", 1\.0\), c\("full", 2\.0\)\];/,
     )
-    expect(rust).toMatch(/Target::TextureSharpness => Some\("soft"\)/)
+    expect(rust).toMatch(/Target::TextureSharpness => Some\("full"\)/)
     expect(rust).toMatch(/Target::Anisotropic16 => Some\("on"\)/)
     // The launcher's own option of that name, passed as LEONIDA_MIP_BIAS until 2.2.0, is gone: one row says it.
     const named = allRows.filter(({ row }) => en[row.label as keyof typeof en] === 'Texture sharpness')

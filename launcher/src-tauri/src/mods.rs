@@ -1420,7 +1420,6 @@ mod tests {
         "sumonoir-achievements",
         "local-achievements",
         "french-touch",
-        "cheat-menu",
     ];
 
     /// Its phone camera listens on a port of the PC from the start: the launcher leaves it off.
