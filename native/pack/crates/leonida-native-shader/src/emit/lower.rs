@@ -80,6 +80,14 @@ enum Val {
 
 pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
+    #[cfg(test)]
+    test_module: super::bitcode::TestModule,
+    #[cfg(test)]
+    test_ordinary_phis: Vec<(V, usize, usize)>,
+    #[cfg(test)]
+    test_counter_phis: Vec<(V, usize, usize)>,
+    #[cfg(test)]
+    test_ir_blocks: Vec<(usize, usize)>,
     #[cfg(all(test, windows))]
     pub(super) typed_buffer_accesses: Vec<(String, [i64; 2], Option<i64>)>,
     /// For tests: each user-data `cbufferLoadLegacy` of the lowered IR, before clean-up, as
@@ -924,6 +932,8 @@ struct Lower<'a> {
     loops: BTreeMap<usize, super::leave::Loop>,
     /// Counts of those left by their own end at the limit, by header, as their branches made them.
     counted: HashMap<usize, V>,
+    /// (header's DXIL block, latch) of the branches both of whose ways were that header: one edge is written, so its joins keep one entry from there.
+    single_edges: Vec<(usize, usize)>,
     /// The count of a loop (its header) at the end of a block, where a loop inside it may have put it at the limit.
     raised: BTreeMap<(usize, usize), V>,
     /// What is overridden for this one program ([`super::by_hash`]).
@@ -3871,6 +3881,7 @@ impl<'a> Lower<'a> {
             abort: None,
             loops: BTreeMap::new(),
             counted: HashMap::new(),
+            single_edges: Vec::new(),
             raised: BTreeMap::new(),
             rules: super::by_hash::current(),
             within_count: None,
@@ -4627,6 +4638,24 @@ impl<'a> Lower<'a> {
             self.tail[b] = Some(self.cur);
             self.exit(b)?;
         }
+        #[cfg(test)]
+        let ordinary_phi_keys: Vec<_> = self
+            .data_phis
+            .iter()
+            .map(|&(phi, block, _)| {
+                (
+                    phi,
+                    p.blocks[block].offset,
+                    self.block[block].expect("reachable"),
+                )
+            })
+            .collect();
+        #[cfg(test)]
+        let counter_phi_keys: Vec<_> = self
+            .counters
+            .iter()
+            .map(|(&header, (phi, _))| (*phi, p.blocks[header].offset, self.block[header].expect("reachable")))
+            .collect();
         if self.split_join_needed.get() {
             return Err(unsupported(0, LANE_MASK));
         }
@@ -4640,6 +4669,12 @@ impl<'a> Lower<'a> {
             && self.free_phis.is_empty())
         {
             return Err(unsupported(0, "a join made after the joins were filled"));
+        }
+        // (The joins have an entry for each of the program's two edges.)
+        for &(header, latch) in &self.single_edges {
+            if !self.s.m.one_entry_from(header, latch) {
+                return Err(unsupported(0, "a branch with one target that brings two values to a join"));
+            }
         }
         self.raw.whole()?;
         if AGREED_BRANCHES.get()
@@ -4662,6 +4697,19 @@ impl<'a> Lower<'a> {
         let tables = self.tables();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        #[cfg(test)]
+        let test_module = self.s.m.test_snapshot();
+        #[cfg(test)]
+        let test_ordinary_phis = ordinary_phi_keys;
+        #[cfg(test)]
+        let test_counter_phis = counter_phi_keys;
+        #[cfg(test)]
+        let test_ir_blocks = self
+            .block
+            .iter()
+            .enumerate()
+            .filter_map(|(block, emitted)| (*emitted).map(|emitted| (p.blocks[block].offset, emitted)))
+            .collect();
         #[cfg(all(test, windows))]
         let typed_buffer_accesses = self.s.m.typed_buffer_accesses()
             .map(|(name, props, mask)| (name.to_owned(), props, mask))
@@ -4679,6 +4727,14 @@ impl<'a> Lower<'a> {
             self.s.finish()
         };
         Ok(Lowered {
+            #[cfg(test)]
+            test_module,
+            #[cfg(test)]
+            test_ordinary_phis,
+            #[cfg(test)]
+            test_counter_phis,
+            #[cfg(test)]
+            test_ir_blocks,
             #[cfg(all(test, windows))]
             typed_buffer_accesses,
             #[cfg(test)]
@@ -17269,15 +17325,121 @@ impl<'a> Lower<'a> {
                     let p = if latch == taken { pred::IULT } else { pred::IUGE };
                     let (next, over) = self.count_round(h, p, Some((cond, latch == taken)));
                     self.counted.insert(h, next);
-                    self.s.m.bin(self.cur, if latch == taken { Bin::And } else { Bin::Or }, cond, over)
-                } else if back(self, taken) {
-                    let ok = self.count_iteration(taken, pred::IULT);
-                    self.s.m.bin(self.cur, Bin::And, cond, ok)
-                } else if back(self, not_taken) {
-                    let stop = self.count_iteration(not_taken, pred::IUGE);
-                    self.s.m.bin(self.cur, Bin::Or, cond, stop)
-                } else {
+                    let wanted = cond;
+                    let cond =
+                        self.s
+                            .m
+                            .bin(self.cur, if latch == taken { Bin::And } else { Bin::Or }, cond, over);
+                    // The other side may be a back edge to an outer loop: count it too.
+                    let exit_side = if latch == taken { not_taken } else { taken };
+                    if back(self, exit_side) {
+                        // Whether the inner limit alone sent the lane this way.
+                        let no = self.s.m.bool(false);
+                        let forced = if latch == taken {
+                            self.s.m.select(self.cur, over, no, wanted)
+                        } else {
+                            self.s.m.select(self.cur, wanted, no, over)
+                        };
+                        let (next, over_limit) =
+                            self.count_forced_round(exit_side, forced, Some((cond, exit_side == taken)));
+                        let cont = self.s.m.new_block();
+                        let abort = self.abort_block();
+                        self.counters
+                            .get_mut(&exit_side)
+                            .expect("header")
+                            .1
+                            .push((next, cont));
+                        // Abort the outer loop only when its back edge is actually taken:
+                        // `over_limit` alone is not enough, the inner side may still be
+                        // chosen. Use a `select` (no xor of a compare, which hung the
+                        // AMD driver) to carry `over_limit` on the exit side only.
+                        let false_v = self.s.m.bool(false);
+                        let abort_cond = if exit_side == taken {
+                            self.s.m.select(self.cur, cond, over_limit, false_v)
+                        } else {
+                            self.s.m.select(self.cur, cond, false_v, over_limit)
+                        };
+                        self.s.m.terminate(self.cur, Term::CondBr(abort_cond, abort, cont));
+                        self.cur = cont;
+                    }
                     cond
+                } else {
+                    let t_back = back(self, taken);
+                    let nt_back = back(self, not_taken);
+                    match (t_back, nt_back) {
+                        (true, false) => {
+                            let ok = self.count_iteration(taken, pred::IULT);
+                            self.s.m.bin(self.cur, Bin::And, cond, ok)
+                        }
+                        (false, true) => {
+                            let stop = self.count_iteration(not_taken, pred::IUGE);
+                            self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                        }
+                        (true, true) => {
+                            if taken == not_taken {
+                                // Both branch outcomes enter the same loop, whatever the
+                                // condition says: count once, leave at the limit, and write
+                                // one edge to the header.
+                                let (next, under_limit) =
+                                    self.count_round(taken, pred::IULT, None);
+                                let cont = self.s.m.new_block();
+                                let abort = self.abort_block();
+                                self.s.m.terminate(
+                                    self.cur,
+                                    Term::CondBr(under_limit, cont, abort),
+                                );
+                                self.cur = cont;
+                                self.counters.get_mut(&taken).expect("header").1.push((next, cont));
+                                let header = self.block[taken].expect("reachable");
+                                self.single_edges.push((header, cont));
+                                cond
+                            } else {
+                                // If both targets are loop headers, the one with the
+                                // later RPO position is the inner loop. Reaching its
+                                // limit forces the outer edge before testing the outer
+                                // limit.
+                                let inner_is_taken = self.rpo[taken] > self.rpo[not_taken];
+                                let (inner, outer) = if inner_is_taken {
+                                    (taken, not_taken)
+                                } else {
+                                    (not_taken, taken)
+                                };
+                                let (next_inner, over_inner) = self.count_round(
+                                    inner,
+                                    pred::IUGE,
+                                    Some((cond, inner_is_taken)),
+                                );
+                                let force_outer = self.s.m.bool(!inner_is_taken);
+                                let selected = self.s.m.select(
+                                    self.cur,
+                                    over_inner,
+                                    force_outer,
+                                    cond,
+                                );
+                                let no = self.s.m.bool(false);
+                                let forced = if inner_is_taken {
+                                    self.s.m.select(self.cur, cond, over_inner, no)
+                                } else {
+                                    self.s.m.select(self.cur, cond, no, over_inner)
+                                };
+                                let (next_outer, over_outer) =
+                                    self.count_forced_round(outer, forced, Some((selected, outer == taken)));
+                                let abort_cond = if outer == taken {
+                                    self.s.m.select(self.cur, selected, over_outer, no)
+                                } else {
+                                    self.s.m.select(self.cur, selected, no, over_outer)
+                                };
+                                let cont = self.s.m.new_block();
+                                let abort = self.abort_block();
+                                self.s.m.terminate(self.cur, Term::CondBr(abort_cond, abort, cont));
+                                self.cur = cont;
+                                self.counters.get_mut(&inner).expect("header").1.push((next_inner, cont));
+                                self.counters.get_mut(&outer).expect("header").1.push((next_outer, cont));
+                                selected
+                            }
+                        }
+                        (false, false) => cond,
+                    }
                 };
                 // Critical edges get a block of their own, so loops have
                 // dedicated exits and preheaders as DXC emits them.
@@ -17293,7 +17455,12 @@ impl<'a> Lower<'a> {
                         self.enter_loop(b, to, from);
                     }
                 }
-                Term::CondBr(cond, t, f)
+                // (Only where the two ways are one loop header: `single_edges` has it.)
+                if self.single_edges.contains(&(t, self.cur)) && t == f {
+                    Term::Br(t)
+                } else {
+                    Term::CondBr(cond, t, f)
+                }
             }
             LaneExit::End => {
                 if self.s.pixel && !self.exported[b] && !self.has_done_export(b) {
@@ -17307,8 +17474,11 @@ impl<'a> Lower<'a> {
             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
         };
         let _ = Exit::End;
-        if super::loop_report() {
-            // (a back edge with the loop report ends in a later block: `count_iteration`)
+        // `self.cur` may have moved (inner-latch exit side taken to `cont`/`abort`);
+        // keep `tail[b]` pointing at the block where `b` is actually terminated so
+        // later phi predecessors resolve to the right edge. Rewrite it as soon as
+        // the current block changed, not only under the loop report.
+        if self.tail[b] != Some(self.cur) {
             self.tail[b] = Some(self.cur);
         }
         self.s.m.terminate(self.cur, term);
@@ -17340,8 +17510,21 @@ impl<'a> Lower<'a> {
     /// One more round of the loop at `to`: its count, and that compared with the limit by `p`. For the loop report, `goes`: the condition of the
     /// branch this is for, and whether the lane goes round where it holds (nothing: every lane here goes round).
     fn count_round(&mut self, to: usize, p: u8, goes: Option<(V, bool)>) -> (V, V) {
-        let c = self.cur;
         let at = self.count_at(to, self.cur_ir);
+        self.round_from(to, at, p, goes)
+    }
+
+    /// [`Self::count_round`] of an outer loop whose back edge the branch of a loop inside it may take at that one's limit: where it did
+    /// (`forced`), the outer count is at its limit too, and the lane stops.
+    fn count_forced_round(&mut self, to: usize, forced: V, goes: Option<(V, bool)>) -> (V, V) {
+        let at = self.count_at(to, self.cur_ir);
+        let limit = self.iteration_limit();
+        let at = self.s.m.select(self.cur, forced, limit, at);
+        self.round_from(to, at, pred::IUGE, goes)
+    }
+
+    fn round_from(&mut self, to: usize, at: V, p: u8, goes: Option<(V, bool)>) -> (V, V) {
+        let c = self.cur;
         let one = self.s.m.i32(1);
         let next = self.s.m.bin(c, Bin::Add, at, one);
         let limit = self.iteration_limit();
@@ -19258,6 +19441,587 @@ mod console_sampling_tests {
         assert!(!point_rounds(0, 1 << 20));
         assert!(!point_rounds(0, 2 << 26));
     }
+}
+
+#[cfg(test)]
+fn lower_test_loop(words: &[u32]) -> Result<Lowered, crate::ShaderError> {
+    lower_test_loop_with_report(words, false)
+}
+
+#[cfg(test)]
+fn lower_test_loop_with_report(words: &[u32], report: bool) -> Result<Lowered, crate::ShaderError> {
+    struct RestoreSettings {
+        less_scratch: bool,
+        report: Option<bool>,
+        loops_leave: Option<bool>,
+    }
+    impl Drop for RestoreSettings {
+        fn drop(&mut self) {
+            crate::emit::TEST_LESS_SCRATCH.with(|value| value.set(self.less_scratch));
+            crate::emit::TEST_LOOP_REPORT.with(|value| value.set(self.report));
+            crate::emit::TEST_LOOPS_LEAVE.with(|value| value.set(self.loops_leave));
+        }
+    }
+
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let native = crate::native::NativeProgram {
+        stage: crate::native::HwStage::Cs,
+        wave64: false,
+        vgprs: 4,
+        layout: Vec::new(),
+        used: Vec::new(),
+        io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+            rsrc2: 0,
+            threads: [1, 1, 1],
+        }),
+        code,
+    };
+    let p = crate::ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = crate::structure::structure(&p).expect("structure");
+    let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))
+        .expect("resource::track");
+    let stage_io = crate::io::raise(&p, &native).expect("io::raise");
+    let _restore = RestoreSettings {
+        less_scratch: crate::emit::TEST_LESS_SCRATCH.with(|value| value.replace(true)),
+        report: crate::emit::TEST_LOOP_REPORT.with(|value| value.replace(Some(report))),
+        loops_leave: crate::emit::TEST_LOOPS_LEAVE.with(|value| value.replace(Some(true))),
+    };
+    let lowered = lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &stage_io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    });
+    lowered
+}
+
+#[cfg(test)]
+fn lower_inner_loop_exit_to_outer_header() -> Result<Lowered, crate::ShaderError> {
+    lower_inner_loop_exit_to_outer_header_with_report(false)
+}
+
+#[cfg(test)]
+fn lower_inner_loop_exit_to_outer_header_with_report(report: bool) -> Result<Lowered, crate::ShaderError> {
+    // B0 initializes s0/s1 and enters B1. B1's fallthrough increments s1 and
+    // goes on into B2 (0x18), which returns to the outer header B1 or takes the
+    // inner latch B3.
+    // The s1 phi at B1 is ordinary data, not a loop counter.
+    let words = [
+        0xBE80_0380, // s_mov_b32 s0, 0
+        0xBE81_0380, // s_mov_b32 s1, 0
+        0xBF82_0000, // s_branch B1
+        0xBF03_8200, // B1: s_cmp_ge_i32 s0, 2
+        0xBF84_0004, //     s_cbranch_scc0 B4 (+4 -> 0x24)
+        0x8001_8101, //     s_add_u32 s1, s1, 1
+        0xBF03_8100, // B2: s_cmp_ge_i32 s0, 1
+        0xBF85_FFFB, //     s_cbranch_scc1 B1 (-5 -> 0x0C)
+        0xBF82_FFFD, // B3: s_branch B2 (-3 -> 0x18)
+        0xBF81_0000, // B4: s_endpgm
+    ];
+    lower_test_loop_with_report(&words, report)
+}
+
+#[cfg(test)]
+fn lower_inner_loop_exit_latch_taken() -> Result<Lowered, crate::ShaderError> {
+    // B2 is laid out immediately before the outer header B1. Its taken edge
+    // reaches the inner latch B3; its fallthrough returns to B1.
+    let words = [
+        0xBE80_0380, // B0: s_mov_b32 s0, 0
+        0xBF82_0002, //     s_branch B1 (+2 -> 0x10)
+        0xBF03_8100, // B2: s_cmp_ge_i32 s0, 1
+        0xBF85_0003, //     s_cbranch_scc1 B3 (+3 -> 0x1C)
+        0xBF03_8200, // B1: s_cmp_ge_i32 s0, 2
+        0xBF84_0002, //     s_cbranch_scc0 B4 (+2 -> 0x20)
+        0xBF82_FFFB, //     s_branch B2 (-5 -> 0x08)
+        0xBF82_FFFA, // B3: s_branch B2 (-6 -> 0x08)
+        0xBF81_0000, // B4: s_endpgm
+    ];
+    lower_test_loop(&words)
+}
+
+#[cfg(test)]
+fn lower_inner_loop_exit_two_back_edges() -> Result<Lowered, crate::ShaderError> {
+    // B2's taken edge returns to B2; its fallthrough edge returns to outer
+    // header B1. Both destinations are loop headers.
+    let words = [
+        0xBE80_0380, // B0: s_mov_b32 s0, 0
+        0xBF82_0002, //     s_branch B1 (+2 -> 0x10)
+        0xBF03_8100, // B2: s_cmp_ge_i32 s0, 1
+        0xBF85_FFFE, //     s_cbranch_scc1 B2 (-2 -> 0x08)
+        0xBF03_8200, // B1: s_cmp_ge_i32 s0, 2
+        0xBF84_0001, //     s_cbranch_scc0 B3 (+1 -> 0x1C)
+        0xBF82_FFFB, //     s_branch B2 (-5 -> 0x08)
+        0xBF81_0000, // B3: s_endpgm
+    ];
+    lower_test_loop(&words)
+}
+
+#[cfg(test)]
+fn lower_inner_loop_exit_two_back_edges_inner_not_taken() -> Result<Lowered, crate::ShaderError> {
+    // The branch chooses the outer header when taken, and the inner header
+    // when it falls through. RPO still identifies the latter as the inner loop.
+    let words = [
+        0xBE80_0380, //     s_mov_b32 s0, 0 (the entry is no branch target)
+        0xBF03_8200, // B0: s_cmp_ge_i32 s0, 2
+        0xBF84_0006, //     s_cbranch_scc0 B4 (+6 -> 0x24)
+        0xBF82_0002, //     s_branch B2 (+2 -> 0x18), bypassing B1
+        0xBF03_8100, // B1: s_cmp_ge_i32 s0, 1
+        0xBF85_FFFB, //     s_cbranch_scc1 B0 (-5 -> 0x04)
+        0xBF03_8100, // B2: s_cmp_ge_i32 s0, 1
+        0xBF84_0001, //     s_cbranch_scc0 B4 (+1 -> 0x24)
+        0xBF82_FFFB, //     s_branch B1 (-5 -> 0x10)
+        0xBF81_0000, // B4: s_endpgm
+    ];
+    lower_test_loop(&words)
+}
+
+#[cfg(test)]
+fn lower_inner_loop_exit_same_back_edge() -> Result<Lowered, crate::ShaderError> {
+    // B1's branch reaches the outer loop header B2 whether it is taken or not:
+    // two edges from B1 to the same block. B2 returns through B1.
+    let words = [
+        0xBF82_0002, // B0: s_branch B2 (+2 -> 0x0C)
+        0xBF03_8100, // B1: s_cmp_ge_i32 s0, 1
+        0xBF85_0000, //     s_cbranch_scc1 B2 (+0 -> fallthrough B2)
+        0xBF03_8200, // B2: s_cmp_ge_i32 s0, 2
+        0xBF84_0001, //     s_cbranch_scc0 B3 (+1 -> 0x18)
+        0xBF82_FFFB, //     s_branch B1 (-5 -> 0x04)
+        0xBF81_0000, // B3: s_endpgm
+    ];
+    lower_test_loop(&words)
+}
+
+#[test]
+fn a_mask_joined_over_both_ways_to_one_header_keeps_the_lanes_own_bit() {
+    // The latch branches on VCC to the header either way, and the header reads VCC.
+    let words = [
+        0x7D88_0081, // B0: v_cmp_gt_u32 vcc, 1, v0
+        0xBF82_0002, //     s_branch B2 (+2 -> 0x10)
+        0x7D88_0082, // B1: v_cmp_gt_u32 vcc, 2, v0
+        0xBF87_0000, //     s_cbranch_vccnz B2 (+0 -> fallthrough B2)
+        0x0202_0080, // B2: v_cndmask_b32 v1, 0, v0, vcc
+        0xBF03_8200, //     s_cmp_ge_i32 s0, 2
+        0xBF84_0001, //     s_cbranch_scc0 B3 (+1 -> 0x20)
+        0xBF82_FFFA, //     s_branch B1 (-6 -> 0x08)
+        0xBF81_0000, // B3: s_endpgm
+    ];
+    let lowered = lower_test_loop(&words).expect("lower");
+    let module = &lowered.test_module;
+    let compared = |value: V| module.comparisons_in(value).iter().any(|(_, predicate)| *predicate == pred::IUGT);
+    let header = lowered.test_counter_phis.iter().find(|(_, offset, _)| *offset == 16).map(|&(_, _, header)| header).expect("counter of B2");
+    let latch = *module
+        .predecessors(header)
+        .iter()
+        .find(|&&from| matches!(module.blocks[from].term, Some(Term::Br(_))) && module.predecessors(from).len() == 1 && module.blocks[module.predecessors(from)[0]].term.is_some_and(|term| matches!(term, Term::CondBr(..))))
+        .expect("the latch's block");
+    // The join of VCC: what comes from before the loop is B0's comparison.
+    let joins: Vec<_> = module
+        .phis()
+        .filter(|(_, values, from)| from.contains(&latch) && values.iter().zip(*from).any(|(&value, &block)| block != latch && compared(value)))
+        .collect();
+    assert!(!joins.is_empty(), "no join of VCC at the header");
+    for (_, values, from) in joins {
+        let brought: Vec<_> = values.iter().zip(from).filter(|&(_, &block)| block == latch).collect();
+        assert_eq!(brought.len(), 1, "one entry for the one edge");
+        // It is the latch's comparison, and means what that does: true where it is true, false where it is not.
+        let value = *brought[0].0;
+        let compares = module.comparisons_in(value);
+        let [(compare, pred::IUGT)] = compares[..] else { panic!("the latch brings VCC, not what one way of the branch would make of it: {compares:?}") };
+        assert!(values.iter().zip(from).all(|(&other, &block)| block == latch || module.comparisons_in(other).iter().all(|&(c, _)| c != compare)), "not the latch's own comparison");
+        for answer in [true, false] {
+            assert_eq!(module.eval_bool(value, &[(compare, answer)]), Some(answer), "what the latch brings where its comparison says {answer}");
+        }
+    }
+    assert!(module.well_formed, "the module does not pass its own check");
+}
+
+#[test]
+fn inner_loop_exit_outer_phi_predecessor_block() {
+    // The ordinary s1 phi at the outer header must use the block that really
+    // branches back there, rather than the earlier inner-condition block.
+    let lowered = lower_inner_loop_exit_to_outer_header().expect("lower");
+    let (phi, header) = lowered
+        .test_ordinary_phis
+        .iter()
+        .find_map(|(phi, offset, header)| (*offset == 12).then_some((*phi, *header)))
+        .expect("ordinary phi at the outer header");
+    assert_phi_predecessors(&lowered.test_module, phi, header, "ordinary outer-header phi");
+}
+
+#[test]
+fn inner_loop_exit_counter_phi_predecessors_match_edges() {
+    let lowered = lower_inner_loop_exit_to_outer_header().expect("lower");
+
+    assert_eq!(lowered.test_counter_phis.len(), 2, "expected inner and outer counter phis");
+    for &(phi, _, header) in &lowered.test_counter_phis {
+        assert_phi_predecessors(&lowered.test_module, phi, header, "loop counter phi");
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+#[test]
+fn inner_loop_exit_outer_limit_does_not_abort_inner_path() {
+    // Reaching the outer limit while taking the inner edge must not abort;
+    // the outer-loop report is gated by the effective destination too.
+    struct RestoreLimit(Option<u32>);
+    impl Drop for RestoreLimit {
+        fn drop(&mut self) {
+            crate::emit::TEST_LOOP_LIMIT.with(|limit| limit.set(self.0));
+        }
+    }
+    let _restore = RestoreLimit(crate::emit::TEST_LOOP_LIMIT.with(|limit| limit.replace(Some(1))));
+    assert_eq!(crate::emit::loop_limit(), 1);
+    let lowered = lower_inner_loop_exit_to_outer_header_with_report(true).expect("lower");
+
+    let inner = lowered.test_ir_blocks.iter().find_map(|(offset, block)| (*offset == 24).then_some(*block)).expect("inner header");
+    let abort_check = lowered
+        .test_module
+        .blocks
+        .iter()
+        .find_map(|block| {
+            let (_, _, on_false) = block.condition_select?;
+            let Some(Term::CondBr(condition, abort, cont)) = block.term else { return None };
+            let is_return = matches!(lowered.test_module.blocks[abort].term, Some(Term::Ret));
+            let false_value = lowered.test_module.eval_bool(on_false, &[])?;
+            (is_return && !false_value && reaches(&lowered.test_module.blocks, cont, inner))
+                .then_some(condition)
+        })
+        .expect("abort guard selects the inner continuation as false");
+    let comparisons = lowered.test_module.comparisons_in(abort_check);
+    let branch_decision = comparisons
+        .iter()
+        .find(|(_, predicate)| *predicate == pred::SGE)
+        .map(|(value, _)| *value)
+        .expect("abort guard includes B2's signed branch comparison");
+    let report_stores: Vec<_> = lowered
+        .test_module
+        .blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(store, block)| block.report_offsets.iter().map(move |&offset| (store, offset)))
+        .collect();
+    assert!(!report_stores.is_empty(), "diagnostics did not emit loop reports");
+    let outer_reports: Vec<_> = report_stores
+        .into_iter()
+        .filter(|&(_, offset)| offset == 12)
+        .collect();
+    assert!(!outer_reports.is_empty(), "the outer-loop report was not emitted");
+    let mut outer_limit = None;
+    for (store, offset) in outer_reports {
+        let guard = lowered
+            .test_module
+            .blocks
+            .iter()
+            .find_map(|block| {
+                let Some(Term::CondBr(condition, report, _)) = block.term else { return None };
+                (report == store).then_some(condition)
+            })
+            .unwrap_or_else(|| panic!("loop report at offset {offset} is not behind a branch guard"));
+        let report_comparisons = lowered.test_module.comparisons_in(guard);
+        let report_decision = report_comparisons
+            .iter()
+            .find(|(_, predicate)| *predicate == pred::SGE)
+            .map(|(value, _)| *value)
+            .unwrap_or_else(|| panic!("outer report at offset {offset} omits B2's branch decision"));
+        // (The branch's own condition comes first, with the inner loop's limit in it: the
+        // outer limit is the last one.)
+        let limit = report_comparisons
+            .iter()
+            .rev()
+            .find(|(_, predicate)| *predicate == pred::IUGE)
+            .map(|(value, _)| *value)
+            .unwrap_or_else(|| panic!("outer report at offset {offset} omits the loop limit"));
+        // (The inner loop below its limit: only the branch and the outer limit decide.)
+        let inputs = |take: bool| {
+            let mut all = vec![(report_decision, take), (limit, true)];
+            all.extend(
+                report_comparisons
+                    .iter()
+                    .map(|&(value, _)| value)
+                    .filter(|&value| value != report_decision && value != limit)
+                    .map(|value| (value, false)),
+            );
+            all
+        };
+        assert_eq!(
+            lowered.test_module.eval_bool(guard, &inputs(false)),
+            Some(false),
+            "outer report at offset {offset} must be suppressed on the inner path"
+        );
+        assert_eq!(
+            lowered.test_module.eval_bool(guard, &inputs(true)),
+            Some(true),
+            "outer report at offset {offset} must be emitted when its edge reaches the limit"
+        );
+        if report_decision == branch_decision {
+            outer_limit = Some(limit);
+        }
+    }
+    let outer_limit = outer_limit.expect("outer report uses the abort guard's branch decision");
+    assert!(
+        comparisons.iter().any(|&(value, predicate)| value == outer_limit && predicate == pred::IUGE),
+        "abort guard and outer report do not share the outer-loop limit check"
+    );
+    let mut inputs = vec![(branch_decision, false), (outer_limit, true)];
+    inputs.extend(
+        comparisons
+            .iter()
+            .map(|(value, _)| *value)
+            .filter(|&value| value != branch_decision && value != outer_limit)
+            .map(|value| (value, false)),
+    );
+    assert_eq!(
+        lowered.test_module.eval_bool(abort_check, &inputs),
+        Some(false),
+        "reaching the outer limit on the inner path must not abort"
+    );
+}
+
+#[test]
+fn inner_loop_exit_outer_edge_when_latch_is_taken() {
+    // The inverse topology takes the latch and falls through to the outer
+    // header. The emitted abort guard must be false on the taken inner side.
+    let lowered = lower_inner_loop_exit_latch_taken().expect("lower");
+    let inner = lowered.test_ir_blocks.iter().find_map(|(offset, block)| (*offset == 8).then_some(*block)).expect("inner header");
+    let (selector, on_true) = lowered
+        .test_module
+        .blocks
+        .iter()
+        .find_map(|block| {
+            let (selector, on_true, _) = block.condition_select?;
+            let Some(Term::CondBr(_, abort, cont)) = block.term else { return None };
+            (matches!(lowered.test_module.blocks[abort].term, Some(Term::Ret))
+                && reaches(&lowered.test_module.blocks, cont, inner))
+            .then_some((selector, on_true))
+        })
+        .expect("abort guard branches around the inner continuation");
+    assert_eq!(
+        lowered.test_module.eval_bool(on_true, &[]),
+        Some(false),
+        "the taken inner edge must select the non-aborting value"
+    );
+    assert!(
+        lowered.test_module.comparisons_in(selector).iter().any(|(_, predicate)| *predicate == pred::SGE),
+        "abort guard does not follow B2's taken-edge condition"
+    );
+    assert!(!lowered.test_module.xor_of_compare, "a comparison is xor'ed in the lowered module");
+}
+
+#[test]
+fn inner_loop_exit_two_back_edges_match_truth_table_without_compare_xor() {
+    let lowerings = [
+        (lower_inner_loop_exit_two_back_edges().expect("lower"), true),
+        (lower_inner_loop_exit_two_back_edges_inner_not_taken().expect("lower"), false),
+    ];
+
+    for (lowered, inner_is_taken) in lowerings {
+        let branch = lowered
+            .test_module
+            .blocks
+            .iter()
+            .filter_map(|block| match block.term {
+                Some(Term::CondBr(condition, _, _)) => Some(condition),
+                _ => None,
+            })
+            .find(|&condition| {
+                let comparisons = lowered.test_module.comparisons_in(condition);
+                comparisons.iter().any(|(_, predicate)| *predicate == pred::SGE)
+                    && comparisons.iter().filter(|(_, predicate)| *predicate == pred::IUGE).count() == 1
+            })
+            .expect("decision branch using B2 and the inner-loop limit");
+        let branch_comparisons = lowered.test_module.comparisons_in(branch);
+        let decision = branch_comparisons.iter().find(|(_, predicate)| *predicate == pred::SGE).unwrap().0;
+        let inner_limit = branch_comparisons.iter().find(|(_, predicate)| *predicate == pred::IUGE).unwrap().0;
+        let (abort_condition, abort_comparisons) = lowered
+            .test_module
+            .blocks
+            .iter()
+            .find_map(|block| {
+                let Some(Term::CondBr(condition, abort, _)) = block.term else { return None };
+                let comparisons = lowered.test_module.comparisons_in(condition);
+                (matches!(lowered.test_module.blocks[abort].term, Some(Term::Ret))
+                    && comparisons.iter().any(|(_, predicate)| *predicate == pred::SGE)
+                    && comparisons.iter().filter(|(_, predicate)| *predicate == pred::IUGE).count() == 2)
+                .then_some((condition, comparisons))
+            })
+            .expect("abort guard checks both loops and the effective destination");
+        let outer_limit = abort_comparisons
+            .iter()
+            .find(|(value, predicate)| *predicate == pred::IUGE && *value != inner_limit)
+            .expect("outer-loop limit")
+            .0;
+
+        for (take, over_inner, over_outer) in [
+            (false, false, false),
+            (false, false, true),
+            (false, true, false),
+            (false, true, true),
+            (true, false, false),
+            (true, false, true),
+            (true, true, false),
+            (true, true, true),
+        ] {
+            let selected = if over_inner { !inner_is_taken } else { take };
+            let outer_is_taken = !inner_is_taken;
+            let expected_abort = selected == outer_is_taken && over_outer;
+            let branch_inputs = [(decision, take), (inner_limit, over_inner)];
+            let abort_inputs = [(decision, take), (inner_limit, over_inner), (outer_limit, over_outer)];
+            assert_eq!(
+                lowered.test_module.eval_bool(branch, &branch_inputs),
+                Some(selected),
+                "wrong selected edge for inner_taken={inner_is_taken}, take={take}, over_inner={over_inner}"
+            );
+            assert_eq!(
+                lowered.test_module.eval_bool(abort_condition, &abort_inputs),
+                Some(expected_abort),
+                "wrong abort decision for inner_taken={inner_is_taken}, take={take}, over_inner={over_inner}, over_outer={over_outer}"
+            );
+        }
+        assert!(
+            !lowered.test_module.xor_of_compare,
+            "a comparison is xor'ed in the lowered module (inner edge taken: {inner_is_taken})"
+        );
+    }
+}
+
+#[test]
+fn the_inner_limit_that_sends_a_lane_to_the_outer_header_uses_up_the_outer_one() {
+    // A { B { C { T, L } D } }: C is left from its head to D, which returns to B, or at T straight to A; L returns to C.
+    let words = [
+        0xBE80_0380, //     s_mov_b32 s0, 0
+        0xBF03_8300, // A:  s_cmp_ge_i32 s0, 3
+        0xBF85_0007, //     s_cbranch_scc1 END (+7 -> 0x28)
+        0xBE81_0380, // B:  s_mov_b32 s1, 0
+        0xBF03_8100, // C:  s_cmp_ge_i32 s0, 1
+        0xBF85_0003, //     s_cbranch_scc1 D (+3 -> 0x24)
+        0xBF03_8200, // T:  s_cmp_ge_i32 s0, 2
+        0xBF85_FFF9, //     s_cbranch_scc1 A (-7 -> 0x04)
+        0xBF82_FFFB, // L:  s_branch C (-5 -> 0x10)
+        0xBF82_FFF9, // D:  s_branch B (-7 -> 0x0C)
+        0xBF81_0000, // END: s_endpgm
+    ];
+    let lowered = lower_test_loop(&words).expect("lower");
+    let module = &lowered.test_module;
+    assert_eq!(lowered.test_counter_phis.len(), 3);
+    for &(phi, _, header) in &lowered.test_counter_phis {
+        assert_phi_predecessors(module, phi, header, "loop counter phi");
+    }
+    // The one count put at the limit by what B2's branch and C's limit say together.
+    let forced: Vec<_> = module
+        .selects
+        .iter()
+        .filter(|(when, limit)| limit.is_some() && module.comparisons_in(*when).iter().any(|&(_, p)| p == pred::SGE))
+        .collect();
+    let [&(when, _)] = forced[..] else { panic!("one forced count, not {}", forced.len()) };
+    let compares = module.comparisons_in(when);
+    let decision = compares.iter().find(|&&(_, p)| p == pred::SGE).expect("T's test").0;
+    let over = compares.iter().find(|&&(_, p)| p == pred::IUGE).expect("C's limit").0;
+    // (T's test true: to A by itself. False: on to L, unless C is at its limit.)
+    for (take, at_limit, want) in [(true, false, false), (true, true, false), (false, false, false), (false, true, true)] {
+        assert_eq!(module.eval_bool(when, &[(decision, take), (over, at_limit)]), Some(want), "take={take}, at_limit={at_limit}");
+    }
+    assert!(!module.xor_of_compare);
+    assert!(module.well_formed, "the module does not pass its own check");
+}
+
+#[test]
+fn inner_loop_exit_same_target_counts_once_and_stops_at_limit() {
+    let lowered = lower_inner_loop_exit_same_back_edge().expect("lower");
+
+    let (phi, _, header) = lowered
+        .test_counter_phis
+        .iter()
+        .find(|(_, offset, _)| *offset == 12)
+        .map(|&(phi, offset, header)| (phi, offset, header))
+        .expect("counter phi for B2");
+    assert_phi_predecessors(&lowered.test_module, phi, header, "same-target counter phi");
+    let incoming = lowered.test_module.phi_predecessors(phi).expect("filled counter phi");
+    let (limit_check, under_limit, latch) = lowered
+        .test_module
+        .blocks
+        .iter()
+        .find_map(|block| {
+            let Some(Term::CondBr(condition, cont, abort)) = block.term else {
+                return None;
+            };
+            if !matches!(lowered.test_module.blocks[abort].term, Some(Term::Ret))
+                || !matches!(lowered.test_module.blocks[cont].term, Some(Term::Br(to)) if to == header)
+            {
+                return None;
+            }
+            let comparison = lowered
+                .test_module
+                .comparisons_in(condition)
+                .into_iter()
+                .find(|(_, predicate)| *predicate == pred::IULT)?
+                .0;
+            Some((condition, comparison, cont))
+        })
+        .expect("the limit check goes to abort, or to a block with one way to the header");
+    assert_eq!(
+        lowered
+            .test_module
+            .eval_bool(limit_check, &[(under_limit, false)]),
+        Some(false),
+        "the loop must abort when its count reaches the limit"
+    );
+    assert_eq!(
+        lowered
+            .test_module
+            .eval_bool(limit_check, &[(under_limit, true)]),
+        Some(true),
+        "the loop must continue below its limit"
+    );
+    assert!(
+        !lowered.test_module.blocks.iter().any(|block| matches!(block.term, Some(Term::CondBr(_, on, off)) if on == off)),
+        "a branch with both targets the same is written"
+    );
+    let edges = lowered.test_module.predecessors(header).iter().filter(|&&from| from == latch).count();
+    assert_eq!(edges, 1, "one edge from the latch");
+    let entries = incoming.iter().filter(|&&from| from == latch).count();
+    assert_eq!(entries, 1, "one entry in the counter's phi for it");
+    for &(ordinary, _, at) in &lowered.test_ordinary_phis {
+        if at == header {
+            assert_phi_predecessors(&lowered.test_module, ordinary, header, "same-target ordinary phi");
+        }
+    }
+    assert!(lowered.test_module.well_formed, "the module does not pass its own check");
+}
+
+#[cfg(test)]
+fn assert_phi_predecessors(module: &super::bitcode::TestModule, phi: V, block: usize, what: &str) {
+    let mut actual = module.phi_predecessors(phi).expect("filled phi").to_vec();
+    let mut expected = module.predecessors(block);
+    actual.sort_unstable();
+    expected.sort_unstable();
+    assert!(!expected.is_empty(), "{what} has no reachable predecessor edges");
+    assert_eq!(actual, expected, "{what} {phi:?} at block {block}");
+}
+
+#[cfg(test)]
+fn reaches(blocks: &[super::bitcode::TestBlock], start: usize, target: usize) -> bool {
+    let mut pending = vec![start];
+    let mut seen = Vec::new();
+    while let Some(block) = pending.pop() {
+        if block == target {
+            return true;
+        }
+        if seen.contains(&block) {
+            continue;
+        }
+        seen.push(block);
+        match blocks[block].term {
+            Some(Term::Br(to)) => pending.push(to),
+            Some(Term::CondBr(_, on_true, on_false)) => pending.extend([on_true, on_false]),
+            Some(Term::Ret) | None => {}
+        }
+    }
+    false
 }
 
 #[cfg(test)]

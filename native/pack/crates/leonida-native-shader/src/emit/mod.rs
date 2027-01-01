@@ -252,6 +252,10 @@ pub(crate) fn ray_numbers(digest: [u8; 16]) -> Option<RayPass> {
 /// such loops are what makes a frame slow. The value is part of the
 /// translation, so the shader cache must key on it (`leonida-native-gpu`'s does).
 pub fn loop_limit() -> u32 {
+    #[cfg(all(test, feature = "diagnostics"))]
+    if let Some(limit) = TEST_LOOP_LIMIT.get() {
+        return limit;
+    }
     static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
         if cfg!(feature = "diagnostics") {
@@ -275,6 +279,10 @@ pub fn loop_limit() -> u32 {
 /// ([`crate::SWITCHES`]); a pixel program with it writes a view, which the
 /// card may run without early depth tests.
 pub fn loop_report() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LOOP_REPORT.get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         cfg!(feature = "diagnostics") && std::env::var_os("LEONIDA_NATIVE_LOOP_REPORT").is_some_and(|v| v != "0")
@@ -624,6 +632,21 @@ thread_local! {
     pub(crate) static TEST_LESS_SCRATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_LOOP_REPORT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_LOOPS_LEAVE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+thread_local! {
+    pub(crate) static TEST_LOOP_LIMIT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 fn less_scratch() -> bool {
     #[cfg(test)]
     if TEST_LESS_SCRATCH.get() {
@@ -635,6 +658,10 @@ fn less_scratch() -> bool {
 /// `LEONIDA_NATIVE_SHADER_LOOPS_LEAVE` (on; `0` off, [`on_by_default`]): with [`set_less_scratch`], a lane at a loop's limit in a compute program leaves by
 /// the loop's own end ([`leave`]). In [`crate::SWITCHES`].
 fn loops_leave() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LOOPS_LEAVE.get() {
+        return less_scratch() && on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     less_scratch() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_LOOPS_LEAVE").ok().as_deref()))
 }
