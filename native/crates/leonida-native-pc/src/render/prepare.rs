@@ -424,7 +424,7 @@ fn compiled_for(head: &[u8], places: &Places, files: &[PathBuf], amd: bool) -> b
     }
     ready.no_longer();
     if lost && mark.is_some_and(|mark| mark.settle()) {
-        tracing::info!("PC renderer: some of what the driver had finished is gone: all pipelines are looked at again before play, and what is missing is made");
+        tracing::info!("PC renderer: some of what the driver had finished is gone: what is missing is made before play");
     }
     // (What earlier starts took, beside the folder of the pipelines: `apps/game/src/play.rs` goes by it, too.)
     let times = places.pipelines.with_file_name(Times::FILE);

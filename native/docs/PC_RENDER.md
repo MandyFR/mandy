@@ -1013,7 +1013,9 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   were at work for 50 ms and more each: of the players' logs of 12-27 and 12-28 with any at all, two had one or two and nine 11 to 41, those all on AMD's
   cards with v2.2.2, which did not yet compile before the game had the card. Then the next step before play believes no name and goes through all
   pipelines: what is there loads in a millisecond or two, the rest is made from its first half (2.9 minutes if all of it is gone, below). That is done
-  once for each file and driver (`repaired-<number>.bin`; on AMD's cards once for each driver), and the log says when it did not help.
+  once for each file and driver (`repaired-<number>.bin`; on AMD's cards once for each driver).
+  A run that misses six or more after that writes down which (`missed-<number>.bin`), up to 256, and the next step before play makes those alone.
+  Where a run misses more than that, Windows keeps next to nothing, and nothing is made.
   `LEONIDA_NATIVE_RENDER_REPAIR=0`: not at all.
 * **And Windows' file is not always at hand.** It is a database that every lookup of the driver's goes through. While the game runs the driver compiles some
   programs again by what it saw of them, and puts them in there; once a minute or so Windows works 4 MB of its journal into the file, which takes 60 to 90 ms on

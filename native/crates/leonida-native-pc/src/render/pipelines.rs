@@ -1091,6 +1091,11 @@ impl Shared {
             recipe.make(&self.device, &self.pack, self.compiled.as_ref(), self.broken.get(), &self.leave_out)
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|_| Err("its making panicked".to_owned()));
+        // (What it is kept as, if it came from disk.)
+        let (name, result) = match result {
+            Ok((state, name)) => (name, Ok((state, name.is_some()))),
+            Err(why) => (None, Err(why)),
+        };
         let micros = began.elapsed().as_micros() as u64;
         if now && began.elapsed() >= LONG && self.long.fetch_add(1, Ordering::AcqRel) < TOLD {
             let from = match &result {
@@ -1101,7 +1106,7 @@ impl Shared {
             tracing::info!("PC renderer: {}: a draw waited {:.0} ms for it ({from}); its thread was at work for {:.0} % of that", recipe.programs, micros as f64 / 1000.0, at_work.share());
         }
         // (Only what a draw waits for: where many threads are at the driver at once, all of them are slower.)
-        let work = (now && matches!(result, Ok((_, true)))).then(|| worked(micros, at_work.share()));
+        let work = name.filter(|_| now).map(|name| (name, worked(micros, at_work.share())));
         match &result {
             Ok((_, false)) => _ = slow::spent(On::Compiled, began),
             Ok(_) if began.elapsed() >= LONG && at_work.share() < 50.0 => _ = slow::spent(On::Stood, began),
@@ -1143,7 +1148,9 @@ impl Shared {
         }
         made.finish(result);
         // (The draw has it by now: this may write a file.)
-        work.into_iter().for_each(super::finished::loaded);
+        if let Some((name, work)) = work {
+            super::finished::loaded(name, work);
+        }
     }
 }
 
@@ -1448,8 +1455,8 @@ struct Recipe {
 }
 
 impl Recipe {
-    /// The pipeline, and whether the driver had made it before and only had to be given that back.
-    fn make(&self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>, broken: Option<&Broken>, leave_out: &leave_out::LeaveOut) -> Result<(ID3D12PipelineState, bool), String> {
+    /// The pipeline; and if the driver had made it before and only had to be given that back, the name that was kept under.
+    fn make(&self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>, broken: Option<&Broken>, leave_out: &leave_out::LeaveOut) -> Result<(ID3D12PipelineState, Option<Name>), String> {
         let make = |retry: &Cell<bool>| {
             if self.is_unwanted(leave_out) {
                 return Err("a program is on the renderer's leave-out list".into());
@@ -1461,10 +1468,10 @@ impl Recipe {
             if self.lasting && broken.is_some_and(|b| b.has(name)) {
                 return Err(format!("this driver's compiler crashes on it, so it is left out ({name:032x})"));
             }
-            let Some(compiled) = compiled.filter(|_| self.lasting) else { return Ok((self.make_of(device, &first, pixel.as_deref(), None)?, false)) };
+            let Some(compiled) = compiled.filter(|_| self.lasting) else { return Ok((self.make_of(device, &first, pixel.as_deref(), None)?, None)) };
             if let Some(blob) = compiled.get(name) {
                 if let Ok(state) = self.make_of(device, &first, pixel.as_deref(), Some(&blob)) {
-                    return Ok((state, true));
+                    return Ok((state, Some(name)));
                 }
                 compiled.refused();
             }
@@ -1475,7 +1482,7 @@ impl Recipe {
                 let passes = filling::found_none(why, began) || is && may_pass(why, began.elapsed());
                 retry.set(self.refused(device, pack, broken, name, passes));
             }
-            made.map(|state| (state, false))
+            made.map(|state| (state, None))
         };
         try_forms(make).map_err(|why| self.wrong(pack, &why))
     }
