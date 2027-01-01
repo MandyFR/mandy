@@ -77,6 +77,11 @@ impl<T> Left<T> {
         Left { what, least: GONE, all: Mutex::new(Vec::new()) }
     }
 
+    #[cfg(test)]
+    pub(super) fn has_any(&self) -> bool {
+        !self.all().is_empty()
+    }
+
     fn all(&self) -> MutexGuard<'_, Vec<(Since, T)>> {
         self.all.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -154,6 +159,25 @@ mod tests {
             let from = dlss.find(&format!("extern \"system\" fn {name}(")).unwrap_or_else(|| panic!("dlss.rs has no {name}"));
             let body = dlss[from..].split("\n}\n").next().unwrap();
             assert!(body.lines().any(|line| line.trim() == "sweep();"), "{name}");
+        }
+    }
+
+    /// Eight of them went five seconds after another size of the picture, whether or not the card was through with them: a frame that stood still for
+    /// longer, its list not yet sent, read what was no longer there.
+    #[test]
+    fn nobody_gives_textures_back_by_the_clock_alone() {
+        for (name, text) in [
+            ("clean.rs", include_str!("clean.rs")),
+            ("generate.rs", include_str!("generate.rs")),
+            ("neural.rs", include_str!("neural.rs")),
+            ("rr/energy.rs", include_str!("rr/energy.rs")),
+            ("smooth/fog.rs", include_str!("smooth/fog.rs")),
+            ("smooth/panes.rs", include_str!("smooth/panes.rs")),
+            ("smooth/water.rs", include_str!("smooth/water.rs")),
+            ("sparkles.rs", include_str!("sparkles.rs")),
+        ] {
+            assert!(!text.contains("(since, _)| since.elapsed()"), "{name}");
+            assert!(text.contains(".put("), "{name}");
         }
     }
 

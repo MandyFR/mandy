@@ -9,6 +9,7 @@
 //! Only on a card with little memory ([`card::small`]); elsewhere nobody needs the room. `LEONIDA_NATIVE_NOUGHTS_REST=0`: never.
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -19,7 +20,7 @@ use super::{card, stale};
 use crate::d3d::err;
 
 const CODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/noughts.dxil"));
-/// Frames until the card is through with one for certain, and between two looks for another.
+/// Frames between two looks. (The card is asked besides whether it is through with one: on a loading screen so many go by in a few milliseconds.)
 const FRAMES: u32 = 8;
 /// So many frames nothing is looked for where nothing was found.
 const QUIET: u32 = 300;
@@ -45,6 +46,8 @@ struct Job {
     /// When it was written last, as it was picked.
     last: u32,
     frames: u32,
+    /// Behind its recording.
+    since: Instant,
     back: ID3D12Resource,
     _keep: (ID3D12Resource, ID3D12DescriptorHeap),
 }
@@ -181,7 +184,9 @@ impl Noughts {
         }
         if let Some(job) = &mut self.job {
             job.frames += 1;
+            // (Before the card is there the word it is to write says what nothing found says, and the texture went with all that was in it.)
             if job.frames >= FRAMES
+                && r.renderer().lists.through(job.since)
                 && let Some(job) = self.job.take()
             {
                 match nothing_there(&job.back) {
@@ -213,7 +218,7 @@ impl Noughts {
                 // (Without a word that anything is done with it: it is at home between lists, and is only read.)
                 // SAFETY: the caller's.
                 if unsafe { r.aside(&[], |list| program.record(list, &on_card, &back, &heap, &runs)) } {
-                    self.job = Some(Job { object, tex, last, frames: 0, back, _keep: (on_card, heap) });
+                    self.job = Some(Job { object, tex, last, frames: 0, since: Instant::now(), back, _keep: (on_card, heap) });
                 }
             }
             Err(why) => tracing::info!("PC renderer: a texture nobody looks through: {why}"),
