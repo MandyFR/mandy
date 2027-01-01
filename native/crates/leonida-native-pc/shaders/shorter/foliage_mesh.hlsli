@@ -179,6 +179,55 @@ Standing standingOf(uint id, Views views)
     return it;
 }
 
+// The winds of the thing a lane's vertex belongs to, for a group that has wind: every lane has to come here.
+// The two ways stand side by side. In one loop the group's memory costs groups without wind a tenth of their time.
+Swayed windsOf(uint tid, Part part, uint4 draw, uint sceneTable, Views views, uint recordView, uint constantsView, uint eyeView, uint viewBits, uint kind)
+{
+    Swayed wind = (Swayed)0;
+    Found found = (Found)0;
+    uint3 seeds = 0u;
+#if FEW
+    [branch] if (part.slots <= FEW) {
+        const uint slot = tid / JOBS;
+        if (slot < part.slots) {
+            const uint instance = part.single ? part.piece.instance : pieceOf(part.first + slot, part.single, draw, sceneTable, part.meshletCount).instance;
+            const Standing it = standingOf(numberOf(instance, views.list), views);
+            seeds = seedsOf(it.seed) | uint3(it.windy ? WINDY : 0u, 0u, 0u);
+            found = windFor(tid % JOBS, it, sceneOf(sceneTable, recordView, constantsView, views.camera, eyeView, viewBits, kind));
+        }
+        if (tid < FEW * JOBS) {
+            sharedWinds[tid] = found.way;
+            sharedWeights[tid] = float2(found.weight, found.stir);
+            if (tid % JOBS == 0u)
+                sharedSeeds[slot] = seeds;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        wind = windsOfGroup(min(part.vertexSlot, FEW - 1u));
+    } else
+#endif
+    {
+        const uint end = WaveActiveMax(select(part.hasVertex, part.vertexSlot + 1u, 0u)), lane = WaveGetLaneIndex();
+        uint first = WaveActiveMin(part.vertexSlot);
+        // Once round, but for things of so few vertices that a wave has more of them than it can work for. What a draw says for
+        // itself is asked first: a loop that hangs on the waves alone is dearer, run or not.
+        do {
+            const uint slot = first + lane / JOBS;
+            if (slot < end) {
+                const uint instance = part.single ? part.piece.instance : pieceOf(part.first + slot, part.single, draw, sceneTable, part.meshletCount).instance;
+                const Standing it = standingOf(numberOf(instance, views.list), views);
+                seeds = seedsOf(it.seed) | uint3(it.windy ? WINDY : 0u, 0u, 0u);
+                found = windFor(lane % JOBS, it, sceneOf(sceneTable, recordView, constantsView, views.camera, eyeView, viewBits, kind));
+            }
+            const uint at = part.vertexSlot - first;
+            const Swayed there = windsAt(min(at, PLACES - 1u), found, seeds);
+            if (at < PLACES)
+                wind = there;
+            first += PLACES;
+        } while ((1u << (draw.y >> 29u)) > PLACES && first < end);
+    }
+    return wind;
+}
+
 // ---- The vertex as the file has it.
 
 float3 localOf(uint stream, uint index, float4 least, float4 size)

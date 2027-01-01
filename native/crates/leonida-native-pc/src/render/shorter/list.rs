@@ -4,6 +4,7 @@
 // the mend's name where it is without the fault, and `Name: "why"` where it looks as if it had it and needs no mend. A test asks for a word about each
 // mend that is for its stage. A name alone it holds against the code, where that can be told. Of a reason it knows only that the code asks for one: whether it
 // is true is the word of whoever wrote it, by reading the source.
+// A program may have two rows: first the one for NVIDIA's cards, then the one for the others.
 shorter! {
     (0x0d9d_1c59_733d_6340, Mesh, 0x70d0_4ed6_ba0c_f474, false, "0d9d1c59733d6340.mesh", "ms_6_6", "0d9d1c59733d6340.mesh.hlsl", ["-Gis"], [Rows]),
     (0x0e67_2d60_a143_115e, Pixel, 0x0285_2f92_f061_92a1, false, "0e672d60a143115e.pixel", "ps_6_6", "0e672d60a143115e.pixel.hlsl", [], [Rows, Level]),
@@ -56,6 +57,7 @@ shorter! {
     (0xc962_201c_ddbd_d7dd, Mesh, 0x04bb_b28c_8274_2bd2, false, "c962201cddbdd7dd.mesh", "ms_6_6", "c962201cddbdd7dd.mesh.hlsl", [], [Rows]),
     (0xd9fc_b8a4_425f_c59b, Quad, 0x18a7_f397_01bc_0114, true, "d9fcb8a4425fc59b.quad-mask-pixel", "ps_6_6", "d9fcb8a4425fc59b.pixel.hlsl", ["-DQUAD_MASK=1"], [Rows, Level]),
     (0xda22_b2ad_fd4f_76d3, Mesh, 0x61c3_0b48_f019_d267, true, "da22b2adfd4f76d3.mesh", "ms_6_6", "da22b2adfd4f76d3.mesh.hlsl", [], [Rows]),
+    (0xda22_b2ad_fd4f_76d3, Mesh, 0x61c3_0b48_f019_d267, false, "da22b2adfd4f76d3.any-card.mesh", "ms_6_6", "da22b2adfd4f76d3.any-card.mesh.hlsl", [], [Rows]),
     (0xe535_cfd7_baac_93b8, Compute, 0x1476_ca82_9c20_3beb, true, "e535cfd7baac93b8.compute", "cs_6_6", "e535cfd7baac93b8.compute.hlsl", []),
     (0xe5e9_af2b_bd2c_006a, Pixel, 0x98e7_05dc_77e7_7434, true, "e5e9af2bbd2c006a.pixel", "ps_6_6", "e5e9af2bbd2c006a.pixel.hlsl", [], [Rows, Level]),
     (0xe5e9_af2b_bd2c_006a, Quad, 0x9b1b_8957_a186_8ca4, true, "e5e9af2bbd2c006a.quad-mask-pixel", "ps_6_6", "e5e9af2bbd2c006a.pixel.hlsl", ["-DQUAD_MASK=1"], [Rows, Level]),
