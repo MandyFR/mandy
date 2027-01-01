@@ -178,6 +178,8 @@
   "play.notice.fail_fast_linux": "Le jeu s’est arrêté sur une erreur fatale (0xC0000409). Causes fréquentes : mémoire vidéo ou virtuelle épuisée, ou GPU intégré utilisé. Configuration PC vérifie le swap et vm.max_map_count ; la Series S demande moins de mémoire vidéo.",
   "crash.internal_error": "Mandy a rencontré une erreur interne.",
   "play.notice.nvidia_compiler": "Le jeu a planté dans le compilateur de shaders du pilote NVIDIA, un défaut connu de la version 621.47. Installe une autre version du pilote. Couper la génération d’images peut le rendre plus rare.",
+  "play.notice.smooth_motion": "Le jeu a planté dans le pilote NVIDIA avec Smooth Motion activé, la génération d’images du pilote. Coupe Smooth Motion dans l’application NVIDIA (Graphismes, pour Mandy et dans les paramètres globaux). Celle de Mandy peut rester activée.",
+  "play.notice.lost_denied": "Autre chose a sans doute dessiné dans l’image du jeu pendant que la génération d’images s’en servait. Coupe la génération d’images, ou joue sans menu de mods ni overlay.",
   "play.notice.in_driver": "Le jeu a planté dans le pilote de la carte graphique ({module}, 0xC0000005). Une autre version du pilote peut suffire : une plus récente, ou celle d’avant si tu viens de le mettre à jour. Si ça continue, envoie un rapport.",
   "crash.no_memory": "Windows n’avait plus de mémoire à donner, alors le jeu s’est fermé. Le fichier d’échange est désactivé ou trop petit. Dans Configuration PC, à la ligne Fichier d’échange de Windows, clique sur « Laisser Windows gérer », puis redémarre Windows.",
   "crash.not_responding": "Windows a fermé le jeu parce qu’il ne répondait plus (0xCFFFFFFF). Le plus souvent, des shaders n’étaient pas prêts : « Compiler sans jouer » les prépare avant de jouer.",
