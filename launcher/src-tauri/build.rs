@@ -40,7 +40,13 @@ fn places_of_the_book() {
         let text = fs::read_to_string(&file).unwrap_or_else(|error| panic!("{NAME}: its file cannot be read: {error}"));
         let list = place::List::read(&text).unwrap_or_else(|error| panic!("{NAME}: {error}"));
         assert!(!list.places.is_empty(), "{NAME}: its file has no address");
-        if list.voices() < 3 {
+        if list.keys.is_empty() {
+            aloud(&[
+                format!("{NAME} has no key: this launcher takes an address book nobody signed,"),
+                "as soon as two places say the same one.".to_owned(),
+            ]);
+        }
+        if list.keys.is_empty() && list.voices() < 3 {
             aloud(&[
                 format!("{NAME}: its places are {} voice(s).", list.voices()),
                 "Two must agree on a book, and three give room to lose one.".to_owned(),
