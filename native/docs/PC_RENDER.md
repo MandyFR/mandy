@@ -263,7 +263,7 @@ six frames after the last one went (frames that count, see below). It is card me
   for the card, which it lets fall two frames behind. But a loading screen goes by at four milliseconds a frame while another thread still fills a
   list; lists there took up to 58 ms, and six such frames are over in 25. So all these counters go on together (`Renderer::frame`), and only when the
   card is through with every list that was begun before the last three frames that counted (`Submission::through`, which pipelines go by as well). Until
-  then a frame of the engine's changes nothing. After ten seconds they go on all the same, and the log warns: there is a list that does not
+  then a frame of the engine's changes nothing. After a hundred frames and ten seconds they go on all the same, and the log warns: there is a list that does not
   end. The log's line with the frames says how many did not count.
 * **When there is not enough**, Windows puts some of it away into ordinary memory, and what it put away stays there for a while after there is
   room again. It begins with what counts least, and by itself Direct3D counts only textures that are drawn to for more than the rest: structures
@@ -276,7 +276,7 @@ six frames after the last one went (frames that count, see below). It is card me
   makes their *objects*, neither the card nor anybody who records for it uses the old ones. That is the moment (`Textures::make_room`, from
   `Hears::made`): when 256 MiB are waiting, the renderer sees to it that no list of its own is begun that the card is not through with
   (`Submission::still`; none can be begun meanwhile), takes the old ones out of every view (the engine's tables have records of them for longer) and
-  lets them go. It takes a millisecond to come to that. If it does not in 20, the frames pass as before. A texture somebody still holds waits too.
+  lets them go. It takes a millisecond to come to that. If it does not in 20 ms while a list waits to be sent, or 500 ms when every list is sent but the card is not through, the frames pass as before. A texture somebody still holds waits too.
   The log tells of both (`pictures anew: …`). When a list first *uses* a new one it is too late for this: others are begun by then, and may have
   copies of views of the old. Doing it there lost the card after eighteen changes.
 * **One change at a time.** The next change of a setting goes to the engine when less than 512 MiB of the pictures before are left to go
@@ -537,7 +537,7 @@ nothing on an RTX 4070 (below).
 
 On a card with at most 10 GiB that is short of memory, what is surely over with leaves it (`asleep.rs`): its texels are copied into a texture in ordinary memory,
 which every view shows from then on, and once no list has the picture any more it is taken off the card (`Evict`). Whoever writes it has the very same one back
-(`MakeResident`), with all that was in it. One picture at a time, of 1 MiB and more, no depth; the log's line of the textures counts them ("old pictures ... left a full card").
+(`MakeResident`), with all that was in it. One picture at a time, of 1 MiB and more, including depth; the log's line of the textures counts them ("old pictures ... left a full card").
 `LEONIDA_NATIVE_PICTURES_SLEEP=0`: they stay.
 
 Measured on an RTX 4070 Laptop of 8 GB that had 800 MiB too much, five pictures of 3840x2160 (160 MiB) among it, by a pass that reads all the rest
@@ -661,8 +661,8 @@ processor reads. `LEONIDA_NATIVE_KEPT_RULE=age`: the one let go first goes first
 
 When such a texture is evicted from the card, its detiled rows may be copied to a snapshot in GPU-visible system memory (`CUSTOM / WRITE_BACK / L0`,
 one copy queue per texture) and restored by the copy queue without reading the file again, unpacking it, or laying its rows out on the processor.
-Snapshots exist only for evicted textures; while a texture lies in VRAM there is no duplicate. A snapshot stays for 30 seconds from its eviction and
-is not renewed by restoring the texture into VRAM; evicting the same texture again within that time keeps and renews it. Admission only snapshots
+A snapshot is made when a texture is evicted from the card and may remain in ordinary memory for up to 30 seconds after that eviction, even after the texture is back in VRAM, until its TTL runs out.
+Restoring the texture into VRAM does not renew it; evicting the same texture again within that time keeps and renews it. Admission only snapshots
 when the card is really short of memory (`room - used < 3/4` of the reserve) or the texture has a live snapshot to renew, so an 11–16 GB card that
 fits its working set does not copy cold evictions caused only by the reserve. Captures in flight hold their source VRAM until the copy fence and are
 bounded in bytes; failed copies never publish a texture or enter the cache. Snapshots lie in blocks of 4 MiB, the oldest one with room first; one of more than
@@ -1168,7 +1168,7 @@ middle of play and had 3.6 GB less memory from then on; and it is of no use to u
 * the process that compiles says at its end which files these are, and the game deletes them before the driver has opened them there;
 * at every start the driver gets a small program to compile that it cannot know (`driver::wake`), so what it loads and opens, it does then.
 
-`LEONIDA_NATIVE_RENDER_KEEP=0` does without all of this.
+`LEONIDA_NATIVE_RENDER_KEEP=0` keeps nothing of them on disk and uses nothing kept; the driver's small program is still compiled at every start.
 
 **What a start costs can be tried** (`trial.rs`): with `LEONIDA_NATIVE_RENDER_TRY=<folder>` the process of `LEONIDA_NATIVE_RENDER_COMPILE` makes pipelines as a run does
 instead, and writes how long each took into `trial.csv` there, and what it could keep of them into `trial.kept`. `_MOST=<n>`: so many of those drawn with
@@ -1678,7 +1678,7 @@ sleeps until the card is so far. When the window shows a frame that took half as
 last frame is kept; with the rate, every five seconds, the log has the four longest: their number, how long they took, when they were over, and what there
 was of each kind. All threads count together, so it can be more than the frame took. What is usual is the middle one of the last ninety.
 
-A frame of the world over 50 ms has a line at once, `long frame <n>`: the longest wait of each kind and how many there were, what is left unexplained
+A frame of the world over 50 ms and half as long again as usual (and 6 ms more) has a line at once, `long frame <n>`: the longest wait of each kind and how many there were, what is left unexplained
 when the usual time and the longer of two are taken away (the longest wait of all, or all waits of the thread that waited most), the card's memory against its budget, and how much the driver's own threads work (they compile
 again what it learnt: `LEONIDA_NATIVE_RENDER_LEARN=0`). Then what the PC did meanwhile: the longest of the engine's last ticks and how much of it its thread was
 at work (`tick.rs`), and (`meanwhile.rs`) how many processors this program and all others had, the pages Windows put in place for it and what it read. Many
@@ -1863,7 +1863,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 |---|---|
 | `LEONIDA_NATIVE_RENDER_PACK=<file>` | the finished programs, with the list of the engine's pipelines beside them (`.pipelines`); without it `render.pack` beside the program |
 | `LEONIDA_NATIVE_RENDER_COMPILE=<threads>` | compiles every pipeline that is not kept yet, and ends; the title does not run |
-| `LEONIDA_NATIVE_ONLY_PREPARES=1` | the program ends where the game would begin, with 0 when nothing is missing for it and 3 otherwise (`leonida-native prepare`, "Compile only" of the launcher) |
+| `LEONIDA_NATIVE_ONLY_PREPARES=1` | the program ends where the game would begin, with 0 when nothing is missing for it and 75 otherwise (`leonida-native prepare`, "Compile only" of the launcher) |
 | `LEONIDA_NATIVE_DLSS_AUTO_EXPOSURE=<0\|1>` | by itself a program of ours says how bright DLSS is to take the picture, from the light in it: up to 8 times brighter at night, for fewer dark specks on roads under headlights, and by day the darker the brighter it is, for fewer dark specks in a bright sky around rain and cables (`exposure.rs`; `LEONIDA_NATIVE_DLSS_EXPOSURE_BY_DAY=0`: 1 for the whole day). `1`: the library finds it, as before; `0`: 8 times always, too much by day. `LEONIDA_NATIVE_DLSS_EXPOSURE_LIGHTS=<day>,<night>`: other lights than -3 and -7 (logarithms, base 2), to find them |
 | `LEONIDA_NATIVE_RENDER_PREPARE=0` | the start does not look whether pipelines are missing, and compiles none before play |
 | `LEONIDA_NATIVE_RENDER_REPAIR=0` | the game does not look whether the driver's finished pipelines were lost, and none are gone through again for that |
@@ -2015,7 +2015,6 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_FOG_FILTER=1` | the pattern in fog and smoke is evened out (`smooth/fog.rs`) |
 | `LEONIDA_NATIVE_PATH_TRACING=lite` or `full` | some of the light is traced by programs of ours, with Ray Reconstruction (`path_tracing`); `LEONIDA_NATIVE_PATH_TRACING_SPLIT=0.5` leaves the left half |
 | `LEONIDA_NATIVE_WATER_FILTER=1` | what water mirrors is gathered from its rays (`smooth/water.rs`) |
-| `LEONIDA_NATIVE_WHAT_LIMITS_FPS=1` | the panel that says what limits the frames (F2) is there from the start |
 | `LEONIDA_NATIVE_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more, so that it compiles none again beside the game (`driver.rs`) |
 | `LEONIDA_NATIVE_RENDER_LEARN=enough`, `1` | `enough` tells it every ten seconds that it has learnt enough, which ends that work: so by itself while DLSS generates pictures, for NVIDIA's compiler can fail in it then and end the game. `1`: it is told nothing |
 | `LEONIDA_NATIVE_DRIVER_ASIDE=<0\|1>` | on by itself on Intel's cards, and with any card on a processor with four slow cores or more: what the driver compiles behind the game goes on on the slow cores, or on the last eighth of twelve or more of one kind, in Windows' efficiency mode (`driver_aside.rs`). RTX 4070 Laptop, 22 processors of two kinds, one run between two without it: 1, 0 and 6 frames over 50 ms in its three laps, against 6, 3, 13 and 13, 6, 28; as many frames a second |
@@ -2103,7 +2102,7 @@ list of ours where they stand.
 
 | Setting | Environment | What it does |
 |---|---|---|
-| `upscaler` | `LEONIDA_NATIVE_UPSCALER` | `dlss`, `fsr`, or `off` for the engine's own (then `LEONIDA_NATIVE_SCALE` says how large it draws). Not set: DLSS where the card has it, else FSR where its library is there, else the engine's own. `LEONIDA_NATIVE_UPSCALER=off` loads nothing of NVIDIA's or AMD's at all |
+| `upscaler` | `LEONIDA_NATIVE_UPSCALER` | `dlss`, `fsr`, `xess` (its `libxess.dll` in a folder `xess` beside `leonida.exe`), `dittosr` (its folder `dittosr` there), or `off` for the engine's own (then `LEONIDA_NATIVE_SCALE` says how large it draws). Not set: DLSS where the card has it, else FSR where its library is there, else the engine's own. `LEONIDA_NATIVE_UPSCALER=off` loads nothing of NVIDIA's or AMD's at all |
 | `upscaler_mode` | `LEONIDA_NATIVE_UPSCALER_SCALE` | how much of the output's width and height is drawn: `quality` (two thirds) if not set |
 | `ray_reconstruction` | `LEONIDA_NATIVE_RR` | DLSS takes the noise out of traced light too (`rr.rs`): `off` if not set |
 | `rr_preset` | `LEONIDA_NATIVE_RR_PRESET` | the model for that, a letter: the library's own choice if not set |
@@ -2111,7 +2110,7 @@ list of ours where they stand.
 | `dlss_preset` | `LEONIDA_NATIVE_DLSS_PRESET` | DLSS's model, a letter. Not set, or `auto` in the menu: K, and on an RTX 40 or 50 M at Performance and L at Ultra Performance, by the usual engine's own rule (`crates/leonida-gpu/src/dlss/by_mode.rs`, taken as it stands). A letter counts at every quality |
 | `fsr4_int8` | `LEONIDA_NATIVE_FSR4_INT8` | from the next start: FSR with the player's `amd_fidelityfx_upscaler_dx12.dll` in `fsr4-int8` in the earlier port folder (`LEONIDA_NATIVE_HOME`, else `%LOCALAPPDATA%\an earlier port`), in a copy of AMD's folder, whichever of those below that is |
 | `upscaler_sharpening` | `LEONIDA_NATIVE_SHARPENING` | how much the picture is sharpened after it (`sharpen.rs`), 0 to 1: 0.2 if not set. Nothing with the engine's own |
-| `upscaler_sharpener` | `LEONIDA_NATIVE_SHARPENER` | with what after DLSS: `rcas` or `cas` |
+| `upscaler_sharpener` | `LEONIDA_NATIVE_SHARPENER` | with what after DLSS: `rcas`, `cas` or `nis` |
 
 The first two count while the game runs: once a choice has stood for 1.2 s and the world is there, the engine is asked for its frame reset, which makes its
 targets anew; the log says `upscaler: from now on ...` when it did. `LEONIDA_NATIVE_DLSS_PATH`, or the folder `dlss` beside the program, has `nvngx_dlss.dll`. AMD's `amd_fidelityfx_loader_dx12.dll` and
