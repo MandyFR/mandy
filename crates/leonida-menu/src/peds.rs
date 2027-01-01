@@ -2,7 +2,7 @@
 //!
 //! The models and their keys (the title's hash of the model's name, `model_key` in the app) come from
 //! `nativedb/db/1794606036/names/ped_models.tsv` of modpapi/scripthook-vi's native database (CC BY 4.0;
-//! "GTA VI NativeDB from ScriptHook VI"), build 1.0.2.1. Labels are the model's own name, made readable.
+//! "NativeDB from ScriptHook VI"), build 1.0.2.1. Labels are the model's own name, made readable.
 //! Left out: props, loose body parts, empty and prototype models, and every model named as a child.
 //! Left out too: 45 animals the native database names and this build does not have (each model spawned, 2026-12-16).
 

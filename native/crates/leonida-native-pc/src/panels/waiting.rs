@@ -162,7 +162,7 @@ fn page(now: &Now, over: Spot) -> Page {
     page.more(SIZE_OF[1]);
     // (A window of its own, over whatever there is.)
     page.covers = 1.0;
-    page.words([MARGIN, 1.0], [ROOM / 2.0, 1.4], "GRAND THEFT AUTO VI", How::of(ACCENT).em(0.8).bold());
+    page.words([MARGIN, 1.0], [ROOM / 2.0, 1.4], "MANDY", How::of(ACCENT).em(0.8).bold());
     let mark = How::of(if over == Spot::Close { TEXT } else { QUIET }).em(1.4).at(Side::Middle);
     page.words(CLOSE[0], CLOSE[1], "\u{d7}", mark);
     page.words([MARGIN, 2.7], [ROOM, 2.4], "Preparing graphics programs", How::of(TEXT).em(1.6).bold());
@@ -235,7 +235,7 @@ fn em(window: HWND) -> f32 {
 
 fn make() -> Option<HWND> {
     let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let (class, name) = (wide("leonida-native-waiting"), wide("Grand Theft Auto VI"));
+    let (class, name) = (wide("leonida-native-waiting"), wide("Mandy"));
     // SAFETY: plain creations, with texts that have an end; the window belongs to this thread.
     unsafe {
         let module = GetModuleHandleW(null());

@@ -867,7 +867,7 @@
         "setting.desired_fps.label": "Gewünschte Bildrate",
         "setting.directional_screen_space_shadow_quality.about": "Feinheit der kleinen Sonnenschatten nah an Objekten.",
         "setting.directional_screen_space_shadow_quality.label": "Screen-Space-Schatten der Sonne",
-        "setting.directional_shadow_quality.about": "Wie fein die Schatten der Sonne sind.",
+        "setting.directional_shadow_quality.about": "Wie fein die Schatten der Sonne sind. Mit Raytracing zählt „Raytracing-Sonnenschatten“.",
         "setting.directional_shadow_quality.label": "Qualität der Sonnenschatten",
         "setting.dlss_rr.about": "Entfernt das Rauschen von Raytracing-Licht und -Spiegelungen. Kostet Bilder pro Sekunde. NVIDIA RTX mit DLSS.",
         "setting.dlss_rr.label": "DLSS Ray Reconstruction",

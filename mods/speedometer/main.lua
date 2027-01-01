@@ -8,7 +8,7 @@
 -- There only while the player plays: gone in the menus, the cutscenes, a black screen (leonida.title_menu).
 --   F4, Vehicles, Speedometer: on / off (off at the start), its style, km/h or mph, where it sits, its size.
 --
--- Natives by their hashes: GTA VI NativeDB from ScriptHook VI by modpapi (CC BY 4.0), build 1.0.2.1.
+-- Natives by their hashes: NativeDB from ScriptHook VI by modpapi (CC BY 4.0), build 1.0.2.1.
 
 local PLAYER_PED_ID            = 0x6471F11FF69D8A77
 local GET_VEHICLE_PED_IS_USING = 0xE5D157829F6B52FE  -- ped (2 slots), flag -> vehicle (2 slots)
