@@ -12,12 +12,13 @@
 //! What has a place in one of these tables takes more in other pools as it is made, and with none left there the title stops itself: so these have to grow
 //! with the tables ([`WITH`]). Seven reports of 2.2.6, six of the Native engine and one of this, end at `+0xB03E31`, where a pool of 550 entries has one for
 //! each vehicle and each of the people that is there in full. Two more were found by reading what the title does with such a part, as it makes it and in play;
-//! no report ends at those. A fourth holds what people are asked to do: report 501 ends at `+0xF20D57`, where it had no place left. The log says how many places
-//! each of them has, how many the title gives it, and the most that were seen taken, at one look a second. It says the same of four more that people take
-//! places of and that stay as they are ([`Grows::Stays`]): nobody has seen yet how full those get, and no report is known to end there.
+//! no report ends at those. A fourth holds what people are asked to do: report 501 ends at `+0xF20D57`, where it had no place left. Two more were seen to fill
+//! with the people around, and would be about full with as many as a session has; no report is known to end there. The log says how many places each of them
+//! has, how many the title gives it, and the most that were seen taken, at one look a second. It says the same of two more that people take places of and that
+//! stay as they are ([`Grows::Stays`]): those were seen to be far from full.
 //!
 //! The tables, and lists the title makes as long as they are, come out of one heap of its own, which its start leaves nearly full: with the tables larger
-//! and the heap as it was, the title stopped while it loaded. So the heap is made larger by more than they take, 80 MiB of the PC's memory, none of the
+//! and the heap as it was, the title stopped while it loaded. So the heap is made larger by more than they take, 94 MiB of the PC's memory, none of the
 //! card's. Its size is a number in the title's data for each console. Where one of them is not what it should be, the tables stay the title's too.
 //!
 //! `LEONIDA_CROWD_ROOM=0`: the title's numbers; another number: so many places, 300 at the most. The pool of 550 has 1,100 places all the same: the title's own
@@ -95,11 +96,16 @@ const WITH: [With; 9] = [
     // count. Of 116 functions that take a place 97 do not look whether there is one, and each has a stop of its own: so it is the pool that has to be larger.
     // (It grows with one of the smallest tables of people's parts, which has 150 places in the title: `leonida_places.rs`. The one above has 180.)
     With { which: 0xc1c1_ee50, pool: 0x0a9e_8ad0, bytes: 1_536, grows: Grows::Each(0x3b8a_bd91, 16), what: "what people are asked to do" },
-    // These four people take places of as well, mostly in functions that do not look whether there is one (54 of the 269 of the last ask first). How many
-    // each of them takes was not counted.
-    With { which: 0xdffc_5283, pool: 0x0ab5_6668, bytes: 3_040, grows: Grows::Stays, what: "what people do" },
+    // What people do. None of the functions that take a place looks whether there is one. How many a person takes was seen and not counted in the code: in the
+    // streets, one player, at most 1,007 of the title's 2,500 with 110 people at the most, so nine each at the least. A session stops at 275 people: worked out
+    // from that one game, not seen, they would take them all. With 16 more for each place there are 17 for each of those. (What asks how long this pool is,
+    // `0x540fe90` and `0x5d54c70`, goes by its own count.)
+    With { which: 0xdffc_5283, pool: 0x0ab5_6668, bytes: 3_040, grows: Grows::Each(0x3b8a_bd91, 16), what: "what people do" },
+    // The same: 103 of the title's 250 were taken there, about one each.
+    With { which: 0x859a_b12d, pool: 0x0ab6_cae0, bytes: 2_064, grows: Grows::Each(0x3b8a_bd91, 2), what: "0x859ab12d" },
+    // These two people take places of as well, mostly in functions that do not look whether there is one (54 of the 269 of the last ask first). There, 17 of
+    // 390 and 68 of 320 were taken.
     With { which: 0x2870_a6d4, pool: 0x0a95_1410, bytes: 8_256, grows: Grows::Stays, what: "ways people walk" },
-    With { which: 0x859a_b12d, pool: 0x0ab6_cae0, bytes: 2_064, grows: Grows::Stays, what: "0x859ab12d" },
     With { which: 0xd5cb_b7e8, pool: 0x0a9b_3f48, bytes: 3_872, grows: Grows::Stays, what: "0xd5cbb7e8" },
     // Not of people or vehicles: what the title's worker threads take. With none of its 55,000 left the title stops itself (+0x5248f91). Another port tells of a
     // player's game that ended there; no report of ours is known to. (origin: NOTICE.md)
@@ -354,11 +360,11 @@ mod tests {
 
     #[test]
     fn the_heap_grows_with_the_tables_or_neither_does() {
-        assert_eq!((more(PLACES), more(1)), (80 << 20, 6 << 20));
-        assert_eq!(larger(HEAP_IS, more(PLACES)), Some([0x1520_0000, 0x2a40_0000]));
+        assert_eq!((more(PLACES), more(1)), (94 << 20, 6 << 20));
+        assert_eq!(larger(HEAP_IS, more(PLACES)), Some([0x1600_0000, 0x2b20_0000]));
         // (The first of the pools gets as many whatever is wanted: that is not a matter of places.)
         assert_eq!(beside_takes(0), 1_100 * 3_988);
-        assert_eq!(beside_takes(300) - beside_takes(0), 300 * (8 * 7_716 + 72 * 116 + 16 * 1_540));
+        assert_eq!(beside_takes(300) - beside_takes(0), 300 * (8 * 7_716 + 72 * 116 + 16 * 1_540 + 16 * 3_044 + 2 * 2_068));
         assert!((1..=MOST).all(|places| more(places) >= u64::from(places) * EACH + beside_takes(places)));
         assert_eq!(larger([HEAP_IS[1]; 2], PAGE), Some([0x2560_0000; 2]));
         assert_eq!(larger([HEAP_IS[0], 0], PAGE), None);
@@ -395,7 +401,7 @@ mod tests {
         // It lies in the same heap, which gets what it takes, in whole pages.
         assert_eq!((more(0), larger(HEAP_IS, more(0))), (6 << 20, Some([0x1080_0000, 0x25a0_0000])));
         assert!(begins(0).ends_with("but for the pool with an entry for each of them, and its heap 6 MiB more"));
-        assert_eq!(begins(300), "crowd: 23 tables of the title's have 300 places at the least, and their heap 80 MiB more (LEONIDA_CROWD_ROOM)");
+        assert_eq!(begins(300), "crowd: 23 tables of the title's have 300 places at the least, and their heap 94 MiB more (LEONIDA_CROWD_ROOM)");
     }
 
     /// The title's own number for the table and for the pool may be any.
@@ -466,8 +472,8 @@ mod tests {
             (0x57e_2750, 0x98),
             (0x5ad_86c0, 0x7c),
             (0x5ad_a360, 0x98),
-            (0x5b6_43c0, 0x7c),
             (0x5b7_a350, 0x98),
+            (0x5b6_43c0, 0x7c),
             (0x5a6_80a0, 0x98),
             (0x5ab_b920, 0x80),
         ]) {
@@ -541,7 +547,8 @@ mod tests {
         let pool = entry(0x8d97_a242, 400, &raw const vehicles);
         let smallest = entry(0x3b8a_bd91, 150, &raw const pool);
         let asked_to_do = entry(0xc1c1_ee50, 1_000, &raw const smallest);
-        let looked_at = entry(0xdffc_5283, 2_000, &raw const asked_to_do);
+        let done = entry(0xdffc_5283, 2_000, &raw const asked_to_do);
+        let looked_at = entry(0x2870_a6d4, 390, &raw const done);
         let all = [&raw const looked_at];
         let given = std::cell::Cell::new(None);
         // SAFETY: a table of our own.
@@ -550,7 +557,9 @@ mod tests {
         assert_eq!((ours(0x8d97_a242, 1), given.take()), (1_600, Some((1, 1_600, 400))));
         assert_eq!(ours(0x8d97_a242, 1_600), 1_600, "asked for again with the first answer");
         assert_eq!((ours(0xc1c1_ee50, 1), given.take()), (1_000 + 150 * 16, Some((3, 3_400, 1_000))), "with the table that had 150, not that with 120");
-        assert_eq!((ours(0xdffc_5283, 1), given.take()), (2_000, Some((4, 2_000, 2_000))), "it stays, and the log knows it");
+        assert_eq!((ours(0xdffc_5283, 1), given.take()), (4_400, Some((4, 4_400, 2_000))));
+        assert_eq!(ours(0xdffc_5283, 4_400), 4_400, "asked for again with the first answer");
+        assert_eq!((ours(0x2870_a6d4, 1), given.take()), (390, Some((6, 390, 390))), "it stays, and the log knows it");
         assert_eq!((ours(0x37e6_2f4d, 550), ours(0x3cf9_c7e1, 1), ours(0x3cf9_c7e1, 9)), (550, 1, 9), "what the title does not say stays");
         // The title's own code, on the same table.
         use leonida_core::title_code::{in_file, player_copy};
