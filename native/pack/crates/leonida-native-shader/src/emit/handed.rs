@@ -56,10 +56,15 @@ pub fn declared(container: &[u8], outputs: bool) -> Result<Vec<Value>, ShaderErr
 /// Runs `f` with this thread's mesh programs handing on, and its pixel programs taking, only what stands in `read` and what the hardware
 /// takes or makes.
 pub fn with<T>(read: Vec<Value>, f: impl FnOnce() -> T) -> T {
-    let before = READ.replace(Some(read));
-    let out = f();
-    READ.set(before);
-    out
+    // (As [`crate::switched`] has it, for one that is read in its place.)
+    struct Before(Option<Vec<Value>>);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            READ.set(self.0.take());
+        }
+    }
+    let _before = Before(READ.replace(Some(read)));
+    f()
 }
 
 /// Whether the mesh program of `container` hands on more than a host's may, however few vertices and primitives it is given.
@@ -133,5 +138,20 @@ pub(super) fn closed_up(elements: &mut [SigElement]) {
     rows.dedup();
     for e in elements {
         e.row = e.row.map(|r| rows.partition_point(|&x| x < r) as u32);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn what_is_read_is_as_before_behind_a_panic() {
+        let inside = std::cell::Cell::new(false);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::with(Vec::new(), || {
+                inside.set(super::READ.with_borrow(Option::is_some));
+                panic!("on purpose")
+            })
+        }));
+        assert!(caught.is_err() && inside.get() && super::READ.with_borrow(Option::is_none));
     }
 }

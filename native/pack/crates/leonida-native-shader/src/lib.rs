@@ -18,6 +18,7 @@ pub mod resource;
 pub mod revision;
 pub mod spill;
 pub mod structure;
+mod switched;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
@@ -127,6 +128,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("resource.rs"),
         include_str!("spill.rs"),
         include_str!("structure.rs"),
+        include_str!("switched.rs"),
     ]
 }
 
@@ -164,6 +166,7 @@ pub fn aux_sources() -> &'static [&'static str] {
         include_str!("emit/cards_tests.rs"),
         include_str!("emit/fastfp_tests.rs"),
         include_str!("emit/packed_tests.rs"),
+        include_str!("emit/lower/switched_tests.rs"),
         include_str!("emit/host.rs"),
         include_str!("emit/rect.rs"),
         include_str!("emit/validator.rs"),
