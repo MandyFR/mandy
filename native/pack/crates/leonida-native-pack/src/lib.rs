@@ -454,6 +454,9 @@ const FOG_TILES: [u64; 15] = [
 const FOG_RAMPS: [u64; 2] = [0xce30_cb33_0ef3_4306, 0x919b_afe0_17d5_9512];
 /// What sorts the tiles of the screen into the lists of their kinds: ours asks for its threads without a counter since number 8.
 const SCREEN_TILES: u64 = 0xb8f3_f797_9d6b_bc50;
+/// What the tiles of the sun's ray traced shadows cost, balanced by the light there: it goes round its twelve slices and no further since number 8
+/// (`by_hash/code.rs`).
+const TILE_BALANCE: u64 = 0x7b2c_3c1d_b229_8f44;
 
 /// The programs the converter makes otherwise with each number of the pack, the oldest first (`PACK_IS` of `apps/game/src/play.rs`, where each number says
 /// why). A pack of an earlier number has all others as they are now, and the next one takes them from it ([`Before`]): so a number may stand here only if
@@ -474,7 +477,7 @@ const CHANGED: &[(u32, fn(u64) -> bool)] = &[
     // (And ours that says which pixels get a ray of the reflections: ours are put into every new pack as this version has them.)
     // (And on NVIDIA's cards the pixel programs that ask a quad for a texture's level: told from the program, [`read_at_the_quads_level_now`].)
     (7, |h| h == CONCRETE || h == LAMPS || FOG_TILES.contains(&h) || GATHERED.contains(&h) || emit::loads_moved(h)),
-    (8, |h| FOG_RAMPS.contains(&h) || h == SCREEN_TILES),
+    (8, |h| FOG_RAMPS.contains(&h) || h == SCREEN_TILES || h == TILE_BALANCE),
 ];
 
 /// Whether what changed since number `since` is known: every number behind it is in [`CHANGED`], and it is none of a later version.
@@ -1856,6 +1859,7 @@ mod tests {
         assert!(GATHERED.into_iter().chain([CONCRETE]).all(|h| anew(h, 6) && !anew(h, 7)));
         assert!(FOG_TILES.into_iter().all(|h| anew(h, 6) && !anew(h, 7)) && FOG_RAMPS.into_iter().all(|h| anew(h, 7) && !anew(h, 8)));
         assert!(FOG_TILES.into_iter().chain(FOG_RAMPS).all(|h| ours::has_for(h, true, false) && !ours::has_for(h, false, false)));
+        assert!(anew(0x7b2c_3c1d_b229_8f44, 7) && !anew(0x7b2c_3c1d_b229_8f44, 8));
     }
 
     /// The converter's two lists of programs that ask whether a ray was traced, and what is said of them here: the same programs.

@@ -58,7 +58,8 @@ const PACK: &str = "render.pack";
 /// the march through the fog is ours for fifteen of its 32 kinds of tile;
 /// every program of an AMD card's is cleaned up in part, `emit::set_lean_parts`, and its loops leave by their own end.)
 /// (8: on NVIDIA's cards the march through the fog is ours for two more kinds of tile, which thick mist is made of: two of the sixteen with the height ramps;
-/// on RX 6000 cards the program that cuts out the projected decals says of every one of its places that it differs between the lanes.)
+/// on RX 6000 cards the program that cuts out the projected decals says of every one of its places that it differs between the lanes;
+/// on every card the balance of what the tiles of the sun's ray traced shadows cost goes round its twelve slices and no further.)
 const PACK_IS: u32 = 8;
 /// What spares the driver of one kind of card (the word begins so), by the switch of the converter that takes it off and its name here; for every card
 /// (no word) what a player may not want in the picture. `make-pack` reads the switches itself; a pack made with one off is another pack ([`without`]).
@@ -105,8 +106,18 @@ const SPARED: &[(&str, &str, &str)] = &[
 /// (And once more for every card: a pack from when number 7 was in the making may be without a part of what that number changed. The same for number 8.)
 /// (RX 6000 cards: one from when number 8 was in the making, with the `.2` of every card too, may have the program of the decals as it was. So theirs is
 /// another word, in front of that one.)
-const AGAIN: &[(u32, &str, &str)] =
-    &[(3, "amd-64-rdna2", ".1"), (3, "amd-64-later", ".1"), (5, "amd-64-later", ".1"), (6, "intel-", ".2"), (6, "", ".1"), (7, "", ".1"), (8, "amd-64-rdna2", ".1"), (8, "", ".2")];
+/// (Of number 8 the latest mark stands first: since .4 the sun's tile balance is held to its twelve slices.)
+const AGAIN: &[(u32, &str, &str)] = &[
+    (3, "amd-64-rdna2", ".1"),
+    (3, "amd-64-later", ".1"),
+    (5, "amd-64-later", ".1"),
+    (6, "intel-", ".2"),
+    (6, "", ".1"),
+    (7, "", ".1"),
+    (8, "", ".4"),
+    (8, "amd-64-rdna2", ".1"),
+    (8, "", ".2"),
+];
 /// In front of what the launcher shows of a start that takes minutes: `@progress <shaders | pipelines> <done> <of so many> <seconds left>`, the one
 /// form it reads. Its own process says so with this variable.
 const PROGRESS: &str = "@progress ";
@@ -1424,8 +1435,8 @@ mod tests {
         }
     }
 
-    /// A pack from when its number, 6 or 7, was in the making is not gone on from, on any card. The finished ones of 6 and 7 are, and one of number 5,
-    /// on every card. One of number 8 counts with the last word of its card alone, 8.2, and 8.1 on RX 6000 cards: any other is made again whole.
+    /// A pack from when its number, 6, 7 or 8, was in the making is not gone on from, on any card. The finished ones of 6 and 7 are, and one of number 5,
+    /// on every card. One of number 8 counts with the word that stands first for its card in [`AGAIN`] alone: any other is made again whole.
     #[test]
     fn a_pack_from_when_its_number_was_in_the_making_is_made_again() {
         let at = Scratch::new("making");
@@ -1434,14 +1445,13 @@ mod tests {
             std::fs::write(note(&at.0), format!("1.0 {kind} {number} 6")).unwrap();
             (pack_is_there(&at.0, &made_for("1.0", kind, PACK_IS, "")), earlier(&at.0, "1.0", kind, ""))
         };
-        let cards = ["intel-32", "nvidia-32", "amd-64-later"];
-        assert_eq!(cards.map(|kind| [is(kind, "7"), is(kind, "7.1"), is(kind, "8")]), [[(false, None), (false, Some(7)), (false, None)]; 3]);
-        assert_eq!(cards.map(|kind| is(kind, "8.2")), [(true, None); 3]);
-        for kind in ["amd-64-rdna2", "amd-64-rdna2-without-rays"] {
-            let made = ["7.1", "8", "8.2", "8.1"].map(|number| is(kind, number));
-            assert_eq!(made, [(false, Some(7)), (false, None), (false, None), (true, None)], "{kind}");
+        for kind in ["intel-32", "nvidia-32", "other-32", "amd-64-rdna2", "amd-64-rdna2-without-rays", "amd-64-rdna3", "amd-64-later"] {
+            let now = format!("{PACK_IS}{}", again(PACK_IS, kind));
+            let found = ["7", "7.1", "8", now.as_str()].map(|number| is(kind, number));
+            assert_eq!(found, [(false, None), (false, Some(7)), (false, None), (true, None)], "{kind}: {now}");
+            // (Nor one with an older mark of 8: of the marks that fit a card the first counts, so the latest stands in front.)
+            assert_eq!(["8.1", "8.2", "8.3"].map(|number| is(kind, number)), [(false, None); 3], "{kind}: {now}");
         }
-        assert_eq!(["8.1", "8.2"].map(|number| is("amd-64-rdna3", number)), [(false, None), (true, None)]);
         for kind in ["intel-32", "intel-32-without-rays", "intel-32-without-barycentrics"] {
             assert_eq!([is(kind, "6"), is(kind, "6.1"), is(kind, "6.2")], [(false, None), (false, None), (false, Some(6))], "{kind}");
             assert_eq!(is(kind, "5"), (false, Some(5)), "{kind}");
