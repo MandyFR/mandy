@@ -116,7 +116,7 @@ picture alone.
 | Option | Value | Series X's own, where it is known |
 | --- | --- | --- |
 | `bvh_quality` | ultra | high |
-| `rt_directional_shadows` | high (low before 2.2.7) | |
+| `rt_directional_shadows` | high (low before 2.2.7); low on a Radeon, since three of them were lost in these shadows | |
 | `reflection_quality` | ultra (high before 2.2.7): the one that costs, about 1.3 ms a frame in rain on an RTX 4070 laptop at 1440p, DLSS Quality | |
 | `people_texture_limit`, `people_props_texture_limit` | ultra (high before 2.2.7) | people's: ultra |
 | `rt_lod_light_shadows`, `shadow_long_shadows` | on | off |

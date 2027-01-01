@@ -219,7 +219,7 @@ fn begin(exe: &Path, only_prepares: bool) -> Said<u8> {
     list(&at.here, &at.made);
     // (Once more: somebody may have played with the other engine meanwhile.)
     keep_saves(&at.data)?;
-    run(&at, &program, game, &format!("{}|{}|{made_for}", parts.maker.display(), game.display()), only_prepares)
+    run(&at, &program, game, &card.kind, &format!("{}|{}|{made_for}", parts.maker.display(), game.display()), only_prepares)
 }
 
 /// Unpacks the textures of the game's files into the store play has them from, until that has so many GB. Whoever ends it goes on there the next time.
@@ -722,9 +722,9 @@ fn keep_saves(data: &Path) -> Said<Option<PathBuf>> {
     super::kept::keep(data).map_err(|e| format!("the saves could not be copied first, and without that this engine does not touch them: {e}"))
 }
 
-/// Runs the game to its end. An error: it ended before it began. `raw_by`: how the game has the raw forms of some programs made, should the player want
+/// Runs the game to its end. An error: it ended before it began. `kind`: of the card, which the player's settings go by. `raw_by`: how the game has the raw forms of some programs made, should the player want
 /// raw reflections (`render/rr/made.rs`).
-fn run(at: &Folders, program: &Path, game: &Path, raw_by: &str, only_prepares: bool) -> Said<u8> {
+fn run(at: &Folders, program: &Path, game: &Path, kind: &str, raw_by: &str, only_prepares: bool) -> Said<u8> {
     let _ = std::fs::create_dir_all(at.log.parent().unwrap_or(&at.made));
     let _ = std::fs::remove_file(&at.log);
     let mut run = Command::new(program);
@@ -734,7 +734,7 @@ fn run(at: &Folders, program: &Path, game: &Path, raw_by: &str, only_prepares: b
         ("LEONIDA_NATIVE_CACHE_DIR", &at.config.cache_dir),
         ("LEONIDA_NATIVE_DATA_DIR", &at.config.data_dir),
     ]);
-    run.env("LEONIDA_NATIVE_RAW_BY", raw_by);
+    run.env("LEONIDA_NATIVE_RAW_BY", raw_by).env("LEONIDA_NATIVE_CARD", kind);
     if only_prepares {
         run.env(render::ONLY_PREPARES, "1");
     }
