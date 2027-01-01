@@ -64,6 +64,12 @@ macro_rules! shorter {
 
 static ALL: &[Shorter] = include!("shorter/list.rs");
 
+/// Every program there is one for.
+#[cfg(test)]
+pub(super) fn all() -> Vec<(u64, Stage)> {
+    ALL.iter().map(|s| (s.hash, s.stage)).collect()
+}
+
 /// The renderer's card is NVIDIA's.
 static ON_NVIDIA: AtomicBool = AtomicBool::new(false);
 
@@ -337,7 +343,9 @@ mod tests {
         let not: Vec<_> = ALL.iter().filter(|s| !runs(s)).map(|s| format!("{:016x} {:?}", s.hash, s.stage)).collect();
         assert!(not.is_empty(), "{} of {} do not run: {not:?}", not.len(), ALL.len());
         // And the pack's own is there for a driver that refuses one.
-        let not: Vec<_> = ALL.iter().filter(|s| pack.own(s.hash, s.stage, s.code).is_none()).map(|s| format!("{:016x} {:?}", s.hash, s.stage)).collect();
+        // (Unless it is the same: a pack made since has one of our sources itself.)
+        let none = |s: &&Shorter| pack.own(s.hash, s.stage, s.code).is_none() && !pack.is_its_own(s.hash, s.stage, s.code);
+        let not: Vec<_> = ALL.iter().filter(none).map(|s| format!("{:016x} {:?}", s.hash, s.stage)).collect();
         assert!(not.is_empty(), "{} of {} have no other to fall back on: {not:?}", not.len(), ALL.len());
     }
 }
