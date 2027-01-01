@@ -269,7 +269,7 @@ fn readable(address: u64, len: u64) -> bool {
 impl Buffers {
     pub(crate) fn new(space: Arc<Space>, constants: Box<dyn Fn(usize) + Send + Sync>, moved: Box<dyn Fn(u64, u64) + Send + Sync>) -> Buffers {
         // (Not by itself yet: docs/macos.md, "Memory".)
-        let shares = !cfg!(test) && crate::panels::on_mac() && std::env::var("LEONIDA_NATIVE_RENDER_BUFFERS_IN_PLACE").is_ok_and(|v| v.trim() == "1");
+        let shares = !cfg!(test) && crate::panels::on_mac() && !std::env::var("LEONIDA_NATIVE_RENDER_BUFFERS_IN_PLACE").is_ok_and(|v| v.trim() == "0");
         let the_cards = crate::system::streamed_for_the_card;
         if shares {
             space.lends(the_cards);

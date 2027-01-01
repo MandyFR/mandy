@@ -1825,7 +1825,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_RENDER_PREPARE=0` | the start does not look whether pipelines are missing, and compiles none before play |
 | `LEONIDA_NATIVE_RENDER_PREPARE=only` | the start makes the pipelines that are missing and ends; no game begins |
 | `LEONIDA_NATIVE_RENDER_REPAIR=0` | the game does not look whether the driver's finished pipelines were lost, and none are gone through again for that |
-| `LEONIDA_NATIVE_RENDER_BUFFERS_IN_PLACE=1` | on a Mac pages that only the processor fills are read where they lie, without a copy on the card (`render/lent.rs`; off). It works, and saves 470 MiB of copies in the street, but macOS counts those pages as the card's as well: of 13 GB some 100 MiB go, and no frame is quicker |
+| `LEONIDA_NATIVE_RENDER_BUFFERS_IN_PLACE=0` | on a Mac pages that only the processor fills have a copy on the card again. Without this they are read where they lie (`render/lent.rs`), which saves 470 MiB of copies in the street; macOS counts those pages as the card's as well, so some 100 MiB of 13 GB go. No frame is quicker or slower |
 | `LEONIDA_NATIVE_RENDER_READ_FINISHED=0` | the finished programs are not read into memory at the start; draws want them from the drive one by one |
 | `LEONIDA_NATIVE_LATENCY_MARKS=0` | programs that measure latency are not told of the frames, as it was, and their pings go to the engine |
 | `LEONIDA_NATIVE_LATENCY_REPORT=0` | no line in the log of how old frames are, as it was |
