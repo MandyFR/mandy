@@ -47,6 +47,8 @@
 //! packed and what is handed on weighs most: 3 to 37 % and 19 to 24 % less than the pack's packed form, with the same values bit for bit.
 //! The shadows of the foliage with bones (9b330a4c, and ff2afa5e, whose leaves flutter) share the wind in the same way: 45 to 51 % less than the pack's where there is
 //! wind, a third less with sixteen things to a group, 3 to 10 % less without wind.
+//! Seven more rigid ones have four vertices to a thread and all their reads in front: 9bfc2a16, 8f690b0f, 41746154, 3a087a87, 89036e16, ba8d52f4 and cf43bdbf take
+//! 25 to 53 % less than the pack's, and packed 28 to 54 % less than its packed form, with the same words (made-up draws with a real pixel program behind, RTX 4070 Laptop).
 //!
 //! With AMD's and Intel's cards a few compute programs are on: those that count on nothing an NVIDIA card does (no number of lanes, no order among threads, no `fast` flag
 //! by which a driver may take sums apart) and came out the same bit for bit as what the pack has there. Held against the pack of Intel's Arc A cards, on an RTX 4070
