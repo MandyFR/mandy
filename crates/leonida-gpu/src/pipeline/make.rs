@@ -4595,7 +4595,7 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         return Some("named in LEONIDA_LEAVE_OUT");
     }
     if crate::shells::left_out(shaders.iter().map(|s| s.hash.as_str())) {
-        return Some("new in the lists RTX 50 cards were lost in (LEONIDA_RTX50_SHELLS=1 draws it)");
+        return Some("new in the lists RTX 50 cards were lost in (LEONIDA_RTX50_SHELLS=bounds draws it)");
     }
     if amd_glass_left_out(shaders) {
         return Some("AMD amdxc64 breakable-glass prepass crash workaround (LEONIDA_AMD_GLASS_PREPASS=1 keeps it)");
@@ -4664,9 +4664,9 @@ mod tests {
     fn a_pipeline_of_the_shells_is_not_made_where_they_are_left_out() {
         use crate::shells::{MESH, Shells, TEST};
         let of = |mesh: &str| [crate::pipeline::shader_for_test("mesh", mesh), crate::pipeline::shader_for_test("pixel", "a5650efaef2741c6")];
-        for (shells, out) in [(Shells::LeftOut, true), (Shells::WithoutWideProducts, false), (Shells::AsTheyAre, false)] {
+        for (shells, out) in [(Shells::LeftOut, true), (Shells::WithinBounds, false), (Shells::WithoutWideProducts, false), (Shells::AsTheyAre, false)] {
             TEST.set(Some(shells));
-            assert_eq!(left_out(&of(MESH)).is_some_and(|why| why.contains("LEONIDA_RTX50_SHELLS=1")), out, "{shells:?}");
+            assert_eq!(left_out(&of(MESH)).is_some_and(|why| why.contains("LEONIDA_RTX50_SHELLS=bounds")), out, "{shells:?}");
             assert_eq!(left_out(&of("4e12d1e7c112dfc2")), None, "{shells:?}");
         }
         TEST.set(None);
