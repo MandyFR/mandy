@@ -34,7 +34,7 @@ use super::card::{self, Intel};
 use super::clock;
 use super::crash;
 use super::stood;
-use super::layouts::{Bound, Range, Tracker};
+use super::layouts::{self, Bound, Range, Tracker};
 use super::listing;
 use super::many;
 use super::pipelines::{Made, Rectangles};
@@ -1816,6 +1816,9 @@ impl Recorder {
             if self.program.as_ref().is_some_and(|(_, program)| program.adds_up) || waits_for_blocks(self.hashes(), true) {
                 self.tracker.memory();
             }
+            if indirect.is_none() {
+                self.writes_depth_anew(pipe, groups);
+            }
             self.emit(&list);
             let role = self.role();
             if role == Some(Role::Misses) && self.misses_nothing(pipe) {
@@ -1884,6 +1887,50 @@ impl Recorder {
             }
             self.smooth(pipe);
         }
+    }
+
+    /// What was in the depth textures that the dispatch which comes writes all over ([`layouts::whole`]) is not brought to where it writes.
+    ///
+    /// # Safety
+    /// As [`Self::dispatch`], right in front of its barriers.
+    #[inline]
+    unsafe fn writes_depth_anew(&mut self, pipe: Pipe, groups: [u32; 3]) {
+        let Some(whole) = self.hashes()[0].and_then(layouts::whole) else { return };
+        // SAFETY: the caller's.
+        if let Some(within) = (!layouts::hands_all()).then(|| unsafe { self.writes_within(pipe, groups, &whole) }).flatten() {
+            let mut found: Vec<(Arc<Tex>, [bool; 2])> = Vec::with_capacity(whole.entries.len());
+            for &entry in whole.entries {
+                // SAFETY: the caller's.
+                let Some(Says::Unordered { resource, desc }) = (unsafe { self.says(pipe, 1, entry) }) else { continue };
+                let Some(tex) = self.r.textures.get(resource.object).filter(|t| t.twinned) else { continue };
+                let Some((_, part)) = tex.view(desc.as_ref(), true) else { continue };
+                if u64::from(within[0]) < tex.title.width || within[1] < tex.title.height || part.plane > 1 {
+                    continue;
+                }
+                let at = found.iter().position(|f| f.0.id == tex.id).unwrap_or_else(|| {
+                    found.push((tex, [false; 2]));
+                    found.len() - 1
+                });
+                found[at].1[part.plane as usize] = true;
+            }
+            found.iter().for_each(|(tex, planes)| self.tracker.writes_all(tex, *planes));
+        }
+    }
+
+    /// How large a picture such a program covers with so many groups, all of it. `None`: that is not known.
+    ///
+    /// # Safety
+    /// As [`Self::writes_depth_anew`].
+    unsafe fn writes_within(&mut self, pipe: Pipe, groups: [u32; 3], whole: &layouts::Whole) -> Option<[u32; 2]> {
+        let covers = [0, 1].map(|n| groups[n].saturating_mul(whole.texels));
+        let Some(entry) = whole.within else { return Some(covers) };
+        // SAFETY: the caller's.
+        let (address, bytes) = unsafe { self.bytes_said(pipe, 1, entry) }?;
+        // (Where the card reads the title's own memory, and no copy of some moment.)
+        let space = &self.r.space;
+        let mut said = [[0u8; 4]; 2];
+        let there = bytes >= 8 && (space.in_arena(address) || space.is_shown(address)) && super::files::copied(address, said.as_flattened_mut());
+        there.then(|| [0, 1].map(|n| covers[n].min(u32::from_le_bytes(said[n]))))
     }
 
     /// The work of a draw begins: into these targets, and by these programs if that is asked for.

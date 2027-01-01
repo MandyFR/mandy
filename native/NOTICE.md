@@ -1577,6 +1577,11 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 - From recompdev/tequila (`f804bb17`, `ca3dfe5e`, GPL-3.0-or-later): generated pictures on a queue that computes, beside the next frame, and
   presented without the window's lock.
 
+`crates/leonida-native-pc/src/render/layouts.rs` (`Whole`, `Tracker::writes_all`), `recorder.rs` (`writes_depth_anew`)
+
+- From recompdev/tequila (`2181b3ed`, GPL-3.0-or-later): a depth texture is not copied for a program that writes all of it. Which programs do, and the
+  look at the size one of them goes by, are ours.
+
 `crates/leonida-native-pc/src/render/rings.rs`, `transfer.rs` (`bytes_back`)
 
 - From recompdev/tequila (`252087f5`, GPL-3.0-or-later): the bounds of the particles' emitters in the card's memory, and their way back. The switch,
