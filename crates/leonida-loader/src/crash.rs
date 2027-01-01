@@ -91,6 +91,16 @@ pub fn card_wait_from(seconds: fn() -> Option<u64>) {
     let _ = CARD_WAIT.set(seconds);
 }
 
+/// How full the title's pools were seen.
+static ROOMS: std::sync::OnceLock<fn() -> Option<String>> = std::sync::OnceLock::new();
+
+/// Has a crash report say how full the title's pools were: a title with no place left in one ends itself with a
+/// breakpoint, and which one was full, or nearly, is in a log its player may not send. `rooms` is asked where a thread
+/// has faulted: it may neither lock nor wait, nor read what is the title's.
+pub fn rooms_from(rooms: fn() -> Option<String>) {
+    let _ = ROOMS.set(rooms);
+}
+
 /// Appends one line to the crash log, nothing else: no print, no debug output.
 pub fn log_note(line: &str) {
     append_to_log(line);
@@ -1119,6 +1129,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     }
     if let Some(text) = crate::one_bit::for_the_report(context) {
         line(text);
+    }
+    if let Some(text) = ROOMS.get().filter(|_| to_file).and_then(|rooms| rooms()) {
+        line(format!("  {text}"));
     }
     // A breakpoint is a title assertion. One of them fires on a pointer
     // read from the thread's static block (the texture-request job's lists
@@ -2397,6 +2410,8 @@ mod heap_tests {
         // Not waited for: nothing of it. Then 27 s, and one second more at each time it is asked.
         static SECONDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(26);
         card_wait_from(|| Some(SECONDS.fetch_add(1, Ordering::Relaxed)).filter(|&s| s > 26));
+        // Nothing is known of the pools at first, either.
+        rooms_from(|| (SECONDS.load(Ordering::Relaxed) > 27).then(|| "a pool: at most 7 of 9".into()));
         // SAFETY: valid pointers for the duration of each call.
         unsafe {
             report_unhandled(&info);
@@ -2418,6 +2433,9 @@ mod heap_tests {
             // Asked once a report, so both places have the same.
             assert_eq!(report.matches("the card was being waited for").count(), 1, "{report}");
             assert!(report.contains("\n  the card was being waited for, for 27 s\n  rax "), "{report}");
+            // How full the pools were: behind the frames, which a fault there would lose.
+            assert_eq!(report.matches("\n  a pool: at most 7 of 9\n").count(), 1, "{report}");
+            assert!(report.rfind("\n  #0 ") < report.find("\n  a pool: "), "{report}");
         }
     }
 

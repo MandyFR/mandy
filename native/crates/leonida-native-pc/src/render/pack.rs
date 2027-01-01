@@ -620,6 +620,33 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A new version has made its pack, and what the one before made beside it is still there. The game and its preparation take the same files, and so do
+    /// the names of what is prepared.
+    #[test]
+    fn other_forms_are_taken_where_they_were_made_for_it() {
+        use super::super::{beside, packed, start::Places, woven};
+        let dir = std::env::temp_dir().join(format!("leonida_native_pc_render_beside_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let places = Places { programs: dir.join("render.pack"), pipelines: dir.clone() };
+        let bytes = written(&[(1, 2, 0, Data::of(PIXEL).with_words(3).written(), b"one".to_vec())]);
+        let note = |name: &str, words: &str| std::fs::write(dir.join(format!("{name}.from")), format!("{words} {}", bytes.len())).unwrap();
+        ["render.pack", packed::FILE, woven::FILE].iter().for_each(|name| std::fs::write(dir.join(name), &bytes).unwrap());
+        note("render.pack", "game nvidia-32 7.1");
+        let taken = |wanted, forms: &str| {
+            note(packed::FILE, &packed::made_for(forms));
+            note(woven::FILE, &woven::made_for(forms));
+            beside::TEST_WANTED.set(Some(wanted));
+            let pack = places.with_other_forms(Pack::open(&places.programs).unwrap());
+            let named = places.packed().is_some_and(|file| file.is_ok());
+            beside::TEST_WANTED.set(None);
+            [pack.packed.is_some(), pack.woven.is_some(), named]
+        };
+        assert_eq!(taken(true, "game nvidia-32 7.1"), [true; 3]);
+        assert_eq!(taken(true, "game nvidia-32 6.1"), [false; 3], "of the version before");
+        assert_eq!(taken(false, "game nvidia-32 7.1"), [false; 3], "nobody wants them");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_word_goes_beside_a_pack_that_came_to_harm() {
         let dir = std::env::temp_dir().join(format!("leonida_native_pc_render_damaged_{}", std::process::id()));

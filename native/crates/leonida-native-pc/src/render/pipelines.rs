@@ -442,6 +442,9 @@ pub struct Pipelines {
 }
 
 struct Shared {
+    /// The bytes of its threads' stacks, as each says when it begins.
+    #[cfg(test)]
+    stacks: Mutex<Vec<usize>>,
     leave_out: Arc<leave_out::LeaveOut>,
     device: ID3D12Device2,
     pack: Arc<Pack>,
@@ -538,6 +541,8 @@ impl Pipelines {
     /// The same, which keeps what the driver makes.
     pub(crate) fn with(device: &ID3D12Device, pack: Arc<Pack>, threads: usize, compiled: Option<Compiled>) -> Result<Self, String> {
         let shared = Arc::new(Shared {
+            #[cfg(test)]
+            stacks: Mutex::default(),
             leave_out: Arc::new(leave_out::asked(device)),
             device: device.cast().map_err(|e| format!("a device without pipeline streams: {e}"))?,
             pack,
@@ -1018,6 +1023,8 @@ impl Shared {
 
     /// A thread's work, until it is over.
     fn make_all(&self) {
+        #[cfg(test)]
+        lock(&self.stacks).push(super::driver::tests::stack_here());
         crate::system::cores::anywhere();
         let mut behind = None;
         while let Some((made, ahead)) = self.next() {
@@ -2419,6 +2426,21 @@ pub(crate) mod tests {
         let stats = pipelines.stats();
         assert_eq!((stats.made, stats.failed, stats.waiting), (4, 0, 0));
         assert!(ahead.iter().all(|m| m.state().is_some()) && lock(&pipelines.shared.queues).now.is_empty());
+    }
+
+    /// The driver compiles on their stack ([`super::super::driver::thread`]).
+    #[test]
+    fn the_threads_that_make_them_have_a_large_stack() {
+        let (Some(device), Some(pack)) = (device(), small_pack("stack")) else { return };
+        let pipelines = Pipelines::new(&device, pack, 2).unwrap();
+        pipelines.get(&described(V_TRIANGLE, None, depth_alone()), false);
+        let began = std::time::Instant::now();
+        while lock(&pipelines.shared.stacks).len() < 2 {
+            assert!(began.elapsed().as_secs() < 20, "two threads begin");
+            std::thread::yield_now();
+        }
+        let stacks = lock(&pipelines.shared.stacks).clone();
+        assert!(stacks.iter().all(|&has| has >= 64 << 20), "{stacks:x?}");
     }
 
     /// Whoever makes something at a low rank is raised as soon as a draw waits for it, and only for that.

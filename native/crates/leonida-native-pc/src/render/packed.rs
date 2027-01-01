@@ -18,6 +18,15 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// Beside the pack.
 pub const FILE: &str = "render.packed.pack";
+/// The version of these forms: one more has them made again for everybody who wants them, and leaves the pack as it is.
+const VERSION: u32 = 1;
+
+/// What the file is made for, beside a pack that is made for `pack` ([`super::beside`]): with several lanes in a thread too, or without. (Those made before
+/// 2.2.8 had one lane in a thread for whoever had not set the switch; they are not made anew for that alone.)
+pub fn made_for(pack: &str) -> String {
+    let lanes = if super::woven::is_wanted_for(pack.split(' ').nth(1).unwrap_or_default()) { format!("-lanes{}", super::woven::tried()) } else { String::new() };
+    format!("{pack} {VERSION}{lanes}")
+}
 
 const NVIDIA: u32 = 0x10de;
 
@@ -56,6 +65,10 @@ fn is_asked() -> bool {
 }
 
 pub(super) fn wanted() -> bool {
+    #[cfg(test)]
+    if let Some(wanted) = super::beside::TEST_WANTED.get() {
+        return wanted;
+    }
     FOR_IT.load(Relaxed) && is_asked() && !super::card::leaves_barycentrics_out()
 }
 
