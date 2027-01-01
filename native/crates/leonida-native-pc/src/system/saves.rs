@@ -101,8 +101,7 @@ impl Drop for Turn {
 }
 
 /// What was handed in goes to disk, for as long as that may take. Says whether all of it did.
-#[cfg(test)]
-fn settle(at_most: Duration) -> bool {
+pub(super) fn settle(at_most: Duration) -> bool {
     let turns = lock(&LINE.turns);
     let last = turns.0;
     let until = Instant::now() + at_most;
