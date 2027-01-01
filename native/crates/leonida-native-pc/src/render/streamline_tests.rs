@@ -23,6 +23,13 @@ fn the_row_says_who() {
 }
 
 #[test]
+fn it_is_not_left_where_it_was_named_nor_with_mfg_unlocker() {
+    assert!(stays_on(true, false));
+    assert!(stays_on(false, true));
+    assert!(!stays_on(false, false));
+}
+
+#[test]
 fn it_is_left_when_it_stands_still_again_and_again() {
     let start = Instant::now();
     // The seconds it said so, in players' runs; whether that is too often by the last of them.
