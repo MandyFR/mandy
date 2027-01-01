@@ -81,6 +81,7 @@ static TAKEN: Mutex<Option<Choice>> = Mutex::new(None);
 /// An upscaler by its number in the settings (none: the best there is).
 pub(crate) fn ask(which: Option<u32>) {
     ASKED.store(which.unwrap_or(NOTHING), Relaxed);
+    crate::scale::off(which == Some(0));
     // (Their libraries are only loaded for whoever wants them.)
     match which {
         Some(XESS) => super::xess::asked(),

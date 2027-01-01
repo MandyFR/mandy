@@ -14,6 +14,7 @@ import type {
   ProcessStatus,
   RuntimeProgress,
   TexturesAhead,
+  CardTextures,
   UpdateProgress,
 } from '../types'
 import type { WindowControls } from '../window'
@@ -160,6 +161,13 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
     left: 0,
     ready: null,
     why: null,
+  }
+  let cardTextures: CardTextures = {
+    there: scenario.nativeEngine.there,
+    folder: 'C:\\Example\\cache\\native\\gdeflate',
+    bytes: 0,
+    drive: 'C:',
+    free: 120 * 1024 ** 3,
   }
   let looked: ModLook | null = null
   // 14 h 32 min.
@@ -521,6 +529,12 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
       const { made } = textures
       textures = { ...textures, running: false, made: 0, ready: null, why: null }
       return Promise.resolve(made)
+    },
+    cardTextures: () => Promise.resolve(cardTextures),
+    clearCardTextures: () => {
+      const { bytes } = cardTextures
+      cardTextures = { ...cardTextures, bytes: 0 }
+      return Promise.resolve(bytes)
     },
     copyInfo: () => Promise.resolve('Sample diagnostics text.'),
     saveLogs: () => Promise.resolve({ path: 'C:\\Example\\Logs\\sample.zip', warning: null }),

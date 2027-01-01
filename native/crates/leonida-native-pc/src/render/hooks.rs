@@ -1134,6 +1134,7 @@ extern "system" fn frame_ends() -> u64 {
             tracing::info!("PC renderer: {line}");
         }
         super::work::frame();
+        super::crawl::frame();
         super::alike::frame(&s.r.space);
         s.forgotten();
         let mut parts = s.report.parts(s.frame_end.says(), s.spreads).peekable();

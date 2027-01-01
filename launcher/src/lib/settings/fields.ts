@@ -142,6 +142,13 @@ export const LAUNCH_FIELDS: readonly LaunchField[] = [
     choices: ['no', 'large', 'all'],
   },
   {
+    key: 'cardTextures',
+    label: 'settings.paths.cardTextures.label',
+    hint: 'settings.paths.cardTextures.hint',
+    control: 'segmented',
+    choices: ['no', '8', '16', '32', 'all'],
+  },
+  {
     key: 'mfgUnlocker',
     label: 'settings.advanced.mfgDll.label',
     hint: 'settings.advanced.mfgDll.hint',

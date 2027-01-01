@@ -10,8 +10,10 @@
 //!   A loader that wants to know where the game is in memory is told (`mod_files::start_the_menu_host`). (origin: NOTICE.md)
 //! - **Mods made for a host that loads the game** wait for that call of the host's, which nobody makes here: it is made once for whoever stands in its place
 //!   ([`Awaited`]).
-//! - Left out, and said: MFG Unlocker and OptiScaler, which stand in for libraries of NVIDIA's that this engine has its own way with.
+//! - Left out, and said: MFG Unlocker and OptiScaler, which stand in for libraries of NVIDIA's that this engine has its own way with. So are the other files beside `leonida.exe` that go by a name of Windows' (`dxgi.dll`,
+//!   `version.dll`, `dinput8.dll`...): they act with the usual engine only, and the log names them ([`under_windows_names`]).
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HANDLE, HMODULE};
@@ -41,6 +43,13 @@ fn off(name: &str) -> bool {
 pub unsafe fn begin(base: usize, size: u32, entry: u32) {
     leonida_lua::set_image(base, size as usize);
     leonida_lua::set_memory_host(leonida_lua::MemoryHost { read: mem::read, write: mem::write });
+    // (Said with `LEONIDA_NO_MODS`, too: with the usual engine Windows takes them all the same.)
+    if let Some(dir) = std::env::var_os("LEONIDA_PROGRAM_DIR") {
+        let left = under_windows_names(Path::new(&dir));
+        if !left.is_empty() {
+            tracing::warn!("mods: beside leonida.exe, under names of Windows', and not loaded by this engine: {}", left.join(", "));
+        }
+    }
     if off("LEONIDA_NO_MODS") {
         tracing::info!("mods: none are loaded (LEONIDA_NO_MODS)");
     } else {
@@ -48,6 +57,13 @@ pub unsafe fn begin(base: usize, size: u32, entry: u32) {
     }
     leonida_lua::start();
 }
+
+/// The files of the mods that were loaded, which may change what the game shows: the name, the length and the date of each.
+pub fn files_of_mods() -> &'static [String] {
+    MARKS.get().map_or(&[], Vec::as_slice)
+}
+
+static MARKS: OnceLock<Vec<String>> = OnceLock::new();
 
 /// A picture was made: the Lua mods have their turn. (One look at a number while there are none.)
 pub fn tick() {
@@ -65,6 +81,8 @@ fn files(base: usize, size: u32, entry: u32) {
         }
     }
     let Some(all) = what_is_loaded(beside.as_deref(), &dirs, &loaders, mod_files::fills_the_pause_menu()) else { return };
+    let menus = beside.iter().chain(&dirs).map(|dir| dir.join("plugins"));
+    let _ = MARKS.set(loaders.iter().cloned().chain(dirs.iter().cloned().chain(menus).flat_map(|dir| files_in(&dir, WITH_CONTENT))).filter_map(|file| marked(&file)).collect());
     // (Before them: one that ends the program as it is loaded is then the last thing the log has.)
     tracing::info!("mods: loading {all}");
     let before = ours(base);
@@ -104,6 +122,15 @@ fn files(base: usize, size: u32, entry: u32) {
     }
 }
 
+/// The files in `dir` under a name by which a tool stands in for a library of Windows' beside a program (OptiScaler, ReShade, a loader of `.asi` files),
+/// each with what it is where that is known. `winmm.dll` is not among them: [`files`] loads it or says why not.
+fn under_windows_names(dir: &Path) -> Vec<String> {
+    // (OptiScaler's two files by its own name are no names of Windows'.)
+    let names = tools::OPTISCALER_NAMES.into_iter().filter(|name| *name != "winmm.dll" && !name.starts_with("OptiScaler.")).chain(["dinput8.dll"]);
+    let there = names.map(|name| (name, dir.join(name))).filter(|(_, file)| file.is_file());
+    there.map(|(name, file)| tools::identify(&file).map_or_else(|| name.to_owned(), |is| format!("{name} ({:?})", is.tool))).collect()
+}
+
 /// The mods there are, for the log; `None` for none: the loaders beside `leonida.exe`, the one with a menu, and the files of the mods folders `dirs`.
 fn what_is_loaded(beside: Option<&Path>, dirs: &[PathBuf], loaders: &[PathBuf], menu: Option<&str>) -> Option<String> {
     let menu = menu.map(|menu| match plugins(beside, dirs).join(", ") {
@@ -125,9 +152,22 @@ fn plugins(beside: Option<&Path>, dirs: &[PathBuf]) -> Vec<String> {
 
 /// The names of the files of these `kinds` that lie right in `dir`.
 fn mods_in(dir: &Path, kinds: &[&str]) -> Vec<String> {
+    files_in(dir, kinds).iter().map(|file| mod_files::file_stem(file)).collect()
+}
+
+fn files_in(dir: &Path, kinds: &[&str]) -> Vec<PathBuf> {
     let is_mod = |file: &PathBuf| file.is_file() && kinds.iter().any(|kind| mod_files::has_ext(file, kind));
     let files = std::fs::read_dir(dir).into_iter().flat_map(|files| files.flatten().map(|file| file.path()));
-    files.filter(is_mod).map(|file| mod_files::file_stem(&file)).collect()
+    files.filter(is_mod).collect()
+}
+
+/// What a mod is made of but for what it writes itself (its settings, its log).
+const WITH_CONTENT: &[&str] = &["dll", "asi", "lua", "rpf", "ytd"];
+
+fn marked(file: &Path) -> Option<String> {
+    let is = file.metadata().ok()?;
+    let date = is.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    Some(format!("{} {} {date}", file.display().to_string().to_lowercase(), is.len()))
 }
 
 /// The call by which a host loads the game, `LoadLibraryExW`: where the main program has that function's address, what stood there before the mods came, and
@@ -371,6 +411,19 @@ mod tests {
         assert_eq!((leads_to(8), module_of(8)), (None, None));
         assert!(tools::identify(Path::new(r"C:\Windows\System32\winmm.dll")).is_none(), "Windows' own is no tool");
         assert_eq!((changed(&[1, 2, 3], &[1, 2, 3]), changed(&[1, 2, 3], &[1, 9, 3])), (None, Some(1)));
+    }
+
+    /// A folder beside the program: the tools under a name of Windows' are named, and neither `winmm.dll` nor what Mandy puts there.
+    #[test]
+    fn the_tools_under_windows_names_are_named() {
+        let dir = std::env::temp_dir().join(format!("leonida-native-beside-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["dxgi.dll", "dinput8.dll", "winmm.dll", "OptiScaler.dll", "vcruntime140.dll", "msvcp140.dll", "leonida.exe"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let named = under_windows_names(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(named, ["dxgi.dll", "dinput8.dll"]);
     }
 
     /// What stands in the slot is called where it is code, and with the program's file; anything else is left alone.

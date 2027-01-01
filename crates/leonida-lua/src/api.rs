@@ -221,9 +221,6 @@ const MOST_POINTS: usize = 65_536;
 
 fn push(shared: &Rc_<Shared>, cmd: Cmd) {
     let mut s = shared.borrow_mut();
-    if s.draw.is_empty() {
-        s.points = 0;
-    }
     if let Cmd::Shape(shape) = &cmd {
         let more: usize = shape.lines.iter().map(|l| l.points.len()).sum();
         if s.points + more > MOST_POINTS {

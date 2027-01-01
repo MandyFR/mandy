@@ -330,6 +330,10 @@ pub fn load(path: PathBuf, mandys: &[(&'static str, &'static str)], turns_off: i
         crate::render::watch_the_card();
         tracing::info!("the card was lost lately: this start alone writes down what it is at, and the card needs about a fifth longer for a frame; the next one is as fast as ever (LEONIDA_NATIVE_D3D12_DRED=0: not)");
     }
+    if by_engine(&path).exists() {
+        crate::render::lost_to_a_guest();
+        tracing::info!("the card was lost once as somebody drew over the picture: with generated pictures the window's buffers stay on the engine's queue (without {} no more)", by_engine(&path).display());
+    }
     let set = opts.iter().filter(|o| o.value().is_some());
     let (later, now): (Vec<_>, Vec<_>) = set.partition(|o| idle(o.def));
     let [now, later] = [now, later].map(|some| some.into_iter().filter_map(|o| Some((o.def.key, o.text(o.value()?)))).collect::<Vec<_>>());
@@ -345,6 +349,19 @@ pub fn of_the_card(path: &Path, mandys: &[(&'static str, &'static str)]) {
     let mut opts = options(path, &file::File::parse(&text));
     follow(&mut opts, mandys);
     opts.iter().filter(|o| matches!(o.def.target, Target::NvapiCvv | Target::Anisotropic16)).for_each(tell);
+}
+
+/// For `play`, before it asks the cards: the one the game will draw with, as the variable and the file have it. Writes nothing.
+/// (Mandy's files have no row for it.)
+pub fn choose_card_as_set(path: &Path) {
+    crate::render::choose_card(card_as_set(path));
+}
+
+/// By its place in the list of cards, from 1; none: Windows' choice.
+fn card_as_set(path: &Path) -> Option<usize> {
+    let text = read(path).ok().flatten().unwrap_or_default();
+    let opts = options(path, &file::File::parse(&text));
+    opts.iter().find(|o| o.def.target == Target::Ours(Ours::Adapter))?.value().map(|which| which as usize)
 }
 
 /// What the player should know of the file.
@@ -389,6 +406,21 @@ pub(crate) fn watch_next_start() {
     let Some(path) = STATE.try_lock().ok().and_then(|s| s.as_ref().map(|s| watch(&s.path))) else { return };
     if let Err(e) = std::fs::write(&path, "1") {
         tracing::warn!("settings: the next start does not know that the card was lost: {e}");
+    }
+}
+
+/// Beside the settings: the window's buffers stay on the engine's queue (`render::guests`).
+fn by_engine(path: &Path) -> PathBuf {
+    path.with_file_name("window-by-engine.txt")
+}
+
+/// The card's device is gone because somebody drew into the window's buffers by another queue than theirs. Every start from the next one on has them on
+/// the engine's, for who did it once does it again. (The program ends now.)
+pub(crate) fn window_by_engine() {
+    let Some(path) = STATE.try_lock().ok().and_then(|s| s.as_ref().map(|s| by_engine(&s.path))) else { return };
+    match std::fs::write(&path, "1") {
+        Ok(()) => tracing::warn!("settings: the card was lost as somebody drew over the picture, as a mod's menu does: from the next start on the window is ready for that"),
+        Err(e) => tracing::warn!("settings: the next start does not know that somebody draws over the picture: {e}"),
     }
 }
 
@@ -1428,6 +1460,17 @@ mod tests {
         }
     }
 
+    /// The menu writes `#2`. Read as a comment, the choice was gone at every start.
+    #[test]
+    fn the_card_chosen_in_the_menu_is_read_again() {
+        for (line, value) in [("adapter = #2", Some(2.0)), ("adapter = #2 ; mine", Some(2.0)), ("adapter = #2 # mine", Some(2.0)), ("adapter = # 2", None), ("adapter = default # 2", None)] {
+            assert_eq!(opt(&mut opts(line), "adapter").value(), value, "{line}");
+        }
+        for (line, value) in [("frame_rate = 60 # 2", Some(60.0)), ("frame_rate = 60 #2", Some(60.0)), ("frame_rate = 60;", Some(60.0))] {
+            assert_eq!(opt(&mut opts(line), "frame_rate").value(), value, "{line}");
+        }
+    }
+
     /// Else a card that has such memory by NVIDIA's driver alone is refused where the pipelines are made, and every one is made in the game.
     #[test]
     fn who_only_compiles_hears_of_the_cards_memory_and_writes_nothing() {
@@ -1447,6 +1490,26 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         of_the_card(&path, &[]);
         assert!(!path.exists() && !crate::render::cvv::asked() && crate::render::samplers::finer_asked());
+        std::fs::remove_dir(&folder).unwrap();
+    }
+
+    /// Else `play` makes the programs for one card and the game draws with another.
+    #[test]
+    fn the_card_in_the_file_is_known_before_the_game() {
+        // (The variable counts before the file.)
+        if std::env::var_os("LEONIDA_NATIVE_ADAPTER").is_some() {
+            return;
+        }
+        let folder = std::env::temp_dir().join(format!("leonida-native-card-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("settings.ini");
+        assert_eq!(card_as_set(&path), None);
+        assert!(!path.exists());
+        for (text, which) in [("[picture]\nadapter = #2\n", Some(2)), ("adapter = default\n", None), ("frame_rate = 60\n", None)] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(card_as_set(&path), which, "{text}");
+        }
+        std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&folder).unwrap();
     }
 
@@ -1752,6 +1815,14 @@ mod tests {
         std::fs::write(watch(&path), "what").unwrap();
         assert!(!watched_start(&path));
         std::fs::remove_dir_all(&at).unwrap();
+    }
+
+    #[test]
+    fn what_stands_beside_the_settings_has_a_name_of_its_own() {
+        let path = Path::new("a").join("settings.ini");
+        let beside = [by_engine(&path), watch(&path), loss(&path)];
+        assert!(beside.iter().all(|p| p.parent() == path.parent() && *p != path));
+        assert!(beside[0] != beside[1] && beside[1] != beside[2] && beside[0] != beside[2]);
     }
 
     #[test]

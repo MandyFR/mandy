@@ -54,6 +54,7 @@ const SCOPED: &[&str] = &[
     "emit/bitcode/opt/nests.rs",
     "emit/bitcode/opt/pixel_places.rs",
     "emit/bitcode/pairs.rs",
+    "emit/bounded_positions.rs",
     "emit/class_bits.rs",
     "emit/halved_products.rs",
     "emit/lifted_limits.rs",

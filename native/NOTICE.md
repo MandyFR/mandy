@@ -21,6 +21,8 @@ first one of this folder.
 
 - **Tequila** (GPL-3.0-or-later): the new streamed texture creation budget in `files_card.rs`, by **Marc Mas**
   (`9fa07076`), with later adjustments by **recompdev** (`6c821b9a`).
+- **Vodka** by skuza (`github.com/skuza-oss/vodka`, GPL-3.0-or-later): its `ff08ad6` and `e9debac` (vodka#4069, reported in vodka#4921) are the source of the
+  raw mouse input looked at once a second and taken back from an overlay (`leonida-native-input` `mouselook.rs`, `keep_raw_mouse`), by way of the classic engine's.
 - **Darner**, what its `native/`, `crates/darner-pack`, `crates/darner-shader` and `shaders/replace` had new up to commit
   `0efee44de` (26 December 2026), without TrueKeys, its F1 menu and its own frame generation by XeSS. What those files say of their origins:
 
@@ -1498,6 +1500,9 @@ threads), `files.rs`, `files_card.rs` (what goes ahead, buffers given back, work
 - From later versions of recompdev/tequila (GPL-3.0-or-later): `10efcf59eb60cca7`, `764ca63daec9c616`, `87bf9e3f2bf2f052` and `shadow_cull.hlsli` (`ac303652`);
   `3811b0734e389cd6`, `3d002bca51069e01`, `f753697c1c03772b` and `bright_blur.hlsli` (`04ff0b4f`); `7ddd1b511732d145`, `11eeb27c2d15980d`, `d3e5b737ea7cc150` and
   `cluster_lights.hlsli` (`0ffc7737`); `51e19585b4753814`, `291822a279c07067` (`c2c7fc66`); `34d88edf583f3778` (`fa45b384`); `8cb27ccf2d50c606` (`d01013de`);
+  `be6ce5d849d51127` (`39028e69`), whose order of sums and products was put back to the title's here, and `922e1d0ee1e19a85` after it; `tiled_lighting.hlsli`,
+  `1cd9bc634417a981` and `a9a0b814cd938ec0` (`8307ddfb`), and `48e74d16cbfa45e3` and `1702071f810bed34` after them, whose panes of light with a front and an upward side that are not square to each other were made the title's;
+  the later forms of `84cab312955c0693` and `93cbd0fbe56c13e3` (`98e82491`);
   `17e736204a05a105` (`9b730e56`, `36f9d011`), in which lanes without work of their own take on others', after EngineHook's
   `ray_jobs.rs` and, before it, PengVIn, and a zero the compiler cannot see is from EngineHook's `early_reads.rs` (GPL-3.0-or-later).
   What they bind was fitted to the packs here, and each was compared with the pack's own again.
@@ -2044,6 +2049,12 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 - After this repository's own `crates/leonida-shader/src/emit/bitcode/opt/quad_gradients.rs`: a texture read behind a branch that only some pixels of a quad take is
   one at the level the whole quad asks for. Which values all lanes have alike is told by this converter's own rules.
 
+`crates/leonida-native-pc/src/render/detile_fast.rs`, `files_tiles.rs` (`Read::lay`) (`LEONIDA_NATIVE_DETILE_FAST=0`: not)
+
+- From recompdev/tequila (`314ca8e0`, recompdev, GPL-3.0-or-later), its `render/detile_eh.rs`, which adapts EngineHook (`dfd0ad8`, GPL-3.0-or-later): fixed-size runs and row
+  bands written past the processor's caches straight into the upload memory. EngineHook credits VIctory and Leila (Darner) for the texture walk and records the
+  contributions of larp, ReVIctory and VK. The switch and the comparison over these layouts, are ours.
+
 `crates/leonida-native-pc/src/render/pipelines.rs` (`AGAIN`, `may_pass`, `put_off`)
 
 - From clancy-larp v3.1.17 (`d89b16bb`, ka1qux, GPL-3.0-or-later): a pipeline the driver refuses for a moment is asked for again. That no draw waits meanwhile, and that what the
@@ -2053,6 +2064,20 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - From clancy-larp v3.1.17 (`d89b16bb`, ka1qux, GPL-3.0-or-later), its `engine/object_room.rs`: the pool and the count in the log. The larger number it gives the pool
   is not taken over; the look into the table beside it is ours.
+
+`crates/leonida-native-pc/src/scale.rs` (`off`, `is_lit_whole`)
+
+- After recompdev's Tequila 1.2 (`059a684e`, thefrizzynero, GPL-3.0-or-later), which names EngineHook: a player who turns the upscaler off gets every pixel drawn, and a
+  picture over 4,096 pixels keeps the engine's size. Ours goes by the place where the engine asks for its size, which was there already.
+
+`crates/leonida-native-pc/src/render/gdeflate_*.rs`, `render/gdeflate_store/`, and their part in `files.rs`, `files_card.rs` and `limit.rs`
+
+- From recompdev's Tequila 1.2 (`9df44be1`, `9d977d1f`, `2bb22426`, thefrizzynero, GPL-3.0-or-later): textures packed for the card once and unpacked by the card itself
+  through DirectStorage, with the store on the disk, what fills it and the way back to the game's files. It names EngineHook's `enginehook-cache` and
+  EngineHook-Revamped's store with a cap,
+  and for the loader EngineHook's queue of requests (SavageCore, `crates/enginehook-d3d12/src/storage/`) and EngineHook-Revamped's way back to the files (Volteone,
+  `crates/enginehook-adapter/src/dstorage/tern.rs`), all GPL-3.0-or-later. Ours: the key by the game's archives and the mods' files, one switch for all of it, and how it goes through this
+  program's own copies of textures.
 
 `crates/leonida-native-pc`: memory of a card that is full, and frames that stand still (`render/hair_pieces.rs`; `render/target_spares.rs`; `render/ahead.rs` `fades`; `render/dlss.rs` `asks_context`;
 `render/files_card.rs` `NewTextures::relieve`; `render/finished.rs` `missed`; `render/space.rs` `copy_from_card`; `render/textures.rs` `twins_memory`; `render/card.rs` `goes_first`)

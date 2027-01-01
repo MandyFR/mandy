@@ -436,6 +436,57 @@ static ON: [AtomicBool; COUNT] = [const { AtomicBool::new(false) }; COUNT];
 static CHANGED: [AtomicBool; COUNT] = [const { AtomicBool::new(false) }; COUNT];
 static AT: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 static FAILING: [AtomicBool; COUNT] = [const { AtomicBool::new(false) }; COUNT];
+/// Per toggle: the vehicle a vehicle option last changed.
+static TOUCHED: [Mutex<Option<[u64; 2]>>; COUNT] = [const { Mutex::new(None) }; COUNT];
+
+/// For a vehicle option that stays on the vehicle: its native, how many times it is given (once per side for the
+/// indicators) and the last argument that puts the vehicle back to normal.
+fn vehicle_normal(id: &str) -> Option<(u64, u64, u64)> {
+    Some(match id {
+        "vehicle.god" => (SET_ENTITY_INVINCIBLE, 1, 0),
+        "vehicle.invisible" => (SET_ENTITY_VISIBLE, 1, 1),
+        "vehicle.locked" => (SET_VEHICLE_DOORS_LOCKED, 1, 1),
+        "vehicle.no_gravity" => (SET_VEHICLE_GRAVITY, 1, 1),
+        "vehicle.boost" => (MODIFY_VEHICLE_TOP_SPEED, 1, float(0.0)),
+        "vehicle.tyres" => (SET_VEHICLE_TYRES_CAN_BURST, 1, 1),
+        "vehicle.lights" => (SET_VEHICLE_HAS_UNBREAKABLE_LIGHTS, 1, 0),
+        "vehicle.full_beam" => (SET_VEHICLE_FULLBEAM, 1, 0),
+        "vehicle.hazards" => (SET_VEHICLE_INDICATOR_LIGHTS, 2, 0),
+        _ => return None,
+    })
+}
+
+/// Puts the vehicle the option `i` changed back to normal when it goes off or the player is in another one, and
+/// remembers the one it is about to change. A vehicle that is gone is forgotten without a call.
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+unsafe fn let_go(game: &Game, i: usize, id: &str, on: bool) {
+    let Some((hash, times, normal)) = vehicle_normal(id) else { return };
+    // SAFETY: forwarded from this function's contract.
+    let now = unsafe { game.vehicle_ref() }.ok();
+    let mut touched = TOUCHED[i].lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(was) = *touched
+        && (!on || now.is_some_and(|car| car != was))
+    {
+        *touched = None;
+        // The current one is put back by the toggle itself as it goes off.
+        // SAFETY: as above.
+        if now != Some(was) && unsafe { super::peds::entity_of(game, was) } != 0 {
+            for n in 0..times {
+                let side = (times > 1).then_some(n);
+                let args: Vec<u64> = was.into_iter().chain(side).chain([normal]).collect();
+                // SAFETY: as above; the arguments the toggle's own setter gives this native.
+                if let Err(why) = unsafe { game.native(hash, &args) } {
+                    log(&format!("{id}: the vehicle before not put back: {why}"));
+                }
+            }
+        }
+    }
+    if on && now.is_some() {
+        *touched = now;
+    }
+}
 
 fn toggles() -> impl Iterator<Item = (usize, &'static Toggle)> {
     TOGGLES.iter().enumerate()
@@ -531,6 +582,8 @@ pub(super) unsafe fn keep_up(game: &Game, frame: u64) {
         }
         let on = ON[i].load(Ordering::Relaxed);
         AT[i].store(frame, Ordering::Relaxed);
+        // SAFETY: forwarded from this function's contract.
+        unsafe { let_go(game, i, t.id, on) };
         // SAFETY: forwarded from this function's contract.
         match unsafe { (t.set)(game, on) } {
             Ok(()) => {
@@ -1613,6 +1666,15 @@ mod tests {
                 "{} is not an action of the menu",
                 a.id
             );
+        }
+    }
+
+    #[test]
+    fn every_vehicle_option_that_stays_has_its_normal_state() {
+        for (_, t) in toggles().filter(|(_, t)| t.id.starts_with("vehicle.")) {
+            // These leave nothing on the vehicle.
+            let passing = ["vehicle.auto_repair", "vehicle.burnout", "vehicle.seatbelt", "vehicle.spawn_inside"];
+            assert_eq!(vehicle_normal(t.id).is_none(), passing.contains(&t.id), "{}", t.id);
         }
     }
 
