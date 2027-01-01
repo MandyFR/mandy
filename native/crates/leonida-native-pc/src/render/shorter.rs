@@ -191,9 +191,16 @@ impl Off {
     }
 }
 
+/// Whether it is known whose card draws ([`drawn_with`]).
+#[cfg(test)]
+pub(super) fn is_known() -> bool {
+    VENDOR.load(Relaxed) != 0
+}
+
 fn off() -> &'static Off {
     static OFF: OnceLock<Off> = OnceLock::new();
     OFF.get_or_init(|| {
+        debug_assert!(cfg!(test) || VENDOR.load(Relaxed) != 0, "asked before it is known whose card draws");
         let off = Off::read(std::env::var("LEONIDA_NATIVE_SHORTER").ok().as_deref(), VENDOR.load(Relaxed));
         if let Off::AllBut(on) = off {
             tracing::info!("PC renderer: {} programs of the game in a shorter form, those that are on with this kind of card (LEONIDA_NATIVE_SHORTER=0: none, =1: all there are)", on.len());
