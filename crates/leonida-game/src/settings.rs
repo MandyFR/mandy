@@ -794,6 +794,16 @@ pub const PS5_PRO: &[(&str, &str)] = &[
     ("async_compute_enabled", "on"),
 ];
 
+/// What a Radeon has in the place of [`PS5_PRO`]'s: three of them (RX 6800M, RX 6900 XT, RX 9070 XT) were lost in the programs of the sun's ray-traced
+/// shadows, all with this preset and none before 2.2.7 raised that line. To go once the cause is found and mended.
+pub const PS5_PRO_ON_RADEON: &[(&str, &str)] = &[("rt_directional_shadows", "low")];
+
+/// What the preset has for the option `key`, on a Radeon or on another card.
+pub fn of_ps5_pro(key: &str, radeon: bool) -> Option<&'static str> {
+    let of = |table: &[(&'static str, &'static str)]| table.iter().find(|(k, _)| *k == key).map(|(_, text)| *text);
+    of(PS5_PRO_ON_RADEON).filter(|_| radeon).or_else(|| of(PS5_PRO))
+}
+
 /// The options of [`PS5_PRO`] the title keeps in a settings file of its own
 /// (`storage\settings\settings.xml`, its switches and numbers, not its
 /// quality levels), where it may have saved the preset's value, with the
@@ -1943,6 +1953,15 @@ mod ps5_pro_tests {
         let s = SETTINGS.iter().find(|s| s.target == Target::PicturePreset).expect("the option");
         assert_eq!(s.key, PICTURE_PRESET);
         assert!(PS5_PRO.iter().all(|(k, _)| *k != PICTURE_PRESET));
+        for &(key, text) in PS5_PRO_ON_RADEON {
+            let def = SETTINGS.iter().find(|d| d.key == key).unwrap_or_else(|| panic!("{key} is no option"));
+            assert!(def.choices.iter().any(|c| c.text == text), "{key} is never {text}");
+            assert!(PS5_PRO_KEPT_BY_TITLE.iter().all(|(k, _)| *k != key), "{key} would stay behind in the title's file");
+            assert_eq!(of_ps5_pro(key, true), Some(text));
+            assert_ne!(of_ps5_pro(key, false), Some(text), "{key} has no need of a line here");
+        }
+        assert_eq!([true, false].map(|radeon| of_ps5_pro("mirror_quality", radeon)), [Some("high"); 2]);
+        assert_eq!(of_ps5_pro("no_option", true), None);
     }
 
     /// What the player picks for himself is the launcher's to write, and what
