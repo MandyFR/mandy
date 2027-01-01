@@ -718,7 +718,11 @@ mod tests {
         frames(&space, 3 * UNUSED);
         space.mapper.settle();
         frames(&space, LOOKED_AT);
-        assert!(space.lock().open.is_empty() && space.lock().closed.is_empty());
+        let none = {
+            let backing = space.lock();
+            backing.open.is_empty() && backing.closed.is_empty()
+        };
+        assert!(none);
         // (A driver may hold the pages for a moment longer than the heap over them is there.)
         let gone = (0..200).any(|n| {
             std::thread::sleep(std::time::Duration::from_millis(u64::from(n > 0) * 10));
