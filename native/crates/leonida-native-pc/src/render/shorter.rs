@@ -25,7 +25,8 @@
 //! as by the title's rule.
 //! The sun's shadow in the tiles that are lit in part (be6ce5d8), -77 %, is the title's arithmetic where the pack's own is not: beside a pack made without fast
 //! floats (`LEONIDA_NATIVE_FAST_FP=0`) every word is the same. Beside the usual one 1 to 3 % of the words end on other last bits, and up to 21 pixels of 131072
-//! differ by more than a step of a half float.
+//! differ by more than a step of a half float. Its form for what stands behind things that let coloured light through (922e1d0e), -74 to -78 %, is the same
+//! source with a switch, and of it all of this holds too (up to 32 pixels).
 //! So are the two halvings of the picture for the glow (84cab312, -16 %, and 93cbd0fb, -14 %), which have the colour and the weight of a sample side by side.
 //! The tiled lighting of most surfaces, with the sun and without it, and both with a layer that lets light through (1cd9bc63, 48e74d16; a9a0b814, 1702071f),
 //! is written to hold few values at a time and asks a lamp first whether it reaches the pixel: -51 to -54 % with 32 lamps to a tile, -56 % with 96, -38 to -46 %
@@ -62,6 +63,7 @@
 //!   from the first lane;
 //! * 3b471c12, 4e65e428, 565cc0b3, 68029c67, 84cab312, 8f9eb68d, 9146291b, 93cbd0fb and e6d8226a were never held against the pack's own off the game.
 //!
+//! Of 31 more of the game's programs the pack's code is, word for word, that of one of these, and so is what they bind: ours runs in their place too.
 //! `LEONIDA_NATIVE_SHORTER=0` turns them off, `=1` on, `=<hash>[,...]` all but those named.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};

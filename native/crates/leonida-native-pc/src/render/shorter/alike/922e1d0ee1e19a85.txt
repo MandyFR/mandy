@@ -1,0 +1,180 @@
+# A picture of 512 x 256, whose 512 tiles are all lit in part; every pixel another surface.
+# The pack's own is not the title's arithmetic to the last bit, and differs from ours in some words of every round. None does beside a pack
+# made with LEONIDA_NATIVE_FAST_FP=0 (LEONIDA_NATIVE_TEST_PACK).
+each
+rounds 8
+again 8
+dispatch 512 1 1
+# The list of the tiles, which begins at its third word.
+b135 = 0
+b135 @0 = 3
+size s4 256
+s4 u 0 0xffffffff
+s4 @6 = 0
+size u0 8192
+one u0
+exact u0
+u0 = 0
+u0 @0+1*512 bits 0 9 mod 32 1 0
+u0 @0+1*512 bits 9 8 div 32 1 0
+u0 @0+1*512 bits 17 15 one 0 4 2 0x1000 6 0x1004 6 4
+size u1 512 256
+u1 = 7.0
+size u2 512 256
+u2 = 7.0
+# The sun, the picture, the frame.
+t128 f -1 1
+t128 @68 one 0.48 -0.48 0.1
+t128 @69 one -0.8 -0.36
+t128 @70 one 0.36 -0.5
+t129 f 0 1
+t129 @2 = 0.1 0.001 1.0 0.0  0.0 0.0 0.56 0.0  0.0 0.0 -1.0
+t129 @17 = 512.0 256.0 0.001953125 0.00390625
+t130 u 0 100
+t130 @77 = 0.01
+t130 @331 one 0x3f800000 0
+t131 f 0 1
+t131 @145 = 0.9 0.05
+# The camera, the march.
+b128 f 0 1
+b128 @0 = 1.0 0.0 0.0 1.0  0.0 1.0 0.0 0.56  0.0 0.0 1.0 0.0  3.0 4.0 5.0 0.001  0.001 0.002
+b128 @22 f 0 0.2
+b128 @24 = 0.02 1.06 0.8 0.002  0.05 0.1 0.1
+b128 @38 = 0.9 0.05
+b128 @45 = 0.01 1.04
+b128 @60 = 1.1 0.1 1.05
+b128 @63 one 0 4 16 20 32 36 48 512 516 528 544 548
+b128 @64 = 2.0 40.0 1.2 0.1
+b128 @68 = 0.7 0.6
+b128 @70 one 0 2
+b128 @73 one 0 1
+b128 @74 one 0 1
+b128 @124 = 1.0 0.0 0.0 0.0  0.0 1.7857 0.0 0.0  0.0 0.0 -1.001 -1.0  0.0 0.0 -0.1 0.0
+# The cascades: 10, 25, 60 and 150 m.
+b129 f 0 1
+b129 @0 = 1.0 0.0 0.0 0.0  0.0 1.0 0.0 0.0  0.1 0.1 -1.0 0.01
+b129 @15 = 1
+b129 @19 = 0.02
+b129 @20 = 20.0 60.0 1.5 0.0  6.0 4.0 2.5 2.0  90.0 70.0 50.0 30.0
+b129 @34 one 0 1 1
+b129 @35 one 3.0 2.0
+b129 @36 = 0.1 0.1 0.01 0.0  0.04 0.04 0.008 0.0  0.0166 0.0166 0.006 0.0  0.00666 0.00666 0.004 0.0
+b129 @52 = 0.0 0.0 0.5 0.0  0.01 0.0 0.5 0.0  0.0 0.01 0.5 0.0  0.0 0.0 0.5 0.0
+b129 @68 f 0.0001 0.0004
+b129 @69 f 0.0001 0.0004
+b129 @70 f 0.0001 0.0004
+b129 @71 f 0.0001 0.0004
+b129 @72 f 0.0 0.001
+b129 @73 f 0.0 0.001
+b129 @74 f 0.0 0.001
+b129 @75 f 0.0 0.001
+b129 @76 f 0.0005 0.002
+b129 @77 f 0.0005 0.002
+b129 @78 f 0.0005 0.002
+b129 @79 f 0.0005 0.002
+b129 @84 = 512.0 512.0 0.001953125 0.001953125
+b129 @99 one 0 1
+b129 @113 one 0 1
+b129 @132 = 0.02 0.0 0.0 0.4  0.0 0.0 0.02 0.5  0.0 0.1 0.0 0.3
+b130 f 0 1
+b130 @90 = 0.0 0.0
+b130 @94 = 0.0 0.0
+b130 @98 = -1.001 -1.0
+b130 @102 = -0.1 0.0
+# The air, overlays, where the walk's depth is.
+b131 f 0 0.2
+b131 @463 one 1 9 41 57 0
+b131 @467 f 5 30
+b132 f 0 1
+b132 @15 = 3.0
+b132 @20 = 2.0 0.4 1.5
+b133 = 0
+b133 @134 = 601
+wrong b133 134 602
+b134 = -100.0 -100.0 200.0 200.0 -50.0 -50.0 60.0 60.0
+kind h601 2D
+one h601
+size h601 512 256
+h601 f 0.95 1.0
+h601 @0+7 f -1.0 -0.95
+kind h602 2D
+one h602
+size h602 512 256
+h602 f 0.2 0.9
+# Things and their frames.
+size s0 2097152
+s0 u 0 0xffffffff
+size s1 32768
+s1 f -1 1
+size s2 4096
+s2 u 0 0xffffffff
+size s3 786432
+s3 u 0 0xffffffff
+# The map of the four cascades, one below the other.
+size s5 512 2048
+one s5
+s5 one 0.42 0.45 0.48 0.49 0.5 0.505 0.52 0.55
+size s7 512 256
+one s7
+s7 u 0 0x3fff
+size s9 256 128
+one s9
+s9 f 1.5 12
+size s10 512 256
+one s10
+s10 f 0.95 0.999
+s10 @0+9 f -0.999 -0.95
+size s11 64 256
+s11 f 0.45 0.52
+s12 f 0 1
+size s12 64 64 2
+size s13 512 256
+one s13
+s13 one 0.95 0.95 0.95 0.99
+size s14 64 64
+s14 f 0 1
+size s15 64 64
+s15 f 0 4
+size s16 64 64
+s16 f 0 1
+size s17 64 64
+mips s17 2
+s17 f 0 1
+size s18 64 64
+s18 f 0 1
+size s19 512 256
+one s19
+s19 one 0 0 0.5 1.0
+size s20 16384
+s20 u 0 0xffffffff
+size s21 64 64
+s21 f 0 1
+size s22 512 256
+s22 u 0 255
+size s23 512 256
+s23 f 0 1
+s23 @3+4 f 0 0.1255
+size s8 512 2048
+s8 f 0 1
+size s6 512 2048
+one s6
+s6 f 0.3 0.7
+size s24 512 256
+s24 f 0 1
+s24 @3+4 one 0 0.03 0.5 1.0
+size s25 512 256
+s25 f 0 1
+size s26 512 256
+s26 f 0 1
+size s27 512 256
+s27 f 0 1
+s27 @0+4 one 0 1.0 1.0 0.5
+size s28 512 256
+s28 f 0 1
+s28 @2+4 one 0 0.3 1.0 0.01
+s28 @3+4 one 0 1.0
+size s29 32 16
+one s29
+s29 one 0 0x40 0xff
+edges s10 h601 s26 s5
+whole u0
