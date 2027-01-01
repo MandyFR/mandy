@@ -405,6 +405,20 @@ enum Keep {
     File(FileTexture),
 }
 
+/// Beside a texture's address in [`Views::stands_in`] (an interface lies on 8 bytes at least): the slot was seen to keep that very texture. Whoever writes
+/// the slot's view writes the address without it, and whoever changes what the slot keeps takes it away under the lock it is set under.
+/// (Origin: `native/NOTICE.md`.)
+const SEEN_KEPT: usize = 1;
+/// `0`: every slot that shows a texture is looked at in each round.
+const LOOK_ONCE: &str = "LEONIDA_NATIVE_RENDER_LOOK_ONCE";
+
+/// Whether a slot where this stands has to be looked at: it shows a texture, and its view or what it keeps has changed since it was found right.
+#[inline]
+fn unsure(stands: usize) -> bool {
+    // (Not two branches: slots with a texture and without lie side by side in no order.)
+    (stands != 0) & (stands & SEEN_KEPT == 0)
+}
+
 /// How long work that is done only once waits for a texture whose bytes are on their way ([`Views::bring`]).
 const BRING: Duration = Duration::from_millis(if cfg!(test) { 2_000 } else { 50 });
 /// And how long for one the title writes again and again (a film's picture, its own small map of depths): the slot shows the one before, which
@@ -553,8 +567,10 @@ pub(crate) struct Views {
     pub(crate) tables: Arc<Mapped>,
     /// What each slot is asked for with every view of every draw.
     slots: Arc<[Slot]>,
-    /// The texture whose view stands in a persistent slot, by its interface's address (0: none), whether the slot keeps it or not.
+    /// The texture whose view stands in a persistent slot, by its interface's address (0: none), whether the slot keeps it or not ([`SEEN_KEPT`]).
     stands_in: Box<[AtomicUsize]>,
+    /// A slot found to keep what it shows is not looked at again until one of the two changes.
+    look_once: bool,
     /// The format (upper 16 bits) and dimension (lower 16 bits) of each persistent texture UAV.
     /// Allocated only for the empty UAV experiment.
     texture_uavs: Box<[AtomicU32]>,
@@ -650,6 +666,7 @@ impl Views {
             places: Places::new(TITLE, slots.clone()),
             slots,
             stands_in: (0..TITLE).map(|_| AtomicUsize::new(0)).collect(),
+            look_once: !std::env::var(LOOK_ONCE).is_ok_and(|v| v.trim() == "0"),
             texture_uavs: (0..tracked_uavs).map(|_| AtomicU32::new(0)).collect(),
             vacant: Mutex::default(),
             seconds: Mutex::default(),
@@ -1162,6 +1179,12 @@ impl Views {
         let mut shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
         let turn = self.turns.get(slot as usize).map_or(0, |t| t.fetch_add(1, Relaxed) + 1);
         self.slots[slot as usize].waits.store(0, Release);
+        // (It is set under this lock only.)
+        if let Some(stands) = self.stands_in.get(slot as usize)
+            && stands.load(Relaxed) & SEEN_KEPT != 0
+        {
+            stands.fetch_and(!SEEN_KEPT, Release);
+        }
         let before = match keep {
             Some(k) => shard.insert(slot, k),
             None => shard.remove(&slot),
@@ -1275,12 +1298,32 @@ impl Views {
 
     /// Whether `kept`, which is the slot's shard, has what the slot shows.
     fn keeps_shown(&self, slot: u32, kept: &Map<u32, Keep>) -> bool {
-        let is = |r: &ID3D12Resource| r.as_raw() as usize == self.stands_in[slot as usize].load(Acquire);
+        let is = |r: &ID3D12Resource| r.as_raw() as usize == self.stands_in[slot as usize].load(Acquire) & !SEEN_KEPT;
         match kept.get(&slot) {
             Some(Keep::Ours(t)) => is(&t.resource) || t.twins().is_some_and(|t| t.of.iter().flatten().any(is)),
             Some(Keep::File(t)) => is(t.resource()),
             None => false,
         }
+    }
+
+    /// The same, and if what the slot shows is the texture it keeps itself, that is noted beside the address ([`SEEN_KEPT`]). (What is beside a texture,
+    /// its twins, comes and goes while the slot keeps the texture: that is looked at every time.)
+    fn found_kept(&self, slot: u32, kept: &Map<u32, Keep>) -> bool {
+        let stands = &self.stands_in[slot as usize];
+        let stood = stands.load(Acquire);
+        let itself = match kept.get(&slot) {
+            Some(Keep::Ours(t)) => t.resource.as_raw() as usize,
+            Some(Keep::File(t)) => t.resource().as_raw() as usize,
+            None => 0,
+        };
+        if stood == 0 || itself != stood & !SEEN_KEPT {
+            return stood == 0 || self.keeps_shown(slot, kept);
+        }
+        if self.look_once {
+            // (Not if somebody has just written another view: that one is looked at in the next round.)
+            let _ = stands.compare_exchange(stood, stood | SEEN_KEPT, Release, Relaxed);
+        }
+        true
     }
 
     /// Those of `slots` that show a texture they do not keep alive, by shards: each is locked once for all of its slots, not once for every slot.
@@ -1289,9 +1332,9 @@ impl Views {
         let mut stale = Vec::new();
         for first in slots.start..slots.end.min(slots.start + SHARDS as u32) {
             let mut kept = None;
-            for slot in (first..slots.end).step_by(SHARDS).filter(|&slot| self.stands_in[slot as usize].load(Acquire) != 0) {
+            for slot in (first..slots.end).step_by(SHARDS).filter(|&slot| unsure(self.stands_in[slot as usize].load(Acquire))) {
                 let kept = kept.get_or_insert_with(|| self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner()));
-                if !self.keeps_shown(slot, kept) {
+                if !self.found_kept(slot, kept) {
                     stale.push(slot);
                 }
             }
@@ -2818,6 +2861,33 @@ mod tests {
         assert_eq!(found, all.clone().filter(|&slot| slot < 1399 && v.is_stale(slot)).collect::<Vec<_>>());
         assert_eq!(found, [1003, 1006, 1063, 1003 + 3 * SHARDS as u32]);
         assert_eq!((v.stale_of(1399..1400), v.stale_of(5..5)), (vec![1399], vec![]));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// A slot that was found right is looked at again when its view or what it keeps has changed, and not before.
+    #[test]
+    fn a_slot_is_looked_at_again_when_something_of_it_has_changed() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+        let v = Views::new(&gpu.device, space, textures, tables, Files::new(&gpu.device).expect("the books")).expect("views");
+        let shape = [3, 0, 0, 0, 64, 0, 64, 1 | 1 << 16, 28, 1, 0, 0, 1, 0];
+        let texture = v.textures.of(0x9100, &shape).expect("a texture");
+        let seen = |slot: u32| v.stands_in[slot as usize].load(Acquire) & SEEN_KEPT != 0;
+        v.own(1000, 0x9100, &shape, None, false);
+        assert!(!seen(1000) && v.stale_of(1000..1001).is_empty());
+        assert!(seen(1000) && !v.is_stale(1000) && v.shows_texture(1000) && v.texture_shown(1000).is_some());
+        // Its view is written anew, and then it is right again.
+        v.texture(1000, &texture.resource, None, false, To::Now);
+        assert!(!seen(1000) && v.stale_of(1000..1001).is_empty() && seen(1000));
+        // It keeps nothing any more.
+        v.turn(1000, None);
+        assert!(!seen(1000) && v.is_stale(1000));
+        assert_eq!((v.stale_of(1000..1001), seen(1000)), (vec![1000], false));
+        // It shows nothing.
+        v.null(1000, 4);
+        assert!(v.stale_of(1000..1001).is_empty() && !seen(1000));
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 

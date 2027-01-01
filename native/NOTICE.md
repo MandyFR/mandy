@@ -23,6 +23,11 @@ first one of this folder.
   (`9fa07076`), with later adjustments by **recompdev** (`6c821b9a`).
 - **Vodka** by skuza (`github.com/skuza-oss/vodka`, GPL-3.0-or-later): its `ff08ad6` and `e9debac` (vodka#4069, reported in vodka#4921) are the source of the
   raw mouse input looked at once a second and taken back from an overlay (`leonida-native-input` `mouselook.rs`, `keep_raw_mouse`), by way of the classic engine's.
+
+- **The engine's shared tables of views filled as a whole** (`render/ready_tables.rs`, with its tests): recompdev's **Tequila** (`2e7bb2b6`, GPL-3.0-or-later), after
+  `fill/descriptors` of **EngineHook** (`dfd0ad8`, GPL-3.0-or-later; `descriptors/walk.rs`, `fill_shared` and `FillBatch::submit_shared`).
+- **A slot that was found to keep the texture it shows is not looked at again until something of it changes** (`render/views.rs`, `SEEN_KEPT`): recompdev's
+  **Tequila** (`149c990d`, GPL-3.0-or-later). Its counts for each thread and its shorter ways for constants and tables are not taken.
 - **Darner**, what its `native/`, `crates/darner-pack`, `crates/darner-shader` and `shaders/replace` had new up to commit
   `0efee44de` (26 December 2026), without TrueKeys, its F1 menu and its own frame generation by XeSS. What those files say of their origins:
 
