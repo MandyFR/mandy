@@ -194,7 +194,7 @@ fn begin(exe: &Path, only_prepares: bool) -> Said<u8> {
     if !has_pack {
         let since = earlier(&at.made, build.as_str(), &card.kind, &without);
         if has_pipelines {
-            left.behind = if since.is_some() { Behind::OfTheOthers } else { Behind::Nothing };
+            left.behind = Behind::of(&at.made, &made_for, since);
         }
         make_pack(&parts.maker, game, &at.made, [&card.kind, &off, &made_for], since, &times, &mut left)?;
     }
@@ -339,6 +339,19 @@ enum Behind {
     OfTheOthers,
     /// None: the pack had come to harm and is made again as it was.
     Nothing,
+}
+
+impl Behind {
+    /// Where pipelines are there, by why the pack is made: `since` as [`earlier`] says it. One of this very name came to harm. One for another card or another version
+    /// of the game is another pack: its pipelines are of no use to this one.
+    fn of(made: &Path, made_for: &str, since: Option<u32>) -> Behind {
+        let is_noted = || std::fs::read_to_string(note(made)).is_ok_and(|n| n.strip_prefix(made_for).is_some_and(|bytes| bytes.starts_with(' ')));
+        match since {
+            Some(_) => Behind::OfTheOthers,
+            None if is_noted() => Behind::Nothing,
+            None => Behind::All,
+        }
+    }
 }
 
 /// The time left of both steps that take minutes, the programs and behind them the pipelines. Said from a PC's first start on: how fast it makes the programs is
@@ -983,6 +996,21 @@ mod tests {
         // The time of a list that was there already, 52 s, is not believed.
         let all = of(Behind::All, 52.0, "@progress shaders 66 26422 0 66.0 26422.0 0");
         assert!(all > 1400.0, "{all}");
+    }
+
+    /// The pipelines that are there say nothing for a pack of another card or another version of the game: all of its own are to come, and their time is said.
+    #[test]
+    fn what_comes_behind_a_pack_goes_by_why_it_is_made() {
+        let at = Scratch::new("behind");
+        let (ours, others) = (made_for("game", "nvidia-32", PACK_IS, ""), [made_for("game", "nvidia-32-without-rays", PACK_IS, ""), made_for("another", "nvidia-32", PACK_IS, "")]);
+        let of = |since| Behind::of(&at.0, &ours, since);
+        assert_eq!(of(None), Behind::All, "nothing says what was there");
+        std::fs::write(note(&at.0), format!("{ours} 1000")).unwrap();
+        assert_eq!([of(None), of(Some(1))], [Behind::Nothing, Behind::OfTheOthers]);
+        for other in others {
+            std::fs::write(note(&at.0), format!("{other} 1000")).unwrap();
+            assert_eq!(of(None), Behind::All, "{other}");
+        }
     }
 
     /// A turn that died, and another that goes on: what the first had made counts, and the time does not begin anew.
