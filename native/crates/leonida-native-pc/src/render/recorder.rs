@@ -476,7 +476,13 @@ impl Renderer {
         if let Some(c) = n.get_mut(why) {
             *c += 1;
         } else if n.len() < 200 {
-            tracing::warn!(why, "PC renderer: something is not drawn as the engine wants it (counted from here on)");
+            // (What is refused on a card that is gone is refused for that: no reason for the loss, though it is said before the loss is.)
+            // SAFETY: a plain question to a device that lives.
+            if unsafe { self.device.GetDeviceRemovedReason() }.is_ok() {
+                tracing::warn!(why, "PC renderer: something is not drawn as the engine wants it (counted from here on)");
+            } else {
+                tracing::warn!(why, "PC renderer: something is not drawn as the engine wants it; the card was gone before that");
+            }
             n.insert(why.to_owned(), 1);
         }
     }
