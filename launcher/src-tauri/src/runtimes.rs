@@ -318,6 +318,35 @@ const PACKAGES: &[Package] = &[
         signer: Some("Intel Corporation"),
     },
     Package {
+        id: crate::card_textures::PACKAGE,
+        title: "Microsoft DirectStorage 1.4.0",
+        detail: "Microsoft's DirectStorage (dstorage.dll, dstoragecore.dll), from its NuGet package: the card then unpacks the textures the native engine kept. Downloaded only when those are turned on; under Microsoft's licence (LICENSE.txt).",
+        folder: "dstorage",
+        source: Source::Archive {
+            url: "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.directstorage/1.4.0/microsoft.direct3d.directstorage.1.4.0.nupkg",
+            pin: Some("0838e7f71b14acfbd1ac7ecc5e943f6c95e4f4e679e8a67f8ff6e7c102414321"),
+            size: Some(4_521_454),
+        },
+        members: &[
+            Member::new(
+                "dstorage.dll",
+                "native/bin/x64/dstorage.dll",
+                "7f8d110fff4aaba15ba50135daf0584faa098942dc24f5853abfc66bd617e19d",
+            )
+            .sized(207_128),
+            Member::new(
+                "dstoragecore.dll",
+                "native/bin/x64/dstoragecore.dll",
+                "7a5d3c9b5dee9ac9ac10af6761f5bb46b498f57c45b87bfa50aaf95210490cd8",
+            )
+            .sized(2_842_952),
+            Member::new("LICENSE.txt", "LICENSE.txt", "bb689acff3c600d66216dab91dfcec34016cb0b7dffd7a19bd8b761df7932803"),
+        ],
+        on_request: true,
+        license: Some("dstorage-license"),
+        signer: Some("Microsoft Corporation"),
+    },
+    Package {
         id: "dlss-nr",
         title: "NVIDIA DLSS 5 Neural Rendering",
         detail: "NVIDIA's nvngx_dlssnr.dll for DLSS 5 (Neural Rendering) on GeForce RTX 50, taken from NVIDIA's RTX Remix 1.6.1 release (188 MB download, 254 MB kept) and not redistributed by the launcher. Downloaded only on request.",
@@ -1099,7 +1128,7 @@ mod tests {
 
     /// The packages installed only on request: Intel's XeSS (XeFG, and its upscaler), NVIDIA's DLSS 5 (Neural
     /// Rendering), its compatibility build and Reflex 2 Frame Warp.
-    const ON_REQUEST: [&str; 6] = ["fsr-rr", "xess", XESS_UPSCALER, "dlss-nr", "dlss-nr-compat", "dlss-latewarp"];
+    const ON_REQUEST: [&str; 7] = ["fsr-rr", "xess", XESS_UPSCALER, crate::card_textures::PACKAGE, "dlss-nr", "dlss-nr-compat", "dlss-latewarp"];
 
     fn write_member(dir: &Path, name: &str, body: &[u8]) {
         fs::create_dir_all(dir).unwrap();
@@ -1469,9 +1498,9 @@ mod tests {
         assert_eq!(member.size, Some(266_424_944));
         // The pinned archive and DLL pass the usual limits.
         assert!(RTX_REMIX_SIZE > MAX_DOWNLOAD && DLSS_NR_SIZE > MAX_MEMBER);
-        // Only the packages of a lone DLL (NVIDIA's DLSS 5, Frame Warp and Ray Reconstruction, Intel's upscaler, AMD's
-        // denoiser) need a signer.
-        for package in PACKAGES.iter().filter(|p| !matches!(p.id, "dlss-nr" | "dlss-latewarp" | "dlss-rr" | "fsr-rr" | XESS_UPSCALER)) {
+        // Only the packages that are libraries alone (NVIDIA's DLSS 5, Frame Warp and Ray Reconstruction, Intel's upscaler,
+        // AMD's denoiser, Microsoft's DirectStorage) need a signer.
+        for package in PACKAGES.iter().filter(|p| !matches!(p.id, "dlss-nr" | "dlss-latewarp" | "dlss-rr" | "fsr-rr" | "dstorage" | XESS_UPSCALER)) {
             assert_eq!(package.signer, None, "{}", package.id);
         }
     }
