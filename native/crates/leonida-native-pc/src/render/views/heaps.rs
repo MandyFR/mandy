@@ -1,0 +1,680 @@
+//! The heaps of views that programs see (`docs/PC_RENDER.md`, "Views that stand still").
+//!
+//! Direct3D does not let a view be written over while a list that may read it is being recorded or is on the card. A texture of the files comes
+//! whenever it comes, though, and its slot is read in every frame. So there are [`HEAPS`] heaps with the same slots, and lists get one of them: the
+//! present one. What comes is written where views are copied from (the plain heap) and only marked here. At the end of a frame a heap that no list has
+//! any more is brought up to date and becomes the present one ([`Views::turn_heaps`]). Until then a draw that names such a view itself is given a copy in the
+//! ring of its list's heap ([`Views::copy_of`]).
+//!
+//! What the engine writes goes into the present heap at once: it writes a place when nobody reads what was there, and a draw of the same frame wants
+//! it. A list that is still recorded may have an older heap, which gets it too. The others are marked.
+use std::sync::RwLock;
+use std::sync::RwLockReadGuard;
+use std::sync::atomic::fence;
+
+use super::super::ends::LONGEST;
+use super::*;
+
+/// The present one, and two for the frames the card may be behind: with two in all every other frame would find none free, and one list that stays
+/// open while a loading screen goes by would hold up all that comes.
+const HEAPS: usize = 3;
+/// So few slots are copied while nobody else may write one.
+const FEW: u32 = 64;
+
+/// `LEONIDA_NATIVE_RENDER_VIEWS_AT_ONCE=1`: one heap, and what comes is written over what is there at once, as it was.
+fn at_once() -> bool {
+    static IS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| leonida_native_core::switch::on("LEONIDA_NATIVE_RENDER_VIEWS_AT_ONCE"));
+    *IS
+}
+
+/// Where a view is written. (Beside the plain heap, but for the last two.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum To {
+    /// A lasting slot: the present heap and whichever is still recorded with. One of the ring: its block's heap.
+    Now,
+    /// A lasting slot: heaps nobody has yet. Lists go on reading what was there.
+    Behind,
+    /// A slot of the ring: its block's heap alone, and the plain heap alone.
+    Seen,
+    Plain,
+}
+
+/// One of the heaps.
+pub(in crate::render) struct Visible {
+    pub(super) heap: Heap,
+    index: usize,
+    /// How many were the present one before it was that last.
+    serial: AtomicU64,
+    /// Lists that have it, until their queue is through with them; and those of them that are still recorded.
+    held: AtomicU64,
+    open: AtomicU64,
+    /// The lasting slots that show something else here than in the plain heap, a bit for each.
+    behind: Box<[AtomicU64]>,
+    /// When it was the present one last (microseconds since the heaps were made).
+    left: AtomicU64,
+}
+
+impl Visible {
+    #[inline]
+    pub(in crate::render) fn card(&self, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+        self.heap.card(slot)
+    }
+
+    /// Whether something came for a lasting slot that lists with this heap do not find there.
+    #[inline]
+    pub(in crate::render) fn is_behind(&self, slot: u32) -> bool {
+        self.behind[slot as usize / 64].load(Relaxed) >> (slot % 64) & 1 != 0
+    }
+}
+
+/// A list's hold on its heap: from its beginning until its queue is through with it, or it is let go of unsent.
+pub(in crate::render) struct Bound {
+    heap: Arc<Visible>,
+    /// Another number for every heap that was ever the present one.
+    pub(in crate::render) serial: u64,
+    recorded: bool,
+}
+
+impl Bound {
+    /// Nothing more is recorded into the list.
+    pub(in crate::render) fn is_recorded(&mut self) {
+        if !std::mem::replace(&mut self.recorded, true) {
+            self.heap.open.fetch_sub(1, Release);
+        }
+    }
+
+    pub(in crate::render) fn heap(&self) -> &Arc<Visible> {
+        &self.heap
+    }
+}
+
+impl Drop for Bound {
+    fn drop(&mut self) {
+        self.is_recorded();
+        self.heap.held.fetch_sub(1, Release);
+    }
+}
+
+/// Since when no heap was free, and how many frames asked.
+#[derive(Default)]
+struct Waits(Option<(Instant, u64)>);
+
+/// See the module.
+pub(super) struct Heaps {
+    all: Box<[Arc<Visible>]>,
+    /// The present one's place among them. Whoever writes a lasting view has this to read, for that one view; it is changed when a heap is up to date.
+    present: RwLock<usize>,
+    /// Something came that the present one does not show.
+    wanted: AtomicBool,
+    /// How many writes behind the lists' backs began (the upper half) and how many of them are done.
+    coming: AtomicU64,
+    /// The heap of each block of the ring.
+    owners: Box<[AtomicU8]>,
+    at_once: bool,
+    began: Instant,
+    waits: Mutex<Waits>,
+    turns: AtomicU64,
+    put_off: AtomicU64,
+    most_put_off: AtomicU64,
+    longest: AtomicU64,
+    /// Slots that were copied to bring heaps up to date, in how many calls, the most at once; and the microseconds all of that took, and the longest.
+    copied: AtomicU64,
+    calls: AtomicU64,
+    most: AtomicU64,
+    took: AtomicU64,
+    took_most: AtomicU64,
+}
+
+impl Heaps {
+    pub(super) fn new(device: &ID3D12Device) -> Result<Heaps, String> {
+        Heaps::of(device, at_once())
+    }
+
+    fn of(device: &ID3D12Device, at_once: bool) -> Result<Heaps, String> {
+        let one = |index| -> Result<_, String> {
+            Ok(Arc::new(Visible {
+                heap: Heap::new(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, SLOTS, true)?,
+                index,
+                serial: AtomicU64::new(0),
+                held: AtomicU64::new(0),
+                open: AtomicU64::new(0),
+                behind: (0..TITLE.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+                left: AtomicU64::new(0),
+            }))
+        };
+        if at_once {
+            tracing::info!("PC renderer: LEONIDA_NATIVE_RENDER_VIEWS_AT_ONCE=1: one heap of views, written over as textures come");
+        }
+        Ok(Heaps {
+            all: (0..if at_once { 1 } else { HEAPS }).map(one).collect::<Result<_, _>>()?,
+            present: RwLock::new(0),
+            wanted: AtomicBool::new(false),
+            coming: AtomicU64::new(0),
+            owners: (0..BLOCKS).map(|_| AtomicU8::new(0)).collect(),
+            at_once,
+            began: Instant::now(),
+            waits: Mutex::default(),
+            turns: AtomicU64::new(0),
+            put_off: AtomicU64::new(0),
+            most_put_off: AtomicU64::new(0),
+            longest: AtomicU64::new(0),
+            copied: AtomicU64::new(0),
+            calls: AtomicU64::new(0),
+            most: AtomicU64::new(0),
+            took: AtomicU64::new(0),
+            took_most: AtomicU64::new(0),
+        })
+    }
+
+    pub(super) fn all(&self) -> &[Arc<Visible>] {
+        &self.all
+    }
+
+    pub(super) fn are_at_once(&self) -> bool {
+        self.at_once
+    }
+
+    fn present(&self) -> RwLockReadGuard<'_, usize> {
+        self.present.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn present_one(&self) -> Arc<Visible> {
+        self.all[*self.present()].clone()
+    }
+
+    /// From which heap on (by [`Bound::serial`]) lists do not find any more what was just written over.
+    pub(super) fn gone_from(&self, to: To) -> u64 {
+        self.all[*self.present()].serial.load(Relaxed) + u64::from(to == To::Behind && !self.at_once)
+    }
+
+    /// The oldest heap a list has or may get. (One whose list does not end counts no longer than [`super::super::ends`] waits for such a list: it is never written
+    /// then, but what it shows goes, like all else that list may read.)
+    pub(super) fn oldest(&self) -> u64 {
+        let present = self.present();
+        let long_ago = (self.began.elapsed().saturating_sub(LONGEST)).as_micros() as u64;
+        let used = |v: &&Arc<Visible>| v.index == *present || v.held.load(Acquire) != 0 && v.left.load(Relaxed) >= long_ago;
+        self.all.iter().filter(used).map(|v| v.serial.load(Relaxed)).min().unwrap_or(0)
+    }
+
+    pub(super) fn line(&self) -> String {
+        let n = |v: &AtomicU64| v.load(Relaxed);
+        if self.at_once {
+            return "; one heap of views, written over at once".into();
+        }
+        format!(
+            "; {} heaps of views, changed {} times ({} slots copied for that in {} calls, at most {} at once; {:.1} ms in all, the longest {:.2}), put off {} times because lists had the others \
+             (at most {} frames in a row, {} ms)",
+            self.all.len(),
+            n(&self.turns),
+            n(&self.copied),
+            n(&self.calls),
+            n(&self.most),
+            n(&self.took) as f64 / 1000.0,
+            n(&self.took_most) as f64 / 1000.0,
+            n(&self.put_off),
+            n(&self.most_put_off),
+            n(&self.longest) / 1000,
+        )
+    }
+}
+
+impl Views {
+    /// The heap of a list that begins now, which is the list's until [`Bound`] is dropped. (The list is among those that were begun by then:
+    /// [`super::super::recorder::Lists::still`] lets none begin.)
+    pub(in crate::render) fn bind(&self, list: &ID3D12GraphicsCommandList7) -> Bound {
+        let bound = {
+            // (No heap is changed meanwhile: what is free stays so, and what is not is seen to be.)
+            let present = self.heaps.present();
+            let heap = self.heaps.all[*present].clone();
+            heap.held.fetch_add(1, Relaxed);
+            heap.open.fetch_add(1, Relaxed);
+            Bound { serial: heap.serial.load(Relaxed), heap, recorded: false }
+        };
+        self.set_heaps(list, &bound.heap);
+        bound
+    }
+
+    /// The heaps every list of ours has: again, where somebody else may have set his.
+    pub(in crate::render) fn set_heaps(&self, list: &ID3D12GraphicsCommandList7, heap: &Visible) {
+        // SAFETY: an open list; whoever records it holds the one heap ([`Bound`]), and the other stays as long as we do.
+        unsafe { list.SetDescriptorHeaps(&[Some(heap.heap.heap.clone()), Some(self.samplers.heap.clone())]) };
+    }
+
+    /// A block of the ring for lists with this heap ([`Blocks::free`]).
+    pub(in crate::render) fn block(&self, heap: &Visible, through: &dyn Fn(Instant) -> bool) -> Option<u64> {
+        let block = self.blocks.free(through)?;
+        self.heaps.owners[block as usize].store(heap.index as u8, Relaxed);
+        Some(block)
+    }
+
+    /// A block that is never any list's, for one recorder: where it writes views for a call that is left out.
+    pub(in crate::render) fn spare(&self) -> u64 {
+        BLOCKS - SPARES + self.spares.fetch_add(1, Relaxed) % SPARES
+    }
+
+    /// The heap a slot of the ring is in.
+    #[inline]
+    pub(super) fn ring_heap(&self, slot: u32) -> &Heap {
+        &self.heaps.all[usize::from(self.heaps.owners[((slot - RING) / BLOCK) as usize].load(Relaxed))].heap
+    }
+
+    /// Has a view written by `create`. (Whoever writes a lasting slot has [`Places::making`] of it.)
+    #[inline]
+    pub(super) fn put(&self, slot: u32, to: To, create: impl Fn(D3D12_CPU_DESCRIPTOR_HANDLE)) {
+        if slot >= RING {
+            if to != To::Plain {
+                create(self.ring_heap(slot).at(slot));
+            }
+            if to != To::Seen {
+                create(self.plain.at(slot));
+            }
+            return;
+        }
+        debug_assert!(slot < TITLE, "slot {slot} is the same in all heaps, from the start");
+        let h = &self.heaps;
+        let behind = to == To::Behind && !h.at_once;
+        if behind {
+            h.coming.fetch_add(1 << 32, AcqRel);
+        }
+        {
+            let present = h.present();
+            create(self.plain.at(slot));
+            let (word, bit) = (slot as usize / 64, 1u64 << (slot % 64));
+            for v in &h.all {
+                if !behind && (v.index == *present || v.open.load(Acquire) != 0) {
+                    self.copy_into(&v.heap, slot, slot, 1);
+                    if v.behind[word].load(Relaxed) & bit != 0 {
+                        v.behind[word].fetch_and(!bit, AcqRel);
+                    }
+                } else {
+                    // (Always, though it may be marked: who brings that heap up to date may have taken the mark just now, with the view from before.)
+                    v.behind[word].fetch_or(bit, AcqRel);
+                }
+            }
+            if behind {
+                h.wanted.store(true, Relaxed);
+            }
+        }
+        if behind {
+            h.coming.fetch_add(1, AcqRel);
+        }
+    }
+
+    #[inline]
+    pub(super) fn copy_into(&self, heap: &Heap, to: u32, from: u32, count: u32) {
+        // SAFETY: slots of our own heaps, the source the plain one.
+        unsafe { self.device.CopyDescriptorsSimple(count, heap.at(to), self.plain.at(from), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+    }
+
+    /// How far the writes behind the lists' backs are, for [`Self::came_meanwhile`].
+    #[inline]
+    pub(super) fn coming_now(&self) -> u64 {
+        self.heaps.coming.load(Acquire)
+    }
+
+    /// Whether a view may have been written behind the lists' backs since [`Self::coming_now`] said `then`: what was copied meanwhile may be half of it.
+    #[inline]
+    pub(super) fn came_meanwhile(&self, then: u64) -> bool {
+        fence(Acquire);
+        (then >> 32) as u32 != then as u32 || self.heaps.coming.load(Relaxed) != then
+    }
+
+    /// Copies what lasting slot `slot` shows by now to `to`, a slot of the ring of `heap`, whose own does not have it yet: its turn ([`Self::turn_of`]). `None`: it has.
+    pub(in crate::render) fn copy_of(&self, to: u32, slot: u32, heap: &Visible) -> Option<u64> {
+        let _making = self.places.making(slot);
+        if !heap.is_behind(slot) {
+            return None;
+        }
+        self.copy_into(&heap.heap, to, slot, 1);
+        // (Runs are copied from the plain heap.)
+        self.copy_into(&self.plain, to, slot, 1);
+        let s = &self.slots[slot as usize];
+        self.says(to, s.va.load(Relaxed), 0, 4 * u32::from(s.shift.load(Relaxed)), s.stride.load(Relaxed));
+        Some(self.turn_of(slot))
+    }
+
+    /// The engine ended a frame: if something came that lists do not find in the present heap, the next ones get one that nobody has, with all of it. If lists have
+    /// all the others, they go on with this one, and nothing waits.
+    pub(crate) fn turn_heaps(&self) {
+        let h = &self.heaps;
+        if !h.wanted.load(Relaxed) {
+            return;
+        }
+        let mut waits = h.waits.lock().unwrap_or_else(|e| e.into_inner());
+        let (present, count) = (*h.present(), h.all.len());
+        // (The oldest first. Nobody gets one that is not the present one, so one that is free stays so.)
+        let Some(free) = (1..count).map(|n| &h.all[(present + n) % count]).find(|v| v.held.load(Acquire) == 0) else {
+            let (since, frames) = waits.0.get_or_insert((Instant::now(), 0));
+            *frames += 1;
+            h.put_off.fetch_add(1, Relaxed);
+            h.most_put_off.fetch_max(*frames, Relaxed);
+            h.longest.fetch_max(since.elapsed().as_micros() as u64, Relaxed);
+            return;
+        };
+        if let Some((since, _)) = waits.0.take() {
+            h.longest.fetch_max(since.elapsed().as_micros() as u64, Relaxed);
+        }
+        self.becomes_present(free, false);
+    }
+
+    /// The present heap shows what came at once: only while no list has one. `false`: one has.
+    pub(super) fn bring_up_to_date(&self) -> bool {
+        let h = &self.heaps;
+        let _turning = h.waits.lock().unwrap_or_else(|e| e.into_inner());
+        if h.all.iter().any(|v| v.held.load(Acquire) != 0) {
+            return false;
+        }
+        self.becomes_present(&h.present_one(), true);
+        true
+    }
+
+    /// `alone`: it is the present one already, so nobody may write or get it meanwhile.
+    fn becomes_present(&self, to: &Visible, alone: bool) {
+        let h = &self.heaps;
+        let began = Instant::now();
+        let mut copied = 0;
+        // Nearly all of it while others go on: lists begin, and views are written. What is written meanwhile is marked behind that, and copied again.
+        for _ in 0..if alone { 0 } else { 4 } {
+            let now = self.catch_up(to);
+            copied += now;
+            if now < FEW {
+                break;
+            }
+        }
+        {
+            let mut present = h.present.write().unwrap_or_else(|e| e.into_inner());
+            copied += self.catch_up(to);
+            let before = &h.all[*present];
+            before.left.store(h.began.elapsed().as_micros() as u64, Relaxed);
+            to.serial.store(before.serial.load(Relaxed) + 1, Relaxed);
+            *present = to.index;
+            h.wanted.store(false, Relaxed);
+        }
+        let took = began.elapsed().as_micros() as u64;
+        h.turns.fetch_add(1, Relaxed);
+        h.copied.fetch_add(copied.into(), Relaxed);
+        h.most.fetch_max(copied.into(), Relaxed);
+        h.took.fetch_add(took, Relaxed);
+        h.took_most.fetch_max(took, Relaxed);
+    }
+
+    /// Copies what is marked into a heap, neighbours in one call: how many slots.
+    fn catch_up(&self, to: &Visible) -> u32 {
+        let (mut from, mut count, mut all, mut calls) = (0, 0, 0, 0);
+        for (i, word) in to.behind.iter().enumerate() {
+            if word.load(Relaxed) == 0 {
+                continue;
+            }
+            let mut bits = word.swap(0, AcqRel);
+            while bits != 0 {
+                let first = bits.trailing_zeros();
+                let run = (bits >> first).trailing_ones();
+                bits &= !(u64::MAX >> (64 - run) << first);
+                let slot = i as u32 * 64 + first;
+                if count != 0 && from + count == slot {
+                    count += run;
+                    continue;
+                }
+                if count != 0 {
+                    self.copy_into(&to.heap, from, from, count);
+                    (all, calls) = (all + count, calls + 1);
+                }
+                (from, count) = (slot, run);
+            }
+        }
+        if count != 0 {
+            self.copy_into(&to.heap, from, from, count);
+            (all, calls) = (all + count, calls + 1);
+        }
+        self.heaps.calls.fetch_add(calls, Relaxed);
+        all
+    }
+}
+
+#[cfg(test)]
+impl Visible {
+    pub(in crate::render) fn serial(&self) -> u64 {
+        self.serial.load(Relaxed)
+    }
+}
+
+#[cfg(test)]
+pub(in crate::render) mod tests {
+    use super::super::super::space::Space;
+    use super::super::super::testgpu::Gpu;
+    use super::*;
+
+    pub(in crate::render) fn views(device: &ID3D12Device) -> Arc<Views> {
+        views_in(device, Heaps::of(device, false).expect("heaps"))
+    }
+
+    fn views_in(device: &ID3D12Device, heaps: Heaps) -> Arc<Views> {
+        let space = Arc::new(Space::new(device).expect("space"));
+        let textures = Arc::new(Textures::new(device).expect("textures"));
+        let tables = Arc::new(Mapped::new(device, WORDS + 65536).expect("tables"));
+        Views::new_with(device, space, textures, tables, Files::new(device).expect("the books"), false, heaps).expect("views")
+    }
+
+    /// Something comes for a slot, and the engine ends a frame: the number of the heap lists get then.
+    pub(in crate::render) fn comes(v: &Views, slot: u32) -> u64 {
+        v.null_to(slot, 4, To::Behind);
+        v.turn_heaps();
+        v.present().serial()
+    }
+
+    /// What each slot's first four bytes are for a program that reads it as raw bytes, in one heap.
+    fn words(gpu: &Gpu, v: &Views, heap: &Visible, slots: &[u32]) -> Option<Vec<u32>> {
+        read(gpu, v, heap, slots, "ByteAddressBuffer of = ResourceDescriptorHeap[slot]; o.Store(to, of.Load(0));")
+    }
+
+    fn read(gpu: &Gpu, v: &Views, heap: &Visible, slots: &[u32], how: &str) -> Option<Vec<u32>> {
+        const SIGNATURE: &str = "RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=2, b0), UAV(u0)";
+        let program = format!(
+            "cbuffer Of : register(b0) {{ uint slot; uint to; }}; RWByteAddressBuffer o : register(u0); [RootSignature(\"{SIGNATURE}\")] [numthreads(1, 1, 1)] void main() {{ {how} }}"
+        );
+        let code = super::super::super::pipelines::tests::compiled("cs_6_6", &program)?;
+        let out = 20u64 << 30;
+        v.space.hold(out, 65536).expect("held");
+        // SAFETY: a program of ours with its own signature; heaps, views and memory that live until the list has run.
+        unsafe {
+            let signature: ID3D12RootSignature = gpu.device.CreateRootSignature(0, &code).expect("a signature");
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(signature.clone())),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            };
+            let state: ID3D12PipelineState = gpu.device.CreateComputePipelineState(&desc).expect("a pipeline");
+            gpu.run(|l| {
+                v.set_heaps(l, heap);
+                l.SetComputeRootSignature(&signature);
+                l.SetPipelineState(&state);
+                l.SetComputeRootUnorderedAccessView(1, v.space.va(out));
+                for (i, &slot) in slots.iter().enumerate() {
+                    l.SetComputeRoot32BitConstants(0, 2, [slot, 4 * i as u32].as_ptr().cast(), 0);
+                    l.Dispatch(1, 1, 1);
+                }
+            });
+        }
+        let (buffer, at) = v.space.place(out).expect("memory");
+        Some(gpu.read_buffer(buffer, at, 4 * slots.len() as u64).as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect())
+    }
+
+    fn bound(gpu: &Gpu, v: &Views) -> Bound {
+        let mut bound = None;
+        gpu.run(|l| bound = Some(v.bind(l)));
+        bound.expect("a list")
+    }
+
+    /// Numbers in memory of the card's, and a raw view of the one at `n`.
+    fn numbers(gpu: &Gpu, v: &Views) -> impl Fn(u32) -> BufferView + Sync {
+        let address = (9u64 << 30) + 0x1_0000;
+        v.space.hold(address, 65536).expect("held");
+        let (window, at) = v.space.place_of_any(address).expect("a window");
+        gpu.write_buffer(window, at, &(0..4096u32).flat_map(|n| (1000 + n).to_le_bytes()).collect::<Vec<_>>());
+        move |n| BufferView { unordered: false, form: Form::Raw, address: address + 16 * u64::from(n), count: 4, shift: 0, stride: 0 }
+    }
+
+    /// Programs read slots by wrong numbers: whichever heap they have, they find nothing where nobody has written.
+    #[test]
+    fn every_heap_shows_nothing_where_nothing_was_written() {
+        let Some(gpu) = Gpu::get() else { return };
+        let v = views(&gpu.device);
+        let slots = [0, TITLE - 1, NULL, RING, RING + 1, RING + BLOCK, (RING + SLOTS) / 2, SLOTS - BLOCK, SLOTS - 1];
+        for heap in v.heaps.all() {
+            const FLAT: &str = "Texture2D<float4> of = ResourceDescriptorHeap[slot]; o.Store(to, 5 + asuint(of.Load(int3(0, 0, 0)).x));";
+            let Some(read) = read(&gpu, &v, heap, &slots, FLAT) else { return };
+            assert_eq!(read, [5; 9], "heap {}", heap.index);
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// A draw's view goes into the heap its list has, which need not be the present one; and so does nothing, where the card has no such view.
+    #[test]
+    fn a_draws_view_is_in_the_heap_of_its_list() {
+        let Some(gpu) = Gpu::get() else { return };
+        let v = views(&gpu.device);
+        let number = numbers(&gpu, &v);
+        let list = bound(&gpu, &v);
+        assert_eq!(comes(&v, 70), list.serial + 1);
+        let other = bound(&gpu, &v);
+        let [first, others] = [&list, &other].map(|b| Views::ring_slot(v.block(b.heap(), &|_| true).expect("room"), 0));
+        assert!((0..3).all(|n| v.buffer_ring(first + n, &number(n), n == 2) && v.buffer_ring(others + n, &number(10 + n), false)));
+        let all = |from: u32| [0, 1, 2].map(|n| from + n);
+        let Some(read) = words(&gpu, &v, list.heap(), &all(first)) else { return };
+        assert_eq!((read, words(&gpu, &v, other.heap(), &all(others)).unwrap()), (vec![1000, 1004, 1008], vec![1040, 1044, 1048]));
+        // It begins between two texels.
+        let refused = BufferView { form: Form::Typed { format: 42, texel: 4 }, address: number(0).address + 2, ..number(0) };
+        assert!(!v.buffer_ring(first, &refused, false));
+        // One that is refused only when it is to be copied leaves alone what programs may have by then.
+        v.buffer_plain(first + 1, &refused);
+        assert_eq!(words(&gpu, &v, list.heap(), &all(first)).unwrap(), [0, 1004, 1008]);
+        v.copy_run(first + 8, &[first + 2, first + 1]);
+        assert_eq!(words(&gpu, &v, list.heap(), &[first + 8, first + 9]).unwrap(), [1008, 0]);
+        assert_eq!(words(&gpu, &v, other.heap(), &all(others)).unwrap(), [1040, 1044, 1048]);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// A list that stays open while frames go by keeps its heap, and the others take turns. With all of them held nothing waits: what came does.
+    #[test]
+    fn frames_go_on_while_lists_have_heaps() {
+        let Some(gpu) = Gpu::get() else { return };
+        let v = views(&gpu.device);
+        let held = bound(&gpu, &v);
+        for n in 1..=50 {
+            let mut list = bound(&gpu, &v);
+            list.is_recorded();
+            assert_eq!(comes(&v, 70), held.serial + n);
+        }
+        assert!(!Arc::ptr_eq(&v.present(), held.heap()) && held.heap().is_behind(70) && !v.present().is_behind(70));
+        // (Nothing came: nothing changes.)
+        v.turn_heaps();
+        assert_eq!(v.present().serial(), held.serial + 50);
+        let second = bound(&gpu, &v);
+        assert_eq!(comes(&v, 71), second.serial + 1);
+        let third = bound(&gpu, &v);
+        for slot in 72..75 {
+            assert_eq!(comes(&v, slot), third.serial);
+        }
+        for list in [&held, &second, &third] {
+            assert!((72..75).all(|slot| list.heap().is_behind(slot)));
+        }
+        assert_eq!([&v.heaps.put_off, &v.heaps.most_put_off].map(|n| n.load(Relaxed)), [3, 3]);
+        assert!(v.heaps.line().contains("put off 3 times because lists had the others (at most 3 frames in a row"), "{}", v.heaps.line());
+        // What a list may still read goes when it is through, and what was shown after it began no sooner.
+        assert_eq!((v.heaps.oldest(), v.heaps.gone_from(To::Now), v.heaps.gone_from(To::Behind)), (held.serial, third.serial, third.serial + 1));
+        drop(held);
+        assert_eq!(v.heaps.oldest(), second.serial);
+        v.turn_heaps();
+        assert_eq!(v.present().serial(), third.serial + 1);
+        assert!((70..75).all(|slot| !v.present().is_behind(slot)));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// Textures that go at once leave the present heap too, where something had come in their place.
+    #[test]
+    fn what_goes_at_once_is_in_no_heap_that_is_next() {
+        let Some(gpu) = Gpu::get() else { return };
+        let v = views(&gpu.device);
+        v.null_to(70, 4, To::Behind);
+        let list = bound(&gpu, &v);
+        assert!(!v.bring_up_to_date() && v.present().is_behind(70), "a list has it");
+        drop(list);
+        v.let_go_of(&HashSet::new());
+        assert!(!v.present().is_behind(70) && Arc::ptr_eq(&v.present(), &v.heaps.all()[0]));
+    }
+
+    /// As it was, with the switch: one heap, written over at once.
+    #[test]
+    fn at_once_there_is_one_heap() {
+        let Some(gpu) = Gpu::get() else { return };
+        let v = views_in(&gpu.device, Heaps::of(&gpu.device, true).expect("a heap"));
+        let list = bound(&gpu, &v);
+        assert_eq!((comes(&v, 70), v.heaps.all().len(), list.heap().is_behind(70)), (0, 1, false));
+        assert_eq!((v.heaps.gone_from(To::Behind), v.heaps.oldest()), (0, 0));
+    }
+
+    /// Threads write views, now this way, now that, while heaps change and lists come and go: no write is lost on its way to a heap.
+    #[test]
+    fn no_view_is_lost_between_heaps() {
+        const SLOTS: u32 = 200;
+        let Some(gpu) = Gpu::get() else { return };
+        let v = views(&gpu.device);
+        let number = numbers(&gpu, &v);
+        let busy = AtomicU64::new(3);
+        let all: Vec<u32> = (0..SLOTS).map(|n| 1000 + 7 * n).collect();
+        let last: Vec<AtomicU32> = all.iter().map(|_| AtomicU32::new(0)).collect();
+        std::thread::scope(|s| {
+            for t in 0..3u32 {
+                let (v, number, all, last, busy) = (&v, &number, &all, &last, &busy);
+                s.spawn(move || {
+                    for n in 0..20_000u32 {
+                        let i = n.wrapping_mul(2_654_435_761).wrapping_add(t * 77) as usize % all.len();
+                        let _making = v.places.making(all[i]);
+                        let of = (n + t) % 1000;
+                        assert!(v.buffer_to(all[i], &number(of), if n % 3 == 0 { To::Now } else { To::Behind }));
+                        last[i].store(1000 + 4 * of, Relaxed);
+                    }
+                    busy.fetch_sub(1, Relaxed);
+                });
+            }
+            let mut lists = VecDeque::new();
+            while busy.load(Relaxed) != 0 {
+                lists.push_back(bound(&gpu, &v));
+                lists.back_mut().expect("just put there").is_recorded();
+                if lists.len() > 2 {
+                    lists.pop_front();
+                }
+                v.turn_heaps();
+            }
+        });
+        assert!(v.heaps.turns.load(Relaxed) > 3, "{}", v.heaps.line());
+        let want: Vec<u32> = last.iter().map(|n| n.load(Relaxed)).collect();
+        for _ in 0..HEAPS {
+            comes(&v, 70);
+            let Some(read) = words(&gpu, &v, &v.present(), &all) else { return };
+            assert_eq!(read, want);
+        }
+        println!("{}", v.heaps.line());
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// What it costs to write a lasting view, and to bring a heap up to date after a frame of play.
+    #[test]
+    #[ignore = "a measurement"]
+    fn what_a_change_of_heaps_costs() {
+        let Some(gpu) = Gpu::get() else { return };
+        let v = views(&gpu.device);
+        let number = numbers(&gpu, &v);
+        for frame in 0..200u32 {
+            let began = Instant::now();
+            (0..1300).for_each(|n| _ = v.buffer(10_000 + (n / 8 * 97 + n % 8 + frame * 1300) % 300_000, &number(n % 1000)));
+            let wrote = began.elapsed();
+            let began = Instant::now();
+            comes(&v, 70);
+            if frame % 50 == 49 {
+                eprintln!("1300 views written in {wrote:?}, the heap changed in {:?}", began.elapsed());
+            }
+        }
+        eprintln!("{}", v.heaps.line());
+    }
+}

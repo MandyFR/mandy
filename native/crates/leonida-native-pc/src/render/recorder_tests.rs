@@ -68,7 +68,7 @@ impl Lists for AtOnce {
             let number = self.next.fetch_add(1, Relaxed);
             self.open.lock().unwrap().insert(number, (a, Instant::now()));
             let list = self.told.clone().unwrap_or_else(|| list.cast().unwrap());
-            let mut open = Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new(), stood: Default::default() };
+            let mut open = Open { list, number, name: 0, heap: None, marks: Vec::new(), crumbs: Vec::new(), stood: Default::default() };
             if let Some(at) = super::super::stood::tests::AS_IF.get() {
                 super::super::stood::tests::as_if_marked(&mut open, at);
             }
@@ -1327,6 +1327,46 @@ fn tables_that_change_places_show_what_they_hold_now() {
     unsafe { d.rec.dispatch([1, 1, 1], None) };
     let fresh_list = d.results(18);
     assert_eq!(same_list, fresh_list, "a list goes on with what a new one would show");
+    // The first way round its views are copied into a run.
+    put(program + 0x108 + 2, [TABLE_A, TABLE_B]);
+    next_frame(&mut d);
+    // SAFETY: as above.
+    unsafe { d.rec.dispatch([1, 1, 1], None) };
+    let whole = d.results(18);
+    assert_ne!(whole, fresh_list);
+    // There is no room in the ring for it, for this list is open: it is left out, and nothing of it is kept for the next one.
+    next_frame(&mut d);
+    d.write(RESULTS, &[0; 18]);
+    // SAFETY: the context's thread.
+    assert!(unsafe { d.rec.begin() });
+    let heap = d.rec.heap.clone();
+    while d.r.block(&heap).is_some() {}
+    d.rec.ring.1 = BLOCK;
+    let left = |d: &Desk| d.r.counts.left_out.load(Relaxed);
+    let before = left(&d);
+    // SAFETY: as above.
+    unsafe { d.rec.dispatch([1, 1, 1], None) };
+    assert_eq!((left(&d), d.rec.runs.len(), d.rec.no_room), (before + 1, 0, false));
+    assert_eq!(d.results(18), [0; 18], "nothing was drawn with somebody else's views");
+    assert!(d.r.line().contains("no room in the ring of views"), "{}", d.r.line());
+    let said = d.r.as_of_now();
+    assert!(said.contains(" too many (not handed out); pieces of the tables' buffer ") && said.contains(" frames did not count"), "{said}");
+    // (In the same list, too.)
+    // SAFETY: as above.
+    assert!(unsafe { d.rec.begin() });
+    d.rec.ring.1 = BLOCK;
+    // SAFETY: as above.
+    unsafe { d.rec.dispatch([1, 1, 1], None) };
+    d.rec.ring.1 = 0;
+    // SAFETY: as above.
+    unsafe { d.rec.dispatch([1, 1, 1], None) };
+    assert_eq!((left(&d), d.results(18)), (before + 2, whole.clone()));
+    // Once the card is through with older frames there is room again, and nobody had to wait for more of them.
+    next_frame(&mut d);
+    next_frame(&mut d);
+    // SAFETY: as above.
+    unsafe { d.rec.dispatch([1, 1, 1], None) };
+    assert_eq!((left(&d), d.results(18)), (before + 2, whole));
     d.rec.segment();
     d.r.frame();
 }
@@ -3193,7 +3233,7 @@ fn what_the_driver_takes_for_each_setting() {
                 time(&format!("{n} root constants"), &|i| list.SetComputeRoot32BitConstants(words, n, [i; 8].as_ptr().cast(), from));
             }
             time("a root view", &|i| list.SetComputeRootConstantBufferView(view, va + 256 * u64::from(i % 64)));
-            time("a table", &|i| list.SetComputeRootDescriptorTable(table, s.d.r.views.card(i % 4096)));
+            time("a table", &|i| list.SetComputeRootDescriptorTable(table, s.d.rec.heap.card(i % 4096)));
             time("eight root constants and a dispatch", &|i| {
                 list.SetComputeRoot32BitConstants(words, 8, [i; 8].as_ptr().cast(), 0);
                 list.Dispatch(1, 1, 1);
@@ -3608,4 +3648,109 @@ fn a_second_table_that_is_gone_is_told_of() {
         before = said;
     }
     d.rec.segment();
+}
+
+/// Something comes for a lasting slot while a list is open. A call that names the slot itself has it from then on, by a copy in the list's own heap, and not by what was copied
+/// before; a dispatch that waits for it has what it waited for. The next list finds it in the slot.
+#[test]
+fn what_comes_while_a_list_is_open_is_bound_from_a_copy() {
+    use super::super::files_tiles::{self as tiles, tests as painted};
+    use super::super::plan::{Reads, ranges};
+    let Some(mut d) = Desk::new("comes", &[], &[]) else { return };
+    let files = d.r.views.files.clone();
+    let shape = painted::described(3, 256, 256, 1, 1, 28);
+    let (mut texels, _) = painted::painted(&tiles::layout(&shape).expect("a layout"), 3);
+    let address = texels.as_ptr() as u64;
+    let layout = d.layout(4, &[], &[], &[]);
+    let roots = Roots::at([TABLE_A, 0xff, 0xff, 0xff]);
+    let entries = vec![(TABLE_A, 0)];
+    let plan = Plan { slot_ranges: ranges(&entries), slot_entries: entries, system: None, stages: Vec::new(), dwords: 0, inputs: false };
+    let stage = StagePlan {
+        stage: super::super::desc::Stage::Compute,
+        words: None,
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_cbvs: Vec::new(),
+        cbvs: Vec::new(),
+        raw_srvs: Vec::new(),
+        structures: Vec::new(),
+        pool: None,
+        srvs: Vec::new(),
+        uavs: Vec::new(),
+        samplers: Vec::new(),
+        halves: Vec::new(),
+        half_ranges: Vec::new(),
+        asks: Default::default(),
+    };
+    let views = [0u32, 1].map(|e| Ask { entry: e, at: e as u16, slot: TABLE_A, how: Ask::SHIFT });
+    let reads = Reads::of(2, &views);
+    // SAFETY: the context's thread.
+    assert!(unsafe { d.rec.begin() });
+    // A ready table at place 60 for draws, and one put together of the same two places for dispatches.
+    let lasting = |place: u32| Cell { record: d.record(place) as u64, slot: place, lasting: true, ..EMPTY };
+    let cells = vec![lasting(60), lasting(61)];
+    let bind = |d: &mut Desk| {
+        for n in [0, 1] {
+            d.rec.tables[n][0] = Table { layout, run: 60, stamp: 1 << 40 | 60, ..Default::default() };
+        }
+        d.rec.tables[1][1] = Table { layout, run: NONE, cells: cells.clone(), stamp: 5, ..Default::default() };
+    };
+    bind(&mut d);
+    // What the run names, and what the words of the three tables name for the entry.
+    let bound = |d: &mut Desk| {
+        // SAFETY: tables of lasting records, on the context's thread.
+        unsafe {
+            let (run, shifts) = d.rec.run(0, &roots, 2, &views, Some(&reads));
+            assert_eq!(shifts, 0);
+            let words = [(0, 0), (1, 0), (1, 1)].map(|(n, i)| {
+                let at = d.rec.words(n, i, TABLE_A, false, &plan, 0, &stage);
+                let word = d.gpu.read_buffer(&d.r.views.tables.resource, at, 4);
+                (at == Views::table(60, false), u32::from_le_bytes(word.try_into().unwrap()))
+            });
+            (run, words)
+        }
+    };
+    let own = (60, [(true, 60), (true, 60), (false, 60)]);
+    assert_eq!(bound(&mut d), own);
+    let mut desc = [0; 16];
+    (desc[0], desc[1], desc[2], desc[5], desc[10], desc[11]) = (28, 4, 0x1688, 1, address as u32, (address >> 32) as u32);
+    d.r.views.describe(60, &Says::Placed { unordered: false, resource: shape, desc });
+    assert!(d.r.views.is_coming(60));
+    // The dispatch waits for it, and has it: not what the same table's words named before.
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(20));
+            files.settle();
+        });
+        // SAFETY: as above.
+        let at = unsafe { d.rec.words(1, 1, TABLE_A, false, &plan, 0, &stage) };
+        let (run, words) = bound(&mut d);
+        let word = d.gpu.read_buffer(&d.r.views.tables.resource, at, 4);
+        assert_eq!(word, words[2].1.to_le_bytes(), "it was not waited for");
+        assert!(!d.r.views.is_coming(60) && d.rec.heap.is_behind(60));
+        let copy = words[0].1;
+        assert!(copy > SYSTEM && words == [(false, copy); 3], "{words:?}");
+        assert!(run > SYSTEM && run != copy);
+    });
+    let first = bound(&mut d);
+    let made = d.rec.tally.came;
+    assert_eq!((bound(&mut d), made, d.rec.tally.came), (first, 1, 1), "one copy for all of them");
+    // Another one comes, and neither a record nor a table changed.
+    texels.fill(0x7f);
+    files.memory_written(address);
+    files.settle();
+    let second = bound(&mut d);
+    assert!(second.0 != first.0 && second.0 > SYSTEM && second.1[0].1 != first.1[0].1, "{first:?} {second:?}");
+    assert_eq!((second.1, d.rec.tally.came), ([second.1[0]; 3], 2));
+    // A view alone.
+    // SAFETY: as above.
+    let slot = unsafe { d.rec.slot_of(1, 0, 0) };
+    assert_eq!((slot, d.rec.newest(slot), d.rec.newest(61)), (60, second.1[0].1, 61));
+    // The next list has a heap with all of it.
+    let before = d.rec.heap.clone();
+    next_frame(&mut d);
+    assert!(!Arc::ptr_eq(&before, &d.rec.heap) && before.is_behind(60) && !d.rec.heap.is_behind(60));
+    bind(&mut d);
+    assert_eq!(bound(&mut d), own);
+    d.quiet();
 }
