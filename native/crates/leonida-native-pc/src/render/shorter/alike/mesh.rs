@@ -12,7 +12,8 @@
 //!
 //! The packs with the packed forms and with those of several lanes are looked for beside the pack. Of a packed form the packed one of the pack is what it has to
 //! be like. A recipe has `pixel <hash>` for the program behind it, `dispatch n 1 1` for the groups of a draw, and `rounded n...`
-//! for the registers of its outputs that may end on other last bits.
+//! for the registers of its outputs that may end on other last bits. `lower 6.y...` names words of a packed form whose upper half is a leftover: of three values of
+//! 16 bits the third stands alone in a word.
 use super::super::super::mesh_forms::{middle, pipeline_of, wait_for_others};
 use super::super::super::pack::{PACKED, WOVEN};
 use super::super::super::{packed, woven};
@@ -22,6 +23,7 @@ use super::*;
 const WORDS: usize = told::EACH as usize / 4;
 /// What the buffer is full of before.
 const BEFORE: u32 = 0xa5a5_a5a5;
+const PARTS: [&str; 4] = ["x", "y", "z", "w"];
 
 impl Stand<'_> {
     /// The pipeline of a mesh program, and of the pixel program behind it.
@@ -106,15 +108,20 @@ struct Others {
 }
 
 impl Others {
-    fn look(&mut self, was: &HandedOn, now: &HandedOn) {
+    /// (`lower`: words of which the upper half is a leftover.)
+    fn look(&mut self, was: &HandedOn, now: &HandedOn, lower: &[String]) {
         self.counts += was.counts.iter().zip(&now.counts).filter(|(a, b)| a != b).count();
         for (a, b) in was.words.chunks_exact(WORDS).zip(now.words.chunks_exact(WORDS)) {
             let (counts, triangles) = (told::COUNTS as usize / 4, told::TRIANGLES as usize / 4);
             self.triangles += (triangles..counts).filter(|&i| a[i] != b[i]).count();
             for i in (0..triangles).filter(|&i| a[i] != b[i]) {
+                let (register, part) = (i % (told::VERTEX as usize / 4) / 4, i % 4);
+                if a[i] as u16 == b[i] as u16 && lower.iter().any(|l| *l == format!("{register}.{}", PARTS[part])) {
+                    continue;
+                }
                 let Some((_, steps, _)) = apart(&a[i..=i], &b[i..=i]) else { continue };
                 let [x, y] = [a[i], b[i]].map(f32::from_bits);
-                let of = self.places.entry((i % (told::VERTEX as usize / 4) / 4, i % 4)).or_default();
+                let of = self.places.entry((register, part)).or_default();
                 *of = (of.0 + 1, of.1.max(steps), of.2.max((x - y).abs() / x.abs().max(y.abs()).max(1.0)));
             }
         }
@@ -187,7 +194,7 @@ fn the_meshes_hand_on_the_same() {
             alone.fill(round, false);
             let all: Vec<HandedOn> = tell.iter().map(|p| alone.handed_on(p)).collect();
             for (n, form) in forms.iter().enumerate() {
-                others[n].look(&all[form.like], &all[n]);
+                others[n].look(&all[form.like], &all[n], if form.like == 0 { &[] } else { &recipe.lower });
                 of_one_mind[n] &= all[n].of_one_mind;
             }
             kinds.extend(all[0].words.iter().step_by(7).copied());
@@ -196,7 +203,7 @@ fn the_meshes_hand_on_the_same() {
         println!("  {} rounds, {} vertices, {} triangles, {} kinds of words", recipe.rounds, many[0], many[1], kinds.len());
         for (n, form) in forms.iter().enumerate() {
             let other = &others[n];
-            let places: Vec<String> = other.places.iter().map(|((register, part), (count, steps, far))| format!("{register}.{}: {count} ({steps} steps, {far:.1e})", ["x", "y", "z", "w"][*part])).collect();
+            let places: Vec<String> = other.places.iter().map(|((register, part), (count, steps, far))| format!("{register}.{}: {count} ({steps} steps, {far:.1e})", PARTS[*part])).collect();
             println!("  {} beside {}: {} counts, {} corners, [{}]{}", form.what, forms[form.like].what, other.counts, other.triangles, places.join(", "), if of_one_mind[n] { "" } else { "; its threads do not agree on the counts" });
             if form.what.starts_with("ours") && !(other.none(&recipe.rounded) && of_one_mind[n]) {
                 wrong.push(format!("{named}: {}", form.what));
@@ -248,4 +255,69 @@ fn the_meshes_hand_on_the_same() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Words of packed forms that have the third of three values of 16 bits in the lower half, and nothing in the upper one: by the name of what is handed on, and
+/// its components. The pack's programs leave there what the register had before, ours (`shaders/shorter/boned.hlsli`) a nought.
+const ABOVE_IS_NOTHING: [(&str, &[&str]); 2] = [("HALVES_BAILKMKNBEFNCMNN", &["1", "3"]), ("HALVES_HELDKEIHDCEPKAKE", &["1"])];
+
+/// No pixel program may look at that upper half, or ours would not draw the same. (Of the pack of 1 January 2027: 1102 programs take such a word.)
+#[test]
+#[ignore = "wants a pack of the game's programs"]
+fn no_pixel_program_looks_above_a_third_half() {
+    let pack = Pack::open(&real().with_file_name(packed::FILE)).unwrap();
+    let all: Vec<(u64, Stage)> = [Stage::Pixel, Stage::Quad].iter().flat_map(|&stage| pack.all(stage, PACKED).into_iter().map(move |hash| (hash, stage))).collect();
+    let (next, found) = (std::sync::atomic::AtomicUsize::new(0), std::sync::Mutex::new((0, 0, Vec::new())));
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                while let Some(&(hash, stage)) = all.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let code = pack.form(hash, stage, PACKED).unwrap();
+                    let takes = signature(&code, b"ISG1").unwrap();
+                    if !takes.iter().any(|i| ABOVE_IS_NOTHING.iter().any(|(name, _)| i.1 == name.as_bytes())) {
+                        continue;
+                    }
+                    let (reads, looks) = looks_above(&super::super::listing::dumped(&code));
+                    let mut found = found.lock().unwrap();
+                    (found.0, found.1) = (found.0 + 1, found.1 + reads);
+                    found.2.extend(looks.into_iter().map(|l| format!("{hash:016x} {stage:?}: {l}")));
+                }
+            });
+        }
+    });
+    let (programs, reads, looks) = found.into_inner().unwrap();
+    println!("{programs} of {} pixel programs take such a word, {reads} reads", all.len());
+    assert!(programs > 0 && reads > 0 && looks.is_empty(), "{looks:#?}");
+}
+
+/// How often a program reads one of those words, and every line that makes something of one without leaving its upper half aside.
+fn looks_above(text: &str) -> (usize, Vec<String>) {
+    let lines: Vec<&str> = text.lines().map(|l| l.split("  ;").next().unwrap().trim()).collect();
+    // (`!7 = !{i32 <number>, !"<name>", ...}`)
+    let named = |l: &&str| {
+        let (number, name) = l.split_once(" = !{i32 ")?.1.split_once(", !\"")?;
+        Some((number.to_owned(), ABOVE_IS_NOTHING.iter().find(|(n, _)| name.split('"').next().unwrap().eq_ignore_ascii_case(n))?.1))
+    };
+    let numbers: Vec<(String, &[&str])> = lines.iter().filter_map(named).collect();
+    let (mut reads, mut looks) = (0, Vec::new());
+    for line in &lines {
+        // (`%9 = call i32 @dx.op.loadInput.i32(i32 4, i32 <number>, i32 <row>, i8 <component>, ...)`, and `attributeAtVertex` alike)
+        let Some((value, call)) = line.split_once(" = call i32 @dx.op.").filter(|(_, c)| c.starts_with("loadInput.i32(") || c.starts_with("attributeAtVertex.i32(")) else { continue };
+        let asked: Vec<&str> = call.split([',', '(', ')']).map(|a| a.trim().rsplit(' ').next().unwrap()).collect();
+        if !numbers.iter().any(|(number, parts)| asked[2] == number && parts.contains(&asked[4])) {
+            continue;
+        }
+        reads += 1;
+        let uses = lines.iter().filter(|l| *l != line && l.split(|c: char| !(c.is_ascii_alphanumeric() || c == '%')).any(|word| word == value));
+        looks.extend(uses.filter(|l| !l.contains("@dx.op.legacyF16ToF32(") && !l.contains(&format!(" = and i32 {value}, 65535"))).map(|l| (*l).to_owned()));
+    }
+    (reads, looks)
+}
+
+#[test]
+fn a_look_above_a_third_half_is_seen() {
+    let program = |uses: &str| format!("  %1 = call i32 @dx.op.loadInput.i32(i32 4, i32 5, i32 0, i8 1, i32 undef)  ; LoadInput(...)\n  %2 = call i32 @dx.op.loadInput.i32(i32 4, i32 5, i32 0, i8 0, i32 undef)\n  %3 = lshr i32 %2, 16\n  {uses}\n!7 = !{{i32 5, !\"HALVES_HELDKEIHDCEPKAKE\", i8 5}}\n");
+    assert_eq!(looks_above(&program("%4 = call float @dx.op.legacyF16ToF32(i32 131, i32 %1)")), (1, Vec::new()));
+    assert_eq!(looks_above(&program("%4 = and i32 %1, 65535")), (1, Vec::new()));
+    assert_eq!(looks_above(&program("%4 = lshr i32 %1, 16")), (1, vec!["%4 = lshr i32 %1, 16".to_owned()]));
 }
