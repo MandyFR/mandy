@@ -65,6 +65,7 @@ use crate::emit::shader::{
     SLOT_TABLES, USER_DATA_SPACE,
 };
 
+mod fields;
 mod forms;
 mod guarded;
 mod mesh;
@@ -2353,6 +2354,7 @@ impl Module {
                     changed |= self.lean_fuse_cbuffer_rows(cfg.cse == CseScope::AllCrossBlock);
                 }
                 if passes & FOLD != 0 {
+                    changed |= crate::emit::fields_once() && self.lean_take_fields_once();
                     changed |= self.lean_simplify_select_trees();
                     changed |= self.lean_narrow_guarded_selects();
                     changed |= self.lean_prune();

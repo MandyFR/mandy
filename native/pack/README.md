@@ -361,6 +361,8 @@ What the console did twice because it had to, a program can do once (`emit/bitco
   Only for a branch the lanes may take differently: those of one side waited while the others read, and then read the same. A view comes along only where both sides open it alike.
 * **Behind it** (`LEONIDA_NATIVE_SHADER_ONCE_BEHIND`): what both sides end with alike, of operands that may differ and are joined. Only where that makes fewer instructions, the joins among
   them, or spares a read at the price of a few joins.
+* **Bits of a word** (`LEONIDA_NATIVE_SHADER_FIELDS_ONCE`, `opt/lean/fields.rs`): a triangle's corners come out of memory in seven bits each, are laid out in ten for the console's export, and
+  are read out of that again; halves are packed in pairs and unpacked. Each is one shift and one mask of the word that was read.
 
 ## What an AMD compiler has no register for
 

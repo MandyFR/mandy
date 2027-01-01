@@ -83,6 +83,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/opt/both_words.rs"),
         include_str!("emit/bitcode/opt/guards.rs"),
         include_str!("emit/bitcode/opt/lean.rs"),
+        include_str!("emit/bitcode/opt/lean/fields.rs"),
         include_str!("emit/bitcode/opt/lean/forms.rs"),
         include_str!("emit/bitcode/opt/lean/guarded.rs"),
         include_str!("emit/bitcode/opt/lean/mesh.rs"),
@@ -156,6 +157,7 @@ pub fn aux_sources() -> &'static [&'static str] {
     &[
         include_str!("emit/bitcode/ahead/tests.rs"),
         include_str!("emit/bitcode/opt/guards/tests.rs"),
+        include_str!("emit/bitcode/opt/lean/fields/tests.rs"),
         include_str!("emit/bitcode/opt/lean/tests.rs"),
         include_str!("emit/bitcode/opt/lean/waves_tests.rs"),
         include_str!("emit/bitcode/opt/more/tests.rs"),
@@ -199,6 +201,7 @@ pub const SWITCHES: &[&str] = &[
     "LEONIDA_NATIVE_SHADER_DWORD_COMPARES",
     "LEONIDA_NATIVE_SHADER_ENDLESS_LIGHT",
     "LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS",
+    "LEONIDA_NATIVE_SHADER_FIELDS_ONCE",
     "LEONIDA_NATIVE_SHADER_FOG_BURSTS",
     "LEONIDA_NATIVE_SHADER_FOG_EXACT",
     "LEONIDA_NATIVE_SHADER_FOG_TRANSLATED",
