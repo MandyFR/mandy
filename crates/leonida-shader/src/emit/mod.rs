@@ -137,6 +137,8 @@ pub mod validator;
 pub mod reflect;
 pub mod vignette;
 // option-only: begin
+mod bounded_positions;
+pub use bounded_positions::{bounded_positions, set_bounded_positions};
 mod class_bits;
 mod halved_products;
 pub use halved_products::{halved_products, set_halved_products};

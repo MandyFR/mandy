@@ -74,7 +74,7 @@ const PARTS: [(&str, &str, &[&str]); 6] = [
         "../../../apps/leonida/src/fgtools",
         "tools",
         &[
-            "enum Tool {", "struct Identified {", "const RSRC_LIMIT:", "fn le16(", "fn le32(", "fn rsrc_range(", "fn rsrc_string(", "fn tool_named(", "fn identify_rsrc(", "fn identify(",
+            "enum Tool {", "struct Identified {", "const OPTISCALER_NAMES:", "const RSRC_LIMIT:", "fn le16(", "fn le32(", "fn rsrc_range(", "fn rsrc_string(", "fn tool_named(", "fn identify_rsrc(", "fn identify(",
         ],
     ),
     ("../../leonida-gpu/src/photo", "photos", &["fn on(", "fn folder(", "fn pictures("]),

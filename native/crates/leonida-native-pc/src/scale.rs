@@ -5,9 +5,10 @@
 //! `LEONIDA_NATIVE_SCALE=1` it draws every pixel of the output, and its upscaler is left with what it does besides, the smoothing of edges. The
 //! title makes its targets for the number it finds, so it is changed before the title runs.
 //!
-//! The settings have the same as `scaling_mode`, in parts the engine has names for. Neither set, nothing is changed. Changed while the game runs, it
+//! The settings have the same as `scaling_mode`, in parts the engine has names for. Neither set, nothing is changed, but for a player who turns the
+//! upscaler off ([`off`]): who asks for no upscaling gets none, not the title's. Changed while the game runs, it
 //! counts from the title's next reset, which [`crate::render::upscaler`] asks for: there the title's upscaler is asked how large to draw ([`size`]).
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
 
 use leonida_native_game::hooks::Function;
 
@@ -51,14 +52,30 @@ pub(crate) fn part(text: &str) -> Option<f32> {
 static OTHERWISE: AtomicU32 = AtomicU32::new(TWO_THIRDS.to_bits());
 static FIXED: AtomicU32 = AtomicU32::new(0);
 
+/// The player chose no upscaler: every pixel is drawn then. (Not where one they chose is not to be had: that leaves the title's own as it is.)
+static OFF: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn off(is: bool) {
+    OFF.store(is, Relaxed);
+}
+
+/// The list of the lamps has eight bits for each coordinate of a tile of 16 pixels.
+fn is_lit_whole((width, height): (u32, u32)) -> bool {
+    width.max(height) <= 16 * 256
+}
+
 /// How large the title is to draw under its own upscaler, as the bits of a number.
 pub(crate) fn wished() -> u32 {
-    [&FIXED, &SET].map(|n| n.load(Relaxed)).into_iter().find(|&bits| bits != 0).unwrap_or_else(|| OTHERWISE.load(Relaxed))
+    [&FIXED, &SET].map(|n| n.load(Relaxed)).into_iter().find(|&bits| bits != 0).unwrap_or_else(otherwise)
+}
+
+fn otherwise() -> u32 {
+    if OFF.load(Relaxed) && crate::settings::output().is_none_or(is_lit_whole) { 1f32.to_bits() } else { OTHERWISE.load(Relaxed) }
 }
 
 /// Which of these parts the title draws while the settings say nothing. Its own setting says "1/1" then, and it draws two thirds all the same.
 pub(crate) fn unsaid<'a>(parts: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
-    named(f32::from_bits(OTHERWISE.load(Relaxed)), parts)
+    named(f32::from_bits(otherwise()), parts)
 }
 
 fn named<'a>(scale: f32, parts: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
@@ -139,6 +156,19 @@ mod tests {
         set(None);
         assert_eq!(f32::from_bits(wished()), TWO_THIRDS);
         assert_eq!(part("2/3"), Some(TWO_THIRDS));
+        // No upscaler is none, unless the player says a part of their own; and it is over with that choice.
+        off(true);
+        assert_eq!(f32::from_bits(wished()), 1.0);
+        set(part("3/4"));
+        assert_eq!(f32::from_bits(wished()), 0.75);
+        set(None);
+        off(false);
+        assert_eq!(f32::from_bits(wished()), TWO_THIRDS);
+    }
+
+    #[test]
+    fn a_picture_wider_than_the_lamps_list_is_not_drawn_whole() {
+        assert!(is_lit_whole((3840, 2160)) && is_lit_whole((4096, 2160)) && !is_lit_whole((5120, 1440)));
     }
 
     #[test]

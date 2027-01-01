@@ -6,7 +6,8 @@
 //! then there never is a second. A log of a card that drew it and went on tells them apart, and nothing said so: what the
 //! log and the pipeline books name was asked for or made, not drawn.
 //!
-//! On every card, once a run. A mesh draw asks its pipeline one flag, set when the title made it.
+//! On every card, once a run. A mesh draw asks its pipeline one flag, set when the title made it. On an RTX 50 that first draw is
+//! noted for the next start as well (`crate::shells`).
 // (Origin: written for Mandy.)
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -70,6 +71,8 @@ static PAIR: Pair = Pair::new();
 pub(crate) fn drawn(indirect: bool) {
     let frame = crate::frame::current();
     if PAIR.drawn(frame) {
+        // (Before the list is sent. `crate::firstalone` notes it as well, but only what goes to the card alone.)
+        crate::shells::first_goes(MESH);
         tracing::info!(frame, indirect, "programs {MESH} and {PIXEL} drawn for the first time in this run (lost RTX 50 cards were at this draw)");
     }
 }
@@ -78,6 +81,8 @@ pub(crate) fn drawn(indirect: bool) {
 #[inline]
 pub(crate) fn frame_begins(frame: u64) {
     if let Some((first, draws)) = PAIR.begins(frame) {
+        // (Not through earlier by this: another first draw may be on the card alone just now, and its note is the same one.)
+        crate::shells::first_ran(MESH, frame);
         tracing::info!(frame, first, draws, "programs {MESH} and {PIXEL}: {LATER} frames after their first draw the game goes on");
     }
 }

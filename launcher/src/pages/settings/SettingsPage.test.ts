@@ -1723,6 +1723,53 @@ describe('Shortcuts', () => {
   })
 })
 
+describe('Textures for the card', () => {
+  const GB = 1024 ** 3
+  const NAME = 'Textures for the card'
+  const openWith = (bytes: number) =>
+    open({
+      scenario: 'native-ready',
+      tab: /^Game/,
+      commands: {
+        cardTextures: async () => ({ there: true, folder: 'D:\\kept\\gdeflate', bytes, drive: 'D:', free: 100 * GB }),
+      },
+    })
+  const row = () => within(rowOf(NAME))
+
+  test('the row is not there without the native engine', async () => {
+    await open({ tab: /^Game/ })
+    expect(screen.queryByText(NAME, { selector: 'b' })).not.toBeInTheDocument()
+  })
+
+  test('is No at first; a choice is kept, and says what there is and where', async () => {
+    await openWith(3 * GB)
+    expect(row().getByRole('radio', { name: 'No' })).toBeChecked()
+    expect(handle.calls.installRuntimes).toBeUndefined()
+    await userEvent.setup().click(row().getByRole('radio', { name: '16 GB' }))
+    expect(stores.settings.config.launch.cardTextures).toBe('16')
+    await waitFor(() => expect(rowOf(NAME)).toHaveTextContent('3 GB kept on D:, 100 GB free there.'))
+  })
+
+  test('another folder is asked for, and the usual one comes back', async () => {
+    await openWith(0)
+    const user = userEvent.setup()
+    await user.click(row().getByRole('radio', { name: '8 GB' }))
+    await user.click(row().getByRole('button', { name: 'Other folder…' }))
+    await waitFor(() => expect(stores.settings.config.launch.cardTexturesDir).toBe('C:\\Example\\Picked'))
+    await user.click(row().getByRole('button', { name: 'Usual folder' }))
+    await waitFor(() => expect(stores.settings.config.launch.cardTexturesDir).toBe(''))
+  })
+
+  test('emptying asks once, with the size', async () => {
+    await openWith(16 * GB)
+    const user = userEvent.setup()
+    await user.click(row().getByRole('button', { name: 'Empty (16 GB)' }))
+    expect(handle.calls.clearCardTextures).toBeUndefined()
+    await user.click(row().getByRole('button', { name: 'Click again to delete 16 GB' }))
+    await waitFor(() => expect(handle.calls.clearCardTextures).toHaveLength(1))
+  })
+})
+
 describe('Textures unpacked ahead', () => {
   const GB = 1024 ** 3
   const NAME = 'Unpack textures ahead'

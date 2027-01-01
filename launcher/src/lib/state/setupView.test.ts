@@ -568,6 +568,6 @@ describe('groupChecks', () => {
     expect(made.size).toBeGreaterThan(8)
     const about = (id: string): string => groupChecks([rowOf(id, { checks: [check({ id })] })]).fine[0]!.topic
     const game = [...made].filter((id) => about(id) === 'game')
-    expect(game.sort()).toEqual(['gamefiles', 'preset'])
+    expect(game.sort()).toEqual(['drive', 'gamefiles', 'preset'])
   })
 })

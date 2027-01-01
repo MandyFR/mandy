@@ -111,6 +111,15 @@ fn is_modifier(vk: u8) -> bool {
     matches!(vk, 0x10..=0x12 | 0xA0..=0xA5)
 }
 
+/// The modifier to keep of the keys down, `before` the one kept so far. AltGr is a Ctrl with the right Alt: the Alt is
+/// the key, and stays it while the two are let go one after the other.
+fn held_modifier(raw_vks: &[u8], before: Option<u8>) -> Option<u8> {
+    let ctrl = |vk: u8| matches!(vk, 0x11 | 0xA2);
+    let found = raw_vks.iter().copied().find(|&vk| is_modifier(vk))?;
+    let alt_gr = raw_vks.contains(&0xA5) && raw_vks.iter().any(|&vk| ctrl(vk));
+    Some(if alt_gr || before == Some(0xA5) && ctrl(found) { 0xA5 } else { found })
+}
+
 impl Rebind {
     /// The key among the `button` of the mouse just pressed and the keys down: a button, an ordinary key, or Shift, Ctrl
     /// or Alt alone once let go (held, it can be the start of Alt+Tab). The Windows keys are the system's.
@@ -159,6 +168,8 @@ pub(super) struct Menu {
     values: Option<std::collections::BTreeMap<String, String>>,
     /// The file could not be written last: `values` has what it lacks.
     unwritten: bool,
+    /// The options changed here that `settings.ini` does not have yet, by their place in the state's options.
+    pending: std::collections::BTreeMap<usize, Pick>,
     /// Where the cursor is.
     pub(super) look: super::look::Place,
     /// NVIDIA's shader heap, which Windows asks the player about.
@@ -611,7 +622,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             stop(s);
             bind(s, rb.control, vk);
             show(s);
-        } else if let Some(vk) = raw_vks.iter().copied().find(|&vk| is_modifier(vk)) {
+        } else if let Some(vk) = held_modifier(raw_vks, rb.modifier) {
             rb.modifier = Some(vk);
             s.menu.rebind = Some(rb);
         }
@@ -878,13 +889,32 @@ pub(super) fn change_all(s: &mut State, to: &[(usize, Pick)]) {
         }
         changed.push((o, to, opt.text(opt.wanted)));
         opt.wanted = to;
-        let text = to.map_or("default", |i| opt.def.choices[i].text);
-        s.file.set(opt.def.key, text, opt.def.page);
+        s.menu.pending.insert(o, to);
     }
     if changed.is_empty() {
         return;
     }
-    let saved = match save(&s.path, &s.file.text()) {
+    // The file is read just before it is written: the launcher and the player write it too, with the game open. Only
+    // what was changed here goes in, and waits while the file cannot be read or written.
+    let read = match super::read_text(&s.path) {
+        Ok(text) => {
+            s.file = super::file::File::parse(&text);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    };
+    let written = read.and_then(|()| {
+        for (&o, &to) in &s.menu.pending {
+            let def = s.opts[o].def;
+            s.file.set(def.key, to.map_or("default", |i| def.choices[i].text), def.page);
+        }
+        save(&s.path, &s.file.text())
+    });
+    if written.is_ok() {
+        s.menu.pending.clear();
+    }
+    let saved = match written {
         Ok(()) => format!("written to {}", s.path.display()),
         Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
@@ -1200,6 +1230,10 @@ mod dialog_cap_tests {
         assert_eq!(rb.key(None, &[0xA0, 0x5B], at(600)), None, "Shift while it is held, and the system's key");
         rb.modifier = Some(0xA0);
         assert_eq!((rb.key(None, &[0xA0], at(600)), rb.key(None, &[], at(600))), (None, Some(0xA0)));
+        // AltGr is the right Alt, whichever of its two keys is let go first.
+        assert_eq!(held_modifier(&[0xA2, 0xA5], None), Some(0xA5));
+        assert_eq!(held_modifier(&[0xA2], Some(0xA5)), Some(0xA5));
+        assert_eq!(held_modifier(&[0xA2], None), Some(0xA2));
     }
 
     /// While Windows asks the player for the shader heap (as long as they like, its window perhaps behind the game's), the

@@ -22,7 +22,7 @@ echo  OPTIONAL: Windows Defender exclusion for the compiled pipeline cache
 echo ====================================================================
 echo.
 echo  The first start writes about 75,000 small files (2.5 GB) to:
-echo    %PIPELINES%
+echo    "%PIPELINES%"
 echo  Defender's real-time protection scans each one. Measured on a
 echo  6-core PC it used about 4.5%% of all processor time during that
 echo  first compilation, so expect a few percent at most.

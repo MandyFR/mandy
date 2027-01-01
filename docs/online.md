@@ -213,7 +213,9 @@ the menu from the next start on. `LEONIDA_ONLINE_WITHOUT_MENU=0`: all of this on
 - **Names**: each other player's name over their head with a thin bar of health (pink under a quarter), smaller and
   fainter with the distance. Out of view, a mark at the edge of the screen says which way they are and how far; from
   250 m on the mark is used in view too.
-- **Friends' pin**: a friend's mark is on the minimap, the pause map and the compass. The title's small map pin at their
+- **Friends on the map**: a friend's mark is on the minimap, the pause map and the compass; *More options > Friends on the map*
+  takes them all away (`marks` in `online.ini`, `0` for off), only for who turns it off.
+- **Friends' pin**: it hangs on that mark. The title's small map pin at their
   place on the picture, seen through everything, is off; *More options > Friends' pin on screen* has it when they are far
   (from 75 m on, gone again under 60 m) or always (`pin` in `online.ini`: `0`, `1`, `2`). The point a player puts on the
   map keeps its pin (`crates/leonida-coop/leonida_pins.rs`).

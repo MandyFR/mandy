@@ -35,6 +35,7 @@ import type {
   StartCheck,
   TeamMessage,
   TexturesAhead,
+  CardTextures,
   UpdateInfo,
   Values,
   WrittenBack,
@@ -62,6 +63,8 @@ export const COMMAND_NAMES: readonly string[] = [
   'clear_shader_cache',
   'native_engine',
   'textures_ahead',
+  'card_textures',
+  'clear_card_textures',
   'start_textures',
   'pause_textures',
   'delete_textures',
@@ -223,6 +226,10 @@ export interface Commands {
   pauseTextures(): Promise<void>
   /** Deletes what was made; resolves with the bytes freed. */
   deleteTextures(config: Config): Promise<number>
+  /** The cache of textures for the card: its folder and size. */
+  cardTextures(config: Config): Promise<CardTextures>
+  /** Deletes that cache, and says how many bytes it was. */
+  clearCardTextures(config: Config): Promise<number>
   copyInfo(config: Config, diagnostic: boolean): Promise<string>
   saveLogs(config: Config, diagnostic: boolean): Promise<SavedLogs>
   /** Makes the report to show, on the last run's crash or on nothing in particular; nothing is sent. */
@@ -331,6 +338,8 @@ export function createCommands(invoke: InvokeFn): Commands {
     startTextures: (config, all) => call('start_textures', { config, all }),
     pauseTextures: () => call('pause_textures'),
     deleteTextures: (config) => call('delete_textures', { config }),
+    cardTextures: (config) => call('card_textures', { config }),
+    clearCardTextures: (config) => call('clear_card_textures', { config }),
     copyInfo: (config, diagnostic) => call('copy_info', { config, diagnostic }),
     saveLogs: (config, diagnostic) => call('save_logs', { config, diagnostic }),
     prepareReport: (config, diagnostic, crash) => call('prepare_report', { config, diagnostic, crash }),

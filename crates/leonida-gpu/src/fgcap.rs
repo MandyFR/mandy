@@ -116,20 +116,24 @@ pub(crate) fn interval_us(request: Request, refresh_millihz: Option<u32>, multip
 
 /// The refresh of the screen window `hwnd` is on, in thousandths of a
 /// frame a second (whole hertz: what the display mode gives). Read again
-/// only when the window moves to another screen.
+/// when the window moves to another screen, and every few seconds: the same
+/// screen can be given another refresh.
 pub(crate) fn refresh_of(hwnd: windows::Win32::Foundation::HWND) -> Option<u32> {
     use std::sync::Mutex;
+    use std::time::{Duration, Instant};
     use windows::Win32::Graphics::Gdi::{
         DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW,
         MonitorFromWindow,
     };
-    static LAST: Mutex<Option<(isize, Option<u32>)>> = Mutex::new(None);
+    const KEPT: Duration = Duration::from_secs(5);
+    static LAST: Mutex<Option<(isize, Option<u32>, Instant)>> = Mutex::new(None);
     // SAFETY: a plain query of a window handle (an invalid one gives the nearest screen).
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let key = monitor.0 as isize;
     let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((seen, hz)) = *last
+    if let Some((seen, hz, read)) = *last
         && seen == key
+        && read.elapsed() < KEPT
     {
         return hz;
     }
@@ -145,8 +149,10 @@ pub(crate) fn refresh_of(hwnd: windows::Win32::Foundation::HWND) -> Option<u32> 
     }
     .filter(|&hz| hz > 1)
     .map(|hz| hz * 1000);
-    tracing::info!(refresh_hz = hz.map(|h| h / 1000), "frame generation: the screen the window is on (LEONIDA_FG_FRAME_CAP)");
-    *last = Some((key, hz));
+    if !matches!(*last, Some((seen, was, _)) if seen == key && was == hz) {
+        tracing::info!(refresh_hz = hz.map(|h| h / 1000), "frame generation: the screen the window is on (LEONIDA_FG_FRAME_CAP)");
+    }
+    *last = Some((key, hz, Instant::now()));
     hz
 }
 

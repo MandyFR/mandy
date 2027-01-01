@@ -1,4 +1,5 @@
 {
+  "Microsoft's DirectStorage (dstorage.dll, dstoragecore.dll), from its NuGet package: the card then unpacks the textures the native engine kept. Downloaded only when those are turned on; under Microsoft's licence (LICENSE.txt).": "DirectStorage de Microsoft (dstorage.dll, dstoragecore.dll), de su paquete NuGet: la tarjeta descomprime así las texturas que guardó el motor nativo. Solo se descarga cuando están activadas; con la licencia de Microsoft (LICENSE.txt).",
   "USB drive": "Unidad USB",
   "On a USB drive: many are too slow for this game, and textures then stay blurred or roads are missing. If you see that, move the game's folder to an SSD inside the PC, then choose it in Settings → Game & Paths.": "En una unidad USB: muchas son demasiado lentas para este juego, y entonces las texturas se quedan borrosas o faltan carreteras. Si te pasa, mueve la carpeta del juego a un SSD dentro del PC y elígela en Ajustes → Juego y carpetas.",
   "On an SSD.": "En un SSD.",

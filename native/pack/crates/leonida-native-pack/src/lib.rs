@@ -452,6 +452,8 @@ const FOG_TILES: [u64; 15] = [
 ];
 /// The same for two more, since number 8, which thick mist is made of: two of the sixteen with the height ramps. (The switch is theirs, too.)
 const FOG_RAMPS: [u64; 2] = [0xce30_cb33_0ef3_4306, 0x919b_afe0_17d5_9512];
+/// What sorts the tiles of the screen into the lists of their kinds: ours asks for its threads without a counter since number 8.
+const SCREEN_TILES: u64 = 0xb8f3_f797_9d6b_bc50;
 
 /// The programs the converter makes otherwise with each number of the pack, the oldest first (`PACK_IS` of `apps/game/src/play.rs`, where each number says
 /// why). A pack of an earlier number has all others as they are now, and the next one takes them from it ([`Before`]): so a number may stand here only if
@@ -472,7 +474,7 @@ const CHANGED: &[(u32, fn(u64) -> bool)] = &[
     // (And ours that says which pixels get a ray of the reflections: ours are put into every new pack as this version has them.)
     // (And on NVIDIA's cards the pixel programs that ask a quad for a texture's level: told from the program, [`read_at_the_quads_level_now`].)
     (7, |h| h == CONCRETE || h == LAMPS || FOG_TILES.contains(&h) || GATHERED.contains(&h) || emit::loads_moved(h)),
-    (8, |h| FOG_RAMPS.contains(&h)),
+    (8, |h| FOG_RAMPS.contains(&h) || h == SCREEN_TILES),
 ];
 
 /// Whether what changed since number `since` is known: every number behind it is in [`CHANGED`], and it is none of a later version.
