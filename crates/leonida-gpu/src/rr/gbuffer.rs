@@ -20,7 +20,7 @@
 //! decode reads the copy ([`copy_let_go`]). One read all the same after it was
 //! let go is found when the list is sent ([`was_read`]).
 
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -128,10 +128,52 @@ pub(crate) fn smaller_passed() -> u64 {
     SMALLER_PASSED.swap(0, Relaxed)
 }
 
+/// A near-miss requires all G-buffer bindings except one unexpected colour format, excluding
+/// ordinary passes such as decals, single-target draws, and passes with extra colour targets.
+fn near_gbuffer(formats: &[u32; 9]) -> bool {
+    if formats[MOTION] != RG16_FLOAT || formats[8] == 0 || formats[6] != 0 || formats[7] != 0 {
+        return false;
+    }
+    let mut mismatch = false;
+    for slot in [0, 1, 2, 3, 5] {
+        let format = formats[slot];
+        if format == 0 {
+            return false;
+        }
+        if !matches!(format, RGBA8_UNORM | RGBA8_UNORM_SRGB) {
+            if mismatch {
+                return false;
+            }
+            mismatch = true;
+        }
+    }
+    mismatch
+}
+
+fn say_almost_gbuffer_rejected_with(said: &AtomicBool, formats: &[u32; 9]) {
+    if !said.swap(true, Relaxed) {
+        tracing::info!(
+            ?formats,
+            "DLSS Ray Reconstruction: near-G-buffer target rejected by its formats (said once)"
+        );
+    }
+}
+
+fn say_almost_gbuffer_rejected(formats: &[u32; 9]) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    say_almost_gbuffer_rejected_with(&SAID, formats);
+}
+
 /// Targets were bound: `formats` as [`is_gbuffer`] takes them, `slots` the
 /// title's resources in the colour slots (0 where none).
 pub(crate) fn targets_bound(formats: &[u32; 9], slots: &[usize; 8]) {
-    if !watching() || !is_gbuffer(formats) {
+    if !watching() {
+        return;
+    }
+    if !is_gbuffer(formats) {
+        if near_gbuffer(formats) {
+            say_almost_gbuffer_rejected(formats);
+        }
         return;
     }
     let Some(first) = crate::resource::host_resource(slots[0] as This) else {
@@ -781,6 +823,32 @@ pub(crate) fn guides(render: [u32; 2], now: u64) -> Result<Guides, &'static str>
 mod tests {
     use super::*;
 
+    fn captured_info(run: impl FnOnce()) -> String {
+        use std::io::Write;
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer({
+                let output = output.clone();
+                move || Capture(output.clone())
+            })
+            .finish();
+        tracing::subscriber::with_default(subscriber, run);
+        String::from_utf8(output.lock().unwrap().clone()).unwrap()
+    }
+
     #[test]
     fn a_guide_copy_refusal_warns_once_with_observed_and_expected_values() {
         use std::io::Write;
@@ -821,6 +889,56 @@ mod tests {
         assert!(!is_gbuffer(&[28, 28, 28, 28, 28, 34, 0, 0, 1]));
         assert!(!is_gbuffer(&[29, 28, 28, 28, 28, 28, 0, 0, 1]));
         assert!(!is_gbuffer(&[10, 42, 0, 0, 0, 0, 0, 0, 1]));
+    }
+
+    #[test]
+    fn a_real_gbuffer_is_not_a_near_miss_but_a_one_format_change_is() {
+        let gbuffer = [29, 28, 28, 28, 34, 28, 0, 0, 1];
+        assert!(!near_gbuffer(&gbuffer));
+        assert!(!near_gbuffer(&[28, 28, 28, 28, 34, 28, 0, 0, 1]));
+        assert!(!near_gbuffer(&[29, 28, 28, 28, 28, 28, 0, 0, 1]));
+        assert!(!near_gbuffer(&[10, 42, 0, 0, 0, 0, 0, 0, 1]));
+        assert!(!near_gbuffer(&[29, 28, 28, 28, 34, 28, 28, 0, 1]));
+        let mut one_format_changed = gbuffer;
+        one_format_changed[2] = 42;
+        assert!(near_gbuffer(&one_format_changed));
+    }
+
+    #[test]
+    fn normal_gbuffer_and_ordinary_passes_are_silent() {
+        let gbuffer = [29, 28, 28, 28, 34, 28, 0, 0, 1];
+        let rejected_said = AtomicBool::new(false);
+        let output = captured_info(|| {
+            if near_gbuffer(&gbuffer) {
+                say_almost_gbuffer_rejected_with(&rejected_said, &gbuffer);
+            }
+            for ordinary in [
+                [29, 28, 28, 28, 28, 28, 0, 0, 1],
+                [10, 42, 0, 0, 0, 0, 0, 0, 1],
+                [29, 28, 28, 28, 34, 28, 28, 0, 1],
+            ] {
+                if near_gbuffer(&ordinary) {
+                    say_almost_gbuffer_rejected_with(&rejected_said, &ordinary);
+                }
+            }
+        });
+        assert!(output.is_empty(), "{output}");
+        assert!(!rejected_said.load(Relaxed));
+    }
+
+    #[test]
+    fn a_near_gbuffer_is_said_once_by_the_bind_itself() {
+        let _held = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut miss = [29, 28, 28, 28, 34, 28, 0, 0, 1];
+        miss[2] = 42;
+        let binds = || (0..3).for_each(|_| targets_bound(&miss, &[0; 8]));
+        watch(false);
+        let unwatched = captured_info(binds);
+        watch(true);
+        let watched = captured_info(binds);
+        watch(false);
+        assert!(unwatched.is_empty(), "{unwatched}");
+        assert_eq!(watched.matches("near-G-buffer target rejected").count(), 1, "{watched}");
     }
 
     #[test]
