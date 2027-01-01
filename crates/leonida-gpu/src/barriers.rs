@@ -130,9 +130,15 @@ pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
 const SYNC_NON_PIXEL_SHADING: u32 = 0x2000;
+/// EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO: what writes how
+/// large the compacted copy of a structure gets. The specification does not
+/// say whether BUILD holds it where a build is asked for its size.
+const SYNC_EMIT_RTAS_SIZES: u32 = 0x4000;
 const SYNC_CLEAR_UNORDERED_ACCESS_VIEW: u32 = 0x8000;
 const SYNC_BUILD_RTAS: u32 = 0x80_0000;
 const SYNC_COPY_RTAS: u32 = 0x100_0000;
+/// The stages of work on ray-tracing structures.
+const SYNC_RTAS: u32 = SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_EMIT_RTAS_SIZES;
 const SYNC_SPLIT: u32 = 0x8000_0000;
 /// The syncs D3D12 allows with CONSTANT_BUFFER access (DirectX-Specs
 /// `D3D12EnhancedBarriers.md`, "Access Bits Barrier Sync Compatibility"):
@@ -560,7 +566,7 @@ const STAGES: [(u32, u32); 18] = {
     const VERTEX: u32 = 0x8 | 0x2000 | SYNC_ALL_SHADING | DRAW;
     const PIXEL: u32 = 0x10 | SYNC_ALL_SHADING | DRAW;
     const COMPUTE: u32 = SYNC_COMPUTE_SHADING | 0x2000 | SYNC_ALL_SHADING;
-    const EMIT: u32 = 0x4000;
+    const EMIT: u32 = SYNC_EMIT_RTAS_SIZES;
     const RTAS: u32 = COMPUTE | SYNC_RAYTRACING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS;
     [
         // VERTEX_BUFFER, CONSTANT_BUFFER, INDEX_BUFFER, RENDER_TARGET.
@@ -1307,8 +1313,7 @@ const BUFFER_STAGES: u32 = SYNC_INDEX_INPUT
     | SYNC_COPY
     | SYNC_EXECUTE_INDIRECT
     | SYNC_CLEAR_UNORDERED_ACCESS_VIEW
-    | SYNC_BUILD_RTAS
-    | SYNC_COPY_RTAS;
+    | SYNC_RTAS;
 
 /// [`Wait::CopyBefore`] with `LEONIDA_DEEP_BARRIERS`: [`COPY_SOURCE_WAIT`] with
 /// the stages that use a buffer before in place of ALL (the fetches of indices

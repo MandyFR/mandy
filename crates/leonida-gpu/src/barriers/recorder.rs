@@ -57,8 +57,8 @@ use windows::core::Interface;
 use super::{
     ACCESS_COMMON, ACCESS_CONSTANT_BUFFER, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_INDEX_BUFFER, ACCESS_INDIRECT_ARGUMENT,
     ACCESS_NO_ACCESS, ACCESS_RTAS_READ, ACCESS_RTAS_WRITE, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS,
-    Global, LAYOUT_UNDEFINED, SYNC_ALL, SYNC_ALL_SHADING, SYNC_BUILD_RTAS, SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
-    SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_COPY_RTAS, SYNC_NON_PIXEL_SHADING, SYNC_NONE, SYNC_PIXEL_SHADING,
+    Global, LAYOUT_UNDEFINED, SYNC_ALL, SYNC_ALL_SHADING, SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
+    SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_NON_PIXEL_SHADING, SYNC_NONE, SYNC_PIXEL_SHADING, SYNC_RTAS,
     SYNC_VERTEX_SHADING, Texture, record, stages,
 };
 use super::duetwins::{Due, Step};
@@ -78,11 +78,13 @@ use crate::host::HostList;
 /// Every access is one the DirectX specification allows with a stage named
 /// beside it (`D3D12EnhancedBarriers.md`, "Access Bits Barrier Sync
 /// Compatibility"): the scratch memory's unordered access with
-/// COMPUTE_SHADING, the inputs' SHADER_RESOURCE with both.
+/// COMPUTE_SHADING, the inputs' SHADER_RESOURCE with both. The third stage
+/// of work on structures ([`SYNC_RTAS`]) is the one that writes compacted
+/// sizes, which these builds are asked for as they are recorded.
 pub(super) const RT_BEFORE: Global = Global {
     sync: [
-        SYNC_ALL_SHADING | SYNC_CLEAR_UNORDERED_ACCESS_VIEW | SYNC_COPY | SYNC_BUILD_RTAS | SYNC_COPY_RTAS,
-        SYNC_COMPUTE_SHADING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS,
+        SYNC_ALL_SHADING | SYNC_CLEAR_UNORDERED_ACCESS_VIEW | SYNC_COPY | SYNC_RTAS,
+        SYNC_COMPUTE_SHADING | SYNC_RTAS,
     ],
     access: [
         ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST | ACCESS_RTAS_WRITE,
@@ -94,10 +96,7 @@ pub(super) const RT_BEFORE: Global = Global {
 /// destination, or of which the second reads the first (a top level behind
 /// the bottom levels of its call).
 pub(super) const RT_BETWEEN: Global = Global {
-    sync: [
-        SYNC_COMPUTE_SHADING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS,
-        SYNC_COMPUTE_SHADING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS,
-    ],
+    sync: [SYNC_COMPUTE_SHADING | SYNC_RTAS, SYNC_COMPUTE_SHADING | SYNC_RTAS],
     access: [
         ACCESS_UNORDERED_ACCESS | ACCESS_RTAS_WRITE,
         ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS | ACCESS_RTAS_READ | ACCESS_RTAS_WRITE,
@@ -110,8 +109,8 @@ pub(super) const RT_BETWEEN: Global = Global {
 /// copies and clears after.
 pub(super) const RT_AFTER: Global = Global {
     sync: [
-        SYNC_COMPUTE_SHADING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS,
-        SYNC_ALL_SHADING | SYNC_CLEAR_UNORDERED_ACCESS_VIEW | SYNC_COPY | SYNC_BUILD_RTAS | SYNC_COPY_RTAS,
+        SYNC_COMPUTE_SHADING | SYNC_RTAS,
+        SYNC_ALL_SHADING | SYNC_CLEAR_UNORDERED_ACCESS_VIEW | SYNC_COPY | SYNC_RTAS,
     ],
     access: [
         ACCESS_UNORDERED_ACCESS | ACCESS_RTAS_WRITE,
@@ -1973,6 +1972,28 @@ mod tests {
         assert_eq!(RT_AFTER.sync[0], RT_BEFORE.sync[1]);
         assert_eq!(RT_AFTER.sync[1], RT_BEFORE.sync[0]);
         assert_eq!(RT_BETWEEN.sync, [RT_BEFORE.sync[1]; 2]);
+    }
+
+    /// With a build the card writes how large the structure's compacted copy
+    /// gets, and a copy takes that on. The specification has a stage for it
+    /// beside those of building and of copying structures: the waits that
+    /// name the two name it too, on the side of the builds and on the other.
+    #[test]
+    fn the_waits_of_the_builds_name_the_stage_that_writes_sizes() {
+        /// D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.
+        const SIZES: u32 = 0x4000;
+        for g in [RT_BEFORE, RT_BETWEEN, RT_AFTER] {
+            assert!(g.sync.iter().all(|sync| sync & SIZES != 0), "{g:x?}");
+        }
+        // The copy of a size, behind the build that wrote it.
+        assert!(RT_AFTER.access[0] & ACCESS_UNORDERED_ACCESS != 0);
+        assert!(RT_AFTER.sync[1] & SYNC_COPY != 0 && RT_AFTER.access[1] & ACCESS_COPY_SOURCE != 0);
+        // The waits for buffers name it too, so that [`covers`] would hold if
+        // they were ever owed together with these. Today they are not.
+        for g in [super::super::BUFFERS, super::super::BUFFERS_AFTER_COPY] {
+            assert!(g.sync[1] & SIZES != 0, "{g:x?}");
+        }
+        assert!(super::super::BUFFERS.sync[0] & super::super::BUFFERS_BEFORE_COPY.sync[0] & SIZES != 0);
     }
 }
 
