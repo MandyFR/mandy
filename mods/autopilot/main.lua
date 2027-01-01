@@ -142,6 +142,7 @@ local config = {
   autopilot_benchmark = false, -- at the start: the benchmark (laps of circuit.txt)
   benchmark_laps = 1,          -- how many laps the benchmark drives
   benchmark_exit = false,      -- end the title once the benchmark's report is written
+  benchmark_fixed_day = false, -- hold noon and am_sunny during the benchmark
   -- While the benchmark runs (each can be turned off here or on the page):
   no_damages = true,           -- the vehicle and the player take no damage (no dents, no burst tyres)
   infinite_fuel = true,        -- the tank is kept full (the title has no native for its fuel: what is left is
@@ -982,6 +983,10 @@ local function bench_stop(why, done)
   if #bench.laps > 0 or (bench.skips or 0) > 0 then bench_report(done) end
   if bench.protected then bench_options(bench.protected, me, false, bench.protected) end
   if bench.no_npc then bench_population(false) end
+  if bench.fixed_day then
+    leonida.game("pause 0")
+    leonida.game("weather free")
+  end
   bench = nil
   if on then set_on(false, why) else tell(why) end
   if done and config.benchmark_exit then leonida.exit(3) end
@@ -1056,6 +1061,18 @@ local function bench_think()
       -- What was set is kept with it, so the end puts back the same, whatever the page says by then.
       bench.protected = { vehicle[1], vehicle[2], no_damages = config.no_damages, infinite_fuel = config.infinite_fuel }
       bench_options(bench.protected, me, true, bench.protected)
+      if config.benchmark_fixed_day then
+        bench.fixed_day = true
+        for _, command in ipairs({ "time 12", "pause 1", "weather am_sunny" }) do
+          local ok, why = leonida.game(command)
+          if not ok then
+            bench_stop("Benchmark stopped: " .. command .. ": " .. tostring(why))
+            return "Off"
+          end
+        end
+        -- Give the queued actions and lighting a moment before timing the laps.
+        bench.go_at = leonida.time() + 2
+      end
       say(string.format("Benchmark options: no_damages %s, infinite_fuel %s, no_npc %s",
         tostring(config.no_damages), tostring(config.infinite_fuel), tostring(config.no_npc)))
     end
