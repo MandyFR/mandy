@@ -1,6 +1,6 @@
 //! Functions of the engine's own that ours are in the place of, for they come to the same sooner (`leonida-sooner`, which the usual engine has too).
 //!
-//! Each group has a switch, `LEONIDA_NATIVE_SOONER_CURVES`, `_HIDDEN`, `_WAITS`, `_BALLS`, `_KEYS`, `_STAGES`, `_MARKS`, `_LINES` and `_GRIDS`: with `0` the engine's own run, as they did. So they do on a
+//! Each group has a switch, `LEONIDA_NATIVE_SOONER_CURVES`, `_HIDDEN`, `_WAITS`, `_BALLS`, `_FILTER`, `_KEYS`, `_STAGES`, `_MARKS`, `_LINES` and `_GRIDS`: with `0` the engine's own run, as they did. So they do on a
 //! processor without AVX2, and where the code is another than the one ours were compared with.
 
 /// # Safety
