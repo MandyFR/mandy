@@ -7,8 +7,12 @@
 //! run that wrote it ended in between, and the program is left out, unless the player's switch says what to do.
 //!
 //! It holds for the driver it was written with: another one gets a try of its own, and so does another form of the program
-//! ([`FORM`]). It may also be there because the PC or the game was stopped in just those frames: then something thin is
-//! missing that could have been drawn. That is taken for the smaller harm.
+//! ([`FORM`]). A run that draws another one, for the player's switch says so, writes none and leaves the one there is. It is of
+//! this one program: none is kept of its near twin, whose form changes with it, for no lost card is known to have stopped there;
+//! the twin is drawn again after any loss.
+//!
+//! The file may also be there because the PC or the game was stopped in just those frames: then something thin is missing that
+//! could have been drawn. That is taken for the smaller harm.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -17,8 +21,9 @@ use std::sync::{Mutex, PoisonError};
 
 use super::MESH;
 
-/// Which form of the program a card was lost with: one more each time what is drawn by itself changes.
-const FORM: u32 = 1;
+/// Which form of the program a card was lost with: one more each time what is drawn by itself changes. 1 had its division made
+/// without 64-bit numbers, 2 has its corners held within bounds as well.
+const FORM: u32 = 2;
 /// So many frames after the card came through, it is through.
 const LATER: u64 = 10;
 
@@ -104,11 +109,24 @@ mod tests {
         assert!(!first.frame_begins(900) && run().lost_before());
         assert!(!Kept::of(data.path(), DRIVER + 1).lost_before(), "another driver has its own try");
         let text = std::fs::read_to_string(data.path().join("rtx50-first-draw.txt")).unwrap();
-        assert_eq!(text, format!("mesh program {MESH}, form 1, driver 32.0.15.7628\n"));
+        assert_eq!(text, format!("mesh program {MESH}, form 2, driver 32.0.15.7628\n"));
         // That other driver's loss takes the place of this one's.
         let other = Kept::of(data.path(), DRIVER + 1);
         other.goes();
         assert!(Kept::of(data.path(), DRIVER + 1).lost_before() && !run().lost_before());
+    }
+
+    /// Where a card was lost with the form before, by a build between two releases: the new one has a try, and a loss with it is
+    /// kept as its own.
+    #[test]
+    fn a_card_lost_with_the_form_before_tries_this_one() {
+        let data = tempfile::tempdir().unwrap();
+        let file = data.path().join("rtx50-first-draw.txt");
+        std::fs::write(&file, format!("mesh program {MESH}, form 1, driver 32.0.15.7628\n")).unwrap();
+        let kept = Kept::of(data.path(), DRIVER);
+        assert!(!kept.lost_before());
+        kept.goes();
+        assert!(kept.lost_before() && std::fs::read_to_string(&file).unwrap().contains("form 2"));
     }
 
     #[test]
