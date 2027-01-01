@@ -38,6 +38,9 @@ library() { # <name> <its source, but for the version> <what that ends with> <fi
   at=${at//VERSION/${from##*/$name-}}; printf '%s:\n  %s/%s%s\n' "$name" "$at" "${from##*/}" "$end" >> "$work/libraries"
 }
 licences wine "$built/crossover/sources/wine" LICENSE COPYING.LIB
+# (Our own patch goes with it: a Wine built without it breaks its heap now and then. docs/macos.md, `make-pack`.)
+grep -q "its neighbour's are its own" "$built/crossover/sources/wine/dlls/ntdll/heap.c" || stop "Wine was built without patches/ntdll-heap-group-flag.patch"
+licences wine "$(cd "$(dirname "$0")" && pwd)/patches" ntdll-heap-group-flag.patch
 library gmp https://ftp.gnu.org/gnu/gmp .tar.xz COPYING.LESSERv3 COPYINGv2 COPYINGv3
 library nettle https://ftp.gnu.org/gnu/nettle .tar.gz COPYING.LESSERv3 COPYINGv2 COPYINGv3
 library gnutls https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8 .tar.xz COPYING.LESSERv2
@@ -87,6 +90,7 @@ cat > "$work/wine/SOURCES.txt" <<T
 Wine (LGPL-2.1-or-later), as CodeWeavers have it in CrossOver ${CROSSOVER_VERSION:-26.3.0}:
   https://media.codeweavers.com/pub/crossover/source/crossover-sources-${CROSSOVER_VERSION:-26.3.0}.tar.gz
 with the patches of https://github.com/sahib453/WinMac (tools/macos/patches), built by its tools/macos/build-crossover-wine.sh.
+Mandy's own patch on top of them is in the folder licenses/wine: ntdll-heap-group-flag.patch (dlls/ntdll/heap.c, a mark of the small blocks' heap set under its lock).
 The libraries beside it are built by its tools/macos/build-deps.sh. Each may be replaced:
 $(cat "$work/libraries")
 The licences of all of them are in the folder licenses. Nothing of Apple's is in here.

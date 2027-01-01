@@ -197,8 +197,10 @@ Measured on the Mac above unless it says otherwise.
 * **A place told to show nothing goes on showing what it did**: D3DMetal does not do `D3D12_TILE_RANGE_FLAG_NULL` over a tile that had memory (WinMac found it too). So a tile of
   noughts is put there instead (`render/mapper.rs`, `noughts`). What is written to such a place is seen in all of them, where on a PC it is lost.
 * **Wine's `RtlVirtualUnwind2`** writes the handler without asking whether there is a place for it and does not look at the stack's limits (`leonida-native-loader`, `crash.rs`).
-* `make-pack` died or stood still in Wine's own heap four times between 27 and 31 December 2026 (`find_free_block` in its `ntdll`). A list there is broken by then; what breaks it is not known, and under
-  Windows it was seen once, as `0xC0000374`. Wine does not look whether its heap is whole, so there `make-pack` goes round in that list for ever, and says all the while how far it is. Started again it goes on where
+* `make-pack` died or stood still in Wine's own heap four times between 27 and 31 December 2026 (`find_free_block` in its `ntdll`). Wine broke a list there itself: `group_allocate` in `dlls/ntdll/heap.c` marked its
+  block after it had let go of the heap's lock, and another thread that gave back or took the block before it changed the same byte then. One of the two was lost, and the heap took a block in use for a free one. A program of
+  our own with nothing but `HeapAlloc`, `HeapReAlloc` and `HeapFree` on 13 threads broke it after 62 thousand million steps, and five times of five within 15 seconds where that moment was made longer; with the mark
+  under the lock it held. The Wine given out since 2.2.7 has it so (`tools/macos/patches/ntdll-heap-group-flag.patch`); Wine 12.0-rc3 has not. One without it does not look whether its heap is whole, so there `make-pack` goes round in that list for ever, and says all the while how far it is. Started again it goes on where
   it was, and the game's start does that by itself: one that dies, or on a Mac has made nothing new for three minutes, is begun again, three times in all at the most (`play.rs`, `to_its_end`, `ends_what_stands`).
   The one pack that was finished behind such a stop has the same 38,088 programs as one made in one go.
 * **The test of depth bounds is said to be there and is not done** (WinMac found it too): `draws_of_every_kind_make_the_picture_they_should` fails for it. 226 of the 99,323 pipelines ask
