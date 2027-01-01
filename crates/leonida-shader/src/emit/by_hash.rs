@@ -1149,6 +1149,8 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let digest = super::halved_products::keyed(digest, h);
     // And corners held within bounds (`bounded_positions::PROGRAMS`).
     let digest = super::bounded_positions::keyed(digest, h);
+    // And a group's number put together from two (`folded_groups::PROGRAMS`).
+    let digest = super::folded_groups::keyed(digest, h);
     // option-only: end
     // And the ray-tracing diagnostics switched on, for those programs too.
     rt_diagnostics_keyed(digest, rt_diagnostics_of(h, super::sites::rt_diagnostics()))
@@ -1660,7 +1662,8 @@ mod tests {
         // (and the counts of an Intel card's rays, `emit::amd::JOINED_ADDS`)
         // (and the products without a 64-bit number, `emit::halved_products`)
         // (and the corners held within bounds, `emit::bounded_positions`)
-        assert_eq!(scoped.len(), 18);
+        // (and a group's number put together from two, `emit::folded_groups`)
+        assert_eq!(scoped.len(), 19);
         assert!(scoped[8..].iter().all(|s| !core.contains(s) && !aux.contains(s)));
         // Their tests are an auxiliary source more. The count of those below stands in the key of an AMD host, where a
         // new number would cost its players every translation: the file is looked at here, and not counted there.

@@ -140,6 +140,8 @@ pub mod vignette;
 mod bounded_positions;
 pub use bounded_positions::{bounded_positions, set_bounded_positions};
 mod class_bits;
+mod folded_groups;
+pub use folded_groups::folds_groups;
 mod halved_products;
 pub use halved_products::{halved_products, set_halved_products};
 mod lifted_limits;
