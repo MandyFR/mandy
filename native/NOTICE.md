@@ -108,6 +108,9 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
 - **Sunlight in pictures more than 4096 pixels wide** (`leonida_native_shader` `emit/by_hash/code.rs`, "Lighting tiles", and the same word in
   sixteen programs of `shaders/replace`): the places in the title's programs and the wider word are kelvaroq's, by fablinoo and
   contributors (GPL-3.0-or-later), by way of Vodka (`github.com/skuza-oss/vodka` pull request 3916 by challi1337, GPL-3.0-or-later).
+- **The tile balance of the ray traced shadows held to its twelve slices** (`leonida_native_shader` `emit/by_hash/code.rs`, "What the tiles of the sun's ray
+  traced shadows cost"): larp-more-better by cuddlyblanket (`v0.8.1`, `82a3657`, `crates/larp-shader/src/emit/tile_balance.rs`, GPL-3.0-or-later), by way of
+  the classic engine, which has the same two words. Written here: the test.
 - **Room for every recording job, a thread that waits for its turn at a queue** (`leonida-native-pc` `engine/phase_room.rs`, `engine/queue_put.rs`,
   and `engine/mapped.rs` for their tests): Clancy 2.1 (GPL-3.0-or-later), by way of Hustler AMD (`6c78810`, GPL-3.0-or-later).
 - **When a recording job may go ahead of its turn, and recording threads that are woken late** (`leonida-native-pc` `engine/order.rs`, "What keeps a
