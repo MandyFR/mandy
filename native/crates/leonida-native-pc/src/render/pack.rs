@@ -424,6 +424,12 @@ impl Pack {
         (is_other && *code != *ours).then_some(code)
     }
 
+    /// Whether `code` is what the pack itself has for program `hash`.
+    #[cfg(test)]
+    pub(super) fn is_its_own(&self, hash: u64, stage: Stage, code: &[u8]) -> bool {
+        self.entry((hash, stage, USUAL)).is_some_and(|entry| *self.code(entry) == *code)
+    }
+
     /// The code of a joined program: of `stage` `Mesh` under a key of [`super::joined`], of `Pixel` or `Quad` under the program's hash.
     /// What it reads stands with the usual form.
     pub fn joined(&self, key: u64, stage: Stage) -> Option<Code> {
