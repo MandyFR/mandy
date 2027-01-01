@@ -676,6 +676,13 @@ What takes long is done outside the books' lock, which every thread that writes 
 processor reads is laid out there. The buffers a rush needed go back one by one, once each has rested for 30 seconds (`LEONIDA_NATIVE_ROWS_GO=0`: only when
 nobody has laid out rows for a while, which in play is never).
 
+**New textures in play.** Once the world is drawn a frame has 4 ms for making new ones (`LEONIDA_NATIVE_FILES_NEW_MS`), so that a turn of the camera is spread over
+a few frames. But a fast drive wants some 2,900 a second, and frames of 44 ms do not let go of as many. What waits keeps its rows in the 256 MiB there are
+for them, and when those are full neither the threads that read the files nor those that bring what a frame waits for get on; longer frames let even
+less go. So nothing waits for that longer than 100 ms, by the clock and not by frames: then frames have eight times as long (32 ms at least), until they needed no more than their
+4 ms for half a second. And while somebody waits for room for rows, and for half a second after, nothing is held at all (`NewTextures::relieve`; the log's line says how often too much
+waited). `LEONIDA_NATIVE_FILES_NEW_RELIEF=0`: for as many frames as it takes.
+
 Whole textures nobody shows any more are kept by their name in the files and their first level, for as long as Windows says the card has room (1 GB is left
 to everybody else, and with more than 12 GB a third of what is beyond them), and 128 MiB of them at the most (`LEONIDA_NATIVE_KEPT_TEXTURES_MB`). When the
 engine wants one again nothing is read.
@@ -1922,6 +1929,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_PIPELINES_IN_PLAY=<n>` | so many threads at the most make pipelines ahead in play (2); `0`: as many as while it loads |
 | `LEONIDA_NATIVE_PIPELINES_AGAIN=0` | a pipeline the driver refuses in play has failed for good; without this it is asked for again up to five times within a minute and a half, unless its description is wrong, and what it draws is left out meanwhile |
 | `LEONIDA_NATIVE_FILES_NEW_MS=<ms>` | once the world has been drawn, new streamed textures get 4 ms per frame by default in `CreatePlacedResource2`. A creation already started runs to completion. Urgent jobs, cache hits and finer levels do not spend this budget. A deferred job keeps later work for the same handle behind it. The worker retries while jobs are deferred and renews the budget after 100 ms without a new frame. `0` or `off` disables the limit. |
+| `LEONIDA_NATIVE_FILES_NEW_RELIEF=0` | what that budget holds back waits for as many frames as it takes; without this for 100 ms at the most, and not at all while somebody waits for room for rows ("New textures in play") |
 | `LEONIDA_NATIVE_FILES_AHEAD=0` | first views of textures and urgent reads do not go before finer levels and reads that may wait |
 | `LEONIDA_NATIVE_ROWS_GO=0` | buffers a rush of textures needed stay as long as any texture comes |
 | `LEONIDA_NATIVE_RENDER_HAND_ALL=1` | a depth texture is copied to its twins before every program that writes them, also before the two that write all of a plane (`layouts.rs`, `whole`) |

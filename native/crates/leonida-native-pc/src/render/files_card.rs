@@ -103,6 +103,20 @@ const PLACEMENT: u64 = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64;
 const PITCH: u32 = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
 // Origin: NOTICE.md.
 const NEW_TEXTURE_BUDGET: Duration = Duration::from_millis(4);
+/// That spreads a burst, as when the camera turns, over a few frames. It must not hold back a stream that goes on: whoever drives fast wants some 2,900 textures
+/// a second, more than frames of 44 ms let go. What waits keeps its rows in the [`CHUNKS`], and when those are full neither the threads that read the
+/// files nor those that bring what a frame waits for get on. So nothing waits for that longer than this, however long frames take ([`NewTextures::relieve`]).
+const HELD_MOST: Duration = Duration::from_millis(100);
+/// From then on frames may spend so many times as much, and at least so long, until they needed no more than their share for [`QUIET`].
+const RELIEF_TIMES: u32 = 8;
+const RELIEF_AT_LEAST: Duration = Duration::from_millis(32);
+const QUIET: Duration = Duration::from_millis(500);
+
+/// `LEONIDA_NATIVE_FILES_NEW_RELIEF=0`: it waits for as many frames as it takes.
+fn relieves() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::stays_on("LEONIDA_NATIVE_FILES_NEW_RELIEF"))
+}
 
 fn new_texture_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
@@ -935,6 +949,8 @@ pub(super) struct Counts {
     parts_kept: AtomicU64,
     /// Times somebody had to wait for room to lay rows out in.
     waits: AtomicU64,
+    /// Times something had waited too long for a frame with time for new textures ([`NewTextures::relieve`]).
+    relieved: AtomicU64,
     read_back: AtomicU64,
     /// Textures that moved, their bytes, and heaps that were to become empty: did, did not.
     moved: AtomicU64,
@@ -974,6 +990,8 @@ pub(super) struct Card {
     heap_made: Condvar,
     /// A closed list waits for a heap's memory, and gives its rows back once it was sent ([`Self::execute`]).
     held_back: AtomicBool,
+    /// How many threads wait for room for rows.
+    starved: AtomicU32,
     graves: Mutex<Vec<Grave>>,
     /// Textures let go that the next of their shape may have. (Never locked together with the heaps.)
     spares: Mutex<Spares<ID3D12Resource>>,
@@ -1066,6 +1084,7 @@ impl Card {
                 making: Default::default(),
                 heap_made: Condvar::new(),
                 held_back: AtomicBool::new(false),
+                starved: AtomicU32::new(0),
                 graves: Mutex::default(),
                 spares: Mutex::default(),
                 keeps_spares: super::stays_on("LEONIDA_NATIVE_FILES_AGAIN"),
@@ -1551,7 +1570,7 @@ impl Card {
         if bytes > CHUNK / 2 {
             return Ok((self.chunk(bytes, Kind::Copies)?, 0));
         }
-        let mut waited = false;
+        let mut waited = None;
         let mut widening = None;
         loop {
             {
@@ -1590,12 +1609,18 @@ impl Card {
                 }
             }
             widening = None;
-            if !waited {
+            waited.get_or_insert_with(|| {
                 self.counts.waits.fetch_add(1, Relaxed);
-                waited = true;
-            }
+                self.starves()
+            });
             std::thread::sleep(Duration::from_micros(300));
         }
+    }
+
+    /// Somebody waits for room for rows. What is held for a later frame has some: until what this gives back goes, nothing is held.
+    fn starves(&self) -> Starved<'_> {
+        self.starved.fetch_add(1, Relaxed);
+        Starved(&self.starved)
     }
 
     /// Whether the card, or the worker, has something of ours to do.
@@ -2107,7 +2132,7 @@ impl Card {
         let cut = if self.barriers { String::new() } else { format!(", {} cut short for want of a barrier", n(&c.cut)) };
         format!(
             "{} textures there with {} MiB in {heaps} heaps and {small} small ones ({} MiB, {} free); {} made in {:.0} ms ({} failed, {} were one let go before; {rest} rest with {} MiB); {} lists ({} of them before finer levels{cut}) copied {} MiB in {} parts and {} \
-             from older textures; {room} buffers for rows, {} waits for room; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not; {} MiB of heaps beside the card, {} MiB moved out by Windows; \
+             from older textures; {room} buffers for rows, {} waits for room, {} times too much waited for a later frame; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not; {} MiB of heaps beside the card, {} MiB moved out by Windows; \
              GPU-visible snapshots {} MiB ({} MiB used); {} heaps made in {:.1} ms, the longest since the last line {:.1}; {} lists waited for a heap's memory, {:.1} ms, the longest since the last line {:.1}",
             n(&c.alive),
             n(&c.alive_bytes) >> 20,
@@ -2124,6 +2149,7 @@ impl Card {
             n(&c.parts),
             n(&c.parts_kept),
             n(&c.waits),
+            n(&c.relieved),
             n(&c.read_back),
             n(&c.moved),
             n(&c.moved_bytes) >> 20,
@@ -2307,15 +2333,52 @@ fn fill_captures(card: &Card, list: &ID3D12GraphicsCommandList7, captures: &[(Ca
     }
 }
 
+/// See [`Card::starves`].
+struct Starved<'a>(&'a AtomicU32);
+
+impl Drop for Starved<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
 #[derive(Default)]
 struct NewTextures {
     frame: u64,
     since: Option<Instant>,
     limit: Duration,
     spent: Duration,
+    /// Since when there was always something that waited because its frame had spent enough.
+    held: Option<Instant>,
+    /// Something was held for too long, and this is when a frame last needed more than its share.
+    relief: Option<Instant>,
+    /// When somebody last waited for room for rows ([`Card::starves`]).
+    lifted: Option<Instant>,
 }
 
 impl NewTextures {
+    /// Looks whether something was held for [`HELD_MOST`], or keeps somebody from laying rows out (then nothing is held). It goes by the clock and not by
+    /// frames: those may take so long because of what is held. Whether it begins now.
+    fn relieve(&mut self, now: Instant, starved: bool) -> bool {
+        let lately = |t: &Instant| now.saturating_duration_since(*t) < QUIET;
+        self.lifted = if starved { Some(now) } else { self.lifted.filter(lately) };
+        self.relief = self.relief.filter(lately);
+        let went_on = self.relief.is_some();
+        if starved || self.held.is_some_and(|t| now.saturating_duration_since(t) >= HELD_MOST) || went_on && self.spent >= self.limit {
+            (self.relief, self.held) = (Some(now), None);
+        }
+        self.relief.is_some() && !went_on
+    }
+
+    /// Of a look at the queue: whether something is `held` for a later frame, and whether anything is `left` in it.
+    fn holds(&mut self, now: Instant, held: bool, left: bool) {
+        if held {
+            self.held.get_or_insert(now);
+        } else if !left {
+            self.held = None;
+        }
+    }
+
     fn refresh(&mut self) {
         self.turn(super::frames::now(), Instant::now());
     }
@@ -2327,7 +2390,8 @@ impl NewTextures {
     }
 
     fn full(&self) -> bool {
-        self.spent >= self.limit
+        let limit = if self.relief.is_some() { (self.limit * RELIEF_TIMES).max(RELIEF_AT_LEAST) } else { self.limit };
+        self.lifted.is_none() && self.spent >= limit
     }
 }
 
@@ -2421,6 +2485,9 @@ impl Worker {
                         &mut queue.rest
                     });
                 }
+                if jobs.is_empty() && queue.rest.is_empty() {
+                    self.new_textures.held = None;
+                }
                 let paced = budget.is_some() && !hurried && !jobs.is_empty();
                 queue.recording = paced;
                 (jobs, paced)
@@ -2430,6 +2497,10 @@ impl Worker {
             }
             if let Some(limit) = budget.filter(|_| paced) {
                 self.new_textures.limit = limit;
+                let now = Instant::now();
+                if relieves() && self.new_textures.relieve(now, card.starved.load(Relaxed) > 0) {
+                    card.counts.relieved.fetch_add(1, Relaxed);
+                }
                 let mut waiting = HashSet::new();
                 let mut unfilled = HashSet::new();
                 let deferred: Vec<_> = jobs
@@ -2453,6 +2524,7 @@ impl Worker {
                     .collect();
                 self.deferred |= !deferred.is_empty();
                 let mut queue = card.jobs.lock();
+                self.new_textures.holds(now, !deferred.is_empty(), !queue.rest.is_empty());
                 for job in deferred.into_iter().rev() {
                     queue.rest.push_front(job);
                 }
@@ -3854,6 +3926,61 @@ mod tests {
         assert!(matches!(goes(2 * much, 0), Back::No), "full, but too soon");
         since(APART);
         assert!(matches!(goes(2 * much, 0), Back::Wanted(_)));
+    }
+
+    #[test]
+    fn nothing_waits_for_a_later_frame_for_long() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut new = NewTextures { limit: NEW_TEXTURE_BUDGET, ..NewTextures::default() };
+        new.turn(1, start);
+        new.spent = NEW_TEXTURE_BUDGET;
+        new.holds(start, true, true);
+        assert!(new.full() && !new.relieve(at(99), false) && new.full(), "a burst is spread");
+        // What goes meanwhile does not end it, as long as something is left.
+        new.holds(at(50), false, true);
+        assert!(new.relieve(at(100), false) && !new.full());
+        new.spent = NEW_TEXTURE_BUDGET * RELIEF_TIMES;
+        assert!(new.full(), "more than a frame's share, but not all there is");
+        // Who waits for room for rows lifts that too, and for a moment after.
+        assert!(!new.relieve(at(101), true) && !new.full());
+        new.spent = NEW_TEXTURE_BUDGET / 2;
+        assert!(!new.relieve(at(600), false) && new.lifted.is_some());
+        new.relieve(at(601), false);
+        assert!(new.lifted.is_none() && new.relief.is_none(), "frames needed no more than their share for half a second");
+        new.spent = NEW_TEXTURE_BUDGET;
+        assert!(new.full());
+        new.holds(at(700), true, true);
+        new.holds(at(701), false, false);
+        assert!(!new.relieve(at(900), false), "nothing is left that waits");
+    }
+
+    /// Who drives fast, with the figures of a player's log: 2,900 textures a second of 45 us each, and frames of 44 ms.
+    #[test]
+    fn a_stream_that_goes_on_is_not_held_back() {
+        const EACH: Duration = Duration::from_micros(45);
+        let drive = |relieves: bool| {
+            let start = Instant::now();
+            let (mut new, mut queue, mut most) = (NewTextures { limit: NEW_TEXTURE_BUDGET, ..NewTextures::default() }, 0u64, 0);
+            for frame in 1..200u64 {
+                let now = start + Duration::from_millis(44 * frame);
+                queue += 2900 * 44 / 1000;
+                if relieves {
+                    new.relieve(now, false);
+                }
+                new.turn(frame, now);
+                while queue > 0 && !new.full() {
+                    (queue, new.spent) = (queue - 1, new.spent + EACH);
+                }
+                new.holds(now, queue > 0, queue > 0);
+                most = most.max(queue);
+            }
+            (queue, most)
+        };
+        let (left, _) = drive(false);
+        assert!(left > 5_000, "{left}");
+        let (left, most) = drive(true);
+        assert!(left == 0 && most < 200, "{left} {most}");
     }
 
     #[test]
