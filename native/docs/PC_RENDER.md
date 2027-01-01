@@ -1030,6 +1030,9 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   lists were there (`LEONIDA_NATIVE_USUAL`, sixteen bytes each; the test `the_names_for_a_build` makes the file, what most runs have first), and a
   start makes these, too, behind what this PC drew with and within the same room, as far as they are on disk. Of the last 700 that run met, the
   lists of eight others had 656. To find 5,047 names in the lists takes 0.2 s.
+* **And what these fade with.** What is drawn whole fades in or out some time, and that is a pipeline of its own (the quad mask), which the first draw that fades stood
+  still for where no list had it. Behind the two above the start makes up to 512 of them, of the kinds that fade (the world's, and those something of these lists
+  faded in), which count against the same room as `preload.rs`. Not where only 4,096 may stay. `LEONIDA_NATIVE_FADES_FIRST=0`: when one is drawn with.
 * **What was met on other PCs** and the list of `leonida.exe` does not have can be handed in when it is built, too (`LEONIDA_NATIVE_ELSEWHERE=<file>`, in the
   form of `created.rs`: hashes of programs and states, no program). The step before play makes them with the rest
   (`LEONIDA_NATIVE_PIPELINES_ELSEWHERE=0`: not). Neither file is kept in the source; without them there are none.
@@ -2081,6 +2084,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_PATCH_INSERTQ=0` | on processors without `insertq` (Intel's) each one the game runs is an exception done in software, some 4 microseconds each; without this the first one at a place makes that place a call to native code, some 4 nanoseconds |
 | `LEONIDA_NATIVE_TARGETS_AHEAD=0` | the engine's own pictures for the entry to the world, some 650 at once, are each made when they are needed; without this a thread makes those of the last run while the game loads, as long as 2 GiB of the card stay free, and lets go what nobody wanted |
 | `LEONIDA_NATIVE_HAIR_PIECES=0` | the engine's buffer of hair strands has memory as a whole, and not where its parts lie (`hair_pieces.rs`) |
+| `LEONIDA_NATIVE_FADES_FIRST=0` | the forms with the quad mask of what the start makes are made when something first fades, where no list has them (`Programs::fades`) |
 | `LEONIDA_NATIVE_UPSCALER_ANSWERS_AT_ONCE=0` | the engine's questions to the upscaler (where the next picture lies within a pixel, and how many such places there are) wait until nobody records a picture with it, as before; without this only those to AMD's FSR, which answers them itself (`dlss.rs`, `asks_context`) |
 | `LEONIDA_NATIVE_UNHELD=0` | the last job of a view looks without end for a thing the frame's map does not have, which stops the game; without this such a thing is left out of that view for the frame |
 | `LEONIDA_NATIVE_CACHED_PARTS=0` | a block of 64 KiB in which a thread was at work while it was copied is copied again whole; without this only the parts of 2 KiB somebody was at |

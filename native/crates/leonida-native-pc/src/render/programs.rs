@@ -232,6 +232,21 @@ impl Programs {
         all
     }
 
+    /// Makes the forms that those fade with which [`Self::ahead`] and [`Self::usual`] just asked for, where no list has them ([`super::ahead::fades`]), in the room that is
+    /// left for what is new. Else the first draw that fades stands still for each. Those. (Origin: NOTICE.md.) `LEONIDA_NATIVE_FADES_FIRST=0`: none.
+    pub(crate) fn fades(&self, before: &[Wanted], usual: &[Wanted]) -> Vec<Wanted> {
+        const MOST: usize = 512;
+        // (The smallest kind of PC stays as it is: its few places are for what it draws with.)
+        if self.pipelines.most() <= KEPT || !super::stays_on("LEONIDA_NATIVE_FADES_FIRST") {
+            return Vec::new();
+        }
+        let made = before.iter().take(self.pipelines.most() * 3 / 4).chain(usual);
+        let mut all = super::ahead::fades(&made.cloned().collect::<Vec<_>>(), MOST);
+        all.retain(|(of, quad)| self.pipelines.missing(of, *quad).is_ok_and(|(what, _)| what == super::pipelines::Missing::Nothing));
+        all.iter().for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
+        all
+    }
+
     /// The engine has just created what no list knows ([`super::met`]): made now, not when a draw stands still for it.
     pub(crate) fn soon(&self, of: &Pipeline) {
         // (Not behind the thousands a start makes ahead: it is drawn with in the next frames, and takes up to half a second.)

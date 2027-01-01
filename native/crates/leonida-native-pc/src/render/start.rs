@@ -306,9 +306,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
             r.programs.ahead(&before);
             let began = Instant::now();
             let others = r.programs.usual(&lists, &before);
-            let usual = others.len();
+            let fades = r.programs.fades(&before, &others);
+            let (usual, fade) = (others.len(), fades.len());
             let took = began.elapsed().as_secs_f64() * 1000.0;
-            tracing::info!("PC renderer: made ahead: of {} pipelines this PC drew with, and {usual} more that runs usually draw with ({took:.0} ms)", before.len());
+            tracing::info!("PC renderer: made ahead: of {} pipelines this PC drew with, and {usual} more that runs usually draw with, and {fade} that these fade with ({took:.0} ms)", before.len());
             match driver::wake(&device) {
                 Ok(took) => tracing::info!("PC renderer: the driver's compiler is awake after {:.0} ms", took.as_secs_f64() * 1000.0),
                 Err(why) => tracing::warn!(why, "PC renderer: the driver's compiler was not woken"),
@@ -318,10 +319,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 tracing::info!("PC renderer: {new} pipelines the last runs met are compiled and kept");
             }
             // (Where the step before play did not say that nothing is missing, most of the others are not on disk, and each would be a compile.)
-            let room = if prepared { preload.saturating_sub(before.len() + usual) } else { 0 };
+            let room = if prepared { preload.saturating_sub(before.len() + usual + fade) } else { 0 };
             if room > 0 {
                 let all = lists.iter().flat_map(|list| created::pipelines(list).unwrap_or_default()).chain(prepare::elsewhere(&pack).cloned());
-                let more = preload::likely(all.collect(), [before, others].concat(), room);
+                let more = preload::likely(all.collect(), [before, others, fades].concat(), room);
                 preload::fill(&r.programs, &more);
             }
         };
