@@ -1227,13 +1227,19 @@ impl Recorder {
     /// Puts the barriers in front of a piece of work into the list; the card notes behind them that the piece is begun ([`stood`]).
     #[inline]
     pub(super) fn emit(&mut self, list: &ID3D12GraphicsCommandList7) {
+        self.emit_for(list, false);
+    }
+
+    /// The same; `launches`: a dispatch is next, and [`stood::launched`] is said behind it.
+    #[inline]
+    fn emit_for(&mut self, list: &ID3D12GraphicsCommandList7, launches: bool) {
         let waited = self.tracker.waits_for_all();
         self.tracker.emit(list);
         if self.tracker.was_alone() {
             self.r.hits.waited_alone();
         }
         if let Some(open) = &mut self.open {
-            stood::is_next(open, waited);
+            if launches { stood::is_next_to_launch(open, waited) } else { stood::is_next(open, waited) }
         }
     }
 
@@ -1932,7 +1938,7 @@ impl Recorder {
             if indirect.is_none() {
                 self.writes_depth_anew(pipe, groups);
             }
-            self.emit(&list);
+            self.emit_for(&list, true);
             let role = self.role();
             if role == Some(Role::Misses) && self.misses_nothing(pipe) {
                 self.reflect_nothing(&list, pipe);
@@ -1964,6 +1970,9 @@ impl Recorder {
                         super::rays::barrier(&list);
                     }
                 }
+            }
+            if let Some(open) = &mut self.open {
+                stood::launched(open);
             }
             slow::is_over(began, || format!("to dispatch {} ({pipe:?}, {indirect:x?})", made.past()));
             if many::OURS.counts() {

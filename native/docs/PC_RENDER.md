@@ -1825,6 +1825,9 @@ called by the file it began in (never its folder). No thread is stopped for it, 
   A lost card says of every signal that it has come. So its report has what our own thread saw before: "for the last 2013 ms before the loss was seen no signal
   came: its queues had come to signal 130 of 435". Windows cuts all queues off at once, so of a lost card a list "BEGUN AND NOT FINISHED" may only have been under
   way; of one that is still there after half a minute it is where it stands. (The word of a wait is compared with the memory then, which has what the processor wrote; what another queue was to write may be on its way.)
+* `LEONIDA_NATIVE_CARD_MARKS=behind`: the same marks, but behind a wait the mark of a dispatch comes after it, not in front of it, so that the card has
+  work while it writes it; a program that loses the card in that very dispatch is then named as the one before it. `=lists`: only where a list begins
+  and ends. Both are for measuring; the marks are as always without them.
 * **The end is put off on Intel's cards while the card has begun nothing** (`put_off.rs`). The engine ends itself when no frame got anywhere for 30 s. Of the reports of Arc A750s that stood still
   with rays on, five had no list begun, and in all of them the driver's own threads were at work in its compiler half a minute after the last picture; whether the one is for the other nobody has
   seen. So where a card of Intel's has stood for 15 s with work, is still there and has no list begun, the engine is told that it gets on: for three minutes in one start at the most, whether it
