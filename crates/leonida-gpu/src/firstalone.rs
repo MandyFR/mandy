@@ -222,7 +222,7 @@ impl Alone {
         let line = behind_it(&self.says(), took);
         *now() = None;
         THROUGH.fetch_add(1, Relaxed);
-        crate::shells::first_ran(&self.told.name);
+        crate::shells::first_ran(&self.told.name, crate::frame::current());
         match self.kind {
             Kind::Ahead => {}
             Kind::Direct(_) => self.told.done.store(true, Release),

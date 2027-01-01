@@ -132,17 +132,18 @@ pub(crate) fn card_is(rtx_50: bool, driver: Option<i64>) {
     }
 }
 
-/// A first draw with the pipeline `name` is the next thing sent to the card, alone (`crate::firstalone`).
+/// A first draw with the pipeline `name` is the next thing sent to the card, alone (`crate::firstalone`), or is recorded
+/// (`crate::pairdrawn`: it may not go alone).
 pub(crate) fn first_goes(name: &str) {
     if let Some(kept) = KEPT.get().filter(|_| name.contains(MESH)) {
         kept.goes();
     }
 }
 
-/// The card is through with it.
-pub(crate) fn first_ran(name: &str) {
+/// The card is through with it, in frame `frame`.
+pub(crate) fn first_ran(name: &str, frame: u64) {
     if let Some(kept) = KEPT.get().filter(|_| name.contains(MESH)) {
-        kept.ran(crate::frame::current());
+        kept.ran(frame);
     }
 }
 
@@ -279,6 +280,32 @@ mod tests {
             ("LeftOut", true),
         ];
         assert_eq!(runs.each_ref().map(|(holds, noted)| (holds.as_str(), *noted)), want);
+    }
+
+    /// The note is there from the moment the pair's first draw is recorded, whether it goes to the card alone or not, and goes
+    /// once the game went on. In a process of its own: a run has one note and one first draw.
+    #[test]
+    fn a_first_draw_that_does_not_go_alone_is_noted_too() {
+        const CHILD: &str = "LEONIDA_TEST_SHELLS_NOTE";
+        if let Some(data) = std::env::var_os(CHILD) {
+            let kept = KEPT.get_or_init(|| kept::Kept::of(data.as_ref(), 1));
+            let first = crate::frame::current();
+            crate::pairdrawn::drawn(false);
+            let noted = kept.lost_before();
+            // (As `crate::frame::wait` tells of each.)
+            let gone = (first + 1..first + 60).find(|&frame| {
+                crate::pairdrawn::frame_begins(frame);
+                frame_begins(frame);
+                !kept.lost_before()
+            });
+            println!("noted {noted}, gone after {:?} frames", gone.map(|frame| frame - first));
+            return;
+        }
+        let data = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "shells::tests::a_first_draw_that_does_not_go_alone_is_noted_too", "--nocapture"]);
+        let said = String::from_utf8_lossy(&child.env(CHILD, data.path()).output().unwrap().stdout).into_owned();
+        assert!(said.contains("noted true, gone after Some(20) frames"), "{said}");
     }
 
     #[test]

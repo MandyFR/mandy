@@ -6,6 +6,16 @@
 //! draw is sent, and taken away [`LATER`] frames after the card came through with it. Where it is still there at a start, the
 //! run that wrote it ended in between, and the program is left out, unless the player's switch says what to do.
 //!
+//! A draw that goes alone is noted as it is sent, and the card is known to be through with it. Any other is noted as it is
+//! recorded, the first with the pixel program of `crate::pairdrawn`, and the card is taken to be through with it once the game
+//! has gone on for ten frames. Its file goes ten frames after that, twenty after the draw, and not at once: there is one file,
+//! and another first draw may have been sent alone just then. Were it taken away under that one, a card lost at it would be
+//! lost there again. (Where another one that went alone is through meanwhile, it goes ten frames after that one.)
+//!
+//! Not noted, where it does not go alone: a first draw with another pixel program; one with another pipeline of the pair, later
+//! in the run; any behind a recorded first one that drew nothing (no groups, or an indirect one of none); and the draw of nothing
+//! that binds a pipeline ahead. A card lost at one of these is lost there again.
+//!
 //! It holds for the driver it was written with: another one gets a try of its own, and so does another form of the program
 //! ([`FORM`]). A run that draws another one, for the player's switch says so, writes none and leaves the one there is. It is of
 //! this one program: none is kept of its near twin, whose form changes with it, for no lost card is known to have stopped there;
@@ -145,6 +155,24 @@ mod tests {
         // And one much later is kept again.
         kept.goes();
         assert!(kept.lost_before());
+    }
+
+    /// One draw is recorded in frame 700 and taken to be through in 710, as another one is sent alone: the card is lost at that
+    /// one, and the few frames that still begin leave the note.
+    #[test]
+    fn a_draw_sent_alone_keeps_the_note_when_the_one_before_is_through() {
+        let data = tempfile::tempdir().unwrap();
+        let kept = Kept::of(data.path(), DRIVER);
+        kept.goes();
+        kept.goes();
+        kept.ran(710);
+        assert!((710..720).all(|frame| !kept.frame_begins(frame)) && kept.lost_before());
+        assert!(kept.frame_begins(720) && !kept.lost_before(), "the game went on");
+        // Sent alone after the other was taken to be through: nothing but its own end takes the note away.
+        kept.goes();
+        kept.ran(810);
+        kept.goes();
+        assert!(!kept.frame_begins(900) && kept.lost_before());
     }
 
     #[test]
