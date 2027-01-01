@@ -1,7 +1,8 @@
 //! `LEONIDA_NATIVE_FAST_FP` (`emit::fast_fp`): which f32 binary operations the writer gives LLVM's
 //! `fast` flags. Everything but: what the position, depth, render-target and viewport index,
 //! clip and cull outputs are computed from (a pass that tests depth for equality needs the
-//! same bits every time), what an `fcmp ord`/`uno` or `isSpecialFloat` reads, quotients, and
+//! same bits every time), what an `fcmp ord`/`uno` or `isSpecialFloat` reads, quotients,
+//! the float arithmetic emitted by the ray-node tests, and
 //! sums and products of a value that may be an infinity (`log2(0) * 0.25` into `exp2` is 0 by
 //! design). The title's float class tests are compares of the bits: what they read is not
 //! among the exceptions, and may be `fast`. Credits: `NOTICE.md`.
@@ -32,6 +33,22 @@ impl Module {
     /// [`Self::strict_fp_insts`] when the module is written.
     pub fn set_fast_fp(&mut self, on: bool) {
         self.fast_fp = on;
+    }
+
+    pub(crate) fn instruction_count(&self) -> usize {
+        self.insts.len()
+    }
+
+    /// Keep a lowering's own operations exact, without marking their inputs.
+    pub(crate) fn keep_exact_from(&mut self, first: usize) {
+        self.exact_fp.push(first..self.insts.len());
+    }
+
+    pub(super) fn is_kept_exact_float(&self, i: u32) -> bool {
+        self.fast_fp
+            && self.exact_fp.iter().any(|range| range.contains(&(i as usize)))
+            && self.is_float(i)
+            && matches!(self.insts[i as usize].op, Op::Bin(..) | Op::Call(..))
     }
 
     /// The output signature ids whose backward cone stays strict ([`strict_kind`]).
@@ -101,7 +118,11 @@ impl Module {
     /// - float quotients, and float sums, differences and products of an operand that
     ///   [`Self::may_be_non_finite`] (three steps).
     pub(super) fn strict_fp_insts(&self) -> Vec<bool> {
-        self.strict_cones(Vec::new(), false)
+        let mut strict = self.strict_cones(Vec::new(), false);
+        for range in &self.exact_fp {
+            strict[range.clone()].fill(true);
+        }
+        strict
     }
 
     /// [`Self::strict_fp_insts`], with the backward cones of `more` too. With `products` it is
@@ -861,6 +882,22 @@ mod tests {
         assert!(m.fast_bin(index(mul) as u32, &strict));
         assert!(m.fast_bin(index(add) as u32, &strict));
         assert!(!m.fast_bin(index(neg) as u32, &strict));
+    }
+
+    #[test]
+    fn intersection_arithmetic_keeps_its_own_rounding() {
+        let (mut m, b, x) = module();
+        let two = m.f32(2f32.to_bits());
+        let origin = m.bin(b, Bin::Add, x, two);
+        let first = m.instruction_count();
+        let offset = m.bin(b, Bin::Sub, x, origin);
+        let distance = m.bin(b, Bin::Mul, offset, two);
+        m.keep_exact_from(first);
+        let after = m.bin(b, Bin::Add, distance, x);
+
+        let strict = m.strict_fp_insts();
+        let fast = |v| m.fast_bin(index(v) as u32, &strict);
+        assert_eq!([origin, offset, distance, after].map(fast), [true, false, false, true]);
     }
 
     #[test]

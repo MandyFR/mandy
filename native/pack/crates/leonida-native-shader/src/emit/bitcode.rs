@@ -307,6 +307,8 @@ pub(crate) struct Module {
     /// `LEONIDA_NATIVE_FAST_FP` ([`fastfp`]): LLVM `fast` on the f32 binary operations outside
     /// [`Self::strict_fp_insts`] when written.
     fast_fp: bool,
+    /// Instructions emitted by lowerings that need their own rounding.
+    exact_fp: Vec<std::ops::Range<usize>>,
     /// Output signature ids whose backward cone stays strict ([`fastfp`]).
     strict_outputs: Vec<u32>,
     /// The guarded legacy products ([`Self::note_product`]) and what the program's float class

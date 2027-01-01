@@ -4134,6 +4134,7 @@ impl Module {
         }
         let v = V::Inst(i);
         if self.fast_fp
+            && !self.is_kept_exact_float(i)
             && let Some(bits) = self.lean_unary_arg(v, "dx.op.legacyF16ToF32", 131)
         {
             return self.lean_widened_half_source(bits);
@@ -4922,6 +4923,9 @@ impl Module {
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
     fn lean_simplify(&mut self, i: u32, changed: &mut bool) -> Option<V> {
+        if self.is_kept_exact_float(i) {
+            return None;
+        }
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
             Op::Bin(op, a, b) => {
@@ -7332,7 +7336,7 @@ impl Module {
                     }),
                     _ => false,
                 };
-                if unchanging {
+                if unchanging && !self.is_kept_exact_float(i) {
                     let ctx = KeyCtx {
                         insts: &self.insts,
                         types: &self.types,
@@ -12999,7 +13003,7 @@ impl Module {
                     continue;
                 }
                 for &id in &self.blocks[b].body {
-                    if !needed[id as usize] {
+                    if !needed[id as usize] || self.is_kept_exact_float(id) {
                         continue;
                     }
                     let Some(key) = self.lean_key_of(&self.insts[id as usize]) else {
