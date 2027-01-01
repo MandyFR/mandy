@@ -16,11 +16,13 @@
 //! ```text
 //! rounds n              how often, each time with other values (from the second half on with odd ones, see `edges`)
 //! dispatch x y z        groups; `target w h` for a pixel program; `again n`: how often in a row for the time
+//! pixel hash            a mesh program: the pixel program behind it (`alike/mesh.rs`)
 //! front surface         a pixel program is handed what the game's surfaces are (`shaders/alike.hlsl`), not only where it stands
 //! first n               the first group in x, of a dispatch the renderer has cut in two
 //! root slot word value  a word of the title's root constants
 //! size what n | w h d   words of a buffer, or texels (and `mips what n`)
-//! kind what 2D|3D|2DA|cube|buf|raw|cbv   what a view a program finds itself is, with a `u` behind for whole numbers, `w` for one to write
+//! kind what 1D|2D|3D|2DA|cube|buf|raw|cbv|numbers   what a view a program finds itself is, with a `u` behind for whole numbers, `w` for one to write
+//!                       (numbers: constants, whose view has no shift)
 //! one what              one channel of 32 bits, not four (for comparing samplers, and for a buffer whose words are counted in)
 //! half what             four channels of 16 bits, not 32, as the game has most of its pictures: a card samples those faster
 //! edges what...         one word of 64 is nought, less than nothing, endless, not a number, tiny or huge in the odd rounds; `what@first-last` for only those words
@@ -52,6 +54,8 @@ use super::super::plan::{Plan, Source, TableView, WordsAt};
 use super::super::testgpu::{Gpu, committed};
 use super::super::{rootsig, views};
 use super::*;
+
+mod mesh;
 
 const CORNER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/alike_corner.dxil"));
 const SURFACE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/alike_surface.dxil"));
@@ -95,6 +99,8 @@ struct Recipe {
     dispatch: [u32; 3],
     target: [u32; 3],
     surface: bool,
+    /// The pixel program behind a mesh program.
+    pixel: Option<u64>,
     again: u32,
     first: u32,
     /// The views it both reads and writes, where every view is to count.
@@ -138,6 +144,7 @@ impl Recipe {
                 Some("odd") => r.odd = words[1..].iter().map(|w| number(w)).collect(),
                 Some("dispatch") => r.dispatch = [n(1), n(2), n(3)],
                 Some("target") => r.target = [n(1), n(2), 1],
+                Some("pixel") => r.pixel = Some(u64::from_str_radix(&words[1], 16).unwrap()),
                 Some("front") => r.surface = words[1] == "surface",
                 Some("root") => drop(r.root.insert((n(1) as u8, n(2)), n(3))),
                 Some(_) => r.lines.push(words),
@@ -154,10 +161,10 @@ impl Recipe {
                 "kind" => {
                     (t.whole, t.written) = (w[3..].iter().any(|w| w == "u"), w[3..].iter().any(|w| w == "w"));
                     t.kind = match w[2].as_str() {
-                        "raw" => Kind::Raw,
+                        "raw" | "numbers" => Kind::Raw,
                         "cbv" => Kind::Constants,
                         "buf" => Kind::Typed { one: false },
-                        d => Kind::Texture { dimension: match d { "2D" => 2, "3D" => 4, "cube" => 5, "2DA" => 7, _ => panic!("{d}") }, one: false },
+                        d => Kind::Texture { dimension: match d { "1D" => 1, "2D" => 2, "3D" => 4, "cube" => 5, "2DA" => 7, _ => panic!("{d}") }, one: false },
                     };
                 }
                 "one" => if let Kind::Texture { one, .. } | Kind::Typed { one } = &mut t.kind { *one = true },
@@ -433,6 +440,9 @@ fn show(gpu: &Gpu, m: &Made, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 struct Stand<'a> {
     gpu: &'a Gpu,
     recipe: &'a Recipe,
+    stage: Stage,
+    /// What a mesh program's told form writes to ([`told`]).
+    told: Option<ID3D12Resource>,
     plan: Plan,
     signature: ID3D12RootSignature,
     heap: ID3D12DescriptorHeap,
@@ -450,13 +460,18 @@ struct Stand<'a> {
 }
 
 impl<'a> Stand<'a> {
-    fn new(gpu: &'a Gpu, recipe: &'a Recipe, stage: Stage, b: &Bindings, code: &[u8]) -> Self {
+    /// (`behind`: the pixel program's behind a mesh program.)
+    fn new(gpu: &'a Gpu, recipe: &'a Recipe, stage: Stage, b: &Bindings, behind: Option<&Bindings>, code: &[u8]) -> Self {
         let device = &gpu.device;
         // (Of a pixel program: it stands behind one of ours, whose word is in a space of its own.)
         let compute = stage == Stage::Compute;
         let front = Bindings { stage: Stage::Vertex, words: Vec::new(), static_samplers: Vec::new(), root_cbvs: Vec::new(), root_srvs: Vec::new(), root_uavs: Vec::new(), system: false, cbvs: Vec::new(), raw_srvs: Vec::new(), structures: Vec::new(), srvs: Vec::new(), bundle: 0, uavs: Vec::new(), samplers: Vec::new(), halves: Vec::new(), slot_entries: Vec::new() };
-        let stages: &[(Stage, &Bindings)] = if compute { &[(stage, b)] } else { &[(Stage::Vertex, &front), (stage, b)] };
-        let built = rootsig::build(stages, false, false).unwrap();
+        let stages: Vec<(Stage, &Bindings)> = match stage {
+            Stage::Compute => vec![(stage, b)],
+            Stage::Mesh => std::iter::once((stage, b)).chain(behind.map(|p| (Stage::Pixel, p))).collect(),
+            _ => vec![(Stage::Vertex, &front), (stage, b)],
+        };
+        let built = rootsig::build(&stages, false, false).unwrap();
         // SAFETY: plain creations.
         let (signature, heap): (ID3D12RootSignature, ID3D12DescriptorHeap) = unsafe {
             (
@@ -464,8 +479,8 @@ impl<'a> Stand<'a> {
                 device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: views::SLOTS, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 }).unwrap(),
             )
         };
-        let mut s = Self { gpu, recipe, plan: built.plan, signature, heap, made: Vec::new(), targets: Vec::new(), target_views: unsafe { device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 8, ..Default::default() }) }.unwrap(), words: Vec::new(), addresses: Vec::new(), tables: Vec::new(), samplers: unsafe { device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, NumDescriptors: 256, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 }) }.unwrap(), sampler_tables: Vec::new() };
-        let plan = s.plan.stages.last().unwrap().clone();
+        let mut s = Self { gpu, recipe, stage, told: None, plan: built.plan, signature, heap, made: Vec::new(), targets: Vec::new(), target_views: unsafe { device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 8, ..Default::default() }) }.unwrap(), words: Vec::new(), addresses: Vec::new(), tables: Vec::new(), samplers: unsafe { device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, NumDescriptors: 256, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 }) }.unwrap(), sampler_tables: Vec::new() };
+        let plan = s.own().clone();
         let mut shifts = 0u32;
         let mut shift = |place: u8| {
             let words = u32::from(place) * 7 % 4;
@@ -481,7 +496,18 @@ impl<'a> Stand<'a> {
             s.stand(format!("t{}", own.register), Kind::Raw, false, false, by);
             s.addresses.push((r.param, false, s.made.len() - 1));
         }
+        for t in &plan.root_srvs {
+            s.stand(format!("t{}", t.slot), Kind::Raw, false, false, 0);
+            s.addresses.push((t.param, false, s.made.len() - 1));
+        }
         // (Each mixes the texels and the levels, so that a read at another level says something else; one in three as the engine has them for its upscaler.)
+        // (Those programs find by their number in pairs: two that end at the border, two that go round.)
+        for n in 0..256 {
+            let round = if n & 2 == 0 { D3D12_TEXTURE_ADDRESS_MODE_CLAMP } else { D3D12_TEXTURE_ADDRESS_MODE_WRAP };
+            let desc = D3D12_SAMPLER_DESC { Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR, AddressU: round, AddressV: round, AddressW: round, MaxAnisotropy: 1, MaxLOD: f32::MAX, ..Default::default() };
+            // SAFETY: a place in our own heap.
+            unsafe { device.CreateSampler(&desc, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: s.samplers.GetCPUDescriptorHandleForHeapStart().ptr + (n * device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)) as usize }) };
+        }
         let mut there = 0;
         for run in &plan.samplers {
             s.sampler_tables.push((run.param, there));
@@ -492,7 +518,7 @@ impl<'a> Stand<'a> {
             }
             there += run.count;
         }
-        assert!(plan.structures.is_empty() && plan.root_srvs.is_empty() && plan.root_cbvs.is_empty() && plan.root_uavs.is_empty(), "nothing here makes these");
+        assert!(plan.structures.is_empty() && plan.root_cbvs.is_empty() && plan.root_uavs.is_empty(), "nothing here makes these");
         let mut slot = OURS;
         // (The registers of a run rise by one.)
         let mut registers = b.srvs.iter();
@@ -520,7 +546,9 @@ impl<'a> Stand<'a> {
                 Some(number) => number.parse().unwrap(),
                 None => 1000 + n as u32,
             };
-            let by = n as u32 % 4;
+            // (Constants a program finds itself begin where their view does.)
+            let constants = recipe.lines.iter().any(|w| w[0] == "kind" && w[1] == what && w[2] == "numbers");
+            let by = if constants { 0 } else { n as u32 % 4 };
             s.stand(what.clone(), Kind::Raw, false, false, by);
             let last = s.made.last_mut().unwrap();
             if last.thing.kind != Kind::Raw {
@@ -560,7 +588,14 @@ impl<'a> Stand<'a> {
                 };
             }
         }
-        if !compute {
+        if stage == Stage::Mesh {
+            let words = recipe.dispatch[0] * told::EACH / 4;
+            let there = committed(device, D3D12_HEAP_TYPE_DEFAULT, u64::from(words) * 4, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: DXGI_FORMAT_R32_TYPELESS, ViewDimension: D3D12_UAV_DIMENSION_BUFFER, Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { NumElements: words, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() } } };
+            // SAFETY: a view of what is there, in our own heap.
+            unsafe { device.CreateUnorderedAccessView(&there, None, Some(&desc), s.place(told::SLOT)) };
+            s.told = Some(there);
+        } else if !compute {
             // SAFETY: targets of ours.
             unsafe {
                 for (n, target) in signature_targets(code).into_iter().enumerate() {
@@ -576,6 +611,11 @@ impl<'a> Stand<'a> {
             }
         }
         s
+    }
+
+    /// The plan of the program that is looked at.
+    fn own(&self) -> &super::super::plan::StagePlan {
+        self.plan.stages.iter().find(|s| s.stage == if self.stage == Stage::Quad { Stage::Pixel } else { self.stage }).unwrap_or_else(|| self.plan.stages.last().unwrap())
     }
 
     fn place(&self, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -640,47 +680,71 @@ impl<'a> Stand<'a> {
         put(self.gpu, wrong, &words);
     }
 
-    /// Runs it `again` times; the time of each in microseconds.
-    fn run(&self, pipeline: &ID3D12PipelineState, again: u32) -> Vec<f64> {
-        let compute = self.targets.is_empty();
-        let stage = self.plan.stages.last().unwrap();
-        let times = committed(&self.gpu.device, D3D12_HEAP_TYPE_DEFAULT, 8 * u64::from(again + 1), D3D12_RESOURCE_FLAG_NONE);
+    /// Sets all that a draw or dispatch wants.
+    fn bind(&self, l: &ID3D12GraphicsCommandList7, pipeline: &ID3D12PipelineState) {
+        let compute = self.stage == Stage::Compute;
         let address = |m: usize| {
             let m = &self.made[m];
             // SAFETY: a plain query.
             unsafe { m.there.GetGPUVirtualAddress() }
         };
+        // SAFETY: what is set is ours, and there until the list has run.
+        unsafe {
+            l.SetDescriptorHeaps(&[Some(self.heap.clone()), Some(self.samplers.clone())]);
+            if compute { l.SetComputeRootSignature(&self.signature) } else { l.SetGraphicsRootSignature(&self.signature) }
+            l.SetPipelineState(pipeline);
+            if let Some(w) = &self.own().words {
+                let WordsAt::Constants { param } = w.at else { panic!("words behind a view") };
+                if compute { l.SetComputeRoot32BitConstants(param, w.count, self.words.as_ptr().cast(), 0) } else { l.SetGraphicsRoot32BitConstants(param, w.count, self.words.as_ptr().cast(), 0) }
+            }
+            for &(param, constants, m) in &self.addresses {
+                match (compute, constants) {
+                    (true, true) => l.SetComputeRootConstantBufferView(param, address(m)),
+                    (true, false) => l.SetComputeRootShaderResourceView(param, address(m)),
+                    (false, true) => l.SetGraphicsRootConstantBufferView(param, address(m)),
+                    (false, false) => l.SetGraphicsRootShaderResourceView(param, address(m)),
+                }
+            }
+            let step = u64::from(self.gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV));
+            for (param, slot) in self.tables.iter().copied().chain(self.plan.system.map(|p| (p, views::SYSTEM))) {
+                let at = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.heap.GetGPUDescriptorHandleForHeapStart().ptr + u64::from(slot) * step };
+                if compute { l.SetComputeRootDescriptorTable(param, at) } else { l.SetGraphicsRootDescriptorTable(param, at) }
+            }
+            let step = u64::from(self.gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER));
+            for &(param, slot) in &self.sampler_tables {
+                let at = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.samplers.GetGPUDescriptorHandleForHeapStart().ptr + u64::from(slot) * step };
+                if compute { l.SetComputeRootDescriptorTable(param, at) } else { l.SetGraphicsRootDescriptorTable(param, at) }
+            }
+            // (A pixel program behind a mesh program draws nothing: what it would read only has to be there.)
+            for s in self.plan.stages.iter().filter(|_| self.stage == Stage::Mesh).filter(|s| s.stage != Stage::Mesh) {
+                if let Some(w) = &s.words {
+                    match w.at {
+                        WordsAt::Constants { param } => l.SetGraphicsRoot32BitConstants(param, w.count, [0u32; 64].as_ptr().cast(), 0),
+                        WordsAt::View { param } => l.SetGraphicsRootConstantBufferView(param, address(0)),
+                    }
+                }
+                let heap = self.heap.GetGPUDescriptorHandleForHeapStart();
+                s.cbvs.iter().for_each(|c| if c.bounded { l.SetGraphicsRootDescriptorTable(c.param, heap) } else { l.SetGraphicsRootConstantBufferView(c.param, address(0)) });
+                s.root_cbvs.iter().for_each(|c| l.SetGraphicsRootConstantBufferView(c.param, address(0)));
+                s.raw_srvs.iter().for_each(|c| l.SetGraphicsRootShaderResourceView(c.param, address(0)));
+                s.root_srvs.iter().for_each(|c| l.SetGraphicsRootShaderResourceView(c.param, address(0)));
+                s.srvs.iter().chain(&s.uavs).for_each(|run| l.SetGraphicsRootDescriptorTable(run.param, heap));
+                s.samplers.iter().for_each(|run| l.SetGraphicsRootDescriptorTable(run.param, self.samplers.GetGPUDescriptorHandleForHeapStart()));
+            }
+        }
+    }
+
+    /// Runs it `again` times; the time of each in microseconds.
+    fn run(&self, pipeline: &ID3D12PipelineState, again: u32) -> Vec<f64> {
+        let compute = self.targets.is_empty();
+        let times = committed(&self.gpu.device, D3D12_HEAP_TYPE_DEFAULT, 8 * u64::from(again + 1), D3D12_RESOURCE_FLAG_NONE);
         // SAFETY: a list that runs to its end before anything goes.
         unsafe {
             let mut asked: Option<ID3D12QueryHeap> = None;
             self.gpu.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: again + 1, NodeMask: 0 }, &mut asked).unwrap();
             let asked = asked.unwrap();
             self.gpu.run(|l| {
-                l.SetDescriptorHeaps(&[Some(self.heap.clone()), Some(self.samplers.clone())]);
-                if compute { l.SetComputeRootSignature(&self.signature) } else { l.SetGraphicsRootSignature(&self.signature) }
-                l.SetPipelineState(pipeline);
-                if let Some(w) = &stage.words {
-                    let WordsAt::Constants { param } = w.at else { panic!("words behind a view") };
-                    if compute { l.SetComputeRoot32BitConstants(param, w.count, self.words.as_ptr().cast(), 0) } else { l.SetGraphicsRoot32BitConstants(param, w.count, self.words.as_ptr().cast(), 0) }
-                }
-                for &(param, constants, m) in &self.addresses {
-                    match (compute, constants) {
-                        (true, true) => l.SetComputeRootConstantBufferView(param, address(m)),
-                        (true, false) => l.SetComputeRootShaderResourceView(param, address(m)),
-                        (false, true) => l.SetGraphicsRootConstantBufferView(param, address(m)),
-                        (false, false) => l.SetGraphicsRootShaderResourceView(param, address(m)),
-                    }
-                }
-                let step = u64::from(self.gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV));
-                for (param, slot) in self.tables.iter().copied().chain(self.plan.system.map(|p| (p, views::SYSTEM))) {
-                    let at = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.heap.GetGPUDescriptorHandleForHeapStart().ptr + u64::from(slot) * step };
-                    if compute { l.SetComputeRootDescriptorTable(param, at) } else { l.SetGraphicsRootDescriptorTable(param, at) }
-                }
-                let step = u64::from(self.gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER));
-                for &(param, slot) in &self.sampler_tables {
-                    let at = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.samplers.GetGPUDescriptorHandleForHeapStart().ptr + u64::from(slot) * step };
-                    if compute { l.SetComputeRootDescriptorTable(param, at) } else { l.SetGraphicsRootDescriptorTable(param, at) }
-                }
+                self.bind(l, pipeline);
                 let written = self.made.iter().filter(|m| m.thing.written && m.thing.texture());
                 for m in written.clone() {
                     l.ResourceBarrier(&[turn(&m.there, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
@@ -837,7 +901,7 @@ fn the_card_makes_the_same_of_both() {
             let (Some(ours), Ok(program)) = (ours, pack.program(hash, stage)) else { continue };
             let theirs = pack.own(hash, stage, &program.code).map_or_else(|| program.code.to_vec(), |own| own.to_vec());
             // (The game's own in that folder: whether it does the same twice.)
-            let stand = Stand::new(&gpu, &recipe, stage, &program.bindings, &theirs);
+            let stand = Stand::new(&gpu, &recipe, stage, &program.bindings, None, &theirs);
             let both = [&theirs, &ours].map(|code| stand.pipeline(code));
             let (mut odd_rounds, mut last) = (0, Vec::new());
             println!("{named} {stage:?}: {} and {} bytes", theirs.len(), ours.len());
@@ -917,7 +981,7 @@ fn the_card_makes_the_same_of_both() {
 fn the_recipes_are_of_programs_that_are_here() {
     let files = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/render/shorter/alike")).unwrap();
     let mut seen = 0;
-    for file in files.map(|f| f.unwrap().path()) {
+    for file in files.map(|f| f.unwrap().path()).filter(|f| f.extension().is_some_and(|e| e == "txt")) {
         let named = file.file_stem().unwrap().to_str().unwrap();
         let hash = u64::from_str_radix(named.split('-').next().unwrap(), 16).unwrap();
         assert!(ALL.iter().any(|s| s.hash == hash), "{named}");

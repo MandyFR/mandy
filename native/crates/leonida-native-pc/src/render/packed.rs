@@ -8,7 +8,7 @@
 //! * a packed value is called by a digest of what is in it and where, so programs that do not agree on that have no value in common, and a packed
 //!   form has none in common with a usual one: D3D12 makes no pipeline of them, and [`super::values`] sees it before;
 //! * one of ours that runs in the place of a program ([`super::shorter`]), a mod's or a folder's takes and hands on the usual values: with one of those the pair
-//!   stays usual;
+//!   stays usual. Some of our mesh programs are there in both forms (`shorter/packed.rs`) and are packed like the pack's;
 //! * a program binds the same in both forms, byte for byte, or it has no packed one: the root signature and all that is set for it stay;
 //! * what the driver refuses or crashes on is made of the usual pair, from then on.
 //!
