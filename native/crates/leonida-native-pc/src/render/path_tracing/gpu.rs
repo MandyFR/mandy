@@ -493,7 +493,7 @@ pub(super) fn record(r: &Renderer, list: &List, frame: &Frame<'_>, reads: [Seen<
     let mut done = || -> Result<(), String> {
         let mut flight = pool.flight(device, frame.lane, frame.size)?;
         let heap = clock::views_here().ok_or("no list of ours")?;
-        let first = Views::ring_slot(r.views.block(&heap), 0);
+        let first = Views::ring_slot(r.block(&heap).ok_or("no room in the ring of views")?, 0);
         let given = prepare(pool, r, frame, &mut flight, (&heap, first + 4), scene, s, live)?;
         let program = given.program as usize;
         if pool.programs[program].is_none() {

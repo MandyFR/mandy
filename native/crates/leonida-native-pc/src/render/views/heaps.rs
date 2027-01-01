@@ -240,11 +240,16 @@ impl Views {
         unsafe { list.SetDescriptorHeaps(&[Some(heap.heap.heap.clone()), Some(self.samplers.heap.clone())]) };
     }
 
-    /// A block of the ring for lists with this heap.
-    pub(in crate::render) fn block(&self, heap: &Visible) -> u64 {
-        let block = self.blocks.take();
+    /// A block of the ring for lists with this heap ([`Blocks::free`]).
+    pub(in crate::render) fn block(&self, heap: &Visible, through: &dyn Fn(Instant) -> bool) -> Option<u64> {
+        let block = self.blocks.free(through)?;
         self.heaps.owners[block as usize].store(heap.index as u8, Relaxed);
-        block
+        Some(block)
+    }
+
+    /// A block that is never any list's, for one recorder: where it writes views for a call that is left out.
+    pub(in crate::render) fn spare(&self) -> u64 {
+        BLOCKS - SPARES + self.spares.fetch_add(1, Relaxed) % SPARES
     }
 
     /// The heap a slot of the ring is in.
@@ -532,7 +537,7 @@ pub(in crate::render) mod tests {
         let list = bound(&gpu, &v);
         assert_eq!(comes(&v, 70), list.serial + 1);
         let other = bound(&gpu, &v);
-        let [first, others] = [&list, &other].map(|b| Views::ring_slot(v.block(b.heap()), 0));
+        let [first, others] = [&list, &other].map(|b| Views::ring_slot(v.block(b.heap(), &|_| true).expect("room"), 0));
         assert!((0..3).all(|n| v.buffer_ring(first + n, &number(n), n == 2) && v.buffer_ring(others + n, &number(10 + n), false)));
         let all = |from: u32| [0, 1, 2].map(|n| from + n);
         let Some(read) = words(&gpu, &v, list.heap(), &all(first)) else { return };

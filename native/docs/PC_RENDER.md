@@ -838,6 +838,9 @@ bit for each slot. At the end of each frame of the engine's, if something came, 
   the game's data shows what it did until the next list with another heap: one to three frames.
 * **The ring** is one for all heaps: a block's number is nobody else's, and its views are written into the heap of whoever took it (`Views::block`). Recorders forget copies and views of draws
   when they get another heap. Every slot of it shows nothing at the start, in each heap, for programs do read slots by wrong numbers.
+  A block is somebody else's after three frames that count. If there is none, the card is asked whether it is through with the oldest frame already, and waited for, 5 ms at the
+  most and once for each frame (`Blocks::free`). After that the draw or dispatch is left out: what is in the ring may be read. The log counts both ("ring: at most ...", "no room in the
+  ring of views"). In play at most 245 of some 1,500 blocks were taken in a frame.
 * **What was shown** is kept until no list has a heap that shows it (`Heaps::oldest`), and no less than six frames that count.
 * **If lists have the other two heaps**, the present one stays, and what came waits. Frames go on, and no heap that a list has is written for what comes. A list that stays open while a loading screen
   goes by keeps one; the others take turns. If two such lists held both, textures that came would show only where a call names them itself, and those they replace would stay in memory. A list
@@ -1816,7 +1819,9 @@ called by the file it began in (never its folder). No thread is stopped for it, 
   the report, which need not be what the card had. Where textures lie nobody is told. So "in nothing this log knows" does not say that nothing of ours is there.) The report also
   says that no slot of the table was written over for a texture of the files in a heap that a list had, how many got another view for the next heap since the last second or the one before
   began, and how often the engine's own writes replaced such a texture at once. (With `LEONIDA_NATIVE_RENDER_VIEWS_AT_ONCE=1`: how many were written over without waiting for lists on their
-  way. The line "views:" has both numbers, and the most within a second, to compare with.) Of an address in a heap of views it says in which of the three. It counts the structures of instances the
+  way. The line "views:" has both numbers, and the most within a second, to compare with.) Of an address in a heap of views it says in which of the three. Beside that it has, as of that moment, how
+  much of the ring of views and of the tables' buffer was taken, at most in a frame and too much, and how many frames did not count: lines of the log say the same, but only every 300 frames, and some
+  cards are lost in the world's first seconds. It counts the structures of instances the
   engine had built with none in them as well. On Intel's cards an address below 2^44 is looked up a second time, as a place among the tiled addresses at the top (`crash.rs`): there our
   windows, the structures for rays and what is kept beside them lie, and that such an address has lost its upper bits is inferred, not known. A hit there proves little: there are many of those
   buffers, 2 to 4 GiB each, so a small multiple of 4 GiB easily falls into one, also if it is only two numbers read as an address. (Windows' system log has the driver's own record beside it, source `nvlddmkm`: the same `ESR` address in two losses is the same

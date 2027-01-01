@@ -1327,6 +1327,46 @@ fn tables_that_change_places_show_what_they_hold_now() {
     unsafe { d.rec.dispatch([1, 1, 1], None) };
     let fresh_list = d.results(18);
     assert_eq!(same_list, fresh_list, "a list goes on with what a new one would show");
+    // The first way round its views are copied into a run.
+    put(program + 0x108 + 2, [TABLE_A, TABLE_B]);
+    next_frame(&mut d);
+    // SAFETY: as above.
+    unsafe { d.rec.dispatch([1, 1, 1], None) };
+    let whole = d.results(18);
+    assert_ne!(whole, fresh_list);
+    // There is no room in the ring for it, for this list is open: it is left out, and nothing of it is kept for the next one.
+    next_frame(&mut d);
+    d.write(RESULTS, &[0; 18]);
+    // SAFETY: the context's thread.
+    assert!(unsafe { d.rec.begin() });
+    let heap = d.rec.heap.clone();
+    while d.r.block(&heap).is_some() {}
+    d.rec.ring.1 = BLOCK;
+    let left = |d: &Desk| d.r.counts.left_out.load(Relaxed);
+    let before = left(&d);
+    // SAFETY: as above.
+    unsafe { d.rec.dispatch([1, 1, 1], None) };
+    assert_eq!((left(&d), d.rec.runs.len(), d.rec.no_room), (before + 1, 0, false));
+    assert_eq!(d.results(18), [0; 18], "nothing was drawn with somebody else's views");
+    assert!(d.r.line().contains("no room in the ring of views"), "{}", d.r.line());
+    let said = d.r.as_of_now();
+    assert!(said.contains(" too many (not handed out); pieces of the tables' buffer ") && said.contains(" frames did not count"), "{said}");
+    // (In the same list, too.)
+    // SAFETY: as above.
+    assert!(unsafe { d.rec.begin() });
+    d.rec.ring.1 = BLOCK;
+    // SAFETY: as above.
+    unsafe { d.rec.dispatch([1, 1, 1], None) };
+    d.rec.ring.1 = 0;
+    // SAFETY: as above.
+    unsafe { d.rec.dispatch([1, 1, 1], None) };
+    assert_eq!((left(&d), d.results(18)), (before + 2, whole.clone()));
+    // Once the card is through with older frames there is room again, and nobody had to wait for more of them.
+    next_frame(&mut d);
+    next_frame(&mut d);
+    // SAFETY: as above.
+    unsafe { d.rec.dispatch([1, 1, 1], None) };
+    assert_eq!((left(&d), d.results(18)), (before + 2, whole));
     d.rec.segment();
     d.r.frame();
 }

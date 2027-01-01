@@ -65,6 +65,8 @@ pub(crate) const SLOTS: u32 = 1_000_000;
 pub(crate) const BLOCK: u32 = 256;
 /// How many of these there are.
 const BLOCKS: u64 = ((SLOTS - 1 - RING) / BLOCK) as u64;
+/// The last of them are no list's: a recorder that gets no block writes there what nobody is to read ([`Views::spare`]). (One for each recorder; there are fewer.)
+const SPARES: u64 = 32;
 /// Bytes the arena's view shows.
 pub(crate) const ARENA_BYTES: u64 = 0x7fff_0000;
 /// Entries of the shift and stride lists.
@@ -234,17 +236,24 @@ unsafe impl Send for Heap {}
 // SAFETY: as above.
 unsafe impl Sync for Heap {}
 
+/// So long is a block waited for that lists may still read ([`Blocks::free`]). The card is at the oldest frame then, and a third of one at 60 a second is enough for its end as
+/// a rule. If not, a list stays open or the card is stuck, and a longer wait would only be one more picture that comes late.
+const ROOM: Duration = Duration::from_millis(5);
+
 /// Blocks of something used round and round, each for some frames.
 pub(crate) struct Blocks {
     count: u64,
     next: AtomicU64,
     /// Blocks before this one are free again.
     done: AtomicU64,
-    /// Where each of the last frames ended.
-    ends: Mutex<VecDeque<u64>>,
-    /// Blocks handed out though a list may still read them.
+    /// Where each of the last frames ended, and when.
+    ends: Mutex<VecDeque<(u64, Instant)>>,
+    /// Blocks handed out though a list may still read them ([`Self::take`]), or not handed out for that ([`Self::free`]).
     pub(crate) over: AtomicU64,
     pub(crate) most: AtomicU64,
+    /// Those that were waited for and came; and what `done` was, and one more, when one did not.
+    waited: AtomicU64,
+    in_vain: AtomicU64,
 }
 
 impl Blocks {
@@ -256,6 +265,8 @@ impl Blocks {
             ends: Mutex::new(VecDeque::new()),
             over: AtomicU64::new(0),
             most: AtomicU64::new(0),
+            waited: AtomicU64::new(0),
+            in_vain: AtomicU64::new(0),
         }
     }
     pub(crate) fn take(&self) -> u64 {
@@ -265,14 +276,66 @@ impl Blocks {
         }
         n % self.count
     }
+
+    /// One that no list reads. If lists may read them all as far as frames say, the card is asked how far it is, and waited for, [`ROOM`] at the most. `through`: whether it
+    /// is through with every list that was begun before a time. `None`: that was in vain.
+    pub(crate) fn free(&self, through: &dyn Fn(Instant) -> bool) -> Option<u64> {
+        self.next_free().or_else(|| self.made_free(through))
+    }
+
+    fn next_free(&self) -> Option<u64> {
+        let room = |n: u64| (n.saturating_sub(self.done.load(Acquire)) < self.count).then_some(n + 1);
+        self.next.fetch_update(Relaxed, Relaxed, room).ok().map(|n| n % self.count)
+    }
+
+    #[cold]
+    fn made_free(&self, through: &dyn Fn(Instant) -> bool) -> Option<u64> {
+        let began = Instant::now();
+        let block = loop {
+            self.look_back(through);
+            if let Some(block) = self.next_free() {
+                self.waited.fetch_add(1, Relaxed);
+                break Some(block);
+            }
+            // (Who comes after one that waited in vain does not wait as well: a frame has thousands of draws.)
+            let here = self.done.load(Acquire) + 1;
+            if self.in_vain.load(Relaxed) == here || began.elapsed() >= ROOM {
+                self.in_vain.store(here, Relaxed);
+                self.over.fetch_add(1, Relaxed);
+                break None;
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        };
+        super::slow::spent(super::slow::On::Lists, began);
+        block
+    }
+
+    /// Frames the card is through with give their blocks back, before so many others have ended. (It has to be through with the lists of the frame behind it, too: a recorder
+    /// may have taken its block just before a frame ended here, and begin another list with it until it hears of that.)
+    fn look_back(&self, through: &dyn Fn(Instant) -> bool) {
+        let mut ends = self.ends.lock().unwrap_or_else(|e| e.into_inner());
+        while let (Some(&(end, _)), Some(&(_, later))) = (ends.front(), ends.get(1))
+            && through(later)
+        {
+            ends.pop_front();
+            self.done.store(end, Release);
+        }
+    }
+
     pub(crate) fn frame(&self) {
         let mut ends = self.ends.lock().unwrap_or_else(|e| e.into_inner());
         let next = self.next.load(Relaxed);
-        self.most.fetch_max(next - ends.back().copied().unwrap_or(0), Relaxed);
-        ends.push_back(next);
+        self.most.fetch_max(next - ends.back().map_or(0, |e| e.0), Relaxed);
+        ends.push_back((next, Instant::now()));
         if ends.len() > RING_FRAMES {
-            self.done.store(ends.pop_front().unwrap_or(0), Relaxed);
+            self.done.store(ends.pop_front().map_or(0, |e| e.0), Release);
         }
+    }
+
+    /// As of now, for the report on a card that is lost. (No lock: whoever has it may be the one that is lost with it.)
+    pub(super) fn says(&self) -> String {
+        let used = self.next.load(Relaxed).saturating_sub(self.done.load(Relaxed));
+        format!("{used} of {} in use, at most {} in a frame, {} too many", self.count, self.most.load(Relaxed), self.over.load(Relaxed))
     }
 }
 
@@ -525,6 +588,8 @@ pub(crate) struct Views {
     /// [`Views::turned`].
     turned: AtomicU64,
     pub(crate) blocks: Blocks,
+    /// Recorders that were given one of the [`SPARES`].
+    spares: AtomicU64,
     copies: Mutex<Copies>,
     /// The card's address of their memory, and the short one.
     copies_at: (u64, u64),
@@ -602,7 +667,8 @@ impl Views {
             frame: AtomicU64::new(0),
             went: AtomicU64::new(0),
             turned: AtomicU64::new(0),
-            blocks: Blocks::new(BLOCKS),
+            blocks: Blocks::new(BLOCKS - SPARES),
+            spares: AtomicU64::new(0),
             copies_at: (copies.va, copies.short),
             copies: Mutex::new(Copies {
                 memory: copies,
@@ -2241,7 +2307,7 @@ impl Views {
             format!("; {} typed empty texture UAVs written", c.empty_uavs_kept.load(Relaxed))
         };
         format!(
-            "views: {} own slots of borrowers emptied, {} slots found with a texture they did not keep; {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many; showing nothing: {n:?}; {naming} slots name something by a short address, in {named} granules of the second ones{kept}{} ({} times since the start what came was there already, {} times the engine's own writes put something else in place of a texture of the files at once){}",
+            "views: {} own slots of borrowers emptied, {} slots found with a texture they did not keep; {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many (not handed out: what wanted them was left out), {} waited for; showing nothing: {n:?}; {naming} slots name something by a short address, in {named} granules of the second ones{kept}{} ({} times since the start what came was there already, {} times the engine's own writes put something else in place of a texture of the files at once){}",
             c.vacated.load(Relaxed),
             c.stale.load(Relaxed),
             c.ended.load(Relaxed),
@@ -2275,6 +2341,7 @@ impl Views {
             self.blocks.most.load(Relaxed),
             self.blocks.count,
             self.blocks.over.load(Relaxed),
+            self.blocks.waited.load(Relaxed),
             self.shown_since_the_last_line(),
             c.files_same.load(Relaxed),
             c.replaced.load(Relaxed),
@@ -2573,6 +2640,35 @@ mod tests {
         assert_eq!((b.take(), b.over.load(Relaxed), b.most.load(Relaxed)), (1, 2, 5));
         b.frame();
         assert_eq!((b.take(), b.over.load(Relaxed)), (2, 2));
+    }
+
+    /// A ring with no room asks the card, waits for it a little, and hands out nothing that a list may read.
+    #[test]
+    fn a_full_ring_waits_for_the_card_and_not_for_long() {
+        let b = Blocks::new(3);
+        let nobody = |_| unreachable!("there is room");
+        assert_eq!([b.free(&nobody), b.free(&nobody)], [Some(0), Some(1)]);
+        b.frame();
+        assert_eq!(b.free(&nobody), Some(2));
+        // (Of the only frame that ended nobody knows yet whether a recorder goes on with its blocks.)
+        let began = Instant::now();
+        assert_eq!(b.free(&nobody), None);
+        assert!(began.elapsed() >= ROOM);
+        b.frame();
+        // The card is not through: nobody waits a second time for the same.
+        let asked = AtomicU64::new(0);
+        let not_yet = |_| asked.fetch_add(1, Relaxed) > 1000;
+        assert_eq!([b.free(&not_yet), b.free(&not_yet)], [None; 2]);
+        assert_eq!((asked.load(Relaxed), b.over.load(Relaxed), b.next.load(Relaxed)), (2, 3, 3));
+        // It is: the first frame's are there before others have ended, and the second's are not.
+        assert_eq!([b.free(&|_| true), b.free(&nobody)], [Some(0), Some(1)]);
+        assert_eq!((b.waited.load(Relaxed), b.says()), (1, "3 of 3 in use, at most 2 in a frame, 3 too many".into()));
+        // Three frames on the next is free, whether anybody asked or not. One that comes while it is waited for is taken.
+        (0..RING_FRAMES).for_each(|_| b.frame());
+        assert_eq!(b.free(&nobody), Some(2));
+        asked.store(0, Relaxed);
+        let soon = |_| asked.fetch_add(1, Relaxed) >= 2;
+        assert_eq!((b.free(&soon), asked.load(Relaxed) >= 3, b.waited.load(Relaxed)), (Some(0), true, 2));
     }
 
     #[test]
@@ -3121,7 +3217,7 @@ mod tests {
         assert!(said.contains(" 1 of them got another view for the next heap, and 0 of those showed a texture until then"), "{said}");
         // It is there: seen at once, by a draw's own view as well, from the level each asks for.
         v.describe(51, &record(fine, 2));
-        let of_a_draw = Views::ring_slot(v.block(&v.present()), 0);
+        let of_a_draw = Views::ring_slot(v.block(&v.present(), &|_| true).expect("room"), 0);
         v.describe(of_a_draw, &record(fine, 1));
         assert_eq!((v.is_coming(51), reads(51), reads(of_a_draw)), (false, row(2), row(1)));
         // What is there already is not written again, but it counts as come.
@@ -3213,7 +3309,7 @@ mod tests {
         files.settle();
         assert_eq!((v.is_coming(56), older.heap().is_behind(56), reads_in(older.heap(), 56)), (false, true, row(3)));
         // ... and it finds that in a copy, from which runs can be copied too.
-        let first = Views::ring_slot(v.block(older.heap()), 0);
+        let first = Views::ring_slot(v.block(older.heap(), &|_| true).expect("room"), 0);
         assert_eq!(v.copy_of(first, 56, older.heap()), Some(v.turn_of(56)));
         v.copy_run(first + 1, &[50, first]);
         assert_eq!([0, 1, 2].map(|n| reads_in(older.heap(), first + n)), [row(0), row(3), row(0)]);

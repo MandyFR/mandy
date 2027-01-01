@@ -540,6 +540,26 @@ impl Renderer {
         super::behind::says(self.nothing.va, self.nothing.bytes, all)
     }
 
+    /// A block of the ring for lists with this heap. `None`: lists may still read all of it, and what wanted one is left out.
+    pub(super) fn block(&self, heap: &Visible) -> Option<u64> {
+        let block = self.views.block(heap, &|when| self.lists.through(when));
+        if block.is_none() {
+            self.why("no room in the ring of views, as lists might still read all of it: what wanted some is left out");
+        }
+        block
+    }
+
+    /// For the report on a card that is lost: what might have been somebody else's while a list read it, as of now. (The same is in lines of the log, but those
+    /// are written every 300 frames.)
+    pub(super) fn as_of_now(&self) -> String {
+        format!(
+            "; just now: blocks of the ring of views {} (not handed out); pieces of the tables' buffer {} (handed out all the same); {}",
+            self.views.blocks.says(),
+            self.pieces.says(),
+            self.ends.line()
+        )
+    }
+
     /// The engine ended a frame. What is given back by the number of frames goes on if it counts ([`super::ends`]).
     pub(crate) fn frame(&self) {
         super::card::look();
@@ -919,6 +939,9 @@ pub(crate) struct Recorder {
     word_scratch: Vec<u32>,
     /// A table of the call that is being recorded is longer than [`MOST_WORDS`]: the call is left out.
     too_long: bool,
+    /// There was no room in the ring for a view of it ([`Self::ring_slots`]): it is left out as well. And the block its views are written to then.
+    no_room: bool,
+    spare: u64,
     /// A mesh pipeline is in place that must not stay there ([`mesh_rest`]).
     mesh: bool,
     near: Near,
@@ -1078,6 +1101,7 @@ impl Recorder {
         Ok(Recorder {
             targets: Targets::new(&r.device)?,
             heap: r.views.present(),
+            spare: r.views.spare(),
             r,
             ctx,
             block: ctx + if compute_queue { engine::COMPUTE_BLOCK } else { engine::GRAPHICS_BLOCK },
@@ -1126,6 +1150,7 @@ impl Recorder {
             last_view: None,
             word_scratch: Vec::new(),
             too_long: false,
+            no_room: false,
             mesh: false,
             near: Near::new(),
             units: 0,
@@ -2447,7 +2472,12 @@ impl Recorder {
             // SAFETY: the caller's.
             unsafe { self.stage(list, pipe, n, &roots, plan, stage_no as u32, stage, quad) };
         }
-        let fits = !std::mem::take(&mut self.too_long);
+        let had_room = !self.had_no_room();
+        if !had_room {
+            // (Some arguments are places that are nobody's: the next call has all of its own set.)
+            self.sets[n].anew(signature.as_raw() as usize);
+        }
+        let fits = !std::mem::take(&mut self.too_long) && had_room;
         if !fits {
             self.takes_back();
         }
@@ -2681,6 +2711,9 @@ impl Recorder {
             return copy;
         }
         let copy = self.ring_slots(1);
+        if self.no_room {
+            return copy;
+        }
         let Some(turn) = r.views.copy_of(copy, slot, &self.heap) else { return slot };
         self.came.insert(slot, (turn, copy));
         self.tally.came += 1;
@@ -2769,7 +2802,7 @@ impl Recorder {
                             self.decoded.push((v, false));
                         }
                         let stands = self.r.views.buffer_ring(slot, &v, apart == NONE);
-                        key = (stands && self.once).then(|| super::records::without_origin(&get::<Words>(record as usize)));
+                        key = (stands && self.once && !self.no_room).then(|| super::records::without_origin(&get::<Words>(record as usize)));
                         self.tally.own_views += 1;
                     } else {
                         self.r.views.transient(slot, c.record);
@@ -2784,7 +2817,9 @@ impl Recorder {
             let va = if c.va == 0 { self.r.views.va(slot) } else { c.va };
             self.own.insert(key, Own { slot, short: c.short, va, apart });
         }
-        if let Some(cell) = self.tables[n][i].cells.get_mut(entry as usize) {
+        if !self.no_room
+            && let Some(cell) = self.tables[n][i].cells.get_mut(entry as usize)
+        {
             (cell.slot, cell.apart) = (slot, apart);
             if cell.va == 0 {
                 cell.va = self.r.views.va(slot);
@@ -2804,7 +2839,7 @@ impl Recorder {
         }
         let slot = self.ring_slots(1);
         self.r.views.copied(slot, va, size);
-        if self.once {
+        if self.once && !self.no_room {
             self.own_constants.insert(key, slot);
         }
         slot
@@ -2910,15 +2945,27 @@ impl Recorder {
         Some(found)
     }
 
-    /// `count` slots of the ring in a row.
+    /// `count` slots of the ring in a row. If there is no room they are in a block nobody reads, `no_room` is set until the call is left out ([`Self::had_no_room`]),
+    /// and none of them may be kept for another one.
     fn ring_slots(&mut self, count: u32) -> u32 {
         debug_assert!(count <= BLOCK);
-        if self.ring.1 + count > BLOCK {
-            self.ring = (self.r.views.block(&self.heap), 0);
+        if self.ring.1 + count > BLOCK || self.no_room {
+            let block = if self.no_room { None } else { self.r.block(&self.heap) };
+            let Some(block) = block else {
+                self.no_room = true;
+                return Views::ring_slot(self.spare, 0);
+            };
+            self.ring = (block, 0);
         }
         let slot = Views::ring_slot(self.ring.0, self.ring.1);
         self.ring.1 += count;
         slot
+    }
+
+    /// Whether the ring had no room for what was just looked up, which is to be left out then.
+    #[inline]
+    fn had_no_room(&mut self) -> bool {
+        std::mem::take(&mut self.no_room)
     }
 
     /// Room in the tables' buffer: its place there and where to write. No more than a [`PIECE`]: behind it is another recorder's ([`Self::words`] looks).
@@ -3062,7 +3109,9 @@ impl Recorder {
             std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len());
             self.word_scratch = words;
             self.tally.table_words += u64::from(count);
-            self.tables[n][i].words.push((key, at));
+            if !self.no_room {
+                self.tables[n][i].words.push((key, at));
+            }
             at
         }
     }
@@ -3377,11 +3426,13 @@ impl Recorder {
                     let first = self.ring_slots(count);
                     r.views.copy_run(first, from);
                     self.tally.runs += 1;
-                    self.copies.insert(from, first);
+                    if !self.no_room {
+                        self.copies.insert(from, first);
+                    }
                     first
                 }
             };
-            if let Some(key) = key {
+            if let Some(key) = key.filter(|_| !self.no_room) {
                 self.runs.insert(key, (first, shifts));
             }
             (first, shifts)
