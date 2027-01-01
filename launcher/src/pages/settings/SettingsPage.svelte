@@ -81,6 +81,7 @@
     (row.id !== 'engine' || stores.engine.offered) &&
     (row.id !== 'clearNative' || stores.engine.made > 0) &&
     (row.id !== 'texturesAhead' || stores.textures.offered) &&
+    (row.id !== 'cardTextures' || stores.cardTextures.offered) &&
     hasPlace(row, ctx) &&
     // (What the chosen engine has nothing for.)
     !(
@@ -167,6 +168,7 @@
     void stores.ditto.refresh()
     void stores.displays.refresh()
     void stores.textures.refresh()
+    void stores.cardTextures.refresh()
     void stores.playtime.refresh()
   })
 
