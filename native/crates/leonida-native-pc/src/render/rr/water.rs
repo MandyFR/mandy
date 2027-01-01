@@ -77,7 +77,7 @@ impl Recorder {
 /// What there is of water for a picture of this size; an error is of what was told and does not fit.
 pub(super) fn look(told: &Told, render: [u32; 2], now: u64) -> Result<Option<Sea>, String> {
     let Some(w) = told.water.as_ref().filter(|w| now.abs_diff(w.frame) <= FRESH) else { return Ok(None) };
-    let [Some(surface), Some(deep), Some(far)] = w.textures.each_ref().map(Weak::upgrade) else { return Ok(None) };
+    let [Some(surface), Some(deep), Some(far)] = w.textures.each_ref().map(Tex::still) else { return Ok(None) };
     let half = render.map(|s| s.div_ceil(2));
     if size(&surface) != render || size(&deep) != render || ![render, half].contains(&size(&far)) {
         return Err(format!("water is {:?} and {:?} with rays of {:?}, the picture is {render:?}", size(&surface), size(&deep), size(&far)));
