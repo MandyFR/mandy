@@ -7,7 +7,7 @@
 //! those do not know its memory; and its memory goes to nobody else before the card is through with every list that may read it.
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use super::super::fresh;
 use super::*;
@@ -22,6 +22,8 @@ pub(super) struct Lent {
     pub(super) bytes: AtomicU64,
     given: AtomicU64,
     back: AtomicU64,
+    /// Where such runs can come: whether all of some bytes was handed out for the card. Nothing: they are not asked for.
+    pub(super) can_come: OnceLock<fn(u64, u64) -> bool>,
 }
 
 #[derive(Default)]
@@ -55,7 +57,7 @@ struct Leaving {
 impl Lent {
     pub(super) fn new() -> Lent {
         let none = || AtomicPtr::new(std::ptr::null_mut());
-        Lent { slots: (0..MOST).map(|_| none()).collect(), books: Mutex::default(), runs: AtomicU64::new(0), bytes: AtomicU64::new(0), given: AtomicU64::new(0), back: AtomicU64::new(0) }
+        Lent { slots: (0..MOST).map(|_| none()).collect(), books: Mutex::default(), runs: AtomicU64::new(0), bytes: AtomicU64::new(0), given: AtomicU64::new(0), back: AtomicU64::new(0), can_come: OnceLock::new() }
     }
 
     /// The run with a number ([`Space::shown_at`]), counted from the first behind those that stay.
@@ -63,6 +65,12 @@ impl Lent {
     pub(super) fn get(&self, n: usize) -> Option<&Shown> {
         // SAFETY: nought, or a box that is taken back only when nobody can have it any more ([`Space::lent_turn`]).
         unsafe { self.slots.get(n)?.load(Acquire).as_ref() }
+    }
+
+    /// Whether the card may read an address where it lies, sooner or later.
+    #[inline]
+    pub(super) fn may_come(&self, address: u64) -> bool {
+        self.can_come.get().is_some_and(|the_cards| the_cards(address, 1))
     }
 
     fn books(&self) -> MutexGuard<'_, Books> {
@@ -83,6 +91,12 @@ impl Drop for Lent {
 }
 
 impl Space {
+    /// From now on pages are lent ([`Self::lend`]) where `the_cards` says that all of some bytes was handed out for the card: whoever writes a view there has to be told when
+    /// its memory changes ([`Self::may_go`]), so this comes before the first of them.
+    pub(crate) fn lends(&self, the_cards: fn(u64, u64) -> bool) {
+        let _ = self.lent.can_come.set(the_cards);
+    }
+
     /// Whether the card's memory for a granule can go for the title's own: `holders` buffers have it and nobody else, it has no second address, and nobody copied
     /// something there.
     pub(crate) fn can_lend(&self, g: u64, holders: u32) -> bool {

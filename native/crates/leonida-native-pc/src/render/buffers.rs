@@ -71,7 +71,7 @@ impl Seen {
 /// How many pages the card reads in one piece where they lie, at the most: if one of their buffers has to have memory of the card's again, all of them have.
 const IN_ONE: u64 = 16;
 /// So many frames a page has to have been as it is: what comes and goes at once keeps its copy.
-const SETTLED: u64 = 30;
+pub(super) const SETTLED: u64 = 30;
 /// So many runs are opened in a frame.
 const A_FRAME: usize = 64;
 
@@ -271,6 +271,9 @@ impl Buffers {
         // (Not by itself yet: docs/macos.md, "Memory".)
         let shares = !cfg!(test) && crate::panels::on_mac() && std::env::var("LEONIDA_NATIVE_RENDER_BUFFERS_IN_PLACE").is_ok_and(|v| v.trim() == "1");
         let the_cards = crate::system::streamed_for_the_card;
+        if shares {
+            space.lends(the_cards);
+        }
         Buffers { space, books: Mutex::default(), in_place: Mutex::default(), pages: shares.then(Mutex::default), the_cards, constants, moved, counts: Counts::default(), left: Default::default(), whys: Mutex::default() }
     }
 
@@ -718,7 +721,7 @@ impl Buffers {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::render::testgpu::Gpu;
     use windows::Win32::System::Memory::{MEM_COMMIT, MEM_DECOMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
@@ -737,7 +740,7 @@ mod tests {
     }
 
     /// An engine's buffer: its bytes' address, count, stride, bind and memory flags.
-    fn object(address: usize, count: u32, stride: u16, bind: u16, flags: u16) -> Box<[u64; 9]> {
+    pub(in crate::render) fn object(address: usize, count: u32, stride: u16, bind: u16, flags: u16) -> Box<[u64; 9]> {
         let o = Box::new([0u64; 9]);
         let at = o.as_ptr() as usize;
         put(at + 8, count);
@@ -759,14 +762,15 @@ mod tests {
     }
 
     /// Buffers of a Mac whose card reads what the processor alone fills where it lies; all memory counts as handed out for the card.
-    fn in_pages(space: &Arc<Space>, moved: Box<dyn Fn(u64, u64) + Send + Sync>) -> Buffers {
+    pub(in crate::render) fn in_pages(space: &Arc<Space>, moved: Box<dyn Fn(u64, u64) + Send + Sync>) -> Buffers {
+        space.lends(|_, _| true);
         let mut buffers = Buffers::new(space.clone(), Box::new(|_| ()), moved);
         (buffers.pages, buffers.the_cards) = (Some(Mutex::default()), |_, _| true);
         buffers
     }
 
     /// So many frames, in which the card is through with all it was sent, or with nothing.
-    fn frames(buffers: &Buffers, n: u64, through: bool) {
+    pub(in crate::render) fn frames(buffers: &Buffers, n: u64, through: bool) {
         for _ in 0..n {
             buffers.space.frame();
             buffers.turn(&|_| through);

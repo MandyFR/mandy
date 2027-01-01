@@ -918,10 +918,10 @@ impl Space {
     }
 
     /// The title's own memory is shown at an address, and no buffer that both use lies there: a buffer of the card's may, soon, and then it is other
-    /// memory at another address of the card's.
+    /// memory at another address of the card's. Or the card has a copy, and the title's own is shown soon ([`Self::lend`]).
     #[inline]
     pub(crate) fn may_go(&self, address: u64) -> bool {
-        address < SPAN && self.shown_at(address / GRANULE) & (LOOSE | NAMED) != 0
+        address < SPAN && (self.shown_at(address / GRANULE) & (LOOSE | NAMED) != 0 || self.lent.may_come(address))
     }
 
     /// The window an address lies in, if there is one yet.

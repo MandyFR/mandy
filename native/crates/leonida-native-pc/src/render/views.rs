@@ -20,7 +20,7 @@
 //! memory of its own. A texture the game draws or computes is made when it first does ([`Textures::of`]): its slots hold nothing until then
 //! ([`Views::born`]).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
@@ -476,6 +476,14 @@ impl Vacant {
     }
 }
 
+/// Views of memory that may be another soon ([`Views::may_move`]), by address and slot: how many bytes, the slot's turn, and what it shows.
+#[derive(Default)]
+struct Loose {
+    at: BTreeMap<(u64, u32), (u64, u32, Says)>,
+    /// None shows more bytes.
+    longest: u64,
+}
+
 /// See the module.
 pub(crate) struct Views {
     device: ID3D12Device,
@@ -538,7 +546,7 @@ pub(crate) struct Views {
     bare: Mutex<Vec<(Instant, u32, u32, Says)>>,
     any_bare: AtomicBool,
     /// Views of the title's own memory where that may be another soon ([`Space::may_go`]): the bytes, the slot, its turn, and what the record says.
-    loose: Mutex<Vec<([u64; 2], u32, u32, Says)>>,
+    loose: Mutex<Loose>,
     pub(crate) counts: Counts,
     nulls: Mutex<HashMap<String, u64>>,
 }
@@ -616,7 +624,7 @@ impl Views {
             files,
             bare: Mutex::new(Vec::new()),
             any_bare: AtomicBool::new(false),
-            loose: Mutex::new(Vec::new()),
+            loose: Mutex::default(),
             counts: Counts::default(),
             nulls: Mutex::new(HashMap::new()),
             late: Mutex::default(),
@@ -1058,10 +1066,28 @@ impl Views {
         unsafe { self.device.CreateConstantBufferView(Some(&desc), self.seen.at(slot)) };
     }
 
+    /// A slot shows bytes that may be other memory soon, at another address of the card's ([`Space::may_go`]): then it is written again ([`Self::moved`]).
+    fn may_move(&self, slot: u32, address: u64, len: u64, says: &Says) {
+        /// When there are so many, those that were written over since go.
+        const MANY: usize = 1024;
+        if !self.space.may_go(address) {
+            return;
+        }
+        let turn = |slot: u32| self.turns[slot as usize].load(Relaxed);
+        let mut loose = self.loose.lock().unwrap_or_else(|e| e.into_inner());
+        if loose.at.len() >= MANY && loose.at.len().is_power_of_two() {
+            loose.at.retain(|(_, slot), (_, was, _)| turn(*slot) == *was);
+        }
+        loose.longest = loose.longest.max(len);
+        loose.at.insert((address, slot), (len, turn(slot), says.clone()));
+    }
+
     /// Sees to it that memory stands behind bytes a slot shows: the title's own where nobody says that a buffer lies there.
     fn stands(&self, slot: u32, address: u64, len: u64, says: &Says, last: bool) {
         let ring = Self::of_ring(slot);
         if last && !ring && !self.space.backed(address, len) && pieces::around(address as usize).is_none() {
+            // (The buffer may come yet, and its page be read where it lies some time after that.)
+            self.may_move(slot, address, len, says);
             // Not streamed memory: whoever puts a buffer there says so, if late, and the view shows its place already. (To be shown now, the page would
             // have to be opened by its address, while others write into it. See [`pieces`].)
             self.why_of("a view of streamed memory nobody has said anything about yet", || format!("slot {slot}: {len} bytes at {address:#x}"));
@@ -1076,14 +1102,8 @@ impl Views {
             }
         }
         if self.space.backed(address, len) {
-            if !ring && self.space.may_go(address) {
-                /// When there are so many, those that were written over since go.
-                const MANY: usize = 1024;
-                let mut loose = self.loose.lock().unwrap_or_else(|e| e.into_inner());
-                if loose.len() >= MANY && loose.len().is_power_of_two() {
-                    loose.retain(|(_, slot, turn, _)| self.turns[*slot as usize].load(Relaxed) == *turn);
-                }
-                loose.push(([address, len], slot, self.turns[slot as usize].load(Relaxed), says.clone()));
+            if !ring {
+                self.may_move(slot, address, len, says);
             }
         } else if !ring && !last {
             // (The engine writes a buffer's views before it says that it made it.)
@@ -1886,10 +1906,11 @@ impl Views {
     pub(crate) fn moved(&self, address: u64, len: u64) {
         let of: Vec<_> = {
             let mut loose = self.loose.lock().unwrap_or_else(|e| e.into_inner());
-            loose.extract_if(.., |([at, bytes], ..)| *at < address + len && address < *at + (*bytes).max(1)).collect()
+            let from = address.saturating_sub(loose.longest);
+            loose.at.extract_if((from, 0)..(address + len, 0), |(at, _), (bytes, ..)| address < *at + (*bytes).max(1)).collect()
         };
         let any = !of.is_empty();
-        for (_, slot, turn, says) in of {
+        for ((_, slot), (_, turn, says)) in of {
             {
                 let _making = self.places.making(slot);
                 if self.turns[slot as usize].load(Relaxed) != turn {
@@ -3363,7 +3384,7 @@ mod tests {
         assert_eq!(space.hold(b, 1024), Ok(true));
         v.moved(b, 1024);
         v.moved(a, 1024);
-        assert_eq!((v.va(101), v.counts.moved.load(Relaxed), v.loose.lock().unwrap().len()), (space.va(a + 16), 2, 0));
+        assert_eq!((v.va(101), v.counts.moved.load(Relaxed), v.loose.lock().unwrap().at.len()), (space.va(a + 16), 2, 0));
         // Streamed memory is never shown for such a view. It names the buffer's place on the card from the beginning, however late that is announced.
         // SAFETY: a plain reservation of this test's.
         let streamed = unsafe { VirtualAlloc(None, 1 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64 + 3 * 65536;
@@ -3372,6 +3393,66 @@ mod tests {
         v.settle();
         assert_eq!((space.is_shown(streamed), space.opened_by_address(), space.hold(streamed, 1024)), (false, 0, Ok(false)));
         assert_eq!(v.va(103), space.va(streamed));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// On a Mac the card may read a page where it lies some time after the buffers in it were announced, and a copy again: their views follow, those too that were written
+    /// before the buffer came, or long before. (In the first game with such pages the road and the people were gone: their views showed the copies that had gone.)
+    #[test]
+    fn a_view_follows_its_page_to_where_it_lies_and_back() {
+        use crate::render::buffers::{SETTLED, tests::{frames, in_pages, object}};
+        use windows::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let Some(gpu) = Gpu::get().filter(|_| crate::panels::on_mac()) else { return };
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+        let v = Views::new(&gpu.device, space.clone(), textures, tables.clone(), Files::new(&gpu.device).expect("the books")).expect("views");
+        let buffers = in_pages(&space, { let v = v.clone(); Box::new(move |address, len| v.moved(address, len)) });
+        let memory = vec![0u64; 4 * TITLE as usize];
+        let heap = memory.as_ptr() as u64;
+        let device = Writer::new(v.clone(), (&raw const heap) as usize);
+        let at = |slot: u32| heap + 32 * u64::from(slot);
+        let write = |slot: u32, address: u64| {
+            let mut desc = [0u32; 16];
+            (desc[0], desc[1], desc[2], desc[4], desc[6], desc[8]) = (39, 1, 0x1688, 0, 16, 1);
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            device.placed(at(slot), false, &[1; 14], &desc);
+            // SAFETY: a record in memory of this test's.
+            unsafe { v.record(slot, at(slot)) };
+        };
+        // SAFETY: a plain reservation of this test's.
+        let m = unsafe { VirtualAlloc(None, 1 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        let all: Vec<_> = (0..3).map(|i| object(m + i * 65536 + 0x100, 64, 4, 9, 0x1601)).collect();
+        let places: Vec<u64> = all.iter().map(|o| o[3]).collect();
+        let made = |i: usize| {
+            // SAFETY: an object of the test's.
+            unsafe { buffers.created(all[i].as_ptr() as usize) };
+        };
+        // Written before the buffer comes, and behind it; and the third's comes when nobody waits for it any more.
+        write(100, places[0]);
+        made(0);
+        made(1);
+        write(101, places[1]);
+        write(102, places[2]);
+        std::thread::sleep(2 * ANNOUNCED);
+        v.settle();
+        made(2);
+        let on_card: Vec<u64> = places.iter().map(|&a| space.va(a)).collect();
+        let shows = || [100, 101, 102].map(|slot| v.va(slot)).to_vec();
+        assert_eq!(shows(), on_card);
+        frames(&buffers, SETTLED + 2, true);
+        let in_place: Vec<u64> = places.iter().map(|&a| space.va(a)).collect();
+        assert!(places.iter().all(|&a| space.is_shown(a)) && in_place.iter().zip(&on_card).all(|(a, b)| a != b));
+        assert_eq!(shows(), in_place, "where they lie");
+        // A view that is written now shows the same, and has to follow as well.
+        write(103, places[0] + 16);
+        assert_eq!(v.va(103), in_place[0] + 16);
+        let written = object(m + 65536 + 0x8000, 64, 4, 0x88, 0);
+        // SAFETY: as above.
+        unsafe { buffers.created(written.as_ptr() as usize) };
+        let back: Vec<u64> = places.iter().map(|&a| space.va(a)).collect();
+        assert!(places.iter().all(|&a| !space.is_shown(a)) && back.iter().zip(&in_place).all(|(a, b)| a != b));
+        assert_eq!((shows(), v.va(103)), (back.clone(), back[0] + 16), "and to the copies again");
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
