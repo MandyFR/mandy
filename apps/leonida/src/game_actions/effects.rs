@@ -4,7 +4,7 @@
 //! player's cash and wanted level.
 //!
 //! The hashes, argument cells and confidence levels are modpapi/scripthook-vi's native database for 1.0.2.1 (CC BY
-//! 4.0; "GTA VI NativeDB from ScriptHook VI"); each entry below names its confidence. An entity is a reference of
+//! 4.0; "NativeDB from ScriptHook VI"); each entry below names its confidence. An entity is a reference of
 //! two slots (as PLAYER_PED_ID gives it), a float one slot with its bits in the low half, a BOOL one slot.
 //!
 //! A toggle is set when the menu changes it and then kept up on the title's thread while it is on: the natives

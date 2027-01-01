@@ -140,45 +140,6 @@
       ]
     },
     {
-      "id": "cheat-menu",
-      "name": "Cheat menu (mod SDK)",
-      "author": "KillianG",
-      "kind": "menu",
-      "version": "v0.13.0",
-      "repo": "https://github.com/KillianG/gta6-cheat-menu",
-      "licence": "MIT",
-      "pitch": {
-        "en": "No longer offered here",
-        "fr": "N’est plus proposé ici",
-        "de": "Wird hier nicht mehr angeboten",
-        "es": "Ya no se ofrece aquí",
-        "pt": "Não é mais oferecido aqui",
-        "ru": "Больше здесь не предлагается"
-      },
-      "description": {
-        "en": "No longer offered here: the game can stop as it starts with this mod. Remove it if that happens to you.",
-        "fr": "N’est plus proposé ici : avec ce mod, le jeu peut s’arrêter dès le démarrage. Retire-le si ça t’arrive.",
-        "de": "Wird hier nicht mehr angeboten: Mit dieser Mod kann das Spiel schon beim Start abbrechen. Entfernen Sie sie, wenn das bei Ihnen passiert.",
-        "es": "Ya no se ofrece aquí: con este mod el juego puede cerrarse al arrancar. Quítalo si te ocurre.",
-        "pt": "Já não é oferecido aqui: com este mod o jogo pode fechar ao iniciar. Remova-o se isso acontecer com você.",
-        "ru": "Здесь больше не предлагается: с этим модом игра может закрыться при запуске. Если это происходит у вас, удалите его."
-      },
-      "withdrawn": true,
-      "needs": [],
-      "assets": [
-        {
-          "name": "gta6-cheat-menu-v0.13.0.zip",
-          "url": "https://github.com/KillianG/gta6-cheat-menu/releases/download/v0.13.0/gta6-cheat-menu-v0.13.0.zip",
-          "size": 444545,
-          "sha256": "e7b7e1c33e0b3ce5e5ea5438cbf8d8357615c4f0e1628d5dd5e6c673d91189ec",
-          "files": [
-            { "from": "gta6-mod-sdk.dll", "to": "gta6-mod-sdk.dll" },
-            { "from": "gta6-mod-sdk/", "to": "gta6-mod-sdk/" }
-          ]
-        }
-      ]
-    },
-    {
       "id": "palmline",
       "name": "Palmline",
       "author": "Raxu14",

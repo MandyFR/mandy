@@ -9,7 +9,7 @@
   <br>
 </h1>
 
-<h4 align="center">Grand Theft Auto VI (Xbox Series) running on Windows, from your own copy.
+<h4 align="center">An Xbox Series game running on Windows, from your own copy.
 </h4>
 
 <p align="center">
@@ -31,7 +31,7 @@
 > taken there and nowhere else: the repositories on GitHub and git.gtahub.st are copies. You can sign in there with your
 > GitHub account.
 
-**Mandy** runs the Xbox Series build of Grand Theft Auto VI natively on Windows, on Direct3D 12, from a copy the
+**Mandy** runs the Xbox Series build of one game natively on Windows, on Direct3D 12, from a copy the
 player supplies. The console's processor is x86-64 like a PC's, so the game's own code is loaded and run as it is;
 the console's system software is reimplemented, and its graphics programs are translated for the PC's graphics card.
 `leonida.exe` is that compatibility layer; the **Mandy launcher** (`mandy-launcher.exe` in the release archive) installs, configures, updates and
@@ -355,7 +355,7 @@ players who tested it and sent us their reports, and to the projects listed belo
 - **[larpcity/larp](https://github.com/larpcity/larp)** (GPL-3.0-or-later), by gamingwithhomie and contributors: the base of Mandy's layer, used with its maintainer's written agreement.
 - **[XCL](https://github.com/xcl-dev/xcl)** (GPL-2.0-only), by ivall and the XCL team: the console CPU's instruction decoder and emulation, and its Direct3D 12 work.
 - **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GPL-3.0-or-later), many fixes and improvements.
-- **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)** (CC BY 4.0), by modpapi: names and natives of the F4 menu.
+- **[NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)** (CC BY 4.0), by modpapi: names and natives of the F4 menu.
 - [ViceHook](https://github.com/0x000NULL/vicehook) (MIT), by Ethan Aldrich: places, free flight and super jump of the F4 menu.
 - **[MrEikka/jaxe](https://github.com/MrEikka/jaxe)** (GPL-3.0), by MrEikka: Intel XeSS frame generation.
 - [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors, and its forks.
@@ -372,8 +372,7 @@ players who tested it and sent us their reports, and to the projects listed belo
 
 The third-party notices inside the files are kept. What each project contributed, file by file: [docs/credits.md](docs/credits.md).
 
-Grand Theft Auto and all related names are trademarks of their owners. This project is not affiliated with or
-endorsed by them.
+All names and trademarks belong to their owners. This project is not affiliated with or endorsed by them.
 
 ## License
 

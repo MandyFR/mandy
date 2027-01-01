@@ -94,15 +94,15 @@ pub(crate) enum UpscalerBias {
     Off,
     /// One level less, never above 0: `log2(render / output)`, the level the picture's own size
     /// calls for. What shimmers at one level finer (woven cloth, gratings, wet tar under
-    /// headlights) shimmers less. The default.
+    /// headlights) shimmers less.
     Soft,
-    /// As the title gives it.
+    /// As the title gives it. The default.
     Title,
 }
 
 /// What the `texture_sharpness` option asks for ([`ask_texture_sharpness`]).
-static ASKED_BIAS: AtomicU32 = AtomicU32::new(SOFT);
-const SOFT: u32 = 1;
+static ASKED_BIAS: AtomicU32 = AtomicU32::new(WHOLE);
+const WHOLE: u32 = 2;
 
 /// The `texture_sharpness` option: 0 the title's bias for its upscaler left out, 1 softened, 2 whole. Given as
 /// the settings are loaded, ahead of the title's first sampler, and as F1 changes it; the variable goes ahead of it.
@@ -220,7 +220,7 @@ impl UpscalerBias {
     fn number(self) -> u32 {
         match self {
             Self::Off => 0,
-            Self::Soft => SOFT,
+            Self::Soft => 1,
             Self::Title => 2,
         }
     }
@@ -592,7 +592,7 @@ mod tests {
     /// Without `LEONIDA_SECONDARY_MIP_BIAS` and with the option at its default, the title's bias for its upscaler is
     /// softened: a level less than it gives, for the picture's own size.
     #[test]
-    fn console_softens_the_secondary_bias_by_default() {
+    fn console_adds_the_secondary_bias_as_given_by_default() {
         if std::env::var_os("LEONIDA_SECONDARY_MIP_BIAS").is_some() {
             return;
         }
@@ -601,7 +601,7 @@ mod tests {
         words[10] = 8.0f32.to_bits();
         words[11] = 0.5f32.to_bits();
         words[12] = (-1.5f32).to_bits();
-        assert_eq!(console(&words).MipLODBias, 0.5 - 0.5);
+        assert_eq!(console(&words).MipLODBias, 0.5 - 1.5);
     }
 
     #[test]
@@ -609,6 +609,6 @@ mod tests {
         for (word, number) in [("off", Some(0)), ("soft", Some(1)), ("full", Some(2)), ("title", Some(2)), ("sharp", None)] {
             assert_eq!(parse_texture_sharpness(word), number, "{word}");
         }
-        assert_eq!(UpscalerBias::asked(), UpscalerBias::Soft, "unless another is asked for");
+        assert_eq!(UpscalerBias::asked(), UpscalerBias::Title, "unless another is asked for");
     }
 }
