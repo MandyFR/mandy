@@ -4442,7 +4442,7 @@ pub(crate) fn present(
                             planes: inputs.planes,
                             depth_inverted: inputs.depth_inverted,
                             reset,
-                            matches: false,
+                            matches: true,
                         };
                         failure = context.generate(list, &frame).err();
                     }

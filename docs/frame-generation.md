@@ -107,6 +107,27 @@ At 40 and 60 a second there is little to win, and it is a little worse by the ca
 rest. A post that leaves the frame is moved on in a straight line, so its foot is still off at 20 a second. The three
 rules take 0.03 ms more of the card at 2x (1.01 in all) and 0.15 at 6x (4.30).
 
+**What the title's motion says nothing of.** It is that of things, not of the light on them. A shadow goes with who throws it and a car's lamps light the road wherever
+the car is, while the ground under both moves on. So two rules look at what both real frames show:
+
+- Where the two frames contradict the title's motion, no motion and those close by are tried, and the one under which both show the same is taken, the more so the clearer it is.
+  A walker's shadow was there twice, half as dark (`nomatch` turns this rule and the next off).
+- Halfway between two frames the road's motion leads to one edge of a light in the one and to the other edge in the other. They are as dark as each other, so nothing contradicts anything,
+  and a dark band went through the light. A bit further on along the road and a bit back they do differ, while the place itself has the same in both: then the light is the place's own, and
+  the road's grain still goes with the road (`nolight`).
+
+The same road and car, on an M4 Max, before and with both (mean difference of a pixel of 255, and pixels that are far off):
+
+| Real frames a second | Road by the car, day | The rest, day | Road by the car, night | The rest, night |
+|---|---|---|---|---|
+| 20 | 2.11 / 1,341 to 1.71 / 1,212 | 1.69 / 22,770 to 1.48 / 22,427 | 1.45 / 7,445 to 0.79 / 739 | 1.86 / 23,120 to 1.67 / 22,411 |
+| 25 | 2.01 / 1,295 to 1.52 / 1,172 | 2.06 / 46,441 to 1.20 / 24,725 | 1.21 / 2,349 to 0.74 / 810 | 2.22 / 49,159 to 0.92 / 24,975 |
+| 30 | 1.82 / 1,403 to 1.36 / 1,034 | 0.76 / 3,770 to 0.55 / 3,463 | 1.13 / 2,086 to 0.71 / 1,700 | 0.63 / 6,455 to 0.30 / 3,570 |
+| 40 | 1.75 / 2,015 to 1.32 / 1,378 | 0.61 / 2,436 to 0.43 / 2,515 | 1.06 / 2,223 to 0.68 / 1,087 | 0.37 / 2,914 to 0.22 / 2,741 |
+
+They take half as much of the card again: 1.05 ms before, 1.5 by night and 1.7 by day, for 2x at 1920x1080 on that card. At the bottom of the frame, where the older frame alone has the
+ground, a bright streak in the light of the lamps stays as it was.
+
 `LEONIDA_MVFG_OFF`, with names from `crates/leonida-gpu/src/mvfg.rs` separated by commas, leaves rules out to compare. Not
 tried on Radeon cards or in the game, so whether these are the lines and shadows seen above is not known.
 

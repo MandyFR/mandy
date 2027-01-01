@@ -1632,7 +1632,7 @@ fn mvfg_frame<'a>(
         planes: [FAR, NEAR],
         depth_inverted: true,
         reset: false,
-        matches: std::env::var_os("LEONIDA_TEST_MATCHES").is_some(),
+        matches: std::env::var("LEONIDA_TEST_MATCHES").map_or(true, |v| v != "0"),
     }
 }
 
@@ -1656,7 +1656,7 @@ fn made_by_mvfg(warp: &mut Warp, road: &Road, to: Option<&'static For>, count: u
     made_by_mvfg_as(warp, road, to, count, None)
 }
 
-/// The same with or without the rule of a Mac (`matches`), or as `LEONIDA_TEST_MATCHES` says.
+/// The same with or without the search for a motion both frames agree on (`matches`), or as `LEONIDA_TEST_MATCHES` says (`0`: without).
 fn made_by_mvfg_as(warp: &mut Warp, road: &Road, to: Option<&'static For>, count: usize, matches: Option<bool>) -> Vec<Vec<[u8; 4]>> {
     use crate::mvfg::{Context, Frame};
     let format = PICTURE;
@@ -1715,7 +1715,7 @@ fn what_leaves_the_frame_and_what_comes_near_are_in_their_place_in_a_frame_mvfg_
     assert!(twice < 100, "{twice} pixels are off where nothing moves any more");
 }
 
-/// With the rule of a Mac, too, a car has one shadow: the ground it has just bared was behind its shadow in the older frame, and showed it a second time,
+/// Where a motion is looked for that both frames agree on, too, a car has one shadow: the ground it has just bared was behind its shadow in the older frame, and showed it a second time,
 /// a road's step further down.
 #[test]
 fn a_car_has_one_shadow_too_where_two_frames_are_matched() {
@@ -1738,8 +1738,29 @@ fn a_car_has_one_shadow_too_where_two_frames_are_matched() {
     assert!(matched[1] < usual[1], "the rule is good for nothing elsewhere");
 }
 
+/// The light of a car's lamps goes with the car and the road under it does not. Halfway between two frames the road's motion leads to one edge of the light in one of them and to the
+/// other edge in the other, which are as dark as each other: a dark band went through the light.
+#[test]
+fn the_light_of_a_cars_lamps_has_no_band_through_it() {
+    let one = crate::cardwrite::tests::one_device_test();
+    let Some(host) = crate::host::host() else {
+        eprintln!("no host GPU; skipped");
+        return;
+    };
+    let mut warp = Warp::on(host.device.clone(), one);
+    let road = Road { speed: 27.8 / 25.0, picture: [1920, 1080], render: [1280, 720], sun: None, ..Road::new() };
+    let truth = road.drawn(2.5);
+    let [_, (_, by_the_car), _] = places(&road, 2.5);
+    let made = made_by_mvfg_as(&mut warp, &road, None, 1, Some(true)).remove(0);
+    show("mvfg-lamps", road.picture, &made);
+    let (mean, far) = (off(&made, &truth, &by_the_car).0, astray(&made, &truth, &by_the_car));
+    println!("the road by the car at night: {mean:.2} / {far}");
+    // (An M4 Max: 0.74 and 810; without the rule (`LEONIDA_MVFG_OFF=nolight`) 0.95 and 7,147, and without any motion looked for 1.21 and 2,349.)
+    assert!(mean < 0.9 && far < 1_600, "a band goes through the light of the car's lamps");
+}
+
 /// What the back of a car looks like says nothing of the road behind it: where the older frame shows the car, the road that has come from under it is not
-/// told by the car's colours. (On a Mac its number plate stood on the road a second time: where it is as bright as the road the two frames seemed to agree,
+/// told by the car's colours. (Its number plate stood on the road a second time: where it is as bright as the road the two frames seemed to agree,
 /// and the lit road was shown in the car's shadow.)
 #[test]
 fn a_cars_plate_does_not_show_on_the_road_behind_it() {
