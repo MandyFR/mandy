@@ -2286,6 +2286,64 @@ pub(super) mod gpu {
         });
     }
 
+    /// A strand of hair's width and how much of it is there, and the spread of the blur over it (`strands.rs`), as the card reckons them. Asked for
+    /// the whole part all is as the title has it.
+    #[test]
+    fn strands_are_as_wide_as_asked_and_as_dense_as_before() {
+        use crate::emit::strands::pieces;
+        let near = |a: f32, b: f32| (a - b).abs() <= 2e-5 * b.abs().max(1e-6);
+        let slope = f32::from_bits(0x4034_B4B5);
+        // v7 the strand's own width, v8 the least there is, v2 and the second byte of s44 for how much more there is behind.
+        let cases: Vec<[u32; 4]> = [(1e-4f32, 1e-3f32), (4e-4, 1e-3), (6e-4, 1e-3), (1e-3, 1e-3), (3e-3, 1e-3), (0., 1e-3), (2e-5, 1e-2)]
+            .into_iter()
+            .flat_map(|(own, least)| [(0.5f32, 0u32), (0.5, 40), (1.7, 255)].map(|(at, byte)| [own.to_bits(), least.to_bits(), at.to_bits(), byte << 8 | 0x7F]))
+            .collect();
+        for part in [0.5f32, 1.0] {
+            let (words, _) = pieces(part);
+            for (what, result) in [("width", 11), ("share", 24)] {
+                let mut body = vec![vop1(1, 7, vgpr(1)), vop1(1, 8, vgpr(2)), vop1(1, 2, vgpr(3)), vop1(V_READFIRSTLANE_B32, 44, vgpr(4))];
+                body.extend(&words);
+                body.push(vop1(1, 0, vgpr(result)));
+                run_cases(&build_valu_cs(&body), &cases, |backend, case, got| {
+                    let [own, least, at] = [case[0], case[1], case[2]].map(f32::from_bits);
+                    let more = slope * at * (case[3] >> 8 & 0xFF) as f32 + 1.0;
+                    let (wide, share) = (own.max(least), (more * (own / least).min(1.0)).min(1.0));
+                    let covers = wide * share;
+                    let narrow = covers.max(least * part);
+                    let want = if what == "width" { narrow } else { covers / narrow };
+                    let got = f32::from_bits(got);
+                    assert!(near(got, want), "{backend}: {what} of {own} at least {least}, {more} times, part {part}: {got}, not {want}");
+                    if part == 1.0 {
+                        assert!(near(want, if what == "width" { wide } else { share }), "not the title's {what}");
+                    }
+                });
+            }
+        }
+        // v5 the title's spread (squared), v31 the drawn height, v32 the metres from the middle up.
+        let cases: Vec<[u32; 4]> = [0.2f32, 0.9, 1.7, 1.75, 2., 2.4, 2.9, 3., 3.1, 8., 60.].map(|far| [0.49f32.to_bits(), 1440f32.to_bits(), far.to_bits(), 0]).to_vec();
+        for part in [0.5f32, 1.0] {
+            let (_, words) = pieces(part);
+            for (what, result) in [("spread", 5), ("way", 31)] {
+                let mut body = vec![vop1(1, 5, vgpr(1)), vop1(1, 31, vgpr(2)), vop1(1, 32, vgpr(3))];
+                body.extend(&words);
+                body.push(vop1(1, 0, vgpr(result)));
+                run_cases(&build_valu_cs(&body), &cases, |backend, case, got| {
+                    let [own, tall, far] = [case[0], case[1], case[2]].map(f32::from_bits);
+                    let way = ((420.0 - tall * 0.5 / far) / 180.0).clamp(0.0, 1.0);
+                    let wide = way * way * (3.0 - 2.0 * way) * 0.5;
+                    let want = match (what, part < 1.0) {
+                        ("spread", true) => wide * wide,
+                        ("spread", false) => own,
+                        (_, true) => way,
+                        _ => 1.0,
+                    };
+                    let got = f32::from_bits(got);
+                    assert!((got - want).abs() < 1e-4, "{backend}: {what} at {far} m, part {part}: {got}, not {want}");
+                });
+            }
+        }
+    }
+
     /// The lanes whose `v4` is their `v5`, both words of the mask in one, in `v0`.
     const MASK_AS_A_NUMBER: [u32; 4] = [
         0x7C00_0000 | 0xC2 << 17 | 5 << 9 | (256 + 4), // v_cmp_eq_u32 vcc, v4, v5

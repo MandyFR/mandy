@@ -11,6 +11,8 @@ const ZERO: u32 = FROM_US + 0x10a;
 /// The renderer's word of how early the raw views begin that a program's own registers show.
 const RAW_SHIFTS: u32 = FROM_US + 0x10b;
 const FRAMES: u32 = FROM_US + 0x10c;
+/// How wide strands of hair are to be.
+const STRANDS: u32 = FROM_US + 0x10d;
 
 /// A structure for rays a program traces: `t<248 + k>`, at an entry of a table. `places`: it looks up the triangles it hits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

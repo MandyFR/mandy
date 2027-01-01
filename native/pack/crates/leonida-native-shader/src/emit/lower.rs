@@ -2923,6 +2923,8 @@ thread_local! {
     static FIRST_BITS_OF_NOTHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_exact_thirds`].
     static EXACT_THIRDS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// See [`with_told`].
+    static TOLD: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// See [`with_idle_lds_reads`].
     static IDLE_LDS_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves_any`].
@@ -3041,6 +3043,15 @@ pub(super) fn with_exact_thirds<R>(place: Option<usize>, f: impl FnOnce() -> R) 
     let was = EXACT_THIRDS.replace(place);
     let r = f();
     EXACT_THIRDS.set(was);
+    r
+}
+
+/// Runs `f` with the whole number made at `place` of a program (a `v_cvt_u32_f32` of ours) replaced by the renderer's word [`USER_STRANDS`] unless that
+/// is nought (`strands.rs`).
+pub(super) fn with_told<R>(place: Option<usize>, f: impl FnOnce() -> R) -> R {
+    let was = TOLD.replace(place);
+    let r = f();
+    TOLD.set(was);
     r
 }
 
@@ -12555,6 +12566,13 @@ impl<'a> Lower<'a> {
                     let right = self.s.m.bin(c, Bin::Mul, third, k3);
                     let rounded = self.s.m.cmp(c, pred::IUGE, r, last);
                     r = self.s.m.select(c, rounded, right, r);
+                }
+                if op == Cast::FpToUi && TOLD.get() == Some(inst.machine.offset) {
+                    let told = self.host_word(RootType::Other(super::shader::USER_STRANDS), 0, 0);
+                    // (1.0 written out: WARP takes the conversion of a number that is known for none.)
+                    let [nought, whole] = [0, 1f32.to_bits()].map(|x| self.s.m.i32(x));
+                    let asked = self.s.m.cmp(c, pred::NE, told, nought);
+                    r = self.s.m.select(c, asked, told, whole);
                 }
                 int(self, r)
             }

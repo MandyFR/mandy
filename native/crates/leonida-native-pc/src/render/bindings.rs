@@ -38,6 +38,7 @@ const QUAD_MASK: u32 = FROM_US + 0x109;
 const ZERO: u32 = FROM_US + 0x10a;
 const RAW_SHIFTS: u32 = FROM_US + 0x10b;
 const FRAMES: u32 = FROM_US + 0x10c;
+const STRANDS: u32 = FROM_US + 0x10d;
 /// Stands for "every entry of the table" where the data names an entry whose word is taken as a place in the view heap.
 const EVERY_ENTRY: u32 = u32::MAX;
 
@@ -264,6 +265,7 @@ fn words(rows: &[[u32; 4]], packed: bool) -> Result<Vec<(u32, Source)>, String> 
             QUAD_MASK => Source::QuadMask,
             RAW_SHIFTS => Source::RawShifts,
             FRAMES => Source::Frames,
+            STRANDS => Source::Strands,
             FIRST_GROUP_X => Source::FirstGroupX,
             // (Counted in words of the table, a record has eight.)
             ADDRESS | ADDRESS_HIGH if dword % 8 == 0 => Source::Address { slot: byte(slot, "a table")?, entry: dword / 8, high: from == ADDRESS_HIGH },
@@ -447,7 +449,7 @@ pub(crate) mod tests {
     pub(crate) fn full() -> Data {
         Data {
             stage: PIXEL,
-            words: vec![[0, 1, 0, 5], [3, 2, TABLE, 0], [4, 0, ZERO, 0], [5, 0, QUAD_MASK, 0], [6, 0, RAW_SHIFTS, 0], [9, 0, FIRST_GROUP_X, 0], [10, 0, FROM_US + 0x77, 0], [11, 0, FRAMES, 0]],
+            words: vec![[0, 1, 0, 5], [3, 2, TABLE, 0], [4, 0, ZERO, 0], [5, 0, QUAD_MASK, 0], [6, 0, RAW_SHIFTS, 0], [9, 0, FIRST_GROUP_X, 0], [10, 0, FROM_US + 0x77, 0], [11, 0, FRAMES, 0], [12, 0, STRANDS, 0]],
             static_samplers: vec![[0x15, 1, 2, 3, 0.5f32.to_bits(), 1, 1, 0, 0, 16f32.to_bits()]],
             roots: [vec![128, 129, 6], vec![255, 129, 3, 128, 252], vec![7]],
             halves: vec![[2, 24], [1, 8], [2, 24]],
@@ -479,9 +481,10 @@ pub(crate) mod tests {
                 (9, Source::FirstGroupX),
                 (10, Source::Other(0x77)),
                 (11, Source::Frames),
+                (12, Source::Strands),
             ]
         );
-        assert_eq!(b.word_count(), 12);
+        assert_eq!(b.word_count(), 16);
         assert_eq!((b.static_samplers[0].filter, b.static_samplers[0].address, b.static_samplers[0].lod_bias, b.static_samplers[0].max_lod), (0x15, [1, 2, 3], 0.5, 16.0));
         // The title's own root views stay, what came out of a table and the shared views do not stand among them.
         assert_eq!((&b.root_cbvs[..], &b.root_srvs[..], &b.root_uavs[..], b.system), (&[6u8][..], &[3u8][..], &[7u8][..], true));
