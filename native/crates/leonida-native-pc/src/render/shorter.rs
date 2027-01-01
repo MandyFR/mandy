@@ -26,6 +26,7 @@
 //! The sun's shadow in the tiles that are lit in part (be6ce5d8), -77 %, is the title's arithmetic where the pack's own is not: beside a pack made without fast
 //! floats (`LEONIDA_NATIVE_FAST_FP=0`) every word is the same. Beside the usual one 1 to 3 % of the words end on other last bits, and up to 21 pixels of 131072
 //! differ by more than a step of a half float.
+//! So are the two halvings of the picture for the glow (84cab312, -16 %, and 93cbd0fb, -14 %), which have the colour and the weight of a sample side by side.
 //! The tiled lighting of most surfaces, with the sun and without it, and both with a layer that lets light through (1cd9bc63, 48e74d16; a9a0b814, 1702071f),
 //! is written to hold few values at a time and asks a lamp first whether it reaches the pixel: -51 to -54 % with 32 lamps to a tile, -56 % with 96, -38 to -46 %
 //! with 8, 3 % and more without any; for 48e74d16, of which the pack has a form of ours already, -26 to -28 % where there are lamps. Its sums are taken in another
