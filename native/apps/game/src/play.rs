@@ -157,6 +157,10 @@ fn begin(exe: &Path, only_prepares: bool) -> Said<u8> {
     }
     // (The card the player chose draws the game, so its programs are the ones to make: read before the cards are asked.)
     leonida_native_pc::settings::choose_card_as_set(&at.data.join(leonida_native_pc::start::SETTINGS));
+    // (Before the pack's minutes: the game cannot start without these.)
+    if let Some(why) = no_media(loads_from_system) {
+        return Err(why);
+    }
     let card = render::enough(|can| println!("native: {can}"))?;
     for why in &card.passed {
         println!("native: passed over: {why}");
@@ -222,6 +226,30 @@ fn begin(exe: &Path, only_prepares: bool) -> Said<u8> {
     // (Once more: somebody may have played with the other engine meanwhile.)
     keep_saves(&at.data)?;
     run(&at, &program, game, &card.kind, &format!("{}|{}|{made_for}", parts.maker.display(), game.display()), only_prepares)
+}
+
+/// The line for the player if a library of Media Foundation's, which the game asks Windows for, does not load: an N edition of Windows has none,
+/// nor a Server without the feature.
+fn no_media(loads: impl Fn(&str) -> bool) -> Option<String> {
+    let dll = ["mfplat.dll", "mfreadwrite.dll"].into_iter().find(|dll| !loads(dll))?;
+    Some(format!(
+        "Windows Media Foundation is missing on this PC ({dll}), and the game needs it. Install \"Media Feature Pack\" (Windows Settings, \
+         Optional features; on Windows Server, add the Media Foundation feature), then restart the PC."
+    ))
+}
+
+fn loads_from_system(dll: &str) -> bool {
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    let wide: Vec<u16> = dll.encode_utf16().chain([0]).collect();
+    // SAFETY: a name with its end; the library is one of Windows' own, and is let go at once.
+    unsafe {
+        let library = LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        !library.is_null() && {
+            FreeLibrary(library);
+            true
+        }
+    }
 }
 
 /// Unpacks the textures of the game's files into the store play has them from, until that has so many GB. Whoever ends it goes on there the next time.
@@ -877,6 +905,15 @@ mod tests {
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_windows_without_media_foundation_is_told_the_remedy() {
+        assert_eq!(no_media(|_| true), None);
+        for gone in ["mfplat.dll", "mfreadwrite.dll"] {
+            let why = no_media(|dll| dll != gone).expect("refused");
+            assert!(why.contains(gone) && why.contains("Media Feature Pack") && why.contains("restart"), "{why}");
         }
     }
 

@@ -519,6 +519,8 @@ fn main() -> Result<()> {
             // Another build than the one known ends here, before anything is prepared for it.
             if execute {
                 known_build::check(&exe)?;
+                // Nor is anything prepared for a Windows without Media Foundation.
+                leonida_gpu::refusal::require_media();
                 // The second engine, if the player asked for it (`LEONIDA_NATIVE=1`): the game has been played then.
                 let series_s = console.map(|console| matches!(console, Console::SeriesS));
                 if let Some(code) = native::play(&exe, &native::Asked { series_s, stream_budget, card_budget, title_args: &title_args }) {
@@ -609,9 +611,12 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         // On this base: the pipelines folder is the one `run` takes for this executable (`first_start::ensure`).
         // (Of the engine the player chose. `run` starts this for the usual one alone.)
-        Command::FirstStart { game } => known_build::check(&game).and_then(|()| match native::prepare(&game) {
-            Some(ended) => ended,
-            None => first_start::run(&game),
+        Command::FirstStart { game } => known_build::check(&game).and_then(|()| {
+            leonida_gpu::refusal::require_media();
+            match native::prepare(&game) {
+                Some(ended) => ended,
+                None => first_start::run(&game),
+            }
         }),
         Command::Config => show_config(),
         Command::Recommend { exe, apply, decline } => {
