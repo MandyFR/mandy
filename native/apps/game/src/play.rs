@@ -105,7 +105,7 @@ const AGAIN: &[(u32, &str, &str)] =
 /// The same for the packed forms beside it (`render/packed.rs`), which are made for whoever wants them and leave the pack as it is.
 const PACKED_IS: u32 = 1;
 /// And for the mesh programs with several lanes in a thread (`render/woven.rs`).
-const WOVEN_IS: u32 = 1;
+const WOVEN_IS: u32 = 2;
 /// In front of what the launcher shows of a start that takes minutes: `@progress <shaders | pipelines> <done> <of so many> <seconds left>`, the one
 /// form it reads. Its own process says so with this variable.
 const PROGRESS: &str = "@progress ";
@@ -200,12 +200,13 @@ fn begin(exe: &Path, only_prepares: bool) -> Said<u8> {
     if render::woven::is_wanted_for(&card.kind) {
         // (Without them everything runs as it did.)
         let woven = Beside { file: render::woven::FILE, word: "--woven", switch: "LEONIDA_NATIVE_SHADER_LANES" };
-        if let Err(why) = make_beside(&woven, &parts.maker, game, &at.made, &card.kind, &format!("{made_for} {WOVEN_IS}")) {
+        if let Err(why) = make_beside(&woven, &parts.maker, game, &at.made, &card.kind, &format!("{made_for} {WOVEN_IS}{}", tried_lanes())) {
             println!("native: no mesh programs with several lanes in a thread: {why}");
         }
     }
-    // (They are made with several lanes in a thread too, or without.)
-    let lanes = if render::woven::is_wanted_for(&card.kind) { "-lanes" } else { "" };
+    // (They are made with several lanes in a thread too, or without. Those made before 2.2.8 had one lane in a thread for whoever had not set the switch; they
+    // are not made anew for that alone.)
+    let lanes = if render::woven::is_wanted_for(&card.kind) { format!("-lanes{}", tried_lanes()) } else { String::new() };
     if render::packed::is_wanted_for(&card.kind)
         && let Err(why) = make_beside(&PACKED, &parts.maker, game, &at.made, &card.kind, &format!("{made_for} {PACKED_IS}{lanes}"))
     {
@@ -517,6 +518,11 @@ struct Beside {
 /// The packed forms of the mesh programs and of those behind them.
 const PACKED: Beside = Beside { file: render::packed::FILE, word: "--packed", switch: "LEONIDA_NATIVE_HALF_PAIRS" };
 
+/// What was asked for to measure with (`LEONIDA_NATIVE_PACK_LANES`): files made with it are others.
+fn tried_lanes() -> String {
+    std::env::var("LEONIDA_NATIVE_PACK_LANES").map_or_else(|_| String::new(), |said| format!("-{}", said.replace(char::is_whitespace, "")))
+}
+
 /// Makes such a file. Nothing is done where it is there already; a word that it came to harm (`render/pack.rs`) has it made again.
 fn make_beside(what: &Beside, maker: &Path, game: &Path, made: &Path, kind: &str, made_for: &str) -> Said<()> {
     let of_it = |end: &str| made.join(format!("{}{end}", what.file));
@@ -534,6 +540,7 @@ fn make_beside(what: &Beside, maker: &Path, game: &Path, made: &Path, kind: &str
     let mut run = Command::new(maker)
         .args([game, &new])
         .args([what.word, "--threads", &threads.to_string(), "--card", kind])
+        .env("LEONIDA_NATIVE_SHADER_LANES", if render::woven::is_wanted_for(kind) { "1" } else { "0" })
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
