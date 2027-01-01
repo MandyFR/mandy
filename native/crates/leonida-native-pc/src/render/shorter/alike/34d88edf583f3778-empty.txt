@@ -1,0 +1,22 @@
+# The air of a picture with nothing in it.
+
+rounds 2
+again 8
+dispatch 40 23 8
+b128 f 0 1
+b128 @263 = 500.0
+b128 @623 = 1.0
+b128 @626 = 0.0703125
+b128 @628 = 0.5
+size s0 80 46 128
+one s0
+s0 f -1 0
+
+size s1 80 46
+one s1
+s1 f 0 300
+
+size u0 80 46 128
+one u0
+u0 = 7.0
+s0 @5+200003 = 1.0

@@ -1,0 +1,22 @@
+# A picture of 1280 x 720: a tile for 16 x 16 of its pixels, a texel for 2 x 2.
+each
+rounds 12
+again 32
+dispatch 80 45 1
+b128 f 0 1
+b128 @12 = 0.00078125 0.00138888888
+b128 @18 one 0.1 0.1 0.1 0
+b128 @19 = 0.0001
+b128 @24 f 10 60
+b128 @25 = 20.0
+size s0 1280 720
+half s0
+s0 f -1 1
+size s1 1280 720
+one s1
+s1 f 0 1
+edges s0 s1
+size u0 80 45
+u0 = 7.0
+size u1 640 360
+u1 = 7.0
