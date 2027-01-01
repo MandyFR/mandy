@@ -220,7 +220,7 @@ impl UpscalerBias {
     fn number(self) -> u32 {
         match self {
             Self::Off => 0,
-            Self::Soft => SOFT,
+            Self::Soft => 1,
             Self::Title => 2,
         }
     }
