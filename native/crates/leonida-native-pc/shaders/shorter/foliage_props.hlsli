@@ -81,23 +81,19 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID,
     const uint index = part.index;
     uint kind;
     const bool blows = blowsOn(views.mesh, sceneTable, kind);
-    // The first four lanes take the four winds of the first instance, the next four those of the second.
-    // In a packed group of more instances each lane works for its own vertex.
-    const bool shares = blows & (part.slots <= PLACES);
-    uint2 counts = part.counts;
-    if (shares) {
-        if (tid == 0u)
-            sharedCounts = counts;
-        const uint slot = tid / JOBS;
-        if (slot < part.slots) {
-            const uint instance = part.single ? part.piece.instance : pieceOf(part.first + slot, part.single, draw, sceneTable, part.meshletCount).instance;
-            shareWind(slot, tid % JOBS, standingOf(numberOf(instance, views.list), views),
-                      sceneOf(sceneTable, recordView, constantsView, views.camera, eyeView, viewBits, kind));
-        }
-        GroupMemoryBarrierWithGroupSync();
-        counts = sharedCounts;
-    } else if (!part.single) {
-        counts = countsOf(part, draw, sceneTable, meshletView);
+    const uint2 counts = part.single ? part.counts : countsOf(part, draw, sceneTable, meshletView);
+    // The vertex is read at once by every lane, whether there is wind or not.
+    const float3 colour = colourOf(streams.y, index);
+    const float3 place = localOf(streams.x, index, least, size);
+    const uint number = uint(mad(255.0f, colour.x, 0.5f));
+    Shifts moved = (Shifts)0;
+    Swayed wind = (Swayed)0;
+    bool windy = false;
+    [branch] if (blows) {
+        wind = windsOf(tid, part, draw, sceneTable, views, recordView, constantsView, eyeView, viewBits, kind);
+        windy = part.hasVertex & ((wind.seeds.x & WINDY) != 0u);
+        if (windy)
+            moved = swayedBy(wind, place, number, recordView, sceneTable);
     }
 
     Output vertex = (Output)0;
@@ -109,26 +105,6 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID,
     uint leftover = 0u;
 #endif
     if (part.hasVertex) {
-        const float3 colour = colourOf(streams.y, index);
-        const float3 place = localOf(streams.x, index, least, size);
-        const uint number = uint(mad(255.0f, colour.x, 0.5f));
-
-        Shifts moved = (Shifts)0;
-        Swayed wind = (Swayed)0;
-        bool windy = false;
-        if (shares) {
-            wind = sharedWind(part.vertexSlot);
-            windy = (wind.seeds.x & WINDY) != 0u;
-            if (windy)
-                moved = swayedBy(wind, place, number, recordView, sceneTable);
-        } else if (blows) {
-            const Standing it = standingOf(numberOf(part.piece.instance, views.list), views);
-            windy = it.windy;
-            if (windy)
-                moved = swayedAlone(it, sceneOf(sceneTable, recordView, constantsView, views.camera, eyeView, viewBits, kind),
-                                    place, number, recordView, sceneTable, wind);
-        }
-
         // What the walk does not need is read behind it: its registers would keep other groups from running.
         const uint id = numberOf(part.piece.instance, views.list);
         const uint directions = vertexData.Load(streamAddress(streams.z, index));

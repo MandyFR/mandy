@@ -24,7 +24,8 @@
 //! places at a time, for 4 to 18 % less, and writes the same words.
 //! Two mesh programs, the foliage of props without and with bones (adc5c689, 89a62261), work the wind out once for a thing and not in every thread. They hand on the
 //! triangles and vertices of the pack's, bit for bit (`alike/mesh.rs`; where a vertex was in the frame before is a last bit off in a few of ten thousand), for
-//! 39 to 50 % less than the pack's two-lane form where there is wind, 5 to 13 % less with sixteen things to a group, and about the same without wind.
+//! 44 to 54 % less than the pack's two-lane form where there is wind, and 27 to 32 % less with sixteen things to a group. Without wind that form is slower than the
+//! pack's plain one; ours is 6 % quicker than the plain one without bones, and within 3 % of it with them.
 //! A third (da22b2ad, rigid things behind a clip plane) has four vertices to a thread and its reads in stages: 41 % less than the pack's, where the one before it
 //! had 17 (other cards keep that one); places, clip distances and colours are bit for bit the pack's. Coordinates and directions end on other last bits, in fewer vertices than before.
 //! With other cards they are off until they were looked at there. `LEONIDA_NATIVE_SHORTER=0` turns them off, `=1` on, `=<hash>[,...]` all but those named.

@@ -12,14 +12,13 @@
 //   nearFlowThen, midFlowThen, fineFlowThen, wideFlowThen      3D
 //
 // then where in the scene's table the other views stand: DETAILS, KINDS, TIMES, TILES, GROUND and, with
-// LAST_FRAME, GUSTS_THEN. FLUTTERS: its vertices have leaves that flutter. SHARERS: how many instances of
-// a group share their wind, 4 if not said.
+// LAST_FRAME, GUSTS_THEN. FLUTTERS: its vertices have leaves that flutter.
 //
 // The wind is the same for all vertices of an instance. The translated programs work it out in every
 // lane, up to four times one after the other: at the height of the layers and at the tip, now and in
-// the last frame. Here a lane takes one of them each and shares what it finds with its group. The
-// layers of both frames are then walked together: they read the same records and hash the same numbers,
-// and only the wind, the time and the fade differ.
+// the last frame. Here a lane takes one of them each and shares what it finds (`windsOf` in
+// `foliage_mesh.hlsli`). The layers of both frames are then walked together: they read the same records
+// and hash the same numbers, and only the wind, the time and the fade differ.
 #include "words.hlsli"
 
 uint streamAddress(uint header, uint vertexIndex) { return ((header >> 3u) & 60u) * vertexIndex + ((header >> 7u) & 0x01fffffcu); }
@@ -794,29 +793,26 @@ Shifts flutterOf(Shifts s, float green, float blue, float3 tangent, float3 bitan
 
 // ---- Who works out what.
 
-// What the first lanes of a group hand on for its instances. A card holds few mesh groups at a time, and
-// what they share takes from the room for their outputs. So not every group shares: with eight instances
-// fewer of them would be on the card at once.
-#ifndef SHARERS
-#define SHARERS 4u
+// Who shares with whom. A group of few things takes lanes of its first wave for their winds and hands them
+// on through memory of the group. Of that there must be little: it takes from the room for the outputs, and
+// then fewer groups are on the card at once, those without wind as well (with 32 things they take half as long
+// again). In a group of more things each wave works for those its own lanes stand for.
+// (NVIDIA's cards have waves of 32.)
+#ifndef FEW
+#define FEW 4
 #endif
-static const uint PLACES = SHARERS;
 #ifdef LAST_FRAME
 static const uint JOBS = 4u;
 #else
 static const uint JOBS = 2u;
 #endif
+static const uint PLACES = 32u / JOBS;  // How many things a wave can work for at a time.
 static const uint WINDY = 0x80000000u;
-groupshared float4 sharedWinds[PLACES * JOBS];
-groupshared float sharedWeights[PLACES * JOBS];     // Shown at the height of the layers, left at the tip.
-#ifdef FLUTTERS
-groupshared float sharedStirs[PLACES * JOBS / 2u];
+#if FEW
+groupshared float4 sharedWinds[FEW * JOBS];
+groupshared float2 sharedWeights[FEW * JOBS];
+groupshared uint3 sharedSeeds[FEW];
 #endif
-groupshared uint3 sharedSeeds[PLACES];
-// How many vertices and triangles the group has. The pack's program lets each wave say it for itself, and where they
-// disagree a card may hang. They do so only for a group of pieces of several sizes, whose triangles that program
-// takes from the wrong piece as well. Here the first lane speaks for all.
-groupshared uint2 sharedCounts;
 
 struct Standing {
     Place now;
@@ -827,54 +823,84 @@ struct Standing {
     bool windy;                 // As far as the instance decides.
 };
 
-// Job `job` of the instance at place `slot` of the group.
-void shareWind(uint slot, uint job, Standing it, Scene scene)
+// What a lane finds: one wind of one thing.
+struct Found { float4 way; float weight, stir; };
+
+Found windFor(uint job, Standing it, Scene scene)
 {
-    if (job == 0u)
-        sharedSeeds[slot] = seedsOf(it.seed) | uint3(it.windy ? WINDY : 0u, 0u, 0u);
+    Found f = (Found)0;
     if (!it.windy)
-        return;
+        return f;
     const bool tip = (job & TIP) != 0u, before = (job & THEN) != 0u;
     Place place = it.now;
 #ifdef LAST_FRAME
     if (before)
         place = it.then;
 #endif
-    float weight;
     if (tip)
-        weight = fadeOf(place.at, before, scene);
+        f.weight = fadeOf(place.at, before, scene);
     else
-        weight = shownOf(place.at, before, scene);
-    sharedWeights[slot * JOBS + job] = weight;
+        f.weight = shownOf(place.at, before, scene);
     // Where the layers do not fade nobody asks for the wind at the tip.
-    Wind wind = (Wind)0;
-    if (!tip || 1.0f > weight)
-        wind = windOf(job, place, scene);
-    sharedWinds[slot * JOBS + job] = wind.way;
+    if (!tip || 1.0f > f.weight) {
+        const Wind wind = windOf(job, place, scene);
+        f.way = wind.way;
 #ifdef FLUTTERS
-    if (!tip)
-        sharedStirs[(slot * JOBS + job) >> 1u] = stirOf(wind.open, scene);
+        if (!tip)
+            f.stir = stirOf(wind.open, scene);
 #endif
+    }
+    return f;
 }
 
-Swayed sharedWind(uint slot)
+#if FEW
+// The winds of the thing at place `slot`, out of the memory of the group.
+Swayed windsOfGroup(uint slot)
 {
     const uint k = slot * JOBS;
     Swayed s;
     s.seeds = sharedSeeds[slot];
     s.now = sharedWinds[k];
     s.tipNow = sharedWinds[k + TIP];
-    s.shownNow = sharedWeights[k];
-    s.fadeNow = sharedWeights[k + TIP];
+    s.shownNow = sharedWeights[k].x;
+    s.fadeNow = sharedWeights[k + TIP].x;
 #ifdef FLUTTERS
-    s.stirNow = sharedStirs[k >> 1u];
+    s.stirNow = sharedWeights[k].y;
 #endif
 #ifdef LAST_FRAME
     s.then = sharedWinds[k + THEN];
     s.tipThen = sharedWinds[k + (TIP | THEN)];
-    s.shownThen = sharedWeights[k + THEN];
-    s.fadeThen = sharedWeights[k + (TIP | THEN)];
-    s.stirThen = sharedStirs[(k + THEN) >> 1u];
+    s.shownThen = sharedWeights[k + THEN].x;
+    s.fadeThen = sharedWeights[k + (TIP | THEN)].x;
+#ifdef FLUTTERS
+    s.stirThen = sharedWeights[k + THEN].y;
+#endif
+#endif
+    return s;
+}
+#endif
+
+// The same out of the wave, for a place of this round.
+Swayed windsAt(uint slot, Found f, uint3 seeds)
+{
+    const uint k = slot * JOBS;
+    Swayed s;
+    s.seeds = WaveReadLaneAt(seeds, k);
+    s.now = WaveReadLaneAt(f.way, k);
+    s.tipNow = WaveReadLaneAt(f.way, k + TIP);
+    s.shownNow = WaveReadLaneAt(f.weight, k);
+    s.fadeNow = WaveReadLaneAt(f.weight, k + TIP);
+#ifdef FLUTTERS
+    s.stirNow = WaveReadLaneAt(f.stir, k);
+#endif
+#ifdef LAST_FRAME
+    s.then = WaveReadLaneAt(f.way, k + THEN);
+    s.tipThen = WaveReadLaneAt(f.way, k + (TIP | THEN));
+    s.shownThen = WaveReadLaneAt(f.weight, k + THEN);
+    s.fadeThen = WaveReadLaneAt(f.weight, k + (TIP | THEN));
+#ifdef FLUTTERS
+    s.stirThen = WaveReadLaneAt(f.stir, k + THEN);
+#endif
 #endif
     return s;
 }
@@ -898,40 +924,5 @@ Shifts swayedBy(Swayed wind, float3 place, uint number, uint recordView, uint sc
             s.then = mad(s.then - then, wind.fadeThen, then);
 #endif
     }
-    return s;
-}
-
-// The same for a lane that works for its own vertex alone. First the plant as a whole: then the walk has
-// no wind to keep but its own. Each frame has its own question, for a pixel program that does not ask for
-// the last one. `wind` is what the leaves want of it.
-Shifts swayedAlone(Standing it, Scene scene, float3 place, uint number, uint recordView, uint sceneTable, out Swayed wind)
-{
-    wind = (Swayed)0;
-    wind.seeds = seedsOf(it.seed);
-    wind.fadeNow = fadeOf(it.now.at, false, scene);
-    float3 now = 0.0f;
-    if (1.0f > wind.fadeNow)
-        now = wholeOf(place, wind.seeds, windOf(TIP, it.now, scene).way, false, recordView, sceneTable);
-#ifdef LAST_FRAME
-    wind.fadeThen = fadeOf(it.then.at, true, scene);
-    float3 then = 0.0f;
-    if (1.0f > wind.fadeThen)
-        then = wholeOf(place, wind.seeds, windOf(TIP | THEN, it.then, scene).way, true, recordView, sceneTable);
-    const Wind old = windOf(THEN, it.then, scene);
-    wind.then = old.way;
-    wind.stirThen = stirOf(old.open, scene);
-    wind.shownThen = shownOf(it.then.at, true, scene);
-#endif
-    const Wind fresh = windOf(0u, it.now, scene);
-    wind.now = fresh.way;
-    wind.stirNow = stirOf(fresh.open, scene);
-    wind.shownNow = shownOf(it.now.at, false, scene);
-    Shifts s = layersOf(place, number, wind, recordView, sceneTable);
-    if (1.0f > wind.fadeNow)
-        s.now = mad(s.now - now, wind.fadeNow, now);
-#ifdef LAST_FRAME
-    if (1.0f > wind.fadeThen)
-        s.then = mad(s.then - then, wind.fadeThen, then);
-#endif
     return s;
 }
