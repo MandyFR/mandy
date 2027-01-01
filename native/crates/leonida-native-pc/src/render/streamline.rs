@@ -510,11 +510,15 @@ impl Late {
     }
 }
 
-/// Whether it stands still so often that ours is better: not where the player chose it by name.
+/// Whether it stands still so often that ours is better: not where the player chose it by name, nor with MFG Unlocker's file.
 fn stands_still() -> Option<String> {
-    let kept = NAMED.load(Relaxed);
-    let often = !kept && LATE.lock().unwrap_or_else(|e| e.into_inner()).too_often();
+    let often = !stays_on(NAMED.load(Relaxed), UNLOCKED.load(Relaxed)) && LATE.lock().unwrap_or_else(|e| e.into_inner()).too_often();
     often.then(|| format!("it stood still for half a second {} times in a minute, waiting for the card", Late::OFTEN))
+}
+
+/// However often it stands still: with MFG Unlocker an RTX 20 or 30 has no other way to DLSS's pictures, and would be without until the next start.
+fn stays_on(named: bool, unlocked: bool) -> bool {
+    named || unlocked
 }
 
 unsafe extern "C" fn says(kind: u32, text: *const c_char) {
