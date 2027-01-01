@@ -43282,7 +43282,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     true,
                 );
                 tracing::debug!(
-                    "[coop] Summoned by {host_name} to ({:.1}, {:.1}, {:.1})",
+                    "[coop] Summoned by the host to ({:.1}, {:.1}, {:.1})",
                     spos[0],
                     spos[1],
                     spos[2]
@@ -43293,9 +43293,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 );
             }
             Err(reason) => {
-                // Leonida: the player's name only in a diagnostics log.
                 tracing::warn!("[coop] Blocked unsafe summon: {reason}");
-                tracing::debug!("[coop] The summon blocked came from {host_name}");
                 push_coop_toast(
                     "Online Co-Op".to_owned(),
                     format!("Blocked unsafe summon from {host_name} ({reason})"),

@@ -5924,7 +5924,12 @@ pub fn kick_or_ban_peer(target_peer_id: u32, ban: bool) -> bool {
         COOP_NAMETAGS_DIRTY.store(true, Ordering::Release);
         let verb = if ban { "Banned" } else { "Kicked" };
         let body = format!("{verb} {} from lobby.", dead.name);
-        engine_says_locked(&mut rt, "Moderation".to_owned(), body.clone());
+        // Leonida: the log leaves the PC with a bug report, so it names nobody; the toast does.
+        engine_says_locked(
+            &mut rt,
+            "Moderation".to_owned(),
+            format!("{verb} id={:#x} from lobby.", dead.peer_id),
+        );
         rt.pending_toasts.push(("Lobby Moderation".to_owned(), body));
         refresh_status_cache_from_rt(&rt);
     }
@@ -5932,11 +5937,10 @@ pub fn kick_or_ban_peer(target_peer_id: u32, ban: bool) -> bool {
     if !despawns.is_empty() {
         queue_despawns(despawns);
     }
-    if let Some(name) = removed_name {
+    if removed_name.is_some() {
         tracing::debug!(
-            "[COOP] Host {} peer {} (id={target_peer_id:#x})",
-            if ban { "banned" } else { "kicked" },
-            name
+            "[COOP] Host {} peer (id={target_peer_id:#x})",
+            if ban { "banned" } else { "kicked" }
         );
         true
     } else {
@@ -7769,13 +7773,16 @@ pub fn send_teleport_invite(pos: [f32; 3]) -> bool {
     let Ok(mut rt) = COOP_RUNTIME.lock() else {
         return false;
     };
-    let sender = rt.player_name.clone();
     let evt = CoopEvent {
         peer_id: rt.local_peer_id,
         kind: CoopEventKind::TeleportInvite { pos },
     };
     let ok = send_raw_to_all_locked(&rt, &evt.encode());
-    engine_says_locked(&mut rt, sender, "Sent Teleport Invite!".to_owned());
+    engine_says_locked(
+        &mut rt,
+        "Online Co-Op".to_owned(),
+        "Sent Teleport Invite!".to_owned(),
+    );
     ok
 }
 
@@ -7826,14 +7833,17 @@ pub fn send_summon_all(pos: [f32; 3]) -> bool {
         ));
         return false;
     }
-    let sender = rt.player_name.clone();
     let evt = CoopEvent {
         peer_id: rt.local_peer_id,
         kind: CoopEventKind::SummonAll { pos },
     };
     let ok = send_raw_to_all_locked(&rt, &evt.encode());
     tracing::info!("[COOP] SummonAll broadcast at ({:.1}, {:.1}, {:.1})", pos[0], pos[1], pos[2]);
-    engine_says_locked(&mut rt, sender, "Summoned all friends here!".to_owned());
+    engine_says_locked(
+        &mut rt,
+        "Online Co-Op".to_owned(),
+        "Summoned all friends here!".to_owned(),
+    );
     ok
 }
 
@@ -17021,7 +17031,6 @@ fn teardown_runtime_for_disconnect_locked(
     rt.ipv6_display.clear();
     rt.remote_display.clear();
     reset_runtime_session_fields(rt);
-    engine_says_locked(rt, "Online Co-Op".to_owned(), toast_body.to_owned());
     actions
         .toasts
         .push(("Online Co-Op".to_owned(), toast_body.to_owned()));
@@ -17512,9 +17521,8 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                     if from_expected_ctrl && introduces(&rt, peer.peer_id, now_ms) =>
                                 {
                                     tracing::debug!(
-                                        "[COOP] PeerIntro {} {} (id={:#x})",
+                                        "[COOP] PeerIntro {} (id={:#x})",
                                         peer.platform.badge(),
-                                        peer.name,
                                         peer.peer_id
                                     );
                                     if peer.peer_id != local_pid {
@@ -17746,8 +17754,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             );
         } else {
             tracing::debug!(
-                "[COOP] HostMigrated: new host is {} ({new_host_id:#x}, prev={prev_host_id:#x})",
-                new_host_name
+                "[COOP] HostMigrated: new host is ({new_host_id:#x}, prev={prev_host_id:#x})"
             );
         }
         // `v4.2.6`: Flush stale prior-Host mission objective, story state, skip votes, and active cutscene!
@@ -17843,7 +17850,6 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                 CoopFeedKind::PeerKicked,
                 msg.clone(),
             );
-            engine_says_locked(&mut rt, "Online Co-Op".to_owned(), msg.clone());
             actions.toasts.push(("Online Co-Op".to_owned(), msg));
         }
     }
@@ -17946,7 +17952,6 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                 // Leonida: whatever the error is: two in turn were each told every time.
                 if relay_error_is_told(&mut rt, now_ms) {
                     tracing::warn!("[COOP] Relay error ({other_code:?}): {msg}");
-                    engine_says_locked(&mut rt, "Relay".to_owned(), msg);
                 }
             }
         }
@@ -18077,6 +18082,9 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                     .host_addr
                                     .is_some_and(|ha| canonicalize_socket_addr(ha) == src)));
                     if from_direct_host {
+                        tracing::info!(
+                            "[COOP] Online Co-Op: Host left or disconnected you from the lobby."
+                        );
                         let embedded = teardown_runtime_for_disconnect_locked(
                             &mut rt,
                             &mut actions,
@@ -18091,9 +18099,8 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                     if let Some(idx) = rt.peers.iter().position(|p| p.peer_id == pkt.peer_id) {
                         let dead = rt.peers.remove(idx);
                         tracing::debug!(
-                            "[COOP] Peer left: {} {} (id={:#x})",
+                            "[COOP] Peer left: {} (id={:#x})",
                             dead.platform.badge(),
-                            dead.name,
                             dead.peer_id
                         );
                         if COOP_RIDING_PEER_ID.load(Ordering::Relaxed) == dead.peer_id {
@@ -18354,8 +18361,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                     {
                         let ghost = rt.peers.remove(ghost_idx);
                         tracing::debug!(
-                            "[COOP] Replaced stale direct ghost peer {} (old_id={:#x} -> new_id={:#x})",
-                            ghost.name,
+                            "[COOP] Replaced stale direct ghost peer (old_id={:#x} -> new_id={:#x})",
                             ghost.peer_id,
                             pkt.peer_id
                         );
@@ -18756,9 +18762,8 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                     < usize::from(effective_lobby_max_players()).saturating_sub(1).max(1)
                 {
                     tracing::debug!(
-                        "[COOP] Peer joined: {} {} (id={:#x}, via_relay={via_relay}, valid_pose={pose_valid})",
+                        "[COOP] Peer joined: {} (id={:#x}, via_relay={via_relay}, valid_pose={pose_valid})",
                         pkt.platform.badge(),
-                        pkt.name,
                         pkt.peer_id
                     );
                     let mut clock_mapper = SenderClockMapper::new();
@@ -18964,8 +18969,9 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                             .iter()
                             .find(|p| p.peer_id == evt.peer_id)
                             .map_or_else(|| "Friend".to_owned(), |p| p.name.clone());
-                        rt.last_teleport_invite = Some((sname.clone(), *pos));
-                        engine_says_locked(&mut rt, sname, "Invited you to Teleport!".to_owned());
+                        rt.last_teleport_invite = Some((sname, *pos));
+                        let from = format!("Invited you to Teleport! (from id={:#x})", evt.peer_id);
+                        engine_says_locked(&mut rt, "Online Co-Op".to_owned(), from);
                         // Leonida: held out to this player as an invitation of ours.
                         actions.shared.push(leonida_invitation(evt.peer_id, rt.local_peer_id));
                     }
@@ -19007,7 +19013,10 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                             engine_says_locked(
                                 &mut rt,
                                 "System".to_owned(),
-                                format!("Blocked summon from {sname} (Accept Host Summons is OFF)"),
+                                format!(
+                                    "Blocked summon from id={:#x} (Accept Host Summons is OFF)",
+                                    evt.peer_id
+                                ),
                             );
                             continue;
                         }
@@ -19399,6 +19408,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                             } else {
                                 "You were kicked from this lobby by the host."
                             };
+                            tracing::info!("[COOP] Online Co-Op: {notice}");
                             let embedded = teardown_runtime_for_disconnect_locked(
                                 &mut rt,
                                 &mut actions,
@@ -21344,9 +21354,9 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             rt.race.finish_banner_until_ms = now_ms + 6_000;
             if let Some(winner) = rt.race.standings.first() {
                 tracing::debug!(
-                    "[COOP] Party Race #{} finished! Winner={} ({:.2}s)",
+                    "[COOP] Party Race #{} finished! Winner id={:#x} ({:.2}s)",
                     rt.race.race_id,
-                    winner.name,
+                    winner.peer_id,
                     winner.elapsed_ms as f32 * 0.001
                 );
             }
@@ -21445,9 +21455,8 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         if now.duration_since(rt.peers[i].last_rx) > timeout_limit {
             let dead = rt.peers.remove(i);
             tracing::debug!(
-                "[COOP] Peer timed out: {} {} (id={:#x})",
+                "[COOP] Peer timed out: {} (id={:#x})",
                 dead.platform.badge(),
-                dead.name,
                 dead.peer_id
             );
             if COOP_RIDING_PEER_ID.load(Ordering::Relaxed) == dead.peer_id {
@@ -21890,8 +21899,8 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                     peer.punch_burst_count = 0;
                     peer.last_punch_tx_ms = now_ms;
                     tracing::debug!(
-                        "[COOP] Direct UDP quiet >2.5s for {} — seamlessly failed back to relay",
-                        peer.name
+                        "[COOP] Direct UDP quiet >2.5s for id={:#x} — seamlessly failed back to relay",
+                        peer.peer_id
                     );
                 }
             } else if let Some(pub_sa) = peer.punch_public_addr {
