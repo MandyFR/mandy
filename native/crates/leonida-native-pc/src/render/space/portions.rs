@@ -626,7 +626,11 @@ mod tests {
         // Nothing leads to the heaps any more: they go.
         space.mapper.settle();
         frames(2);
-        assert_eq!((space.lock().closed.len(), space.lock().open.len()), (0, 1));
+        let heaps = {
+            let backing = space.lock();
+            (backing.closed.len(), backing.open.len())
+        };
+        assert_eq!(heaps, (0, 1));
         assert!(space.line().contains("portions of the title's memory: "), "{}", space.line());
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
