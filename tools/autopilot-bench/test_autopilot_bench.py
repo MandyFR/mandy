@@ -69,7 +69,7 @@ if kind != "unfinished":
 class Run:
     """One start of a script of the bench, in a folder of its own."""
 
-    def __init__(self, script: str, kind: str, *args: str, out: str = "", data: str | None = "data", before=None, shell: str = "", **env: str):
+    def __init__(self, script: str, kind: str, *args: str, out: str = "", data: str | None = "data", before=None, marked: bool = True, shell: str = "", **env: str):
         self.folder = tempfile.TemporaryDirectory(prefix="leonida-bench-test-")
         self.at = Path(self.folder.name).resolve()
         (self.at / "fake.py").write_text(FAKE, encoding="utf-8")
@@ -78,6 +78,9 @@ class Run:
         self.out = Path(out) if out else self.at / "out"
         if before:
             before(self.at)
+        if data and marked:
+            (self.at / data).mkdir(parents=True, exist_ok=True)
+            (self.at / data / "bench-folder.txt").touch()
         ini = f"game = {self.at / 'game.exe'}\nleonida = {self.at / 'leonida.cmd'}\nout = {self.out}\nlaps = 1\nvehicle = sultan\nexit = true\nmax_minutes = 1\n"
         (self.at / "bench.ini").write_text(ini, encoding="utf-8")
         own = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
@@ -152,11 +155,13 @@ CASES = {
     "native folder of before": lambda: Run(BENCH, "good", data="old", before=lambda at: launcher_says(at, dataDirsUsed=[str(at / "old")]), **NATIVE),
     "native package's folder": lambda: Run(BENCH, "good", before=lambda at: (at / "data" / "7952987A").mkdir(parents=True), **NATIVE),
     "native unread launcher": lambda: Run(BENCH, "good", before=lambda at: (launcher_says(at), (at / "roaming/app.mandy.launcher/launcher-config.json").write_text("{")), **NATIVE),
+    "native unmarked folder": lambda: Run(BENCH, "good", data="elsewhere", before=lambda at: (at / "elsewhere" / "7952987A").mkdir(parents=True), marked=False, **NATIVE),
     "native own folder": lambda: Run(BENCH, "good", before=launcher_says, **NATIVE),
     "native shell": lambda: Run(BENCH, "good", shell=SHELL, **NATIVE),
     "native shell no start": lambda: Run(BENCH, "good", shell=SHELL, before=lambda at: (at / "leonida.cmd").rename(at / "gone.cmd"), **NATIVE),
     "abba native shell": lambda: Run(ABBA, "nothing", *ARMS, "-ProofB", SETTING, shell=SHELL, **NATIVE),
     "usual no folder": lambda: Run(BENCH, "good", data=None),
+    "usual unmarked folder": lambda: Run(BENCH, "good", marked=False),
     "usual": lambda: Run(BENCH, "good", shell=FRENCH),
     "abba native": lambda: Run(ABBA, "good", *ARMS, "-ProofB", SETTING, **NATIVE),
     "abba native nothing": lambda: Run(ABBA, "nothing", *ARMS, "-ProofB", SETTING, **NATIVE),
@@ -235,6 +240,7 @@ class AutopilotBench(unittest.TestCase):
             "native folder of before": "is the player's own",
             "native package's folder": "is the player's own",
             "native unread launcher": "could not be read",
+            "native unmarked folder": "has no bench-folder.txt",
         }.items():
             with self.subTest(name):
                 self.refused(name, why)
@@ -242,10 +248,12 @@ class AutopilotBench(unittest.TestCase):
         self.assertEqual(self.runs["native own folder"].code, 0, self.runs["native own folder"].said)
 
     def test_the_usual_engine_plays_with_them_and_says_so(self):
-        run = self.runs["usual no folder"]
-        self.assertEqual(run.code, 0, run.said)
-        self.assertIn("LEONIDA_DATA_DIR is not set", run.said)
-        self.assertIn("windows 4", run.text("report.txt"))
+        for name, why in {"usual no folder": "LEONIDA_DATA_DIR is not set", "usual unmarked folder": "has no bench-folder.txt"}.items():
+            with self.subTest(name):
+                run = self.runs[name]
+                self.assertEqual(run.code, 0, run.said)
+                self.assertIn(why, run.said)
+                self.assertIn("windows 4", run.text("report.txt"))
         self.assertNotIn("LEONIDA_DATA_DIR", self.runs["usual"].said)
 
     def test_a_shell_has_its_variables_back(self):

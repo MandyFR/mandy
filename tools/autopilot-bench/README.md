@@ -28,10 +28,13 @@ otherwise; `paths.dataDir` in its `launcher-config.json` says where that is):
 
     New-Item -ItemType Directory -Force E:\bench\data | Out-Null
     Copy-Item "$env:APPDATA\app.mandy.launcher\data\7952987A" E:\bench\data -Recurse
+    New-Item -ItemType File E:\bench\data\bench-folder.txt | Out-Null
     $env:LEONIDA_DATA_DIR = 'E:\bench\data'
 
-The native engine is not started without one, nor with a folder that is the player's own under any name (a junction, a
-relative part): the bench stops and says why. The usual engine starts all the same, with a warning.
+`bench-folder.txt`, an empty file beside `7952987A`, says that the folder is the bench's to play in: put it in a copy
+only, never in a folder you play from. The native engine is not started in a folder without it, nor without
+`LEONIDA_DATA_DIR`, nor, file or not, with a folder known to be the player's own under any name (a junction, a relative
+part): the bench stops and says why. The usual engine starts all the same, with a warning.
 
 The variables the bench sets for the title are the title's alone: the shell has its own back, whatever becomes of the run.
 

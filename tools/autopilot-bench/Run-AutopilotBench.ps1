@@ -8,8 +8,9 @@
 # measured setting is active. -Without: one that no line may match. A run that fails either has no figures in its
 # report, but `# no measurement:` and why, and the exit code is 1; so has one of the native engine that lacks any.
 #
-# The title saves as it is driven: LEONIDA_DATA_DIR is a folder of the bench's own, with a copy of the saves. The native
-# engine does not start without one, or with the player's own; the usual one starts, with a warning.
+# The title saves as it is driven: LEONIDA_DATA_DIR is a folder of the bench's own, with a copy of the saves and the
+# file bench-folder.txt, which says that it is the bench's. The native engine does not start without one, or with the
+# player's own; the usual one starts, with a warning.
 param([string]$Ini = (Join-Path $PSScriptRoot 'bench.ini'), [string]$Proof = '', [string]$Without = '')
 $ErrorActionPreference = 'Stop'
 # (A pattern that is none ends it here, not after the laps.)
@@ -91,6 +92,8 @@ function Test-DataFolder {
     foreach ($folder in $own) {
         if ((Resolve-Folder ([IO.Path]::Combine($folder, $title))) -eq $real) { return "LEONIDA_DATA_DIR ($asked) is the player's own folder ($folder)" }
     }
+    # (A player can have saves where none of those say: what nobody gave to the bench is not its own.)
+    if (-not [IO.File]::Exists([IO.Path]::Combine($asked, 'bench-folder.txt'))) { return "LEONIDA_DATA_DIR ($asked) has no bench-folder.txt, the file that says it is the bench's own and not a player's" }
 }
 $why = Test-DataFolder
 if ($why -and $native) { throw "${why}: set it to a folder of the bench's own, with a copy of the saves (README.md, `"The saves`")" }
