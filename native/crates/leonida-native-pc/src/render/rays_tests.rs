@@ -36,11 +36,11 @@ fn kept_by_the_card() -> Option<(Gpu, Rays)> {
     Some((gpu, rays))
 }
 
-/// The waits that name builds are the classic renderer's to the bit, in one call with those there were; and the log says which there are.
+/// The waits that name builds are the classic renderer's with the stage that writes sizes, in one call with those there were; and the log says which there are.
 #[test]
 fn the_waits_around_builds_are_the_classic_renderers() {
     // (`RT_BEFORE`, `RT_BETWEEN` and `RT_AFTER` of its `barriers/recorder.rs`, in the API's numbers.)
-    let classic = [[0x0180_9200, 0x0180_0080, 0x8410, 0xc090], [0x0180_0080, 0x0180_0080, 0x8010, 0xc090], [0x0180_0080, 0x0180_9200, 0x8010, 0xcc90]];
+    let classic = [[0x0180_d200, 0x0180_4080, 0x8410, 0xc090], [0x0180_4080, 0x0180_4080, 0x8010, 0xc090], [0x0180_4080, 0x0180_d200, 0x8010, 0xcc90]];
     let old = "1 1 0 0 1800000 1 c000 c000 ";
     let (all, list) = crate::render::noted::tests::told(false, std::time::Duration::ZERO);
     let said = |does: &dyn Fn()| {
@@ -56,7 +56,7 @@ fn the_waits_around_builds_are_the_classic_renderers() {
     }
     assert_eq!(said(&|| before_builds(&list)), [""; 0]);
     TEST_NAMED.set(Some(true));
-    assert_eq!(said(&|| before_builds(&list)), ["barriers D3D12_BARRIER_TYPE(0) 1: 1809200 1800080 8410 c090 "]);
+    assert_eq!(said(&|| before_builds(&list)), ["barriers D3D12_BARRIER_TYPE(0) 1: 180d200 1804080 8410 c090 "]);
     // (Where no build stands it is as it was, whatever the switch says.)
     assert_eq!(said(&|| barrier(&list)), [format!("barriers D3D12_BARRIER_TYPE(0) 2: {old}")]);
     TEST_NAMED.set(None);

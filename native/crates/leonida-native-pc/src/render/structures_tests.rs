@@ -553,14 +553,16 @@ fn holds_structures(said: &str) -> bool {
 }
 
 /// Work of a list that waits around builds, by how it is written down; the stage it is, and what it does to memory a build shares with it.
-const WORK: [(&str, D3D12_BARRIER_SYNC, [D3D12_BARRIER_ACCESS; 2]); 4] = [
+const WORK: [(&str, D3D12_BARRIER_SYNC, [D3D12_BARRIER_ACCESS; 2]); 5] = [
     ("build ", D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE, [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS; 2]),
     ("structure ", D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE, [D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE; 2]),
+    // (How large its smaller copy gets, which the card writes with the build.)
+    ("its size ", D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO, [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS; 2]),
     ("dispatch ", D3D12_BARRIER_SYNC_COMPUTE_SHADING, [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS; 2]),
     ("copy ", D3D12_BARRIER_SYNC_COPY, [D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_COPY_SOURCE]),
 ];
 
-/// Each place of a list where work waits for the work before it, and one of the two builds a structure or makes one smaller: the two, and whether one barrier of all
+/// Each place of a list where work waits for the work before it, and one of the two builds a structure, makes one smaller or tells a size: the two, and whether one barrier of all
 /// between them names both, with what they do. (What has no barrier between runs beside each other, and all of it waits for all that ran before.)
 fn waits_at_builds(all: &[String]) -> Vec<(&'static str, &'static str, bool)> {
     // (The barriers in front, and the kinds of work behind them.)
@@ -583,7 +585,7 @@ fn waits_at_builds(all: &[String]) -> Vec<(&'static str, &'static str, bool)> {
     let mut found = Vec::new();
     for two in steps.windows(2) {
         let (before, (between, now)) = (&two[0].1, &two[1]);
-        for (one, other) in before.iter().flat_map(|one| now.iter().map(move |other| (*one, *other))).filter(|&(one, other)| one < 2 || other < 2) {
+        for (one, other) in before.iter().flat_map(|one| now.iter().map(move |other| (*one, *other))).filter(|&(one, other)| one < 3 || other < 3) {
             let (one, other) = (WORK[one], WORK[other]);
             let named = between.iter().any(|b| names(b[0], one.1) && names(b[1], other.1) && has(b[2], one.2[0].0) && has(b[3], other.2[1].0));
             found.push((one.0.trim_end(), other.0.trim_end(), named));
@@ -648,7 +650,7 @@ fn every_wait_around_builds_names_them() {
         assert!(unnamed.is_empty(), "{amds:?} {intels:?}: {} of {} waits do not name both: {unnamed:?}", unnamed.len(), found.len());
         // (Of each kind there is one at least: the test has looked at something.)
         let kinds: std::collections::HashSet<_> = found.iter().map(|&(one, other, _)| (one, other)).collect();
-        let builds = [("build", "copy"), ("copy", "build"), ("build", "dispatch"), ("dispatch", "build"), ("build", "build")];
+        let builds = [("build", "copy"), ("copy", "build"), ("build", "dispatch"), ("dispatch", "build"), ("build", "build"), ("its size", "copy")];
         for pair in builds.into_iter().chain([("build", "structure"), ("dispatch", "structure"), ("structure", "dispatch")]) {
             assert!(kinds.contains(&pair), "{pair:?} is not in {found:?}");
         }
@@ -656,6 +658,39 @@ fn every_wait_around_builds_names_them() {
         let Some(all) = recorded_around_builds(amds, intels, false) else { return };
         let (found, builds) = (waits_at_builds(&all), |name: &str| matches!(name, "build" | "structure"));
         assert!(found.iter().any(|(_, other, _)| builds(other)) && !found.iter().any(|&(_, other, named)| builds(other) && named), "{found:?}");
+    }
+}
+
+/// With a build the card writes how large the structure's smaller copy gets, and a copy takes that to where the engine's processor reads it. That copy waits for the
+/// stage that writes such sizes, by its own name: the specification has one for it, which its table of what "all" stands for leaves out, and does not say whether
+/// "build" holds it where the size is asked for with the build. A copy that came too early would hand the engine whatever lay there before.
+#[test]
+fn the_copy_of_a_size_waits_for_the_stage_that_writes_it() {
+    for named in [true, false] {
+        let Some(all) = recorded_around_builds(None, None, named) else { return };
+        let found: Vec<bool> = waits_at_builds(&all).into_iter().filter(|&(one, other, _)| (one, other) == ("its size", "copy")).map(|(.., named)| named).collect();
+        assert!(!found.is_empty(), "no size is copied: the test has looked at nothing");
+        assert!(found.iter().all(|&one| one == named), "waits that name it, with the switch at {named}: {found:?}");
+    }
+}
+
+/// Behind the last of those copies stands a wait at once, for all memory and for structures: the next batch works in the memory the sizes are copied from.
+#[test]
+fn a_wait_stands_right_behind_the_copies_of_sizes() {
+    use super::super::super::card::{Intel, Radeon};
+    const WAIT: [[u32; 4]; 2] = [[1, 1, 0, 0], [0x0180_0000, 1, 0xc000, 0xc000]];
+    for (amds, intels) in [(None, None), (Some(Radeon::Rdna2), None), (None, Some(Intel::Other))] {
+        for named in [true, false] {
+            let Some(all) = recorded_around_builds(amds, intels, named) else { return };
+            // (A size has eight bytes, and nothing else that is copied here has.)
+            let of_size = |said: &String| said.starts_with("copy ") && said.ends_with(" 8");
+            let next = |i: usize| all[i + 1..].iter().find(|said| said.starts_with("barriers ") || WORK.iter().any(|(name, ..)| said.starts_with(name)));
+            let behind: Vec<&String> = (0..all.len()).filter(|&i| of_size(&all[i])).filter_map(next).filter(|said| !of_size(said)).collect();
+            assert!(!behind.is_empty(), "{amds:?} {intels:?}: no size is copied: the test has looked at nothing");
+            for said in behind {
+                assert!(WAIT.iter().all(|wait| for_all_memory(said).contains(wait)), "{amds:?} {intels:?}, named {named}: {said}");
+            }
+        }
     }
 }
 
