@@ -248,7 +248,7 @@ impl Recorder {
             let grained = super::raw() && grain();
             let more = if grained { seen(DEPTH.0, DEPTH.1, false).zip(seen(1, WENT, false)).map(|((depth, _), (went, _))| (depth, went)) } else { None };
             let now = r.space.frames();
-            let rays = held(&RAYS).as_ref().filter(|(frame, _)| now.abs_diff(*frame) <= 1).and_then(|(_, t)| t.upgrade()).ok_or_else(|| missing("whose the rays are is"))?;
+            let rays = held(&RAYS).as_ref().filter(|(frame, _)| now.abs_diff(*frame) <= 1).and_then(|(_, t)| Tex::still(t)).ok_or_else(|| missing("whose the rays are is"))?;
             let of = size(&lit);
             if [&samples, &material, &rays].iter().any(|t| size(t) != of) {
                 return Err(format!("the engine writes {of:?}, from {:?}, {:?} and {:?}", size(&samples), size(&material), size(&rays)));
