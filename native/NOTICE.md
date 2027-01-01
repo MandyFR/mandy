@@ -2121,3 +2121,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 - From [EngineHook](https://git.gtahub.st/SavageCore/EngineHook) 3.5.1 (GPL-3.0-or-later), by the EngineHook authors, two facts: the engine asks for 1 x 140,559 x 1 groups at the end of
   the airport's heist, and an RTX 5070 runs none of a direct dispatch from 65,536 in y on. No code taken. Theirs exchanges x and y; which program it is, the fold into z and the number put
   together again are ours.
+
+`crates/leonida-native-pc/src/engine/fade_in.rs`, `engine/shared_pages.rs`
+
+- After recompdev/tequila (`6c821b9a`, recompdev, GPL-3.0-or-later), which has both from LarpSandwich Native by MochaMishu (GPL-3.0-or-later): what is streamed in close by
+  fades in, and which of the engine's pictures lie in the same memory is looked up in a table of bits. The places, the numbers and the way into the comparison are theirs.
