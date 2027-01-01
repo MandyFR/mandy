@@ -489,17 +489,18 @@ fifteen together took, in two drives with the translations and two with ours: 2.
 0.80 and 0.81, in a street in rain at 13:00; 1.18 and 1.14, then 0.76 and 0.76, there at 21:30; 1.10 and 1.10, then 0.78 and 0.78, under clouds at noon; 0.70
 and 0.71, then 0.54 and 0.55, by lamps at 23:00; 0.40 and 0.40, then 0.27 and 0.27, in the city at noon. The whole frame took 20.56 and 20.29 ms in the storm,
 then 19.39 and 19.76; by the lamps and in the city at noon it gains no more than two drives differ. No dark tiles and no flicker were seen in nine places. What
-`85f8e9aba7fde2a6` draws was not seen in a still picture yet, thick mist uses other programs than these, and of older cards only an RTX 4070 Laptop was looked
-at, no RTX 3090. Off the game (RTX 4070 Laptop), with made-up inputs, as many tiles as the game was seen to have and rays of at most 40 units: 24 to 34 % less
-for the kinds with clouds, lamps or the clouds' sheet, 13 and 17 % for plain haze; 15 to 32 % with rays of up to 500. The code keeps its fast floats, as the
-translation in the pack has them: exact, `481d8caa494c661c` won 19 % and not 26, and was no nearer. Beside the exact translation, 401 million numbers: two sets
-of inputs for all fifteen and a third for two of them. The second and third are for what the first did not reach: rays that end in water, rays that begin behind
-the nearest depth, and steps with four and more reads of the shadow in two cascades. 51 of a point's own numbers are more than 1 part in 1,000 off, all of them
-below 0.005 in size but one distance, 48.16 for 48.22, which two programs have. Slices of the fog's volume differ where two points of a cell are equally far:
-both write them then, in the title's program as well, whose own two runs differ there too; elsewhere by at most four steps of a half float. And where the
-translation stops a ray after 4,096 steps, both leave the point empty, but ours has written the point of half the resolution on its way (5,204 points). They are
-compute programs without derivatives, so quads that are cut do not touch them. A tile is one wave of 32, and both ask the same of it: which lamps any of its
-lanes has, and values that are the same in all. `LEONIDA_NATIVE_SHADER_FOG_BURSTS=0` has the translations back. The other cards have the translations.
+`85f8e9aba7fde2a6` draws was looked at in two still views (RTX 5070 Ti, one start of each form): no dark block and no flicker; that the picture is the same is
+not shown. Thick mist uses other programs than these, and of older cards only an RTX 4070 Laptop was looked at, no RTX 3090. Off the game (RTX 4070 Laptop),
+with made-up inputs, as many tiles as the game was seen to have and rays of at most 40 units: 24 to 34 % less for the kinds with clouds, lamps or the clouds'
+sheet, 13 and 17 % for plain haze; 15 to 32 % with rays of up to 500. The code keeps its fast floats, as the translation in the pack has them: exact,
+`481d8caa494c661c` won 19 % and not 26, and was no nearer. Beside the exact translation, 401 million numbers: two sets of inputs for all fifteen and a third for
+two of them. The second and third are for what the first did not reach: rays that end in water, rays that begin behind the nearest depth, and steps with four
+and more reads of the shadow in two cascades. 51 of a point's own numbers are more than 1 part in 1,000 off, all of them below 0.005 in size but one distance,
+48.16 for 48.22, which two programs have. Slices of the fog's volume differ where two points of a cell are equally far: both write them then, in the title's
+program as well, whose own two runs differ there too; elsewhere by at most four steps of a half float. And where the translation stops a ray after 4,096 steps,
+both leave the point empty, but ours has written the point of half the resolution on its way (5,204 points). They are compute programs without derivatives, so
+quads that are cut do not touch them. A tile is one wave of 32, and both ask the same of it: which lamps any of its lanes has, and values that are the same in
+all. `LEONIDA_NATIVE_SHADER_FOG_BURSTS=0` has the translations back. The other cards have the translations.
 
 At the lowest setting of the indirect light the program compares no directions (its tolerance is 0). The title then leaves the weight of the light of the
 frame before at nought, so every frame starts from nothing: grain that crawls. Ours keeps the weight there.
