@@ -305,6 +305,8 @@ struct Asked {
 }
 
 static CONTEXTS: Mutex<Option<HashMap<usize, Asked>>> = Mutex::new(None);
+/// How many of them answer the engine's questions themselves ([`query`]): AMD's.
+static ANSWER: AtomicUsize = AtomicUsize::new(0);
 /// Features nobody records with any more, which lists on their way may still use.
 static LEFT: Left<(usize, usize)> = Left::new("DLSS");
 /// The same of AMD's contexts.
@@ -397,6 +399,7 @@ extern "system" fn create(context: *mut usize, desc: *const u8, _memory: usize) 
         asked.by_xess = who == Who::Xess;
         tracing::info!("upscaler: the engine begins with it: at most {:?}, to {:?}, marks {:#x}", asked.most, [field::<u32>(desc, 0x1C), field::<u32>(desc, 0x20)], asked.flags);
         let name = NEXT.fetch_add(1, Relaxed);
+        ANSWER.fetch_add(asked.fsr.is_some().into(), Relaxed);
         held(&CONTEXTS).get_or_insert_default().insert(name, asked);
         context.write(name);
     }
@@ -411,6 +414,7 @@ extern "system" fn destroy(context: *mut usize, _memory: usize) -> u32 {
     let name = unsafe { context.replace(0) };
     match held(&CONTEXTS).get_or_insert_default().remove(&name) {
         Some(asked) => {
+            ANSWER.fetch_sub(asked.fsr.is_some().into(), Relaxed);
             leave(asked.feature);
             leave(asked.rays);
             xess::leave(asked.xess);
@@ -445,12 +449,21 @@ fn phases(render: u32, output: u32, rays: bool) -> i32 {
     if rays { by_size.max(PHASES_WITH_RAYS) } else { by_size }
 }
 
+/// Whether a question looks at the contexts at all. Whoever records a picture has them for the whole of the library's call, some tenths of a millisecond, and
+/// the engine asks once a frame, from a job of its update, where the next picture lies within a pixel: that is a sum, but for AMD's contexts, which have
+/// an answer of their own. (Who asks has the name of his context from [`create`], so its count is there.) (Origin: NOTICE.md.)
+/// `LEONIDA_NATIVE_UPSCALER_ANSWERS_AT_ONCE=0`: every question waits for them, as before.
+fn asks_context() -> bool {
+    static AT_ONCE: OnceLock<bool> = OnceLock::new();
+    ANSWER.load(Relaxed) != 0 || !*AT_ONCE.get_or_init(|| super::stays_on("LEONIDA_NATIVE_UPSCALER_ANSWERS_AT_ONCE"))
+}
+
 extern "system" fn query(context: *mut usize, desc: *mut u8) -> u32 {
     if desc.is_null() {
         return WRONG;
     }
     let desc = desc.cast_const();
-    if !context.is_null() {
+    if !context.is_null() && asks_context() {
         // SAFETY: the engine's place for what `create` gave it.
         let name = unsafe { context.read() };
         let mut all = held(&CONTEXTS);
@@ -1246,6 +1259,33 @@ mod tests {
         }
         swept(Some(&ngx));
         assert_eq!(*held(&GIVEN), [0x70, 0x71, 0x80, 0x81]);
+    }
+
+    /// While somebody records a picture the engine's questions are answered all the same, and with what they are answered else.
+    #[test]
+    fn a_question_does_not_wait_for_the_picture_that_is_recorded() {
+        fn answers(context: *mut usize) -> ([f32; 2], i32) {
+            let (mut x, mut y, mut n) = (0f32, 0f32, 0i32);
+            let mut asks = [0u64; 8];
+            (asks[0], asks[2], asks[3], asks[4]) = (0x1_0005, 7 | 32 << 32, &raw mut x as u64, &raw mut y as u64);
+            assert_eq!(query(context, asks.as_mut_ptr().cast()), DONE);
+            (asks[0], asks[2], asks[3]) = (0x1_0004, 1706 | 2560 << 32, &raw mut n as u64);
+            assert_eq!(query(context, asks.as_mut_ptr().cast()), DONE);
+            ([x, y], n)
+        }
+        let mut name = NEXT.fetch_add(1, Relaxed);
+        held(&CONTEXTS).get_or_insert_default().insert(name, Asked::default());
+        let usual = answers(std::ptr::null_mut());
+        assert_eq!(usual.0, [halton(8, 2) - 0.5, halton(8, 3) - 0.5]);
+        // (Else nobody would come to an end here.)
+        let meanwhile = {
+            let _somebody_records = held(&CONTEXTS);
+            let (said, hears) = std::sync::mpsc::channel();
+            std::thread::spawn(move || _ = said.send(answers(&mut { name })));
+            hears.recv_timeout(Duration::from_secs(20))
+        };
+        assert_eq!(meanwhile, Ok(usual));
+        assert_eq!(destroy(&mut name, 0), DONE);
     }
 
     /// A feature made with a library that takes everything: what the panel and the log say of its model is what that library was told.
