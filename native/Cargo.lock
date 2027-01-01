@@ -497,6 +497,7 @@ dependencies = [
 name = "leonida-native-sound"
 version = "0.1.0"
 dependencies = [
+ "leonida-core",
  "leonida-native-formats",
  "leonida-native-loader",
  "leonida-native-opus",
@@ -504,6 +505,7 @@ dependencies = [
  "tracing",
  "windows",
  "windows-core",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -29,8 +29,23 @@ mod memory;
 mod opus;
 mod program;
 mod quiet;
+/// The side channels on a 5.1 output with rear speakers (`LEONIDA_AUDIO_51_REAR`): the usual engine's file as it is.
+#[path = "../../../../crates/leonida-hle/src/rear_speakers.rs"]
+mod rear_speakers;
 mod record;
 mod reverb;
+/// What that file asks of the rest of that engine: its sound log, which this one does not have, and the name of an output, which only that log says.
+mod sound_log {
+    pub fn on() -> bool {
+        false
+    }
+    pub fn stream_made(_: *mut std::ffi::c_void, _: *const windows::Win32::System::Com::StructuredStorage::PROPVARIANT) {}
+}
+mod spatial_fallback {
+    pub fn said(_: &windows::Win32::Media::Audio::IMMDevice) -> String {
+        String::new()
+    }
+}
 mod steadier;
 mod xma;
 
