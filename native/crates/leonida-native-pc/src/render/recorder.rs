@@ -1337,6 +1337,15 @@ impl Recorder {
     /// # Safety
     /// See [`Self::begin`].
     pub(super) unsafe fn grows(&mut self, list: &mut Borrowed, units: u32) -> Result<bool, String> {
+        // SAFETY: the caller's.
+        unsafe { self.grows_behind(list, units, |_| {}) }
+    }
+
+    /// The same, and the next list begins with what `first` puts there, in front of the tracker's barriers.
+    ///
+    /// # Safety
+    /// See [`Self::begin`].
+    unsafe fn grows_behind(&mut self, list: &mut Borrowed, units: u32, first: impl FnOnce(&ID3D12GraphicsCommandList7)) -> Result<bool, String> {
         self.units += units;
         self.worked = true;
         if !self.is_long(self.work_cut) {
@@ -1353,6 +1362,7 @@ impl Recorder {
         if let (Some(open), Some(same)) = (&mut self.open, same) {
             stood::goes_on(open, same);
         }
+        first(list);
         self.emit(list);
         Ok(true)
     }

@@ -400,7 +400,9 @@ then, and a copy with the old one would undo that. `renewed/leaves.rs` runs the 
 The console's mesh programs pass 16-bit values two to a dword. In the pack each is a component of 32 bits of its own, and NVIDIA's cards keep room for every
 component a mesh program declares. On NVIDIA's cards under Windows (`LEONIDA_NATIVE_HALF_PAIRS=0`: not) `leonida-native` makes a second file beside the pack,
 `render.packed.pack` (`make-pack --packed`): the mesh programs with such values, and the pixel programs behind them, in a form that passes the dwords as they
-are. The pixel program weighs the halves of the three corners itself. The pack is not touched, and no player has to make it again.
+are. The pixel program weighs the halves of the three corners itself. The pack is not touched, and no player has to make it again. The renderer opens this file, and the one
+of the next section, only where the notes beside both say that it was made for the pack that is there (`render/beside.rs`): when a new version has made its pack
+and not yet such a file, or could not, the one of the version before is left out, and the log says so.
 
 A pipeline takes both forms or neither (`render/packed.rs`, `Recipe::packed`):
 
@@ -426,7 +428,7 @@ The classic renderer has the same as `LEONIDA_HALF_PAIRS`; `docs/design.md` has 
 
 NVIDIA's cards run a mesh group 32 lanes at a time. In the pack a group of 128 threads is one of 32 that go round the whole program four times, one round behind
 the other, each waiting for its own reads. On NVIDIA's cards under Windows (`LEONIDA_NATIVE_SHADER_LANES=0`: not) `leonida-native` makes a file beside the pack
-within seconds, `render.woven.pack` (`make-pack --woven`): 25 mesh programs whose threads take two or four of those lanes side by side (`emit/bitcode/weave.rs`). Their reads go
+within seconds, `render.woven.pack` (`make-pack --woven`): 29 mesh programs whose threads take two or four of those lanes side by side (`emit/bitcode/weave.rs`). Their reads go
 out together, and what the lanes compute alike is computed once. (NVIDIA's own advice is a group of 32 threads that loop over the vertices, with the loop unrolled
 so that the reads overlap. Direct3D ties no thread to an output: which thread writes a vertex makes no difference.) The pack is not touched.
 
@@ -437,8 +439,13 @@ forms (`LEONIDA_NATIVE_HALF_PAIRS`) are made this way too with both switches on.
 Whether a program gains depends on what it does: one with much behind branches, or with loops whose length its data says, can take three times as long with four
 lanes. So the list (`LANES` in `leonida-native-pack`) has those alone that were quicker with each of four kinds of made-up inputs on an RTX 4070 Laptop, in two runs, both forms
 and the usual one by turns: three measurements in four below 0.99 of the usual form's time (`render/mesh_forms.rs`, run by hand). There they take 11 to 48 % less
-time, 21 % in the middle; the usual form against itself was within 2 %. 161 programs were looked at, those a frame spends most on among them. **It has
-not been measured in the game yet**, whose data is other data; the time of a program that is not the card's limit just then is not saved. So it is off by itself.
+time, 21 % in the middle; the usual form against itself was within 2 %. 161 programs were looked at, those a frame spends most on among them.
+
+In the game, whose data is other data, four more gain by it: `adc5c689b0552cc2`, `89a622617919c92a`, `a6a6702e5c2a8ba9` and `df4b2c7798c14c90`, which draw much of a
+street. By day, at 1440p with DLSS Quality and rays on an RTX 4070 Laptop, the pass they stand in (three targets and the depth) took 2.89 and 2.92 ms with two lanes, 3.08
+with four, and 3.13 to 3.16 in four runs with one. The time of a program that is not the card's limit just then is not saved: with two lanes for six of the dearest of
+the pass with six targets, that one took as long as before. It is on by itself. `LEONIDA_NATIVE_PACK_LANES=<hash>:<lanes>,...` has the file made with others, to
+measure with.
 
 The pipelines of these programs (some 190 of the 99,323 in the list) have another name, so they are compiled once more; the usual ones stay on the disk: `=0` has them back at once.
 
@@ -1177,6 +1184,17 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
   geometry are built first, whichever is asked for first, then comes a barrier, then the instances. (Should a call ever ask for both at one address, that of
   instances is what stays: nobody has seen one.) The engine asks for them in two calls, as far as anybody has seen; the log's line of structures counts the
   calls that ask for both.
+* **Waits that name builds.** In front of a batch of builds or smaller copies, between builds that must not run beside each other, and behind a batch there
+  are two waits in one place: the one there always was, which says "all" for what has to wait, and one that names building, with the memory builds work in
+  (`BEFORE`, `BETWEEN`, `AFTER` in `rays.rs`; the classic renderer's own, bit for bit). Microsoft's specification of these barriers says in words that "all"
+  is all work; its table of what "all" stands for leaves out building structures and copying them. Which of the two a driver goes by is not known here. One
+  Arc B570 was lost in this renderer with rays on and not in the classic one, which names builds; that the waits are why is not shown. Where a batch is cut on
+  Intel's cards the next list begins with both as well. The debug layer does not look for waits that are missing. Every card has them;
+  `LEONIDA_NATIVE_RAY_BUILDS_NAMED=0` leaves the old one alone, and the log says once which there are.
+* **A wait of the older kind on Intel's cards** (`waits_the_old_way`). Behind the waits above stands one of Direct3D's older kind, for all that was written
+  through views. The owner of an Arc B580 found it: with rays on the card was lost within seconds of the world at every try, and with this barrier it was not
+  in two (3 and 10 minutes). That was before the waits that name builds, so which of the two it takes is not known, nor what the driver makes of the newer
+  kind. Not tried on another card. `LEONIDA_NATIVE_RAY_OLD_WAIT=0` leaves it out, `=1` puts it in on every card.
 * **AMD's cards** (`Rays::may_be_updated`, `at_once`): a structure of instances is always built anew, never brought up to date, and so is one whose
   flag for a smaller copy is another than at its build; both can stop the card for good. On RX 6000 cards at most four builds run beside each other, and
   nothing of ours beside them.
@@ -1688,7 +1706,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
   Four reports of a lost Arc B580, one of an Arc 140V and three of an A750 that stood still end in the same way: all else in the list the card was in was done, and it was, or most likely was, at these
   timestamps or at reading them back. Why is not known, and this mends no fault that was found: every timestamp that is read back is written in the same list, with ray tracing off an A750 ran for
   570 s with both, it stood five times more in none of our lists (once for certain without them), a B580 was lost with no list of the game's begun, and one drove for long with rays and both of these, generated pictures off. What these cards lose by it: F3
-  and F1 say that how busy the card is, is not measured (only NVIDIA's driver is asked for that); `pace` on `auto` does not learn how long the card works for a frame, so a lower rate is held on to for longer after a scene has become lighter; the advisor (`perf_alerts` 2) does not say that the card or the processor holds the frames; the log has no line of the card's
+  and F1 say that how busy the card is, is not measured (only NVIDIA's driver is asked for that), and F3 names the frame limit where that is reached; `pace` on `auto` does not learn how long the card works for a frame, so a lower rate is held on to for longer after a scene has become lighter; the advisor (`perf_alerts` 2) does not say that the card or the processor holds the frames; the log has no line of the card's
   time; and "Crawling" (`crawl.rs`), which lives off the same looks, writes no note. What the game itself asks of its card's clock, and the times of generated pictures (`even.rs`), stay.
 * "the card worked 28.3 ms for a frame" in the regular lines (`work.rs`): with a limit of the frame rate, a card that needs longer and longer shows in nothing else.
 * `shot` also writes `<shot>-list.txt`: each draw and dispatch with its programs and what was bound, the order the lists ran in (`RAN`) and what was
@@ -1915,6 +1933,8 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_RENDER_COPY_FIT=0` | a copy between textures is given to the card as large as the engine asks for it, also into a level that is smaller; by itself it is cut to what fits, or the small levels of what is painted on a character (tattoos, dirt) keep what lay in their memory |
 | `LEONIDA_NATIVE_RENDER_WAITS_THERE=0` | a queue waits for a word also when the card has it by then, which ends a call of `ExecuteCommandLists`, as it was (`Signals::is_there`; the log's line "lists" counts them) |
 | `LEONIDA_NATIVE_RAY_FILES_OWN=0` | whatever lies at the address an entry of the engine's names is taken for that file's structure, and what the engine gives back for a file goes even if it is another's by then, as it was (`Rays::is_of`, `file_back`; the log's line "structures" counts both: "of files") |
+| `LEONIDA_NATIVE_RAY_BUILDS_NAMED=0` | around builds of structures for rays there is the old wait alone, which says "all" for what has to wait, without the one that names builds on both sides (`rays.rs`, `BEFORE`). For a comparison on a card that is lost with rays on |
+| `LEONIDA_NATIVE_RAY_OLD_WAIT=<0\|1>` | behind the waits around builds of structures for rays stands one of the older kind (`rays.rs`, `waits_the_old_way`): by itself on Intel's cards, where it kept an Arc B580 with rays on. `0`: on none, `1`: on all |
 | `LEONIDA_NATIVE_BUILDS_ROOM_MB=<n>` | each context that records has so many MiB for the builds of structures for rays to work in, at first; without it 32, and 8 on a card with at most 10 GiB (there are eight contexts: 64 MiB of the card and not 256). A build that needs more gets it (`structures.rs`) |
 | `LEONIDA_NATIVE_TWINS_WHEN_WRITTEN=0` | a depth texture shaders may write has the second one for that from the beginning and as long as it is there, as it was, not from the first time one does (`Textures::to_be_written`; the log's line "textures" says what this saves) |
 | `LEONIDA_NATIVE_PICTURES_SLEEP=0` | on a card with at most 10 GiB that is short of memory old pictures stay on it (`asleep.rs`) |

@@ -72,6 +72,12 @@ impl Run {
         }
     }
 
+    /// Has the mods' own logs say at its end what was slow in it (`slow_mods.rs`). `log` gets the time this run began, or nothing
+    /// where no line has one: then nobody knows whether they are of it.
+    pub fn hears_of_mods(&mut self, most: usize, log: impl FnOnce(&str) -> Vec<String>) {
+        log(&self.began).iter().for_each(|line| self.push(line, most));
+    }
+
     /// The lines of the last run of one of `kinds` in the launcher's log, up to where one of another kind starts; all the lines
     /// before that when it has no start there. About `most` units of its end are kept, twice what is needed: what the player's
     /// names and folders are replaced by is shorter.

@@ -12,6 +12,9 @@ mod color;
 #[allow(dead_code)]
 #[path = "../../../crates/leonida-gpu/src/finish.rs"]
 mod finish;
+/// For what the source of a program cannot say ([`mended`]).
+#[path = "src/render/shorter/assembled.rs"]
+mod assembled;
 /// What they ask of the rest of that engine, which nobody calls here.
 #[allow(dead_code)]
 mod hdr {
@@ -305,11 +308,63 @@ fn lamps(dxc: &Path, out: &Path) {
 
 /// The game's programs in a shorter form (`render/shorter.rs`).
 const SHORTER: &[Made] = include!("src/render/shorter/list.rs");
+const SHORTER_PACKED: &[Made] = include!("src/render/shorter/packed.rs");
+
+/// Stands among what the compiler is told of a program whose products and sums are to come out as they stand in its source (`-Gis`) and whose `mad`s may be
+/// done in one step, as the game's are. The compiler knows all or nothing of that: `-Gis` marks the `mad`s too, and NVIDIA's cards then take two steps.
+const FUSED: &str = "@fused";
+
+/// Begins what says where the outputs of a mesh program go, one behind the other as its source has them: `@at 0.0 1.0 3.1`, register and first component. The
+/// compiler leaves no gaps; the pack's packed forms have them, and both sides of a pipeline have to agree on the registers.
+const PLACED: &str = "@at ";
+
+/// Does to the program what [`FUSED`] and [`PLACED`] ask for, by its listing.
+fn mended(dxc: &Path, program: &Path, more: &[&str]) -> Result<(), String> {
+    let said = Command::new(dxc).arg("-dumpbin").arg(program).output().map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&said.stdout).replace('\r', "");
+    let fuse = more.contains(&FUSED);
+    let mut places: Vec<(&str, &str)> = more.iter().filter_map(|m| m.strip_prefix(PLACED)).flat_map(str::split_whitespace).filter_map(|p| p.split_once('.')).collect();
+    places.reverse();
+    let (mut out, mut many) = (String::with_capacity(text.len()), 0);
+    for line in text.lines() {
+        // An output: `!n = !{i32 number, !"NAME", i8 type, i8 meaning, !indices, i8 how, i32 rows, i8 components, i32 register, i8 first component, ...}`.
+        // (They stand in the listing in the order of their numbers.)
+        let of_it: Vec<&str> = line.split(", ").collect();
+        if let [_, name, kind, _, _, _, _, _, register, first, ..] = of_it[..] && line.starts_with('!') && name.starts_with("!\"") && kind.starts_with("i8 ") && !places.is_empty() {
+            let (to, at) = places.pop().unwrap();
+            let (to, at) = (format!("i32 {to}"), format!("i8 {at}"));
+            if !(register.starts_with("i32 ") && first.starts_with("i8 ")) {
+                return Err(format!("what is this output? {line}"));
+            }
+            let mut of_it = of_it;
+            (of_it[8], of_it[9]) = (&to, &at);
+            out += &of_it.join(", ");
+            out.push('\n');
+            continue;
+        }
+        match line.split_once(", !dx.precise !").filter(|_| fuse && line.contains("@dx.op.tertiary.f32(i32 46,")) {
+            Some((before, behind)) => {
+                many += 1;
+                out.extend([before, behind.trim_start_matches(|c: char| c.is_ascii_digit())]);
+            }
+            None => out += line,
+        }
+        out.push('\n');
+    }
+    if fuse && many == 0 {
+        return Err("no `mad` of it was marked".to_owned());
+    }
+    if !places.is_empty() {
+        return Err(format!("{} places for outputs are left over", places.len()));
+    }
+    std::fs::write(program, assembled::assembled(dxc, &out)?).map_err(|e| e.to_string())
+}
 
 fn programs(out: &Path) {
     println!("cargo:rerun-if-changed=shaders");
     println!("cargo:rerun-if-changed=../../../crates/leonida-gpu/src/fgcar.hlsl");
     println!("cargo:rerun-if-changed=src/render/shorter/list.rs");
+    println!("cargo:rerun-if-changed=src/render/shorter/packed.rs");
     println!("cargo:rerun-if-env-changed=DXC");
     let (dxc, next, failed) = (compiler(), AtomicUsize::new(0), Mutex::new(Vec::new()));
     // (For tests alone, which ask it what stands in a program: `render/shorter/listing.rs`.)
@@ -318,14 +373,14 @@ fn programs(out: &Path) {
     for (name, .., more) in SHORTER {
         assert_eq!(name.contains("quad-mask"), more.iter().any(|m| m.starts_with("-DQUAD")), "{name}: a form for the quad mask has its switch, and no other form has");
     }
-    let all: Vec<&Made> = PROGRAMS.iter().chain(SHORTER).collect();
+    let all: Vec<&Made> = PROGRAMS.iter().chain(SHORTER).chain(SHORTER_PACKED).collect();
     std::thread::scope(|s| {
         for _ in 0..4 {
             s.spawn(|| {
                 while let Some((name, source, kind, begins, more)) = all.get(next.fetch_add(1, Relaxed)) {
                     let run = Command::new(&dxc)
                         .args(["-nologo", "-T", kind, "-E", begins])
-                        .args(*more)
+                        .args(more.iter().filter(|m| !m.starts_with('@')))
                         .args(["-I", "shaders/programs", "-I"])
                         .arg(out)
                         .arg("-Fo")
@@ -333,6 +388,11 @@ fn programs(out: &Path) {
                         .arg(format!("shaders/{}.hlsl", source.trim_end_matches(".hlsl")))
                         .output();
                     match run {
+                        Ok(run) if run.status.success() && more.iter().any(|m| m.starts_with('@')) => {
+                            if let Err(e) = mended(&dxc, &out.join(format!("{name}.dxil")), more) {
+                                failed.lock().unwrap().push(format!("{name}: {e}"));
+                            }
+                        }
                         Ok(run) if run.status.success() => {}
                         Ok(run) => failed.lock().unwrap().push(format!("{name}: {}", String::from_utf8_lossy(&run.stderr))),
                         Err(e) => failed.lock().unwrap().push(format!("{}: {e}; name the compiler in DXC", dxc.display())),

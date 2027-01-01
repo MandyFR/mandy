@@ -1,15 +1,18 @@
 // The programs of `render/shorter.rs`, for it and for `build.rs`: hash, stage, the first eight bytes of the BLAKE3 of the binding data that
-// the program they stand in for must have, NVIDIA alone, name, profile, source, what else the compiler is told. Behind that, for one that draws, what it says of
+// the program they stand in for must have, NVIDIA alone, name, profile, source, what else the compiler is told (`@fused`, `@at`: see `build.rs`). Behind that, for one that draws, what it says of
 // each mend the pack makes in whatever program has the fault, for such a mend does not reach what is here (`native/pack/crates/leonida-native-pack/src/general_mends.rs`):
 // the mend's name where it is without the fault, and `Name: "why"` where it looks as if it had it and needs no mend. A test asks for a word about each
 // mend that is for its stage. A name alone it holds against the code, where that can be told. Of a reason it knows only that the code asks for one: whether it
 // is true is the word of whoever wrote it, by reading the source.
+// A program may have two rows: first the one for NVIDIA's cards, then the one for the others.
 shorter! {
+    (0x0a2e_a81c_a59d_6510, Mesh, 0x1ba8_627a_cbc9_b0ea, true, "0a2ea81ca59d6510.mesh", "ms_6_6", "0a2ea81ca59d6510.mesh.hlsl", ["@at 0.0 1.0 2.0 3.0 3.1 4.0 5.0 5.2 6.0 7.0 8.0 9.0 10.0 11.0 11.3 12.0"], [Rows]),
     (0x0d9d_1c59_733d_6340, Mesh, 0x70d0_4ed6_ba0c_f474, false, "0d9d1c59733d6340.mesh", "ms_6_6", "0d9d1c59733d6340.mesh.hlsl", ["-Gis"], [Rows]),
     (0x0e67_2d60_a143_115e, Pixel, 0x0285_2f92_f061_92a1, false, "0e672d60a143115e.pixel", "ps_6_6", "0e672d60a143115e.pixel.hlsl", [], [Rows, Level]),
     (0x0e67_2d60_a143_115e, Quad, 0x8f33_ed18_b7ee_8f98, false, "0e672d60a143115e.quad-mask-pixel", "ps_6_6", "0e672d60a143115e.pixel.hlsl", ["-DQUAD_MASK=1"], [Rows, Level]),
     (0x18bb_b989_c875_c8fb, Mesh, 0x1ba8_627a_cbc9_b0ea, false, "18bbb989c875c8fb.mesh", "ms_6_6", "18bbb989c875c8fb.mesh.hlsl", [], [Rows]),
     (0x2809_db6c_31de_483d, Compute, 0xd591_ffeb_d2ef_7228, false, "2809db6c31de483d.compute", "cs_6_6", "2809db6c31de483d.compute.hlsl", []),
+    (0x29f7_805f_fefc_2e63, Mesh, 0x1ba8_627a_cbc9_b0ea, true, "29f7805ffefc2e63.mesh", "ms_6_6", "29f7805ffefc2e63.mesh.hlsl", ["@at 0.0 1.0 2.0 3.0 3.1 4.0 5.0 5.2 6.0 7.0 8.0 9.0 10.0 11.0 11.3 12.0"], [Rows]),
     (0x2f03_a2df_1050_3cef, Compute, 0x262d_988e_3534_7c52, true, "2f03a2df10503cef.compute", "cs_6_6", "2f03a2df10503cef.compute.hlsl", []),
     (0x34fb_51b8_a031_2e82, Compute, 0xe25d_c54d_31fb_790a, false, "34fb51b8a0312e82.compute", "cs_6_6", "34fb51b8a0312e82.compute.hlsl", ["-DLEONIDA_NATIVE_VIEW_HEAP_SIZE=1000000u", "-DLEONIDA_NATIVE_PACK_TABLES"]),
     (0x3711_fdad_4565_38a1, Pixel, 0x29de_5d2d_c6a5_a9cc, true, "3711fdad456538a1.pixel", "ps_6_6", "3711fdad456538a1.pixel.hlsl", [], [Rows, Level]),
@@ -35,12 +38,14 @@ shorter! {
     (0x84ca_b312_955c_0693, Compute, 0xabc0_ab29_a968_e087, false, "84cab312955c0693.compute", "cs_6_6", "84cab312955c0693.compute.hlsl", []),
     (0x84fa_3f0e_36ec_63f4, Pixel, 0x2bdb_0c86_d8e9_552f, true, "84fa3f0e36ec63f4.pixel", "ps_6_6", "84fa3f0e36ec63f4.pixel.hlsl", [], [Rows, Level]),
     (0x84fa_3f0e_36ec_63f4, Quad, 0xe3e9_03d3_dc6f_b99b, true, "84fa3f0e36ec63f4.quad-mask-pixel", "ps_6_6", "84fa3f0e36ec63f4.pixel.hlsl", ["-DQUAD_MASK=1"], [Rows, Level]),
+    (0x89a6_2261_7919_c92a, Mesh, 0x4906_68ec_f489_479e, true, "89a622617919c92a.mesh", "ms_6_6", "89a622617919c92a.mesh.hlsl", ["-Gis", "@fused"], [Rows]),
     (0x8f9e_b68d_0c6d_d5cf, Compute, 0x27bc_6fbc_e3a1_3894, false, "8f9eb68d0c6dd5cf.compute", "cs_6_6", "8f9eb68d0c6dd5cf.compute.hlsl", []),
     (0x9146_291b_38ea_9ce1, Compute, 0x0e5f_8ae5_df1a_1bca, false, "9146291b38ea9ce1.compute", "cs_6_6", "9146291b38ea9ce1.compute.hlsl", ["-Gis"]),
     (0x93cb_d0fb_e56c_13e3, Compute, 0x9abb_fed6_490d_9af0, false, "93cbd0fbe56c13e3.compute", "cs_6_6", "93cbd0fbe56c13e3.compute.hlsl", []),
     (0x940c_2635_dc13_12f4, Compute, 0x7839_8ee0_a297_3488, false, "940c2635dc1312f4.compute", "cs_6_6", "940c2635dc1312f4.compute.hlsl", ["-Gis"]),
     (0x983a_4ff5_b7f5_e8b6, Pixel, 0xef64_99b7_57d0_72a5, false, "983a4ff5b7f5e8b6.pixel", "ps_6_6", "983a4ff5b7f5e8b6.pixel.hlsl", [], [Rows, Level]),
     (0x983a_4ff5_b7f5_e8b6, Quad, 0xf74e_a57b_3291_0587, false, "983a4ff5b7f5e8b6.quad-mask-pixel", "ps_6_6", "983a4ff5b7f5e8b6.pixel.hlsl", ["-DQUAD_MASK=1"], [Rows, Level]),
+    (0x9b33_0a4c_15bc_3e97, Mesh, 0x0c26_7d97_231c_6c06, true, "9b330a4c15bc3e97.mesh", "ms_6_6", "9b330a4c15bc3e97.mesh.hlsl", ["-Gis", "@fused"], [Rows]),
     (0x9c4c_292a_e0e2_57c9, Pixel, 0x9712_4834_b3ba_304e, false, "9c4c292ae0e257c9.pixel", "ps_6_6", "9c4c292ae0e257c9.pixel.hlsl", [], [Rows, Level]),
     (0x9c4c_292a_e0e2_57c9, Quad, 0xae67_163e_d032_a663, false, "9c4c292ae0e257c9.quad-mask-pixel", "ps_6_6", "9c4c292ae0e257c9.pixel.hlsl", ["-DQUAD_MASK=1"], [Rows, Level]),
     (0x9d1d_228b_02e5_6a96, Compute, 0x196a_f64c_828f_c2d9, false, "9d1d228b02e56a96.compute", "cs_6_6", "9d1d228b02e56a96.compute.hlsl", []),
@@ -48,12 +53,14 @@ shorter! {
     (0x9e67_b86c_ed35_7358, Quad, 0x5f72_798d_0d7c_7d22, false, "9e67b86ced357358.quad-mask-pixel", "ps_6_6", "9e67b86ced357358.pixel.hlsl", ["-DQUAD_MASK=1"], [Rows, Level]),
     (0xadb3_ace5_98f9_5ee2, Mesh, 0xf70a_7a1b_8bf5_30f5, false, "adb3ace598f95ee2.mesh", "ms_6_6", "adb3ace598f95ee2.mesh.hlsl", [], [Rows]),
     (0xb7a8_1f5b_96f4_ca93, Mesh, 0xefd5_dfb6_6201_29fb, false, "b7a81f5b96f4ca93.mesh", "ms_6_6", "b7a81f5b96f4ca93.mesh.hlsl", [], [Rows]),
+    (0xadc5_c689_b055_2cc2, Mesh, 0xb974_cd88_f8f2_504e, true, "adc5c689b0552cc2.mesh", "ms_6_6", "adc5c689b0552cc2.mesh.hlsl", ["-Gis", "@fused"], [Rows]),
     (0xbfad_8c67_43ac_5977, Compute, 0x2904_c4dd_54a5_9909, false, "bfad8c6743ac5977.compute", "cs_6_6", "bfad8c6743ac5977.compute.hlsl", []),
     (0xc944_3dc5_23f5_1e29, Pixel, 0x0dab_370b_0cb2_3469, false, "c9443dc523f51e29.pixel", "ps_6_6", "c9443dc523f51e29.pixel.hlsl", ["-Gis"], [Rows, Level]),
     (0xc944_3dc5_23f5_1e29, Quad, 0x308f_3798_35fd_e5ee, false, "c9443dc523f51e29.quad-mask-pixel", "ps_6_6", "c9443dc523f51e29.pixel.hlsl", ["-Gis", "-DQUAD_MASK=1"], [Rows, Level]),
     (0xc962_201c_ddbd_d7dd, Mesh, 0x04bb_b28c_8274_2bd2, false, "c962201cddbdd7dd.mesh", "ms_6_6", "c962201cddbdd7dd.mesh.hlsl", [], [Rows]),
     (0xd9fc_b8a4_425f_c59b, Quad, 0x18a7_f397_01bc_0114, true, "d9fcb8a4425fc59b.quad-mask-pixel", "ps_6_6", "d9fcb8a4425fc59b.pixel.hlsl", ["-DQUAD_MASK=1"], [Rows, Level]),
-    (0xda22_b2ad_fd4f_76d3, Mesh, 0x61c3_0b48_f019_d267, false, "da22b2adfd4f76d3.mesh", "ms_6_6", "da22b2adfd4f76d3.mesh.hlsl", [], [Rows]),
+    (0xda22_b2ad_fd4f_76d3, Mesh, 0x61c3_0b48_f019_d267, true, "da22b2adfd4f76d3.mesh", "ms_6_6", "da22b2adfd4f76d3.mesh.hlsl", [], [Rows]),
+    (0xda22_b2ad_fd4f_76d3, Mesh, 0x61c3_0b48_f019_d267, false, "da22b2adfd4f76d3.any-card.mesh", "ms_6_6", "da22b2adfd4f76d3.any-card.mesh.hlsl", [], [Rows]),
     (0xe535_cfd7_baac_93b8, Compute, 0x1476_ca82_9c20_3beb, true, "e535cfd7baac93b8.compute", "cs_6_6", "e535cfd7baac93b8.compute.hlsl", []),
     (0xe5e9_af2b_bd2c_006a, Pixel, 0x98e7_05dc_77e7_7434, true, "e5e9af2bbd2c006a.pixel", "ps_6_6", "e5e9af2bbd2c006a.pixel.hlsl", [], [Rows, Level]),
     (0xe5e9_af2b_bd2c_006a, Quad, 0x9b1b_8957_a186_8ca4, true, "e5e9af2bbd2c006a.quad-mask-pixel", "ps_6_6", "e5e9af2bbd2c006a.pixel.hlsl", ["-DQUAD_MASK=1"], [Rows, Level]),
@@ -62,6 +69,7 @@ shorter! {
     (0xe819_d0b3_1c21_3166, Quad, 0xa0a5_13b3_cd5a_8f0f, false, "e819d0b31c213166.quad-mask-pixel", "ps_6_6", "e819d0b31c213166.pixel.hlsl", ["-DQUAD_MASK=1"], [Rows, Level: "all four pixels of a quad take the branch in which it reads at their level, and reads its neighbours for the read behind the next"]),
     (0xea2e_adde_5509_0b27, Mesh, 0x57c2_1e59_23ad_785c, false, "ea2eadde55090b27.mesh", "ms_6_6", "ea2eadde55090b27.mesh.hlsl", [], [Rows]),
     (0xfd46_5200_3220_8bed, Compute, 0x57ce_4a0c_8920_b75d, false, "fd46520032208bed.compute", "cs_6_6", "fd46520032208bed.compute.hlsl", ["-Gis"]),
+    (0xff2a_fa5e_9a46_0ff0, Mesh, 0xf285_7f06_6919_4944, true, "ff2afa5e9a460ff0.mesh", "ms_6_6", "ff2afa5e9a460ff0.mesh.hlsl", ["-Gis", "@fused"], [Rows]),
     // Compute programs timed beside the pack's own off the game (`shorter/alike`). Those that use waves are for NVIDIA alone.
     (0x10ef_cf59_eb60_cca7, Compute, 0xe8b6_848c_928d_4088, false, "10efcf59eb60cca7.compute", "cs_6_6", "10efcf59eb60cca7.compute.hlsl", []),
     (0x11ee_b27c_2d15_980d, Compute, 0x4b58_a0e4_e9ce_62c2, true, "11eeb27c2d15980d.compute", "cs_6_6", "11eeb27c2d15980d.compute.hlsl", []),

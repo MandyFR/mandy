@@ -8,7 +8,7 @@
 //! * a packed value is called by a digest of what is in it and where, so programs that do not agree on that have no value in common, and a packed
 //!   form has none in common with a usual one: D3D12 makes no pipeline of them, and [`super::values`] sees it before;
 //! * one of ours that runs in the place of a program ([`super::shorter`]), a mod's or a folder's takes and hands on the usual values: with one of those the pair
-//!   stays usual;
+//!   stays usual. Some of our mesh programs are there in both forms (`shorter/packed.rs`) and are packed like the pack's;
 //! * a program binds the same in both forms, byte for byte, or it has no packed one: the root signature and all that is set for it stay;
 //! * what the driver refuses or crashes on is made of the usual pair, from then on.
 //!
@@ -18,6 +18,15 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// Beside the pack.
 pub const FILE: &str = "render.packed.pack";
+/// The version of these forms: one more has them made again for everybody who wants them, and leaves the pack as it is.
+const VERSION: u32 = 1;
+
+/// What the file is made for, beside a pack that is made for `pack` ([`super::beside`]): with several lanes in a thread too, or without. (Those made before
+/// 2.2.8 had one lane in a thread for whoever had not set the switch; they are not made anew for that alone.)
+pub fn made_for(pack: &str) -> String {
+    let lanes = if super::woven::is_wanted_for(pack.split(' ').nth(1).unwrap_or_default()) { format!("-lanes{}", super::woven::tried()) } else { String::new() };
+    format!("{pack} {VERSION}{lanes}")
+}
 
 const NVIDIA: u32 = 0x10de;
 
@@ -56,6 +65,10 @@ fn is_asked() -> bool {
 }
 
 pub(super) fn wanted() -> bool {
+    #[cfg(test)]
+    if let Some(wanted) = super::beside::TEST_WANTED.get() {
+        return wanted;
+    }
     FOR_IT.load(Relaxed) && is_asked() && !super::card::leaves_barycentrics_out()
 }
 
