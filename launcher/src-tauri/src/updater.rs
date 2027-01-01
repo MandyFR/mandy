@@ -3849,9 +3849,13 @@ pub(crate) mod tests {
         for other in ["native/another.dll", "native/D3D12/d3d12SDKLayers.dll", "native/program/render.pack", "native/x/leonida-native.exe", "native"] {
             assert_eq!(allowed_release_entry(other), None, "{other}");
         }
-        // The compiled replacement shaders, under shader-replace/ where the game reads them beside leonida.exe.
-        assert!(script.contains("$entries[\"shader-replace/$relative\"]"), "the release holds shader-replace");
-        assert!(allowed_release_entry("shader-replace/heap-2097152/0123456789abcdef.compute.dxil").is_some());
+        // The compiled replacement shaders, in one file under shader-replace/ where the game reads them beside leonida.exe; and the small ones of the
+        // releases up to 2.2.7, for who goes back to one.
+        const PACKED: &str = "shader-replace/packed/all.bin";
+        assert!(script.contains(&format!("$entries['{PACKED}']")), "the release holds shader-replace");
+        for name in [PACKED, "shader-replace/heap-2097152/0123456789abcdef.compute.dxil"] {
+            assert_eq!(allowed_release_entry(name), Some(PathBuf::from(name)), "{name}");
+        }
         assert!(script.contains("\"$hash  $AssetName`n\""), "SHA256SUMS.txt line");
         assert!(script.contains(&format!("$entries['{}']", linux_launcher::SUM_ENTRY)) && script.contains(LINUX_NAME));
         assert!(script.contains(&format!("$entries['{MAC_SUM_ENTRY}']")) && script.contains(MAC_NAME));
