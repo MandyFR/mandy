@@ -863,7 +863,7 @@
         "setting.desired_fps.label": "Taxa de quadros desejada",
         "setting.directional_screen_space_shadow_quality.about": "Finura das pequenas sombras do sol junto aos objetos.",
         "setting.directional_screen_space_shadow_quality.label": "Sombras do sol em tela",
-        "setting.directional_shadow_quality.about": "A nitidez das sombras do sol.",
+        "setting.directional_shadow_quality.about": "A nitidez das sombras do sol. Com ray tracing, vale “Sombras do sol por ray tracing”.",
         "setting.directional_shadow_quality.label": "Qualidade de sombra do sol",
         "setting.dlss_rr.about": "Limpa o grão das luzes e reflexos em ray tracing. Custa quadros por segundo. NVIDIA RTX com DLSS.",
         "setting.dlss_rr.label": "DLSS Ray Reconstruction",

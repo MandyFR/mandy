@@ -232,7 +232,7 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
 - `crates/leonida-native-pc/shaders/nis`: NVIDIA Image Scaling, MIT, Copyright (c) 2022 NVIDIA CORPORATION & AFFILIATES (its `LICENSE.txt`).
 - `crates/leonida-native-pc/shaders/cas.hlsl`, `rcas.hlsl`: written out from AMD FidelityFX CAS and FSR 1, MIT, Copyright (c) Advanced Micro Devices, Inc.
 - `crates/leonida-native-pc/src/engine/rain.rs`: Larp-Universal-Rain-Fix by KetcappDev, MIT.
-- `crates/leonida-native-pc/src/engine/view_angle.rs`: written with gta6-fov-wheel by ChuangHoward902 (MIT) as a reference; no code of it.
+- `crates/leonida-native-pc/src/engine/view_angle.rs`: written with the fov-wheel mod by ChuangHoward902 (MIT) as a reference; no code of it.
 - `crates/leonida-native-formats` uses `fast-bcpack` by Sergey Aksenov, MIT or Apache-2.0.
 
 ## What each file said of its origin
@@ -742,7 +742,7 @@ The lines of the first commit that named somebody, with their numbers there. The
 
 `crates/leonida-native-pc/src/engine/view_angle.rs`
 
-- 3: References (MIT, no code imported): ChuangHoward902/gta6-fov-wheel,
+- 3: References (MIT, no code imported): the fov-wheel mod by ChuangHoward902,
 - 7: See also larpcity/larp#490 for the horizontal 16:9 convention.
 
 `crates/leonida-native-pc/src/engine/weather.rs`
