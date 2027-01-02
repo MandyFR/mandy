@@ -608,7 +608,7 @@ pub(crate) struct Counts {
     /// Those an update found as they were unpacked before ([`Stands`]).
     pub(super) stood: AtomicU64,
     pub(super) triangles: AtomicU64,
-    /// The buffers builds work in, one of each recorder that has built, and their bytes. They stay.
+    /// The buffers builds work in, one of each recorder that has built, and their bytes. They stay. (Those of the compute queues' lists are counted in [`super::benches`].)
     pub(super) benches: AtomicU64,
     pub(super) bench_bytes: AtomicU64,
     /// Sizes the engine asked for; memory it took and gave back; what there was none for.
@@ -730,6 +730,8 @@ pub(crate) struct Rays {
     unnamed: bool,
     frame: AtomicU64,
     old: Mutex<Vec<(u64, ID3D12Resource)>>,
+    /// What lists for the compute queues build in.
+    pub(super) lent: Arc<super::benches::Benches>,
     drops: Drops<ID3D12Resource>,
     /// What became of each structure, if somebody looks at them ([`super::listing::follows_rays`]): when, what, its address, and a number.
     past: Mutex<Vec<(u64, &'static str, u64, u64)>>,
@@ -1087,6 +1089,7 @@ impl Rays {
             programs,
             frame: AtomicU64::new(0),
             old: Mutex::default(),
+            lent: Arc::default(),
             drops: Drops::new(super::stays_on("LEONIDA_NATIVE_RAYS_DROP")),
             past: Mutex::default(),
             counts: Counts::default(),
@@ -1772,7 +1775,8 @@ impl Rays {
         self.structures.frame(now);
         self.pool.frame(now);
         // (The lock goes at the end of the statement: whoever gives a buffer up while it records does not wait until others are freed.)
-        let done: Vec<_> = self.old.lock().unwrap_or_else(|e| e.into_inner()).extract_if(.., |(since, _)| *since + super::field::FRAMES <= now).map(|(_, buffer)| buffer).collect();
+        let mut done: Vec<_> = self.old.lock().unwrap_or_else(|e| e.into_inner()).extract_if(.., |(since, _)| *since + super::field::FRAMES <= now).map(|(_, buffer)| buffer).collect();
+        done.extend(self.lent.frame());
         if !done.is_empty() {
             self.drops.release(done);
         }
@@ -1817,7 +1821,7 @@ impl Rays {
              of files {} given back that were no more, {} named that were another's; \
              {}; at most in a frame since the last line: \
              {} materials (16384 fit), {} new of files; {} frames with as many new ones as may be; {} of the engine's {} MiB counted; {} frames left structures out for want of room there, {} in all; \
-             the builds work in {} buffers of {} MiB{}{}",
+             the builds work in {} buffers of {} MiB{}{}{}",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),
@@ -1860,6 +1864,7 @@ impl Rays {
             n(&c.left_out_bytes),
             n(&c.benches),
             n(&c.bench_bytes) >> 20,
+            self.lent.line(),
             crate::engine::bvh_pool::corners_line(),
             self.gauge.as_ref().map_or_else(String::new, |g| gauge::in_words(g.answered(), of_files)),
         )

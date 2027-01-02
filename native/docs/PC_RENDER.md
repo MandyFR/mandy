@@ -1496,6 +1496,16 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
   geometry are built first, whichever is asked for first, then comes a barrier, then the instances. (Should a call ever ask for both at one address, that of
   instances is what stays: nobody has seen one.) The engine asks for them in two calls, as far as anybody has seen; the log's line of structures counts the
   calls that ask for both.
+* **What builds work in is the list's where it is for a compute queue** (`render/benches.rs`). Lists for graphics run one behind the other, and the wait around
+  builds keeps them apart: each recording thread has one piece of memory for its builds and begins it anew with every batch. The lists of a compute context go to
+  whichever of four queues is free, and nothing of ours stands between two of those, so two batches could have written into the same memory. That the engine ever
+  lets two of them run at once was never seen. Each list has a piece of its own now until the card is through with it. Five stay; for more at once small ones are
+  made, and go when nobody took them for 300 frames; all together take 512 MiB at the most. Nobody waits for one: where there is no more, or the card gives none, a
+  list works in what the last one of its context has, as all did before, and the log says so (a build is left out only where the card gives none and that context
+  has none at the card; then the log says why). The line on structures says how many there are, how many were made
+  since the world was drawn and how long the longest took, and how often a list went to a queue while the same context's was at another. That number is no sign of
+  danger: such lists come once a frame and the card needs longer than that, so it is likely to be high in plain play. Only nought says something: that no two
+  could have met. `LEONIDA_NATIVE_ASYNC_KEPT=0` leaves the compute queue out, and all of this with it.
 * **Waits that name builds.** In front of a batch of builds or smaller copies, between builds that must not run beside each other, and behind a batch there
   are two waits in one place: the one there always was, which says "all" for what has to wait, and one that names building, with the memory builds work in
   (`BEFORE`, `BETWEEN`, `AFTER` in `rays.rs`; the classic renderer's own). Microsoft's specification of these barriers says in words that "all"
