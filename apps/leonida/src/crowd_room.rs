@@ -29,7 +29,7 @@
 //! `LEONIDA_JOB_ROOM=0` leaves these two alone.
 //!
 //! The tables, and lists the title makes as long as they are, come out of one heap of its own, which its start leaves nearly full: with the tables larger
-//! and the heap as it was, the title stopped while it loaded. So the heap is made larger by more than they take, 106 MiB of the PC's memory, none of the
+//! and the heap as it was, the title stopped while it loaded. So the heap is made larger by more than they take, 102 MiB of the PC's memory, none of the
 //! card's. Its size is a number in the title's data for each console. Where one of them is not what it should be, the tables stay the title's too.
 //!
 //! `LEONIDA_CROWD_ROOM=0`: the title's numbers; another number: so many places, 300 at the most. The pool of 550 has 1,100 places all the same: the title's own
@@ -124,7 +124,7 @@ const WITH: [With; 18] = [
     With { which: 0xd5cb_b7e8, pool: 0x0a9b_3f48, bytes: 3_872, grows: Grows::Stays, what: "0xd5cbb7e8" },
     // Not of people or vehicles: the six pools the title's models are in, by what they are. One function takes a place of the first and of the last two
     // (`0x5248d70`), and with none left in the one it wants the title stops itself, for all three at +0x5248f91. Another port tells of a player's game that
-    // ended there, and of the first pool. In 70 minutes alone in 25 places at most 45,044 of its 55,000 were taken, for a
+    // ended there, and of the first pool; no report of ours is known to. In 70 minutes alone in 25 places at most 45,044 of its 55,000 were taken, for a
     // second or two at an arrival, and no more in the last of four rounds than in the first; of the last two at most 35 of 110 and 2 of 5. (In 13 players'
     // games of 2.2.7 at most 51,409, and 55,336 of the 60,000 of the table below; 51,365 in one of 85 minutes, 51,242 in one of twelve.) Of the three
     // between, 2,714 of 3,500, 327 of 350 and 863 of 900 were, all the time, without a mod: each of them has a stop of its own (+0x183130c, +0x32e4e04,
@@ -133,10 +133,7 @@ const WITH: [With; 18] = [
     // says its kind itself as well: of 14 loops that ask whether it is a weapon's one collects them, in a list that grows (`0x254fef0`). So no list of fixed
     // length was found, by reading. A place's number has 17 bits. Vehicles stay, with 23 left: a function (`0x1db89e0`) goes through theirs, sorts them into
     // lists of 256 and 512 on its stack and does not look whether one is full. (origin: NOTICE.md)
-    // The first ends a game now: in version 2.2.7, after three hours, 55,000 of 55,000 were taken in a cutscene, some 4,500 of them within four seconds (50,538
-    // at the line before, 51,558 at the most until then). So it is a crowd, not a leak, and it has 80,000. No function goes through it, by reading: the five
-    // that touch its counts take a place or give one back.
-    With { which: 0x1efc_75e3, pool: 0x098f_14d0, bytes: 192, grows: Grows::Over { had: 55_000, most: 80_000 }, what: "models of 192 bytes" },
+    With { which: 0x1efc_75e3, pool: 0x098f_14d0, bytes: 192, grows: Grows::Stays, what: "models of 192 bytes" },
     With { which: 0x7459_9d94, pool: 0x0a9e_90e0, bytes: 672, grows: Grows::Stays, what: "models of people" },
     With { which: 0xcc6d_84e1, pool: 0x0a4b_9c40, bytes: 1_072, grows: Grows::Stays, what: "models of vehicles" },
     With { which: 0xe593_fecb, pool: 0x092e_0458, bytes: 208, grows: Grows::Over { had: 900, most: 1_500 }, what: "models of weapons" },
@@ -515,11 +512,11 @@ mod tests {
 
     #[test]
     fn the_heap_grows_with_the_tables_or_neither_does() {
-        assert_eq!((more(PLACES), more(1)), (106 << 20, 18 << 20));
-        assert_eq!(larger(HEAP_IS, more(PLACES)), Some([0x16c0_0000, 0x2be0_0000]));
+        assert_eq!((more(PLACES), more(1)), (102 << 20, 14 << 20));
+        assert_eq!(larger(HEAP_IS, more(PLACES)), Some([0x1680_0000, 0x2ba0_0000]));
         // (The first of the pools gets as many whatever is wanted: that is not a matter of places.)
         assert_eq!(beside_takes(0), 1_100 * 3_988);
-        assert_eq!(beside_takes(300) - beside_takes(0), 300 * (8 * 7_716 + 72 * 116 + 16 * 1_540 + 16 * 3_044 + 2 * 2_068) + 25_000 * (196 + 11) + 600 * (212 + 11) + 130_000 * 52 + 1_552 * 308 + 4_096 * 172);
+        assert_eq!(beside_takes(300) - beside_takes(0), 300 * (8 * 7_716 + 72 * 116 + 16 * 1_540 + 16 * 3_044 + 2 * 2_068) + 600 * (212 + 11) + 130_000 * 52 + 1_552 * 308 + 4_096 * 172);
         assert!((1..=MOST).all(|places| more(places) >= u64::from(places) * EACH + beside_takes(places)));
         assert_eq!(larger([HEAP_IS[1]; 2], PAGE), Some([0x2560_0000; 2]));
         assert_eq!(larger([HEAP_IS[0], 0], PAGE), None);
@@ -556,7 +553,7 @@ mod tests {
         // It lies in the same heap, which gets what it takes, in whole pages.
         assert_eq!((more(0), larger(HEAP_IS, more(0))), (6 << 20, Some([0x1080_0000, 0x25a0_0000])));
         assert!(begins(0).ends_with("but for the pool with an entry for each of them, and its heap 6 MiB more"));
-        assert_eq!(begins(300), "crowd: 23 tables of the title's have 300 places at the least, and their heap 106 MiB more (LEONIDA_CROWD_ROOM)");
+        assert_eq!(begins(300), "crowd: 23 tables of the title's have 300 places at the least, and their heap 102 MiB more (LEONIDA_CROWD_ROOM)");
     }
 
     /// The title's own number for the table and for the pool may be any.
@@ -741,7 +738,7 @@ mod tests {
             let (pools, table) = told(&own, wanted);
             let all = pools.iter().sum::<u32>();
             assert!((59_865..=table).contains(&all), "{all} places in the pools, {table} in the table: give it as many more");
-            assert_eq!((pools[0], pools[3], table), if wanted == 0 { (55_000, 900, 60_000) } else { (80_000, 1_500, 85_600) });
+            assert_eq!((pools[3], table), if wanted == 0 { (900, 60_000) } else { (1_500, 60_600) });
         }
         // Who plays has given the weapons more, or the table, or both; or another pool.
         let given = |weapons, table, wanted| {
@@ -750,15 +747,15 @@ mod tests {
             let (pools, table) = told(&said, wanted);
             (pools[3], table)
         };
-        assert_eq!([given(1_200, 70_000, PLACES), given(2_000, 70_000, PLACES), given(900, 70_000, PLACES)], [(1_500, 95_300), (2_000, 95_000), (1_500, 95_600)]);
-        assert_eq!(given(2_000, 60_000, PLACES), (2_000, 85_965), "no fewer than are in the pools");
+        assert_eq!([given(1_200, 70_000, PLACES), given(2_000, 70_000, PLACES), given(900, 70_000, PLACES)], [(1_500, 70_300), (2_000, 70_000), (1_500, 70_600)]);
+        assert_eq!(given(2_000, 60_000, PLACES), (2_000, 60_965), "no fewer than are in the pools");
         assert_eq!(given(2_000, 60_000, 0), (2_000, 60_000), "what the title says stays, fewer or not");
         let mut said = own.clone();
         said[0].1 = 70_000;
-        assert_eq!(told(&said, PLACES).1, 85_465, "the title is asked for each of the six");
+        assert_eq!(told(&said, PLACES).1, 75_465, "the title is asked for each of the six");
         assert_eq!(told(&own[..6], PLACES).1, 1, "nothing is said of the table");
         let (pools, table) = told(&[&own[..3], &own[4..]].concat(), PLACES);
-        assert_eq!((pools[3], table), (1, 85_000), "nothing is said of the weapons");
+        assert_eq!((pools[3], table), (1, 60_000), "nothing is said of the weapons");
         assert!(SHARE.iter().all(|(which, _)| WITH.iter().any(|with| with.which == *which)), "all six are looked at");
         // What the title's own code says: the table's number, and that it is made where we look.
         let Some(file) = leonida_core::title_code::player_copy() else { return };
