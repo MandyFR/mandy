@@ -1307,7 +1307,7 @@ impl Files {
     }
 
     #[track_caller]
-    fn books(&self) -> MutexGuard<'_, Books> {
+    fn books(&self) -> slow::Held<'_, Books> {
         self.books.lock()
     }
 

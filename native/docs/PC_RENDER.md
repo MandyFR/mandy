@@ -2248,6 +2248,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_RENDER_LATE_FILES=<ms>` | every texture of the files comes so much later (to find work that does not wait for one) |
 | `LEONIDA_NATIVE_RENDER_LATE_FRAMES=<ms>` | the data of every frame is copied so much later (to find work that does not wait for it) |
 | `LEONIDA_NATIVE_BUSY_THREADS=0` | no line of which threads are busy ("Busy threads") |
+| `LEONIDA_NATIVE_LOCKS_HELD=1` | the log says every 15 s at the most how long the books and the jobs of the files' textures were held, and from which six places in the code longest (`slow.rs`, `Kept`) |
 | `LEONIDA_NATIVE_RENDER_LOOKS=1` | while a long frame goes on, the log gets the stacks of all threads ("Long frames") |
 | `LEONIDA_NATIVE_RENDER_WATCH=<width>x<height>x<format>` | logs every call, in every frame, that writes a texture of this size and format of the card's |
 

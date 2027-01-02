@@ -193,13 +193,140 @@ pub(super) fn free<T>(it: &std::sync::Mutex<T>) -> Option<std::sync::MutexGuard<
 }
 
 /// A lock that everybody who draws needs, and that remembers where in the code it was locked last. Whoever waits for it can only say how long: this says
-/// who had it ([`kept_long`]).
+/// who had it ([`kept_long`]). With `LEONIDA_NATIVE_LOCKS_HELD=1` it also counts how long it is held, by place in the code.
 pub(super) struct Kept<T> {
     what: &'static str,
     on: Option<On>,
     /// Where: a place in the code.
     by: AtomicPtr<Location<'static>>,
+    /// Whether how long it is held is counted ([`times_holds`]).
+    timed: bool,
     it: Mutex<T>,
+}
+
+/// One of them locked.
+#[must_use]
+pub(super) struct Held<'a, T> {
+    // (In this order: the lock is free before its time is noted.)
+    it: MutexGuard<'a, T>,
+    since: Option<Since>,
+}
+
+/// From when on a lock is held, and from where, if that is counted.
+struct Since {
+    what: &'static str,
+    at: &'static Location<'static>,
+    began: Instant,
+    over: Option<Instant>,
+}
+
+impl<T> std::ops::Deref for Held<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.it
+    }
+}
+
+impl<T> std::ops::DerefMut for Held<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.it
+    }
+}
+
+impl<T> Drop for Held<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        // (The time ends here. The fields go after this, the lock first.)
+        if let Some(since) = &mut self.since {
+            since.over = Some(Instant::now());
+        }
+    }
+}
+
+impl Drop for Since {
+    fn drop(&mut self) {
+        let Some(over) = self.over else { return };
+        let took = over.saturating_duration_since(self.began);
+        HOLDS.lock().unwrap_or_else(|e| e.into_inner()).entry(self.what).or_default().add(self.at, took);
+    }
+}
+
+/// Whether the locks say how long they are held (`LEONIDA_NATIVE_LOCKS_HELD=1`).
+fn times_holds() -> bool {
+    static TIMES: OnceLock<bool> = OnceLock::new();
+    *TIMES.get_or_init(|| std::env::var("LEONIDA_NATIVE_LOCKS_HELD").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// So many places are told of for a lock: those that held it longest in all.
+const PLACES: usize = 6;
+
+/// How often a lock was held from one place, how long in all, and how long at the most.
+#[derive(Default)]
+struct Hold {
+    times: u64,
+    all: Duration,
+    longest: Duration,
+}
+
+/// By place in the code: file, line, column.
+type Places = BTreeMap<(&'static str, u32, u32), Hold>;
+
+/// What nobody has told of yet of how long one lock was held.
+#[derive(Default)]
+struct Holds {
+    places: Places,
+    /// Since when it is counted.
+    since: Option<Instant>,
+}
+
+/// By the lock's name.
+static HOLDS: Mutex<BTreeMap<&'static str, Holds>> = Mutex::new(BTreeMap::new());
+
+impl Holds {
+    fn add(&mut self, at: &'static Location<'static>, took: Duration) {
+        let hold = self.places.entry((at.file(), at.line(), at.column())).or_default();
+        hold.times += 1;
+        hold.all += took;
+        hold.longest = hold.longest.max(took);
+    }
+
+    /// What there is to tell of, if it is time: taken out, and nothing more is done with it here.
+    fn due(&mut self, now: Instant) -> Option<Due> {
+        // (The first line, too, comes after a while.)
+        let since = *self.since.get_or_insert(now);
+        let over = now.saturating_duration_since(since);
+        if over < SELDOM || self.places.is_empty() {
+            return None;
+        }
+        self.since = Some(now);
+        Some(Due { places: std::mem::take(&mut self.places), over })
+    }
+}
+
+/// What is to be told of one lock, and of how long a time.
+struct Due {
+    places: Places,
+    over: Duration,
+}
+
+impl Due {
+    fn line(self, what: &str) -> String {
+        let over = self.over;
+        let mut places: Vec<_> = self.places.into_iter().collect();
+        places.sort_by_key(|(_, hold)| std::cmp::Reverse(hold.all));
+        let all: Duration = places.iter().map(|(_, hold)| hold.all).sum();
+        let times: u64 = places.iter().map(|(_, hold)| hold.times).sum();
+        let mut line = format!("{what} were held {:.1} ms in {times} takes over {:.0} s; the longest in all:", ms(all), over.as_secs_f64());
+        for ((file, at, _), hold) in places.iter().take(PLACES) {
+            let file = file.rsplit(['/', '\\']).next().unwrap_or_default();
+            let _ = write!(line, " {file}:{at} {} takes {:.1} ms, the longest {} µs;", hold.times, ms(hold.all), hold.longest.as_micros());
+        }
+        line.pop();
+        line
+    }
 }
 
 /// Somebody waited for so long for one of them: that is worth a line.
@@ -268,21 +395,33 @@ impl Waits {
     }
 }
 
-/// Who had such a lock while somebody waited long for it, a line for each there is to tell of: asked for with each frame.
+/// Who had such a lock while somebody waited long for it, a line for each there is to tell of: asked for with each frame. Where holds are counted, so is
+/// a line for each lock now and then: how long it was held, from where.
 pub(super) fn kept_long() -> Vec<String> {
-    WAITS.lock().unwrap_or_else(|e| e.into_inner()).values_mut().filter_map(|waits| waits.line(Instant::now())).collect()
+    let mut lines: Vec<String> = WAITS.lock().unwrap_or_else(|e| e.into_inner()).values_mut().filter_map(|waits| waits.line(Instant::now())).collect();
+    // (Off, which it is by itself, nothing is taken for this.)
+    if times_holds() {
+        // (Every release of such a lock takes this one, some while it has another of them: sorted and written out after it is free.)
+        let due: Vec<(&str, Due)> = {
+            let mut holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            holds.iter_mut().filter_map(|(&what, holds)| Some((what, holds.due(now)?))).collect()
+        };
+        lines.extend(due.into_iter().map(|(what, due)| due.line(what)));
+    }
+    lines
 }
 
 impl<T> Kept<T> {
     /// `what`: its name for the log. `on`: what a wait for it counts as in a long frame.
     pub(super) fn new(what: &'static str, on: Option<On>, it: T) -> Kept<T> {
-        Kept { what, on, by: AtomicPtr::default(), it: Mutex::new(it) }
+        Kept { what, on, by: AtomicPtr::default(), timed: times_holds(), it: Mutex::new(it) }
     }
 
     /// Locks it, however long that takes.
     #[inline]
     #[track_caller]
-    pub(super) fn lock(&self) -> MutexGuard<'_, T> {
+    pub(super) fn lock(&self) -> Held<'_, T> {
         let here = Location::caller();
         let it = match self.it.try_lock() {
             Ok(it) => it,
@@ -290,15 +429,22 @@ impl<T> Kept<T> {
             Err(std::sync::TryLockError::WouldBlock) => return self.wait(here),
         };
         self.locked_at(here);
-        it
+        self.held(it, here)
     }
 
     /// As [`free`].
     #[track_caller]
-    pub(super) fn free(&self) -> Option<MutexGuard<'_, T>> {
+    pub(super) fn free(&self) -> Option<Held<'_, T>> {
+        let here = Location::caller();
         let it = free(&self.it)?;
-        self.locked_at(Location::caller());
-        Some(it)
+        self.locked_at(here);
+        Some(self.held(it, here))
+    }
+
+    #[inline]
+    fn held<'a>(&self, it: MutexGuard<'a, T>, at: &'static Location<'static>) -> Held<'a, T> {
+        let since = self.timed.then(|| Since { what: self.what, at, began: Instant::now(), over: None });
+        Held { it, since }
     }
 
     #[inline]
@@ -307,11 +453,11 @@ impl<T> Kept<T> {
     }
 
     #[cold]
-    fn wait(&self, here: &'static Location<'static>) -> MutexGuard<'_, T> {
+    fn wait(&self, here: &'static Location<'static>) -> Held<'_, T> {
         // SAFETY: nought, or a place in the code, which is there for good.
         let locked = || unsafe { self.by.load(Relaxed).as_ref() };
         let (by, began) = (locked(), Instant::now());
-        let it = self.it.lock().unwrap_or_else(|e| e.into_inner());
+        let it = self.held(self.it.lock().unwrap_or_else(|e| e.into_inner()), here);
         // (At once: whoever begins to wait from now on waits for this one.)
         let last = locked().filter(|&last| Some(last) != by);
         self.locked_at(here);
@@ -802,6 +948,58 @@ mod tests {
         // Who had it is not known where nobody had locked it before.
         waits.add(Waited { by: None, ..one(55) });
         assert_eq!(waits.line(began + 3 * SELDOM), Some(format!("the books were waited for 55.0 ms at {here}, until 07:09:41.994000")));
+    }
+
+    #[test]
+    fn how_long_a_lock_is_held_is_noted_by_place_in_the_code() {
+        let name = "a lock whose holds are counted";
+        let mut it = Kept::new(name, None, 0);
+        it.timed = true;
+        let mut often = 0;
+        for _ in 0..3 {
+            let (at, mut held) = (line!(), it.lock());
+            *held += 1;
+            often = at;
+        }
+        let once = {
+            let (at, _held) = (line!(), it.free().expect("nobody has it"));
+            std::thread::sleep(Duration::from_millis(20));
+            at
+        };
+        let holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner()).remove(name).expect("they were noted");
+        let places: Vec<_> = holds.places.iter().map(|(&(file, line, _), hold)| (file, line, hold.times)).collect();
+        assert_eq!(places, [(file!(), often, 3), (file!(), once, 1)]);
+        assert!(holds.places.values().next_back().is_some_and(|hold| hold.longest >= Duration::from_millis(20) && hold.all >= hold.longest));
+    }
+
+    #[test]
+    fn the_holds_are_told_of_now_and_then_the_longest_first() {
+        // (How long is given here, not waited for: a busy PC changes nothing.)
+        let (a, often) = (line!(), Location::caller());
+        let (b, once) = (line!(), Location::caller());
+        let (mut holds, began) = (Holds::default(), Instant::now());
+        for _ in 0..3 {
+            holds.add(often, Duration::from_millis(1));
+        }
+        holds.add(once, Duration::from_millis(20));
+        assert!(holds.due(began).is_none(), "the first comes after a while");
+        let line = holds.due(began + SELDOM).expect("a line").line("the books");
+        let want = format!(
+            "the books were held 23.0 ms in 4 takes over 15 s; the longest in all: slow.rs:{b} 1 takes 20.0 ms, the longest 20000 µs; \
+             slow.rs:{a} 3 takes 3.0 ms, the longest 1000 µs"
+        );
+        assert_eq!(line, want);
+        assert!(holds.due(began + 2 * SELDOM).is_none(), "it was told");
+    }
+
+    #[test]
+    fn switched_off_no_hold_is_counted() {
+        let name = "a lock whose holds are not counted";
+        let mut it = Kept::new(name, None, ());
+        it.timed = false;
+        assert!(it.lock().since.is_none());
+        assert!(it.free().is_some_and(|held| held.since.is_none()));
+        assert!(!HOLDS.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name));
     }
 
     #[test]
