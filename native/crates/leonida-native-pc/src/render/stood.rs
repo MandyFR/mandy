@@ -896,7 +896,7 @@ pub(crate) mod tests {
         unsafe {
             let memory: ID3D12CommandAllocator = gpu.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
             let list: ID3D12GraphicsCommandList7 = gpu.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &memory, None).unwrap();
-            (memory, Open { list, number, name: 0, heap: None, marks: Vec::new(), crumbs: Vec::new(), stood: Stood::default() })
+            (memory, Open { list, number, name: 0, heap: None, bench: None, marks: Vec::new(), crumbs: Vec::new(), stood: Stood::default() })
         }
     }
 
@@ -1302,7 +1302,7 @@ pub(crate) mod tests {
     #[test]
     fn a_piece_is_noted_where_its_barriers_end() {
         let (all, list) = super::super::noted::tests::told(false, std::time::Duration::ZERO);
-        let mut l = Open { list, number: 0, name: 0, heap: None, marks: Vec::new(), crumbs: Vec::new(), stood: Stood::default() };
+        let mut l = Open { list, number: 0, name: 0, heap: None, bench: None, marks: Vec::new(), crumbs: Vec::new(), stood: Stood::default() };
         let marks = |l: &mut Open, f: &dyn Fn(&mut Open)| {
             f(l);
             std::mem::take(&mut *all.lock().unwrap())

@@ -1,4 +1,5 @@
 //! The recorder's part of [`super::super::rays`]: structures are built, brought up to date, made smaller, and bound.
+use super::super::benches::{Held, Lent};
 use super::super::field::ALIGN;
 use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, BOTTOM, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, TOP};
 use super::super::records;
@@ -39,6 +40,8 @@ pub(super) struct Bench {
     va: u64,
     bytes: u64,
     used: u64,
+    /// It is the list's, and not this recorder's ([`super::super::benches`]).
+    lent: Option<Arc<Lent>>,
 }
 
 /// A structure the engine wants built.
@@ -676,13 +679,17 @@ impl Recorder {
         }
         if self.bench.as_ref().is_none_or(|b| bytes > b.bytes) {
             let r = self.shared();
+            if self.compute_queue {
+                self.bench = Some(self.lent(bytes)?);
+                return Ok(());
+            }
             let bytes = bytes.next_power_of_two().max(bench_bytes());
             let buffer = rays::own_buffer(&r.device, bytes)?;
             // SAFETY: a plain query.
             let va = unsafe { buffer.GetGPUVirtualAddress() };
             let counts = &r.rays.counts;
             counts.bench_bytes.fetch_add(bytes, Relaxed);
-            if let Some(old) = self.bench.replace(Bench { buffer, va, bytes, used: 0 }) {
+            if let Some(old) = self.bench.replace(Bench { buffer, va, bytes, used: 0, lent: None }) {
                 counts.bench_bytes.fetch_sub(old.bytes, Relaxed);
                 r.rays.no_longer(old.buffer);
             } else {
@@ -690,6 +697,23 @@ impl Recorder {
             }
         }
         Ok(())
+    }
+
+    /// Room for a batch of a compute context: what the open list's last batch worked in, or a piece no list has.
+    fn lent(&mut self, bytes: u64) -> Result<Bench, String> {
+        let r = self.shared();
+        let again = self.open.as_ref().and_then(|open| open.bench.as_ref()?.again(bytes));
+        let lent = again.map_or_else(|| r.rays.lent.lend(&r.device, bytes, bench_bytes(), &self.last_bench), Ok)?;
+        self.last_bench = Arc::downgrade(&lent);
+        let of = lent.piece();
+        Ok(Bench { buffer: of.buffer.clone(), va: of.va, bytes: of.bytes, used: 0, lent: Some(lent) })
+    }
+
+    /// The open list has what the batch works in until the card is through with it. (Said where a batch is recorded, and again where it goes on in another list.)
+    pub(super) fn keeps_bench(&mut self) {
+        if let (Some(lent), Some(open)) = (self.bench.as_ref().and_then(|b| b.lent.as_ref()), &mut self.open) {
+            open.bench.get_or_insert_with(|| Held::new(&self.r.rays.lent, self.ctx)).keeps(lent);
+        }
     }
 
     /// Programs of our own that make ready what builds read.
@@ -751,8 +775,16 @@ impl Recorder {
         self.step_waits();
     }
 
-    /// Records everything of a batch.
+    /// Records everything of a batch. What it worked in in a compute context is its list's from then on, and not the next batch's.
     unsafe fn finish(&mut self, batch: &mut Batch) {
+        // SAFETY: the caller's.
+        unsafe { self.record_batch(batch) };
+        if self.compute_queue {
+            self.bench = None;
+        }
+    }
+
+    unsafe fn record_batch(&mut self, batch: &mut Batch) {
         let mut batch = std::mem::take(batch);
         if let Some(b) = &mut self.bench {
             b.used = 0;
@@ -762,6 +794,7 @@ impl Recorder {
         }
         let r = self.shared();
         let mut list = self.list();
+        self.keeps_bench();
         self.mark(clock::STRUCTURES, || "structures for rays".into());
         self.tracker.memory();
         // (In front of the tracker's: what the card notes of this work stands behind both.)
