@@ -2391,10 +2391,16 @@ impl Files {
                 looked = Some(Instant::now());
             }
             let after = began.elapsed();
-            // (Not if it has come: then he goes on. And one looks at a time, for those who bring want the books as well.)
-            if after >= brought::LONG && stood.as_ref().is_none_or(|stands| stands.what.is_none()) && !so() && self.tells() && !self.looks.swap(true, Relaxed) {
-                *stood = Some(self.stands(who, after, stood.as_ref().map_or(0, |stands| stands.asked), AT_A_TIME));
-                self.looks.store(false, Relaxed);
+            if after >= brought::LONG && stood.as_ref().is_none_or(|stands| stands.what.is_none()) {
+                // (Who has it goes on, and looks for nothing. He is not asked a second time: the books may be another's by then.)
+                if so() {
+                    return true;
+                }
+                // (One looks at a time, for those who bring want the books as well.)
+                if self.tells() && !self.looks.swap(true, Relaxed) {
+                    *stood = Some(self.stands(who, after, stood.as_ref().map_or(0, |stands| stands.asked), AT_A_TIME));
+                    self.looks.store(false, Relaxed);
+                }
             }
             let done = lock(&self.done.0);
             if so() {
