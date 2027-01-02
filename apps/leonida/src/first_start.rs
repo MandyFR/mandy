@@ -2971,7 +2971,7 @@ mod tests {
     enum End {
         Well,
         /// All is made but the pipeline that crashed once, for which there was no memory.
-        NoneForTheSuspect,
+        NoneForTheDoubted,
         /// No memory, and none was made, or one in twenty.
         NoGain,
         NoMemory,
@@ -3040,7 +3040,7 @@ mod tests {
                 std::fs::write(pipelines.join("kept"), "")?;
             }
             let bad = pipelines.join(leonida_hle::known_pipelines::BAD_FILE);
-            if matches!(self.end, End::Well | End::NoneForTheSuspect) {
+            if matches!(self.end, End::Well | End::NoneForTheDoubted) {
                 let met: String = MET.map(|key| format!("{key:02x}").repeat(16)).concat();
                 std::fs::write(pipelines.join("warm-done.txt"), format!("{} {met}\n", crate::warm::driver_mark(IDENTITY)))?;
             }
@@ -3054,7 +3054,7 @@ mod tests {
         {
             let short = |made, why| Short { unmade: 100 - made, planned: 100, made, why: Some(why), ..Short::default() };
             Err(match end {
-                End::NoneForTheSuspect if bad.exists() => Short { unmade: 1, planned: 1, suspects: true, ..short(0, NoMemory) },
+                End::NoneForTheDoubted if bad.exists() => Short { unmade: 1, planned: 1, suspects: true, ..short(0, NoMemory) },
                 End::NoGain => short(0, NoMemory),
                 End::NoMemory => short(5, NoMemory),
                 End::WentOn => short(50, CardLost),
@@ -3065,7 +3065,7 @@ mod tests {
                     crate::warm::note_interrupted(true);
                     return Ok(());
                 }
-                End::Well | End::NoneForTheSuspect | End::NoPlan => {
+                End::Well | End::NoneForTheDoubted | End::NoPlan => {
                     let _ = std::fs::remove_file(bad);
                     return Ok(());
                 }
@@ -3080,7 +3080,7 @@ mod tests {
     /// Every row of three ends in every state that is this process's, by `ensure`: how many there are, and what was wrong.
     fn table(game: &Path, list: &Path) -> String {
         use End::*;
-        let ends = [Well, NoneForTheSuspect, NoGain, NoMemory, WentOn, CardLost, NotKept, NoPlan, DriveFull, Stopped];
+        let ends = [Well, NoneForTheDoubted, NoGain, NoMemory, WentOn, CardLost, NotKept, NoPlan, DriveFull, Stopped];
         // (Made before or not, what was made still there, met another, one crashed once. Another card's: made for that one; some are there for this one, or none.)
         let states = [
             ("new", false, false, false, false),
@@ -3138,7 +3138,7 @@ mod tests {
                 if !begins && is_made && !presented {
                     return Err(format!("start {nth}: the driver does not get what is made, {began}"));
                 }
-                is_made |= begins && matches!(end, Well | NoneForTheSuspect);
+                is_made |= begins && matches!(end, Well | NoneForTheDoubted);
                 if tally(&read(), &id).made != is_made {
                     return Err(format!("start {nth}: noted as made: {}, {began}", !is_made));
                 }
@@ -3274,7 +3274,7 @@ mod tests {
             let files = &mut self.world.files[self.world.card];
             let some = |more: usize| (*files + more).min(95).max(*files);
             *files = match self.end {
-                End::Well | End::NoneForTheSuspect => {
+                End::Well | End::NoneForTheDoubted => {
                     let keys = keys_from(&std::fs::read(pipelines.join(BOOK)).unwrap_or_default(), 0);
                     let marks: String = keys.iter().map(|key| format!("{} {key}\n", crate::warm::driver_mark(IDENTITY))).collect();
                     std::fs::write(pipelines.join("warm-done.txt"), marks)?;
@@ -3293,7 +3293,7 @@ mod tests {
     fn walks(game: &Path, list: &Path) -> String {
         use Before::*;
         use End::*;
-        let ends = [Well, Well, NoneForTheSuspect, NoGain, NoMemory, WentOn, CardLost, NotKept, NoPlan, DriveFull, Stopped, Stopped];
+        let ends = [Well, Well, NoneForTheDoubted, NoGain, NoMemory, WentOn, CardLost, NotKept, NoPlan, DriveFull, Stopped, Stopped];
         let befores = [Nothing, Nothing, Nothing, FolderGone, MostGone, OtherCard, OtherCard, NoRoom, NoteStuck, Meets, Crashes];
         let path = note_path(game).unwrap();
         let pipelines = path.parent().unwrap().to_path_buf();
@@ -3342,13 +3342,13 @@ mod tests {
                 said += &format!("{before:?}, {end:?}: {}; ", if began { 'm' } else { '-' });
                 if began {
                     (failures, dry) = match end {
-                        Well | NoneForTheSuspect | WentOn => (0, 0),
+                        Well | NoneForTheDoubted | WentOn => (0, 0),
                         CardLost | NotKept | NoPlan => (failures + 1, 0),
                         NoGain => (failures, dry + 1),
                         NoMemory => (failures, 0),
                         DriveFull | Stopped => (failures, dry),
                     };
-                    dry += usize::from(end == NoneForTheSuspect && bad.exists());
+                    dry += usize::from(end == NoneForTheDoubted && bad.exists());
                 } else if !matches!(before, NoRoom | NoteStuck) && failures < 2 && dry < 3 && !is_all_there(&world) {
                     return Err(format!("nothing is made, and it is not all there: {said}"));
                 }
