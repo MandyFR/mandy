@@ -4,226 +4,28 @@ This folder is a changed copy of free software. It is under the **GNU General Pu
 made from is. This file is the only one here that names other projects: elsewhere they are "an earlier port". Our changes are the commits after the
 first one of this folder.
 
-## The base
+## The projects
 
-- **Darner**, `git.gtahub.st/TrustNo1/Darner`, commit `b71ed8599c0f9f07d39a3141ee0c099b9b441eae` (25 December 2026), by trustno1-coder and Darner's contributors:
-  `native/`, `crates/darner-pack`, `crates/darner-archive`, `crates/darner-shader`, `shaders/replace` and `apps/darner/build_support/dxc_path.rs`.
-- **Hustler** by CoinTosser, `git.gtahub.st/skodar/CoinTosser`: what Darner's `native/` was made from (the program made from the player's own copy of the game,
-  the renderer that records Direct3D 12 itself, the system beneath it), and the planner of root signatures and the clean-up of programs in the converter.
-- **larp** by CNF and **LarpCity** (`github.com/larpcity/larp`): the loader, the formats, the converter and the tables below those.
-- **VODKA** by skuza and contributors (`github.com/skuza-oss/vodka`): many passes of the converter and programs in `shaders/replace`.
-- **The bridges' concrete without rings under headlights** (`render/samplers.rs`, `by_hash/code.rs` of the converter): Vodka's `1951ae2` and `31f7b40` (GPL-3.0-or-later) trace them to the normal maps of one material, read with the title's level for its upscaler. Its shader is not taken; the twin of the sampler is the classic engine's.
-- **DLSS 5 on an RTX 20, 30 or 40** (`crates/leonida-gpu/src/dlssnr/{direct,caller,digest}.rs`, which this engine has in it): Vodka by skuza (`github.com/skuza-oss/vodka`,
-  `926b76cb0`, GPL-3.0-or-later). That it must not share the card with DLSS frame generation above 2x, and has to wait 24 frames (`dlssnr/apart.rs`): Anachronic by LITH
-  (GPL-3.0-or-later); no code taken.
+All are under the GPL-3.0-or-later where nothing else is said. Which commit brought what is in the history of this folder.
 
-## Taken over since
+- **Darner** (`git.gtahub.st/TrustNo1/Darner`), by trustno1-coder and contributors: the base.
+- **Hustler** (`git.gtahub.st/skodar/CoinTosser`), by CoinTosser, and **Hustler AMD**, with pyrodonkey and cryptical1864.
+- **larp** and **LarpCity** (`github.com/larpcity/larp`), by CNF, gamingwithhomie and contributors.
+- **VODKA** (`github.com/skuza-oss/vodka`), by skuza and contributors; **Vodka Continued**, by ClemEsBot1 and contributors; vodka-rdna, by VGLALALA.
+- **Tequila**, by recompdev, with Marc Mas.
+- **larp-more-better**, by cuddlyblanket and contributors, and LarpSandwich, by MochaMishu.
+- **Coroq**, by its contributors: copyright (C) 2026 the Coroq contributors.
+- **EngineHook**, by its authors.
+- **PengVIn**, by its contributors (GPL-3.0).
+- **Suspect**, by DKSuspect (GPL-3.0).
+- **Clancy** (clancy-larp), by ka1qux and contributors.
+- **VIctory** and VIctory Bogdy, by their contributors.
+- Anachronic, by LITH; Palmline; RYUKI (GPL-3.0); Fidelity; kelvaroq, by fablinoo and contributors; `cnf-larp-arc-b580`, by MaxiMaster3557; vodka-continued, by Sinkleberg.
+- VI-Ultrawide, by outcome (MIT, below).
 
-- **Tequila** (GPL-3.0-or-later): the new streamed texture creation budget in `files_card.rs`, by **Marc Mas**
-  (`9fa07076`), with later adjustments by **recompdev** (`6c821b9a`).
-- **The engine's shared tables of views filled as a whole** (`render/ready_tables.rs`, with its tests): recompdev's **Tequila** (`2e7bb2b6`, GPL-3.0-or-later), after
-  `fill/descriptors` of **EngineHook** (`dfd0ad8`, GPL-3.0-or-later; `descriptors/walk.rs`, `fill_shared` and `FillBatch::submit_shared`).
-- **A slot that was found to keep the texture it shows is not looked at again until something of it changes** (`render/views.rs`, `SEEN_KEPT`): recompdev's
-  **Tequila** (`149c990d`, GPL-3.0-or-later). Its counts for each thread and its shorter ways for constants and tables are not taken.
-- **Vodka** by skuza (`github.com/skuza-oss/vodka`, GPL-3.0-or-later): its `ff08ad6` and `e9debac` (vodka#4069, reported in vodka#4921) are the source of the
-  raw mouse input looked at once a second and taken back from an overlay (`leonida-native-input` `mouselook.rs`, `keep_raw_mouse`), by way of the classic engine's.
-- **Darner**, what its `native/`, `crates/darner-pack`, `crates/darner-shader` and `shaders/replace` had new up to commit
-  `0efee44de` (26 December 2026), without TrueKeys, its F1 menu and its own frame generation by XeSS. What those files say of their origins:
-
-  `crates/leonida-native-game/src/hooks.rs`
-  - 2593: Ported from LarpCity 2767 by Stygia, reqlay and ExzoTikStyle
-  - 2594: (GPL-3.0-or-later), by way of VODKA.
-
-  `crates/leonida-native-grips/src/config.rs`
-  - 23: As SMT set it by the feel of a DualSense beside it. The gain is 8 dB.
-
-  `crates/leonida-native-grips/src/lib.rs`
-  - 4: From SMT's patch for Darner (GPL-3.0-or-later). What the reports hold is known from iczero/steam-controller-stuff (MIT) and SDL's driver (zlib).
-
-  `crates/leonida-native-grips/src/protocol.rs`
-  - 1: The reports of a Steam Controller of 2026 ("Triton") for sound in its actuators, as iczero/steam-controller-stuff (MIT) and SDL's driver (zlib)
-
-  `crates/leonida-native-input/src/library.rs`
-  - 8: (From Darner's `gameinput.rs`, GPL-3.0-or-later.)
-
-  `crates/leonida-native-input/src/sdl/gyro.rs`
-  - 1: A Steam Controller of 2026 turned in the hands while the left trigger is held: the camera turns as far. (From SMT's patch for Darner,
-
-  `crates/leonida-native-pc/src/engine/first_person.rs`
-  - 10: Ported from LarpCity 2767 by Stygia, reqlay and ExzoTikStyle (GPL-3.0-or-later), by way of VODKA.
-
-  `crates/leonida-native-pc/src/engine/map_cursor.rs`
-  - 9: This follows LazyRedCat's patch for Darner, which is adapted from the map fix of outcome's VI-Ultrawide (MIT).
-
-  `crates/leonida-native-pc/src/engine/wide_interface.rs`
-  - 11: Both were found by the makers of VI-Ultrawide, and brought to this program by LooN.
-
-  `crates/leonida-native-pc/src/render/nvidia_files.rs`
-  - 10: Ray Reconstruction's. (A fetch from before Darner fetched it lacks it, and still counts.)
-
-  `crates/leonida-native-pc/src/render/refresh.rs`
-  - 8: each stays for one more; now and then one fewer is tried, and kept if no more than a sixth is late. From Darner's `refreshpace.rs`
-
-  `crates/leonida-native-pc/src/render/rr/made.rs`
-  - 4: doesn't come by there: whoever had just turned them on had to close the game and start it anew. So `darner.exe` leaves word how it is asked.
-
-  `crates/leonida-native-pc/src/system/cores.rs`
-  - 8: Never by itself: players of the same processor measured both, fewer long frames and more of them. The rule of which piece is Darner's
-
-  `pack/crates/leonida-native-shader/src/emit/by_hash/code.rs`
-  - 1715: From kelvaroq (fablinoo and contributors) by way of Vodka (challi1337), GPL-3.0-or-later.
-
-What Darner's own notice says of these (`leonida-native-*` stands for its `darner-*`):
-
-- **The title's own 1P/3P prompt for the first-person view** (`leonida-native-pc` `engine/first_person.rs` of the native version, `leonida_native_game::hooks::FirstPerson`): Vodka's native first-person prompt pull request by OZeT, after LarpCity pull request 2767 by Stygia, reqlay and ExzoTikStyle (GPL-3.0-or-later): the `view_state::Update` hook, the prompt's unlock and registration, and the suppressed camera blink.
-- **The light with raw reflections** (`leonida_native_shader` `emit/lower/raw_light.rs`, and the count of the frames the programs get for it): its random places in order, and the mean of four cones and four probes where the engine takes one. By ntsthay, first made for larp-more-better (GPL-3.0-or-later).
-- **The indirect light of leaves at night** (`shaders/replace/light_nearby.hlsli`): the three steps are those larp-more-better takes there, as LooN described them on our issue 1216; the code is our own, none of theirs was read.
-- **Steam Controller of 2026** (native `leonida-native-grips`, and `sdl/gyro.rs` of `leonida-native-input`): the haptics of the grips, the
-  touchpads' trigger vibration and the gyro aiming are SMT's patch for Darner (GPL-3.0-or-later), adapted. What the
-  reports hold is known from iczero/steam-controller-stuff (MIT) and SDL's driver for the controller (zlib); no code
-  of either was copied.
-- **The interface of wide pictures** (native `leonida-native-pc`: `engine/wide_interface.rs`): that the title's interface goes by 16:9 at two
-  places, and which, was found by outcome's VI-Ultrawide. No code was copied. The interface's picture, its size and its
-  rows in F1 are LooN's patch for Darner.
-- **The HUD, menus, films and mini-games of wide pictures** (`crates/leonida-wide`, and of both engines' shader converters `emit/by_hash/moved.rs` and the
-  last rule of `emit/by_hash/code.rs`): UnknownSafe's pull request 170 of larp-more-better on GTA Hub (GPL-3.0-or-later). Written for this tree: the title's
-  code known by its length and hash, one crate for both engines, and of a shader's stretch the new words alone. It takes the place of VI-Ultrawide's fix for
-  the prompts.
-- **The filters for fog and for water's reflections** (native `leonida-native-pc`: `render/smooth.rs`, `shaders/fog_even.hlsl`, `shaders/water_gather.hlsl`):
-  from **PengVIn** 0.3.3, commit `868b0c8` (`external/fog`, `external/water`; radicle.network, `rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b`, GPL-3.0),
-  the port for Linux. The filters, their numbers and the places in the title's programs are PengVIn's; Darner wrote them for Direct3D 12, behind
-  the title's own steps instead of in the place of one.
-- **Lone dots in the fog of RX 9000 cards** (native `leonida-native-pc`: `render/smooth/fog.rs`, `shaders/fog_even.hlsl`): Darner (`9a2cf434`, GPL-3.0-or-later).
-- **The same dots taken out of the fog where it is traced** (native `leonida-native-pc`: `render/smooth/dots.rs`, `shaders/fog_dots.hlsl`): Suspect (`25ca103d`,
-  `native/features.patch`, patch 150, DKSuspect, GPL-3.0). The place, the rule and its number are Suspect's, after Darner's find (trustno1-coder) and the two
-  runs of the filter by sher1y. Written here: that it stays in the engine's list, that no light is taken from a point that has none, and the tests.
-- **The rain's program of the fog with exact floats on RX 9000 cards** (`leonida-native-pack`, `src/lib.rs`, `RAIN`): found by ka1qux, clancy-larp (`de2f622`,
-  GPL-3.0-or-later), by way of Suspect. That the last program of the same pass must not have them: vodka-rdna (`c9d5ed1`), by the same way. No code taken.
-- **The map's cursor on wide pictures** (native `leonida-native-pc`: `engine/map_cursor.rs`): follows LazyRedCat's patch for Darner, which is
-  adapted from the map fix of outcome's VI-Ultrawide (MIT License, Copyright (c) 2026 PicaroDL):
-  Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files
-  (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge,
-  publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so,
-  subject to the following conditions: The above copyright notice and this permission notice shall be included in all copies or substantial
-  portions of the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
-  THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
-  BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
-  CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-- **Sunlight in pictures more than 4096 pixels wide** (`leonida_native_shader` `emit/by_hash/code.rs`, "Lighting tiles", and the same word in
-  sixteen programs of `shaders/replace`): the places in the title's programs and the wider word are kelvaroq's, by fablinoo and
-  contributors (GPL-3.0-or-later), by way of Vodka (`github.com/skuza-oss/vodka` pull request 3916 by challi1337, GPL-3.0-or-later).
-- **The tile balance of the ray traced shadows held to its twelve slices** (`leonida_native_shader` `emit/by_hash/code.rs`, "What the tiles of the sun's ray
-  traced shadows cost"): larp-more-better by cuddlyblanket (`v0.8.1`, `82a3657`, `crates/larp-shader/src/emit/tile_balance.rs`, GPL-3.0-or-later), by way of
-  the classic engine, which has the same two words. Written here: the test.
-- **Room for every recording job, a thread that waits for its turn at a queue** (`leonida-native-pc` `engine/phase_room.rs`, `engine/queue_put.rs`,
-  and `engine/mapped.rs` for their tests): Clancy 2.1 (GPL-3.0-or-later), by way of Hustler AMD (`6c78810`, GPL-3.0-or-later).
-- **When a recording job may go ahead of its turn, and recording threads that are woken late** (`leonida-native-pc` `engine/order.rs`, "What keeps a
-  job from going ahead"; `apps/leonida/src/subrender/wakes.rs`, which it has in as it stands): as in the classic engine, after Vodka by skuza (`github.com/skuza-oss/vodka`,
-  v0.7.6 and v0.9.0) and larp-more-better by cuddlyblanket (`v0.8.1`), GPL-3.0-or-later; `docs/credits.md` has the rest.
-- **One thread at a time for an animated object** (`leonida-native-pc` `engine/bones.rs`): Hustler AMD (its development branch, 27 December 2026, GPL-3.0-or-later).
-- **No memory at all is no answer** (`leonida-native-pc` `render/card.rs`, `given`): the idea is Sinkleberg's (`github.com/Sinkleberg/vodka-continued`, `2616370c`, GPL-3.0-or-later).
-- **The memory of a card inside a processor** (`leonida-native-pc` `render/card.rs`, `memory_for`): Hustler AMD (`5378dc8`, GPL-3.0-or-later).
-- **A target masked whole that is written with what it holds** (`leonida-native-pc` `render/pipelines.rs`, `HELD`): as in the classic renderer, after Zum0DePapaya's
-  larp#3990 (GPL-3.0-or-later).
-- **64-bit numbers compared by their dwords on AMD's cards** (`leonida_native_shader` `emit/lower.rs`, `Lower::compare64`): as in the classic renderer; whose it is
-  says `docs/credits.md`.
-- **A descriptor joined behind a branch is each lane's own on AMD's cards** (`leonida_native_shader` `emit/mod.rs`, `joins_apart`): as in the classic renderer, after
-  VGLALALA's vodka-rdna (`e48536b`, GPL-3.0-or-later), by way of Palmline (`47b8ec9`).
-- **Two equal places in the heap that stay two on AMD's cards** (`leonida_native_shader` `emit/bitcode/opt.rs`, `heap_places`): as in the classic renderer, after
-  LarpCity's `1759379` and `c17045a` (SnakeD, gamingwithhomie, GPL-3.0-or-later).
-- **Which Radeons inside a processor go with the RX 7000 cards** (`leonida-native-pc` `render/card.rs`, `goes_with_rx_7000`): Hustler AMD (`60e20d0`, `2705618`,
-  GPL-3.0-or-later).
-- **Pixels left out by their depth on RX 7000 cards** (`leonida_native_shader` `emit/bitcode/opt/more.rs`, `kills_by_depth`, and `emit/mod.rs`, `with_kills_by_depth`;
-  `leonida_native_pack` `STOPPED` and `by_depth`; `leonida-native-pc` `render/by_depth.rs`, with their tests): clancy-larp v3.1.13 (`1104c54f`, `a4a17c21`, ka1qux),
-  from VIctory Bogdy V3.4 and V3.4.1 (`545b6df`, `b7ba3a7`), after quiet_orbit and DominickDuh, all GPL-3.0-or-later.
-- **Additions a wave makes together on Intel's cards** (`leonida_native_shader` `emit/lower/joined_adds.rs`) and **waves of 64 lanes on RX 9000 cards** (`emit/mod.rs`,
-  `WHOLE_WAVE_PROGRAMS`): as in the classic renderer; whose they are say this file, below, and `docs/credits.md`.
-- **A second program whose places differ between the lanes on RX 6000 cards** (`leonida_native_shader` `emit/shader.rs`, `LIGHT_AROUND`): vcrpj3v2, by way of
-  RYUKI (GPL-3.0) and Hustler AMD (GPL-3.0-or-later).
-- **A search without end in the last job of a view** (`leonida-native-pc` `engine/unheld.rs`): after Fidelity's `heap_events.rs`, by way of Hustler AMD
-  (GPL-3.0-or-later).
-- **The engine's own pictures made while the game loads** (`leonida-native-pc` `render/targets_ahead.rs`): Hustler AMD (GPL-3.0-or-later).
-- **The card's memory reserved with Windows** (`leonida-native-pc` `render/reserve.rs`): as `../crates/leonida-gpu/src/cardmem/reserve.rs`, after
-  devGiancarloP (clancy-larp `34b4b6b`, GPL-3.0-or-later).
-- **Textures come back only after the card was full, and five minutes apart** (`leonida-native-pc` `render/files_card.rs`, `MayBack`): Darner, by way of VIctory Bogdy
-  V3.5 (`36d27f9`, GPL-3.0-or-later).
-- **A texture that moves before it is filled** (`leonida-native-pc` `render/files_card.rs`): pyrodonkey's Hustler-AMD, by way of Hustler AMD (`2bc16e9`,
-  GPL-3.0-or-later).
-- **No barrier on a queue that only copies, on AMD's cards** (`leonida-native-pc` `render/card.rs`, `copy_barriers`, `render/files_card.rs` and `render/carry.rs`): as in the classic
-  renderer, after mynzjerko (`cf59e51`, GPL-3.0-or-later); found also by larp-more-better and by dilih's fork after LarpCeption. Where a list ends is written here.
-- **AMD FSR Ray Regeneration on Radeon RX 9000 cards** (`leonida-native-pc` `render/fsr_regeneration.rs`, `shaders/regeneration_*.hlsl`): Coroq (`ebbf1040`, GPL-3.0-or-later).
-- **What a lost card did not compile is left to another process** (`leonida-native-pc` `render/prepare.rs`): the idea is Coroq's (v1.6.0, `e4a1d5b`, GPL-3.0-or-later).
-- **A compiler that does not come back is told by the processor's time** (`leonida-native-pc` `render/stuck.rs`): after Coroq's `pipeline/offline/stuck.rs` (v1.6.0, `e4a1d5b`, GPL-3.0-or-later). That one which works is never left out for good, and gets its time by what this PC took so far, is ours.
-- **The shadows of power cables from lamps drawn so too** (`render/programs.rs`, `InTurn::Some`; in the classic renderer `crates/leonida-gpu/src/meshfence.rs`, `KNOWN`,
-  with the plants): larp (`github.com/larpcity/larp`, `85004632c`, gamingwithhomie), after BoogieWoogie23, Sauce and RYUKI; which draws wait is Hustler AMD's count. All
-  GPL-3.0-or-later.
-- **Plants thrown up in a field drawn one after the other on an RX 7000** (`leonida-native-pc` `render/programs.rs`): Coroq (`020ea0c9`, GPL-3.0-or-later).
-- **Dull surfaces without their grain in raw reflections** (`leonida-native-pc` `render/rr/energy.rs`, `shaders/rr_energy.hlsl` with `GRAIN`, and `crates/leonida-gpu/src/rr/raw`): Coroq (`energy.hlsl` with `AVERAGE`, `wider.hlsl`, GPL-3.0-or-later), copyright (C) 2026 the Coroq contributors. The distance to the eye is found another way here.
-- **A mesh pipeline and what the layer itself records count in a long list's length on Intel cards** (`leonida-native-pc` `render/recorder.rs`, `crates/leonida-gpu/src/barriers/recorder.rs`): the idea is Coroq's (GPL-3.0-or-later); the weights were measured here.
-- **Constants with an end on AMD's cards** (`leonida-native-pc` `render/pipelines.rs`, `bindings.rs`, `rootsig.rs`, `recorder.rs`): the 19 programs were found by pyrodonkey
-  (Hustler-AMD `7a36721`), the view in the root address's place is Hustler AMD's (`a34a4c4`, GPL-3.0-or-later).
-- **Programs for Intel's compiler** (`leonida_native_shader` `emit/mod.rs`, `emit/lower.rs`, `emit/lower/perm.rs`: no killed lane asks its quad, bytes apart, a fence before
-  each access to a group's memory): the usual engine's own forms, after MaxiMaster3557's `cnf-larp-arc-b580` (`0fbca5ac`, `4222c580`, GPL-3.0-or-later).
-- **Counts through typed views on Intel cards** (`leonida_native_shader` `emit/typed_counts.rs`, `shaders/replace/heap_atomics.hlsli`): the usual engine's own rule, whose first form, for the
-  exposure's histograms alone, was made after MaxiMaster3557's `cnf-larp-arc-b580` (`0fbca5ac`, GPL-3.0-or-later).
-- **Helpers asked for once on an RX 7000** (`leonida_native_shader` `emit/mod.rs`, `HELPERS`): hombx's, by way of VODKA (`1ccd338a`, GPL-3.0-or-later).
-- **More than sixteen lights in a tile of the shadows** (`leonida_native_shader` `emit/by_hash.rs`, `UNCOUNTED`): r3d, Fidelity pull request 10, by way of
-  RYUKI 3.0.0 and Hustler AMD (`6c78810`, GPL-3.0-or-later).
-- **Both words of a ballot on cards with waves of 64** (`leonida_native_shader` `emit/bitcode/opt/both_words.rs`): pyrodonkey's Hustler-AMD (`3f038a6`,
-  GPL-3.0-or-later).
-- **A test made twice in the skinning of people** (`leonida_native_shader` `emit/bitcode/opt.rs`, `fold_repeated_test`): the usual engine's own, for what
-  LeagueRaINi (larp-amd 1026) and VGLALALA (vodka 1162) found.
-- **AMD's pipelines before the game has a device** (`leonida-native-pc` `render/prepare.rs`, `driver.rs`, `finished.rs`): the order and the look at the
-  driver's archives are cryptical1864's (Hustler pull request 7, GPL-3.0-or-later), by way of VODKA (`c0f4775a`); that it is needed was measured
-  in Hustler AMD (`615e0c4`).
-- **Less of the processor's and the card's in the renderer** (`leonida-native-pc` `render/layouts.rs`, `kept.rs`, `files.rs`, `space.rs`, `files_card.rs`,
-  `pool.rs`, `views.rs`, `system/streamed.rs`): VODKA (`8bf02156`, `1d8d4f60`, `6c4dd2e2`, `f0967e1c`, `11fa7dd0`, `5a4a8ae0`, `55d7f3f5`,
-  `5cb024cd`, GPL-3.0-or-later).
-- **Darner**, what its `native/`, `crates/darner-pack`, `crates/darner-shader` and `shaders/replace` had new after `0efee44de` up to commit `e9f69454` (27 December
-  2026), without TrueKeys, its F1 menu, trainer and benchmark, DLSS 5, frame generation by XeSS and its question for more room in NVIDIA's driver (`leonida-native-*`
-  stands for its `darner-*`):
-  - `leonida-native-pc` `engine/object_room.rs` (`b20897c7`, `387409fd`, `bc59b57d`), `render/rays.rs`, `structures.rs`, `space.rs` (`0ad8d89e`),
-    `render/crawl.rs`, `clock.rs` (`909d2741`, `b7473f47`, `df7fb1ae`), `render/strayed.rs`, `files_card.rs` (`dadeba34`, `8217d0a5`), `render/reflex.rs` (`0bc319a4`,
-    `aa06a8be`), `render/fsr_generated.rs` (`305be3cc`), `shaders/cas.hlsl`, `rcas.hlsl` (`aecfbaaf`), `render/screen.rs`, `views.rs`, `cvv.rs` (`edfb76ca`), `render/rr.rs`
-    (`34c7029e`), `render/engine.rs` (`d352e16c`), `render/crash.rs` (`7b2cd2b9`), `engine/effects.rs` (`99c9bde4`), `system/title.rs`, `files.rs` (`eaf5d1d9`);
-    `leonida-native-loader` `script_null.rs` (`07804768`); `leonida-native-sound` `endpoint.rs` (`30b99b83`, `f5b49f80`); `leonida-native-input` (`b52b2326`, `5210b810`, `ab50244d`,
-    `39fccedb`, `a4058ffa`, `0b5bad80`); the packs (`210767a8`, `8c3771ef`): trustno1-coder.
-  - **The frames' data always gets its part of the card's memory** (`render/space.rs`, `alike.rs`; `e81d2440`, `f1f8e6d4`, `3a2ebe5c`) and **leftover pictures leave a full card
-    first** (`render/textures.rs`, `stale.rs`; `daa6ec58`, `9a0c55f3`): the causes were found, and the first patch made, by Baphomet's agent.
-  - **No outline of a car on the ground it leaves** (`34fb51b8a0312e82.compute.hlsl`, `light_nearby.hlsli`; `a495e066`, `ee8dfeb7`): the cause was found by pixzl and, on their
-    own, by VictorGabb.
-  - **Textures that wait in the PC's memory** and **the recorder's faster tables** (`render/host_cache.rs`, `files.rs`, `files_card.rs`, `plan.rs`, `recorder.rs`; `e645c345`,
-    `7fa130f9`): HungrySharkNet.
-  - **Counters that lie apart, and the lasting data compared** (`render/cached.rs`, `turns.rs`, `space.rs`; `c2eeaa63`, `ee2db096`): dude-VIctory-lmao.
-  - **What the game adds to its textures' level for an upscaler** (`render/samplers.rs`; `578f8db6`, by Zenka): that word 12 of the console's sampler holds it, and its range, are
-    from LarpCity's commit `b43e9f4e` by mythical and from ilovetoscam's pull request 1099 for Vodka (both GPL-3.0-or-later).
-  - **Fast Simulation** (`engine/fast_sim`; `2a95201f`, by tikD1337) by the **PengVIn** contributors, commit `868b0c824a88fde6517187d9b02a0397a2e3ffbc` (0.3.3 hotfix,
-    GPL-3.0-or-later): `apps/pengvin/src/title/native_jobs/{entity_rates,simulation}` and the layout of the materials' spans from `body/marks.rs`, adapted to the Windows loader; with the
-    fix for people in groups from `ebcfd966d99fe83bb1b181a848c66d8d65de8f64` and that hotfix's for the start of sounds.
-- **Darner**, up to `v2026.12.27.01` (`7eff0099`): far teleports by the title's own way (`apps/leonida/src/game_actions/flight.rs`; `9d74c2bd`), a save imported into
-  folders somebody keeps open (`launcher/src-tauri/src/moves.rs`; `dbece85e`), what XeSS frame generation is told of a frame's time (`crates/leonida-gpu/src/xefg.rs`;
-  `c9494332`) and DLSS 5 that keeps lights (`crates/leonida-gpu/src/dlssnr.rs`; `7eedb024`): trustno1-coder. The rule for the lights and its numbers are Coroq's
-  (`nr/shader.hlsl`, GPL-3.0-or-later). The idle camera kept away by small steps (`leonida-native-pc` `scene/`; `7d9a1480`) was measured by Baphomet's agent.
-- **Darner**, from `v2026.12.28.01`, by trustno1-coder and Darner's contributors (GPL-3.0-or-later):
-  - hair in the sun's shadow (`leonida-native-pc` `engine/hair_shadow.rs`; `986d7e62`): from LarpSandwich Native (MochaMishu), which has it from LMB 0.8.1 (larp-more-better; GPL-3.0-or-later);
-  - the exact place of a ray's numbers in pictures of more than 5.6 million points (`emit/thirds.rs`, `shaders/replace/thirds.hlsli` and the twelve programs that include it; `1dd25551`);
-  - reflections in narrow panes of glass (`emit/by_hash/code.rs`, `34992f2b65a789a5`; as left by `44476212`): brought to Darner by YourDevil54 from vodka-continued 1.1.2 by ClemEsBot1, after an
-    earlier Vodka (GPL-3.0-or-later).
-- **The lamps' shadows as the lighting reads them** (`shaders/replace/shadow_atlas_byte.hlsli` and the seven programs that include it): the usual engine's own
-  (`b1a5a0389`), adapted there from a GPL-3.0-or-later port.
-- **What the driver compiles behind the game, kept aside** (`leonida-native-pc` `render/driver_aside.rs`): after `crates/leonida-gpu/src/driverthreads.rs` of this repository, whose
-  origin is a GPL-3.0-or-later port (`docs/credits.md`).
-- **Memory in reach, work that waits for its rays, and the record of a lost card** (`leonida-native-pc` `system/pieces.rs`, `render/rays.rs`, `structures.rs`, `crash.rs`,
-  `space.rs`): LFreitag, by way of Hustler AMD (`425d431`, `8ea6a7d`, GPL-3.0-or-later).
-- **The interface kept apart at 3840x2160** (`leonida-native-pc` `engine/budget.rs`, `render/hdr.rs`, `shaders/screen.hlsl`): that the engine can be told so with room for both, and
-  how it adds its interface to a picture for a screen in HDR, with the place of its white: recompdev's Tequila (`460fd4e9`, `6b501496`, `2b44d19a`, GPL-3.0-or-later).
-- **16 samples for the anisotropic samplers inside the game's programs** (`leonida-native-pc` `render/sampler_places.rs`, `samplers.rs`, `rootsig.rs`, `prepare.rs`;
-  for the usual engine `../crates/leonida-gpu/src/pipeline/samplers.rs`, `given` and `TITLE`): recompdev's
-  Tequila (`cabaf60`, GPL-3.0-or-later), which names VODKA v0.9.2 as its source and larp-more-better for the approach. Ours: compute programs left as they are, the second program for
-  Wine, the player's option told to the process that compiles, and the tests that what one run keeps reads right in the next.
-- **The same for the foam and ripples of the water** (`leonida-native-pc` `render/sampler_places.rs`, `PLAIN_TOO`; `pack.rs`; for the usual engine
-  `../crates/leonida-gpu/src/pipeline/samplers.rs`, `PLAIN_TOO`): the idea is that of the **PengVIn** contributors, commit
-  `d99fc84` (`crates/pengvin-gpu/src/d3d12x/water_detail.rs`, GPL-3.0-or-later). None of their code: theirs patches a program that this build of the game does not have.
+**Patches and findings:** Baphomet, BoogieWoogie23, challi1337, devGiancarloP, dilih, DominickDuh, dude-VIctory-lmao, ExzoTikStyle, hombx, HungrySharkNet, ilovetoscam,
+LarpCeption, LazyRedCat, LeagueRaINi, LFreitag, LooN, mynzjerko, mythical, ntsthay, OZeT, pixzl, quiet_orbit, r3d, reqlay, Sauce, sher1y, SMT, SnakeD, Stygia,
+tikD1337, UnknownSafe, vcrpj3v2, VictorGabb, YourDevil54, Zenka, Zum0DePapaya. What a Steam Controller reports is known from iczero/steam-controller-stuff (MIT) and SDL (zlib).
 
 ## Under other licences
 
@@ -234,6 +36,15 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
 - `crates/leonida-native-pc/src/engine/rain.rs`: Larp-Universal-Rain-Fix by KetcappDev, MIT.
 - `crates/leonida-native-pc/src/engine/view_angle.rs`: written with the fov-wheel mod by ChuangHoward902 (MIT) as a reference; no code of it.
 - `crates/leonida-native-formats` uses `fast-bcpack` by Sergey Aksenov, MIT or Apache-2.0.
+- The map's cursor on wide pictures, after VI-Ultrawide: MIT License, Copyright (c) 2026 PicaroDL.
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files
+  (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge,
+  publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so,
+  subject to the following conditions: The above copyright notice and this permission notice shall be included in all copies or substantial
+  portions of the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
+  THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+  BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+  CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ## What each file said of its origin
 
