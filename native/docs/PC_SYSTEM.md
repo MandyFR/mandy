@@ -298,13 +298,15 @@ said.
 ## Memory stays
 
 `system/stays.rs`. A page that comes from Windows is put in place and cleared when somebody touches it first, and one that goes back is taken from every core that
-knows it.
+knows it. Two stores gave memory back that they wanted again soon:
 
+- The pool of what is streamed kept 256 MiB of what came back. On a PC with more than 20 GiB it keeps 1,536 (`LEONIDA_NATIVE_POOL_KEPT=<MiB>`, 4,096 at the most),
+  and 256 again while little memory is free (an eighth of it, between 2 and 6 GiB). The log's line of the pool has how much was new from Windows and how much went back to it.
 - Our own allocator gives back what was free for 200 ms, but has no thread for it: a thread does it for all of them after some ten thousand blocks it asked for
   itself. In a test with 256 MiB to give back that one call is the long one (`nobody_who_asks_for_memory_gives_back_what_others_had` prints both). Now a thread of
   ours does it, every 30 seconds, every 5 on a PC with 20 GiB or less, every second while little is free (`LEONIDA_NATIVE_OWN_MEMORY_BACK=0`: as it was).
 
-`memory: <n> pages were put in place since the last line` says with the other lines how much there is of it. What it gains in play is not measured yet.
+`memory: <n> pages were put in place since the last line` says with the other lines how much there is of it. What both gain in play is not measured yet.
 
 ## Memory goes back
 

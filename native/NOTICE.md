@@ -2110,7 +2110,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 `crates/leonida-native-pc/src/system/stays.rs`
 
-- After recompdev/tequila (`11402730`, GPL-3.0-or-later), its `large_pages.rs`: that our own allocator gives memory back later on a PC with more than 20 GiB. The thread that does it is ours.
+- After recompdev/tequila (`11402730`, GPL-3.0-or-later), its `large_pages.rs`: that our own allocator gives memory back later on a PC with more than 20 GiB. The thread that does it, and
+  the pool, are ours.
 
 `crates/leonida-native-pc/src/render/before_input.rs`, its tests in `render/pace.rs`, and `limited_elsewhere` and `held_already` in `render/reflex.rs`
 

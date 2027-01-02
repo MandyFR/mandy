@@ -3,24 +3,47 @@
 //! A page that comes from Windows is not there yet: whoever touches it first waits until it is, and is cleared. One that goes back is taken from every core
 //! that knows it. So memory that goes and comes again all the time costs twice, and some of that on threads a frame waits for.
 //!
-//! Our own allocator gave back what was free for 200 ms. It has no thread for that: whoever asked for the ten thousandth block since he last did was the one
-//! who gave back what all threads together had freed, a recording thread as well as any other. Now a thread of ours does it ([`own`]), now and then and at
-//! once where memory is short; for nobody else anything is ever due. `LEONIDA_NATIVE_OWN_MEMORY_BACK=0`: as it was.
+//! Two stores of ours gave back what they had free, and give it back later now:
+//!
+//! * **The pool of what is streamed** ([`super::streamed`]) kept 256 MiB of what came back. Where the PC has much memory it keeps [`MUCH`]
+//!   (`LEONIDA_NATIVE_POOL_KEPT=<MiB>`), while there is enough left.
+//! * **Our own allocator** gave back what was free for 200 ms. It has no thread for that: whoever asked for the ten thousandth block since he last did was the
+//!   one who gave back what all threads together had freed, a recording thread as well as any other. Now a thread of ours does it ([`own`]), now and then and
+//!   at once where memory is short; for nobody else anything is ever due. `LEONIDA_NATIVE_OWN_MEMORY_BACK=0`: as it was.
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
+const MIB: usize = 1 << 20;
 const GIB: u64 = 1 << 30;
 
 /// A PC with more than this has much memory. (One of 16 GiB shares it with a card that is full.)
 const ROOMY: u64 = 20 * GIB;
+/// What the pool keeps, and what it keeps where there is much.
+const LITTLE: usize = 256 * MIB;
+const MUCH: usize = 1536 * MIB;
+/// More than this nobody gets by asking.
+const MOST: usize = 4096 * MIB;
+
+/// What the pool keeps now.
+static POOL: AtomicUsize = AtomicUsize::new(LITTLE);
+
+fn much(asked: Option<&str>, total: u64) -> usize {
+    let by_itself = if total > ROOMY { MUCH } else { LITTLE };
+    asked.and_then(|v| v.trim().parse::<usize>().ok()).map(|mib| mib.saturating_mul(MIB)).filter(|&bytes| bytes <= MOST).unwrap_or(by_itself)
+}
 
 /// Little is left: as [`super::trim`] has it, before Windows begins to take from everybody.
 fn short(total: u64, free: u64) -> bool {
     free < (total / 8).clamp(2 * GIB, 6 * GIB)
+}
+
+/// How many bytes of what came back the pool may keep.
+pub(super) fn pool() -> usize {
+    POOL.load(Relaxed)
 }
 
 /// Between two times our own allocator's free memory goes back.
@@ -31,28 +54,36 @@ fn every(total: u64, short: bool) -> Duration {
 /// How often it went back, for how long in all and at the most (microseconds).
 static BACK: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// From now on a thread does it. `back` gives all back that our own allocator has free: none where it does so by itself. Whether the thread is there
+/// From now on a thread looks after both. `back` gives all back that our own allocator has free: none where it does so by itself. Whether the thread is there
 /// (if not, the allocator has to do it).
 pub(crate) fn own(back: Option<fn()>) -> bool {
+    let asked = std::env::var("LEONIDA_NATIVE_POOL_KEPT").ok();
     let Some((total, _)) = super::trim::memory() else { return false };
-    let Some(back) = back.filter(|_| crate::render::stays_on("LEONIDA_NATIVE_OWN_MEMORY_BACK")) else { return false };
-    let work = move || looks_after(back);
+    let much = much(asked.as_deref(), total);
+    POOL.store(much, Relaxed);
+    let back = back.filter(|_| crate::render::stays_on("LEONIDA_NATIVE_OWN_MEMORY_BACK"));
+    let work = move || looks_after(much, back);
     let there = std::thread::Builder::new().name("pc-gives-back".into()).spawn(work);
     if let Err(e) = &there {
         tracing::warn!("system: no thread gives memory back: {e}");
     }
-    tracing::info!("system: our own free memory goes back every {} s, by a thread of its own", every(total, false).as_secs());
-    there.is_ok()
+    tracing::info!(
+        "system: up to {} MiB of what was streamed stay (LEONIDA_NATIVE_POOL_KEPT); our own free memory goes back {}",
+        much / MIB,
+        if back.is_some() && there.is_ok() { format!("every {} s, by a thread of its own", every(total, false).as_secs()) } else { "after 200 ms, by whoever comes along".into() }
+    );
+    there.is_ok() && back.is_some()
 }
 
-fn looks_after(back: fn()) {
+fn looks_after(much: usize, back: Option<fn()>) {
     const LOOKS: Duration = Duration::from_secs(1);
     let mut last = Instant::now();
     loop {
         std::thread::sleep(LOOKS);
         let Some((total, free)) = super::trim::memory() else { continue };
         let short = short(total, free);
-        if last.elapsed() >= every(total, short) {
+        POOL.store(if short { much.min(LITTLE) } else { much }, Relaxed);
+        if let Some(back) = back.filter(|_| last.elapsed() >= every(total, short)) {
             let began = Instant::now();
             back();
             last = Instant::now();
@@ -85,9 +116,10 @@ pub(crate) fn line() -> String {
     let new = now.wrapping_sub(BEFORE.swap(now, Relaxed));
     let [times, all, longest] = BACK.each_ref().map(|n| n.swap(0, Relaxed));
     format!(
-        "memory: {new} pages were put in place since the last line, {:.0} a second; our own free memory went back {times} times, for \
+        "memory: {new} pages were put in place since the last line, {:.0} a second; the pool may keep {} MiB; our own free memory went back {times} times, for \
          {:.1} ms in all, {:.1} at the most",
         f64::from(new) / gone,
+        pool() / MIB,
         all as f64 / 1000.0,
         longest as f64 / 1000.0
     )
@@ -97,10 +129,10 @@ pub(crate) fn line() -> String {
 mod tests {
     use super::*;
 
-    const MIB: usize = 1 << 20;
-
     #[test]
-    fn it_goes_back_sooner_where_memory_is_short() {
+    fn much_stays_where_there_is_much() {
+        assert_eq!([8, 16, 20, 24, 64].map(|gib| much(None, gib * GIB) / MIB), [256, 256, 256, 1536, 1536]);
+        assert_eq!([Some("0"), Some(" 700 "), Some("4096"), Some("4097"), Some("x"), Some("")].map(|v| much(v, 16 * GIB) / MIB), [0, 700, 4096, 256, 256, 256]);
         assert!(short(16 * GIB, GIB) && !short(16 * GIB, 3 * GIB) && short(64 * GIB, 5 * GIB) && !short(64 * GIB, 7 * GIB));
         assert_eq!([every(16 * GIB, false), every(32 * GIB, false), every(32 * GIB, true)].map(|t| t.as_secs()), [5, 30, 1]);
     }
