@@ -432,6 +432,7 @@ dependencies = [
  "blake3",
  "leonida-native-archive",
  "leonida-native-shader",
+ "mimalloc",
  "zlib-rs",
 ]
 
