@@ -42,6 +42,8 @@ struct Ran {
     /// The engine's list each ran in front of.
     tokens: Vec<usize>,
     wasted: usize,
+    /// Lists that were sent and that the card is not through with, where a test wants to say when it is.
+    at_the_card: Option<Vec<Open>>,
 }
 
 struct AtOnce {
@@ -68,7 +70,7 @@ impl Lists for AtOnce {
             let number = self.next.fetch_add(1, Relaxed);
             self.open.lock().unwrap().insert(number, (a, Instant::now()));
             let list = self.told.clone().unwrap_or_else(|| list.cast().unwrap());
-            let mut open = Open { list, number, name: 0, heap: None, marks: Vec::new(), crumbs: Vec::new(), stood: Default::default() };
+            let mut open = Open { list, number, name: 0, heap: None, bench: None, marks: Vec::new(), crumbs: Vec::new(), stood: Default::default() };
             if let Some(at) = super::super::stood::tests::AS_IF.get() {
                 super::super::stood::tests::as_if_marked(&mut open, at);
             }
@@ -83,7 +85,11 @@ impl Lists for AtOnce {
             self.gpu.execute(&open.list);
         }
         drop(allocator);
-        self.ran.lock().unwrap().tokens.push(token);
+        let mut ran = self.ran.lock().unwrap();
+        ran.tokens.push(token);
+        if let Some(all) = &mut ran.at_the_card {
+            all.push(open);
+        }
     }
     fn waste(&self, open: Open) {
         self.open.lock().unwrap().remove(&open.number);
