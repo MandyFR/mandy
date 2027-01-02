@@ -52,6 +52,7 @@ mod record_room;
 mod reflection_tiles;
 mod requests;
 pub mod shapes;
+mod shorter;
 mod shared_shader;
 mod small;
 mod sooner;
@@ -206,6 +207,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     unsafe { fast_sim::install(base)? };
     // SAFETY: by contract.
     unsafe { sooner::install(base) };
+    // SAFETY: by contract. (Behind `fast_sim`, which does all of one of these functions if it is asked for.)
+    unsafe { shorter::install(base)? };
     // (These two only if they are asked for: `LEONIDA_NATIVE_WEATHER_FIX=1`, `LEONIDA_NATIVE_RAIN_FIX=1` or the setting. Else the usual engine's are there.)
     if own_weather() {
         weather::install(base);
