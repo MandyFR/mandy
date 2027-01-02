@@ -483,7 +483,8 @@ mod tests {
         let table = Box::leak(Box::new([0usize; KINDS]));
         table[KIND] = pool as usize;
         let table = table.as_ptr() as usize;
-        (OWN.store(gives as *const () as usize, Relaxed), TABLE.store(table, Relaxed));
+        OWN.store(gives as *const () as usize, Relaxed);
+        TABLE.store(table, Relaxed);
         let most = || (SEEN[KIND].most.load(Relaxed) >> 32, SEEN[KIND].most.load(Relaxed) as u32);
         let take = |times: u32, now: u32| {
             NOW.store(now, Relaxed);
@@ -519,7 +520,8 @@ mod tests {
         let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let pool = Box::leak(Box::new(theirs(0, 10, 8)));
         let table = Box::leak(Box::new([&raw const *pool as usize; KINDS]));
-        (OWN.store(gives as *const () as usize, Relaxed), TABLE.store(table.as_ptr() as usize, Relaxed));
+        OWN.store(gives as *const () as usize, Relaxed);
+        TABLE.store(table.as_ptr() as usize, Relaxed);
         let mut number = 0;
         let at = &raw mut number;
         // SAFETY: the function above, and a number of ours.
@@ -688,7 +690,8 @@ mod tests {
         for place in 0..3 {
             gives_back(KIND as u32, place);
         }
-        (frame_ends(), frame_ends());
+        frame_ends();
+        frame_ends();
         assert_eq!(now(13), 0);
         SEEN[KIND].most.store(0, Relaxed);
         NOW.store(77, Relaxed);
@@ -699,7 +702,8 @@ mod tests {
         for thing in &things[..3] {
             gives_back(KIND as u32, thing.place as u32);
         }
-        (frame_ends(), frame_ends());
+        frame_ends();
+        frame_ends();
         assert_eq!((now(14), SEEN[KIND].most.load(Relaxed)), (0, 3 << 32 | 77));
     }
 }

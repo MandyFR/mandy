@@ -114,8 +114,7 @@ fn the_usual_engines_fixes_find_their_places_behind_this_engines() {
         assert!(SAID.lock().unwrap().iter().any(|(_, line)| line.contains(LINE)), "{:#?}", SAID.lock().unwrap());
         // (And the small pools of the card's records are looked at, whatever else of this engine's went in before.)
         assert!(!SAID.lock().unwrap().iter().any(|(level, line)| *level <= Level::WARN && line.contains("small records")), "{:#?}", SAID.lock().unwrap());
-        // SAFETY: the bytes of a call in the mapped program.
-        let call = unsafe { ((base + engine::card_records::ASKS.0) as *const [u8; 5]).read() };
+        let call = ((base + engine::card_records::ASKS.0) as *const [u8; 5]).read();
         assert!(call[0] == 0xE8 && call != engine::card_records::ASKS.1, "{call:02x?}: nobody counts there");
         SAID.lock().unwrap().clear();
         let host = leonida_native_usual::Host { end: |_| {}, updates: render::reflex::sees_updates(), weather: leonida_native_usual::Weather::Ours, rays: false, without_rays: || {}, screen_peak: || None, peak_is_chosen: || Some(false) };
