@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
 use leonida_native_shader::emit::validator::Validator;
-use leonida_native_pack::{Card, Far, Made, has_raw, hash, make, make_packed, make_raw, make_woven, of_game, of_game_raw, of_game_woven};
+use leonida_native_pack::{Card, Far, Made, again, has_raw, hash, make, make_packed, make_raw, make_woven, of_game, of_game_raw, of_game_woven};
 
 /// The containers of an earlier port's file: `LNPSHD01`, then each behind its length.
 fn collected(data: &[u8]) -> Result<Vec<&[u8]>, String> {
@@ -104,7 +104,6 @@ fn run() -> Result<(), String> {
     let validators: Vec<Mutex<Validator>> = if check { (0..threads).map(|_| Validator::load(validator().as_deref()).map(Mutex::new)).collect::<Result<_, _>>()? } else { Vec::new() };
     let turn = AtomicUsize::new(0);
     let refused = Mutex::new(Vec::new());
-    std::panic::set_hook(Box::new(|_| {}));
     let began = Instant::now();
     let (out, work) = (std::path::Path::new(to), std::path::PathBuf::from(format!("{to}.work")));
     std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
@@ -147,6 +146,7 @@ fn run() -> Result<(), String> {
     went.missing.iter().for_each(|m| *why.entry(&m.why).or_default() += 1);
     println!("{} not made", went.missing.len());
     why.iter().for_each(|(why, n)| println!("  {n}: {why}"));
+    again::lines(&again::asked_again(), &went.missing).iter().for_each(|line| println!("{line}"));
     let refused = refused.into_inner().unwrap_or_else(|e| e.into_inner());
     if check {
         println!("{} refused by the validator", refused.len());

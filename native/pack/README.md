@@ -147,7 +147,10 @@ them over into `render.more.bin` beside the packs and converts them within secon
    lists behind root views; a pixel program once more with the quad mask. Where `shaders/replace` has the program, our compiled code with the bindings of
    the translation.
 3. Written as `VSH5`; then the joined pairs.
-4. A program that fails is left out, and counted by its reason in what is printed at the end; the rest goes on. Only a fault of the disk ends it.
+4. A program that fails is left out, and counted by its reason in what is printed at the end; the rest goes on. Only a fault of the disk ends it. Where the
+   converter panics at a program and does not say why it refuses it, it is asked once more, and the program is left out only behind a second panic
+   (`again.rs`): the end says how many were made so, and each one's file and line. That is of this turn of the maker; what one that was stopped had made
+   before is not in it.
 
 What is made stays in the step's folder with a row for each program and a digest, so a stopped start goes on behind the last whole program.
 
