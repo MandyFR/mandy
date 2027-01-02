@@ -447,6 +447,9 @@ const FOG_TILES: [u64; 15] = [
 ];
 /// The same for two more, since number 8, which thick mist is made of: two of the sixteen with the height ramps. (The switch is theirs, too.)
 const FOG_RAMPS: [u64; 2] = [0xce30_cb33_0ef3_4306, 0x919b_afe0_17d5_9512];
+/// What makes the maps of the simulated water, two programs, and what looks up its height: since number 8 by the side of the maps' texels instead of the
+/// simulation's cells (`by_hash/moved.rs`, `tests/water_sides.rs`).
+const WATER_SIDES: [u64; 3] = [0x92b4_790e_b4c2_9f6d, 0xd98e_c8f2_1a94_3f44, 0xee15_3b91_8d4e_f2c9];
 /// What sorts the tiles of the screen into the lists of their kinds: ours asks for its threads without a counter since number 8.
 const SCREEN_TILES: u64 = 0xb8f3_f797_9d6b_bc50;
 /// What the tiles of the sun's ray traced shadows cost, balanced by the light there: it goes round its twelve slices and no further since number 8
@@ -472,7 +475,7 @@ const CHANGED: &[(u32, fn(u64) -> bool)] = &[
     // (And ours that says which pixels get a ray of the reflections: ours are put into every new pack as this version has them.)
     // (And on NVIDIA's cards the pixel programs that ask a quad for a texture's level: told from the program, [`read_at_the_quads_level_now`].)
     (7, |h| h == CONCRETE || h == LAMPS || FOG_TILES.contains(&h) || GATHERED.contains(&h) || emit::loads_moved(h)),
-    (8, |h| FOG_RAMPS.contains(&h) || h == SCREEN_TILES || h == TILE_BALANCE || emit::folds_groups(h)),
+    (8, |h| FOG_RAMPS.contains(&h) || WATER_SIDES.contains(&h) || h == SCREEN_TILES || h == TILE_BALANCE || emit::folds_groups(h)),
 ];
 
 /// Whether what changed since number `since` is known: every number behind it is in [`CHANGED`], and it is none of a later version.
@@ -1944,6 +1947,7 @@ mod tests {
         assert!(GATHERED.into_iter().chain([CONCRETE]).all(|h| anew(h, 6) && !anew(h, 7)));
         assert!(FOG_TILES.into_iter().all(|h| anew(h, 6) && !anew(h, 7)) && FOG_RAMPS.into_iter().all(|h| anew(h, 7) && !anew(h, 8)));
         assert!(FOG_TILES.into_iter().chain(FOG_RAMPS).all(|h| ours::has_for(h, true, false) && !ours::has_for(h, false, false)));
+        assert!(WATER_SIDES.into_iter().all(|h| anew(h, 7) && !anew(h, 8)));
         assert!(anew(0x7b2c_3c1d_b229_8f44, 7) && !anew(0x7b2c_3c1d_b229_8f44, 8));
     }
 
