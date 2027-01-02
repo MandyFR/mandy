@@ -516,6 +516,13 @@ pub(crate) fn fractions_plain() -> bool {
     *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_FRACTIONS_PLAIN").ok().as_deref()))
 }
 
+/// `LEONIDA_NATIVE_SHADER_CHANGES_ONCE` (on; `0` off, [`on_by_default`]): with [`layer_gradients`], a read at a coordinate from above takes what that changes by there
+/// without asking the card, reads at one place ask it once, and no change is taken twice (`bitcode/opt/quad_gradients.rs`). In [`crate::SWITCHES`].
+pub(crate) fn changes_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_CHANGES_ONCE").ok().as_deref()))
+}
+
 /// An AMD card programs are made for with the care its driver wants ([`set_radeon`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Radeon {

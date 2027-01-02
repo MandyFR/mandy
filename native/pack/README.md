@@ -315,6 +315,10 @@ its own they are used, and nothing moves. Where it has none they come from the n
 from no such change stays as it is. `LEONIDA_NATIVE_LAYER_GRADIENTS=0` leaves all of them to the card. The programs for every other card are the same byte for
 byte.
 
+Half of these reads are at a coordinate that comes from above as it is. What the block above takes of it, one pixel's less another's, is the number the card has for it where the quad is
+whole: so there is no choice between the two (`LEONIDA_NATIVE_SHADER_CHANGES_ONCE`). Reads at one place in one block choose once, and a value whose changes were taken further up is not
+asked for again, which spares three reads across the quad each time.
+
 Behind a pack of number 6 or before every pixel program that asks a quad for a level is made again, for only the translation says which ones change.
 
 On NVIDIA's cards the renderer has a shorter program of its own in the place of some of the pack's (`leonida-native-pc`, `src/render/shorter/list.rs`), and no mend
