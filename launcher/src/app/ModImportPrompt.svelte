@@ -5,6 +5,7 @@
   import { useStores } from '../lib/state/context'
   import Button from '../lib/ui/Button.svelte'
   import { modal } from '../lib/ui/modal'
+  import ModChanges from './ModChanges.svelte'
 
   /**
    * A mod the player brings from elsewhere: what is in it and where it goes, before anything is written; or why it
@@ -102,14 +103,12 @@
         {[look.version, t('mods.import.from', { file: look.from }), formatBytes(total)].filter(Boolean).join(' · ')}
       </p>
       <p id="mod-import-body" class="warning">{t('mods.import.warning')}</p>
-      <h4 id="mod-import-files">{t('mods.import.files')}</h4>
-      <!-- A long list scrolls: the keyboard has to reach it for that. -->
-      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-      <ul tabindex="0" aria-labelledby="mod-import-files">
-        {#each added as file (file.to)}
-          <li><span class="to">{file.to}</span><span class="size">{formatBytes(file.size)}</span></li>
-        {/each}
-      </ul>
+      <ModChanges
+        added={added.filter((file) => file.change === 'new')}
+        replaced={added.filter((file) => file.change === 'replaced')}
+        kept={[...kept, ...look.stays].map((to) => ({ to }))}
+        removed={look.removed.map((to) => ({ to }))}
+      />
       <p class="where"><span>{t('mods.import.where')}</span> <span class="path">{look.folder}</span></p>
       {#if look.replaces}
         <p>
@@ -118,7 +117,6 @@
             : t('mods.import.replaces')}
         </p>
       {/if}
-      {#if kept.length > 0}<p>{t('mods.import.keeps', { files: kept.join(', ') })}</p>{/if}
       {#if look.left.length > 0}<p class="left">{t('mods.import.left', { files: look.left.join(', ') })}</p>{/if}
       {#if look.listed}<p>{t('mods.import.listed', { name: look.listed.name })}</p>{/if}
       {#if state.kind === 'importing'}
@@ -186,40 +184,6 @@
     padding-left: 10px;
     border-left: 2px solid var(--warn);
     color: var(--fg);
-  }
-  h4 {
-    margin: 12px 0 4px;
-    font-size: var(--fs-hint);
-    font-weight: var(--fw-semi);
-    color: var(--mute);
-  }
-  ul {
-    max-height: 132px;
-    margin: 0;
-    padding: 0 10px;
-    overflow-y: auto;
-    border-radius: var(--r-callout);
-    background: var(--ui-field);
-  }
-  li {
-    display: flex;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 5px 0;
-    list-style: none;
-    font-size: var(--fs-hint);
-  }
-  li + li {
-    border-top: 1px solid var(--row-line);
-  }
-  .to {
-    min-width: 0;
-    overflow-wrap: anywhere;
-  }
-  .size {
-    flex: none;
-    color: var(--mute);
-    font-variant-numeric: tabular-nums;
   }
   .where {
     margin-top: 8px;

@@ -131,6 +131,8 @@ export function quickSummary(config: Config, values: Values): string {
   }
 
   const engine = config.launch.engine === 'native' ? [t('play.summary.native')] : []
+  // First: the player who turned the mods off for a try must not wonder later where they went.
+  if (config.launch.withoutMods) engine.unshift(t('play.summary.no_mods'))
   const parts = [...engine, preset, resolutionLabel(config.launch.resolution), scaling]
   const generation = values.frame_generation ?? 'default'
   if (generation !== 'default' && generation !== 'off') parts.push(`FG ${generation.replace(/x$/i, '×')}`)
