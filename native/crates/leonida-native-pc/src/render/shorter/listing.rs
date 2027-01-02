@@ -4,7 +4,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 /// A file for a moment.
-fn scratch(end: &str) -> std::path::PathBuf {
+pub(super) fn scratch(end: &str) -> std::path::PathBuf {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     std::env::temp_dir().join(format!("leonida-listing-{}-{}.{end}", std::process::id(), NEXT.fetch_add(1, Relaxed)))
 }

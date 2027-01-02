@@ -20,6 +20,7 @@
 //! dispatch x y z        groups; `target w h` for a pixel program; `again n`: how often in a row for the time
 //! pixel hash            a mesh program: the pixel program behind it (`alike/mesh.rs`)
 //! front surface         a pixel program is handed what the game's surfaces are (`shaders/alike.hlsl`), not only where it stands
+//! front own             the same with the very values the program takes, whichever they are (`front.rs`, which says what `hand <name><number> ...` may be)
 //! first n               the first group in x, of a dispatch the renderer has cut in two
 //! root slot word value  a word of the title's root constants
 //! size what n | w h d   words of a buffer, or texels (and `mips what n`)
@@ -104,6 +105,9 @@ struct Recipe {
     dispatch: [u32; 3],
     target: [u32; 3],
     surface: bool,
+    /// The first stage is made for the program, and what its values are.
+    own: bool,
+    hands: Vec<Vec<String>>,
     /// The pixel program behind a mesh program.
     pixel: Option<u64>,
     again: u32,
@@ -119,7 +123,7 @@ struct Recipe {
     lines: Vec<Vec<String>>,
 }
 
-fn number(s: &str) -> u32 {
+pub(super) fn number(s: &str) -> u32 {
     let (minus, digits) = s.strip_prefix('-').map_or((false, s), |d| (true, d));
     if let Some(hex) = digits.strip_prefix("0x") {
         return u32::from_str_radix(hex, 16).unwrap_or_else(|_| panic!("{s}"));
@@ -130,7 +134,7 @@ fn number(s: &str) -> u32 {
     }
 }
 
-fn real_number(s: &str) -> f32 {
+pub(super) fn real_number(s: &str) -> f32 {
     s.parse().unwrap_or_else(|_| panic!("{s} is no number"))
 }
 
@@ -154,7 +158,8 @@ impl Recipe {
                 Some("dispatch") => r.dispatch = [n(1), n(2), n(3)],
                 Some("target") => r.target = [n(1), n(2), 1],
                 Some("pixel") => r.pixel = Some(u64::from_str_radix(&words[1], 16).unwrap()),
-                Some("front") => r.surface = words[1] == "surface",
+                Some("front") => (r.surface, r.own) = (words[1] == "surface", words[1] == "own"),
+                Some("hand") => r.hands.push(words),
                 Some("root") => drop(r.root.insert((n(1) as u8, n(2)), n(3))),
                 Some(_) => r.lines.push(words),
             }
@@ -657,6 +662,12 @@ impl<'a> Stand<'a> {
     fn pipeline(&self, code: &[u8]) -> ID3D12PipelineState {
         let bytes = |code: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() };
         let root = ManuallyDrop::new(Some(self.signature.clone()));
+        let front = match (self.recipe.own, self.recipe.surface) {
+            _ if self.targets.is_empty() => Vec::new(),
+            (true, _) => front::before(code, &self.recipe.hands),
+            (_, true) => SURFACE.to_vec(),
+            _ => CORNER.to_vec(),
+        };
         // SAFETY: descriptions that outlive the calls.
         let made = unsafe {
             if self.targets.is_empty() {
@@ -664,7 +675,7 @@ impl<'a> Stand<'a> {
             } else {
                 let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(&root),
-                    VS: bytes(if self.recipe.surface { SURFACE } else { CORNER }),
+                    VS: bytes(&front),
                     PS: bytes(code),
                     SampleMask: u32::MAX,
                     RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, ..Default::default() },
