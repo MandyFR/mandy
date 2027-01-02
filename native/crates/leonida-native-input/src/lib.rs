@@ -323,6 +323,11 @@ pub unsafe fn mods_are_in(base: usize) {
     unsafe { library::look_for_controls(base) };
 }
 
+/// To call before [`install`], and before anything asks what the keyboard does: the mod in `file`, which is loaded later, has keyboard and mouse.
+pub fn controls_come_with(file: &std::path::Path) {
+    library::controls_come_with(file);
+}
+
 /// The console's controller library, by the name the program has for it.
 const LIBRARY: &str = "gameinput.dll";
 

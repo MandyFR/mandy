@@ -505,11 +505,12 @@ disk. "All as it was in the beginning" keeps what was there as `bindings.ini.old
 
 ### External controls
 
-A mod that brings its own keyboard and mouse is found by itself while the mods are loaded. `LEONIDA_NATIVE_CONTROLS=external`, set before the start, is for
-one that is not: a mod that comes later, or a program beside the game. It wins over `LEONIDA_NATIVE_MNK` and over the choice in F1, which still shows the kept
-one. Mandy's own controls, the keys as a pad, raw mouse input, the mouse's camera and the key pictures stay off then, and Frame Warp has no
-turning of the camera to go by. The engine's keyboard, F1 and the other panels, and controllers stay as they are; if F1 keeps controllers off, choose
-Auto there first.
+A mod that brings its own keyboard and mouse is found by itself: JF PC Native Controls by its file, before Mandy's own controls are put in place (not with
+its `PhoneOnly = 1`, which leaves keyboard and mouse to Mandy), another one only if it has the camera's turning and the input's update in the game's code
+before this engine is put in. Mods are loaded after that. `LEONIDA_NATIVE_CONTROLS=external`, set before the start, is for one that is not: a mod that
+comes later, or a program beside the game. It wins over `LEONIDA_NATIVE_MNK` and over the choice in F1, which still shows the kept one. Mandy's own
+controls, the keys as a pad, raw mouse input, the mouse's camera and the key pictures stay off then, and Frame Warp has no turning of the camera to go by.
+The engine's keyboard, F1 and the other panels, and controllers stay as they are; if F1 keeps controllers off, choose Auto there first.
 
 It loads nothing. If nobody has the keyboard and the mouse then, take the variable away and start again. The log says `input: external keyboard and
 mouse`.

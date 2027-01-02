@@ -301,6 +301,12 @@ pub(crate) unsafe fn look_for_controls(base: usize) {
     }
 }
 
+/// The same, known by the mod's file before it is loaded.
+pub(crate) fn controls_come_with(file: &std::path::Path) {
+    CONTROLS.store(true, Relaxed);
+    tracing::info!("input: {} brings its own keyboard and mouse: Mandy's own controls stay off, and the button pictures are the mod's", file.display());
+}
+
 /// Whether the keyboard, the mouse and the button pictures are a mod's.
 pub(crate) fn controls_are_a_mods() -> bool {
     CONTROLS.load(Relaxed) || somebody_elses()
