@@ -1360,6 +1360,18 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
   nobody was seen to write yet (nobody can tell), those of a structure nobody built (they get the empty one above and do no harm), and those of one that was built and given back. It
   knows the order the lists were given in, not what the card did; and where another structure of geometry begins at the address of one that was given back, it
   takes a name for the new one's. A structure of instances that is left out in the end, for want of room, has its instances counted all the same.
+* **What the sun's rays trace is in the log** (`suns_rays.rs`). Several Radeon cards were lost with one of the three programs of the sun's ray-traced shadows (`7ec122fc9eedf367`, `693d1d787d4a22eb`,
+  `ffd9788ba9fec033`) as the last work begun, and no log said what it went through. The first dispatch of each has a line now ("the sun's rays for the first time"): by which place of which table, and for each
+  structure how many instances it has, in which frame it was built and how long before. So these three names stand in the log of every player with rays, lost card or not. As a card is lost the log has a line more for each of them ("what the sun's rays were given before the card was lost"), with what it
+  was given in the last four frames (eight dispatches at the most), for the card is up to three frames behind what is recorded: each with its list's number in the log, what was in a list the card had begun
+  and not finished first, then the newest. (Less than 8,000 letters: the launcher takes the middle out of a line with more than 24,000.) And of each structure: the bytes it has and those the driver asked for; whether a wait stands behind its build;
+  whether the list with the build went to the card before the one with the dispatch, with it, behind it or not at all; in which frame it was built anew, and whether that went behind the rays or in front of them; and in
+  which its own memory was built over, given back or dealt out since. "The first there": our book knew no whole structure at that address before. Every game has it where one is built for the first time, and
+  it is no finding. Only if the build had also gone behind the dispatch would the rays have had what was left in that memory. Built anew in front of the rays is no finding by itself either:
+  lists are recorded beside each other and run in the engine's order, and in two played games programs were given the structure of the frame before in every stretch of 300 frames. The rays went through the
+  newer one then, and the wait, the bytes and the instances told here are the older one's.
+  No instance is read for it, nobody waits, and nothing comes back from the card. It says what the programs were given, in the order of recording: the card may be some frames behind, and may
+  have found that there is nothing to do. Why a card was lost it does not say.
 * **Addresses as numbers.** The 13 programs that trace also read their structure's address (they compare it to tell what a hit is in). The word
   comes out of the same view (`Source::Address`).
 

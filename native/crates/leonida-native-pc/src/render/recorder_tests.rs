@@ -77,6 +77,7 @@ impl Lists for AtOnce {
     }
     fn send(&self, open: Open, token: usize) {
         let allocator = self.open.lock().unwrap().remove(&open.number);
+        super::super::suns_rays::suns().went(0, [open.number]);
         if self.told.is_none() {
             listing::ran(open.name, 0);
             self.gpu.execute(&open.list);

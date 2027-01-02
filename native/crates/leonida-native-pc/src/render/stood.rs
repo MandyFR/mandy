@@ -379,6 +379,13 @@ impl Marks {
         any.then(|| ours + sent.iter().enumerate().filter(|(i, s)| s.as_ref().is_some_and(|s| is_begun(*i, s.number))).count())
     }
 
+    /// See [`unfinished`].
+    fn unfinished(&self) -> Vec<u32> {
+        let Some(sent) = soon(&self.sent) else { return Vec::new() };
+        let numbers = sent.iter().enumerate().filter_map(|(i, s)| Some((i, s.as_ref()?.number)));
+        numbers.filter(|&(i, number)| self.word(i, BEGUN) == number && self.word(i, ENDED) != number).map(|(_, number)| number).collect()
+    }
+
     /// Every program at which the card may have been in the lists it had begun and not finished, once each, in the order the list came to it: how often it did, and whether no
     /// list before had it. Not those before the last wait, for they are done. (A line for each list: the launcher takes the middle out of one with more than 24,000 letters.)
     ///
@@ -812,6 +819,16 @@ pub(super) fn begun() -> Option<usize> {
     MARKS.get()?.as_ref()?.begun()
 }
 
+/// The numbers in the log of the recorders' lists the card has begun and not finished. None: it has begun none, there are no marks, or another thread has our notes of them.
+pub(super) fn unfinished() -> Vec<u32> {
+    MARKS.get().and_then(Option::as_ref).map_or_else(Vec::new, Marks::unfinished)
+}
+
+/// The number `open` has in the log; 0: it has no marks.
+pub(super) fn list_number(open: &Open) -> u32 {
+    if open.stood.at == 0 { 0 } else { open.stood.number }
+}
+
 /// How many lists without programs of the game's went to a queue without marks since the start.
 pub(super) fn bare() -> u32 {
     MARKS.get().and_then(Option::as_ref).map_or(0, |marks| marks.bare.iter().map(|n| n.load(Relaxed)).sum())
@@ -1107,6 +1124,7 @@ pub(crate) mod tests {
         let told = marks.told();
         assert!(told.starts_with("; of the lists it had, the card had finished 1, begun and not finished 1, and not begun 1; list "), "{told}");
         assert_eq!(marks.begun(), Some(1));
+        assert_eq!((marks.unfinished(), list_number(&all[1].1)), (vec![all[1].1.stood.number], all[1].1.stood.number));
         // The same of a card that is still there, in a game that stands still. A thread that stands with our notes in its hands keeps them: the report says
         // so, and does not stand there too.
         assert_eq!(marks.told(), told);
@@ -1115,6 +1133,7 @@ pub(crate) mod tests {
         let lists = held(&marks.sent);
         assert_eq!(elsewhere(), not_said);
         assert_eq!(std::thread::scope(|s| s.spawn(|| marks.begun()).join().unwrap()), None, "it is not known then");
+        assert_eq!(std::thread::scope(|s| s.spawn(|| marks.unfinished()).join().unwrap()), []);
         drop(lists);
         let programs = held(&KNOWN);
         assert_eq!(elsewhere(), not_said);
@@ -1135,7 +1154,7 @@ pub(crate) mod tests {
         marks.sent(l);
         // SAFETY: as above.
         unsafe { l.list.Close() }.unwrap();
-        assert_eq!(marks.begun(), Some(0), "one is finished, two were not begun");
+        assert_eq!((marks.begun(), marks.unfinished()), (Some(0), vec![]), "one is finished, two were not begun");
         // In none of them: that alone does not say that it waits in front of one.
         let in_none = "; of the lists it had, the card had finished 1, begun and not finished 0, and not begun 2: it is in none of them. Those not begun may \
                        wait behind something, or no queue was given them yet; or the card is at work of another kind, told of behind this, or at some that has no marks at all";
