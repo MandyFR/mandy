@@ -1934,3 +1934,10 @@ fn a_structure_without_a_size_is_none() {
     assert_eq!(super::of_geometry([1, 0, 0]), [super::ALIGN; 3]);
     assert_eq!(super::of_geometry([super::ALIGN + 1, 1, 0]), [2 * super::ALIGN, super::ALIGN, super::ALIGN]);
 }
+
+/// On NVIDIA's cards under Wine, unless it is turned off; nowhere else, whatever is asked.
+#[test]
+fn what_moves_keeps_its_full_size_on_nvidias_cards_under_wine_alone() {
+    let on: Vec<_> = (0..8).filter(|n| keeps_whole(n & 1 != 0, n & 2 != 0, n & 4 != 0)).collect();
+    assert_eq!(on, [7]);
+}

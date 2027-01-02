@@ -1361,6 +1361,45 @@ fn an_update_finds_its_triangles_as_they_were_unpacked() {
     assert_eq!(both[0], both[1]);
 }
 
+/// What moves keeps its full size where that is wanted: the engine is told it, the copy is whole, and rays hit the same in it, also once it was brought up to
+/// date. One that does not move is made smaller all the same.
+#[test]
+fn what_moves_keeps_its_full_size_where_that_is_wanted() {
+    let run = |whole: bool| {
+        let mut s = Scene::new()?;
+        s.d.r.rays.whole.store(whole, Relaxed);
+        let (moves, stands) = (HIGH + 0x100, HIGH + 0x200);
+        let write = |s: &Scene, at, z| s.d.write(at, &corners(0.0, z).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+        write(&s, moves, 3.0);
+        write(&s, stands, 4.0);
+        let of = |s: &mut Scene, n: u64, flags, at| {
+            let one = s.geometry([0, 6], [0, 3], 0, 0, at, 12);
+            let size = s.size_object(SIZES + 8 * n);
+            s.record(flags, &[one], size)
+        };
+        let (a, b) = (of(&mut s, 0, ALLOW_UPDATE | ALLOW_COMPACTION | 4, moves), of(&mut s, 1, ALLOW_COMPACTION | 4, stands));
+        // SAFETY: records of the test's, all through.
+        unsafe { s.d.rec.build(&[a.0, b.0], &[a.1, b.1], &[0; 2]) };
+        let told = s.d.memory(SIZES, 4);
+        let full = s.d.r.rays.at(a.1).expect("its memory").0;
+        assert_eq!((u64::from(told[0]) == full, told[1], told[3]), (whole, 0, 0), "{told:?} of {full}");
+        assert!(told[2] > 0 && u64::from(told[2]) < s.d.r.rays.at(b.1).expect("its memory").0, "{told:?}");
+        let small = [told[0], told[2]].map(|bytes| s.d.r.rays.take(bytes.into()).expect("memory for a smaller one"));
+        unsafe { s.d.rec.make_small(&[a.1, b.1], &small) };
+        s.top(&[(0.0, 1, small[0]), (2.0, 2, small[1])]);
+        let mut seen = s.hits();
+        write(&s, moves, 7.0);
+        unsafe { s.d.rec.build(&[a.0], &[small[0]], &[1]) };
+        s.top(&[(0.0, 3, small[0]), (2.0, 4, small[1])]);
+        seen.extend(s.hits());
+        assert_eq!((seen[0], seen[1]), (hit(10000, 3.0, 1, 0.0), hit(20000, 4.0, 1, 0.0)));
+        assert_eq!(s.d.r.rays.line().contains("2 made smaller (1 of them kept their full size); "), whole);
+        s.d.quiet();
+        Some(seen)
+    };
+    assert_eq!(run(true), run(false));
+}
+
 /// The builds a list was told of since the last time, and for each of them where from, with which notes and flags.
 fn builds(all: &std::sync::Mutex<Vec<String>>) -> (Vec<String>, Vec<[u64; 4]>) {
     let said = std::mem::take(&mut *all.lock().unwrap());

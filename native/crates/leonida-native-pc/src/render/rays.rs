@@ -595,6 +595,8 @@ pub(crate) struct Counts {
     /// Calls that asked for structures of geometry and of instances at once.
     pub(super) both_kinds: AtomicU64,
     pub(super) made_small: AtomicU64,
+    /// Those of them that were copied whole ([`Rays::stays_whole`]).
+    pub(super) whole: AtomicU64,
     pub(super) unpacked: AtomicU64,
     /// Those an update found as they were unpacked before ([`Stands`]).
     pub(super) stood: AtomicU64,
@@ -706,6 +708,8 @@ pub(crate) struct Rays {
     on: bool,
     /// Flags a structure is not brought up to date with, though it was built with them.
     not_again: u32,
+    /// See [`Self::stays_whole`].
+    pub(super) whole: AtomicBool,
     /// One of AMD's cards: see [`Self::may_be_updated`] and [`Self::at_once`].
     radeon: Option<Radeon>,
     /// See [`Self::waits`] and [`Self::unnamed`].
@@ -1013,6 +1017,7 @@ impl Rays {
             on: tier >= D3D12_RAYTRACING_TIER_1_1.0 && super::light::rays(),
             builds,
             not_again: if of_nvidia(device) { ALLOW_COMPACTION } else { 0 },
+            whole: AtomicBool::new(keeps_whole(of_nvidia(device), crate::panels::on_wine(), super::stays_on("LEONIDA_NATIVE_RAYS_WHOLE"))),
             radeon,
             waits: AtomicBool::new(asked("LEONIDA_NATIVE_RENDER_RAYS_WAIT", radeon.is_some() || super::card::intels())),
             unnamed: asked("LEONIDA_NATIVE_RENDER_RAYS_UNNAMED", radeon == Some(Radeon::Rdna2)),
@@ -1070,6 +1075,14 @@ impl Rays {
     /// beside them either. (an earlier port's, too.)
     pub(super) fn at_once(&self) -> Option<usize> {
         (self.radeon == Some(Radeon::Rdna2)).then_some(4)
+    }
+
+    /// Whether a structure built with `flags` keeps its full size where the engine wants a smaller copy. The engine has that made of what moves, and
+    /// brings the copy up to date where it lies. NVIDIA's driver for Linux can lose the card over such updates: a player counted 8 crashes in 8 games,
+    /// and none in 5 with whole copies. The size the engine is told and the kind of copy go by this, both. (origin: NOTICE.md)
+    pub(super) fn stays_whole(&self, flags: u32) -> bool {
+        const BOTH: u32 = ALLOW_UPDATE | ALLOW_COMPACTION;
+        flags & BOTH == BOTH && self.whole.load(Relaxed)
     }
 
     /// The flags a structure built with `flags` is brought up to date with.
@@ -1685,7 +1698,7 @@ impl Rays {
         let stretch: u64 = self.dealt.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|s| s.1).sum();
         let ((taken, memory), (kept, pool)) = (self.structures.bytes(), self.pool.bytes());
         format!(
-            "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} calls for both kinds at once, {} made smaller; {} buffers unpacked and {} as they were, \
+            "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} calls for both kinds at once, {} made smaller{}; {} buffers unpacked and {} as they were, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, the last ends at {} MiB, triangles beside them {} of {} MiB, the last end at {} MiB; \
              {} sizes asked, {} taken, {} given back, {} without memory; geometries with nothing to build: {} by their records, {} for want of corners, beside full ones in {} structures; {} times one was named before it was built, {} times none was named; \
              of files {} given back that were no more, {} named that were another's; \
@@ -1700,6 +1713,7 @@ impl Rays {
             n(&c.instances),
             n(&c.both_kinds),
             n(&c.made_small),
+            if n(&c.whole) == 0 { String::new() } else { format!(" ({} of them kept their full size)", n(&c.whole)) },
             n(&c.unpacked),
             n(&c.stood),
             n(&c.triangles),
@@ -1789,6 +1803,11 @@ fn apart(mut make: impl FnMut() -> Result<Field, String>) -> Result<(Field, Opti
         }
         others.push(field);
     }
+}
+
+/// Whether structures that are brought up to date keep their full size, for a card of `nvidia`'s and a game `on_wine` ([`Rays::stays_whole`]).
+fn keeps_whole(nvidia: bool, on_wine: bool, asked: bool) -> bool {
+    nvidia && on_wine && asked
 }
 
 /// Whether the card is one of NVIDIA's. (Its driver may stop for good where a structure that can be made smaller is brought up to date as one.)

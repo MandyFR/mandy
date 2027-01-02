@@ -88,8 +88,8 @@ struct Build {
     notes: u64,
     /// The bytes it has, and those the driver asked for.
     bytes: [u64; 2],
-    /// Where on the bench its smaller size goes, and the engine's buffer for that.
-    size: Option<(u64, usize)>,
+    /// What is said of its smaller size, and the engine's buffer for that.
+    size: Option<(Size, usize)>,
     /// Of geometry and built from nothing: whether nothing was built there since its memory was dealt out ([`unbuilt::builds`]).
     first: Option<bool>,
 }
@@ -179,7 +179,11 @@ impl Recorder {
                 }
                 debug_assert!(room != 0);
                 self.step(Does::Smaller, [0; 2]);
-                list.CopyRaytracingAccelerationStructure(to, from, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
+                // (Told the full size the engine makes that much room. Were it ever less, a whole copy would write past it.)
+                let whole = r.rays.stays_whole(source.flags) && r.rays.at(from).is_some_and(|(full, _)| full <= room);
+                let mode = if whole { D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE } else { D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT };
+                list.CopyRaytracingAccelerationStructure(to, from, mode);
+                r.rays.counts.whole.fetch_add(whole.into(), Relaxed);
                 r.rays.made_small(from, to, &mut says);
                 if let Some(open) = &self.open {
                     unbuilt::builds(open.number, to, there.is_none_or(|b| b.top));
@@ -590,7 +594,8 @@ impl Recorder {
         }
         build.notes = self.bench(notes);
         if job.size_to != 0 {
-            build.size = Some((self.bench(8), job.size_to));
+            let size = if all.stays_whole(job.of.wanted()) { Size::Whole(room) } else { Size::Asked(self.bench(8)) };
+            build.size = Some((size, job.size_to));
         }
         batch.builds.push(build);
         if let (true, Some(open)) = (top, &self.open) {
@@ -793,9 +798,12 @@ impl Recorder {
                     SourceAccelerationStructureData: if b.again { b.to } else { 0 },
                     ScratchAccelerationStructureData: b.notes,
                 };
-                let size = b.size.map(|(at, _)| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                    DestBuffer: at,
-                    InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                let size = b.size.and_then(|(size, _)| match size {
+                    Size::Asked(at) => Some(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                        DestBuffer: at,
+                        InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                    }),
+                    Size::Whole(_) => None,
                 });
                 let does = if b.of.kind == TOP { Does::OfInstances } else if b.again { Does::Updates } else { Does::Builds };
                 self.step(does, [count.into(), b.triangles.into()]);
@@ -822,7 +830,7 @@ impl Recorder {
             }
             // The engine's processor reads the sizes some frames from now. Until then they say nothing.
             let mut copied = false;
-            for (at, object) in batch.builds.iter().filter_map(|b| b.size) {
+            for (size, object) in batch.builds.iter().filter_map(|b| b.size) {
                 let address = r.space.title_address(self.arguments_in(object, 0));
                 self.reach("a ray structure's size", address, 8);
                 r.space.card_writes(address, 8);
@@ -836,7 +844,16 @@ impl Recorder {
                 if let Some(open) = &mut self.open {
                     stood::step(open, Does::Sizes, [0; 2]);
                 }
-                list.CopyBufferRegion(buffer, to, &bench.buffer, at - bench.va, 8);
+                match size {
+                    Size::Asked(at) => list.CopyBufferRegion(buffer, to, &bench.buffer, at - bench.va, 8),
+                    // (By the list too: what was in the engine's buffer before comes first, as with the card's answer.)
+                    Size::Whole(bytes) => {
+                        let at = buffer.GetGPUVirtualAddress() + to;
+                        for (at, value) in [(at, bytes as u32), (at + 4, (bytes >> 32) as u32)] {
+                            list.WriteBufferImmediate(1, &D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at, Value: value }, None);
+                        }
+                    }
+                }
                 copied = true;
                 if let Err(why) = self.grows(&mut list, COPY) {
                     return r.why(&why);
@@ -849,6 +866,15 @@ impl Recorder {
         self.tracker.memory();
         self.worked = true;
     }
+}
+
+/// The size the engine is told for a smaller copy of a structure.
+#[derive(Clone, Copy)]
+enum Size {
+    /// The card's answer, at this place of the bench.
+    Asked(u64),
+    /// Its full one, so many bytes ([`rays::Rays::stays_whole`]).
+    Whole(u64),
 }
 
 impl Renderer {

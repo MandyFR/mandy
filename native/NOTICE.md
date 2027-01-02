@@ -2210,6 +2210,10 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
   goes wrong in the three places, and the bytes that put it right. Ours, `half_done.rs` and `node_step.rs` (both engines): that all places of one are changed or none, and the tests, two of
   which run the title's own function from the player's copy both ways.
 
+- From recompdev's Tequila (`86bb1923`, BadmanMassive, GPL-3.0-or-later), after dekrom and lysergia25 of larpcity/larp: on NVIDIA's cards under Wine the ray structures of what moves keep
+  their full size, in what the engine is told and in the copy. The count of crashes in `rays.rs` is dekrom's (RTX 4070, 620.85.02). Ours: the full size is written by the list
+  itself.
+
 `pack/crates/leonida-native-shader/src/emit/bitcode/opt/sides.rs` (what two sides of a branch do alike is done once)
 
 - After [EngineHook](https://git.gtahub.st/system/EngineHook-archive) 3.2 (`9c2af4a`, `dfd0ad8`, GPL-3.0-or-later), by the EngineHook authors: the idea and its limits, from
