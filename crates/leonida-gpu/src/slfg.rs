@@ -191,6 +191,10 @@ static SWAP_CHAIN_PROXIED: AtomicBool = AtomicBool::new(false);
 /// Streamline ran and showed no generated frame: leonida's own path has
 /// frame generation for the rest of the run ([`gives_up`]).
 static GAVE_UP: AtomicBool = AtomicBool::new(false);
+/// It gave up in this run ([`GAVE_UP`]).
+pub(crate) fn failed() -> bool {
+    GAVE_UP.load(Acquire)
+}
 /// The most frames Streamline generates to each of the title's on this card,
 /// as it takes them (0: not known yet).
 static MOST: AtomicU32 = AtomicU32::new(0);

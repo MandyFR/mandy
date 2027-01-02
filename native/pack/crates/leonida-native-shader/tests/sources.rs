@@ -70,6 +70,7 @@ const AUX: &[&str] = &[
     "emit/cards_tests.rs",
     "emit/fastfp_tests.rs",
     "emit/packed_tests.rs",
+    "emit/lower/switched_tests.rs",
     "emit/host.rs",
     "emit/rect.rs",
     "emit/validator.rs",

@@ -1,4 +1,9 @@
-// The foliage of props with bones in the shadow maps: 9b330a4c15bc3e97 and, FLUTTERS, ff2afa5e9a460ff0, whose leaves flutter.
+// The foliage of props in the shadow maps:
+//   55157e536826fe12   props that stand still
+//   93b71ecaee341239   FLUTTERS: their leaves flutter, too
+//   9b330a4c15bc3e97   SKINNED: props with bones
+//   ff2afa5e9a460ff0   both
+//   910b4be059bfb28f   both, seen from a LAMP: it hands on places relative to that
 //
 // MESH_VIEW: where the view of the mesh's own numbers stands in its table. The others follow it.
 cbuffer CB0 : register(b0, space0) { uint4 root[5]; };
@@ -19,15 +24,24 @@ Texture3D<float4> fineFlow : register(t9, space2);
 Texture2D<float4> swellMap : register(t10, space2);
 Texture3D<float4> wideFlow : register(t11, space2);
 
+#ifdef LAMP
+static const uint BONES = 20u, KINDS = 100u, DETAILS = 200u, TIMES = 220u, TILES = 296u, LISTS = 344u, PATCHES = 356u, GROUND = 588u;
+#else
 static const uint BONES = 8u, KINDS = 60u, DETAILS = 128u, TIMES = 144u, TILES = 192u, LISTS = 232u, PATCHES = 236u, GROUND = 376u;
+#endif
 // These hand on so little that a card holds no fewer groups for what sixteen things share.
 #define FEW 16u
 #include "foliage_mesh.hlsli"
 
 struct Output {
     precise float4 pos : SV_Position;
+#ifdef LAMP
+    float3 t0 : TEXCOORD0;
+    float2 t1 : TEXCOORD1;
+#else
     float2 t0 : TEXCOORD0;
     float4 color : COLOR0;
+#endif
 };
 
 [numthreads(128, 1, 1)]
@@ -50,7 +64,13 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID,
 #ifdef SKINNED
     const uint skinView = descriptors.Load(meshTable + 4u), setView = t16.x, maskView = t16.z;
     views.list = t16.y;
+#ifdef LAMP
+    const uint2 seen = descriptors.Load2(meshTable + 44u);
+    const uint lampView = seen.x;
+    views.camera = seen.y;
+#else
     views.camera = descriptors.Load(meshTable + MESH_VIEW + 32u);
+#endif
 #else
     const uint maskView = t16.y;
     views.list = t16.x;
@@ -66,7 +86,13 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID,
     const Part part = partOf(tid, group.x, draw, sceneTable, meshletView);
     const uint index = part.index;
     uint kind;
+#ifdef LAMP
+    ByteAddressBuffer lamp = ResourceDescriptorHeap[buf(lampView).slot];
+    const uint lampBase = cbv(lampView).base;
+    const bool blows = blowsOn(views.mesh, sceneTable, kind) & !(lamp.Load<float>(lampBase + 420u) < 0.0f);
+#else
     const bool blows = blowsOn(views.mesh, sceneTable, kind);
+#endif
     const uint2 counts = part.single ? part.counts : countsOf(part, draw, sceneTable, meshletView);
     // The vertex is read at once by every lane, whether there is wind or not.
 #ifdef FLUTTERS
@@ -93,7 +119,10 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID,
     Output vertex = (Output)0;
     // What the pack's program leaves in the vertices and triangles no piece has.
     uint leftover;
-#if defined(SKINNED) && defined(FLUTTERS)
+#if defined(LAMP)
+    vertex.t1 = asfloat(uint2(part.primitiveSlot, part.vertexStart));
+    leftover = part.unused;
+#elif defined(SKINNED) && defined(FLUTTERS)
     vertex.t0 = asfloat(uint2(part.primitiveSlot, part.vertexStart));
     vertex.color.xy = asfloat(uint2(part.unused, part.triangles));
     leftover = part.piece.instance;
@@ -120,7 +149,9 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID,
             Directions d = directionsOf(vertexData.Load(streamAddress(streams.z, index)));
 #ifdef SKINNED
             d.normal = rotatedBy(pose.now, d.normal);
+#ifndef LAMP   // (the title leaves it as it is there)
             d.tangent = rotatedBy(pose.now, d.tangent);
+#endif
 #endif
             moved = flutterOf(moved, colour.y, colour.z, d.tangent, bitangentOf(d), d.normal, wind, constantsView, sceneTable);
         }
@@ -134,18 +165,33 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID,
         float3 world = mad(now.z, at.z.xyz, mad(now.y, at.y.xyz, now.x * at.x.xyz)) + at.at;
         ByteAddressBuffer masks = ResourceDescriptorHeap[buf(maskView).slot];
         const uint hidden = masks.Load((((65535u & id) >> 5u) << 2u) + buf(maskView).base) & (1u << (id & 31u));
+#ifdef LAMP
+        // From the camera's cell to the lamp's place.
+        const float3 stands = lamp.Load<float3>(lampBase + 400u);
+        const float2 turns = trunc(0.03125f * stands.xy);
+        world = float3(mad(-32.0f, turns - cellOf(eye.w), mad(32.0f, turns, (eye.xy + world.xy) - stands.xy)), world.z - (stands.z - eye.z));
+        const float4 c0 = lamp.Load<float4>(lampBase + 464u), c1 = lamp.Load<float4>(lampBase + 480u);
+        const float4 c2 = lamp.Load<float4>(lampBase + 496u), c3 = lamp.Load<float4>(lampBase + 512u);
+#else
         const float4 c0 = camera.Load<float4>(cameraBase + 352u), c1 = camera.Load<float4>(cameraBase + 368u);
         const float4 c2 = camera.Load<float4>(cameraBase + 384u), c3 = camera.Load<float4>(cameraBase + 400u);
+#endif
         precise float4 clip = c3 + mad(c2, world.z, mad(c1, world.y, c0 * world.x));
 
         vertex.pos = select(hidden != 0u, float4(0, 0, 0, 1), clip);
+#ifdef LAMP
+        vertex.t0 = world;
+        vertex.t1 = coordinateOf(streams.w, index, size.w);
+#else
         vertex.t0 = coordinateOf(streams.w, index, size.w);
-#if defined(FLUTTERS)
+#endif
+#if defined(LAMP)
+#elif defined(FLUTTERS)
         vertex.color = float4(colour, asfloat(0x3b808081u) * float((id >> 16u) & 255u));
 #else
         vertex.color = colour;
 #endif
-#if defined(SKINNED) && defined(FLUTTERS)
+#if defined(SKINNED) && defined(FLUTTERS) && !defined(LAMP)
         leftover = asuint(vertex.color.w);
 #else
         leftover = hidden;

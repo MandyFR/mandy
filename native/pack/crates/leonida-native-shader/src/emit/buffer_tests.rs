@@ -192,6 +192,10 @@ pub(super) mod gpu {
     thread_local! {
         /// The stride the program's own buffer is declared with.
         static STRIDE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        /// The vector registers the program has.
+        static VGPRS: std::cell::Cell<u32> = const { std::cell::Cell::new(8) };
+        /// The program finds its group's number in x in `s12` and in y in `s13`.
+        static GROUPS_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     fn build_cs(body: &[u32], heap: bool) -> HostShader {
@@ -226,7 +230,9 @@ pub(super) mod gpu {
         extra_uav: Option<u32>,
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
-        let mut words = vec![s_mov_b32(5, 0x80)];
+        let groups = GROUPS_READ.get();
+        let mut words = if groups { vec![s_mov_b32(12, 5), s_mov_b32(13, 6)] } else { Vec::new() };
+        words.push(s_mov_b32(5, 0x80));
         words.extend_from_slice(&s_load_dwordx4(8, 4));
         for i in 0..4u8 {
             words.push(vop1(0x001, i + 1, sgpr(i)));
@@ -237,7 +243,7 @@ pub(super) mod gpu {
         let mut native = NativeProgram {
             stage: HwStage::Cs,
             wave64,
-            vgprs: 8,
+            vgprs: VGPRS.get() as _,
             layout: vec![
                 RootParam {
                     root: RootType::Constants,
@@ -267,7 +273,7 @@ pub(super) mod gpu {
                 slot: 1,
             }],
             io: StageIo::Cs(ComputeIo {
-                rsrc2: 5 << 1 | lds << 15, // 5 user SGPRs: s0..s4
+                rsrc2: 5 << 1 | lds << 15 | (u32::from(groups) * (3 << 7)), // 5 user SGPRs: s0..s4, then the group's x and y
                 threads,
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -632,6 +638,178 @@ pub(super) mod gpu {
             let out = std::slice::from_raw_parts(p.cast::<u32>(), cases.len()).to_vec();
             back.Unmap(0, None);
             Ok(out)
+        }
+    }
+
+    /// One dispatch of `groups` on the software card: what it leaves in a buffer of `dwords` noughts.
+    fn dispatched(shader: &HostShader, groups: [u32; 3], dwords: u32) -> Vec<u32> {
+        let host = device(true).expect("WARP");
+        let (root, pso) = host.compute_pipeline(shader).unwrap_or_else(|e| panic!("WARP: {e}"));
+        let (device, bytes) = (&host.device, 4 * u64::from(dwords));
+        // SAFETY: D3D12 calls on live objects with valid descriptions; the list's resources outlive its execution (waited for below).
+        unsafe {
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+            // (Filled by hand, what it reads too: the software card now and then gives a buffer the memory of one that went, with what stood there.)
+            let target = buffer(device, bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+            let noughts = buffer(device, bytes.max(1 << 16), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut p = std::ptr::null_mut();
+            noughts.Map(0, None, Some(&mut p)).unwrap();
+            std::ptr::write_bytes(p.cast::<u8>(), 0, bytes.max(1 << 16) as usize);
+            noughts.Unmap(0, None);
+            list.CopyBufferRegion(&target, 0, &noughts, 0, bytes);
+            list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            let back = buffer(device, bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .unwrap();
+            let raw = D3D12_BUFFER_UAV { FirstElement: 0, NumElements: dwords, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() };
+            let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: raw },
+            };
+            device.CreateUnorderedAccessView(&target, None, Some(&uav), heap.GetCPUDescriptorHandleForHeapStart());
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            // (Root views after the user data, by slot then kind, as [`run`] binds them.)
+            let kinds = [(&shader.root_cbvs, 0u8), (&shader.root_srvs, 1), (&shader.root_uavs, 2)];
+            let mut views: Vec<(u8, u8)> = kinds.iter().flat_map(|(slots, kind)| slots.iter().map(|&slot| (slot, *kind))).collect();
+            views.sort_unstable();
+            views.dedup();
+            for (param, &(_, kind)) in (1..).zip(&views) {
+                match kind {
+                    0 => list.SetComputeRootConstantBufferView(param, noughts.GetGPUVirtualAddress()),
+                    1 => list.SetComputeRootShaderResourceView(param, noughts.GetGPUVirtualAddress()),
+                    _ => panic!("a root view to write"),
+                }
+            }
+            let words = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            assert!(shader.user_data.iter().all(|u| matches!(u.root, RootType::Constants | RootType::Table | RootType::Other(crate::emit::USER_ZERO))), "{:?}", shader.user_data);
+            list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
+            list.Dispatch(groups[0], groups[1], groups[2]);
+            list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyBufferRegion(&back, 0, &target, 0, bytes);
+            // (And noughts are left behind, for whoever gets its memory next.)
+            list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.CopyBufferRegion(&target, 0, &noughts, 0, bytes);
+            list.Close().expect("the list closes");
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            let began = std::time::Instant::now();
+            while fence.GetCompletedValue() < 1 {
+                assert!(began.elapsed().as_secs() < 60, "the dispatch did not complete");
+                std::thread::yield_now();
+            }
+            device.GetDeviceRemovedReason().expect("the device is there");
+            let mut p = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut p)).unwrap();
+            let found = std::slice::from_raw_parts(p.cast::<u32>(), dwords as usize).to_vec();
+            std::ptr::write_bytes(p.cast::<u8>(), 0, bytes as usize);
+            back.Unmap(0, None);
+            found
+        }
+    }
+
+    /// The program whose dispatch is folded ([`super::super::folded_groups`]), by its number: nothing else turns the rule on here.
+    const LEAVES: u64 = 0xe75a_b410_050a_e3e0;
+
+    /// A program of one thread that adds 1 to the dword of its group's number in y, behind one dword of its own, translated as the one of this `hash`.
+    fn counts_its_y(hash: u64) -> HostShader {
+        counts(hash, false)
+    }
+
+    /// [`counts_its_y`]; `pairs`: to the dword of twice that number and its number in x (0 or 1).
+    fn counts(hash: u64, pairs: bool) -> HostShader {
+        let mut body = vec![vop1(0x001, 5, sgpr(13))]; // v5 = the group's number in y
+        if pairs {
+            body.extend([
+                vop1(0x001, 7, sgpr(12)),                  // v7 = its number in x
+                0x1A << 25 | 5 << 17 | 5 << 9 | (128 + 1), // v_lshlrev_b32 v5, 1, v5
+                0x1C << 25 | 5 << 17 | 5 << 9 | (256 + 7), // v_or_b32 v5, v7, v5
+            ]);
+        }
+        body.extend([
+            0x1A << 25 | 6 << 17 | 5 << 9 | (128 + 2), // v_lshlrev_b32 v6, 2, v5
+            vop1(0x001, 7, 128 + 1),                   // v7 = 1
+        ]);
+        let [low, high] = mubuf(0x32, 7, 6, 8, false, 4); // buffer_atomic_add v7, v6, s[8:11], 0 offset:4
+        body.extend([low | 1 << 12, high]); // (offen)
+        let was = GROUPS_READ.replace(true);
+        let _program = super::super::by_hash::enter_hash(hash);
+        let shader = build_valu_cs(&body);
+        GROUPS_READ.set(was);
+        shader
+    }
+
+    /// How often each number came up in a dispatch of so many groups, up to the last that could.
+    fn numbers_in(shader: &HostShader, groups: [u32; 3]) -> Vec<u32> {
+        let most = groups[2].saturating_sub(1) << 16 | groups[1];
+        dispatched(shader, groups, most + 1)[1..].to_vec()
+    }
+
+    /// The renderer's own folds of 65,536, 65,537, 140,559 and 140,950 in y, two of them for more in x: each number once for each x, none twice and none of a
+    /// group that is not there.
+    #[test]
+    fn each_group_of_a_folded_dispatch_has_a_number_of_its_own() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let shader = counts_its_y(LEAVES);
+        for (groups, all) in [([1, 32_768, 2], 65_536), ([17, 32_768, 2], 65_536), ([1, 46_853, 3], 140_559), ([2, 46_983, 3], 140_949)] {
+            let numbers = numbers_in(&shader, groups);
+            let [x, y, z] = groups;
+            for (number, &n) in numbers.iter().enumerate() {
+                let there = number as u32 & 0xFFFF < y && number as u32 >> 16 < z;
+                assert_eq!(n, if there { x } else { 0 }, "{groups:?}: number {number:#x}");
+            }
+            assert_eq!(numbers.iter().filter(|&&n| n != 0).count(), all, "{groups:?}");
+        }
+    }
+
+    /// The number in x stays the card's while y is folded: each pair of the two comes up once. (The program takes its plants from x.)
+    #[test]
+    fn each_pair_of_x_and_a_folded_number_comes_up_once() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let [x, y, z] = [2, 46_983, 3];
+        let dwords = 2 * ((z - 1) << 16 | y) + 1;
+        let pairs = dispatched(&counts(LEAVES, true), [x, y, z], dwords);
+        for (pair, &n) in pairs[1..].iter().enumerate() {
+            let number = pair as u32 >> 1;
+            let there = number & 0xFFFF < y && number >> 16 < z;
+            assert_eq!(n, u32::from(there), "x {}, number {number:#x}", pair & 1);
+        }
+        assert_eq!(pairs[1..].iter().filter(|&&n| n == 1).count(), 2 * 140_949);
+    }
+
+    /// What the rule is for: as any other program the groups of every z have the numbers of the first.
+    #[test]
+    fn without_the_rule_a_folded_dispatch_has_each_number_of_the_first_z_again() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for hash in [0, LEAVES ^ 1] {
+            let numbers = numbers_in(&counts_its_y(hash), [1, 46_853, 3]);
+            let other = numbers.iter().enumerate().find(|&(number, &n)| n != if number < 46_853 { 3 } else { 0 });
+            assert_eq!(other, None, "{hash:#x}");
+        }
+    }
+
+    /// Up to 65,535 in y nothing is folded, and the program leaves the same behind with the rule as without, to the bit.
+    #[test]
+    fn what_is_not_folded_stays_to_the_bit() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let [before, now] = [LEAVES ^ 1, LEAVES].map(counts_its_y);
+        assert!(before.dxil != now.dxil, "the rule does nothing");
+        assert_eq!(format!("{:?}", before.user_data), format!("{:?}", now.user_data), "the renderer gives it the same words");
+        for groups in [[1, 1, 1], [2, 52, 1], [17, 1000, 1], [1, 65_535, 1]] {
+            let [before, now] = [&before, &now].map(|shader| numbers_in(shader, groups));
+            let other = before.iter().zip(&now).enumerate().find(|(_, (before, now))| before != now);
+            assert_eq!((other, before.len()), (None, now.len()), "{groups:?}");
         }
     }
 
@@ -2058,6 +2236,118 @@ pub(super) mod gpu {
             });
             assert!(gave.next().is_none());
         }
+    }
+
+    /// SOP1 `op s<sdst>, ssrc`, VOPC `op src0, v<vsrc1>` and SOPP `op imm`.
+    const fn sop1(op: u32, sdst: u32, ssrc: u32) -> u32 {
+        0xBE80_0000 | sdst << 16 | op << 8 | ssrc
+    }
+    const fn vopc(op: u32, src0: u32, vsrc1: u32) -> u32 {
+        0x7C00_0000 | op << 17 | vsrc1 << 9 | src0
+    }
+    const fn sopp(op: u32, imm: i32) -> u32 {
+        0xBF80_0000 | op << 16 | imm as u32 & 0xFFFF
+    }
+
+    /// The program that balances what the tiles of the sun's ray traced shadows cost (`7b2c3c1db2298f44`), by its code.
+    const TILE_BALANCE: (usize, u64) = (11648, 0xeb7c_72a6_9ce3_49c3);
+    /// The two words of it that are others, by where they are: whether the range is one at all (`v_cmp_gt_u32 vcc, v28, v29`), and a zero into a register
+    /// that has it already (`v_mov_b32 v42, v32`).
+    const BALANCE_WORDS: [(usize, u32); 2] = [(0x114C, vopc(0xC4, 256 + 28, 29)), (0x116C, vop1(0x001, 42, 256 + 32))];
+
+    /// The loop over the slices of a range, `s0` to `s1`, built here as that program has it: twelve registers from `v11` on, one a slice, and in each round
+    /// the one of the round's number. `two`: what stands where [`BALANCE_WORDS`] are. In the registers is a bit of its own each. What comes out: the
+    /// rounds in the upper half, and in the lower the sum of what they read.
+    fn round_the_slices(two: [u32; 2]) -> Vec<u32> {
+        const M0: u32 = 124;
+        const S_MOV_B64: u32 = 0x04;
+        const S_XOR_B64: u32 = 0x13;
+        // (The round's number in one lane: s8 there, where the buffer's description is here.)
+        const ONE: u32 = 16;
+        let v = |n: u32| 256 + n;
+        let mut body = vec![vop1(0x001, 28, sgpr(0)), vop1(0x001, 29, sgpr(1)), vop1(0x001, 0, 128), vop1(0x001, 32, 128)];
+        (0..12u8).for_each(|n| body.extend([vop1(0x001, 11 + n, 255), 1 << n]));
+        body.extend([two[0], two[1]]);
+        // The register of the round's number, for the lanes of one number after the other.
+        let of_one_number = [
+            vop1(0x002, ONE as u8, 256 + 28),              // v_readfirstlane_b32 s16, v28
+            0xD4C2_0000, v(28) << 9 | ONE,                 // v_cmp_eq_u32 s[0:1], s16, v28
+            sop1(0x24, 0, 0),                              // s_and_saveexec_b64 s[0:1], s[0:1]
+            sop1(0x03, M0, ONE),                           // s_mov_b32 m0, s16
+            vop1(0x043, 56, 256 + 11),                     // v_movrels_b32 v56, v11
+            sop2(S_XOR_B64, EXEC_LO, EXEC_LO, 0),          // s_xor_b64 exec, exec, s[0:1]
+        ];
+        let mut round = vec![sop1(S_MOV_B64, 2, EXEC_LO)]; // s_mov_b64 s[2:3], exec
+        round.extend(of_one_number);
+        round.extend([
+            sopp(9, -(of_one_number.len() as i32 + 1)),    // s_cbranch_execnz the first of them
+            sop1(S_MOV_B64, EXEC_LO, 2),                   // s_mov_b64 exec, s[2:3]
+            vop2(V_ADD_NC_U32, 0, v(56), 0),
+            vop2(V_ADD_NC_U32, 32, 129, 32),
+            vop2(V_ADD_NC_U32, 28, 129, 28),
+            sop1(S_MOV_B64, 0, EXEC_LO),                   // s_mov_b64 s[0:1], exec
+            vopc(0xD4, v(28), 29),                         // v_cmpx_gt_u32 v28, v29
+            sop2(0x15, 22, 22, EXEC_LO),                   // s_andn2_b64 s[22:23], s[22:23], exec
+        ]);
+        let length = round.len() as i32;
+        body.extend([
+            sop2(S_XOR_B64, VCC_LO, VCC_LO, 193),          // s_xor_b64 vcc, vcc, -1
+            s_and_saveexec_vcc64(20),
+            s_cbranch_execz(4 + length as u32),
+            sop1(S_MOV_B64, 22, EXEC_LO),                  // s_mov_b64 s[22:23], exec
+            sopp(2, 1),                                    // s_branch the round
+            sop2(0x0F, EXEC_LO, 0, 22),                    // s_and_b64 exec, s[0:1], s[22:23]
+        ]);
+        body.extend(round);
+        body.extend([
+            sopp(5, -(length + 2)),                        // s_cbranch_scc1 the and
+            s_or_exec64(20),
+            vop2(0x1B, 0, 255, 0), 0xFFFF,                 // v_and_b32 v0, 0xffff, v0
+            vop2(0x1A, 32, 128 + 16, 32),                  // v_lshlrev_b32 v32, 16, v32
+            vop2(0x1C, 0, v(32), 0),                       // v_or_b32 v0, v32, v0
+        ]);
+        body
+    }
+
+    /// The range comes out of a texture, and may go past the twelve slices there are: then it ends with the twelfth, on a card whose loops leave by their
+    /// own end at the limit and on one where a lane leaves the program. Inside the twelve every range gives what it gave with the title's words.
+    /// (It does not know the program: that the two places are the right ones was read in its code, and held with the whole of it in the renderer's bench.)
+    #[test]
+    fn the_tile_balance_goes_round_its_twelve_slices_and_no_further() {
+        let words = BALANCE_WORDS.map(|(at, title)| {
+            let mut rules = super::super::by_hash::CODE.iter().filter(|r| (r.len, r.fnv) == TILE_BALANCE && r.every_host);
+            rules.find(|r| (r.from, r.to, r.words.len()) == (at, at + 4, 1)).map_or(title, |r| r.words[0])
+        });
+        let mut inside: Vec<[u32; 4]> = (0..12).flat_map(|first| (0..12).map(move |last| [first, last, 0, 0])).collect();
+        // (None of them, each behind another: a lane that stores nothing would leave what the one before it stored.)
+        inside.extend([[12, 3, 0, 0], [0xFFFF, 0, 0, 0]]);
+        let past = [[0, 12], [0, 11], [4, 13], [3, 3], [11, 40], [0, 0], [0, 4095], [1, 2], [0, 4096], [5, 6], [0, 0xFFFF], [7, 7], [12, 12], [9, 9], [20, 0xFFFF]];
+        let past = past.map(|[first, last]| [first, last, 0, 0]);
+        let want = |[first, last, ..]: [u32; 4]| (first..=last.min(11)).fold(0u32, |sum, n| sum + (1 << 16 | 1 << n));
+        let mut wrong = Vec::new();
+        for less_scratch in [true, false] {
+            let made = |words| {
+                super::super::TEST_LESS_SCRATCH.set(less_scratch);
+                VGPRS.set(64);
+                let made = build_cs_full(&round_the_slices(words), false, [1, 1, 1], true, false, 0, None, |_| {});
+                VGPRS.set(8);
+                super::super::TEST_LESS_SCRATCH.set(false);
+                made
+            };
+            let (title, ours) = (made(BALANCE_WORDS.map(|(_, word)| word)), made(words));
+            for (what, shader) in [("the title's words", &title), ("as the pack has it", &ours)] {
+                run_on_software(shader, &inside, |backend, case, got| {
+                    assert_eq!(got, want(case), "{backend}: slices {} to {}, {what}, leaves by its end: {less_scratch}", case[0], case[1]);
+                });
+            }
+            run_on_software(&ours, &past, |_, case, got| {
+                if got != want(case) {
+                    let [is, wanted] = [got, want(case)].map(|n| format!("{} rounds and {:#x}", n >> 16, n & 0xFFFF));
+                    wrong.push(format!("slices {} to {}: {is}, not {wanted} (leaves by its end: {less_scratch})", case[0], case[1]));
+                }
+            });
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     }
 
     /// The LDS meetings (made, left out) of `body` in a group that is one console wave64, on a

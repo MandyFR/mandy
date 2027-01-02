@@ -52,7 +52,10 @@ fn held<T>(lock: &'static Mutex<T>) -> MutexGuard<'static, T> {
 
 // ---- Who does it --------------------------------------------------------------------------------------------------------------------------
 
-/// What the row "Frame generation pacing" says (`LEONIDA_NATIVE_FG_BACKEND`).
+/// What the row "Frame generation pacing" gives the next start.
+const BACKEND: &str = "LEONIDA_NATIVE_FG_BACKEND";
+
+/// What that says.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Wish {
     Auto,
@@ -83,20 +86,27 @@ struct Start {
     warp: bool,
     /// MFG Unlocker's file is there for a card that has none of its own ([`unlocker`]).
     unlocked: bool,
-    /// The last starts with it did not come to their first pictures.
-    unfinished: bool,
+    /// How many starts with it ended early.
+    tries: Tries,
     /// `LEONIDA_SL_PRELOAD=1`: loaded at the start even where frame generation is off then.
     preload: bool,
+}
+
+impl Start {
+    /// The card has DLSS's pictures through Streamline alone: an RTX 20 or 30 with MFG Unlocker.
+    fn only_way(&self) -> bool {
+        self.card == Arch::AmpereTuring && self.unlocked
+    }
 }
 
 /// Why ours makes the pictures, before Streamline's files are looked at; none: they decide.
 fn stays_out(s: &Start) -> Option<&'static str> {
     let without = s.card == Arch::AmpereTuring;
     // (With MFG Unlocker, which works through Streamline alone, there is no other way to choose from.)
-    let auto = s.wish == Wish::Auto && !(without && s.unlocked);
+    let auto = s.wish == Wish::Auto && !s.only_way();
     // Loaded even where frame generation is off at the start, so that F1 can turn it on live: chosen by name, with the
     // MFG Unlocker of an RTX 20 or 30 (DLSS has no path of its own there), or with `LEONIDA_SL_PRELOAD=1`.
-    let loads_early = s.wish == Wish::Streamline || (without && s.unlocked) || s.preload;
+    let loads_early = s.wish == Wish::Streamline || s.only_way() || s.preload;
     [
         (s.wish == Wish::Own, "it was chosen"),
         (!s.nvidia, "Streamline's frame generation is for NVIDIA's cards"),
@@ -108,7 +118,7 @@ fn stays_out(s: &Start) -> Option<&'static str> {
         (auto && s.card == Arch::Other, "this card is not known to have DLSS frame generation"),
         (auto && s.warp, "Frame Warp is on, which goes with Streamline only where that is chosen by name"),
         // (By name too: it would end the next start at the same place.)
-        (s.unfinished, "the last start with Streamline ended early. Pick Streamline again under Frame generation pacing to try it once more"),
+        (s.tries.too_many(s.only_way()), "the last start with Streamline ended early. Pick Streamline again under Frame generation pacing to try it once more"),
     ]
     .into_iter()
     .find_map(|(is, why)| is.then_some(why))
@@ -172,7 +182,8 @@ fn folders() -> Vec<PathBuf> {
 
 /// So many starts one after the other that did not come to [`ENOUGH`] presents, and the next one does without.
 const EARLY: u32 = 2;
-/// The same for its first generated pictures. (Once is enough: whoever comes to them has waited for the world to load, and would again.)
+/// The same for its first generated pictures. (Once is enough: whoever comes to them has waited for the world to load, and would again.) Not where DLSS's
+/// pictures come through it alone: one early end, whatever it was, would leave them out of every start from then on. [`EARLY`] of them there.
 const EARLY_PICTURES: u32 = 1;
 
 /// Counted on disk before a step and struck out after it went well, so that a step the process does not survive is known the next time.
@@ -190,8 +201,9 @@ impl Tries {
         Tries { starts: numbers.next().unwrap_or(0), pictures: numbers.next().unwrap_or(0) }
     }
 
-    fn too_many(self) -> bool {
-        self.starts >= EARLY || self.pictures >= EARLY_PICTURES
+    /// `only_way`: [`Start::only_way`].
+    fn too_many(self, only_way: bool) -> bool {
+        self.starts >= EARLY || self.pictures >= if only_way { EARLY } else { EARLY_PICTURES }
     }
 }
 
@@ -206,17 +218,22 @@ pub(crate) fn remembers_in(folder: &Path) {
 
 /// The player ends the game: however soon that is, nothing went wrong.
 pub(crate) fn ended_in_good_order() {
-    ended(phase() != OUT);
+    ended(PICTURES.load(Relaxed));
 }
 
-/// `there`: Streamline was in this start. A start without it says nothing of its pictures, and that they ended one before stays known.
-fn ended(there: bool) {
-    tries(|t| *t = if there { Tries::default() } else { Tries { starts: 0, ..*t } });
+/// This start came to Streamline's first generated picture.
+static PICTURES: AtomicBool = AtomicBool::new(false);
+
+/// No start that ended early. `pictures`: [`PICTURES`]. One that never came to them says nothing of them, and that they ended one before stays known.
+fn ended(pictures: bool) {
+    tries(|t| *t = if pictures { Tries::default() } else { Tries { starts: 0, ..*t } });
 }
 
-/// The player picks it anew in the menu: it gets another try.
-pub(crate) fn picked() {
-    tries(|t| *t = Tries::default());
+/// The menu gives the next start `value` in `variable`. Where that is Streamline by its name, it gets another try, however often it ended early.
+pub(crate) fn picked(variable: &str, value: &str) {
+    if variable == BACKEND && wish(Some(value)) == Wish::Streamline {
+        tries(|t| *t = Tries::default());
+    }
 }
 
 fn tries(change: impl FnOnce(&mut Tries)) {
@@ -297,7 +314,7 @@ pub(super) fn retire(why: impl Into<String>) {
     PHASE.store(RETIRED, Release);
     super::reflex::anew();
     // (The process is still there: that is no start that ended early.)
-    tries(|t| *t = Tries::default());
+    ended(PICTURES.load(Relaxed));
     *held(&WHY) = why;
 }
 
@@ -307,11 +324,16 @@ static UNLOCKED: AtomicBool = AtomicBool::new(false);
 /// [`comes_next_start`], in this start.
 static NEXT_START: AtomicBool = AtomicBool::new(false);
 
+/// DLSS's pictures were Streamline's alone to make here, and it has given up: the next start tries it again.
+pub(super) fn failed_alone() -> bool {
+    UNLOCKED.load(Relaxed) && phase() == RETIRED
+}
+
 /// Whether an RTX 20 or 30 with MFG Unlocker, which has DLSS's pictures through Streamline alone, is without it in this start and has it at the next: it was
 /// left out for something the menu changes in play, which are the generator, the upscaler and whether there are any.
 fn comes_next_start(s: &Start) -> bool {
     let next = Start { dlss: true, generates: true, upscaled: true, ..*s };
-    s.card == Arch::AmpereTuring && s.unlocked && stays_out(s).is_some() && stays_out(&next).is_none()
+    s.only_way() && stays_out(s).is_some() && stays_out(&next).is_none()
 }
 
 /// Whether frame generation turned on in this start waits for DLSS at the next start, on a card that has it only through MFG Unlocker and Streamline.
@@ -510,10 +532,27 @@ impl Late {
     }
 }
 
-/// Whether it stands still so often that ours is better: not where the player chose it by name, nor with MFG Unlocker's file.
+/// Whether it stands still so often that ours is better: not where the player chose it by name, nor with MFG Unlocker, where ours makes none. (The log says
+/// once that it stays, and why.)
 fn stands_still() -> Option<String> {
-    let often = !stays_on(NAMED.load(Relaxed), UNLOCKED.load(Relaxed)) && LATE.lock().unwrap_or_else(|e| e.into_inner()).too_often();
-    often.then(|| format!("it stood still for half a second {} times in a minute, waiting for the card", Late::OFTEN))
+    if !LATE.lock().unwrap_or_else(|e| e.into_inner()).too_often() {
+        return None;
+    }
+    let why = format!("it stood still for half a second {} times in a minute, waiting for the card", Late::OFTEN);
+    let (named, unlocked) = (NAMED.load(Relaxed), UNLOCKED.load(Relaxed));
+    if !stays_on(named, unlocked) {
+        return Some(why);
+    }
+    let stays = if unlocked {
+        "nobody else makes DLSS's pictures on this card. FSR in F1 makes them without it, from the next start on"
+    } else {
+        "it was chosen by name. Automatic in F1, under Frame generation pacing, leaves it when that happens, from the next start on"
+    };
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        tracing::warn!("Streamline: {why}. It stays: {stays}");
+    }
+    None
 }
 
 /// However often it stands still: with MFG Unlocker an RTX 20 or 30 has no other way to DLSS's pictures, and would be without until the next start.
@@ -632,7 +671,7 @@ pub(super) fn before_device(card: &DXGI_ADAPTER_DESC1, name: &str) {
     let unlocker = unlocker.filter(|_| older || crate::classic::mfg::named_dll().is_some());
     let start = Start {
         unlocked: unlocker.is_some(),
-        wish: wish(std::env::var("LEONIDA_NATIVE_FG_BACKEND").ok().as_deref()),
+        wish: wish(std::env::var(BACKEND).ok().as_deref()),
         nvidia,
         card: kind,
         wine: crate::panels::on_wine(),
@@ -640,7 +679,7 @@ pub(super) fn before_device(card: &DXGI_ADAPTER_DESC1, name: &str) {
         generates: generate::asked_of_streamline() > 0,
         upscaled: super::upscaler::may_be_ours() && !crate::settings::upscaler_kept(),
         warp: super::warp::meant(),
-        unfinished: held(&TRIES).as_ref().is_some_and(|t| t.1.too_many()),
+        tries: held(&TRIES).as_ref().map(|t| t.1).unwrap_or_default(),
         preload: std::env::var("LEONIDA_SL_PRELOAD").is_ok_and(|v| v.trim() == "1"),
     };
     NAMED.store(start.wish == Wish::Streamline, Relaxed);
@@ -658,7 +697,7 @@ pub(super) fn before_device(card: &DXGI_ADAPTER_DESC1, name: &str) {
         Err(why) => return out(format!("Streamline's files: {why}")),
     };
     match unlocker.map(|file| unlock(&file)) {
-        Some(Ok(())) => UNLOCKED.store(older, Relaxed),
+        Some(Ok(())) => UNLOCKED.store(start.only_way(), Relaxed),
         // (Another card has DLSS's pictures without it, up to 2x.)
         Some(Err(why)) if !older => tracing::warn!("Streamline: {why}"),
         Some(Err(why)) => return out(why),
@@ -1231,6 +1270,7 @@ impl State {
             self.can_wait = fine(code) && said.is_vsync_support_available == abi::TRUE;
             tracing::info!("Streamline: it makes up to {} pictures to a frame here, which {} wait for the screen's refresh ({})", self.most.number, if self.can_wait { "can" } else { "cannot" }, abi::result_name(code));
             if first {
+                PICTURES.store(true, Relaxed);
                 tries(|t| t.pictures += 1);
             }
         }
@@ -1417,4 +1457,4 @@ pub(super) fn line() -> Option<String> {
 
 #[cfg(test)]
 #[path = "streamline_tests.rs"]
-pub(super) mod tests;
+pub(crate) mod tests;
