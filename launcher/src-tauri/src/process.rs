@@ -234,8 +234,17 @@ pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
+/// A single-quoted PowerShell text. U+2018 to U+201B end it as the apostrophe does: each is doubled like it.
 fn ps_single_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
+    let mut quoted = String::from('\'');
+    for c in text.chars() {
+        if matches!(c, '\'' | '\u{2018}'..='\u{201B}') {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    quoted.push('\'');
+    quoted
 }
 
 /// leonida.exe's command for NVIDIA's shader heap (Mandy's `nv-profile`): `--check` answers 0 when the heap is
@@ -2923,6 +2932,14 @@ fn open_launcher_log(logs: &Path) -> std::io::Result<File> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_quote_powershell_reads_as_one_is_doubled() {
+        assert_eq!(
+            ps_single_quote("a'\u{2018}\u{2019}\u{201A}\u{201B}b"),
+            "'a''\u{2018}\u{2018}\u{2019}\u{2019}\u{201A}\u{201A}\u{201B}\u{201B}b'"
+        );
+    }
+
     /// DittoSR is where the game looks for it: the folder typed in the advanced options, else the PC's variable, else
     /// `dittosr\` beside leonida.exe; an empty name counts as none.
     #[test]
