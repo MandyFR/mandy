@@ -564,7 +564,7 @@ mod tests {
                 mod_files::load_library(&mods.join(MODS[0])).unwrap();
                 ask(MODS[0], c"put", counted as *const () as usize);
             }
-            files(base, made, entry);
+            files(base, made, entry, || ());
             if how == "quiet" {
                 assert_eq!(ASKED.load(SeqCst), 0, "nobody waits, and nothing was changed: nothing is called");
             } else {
