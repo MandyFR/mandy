@@ -88,7 +88,10 @@ fn crashed(at: usize) {
             if let Some(calls) = leonida_native_loader::calls_of_the_crash() {
                 tracing::error!("in the registers then: {calls}");
             }
-            for rooms in [leonida_native_usual::rooms(), crate::engine::card_records::seen()].into_iter().flatten() {
+            if let Some(rooms) = leonida_native_usual::rooms() {
+                tracing::error!("{rooms}");
+            }
+            if let Some(rooms) = crate::engine::card_records::seen() {
                 tracing::error!("{rooms}");
             }
         });
