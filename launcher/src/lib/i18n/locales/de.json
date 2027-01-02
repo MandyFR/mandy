@@ -862,6 +862,7 @@
   "setting.frame_pacer.choice.on": "An",
   "setting.frame_pacer.hint": "Zeigt Bilder unter dem Limit in gleichmäßigen Abständen: weniger Ruckler, etwas weniger Bilder pro Sekunde. Pausiert bei Frame-Generierung",
   "setting.frame_pacer.label": "Gleichmäßige Bildabstände",
+  "setting.frame_rate.choice.20": "20",
   "setting.frame_rate.choice.30": "30",
   "setting.frame_rate.choice.40": "40",
   "setting.frame_rate.choice.60": "60",

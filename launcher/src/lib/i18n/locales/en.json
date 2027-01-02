@@ -862,6 +862,7 @@
   "setting.frame_pacer.choice.on": "On",
   "setting.frame_pacer.hint": "Shows frames at even intervals below the cap: less stutter, slightly fewer frames per second. Paused with frame generation",
   "setting.frame_pacer.label": "Even frame intervals",
+  "setting.frame_rate.choice.20": "20",
   "setting.frame_rate.choice.30": "30",
   "setting.frame_rate.choice.40": "40",
   "setting.frame_rate.choice.60": "60",

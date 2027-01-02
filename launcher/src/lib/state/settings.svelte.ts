@@ -129,12 +129,15 @@ export class SettingsStore {
     this.#config = config
     this.#defaultLaunch = structuredClone(boot.defaultLaunch)
     this.#definitions = boot.definitions
-    this.#nativeDefinitions = boot.definitions.map((d) =>
-      d.nativeDefault ? { ...d, defaultDetail: d.nativeDefault } : d,
-    )
+    this.#nativeDefinitions = boot.definitions.map((d) => ({
+      ...d,
+      ...(d.nativeDefault && { defaultDetail: d.nativeDefault }),
+      // That engine's menu has choices of its own (frame-rate caps above 60): its list, in its order.
+      ...(d.native?.some((choice) => !d.choices.includes(choice)) && { choices: d.native }),
+    }))
   }
 
-  /** The game's settings, with the defaults of the engine chosen. */
+  /** The game's settings, with the defaults and the choices of the engine chosen. */
   get definitions(): Definition[] {
     return this.#config.launch.engine === 'native' ? this.#nativeDefinitions : this.#definitions
   }
