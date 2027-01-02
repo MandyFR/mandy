@@ -26,6 +26,7 @@ mod fast_sim;
 pub mod first_person;
 pub mod full_reflections;
 mod hair_shadow;
+mod held_pages;
 pub(crate) mod hour;
 mod instance_blocks;
 mod instance_list;
@@ -213,6 +214,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     // SAFETY: by contract.
     unsafe {
         instance_blocks::install(base);
+        held_pages::install(base);
     }
     // (These two only if they are asked for: `LEONIDA_NATIVE_WEATHER_FIX=1`, `LEONIDA_NATIVE_RAIN_FIX=1` or the setting. Else the usual engine's are there.)
     if own_weather() {
