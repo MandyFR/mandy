@@ -211,6 +211,9 @@ fn set_up() -> Result<Option<usize>, String> {
     crashes(&at, base);
     let game = game(&at)?;
     session::begins(&game, &at.data);
+    if let Some(mod_file) = leonida_native_usual::mods::with_its_own_controls() {
+        leonida_native_input::controls_come_with(&mod_file);
+    }
     let host = leonida_native_input::Host { image: image.clone(), frame: render::frames::now, world_drawn: render::frames::world_drawn, held_out: panels::takes_all, settings_open: panels::menu_is_open, first_look: |_, _| leonida_native_input::Look::Games, ask: panels::asked, tell: panels::brief, controls_ready: || false, hold: |_| {} };
     // SAFETY: the program of this build, by the hash of the file it was made from; nothing of it has run, and this is its first thread.
     unsafe {

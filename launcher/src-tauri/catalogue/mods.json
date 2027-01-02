@@ -1540,17 +1540,18 @@
         "ru": "Другое управление с клавиатуры и мыши, в том числе телефоном"
       },
       "description": {
-        "en": "Mandy already has its own keyboard and mouse: this takes their place, with its own keys and a menu on F2. Its author calls this version a trial one.",
-        "fr": "Mandy a déjà son clavier et sa souris : ce mod prend leur place, avec ses propres touches et un menu sur F2. Son auteur dit que cette version est un essai.",
-        "de": "Mandy hat schon eigene Tastatur- und Maussteuerung: Diese Mod nimmt ihren Platz ein, mit eigenen Tasten und einem Menü auf F2. Der Autor nennt diese Version eine Testversion.",
-        "es": "Mandy ya tiene su propio teclado y ratón: este mod ocupa su lugar, con sus teclas y un menú en F2. Su autor dice que esta versión es de prueba.",
-        "pt": "O Mandy já tem teclado e mouse próprios: este mod toma o lugar deles, com as teclas dele e um menu no F2. O autor diz que esta versão é de teste.",
-        "ru": "У Mandy уже есть своё управление с клавиатуры и мыши: этот мод занимает его место, со своими клавишами и меню на F2. Автор называет эту версию пробной."
+        "en": "With the native engine, it takes the place of Mandy's own keyboard and mouse, which turn off by themselves. F2 opens its menu, where every key can be changed. Its author calls this version a trial one.",
+        "fr": "Avec le moteur natif, il prend la place du clavier et de la souris de Mandy, qui s’éteignent tout seuls. F2 ouvre son menu, où chaque touche se change. Son auteur dit que cette version est un essai.",
+        "de": "Mit der nativen Engine ersetzt sie Mandys eigene Tastatur- und Maussteuerung, die sich von selbst ausschaltet. F2 öffnet ihr Menü, in dem sich jede Taste ändern lässt. Der Autor nennt diese Version eine Testversion.",
+        "es": "Con el motor nativo, ocupa el lugar del teclado y el ratón de Mandy, que se apagan solos. F2 abre su menú, donde se cambia cada tecla. Su autor dice que esta versión es de prueba.",
+        "pt": "Com o motor nativo, ele toma o lugar do teclado e do mouse do Mandy, que se desligam sozinhos. F2 abre o menu dele, onde cada tecla pode ser trocada. O autor diz que esta versão é de teste.",
+        "ru": "С нативным движком он занимает место управления Mandy с клавиатуры и мыши, которое отключается само. F2 открывает его меню, где меняется каждая клавиша. Автор называет эту версию пробной."
       },
       "key": "F2",
       "keys": [
         "F2"
       ],
+      "tried": "2.2.8",
       "needs": [],
       "assets": [
         {
