@@ -21,6 +21,7 @@ pub mod crowds;
 pub mod cutscene_bars;
 pub mod finer;
 pub mod effects;
+mod early_lists;
 mod fade_in;
 mod fast_sim;
 pub mod first_person;
@@ -34,7 +35,7 @@ pub(crate) mod list_room;
 pub mod map_cursor;
 pub(crate) mod path_tracing;
 #[cfg(test)]
-mod mapped;
+pub(crate) mod mapped;
 mod no_effects;
 pub(crate) mod object_room;
 pub(crate) mod order;
@@ -44,6 +45,8 @@ mod queue_put;
 pub mod rain;
 mod rain_range;
 mod ranges;
+mod ray_gather;
+pub(crate) mod ray_rows;
 mod ray_scene;
 mod record_guard;
 mod record_room;
@@ -51,6 +54,7 @@ mod reflection_tiles;
 mod requests;
 pub mod shapes;
 mod shared_pages;
+mod shorter;
 mod shared_shader;
 mod small;
 mod sooner;
@@ -135,6 +139,16 @@ pub(crate) fn thread_block() -> usize {
     }
 }
 
+/// What comes last, because it compares all the code it does the work of, and what others put in there counts ([`ray_gather`]).
+///
+/// # Safety
+/// As [`install`], with all other changes in place.
+pub unsafe fn finish(base: usize) {
+    if crate::title::BUILD == image::BUILD && crate::render::finds_with_rays() {
+        ray_gather::install(base);
+    }
+}
+
 /// Puts all of them in place.
 ///
 /// # Safety
@@ -159,6 +173,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         if let Err(why) = waits::install(base) {
             tracing::warn!("{why}; the engine waits as it did");
         }
+        early_lists::install(base);
         order::install(base, hooks)?;
         phase_room::install(base)?;
         queue_put::install(base)?;
@@ -196,6 +211,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     unsafe { fast_sim::install(base)? };
     // SAFETY: by contract.
     unsafe { sooner::install(base) };
+    // SAFETY: by contract. (Behind `fast_sim`, which does all of one of these functions if it is asked for.)
+    unsafe { shorter::install(base)? };
     // (These two only if they are asked for: `LEONIDA_NATIVE_WEATHER_FIX=1`, `LEONIDA_NATIVE_RAIN_FIX=1` or the setting. Else the usual engine's are there.)
     if own_weather() {
         weather::install(base);
