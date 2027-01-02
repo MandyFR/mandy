@@ -40,6 +40,8 @@
 //!                       write something else
 //! rounded n...          these targets of a pixel program may end on other last bits: what is more than a step of the 16-bit number it is kept in counts
 //! beside                a mesh program may keep back a triangle no pixel can have: all corners beyond one side of the picture, or in one point
+//! depth hash what...    the mesh program that draws the depth of the same things before: no form may place a vertex elsewhere than that one does, by not a bit.
+//!                       And what that one reads, `here=there` where it finds it at another entry than this program does
 //! lower 6.y...          of these words (register and component) a packed mesh program hands on, the lower half alone is a value
 //! idle what...          views the game's own reads and makes nothing of: shown wrong they may go unseen, if they do with the game's too
 //! wrong what word value what is shown wrong of one that has the number of a view in it: this word alone
@@ -120,6 +122,8 @@ struct Recipe {
     idle: Vec<String>,
     rounded: Vec<String>,
     beside: bool,
+    /// The program that draws the depth before, and what it reads: as it is called here and there.
+    depth: Option<(u64, Vec<(String, String)>)>,
     lower: Vec<String>,
     root: BTreeMap<(u8, u32), u32>,
     odd: Vec<u32>,
@@ -172,6 +176,10 @@ impl Recipe {
                 Some("rounded") => r.rounded = words[1..].iter().map(|n| format!("target {n}")).collect(),
                 Some("lower") => r.lower = words[1..].to_vec(),
                 Some("beside") => r.beside = true,
+                Some("depth") => {
+                    let views = words[2..].iter().map(|w| w.split_once('=').unwrap_or((w, w))).map(|(here, there)| (here.to_owned(), there.to_owned()));
+                    r.depth = Some((u64::from_str_radix(&words[1], 16).unwrap(), views.collect()));
+                }
                 Some("odd") => r.odd = words[1..].iter().map(|w| number(w)).collect(),
                 Some("dispatch") => r.dispatch = [n(1), n(2), n(3)],
                 Some("target") => r.target = [n(1), n(2), 1],
@@ -215,6 +223,19 @@ impl Recipe {
         }
         r.renamed = names.into_iter().filter(|(own, here)| own != here).map(|(own, here)| (here, own)).collect();
         r
+    }
+
+    /// The program that draws the depth before, and the recipe for it: the same things where that one finds them, and no others.
+    fn of_the_depth(&self) -> Option<(u64, Self)> {
+        let (hash, views) = self.depth.as_ref()?;
+        let there = |word: &str| {
+            let (what, at) = word.split_at(word.find('@').unwrap_or(word.len()));
+            views.iter().find(|(here, _)| here == what).map(|(_, there)| format!("{there}{at}"))
+        };
+        // (A line begins with what it speaks of, or has it behind one of the words.)
+        let of_it = |w: &Vec<String>| Some([&w[..1], &w[1..2]].iter().find_map(|first| there(&first[0]))?).map(|_| w.iter().map(|word| there(word).unwrap_or_else(|| word.clone())).collect());
+        let renamed = views.iter().filter(|(here, there)| here != there).map(|(here, there)| (there.clone(), here.clone())).collect();
+        Some((*hash, Self { lines: self.lines.iter().filter_map(of_it).collect(), renamed, depth: None, each: None, idle: Vec::new(), rounded: Vec::new(), lower: Vec::new(), pixel: None, ..self.clone() }))
     }
 
     /// What the recipe says of `what` itself.
@@ -1087,6 +1108,21 @@ fn the_recipes_are_of_programs_that_are_here() {
         seen += 1;
     }
     assert!(seen > 0);
+}
+
+/// The draw of the depth gets what the other one gets, where it looks for it.
+#[test]
+fn a_recipe_has_the_same_for_the_depth_before() {
+    let own = Recipe::read("depth 00000000000000d1 t3 e1.0 e1.5=e1.4 e1.7=e1.6\npixel 5\nlower 6.y\nkind e1.0 raw\nkind e1.5 raw\nkind e1.6 raw\nkind e1.7 raw\nsize t3 64\nsize e1.7 32\nt3 u 0 9\ne1.0 u 0 9\ne1.5 f 0 1\ne1.6 f 0 1\ne1.7 @2+4 f 0 1");
+    let (hash, r) = own.of_the_depth().unwrap();
+    let lines: Vec<String> = r.lines.iter().map(|w| w.join(" ")).collect();
+    assert_eq!(lines, ["kind e1.0 raw", "kind e1.4 raw", "kind e1.6 raw", "size t3 64", "size e1.6 32", "t3 u 0 9", "e1.0 u 0 9", "e1.4 f 0 1", "e1.6 @2+4 f 0 1"]);
+    assert!(hash == 0xd1 && r.pixel.is_none() && r.lower.is_empty() && r.of_the_depth().is_none() && r.rounds == own.rounds);
+    for (there, here) in [("t3", "t3"), ("e1.0", "e1.0"), ("e1.4", "e1.5"), ("e1.6", "e1.7")] {
+        let fill = |r: &Recipe, what: &str| r.fill(what, &r.thing(what, Kind::Raw, false, false, 0), 3);
+        assert!(fill(&r, there) == fill(&own, here) && fill(&own, here).iter().any(|&w| w != 0), "{there}");
+    }
+    assert!(Recipe::read("kind e1.0 raw").of_the_depth().is_none());
 }
 
 /// A recipe is of one card's registers. With another's its lines go where the entry is, with the values they had.

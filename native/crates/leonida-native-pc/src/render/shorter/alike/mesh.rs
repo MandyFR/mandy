@@ -13,7 +13,8 @@
 //! The packs with the packed forms and with those of several lanes are looked for beside the pack. Of a packed form the packed one of the pack is what it has to
 //! be like. A recipe has `pixel <hash>` for the program behind it, `dispatch n 1 1` for the groups of a draw, and `rounded n...`
 //! for the registers of its outputs that may end on other last bits. `lower 6.y...` names words of a packed form whose upper half is a leftover: of three values of
-//! 16 bits the third stands alone in a word.
+//! 16 bits the third stands alone in a word. `depth <hash> <what>...`: the program that draws the depth of the same things before. Every form is held against
+//! that one too, the pack's own as well: a vertex it places a last bit behind takes the triangles round it out of the picture.
 use super::super::super::mesh_forms::{middle, pipeline_of, wait_for_others};
 use super::super::super::pack::{PACKED, WOVEN};
 use super::super::super::{packed, woven};
@@ -135,6 +136,15 @@ impl HandedOn {
         Self { counts, of_one_mind: self.of_one_mind, words }
     }
 
+    /// The same of the places alone, which stand in the first register ([`place_register`]).
+    fn places(&self) -> Self {
+        let mut words = self.words.clone();
+        for group in words.chunks_exact_mut(WORDS) {
+            group[..told::TRIANGLES as usize / 4].chunks_exact_mut(told::VERTEX as usize / 4).for_each(|vertex| vertex[4..].fill(0));
+        }
+        Self { counts: self.counts.clone(), of_one_mind: self.of_one_mind, words }
+    }
+
     /// (Of what [`Self::seen`] gives.)
     fn look_at_seen(&self, now: &Self, others: &mut Others) {
         let vertex = told::VERTEX as usize / 4;
@@ -188,6 +198,38 @@ impl Others {
         let may = |register: usize, far: f32| far < 1.0 / 65536.0 && rounded.iter().any(|r| *r == format!("target {register}"));
         self.counts == 0 && self.triangles == 0 && self.places.iter().all(|((register, _), (_, _, far))| may(*register, *far))
     }
+}
+
+/// The register a mesh program hands its places on in.
+fn place_register(code: &[u8]) -> u32 {
+    signature(code, b"OSG1").unwrap().iter().find(|o| o.1 == b"SV_POSITION").expect("a program that places points").2[3]
+}
+
+/// Forms of ours that no recipe holds against the pack's own, all of them from before there were recipes for mesh programs. One that is new has a recipe.
+const WITHOUT_A_RECIPE: [u64; 6] = [0x0d9d_1c59_733d_6340, 0x5cde_73a5_84c9_955a, 0xadb3_ace5_98f9_5ee2, 0xb7a8_1f5b_96f4_ca93, 0xc962_201c_ddbd_d7dd, 0xea2e_adde_5509_0b27];
+
+/// Whoever adds a form holds it against the pack's own, and a place may not be off by a bit: two with weighted bones had no recipe, and were.
+#[test]
+fn each_form_has_a_recipe_that_wants_its_places_to_the_bit() {
+    let files = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/render/shorter/alike")).unwrap();
+    let mut held = std::collections::BTreeSet::new();
+    for file in files.map(|f| f.unwrap().path()).filter(|f| f.extension().is_some_and(|e| e == "txt")) {
+        let named = file.file_stem().unwrap().to_str().unwrap();
+        let hash = u64::from_str_radix(named.split('-').next().unwrap(), 16).unwrap();
+        let recipe = Recipe::read(&std::fs::read_to_string(&file).unwrap());
+        for s in ALL.iter().chain(ALL_PACKED).filter(|s| s.hash == hash && s.stage == Stage::Mesh) {
+            let place = place_register(s.code);
+            assert!(place == 0 && !recipe.rounded.contains(&format!("target {place}")), "{named} lets a place end on other last bits");
+            held.insert(hash);
+        }
+    }
+    // (What the game has under several numbers is one form: it is held under one of them.)
+    let is_held = |s: &&Shorter| ALL.iter().any(|o| o.code == s.code && held.contains(&o.hash));
+    let without: Vec<&Shorter> = on_a_card(true, ALL).filter(|s| s.stage == Stage::Mesh && !is_held(s)).collect();
+    let new: Vec<String> = without.iter().filter(|s| !WITHOUT_A_RECIPE.iter().any(|h| ALL.iter().any(|o| o.hash == *h && o.code == s.code))).map(|s| format!("{:016x}", s.hash)).collect();
+    assert!(new.is_empty(), "no recipe holds these against the pack's own (`shorter/alike/`): {new:?}");
+    let done: Vec<String> = WITHOUT_A_RECIPE.iter().filter(|h| !without.iter().any(|s| s.hash == **h)).map(|h| format!("{h:016x}")).collect();
+    assert!(done.is_empty(), "these have one now, or are gone: {done:?}");
 }
 
 /// A form of a program.
@@ -244,6 +286,14 @@ fn the_meshes_hand_on_the_same() {
         let alone = Stand::new(&gpu, &recipe, Stage::Mesh, &program.bindings, None, &program.code);
         let tell: Vec<_> = forms.iter().map(|f| alone.meshes(&told::told(&f.mesh), None)).collect();
         println!("{named}: {}", forms.iter().map(|f| format!("{} {} bytes", f.what, f.mesh.len())).collect::<Vec<_>>().join(", "));
+        let before = recipe.of_the_depth();
+        let before = before.as_ref().map(|(hash, recipe)| {
+            let program = pack.program(*hash, Stage::Mesh).unwrap();
+            let stand = Stand::new(&gpu, recipe, Stage::Mesh, &program.bindings, None, &program.code);
+            let tell = stand.meshes(&told::told(&usual(*hash, Stage::Mesh).unwrap()), None);
+            (stand, tell)
+        });
+        let mut moved: Vec<Others> = forms.iter().map(|_| Others::default()).collect();
         let mut left = vec![[0u64; 2]; forms.len()];
         let (mut others, mut of_one_mind, mut kinds, mut many) = (forms.iter().map(|_| Others::default()).collect::<Vec<_>>(), vec![true; forms.len()], std::collections::HashSet::new(), [0; 2]);
         for round in 0..recipe.rounds {
@@ -260,6 +310,11 @@ fn the_meshes_hand_on_the_same() {
                 }
                 of_one_mind[n] &= all[n].of_one_mind;
             }
+            if let Some((stand, tell)) = &before {
+                stand.fill(round, false);
+                let first = stand.handed_on(tell).places();
+                moved.iter_mut().zip(&all).for_each(|(others, now)| others.look(&first, &now.places(), &[]));
+            }
             kinds.extend(all[0].words.iter().step_by(7).copied());
             all[0].counts.iter().for_each(|c| many = [many[0] + c[0], many[1] + c[1]]);
         }
@@ -273,6 +328,13 @@ fn the_meshes_hand_on_the_same() {
             }
             if form.what.starts_with("ours") && !(other.none(&recipe.rounded) && of_one_mind[n]) {
                 wrong.push(format!("{named}: {}", form.what));
+            }
+        }
+        for (form, other) in forms.iter().zip(&moved).filter(|_| before.is_some()) {
+            let places: Vec<String> = other.places.iter().map(|((_, part), (count, steps, far))| format!("{}: {count} ({steps} steps, {far:.1e})", PARTS[*part])).collect();
+            println!("  {} over the depth drawn before: {} counts, {} corners, places [{}]", form.what, other.counts, other.triangles, places.join(", "));
+            if !other.none(&[]) {
+                wrong.push(format!("{named}: {} places vertices elsewhere than the draw of the depth does", form.what));
             }
         }
         if kinds.len() < 64 {
