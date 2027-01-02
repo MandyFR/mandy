@@ -93,7 +93,8 @@ impl Turns {
         Self { of: (0..1 << 16).map(|_| none()).collect(), began: Instant::now(), changes: none(), back: none(), idle: none(), said: none() }
     }
 
-    /// The entry at `place` as a pass finds it: what the last one made of it is there by now. One thread does this.
+    /// The entry at `place` as a pass finds it: what the last one made of it is there by now. (Two ways lead to a pass, and both hold
+    /// the same lock of the engine: one at a time does this.)
     fn saw(&self, place: usize, entry: &Entry, now: impl Fn() -> u64) {
         let level = entry.has.min(entry.wants);
         let word = &self.of[place % self.of.len()];
@@ -108,12 +109,12 @@ impl Turns {
         }
         let at = now();
         self.changes.fetch_add(1, Relaxed);
-        if seen.before == level && at - seen.at < SOON {
+        if seen.before == level && at.saturating_sub(seen.at) < SOON {
             self.back.fetch_add(1, Relaxed);
             self.idle.fetch_add(u64::from(seen.wants == entry.wants), Relaxed);
         }
         word.store(Seen { of: entry.of, level, before: seen.level, wants: entry.wants, at }.word(), Relaxed);
-        if at - self.said.load(Relaxed) >= SAYS {
+        if at.saturating_sub(self.said.load(Relaxed)) >= SAYS {
             self.said.store(at, Relaxed);
             tracing::info!("the engine: {}", self.line());
         }

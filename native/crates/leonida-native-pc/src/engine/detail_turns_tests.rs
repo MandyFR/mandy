@@ -86,6 +86,7 @@ fn the_engine_has_this_function() {
     let Some(file) = crate::engine::mapped::program() else { return };
     let code = crate::engine::mapped::code(&file, WEIGHS, 21).expect("in the file");
     assert_eq!(code[..WEIGHS_ENTRY.len()], WEIGHS_ENTRY);
-    // (All of it: what it answers is the larger of the two bytes, and nothing else is done.)
+    // (All of it. The lowest byte of its answer is the larger of the two, and nothing else is done. Where that is the first, the second stays above it: the
+    // one caller takes the lowest byte only.)
     assert_eq!(blake3::hash(&code).to_hex().as_str(), "c18baae522e1c61dded466811b11eb77736b0d5498a8cd865f4aaf6434292309");
 }
