@@ -1,6 +1,11 @@
 // What the mesh programs of props' plants have in common: which piece of which instance a lane works for,
 // the vertex as the file has it, the bones, and the wind (`foliage_wind.hlsli`).
 //
+// A group is one wave of 32 threads that take four vertices each, in turns, as the pack's are. What the whole group needs comes before the turns and is there
+// once: the numbers of all vertices, the winds of its things, the matrices. (With a thread for each vertex four waves asked for the same, and groups without
+// wind, which are most, were no faster than the pack's.) The words of the vertices themselves are read in their turn: all at once they take more room than they
+// save time.
+//
 // LISTED:  a draw may name its pieces one by one. Those programs have no bones.
 // SKINNED: up to four bones a vertex.
 //
@@ -57,84 +62,122 @@ Piece pieceOf(uint place, bool single, uint4 draw, uint sceneTable, uint meshlet
     return p;
 }
 
-// What a lane has to do with its group.
-struct Part {
-    bool single;                // One piece a group, or several small ones?
-    uint first, slots;          // The group's first place, and how many it has at the most.
-    uint meshletCount;
-    Piece piece;                // Of the lane's vertex.
-    uint vertexSlot, primitiveSlot;
-    uint vertexStart, triangles, unused;
-    uint index;                 // Of the vertex.
-    bool hasVertex, hasTriangle;
-    uint packedTriangle;
-    uint places;                // How many things the group has.
-    uint2 counts;               // Its vertices and triangles, as a group of one piece has them.
-    uint doubled;               // The first word of the piece, twice: a leftover of the pack's.
-};
+uint numberOf(uint instance, uint listView)
+{
+    ByteAddressBuffer lists = ResourceDescriptorHeap[buf(listView).slot];
+    uint list = buf(listView).base;
+    return lists.Load(min(instance << 2u, 0x7fffffc0u - list) + list);
+}
 
-Part partOf(uint tid, uint group, uint4 draw, uint sceneTable, uint meshletView)
+// A group is one wave of 32 threads, and each takes four vertices and four triangles, one after the other, in so many turns. What they are is read for all
+// four side by side, in front of everything else.
+struct Turns {
+    uint4 slots;                // Which of the group's things a vertex belongs to,
+    uint4 ids;                  // the instance that is, as the draw's list has it,
+    uint4 indices;              // and the vertex: NONE where there is none.
+    uint4 triangles;            // With bit 30, or nought where there is none.
+    uint2 counts;               // How many vertices and triangles the group has: as its first thing says it.
+    uint first, things;         // Its first place in the draw, and how many things it has.
+    bool single;
+    uint meshletCount;
+};
+static const uint NONE = 0xffffffffu;
+
+Turns turnsOf(uint thread, uint group, uint4 draw, uint sceneTable, uint meshletView, uint listView)
 {
     ByteAddressBuffer mesh = ResourceDescriptorHeap[buf(meshletView).slot];
     const uint base = buf(meshletView).base, limit = 0x7fffffc0u - base;
     const uint2 header = mesh.Load2(base);
-    const uint groupIndex = group & 33554431u, shift = draw.y >> 29u;
-    Part p;
-    p.single = shift == 0u;
-    p.first = groupIndex;
-    p.vertexSlot = p.primitiveSlot = 0u;
-    uint lanes = 128u;
-    if (!p.single) {
+    const uint shift = draw.y >> 29u, indexStart = ((header.x << 4u) & 2097136u) | 12u;
+    Turns t;
+    t.single = shift == 0u;
+    t.first = (group & 33554431u) << shift;
+    t.meshletCount = header.x & 131071u;
+    t.slots = 0u;
+    uint4 primitives = 0u;
+    const uint4 tids = thread + uint4(0, 32, 64, 96);
+    Piece pieces[4];
+    [branch] if (t.single) {
+        pieces[0] = pieceOf(t.first, true, draw, sceneTable, t.meshletCount);
+        pieces[1] = pieces[2] = pieces[3] = pieces[0];
+    } else {
+        // Both divisors are seven-bit counts plus one; the numbers are below 128.
         const uint most = mesh.Load(12u + base);
-        // Both divisors are seven-bit counts plus one; tid is below 128.
-        p.first = groupIndex << shift;
-        lanes = (most & 127u) + 1u;
-        p.vertexSlot = tid / lanes;
-        p.primitiveSlot = tid / (((most >> 7u) & 127u) + 1u);
+        t.slots = tids / ((most & 127u) + 1u);
+        primitives = tids / (((most >> 7u) & 127u) + 1u);
+        [unroll] for (uint p = 0u; p < 4u; ++p)
+            pieces[p] = pieceOf(t.first + t.slots[p], false, draw, sceneTable, t.meshletCount);
     }
-    p.meshletCount = header.x & 131071u;
-    p.piece = pieceOf(p.first + p.vertexSlot, p.single, draw, sceneTable, p.meshletCount);
-    const uint2 meshlet = mesh.Load2(min(12u + (p.piece.meshlet << 4u), limit) + base);
-    const uint indexStart = ((header.x << 4u) & 2097136u) | 12u;
-    const uint vertices = 1u + (127u & meshlet.x), triangles = 1u + ((meshlet.x >> 7u) & 127u);
-    p.vertexStart = ((meshlet.x << 2u) & 65536u) | (65535u & meshlet.y);
-    p.triangles = (meshlet.x >> 7u) & 127u;
-    p.doubled = meshlet.x << 1u;
-    p.slots = p.places = 1u;
-    p.unused = 127u & meshlet.x;
-    uint bias = 0u, vertexLimit = vertices, vertexLane = tid, triangleLimit = triangles, triangleLane = tid;
-    if (!p.single) {
-        const uint count = p.places = min(p.first + (1u << shift), p.piece.places) - p.first;
-        // Pieces of several sizes do not say which of these places have a vertex.
-        p.slots = min(p.meshletCount > 1u ? 128u : count, 127u / lanes + 1u);
-        bias = vertices * p.primitiveSlot;
-        p.unused = triangles * p.primitiveSlot;
-        triangleLimit = count * triangles;
-        triangleLane = tid - p.unused;
-        vertexLimit = count * vertices;
-        vertexLane = tid - vertices * p.vertexSlot;
+    uint2 meshlets[4];
+    [unroll] for (uint m = 0u; m < 4u; ++m)
+        meshlets[m] = mesh.Load2(min(12u + (pieces[m].meshlet << 4u), limit) + base);
+    uint4 words, vertexAts, vertexWords;
+    bool4 hasVertex, hasTriangle;
+    t.things = 1u;
+    [unroll] for (uint q = 0u; q < 4u; ++q) {
+        const uint2 meshlet = meshlets[q];
+        const uint vertices = 1u + (127u & meshlet.x), triangles = 1u + ((meshlet.x >> 7u) & 127u);
+        const uint count = t.single ? 1u : min(t.first + (1u << shift), pieces[q].places) - t.first;
+        if (q == 0u) {
+            t.counts = count * uint2(vertices, triangles);
+            t.things = count;
+        }
+        hasVertex[q] = tids[q] < count * vertices;
+        hasTriangle[q] = tids[q] < count * triangles;
+        const uint vertexLane = tids[q] - vertices * t.slots[q], triangleLane = tids[q] - triangles * primitives[q];
+        const uint vertexStart = ((meshlet.x << 2u) & 65536u) | (65535u & meshlet.y);
+        vertexAts[q] = (vertexLane << 1u) + ((vertexStart << 1u) + (indexStart + (header.y << 2u)));
+        const uint triangleAt = ((triangleLane + (((meshlet.x << 1u) & 65536u) | (meshlet.y >> 16u))) << 2u) + indexStart;
+        vertexWords[q] = mesh.Load(min((2147483644u & vertexAts[q]) + base, 0x7fffffc0u));
+        words[q] = mesh.Load(min(triangleAt, limit) + base);
+        t.ids[q] = numberOf(pieces[q].instance, listView);
     }
-    p.counts = WaveReadLaneFirst(uint2(vertexLimit, triangleLimit));
-    p.hasVertex = tid < vertexLimit;
-    p.hasTriangle = tid < triangleLimit;
-    // Both words are read at once, before anybody asks whether the lane has a vertex and a triangle.
-    const uint vertexAt = (vertexLane << 1u) + ((p.vertexStart << 1u) + (indexStart + (header.y << 2u)));
-    const uint triangleAt = ((triangleLane + (((meshlet.x << 1u) & 65536u) | (meshlet.y >> 16u))) << 2u) + indexStart;
-    const uint vertexWord = mesh.Load(min((2147483644u & vertexAt) + base, 0x7fffffc0u)), word = mesh.Load(min(triangleAt, limit) + base);
-    p.index = ((vertexAt >> 1u) & 1u) == 1u ? vertexWord >> 16u : 65535u & vertexWord;
-    // Of a triangle only its packed word has to outlive the walks.
-    p.packedTriangle = (((127u & word) + bias) | ((((word >> 7u) & 127u) + bias) << 10u)) | ((((word >> 14u) & 127u) + bias) << 20u);
+    uint4 bias;
+    [unroll] for (uint r = 0u; r < 4u; ++r)
+        bias[r] = (1u + (127u & meshlets[r].x)) * primitives[r];
+    t.triangles = select(hasTriangle, (((127u & words) + bias) | ((((words >> 7u) & 127u) + bias) << 10u)) | ((((words >> 14u) & 127u) + bias) << 20u) | 0x40000000u, 0u);
+    t.indices = select(hasVertex, select((vertexAts & 2u) != 0u, vertexWords >> 16u, 65535u & vertexWords), NONE);
+    t.counts = WaveReadLaneFirst(t.counts);
+    t.things = WaveReadLaneFirst(t.things);
+    return t;
+}
+
+// What a thread has to do in one of its turns.
+struct Part { uint slot, id, index, triangle_; bool hasVertex; };
+uint pick(uint4 of, uint turn) { return turn < 2u ? (turn == 0u ? of.x : of.y) : (turn == 2u ? of.z : of.w); }
+Part partOf(Turns t, uint turn)
+{
+    Part p;
+    p.slot = pick(t.slots, turn);
+    p.id = pick(t.ids, turn);
+    p.index = pick(t.indices, turn);
+    p.triangle_ = pick(t.triangles, turn);
+    p.hasVertex = p.index != NONE;
     return p;
 }
 
-// How many vertices and triangles a group of several things has: as its first thing says it, for every lane alike. The pack's lets each wave go by a thing of
-// its own, and where those are of pieces of several sizes the waves disagree. The card goes by the first thread of the group.
-uint2 countsOf(Part p, uint4 draw, uint sceneTable, uint meshletView)
+// What the pack's leaves in the vertices and triangles no piece has: numbers of its search for them. Only a group of things whose pieces are of several
+// sizes has any.
+struct Leftovers { uint vertexSlot, primitiveSlot, vertexStart, triangles, unused, doubled, instance; };
+Leftovers leftoversOf(uint tid, Turns t, uint4 draw, uint sceneTable, uint meshletView)
 {
     ByteAddressBuffer mesh = ResourceDescriptorHeap[buf(meshletView).slot];
     const uint base = buf(meshletView).base;
-    const uint word = mesh.Load(min(12u + (pieceOf(p.first, false, draw, sceneTable, p.meshletCount).meshlet << 4u), 0x7fffffc0u - base) + base);
-    return WaveReadLaneFirst(p.places * uint2(1u + (127u & word), 1u + ((word >> 7u) & 127u)));
+    Leftovers l;
+    l.vertexSlot = l.primitiveSlot = 0u;
+    if (!t.single) {
+        const uint most = mesh.Load(12u + base);
+        l.vertexSlot = tid / ((most & 127u) + 1u);
+        l.primitiveSlot = tid / (((most >> 7u) & 127u) + 1u);
+    }
+    const Piece piece = pieceOf(t.first + l.vertexSlot, t.single, draw, sceneTable, t.meshletCount);
+    const uint2 meshlet = mesh.Load2(min(12u + (piece.meshlet << 4u), 0x7fffffc0u - base) + base);
+    l.vertexStart = ((meshlet.x << 2u) & 65536u) | (65535u & meshlet.y);
+    l.triangles = (meshlet.x >> 7u) & 127u;
+    l.unused = t.single ? 127u & meshlet.x : (l.triangles + 1u) * l.primitiveSlot;
+    l.doubled = meshlet.x << 1u;
+    l.instance = piece.instance;
+    return l;
 }
 
 // Some meshes and kinds of them have no wind at all. The whole group agrees on that.
@@ -157,13 +200,6 @@ struct Views {
 #endif
 };
 
-uint numberOf(uint instance, uint listView)
-{
-    ByteAddressBuffer lists = ResourceDescriptorHeap[buf(listView).slot];
-    uint list = buf(listView).base;
-    return lists.Load(min(instance << 2u, 0x7fffffc0u - list) + list);
-}
-
 Standing standingOf(uint id, Views views)
 {
     ByteAddressBuffer camera = ResourceDescriptorHeap[buf(views.camera).slot];
@@ -179,68 +215,81 @@ Standing standingOf(uint id, Views views)
     return it;
 }
 
-// The winds of the thing a lane's vertex belongs to, for a group that has wind: every lane has to come here.
-// The two ways stand side by side. In one loop the group's memory costs groups without wind a tenth of their time.
-Swayed windsOf(uint tid, Part part, uint4 draw, uint sceneTable, Views views, uint recordView, uint constantsView, uint eyeView, uint viewBits, uint kind)
+// What the lanes of the wave found out for the things from place `first` on.
+struct Winds { Found found; uint3 seeds; };
+Winds windsFrom(uint first, Turns t, uint4 draw, uint sceneTable, Views views, uint recordView, uint constantsView, uint eyeView, uint viewBits, uint kind)
 {
-    Swayed wind = (Swayed)0;
-    Found found = (Found)0;
-    uint3 seeds = 0u;
-    [branch] if (part.slots <= FEW) {
-        const uint slot = tid / JOBS;
-        if (slot < part.slots) {
-            const uint instance = part.single ? part.piece.instance : pieceOf(part.first + slot, part.single, draw, sceneTable, part.meshletCount).instance;
-            const Standing it = standingOf(numberOf(instance, views.list), views);
-            seeds = seedsOf(it.seed) | uint3(it.windy ? WINDY : 0u, 0u, 0u);
-            found = windFor(tid % JOBS, it, sceneOf(sceneTable, recordView, constantsView, views.camera, eyeView, viewBits, kind));
-        }
-        if (tid < FEW * JOBS) {
-            sharedWinds[tid] = found.way;
-            sharedWeights[tid] = float2(found.weight, found.stir);
-            if (tid % JOBS == 0u)
-                sharedSeeds[slot] = seeds;
-        }
-        GroupMemoryBarrierWithGroupSync();
-        wind = windsOfGroup(min(part.vertexSlot, FEW - 1u));
-    } else {
-        const uint end = WaveActiveMax(select(part.hasVertex, part.vertexSlot + 1u, 0u)), lane = WaveGetLaneIndex();
-        uint first = WaveActiveMin(part.vertexSlot);
-        // Once round, but for things of so few vertices that a wave has more of them than it can work for. What a draw says for
-        // itself is asked first: a loop that hangs on the waves alone is dearer, run or not.
-        do {
-            const uint slot = first + lane / JOBS;
-            if (slot < end) {
-                const uint instance = part.single ? part.piece.instance : pieceOf(part.first + slot, part.single, draw, sceneTable, part.meshletCount).instance;
-                const Standing it = standingOf(numberOf(instance, views.list), views);
-                seeds = seedsOf(it.seed) | uint3(it.windy ? WINDY : 0u, 0u, 0u);
-                found = windFor(lane % JOBS, it, sceneOf(sceneTable, recordView, constantsView, views.camera, eyeView, viewBits, kind));
-            }
-            const uint at = part.vertexSlot - first;
-            const Swayed there = windsAt(min(at, PLACES - 1u), found, seeds);
-            if (at < PLACES)
-                wind = there;
-            first += PLACES;
-#ifdef LAST_FRAME
-        } while ((1u << (draw.y >> 29u)) > PLACES && first < end);
-#else
-        // (With two winds a thing a wave has too many things only where they have one vertex each, and no triangle.)
-        } while (false);
-#endif
+    Winds w = (Winds)0;
+    const uint lane = WaveGetLaneIndex(), slot = first + lane / JOBS;
+    if (slot < t.things) {
+        uint id = t.ids.x;
+        [branch] if (!t.single)
+            id = numberOf(pieceOf(t.first + slot, false, draw, sceneTable, t.meshletCount).instance, views.list);
+        const Standing it = standingOf(id, views);
+        w.seeds = seedsOf(it.seed) | uint3(it.windy ? WINDY : 0u, 0u, 0u);
+        w.found = windFor(lane % JOBS, it, sceneOf(sceneTable, recordView, constantsView, views.camera, eyeView, viewBits, kind));
     }
+    return w;
+}
+
+// The winds of up to ROUNDS times PLACES things, found out once, in front of the turns. (With four winds a thing a second round of them costs the turns more to
+// pick from than it saves.)
+#ifdef LAST_FRAME
+static const uint ROUNDS = 1u;
+#else
+static const uint ROUNDS = 2u;
+#endif
+struct Ahead { Winds first, second; };
+Ahead windsAhead(Turns t, uint4 draw, uint sceneTable, Views views, uint recordView, uint constantsView, uint eyeView, uint viewBits, uint kind)
+{
+    Ahead a = (Ahead)0;
+    [branch] if (t.things <= ROUNDS * PLACES) {
+        a.first = windsFrom(0u, t, draw, sceneTable, views, recordView, constantsView, eyeView, viewBits, kind);
+        [branch] if (ROUNDS > 1u && t.things > PLACES)
+            a.second = windsFrom(PLACES, t, draw, sceneTable, views, recordView, constantsView, eyeView, viewBits, kind);
+    }
+    return a;
+}
+
+// The winds of the thing a lane's vertex belongs to in this turn. Every lane has to come here. A group of more things than are `ahead`, which are of very few
+// vertices, finds out in each turn what that needs.
+Swayed windsOf(Ahead ahead, Part part, Turns t, uint4 draw, uint sceneTable, Views views, uint recordView, uint constantsView, uint eyeView, uint viewBits, uint kind)
+{
+    [branch] if (t.things <= PLACES)
+        return windsAt(min(part.slot, PLACES - 1u), ahead.first.found, ahead.first.seeds);
+    [branch] if (ROUNDS > 1u && t.things <= ROUNDS * PLACES) {
+        const uint place = part.slot % PLACES;
+        const Swayed one = windsAt(place, ahead.first.found, ahead.first.seeds), other = windsAt(place, ahead.second.found, ahead.second.seeds);
+        if (part.slot < PLACES)
+            return one;
+        return other;
+    }
+    Swayed wind = (Swayed)0;
+    const uint end = WaveActiveMax(select(part.hasVertex, part.slot + 1u, 0u));
+    uint first = WaveActiveMin(part.slot);
+    [loop] do {
+        const Winds w = windsFrom(first, t, draw, sceneTable, views, recordView, constantsView, eyeView, viewBits, kind);
+        const uint at = part.slot - first;
+        const Swayed there = windsAt(min(at, PLACES - 1u), w.found, w.seeds);
+        if (at < PLACES)
+            wind = there;
+        first += PLACES;
+    } while (first < end);
     return wind;
 }
 
 // ---- The vertex as the file has it.
 
-float3 localOf(uint stream, uint index, float4 least, float4 size)
+float3 placeFrom(uint2 w, float4 least, float4 size)
 {
-    const uint2 w = vertexData.Load2(streamAddress(stream, index));
     const float x = mad(float(w.x >> 8u), size.x, least.x);
     const float y = mad(float((w.x & 255u) | ((w.y << 8u) & 16776960u)), size.y, least.y);
     const float z = mad(float(w.y >> 16u), size.z, least.z);
     const uint order = asuint(least.w);
     return order == 0u ? float3(z, y, x) : order == 1u ? float3(y, z, x) : float3(x, y, z);
 }
+
+float3 localOf(uint stream, uint index, float4 least, float4 size) { return placeFrom(vertexData.Load2(streamAddress(stream, index)), least, size); }
 
 float3 colourOf(uint stream, uint index)
 {
@@ -412,7 +461,7 @@ Pose poseOf(Hold h, uint2 sets, uint bonesView)
 // that no piece has.
 uint3 trianglesOf(Part p, uint leftover, uint vertexCount, bool invalid)
 {
-    const uint packed = select(p.hasTriangle, p.packedTriangle, leftover);
+    const uint packed = select(p.triangle_ != 0u, p.triangle_, leftover);
     const uint3 indices = (packed >> uint3(0, 10, 20)) & 1023u;
     const bool valid = !invalid & (asint(packed) >= 0) & all(indices < vertexCount);
     return valid ? indices : uint3(0, 0, 0);

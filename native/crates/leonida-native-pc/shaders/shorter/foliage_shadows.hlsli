@@ -29,8 +29,6 @@ static const uint BONES = 20u, KINDS = 100u, DETAILS = 200u, TIMES = 220u, TILES
 #else
 static const uint BONES = 8u, KINDS = 60u, DETAILS = 128u, TIMES = 144u, TILES = 192u, LISTS = 232u, PATCHES = 236u, GROUND = 376u;
 #endif
-// These hand on so little that a card holds no fewer groups for what sixteen things share.
-#define FEW 16u
 #include "foliage_mesh.hlsli"
 
 struct Output {
@@ -44,9 +42,9 @@ struct Output {
 #endif
 };
 
-[numthreads(128, 1, 1)]
+[numthreads(32, 1, 1)]
 [outputtopology("triangle")]
-void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID,
+void main(uint thread : SV_GroupIndex, uint3 group : SV_GroupID,
           out vertices Output verts[128], out indices uint3 tris[128])
 {
     const uint rootOffset = root[4u].y;
@@ -83,8 +81,7 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID,
     const uint bonesView = descriptors.Load(sceneTable + BONES);
 #endif
     const float4 least = vertexData.Load<float4>(96u), size = vertexData.Load<float4>(112u);
-    const Part part = partOf(tid, group.x, draw, sceneTable, meshletView);
-    const uint index = part.index;
+    const Turns turns = turnsOf(thread, group.x, draw, sceneTable, meshletView, views.list);
     uint kind;
 #ifdef LAMP
     ByteAddressBuffer lamp = ResourceDescriptorHeap[buf(lampView).slot];
@@ -93,116 +90,132 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID,
 #else
     const bool blows = blowsOn(views.mesh, sceneTable, kind);
 #endif
-    const uint2 counts = part.single ? part.counts : countsOf(part, draw, sceneTable, meshletView);
-    // The vertex is read at once by every lane, whether there is wind or not.
-#ifdef FLUTTERS
-    const float3 colour = colourOf(streams.y, index);
+    const bool invalid = any(turns.counts == 0u) | any(turns.counts > 128u);
+    const uint vertexCount = select(invalid, 1u, turns.counts.x), triangleCount = select(invalid, 1u, turns.counts.y);
+    SetMeshOutputCounts(vertexCount, triangleCount);
+    Ahead ahead = (Ahead)0;
+    [branch] if (blows)
+        ahead = windsAhead(turns, draw, sceneTable, views, recordView, constantsView, eyeView, viewBits, kind);
+    // What the draw has for all of its vertices, and a group of one thing for all of its own, is read once.
+    ByteAddressBuffer camera = ResourceDescriptorHeap[buf(views.camera).slot];
+    const uint cameraBase = cbv(views.camera).base;
+    const float4 eye = camera.Load<float4>(cameraBase + 208u);
+#ifdef LAMP
+    const float3 stands = lamp.Load<float3>(lampBase + 400u);
+    const float2 cells = trunc(0.03125f * stands.xy);
+    const float4 c0 = lamp.Load<float4>(lampBase + 464u), c1 = lamp.Load<float4>(lampBase + 480u);
+    const float4 c2 = lamp.Load<float4>(lampBase + 496u), c3 = lamp.Load<float4>(lampBase + 512u);
 #else
-    const float4 colour = colourAlphaOf(streams.y, index);
+    const float4 c0 = camera.Load<float4>(cameraBase + 352u), c1 = camera.Load<float4>(cameraBase + 368u);
+    const float4 c2 = camera.Load<float4>(cameraBase + 384u), c3 = camera.Load<float4>(cameraBase + 400u);
 #endif
-    const float3 place = localOf(streams.x, index, least, size);
-    const uint number = uint(mad(255.0f, colour.x, 0.5f));
-    const uint id = numberOf(part.piece.instance, views.list);
-#ifdef SKINNED
-    const uint weights = vertexData.Load(streamAddress(boneStreams.x, index));
-#endif
-    Shifts moved = (Shifts)0;
-    Swayed wind = (Swayed)0;
-    bool windy = false;
-    [branch] if (blows) {
-        wind = windsOf(tid, part, draw, sceneTable, views, recordView, constantsView, eyeView, viewBits, kind);
-        windy = part.hasVertex & ((wind.seeds.x & WINDY) != 0u);
-        if (windy)
-            moved = swayedBy(wind, place, number, recordView, sceneTable);
-    }
-
-    Output vertex = (Output)0;
-    // What the pack's program leaves in the vertices and triangles no piece has.
-    uint leftover;
-#if defined(LAMP)
-    vertex.t1 = asfloat(uint2(part.primitiveSlot, part.vertexStart));
-    leftover = part.unused;
-#elif defined(SKINNED) && defined(FLUTTERS)
-    vertex.t0 = asfloat(uint2(part.primitiveSlot, part.vertexStart));
-    vertex.color.xy = asfloat(uint2(part.unused, part.triangles));
-    leftover = part.piece.instance;
-#elif defined(FLUTTERS)
-    vertex.t0.x = asfloat(part.triangles);
-    vertex.color.y = asfloat(part.single ? 0u : part.unused);
-    leftover = part.primitiveSlot;
-#else
-    vertex.t0 = asfloat(uint2(part.single ? 0u : part.unused, part.primitiveSlot));
-#ifndef SKINNED
-    vertex.color.x = asfloat(part.triangles);
-#endif
-    leftover = part.doubled;
-#endif
-    if (part.hasVertex) {
-        float3 now = place;
-#ifdef SKINNED
-        const Pose pose = poseOf(holdOf(weights, boneStreams.z, index), setOf(setView, skinView, 48u, id), bonesView);
-        now = movedBy(pose.now, place);
-#endif
+    ByteAddressBuffer masks = ResourceDescriptorHeap[buf(maskView).slot];
+    Place at = placeOf(views.rowsNow, turns.ids.x, eye);
+    uint shown = masks.Load((((65535u & turns.ids.x) >> 5u) << 2u) + buf(maskView).base);
+    [loop] for (uint turn = 0u; turn < 4u; ++turn) {
+        const Part part = partOf(turns, turn);
+        const uint tid = thread + 32u * turn, index = part.hasVertex ? part.index : 0u;    // (The vertices' view has no bound: vertex 0 where there is none.)
+        // The vertex is read at once by every lane, whether there is wind or not.
 #ifdef FLUTTERS
-        // (Only the leaves ask for its directions.)
-        [branch] if (windy) {
-            Directions d = directionsOf(vertexData.Load(streamAddress(streams.z, index)));
+        const float3 colour = colourOf(streams.y, index);
+#else
+        const float4 colour = colourAlphaOf(streams.y, index);
+#endif
+        const float3 place = localOf(streams.x, index, least, size);
+        const uint number = uint(mad(255.0f, colour.x, 0.5f));
+        const uint id = part.id;
 #ifdef SKINNED
-            d.normal = rotatedBy(pose.now, d.normal);
-#ifndef LAMP   // (the title leaves it as it is there)
-            d.tangent = rotatedBy(pose.now, d.tangent);
+        const uint weights = vertexData.Load(streamAddress(boneStreams.x, index));
 #endif
-#endif
-            moved = flutterOf(moved, colour.y, colour.z, d.tangent, bitangentOf(d), d.normal, wind, constantsView, sceneTable);
+        Shifts moved = (Shifts)0;
+        Swayed wind = (Swayed)0;
+        bool windy = false;
+        [branch] if (blows) {
+            wind = windsOf(ahead, part, turns, draw, sceneTable, views, recordView, constantsView, eyeView, viewBits, kind);
+            windy = part.hasVertex & ((wind.seeds.x & WINDY) != 0u);
+            if (windy)
+                moved = swayedBy(wind, place, number, recordView, sceneTable);
         }
-#endif
-        now = now + moved.now;
 
-        ByteAddressBuffer camera = ResourceDescriptorHeap[buf(views.camera).slot];
-        const uint cameraBase = cbv(views.camera).base;
-        const float4 eye = camera.Load<float4>(cameraBase + 208u);
-        const Place at = placeOf(views.rowsNow, id, eye);
-        float3 world = mad(now.z, at.z.xyz, mad(now.y, at.y.xyz, now.x * at.x.xyz)) + at.at;
-        ByteAddressBuffer masks = ResourceDescriptorHeap[buf(maskView).slot];
-        const uint hidden = masks.Load((((65535u & id) >> 5u) << 2u) + buf(maskView).base) & (1u << (id & 31u));
-#ifdef LAMP
-        // From the camera's cell to the lamp's place.
-        const float3 stands = lamp.Load<float3>(lampBase + 400u);
-        const float2 turns = trunc(0.03125f * stands.xy);
-        world = float3(mad(-32.0f, turns - cellOf(eye.w), mad(32.0f, turns, (eye.xy + world.xy) - stands.xy)), world.z - (stands.z - eye.z));
-        const float4 c0 = lamp.Load<float4>(lampBase + 464u), c1 = lamp.Load<float4>(lampBase + 480u);
-        const float4 c2 = lamp.Load<float4>(lampBase + 496u), c3 = lamp.Load<float4>(lampBase + 512u);
+        Output vertex = (Output)0;
+        uint leftover = 0u;
+        [branch] if (!part.hasVertex && tid < max(vertexCount, triangleCount)) {
+            const Leftovers l = leftoversOf(tid, turns, draw, sceneTable, meshletView);
+#if defined(LAMP)
+            vertex.t1 = asfloat(uint2(l.primitiveSlot, l.vertexStart));
+            leftover = l.unused;
+#elif defined(SKINNED) && defined(FLUTTERS)
+            vertex.t0 = asfloat(uint2(l.primitiveSlot, l.vertexStart));
+            vertex.color.xy = asfloat(uint2(l.unused, l.triangles));
+            leftover = l.instance;
+#elif defined(FLUTTERS)
+            vertex.t0.x = asfloat(l.triangles);
+            vertex.color.y = asfloat(turns.single ? 0u : l.unused);
+            leftover = l.primitiveSlot;
 #else
-        const float4 c0 = camera.Load<float4>(cameraBase + 352u), c1 = camera.Load<float4>(cameraBase + 368u);
-        const float4 c2 = camera.Load<float4>(cameraBase + 384u), c3 = camera.Load<float4>(cameraBase + 400u);
+            vertex.t0 = asfloat(uint2(turns.single ? 0u : l.unused, l.primitiveSlot));
+#ifndef SKINNED
+            vertex.color.x = asfloat(l.triangles);
 #endif
-        precise float4 clip = c3 + mad(c2, world.z, mad(c1, world.y, c0 * world.x));
+            leftover = l.doubled;
+#endif
+        }
+        if (part.hasVertex) {
+            [branch] if (!turns.single) {
+                at = placeOf(views.rowsNow, id, eye);
+                shown = masks.Load((((65535u & id) >> 5u) << 2u) + buf(maskView).base);
+            }
+            float3 now = place;
+#ifdef SKINNED
+            const Pose pose = poseOf(holdOf(weights, boneStreams.z, index), setOf(setView, skinView, 48u, id), bonesView);
+            now = movedBy(pose.now, place);
+#endif
+#ifdef FLUTTERS
+            // (Only the leaves ask for its directions.)
+            [branch] if (windy) {
+                Directions d = directionsOf(vertexData.Load(streamAddress(streams.z, index)));
+#ifdef SKINNED
+                d.normal = rotatedBy(pose.now, d.normal);
+#ifndef LAMP   // (the title leaves it as it is there)
+                d.tangent = rotatedBy(pose.now, d.tangent);
+#endif
+#endif
+                moved = flutterOf(moved, colour.y, colour.z, d.tangent, bitangentOf(d), d.normal, wind, constantsView, sceneTable);
+            }
+#endif
+            now = now + moved.now;
 
-        vertex.pos = select(hidden != 0u, float4(0, 0, 0, 1), clip);
+            float3 world = mad(now.z, at.z.xyz, mad(now.y, at.y.xyz, now.x * at.x.xyz)) + at.at;
+            const uint hidden = shown & (1u << (id & 31u));
 #ifdef LAMP
-        vertex.t0 = world;
-        vertex.t1 = coordinateOf(streams.w, index, size.w);
+            // From the camera's cell to the lamp's place.
+            world = float3(mad(-32.0f, cells - cellOf(eye.w), mad(32.0f, cells, (eye.xy + world.xy) - stands.xy)), world.z - (stands.z - eye.z));
+#endif
+            precise float4 clip = c3 + mad(c2, world.z, mad(c1, world.y, c0 * world.x));
+
+            vertex.pos = select(hidden != 0u, float4(0, 0, 0, 1), clip);
+#ifdef LAMP
+            vertex.t0 = world;
+            vertex.t1 = coordinateOf(streams.w, index, size.w);
 #else
-        vertex.t0 = coordinateOf(streams.w, index, size.w);
+            vertex.t0 = coordinateOf(streams.w, index, size.w);
 #endif
 #if defined(LAMP)
 #elif defined(FLUTTERS)
-        vertex.color = float4(colour, asfloat(0x3b808081u) * float((id >> 16u) & 255u));
+            vertex.color = float4(colour, asfloat(0x3b808081u) * float((id >> 16u) & 255u));
 #else
-        vertex.color = colour;
+            vertex.color = colour;
 #endif
 #if defined(SKINNED) && defined(FLUTTERS) && !defined(LAMP)
-        leftover = asuint(vertex.color.w);
+            leftover = asuint(vertex.color.w);
 #else
-        leftover = hidden;
+            leftover = hidden;
 #endif
-    }
+        }
 
-    const bool invalid = any(counts == 0u) | any(counts > 128u);
-    const uint vertexCount = select(invalid, 1u, counts.x), triangleCount = select(invalid, 1u, counts.y);
-    SetMeshOutputCounts(vertexCount, triangleCount);
-    if (tid < triangleCount)
-        tris[tid] = trianglesOf(part, leftover, vertexCount, invalid);
-    if (!invalid & (tid < vertexCount))
-        verts[tid] = vertex;
+        if (tid < triangleCount)
+            tris[tid] = trianglesOf(part, leftover, vertexCount, invalid);
+        if (!invalid & (tid < vertexCount))
+            verts[tid] = vertex;
+    }
 }

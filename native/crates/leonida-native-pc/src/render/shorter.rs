@@ -49,24 +49,25 @@
 //! places at a time, for 4 to 18 % less, and writes the same words.
 //! Two mesh programs, the foliage of props without and with bones (adc5c689, 89a62261), work the wind out once for a thing and not in every thread. They hand on the
 //! triangles and vertices of the pack's, bit for bit (`alike/mesh.rs`; where a vertex was in the frame before is a last bit off in a few of ten thousand), for
-//! 44 to 54 % less than the pack's two-lane form where there is wind, and 27 to 32 % less with sixteen things to a group. Without wind that form is slower than the
-//! pack's plain one; ours is 6 % quicker than the plain one without bones, and within 3 % of it with them.
+//! a third to three fifths less than the pack's two-lane form where there is wind. (Of their layout, and of what they take beside the pack's plain one, see below.)
 //! A third (da22b2ad, rigid things behind a clip plane) has four vertices to a thread and its reads in stages: 41 % less than the pack's, where the one before it
 //! had 17 (other cards keep that one); places, clip distances and colours are bit for bit the pack's. Coordinates and directions end on other last bits, in fewer vertices than before.
 //! Two more (0a2ea81c and 29f7805f, things hung on bones) ask for all they can at a time. They have a packed form as well ([`packed`]), for the pack's pairs run
 //! packed and what is handed on weighs most: 3 to 37 % and 19 to 24 % less than the pack's packed form, with the same values bit for bit.
-//! The shadows of the foliage with bones (9b330a4c, and ff2afa5e, whose leaves flutter) share the wind in the same way: 45 to 51 % less than the pack's where there is
-//! wind, a third less with sixteen things to a group, 3 to 10 % less without wind.
+//! The shadows of the foliage with bones (9b330a4c, and ff2afa5e, whose leaves flutter) share the wind in the same way.
 //! Seven more rigid ones have four vertices to a thread and all their reads in front: 9bfc2a16, 8f690b0f, 41746154, 3a087a87, 89036e16, ba8d52f4 and cf43bdbf take
 //! 25 to 53 % less than the pack's, and packed 28 to 54 % less than its packed form, with the same words (made-up draws with a real pixel program behind, RTX 4070 Laptop).
 //! Fifteen that draw rigid things into the depth and the shadow maps (`rigid_depth_one.hlsli`, `rigid_depth_many.hlsli`) keep back what cannot be in the picture they draw: a group
 //! hands on nothing if the box of its thing, or all its vertices, lie beyond one side of that very picture, which for a shadow is the light's. What is merely in front or behind is
 //! handed on, for a shadow falls from there. Of what the pack's hand on, every triangle whose corners are not all beyond one and the same side is there, word for
 //! word (`beside` in `alike/mesh.rs`: views from anywhere, a light's far and near). 12 to 24 % less where nearly all is in the picture, 17 to 61 % where most is not.
-//! Three more shadows of foliage share the wind in that way (55157e53 and 93b71eca, props that stand still; 910b4be0, with bones, by a lamp): 31 to 58 % less in wind (one draw of 910b4be0
-//! 8 %), 8 to 15 % less without. With 32 things of three vertices to a group 910b4be0 and 93b71eca are 3 and 7 % slower, as the two before them.
-//! Plants that sway in layers, in the picture (903776ba): 50 to 84 % less in wind, as the pack's without, packed or not. Every place and every triangle is the same; a direction
-//! ends on another last bit of its half in up to 33 of ten thousands of vertices, and the place of the frame before on one of its float in up to 10.
+//! Three more shadows of foliage do so too (55157e53 and 93b71eca, props that stand still; 910b4be0, with bones, by a lamp), and plants that sway in layers, in the
+//! picture (903776ba), and that flutter or lean over as a whole (ca2eb17e).
+//! All nine of them have groups of 32 threads that take four vertices each (`foliage_mesh.hlsli`), and what the group needs but once is read once, in front: 8 to
+//! 34 % less than the pack's without wind, 46 to 86 % less in wind (one draw of 910b4be0 16 to 18 %, plants that lean as a whole 10 to 24 %), 32 to 81 % with sixteen things to a
+//! group. With 32 things of three vertices it is 6 to 59 %, but for 9b330a4c, which takes 2 to 6 % more there.
+//! Every place and every triangle is the same. Word for word the same are the seven of props; of 903776ba a direction ends on another last bit of its half in a few of ten
+//! thousand vertices, and of ca2eb17e the place of the frame before on other last bits of its floats, in most draws in a few vertices, of plants that lean in one of twenty.
 //! fd08d25a is 0a2ea81c with a second set of directions: 23 to 39 % less, packed 10 to 38 % less than the pack's packed form.
 //! Rigid things in layers that fade with distance (`rigid_layers.hlsli`, four vertices to a thread): 3e6992c0, 34 % less, and 792314ea, 31 to 32 %, with the same words. Cards of
 //! other makers keep the form 792314ea had before.
