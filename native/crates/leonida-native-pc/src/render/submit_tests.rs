@@ -1287,6 +1287,48 @@ fn a_heap_of_views_waits_for_both_queues() {
     b.quiet();
 }
 
+/// What a list's builds work in is free when the card is through with that list, however far the other queues are; and where the list never runs.
+#[test]
+fn what_builds_work_in_waits_for_the_queue_its_list_went_to() {
+    use super::super::benches::{self, Benches};
+    let Some(b) = Bench::new() else { return };
+    let all = Arc::<Benches>::default();
+    let record = || {
+        let mut open = b.s.open(true).unwrap();
+        // SAFETY: a fresh list of ours.
+        unsafe { open.list.Close().unwrap() };
+        let lent = all.lend(&b.gpu.device, 100, 1 << 20, &std::sync::Weak::new()).unwrap();
+        let mut held = benches::Held::new(&all, 1);
+        held.keeps(&lent);
+        open.bench = Some(held);
+        Order::Run(open)
+    };
+    // The first one's queue stands for a word. The second one's does not.
+    let (word, done) = (AtomicU64::new(0), <[Arc<Word>; 3]>::default());
+    let at = word.as_ptr() as u64;
+    b.s.go(1, vec![Order::Wait { address: at, value: 3 }, record()]);
+    b.s.signal(1, &done[0], 1);
+    b.s.go(2, vec![record()]);
+    let two = (all.counted(), all.told()[1]);
+    b.s.signal(2, &done[1], 1);
+    b.until("the second queue", || done[1].now() == 1);
+    let one = (done[0].now(), all.counted());
+    b.s.go(3, vec![Order::Write { address: at, value: 3 }]);
+    b.s.signal(3, &done[2], 1);
+    b.until("the first queue", || done[0].now() == 1);
+    // (Asked only now: a queue that stands for a word for good lets nobody go who fails before.)
+    assert_eq!(two, ([0, 2, 2], 1), "two lists of one context, at two queues");
+    assert_eq!(one, (0, [1, 2, 2]), "the second list's alone");
+    assert_eq!(all.counted(), [2, 2, 2]);
+    // The engine's list began anew, or there was nothing in ours.
+    b.s.forgotten(vec![record()]);
+    if let Order::Run(open) = record() {
+        b.s.waste(open);
+    }
+    assert_eq!((all.counted(), all.told()[1]), ([2, 2, 2], 1));
+    b.quiet();
+}
+
 /// Between two lists: no list without a signal behind it, and no queue that stands for a word nobody has the card say yet.
 #[test]
 fn a_moment_between_two_lists_is_one_on_every_queue() {

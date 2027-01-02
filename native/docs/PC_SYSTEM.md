@@ -445,7 +445,7 @@ had fewer long frames with it, others more.
 How many threads record a frame goes by the processor: half of its logical processors, six at least and eight at most. `LEONIDA_NATIVE_SUBRENDER_WORKERS=6` to `8` says
 another number, `5` leaves the title its own five and its compute queue. With `auto` it is two fewer than the cores (Intel's small ones are not counted): the title's
 five on up to seven cores, six on eight, eight from ten on. An added thread costs the render thread time also while it records nothing, and on a laptop with six fast cores
-eight of them do not all find one. Six and seven only where the compute queue stays on with them (`LEONIDA_NATIVE_ASYNC_KEPT`, by itself on NVIDIA's cards): without it the
+eight of them do not all find one. Six and seven only where the compute queue stays on with them (`LEONIDA_NATIVE_ASYNC_KEPT=1`): without it the
 card waits for what fewer threads record, so there `auto` changes nothing from eight cores on. Not measured yet, so it has to be asked for.
 
 Where a processor has fast and slow cores, `LEONIDA_NATIVE_THREAD_PLACES=1` has the threads that draw and record prefer the fast ones, and the two no frame waits for, which

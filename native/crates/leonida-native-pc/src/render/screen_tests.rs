@@ -281,6 +281,31 @@ fn presents_go_round_with_few_lists_and_let_go_of_what_they_showed() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
+/// A queue can stand at the window's present, or behind it for whoever makes pictures there: in no list of ours, and at no word of the game's. So the report on a card that stands has the
+/// last present. (In a process of its own: other tests present as well.)
+#[test]
+fn the_report_on_a_card_that_stands_has_the_last_present() {
+    const HERE: &str = "LEONIDA_NATIVE_TEST_LAST_PRESENT";
+    if std::env::var_os(HERE).is_none() {
+        let test = concat!(module_path!(), "::the_report_on_a_card_that_stands_has_the_last_present").split_once("::").unwrap().1;
+        let ran = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", test, "--nocapture"]).env(HERE, "1").output().unwrap();
+        let said = String::from_utf8_lossy(&ran.stdout);
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&ran.stderr));
+        return;
+    }
+    let Some(gpu) = Gpu::get() else { return };
+    let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+    let screen = Screen::new(&gpu.device, gpu.queue.clone(), textures.clone(), Box::new(Never), hidden, |_| Vec::new()).unwrap();
+    let scene = 0x100usize;
+    let _held = texture(&gpu, &textures, scene, [64, 32], 28, |x, y| x * y);
+    let before = crate::render::how_far();
+    assert!(before.contains("; the window has shown nothing yet"), "{before}");
+    // SAFETY: a picture of the test's, there for the call.
+    unsafe { screen.show(1, &raw const *Box::leak(Box::new(plane(&scene, 0)))) };
+    let after = crate::render::how_far();
+    assert!(after.contains("; the window's last present, without generated pictures, began ") && after.contains(" s ago and came back after "), "{after}");
+}
+
 /// An overlay, say, that keeps the window's buffers when they go: other ones are to be seen all the same.
 #[test]
 fn a_window_whose_old_buffers_somebody_holds_shows_new_ones() {

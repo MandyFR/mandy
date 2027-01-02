@@ -170,6 +170,8 @@ struct Ran {
     marks: Vec<u64>,
     /// Its heap of views is its own until the card is through with it, on whatever queue ([`super::views`]).
     heap: Option<Bound>,
+    /// And so is what its builds work in ([`super::benches`]).
+    bench: Option<super::benches::Held>,
 }
 
 /// What goes out with the next call, and what is told of with the next signal.
@@ -326,7 +328,7 @@ impl Submission {
         let mut g = lock(&card.going);
         for order in orders {
             match order {
-                Order::Run(open) => {
+                Order::Run(mut open) => {
                     if broken.contains(&open.number) {
                         self.lost(open, &self.counts.broken);
                         continue;
@@ -342,7 +344,10 @@ impl Submission {
                             labels::went("run", which, open.name, 0);
                             g.group.push(Some(list));
                             g.names.push(open.name);
-                            g.ran.push(Ran { pair: open.number, marks: open.marks, heap: open.heap });
+                            if let Some(bench) = &mut open.bench {
+                                bench.goes(which);
+                            }
+                            g.ran.push(Ran { pair: open.number, marks: open.marks, heap: open.heap, bench: open.bench });
                             self.counts.ran[which].fetch_add(1, Relaxed);
                         }
                         _ => self.lost(open, &self.counts.wrong),
@@ -580,12 +585,12 @@ impl Submission {
                     }
                     landing.pop_front().expect("just seen")
                 };
-                for Ran { pair, marks, heap } in l.ran {
+                for Ran { pair, marks, heap, bench } in l.ran {
                     clock::landed(card.kind, pair, &marks);
                     super::work::landed(card.kind, pair);
                     super::rings::landed(pair);
                     // (Before its pair is free: where no list is begun, none has a heap of views.)
-                    drop(heap);
+                    drop((heap, bench));
                     self.give_back(pair);
                 }
                 for &(address, value) in &l.notes {
@@ -721,7 +726,7 @@ impl Submission {
                 (pair.noted, list) = (true, stands.clone());
             }
         }
-        Open { list, number, name: 0, heap: None, marks: Vec::new(), crumbs: Vec::new(), stood: Default::default() }
+        Open { list, number, name: 0, heap: None, bench: None, marks: Vec::new(), crumbs: Vec::new(), stood: Default::default() }
     }
 
     /// A list of ours that will not run.

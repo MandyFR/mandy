@@ -1620,6 +1620,109 @@ fn builds(all: &std::sync::Mutex<Vec<String>>) -> (Vec<String>, Vec<[u64; 4]>) {
     (said.iter().filter(|s| s.starts_with("build ")).cloned().collect(), places.collect())
 }
 
+/// Builds a structure and ends the list. Where the builder had its notes.
+fn built_in_a_list(s: &mut Scene, all: &std::sync::Mutex<Vec<String>>) -> u64 {
+    let geometry = s.geometry([57, 6], [3, 3], 0, HIGH + 0x400, HIGH + 0x100, 12);
+    let (record, at) = s.record(4, &[geometry], 0);
+    all.lock().unwrap().clear();
+    // SAFETY: a record of the test's.
+    unsafe { s.d.rec.build(&[record], &[at], &[]) };
+    s.d.rec.end();
+    let (_, places) = builds(all);
+    assert_eq!(places.len(), 1);
+    places[0][2]
+}
+
+/// A scene whose lists write down what they are told and stay at the card until a test says that it is through with them.
+fn at_the_card(list: ID3D12GraphicsCommandList7, compute: bool) -> Option<Scene> {
+    let mut s = Scene::with(Some(list))?;
+    s.d.rec = Recorder::new(s.d.r.clone(), s.d.ctx, compute, Arc::default()).expect("a recorder");
+    s.d.ran.lock().unwrap().at_the_card = Some(Vec::new());
+    Some(s)
+}
+
+/// The title gives lists of a compute context to whichever of four queues is free, and no wait of ours stands between two of them. So what one builds in is no
+/// other's until the card is through with it. Lists for graphics run one behind the other: all of them build in the same memory, as they always did.
+#[test]
+fn builds_of_lists_that_may_run_beside_each_other_work_in_memory_of_their_own() {
+    for compute in [false, true] {
+        let (all, list) = super::super::super::noted::tests::told(false, std::time::Duration::ZERO);
+        let Some(mut s) = at_the_card(list, compute) else { return };
+        let first = built_in_a_list(&mut s, all);
+        let second = built_in_a_list(&mut s, all);
+        if !compute {
+            assert_eq!(first, second, "the one behind the other");
+            assert!(!s.d.r.rays.line().contains("compute queues") && s.d.r.rays.counts.benches.load(Relaxed) == 1, "{}", s.d.r.rays.line());
+            continue;
+        }
+        assert_ne!(first, second, "the card is not through with the first list");
+        let third = built_in_a_list(&mut s, all);
+        assert!(third != first && third != second, "nor with either of them");
+        // (The second is through, before the first.)
+        s.d.ran.lock().unwrap().at_the_card.as_mut().unwrap().remove(1);
+        assert_eq!(built_in_a_list(&mut s, all), second, "what nobody has any more is taken again");
+        s.d.ran.lock().unwrap().at_the_card = Some(Vec::new());
+        assert!([first, second, third].contains(&built_in_a_list(&mut s, all)));
+    }
+}
+
+/// Where a batch is so long that it goes on in other lists, it works in the same memory there. That is another's only when the card is through with all of them.
+#[test]
+fn a_batch_that_is_cut_keeps_its_memory_until_both_lists_are_through() {
+    use super::super::super::card::{Intel, TEST_INTEL};
+    let (_, list) = super::super::super::noted::tests::told(false, std::time::Duration::ZERO);
+    TEST_INTEL.set(Some(Intel::Other));
+    let scene = at_the_card(list, true);
+    if let Some(mut s) = scene {
+        let of = |s: &mut Scene, n: usize| {
+            let geometry = s.geometry([0, 6], [0, 3], 0, 0, HIGH + 0x1000 + 36 * n as u64, 12);
+            s.record(ALLOW_COMPACTION | 4, &[geometry], 0)
+        };
+        let (records, places): (Vec<_>, Vec<_>) = (0..70).map(|n| of(&mut s, n)).unzip();
+        // SAFETY: records of the test's.
+        unsafe { s.d.rec.build(&records, &places, &[]) };
+        s.d.rec.end();
+        let pieces = || s.d.r.rays.lent.counted()[..2].to_vec();
+        let through = || drop(s.d.ran.lock().unwrap().at_the_card.as_mut().unwrap().remove(0));
+        let lists = s.d.ran.lock().unwrap().at_the_card.as_ref().unwrap().len();
+        assert!(lists > 1, "it was to be cut");
+        for left in (1..=lists).rev() {
+            assert_eq!(pieces(), [0, 1], "one memory, and the last {left} of {lists} lists have it still");
+            through();
+        }
+        assert_eq!(pieces(), [1, 1], "all of them are through");
+    }
+    TEST_INTEL.set(None);
+}
+
+/// A card that gives no more memory costs a list for a compute queue no build: it works in what the last one has, as all did before. Only where there is nothing at all
+/// it is left out, and the log says why.
+#[test]
+fn a_full_card_costs_no_build_where_there_is_memory_to_share() {
+    for first_ones in [true, false] {
+        let (all, list) = super::super::super::noted::tests::told(false, std::time::Duration::ZERO);
+        let Some(mut s) = at_the_card(list, true) else { return };
+        let first = first_ones.then(|| built_in_a_list(&mut s, all));
+        let lent = s.d.r.rays.lent.clone();
+        lent.none.store(true, Relaxed);
+        if let Some(first) = first {
+            assert_eq!(built_in_a_list(&mut s, all), first);
+            // (Not in the same breath: the line asks for the same lock.)
+            let whys = s.d.r.whys.lock().unwrap().len();
+            assert_eq!((lent.told()[0], whys), (1, 0), "{}", s.d.r.line());
+            assert!(s.d.r.rays.line().contains("; 1 times a list got what the last one still had (1 of them because the card gave none)"), "{}", s.d.r.rays.line());
+            continue;
+        }
+        let geometry = s.geometry([57, 6], [3, 3], 0, HIGH + 0x400, HIGH + 0x100, 12);
+        let (record, at) = s.record(4, &[geometry], 0);
+        // SAFETY: a record of the test's.
+        unsafe { s.d.rec.build(&[record], &[at], &[]) };
+        s.d.rec.end();
+        let said = s.d.r.whys.lock().unwrap().contains_key("the card gives none");
+        assert!(builds(all).1.is_empty() && said, "{}", s.d.r.line());
+    }
+}
+
 /// Whether a build was told of numbers, corners or boxes that lie at address 0.
 fn at_nought(said: &str) -> bool {
     said.split(", ").skip(1).any(|of| {

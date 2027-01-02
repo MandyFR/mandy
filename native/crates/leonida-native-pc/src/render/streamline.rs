@@ -23,6 +23,7 @@ use super::driver_profile::NVIDIA;
 use super::generate::{self, Copies, Inputs, Said, View, single};
 use super::arch::{self, Arch};
 use super::nvidia_files;
+use super::presents;
 use super::queues::Queue;
 
 #[path = "streamline_abi.rs"]
@@ -507,6 +508,8 @@ const GAVE_UP_WAITING: &str = "Wait on gpu fence timed out";
 
 /// When it did, the last times.
 static LATE: Mutex<Late> = Mutex::new(Late(VecDeque::new()));
+/// How often it said so in all, and when last ([`presents::now`]), for [`told`]: behind many other warnings of its own the log drops this one.
+static GAVE_UP: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 #[derive(Default)]
 struct Late(VecDeque<Instant>);
@@ -573,6 +576,8 @@ unsafe extern "C" fn says(kind: u32, text: *const c_char) {
     }
     if text.contains(GAVE_UP_WAITING) {
         LATE.lock().unwrap_or_else(|e| e.into_inner()).again(Instant::now());
+        GAVE_UP[0].fetch_add(1, Relaxed);
+        GAVE_UP[1].store(presents::now(), Relaxed);
     }
     static SAID: AtomicU64 = AtomicU64::new(0);
     if !matches!(kind, abi::LOG_ERROR | abi::LOG_WARN) {
@@ -1033,6 +1038,8 @@ struct State {
     fewer: Fewer,
     /// So many pictures to a frame are wanted, whatever the card or its driver allows.
     asked: u32,
+    /// A fence of its own, and the number that has once it is through with what it read of the last frame it generated from.
+    signal: Option<(ID3D12Fence, u64)>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State::NEW);
@@ -1060,6 +1067,7 @@ impl State {
         full: false,
         fewer: Fewer { told: 0, row: 0, makes: 0 },
         asked: 0,
+        signal: None,
     };
 }
 
@@ -1387,6 +1395,7 @@ pub(super) fn after_present() -> u32 {
     let code = unsafe { (f.get_state)(&abi::ViewportHandle::new(0), &mut said, std::ptr::null()) };
     state.shown += u64::from(said.num_frames_actually_presented);
     state.over += 1;
+    state.names(said.inputs_processing_completion_fence, said.last_present_inputs_processing_completion_fence_value);
     if code == abi::RESULT_WARN_OUT_OF_VRAM && !state.full {
         state.full = true;
         tracing::info!("Streamline: it says that the card's memory is full; it goes on");
@@ -1408,6 +1417,34 @@ pub(super) fn after_present() -> u32 {
     }
     let told = state.generated;
     state.fewer.came(told, said.num_frames_actually_presented)
+}
+
+impl State {
+    /// It named `fence` behind a present, and the number `n` of it.
+    fn names(&mut self, fence: *mut c_void, n: u64) {
+        match &mut self.signal {
+            Some((its, last)) if its.as_raw() == fence => *last = n,
+            // SAFETY: nothing, or a fence of Direct3D's (its header), there for the call. Kept is a reference of our own.
+            signal => *signal = unsafe { ID3D12Fence::from_raw_borrowed(&fence) }.map(|fence| (fence.clone(), n)),
+        }
+    }
+}
+
+/// How far it is, for the report on a card that stands. It has the queue that presents wait until its pictures are made, and that wait had no name in the log. (Nobody is
+/// waited for: a thread that stands in one of its calls has the state in its hands.)
+pub(super) fn told() -> String {
+    let signal = super::stood::soon(&STATE).map(|state| state.signal.clone());
+    let mut text = match signal {
+        None => "; how far Streamline is, is not said: a thread is in one of its calls".into(),
+        Some(None) => String::new(),
+        // SAFETY: a plain query.
+        Some(Some((fence, n))) => format!("; Streamline's own signal behind what it read of our frames: {} of {n}", unsafe { fence.GetCompletedValue() }),
+    };
+    let [times, last] = GAVE_UP.each_ref().map(|n| n.load(Relaxed));
+    if times != 0 {
+        text += &format!("; it said {times} times that it gave up waiting for the card, the last {:.1} s ago", presents::seconds(last, presents::now()));
+    }
+    text
 }
 
 /// The window's buffers are about to be made anew or to go. (Its memory stays for now: [`rested`], [`gives_back`].)

@@ -1,5 +1,6 @@
-//! The title's compute queue with more recording threads than the build's five. By itself on NVIDIA's cards of 10 GiB and more under Windows: of four
-//! measured two gain 5 to 9 %, one nothing to 10, and the one of 8 GB nothing, for three times the time in the calls that hand work over; `LEONIDA_NATIVE_ASYNC_KEPT=1` asks for it on any other, `=0` leaves it out.
+//! The title's compute queue with more recording threads than the build's five. Only for who asks, with
+//! `LEONIDA_NATIVE_ASYNC_KEPT=1` ([`asked`] says why). Of four of NVIDIA's cards measured two gain 5 to 9 %, one nothing to 10, and the one of 8 GB
+//! nothing, for three times the time in the calls that hand work over.
 //!
 //! Each recording thread has two contexts, one for each queue, and a context that records follows the textures' states in a track of its own: a
 //! texture's record has twelve. The render thread's two and ten are all the build needs for its five threads. But a track says nothing once a job is
@@ -72,24 +73,16 @@ thread_local! {
     static TOOK: Cell<Option<(u64, bool)>> = const { Cell::new(None) };
 }
 
-/// What the player says goes first; else by the kind of card, as whoever starts the game says it, and its `memory` in bytes (0: not known).
-fn by_itself(says: Option<&str>, card: Option<&str>, memory: u64, wine: bool) -> bool {
-    match says.map(str::trim) {
-        Some("1") => true,
-        Some("0") => false,
-        _ => !wine && !(1..10 << 30).contains(&memory) && card.is_some_and(|card| card.starts_with("nvidia")),
-    }
+/// Whether the player asks for it, with what `of` says of the program's surroundings. No card has it by itself: with two queues two batches of structures
+/// for rays may be built at once, and no game has shown yet that each of them has its memory to itself then.
+fn asked(of: impl Fn(&str) -> Option<String>) -> bool {
+    of("LEONIDA_NATIVE_ASYNC_KEPT").is_some_and(|says| says.trim() == "1")
 }
 
 /// Whether the added threads are to leave the queue on.
 pub(super) fn wanted() -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
-    *ASKED.get_or_init(|| {
-        let of = |name| std::env::var(name).ok();
-        // (Asked before there is a device.)
-        let memory = of(leonida_native_menu::does::CARD_BYTES).and_then(|bytes| bytes.trim().parse().ok()).unwrap_or(0);
-        by_itself(of("LEONIDA_NATIVE_ASYNC_KEPT").as_deref(), of(leonida_native_menu::does::CARD).as_deref(), memory, crate::panels::on_wine())
-    })
+    *ASKED.get_or_init(|| asked(|name| std::env::var(name).ok()))
 }
 
 /// Whether this kind of phase is lent a context for the compute queue.
@@ -332,19 +325,22 @@ pub(super) unsafe fn place(base: usize, threads: usize, detour: impl Fn(&str, us
 
 #[cfg(test)]
 mod tests {
-    use super::by_itself;
+    use super::asked;
 
     #[test]
-    fn it_is_on_by_itself_with_nvidias_larger_cards_under_windows_alone() {
-        const LARGE: u64 = 12 << 30;
-        let on = |card| by_itself(None, Some(card), LARGE, false);
-        assert_eq!(["nvidia-32", "amd-64-rdna2", "amd-64-later", "intel-16", ""].map(on), [true, false, false, false, false]);
-        assert!(!by_itself(None, None, LARGE, false) && !by_itself(None, Some("nvidia-32"), LARGE, true));
-        let of = |memory| by_itself(None, Some("nvidia-32"), memory, false);
-        assert_eq!([0, 8 << 30, (10 << 30) - 1, 10 << 30].map(of), [true, false, false, true]);
-        assert!(by_itself(Some("1"), Some("nvidia-32"), 8 << 30, false), "who asks for it has it");
-        assert!(by_itself(Some("1"), Some("amd-64-later"), LARGE, true) && !by_itself(Some(" 0 "), Some("nvidia-32"), LARGE, false));
-        assert!(by_itself(Some("yes"), Some("nvidia-32"), LARGE, false), "what is neither says nothing");
+    fn nobody_has_it_who_does_not_ask() {
+        // The largest of NVIDIA's cards, as whoever starts the game says it.
+        let with = |says: Option<&'static str>| {
+            move |name: &str| match name {
+                "LEONIDA_NATIVE_ASYNC_KEPT" => says.map(str::to_owned),
+                leonida_native_menu::does::CARD => Some("nvidia-32".to_owned()),
+                leonida_native_menu::does::CARD_BYTES => Some((24_u64 << 30).to_string()),
+                _ => None,
+            }
+        };
+        assert!(!asked(with(None)), "it is on by itself");
+        assert_eq!(["0", "", "yes"].map(|says| asked(with(Some(says)))), [false; 3], "what is not 1 does not ask");
+        assert_eq!(["1", " 1 "].map(|says| asked(with(Some(says)))), [true; 2], "who asks for it has it");
     }
 
     #[test]
