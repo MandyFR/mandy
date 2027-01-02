@@ -10,9 +10,9 @@
 //! ([`super::pipelines::Made::set`] says why that is done alone).
 //!
 //! That first time is another piece of work the driver leaves to whoever does it: 147 of the calls in that drive, 305 ms. Whoever made the pipeline does it
-//! now, before anybody else has it. That holds for every card.
+//! now, before anybody else has it. That holds for every card but Intel's.
 //!
-//! `LEONIDA_NATIVE_TAKEN_IN=0`: whoever draws does both, as it was. Nothing of this is done while lists are looked into ([`looked_into`]).
+//! `LEONIDA_NATIVE_TAKEN_IN=0`: whoever draws does both, as it was; so it is by itself with Intel's cards, where nobody has tried it yet (`=1`: there too). Nothing of this is done while lists are looked into ([`looked_into`]).
 //!
 //! To tell the driver that it has measured enough (`LEONIDA_NATIVE_RENDER_LEARN=enough`, [`super::driver`]) leaves as many such calls: 324 and 902 ms against 343 and
 //! 883 in two drives with every call timed. Nothing here depends on that word.
@@ -41,7 +41,11 @@ const LONG: Duration = Duration::from_micros(500);
 
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| super::stays_on(SWITCH))
+    *ON.get_or_init(wanted)
+}
+
+fn wanted() -> bool {
+    super::card::untried_on_intels(SWITCH, "setting pipelines beside the frame, before whoever draws does")
 }
 
 /// Whether somebody looks into what lists do: one that is written down or timed, or a runtime that keeps their commands. What is set here would be among it.
@@ -215,6 +219,21 @@ pub(super) fn rounds(device: &ID3D12Device, states: &[ID3D12PipelineState], n: u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With Intel's cards whoever draws does it all, as it was; with every other its maker and our thread do.
+    #[test]
+    fn whoever_draws_sets_a_pipeline_first_on_intels_cards() {
+        use super::super::card::{Intel, Radeon, TEST_INTEL, TEST_RADEON};
+        assert!(wanted(), "NVIDIA's, or one nobody knows");
+        TEST_RADEON.set(Some(Radeon::Later));
+        assert!(wanted(), "one of AMD's");
+        TEST_RADEON.set(None);
+        for card in [Intel::First, Intel::Second, Intel::Other] {
+            TEST_INTEL.set(Some(card));
+            assert!(!wanted(), "{card:?}");
+        }
+        TEST_INTEL.set(None);
+    }
 
     #[test]
     fn what_took_long_is_counted_once() {
