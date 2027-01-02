@@ -69,6 +69,9 @@
 //! Every place and every triangle is the same. Word for word the same are the seven of props; of 903776ba a direction ends on another last bit of its half in a few of ten
 //! thousand vertices, and of ca2eb17e the place of the frame before on other last bits of its floats, in most draws in a few vertices, of plants that lean in one of twenty.
 //! fd08d25a is 0a2ea81c with a second set of directions: 23 to 39 % less, packed 10 to 38 % less than the pack's packed form.
+//! What hangs on several weighted bones has a build for NVIDIA's cards and one for the others (18bbb989, the cloth of cars' roofs among it): a weight is a byte, and
+//! NVIDIA's pack makes one a share by one product, the others' in two terms. Up to 2.2.7 both kinds of card had the second. The game draws the depth of such
+//! a thing first, with another program, and where that put a vertex a last bit nearer the triangles round it were missing: black spots.
 //! Rigid things in layers that fade with distance (`rigid_layers.hlsli`, four vertices to a thread): 3e6992c0, 34 % less, and 792314ea, 31 to 32 %, with the same words. Cards of
 //! other makers keep the form 792314ea had before.
 //!
@@ -442,7 +445,7 @@ mod told;
 
 #[cfg(test)]
 mod tests {
-    use super::listing::Listing;
+    use super::listing::{Listing, shares_in_the_place};
     use super::*;
 
     #[test]
@@ -466,6 +469,29 @@ mod tests {
         let named = |s: &&Shorter| (s.stage != Stage::Compute).then(|| Listing::of(s.code).known_rows()).filter(|&n| n > 0).map(|n| format!("{:016x} {:?}: {n}", s.hash, s.stage));
         let wrong: Vec<String> = on_a_card(true, ALL).chain(ALL_PACKED).filter_map(|s| named(&s)).collect();
         assert!(wrong.is_empty(), "constants read at rows the driver knows: {wrong:?}");
+    }
+
+    /// The game draws the depth of some things first, with another program, and of the second draw keeps what is not behind that, by a last bit. NVIDIA's pack
+    /// makes a share of one out of a byte by one product, the packs for the others in two terms (`lower.rs` of the converter, `Numeric::Unorm`), and 126 of the
+    /// 256 bytes end on another last bit there. So what runs in the place of a program of a pack makes of bytes what that pack makes of them, wherever the
+    /// place of a vertex hangs on them: the weights of bones, say. (Cloth roofs of cars had black spots by it, where nothing was drawn over the depth.)
+    #[test]
+    fn a_place_is_made_of_bytes_as_the_cards_pack_makes_them() {
+        let meshes = |nvidia| on_a_card(nvidia, ALL).filter(|s| s.stage == Stage::Mesh);
+        let named = |s: &Shorter, [one, two]: [usize; 2]| format!("{:016x}: {one} by one product, {two} in two terms", s.hash);
+        let all: Vec<_> = meshes(true).chain(ALL_PACKED).map(|s| (s, shares_in_the_place(s.code))).collect();
+        // (5cde73a5, and what else runs its form, has the same fault and is still to be mended.)
+        let open = all.iter().find(|(s, _)| s.hash == 0x5cde_73a5_84c9_955a).expect("a row").0.code;
+        let wrong: Vec<String> = all.iter().filter(|(s, [_, two])| *two > 0 && s.code != open).map(|(s, n)| named(s, *n)).collect();
+        assert!(wrong.is_empty(), "other than NVIDIA's pack: {wrong:#?}");
+        let others: Vec<_> = meshes(false).map(|s| (s, shares_in_the_place(s.code))).collect();
+        let wrong: Vec<String> = others.iter().filter(|(_, [one, _])| *one > 0).map(|(s, n)| named(s, *n)).collect();
+        assert!(wrong.is_empty(), "other than the other cards' packs: {wrong:#?}");
+        // (And it sees them: four weights each.)
+        for hash in [0x18bb_b989_c875_c8fb] {
+            let of = |all: &[(&Shorter, [usize; 2])]| all.iter().find(|(s, _)| s.hash == hash).expect("a row").1;
+            assert_eq!([of(&all), of(&others)], [[4, 0], [0, 4]], "{hash:016x}");
+        }
     }
 
     /// The packs of other cards hand in no nought. Where NVIDIA's have it stand the shifts of the raw views, and who took them for a nought would read every

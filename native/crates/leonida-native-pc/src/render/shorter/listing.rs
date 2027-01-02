@@ -138,11 +138,77 @@ impl Listing {
         [met, free]
     }
 
+    /// How the whole numbers a vertex keeps in few bits become shares of one on their way into its place (`SV_Position`, output `place`): how many by one product
+    /// with 1 / (2^n - 1), and how many in two terms, x * a + x * b. Followed from the place back to what is read.
+    fn shares_in(&self, place: u32) -> [usize; 2] {
+        let program = Blocks::of(&self.0);
+        let made = |value: &str| program.made.get(value).and_then(|line| line.split_once(" = ")).map_or("", |(_, what)| what);
+        let ours = format!("(i32 171, i32 {place}, ");
+        let lines = || program.lines.iter().flatten();
+        let mut left: Vec<&str> = lines().filter(|l| l.contains(" @dx.op.storeVertexOutput.f32(") && l.contains(&ours)).filter_map(|l| values(l).next()).collect();
+        assert!(left.len() > 3, "a place has four parts");
+        // (What the program puts away for itself is not followed by where: one look there is a look at all of it.)
+        let mut put_away: Vec<&str> = lines().filter(|l| l.starts_with("store ")).filter_map(|l| values(l).next()).collect();
+        let (mut seen, mut found) = (HashSet::new(), [0; 2]);
+        while let Some(value) = left.pop() {
+            let what = made(value);
+            if !seen.insert(value) || what.starts_with("extractvalue %dx.types.") || what.contains(" @dx.op.rawBufferLoad.") {
+                continue;
+            }
+            if what.starts_with("load ") {
+                left.append(&mut put_away);
+            }
+            found[0] += usize::from(scaled(what).is_some_and(|(_, by)| (2..=16).any(|bits| by == format!("0x{:016X}", f64::from((1.0 / f64::from((1u32 << bits) - 1)) as f32).to_bits()))));
+            found[1] += usize::from(is_of_two_terms(what, made));
+            left.extend(values(what));
+        }
+        found
+    }
+
     /// How many `mad`s the program has, and how many of them are marked, which NVIDIA's cards then take in two steps.
     pub(super) fn mads(&self) -> [usize; 2] {
         let all = || self.0.lines().filter(|line| line.contains(" @dx.op.tertiary.f32(i32 46,"));
         [all().count(), all().filter(|line| line.contains("!dx.precise")).count()]
     }
+}
+
+/// The operands of a `mad` (`call float @dx.op.tertiary.f32(i32 46, float a, float b, float c)`), or of a sum or a product of two.
+fn operands(what: &str) -> Vec<&str> {
+    let of_it = what.split_once(" @dx.op.tertiary.f32(i32 46, ").map(|(_, rest)| rest.split(')').next().unwrap_or_default());
+    let of_it = of_it.or_else(|| Some(["fmul ", "fadd "].iter().find_map(|begins| what.strip_prefix(begins))?.trim_start_matches("fast ")));
+    of_it.map_or_else(Vec::new, |of_it| of_it.split(", ").map(|part| part.trim_start_matches("float ")).collect())
+}
+
+/// What a product with a number that stands in the program multiplies, and that number: of `fmul`, and of a `mad` that adds nought.
+fn scaled(what: &str) -> Option<(&str, &str)> {
+    let [a, b] = match operands(what)[..] {
+        [a, b] if what.starts_with("fmul ") => [a, b],
+        [a, b, "0.000000e+00"] => [a, b],
+        _ => return None,
+    };
+    match [a, b].map(|part| part.starts_with('%')) {
+        [true, false] => Some((a, b)),
+        [false, true] => Some((b, a)),
+        _ => None,
+    }
+}
+
+/// Whether it is x * a + x * b for two numbers that stand in the program, in whatever way it is put.
+fn is_of_two_terms<'a>(what: &'a str, made: impl Fn(&str) -> &'a str) -> bool {
+    let of = |value: &str| scaled(made(value)).map(|(x, _)| x);
+    match operands(what)[..] {
+        [a, b] if what.starts_with("fadd ") => of(a).is_some_and(|x| of(b) == Some(x)),
+        [a, b, c] => [[a, b], [b, a]].iter().any(|[x, by]| x.starts_with('%') && !by.starts_with('%') && of(c) == Some(*x)),
+        _ => false,
+    }
+}
+
+/// [`Listing::shares_in`] of a finished mesh program.
+pub(super) fn shares_in_the_place(code: &[u8]) -> [usize; 2] {
+    let text = dumped(code);
+    // (`!7 = !{i32 0, !"SV_Position", ...`: the number of the output.)
+    let number = text.lines().find_map(|l| l.split_once(", !\"SV_Position\", ")?.0.rsplit_once("!{i32 ")?.1.parse().ok()).expect("a program that places points");
+    Listing::of(code).shares_in(number)
 }
 
 /// Calls of the compiler's whose value is a pixel's own.
@@ -278,6 +344,40 @@ impl<'a> Blocks<'a> {
         }
         false
     }
+}
+
+/// What is told of a place, by small mesh programs of which it is known.
+#[test]
+fn it_tells_what_a_place_is_made_of() {
+    let shares = |before: &str, place: &str, colour: &str| {
+        let source = format!(
+            "ByteAddressBuffer b : register(t0); struct V {{ float4 c : COLOR; precise float4 p : SV_Position; }}; {before}\n\
+             [numthreads(3, 1, 1)] [outputtopology(\"triangle\")] void main(uint i : SV_GroupIndex, out vertices V v[3], out indices uint3 t[1]) {{\n\
+             SetMeshOutputCounts(3, 1); if (i == 0) t[0] = uint3(0, 1, 2); uint w = b.Load(i * 4); float f = w & 255; v[i].p = {place}; v[i].c = {colour}; }}\n"
+        );
+        let (from, to) = (scratch("hlsl"), scratch("made"));
+        std::fs::write(&from, source).unwrap();
+        let said = Command::new(env!("LEONIDA_NATIVE_DXC")).args(["-nologo", "-T", "ms_6_6", "-E", "main", "-Fo"]).arg(&to).arg(&from).output().unwrap();
+        assert!(said.status.success(), "{}", String::from_utf8_lossy(&said.stderr));
+        let code = std::fs::read(&to).unwrap();
+        [from, to].iter().for_each(|f| std::fs::remove_file(f).unwrap());
+        shares_in_the_place(&code)
+    };
+    let (one, two) = ("f * asfloat(0x3b808081u)", "(f * 0.00390625 + f * 1.53186284e-05)");
+    assert_eq!(shares("", &format!("float4({one}, 0, 0, 1)"), "0"), [1, 0]);
+    assert_eq!(shares("", &format!("float4({two}, 0, 0, 1)"), "0"), [0, 1]);
+    // Put as `mad`s, behind a choice, behind a product with something that is read, and another split of it (two bits: 85 / 256 and a rest).
+    assert_eq!(shares("", "float4(mad(f, 0.00390625, mad(f, 1.53186284e-05, 0)), 0, 0, 1)", "0"), [0, 1]);
+    assert_eq!(shares("", &format!("float4((w & 255) == 255 ? 1 : {two}, 0, 0, 1)"), "0"), [0, 1]);
+    assert_eq!(shares("", &format!("float4(asfloat(b.Load(64)) * {two} + 3, 0, 0, 1)"), "0"), [0, 1]);
+    assert_eq!(shares("", "float4((float)(w >> 30) * 0.33203125 + (float)(w >> 30) * 0.00130208337, 0, 0, 1)", "0"), [0, 1]);
+    // What goes elsewhere does not count, nor what only says where to read.
+    assert_eq!(shares("", "float4(asfloat(b.Load(96)), 0, 0, 1)", two), [0, 0]);
+    assert_eq!(shares("", &format!("float4(asfloat(b.Load(4 * (uint)(255 * {two}))), 0, 0, 1)"), "0"), [0, 0]);
+    // A sum of two things is none, nor one of a thing that is scaled by what was read.
+    assert_eq!(shares("", "float4(f * 0.00390625 + (float)(w >> 8) * 1.53186284e-05, f * asfloat(b.Load(64)) + f * asfloat(b.Load(68)), 0, 1)", "0"), [0, 0]);
+    // Through what the program puts away for itself.
+    assert_eq!(shares("groupshared float g[3];", &format!("(g[i] = {two}, GroupMemoryBarrierWithGroupSync(), float4(g[(i + 1) % 3], 0, 0, 1))"), "0"), [0, 1]);
 }
 
 /// What is told of a program, by small ones of which it is known.

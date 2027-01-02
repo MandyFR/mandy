@@ -1,5 +1,7 @@
 // 18bbb989c875c8fb, mesh. Four weighted bones and both texture frames.
 // Same streams as boned.hlsli, with the form-0 row packing and stride table.
+// Two builds: BYTES_IN_ONE_PRODUCT for NVIDIA's cards, without it for the others. The weights of the bones are bytes, and have to come out as the pack
+// for the card makes them: another program draws the depth first, and a place a last bit behind it is not drawn (words.hlsli, unorm8).
 cbuffer Roots : register(b0, space0) { uint4 c[5]; }
 ByteAddressBuffer tables : register(t252, space1);
 ByteAddressBuffer strides : register(t255, space1);

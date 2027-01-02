@@ -16,8 +16,9 @@ float mul0(float x, float r) { return x == 0 ? 0 : x * r; }
 float2 mul0(float2 x, float r) { return select(x == 0, 0, x * r); }
 float3 mul0(float3 x, float r) { return select(x == 0, 0, x * r); }
 float len2(float3 v) { return mad(v.z, v.z, mad(v.x, v.x, v.y * v.y)); }
-// (To the bit: a place is made of what this gives, by a hash.)
-#ifdef BYTES_IN_ONE_PRODUCT   // as the pack makes them, to the bit
+// (To the bit: a place is made of what this gives, by a hash, or by the weights of bones. NVIDIA's pack has one product for a byte, the packs for other
+// cards two terms; for 126 of the 256 bytes that is another last bit.)
+#ifdef BYTES_IN_ONE_PRODUCT
 float unorm8(uint x) { return asfloat(0x3b808081u) * (float)x; }
 #else
 float unorm8(uint x) { precise float f = (float)x, s = f * 0.00390625 + f * 1.53186284e-05; return x == 255 ? 1 : s; }
