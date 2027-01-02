@@ -7837,10 +7837,19 @@ impl<'a> Lower<'a> {
         let own = self.s.m.bin(c, Bin::And, own, not_helper);
         let own = self.s.m.cast(c, Cast::ZExt, own, self.s.t.i32);
         let mut any = own;
-        for n in 0..4 {
-            let kn = self.s.m.i32(n);
-            let read = self.s.op(c, "quadReadLaneAt.i32", Attr::NoUnwind, self.s.t.i32, 122, &[own, kn]);
-            any = self.s.m.bin(c, Bin::Or, any, read);
+        if super::quads_in_two() {
+            // With the neighbour beside, then what both have with the two above or below.
+            for axis in 0..2 {
+                let axis = self.s.m.i8(axis);
+                let read = self.s.op(c, "quadOp.i32", Attr::NoUnwind, self.s.t.i32, 123, &[any, axis]);
+                any = self.s.m.bin(c, Bin::Or, any, read);
+            }
+        } else {
+            for n in 0..4 {
+                let kn = self.s.m.i32(n);
+                let read = self.s.op(c, "quadReadLaneAt.i32", Attr::NoUnwind, self.s.t.i32, 122, &[own, kn]);
+                any = self.s.m.bin(c, Bin::Or, any, read);
+            }
         }
         let z = self.s.m.i32(0);
         let q = self.s.m.cmp(c, pred::NE, any, z);

@@ -151,6 +151,7 @@ mod guards;
 mod lean;
 mod more;
 mod quad_gradients;
+mod sides;
 #[cfg(test)]
 pub(crate) use more::tests::run_as;
 

@@ -2189,3 +2189,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 - From [EngineHook](https://git.gtahub.st/SavageCore/EngineHook) 3.5.1 (`d6218c2`, GPL-3.0-or-later), by the EngineHook authors, its `fix_part_list`, `fix_reset_order` and `fix_node_lock`: what
   goes wrong in the three places, and the bytes that put it right. Ours, `half_done.rs` and `node_step.rs` (both engines): that all places of one are changed or none, and the tests, two of
   which run the title's own function from the player's copy both ways.
+
+`pack/crates/leonida-native-shader/src/emit/bitcode/opt/sides.rs` (what two sides of a branch do alike is done once)
+
+- After [EngineHook](https://git.gtahub.st/system/EngineHook-archive) 3.2 (`9c2af4a`, `dfd0ad8`, GPL-3.0-or-later), by the EngineHook authors: the idea and its limits, from
+  `improve/arms.rs` and `improve/twins.rs` of its decompiler. That one works on a tree of statements and ours on blocks and joins: no code is taken.
