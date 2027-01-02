@@ -1,0 +1,63 @@
+# The depth of listed rigid things: four with the same small piece in a group, one behind the other. All of it is made up; what each view holds and where is what the program makes of it.
+rounds 16
+again 64
+dispatch 32 1 1
+beside
+kind e0.32 raw
+kind e1.2 raw
+kind e1.3 raw
+root 3 0 1476395014
+# The vertices, and the pieces they make.
+size t2 12352
+t2 u 0 0xffffffff
+t2 @0 = 32832 1081382 1605664 2129952 5799968 0 3178528 0 3702821 0 0 4227104 2654240 4751392 5275680 2654240
+t2 @24 = -3.0 -3.0 0.0
+t2 @27 one 0 1 2
+t2 @28 = 3.5e-7 3.5e-7 7.6e-5 3.0
+size s0 1603
+s0 u 0 0xffffffff
+s0 @0 = 1 1024
+s0 @3 = 3742 0
+s0 @35+1*1024 u 0 0
+s0 @7+1*1024 bits 0 7 u 0 30
+s0 @7+1*1024 bits 7 7 u 0 30
+s0 @7+1*1024 bits 14 7 u 0 30
+s0 @1031+1*512 bits 0 16 u 0 1023
+s0 @1031+1*512 bits 16 16 u 0 1023
+# For small pieces which list has them, and how many there are.
+size s2 16
+s2 u 0 0
+s2 @5 = 3997697
+s2 @6 = 4128767
+s2 @7 = 32768001
+size e0.32 520
+e0.32 u 0 0
+e0.32 @510 = 302
+kind h302 buf
+size h302 8192
+h302 u 0 0
+h302 @0+4*2048 bits 16 15 u 0 150
+# Which things, which of them are hidden, where they stand.
+size e1.2 1100
+e1.2 u 0 0xffffffff
+e1.2 bits 0 16 u 0 63
+size e1.3 2
+e1.3 one 0 0x11 0x84208420
+size s1 1024
+s1 f -1 1
+s1 @3+16*64 f -50 50
+s1 @7+16*64 f -50 50
+s1 @11+16*64 f -30 30
+# The camera: the sun, which looks along parallel lines.
+size b128 128
+b128 f -1 1
+b128 @52+1*3 f -50 50
+b128 @55 one 0 1 0x10000 0xffff 0xffff0002
+b128 @88+1*3 f -0.05 0.05
+b128 @91 = 0.0
+b128 @92+1*3 f -0.05 0.05
+b128 @95 = 0.0
+b128 @96+1*3 f -0.05 0.05
+b128 @99 = 0.0
+b128 @100+1*3 f -0.3 0.3
+b128 @103 = 1.0

@@ -1068,6 +1068,10 @@ fn advanced_name(name: &str) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
+        // (Mesa's own options have small letters. This one the launcher sets itself: whoever wants another value can say so.)
+        if name == crate::linux::MESA_WAITS.0 {
+            return true;
+        }
         for prefix in [
             "VKD3D_", "PROTON_", "WINE", "DXVK_", "RADV_", "MESA_", "AMD_", "DRI_PRIME", "MANGOHUD", "__GL_", "__NV_",
         ] {
@@ -2833,7 +2837,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str, vendor: O
             "Windows closed the game because it had stopped responding (0xCFFFFFFF). Most often shaders were not ready yet: Compile only prepares them before you play.".into()
         }
         78 => {
-            "Unsupported GPU (exit 78): Your GPU does not support DirectX 12 Hardware Ray Tracing (DXR), which GTA VI requires (RTX 20-series / RX 6000-series or newer). A GTX 1660 starts without it.".into()
+            "Unsupported GPU (exit 78): Your GPU does not support DirectX 12 Hardware Ray Tracing (DXR), which the game requires (RTX 20-series / RX 6000-series or newer). A GTX 1660 starts without it.".into()
         }
         ILLEGAL_INSTRUCTION if let Some(lacks) = processor_lacks() => old_processor(lacks),
         _ => format!("{} ended with exit code {raw} ({hex:#010x})", kind.label()),

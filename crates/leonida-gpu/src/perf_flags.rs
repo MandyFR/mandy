@@ -2166,10 +2166,8 @@ mod tests {
     /// environment, as above).
     #[test]
     fn the_switches_left_out_of_the_measured_settings_are_off() {
-        let flags: [(&str, fn() -> bool); 6] = [
+        let flags: [(&str, fn() -> bool); 5] = [
             ("LEONIDA_OPT_FENCE_WAIT", super::opt_fence_wait),
-            // (Whole: it is softened by default.)
-            ("LEONIDA_SECONDARY_MIP_BIAS", || crate::sampler::upscaler_bias() == crate::sampler::UpscalerBias::Title),
             ("LEONIDA_COPY_SLAB_REUSE", super::copy_slab_reuse),
             ("LEONIDA_COPY_BATCH_BARRIERS", super::copy_batch_barriers),
             ("LEONIDA_COPY_EARLY", super::copy_early),

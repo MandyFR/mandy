@@ -792,6 +792,9 @@ pub(crate) struct HostPipeline {
     pub(crate) hair_views: Option<crate::hairtables::ViewsAt>,
     /// Its dispatches are held to the clamp's limits (`crate::indirect::capped`).
     pub(crate) capped: bool,
+    /// Its program puts the number of its group together from y and z, so a direct dispatch of too many in y is folded
+    /// (`crate::indirect::fold`). Not where a replacement stands in for the translation.
+    pub(crate) folds: bool,
     /// The pixel shader of the distant buildings' lit windows is in it
     /// (`crate::barriers::is_far_windows`).
     pub(crate) far_windows: bool,
@@ -1180,6 +1183,9 @@ impl HostPipeline {
                 compute: true,
                 hair_views: bound.first().and_then(|s| crate::hairtables::views_at(&s.shader.hash)),
                 capped: bound.first().is_some_and(|s| crate::indirect::capped(&s.shader.hash)),
+                folds: bound.first().is_some_and(|s| {
+                    u64::from_str_radix(&s.shader.hash, 16).is_ok_and(leonida_shader::emit::folds_groups) && !s.translated().replaced
+                }),
                 far_windows: false,
                 exposure: bound.first().and_then(|s| crate::barriers::exposure::step(&s.shader.hash)),
                 glass_rays: bound.first().is_some_and(|s| crate::glasspanes::chooses(&s.shader.hash)),
@@ -1245,6 +1251,7 @@ impl HostPipeline {
                 compute: false,
                 hair_views: None,
                 capped: false,
+                folds: false,
                 far_windows: draws_far_windows(&bound),
                 exposure: None,
                 glass_rays: false,
@@ -1378,6 +1385,7 @@ impl HostPipeline {
             compute: false,
             hair_views: None,
             capped: false,
+            folds: false,
             far_windows: draws_far_windows(&bound),
             exposure: None,
             glass_rays: false,

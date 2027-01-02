@@ -479,14 +479,22 @@ impl Recorder {
     pub(crate) fn copy_bytes(&mut self, to: u64, from: u64, len: u64) -> Result<(), String> {
         let r = self.shared();
         let (mut to, mut from, mut len) = (r.space.title_address(to), r.space.title_address(from), len);
-        self.reach("a copy", to, len);
-        self.reach("a copy", from, len);
+        for address in [to, from] {
+            self.reach("a copy", address, len);
+            if crate::system::pieces::later() && !r.space.each_backed(address, len) && r.space.backed(address, len) {
+                // (By its first byte all of it is there. Opened by the granule, it is not: what cannot be had is said where the run comes there.)
+                let _ = r.space.show(address, len, Wants::Always("a copy"));
+            }
+        }
         let mut list = self.list();
         self.emit(&list);
         while len != 0 {
             let place = |a: u64| r.space.place_of_any(a).ok_or_else(|| "bytes outside the title's space".to_owned());
             let ((a, a_at), (b, b_at)) = (place(to)?, place(from)?);
             let run = r.space.run(to, len).min(r.space.run(from, len));
+            // (A copy may run into another block than the one its first byte lies in.)
+            r.space.also(to, run);
+            r.space.also(from, run);
             // SAFETY: runs inside live buffers.
             unsafe { list.CopyBufferRegion(a, a_at, b, b_at, run) };
             // SAFETY: whoever began the list did so as the engine leaves the context for a copy, and nothing of that is another meanwhile.
@@ -617,8 +625,8 @@ impl Recorder {
         let shown = p.show(&self.r.space);
         // A buffer of the card's lay there until now, and lists that still run may read it. (That memory goes between two frames, so what an
         // asynchronous list wrote is not looked for again before the next frame's end either.) Not every texture is written each frame: one that was
-        // written once would never get there.
-        if shown == Ok(false) && p.waits() {
+        // written once would never get there. (Nor would one whose memory could not be opened a moment ago, where that is tried again after a while.)
+        if (shown == Ok(false) || shown.is_err() && crate::system::pieces::later()) && p.waits() {
             self.r.textures.counts.rows_later.fetch_add(1, Relaxed);
             self.r.textures.wrote(vec![t.clone()]);
             return;
@@ -733,6 +741,7 @@ impl Recorder {
             while len != 0 {
                 let (buffer, place) = r.space.place_of_any(address).ok_or("bytes outside the title's space")?;
                 let run = len.min(r.space.room(address));
+                r.space.also(address, run);
                 list.CopyBufferRegion(buffer, place, &m.resource, at, run);
                 self.grows(&mut list, COPY)?;
                 (address, at, len) = (address + run, at + run, len - run);
