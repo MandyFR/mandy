@@ -4,6 +4,7 @@ use std::sync::atomic::AtomicBool;
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
+use super::super::files_card::small::{KEEPS, LARGEST};
 use super::super::files_tiles::tests::{described, painted};
 use super::super::testgpu::Gpu;
 use super::*;
@@ -1205,6 +1206,230 @@ fn a_wait_for_what_a_handle_shows_counts_for_a_long_frame() {
     // (Others may add to it as well.)
     assert!(slow::sums()[On::Textures as usize] - before >= 100_000_000);
     b.port.settle();
+    b.quiet();
+}
+
+/// A picture of 128x72 as the title writes one again and again in memory of its own, and the numbers in each write of it.
+struct Written {
+    key: Key,
+    memory: Vec<u8>,
+}
+
+impl Written {
+    fn new() -> Written {
+        let key = described(3, 128, 72, 1, 7, 42);
+        let size = tiles::layout(&key).expect("a layout").size as usize;
+        Written { key, memory: vec![0; size] }
+    }
+    fn address(&self) -> u64 {
+        self.memory.as_ptr() as u64
+    }
+    /// The title writes it for the `n`th time, and says so.
+    fn write(&mut self, files: &Files, n: u32) {
+        self.memory.copy_from_slice(&painted(&tiles::layout(&self.key).unwrap(), n).0);
+        files.memory_written(self.address());
+    }
+    /// It was written so often already that it is one the title keeps writing.
+    fn is_kept_written(&self, files: &Files) {
+        (0..KEEPS).for_each(|_| files.memory_written(self.address()));
+    }
+    /// The rows of each part of that write.
+    fn rows(&self, n: u32) -> Vec<Vec<u8>> {
+        painted(&tiles::layout(&self.key).unwrap(), n).1.into_values().collect()
+    }
+}
+
+/// What a list that took this along reads: the rows of every part, without gaps.
+fn taken_rows(gpu: &Gpu, t: &super::super::files_card::small::Taken) -> Vec<Vec<u8>> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    gpu.run(|l| t.copy(l));
+    (0..7u32)
+        .map(|level| {
+            let (width, height) = ((128 >> level).max(1), (72 >> level).max(1));
+            let pitch = (4 * width as usize).next_multiple_of(256);
+            let to = super::super::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, (pitch * height as usize) as u64, D3D12_RESOURCE_FLAG_NONE);
+            let (from, rows) = (std::mem::ManuallyDrop::new(Some(t.resource().clone())), std::mem::ManuallyDrop::new(Some(to.clone())));
+            let footprint = D3D12_SUBRESOURCE_FOOTPRINT { Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(42), Width: width, Height: height, Depth: 1, RowPitch: pitch as u32 };
+            let from = D3D12_TEXTURE_COPY_LOCATION { pResource: from, Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: level } };
+            let to_rows = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: rows,
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, Footprint: footprint } },
+            };
+            // SAFETY: both live until the list has run.
+            gpu.run(|l| unsafe { l.CopyTextureRegion(&to_rows, 0, 0, 0, &from, None) });
+            drop((std::mem::ManuallyDrop::into_inner(from.pResource), std::mem::ManuallyDrop::into_inner(to_rows.pResource)));
+            let all = gpu.read_buffer(&to, 0, (pitch * height as usize) as u64);
+            all.chunks(pitch).flat_map(|row| row[..4 * width as usize].to_vec()).collect()
+        })
+        .collect()
+}
+
+/// A list that reads a small picture the title has just written takes its own copy along, with that write in it, whoever has the books, the loads and the jobs just then. However
+/// many lists do, its rows are laid out once.
+#[test]
+fn a_small_picture_the_title_writes_is_to_be_had_at_once() {
+    let Some(b) = Bench::new() else { return };
+    let (files, mut picture) = (b.port.clone(), Written::new());
+    let handle = files.plain(picture.address(), &picture.key).expect("a handle");
+    assert!(files.small_in(5, 0).is_none(), "no slot shows it");
+    _ = files.view(handle, 5, 0, None);
+    picture.write(&files, 1);
+    files.settle();
+    let (small, words) = files.small_in(5, 0).expect("one to take along");
+    assert_eq!(Some(words), b.texture(handle).expect("a texture").view(None), "the same view as the slot's");
+    assert!(files.small_in(5, 1).is_none() && files.small_in(6, 0).is_none(), "another turn of the slot's, another slot");
+    // A picture that was written a few times gets no textures.
+    picture.write(&files, 2);
+    assert!(small.writes() < KEEPS && small.take().is_none());
+    files.settle();
+    assert_eq!((small.has_textures(), files.small_counts()), ((0, 0), [0, 0, 0, 0]), "none is short, for it is to have none");
+    // The first who wants one of those the title keeps writing finds none. They are made on the thread that lays out, which has something to do when the next write comes.
+    picture.is_kept_written(&files);
+    assert!(small.take().is_none());
+    assert_eq!((small.has_textures(), files.small_counts()), ((0, 0), [0, 0, 0, 1]));
+    files.settle();
+    assert_eq!(small.has_textures(), (32, 32));
+    // Somebody has all that leads to a texture of the files, and keeps it.
+    picture.write(&files, 3);
+    let taken = {
+        let (_books, _loads, _jobs) = (files.books(), lock(&files.loads.0), files.card.jobs_held());
+        [small.take(), small.take(), small.take()].map(|t| t.expect("one for each list"))
+    };
+    assert_eq!((small.has_textures(), files.small_counts()), ((32, 29), [3, 0, 1, 1]), "laid out once");
+    for t in &taken {
+        assert!(t.write() == small.writes() && taken_rows(&b.gpu, t) == picture.rows(3), "another picture");
+    }
+    // What the first lists took stays as it is when there is another write.
+    picture.write(&files, 4);
+    let later = small.take().expect("one");
+    assert!(later.write() > taken[0].write());
+    assert!(taken_rows(&b.gpu, &later) == picture.rows(4) && taken_rows(&b.gpu, &taken[0]) == picture.rows(3));
+    // The thread that lays out for all was first this time, and nobody who records has to do it.
+    picture.write(&files, 5);
+    files.lay_one();
+    let laid = files.small_counts()[2];
+    let found = small.take().expect("one");
+    assert!(files.small_counts()[2] == laid && taken_rows(&b.gpu, &found) == picture.rows(5));
+    drop((taken, later, found));
+    assert_eq!(small.has_textures(), (32, 32));
+    // And it comes to the slot as it always did.
+    files.settle();
+    assert_eq!(files.card.read(&b.texture(handle).unwrap(), &tiles::layout(&picture.key).unwrap(), 0).unwrap(), picture.rows(5)[0]);
+    b.quiet();
+}
+
+/// Who finds no texture free waits as before, and there are more for the next: up to a limit. None is taken from a list that may still read it. Nothing is read where the title
+/// gave the memory up.
+#[test]
+fn a_list_keeps_what_it_took_along_to_itself() {
+    let Some(b) = Bench::new() else { return };
+    let (files, mut picture) = (b.port.clone(), Written::new());
+    let handle = files.plain(picture.address(), &picture.key).expect("a handle");
+    _ = files.view(handle, 5, 0, None);
+    let (small, _) = files.small_in(5, 0).expect("one to take along");
+    picture.is_kept_written(&files);
+    let (mut lists, mut n) = (Vec::new(), 0);
+    for there in [32, 64, 96, 128, 128] {
+        // (No more than there are at the most: if two lists got the same one, this would never end.)
+        lists.extend(std::iter::from_fn(|| small.take()).take(129 - lists.len()));
+        n += 1;
+        picture.write(&files, n);
+        files.settle();
+        assert_eq!(small.has_textures(), (there, if there == lists.len() { 0 } else { 32 }));
+    }
+    let mut all: Vec<usize> = lists.iter().map(|t| windows::core::Interface::as_raw(t.resource()) as usize).collect();
+    all.sort_unstable();
+    all.dedup();
+    assert_eq!((all.len(), small.take().is_none()), (128, true), "two lists have the same one");
+    lists.pop();
+    assert!(small.take().is_some());
+    drop(lists);
+    files.memory_left(picture.address());
+    assert!(small.take().is_none(), "anything may lie there by now");
+    picture.write(&files, 9);
+    assert!(small.take().is_some());
+    b.quiet();
+}
+
+/// A write that comes while the one before it is on its way to the card is one write, and not another one when that arrives. Nor does that say anything of memory the title gave up
+/// meanwhile.
+#[test]
+fn a_write_counts_once_though_another_is_on_its_way() {
+    let Some(b) = Bench::new() else { return };
+    let (files, mut picture) = (b.port.clone(), Written::new());
+    let handle = files.plain(picture.address(), &picture.key).expect("a handle");
+    _ = files.view(handle, 5, 0, None);
+    let (small, _) = files.small_in(5, 0).expect("one to take along");
+    picture.is_kept_written(&files);
+    assert!(small.take().is_none());
+    files.settle();
+    picture.write(&files, 1);
+    files.lay_one();
+    picture.write(&files, 2);
+    let (writes, taken) = (small.writes(), small.take().expect("one"));
+    let laid = files.small_counts()[2];
+    files.once();
+    let later = small.take().expect("one");
+    assert_eq!((small.writes(), later.write(), files.small_counts()[2]), (writes, taken.write(), laid), "the first has arrived");
+    assert!(taken_rows(&b.gpu, &later) == picture.rows(2));
+    // The second is laid out for the slot while the title writes a third and gives the memory up.
+    files.lay_one();
+    picture.write(&files, 3);
+    files.memory_left(picture.address());
+    files.once();
+    assert!(small.take().is_none(), "anything may lie there by now");
+    b.quiet();
+}
+
+/// Where places for rows are short there are more of those, and not more textures.
+#[test]
+fn what_is_short_is_made() {
+    let Some(b) = Bench::new() else { return };
+    let (files, mut picture) = (b.port.clone(), Written::new());
+    let handle = files.plain(picture.address(), &picture.key).expect("a handle");
+    _ = files.view(handle, 5, 0, None);
+    let (small, _) = files.small_in(5, 0).expect("one to take along");
+    picture.is_kept_written(&files);
+    assert!(small.take().is_none());
+    files.settle();
+    assert_eq!((small.has_textures(), small.has_places()), ((32, 32), 12));
+    // Every write is on its way with a list of its own.
+    let mut lists = Vec::new();
+    for n in 0..13 {
+        picture.write(&files, n);
+        lists.extend(small.take());
+    }
+    assert_eq!((lists.len(), small.has_textures()), (12, (32, 20)));
+    files.settle();
+    assert_eq!((small.has_textures(), small.has_places()), ((32, 20), 24));
+    assert!(small.take().is_some());
+    b.quiet();
+}
+
+/// Only small ones are taken along, however the title lays them out, and none with `LEONIDA_NATIVE_OWN_AT_ONCE=0`.
+#[test]
+fn what_is_taken_along_is_small() {
+    let Some(mut b) = Bench::new() else { return };
+    // The picture this is for, in plain rows and in tiles of 4 and of 64 KiB.
+    let (small, mut rows, mut pages) = (described(3, 128, 72, 1, 7, 41), described(3, 128, 72, 1, 7, 41), described(3, 128, 72, 1, 7, 41));
+    (rows[11], pages[11]) = (1, 0);
+    let size = |key: &Key| tiles::layout(key).expect("a layout").size;
+    let (larger, largest) = (described(3, 256, 256, 1, 1, 28), described(3, 128, 128, 2, 1, 28));
+    assert_eq!((size(&small), size(&largest), size(&larger)), (LARGEST, LARGEST, 2 * LARGEST));
+    let memory = vec![0u8; 4 * LARGEST as usize];
+    let at = memory.as_ptr() as u64;
+    let goes_along = |files: &Files, key: &Key| {
+        let handle = files.plain(at, key).expect("a handle");
+        _ = files.view(handle, 5, 0, None);
+        files.settle();
+        files.small_in.write().unwrap().remove(&5).is_some()
+    };
+    assert_eq!([small, rows, pages, largest, larger].map(|key| goes_along(&b.port, &key)), [true, true, true, true, false]);
+    assert!(b.port.small_line().starts_with("; small pictures"));
+    b.port = Files::new(&b.gpu.device).expect("the books");
+    Arc::get_mut(&mut b.port).expect("nobody else has them").takes_along = false;
+    assert_eq!(([small, rows].map(|key| goes_along(&b.port, &key)), b.port.small_line()), ([false; 2], String::new()));
     b.quiet();
 }
 

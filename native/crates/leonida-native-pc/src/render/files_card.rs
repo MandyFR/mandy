@@ -36,6 +36,9 @@ use super::stood::{self, Aside};
 use super::strayed::ByTurns;
 use crate::d3d::err;
 
+#[path = "small.rs"]
+pub(super) mod small;
+
 /// Steps in which memory is dealt out: to textures whose finest level is small, and to all others.
 const STEP: [u64; 2] = [4 << 10, 64 << 10];
 /// Bytes of a heap for either. (A larger texture gets one of its own size.)
@@ -717,7 +720,7 @@ impl Tex {
 }
 
 /// A buffer rows are laid out in: ordinary memory the card can read.
-struct Chunk {
+pub(super) struct Chunk {
     resource: ID3D12Resource,
     cpu: usize,
     bytes: u64,
@@ -735,6 +738,7 @@ struct Room {
 }
 
 /// Rows for some levels and slices of a texture, kept until the card has copied them.
+#[derive(Clone)]
 pub(super) struct Upload {
     chunk: Arc<Chunk>,
     parts: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
@@ -1069,6 +1073,7 @@ pub(super) struct Card {
     pub(super) counts: Counts,
     /// Where textures may come from beside the game's files ([`gdeflate`]; `LEONIDA_NATIVE_GDEFLATE_GB`).
     gdeflate: OnceLock<Arc<Loader>>,
+    small: small::Counts,
 }
 
 /// Somebody makes a heap that others may find room in.
@@ -1115,6 +1120,7 @@ impl Card {
             let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).and_then(|f| f.EnumAdapterByLuid(device.GetAdapterLuid())).ok();
             let card = Arc::new(Card {
                 gdeflate: OnceLock::new(),
+                small: small::Counts::default(),
                 queue,
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err("the files' fence"))?,
                 sent: Mutex::new(0),
@@ -1913,8 +1919,15 @@ impl Card {
         {
             return self.lay_stored(to, read, pieces, supply);
         }
+        let (_, bytes) = Self::places_of(read, pieces);
+        let (chunk, chunk_at) = self.room(bytes, true).map_err(|why| self.failed(&why)).ok()?;
+        Some(self.lay_at(to, read, pieces, chunk, chunk_at))
+    }
+
+    /// Where the rows of these pieces lie one behind the other, and the bytes of all.
+    fn places_of(read: &Read<'_>, pieces: &[(u32, u32)]) -> (Vec<(u64, Rows)>, u64) {
         let mut bytes = 0u64;
-        let rows: Vec<(u64, Rows)> = pieces
+        let rows = pieces
             .iter()
             .map(|&(level, _)| {
                 let r = Rows::of(read.image, level - read.shift, PITCH);
@@ -1923,7 +1936,13 @@ impl Card {
                 (at, r)
             })
             .collect();
-        let (chunk, chunk_at) = self.room(bytes, true).map_err(|why| self.failed(&why)).ok()?;
+        (rows, bytes)
+    }
+
+    /// The same in a stretch of a buffer that is the caller's alone and has room for them.
+    pub(super) fn lay_at(&self, to: &Tex, read: &Read<'_>, pieces: &[(u32, u32)], chunk: Arc<Chunk>, chunk_at: u64) -> (Upload, Vec<(u32, u32)>) {
+        let (rows, bytes) = Self::places_of(read, pieces);
+        assert!(chunk_at + bytes <= chunk.bytes, "{bytes} bytes of rows at {chunk_at} of {}", chunk.bytes);
         // SAFETY: a stretch of a mapped buffer that is this call's alone.
         let memory = unsafe { std::slice::from_raw_parts_mut((chunk.cpu + chunk_at as usize) as *mut u8, bytes as usize) };
         let laid = read.lay(pieces, &rows, memory);
@@ -1934,7 +1953,7 @@ impl Card {
                 done.push((level, slice));
             }
         }
-        Some((Upload { chunk, parts, bytes, blocks: Vec::new() }, done))
+        (Upload { chunk, parts, bytes, blocks: Vec::new() }, done)
     }
 
     /// The same for pieces that DirectStorage brings: there are no rows, but the bytes count for the budgets as if there were.
