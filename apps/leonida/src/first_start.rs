@@ -340,6 +340,15 @@ fn without(text: &str, id: &str) -> String {
     text.lines().filter(|l| l.split(' ').nth(1) != Some(id)).map(|l| format!("{l}\n")).collect()
 }
 
+/// Takes the read-only flag off `file`: whether it had it, and has it no more.
+fn may_be_written(file: &Path) -> bool {
+    let Ok(mut may) = std::fs::metadata(file).map(|about| about.permissions()) else { return false };
+    let had = may.readonly();
+    #[allow(clippy::permissions_set_readonly_false, reason = "Windows' flag, no rights")]
+    may.set_readonly(false);
+    had && std::fs::set_permissions(file, may).is_ok()
+}
+
 /// Whether fewer than half of `all` compiled pipelines are there. Nothing is said of a few: the count is an estimate
 /// ([`leonida_gpu::pipeline::precompile::blobs_about`]).
 fn are_most_missing(all: usize, there: usize) -> bool {
@@ -640,10 +649,14 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
         let now = std::fs::read_to_string(&path).unwrap_or_default();
         let others = looked.iter().filter(|line| !is_own(line)).map(|line| format!("{line}\n"));
         let left = if is_gone { without(&now, &id) + &others.collect::<String>() } else { now.lines().filter(|line| !is_own(line)).map(|line| format!("{line}\n")).collect() };
-        if let Err(e) = crate::warm::replace_whole(&path, &left) {
+        let written = crate::warm::replace_whole(&path, &left).or_else(|e| {
+            // (Read-only it would be so at every start, and the list never made.)
+            if may_be_written(&path) { crate::warm::replace_whole(&path, &left) } else { Err(e) }
+        });
+        if let Err(e) = written {
             drop(held);
             note_unprepared(&pipelines, None);
-            say!("The pipeline list's precompile could not be set up ({MARK} could not be written anew: {e}); the game starts without it.");
+            say!("The pipeline list's precompile could not be set up ({} could not be written: {e}); the game starts without it.", path.display());
             return;
         }
     }

@@ -20,7 +20,7 @@ const CARD: &str = "LEONIDA_TEST_FALSE_CARD";
 /// Of a whole first start (`first-start`, [`FirstStart`]) besides: `meets:<n>`: the game met so many more before it; `free:<GiB>` as it begins (8 otherwise), on `day:<n>` (0 otherwise); `card:<name>`: another card, with the same driver; `gone-before`: its compiled pipelines are not there any more; `left-by-2.2.7:<n>`: only so many are, all are marked and the list is noted as
 /// made, as that version left one begun again and stopped; `lost-by-2.2.7:<n>`: only so many are, and no more are marked, as it left one the card was lost over;
 /// `only:<n>`: somebody deleted all but so many; `plays:<n>`: the game made so many itself, before; `no-room` on the drive; `no-plan`: the translation failed; `note-stuck`:
-/// the first start's note cannot be written anew.
+/// the first start's note cannot be written anew; `note-read-only`: it has that flag.
 const GOES_WRONG: &str = "LEONIDA_TEST_FALSE_CARD_WRONG";
 const THESE: &str = "LEONIDA_TEST_FALSE_CARD_THESE";
 const STORE: &str = "LEONIDA_TEST_FALSE_CARD_STORE";
@@ -363,6 +363,12 @@ fn starts(name: &str, count: usize, each: &[(&str, &str)]) -> Vec<Came> {
         if said_in(wrong, "note-stuck").is_some() {
             std::fs::create_dir(&stuck).unwrap();
         }
+        let note = at.join("pipelines/recipes-done.txt");
+        if let Ok(about) = std::fs::metadata(&note) {
+            let mut may = about.permissions();
+            may.set_readonly(said_in(wrong, "note-read-only").is_some());
+            std::fs::set_permissions(&note, may).unwrap();
+        }
         count += said_in(wrong, "meets").map_or(0, |more| more.parse::<usize>().unwrap());
         for file in ["lost", "stores", "shortages", "low"] {
             let _ = std::fs::remove_file(at.join(file));
@@ -549,7 +555,13 @@ const FIRST_STARTS: &[Scene] = &[
     // It is gone, and there is no room for it; the game makes a few itself. Then there is room: the few are not taken for all.
     ("gone-and-no-room-and-played", ALL, &[("", ""), ("gone-before,no-room", ""), ("plays:5", ""), ("", "")], |c| began(c) == "m-m-" && is_all(&c[2], ALL)),
     // It is gone, and the note cannot be written: nothing is begun that could be taken for the whole by the next start, with the old note still there.
-    ("gone-and-the-note-is-stuck", ALL, &[("", ""), ("gone-before,note-stuck,stop:57", ""), ("plays:5", ""), ("", "")], |c| began(c) == "m-m-" && is_all(&c[2], ALL)),
+    ("gone-and-the-note-is-stuck", ALL, &[("", ""), ("gone-before,note-stuck,stop:57", ""), ("plays:5", ""), ("", "")], |c| {
+        // (One log is enough to help: it has the file, and why.)
+        let says_why = ["recipes-done.txt could not be written", "(os error ", "the game starts without it"].iter().all(|of| c[1].said.contains(of));
+        began(c) == "m-m-" && says_why && is_all(&c[2], ALL)
+    }),
+    // It is gone, and the note is read-only, which would be so at every start: the flag is taken off, and the list is made.
+    ("gone-and-the-note-is-read-only", ALL, &[("", ""), ("gone-before,note-read-only", ""), ("", "")], |c| began(c) == "mm-" && is_all(&c[1], ALL)),
     // The game met a few, and two starts failed before it was known what to make. They rest, for a week at the most; they are not forgotten.
     ("met-then-two-failures-before-the-plan", ALL, &[("", ""), ("meets:30,no-plan", ""), ("no-plan", ""), ("", ""), ("day:6", ""), ("day:7", ""), ("", "")], |c| {
         began(c) == "mmm--m-" && is_all(&c[5], ALL + 30)
