@@ -10,9 +10,11 @@ interface More {
   description?: string
   /** The native engine has nothing for it. */
   notNative?: boolean
+  /** What the native engine's own menu offers, where that is more. */
+  native?: string[]
 }
 
-function def(key: string, choices: string[], { by, untested, description, notNative }: More = {}): Definition {
+function def(key: string, choices: string[], { by, untested, description, notNative, native }: More = {}): Definition {
   return {
     key,
     label: key,
@@ -21,7 +23,7 @@ function def(key: string, choices: string[], { by, untested, description, notNat
     defaultDetail: by ?? null,
     advanced: untested === true,
     launchOnly: key === 'resolution' || key === 'language',
-    native: notNative ? null : choices.filter((choice) => !NOT_NATIVE.has(choice)),
+    native: notNative ? null : (native ?? choices.filter((choice) => !NOT_NATIVE.has(choice))),
   }
 }
 
@@ -51,7 +53,9 @@ export const definitions: Definition[] = [
     '1280x720',
   ]),
   def('hdr', SWITCH, { by: 'off' }),
-  def('frame_rate', ['20', '30', '40', '60', 'unlimited']),
+  def('frame_rate', ['20', '30', '40', '60', 'unlimited'], {
+    native: ['20', '30', '40', '60', '116', '120', '138', '144', '158', '165', '224', '240', 'unlimited'],
+  }),
   def('frame_pacer', SWITCH, { by: 'on', notNative: true }),
   def('upscaler', ['off', 'dlss', 'fsr', 'dittosr', 'xess'], { by: CARDS_OWN }),
   def('upscaler_mode', ['native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'], {
