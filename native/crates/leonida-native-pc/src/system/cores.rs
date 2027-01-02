@@ -169,6 +169,49 @@ fn frames_of(all: &[One], allowed: u64, intels: bool) -> Option<usize> {
     Some(of.map(|one| (one.group, one.core)).collect::<BTreeSet<_>>().len())
 }
 
+/// The processors of both kinds, where there are two.
+struct Kinds {
+    fast: Vec<u32>,
+    slow: Vec<u32>,
+}
+
+/// So many slow processors have room for what goes there.
+const ROOM: usize = 4;
+
+/// (Of slower ones in several pieces the largest: the two that keep a laptop alive while it sleeps are far slower than the rest.)
+fn kinds(all: &[One]) -> Option<Kinds> {
+    let fastest = all.iter().map(|one| one.class).max()?;
+    let (fast, slower): (Vec<&One>, Vec<&One>) = all.iter().partition(|one| one.class == fastest);
+    let mut pieces: BTreeMap<(u16, u8), Vec<u32>> = BTreeMap::new();
+    for one in slower {
+        pieces.entry((one.group, one.cache)).or_default().push(one.id);
+    }
+    let slow = pieces.into_values().max_by_key(Vec::len).filter(|of| of.len() >= ROOM)?;
+    Some(Kinds { fast: fast.iter().map(|one| one.id).collect(), slow })
+}
+
+/// What a thread's work is for.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum For {
+    /// A frame waits for it.
+    AFrame,
+    /// Nobody does.
+    Nobody,
+}
+
+/// `thread` stands on the fast processors or on the slow ones from now on, as its work is: a wish, which Windows passes over when it has to. Whether it took it;
+/// not where all are of one kind.
+///
+/// # Safety
+/// `thread` is a thread of this process.
+pub(super) unsafe fn prefers(thread: windows_sys::Win32::Foundation::HANDLE, what: For) -> bool {
+    static KINDS: OnceLock<Option<Kinds>> = OnceLock::new();
+    let Some(kinds) = KINDS.get_or_init(|| if crate::panels::on_wine() { None } else { kinds(&processors()) }) else { return false };
+    let to = if what == For::AFrame { &kinds.fast } else { &kinds.slow };
+    // SAFETY: by contract, with names Windows gave.
+    unsafe { SetThreadSelectedCpuSets(thread, to.as_ptr(), to.len() as u32) != 0 }
+}
+
 #[cfg(test)]
 mod tests {
     use windows_sys::Win32::System::Threading::GetProcessDefaultCpuSets;
@@ -228,6 +271,31 @@ mod tests {
         assert_eq!(frames_of(&made(8, 2, &[32]).0, 0xFF, true), Some(4));
         assert_eq!(frames_of(&made(8, 2, &[32]).0, 0x55, true), Some(4));
         assert_eq!(frames_of(&[], u64::MAX, true), None);
+    }
+
+    #[test]
+    fn what_nobody_waits_for_has_the_slow_ones_where_there_are_enough() {
+        let Kinds { fast, slow } = kinds(&mixed(6, 8, 2)).unwrap();
+        assert_eq!(fast, (256..268).collect::<Vec<_>>());
+        assert_eq!(slow, (268..276).collect::<Vec<_>>());
+        assert!(kinds(&mixed(6, 2, 2)).is_none() && kinds(&made(8, 2, &[32]).0).is_none() && kinds(&[]).is_none());
+    }
+
+    #[test]
+    fn a_thread_stands_where_its_work_wants_it() {
+        // SAFETY: a wish for this thread of the test's, which ends with it, and a question about it.
+        unsafe {
+            for what in [For::AFrame, For::Nobody] {
+                let took = prefers(GetCurrentThread(), what);
+                let (mut now, mut many) = ([0u32; 1024], 0u32);
+                assert!(windows_sys::Win32::System::Threading::GetThreadSelectedCpuSets(GetCurrentThread(), now.as_mut_ptr(), now.len() as u32, &mut many) != 0);
+                let wants = kinds(&processors()).filter(|_| took).map_or(Vec::new(), |of| if what == For::AFrame { of.fast } else { of.slow });
+                let (mut is, mut wants) = (now[..many as usize].to_vec(), wants);
+                is.sort_unstable();
+                wants.sort_unstable();
+                assert_eq!(is, wants);
+            }
+        }
     }
 
     #[test]

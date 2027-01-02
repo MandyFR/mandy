@@ -14,6 +14,7 @@ use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 
+use super::cores::{self, For};
 use super::imports::Ours;
 use super::tasks::lock;
 
@@ -112,7 +113,15 @@ unsafe fn started(base: usize, routine: usize, own: usize, start: impl FnOnce() 
     let holds = HOLDS.load(Relaxed);
     // SAFETY: by contract.
     let draws = holds && base != 0 && unsafe { draws(base, routine, own) };
+    // SAFETY: by contract.
+    let what = if places() && base != 0 { unsafe { is_for(base, routine, own) } } else { None };
     let thread = start();
+    // SAFETY: the thread just made.
+    if let Some(what) = what.filter(|_| !thread.is_null())
+        && unsafe { cores::prefers(thread, what) }
+    {
+        tracing::info!("threads: one whose work {} prefers the {} cores", if what == For::AFrame { "a frame waits for" } else { "nobody waits for" }, if what == For::AFrame { "fast" } else { "slow" });
+    }
     if holds && !thread.is_null() {
         // SAFETY: the thread just made.
         let which = unsafe { GetThreadId(thread) };
@@ -145,11 +154,38 @@ pub(crate) fn hold_render_threads(on: bool) {
 /// # Safety
 /// `base`: the program of the build this is for; `own`: what it gives the thread.
 unsafe fn draws(base: usize, routine: usize, own: usize) -> bool {
+    // SAFETY: by contract.
+    unsafe { is_for(base, routine, own) == Some(For::AFrame) }
+}
+
+/// What the work of a thread that begins at `routine` with `own` is for, if it is one of those with a place of their own ([`places`]): the two kinds that
+/// draw and record; and the one that decodes films and the one that finds ways for people, which no frame waits for. None: any other. The engine's workers do
+/// both kinds of work, the sound must not come late, and things in the world are there later when the one that loads it is slow.
+///
+/// # Safety
+/// As [`draws`].
+unsafe fn is_for(base: usize, routine: usize, own: usize) -> Option<For> {
     const BEGINS: usize = 0x221_5EA0;
     const DRAWS: usize = 0x23C_EFB0;
     const RECORDS: usize = 0x43C_4140;
+    const FILMS: usize = 0x3A1_A180;
+    const WAYS: usize = 0x257_85C0;
+    if routine != base + BEGINS || own == 0 {
+        return None;
+    }
     // SAFETY: by contract; what begins there reads the same word.
-    routine == base + BEGINS && own != 0 && [DRAWS, RECORDS].contains(&unsafe { (own as *const usize).read_unaligned() }.wrapping_sub(base))
+    match unsafe { (own as *const usize).read_unaligned() }.wrapping_sub(base) {
+        DRAWS | RECORDS => Some(For::AFrame),
+        FILMS | WAYS => Some(For::Nobody),
+        _ => None,
+    }
+}
+
+/// `LEONIDA_NATIVE_THREAD_PLACES=1`: where a processor has fast and slow cores, those threads prefer the ones their work is for. Not by itself: nobody has
+/// measured it. The two behind a frame took 0.3 % of what the game computes in a city, so what there is to gain is with those that record.
+fn places() -> bool {
+    static PLACES: OnceLock<bool> = OnceLock::new();
+    *PLACES.get_or_init(|| std::env::var("LEONIDA_NATIVE_THREAD_PLACES").is_ok_and(|v| ["1", "on", "true", "yes"].contains(&v.trim().to_ascii_lowercase().as_str())))
 }
 
 fn processors() -> usize {
@@ -244,6 +280,16 @@ mod tests {
         };
         assert!(of(0x221_5EA0, 0x23C_EFB0) && of(0x221_5EA0, 0x43C_4140));
         assert!(!of(0x221_5EA0, 0x221_C1F0) && !of(0x1234, 0x23C_EFB0));
+        let what = |begins: usize, what: usize| {
+            let own = [BASE + what, 0];
+            // SAFETY: as above.
+            unsafe { is_for(BASE, BASE + begins, own.as_ptr() as usize) }
+        };
+        assert_eq!([0x23C_EFB0, 0x43C_4140].map(|at| what(0x221_5EA0, at)), [Some(For::AFrame); 2]);
+        assert_eq!([0x3A1_A180, 0x257_85C0].map(|at| what(0x221_5EA0, at)), [Some(For::Nobody); 2]);
+        // Workers, the one that loads the world, and one of the sound's; and whoever begins elsewhere.
+        assert_eq!([0x221_C1F0, 0x259_2C50, 0x1E9_5040].map(|at| what(0x221_5EA0, at)), [None; 3]);
+        assert_eq!(what(0x1234, 0x3A1_A180), None);
     }
 
     #[test]
