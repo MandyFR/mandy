@@ -773,6 +773,12 @@ fn each_part_leaves_what_the_lanes_of_a_wave_store() {
 
 #[test]
 fn all_parts_behind_the_usual_passes_leave_what_the_lanes_of_a_wave_store() {
+    all_parts_leave_it();
+    let _once = crate::emit::DoneOnce::here();
+    all_parts_leave_it();
+}
+
+fn all_parts_leave_it() {
     for lanes in [64, 32] {
         for (what, parts) in [("the usual ones", lean_part::USUAL), ("all", u32::MAX)] {
             let clean = |m: &mut Module| {
