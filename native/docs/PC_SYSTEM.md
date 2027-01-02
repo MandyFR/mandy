@@ -295,6 +295,17 @@ roads were blurry. When it is gone they come back. `LEONIDA_NATIVE_STREAM_BESIDE
 A card of 10 GiB and more has none of it. `LEONIDA_NATIVE_STREAM_PRESS=0`: the budgets are only
 said.
 
+## Memory stays
+
+`system/stays.rs`. A page that comes from Windows is put in place and cleared when somebody touches it first, and one that goes back is taken from every core that
+knows it.
+
+- Our own allocator gives back what was free for 200 ms, but has no thread for it: a thread does it for all of them after some ten thousand blocks it asked for
+  itself. In a test with 256 MiB to give back that one call is the long one (`nobody_who_asks_for_memory_gives_back_what_others_had` prints both). Now a thread of
+  ours does it, every 30 seconds, every 5 on a PC with 20 GiB or less, every second while little is free (`LEONIDA_NATIVE_OWN_MEMORY_BACK=0`: as it was).
+
+`memory: <n> pages were put in place since the last line` says with the other lines how much there is of it. What it gains in play is not measured yet.
+
 ## Memory goes back
 
 `system/trim.rs`, from an earlier port's RAM trim. When the PC has less than a tenth of its memory free (3 to 8 GB), what the graphics driver has mapped of its

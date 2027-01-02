@@ -1205,6 +1205,7 @@ impl State {
             20 => other(crate::engine::bones::line()),
             21 => {
                 other(super::taken_in::line());
+                other(Some(crate::system::stays::line()));
                 other(crate::engine::object_room::line());
                 other(crate::engine::list_room::line());
             }

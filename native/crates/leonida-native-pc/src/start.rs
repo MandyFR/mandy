@@ -42,6 +42,12 @@ pub fn begin() -> usize {
     system::gone(1)
 }
 
+/// From now on a thread gives back what our own allocator has free, by `back`; the library whose allocator it is calls this once the rest is set up. Whether
+/// there is one: then nothing is to go back by itself.
+pub fn gives_back_aside(back: fn()) -> bool {
+    system::stays::own(Some(back))
+}
+
 /// Says it in a window if nobody can read the log.
 fn tell(why: &str) {
     let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
