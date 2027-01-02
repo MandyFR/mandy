@@ -792,7 +792,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     let record = |list: &ID3D12GraphicsCommandList7| {
         // What it gets of the engine's, without points that are no numbers.
         let given = [Some(&color).filter(|_| !by_rays), Some(&vectors)].map(|t| t.map(|t| (&t.resource, as_it_is(t))));
-        let [clean_picture, clean_vectors] = clean::record(&renderer.device, list, given, render);
+        let [clean_picture, clean_vectors] = clean::record(&renderer.device, list, given, [render, said.vectors_size]);
         let (color_given, vectors_given) = (clean_picture.as_ref().unwrap_or(&color.resource), clean_vectors.as_ref().unwrap_or(&vectors.resource));
         turn(list, &out.resource, Is::Home, Is::Written);
         if let Some(context) = &mut asked.fsr {
