@@ -1,4 +1,8 @@
 # A picture of 512 x 256: a street 4 to 20 m away. 32 lamps to a tile.
+registers b128=0.178 b129=0.177 b130=1.12 t128=0.24 t129=1.4 t130=0.44 t131=1.0 s0=0.27 s1=0.10 s2=0.30 s3=1.3 s4=0.7 s5=0.42 s6=0.21
+registers s7=0.22 s8=0.29 s9=0.100 s10=0.121 s11=0.145 s12=1.10 s13=0.110 s14=0.155 s15=0.84 s16=0.93 s17=0.54 s18=0.55 s19=0.57 s20=0.61
+registers s21=0.67 s22=0.73 s23=0.83 s24=0.94 s25=0.116 s26=0.124 s27=0.125 s28=0.126 s29=0.132 s30=0.134 s31=0.146 s32=0.153 s33=0.156 s34=0.160
+registers s35=0.164 s36=1.9
 each
 idle s23 s35             # how high the water stands, of which only whether there is some is asked
 rounded 0 1
@@ -140,7 +144,7 @@ s4 @6+8 u 0 255
 size s5 18432
 s5 u 0 0
 s5 @3+12 bits 16 8 u 0 255
-s6 = 1.2 0.9 1.1
+s6 = 1.2 0.9 1.1 0.7 1.4
 size s8 1024
 s8 f 0.5 2
 # (The maps by angle and roughness, or by angle and size, are smooth, as the title's: where a picture between two texels is read goes by 1/256 of
