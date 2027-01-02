@@ -571,15 +571,18 @@ pub(super) fn in_no_order(says: Vec<Entry>) -> Vec<Entry> {
 pub(super) enum Program {
     Triangles,
     Corners,
+    /// Of the triangles of a geometry their corners are kept beside the structure, or one word each ([`Rays::keeps`]).
     Positions,
+    Faces,
     Instances,
     Places,
 }
 
-const CODE: [&[u8]; 5] = [
+const CODE: [&[u8]; 6] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/rays_triangles.dxil")),
     include_bytes!(concat!(env!("OUT_DIR"), "/rays_corners.dxil")),
     include_bytes!(concat!(env!("OUT_DIR"), "/rays_positions.dxil")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/rays_faces.dxil")),
     include_bytes!(concat!(env!("OUT_DIR"), "/rays_instances.dxil")),
     include_bytes!(concat!(env!("OUT_DIR"), "/rays_places.dxil")),
 ];
@@ -681,6 +684,9 @@ pub(crate) struct Rays {
     _numbers: Option<Numbers>,
     /// Where the triangles of a structure's geometry are kept, and for one of instances where each instance's are.
     pool: Field,
+    /// Of a triangle one word is kept, the way it faces, and not its three corners (`shaders/rays.hlsl`, `faces`). Said when this is made and never again: who reads
+    /// them was made for the one or the other ([`super::pack::Pack::keeps_faces`]), and structures of both kinds beside each other would have no reader.
+    faces: bool,
     places: Places,
     /// By their places. Each belongs to whoever took it, until it is given back.
     taken: Mutex<HashMap<u64, Taken>>,
@@ -892,9 +898,19 @@ pub(super) fn inputs(kind: u32, flags: u32, count: u32, instances: u64, descript
     }
 }
 
+/// See [`Rays::keeps`]. `faces`: one word of each triangle, and not its corners.
+pub(super) fn keeps(faces: bool) -> Program {
+    if faces { Program::Faces } else { Program::Positions }
+}
+
+/// See [`Rays::bytes_beside`].
+pub(super) fn bytes_beside(faces: bool, geometries: u64, triangles: u64) -> u64 {
+    if faces { 4 * (geometries + 3) + 4 * triangles } else { 4 * (geometries + 2) + 36 * triangles }
+}
+
 /// The programs that run for builds, and what they are given.
 /// (The last one, [`Program::Places`], only where the card keeps the list of places.)
-fn programs(device: &ID3D12Device, card_keeps: bool) -> Result<(ID3D12RootSignature, Vec<ID3D12PipelineState>), String> {
+pub(super) fn programs(device: &ID3D12Device, card_keeps: bool) -> Result<(ID3D12RootSignature, Vec<ID3D12PipelineState>), String> {
     // SAFETY: plain creations; programs of ours, whose root signature stands in each of them.
     unsafe {
         let signature: ID3D12RootSignature = device.CreateRootSignature(0, CODE[0]).map_err(err("the builds' root signature"))?;
@@ -970,12 +986,31 @@ pub(super) fn own_buffer(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Reso
 }
 
 impl Rays {
-    /// `mapper`: who puts memory behind the structures' addresses.
-    pub(crate) fn new(device: &ID3D12Device, mapper: &Arc<Mapper>) -> Result<Rays, String> {
+    /// `mapper`: who puts memory behind the structures' addresses. `faces`: one word is kept of a triangle, and not its corners.
+    pub(crate) fn new(device: &ID3D12Device, mapper: &Arc<Mapper>, faces: bool) -> Result<Rays, String> {
         let card_keeps = asked(PLACES, false);
         #[cfg(test)]
         let card_keeps = card_keeps || TEST_PLACES.get();
-        Rays::on_a_card(device, mapper, super::card::rays_of(device), super::card::radeon(), card_keeps)
+        let mut rays = Rays::on_a_card(device, mapper, super::card::rays_of(device), super::card::radeon(), card_keeps)?;
+        rays.faces = faces;
+        Ok(rays)
+    }
+
+    /// The program that writes down what is kept of a geometry's triangles beside its structure.
+    pub(super) fn keeps(&self) -> Program {
+        keeps(self.faces)
+    }
+
+    /// The bytes of that for so many geometries with so many triangles: what stands in front, and 4 bytes a triangle or 36.
+    pub(super) fn bytes_beside(&self, geometries: u64, triangles: u64) -> u64 {
+        bytes_beside(self.faces, geometries, triangles)
+    }
+
+    /// What is kept beside the structure there, as it lies in the pool.
+    #[cfg(test)]
+    pub(super) fn kept(&self, gpu: &super::testgpu::Gpu, address: u64) -> Vec<u32> {
+        let (place, bytes) = self.taken()[&address.wrapping_sub(self.structures.va)].beside.expect("something is kept");
+        gpu.read_buffer(self.pool.resource(), place, bytes).chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect()
     }
 
     /// `tier`: how much of ray tracing the card has. Below 1.1 rays hit nothing, below 1.0 nothing is ever built. `card_keeps`: the list of places ([`Places`]).
@@ -1035,6 +1070,7 @@ impl Rays {
             structures,
             _numbers: numbers,
             pool,
+            faces: false,
             places,
             taken: Mutex::default(),
             answers: Mutex::default(),

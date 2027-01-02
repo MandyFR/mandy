@@ -22,6 +22,10 @@
 //! And, where a player asks for it on an AMD card, three of the sun's ray traced shadows that do something else at a leaf ([`SunLeaves`]), to find out
 //! whether a card that is lost there is lost in the test of the leaves. They are the pack's sources, too; nobody gets them unasked.
 //!
+//! Six of the reflections' look up the triangle a ray hit, and make nothing of its corners but the way it faces ([`FACES`]). Ours read that from the one word the
+//! renderer keeps of a triangle then (`kept_normal.hlsli`), a ninth of the memory. All or none of these as well ([`keeps_faces`]): `LEONIDA_NATIVE_RAY_FACES=0`, or a
+//! pack with one of them that none of ours can stand in for, has the corners kept and the pack's own run.
+//!
 //! And one that a single kind of PC runs ([`ROUNDS_ON_RADV`]): the program that works out animation graphs in rounds. On AMD cards under
 //! vkd3d-proton RADV can read old values between two rounds, which deforms faces; ours keeps the first 4096 words in group memory. Nobody
 //! has seen the fault on another PC, and the pack's stays there. Its source is beside it in `shaders/programs`.
@@ -176,6 +180,23 @@ pub(super) fn leaves_asked_for() -> &'static [u8] {
     sun_leaves().mark()
 }
 
+macro_rules! faces {
+    ($($form:literal),*) => {
+        faces!(@each [$($form),*] 0x08e5_0a38_1bf0_a55d "08e50a381bf0a55d", 0x0fa0_a1fc_b90a_8d21 "0fa0a1fcb90a8d21", 0x381e_f164_94cc_782d "381ef16494cc782d",
+            0x41d9_4341_5588_0e8a "41d9434155880e8a", 0x6d7f_e774_5ab9_c6d8 "6d7fe7745ab9c6d8", 0x8e5d_070d_8d47_93ea "8e5d070d8d4793ea")
+    };
+    (@each $forms:tt $($hash:literal $name:literal),*) => { [$(($hash, faces!(@of $name $forms))),*] };
+    (@of $name:literal [$($form:literal),*]) => { &[$(include_bytes!(concat!(env!("OUT_DIR"), "/faces-", $name, $form, ".dxil"))),*] };
+}
+
+/// The programs that look up the triangle a ray hit, for what is kept as one word a triangle. Each is there with the title's counts raw and typed, and the pack's own
+/// says by what it binds which of the two it is (Intel's cards have them typed, unless `LEONIDA_NATIVE_SHADER_TYPED_COUNTS` is off).
+static FACES: [Program; 6] = faces!["", "-typed"];
+/// The same with sound rays alone, as the pack's own for Intel's cards, and for AMD's without [`EXACT_FACES`].
+static SOUND_FACES: [Program; 6] = faces!["-sound", "-sound-typed"];
+/// Those without the `fast` flag, as AMD's cards have theirs.
+static EXACT_FACES: [Program; 6] = faces!["-sound-exact"];
+
 /// The converter's switch of that name, read as it does.
 fn exact() -> bool {
     static IS: OnceLock<bool> = OnceLock::new();
@@ -283,8 +304,11 @@ pub(super) fn of(hash: u64, stage: Stage, code: &[u8]) -> Option<&'static [u8]> 
 
 /// Another name when other programs of ours run in the place of the pack's: what was compiled of those before is of no use, and the pack's file says
 /// nothing of it.
+///
+/// (Those for one word a triangle are in it where they are asked for. Whether a pack keeps them out nobody knows yet where this is asked; its own pipelines are
+/// kept under names of their own either way.)
 pub(super) fn named() -> super::compiled::Name {
-    named_by(now())
+    named_by(now().chain(if faces_asked() { faces_now() } else { &[] }))
 }
 
 type Program = (u64, &'static [&'static [u8]]);
@@ -306,7 +330,7 @@ fn lamps_for(amds: Option<bool>, intels: bool) -> &'static [Program] {
     }
 }
 
-/// Those that run in the place of the pack's on this card.
+/// Those that run in the place of the pack's on this card, whatever is kept of triangles ([`faces_now`]).
 fn now() -> impl Iterator<Item = &'static Program> {
     all(RADV.load(Relaxed), lamps_now()).chain(leaves_now())
 }
@@ -325,7 +349,67 @@ fn leaves_for(amds: Option<bool>, leaves: SunLeaves) -> &'static [Program] {
     }
 }
 
-/// Those that run in the place of the pack's, but for the sun's ([`leaves_now`]).
+/// `LEONIDA_NATIVE_RAY_FACES=0`: the three corners of each triangle are kept beside structures for rays, and the pack's own programs look them up.
+fn faces_asked() -> bool {
+    static IS: OnceLock<bool> = OnceLock::new();
+    *IS.get_or_init(|| super::stays_on("LEONIDA_NATIVE_RAY_FACES"))
+}
+
+/// As [`lamps_for`].
+fn faces_for(amds: Option<bool>, intels: bool) -> &'static [Program] {
+    match (amds, intels) {
+        (Some(true), _) => &EXACT_FACES,
+        (Some(false), _) | (None, true) => &SOUND_FACES,
+        (None, false) => &FACES,
+    }
+}
+
+fn faces_now() -> &'static [Program] {
+    faces_for(ON_AMD.load(Relaxed).then(exact), ON_INTEL.load(Relaxed) && sound())
+}
+
+/// Ours of program `hash` that reads one word a triangle, if it can stand in for `code`, which a pack has of it. Only where that is what is kept
+/// ([`super::pack::Pack::keeps_faces`]).
+pub(super) fn face(hash: u64, stage: Stage, code: &[u8]) -> Option<&'static [u8]> {
+    on(faces_now().iter(), hash, stage, code)
+}
+
+/// Whether `hash` is one of those that look triangles up.
+pub(super) fn looks_up_triangles(hash: u64) -> bool {
+    FACES.iter().any(|of| of.0 == hash)
+}
+
+/// Whether one word is kept of a triangle with a pack that has `theirs`: of a program nothing where it is not there, else its code, or none where something runs in
+/// its place that is neither the pack's nor ours. A single one that ours cannot stand in for would look for corners and find no triangle: its reflections would have
+/// another light. So then the corners are kept for all, as they were.
+pub(super) fn keeps_faces<C: std::ops::Deref<Target = [u8]>>(theirs: impl Fn(u64) -> Option<Option<C>>) -> bool {
+    if !faces_asked() {
+        tracing::info!("PC renderer: the three corners of each triangle are kept beside structures for rays (LEONIDA_NATIVE_RAY_FACES=0)");
+        return false;
+    }
+    keeps(faces_now(), theirs)
+}
+
+fn keeps<C: std::ops::Deref<Target = [u8]>>(ours: &'static [Program], theirs: impl Fn(u64) -> Option<Option<C>>) -> bool {
+    let (mut fit, mut others) = (0, Vec::new());
+    for &(hash, _) in ours {
+        match theirs(hash) {
+            // (One that traces nothing finds nothing, and looks nothing up.)
+            Some(Some(code)) if !traces(&code) => {}
+            Some(Some(code)) if on(ours.iter(), hash, Stage::Compute, &code).is_some() => fit += 1,
+            Some(_) => others.push(format!("{hash:016x}")),
+            None => {}
+        }
+    }
+    if !others.is_empty() {
+        tracing::warn!("PC renderer: no program of ours can stand in for {} of this pack, so the three corners of each triangle are kept beside structures for rays, 36 bytes and not 4", others.join(", "));
+    } else if fit != 0 {
+        tracing::info!("PC renderer: one word is kept of each triangle beside structures for rays, the way it faces (LEONIDA_NATIVE_RAY_FACES=0: its three corners)");
+    }
+    others.is_empty() && fit != 0
+}
+
+/// Those that run in the place of the pack's, but for the sun's ([`leaves_now`]) and those that look triangles up ([`faces_now`]).
 fn all(radv: bool, lamps: &'static [Program]) -> impl Iterator<Item = &'static Program> {
     RENEWED.iter().chain(radv.then_some(&ROUNDS_ON_RADV)).chain(lamps)
 }
@@ -354,6 +438,8 @@ fn on(mut all: impl Iterator<Item = &'static Program>, hash: u64, stage: Stage, 
     forms.iter().copied().find(|new| declared(new).as_ref().is_some_and(binds) && (traces(code) || !traces(new)))
 }
 
+#[cfg(test)]
+pub(super) mod faces;
 #[cfg(test)]
 mod lamps;
 #[cfg(test)]

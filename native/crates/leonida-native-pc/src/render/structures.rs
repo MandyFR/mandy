@@ -512,7 +512,7 @@ impl Recorder {
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
         let mut build = Build { to: job.to, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), triangles, notes: 0, bytes: [room, sizes[0]], size: None, first: None };
         build.first = (!top && !again).then(|| before.is_none_or(|b| b.top));
-        let mut kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
+        let mut kept = if top { 4 * u64::from(job.of.count) } else { all.bytes_beside(geometries.len() as u64, triangles.into()) };
         let behind = kept.next_multiple_of(ALIGN);
         if keeps && of_numbers != 0 {
             kept = behind + of_numbers;
@@ -584,7 +584,7 @@ impl Recorder {
                 words.extend([g.number_bytes(), numbers_from, place, triangles]);
                 let of_nothing = r.nothing.va;
                 let from = [if from == 0 { of_nothing } else { from }, if others == 0 { of_nothing } else { others }];
-                batch.beside.push(Run { step: Step::Positions, words, from, to: all.pool(), beside: 0, groups: here.div_ceil(THREADS).max(1) });
+                batch.beside.push(Run { step: all.keeps(), words, from, to: all.pool(), beside: 0, groups: here.div_ceil(THREADS).max(1) });
             }
             first += g.triangles();
         }
@@ -714,7 +714,7 @@ impl Recorder {
                     Step::Triangles => self.step(Does::Triangles, [step.words[0].into(), 0]),
                     Step::Corners => self.step(Does::Corners, [step.words[0].into(), 0]),
                     Step::Instances => self.step(Does::Instances, [step.words[0].into(), 0]),
-                    Step::Positions => self.step(Does::Notes, [step.words[12].into(), 0]),
+                    Step::Positions | Step::Faces => self.step(Does::Notes, [step.words[12].into(), 0]),
                     Step::Places => {}
                 }
                 rays::starts(list, &step.words, step.from, [step.to, if step.beside != 0 { step.beside } else { step.to }, r.rays.left_at().0], step.groups)?;
