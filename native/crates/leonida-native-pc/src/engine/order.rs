@@ -27,6 +27,11 @@
 //!
 //! `LEONIDA_NATIVE_JOB_RULES=0` has none of these five, and learns when a job can begin ([`ready_at`]).
 //!
+//! `LEONIDA_NATIVE_JOB_FILL=1` (off: nobody has measured it in play): a thread that would stand in the oldest job, because what that waits for is not there,
+//! takes the first one behind it that can begin, however short ([`past`]). It counts as one that went ahead, so the other half of the threads still keeps
+//! the order, and one of them stands there as before. The later ones run beside a job that waits either way; here a thread more is at work meanwhile.
+//! (origin: NOTICE.md)
+//!
 //! The engine wakes its recording threads with the first job it queues, and they find only what is queued by then. With `LEONIDA_NATIVE_PHASES_WAKE_LATE`
 //! (on, `0`: as the engine has it) they are woken when all of them are: the usual engine's `wakes.rs`, as it stands there ([`crate::classic`]).
 //!
@@ -155,6 +160,8 @@ struct State {
     ahead: AtomicU32,
     /// The usual engine's rules, if they count, and what they need.
     rules: Option<Rules>,
+    /// See [`fills`].
+    fills: bool,
     /// How many jobs that build structures for rays are being recorded; the frames so far; the longest kind of all until it is taken ([`NO_KIND`]).
     building: AtomicU32,
     frame: AtomicU32,
@@ -277,6 +284,16 @@ fn choice(waits: &[Waits], threads: u32) -> usize {
     chosen.0
 }
 
+/// The first job that can begin where the oldest cannot; the oldest if it can, or if none can.
+fn past(waits: &[Waits]) -> usize {
+    waits.iter().position(|w| w.ready).unwrap_or(0)
+}
+
+/// Whether nobody is to stand in a job that waits while there is another ([`past`]).
+fn fills() -> bool {
+    std::env::var("LEONIDA_NATIVE_JOB_FILL").is_ok_and(|v| ["1", "on", "true", "yes"].contains(&v.trim().to_ascii_lowercase().as_str()))
+}
+
 /// From when on a job can begin, after one that was thought to at `before` was taken at `taken` and began at `began`. If its thread stood in between it could
 /// not sooner. One that began at once may have been ready for longer: a little earlier is tried the next time.
 fn ready_at(before: u32, taken: u32, began: u32) -> u32 {
@@ -373,6 +390,7 @@ impl State {
             last: AtomicU32::new(0),
             ahead: AtomicU32::new(0),
             rules,
+            fills: fills(),
             building: AtomicU32::new(0),
             frame: AtomicU32::new(0),
             awaited: AtomicU32::new(NO_KIND),
@@ -493,6 +511,10 @@ impl State {
                     self.count(What::Far, far);
                 }
                 chosen = choice(&waits[..n], threads);
+                // (Whether the oldest can begin is only known by the rules; with half of the threads ahead the others stand in it.)
+                if chosen == 0 && self.fills && self.rules.is_some() && may == May::Any {
+                    chosen = past(&waits[..n]);
+                }
                 if chosen > 0 && self.rules.as_ref().is_some_and(Rules::few_pages) {
                     self.count(What::FewPages, 1);
                     chosen = 0;
@@ -677,9 +699,10 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
             .map_err(|e| format!("the engine: {WHAT} at +{:#x}: {e}", wait.rva))?;
     }
     tracing::info!(
-        "the engine: {}{}; its recording threads are woken {}",
+        "the engine: {}{}{}; its recording threads are woken {}",
         if on { "the longest recording jobs go first" } else { "its recording jobs keep their order" },
         if ruled { ", by the usual engine's rules" } else { "" },
+        if ruled && fills() { ", and a thread goes past one that waits (LEONIDA_NATIVE_JOB_FILL)" } else { "" },
         if late { "when all are queued" } else { "with the first" }
     );
     Ok(())
@@ -981,6 +1004,27 @@ mod tests {
         // The oldest is taken whether it can begin or not: its thread waits for that, as the engine has it.
         ring.semaphores[0].store(0, Relaxed);
         assert_eq!([ring.take().0, ring.take().0], [Some(90), Some(90)]);
+    }
+
+    /// The oldest two wait for something: who comes goes past them, until half of the threads are ahead.
+    #[test]
+    fn nobody_stands_in_a_job_that_waits_while_another_can_begin() {
+        let taken = |fills: bool, pages: u32| {
+            let mut ring = Ring::with(100, true, true);
+            ring.state.fills = fills;
+            ring.pages[0].store(pages, Relaxed);
+            ring.takes(&[(90, 10), (91, 20), (92, 30)]);
+            ring.semaphores[..2].iter().for_each(|waits| waits.store(0, Relaxed));
+            ring.queue(&[Some(90), Some(90), Some(91), Some(92), Some(91), Some(92), Some(91), None]);
+            (0..7).map(|_| ring.take().1.unwrap()).map(|took| (took.kind, took.ahead)).collect::<Vec<_>>()
+        };
+        let (past, kept) = (|kind: usize| (kind, true), |kind: usize| (kind, false));
+        assert_eq!(taken(true, 40), [past(91), past(92), past(91), past(92), kept(90), kept(90), kept(91)]);
+        let order = [90, 90, 91, 92, 91, 92, 91].map(kept);
+        assert_eq!(taken(false, 40), order);
+        assert_eq!(taken(true, 7), order, "with few pages for commands none goes ahead");
+        // Where the oldest can begin, or none can, nothing moves.
+        assert_eq!([&ready(&[10, 20])[..], &[Waits::default(); 3], &[]].map(super::past), [0; 3]);
     }
 
     #[test]
