@@ -23,6 +23,11 @@
 //! 621 of 2.2.7 ends where the first had no place left, after almost an hour. It has more places here ([`PIECES`]), and the log says how full both were,
 //! the most and at the last look: if that one climbs from line to line and never falls, lists are not let go, and more places only put the end off.
 //!
+//! Nor have the two pools of the title's jobs ([`JOBS`]). One has a place for each job that is not done yet; where it is empty, jobs of ours stand in
+//! (`spare_jobs.rs`). The other has one for each thing that somebody waits for, and nothing stands in there: eighteen of the title's functions take a place,
+//! and the title stops itself at once where there is none. The more jobs there are at a time, the more of those. Both have four times as many places;
+//! `LEONIDA_JOB_ROOM=0` leaves these two alone.
+//!
 //! The tables, and lists the title makes as long as they are, come out of one heap of its own, which its start leaves nearly full: with the tables larger
 //! and the heap as it was, the title stopped while it loaded. So the heap is made larger by more than they take, 106 MiB of the PC's memory, none of the
 //! card's. Its size is a number in the title's data for each console. Where one of them is not what it should be, the tables stay the title's too.
@@ -31,7 +36,7 @@
 //! tables do not keep it from getting full, for it has room for 700 vehicles, each of them can have an entry, and people come on top. (No report ends there
 //! with the title's tables.) Only with `LEONIDA_NATIVE_OBJECT_ROOM=0` as well is it the title's: the name is the Native engine's, whose `object_room.rs`
 //! sees to it there.
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
 
 use leonida_core::title_code::Code;
@@ -83,11 +88,13 @@ enum Grows {
     Each(u32, u32),
     /// By what is missing to `most`, and by none with `LEONIDA_CROWD_ROOM=0`. `had`: what the title gives it at the least, for which its heap has room.
     Over { had: u32, most: u32 },
+    /// To four times as many, by no more than `by` and to no more than `most`; by none with `LEONIDA_CROWD_ROOM=0` or `LEONIDA_JOB_ROOM=0`.
+    Fourfold { by: u32, most: u32 },
     /// By none: it is only looked at, for the log.
     Stays,
 }
 
-const WITH: [With; 16] = [
+const WITH: [With; 18] = [
     // The title has room for 700 vehicles, and each of the people with an entry has a place in one of the tables above: 1,000 can be wanted. (The Native
     // engine gives this pool as many itself, whatever is said here: `object_room.rs`.)
     With { which: 0x37e6_2f4d, pool: 0x0800_a290, bytes: 3_984, grows: Grows::To(1_100), what: "one for each vehicle and person" },
@@ -147,11 +154,21 @@ const WITH: [With; 16] = [
     With { which: PIECES.0, pool: 0x098c_c210, bytes: 48, grows: Grows::Over { had: PIECES.1, most: PIECES.2 }, what: "pieces of the lists of files" },
     // And one entry for each list, by a number of 16 bits. The title stops itself there as well (+0x3e42a8d). At most 13,190 of its 56,000 were taken.
     With { which: 0x7dba_9e3a, pool: 0x098c_c208, bytes: 16, grows: Grows::Stays, what: "lists of files" },
+    // The title's jobs: one place for each until it is done. With none left who wants one looks 10,000 times, then the title stops itself (+0x54a19).
+    // Another port saw 448 of 448 taken while much was loaded: ten workers wanted places for jobs of their own there, and none was left to do one. Ours
+    // stand in since (`spare_jobs.rs`); with more places they are wanted less often. A queue has 2,048 places, and who finds it full waits: no more than that.
+    With { which: JOBS[0], pool: 0x0764_a8f0, bytes: 304, grows: Grows::Fourfold { by: 1_552, most: 2_000 }, what: "jobs" },
+    // What is waited for: a count of the jobs still to be done, and who is woken then. The title stops itself at once where there is none (+0x54d4e is one
+    // of its stops). How many it gives is not known here, and the log says it: so the heap has room for so many more, and it gets no more than those. A
+    // place's number has 17 bits, of which the last two mean something else. (origin of both: NOTICE.md)
+    With { which: JOBS[1], pool: 0x098f_14e8, bytes: 168, grows: Grows::Fourfold { by: 4_096, most: 0x1_fffd }, what: "what is waited for" },
 ];
+/// The numbers of the two pools of jobs.
+const JOBS: [u32; 2] = [0xd984_b168, 0x1174_1695];
 /// The pool of pieces: its number, how many places the title gives it for the Series S (104,000 for the other: the heap gets what the one with fewer needs)
 /// and how many it gets.
 const PIECES: (u32, u32, u32) = (0x77e9_2dfa, 70_000, 200_000);
-/// From here on [`WITH`] has the two pools of the lists of files. (The log has what they had at the last look as well.)
+/// From here on [`WITH`] has the two pools of the lists of files and the two of jobs. (The log has what they had at the last look as well.)
 const FILES: usize = 14;
 /// In a pool: how many places it has, and behind that how many are taken.
 const COUNT: usize = 0xc;
@@ -178,6 +195,8 @@ const PAGE: u64 = 2 << 20;
 const EACH: u64 = 160 << 10;
 
 static WANTED: AtomicU32 = AtomicU32::new(0);
+/// Whether the pools of jobs grow (`LEONIDA_JOB_ROOM`).
+static MORE_JOBS: AtomicBool = AtomicBool::new(true);
 /// Of each of [`WITH`]: how many places it was given, and how many the title gives it. Nothing before it was asked for.
 static GIVEN: [[AtomicU32; 2]; WITH.len()] = [const { [const { AtomicU32::new(0) }; 2] }; WITH.len()];
 /// Of each of [`WITH`]: the most places that were seen taken. And of the table of [`SHARE`]: that, and how many it has.
@@ -235,6 +254,9 @@ fn beside(grows: Grows, many: u32, wanted: u32, says: impl FnOnce(u32) -> u32) -
             many.saturating_add(each * (room(table, had, wanted) - had))
         }
         Grows::Over { most, .. } => if wanted == 0 { many } else { many.max(most) },
+        Grows::Fourfold { by, most } => {
+            if wanted == 0 || !MORE_JOBS.load(Relaxed) { many } else { many.saturating_mul(4).min(many.saturating_add(by)).min(most).max(many) }
+        }
         Grows::Stays => many,
     }
 }
@@ -419,6 +441,7 @@ fn beside_takes(places: u32) -> u64 {
         Grows::To(most) => most,
         Grows::Each(_, each) => each * places,
         Grows::Over { had, most } => if places == 0 { 0 } else { most - had },
+        Grows::Fourfold { by, .. } => if places == 0 { 0 } else { by },
         Grows::Stays => 0,
     };
     let models: u32 = WITH.iter().filter(|with| SHARE.iter().any(|(which, _)| *which == with.which)).map(more).sum();
@@ -464,6 +487,7 @@ pub fn install(blake3_hex: &str, base: usize) {
         }
     }
     WANTED.store(places, Relaxed);
+    MORE_JOBS.store(leonida_core::switch::on_by_default("LEONIDA_JOB_ROOM"), Relaxed);
     // SAFETY: as above, and no title code runs yet; ours does all that the title's does.
     match unsafe { leonida_loader::replace(base + ASKED.0, &BEGINS, asked as *const () as usize) } {
         Ok(()) => {
@@ -491,11 +515,11 @@ mod tests {
 
     #[test]
     fn the_heap_grows_with_the_tables_or_neither_does() {
-        assert_eq!((more(PLACES), more(1)), (100 << 20, 12 << 20));
-        assert_eq!(larger(HEAP_IS, more(PLACES)), Some([0x1660_0000, 0x2b80_0000]));
+        assert_eq!((more(PLACES), more(1)), (106 << 20, 18 << 20));
+        assert_eq!(larger(HEAP_IS, more(PLACES)), Some([0x16c0_0000, 0x2be0_0000]));
         // (The first of the pools gets as many whatever is wanted: that is not a matter of places.)
         assert_eq!(beside_takes(0), 1_100 * 3_988);
-        assert_eq!(beside_takes(300) - beside_takes(0), 300 * (8 * 7_716 + 72 * 116 + 16 * 1_540 + 16 * 3_044 + 2 * 2_068) + 600 * (212 + 11) + 130_000 * 52);
+        assert_eq!(beside_takes(300) - beside_takes(0), 300 * (8 * 7_716 + 72 * 116 + 16 * 1_540 + 16 * 3_044 + 2 * 2_068) + 25_000 * (196 + 11) + 600 * (212 + 11) + 130_000 * 52 + 1_552 * 308 + 4_096 * 172);
         assert!((1..=MOST).all(|places| more(places) >= u64::from(places) * EACH + beside_takes(places)));
         assert_eq!(larger([HEAP_IS[1]; 2], PAGE), Some([0x2560_0000; 2]));
         assert_eq!(larger([HEAP_IS[0], 0], PAGE), None);
@@ -556,8 +580,30 @@ mod tests {
                     let bits = if with.which == PIECES.0 { 18 } else { 17 };
                     assert!(most < (1 << bits) - 2, "{:#x}: a place's number has {bits} bits", with.which);
                 }
+                Grows::Fourfold { by, most } => {
+                    let of = |many, wanted| beside(with.grows, many, wanted, |_| 150);
+                    assert_eq!([0, 448, 1 << 20, u32::MAX].map(|many| of(many, 300)), [0, 1_792, 1 << 20, u32::MAX], "never fewer");
+                    assert!((1..5_000).all(|many| of(many, 300) <= many.max(most) && of(many, 300) - many <= by), "the heap has room for no more");
+                    assert_eq!(of(448, 0), 448, "with the title's own tables");
+                    assert!(most < 0x1_fffe, "{:#x}: a place's number has 17 bits, and the last two mean something else", with.which);
+                }
                 Grows::Stays => assert_eq!(beside(with.grows, 400, 300, |_| 150), 400, "{:#x}", with.which),
             }
+        }
+    }
+
+    /// Where the title stops itself with no place left: for a job after its looks, for what is waited for at once, in two of the functions that take a place
+    /// of that pool. With the player's copy; skipped without. It is only read.
+    #[test]
+    fn what_is_waited_for_has_room_and_the_title_stops_itself_without() {
+        let Some(file) = leonida_core::title_code::player_copy() else { return };
+        let bytes = |at: usize, len: usize| leonida_core::title_code::in_file(&file, at, len).expect("in the file");
+        for (from, stop, with, leads) in [(0x5_48c0, 0x5_4a19, &WITH[16], false), (0x5_48c0, 0x5_4d4e, &WITH[17], true), (0x275_f870, 0x275_f968, &WITH[17], true)] {
+            let code: Vec<_> = Decoder::with_ip(64, bytes(from, stop + 1 - from), from as u64, DecoderOptions::NONE).into_iter().collect();
+            assert!(code.iter().any(|i| i.is_ip_rel_memory_operand() && i.ip_rel_memory_address() == with.pool as u64), "+{stop:#x}");
+            assert_eq!(code.last().map(|i| (i.ip(), i.mnemonic())), Some((stop as u64, Mnemonic::Int3)));
+            // (Behind the looks it is the next instruction.)
+            assert_eq!(code.iter().any(|i| i.flow_control() == FlowControl::ConditionalBranch && i.near_branch64() == stop as u64), leads, "+{stop:#x}");
         }
     }
 
@@ -621,6 +667,8 @@ mod tests {
             (0x5ab_be20, 0x80),
             (0x1d4_b870, 0x5f),
             (0x5b1_3b00, 0x7f),
+            (0x5b7_b0e0, 0x80),
+            (0x5b7_b060, 0x80),
         ]) {
             let makes = code(maker, len);
             assert!(calls(&makes).contains(&(ASKED.0 as u64)), "+{maker:#x}");
@@ -789,10 +837,10 @@ mod tests {
         taken[0] = 372;
         let all = line(taken, [4; WITH.len()], [[1_100, 550]; WITH.len()], [0; 2]).unwrap();
         assert!(all.contains("one for each vehicle and person: at most 372 of 1100 (the title's: 550)"));
-        // What is taken now of the two that are last, and of no other.
-        assert!(WITH[FILES..].iter().map(|with| with.which).eq([PIECES.0, 0x7dba_9e3a]));
-        assert_eq!(all.matches("4 at the last look, at most 0 of 1100").count(), 2, "{all}");
-        assert_eq!(all.matches("at the last look").count(), 2, "{all}");
+        // What is taken now of the four that are last, and of no other.
+        assert!(WITH[FILES..].iter().map(|with| with.which).eq([PIECES.0, 0x7dba_9e3a, JOBS[0], JOBS[1]]));
+        assert_eq!(all.matches("4 at the last look, at most 0 of 1100").count(), 4, "{all}");
+        assert_eq!(all.matches("at the last look").count(), 4, "{all}");
     }
 
     #[test]
@@ -813,7 +861,7 @@ mod tests {
         }
         assert!(note(last, 3) && !note(last, 2));
         let says = seen().unwrap();
-        assert!(says.ends_with("a second; lists of files: 2 at the last look, at most 3 of 7 (the title's: 5); the table of all models: at most 48969 of 60000"), "{says}");
+        assert!(says.ends_with("a second; what is waited for: 2 at the last look, at most 3 of 7 (the title's: 5); the table of all models: at most 48969 of 60000"), "{says}");
     }
 
     #[test]
