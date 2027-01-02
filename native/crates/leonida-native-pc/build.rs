@@ -193,6 +193,7 @@ const PROGRAMS: &[(&str, &str, &str, &str, &[&str])] = &[
     ("rays_triangles", "rays", "cs_6_6", "triangles", &[]),
     ("rays_corners", "rays", "cs_6_6", "corners", &[]),
     ("rays_positions", "rays", "cs_6_6", "positions", &[]),
+    ("rays_faces", "rays", "cs_6_6", "faces", &[]),
     ("rays_instances", "rays", "cs_6_6", "instances", &[]),
     ("rays_places", "rays", "cs_6_6", "places", &[]),
     ("alike_corner", "alike", "vs_6_6", "corner", &[]),
@@ -341,6 +342,48 @@ fn sun_leaves(dxc: &Path, out: &Path) {
     });
 }
 
+/// The programs that look up the triangle a ray hit, whose sources are the pack's: six of the reflections.
+const FACES: [&str; 6] = ["08e50a381bf0a55d", "0fa0a1fcb90a8d21", "381ef16494cc782d", "41d9434155880e8a", "6d7fe7745ab9c6d8", "8e5d070d8d4793ea"];
+
+/// Those as `render/renewed.rs` has them, where one word is kept of a triangle and not its corners (`kept_normal.hlsli`). In every form a pack for a card with
+/// rays has them in: as they are; with sound rays alone; that without the `fast` flag; and the first two with typed counts, for Intel's cards. The lines that
+/// count for an earlier port's log go out first, as the pack's maker takes them out: they bind a place that nobody binds here.
+fn faces(dxc: &Path, out: &Path) {
+    let forms = [("", "", &[][..]), ("-typed", "", &["-DTYPED_COUNTS"]), ("-sound", "#include \"sound_rays.hlsli\"\n", &["-DSOUND_ENDS"]),
+        ("-sound-typed", "#include \"sound_rays.hlsli\"\n", &["-DSOUND_ENDS", "-DTYPED_COUNTS"]), ("-sound-exact", "#include \"sound_rays.hlsli\"\n", &["-Gis"])];
+    let jobs: Vec<_> = FACES.iter().flat_map(|hash| forms.iter().map(move |form| (hash, form))).collect();
+    let (next, failed) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                while let Some((hash, (form, before, more))) = jobs.get(next.fetch_add(1, Relaxed)) {
+                    let text = std::fs::read_to_string(format!("{REPLACE}/{hash}.compute.hlsl")).expect("a source of the reflections");
+                    let kept: String = text.lines().filter(|l| !l.trim_start().starts_with("rt_counts.") && !l.contains("rt_counts : register(u252")).map(|l| l.to_owned() + "\n").collect();
+                    let (name, source) = (format!("faces-{hash}{form}"), out.join(format!("faces-{hash}{form}.hlsl")));
+                    std::fs::write(&source, format!("{before}{kept}")).expect("a source of the reflections without its counts");
+                    let run = Command::new(dxc)
+                        .args(["-nologo", "-T", "cs_6_6", "-E", "main"])
+                        .args(OF_THE_GAME)
+                        .arg("-DLEONIDA_NATIVE_ONE_WORD")
+                        .args(*more)
+                        .args(["-I", REPLACE])
+                        .arg(&source)
+                        .arg("-Fo")
+                        .arg(out.join(format!("{name}.dxil")))
+                        .output();
+                    match run {
+                        Ok(run) if run.status.success() => {}
+                        Ok(run) => failed.lock().unwrap().push(format!("{name}: {}", String::from_utf8_lossy(&run.stderr))),
+                        Err(e) => failed.lock().unwrap().push(format!("{}: {e}; name the compiler in DXC", dxc.display())),
+                    }
+                }
+            });
+        }
+    });
+    let failed = failed.into_inner().unwrap();
+    assert!(failed.is_empty(), "the reflections' programs:\n{}", failed.join("\n"));
+}
+
 /// The game's programs in a shorter form (`render/shorter.rs`).
 const SHORTER: &[Made] = include!("src/render/shorter/list.rs");
 const SHORTER_PACKED: &[Made] = include!("src/render/shorter/packed.rs");
@@ -446,6 +489,7 @@ fn programs(out: &Path) {
     assert!(failed.is_empty(), "programs for the card:\n{}", failed.join("\n"));
     lamps(&dxc, out);
     sun_leaves(&dxc, out);
+    faces(&dxc, out);
 }
 
 /// Lists that are handed in when it is built, for they are not kept in the source: `LEONIDA_NATIVE_USUAL=<file>`, the names of what runs usually draw

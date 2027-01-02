@@ -437,7 +437,7 @@ impl Renderer {
             nothing: nothing(device)?,
             mesh_rest: mesh_rest::pipeline(device),
             kept: Kept::new(space.clone()),
-            rays: Rays::new(device, space.mapper())?,
+            rays: Rays::new(device, space.mapper(), programs.keeps_faces())?,
             hits: super::hits::Hits::new(device),
             estimate: Estimate::default(),
             unusual: Mutex::new(Unusual::new(WATCHED)),

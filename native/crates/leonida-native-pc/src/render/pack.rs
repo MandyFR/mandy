@@ -184,6 +184,8 @@ pub struct Pack {
     file: PathBuf,
     /// It came to harm, and the word is beside it.
     damaged: AtomicBool,
+    /// See [`Self::keeps_faces`].
+    faces: OnceLock<bool>,
     /// See [`Self::shorter_name`].
     twins: OnceLock<Twins>,
 }
@@ -219,7 +221,36 @@ impl Pack {
     pub fn open(path: &Path) -> Result<Self, String> {
         let map = Map::of(path)?;
         let programs = index(map.bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(Self { map: Arc::new(map), programs, others: None, raw: None, more: None, packed: None, woven: None, is_raw: false, file: path.to_owned(), damaged: AtomicBool::new(false), twins: OnceLock::new() })
+        Ok(Self { map: Arc::new(map), programs, others: None, raw: None, more: None, packed: None, woven: None, is_raw: false, file: path.to_owned(), damaged: AtomicBool::new(false), faces: OnceLock::new(), twins: OnceLock::new() })
+    }
+
+    /// As one that stands beside another, which speaks for both ([`Self::keeps_faces`]).
+    fn aside(self) -> Self {
+        Self { faces: OnceLock::from(false), ..self }
+    }
+
+    /// Whether one word is kept of a triangle beside a structure for rays, and not its corners: where that is asked for and ours run in the place of every
+    /// program of this pack that looks triangles up ([`super::renewed::keeps_faces`]).
+    ///
+    /// Both sides go by this, what is written ([`super::rays::Rays`]) and who reads it ([`Self::newer`]), so it is found out once, when it is asked first, and stays
+    /// for as long as the pack is open. The game opens one when it starts and no other until it ends; one that is made anew is for the next start.
+    pub(crate) fn keeps_faces(&self) -> bool {
+        *self.faces.get_or_init(|| {
+            super::renewed::keeps_faces(|hash| {
+                let key = (hash, Stage::Compute, USUAL);
+                let another = self.behind(key).is_some() || self.raw.as_ref().is_some_and(|raw| raw.has(raw_of(hash), Stage::Compute)) || self.other_file(hash, Stage::Compute).is_some_and(|file| file.is_file());
+                if another { Some(None) } else { self.entry(key).map(|entry| Some(self.code(entry))) }
+            })
+        })
+    }
+
+    /// This driver does not get through with what is on this list. Is one of those that look triangles up among it, the corners are kept for all: the pack's own runs in
+    /// its place then, and would find no triangle among words. To be said before anybody asks what is kept ([`Self::keeps_faces`]): what is found out by then stays.
+    pub(super) fn goes_by(&self, broken: &super::broken::Broken) {
+        let of: Vec<String> = broken.computes().into_iter().filter(|&hash| super::renewed::looks_up_triangles(hash)).map(|hash| format!("{hash:016x}")).collect();
+        if !of.is_empty() && self.faces.set(false).is_ok() {
+            tracing::warn!("PC renderer: this driver's compiler does not get through with {}, so the three corners of each triangle are kept beside structures for rays, 36 bytes and not 4", of.join(", "));
+        }
     }
 
     /// With the programs of `file` as the raw forms of its own ([`raw_of`]), if it is there: [`super::rr`]'s `made` has it made for players who want raw
@@ -229,7 +260,7 @@ impl Pack {
             return self;
         }
         match Self::open(file) {
-            Ok(raw) => Self { raw: Some(Box::new(Self { is_raw: true, ..raw })), ..self },
+            Ok(raw) => Self { raw: Some(Box::new(Self { is_raw: true, ..raw.aside() })), ..self },
             Err(why) => {
                 tracing::warn!("PC renderer: no raw reflections: {why}");
                 self
@@ -246,7 +277,7 @@ impl Pack {
         match Self::open(file) {
             Ok(more) => {
                 tracing::info!("PC renderer: {} programs the game's own files do not have (a mod's, as a rule)", more.programs().count());
-                Self { more: Some(Box::new(more)), ..self }
+                Self { more: Some(Box::new(more.aside())), ..self }
             }
             Err(why) => {
                 tracing::warn!("PC renderer: programs of mods are left out: {why}");
@@ -369,8 +400,12 @@ impl Pack {
         Self { others: folder, ..self }
     }
 
+    fn other_file(&self, hash: u64, stage: Stage) -> Option<PathBuf> {
+        Some(self.others.as_ref()?.join(format!("{hash:016x}.{}.dxil", name(stage).replace(' ', "-"))))
+    }
+
     fn other(&self, hash: u64, stage: Stage) -> Option<Code> {
-        let file = self.others.as_ref()?.join(format!("{hash:016x}.{}.dxil", name(stage).replace(' ', "-")));
+        let file = self.other_file(hash, stage)?;
         let map = Map::of(&file).ok()?;
         tracing::warn!(file = %file.display(), "PC renderer: a program of a folder runs in the place of the pack's");
         Some(Code { at: 0, len: map.len, map: Arc::new(map) })
@@ -423,7 +458,9 @@ impl Pack {
     /// What of ours runs in the place of `code`, which the pack has for `entry`.
     fn newer(&self, entry: &Entry, code: &[u8]) -> Option<&'static [u8]> {
         let bindings = &self.map.bytes()[entry.at..entry.at + entry.bindings];
-        super::renewed::of(entry.hash, entry.stage, code).or_else(|| super::shorter::of(self.shorter_name(entry), entry.stage, bindings, code))
+        super::renewed::of(entry.hash, entry.stage, code)
+            .or_else(|| super::renewed::face(entry.hash, entry.stage, code).filter(|_| self.keeps_faces()))
+            .or_else(|| super::shorter::of(self.shorter_name(entry), entry.stage, bindings, code))
     }
 
     /// Has the journal name the shorter programs none of its own makes room for ([`super::shorter`]).
@@ -693,6 +730,49 @@ pub(crate) mod tests {
         std::fs::write(dir.join("broken.pack"), b"nothing of the kind, but long enough").unwrap();
         assert!(own().with_more(&dir.join("broken.pack")).has(1, Stage::Pixel));
         drop(both);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What looks up the triangles that rays hit is ours for every program, or the pack's own for every one, and the renderer writes for them by the same word. It is
+    /// found out once: what is asked for before, after or again is of the same kind.
+    #[test]
+    fn triangles_are_read_by_one_kind_of_programs_alone() {
+        use super::super::renewed::faces::{as_a_pack_has_them, that_binds_otherwise};
+        let six = as_a_pack_has_them();
+        let rows = |of: &[(u64, Vec<u8>)]| of.iter().map(|(hash, code)| (*hash, 3, 0, Data::of(COMPUTE).written(), code.clone())).collect::<Vec<_>>();
+        // (How many of them are not the pack's own.)
+        let ours = |pack: &Pack, of: &[(u64, Vec<u8>)]| of.iter().filter(|(hash, _)| !pack.is_its_own(*hash, Stage::Compute, &pack.program(*hash, Stage::Compute).unwrap().code)).count();
+
+        let whole = pack("faces", &rows(&six));
+        assert_eq!(ours(&whole, &six[..1]), 1, "asked for before anybody asked what is kept");
+        assert!(whole.keeps_faces() && whole.keeps_faces());
+        assert_eq!(ours(&whole, &six), 6);
+        for (hash, theirs) in &six {
+            let code = whole.program(*hash, Stage::Compute).unwrap().code;
+            assert_eq!(whole.own(*hash, Stage::Compute, &code).as_deref(), Some(&theirs[..]), "{hash:016x} has the pack's own behind it");
+        }
+
+        // One that binds something else, and all six stay the pack's own.
+        for odd in 0..6 {
+            let mut other = six.clone();
+            other[odd].1 = that_binds_otherwise();
+            let pack = pack("faces-odd", &rows(&other));
+            assert_eq!((ours(&pack, &other), pack.keeps_faces(), ours(&pack, &other)), (0, false, 0), "{:016x}", six[odd].0);
+        }
+
+        // A mod's in the place of one that the game's pack lacks, and a raw form of one: nobody knows what those read.
+        let dir = std::env::temp_dir().join(format!("leonida_native_pc_render_faces_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (more, raw) = (dir.join("render.more.pack"), dir.join("render.raw.pack"));
+        std::fs::write(&more, written(&rows(&six[5..]))).unwrap();
+        std::fs::write(&raw, written(&rows(&[(raw_of(six[2].0), six[2].1.clone())]))).unwrap();
+        let with_more = pack("faces-more", &rows(&six[..5])).with_more(&more);
+        assert_eq!((with_more.keeps_faces(), ours(&with_more, &six[..5])), (false, 0));
+        assert_eq!(with_more.program(six[5].0, Stage::Compute).unwrap().code.to_vec(), six[5].1, "a mod's is its own, too");
+        assert!(!pack("faces-raw", &rows(&six)).with_raw(&raw).keeps_faces());
+        // (A mod's pack beside a whole one changes nothing.)
+        assert!(pack("faces-beside", &rows(&six)).with_more(&more).keeps_faces());
+        drop(with_more);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

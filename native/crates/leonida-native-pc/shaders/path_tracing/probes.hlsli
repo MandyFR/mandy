@@ -1,4 +1,6 @@
 // The engine's probes of the light around, read as its own programs read them, and which way a triangle met by a ray faces. From an earlier port (origin: NOTICE.md).
+#include "../../../../pack/shaders/replace/kept_normal.hlsli"
+
 ByteAddressBuffer   ic_consts   : register(t3);
 Buffer<uint>        ic_table    : register(t4);
 ByteAddressBuffer   ic_sh       : register(t5);
@@ -151,15 +153,9 @@ bool HitNormal(RWByteAddressBuffer instances, Struck hit, float3 dir, out float3
     normal = -dir;
     uint at = instances.Load(4u * hit.instance);
     if (at >= POSITIONS_MISSING) return false;
-    uint geometries = rt_pool.Load(at);
-    if (hit.geometry >= geometries) return false;
-    uint triangle_at = rt_pool.Load(at + 4u * (hit.geometry + 1u)) + hit.primitive;
-    if (triangle_at >= rt_pool.Load(at + 4u * (geometries + 1u))) return false;
-    uint corner = at + 4u * (geometries + 2u) + 36u * triangle_at;
-    float3 a = asfloat(rt_pool.Load3(corner));
-    float3 b = asfloat(rt_pool.Load3(corner + 12u));
-    float3 c = asfloat(rt_pool.Load3(corner + 24u));
-    float3 n = mul(cross(b - a, c - a), (float3x3)hit.to_object);
+    float3 n;
+    if (!kept_direction(rt_pool, at, hit.geometry, hit.primitive, n)) return false;
+    n = mul(n, (float3x3)hit.to_object);
     float len = length(n);
     if (!(len > 1e-20)) return false;
     n /= len;

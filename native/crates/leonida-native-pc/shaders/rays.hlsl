@@ -3,6 +3,7 @@
 //   dxc -T cs_6_6 -E triangles -Fo rays_triangles.dxil rays.hlsl
 //   dxc -T cs_6_6 -E corners -Fo rays_corners.dxil rays.hlsl
 //   dxc -T cs_6_6 -E positions -Fo rays_positions.dxil rays.hlsl
+//   dxc -T cs_6_6 -E faces -Fo rays_faces.dxil rays.hlsl
 //   dxc -T cs_6_6 -E instances -Fo rays_instances.dxil rays.hlsl
 //   dxc -T cs_6_6 -E places -Fo rays_places.dxil rays.hlsl
 //
@@ -20,6 +21,9 @@
 // itself, so they are kept beside it, in the pool all such programs share: how many geometries (one word), the first triangle of each and
 // behind them how many there are in all, then 36 bytes a triangle.
 //
+// `faces`: the same in a ninth of that. Nobody asks more of those corners than which way the triangle faces, and that is one word (`kept_normal.hlsli`). In front
+// of it all stands a word more, which is nought: a program that looks for corners finds no geometry there, and takes none of these words for one.
+//
 // `instances`: for a structure of structures, where in the pool each instance's are: found by the address of its structure, in the list of
 // places with an entry for every 256 bytes of the structures' memory. All ones: nowhere. The builder gets a copy of the descriptions in which
 // an instance of a structure nobody built names one with nothing in it, where with the address the card may never come back; so does one that names none.
@@ -27,6 +31,8 @@
 //
 // `places`: by a switch that list is the card's own (`Places` in `rays.rs`). It is written behind the builds, in the order the card runs its lists, so it never says more than the card has
 // done: lists are recorded beside each other and a frame ahead, and what the processor knows of a structure is not there yet.
+#include "../../../pack/shaders/replace/kept_normal.hlsli"
+
 #define ROOT "RootConstants(num32BitConstants = 24, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)"
 
 ByteAddressBuffer from : register(t0);
@@ -143,6 +149,12 @@ uint number(uint n) {
     return number_bytes == 4 ? others.Load(a) : (others.Load(a & ~3u) >> (8 * (a & 2))) & 0xffff;
 }
 
+// Corner `n` of the geometry, as it lies in the structure.
+float3 placed(uint n) {
+    float4 p = float4(corner(number(n)), 1);
+    return float3(dot(rows[0], p), dot(rows[1], p), dot(rows[2], p));
+}
+
 [RootSignature(ROOT)]
 [numthreads(64, 1, 1)]
 void positions(uint3 id : SV_DispatchThreadID) {
@@ -153,10 +165,19 @@ void positions(uint3 id : SV_DispatchThreadID) {
     }
     if (id.x >= here) return;
     uint at = place + 4 * (geometries + 2) + 36 * (first + id.x);
-    for (uint c = 0; c < 3; ++c) {
-        float4 p = float4(corner(number(3 * id.x + c)), 1);
-        to.Store3(at + 12 * c, asuint(float3(dot(rows[0], p), dot(rows[1], p), dot(rows[2], p))));
+    for (uint c = 0; c < 3; ++c) to.Store3(at + 12 * c, asuint(placed(3 * id.x + c)));
+}
+
+[RootSignature(ROOT)]
+[numthreads(64, 1, 1)]
+void faces(uint3 id : SV_DispatchThreadID) {
+    if (id.x == 0) {
+        to.Store(place + 8 + 4 * geometry, first);
+        if (geometry == 0) to.Store2(place, uint2(0, geometries));
+        if (geometry + 1 == geometries) to.Store(place + 8 + 4 * geometries, all_triangles);
     }
+    if (id.x >= here) return;
+    to.Store(place + 4 * (geometries + 3) + 4 * (first + id.x), kept_word(placed(3 * id.x), placed(3 * id.x + 1), placed(3 * id.x + 2)));
 }
 
 // What the list of places says of memory without a structure, and beyond what it says of one whose triangles are not kept. (Else it is where in the pool they are,
