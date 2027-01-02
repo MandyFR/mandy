@@ -1,10 +1,15 @@
 //! What the engine's render thread did in a round that took long, for a long frame's line (`docs/PC_RENDER.md`, "Long frames").
 //!
 //! Once a frame the main thread waits for the render thread, and a wait of 40 ms there says nothing of what it was for. The render thread's round: it waits
-//! for the frame's list, queues the frame's recording jobs, sleeps for one after another, hands the lists of each over, runs a few phases itself (the end of
-//! the frame is in one of them) and says that it is done. Most of a round it sleeps for a job. So the line names the job it slept for longest: when that
+//! for the main thread and for the frame's list, queues the frame's recording jobs, sleeps for one after another, hands the lists of each over, and runs a few
+//! phases itself; the end of the frame is in the last of them. Most of a round it sleeps for a job. So the line names the job it slept for longest: when that
 //! was queued, taken, begun and done, how long its thread stood before it began, until the engine's workers had the lists of what is seen in the job's view,
 //! and what was noted inside it: slow settings of programs (the driver may compile one anew there), waits of ours ([`crate::render::slow`]), memory asked of Windows.
+//!
+//! **Whose round.** A round goes from one end of a frame to the next, cut where the renderer is through with the frame and the engine is about to have it shown.
+//! (What the engine does there behind that, it waits for the card too, is in the next round.) So a picture is shown right behind the end of its round, and that one
+//! is the newest there is. Each belongs to one picture, long or not ([`next`]): a late one explains one long frame and not the one behind it as well. And what a
+//! round has a name for in every frame is in the usual time of a frame already: only what is above that explains anything ([`told`]).
 //!
 //! That runs in every game, so it has to cost next to nothing: the borders are read off the processor's clock, a thread writes what it has to say of a job
 //! once, as that is done, and only what the render thread waited for longest is read. Waits below [`SHORT`] are not noted here. A frame sets thousands of
@@ -45,8 +50,10 @@ const SHORT: u64 = 50_000;
 const LONG: u64 = 3 << 20;
 /// A thread's last waits, of which some may lie inside the next one that is noted.
 const LAST: usize = 8;
-/// So many rounds are kept (a picture is shown a few frames after its round), and of so many when their last job was done.
-const KEPT: usize = 8;
+/// Programs that were slow to set by no more than one step of the clock were not (nanoseconds).
+const ONE_STEP: u64 = 1_100_000;
+/// So many rounds are kept (whoever shows a picture has just asked which is its own), and of so many when their last job was done and what had a name.
+const KEPT: usize = 4;
 const ROUNDS: usize = 31;
 
 /// The processor's clock.
@@ -99,13 +106,22 @@ fn core() -> u8 {
     if on.Group == 0 { on.Number } else { u8::MAX }
 }
 
-/// How many ticks a millisecond has, measured since the first call.
+/// How many ticks a millisecond has: measured over the first second, and kept. (A PC that sleeps with the game open stops one of the two clocks and not the
+/// other.)
 fn per_ms() -> f64 {
     static FIRST: OnceLock<(Instant, u64)> = OnceLock::new();
+    static RATE: OnceLock<f64> = OnceLock::new();
+    if let Some(&rate) = RATE.get() {
+        return rate;
+    }
     let (at, ticks) = *FIRST.get_or_init(|| (Instant::now(), tick()));
     let ms = at.elapsed().as_secs_f64() * 1000.0;
-    // (Nobody asks in the first moment but tests and the beginning itself.)
-    if ms < 1.0 { 3e6 } else { tick().wrapping_sub(ticks) as f64 / ms }
+    match () {
+        // (Nobody asks in the first moment but tests and the beginning itself.)
+        () if ms < 1.0 => 3e6,
+        () if ms < 1000.0 => tick().wrapping_sub(ticks) as f64 / ms,
+        () => *RATE.get_or_init(|| tick().wrapping_sub(ticks) as f64 / ms),
+    }
 }
 
 /// Something asked of Windows: what, for what, how many bytes, and how long that took (nanoseconds).
@@ -128,16 +144,21 @@ struct Noted {
 }
 
 impl Noted {
+    /// Those that were slow for sure. (In tests all.)
+    fn slow_sets(&self) -> (u64, u64, u32) {
+        if self.sets.1 > ONE_STEP || cfg!(test) { self.sets } else { (0, 0, 0) }
+    }
+
     /// All of it, in ticks.
     fn all(&self, per_ms: f64) -> u64 {
         let waits: u64 = self.kinds.iter().map(|k| k.0).sum();
-        ((self.sets.0 + waits) as f64 / 1e6 * per_ms) as u64
+        ((self.slow_sets().0 + waits) as f64 / 1e6 * per_ms) as u64
     }
 
     fn say(&self, line: &mut String) {
         /// No more kinds of waits are named.
         const NAMED: usize = 3;
-        let (all, longest, n) = self.sets;
+        let (all, longest, n) = self.slow_sets();
         let mut parts = Vec::new();
         if n > 0 {
             parts.push(format!("{n} slow settings of programs {:.1} ms (the longest {:.1})", all as f64 / 1e6, longest as f64 / 1e6));
@@ -267,10 +288,12 @@ impl Late {
 /// A round, or what there is of it so far (moments and times in ticks).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Round {
-    /// It waited so long for the frame's list, had it then (nought: no round goes on), and waited for the main thread from there on.
-    listed: u64,
+    /// When the frame before it ended (nought: no round goes on), and when its own did.
     began: u64,
     ended: u64,
+    /// How long it waited for the main thread, and for the frame's list behind that.
+    main: u64,
+    listed: u64,
     /// When the first job was queued, how many there were, and how long after the first the last was done.
     first: u64,
     jobs: u32,
@@ -299,17 +322,36 @@ impl Round {
         self.late.map_or(0, |l| l.named(per_ms)).max(self.own)
     }
 
+    /// It was in phase `kind` of its own for so long, and noted that meanwhile.
+    fn was_in(&mut self, took: u64, kind: u32, noted: &Noted) {
+        // (What it did meanwhile was no handing over.)
+        self.back = 0;
+        self.own += took;
+        let mut one = (took, kind);
+        for place in &mut self.longest {
+            if one.0 > place.0 {
+                std::mem::swap(place, &mut one);
+            }
+        }
+        for (all, one) in self.noted.kinds.iter_mut().zip(noted.kinds) {
+            *all = (all.0 + one.0, all.1 + one.1);
+        }
+        let (sets, one) = (&mut self.noted.sets, noted.sets);
+        *sets = (sets.0 + one.0, sets.1.max(one.1), sets.2 + one.2);
+        if noted.asked.map_or(0, |a| a.took) > self.noted.asked.map_or(0, |a| a.took) {
+            self.noted.asked = noted.asked;
+        }
+    }
+
     /// `usual`: how long after the first was queued the jobs are done as a rule. `slow`: the processor's slow cores, a bit each.
     fn say(&self, per_ms: f64, usual: u64, slow: u64, name: impl Fn(usize) -> String) -> String {
         let ms = |ticks: u64| ticks as f64 / per_ms;
         let at = |moment: u64| ms(moment.saturating_sub(self.first));
-        let known = self.slept + self.handing + self.own;
+        let known = self.slept + self.handing + self.own + self.main + self.listed;
         let mut line = format!(
-            "the render thread's longest round took {:.1} ms, {:.1} of it at work ({:.1} before it for the frame's list): {:.1} asleep for {} jobs, {:.1} handing their lists over, {:.1} in phases \
-             of its own",
+            "the render thread's round took {:.1} ms, {:.1} of it at work: {:.1} asleep for {} jobs, {:.1} handing their lists over, {:.1} in phases of its own",
             ms(self.took()),
             ms(self.ran),
-            ms(self.listed),
             ms(self.slept),
             self.jobs,
             ms(self.handing),
@@ -319,7 +361,7 @@ impl Round {
             let longest: Vec<_> = self.longest.iter().filter(|(time, _)| *time > 0).map(|&(time, kind)| format!("{} {:.1}", name(kind as usize), ms(time))).collect();
             let _ = write!(line, " ({}; the frame's end {:.1} of all)", longest.join(", "), ms(self.end));
         }
-        let _ = write!(line, ", {:.1} elsewhere", ms(self.took().saturating_sub(known)));
+        let _ = write!(line, ", {:.1} waiting for the main thread, {:.1} for its list, {:.1} elsewhere", ms(self.main), ms(self.listed), ms(self.took().saturating_sub(known)));
         self.noted.say(&mut line);
         if let Some(Late { kind, queued, slept, job, .. }) = self.late {
             let _ = write!(line, "; it slept longest for {}, {:.1} ms: queued at {:.1}, taken at {:.1} by thread {}", name(kind as usize), ms(slept), at(queued), at(job.taken), job.thread);
@@ -346,34 +388,49 @@ impl Round {
 /// The render thread's own: the round under way, and when each of its jobs was queued, and its kind.
 struct Way {
     round: Round,
+    /// The phase of its own it is in: since when, and which.
+    own: Option<(u64, u32)>,
     queued: [(u64, u32); JOBS],
 }
 
-/// The last rounds, the newest first, and how long the jobs of the last took.
+/// The last rounds, each in the place its number leaves over, and of more of them how long the jobs took and how much had a name.
 struct Rounds {
-    kept: [Option<Round>; KEPT],
+    kept: [Round; KEPT],
     done: [u64; ROUNDS],
-    n: usize,
+    named: [u64; ROUNDS],
+    /// How many there were, which is the newest one's number, and the last one that a picture had.
+    n: u64,
+    had: u64,
 }
 
 impl Rounds {
-    fn add(&mut self, round: Round) {
-        self.kept.rotate_right(1);
-        self.kept[0] = Some(round);
-        self.done[self.n % ROUNDS] = round.done;
+    const NEW: Rounds = Rounds { kept: [NO_ROUND; KEPT], done: [0; ROUNDS], named: [0; ROUNDS], n: 0, had: 0 };
+
+    fn add(&mut self, round: &Round, named: u64) {
+        let at = self.n as usize % ROUNDS;
+        (self.done[at], self.named[at]) = (round.done, named);
         self.n += 1;
+        self.kept[self.n as usize % KEPT] = *round;
     }
 
-    /// The longest of those that were over no earlier than `from`.
-    fn longest(&self, from: u64) -> Option<Round> {
-        self.kept.iter().flatten().filter(|r| r.ended >= from).max_by_key(|r| r.took()).copied()
+    /// The number of the round whose picture is shown now: the newest, if no picture had it yet.
+    fn next(&mut self) -> Option<u64> {
+        let new = self.n > self.had;
+        self.had = self.n;
+        new.then_some(self.n)
     }
 
-    /// The middle one of how long the jobs took.
-    fn usual(&self) -> u64 {
-        let mut all = self.done;
-        let n = self.n.min(ROUNDS);
-        if n == 0 { 0 } else { *all[..n].select_nth_unstable(n / 2).1 }
+    /// Round `number`, if it is still there, and how much of it has a name that has none as a rule.
+    fn told(&self, number: u64, per_ms: f64) -> Option<(Round, u64)> {
+        let there = number > 0 && number <= self.n && self.n - number < KEPT as u64;
+        let round = there.then(|| self.kept[number as usize % KEPT])?;
+        Some((round, round.named(per_ms).saturating_sub(self.middle(self.named))))
+    }
+
+    /// The middle one of those of the last rounds.
+    fn middle(&self, mut of: [u64; ROUNDS]) -> u64 {
+        let n = self.n.min(ROUNDS as u64) as usize;
+        if n == 0 { 0 } else { *of[..n].select_nth_unstable(n / 2).1 }
     }
 }
 
@@ -421,9 +478,10 @@ struct Books {
 
 const NO_DONE: Done = Done { thread: 0, view: None, taken: 0, began: 0, done: 0, ran: None, cores: [u8::MAX; 2], noted: Mine::NEW.noted };
 const NO_ROUND: Round = Round {
-    listed: 0,
     began: 0,
     ended: 0,
+    main: 0,
+    listed: 0,
     first: 0,
     jobs: 0,
     done: 0,
@@ -448,7 +506,7 @@ impl Books {
             done: [const { Place(Mutex::new(NO_DONE)) }; JOBS],
             last: Alone(AtomicU64::new(0)),
             begun: AtomicU64::new(0),
-            rounds: Mutex::new(Rounds { kept: [None; KEPT], done: [0; ROUNDS], n: 0 }),
+            rounds: Mutex::new(Rounds::NEW),
         }
     }
 
@@ -458,15 +516,11 @@ impl Books {
 
     // The render thread, in the order of its round.
 
-    /// It waits for the frame's list, in `f`: with that a round begins.
-    fn list(&self, way: &RefCell<Way>, f: impl FnOnce()) {
+    /// It waits for the main thread, or for the frame's list (`whose`), in `f`.
+    fn waits(&self, way: &RefCell<Way>, whose: impl FnOnce(&mut Round) -> &mut u64, f: impl FnOnce()) {
         let from = tick();
         f();
-        let began = tick();
-        // (What it had worked until now is taken off when the round is over.)
-        way.borrow_mut().round = Round { listed: began.saturating_sub(from), began, ran: cycles(), ..NO_ROUND };
-        self.last.0.store(0, Relaxed);
-        self.begun.fetch_add(1, Relaxed);
+        *whose(&mut way.borrow_mut().round) += tick().saturating_sub(from);
     }
 
     /// It has queued `job`, the `index`th in a row.
@@ -507,7 +561,10 @@ impl Books {
             if is {
                 let (queued, kind) = way.queued[at];
                 let job = *self.done[at].0.lock().unwrap_or_else(PoisonError::into_inner);
-                round.late = Some(Late { kind, queued, from, slept, job });
+                // (Else it is what another one left there, and nobody saw this one.)
+                if job.taken >= queued {
+                    round.late = Some(Late { kind, queued, from, slept, job });
+                }
             }
         }
         answer
@@ -520,52 +577,42 @@ impl Books {
             return f();
         }
         mine.borrow_mut().begins();
-        let from = tick();
+        way.borrow_mut().own = Some((tick(), kind));
         let answer = f();
-        let took = tick().saturating_sub(from);
-        let noted = {
+        let now = tick();
+        let (way, mine) = (&mut *way.borrow_mut(), &mut *mine.borrow_mut());
+        mine.open = false;
+        if let Some((from, kind)) = way.own.take() {
+            way.round.was_in(now.saturating_sub(from), kind, &mine.noted);
+        }
+        answer
+    }
+
+    /// The frame ends, in `f`: with that a round is over, and the next one begins.
+    fn ends_frame(&self, way: &RefCell<Way>, mine: &RefCell<Mine>, f: impl FnOnce()) {
+        let from = tick();
+        f();
+        let (now, ran) = (tick(), cycles());
+        let way = &mut *way.borrow_mut();
+        way.round.end += now.saturating_sub(from);
+        // (The phase the end is in goes on behind it: each of the two rounds has its part.)
+        if let Some((from, kind)) = way.own {
             let mine = &mut *mine.borrow_mut();
-            mine.open = false;
-            mine.noted
-        };
-        let round = &mut way.borrow_mut().round;
-        // (What it did meanwhile was no handing over.)
-        round.back = 0;
-        round.own += took;
-        let mut one = (took, kind);
-        for place in &mut round.longest {
-            if one.0 > place.0 {
-                std::mem::swap(place, &mut one);
-            }
+            way.round.was_in(now.saturating_sub(from), kind, &mine.noted);
+            mine.begins();
+            way.own = Some((now, kind));
         }
-        for (all, one) in round.noted.kinds.iter_mut().zip(noted.kinds) {
-            *all = (all.0 + one.0, all.1 + one.1);
-        }
-        let (sets, one) = (&mut round.noted.sets, noted.sets);
-        *sets = (sets.0 + one.0, sets.1.max(one.1), sets.2 + one.2);
-        if noted.asked.map_or(0, |a| a.took) > round.noted.asked.map_or(0, |a| a.took) {
-            round.noted.asked = noted.asked;
-        }
-        answer
-    }
-
-    /// The frame ends, in `f`.
-    fn ends_frame<T>(&self, way: &RefCell<Way>, f: impl FnOnce() -> T) -> T {
-        let from = tick();
-        let answer = f();
-        way.borrow_mut().round.end += tick().saturating_sub(from);
-        answer
-    }
-
-    /// It waits for the main thread next: with that a round is over.
-    fn over(&self, way: &RefCell<Way>) {
-        let round = &mut way.borrow_mut().round;
+        let round = &mut way.round;
         if round.began != 0 {
-            (round.ended, round.done) = (tick(), self.last.0.load(Relaxed).saturating_sub(round.first));
-            round.ran = cycles().saturating_sub(round.ran);
-            self.rounds().add(*round);
-            round.began = 0;
+            (round.ended, round.done) = (now, self.last.0.load(Relaxed).saturating_sub(round.first));
+            round.ran = ran.saturating_sub(round.ran);
+            let named = round.named(per_ms());
+            self.rounds().add(round, named);
         }
+        // (What it had worked until now is taken off when that one is over.)
+        *round = Round { began: now, ran, ..NO_ROUND };
+        self.last.0.store(0, Relaxed);
+        self.begun.fetch_add(1, Relaxed);
     }
 
     // The recording threads.
@@ -622,31 +669,29 @@ impl Books {
         answer
     }
 
-    // Who shows the picture.
-
-    /// The longest round that was over no longer ago than `within`.
-    fn longest(&self, within: Duration, per_ms: f64) -> Option<(Round, u64)> {
-        let from = tick().saturating_sub((within.as_secs_f64() * 1000.0 * per_ms) as u64);
-        let rounds = self.rounds();
-        Some((rounds.longest(from)?, rounds.usual()))
-    }
 }
 
 static BOOKS: Books = Books::new();
 
 thread_local! {
-    static WAY: RefCell<Way> = const { RefCell::new(Way { round: NO_ROUND, queued: [(0, 0); JOBS] }) };
+    static WAY: RefCell<Way> = const { RefCell::new(Way { round: NO_ROUND, own: None, queued: [(0, 0); JOBS] }) };
     static MINE: RefCell<Mine> = const { RefCell::new(Mine::NEW) };
+}
+
+/// The books everybody writes into. (A test has its own, for its thread.)
+#[inline]
+fn books() -> &'static Books {
+    #[cfg(test)]
+    if let Some(books) = tests::HERE.get() {
+        return books;
+    }
+    &BOOKS
 }
 
 /// Whether anything of it is measured.
 #[inline]
 pub(super) fn on() -> bool {
-    #[cfg(test)]
-    if tests::HERE.get() {
-        return true;
-    }
-    BOOKS.on.load(Relaxed)
+    books().on.load(Relaxed)
 }
 
 /// Whether it is to be: unless somebody says otherwise. Without it nothing of the engine's is changed for it.
@@ -654,14 +699,10 @@ pub(super) fn wanted() -> bool {
     super::enabled(SWITCH)
 }
 
-/// The two waits a round lies between go through ours ([`list`], [`over`]).
-static HOOKED: AtomicBool = AtomicBool::new(false);
-
-/// Both do, or why not: then nothing is measured.
+/// The render thread's two waits go through ours ([`list`], [`main`]), or why not: then those times are `elsewhere`.
 pub(super) fn hooked(both: Result<(), String>) {
-    match both {
-        Ok(()) => HOOKED.store(true, Relaxed),
-        Err(why) => tracing::warn!("long frames: what the render thread did is not said: {why}"),
+    if let Err(why) = both {
+        tracing::warn!("long frames: how long the render thread waits for the main thread and for its list is not said: {why}");
     }
 }
 
@@ -669,9 +710,6 @@ pub(super) fn hooked(both: Result<(), String>) {
 pub(super) fn begin(base: usize, queue: &PhaseQueue) {
     if !wanted() {
         return tracing::info!("long frames: what the render thread did is not said ({SWITCH})");
-    }
-    if !HOOKED.load(Relaxed) {
-        return;
     }
     let engines = Engines { first: base + queue.tasks, size: queue.task_size, phase_at: queue.phase_at, waits_at: queue.waits_at };
     if BOOKS.engines.set(engines).is_ok() {
@@ -684,38 +722,36 @@ pub(super) fn begin(base: usize, queue: &PhaseQueue) {
     }
 }
 
-/// The render thread waits for the frame's list, in `f`.
-pub(super) fn list(f: impl FnOnce()) {
-    if on() { WAY.with(|way| BOOKS.list(way, f)) } else { f() }
+/// The render thread waits for the main thread, in `f`.
+pub(super) fn main(f: impl FnOnce()) {
+    if on() { WAY.with(|way| books().waits(way, |round| &mut round.main, f)) } else { f() }
 }
 
-/// It is about to wait for the main thread.
-pub(super) fn over() {
-    if on() {
-        WAY.with(|way| BOOKS.over(way));
-    }
+/// It waits for the frame's list, in `f`.
+pub(super) fn list(f: impl FnOnce()) {
+    if on() { WAY.with(|way| books().waits(way, |round| &mut round.listed, f)) } else { f() }
 }
 
 /// It has queued `job`, the `index`th in a row, of this kind.
 pub(super) fn queues(job: usize, kind: u32, index: u32) {
     if on() {
-        WAY.with(|way| BOOKS.queues(way, job, kind, index));
+        WAY.with(|way| books().queues(way, job, kind, index));
     }
 }
 
 /// It sleeps in `f` until the next job is done, whose event this is.
 pub(super) fn sleeps<T>(event: usize, f: impl FnOnce() -> T) -> T {
-    if on() { WAY.with(|way| BOOKS.sleeps(way, event, f)) } else { f() }
+    if on() { WAY.with(|way| books().sleeps(way, event, f)) } else { f() }
 }
 
 /// The calling thread runs phase `kind`, which was in no ring, in `f`.
 pub(super) fn own<T>(kind: u32, f: impl FnOnce() -> T) -> T {
-    if on() { WAY.with(|way| MINE.with(|mine| BOOKS.own(way, mine, kind, f))) } else { f() }
+    if on() { WAY.with(|way| MINE.with(|mine| books().own(way, mine, kind, f))) } else { f() }
 }
 
-/// The frame ends, in `f`.
-pub(crate) fn ends_frame<T>(f: impl FnOnce() -> T) -> T {
-    if on() { WAY.with(|way| BOOKS.ends_frame(way, f)) } else { f() }
+/// The renderer ends the frame, in `f`; the engine has it shown next.
+pub(crate) fn ends_frame(f: impl FnOnce()) {
+    if on() { WAY.with(|way| MINE.with(|mine| books().ends_frame(way, mine, f))) } else { f() }
 }
 
 /// The calling thread has taken `job`.
@@ -725,13 +761,13 @@ pub(crate) fn ends_frame<T>(f: impl FnOnce() -> T) -> T {
 pub(super) unsafe fn takes(job: usize) {
     if on() {
         // SAFETY: by contract.
-        MINE.with(|mine| unsafe { BOOKS.takes(mine, job) });
+        MINE.with(|mine| unsafe { books().takes(mine, job) });
     }
 }
 
 /// It records it, in `f`.
 pub(super) fn records<T>(f: impl FnOnce() -> T) -> T {
-    if on() { MINE.with(|mine| BOOKS.records(mine, f)) } else { f() }
+    if on() { MINE.with(|mine| books().records(mine, f)) } else { f() }
 }
 
 /// The calling thread waited for `kind` of [`slow`]'s, from `began` until `over` (nanoseconds).
@@ -757,19 +793,10 @@ fn asks(mine: &mut Mine, what: &'static str, of: &'static str, bytes: u64, began
     }
 }
 
-#[inline]
-fn times_sets() -> bool {
-    #[cfg(test)]
-    if tests::HERE.get() {
-        return true;
-    }
-    BOOKS.sets.load(Relaxed)
-}
-
 /// It sets a program in a list, in `f`.
 #[inline]
 pub(crate) fn sets<T>(f: impl FnOnce() -> T) -> T {
-    if !times_sets() {
+    if !books().sets.load(Relaxed) {
         return f();
     }
     let began = steps();
@@ -782,18 +809,25 @@ pub(crate) fn sets<T>(f: impl FnOnce() -> T) -> T {
     answer
 }
 
-/// For a long frame's line: what the longest round was that ended no longer ago than `within`.
-pub(crate) fn longest(within: Duration) -> Option<String> {
-    let per_ms = per_ms();
-    let (round, usual) = on().then(|| BOOKS.longest(within, per_ms))??;
-    Some(round.say(per_ms, usual, crate::render::slow_cores(), super::order::name))
+/// A picture is shown, long or not: the number of its round. None: none ended since the one before had its own, or nothing is measured.
+pub(crate) fn next() -> Option<u64> {
+    if on() { books().rounds().next() } else { None }
 }
 
-/// How much of that round has a name there: the frame's delay by it is not unexplained.
-pub(crate) fn named(within: Duration) -> Duration {
+/// For a long frame's line: what round `number` was, and how much of it has a name that has none as a rule: that much of the frame is not unexplained.
+pub(crate) fn told(number: Option<u64>) -> (Duration, Option<String>) {
+    if !on() {
+        return (Duration::ZERO, None);
+    }
     let per_ms = per_ms();
-    let round = on().then(|| BOOKS.longest(within, per_ms)).flatten();
-    round.map_or(Duration::ZERO, |(round, _)| Duration::from_secs_f64(round.named(per_ms) as f64 / per_ms / 1000.0))
+    let found = {
+        let rounds = books().rounds();
+        number.and_then(|n| rounds.told(n, per_ms)).map(|(round, named)| (round, named, rounds.middle(rounds.done)))
+    };
+    let Some((round, named, usual)) = found else {
+        return (Duration::ZERO, Some("no round of the render thread's ended for this picture".into()));
+    };
+    (Duration::from_secs_f64(named as f64 / per_ms / 1000.0), Some(round.say(per_ms, usual, crate::render::slow_cores(), super::order::name)))
 }
 
 #[cfg(test)]

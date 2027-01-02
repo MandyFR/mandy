@@ -6,8 +6,54 @@ use super::*;
 const MS: u64 = 1_000_000;
 
 thread_local! {
-    /// It is on for this thread.
-    pub(super) static HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// It is on for this thread, with books of its own.
+    pub(super) static HERE: std::cell::Cell<Option<&'static Books>> = const { std::cell::Cell::new(None) };
+}
+
+/// Books for a test. (They stay, as everybody's do.)
+fn new_books() -> &'static Books {
+    let books: &'static Books = Box::leak(Box::new(Books::new()));
+    books.on.store(true, Relaxed);
+    books.sets.store(true, Relaxed);
+    books
+}
+
+/// From now on this thread has books of its own, with the engine's records of jobs there: for the tests of the places it is called from.
+pub(crate) fn begins_here(first: usize, size: usize, phase_at: usize, waits_at: usize) {
+    let books = new_books();
+    assert!(books.engines.set(Engines { first, size, phase_at, waits_at }).is_ok());
+    WAY.with(|way| *way.borrow_mut() = fresh());
+    HERE.set(Some(books));
+}
+
+pub(crate) fn ends_here() {
+    HERE.set(None);
+}
+
+/// What is known of the round under way: how many jobs were queued, the longest phases of its own, how long it slept (ms), for which kind of job longest.
+pub(crate) fn under_way() -> (u32, [u32; 3], f64, Option<u32>) {
+    WAY.with(|way| {
+        let round = &way.borrow().round;
+        (round.jobs, round.longest.map(|l| l.1), round.slept as f64 / per_ms(), round.late.map(|l| l.kind))
+    })
+}
+
+/// The engine waits for none of the jobs there is a record of.
+pub(crate) fn no_jobs() {
+    WAY.with(|way| way.borrow_mut().round.next = JOBS);
+}
+
+/// How long a recording thread had job `i` in hand, and worked on it (ms). None: nobody said anything of it.
+pub(crate) fn job_here(i: usize) -> Option<[f64; 2]> {
+    let job = *books().done[i].0.lock().unwrap();
+    (job.taken != 0).then(|| [job.done - job.taken, job.done - job.began].map(|ticks| ticks as f64 / per_ms()))
+}
+
+/// A round of `took` ms is over, of which the render thread was `own` ms in phase 62.
+pub(crate) fn made_up(took: u64, own: u64) {
+    let [took, own] = [took, own].map(|ms| (ms as f64 * per_ms()) as u64);
+    let round = Round { began: 1, ended: 1 + took, own, longest: [(own, 62), (0, 0), (0, 0)], ..NO_ROUND };
+    books().rounds().add(&round, round.named(per_ms()));
 }
 
 /// The engine's records of jobs, with a phase for each and a view for every other one, and the events they say they are done by.
@@ -15,7 +61,7 @@ struct Game {
     jobs: Vec<[usize; 6]>,
     phases: Vec<[usize; 8]>,
     views: Vec<[i32; 0x80]>,
-    books: Books,
+    books: &'static Books,
 }
 
 const PHASE_AT: usize = 0x08;
@@ -30,7 +76,7 @@ impl Game {
             job[PHASE_AT / 8] = phase.as_ptr() as usize;
             job[DONE_AT / 8] = 0x9000 + i;
         }
-        let books = Books::new();
+        let books = new_books();
         let engines = Engines { first: jobs.as_ptr() as usize, size: size_of::<[usize; 6]>(), phase_at: PHASE_AT, waits_at: WAITS_AT };
         assert!(books.engines.set(engines).is_ok());
         Game { jobs, phases, views, books }
@@ -55,8 +101,20 @@ impl Game {
     }
 }
 
+fn fresh() -> Way {
+    Way { round: NO_ROUND, own: None, queued: [(0, 0); JOBS] }
+}
+
 fn way() -> RefCell<Way> {
-    RefCell::new(Way { round: NO_ROUND, queued: [(0, 0); JOBS] })
+    RefCell::new(fresh())
+}
+
+/// The frame ends in phase 64, as it does in the game: `f` is the renderer's part, `behind` what the engine does behind that.
+fn frame_ends(books: &Books, way: &RefCell<Way>, mine: &RefCell<Mine>, f: impl FnOnce(), behind: impl FnOnce()) {
+    books.own(way, mine, 64, || {
+        books.ends_frame(way, mine, f);
+        behind();
+    });
 }
 
 fn mine() -> RefCell<Mine> {
@@ -74,13 +132,25 @@ fn of(ticks: u64) -> f64 {
     ticks as f64 / per_ms()
 }
 
+/// Keeps this thread at work until the processor has given it so many milliseconds.
+fn works(time: f64) {
+    let from = cycles();
+    while ((cycles() - from) as f64) < time * per_ms() {
+        std::hint::spin_loop();
+    }
+}
+
 /// (By the clock, with sleeps: longer than asked for on a busy PC, never shorter.)
 #[test]
 fn a_round_has_the_job_it_slept_for_longest_and_what_held_that_up() {
     let game = Game::new();
-    let (way, books) = (way(), &game.books);
-    books.list(&way, || sleep(ms(3)));
-    books.own(&way, &mine(), 62, || sleep(ms(2)));
+    let (way, own, books) = (way(), mine(), game.books);
+    sleep(ms(5));
+    works(30.0);
+    frame_ends(books, &way, &own, || (), || ());
+    books.waits(&way, |round| &mut round.main, || sleep(ms(3)));
+    books.waits(&way, |round| &mut round.listed, || sleep(ms(2)));
+    books.own(&way, &own, 62, || sleep(ms(2)));
     (0..3).for_each(|i| books.queues(&way, game.job(i), [7, 1, 11][i], i as u32));
     let (done, is_done) = mpsc::channel();
     std::thread::scope(|s| {
@@ -106,10 +176,13 @@ fn a_round_has_the_job_it_slept_for_longest_and_what_held_that_up() {
             books.sleeps(&way, game.event(i), || assert_eq!(is_done.recv().unwrap(), i));
         }
     });
-    books.own(&way, &mine(), 64, || books.ends_frame(&way, || sleep(ms(4))));
-    books.over(&way);
+    frame_ends(books, &way, &own, || sleep(ms(4)), || sleep(ms(3)));
 
-    let (round, usual) = books.longest(Duration::from_secs(60), per_ms()).expect("a round");
+    let (round, usual) = {
+        let mut rounds = books.rounds();
+        let number = rounds.next().expect("a round");
+        (rounds.told(number, per_ms()).expect("it is there").0, rounds.middle(rounds.done))
+    };
     let late = round.late.expect("a job");
     assert_eq!((late.kind, late.job.view, round.jobs), (1, Some(501), 3));
     assert!(late.queued != 0 && late.job.taken >= late.queued && late.job.done > late.job.began, "{late:?}");
@@ -119,13 +192,16 @@ fn a_round_has_the_job_it_slept_for_longest_and_what_held_that_up() {
     let kinds = late.job.noted.kinds;
     assert_eq!((kinds[3], kinds[2], kinds[ASKED]), ((4 * MS, 1), (4 * MS, 1), (2 * MS, 1)), "what was asked of Windows is not in the wait around it");
     assert_eq!((late.job.noted.sets.2, late.job.noted.asked.map(|a| (a.what, a.bytes))), (2, Some(("a new texture", 14 << 20))));
-    assert!(of(round.listed) >= 2.9 && of(round.own) >= 5.9 && of(round.end) >= 3.9, "{round:?}");
+    assert!(of(round.main) >= 2.9 && of(round.listed) >= 1.9 && of(round.own) >= 5.9 && of(round.end) >= 3.9, "{round:?}");
+    // What the engine did behind the end is the next round's, in the same phase.
+    let next = way.borrow().round;
+    assert!(next.began == round.ended && of(next.own) >= 2.9 && next.longest[0] == (next.own, 64) && next.end == 0, "{next:?}");
     // (Which of its own phases was the longest the PC decides.)
     let [one, other, none] = round.longest;
     assert!([[62, 64], [64, 62]].contains(&[one.1, other.1]) && one.0 >= other.0 && one.0 + other.0 == round.own && none == (0, 0), "{round:?}");
-    assert!(round.ran > 0 && of(round.ran) < of(round.took()) - 40.0, "it slept nearly all the time: {round:?}");
+    assert!(round.ran > 0 && of(round.ran) < 25.0, "it slept nearly all the time, and what it worked before is not the round's: {round:?}");
     assert!(round.done >= late.job.done - round.first && usual == round.done, "{round:?}");
-    assert!(round.took() >= round.slept + round.own, "{round:?}");
+    assert!(round.took() >= round.slept + round.own + round.main + round.listed, "{round:?}");
     // 20 ms until the view's lists were there, 7 setting programs and 10 of waits: that has a name, and what it slept is the most there can be.
     let named = of(round.named(per_ms()));
     assert!((36.5..=of(late.slept) + 0.5).contains(&named), "{named}");
@@ -162,16 +238,10 @@ fn what_was_noted_outside_of_a_job_is_not_the_next_ones() {
 fn how_much_a_job_was_at_work_is_its_own() {
     let game = Game::new();
     let (way, mine) = (way(), mine());
-    let works = |time: f64| {
-        let from = cycles();
-        while ((cycles() - from) as f64) < time * per_ms() {
-            std::hint::spin_loop();
-        }
-    };
     let ran = |i: usize| game.books.done[i].0.lock().unwrap().ran.map(|ran| ran as f64 / per_ms());
     sleep(ms(5));
     works(20.0);
-    game.books.list(&way, || ());
+    game.books.ends_frame(&way, &mine, || ());
     game.does(&mine, 0, Duration::ZERO, || sleep(ms(5)));
     assert!(ran(0).is_some_and(|ran| ran < 4.0), "what it worked before the round is not the job's: {:?}", ran(0));
     game.does(&mine, 1, Duration::ZERO, || works(10.0));
@@ -203,10 +273,10 @@ fn a_wait_inside_another_counts_once_and_a_short_one_not_at_all() {
 #[test]
 fn a_phase_inside_another_is_a_part_of_it_and_another_threads_is_none() {
     let game = Game::new();
-    let (way, mine, books) = (way(), mine(), &game.books);
+    let (way, mine, books) = (way(), mine(), game.books);
     books.own(&way, &mine, 5, || sleep(ms(2)));
     assert_eq!(way.borrow().round.own, 0, "no round goes on");
-    books.list(&way, || ());
+    books.ends_frame(&way, &mine, || ());
     books.own(&way, &mine, 62, || {
         mine.borrow_mut().note(1, 0, 2 * MS);
         books.own(&way, &mine, 99, || sleep(ms(3)));
@@ -229,50 +299,86 @@ fn a_phase_inside_another_is_a_part_of_it_and_another_threads_is_none() {
     assert_eq!(way.borrow().round.longest.map(|l| l.1), [1, 2, 3]);
 }
 
-/// A round of `took` that was over at `ended`.
-fn round(ended: u64, took: u64, done: u64) -> Round {
-    Round { began: ended - took, ended, done, ..NO_ROUND }
-}
-
+/// A late round makes one frame late, and not the next one that took long for another reason.
 #[test]
-fn the_longest_of_the_last_rounds_is_told_of_and_what_is_usual() {
-    let mut rounds = Rounds { kept: [None; KEPT], done: [0; ROUNDS], n: 0 };
-    assert_eq!((rounds.longest(0), rounds.usual()), (None, 0));
-    (1..=40).for_each(|i| rounds.add(round(100 * i, if i == 30 { 95 } else { 10 + i }, i)));
-    assert_eq!(rounds.longest(0), Some(round(4000, 50, 40)), "the thirtieth is long forgotten");
-    assert_eq!(rounds.usual(), 25, "the middle one of the tenth to the fortieth");
-    rounds.add(round(4100, 77, 400));
-    rounds.add(round(4200, 9, 3));
-    assert_eq!(rounds.longest(4000).map(|r| r.ended), Some(4100));
-    assert_eq!(rounds.longest(4101).map(|r| r.ended), Some(4200));
-    assert_eq!(rounds.longest(4201), None);
-}
-
-#[test]
-fn a_round_goes_from_the_list_to_the_wait_for_the_main_thread() {
-    let game = Game::new();
-    let (way, books) = (way(), &game.books);
-    let rounds = || books.rounds().kept;
-    books.over(&way);
-    assert_eq!(rounds(), [None; KEPT], "none had begun");
-    for _ in 0..2 {
-        books.list(&way, || ());
-        sleep(ms(3));
-        books.over(&way);
-        books.over(&way);
+fn a_round_belongs_to_one_picture() {
+    begins_here(0, 1, 0, 0);
+    let named = |number| told(number).0.as_secs_f64() * 1000.0;
+    assert_eq!((next(), told(None).1.as_deref()), (None, Some("no round of the render thread's ended for this picture")));
+    for _ in 0..ROUNDS {
+        made_up(16, 0);
+        assert!(next().is_some());
     }
-    let [Some(last), Some(before), None, ..] = rounds() else { panic!("two") };
-    assert!(of(last.took()) >= 2.9 && of(before.took()) >= 2.9 && before.ended < last.began, "{last:?} {before:?}");
-    // Nothing of a round is left for the next, and when its jobs were done is counted from its own first.
-    books.list(&way, || ());
+    made_up(65, 60);
+    let late = next();
+    assert!((59.0..61.0).contains(&named(late)) && told(late).1.is_some_and(|line| line.contains("round took 65.0 ms")));
+    // The next picture takes long as well, and no round has ended since; then one that was none of the render thread's fault.
+    let none = next();
+    assert_eq!((none, named(none)), (None, 0.0));
+    made_up(16, 0);
+    let usual = next();
+    assert!(named(usual) == 0.0 && told(usual).1.is_some_and(|line| line.contains("round took 16.0 ms")));
+    // Of two that ended for one picture the newest made it; the other is nobody's.
+    made_up(70, 50);
+    made_up(17, 0);
+    let newest = next();
+    assert!(told(newest).1.is_some_and(|line| line.contains("round took 17.0 ms")) && next().is_none());
+    // And one that is long gone is told of by nobody.
+    (0..KEPT).for_each(|_| made_up(16, 0));
+    assert_eq!(told(newest), told(None));
+    ends_here();
+    assert_eq!((next(), told(late)), (None, (Duration::ZERO, None)), "nothing is measured");
+}
+
+/// What it has a name for in every frame is in the usual time of a frame already.
+#[test]
+fn only_what_is_above_the_usual_has_a_name() {
+    begins_here(0, 1, 0, 0);
+    (0..ROUNDS).for_each(|i| made_up(16, 4 + i as u64 % 3));
+    let named = |number| told(number).0.as_secs_f64() * 1000.0;
+    made_up(16, 5);
+    assert!(named(next()) < 0.01, "an ordinary round explains nothing");
+    made_up(50, 35);
+    let late = named(next());
+    assert!((29.9..30.1).contains(&late), "{late}");
+    made_up(16, 1);
+    assert_eq!(named(next()), 0.0);
+    ends_here();
+}
+
+/// From one end of a frame to the next, without a gap: what the engine does behind the end is the next one's.
+#[test]
+fn a_round_goes_from_one_end_of_a_frame_to_the_next() {
+    let game = Game::new();
+    let (way, mine, books) = (way(), mine(), game.books);
+    let newest = || {
+        let rounds = books.rounds();
+        rounds.kept[rounds.n as usize % KEPT]
+    };
+    frame_ends(books, &way, &mine, || sleep(ms(2)), || ());
+    assert_eq!(books.rounds().n, 0, "nobody saw the first one begin");
     books.queues(&way, game.job(3), 5, 0);
-    game.does(&mine(), 3, ms(2), || ());
-    books.over(&way);
-    let done = rounds()[0].unwrap().done;
-    books.list(&way, || ());
-    books.over(&way);
-    assert!(of(done) >= 1.9, "{done}");
-    assert_eq!(rounds()[0].map(|r| (r.done, r.jobs)), Some((0, 0)));
+    game.does(&mine, 3, ms(2), || ());
+    frame_ends(books, &way, &mine, || (), || sleep(ms(3)));
+    let one = newest();
+    assert!(one.jobs == 1 && of(one.done) >= 1.9 && of(one.took()) >= 1.9, "{one:?}");
+    frame_ends(books, &way, &mine, || (), || ());
+    // Nothing of a round is left for the next but that.
+    let two = newest();
+    assert!(books.rounds().n == 2 && two.began == one.ended && of(two.own) >= 2.9, "{two:?}");
+    assert_eq!((two.jobs, two.done, two.first, two.slept, two.late), (0, 0, 0, 0, None));
+}
+
+/// A PC that slept while the game was open: one of the two clocks went on.
+#[test]
+fn the_rate_of_the_clock_is_kept() {
+    per_ms();
+    sleep(ms(1010));
+    let rate = per_ms();
+    assert!(rate > 1e5 && [(); 3].iter().all(|()| {
+        sleep(ms(5));
+        per_ms().to_bits() == rate.to_bits()
+    }));
 }
 
 #[test]
@@ -294,7 +400,7 @@ fn what_it_does_itself_has_a_name() {
     let mut r = Round { began: 1_000, ended: 41_000, ran: 30_000, own: 31_000, longest: [(30_000, 62), (1_000, 64), (0, 0)], slept: 4_000, jobs: 60, ..NO_ROUND };
     assert_eq!(r.named(1000.0), 31_000);
     let line = r.say(1000.0, 0, 0, |kind| format!("phase {kind}"));
-    assert!(line.contains("took 40.0 ms, 30.0 of it at work") && line.contains("31.0 in phases of its own (phase 62 30.0, phase 64 1.0; the frame's end 0.0 of all), 5.0 elsewhere"), "{line}");
+    assert!(line.contains("took 40.0 ms, 30.0 of it at work") && line.contains("31.0 in phases of its own (phase 62 30.0, phase 64 1.0; the frame's end 0.0 of all), 0.0 waiting for the main thread, 0.0 for its list, 5.0 elsewhere"), "{line}");
     // Whichever is longer, for the two lie one after the other and the late job is the usual reason.
     r.late = Some(Late { kind: 1, queued: 0, from: 0, slept: 90_000, job: Done { taken: 0, began: 50_000, done: 90_000, ..NO_DONE } });
     assert_eq!(r.named(1000.0), 50_000);
@@ -309,24 +415,24 @@ fn a_line_says_it_all() {
     job.noted.kinds[ASKED] = (2_500_000, 2);
     job.noted.asked = Some(Asked { what: "a new texture", of: "what the engine draws into", bytes: 14 << 20, took: 2_000_000 });
     let late = Late { kind: 1, queued: 10_200, from: 11_000, slept: 47_300, job };
-    let mut r = Round { listed: 100, began: 9_600, ended: 67_700, first: 10_000, jobs: 71, done: 48_000, slept: 52_300, handing: 1_200, late: Some(late), ran: 4_900, ..NO_ROUND };
+    let mut r = Round { main: 200, listed: 100, began: 9_600, ended: 67_700, first: 10_000, jobs: 71, done: 48_000, slept: 52_300, handing: 1_200, late: Some(late), ran: 4_900, ..NO_ROUND };
     let name = |kind: usize| format!("job {kind}");
     let say = |r: &Round| r.say(1000.0, 16_200, 0xff << 12, name);
     assert_eq!(
         say(&r),
-        "the render thread's longest round took 58.1 ms, 4.9 of it at work (0.1 before it for the frame's list): 52.3 asleep for 71 jobs, 1.2 handing their lists over, 0.0 in phases of its own, 4.6 elsewhere; \
+        "the render thread's round took 58.1 ms, 4.9 of it at work: 52.3 asleep for 71 jobs, 1.2 handing their lists over, 0.0 in phases of its own, 0.2 waiting for the main thread, 0.1 for its list, 4.3 elsewhere; \
          it slept longest for job 1, 47.3 ms: queued at 0.2, taken at 0.3 by thread 4711, stood 12.0 ms until the lists of view 7 were there, begun at 12.3, done at 47.9, 6 % of it at work, done on a slow core; in it 12 slow settings \
          of programs 31.0 ms (the longest 13.1), waiting for textures 4.1 ms (1), asking Windows for memory 2.5 ms (2), the longest it asked Windows for was a new texture for what the engine \
          draws into (14.0 MiB), 2.0 ms; all jobs were done 48.0 ms after the first was queued, 16.2 as a rule"
     );
-    (r.own, r.longest, r.end) = (4_600, [(3_500, 64), (900, 62), (0, 0)], 2_100);
+    (r.own, r.longest, r.end) = (4_300, [(3_200, 64), (900, 62), (0, 0)], 2_100);
     r.noted.kinds[ASKED] = (1_500_000, 1);
     r.noted.asked = Some(Asked { what: "Evict", of: "old pictures", bytes: 1 << 20, took: 1_500_000 });
     let late = r.late.as_mut().unwrap();
     (late.job.noted, late.job.ran, late.job.cores) = (Noted::default(), None, [u8::MAX, 11]);
     let line = say(&r);
     for has in [
-        "4.6 in phases of its own (job 64 3.5, job 62 0.9; the frame's end 2.1 of all), 0.0 elsewhere; in it asking Windows for memory 1.5 ms (1), the longest it asked Windows for was Evict for old pictures (1.0 MiB), 1.5 ms; it slept",
+        "4.3 in phases of its own (job 64 3.2, job 62 0.9; the frame's end 2.1 of all), 0.2 waiting for the main thread, 0.1 for its list, 0.0 elsewhere; in it asking Windows for memory 1.5 ms (1), the longest it asked Windows for was Evict for old pictures (1.0 MiB), 1.5 ms; it slept",
         "view 7 were there, begun at 12.3, done at 47.9; all jobs",
     ] {
         assert!(line.contains(has), "{has}\n{line}");
@@ -347,17 +453,22 @@ fn a_line_says_it_all() {
 #[test]
 fn a_sleep_for_something_else_names_no_job() {
     let game = Game::new();
-    let (way, books) = (way(), &game.books);
-    books.list(&way, || ());
+    let (way, mine, books) = (way(), mine(), game.books);
+    books.ends_frame(&way, &mine, || ());
     books.queues(&way, game.job(0), 1, 0);
+    game.does(&mine, 0, Duration::ZERO, || ());
     books.sleeps(&way, game.event(1), || sleep(ms(2)));
     assert!(way.borrow().round.late.is_none() && of(way.borrow().round.slept) >= 1.9);
     // Another row of jobs begins at the first record again, and the first of all counts as the beginning.
     let first = way.borrow().round.first;
     books.queues(&way, game.job(0), 9, 0);
     books.sleeps(&way, game.event(0), || sleep(ms(3)));
+    assert!(way.borrow().round.late.is_none(), "what lies there is the job's that was there before");
+    books.queues(&way, game.job(0), 9, 0);
+    game.does(&mine, 0, Duration::ZERO, || ());
+    books.sleeps(&way, game.event(0), || sleep(ms(3)));
     let round = way.borrow().round;
-    assert_eq!((round.late.map(|l| l.kind), round.first, round.jobs), (Some(9), first, 2));
+    assert_eq!((round.late.map(|l| l.kind), round.first, round.jobs), (Some(9), first, 3));
     // (Between the two lay the queueing, which is no handing over.)
     assert_eq!(round.handing, 0);
     books.sleeps(&way, game.event(1), || ());
@@ -366,10 +477,10 @@ fn a_sleep_for_something_else_names_no_job() {
 
 /// What the line says of a job in which the calling thread does this: for the places in the renderer it is called from.
 pub(crate) fn noted_in(f: impl FnOnce()) -> String {
-    HERE.set(true);
+    HERE.set(Some(new_books()));
     MINE.with(|mine| mine.borrow_mut().begins());
     f();
-    HERE.set(false);
+    ends_here();
     let mut line = String::new();
     MINE.with(|mine| {
         mine.borrow_mut().open = false;
@@ -410,7 +521,7 @@ fn a_round_costs_next_to_nothing() {
     const ROUNDS: u32 = 100;
     const MANY: usize = 90;
     let game = Game::new();
-    let books = &game.books;
+    let books = game.books;
     let (way, mine) = (way(), mine());
     let each = |what: &str, n: u32, f: &mut dyn FnMut()| {
         let began = Instant::now();
@@ -421,17 +532,18 @@ fn a_round_costs_next_to_nothing() {
     };
     let job = each("a job taken and recorded", 20_000, &mut || game.does(&mine, 1, Duration::ZERO, || ()));
     let asks = each("how long a thread was at work", 20_000, &mut || _ = std::hint::black_box(cycles()));
-    HERE.set(true);
+    HERE.set(Some(new_books()));
     let set = each("a program set", 1_000_000, &mut || sets(|| ()));
-    HERE.set(false);
+    ends_here();
     mine.borrow_mut().begins();
     let note = each("a wait noted", 1_000_000, &mut || mine.borrow_mut().note(1, 0, MS));
     let round = each("the render thread's round of 90 jobs", 2_000, &mut || {
-        books.list(&way, || ());
+        books.waits(&way, |round| &mut round.main, || ());
+        books.waits(&way, |round| &mut round.listed, || ());
         (0..MANY).for_each(|i| books.queues(&way, game.job(i), 1, i as u32));
         (0..MANY).for_each(|i| books.sleeps(&way, game.event(i), || ()));
-        books.own(&way, &mine, 64, || books.ends_frame(&way, || ()));
-        books.over(&way);
+        frame_ends(books, &way, &mine, || (), || ());
+        _ = books.rounds().next();
     });
     let (jobs, long) = (MANY as f64, 20.0);
     println!("all threads of a frame together, with 20 long jobs, 4,200 programs set and 200 waits noted: {:.1} us", (round + job * jobs + asks * (8.0 + long) + set * 4200.0 + note * 200.0) / 1000.0);
@@ -461,11 +573,12 @@ fn a_round_costs_next_to_nothing() {
                     }
                 });
             }
-            let way = self::way();
+            let (way, own) = (self::way(), self::mine());
             for of in 1..=u64::from(ROUNDS) {
                 let began = Instant::now();
                 if on {
-                    books.list(&way, || ());
+                    books.waits(&way, |round| &mut round.main, || ());
+                    books.waits(&way, |round| &mut round.listed, || ());
                     (0..MANY).for_each(|i| books.queues(&way, game.job(i), 1, i as u32));
                 }
                 turn.store(of, std::sync::atomic::Ordering::Release);
@@ -474,7 +587,7 @@ fn a_round_costs_next_to_nothing() {
                     if on { books.sleeps(&way, game.event(i), waits) } else { waits() }
                 }
                 if on {
-                    books.over(&way);
+                    frame_ends(books, &way, &own, || (), || ());
                 }
                 *took.lock().unwrap() += began.elapsed();
             }
@@ -497,4 +610,15 @@ fn the_longest_thing_asked_of_windows_is_kept() {
         asks(&mut mine, "a new heap", of, 7, 20 * MS, (20 + took) * MS);
     }
     assert_eq!(mine.noted.asked, Some(Asked { what: "a new heap", of: "the second", bytes: 7, took: 5 * MS }));
+}
+
+#[test]
+fn each_wait_has_its_own_name() {
+    begins_here(0, 1, 0, 0);
+    ends_frame(|| ());
+    main(|| sleep(ms(3)));
+    list(|| sleep(ms(1)));
+    let round = WAY.with(|way| way.borrow().round);
+    assert!(of(round.main) >= 2.9 && of(round.listed) >= 0.9, "{round:?}");
+    ends_here();
 }

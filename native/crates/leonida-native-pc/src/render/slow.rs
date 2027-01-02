@@ -396,6 +396,8 @@ impl Slow {
     pub(super) fn frame(&mut self, number: u64, took: Duration, usual: Duration) -> Option<String> {
         let longest = LONGEST.each_ref().map(|n| Duration::from_nanos(n.swap(0, Relaxed)));
         let over = whose::BOOKS.next(whose::clock(Instant::now()));
+        // (Each picture has its own, whether it took long or not.)
+        let round = crate::engine::round::next();
         let now = SPENT.each_ref().map(|s| s.each_ref().map(|n| n.load(Relaxed)));
         let mut of = now;
         for (new, old) in of.iter_mut().flatten().zip(self.before.iter().flatten()) {
@@ -412,8 +414,9 @@ impl Slow {
         }
         (took > FELT).then(|| {
             let most = whose::BOOKS.threads(over).into_iter().find(|(thread, _)| !busy::beside(*thread));
-            let named = crate::engine::round::named(took + 2 * usual);
-            went_to(number, took, usual, &longest, &of, most.map(|(thread, waited)| (name(thread), waited)).as_ref(), named)
+            let (named, round) = crate::engine::round::told(round);
+            let line = went_to(number, took, usual, &longest, &of, most.map(|(thread, waited)| (name(thread), waited)).as_ref(), named);
+            round.map_or_else(|| line.clone(), |round| format!("{line}; {round}"))
         })
     }
 
@@ -639,6 +642,32 @@ mod tests {
             of[on as usize][1] = n;
         }
         went_to(7, time(200.0), time(16.7), &each, &of, thread.map(|_| ("12 (engine: records lists)".to_owned(), waited)).as_ref(), time(named))
+    }
+
+    /// Each picture has its round, whether it took long or not: one that was late behind an ordinary picture is not told of with a later long one.
+    #[test]
+    fn a_long_frame_has_the_round_of_its_own_picture() {
+        use crate::engine::round::tests::{begins_here, ends_here, made_up};
+        let (ms, mut slow) = (Duration::from_millis, Slow::default());
+        let mut frame = |number, took| slow.frame(number, ms(took), ms(16));
+        // (Others' tests may note waits meanwhile, so that less is left: never more.)
+        let left = |line: &str| line.split(" unexplained ").nth(1).and_then(|rest| rest.split(" ms").next()?.parse::<f64>().ok());
+        begins_here(0, 1, 0, 0);
+        for number in 0..31 {
+            made_up(16, 5);
+            assert_eq!(frame(number, 16), None);
+        }
+        made_up(65, 54);
+        let line = frame(31, 66).expect("a line");
+        assert!(left(&line).is_some_and(|left| left <= 1.1) && line.contains("; the render thread's round took 65.0 ms"), "{line}");
+        let line = frame(32, 53).expect("a line");
+        assert!(line.ends_with("; no round of the render thread's ended for this picture"), "{line}");
+        made_up(70, 60);
+        assert_eq!(frame(33, 17), None);
+        let line = frame(34, 60).expect("a line");
+        assert!(line.ends_with("; no round of the render thread's ended for this picture"), "{line}");
+        ends_here();
+        assert!(!frame(35, 60).expect("a line").contains("render thread's"));
     }
 
     #[test]

@@ -502,6 +502,25 @@ mod tests {
         assert_eq!((s.batches, s.jobs, s.kinds[1].n, s.kinds[2].n), (1, 2, 1, 0));
     }
 
+    /// The render thread's sleep for a job is in a long frame's line as well, whether this is on or not.
+    #[test]
+    fn a_long_frame_hears_of_the_sleep_for_a_job() {
+        extern "system" fn engines(event: usize) -> usize {
+            std::thread::sleep(Duration::from_millis(2));
+            event + 1
+        }
+        super::super::round::tests::begins_here(0, 1, 0, 0);
+        let ours = waits_through(engines as *const () as usize);
+        assert_ne!(ours, engines as *const () as usize);
+        // SAFETY: what stands for the engine's function has its signature.
+        let ours: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(ours) };
+        // (Nothing is read of a job: none of the records is the one it waits for.)
+        super::super::round::tests::no_jobs();
+        assert_eq!(ours(7), 8);
+        assert!(super::super::round::tests::under_way().2 >= 1.9);
+        super::super::round::tests::ends_here();
+    }
+
     #[test]
     fn off_it_only_does_what_it_is_given() {
         assert!(!on());

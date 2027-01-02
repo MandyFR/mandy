@@ -364,8 +364,7 @@ unsafe extern "system" fn for_the_list(of: usize) {
     super::round::list(|| at(|s| &s.render_at, LIST.0, || unsafe { semaphore(&LIST, of) }));
 }
 unsafe extern "system" fn for_the_main_thread(of: usize) {
-    super::round::over();
-    at(|s| &s.render_at, MAIN.0, || unsafe { semaphore(&MAIN, of) });
+    super::round::main(|| at(|s| &s.render_at, MAIN.0, || unsafe { semaphore(&MAIN, of) }));
 }
 unsafe extern "system" fn for_the_render_thread(of: usize) {
     at(|s| &s.main_at, RENDER.0, || {

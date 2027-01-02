@@ -241,7 +241,7 @@ pub(super) fn shown() {
             let within = took + 2 * usual;
             let tick = super::tick::longest(within);
             let waited = crate::engine::waits::longest(tick.as_ref().map(|t| [t.began, t.ended]), within);
-            let parts = [crate::engine::round::longest(within), tick.map(|t| t.line), waited, since.map(|s| s.to_string())];
+            let parts = [tick.map(|t| t.line), waited, since.map(|s| s.to_string())];
             (took, line, parts.into_iter().flatten().map(|p| format!("; {p}")).collect::<String>())
         });
         let past = rate.one(now, drawn);
