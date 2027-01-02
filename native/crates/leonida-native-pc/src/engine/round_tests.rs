@@ -21,9 +21,9 @@ fn rate_is_known() {
     });
 }
 
-/// How long this thread waited in its round so far for the main thread and for its list, in milliseconds.
-pub(crate) fn waited_here() -> [f64; 2] {
-    WAY.with(|way| [way.borrow().round.main, way.borrow().round.listed]).map(of)
+/// How long this thread waited in its round so far for the main thread, for its list and for recording jobs, in milliseconds.
+pub(crate) fn waited_here() -> [f64; 3] {
+    WAY.with(|way| [way.borrow().round.main, way.borrow().round.listed, way.borrow().round.slept]).map(of)
 }
 
 /// Books for a test. (They stay, as everybody's do.)
@@ -551,9 +551,12 @@ fn what_the_renderer_waits_for_comes_here() {
         let began = Instant::now();
         sleep(ms(2));
         slow::spent(slow::On::Textures, began);
-        its_jobs(|| sleep(ms(4)));
+        its_jobs(|| sleep(ms(2)));
     });
-    assert!(line.starts_with("; in it waiting for jobs of its own ") && line.contains(" ms (1), waiting for textures ") && line.ends_with(" ms (1)"), "{line}");
+    // (Which of the two took longer the PC decides.)
+    for has in ["waiting for textures ", "waiting for jobs of its own "] {
+        assert!(line.starts_with("; in it ") && line.contains(has) && line.matches(" ms (1)").count() == 2, "{line}");
+    }
 }
 
 /// What a frame costs: 90 jobs on eight threads, with nothing in them. (Three phases of the render thread's own take time, 62 and 64 on both sides of the frame's

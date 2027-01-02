@@ -584,7 +584,8 @@ unsafe fn all_or_none(base: usize, calls: &[(&(usize, [u8; 5], usize), usize, bo
     Ok(())
 }
 
-/// Makes the two calls in the program at `base`, with a function of the test's in place of the engine's: whether both lead there, and both times are the round's.
+/// Makes the two calls in the program at `base`, with a function of the test's in place of the engine's, and sleeps for a recording job: whether all lead there, and all
+/// three times are the round's.
 #[cfg(test)]
 pub(crate) fn a_round_is_measured(base: usize) -> bool {
     static CALLED: AtomicU32 = AtomicU32::new(0);
