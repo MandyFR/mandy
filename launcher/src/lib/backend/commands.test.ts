@@ -175,10 +175,17 @@ const rows: Row[] = [
   },
   {
     method: 'installMod',
-    run: (c) => c.installMod('exe', 'vicehook'),
+    run: (c) => c.installMod('exe', 'vicehook', 'abc'),
     command: 'install_mod',
+    args: { leonidaExe: 'exe', id: 'vicehook', digest: 'abc' },
+  },
+  {
+    method: 'modChanges',
+    run: (c) => c.modChanges('exe', 'vicehook'),
+    command: 'mod_changes',
     args: { leonidaExe: 'exe', id: 'vicehook' },
   },
+  { method: 'forgetModChanges', run: (c) => c.forgetModChanges(), command: 'forget_mod_changes', args: undefined },
   {
     method: 'removeMod',
     run: (c) => c.removeMod('exe', 'vicehook'),
@@ -212,6 +219,86 @@ const rows: Row[] = [
     run: (c) => c.switchMods('exe', ['a.dll'], false),
     command: 'switch_mods',
     args: { leonidaExe: 'exe', files: ['a.dll'], on: false },
+  },
+  { method: 'modSources', run: (c) => c.modSources(), command: 'mod_sources', args: undefined },
+  {
+    method: 'addModSource',
+    run: (c) => c.addModSource('example.com'),
+    command: 'add_mod_source',
+    args: { address: 'example.com' },
+  },
+  {
+    method: 'removeModSource',
+    run: (c) => c.removeModSource('u'),
+    command: 'remove_mod_source',
+    args: { url: 'u' },
+  },
+  {
+    method: 'modSourceOffers',
+    run: (c) => c.modSourceOffers('u', true),
+    command: 'mod_source_offers',
+    args: { url: 'u', again: true },
+  },
+  {
+    method: 'fetchSourceMod',
+    run: (c) => c.fetchSourceMod('u', 'a'),
+    command: 'fetch_source_mod',
+    args: { url: 'u', id: 'a' },
+  },
+  { method: 'forgetSourceMod', run: (c) => c.forgetSourceMod(), command: 'forget_source_mod', args: undefined },
+  {
+    method: 'openSourceModPage',
+    run: (c) => c.openSourceModPage('u', 'a'),
+    command: 'open_source_mod_page',
+    args: { url: 'u', id: 'a' },
+  },
+  {
+    method: 'saveModOrder',
+    run: (c) => c.saveModOrder('exe', ['b.dll', 'a.dll']),
+    command: 'save_mod_order',
+    args: { leonidaExe: 'exe', names: ['b.dll', 'a.dll'] },
+  },
+  {
+    method: 'backToGoodMods',
+    run: (c) => c.backToGoodMods('exe'),
+    command: 'back_to_good_mods',
+    args: { leonidaExe: 'exe' },
+  },
+  {
+    method: 'modsFailureSeen',
+    run: (c) => c.modsFailureSeen('exe'),
+    command: 'mods_failure_seen',
+    args: { leonidaExe: 'exe' },
+  },
+  {
+    method: 'modSettings',
+    run: (c) => c.modSettings('exe', ['a.dll']),
+    command: 'mod_settings',
+    args: { leonidaExe: 'exe', files: ['a.dll'] },
+  },
+  {
+    method: 'saveModSettings',
+    run: (c) => c.saveModSettings('exe', ['a.dll'], { path: 'a.ini', sha256: 'abc' }, []),
+    command: 'save_mod_settings',
+    args: { leonidaExe: 'exe', files: ['a.dll'], path: 'a.ini', sha256: 'abc', changes: [] },
+  },
+  {
+    method: 'undoModChange',
+    run: (c) => c.undoModChange('exe'),
+    command: 'undo_mod_change',
+    args: { leonidaExe: 'exe' },
+  },
+  {
+    method: 'modVersionBack',
+    run: (c) => c.modVersionBack('exe', 'a-mod'),
+    command: 'mod_version_back',
+    args: { leonidaExe: 'exe', id: 'a-mod' },
+  },
+  {
+    method: 'clearModHistory',
+    run: (c) => c.clearModHistory('exe'),
+    command: 'clear_mod_history',
+    args: { leonidaExe: 'exe' },
   },
   {
     method: 'modProfile',
@@ -366,7 +453,7 @@ describe('commands', () => {
   test('the table covers every command exactly once', () => {
     expect(rows.map((r) => r.command).sort()).toEqual([...COMMAND_NAMES].sort())
     expect(new Set(rows.map((r) => r.method)).size).toBe(rows.length)
-    expect(COMMAND_NAMES).toHaveLength(83)
+    expect(COMMAND_NAMES).toHaveLength(100)
   })
 
   test.each(rows)('$method sends $command with the exact arguments', async (row) => {

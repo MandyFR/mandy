@@ -33,30 +33,41 @@
 //! with 8, 3 % and more without any; for 48e74d16, of which the pack has a form of ours already, -26 to -28 % where there are lamps. Its sums are taken in another
 //! order. Beside a pack made without fast floats up to 19 of a million pixels differ by more than a thousandth of themselves (the pack's own: up to 11), none by
 //! more than 0.6 % (the pack's own: 1.4 %), and each has a number that has one there.
+//! The clothes and skin of people (1b76b94a, 5ab3a670, 06d8cea6; 94d28115; addd6405, with holes; c51614f3; 62f761fb, 87649fe3) come from one source, which reads a layer
+//! where it lies: -22 to -48 %. (Pairs with the last three ran packed, [`super::packed`], and are usual ones with these.) What is written is within a step of a 16-bit number of the
+//! pack's own, in whole and in split quads (`front own` of a recipe hands them their values). Two more with holes (3847458f, ee8a4445) stay as they are: they leave at a
+//! hole, and what stands beside it depends on values of pixels that are gone. They are built with -Gis: what keeps noughts from being divided by is asked as it stands. The pack's own, made
+//! with fast floats, has lost some of those questions and writes no number where a pivot is nought or one or a thread has no direction; these do not
+//! (`alike/c51614f3ef3daea4-noughts.txt`).
+//! The paint of cars (b3d05023, 345dcf88, 81f23cdc with detail maps; 3bdb7917, 687c4d95, 166fb96b, 0d28ae16, 8866d7d1, 7333603e without) asks once what
+//! kind of surface a pixel is, and not for each kind in turn: -35 %, with the same words as the pack's own in all six targets. (These pairs ran packed too.)
+//! One light without a shadow (c94c4c7b) goes by its reach before it reads the surface: -23 % where it reaches every pixel, -64 % where it reaches some. What it
+//! writes is as far from the pack's own as a pack made without fast floats.
 //! A sixth (940c2635, the light from the probes for what light goes through) has the values of the game's own arithmetic too, for 7 to 12 % less where
 //! surfaces are large and nothing less where every pixel is another one.
 //! A seventh (34fb51b8, the light that bounces) is the pack's own source as it is now, for packs made before it: it reads the light round a point four
 //! places at a time, for 4 to 18 % less, and writes the same words.
 //! Two mesh programs, the foliage of props without and with bones (adc5c689, 89a62261), work the wind out once for a thing and not in every thread. They hand on the
 //! triangles and vertices of the pack's, bit for bit (`alike/mesh.rs`; where a vertex was in the frame before is a last bit off in a few of ten thousand), for
-//! 44 to 54 % less than the pack's two-lane form where there is wind, and 27 to 32 % less with sixteen things to a group. Without wind that form is slower than the
-//! pack's plain one; ours is 6 % quicker than the plain one without bones, and within 3 % of it with them.
+//! a third to three fifths less than the pack's two-lane form where there is wind. (Of their layout, and of what they take beside the pack's plain one, see below.)
 //! A third (da22b2ad, rigid things behind a clip plane) has four vertices to a thread and its reads in stages: 41 % less than the pack's, where the one before it
 //! had 17 (other cards keep that one); places, clip distances and colours are bit for bit the pack's. Coordinates and directions end on other last bits, in fewer vertices than before.
 //! Two more (0a2ea81c and 29f7805f, things hung on bones) ask for all they can at a time. They have a packed form as well ([`packed`]), for the pack's pairs run
 //! packed and what is handed on weighs most: 3 to 37 % and 19 to 24 % less than the pack's packed form, with the same values bit for bit.
-//! The shadows of the foliage with bones (9b330a4c, and ff2afa5e, whose leaves flutter) share the wind in the same way: 45 to 51 % less than the pack's where there is
-//! wind, a third less with sixteen things to a group, 3 to 10 % less without wind.
+//! The shadows of the foliage with bones (9b330a4c, and ff2afa5e, whose leaves flutter) share the wind in the same way.
 //! Seven more rigid ones have four vertices to a thread and all their reads in front: 9bfc2a16, 8f690b0f, 41746154, 3a087a87, 89036e16, ba8d52f4 and cf43bdbf take
 //! 25 to 53 % less than the pack's, and packed 28 to 54 % less than its packed form, with the same words (made-up draws with a real pixel program behind, RTX 4070 Laptop).
 //! Fifteen that draw rigid things into the depth and the shadow maps (`rigid_depth_one.hlsli`, `rigid_depth_many.hlsli`) keep back what cannot be in the picture they draw: a group
 //! hands on nothing if the box of its thing, or all its vertices, lie beyond one side of that very picture, which for a shadow is the light's. What is merely in front or behind is
 //! handed on, for a shadow falls from there. Of what the pack's hand on, every triangle whose corners are not all beyond one and the same side is there, word for
 //! word (`beside` in `alike/mesh.rs`: views from anywhere, a light's far and near). 12 to 24 % less where nearly all is in the picture, 17 to 61 % where most is not.
-//! Three more shadows of foliage share the wind in that way (55157e53 and 93b71eca, props that stand still; 910b4be0, with bones, by a lamp): 31 to 58 % less in wind (one draw of 910b4be0
-//! 8 %), 8 to 15 % less without. With 32 things of three vertices to a group 910b4be0 and 93b71eca are 3 and 7 % slower, as the two before them.
-//! Plants that sway in layers, in the picture (903776ba): 50 to 84 % less in wind, as the pack's without, packed or not. Every place and every triangle is the same; a direction
-//! ends on another last bit of its half in up to 33 of ten thousands of vertices, and the place of the frame before on one of its float in up to 10.
+//! Three more shadows of foliage do so too (55157e53 and 93b71eca, props that stand still; 910b4be0, with bones, by a lamp), and plants that sway in layers, in the
+//! picture (903776ba), and that flutter or lean over as a whole (ca2eb17e).
+//! All nine of them have groups of 32 threads that take four vertices each (`foliage_mesh.hlsli`), and what the group needs but once is read once, in front: 8 to
+//! 34 % less than the pack's without wind, 46 to 86 % less in wind (one draw of 910b4be0 16 to 18 %, plants that lean as a whole 10 to 24 %), 32 to 81 % with sixteen things to a
+//! group. With 32 things of three vertices it is 6 to 59 %, but for 9b330a4c, which takes 2 to 6 % more there.
+//! Every place and every triangle is the same. Word for word the same are the seven of props; of 903776ba a direction ends on another last bit of its half in a few of ten
+//! thousand vertices, and of ca2eb17e the place of the frame before on other last bits of its floats, in most draws in a few vertices, of plants that lean in one of twenty.
 //! fd08d25a is 0a2ea81c with a second set of directions: 23 to 39 % less, packed 10 to 38 % less than the pack's packed form.
 //! Rigid things in layers that fade with distance (`rigid_layers.hlsli`, four vertices to a thread): 3e6992c0, 34 % less, and 792314ea, 31 to 32 %, with the same words. Cards of
 //! other makers keep the form 792314ea had before.
@@ -357,6 +368,8 @@ mod alike;
 #[cfg(test)]
 mod assembled;
 #[cfg(test)]
+mod front;
+#[cfg(test)]
 mod listing;
 #[cfg(test)]
 mod told;
@@ -421,6 +434,33 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The logarithm of an opacity of nought is endless, and an exponent of nought times that is no number: `x == 0 ? 0 : x * r` keeps it away. Where such a
+    /// power is a factor of what a program writes, a driver must not be free to leave that question out. The pack's own have it strict.
+    ///
+    /// Followed through products and powers alone. A guard behind a sum, or behind branches that join, is not met, though a no-number gets through those as well: on
+    /// 2 January 2027 66 such were free, in the tiled lighting and in 9c4c292ae0e257c9.
+    #[test]
+    fn a_power_that_is_a_pictures_factor_is_strict() {
+        let mut met = 0;
+        let mut free: Vec<String> = Vec::new();
+        for s in ALL.iter().filter(|s| matches!(s.stage, Stage::Pixel | Stage::Quad)) {
+            let [guards, of_them_free] = Listing::of(s.code).guards_of_outputs();
+            met += guards;
+            if of_them_free != 0 {
+                free.push(format!("{:016x} {:?}: {of_them_free} of {guards}", s.hash, s.stage));
+            }
+        }
+        assert!(free.is_empty(), "guards in front of an output that a driver may leave out (`-Gis` and `@fused` in `shorter/list.rs`): {free:?}");
+        assert!(met > 0, "such guards are found");
+        // (Strict, and their `mad`s in one step all the same, as the pack's are.)
+        for s in ALL.iter().filter(|s| [0xe5e9_af2b_bd2c_006a, 0xe819_d0b3_1c21_3166, 0xf5dc_2be6_1fb3_6c88].contains(&s.hash)) {
+            let [guards, _] = Listing::of(s.code).guards_of_outputs();
+            assert!(guards >= 6, "{:016x} {:?}: {guards} guards are found", s.hash, s.stage);
+            let [mads, marked] = Listing::of(s.code).mads();
+            assert!(mads > 0 && marked == 0, "{:016x} {:?}: {marked} of {mads} `mad`s are marked", s.hash, s.stage);
+        }
     }
 
     /// One stands in for a program that binds and hands on the same, on its own cards, unless it is off.

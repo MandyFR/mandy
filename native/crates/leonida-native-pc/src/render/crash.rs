@@ -949,7 +949,7 @@ mod tests {
         let names = ["cs=02737aba304c298a", "cs=888af37a584acf98", "cs=47608b6c13152cd1"].map(String::from);
         let blamed = [1, 3, 5].map(|done| to_blame(&at(&[M, D, M, D, M, D], &names, done)));
         assert_eq!(blamed.map(<[_]>::len), [0, 2, 0]);
-        assert!(blamed[1].iter().flat_map(|row| row.split(' ')).all(|key| crate::settings::is_one(key)));
+        assert!(blamed[1].iter().flat_map(|row| row.split(' ')).all(|key| crate::settings::can_be_blamed(key)));
         assert!(to_blame("; no address it could not read").is_empty());
     }
 

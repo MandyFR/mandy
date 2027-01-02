@@ -36,6 +36,7 @@ export class ModImportStore {
   #state = $state.raw<ModImportState>({ kind: 'idle' })
   /** The mod of the catalogue the player asked to see; the Mods page shows it. */
   #wanted = $state<string | null>(null)
+  #done: (() => void) | null = null
   readonly #deps: ModImportDeps
 
   constructor(deps: ModImportDeps) {
@@ -74,8 +75,13 @@ export class ModImportStore {
     })
   }
 
-  async look(paths: string[]): Promise<void> {
-    if (this.asking || this.#blocked()) return
+  /** `done`: told once what is given is no longer needed, whatever the player answered. */
+  async look(paths: string[], done?: () => void): Promise<void> {
+    if (this.asking || this.#blocked()) {
+      done?.()
+      return
+    }
+    this.#done = done ?? null
     this.#state = { kind: 'looking' }
     try {
       const answer = await this.#deps.commands.lookAtMod(this.#deps.config().paths.leonidaExe, paths)
@@ -85,7 +91,7 @@ export class ModImportStore {
         this.#deps.mandy(paths)
       } else this.#state = { kind: 'refused', refusal: answer.refusal }
     } catch (error) {
-      this.#state = { kind: 'idle' }
+      this.#end()
       this.#fail(error)
     }
   }
@@ -96,11 +102,17 @@ export class ModImportStore {
     const { look } = this.#state
     this.#state = { kind: 'importing', look }
     await this.#deps.mods.import(look.name, look.digest)
-    this.#state = { kind: 'idle' }
+    this.#end()
   }
 
   close(): void {
-    if (this.#state.kind === 'asked' || this.#state.kind === 'refused') this.#state = { kind: 'idle' }
+    if (this.#state.kind === 'asked' || this.#state.kind === 'refused') this.#end()
+  }
+
+  #end(): void {
+    this.#state = { kind: 'idle' }
+    this.#done?.()
+    this.#done = null
   }
 
   /** Closes the refusal and shows the mod of the catalogue it names. */

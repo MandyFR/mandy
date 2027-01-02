@@ -4,6 +4,7 @@
   import { describe, modRow, type ModLack } from '../../lib/state/modsView'
   import Button from '../../lib/ui/Button.svelte'
   import Switch from '../../lib/ui/Switch.svelte'
+  import SettingsToggle from './SettingsToggle.svelte'
   import { KIND_ICON } from './kindIcons'
 
   /** One mod in the list: what it is in a few words, and the one thing to do with it. The rest is on the card beside. */
@@ -17,10 +18,12 @@
     working,
     progress,
     disabled,
+    settings,
     onselect,
     oninstall,
     onmend,
     ontoggle,
+    onsettings,
   }: {
     mod: ModStatus
     /** The names of what an install brings with it; empty when it comes alone. */
@@ -39,12 +42,15 @@
     progress: number | null
     /** Nothing can change in the mods folder now (the game runs, another change is on, no leonida.exe). */
     disabled: boolean
+    /** Whether its settings are shown below; null for a mod without any. */
+    settings: boolean | null
     /** `keyboard`: chosen with Enter or Space, not with the mouse. */
     onselect: (keyboard: boolean) => void
     oninstall: () => void
     /** Installs, or turns on, what the mod runs on. */
     onmend: () => void
     ontoggle: (on: boolean) => void
+    onsettings: () => void
   } = $props()
 
   const row = $derived(modRow(mod))
@@ -109,6 +115,9 @@
       <Button variant="primary" small disabled={disabled || working} onclick={oninstall}>
         {working ? t('mods.working') : both ? t('mods.action.install_with', { name: plus }) : t(PRIMARY[row.primary])}
       </Button>
+    {/if}
+    {#if settings !== null}
+      <SettingsToggle name={mod.name} open={settings} onclick={onsettings} />
     {/if}
     {#if mod.files.length > 0}
       <Switch label={t('mods.switch', { name: mod.name })} checked={!mod.off} {disabled} onchange={ontoggle} />

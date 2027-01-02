@@ -87,6 +87,8 @@ pub struct LaunchOptions {
     pub linux_runner: String,
     /// Wrap the Linux launch command with Feral GameMode (`gamemoderun`).
     pub use_gamemode: bool,
+    /// PLAY starts the game without the mods folder's mods, which stay as they are: LEONIDA_NO_MODS.
+    pub without_mods: bool,
 }
 
 fn default_linux_runner() -> String {
@@ -117,6 +119,7 @@ impl Default for LaunchOptions {
             advanced: String::new(),
             linux_runner: default_linux_runner(),
             use_gamemode: false,
+            without_mods: false,
         }
     }
 }

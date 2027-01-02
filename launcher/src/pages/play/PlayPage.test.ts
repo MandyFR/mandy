@@ -324,6 +324,16 @@ describe('the screens', () => {
     expect(within(under()).getByRole('button', { name: 'Settings for next start' })).toBeInTheDocument()
   })
 
+  test('a game that failed with mods offers to play without them, and the line under PLAY says it from then on', async () => {
+    const t = await start()
+    await toPlaying(t)
+    t.emit.status(failed({ mods: ['SampleHook'] }))
+    await userEvent.setup().click(await screen.findByRole('button', { name: 'Play without mods' }))
+    expect(stores.settings.config.launch.withoutMods).toBe(true)
+    expect(screen.queryByRole('button', { name: 'Play without mods' })).toBeNull()
+    expect(screen.getByTestId('under-line')).toHaveTextContent('Without mods')
+  })
+
   test('failed: "Ready" again, with the crash notice', async () => {
     const t = await start()
     await toPlaying(t)
@@ -332,6 +342,7 @@ describe('the screens', () => {
     expect(headline()).toHaveTextContent('Ready')
     expect(playButton()).toHaveTextContent('PLAY')
     expect(screen.getByRole('alert')).toHaveTextContent('The game closed unexpectedly')
+    expect(screen.queryByRole('button', { name: 'Play without mods' }), 'it had none').toBeNull()
   })
 
   test('stopping: "Stopping" and a disabled button', async () => {

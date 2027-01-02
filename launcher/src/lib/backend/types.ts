@@ -118,6 +118,8 @@ export interface LaunchOptions {
   linuxRunner: 'auto' | 'umu' | 'proton' | 'wine'
   /** Wrap launch with Feral GameMode (`gamemoderun`). */
   useGamemode: boolean
+  /** PLAY starts the game without the mods folder's mods, which stay as they are. */
+  withoutMods: boolean
 }
 
 export interface Theme {
@@ -469,6 +471,8 @@ export interface ModStatus {
   files: string[]
   /** They are off. */
   off: boolean
+  /** All its files there, or those the catalogue names: the search looks in them. */
+  parts: string[]
 }
 
 /** A mod of the folder that is not the catalogue's (mods/switch.rs). */
@@ -509,6 +513,8 @@ export interface ImportedMod {
   needs: string[]
   /** Those of them that are missing, or off. */
   missingNeeds: string[]
+  /** All its files: the search looks in them. */
+  parts: string[]
 }
 
 /** Why what the player gave is not imported (mods/import.rs `Why`). */
@@ -567,8 +573,42 @@ export interface ModLook {
   left: string[]
   /** The version that is there and leaves. */
   replaces: { name: string; version: string } | null
+  /** Files of that version the new one no longer has: they go, or stay because they were changed. */
+  removed: string[]
+  stays: string[]
   listed: ListedMod | null
   /** Names what was looked at: the import does this and nothing else. */
+  digest: string
+}
+
+/** A source of mods the player added (mods/sources). */
+export interface ModSource {
+  url: string
+  name: string
+}
+
+/** A mod a source offers; nobody of the project checked it. */
+export interface ModOffer {
+  id: string
+  title: string
+  author: string
+  version: string
+  /** `2026-12-20`; empty when it is not said. */
+  date: string
+  summary: string
+  page: string | null
+  /** What the launcher can download; without it there is only the page. */
+  file: { name: string; size: number | null; sha256: string | null } | null
+}
+
+/** What an update or a repair does to the files of the mods folder (mods.rs `Changes`). */
+export interface ModChanges {
+  added: string[]
+  replaced: string[]
+  /** The player changed them: they stay. */
+  kept: string[]
+  removed: string[]
+  /** Names all of it: the install does this and nothing else. */
   digest: string
 }
 
@@ -582,6 +622,73 @@ export interface ModsReport {
   others: ModFile[]
   /** Null when their file cannot be read. */
   profiles: ModProfiles | null
+  order: ModOrder
+  recovery: ModRecovery
+  history: ModHistory
+  /** The mods with settings of their own: the first of each one's `files`. */
+  settings: string[]
+}
+
+/** A `key=value` of a mod's .ini file (mods/ini.rs `Entry`). */
+export interface ModSetting {
+  /** Empty before the file's first section. */
+  section: string
+  key: string
+  /** Which of the section's lines with this key. */
+  nth: number
+  value: string
+}
+
+/** A settings file of a mod (mods/options.rs `Sheet`). */
+export interface ModSheet {
+  path: string
+  /** Names the file as it was read: it is written only while it is still that one. */
+  sha256: string
+  entries: ModSetting[]
+}
+
+/** A file of the mods folder the game loads, and the mod's name. */
+export interface ModOrderRow {
+  name: string
+  title: string
+  on: boolean
+}
+
+/** The order the game loads them in (mods/order.rs). */
+export interface ModOrder {
+  /** Those the player may order, as the game loads them. */
+  rows: ModOrderRow[]
+  /** They load before the game, whatever the order. */
+  first: ModOrderRow[]
+  /** Loaded by another mod, its `host`. */
+  hosted: { title: string; host: string }[]
+  /** The player made an order; otherwise it is by name. */
+  own: boolean
+}
+
+/** What to try when a mod spoils the game (mods/recovery.rs). */
+export interface ModRecovery {
+  /** The last game ended with an error while mods were on, and the player was not asked about it yet. */
+  failed: boolean
+  /** The mod that came in last, or was updated last, of those that are on. */
+  last: { name: string; files: string[] } | null
+  /** What going back to the mods of the last game that ended well turns on and off; null when none did yet. */
+  good: { on: string[]; off: string[]; gone: string[] } | null
+}
+
+/** What a change of the mods folder did (mods/history.rs `What`). */
+export type ModChangeKind =
+  'install' | 'update' | 'remove' | 'on' | 'off' | 'import' | 'adopt' | 'back' | 'settings' | 'good'
+
+/** What can be taken back (mods/history.rs). */
+export interface ModHistory {
+  /** The last change, which "Undo" takes back; null when there is none. */
+  undo: { what: ModChangeKind; name: string } | null
+  /** The version each mod had before its last update; `at` is when it was replaced (Unix, in seconds). */
+  versions: { id: string; name: string; version: string; at: number }[]
+  /** What it takes on the disk, and the most it may. */
+  bytes: number
+  most: number
 }
 
 /** An install's or a removal's answer: the new state, and the launcher's files it kept because they changed since. */

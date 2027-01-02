@@ -20,6 +20,7 @@
   import SmallMacPrompt from './SmallMacPrompt.svelte'
   import MetalPrompt from './MetalPrompt.svelte'
   import ModImportPrompt from './ModImportPrompt.svelte'
+  import ModUpdatePrompt from './ModUpdatePrompt.svelte'
   import NativeAura from './NativeAura.svelte'
   import NativePrompt from './NativePrompt.svelte'
   import NewsDialog from './NewsDialog.svelte'
@@ -284,6 +285,7 @@
     <SmallMacPrompt />
     <AppsPrompt />
     <MetalPrompt />
+    <ModUpdatePrompt />
   {/if}
   {#if introing}
     <Intro onuiin={() => (uiin = true)} onend={endIntro} />
