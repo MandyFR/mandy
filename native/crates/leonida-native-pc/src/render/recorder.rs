@@ -75,7 +75,9 @@ const UNSAID: u32 = 64;
 /// What stands for constants and raw bytes nobody bound: on Intel's cards addresses for all that 32 bits reach, and no memory, as in the windows
 /// ([`super::space`]) where nothing lies. What is read there is nought, and what is written is lost. A view by an address alone has no end for the card, and the
 /// converter takes an offset out of all bounds for one just below 2 GiB: behind a buffer of [`NOTHING`] that is somebody else's memory, or none at all, and
-/// the card is lost. (Every other card has real noughts, as before: Radeons are reported to have stopped with addresses alone.)
+/// the card is lost. (Every other card has real noughts, as before: Radeons are reported to have stopped with addresses alone. They are noughts only until
+/// somebody writes there: a root view that names nothing gets them too where its program writes through it, and what is written stays for the rest of the run.
+/// How often that happens is not known: the log counts such views together with those that are only read, "root views named nothing".)
 fn nothing(device: &ID3D12Device) -> Result<Mapped, String> {
     // (They are written: nobody promises what is in new memory.)
     let noughts = || {
