@@ -150,6 +150,20 @@ pub(crate) mod tests {
         asked() == "1"
     }
 
+    /// Whether somebody asked for a real card of this PC, its first one or Intel's. (A word that is neither, `software` among them, opens none.)
+    pub(crate) fn may_open_a_real_card() -> bool {
+        is_a_real_card(asked())
+    }
+
+    fn is_a_real_card(asked: &str) -> bool {
+        matches!(asked, "1" | "intel")
+    }
+
+    #[test]
+    fn a_real_card_is_opened_for_who_asks_for_one() {
+        assert_eq!(["1", "intel", "software", "", "0"].map(is_a_real_card), [true, true, false, false, false]);
+    }
+
     /// Whether they were asked to draw at all, wherever.
     pub(crate) fn may_draw() -> bool {
         !asked().is_empty()

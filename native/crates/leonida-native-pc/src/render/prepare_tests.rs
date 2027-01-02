@@ -34,7 +34,7 @@ fn a_pipeline_has_one_place_in_hand_whatever_form_of_it_is_tried() {
 
 #[test]
 fn a_preparation_goes_by_the_samplers_in_programs() {
-    let [usual, finer] = [false, true].map(|finer| goes_by_with(b"a card", finer));
+    let [usual, finer] = [false, true].map(|finer| goes_by_with(b"a card", finer, b""));
     assert!(finer.len() > usual.len() && finer.starts_with(&usual), "without them the last version's stays whole");
     assert!(finer.ends_with(&super::super::sampler_places::mark()), "with others, or one program more, it is looked at again");
     assert_eq!(goes_by(b"a card"), if super::super::samplers::programs_finer() { finer } else { usual }, "by the choice of this start");
