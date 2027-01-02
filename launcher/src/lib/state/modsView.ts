@@ -30,6 +30,21 @@ export function kindsOf(mods: readonly ModStatus[]): ModKind[] {
   return KIND_ORDER.filter((kind) => mods.some((mod) => mod.kind === kind))
 }
 
+/** The sections of the page, in its order. */
+export const SECTIONS = ['installed', 'browse', 'updates', 'profiles'] as const
+export type ModSection = (typeof SECTIONS)[number]
+
+/** Without capitals and accents, as the search compares. */
+const plain = (text: string): string => text.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
+
+/** Whether every word of `query` is in one of `texts` (a mod's names and its files). */
+export function found(query: string, texts: readonly string[]): boolean {
+  const all = plain(texts.join('\n'))
+  return plain(query)
+    .split(/\s+/)
+    .every((word) => all.includes(word))
+}
+
 /** What a player looks for: what they have, what the maintainers tried, what they did not, what cannot be had yet. */
 export type ModShelf = 'here' | 'ready' | 'untried' | 'waiting'
 

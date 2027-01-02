@@ -526,6 +526,8 @@ pub struct Outcome {
 }
 
 fn file_hash(path: &Path) -> Option<String> {
+    /// All its files in the mods folder, or those the catalogue names: the page's search looks in them.
+    pub parts: Vec<String>,
     File::open(path).ok().and_then(|file| hash(file).ok())
 }
 
@@ -613,6 +615,7 @@ fn status_of(entry: &Mod, dir: &Path, manifest: &Manifest) -> Status {
             .cloned()
             .collect(),
         missing_mods: Vec::new(),
+    let parts = named.clone();
         size: entry.assets.iter().map(|asset| asset.size).sum(),
         pending: entry.pending(),
         withdrawn: entry.withdrawn,
@@ -648,6 +651,7 @@ fn bringers(entries: &[Mod], needs: &[String]) -> Vec<String> {
         .map(|entry| entry.id.clone())
         .collect()
 }
+        parts,
 
 /// The keys of `entry` that Mandy reads too, then those that a mod of `there` reads too.
 fn clashes_of(entry: &Mod, there: &[&Mod]) -> Vec<Clash> {

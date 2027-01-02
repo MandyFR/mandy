@@ -465,6 +465,8 @@ export interface ModStatus {
   files: string[]
   /** They are off. */
   off: boolean
+  /** All its files there, or those the catalogue names: the search looks in them. */
+  parts: string[]
 }
 
 /** A mod of the folder that is not the catalogue's (mods/switch.rs). */
@@ -505,6 +507,8 @@ export interface ImportedMod {
   needs: string[]
   /** Those of them that are missing, or off. */
   missingNeeds: string[]
+  /** All its files: the search looks in them. */
+  parts: string[]
 }
 
 /** Why what the player gave is not imported (mods/import.rs `Why`). */

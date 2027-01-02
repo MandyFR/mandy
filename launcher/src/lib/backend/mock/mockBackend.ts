@@ -348,7 +348,9 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
       const id = `import-${name.toLowerCase()}`
       const size = files.reduce((sum, file) => sum + file.size, 0)
       const loaded = files.map((file) => file.to).filter((to) => to.endsWith('.asi'))
-      const mod = { id, name, version, from, size, files: loaded, off: false, changed: [], needs: [], missingNeeds: [] }
+      const parts = files.map((file) => file.to)
+      const made = { id, name, version, from, size, files: loaded, off: false }
+      const mod = { ...made, changed: [], needs: [], missingNeeds: [], parts }
       mods = { ...mods, imported: [...mods.imported.filter((other) => other.id !== id), mod] }
       return Promise.resolve({ report: mods, kept: [] })
     },
@@ -361,7 +363,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
         mods: mods.mods.map((m) =>
           m.files.some((file) => files.includes(file)) ? { ...m, state: 'notInstalled', files: [] } : m,
         ),
-        imported: [...mods.imported, { ...mod, changed: [], needs: [], missingNeeds: [] }],
+        imported: [...mods.imported, { ...mod, changed: [], needs: [], missingNeeds: [], parts: files }],
         others: mods.others.filter((file) => !files.includes(file.name)),
       }
       return Promise.resolve({ report: mods, kept: [] })

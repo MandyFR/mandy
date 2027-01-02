@@ -25,6 +25,7 @@ const base: Omit<ModStatus, 'id' | 'name' | 'kind' | 'pitch' | 'description'> = 
   changed: [],
   files: [],
   off: false,
+  parts: [],
 }
 
 /** The mock's mods folder: a few sample mods in every state the page shows (none is a real mod). */
@@ -44,6 +45,7 @@ export function sampleMods(): ModsReport {
         state: 'installed',
         installedVersion: 'v1.0.0',
         files: ['SampleHook.dll'],
+        parts: ['SampleHook.dll', 'SampleHook/pages.dat'],
       },
       {
         ...base,
@@ -114,6 +116,7 @@ export function sampleMods(): ModsReport {
         changed: [],
         needs: [],
         missingNeeds: [],
+        parts: ['sample_lights/mod.json', 'sample_lights/main.lua'],
       },
     ],
     others: [{ name: 'MyOwnMod.asi', enabled: true, size: 184_320, conflict: false }],

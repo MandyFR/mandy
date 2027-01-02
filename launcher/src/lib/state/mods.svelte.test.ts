@@ -34,6 +34,7 @@ function mod(id: string, over: Partial<ModStatus> = {}): ModStatus {
     changed: [],
     files: [],
     off: false,
+    parts: [],
     ...over,
   }
 }
@@ -150,7 +151,7 @@ describe('ModsStore', () => {
 
   test('an imported mod is removed by its id, as the others are; one put there by hand is handed over', async () => {
     const imported = { id: 'import-tool', name: 'Tool', version: '', from: 'Tool.zip', size: 1, files: ['Tool.dll'] }
-    const rest = { off: false, changed: [], needs: [], missingNeeds: [] }
+    const rest = { off: false, changed: [], needs: [], missingNeeds: [], parts: [] }
     const s = setup({
       modsStatus: () => Promise.resolve({ ...report([]), imported: [{ ...imported, ...rest }] }),
     })

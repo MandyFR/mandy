@@ -48,46 +48,104 @@ async function openMods(options: TestBackendOptions = {}) {
     },
   })
   await userEvent.setup().click(await screen.findByRole('tab', { name: 'Mods' }))
-  await screen.findByText('Sample camera')
+  await screen.findAllByText('Sample hook')
   return t
 }
 
 const row = (id: string): HTMLElement => document.querySelector<HTMLElement>(`[data-mod="${id}"]`)!
 
-/** Presses a mod in the list: its card, beside, says all there is to know of it. */
+type Section = 'Installed' | 'Browse' | 'Updates' | 'Profiles'
+
+/** Opens a section of the page. */
+async function go(section: Section): Promise<void> {
+  const nav = within(screen.getByRole('navigation', { name: 'Sections of the page' }))
+  await userEvent.setup().click(nav.getByRole('button', { name: new RegExp(`^${section}`) }))
+}
+
+const shownMods = (): (string | undefined)[] =>
+  [...document.querySelectorAll<HTMLElement>('.list [data-mod]')].map((li) => li.dataset.mod)
+
+/** Presses a mod in the list of its section: its card, beside, says all there is to know of it. */
 async function choose(id: string) {
+  const mod = stores.mods.report!.mods.find((m) => m.id === id)!
+  if (!row(id)) await go(mod.state === 'notInstalled' ? 'Browse' : 'Installed')
   await userEvent.setup().click(row(id).querySelector<HTMLButtonElement>('button.open')!)
   return within(screen.getByTestId('mod-card'))
 }
 
 describe('the Mods page', () => {
-  test('what is there first, then what we tried, what we did not, what cannot be had yet, with the mods folder', async () => {
+  test('what is there, whoever put it there, then what can be had, each in its section, with the mods folder', async () => {
     await openMods()
     expect(screen.getByRole('tabpanel')).toHaveAccessibleName('Mods')
-    const shelves = [...document.querySelectorAll<HTMLElement>('.list section')].map((s) =>
-      s.getAttribute('aria-label'),
-    )
-    expect(shelves).toEqual([
-      'Installed',
-      'Imported mods',
-      'Other mods in the folder',
-      'To install',
-      'Not tried by us',
-      'Not installable yet',
-    ])
-    const there = within(screen.getByRole('region', { name: 'Installed' }))
-    expect(there.getAllByRole('listitem').map((li) => li.dataset.mod)).toEqual([
-      'sample-hook',
-      'sample-plugin',
-      'sample-coop',
-    ])
+    const shelves = () =>
+      [...document.querySelectorAll<HTMLElement>('.list section')].map((s) => s.getAttribute('aria-label'))
+    expect(shelves()).toEqual(['Installed', 'Imported mods', 'Other mods in the folder'])
+    expect(shownMods()).toEqual(['sample-hook', 'sample-plugin', 'sample-coop', 'import-sample-lights'])
     expect(screen.getByText('Good to know')).toBeInTheDocument()
     expect(screen.getByTestId('mods-folder')).toHaveTextContent('C:\\Example\\Mandy\\bin\\mods')
-    expect(screen.getByTestId('mods-summary')).toHaveTextContent('3 installed · 2 to install · 1 not installable yet')
+    expect(screen.getByTestId('mods-summary')).toHaveTextContent('5 installed · 2 to install · 1 not installable yet')
+
+    const nav = within(screen.getByRole('navigation', { name: 'Sections of the page' }))
+    expect(nav.getAllByRole('button').map((b) => b.textContent!.replace(/\s+/g, ' ').trim())).toEqual([
+      'Installed 5',
+      'Browse',
+      'Updates 1',
+      'Profiles',
+    ])
+    await go('Browse')
+    expect(nav.getByRole('button', { name: 'Browse' })).toHaveAttribute('aria-pressed', 'true')
+    expect(shelves()).toEqual(['To install', 'Not tried by us', 'Not installable yet'])
+    await go('Updates')
+    expect(shelves()).toEqual(['Ready to update'])
+    expect(shownMods()).toEqual(['sample-plugin'])
+    await userEvent.setup().click(within(row('sample-plugin')).getByRole('button', { name: 'Update' }))
+    expect(await screen.findByText('Your mods are at the version the launcher has.')).toBeInTheDocument()
+    expect(nav.getByRole('button', { name: 'Updates' })).toBeInTheDocument()
+  })
+
+  test('the search looks in every section, in names and in files, and a section ends it', async () => {
+    await openMods()
+    const user = userEvent.setup()
+    const box = screen.getByRole('searchbox', { name: 'Search mods and their files' })
+    await user.type(box, 'sample CAMERA')
+    expect(shownMods()).toEqual(['sample-camera'])
+    await user.clear(box)
+    await user.type(box, 'pages.dat')
+    expect(shownMods()).toEqual(['sample-hook'])
+    await user.clear(box)
+    await user.type(box, 'lua')
+    expect(shownMods()).toEqual(['import-sample-lights'])
+    await user.clear(box)
+    await user.type(box, 'myown')
+    expect(screen.getByText('MyOwnMod.asi')).toBeInTheDocument()
+    await user.type(box, ' nowhere')
+    expect(screen.getByText('No mod, and no file of one, is called “myown nowhere”.')).toBeInTheDocument()
+    await user.keyboard('{Escape}')
+    expect(box).toHaveValue('')
+    expect(shownMods()).toHaveLength(4)
+    await user.type(box, 'road')
+    await go('Installed')
+    expect(box).toHaveValue('')
+    expect(shownMods()).toHaveLength(4)
+  })
+
+  test('with nothing there, the list of what can be installed comes first', async () => {
+    const t = testBackend()
+    const status = t.backend.commands.modsStatus
+    t.backend.commands.modsStatus = async (exe) => {
+      const report = await status(exe)
+      return { ...report, mods: report.mods.filter((m) => m.state === 'notInstalled'), imported: [], others: [] }
+    }
+    render(App, { backend: t.backend, motionEnv: env() })
+    await userEvent.setup().click(await screen.findByRole('tab', { name: 'Mods' }))
+    expect(await screen.findByText('Sample camera')).toBeInTheDocument()
+    await go('Installed')
+    expect(screen.getByText('No mod here yet. Browse has the ones you can install.')).toBeInTheDocument()
   })
 
   test('a mod without a checked hash has no download button, and its card says why it waits', async () => {
     await openMods()
+    await go('Browse')
     expect(within(row('sample-menu')).queryByRole('button', { name: 'Install' })).toBeNull()
     const card = await choose('sample-menu')
     expect(card.getByText(/we still have to read it and try it in the game/)).toBeInTheDocument()
@@ -99,27 +157,29 @@ describe('the Mods page', () => {
     await openMods()
     expect(within(row('sample-hook')).getByText('Tried by us')).toBeInTheDocument()
     expect((await choose('sample-hook')).getByText('Yes, with Mandy 2.2.0')).toBeInTheDocument()
-    expect(within(row('sample-camera')).queryByText('Tried by us')).toBeNull()
     expect((await choose('sample-camera')).getByText('Not yet')).toBeInTheDocument()
+    expect(within(row('sample-camera')).queryByText('Tried by us')).toBeNull()
   })
 
   test('Install downloads only on the click, then shows the mod installed', async () => {
     const t = await openMods()
+    await go('Browse')
     expect(t.calls.installMod).toBeUndefined()
     await userEvent.setup().click(within(row('sample-road')).getByRole('button', { name: 'Install' }))
     expect(t.calls.installMod).toEqual([[stores.settings.config.paths.leonidaExe, 'sample-road']])
-    const there = within(screen.getByRole('region', { name: 'Installed' }))
-    expect(await there.findByText('Sample road')).toBeInTheDocument()
-    // Its card is the one shown: what to do with it next is there.
+    // Its row went to another section with the button that was pressed: its card stays, and the keyboard is on it.
     const card = within(screen.getByTestId('mod-card'))
+    expect(await card.findByRole('button', { name: 'Remove' })).toBeInTheDocument()
     expect(card.getByRole('heading', { name: 'Sample road' })).toBeInTheDocument()
-    expect(card.getByRole('button', { name: 'Remove' })).toBeInTheDocument()
-    // The row went to another shelf with the button that was pressed: the keyboard is still on the mod.
-    await waitFor(() => expect(row('sample-road')).toContainElement(document.activeElement as HTMLElement))
+    expect(row('sample-road')).toBeNull()
+    await waitFor(() => expect(screen.getByTestId('mod-card')).toHaveFocus())
+    await go('Installed')
+    expect(shownMods()).toContain('sample-road')
   })
 
   test('one nobody here tried is asked about before it is installed, from the list and from its card', async () => {
     const t = await openMods()
+    await go('Browse')
     const user = userEvent.setup()
     const card = () => within(screen.getByTestId('mod-card'))
     await user.click(within(row('sample-camera')).getByRole('button', { name: 'Install' }))
@@ -140,13 +200,14 @@ describe('the Mods page', () => {
 
   test('from the keyboard: Tab goes over the list and chooses nothing, Enter opens the card and its buttons follow', async () => {
     await openMods()
+    await go('Browse')
     const user = userEvent.setup()
     const title = () => within(screen.getByTestId('mod-card')).getByRole('heading').textContent
-    await choose('sample-hook')
+    await choose('sample-road')
     const open = (id: string) => row(id).querySelector<HTMLButtonElement>('button.open')!
     for (let i = 0; i < 16 && document.activeElement !== open('sample-camera'); i++) await user.tab()
     expect(open('sample-camera')).toHaveFocus()
-    expect(title()).toBe('Sample hook')
+    expect(title()).toBe('Sample road')
 
     await user.keyboard('{Enter}')
     expect(title()).toBe('Sample camera')
@@ -219,6 +280,7 @@ describe('the Mods page', () => {
 
   test('a mod that needs another says so in the list; its card opens first, then one press installs both', async () => {
     const done = await openWithPlugin(AWAY, {})
+    await go('Browse')
     const user = userEvent.setup()
     expect(within(row('sample-road')).getByText('+ Sample hook')).toBeInTheDocument()
     await user.click(within(row('sample-road')).getByRole('button', { name: 'Install' }))
@@ -231,11 +293,13 @@ describe('the Mods page', () => {
     expect(screen.getByTestId('mod-card')).toHaveClass('pointed')
     await user.click(both)
     await waitFor(() => expect(done).toEqual(['install sample-hook', 'install sample-road']))
+    await go('Installed')
     expect(within(row('sample-road')).queryByText(/Sample hook/)).toBeNull()
   })
 
   test('with its card open already, one press on the row installs both, and its button says so', async () => {
     const done = await openWithPlugin(AWAY, {})
+    await go('Browse')
     const user = userEvent.setup()
     expect(within(row('sample-road')).getByRole('button', { name: 'Install' })).toBeInTheDocument()
     // The only one of its kind: its card is open without having been asked for.
@@ -249,6 +313,7 @@ describe('the Mods page', () => {
 
   test('while what it needs is installed, the mod that was asked for shows how far it is', async () => {
     const done = await openWithPlugin(AWAY, {})
+    await go('Browse')
     const user = userEvent.setup()
     let finish = () => {}
     const real = stores.commands.installMod
@@ -318,20 +383,19 @@ describe('the Mods page', () => {
 
   test('a kind shows its own mods only; the card follows when the chosen one is hidden', async () => {
     await openMods()
+    await go('Browse')
     const user = userEvent.setup()
-    await choose('sample-hook')
+    await choose('sample-road')
     await user.click(screen.getByRole('button', { name: 'Camera' }))
-    expect([...document.querySelectorAll<HTMLElement>('[data-mod]')].map((li) => li.dataset.mod)).toEqual([
-      'sample-camera',
-    ])
-    expect(screen.queryByText('MyOwnMod.asi')).toBeNull()
+    expect(shownMods()).toEqual(['sample-camera'])
     expect(within(screen.getByTestId('mod-card')).getByRole('heading', { name: 'Sample camera' })).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'All' }))
-    expect(within(screen.getByTestId('mod-card')).getByRole('heading', { name: 'Sample hook' })).toBeInTheDocument()
+    expect(within(screen.getByTestId('mod-card')).getByRole('heading', { name: 'Sample road' })).toBeInTheDocument()
   })
 
   test('with no mod there, the profiles have nothing to keep and are not shown', async () => {
     const t = await openMods()
+    await go('Profiles')
     expect(screen.getByRole('button', { name: 'New' })).toBeInTheDocument()
     const report = stores.mods.report!
     t.backend.commands.modsStatus = () =>
@@ -343,7 +407,8 @@ describe('the Mods page', () => {
         profiles: { active: 'Default', saved: [], pending: false },
       })
     await stores.mods.refresh()
-    await waitFor(() => expect(screen.queryByRole('button', { name: 'New' })).toBeNull())
+    expect(await screen.findByText('A profile keeps which mods are on. Install one first.')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'New' })).toBeNull()
   })
 })
 
@@ -433,18 +498,22 @@ describe('what can be done with the mods that are there', () => {
     await user.click(screen.getByRole('switch', { name: 'MyOwnMod.asi on' }))
     expect(screen.getByRole('switch', { name: 'MyOwnMod.asi on' })).toHaveAttribute('aria-checked', 'false')
     // A mod that is not there has nothing to switch.
+    await go('Browse')
     expect(within(row('sample-camera')).queryByRole('switch')).toBeNull()
   })
 
   test('a profile is made with every mod off, renamed, and deleted once asked', async () => {
     const t = await openMods()
+    await go('Profiles')
     const user = userEvent.setup()
     await user.click(screen.getByRole('button', { name: 'New' }))
     await user.type(screen.getByRole('textbox', { name: 'Name of the profile' }), 'Racing{Enter}')
     expect(t.calls.modProfile!.at(-1)!.slice(1)).toEqual([{ kind: 'create', name: 'Racing' }, 'Default'])
+    await go('Installed')
     for (const name of ['Sample hook on', 'MyOwnMod.asi on']) {
       expect(screen.getByRole('switch', { name })).toHaveAttribute('aria-checked', 'false')
     }
+    await go('Profiles')
     await user.click(screen.getByRole('button', { name: 'Rename' }))
     const field = screen.getByRole('textbox', { name: 'Name of the profile' })
     expect(field).toHaveValue('Racing')
@@ -460,6 +529,7 @@ describe('what can be done with the mods that are there', () => {
 
   test('a change of profile that was cut short is put back before anything else', async () => {
     const t = await openMods()
+    await go('Profiles')
     const report = stores.mods.report!
     t.backend.commands.modsStatus = () =>
       Promise.resolve({ ...report, profiles: { active: 'Default', saved: [], pending: true } })

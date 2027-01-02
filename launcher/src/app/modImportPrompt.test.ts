@@ -33,7 +33,7 @@ async function open(answer?: ModAnswer) {
   render(App, { backend: t.backend, motionEnv: env, onready: (s: Stores) => (stores = s) })
   const user = userEvent.setup()
   await user.click(await screen.findByRole('tab', { name: 'Mods' }))
-  await screen.findByText('Sample camera')
+  await screen.findAllByText('Sample hook')
   await waitFor(() => expect(t.listeners().files).toBe(1))
   return { t, stores, user, drop: () => t.emit.files({ kind: 'drop', paths: [PATH] }) }
 }

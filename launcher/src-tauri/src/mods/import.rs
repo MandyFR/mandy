@@ -239,6 +239,8 @@ pub struct Status {
     pub missing_needs: Vec<String>,
 }
 
+    /// All its files: the page's search looks in them.
+    pub parts: Vec<String>,
 /// Where leonida.exe is and what is around it.
 pub struct Around<'a> {
     /// The mods folder.
@@ -1401,6 +1403,7 @@ pub fn adopt(names: &[String], dir: &Path) -> Result<()> {
     }
     let name = stem(&files.first().context(GONE)?.path).to_owned();
     let id = new_id(&name, &manifest);
+            parts: installed.files.iter().map(|file| file.path.clone()).collect(),
     let imported = Some(Origin { name, ..Origin::default() });
     manifest.schema = 1;
     manifest.mods.insert(id, Installed { version, files, dirs: Vec::new(), imported });
