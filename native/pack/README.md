@@ -302,6 +302,15 @@ lights reach glass and other see-through things. The outline of a light was plac
 tiles, so the two were apart by up to a tile toward the right and lower edge: at 1704 by 960 (2560 by 1440 with DLSS Quality) by three quarters of one
 in width. A light missing from a tile it reaches is a dark triangle there. The edges go by the true size now (`by_hash/code.rs`, "Light grid").
 
+**The simulated water at other settings than high (version 8).** The water near the player is a square of 64 metres with 128, 256, 512 or 1024 cells a side,
+by its setting from low to ultra. The maps everything else reads have 512 texels at each of them. Three programs took a cell's side for a texel's, as it is
+at high and on the console: the two that make the maps had the water rise and fall at a quarter of its speed at low, at half of it at medium and twice as
+fast at ultra, and the one that looks up the height at a place read it at a quarter or half of the way from the square's corner, or twice as far. They go by
+the side of a texel now (`by_hash/moved.rs`), and the square's corner stays on whole cells, as the title moves it; at high they do what they did, to the
+last bit. Measured in the game on the maps one of the two writes: by how much the water rises or falls for a given flow is 4 at low before and 16 now, and 16
+at high before and now. The other program and the height at a place have only been run in the tests, medium and ultra have not been played, and no frame
+was timed.
+
 **What a new version costs.** `make` takes the pack of the version before (`--before`), and only what has changed is converted. Version 4 of the last
 release was for NVIDIA's cards alone; the next one (5 there, 4 elsewhere) changes some sixty programs for everybody.
 
