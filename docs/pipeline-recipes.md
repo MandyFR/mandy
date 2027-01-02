@@ -47,7 +47,9 @@ end, one at a time, and is never counted as a pipeline this PC has none of. A PC
 ends the making for that start. That is no failure of the list either, and the next start goes on; it helps to close
 other programs before it. But three such starts in a row, each of which made less than a hundredth of what was left, are enough: the game then begins
 without the list and makes what it needs while playing, until half as much memory again is free as those starts had at
-the most, or a week has passed since the last of them (`no-gain <id> <MiB> <day>` in `recipes-done.txt`). Where all is made and only the last step finds no memory, that
+the most, or a week has passed since the last of them (`no-gain <id> <MiB> <day>` in `recipes-done.txt`). It is the same
+behind a list that is made, for what the game met since and for a pipeline that crashed once (`warm-bad.txt`): want of memory never gives those up.
+Two failures of another kind there leave what is left alone until the game meets another pipeline, and the one that crashed for a week at the most. Where all is made and only the last step finds no memory, that
 step is given up for this translation after the second time, as when it fails: each process keeps what it made itself.
 When the driver finishes no pipeline at all for 20 minutes (one alone is taken
 for hung after three), the making ends too, and that is a failure unless a tenth was made. (The last step, which goes

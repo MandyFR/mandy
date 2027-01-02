@@ -80,6 +80,14 @@ function shadersEndNotice(end: ShadersEnd, why?: string | null): StoreNotice {
         body: why ? `${unmadeWhy(why)} ${t('setup.shaders.end.gave_up_body')}` : t('setup.shaders.end.gave_up_body'),
         key,
       }
+    // The next start does not try it again, but a later one does.
+    case 'rests':
+      return {
+        tone: 'warn',
+        title: t('setup.shaders.end.failed'),
+        body: why ? `${unmadeWhy(why)} ${t('setup.shaders.end.rests_body')}` : t('setup.shaders.end.rests_body'),
+        key,
+      }
     case 'stopped':
       return { tone: 'info', title: t('setup.shaders.end.stopped'), body: t('setup.shaders.end.stopped_body'), key }
     case 'gave_up':

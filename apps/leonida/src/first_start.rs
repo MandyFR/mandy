@@ -47,10 +47,11 @@ const WENT_ON: &str = "went-on";
 /// not count, and the next start makes one more attempt.
 const NO_MEMORY: &str = "no-memory";
 /// The word of one that ended so and made next to nothing ([`Short::gained`]), with how much memory was free as it began (MiB) and the day. After so many in a
-/// row the game starts without the list ([`Due::Dry`]): a PC that never has the memory would wait at every start, for nothing.
+/// row the game starts without the list ([`Due::Dry`]), or without what is left behind a made one: a PC that never has the memory would wait at every start, for nothing.
 const NO_GAIN: &str = "no-gain";
 const DRY: usize = 3;
-/// But so many days behind the last one it is tried again whatever is free, so that no PC is shut out for good.
+/// But so many days behind the last one it is tried again whatever is free, so that no PC is shut out for good. Nor is a pipeline that crashed once, where two
+/// attempts behind a made list failed ([`suspects_given_up`]): the card may have been lost at both, which says nothing of it.
 const ANOTHER_DAY: u64 = 7;
 /// Failed attempts for one list after which the game starts without it.
 const TRIES: usize = 2;
@@ -75,33 +76,60 @@ enum Due {
 /// start without the list (it did: two closes on a 4070, 2026-12-09). Nor does one that did a good part of it
 /// ([`WENT_ON`]), nor one the PC had no memory for ([`NO_MEMORY`]); but [`DRY`] of those in a row that made next to nothing are enough for a while.
 fn due(note: &str, id: &str) -> Due {
-    let (mut tried, mut dry, mut had, mut day) = (0, 0, 0, 0);
+    match tally(note, id) {
+        Tally { made: true, .. } => Due::Done,
+        Tally { failed: TRIES.., .. } => Due::GaveUp,
+        Tally { dry: DRY.., had, day, .. } => Due::Dry(had, day),
+        _ => Due::Make,
+    }
+}
+
+/// How the attempts at one list ended, by the note's text ([`tally`]).
+#[derive(Debug, Default, PartialEq)]
+struct Tally {
+    /// It is made. What is counted below is then of what was left since.
+    made: bool,
+    /// So many failed since one went on, or since it was noted that what is left is not tried again (`seen`).
+    failed: usize,
+    /// The last so many found no memory and made next to nothing, with the most that was free (MiB) and the day of the last.
+    dry: usize,
+    had: u64,
+    day: u64,
+}
+
+fn tally(note: &str, id: &str) -> Tally {
+    let mut all = Tally::default();
     for line in note.lines() {
-        match line.split_once(' ') {
-            Some(("done", x)) if x.trim() == id => return Due::Done,
-            Some((FAILED, x)) if x.trim() == id => tried += 1,
-            Some((WENT_ON, x)) if x.trim() == id => (tried, dry, had) = (0, 0, 0),
-            Some((NO_MEMORY, x)) if x.trim() == id => (dry, had) = (0, 0),
-            Some((NO_GAIN, x)) => {
-                if let Some(of) = x.strip_prefix(id).and_then(|x| x.strip_prefix(' ')) {
-                    let mut numbers = of.split_whitespace().map(|n| n.parse().unwrap_or(0));
-                    (dry, had, day) = (dry + 1, had.max(numbers.next().unwrap_or(0)), numbers.next().unwrap_or(0));
-                }
+        let Some((word, of)) = line.split_once(' ') else { continue };
+        let mut of = of.split_whitespace();
+        if of.next() != Some(id) {
+            continue;
+        }
+        match word {
+            "done" => all = Tally { made: true, ..Tally::default() },
+            WENT_ON => all = Tally { made: all.made, ..Tally::default() },
+            "seen" => all.failed = 0,
+            FAILED => (all.failed, all.dry, all.had) = (all.failed + 1, 0, 0),
+            NO_MEMORY => (all.dry, all.had) = (0, 0),
+            NO_GAIN => {
+                let mut numbers = of.map(|n| n.parse().unwrap_or(0));
+                (all.dry, all.had, all.day) = (all.dry + 1, all.had.max(numbers.next().unwrap_or(0)), numbers.next().unwrap_or(0));
             }
             _ => {}
         }
     }
-    match (tried >= TRIES, dry >= DRY) {
-        (true, _) => Due::GaveUp,
-        (false, true) => Due::Dry(had, day),
-        (false, false) => Due::Make,
-    }
+    all
 }
 
 /// Whether the list is tried again on a PC with `now` bytes free, where it had `had` MiB at the most when nothing came of it, the last time on that `day`: with
-/// half as much again, or [`ANOTHER_DAY`] whatever is free. (It may have had more once than it ever has again. And the clock may have been put back.)
+/// half as much again, or [`ANOTHER_DAY`] whatever is free. (It may have had more once than it ever has again.)
 fn is_worth_another((had, day): (u64, u64), now: Option<u64>, today: u64) -> bool {
-    today < day || today - day >= ANOTHER_DAY || now.is_some_and(|now| now >> 20 > had && (now >> 20) * 2 >= had * 3)
+    is_another_day(day, today) || now.is_some_and(|now| now >> 20 > had && (now >> 20) * 2 >= had * 3)
+}
+
+/// Whether `day` is long enough ago ([`ANOTHER_DAY`]), or the clock was put back.
+fn is_another_day(day: u64, today: u64) -> bool {
+    today < day || today - day >= ANOTHER_DAY
 }
 
 /// The suspects of `warm-bad.txt` ([`suspects_due`]) as one word, if there are any, for the note of a start that gave them up: others are another word.
@@ -111,10 +139,11 @@ fn suspects_word(pipelines: &Path, fingerprint: &str) -> Option<String> {
     (!suspects.is_empty()).then(|| blake3::hash(suspects.join(" ").as_bytes()).to_hex()[..16].to_owned())
 }
 
-/// The suspects given up by the last start that noted what it had seen of the list `id` ([`suspects_word`]).
-fn suspects_given_up<'a>(note: &'a str, id: &str) -> Option<&'a str> {
+/// The suspects given up by the last start that noted what it had seen of the list `id` ([`suspects_word`]), and on which day.
+fn suspects_given_up<'a>(note: &'a str, id: &str) -> Option<(&'a str, u64)> {
     let of = |line: &'a str| line.strip_prefix("seen ")?.strip_prefix(id)?.strip_prefix(' ');
-    note.lines().filter_map(of).next_back()?.split_whitespace().nth(2)
+    let mut words = note.lines().filter_map(of).next_back()?.split_whitespace().skip(2);
+    Some((words.next()?, words.next().and_then(|day| day.parse().ok()).unwrap_or(0)))
 }
 
 /// The shipped list: beside the exe, or in the source tree's `d3d12` folder a built exe sits two folders below
@@ -526,6 +555,7 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
         std::fs::read_to_string(&path).unwrap_or_default()
     };
     let (free, today) = (steps.memory_left(), steps.today());
+    let so_far = tally(&text, &id);
     let due = match due_now(&text, &id, || !blobs || steps.kept(&pipelines, &identity)) {
         Due::Dry(had, day) if is_worth_another((had, day), free, today) => Due::Make,
         due => due,
@@ -534,8 +564,8 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
     // Leonida (this base): and pipelines that ended a precompile's process once ([`suspects_due`]), which the game keeps
     // out until a precompile makes them again; counted with those met, as pipelines the game met not made yet.
     let met = if due == Due::Done {
-        // (Not those it was said of that they are not tried again, until there are others.)
-        let given_up = suspects_given_up(&text, &id);
+        // (Not those it was said of that they are not tried again, until there are others or it is long enough ago.)
+        let given_up = suspects_given_up(&text, &id).filter(|(_, day)| !is_another_day(*day, today)).map(|(word, _)| word);
         let suspects = suspects_due(&pipelines, &identity).filter(|_| given_up.is_none() || given_up != suspects_word(&pipelines, &identity).as_deref());
         match (met_due(&pipelines, &text, &id, &identity), suspects) {
             (None, None) => None,
@@ -543,6 +573,11 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
         }
     } else {
         None
+    };
+    // What is left behind a made list waits for the memory as a list does.
+    let due = match due {
+        Due::Done if met.is_some() && so_far.dry >= DRY && !is_worth_another((so_far.had, so_far.day), free, today) => Due::Dry(so_far.had, so_far.day),
+        due => due,
     };
     match (due, met) {
         (Due::Done, None) => {
@@ -561,6 +596,10 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
             return;
         }
         (Due::Dry(..), _) => {
+            if so_far.made {
+                // (As with nothing to make: the pipelines of the list are there.)
+                steps.present(&pipelines);
+            }
             note_unprepared(&pipelines, None);
             say!("The pipeline list's precompile could not be set up (the PC had no memory for it at the last {DRY} starts, so close other programs before the next one); the game starts without it.");
             return;
@@ -596,6 +635,10 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
         steps.before(&pipelines, &id);
     }
     let made = steps.make(from);
+    // Where there was no memory for a suspect alone, a list that was to be made is made, as with one that crashed in it. Behind a made one that counts like any
+    // other start without memory: each would try it again, and each would be noted as gone well.
+    let only_suspects = |e: &anyhow::Error| e.downcast_ref().is_some_and(|short: &Short| short.suspects);
+    let made = made.or_else(|e| if due == Due::Make && only_suspects(&e) { Ok(()) } else { Err(e) });
     let whole = made.is_ok() && !crate::warm::was_interrupted();
     let no_room = made.as_ref().err().and_then(|e| room::of(e, &pipelines));
     let had_room = no_room.is_none();
@@ -613,12 +656,12 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
     // But what it left undone is asked for again: the player is told that the next start tries it. Behind a list that is
     // made nobody else counts how often that failed.
     let text = std::fs::read_to_string(&path).unwrap_or_default();
-    // ([`failed_said`] said it.)
-    let enough = due == Due::Done && failed_since(&text, &id) >= TRIES;
-    if had_room && (whole || enough) && !crate::warm::was_interrupted() && crate::warm::was_planned() {
+    // ([`failed_said`] said it, wherever they failed.)
+    let enough = due == Due::Done && tally(&text, &id).failed >= TRIES;
+    if had_room && (whole && crate::warm::was_planned() || enough) && !crate::warm::was_interrupted() {
         let (book, learned) = met_sizes(&pipelines);
         // (Those given up in words are given up in fact: a suspect would make each start due again.)
-        let given_up = suspects_word(&pipelines, &identity).filter(|_| !whole).map_or(String::new(), |word| format!(" {word}"));
+        let given_up = suspects_word(&pipelines, &identity).filter(|_| !whole).map_or(String::new(), |word| format!(" {word} {today}"));
         note(&path, &format!("seen {id} {book} {learned}{given_up}"));
     }
 }
@@ -721,17 +764,6 @@ fn seen_noted(note: &str, id: &str) -> Option<(u64, u64)> {
         .next_back()
 }
 
-/// How many attempts at the list `id` failed since the last one that ended well, went on ([`WENT_ON`]) or was not to be
-/// tried again (`seen`).
-fn failed_since(note: &str, id: &str) -> usize {
-    let of = |line: &str| line.split_once(' ').filter(|(_, of)| of.split_whitespace().next() == Some(id)).map(|(word, _)| word.to_owned());
-    note.lines().filter_map(of).fold(0, |failed, word| match word.as_str() {
-        FAILED | NO_GAIN => failed + 1,
-        "done" | "seen" | WENT_ON => 0,
-        _ => failed,
-    })
-}
-
 /// Leonida (this base): the key of each record of a book's or learned list's bytes that begins at or after byte
 /// `from` (Mandy's format, as `known::keys` reads it: a `u32` length, then the record, which begins with its 16-byte
 /// key), in hex; a cut last record is left out.
@@ -751,15 +783,14 @@ fn keys_from(bytes: &[u8], from: u64) -> Vec<String> {
 }
 
 /// What is said of an attempt at the list `id` that ended so (`why`), once `note` has its `word`. The launcher takes the reason from between the
-/// parentheses (`launcher/src-tauri/src/process.rs`, `unmade_why`).
+/// parentheses, and by "for now" and "for that was the second time" it knows that the next start does not try it again (`launcher/src-tauri/src/process.rs`,
+/// `unmade_why`, `unmade`).
 fn failed_said(why: &str, word: &str, note: &str, id: &str) -> String {
-    let next = match (word, due(note, id)) {
+    let next = match (word, tally(note, id)) {
         (NO_MEMORY | WENT_ON, _) => "goes on from there",
-        (_, Due::GaveUp) => "begins the game without it, for that was the second time",
-        (_, Due::Dry(..)) => "begins the game without it, unless clearly more memory is free by then",
-        (_, Due::Done) if failed_since(note, id) >= TRIES => {
-            "does not try it again, for that was the second time: what is left is made while playing"
-        }
+        (_, Tally { failed: TRIES.., made: false, .. }) => "begins the game without it, for that was the second time",
+        (_, Tally { failed: TRIES.., .. }) => "does not try it again for now, for that was the second time: it waits until the game meets another pipeline or a week has passed",
+        (_, Tally { dry: DRY.., .. }) => "begins the game without it for now, until clearly more memory is free or a week has passed",
         _ => "tries again",
     };
     format!("The pipeline list's precompile failed ({why}); the next start {next}.")
@@ -782,6 +813,12 @@ fn note_end(path: &Path, id: &str, (free, today): (Option<u64>, u64), made: anyh
         }
         (None, _) => say!("The pipeline list's precompile was stopped: the next start goes on."),
     }
+}
+
+/// A whole first start, its steps done by `steps`: for a test over a card that is not there (`warm/false_card.rs`).
+#[cfg(test)]
+pub(crate) fn whole(game: &Path, list: &Path, steps: &mut impl Steps) {
+    ensure_with(game, list, steps);
 }
 
 /// What the next start does with the list once an attempt that ended with `made` is noted in the file `path`: for a test of whole precompiles
@@ -1102,7 +1139,11 @@ mod tests {
         assert_eq!(after("no-gain a 3000;no-gain a 2000;no-gain a 2500;done a"), Due::Done);
         assert_eq!(due(&format!("{NO_MEMORY} a\n").repeat(9), "a"), Due::Make);
         assert_eq!(due(&format!("not-made a\n{NO_MEMORY} a\nnot-made a\n"), "a"), Due::GaveUp, "that one says nothing of the driver");
-        assert_eq!(failed_since(&format!("done a\n{NO_MEMORY} a\nnot-made a\n{NO_MEMORY} a\n"), "a"), 1);
+        assert_eq!(after("no-gain a 3000;no-gain a 2000;not-made a;no-gain a 2500"), Due::Make, "one of them failed for something else");
+        // Behind a made list they count in the same way, and never as failures. That what is left is not tried again (`seen`) does not count them anew.
+        let of = |note: &str| tally(&note.replace(';', "\n"), "a");
+        assert_eq!(of(&format!("done a;{NO_MEMORY} a;not-made a;{NO_MEMORY} a")), Tally { made: true, failed: 1, ..Tally::default() });
+        assert_eq!(of("no-gain a 9000 1;done a;no-gain a 3000 2;seen a 1 2;no-gain a 2000 3;no-gain b 1 4"), Tally { made: true, dry: 2, had: 3000, day: 3, ..Tally::default() });
     }
 
     /// The player reads what the next start does, and what helps: that is not the driver where there was no memory. The launcher finds the reason in each.
@@ -1113,12 +1154,13 @@ mod tests {
             (FAILED, "not-made a\n", "tries again"),
             (FAILED, "not-made a\nnot-made a\n", "begins the game without it"),
             (FAILED, "done a\nseen a 1 2\nnot-made a\n", "tries again"),
-            (FAILED, "done a\nseen a 1 2\nnot-made a\nnot-made a\n", "does not try it again"),
+            (FAILED, "done a\nseen a 1 2\nnot-made a\nnot-made a\n", "does not try it again for now, for that was the second time: it waits until the game meets another pipeline"),
             (WENT_ON, "not-made a\nwent-on a\n", "goes on from there"),
             (NO_MEMORY, "not-made a\nno-memory a\n", "goes on from there"),
             (NO_GAIN, "no-gain a 1\nno-gain a 1\n", "tries again"),
-            (NO_GAIN, "no-gain a 1\nno-gain a 1\nno-gain a 1\n", "begins the game without it, unless"),
-            (NO_GAIN, "done a\nseen a 1 2\nno-gain a 1\nno-gain a 1\n", "does not try it again"),
+            (NO_GAIN, "no-gain a 1\nno-gain a 1\nno-gain a 1\n", "begins the game without it for now, until clearly more memory is free or a week has passed"),
+            (NO_GAIN, "done a\nseen a 1 2\nno-gain a 1\nno-gain a 1\n", "tries again"),
+            (NO_GAIN, "done a\nseen a 1 2\nno-gain a 1\nno-gain a 1\nno-gain a 1\n", "begins the game without it for now, until"),
         ] {
             let said = said(word, note);
             assert!(said.starts_with("The pipeline list's precompile failed (why (so)); the next start ") && said.contains(has), "{word} {note}: {said}");
@@ -1826,15 +1868,44 @@ mod tests {
         assert_eq!(made, "mmm-m");
         assert_eq!(note, "started L;done L;seen L 0 0;started L;not-made L;started L;not-made L;seen L 22 0;started L;done L;seen L 22 22");
         // What an attempt leaves behind counts from the last one that went well, or went on.
-        let count = |note: &str| failed_since(&note.replace(';', "\n"), "a");
+        let count = |note: &str| tally(&note.replace(';', "\n"), "a").failed;
         assert_eq!(["", "not-made a;not-made a", "not-made a;done a;not-made a;not-made b", "not-made a;seen a 1 2", "not-made a;went-on a;not-made a"].map(count), [0, 2, 1, 0, 1]);
-        // Where the PC was short of memory and nothing came of it, that counts alike.
+        // Where the PC was short of memory and nothing came of it, that says nothing of what was left: it is not given up, and the next start, with memory, makes it.
         let root = sides_root("left-short");
         let said = side(&root, "left-short", "left-short", &[]);
         let _ = std::fs::remove_dir_all(&root);
         let (made, note) = said.split_once('#').unwrap();
-        assert_eq!(made, "mmm-m");
-        assert_eq!(note, "started L;done L;seen L 0 0;started L;no-gain L 0 0;started L;no-gain L 0 0;seen L 22 0;started L;done L;seen L 22 22");
+        assert_eq!(made, "mmmmm");
+        assert_eq!(note, "started L;done L;seen L 0 0;started L;no-gain L 0 0;started L;no-gain L 0 0;started L;done L;seen L 22 0;started L;done L;seen L 22 22");
+    }
+
+    /// Whatever an attempt comes to, in whatever state the list is: three ends one behind the other, the last of them again and again. No PC waits at every start for
+    /// what never comes; what a start says of the next one is what that one does; no list counts as made that is not, and what is made is the driver's before the game; and a week later, with nothing wrong any more, no
+    /// pipeline that crashed once is still kept out, but where the list itself was given up. One row of eleven, and all with `FIRST_START_TEST_WHOLE_TABLE=1`.
+    #[test]
+    fn every_end_in_every_state_comes_to_rest_and_keeps_nothing_out_for_good() {
+        let part = |part: usize| {
+            let root = sides_root(&format!("table-{part}"));
+            // (The list of the pipelines the game draws with is not written for each of its starts.)
+            let said = side(&root, "table", "table", &[("LEONIDA_DRAWN_FIRST", "0"), ("FIRST_START_TEST_TABLE_PART", &part.to_string())]);
+            let _ = std::fs::remove_dir_all(&root);
+            said
+        };
+        let said: Vec<String> = std::thread::scope(|s| {
+            let parts: Vec<_> = (0..TABLE_PARTS).map(|n| s.spawn(move || part(n))).collect();
+            parts.into_iter().map(|of| of.join().unwrap()).collect()
+        });
+        assert!(said.iter().all(|said| said.ends_with(" rows, 0 wrong")), "{said:#?}");
+    }
+
+    /// So it is where both failed before they had chosen what to make (the translation failed, say). It was said that it is not tried again, and each start tried it.
+    #[test]
+    fn what_failed_before_its_plan_behind_a_made_list_is_tried_twice_as_well() {
+        let root = sides_root("left-unplanned");
+        let said = side(&root, "left-unplanned", "left-unplanned", &[]);
+        let _ = std::fs::remove_dir_all(&root);
+        let (made, note) = said.split_once('#').unwrap();
+        assert_eq!(made, "mmm-m", "{note}");
     }
 
     /// One that crashed once is asked for in the same way, and no longer than it is said: twice, and again with the next one the game meets. (It was said that it
@@ -2458,10 +2529,14 @@ mod tests {
             println!("{what} {made}#{}", note.lines().collect::<Vec<_>>().join(";"));
             return;
         }
-        if mode == "left" || mode == "left-short" || mode == "left-suspect" {
+        if mode == "table" {
+            println!("{what} {}", table(&root.join("title").join("title.exe"), &root.join("list.bin")));
+            return;
+        }
+        if ["left", "left-short", "left-suspect", "left-unplanned"].contains(&mode.as_str()) {
             // `ensure` for one id: the list is made; the game meets a pipeline, and the card is lost over it at two starts; a start with nothing new; the game
             // meets another, and both are made. What each start did, and the note.
-            struct Left(bool, bool, leonida_gpu::pipeline::unanswered::NoAnswer);
+            struct Left(bool, bool, Option<leonida_gpu::pipeline::unanswered::NoAnswer>);
             impl Steps for Left {
                 fn identity(&mut self, _pipelines: &Path) -> anyhow::Result<String> {
                     Ok("B1".to_owned())
@@ -2477,8 +2552,9 @@ mod tests {
                 }
                 fn make(&mut self, _from: PathBuf) -> anyhow::Result<()> {
                     self.1 = true;
+                    let why = self.2;
+                    anyhow::ensure!(!self.0 || why.is_some(), "the translation failed");
                     crate::warm::note_planned(true);
-                    let why = Some(self.2);
                     if self.0 { Err(crate::warm::Short { unmade: 1, planned: 1, why, ..Default::default() }.into()) } else { Ok(()) }
                 }
             }
@@ -2498,7 +2574,8 @@ mod tests {
                     _ => {}
                 }
                 use leonida_gpu::pipeline::unanswered::NoAnswer::{CardLost, NoMemory};
-                let mut steps = Left(matches!(start, 1 | 2), false, if mode == "left-short" { NoMemory } else { CardLost });
+                let why = [("left-short", Some(NoMemory)), ("left-unplanned", None)].into_iter().find(|(of, _)| *of == mode).map_or(Some(CardLost), |(_, why)| why);
+                let mut steps = Left(matches!(start, 1 | 2), false, why);
                 ensure_with(&game, &list, &mut steps);
                 made.push(if steps.1 { 'm' } else { '-' });
             }
@@ -2737,6 +2814,211 @@ mod tests {
             ),
             _ => panic!("{what}"),
         }
+    }
+
+    /// What an attempt comes to, for [`table`].
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum End {
+        Well,
+        /// All is made but the pipeline that crashed once, for which there was no memory.
+        NoneForTheSuspect,
+        /// No memory, and none was made, or one in twenty.
+        NoGain,
+        NoMemory,
+        /// The card was lost behind half of it, or at once.
+        WentOn,
+        CardLost,
+        NotKept,
+        /// It failed before it had chosen what to make.
+        NoPlan,
+        DriveFull,
+        Stopped,
+    }
+
+    /// One attempt that comes to `end` on such a day.
+    struct Attempt {
+        end: End,
+        day: u64,
+        began: bool,
+        /// What is made was given to the driver before the title ([`Steps::present`]).
+        presented: bool,
+    }
+
+    /// The pipeline the game met, and the one that crashed once.
+    const MET: [u8; 1] = [0xab];
+    const SUSPECT: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+    const IDENTITY: &str = "00000000000000b1";
+
+    impl Steps for Attempt {
+        fn identity(&mut self, _pipelines: &Path) -> anyhow::Result<String> {
+            Ok(IDENTITY.to_owned())
+        }
+        fn naming(&mut self) -> String {
+            "N1".to_owned()
+        }
+        fn blobs_folder(&mut self) -> bool {
+            true
+        }
+        fn kept(&mut self, pipelines: &Path, _identity: &str) -> bool {
+            pipelines.join("kept").exists()
+        }
+        fn memory_left(&mut self) -> Option<u64> {
+            Some(8 << 30)
+        }
+        fn today(&mut self) -> u64 {
+            self.day
+        }
+        fn present(&mut self, _pipelines: &Path) {
+            self.presented = true;
+        }
+        fn make(&mut self, _from: PathBuf) -> anyhow::Result<()> {
+            use leonida_gpu::pipeline::unanswered::NoAnswer::{CardLost, NoMemory};
+            self.began = true;
+            crate::warm::note_interrupted(false);
+            anyhow::ensure!(self.end != End::NoPlan, "the translation failed");
+            crate::warm::note_planned(true);
+            let pipelines = crate::warm::folder()?;
+            if !matches!(self.end, End::NoGain | End::CardLost | End::NotKept) {
+                std::fs::write(pipelines.join("kept"), "")?;
+            }
+            let bad = pipelines.join(leonida_hle::known_pipelines::BAD_FILE);
+            if matches!(self.end, End::Well | End::NoneForTheSuspect) {
+                let met: String = MET.map(|key| format!("{key:02x}").repeat(16)).concat();
+                std::fs::write(pipelines.join("warm-done.txt"), format!("{} {met}\n", crate::warm::driver_mark(IDENTITY)))?;
+            }
+            let short = |made, why| Short { unmade: 100 - made, planned: 100, made, why: Some(why), ..Short::default() };
+            Err(match self.end {
+                End::NoneForTheSuspect if bad.exists() => Short { unmade: 1, planned: 1, suspects: true, ..short(0, NoMemory) },
+                End::NoGain => short(0, NoMemory),
+                End::NoMemory => short(5, NoMemory),
+                End::WentOn => short(50, CardLost),
+                End::CardLost => short(0, CardLost),
+                End::NotKept => Short { unkept: 3, planned: 100, made: 100, ..Short::default() },
+                End::DriveFull => return Err(NoRoom { drive: "Q:".to_owned(), missing: 3 << 30 }.into()),
+                End::Stopped => {
+                    crate::warm::note_interrupted(true);
+                    return Ok(());
+                }
+                End::Well | End::NoneForTheSuspect | End::NoPlan => {
+                    let _ = std::fs::remove_file(bad);
+                    return Ok(());
+                }
+            }
+            .into())
+        }
+    }
+
+    /// So many processes share the rows of [`table`].
+    const TABLE_PARTS: usize = 4;
+
+    /// Every row of three ends in every state that is this process's, by `ensure`: how many there are, and what was wrong.
+    fn table(game: &Path, list: &Path) -> String {
+        use End::*;
+        let ends = [Well, NoneForTheSuspect, NoGain, NoMemory, WentOn, CardLost, NotKept, NoPlan, DriveFull, Stopped];
+        // (Made before or not, what was made still there, met another, one crashed once.)
+        let states = [
+            ("new", false, false, false, false),
+            ("new, one crashed", false, false, false, true),
+            ("met", true, true, true, false),
+            ("crashed", true, true, false, true),
+            ("met and crashed", true, true, true, true),
+        ];
+        let path = note_path(game).unwrap();
+        let pipelines = path.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&pipelines).unwrap();
+        let id = format!("{}-{IDENTITY}-N1", list_id(list).unwrap());
+        let read = || std::fs::read_to_string(&path).unwrap_or_default();
+        let row = |(_, made, there, met, crashed): (&str, bool, bool, bool, bool), row: [End; 3]| -> Result<(), String> {
+            for file in [MARK, BOOK, LEARNED, "warm-done.txt", "kept", leonida_hle::known_pipelines::BAD_FILE] {
+                let _ = std::fs::remove_file(pipelines.join(file));
+            }
+            if made {
+                std::fs::write(&path, format!("started {id}\ndone {id}\nseen {id} 0 0\n")).unwrap();
+            }
+            if there {
+                std::fs::write(pipelines.join("kept"), "").unwrap();
+            }
+            if met {
+                meet(&pipelines, BOOK, &MET);
+            }
+            if crashed {
+                std::fs::write(pipelines.join(leonida_hle::known_pipelines::BAD_FILE), format!("{SUSPECT} fp={IDENTITY} exit code: 0xc0000005\n")).unwrap();
+            }
+            let start = |end, day| {
+                let mut attempt = Attempt { end, day, began: false, presented: false };
+                ensure_with(game, list, &mut attempt);
+                (attempt.began, attempt.presented)
+            };
+            let (mut began, mut is_made, mut says) = (String::new(), made && there, None::<bool>);
+            for nth in 0..10 {
+                let end = row[began.matches('m').count().min(2)];
+                let (begins, presented) = start(end, 0);
+                if says.is_some_and(|says| says != begins) {
+                    return Err(format!("start {nth} does not do what was said, {began}"));
+                }
+                began.push(if begins { 'm' } else { '-' });
+                if began.ends_with("--") {
+                    // (Nothing changes any more.)
+                    break;
+                }
+                if !begins && is_made && !presented {
+                    return Err(format!("start {nth}: the driver does not get what is made, {began}"));
+                }
+                is_made |= begins && matches!(end, Well | NoneForTheSuspect);
+                if tally(&read(), &id).made != is_made {
+                    return Err(format!("start {nth}: noted as made: {}, {began}", !is_made));
+                }
+                // (As it is said before `seen` is noted.)
+                let note = read();
+                let mut lines: Vec<&str> = note.lines().collect();
+                if lines.last().is_some_and(|line| line.starts_with("seen ")) {
+                    lines.pop();
+                }
+                let goes_on = |said: String| ["tries again.", "goes on from there."].iter().any(|then| said.ends_with(then));
+                says = match lines.last().and_then(|line| line.split(' ').next()).unwrap_or_default() {
+                    // (Nothing changes before the next one.)
+                    _ if !begins => Some(false),
+                    "started" => Some(true),
+                    "done" => None,
+                    word => Some(goes_on(failed_said("", word, &lines.join("
+"), &id))),
+                };
+            }
+            if !matches!(row[2], NoMemory | WentOn | DriveFull | Stopped) && !began.ends_with("--") {
+                return Err(format!("it does not come to rest, {began}"));
+            }
+            // A week later all goes well.
+            let later: String = (0..3).map(|_| if start(Well, 7).0 { 'm' } else { '-' }).collect();
+            let given_up = due(&read(), &id) == Due::GaveUp;
+            if !given_up && (due(&read(), &id) != Due::Done || suspects_due(&pipelines, IDENTITY).is_some()) {
+                return Err(format!("something is left for good, {began} and then {later}"));
+            }
+            if !given_up && later.ends_with('m') {
+                return Err(format!("made, and begun again, {began} and then {later}"));
+            }
+            Ok(())
+        };
+        let every = if std::env::var("FIRST_START_TEST_WHOLE_TABLE").as_deref() == Ok("1") { 1 } else { 11 };
+        let part: usize = std::env::var("FIRST_START_TEST_TABLE_PART").unwrap().parse().unwrap();
+        let (mut nth, mut rows, mut wrong) = (0, 0, Vec::new());
+        for state in states {
+            for first in ends {
+                for second in ends {
+                    for third in ends {
+                        nth += 1;
+                        if nth % every != 0 || nth / every % TABLE_PARTS != part {
+                            continue;
+                        }
+                        rows += 1;
+                        if let Err(why) = row(state, [first, second, third]) {
+                            wrong.push(format!("{}: {first:?}, {second:?}, {third:?}: {why}", state.0));
+                        }
+                    }
+                }
+            }
+        }
+        let some: String = wrong.iter().take(20).map(|wrong| format!(" | {wrong}")).collect();
+        format!("{rows} rows, {} wrong{some}", wrong.len())
     }
 
     /// The settings the translation takes in, as the translation's build hashes them (`leonida_shader::SWITCHES`, each

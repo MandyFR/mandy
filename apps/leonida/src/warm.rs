@@ -666,7 +666,7 @@ pub fn run(
     // Leonida (this base): the marks below are not trusted without blobs in this device's blobs folder (the folder
     // deleted): every pipeline is looked at again. A precompile interrupted before its store keeps them: the next
     // makes only what is left, and marks only that. With no blobs folder at all they are trusted, as Mandy's.
-    let again = again_now(again, leonida_gpu::pipeline::precompile::blobs_kept());
+    let again = again_now(again, blobs_kept());
     keep_children_log(&dir);
     note_interrupted(false);
     note_planned(false);
@@ -805,7 +805,7 @@ pub fn run(
     let blob_bytes = crate::room::pipeline_bytes();
     let files = match &names {
         // Gone over again as asked (`--again`): their files are there.
-        _ if again && leonida_gpu::pipeline::precompile::blobs_kept() == Some(true) => 0,
+        _ if again && blobs_kept() == Some(true) => 0,
         names if names.is_empty() => all.len(),
         names => all.iter().filter(|&n| names.contains_key(n)).count(),
     };
@@ -1025,7 +1025,7 @@ pub fn run(
         }
     }
     let aside = std::mem::take(&mut *lock(&aside));
-    let to_the_game = AtomicUsize::new(0);
+    let (to_the_game, suspects_left) = (AtomicUsize::new(0), AtomicUsize::new(0));
     if !aside.is_empty() && !interrupted.load(Ordering::Relaxed) && !over() {
         say!("{} pipelines were being made as the card was lost or the memory gone: each again now, with nothing else at work", aside.len());
         let good = lock(&made_last).or_else(|| {
@@ -1041,8 +1041,10 @@ pub fn run(
             ended
         };
         let blame = |n: usize, why: &str| {
-            let is_left = NoAnswer::ended(why) == Some(NoAnswer::NoMemory) && !suspect.contains(keys[n].as_str());
-            to_the_game.fetch_add(usize::from(is_left), Ordering::Relaxed);
+            if NoAnswer::ended(why) == Some(NoAnswer::NoMemory) {
+                let of = if strikes_now.keeps_out(n, &keys[n]) { &suspects_left } else { &to_the_game };
+                of.fetch_add(1, Ordering::Relaxed);
+            }
             blame(n, why);
         };
         let given_up = || lock(&fallen.todo).pop();
@@ -1086,9 +1088,12 @@ pub fn run(
     // Still to be made as translated: their lines stay, and the store, which would make them, does not get them.
     struck.extend(lock(&fallen.of).iter().filter(|(_, of)| !of.made).map(|(&n, _)| n));
     drop(bad_out);
-    let to_the_game = to_the_game.into_inner();
+    let (to_the_game, suspects_left) = (to_the_game.into_inner(), suspects_left.into_inner());
     if to_the_game > 0 {
         say!("for {to_the_game} pipelines there was no memory even with nothing else at work: the game makes them while it plays, and may stutter there");
+    }
+    if suspects_left > 0 {
+        say!("for {suspects_left} pipelines that ended a process before there was no memory even with nothing else at work: the game goes without them until a precompile has made them");
     }
     let made_now = std::fs::read_to_string(&done_file).unwrap_or_default();
     let made_now: HashSet<&str> = made_now
@@ -1112,7 +1117,7 @@ pub fn run(
         return Ok(());
     }
     // (The marks of what was made count at the next start only beside this device's blobs, [`again_now`].)
-    let kept = leonida_gpu::pipeline::precompile::blobs_kept() != Some(false);
+    let kept = blobs_kept() != Some(false);
     let short = |short: Short, why| Short {
         planned: all.len() - refused,
         made: if kept { times.len() - refused } else { 0 },
@@ -1157,6 +1162,8 @@ pub fn run(
     driver_blobs(&dir, limit, preparation);
     // Leonida (this base): pipelines left unmade or not kept: the first start notes a failure ([`ended`]).
     ended(unmade, unkept).map_err(|left| short(left, left_for))?;
+    // And a suspect there was no memory for: the next start would make it again, and each one after it.
+    ended(suspects_left, 0).map_err(|left| short(Short { suspects: true, ..left }, Some(NoAnswer::NoMemory)))?;
     Ok(())
 }
 
@@ -1201,7 +1208,7 @@ pub(crate) fn to_make(dir: &Path, list: &Path, fingerprint: &str) -> usize {
             .map(|r| r.key.iter().map(|b| format!("{b:02x}")).collect()),
     );
     let done = std::fs::read_to_string(dir.join("warm-done.txt")).unwrap_or_default();
-    let trusted = leonida_gpu::pipeline::precompile::blobs_kept() != Some(false);
+    let trusted = blobs_kept() != Some(false);
     let done = if trusted { marked(&done, &driver_mark(fingerprint)) } else { HashSet::new() };
     let bad = std::fs::read_to_string(dir.join(known::BAD_FILE)).unwrap_or_default();
     let bad = strikes(dir, &bad, known::bad_fp_on().then_some(fingerprint)).out;
@@ -1242,7 +1249,7 @@ pub(crate) fn foreseen(dir: &Path, fingerprint: &str, most: usize) -> ToDo {
 fn share_to_make(dir: &Path, fingerprint: &str) -> f64 {
     let listed = std::fs::read_to_string(dir.join("warm-done.txt")).unwrap_or_default();
     let by_content = marked(&listed, &driver_mark(&known::made_for(dir)));
-    if by_content.is_empty() || !by_content_on() || leonida_gpu::pipeline::precompile::blobs_kept() == Some(false) {
+    if by_content.is_empty() || !by_content_on() || blobs_kept() == Some(false) {
         return 1.0;
     }
     let done = marked(&listed, &driver_mark(fingerprint));
@@ -1287,6 +1294,8 @@ pub(crate) struct Short {
     pub(crate) why: Option<NoAnswer>,
     /// It ended because the driver finished none for too long ([`Finished`]).
     pub(crate) stood: bool,
+    /// All is done but those that ended a process before and found no memory now: they stay out of the game.
+    pub(crate) suspects: bool,
 }
 
 impl std::fmt::Display for Short {
@@ -1417,6 +1426,15 @@ fn unkept(of: usize, kept: usize, ended_well: bool, folder: bool, done_all: bool
     }
 }
 
+/// Whether this device's blobs folder holds any (`precompile::blobs_kept`), or the false card's of a test.
+fn blobs_kept() -> Option<bool> {
+    #[cfg(test)]
+    if let Some(kept) = false_card::blobs_kept() {
+        return Some(kept);
+    }
+    leonida_gpu::pipeline::precompile::blobs_kept()
+}
+
 /// Leonida (this base): whether every pipeline is looked at again: asked (`again`), or no blob is in this device's
 /// blobs folder (`blobs`: `Some(false)`, the marks are not to be trusted then).
 fn again_now(again: bool, blobs: Option<bool>) -> bool {
@@ -1495,6 +1513,11 @@ impl AsTranslated {
 }
 
 impl<W: Write> Strikes<'_, W> {
+    /// Whether the game goes without the pipeline `n` until a precompile has made it: it ended a process before, or its replacement was given up just now.
+    fn keeps_out(&self, n: usize, key: &str) -> bool {
+        self.suspects.contains(key) || lock(&self.fallen.of).get(&n).is_some_and(|of| !of.made)
+    }
+
     /// The line for the pipeline `n` that ended a process (`why`), and whether its replacements are given up for it now.
     fn line(&self, n: usize, key: &str, why: &str) -> (String, bool) {
         let mut fallen = lock(&self.fallen.of);
@@ -1556,7 +1579,7 @@ where
         if NoAnswer::ended(why) == Some(NoAnswer::NoMemory) {
             lock(answered).insert(n);
             // One that ended a process before was not made now either: its line stays, and the next precompile makes it.
-            if strikes.suspects.contains(key) {
+            if strikes.keeps_out(n, key) {
                 say!("  there was no memory for it, and it ended a process before: the next precompile makes it again");
                 lock(strikes.struck).insert(n);
                 return;
@@ -4195,6 +4218,26 @@ abc fp=00000000000000aa
         assert_eq!(struck.into_inner().unwrap(), HashSet::from([1]));
     }
 
+    /// The game goes without one that ended a process before, and without one whose replacement was given up just now: where there is no memory for those, they are
+    /// not left to it. Once that one is made as translated, it is the game's.
+    #[test]
+    fn what_is_kept_out_of_the_game_is_not_left_to_it() {
+        let keys: Vec<String> = ["k0", "k1", "k2"].map(str::to_owned).into();
+        let (out, suspects, struck) = (Mutex::new(Vec::<u8>::new()), HashSet::from(["k1"]), Mutex::new(HashSet::new()));
+        let fallen = fallen(&|key| (key == "k2").then(|| "a program".to_owned()));
+        let strikes_now = Strikes { out: &out, suspects: &suspects, struck: &struck, fallen: &fallen };
+        let out_of_it = || [0, 1, 2].map(|n| strikes_now.keeps_out(n, &keys[n]));
+        assert_eq!(out_of_it(), [false, true, false]);
+        let (answered, state) = (Mutex::new(HashSet::new()), Mutex::new((Vec::new(), 0, 0)));
+        let blame = blamer(&keys, &strikes_now, None, &answered, &state);
+        blame(2, "hung for 180 s");
+        assert_eq!((out_of_it(), lock(&fallen.todo).pop()), ([false, true, true], Some(2)));
+        blame(2, &code(NoAnswer::NoMemory.code()).unwrap());
+        assert_eq!(out_of_it(), [false, true, true]);
+        assert!(strikes_now.answered(&keys, 2, 2, None));
+        assert_eq!(out_of_it(), [false, true, false]);
+    }
+
     /// A pipeline that ended a process at an earlier start, and finds no memory at this one, was not made: it keeps its line, and the game does not make it. Only
     /// a start that makes it takes the line away. (It was let back into the game for having been tried.)
     #[test]
@@ -4329,7 +4372,7 @@ abc fp=00000000000000aa
     /// has less to do, so that there is an end to them.
     #[test]
     fn a_precompile_that_went_on_is_no_failure() {
-        let short = |made, unkept, why| Short { unmade: 1_000 - made, unkept, planned: 1_000, made, why, stood: false };
+        let short = |made, unkept, why| Short { unmade: 1_000 - made, unkept, planned: 1_000, made, why, ..Short::default() };
         assert!(short(100, 0, Some(NoAnswer::CardLost)).went_on() && short(999, 0, None).went_on());
         assert!(!short(99, 0, Some(NoAnswer::CardLost)).went_on() && !Short::default().went_on());
         // A store that failed is one, but not where the card was lost under it: what was made is there, each process keeps its own.

@@ -17,6 +17,7 @@ const CARD: &str = "LEONIDA_TEST_FALSE_CARD";
 /// it is said to be made, and before its blob is on the drive), `short-kept` (no memory in the last step, as it comes to that one), `crash-kept` and `lose-kept` (only while its blob is kept, the
 /// latter twice), `lose-kept-always`; `gone:<n>`: the card is gone for good once so many are made; `dry`: no memory again and again, behind one that was made;
 /// `low:<n>`: once so many are made there is memory for one process alone; `spent:<n>`: and for none at all; `hangs`; `takes-long`: nothing, but the time in which one has to be finished is short.
+/// Of a whole first start (`first-start`, [`FirstStart`]) besides: `meets:<n>`: the game met so many more before it; `free:<GiB>` as it begins (8 otherwise), on `day:<n>` (0 otherwise).
 const GOES_WRONG: &str = "LEONIDA_TEST_FALSE_CARD_WRONG";
 const THESE: &str = "LEONIDA_TEST_FALSE_CARD_THESE";
 const STORE: &str = "LEONIDA_TEST_FALSE_CARD_STORE";
@@ -29,8 +30,16 @@ fn card() -> Option<PathBuf> {
 }
 
 fn wrong(what: &str) -> Option<String> {
-    let all = std::env::var(GOES_WRONG).unwrap_or_default();
+    said_in(&std::env::var(GOES_WRONG).unwrap_or_default(), what)
+}
+
+fn said_in(all: &str, what: &str) -> Option<String> {
     all.split(',').find_map(|one| one.strip_prefix(what)?.strip_prefix(':').map(str::to_owned).or_else(|| (one == what).then(String::new)))
+}
+
+/// Whether a compiled pipeline of the false card is on the drive (`None` without one).
+pub(super) fn blobs_kept() -> Option<bool> {
+    Some(size(card()?.join("kept")) > 0)
 }
 
 /// A hundredth of it over the false card: nobody waits there.
@@ -186,6 +195,40 @@ fn a_process() {
     std::process::exit(0)
 }
 
+/// The first start's steps over the false card: all of it is real but the device, the memory of the PC and the day. How its precompile ended, if it began one.
+struct FirstStart(Option<String>);
+
+impl crate::first_start::Steps for FirstStart {
+    fn identity(&mut self, pipelines: &Path) -> Result<String> {
+        store_set_up(pipelines)?;
+        Ok(known::fingerprint())
+    }
+    fn naming(&mut self) -> String {
+        "N1".to_owned()
+    }
+    fn blobs_folder(&mut self) -> bool {
+        true
+    }
+    fn kept(&mut self, pipelines: &Path, identity: &str) -> bool {
+        no_blobs_to_keep(pipelines, identity) || blobs_kept() == Some(true)
+    }
+    fn make(&mut self, _from: PathBuf) -> Result<()> {
+        let ended = run(Some(4), None, false, false, None, false, &[], &preparation());
+        self.0 = Some(ended_so(&ended));
+        ended
+    }
+    fn memory_left(&mut self) -> Option<u64> {
+        Some(wrong("free").map_or(8, |free| free.parse().unwrap()) << 30)
+    }
+    fn today(&mut self) -> u64 {
+        wrong("day").map_or(0, |day| day.parse().unwrap())
+    }
+}
+
+fn ended_so(ended: &Result<()>) -> String {
+    ended.as_ref().map_or_else(|why| format!("{why:#}"), |()| "well".to_owned())
+}
+
 /// The precompile itself, in a process of its own, and what the first start notes of it. What came of it, on one line behind [`SAID`].
 #[test]
 fn the_precompile() {
@@ -210,9 +253,17 @@ fn the_precompile() {
             grows(lost.clone(), "o");
         }
     });
-    let ended = run(Some(4), None, false, false, None, false, &[], &preparation());
-    let why = ended.as_ref().map_or_else(|why| format!("{why:#}"), |()| "well".to_owned());
-    let next = crate::first_start::noted(&at.join("recipes-done.txt"), ended);
+    let (next, why) = if wrong("first-start").is_some() {
+        let list = at.join("list.bin");
+        std::fs::write(&list, "a shipped list").unwrap();
+        let mut steps = FirstStart(None);
+        crate::first_start::whole(&at.join("game").join("title.exe"), &list, &mut steps);
+        ("-".to_owned(), steps.0.unwrap_or_default())
+    } else {
+        let ended = run(Some(4), None, false, false, None, false, &[], &preparation());
+        let why = ended_so(&ended);
+        (crate::first_start::noted(&at.join("recipes-done.txt"), ended), why)
+    };
     let text = |name: &str| std::fs::read_to_string(pipelines.join(name)).unwrap_or_default();
     let number = |key: &str| u16::from_str_radix(&key[..4], 16).unwrap();
     let done: HashSet<u16> = text("warm-done.txt").lines().filter_map(|line| line.split_once(' ')).map(|(_, key)| number(key)).collect();
@@ -233,9 +284,12 @@ struct Came {
     lost: usize,
     shortages: usize,
     stores: usize,
-    /// What the next start does (`Make`, `Done`, `GaveUp`), and how this one ended.
+    /// What the next start does (`Make`, `Done`, `GaveUp`; not of a whole first start), and how this one ended (nothing where it began none).
     next: String,
     why: String,
+    /// What a whole first start said of its precompile last, and how many its workers made.
+    said: String,
+    now: usize,
     /// So many were really made, in all starts so far, and of so many the blob is on the drive.
     made: usize,
     kept: usize,
@@ -246,7 +300,10 @@ fn starts(name: &str, count: usize, each: &[(&str, &str)]) -> Vec<Came> {
     let at = std::env::temp_dir().join(format!("leonida-false-card-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&at);
     std::fs::create_dir_all(at.join("tmp")).unwrap();
+    std::fs::create_dir_all(at.join("game")).unwrap();
+    let mut count = count;
     let came = each.iter().map(|(wrong, outside)| {
+        count += said_in(wrong, "meets").map_or(0, |more| more.parse::<usize>().unwrap());
         for file in ["lost", "stores", "shortages", "low"] {
             let _ = std::fs::remove_file(at.join(file));
         }
@@ -267,8 +324,11 @@ fn starts(name: &str, count: usize, each: &[(&str, &str)]) -> Vec<Came> {
         };
         let part: Vec<&str> = line.splitn(7, '|').collect();
         let bad = part[1].split(';').filter_map(|one| one.split_once('=')).map(|(n, why)| (n.parse().unwrap(), why.to_owned())).collect();
+        let of_it = ["The pipeline list", "pipelines: the "];
+        let said = text.lines().filter(|line| of_it.iter().any(|of| line.starts_with(of))).next_back().unwrap_or_default().to_owned();
+        let now = text.lines().filter_map(|line| line.split_once(" made in ")?.0.parse().ok()).next_back().unwrap_or_default();
         let [made, kept] = ["made", "kept"].map(|file| std::fs::read_to_string(at.join(file)).unwrap_or_default().lines().collect::<HashSet<_>>().len());
-        Came { done: part[0].parse().unwrap(), bad, lost: part[2].parse().unwrap(), shortages: part[3].parse().unwrap(), stores: part[4].parse().unwrap(), next: part[5].to_owned(), why: part[6].to_owned(), made, kept }
+        Came { done: part[0].parse().unwrap(), bad, lost: part[2].parse().unwrap(), shortages: part[3].parse().unwrap(), stores: part[4].parse().unwrap(), next: part[5].to_owned(), why: part[6].to_owned(), said, now, made, kept }
     });
     let came = came.collect();
     let _ = std::fs::remove_dir_all(&at);
@@ -366,6 +426,49 @@ const SCENES: &[Scene] = &[
     ("hangs-over-all", ALL, &[("hangs", "")], |c| c[0].why.contains("finished none for 20 minutes") && c[0].done == 0 && c[0].bad.len() < 60 && c[0].next == "Make"),
 ];
 
+/// Those of whole first starts one behind the other ([`FirstStart`]), as [`SCENES`]: each begins a precompile only where its rules say so.
+const FIRST_STARTS: &[Scene] = &[
+    // One that crashed once, and never finds the memory. Its line stays, for it was not made; but the PC does not wait for it at every start. Nor is it
+    // kept out of the game for good: with more memory it is tried again, and here it is made.
+    ("crashed-then-never-memory", ALL, &[("crash:9", ""), ("short:9", ""), ("short:9", ""), ("short:9", ""), ("short:9", ""), ("short:9", ""), ("free:64", "")], |c| {
+        began(c) == "mmmm--m" && c[1..6].iter().all(|c| c.bad == [(9, CRASHED.to_owned())]) && is_all(&c[6], ALL)
+    }),
+    // The same where a week has passed, whatever is free.
+    ("crashed-then-never-memory-for-a-week", ALL, &[("crash:9", ""), ("short:9", ""), ("short:9", ""), ("short:9", ""), ("day:6", ""), ("short:9,day:7", ""), ("day:13", ""), ("day:14", "")], |c| {
+        began(c) == "mmmm-m-m" && is_all(&c[7], ALL)
+    }),
+    // It crashed once, and two starts that had others to make as well found no memory at all. That says nothing of it: with memory it is made, and all others.
+    ("crashed-then-two-starts-without-memory", ALL, &[("crash:9", ""), ("meets:30,bone-dry", ""), ("bone-dry", ""), ("", "")], |c| {
+        began(c) == "mmmm" && is_all(&c[3], ALL + 30)
+    }),
+    // Nor does it where the card was lost at both of them: a week later it is tried again.
+    ("crashed-then-two-lost-cards", ALL, &[("crash:9", ""), ("gone:0", ""), ("gone:0", ""), ("day:6", ""), ("day:7", "")], |c| began(c) == "mmm-m" && is_all(&c[4], ALL)),
+    // A PC that never has the memory, and a game that meets another few each time: no wait at every start either.
+    ("meets-more-and-never-memory", ALL, &[("", ""), ("meets:30,bone-dry", ""), ("meets:30,bone-dry", ""), ("meets:30,bone-dry", ""), ("meets:30,bone-dry", ""), ("meets:30,bone-dry", ""), ("free:64", "")], |c| {
+        began(c) == "mmmm--m" && is_all(&c[6], ALL + 150)
+    }),
+];
+
+/// What a start says of the next one is what that one does, where nothing changed between them (`words`: of each start).
+fn keeps_its_word(came: &[Came], words: &[String]) -> bool {
+    came.iter().zip(&came[1..]).zip(&words[1..]).all(|((one, next), words)| {
+        let changed = ["meets", "free", "day"].iter().any(|what| said_in(words, what).is_some());
+        let goes_on = ["tries again.", "goes on from there.", "the next start goes on."].iter().any(|then| one.said.ends_with(then));
+        let rests = ["for now", "the game starts without it", "nothing to make"].iter().any(|then| one.said.contains(then));
+        changed || (!goes_on || !next.why.is_empty()) && (!rests || next.why.is_empty())
+    })
+}
+
+/// At which of the starts a precompile began.
+fn began(came: &[Came]) -> String {
+    came.iter().map(|c| if c.why.is_empty() { '-' } else { 'm' }).collect()
+}
+
+/// All of so many are made and kept, and none is out of the game.
+fn is_all(came: &Came, count: usize) -> bool {
+    came.why == "well" && came.bad.is_empty() && came.done == count && came.kept == count
+}
+
 /// So many more, made up from this seed: up to four that lose the card, two that crash, two losses from outside.
 const MADE_UP: u64 = 24;
 const SEED: u64 = 2_026_1230;
@@ -396,6 +499,31 @@ fn made_up(nth: u64) -> Option<String> {
     let came = starts(&format!("made-up-{nth}"), ALL, &[(&wrong.join(","), &outside.join(","))]).remove(0);
     let is_well = well(&came, &wanted.into_iter().collect::<Vec<_>>());
     (!is_well).then(|| format!("seed {SEED}, number {nth}: {} and from outside at [{}] ms: {came:?}", wrong.join(","), outside.join(",")))
+}
+
+/// See [`FIRST_STARTS`].
+#[test]
+fn whole_first_starts_over_a_card_that_fails() {
+    if card().is_some() {
+        return;
+    }
+    let (next, failed) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                while let Some((name, count, each, is_well)) = FIRST_STARTS.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let words: Vec<String> = each.iter().map(|(wrong, _)| format!("first-start,{wrong}")).collect();
+                    let each: Vec<(&str, &str)> = words.iter().zip(*each).map(|(wrong, (_, outside))| (wrong.as_str(), *outside)).collect();
+                    let came = starts(name, *count, &each);
+                    if !is_well(&came) || !keeps_its_word(&came, &words) {
+                        lock(&failed).push(format!("{name}, begun at {}: {came:#?}", began(&came)));
+                    }
+                }
+            });
+        }
+    });
+    let failed = failed.into_inner().unwrap();
+    assert!(failed.is_empty(), "{} of {} went wrong:\n{}", failed.len(), FIRST_STARTS.len(), failed.join("\n"));
 }
 
 /// See the module: every scene, four at a time.

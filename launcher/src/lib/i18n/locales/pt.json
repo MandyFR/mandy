@@ -2079,6 +2079,7 @@
   "setup.shaders.end.gave_up_body": "Falhou duas vezes neste PC e só é tentada de novo quando o driver ou a lista de pipelines mudar (uma atualização do Mandy) ou o cache de shaders for limpo em Configurações. Até lá, o jogo compila os pipelines que faltam enquanto você joga.",
   "setup.shaders.end.not_started": "Não foi possível iniciar a compilação",
   "setup.shaders.end.not_started_body": "Não foi possível preparar nem iniciar a compilação, por isso nenhum pipeline foi compilado. A próxima compilação ou o próximo início tenta de novo; o registro indica o motivo.",
+  "setup.shaders.end.rests_body": "Alguns pipelines não foram compilados. O próximo início não tenta de novo, um posterior sim: o registro indica quando. Até lá, o jogo compila o que precisa enquanto você joga.",
   "setup.shaders.end.stopped": "Compilação interrompida",
   "setup.shaders.end.stopped_body": "Alguns pipelines não foram compilados. A próxima compilação ou o próximo início continua.",
   "setup.shaders.first_prep": "A primeira preparação levou {time}",

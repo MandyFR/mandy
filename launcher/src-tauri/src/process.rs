@@ -1153,7 +1153,7 @@ fn summary_made(text: &str) -> Option<u64> {
 /// A first start's notes that its precompile failed or was stopped (first_start.rs `note_end`): its end, with the
 /// list not made. ("… failed twice on this PC" is not one of them: no precompile ran.)
 fn list_not_made(text: &str) -> bool {
-    matches!(unmade(text), Some(Unmade::Failed | Unmade::LastTry | Unmade::Stopped))
+    matches!(unmade(text), Some(Unmade::Failed | Unmade::LastTry | Unmade::Rests | Unmade::Stopped))
 }
 
 /// How a first start left its list unmade ([`unmade`]). A Prepare shaders run says it at its end ([`run_end`]): its
@@ -1165,6 +1165,9 @@ enum Unmade {
     /// It failed for the second time for this list (`failed_said`): this precompile ran, and none is tried again until
     /// what [`Self::GaveUp`] waits for.
     LastTry,
+    /// It failed, and the next start does not try it again, but a later one does, as the note says (`failed_said`): with more memory free or the next pipeline
+    /// the game meets, or in a week.
+    Rests,
     /// Its precompile was stopped (`note_end`): the next start goes on.
     Stopped,
     /// It failed twice before for this list (first_start.rs `Due::GaveUp`): no precompile ran, and none is tried again
@@ -1180,6 +1183,7 @@ enum Unmade {
 /// each one (`launcher/src/lib/state/progress.ts`, `SHADERS_ENDS`).
 const SHADERS_FAILED: &str = "Prepare Shaders ended: the pipeline list's precompile failed";
 const SHADERS_LAST_TRY: &str = "Prepare Shaders ended: the pipeline list's precompile failed for the second time; it is not tried again until the driver or the pipeline list changes, or the shader cache is cleared";
+const SHADERS_RESTS: &str = "Prepare Shaders ended: the pipeline list's precompile failed; the next start does not try it again, a later one does";
 const SHADERS_STOPPED: &str = "Prepare Shaders ended: the pipeline list's precompile was stopped";
 const SHADERS_GAVE_UP: &str = "Prepare Shaders ended: the pipeline list's precompile failed twice on this PC; it is not tried again until the driver or the pipeline list changes, or the shader cache is cleared";
 const SHADERS_NOT_STARTED: &str = "Prepare Shaders ended: the pipeline list's precompile could not start";
@@ -1190,6 +1194,7 @@ impl Unmade {
         match self {
             Self::Failed => SHADERS_FAILED,
             Self::LastTry => SHADERS_LAST_TRY,
+            Self::Rests => SHADERS_RESTS,
             Self::Stopped => SHADERS_STOPPED,
             Self::GaveUp => SHADERS_GAVE_UP,
             Self::NotStarted => SHADERS_NOT_STARTED,
@@ -1207,7 +1212,13 @@ fn unmade(text: &str) -> Option<Unmade> {
     } else if rest.starts_with("failed (") {
         // (What the next start does is said behind the reason, which may have words of its own.)
         let then = rest.rsplit_once("); the next start ").map_or("", |(_, then)| then);
-        Some(if then.contains("for that was the second time") { Unmade::LastTry } else { Unmade::Failed })
+        Some(if then.contains(" for now") {
+            Unmade::Rests
+        } else if then.contains("for that was the second time") {
+            Unmade::LastTry
+        } else {
+            Unmade::Failed
+        })
     } else if rest.starts_with("was stopped") {
         Some(Unmade::Stopped)
     } else if rest.starts_with("could not be set up (") || rest.starts_with("could not be started (") {
@@ -5794,14 +5805,17 @@ mod launcher_contract {
         );
         // For the second time: this one ran and has ended, and no other is begun. That is not to be told as one the
         // next start tries again. (Where the PC was short of memory it is, however often.)
-        for next in [
-            "begins the game without it, for that was the second time.",
-            "does not try it again, for that was the second time: what is left is made while playing.",
+        // And where it found no memory at three starts in a row, or failed twice behind a list that is made, it is tried again some day, but not by the next start.
+        for (next, how) in [
+            ("begins the game without it, for that was the second time.", Unmade::LastTry),
+            ("does not try it again for now, for that was the second time: it waits until the game meets another pipeline or a week has passed.", Unmade::Rests),
+            ("begins the game without it for now, until clearly more memory is free or a week has passed.", Unmade::Rests),
         ] {
             let note = format!("The pipeline list's precompile failed (3 pipelines not made); the next start {next}");
-            assert_eq!((unmade(&note), list_not_made(&note)), (Some(Unmade::LastTry), true), "{note}");
+            assert_eq!((unmade(&note), list_not_made(&note)), (Some(how), true), "{note}");
             assert_eq!(unmade_why(&note), Some("3 pipelines not made"), "{note}");
         }
+        assert_eq!(Unmade::Rests.message(), "Prepare Shaders ended: the pipeline list's precompile failed; the next start does not try it again, a later one does");
         assert!(Unmade::LastTry.message().ends_with("it is not tried again until the driver or the pipeline list changes, or the shader cache is cleared"));
         assert_ne!(Unmade::LastTry.message(), Unmade::GaveUp.message(), "that one did not run");
         assert_eq!(

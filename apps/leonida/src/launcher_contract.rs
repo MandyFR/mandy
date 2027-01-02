@@ -147,8 +147,12 @@ fn the_failed_note_is_the_one_the_launcher_reads() {
     );
     // (And the one of a PC that never had the memory, which the launcher reads as one that could not be set up.)
     assert!(FIRST_START.contains("\"The pipeline list's precompile could not be set up (the PC had no memory for it at the last {DRY} starts, so close other programs before the next one); the game starts without it.\""));
-    // (By these the launcher knows that nobody tries it again, `Unmade::LastTry`.)
-    for next in ["\"begins the game without it, for that was the second time\"", "\"does not try it again, for that was the second time: "] {
+    // (By these the launcher knows that the next start does not try it again: until the driver or the list changes, `Unmade::LastTry`, or only for now, `Unmade::Rests`.)
+    for next in [
+        "\"begins the game without it, for that was the second time\"",
+        "\"does not try it again for now, for that was the second time: ",
+        "\"begins the game without it for now, until ",
+    ] {
         assert!(FIRST_START.contains(next), "first_start.rs no longer says {next}");
     }
 }
