@@ -8,6 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# (`stops`: one lock for all who stop threads, whichever engine plays.)
+leonida-core = { path = "../../../crates/leonida-core" }
 leonida-native-core.workspace = true
 leonida-native-pe.workspace = true
 anyhow.workspace = true
@@ -29,6 +31,8 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+# (What puts an online session's hooks in: a test has both stop threads at once.)
+leonida-loader = { path = "../../../crates/leonida-loader" }
 windows-sys = { workspace = true, features = ["Win32_Security"] }
 
 [features]

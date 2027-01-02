@@ -8,6 +8,7 @@
 //! * [`logging`]: one tracing setup for all binaries.
 //! * [`pcl`]: the events by which other programs measure a frame's latency.
 //! * [`runinfo`]: facts about the run that the log's summaries repeat.
+//! * [`stops`]: whoever stops threads of this process does it alone.
 //! * [`title_code`]: the title's code compared without keeping its bytes.
 //! * [`watched`]: which reads of title memory answer for their own faults.
 
@@ -21,6 +22,7 @@ pub mod pcl;
 pub mod policy;
 mod processors;
 pub mod runinfo;
+pub mod stops;
 pub mod switch;
 pub mod title_code;
 pub mod watched;
