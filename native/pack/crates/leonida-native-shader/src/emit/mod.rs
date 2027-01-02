@@ -458,71 +458,121 @@ pub(crate) fn lean_parts() -> u32 {
     parts & keep | on
 }
 
-/// `LEONIDA_NATIVE_SHADER_ONCE_AHEAD` and `LEONIDA_NATIVE_SHADER_ONCE_BEHIND` (on; `0` off, [`on_by_default`]): with [`set_lean`], and with any part of it, a read
+/// Whether one of the ten switches of what the programs can do once (`pack/README.md`, "What is done once") is set: off by itself on every card, on where it is
+/// asked for. What that is worth in a frame was not shown, and together it makes nearly every program another: a player's driver has to learn all of them anew.
+fn where_asked(asked: &std::sync::OnceLock<bool>, name: &str) -> bool {
+    #[cfg(test)]
+    if TEST_DONE_ONCE.get() {
+        return true;
+    }
+    *asked.get_or_init(|| std::env::var(name).is_ok_and(|value| on_by_default(Some(&value))))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: all ten of [`where_asked`] are on ([`DoneOnce`]).
+    static TEST_DONE_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// For a test of what one of the ten does: they are on for this thread as long as this is there. Every other test has what a player has, none of them.
+#[cfg(test)]
+pub(crate) struct DoneOnce(());
+
+#[cfg(test)]
+impl DoneOnce {
+    pub(crate) fn here() -> Self {
+        TEST_DONE_ONCE.set(true);
+        Self(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for DoneOnce {
+    fn drop(&mut self) {
+        TEST_DONE_ONCE.set(false);
+    }
+}
+
+/// The ten of [`where_asked`], each with whether it is on. For the maker of the pack: with any of them nearly every program is another.
+pub fn done_once() -> [(&'static str, bool); 10] {
+    let (ahead, behind) = sides_shared();
+    [
+        ("LEONIDA_NATIVE_SHADER_ONCE_AHEAD", ahead),
+        ("LEONIDA_NATIVE_SHADER_ONCE_BEHIND", behind),
+        ("LEONIDA_NATIVE_SHADER_FIELDS_ONCE", fields_once()),
+        ("LEONIDA_NATIVE_SHADER_ONCE_FOR_ROUNDS", once_for_rounds()),
+        ("LEONIDA_NATIVE_SHADER_OUTPUTS_ONCE", outputs_once()),
+        ("LEONIDA_NATIVE_SHADER_QUADS_IN_TWO", quads_in_two()),
+        ("LEONIDA_NATIVE_SHADER_ROWS_ONCE", rows_once()),
+        ("LEONIDA_NATIVE_SHADER_KILLS_FORGOTTEN", kills_forgotten()),
+        ("LEONIDA_NATIVE_SHADER_FRACTIONS_PLAIN", fractions_plain()),
+        ("LEONIDA_NATIVE_SHADER_CHANGES_ONCE", changes_once()),
+    ]
+}
+
+/// `LEONIDA_NATIVE_SHADER_ONCE_AHEAD` and `LEONIDA_NATIVE_SHADER_ONCE_BEHIND` (off; `1` on, [`where_asked`]): with [`set_lean`], and with any part of it, a read
 /// both sides of a branch make is made once in front of it, and what two sides end with alike stands once behind them (`bitcode/opt/sides.rs`). In
 /// [`crate::SWITCHES`].
 pub(crate) fn sides_shared() -> (bool, bool) {
-    static ON: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = |name: &str| on_by_default(std::env::var(name).ok().as_deref());
-        (on("LEONIDA_NATIVE_SHADER_ONCE_AHEAD"), on("LEONIDA_NATIVE_SHADER_ONCE_BEHIND"))
-    })
+    static AHEAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static BEHIND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    (where_asked(&AHEAD, "LEONIDA_NATIVE_SHADER_ONCE_AHEAD"), where_asked(&BEHIND, "LEONIDA_NATIVE_SHADER_ONCE_BEHIND"))
 }
 
-/// `LEONIDA_NATIVE_SHADER_FIELDS_ONCE` (on; `0` off, [`on_by_default`]): with [`set_lean`], and with [`lean_part::VALUES`], bits of a word are taken of it once,
+/// `LEONIDA_NATIVE_SHADER_FIELDS_ONCE` (off; `1` on, [`where_asked`]): with [`set_lean`], and with [`lean_part::VALUES`], bits of a word are taken of it once,
 /// whatever shifts, masks and joins lie in between (`bitcode/opt/lean/fields.rs`). In [`crate::SWITCHES`].
 pub(crate) fn fields_once() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_FIELDS_ONCE").ok().as_deref()))
+    where_asked(&ON, "LEONIDA_NATIVE_SHADER_FIELDS_ONCE")
 }
 
-/// `LEONIDA_NATIVE_SHADER_ONCE_FOR_ROUNDS` (on; `0` off, [`on_by_default`]): with [`set_lean`], what a mesh program that goes round several times in one thread
+/// `LEONIDA_NATIVE_SHADER_ONCE_FOR_ROUNDS` (off; `1` on, [`where_asked`]): with [`set_lean`], what a mesh program that goes round several times in one thread
 /// would read and work out alike in each round stands once in front of them (`bitcode/opt/lean/rounds.rs`). In [`crate::SWITCHES`].
 pub(crate) fn once_for_rounds() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_ONCE_FOR_ROUNDS").ok().as_deref()))
+    where_asked(&ON, "LEONIDA_NATIVE_SHADER_ONCE_FOR_ROUNDS")
 }
 
-/// `LEONIDA_NATIVE_SHADER_OUTPUTS_ONCE` (on; `0` off, [`on_by_default`]): with [`set_lean`], and with [`lean_part::VALUES`], a mesh program that asks a second time
+/// `LEONIDA_NATIVE_SHADER_OUTPUTS_ONCE` (off; `1` on, [`where_asked`]): with [`set_lean`], and with [`lean_part::VALUES`], a mesh program that asks a second time
 /// whether its thread has a vertex, to hand it on, hands it on where it was made (`bitcode/opt/lean/outputs.rs`). In [`crate::SWITCHES`].
 pub(crate) fn outputs_once() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_OUTPUTS_ONCE").ok().as_deref()))
+    where_asked(&ON, "LEONIDA_NATIVE_SHADER_OUTPUTS_ONCE")
 }
 
-/// `LEONIDA_NATIVE_SHADER_QUADS_IN_TWO` (on; `0` off, [`on_by_default`]): a pixel that asks its quad whether one of the four is still alive behind a kill does
+/// `LEONIDA_NATIVE_SHADER_QUADS_IN_TWO` (off; `1` on, [`where_asked`]): a pixel that asks its quad whether one of the four is still alive behind a kill does
 /// so in two steps, across and then down, and not by reading all four (`lower.rs`, `Lower::quad_live`). In [`crate::SWITCHES`].
 fn quads_in_two() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_QUADS_IN_TWO").ok().as_deref()))
+    where_asked(&ON, "LEONIDA_NATIVE_SHADER_QUADS_IN_TWO")
 }
 
-/// `LEONIDA_NATIVE_SHADER_ROWS_ONCE` (on; `0` off, [`on_by_default`]): with [`set_lean`], and with [`lean_part::READS`] but on an AMD card, a program that reads
+/// `LEONIDA_NATIVE_SHADER_ROWS_ONCE` (off; `1` on, [`where_asked`]): with [`set_lean`], and with [`lean_part::READS`] but on an AMD card, a program that reads
 /// every row of a small table and then picks one by its number reads that one (`bitcode/opt/lean/tables.rs`). In [`crate::SWITCHES`].
 pub(crate) fn rows_once() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_ROWS_ONCE").ok().as_deref()))
+    where_asked(&ON, "LEONIDA_NATIVE_SHADER_ROWS_ONCE")
 }
 
-/// `LEONIDA_NATIVE_SHADER_KILLS_FORGOTTEN` (on; `0` off, [`on_by_default`]): with [`set_lean`], and with [`lean_part::VALUES`], a pixel program does not choose, for
+/// `LEONIDA_NATIVE_SHADER_KILLS_FORGOTTEN` (off; `1` on, [`where_asked`]): with [`set_lean`], and with [`lean_part::VALUES`], a pixel program does not choose, for
 /// pixels it has killed, what they would hand on (`bitcode/opt/lean/killed.rs`). In [`crate::SWITCHES`].
 pub(crate) fn kills_forgotten() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_KILLS_FORGOTTEN").ok().as_deref()))
+    where_asked(&ON, "LEONIDA_NATIVE_SHADER_KILLS_FORGOTTEN")
 }
 
-/// `LEONIDA_NATIVE_SHADER_FRACTIONS_PLAIN` (on; `0` off, [`on_by_default`]): with [`set_lean`], and with [`lean_part::VALUES`], the fraction of a number that
+/// `LEONIDA_NATIVE_SHADER_FRACTIONS_PLAIN` (off; `1` on, [`where_asked`]): with [`set_lean`], and with [`lean_part::VALUES`], the fraction of a number that
 /// cannot be below nought is not compared with one (`bitcode/opt/lean/fractions.rs`). In [`crate::SWITCHES`].
 pub(crate) fn fractions_plain() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_FRACTIONS_PLAIN").ok().as_deref()))
+    where_asked(&ON, "LEONIDA_NATIVE_SHADER_FRACTIONS_PLAIN")
 }
 
-/// `LEONIDA_NATIVE_SHADER_CHANGES_ONCE` (on; `0` off, [`on_by_default`]): with [`layer_gradients`], a read at a coordinate from above takes what that changes by there
+/// `LEONIDA_NATIVE_SHADER_CHANGES_ONCE` (off; `1` on, [`where_asked`]): with [`layer_gradients`], a read at a coordinate from above takes what that changes by there
 /// without asking the card, reads at one place ask it once, and no change is taken twice (`bitcode/opt/quad_gradients.rs`). In [`crate::SWITCHES`].
 pub(crate) fn changes_once() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_CHANGES_ONCE").ok().as_deref()))
+    where_asked(&ON, "LEONIDA_NATIVE_SHADER_CHANGES_ONCE")
 }
 
 /// An AMD card programs are made for with the care its driver wants ([`set_radeon`]).

@@ -136,6 +136,7 @@ fn lines(m: &Module) -> usize {
 
 #[test]
 fn random_pixels_that_live_hand_on_the_same_and_killed_ones_do_the_same_elsewhere() {
+    let _once = crate::emit::DoneOnce::here();
     let (mut fewer, mut lived, mut died) = (0, 0, 0);
     for seed in 1..=3000u64 {
         let plain = program(seed);

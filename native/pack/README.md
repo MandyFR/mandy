@@ -317,8 +317,8 @@ from no such change stays as it is. `LEONIDA_NATIVE_LAYER_GRADIENTS=0` leaves al
 byte.
 
 Half of these reads are at a coordinate that comes from above as it is. What the block above takes of it, one pixel's less another's, is the number the card has for it where the quad is
-whole: so there is no choice between the two (`LEONIDA_NATIVE_SHADER_CHANGES_ONCE`). Reads at one place in one block choose once, and a value whose changes were taken further up is not
-asked for again, which spares three reads across the quad each time.
+whole: so there need be no choice between the two. With `LEONIDA_NATIVE_SHADER_CHANGES_ONCE=1` there is none, reads at one place in one block choose once, and a value whose changes were
+taken further up is not asked for again, which spares three reads across the quad each time. (Off by itself: "What is done once".)
 
 Behind a pack of number 6 or before every pixel program that asks a quad for a level is made again, for only the translation says which ones change.
 
@@ -360,7 +360,10 @@ not known.
 
 ## What is done once
 
-What the console did twice because it had to, a program can do once (`emit/bitcode/opt/sides.rs`, and what is named below):
+What the console did twice because it had to, a program can do once (`emit/bitcode/opt/sides.rs`, and what is named below). **All of it is off by itself, on every card; `1` puts
+each in.** Together it makes 30,788 of NVIDIA's 38,120 programs others, which the drivers of those who have a pack of number 7 would have to learn anew. And no frame
+was shown to be faster for it: on one RTX 5090 a street played twice each way gave 85.6 and 85.6 frames a second with it, 85.3 and 83.8 without.
+
 
 * **In front of a branch** (`LEONIDA_NATIVE_SHADER_ONCE_AHEAD`): a read both sides make at one place, with what its place is worked out from. No lane reads what it did not read before.
   Only for a branch the lanes may take differently: those of one side waited while the others read, and then read the same. A view comes along only where both sides open it alike.
