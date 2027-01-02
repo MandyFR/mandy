@@ -133,7 +133,7 @@ fn placed(text: &str, values: &[Value]) -> String {
 
 /// The first stage for pixel program `code`, whose values are what `hands` say.
 pub(super) fn before(code: &[u8], hands: &[Vec<String>]) -> Vec<u8> {
-    let dxc = Path::new(env!("LEONIDA_NATIVE_DXC"));
+    let dxc = Path::new(env!("LEONIDA_NATIVE_DXC_ITSELF"));
     let values = taken(code);
     let text = source(&values, hands);
     let (from, to) = (listing::scratch("hlsl"), listing::scratch("dxil"));
@@ -158,7 +158,7 @@ fn a_first_stage_hands_on_what_a_pixel_program_takes() {
 float4 main(I i) : SV_Target { return float4(i.a + i.b, i.d.xy) + i.c + i.p + i.f; }";
     let (from, to) = (listing::scratch("hlsl"), listing::scratch("dxil"));
     std::fs::write(&from, text).unwrap();
-    let said = Command::new(env!("LEONIDA_NATIVE_DXC")).args(["-nologo", "-T", "ps_6_6", "-E", "main", "-Fo"]).arg(&to).arg(&from).output().unwrap();
+    let said = Command::new(env!("LEONIDA_NATIVE_DXC_ITSELF")).args(["-nologo", "-T", "ps_6_6", "-E", "main", "-Fo"]).arg(&to).arg(&from).output().unwrap();
     assert!(said.status.success(), "{}", String::from_utf8_lossy(&said.stderr));
     let pixel = std::fs::read(&to).unwrap();
     [from, to].iter().for_each(|f| std::fs::remove_file(f).unwrap());

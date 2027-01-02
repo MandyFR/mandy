@@ -100,7 +100,12 @@
 //! 87bf9e3f -13 to -23 %, 9d1d228b -77 to -90 %, d3e5b737 -47 to -58 %. Others end on other last bits, and a few words in a hundred thousand are more than a step of a half float apart:
 //! 17e73620 -63 %, 2f03a2df -55 %, 65de113e -62 to -69 %, 804b342c -61 to -72 %, 8cb27ccf -28 %, 922e1d0e -69 to -72 %, be6ce5d8 -64 %, fd465200 -47 %; of 291822a2, -39 %, it is one in
 //! a hundred, all of them below 0.0002. Left out there: 84cab312 and 93cbd0fb are slower (+4 and +49 %), 3d002bca, 51e19585 and f753697c no quicker; the lighting in tiles
-//! (1cd9bc63, 48e74d16, 1702071f, a9a0b814) has other binding data in that pack; mesh programs were not tried.
+//! (1cd9bc63, 48e74d16, 1702071f, a9a0b814) has other binding data in that pack.
+//!
+//! So has all that draws: that pack gives no program the word of nought NVIDIA's have (`native/pack/README.md`, "Constants at rows the driver does not know"). With the word put in
+//! between, 124 of these forms fit it, and they were tried there on 2 January 2027 by the same flight through the town, two passes each. The pack's own: 38.1 and 38.0 frames a second.
+//! The pixel programs: 37.3 and 37.4, and 38.1 and 38.1 once they read their constants at rows that are known and are built without -Gis. The mesh programs: 37.4 and 37.1, and so built 37.3
+//! and 37.5. Nothing is gained, so none of them is on there.
 //!
 //! Of many more of the game's programs the pack's code is, word for word, that of one of these, and so is what they bind. 31 have rows of their own; the others are found
 //! in the pack by the digest it has of both (`Pack::shorter_name`), and with NVIDIA's cards ours runs in their place too. Left out are mesh programs the pack has a packed
