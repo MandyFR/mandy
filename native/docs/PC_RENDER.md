@@ -2128,6 +2128,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_PART_LIST=0` | a list of parts says how many records it has before they are there, for other threads to read (the usual engine's: it is empty until then) |
 | `LEONIDA_RESET_ORDER=0` | a reset of the picture that is wanted while a frame is being begun works on that frame (the usual engine's: it waits for the next one) |
 | `LEONIDA_NODE_STEP=0` | the step of an animation node may keep the node's lock when somebody falls in the middle of it, and the game stands still (the usual engine's: a step that has begun also ends) |
+| `LEONIDA_GONE_JOB=0` | a job worker may wait for ever for the lock of an object that is gone (the usual engine's: the object is looked at first, and its job left out) |
 | `LEONIDA_SCRIPT_READS=0` | what a script reads through nothing ends the game, where this engine's own guard (`LEONIDA_NATIVE_SCRIPT_NULL`) has no answer (the usual engine's: the value is 0 at 49 places of the interpreter, and two copies onto the script's stack leave zeros) |
 | `LEONIDA_SCRIPT_GUARD=0` | a part of an object that goes between two looks at it (`+0x19bb7f5`) ends the game (the usual engine's guard, asked after this engine's own; the crashes of the scripts are only all back with this, `LEONIDA_SCRIPT_READS=0` and `LEONIDA_NATIVE_SCRIPT_NULL=0`) |
 | `LEONIDA_NATIVE_TABLES_STAY=0` | the nine volumes of curves that hardly ever change are filled in every frame, as the engine has it (`again.rs`, "Tables that stay") |
