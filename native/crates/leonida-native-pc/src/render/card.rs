@@ -447,12 +447,12 @@ pub(super) fn memory() -> Option<[u64; 3]> {
 
 /// The same in a few words, for the log.
 pub(super) fn memory_line([used, room, beside]: [u64; 3]) -> String {
-    format!("{} of {} MiB on the card, {} beside it{}", used >> 20, room >> 20, beside >> 20, moved_out(super::strayed::bytes()))
+    format!("{} of {} MiB on the card, {} beside it{}", used >> 20, room >> 20, beside >> 20, more_of_the_pcs(super::strayed::bytes()))
 }
 
-/// What of the card's Windows moved out, in a few words, if that is worth one.
-pub(super) fn moved_out(strayed: u64) -> String {
-    if strayed < super::strayed::WORTH_A_WORD { String::new() } else { format!(" ({} MiB of the card's moved out by Windows)", strayed >> 20) }
+/// What more of the PC's memory we have for the card than has a name beside it, in a few words, if that is worth one.
+pub(super) fn more_of_the_pcs(strayed: u64) -> String {
+    if strayed < super::strayed::WORTH_A_WORD { String::new() } else { format!(" (and {} MiB more of the PC's: {})", strayed >> 20, super::strayed::WHAT) }
 }
 
 /// The card as Windows' list has it.
