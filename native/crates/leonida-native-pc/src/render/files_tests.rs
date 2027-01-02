@@ -1009,7 +1009,7 @@ fn the_time_that_was_lost_is_given_back_once() {
 #[test]
 fn what_is_before_a_texture_is_known_at_each_step_of_its_way() {
     let Some(b) = Bench::new() else { return };
-    let way = |handle: u64| b.port.stands(&For::Handle(handle), brought::LONG, 0, PART).way;
+    let way = |handle: u64| b.port.stands(&For::Handle(handle), brought::LONG, 0, AT_A_TIME).way;
     let [first, second] = [0; 2].map(|_| on_its_way(&b));
     assert_eq!(way(first), Way::ToSend(0, 0));
     assert!(matches!(way(second), Way::ToSend(1, bytes) if bytes >= 256 * 256 / 2), "{:?}", way(second));
@@ -1022,13 +1022,13 @@ fn what_is_before_a_texture_is_known_at_each_step_of_its_way() {
     assert_eq!(own.map(way), [Way::ToLayOut(0), Way::ToLayOut(1)]);
     assert!(matches!(b.port.view(own[1], 4, 1, None), Seen::Coming) && matches!(b.port.view(second, 3, 1, None), Seen::Coming));
     std::thread::sleep(Duration::from_millis(3));
-    let [of_own, of_file, of_nobody] = [4, 3, 5].map(|slot| b.port.stands(&For::Slot(slot, None), brought::LONG, 0, PART));
+    let [of_own, of_file, of_nobody] = [4, 3, 5].map(|slot| b.port.stands(&For::Slot(slot, None), brought::LONG, 0, AT_A_TIME));
     let what = of_own.what.expect("the slot's");
     assert_eq!((what.key, what.own, what.came, of_own.way), (files[1].key, true, 0, Way::ToLayOut(1)));
     assert!(what.asked.is_some_and(|asked| (Duration::from_millis(3)..Duration::from_secs(5)).contains(&asked)), "{what:?}");
     assert!(of_file.what.is_some_and(|what| !what.own) && of_nobody.what.is_none());
     b.port.settle();
-    let there = b.port.stands(&For::Slot(4, None), brought::LONG, 0, PART);
+    let there = b.port.stands(&For::Slot(4, None), brought::LONG, 0, AT_A_TIME);
     assert!(matches!(there, Stands { what: Some(What { came: 1, asked: None, .. }), way: Way::Over, lists: Some(0), held_back: false, .. }), "{there:?}");
     b.quiet();
 }
@@ -1052,7 +1052,7 @@ fn a_texture_is_on_its_way_since_the_first_of_those_that_are() {
 #[test]
 fn whose_texture_a_slot_shows_is_found_among_many_in_the_course_of_the_wait() {
     let Some(b) = Bench::new() else { return };
-    let many = 2 * PART + 10;
+    let many = 2 * AT_A_TIME + 10;
     let (first, gone) = {
         let mut books = b.port.books();
         let record = || Record::new(described(3, 64, 64, 1, 1, 28), None, Kind::Whole);
@@ -1062,17 +1062,17 @@ fn whose_texture_a_slot_shows_is_found_among_many_in_the_course_of_the_wait() {
         let all: Vec<u64> = (0..many).map(|_| books.insert(record()).expect("a handle")).collect();
         books.get(all[0]).expect("there").slots.insert(8, (1, None));
         let mut of = |slot, from, part, now| books.of_slot(slot, from, part, &|turn| turn == now);
-        assert_eq!([of(8, 0, PART, 1), of(8, PART, PART, 1), of(8, 0, 0, 1), of(9, 0, PART, 1), of(8, 0, PART, 2)], [Some(all[0]), None, None, None, None]);
+        assert_eq!([of(8, 0, AT_A_TIME, 1), of(8, AT_A_TIME, AT_A_TIME, 1), of(8, 0, 0, 1), of(9, 0, AT_A_TIME, 1), of(8, 0, AT_A_TIME, 2)], [Some(all[0]), None, None, None, None]);
         (all[0], gone)
     };
     assert_ne!(first, gone);
     let handle = on_its_way(&b);
     assert!(matches!(b.port.view(handle, 3, 1, None), Seen::Coming));
     let who = For::Slot(3, None);
-    let mut stands = b.port.stands(&who, brought::LONG, 0, PART);
+    let mut stands = b.port.stands(&who, brought::LONG, 0, AT_A_TIME);
     let mut looks = 1;
     while stands.what.is_none() && looks < 10 {
-        stands = b.port.stands(&who, brought::LONG + Duration::from_millis(looks), stands.asked, PART);
+        stands = b.port.stands(&who, brought::LONG + Duration::from_millis(looks), stands.asked, AT_A_TIME);
         looks += 1;
     }
     assert_eq!((looks, stands.after, stands.way), (3, brought::LONG + Duration::from_millis(2), Way::ToSend(0, 0)));
@@ -1091,7 +1091,7 @@ fn a_slot_is_known_by_what_it_shows_in_its_present_turn() {
     let files = [93, 94].map(|seed| File::new(described(3, 128, 64, 1, 7, 28), seed));
     let own = b.port.plain(files[0].tiled.as_ptr() as u64, &files[0].key).expect("a handle");
     let of_file = on_its_way(&b);
-    let what = || b.port.stands(&For::Slot(3, None), brought::LONG, 0, PART).what.map(|what| what.own);
+    let what = || b.port.stands(&For::Slot(3, None), brought::LONG, 0, AT_A_TIME).what.map(|what| what.own);
     lock(&b.slots.turns).insert(3, 1);
     assert!(matches!(b.port.view(own, 3, 1, None), Seen::Coming));
     assert_eq!(what(), Some(true));
@@ -1142,11 +1142,11 @@ fn nobody_is_waited_for_to_learn_what_is_before_a_texture() {
         stands
     };
     let books = b.port.books();
-    let stands = std::thread::scope(|s| s.spawn(|| held("the books", &|| b.port.stands(&For::Handle(handle), brought::LONG, 0, PART))).join().expect("he goes on"));
+    let stands = std::thread::scope(|s| s.spawn(|| held("the books", &|| b.port.stands(&For::Handle(handle), brought::LONG, 0, AT_A_TIME))).join().expect("he goes on"));
     assert_eq!((stands.what, stands.way), (None, Way::Unknown));
     drop(books);
     let jobs = b.port.card.jobs_held();
-    let stands = std::thread::scope(|s| s.spawn(|| held("the jobs", &|| b.port.stands(&For::Handle(handle), brought::LONG, 0, PART))).join().expect("he goes on"));
+    let stands = std::thread::scope(|s| s.spawn(|| held("the jobs", &|| b.port.stands(&For::Handle(handle), brought::LONG, 0, AT_A_TIME))).join().expect("he goes on"));
     assert_eq!((stands.what.is_some(), stands.way), (true, Way::Unknown));
     drop(jobs);
     b.port.settle();

@@ -1017,7 +1017,7 @@ fn record(all: &mut [(u16, Option<Box<Record>>)], handle: u64) -> Option<&mut Re
 }
 
 /// So many textures are asked at a time whether one is theirs ([`Books::of_slot`]): some tenths of a millisecond.
-const PART: usize = 4_000;
+const AT_A_TIME: usize = 4_000;
 
 /// Whose texture somebody stands still for: what a handle, or a slot, is to show. With a slot the program that is about to read it, if that is known.
 pub(crate) enum For {
@@ -2353,7 +2353,7 @@ impl Files {
             let after = began.elapsed();
             // (Not if it has come: then he goes on. And one looks at a time, for those who bring want the books as well.)
             if after >= brought::LONG && stood.as_ref().is_none_or(|stands| stands.what.is_none()) && !so() && self.tells() && !self.looks.swap(true, Relaxed) {
-                *stood = Some(self.stands(who, after, stood.as_ref().map_or(0, |stands| stands.asked), PART));
+                *stood = Some(self.stands(who, after, stood.as_ref().map_or(0, |stands| stands.asked), AT_A_TIME));
                 self.looks.store(false, Relaxed);
             }
             let done = lock(&self.done.0);
