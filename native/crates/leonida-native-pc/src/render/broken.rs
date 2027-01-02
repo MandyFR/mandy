@@ -154,6 +154,15 @@ impl Broken {
         !self.for_now.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
     }
 
+    /// The programs of its compute pipelines, by what its lines say. (Of the list before, [`BEFORE`], nobody here knows more than the names.)
+    pub(super) fn computes(&self) -> Vec<u64> {
+        let hash = |of: &String| u64::from_str_radix(of.strip_prefix("compute ")?, 16).ok();
+        let mut all: Vec<u64> = self.all().values().filter_map(hash).collect();
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
+
     pub(super) fn names(&self) -> Vec<Name> {
         self.all().keys().copied().collect()
     }

@@ -1050,6 +1050,33 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
     assert_eq!((came.map(|(whole, ..)| whole), std::fs::read(&starts).unwrap().len()), (Ok(false), 1));
 }
 
+/// What the compiler crashed on before play is put on the list by the next process, before that asks for its first program. Where it is one of those that look
+/// triangles up, that process makes the pack's own of all six already: the game behind it keeps corners, and takes those.
+#[test]
+fn a_crash_over_one_that_looks_triangles_up_has_the_packs_own_made_in_the_same_start() {
+    let Some(gpu) = Gpu::get() else { return };
+    let six = crate::render::renewed::faces::as_a_pack_has_them();
+    let rows: Vec<_> = six.iter().map(|(hash, code)| (*hash, 3, 0, Data::of(COMPUTE).written(), code.clone())).collect();
+    for crashed in [format!("compute {:016x}", six[3].0), "compute 0e90505eff274aa4".to_owned()] {
+        let folder = test_folder("crashed_on_faces");
+        std::fs::create_dir_all(&folder).unwrap();
+        let kept = Compiled::open(&folder, compiled::card(&gpu.device).unwrap()).unwrap();
+        let pipelines = Pipelines::with(&gpu.device, Arc::new(pack_of("crashed_on_faces", &rows)), 0, Some(kept)).unwrap().without(known_broken(&gpu.device, Some(&folder), false));
+        // SAFETY: atomics, for which noughts will do: what it begins with.
+        let sheet: Box<Sheet> = unsafe { Box::new(std::mem::zeroed()) };
+        let place = sheet.hand.begins(5, &crashed).unwrap();
+        // (In hand when the first process crashed, and alone when the second did.)
+        assert_eq!(after_a_crash(&pipelines, &sheet).0.len(), 1);
+        sheet.hand.alone(place);
+        assert!(after_a_crash(&pipelines, &sheet).0.is_empty() && pipelines.broken().unwrap().has(5), "{crashed}");
+        let corners = crashed.ends_with(&format!("{:016x}", six[3].0));
+        let own = six.iter().filter(|(hash, theirs)| *pipelines.pack().program(*hash, Stage::Compute).unwrap().code == theirs[..]).count();
+        assert_eq!((pipelines.pack().keeps_faces(), own), (!corners, if corners { 6 } else { 0 }), "{crashed}");
+        drop(pipelines);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+}
+
 /// The name a pipeline of one compute program of this pack is kept under.
 fn noted_name(gpu: &Gpu, pack: &Path, hash: u64) -> Name {
     let pack = Arc::new(Pack::open(pack).unwrap());

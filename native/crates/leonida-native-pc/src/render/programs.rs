@@ -203,6 +203,11 @@ impl Programs {
         Programs { pipelines, has_raw: Box::new(|_| false), describe, by_object: RwLock::default(), wait, drawn: None, counts: Counts::default(), failed: Mutex::default(), leave_out }
     }
 
+    /// Whether these read one word of a triangle beside a structure for rays, and not its corners ([`super::pack::Pack::keeps_faces`]).
+    pub(super) fn keeps_faces(&self) -> bool {
+        self.pipelines.pack().keeps_faces()
+    }
+
     /// With the raw forms of `pack`.
     pub(crate) fn with_raw_of(self, pack: Arc<super::pack::Pack>) -> Programs {
         Programs { has_raw: Box::new(move |hash| pack.has_raw(hash, super::desc::Stage::Compute)), ..self }

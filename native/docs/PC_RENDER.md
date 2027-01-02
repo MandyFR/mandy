@@ -1339,9 +1339,28 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
   structures were brought up to date in a frame, 90 buffers were unpacked for them, a dispatch each, and the driver was asked 24 times for a size. Of
   instances it is asked once for each number of them. All work on these structures takes 0.37 to 0.54 ms of a frame there on an RTX 4070 Laptop; what this
   saves of it was not measured in the game. `LEONIDA_NATIVE_RAY_NUMBERS_STAY=0`: as before. The log's line "structures" says how many buffers were unpacked and how many were found as they were.
-* **Corners.** One program (reflections) also looks up where the corners of the triangle lie that a ray hit. Each structure of triangles has them
-  in a pool (`u254`), and a top level has a list, one word for each instance, of where (`u248`, `u249`). The word is `all ones` where there is
+* **Corners.** Six programs (reflections) also look up where the corners of the triangle lie that a ray hit. Each structure of triangles has them,
+  or one word of each (below), in a pool (`u254`), and a top level has a list, one word for each instance, of where (`u248`, `u249`). The word is `all ones` where there is
   none: the program has a path for it.
+* **One word a triangle** (`faces` of `rays.hlsl`, `kept_normal.hlsli` beside the pack's programs). Six programs read those corners, all of the reflections, and make
+  nothing of them but the way the triangle faces: whether a hit takes its light from the finished picture hangs on that (the direction, turned with the instance,
+  along the ray by a tenth at least). So that is what is kept, 4 bytes a triangle for 36. The numbers that an update takes over (above) stand behind the words as they
+  stood behind the corners, 6 bytes more a triangle that came packed, either way. By the log's "triangles beside them X of Y MiB" 71 MiB of
+  corners were in use on an RX 6650 XT with 8 GB, and 176 of the card's memory stood behind them; at the end of 55 drives on an RTX 3090 the middle one had 127 and 184.
+  Eight ninths of what is in use are sure to go (63 and 113 MiB), and as much of the rest (155 and 164 in all) if the idle part shrinks alike: reckoned, not measured in the
+  game yet. A piece of the pool has 256 bytes at the least.
+  The word is the direction laid onto a square, two numbers of 16 bits. On Windows' software card two million made-up triangles of every shape and size were asked the
+  title's question with any ray, from the corners and from the word: 12 answers are others, all within 0.00003 of the limit. With rays laid so that every answer
+  falls within 0.0005 of it, 1.5 in a hundred are, all within 0.0001. What has no direction (corners in a line, one that is no number) has a word of its own and
+  says no, as it did. `renewed/faces.rs` has the test.
+  The six are ours then, compiled from the pack's sources with `LEONIDA_NATIVE_ONE_WORD` (`renewed.rs`, `FACES`; see "Programs newer than the player's pack"): no pack is made
+  again, the next start compiles six pipelines, once. What is written and who reads it go by one decision, found out when the first of the two asks and kept as long as the
+  pack is open (`Pack::keeps_faces`). If ours cannot stand in for one of the six, because a pack has it with other bindings or a mod brings its own, the corners are
+  kept for all as before, and the log says so. In front of the words stands a nought where the corners' count of geometries was: whoever reads corners there all the
+  same finds no triangle. So would the pack's own program where a driver does not get through with ours. So the corners are kept for all as well where one of the six is
+  on the list of those ("Pipelines before play"), from the start on, and the log names it. (What a driver refuses only while the game is there finds no triangle until the
+  next start: its reflections take no light from the picture.) Path tracing's own program
+  tells by that which of the two is kept. `LEONIDA_NATIVE_RAY_FACES=0` keeps the corners.
 * **Smaller copies.** A finished size is written into the engine's own buffer for it; nought there means "not yet, ask again". On NVIDIA cards an update
   neither carries the flag for this nor asks for a size: the driver may hang.
 * **One call, two kinds.** Builds that are asked for in one call run beside each other, but structures of geometry and those of instances never do: those of
@@ -1944,7 +1963,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
   of our textures it named, whole: `HTEX`, then width, height, depth, format, bytes of a row and rows as words, then the rows.
   Its buffers are there as they were right behind the call, in `<shot>-<program>-<entry>.buf`.
   The word `rays` among the hashes keeps all that rays can hit: each list of instances (`-top-<address>.bin`, 64 bytes an instance), every
-  structure's line (`-structures.txt`), what became of each since the start (`-past.txt`), the corners of every triangle (`-corners.bin`) and
+  structure's line (`-structures.txt`), what became of each since the start (`-past.txt`), what is kept of every triangle, its corners or its word (`-corners.bin`) and
   where each structure's are (`-places.bin`).
 * `LEONIDA_NATIVE_RENDER_LEAVE_OUT=<hash>,<hash>`: nothing is drawn or dispatched with these programs (`leave_out.rs`), to find which one does what is
   seen, or stops a card. Their pipelines are not made either. The log says once which they are, and how often each was left out in the line "pipelines".
@@ -2196,6 +2215,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_RENDER_COPY_FIT=0` | a copy between textures is given to the card as large as the engine asks for it, also into a level that is smaller; by itself it is cut to what fits, or the small levels of what is painted on a character (tattoos, dirt) keep what lay in their memory |
 | `LEONIDA_NATIVE_RENDER_WAITS_THERE=0` | a queue waits for a word also when the card has it by then, which ends a call of `ExecuteCommandLists`, as it was (`Signals::is_there`; the log's line "lists" counts them) |
 | `LEONIDA_NATIVE_RAY_FILES_OWN=0` | whatever lies at the address an entry of the engine's names is taken for that file's structure, and what the engine gives back for a file goes even if it is another's by then, as it was (`Rays::is_of`, `file_back`; the log's line "structures" counts both: "of files") |
+| `LEONIDA_NATIVE_RAY_FACES=0` | beside structures for rays the three corners of each triangle are kept, 36 bytes, and not one word for the way it faces, 4; the pack's own six programs of the reflections look them up, as they did ("Structures for rays", "One word a triangle"; the log says at the start which it is, and in the line "structures" how much that takes). From the next start: six pipelines are compiled |
 | `LEONIDA_NATIVE_RAY_BUILDS_NAMED=0` | around builds of structures for rays there is the old wait alone, which says "all" for what has to wait, without the one that names builds on both sides (`rays.rs`, `BEFORE`). For a comparison on a card that is lost with rays on |
 | `LEONIDA_NATIVE_RAY_OLD_WAIT=<0\|1>` | behind the waits around builds of structures for rays stands one of the older kind (`rays.rs`, `waits_the_old_way`): by itself on Intel's cards, where it kept an Arc B580 with rays on. `0`: on none, `1`: on all |
 | `LEONIDA_NATIVE_BUILDS_ROOM_MB=<n>` | each context that records has so many MiB for the builds of structures for rays to work in, at first; without it 32, and 8 on a card with at most 10 GiB (there are eight contexts: 64 MiB of the card and not 256). A build that needs more gets it (`structures.rs`) |

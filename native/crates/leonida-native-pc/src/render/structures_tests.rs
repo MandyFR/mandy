@@ -5,8 +5,10 @@ use super::super::super::records;
 use super::*;
 
 const TRACES: u64 = 0x7ace;
+/// Both sides of what is kept of a triangle as one word.
+const KEPT: &str = include_str!("../../../../pack/shaders/replace/kept_normal.hlsli");
 /// A ray for each of eight places along x, two apart. For each: how far away it hit and what (a hundred numbers of instances, geometries and
-/// triangles), and the hit triangle's corners as they are kept in the pool.
+/// triangles), and the hit triangle's corners as they are kept in the pool. Where a word is kept: three corners that face the same way.
 const RAYS: &str = "
     RaytracingAccelerationStructure scene : register(t248, space1);
     RWByteAddressBuffer places : register(u248, space1);
@@ -33,6 +35,12 @@ const RAYS: &str = "
                 uint count = pool.Load(at), first = pool.Load(at + 4 + 4 * g);
                 all = pool.Load(at + 4 + 4 * count);
                 for (uint c = 0; c < 3; ++c) corner[c] = asfloat(pool.Load3(at + 4 * (count + 2) + 36 * (first + t) + 12 * c));
+                if (count == 0) {
+                    all = pool.Load(at + 8 + 4 * pool.Load(at + 4));
+                    uint word = kept_at(pool, at, g, t);
+                    float3x3 kept = word == 0xffffffff ? (float3x3)0 : kept_corners(pool.Load(word));
+                    for (uint k = 0; k < 3; ++k) corner[k] = kept[k];
+                }
             }
         }
         o.Store2(48 * n, hit);
@@ -40,14 +48,25 @@ const RAYS: &str = "
         for (uint c = 0; c < 3; ++c) o.Store3(48 * n + 12 + 12 * c, asuint(corner[c]));
     }";
 
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct Hit {
     far: f32,
     what: u32,
     all: u32,
     corners: [[f32; 3]; 3],
+    /// They come from the one word that is kept: not the triangle's own, but three that face as it does.
+    by_word: bool,
 }
-const MISS: Hit = Hit { far: 0.0, what: 0, all: 0, corners: [[0.0; 3]; 3] };
+const MISS: Hit = Hit { far: 0.0, what: 0, all: 0, corners: [[0.0; 3]; 3], by_word: false };
+
+/// (Corners to the bit. A word says which way they face, and no more.)
+impl PartialEq for Hit {
+    fn eq(&self, other: &Self) -> bool {
+        let as_one = |a: [f32; 3], b: [f32; 3]| a.iter().zip(&b).all(|(a, b)| (a - b).abs() < 1e-4);
+        let same = if self.by_word || other.by_word { as_one(facing(self), facing(other)) } else { self.corners == other.corners };
+        (self.far, self.what, self.all) == (other.far, other.what, other.all) && same
+    }
+}
 
 /// Where the test has its things, behind [`HIGH`].
 const INSTANCES: u64 = HIGH + 0x4000;
@@ -70,7 +89,16 @@ impl Scene {
 
     /// `hash`: what the program that traces is known by.
     fn of(hash: u64, told: Option<ID3D12GraphicsCommandList7>) -> Option<Scene> {
-        let code = compiled("cs_6_6", RAYS)?;
+        Self::made(hash, told, false)
+    }
+
+    /// `words`: its pack has the programs that look triangles up, as a player's has. So one word is kept of each, and not its corners.
+    fn keeping(words: bool) -> Option<Scene> {
+        Self::made(TRACES, None, words)
+    }
+
+    fn made(hash: u64, told: Option<ID3D12GraphicsCommandList7>, words: bool) -> Option<Scene> {
+        let code = compiled("cs_6_6", &[KEPT, RAYS].concat())?;
         let data = Data {
             stage: COMPUTE,
             roots: [vec![], vec![248], vec![ROOT_UAV, 248, 254]],
@@ -78,7 +106,13 @@ impl Scene {
             ..Data::default()
         };
         let object = Object { programs: vec![(5, hash)], parts: vec![] };
-        let mut d = Desk::with(super::super::super::testgpu::Gpu::get()?, "rays", &[(hash, 3, 0, data.written(), code)], &[object], false, told)?;
+        let mut programs = vec![(hash, 3, 0, data.written(), code)];
+        if words {
+            programs.extend(super::super::super::renewed::faces::as_a_pack_has_them().into_iter().map(|(hash, code)| (hash, 3, 0, Data { stage: COMPUTE, ..Data::default() }.written(), code)));
+            programs.sort_by_key(|p| p.0);
+        }
+        let mut d = Desk::with(super::super::super::testgpu::Gpu::get()?, "rays", &programs, &[object], false, told)?;
+        assert_eq!(d.r.programs.keeps_faces(), words);
         let table = d.layout(2, &[(3, 1)], &[], &[]);
         let program = d.m.take(0x130);
         put(program + 0x108, [0xffu8, 0xff, TABLE_A, 0xff]);
@@ -151,7 +185,8 @@ impl Scene {
         // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
         unsafe { self.d.rec.dispatch([1, 1, 1], None) };
         let float = |w: &u32| f32::from_bits(*w);
-        let hit = |w: &[u32]| Hit { far: float(&w[0]), what: w[1], all: w[2], corners: std::array::from_fn(|c| std::array::from_fn(|i| float(&w[3 + 3 * c + i]))) };
+        let by_word = self.d.r.programs.keeps_faces();
+        let hit = |w: &[u32]| Hit { far: float(&w[0]), what: w[1], all: w[2], corners: std::array::from_fn(|c| std::array::from_fn(|i| float(&w[3 + 3 * c + i]))), by_word };
         self.d.results(96).chunks(12).map(hit).collect()
     }
 }
@@ -161,12 +196,143 @@ fn corners(x: f32, z: f32) -> [[f32; 3]; 3] {
     [[x, 0.0, z], [x + 1.0, 0.0, z], [x, 1.0, z]]
 }
 fn hit(what: u32, z: f32, all: u32, x: f32) -> Hit {
-    Hit { far: z + 10.0, what, all, corners: corners(x, z) }
+    Hit { far: z + 10.0, what, all, corners: corners(x, z), by_word: false }
 }
 
 #[test]
 fn rays_hit_what_the_engine_described() {
-    rays_hit_what_was_described();
+    // (With the triangles' corners kept beside a structure, and with a word of each.)
+    [false, true].into_iter().for_each(rays_hit_what_was_described);
+}
+
+/// Which way a hit triangle faces, by what is kept of it.
+fn facing(hit: &Hit) -> [f32; 3] {
+    let [a, b, c] = hit.corners;
+    let (u, w): ([f32; 3], [f32; 3]) = (std::array::from_fn(|i| b[i] - a[i]), std::array::from_fn(|i| c[i] - a[i]));
+    let n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+    let long = n.iter().map(|v| v * v).sum::<f32>().sqrt();
+    n.map(|v| if long == 0.0 { 0.0 } else { v / long })
+}
+
+/// Triangles that lean each another way, in front of the first three rays: two in one geometry with numbers, one in another with rows of its own that mirror it.
+/// `lean`: how much.
+fn leaning(s: &mut Scene, lean: f32) -> (usize, u64) {
+    leaning_of(s, lean, ALLOW_UPDATE | 4, 0)
+}
+
+fn leaning_of(s: &mut Scene, lean: f32, flags: u32, size: usize) -> (usize, u64) {
+    let (plain, numbers) = (HIGH + 0x100, HIGH + 0x400);
+    put_leaning(s, lean);
+    s.d.write(numbers, &[1 << 16, 2 | 4 << 16, 3 | 5 << 16]);
+    // (From the first one's place to that of the third ray, which goes through the middle of it and not along its edge, and its far side in front.)
+    let moved = s.d.m.of([-1.0f32, 0.0, 0.0, 4.5, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0]);
+    let first = s.geometry([57, 6], [6, 6], 0, numbers, plain, 12);
+    let second = s.geometry([0, 6], [0, 3], moved as u64, 0, plain, 12);
+    s.record(flags, &[first, second], size)
+}
+
+fn put_leaning(s: &Scene, lean: f32) {
+    let corners: [[f32; 3]; 6] = [[0.0, 0.0, 5.0], [1.0, 0.0, 5.0 + lean], [0.0, 1.0, 5.0 - 2.0 * lean], [2.0, 0.0, 6.0], [3.0, 0.0, 6.0 - lean], [2.0, 1.0, 6.0 + 0.5 * lean]];
+    s.d.write(HIGH + 0x100, &corners.iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+}
+
+/// What rays find is the same whether a triangle's corners are kept or one word: where and what they hit, how many triangles there are, and which way each faces. So
+/// it is when the structure is brought up to date, with its triangles turned another way. And the word takes a ninth.
+#[test]
+fn a_word_is_kept_of_each_triangle_where_its_readers_are_ours() {
+    let seen = |words: bool| {
+        let mut s = Scene::keeping(words)?;
+        let (record, at) = leaning(&mut s, 0.25);
+        // SAFETY: a record of the test's.
+        unsafe { s.d.rec.build(&[record], &[at], &[0]) };
+        s.top(&[(0.0, 1, at)]);
+        let before = s.hits();
+        put_leaning(&s, -0.75);
+        // SAFETY: as above.
+        unsafe { s.d.rec.build(&[record], &[at], &[1]) };
+        s.top(&[(0.0, 1, at)]);
+        let after = s.hits();
+        assert_eq!(s.d.r.rays.counts.updated.load(Relaxed), 1, "brought up to date, not built anew");
+        s.d.quiet();
+        // (The program of the test reads either kind, so the rays do not say which it is: the first word does, a nought or how many geometries there are.)
+        let gpu = s.d.gpu.clone();
+        Some((before, after, s.d.r.rays.bytes_beside(2, 3), s.d.r.rays.kept(&gpu, at)[0]))
+    };
+    let (Some(corners), Some(words)) = (seen(false), seen(true)) else { return };
+    assert_eq!((corners.2, words.2), (4 * 4 + 3 * 36, 4 * 5 + 3 * 4));
+    assert_eq!((corners.3, words.3), (2, 0), "each keeps its own kind");
+    assert_eq!((&corners.0, &corners.1), (&words.0, &words.1));
+    // (That they were hit, and that the word says something: three ways, none of them another's.)
+    let ways: Vec<_> = words.0[..3].iter().map(facing).collect();
+    assert!(words.0[..3].iter().all(|h| h.all == 3) && ways.iter().all(|w| w[2].abs() > 0.5) && ways[0] != ways[1] && ways[1] != ways[2] && ways[0] != ways[2], "{:?}", words.0);
+    assert!((facing(&words.0[0])[0] - facing(&words.1[0])[0]).abs() > 0.3, "turned with the structure");
+    assert_eq!(words.0[3..], [MISS; 5]);
+}
+
+/// What is kept goes along with a structure's smaller copy, and is written anew where that is brought up to date, also of a geometry with rows of its own: the same
+/// words as of one that is built from those corners. They are read from the pool and not found by rays: with Windows' software card rays miss such a copy, or
+/// hit it where it was before, whoever makes it.
+#[test]
+fn what_is_kept_follows_a_smaller_copy_that_is_brought_up_to_date() {
+    let Some(mut s) = Scene::keeping(true) else { return };
+    let size = s.size_object(SIZES);
+    let (record, at) = leaning_of(&mut s, 0.25, ALLOW_UPDATE | ALLOW_COMPACTION | 4, size);
+    let gpu = s.d.gpu.clone();
+    // (A look runs what was recorded.)
+    let kept = |s: &mut Scene, at: u64, again: Option<u8>| {
+        if let Some(again) = again {
+            // SAFETY: a record of the test's.
+            unsafe { s.d.rec.build(&[record], &[at], &[again]) };
+        }
+        s.top(&[(0.0, 1, at)]);
+        s.hits();
+        s.d.r.rays.kept(&gpu, at)
+    };
+    let first = kept(&mut s, at, Some(0));
+    assert_eq!((first.len(), &first[..5]), (8, &[0, 2, 0, 2, 3][..]), "a nought, two geometries, where each begins, three triangles, a word for each");
+    let bytes = s.d.memory(SIZES, 2)[0];
+    let small = s.d.r.rays.take(bytes.into()).expect("memory for a smaller one");
+    // SAFETY: as above.
+    unsafe { s.d.rec.make_small(&[at], &[small]) };
+    assert_eq!(kept(&mut s, small, None), first, "it goes along");
+    put_leaning(&s, -0.75);
+    let moved = kept(&mut s, small, Some(1));
+    assert_eq!(s.d.r.rays.counts.updated.load(Relaxed), 1, "brought up to date, not built anew");
+    // SAFETY: the record of the test's: how much memory its structure takes.
+    let whole = unsafe { get::<u64>(record) };
+    let other = s.d.r.rays.take(whole).expect("memory for another");
+    assert_eq!(moved, kept(&mut s, other, Some(0)), "as of one that is built from these corners");
+    assert!(moved[..5] == first[..5] && (5..8).all(|n| moved[n] != first[n]), "{first:x?} and {moved:x?}");
+    s.d.quiet();
+}
+
+/// What is kept beside structures is said when the renderer is made, and stays so while it has any: another one in the same process that keeps the other kind, made and
+/// used in between, changes nothing of what the first writes and reads.
+#[test]
+fn what_is_kept_of_triangles_never_changes_while_structures_are_there() {
+    let (Some(mut words), Some(mut corners)) = (Scene::keeping(true), Scene::keeping(false)) else { return };
+    let build = |s: &mut Scene| {
+        let (record, at) = leaning(s, 0.25);
+        // SAFETY: a record of the test's.
+        unsafe { s.d.rec.build(&[record], &[at], &[0]) };
+        at
+    };
+    let first = build(&mut words);
+    let other = build(&mut corners);
+    let second = build(&mut words);
+    words.top(&[(0.0, 1, first), (8.0, 2, second)]);
+    corners.top(&[(0.0, 1, other)]);
+    let (by_word, by_corners) = (words.hits(), corners.hits());
+    for n in 0..3 {
+        assert_eq!(by_word[n], by_corners[n], "{n}");
+        assert_eq!(Hit { what: by_corners[n].what, ..by_word[n + 4] }, by_corners[n], "{n}, the second of them");
+    }
+    assert!(by_corners[..3].iter().all(|h| h.all == 3 && facing(h)[2].abs() > 0.5));
+    // (As above: what the rays find does not say which kind was written.)
+    let begins = |s: &Scene, at: u64| s.d.r.rays.kept(&s.d.gpu, at)[0];
+    assert_eq!([begins(&words, first), begins(&corners, other), begins(&words, second)], [0, 2, 0], "each renderer writes its own kind, whoever was made last");
+    words.d.quiet();
+    corners.d.quiet();
 }
 
 /// The same with the care AMD's driver wants, which changes nothing of what is hit.
@@ -174,7 +340,7 @@ fn rays_hit_what_the_engine_described() {
 fn rays_hit_what_the_engine_described_on_a_card_of_amds() {
     use super::super::super::card::{Radeon, TEST_RADEON};
     TEST_RADEON.set(Some(Radeon::Rdna2));
-    rays_hit_what_was_described();
+    rays_hit_what_was_described(false);
 }
 
 /// And with what Intel's driver is spared.
@@ -182,7 +348,7 @@ fn rays_hit_what_the_engine_described_on_a_card_of_amds() {
 fn rays_hit_what_the_engine_described_on_a_card_of_intels() {
     use super::super::super::card::{Intel, TEST_INTEL};
     TEST_INTEL.set(Some(Intel::Other));
-    rays_hit_what_was_described();
+    rays_hit_what_was_described(false);
     TEST_INTEL.set(None);
 }
 
@@ -1181,8 +1347,8 @@ fn rays_go_through_no_structure_of_geometry() {
     s.d.quiet();
 }
 
-fn rays_hit_what_was_described() {
-    let Some(mut s) = Scene::new() else { return };
+fn rays_hit_what_was_described(words: bool) {
+    let Some(mut s) = Scene::keeping(words) else { return };
     s.d.r.rays.wait(false);
     // Nothing is shown, and then something nobody built: rays hit nothing.
     assert_eq!(s.hits(), [MISS; 8]);
@@ -1290,13 +1456,14 @@ fn rays_hit_what_was_described() {
 }
 
 /// Packed triangles of what moves are unpacked when it is built, and its updates find them so: also those of its smaller copy. Where the record names other
-/// numbers, and where it is built anew, they are unpacked again. What rays hit is the same as with each update unpacking them.
+/// numbers, and where it is built anew, they are unpacked again. What rays hit is the same as with each update unpacking them. And so it is where one word is kept of
+/// each triangle, and not its corners.
 #[test]
 fn an_update_finds_its_triangles_as_they_were_unpacked() {
     use super::super::super::rays::TEST_STAY;
-    let run = |stay: bool| {
+    let run = |stay: bool, words: bool| {
         TEST_STAY.set(Some(stay));
-        let s = Scene::new();
+        let s = Scene::keeping(words);
         let Some(mut s) = s else { return None };
         let (place, beside, packed, other) = (HIGH + 0x100, HIGH + 0x200, HIGH + 0xc04, HIGH + 0xd04);
         // (As in `rays_hit_what_was_described`: triangle 0 is the second three corners, triangle 1 the first.)
@@ -1356,9 +1523,14 @@ fn an_update_finds_its_triangles_as_they_were_unpacked() {
         s.d.quiet();
         Some(seen)
     };
-    let both = [true, false].map(run);
-    TEST_STAY.set(None);
-    assert_eq!(both[0], both[1]);
+    let [by_corners, by_word] = [false, true].map(|words| {
+        let both = [true, false].map(|stay| run(stay, words));
+        TEST_STAY.set(None);
+        assert_eq!(both[0], both[1], "words: {words}");
+        both[0].clone()
+    });
+    // (The numbers stand behind the words, where they stood behind the corners.)
+    assert_eq!(by_corners, by_word);
 }
 
 /// The builds a list was told of since the last time, and for each of them where from, with which notes and flags.

@@ -273,6 +273,12 @@ A view declared with `positions` adds to the interface:
   with positions, 3b + 2 normals of length 0; at 12 lanes at the facing test, at 13 lanes passing it. The
   diagnostics report prints them per frame.
 
+The six replacements that read a copy do it through `kept_normal.hlsli`: `rt_triangle` finds the place, `RT_CORNERS(tri)` stands once in
+front of the reads, `RT_CORNER(tri, bytes)` and `RT_CORNER3(tri, bytes)` are the reads. As the pack compiles them they are the loads from the pool they
+always were. The native renderer compiles the same sources with `LEONIDA_NATIVE_ONE_WORD` for a pool that has one word a triangle, the way it
+faces, and no corners: there the three corners are made of that word, face the same way and lie anywhere. So nothing but the direction
+may be made of them. A replacement that wants more of a corner cannot have it that way.
+
 All three are root UAVs (`RWByteAddressBuffer`), read only but the counters: the pool is written on one list
 and read on others, on both queues, so it stays in unordered access. Root views have no bounds: read an
 instance array only at an index a committed hit of its own top level gives, and a copy only through its

@@ -1166,6 +1166,10 @@ fn after_a_crash(pipelines: &Pipelines, sheet: &Sheet) -> (HashMap<Name, usize>,
         }
         sheet.listed.fetch_add(1, Release);
     });
+    // (No program was asked for yet: what is made from here on is what the game will take.)
+    if let Some(broken) = pipelines.broken() {
+        pipelines.pack().goes_by(broken);
+    }
     if !suspects.is_empty() {
         tracing::warn!("PC renderer: the process that compiled before crashed; {} pipelines that were in hand then are made first, one at a time:", suspects.len());
         suspects.iter().for_each(|(name, &at)| tracing::warn!("PC renderer: was in hand: {name:032x} {}", sheet.hand.called(at)));
