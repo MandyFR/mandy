@@ -33,22 +33,24 @@ pub(super) fn able(can: Map) -> Result<u32, String> {
     }
     if number(c"FrameGeneration.Available") != Some(1) {
         let without = arch() == Arch::AmpereTuring;
-        return Err(none(without, super::unlocker::meant(), number(c"FrameGeneration.FeatureInitResult")));
+        let has = matches!(arch(), Arch::Ada | Arch::Blackwell) && !crate::panels::on_wine();
+        return Err(none(without, super::unlocker::meant(), has, number(c"FrameGeneration.FeatureInitResult")));
     }
     Ok(super::unlocker::most(can.get(slot::GET_U32, c"DLSSG.MultiFrameCountMax").unwrap_or(1)).clamp(1, MOST))
 }
 
 /// `without`: the card is of a series NVIDIA makes it for only from the next one on. (The driver says the same of that as of a file that is missing,
 /// and a player with a whole one looked for what was broken.) `unlocked`: MFG Unlocker is turned on, which Streamline's pictures come through, and not ours, whether or
-/// not it went in.
-fn none(without: bool, unlocked: bool, why: Option<u32>) -> String {
+/// not it went in. `has`: NVIDIA makes it for the card, and this is Windows.
+fn none(without: bool, unlocked: bool, has: bool, why: Option<u32>) -> String {
     if without && unlocked {
         return "with MFG Unlocker it is Streamline that makes them on this card, not Mandy's own path; the lines about Streamline say how that goes".into();
     }
     if without {
         return "it needs an RTX 40 or 50, or MFG Unlocker turned on before the start on an RTX 20 or 30; no file is missing. FSR's frame generation runs on this card".into();
     }
-    format!("this card, driver or Windows has none, or nvngx_dlssg.dll is missing ({why:x?})")
+    let windows = if has { "; NVIDIA wants hardware-accelerated GPU scheduling on" } else { "" };
+    format!("this card, driver or Windows has none, or nvngx_dlssg.dll is missing ({why:x?}){windows}")
 }
 
 /// What a feature is made for.
@@ -131,12 +133,15 @@ fn only_a_want_of_it_on_the_card_holds_for_every_picture() {
 #[cfg(test)]
 #[test]
 fn a_card_without_it_is_told_so_and_not_of_a_missing_file() {
-    let older = none(true, false, Some(0xbad0_0001));
+    let older = none(true, false, false, Some(0xbad0_0001));
     assert!(older.contains("RTX 40") && older.contains("FSR") && older.contains("MFG Unlocker") && !older.contains("dll"), "{older}");
-    let unlocked = none(true, true, Some(0xbad0_0001));
+    let unlocked = none(true, true, false, Some(0xbad0_0001));
     assert!(unlocked.contains("Streamline") && !unlocked.contains("RTX 40") && !unlocked.contains("dll"), "{unlocked}");
-    let other = none(false, true, Some(0xbad0_0001));
-    assert!(other.contains("nvngx_dlssg.dll") && other.contains("bad00001"), "{other}");
+    // What Windows has to have on helps only whoever has a card for it.
+    for has in [false, true] {
+        let other = none(false, true, has, Some(0xbad0_0001));
+        assert!(other.contains("nvngx_dlssg.dll") && other.contains("bad00001") && other.contains("GPU scheduling") == has, "{other}");
+    }
 }
 
 /// What one frame's pictures are made of.

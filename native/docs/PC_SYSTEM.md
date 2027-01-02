@@ -107,6 +107,10 @@ instruction each that reads a number of ours. It has not been measured in the ga
 | `jobs` | workers look a moment longer for the next job before they sleep (below) |
 | `job_share` | every job counts for a whole worker when the engine wakes them (`LEONIDA_NATIVE_JOB_SHARE=0`: as the engine has it) |
 | `waits` | where the main thread waits long, for a long frame's line (`LEONIDA_NATIVE_WAIT_PLACES=0`: not); a main thread that looks before it sleeps (`LEONIDA_NATIVE_WAIT_LOOK`); only when asked for, where every frame waits (`LEONIDA_NATIVE_WAITS=1`) |
+| `ray_gather` | with ray tracing, the walk over all there is for what rays may hit is ours, with the engine's results byte for byte. Where the processor has room (12 logical processors, six fast cores) a thread of ours makes blocks of it ahead, which the engine's job takes over in their order (`LEONIDA_NATIVE_RAY_GATHER=alone`: without that thread; `=0`: the engine's own walk) |
+| `early_lists` | where the next job of a frame is not done yet, eight lists that are go to the card without waiting for 32 (`LEONIDA_NATIVE_EARLY_LISTS=0`: 32, as the engine has it) |
+| `shorter` | loops of the engine's jobs in fewer steps, in the bytes they stand in, with the same results: the best of many weights (`LEONIDA_NATIVE_JOB_WEIGHTS`), short lists and the boxes of children (`LEONIDA_NATIVE_JOB_LISTS`), what is seen and what is loaded (`LEONIDA_NATIVE_JOB_SEEN`); each with `=0` as the engine has it, and so without AVX2 |
+| `ray_rows` | what a structure of instances is built from is written a row at once, not word by word (`LEONIDA_NATIVE_RAY_ROWS=0`: the engine's own loop) |
 | `ranges`, `tables` | two races between recording threads that a PC's speed brings out |
 | `textures` | streaming of textures names files and levels instead of memory |
 | `small` | the upscaler there is only on the console; a limit on how far the camera turns in a frame; how far reflected light reaches at the finest quality; the limit on how far apart the light's probes are, which the engine overwrote (after "ultra" every other quality was dark, dotted and slow); probes twice as far apart at "ultra" in pictures so large that a ray's 16 bits cannot name them all (above 2560x1440 the lower part had no light but that of lamps); the dark edges when aiming |
@@ -415,6 +419,18 @@ menu's row `cores` (`LEONIDA_NATIVE_CORES=ccd`; `free`, the default: Windows dec
 alike: a wish with `SetProcessDefaultCpuSets`, not a mask, taken back at once when the row is off. The threads that make pipelines and read files are
 excepted. It is offered where two pieces have six cores or more. Nothing of the kind happens by itself: on processors of the same kind some players
 had fewer long frames with it, others more.
+
+How many threads record a frame goes by the processor: half of its logical processors, six at least and eight at most. `LEONIDA_NATIVE_SUBRENDER_WORKERS=6` to `8` says
+another number, `5` leaves the title its own five and its compute queue. With `auto` it is two fewer than the cores (Intel's small ones are not counted): the title's
+five on up to seven cores, six on eight, eight from ten on. An added thread costs the render thread time also while it records nothing, and on a laptop with six fast cores
+eight of them do not all find one. Six and seven only where the compute queue stays on with them (`LEONIDA_NATIVE_ASYNC_KEPT`, by itself on NVIDIA's cards): without it the
+card waits for what fewer threads record, so there `auto` changes nothing from eight cores on. Not measured yet, so it has to be asked for.
+
+Where a processor has fast and slow cores, `LEONIDA_NATIVE_THREAD_PLACES=1` has the threads that draw and record prefer the fast ones, and the two no frame waits for, which
+decode films and find ways for people, the slow ones (at least four of them): wishes again, by what the engine makes a thread for. Left where Windows puts them are the
+engine's workers, which do both kinds of work, the sound, the thread that loads the world, which would bring things later, and our own threads that make pipelines
+ahead: one of those on a slow core may hold the lock of Windows' file of pipelines while a frame waits for it (`driver_aside.rs`). In samples of a drive through a city the
+two threads behind a frame were 0.3 % of what the game computes, the one that loads the world 0.4 %. Not measured in play yet, and off.
 
 ## The network
 

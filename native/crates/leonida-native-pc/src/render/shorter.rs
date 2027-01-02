@@ -47,12 +47,25 @@
 //! packed and what is handed on weighs most: 3 to 37 % and 19 to 24 % less than the pack's packed form, with the same values bit for bit.
 //! The shadows of the foliage with bones (9b330a4c, and ff2afa5e, whose leaves flutter) share the wind in the same way: 45 to 51 % less than the pack's where there is
 //! wind, a third less with sixteen things to a group, 3 to 10 % less without wind.
+//! Seven more rigid ones have four vertices to a thread and all their reads in front: 9bfc2a16, 8f690b0f, 41746154, 3a087a87, 89036e16, ba8d52f4 and cf43bdbf take
+//! 25 to 53 % less than the pack's, and packed 28 to 54 % less than its packed form, with the same words (made-up draws with a real pixel program behind, RTX 4070 Laptop).
+//! Fifteen that draw rigid things into the depth and the shadow maps (`rigid_depth_one.hlsli`, `rigid_depth_many.hlsli`) keep back what cannot be in the picture they draw: a group
+//! hands on nothing if the box of its thing, or all its vertices, lie beyond one side of that very picture, which for a shadow is the light's. What is merely in front or behind is
+//! handed on, for a shadow falls from there. Of what the pack's hand on, every triangle whose corners are not all beyond one and the same side is there, word for
+//! word (`beside` in `alike/mesh.rs`: views from anywhere, a light's far and near). 12 to 24 % less where nearly all is in the picture, 17 to 61 % where most is not.
+//! Three more shadows of foliage share the wind in that way (55157e53 and 93b71eca, props that stand still; 910b4be0, with bones, by a lamp): 31 to 58 % less in wind (one draw of 910b4be0
+//! 8 %), 8 to 15 % less without. With 32 things of three vertices to a group 910b4be0 and 93b71eca are 3 and 7 % slower, as the two before them.
+//! Plants that sway in layers, in the picture (903776ba): 50 to 84 % less in wind, as the pack's without, packed or not. Every place and every triangle is the same; a direction
+//! ends on another last bit of its half in up to 33 of ten thousands of vertices, and the place of the frame before on one of its float in up to 10.
+//! fd08d25a is 0a2ea81c with a second set of directions: 23 to 39 % less, packed 10 to 38 % less than the pack's packed form.
+//! Rigid things in layers that fade with distance (`rigid_layers.hlsli`, four vertices to a thread): 3e6992c0, 34 % less, and 792314ea, 31 to 32 %, with the same words. Cards of
+//! other makers keep the form 792314ea had before.
 //!
-//! With AMD's and Intel's cards a few compute programs are on: those that count on nothing an NVIDIA card does (no number of lanes, no order among threads, no `fast` flag
+//! With Intel's cards a few compute programs are on: those that count on nothing an NVIDIA card does (no number of lanes, no order among threads, no `fast` flag
 //! by which a driver may take sums apart) and came out the same bit for bit as what the pack has there. Held against the pack of Intel's Arc A cards, on an RTX 4070
 //! Laptop: 10efcf59 -89 to -92 %, 2809db6c -71 to -85 %, 9d1d228b -73 to -88 %, fd465200 -53 %. No Intel or AMD card was timed. The first three work with whole numbers and with the
-//! least and greatest of some, and AMD's cards have 10efcf59 (the other two are longer than what their pack has); that pack's own asks for waves of 64 lanes and did not run beside them here. Its grid is another
-//! program, in whose place ours does not fit. Intel's cards have five more:
+//! least and greatest of some, and would do for AMD's cards too; that pack's own asks for waves of 64 lanes and did not run beside them here, two of the three are longer than what the
+//! pack of an RX 6000 has, and nobody has run them on a Radeon: so none is on there (`ON_AMD`). Intel's cards have five more:
 //! * d3e5b737, the lights of each cell, with what the program read in a street by night and by day (117 and 60 lights, most of them cones), and with made-up
 //!   lights. The packs of NVIDIA's and Intel's cards part at one thing alone: a tube whose axis is nought, endless or no number. By the game's own rule it is in
 //!   reach of every cell; the clean-up NVIDIA's pack gets has a least number before the root (`lean_simplify_legacy_muls`), and without its four such bounds that
@@ -71,7 +84,9 @@
 //!   from the first lane;
 //! * 3b471c12, 4e65e428, 565cc0b3, 68029c67, 84cab312, 8f9eb68d, 9146291b, 93cbd0fb and e6d8226a were never held against the pack's own off the game.
 //!
-//! Of 31 more of the game's programs the pack's code is, word for word, that of one of these, and so is what they bind: ours runs in their place too.
+//! Of many more of the game's programs the pack's code is, word for word, that of one of these, and so is what they bind. 31 have rows of their own; the others are found
+//! in the pack by the digest it has of both (`Pack::shorter_name`), and with NVIDIA's cards ours runs in their place too. Left out are mesh programs the pack has a packed
+//! form of where ours has none: what is handed on weighs more.
 //! `LEONIDA_NATIVE_SHORTER=0` turns them off, `=1` on, `=<hash>[,...]` all but those named.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -122,9 +137,10 @@ pub(super) fn all() -> Vec<(u64, Stage)> {
     on_a_card(true, ALL).map(|s| (s.hash, s.stage)).collect()
 }
 
-/// Those that are on with AMD's cards where nothing is said (see the module), and with Intel's. (2809db6c and 9d1d228b were on with AMD's too: they have twice the
-/// lines and six times the reads of what the pack of the RX 6000 has in their place, and no such card has timed them.)
-const ON_AMD: &[u64] = &[0x10ef_cf59_eb60_cca7];
+/// Those that are on with AMD's cards where nothing is said: none yet. Three were meant to be from 1 January 2027 on and never ran there, for whose card it is
+/// was said too late. Each comes back once somebody has timed it on a Radeon.
+const ON_AMD: &[u64] = &[];
+/// And with Intel's (see the module).
 const ON_INTEL: &[u64] = &[
     0x10ef_cf59_eb60_cca7, 0x2809_db6c_31de_483d, 0x2f03_a2df_1050_3cef, 0x65de_113e_23fa_4fdd, 0x804b_342c_b4b9_d1e9, 0x9d1d_228b_02e5_6a96,
     0xb22a_16a1_7897_6e1b, 0xd3e5_b737_ea7c_c150, 0xfd46_5200_3220_8bed,
@@ -187,10 +203,10 @@ fn off() -> &'static Off {
     static OFF: OnceLock<Off> = OnceLock::new();
     OFF.get_or_init(|| {
         let off = Off::read(std::env::var("LEONIDA_NATIVE_SHORTER").ok().as_deref(), VENDOR.load(Relaxed), ON_RTX50.load(Relaxed));
-        if let Off::AllBut(on) = off {
-            tracing::info!("PC renderer: {} programs of the game in a shorter form, those that are on with this kind of card (LEONIDA_NATIVE_SHORTER=0: none, =1: all there are)", on.len());
-        } else if off != Off::All {
-            tracing::info!(but = ?off, "PC renderer: programs of the game in a shorter form (LEONIDA_NATIVE_SHORTER)");
+        match &off {
+            Off::All | Off::AllBut([]) => {}
+            Off::AllBut(on) => tracing::info!("PC renderer: {} programs of the game in a shorter form, those that are on with this kind of card (LEONIDA_NATIVE_SHORTER=0: none, =1: all there are)", on.len()),
+            _ => tracing::info!(but = ?off, "PC renderer: programs of the game in a shorter form (LEONIDA_NATIVE_SHORTER)"),
         }
         off
     })
@@ -246,6 +262,17 @@ impl Shorter {
     }
 }
 
+/// Every program there is one for on this card, for what the game has under further hashes (`Pack::shorter_name`). With other cards than NVIDIA's those stay as they are.
+pub(super) fn names() -> impl Iterator<Item = (u64, Stage)> {
+    let nvidia = ON_NVIDIA.load(Relaxed);
+    on_a_card(nvidia, ALL).filter(move |_| nvidia).map(|s| (s.hash, s.stage))
+}
+
+/// Whether mesh program `hash` is there in a packed form too.
+pub(super) fn has_packed(hash: u64) -> bool {
+    ALL_PACKED.iter().any(|s| s.hash == hash)
+}
+
 /// The shorter code of program `hash`, of which a pack has `code` and `bindings`.
 pub(super) fn of(hash: u64, stage: Stage, bindings: &[u8], code: &[u8]) -> Option<&'static [u8]> {
     on(ON_NVIDIA.load(Relaxed), off(), ALL, hash, stage, bindings, code)
@@ -285,8 +312,10 @@ pub(super) fn named() -> super::compiled::Name {
 
 fn named_by(nvidia: bool, off: &Off, lists: &[&[Shorter]]) -> super::compiled::Name {
     use super::compiled::{NAMELESS, name};
-    let run = lists.iter().flat_map(|all| on_a_card(nvidia, all)).filter(|s| !off.has(s.hash));
-    run.fold(NAMELESS, |of, s| name(name(of, &s.hash.to_le_bytes()), blake3::hash(s.code).as_bytes()))
+    let mut run = lists.iter().flat_map(|all| on_a_card(nvidia, all)).filter(|s| !off.has(s.hash)).peekable();
+    // (The word is there since a program runs under all the hashes the game has it under.)
+    let begins = if nvidia && run.peek().is_some() { name(NAMELESS, b"and its twins") } else { NAMELESS };
+    run.fold(begins, |of, s| name(name(of, &s.hash.to_le_bytes()), blake3::hash(s.code).as_bytes()))
 }
 
 /// Those of `all` for a card. Of a program with two rows NVIDIA's cards have the first and others the second.
@@ -390,6 +419,16 @@ mod tests {
         }
     }
 
+    /// The light at the rim is a power of one less the cosine: nought where a surface is seen straight on, and the logarithm of that is endless. An exponent of
+    /// nought times it is no number, and nothing behind it ends one on the way into the picture. The pack's own asks for that exponent strictly.
+    #[test]
+    fn the_rims_power_of_nought_is_no_drivers_to_leave_out() {
+        for hash in [0x1702_071f_810b_ed34, 0x1cd9_bc63_4417_a981, 0x48e7_4d16_cbfa_45e3, 0xa9a0_b814_cd93_8ec0] {
+            let forms: Vec<[usize; 2]> = ALL.iter().filter(|s| s.hash == hash).map(|s| Listing::of(s.code).guarded_powers()).collect();
+            assert!(forms.len() >= 2 && forms.iter().all(|&powers| powers == [1, 0]), "{hash:016x}: of so many powers so many ask by a `fast` question: {forms:?}");
+        }
+    }
+
     /// The journal names what the pack leaves aside, with the reason: not what runs, what is off, nor what the pack has not.
     #[test]
     fn what_is_left_aside_is_named() {
@@ -457,7 +496,7 @@ mod tests {
         let out: Vec<u64> = on_a_card(true, ALL).map(|s| s.hash).filter(|&hash| rtx50.has(hash)).collect();
         assert_eq!((out.len(), out.iter().all(|hash| NOT_ON_RTX50.contains(hash)), asked), (2, true, Off::None));
         for (vendor, grid) in [(AMD, false), (INTEL, true)] {
-            assert!(unsaid(vendor).iter().all(|off| !off.has(0x10ef_cf59_eb60_cca7) && off.has(0x2809_db6c_31de_483d) != grid && off.has(0x3b47_1c12_2be7_9b3e) && off.has(0xfd46_5200_3220_8bed) != grid && off.has(0xd3e5_b737_ea7c_c150) != grid), "{vendor:x}");
+            assert!(unsaid(vendor).iter().all(|off| off.has(0x2809_db6c_31de_483d) != grid && off.has(0x3b47_1c12_2be7_9b3e) && off.has(0xfd46_5200_3220_8bed) != grid && off.has(0xd3e5_b737_ea7c_c150) != grid), "{vendor:x}");
         }
     }
 
@@ -526,6 +565,20 @@ mod tests {
             let runs = whole.program(s.hash, s.stage).unwrap();
             assert!(whole.packed(s.hash, s.stage, &runs.code).is_some_and(|code| *code == *s.code), "{:016x}, packed", s.hash);
         }
+        // A program the game has under several hashes runs under all of them, and only where the pack's two are the same bytes and bind the same.
+        let named: std::collections::HashMap<(u64, Stage), &Shorter> = on_a_card(true, ALL).map(|s| ((s.hash, s.stage), s)).collect();
+        let mut twins = Vec::new();
+        for (hash, stage) in whole.programs().filter(|of| !named.contains_key(of)) {
+            let code = whole.program(hash, stage).unwrap().code;
+            let Some(ours) = whole.own(hash, stage, &code).and_then(|_| named.values().find(|s| s.stage == stage && *s.code == *code)) else { continue };
+            let parts = pack.parts(hash, stage);
+            assert!(named.values().any(|s| s.stage == stage && s.code == ours.code && pack.parts(s.hash, stage) == parts), "{hash:016x} runs as {:016x} and is another", ours.hash);
+            // (What an RTX 50 does without has no other way in.)
+            assert!(!NOT_ON_RTX50.iter().any(|out| pack.parts(*out, stage) == parts) || NOT_ON_RTX50.contains(&ours.hash), "{hash:016x}");
+            twins.push(hash);
+        }
+        println!("{} programs, and {} more the game has under another hash", named.len(), twins.len());
+        assert!(!twins.is_empty());
         // And the pack's own is there for a driver that refuses one.
         // (Unless it is the same: a pack made since has one of our sources itself.)
         let none = |s: &&Shorter| pack.own(s.hash, s.stage, s.code).is_none() && !pack.is_its_own(s.hash, s.stage, s.code);

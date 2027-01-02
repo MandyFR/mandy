@@ -57,8 +57,8 @@ const MAX_ANSWER: u64 = 256;
 const MAX_NOW: u64 = 16 * 1024;
 /// What a refusal says of the launcher that sends it: its name, without the version it says everywhere else.
 const NO_VERSION: &str = "Mandy-Launcher";
-/// Never two questions closer than this.
-const ASK_EVERY: Duration = Duration::from_secs(5 * 60);
+/// Never two questions closer than this. (Of a day's 100,000 questions the relay may answer, a third were this one when it was asked every five minutes.)
+const ASK_EVERY: Duration = Duration::from_secs(30 * 60);
 /// How long a launcher that closes, out of sight by then, waits for the end of its game to leave.
 const AT_CLOSE: Duration = Duration::from_millis(500);
 /// More than ever play a game at once: a number that is not a count.

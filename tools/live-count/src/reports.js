@@ -95,6 +95,10 @@ export function readBack(text) {
 /** What tells one answer from the next: how it begins, as the launcher shows it. */
 const begins = answer => [...answer.replaceAll('\r\n', '\n').trim()].slice(0, 200).join('')
 
+/** A bug by its name and its reports (`<bug>#<number>`), as a stretch of the names in order (`$` comes right after `#`): only those are read. */
+const OF_BUG = 'bug = ? OR (bug >= ? AND bug < ?)'
+const ofBug = key => [key, `${key}#`, `${key}$`]
+
 /** Keeps the bugs seen and writes them to Discord, inside the object that holds the counts. */
 export class Reports {
   constructor(sql, env, clock, send) {
@@ -113,11 +117,15 @@ export class Reports {
     sql.exec('CREATE TABLE IF NOT EXISTS posts (bug TEXT PRIMARY KEY, post TEXT NOT NULL) WITHOUT ROWID')
     // Where we are with each report, for the launcher it came from: it asks by the number.
     sql.exec('CREATE TABLE IF NOT EXISTS followed (bug TEXT PRIMARY KEY, number INTEGER NOT NULL, state TEXT NOT NULL, said TEXT NOT NULL, version TEXT NOT NULL DEFAULT \'\') WITHOUT ROWID')
+    // Every launcher whose player sent a report asks by its number, and a row looked at counts even if it is not the one: the Free plan
+    // has five million a day.
+    sql.exec('CREATE INDEX IF NOT EXISTS followed_number ON followed (number)')
+    sql.exec('CREATE INDEX IF NOT EXISTS bugs_at ON bugs (at)')
     // What tells the player of a report from others who know its number, and whether they wrote back to our last answer.
     sql.exec('CREATE TABLE IF NOT EXISTS talks (number INTEGER PRIMARY KEY, key TEXT NOT NULL, back INTEGER NOT NULL)')
     // The number of the last report: kept by itself, so that it only goes up. It begins above those written by hand there are.
     sql.exec('CREATE TABLE IF NOT EXISTS numbers (name TEXT PRIMARY KEY, last INTEGER NOT NULL) WITHOUT ROWID')
-    sql.exec(
+    if (!sql.exec('SELECT last FROM numbers WHERE name = ?', BY_HAND).toArray().length) sql.exec(
       `INSERT OR IGNORE INTO numbers SELECT '${BY_HAND}', MAX(COALESCE(MAX(CASE WHEN bug = '${BY_HAND}' THEN reports END), 0), COALESCE(MAX(CASE WHEN bug GLOB '${BY_HAND}-[0-9]*' THEN CAST(SUBSTR(bug, ${BY_HAND.length + 2}) AS INTEGER) END), 0)) FROM bugs`,
     )
   }
@@ -304,7 +312,7 @@ export class Reports {
 
   /** The posts of a bug, or the one of a report (`<bug>#<number>`). */
   postsOf(key) {
-    return this.sql.exec('SELECT bug, post FROM posts WHERE bug = ? OR SUBSTR(bug, 1, ?) = ?', key, key.length + 1, `${key}#`).toArray()
+    return this.sql.exec(`SELECT bug, post FROM posts WHERE ${OF_BUG}`, ...ofBug(key)).toArray()
   }
 
   /** A report's post in the forum; undefined where Discord refuses. */
@@ -332,11 +340,11 @@ export class Reports {
    *  title would write a line in the post each time). Of a bug, in all its reports that are not done with. */
   async moveOn(key, say, state, version = '') {
     this.sql.exec(
-      `UPDATE followed SET state = ?, version = ?, said = CASE ? WHEN '' THEN said ELSE ? END WHERE bug = ? OR (SUBSTR(bug, 1, ?) = ? AND state NOT IN (${DONE_WITH.map(() => '?').join()}))`,
-      state, version, say, say, key, key.length + 1, `${key}#`, ...DONE_WITH,
+      `UPDATE followed SET state = ?, version = ?, said = CASE ? WHEN '' THEN said ELSE ? END WHERE bug = ? OR (bug >= ? AND bug < ? AND state NOT IN (${DONE_WITH.map(() => '?').join()}))`,
+      state, version, say, say, ...ofBug(key), ...DONE_WITH,
     )
     // (A new answer can be written back to.)
-    if (say) this.sql.exec('UPDATE talks SET back = 0 WHERE number IN (SELECT number FROM followed WHERE said = ? AND (bug = ? OR SUBSTR(bug, 1, ?) = ?))', say, key, key.length + 1, `${key}#`)
+    if (say) this.sql.exec(`UPDATE talks SET back = 0 WHERE number IN (SELECT number FROM followed WHERE said = ? AND (${OF_BUG}))`, say, ...ofBug(key))
     const forum = this.env.CHANNEL_ANSWERS
     try {
       const posts = this.postsOf(key)

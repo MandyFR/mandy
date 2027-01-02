@@ -90,12 +90,68 @@ impl Stand<'_> {
     }
 }
 
+/// Whether no pixel can have any of a triangle whose corners stand at these places: all are beyond one side of the picture, before the eye or behind it
+/// (a side is a plane in x, y and w, so what lies between them is beyond it as well), or all are one point. Nothing is said of depth: a map of shadows keeps
+/// what lies in front of its range.
+fn is_beside(corners: [[f32; 4]; 3]) -> bool {
+    let beyond = |side: &dyn Fn([f32; 4]) -> bool| corners.iter().all(|&p| side(p));
+    beyond(&|p| p[0] < -p[3]) || beyond(&|p| p[0] > p[3]) || beyond(&|p| p[1] < -p[3]) || beyond(&|p| p[1] > p[3]) || (corners[0] == corners[1] && corners[1] == corners[2])
+}
+
+#[test]
+fn what_lies_beside_the_picture_is_known() {
+    let at = |x: f32, y: f32, w: f32| [x, y, 0.5, w];
+    assert!(is_beside([at(1.1, 0.0, 1.0), at(2.0, 5.0, 1.0), at(3.0, -5.0, 2.0)]) && is_beside([at(0.0, -2.0, 1.0), at(9.0, -2.0, 1.0), at(0.0, -1.1, 1.0)]));
+    assert!(is_beside([at(0.0, 0.0, 1.0); 3]));
+    // Across a side, round a corner of the picture, on its very edge, and one that is no number.
+    assert!(!is_beside([at(1.1, 0.0, 1.0), at(2.0, 5.0, 1.0), at(0.9, 0.0, 1.0)]) && !is_beside([at(1.1, 0.0, 1.0), at(0.0, 1.1, 1.0), at(1.1, 1.1, 1.0)]));
+    assert!(!is_beside([at(1.0, 0.0, 1.0), at(2.0, 0.0, 1.0), at(2.0, 1.0, 1.0)]) && !is_beside([at(f32::NAN, 0.0, 1.0), at(2.0, 0.0, 1.0), at(2.0, 1.0, 1.0)]));
+    // In front of the range of depth: to be kept.
+    assert!(!is_beside([[0.0, 0.0, 7.0, 1.0], [0.5, 0.0, 7.0, 1.0], [0.0, 0.5, 7.0, 1.0]]));
+}
+
 struct HandedOn {
     /// The vertices triangles stand on, and the triangles.
     counts: Vec<[u32; 2]>,
     /// All threads of each group say the same counts.
     of_one_mind: bool,
     words: Vec<u32>,
+}
+
+impl HandedOn {
+    /// The same without what no pixel can have ([`is_beside`]), for a program that may keep that back: of each group the triangles that are left, each with the
+    /// words of its own three corners (so that it does not count where in the group a vertex has its place).
+    fn seen(&self) -> Self {
+        let (vertex, triangles) = (told::VERTEX as usize / 4, told::TRIANGLES as usize / 4);
+        let (mut counts, mut words) = (Vec::new(), Vec::new());
+        for (group, count) in self.words.chunks_exact(WORDS).zip(&self.counts) {
+            let corners = (0..count[1] as usize).map(|t| [0, 1, 2].map(|n| group[triangles + 4 * t + n] as usize * vertex));
+            let left: Vec<[usize; 3]> = corners.filter(|c| !is_beside(c.map(|at| [0, 1, 2, 3].map(|n| f32::from_bits(group[at + n]))))).collect();
+            let mut own: Vec<u32> = left.iter().flatten().flat_map(|&at| group[at..at + vertex].iter().copied()).collect();
+            own.resize(128 * 3 * vertex, 0);
+            counts.push([left.len() as u32 * 3, left.len() as u32]);
+            words.extend(own);
+        }
+        Self { counts, of_one_mind: self.of_one_mind, words }
+    }
+
+    /// (Of what [`Self::seen`] gives.)
+    fn look_at_seen(&self, now: &Self, others: &mut Others) {
+        let vertex = told::VERTEX as usize / 4;
+        let per = 128 * 3 * vertex;
+        for ((a, b), (x, y)) in self.words.chunks_exact(per).zip(now.words.chunks_exact(per)).zip(self.counts.iter().zip(&now.counts)) {
+            if x != y {
+                others.counts += 1;
+                continue;
+            }
+            for i in (0..per).filter(|&i| a[i] != b[i]) {
+                let Some((_, steps, _)) = apart(&a[i..=i], &b[i..=i]) else { continue };
+                let [p, q] = [a[i], b[i]].map(f32::from_bits);
+                let of = others.places.entry((i % vertex / 4, i % 4)).or_default();
+                *of = (of.0 + 1, of.1.max(steps), of.2.max((p - q).abs() / p.abs().max(q.abs()).max(1.0)));
+            }
+        }
+    }
 }
 
 /// What of the outputs is not the same.
@@ -188,13 +244,20 @@ fn the_meshes_hand_on_the_same() {
         let alone = Stand::new(&gpu, &recipe, Stage::Mesh, &program.bindings, None, &program.code);
         let tell: Vec<_> = forms.iter().map(|f| alone.meshes(&told::told(&f.mesh), None)).collect();
         println!("{named}: {}", forms.iter().map(|f| format!("{} {} bytes", f.what, f.mesh.len())).collect::<Vec<_>>().join(", "));
+        let mut left = vec![[0u64; 2]; forms.len()];
         let (mut others, mut of_one_mind, mut kinds, mut many) = (forms.iter().map(|_| Others::default()).collect::<Vec<_>>(), vec![true; forms.len()], std::collections::HashSet::new(), [0; 2]);
         for round in 0..recipe.rounds {
             wait_for_others();
             alone.fill(round, false);
             let all: Vec<HandedOn> = tell.iter().map(|p| alone.handed_on(p)).collect();
             for (n, form) in forms.iter().enumerate() {
-                others[n].look(&all[form.like], &all[n], if form.like == 0 { &[] } else { &recipe.lower });
+                if recipe.beside {
+                    all[form.like].seen().look_at_seen(&all[n].seen(), &mut others[n]);
+                    let handed: u64 = all[n].counts.iter().map(|c| u64::from(c[1])).sum();
+                    left[n] = [left[n][0] + handed, left[n][1] + all[n].seen().counts.iter().map(|c| u64::from(c[1])).sum::<u64>()];
+                } else {
+                    others[n].look(&all[form.like], &all[n], if form.like == 0 { &[] } else { &recipe.lower });
+                }
                 of_one_mind[n] &= all[n].of_one_mind;
             }
             kinds.extend(all[0].words.iter().step_by(7).copied());
@@ -205,6 +268,9 @@ fn the_meshes_hand_on_the_same() {
             let other = &others[n];
             let places: Vec<String> = other.places.iter().map(|((register, part), (count, steps, far))| format!("{register}.{}: {count} ({steps} steps, {far:.1e})", PARTS[*part])).collect();
             println!("  {} beside {}: {} counts, {} corners, [{}]{}", form.what, forms[form.like].what, other.counts, other.triangles, places.join(", "), if of_one_mind[n] { "" } else { "; its threads do not agree on the counts" });
+            if recipe.beside {
+                println!("    hands on {} triangles, of which {} can be seen", left[n][0], left[n][1]);
+            }
             if form.what.starts_with("ours") && !(other.none(&recipe.rounded) && of_one_mind[n]) {
                 wrong.push(format!("{named}: {}", form.what));
             }
@@ -259,7 +325,10 @@ fn the_meshes_hand_on_the_same() {
 
 /// Words of packed forms that have the third of three values of 16 bits in the lower half, and nothing in the upper one: by the name of what is handed on, and
 /// its components. The pack's programs leave there what the register had before, ours (`shaders/shorter/boned.hlsli`) a nought.
-const ABOVE_IS_NOTHING: [(&str, &[&str]); 2] = [("HALVES_BAILKMKNBEFNCMNN", &["1", "3"]), ("HALVES_HELDKEIHDCEPKAKE", &["1"])];
+const ABOVE_IS_NOTHING: [(&str, &[&str]); 7] = [
+    ("HALVES_BAILKMKNBEFNCMNN", &["1", "3"]), ("HALVES_HELDKEIHDCEPKAKE", &["1"]), ("HALVES_LMFIPNIDAJEDBELL", &["1"]), ("HALVES_ILLDKKMCHNCIOGDL", &["1"]),
+    ("HALVES_MIIJKEJOHGBONGGP", &["1", "3"]), ("HALVES_OAPPMCJPABPCBHOF", &["3"]), ("HALVES_ACFIFEHCMEHEKOMJ", &["1"]),
+];
 
 /// No pixel program may look at that upper half, or ours would not draw the same. (Of the pack of 1 January 2027: 1102 programs take such a word.)
 #[test]

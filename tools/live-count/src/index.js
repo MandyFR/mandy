@@ -279,6 +279,15 @@ export class Counts {
     this.sql.exec('INSERT INTO kept VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value', key, String(value))
   }
 
+  /** The players of the days before `day`, the oldest first. They change no more: they are added up once, not at every look. */
+  daysBefore(day) {
+    if (this.gone?.day !== day) {
+      const days = this.sql.exec('SELECT day, SUM(players) AS n FROM days WHERE day < ? GROUP BY day ORDER BY day DESC LIMIT ?', day, SHOWN_DAYS).toArray()
+      this.gone = { day, days: days.map(d => [d.day, d.n]).reverse() }
+    }
+    return this.gone.days
+  }
+
   /** Whether `from` may still send in this window. */
   allowed(from, at) {
     if (at - this.senders.since >= EVERY * 60_000) this.senders = { since: at, all: 0, by: new Map() }
@@ -302,8 +311,9 @@ export class Counts {
       const { playing, versions } = this.numbers(this.now())
       const since = this.everyoneSince(dayOf(this.now(), this.zone))
       const today = versions.reduce((sum, v) => sum + v.players, 0)
-      const days = this.sql.exec('SELECT day, SUM(players) AS n FROM days GROUP BY day ORDER BY day DESC LIMIT ?', SHOWN_DAYS).toArray()
-      return answer(200, { playing, today, everyone: Number(this.kept('everyone')), since, days: days.map(d => [d.day, d.n]).reverse() })
+      const day = dayOf(this.now(), this.zone)
+      const days = [...this.daysBefore(day), ...(versions.length ? [[day, today]] : [])].slice(-SHOWN_DAYS)
+      return answer(200, { playing, today, everyone: Number(this.kept('everyone')), since, days })
     }
     if (url.pathname === '/counted') {
       const at = this.now()

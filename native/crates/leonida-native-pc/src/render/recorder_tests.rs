@@ -786,6 +786,53 @@ fn a_copy_over_a_texture_waits_for_who_read_it() {
     assert!(!waits([2, 6]) && !waits([6, 3]));
 }
 
+/// The program that has leaves come off plants gets what it asks for in y in y and z, where that is more than a card may be given along one side, and each
+/// group has a number of its own. Up to there, for numbers the card reads, and for every other program the call is the engine's.
+#[test]
+fn too_many_groups_in_y_are_folded_into_z() {
+    let source = "RWByteAddressBuffer o : register(u4, space1);
+        [numthreads(1, 1, 1)] void main(uint3 g : SV_GroupID) { uint n = g.y | g.z << 16; o.InterlockedAdd(0, 1); o.InterlockedAdd(4, n); o.InterlockedMax(8, n); o.InterlockedMax(12, g.x); }";
+    let Some(code) = compiled("cs_6_6", source) else { return };
+    const LEAVES: u64 = 0xe75a_b410_050a_e3e0;
+    for (hash, folds) in [(LEAVES, true), (0xc0de, false)] {
+        let data = Data { stage: COMPUTE, roots: [vec![], vec![], vec![ROOT_UAV]], ..Data::default() }.written();
+        let object = Object { programs: vec![(5, hash)], parts: vec![] };
+        let Some(mut d) = Desk::new(if folds { "folded" } else { "not-folded" }, &[(hash, 3, 0, data, code.clone())], &[object]) else { return };
+        let program = d.m.take(0x130);
+        put(program + 0x108, [0xffu8; 4]);
+        put(program + 0x112, [ROOT_UAV, 1]);
+        put(program + 0x120, 1usize);
+        d.set(at::PROGRAM, program);
+        d.set(Pipe::Compute.values().3, RESULTS);
+        let numbers = HIGH + 0x2000;
+        d.write(numbers, &[3, 2, 1]);
+        let mut ran = |groups: [u32; 3], read: bool| {
+            d.write(RESULTS, &[0; 4]);
+            // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+            unsafe { d.rec.dispatch(groups, read.then_some(numbers)) };
+            let found = d.results(4);
+            [found[0], found[1], found[2], found[3]]
+        };
+        // How many run, the sum of their numbers and the last one where `y` of them lie in each of `z`, for so many along x.
+        let all = |x: u32, y: u32, z: u32| {
+            let sum = (0..z).flat_map(|z| (0..y).map(move |y| y | z << 16)).fold(0u32, u32::wrapping_add);
+            [x * y * z, sum.wrapping_mul(x), (y - 1) | (z - 1) << 16, x - 1]
+        };
+        assert_eq!(ran([2, 52, 1], false), all(2, 52, 1), "{hash:#x}");
+        assert_eq!(ran([1, 65_535, 1], false), all(1, 65_535, 1), "{hash:#x}");
+        assert_eq!(ran([0; 3], true), all(3, 2, 1), "{hash:#x}: the card's own numbers");
+        if folds {
+            assert_eq!(ran([1, 65_536, 1], false), all(1, 32_768, 2));
+            assert_eq!(ran([1, 140_559, 1], false), all(1, 46_853, 3));
+            assert_eq!(ran([17, 140_950, 1], false), all(17, 46_983, 3));
+        } else if !matches!(std::env::var("LEONIDA_NATIVE_TEST_CARD").as_deref(), Ok("1" | "intel")) {
+            // (Windows' software card runs all of them: nothing here holds another program's. A real one may leave out a call over the promise, so none is asked.)
+            assert_eq!(ran([1, 65_537, 1], false), all(1, 65_537, 1));
+        }
+        d.rec.segment();
+    }
+}
+
 #[test]
 fn a_dispatch_reads_everything_the_engine_bound() {
     // (It has the frame's list written, and all lists that run meanwhile name what that is written to.)
@@ -1453,6 +1500,40 @@ fn a_row_that_a_dispatch_reads_ends() {
             assert!(slot != NONE && word == d.r.views.slot_word(slot, false), "a view of its own");
         }
     }
+    d.quiet();
+}
+
+/// Every kind of line, slots with nothing in them and bytes that still go to the card: a table is the same whether the objects it names were asked for ahead
+/// or not, and what waits is brought once.
+#[test]
+fn a_table_is_the_same_whether_its_objects_are_asked_for_ahead() {
+    let Some(mut d) = Desk::new("tables ahead", &[], &[]) else { return };
+    let layout = d.layout(9, &[(2, 0), (3, 4), (6, 1)], &[(5, 2), (7, 7)], &[(3, 3), (4, 8), (8, 5)]);
+    d.bind(0, 2, d.record(9));
+    d.bind(0, 3, d.record(TITLE - 1));
+    d.bind(1, 5, d.record(8));
+    d.constants(3, ARENA + 0x100, 64);
+    d.bind(2, 4, d.record(20));
+    let nulls = [0x1110u64, 0x2220, 0x3330];
+    d.r.engine.nulls.iter().zip(nulls).for_each(|(&at, null)| put(at, null));
+    let mut roots = Roots::at([TABLE_A, 0xff, 0xff, 0xff]);
+    roots.tables[0] = (layout, TABLE_A);
+    let late = [at::SHADER_LAZY + 6, at::CONSTANT_LAZY + 6];
+    let made = [false, true].map(|ahead| {
+        d.rec.tables_ahead = ahead;
+        d.rec.tables[0][0] = Table::default();
+        late.iter().for_each(|&at| d.set(at, LATE_BYTES));
+        // SAFETY: the desk's context and layout, and objects that are there as long as it.
+        unsafe { d.rec.table(Pipe::Graphics, 0, 0, &roots) };
+        // SAFETY: places in the context.
+        assert_eq!(late.map(|at| unsafe { get::<u16>(d.ctx + at) }), [0; 2], "brought to the card");
+        let t = &d.rec.tables[0][0];
+        (t.run, t.cells.iter().map(|c| (c.record, c.slot, c.lasting, c.known)).collect::<Vec<_>>())
+    });
+    assert_eq!(made[0], made[1]);
+    let records: Vec<u64> = made[1].1.iter().map(|c| c.0).collect();
+    assert_eq!([1, 7, 5].map(|entry| records[entry]), nulls, "nothing is bound there");
+    assert_eq!([0, 4, 2, 8].map(|entry| records[entry]), [9, TITLE - 1, 8, 20].map(|place| d.record(place) as u64));
     d.quiet();
 }
 

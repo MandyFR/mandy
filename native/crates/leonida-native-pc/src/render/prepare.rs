@@ -548,14 +548,15 @@ fn compiled_for(head: &[u8], places: &Places, files: &[PathBuf], amd: bool) -> b
 /// here it would take the last one's preparation for whole, and compile them in the middle of play. `finer` ([`super::samplers::programs_finer`]):
 /// pipelines with other samplers have other names. (Without it nothing is added: that preparation is whole already.) `listed` ([`super::list_bias::wanted`]): so
 /// have shadows that are kept without their depth bias. (Whether the card can, nobody knows yet here. Where it cannot they are all there, and that is seen at once.)
-fn goes_by(head: &[u8]) -> Vec<u8> {
-    goes_by_with(head, super::samplers::programs_finer(), super::list_bias::wanted())
+/// `leaves` ([`renewed::leaves_asked_for`]): as with the samplers, and nothing where nobody asked.
+pub(super) fn goes_by(head: &[u8]) -> Vec<u8> {
+    goes_by_with(head, super::samplers::programs_finer(), super::list_bias::wanted(), renewed::leaves_asked_for())
 }
 
-fn goes_by_with(head: &[u8], finer: bool, listed: bool) -> Vec<u8> {
+fn goes_by_with(head: &[u8], finer: bool, listed: bool, leaves: &[u8]) -> Vec<u8> {
     let bias: &[u8] = if listed { b"the depth bias in lists" } else { b"" };
     let aniso = if finer { [b"16 texels in programs but compute", &super::sampler_places::mark()[..]].concat() } else { Vec::new() };
-    [head, usual::NAMES, created::ELSEWHERE, &(created::elsewhere().len() as u64).to_le_bytes(), &renewed::named().to_le_bytes(), &super::shorter::named().to_le_bytes(), &super::rectangles::named().to_le_bytes(), QUAD_MASK_SHADER, bias, &aniso].concat()
+    [head, usual::NAMES, created::ELSEWHERE, &(created::elsewhere().len() as u64).to_le_bytes(), &renewed::named().to_le_bytes(), &super::shorter::named().to_le_bytes(), &super::rectangles::named().to_le_bytes(), QUAD_MASK_SHADER, bias, &aniso, leaves].concat()
 }
 
 /// What was met on other PCs ([`created::elsewhere`]) and this pack has the programs of.

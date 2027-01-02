@@ -1016,6 +1016,7 @@ pub(crate) struct Recorder {
     counts_lists: bool,
     keeps_constants: bool,
     keeps_runs: bool,
+    tables_ahead: bool,
     once: bool,
     apart: bool,
 }
@@ -1115,6 +1116,9 @@ static ONCE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| unless_off(
 
 /// `LEONIDA_NATIVE_RENDER_RUNS_KEPT=0`: the views of a run are gone through for every draw, whether its tables are the same or not ([`Recorder::known_run`]).
 static RUNS_KEPT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| unless_off("LEONIDA_NATIVE_RENDER_RUNS_KEPT"));
+
+/// `LEONIDA_NATIVE_RENDER_TABLES_AHEAD=0`: the objects a table names are not asked for before the first of them is looked at ([`Recorder::table`]).
+static TABLES_AHEAD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| unless_off("LEONIDA_NATIVE_RENDER_TABLES_AHEAD"));
 
 /// The persistent place of a record of the engine's, if it has one. `first`: the address of the first of them.
 #[inline]
@@ -1223,6 +1227,7 @@ impl Recorder {
             counts_lists: counts_lists(),
             keeps_constants: keeps_constants(),
             keeps_runs: *RUNS_KEPT,
+            tables_ahead: *TABLES_AHEAD,
             once: *ONCE,
             apart: *APART,
         })
@@ -1982,6 +1987,7 @@ impl Recorder {
             if groups != asked {
                 r.why_of("the screen's particles asked for more groups than a card may be given", || format!("{asked:?}, run as {groups:?}"));
             }
+            let groups = super::folded::given(groups, indirect.is_some(), || self.program.as_ref().is_some_and(|(_, program)| program.folds));
             let began = slow::begins();
             match indirect {
                 None => {
@@ -2755,6 +2761,16 @@ impl Recorder {
             t.cells.resize(size as usize, EMPTY);
             if ready != 0 {
                 return;
+            }
+            // The objects lie about in the engine's memory, others for nearly every draw, and where one's record is stands in it: all of them are asked for
+            // first, so that the waits for them overlap. (Bytes that still go to the card get another object below: then this asked in vain.)
+            if self.tables_ahead {
+                let (counts, mut lines) = layout.lines();
+                for (count, (bound, record)) in counts.into_iter().zip(engine::BOUND) {
+                    for line in lines.by_ref().take(count) {
+                        super::slots::soon(get::<usize>(self.ctx + bound + 8 * line.slot).wrapping_add(record));
+                    }
+                }
             }
             let first = get::<u64>(r.engine.views);
             let (counts, mut lines) = layout.lines();
