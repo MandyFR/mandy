@@ -120,6 +120,7 @@ shorter! {
     (0xbabd_b53a_f701_14fe, Mesh, 0x57c2_1e59_23ad_785c, true, "ea2eadde55090b27.mesh", "ms_6_6", "ea2eadde55090b27.mesh.hlsl", [], [Rows]),
     (0xbb25_605b_faf6_2070, Mesh, 0x57c2_1e59_23ad_785c, true, "ea2eadde55090b27.mesh", "ms_6_6", "ea2eadde55090b27.mesh.hlsl", [], [Rows]),
     (0xc962_201c_ddbd_d7dd, Mesh, 0x04bb_b28c_8274_2bd2, false, "c962201cddbdd7dd.mesh", "ms_6_6", "c962201cddbdd7dd.mesh.hlsl", [], [Rows]),
+    (0xca2e_b17e_bc82_d5bf, Mesh, 0x1f07_4af3_5dc1_99ca, true, "ca2eb17ebc82d5bf.mesh", "ms_6_6", "ca2eb17ebc82d5bf.mesh.hlsl", ["-Gis", "@fused", "@at 0.0 1.0 2.0 3.0 3.2 4.0 5.0 6.0 6.3 7.0 8.0 9.0"], [Rows]),
     (0xcf43_bdbf_c75c_9296, Mesh, 0x044d_eafb_a501_3be1, true, "cf43bdbfc75c9296.mesh", "ms_6_6", "cf43bdbfc75c9296.mesh.hlsl", ["@at 0.0 1.0 2.0 3.0 4.0 5.0 6.0 6.3 7.0"], [Rows]),
     (0xd9fc_b8a4_425f_c59b, Quad, 0x18a7_f397_01bc_0114, true, "d9fcb8a4425fc59b.quad-mask-pixel", "ps_6_6", "d9fcb8a4425fc59b.pixel.hlsl", ["-DQUAD_MASK=1"], [Rows, Level]),
     (0xd0f0_2b47_8ff3_56e8, Mesh, 0x796b_de05_973f_e1f7, true, "5cde73a584c9955a.mesh", "ms_6_6", "5cde73a584c9955a.mesh.hlsl", [], [Rows]),
