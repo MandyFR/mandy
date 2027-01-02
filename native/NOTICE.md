@@ -2174,6 +2174,11 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After vodka-continued (`8ae467a1`, Sinkleberg, GPL-3.0-or-later): a stream that has reads not handed in yet is not through, whoever asks. The test follows theirs.
 
+`crates/leonida-native-pc/src/engine/asked_for.rs`
+
+- After recompdev's Tequila (`90f006fa`, GPL-3.0-or-later), which has it after `dstorage/textures/frame_limit.rs` of EngineHook (GPL-3.0-or-later): a
+  frame takes the jobs of textures for so long only. That the title's own number of the frame does the waiting, and how the line grows, is ours.
+
 `crates/leonida-native-pc/src/render/space.rs`, `with_what_it_touches`
 
 - After hustler-amd (`eb4c78d`, grumpyOrange, GPL-3.0-or-later): what lies over the end of 64 KiB stays in one block with all it was shown with. The cause and the test are theirs.

@@ -54,10 +54,12 @@ pub(crate) enum On {
     SpaceBooks,
     /// Windows gets memory of the card's back.
     Freeing,
+    /// A job's textures give their old levels up, are made and asked for (`tex_mip_residency_update_q`).
+    AskedFor,
 }
 
 /// How many kinds there are.
-pub(crate) const KINDS: usize = 18;
+pub(crate) const KINDS: usize = 19;
 
 const NAMES: [&str; KINDS] = [
     "waiting for graphics programs",
@@ -78,6 +80,7 @@ const NAMES: [&str; KINDS] = [
     "waiting for the textures' books",
     "waiting for the memory's books",
     "giving memory back",
+    "textures asked for",
 ];
 /// How many of the longest are told of at a time.
 const TOLD: usize = 4;

@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicUsize;
 
 use leonida_native_game::hooks::{Function, Hooks};
 
+mod asked_for;
 mod async_kept;
 mod audio_cmd_ring;
 pub(crate) mod bones;
@@ -174,6 +175,9 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         tables::install(base, hooks)?;
         bones::install(base)?;
         textures::install(base)?;
+        if let Err(e) = asked_for::install(base) {
+            tracing::warn!("LEONIDA_NATIVE_ASKED_FOR: {e}");
+        }
         small::install(base, hooks)?;
         jobs::install(base)?;
         job_share::install(base)?;
