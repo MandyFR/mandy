@@ -336,6 +336,11 @@ fn the_cards_without_the_whole_clean_up_get_parts_of_it() {
             assert_eq!(on(intel, card, || { let _held = super::by_hash::enter_hash(held); lean_parts() }), 0, "{intel} {card:?} {held:016x}");
         }
     }
+    // One of Intel's or of no known maker has none until a switch asks for one.
+    TEST_LEAN_PARTS.set(Some(lean_part::ASKED));
+    for intel in [true, false] {
+        assert_eq!(on(intel, None, lean_parts), 0, "{intel}");
+    }
     TEST_LEAN_PARTS.set(None);
     // A legacy product keeps its rule: nothing says that what a program reads from memory is finite. And two tests stay two.
     assert_eq!(lean_part::USUAL & (lean_part::PRODUCTS | lean_part::REPEATED_TESTS), 0);
