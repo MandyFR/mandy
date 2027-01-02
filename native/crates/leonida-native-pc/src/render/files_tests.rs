@@ -1436,11 +1436,109 @@ fn blocks_of_memory_are_used_again() {
         unsafe { std::ptr::write_bytes(b.at as *mut u8, 7, 5000) };
         b.at
     };
-    assert_eq!((all.take(8192).at, lock(&all.0).1), (at, 0));
+    assert_eq!((all.take(8192).at, lock(&all.free).1), (at, 0));
     let other = all.take(1);
     assert_ne!(other.at, at);
     drop(other);
-    assert_eq!(lock(&all.0).1, 8192 + 4096);
+    assert_eq!(lock(&all.free).1, 8192 + 4096);
+}
+
+/// Whether Windows has put these bytes in place for us, all of their pages.
+fn is_in_place(at: usize, bytes: usize) -> bool {
+    use windows::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    let mut pages: Vec<_> = (at..at + bytes).step_by(4096).map(|at| PSAPI_WORKING_SET_EX_INFORMATION { VirtualAddress: at as *mut _, ..Default::default() }).collect();
+    // SAFETY: a plain question about this process, with room for the answers.
+    assert!(unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), pages.as_mut_ptr().cast(), size_of_val(&pages[..]) as u32) }.as_bool());
+    // SAFETY: a number, whose lowest bit says it.
+    pages.iter().all(|page| unsafe { page.VirtualAttributes.Flags } & 1 != 0)
+}
+
+/// Who asks for a new block of memory does not touch it, whatever its size: there are noughts in it for whoever does so first. With `LEONIDA_NATIVE_BLOCKS_EMPTIED=1` he writes them himself.
+#[test]
+fn who_asks_for_a_new_block_of_memory_does_not_write_into_it() {
+    for emptied in [false, true] {
+        let all = Arc::new(Blocks { free: Mutex::default(), emptied });
+        for bytes in [4096, 64 << 10, 128 << 10, 512 << 10, 4 << 20] {
+            let before = new_blocks();
+            let b = all.take(bytes);
+            let now = new_blocks();
+            assert!(now[0] > before[0] && now[1] >= before[1] + bytes as u64 && THERE[1].load(Relaxed) >= 1, "it was counted");
+            // (From a MiB on the heap has them from Windows as well.)
+            assert_eq!(is_in_place(b.at, bytes), emptied && bytes < 1 << 20, "{bytes} bytes, emptied: {emptied}");
+            // SAFETY: a block of this size, which nobody else has.
+            let there = unsafe { std::slice::from_raw_parts_mut(b.at as *mut u8, bytes) };
+            assert!(b.at.is_multiple_of(64) && there.iter().all(|&byte| byte == 0));
+            there.fill(0xab);
+            drop(b);
+            // What is used again is no new one, and has in it what it had.
+            let (again, before) = (all.take(bytes), new_blocks());
+            // SAFETY: as above.
+            assert!(unsafe { *(again.at as *const u8) } == 0xab && new_blocks()[0] >= before[0]);
+        }
+    }
+}
+
+/// Where Windows has no memory for a block, that is known as the heap would say it: nobody is given a place where there is none.
+#[test]
+fn memory_there_is_not_is_not_given_out() {
+    for emptied in [false, true] {
+        let all = Blocks { free: Mutex::default(), emptied };
+        // (More than any PC lets one program have.)
+        let layout = std::alloc::Layout::from_size_align(1 << 46, 64).expect("a layout");
+        assert_eq!(all.memory(layout), None, "emptied: {emptied}");
+    }
+}
+
+/// A block that is used again has the bytes of the read before in it. Nobody gets to see one of them: not where a part of the read is missing, not where one failed, and not where the texture
+/// was given up in the middle.
+#[test]
+fn nobody_sees_what_lay_in_a_block_before() {
+    let Some(b) = Bench::new() else { return };
+    let file = File::new(described(3, 256, 256, 1, 9, 98), 96);
+    let bytes = file.tiled.len();
+    // Old bytes in every block there is for such a read.
+    let plant = || {
+        let all: Vec<Block> = (0..4).map(|_| b.port.blocks.take(bytes)).collect();
+        // SAFETY: blocks for so many bytes, which nobody else has.
+        all.iter().for_each(|old| unsafe { std::ptr::write_bytes(old.at as *mut u8, 0xab, bytes) });
+        all.iter().map(|old| old.at).collect::<Vec<_>>()
+    };
+    let asks = |planted: &[usize]| {
+        let handle = b.port.hand_out(&file.range(Kind::Whole, 0, None));
+        let at = b.port.read_into(handle, 0, bytes as u64) as usize;
+        assert!(planted.contains(&at), "a block with old bytes in it");
+        b.port.issued(handle);
+        (handle, at)
+    };
+    let brings = |at: usize, from: usize, to: usize, ok: bool| {
+        let Landing::Texture(memory, begins) = b.port.landing(at + from, to - from) else { panic!("no place") };
+        // SAFETY: memory of the read.
+        unsafe { std::ptr::copy_nonoverlapping(file.tiled[from..].as_ptr(), (at + from) as *mut u8, to - from) };
+        b.port.bytes_landed(&memory, begins, to - from, ok);
+    };
+    // A part is missing: there is no texture until it comes, and then it is whole.
+    let (handle, at) = asks(&plant());
+    brings(at, 0, bytes / 2, true);
+    b.port.settle();
+    assert!(b.texture(handle).is_none() && b.port.reads_pending(handle));
+    brings(at, bytes / 2, bytes, true);
+    b.port.settle();
+    b.holds(handle, &file, 0);
+    // One that failed: none.
+    let (failed, at) = asks(&plant());
+    brings(at, 0, bytes / 2, true);
+    brings(at, bytes / 2, bytes, false);
+    b.port.settle();
+    assert!(b.texture(failed).is_none() && !b.port.reads_pending(failed));
+    // Given up in the middle: what still comes for it goes nowhere.
+    let (gone, at) = asks(&plant());
+    brings(at, 0, bytes / 2, true);
+    b.port.release(gone);
+    brings(at, bytes / 2, bytes, true);
+    b.port.settle();
+    assert!(b.texture(gone).is_none());
+    b.holds(handle, &file, 0);
+    b.quiet();
 }
 
 #[test]

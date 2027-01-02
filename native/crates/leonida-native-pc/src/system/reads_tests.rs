@@ -216,6 +216,19 @@ fn a_read_that_fails_ends_too() {
     assert!(out.iter().all(|&byte| byte == 0));
 }
 
+/// A stream that has fewer bytes than its entry says fills its place with noughts behind them, whatever lay there. So it does where the place is a block that was used before.
+#[test]
+fn what_a_short_stream_leaves_is_nought() {
+    threads();
+    let folder = Folder::new("short");
+    let says = bytes(3000, 17);
+    let all = stream(&says);
+    let file = folder.file("a.bin", &all).file();
+    let mut out = vec![0xab; 5000];
+    assert!(now(vec![read_from(Source::File(file, 0), all.len(), Packing::Stream, &mut out)]));
+    assert!(out[..3000] == says && out[3000..].iter().all(|&byte| byte == 0));
+}
+
 /// The player hears of a damaged archive, once, and by the name it has in the game's folder.
 #[test]
 fn a_damaged_archive_is_told_of_once() {

@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use leonida_native_formats::texture::Layout;
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Resource};
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+use windows::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 use windows::Win32::System::Threading::GetCurrentProcess;
 
 use super::brought::{self, Reader, Stands, What, Way};
@@ -154,9 +155,31 @@ pub(crate) enum Seen {
     Nothing,
 }
 
-/// Blocks of memory reads go into, by size.
-#[derive(Default)]
-struct Blocks(Mutex<([Vec<usize>; CLASSES], usize)>);
+/// Blocks of memory reads go into, by size. What nobody has stays for the next reads, up to [`BLOCKS`] bytes of it.
+///
+/// A new one comes straight from Windows, which puts noughts into each of its pages when that is touched first. So whoever writes the bytes into it pays for them, and not the
+/// engine's thread, which asks for the block. The heap writes the noughts at once into all that is smaller than a MiB: 128 KiB took 30 to 34 µs so, and 512 took 71 to 78 (i9-13900K),
+/// where asking Windows takes one, and some three while eight threads touch new memory and give it back. Nobody is to see what lay in a block before: its bytes are read once all of them have landed ([`Files::bytes_landed`]).
+struct Blocks {
+    free: Mutex<([Vec<usize>; CLASSES], usize)>,
+    /// `LEONIDA_NATIVE_BLOCKS_EMPTIED=1`: new ones come from the heap, with noughts written into them, as they did.
+    emptied: bool,
+}
+
+/// New blocks since the start, and their bytes, for the log ([`new_blocks`]); how many there are, and the most there were at once.
+static NEW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static THERE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// How many blocks of memory for reads were new since the start, and their bytes.
+pub(super) fn new_blocks() -> [u64; 2] {
+    NEW.each_ref().map(|n| n.load(Relaxed))
+}
+
+impl Default for Blocks {
+    fn default() -> Blocks {
+        Blocks { free: Mutex::default(), emptied: leonida_native_core::switch::on("LEONIDA_NATIVE_BLOCKS_EMPTIED") }
+    }
+}
 
 /// One of them.
 struct Block {
@@ -173,21 +196,57 @@ impl Blocks {
     fn take(self: &Arc<Self>, bytes: usize) -> Block {
         let class = (bytes.next_power_of_two().trailing_zeros().max(LEAST) - LEAST) as usize;
         let free = {
-            let mut b = lock(&self.0);
+            let mut b = lock(&self.free);
             let free = b.0.get_mut(class).and_then(Vec::pop);
             b.1 -= if free.is_some() { Self::layout(class).size() } else { 0 };
             free
         };
-        let at = free.unwrap_or_else(|| {
-            let layout = Self::layout(class);
-            // SAFETY: a layout of some size. (Noughts: nobody ever sees what somebody else left there.)
-            let at = unsafe { std::alloc::alloc_zeroed(layout) };
-            if at.is_null() {
-                std::alloc::handle_alloc_error(layout);
-            }
-            at as usize
-        });
+        let at = free.unwrap_or_else(|| self.new_one(class));
         Block { at, class, blocks: self.clone() }
+    }
+
+    fn new_one(&self, class: usize) -> usize {
+        let layout = Self::layout(class);
+        NEW[0].fetch_add(1, Relaxed);
+        NEW[1].fetch_add(layout.size() as u64, Relaxed);
+        THERE[1].fetch_max(THERE[0].fetch_add(1, Relaxed) + 1, Relaxed);
+        self.memory(layout).unwrap_or_else(|| std::alloc::handle_alloc_error(layout))
+    }
+
+    /// `None`: there is none to be had. (Then the game ends, and says of how much: as with all memory of its own.)
+    fn memory(&self, layout: std::alloc::Layout) -> Option<usize> {
+        // SAFETY: memory of our own, of some size; it begins on a page, or as the layout says.
+        let at: *mut u8 = unsafe {
+            if self.emptied { std::alloc::alloc_zeroed(layout) } else { VirtualAlloc(None, layout.size(), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast() }
+        };
+        (!at.is_null()).then_some(at as usize)
+    }
+
+    /// A block goes back to where it came from.
+    ///
+    /// # Safety
+    /// It is one of these of that class, and nobody has it.
+    unsafe fn give_back(&self, at: usize, class: usize) {
+        THERE[0].fetch_sub(1, Relaxed);
+        // SAFETY: the caller's.
+        unsafe {
+            if self.emptied {
+                std::alloc::dealloc(at as *mut u8, Self::layout(class));
+            } else {
+                let gone = VirtualFree(at as *mut _, 0, MEM_RELEASE);
+                debug_assert!(gone.is_ok(), "{gone:?}");
+            }
+        }
+    }
+}
+
+impl Drop for Blocks {
+    fn drop(&mut self) {
+        let all = std::mem::take(&mut lock(&self.free).0);
+        for (class, blocks) in all.into_iter().enumerate() {
+            // SAFETY: nobody has those that are free, and nobody can ask for one any more.
+            blocks.into_iter().for_each(|at| unsafe { self.give_back(at, class) });
+        }
     }
 }
 
@@ -195,15 +254,15 @@ impl Drop for Block {
     fn drop(&mut self) {
         let bytes = Blocks::layout(self.class).size();
         {
-            let mut b = lock(&self.blocks.0);
+            let mut b = lock(&self.blocks.free);
             if self.class < CLASSES && b.1 + bytes <= BLOCKS {
                 b.0[self.class].push(self.at);
                 b.1 += bytes;
                 return;
             }
         }
-        // SAFETY: a block of this layout nobody else has.
-        unsafe { std::alloc::dealloc(self.at as *mut u8, Blocks::layout(self.class)) };
+        // SAFETY: nobody has it any more.
+        unsafe { self.blocks.give_back(self.at, self.class) };
     }
 }
 
@@ -2446,7 +2505,7 @@ impl Files {
         let shown = n(&c.shown).max(1);
         format!(
             "files: {there} handles in {slots} slots ({} whole, {} that grow, {} loaded so far; {} given up), {} times finer, {} coarser, {open} changes open, {flying} on their way; \
-             {} reads with {} MiB ({} failed), {} answered from the card, {} out of a larger one there and {} out of one in ordinary memory ({} MiB not read); {} MiB laid out in {:.0} ms; {} shown, {:.2} ms after their first bytes, {:.0} at the most; \
+             {} reads with {} MiB ({} failed), {} new blocks of memory for them with {} MiB, {} at the most at once, {} answered from the card, {} out of a larger one there and {} out of one in ordinary memory ({} MiB not read); {} MiB laid out in {:.0} ms; {} shown, {:.2} ms after their first bytes, {:.0} at the most; \
              {} came to nothing, {} patched; {kept} kept with {} MiB, {} let go, {} with {} MiB wanted again before that, {} with {} MiB not kept beside a larger one; the processor looked into {}, took {} beginnings; {} objects; {} stale; in the title's own memory {plain}: written {} times, and {} without a word; {} read, {} the same as before, {} \
              forgotten; {}{}; host {host}, restores {host_restores}, errors {host_errors}",
             n(&c.whole),
@@ -2458,6 +2517,9 @@ impl Files {
             n(&c.reads),
             n(&c.read) >> 20,
             n(&c.failed),
+            new_blocks()[0],
+            new_blocks()[1] >> 20,
+            n(&THERE[1]),
             n(&c.found),
             n(&c.out_of),
             n(&c.out_of_host),
