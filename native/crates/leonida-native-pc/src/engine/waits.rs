@@ -796,6 +796,7 @@ mod tests {
         s.main.store(1, Relaxed);
         let open = AtomicU32::new(1);
         let waits = || s.waits(Some(&open), || std::thread::sleep(LONG + Duration::from_millis(1)));
+        let _render = super::super::longest::tests::as_render();
         let line = super::super::round::tests::noted_in(|| super::super::longest::phases(waits));
         assert!(line.starts_with("; in it waiting for jobs of its own ") && line.ends_with(" ms (1)"), "{line}");
         let kept = *s.long_render.lock().unwrap();

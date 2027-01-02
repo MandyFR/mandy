@@ -233,10 +233,16 @@ fn said([phases, between, recording, worker]: &[Option<Piece>; 4], name: impl Fn
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const MS: Duration = Duration::from_millis(1);
+
+    /// For as long as a test is the render thread: who that is, is one word for the whole program, so no other may be it meanwhile.
+    pub(in crate::engine) fn as_render() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: Mutex<()> = Mutex::new(());
+        ONE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     fn piece(over: Instant, took: u32, ran: u32, what: usize) -> Piece {
         Piece { over, took: took * MS, ran: ran * MS, on: [3, 14], what, from: 2 * MS }
@@ -300,6 +306,8 @@ mod tests {
     fn what_a_round_says_is_not_said_here_as_well() {
         let kept = |of: Of, what: usize| ALL[of as usize].lock().unwrap().iter().flatten().filter(|p| p.what == what).count();
         let long = || std::thread::sleep(2 * LONG);
+        let _render = as_render();
+        super::super::round::tests::off_here();
         records(0xB1, Duration::ZERO, long);
         let phases_before = kept(Of::Phases, 0);
         super::super::round::tests::begins_here(0, 1, 0, 0);

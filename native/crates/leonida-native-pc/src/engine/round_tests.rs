@@ -43,6 +43,13 @@ pub(crate) fn begins_here(first: usize, size: usize, phase_at: usize, waits_at: 
     HERE.set(Some(books));
 }
 
+/// From now on this thread's rounds are not looked at, whatever holds for the program.
+pub(crate) fn off_here() {
+    let books = new_books();
+    books.on.store(false, Relaxed);
+    HERE.set(Some(books));
+}
+
 pub(crate) fn ends_here() {
     HERE.set(None);
 }
@@ -660,6 +667,20 @@ fn the_longest_thing_asked_of_windows_is_kept() {
         asks(&mut mine, "a new heap", of, 7, 20 * MS, (20 + took) * MS);
     }
     assert_eq!(mine.noted.asked, Some(Asked { what: "a new heap", of: "the second", bytes: 7, took: 5 * MS }));
+}
+
+/// What the renderer does at a frame's end is done once, whether rounds are looked at or not.
+#[test]
+fn a_frames_end_is_done_once_either_way() {
+    let mut times = 0;
+    begins_here(0, 1, 0, 0);
+    assert!(on());
+    ends_frame(|| times += 1);
+    off_here();
+    assert_eq!((times, on()), (1, false));
+    ends_frame(|| times += 1);
+    ends_here();
+    assert_eq!(times, 2);
 }
 
 #[test]
