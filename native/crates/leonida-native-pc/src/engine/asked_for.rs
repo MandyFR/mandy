@@ -1,8 +1,11 @@
-//! How long a frame may ask for the levels of textures: a millisecond (`LEONIDA_NATIVE_ASKED_FOR=<ms a frame>[,<jobs>]`; 0: as long as it takes).
+//! How long a frame may ask for the levels of textures: by itself as long as it takes, as the title has it, and no longer than is said with
+//! `LEONIDA_NATIVE_ASKED_FOR=<ms a frame>[,<jobs>]` (1: a millisecond; 0: as by itself).
 //!
 //! The title gathers the textures that change their levels in jobs. `tex_mip_jobs_finish_q` 0x144FD22D0 takes those that wait, the oldest first, and
 //! `tex_mip_residency_update_q` ([`super::textures`]) gives the old levels up, makes the textures and asks for the reads. After a turn several wait, and one
-//! frame pays for all.
+//! frame pays for all. In six drives on an RTX 5090 the end of the draws took 4 ms and more in 28 to 37 long frames, and in 4 to 6 with a millisecond a frame.
+//! That a game has more frames or fewer hitches with it was not shown, so it is only for who asks. Who does not: the jobs are counted and timed for the log, and
+//! none is touched.
 //!
 //! Every job has the number of the frame it may begin in, and the title stops at the first whose frame is not there yet. So when a frame has had its time, the
 //! next job gets the next frame's number, and the title stops by its own rule. The order stays. The time is looked at behind a job, so that one goes in every
@@ -39,11 +42,7 @@ mod place {
     pub const AGAIN: (usize, [u8; 6]) = (0x12_2151, [0x89, 0x81, 0x88, 0, 0, 0]);
 }
 
-/// What a frame may take, unless it is said. In six drives on an RTX 5090 the end of the draws took 4 ms and more
-/// in 28 to 37 long frames without it, and in 4 to 6 with it.
-const SHORT: Duration = Duration::from_millis(1);
-
-/// So many jobs in line wait no longer: the title has 64, and changes no texture's levels without a free one. (In those drives 17 were the most.)
+/// So many jobs in line wait no longer: the title has 64, and changes no texture's levels without a free one. (In six drives on an RTX 5090 17 were the most.)
 const MANY: usize = 32;
 
 /// So many textures a job may have while the game is played.
@@ -70,12 +69,10 @@ static LEFT: AtomicUsize = AtomicUsize::new(0);
 /// The jobs that were in line when a frame had had its time, and the first frame each of them might have begun in.
 static HELD: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
 
-/// The milliseconds that are said, up to 1000; 0 is none, as long as it takes. What is no such number says nothing.
+/// The milliseconds that are said, up to 1000. None, as long as it takes, for 0, for nothing and for what is no such number.
 fn asked(value: Option<&str>) -> Option<Duration> {
-    match value.and_then(|v| v.split(',').next()?.trim().parse::<f64>().ok()).filter(|ms| (0.0..=1000.0).contains(ms)) {
-        None => Some(SHORT),
-        Some(ms) => Some(Duration::from_secs_f64(ms / 1e3)).filter(|most| !most.is_zero()),
-    }
+    let said = value.and_then(|v| v.split(',').next()?.trim().parse::<f64>().ok()).filter(|ms| (0.0..=1000.0).contains(ms));
+    said.map(|ms| Duration::from_secs_f64(ms / 1e3)).filter(|most| !most.is_zero())
 }
 
 /// How many jobs are too many in line: what stands behind the comma, 2 to 48. (The title has 64.)
@@ -121,7 +118,7 @@ pub(super) fn install(base: usize) -> Result<(), String> {
             LINE.store(many(said.as_deref()), Relaxed);
             tracing::info!("textures asked for: {most:?} a frame at the most, unless {} jobs are in line (LEONIDA_NATIVE_ASKED_FOR)", LINE.load(Relaxed));
         }
-        None => tracing::info!("textures asked for: a frame takes all that wait, as LEONIDA_NATIVE_ASKED_FOR says"),
+        None => tracing::info!("textures asked for: no limit, a frame takes all that wait and they are only counted (LEONIDA_NATIVE_ASKED_FOR=1: a millisecond a frame, the rest in the next)"),
     }
     // (One for each of the title's jobs, so that nobody makes it larger under the title's lock.)
     HELD.lock().unwrap_or_else(|e| e.into_inner()).reserve(64);
@@ -280,6 +277,7 @@ mod tests {
     #[test]
     fn asked_for_in_milliseconds() {
         assert_eq!(asked(Some(" 1.5 ")), Some(Duration::from_micros(1500)));
+        assert_eq!(["1", "1,32"].map(|said| asked(Some(said))), [Some(Duration::from_millis(1)); 2]);
         assert_eq!(asked(Some("2,32")), Some(Duration::from_millis(2)));
         for (said, n) in [(None, MANY), (Some("1"), MANY), (Some("1, 8"), 8), (Some("1,1"), MANY), (Some("1,64"), MANY), (Some("1,x"), MANY)] {
             assert_eq!(many(said), n, "{said:?}");
@@ -288,8 +286,41 @@ mod tests {
             assert_eq!(asked(off), None, "{off:?}");
         }
         for nothing in [None, Some(""), Some("-1"), Some("nan"), Some("soon"), Some("2000"), Some(",32")] {
-            assert_eq!(asked(nothing), Some(SHORT), "{nothing:?}");
+            assert_eq!(asked(nothing), None, "{nothing:?}");
         }
+    }
+
+    /// As the title has it: however long a frame took, the next job begins in it too. Only who is asked to leaves one for the next frame.
+    #[test]
+    fn nobody_is_left_for_the_next_frame_unless_that_is_asked_for() {
+        let leaves = |said: Option<&str>, ms| through(asked(said), Duration::from_millis(ms), 3, USUAL);
+        for said in [None, Some(""), Some(" "), Some("0"), Some("0,32")] {
+            assert!(!leaves(said, 900), "{said:?}");
+        }
+        for said in [Some("1"), Some("1,32")] {
+            assert!(leaves(said, 1) && !leaves(said, 0), "{said:?}");
+        }
+    }
+
+    /// The whole way, with nothing said: a job took most of a second, and those in line behind it keep their numbers.
+    #[test]
+    fn a_long_job_leaves_nobody_behind_by_itself() {
+        let _alone = alone();
+        // (The title's image, as far as it is read: the largest job it allows, and behind that the frame's number. It stays, for the title's does.)
+        let image = vec![0u32; (place::FRAME - place::LARGEST) / 4 + 1].leak();
+        (image[0], *image.last_mut().unwrap()) = (USUAL, 9);
+        let base = image.as_ptr() as usize - place::LARGEST;
+        MOST.get_or_init(|| asked(None));
+        let (mut jobs, ours) = (line(&[5, 4, 0]), line(&[5]));
+        let began = Instant::now() - Duration::from_millis(900);
+        BASE.store(base, Relaxed);
+        // SAFETY: the jobs above, linked as the title links its own, and the image above.
+        unsafe { over(&raw const *ours[0] as usize, began, 3, &raw mut *jobs[0] as usize) };
+        BASE.store(0, Relaxed);
+        assert_eq!((SUMS[0].load(Relaxed), SUMS[2].load(Relaxed)), (1, 3), "it is counted");
+        assert_eq!(jobs.iter().map(|job| job.from).collect::<Vec<_>>(), [5, 4, 0]);
+        assert_eq!(SUMS[3].load(Relaxed), 0, "nobody is left for the next frame");
+        assert!(HELD.lock().unwrap().is_empty() && LEFT.load(Relaxed) == 0);
     }
 
     #[test]
