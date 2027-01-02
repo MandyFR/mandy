@@ -125,6 +125,10 @@ fn laid(base: usize, early: bool) -> Vec<(Level, String)> {
         // (With the calls that wake the recording threads late, as with more threads than the engine's five.)
         const LINE: &str = "the longest recording jobs go first, by the usual engine's rules; its recording threads are woken when all are queued";
         assert!(SAID.lock().unwrap().iter().any(|(_, line)| line.contains(LINE)), "{:#?}", SAID.lock().unwrap());
+        // (And the small pools of the card's records are looked at, whatever else of this engine's went in before.)
+        assert!(!SAID.lock().unwrap().iter().any(|(level, line)| *level <= Level::WARN && line.contains("small records")), "{:#?}", SAID.lock().unwrap());
+        let call = ((base + engine::card_records::ASKS.0) as *const [u8; 5]).read();
+        assert!(call[0] == 0xE8 && call != engine::card_records::ASKS.1, "{call:02x?}: nobody counts there");
         SAID.lock().unwrap().clear();
         settings::install(base).unwrap();
         let host = leonida_native_usual::Host { end: |_| {}, updates: render::reflex::sees_updates(), weather: leonida_native_usual::Weather::Ours, rays: false, without_rays: || {}, screen_peak: || None, peak_is_chosen: || Some(false) };

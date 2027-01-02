@@ -91,6 +91,9 @@ fn crashed(at: usize) {
             if let Some(rooms) = leonida_native_usual::rooms() {
                 tracing::error!("{rooms}");
             }
+            if let Some(rooms) = crate::engine::card_records::seen() {
+                tracing::error!("{rooms}");
+            }
         });
     }
     within(Duration::from_secs(4), leonida_native_core::logging::written);

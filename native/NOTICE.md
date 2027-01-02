@@ -2179,6 +2179,11 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
   the airport's heist, and an RTX 5070 runs none of a direct dispatch from 65,536 in y on. No code taken. Theirs exchanges x and y; which program it is, the fold into z and the number put
   together again are ours.
 
+`crates/leonida-native-pc/src/engine/card_records.rs`
+
+- That these pools are worth a look comes from reading Ememas07's Tequila 1.2.0-rc2 (`d0396d1e`, GPL-3.0), its `engine/record32.rs`, which gives one of the 24 more places and
+  names larp-more-better v0.6.3. No code is taken over, nor the larger pool: the count, and of all 24, is ours.
+
 `crates/leonida-native-pc/src/engine/fade_in.rs`, `engine/shared_pages.rs`
 
 - After recompdev/tequila (`6c821b9a`, recompdev, GPL-3.0-or-later), which has both from LarpSandwich Native by MochaMishu (GPL-3.0-or-later): what is streamed in close by
