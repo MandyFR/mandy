@@ -35,12 +35,13 @@ fn off(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| v.trim() == "1")
 }
 
-/// Loads the mods' files and begins the Lua mods.
+/// Loads the mods' files and begins the Lua mods. Where there are files, `rests` is called before them, and what it returns is let go behind them: for what must not be at work
+/// while one of them stops all threads to change the game's code.
 ///
 /// # Safety
 /// The game's program, of `size` bytes and begun at `entry` as its maker made it, is mapped at `base` for good, with all of this engine's changes, and none
 /// of its code has run.
-pub unsafe fn begin(base: usize, size: u32, entry: u32) {
+pub unsafe fn begin<R>(base: usize, size: u32, entry: u32, rests: impl FnOnce() -> R) {
     leonida_lua::set_image(base, size as usize);
     leonida_lua::set_memory_host(leonida_lua::MemoryHost { read: mem::read, write: mem::write });
     // (Said with `LEONIDA_NO_MODS`, too: with the usual engine Windows takes them all the same.)
@@ -53,7 +54,7 @@ pub unsafe fn begin(base: usize, size: u32, entry: u32) {
     if off("LEONIDA_NO_MODS") {
         tracing::info!("mods: none are loaded (LEONIDA_NO_MODS)");
     } else {
-        files(base, size, entry);
+        files(base, size, entry, rests);
     }
     leonida_lua::start();
 }
@@ -70,7 +71,7 @@ pub fn tick() {
     leonida_lua::tick();
 }
 
-fn files(base: usize, size: u32, entry: u32) {
+fn files<R>(base: usize, size: u32, entry: u32, rests: impl FnOnce() -> R) {
     let dirs = mod_files::dirs();
     let beside = std::env::var_os("LEONIDA_PROGRAM_DIR").map(std::path::PathBuf::from);
     let mut loaders = Vec::new();
@@ -85,6 +86,7 @@ fn files(base: usize, size: u32, entry: u32) {
     let _ = MARKS.set(loaders.iter().cloned().chain(dirs.iter().cloned().chain(menus).flat_map(|dir| files_in(&dir, WITH_CONTENT))).filter_map(|file| marked(&file)).collect());
     // (Before them: one that ends the program as it is loaded is then the last thing the log has.)
     tracing::info!("mods: loading {all}");
+    let _rest = rests();
     let before = ours(base);
     let awaited = Awaited::before_the_mods(base);
     let host = crate::host_name::apply();

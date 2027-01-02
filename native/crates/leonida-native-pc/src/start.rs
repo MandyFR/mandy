@@ -247,10 +247,12 @@ fn set_up() -> Result<Option<usize>, String> {
     // (Only with `LEONIDA_NATIVE_CENSUS`.)
     system::census::install(&programs)?;
     // SAFETY: as above; all of ours is in place.
-    unsafe { leonida_native_usual::mods::begin(base, image.info().size_of_image, image.info().entry_rva) };
+    unsafe { leonida_native_usual::mods::begin(base, image.info().size_of_image, image.info().entry_rva, render::all_rest) };
     // (Once it is known which mods there are: what one of them may replace does not come from there.)
     render::start_gdeflate(&at.cache.cache_dir, &at.game);
     if let Some(benchmark) = &benchmark {
+        // (It stops all other threads to change the game's code.)
+        let _rest = render::all_rest();
         // SAFETY: as above.
         unsafe { benchmark.title_mapped(base, image.info().size_of_image as usize, &at.game.join(title::PROGRAM)) }?;
     }

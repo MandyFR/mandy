@@ -1084,6 +1084,7 @@ impl Shared {
         crate::system::cores::anywhere();
         let mut behind = None;
         while let Some((made, ahead)) = self.next() {
+            let _work = super::rest::work();
             if behind != Some(ahead) {
                 behind = Some(ahead);
                 // The game's own threads go before work nobody waits for. What a frame stands still for goes before them: they spin while they wait.
