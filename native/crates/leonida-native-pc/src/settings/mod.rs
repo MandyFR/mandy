@@ -724,9 +724,14 @@ pub(crate) fn choose(key: &str, pick: Option<usize>) -> Result<(), String> {
     keep_chosen(&path, def)
 }
 
-/// An option gets another value until the game ends, as the file would name it. (For scenes.)
+/// An option gets another value until the game ends, as the file would name it. (For scenes, which take none that [`waits_for_a_start`].)
 pub(crate) fn try_out(key: &str, value: &str) -> Result<(), String> {
     take(key, named(key, value)?).map(|_| ())
+}
+
+/// Whether the option of this name only counts from the next start on.
+pub(crate) fn waits_for_a_start(key: &str) -> bool {
+    SETTINGS.iter().any(|def| def.key == key && matches!(def.when, When::Start(_)))
 }
 
 /// The choice of an option that the file would name so (none: its default).
@@ -737,8 +742,12 @@ pub(crate) fn named(key: &str, value: &str) -> Result<Option<usize>, String> {
 
 /// The choice counts, as far as that is possible at once. The file, and the option it is.
 fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), String> {
-    let mut guard = state();
-    let s = guard.as_mut().ok_or("there are no settings")?;
+    take_in(state().as_mut().ok_or("there are no settings")?, key, pick, tell)
+}
+
+/// [`take`], where `tell` is for an option that counts at once. What waits for the next start is told of then, by what the file says ([`load`]): who
+/// heard of it now would go by it in the middle of the game.
+fn take_in(s: &mut State, key: &str, pick: Option<usize>, tell: impl FnOnce(&Opt)) -> Result<(PathBuf, &'static Setting), String> {
     let o = s.opts.iter_mut().find(|o| o.def.key == key).ok_or("nobody knows it")?;
     if let Some(by) = o.def.env.filter(|_| o.env.is_some()) {
         return Err(format!("{by} in the environment says it"));
@@ -749,9 +758,12 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), S
     o.pick = pick;
     let def = o.def;
     s.turned_off.take_if(|(of, _)| of.contains(&key));
-    tracing::info!("settings: {key} = {}", pick.map_or("default", |i| def.choices[i].text));
-    tell(o);
-    if def.target.in_block() && !matches!(def.when, When::Start(_)) {
+    let waits = o.waits();
+    tracing::info!("settings: {key} = {}{}", pick.map_or("default", |i| def.choices[i].text), if waits { " (from the next start on)" } else { "" });
+    if !waits {
+        tell(o);
+    }
+    if def.target.in_block() && !waits {
         s.changed.push(def.key);
         if matches!(def.when, When::Reset) {
             *PICKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
@@ -1724,6 +1736,34 @@ mod tests {
                 assert_eq!(super::otherwise(&s, b), "");
             }
         }
+    }
+
+    /// The sharpness of textures, the place of the radar, raw reflections and the rain went by a choice at once that was said to wait.
+    #[test]
+    fn what_waits_for_the_next_start_is_told_to_nobody_before() {
+        let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts(""), output: None, changed: Vec::new(), applied_lod: None };
+        let (mut waiting, mut told) = (Vec::new(), Vec::new());
+        for def in SETTINGS {
+            let mut heard = false;
+            let pick = def.choices.len().checked_sub(1);
+            take_in(&mut s, def.key, pick, |o| {
+                assert!(o.def.key == def.key && o.pick == pick);
+                heard = true;
+            })
+            .unwrap();
+            // (The file and the menu have the choice either way.)
+            assert_eq!(opt(&mut s.opts, def.key).pick, pick, "{}", def.key);
+            let waits = matches!(def.when, When::Start(_));
+            assert_eq!(heard, !waits, "{}: told at once: {heard}, waits for the next start: {waits}", def.key);
+            if waits { waiting.push(def.key) } else { told.push(def.key) }
+        }
+        for key in ["mip_bias", "hud_placement", "rr_raw", "weather", "ray_tracing"] {
+            assert!(waiting.contains(&key), "{key}");
+        }
+        for key in ["hud_scale", "rr_preset", "upscaler", "scaling_mode", "sync_interval"] {
+            assert!(told.contains(&key), "{key}");
+        }
+        assert!(!s.changed.is_empty() && !s.changed.iter().any(|key| waiting.contains(key)), "{:?}", s.changed);
     }
 
     #[test]
