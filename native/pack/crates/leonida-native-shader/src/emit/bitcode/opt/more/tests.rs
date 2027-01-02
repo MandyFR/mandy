@@ -2398,7 +2398,7 @@ fn a_program_said_to_have_a_place_for_each_lane_keeps_saying_so() {
         TEST_LEAN_PARTS.set(None);
         places.len()
     };
-    for parts in (0..7).map(|n| 1 << n).chain([0, lean_part::RADEON, u32::MAX]) {
+    for parts in (0..7).map(|n| 1 << n).chain([0, lean_part::USUAL, u32::MAX]) {
         assert_eq!(in_common(Some(Radeon::Rdna2), parts, DECALS_CUT), 0, "parts {parts:#x}");
         assert_ne!(in_common(Some(Radeon::Rdna2), parts, 1), 0, "parts {parts:#x}, another program");
         assert_ne!(in_common(Some(Radeon::Rdna3), parts, DECALS_CUT), 0, "parts {parts:#x}, another card");
