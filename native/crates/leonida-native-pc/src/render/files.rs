@@ -17,7 +17,7 @@
 //! title says that it wrote one, what lies there becomes a new texture, which takes the place of the one before ([`Plain`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,7 @@ use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Resource};
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Threading::GetCurrentProcess;
 
+use super::brought::{self, Reader, Stands, What, Way};
 use super::fast::Map;
 use super::files_card::{Capture, Captured, Card, Done, GIVE_EVERY, HostSnapshot, Job, Made, SNAPSHOT_FULL, Tex, Upload, Worker};
 use super::slow::{self, On};
@@ -868,6 +869,8 @@ struct Record {
     /// The one the card is through with, and how many are on their way there.
     shown: Option<Arc<Tex>>,
     flying: u32,
+    /// Since when that is not none.
+    asked: Option<Instant>,
     /// Goes up with everything that came, or came to nothing.
     came: u32,
     /// The slots that show it: the slot's turn, and the view's words (`None`: all of the texture).
@@ -881,6 +884,14 @@ struct Record {
 }
 
 impl Record {
+    /// One more is on its way.
+    fn goes_out(&mut self) {
+        if self.flying == 0 {
+            self.asked = Some(Instant::now());
+        }
+        self.flying += 1;
+    }
+
     fn new(key: Key, layout: Option<Arc<Layout>>, kind: Kind) -> Record {
         Record {
             key,
@@ -897,6 +908,7 @@ impl Record {
             whole: false,
             shown: None,
             flying: 0,
+            asked: None,
             came: 0,
             slots: Map::default(),
             look_at: 64,
@@ -1004,15 +1016,30 @@ fn record(all: &mut [(u16, Option<Box<Record>>)], handle: u64) -> Option<&mut Re
     if *is == generation { r.as_deref_mut() } else { None }
 }
 
-/// Whose texture somebody stands still for: what a handle, or a slot, is to show.
+/// So many textures are asked at a time whether one is theirs ([`Books::of_slot`]): some tenths of a millisecond.
+const PART: usize = 4_000;
+
+/// Whose texture somebody stands still for: what a handle, or a slot, is to show. With a slot the program that is about to read it, if that is known.
 pub(crate) enum For {
     Handle(u64),
-    Slot(u32),
+    Slot(u32, Option<Reader>),
 }
 
 impl Books {
     fn get(&mut self, handle: u64) -> Option<&mut Record> {
         record(&mut self.all, handle)
+    }
+
+    /// Whose texture a slot shows, or is to show: one of the title's own, as nearly always when somebody waits, or one of the `part` from number `from` on. (`there`: whether the
+    /// slot is still in that turn. A record keeps slots that show something else by now.)
+    fn of_slot(&mut self, slot: u32, from: usize, part: usize, there: &dyn Fn(u32) -> bool) -> Option<u64> {
+        let has = |r: &Record| r.slots.get(&slot).is_some_and(|&(turn, _)| there(turn));
+        let own: Vec<u64> = self.plain.values().copied().collect();
+        if let Some(handle) = own.into_iter().find(|&h| self.get(h).is_some_and(|r| has(r))) {
+            return Some(handle);
+        }
+        let part = self.all.iter().enumerate().skip(from).take(part);
+        part.filter(|(_, (_, r))| r.as_deref().is_some_and(has)).map(|(n, (generation, _))| handles::handle_of(n as u32, *generation)).next()
     }
 
     fn insert(&mut self, r: Record) -> Option<u64> {
@@ -1142,6 +1169,12 @@ pub(crate) struct Files {
     fell: Mutex<Instant>,
     counts: Counts,
     odd: Mutex<BTreeMap<&'static str, u64>>,
+    /// Long waits the log was told of.
+    long: Mutex<brought::Told>,
+    /// Somebody looks which texture he waits for.
+    looks: AtomicBool,
+    #[cfg(test)]
+    looked: AtomicU64,
 }
 
 /// A sum of bytes, to see whether they changed.
@@ -1264,6 +1297,10 @@ impl Files {
             fell: Mutex::new(Instant::now()),
             counts: Counts::default(),
             odd: Mutex::default(),
+            long: Mutex::default(),
+            looks: AtomicBool::new(false),
+            #[cfg(test)]
+            looked: AtomicU64::new(0),
         }))
     }
 
@@ -1445,7 +1482,7 @@ impl Files {
                     store.host.found(n, &r.key, host_bytes);
                 }
             }
-            r.flying += 1;
+            r.goes_out();
             self.card.send(Job { handle, into: tex.clone(), uploads, kept: None, since });
             if let (Some(n), Some(old)) = (r.name.take(), r.latest.take()) {
                 store.leave(n, &old);
@@ -1507,7 +1544,7 @@ impl Files {
             }
             name = name.filter(|&n| whole && store.enter(n, r.key, &tex));
         }
-        r.flying += 1;
+        r.goes_out();
         self.card.send(Job { handle, into: tex.clone(), uploads, kept, since });
         if let (Some(n), Some(old)) = (r.name.take(), r.latest.take()) {
             store.leave(n, &old);
@@ -1686,7 +1723,7 @@ impl Files {
         if r.flying > 0 {
             return;
         }
-        (r.flying, p.begun) = (1, false);
+        (r.flying, r.asked, p.begun) = (1, Some(Instant::now()), false);
         let load = Load { handle, tex: Tex::new(&self.card, &r.key, layout, 0), layout: layout.clone(), bytes: Bytes::At(p.address) };
         lock(&self.loads.0).push_back(load);
         self.loads.1.notify_one();
@@ -2206,7 +2243,7 @@ impl Files {
         let Some(mut books) = self.books.free() else { return };
         let mut wanted = |handle: u64| match who {
             For::Handle(h) => *h == handle,
-            For::Slot(slot) => books.get(handle).is_some_and(|r| r.slots.contains_key(slot)),
+            For::Slot(slot, _) => books.get(handle).is_some_and(|r| r.slots.contains_key(slot)),
         };
         {
             // (Those of a handle keep their order. Which handle's is laid out sooner is nobody's business.)
@@ -2216,6 +2253,12 @@ impl Files {
             }
         }
         self.card.first(wanted);
+    }
+
+    /// The lines the log was told.
+    #[cfg(test)]
+    pub(crate) fn said(&self) -> Vec<String> {
+        lock(&self.long).said.clone()
     }
 
     #[cfg(test)]
@@ -2228,12 +2271,75 @@ impl Files {
     /// It keeps to `limit` whatever another thread is at with the books, the loads or the jobs: they are only tried, about once in a millisecond. (Several
     /// tries may fail in a row where others wait as well: docs/PC_RENDER.md.) `so` must not wait for any of them either.
     pub(crate) fn wait(&self, limit: Duration, who: &For, mut so: impl FnMut() -> bool) -> bool {
-        /// It is looked for again so often: its rows may still be being laid out, and one the title writes itself may be wanted twice.
-        const LOOK: Duration = Duration::from_millis(1);
-        let end = Instant::now() + limit;
+        let began = Instant::now();
         if so() {
             return true;
         }
+        let mut stood = None;
+        let came = self.wait_until(began, limit, who, so, &mut stood);
+        self.long_wait(who, began.elapsed(), came, stood);
+        came
+    }
+
+    /// Whether a long wait may still have a line: only with the world there. (Before that there are many, and nobody feels them.)
+    fn tells(&self) -> bool {
+        (cfg!(test) || super::frames::world_drawn()) && slow::free(&self.long).is_some_and(|told| told.any_left())
+    }
+
+    /// How far a texture is that somebody has waited for so long, and what is before it. Nobody is waited for to learn that.
+    ///
+    /// Which texture a slot is to show is not known at once: of a game's 46,000 the title's own are asked, and `part` of all from number `from` on. The next part is asked when he who waits
+    /// looks again: to ask them all takes milliseconds, and whoever draws wants the books meanwhile.
+    fn stands(&self, who: &For, after: Duration, from: usize, part: usize) -> Stands {
+        #[cfg(test)]
+        self.looked.fetch_add(u64::from(part > 0), Relaxed);
+        let mut stands =
+            Stands { after, asked: from, lists: self.card.on_their_way(), held_back: self.card.holds_back(), engine: crate::engine::waits::who_waits(), ..Stands::default() };
+        let shows = self.tell.get().and_then(Weak::upgrade);
+        let Some(mut books) = self.books.free() else { return stands };
+        let handle = match who {
+            For::Handle(handle) => Some(*handle),
+            For::Slot(slot, _) => books.of_slot(*slot, from, part, &|turn| shows.as_ref().is_none_or(|s| s.there(*slot, turn))),
+        };
+        stands.asked += part;
+        let Some((handle, r)) = handle.and_then(|handle| Some((handle, books.get(handle)?))) else { return stands };
+        let flies = r.flying > 0;
+        stands.what = Some(What { key: r.key, own: r.own.is_some(), came: r.came, asked: r.asked.filter(|_| flies).map(|at| at.elapsed()) });
+        drop(books);
+        if !flies {
+            stands.way = Way::Over;
+            return stands;
+        }
+        stands.way = match slow::free(&self.loads.0).map(|loads| loads.iter().position(|l| l.handle == handle)) {
+            Some(Some(n)) => Way::ToLayOut(n),
+            Some(None) => self.card.way_of(handle),
+            None => Way::Unknown,
+        };
+        stands
+    }
+
+    /// A wait is over. If it was a long one the log says of what, with how it `stood` when it had become that (none: nobody looked yet, so now, but only among the title's own:
+    /// he has waited long enough).
+    fn long_wait(&self, who: &For, took: Duration, came: bool, stood: Option<Stands>) {
+        if took < brought::LONG || !self.tells() {
+            return;
+        }
+        let stands = stood.unwrap_or_else(|| self.stands(who, took, 0, 0));
+        if !lock(&self.long).worth(stands.what.as_ref()) {
+            return;
+        }
+        // SAFETY: no requirement.
+        let thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+        let line = brought::line(took, came, &stands, who, &format!("{thread} {}", super::busy::name(thread)));
+        #[cfg(test)]
+        lock(&self.long).said.push(line.clone());
+        tracing::info!("PC renderer: {line}");
+    }
+
+    fn wait_until(&self, began: Instant, limit: Duration, who: &For, mut so: impl FnMut() -> bool, stood: &mut Option<Stands>) -> bool {
+        /// It is looked for again so often: its rows may still be being laid out, and one the title writes itself may be wanted twice.
+        const LOOK: Duration = Duration::from_millis(1);
+        let end = began + limit;
         // (Before anything is looked at: whoever has it may be one of those who bring, with no processor to go on with. This gives him one.)
         let _lent = self.ranks.lend();
         let _waits = self.card.waits();
@@ -2243,6 +2349,12 @@ impl Files {
             if looked.is_none_or(|l| l.elapsed() >= LOOK) {
                 self.first(who);
                 looked = Some(Instant::now());
+            }
+            let after = began.elapsed();
+            // (Not if it has come: then he goes on. And one looks at a time, for those who bring want the books as well.)
+            if after >= brought::LONG && stood.as_ref().is_none_or(|stands| stands.what.is_none()) && !so() && self.tells() && !self.looks.swap(true, Relaxed) {
+                *stood = Some(self.stands(who, after, stood.as_ref().map_or(0, |stands| stands.asked), PART));
+                self.looks.store(false, Relaxed);
             }
             let done = lock(&self.done.0);
             if so() {
@@ -2463,7 +2575,7 @@ impl Files {
         };
         let tex = layout.as_ref().filter(|_| !bytes.is_empty()).map(|l| Tex::new(&self.card, &key, l, 0));
         let mut r = Record::new(key, layout.clone(), Kind::Whole);
-        (r.latest, r.whole, r.flying) = (tex.clone(), true, u32::from(tex.is_some()));
+        (r.latest, r.whole, r.flying, r.asked) = (tex.clone(), true, u32::from(tex.is_some()), Some(Instant::now()));
         r.loaded = Some(Loading { named: false, told: false, objects: 0, start: bytes[..l.row_prefix_len.min(bytes.len())].into() });
         let Some(handle) = self.books().insert(r) else { return HANDLE };
         let (Some(tex), Some(layout)) = (tex, layout) else {

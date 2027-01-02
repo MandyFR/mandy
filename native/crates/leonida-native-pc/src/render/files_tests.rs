@@ -714,7 +714,7 @@ fn what_is_waited_for_comes_before_the_rest() {
     }
     let shown = |slot: u32| lock(&b.slots.said).iter().any(|said| said.0 == slot);
     std::thread::scope(|s| {
-        let one = s.spawn(|| b.port.wait(Duration::from_secs(20), &For::Slot(33), || shown(33)));
+        let one = s.spawn(|| b.port.wait(Duration::from_secs(20), &For::Slot(33, None), || shown(33)));
         let other = s.spawn(|| b.port.now(handles[37], None, Duration::from_secs(20)).is_some());
         // (On a full PC a thread may begin late, and who waits may have to try several times: nothing is brought before both are put forward.)
         let began = Instant::now();
@@ -766,7 +766,7 @@ fn a_wait_ends_in_its_time_whoever_has_what_it_looks_at() {
     let Some(b) = Bench::new() else { return };
     let handle = on_its_way(&b);
     let waits: [(&str, &dyn Fn() -> bool); 2] = [
-        ("for a slot, and says so", &|| b.port.wait(TIME, &For::Slot(7), || false) || b.port.said_of(7).is_empty()),
+        ("for a slot, and says so", &|| b.port.wait(TIME, &For::Slot(7, None), || false) || b.port.said_of(7).is_empty()),
         ("for what a handle shows", &|| b.port.now(handle, None, TIME).is_some()),
     ];
     let mut wrong = Vec::new();
@@ -888,7 +888,7 @@ fn nobody_who_waits_keeps_another_from_going_on_in_time() {
             s.spawn(move || assert!(!look(), "nobody brings it"));
             held.recv().expect("he has them");
             let began = Instant::now();
-            port.wait(TIME, &For::Slot(7), || false);
+            port.wait(TIME, &For::Slot(7, None), || false);
             let took = began.elapsed();
             if !(TIME..2 * TIME).contains(&took) {
                 wrong.push(format!("beside one who looks at {what}: {took:?}"));
@@ -1005,6 +1005,196 @@ fn the_time_that_was_lost_is_given_back_once() {
     b.quiet();
 }
 
+/// What is before a texture somebody waits for, at each step of its way: asked by its handle, or by a slot that is to show it.
+#[test]
+fn what_is_before_a_texture_is_known_at_each_step_of_its_way() {
+    let Some(b) = Bench::new() else { return };
+    let way = |handle: u64| b.port.stands(&For::Handle(handle), brought::LONG, 0, PART).way;
+    let [first, second] = [0; 2].map(|_| on_its_way(&b));
+    assert_eq!(way(first), Way::ToSend(0, 0));
+    assert!(matches!(way(second), Way::ToSend(1, bytes) if bytes >= 256 * 256 / 2), "{:?}", way(second));
+    // (What somebody waits for goes before the rest.)
+    b.port.first(&For::Handle(second));
+    assert!(way(second) == Way::ToSend(0, 0) && matches!(way(first), Way::ToSend(1, bytes) if bytes > 0), "{:?}", way(first));
+    // The title's own have to be laid out first.
+    let files = [91, 92].map(|seed| File::new(described(3, 128, 64, 1, 7, 28), seed));
+    let own = files.each_ref().map(|f| b.port.plain(f.tiled.as_ptr() as u64, &f.key).expect("a handle"));
+    assert_eq!(own.map(way), [Way::ToLayOut(0), Way::ToLayOut(1)]);
+    assert!(matches!(b.port.view(own[1], 4, 1, None), Seen::Coming) && matches!(b.port.view(second, 3, 1, None), Seen::Coming));
+    std::thread::sleep(Duration::from_millis(3));
+    let [of_own, of_file, of_nobody] = [4, 3, 5].map(|slot| b.port.stands(&For::Slot(slot, None), brought::LONG, 0, PART));
+    let what = of_own.what.expect("the slot's");
+    assert_eq!((what.key, what.own, what.came, of_own.way), (files[1].key, true, 0, Way::ToLayOut(1)));
+    assert!(what.asked.is_some_and(|asked| (Duration::from_millis(3)..Duration::from_secs(5)).contains(&asked)), "{what:?}");
+    assert!(of_file.what.is_some_and(|what| !what.own) && of_nobody.what.is_none());
+    b.port.settle();
+    let there = b.port.stands(&For::Slot(4, None), brought::LONG, 0, PART);
+    assert!(matches!(there, Stands { what: Some(What { came: 1, asked: None, .. }), way: Way::Over, lists: Some(0), held_back: false, .. }), "{there:?}");
+    b.quiet();
+}
+
+/// Of several on their way the first one says since when.
+#[test]
+fn a_texture_is_on_its_way_since_the_first_of_those_that_are() {
+    let mut r = Record::new(described(3, 64, 64, 1, 1, 28), None, Kind::Whole);
+    assert!(r.asked.is_none());
+    r.goes_out();
+    let first = r.asked.expect("since now");
+    std::thread::sleep(Duration::from_millis(2));
+    r.goes_out();
+    assert_eq!((r.flying, r.asked), (2, Some(first)));
+    r.flying = 0;
+    r.goes_out();
+    assert!(r.asked > Some(first), "nothing was on its way in between");
+}
+
+/// A game has some 46,000 textures. Which of them is waited for is looked for a part at a time, as the wait goes on, and nobody has the books for long.
+#[test]
+fn whose_texture_a_slot_shows_is_found_among_many_in_the_course_of_the_wait() {
+    let Some(b) = Bench::new() else { return };
+    let many = 2 * PART + 10;
+    let (first, gone) = {
+        let mut books = b.port.books();
+        let record = || Record::new(described(3, 64, 64, 1, 1, 28), None, Kind::Whole);
+        // (A place that another handle had before: its generation is another one.)
+        let gone = books.insert(record()).expect("a handle");
+        drop(books.remove(gone, 0));
+        let all: Vec<u64> = (0..many).map(|_| books.insert(record()).expect("a handle")).collect();
+        books.get(all[0]).expect("there").slots.insert(8, (1, None));
+        let mut of = |slot, from, part, now| books.of_slot(slot, from, part, &|turn| turn == now);
+        assert_eq!([of(8, 0, PART, 1), of(8, PART, PART, 1), of(8, 0, 0, 1), of(9, 0, PART, 1), of(8, 0, PART, 2)], [Some(all[0]), None, None, None, None]);
+        (all[0], gone)
+    };
+    assert_ne!(first, gone);
+    let handle = on_its_way(&b);
+    assert!(matches!(b.port.view(handle, 3, 1, None), Seen::Coming));
+    let who = For::Slot(3, None);
+    let mut stands = b.port.stands(&who, brought::LONG, 0, PART);
+    let mut looks = 1;
+    while stands.what.is_none() && looks < 10 {
+        stands = b.port.stands(&who, brought::LONG + Duration::from_millis(looks), stands.asked, PART);
+        looks += 1;
+    }
+    assert_eq!((looks, stands.after, stands.way), (3, brought::LONG + Duration::from_millis(2), Way::ToSend(0, 0)));
+    // And so in a wait.
+    assert!(!b.port.wait(Duration::from_millis(400), &who, || false));
+    let said = lock(&b.port.long).said.pop().expect("a line");
+    assert!(said.contains(", in vain: 256x256, format 98, "), "{said}");
+    b.port.settle();
+    b.quiet();
+}
+
+/// A slot that shows something else by now is still among those of the texture it showed before. The line is of the one it shows.
+#[test]
+fn a_slot_is_known_by_what_it_shows_in_its_present_turn() {
+    let Some(b) = Bench::new() else { return };
+    let files = [93, 94].map(|seed| File::new(described(3, 128, 64, 1, 7, 28), seed));
+    let own = b.port.plain(files[0].tiled.as_ptr() as u64, &files[0].key).expect("a handle");
+    let of_file = on_its_way(&b);
+    let what = || b.port.stands(&For::Slot(3, None), brought::LONG, 0, PART).what.map(|what| what.own);
+    lock(&b.slots.turns).insert(3, 1);
+    assert!(matches!(b.port.view(own, 3, 1, None), Seen::Coming));
+    assert_eq!(what(), Some(true));
+    lock(&b.slots.turns).insert(3, 2);
+    assert_eq!(what(), None, "another view is being written");
+    assert!(matches!(b.port.view(of_file, 3, 2, None), Seen::Coming));
+    assert_eq!(what(), Some(false));
+    b.port.settle();
+    b.quiet();
+}
+
+/// Who waited for a texture that is there goes on, and looks for nothing. Of several who wait one looks at a time, and the others' lines say what is known without that.
+#[test]
+fn nobody_looks_for_what_has_come_or_while_another_looks() {
+    let Some(b) = Bench::new() else { return };
+    let handle = on_its_way(&b);
+    let file = File::new(described(3, 128, 64, 1, 7, 28), 95);
+    let own = b.port.plain(file.tiled.as_ptr() as u64, &file.key).expect("a handle");
+    assert!(matches!(b.port.view(handle, 3, 1, None), Seen::Coming) && matches!(b.port.view(own, 4, 1, None), Seen::Coming));
+    let looked = || b.port.looked.load(Relaxed);
+    let began = Instant::now();
+    assert!(b.port.wait(Duration::from_secs(20), &For::Slot(3, None), || began.elapsed() >= brought::LONG));
+    assert_eq!(looked(), 0);
+    let wait = |slot| {
+        assert!(!b.port.wait(Duration::from_millis(30), &For::Slot(slot, None), || false));
+        b.port.said().pop().expect("a line")
+    };
+    b.port.looks.store(true, Relaxed);
+    let said = [3, 4].map(wait);
+    assert!(said[0].contains(", in vain: nobody could say which; ") && said[1].contains(", in vain: 128x64, format 28, 7 levels, the title writes it itself, "), "{said:?}");
+    assert_eq!(looked(), 0);
+    b.port.looks.store(false, Relaxed);
+    assert!(wait(3).contains(", in vain: 256x256, format 98, "));
+    assert_eq!((looked(), b.port.looks.load(Relaxed)), (1, false));
+    b.port.settle();
+    b.quiet();
+}
+
+/// Who waits has lost enough: what another thread has is not waited for as well.
+#[test]
+fn nobody_is_waited_for_to_learn_what_is_before_a_texture() {
+    let Some(b) = Bench::new() else { return };
+    let handle = on_its_way(&b);
+    let held = |what: &str, has: &dyn Fn() -> Stands| {
+        let began = Instant::now();
+        let stands = has();
+        assert!(began.elapsed() < Duration::from_millis(500), "{what}");
+        stands
+    };
+    let books = b.port.books();
+    let stands = std::thread::scope(|s| s.spawn(|| held("the books", &|| b.port.stands(&For::Handle(handle), brought::LONG, 0, PART))).join().expect("he goes on"));
+    assert_eq!((stands.what, stands.way), (None, Way::Unknown));
+    drop(books);
+    let jobs = b.port.card.jobs_held();
+    let stands = std::thread::scope(|s| s.spawn(|| held("the jobs", &|| b.port.stands(&For::Handle(handle), brought::LONG, 0, PART))).join().expect("he goes on"));
+    assert_eq!((stands.what.is_some(), stands.way), (true, Way::Unknown));
+    drop(jobs);
+    b.port.settle();
+    b.quiet();
+}
+
+/// A long wait has a line, with what was before the texture when it had become long, and not what is once it has come.
+#[test]
+fn a_long_wait_for_a_texture_has_a_line_and_a_short_one_has_none() {
+    let Some(b) = Bench::new() else { return };
+    let handle = on_its_way(&b);
+    let said = || lock(&b.port.long).said.clone();
+    // (On a full PC one of two milliseconds may take longer than that: so it is told how long it took.)
+    b.port.long_wait(&For::Handle(handle), brought::LONG - Duration::from_micros(1), false, None);
+    assert_eq!(said(), Vec::<String>::new());
+    assert!(!b.port.wait(Duration::from_millis(30), &For::Handle(handle), || false));
+    let vain = said().pop().expect("a line");
+    assert!(vain.contains(" ms, in vain: 256x256, format 98, ") && vain.contains(" of the game's files, 0 came before, on its way for ") && vain.contains(" ms it was still to be sent, behind 0 others"), "{vain}");
+    // It comes only later.
+    let came = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(60));
+            b.port.settle();
+            came.store(true, Relaxed);
+        });
+        assert!(b.port.wait(Duration::from_secs(20), &For::Handle(handle), || came.load(Relaxed)));
+    });
+    let late = said().pop().expect("a line");
+    assert!(said().len() == 2 && !late.contains("in vain") && late.contains(" ms it was still to be sent, behind 0 others"), "{late}");
+    b.quiet();
+}
+
+/// Who reads the texture is known where the view is bound, and the line says it.
+#[test]
+fn a_long_wait_for_a_slot_names_the_program_that_reads_it() {
+    let Some(b) = Bench::new() else { return };
+    let handle = on_its_way(&b);
+    assert!(matches!(b.port.view(handle, 3, 1, None), Seen::Coming));
+    for who in [For::Slot(3, Some(("pixel", 0xabc))), For::Handle(handle)] {
+        assert!(!b.port.wait(Duration::from_millis(30), &who, || false));
+    }
+    let said = lock(&b.port.long).said.clone();
+    assert!(said.len() == 2 && said[0].contains("; pixel program 0000000000000abc reads it; ") && said[1].contains("; for a view of one draw alone, a copy of it, or a picture for the processor; "), "{said:?}");
+    b.port.settle();
+    b.quiet();
+}
+
 /// What a frame waits for a texture of a handle is one of the things that hold it up.
 #[test]
 fn a_wait_for_what_a_handle_shows_counts_for_a_long_frame() {
@@ -1072,7 +1262,7 @@ fn what_is_waited_for_goes_first_once_the_jobs_are_free_again() {
         });
         held.recv().expect("he has them");
         // (Nobody brings anything until his time is over.)
-        assert!(!port.wait(Duration::from_millis(400), &For::Slot(4), || false));
+        assert!(!port.wait(Duration::from_millis(400), &For::Slot(4, None), || false));
     });
     b.port.settle();
     let came: Vec<u32> = lock(&b.slots.said).iter().map(|s| s.0).collect();
@@ -1149,7 +1339,7 @@ fn who_has_what_a_wait_looks_at_is_lent_its_rank() {
                 lent.get()
             });
             held.recv().expect("he has it");
-            b.port.wait(Duration::from_millis(500), &For::Slot(7), || false);
+            b.port.wait(Duration::from_millis(500), &For::Slot(7, None), || false);
             stood.push((what, brings.join().expect("he goes on")));
         });
     }
@@ -1211,7 +1401,7 @@ fn whoever_waits_lends_his_rank_to_those_who_bring() {
             }
         });
         until(&spins);
-        let waits = s.spawn(|| b.port.wait(Duration::from_secs(2), &For::Slot(7), shown));
+        let waits = s.spawn(|| b.port.wait(Duration::from_secs(2), &For::Slot(7, None), shown));
         std::thread::sleep(Duration::from_millis(30));
         let began = Instant::now();
         b.read(handle, 0, &file.tiled, true);

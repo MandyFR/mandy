@@ -20,6 +20,7 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
 use windows::core::Interface;
 
+use super::brought::Way;
 use super::asked;
 use super::decode::{self, family, members, pc_format, typeless};
 use super::files::Name;
@@ -1633,6 +1634,32 @@ impl Card {
     #[cfg(test)]
     pub(super) fn is_waited_for(&self) -> bool {
         self.waited.load(Relaxed) > 0
+    }
+
+    /// How far a handle's texture is that is no longer to be laid out. (The jobs are only tried.)
+    pub(super) fn way_of(&self, handle: u64) -> Way {
+        let Some(jobs) = self.jobs.free() else { return Way::Unknown };
+        let (mut before, mut bytes) = (0, 0);
+        for job in jobs.first.iter().chain(&jobs.rest) {
+            if job.handle == handle {
+                return Way::ToSend(before, bytes);
+            }
+            before += 1;
+            bytes += job.bytes();
+        }
+        Way::InHand
+    }
+
+    /// Lists of ours that the card is not through with. `None`: one is being sent just now.
+    pub(super) fn on_their_way(&self) -> Option<u64> {
+        // SAFETY: a plain query. (A card that is gone says it is through with everything.)
+        let through = unsafe { self.fence.GetCompletedValue() };
+        slow::free(&self.sent).map(|sent| sent.saturating_sub(through))
+    }
+
+    /// Whether the next one waits until Windows has memory for a heap.
+    pub(super) fn holds_back(&self) -> bool {
+        self.held_back.load(Relaxed)
     }
 
     /// Whether the card, or the worker, has something of ours to do.
@@ -3369,6 +3396,18 @@ mod tests {
         // (Four of the older ones were asked for the two levels they do not have.)
         assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 4 * 2), "{:?}", lock(&card.failures));
         println!("{:?}", card.budget());
+    }
+
+    /// While a list is being sent nobody can say how many there are, and nobody waits to learn it.
+    #[test]
+    fn how_many_lists_are_with_the_card_is_not_said_while_one_is_sent() {
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).expect("the card's side");
+        assert_eq!(card.on_their_way(), Some(0));
+        let sends = lock(&card.sent);
+        assert_eq!(card.on_their_way(), None);
+        drop(sends);
+        assert_eq!(card.on_their_way(), Some(0));
     }
 
     /// While the card is behind, what comes waits for the next list and goes in it together; the order stays, and nothing is lost.

@@ -388,6 +388,22 @@ pub(crate) fn longest(tick: Option<[Instant; 2]>, within: Duration) -> Option<St
     longest_of(&kept, tick, Instant::now().checked_sub(within))
 }
 
+/// What the engine's main and render threads wait for just now, one for the other or for a list of the frame's. None: neither does.
+pub(crate) fn who_waits() -> Option<&'static str> {
+    STATE.get().and_then(|s| waits_for(s.main_at.0.load(Relaxed), s.render_at.0.load(Relaxed)))
+}
+
+/// The same by where the two are ([`State::main_at`]).
+fn waits_for(main: usize, render: usize) -> Option<&'static str> {
+    match (main == RENDER.0 + 5, render == LIST.0 + 5, render == MAIN.0 + 5) {
+        (true, true, _) => Some("the engine's main thread waited for the render thread, and that for a frame's list"),
+        (true, ..) => Some("the engine's main thread waited for the render thread"),
+        (_, true, _) => Some("the engine's render thread waited for a frame's list"),
+        (.., true) => Some("the engine's render thread waited for the main thread"),
+        _ => None,
+    }
+}
+
 /// What happened since the last time, for the log.
 pub(crate) fn lines() -> Vec<String> {
     STATE.get().map_or(Vec::new(), State::lines)
@@ -513,6 +529,18 @@ mod tests {
             slept: AtomicU64::new(0),
             seen: Mutex::default(),
         }
+    }
+
+    #[test]
+    fn who_waits_for_whom_is_told_by_where_they_are() {
+        let [main, list, its] = [RENDER, LIST, MAIN].map(|call| call.0 + 5);
+        let said = |main, render| waits_for(main, render).unwrap_or("").trim_start_matches("the engine's ");
+        assert_eq!(said(main, list), "main thread waited for the render thread, and that for a frame's list");
+        assert_eq!(said(main, 0), "main thread waited for the render thread");
+        assert_eq!(said(0, list), "render thread waited for a frame's list");
+        assert_eq!(said(0, its), "render thread waited for the main thread");
+        // (Where the main thread waits for its jobs is its own affair.)
+        assert_eq!([waits_for(0, 0), waits_for(WORLD, 0), waits_for(list, main)], [None; 3]);
     }
 
     #[test]
