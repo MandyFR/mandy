@@ -30,6 +30,39 @@ impl Is {
     }
 }
 
+/// Sets buffers of ours to nought, all of each, and waits until the card has: for what a program asks before anybody wrote it. Nobody promises what is in new
+/// memory: Microsoft's word for it is "almost always" nought, by its size, by who can see it and by the release of Windows; the software card gave an old
+/// picture. (The wait is for a copy of some MiB, once.)
+pub(super) fn set_to_nought(device: &ID3D12Device, buffers: &[&ID3D12Resource]) -> Result<(), String> {
+    fill(device, buffers, [0; 4])
+}
+
+/// The same with these four words over and over.
+pub(super) fn fill(device: &ID3D12Device, buffers: &[&ID3D12Resource], words: [u32; 4]) -> Result<(), String> {
+    const AT_ONCE: u64 = 1 << 20;
+    let from = super::views::Mapped::new(device, AT_ONCE)?;
+    // SAFETY: the whole mapping, which is ours; then a list of our own, run to its end before anything of it goes.
+    unsafe {
+        (0..AT_ONCE as usize / 16).for_each(|n| (from.cpu as *mut [u32; 4]).add(n).write(words));
+        let queue = super::queues::Queue::of_kind(device, D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err("a queue to fill buffers"))?;
+        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err("an allocator"))?;
+        let list: ID3D12GraphicsCommandList7 = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).map_err(err("a list"))?;
+        super::ours::recording(&allocator, &list);
+        for buffer in buffers {
+            let bytes = buffer.GetDesc().Width;
+            (0..bytes).step_by(AT_ONCE as usize).for_each(|at| list.CopyBufferRegion(*buffer, at, &from.resource, 0, AT_ONCE.min(bytes - at)));
+        }
+        list.Close().map_err(err("the list that fills buffers"))?;
+        queue.ExecuteCommandLists(&[Some(list.cast().map_err(err("a list"))?)]);
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err("a fence"))?;
+        queue.Signal(&fence, 1).map_err(err("a signal"))?;
+        fence.SetEventOnCompletion(1, Default::default()).map_err(err("a wait"))?;
+        device.GetDeviceRemovedReason().map_err(err("the card, after buffers were filled"))?;
+        super::card::through_with((allocator, list));
+    }
+    Ok(())
+}
+
 /// All of a texture goes from one to the other.
 pub(super) fn turn(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, from: Is, to: Is) {
     let ((sync, access, layout), after) = (from.uses(), to.uses());

@@ -182,11 +182,14 @@ void mean(uint one : SV_GroupIndex) {
         whole += column_whole[c];
     }
     float4 was = cells[CELLS];
+    float3 was_whole = cells[WHOLE].rgb;
+    // (A kept light that is no number would stay for the rest of the run.)
+    bool kept = was.a > 0.0 && all(isfinite(was.rgb)) && all(isfinite(was_whole));
     float3 now = sum / CELLS;
     float rate = dot(now, LUMA) < dot(was.rgb, LUMA) ? follow * 0.25 : follow;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, rate) : now, 1.0);
+    cells[CELLS] = float4(kept ? lerp(was.rgb, now, rate) : now, 1.0);
     // At the same rate, so that their difference is only what the lamps were held down by.
-    cells[WHOLE] = float4(was.a > 0.0 ? lerp(cells[WHOLE].rgb, whole / CELLS, rate) : whole / CELLS, dot(now, LUMA));
+    cells[WHOLE] = float4(kept ? lerp(was_whole, whole / CELLS, rate) : whole / CELLS, dot(now, LUMA));
 }
 
 [RootSignature(RS)]

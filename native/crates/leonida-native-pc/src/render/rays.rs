@@ -949,6 +949,10 @@ pub(super) fn own_buffer(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Reso
     unsafe { device.CreateCommittedResource3(&properties, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, None, &mut made) }
         .map_err(err("a buffer for builds"))?;
     let made = made.ok_or("no buffer for builds")?;
+    #[cfg(test)]
+    if let Some(old) = super::views::OLD.get() {
+        super::passes::fill(&device, &[&made], old)?;
+    }
     super::ours::counted(super::ours::Kind::Rays, &made, bytes);
     // SAFETY: a name for whoever looks at a capture.
     let _ = unsafe { made.SetName(w!("the builds' bench")) };
