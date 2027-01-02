@@ -115,7 +115,7 @@ pub enum Target {
     EffectVignettes,
     /// Reflections are traced for every pixel at every quality of the light: 0 as each quality has it, 1 so.
     FullReflections,
-    /// Points that flash in what shines are bounded ahead of DLSS (`leonida_gpu::firefly`): 0 as they come, 1 bounded.
+    /// Points that flash in what shines are bounded ahead of the upscaler (`leonida-native-pc`, sparkles.rs): 0 as they come, 1 bounded.
     ReflectionSparkles,
     /// How much of the darker screen edges and of the overlay there is, 0 to 1. Default (or less than 0) leaves it to their own options.
     Darkening,
@@ -245,7 +245,9 @@ impl Target {
             Target::ScreenEffect(_) => Some("on"),
             Target::Darkening => Some("custom"),
             Target::EffectVignettes => Some("on"),
-            Target::FullReflections | Target::ReflectionSparkles => Some("off"),
+            Target::FullReflections => Some("off"),
+            // (The usual engine's is off: [`USUAL_DEFAULTS_HERE`].)
+            Target::ReflectionSparkles => Some("on"),
             Target::Light(of) => Some(of.usual()),
             Target::MipBias => Some("off"),
             Target::WeatherLook => Some("game"),
@@ -799,9 +801,12 @@ pub fn usual_does(key: &str, value: &str) -> bool {
 /// Options of the usual engine's file whose default is another here: the picture came out soft with that engine's. (That one keeps them: there textures read
 /// in full made lit roads sparkle at night, and its sharpening makes stars of single bright pixels in reflections.) The menu and the launcher read it here.
 /// With DLSS' models J and K the renderer takes "soft" where nobody chose: those keep the grain (`leonida-native-pc`, samplers.rs).
+/// The reflections are calmed here by themselves: the usual engine's way goes over all of the picture and takes far lamps with it, this one's only over what
+/// mirrors (`leonida-native-pc`, sparkles.rs).
 pub const USUAL_DEFAULTS_HERE: &[(&str, &str)] = &[
     ("texture_sharpness", "full"),
     ("upscaler_sharpening", "0.2"),
+    ("reflection_sparkles", "on"),
 ];
 
 /// Of those, what goes by more than that where nobody chose (textures: by DLSS' model, too). The menu and the launcher say Auto there, so that each choice of the

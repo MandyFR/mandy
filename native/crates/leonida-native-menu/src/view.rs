@@ -113,7 +113,8 @@ fn unused(menu: &Menu, def: &Def) -> bool {
     let on = menu.value("upscaler") != Some(0.0);
     match def.key {
         "scaling_mode" => on,
-        "upscaler_mode" | "upscaler_sharpening" => !on,
+        // (Here it goes before each of them, and not before DLSS alone.)
+        "upscaler_mode" | "upscaler_sharpening" | "reflection_sparkles" => !on,
         _ => false,
     }
 }
@@ -129,7 +130,7 @@ fn idle(menu: &Menu, item: Item) -> Option<String> {
         _ => return None,
     };
     let needs = |name: &str| Some(i18n::format("look.idle.needs", &[&name]));
-    if OF_DLSS.contains(&key.as_str()) {
+    if OF_DLSS.contains(&key.as_str()) && key != "reflection_sparkles" {
         return if menu.value("upscaler") == Some(1.0) { None } else { needs("DLSS") };
     }
     // (AMD's own cards of one generation: on another nothing the player sets makes it run.)

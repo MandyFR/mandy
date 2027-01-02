@@ -170,6 +170,7 @@ const PROGRAMS: &[(&str, &str, &str, &str, &[&str])] = &[
     ("rcas_hdr", "rcas", "cs_6_0", "main", &["-DRCAS_HDR=1"]),
     ("nis", "nis", "cs_6_0", "main", &["-HV", "2018", "-DNIS_HDR_MODE=0", "-DNIS_CLAMP_OUTPUT=1"]),
     ("nis_hdr", "nis", "cs_6_0", "main", &["-HV", "2018", "-DNIS_HDR_MODE=1", "-DNIS_CLAMP_OUTPUT=0"]),
+    ("sparkles", "sparkles", "cs_6_0", "main", &[]),
     ("estimate_keep", "estimate", "cs_6_6", "keep", &["-HV", "2018"]),
     ("estimate_mean", "estimate", "cs_6_6", "mean", &["-HV", "2018"]),
     ("estimate_place", "estimate", "cs_6_6", "place", &["-HV", "2018"]),

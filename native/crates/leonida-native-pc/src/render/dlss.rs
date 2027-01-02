@@ -766,8 +766,11 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         marks: asked.flags,
     };
     let cleanable = if asked.fsr.as_ref().is_some_and(fsr::Context::is_amds) { asked.cleaner.find(&renderer, &to_clean, &depth, &vectors) } else { None };
+    // (Which surfaces mirror, for what calms their reflections. The networks that know of rays do that themselves.)
+    let mirrors = sparkles::mirrors(&renderer, render, found.is_some() || cleanable.is_some());
     let used: Vec<_> = [&color, &depth, &vectors, &out]
         .into_iter()
+        .chain(mirrors.as_ref().map(|m| &m.surface))
         .chain(&exposure)
         .chain(masks.iter().flatten())
         .chain(found.iter().chain(&cleanable).flat_map(|f| f.textures()))
@@ -794,6 +797,29 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         let given = [Some(&color).filter(|_| !by_rays), Some(&vectors)].map(|t| t.map(|t| (&t.resource, as_it_is(t))));
         let [clean_picture, clean_vectors] = clean::record(&renderer.device, list, given, render);
         let (color_given, vectors_given) = (clean_picture.as_ref().unwrap_or(&color.resource), clean_vectors.as_ref().unwrap_or(&vectors.resource));
+        // Points that flash in reflections go before any of the three has the picture: they get one of ours then.
+        let calm = mirrors.as_ref().and_then(|mirrors| {
+            clock::part("calmer reflections");
+            sparkles::record(
+                &renderer.device,
+                list,
+                &sparkles::Picture {
+                    colour: (color_given, as_it_is(&color)),
+                    depth: &depth.resource,
+                    vectors: vectors_given,
+                    surface: &mirrors.surface.resource,
+                    roughest: mirrors.roughest(),
+                    render,
+                    vectors_scale: said.vectors_scale,
+                    vectors_at_output,
+                    inverted: said.inverted,
+                    reset,
+                    pre_exposure: number(0x194),
+                },
+            )
+        });
+        clock::part("what the upscaler gets");
+        let color_given = calm.as_ref().unwrap_or(color_given);
         turn(list, &out.resource, Is::Home, Is::Written);
         if let Some(context) = &mut asked.fsr {
             let cleaned = cleanable.as_ref().and_then(|found| asked.cleaner.record(&renderer.device, list, found, &color, &to_clean, renderer.space.frames()));
@@ -911,23 +937,6 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             let said = unsafe { (ngx.evaluate)(list.as_raw(), f.handle as *const c_void, map.0, std::ptr::null()) };
             if well(said) { Ok(()) } else { Err(format!("the library refuses a picture ({said:#x})")) }
         };
-        // (Points that flash go first, if the player wants that: the library gets a picture of ours then.)
-        let calm = sparkles::record(
-            &renderer.device,
-            list,
-            &sparkles::Picture {
-                colour: (color_given, as_it_is(&color)),
-                depth: &depth.resource,
-                vectors: vectors_given,
-                render,
-                vectors_scale: said.vectors_scale,
-                vectors_at_output,
-                inverted: said.inverted,
-                reset,
-                pre_exposure: number(0x194),
-            },
-        );
-        let picture = calm.as_ref().unwrap_or(color_given);
         done = (|| {
             if let Some(found) = &found {
                 let made = (|| {
@@ -954,7 +963,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                     map.pointer(c"ViewToClipMatrix", projection.as_ptr().cast());
                     let clean = if hdr && rr::raw() { rr::light(&renderer.device, list, &color, masks[0].as_deref(), render) } else { None };
                     map.resource(c"DLSS.Input.Bias.Current.Color.Mask", clean.as_ref().map_or(std::ptr::null_mut(), |c| c[1].as_raw()));
-                    make(f, true, asked.last != Some(true), clean.as_ref().map_or(picture, |c| &c[0]), None)
+                    make(f, true, asked.last != Some(true), clean.as_ref().map_or(color_given, |c| &c[0]), None)
                 })();
                 match made {
                     Ok(()) => {
@@ -1004,7 +1013,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             } else {
                 None
             };
-            let done = make(f, false, fresh, picture, ours.as_ref());
+            let done = make(f, false, fresh, color_given, ours.as_ref());
             asked.last = done.is_ok().then_some(false);
             done
         })();

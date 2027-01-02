@@ -1991,6 +1991,9 @@ impl Recorder {
             } else if super::fsr::regeneration::on() {
                 self.tell_of_the_camera(pipe);
             }
+            if super::sparkles::wants() {
+                self.tell_of_mirrors(pipe);
+            }
             if let Some(role) = role {
                 self.follow(&list, pipe, &made.plan, role);
             }
