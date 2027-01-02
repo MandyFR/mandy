@@ -1173,6 +1173,68 @@ mod tests {
             }
         }
 
+        /// A call across a 16-byte line does not change while the title runs: refused, and as it was. At the start it does; and one
+        /// that was refused is not taken for ours.
+        #[test]
+        fn a_call_across_a_line_waits_for_the_next_start() {
+            const SHIFT: usize = 4;
+            for live in [true, false] {
+                let look = place_at(place_of(Site::HookCall));
+                let mut code = image();
+                let moved = code[look - STEP..look + 40].to_vec();
+                code[look - STEP..look + 40].fill(0x90);
+                code[look - STEP + SHIFT..look + 40 + SHIFT].copy_from_slice(&moved);
+                let mut title = Title::of(&code);
+                title.look += SHIFT;
+                title.jump(title.look + ASKED_AT, pressed as Pressed as usize);
+                assert!(title.call() % 16 + 5 > 16, "{:#x}", title.call());
+                let before = title.code();
+                assert_eq!(title.we_come(live).is_ok(), !live);
+                assert_eq!(title.code() == before, live);
+                if live {
+                    assert_eq!(title.update(), (1, vec![TITLE]));
+                    assert_eq!(title.we_come(false), Ok(()), "it was never ours");
+                }
+                assert_eq!(title.update(), (1, vec![TITLE, OURS]));
+            }
+        }
+
+        /// A mod gives the step's call back as it goes, and may come again (ViceX does): our turn is there all the while.
+        #[test]
+        fn a_mod_goes_and_comes_again() {
+            for live in [false, true] {
+                for we_first in [false, true] {
+                    let title = Title::new();
+                    if we_first {
+                        assert_eq!(title.we_come(live), Ok(()));
+                    }
+                    assert!(title.a_mod_comes());
+                    if !we_first {
+                        assert_eq!(title.we_come(live), Ok(()));
+                    }
+                    assert_eq!(title.update(), (1, vec![MOD, TITLE, OURS]));
+                    // SAFETY: the distance of the step's call, as the title has it.
+                    unsafe { ((title.look - STEP + 5) as *mut i32).write_unaligned(7) };
+                    assert_eq!(title.update(), (1, vec![TITLE, OURS]));
+                    assert!(title.a_mod_comes());
+                    assert_eq!(title.update(), (1, vec![MOD, TITLE, OURS]));
+                }
+            }
+        }
+
+        /// Where another mod has taken our call after us, the call does not lead to us any more. Taken once more, it would have us ask
+        /// that mod, and that mod us, without end: it is known by where it is.
+        #[test]
+        fn a_call_that_a_mod_took_after_us_is_not_taken_again() {
+            for (first, second) in [(false, true), (true, true)] {
+                let title = Title::new();
+                assert_eq!(title.we_come(first), Ok(()));
+                title.another_mod_comes();
+                assert!(title.we_come(second).is_err());
+                assert_eq!(title.update(), (1, vec![OTHER, TITLE, OURS]));
+            }
+        }
+
         #[test]
         fn what_our_turn_goes_by_is_said_before_the_title_can_come_by() {
             let title = Title::new();

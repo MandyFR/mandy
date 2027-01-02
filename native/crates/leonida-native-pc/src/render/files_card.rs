@@ -99,6 +99,17 @@ const MANY: usize = 256;
 /// So many lists are on their way at most; what comes meanwhile goes into the next one together. (Some drivers are through with no more than about 200
 /// lists a second, however little is in them: with one for each texture thousands wait there, and textures come many seconds late.)
 const FLYING: usize = 3;
+/// The same where each list costs by all that is open to the card, whatever is in it ([`crate::system::pieces::later`]).
+const FLYING_WHERE_DEAR: usize = 1;
+/// `LEONIDA_NATIVE_FILES_LISTS=<1..16>`: as many as that instead.
+fn flying() -> usize {
+    static ASKED: OnceLock<Option<usize>> = OnceLock::new();
+    let asked = ASKED.get_or_init(|| lists_asked(std::env::var("LEONIDA_NATIVE_FILES_LISTS").ok().as_deref()));
+    asked.unwrap_or(if crate::system::pieces::later() { FLYING_WHERE_DEAR } else { FLYING })
+}
+fn lists_asked(said: Option<&str>) -> Option<usize> {
+    said?.trim().parse().ok().filter(|n| (1..=16).contains(n))
+}
 /// Where the card wants a level's rows to begin.
 const PLACEMENT: u64 = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64;
 const PITCH: u32 = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
@@ -2408,10 +2419,10 @@ impl Worker {
         // SAFETY: a plain query.
         self.land(card, unsafe { card.fence.GetCompletedValue() }, done);
         self.deferred = false;
-        while self.flights.len() < FLYING + usize::from(!card.jobs.lock().first.is_empty()) {
+        while self.flights.len() < flying() + usize::from(!card.jobs.lock().first.is_empty()) {
             // (Snapshots of evicted textures go ahead of the rest, so their VRAM comes back soon.)
             let first_jobs = !card.jobs.lock().first.is_empty();
-            if !first_jobs && !card.captures_empty() && self.flights.len() < FLYING {
+            if !first_jobs && !card.captures_empty() && self.flights.len() < flying() {
                 let captures = card.next_captures();
                 let mut ready = Vec::with_capacity(captures.len());
                 for cap in captures {
@@ -2554,7 +2565,7 @@ impl Worker {
             }
         }
         // (What only tidies up does not get in the way of who stands still.)
-        if self.flights.len() < 2 && card.waited.load(Relaxed) == 0 {
+        if self.flights.len() < flying().min(2) && card.waited.load(Relaxed) == 0 {
             self.moves(card);
         }
         // SAFETY: a plain query. (A card that is gone says it is through with everything.)
@@ -2867,6 +2878,12 @@ mod tests {
     fn heaps_beside_the_card_and_what_has_no_name_are_said_apart() {
         let line = outside(5 << 20, 860 << 20);
         assert!(line.starts_with("5 MiB of heaps beside the card; 860 MiB more of the PC's memory are the card's than have a name (asked for on the card and lying there instead, or "), "{line}");
+    }
+
+    #[test]
+    fn so_many_lists_are_on_their_way_as_somebody_says() {
+        assert_eq!([None, Some("1"), Some(" 16 "), Some("0"), Some("17"), Some("x")].map(lists_asked), [None, Some(1), Some(16), None, None, None]);
+        assert!(crate::panels::on_wine() || flying() == FLYING);
     }
 
     #[test]

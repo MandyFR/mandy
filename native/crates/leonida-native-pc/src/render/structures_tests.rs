@@ -1109,7 +1109,7 @@ fn rays_hit_what_was_described() {
     assert_eq!((got[0], got[1]), (MISS, hit(50000, 2.0, 3, 0.0)));
     s.d.rec.tell();
     let line = s.d.r.rays.line();
-    assert!(line.contains("2 built (0 of the game's files, 0 in place of an update), 2 brought up to date, 4 of instances (6 instances), 0 calls for both kinds at once, 1 made smaller; 2 buffers unpacked"), "{line}");
+    assert!(line.contains("2 built (0 of the game's files, 0 in place of an update), 2 brought up to date, 4 of instances (6 instances), 0 calls for both kinds at once, 1 made smaller; 2 buffers unpacked and 0 as they were"), "{line}");
 
     // Instances the card's builder must not see (it may never come back from them): of a structure that was given back, of memory nothing was
     // built in, of an address that is not ours or in the middle of ours, and one that lies nowhere. The good one behind them is hit.
@@ -1119,6 +1119,78 @@ fn rays_hit_what_was_described() {
     assert_eq!((got[0], got[1]), (MISS, hit(60000, 2.0, 3, 0.0)));
     s.d.rec.segment();
     s.d.quiet();
+}
+
+/// Packed triangles of what moves are unpacked when it is built, and its updates find them so: also those of its smaller copy. Where the record names other
+/// numbers, and where it is built anew, they are unpacked again. What rays hit is the same as with each update unpacking them.
+#[test]
+fn an_update_finds_its_triangles_as_they_were_unpacked() {
+    use super::super::super::rays::TEST_STAY;
+    let run = |stay: bool| {
+        TEST_STAY.set(Some(stay));
+        let s = Scene::new();
+        let Some(mut s) = s else { return None };
+        let (place, beside, packed, other) = (HIGH + 0x100, HIGH + 0x200, HIGH + 0xc04, HIGH + 0xd04);
+        // (As in `rays_hit_what_was_described`: triangle 0 is the second three corners, triangle 1 the first.)
+        let blocks = [2, 2, 9, 0, 1, 0, 0, 0, 4, 0, 0, 1 << 21 | 1 << 7 | 2 << 14, 1 << 7 | 2 << 14];
+        for at in [packed, other] {
+            s.d.write(at, &blocks);
+            s.d.write(at + 52, &[7, 1 | 2 << 16, 3 | 4 << 16, 5]);
+        }
+        let moved = |s: &Scene, z: f32| {
+            for (at, x) in [(place, 0.0), (beside, 4.0)] {
+                let all = [corners(x, z), corners(x + 2.0, z + 1.0)].concat();
+                s.d.write(at, &all.iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+            }
+        };
+        moved(&s, 5.0);
+        let of = |s: &Scene, numbers, at| s.geometry([53, 6], [6, 6], 0, numbers, at, 12);
+        // (One between the two that has no numbers.)
+        let all = [of(&s, packed, place), s.geometry([0, 6], [0, 3], 0, 0, place, 12), of(&s, packed, beside)];
+        let size = s.size_object(SIZES);
+        let (record, at) = s.record(ALLOW_UPDATE | ALLOW_COMPACTION | 4, &all, size);
+        let counts = |s: &Scene| [&s.d.r.rays.counts.unpacked, &s.d.r.rays.counts.stood].map(|n| n.load(Relaxed));
+        let mut seen = Vec::new();
+        let mut look = |s: &mut Scene, to: u64, again: u8, z: f32| {
+            moved(s, z);
+            // SAFETY: a record of the test's.
+            unsafe { s.d.rec.build(&[record], &[to], &[again]) };
+            s.top(&[(0.0, 1, to)]);
+            let hits = s.hits();
+            // (The first ray goes through two triangles at one place; which one it is told of is the card's.)
+            let what: Vec<_> = hits.iter().map(|h| (h.far, h.what)).collect();
+            assert!([10001, 10100].contains(&what[0].1) && what[0].0 == z + 10.0, "{what:?}");
+            assert_eq!(what[1..5], [(z + 11.0, 10000), (z + 10.0, 10201), (z + 11.0, 10200), (0.0, 0)], "{what:?}");
+            assert!(hits[..4].iter().all(|h| h.all == 5), "{hits:?}");
+            seen.push(hits[1..].to_vec());
+        };
+        look(&mut s, at, 0, 5.0);
+        assert_eq!(counts(&s), [2, 0]);
+        look(&mut s, at, 1, 7.0);
+        look(&mut s, at, 1, 3.0);
+        assert_eq!(counts(&s), if stay { [2, 4] } else { [6, 0] });
+        // Its smaller copy.
+        let bytes = s.d.memory(SIZES, 2)[0];
+        let small = s.d.r.rays.take(bytes.into()).expect("memory for a smaller one");
+        // SAFETY: as above.
+        unsafe { s.d.rec.make_small(&[at], &[small]) };
+        look(&mut s, small, 1, 9.0);
+        assert_eq!(counts(&s), if stay { [2, 6] } else { [8, 0] });
+        // Numbers that lie elsewhere.
+        becomes(record, of(&s, other, place));
+        look(&mut s, small, 1, 4.0);
+        look(&mut s, small, 1, 6.0);
+        assert_eq!(counts(&s), if stay { [4, 8] } else { [12, 0] });
+        // Built anew at the first place, and brought up to date there.
+        look(&mut s, at, 0, 2.0);
+        look(&mut s, at, 1, 8.0);
+        assert_eq!(counts(&s), if stay { [6, 10] } else { [16, 0] });
+        s.d.quiet();
+        Some(seen)
+    };
+    let both = [true, false].map(run);
+    TEST_STAY.set(None);
+    assert_eq!(both[0], both[1]);
 }
 
 /// The builds a list was told of since the last time, and for each of them where from, with which notes and flags.

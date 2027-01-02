@@ -119,6 +119,12 @@ fn state() -> MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Nobody else is at the settings until this is dropped.
+#[cfg(test)]
+pub(crate) fn held_for_a_test() -> impl Drop {
+    state()
+}
+
 // ---- The file and the environment ---------------------------------------------------------------------------------------------------------
 
 /// The choice of `of` with this text, or with this number; `Some(None)`: `default`; none: it has no such choice.
