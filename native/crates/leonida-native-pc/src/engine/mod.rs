@@ -33,6 +33,7 @@ mod instance_list;
 mod job_share;
 pub(crate) mod jobs;
 pub(crate) mod list_room;
+pub(crate) mod longest;
 pub mod map_cursor;
 pub(crate) mod path_tracing;
 #[cfg(test)]

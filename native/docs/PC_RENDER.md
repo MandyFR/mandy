@@ -1803,6 +1803,14 @@ there, the nearest first, as addresses in the program. `outside of that tick the
 another one, since about then. Only its waits for jobs and for the render thread are seen: a lock, a sleep or a file it reads have no such words, and why
 the jobs took that long the line does not say. Neither is taken off what is unexplained. `LEONIDA_NATIVE_WAIT_PLACES=0`: they are not looked at.
 
+`the render thread's longest wait was 38.0 ms for the recording of lighting`: the same of the render thread, for a job of the recording by its name, for the
+main thread or its list, or for jobs of its own with the place. Then what was at work so long (`engine/longest.rs`): the render thread's phases and what it
+did from one frame's to the next, the longest job of the recording (`45.0 ms from 0.1 on`: that long after the frame's first job was queued), and the longest
+stretch of a worker from one look for a job to the next, by the engine's function it began with. Each has how long its thread was on a processor and on which
+one it began and ended. Nearly all of the time: it worked, and the processor's number tells whether on a slow core. Little of it: it stood, at a lock, in
+a call to Windows, or because others had the processors. Each is the longest that ended since about then, for the picture that came late or for the one
+behind it. The same switch leaves it out.
+
 Whoever waits for a lock can say how long, and not for whom. Two locks of the files' textures, the books and the jobs, remember where in the code they were
 locked last (`slow::Kept`; a write of eight bytes each time). A wait of 50 ms or more for one of them has a line with the next frame, for each of the two
 every 15 seconds at the most and then with the longest: `the textures' books were waited for <n> ms at files.rs:<line>, until <time of day>; when that began
@@ -2028,7 +2036,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_PHASE_STATS=1` | a line every ten seconds, `phases: ...`: for how long the render thread waits for the frame's recording jobs and for which, when each of the longest is queued, taken, begun and done, how much of it is in calls of ours, and what no order of the jobs could go below (`engine/phases.rs`, which says how to read it). Off without it; it is only there to measure with |
 | `LEONIDA_NATIVE_JOB_SHARE=0` | the engine's own numbers count again: without it every job counts for a whole worker when the engine decides how many to wake, so jobs that can run side by side do (`engine/job_share.rs`); the engine has five sixteenths for most |
 | `LEONIDA_NATIVE_WAIT_LOOK=<microseconds>` | the main thread looks on for so long whether its jobs are done before it sleeps (`engine/waits.rs`; it keeps a processor busy). Without it 50 where the lighting's lists are noted by themselves (12 logical processors, six fast cores), else 0; `0`: it sleeps at once, as the engine has it |
-| `LEONIDA_NATIVE_WAIT_PLACES=0` | a long frame's line does not say where the engine's main thread waited longest (`engine/waits.rs`, "Long frames") |
+| `LEONIDA_NATIVE_WAIT_PLACES=0` | a long frame's line does not say where the engine's main and render threads waited longest, nor which work took longest (`engine/waits.rs`, `engine/longest.rs`, "Long frames") |
 | `LEONIDA_NATIVE_WAITS=1` | says with the log's other lines where the main and the render thread wait, for how long a frame, and what the engine's workers do meanwhile (`waits: ...`). Off without it; it is only there to measure with |
 | `LEONIDA_SPARE_JOBS=0` | a thread that finds the engine's pool of jobs empty waits for one, and the engine ends the game after 10,000 looks (the usual engine's fix, `leonida-native-usual`: without this the job is one of 16,384 of ours) |
 | `LEONIDA_SCRIPT_READS=0` | what a script reads through nothing ends the game, where this engine's own guard (`LEONIDA_NATIVE_SCRIPT_NULL`) has no answer (the usual engine's: the value is 0 at 49 places of the interpreter, and two copies onto the script's stack leave zeros) |

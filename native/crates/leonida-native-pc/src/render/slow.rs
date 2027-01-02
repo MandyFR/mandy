@@ -431,7 +431,7 @@ pub(super) struct Worst {
 impl Worst {
     /// So many are kept, with so many letters of each line.
     const KEPT: usize = 5;
-    const LETTERS: usize = 640;
+    const LETTERS: usize = 1400;
     const EVERY: Duration = Duration::from_secs(30);
 
     /// One that took so long had this line.
@@ -574,7 +574,7 @@ mod tests {
         assert_eq!(worst.line(began + ms(29_000)), None);
         assert_eq!(worst.line(began + ms(30_000)).as_deref(), Some(line), "and once more, with nothing new");
         worst.add(ms(400), &"x".repeat(2000));
-        assert!(worst.line(began + ms(60_000)).is_some_and(|line| line.contains("longest: xxx") && line.len() < 800));
+        assert!(worst.line(began + ms(60_000)).is_some_and(|line| line.contains("longest: xxx") && line.len() < 1600));
     }
 
     #[test]
@@ -597,7 +597,8 @@ mod tests {
         noted(On::Compiled, ms(300));
         noted(On::Compiled, ms(290));
         let line = slow.frame(5, ms(340), ms(16)).expect("a line");
-        assert!(line.starts_with("long frame 5: 340.0 ms, usual 16.0; the longest of each kind: compiling programs 300.0 ms (2),"), "{line}");
+        // (How many there were is not looked at: other tests compile, too.)
+        assert!(line.starts_with("long frame 5: 340.0 ms, usual 16.0; the longest of each kind: compiling programs 300.0 ms ("), "{line}");
         assert!(line.contains(" unexplained 24.0 ms"), "{line}");
         assert!(slow.frame(6, ms(45), ms(16)).is_none(), "long, but not felt");
         slow.longest.retain(|l| l.number < 5);
