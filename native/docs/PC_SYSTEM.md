@@ -426,6 +426,12 @@ five on up to seven cores, six on eight, eight from ten on. An added thread cost
 eight of them do not all find one. Six and seven only where the compute queue stays on with them (`LEONIDA_NATIVE_ASYNC_KEPT`, by itself on NVIDIA's cards): without it the
 card waits for what fewer threads record, so there `auto` changes nothing from eight cores on. Not measured yet, so it has to be asked for.
 
+Where a processor has fast and slow cores, `LEONIDA_NATIVE_THREAD_PLACES=1` has the threads that draw and record prefer the fast ones, and the two no frame waits for, which
+decode films and find ways for people, the slow ones (at least four of them): wishes again, by what the engine makes a thread for. Left where Windows puts them are the
+engine's workers, which do both kinds of work, the sound, the thread that loads the world, which would bring things later, and our own threads that make pipelines
+ahead: one of those on a slow core may hold the lock of Windows' file of pipelines while a frame waits for it (`driver_aside.rs`). In samples of a drive through a city the
+two threads behind a frame were 0.3 % of what the game computes, the one that loads the world 0.4 %. Not measured in play yet, and off.
+
 ## The network
 
 `system/network.rs`. None for the game. What the game would send are reports about crashes and about how it is played. Sockets, connections and requests answer with an
