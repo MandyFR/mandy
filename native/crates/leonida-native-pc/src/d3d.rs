@@ -206,8 +206,11 @@ pub(crate) mod tests {
                 "1" => Some(create(None, least).expect("LEONIDA_NATIVE_TEST_CARD=1, and the card is missing or was lost by a test before")),
                 "software" => {
                     crate::render::testgpu::software_turn();
-                    let soft: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?.EnumWarpAdapter().ok()?;
-                    create(Some(&soft.cast().ok()?), least).ok()
+                    // (Passing by without it would be green, and nothing was looked at. What one test lost is lost for the whole process while anybody has it.)
+                    let soft = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).and_then(|factory| factory.EnumWarpAdapter::<IDXGIAdapter>());
+                    let soft: IUnknown = soft.and_then(|soft| soft.cast()).expect("LEONIDA_NATIVE_TEST_CARD=software, and Windows has no software card here");
+                    let device = create(Some(&soft), least).and_then(|device| device.GetDeviceRemovedReason().map(|()| device));
+                    Some(device.unwrap_or_else(|why| panic!("no device of Windows' software card ({why}): an earlier test took it away, run this one alone")))
                 }
                 // (For what Intel's driver does, on a PC whose first card is another.)
                 "intel" => {
