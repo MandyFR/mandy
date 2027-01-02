@@ -111,6 +111,7 @@ fn a_setting_that_waits_says_so_in_the_launcher() {
             "picture_preset",
             "nvapi_cvv",
             "ultimate_edition",
+            "rt_lod_light_shadows",
             "shadow_alpha_tinted_shadows",
             "shadow_long_shadows",
             "shadow_particle_shadows"
@@ -118,7 +119,7 @@ fn a_setting_that_waits_says_so_in_the_launcher() {
     );
     for (language, all, words) in &languages("launcher/src/lib/i18n/locales") {
         for key in &waits {
-            // (The size and the preset are chosen for a start, and have no hint.)
+            // (Some have no hint at all: the launcher names them and says no more.)
             let said = text(all, &format!("setting.{key}.hint")).unwrap_or_default();
             assert!(
                 said.is_empty() || words.iter().any(|w| said.to_lowercase().contains(w)),

@@ -700,6 +700,10 @@ const fn field(at: usize, kind: Kind) -> Target {
 /// none of them asks for (turned on in play they ended the usual engine's game, at +0x7B5799 in the game's own code).
 const MADE_AT_THE_START: &str = "the game makes the texture these shadows are drawn with only while it starts";
 
+/// Why the rays of distant lights wait too: turned on in play, the game went on without their pass (seen six seconds later); in a game that began
+/// with them on it runs once a frame.
+const NOT_BEGUN_IN_PLAY: &str = "turned on in play, the game did not begin to trace them";
+
 const fn untested(
     key: &'static str,
     label: &'static str,
@@ -1721,7 +1725,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
     untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Now),
     untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Start("the title makes the scene they are traced in once, at start")),
-    untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
+    untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Start(NOT_BEGUN_IN_PLAY)),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
     untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
     untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, When::Start(MADE_AT_THE_START)),
@@ -2015,10 +2019,10 @@ mod tests {
         }
     }
 
-    /// A change of either while the game runs ended it for players.
+    /// A change of the first two while the game runs ended it for players; one of the third did nothing.
     #[test]
     fn what_the_game_makes_once_waits_for_the_next_start() {
-        for key in ["reflection_quality", "rt_local_shadows"] {
+        for key in ["reflection_quality", "rt_local_shadows", "rt_lod_light_shadows"] {
             let s = SETTINGS.iter().find(|s| s.key == key).expect(key);
             assert!(matches!(s.when, When::Start(_)), "{key}");
         }
