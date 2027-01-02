@@ -548,6 +548,11 @@ const FIRST_STARTS: &[Scene] = &[
     ("two-cards-the-second-stopped-twice", ALL, &[("", ""), ("card:b,stop:5", ""), ("", ""), ("card:b,stop-kept:5", ""), ("", ""), ("card:b", ""), ("card:b", ""), ("", "")], |c| {
         began(c) == "mmmmmm--" && c[3].kept < ALL && [2, 4, 5].iter().all(|&n| is_all(&c[n], ALL))
     }),
+    // Both stopped once, and the first one's deleted in between: what was known of it goes as it is begun again. Else the second's `done` stood for it too, with the
+    // rest of it never made (more than half are there by then, so they are not missed).
+    ("two-cards-each-stopped-once", ALL, &[("", ""), ("card:b,stop:5", ""), ("gone-before,stop:57", ""), ("card:b", ""), ("", ""), ("", "")], |c| {
+        began(c) == "mmmmm-" && (ALL / 2..ALL).contains(&c[2].kept) && is_all(&c[3], ALL) && is_all(&c[4], ALL)
+    }),
     // And where nothing goes wrong, each is made once.
     ("two-cards-and-all-well", ALL, &[("", ""), ("", ""), ("card:b", ""), ("card:b", ""), ("", ""), ("card:b", "")], |c| began(c) == "m-m---" && is_all(&c[2], ALL)),
     // Most of it is deleted, at any time: it is made again, as where all is. And each time anew, as there.
