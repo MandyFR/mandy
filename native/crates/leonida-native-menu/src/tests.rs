@@ -63,6 +63,10 @@ impl Engine for Heard {
         (self.2 && key == "cores").then_some("one part")
     }
 
+    fn next_start(&self, variable: &str, value: &str) {
+        self.write(format!("next start {variable} = {value}"));
+    }
+
     fn pad(&self, what: Pad, value: &str) -> bool {
         self.write(format!("pad {what:?} = {value}"));
         true
@@ -247,6 +251,36 @@ fn the_rows_of_this_engine_alone_are_in_the_menu() {
         menu.set_raw(item, 0);
         assert_eq!(heard.take(), [format!("row {key} = {}", values[0])]);
     }
+}
+
+/// What only the next start takes is told as it is picked, and not as the game begins: that would be no choice of the player's.
+#[test]
+fn a_choice_for_the_next_start_is_told_when_it_is_made() {
+    let _one = one();
+    let at = Folder::new("next-start");
+    let (mut menu, heard) = menu(&at, "");
+    let i = STARTS.iter().position(|s| s.key == "fg_backend").unwrap();
+    let raw = STARTS[i].values.iter().position(|(value, _)| *value == "streamline").unwrap();
+    heard.take();
+    menu.set_raw(Item::Start(i), raw);
+    assert_eq!(heard.take(), ["next start LEONIDA_NATIVE_FG_BACKEND = streamline"]);
+    // A click on what is chosen already is a choice too: the log says to pick Streamline again.
+    let at_it = menu.choices(Item::Start(i)).unwrap().at;
+    menu.place.note = None;
+    menu.set_to(Item::Start(i), at_it);
+    assert_eq!(heard.take(), ["next start LEONIDA_NATIVE_FG_BACKEND = streamline"]);
+    // Nothing else on the page changes by it, so the menu says when it counts.
+    assert_eq!(menu.place.note.as_deref(), i18n::lookup("look.fact.next_start"));
+    // A row that has its default already is not picked by a reset.
+    menu.set_raw(Item::Start(i), 0);
+    (menu.place.note, _) = (None, heard.take());
+    menu.reset_row(Item::Start(i));
+    assert_eq!((menu.start_value(i).0, menu.place.note.take(), heard.take()), (0, None, Vec::<String>::new()));
+    menu.set_raw(Item::Start(i), raw);
+    let again = Heard::default();
+    let menu = Menu::new(&at.0, at.0.join("controls.ini"), Box::new(again.clone()));
+    assert_eq!(menu.start_value(i).0, raw);
+    assert!(!again.take().iter().any(|said| said.starts_with("next start")));
 }
 
 /// The row of the speed limiter is on the page of the controls, off by itself, counts at once and is said again at the next start.

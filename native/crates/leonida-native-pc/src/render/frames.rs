@@ -492,6 +492,8 @@ mod tests {
 
     #[test]
     fn the_world_is_a_frame_of_many_draws() {
+        // (Another test says that the screen is another.)
+        let _alone = super::super::refresh::alone();
         for draws in [300, 900, 1899] {
             ends(draws);
             assert!(!world_drawn());

@@ -30,6 +30,7 @@ macro_rules! for_each {
 
 mod balls;
 mod curves;
+mod filter;
 mod hidden;
 mod keys;
 mod loads;
@@ -237,6 +238,13 @@ pub static GROUPS: &[Group] = &[
             (0x4E9_A620, Code::new(163, 0x24D8_8609_5D76_E7C3)),
             (0x4E9_A6D0, Code::new(1982, 0xDD0A_6478_D34D_8FBA)),
         ],
+    },
+    Group {
+        name: "a filter of the mixer's",
+        switch: "SOONER_FILTER",
+        functions: &[function!(0x4DC_D7D0, 2031, 0xC44E_1451_6829_C7A0, filter::filtered)],
+        calls: &[],
+        known: &[],
     },
     Group {
         name: "the loading screen's wait",

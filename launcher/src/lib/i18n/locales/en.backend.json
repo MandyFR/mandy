@@ -119,7 +119,7 @@
   "{modules} modules on {channels} channels": "{modules} modules on {channels} channels",
   "Two channels": "Two channels",
   "{version} or newer": "{version} or newer",
-  "Your GTA VI folder is not set. Choose it in Settings → Game & Paths: the folder that contains game_scarlett_master.exe.": "Your GTA VI folder is not set. Choose it in Settings → Game & Paths: the folder that contains game_scarlett_master.exe.",
+  "Your game folder is not set. Choose it in Settings → Game & Paths: the folder that contains game_scarlett_master.exe.": "Your game folder is not set. Choose it in Settings → Game & Paths: the folder that contains game_scarlett_master.exe.",
   "leonida.exe (Mandy core) is not set. Choose it in Settings → Game & Paths.": "leonida.exe (Mandy core) is not set. Choose it in Settings → Game & Paths.",
   "Proton {version} or newer, or Wine": "Proton {version} or newer, or Wine",
   "vm.overcommit_memory is set to 2 (strict): memory allocations past the commit limit may fail.": "vm.overcommit_memory is set to 2 (strict): memory allocations past the commit limit may fail.",

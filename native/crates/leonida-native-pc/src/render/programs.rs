@@ -55,12 +55,16 @@ pub(crate) struct Program {
     pub(crate) adds_up: bool,
     /// Its dispatches are held to what a card may be given ([`super::runaway`]).
     pub(crate) bounded: bool,
+    /// Its dispatches of too many groups in y are folded into z ([`super::folded`]).
+    pub(crate) folds: bool,
     /// The calls it makes are held to limits ([`super::hits`]).
     pub(crate) makes_calls: bool,
     /// Each of its dispatches stands between two full barriers ([`super::rays::far`]).
     pub(crate) alone: bool,
     /// Whether its draws wait for the ones before them ([`in_turn`]).
     pub(crate) in_turn: InTurn,
+    /// Its dispatches are left out while what they fill stands ([`super::again`]).
+    pub(super) fills: Option<&'static super::again::Fills>,
 }
 
 /// The program that adds up how much of the picture is how bright, from which the exposure is measured. The engine clears its two buffers with one dispatch
@@ -288,7 +292,7 @@ impl Programs {
                 let (samples, sample_mask) = of.graphics.as_ref().map_or((1, 1), |g| (g.samples.Count.max(1), g.sample_mask));
                 self.counts.objects.fetch_add(1, Relaxed);
                 let light = light::part_of(&of);
-                Some(Arc::new(Program { light, unwanted, on_purpose: of.pixel.is_some_and(super::pipelines::on_purpose), role: super::recorder::estimate::role_of(&of), adds_up: adds_up(&of), bounded: super::runaway::bounds(of.compute), makes_calls: super::hits::makes_calls(of.compute), alone: super::rays::far::gathers(of.compute), in_turn: in_turn(&of), of, words: words.clone(), whole, quad: OnceLock::new(), raw, samples, sample_mask }))
+                Some(Arc::new(Program { light, unwanted, on_purpose: of.pixel.is_some_and(super::pipelines::on_purpose), role: super::recorder::estimate::role_of(&of), adds_up: adds_up(&of), bounded: super::runaway::bounds(of.compute), folds: super::folded::folds(of.compute), makes_calls: super::hits::makes_calls(of.compute), alone: super::rays::far::gathers(of.compute), in_turn: in_turn(&of), fills: super::again::fills(of.compute), of, words: words.clone(), whole, quad: OnceLock::new(), raw, samples, sample_mask }))
             }
             Err(why) => {
                 self.counts.unknown.fetch_add(1, Relaxed);

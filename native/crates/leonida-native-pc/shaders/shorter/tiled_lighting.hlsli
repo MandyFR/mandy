@@ -1319,7 +1319,10 @@ PixelOut main(noperspective float4 pos : SV_Position)
             {
                 const float4 deep = asfloat(rim.Load4(144u + at_rim));
                 const float3 turned = asfloat(rim.Load3(164u + at_rim));
-                const float at_edge = mad(turned.y - turned.x, exp2(select(deep.w == 0.0f, 0.0f, deep.w * log2(saturate(1.0f - nv)))), turned.x);
+                // (Whether the exponent is nought is asked of its bits. A question of numbers is `fast` here, a driver may leave it out, and where the surface is
+                // seen straight on the logarithm is endless: nought times that is no number. What is too small to be normal is nought, as the cards take it.)
+                const bool flat = (asuint(deep.w) & 0x7f800000u) == 0u;
+                const float at_edge = mad(turned.y - turned.x, exp2(select(flat, 0.0f, deep.w * log2(saturate(1.0f - nv)))), turned.x);
                 part = (saturate(turned.z + p.n.z) * mad(deep.z - deep.y, saturate(over(depth, deep.x)), deep.y)) * at_edge;
             }
             const float3 more = asfloat(rim.Load3(at_rim)) * (asfloat(rim.Load(24u + at_rim)) * part);

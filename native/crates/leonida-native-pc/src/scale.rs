@@ -69,8 +69,12 @@ pub(crate) fn wished() -> u32 {
     [&FIXED, &SET].map(|n| n.load(Relaxed)).into_iter().find(|&bits| bits != 0).unwrap_or_else(otherwise)
 }
 
+/// Whether the lamps' list covers the whole picture. Written down at the start ([`install`]), for the settings ask here while they hold their own lock, and the
+/// picture's size does not change while the title runs.
+static LIT_WHOLE: AtomicBool = AtomicBool::new(true);
+
 fn otherwise() -> u32 {
-    if OFF.load(Relaxed) && crate::settings::output().is_none_or(is_lit_whole) { 1f32.to_bits() } else { OTHERWISE.load(Relaxed) }
+    if OFF.load(Relaxed) && LIT_WHOLE.load(Relaxed) { 1f32.to_bits() } else { OTHERWISE.load(Relaxed) }
 }
 
 /// Which of these parts the title draws while the settings say nothing. Its own setting says "1/1" then, and it draws two thirds all the same.
@@ -114,7 +118,9 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         FIXED.store(scale.to_bits(), Relaxed);
     }
     // (In a picture of a size that is not the title's own, an earlier port has it draw every pixel.)
-    if crate::settings::output().is_some_and(|(w, h)| !leonida_native_game::settings::title_lists(w, h)) {
+    let output = crate::settings::output();
+    LIT_WHOLE.store(output.is_none_or(is_lit_whole), Relaxed);
+    if output.is_some_and(|(w, h)| !leonida_native_game::settings::title_lists(w, h)) {
         OTHERWISE.store(1f32.to_bits(), Relaxed);
     }
     LEAST_AT.store(base + LEAST_DRAWN, Release);
@@ -159,6 +165,13 @@ mod tests {
         // No upscaler is none, unless the player says a part of their own; and it is over with that choice.
         off(true);
         assert_eq!(f32::from_bits(wished()), 1.0);
+        // The settings ask while they hold their lock: nobody waits for it here.
+        let held = crate::settings::held_for_a_test();
+        let (said, heard) = std::sync::mpsc::channel();
+        std::thread::spawn(move || said.send(wished()));
+        let whole = heard.recv_timeout(std::time::Duration::from_secs(5));
+        drop(held);
+        assert_eq!(whole.map(f32::from_bits), Ok(1.0));
         set(part("3/4"));
         assert_eq!(f32::from_bits(wished()), 0.75);
         set(None);

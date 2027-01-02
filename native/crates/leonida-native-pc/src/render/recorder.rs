@@ -361,6 +361,8 @@ counts! {
     own_again,
     /// Copies of views that came for lasting slots since the open list's heap was made up ([`Recorder::newest`]).
     came,
+    /// Dispatches left out because what they fill stands ([`super::again`]).
+    stand,
 }
 
 /// Said once, and counted from there on ([`Renderer::why`]).
@@ -630,6 +632,9 @@ impl Renderer {
         self.kept.frame();
         self.uploads.frame();
         self.space.frame();
+        if crate::system::pieces::later() && self.ends.sure() {
+            self.space.close_unused();
+        }
         self.textures.frame();
         self.views.frame();
         self.rays.frame();
@@ -683,6 +688,7 @@ impl Renderer {
             + &format!("; {} runs of views known by their tables", n(&c.runs_kept))
             + &format!("; {} views of draws' own that were there", n(&c.own_again))
             + &format!("; {} root views named nothing", n(&c.rootless))
+            + &format!("; {} tables stood and were not filled again", n(&c.stand))
             + &self.hits.line()
     }
 }
@@ -1016,6 +1022,7 @@ pub(crate) struct Recorder {
     counts_lists: bool,
     keeps_constants: bool,
     keeps_runs: bool,
+    tables_ahead: bool,
     once: bool,
     apart: bool,
 }
@@ -1115,6 +1122,9 @@ static ONCE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| unless_off(
 
 /// `LEONIDA_NATIVE_RENDER_RUNS_KEPT=0`: the views of a run are gone through for every draw, whether its tables are the same or not ([`Recorder::known_run`]).
 static RUNS_KEPT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| unless_off("LEONIDA_NATIVE_RENDER_RUNS_KEPT"));
+
+/// `LEONIDA_NATIVE_RENDER_TABLES_AHEAD=0`: the objects a table names are not asked for before the first of them is looked at ([`Recorder::table`]).
+static TABLES_AHEAD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| unless_off("LEONIDA_NATIVE_RENDER_TABLES_AHEAD"));
 
 /// The persistent place of a record of the engine's, if it has one. `first`: the address of the first of them.
 #[inline]
@@ -1225,6 +1235,7 @@ impl Recorder {
             counts_lists: counts_lists(),
             keeps_constants: keeps_constants(),
             keeps_runs: *RUNS_KEPT,
+            tables_ahead: *TABLES_AHEAD,
             once: *ONCE,
             apart: *APART,
         })
@@ -1245,13 +1256,19 @@ impl Recorder {
     /// Puts the barriers in front of a piece of work into the list; the card notes behind them that the piece is begun ([`stood`]).
     #[inline]
     pub(super) fn emit(&mut self, list: &ID3D12GraphicsCommandList7) {
+        self.emit_for(list, false);
+    }
+
+    /// The same; `launches`: a dispatch is next, and [`stood::launched`] is said behind it.
+    #[inline]
+    fn emit_for(&mut self, list: &ID3D12GraphicsCommandList7, launches: bool) {
         let waited = self.tracker.waits_for_all();
         self.tracker.emit(list);
         if self.tracker.was_alone() {
             self.r.hits.waited_alone();
         }
         if let Some(open) = &mut self.open {
-            stood::is_next(open, waited);
+            if launches { stood::is_next_to_launch(open, waited) } else { stood::is_next(open, waited) }
         }
     }
 
@@ -1972,13 +1989,22 @@ impl Recorder {
                 self.write_down(pipe, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
+            let fills = if indirect.is_none() { self.fills(pipe, groups) } else { None };
+            if let Some((volume, from)) = &fills
+                && volume.again.holds(from)
+            {
+                volume.touch();
+                r.counts.stand.fetch_add(1, Relaxed);
+                self.write_down(pipe, "LEFT OUT (what it fills stands)", None, None, None);
+                return;
+            }
             if self.program.as_ref().is_some_and(|(_, program)| program.adds_up) || waits_for_blocks(self.hashes(), true) {
                 self.tracker.memory();
             }
             if indirect.is_none() {
                 self.writes_depth_anew(pipe, groups);
             }
-            self.emit(&list);
+            self.emit_for(&list, true);
             let role = self.role();
             if role == Some(Role::Misses) && self.misses_nothing(pipe) {
                 self.reflect_nothing(&list, pipe);
@@ -1998,9 +2024,15 @@ impl Recorder {
             if groups != asked {
                 r.why_of("the screen's particles asked for more groups than a card may be given", || format!("{asked:?}, run as {groups:?}"));
             }
+            let groups = super::folded::given(groups, indirect.is_some(), || self.program.as_ref().is_some_and(|(_, program)| program.folds));
             let began = slow::begins();
             match indirect {
-                None => list.Dispatch(groups[0], groups[1], groups[2]),
+                None => {
+                    list.Dispatch(groups[0], groups[1], groups[2]);
+                    if let Some((volume, from)) = &fills {
+                        volume.again.filled(from);
+                    }
+                }
                 Some(address) => {
                     if r.hits.asks() {
                         r.hits.called(address, || self.program.as_ref().map(|(_, p)| p.names()).unwrap_or_default());
@@ -2016,6 +2048,9 @@ impl Recorder {
                         super::rays::barrier(&list);
                     }
                 }
+            }
+            if let Some(open) = &mut self.open {
+                stood::launched(open);
             }
             slow::is_over(began, || format!("to dispatch {} ({pipe:?}, {indirect:x?})", made.past()));
             if many::OURS.counts() {
@@ -2051,6 +2086,38 @@ impl Recorder {
                 self.own_rays(pipe);
             }
             self.smooth(pipe);
+        }
+    }
+
+    /// If the dispatch which comes fills a volume from a few numbers alone ([`super::again`]): the volume, and all that goes into it. `None` as well where
+    /// that cannot be read.
+    ///
+    /// # Safety
+    /// As [`Self::dispatch`], behind [`Self::arguments`].
+    unsafe fn fills(&mut self, pipe: Pipe, groups: [u32; 3]) -> Option<(Arc<Tex>, Vec<u8>)> {
+        let of = self.program.as_ref()?.1.fills?;
+        let program = self.hashes()[0]?;
+        // SAFETY: the caller's.
+        unsafe {
+            let Some(Says::Unordered { resource, desc }) = self.says(pipe, 1, of.volume) else { return None };
+            let volume = self.r.textures.get(resource.object).filter(|t| t.one_volume())?;
+            let mut from = program.to_le_bytes().to_vec();
+            groups.iter().chain(desc.iter().flatten()).for_each(|word| from.extend(word.to_le_bytes()));
+            let (at, rows) = &of.constants;
+            let (address, bytes) = self.bytes_said(pipe, 1, *at)?;
+            let mut parts = vec![(address + rows.start, bytes.min(rows.end).checked_sub(rows.start)?)];
+            if let Some(at) = of.bytes {
+                parts.push(self.bytes_said(pipe, 1, at).filter(|(_, bytes)| *bytes <= super::again::BYTES)?);
+            }
+            for (address, bytes) in parts {
+                let begin = from.len();
+                from.extend(bytes.to_le_bytes());
+                from.resize(begin + 8 + bytes as usize, 0);
+                if !super::files::copied(address, &mut from[begin + 8..]) {
+                    return None;
+                }
+            }
+            Some((volume, from))
         }
     }
 
@@ -2715,6 +2782,16 @@ impl Recorder {
             if ready != 0 {
                 return;
             }
+            // The objects lie about in the engine's memory, others for nearly every draw, and where one's record is stands in it: all of them are asked for
+            // first, so that the waits for them overlap. (Bytes that still go to the card get another object below: then this asked in vain.)
+            if self.tables_ahead {
+                let (counts, mut lines) = layout.lines();
+                for (count, (bound, record)) in counts.into_iter().zip(engine::BOUND) {
+                    for line in lines.by_ref().take(count) {
+                        super::slots::soon(get::<usize>(self.ctx + bound + 8 * line.slot).wrapping_add(record));
+                    }
+                }
+            }
             let first = get::<u64>(r.engine.views);
             let (counts, mut lines) = layout.lines();
             for (kind, count) in counts.into_iter().enumerate() {
@@ -3335,7 +3412,14 @@ impl Recorder {
                     if i < count {
                         address = r.space.title_address(ctx!(self, values + 8 * usize::from(i)));
                         let near = if stage.stage == Stage::Vertex && matches!(kind, Kind::Shader) { self.list_near(list, address) } else { None };
-                        va = near.unwrap_or_else(|| self.reached("a root address", address, 4));
+                        va = near.unwrap_or_else(|| {
+                            let va = self.reached("a root address", address, 4);
+                            if crate::system::pieces::later() {
+                                // (Nobody says how much is read there.)
+                                r.space.ahead(address);
+                            }
+                            va
+                        });
                     }
                     // (Address nought has a place of its own where the title has memory in the first 2 GiB: the window's beginning, with nothing behind it.)
                     self.tally.rootless += u64::from(address == 0 || va == 0);

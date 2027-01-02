@@ -219,7 +219,9 @@ extern "system" fn hand_in(_device: usize, this: *mut Stream) -> u64 {
 extern "system" fn done(_device: usize, this: *mut Stream) -> u8 {
     // SAFETY: the engine's stream.
     let stream = unsafe { stream(this) };
-    if !stream.handed_in || !stream.left.none() {
+    // (A stream that is through counts as handed in until somebody waits for it. Reads added since are not counted in `left` yet: to start over here
+    // would have `hand_in` leave them, and what waits for them never gets them.)
+    if !stream.handed_in || !stream.new.is_empty() || !stream.left.none() {
         return 0;
     }
     stream.reset();

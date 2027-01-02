@@ -134,7 +134,7 @@ Our HLSL has no content of the game in it, so its compiled form may be handed ou
 ## How it is made
 
 `crates/leonida-native-pack`, called by the first start (NOTICE.md) or by itself:
-`make-pack <the game's folder> <render.pack> [--check] [--against <a pack>] [--before <a pack>]`. With `--raw` it makes `render.raw.pack` alone: the raw forms of five programs
+`make-pack <the game's folder> <render.pack> [--check] [--against <a pack>] [--before <a pack> --since <its number>]`. With `--raw` it makes `render.raw.pack` alone: the raw forms of five programs
 of the reflections and twenty-one of the light for Ray Reconstruction (PC_RENDER.md), in a file of the same kind and under the same hashes.
 
 Programs that are in none of the game's files, because a mod brings them, come one start later: the renderer writes down each it was asked for and does
@@ -147,7 +147,7 @@ them over into `render.more.bin` beside the packs and converts them within secon
    lists behind root views; a pixel program once more with the quad mask. Where `shaders/replace` has the program, our compiled code with the bindings of
    the translation.
 3. Written as `VSH5`; then the joined pairs.
-4. A program that fails is written down with its reason (`render.pack.missing.txt`) and left out; the rest goes on. Only a fault of the disk ends it.
+4. A program that fails is left out, and counted by its reason in what is printed at the end; the rest goes on. Only a fault of the disk ends it.
 
 What is made stays in the step's folder with a row for each program and a digest, so a stopped start goes on behind the last whole program.
 
@@ -182,7 +182,8 @@ for AMD's cards (`emit::set_radeon`, all of it an earlier port's, see `NOTICE.md
   write is thrown away;
 * what the threads of a group hand each other through a view behind a barrier is coherent for the whole card;
 * `3e28ebd6128bd351` says of its places that they differ between lanes, on RX 6000 cards; and since version 3.1 of the packs,
-  which AMD's cards alone have, `3e7c51f5a390d0f0` too, the light around, in which an RX 6800 XT was lost (`LEONIDA_NATIVE_SHADER_LIGHT_APART=0`: as before);
+  which AMD's cards alone have, `3e7c51f5a390d0f0` too, the light around, in which an RX 6800 XT was lost (`LEONIDA_NATIVE_SHADER_LIGHT_APART=0`: as before).
+  Every clean-up leaves that word where it stands, also at places the code shows to be one: one of them (`fold_uniform_wave_reads`) took it from four of the first one's nine;
 * since version 3.1 64-bit whole numbers are compared by their dwords, on all of them: AMD's compiler gets the order wrong where both sides have a dword
   alike (`LEONIDA_NATIVE_SHADER_DWORD_COMPARES=0`: as before);
 * since version 5 a compute program that goes on with a descriptor of either side of a branch lets each lane go its own way there, and the handle says that

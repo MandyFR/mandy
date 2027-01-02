@@ -634,6 +634,8 @@ struct Lower<'a> {
     halved_products: bool,
     /// A mesh program's corners are held within bounds ([`super::bounded_positions`]).
     bounded_positions: bool,
+    /// The group's number in y comes in y and z ([`super::folded_groups`]).
+    folded_groups: bool,
     // option-only: end
     s: Shader,
     x: &'a Parts<'a>,
@@ -5011,6 +5013,7 @@ impl<'a> Lower<'a> {
             adds_together: false,
             halved_products: super::halved_products::of_this_program(),
             bounded_positions: super::bounded_positions::of_this_program(),
+            folded_groups: super::folded_groups::of_this_program(),
             // option-only: end
             s,
             x,
@@ -6185,6 +6188,14 @@ impl<'a> Lower<'a> {
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
             Input::GroupId(c) => {
                 let id = self.compute_id("groupId.i32", 94, c);
+                // option-only: begin
+                if c == 1
+                    && self.folded_groups
+                    && let (Val::I32(y), Val::I32(z)) = (&id, self.compute_id("groupId.i32", 94, 2))
+                {
+                    return Val::I32(super::folded_groups::joined(&mut self.s.m, self.s.entry, *y, z));
+                }
+                // option-only: end
                 if !self.one_dimensional() {
                     return id;
                 }

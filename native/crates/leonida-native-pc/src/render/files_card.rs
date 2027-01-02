@@ -106,6 +106,17 @@ const MANY: usize = 256;
 /// So many lists are on their way at most; what comes meanwhile goes into the next one together. (Some drivers are through with no more than about 200
 /// lists a second, however little is in them: with one for each texture thousands wait there, and textures come many seconds late.)
 const FLYING: usize = 3;
+/// The same where each list costs by all that is open to the card, whatever is in it ([`crate::system::pieces::later`]).
+const FLYING_WHERE_DEAR: usize = 1;
+/// `LEONIDA_NATIVE_FILES_LISTS=<1..16>`: as many as that instead.
+fn flying() -> usize {
+    static ASKED: OnceLock<Option<usize>> = OnceLock::new();
+    let asked = ASKED.get_or_init(|| lists_asked(std::env::var("LEONIDA_NATIVE_FILES_LISTS").ok().as_deref()));
+    asked.unwrap_or(if crate::system::pieces::later() { FLYING_WHERE_DEAR } else { FLYING })
+}
+fn lists_asked(said: Option<&str>) -> Option<usize> {
+    said?.trim().parse().ok().filter(|n| (1..=16).contains(n))
+}
 /// Where the card wants a level's rows to begin.
 const PLACEMENT: u64 = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64;
 const PITCH: u32 = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
@@ -1497,8 +1508,8 @@ impl Card {
         if let (Back::Moving(since, _), _) = *lock(&self.back) { Some(since) } else { None }
     }
 
-    /// Windows has `outside` bytes of what counts as the card's in ordinary memory ([`super::strayed`]), and we have `used` of the `room` there is. It
-    /// does not say which. So when there is room again all textures of the files, which go first, move into new heaps, a few at a time: new memory is the
+    /// Windows has `outside` bytes of what counts as the card's in ordinary memory ([`super::strayed`], which also takes for that what never was on the card), and we have
+    /// `used` of the `room` there is. It does not say which. So when there is room again all textures of the files, which go first, move into new heaps, a few at a time: new memory is the
     /// card's. What stays outside after that is something else, or does not fit: only when more comes to it is it tried again. When the room runs out
     /// meanwhile they stop, and begin again once there is some for as long as the first time. (`LEONIDA_NATIVE_FETCH_BACK=0`: it stays there; `whole`: they
     /// never stop. `LEONIDA_NATIVE_FETCH_BACK_CALM=1`: only after the card was full, and not again for [`APART`], for all of it is moved while the game goes on.)
@@ -1519,7 +1530,7 @@ impl Card {
         match (now, next.0) {
             (Back::Wanted(_), Back::Moving(..)) => {
                 may.was_full = false;
-                tracing::info!("PC renderer: Windows moved {} MiB of the card's memory out, and there is room again: the files' textures move into new memory", outside >> 20);
+                tracing::info!("PC renderer: {} MiB count as lying in the PC's memory instead of the card's, and there is room: the files' textures move into new memory", outside >> 20);
             }
             (Back::Moving(..), Back::No) => {
                 may.was_full = true;
@@ -1528,7 +1539,7 @@ impl Card {
             (Back::Over(at, before), Back::No) => {
                 // (The move itself has the card look full: new heaps lie beside the old ones for a while. If it really is, the next look says so.)
                 (may.ended, may.was_full) = (Some(at), false);
-                tracing::info!("PC renderer: of {} MiB outside the card {} are left", before >> 20, outside >> 20);
+                tracing::info!("PC renderer: of {} MiB that counted as lying in the PC's memory instead of the card's {} still do", before >> 20, outside >> 20);
             }
             _ => {}
         }
@@ -2211,7 +2222,7 @@ impl Card {
         let cut = if self.barriers { String::new() } else { format!(", {} cut short for want of a barrier", n(&c.cut)) };
         format!(
             "{} textures there with {} MiB in {heaps} heaps and {small} small ones ({} MiB, {} free); {} made in {:.0} ms ({} failed, {} were one let go before; {rest} rest with {} MiB); {} lists ({} of them before finer levels{cut}) copied {} MiB in {} parts and {} \
-             from older textures; {room} buffers for rows, {} waits for room; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not; {} MiB of heaps beside the card, {} MiB moved out by Windows; \
+             from older textures; {room} buffers for rows, {} waits for room; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not; {}; \
              GPU-visible snapshots {} MiB ({} MiB used); {} heaps made in {:.1} ms, the longest since the last line {:.1}; {} lists waited for a heap's memory, {:.1} ms, the longest since the last line {:.1}{gdeflate}",
             n(&c.alive),
             n(&c.alive_bytes) >> 20,
@@ -2233,8 +2244,7 @@ impl Card {
             n(&c.moved_bytes) >> 20,
             n(&c.emptied),
             n(&c.stubborn),
-            beside >> 20,
-            super::strayed::bytes() >> 20,
+            outside(beside, super::strayed::bytes()),
             snapshot_bytes >> 20,
             snapshot_used >> 20,
             n(&c.heaps),
@@ -2465,10 +2475,10 @@ impl Worker {
         // SAFETY: a plain query.
         self.land(card, unsafe { card.fence.GetCompletedValue() }, done);
         self.deferred = false;
-        while self.flights.len() < FLYING + usize::from(!card.jobs.lock().first.is_empty()) {
+        while self.flights.len() < flying() + usize::from(!card.jobs.lock().first.is_empty()) {
             // (Snapshots of evicted textures go ahead of the rest, so their VRAM comes back soon.)
             let first_jobs = !card.jobs.lock().first.is_empty();
-            if !first_jobs && !card.captures_empty() && self.flights.len() < FLYING {
+            if !first_jobs && !card.captures_empty() && self.flights.len() < flying() {
                 let captures = card.next_captures();
                 let mut ready = Vec::with_capacity(captures.len());
                 for cap in captures {
@@ -2611,7 +2621,7 @@ impl Worker {
             }
         }
         // (What only tidies up does not get in the way of who stands still.)
-        if self.flights.len() < 2 && card.waited.load(Relaxed) == 0 {
+        if self.flights.len() < flying().min(2) && card.waited.load(Relaxed) == 0 {
             self.moves(card);
         }
         // SAFETY: a plain query. (A card that is gone says it is through with everything.)
@@ -2917,11 +2927,28 @@ impl Worker {
     }
 }
 
+/// What lies outside the card, in the files' line: the heaps that were made `beside` it, and what `more` there is than has a name ([`super::strayed`]).
+fn outside(beside: u64, more: u64) -> String {
+    format!("{} MiB of heaps beside the card; {} MiB more of the PC's memory are the card's than have a name ({})", beside >> 20, more >> 20, super::strayed::WHAT)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::files_tiles::tests::{described, painted};
     use super::super::testgpu::Gpu;
     use super::*;
+
+    #[test]
+    fn heaps_beside_the_card_and_what_has_no_name_are_said_apart() {
+        let line = outside(5 << 20, 860 << 20);
+        assert!(line.starts_with("5 MiB of heaps beside the card; 860 MiB more of the PC's memory are the card's than have a name (asked for on the card and lying there instead, or "), "{line}");
+    }
+
+    #[test]
+    fn so_many_lists_are_on_their_way_as_somebody_says() {
+        assert_eq!([None, Some("1"), Some(" 16 "), Some("0"), Some("17"), Some("x")].map(lists_asked), [None, Some(1), Some(16), None, None, None]);
+        assert!(crate::panels::on_wine() || flying() == FLYING);
+    }
 
     #[test]
     fn stretches_are_dealt_out_the_shortest_first_and_join_again() {

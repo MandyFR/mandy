@@ -1,4 +1,5 @@
 //! The recorder's part of [`super::super::rays`]: structures are built, brought up to date, made smaller, and bound.
+use super::super::field::ALIGN;
 use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, BOTTOM, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, TOP};
 use super::super::records;
 use super::super::steps::Does;
@@ -447,8 +448,10 @@ impl Recorder {
             all.counts.beside_full.fetch_add(u64::from(empty + bare.len() < geometries.len()), Relaxed);
         }
         let again = job.again && before.is_some_and(|b| b.sum == sum && b.flags & ALLOW_UPDATE != 0 && all.may_be_updated(top, b.flags, job.of.wanted()));
+        // What the build before this update left for it ([`rays::Stands`]).
+        let stands = if again && rays::numbers_stay() { all.stands(job.to) } else { None };
         // (Asked now: what the engine was told once may have been for fewer instances.)
-        let sizes = all.sizes(&job.of, &geometries);
+        let sizes = stands.map_or_else(|| all.sizes(&job.of, &geometries), |s| [0, 0, s.notes]);
         if !again && sizes[0] == 0 {
             return Err("a structure the device gives no size for".into());
         }
@@ -456,6 +459,10 @@ impl Recorder {
             return Err("a structure that takes more than its memory".into());
         }
         let notes = sizes[if again { 2 } else { 1 }].max(256).next_multiple_of(256);
+        // What may be brought up to date keeps the numbers of its corners unpacked, for that changes none of them.
+        let keeps = !top && job.of.wanted() & ALLOW_UPDATE != 0 && rays::numbers_stay();
+        let numbers_of = Geometry::numbers_of(&geometries);
+        let standing = stands.and_then(|s| s.numbers).filter(|&(_, of)| of == numbers_of).map(|(at, _)| at);
 
         // Where everything is, before anything is written down of it.
         let instances = if top { self.on_card(job.of.at, 64 * u64::from(job.of.count)) } else { 0 };
@@ -464,8 +471,12 @@ impl Recorder {
         }
         let mut places = Vec::with_capacity(geometries.len());
         for g in &geometries {
-            let [numbers, corners] = g.bytes();
-            let numbers_at = if g.counts().0 != 0 { self.on_card(g.numbers_at(), numbers) } else { 0 };
+            let [mut numbers, corners] = g.bytes();
+            if standing.is_some() && g.packed() {
+                // (They are on the card already, and nobody looks at the engine's.)
+                numbers = 0;
+            }
+            let numbers_at = if g.counts().0 != 0 && numbers != 0 { self.on_card(g.numbers_at(), numbers) } else { 0 };
             // (What says how to read small corners lies in front of them.)
             let head = if g.small() { SMALL_HEAD } else { 0 };
             let corners_at = match if corners != 0 { self.on_card(g.corners_at() - head, head + corners) } else { 0 } {
@@ -481,25 +492,49 @@ impl Recorder {
         // SAFETY: the caller's.
         let named = if top && crash::asked() { unsafe { self.look_at(job) } } else { Default::default() };
         let descriptions = if top { 64 * u64::from(job.of.count) } else { 0 };
-        let needs = notes + 512 + descriptions + geometries.iter().map(|g| g.unpacked().iter().sum::<u64>()).sum::<u64>();
+        let [of_numbers, of_corners] = geometries.iter().map(Geometry::unpacked).fold([0; 2], |all, one| [all[0] + one[0], all[1] + one[1]]);
+        let needs = notes + 512 + descriptions + if standing.is_some() { 0 } else { of_numbers } + of_corners;
         // SAFETY: the caller's.
         unsafe { self.make_room(batch, needs, job.to) }?;
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
         let mut build = Build { to: job.to, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), triangles, notes: 0, size: None, first: None };
         build.first = (!top && !again).then(|| before.is_none_or(|b| b.top));
-        let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
+        let mut kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
+        let behind = kept.next_multiple_of(ALIGN);
+        if keeps && of_numbers != 0 {
+            kept = behind + of_numbers;
+        }
         let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small), top };
         let place = all.built(job.to, is, kept, top, &mut batch.says);
+        // (The piece of the pool is the one it had, for it is as long as before. Were it another, the numbers would still be read from the old one in this frame,
+        // and unpacked by the next update.)
+        let own = (keeps && of_numbers != 0 && place != NOWHERE).then(|| all.pool() + u64::from(place) + behind);
+        if keeps {
+            let numbers = own.filter(|&own| standing.is_none_or(|at| at == own)).map(|own| (own, numbers_of));
+            all.leaves_standing(job.to, rays::Stands { notes: sizes[2], numbers });
+        }
+        // The next one's place, where they stay.
+        let mut numbers_go = standing.or(own);
 
         let mut first = 0;
         for (i, (g, &[mut numbers_at, mut corners_at])) in geometries.iter().zip(&places).enumerate() {
             let [numbers, corners] = g.unpacked();
             if numbers != 0 {
-                let to = self.bench(numbers);
-                let (from, at) = split(numbers_at);
-                let end = self.end_of(g.numbers_at(), at);
-                let words = vec![g.triangles(), at, end, g.counts().1, u32::from(g.turned())];
-                batch.unpacking.push(Run { step: Step::Triangles, words, from: [from; 2], to, beside: 0, groups: g.triangles().div_ceil(THREADS * TRIANGLES_A_THREAD) });
+                let to = match &mut numbers_go {
+                    Some(next) => {
+                        *next += numbers;
+                        *next - numbers
+                    }
+                    None => self.bench(numbers),
+                };
+                if standing.is_some() {
+                    all.counts.stood.fetch_add(1, Relaxed);
+                } else {
+                    let (from, at) = split(numbers_at);
+                    let end = self.end_of(g.numbers_at(), at);
+                    let words = vec![g.triangles(), at, end, g.counts().1, u32::from(g.turned())];
+                    batch.unpacking.push(Run { step: Step::Triangles, words, from: [from; 2], to, beside: 0, groups: g.triangles().div_ceil(THREADS * TRIANGLES_A_THREAD) });
+                }
                 numbers_at = to;
             } else if g.turned() && !g.packed() {
                 r.why("a geometry whose triangles are turned and not packed");

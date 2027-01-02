@@ -12,19 +12,21 @@
 //! doors and the indicators ([`known`]), what a friend gives and the menu's Together page
 //! ([`super::together`]). `LEONIDA_ONLINE_WITHOUT_MENU=0` leaves these to who has the menu.
 
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use leonida_loader::LoadedImage;
 
 use super::*;
 
 /// What the title's call named that is ours now, and its deferred call, once this hook is in.
+#[derive(Clone, Copy)]
 struct Update {
     pressed: places::Pressed,
     defer: unsafe extern "win64" fn(u32, *const Closure),
 }
 
-static UPDATE: OnceLock<Update> = OnceLock::new();
+/// (Set at each try: after one that failed, a mod may have made the call its own.)
+static UPDATE: RwLock<Option<Update>> = RwLock::new(None);
 /// How often the title's update came by here, from 1 on.
 static UPDATES: AtomicU64 = AtomicU64::new(0);
 /// What makes the session's characters without the trainer menu, and what the others are told and given goes by: the title's
@@ -330,32 +332,47 @@ fn hook(mapped: &Weak<LoadedImage>) -> Result<(), String> {
         return Ok(());
     }
     let image = mapped.upgrade().ok_or("the title is gone")?;
+    let (base, info) = (image.base(), image.info());
+    // SAFETY: the mapped title image; the runtime's own hooks went into its code before it ran,
+    // and `update_hook` is a function of this program, callable from any thread.
+    unsafe { hook_by(base, info, |keep| places::install_live(base, info, update_hook, keep)) }
+}
+
+/// [`hook`], with what makes the title's call one of ours as `place`: it is given whom to tell what the call named and where the
+/// deferred call is, before the call changes.
+///
+/// # Safety
+/// `info` describes the image mapped at `base`, whose code nothing else writes meanwhile; `place` names functions of the title's.
+unsafe fn hook_by(
+    base: usize,
+    info: &leonida_pe::ImageInfo,
+    place: impl FnOnce(&mut dyn FnMut(places::Pressed, usize)) -> Result<(), String>,
+) -> Result<(), String> {
     // Before the call changes, so that no update finds the hook without the title's functions.
-    let keep = |pressed: places::Pressed, defer: usize| {
+    let mut keep = |pressed: places::Pressed, defer: usize| {
         // SAFETY: the address of the title's function, found by its pattern.
         let defer = unsafe { std::mem::transmute::<usize, unsafe extern "win64" fn(u32, *const Closure)>(defer) };
         let started = std::time::Instant::now();
         let sites = if leonida_hle::online::without_menu() {
             // SAFETY: the mapped image; the title does not write its code, and the one change of ours comes after this.
-            unsafe { places::find(image.base(), image.info(), Some(&places_needed())) }
+            unsafe { places::find(base, info, Some(&places_needed())) }
         } else {
             places::Sites::default()
         };
         let game = MAKES.get_or_init(|| Game {
-            base: image.base(),
-            size: image.info().size_of_image as usize,
+            base,
+            size: info.size_of_image as usize,
             sites,
             pressed,
             defer,
             // SAFETY: as above.
-            natives: unsafe { leonida_loader::natives::find(image.base(), image.info()) },
+            natives: unsafe { leonida_loader::natives::find(base, info) },
+            kept_out: Mutex::default(),
         });
         say_what_is_there(game, started.elapsed().as_millis());
-        let _ = UPDATE.set(Update { pressed, defer });
+        goes_by(Update { pressed, defer });
     };
-    // SAFETY: the mapped title image; the runtime's own hooks went into its code before it ran,
-    // and `update_hook` is a function of this program, callable from any thread.
-    unsafe { places::install_live(image.base(), image.info(), update_hook, keep)? };
+    place(&mut keep)?;
     say!("online         the title's update calls the session's step");
     if leonida_hle::online::without_menu() {
         // (The trainer turned on in F1 from now on has its Together page work at once.)
@@ -365,6 +382,11 @@ fn hook(mapped: &Weak<LoadedImage>) -> Result<(), String> {
     Ok(())
 }
 
+/// What [`update_hook`] goes by from now on.
+fn goes_by(update: Update) {
+    *UPDATE.write().unwrap_or_else(|e| e.into_inner()) = Some(update);
+}
+
 /// Whether the gifts or the page have something to do at this update, session or not.
 fn waits(update: u64) -> bool {
     leonida_hle::online::without_menu() && (weapons::waits(update) || together::waits(update))
@@ -372,7 +394,7 @@ fn waits(update: u64) -> bool {
 
 /// As [`super::frame_hook`], without the menu.
 extern "win64" fn update_hook(button: u64, kind: u32, least: f32, options: u32) -> u8 {
-    let Some(title) = UPDATE.get() else { return 0 };
+    let Some(title) = *UPDATE.read().unwrap_or_else(|e| e.into_inner()) else { return 0 };
     // SAFETY: what the title called here, with what it gave.
     let pressed = unsafe { (title.pressed)(button, kind, least, options) };
     let update = UPDATES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -544,6 +566,7 @@ pub(super) mod tests {
             natives: leonida_loader::natives::Natives::of(
                 handlers.into_iter().map(|(hash, at)| (hash, u32::try_from(at - base).unwrap())).collect(),
             ),
+            kept_out: Mutex::default(),
         }
     }
 
@@ -596,7 +619,42 @@ pub(super) mod tests {
             u8::from(button == 7)
         }
         let _alone = alone();
-        assert!(UPDATE.set(Update { pressed: answers, defer: no_defer }).is_ok(), "no other test sets it");
+        // A first try fails, and a mod takes the call after it: the second one goes by what the call names then. (No title is
+        // mapped here: nothing of one is found, and what makes the characters is there already.)
+        title();
+        let info = leonida_pe::ImageInfo {
+            machine: leonida_pe::MACHINE_AMD64,
+            characteristics: 0,
+            timestamp: 0,
+            subsystem: 0,
+            dll_characteristics: 0,
+            image_base: 0,
+            size_of_image: 0x1000,
+            entry_rva: 0,
+            stack_reserve: 0,
+            stack_commit: 0,
+            sections: Vec::new(),
+            imports: Vec::new(),
+            delay_imports: Vec::new(),
+            exports: Vec::new(),
+            tls: None,
+            has_relocations: false,
+            has_exception_table: false,
+            has_load_config: false,
+            codeview: None,
+        };
+        let defer = no_defer as unsafe extern "win64" fn(u32, *const Closure) as usize;
+        let attempt = |names: places::Pressed, comes_of_it: Result<(), String>| {
+            // SAFETY: an image without a section, of which nothing is read; the functions are of this test.
+            unsafe {
+                hook_by(0x10000, &info, |keep| {
+                    keep(names, defer);
+                    comes_of_it
+                })
+            }
+        };
+        assert_eq!(attempt(no_button, Err("the call could not be rewritten".into())), Err("the call could not be rewritten".into()));
+        assert_eq!(attempt(answers, Ok(())), Ok(()));
         UPDATES.store(20, Ordering::Relaxed);
         assert_eq!((update_hook(7, 0, 0.5, 9), update_hook(8, 1, 0.25, 3)), (1, 0));
         assert_eq!(*ASKED.lock().unwrap(), [(7, 0, 0.5, 9, 20), (8, 1, 0.25, 3, 21)], "once each, before our turn");
@@ -635,7 +693,7 @@ pub(super) mod tests {
         let natives = natives::scan(&[code], &natives::functions_of(table.1));
         println!("and the natives: {} ms", started.elapsed().as_millis());
         let (base, size) = (0, info.size_of_image as usize);
-        let game = Game { base, size, sites, pressed: no_button, defer: no_defer, natives };
+        let game = Game { base, size, sites, pressed: no_button, defer: no_defer, natives, kept_out: Mutex::default() };
         for part in Part::ALL {
             assert!(part.missing(&game).is_empty(), "{part:?}: {:?}", part.missing(&game));
         }

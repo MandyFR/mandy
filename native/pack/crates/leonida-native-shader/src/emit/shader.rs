@@ -329,13 +329,13 @@ static VIEW_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 
 /// The program that cuts out the projected decals. On RX 6000 cards its places in the heap are said to differ between the lanes
 /// ([`super::set_radeon`]); on later ones that brings the driver down.
-const DECALS_CUT: u64 = 0x3e28_ebd6_128b_d351;
+pub(super) const DECALS_CUT: u64 = 0x3e28_ebd6_128b_d351;
 
 /// The same of the light around, the one program under way when an RX 6800 XT was lost the same way ([`super::light_apart`]).
 const LIGHT_AROUND: u64 = 0x3e7c_51f5_a390_d0f0;
 
 /// Whether the places in the heap of program `hash` differ between the lanes on this card, whatever its code says.
-fn places_differ(hash: u64) -> bool {
+pub(super) fn places_differ(hash: u64) -> bool {
     super::radeon() == Some(super::Radeon::Rdna2) && (hash == DECALS_CUT || hash == LIGHT_AROUND && super::light_apart())
 }
 

@@ -22,6 +22,7 @@
 #[path = "../../../../../crates/leonida-gpu/src/abilities.rs"]
 mod abilities;
 pub(crate) mod advisor;
+mod again;
 mod ahead;
 mod alike;
 mod arch;
@@ -60,6 +61,7 @@ mod many;
 pub(crate) mod neural;
 mod asked;
 mod asleep;
+mod before_input;
 mod behind;
 pub mod beside;
 mod noughts;
@@ -110,6 +112,7 @@ pub(crate) mod gdeflate_loader;
 mod gdeflate_mod_guard;
 mod gdeflate_store;
 pub(crate) use gdeflate_bridge::{flush as flush_gdeflate, start as start_gdeflate};
+pub(crate) use rest::all_rest;
 pub(crate) mod hdr;
 mod hits;
 mod hooks;
@@ -129,7 +132,9 @@ mod meanwhile;
 mod met;
 mod mirror;
 mod filled;
+mod folded;
 mod first_drawn;
+mod moved;
 mod mvfg;
 pub(crate) mod noted;
 mod objects;
@@ -152,6 +157,7 @@ mod sheet;
 pub(crate) mod sparkles;
 pub(crate) mod places;
 mod preload;
+mod rest;
 mod prepare;
 pub(crate) mod refresh;
 pub(crate) mod programs;
@@ -161,6 +167,7 @@ mod put_off;
 pub(crate) mod queues;
 pub(crate) mod rays;
 pub(crate) mod read_back;
+mod ready_tables;
 pub(crate) mod recorder;
 mod rectangles;
 mod reserve;
@@ -403,7 +410,7 @@ pub(crate) fn memory_goes(address: usize, bytes: usize) {
 /// Where the renderer changes the game, and what is there before it does.
 #[cfg(test)]
 pub(crate) fn places_of_ours() -> Vec<(usize, &'static [u8])> {
-    hooks::places().into_iter().map(|(rva, code, _)| (rva, code)).chain(rows_asked::places()).collect()
+    hooks::places().into_iter().map(|(rva, code, _)| (rva, code)).chain(rows_asked::places()).chain([ready_tables::place()]).collect()
 }
 
 #[cfg(test)]

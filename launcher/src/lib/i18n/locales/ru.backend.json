@@ -119,7 +119,7 @@
   "{modules} modules on {channels} channels": "Модулей: {modules}, каналов: {channels}",
   "Two channels": "Два канала",
   "{version} or newer": "{version} или новее",
-  "Your GTA VI folder is not set. Choose it in Settings → Game & Paths: the folder that contains game_scarlett_master.exe.": "Папка GTA VI не указана. Выберите её: Настройки → Игра и папки. Нужна папка, в которой лежит game_scarlett_master.exe.",
+  "Your game folder is not set. Choose it in Settings → Game & Paths: the folder that contains game_scarlett_master.exe.": "Папка игры не указана. Выберите её: Настройки → Игра и папки. Нужна папка, в которой лежит game_scarlett_master.exe.",
   "leonida.exe (Mandy core) is not set. Choose it in Settings → Game & Paths.": "Файл leonida.exe (ядро Mandy) не указан. Выберите его: Настройки → Игра и папки.",
   "Proton {version} or newer, or Wine": "Proton {version} или новее, либо Wine",
   "vm.overcommit_memory is set to 2 (strict): memory allocations past the commit limit may fail.": "vm.overcommit_memory задан как 2 (строгий режим): выделения памяти сверх лимита могут завершаться ошибкой.",

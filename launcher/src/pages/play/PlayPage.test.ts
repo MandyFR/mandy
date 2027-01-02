@@ -697,7 +697,7 @@ describe('a refused start', () => {
 
   // config.rs NOT_SET, as the backend sends it.
   const notSet =
-    'Your GTA VI folder is not set. Choose it in Settings → Game & Paths: the folder that contains game_scarlett_master.exe.'
+    'Your game folder is not set. Choose it in Settings → Game & Paths: the folder that contains game_scarlett_master.exe.'
 
   test('for a path never chosen it says which one and opens Settings › Game & Paths', async () => {
     await start({ commands: { startProcess: () => Promise.reject(notSet) } })
@@ -718,7 +718,7 @@ describe('a refused start', () => {
     })
     await userEvent.setup().click(playButton())
     const notice = await screen.findByRole('alert')
-    expect(notice).toHaveTextContent('Папка GTA VI не указана. Выберите её: Настройки → Игра и папки.')
+    expect(notice).toHaveTextContent('Папка игры не указана. Выберите её: Настройки → Игра и папки.')
     expect(within(notice).getByRole('button', { name: 'Открыть настройки' })).toBeInTheDocument()
   })
 

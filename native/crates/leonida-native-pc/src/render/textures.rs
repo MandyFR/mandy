@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{HSTRING, Interface};
 
-use super::asked;
+use super::{again, asked};
 use super::decode::{self, Part, family, members, pc_format, typeless};
 use super::fast::Map;
 use super::resources::{self, What};
@@ -128,6 +128,8 @@ impl InPlace {
     /// has memory of its own there yet.
     pub(crate) fn show(&self, space: &Space) -> Result<bool, String> {
         if self.stage.load(Acquire) == Self::SHOWN {
+            // (The buffer keeps it open. When that goes, lists that write there now are still under way.)
+            space.also(self.rows.address, self.rows.bytes);
             return Ok(true);
         }
         let shown = space.show(self.rows.address, self.rows.bytes, Wants::Buffer)?;
@@ -181,6 +183,8 @@ pub(crate) struct Tex {
     shared: AtomicBool,
     /// It goes, or sleeps, [`FRAMES`] from when this was said ([`Tex::still`]).
     going: AtomicBool,
+    /// What a volume was filled with last ([`super::again`]).
+    pub(super) again: again::Mark,
 }
 
 /// A depth texture of this format has so many planes: its depth, and what stencils are.
@@ -249,6 +253,11 @@ impl Tex {
         if self.used.again() {
             stale::count(&self.memory(), false);
         }
+    }
+
+    /// A volume that one of the engine's objects has alone, with one level: whoever fills it fills all of it ([`super::again`]).
+    pub(super) fn one_volume(&self) -> bool {
+        self.title.volume() && self.title.mips == 1 && !self.shared.load(Relaxed)
     }
 
     /// All that has memory of its own.
@@ -919,6 +928,7 @@ impl Textures {
             looked: AtomicU32::new(0),
             shared: AtomicBool::new(false),
             going: AtomicBool::new(false),
+            again: Default::default(),
         }
     }
 
@@ -941,7 +951,7 @@ impl Textures {
 
     /// A texture for the texels of `t`, in ordinary memory: whoever reads it finds them there.
     pub(super) fn stand_beside(&self, t: &Tex) -> Result<Tex, String> {
-        if !super::limit::ordinary_has(t.bytes) {
+        if !super::limit::ordinary_has_for_asleep(t.bytes) {
             return Err("the PC has no memory to spare".into());
         }
         let list: Vec<DXGI_FORMAT> = t.casts.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();
@@ -1031,6 +1041,7 @@ impl Textures {
                 drop(call);
                 these.iter().flatten().filter(|_| gone.is_ok()).for_each(super::ours::away);
             }
+            super::limit::set_asleep(asleep.values().map(|a| a.tex.bytes).sum());
         }
         for object in written {
             if self.awake(object, |_| true).is_some()
@@ -1121,7 +1132,7 @@ impl Textures {
         }
         let twins = Twinned { bytes: of_twins, ..Default::default() };
         let tex =
-            Tex { resource, near: self.near(flags), id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twinned, twins, bytes, in_place: None, laid: 0, since: super::fresh::now(), used: stale::Used::now(), looked: AtomicU32::new(0), shared: AtomicBool::new(false), going: AtomicBool::new(false) };
+            Tex { resource, near: self.near(flags), id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twinned, twins, bytes, in_place: None, laid: 0, since: super::fresh::now(), used: stale::Used::now(), looked: AtomicU32::new(0), shared: AtomicBool::new(false), going: AtomicBool::new(false), again: Default::default() };
         if twinned && !twins_when_written() {
             let twins = self.make_twins(&tex)?;
             *tex.twins.there.write().unwrap_or_else(|e| e.into_inner()) = Some(twins);

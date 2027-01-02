@@ -2178,7 +2178,7 @@ mod tests {
         fn new() -> Self {
             let root = tempfile::tempdir().unwrap();
             let at = |rel: &str| root.path().join(rel);
-            for dir in ["Games/GTA6", "Mandy/bin", "Mandy/data/7952987A", "Launcher", "Profile"] {
+            for dir in ["Games/TheGame", "Mandy/bin", "Mandy/data/7952987A", "Launcher", "Profile"] {
                 fs::create_dir_all(at(dir)).unwrap();
             }
             for entry in ["shaders", "pipelines", "images", "dstorage", "keep"] {
@@ -2186,10 +2186,10 @@ mod tests {
                 fs::write(at("Mandy/cache").join(entry).join("a.bin"), b"1234").unwrap();
             }
             fs::write(at("Mandy/cache/notes.txt"), b"12").unwrap();
-            fs::write(at("Games/GTA6").join(config::GAME_EXE), b"exe").unwrap();
+            fs::write(at("Games/TheGame").join(config::GAME_EXE), b"exe").unwrap();
             fs::write(at("Mandy/bin/leonida.exe"), b"exe").unwrap();
             let mut config = Config::default();
-            config.paths.game_dir = at("Games/GTA6");
+            config.paths.game_dir = at("Games/TheGame");
             config.paths.leonida_exe = at("Mandy/bin/leonida.exe");
             config.paths.data_dir = at("Mandy/data");
             config.paths.cache_dir = at("Mandy/cache");
@@ -2225,7 +2225,7 @@ mod tests {
         let layout = Layout::new();
         let drive: PathBuf = layout.at("Mandy").components().take(2).collect();
         for up in [
-            layout.at("Games/GTA6").join("..").join(".."),
+            layout.at("Games/TheGame").join("..").join(".."),
             layout.at("x").join(".."),
             drive.join(".."),
             layout.at("Mandy/bin").join("..").join("cache"),
@@ -2244,7 +2244,7 @@ mod tests {
         let mut config = layout.config.clone();
         config.launch.advanced = format!("LEONIDA_CACHE_DIR={}", layout.at("x").join("..").display());
         assert!(clear_cache(&config, &layout.at("Launcher"), Some(&layout.at("Profile")), &CACHE_ENTRIES).is_err());
-        assert!(layout.at("Games/GTA6").join(config::GAME_EXE).is_file());
+        assert!(layout.at("Games/TheGame").join(config::GAME_EXE).is_file());
         assert!(layout.at("Mandy/data/7952987A/save.dat").is_file());
         assert!(layout.at("shaders").is_dir());
     }
@@ -2278,7 +2278,7 @@ mod tests {
         let layout = Layout::new();
         let mut asked = 0;
         for host in [r"\\localhost", r"\\127.0.0.1", r"\\?\UNC\localhost"] {
-            for rel in ["Games/GTA6", "Mandy/data/7952987A", "Mandy", "Launcher", "Mandy/cache"] {
+            for rel in ["Games/TheGame", "Mandy/data/7952987A", "Mandy", "Launcher", "Mandy/cache"] {
                 let typed = through_the_share(&layout.at(rel), host);
                 if fs::metadata(&typed).is_err() {
                     eprintln!("skipped, not reachable here: {typed}");
@@ -2344,7 +2344,7 @@ mod tests {
     #[test]
     fn clear_refuses_the_folders_it_must_not_empty_and_their_parents() {
         let layout = Layout::new();
-        for rel in ["Games/GTA6", "Games", "Mandy/data", "Mandy/data/7952987A", "Mandy", "Mandy/bin", "Launcher", "Profile"]
+        for rel in ["Games/TheGame", "Games", "Mandy/data", "Mandy/data/7952987A", "Mandy", "Mandy/bin", "Launcher", "Profile"]
         {
             assert_eq!(layout.refused(&layout.at(rel).to_string_lossy()), KEPT, "{rel}");
         }
@@ -2406,8 +2406,8 @@ mod tests {
         }
         #[cfg(not(windows))]
         let _ = cache;
-        fs::create_dir_all(layout.at("Games/GTA6/cache/shaders")).unwrap();
-        assert!(layout.clear(&layout.at("Games/GTA6/cache").to_string_lossy()).unwrap().is_some());
+        fs::create_dir_all(layout.at("Games/TheGame/cache/shaders")).unwrap();
+        assert!(layout.clear(&layout.at("Games/TheGame/cache").to_string_lossy()).unwrap().is_some());
         assert_eq!(layout.clear(&layout.at("Nowhere").to_string_lossy()).unwrap(), None);
     }
 

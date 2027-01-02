@@ -516,7 +516,7 @@ fn where_nothing_is_said_the_processor_decides() {
     let _alone = alone();
     assert!(wanted(false, true) && !wanted(false, false));
     if std::env::var_os(SWITCH).is_none() {
-        assert_eq!(on(), super::super::tick::has_room());
+        assert_eq!(on(), super::super::tick::has_room_to_note());
         assert!(on() || job(LIGHTING).is_none() && !begins());
     }
 }

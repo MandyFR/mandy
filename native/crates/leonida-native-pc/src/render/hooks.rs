@@ -135,6 +135,12 @@ pub(super) fn space() -> Option<&'static super::space::Space> {
     STATE.get().map(|s| s.r.space.as_ref())
 }
 
+/// What the card has open of the title's memory although it is gone, for the log: nothing where that is not opened by portions.
+pub(super) fn not_there() -> String {
+    let gone = space().map(|space| space.not_there()).unwrap_or_default();
+    if gone.is_empty() { String::new() } else { format!("; memory it has open is not there any more: {}", gone.join(", ")) }
+}
+
 pub(super) fn textures() -> Option<&'static super::textures::Textures> {
     STATE.get().map(|s| &*s.r.textures)
 }
@@ -995,15 +1001,15 @@ extern "system" fn created(object: usize, init: *const Init) -> u64 {
     result
 }
 
-/// The engine's unlock takes the lock alone. Ours is told as well where it was called from, and what its caller has in rbx (`written.rs`).
+/// The engine's unlock takes the lock alone. Ours is told as well where it was called from, and what its caller has in rbx and rsi (`written.rs`).
 #[unsafe(naked)]
 extern "system" fn unlocked(lock: usize) -> u64 {
-    core::arch::naked_asm!("mov rdx, [rsp]", "mov r8, rbx", "jmp {to}", to = sym unlocked_from)
+    core::arch::naked_asm!("mov rdx, [rsp]", "mov r8, rbx", "mov r9, rsi", "jmp {to}", to = sym unlocked_from)
 }
 
-extern "system" fn unlocked_from(lock: usize, back: usize, rbx: usize) -> u64 {
+extern "system" fn unlocked_from(lock: usize, back: usize, rbx: usize, rsi: usize) -> u64 {
     // SAFETY: the engine's lock, still open; the title lies where it is.
-    listening("an unlock", |s| unsafe { s.buffers.unlocked(lock, written::bytes(s.base, back, rbx)) });
+    listening("an unlock", |s| unsafe { s.buffers.unlocked(lock, written::bytes(s.base, back, [rbx, rsi])) });
     original!(O_UNLOCK, fn(usize) -> u64, lock)
 }
 

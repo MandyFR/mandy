@@ -592,7 +592,7 @@ pub fn data_dir(path: &Path) -> Result<PathBuf> {
 /// The front end translates them (`<lang>.backend.json`; scripts/check_i18n.py reads them here) and offers a button to
 /// that page for any text with "is not set. Choose it in Settings" (`missingPath` in src/lib/state/playView.ts).
 const NOT_SET: &[(&str, &str)] = &[
-    ("gameDir", "Your GTA VI folder is not set. Choose it in Settings → Game & Paths: the folder that contains {exe}."),
+    ("gameDir", "Your game folder is not set. Choose it in Settings → Game & Paths: the folder that contains {exe}."),
     ("leonidaExe", "leonida.exe (Mandy core) is not set. Choose it in Settings → Game & Paths."),
     ("dataDir", "The data folder (saves and settings) is not set. Choose it in Settings → Game & Paths."),
     ("cacheDir", "The shader cache folder is not set. Choose it in Settings → Game & Paths."),
@@ -1301,7 +1301,7 @@ mod tests {
         let said = |key: &str, path: &str| validate_path(key, Path::new(path)).unwrap_err().to_string();
         assert_eq!(
             said("gameDir", ""),
-            "Your GTA VI folder is not set. Choose it in Settings → Game & Paths: the folder that contains game_scarlett_master.exe."
+            "Your game folder is not set. Choose it in Settings → Game & Paths: the folder that contains game_scarlett_master.exe."
         );
         for (key, name) in [("leonidaExe", "leonida.exe"), ("dataDir", "data folder"), ("cacheDir", "shader cache folder")] {
             let text = said(key, "");
@@ -1480,7 +1480,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let said = |path: &Path| validate_path("gameDir", path).unwrap_err().to_string();
         assert_eq!(said(dir.path()), refused("gameDir"));
-        assert_eq!(said(&dir.path().join("unplugged").join("GTA")), refused("gone"));
+        assert_eq!(said(&dir.path().join("unplugged").join("Xbox")), refused("gone"));
         let file = dir.path().join("game.zip");
         fs::write(&file, b"zip").unwrap();
         assert_eq!(said(&file), refused("file"));
@@ -1493,7 +1493,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let files = game_files();
         let games = temp.path().join("games");
-        let whole = games.join("copy").join("GTA VI");
+        let whole = games.join("copy").join("The game");
         write_game(&whole, &files, true);
         let search = GameSearch { files: &files, env_dir: None, skip_check: false, nearby: Vec::new(), roots: Vec::new(), until: None, slow: |_| false };
         let beside = whole.with_file_name("Mandy");
@@ -1574,7 +1574,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let files = game_files();
         let (usb, inside) = (root.path().join("usb"), root.path().join("inside"));
-        let (copy, game) = (usb.join("GTA6"), inside.join("Games").join("Rockstar").join("GTA6"));
+        let (copy, game) = (usb.join("TheGame"), inside.join("Games").join("Xbox").join("TheGame"));
         write_game(&copy, &files, true);
         write_game(&game, &files, true);
         let slow = |dir: &Path| dir.components().any(|part| part.as_os_str() == "usb");
@@ -1597,7 +1597,7 @@ mod tests {
         let files = game_files();
         let downloads = root.path().join("Downloads");
         let documents = root.path().join("Documents");
-        let game = documents.join("GTA").join("GTA6");
+        let game = documents.join("Xbox").join("TheGame");
         write_game(&downloads, &files, false);
         write_game(&game, &files, true);
         let search = search_in(&files, &[&downloads], &[&downloads, &documents]);
@@ -1617,7 +1617,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let files = game_files();
         let downloads = root.path().join("Downloads");
-        let other = root.path().join("Games").join("GTA6");
+        let other = root.path().join("Games").join("TheGame");
         write_game(&downloads, &files, false);
         write_game(&other, &files, false);
         let search = search_in(&files, &[&downloads], &[&root.path().join("Games")]);
@@ -1637,7 +1637,7 @@ mod tests {
     fn the_longer_look_gives_the_paths_that_change() {
         let root = tempfile::tempdir().unwrap();
         let files = game_files();
-        let (base, game) = (root.path().join("base"), root.path().join("Games").join("GTA6"));
+        let (base, game) = (root.path().join("base"), root.path().join("Games").join("TheGame"));
         write_game(&game, &files, true);
         fs::create_dir_all(game.join("bin")).unwrap();
         fs::write(game.join("bin/leonida.exe"), "x").unwrap();
@@ -1669,7 +1669,7 @@ mod tests {
     fn a_deep_drive_does_not_keep_the_next_one_waiting() {
         let root = tempfile::tempdir().unwrap();
         let files = game_files();
-        let (deep, near) = (root.path().join("c/a/b/GTA6"), root.path().join("d/GTA6"));
+        let (deep, near) = (root.path().join("c/a/b/TheGame"), root.path().join("d/TheGame"));
         write_game(&deep, &files, true);
         write_game(&near, &files, true);
         let search = search_in(&files, &[], &[&root.path().join("c"), &root.path().join("d")]);
@@ -1684,7 +1684,7 @@ mod tests {
         let files = game_files();
         let downloads = root.path().join("Downloads");
         let documents = root.path().join("Documents");
-        let game = documents.join("GTA").join("GTA6");
+        let game = documents.join("Xbox").join("TheGame");
         let base = root.path().join("base");
         fs::create_dir_all(&base).unwrap();
         write_game(&downloads, &files, false);
@@ -1722,7 +1722,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let files = game_files();
         let first = root.path().join("Games").join("A");
-        let picked = root.path().join("Elsewhere").join("GTA6");
+        let picked = root.path().join("Elsewhere").join("TheGame");
         let base = root.path().join("base");
         fs::create_dir_all(&base).unwrap();
         write_game(&first, &files, true);

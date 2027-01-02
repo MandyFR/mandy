@@ -74,6 +74,10 @@ fn choose_version(off: bool) -> bool {
         (false, Some(Some(v))) => (v, "the version of D3D12\\D3D12Core.dll"),
     };
     D3D12SDKVersion.store(version, Ordering::Relaxed);
+    // If the enhanced barriers are then missing, the refusal says first that the game's runtime was not used, and why.
+    if off || !matches!(bytes.as_deref().map(agility_version), Some(Some(_))) {
+        leonida_gpu::refusal::windows_own_runtime(why);
+    }
     eprintln!("D3D12 runtime: asking Windows for SDK version {version} ({why})");
     !off && matches!(bytes.as_deref().map(agility_version), Some(Some(_)))
 }

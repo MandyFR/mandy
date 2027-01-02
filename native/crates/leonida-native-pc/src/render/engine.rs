@@ -83,6 +83,8 @@ pub(crate) mod block {
 /// Where the objects bound to slots keep the address of their view's record.
 pub(crate) const VIEW_RECORD: usize = 0x18;
 pub(crate) const CONSTANT_RECORD: usize = 0x38;
+/// Where the context has the objects of each kind of a table's lines ([`TableLayout::lines`]), and where its record's address is in such an object.
+pub(crate) const BOUND: [(usize, usize); 3] = [(at::SHADER, VIEW_RECORD), (at::UNORDERED, VIEW_RECORD), (at::CONSTANT, CONSTANT_RECORD)];
 
 /// Raised bits that concern a draw, and a dispatch.
 pub(crate) const DRAW_MASK: u64 = 0x3ff_fffd_ffff;

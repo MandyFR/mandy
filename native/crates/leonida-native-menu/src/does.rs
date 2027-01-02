@@ -251,6 +251,8 @@ pub(crate) fn told(def: &Setting, r#as: As, key: &str, pick: Option<usize>, inst
 
 /// The kind of card the game's programs are made for (`amd-64-rdna2`), as whoever starts the game says it.
 pub const CARD: &str = "LEONIDA_NATIVE_CARD";
+/// How many bytes of memory it has, by the same: known before the game's program has a card.
+pub const CARD_BYTES: &str = "LEONIDA_NATIVE_CARD_BYTES";
 
 /// (A Mac's programs are of a kind made from a Radeon's, `amd-32-later-mac`, and its card is none.)
 fn is_radeon(card: &str) -> bool {
@@ -701,7 +703,8 @@ mod tests {
         for (key, text) in native::USUAL_DEFAULTS_HERE {
             let def = SETTINGS.iter().find(|d| d.key == *key).unwrap_or_else(|| panic!("{key} is an option"));
             assert_eq!(usual_text(def), *text, "{key}: one of its values");
-            assert_ne!(def.target.layer_default(), Some(*text), "{key}: another than the usual engine's");
+            // (One that goes by more than that stands there for its Auto, whatever the usual engine has.)
+            assert!(native::USUAL_BY_ITSELF.contains(key) || def.target.layer_default() != Some(*text), "{key}: another than the usual engine's");
         }
         let set = "upscaler = xess\nupscaler_mode = quality\ncolor_cine = 0.5\nneural_rendering = default\ntrainer = on\nresolution = 3840x1080\nultimate_edition = on\nmemory_warning = off\n";
         assert_eq!(lacking(set), ["memory_warning = off"]);

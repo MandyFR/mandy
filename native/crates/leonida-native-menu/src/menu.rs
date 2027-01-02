@@ -431,7 +431,8 @@ impl Menu {
                     self.place.note = Some(t("look.fact.next_start").to_owned());
                 }
             }
-            Does::Keys | Does::Variable(..) | Does::Kept | Does::Nothing => {}
+            Does::Variable(name, r#as) => _ = does::word_of(r#as, word).map(|value| self.engine.next_start(name, value)),
+            Does::Keys | Does::Kept | Does::Nothing => {}
         }
         Ok(())
     }
@@ -624,6 +625,15 @@ impl Menu {
     pub(crate) fn set_to(&mut self, item: Item, to: usize) {
         let Some(c) = self.choices(item) else { return };
         if to == c.at && c.own.is_none() {
+            // (Picked once more, what only the next start takes is told again: Streamline gets another try by that.)
+            if let Item::Start(i) = item
+                && matches!(item.does(), Does::Variable(..))
+                && item.is_there()
+                && self.fixed(item).is_none()
+                && self.not_here(item).is_none()
+            {
+                self.place.note = Some(self.tell_start(i).err().unwrap_or_else(|| t("look.fact.next_start").to_owned()));
+            }
             return;
         }
         if let Some(raw) = c.list.get(to).map(|c| c.raw) {
@@ -639,14 +649,18 @@ impl Menu {
         });
     }
 
-    fn reset_row(&mut self, item: Item) {
+    pub(crate) fn reset_row(&mut self, item: Item) {
         if !item.is_there() || self.fixed(item).is_some() || self.not_here(item).is_some() {
             return;
         }
         match item {
             Item::Opt(o) => self.change(&[(o, None)]),
             _ => {
-                if let Some(default) = self.choices(item).and_then(|c| c.default) {
+                // (What has its default already is not picked by that.)
+                if let Some(c) = self.choices(item)
+                    && let Some(default) = c.default
+                    && (c.at != default || c.own.is_some())
+                {
                     self.set_to(item, default);
                 }
             }

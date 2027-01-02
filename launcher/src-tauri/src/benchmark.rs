@@ -593,6 +593,17 @@ mod tests {
 
     /// VIrage 1.1.2 puts the one pass of the short track into the series' own folder.
     #[test]
+    fn a_log_with_a_lost_card_is_told_from_another() {
+        let temp = tempfile::tempdir().unwrap();
+        let log = temp.path().join("victory.log");
+        assert!(!card_stopped(&log), "no log");
+        fs::write(&log, "host GPU device removed: a present (0x887A0005)").unwrap();
+        assert!(card_stopped(&log));
+        fs::write(&log, "the game ended (0xC0000005)").unwrap();
+        assert!(!card_stopped(&log));
+    }
+
+    #[test]
     fn the_short_tracks_pass_is_found_where_it_lies() {
         let temp = tempfile::tempdir().unwrap();
         assert!(!track_outcome(temp.path(), &SHORT).0 && figures_of(temp.path()).is_none(), "nothing was flown");
@@ -860,6 +871,13 @@ fn pass_folders(series: &Path) -> Vec<PathBuf> {
     passes
 }
 
+/// Whether the game's log says that the graphics card was lost: DXGI's numbers for it, as either engine writes them.
+fn card_stopped(log: &Path) -> bool {
+    let Ok(said) = fs::read(log) else { return false };
+    let said = String::from_utf8_lossy(&said).to_ascii_lowercase();
+    ["0x887a0005", "0x887a0006", "0x887a0007", "0x887a0020"].iter().any(|number| said.contains(number))
+}
+
 /// How `track` ended, for the history: whether PortWatch can take it, and why not.
 fn track_outcome(series: &Path, track: &Course) -> (bool, String) {
     let passes = pass_folders(series);
@@ -898,14 +916,14 @@ fn portwatch(base: &Path, config: &Config, board: &Board, track: &Course, contro
     if native {
         ensure_native_ready(native_engine::is_there(&core), native_engine::state(config))?;
     }
-    let title_settings = settings::read_optional(&settings::path(&own))?;
+    let title_settings = settings::read_bytes(&settings::path(&own))?;
     let (config, overrides) = board_config(config, &settings::load(&own)?, board)?;
     let package = install_package(base, HEADLESS, HEADLESS_URL, HEADLESS_SHA256, &["mods/VIrage.asi", "mods/VIrage.ini", "VIrage-App.exe"])?;
     let history = base.join("benchmarks");
     fs::create_dir_all(&history)?;
     let dir = std::path::absolute(tempfile::Builder::new().prefix("portwatch-").tempdir_in(&history)?.keep())?;
     let data = dir.join("data");
-    settings::atomic_write(&settings::path(&data), title_settings.as_bytes())?;
+    settings::atomic_write(&settings::path(&data), &title_settings)?;
     let values = settings::save(&data, &overrides)?;
     // (The library looks for its tracks beside itself.)
     copy_folder(&package.join("mods"), &dir)?;
@@ -992,6 +1010,9 @@ fn portwatch(base: &Path, config: &Config, board: &Board, track: &Course, contro
             }
         }
         Err(error) => says = format!("{error:#}"),
+    }
+    if !good && card_stopped(&dir.join("victory.log")) {
+        says = format!("The graphics card stopped during the run, so the game closed. A lighter board or lower settings may get through. {says}");
     }
     if let Some([mean, median, low]) = figures_of(&series) {
         says += if says.ends_with('.') { "" } else { "." };
@@ -1087,7 +1108,7 @@ pub fn run(base: &Path, config: &Config, request: &Request, control: &Control) -
     let game = std::path::absolute(config.paths.game_dir.join(GAME_EXE))?;
     let root = process::runtime_dir(&core)?;
     let data = config::data_dir(&config.paths.data_dir)?;
-    let title_settings = settings::read_optional(&settings::path(&data))?;
+    let title_settings = settings::read_bytes(&settings::path(&data))?;
     let native = native_engine::chosen(config);
     if native {
         ensure_native_ready(native_engine::is_there(&core), native_engine::state(config))?;
@@ -1122,7 +1143,7 @@ pub fn run(base: &Path, config: &Config, request: &Request, control: &Control) -
         }
         let isolated_data = scratch.path().join(variant.to_string());
         let ini = settings::path(&isolated_data);
-        settings::atomic_write(&ini, title_settings.as_bytes())?;
+        settings::atomic_write(&ini, &title_settings)?;
         let values = settings::save(&isolated_data, &overrides)?;
         let env = process::question_env(&config, &root)?;
         let cache = root.join(process::run_cache_dir(&config));

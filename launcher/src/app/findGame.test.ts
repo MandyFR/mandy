@@ -17,7 +17,7 @@ const env: MotionEnv = {
   minimized: () => Promise.resolve(false),
   onResized: () => Promise.resolve(() => {}),
 }
-const GAME = 'D:\\Games\\GTA6'
+const GAME = 'D:\\Games\\TheGame'
 
 beforeEach(() => {
   i18n.setLang('en')
@@ -54,5 +54,5 @@ test('the whole game taken in the place of an incomplete folder is told', async 
   const { backend } = testBackend({ commands: { findGame } })
   render(App, { backend, motionEnv: env })
   await waitFor(() => expect(screen.getByText('The whole game was found')).toBeInTheDocument())
-  expect(screen.getByText(/^Mandy now uses D:\\Games\\GTA6: /)).toBeInTheDocument()
+  expect(screen.getByText(/^Mandy now uses D:\\Games\\TheGame: /)).toBeInTheDocument()
 })

@@ -1498,6 +1498,30 @@ fn a_structure_is_as_big_as_what_the_card_takes_for_it() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
+/// What the driver says of so many instances it says once, and the answer kept is its own.
+#[test]
+fn the_driver_is_asked_once_for_each_number_of_instances() {
+    let Some((_gpu, r)) = rays() else { return };
+    let size = |count| r.sizes(&Inputs::new(TOP, FAST_BUILD, count, 0x1000), &[]);
+    let asked = || r.counts.asked.load(Relaxed);
+    TEST_STAY.set(Some(false));
+    let each: Vec<_> = [0, 1, 500, 501].map(|count| (count, size(count))).into();
+    let before = asked();
+    assert_eq!(size(500), each[2].1);
+    assert_eq!(asked() - before, 1, "with the switch off each time");
+    TEST_STAY.set(Some(true));
+    let before = asked();
+    for _ in 0..3 {
+        each.iter().for_each(|&(count, said)| assert_eq!(size(count), said, "{count}"));
+    }
+    assert_eq!(asked() - before, 4);
+    // (As many are kept as there is room for, and then it begins anew.)
+    (1000..1000 + ANSWERS as u32).for_each(|count| _ = size(count));
+    assert!(r.answers.lock().unwrap().len() <= ANSWERS);
+    assert_eq!(size(500), each[2].1);
+    TEST_STAY.set(None);
+}
+
 #[test]
 fn what_is_brought_up_to_date_is_built_fast_on_intels_newer_cards() {
     use crate::render::card::{Intel, TEST_INTEL};

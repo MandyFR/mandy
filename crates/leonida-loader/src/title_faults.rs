@@ -48,6 +48,10 @@ fn r12(ctx: &mut CONTEXT) -> &mut u64 {
     &mut ctx.R12
 }
 
+fn r14(ctx: &mut CONTEXT) -> &mut u64 {
+    &mut ctx.R14
+}
+
 /// `N` bytes of the title's at `at`, if they can be read.
 fn number<const N: usize>(at: u64) -> Option<[u8; N]> {
     let mut bytes = [0; N];
@@ -78,11 +82,16 @@ enum Fault {
 
 /// Bytes read in the place of an object that is not there, on a boundary any of the title's reads can ask for.
 #[repr(C, align(64))]
-struct Bytes([f32; 16]);
+struct Bytes([f32; 0x180 / 4]);
 
 /// Bounds, least and most, that hold nothing.
-static NO_ROOM: Bytes = Bytes([1., 1., 1., 0., -1., -1., -1., 0., 0., 0., 0., 0., 0., 0., 0., 0.]);
-static ZEROS: Bytes = Bytes([0.; 16]);
+static NO_ROOM: Bytes = {
+    let mut bounds = [0.; 0x180 / 4];
+    (bounds[0], bounds[1], bounds[2]) = (1., 1., 1.);
+    (bounds[4], bounds[5], bounds[6]) = (-1., -1., -1.);
+    Bytes(bounds)
+};
+static ZEROS: Bytes = Bytes([0.; 0x180 / 4]);
 
 /// The part with a vehicle's items as the title makes it new, before it fills it in from the vehicle's model: memory set to 0,
 /// and then what +0x32fc90 writes (the list at 0x320) and, called by it, +0xb9850 and +0xb98f0 (the rest). Of that, what the
@@ -205,7 +214,13 @@ const fn junction(at: usize, then: usize, code: &'static [(usize, Code)], what: 
     Place { name: "junction", at, fault: reads(rax, 0x8c), answer: Answer::At(then, None), code, what }
 }
 
-static PLACES: [Place; 43] = [
+/// A read of what is asked how fast it moves at a point: of an object of zeros the title says that it stands still.
+const fn still(at: usize, field: u64, code: &'static [(usize, Code)]) -> Place {
+    let what = "what was asked how fast it moves, as the ground under a wheel is, was gone: it stands still";
+    Place { name: "still", at, fault: reads(r14, field), answer: Answer::Instead(&ZEROS), code, what }
+}
+
+static PLACES: [Place; 46] = [
     // The kind of a streamed object: three tables are asked for its number, and only the first two answers are tested.
     // Met at the end of the loading, on some PCs at every start. The caller asks a table with the kind; 255 is the one
     // number that table answers "none" for, and the caller then leaves by its own way out. (But for one caller.)
@@ -559,6 +574,44 @@ static PLACES: [Place; 43] = [
         0x4f4_a742,
         &[(0x4f4_a5ee, Code::new(55, 0xacb3_67ff_494c_009a)), (0x4f4_a742, Code::new(7, 0x5236_6b1c_4c91_b3f1))],
         "a vehicle's junction was gone as the vehicle set out for it: as one without a way in",
+    ),
+    // What an object has of its own in one of the title's tables. The title asks by way of the object and has an answer for one that has nothing there, which
+    // nearly all who ask look at; who asks for an object found by its number may come with none. Met once, on a player's PC. One that does not look at the
+    // answer stops there, as it did here.
+    Place {
+        name: "absent",
+        at: 0x501_ee55,
+        fault: reads(rcx, 0x58c),
+        answer: Answer::At(0x501_ef2c, None),
+        code: &[
+            (0x501_ee50, Code::new(34, 0xbe29_c39d_6e0f_a50f)),
+            (0x501_ef2c, Code::new(7, 0x820e_18a3_67db_85cf)),
+            (0x501_eeae, Code::new(6, 0xad76_53aa_e1c4_d663)),
+        ],
+        what: "an object that was not there was asked for what it has in a table: nothing",
+    },
+    // How fast something moves at a point, which a vehicle asks of the ground under each wheel. It looks the ground up several times and tests all but the
+    // last look, before which another thread may let the ground go. An object of zeros is fixed to nothing, is no part of another and has no body: the title
+    // then answers 0 by its own way, which is what a wheel on ground that does not move has, and gives back the lock it took right before the first of the two
+    // reads. The second is the first one's for a thread that had the lock already.
+    still(
+        0x26_ea7a,
+        0x38,
+        &[
+            (0x26_ea77, Code::new(16, 0x61b5_f8c4_0dd4_8f6a)),
+            (0x26_e903, Code::new(21, 0xcef6_a12f_bbe9_7a73)),
+            (0x26_e9f8, Code::new(20, 0x3ad2_e482_bec7_8bb8)),
+            (0x26_ebd2, Code::new(18, 0xb7e6_50ec_7503_9344)),
+        ],
+    ),
+    still(
+        0x26_e903,
+        0x156,
+        &[
+            (0x26_e903, Code::new(21, 0xcef6_a12f_bbe9_7a73)),
+            (0x26_e9f8, Code::new(20, 0x3ad2_e482_bec7_8bb8)),
+            (0x26_ebd2, Code::new(18, 0xb7e6_50ec_7503_9344)),
+        ],
     ),
 ];
 
@@ -996,6 +1049,41 @@ mod tests {
         }
     }
 
+    /// An object that is not there has nothing in the table, which is the title's own answer; one that is there is no business of ours.
+    #[test]
+    fn an_object_that_is_not_there_has_nothing_in_the_table() {
+        let place = place(0x501_ee55);
+        assert_eq!(goes_on(place.at).0, 0x501_ef2c);
+        for (holds, address) in [(0u64, 0x588), (0x7777, 0x7777 + 0x58c)] {
+            let (mut fault, mut ctx) = faulting(place);
+            (ctx.Rcx, fault.ExceptionInformation[1]) = (holds, address as usize);
+            assert!(!answer(place, BASE_AT, &fault, &mut ctx, there), "{holds:#x} {address:#x}");
+            assert_eq!(ctx.Rip, (BASE_AT + place.at) as u64);
+        }
+        let (fault, mut ctx) = faulting(place);
+        assert!(!answer(place, BASE_AT, &fault, &mut ctx, |_, _| false), "other code");
+    }
+
+    /// What is gone stands still, by the same read of an object that has no more than zeros as far as the title reads one.
+    #[test]
+    fn what_is_gone_stands_still() {
+        for (at, field) in [(0x26_ea7a, 0x38), (0x26_e903, 0x156)] {
+            let place = place(at);
+            let asked = |holds: u64, address: u64, stands: fn(usize, &Code) -> bool| {
+                let (mut fault, mut ctx) = faulting(place);
+                (ctx.R14, fault.ExceptionInformation[1]) = (holds, address as usize);
+                let goes = answer(place, BASE_AT, &fault, &mut ctx, stands);
+                assert_eq!(ctx.Rip, (BASE_AT + at) as u64, "the same read again, or none");
+                assert_eq!(ctx.R14, if goes { ZEROS.0.as_ptr() as u64 } else { holds });
+                goes
+            };
+            assert!(asked(0, field, there), "{at:#x}");
+            assert!(!asked(0, field + 8, there) && !asked(0x7777, 0x7777 + field, there), "{at:#x}: another read");
+            assert!(!asked(0, field, |_, _| false), "{at:#x}: other code");
+        }
+        assert!(size_of::<Bytes>() > 0x156 && ZEROS.0.iter().all(|&number| number.to_bits() == 0));
+    }
+
     /// The list of contacts is gone: the two that ask for the ground answer no, the search its first place.
     #[test]
     fn a_character_without_contacts_stands_on_nothing() {
@@ -1317,6 +1405,68 @@ mod tests {
         assert_eq!((kind_from(base + 0x56_edab), kind_from(base + 0x56_edab)), (0xff, 0xff), "none");
         assert!(title_fault_notice().is_some_and(|said| said.contains("(kind, title+0x56edab, 2 times)")));
         assert!(title_fault_notice().is_none(), "nothing new");
+        println!("went on");
+    }
+
+    /// So does the title's own question what an object has in a table, whole, for an object that is not there.
+    #[test]
+    fn the_title_s_own_table_has_nothing_for_no_object() {
+        let Some(file) = player_copy() else { return };
+        if !alone() {
+            return;
+        }
+        let base = image_of(&file, &[(0x501_ee50, 0xea)], &[]);
+        crate::crash::report_crashes();
+        assert!(enable_title_faults(crate::hooks::BUILD_1_0_2_1, base, "").0);
+        // SAFETY: the title's own function, whole. Without an object it calls nothing.
+        let ask = unsafe { std::mem::transmute::<usize, extern "system" fn(u64) -> u64>(base + 0x501_ee50) };
+        assert_eq!((ask(0), ask(0)), (0, 0), "nothing");
+        assert!(title_fault_notice().is_some_and(|said| said.contains("(absent, title+0x501ee55, 2 times)")));
+        println!("went on");
+    }
+
+    /// Goes to `at` in the title's own question how fast something moves at a point, past where it takes its lock, with nothing in `r14`. What it has of the
+    /// stack is as there; `r13` is where its answer goes.
+    #[unsafe(naked)]
+    extern "system" fn moves_from(_at: usize, _answer: *mut [f32; 4]) {
+        core::arch::naked_asm!(
+            "push r15", "push r14", "push r13", "push r12", "push rsi", "push rdi", "push rbp", "push rbx",
+            "sub rsp, 0x128",
+            "vmovaps [rsp + 0x110], xmm8", "vmovaps [rsp + 0x100], xmm7", "vmovaps [rsp + 0xf0], xmm6",
+            "mov r13, rdx", "xor r14d, r14d", "xor ebp, ebp", "lea rsi, [rsp + 0x60]", "mov ebx, 0xffffffff",
+            "jmp rcx",
+        )
+    }
+
+    /// And that question itself, by both of its reads, from there to where it has written its answer. (The rest gives the lock back, by a thread's own
+    /// place in the title, which is not here: this goes back instead.)
+    #[test]
+    fn the_title_s_own_question_how_fast_nothing_moves_goes_on_through_the_handler() {
+        let Some(file) = player_copy() else { return };
+        if !alone() {
+            return;
+        }
+        let base = image_of(&file, &[(0x26_e850, 0x75b), (0x2c_4ea0, 0x45c)], &[]);
+        // vmovaps xmm6, [rsp+0xf0]; xmm7, [rsp+0x100]; xmm8, [rsp+0x110]; add rsp, 0x128; pop rbx, rbp, rdi, rsi, r12 to r15; ret
+        let back = [
+            0xc5, 0xf8, 0x28, 0xb4, 0x24, 0xf0, 0, 0, 0, 0xc5, 0xf8, 0x28, 0xbc, 0x24, 0, 1, 0, 0, 0xc5, 0x78, 0x28, 0x84, 0x24, 0x10, 1, 0, 0,
+            0x48, 0x81, 0xc4, 0x28, 1, 0, 0, 0x5b, 0x5d, 0x5f, 0x5e, 0x41, 0x5c, 0x41, 0x5d, 0x41, 0x5e, 0x41, 0x5f, 0xc3_u8,
+        ];
+        // SAFETY: in the pages made above, which are nobody else's and can be written.
+        unsafe { std::ptr::copy_nonoverlapping(back.as_ptr(), (base + 0x26_ed7d) as *mut u8, back.len()) };
+        crate::crash::report_crashes();
+        assert!(enable_title_faults(crate::hooks::BUILD_1_0_2_1, base, "").0);
+        #[repr(C, align(16))]
+        struct Speed([f32; 4]);
+        for at in [0x26_ea7a, 0x26_e903] {
+            let mut speed = Speed([7.; 4]);
+            moves_from(base + at, &mut speed.0);
+            assert_eq!(speed.0, [0.; 4], "{at:#x}: it stands still");
+        }
+        let said = title_fault_notice().unwrap();
+        for at in ["0x26ea7a", "0x26e903"] {
+            assert!(said.contains(&format!("(still, title+{at}, 1 times)")), "{said}");
+        }
         println!("went on");
     }
 

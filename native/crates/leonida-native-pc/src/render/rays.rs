@@ -217,6 +217,16 @@ impl Geometry {
         self.of_triangles() && self.formats().1 == SMALL
     }
 
+    /// A number for where the numbers of these geometries' corners are, and which way round they are read.
+    pub(super) fn numbers_of(all: &[Geometry]) -> u64 {
+        let mut sum = Sum::default();
+        for g in all.iter().filter(|g| g.packed()) {
+            sum.write_u64(g.numbers_at());
+            sum.write_u32(g.turned().into());
+        }
+        sum.finish()
+    }
+
     pub(super) fn triangles(&self) -> u32 {
         if !self.of_triangles() {
             return 0;
@@ -378,6 +388,36 @@ pub(super) struct Built {
     pub(super) top: bool,
 }
 
+/// What an update of a structure takes over from the build or the update before it. D3D12 lets an update move corners, and change nothing else of a geometry:
+/// what it works in takes as much as was said at the build, and its triangles have the same corners. (Origin: NOTICE.md.)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Stands {
+    /// The bytes an update works in ([`Rays::sizes`]).
+    pub(super) notes: u64,
+    /// Where on the card the numbers of its triangles' corners lie unpacked, behind what is kept beside it, and what they were unpacked from
+    /// ([`Geometry::numbers_of`]). `None`: nothing of it was packed, or there was no room.
+    pub(super) numbers: Option<(u64, u64)>,
+}
+
+/// `LEONIDA_NATIVE_RAY_NUMBERS_STAY=0`: every update unpacks its triangles again, and the driver is asked each time how much a build takes.
+pub(super) fn numbers_stay() -> bool {
+    #[cfg(test)]
+    if let Some(stay) = TEST_STAY.get() {
+        return stay;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::stays_on("LEONIDA_NATIVE_RAY_NUMBERS_STAY"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What that switch says, for this thread.
+    pub(super) static TEST_STAY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// So many answers of the driver's for structures of instances are kept: one for each number of them.
+const ANSWERS: usize = 1024;
+
 /// What a structure of one of the game's files is known by: the record of its geometry, and where its own bytes lie in the file. The engine may copy the
 /// record; what it was copied from has the same bytes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -409,6 +449,8 @@ struct Taken {
     built: Option<Built>,
     /// What is kept beside it, in the pool: where, and how much.
     beside: Option<(u64, u64)>,
+    /// What its next update finds.
+    stands: Option<Stands>,
     /// What the list of places says of it once it is built.
     word: u32,
 }
@@ -555,6 +597,8 @@ pub(crate) struct Counts {
     pub(super) both_kinds: AtomicU64,
     pub(super) made_small: AtomicU64,
     pub(super) unpacked: AtomicU64,
+    /// Those an update found as they were unpacked before ([`Stands`]).
+    pub(super) stood: AtomicU64,
     pub(super) triangles: AtomicU64,
     /// The buffers builds work in, one of each recorder that has built, and their bytes. They stay.
     pub(super) benches: AtomicU64,
@@ -637,6 +681,8 @@ pub(crate) struct Rays {
     places: Places,
     /// By their places. Each belongs to whoever took it, until it is given back.
     taken: Mutex<HashMap<u64, Taken>>,
+    /// What the driver said a structure of instances takes, by its flags and how many there are.
+    answers: Mutex<HashMap<(u32, u32), [u64; 3]>>,
     /// (Locked after `taken`, never before it.)
     fading: Mutex<Vec<Fading>>,
     /// The stretch the engine deals out by itself.
@@ -985,6 +1031,7 @@ impl Rays {
             pool,
             places,
             taken: Mutex::default(),
+            answers: Mutex::default(),
             fading: Mutex::default(),
             dealt: Mutex::default(),
             signature,
@@ -1099,15 +1146,30 @@ impl Rays {
 
     /// How big a structure gets.
     pub(super) fn sizes(&self, of: &Inputs, geometries: &[Geometry]) -> [u64; 3] {
-        self.counts.asked.fetch_add(1, Relaxed);
         if !self.builds {
+            self.counts.asked.fetch_add(1, Relaxed);
             return [NOBODY; 3];
         }
+        // (Of instances the driver is told how many there are, and nothing else: its answer is the same each time.)
+        let known = (of.kind == TOP && numbers_stay()).then(|| (of.wanted(), of.count));
+        let answers = || self.answers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(said) = known.and_then(|known| answers().get(&known).copied()) {
+            return said;
+        }
+        self.counts.asked.fetch_add(1, Relaxed);
         // (The builder looks whether an address is there, not where it is.)
         let there = |address: u64| if address != 0 { ALIGN } else { 0 };
         let all: Vec<_> = geometries.iter().map(|g| g.for_builder([there(g.transform()), if g.counts().0 != 0 { ALIGN } else { 0 }, ALIGN], ALIGN)).collect();
         if of.kind == TOP {
-            ask(&self.device, &inputs(TOP, of.wanted(), of.count, ALIGN, &all))
+            let said = ask(&self.device, &inputs(TOP, of.wanted(), of.count, ALIGN, &all));
+            if let Some(known) = known {
+                let mut answers = answers();
+                if answers.len() >= ANSWERS {
+                    answers.clear();
+                }
+                answers.insert(known, said);
+            }
+            said
         } else {
             of_geometry(answer(&self.device, &inputs(of.kind, of.wanted(), all.len() as u32, ALIGN, &all)))
         }
@@ -1447,6 +1509,7 @@ impl Rays {
             t.beside = self.pool.take(bytes).ok().map(|place| (place, bytes));
         }
         let first = t.built.replace(built).is_none();
+        t.stands = None;
         let place = t.beside.map(|(place, _)| place as u32);
         // (Built again where it is it keeps its word, as long as what is beside it stays where it is. One of instances has none, whatever was there before.)
         if first || varies || t.word == NOWHERE || t.word & UNKEPT != place.unwrap_or(UNKEPT) {
@@ -1464,6 +1527,18 @@ impl Rays {
         }
         says.push([entry(at), word, NOWHERE]);
         place.unwrap_or(NOWHERE)
+    }
+
+    /// What an update of the structure there takes over.
+    pub(super) fn stands(&self, address: u64) -> Option<Stands> {
+        self.taken().get(&address.wrapping_sub(self.structures.va))?.stands
+    }
+
+    /// The next update of the structure there finds this, until something else is built there. (Said behind [`Self::built`].)
+    pub(super) fn leaves_standing(&self, address: u64, stands: Stands) {
+        if let Some(t) = self.taken().get_mut(&address.wrapping_sub(self.structures.va)) {
+            t.stands = Some(stands);
+        }
     }
 
     /// The word for a structure that is built at `at`, with what is kept beside it at `place`. The pool deals out multiples of 256 bytes, so there is room for a number:
@@ -1514,19 +1589,19 @@ impl Rays {
         let [from, to] = [from, to].map(|a| a.wrapping_sub(self.structures.va));
         self.notes("made smaller at", from, self.structures.va + to);
         let mut taken = self.taken();
-        let Some((built, beside, file)) = taken.get(&from).map(|t| (t.built, t.beside, t.file)) else { return };
+        let Some((built, beside, file, stands)) = taken.get(&from).map(|t| (t.built, t.beside, t.file, t.stands)) else { return };
         if !taken.contains_key(&to) {
             return;
         }
         if let Some(t) = taken.get_mut(&from) {
-            t.beside = None;
+            (t.beside, t.stands) = (None, None);
         }
         if let Some(t) = taken.get_mut(&to) {
             if let Some((place, bytes)) = t.beside.take() {
                 self.pool.leave(place, bytes, self.frame.load(Relaxed));
             }
             let first = t.built.is_none();
-            (t.built, t.beside) = (built.map(|b| Built { small: true, ..b }), beside);
+            (t.built, t.beside, t.stands) = (built.map(|b| Built { small: true, ..b }), beside, stands);
             t.file = file.or(t.file);
             t.word = self.word(to, beside.map(|(place, _)| place as u32));
             if let Places::Processor(places) = &self.places {
@@ -1617,7 +1692,7 @@ impl Rays {
         let stretch: u64 = self.dealt.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|s| s.1).sum();
         let ((taken, memory), (kept, pool)) = (self.structures.bytes(), self.pool.bytes());
         format!(
-            "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} calls for both kinds at once, {} made smaller; {} buffers unpacked, \
+            "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} calls for both kinds at once, {} made smaller; {} buffers unpacked and {} as they were, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, the last ends at {} MiB, triangles beside them {} of {} MiB, the last end at {} MiB; \
              {} sizes asked, {} taken, {} given back, {} without memory; geometries with nothing to build: {} by their records, {} for want of corners, beside full ones in {} structures; {} times one was named before it was built, {} times none was named; \
              of files {} given back that were no more, {} named that were another's; \
@@ -1633,6 +1708,7 @@ impl Rays {
             n(&c.both_kinds),
             n(&c.made_small),
             n(&c.unpacked),
+            n(&c.stood),
             n(&c.triangles),
             pieces >> 20,
             stretch >> 20,

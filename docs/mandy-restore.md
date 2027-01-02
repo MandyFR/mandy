@@ -184,7 +184,7 @@
 | Poignées de taille séparées (RX 9070 XT) | Le pilote ne plante plus en compilant | `emit/lower.rs` | `LEONIDA_SEPARATE_SIZE_HANDLES` | README d3d12 | absent | basse |
 | Flottants RDNA sur l'hôte | — | — | `LEONIDA_HOST_FLOAT` | — | déjà là | basse |
 | Linux | Jouer sous Proton ou VKD3D | `scripts/play-linux.sh`, `docs/linux.md` | — | — | équivalent : release Linux/Proton, `LEONIDA_WINE_NO_SPARSE` | basse |
-| Runtime Vulkan (`gta6rt`) | — | `runtime/` | — | — | absent | ne pas remettre : abandonné (OreoFR, 08/12) |
+| Runtime Vulkan | — | `runtime/` | — | — | absent | ne pas remettre : abandonné (OreoFR, 08/12) |
 | `make_game.py`, traducteur RDNA2 → SPIR-V, viewer de carte | — | `make_game.py`, `tools/`, `viewer/` | — | — | absent | ne pas remettre dans le runtime (outil à part) |
 | Phases A/B dans un run et temps par image | Mesurer deux réglages dans la même partie | `leonida.rs`, `ab.rs` | `LEONIDA_AB`, `LEONIDA_FRAME_TIMES` | base des mesures de findings | `LEONIDA_AB` porté (#3692, builds `diagnostics`, seul `LEONIDA_GUARD_HOT` câblé) ; `LEONIDA_FRAME_TIMES` absent (`CARD_TIMES` déjà là) | **haute** (équipe) |
 | Scripts de porte et de comparaison | Portes de 300 s, ABBA, statistiques des présents | `scripts/game-gate.ps1`, `game-abba.ps1`, `ab_cpu.py`, `bench_compare.py`, `present_windows.py`, `indirect_census.py` | — | — | équivalent partiel : `tools/measure/analyze.py`, `tools/frame-report/` ; `ab_cpu.py` porté en `tools/measure/ab_phases.py` (#3692) | moyenne |

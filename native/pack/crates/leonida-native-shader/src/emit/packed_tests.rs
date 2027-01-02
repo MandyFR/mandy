@@ -772,14 +772,17 @@ mod gpu {
     use windows::core::Interface;
 
     use super::*;
-    use crate::emit::host::Host;
+    use crate::emit::host::{Host, asked_for_this_pcs_card};
 
     fn err(e: windows::core::Error) -> String {
         e.message().to_string()
     }
 
-    /// The default adapter (not the software one), or WARP: SM 6.6, and with `mesh` mesh shaders.
+    /// The default adapter (not the software one) for who asks for it ([`asked_for_this_pcs_card`]), or WARP: SM 6.6, and with `mesh` mesh shaders.
     fn device(warp: bool, mesh: bool) -> Result<Host, String> {
+        if !warp {
+            asked_for_this_pcs_card()?;
+        }
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
             let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
@@ -1022,6 +1025,16 @@ mod gpu {
         (native, Vec::new(), outputs)
     }
 
+    /// Nobody's card is opened for who did not ask for it: neither here nor by `Host::new`, unless that is the software one. (Who did ask has the tests below.)
+    #[test]
+    fn no_test_opens_this_pcs_card_unasked() {
+        if asked_for_this_pcs_card().is_err() {
+            let refused = |host: Result<Host, String>| host.err().is_some_and(|why| why.contains("LEONIDA_NATIVE_TEST_CARD=1"));
+            assert!([false, true].into_iter().all(|mesh| refused(device(false, mesh))));
+            assert!(std::env::var("LEONIDA_NATIVE_WARP").is_ok_and(|v| v == "1") || refused(Host::new()));
+        }
+    }
+
     /// Packed, the pixel reads the dwords the producer exported, bit for bit (a signalling NaN,
     /// a negative denormal, -0 and the largest f16 among them), from the primitive's first vertex
     /// (the provoking one, as on the console: vertex 0 of the vertex program's triangle, vertex 1
@@ -1210,4 +1223,9 @@ mod gpu {
             assert!(worst <= 2.0, "{label}: {worst} ulp");
         }
     }
+}
+
+#[test]
+fn the_packed_form_is_off_again_behind_a_panic() {
+    crate::switched::assert_comes_back("packed", &super::ON, |f| super::with(f));
 }
