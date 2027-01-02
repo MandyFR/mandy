@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use super::ahead::{Drawn, Wanted, may_fade};
 use super::card::{self, Radeon};
 use super::created;
-use super::desc::Pipeline;
+use super::desc::{Pipeline, Stage};
 use super::fast::Map;
 use super::leave_out::LeaveOut;
 use super::light;
@@ -187,6 +187,17 @@ impl Program {
     /// Its programs' hashes: compute, vertex, pixel.
     pub(super) fn hashes(&self) -> [Option<u64>; 3] {
         [self.of.compute, self.of.vertex, self.of.pixel]
+    }
+
+    /// The hash of its program for a stage, if it has one.
+    pub(super) fn of_stage(&self, stage: Stage) -> Option<u64> {
+        match stage {
+            Stage::Compute => self.of.compute,
+            Stage::Mesh => self.of.mesh,
+            Stage::Vertex => self.of.vertex,
+            Stage::Pixel => self.of.pixel,
+            Stage::Quad => None,
+        }
     }
 
     /// Its programs' hashes, for people.

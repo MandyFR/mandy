@@ -28,6 +28,7 @@ use windows::core::Interface;
 use super::ab::ab_on;
 use super::ends::Ends;
 use super::engine::{self, Engine, Pipe, Roots, at, block};
+use super::brought::Reader;
 use super::fast::{Map, Rows};
 use super::kept::Kept;
 use super::path_tracing;
@@ -983,6 +984,8 @@ pub(crate) struct Recorder {
     heap_is: u64,
     /// Copies of views that came for lasting slots since then: what the slot's turn was, and where the copy is ([`Self::newest`]).
     came: Map<u32, (u64, u32)>,
+    /// The stage whose views are being looked up, or were last.
+    stage_now: Stage,
     /// Constants copied for this list, by the title's address and size: their places in the tables' buffer.
     beside: Map<(u64, u32), (u64, u64)>,
     /// Queries that have begun in this list.
@@ -1217,6 +1220,7 @@ impl Recorder {
             frame: 0,
             heap_is: u64::MAX,
             came: Map::default(),
+            stage_now: Stage::Compute,
             beside: Map::default(),
             asking: Vec::new(),
             piece: (0, PIECE),
@@ -2912,8 +2916,20 @@ impl Recorder {
     #[inline]
     fn bring(&self, slot: u32) {
         if self.r.views.is_coming(slot) {
-            self.r.views.bring(slot);
+            self.r.views.bring(slot, self.reader());
         }
+    }
+
+    /// The program of the stage whose views are being looked up, for the log. (`None`: it has none that is known here.)
+    fn reader(&self) -> Option<Reader> {
+        let (stage, kind) = match self.stage_now {
+            s @ Stage::Compute => (s, "compute"),
+            s @ Stage::Mesh => (s, "mesh"),
+            s @ Stage::Vertex => (s, "vertex"),
+            s @ Stage::Pixel => (s, "pixel"),
+            Stage::Quad => return None,
+        };
+        self.program.as_ref().and_then(|(_, program)| program.of_stage(stage)).map(|hash| (kind, hash))
     }
 
     /// Where the open list finds what `slot` shows: there, or in a copy of its own, if that came behind its back ([`super::views`]). Asked behind
@@ -3341,6 +3357,7 @@ impl Recorder {
     /// Sets what one program of a pipeline wants.
     #[expect(clippy::too_many_arguments, reason = "all of it is the draw's")]
     unsafe fn stage(&mut self, list: &ID3D12GraphicsCommandList7, pipe: Pipe, n: usize, roots: &Roots, plan: &Plan, stage_no: u32, stage: &StagePlan, quad: u32) {
+        self.stage_now = stage.stage;
         let r = self.shared();
         let nothing = r.nothing.va;
         let (_, constants, shader, unordered) = pipe.values();

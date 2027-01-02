@@ -30,6 +30,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
+use super::brought::Reader;
 use super::cvv;
 use super::decode::{self, BufferView, Form, Why};
 use super::fast::Map;
@@ -2202,7 +2203,8 @@ impl Views {
     /// lets go of that one. (On the console the bytes are there by then; here they go to the card first.) So a texture whose bytes are on their way
     /// is waited for, up to [`BRING`] and by one alone; one that is not there at all is not. One the title keeps writing is no such work: it is waited
     /// for no longer than [`BRING_AGAIN`].
-    pub(crate) fn bring(&self, slot: u32) {
+    /// `by`: the program that reads it, for the log.
+    pub(crate) fn bring(&self, slot: u32, by: Option<Reader>) {
         let began = Instant::now();
         let waits = &self.slots[slot as usize].waits;
         let now = waits.load(Acquire);
@@ -2210,7 +2212,7 @@ impl Views {
         // (One the title writes itself may be written faster than it is brought. The next to come may have been read before the last write, the one
         // behind it was not: nobody waits for a third.)
         let there = |w: u8| w & COMING == 0 || w & WRITTEN != 0 && (w / CAME + COUNTED - first) % COUNTED >= 2;
-        let came = self.files.wait(limit, &For::Slot(slot), || there(waits.load(Acquire)));
+        let came = self.files.wait(limit, &For::Slot(slot, by), || there(waits.load(Acquire)));
         let took = began.elapsed().as_micros() as u64;
         let c = &self.counts;
         let n = if came { &c.brought } else { &c.without }.fetch_add(1, Relaxed);
@@ -3336,7 +3338,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
                 files.settle();
             });
-            v.bring(50);
+            v.bring(50, None);
         });
         assert_eq!((v.is_coming(50), counts(), reads(50), next(50)), (false, [1, 0], nothing(), row(3)));
         assert_eq!(v.shown_so_far(), [1, 0], "it showed nothing until then");
@@ -3394,8 +3396,13 @@ mod tests {
         files.memory_written(at);
         assert!(v.is_coming(54));
         std::thread::scope(|s| {
-            let waits = s.spawn(|| v.bring(54));
-            std::thread::sleep(Duration::from_millis(2));
+            let waits = s.spawn(|| v.bring(54, None));
+            // (He counts what comes once he waits. On a full PC a thread may begin later than what was to come for it.)
+            let since = Instant::now();
+            while !files.somebody_waits() {
+                assert!(since.elapsed() < Duration::from_secs(20), "nobody waits");
+                std::thread::yield_now();
+            }
             for _ in 0..2 {
                 files.memory_written(at);
                 files.once();
@@ -3417,7 +3424,7 @@ mod tests {
         assert!(often());
         files.memory_written(at);
         let began = Instant::now();
-        v.bring(54);
+        v.bring(54, None);
         assert!((BRING_AGAIN..BRING).contains(&began.elapsed()), "{:?}", began.elapsed());
         assert_eq!((v.is_coming(54), counts(), reads(54)), (false, [2, 1], row(0)));
         files.settle();

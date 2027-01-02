@@ -740,6 +740,17 @@ the books behind him (2.7 seconds of 2 in a test). The books, the loads and the 
 one is free: so his limit holds whatever another thread is at. Up to ten tries were seen to fail in a row. In a test with the game's timer two who waited had
 them within 4.2 ms in 99 of 100 cases, and 9 at the latest; eight, with 400 jobs, within 9.6 ms, and 21 of 4,000 after more than 12.
 
+**The log names every long wait** (`render/brought.rs`): "a texture was waited for 8.2 ms, in vain: 128x72, format 41, 7 levels, the title writes it itself, ...". A wait of 8 ms or more has such a
+line, once the world is drawn: 40 in a run, and no more than three for textures that look alike, for nearly all long waits are for one small picture. It says which texture it was (size, format, whether it is
+one of the game's files' or the title writes it itself), how often something had come for it, and which program is about to read it: that of the stage whose view it is (or that it was for a
+view which one draw brings along, or a copy of it, which wait up to 50 ms whatever it is, or for a picture for the processor, which may wait longer). Then how things stood when the wait was 8 ms old,
+or as soon as it was known which texture it is; all of that is of one moment, and the line says of which. For once it is there
+nothing tells any more: whether it was still to be laid out or to be sent, and behind how many others; how many lists with copies were with the card, and whether the next one was held back until Windows had memory
+for a heap; and whether the engine's main thread stood still for its render thread just then (or that for a list, where `LEONIDA_NATIVE_WAITS=1` has those waits counted). To learn that nobody is waited for: what another thread has is only tried, and the line says so. The title's own are found at once. Which of the game's files it is
+may stay unsaid if the wait was short: a game has some 46,000 of them, and they are asked 4,000 at a time, once in a millisecond and by one who waits at a time.
+That takes some tenths of a millisecond with the books in hand: a wait of 8 ms or more may end that much later, and so may what another thread wants of the books. Nothing changes for a shorter one.
+The twelve lines "was waited for in vain" come before the world is there, as a rule.
+
 Of those who wait for a texture two do not go on without the books, and wait for them without a limit: `Files::now`, which says what a handle shows, as a copy
 of nothing would lose what is in the file; and `level_image`, a picture for the processor, which then waits for the card as well. The time another thread has
 the books is not taken off the texture's: its time begins when they were seen, and where they cannot be looked into at its end, what was lost is given back,
