@@ -14,7 +14,7 @@
 //
 // A sender's address is held in memory for at most ten minutes, to refuse floods, and is never written or logged.
 
-import { MAX_BACK, MAX_REPORT, readBack, readReport, Reports, STATES } from './reports.js'
+import { MAX_REPORT, readBack, readReport, Reports, STATES } from './reports.js'
 import { Watch } from './watch.js'
 
 const PLAY = '/v1/play'
@@ -29,12 +29,14 @@ const COUNTED = '/v1/counts'
 const NOW = '/v1/now'
 /** Where the team is with some reports, by their numbers (`?n=16,21`): their launchers ask, and the forum says it too. */
 const FOLLOWED = '/v1/followed'
-/** A player writes back to our answer. */
+/** A player adds to a report they sent. */
 const BACK = '/v1/back'
 const NUMBERS = /^\d{1,7}(?:,\d{1,7}){0,19}$/
 const MAX_BODY = 128
 /** What is answered to a report, at most: a message of Discord's holds 2,000 characters. */
 const MAX_ANSWER = 1500
+/** Our words to a player who may send no more. */
+const MAX_BANNED = 300
 /** The launcher's own interval, in minutes: what "now" covers. */
 export const EVERY = 10
 /** What a launcher from 2.2.8 on is told to wait before it sends again, and the most one may say that it waits. The Free plan
@@ -121,7 +123,7 @@ const SENT = {
   [STOP]: { most: MAX_BODY, read: readStop, to: 'https://counts/stop' },
   [REFUSED]: { most: MAX_BODY, read: readRefused, to: 'https://counts/refused' },
   [REPORT]: { most: 2 * MAX_REPORT, read: readReport, to: 'https://counts/report' },
-  [BACK]: { most: MAX_BACK, read: readBack, to: 'https://counts/back' },
+  [BACK]: { most: 2 * MAX_REPORT, read: readBack, to: 'https://counts/back' },
 }
 
 /** What `/v1/now` last said, for this long. */
@@ -150,7 +152,12 @@ export default {
     if (url.pathname === READ || url.pathname === COUNTED) {
       if (!(await holdsKey(request, env.READ_KEY))) return answer(404)
       if (url.pathname === READ && request.method === 'POST') {
-        const { done, say = '', state, version, copy = false } = (await request.json().catch(() => null)) ?? {}
+        const { ban, lift = false, done, say = '', state, version, copy = false } = (await request.json().catch(() => null)) ?? {}
+        // `ban`: the player of that report sends nothing more, and reads `say`, or their launcher's own words; `lift`: they may again.
+        if (ban !== undefined) {
+          if (!Number.isSafeInteger(ban) || ban < 1 || typeof say !== 'string' || say.length > MAX_BANNED) return answer(400)
+          return env.COUNTS.get(env.COUNTS.idFromName('all')).fetch('https://counts/ban', { method: 'POST', body: JSON.stringify({ number: ban, say: say.trim(), lift: lift === true }) })
+        }
         if (typeof done !== 'string' || done.length > 160 || typeof say !== 'string' || say.length > MAX_ANSWER || !(state === undefined || Object.hasOwn(STATES, state))) return answer(400)
         // What is fixed is so in a version, and the player is told in which.
         if ((state === 'Fixed') !== (typeof version === 'string' && VERSION.test(version))) return answer(400)
@@ -330,6 +337,10 @@ export class Counts {
       })
     }
     if (url.pathname === '/followed') return answer(200, { reports: this.reports.followed(url.searchParams.get('n').split(',').map(Number)) })
+    if (url.pathname === '/ban') {
+      const { number, say, lift } = await request.json()
+      return answer(this.reports.ban(number, say, lift).status)
+    }
     if (url.pathname === '/done') {
       try {
         const { bug, say, state, version, copy } = await request.json()
@@ -351,8 +362,8 @@ export class Counts {
     if (url.pathname === '/report') {
       const { from, ...report } = await request.json()
       try {
-        const { status, number, key } = await this.reports.take(report, from)
-        return answer(status, number && { number, key })
+        const { status, number, key, said } = await this.reports.take(report, from)
+        return answer(status, status === 403 ? { said } : number && { number, key })
       } catch (error) {
         console.error(`report: ${error?.name ?? 'error'}`)
         return answer(503)
@@ -361,7 +372,8 @@ export class Counts {
     if (url.pathname === '/back') {
       const { from, ...words } = await request.json()
       try {
-        return answer((await this.reports.back(words, from)).status)
+        const { status, said } = await this.reports.back(words, from)
+        return answer(status, status === 403 ? { said } : undefined)
       } catch (error) {
         console.error(`back: ${error?.name ?? 'error'}`)
         return answer(503)

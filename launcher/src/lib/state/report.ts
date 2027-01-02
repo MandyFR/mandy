@@ -49,7 +49,30 @@ export function pieces(answer: string): Piece[] {
   return found
 }
 
-/** Whether the player can write back: to an answer, once, and not where it is fixed. That needs the key the report came with. */
-export function canWriteBack({ key, answer, back, state }: MyReport): boolean {
-  return key !== '' && answer !== '' && back === '' && state !== 'fixed'
+/** `2.2.6` is older than `2.2.10`. */
+function older(version: string, than: string): boolean {
+  const [a, b] = [version, than].map((text) => text.split('.').map(Number)) as [number[], number[]]
+  const at = a.findIndex((part, i) => part !== b[i])
+  return at >= 0 && a[at]! < (b[at] ?? 0)
+}
+
+/**
+ * Whether the player can add to it: with the key it came with, and not where it is fixed in a later version than `version`,
+ * the one they have (empty while it is not known).
+ */
+export function canWriteBack({ key, state, version: fixedIn }: MyReport, version: string): boolean {
+  return key !== '' && (state !== 'fixed' || (version !== '' && fixedIn !== '' && !older(version, fixedIn)))
+}
+
+/** So long after it was sent a report is offered to go on with. */
+const RECENT = 14 * 24 * 3600
+const OFFERED = 3
+
+/** The reports a new one may belong to, `bug`'s own first, then the newest. */
+export function toGoOnWith(mine: MyReport[], bug: string, version: string, now: number): MyReport[] {
+  const same = (one: MyReport) => Number(bug !== '' && bug !== 'manual' && one.bug === bug)
+  return mine
+    .filter((one) => canWriteBack(one, version) && now - one.sentAt < RECENT)
+    .sort((a, b) => same(b) - same(a) || b.sentAt - a.sentAt)
+    .slice(0, OFFERED)
 }

@@ -120,6 +120,7 @@ export interface Scenario {
   sent: SentReport
   /** The reports this player sent. */
   myReports: MyReport[]
+  reportsBlocked: string | null
   checks: SetupCheck[]
   hardware: Hardware
   /** The native engine on this PC. */
@@ -568,6 +569,7 @@ function myReport(number: number, about: string, more: Partial<MyReport>): MyRep
     news: false,
     key: 'sample',
     back: '',
+    bug: 'manual',
     ...more,
   }
 }
@@ -583,6 +585,7 @@ function scenario(overrides: Partial<Scenario>): Scenario {
     message: null,
     sent: { kind: 'sent', number: 3 },
     myReports: [],
+    reportsBlocked: null,
     checks: okChecks,
     hardware,
     nativeEngine: noNative,
@@ -847,6 +850,7 @@ export const scenarios: Record<ScenarioName, Scenario> = {
       }),
     ],
   }),
+  'reports-blocked': scenario({ ...crashed, reportsBlocked: '' }),
   // The native engine: offered, chosen before its first start, preparing, ready, played without, ended badly.
   'native-offered': scenario({ nativeEngine: withNative }),
   'native-left-out': scenario({ nativeEngine: { ...noNative, leftOut: true } }),

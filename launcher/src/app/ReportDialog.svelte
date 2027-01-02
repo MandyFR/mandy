@@ -8,6 +8,7 @@
   import Button from '../lib/ui/Button.svelte'
   import { modal } from '../lib/ui/modal'
   import Segmented from '../lib/ui/Segmented.svelte'
+import Switch from '../lib/ui/Switch.svelte'
   import { versionName } from '../lib/version'
 
   /**
@@ -15,14 +16,24 @@
    * that leaves, one press away. Only the press of Send sends it. Beside it, the reports they sent already, with where the
    * team is with each and its answer.
    */
-  const { report, sendsReports } = useStores()
+  const { report, sendsReports, commands, notices } = useStores()
+
+  async function openDiscord(): Promise<void> {
+    try {
+      await commands.openLink('discord')
+    } catch (error) {
+      notices.push({ tone: 'error', title: t('setup.help.discord_failed'), body: String(error) })
+    }
+  }
 
   const OUTCOMES = {
     sent: 'report.sent',
     many: 'report.several',
+    late: 'report.back.late',
     failed: 'report.not_sent',
     error: 'report.not_sent',
     development: 'report.development',
+    banned: 'report.blocked',
   } as const
 
   const STATES = {
@@ -33,51 +44,33 @@
   } as const
 
   const sent = $derived(report.outcome === 'sent')
+  /** The team takes no more from this player: they read why, and where to go instead. */
+  const blocked = $derived(report.blocked !== null)
   /** Those sent already are beside a new one made by hand; after a crash, the window is about that crash until it left. */
-  const both = $derived((!report.crash || sent) && report.mine.length > 0)
+  const both = $derived(!blocked && (!report.crash || sent) && report.mine.length > 0)
   const mine = $derived(both && report.view === 'mine')
   /** It did not leave: it can be tried again, or kept as a file. */
   const stuck = $derived(report.outcome !== null && !sent)
   const preview = $derived(report.report ? reportText(report.report, report.said) : '')
   const fileName = $derived(report.saved?.split(/[\\/]/).pop() ?? '')
 
-  /** The report whose answer the player writes back to, their words, and how the last press of Send went. */
-  let answering = $state<number | null>(null)
-  let words = $state('')
-  let writing = $state(false)
-  let wentWrong = $state<keyof typeof BACKS | null>(null)
-  const BACKS = {
-    many: 'report.several',
-    late: 'report.back.late',
-    failed: 'report.not_sent',
-    error: 'report.not_sent',
-    development: 'report.development',
-  } as const
+  const goesOn = $derived(report.goesOn)
+  const version = $derived(report.report?.v ?? '')
+  const choosing = $derived(report.offered.length > 0)
+  /** With words alone, or with the log that is there by now. */
+  const ready = $derived(goesOn && !report.withLog ? report.said.trim() !== '' : report.report !== null)
 
-  async function answer(one: MyReport): Promise<void> {
-    if (answering !== one.number) words = ''
-    answering = one.number
-    wentWrong = null
+  /** Where the pictures go: the relay takes none. */
+  const PICTURES = 'imgbb.com'
+
+  /** The player says which report it is: what they write comes next. */
+  async function goOnWith(one: MyReport | null | undefined): Promise<void> {
+    report.goOnWith(one)
     await tick()
-    card?.querySelector<HTMLElement>('#report-back')?.focus()
+    card?.querySelector<HTMLElement>(one === undefined ? '.offer' : '#report-said')?.focus()
   }
 
-  async function writeBack(one: MyReport): Promise<void> {
-    writing = true
-    const went = await report.writeBack(one, words)
-    writing = false
-    wentWrong = went === 'sent' ? null : went
-    if (went === 'sent' || went === 'late') {
-      answering = null
-      words = ''
-    }
-    await tick()
-    card?.querySelector<HTMLElement>(answering === null ? '.btn.primary' : '#report-back')?.focus()
-  }
-
-  const close = () => {
-    if (!writing) report.close()
-  }
+  const close = () => report.close()
 
   let card: HTMLElement | undefined
   /** A greyed button loses the focus: the one that comes next has it once it is known how it went. */
@@ -88,10 +81,25 @@
   }
 </script>
 
+{#snippet answer(one: MyReport)}
+  <p class="answer" class:news={one.news}>
+    {#each pieces(one.answer) as piece, i (i)}
+      {#if piece.kind === 'bold'}<b>{piece.text}</b>{:else if piece.kind === 'code'}<code>{piece.text}</code
+        >{:else}{piece.text}{/if}
+    {/each}
+  </p>
+{/snippet}
+
 <div class="veil" data-testid="report">
   <div class="card" bind:this={card} role="dialog" aria-modal="true" aria-labelledby="report-title" use:modal={close}>
     <h2 id="report-title">
-      {t(!report.crash ? 'report.title.manual' : sendsReports ? 'report.title.crash' : 'report.save')}
+      {#if blocked}
+        {t('report.blocked')}
+      {:else if goesOn && !mine && !sent}
+        {t('report.goes_on.title', { number: goesOn.number })}
+      {:else}
+        {t(!report.crash ? 'report.title.manual' : sendsReports ? 'report.title.crash' : 'report.save')}
+      {/if}
     </h2>
     {#if both}
       <div class="views">
@@ -107,6 +115,7 @@
       </div>
     {/if}
     {#if mine}
+      <p class="lead">{t('report.mine.lead')}</p>
       <!-- A long list scrolls, by the keyboard too. -->
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
       <ul class="mine" tabindex="0" aria-label={t('report.view.mine')}>
@@ -125,41 +134,52 @@
             </div>
             <p class="about">{one.about || t(one.crash ? 'report.about.crash' : 'report.about.none')}</p>
             {#if one.answer}
-              <p class="answer" class:news={one.news}>
-                {#each pieces(one.answer) as piece, i (i)}
-                  {#if piece.kind === 'bold'}<b>{piece.text}</b>{:else if piece.kind === 'code'}<code>
-                      {piece.text}
-                    </code>{:else}{piece.text}{/if}
-                {/each}
-              </p>
-              {#if one.back}
-                <p class="back"><b>{t('report.back.you')}</b> {one.back}</p>
-              {:else if canWriteBack(one) && answering === one.number}
-                <label class="line" for="report-back">{t('report.back.words')}</label>
-                <textarea id="report-back" rows="3" maxlength={MAX_SAID} disabled={writing} bind:value={words}
-                ></textarea>
-                <p class="where">{t('report.back.where')}</p>
-                <div class="write">
-                  <Button variant="ghost" small disabled={writing || !words.trim()} onclick={() => writeBack(one)}>
-                    {t(writing ? 'report.sending' : 'report.send')}
-                  </Button>
-                </div>
-              {:else if canWriteBack(one)}
-                <div class="write">
-                  <Button variant="ghost" small disabled={writing} onclick={() => answer(one)}>
-                    {t('report.back')}
-                  </Button>
-                </div>
-              {/if}
+              {@render answer(one)}
+            {/if}
+            {#if one.back}
+              <p class="back"><b>{t('report.back.you')}</b> {one.back}</p>
+            {/if}
+            {#if canWriteBack(one, version)}
+              <div class="write">
+                <!-- One the team waits for an answer to stands out. -->
+                <Button variant={one.answer && !one.back ? 'primary' : 'ghost'} small onclick={() => goOnWith(one)}>
+                  {t('report.back')}
+                </Button>
+              </div>
             {/if}
           </li>
         {/each}
       </ul>
+    {:else if blocked}
+      <p class="lead">{report.blocked || t('report.blocked.why')}</p>
+    {:else if !sent && choosing}
+      <p class="lead">{t('report.goes_on.lead')}</p>
+      <ul class="offers">
+        {#each report.offered as one (one.number)}
+          <li>
+            <button type="button" class="offer" onclick={() => goOnWith(one)}>
+              <span class="head">
+                <b>{t('report.goes_on.pick', { number: one.number })}</b>
+                <span class="ago">{formatAgo(one.sentAt)}</span>
+              </span>
+              <span class="about">{one.about || t(one.crash ? 'report.about.crash' : 'report.about.none')}</span>
+            </button>
+          </li>
+        {/each}
+        <li>
+          <button type="button" class="offer" onclick={() => goOnWith(null)}><b>{t('report.goes_on.new')}</b></button>
+        </li>
+      </ul>
     {:else if !sent}
-      <p class="lead">{t(sendsReports ? 'report.lead' : 'report.lead_file')}</p>
+      {#if goesOn}
+        {#if goesOn.answer}{@render answer(goesOn)}{/if}
+        <p class="lead">{t('report.back.where')}</p>
+      {:else}
+        <p class="lead">{t(sendsReports ? 'report.lead' : 'report.lead_file')}</p>
+      {/if}
 
       <label class="line" for="report-said">
-        {t('report.said')}
+        {t(goesOn ? 'report.said.since' : 'report.said')}
         <span class="opt">{t('report.optional')}</span>
       </label>
       <textarea
@@ -169,8 +189,21 @@
         placeholder={t('report.said.example')}
         disabled={report.sending}
         bind:value={report.said}></textarea>
+      <p class="where">{t('report.pictures', { site: PICTURES })}</p>
 
-      <details>
+      {#if goesOn}
+        <div class="log">
+          <Switch
+            label={t('report.with_log')}
+            checked={report.withLog}
+            disabled={report.sending}
+            onchange={(on) => (report.withLog = on)}
+          />
+          <span>{t('report.with_log')}</span>
+        </div>
+      {/if}
+
+      <details hidden={goesOn !== null && !report.withLog}>
         <summary>{t(sendsReports ? 'report.preview' : 'report.preview_file')}</summary>
         {#if report.report}
           <!-- A long log scrolls, by the keyboard too. -->
@@ -183,11 +216,13 @@
     <!-- Always there, so that a screen reader says what comes in it. -->
     <div class="said" role="status">
       {#if mine}
-        {#if wentWrong}<p class="bad">{t(BACKS[wentWrong])}</p>{/if}
+        <!-- What went wrong is said where it was sent from. -->
+      {:else if blocked}
+        <!-- The window itself says it. -->
       {:else if report.sending}
         <p>{t('report.sending')}</p>
       {:else if sent}
-        <p class="good">{t('report.sent', { number: report.number ?? 1 })}</p>
+        <p class="good">{t(goesOn ? 'report.added' : 'report.sent', { number: report.number ?? 1 })}</p>
         <p>{t('report.sent.follow')}</p>
       {:else if report.outcome}
         <p class="bad">{t(OUTCOMES[report.outcome])}</p>
@@ -196,27 +231,37 @@
       {/if}
       {#if report.saved && !mine}
         <p>{t('report.saved', { file: fileName })}</p>
-      {:else if report.error && !mine}
+      {:else if report.error && !mine && !blocked}
         <p class="bad">{t(report.report ? 'report.save_failed' : 'report.prepare_failed', { why: report.error })}</p>
       {/if}
     </div>
 
     <div class="acts">
-      {#if sent || mine}
+      {#if blocked}
+        <Button variant="ghost" onclick={close}>{t('report.close')}</Button>
+        <Button variant="primary" onclick={() => void openDiscord()}>Discord</Button>
+      {:else if sent || mine}
         <Button variant="primary" onclick={close}>{t('report.close')}</Button>
       {:else if !sendsReports}
         <Button variant="ghost" onclick={close}>{t(report.saved ? 'report.close' : 'report.cancel')}</Button>
         <Button variant="primary" disabled={!report.report} onclick={() => void report.save()}>
           {t('report.save')}
         </Button>
+      {:else if choosing}
+        <Button variant="ghost" onclick={close}>{t('report.cancel')}</Button>
       {:else}
+        {#if goesOn}
+          <Button variant="ghost" disabled={report.sending} onclick={() => goOnWith(undefined)}>
+            {t('report.goes_on.change')}
+          </Button>
+        {/if}
         <Button variant="ghost" disabled={report.sending} onclick={close}>{t('report.cancel')}</Button>
         {#if stuck}
           <Button variant="ghost" disabled={report.sending} onclick={() => void report.save()}>
             {t('report.save')}
           </Button>
         {/if}
-        <Button variant="primary" disabled={report.sending || !report.report} onclick={() => void send()}>
+        <Button variant="primary" disabled={report.sending || !ready} onclick={() => void send()}>
           {t(stuck ? 'report.again' : 'report.send')}
         </Button>
       {/if}
@@ -385,6 +430,37 @@
   }
   .write {
     margin-top: 8px;
+  }
+  .log {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-top: 14px;
+    font-size: var(--fs-control);
+  }
+  .offers {
+    display: grid;
+    gap: 8px;
+    margin-top: 14px;
+    list-style: none;
+  }
+  .offer {
+    display: block;
+    width: 100%;
+    padding: 11px 13px;
+    border-radius: var(--r-control);
+    background: var(--ui-field);
+    box-shadow: inset 0 0 0 1px var(--line);
+    color: var(--fg);
+    font-size: var(--fs-control);
+    text-align: start;
+    cursor: pointer;
+  }
+  .offer:hover {
+    background: var(--ui-field-hover);
+  }
+  .offer .about {
+    display: block;
   }
   .answer.news {
     box-shadow: inset 2px 0 0 var(--accent);

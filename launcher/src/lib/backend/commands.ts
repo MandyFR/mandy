@@ -299,10 +299,12 @@ export interface Commands {
   saveReport(said: string): Promise<string>
   /** The reports this player sent, the newest first; with `ask`, where the team is with them now. */
   myReports(ask: boolean): Promise<MyReport[]>
+  /** The team takes no more reports from this player: its words, empty for none of its own; null where they may send. */
+  reportsBlocked(): Promise<string | null>
   /** The player looked at them: none has news any more. */
   myReportsSeen(): Promise<void>
-  /** Sends the player's words to the team's `answer` to report `number`, as the player read it. */
-  writeBack(number: number, answer: string, said: string): Promise<WrittenBack>
+  /** Adds the player's words to report `number`, under the team's last `answer` as they read it; `log`: with the report last made. */
+  writeBack(number: number, answer: string, said: string, log: boolean): Promise<WrittenBack>
   openLogs(): Promise<void>
   openLink(name: string): Promise<void>
   /**
@@ -423,8 +425,9 @@ export function createCommands(invoke: InvokeFn): Commands {
     sendReport: (said) => call('send_report', { said }),
     saveReport: (said) => call('save_report', { said }),
     myReports: (ask) => call('my_reports', { ask }),
+    reportsBlocked: () => call('reports_blocked'),
     myReportsSeen: () => call('my_reports_seen'),
-    writeBack: (number, answer, said) => call('write_back', { number, answer, said }),
+    writeBack: (number, answer, said, log) => call('write_back', { number, answer, said, log }),
     openLogs: () => call('open_logs'),
     openLink: (name) => call('open_link', { name }),
     createShortcuts: () => call('create_shortcuts'),
