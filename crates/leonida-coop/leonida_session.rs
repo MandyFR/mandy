@@ -43,6 +43,8 @@ struct Agreed {
     met_ms: u64,
     /// When the host last said that it is the story.
     said_ms: u64,
+    /// When the host last said who is it ([`TAG_SAID_EVERY_MS`]).
+    tag_said_ms: u64,
     /// The race whose start was said again, and when its stop is to be.
     race_again: u32,
     stop_again_ms: u64,
@@ -113,6 +115,7 @@ impl Agreed {
         yes: false,
         met_ms: 0,
         said_ms: 0,
+        tag_said_ms: 0,
         race_again: 0,
         stop_again_ms: 0,
         waits: HostWait { at_ms: 0, waited_ms: 0, told: false },
@@ -332,8 +335,36 @@ pub(crate) fn leonida_session_step() -> bool {
     }
 }
 
+/// How often the host says who is it in a game of tag: a pass goes for three seconds (`leonida_sure`), and one who was
+/// cut off for longer kept the old one to the round's end.
+const TAG_SAID_EVERY_MS: u64 = 2_000;
+
+/// The round as the host has it, to every guest, in the words every build reads. Not at its end ([`HIT_LIVES_MS`],
+/// `leonida_sure`): a copy sent again that came after a guest ended the round would begin it again there.
+fn send_tag(rt: &mut CoopRuntime, round_rem_ms: u64) {
+    rt.party_seq = rt.party_seq.wrapping_add(1);
+    let msg = PartySyncMsg::TagState {
+        active: true,
+        it_peer_id: rt.tag.it_peer_id,
+        round_rem_ms: round_rem_ms.min(u64::from(u32::MAX)) as u32,
+        transfers: rt.tag.transfers,
+        mode_flags: rt.tag.mode_flags,
+    };
+    let pkt = PartySyncPacket { peer_id: rt.local_peer_id, seq: rt.party_seq, flags: 0, msg };
+    let _ = send_raw_to_all_locked(rt, &pkt.encode());
+}
+
 fn host_says_again(rt: &mut CoopRuntime, now_ms: u64) {
     let mut a = agreed();
+    let tag_left = rt.tag.round_end_ms.saturating_sub(now_ms);
+    if rt.tag.active
+        && tag_left > u64::from(HIT_LIVES_MS)
+        && !rt.peers.is_empty()
+        && now_ms.saturating_sub(a.tag_said_ms) >= TAG_SAID_EVERY_MS
+    {
+        a.tag_said_ms = now_ms;
+        send_tag(rt, tag_left);
+    }
     if guard::mode() == guard::Mode::StoryHost
         && !rt.peers.is_empty()
         && now_ms.saturating_sub(a.said_ms) >= STORY_SAID_EVERY_MS
@@ -859,6 +890,73 @@ mod leonida_session_tests {
         assert!(is_active() && leonida_relay_gone(), "the session goes on, and says so");
         let _ = leave_lobby();
         assert!(!leonida_relay_gone());
+    }
+
+    /// Who is it is said again while the round lasts: a guest cut off for longer than a pass is sent learns it then.
+    #[test]
+    fn the_host_says_again_who_is_it() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = leave_lobby();
+        let bound = host_lobby(0, "TagHost").expect("host lobby");
+        let port: u16 = bound.rsplit(':').next().unwrap().parse().unwrap();
+        let guest = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).expect("a socket");
+        guest.set_nonblocking(true).unwrap();
+        let state = CoopPacket {
+            kind: PKT_STATE,
+            peer_id: 0x0054_4147,
+            name: "Tagged".into(),
+            pos: [100.0, 205.0, 10.0],
+            health_pct: 100,
+            seq: 1,
+            ..CoopPacket::default()
+        };
+        let _ = guest.send_to(&state.encode(), (Ipv6Addr::LOCALHOST, port));
+        let local = LocalCoopFrame { pos: [100.0, 200.0, 10.0], ..LocalCoopFrame::default() };
+        for _ in 0..200 {
+            let _ = tick_network_and_peers(&local);
+            if hud_view().is_some_and(|v| !v.players.is_empty()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(start_infected_tag(180, 0));
+        // What the start itself sent is read and let go: as if it had been lost.
+        std::thread::sleep(Duration::from_millis(50));
+        let mut buf = [0u8; 1500];
+        while guest.recv(&mut buf).is_ok() {}
+        {
+            let mut rt = COOP_RUNTIME.lock().unwrap();
+            agreed().tag_said_ms = 0;
+            let now = coop_now_ms() + TAG_SAID_EVERY_MS;
+            host_says_again(&mut rt, now);
+            host_says_again(&mut rt, now);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let mut said = Vec::new();
+        while let Ok(n) = guest.recv(&mut buf) {
+            if let Some(MycpPacket::PartySync(p)) = MycpPacket::decode(&buf[..n])
+                && let PartySyncMsg::TagState { active, it_peer_id, .. } = p.msg
+            {
+                said.push((active, it_peer_id));
+            }
+        }
+        assert_eq!(said, [(true, 0x0054_4147)], "once, and who is it");
+        // With no more left than a copy may still be sent again, nothing is said.
+        {
+            let mut rt = COOP_RUNTIME.lock().unwrap();
+            agreed().tag_said_ms = 0;
+            let now = coop_now_ms() + TAG_SAID_EVERY_MS;
+            rt.tag.round_end_ms = now + u64::from(HIT_LIVES_MS);
+            host_says_again(&mut rt, now);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        while let Ok(n) = guest.recv(&mut buf) {
+            if let Some(MycpPacket::PartySync(p)) = MycpPacket::decode(&buf[..n]) {
+                assert!(!matches!(p.msg, PartySyncMsg::TagState { .. }), "said at the round's end");
+            }
+        }
+        assert!(stop_infected_tag());
+        let _ = leave_lobby();
     }
 
     /// A race over this PC's own loopback, the guest being a socket: the start is said twice, the

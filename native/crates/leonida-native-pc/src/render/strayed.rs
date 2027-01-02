@@ -4,6 +4,11 @@
 //! bus, and leaves it there when there is room again. Its answer to a program that asks how much it has (DXGI's) counts that as if it still lay on the card.
 //! The counters Task Manager reads know better: the PC's memory that this process has in use for the card grows by it.
 //!
+//! It does not grow by that alone. The title's own memory is opened for the card when it is new and put away again until the card is shown it
+//! ([`crate::system::pieces`]; all but 3 GiB of it stays in reach on AMD's cards). It never was on the card, DXGI does not name it, and the counter may have it for a
+//! while, mostly less than a minute. So what is taken for moved out here may be that, or perhaps an old picture we put away on a full card, and the log says so ([`WHAT`]). What
+//! really lies in the PC's memory instead of on the card stands in a line of its own, by Windows' own count ([`moved`]).
+//!
 //! A card inside a processor has no other memory than the PC's. There everything we make grows that counter, and nothing was ever moved: taken for moved,
 //! all of the files' textures went into new memory again and again, and on two of Intel's the card was gone seconds after. So it is not looked at there.
 use std::sync::{Arc, Condvar, Mutex, Once, PoisonError};
@@ -13,13 +18,15 @@ use std::time::Duration;
 use windows::Win32::Foundation::LUID;
 use windows_sys::Win32::System::Performance::*;
 
-use super::{card, limit};
+use super::{card, limit, moved};
 
 /// How often the counters are read.
 const EVERY: Duration = Duration::from_secs(3);
 
 /// Less than this is not spoken of: the two answers it is the difference of are not from the same moment.
 pub(crate) const WORTH_A_WORD: u64 = 64 << 20;
+/// What it may be, for the log.
+pub(super) const WHAT: &str = "asked for on the card and lying there instead, or put away by us: the title's until it is shown, perhaps old pictures of a full card";
 
 static BYTES: AtomicU64 = AtomicU64::new(0);
 
@@ -31,11 +38,17 @@ pub(crate) fn bytes() -> u64 {
 /// Looks at it from now on, on a thread of its own: Windows takes its time with its counters. (Wine has none of them.)
 pub(super) fn begin(card: LUID) {
     static BEGUN: Once = Once::new();
-    BEGUN.call_once(|| {
-        if !crate::panels::on_wine() {
+    BEGUN.call_once(|| match nobody_to_ask(crate::panels::on_wine()) {
+        Some(line) => tracing::info!("PC renderer: {line}"),
+        None => {
             let _ = std::thread::Builder::new().name("pc-strayed".into()).spawn(move || watch(card));
         }
     });
+}
+
+/// What the log says where nobody can be asked. (None: Windows is.)
+fn nobody_to_ask(on_wine: bool) -> Option<&'static str> {
+    on_wine.then_some("what of the game's memory really lies on the card is not known: Wine does not say. Nothing goes by it")
 }
 
 /// How many bytes of the card's own memory other programs have now. (Windows opens its counters within some tenths of a second, on a thread of its own here:
@@ -62,7 +75,7 @@ pub(crate) fn others_hold() -> Option<u64> {
 }
 
 fn watch(luid: LUID) {
-    let (mut counter, mut usual, mut all) = (None, None, None);
+    let (mut counter, mut usual, mut all, mut told) = (None, None, None, moved::Told::NEW);
     loop {
         std::thread::sleep(EVERY);
         // (A limit is of the whole card: what others hold of it is not ours.)
@@ -83,9 +96,18 @@ fn watch(luid: LUID) {
         if counter.is_none() {
             counter = Counter::of(luid);
         }
-        let Some((shared, [_, _, beside])) = counter.as_ref().and_then(Counter::read).zip(card::memory()) else { continue };
-        BYTES.store(outside(shared, beside, &mut usual), Relaxed);
+        let read = counter.as_ref().and_then(Counter::read).zip(card::memory()).map(|(shared, [_, _, beside])| (shared, beside));
+        round(read, &mut usual, &BYTES, |more| told.look(luid, more));
     }
+}
+
+/// One look. `read`: what the counter and DXGI say, if both can be read. `tell` comes in every round, for Windows is asked for its own count whether they can or not: with what
+/// counts as moved out now, if that is known. `kept`, by which the textures go, has the last one that was.
+fn round(read: Option<(u64, u64)>, usual: &mut Option<u64>, kept: &AtomicU64, tell: impl FnOnce(Option<u64>)) {
+    if let Some((shared, beside)) = read {
+        kept.store(outside(shared, beside, usual), Relaxed);
+    }
+    tell(read.map(|_| kept.load(Relaxed)));
 }
 
 /// The counter has `shared`, DXGI `beside`. A little more is always there, for what is none of ours to place: the least there ever was.
@@ -162,6 +184,27 @@ mod tests {
         let mut usual = None;
         let seen = [(1748, 1720), (1717, 1689), (2607, 1745), (1773, 1745)].map(|(shared, beside)| outside(shared, beside, &mut usual));
         assert_eq!(seen, [0, 0, 834, 0]);
+    }
+
+    #[test]
+    fn windows_is_asked_for_its_own_count_whether_the_counter_can_be_read_or_not() {
+        let (mut usual, kept) = (None, AtomicU64::new(0));
+        let mut round = |read| {
+            let mut told = None;
+            super::round(read, &mut usual, &kept, |more| told = Some(more));
+            (told, kept.load(Relaxed))
+        };
+        assert_eq!(round(None), (Some(None), 0), "it was never read");
+        assert_eq!(round(Some((1748, 1720))), (Some(Some(0)), 0));
+        assert_eq!(round(Some((2607, 1720))), (Some(Some(859)), 859));
+        // The textures go by the last one. The log does not: what it is now is not known.
+        assert_eq!(round(None), (Some(None), 859));
+    }
+
+    #[test]
+    fn under_wine_nobody_is_asked_and_the_log_says_so() {
+        assert_eq!(nobody_to_ask(false), None);
+        assert!(nobody_to_ask(true).is_some_and(|line| line.ends_with("is not known: Wine does not say. Nothing goes by it")));
     }
 
     #[test]

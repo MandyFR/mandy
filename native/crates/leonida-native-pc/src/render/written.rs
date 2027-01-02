@@ -22,11 +22,13 @@ enum Many {
     LesserAt(usize, usize),
     /// What the caller has in rbx at the unlock.
     InRbx,
+    /// So far behind what the caller has in rsi, 32 bits.
+    BehindRsi(usize),
 }
-use Many::{At, InRbx, LesserAt};
+use Many::{At, BehindRsi, InRbx, LesserAt};
 
 /// Behind the call of the unlock; how many entries; bytes of one.
-const FILLERS: [(usize, Many, u32); 6] = [
+const FILLERS: [(usize, Many, u32); 7] = [
     // Instances for rays, by the function that makes ready what a structure is built from: it leaves out those the rays are not to meet.
     (0x7_58E8, InRbx, 0x40),
     // The pass that collects the instances for rays: three of its buffers.
@@ -35,7 +37,10 @@ const FILLERS: [(usize, Many, u32); 6] = [
     (0x16F_1E59, At(0x840_C804), 0xB0),
     (0xB5_C87A, At(0x983_C150), 0x40),
     (0x27B_0487, At(0x78A_99B0), 0x200),
+    // Which lights reach each cell of the view: a number for each, one behind the other, and how many is put into the grid (rsi) right before this call.
+    (LIGHTS, BehindRsi(0x24), 4),
 ];
+const LIGHTS: usize = 0xA0_5D85;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Way {
@@ -58,21 +63,22 @@ fn way_of(value: Option<&str>) -> Way {
 }
 
 /// The bytes from the first on that the engine has written, by where it called the unlock from (`back`, an address in the title that begins at `base`)
-/// and what it had in rbx there. `None`: not known.
+/// and what it had in rbx and rsi there. `None`: not known.
 ///
 /// # Safety
-/// The title's program lies at `base`.
-pub(super) unsafe fn bytes(base: usize, back: usize, rbx: usize) -> Option<u64> {
+/// The title's program lies at `base`, and the two are what its code had in them where it called.
+pub(super) unsafe fn bytes(base: usize, back: usize, [rbx, rsi]: [usize; 2]) -> Option<u64> {
     if way() == Way::Whole {
         return None;
     }
     let (_, many, each) = FILLERS.iter().find(|f| f.0 == back.wrapping_sub(base))?;
-    // SAFETY: the caller's: data of the title's.
+    // SAFETY: the caller's: data of the title's, or an object it has just written to.
     let many = unsafe {
         match *many {
             At(rva) => get::<u32>(base + rva),
             LesserAt(a, b) => u32::from(get::<u16>(base + a).min(get::<u16>(base + b))),
             InRbx => rbx as u32,
+            BehindRsi(at) => get::<u32>(rsi + at),
         }
     };
     // (The engine reckons with 32 bits. More than the buffer has is the caller's to leave.)
@@ -145,10 +151,26 @@ mod tests {
         let base = 0x10_0000usize;
         for (back, rbx, want) in [(0x7_58E8, 3, Some(0xC0)), (0x7_58E8, 0, Some(0)), (0x7_58E8, 7 << 32 | 2, Some(0x80)), (0x7_58E9, 3, None), (0x4E8_ABE0, 3, None)] {
             // SAFETY: none of these reads the title.
-            assert_eq!(unsafe { bytes(base, base + back, rbx) }, want, "{back:#x}");
+            assert_eq!(unsafe { bytes(base, base + back, [rbx, 0]) }, want, "{back:#x}");
         }
         // SAFETY: as above.
-        assert_eq!(unsafe { bytes(base, 0x5000, 3) }, None);
+        assert_eq!(unsafe { bytes(base, 0x5000, [3, 0]) }, None);
+        // The list of lights: the grid says it.
+        let mut grid = [0u32; 18];
+        for (many, want) in [(0, 0), (1, 4), (7001, 28004), (u32::MAX, 4 * u64::from(u32::MAX))] {
+            grid[0x24 / 4] = many;
+            // SAFETY: a grid of the test's.
+            assert_eq!(unsafe { bytes(base, base + LIGHTS, [3, grid.as_ptr() as usize]) }, Some(want));
+        }
+    }
+
+    /// The code that puts the count where it is read here and then unlocks the texture and the list is the one this was read from (needs the game's
+    /// program).
+    #[test]
+    fn the_grid_has_its_count_when_the_list_of_lights_is_unlocked() {
+        let Some(file) = crate::engine::mapped::program() else { return };
+        let code = crate::engine::mapped::code(&file, LIGHTS - 22, 22).expect("the place");
+        assert_eq!(blake3::hash(code).to_hex().as_str(), "de08fc6b94513360266b7c198a41f159ede385114378a71f21eaf638f66ab397");
     }
 
     #[test]

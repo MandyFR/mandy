@@ -357,7 +357,7 @@ const THE_REST: &str = "The rest (the driver's, a library's or unknown)";
 struct Told {
     /// Bytes on the card, how many the game may have there (by Windows, or less by the player), and bytes beside it.
     memory: Option<[u64; 3]>,
-    /// Bytes that count as on the card and lie outside: Windows moved them out ([`super::strayed`]).
+    /// Bytes of the PC's memory that are ours for the card beyond those beside it ([`super::strayed`]).
     moved: u64,
     /// The card has no memory but the PC's: all of it counts as on the card.
     shares: bool,
@@ -414,7 +414,7 @@ fn said_of_the_card(told: Told, books: &Books) -> String {
     let others = if told.shares { books.bytes(&BESIDE) } else { 0 };
     let mut line = String::from("on the card: ");
     let _ = match told.memory {
-        Some([used, room, _]) => write!(line, "{} MiB as Windows counts, of {} the game may have{}", mib(used), mib(room), card::moved_out(told.moved)),
+        Some([used, room, _]) => write!(line, "{} MiB as Windows counts, of {} the game may have{}", mib(used), mib(room), card::more_of_the_pcs(told.moved)),
         None => write!(line, "Windows does not say how much"),
     };
     let kinds = books.named(&FOR_THE_CARD, |kind| match kind {

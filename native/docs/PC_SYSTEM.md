@@ -71,7 +71,7 @@ Whoever has it open just then is waited for, up to three seconds; if it cannot b
 
 Most options are fields of the engine's own settings, for which the console's version has no menu. They go into every block of settings the engine is
 about to make current, the first one included. Some are ours: `frame_rate`, the engine's own too, also sets how long a frame takes from then on (`render/frames.rs`), `display_mode` the
-window, `texture_detail`, `sharper_textures`, `first_person` (F7), the people and cars in the streets, `reflex`, `hdr` (from the next start), frame generation, and the four effects of the screen that the engine has no setting
+window, `texture_detail`, `sharper_textures`, `first_person` (F7), the people and cars in the streets, `reflex`, `hdr` (from the next start), frame generation, and the seven effects of the screen that the engine has no setting
 for. The log names those that are set and that this program has nothing for yet.
 
 **While the game runs** the player changes them in the menu (F1 or F10, `src/panels/`). Ours change by themselves. For the engine's own, the function its
@@ -107,6 +107,10 @@ instruction each that reads a number of ours. It has not been measured in the ga
 | `jobs` | workers look a moment longer for the next job before they sleep (below) |
 | `job_share` | every job counts for a whole worker when the engine wakes them (`LEONIDA_NATIVE_JOB_SHARE=0`: as the engine has it) |
 | `waits` | where the main thread waits long, for a long frame's line (`LEONIDA_NATIVE_WAIT_PLACES=0`: not); a main thread that looks before it sleeps (`LEONIDA_NATIVE_WAIT_LOOK`); only when asked for, where every frame waits (`LEONIDA_NATIVE_WAITS=1`) |
+| `ray_gather` | with ray tracing, the walk over all there is for what rays may hit is ours, with the engine's results byte for byte. Where the processor has room (12 logical processors, six fast cores) a thread of ours makes blocks of it ahead, which the engine's job takes over in their order (`LEONIDA_NATIVE_RAY_GATHER=alone`: without that thread; `=0`: the engine's own walk) |
+| `early_lists` | where the next job of a frame is not done yet, eight lists that are go to the card without waiting for 32 (`LEONIDA_NATIVE_EARLY_LISTS=0`: 32, as the engine has it) |
+| `shorter` | loops of the engine's jobs in fewer steps, in the bytes they stand in, with the same results: the best of many weights (`LEONIDA_NATIVE_JOB_WEIGHTS`), short lists and the boxes of children (`LEONIDA_NATIVE_JOB_LISTS`), what is seen and what is loaded (`LEONIDA_NATIVE_JOB_SEEN`); each with `=0` as the engine has it, and so without AVX2 |
+| `ray_rows` | what a structure of instances is built from is written a row at once, not word by word (`LEONIDA_NATIVE_RAY_ROWS=0`: the engine's own loop) |
 | `ranges`, `tables` | two races between recording threads that a PC's speed brings out |
 | `textures` | streaming of textures names files and levels instead of memory |
 | `small` | the upscaler there is only on the console; a limit on how far the camera turns in a frame; how far reflected light reaches at the finest quality; the limit on how far apart the light's probes are, which the engine overwrote (after "ultra" every other quality was dark, dotted and slow); probes twice as far apart at "ultra" in pictures so large that a ray's 16 bits cannot name them all (above 2560x1440 the lower part had no light but that of lamps); the dark edges when aiming |
@@ -187,7 +191,7 @@ would want one. **Their number must stay 0009000000000001: the saves are filed u
   to `saves-set-aside` beside `saves`. The saves of the evenings before are in `saves-before-native`.
 - A save goes on from the version the game wrote or read last in this run, not from the highest number. Where the two are not the same, where its own is
   gone or has another date, or where it read one that came behind its back, nothing is removed: all that was there goes to `saves-set-aside`.
-- **What somebody else has open** just then is waited for, up to five seconds for one thing the game asks (`system/patience.rs`). A new version does not wait
+- **What somebody else has open** just then is waited for, up to five seconds for one thing the game asks (`leonida-native-core/src/patience.rs`). A new version does not wait
   for that: a virus scanner or a backup looks into every file that is a moment old, and Windows renames no folder as long as anybody has a file of it open, so
   the files get a second name in the version's folder instead, the manifest last.
 - A version of a later release, which this one cannot read, is nobody's to write over: the game is told that it cannot save there.
@@ -218,7 +222,7 @@ same memory. Here all of it is ordinary memory from Windows, and the renderer la
 | The engine's own heaps | one range each | the same, each one piece for the card |
 | The heap both processors use | one range, mapped piece by piece | a range of our own, given a piece of 16 MiB wherever the engine's allocator hands something out for the first time |
 | The engine's pools of objects | the smaller console: 220 MiB of pages shared by all, put behind whatever part is in use | each has memory of its own, with either console's settings (as on the larger one), and the heaps they are in are as large as there |
-| Render targets | aliased pages | the engine's pool with a table of our own, 3 GiB of pages that are only numbers (the engine stops where a frame needs more: 2406 MiB at 3840x2160 with every option at its most); the pictures themselves are the renderer's |
+| Render targets | aliased pages | the engine's pool with a table of our own, 4 GiB of pages that are only numbers (the engine stops where a frame needs more: 2406 MiB at 3840x2160 with every option at its most); the pictures themselves are the renderer's |
 | The frames' data | written combined | the first 120 MiB on the card, the rest ordinary memory with a copy (PC_RENDER.md) |
 | Streamed resources | a pool of 64 KiB pages, mapped twice | `streamed.rs` |
 | `XMemAlloc` and its like | the console's library | the engine's own heap; what it wants below that, whole pages of 64 KiB, are pieces |
@@ -319,7 +323,7 @@ never asked for.
 - **Streams**: the engine puts reads into one, hands them in, and asks now and then whether they are done. Handing in is one list appended to another.
 - **Threads**: a quarter of the processor's, 2 to 6. A read has one of three degrees of urgency; the more urgent pays less of what it costs
   (1 : 4 : 16), and whoever has paid least is next. So music does not wait for scenery, and scenery is never forgotten.
-  As many helpers join in while four reads or more wait for each of those threads: most of a read's time goes by waiting for the drive, and on a
+  As many helpers again, and four at least, join in while four reads or more wait for each of those threads: most of a read's time goes by waiting for the drive, and on a
   processor with few threads all of ours did that while hundreds of reads waited.
   When more reads wait than there are threads, a thread also takes those that lie right behind its own in the file, up to 256 KB, and has all of them with
   one read of the drive: the engine asks for most things in pieces of 64 KB unpacked, one behind the other, and a drive that is behind answers so many reads
@@ -415,6 +419,18 @@ menu's row `cores` (`LEONIDA_NATIVE_CORES=ccd`; `free`, the default: Windows dec
 alike: a wish with `SetProcessDefaultCpuSets`, not a mask, taken back at once when the row is off. The threads that make pipelines and read files are
 excepted. It is offered where two pieces have six cores or more. Nothing of the kind happens by itself: on processors of the same kind some players
 had fewer long frames with it, others more.
+
+How many threads record a frame goes by the processor: half of its logical processors, six at least and eight at most. `LEONIDA_NATIVE_SUBRENDER_WORKERS=6` to `8` says
+another number, `5` leaves the title its own five and its compute queue. With `auto` it is two fewer than the cores (Intel's small ones are not counted): the title's
+five on up to seven cores, six on eight, eight from ten on. An added thread costs the render thread time also while it records nothing, and on a laptop with six fast cores
+eight of them do not all find one. Six and seven only where the compute queue stays on with them (`LEONIDA_NATIVE_ASYNC_KEPT`, by itself on NVIDIA's cards): without it the
+card waits for what fewer threads record, so there `auto` changes nothing from eight cores on. Not measured yet, so it has to be asked for.
+
+Where a processor has fast and slow cores, `LEONIDA_NATIVE_THREAD_PLACES=1` has the threads that draw and record prefer the fast ones, and the two no frame waits for, which
+decode films and find ways for people, the slow ones (at least four of them): wishes again, by what the engine makes a thread for. Left where Windows puts them are the
+engine's workers, which do both kinds of work, the sound, the thread that loads the world, which would bring things later, and our own threads that make pipelines
+ahead: one of those on a slow core may hold the lock of Windows' file of pipelines while a frame waits for it (`driver_aside.rs`). In samples of a drive through a city the
+two threads behind a frame were 0.3 % of what the game computes, the one that loads the world 0.4 %. Not measured in play yet, and off.
 
 ## The network
 

@@ -883,6 +883,8 @@ export interface StartCheck {
   archives: number
   /** So many are missing that there is no game to start: a refusal, not a question. */
   notTheGame: boolean
+  /** The archive whose copy did not finish, with its sizes: `levels.rpf (20.6 / 76.2 GB)`. */
+  short?: string | null
   /** The drive without the room for the preparation this start begins with (bytes). */
   room: { drive: string; free: number; needed: number } | null
   /**

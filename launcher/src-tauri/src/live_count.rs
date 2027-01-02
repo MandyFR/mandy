@@ -57,8 +57,8 @@ const MAX_ANSWER: u64 = 256;
 const MAX_NOW: u64 = 16 * 1024;
 /// What a refusal says of the launcher that sends it: its name, without the version it says everywhere else.
 const NO_VERSION: &str = "Mandy-Launcher";
-/// Never two questions closer than this.
-const ASK_EVERY: Duration = Duration::from_secs(5 * 60);
+/// Never two questions closer than this. (Of a day's 100,000 questions the relay may answer, a third were this one when it was asked every five minutes.)
+const ASK_EVERY: Duration = Duration::from_secs(30 * 60);
 /// How long a launcher that closes, out of sight by then, waits for the end of its game to leave.
 const AT_CLOSE: Duration = Duration::from_millis(500);
 /// More than ever play a game at once: a number that is not a count.
@@ -791,14 +791,14 @@ mod tests {
     }
 
     #[test]
-    fn how_many_play_is_asked_every_five_minutes_and_says_nothing_of_the_player() {
+    fn how_many_play_is_asked_every_half_hour_and_says_nothing_of_the_player() {
         let base = tempfile::tempdir().unwrap();
         let more = format!(r#"{{"playing":1284,"today":5120,"everyone":9000,"since":"2026-12-25","days":[{}["2026-12-25",5120]]}}"#, r#"["2026-12-24",4096],"#.repeat(60));
         let (address, server) = fake::relay("/v1/now", &[&ok(&more), &ok(r#"{"playing":0}"#)]);
         let (last, start) = (Asked::default(), Instant::now());
         let at = |seconds: u64| asked(&last, base.path(), address, start + Duration::from_secs(seconds));
-        assert_eq!([at(0), at(1), at(299)], [Some(1284); 3]);
-        assert_eq!([at(300), at(599)], [Some(0); 2]);
+        assert_eq!([at(0), at(1), at(1_799)], [Some(1284); 3]);
+        assert_eq!([at(1_800), at(3_599)], [Some(0); 2]);
         let questions = server.join().unwrap();
         assert_eq!(questions.len(), 2);
         let head: Vec<String> = questions[0].trim_end().lines().map(str::to_ascii_lowercase).collect();
