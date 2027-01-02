@@ -148,6 +148,194 @@ fn correct(b: &mut Body, to: &EvaluatedPose, turns: f32, dt: f32, tick: u64) {
     }
 }
 
+// A game's part with its vehicles, as far as the session is told of it. It is no more than what `hook.rs` does in this order:
+// make, find by number, take over one of the same model nearby (`select_adoptable_coop_vehicle_within`), give up one that
+// `coop.rs` asks away, and leave out of the host's streets every one `active_peer_vehicle_exclusions` names. The title's
+// own cars, seats, walking in and out and physics are not here.
+
+/// What [`Me::game`] asks of an engine: to keep cars.
+const PLAYS: u8 = 1;
+/// (The host.) Another thread has the session while the cars of its streets are picked.
+const BUSY: u8 = 2;
+/// This player gets into a car of their own that no game has yet.
+const BRINGS: u8 = 4;
+/// The number under which the host's streets would tell of a player's car, which they never are to; and the one of the
+/// traffic.
+const LISTED_OWN: u32 = 7;
+const TRAFFIC: u32 = 8;
+
+/// A vehicle there is in this game. A player's is of the model [`CAR`], the traffic of [`STREET_CAR`].
+struct GameCar {
+    ptr: u64,
+    model: u64,
+    pos: [f32; 3],
+    /// Made here for another player.
+    made: bool,
+}
+
+#[derive(Default)]
+struct Game {
+    cars: Vec<GameCar>,
+    /// The one this player sits at the wheel of, and the last one they did.
+    sits: Option<u64>,
+    sat: Option<u64>,
+    next: u64,
+    named_ms: u64,
+    busy_ms: u64,
+}
+
+impl Game {
+    fn add(&mut self, model: u64, pos: [f32; 3], made: bool) -> u64 {
+        self.next += 1;
+        let ptr = 0x10_0000 + self.next * 0x1000;
+        self.cars.push(GameCar { ptr, model, pos, made });
+        ptr
+    }
+
+    /// Before the update: the player gets in or out, as the game does with its own.
+    fn before(&mut self, me: &LocalPlayerSnapshot, order: u8, host: bool) {
+        if host && self.cars.iter().all(|c| c.model != STREET_CAR) {
+            self.add(STREET_CAR, [120.0, 300.0, 18.0], false);
+        }
+        if !me.in_vehicle {
+            if let Some(ptr) = self.sits.take() {
+                release_local_vehicle_ownership(ptr);
+            }
+            return;
+        }
+        if self.sits.is_none() {
+            let there = self.cars.iter().filter(|c| c.model == CAR && dist3(c.pos, me.pos) <= 5.0);
+            let there = there.min_by(|a, b| dist3(a.pos, me.pos).total_cmp(&dist3(b.pos, me.pos))).map(|c| c.ptr);
+            let ptr = there.or_else(|| (order & BRINGS != 0).then(|| self.add(CAR, me.pos, false)));
+            self.sits = Some(ptr.expect("there is a car to get into"));
+        }
+        let ptr = self.sits.unwrap();
+        self.sat = Some(ptr);
+        if let Some(c) = self.cars.iter_mut().find(|c| c.ptr == ptr) {
+            c.pos = me.pos;
+        }
+        claim_local_vehicle_ownership(ptr, 1);
+    }
+
+    /// The vehicle for a player who drives and has none here: by its number, one taken over, or one made.
+    fn vehicle_for(&mut self, p: &RemotePeerRenderState, did: &CoopTickActions) -> u64 {
+        let others = did.peers.iter().filter(|o| o.peer_id != p.peer_id).map(|o| o.spawned_veh_ptr);
+        let driven: Vec<u64> = others.chain(self.sits).filter(|v| *v != 0).collect();
+        let by_number = if p.veh_net_id != 0 { resolve_veh_ptr_by_net_id(p.veh_net_id) } else { 0 };
+        if self.cars.iter().any(|c| c.ptr == by_number && c.model == p.veh_model) && !driven.contains(&by_number) {
+            return by_number;
+        }
+        let seen = |c: &GameCar| (c.ptr, c.model, dist3(c.pos, p.interp_veh_pos), false);
+        let known = [p.parked_veh_ptr, self.sat.unwrap_or(0)];
+        let known: Vec<_> = self.cars.iter().filter(|c| known.contains(&c.ptr)).map(seen).collect();
+        let near: Vec<_> = self.cars.iter().map(seen).collect();
+        let adopt = crate::hook::select_adoptable_coop_vehicle_within;
+        adopt(&known, p.veh_model, &driven, 28.0)
+            .or_else(|| adopt(&near, p.veh_model, &driven, 8.0))
+            .unwrap_or_else(|| self.add(p.veh_model, p.interp_veh_pos, true))
+    }
+
+    /// After the update: the others' characters and vehicles, and what the host tells of its streets. How many of the
+    /// players' cars it told of.
+    fn after(&mut self, me: &LocalPlayerSnapshot, did: &CoopTickActions, order: u8, host: bool, ms: u64) -> u64 {
+        for &ptr in &did.despawn_entities {
+            if self.sits != Some(ptr) && self.cars.iter().any(|c| c.ptr == ptr) {
+                self.cars.retain(|c| c.ptr != ptr);
+                leonida_vehicles_are_gone(&[ptr]);
+            }
+        }
+        for p in &did.peers {
+            if !p.has_valid_pose {
+                continue;
+            }
+            let far = dist3(me.pos, if p.in_vehicle { p.interp_veh_pos } else { p.interp_pos });
+            let (ped, mut veh) = (p.spawned_ped_ptr, p.spawned_veh_ptr);
+            if far > PEER_DESPAWN_BUBBLE_RADIUS_M {
+                if ped != 0 || veh != 0 {
+                    // (The one they drive goes with them; a parked one stays.)
+                    self.cars.retain(|c| !(c.made && c.ptr == veh));
+                    clear_peer_entity_ptrs_for_streaming(p.peer_id);
+                }
+                continue;
+            }
+            if ped == 0 && veh == 0 && far > PEER_SPAWN_BUBBLE_RADIUS_M {
+                continue;
+            }
+            if p.in_vehicle && veh == 0 && p.seat_idx <= 0 && p.ride_host_peer_id == 0 && p.veh_model != 0 {
+                veh = self.vehicle_for(p, did);
+            }
+            if veh != 0 {
+                if p.veh_net_id != 0 && resolve_veh_ptr_by_net_id(p.veh_net_id) != veh {
+                    bind_local_veh_net_id(p.veh_net_id, veh);
+                }
+                if let Some(c) = self.cars.iter_mut().find(|c| c.ptr == veh && p.in_vehicle) {
+                    c.pos = p.interp_veh_pos;
+                }
+            }
+            let model = if veh == 0 { 0 } else if p.veh_model != 0 { p.veh_model } else { p.spawned_veh_model };
+            set_peer_synced_state(p.peer_id, 0x9_0000 + u64::from(p.peer_id) * 0x100, veh, model, 0);
+        }
+        if !host {
+            return 0;
+        }
+        // One update in a quarter of a second finds the session with another thread.
+        let busy = order & BUSY != 0 && ms.saturating_sub(self.busy_ms) >= 250;
+        let kept = if busy {
+            self.busy_ms = ms;
+            while_held(active_peer_vehicle_exclusions)
+        } else {
+            active_peer_vehicle_exclusions()
+        };
+        let listed: Vec<WorldSyncEntity> = self
+            .cars
+            .iter()
+            .filter(|c| self.sits != Some(c.ptr) && !kept.iter().any(|k| k.0 == c.ptr))
+            .map(|c| WorldSyncEntity {
+                net_id: if c.model == CAR { LISTED_OWN } else { TRAFFIC },
+                is_veh: true,
+                model_hash: c.model,
+                pos: c.pos,
+                vel: [0.0; 3],
+                heading_deg: 0.0,
+                flags: 0,
+            })
+            .collect();
+        let named = (ms.saturating_sub(self.named_ms) >= 1_000)
+            .then(|| (listed.iter().map(|c| c.net_id).collect(), Vec::new(), true));
+        self.named_ms = if named.is_some() { ms } else { self.named_ms };
+        let players = listed.iter().filter(|c| c.model_hash == CAR).count() as u64;
+        let news = StreetNews { cars: listed, named, reach: [500.0; 4], ..StreetNews::default() };
+        for p in &did.peers {
+            leonida_tell_streets(p.peer_id, &news);
+        }
+        players
+    }
+
+    /// How many of the players' cars there are in this game.
+    fn players_cars(&self) -> u64 {
+        self.cars.iter().filter(|c| c.model == CAR).count() as u64
+    }
+}
+
+/// `ask`ed while another thread has the session.
+fn while_held<T>(ask: impl FnOnce() -> T) -> T {
+    let (held, is_held) = std::sync::mpsc::channel();
+    let (done, is_done) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|on| {
+        on.spawn(move || {
+            let _session = COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = held.send(());
+            // (Until asked and answered: the other end is dropped then.)
+            let end = is_done.recv_timeout(Duration::from_secs(5));
+            assert_eq!(end, Err(std::sync::mpsc::RecvTimeoutError::Disconnected), "the session was held until the answer");
+        });
+        is_held.recv_timeout(Duration::from_secs(5)).expect("the other thread has the session");
+        let told = ask();
+        drop(done);
+        told
+    })
+}
+
 /// The session of this process, opened or joined; its invitation and the player's number.
 fn begin(host: bool, invite: &str) -> (String, u32) {
     crate::clock::by_hand::carry();
@@ -184,12 +372,14 @@ fn duo_engine() {
     let (mut tick, mut last_ms, mut looked_ms, mut told_ms, mut named_ms) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut claimed: Option<u64> = None;
     let mut two_cars = 0u8;
+    let (mut game, mut hosts) = (Game::default(), false);
     while let Ok(mut m) = Hear::from(&mut to) {
         let mut say = Say(Vec::new());
         let ms = m.n();
         crate::clock::by_hand::set(ms);
         let what = m.n();
         if what < 2 {
+            hosts = what == 0;
             let (whole, id) = begin(what == 0, &m.s());
             say.b(whole.as_bytes()).n(u64::from(id));
             say.send(&mut to).unwrap();
@@ -299,6 +489,10 @@ fn duo_engine() {
         leonida_say_clouds((0..m.n()).map(|_| cloud(&mut m)).collect());
         leonida_say_who_burns_there((0..m.n()).map(|_| m.n() as u32).collect());
         leonida_say_lives(three_lives(m.n()));
+        let order = if m.is_over() { 0 } else { m.n() as u8 };
+        if order & PLAYS != 0 {
+            game.before(&me, order, hosts);
+        }
         let began = std::time::Instant::now();
         // As often as the title's are read (`leonida_doors_title.rs`).
         if ms - looked_ms >= 66 {
@@ -310,7 +504,7 @@ fn duo_engine() {
         leonida_doors_moves(me.pos, 2.0, |door| moves.push(door));
         let took = began.elapsed().as_nanos() as u64;
         for claim in &did.incoming_veh_ownership {
-            if two_cars == 0 {
+            if two_cars == 0 && order == 0 {
                 bind_local_veh_net_id(claim.veh_net_id, ONE_CAR);
             }
         }
@@ -330,6 +524,7 @@ fn duo_engine() {
         } else if !cars.is_empty() {
             submit_host_world_sync_prioritized(me.pos, &cars, &[]);
         }
+        let listed = if order & PLAYS != 0 { game.after(&me, &did, order, hosts, ms) } else { 0 };
         let now = coop_now_ms() as u32;
         for e in did.world_sync_entities.iter().flatten() {
             if streets.iter().all(|s| s.0 != e.net_id) {
@@ -487,6 +682,9 @@ fn duo_engine() {
                 say.n(u64::from(p.peer_id)).n(u64::from(p.rtt_ms)).n(u64::from(p.rx_expected.saturating_sub(p.rx_lost)));
             }
         }
+        if order & PLAYS != 0 {
+            say.n(game.players_cars()).n(listed);
+        }
         if say.send(&mut to).is_err() {
             break;
         }
@@ -537,6 +735,8 @@ struct Me {
     /// 1: there are two vehicles by now, and what the others claim is not the one of this game. 2: and the one of before was
     /// taken away in this game, which has another where it was.
     two_cars: u8,
+    /// The engine keeps cars as a game would: [`PLAYS`], [`BUSY`], [`BRINGS`].
+    game: u8,
 }
 
 /// A packet: when it came, from where.
@@ -592,6 +792,8 @@ struct Seen {
     /// Of each of the others: how long a word takes to them and back, by the engine (0: not known), and how many of their places
     /// came so far.
     lines: Vec<(u32, u32, u32)>,
+    /// If the engine keeps cars: how many of the players' there are in its game, and how many of them its streets told of.
+    game: Option<[u64; 2]>,
 }
 
 struct Engine {
@@ -728,6 +930,7 @@ impl Engine {
             say.n(u64::from(*id));
         }
         say.n(me.lives.map_or(u64::MAX, |l| one_of_three(l.all())));
+        say.n(u64::from(me.game));
         say.send(&mut self.link).unwrap();
         let mut m = Hear::from(&mut self.link).expect("the engine goes on");
         let sent: Vec<(SocketAddr, Vec<u8>)> = (0..m.n())
@@ -793,6 +996,7 @@ impl Engine {
         seen.theirs = std::array::from_fn(|i| theirs >> i & 1 != 0);
         let lines = if m.is_over() { 0 } else { m.n() };
         seen.lines = (0..lines).map(|_| (m.n() as u32, m.n() as u32, m.n() as u32)).collect();
+        seen.game = (!m.is_over()).then(|| [m.n(), m.n()]);
         (seen, sent)
     }
 }
@@ -2667,4 +2871,91 @@ fn how_worn_a_players_car_is_is_known_to_all() {
         },
     );
     assert!(looked > 500 && late * 20 < looked, "{late} of {looked} looks were later than that");
+}
+
+// ------------------------------------------------------------------------------------------------ one car, three games
+
+/// How many vehicles stand for a player's car in the game that saw `seen`: those in it, and what it was told of as one of
+/// the host's streets.
+fn stands_for_it(seen: &Seen) -> u64 {
+    seen.game.map_or(0, |g| g[0]) + seen.cars.iter().filter(|c| c.0 == LISTED_OWN).count() as u64
+}
+
+/// Runs three players with their cars for `ms`: never is there a second one in any game, nor does the host's streets tell
+/// of one. `plays` as for [`Session::run`]; `at` are moments (ms) by which each of the three is to have exactly one.
+fn one_car_for_all(seed: u64, ms: u64, plays: impl Fn(usize, u64) -> Me, at: &[u64]) {
+    let mut s = Session::new(2, seed);
+    (s.net, s.dice) = (FRIENDS, Dice(seed));
+    s.frames(&[28.0, 28.0, 28.0]);
+    let from = s.t;
+    let mut have: Vec<[Option<u64>; 3]> = vec![[None; 3]; at.len()];
+    let mut traffic = [false; 3];
+    s.run(
+        ms,
+        |i, t| {
+            let t = t - from;
+            let mut me = plays(i, t);
+            me.game = PLAYS | if i == 0 && t > 4_000 { BUSY } else { 0 } | if i == 1 && t < 3_000 { BRINGS } else { 0 };
+            Some(me)
+        },
+        |i, t, seen| {
+            let (t, n) = (t - from, stands_for_it(seen));
+            assert!(n <= 1, "player {i} has {n} of the one car at {t} ms");
+            if i == 0 {
+                assert_eq!(seen.game.map(|g| g[1]), Some(0), "the host's streets told of a player's car at {t} ms");
+            }
+            traffic[i] |= seen.cars.iter().any(|c| c.0 == TRAFFIC);
+            for (moment, have) in at.iter().zip(&mut have) {
+                if t <= *moment {
+                    have[i] = Some(n);
+                }
+            }
+        },
+    );
+    assert!(traffic[1] && traffic[2], "the host's streets were told: {traffic:?}");
+    for (moment, have) in at.iter().zip(&have) {
+        assert_eq!(*have, [Some(1); 3], "by {moment} ms");
+    }
+}
+
+/// A player at the wheel at `pos`.
+fn driving(i: usize, pos: [f32; 3]) -> Me {
+    Me { pos, in_vehicle: true, seat: 0, flags: ACT_IN_VEH, ..standing(i) }
+}
+
+/// A friend parks beside the host, goes 1.7 km on foot and comes back; the host tells of its streets all along, now and
+/// then while another thread has the session.
+#[test]
+fn a_friends_parked_car_is_one_car_in_all_three_games() {
+    let car = lane(1);
+    let plays = |i: usize, t: u64| {
+        if i != 1 {
+            return standing(i);
+        }
+        if !(3_000..23_500).contains(&t) {
+            return driving(i, car);
+        }
+        // Out beside it, then away and back at 200 m/s.
+        let (gone, vel) = match t {
+            ..5_000 => (2.0, 0.0),
+            5_000..13_500 => (((t - 5_000) as f32 * 0.2).clamp(2.0, 1_700.0), 200.0),
+            13_500..15_000 => (1_700.0, 0.0),
+            _ => ((1_700.0 - (t - 15_000) as f32 * 0.2).max(2.0), -200.0),
+        };
+        Me { pos: add(car, [gone, 0.0, 0.0]), vel: [vel, 0.0, 0.0], ..standing(i) }
+    };
+    one_car_for_all(61, 26_500, plays, &[2_900, 4_900, 14_900, 26_400]);
+}
+
+/// A friend parks and stands aside, and the other friend gets in.
+#[test]
+fn a_car_one_friend_left_and_the_other_took_is_one_car_in_all_three_games() {
+    let car = lane(1);
+    let plays = |i: usize, t: u64| match i {
+        1 if t < 3_000 => driving(i, car),
+        1 => Me { pos: add(car, [3.0, 0.0, 0.0]), ..standing(i) },
+        2 if t >= 5_000 => driving(i, car),
+        _ => standing(i),
+    };
+    one_car_for_all(67, 10_000, plays, &[2_900, 4_900, 9_900]);
 }
