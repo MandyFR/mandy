@@ -28,6 +28,7 @@ use windows::Win32::System::Threading::GetCurrentProcess;
 
 use super::brought::{self, Reader, Stands, What, Way};
 use super::fast::Map;
+use super::files_card::small::Small;
 use super::files_card::{Capture, Captured, Card, Done, GIVE_EVERY, HostSnapshot, Job, Made, SNAPSHOT_FULL, Tex, Upload, Worker};
 use super::slow::{self, On};
 use super::files_tiles::{self as tiles, Key, Read, Rows};
@@ -855,6 +856,17 @@ struct Plain {
     left: bool,
     /// No slot has shown it since this frame.
     alone: Option<u64>,
+    /// Lists may take it along ([`Small`]).
+    small: Option<Arc<Small>>,
+}
+
+impl Plain {
+    /// The title said that it wrote it, or that was found. (Said before anybody hears that something is on its way. What only arrives is no other write.)
+    fn is_written(&self) {
+        if let Some(small) = &self.small {
+            small.written();
+        }
+    }
 }
 
 /// A slot, its turn, and the words of its view (`None`: all of the texture).
@@ -1186,7 +1198,14 @@ pub(crate) struct Files {
     looks: AtomicBool,
     #[cfg(test)]
     looked: AtomicU64,
+    /// Lists may take along a small picture that the title keeps writing (`LEONIDA_NATIVE_OWN_AT_ONCE=0`: none does).
+    takes_along: bool,
+    /// The slots that show such a picture: the slot's turn, and the view's words. (Beside the books, which whoever records does not wait for.)
+    small_in: RwLock<Map<u32, InSlot>>,
 }
+
+/// What a slot shows of a small picture, in this turn of the slot's.
+pub(super) type InSlot = (u32, Arc<Small>, [u32; 10]);
 
 /// A sum of bytes, to see whether they changed.
 fn sum(bytes: &[u8]) -> u64 {
@@ -1229,6 +1248,11 @@ thread_local! {
 
 /// Shows a copy of the title's memory (`None`: it cannot be read), and says its [`sum`].
 fn with_copy<R>(address: u64, bytes: usize, look: impl FnOnce(Option<(u64, &[u8])>) -> R) -> R {
+    with_bytes(address, bytes, |copy| look(copy.map(|c| (sum(c), c))))
+}
+
+/// The same without the sum.
+pub(super) fn with_bytes<R>(address: u64, bytes: usize, look: impl FnOnce(Option<&[u8]>) -> R) -> R {
     /// So much is kept for the next one.
     const KEEP: usize = 8 << 20;
     COPY.with_borrow_mut(|copy| {
@@ -1238,7 +1262,7 @@ fn with_copy<R>(address: u64, bytes: usize, look: impl FnOnce(Option<(u64, &[u8]
         }
         let here = &mut copy[..bytes];
         let done = copied(address, here);
-        let r = look(done.then(|| (sum(here), &*here)));
+        let r = look(done.then_some(&*here));
         if copy.capacity() > KEEP {
             *copy = Vec::new();
         }
@@ -1327,6 +1351,8 @@ impl Files {
             counts: Counts::default(),
             odd: Mutex::default(),
             long: Mutex::default(),
+            takes_along: super::stays_on("LEONIDA_NATIVE_OWN_AT_ONCE"),
+            small_in: RwLock::default(),
             looks: AtomicBool::new(false),
             #[cfg(test)]
             looked: AtomicU64::new(0),
@@ -1692,11 +1718,17 @@ impl Files {
     }
 
     /// Lays a loaded texture out and sends it to the card.
-    fn load(&self, handle: u64, tex: &Arc<Tex>, layout: &Arc<Layout>, bytes: &[u8]) {
+    fn load(&self, handle: u64, tex: &Arc<Tex>, layout: &Arc<Layout>, bytes: &[u8], small: Option<(&Small, u64)>) {
         let began = Instant::now();
         let read = Read { bytes, offset: 0, image: layout, shift: 0 };
         let (pieces, partly) = read.pieces((0, layout.desc.mips));
-        let (mut uploads, done) = match (!pieces.is_empty()).then(|| self.card.lay(tex, &read, &pieces)).flatten() {
+        let place = small.and_then(|(small, write)| small.place_for(write));
+        let for_lists = place.is_some();
+        let laid = match place {
+            Some(place) => Some(self.card.lay_at(tex, &read, &pieces, place, 0)),
+            None => (!pieces.is_empty()).then(|| self.card.lay(tex, &read, &pieces)).flatten(),
+        };
+        let (mut uploads, done) = match laid {
             Some((upload, done)) => (vec![upload], done),
             None => (Vec::new(), Vec::new()),
         };
@@ -1706,6 +1738,8 @@ impl Files {
             self.odd("a loaded texture whose bytes are not all there", || format!("{handle:#x}: {} bytes of {:?} ({}), {} pieces missing", bytes.len(), layout.desc, layout.size, missing.len()));
             self.counts.patched.fetch_add(1, Relaxed);
             uploads.extend(self.card.blank(tex, layout, &missing));
+        } else if for_lists && let (Some((small, write)), Some(rows)) = (small, uploads.first()) {
+            small.are_laid(write, rows);
         }
         self.counts.laid.fetch_add(bytes.len() as u64, Relaxed);
         self.counts.laying.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
@@ -1716,14 +1750,20 @@ impl Files {
 
     /// The handle of the texture of this description in memory of the title's own. (Nobody asked for it before: what lies there is on its way now.)
     pub(crate) fn plain(&self, address: u64, desc: &[u32; 14]) -> Option<u64> {
+        self.plain_or_along(address, desc).map(|(handle, _)| handle)
+    }
+
+    /// The same, and the small picture it is, if that is on its way: a list may take it along.
+    pub(super) fn plain_or_along(&self, address: u64, desc: &[u32; 14]) -> Option<(u64, Option<Arc<Small>>)> {
         let key = tiles::key(desc);
         let layout = self.layout(&key).filter(|_| address != 0)?;
         self.books_lending(|books| {
             let handle = match books.plain.get(&(address, key)) {
                 Some(&handle) => handle,
                 None => {
+                    let small = if self.takes_along { Small::of(&self.card, &key, &layout, address) } else { None };
                     let mut r = Record::new(key, Some(layout), Kind::Whole);
-                    r.own = Some(Plain { address, sum: None, seen: None, begun: false, again: false, left: true, alone: None });
+                    r.own = Some(Plain { address, sum: None, seen: None, begun: false, again: false, left: true, alone: None, small });
                     let handle = books.insert(r)?;
                     books.plain.insert((address, key), handle);
                     handle
@@ -1733,9 +1773,10 @@ impl Files {
             let p = r.own.as_mut()?;
             p.alone = None;
             if std::mem::take(&mut p.left) {
+                p.is_written();
                 self.read_again(handle, r);
             }
-            Some(handle)
+            Some((handle, r.own.as_ref().filter(|_| r.flying > 0).and_then(|p| p.small.clone())))
         })
     }
 
@@ -1762,9 +1803,11 @@ impl Files {
     fn load_plain(&self, l: &Load, address: u64) {
         self.counts.plain.fetch_add(1, Relaxed);
         // (Before a byte of it is read.)
-        if let Some(p) = self.books().get(l.handle).and_then(|r| r.own.as_mut()) {
+        let small = self.books().get(l.handle).and_then(|r| r.own.as_mut()).and_then(|p| {
             p.begun = true;
-        }
+            p.small.clone()
+        });
+        let small = small.as_ref().map(|s| (&**s, s.writes()));
         with_copy(address, l.layout.size as usize, |copy| {
             let new = {
                 let mut books = self.books();
@@ -1776,7 +1819,7 @@ impl Files {
                 }
             };
             match copy {
-                Some((_, bytes)) if new => self.load(l.handle, &l.tex, &l.layout, bytes),
+                Some((_, bytes)) if new => self.load(l.handle, &l.tex, &l.layout, bytes, small),
                 Some(_) => {
                     self.counts.same.fetch_add(1, Relaxed);
                     self.arrive(l.handle, None);
@@ -1787,6 +1830,10 @@ impl Files {
                 }
             }
         });
+        // (Behind what somebody may stand still for.)
+        if let Some((small, _)) = small {
+            small.stock_up();
+        }
     }
 
     /// Looks after the textures in the title's memory, a part of them at a time. Those no slot shows any more are forgotten. The memory of the others is
@@ -1833,6 +1880,12 @@ impl Files {
             }
             round.0 = Instant::now();
         }
+        if !gone.is_empty()
+            && let Some(who) = &who
+        {
+            // (Nor are the textures lists had of them kept.)
+            self.small_in.write().unwrap_or_else(|e| e.into_inner()).retain(|&slot, &mut (turn, ..)| who.there(slot, turn));
+        }
         drop(gone);
         for (handle, address, bytes) in looks {
             let Some(sum) = with_copy(address, bytes, |copy| copy.map(|c| c.0)) else { continue };
@@ -1844,6 +1897,7 @@ impl Files {
             } else if p.seen.replace(sum) == Some(sum) {
                 self.counts.unsaid.fetch_add(1, Relaxed);
                 let what = format!("{address:#x}: {:?}", r.layout.as_ref().map(|l| l.desc));
+                p.is_written();
                 self.read_again(handle, r);
                 drop(books);
                 self.odd("a texture in memory the title wrote without a word", || what);
@@ -2016,7 +2070,7 @@ impl Files {
     fn lay(&self, l: &Load) {
         match &l.bytes {
             Bytes::Kept(bytes) => {
-                self.load(l.handle, &l.tex, &l.layout, bytes);
+                self.load(l.handle, &l.tex, &l.layout, bytes, None);
                 self.staged.fetch_sub(bytes.len(), Relaxed);
             }
             Bytes::At(address) => self.load_plain(l, *address),
@@ -2183,7 +2237,7 @@ impl Files {
 
     /// The view of a handle is written into a slot in this turn: what there is to show, and it is told of everything that comes.
     pub(crate) fn view(&self, handle: u64, slot: u32, turn: u32, words: Option<&[u32; 10]>) -> Seen {
-        let found = {
+        let (small, found) = {
             let mut books = self.books();
             let Some(r) = books.get(handle) else {
                 drop(books);
@@ -2198,12 +2252,23 @@ impl Files {
             }
             r.slots.insert(slot, (turn, words.copied()));
             // (What there is to show is read at once: the books are not taken a second time.)
-            self.books_once.load(Relaxed).then(|| to_show(r, words))
+            (r.own.as_ref().and_then(|p| p.small.clone()), self.books_once.load(Relaxed).then(|| to_show(r, words)))
         };
+        if let Some(small) = small
+            && let Some(words) = small.view(words)
+        {
+            self.small_in.write().unwrap_or_else(|e| e.into_inner()).insert(slot, (turn, small, words));
+        }
         match found {
             Some(found) => seen_as(found, words),
             None => self.seen(handle, words),
         }
+    }
+
+    /// The small picture a slot shows in this turn, for a list to take along ([`Small::take`]). Nobody is waited for who has the books.
+    pub(super) fn small_in(&self, slot: u32, turn: u32) -> Option<(Arc<Small>, [u32; 10])> {
+        let all = self.small_in.read().unwrap_or_else(|e| e.into_inner());
+        all.get(&slot).filter(|s| s.0 == turn).map(|(_, small, words)| (small.clone(), *words))
     }
 
     /// What there is to show of a handle just now with these words.
@@ -2431,6 +2496,29 @@ impl Files {
         books.remove(handle, self.frame.load(Relaxed))
     }
 
+    #[cfg(test)]
+    pub(super) fn small_counts(&self) -> [u64; 4] {
+        self.card.small_counts()
+    }
+
+    /// The textures there are for the small picture of a slot, and how many of them no list has.
+    #[cfg(test)]
+    pub(super) fn small_textures(&self, slot: u32) -> (usize, usize) {
+        self.small_in.read().unwrap()[&slot].1.has_textures()
+    }
+
+    /// The next one that waits for it is laid out, and not sent to the card.
+    #[cfg(test)]
+    pub(super) fn lay_one(&self) {
+        let next = lock(&self.loads.0).pop_front();
+        self.lay(&next.expect("one that waits"));
+    }
+
+    /// How it holds that lists take small pictures along, for the log's regular lines.
+    pub(super) fn small_line(&self) -> String {
+        if self.takes_along { self.card.small_line() } else { String::new() }
+    }
+
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
         let n = |v: &AtomicU64| v.load(Relaxed);
@@ -2628,7 +2716,7 @@ impl Files {
             self.loads.1.notify_one();
         } else {
             self.staged.fetch_sub(bytes.len(), Relaxed);
-            self.load(handle, &tex, &layout, bytes);
+            self.load(handle, &tex, &layout, bytes, None);
         }
         handle
     }
@@ -2712,6 +2800,7 @@ impl Files {
                 let Some(p) = r.own.as_mut() else { continue };
                 self.counts.written.fetch_add(1, Relaxed);
                 p.left = false;
+                p.is_written();
                 self.read_again(handle, r);
                 told.extend(r.slots.iter().map(|(&slot, &(turn, _))| (handle, slot, turn)));
             }
@@ -2730,6 +2819,9 @@ impl Files {
         for handle in all {
             if let Some(p) = books.get(handle).and_then(|r| r.own.as_mut()) {
                 p.left = true;
+                if let Some(small) = &p.small {
+                    small.is_left();
+                }
             }
         }
     }

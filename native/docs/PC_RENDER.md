@@ -740,6 +740,20 @@ the books behind him (2.7 seconds of 2 in a test). The books, the loads and the 
 one is free: so his limit holds whatever another thread is at. Up to ten tries were seen to fail in a row. In a test with the game's timer two who waited had
 them within 4.2 ms in 99 of 100 cases, and 9 at the latest; eight, with 400 jobs, within 9.6 ms, and 21 of 4,000 after more than 12.
 
+**A small picture that the title keeps writing goes along in the list that reads it** (`render/small.rs`). Of 303 waits in vain that our logs name, 294 were for one picture of 128x72 with
+seven levels, which the title's processor writes about twice a frame (reckoned from one of its five addresses) and has read soon after that. It went to the thread that lays out, to the one that sends, to the copying queue
+and back, and whoever recorded the work that reads it stood for all of it. A wait for a texture took 1.9 ms on average in 82 runs on an RTX 3090, and 5.4 in a drive on a laptop's RTX 4070. Now the list that is about to read such a picture copies its rows
+into a texture that no other list has, in front of what reads it, and nobody waits (`Recorder::takes_along`). As every list has its own, it does not matter in what order the card gets them, and none finds
+an older picture than one before it did. Work that waits for nothing takes it along as well, for the same reason, and so does a draw with a view of its own, which waited up to 50 ms. What copies the whole of
+such a picture at the title's request still waits for it. What a program looks up by numbers of its material comes when it comes, as before.
+
+The rows of a write are laid out once for all lists, by whoever is first: the thread that lays out for everybody, or one that records. Nobody waits for another who is at it, and no lock is held while bytes are
+copied. So two threads that want the same write at the very same moment both lay it out. On an i9-13900K, busy with other work, fetching and laying out took 15 to 25 µs, and 37 to 48 where
+nothing of it was in the caches, both in the middle; the slowest twentieth of the latter took 46 to 67. The bytes are fetched when the list is recorded: the title has said by then that they are there, and does not
+write over them before the card is through with that list, which on the console reads them where they are. It holds for pictures of up to 128 KiB in the title's memory, 16 of them at a time; each gets 32 textures in a heap of their own (up to 128) and 12 places for rows (up to 48) from the thread that lays out, once the title has written it 16 times and a list has
+asked for one in vain. That list waits as before, and so does every other that finds none free: it may find an older picture then, when its time is over. The regular line says how many lists took one along, how many waits fell away, and how often a thread that records was
+first and how long that took at the most. `LEONIDA_NATIVE_OWN_AT_ONCE=0` has all of them wait again.
+
 **The log names every long wait** (`render/brought.rs`): "a texture was waited for 8.2 ms, in vain: 128x72, format 41, 7 levels, the title writes it itself, ...". A wait of 8 ms or more has such a
 line, once the world is drawn: 40 in a run, and no more than three for textures that look alike, for nearly all long waits are for one small picture. It says which texture it was (size, format, whether it is
 one of the game's files' or the title writes it itself), how often something had come for it, and which program is about to read it: that of the stage whose view it is (or that it was for a
@@ -2455,6 +2469,7 @@ once when something is made is none of these (a pipeline: the shorter programs),
 | `LEONIDA_NATIVE_RENDER_RAYS=0` | no structures for rays are built: all are empty |
 | `LEONIDA_NATIVE_RENDER_ROWS_ASKED=0` | every row is carried to the title, as it was. Without it the rows of textures the game made without a processor view (function at 0x29134B0, water query targets excepted) are not carried to the title, until it asks for that view (`rows_asked.rs`; lines "rows asked") |
 | `LEONIDA_NATIVE_WRITTEN_PARTS=0`, `=check` | large buffers the engine fills in part only are copied whole at each unlock, as they were; or it is looked at whether anything had changed behind what was copied, and the `buffers:` line says how often (`written.rs`) |
+| `LEONIDA_NATIVE_OWN_AT_ONCE=0` | a small picture that the title keeps writing in memory of its own is waited for by what reads it, and not taken along in its list (`small.rs`; "Work that is done only once") |
 | `LEONIDA_NATIVE_LISTS_NEAR=0` | a list in the title's own memory that a vertex program reads itself, by an address the title sets, is read over the bus, and not copied to the card before the draw (`transfer.rs`, `list_near`: the lights of the city at night are 25 such lists; 0.21 ms a frame less, give or take 0.11, where this is from, on an RTX 5080) |
 | `LEONIDA_NATIVE_RENDER_TABLES_WHOLE=0` | the engine fills the tables its passes share entry by entry, and each entry is told of twice ("Copies of records") |
 | `LEONIDA_NATIVE_RENDER_LOOK_ONCE=0` | each round looks at every persistent slot that shows a texture, also at those found right before and not written since |
