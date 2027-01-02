@@ -637,6 +637,9 @@ bool site3_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
 
 void comp_main()
 {
+    // One ray query for every walk of this program: none begins before the one in front of it is over and what it found is read. Written out for each walk,
+    // a compiler sets aside what a walk needs as often as there are walks. (The flags of a walk go with its ray; here stand those that all of them have.)
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
     uint _81 = WaveReadLaneFirst(gl_LocalInvocationIndex);
     uint _86 = (_81 & 4294967264u) + WaveGetLaneIndex();
     uint4 _96 = asuint(_58_m0[1u]);
@@ -2817,9 +2820,8 @@ void comp_main()
                             uint rq_count = 0u;
                             if ((rq_tmin < rq_tmax) && !isnan(_3500) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                             {
-                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                rq.TraceRayInline(scene0, _3497, 0xA0u, rq_ray);
+                                rq.TraceRayInline(scene0, _3497 | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xA0u, rq_ray);
                                 while (rq.Proceed())
                                 {
                                     // the walk's stop (console 0x2b44): the lane leaves where 65535u > its count of passes fails
@@ -5364,9 +5366,8 @@ void comp_main()
                                     uint rq_count = 0u;
                                     if ((rq_tmin < rq_tmax) && !isnan(_10808) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                     {
-                                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                         RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                        rq.TraceRayInline(scene0, _10787, 0xA0u, rq_ray);
+                                        rq.TraceRayInline(scene0, _10787 | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xA0u, rq_ray);
                                         while (rq.Proceed())
                                         {
                                             // the walk's stop (console 0x5c84): the lane leaves where 65535u > its count of passes fails
@@ -8031,9 +8032,8 @@ void comp_main()
                             uint rq_count = 0u;
                             if ((rq_tmin < rq_tmax) && !isnan(_18189) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                             {
-                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                rq.TraceRayInline(scene0, _18181, 0xA0u, rq_ray);
+                                rq.TraceRayInline(scene0, _18181 | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xA0u, rq_ray);
                                 while (rq.Proceed())
                                 {
                                     // the walk's stop (console 0x922c): the lane leaves where 65535u > its count of passes fails
@@ -10562,9 +10562,8 @@ void comp_main()
                                     uint rq_count = 0u;
                                     if ((rq_tmin < rq_tmax) && !isnan(_25433) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                     {
-                                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                         RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                        rq.TraceRayInline(scene0, _25412, 0xA0u, rq_ray);
+                                        rq.TraceRayInline(scene0, _25412 | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xA0u, rq_ray);
                                         while (rq.Proceed())
                                         {
                                             // the walk's stop (console 0xc374): the lane leaves where 65535u > its count of passes fails

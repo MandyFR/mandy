@@ -1301,6 +1301,8 @@ const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("virage", "https://github.com/VIrage-bench/VIrage"),
     // Mandy's Discord server, for help and news (the README's link).
     ("discord", "https://discord.gg/GrandTheftPC"),
+    // Where who wants to can give something for the work on Mandy.
+    ("coffee", "https://buymeacoffee.com/mandygta"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
     // The licence Intel's XeSS DLLs (the `xess` and `xess-sr` runtimes) are under.
     // The licence of Microsoft's DirectStorage DLLs (the `dstorage` runtime).

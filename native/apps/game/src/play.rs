@@ -129,10 +129,10 @@ const SPARED: &[(&str, &str, &str)] = &[
 /// (RX 6000 cards: one from when number 8 was in the making, with the `.2` of every card too, may have the program of the decals as it was. So theirs is
 /// another word, in front of that one.)
 /// (Of number 8 the line of every card stands in front of all others: since .9 a pack has what .1 to .7 brought, each to its cards, and every program made by the
-/// converter that does once what it did twice. No build with only a part of that has given the word out. What changes the pack after it and before a release
-/// takes the next word, `.10`, in front again.)
+/// converter that does once what it did twice. Builds that were tried gave that word out before the sun's ray traced shadows walked with one ray query: with
+/// .10 a pack has those, too. What changes the pack after it and before a release takes the next word, `.11`, in front again.)
 const AGAIN: &[(u32, &str, &str)] = &[
-    (8, "", ".9"),
+    (8, "", ".10"),
     (3, "amd-64-rdna2", ".1"),
     (3, "amd-64-later", ".1"),
     (5, "amd-64-later", ".1"),
@@ -1475,7 +1475,7 @@ mod tests {
     }
 
     /// A pack from when its number, 6, 7 or 8, was in the making is not gone on from, on any card. The finished ones of 6 and 7 are, and one of number 5,
-    /// on every card. One of number 8 counts with the last word alone, 8.9: any other is made again whole.
+    /// on every card. One of number 8 counts with the last word alone, 8.10: any other is made again whole.
     #[test]
     fn a_pack_from_when_its_number_was_in_the_making_is_made_again() {
         let at = Scratch::new("making");
@@ -1489,8 +1489,8 @@ mod tests {
         ] {
             assert_eq!([is(kind, "7"), is(kind, "7.1")], [(false, None), (false, Some(7))], "{kind}");
             // (Written out, not asked of [`AGAIN`]: of the marks that fit a card the first counts, and an older one in front would be taken for the latest.)
-            assert_eq!(["8", "8.1", "8.2", "8.3", "8.4", "8.5", "8.6", "8.7"].map(|number| is(kind, number)), [(false, None); 8], "{kind}");
-            assert_eq!(is(kind, "8.9"), (true, None), "{kind}");
+            assert_eq!(["8", "8.1", "8.2", "8.3", "8.4", "8.5", "8.6", "8.7", "8.9"].map(|number| is(kind, number)), [(false, None); 9], "{kind}");
+            assert_eq!(is(kind, "8.10"), (true, None), "{kind}");
         }
         for kind in ["intel-32", "intel-32-without-rays", "intel-32-without-barycentrics"] {
             assert_eq!([is(kind, "6"), is(kind, "6.1"), is(kind, "6.2")], [(false, None), (false, None), (false, Some(6))], "{kind}");
