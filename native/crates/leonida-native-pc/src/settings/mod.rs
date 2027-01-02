@@ -53,6 +53,8 @@ struct Opt {
     env: Option<f64>,
     /// The engine's own value, as its first settings have it.
     own: Option<f64>,
+    /// What went into the engine's first settings for it (`Some(None)`: nothing did).
+    first: Option<Option<f64>>,
 }
 
 /// Whether the engine makes work for its compute queue. That queue is off with the recording threads we add (`engine/threads.rs`: its contexts are theirs).
@@ -75,6 +77,17 @@ impl Opt {
             return Some(0.0);
         }
         self.value().filter(|&v| !(upscaled && self.def.key == TAA && v == 0.0))
+    }
+
+    /// The value the engine has in this run, where `chosen` is what it would have by what is chosen now. What only counts from the next start on stays as
+    /// this one began: the engine gets all of its settings again with every change of one, and would take it in the middle of the game.
+    fn in_this_run(&self, chosen: Option<f64>) -> Option<f64> {
+        self.first.filter(|_| self.waits()).unwrap_or(chosen)
+    }
+
+    /// Whether a choice waits for the next start. (The title's own scale does not, whatever its row says: [`crate::scale`] has the title take it while it runs.)
+    fn waits(&self) -> bool {
+        matches!(self.def.when, When::Start(_)) && self.def.key != "scaling_mode"
     }
 
     /// A value as the file would have it.
@@ -215,7 +228,7 @@ fn environment(of: &Setting) -> Option<f64> {
 
 /// The options as `file` has them. Of a key that stands there twice the last value counts that is one.
 fn options(path: &Path, file: &file::File) -> Vec<Opt> {
-    let mut opts: Vec<_> = SETTINGS.iter().map(|def| Opt { def, pick: None, env: environment(def), own: None }).collect();
+    let mut opts: Vec<_> = SETTINGS.iter().map(|def| Opt { def, pick: None, env: environment(def), own: None, first: None }).collect();
     for line in file.strays() {
         tracing::warn!("settings: {} line {line}: no `key = value`", path.display());
     }
@@ -578,9 +591,14 @@ pub fn screen_effect_kept(effect: ScreenEffect) -> bool {
     wanted(Target::ScreenEffect(effect)) != Some(0.0)
 }
 
-/// The size of the picture the engine is to make, if the player chose one.
+/// The size of the picture the engine makes; before it has its first settings: the one the player chose, if they did.
 pub fn output() -> Option<(u32, u32)> {
-    Some(chosen(&state().as_ref()?.opts)?.0.output)
+    made(state().as_ref()?)
+}
+
+/// (One chosen while the game runs is for the next start.)
+fn made(s: &State) -> Option<(u32, u32)> {
+    s.output.or_else(|| Some(chosen(&s.opts)?.0.output))
 }
 
 /// What `resolution` comes to with `aspect_ratio` and `supersampling`, and what of it cannot be.
@@ -934,6 +952,8 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
             let Some(was) = block.has(o.def.target) else { continue };
             let own = *o.own.get_or_insert(was);
             let now = o.for_engine(upscaled).or_else(|| at_distance(o.def.key, own, scale?)).or_else(|| by_upscaler(o.def.key, own, ours_upscales, output));
+            let now = o.in_this_run(now);
+            o.first.get_or_insert(now);
             if now.is_none() && o.value().is_some() {
                 ours.push(format!("{} stays {} ({} is only for the engine's own upscaler)", o.def.key, o.text(was), o.text(o.value().unwrap_or_default())));
             }
@@ -968,14 +988,15 @@ unsafe fn otherwise(s: &State, block: Block) -> String {
     let upscaled = upscaled(&s.opts);
     let scale = s.opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::value);
     let mut found = Vec::new();
-    // (The size of the picture is ours to settle, and what the engine has not heard of yet is no difference.)
-    for o in s.opts.iter().filter(|o| !o.def.at_launch() && !s.changed.contains(&o.def.key)) {
+    // (The size of the picture is ours to settle, and what the engine has not heard of yet is no difference. Its own scale it hears of elsewhere: [`crate::scale`].)
+    for o in s.opts.iter().filter(|o| !o.def.at_launch() && o.def.key != "scaling_mode" && !s.changed.contains(&o.def.key)) {
         // SAFETY: by contract; the places of the fields are the table's.
         let (Some(own), Some(is)) = (o.own, unsafe { block.has(o.def.target) }) else { continue };
         let of_upscaler = || by_upscaler(o.def.key, own, ours_upscales, s.output);
-        let meant = o.for_engine(upscaled).or_else(|| at_distance(o.def.key, own, scale?)).or_else(of_upscaler).unwrap_or(own);
+        let meant = o.for_engine(upscaled).or_else(|| at_distance(o.def.key, own, scale?)).or_else(of_upscaler);
+        let meant = o.in_this_run(meant).unwrap_or(own);
         if (is - meant).abs() > 1e-3 {
-            found.push(format!("{} = {} (F1 has {})", o.def.key, o.text(is), o.text(meant)));
+            found.push(format!("{} = {} (meant to be {})", o.def.key, o.text(is), o.text(meant)));
         }
     }
     found.join(", ")
@@ -1150,7 +1171,8 @@ unsafe fn changing(s: &mut State, block: Block) -> String {
     for o in &s.opts {
         let key = o.def.key;
         let Some(own) = o.own.filter(|_| changed.contains(&key) || (farther && BY_DISTANCE.contains(&key))) else { continue };
-        let v = o.for_engine(upscaled).or_else(|| at_distance(key, own, scale?)).or_else(|| by_upscaler(key, own, ours_upscales, s.output)).unwrap_or(own);
+        let v = o.for_engine(upscaled).or_else(|| at_distance(key, own, scale?)).or_else(|| by_upscaler(key, own, ours_upscales, s.output));
+        let v = o.in_this_run(v).unwrap_or(own);
         // SAFETY: by contract.
         unsafe { block.takes(o.def.target, v) };
         if key == "object_detail_distance" {
@@ -1654,6 +1676,52 @@ mod tests {
         if std::env::var_os("LEONIDA_NATIVE_CONSOLE").is_none() {
             assert_eq!(of("resolution = 2560x1440\naspect_ratio = 21:9\n"), Some(((3440, 1440), None)));
             assert_eq!(of("resolution = 2560x1440\nsupersampling = 1.5\n"), Some(((3840, 2160), Some((2560, 1440)))));
+        }
+    }
+
+    /// The engine gets all of its settings again with every change of one.
+    #[test]
+    fn what_counts_from_the_next_start_on_stays_out_of_this_run() {
+        let waits = |o: &Opt| o.waits() && o.def.target.in_block() && o.def.env.is_none_or(|_| o.env.is_none());
+        let another = |o: &mut Opt| {
+            let now = o.value().or(o.own);
+            o.pick = o.def.choices.iter().position(|c| Some(c.value) != now);
+        };
+        // Nothing chosen at the start, and everything.
+        for chosen in [false, true] {
+            let mut bytes = vec![0u8; BLOCK_SIZE];
+            let b = Block(bytes.as_mut_ptr());
+            let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts(""), output: None, changed: Vec::new(), applied_lod: None };
+            if chosen {
+                s.opts.iter_mut().filter(|o| waits(o)).for_each(|o| o.pick = Some(o.def.choices.len() - 1));
+            }
+            // SAFETY: a block of this test's.
+            unsafe {
+                applying(&mut s, b).unwrap();
+                let began: Vec<_> = s.opts.iter().filter(|o| waits(o)).map(|o| (o.def.key, b.has(o.def.target))).collect();
+                assert!(began.iter().any(|(key, _)| *key == "shadow_long_shadows") && began.len() > 5, "{began:?}");
+                let size = made(&s);
+                assert!(size.is_some());
+                // The player chooses something else for all of them, and then one that counts at once.
+                s.opts.iter_mut().filter(|o| waits(o)).for_each(another);
+                another(opt(&mut s.opts, "shadow_soft_shadows"));
+                let soft = opt(&mut s.opts, "shadow_soft_shadows").value();
+                // (The title takes its own scale while it runs, and its field follows.)
+                another(opt(&mut s.opts, "scaling_mode"));
+                let scale = opt(&mut s.opts, "scaling_mode").value();
+                s.changed.push("shadow_soft_shadows");
+                // (Nobody else's doing, before the engine has it and after.)
+                assert_eq!(super::otherwise(&s, b), "");
+                assert!(changing(&mut s, b).starts_with("shadow_soft_shadows = "));
+                assert_eq!(applying(&mut s, b), None);
+                for &(key, was) in &began {
+                    assert_eq!(b.has(setting(key).target), was, "{key} came into the run, chosen at the start: {chosen}");
+                }
+                assert_eq!(b.has(setting("shadow_soft_shadows").target), soft);
+                assert_eq!(b.has(setting("scaling_mode").target), scale);
+                assert_eq!(made(&s), size, "the picture's size came into the run, chosen at the start: {chosen}");
+                assert_eq!(super::otherwise(&s, b), "");
+            }
         }
     }
 
