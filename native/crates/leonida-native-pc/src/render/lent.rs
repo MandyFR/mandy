@@ -222,7 +222,7 @@ impl Space {
     /// Whoever has this may have pages that lie nowhere for a moment: they are shown no more, and the card's memory is not behind them yet ([`Self::take_back`], then
     /// [`Self::hold`]). Meanwhile nobody else opens them by their address ([`Self::show`]): that would be for good, and a buffer that begins in the page before would
     /// have its end in another memory.
-    pub(crate) fn changes(&self) -> MutexGuard<'_, ()> {
+    pub(crate) fn lent_changes(&self) -> MutexGuard<'_, ()> {
         self.lent.between.lock().unwrap_or_else(|e| e.into_inner())
     }
 

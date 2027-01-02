@@ -274,7 +274,7 @@ fn serve(textures: &Textures, asked: &Receiver<(Shape, u64)>, limit: &dyn Fn() -
                 if !more {
                     break;
                 }
-                let Ok(one) = textures.make(shape) else {
+                let Ok(one) = textures.make(shape, false) else {
                     spares.shelf().forget(&shape);
                     break;
                 };
@@ -374,7 +374,7 @@ mod tests {
         assert!(all.spares.take(&lamp(256)).is_none() && all.spares.line().is_empty(), "nobody makes any");
         let (asks, asked) = sync_channel(WAITING);
         assert!(all.spares.asks.set(asks.clone()).is_ok());
-        let first = all.make(lamp(256)).expect("a texture");
+        let first = all.make(lamp(256), false).expect("a texture");
         all.spares.ask(&lamp(256), first.bytes);
         // (What was asked for is made, and then nobody asks any more.)
         let (told, all_asked) = sync_channel(WAITING);
