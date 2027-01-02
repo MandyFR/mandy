@@ -432,9 +432,9 @@ pub(super) fn is_done_with(since: Instant) -> bool {
 /// This memory of the card's is to stay there when there is not enough for everybody. Windows puts away what counts least, and what it put away lies
 /// in ordinary memory then, which the card reads fifty times slower, long after there is room again. By itself it holds textures that are drawn to
 /// above all the rest; what a frame cannot do without comes to them or above them (`above`), and the textures of the files are the first to go.
-pub(super) fn stays(device: &ID3D12Device, heap: &ID3D12Heap, above: bool) {
+pub(super) fn stays(device: &ID3D12Device, heap: &impl Interface, above: bool) {
     let how = if above { D3D12_RESIDENCY_PRIORITY_MAXIMUM } else { D3D12_RESIDENCY_PRIORITY_HIGH };
-    // SAFETY: a live heap; both lists live for the call. (If it fails the heap counts as others do.)
+    // SAFETY: a live heap, or something with memory of its own; both lists live for the call. (If it fails the heap counts as others do.)
     let _ = unsafe { device.cast::<ID3D12Device1>().and_then(|d| d.SetResidencyPriority(1, &heap.cast().ok(), &how)) };
 }
 

@@ -226,6 +226,7 @@ pub(super) fn prepare(device: &ID3D12Device, models: &[std::path::PathBuf]) -> R
     }
     rr::offered(rr::answer(rays, models.iter().any(|m| m.join(super::nvidia_files::RAYS).is_file())));
     let _ = NGX.set(ngx);
+    super::dlss_memory::begins(device);
     super::generate::offered(super::generate::Generator::Dlss, generates);
     Ok(path)
 }
@@ -627,6 +628,7 @@ fn feature(ngx: &Ngx, flags: u32, list: *mut c_void, render: [u32; 2], output: [
         return Err(format!("no parameters ({said:#x})"));
     }
     let map = Map(params);
+    super::dlss_memory::give(map);
     for (name, value) in [(c"CreationNodeMask", 1), (c"VisibilityNodeMask", 1), (c"Width", render[0]), (c"Height", render[1]), (c"OutWidth", output[0]), (c"OutHeight", output[1])] {
         map.u32(name, value);
     }
@@ -669,6 +671,23 @@ fn feature(ngx: &Ngx, flags: u32, list: *mut c_void, render: [u32; 2], output: [
     let (what, by_itself) = (if rays { "Ray Reconstruction" } else { "DLSS" }, if model == OURS { " (not chosen)" } else { "" });
     tracing::info!("{what}: made for {render:?} to {output:?}, model {}{by_itself}, number {}", letter(given), MADE.fetch_add(1, Relaxed) + 1);
     Ok(Feature { handle: handle as usize, params: params as usize, render, output, auto_exposure, model })
+}
+
+/// A feature of this model for a test, recorded and run; what lets go of it.
+#[cfg(test)]
+pub(super) fn tried(gpu: &super::testgpu::Gpu, model: u32, render: [u32; 2], output: [u32; 2]) -> impl FnOnce() {
+    let ngx = NGX.get().expect("the library");
+    ask_model(Some(model));
+    let mut made = None;
+    gpu.run(|list| made = Some(feature(ngx, HDR | DEPTH_INVERTED, list.as_raw(), render, output, true, false)));
+    let made = made.expect("run").expect("a feature");
+    move || {
+        // SAFETY: made by the library for us, and the card is through with the one list that had it.
+        unsafe {
+            (ngx.release)(made.handle as *mut c_void);
+            (ngx.destroy)(made.params as *mut Params);
+        }
+    }
 }
 
 /// A model for people.
@@ -1157,6 +1176,7 @@ mod tests {
             let mut table = Box::new([0; 17]);
             table[slot::SET_I32] = told_i32 as *const () as usize;
             table[slot::SET_U32] = told_u32 as *const () as usize;
+            table[slot::SET_POINTER] = told_nothing as *const () as usize;
             Box::new(Told { table, numbers: HashMap::new() })
         }
 
@@ -1177,6 +1197,8 @@ mod tests {
             self.number(name) as u32
         }
     }
+
+    unsafe extern "C" fn told_nothing(_: *mut Params, _: *const i8, _: *const c_void) {}
 
     unsafe extern "C" fn told_i32(told: *mut Params, name: *const i8, value: i32) {
         // SAFETY: a `Told` of the test's, and a text with an end.

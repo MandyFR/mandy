@@ -55,6 +55,8 @@ pub(crate) enum Kind {
     Tables,
     /// What our own programs read and write, for generated pictures too.
     Programs,
+    /// What DLSS works in ([`super::dlss_memory`]).
+    Upscaler,
     /// The window's buffers.
     Window,
     /// From here on without bytes of their own.
@@ -84,7 +86,7 @@ const BESIDE: [(Kind, &str); 10] = [
 ];
 
 /// Those made for the card.
-const FOR_THE_CARD: [(Kind, &str); 8] = [
+const FOR_THE_CARD: [(Kind, &str); 9] = [
     (Kind::Heaps, "heaps for buffers"),
     (Kind::Frames, "the frames' data"),
     (Kind::Files, "heaps for the textures of the game's files"),
@@ -92,6 +94,7 @@ const FOR_THE_CARD: [(Kind, &str); 8] = [
     (Kind::Rays, "structures for rays and what their builds work in"),
     (Kind::Tables, "tables of views and constants"),
     (Kind::Programs, "what our own programs read and write"),
+    (Kind::Upscaler, "what DLSS works in"),
     (Kind::Window, "the window's pictures"),
 ];
 

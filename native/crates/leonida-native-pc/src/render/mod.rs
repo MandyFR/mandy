@@ -55,6 +55,7 @@ pub mod desc;
 mod depth16;
 mod detile_fast;
 pub(crate) mod dlss;
+mod dlss_memory;
 mod dlssg;
 mod many;
 pub(crate) mod neural;

@@ -832,8 +832,9 @@ much and leaves the rest out: nobody knows it then. What did not take the mark i
 the end of the line, with how many: that is in the rest too.
 
 A second line, `on the card: …`, has the same of what is made *for* the card: heaps for buffers and what of them nobody has, the frames' data, heaps for the textures
-of the game's files, textures the engine makes, structures for rays, tables, what our own programs use, the window's pictures. The driver, the pipelines and an
-upscaler are in its rest. On an RTX 3090 such memory counts from when it is made, whether anything was in it or not; other cards were not seen. When there is more
+of the game's files, textures the engine makes, structures for rays, tables, what our own programs use, what DLSS works in, the window's pictures. The driver, the pipelines and other
+upscalers are in its rest. (DLSS, Ray Reconstruction and DLSS frame generation ask us for their memory, `dlss_memory.rs`: so it has a name, and it counts as much as what is drawn into, where Windows
+took it off a full card before the engine's pictures. `LEONIDA_NATIVE_DLSS_MEMORY=0`: the library makes its own, under the rest as before. Not seen in the game yet.) On an RTX 3090 such memory counts from when it is made, whether anything was in it or not; other cards were not seen. When there is more
 of it than Windows counts on the card at all, the line says how much is not there at the least. That it was moved out is not said: a driver may have put it beside
 the card in the first place. Then it is in the rest of the first line, which says up to how much of that may be ours. What Windows moved out itself it goes on
 counting as the card's: that is named by itself. An old picture that sleeps is put away (`Evict`): it is in neither number until it wakes.
@@ -2047,6 +2048,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_SOONER_STAGES=0` | the engine's own functions run, as they did, not ours with the same outcome (`engine/sooner.rs`, `leonida-sooner`): what waited for a piece of work is let go with its nodes given back to their pool together, not one by one |
 | `LEONIDA_NATIVE_RENDER_CLOSE_UP=0` | what is left in heaps of buffers that are nearly empty stays there, as before, and with it those heaps; `1`: it moves with any card that is short of memory, not only with one of at most 10 GiB (`space/close_up.rs`) |
 | `LEONIDA_NATIVE_FILES_HEAPS_HURRY=0` | on a card with at most 10 GiB that is all but full the heaps of the files' textures become empty and go at the pace of any card that is short of memory: looked for four times a second, three of a kind at a time (`files_card.rs`) |
+| `LEONIDA_NATIVE_DLSS_MEMORY=0` | NVIDIA's library makes the memory DLSS works in itself, as before: it counts less than what is drawn into, and the log has it under the rest (`dlss_memory.rs`) |
 | `LEONIDA_NATIVE_SOONER_MARKS=0` | the engine's own functions run, as they did, not ours with the same outcome (`engine/sooner.rs`, `leonida-sooner`): the marks of what is streamed and used are looked at before they are written, so that threads do not take the same memory from each other when nothing changes |
 | `LEONIDA_NATIVE_REFLEX_WITHIN=0` | the driver's Reflex sleep weighs the overlap from frame to frame alone, as before, not that of a frame's own submissions (`render/reflex.rs`) |
 | `LEONIDA_NATIVE_LOADS_SOONER=0` | the load waits for the loading screen's next picture again, as the engine has it (`leonida-sooner`, `loads.rs`) |

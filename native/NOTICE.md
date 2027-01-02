@@ -2118,3 +2118,5 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
   their names (request 159). The tests and what fits them to this engine are ours.
 - After [larpcity/larp](https://git.larpcity.xyz/larpcity/larp) (`f8f5a1e11`, by gamingwithhomie, GPL-3.0-or-later): that the files' textures leave a full card before the
   upscaler's own memory, which is the idea and the measurement of the Beer fork's author, and from which size of card on.
+- After Coroq (`presentation/upscale/ngx_memory.rs`, GPL-3.0-or-later), copyright (C) 2026 the Coroq contributors: that NVIDIA's library lets another make the memory DLSS works in, by which names, and that it
+  is worth the rank of what is drawn into (`render/dlss_memory.rs`). Written here, with our own books and tests.
