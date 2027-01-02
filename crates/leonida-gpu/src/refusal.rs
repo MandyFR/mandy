@@ -5,7 +5,7 @@
 //! went on, every submission dropped, in front of a black screen; and the launcher had one sentence for the code, that
 //! the card has no ray tracing, whatever it was that it had not.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Graphics::Dxgi::{
@@ -25,6 +25,23 @@ pub const EXIT: i32 = 78;
 static TITLE: AtomicBool = AtomicBool::new(false);
 /// Why there is no host device, in words for the player ([`no_device`]).
 static NO_DEVICE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Why Windows' own Direct3D 12 runtime was taken in place of the one beside the program ([`windows_own_runtime`]).
+static OWN_RUNTIME: OnceLock<&'static str> = OnceLock::new();
+
+/// Windows' own runtime is the one asked for, for `why`. Enhanced barriers missing then may come from that runtime or
+/// from the graphics driver: which one is not known here.
+pub fn windows_own_runtime(why: &'static str) {
+    let _ = OWN_RUNTIME.set(why);
+}
+
+/// How [`missing`]'s words begin when the game's runtime was not used ([`advice_for`] goes by it).
+const NO_RUNTIME: &str = "the game's own Direct3D 12 runtime was not used";
+
+/// What a player is told to do then.
+const RESTORE: &str = "First reinstall or repair the game so that D3D12\\D3D12Core.dll is beside leonida.exe, see that the \
+                       antivirus has not removed it, and take out LEONIDA_AGILITY=0 if it is set. If the game still \
+                       refuses to start, update the graphics driver.";
 
 /// The host device could not be made: the title's run ends here; what else asks for one is told that there is none
 /// (`crate::host::host`).
@@ -91,8 +108,16 @@ pub fn require_media() {
 
 /// What a card that gave no device lacks, by the error `code` and its `message`.
 fn missing(code: u32, message: &str) -> String {
+    missing_with(code, message, OWN_RUNTIME.get().copied())
+}
+
+/// [`missing`] with Windows' own runtime taken for `runtime`, if it was.
+fn missing_with(code: u32, message: &str, runtime: Option<&str>) -> String {
     const UNSUPPORTED: u32 = 0x887A_0004;
     if message.contains("enhanced barriers") {
+        if let Some(why) = runtime {
+            return format!("{NO_RUNTIME} ({why}), and no D3D12 enhanced barriers were found");
+        }
         return "its driver is too old for the game (no D3D12 enhanced barriers)".to_owned();
     }
     match code {
@@ -116,10 +141,15 @@ fn advice(cards: &[Option<Card>]) -> &'static str {
     if cards.iter().flatten().any(Card::is_bc_250) { BC_250 } else { UPDATE }
 }
 
+/// The advice that goes with `what`.
+fn advice_for(what: &str, cards: &[Option<Card>]) -> &'static str {
+    if what.starts_with(NO_RUNTIME) { RESTORE } else { advice(cards) }
+}
+
 /// Ends the run: `what` the card lacks (`it has no ...`).
 pub(crate) fn stop(what: &str) -> ! {
     let (names, radeons): (Vec<_>, Vec<_>) = cards().into_iter().unzip();
-    let line = line(what, advice(&radeons), &names);
+    let line = line(what, advice_for(what, &radeons), &names);
     tracing::error!("host device: {line}");
     leave(&line)
 }
@@ -193,6 +223,24 @@ mod tests {
         let said = *ends.unwrap_err().downcast::<String>().unwrap();
         assert!(said.contains("cannot run the game: its driver is too old") && said.contains("This PC: "), "{said}");
         NO_DEVICE.lock().unwrap().take();
+    }
+
+    #[test]
+    fn a_runtime_that_is_not_there_is_not_called_an_old_driver() {
+        let barriers = "the host device has no D3D12 enhanced barriers";
+        let why = "no D3D12\\D3D12Core.dll beside leonida.exe";
+        let what = missing_with(0x887A_0004, barriers, Some(why));
+        assert!(what.contains(why) && !what.contains("driver is too old"), "{what}");
+        // Nothing is said of Windows' runtime, which is not known to lack them; the file first, the driver after.
+        assert!(!what.contains("Windows"), "{what}");
+        assert_eq!(advice_for(&what, &[]), RESTORE);
+        assert!(RESTORE.find("repair") < RESTORE.find("update the graphics driver"), "{RESTORE}");
+        assert!(RESTORE.contains("update the graphics driver"), "{RESTORE}");
+        // Another lack is told as before, whatever runtime was taken.
+        let other = missing_with(0x887A_0004, "", Some(why));
+        assert!(other.contains("feature level 12_0"), "{other}");
+        assert_eq!(advice_for(&other, &[]), UPDATE);
+        assert!(missing_with(0x887A_0004, barriers, None).contains("driver is too old"));
     }
 
     #[test]
