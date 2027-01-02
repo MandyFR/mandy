@@ -870,6 +870,7 @@
   "setting.frame_pacer.choice.on": "Вкл",
   "setting.frame_pacer.hint": "Показывает кадры через равные промежутки ниже лимита: меньше рывков, чуть меньше кадров в секунду. На паузе при генерации кадров",
   "setting.frame_pacer.label": "Равные интервалы между кадрами",
+  "setting.frame_rate.choice.20": "20",
   "setting.frame_rate.choice.30": "30",
   "setting.frame_rate.choice.40": "40",
   "setting.frame_rate.choice.60": "60",

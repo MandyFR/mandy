@@ -900,7 +900,7 @@ pub const SETTINGS: &[Setting] = &[
         // every apply.
         target: field(0x660, Kind::U32),
         // (Unlimited: 1 ms to the title; the layer's frame clock paces by 240 at most, `leonida_gpu::frame::MAX_CAP`.)
-        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0), c("unlimited", 1000.0)],
+        choices: &[c("20", 20.0), c("30", 30.0), c("40", 40.0), c("60", 60.0), c("unlimited", 1000.0)],
         when: When::Now,
         env: Some("LEONIDA_FRAME_RATE"),
     },

@@ -381,7 +381,7 @@
   dimmed={current.dimmed}
   wide={row.control === 'text' || row.control === 'path'}
 >
-  {#if row.control === 'segmented'}
+  {#if row.control === 'segmented' && choices.length <= 8}
     <Segmented {label} options={choices} value={text} onchange={(value) => commit(value)} />
   {:else if row.control === 'stepper'}
     <Stepper
@@ -391,7 +391,8 @@
       fromAuto={stepFromAuto(choices, definition)}
       onchange={(value) => commit(value)}
     />
-  {:else if row.control === 'select'}
+  {:else if row.control === 'select' || row.control === 'segmented'}
+    <!-- (A segmented row with more choices than one line holds, such as the native engine's frame-rate caps, is a list.) -->
     <Select {label} options={choices} value={text} onchange={(value) => commit(value)} />
   {:else if row.control === 'switch'}
     <Switch {label} {checked} onchange={(value) => commit(value)} />

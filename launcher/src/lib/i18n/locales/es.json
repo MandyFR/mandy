@@ -862,6 +862,7 @@
   "setting.frame_pacer.choice.on": "Activado",
   "setting.frame_pacer.hint": "Muestra los fotogramas a intervalos regulares por debajo del límite: menos tirones, algún fotograma menos por segundo. En pausa con la generación de fotogramas",
   "setting.frame_pacer.label": "Fotogramas a intervalos regulares",
+  "setting.frame_rate.choice.20": "20",
   "setting.frame_rate.choice.30": "30",
   "setting.frame_rate.choice.40": "40",
   "setting.frame_rate.choice.60": "60",

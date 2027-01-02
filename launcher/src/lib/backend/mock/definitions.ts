@@ -51,7 +51,7 @@ export const definitions: Definition[] = [
     '1280x720',
   ]),
   def('hdr', SWITCH, { by: 'off' }),
-  def('frame_rate', ['30', '40', '60', 'unlimited']),
+  def('frame_rate', ['20', '30', '40', '60', 'unlimited']),
   def('frame_pacer', SWITCH, { by: 'on', notNative: true }),
   def('upscaler', ['off', 'dlss', 'fsr', 'dittosr', 'xess'], { by: CARDS_OWN }),
   def('upscaler_mode', ['native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'], {
