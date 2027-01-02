@@ -55,8 +55,9 @@ const DRY: usize = 3;
 const ANOTHER_DAY: u64 = 7;
 /// Failed attempts for one list after which the game starts without it.
 const TRIES: usize = 2;
-/// The word of a list that is noted as made, and of which it was looked once whether it is there, with the card: the note is of a driver, and a PC may have two
-/// cards of it ([`Steps::mostly_gone`]). Where most is missing, or it is not sure, it is gone over again, once.
+/// The word of a list that is known to be there, with the card: noted behind its `done`, for a PC may have two cards of one driver, and `done` names none. Where
+/// it is not (an older version made it, or another card is there), it is looked whether the files are ([`Steps::mostly_gone`]). If most are missing, or it is not sure,
+/// it is gone over again, and has the word then.
 const LOOKED: &str = "looked";
 
 /// What a start does with the list `id` given the note's text.
@@ -692,10 +693,9 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
     if is_gone {
         // From here on it counts as never made: with the first few that are there again, a start behind this one would take it for made, and never make the rest.
         let held = notes_held();
-        // (What was looked at is looked at no more: if it cannot be helped, no other start is to try it. Another card's are there as they were.)
-        let own = own.as_deref();
-        let looked = looked.iter().copied().filter(|line| Some(*line) != own).chain(own.filter(|_| are_missing.is_some()));
-        let left = without(&std::fs::read_to_string(&path).unwrap_or_default(), &id) + &looked.map(|line| format!("{line}\n")).collect::<String>();
+        // (Another card's are there as they were.)
+        let others = looked.iter().filter(|line| Some(**line) != own.as_deref()).map(|line| format!("{line}\n"));
+        let left = without(&std::fs::read_to_string(&path).unwrap_or_default(), &id) + &others.collect::<String>();
         if let Err(e) = crate::warm::replace_whole(&path, &left) {
             say!("{MARK} could not be written again ({e}): if this start is cut off, the next one does not go on.");
         }
@@ -721,6 +721,11 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
         _ => note_end(&path, &id, (free, today), made),
     }
     if whole {
+        // (Not before: cut off, it is not there.)
+        let noted = std::fs::read_to_string(&path).unwrap_or_default();
+        if let Some(own) = own.filter(|own| blobs && !noted.lines().any(|line| line == own)) {
+            note(&path, &own);
+        }
         steps.after(&pipelines);
     }
     // Leonida (this base): once it reached its plan, unless it was stopped, this precompile went over the book and the
@@ -3005,7 +3010,7 @@ mod tests {
     fn table(game: &Path, list: &Path) -> String {
         use End::*;
         let ends = [Well, NoneForTheSuspect, NoGain, NoMemory, WentOn, CardLost, NotKept, NoPlan, DriveFull, Stopped];
-        // (Made before or not, what was made still there, met another, one crashed once.)
+        // (Made before or not, what was made still there, met another, one crashed once. Another card's: made for that one; some are there for this one, or none.)
         let states = [
             ("new", false, false, false, false),
             ("new, one crashed", false, false, false, true),
@@ -3013,18 +3018,22 @@ mod tests {
             ("crashed", true, true, false, true),
             ("met and crashed", true, true, true, true),
             ("gone", true, false, false, true),
+            ("another card's, some there", true, true, false, true),
+            ("another card's", true, false, true, false),
         ];
         let path = note_path(game).unwrap();
         let pipelines = path.parent().unwrap().to_path_buf();
         std::fs::create_dir_all(&pipelines).unwrap();
         let id = format!("{}-{IDENTITY}-N1", list_id(list).unwrap());
         let read = || std::fs::read_to_string(&path).unwrap_or_default();
-        let row = |(_, made, there, met, crashed): (&str, bool, bool, bool, bool), row: [End; 3]| -> Result<(), String> {
+        let row = |(name, made, there, met, crashed): (&str, bool, bool, bool, bool), row: [End; 3]| -> Result<(), String> {
+            let another = name.starts_with("another card");
             for file in [MARK, BOOK, LEARNED, "warm-done.txt", "kept", leonida_hle::known_pipelines::BAD_FILE] {
                 let _ = std::fs::remove_file(pipelines.join(file));
             }
             if made {
-                std::fs::write(&path, format!("started {id}\ndone {id}\nseen {id} 0 0\n")).unwrap();
+                let looked = if another { format!("looked {id} another\n") } else { String::new() };
+                std::fs::write(&path, format!("started {id}\ndone {id}\n{looked}seen {id} 0 0\n")).unwrap();
             }
             if there {
                 std::fs::write(pipelines.join("kept"), "").unwrap();
@@ -3040,10 +3049,13 @@ mod tests {
                 ensure_with(game, list, &mut attempt);
                 (attempt.began, attempt.presented)
             };
-            let (mut began, mut is_made, mut says) = (String::new(), made && there, None::<bool>);
+            let (mut began, mut is_made, mut says) = (String::new(), made && there && !another, None::<bool>);
+            // (Counted here, for the code is not to be asked whether it gave up rightly.)
+            let mut failures = 0;
             for nth in 0..10 {
                 let end = row[began.matches('m').count().min(2)];
                 let (begins, presented) = start(end, 0);
+                failures += usize::from(begins && matches!(end, CardLost | NotKept | NoPlan));
                 if says.is_some_and(|says| says != begins) {
                     return Err(format!("start {nth} does not do what was said, {began}"));
                 }
@@ -3070,7 +3082,7 @@ mod tests {
                     // (Nothing changes before the next one.)
                     _ if !begins => Some(false),
                     "started" => Some(true),
-                    "done" => None,
+                    "done" | "looked" => None,
                     word => Some(goes_on(failed_said("", word, &lines.join("
 "), &id))),
                 };
@@ -3081,6 +3093,9 @@ mod tests {
             // A week later all goes well.
             let later: String = (0..3).map(|_| if start(Well, 7).0 { 'm' } else { '-' }).collect();
             let given_up = due(&read(), &id) == Due::GaveUp;
+            if given_up && failures < 2 {
+                return Err(format!("given up behind {failures} failures, {began}"));
+            }
             if !given_up && (due(&read(), &id) != Due::Done || suspects_due(&pipelines, IDENTITY).is_some()) {
                 return Err(format!("something is left for good, {began} and then {later}"));
             }

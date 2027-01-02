@@ -18,7 +18,8 @@ const CARD: &str = "LEONIDA_TEST_FALSE_CARD";
 /// latter twice), `lose-kept-always`; `gone:<n>`: the card is gone for good once so many are made; `dry`: no memory again and again, behind one that was made;
 /// `low:<n>`: once so many are made there is memory for one process alone; `spent:<n>`: and for none at all; `hangs`; `takes-long`: nothing, but the time in which one has to be finished is short.
 /// Of a whole first start (`first-start`, [`FirstStart`]) besides: `meets:<n>`: the game met so many more before it; `free:<GiB>` as it begins (8 otherwise), on `day:<n>` (0 otherwise); `card:<name>`: another card, with the same driver; `gone-before`: its compiled pipelines are not there any more; `left-by-2.2.7:<n>`: only so many are, all are marked and the list is noted as
-/// made, as that version left one begun again and stopped; `lost-by-2.2.7:<n>`: only so many are, and no more are marked, as it left one the card was lost over.
+/// made, as that version left one begun again and stopped; `lost-by-2.2.7:<n>`: only so many are, and no more are marked, as it left one the card was lost over;
+/// `only:<n>`: somebody deleted all but so many.
 const GOES_WRONG: &str = "LEONIDA_TEST_FALSE_CARD_WRONG";
 const THESE: &str = "LEONIDA_TEST_FALSE_CARD_THESE";
 const STORE: &str = "LEONIDA_TEST_FALSE_CARD_STORE";
@@ -327,14 +328,15 @@ fn starts(name: &str, count: usize, each: &[(&str, &str)]) -> Vec<Came> {
         if said_in(wrong, "gone-before").is_some() {
             std::fs::remove_file(kept_by(&at, None)).unwrap();
         }
-        for (what, cut_too) in [("left-by-2.2.7", &["kept"][..]), ("lost-by-2.2.7", &["kept", "pipelines/warm-done.txt"])] {
+        for (what, cut_too) in [("left-by-2.2.7", &["kept"][..]), ("lost-by-2.2.7", &["kept", "pipelines/warm-done.txt"]), ("only", &["kept"])] {
             let Some(left) = said_in(wrong, what) else { continue };
-            if what.starts_with("left") {
-                // (It was begun again behind its `done`, and cut off.)
+            if what.ends_with("2.2.7") {
+                // (That version knows no `looked`. The one that is left was begun again behind its `done`, and cut off.)
                 let note = at.join("pipelines/recipes-done.txt");
-                let text = std::fs::read_to_string(&note).unwrap();
+                let text: String = std::fs::read_to_string(&note).unwrap().lines().filter(|line| !line.starts_with("looked ")).map(|line| format!("{line}\n")).collect();
                 let done = text.lines().find_map(|line| line.strip_prefix("done ")).unwrap();
-                std::fs::write(&note, format!("{text}started {done}\n")).unwrap();
+                let begun = if what.starts_with("left") { format!("started {done}\n") } else { String::new() };
+                std::fs::write(&note, text.clone() + &begun).unwrap();
             }
             for file in cut_too.iter().map(|file| at.join(file)) {
                 let text = std::fs::read_to_string(&file).unwrap();
@@ -514,14 +516,21 @@ const FIRST_STARTS: &[Scene] = &[
     ("two-cards", ALL, &[("", ""), ("card:b,stop:57", ""), ("", ""), ("", ""), ("card:b", ""), ("card:b", ""), ("", "")], |c| {
         began(c) == "mmm-m--" && (ALL / 2..ALL).contains(&c[1].kept) && [2, 4].iter().all(|&n| is_all(&c[n], ALL))
     }),
+    // Stopped twice, with a whole one for the first card between: it goes on all the same, until all of the second's is there. (The second time in the last step:
+    // that is where what the marks of the other card hide is made.)
+    ("two-cards-the-second-stopped-twice", ALL, &[("", ""), ("card:b,stop:5", ""), ("", ""), ("card:b,stop-kept:5", ""), ("", ""), ("card:b", ""), ("card:b", ""), ("", "")], |c| {
+        began(c) == "mmmmmm--" && c[3].kept < ALL && [2, 4, 5].iter().all(|&n| is_all(&c[n], ALL))
+    }),
+    // And where nothing goes wrong, each is made once.
+    ("two-cards-and-all-well", ALL, &[("", ""), ("", ""), ("card:b", ""), ("card:b", ""), ("", ""), ("card:b", "")], |c| began(c) == "m-m---" && is_all(&c[2], ALL)),
     // That is asked once. Where it does not help (here most are deleted again), no start behind it makes all of it anew.
-    ("most-of-it-gone-again-and-again", ALL, &[("", ""), ("left-by-2.2.7:60", ""), ("left-by-2.2.7:60", ""), ("left-by-2.2.7:60", "")], |c| began(c) == "mm--"),
+    ("most-of-it-gone-again-and-again", ALL, &[("", ""), ("left-by-2.2.7:60", ""), ("only:60", ""), ("only:60", "")], |c| began(c) == "mm--"),
 ];
 
 /// What a start says of the next one is what that one does, where nothing changed between them (`words`: of each start).
 fn keeps_its_word(came: &[Came], words: &[String]) -> bool {
     came.iter().zip(&came[1..]).zip(&words[1..]).all(|((one, next), words)| {
-        let changed = ["meets", "card", "gone-before", "free", "day", "left-by-2.2.7", "lost-by-2.2.7"].iter().any(|what| said_in(words, what).is_some());
+        let changed = ["meets", "card", "gone-before", "free", "day", "left-by-2.2.7", "lost-by-2.2.7", "only"].iter().any(|what| said_in(words, what).is_some());
         let goes_on = ["tries again.", "goes on from there.", "the next start goes on."].iter().any(|then| one.said.ends_with(then));
         let rests = ["for now", "the game starts without it", "nothing to make"].iter().any(|then| one.said.contains(then));
         changed || (!goes_on || !next.why.is_empty()) && (!rests || next.why.is_empty())
