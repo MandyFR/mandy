@@ -6,10 +6,12 @@
 //! was queued, taken, begun and done, how long its thread stood before it began, until the engine's workers had the lists of what is seen in the job's view,
 //! and what was noted inside it: slow settings of programs (the driver may compile one anew there), waits of ours ([`crate::render::slow`]), memory asked of Windows.
 //!
-//! **Whose round.** A round goes from one end of a frame to the next, cut where the renderer is through with the frame and the engine is about to have it shown.
-//! (What the engine does there behind that, it waits for the card too, is in the next round.) So a picture is shown right behind the end of its round, and that one
-//! is the newest there is. Each belongs to one picture, long or not ([`next`]): a late one explains one long frame and not the one behind it as well. And what a
-//! round has a name for in every frame is in the usual time of a frame already: only what is above that explains anything ([`told`]).
+//! **Whose round.** A round goes from one end of a frame to the next, cut where the renderer is through with the frame and the engine is about to have it
+//! shown. (What the engine does there behind that, it waits for the card too, is in the next round.) The thread that feeds the queues shows the picture, as
+//! a rule right behind the end of its round, which is the newest then. (Where that thread stands for longer than a frame the next round is over by then,
+//! and is told of in its place: the line explains too little there, never too much.) Each belongs to one picture, long or not ([`next`]): a late one
+//! explains one long frame and not the one behind it as well. And what a round has a name for in every frame is in the usual time of a frame already: only
+//! what is above that explains anything ([`told`]).
 //!
 //! That runs in every game, so it has to cost next to nothing: the borders are read off the processor's clock, a thread writes what it has to say of a job
 //! once, as that is done, and only what the render thread waited for longest is read. Waits below [`SHORT`] are not noted here. A frame sets thousands of
@@ -144,9 +146,9 @@ struct Noted {
 }
 
 impl Noted {
-    /// Those that were slow for sure. (In tests all.)
+    /// Those that were slow for sure.
     fn slow_sets(&self) -> (u64, u64, u32) {
-        if self.sets.1 > ONE_STEP || cfg!(test) { self.sets } else { (0, 0, 0) }
+        if self.sets.1 > ONE_STEP { self.sets } else { (0, 0, 0) }
     }
 
     /// All of it, in ticks.
@@ -304,9 +306,11 @@ struct Round {
     slept: u64,
     handing: u64,
     late: Option<Late>,
-    /// How long it was on a processor; in phases of its own, the longest of them with their numbers, what was noted in them, and in the end of the frame.
+    /// How long it was on a processor; in phases of its own, and on a processor in those, the longest of them with their numbers, what was noted in them, and in
+    /// the end of the frame.
     ran: u64,
     own: u64,
+    own_ran: u64,
     longest: [(u64, u32); 3],
     noted: Noted,
     end: u64,
@@ -317,16 +321,19 @@ impl Round {
         self.ended.saturating_sub(self.began)
     }
 
-    /// How much of it has a name: what held up the job it slept for longest, or its own phases, which the line names.
+    /// How much of it has a name: what held up the job it slept for longest, or its own phases, which the line names, as far as it was at work there or noted
+    /// what it waited for. (Where it stood in them for something nobody notes, nobody knows why.)
     fn named(&self, per_ms: f64) -> u64 {
-        self.late.map_or(0, |l| l.named(per_ms)).max(self.own)
+        let own = self.own.min(self.own_ran + self.noted.all(per_ms));
+        self.late.map_or(0, |l| l.named(per_ms)).max(own)
     }
 
-    /// It was in phase `kind` of its own for so long, and noted that meanwhile.
-    fn was_in(&mut self, took: u64, kind: u32, noted: &Noted) {
+    /// It was in phase `kind` of its own for so long, was on a processor for so much of it, and noted that meanwhile.
+    fn was_in(&mut self, took: u64, ran: u64, kind: u32, noted: &Noted) {
         // (What it did meanwhile was no handing over.)
         self.back = 0;
         self.own += took;
+        self.own_ran += ran;
         let mut one = (took, kind);
         for place in &mut self.longest {
             if one.0 > place.0 {
@@ -343,25 +350,30 @@ impl Round {
         }
     }
 
-    /// `usual`: how long after the first was queued the jobs are done as a rule. `slow`: the processor's slow cores, a bit each.
-    fn say(&self, per_ms: f64, usual: u64, slow: u64, name: impl Fn(usize) -> String) -> String {
+    /// `usual`: how long after the first was queued the jobs are done as a rule. `slow`: the processor's slow cores, a bit each. `waits`: its two
+    /// waits are measured.
+    fn say(&self, per_ms: f64, usual: u64, slow: u64, waits: bool, name: impl Fn(usize) -> String) -> String {
         let ms = |ticks: u64| ticks as f64 / per_ms;
         let at = |moment: u64| ms(moment.saturating_sub(self.first));
         let known = self.slept + self.handing + self.own + self.main + self.listed;
         let mut line = format!(
-            "the render thread's round took {:.1} ms, {:.1} of it at work: {:.1} asleep for {} jobs, {:.1} handing their lists over, {:.1} in phases of its own",
+            "the render thread's round took {:.1} ms, {:.1} of it at work: {:.1} asleep for {} jobs, {:.1} handing their lists over, {:.1} in phases of its own, {:.1} of that at work",
             ms(self.took()),
             ms(self.ran),
             ms(self.slept),
             self.jobs,
             ms(self.handing),
-            ms(self.own)
+            ms(self.own),
+            ms(self.own_ran)
         );
         if self.own > 0 {
             let longest: Vec<_> = self.longest.iter().filter(|(time, _)| *time > 0).map(|&(time, kind)| format!("{} {:.1}", name(kind as usize), ms(time))).collect();
             let _ = write!(line, " ({}; the frame's end {:.1} of all)", longest.join(", "), ms(self.end));
         }
-        let _ = write!(line, ", {:.1} waiting for the main thread, {:.1} for its list, {:.1} elsewhere", ms(self.main), ms(self.listed), ms(self.took().saturating_sub(known)));
+        if waits {
+            let _ = write!(line, ", {:.1} waiting for the main thread, {:.1} for its list", ms(self.main), ms(self.listed));
+        }
+        let _ = write!(line, ", {:.1} {}", ms(self.took().saturating_sub(known)), if waits { "elsewhere" } else { "elsewhere or waiting for the main thread and its list" });
         self.noted.say(&mut line);
         if let Some(Late { kind, queued, slept, job, .. }) = self.late {
             let _ = write!(line, "; it slept longest for {}, {:.1} ms: queued at {:.1}, taken at {:.1} by thread {}", name(kind as usize), ms(slept), at(queued), at(job.taken), job.thread);
@@ -388,8 +400,8 @@ impl Round {
 /// The render thread's own: the round under way, and when each of its jobs was queued, and its kind.
 struct Way {
     round: Round,
-    /// The phase of its own it is in: since when, and which.
-    own: Option<(u64, u32)>,
+    /// The phase of its own it is in: since when, what it had been on a processor for by then, and which.
+    own: Option<(u64, u64, u32)>,
     queued: [(u64, u32); JOBS],
 }
 
@@ -466,8 +478,9 @@ impl Engines {
 
 struct Books {
     on: AtomicBool,
-    /// Programs are timed as well: there is a clock for it.
+    /// Programs are timed as well: there is a clock for it. And so are the render thread's waits for the main thread and for its list.
     sets: AtomicBool,
+    waits: AtomicBool,
     engines: OnceLock<Engines>,
     done: [Place; JOBS],
     /// When the last job was done, and how many rounds have begun.
@@ -492,6 +505,7 @@ const NO_ROUND: Round = Round {
     late: None,
     ran: 0,
     own: 0,
+    own_ran: 0,
     longest: [(0, 0); 3],
     noted: Mine::NEW.noted,
     end: 0,
@@ -502,6 +516,7 @@ impl Books {
         Books {
             on: AtomicBool::new(false),
             sets: AtomicBool::new(false),
+            waits: AtomicBool::new(false),
             engines: OnceLock::new(),
             done: [const { Place(Mutex::new(NO_DONE)) }; JOBS],
             last: Alone(AtomicU64::new(0)),
@@ -577,13 +592,13 @@ impl Books {
             return f();
         }
         mine.borrow_mut().begins();
-        way.borrow_mut().own = Some((tick(), kind));
+        way.borrow_mut().own = Some((tick(), cycles(), kind));
         let answer = f();
-        let now = tick();
+        let (now, ran) = (tick(), cycles());
         let (way, mine) = (&mut *way.borrow_mut(), &mut *mine.borrow_mut());
         mine.open = false;
-        if let Some((from, kind)) = way.own.take() {
-            way.round.was_in(now.saturating_sub(from), kind, &mine.noted);
+        if let Some((from, had, kind)) = way.own.take() {
+            way.round.was_in(now.saturating_sub(from), ran.saturating_sub(had), kind, &mine.noted);
         }
         answer
     }
@@ -596,11 +611,11 @@ impl Books {
         let way = &mut *way.borrow_mut();
         way.round.end += now.saturating_sub(from);
         // (The phase the end is in goes on behind it: each of the two rounds has its part.)
-        if let Some((from, kind)) = way.own {
+        if let Some((from, had, kind)) = way.own {
             let mine = &mut *mine.borrow_mut();
-            way.round.was_in(now.saturating_sub(from), kind, &mine.noted);
+            way.round.was_in(now.saturating_sub(from), ran.saturating_sub(had), kind, &mine.noted);
             mine.begins();
-            way.own = Some((now, kind));
+            way.own = Some((now, ran, kind));
         }
         let round = &mut way.round;
         if round.began != 0 {
@@ -701,8 +716,9 @@ pub(super) fn wanted() -> bool {
 
 /// The render thread's two waits go through ours ([`list`], [`main`]), or why not: then those times are `elsewhere`.
 pub(super) fn hooked(both: Result<(), String>) {
-    if let Err(why) = both {
-        tracing::warn!("long frames: how long the render thread waits for the main thread and for its list is not said: {why}");
+    match both {
+        Ok(()) => BOOKS.waits.store(true, Relaxed),
+        Err(why) => tracing::warn!("long frames: how long the render thread waits for the main thread and for its list is not said: {why}"),
     }
 }
 
@@ -802,8 +818,7 @@ pub(crate) fn sets<T>(f: impl FnOnce() -> T) -> T {
     let began = steps();
     let answer = f();
     let took = 100 * steps().saturating_sub(began);
-    // (In tests each one counts.)
-    if took != 0 || cfg!(test) {
+    if took != 0 {
         MINE.with(|mine| mine.borrow_mut().set(took));
     }
     answer
@@ -827,7 +842,7 @@ pub(crate) fn told(number: Option<u64>) -> (Duration, Option<String>) {
     let Some((round, named, usual)) = found else {
         return (Duration::ZERO, Some("no round of the render thread's ended for this picture".into()));
     };
-    (Duration::from_secs_f64(named as f64 / per_ms / 1000.0), Some(round.say(per_ms, usual, crate::render::slow_cores(), super::order::name)))
+    (Duration::from_secs_f64(named as f64 / per_ms / 1000.0), Some(round.say(per_ms, usual, crate::render::slow_cores(), books().waits.load(Relaxed), super::order::name)))
 }
 
 #[cfg(test)]

@@ -2957,7 +2957,7 @@ pub(crate) mod tests {
         assert!(never.wait(Duration::from_secs(20)).is_none());
     }
 
-    /// The driver may compile a program anew as it is set, or another thread has it do so: a long frame's line counts both. (In tests each time.)
+    /// The driver may compile a program anew as it is set, or another thread has it do so: a long frame's line counts both.
     #[test]
     fn a_long_frame_hears_of_programs_that_are_slow_to_set() {
         let (Some(device), Some(pack)) = (device(), small_pack("slow to set")) else { return };

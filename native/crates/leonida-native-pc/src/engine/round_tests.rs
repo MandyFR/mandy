@@ -10,11 +10,23 @@ thread_local! {
     pub(super) static HERE: std::cell::Cell<Option<&'static Books>> = const { std::cell::Cell::new(None) };
 }
 
+/// Waits until the rate of the processor's clock is the one that is kept: until then it is a guess, and another from one call to the next.
+fn rate_is_known() {
+    static KNOWN: std::sync::Once = std::sync::Once::new();
+    KNOWN.call_once(|| {
+        per_ms();
+        sleep(ms(1010));
+        per_ms();
+    });
+}
+
 /// Books for a test. (They stay, as everybody's do.)
 fn new_books() -> &'static Books {
+    rate_is_known();
     let books: &'static Books = Box::leak(Box::new(Books::new()));
     books.on.store(true, Relaxed);
     books.sets.store(true, Relaxed);
+    books.waits.store(true, Relaxed);
     books
 }
 
@@ -52,7 +64,7 @@ pub(crate) fn job_here(i: usize) -> Option<[f64; 2]> {
 /// A round of `took` ms is over, of which the render thread was `own` ms in phase 62.
 pub(crate) fn made_up(took: u64, own: u64) {
     let [took, own] = [took, own].map(|ms| (ms as f64 * per_ms()) as u64);
-    let round = Round { began: 1, ended: 1 + took, own, longest: [(own, 62), (0, 0), (0, 0)], ..NO_ROUND };
+    let round = Round { began: 1, ended: 1 + took, own, own_ran: own, longest: [(own, 62), (0, 0), (0, 0)], ..NO_ROUND };
     books().rounds().add(&round, round.named(per_ms()));
 }
 
@@ -127,8 +139,7 @@ fn ms(n: u64) -> Duration {
 
 /// In milliseconds, by this PC's clock.
 fn of(ticks: u64) -> f64 {
-    per_ms();
-    sleep(ms(2));
+    rate_is_known();
     ticks as f64 / per_ms()
 }
 
@@ -152,12 +163,15 @@ fn a_round_has_the_job_it_slept_for_longest_and_what_held_that_up() {
     books.waits(&way, |round| &mut round.listed, || sleep(ms(2)));
     books.own(&way, &own, 62, || sleep(ms(2)));
     (0..3).for_each(|i| books.queues(&way, game.job(i), [7, 1, 11][i], i as u32));
-    let (done, is_done) = mpsc::channel();
+    // (The other two are done before anybody sleeps for them: on a busy PC a thread may take longer to come than the second one is meant to.)
+    let ((done, is_done), (sleeps, goes_to_sleep)) = (mpsc::channel(), mpsc::channel());
     std::thread::scope(|s| {
         s.spawn(|| {
+            let goes_to_sleep = goes_to_sleep;
             let mine = mine();
             game.does(&mine, 0, Duration::ZERO, || ());
             done.send(0).unwrap();
+            goes_to_sleep.recv().unwrap();
             // It stands for 20 ms, and then a program is slow to set, and it waits twice, the second time around something asked of Windows.
             game.does(&mine, 1, ms(20), || {
                 let mut mine = mine.borrow_mut();
@@ -172,9 +186,15 @@ fn a_round_has_the_job_it_slept_for_longest_and_what_held_that_up() {
             game.does(&mine, 2, Duration::ZERO, || ());
             done.send(2).unwrap();
         });
-        for i in 0..3 {
-            books.sleeps(&way, game.event(i), || assert_eq!(is_done.recv().unwrap(), i));
-        }
+        let is_done = |i: usize| assert_eq!(is_done.recv().unwrap(), i);
+        is_done(0);
+        books.sleeps(&way, game.event(0), || ());
+        books.sleeps(&way, game.event(1), || {
+            sleeps.send(()).unwrap();
+            is_done(1);
+        });
+        is_done(2);
+        books.sleeps(&way, game.event(2), || ());
     });
     frame_ends(books, &way, &own, || sleep(ms(4)), || sleep(ms(3)));
 
@@ -199,6 +219,7 @@ fn a_round_has_the_job_it_slept_for_longest_and_what_held_that_up() {
     // (Which of its own phases was the longest the PC decides.)
     let [one, other, none] = round.longest;
     assert!([[62, 64], [64, 62]].contains(&[one.1, other.1]) && one.0 >= other.0 && one.0 + other.0 == round.own && none == (0, 0), "{round:?}");
+    assert!(round.own_ran > 0 && round.own_ran <= round.ran && of(round.own_ran) < of(round.own) - 3.0, "it slept in its own phases: {round:?}");
     assert!(round.ran > 0 && of(round.ran) < 25.0, "it slept nearly all the time, and what it worked before is not the round's: {round:?}");
     assert!(round.done >= late.job.done - round.first && usual == round.done, "{round:?}");
     assert!(round.took() >= round.slept + round.own + round.main + round.listed, "{round:?}");
@@ -287,11 +308,12 @@ fn a_phase_inside_another_is_a_part_of_it_and_another_threads_is_none() {
     assert_eq!((round.noted.kinds[1], round.noted.kinds[ASKED], round.noted.asked.map(|a| a.what)), ((2 * MS, 1), (3 * MS, 1), Some("Evict")));
     books.own(&way, &mine, 64, || asks(&mut mine.borrow_mut(), "MakeResident", "a test", 1, 10 * MS, 11 * MS));
     let round = way.borrow().round;
-    assert_eq!((round.longest.map(|l| l.1), round.noted.kinds[ASKED], round.noted.asked.map(|a| a.what)), ([62, 64, 0], (4 * MS, 2), Some("Evict")));
-    // With nothing it slept for, those are what has a name.
-    assert_eq!((round.named(1.0), round.longest[0].0 + round.longest[1].0), (round.own, round.own));
+    // (Which of the two took longer the PC decides.)
+    assert!([[62, 64, 0], [64, 62, 0]].contains(&round.longest.map(|l| l.1)) && round.longest[0].0 >= round.longest[1].0, "{round:?}");
+    assert_eq!((round.noted.kinds[ASKED], round.noted.asked.map(|a| a.what)), ((4 * MS, 2), Some("Evict")));
+    assert_eq!(round.longest[0].0 + round.longest[1].0, round.own);
     // Of more than three the longest stay, the longest first.
-    way.borrow_mut().round.longest = [(u64::MAX, 1), (ms(1).as_nanos() as u64, 2), (1, 3)];
+    way.borrow_mut().round.longest = [(u64::MAX, 1), (u64::MAX - 1, 2), (1, 3)];
     books.own(&way, &mine, 7, || ());
     assert_eq!(way.borrow().round.longest.map(|l| l.1), [1, 2, 7]);
     way.borrow_mut().round.longest = [(u64::MAX, 1), (u64::MAX, 2), (u64::MAX, 3)];
@@ -372,8 +394,7 @@ fn a_round_goes_from_one_end_of_a_frame_to_the_next() {
 /// A PC that slept while the game was open: one of the two clocks went on.
 #[test]
 fn the_rate_of_the_clock_is_kept() {
-    per_ms();
-    sleep(ms(1010));
+    rate_is_known();
     let rate = per_ms();
     assert!(rate > 1e5 && [(); 3].iter().all(|()| {
         sleep(ms(5));
@@ -397,13 +418,32 @@ fn what_has_a_name_is_no_more_than_what_it_slept() {
 /// No job was late: the thread worked itself, and the line names with what.
 #[test]
 fn what_it_does_itself_has_a_name() {
-    let mut r = Round { began: 1_000, ended: 41_000, ran: 30_000, own: 31_000, longest: [(30_000, 62), (1_000, 64), (0, 0)], slept: 4_000, jobs: 60, ..NO_ROUND };
-    assert_eq!(r.named(1000.0), 31_000);
-    let line = r.say(1000.0, 0, 0, |kind| format!("phase {kind}"));
-    assert!(line.contains("took 40.0 ms, 30.0 of it at work") && line.contains("31.0 in phases of its own (phase 62 30.0, phase 64 1.0; the frame's end 0.0 of all), 0.0 waiting for the main thread, 0.0 for its list, 5.0 elsewhere"), "{line}");
+    let mut r = Round { began: 1_000, ended: 41_000, ran: 30_000, own: 31_000, own_ran: 29_000, longest: [(30_000, 62), (1_000, 64), (0, 0)], slept: 4_000, jobs: 60, ..NO_ROUND };
+    assert_eq!(r.named(1000.0), 29_000);
+    let line = r.say(1000.0, 0, 0, true, |kind| format!("phase {kind}"));
+    assert!(line.contains("took 40.0 ms, 30.0 of it at work") && line.contains("31.0 in phases of its own, 29.0 of that at work (phase 62 30.0, phase 64 1.0; the frame's end 0.0 of all), 0.0 waiting for the main thread, 0.0 for its list, 5.0 elsewhere"), "{line}");
+    // What it stood in them for something nobody notes has no name; what it noted has.
+    r.own_ran = 7_000;
+    assert_eq!(r.named(1000.0), 7_000);
+    r.noted.kinds[slow::On::Textures as usize] = (20 * MS, 1);
+    assert_eq!(r.named(1000.0), 27_000);
     // Whichever is longer, for the two lie one after the other and the late job is the usual reason.
     r.late = Some(Late { kind: 1, queued: 0, from: 0, slept: 90_000, job: Done { taken: 0, began: 50_000, done: 90_000, ..NO_DONE } });
     assert_eq!(r.named(1000.0), 50_000);
+}
+
+/// The clock goes on in steps, and some program is always being set as it does.
+#[test]
+fn one_step_of_the_clock_is_no_slow_setting() {
+    let mut noted = Noted { sets: (2_800_000, ONE_STEP, 3), ..Noted::default() };
+    let says = |noted: &Noted| {
+        let mut line = String::new();
+        noted.say(&mut line);
+        line
+    };
+    assert_eq!((says(&noted), noted.all(1000.0)), (String::new(), 0));
+    noted.sets.1 += 1;
+    assert_eq!((says(&noted).as_str(), noted.all(1000.0)), ("; in it 3 slow settings of programs 2.8 ms (the longest 1.1)", 2_800));
 }
 
 #[test]
@@ -417,22 +457,22 @@ fn a_line_says_it_all() {
     let late = Late { kind: 1, queued: 10_200, from: 11_000, slept: 47_300, job };
     let mut r = Round { main: 200, listed: 100, began: 9_600, ended: 67_700, first: 10_000, jobs: 71, done: 48_000, slept: 52_300, handing: 1_200, late: Some(late), ran: 4_900, ..NO_ROUND };
     let name = |kind: usize| format!("job {kind}");
-    let say = |r: &Round| r.say(1000.0, 16_200, 0xff << 12, name);
+    let say = |r: &Round| r.say(1000.0, 16_200, 0xff << 12, true, name);
     assert_eq!(
         say(&r),
-        "the render thread's round took 58.1 ms, 4.9 of it at work: 52.3 asleep for 71 jobs, 1.2 handing their lists over, 0.0 in phases of its own, 0.2 waiting for the main thread, 0.1 for its list, 4.3 elsewhere; \
+        "the render thread's round took 58.1 ms, 4.9 of it at work: 52.3 asleep for 71 jobs, 1.2 handing their lists over, 0.0 in phases of its own, 0.0 of that at work, 0.2 waiting for the main thread, 0.1 for its list, 4.3 elsewhere; \
          it slept longest for job 1, 47.3 ms: queued at 0.2, taken at 0.3 by thread 4711, stood 12.0 ms until the lists of view 7 were there, begun at 12.3, done at 47.9, 6 % of it at work, done on a slow core; in it 12 slow settings \
          of programs 31.0 ms (the longest 13.1), waiting for textures 4.1 ms (1), asking Windows for memory 2.5 ms (2), the longest it asked Windows for was a new texture for what the engine \
          draws into (14.0 MiB), 2.0 ms; all jobs were done 48.0 ms after the first was queued, 16.2 as a rule"
     );
-    (r.own, r.longest, r.end) = (4_300, [(3_200, 64), (900, 62), (0, 0)], 2_100);
+    (r.own, r.own_ran, r.longest, r.end) = (4_300, 1_700, [(3_200, 64), (900, 62), (0, 0)], 2_100);
     r.noted.kinds[ASKED] = (1_500_000, 1);
     r.noted.asked = Some(Asked { what: "Evict", of: "old pictures", bytes: 1 << 20, took: 1_500_000 });
     let late = r.late.as_mut().unwrap();
     (late.job.noted, late.job.ran, late.job.cores) = (Noted::default(), None, [u8::MAX, 11]);
     let line = say(&r);
     for has in [
-        "4.3 in phases of its own (job 64 3.2, job 62 0.9; the frame's end 2.1 of all), 0.2 waiting for the main thread, 0.1 for its list, 0.0 elsewhere; in it asking Windows for memory 1.5 ms (1), the longest it asked Windows for was Evict for old pictures (1.0 MiB), 1.5 ms; it slept",
+        "4.3 in phases of its own, 1.7 of that at work (job 64 3.2, job 62 0.9; the frame's end 2.1 of all), 0.2 waiting for the main thread, 0.1 for its list, 0.0 elsewhere; in it asking Windows for memory 1.5 ms (1), the longest it asked Windows for was Evict for old pictures (1.0 MiB), 1.5 ms; it slept",
         "view 7 were there, begun at 12.3, done at 47.9; all jobs",
     ] {
         assert!(line.contains(has), "{has}\n{line}");
@@ -447,6 +487,10 @@ fn a_line_says_it_all() {
     }
     r.late = None;
     assert!(!say(&r).contains("slept longest"));
+    // Nobody measured the two waits: they are not told as nought.
+    (r.main, r.listed) = (0, 0);
+    let line = r.say(1000.0, 16_200, 0, false, name);
+    assert!(line.contains(" of all), 0.3 elsewhere or waiting for the main thread and its list; in it"), "{line}");
 }
 
 /// Another event than the record's: the engine waits for something else there, and nothing is said of a job.
@@ -493,13 +537,15 @@ pub(crate) fn noted_in(f: impl FnOnce()) -> String {
 #[test]
 fn windows_clock_is_where_it_is_looked_for() {
     assert!(is_shared());
-    let (began, from) = (Instant::now(), steps());
-    while steps() == from {
-        std::hint::spin_loop();
-    }
+    // (Each look at the one clock lies between two at the other, however long a busy PC lets that take.)
+    let look = |at: &dyn Fn() -> f64| [steps() as f64 / 1e4, at(), steps() as f64 / 1e4];
+    let began = Instant::now();
+    let usual = || began.elapsed().as_secs_f64() * 1000.0;
+    let first = look(&usual);
     sleep(ms(300));
-    let (there, usual) = (100.0 * (steps() - from) as f64 / 1e6, began.elapsed().as_secs_f64() * 1000.0);
-    assert!((there - usual).abs() < 40.0, "{there} {usual}");
+    let last = look(&usual);
+    let (least, took, most) = (last[0] - first[2], last[1] - first[1], last[2] - first[0]);
+    assert!(least - 20.0 <= took && took <= most + 20.0 && least > 200.0, "{least} {took} {most}");
 }
 
 #[test]
