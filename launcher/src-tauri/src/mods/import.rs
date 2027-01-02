@@ -28,7 +28,7 @@ use tempfile::NamedTempFile;
 use zip::ZipArchive;
 
 use super::{
-    Installed, MANIFEST, MAX_MEMBER, Manifest, Mod, Written, file_hash, is_there, known_targets, load_manifest,
+    Installed, MANIFEST, MAX_MEMBER, Manifest, Mod, Written, file_hash, history::seconds_now, is_there, known_targets, load_manifest,
     missing_dirs, pe, place, remove_empty, safe_relative, save_manifest, slashed, stage, switch, within,
 };
 use crate::selfinstall::numbers_in;
@@ -1241,7 +1241,7 @@ fn write(given: &mut Given, plan: Plan, dir: &Path, before: &mut dyn FnMut(&Path
     let imported = Some(Origin { name: plan.name, from: given.name.clone(), needs: plan.needs });
     let mut new = old.clone();
     new.schema = 1;
-    new.mods.insert(plan.id.clone(), Installed { version: plan.version, files, dirs, imported });
+    new.mods.insert(plan.id.clone(), Installed { version: plan.version, files, dirs, at: seconds_now(), imported });
     // Until the files of the earlier version that leave are gone, they are the mod's too.
     let mut meanwhile = new.clone();
     if let Some(installed) = meanwhile.mods.get_mut(&plan.id) {
@@ -1435,7 +1435,7 @@ pub fn adopt(names: &[String], dir: &Path) -> Result<()> {
     let id = new_id(&name, &manifest);
     let imported = Some(Origin { name, ..Origin::default() });
     manifest.schema = 1;
-    manifest.mods.insert(id, Installed { version, files, dirs: Vec::new(), imported });
+    manifest.mods.insert(id, Installed { version, files, dirs: Vec::new(), at: seconds_now(), imported });
     save_manifest(dir, &manifest)
 }
 

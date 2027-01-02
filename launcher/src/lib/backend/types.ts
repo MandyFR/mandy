@@ -118,6 +118,8 @@ export interface LaunchOptions {
   linuxRunner: 'auto' | 'umu' | 'proton' | 'wine'
   /** Wrap launch with Feral GameMode (`gamemoderun`). */
   useGamemode: boolean
+  /** PLAY starts the game without the mods folder's mods, which stay as they are. */
+  withoutMods: boolean
 }
 
 export interface Theme {
@@ -582,6 +584,7 @@ export interface ModsReport {
   others: ModFile[]
   /** Null when their file cannot be read. */
   profiles: ModProfiles | null
+  recovery: ModRecovery
   history: ModHistory
   /** The mods with settings of their own: the first of each one's `files`. */
   settings: string[]
@@ -605,8 +608,18 @@ export interface ModSheet {
   entries: ModSetting[]
 }
 
+/** What to try when a mod spoils the game (mods/recovery.rs). */
+export interface ModRecovery {
+  /** The last game ended with an error while mods were on, and the player was not asked about it yet. */
+  failed: boolean
+  /** The mod that came in last, or was updated last, of those that are on. */
+  last: { name: string; files: string[] } | null
+  /** What going back to the mods of the last game that ended well turns on and off; null when none did yet. */
+  good: { on: string[]; off: string[]; gone: string[] } | null
+}
+
 /** What a change of the mods folder did (mods/history.rs `What`). */
-export type ModChangeKind = 'install' | 'update' | 'remove' | 'on' | 'off' | 'import' | 'adopt' | 'back' | 'settings'
+export type ModChangeKind = 'install' | 'update' | 'remove' | 'on' | 'off' | 'import' | 'adopt' | 'back' | 'settings' | 'good'
 
 /** What can be taken back (mods/history.rs). */
 export interface ModHistory {

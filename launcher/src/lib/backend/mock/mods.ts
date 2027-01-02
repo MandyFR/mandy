@@ -122,6 +122,11 @@ export function sampleMods(): ModsReport {
     others: [{ name: 'MyOwnMod.asi', enabled: true, size: 184_320, conflict: false }],
     profiles: { active: 'Default', saved: ['Photos'], pending: false },
     history: { undo: null, versions: [], bytes: 0, most: 512 * 1024 ** 2 },
+    recovery: {
+      failed: false,
+      last: { name: 'Sample hook', files: ['SampleHook.dll'] },
+      good: { on: ['Sample plugin'], off: ['MyOwnMod.asi'], gone: ['gone.dll'] },
+    },
     settings: ['SampleHook.dll', 'sample_lights/mod.json', 'MyOwnMod.asi'],
   }
 }

@@ -51,6 +51,8 @@ pub enum What {
     Back,
     /// The mod's own settings.
     Settings,
+    /// The mods of the last game that ended well are on again.
+    Good,
 }
 
 /// A file a change touched: its SHA-256 before and after, none where it was not there.

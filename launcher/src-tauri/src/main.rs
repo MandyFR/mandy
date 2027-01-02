@@ -911,6 +911,27 @@ async fn switch_mods(state: State<'_, Launcher>, leonida_exe: PathBuf, files: Ve
     .map_err(|error| error.to_string())?
 }
 
+/// Turns on the mods of the last game that ended well, and the others off (`mods/recovery.rs`).
+#[tauri::command]
+async fn back_to_good_mods(state: State<'_, Launcher>, leonida_exe: PathBuf) -> Reply<mods::Outcome> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply(mod_operation(&state, &leonida_exe, |dir| {
+            use mods::history::{Touches, What, change, of_files};
+            let touches = Touches { moves_only: true, ..of_files(&mods::recovery::touched(&state.base, dir)?) };
+            change(&state.base, dir, What::Good, "", &touches, || mods::recovery::back_to_good(&state.base, dir).map(|()| Vec::new()))
+        }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// The player answered what is offered after a game that ended with an error while mods were on.
+#[tauri::command]
+fn mods_failure_seen(state: State<'_, Launcher>, leonida_exe: PathBuf) -> Reply<()> {
+    reply(mods_folder(&leonida_exe).and_then(|dir| mods::recovery::answered(&state.base, &dir)))
+}
+
 /// The settings of the mod the game loads by `files`, from its own `.ini` files (`mods/options.rs`).
 #[tauri::command]
 async fn mod_settings(leonida_exe: PathBuf, files: Vec<String>) -> Reply<Vec<mods::options::Sheet>> {
@@ -1988,6 +2009,8 @@ fn main() {
             playtime_seconds,
             reset_playtime,
             switch_mods,
+            back_to_good_mods,
+            mods_failure_seen,
             mod_settings,
             save_mod_settings,
             undo_mod_change,

@@ -112,6 +112,8 @@ export const COMMAND_NAMES: readonly string[] = [
   'playtime_seconds',
   'reset_playtime',
   'switch_mods',
+  'back_to_good_mods',
+  'mods_failure_seen',
   'mod_settings',
   'save_mod_settings',
   'undo_mod_change',
@@ -216,6 +218,10 @@ export interface Commands {
   resetPlaytime(): Promise<void>
   /** Turns mods of the folder on or off, all of them or none. */
   switchMods(leonidaExe: string, files: string[], on: boolean): Promise<ModsOutcome>
+  /** Turns on the mods of the last game that ended well, and the others off. */
+  backToGoodMods(leonidaExe: string): Promise<ModsOutcome>
+  /** The player answered what is offered after a game that ended with an error while mods were on. */
+  modsFailureSeen(leonidaExe: string): Promise<void>
   /** The settings of the mod the game loads by `files`, from its own .ini files. */
   modSettings(leonidaExe: string, files: string[]): Promise<ModSheet[]>
   /** Writes `changes` into one of them, while it is still the one that was read. */
@@ -349,6 +355,8 @@ export function createCommands(invoke: InvokeFn): Commands {
     playtimeSeconds: () => call('playtime_seconds'),
     resetPlaytime: () => call('reset_playtime'),
     switchMods: (leonidaExe, files, on) => call('switch_mods', { leonidaExe, files, on }),
+    backToGoodMods: (leonidaExe) => call('back_to_good_mods', { leonidaExe }),
+    modsFailureSeen: (leonidaExe) => call('mods_failure_seen', { leonidaExe }),
     modSettings: (leonidaExe, files) => call('mod_settings', { leonidaExe, files }),
     saveModSettings: (leonidaExe, files, { path, sha256 }, changes) =>
       call('save_mod_settings', { leonidaExe, files, path, sha256, changes }),

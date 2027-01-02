@@ -28,6 +28,8 @@ export interface ModsDeps {
     | 'checkModRelease'
     | 'switchMods'
     | 'modProfile'
+    | 'backToGoodMods'
+    | 'modsFailureSeen'
     | 'modSettings'
     | 'saveModSettings'
     | 'undoModChange'
@@ -188,6 +190,25 @@ export class ModsStore {
     return this.#change('', (exe) => this.#deps.commands.modProfile(exe, action, active), {
       failed: t('mods.notice.profile_failed'),
     })
+  }
+
+  /** Turns on the mods of the last game that ended well, and the others off. */
+  async backToGood(): Promise<boolean> {
+    return this.#change('', (exe) => this.#deps.commands.backToGoodMods(exe), {
+      done: t('mods.undo.done'),
+      failed: t('mods.recovery.good_failed'),
+    })
+  }
+
+  /** What is offered after a game that ended with an error was answered: it is not offered again for that game. */
+  async failureSeen(): Promise<void> {
+    const report = this.#report
+    if (report) this.#report = { ...report, recovery: { ...report.recovery, failed: false } }
+    try {
+      await this.#deps.commands.modsFailureSeen(this.#deps.config().paths.leonidaExe)
+    } catch {
+      // It is offered once more at the next start: nothing to tell the player.
+    }
   }
 
   /** The settings of mod `name`, which the game loads by `files`; null when they could not be read, which is said. */

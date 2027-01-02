@@ -29,10 +29,11 @@
   import ModRow from './ModRow.svelte'
   import ModSettings from './ModSettings.svelte'
   import ProfilesCard from './ProfilesCard.svelte'
+  import RecoveryCard from './RecoveryCard.svelte'
   import SettingsToggle from './SettingsToggle.svelte'
   import VersionsCard from './VersionsCard.svelte'
 
-  const { mods, modImport, motion } = useStores()
+  const { mods, modImport, motion, settings } = useStores()
 
   /** The section the player chose; until then, what they have, or the list when they have none. */
   let picked = $state<ModSection | null>(null)
@@ -97,6 +98,9 @@
       null,
   )
   const blocked = $derived(mods.blocked)
+  const without = $derived(settings.config.launch.withoutMods)
+  /** The last game ended with an error while mods were on: what to try is offered once, whatever the section. */
+  const offers = $derived(mods.report?.recovery.failed === true && !without)
   const last = $derived(mods.report?.history.undo ?? null)
 
   /** A profile keeps which mods are on: there is nothing to keep before the first one, nor a card to read. */
@@ -118,6 +122,7 @@
     if (section === 'installed') return t('mods.installed.none')
     if (section === 'updates') return t('mods.updates.none')
     if (section === 'browse') return t('mods.empty')
+    if (section === 'recovery') return null
     return profilesUseful ? null : t('mods.profile.none')
   })
 
@@ -127,6 +132,7 @@
     browse: 'mods.nav.browse',
     updates: 'mods.nav.updates',
     profiles: 'mods.nav.profiles',
+    recovery: 'mods.nav.recovery',
   }
 
   const cardOf = (): HTMLElement | null => side?.querySelector<HTMLElement>('[data-testid="mod-card"]') ?? null
@@ -139,6 +145,11 @@
     changed = null
     ask = null
     pointed = null
+  }
+
+  function playWithout(): void {
+    settings.setLaunch('withoutMods', true)
+    void mods.failureSeen()
   }
 
   /** Shows the card of `mod`. Chosen from the keyboard, the card takes the focus: its buttons are the next ones. */
@@ -307,11 +318,13 @@
 <div class="mods">
   <div class="head">
     <PageTitle text={t('mods.title')} animate={motion.animate} />
-    <p class="sum" class:warn={blocked === 'running'} data-testid="mods-summary" aria-live="polite">
+    <p class="sum" class:warn={blocked === 'running' || (without && blocked !== 'no-exe')} data-testid="mods-summary" aria-live="polite">
       {#if blocked === 'no-exe'}
         {t('mods.summary.no_exe')}
       {:else if blocked === 'running'}
         {t('mods.blocked.running')}
+      {:else if without}
+        {t('mods.recovery.off_now')}
       {:else if mods.report}
         {t('mods.summary.counts', { ...summary, installed: here })}
       {/if}
@@ -354,6 +367,13 @@
   </div>
 
   <div class="list" aria-busy={mods.loading} bind:this={list}>
+    {#if offers}
+      <div class="offer" role="group" aria-labelledby="mods-offer">
+        <p id="mods-offer">{t('mods.recovery.offer')}</p>
+        <Button variant="ghost" small onclick={() => void mods.failureSeen()}>{t('mods.recovery.offer_no')}</Button>
+        <Button variant="primary" small onclick={playWithout}>{t('mods.recovery.without')}</Button>
+      </div>
+    {/if}
     {#if section === 'browse' && !searching && kinds.length > 1}
       <div class="pills kinds" role="group" aria-label={t('mods.filter.label')}>
         <button type="button" aria-pressed={kind === null} onclick={() => (kind = null)}>{t('mods.filter.all')}</button>
@@ -466,6 +486,7 @@
     {@render shelf('mods.section.untried', shelves.untried, 'mods.section.untried_body')}
     {@render shelf('mods.section.waiting', shelves.waiting, 'mods.section.waiting_body')}
     {#if section === 'profiles' && !searching && profilesUseful}<ProfilesCard />{/if}
+    {#if section === 'recovery' && !searching}<RecoveryCard />{/if}
     {#if nothing}<p class="empty" role="status">{nothing}</p>{/if}
     {#if section === 'updates' && !searching}<VersionsCard />{/if}
   </div>
@@ -640,6 +661,24 @@
   ul {
     margin: 0;
     padding: 0;
+  }
+  .offer {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 14px 10px 16px;
+    border-radius: var(--r-panel);
+    background: var(--panel);
+    backdrop-filter: var(--blur-panel);
+    box-shadow:
+      inset 2px 0 0 var(--warn),
+      var(--shadow-panel);
+  }
+  .offer p {
+    flex: 1;
+    min-width: 0;
+    font-size: var(--fs-control);
+    line-height: 1.4;
   }
   .sheet {
     list-style: none;

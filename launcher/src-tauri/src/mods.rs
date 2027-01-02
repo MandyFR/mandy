@@ -26,6 +26,7 @@ mod ini;
 pub mod options;
 mod pe;
 pub mod profiles;
+pub mod recovery;
 pub mod releases;
 pub mod switch;
 
@@ -358,9 +359,16 @@ struct Installed {
     /// The folders the launcher made for the mod (relative, `/`), removed once empty.
     #[serde(default)]
     dirs: Vec<String>,
+    /// When it came in, or was updated, in seconds since 1970; 0 where an earlier launcher did not say.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    at: u64,
     /// Where it comes from, for a mod that is not the catalogue's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     imported: Option<import::Origin>,
+}
+
+fn is_zero(number: &u64) -> bool {
+    *number == 0
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -546,6 +554,8 @@ pub struct Report {
     pub profiles: Option<profiles::Summary>,
     /// The mods with settings of their own (`mods/options.rs`): the first file the game loads each by.
     pub settings: Vec<String>,
+    /// What to try when a mod spoils the game.
+    pub recovery: recovery::Summary,
     /// The change that can be taken back, and the versions from before the updates.
     pub history: history::Summary,
 }
@@ -724,13 +734,18 @@ fn report_for(entries: &[Mod], dir: &Path) -> Result<Report> {
     let loaded = mods.iter().map(|status| status.files.clone()).chain(imported.iter().map(|status| status.files.clone()));
     let loaded = loaded.chain(others.iter().map(|item| vec![item.name.clone()]));
     let settings = loaded.filter(|files| options::has(dir, files)).filter_map(|files| files.into_iter().next()).collect();
-    Ok(Report { folder: dir.to_owned(), mods, imported, others, settings, profiles: None, history: history::Summary::default() })
+    Ok(Report { folder: dir.to_owned(), mods, imported, others, settings, profiles: None, recovery: recovery::Summary::default(), history: history::Summary::default() })
 }
 
 /// The catalogue's mods and their state in `dir` (a withdrawn one only where its files are there), the other ones
 /// there, and the profiles kept in `base`.
 pub fn report(base: &Path, dir: &Path) -> Result<Report> {
-    Ok(Report { profiles: profiles::summary(base).ok(), history: history::summary(base, dir), ..report_for(catalogue()?, dir)? })
+    Ok(Report {
+        profiles: profiles::summary(base).ok(),
+        recovery: recovery::summary(base, dir),
+        history: history::summary(base, dir),
+        ..report_for(catalogue()?, dir)?
+    })
 }
 
 // ------------------------------------------------------------------------------------------------------ install
@@ -1039,7 +1054,8 @@ fn write_mod(entry: &Mod, dir: &Path, fetch: &mut dyn FnMut(&Asset) -> Result<Fi
         }
     }
     manifest.schema = 1;
-    manifest.mods.insert(entry.id.clone(), Installed { version: entry.version.clone(), files: written, dirs, imported: None });
+    let installed = Installed { version: entry.version.clone(), files: written, dirs, at: history::seconds_now(), imported: None };
+    manifest.mods.insert(entry.id.clone(), installed);
     save_manifest(dir, &manifest)?;
     Ok(kept)
 }

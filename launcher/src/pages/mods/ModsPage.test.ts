@@ -54,7 +54,7 @@ async function openMods(options: TestBackendOptions = {}) {
 
 const row = (id: string): HTMLElement => document.querySelector<HTMLElement>(`[data-mod="${id}"]`)!
 
-type Section = 'Installed' | 'Browse' | 'Updates' | 'Profiles'
+type Section = 'Installed' | 'Browse' | 'Updates' | 'Profiles' | 'Recovery'
 
 /** Opens a section of the page. */
 async function go(section: Section): Promise<void> {
@@ -91,6 +91,7 @@ describe('the Mods page', () => {
       'Browse',
       'Updates 1',
       'Profiles',
+      'Recovery',
     ])
     await go('Browse')
     expect(nav.getByRole('button', { name: 'Browse' })).toHaveAttribute('aria-pressed', 'true')
@@ -544,6 +545,50 @@ describe('what can be done with the mods that are there', () => {
     t.backend.commands.undoModChange = () => Promise.reject(new Error('[mod-since] The mods folder is no longer'))
     await user.click(undo())
     expect(await screen.findByText(/Something else changed these files since/)).toBeInTheDocument()
+  })
+
+  test('Recovery: play without mods, turn the last one off, or go back to those of the last good game', async () => {
+    const t = await openMods()
+    const user = userEvent.setup()
+    await go('Recovery')
+    const card = within(screen.getByRole('region', { name: 'Recovery' }))
+    await user.click(card.getByRole('switch', { name: 'Play without mods' }))
+    expect(stores.settings.config.launch.withoutMods).toBe(true)
+    expect(screen.getByTestId('mods-summary')).toHaveTextContent('Mods are off: PLAY starts the game without them')
+    expect(t.calls.switchMods, 'no file moves').toBeUndefined()
+    await user.click(card.getByRole('switch', { name: 'Play without mods' }))
+    expect(stores.settings.config.launch.withoutMods).toBe(false)
+
+    await user.click(card.getByRole('button', { name: 'Turn off', description: /Sample hook/ }))
+    expect(t.calls.switchMods!.at(-1)!.slice(1)).toEqual([['SampleHook.dll'], false])
+    const back = card.getByRole('button', { name: 'Go back' })
+    expect(back).toHaveAccessibleDescription(
+      /Turns on: Sample plugin\. Turns off: MyOwnMod\.asi\. No longer here: gone\.dll\./,
+    )
+    await user.click(back)
+    expect(t.calls.backToGoodMods).toHaveLength(1)
+    expect(await card.findByText(/The same mods are on now\./)).toBeInTheDocument()
+    expect(back).toBeDisabled()
+    await user.click(card.getByRole('button', { name: 'Undo' }))
+    expect(stores.mods.report!.others[0]!.enabled).toBe(true)
+  })
+
+  test('after a game that ended with an error with mods on, one without them is offered, once', async () => {
+    const t = await openMods()
+    const user = userEvent.setup()
+    expect(screen.queryByText(/The last game ended with an error/)).toBeNull()
+    const report = stores.mods.report!
+    const failed = { ...report, recovery: { ...report.recovery, failed: true } }
+    t.backend.commands.modsStatus = () => Promise.resolve(failed)
+    await stores.mods.refresh()
+    await user.click(await screen.findByRole('button', { name: 'Not now' }))
+    expect(screen.queryByText(/The last game ended with an error/)).toBeNull()
+    expect(t.calls.modsFailureSeen).toHaveLength(1)
+    await stores.mods.refresh()
+    const offer = within(await screen.findByRole('group', { name: /The last game ended with an error/ }))
+    await user.click(offer.getByRole('button', { name: 'Play without mods' }))
+    expect(stores.settings.config.launch.withoutMods).toBe(true)
+    expect(screen.queryByText(/The last game ended with an error/)).toBeNull()
   })
 
   test('a mod’s own settings open under its row, and are written only once saved', async () => {

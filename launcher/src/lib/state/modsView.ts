@@ -31,7 +31,7 @@ export function kindsOf(mods: readonly ModStatus[]): ModKind[] {
 }
 
 /** The sections of the page, in its order. */
-export const SECTIONS = ['installed', 'browse', 'updates', 'profiles'] as const
+export const SECTIONS = ['installed', 'browse', 'updates', 'profiles', 'recovery'] as const
 export type ModSection = (typeof SECTIONS)[number]
 
 /** What the last change was, in a sentence with the mod's name. */
@@ -46,6 +46,7 @@ export const CHANGE_TEXT: Record<ModChangeKind, MessageId> = {
   adopt: 'mods.undo.adopt',
   back: 'mods.undo.back',
   settings: 'mods.undo.settings',
+  good: 'mods.undo.good',
 }
 
 /** Without capitals and accents, as the search compares. */

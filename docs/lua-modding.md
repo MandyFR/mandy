@@ -17,7 +17,7 @@ touches anything online. The code is `crates/leonida-lua`, `crates/leonida-menu/
 `crates/leonida-gpu/src/overlay/trainer.rs` (where the overlay is drawn).
 
 The same mods folder also takes native mods: `leonida.exe` loads every `.dll` and `.asi` in it at start
-(`apps/leonida/src/mods.rs`; `LEONIDA_NO_MODS=1` turns that off). The launcher's Mods page installs third-party mods
+(`apps/leonida/src/mods.rs`; `LEONIDA_NO_MODS=1` turns that off, and the Lua mods of the folder too). The launcher's Mods page installs third-party mods
 of its catalogue there, and imports the ones you bring (a `.dll`, an `.asi`, the folder of a Lua mod, or a `.zip` that
 holds one): it shows what is in them first, and can turn them off and remove them afterwards. This page is about Lua mods
 only.

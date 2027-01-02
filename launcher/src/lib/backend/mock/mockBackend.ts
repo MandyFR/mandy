@@ -408,6 +408,21 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
       noted(on ? 'on' : 'off', nameOf(files[0]!), next)
       return Promise.resolve({ report: mods, kept: [] })
     },
+    backToGoodMods: () => {
+      const { recovery } = mods
+      const good = { on: [], off: [], gone: recovery.good?.gone ?? [] }
+      noted('good', '', {
+        ...mods,
+        mods: settle(mods.mods.map((m) => (recovery.good?.on.includes(m.name) ? { ...m, off: false } : m))),
+        others: mods.others.map((f) => (recovery.good?.off.includes(f.name) ? { ...f, enabled: false } : f)),
+        recovery: { ...recovery, good },
+      })
+      return Promise.resolve({ report: mods, kept: [] })
+    },
+    modsFailureSeen: () => {
+      mods = { ...mods, recovery: { ...mods.recovery, failed: false } }
+      return Promise.resolve()
+    },
     modSettings: () => Promise.resolve([sheet]),
     saveModSettings: (_exe, files, seen, changes) => {
       if (seen.sha256 !== sheet.sha256) return Promise.reject(new Error('[mod-since] The file changed (sample)'))
