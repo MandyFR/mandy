@@ -404,8 +404,11 @@ pub mod lean_part {
     pub const WAVES: u32 = 1 << 5;
     /// Two branches in a row on one condition are one.
     pub const REPEATED_TESTS: u32 = 1 << 6;
-    /// What every card has that does not get all of it: an AMD card, one of Intel's, one of a maker nobody knows here.
+    /// What an AMD card has.
     pub const USUAL: u32 = BOUNDS | VALUES | GUARDS | READS | WAVES;
+    /// None, but each where its switch says `1`: a card of Intel's, or of a maker nobody knows here. What the parts are worth in a frame there was not shown, and
+    /// with them nearly every program is another, which its driver has to learn anew.
+    pub const ASKED: u32 = 1 << 7;
 }
 
 #[cfg(test)]
@@ -432,13 +435,18 @@ const LEAN_SWITCHES: [(u32, &str); 6] = [
     (lean_part::REPEATED_TESTS, "LEONIDA_NATIVE_SHADER_LEAN_REPEATED_TESTS"),
 ];
 
-/// `parts` with those switched on that `value` says `1` of, and without those it turns off as [`on_by_default`] does.
+/// `parts` with those that `value` switches on and without those it switches off, as [`on_by_default`] reads it.
 fn switched_parts(parts: u32, value: impl Fn(&str) -> Option<String>) -> u32 {
     LEAN_SWITCHES.iter().fold(parts, |parts, &(part, name)| match value(name).as_deref() {
-        Some("1") => parts | part,
-        value if on_by_default(value) => parts,
+        None => parts,
+        value if on_by_default(value) => parts | part,
         _ => parts & !part,
     })
+}
+
+/// Whether a part of the clean-up is switched on. (A card that has none by itself has those then: [`lean_part::ASKED`].)
+pub fn parts_asked_for() -> bool {
+    switched_parts(0, |name| std::env::var(name).ok()) != 0
 }
 
 /// The parts of the clean-up ([`lean_part`]) the program at hand gets: none where all of it runs ([`lean`]), or in [`without_lean`]. The programs that
@@ -455,7 +463,7 @@ pub(crate) fn lean_parts() -> u32 {
         let value = |name: &str| std::env::var(name).ok();
         (switched_parts(0, value), switched_parts(u32::MAX, value))
     });
-    parts & keep | on
+    (parts & keep | on) & !lean_part::ASKED
 }
 
 /// Whether one of the ten switches of what the programs can do once (`pack/README.md`, "What is done once") is set: off by itself on every card, on where it is
