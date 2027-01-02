@@ -25,6 +25,8 @@ use leonida_native_core::patience::Patience;
 use leonida_native_game::hooks::SettingsManager;
 use leonida_native_game::settings::{BLOCK_SIZE, Kind, Light, Ours, SETTINGS, ScreenEffect, Setting, Target, When, anothers_key, short_size, size, size_of};
 
+use leonida_native_menu::does;
+
 use crate::engine;
 
 /// The options that size the work of the rays, whose first choice is the least of it; and whether rays find nothing in this run.
@@ -55,6 +57,20 @@ struct Opt {
     own: Option<f64>,
     /// What went into the engine's first settings for it (`Some(None)`: nothing did).
     first: Option<Option<f64>>,
+    /// The engine gets no more than this of it on this card ([`hold`]); none: as much as is asked.
+    most: Option<f64>,
+    /// The log has said that it got less than was wanted.
+    said: bool,
+}
+
+/// Whether this run's card is of the kind that was lost with the sun's ray-traced shadows above low, and the player does not let them through all the same.
+pub(crate) fn keeps_the_sun_low() -> bool {
+    does::keeps_the_sun_low(|name| std::env::var(name).ok(), crate::panels::on_wine())
+}
+
+/// What such a card (`low`: it is one) gets no more of than low: [`does::most_where_the_sun_stays_low`]; why: [`does::keeps_the_sun_low`].
+fn hold(opts: &mut [Opt], low: bool) {
+    opts.iter_mut().for_each(|o| o.most = does::most_where_the_sun_stays_low(o.def.key).filter(|_| low));
 }
 
 /// Whether the engine makes work for its compute queue. That queue is off with the recording threads we add (`engine/threads.rs`: its contexts are theirs).
@@ -83,6 +99,26 @@ impl Opt {
     /// this one began: the engine gets all of its settings again with every change of one, and would take it in the middle of the game.
     fn in_this_run(&self, chosen: Option<f64>) -> Option<f64> {
         self.first.filter(|_| self.waits()).unwrap_or(chosen)
+    }
+
+    /// `v`, or the most this card gets of it.
+    fn at_most(&self, v: f64) -> f64 {
+        self.most.map_or(v, |most| v.min(most))
+    }
+
+    /// What of the player's choice runs on this card, as the file would have it.
+    fn runs(&self) -> Option<String> {
+        Some(self.text(self.at_most(self.value()?)))
+    }
+
+    /// What goes to the engine where it would get `now`, or keep `was` if that is none: no more than this card takes. The log says it, once.
+    fn on_this_card(&mut self, now: Option<f64>, was: f64) -> Option<f64> {
+        let wanted = now.unwrap_or(was);
+        let Some(most) = self.most.filter(|most| wanted > *most) else { return now };
+        if !std::mem::replace(&mut self.said, true) {
+            tracing::warn!("settings: {}", does::the_sun_stays_low(&self.text(wanted)));
+        }
+        Some(most)
     }
 
     /// Whether a choice waits for the next start.
@@ -234,7 +270,7 @@ fn environment(of: &Setting) -> Option<f64> {
 
 /// The options as `file` has them. Of a key that stands there twice the last value counts that is one.
 fn options(path: &Path, file: &file::File) -> Vec<Opt> {
-    let mut opts: Vec<_> = SETTINGS.iter().map(|def| Opt { def, pick: None, env: environment(def), own: None, first: None }).collect();
+    let mut opts: Vec<_> = SETTINGS.iter().map(|def| Opt { def, pick: None, env: environment(def), own: None, first: None, most: None, said: false }).collect();
     for line in file.strays() {
         tracing::warn!("settings: {} line {line}: no `key = value`", path.display());
     }
@@ -343,6 +379,10 @@ pub fn load(path: PathBuf, mandys: &[(&'static str, &'static str)], turns_off: i
     let mut opts = options(&path, &file);
     follow(&mut opts, mandys);
     let turned_off = without_what_lost_the_card(&path, &mut opts, turns_off);
+    hold(&mut opts, keeps_the_sun_low());
+    if std::env::var_os(does::CARD).is_none() {
+        tracing::info!("settings: nobody said what kind of card this is ({}): ray-traced sun shadows go as they are chosen", does::CARD);
+    }
     crate::render::crawl::beside(&path);
     // (Under Wine the record has nothing in it, and each draw takes four times as long.)
     if watched_start(&path) && !crate::panels::on_wine() {
@@ -355,7 +395,7 @@ pub fn load(path: PathBuf, mandys: &[(&'static str, &'static str)], turns_off: i
     }
     let set = opts.iter().filter(|o| o.value().is_some());
     let (later, now): (Vec<_>, Vec<_>) = set.partition(|o| idle(o.def));
-    let [now, later] = [now, later].map(|some| some.into_iter().filter_map(|o| Some((o.def.key, o.text(o.value()?)))).collect::<Vec<_>>());
+    let [now, later] = [now, later].map(|some| some.into_iter().filter_map(|o| Some((o.def.key, o.runs()?))).collect::<Vec<_>>());
     crate::session::settings(&path, &now, &later, opts.len());
     opts.iter().for_each(tell);
     *state() = Some(State { path, unread, turned_off, opts, output: None, changed: Vec::new(), applied_lod: None });
@@ -403,7 +443,7 @@ fn is_raised(value: Option<f64>) -> bool {
 /// Of the first of `rows` with an option that is on or raised in this run, those that are. What the player has chosen since for the next start has not run
 /// yet, and what they have chosen away for it ran all the same.
 fn raised_in_this_run(opts: &[Opt], rows: &[&str]) -> Vec<&'static str> {
-    let raised = |key: &str| opts.iter().find(|o| o.def.key == key && is_raised(o.in_this_run(o.value()))).map(|o| o.def.key);
+    let raised = |key: &str| opts.iter().find(|o| o.def.key == key && is_raised(o.in_this_run(o.value()).map(|v| o.at_most(v)))).map(|o| o.def.key);
     rows.iter().map(|row| row.split_whitespace().filter_map(raised).collect::<Vec<_>>()).find(|row| !row.is_empty()).unwrap_or_default()
 }
 
@@ -995,6 +1035,7 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
             let own = *o.own.get_or_insert(was);
             let now = o.for_engine(upscaled).or_else(|| at_distance(o.def.key, own, scale?)).or_else(|| by_upscaler(o.def.key, own, ours_upscales, output));
             let now = o.in_this_run(now);
+            let now = o.on_this_card(now, was);
             o.first.get_or_insert(now);
             if now.is_none() && o.value().is_some() {
                 ours.push(format!("{} stays {} ({} is only for the engine's own upscaler)", o.def.key, o.text(was), o.text(o.value().unwrap_or_default())));
@@ -1036,7 +1077,7 @@ unsafe fn otherwise(s: &State, block: Block) -> String {
         let (Some(own), Some(is)) = (o.own, unsafe { block.has(o.def.target) }) else { continue };
         let of_upscaler = || by_upscaler(o.def.key, own, ours_upscales, s.output);
         let meant = o.for_engine(upscaled).or_else(|| at_distance(o.def.key, own, scale?)).or_else(of_upscaler);
-        let meant = o.in_this_run(meant).unwrap_or(own);
+        let meant = o.at_most(o.in_this_run(meant).unwrap_or(own));
         if (is - meant).abs() > 1e-3 {
             found.push(format!("{} = {} (meant to be {})", o.def.key, o.text(is), o.text(meant)));
         }
@@ -1210,11 +1251,12 @@ unsafe fn changing(s: &mut State, block: Block) -> String {
     let upscaled = upscaled(&s.opts);
     let scale = s.opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::value);
     let mut given = Vec::new();
-    for o in &s.opts {
+    for o in &mut s.opts {
         let key = o.def.key;
         let Some(own) = o.own.filter(|_| changed.contains(&key) || (farther && BY_DISTANCE.contains(&key))) else { continue };
         let v = o.for_engine(upscaled).or_else(|| at_distance(key, own, scale?)).or_else(|| by_upscaler(key, own, ours_upscales, s.output));
-        let v = o.in_this_run(v).unwrap_or(own);
+        let v = o.in_this_run(v);
+        let v = o.on_this_card(v, own).unwrap_or(own);
         // SAFETY: by contract.
         unsafe { block.takes(o.def.target, v) };
         if key == "object_detail_distance" {
@@ -2014,6 +2056,118 @@ mod tests {
         assert!(text.contains("shadow_soft_shadows = default") && text.contains("shadow_alpha_tinted_shadows = off"), "{text}");
         assert_eq!(start("vignette = on\n").0, None);
         std::fs::remove_dir_all(&at).unwrap();
+    }
+
+    const SUN: &str = "rt_directional_shadows";
+
+    /// The engine's settings as a game begins that has `own` of the sun's ray-traced shadows by itself, with the player's `file`, on a card that keeps them
+    /// low or on another: the state, what they come to, and whether the log said so.
+    fn begins(file: &str, own: f64, low: bool) -> (State, Vec<u8>, f64, bool) {
+        let Target::Field { at, kind } = setting(SUN).target else { unreachable!() };
+        let mut bytes = vec![0u8; BLOCK_SIZE];
+        let b = Block(bytes.as_mut_ptr());
+        let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts(file), output: None, changed: Vec::new(), applied_lod: None };
+        hold(&mut s.opts, low);
+        // SAFETY: a block of this test's.
+        let is = unsafe {
+            b.put(at, kind, own);
+            applying(&mut s, b);
+            b.get(at, kind)
+        };
+        let said = opt(&mut s.opts, SUN).said;
+        (s, bytes, is, said)
+    }
+
+    /// No more than low goes into the title's settings on a card that is lost above it: whoever asks, and also where the title has more by itself. The log
+    /// says it where more was wanted, and only there. On every other card all is as it was.
+    #[test]
+    fn the_suns_ray_traced_shadows_stay_low_on_a_card_that_is_lost_above_it() {
+        let named = |text: &str| setting(SUN).choices.iter().find(|c| c.text == text).unwrap().value;
+        let low = named("low");
+        for (file, own, wanted) in [
+            ("rt_directional_shadows = ultra\n", low, named("ultra")),
+            ("rt_directional_shadows = high\n", low, named("high")),
+            ("rt_directional_shadows = medium\n", low, named("medium")),
+            ("", named("high"), named("high")),
+            ("rt_directional_shadows = low\n", named("high"), low),
+            ("rt_directional_shadows = low\n", low, low),
+            ("", low, low),
+        ] {
+            let (mut s, _, is, said) = begins(file, own, true);
+            assert_eq!((is, said), (low, wanted > low), "{file:?} with {own}");
+            // What the player chose is still his choice: F1 shows it, and it is what his file has. The list at the log's start has what runs.
+            let chosen = opts(file).iter().find(|o| o.def.key == SUN).unwrap().value();
+            let sun = opt(&mut s.opts, SUN);
+            assert_eq!((sun.value(), sun.runs()), (chosen, chosen.map(|_| "low".to_owned())));
+            let (mut s, _, is, said) = begins(file, own, false);
+            assert_eq!((is, said), (wanted, false), "{file:?} with {own} on another card");
+            let sun = opt(&mut s.opts, SUN);
+            assert_eq!(sun.runs(), chosen.map(|v| sun.text(v)), "{file:?} on another card");
+        }
+    }
+
+    /// What is chosen in F1 in the middle of the game is held to it as well (and what a variable would say, should there be one for it), and it is said once.
+    #[test]
+    fn a_choice_while_the_game_runs_stays_low_there_too() {
+        let Target::Field { at, kind } = setting(SUN).target else { unreachable!() };
+        for low in [true, false] {
+            let (mut s, mut bytes, _, said) = begins("", 0.0, low);
+            assert!(!said, "nobody wanted more so far");
+            let b = Block(bytes.as_mut_ptr());
+            for (pick, text) in [("high", "high"), ("ultra", "ultra"), ("default", "low")] {
+                let o = opt(&mut s.opts, SUN);
+                (o.pick, o.env) = (choice(o.def, pick).unwrap(), None);
+                s.changed.push(SUN);
+                let given = if low { "low" } else { text };
+                // SAFETY: a block of this test's.
+                let told = unsafe { changing(&mut s, b) };
+                assert_eq!(told, format!("rt_directional_shadows = {given}"));
+                // SAFETY: as above.
+                unsafe {
+                    assert_eq!(b.get(at, kind), setting(SUN).choices.iter().find(|c| c.text == given).unwrap().value);
+                    assert_eq!(otherwise(&s, b), "", "what stays low is meant to be low");
+                }
+                assert_eq!(opt(&mut s.opts, SUN).said, low);
+            }
+            let o = opt(&mut s.opts, SUN);
+            o.env = Some(3.0);
+            s.changed.push(SUN);
+            // SAFETY: as above.
+            unsafe { changing(&mut s, b) };
+            // SAFETY: as above.
+            assert_eq!(unsafe { b.get(at, kind) }, if low { 0.0 } else { 3.0 });
+        }
+    }
+
+    /// Nothing but this one option is held there.
+    #[test]
+    fn a_card_that_keeps_the_suns_shadows_low_has_all_else_as_it_is_chosen() {
+        let mut all = opts("rt_local_shadows = high\ndirectional_shadow_quality = high\n");
+        hold(&mut all, true);
+        assert_eq!(all.iter().filter(|o| o.most.is_some()).map(|o| (o.def.key, o.most)).collect::<Vec<_>>(), [(SUN, Some(0.0))]);
+        hold(&mut all, false);
+        assert!(all.iter().all(|o| o.most.is_none()));
+    }
+
+    /// A value that is no number is none of this rule's: it goes its way, and the log does not speak of the sun for it.
+    #[test]
+    fn what_is_no_number_is_left_alone() {
+        let mut all = opts("");
+        hold(&mut all, true);
+        let o = opt(&mut all, "grass_lod");
+        assert!(o.on_this_card(Some(f64::NAN), 0.0).is_some_and(f64::is_nan) && !o.said);
+        assert_eq!((o.on_this_card(None, f64::NAN), o.said), (None, false));
+    }
+
+    /// The card was lost: what was held down had not run, so it is not blamed, and the player's choice of it stays.
+    #[test]
+    fn what_stays_low_is_not_blamed_for_a_lost_card() {
+        let rows = ["rt_local_shadows rt_directional_shadows", "shadow_soft_shadows shadow_alpha_tinted_shadows"];
+        let blamed = |file: &str, low: bool| raised_in_this_run(&begins(file, 0.0, low).0.opts, &rows);
+        assert_eq!(blamed("rt_directional_shadows = high\n", false), [SUN]);
+        assert!(blamed("rt_directional_shadows = high\n", true).is_empty());
+        assert_eq!(blamed("rt_directional_shadows = high\nrt_local_shadows = high\n", true), ["rt_local_shadows"]);
+        assert_eq!(blamed("rt_directional_shadows = high\nshadow_soft_shadows = high\n", true), ["shadow_soft_shadows"]);
     }
 
     /// What was chosen for the next start was blamed for a loss it had no part in, and what ran was not, once it was chosen away.

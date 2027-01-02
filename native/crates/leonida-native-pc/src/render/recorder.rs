@@ -28,6 +28,7 @@ use windows::core::Interface;
 use super::ab::ab_on;
 use super::ends::Ends;
 use super::engine::{self, Engine, Pipe, Roots, at, block};
+use super::files_card::small::{Small, Taken};
 use super::brought::Reader;
 use super::fast::{Map, Rows};
 use super::kept::Kept;
@@ -931,6 +932,13 @@ type RunKey = (u64, [u64; 4]);
 /// How many programs a recorder remembers.
 const PROGRAMS: usize = 128;
 
+/// What a list took along for a slot: the slot's turn, the write of the title's that is in it, and the slot of the ring with its view.
+struct Along {
+    turn: u32,
+    write: u64,
+    to: u32,
+}
+
 /// See the module.
 pub(crate) struct Recorder {
     r: Arc<Renderer>,
@@ -1007,6 +1015,9 @@ pub(crate) struct Recorder {
     heap_is: u64,
     /// Copies of views that came for lasting slots since then: what the slot's turn was, and where the copy is ([`Self::newest`]).
     came: Map<u32, (u64, u32)>,
+    /// All that the open list took along ([`Self::along_with`]), and where its view is for the slots it is on its way to ([`Self::takes_along`]).
+    along: Vec<(Arc<Small>, Taken)>,
+    along_in: Map<u32, Along>,
     /// The stage whose views are being looked up, or were last.
     stage_now: Stage,
     /// Constants copied for this list, by the title's address and size: their places in the tables' buffer.
@@ -1247,6 +1258,8 @@ impl Recorder {
             frame: 0,
             heap_is: u64::MAX,
             came: Map::default(),
+            along: Vec::new(),
+            along_in: Map::default(),
             stage_now: Stage::Compute,
             beside: Map::default(),
             asking: Vec::new(),
@@ -1568,6 +1581,11 @@ impl Recorder {
         }
         let Some(mut open) = self.open.take() else { return };
         let r = self.shared();
+        // (From now on no longer than the card needs the list: it may have been open for many frames.)
+        for (_, taken) in self.along.drain(..) {
+            r.views.keeps_along(taken);
+        }
+        self.along_in.clear();
         self.end_queries(&open.list);
         let read = self.tracker.leave();
         // (It wrote no texture.)
@@ -2973,13 +2991,82 @@ impl Recorder {
         }
     }
 
-    /// The view in the slot is about to be read, by work that may be done only once: a texture that is on its way is waited for ([`Views::bring`]).
-    /// (Entries a program names itself, nearly all of them the engine's own. What it looks up by numbers of its material comes when it comes.)
+    /// The view in the slot is about to be read, by work that may be done only once: a texture that is on its way is waited for ([`Views::bring`]), unless the list can take
+    /// it along. (Entries a program names itself, nearly all of them the engine's own. What it looks up by numbers of its material comes when it comes.)
+    /// `waits`: `false` for work that waits for nothing. It is not to find an older picture than the work before it, which may have taken one along.
     #[inline]
-    fn bring(&self, slot: u32) {
-        if self.r.views.is_coming(slot) {
+    fn bring(&mut self, slot: u32, waits: bool) {
+        if self.r.views.is_on_its_way(slot) {
+            self.bring_it(slot, waits);
+        }
+    }
+
+    #[inline(never)]
+    fn bring_it(&mut self, slot: u32, waits: bool) {
+        if !self.takes_along(slot, waits) && waits && self.r.views.is_coming(slot) {
             self.r.views.bring(slot, self.reader());
         }
+    }
+
+    /// The open list takes along a small picture the title wrote, in front of what is about to read it ([`files_card::small`](super::files_card::small)): nobody waits for it.
+    /// `false`: it is no such picture, or there is no texture free for it.
+    fn takes_along(&mut self, slot: u32, waits: bool) -> bool {
+        let r = self.shared();
+        let Some((turn, small, words)) = r.views.to_take_along(slot) else { return false };
+        if self.along_in.get(&slot).is_some_and(|a| a.turn == turn && a.write >= small.writes()) {
+            return true;
+        }
+        let Some(taken) = self.along_with(&small) else { return false };
+        let to = self.ring_slots(1);
+        if self.no_room {
+            return true;
+        }
+        let write = taken.write();
+        r.views.took_along(to, &taken, &words);
+        self.along_in.insert(slot, Along { turn, write, to });
+        if waits && r.views.is_coming(slot) {
+            small.spares_a_wait(write);
+        }
+        true
+    }
+
+    /// The open list's own texture with the last write of a small picture, or a later one. It is filled in front of what is recorded next, if there is none yet.
+    fn along_with(&mut self, small: &Arc<Small>) -> Option<Taken> {
+        if let Some((_, taken)) = self.along.iter().rev().find(|(of, taken)| Arc::ptr_eq(of, small) && taken.write() >= small.writes()) {
+            return Some(taken.clone());
+        }
+        let taken = small.take()?;
+        // (The views of a mesh draw are looked up before its pipeline is put in place: that of the draw before may still stand there.)
+        self.rest();
+        taken.copy(&self.list());
+        self.units += COPY;
+        self.worked = true;
+        self.along.push((small.clone(), taken.clone()));
+        Some(taken)
+    }
+
+    /// The view the engine wrote for one draw at `record`, in `slot` of the ring ([`Views::transient`]). A small picture of the title's goes along in the list here too.
+    ///
+    /// # Safety
+    /// The caller's record.
+    unsafe fn view_of_one_draw(&mut self, slot: u32, record: u64) {
+        let r = self.shared();
+        // SAFETY: the caller's.
+        let Some((small, words)) = (unsafe { r.views.transient_or_along(slot, record) }) else { return };
+        match self.along_with(&small) {
+            Some(taken) => {
+                small.spares_a_wait(taken.write());
+                r.views.took_along(slot, &taken, &words);
+            }
+            // SAFETY: as above.
+            None => _ = unsafe { r.views.transient(slot, record) },
+        }
+    }
+
+    /// Where the view of what the open list took along for `slot` is. `None`: it took nothing, or the slot shows it by now, or something later.
+    fn took_along(&self, slot: u32) -> Option<u32> {
+        let along = self.along_in.get(&slot)?;
+        (self.r.views.is_on_its_way(slot) && self.r.views.is_in_turn(slot, along.turn)).then_some(along.to)
     }
 
     /// The program of the stage whose views are being looked up, for the log. (`None`: it has none that is known here.)
@@ -2998,6 +3085,11 @@ impl Recorder {
     /// [`Self::bring`], for what was waited for is such a one.
     #[inline]
     pub(super) fn newest(&mut self, slot: u32) -> u32 {
+        if !self.along_in.is_empty()
+            && let Some(to) = self.took_along(slot)
+        {
+            return to;
+        }
         if slot < TITLE && self.heap.is_behind(slot) { self.came_for(slot) } else { slot }
     }
 
@@ -3105,7 +3197,7 @@ impl Recorder {
                         key = (stands && self.once && !self.no_room).then(|| super::records::without_origin(&get::<Words>(record as usize)));
                         self.tally.own_views += 1;
                     } else {
-                        self.r.views.transient(slot, c.record);
+                        self.view_of_one_draw(slot, c.record);
                     }
                     slot
                 }
@@ -3312,9 +3404,7 @@ impl Recorder {
             for &(_, e) in numbers {
                 // SAFETY: the caller's.
                 let slot = unsafe { self.slot_of(n, i, e) };
-                if n == 1 {
-                    self.bring(slot);
-                }
+                self.bring(slot, n == 1);
                 let newest = self.newest(slot);
                 if newest != slot {
                     // (A ready table's own words name the slot; and so may words that were written for the list before this came.)
@@ -3323,6 +3413,10 @@ impl Recorder {
                 }
                 special |= run != NONE && r.views.is_short(slot);
             }
+        }
+        if n != 1 && run == NONE {
+            // (Words from before the list took something along may name an older picture than work behind them has found.)
+            came = self.along.len() as u64;
         }
         if run != NONE && !special {
             return Views::table(run, packed);
@@ -3385,6 +3479,7 @@ impl Recorder {
                             r.views.slot_word(twin, packed)
                         } else {
                             let slot = self.slot_after_cell(n, i, e, c);
+                            self.bring(slot, false);
                             r.views.slot_word(self.newest(slot), packed)
                         }
                     } else if number {
@@ -3394,6 +3489,7 @@ impl Recorder {
                             self.slot_of_constants(va, size)
                         } else {
                             let slot = self.slot_after_cell(n, i, e, c);
+                            self.bring(slot, false);
                             r.views.slot_word(self.newest(slot), packed)
                         }
                     } else if c.short != 0 {
@@ -3507,7 +3603,7 @@ impl Recorder {
                 let slot = match roots.table_at(v.slot) {
                     Some(i) => {
                         let slot = self.slot_of(n, i, v.entry);
-                        self.bring(slot);
+                        self.bring(slot, true);
                         let slot = self.newest(slot);
                         shifts |= v.shift().map_or(0, |at| r.views.shift(slot) << at);
                         slot
@@ -3716,7 +3812,7 @@ impl Recorder {
                 let Some(i) = roots.table_at(v.slot) else { continue };
                 key = key.filter(|_| self.stays(n, i, v.entry));
                 let slot = self.slot_to_copy(n, i, v.entry);
-                self.bring(slot);
+                self.bring(slot, true);
                 // (Another number than that of its own slot: so neither that is taken for the run's place, nor a copy of it from before this came.)
                 let mut slot = self.newest(slot);
                 if v.how & Ask::HALF != 0 {

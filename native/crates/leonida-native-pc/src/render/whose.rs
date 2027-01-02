@@ -145,7 +145,7 @@ impl Books {
 pub(super) static BOOKS: Books = Books::new();
 
 /// Nanoseconds since the first question.
-pub(super) fn clock(at: Instant) -> u64 {
+pub(crate) fn clock(at: Instant) -> u64 {
     static FIRST: OnceLock<Instant> = OnceLock::new();
     at.saturating_duration_since(*FIRST.get_or_init(|| at)).as_nanos() as u64
 }
@@ -155,8 +155,9 @@ pub(super) fn clock(at: Instant) -> u64 {
 pub(super) fn waited(on: usize, began: Instant, over: Instant) {
     thread_local!(static MINE: Mine = const { Cell::new((0, 0)) });
     // (The later one last: whoever asks first sets the clock.)
-    let began = clock(began);
-    MINE.with(|mine| BOOKS.note(mine, on, began, clock(over)));
+    let (began, over) = (clock(began), clock(over));
+    MINE.with(|mine| BOOKS.note(mine, on, began, over));
+    crate::engine::round::noted(on, began, over);
 }
 
 #[cfg(test)]

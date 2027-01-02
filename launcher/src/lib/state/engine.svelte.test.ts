@@ -1,10 +1,10 @@
 import { describe, expect, test, vi } from 'vitest'
-import type { Config, Definition, LaunchOptions } from '../backend/types'
+import type { Config, Definition, Hardware, LaunchOptions } from '../backend/types'
 import type { LayoutRow } from '../settings/layout'
 import { EngineStore } from './engine.svelte'
 import { testConfig } from './fixtures/testConfig'
 import { nativeSaid } from './nativeSaid'
-import { nativeLack } from './settingsView'
+import { nativeHold, nativeLack } from './settingsView'
 
 const known = { there: true, made: 0, copies: 'C:\\Data\\7952987A\\saves-before-native' }
 
@@ -149,4 +149,39 @@ test('a row says when the native engine has nothing for it, or not for the choic
   expect(nativeLack(launch('gameDisplay'), 'primary', undefined)).toBeNull()
   expect(nativeLack(launch('console'), 'ps5-pro', undefined)).toBe('native.row.ps5_pro')
   expect(nativeLack(launch('console'), 'series-x', undefined)).toBeNull()
+})
+
+describe('the sun’s ray-traced shadows on a Radeon RX 6000 with the native engine', () => {
+  const sun = { id: 'rt_directional_shadows', source: { kind: 'setting', key: 'rt_directional_shadows' } } as LayoutRow
+  const card = (gpu: string, platform = 'windows') => ({ ...rtx, gpu, platform }) as Hardware
+
+  test('says that they stay at Low where more is chosen', () => {
+    for (const gpu of ['AMD Radeon RX 6800', 'AMD Radeon RX 6800M', 'AMD Radeon RX 6750 XT', 'AMD Radeon RX 6900 XT']) {
+      for (const value of ['medium', 'high', 'ultra']) {
+        expect(nativeHold(sun, value, card(gpu), ''), `${gpu} ${value}`).toBe('native.row.sun_low')
+      }
+      for (const value of ['low', 'default']) expect(nativeHold(sun, value, card(gpu), '')).toBeNull()
+    }
+  })
+
+  test('says nothing on another card, of another setting, under Linux, or where the player let it through', () => {
+    for (const gpu of [
+      'AMD Radeon RX 7800 XT',
+      'AMD Radeon RX 9070 XT',
+      'AMD Radeon RX 5700 XT',
+      'NVIDIA GeForce RTX 3090',
+      'Intel Arc A750',
+      '',
+    ]) {
+      expect(nativeHold(sun, 'high', card(gpu), ''), gpu).toBeNull()
+    }
+    expect(nativeHold(sun, 'high', null, '')).toBeNull()
+    const rx6800 = card('AMD Radeon RX 6800')
+    expect(
+      nativeHold({ ...sun, source: { kind: 'setting', key: 'rt_local_shadows' } } as LayoutRow, 'high', rx6800, ''),
+    ).toBeNull()
+    expect(nativeHold(sun, 'high', card('AMD Radeon RX 6800', 'linux'), '')).toBeNull()
+    expect(nativeHold(sun, 'high', rx6800, 'LEONIDA_NATIVE_SUN_STAYS_LOW=0')).toBeNull()
+    expect(nativeHold(sun, 'high', rx6800, 'LEONIDA_NATIVE_SUN_STAYS_LOW=1')).toBe('native.row.sun_low')
+  })
 })

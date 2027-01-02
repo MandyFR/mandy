@@ -420,6 +420,11 @@ impl Programs {
         self.pipelines.stats().made
     }
 
+    /// Those of the engine's it was asked for so far.
+    pub(super) fn met(&self) -> u64 {
+        self.counts.objects.load(Relaxed)
+    }
+
     pub(crate) fn line(&self) -> String {
         let (c, s) = (&self.counts, self.pipelines.stats());
         let n = |v: &AtomicU64| v.load(Relaxed);

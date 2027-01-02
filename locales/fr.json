@@ -118,6 +118,8 @@
         "look.native.not_here.cores": "Pour les processeurs faits de deux parties ayant chacune son cache, comme un Ryzen 9 à 12 ou 16 cœurs. Ici il n’y a rien à choisir.",
         "look.native.not_kept": "{0} n’a pas pu être écrit ({1}) : ton choix compte jusqu’à la fin de la partie.",
         "look.native.not_yet": "Pas encore avec le moteur natif",
+        "look.status.sun_low": "Avec ce type de carte (Radeon RX 6000), ces ombres restent sur « {0} » : au-dessus, la carte graphique plantait, souvent en moins d’une minute. Ton choix est gardé et comptera de nouveau quand ce sera corrigé.",
+        "look.under.stays": "Reste sur « {0} » avec cette carte",
         "look.under.waits": "Au prochain démarrage · maintenant : {0}",
         "look.moment.remade": "Le jeu refait son image : un court à-coup est normal.",
         "look.moment.textures": "Les textures changent petit à petit, celles déjà chargées aussi.",

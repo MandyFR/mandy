@@ -7,6 +7,9 @@
 //!
 //! What that costs: for a job of the recording (some 57 in a frame) four questions to Windows of a tenth of a microsecond; for a worker's stretch (some
 //! 5,000) two looks at the processor's clock. `LEONIDA_NATIVE_WAIT_PLACES=0`, the switch of those waits, leaves all of it out.
+//!
+//! While the render thread's rounds are noted ([`super::round`], which knows whose picture each was) the first three are left to that, and only the workers' are
+//! timed here.
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -124,6 +127,9 @@ pub(super) fn phases<T>(engines: impl FnOnce() -> T) -> T {
     }
     // SAFETY: no requirement.
     RENDER.store(unsafe { GetCurrentThreadId() }, Relaxed);
+    if super::round::on() {
+        return engines();
+    }
     let began = At::now();
     let ended = ENDED.lock().unwrap_or_else(PoisonError::into_inner).take();
     note(Of::Between, ended.and_then(|ended| ended.until(&began, 0, Duration::ZERO)).filter(|p| p.took < APART));
@@ -138,7 +144,7 @@ pub(super) fn phases<T>(engines: impl FnOnce() -> T) -> T {
 
 /// A job of this kind is recorded by `engines`, so long after the frame's first one was queued.
 pub(super) fn records<T>(kind: usize, from: Duration, engines: impl FnOnce() -> T) -> T {
-    if !on() {
+    if !on() || super::round::on() {
         return engines();
     }
     let began = At::now();
@@ -227,10 +233,16 @@ fn said([phases, between, recording, worker]: &[Option<Piece>; 4], name: impl Fn
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const MS: Duration = Duration::from_millis(1);
+
+    /// For as long as a test is the render thread: who that is, is one word for the whole program, so no other may be it meanwhile.
+    pub(in crate::engine) fn as_render() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: Mutex<()> = Mutex::new(());
+        ONE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     fn piece(over: Instant, took: u32, ran: u32, what: usize) -> Piece {
         Piece { over, took: took * MS, ran: ran * MS, on: [3, 14], what, from: 2 * MS }
@@ -287,6 +299,23 @@ mod tests {
         };
         assert!((0..50).any(|_| did(&works).is_some_and(|p| p.ran >= p.took.mul_f64(0.8))));
         assert!((0..50).any(|_| did(&|| ()).is_none()), "a short one is not kept");
+    }
+
+    /// Else a long frame's line had the same job twice, and the second time perhaps another picture's.
+    #[test]
+    fn what_a_round_says_is_not_said_here_as_well() {
+        let kept = |of: Of, what: usize| ALL[of as usize].lock().unwrap().iter().flatten().filter(|p| p.what == what).count();
+        let long = || std::thread::sleep(2 * LONG);
+        let _render = as_render();
+        super::super::round::tests::off_here();
+        records(0xB1, Duration::ZERO, long);
+        let phases_before = kept(Of::Phases, 0);
+        super::super::round::tests::begins_here(0, 1, 0, 0);
+        records(0xB2, Duration::ZERO, long);
+        phases(long);
+        super::super::round::tests::ends_here();
+        assert!(on() && kept(Of::Recording, 0xB1) == 1 && kept(Of::Recording, 0xB2) == 0 && kept(Of::Phases, 0) <= phases_before);
+        assert!(is_render(), "who the render thread is has to be known all the same");
     }
 
     /// A worker slept, had short jobs for a while and then a long one, in which it was off the processor for 30 ms.

@@ -553,6 +553,10 @@ impl Engine for Native {
         render::is_rx_9000()
     }
 
+    fn keeps_the_sun_low(&self) -> bool {
+        settings::keeps_the_sun_low()
+    }
+
     fn small_console(&self) -> bool {
         system::model().ends_with('S')
     }

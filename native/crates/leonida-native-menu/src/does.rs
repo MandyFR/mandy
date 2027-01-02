@@ -259,6 +259,35 @@ fn is_radeon(card: &str) -> bool {
     card.starts_with("amd-") && !card.ends_with("-mac")
 }
 
+/// The sun's ray-traced shadows.
+const SUN: &str = "rt_directional_shadows";
+/// `0` lets through what was chosen of them on a card that keeps them low ([`keeps_the_sun_low`]).
+pub const SUN_STAYS_LOW: &str = "LEONIDA_NATIVE_SUN_STAYS_LOW";
+
+/// Whether the sun's ray-traced shadows stay low on this card, whoever asks for more. All nine logs of an RX 6000 (six models at least) that ran them above
+/// low with 2.2.7 end with the card lost, eight of them within a minute, and none of 33 that name none of the three programs above low. That the card stood in
+/// those is not shown: eleven programs were open, they among them. To go once it is mended. It goes by the kind of the card, so graphics inside AMD's
+/// processors of the same kind are held too; no log of one is known. `of` reads a variable; `wine`: it is another driver's card.
+pub fn keeps_the_sun_low(of: impl Fn(&str) -> Option<String>, wine: bool) -> bool {
+    let let_through = of(SUN_STAYS_LOW).is_some_and(|said| matches!(said.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+    // (The word for a kind: who made it, the lanes, the generation, and what the card lacks.)
+    let rdna2 = |card: String| card.starts_with("amd-") && card.split('-').nth(2) == Some("rdna2");
+    !wine && !let_through && of(CARD).is_some_and(rdna2)
+}
+
+/// The most this engine's game gets of an option on such a card; none: as much as is asked.
+pub fn most_where_the_sun_stays_low(key: &str) -> Option<f64> {
+    setting(key).filter(|s| s.key == SUN)?.choices.iter().find(|c| c.text == "low").map(|c| c.value)
+}
+
+/// What the log says of it, where `asked` was wanted.
+pub fn the_sun_stays_low(asked: &str) -> String {
+    format!(
+        "ray-traced sun shadows ({SUN}) stay low though {asked} was wanted, because every log of an RX 6000 that ran them higher with 2.2.7 ends with the \
+         card lost, most within a minute; the choice stays in the player's file, and {SUN_STAYS_LOW}=0 lets it through"
+    )
+}
+
 /// The picture of the PS5 Pro's row for an option left at its default, on the card this start has.
 pub(crate) fn of_the_pro(key: &str) -> Option<&'static str> {
     static RADEON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -665,6 +694,57 @@ mod tests {
         assert_eq!(of(pro, "amd-32-later-mac"), "high", "a Mac is no Radeon");
         assert_eq!(of("picture_preset = ps5-pro\nrt_directional_shadows = ultra\n", "amd-64-rdna3"), "ultra");
         assert_eq!(of("", "amd-64-rdna3"), "default", "only in that picture");
+    }
+
+    /// Every card of the RX 6000's generation, whatever else the word for its kind says, and no other: none that nobody names, and no word that only begins alike.
+    /// (Every word the program makes is asked where it is made: `render/card.rs`.)
+    #[test]
+    fn an_rx_6000_alone_keeps_the_suns_ray_traced_shadows_low() {
+        let keeps = |card: &str, switch: Option<&str>, wine: bool| {
+            let of = |name: &str| match name {
+                CARD => Some(card.to_owned()).filter(|card| !card.is_empty()),
+                SUN_STAYS_LOW => switch.map(str::to_owned),
+                _ => None,
+            };
+            keeps_the_sun_low(of, wine)
+        };
+        for more in ["", "-without-barycentrics", "-without-rays", "-without-barycentrics-without-rays"] {
+            assert!(keeps(&format!("amd-64-rdna2{more}"), None, false) && keeps(&format!("amd-32-rdna2{more}"), None, false), "{more}");
+        }
+        for card in ["amd-64-rdna3", "amd-64-later", "amd-64-rdna20", "amd-64-rdna", "nvidia-32", "intel-32", "other-32-rdna2", "other-32", ""] {
+            assert!(!keeps(card, None, false) && !keeps(card, Some("1"), false), "{card}");
+        }
+        assert!(!keeps("amd-64-rdna2", None, true), "under Linux another driver runs it");
+        // The switch lets through what the player chose.
+        assert_eq!([Some("0"), Some(" off "), Some("no"), Some("1"), Some("")].map(|switch| keeps("amd-64-rdna2", switch, false)), [false, false, false, true, true]);
+    }
+
+    /// One option alone, and its least: the same number the usual engine and this one know as "low".
+    #[test]
+    fn what_stays_low_is_the_suns_ray_traced_shadows_and_nothing_else() {
+        for def in SETTINGS {
+            let low = def.choices.iter().find(|c| c.text == "low").map(|c| c.value);
+            assert_eq!(most_where_the_sun_stays_low(def.key), low.filter(|_| def.key == "rt_directional_shadows"), "{}", def.key);
+        }
+        let here = setting("rt_directional_shadows").unwrap().choices.iter().find(|c| c.text == "low").unwrap().value;
+        assert_eq!(most_where_the_sun_stays_low("rt_directional_shadows"), Some(here));
+    }
+
+    /// What the player chose is what this engine is told, on that card too: his file keeps it, and it counts again once the cause is mended.
+    #[test]
+    fn the_players_own_choice_for_the_sun_is_handed_on_as_it_is() {
+        let asked = Asked::by(|name| (name == CARD).then(|| "amd-64-rdna2".to_owned()));
+        let all = given("rt_directional_shadows = high\n", "", None, false, asked);
+        assert_eq!(all.into_iter().find(|(key, _)| *key == "rt_directional_shadows"), Some(("rt_directional_shadows", "high")));
+    }
+
+    #[test]
+    fn the_log_says_what_was_asked_why_it_stays_low_and_how_to_have_it() {
+        let line = the_sun_stays_low("high");
+        for part in ["(rt_directional_shadows) stay low though high was wanted", "every log of an RX 6000 that ran them higher with 2.2.7 ends with the card lost", "stays in the player's file", "LEONIDA_NATIVE_SUN_STAYS_LOW=0 lets it through"] {
+            assert!(line.contains(part), "{part}: {line}");
+        }
+        assert!(!line.contains('\n') && !line.contains(". "), "one sentence: {line}");
     }
 
     /// What the game keeps in its own file of the PS5 Pro's picture is put right by the start after it.

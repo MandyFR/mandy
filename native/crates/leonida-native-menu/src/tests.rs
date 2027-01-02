@@ -21,14 +21,14 @@ pub(crate) fn one() -> MutexGuard<'static, ()> {
 
 /// An engine that takes everything and writes it down.
 #[derive(Clone, Default)]
-pub(crate) struct Heard(Arc<Mutex<Vec<String>>>, Mac, /* a processor of one part */ bool);
+pub(crate) struct Heard(Arc<Mutex<Vec<String>>>, Mac, /* a processor of one part */ bool, /* the sun's ray-traced shadows stay low */ bool);
 
 /// The screen of the Mac it is on, if it is on one.
 type Mac = Option<(u32, u32)>;
 
 impl Heard {
     pub(crate) fn on_a_mac(screen: (u32, u32)) -> Heard {
-        Heard(Arc::default(), Some(screen), false)
+        Heard(Arc::default(), Some(screen), false, false)
     }
 
     fn write(&self, what: String) {
@@ -61,6 +61,10 @@ impl Engine for Heard {
 
     fn not_here(&self, key: &str) -> Option<&'static str> {
         (self.2 && key == "cores").then_some("one part")
+    }
+
+    fn keeps_the_sun_low(&self) -> bool {
+        self.3
     }
 
     fn next_start(&self, variable: &str, value: &str) {
@@ -138,7 +142,7 @@ fn menu(at: &Folder, settings: &str) -> (Menu, Heard) {
 
 fn menu_on(at: &Folder, settings: &str, mac: Mac) -> (Menu, Heard) {
     std::fs::write(at.0.join("settings.ini"), settings).unwrap();
-    let heard = Heard(Arc::default(), mac, false);
+    let heard = Heard(Arc::default(), mac, false, false);
     let mut menu = Menu::new(&at.0, at.0.join("controls.ini"), Box::new(heard.clone()));
     heard.take();
     menu.open();
@@ -328,7 +332,7 @@ fn a_steam_controller_has_its_rows() {
 fn a_row_with_nothing_to_choose_here_says_why() {
     let _one = one();
     let at = Folder::new("not-here");
-    let heard = Heard(Arc::default(), None, true);
+    let heard = Heard(Arc::default(), None, true, false);
     let mut menu = Menu::new(&at.0, at.0.join("controls.ini"), Box::new(heard.clone()));
     menu.open();
     heard.take();
@@ -690,6 +694,91 @@ fn a_page_goes_back_to_its_defaults_and_the_rest_stays() {
     assert!(said.contains(&"upscaler_mode = quality".to_owned()) && said.contains(&"frame_generation = off".to_owned()), "{said:?}");
     let [settings, ..] = files(&at);
     assert!(settings.contains("color_cine = 0.5") && settings.contains("water_quality = high") && settings.contains("upscaler_mode = default"), "{settings}");
+}
+
+/// A menu over `settings` with a card that keeps the sun's ray-traced shadows low, or with another.
+fn menu_of_a_card(at: &Folder, settings: &str, low: bool) -> (Menu, Heard) {
+    std::fs::write(at.0.join("settings.ini"), settings).unwrap();
+    let heard = Heard(Default::default(), None, false, low);
+    let mut menu = Menu::new(&at.0, at.0.join("controls.ini"), Box::new(heard.clone()));
+    // (It speaks the player's language as it is made, and these tests read English.)
+    i18n::set_language(Some("en"));
+    heard.take();
+    menu.open();
+    menu.place.open = (0..FOLDS.len()).collect();
+    (menu, heard)
+}
+
+/// F1 shows the player's choice, and beside it what runs: no more than low on a card that is lost above it. On another card not a word of it.
+#[test]
+fn f1_says_where_the_suns_ray_traced_shadows_stay_low() {
+    let _one = one();
+    let at = Folder::new("sun-low");
+    let under = Some(("Stays at “Low” on this card".to_owned(), Tone::Warn));
+    // (The picked row, and how often the card on the right gives the reason.)
+    let told = |menu: &Menu| {
+        let mut view = menu.view(Live::default(), None);
+        let Entry::Setting(row) = view.entries.swap_remove(view.selected.unwrap()) else { panic!("a row") };
+        let why = |(says, tone): &&(String, Tone)| *tone == Tone::Warn && says.contains("this kind of card (Radeon RX 6000)") && says.contains("“Low”");
+        (row, view.detail.unwrap().status.iter().filter(why).count())
+    };
+    let sun = Item::of("rt_directional_shadows").unwrap();
+    for (chosen, more) in [("ultra", true), ("high", true), ("medium", true), ("low", false), ("default", false)] {
+        let (mut menu, _) = menu_of_a_card(&at, &format!("rt_directional_shadows = {chosen}\n"), true);
+        go(&mut menu, sun);
+        let (row, why) = told(&menu);
+        assert_eq!((row.under == under, why), (more, 1), "{chosen}: {:?}", row.under);
+        assert!(!row.idle, "it can be chosen ahead");
+        let (mut other, _) = menu_of_a_card(&at, &format!("rt_directional_shadows = {chosen}\n"), false);
+        go(&mut other, sun);
+        let (elsewhere, why) = told(&other);
+        assert_eq!((elsewhere.under == under, why), (false, 0), "{chosen} on another card");
+        assert_eq!(elsewhere.shown, row.shown, "the choice is shown as it is");
+    }
+    // No other row has it.
+    let (mut menu, _) = menu_of_a_card(&at, "rt_local_shadows = high\ndirectional_shadow_quality = high\n", true);
+    for item in every_row(&mut menu).into_iter().filter(|item| *item != sun) {
+        go(&mut menu, item);
+        let (row, why) = told(&menu);
+        assert_eq!((row.under == under, why), (false, 0), "{item:?}");
+    }
+}
+
+/// What is chosen there is written as ever, and this engine is told it: what becomes of it is the engine's.
+#[test]
+fn a_choice_above_what_the_card_takes_is_kept() {
+    let _one = one();
+    let at = Folder::new("sun-kept");
+    let (mut menu, heard) = menu_of_a_card(&at, "", true);
+    menu.choose("rt_directional_shadows", "high");
+    assert_eq!(heard.take(), ["rt_directional_shadows = high"]);
+    assert_eq!(files(&at)[0].lines().filter(|line| line.starts_with("rt_directional_shadows")).collect::<Vec<_>>(), ["rt_directional_shadows = high"]);
+}
+
+/// (A text that is missing in a language would be the English one.)
+#[test]
+fn what_f1_says_of_the_suns_shadows_is_there_in_every_language() {
+    let _one = one();
+    let at = Folder::new("sun-languages");
+    let (mut menu, _) = menu_of_a_card(&at, "rt_directional_shadows = high\n", true);
+    go(&mut menu, Item::of("rt_directional_shadows").unwrap());
+    let mut all = std::collections::BTreeSet::new();
+    let tags: Vec<_> = i18n::languages().map(|(tag, _)| tag).collect();
+    for tag in &tags {
+        i18n::set_language(Some(tag));
+        let low = i18n::text("menu.choice.low");
+        let under = entry(&menu).under.unwrap().0;
+        let status = menu.view(Live::default(), None).detail.unwrap().status;
+        let long: Vec<_> = status.iter().filter(|(says, _)| says.contains("RX 6000")).collect();
+        assert!(under.contains(low) && !under.contains("look.") && !under.contains('{'), "{tag}: {under}");
+        assert!(long.len() == 1 && long[0].0.contains(low) && !long[0].0.contains('{'), "{tag}: {status:?}");
+        // (As they stand in the file: with its own word for low in it an English sentence would pass for another.)
+        for key in ["look.under.stays", "look.status.sun_low"] {
+            assert!(all.insert(i18n::text(key)), "{tag} has no {key} of its own");
+        }
+    }
+    assert!(tags.len() >= 6);
+    i18n::set_language(Some("en"));
 }
 
 /// The words are the usual engine's: every one a row needs is in the catalogue, in every language.

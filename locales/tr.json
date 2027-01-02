@@ -116,6 +116,8 @@
         "look.native.not_here.cores": "Her birinin kendi önbelleği olan iki parçalı işlemciler için, örneğin 12 veya 16 çekirdekli Ryzen 9. Burada seçilecek bir şey yok.",
         "look.native.not_kept": "{0} yazılamadı ({1}): seçimin oyun kapanana kadar geçerli.",
         "look.native.not_yet": "Yerel motorla henüz kullanılamıyor",
+        "look.status.sun_low": "Bu tür kartlarda (Radeon RX 6000) bu gölgeler “{0}” olarak kalır: daha yükseğinde ekran kartı çoğu zaman bir dakika içinde çöküyordu. Seçimin saklanır ve bu düzeltilince yeniden geçerli olur.",
+        "look.under.stays": "Bu kartta “{0}” olarak kalır",
         "look.under.waits": "Sonraki açılışta · şimdi: {0}",
         "look.moment.remade": "Oyun görüntüyü yeniden kuruyor: kısa bir takılma normaldir.",
         "look.moment.textures": "Dokular yavaş yavaş değişir, yüklenmiş olanlar da.",

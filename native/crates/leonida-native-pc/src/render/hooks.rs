@@ -149,6 +149,11 @@ pub(super) fn pipelines_waiting() -> u64 {
     STATE.get().map_or(0, |s| s.r.programs.waiting())
 }
 
+/// How many of the engine's pipelines something was drawn or dispatched with.
+pub(super) fn pipelines_met() -> u64 {
+    STATE.get().map_or(0, |s| s.r.programs.met())
+}
+
 pub(super) fn pictures_given_up() -> u64 {
     STATE.get().map_or(0, |s| s.r.textures.given_up())
 }
@@ -1107,6 +1112,11 @@ extern "system" fn query_ends(ctx: usize, q: usize, i: u32) {
 
 /// The frame is over: the engine has it shown.
 extern "system" fn frame_ends() -> u64 {
+    crate::engine::round::ends_frame(the_frame_ends);
+    original!(O_FRAME_END, fn() -> u64,)
+}
+
+fn the_frame_ends() {
     super::busy::here(super::busy::Role::EndsFrames);
     listening("the frame's end", |s| {
         let ctx = s.frame_end.context();
@@ -1157,7 +1167,6 @@ extern "system" fn frame_ends() -> u64 {
             super::slow::spent(super::slow::On::Report, began);
         }
     });
-    original!(O_FRAME_END, fn() -> u64,)
 }
 
 impl State {

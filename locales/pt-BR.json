@@ -114,6 +114,8 @@
         "look.native.not_here.cores": "Para processadores de duas partes, cada uma com seu cache, como um Ryzen 9 de 12 ou 16 núcleos. Aqui não há o que escolher.",
         "look.native.not_kept": "Não foi possível gravar {0} ({1}): a escolha vale até o jogo terminar.",
         "look.native.not_yet": "Ainda não disponível com o motor nativo",
+        "look.status.sun_low": "Com este tipo de placa (Radeon RX 6000), estas sombras ficam em “{0}”: acima disso a placa de vídeo travava, muitas vezes em menos de um minuto. Sua escolha fica salva e volta a valer quando isso for corrigido.",
+        "look.under.stays": "Com esta placa fica em “{0}”",
         "look.under.waits": "No próximo início · agora: {0}",
         "look.moment.remade": "O jogo refaz a imagem: um breve engasgo é normal.",
         "look.moment.textures": "As texturas mudam aos poucos, também as já carregadas.",

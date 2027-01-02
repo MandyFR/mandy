@@ -1,4 +1,4 @@
-import type { Config, Definition, LaunchOptions, Values } from '../backend/types'
+import type { Config, Definition, Hardware, LaunchOptions, Values } from '../backend/types'
 import { t, tId, type MessageId } from '../i18n/index.svelte'
 import { choiceId } from '../settings/choices'
 import { holdOf, shownUnder } from '../settings/holds'
@@ -12,7 +12,7 @@ import {
   type SettingsTabId,
 } from '../settings/layout'
 import { PS5_PRO, graphicsPreset } from '../settings/profile'
-import { MENU_PREFIX, advancedValue, f1Choice } from '../settings/rules'
+import { MENU_PREFIX, advancedValue, f1Choice, isRx6000 } from '../settings/rules'
 import { onMac } from '../util'
 import { minimizesByDefault } from './playWindow.svelte'
 import type { ThemeId } from './theme'
@@ -169,6 +169,28 @@ export function nativeLack(row: LayoutRow, value: RowValue, definition: Definiti
   if (definition.native === null) return 'native.row.none'
   const text = typeof value === 'boolean' ? (value ? 'on' : 'off') : String(value)
   return text === 'default' || definition.native.includes(text) ? null : 'native.row.choice'
+}
+
+/** The choices of the sun's ray-traced shadows above Low, and the variable that lets them through on a card that keeps them there. */
+const SUN_ABOVE_LOW: readonly unknown[] = ['medium', 'high', 'ultra']
+const SUN_STAYS_LOW = 'LEONIDA_NATIVE_SUN_STAYS_LOW'
+
+/**
+ * Why the native engine does not go by the choice made on this card: a Radeon RX 6000 is lost in the sun's ray-traced
+ * shadows above Low, so they stay there (`keeps_the_sun_low`, native/crates/leonida-native-menu/src/does.rs). Null: it does.
+ */
+export function nativeHold(
+  row: LayoutRow,
+  value: RowValue,
+  hardware: Hardware | null | undefined,
+  advanced: string,
+): MessageId | null {
+  const { source } = row
+  if (source.kind !== 'setting' || source.key !== 'rt_directional_shadows') return null
+  if (!SUN_ABOVE_LOW.includes(value) || !isRx6000(hardware)) return null
+  return ['0', 'off', 'false', 'no'].includes(advancedValue(advanced, SUN_STAYS_LOW).toLowerCase())
+    ? null
+    : 'native.row.sun_low'
 }
 
 /** The state of one row: its value, whether it is at its default and whether a row it depends on greys it out. */

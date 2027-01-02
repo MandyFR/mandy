@@ -82,6 +82,11 @@ const NAMES: [&str; KINDS] = [
     "waiting for the memory's books",
     "giving memory back",
 ];
+/// What a wait of this kind is called.
+pub(crate) fn called(kind: usize) -> &'static str {
+    NAMES[kind]
+}
+
 /// How many of the longest are told of at a time.
 const TOLD: usize = 4;
 /// Less than this of anything is not worth a word.
@@ -613,6 +618,8 @@ impl Slow {
     pub(super) fn frame(&mut self, number: u64, took: Duration, usual: Duration) -> Option<String> {
         let longest = LONGEST.each_ref().map(|n| Duration::from_nanos(n.swap(0, Relaxed)));
         let over = whose::BOOKS.next(whose::clock(Instant::now()));
+        // (Each picture has its own, whether it took long or not.)
+        let round = crate::engine::round::next();
         let now = SPENT.each_ref().map(|s| s.each_ref().map(|n| n.load(Relaxed)));
         let mut of = now;
         for (new, old) in of.iter_mut().flatten().zip(self.before.iter().flatten()) {
@@ -629,7 +636,9 @@ impl Slow {
         }
         (took > felt()).then(|| {
             let most = whose::BOOKS.threads(over).into_iter().find(|(thread, _)| !busy::beside(*thread));
-            went_to(number, took, usual, &longest, &of, most.map(|(thread, waited)| (name(thread), waited)).as_ref())
+            let (named, round) = crate::engine::round::told(round);
+            let line = went_to(number, took, usual, &longest, &of, most.map(|(thread, waited)| (name(thread), waited)).as_ref(), named);
+            round.map_or_else(|| line.clone(), |round| format!("{line}; {round}"))
         })
     }
 
@@ -687,15 +696,16 @@ fn name(thread: u32) -> String {
 
 /// What a long frame's time went to: of each kind the longest one, for those side by side do not add up, and how many there were. Then `most`, the
 /// thread that waited most and what for, all its waits together: one after the other they do add up. What is left when the usual time and the longer
-/// of the two, the longest wait of all or that thread's, are taken away is the engine's own, the card's or Windows'.
-fn went_to(number: u64, took: Duration, usual: Duration, longest: &[Duration; KINDS], of: &Sums, most: Option<&(String, Sums)>) -> String {
+/// of the two, the longest wait of all or that thread's, are taken away is the engine's own, the card's or Windows'. So is not what has a name in the render
+/// thread's round (`named`, [`crate::engine::round`]), if that is longer still.
+fn went_to(number: u64, took: Duration, usual: Duration, longest: &[Duration; KINDS], of: &Sums, most: Option<&(String, Sums)>, named: Duration) -> String {
     /// A thread that waited less in all is not worth a word, and no more kinds of its waits are named.
     const LEAST: Duration = Duration::from_millis(1);
     const KINDS_NAMED: usize = 3;
     let mut held: Vec<_> = longest.iter().zip(of).zip(NAMES).map(|((&time, &[_, n]), name)| (time, n, name)).filter(|h| h.0 >= LITTLE).collect();
     held.sort_by_key(|h| std::cmp::Reverse(h.0));
     let waited = most.map_or(Duration::ZERO, |(_, waited)| Duration::from_nanos(waited.iter().map(|[time, _]| time).sum())).min(took);
-    let left = took.saturating_sub(usual).saturating_sub(held.first().map_or(waited, |h| h.0.max(waited)));
+    let left = took.saturating_sub(usual).saturating_sub(held.first().map_or(waited, |h| h.0.max(waited)).max(named));
     let mut line = format!("long frame {number}: {:.1} ms, usual {:.1}; the longest of each kind:", ms(took), ms(usual));
     for (time, n, name) in &held {
         let _ = write!(line, " {name} {:.1} ms ({n}),", ms(*time));
@@ -850,6 +860,11 @@ mod tests {
 
     /// The line of a frame of 200 ms where 16.7 are usual, whose longest waits were these and which has one thread that waited so long, so often.
     fn line_of(longest: &[(On, f64)], thread: Option<&[(On, f64, u64)]>) -> String {
+        line_with(longest, thread, 0.0)
+    }
+
+    /// The same where so much has a name in the render thread's round.
+    fn line_with(longest: &[(On, f64)], thread: Option<&[(On, f64, u64)]>, named: f64) -> String {
         let time = |ms: f64| Duration::from_secs_f64(ms / 1000.0);
         let (mut each, mut of, mut waited) = ([Duration::ZERO; KINDS], Sums::default(), Sums::default());
         for &(on, ms) in longest {
@@ -859,7 +874,42 @@ mod tests {
             waited[on as usize] = [time(ms).as_nanos() as u64, n];
             of[on as usize][1] = n;
         }
-        went_to(7, time(200.0), time(16.7), &each, &of, thread.map(|_| ("12 (engine: records lists)".to_owned(), waited)).as_ref())
+        went_to(7, time(200.0), time(16.7), &each, &of, thread.map(|_| ("12 (engine: records lists)".to_owned(), waited)).as_ref(), time(named))
+    }
+
+    /// Each picture has its round, whether it took long or not: one that was late behind an ordinary picture is not told of with a later long one.
+    #[test]
+    fn a_long_frame_has_the_round_of_its_own_picture() {
+        use crate::engine::round::tests::{begins_here, ends_here, made_up};
+        let (ms, mut slow) = (Duration::from_millis, Slow::default());
+        let mut frame = |number, took| slow.frame(number, ms(took), ms(16));
+        // (Others' tests may note waits meanwhile, so that less is left: never more.)
+        let left = |line: &str| line.split(" unexplained ").nth(1).and_then(|rest| rest.split(" ms").next()?.parse::<f64>().ok());
+        begins_here(0, 1, 0, 0);
+        for number in 0..31 {
+            made_up(16, 5);
+            assert_eq!(frame(number, 16), None);
+        }
+        made_up(65, 54);
+        let line = frame(31, 66).expect("a line");
+        assert!(left(&line).is_some_and(|left| left <= 1.1) && line.contains("; the render thread's round took 65.0 ms"), "{line}");
+        let line = frame(32, 53).expect("a line");
+        assert!(line.ends_with("; no round of the render thread's ended for this picture"), "{line}");
+        made_up(70, 60);
+        assert_eq!(frame(33, 17), None);
+        let line = frame(34, 60).expect("a line");
+        assert!(line.ends_with("; no round of the render thread's ended for this picture"), "{line}");
+        ends_here();
+        assert!(!frame(35, 60).expect("a line").contains("render thread's"));
+    }
+
+    #[test]
+    fn what_has_a_name_in_the_render_threads_round_is_not_unexplained() {
+        let left = |longest: &[(On, f64)], named| line_with(longest, None, named).split(" unexplained ").nth(1).map(str::to_owned);
+        assert_eq!(left(&[(On::Programs, 10.3)], 0.0).as_deref(), Some("173.0 ms"));
+        assert_eq!(left(&[(On::Programs, 10.3)], 9.0).as_deref(), Some("173.0 ms"), "they lie beside each other");
+        assert_eq!(left(&[(On::Programs, 10.3)], 150.3).as_deref(), Some("33.0 ms"));
+        assert_eq!(left(&[], 500.0).as_deref(), Some("0.0 ms"));
     }
 
     #[test]

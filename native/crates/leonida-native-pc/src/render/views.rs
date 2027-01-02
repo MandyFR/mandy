@@ -35,6 +35,7 @@ use super::cvv;
 use super::decode::{self, BufferView, Form, Why};
 use super::fast::Map;
 use super::files::{self, FileTexture, Files, For, Seen, Shows};
+use super::files_card::small::{Small, Taken};
 use super::fresh::{Behind, Of};
 use super::ours::{self, Kind};
 use super::places::Places;
@@ -415,6 +416,8 @@ unsafe fn sum(address: u64, size: u32) -> u64 {
 enum Keep {
     Ours(Arc<Tex>),
     File(FileTexture),
+    /// What a list took along ([`Views::took_along`]): no lasting slot shows it.
+    Along(Taken),
 }
 
 /// Beside a texture's address in [`Views::stands_in`] (an interface lies on 8 bytes at least): the slot was seen to keep that very texture. Whoever writes
@@ -1463,6 +1466,7 @@ impl Views {
         match kept.get(&slot) {
             Some(Keep::Ours(t)) => is(&t.resource) || t.twins().is_some_and(|t| t.of.iter().flatten().any(is)),
             Some(Keep::File(t)) => is(t.resource()),
+            Some(Keep::Along(t)) => is(t.resource()),
             None => false,
         }
     }
@@ -1480,6 +1484,7 @@ impl Views {
         let itself = match kept.get(&slot) {
             Some(Keep::Ours(t)) => t.resource.as_raw() as usize,
             Some(Keep::File(t)) => t.resource().as_raw() as usize,
+            Some(Keep::Along(t)) => t.resource().as_raw() as usize,
             None => 0,
         };
         if stood == 0 || itself != stood & !SEEN_KEPT {
@@ -1660,6 +1665,11 @@ impl Views {
     /// `last`: as for [`Self::stands`]. `single`: the engine wrote the record of a lasting view by itself. It does so in place whenever it has more or fewer levels
     /// of a texture it streams, while lists that read the view before are on their way. So that one waits for the next heap where a texture of the files is shown.
     fn describe_with(&self, slot: u32, r: &Says, last: bool, single: bool) {
+        self.describe_or_give(slot, r, last, single, None);
+    }
+
+    /// `along`: where a small picture goes that somebody may take along ([`Self::transient_or_along`]).
+    fn describe_or_give(&self, slot: u32, r: &Says, last: bool, single: bool, along: Option<&mut Option<(Arc<Small>, [u32; 10])>>) {
         match r {
             Says::Constant { address, size } => {
                 self.counts.constants.fetch_add(1, Relaxed);
@@ -1686,7 +1696,7 @@ impl Views {
                         } else if files::is_handle(address) {
                             self.streamed(slot, address, desc.as_ref(), single);
                         } else {
-                            self.in_memory(slot, address, &shape, desc.as_ref(), single);
+                            self.in_memory(slot, address, &shape, desc.as_ref(), single, along);
                         }
                     }
                     None => {
@@ -1722,7 +1732,7 @@ impl Views {
                     match self.textures.copied_at(address).map(|o| (o, resources::what(o))) {
                         Some((object, Some(What::Texture { desc: shape, .. }))) => self.own(slot, object, &shape, Some(&words), false),
                         _ if files::is_handle(address) => self.streamed(slot, address, Some(&words), single),
-                        _ => self.in_memory(slot, address, resource, Some(&words), single),
+                        _ => self.in_memory(slot, address, resource, Some(&words), single, along),
                     }
                 }
             }
@@ -1889,6 +1899,22 @@ impl Views {
         }
     }
 
+    /// The same, but a small picture that is on its way to the card because the title wrote it is given to the caller, with the view's words: his list may take it along
+    /// ([`Self::took_along`]). Then nothing is written into the slot. `None`: what there is to see is in it.
+    ///
+    /// # Safety
+    /// As [`Self::record`].
+    pub(super) unsafe fn transient_or_along(&self, slot: u32, record: u64) -> Option<(Arc<Small>, [u32; 10])> {
+        self.counts.transient.fetch_add(1, Relaxed);
+        let mut along = None;
+        // SAFETY: the caller's.
+        match unsafe { self.read(record) } {
+            Some(r) => self.describe_or_give(slot, &r, false, false, Some(&mut along)),
+            None => self.null(slot, 4),
+        }
+        along
+    }
+
     /// The bytes a view made for one draw shows, if it is one of raw bytes for shaders to read: their address and number.
     ///
     /// # Safety
@@ -2013,6 +2039,7 @@ impl Views {
         match shard.get(&slot)? {
             Keep::Ours(t) => Some((t.view(None, false)?.0, Some(t.clone()))),
             Keep::File(t) => Some((t.words, None)),
+            Keep::Along(_) => None,
         }
     }
 
@@ -2056,6 +2083,7 @@ impl Views {
         shard.get(&slot).map(|k| match k {
             Keep::Ours(t) => format!("tex{}", t.id),
             Keep::File(t) => super::listing::file(t),
+            Keep::Along(_) => "a list's own".into(),
         })
     }
 
@@ -2270,9 +2298,18 @@ impl Views {
     }
 
     /// A view of a texture the title fills itself, in memory of its own.
-    fn in_memory(&self, slot: u32, address: u64, shape: &[u32; 14], words: Option<&[u32; 10]>, single: bool) {
-        match self.files.plain(address, shape) {
-            Some(handle) => self.streamed(slot, handle, words, single),
+    fn in_memory(&self, slot: u32, address: u64, shape: &[u32; 14], words: Option<&[u32; 10]>, single: bool, along: Option<&mut Option<(Arc<Small>, [u32; 10])>>) {
+        match self.files.plain_or_along(address, shape) {
+            Some((handle, small)) => {
+                if let Some(along) = along {
+                    *along = small.and_then(|small| small.view(words).map(|words| (small, words)));
+                    if along.is_some() {
+                        self.counts.files.fetch_add(1, Relaxed);
+                        return;
+                    }
+                }
+                self.streamed(slot, handle, words, single);
+            }
             None => {
                 self.turn(slot, None);
                 self.why_of("a texture in the title's memory that nobody can lay out", || format!("slot {slot}: {address:#x}, {shape:x?}"));
@@ -2313,6 +2350,53 @@ impl Views {
             self.past(k, to);
         }
         true
+    }
+
+    /// Whether a texture of the files is on its way to the slot, be it worth waiting for or not.
+    #[inline]
+    pub(super) fn is_on_its_way(&self, slot: u32) -> bool {
+        self.slots[slot as usize].waits.load(Acquire) & COMING != 0
+    }
+
+    /// A small picture of the title's that is on its way to the slot, for a list to take along ([`files_card::small`](super::files_card::small)): the slot's turn, the picture,
+    /// and the view's words.
+    pub(super) fn to_take_along(&self, slot: u32) -> Option<(u32, Arc<Small>, [u32; 10])> {
+        // (Who knows the slot's picture is asked, and not whether the title wrote it since the view was: the view may be younger.)
+        if !self.is_on_its_way(slot) {
+            return None;
+        }
+        let turn = self.turns[slot as usize].load(Acquire);
+        let (small, words) = self.files.small_in(slot, turn)?;
+        Some((turn, small, words))
+    }
+
+    /// Slot `to` of the ring shows what the open list took along. (Whoever records keeps that as long as the list is open.)
+    pub(super) fn took_along(&self, to: u32, taken: &Taken, words: &[u32; 10]) {
+        // (A draw's own view: only lists that are sent after this read it, so nobody waits for its memory on a Mac.)
+        self.texture(to, taken.resource(), Some(words), false, To::Now, (0, Of::Files, false));
+    }
+
+    /// The list that took this along has ended: it is kept until the card is through with that.
+    pub(super) fn keeps_along(&self, taken: Taken) {
+        self.past(Keep::Along(taken), To::Now);
+    }
+
+    /// How often somebody waited for a texture ([`Self::bring`]), and how often in vain.
+    #[cfg(test)]
+    pub(super) fn waited_so_far(&self) -> [u64; 2] {
+        [&self.counts.brought, &self.counts.without].map(|n| n.load(Relaxed))
+    }
+
+    /// The textures lists took along that are kept for them.
+    #[cfg(test)]
+    pub(super) fn kept_along(&self) -> Vec<usize> {
+        let old = self.old.lock().unwrap_or_else(|e| e.into_inner());
+        old.iter().filter_map(|(.., k)| if let Keep::Along(t) = k { Some(t.resource().as_raw() as usize) } else { None }).collect()
+    }
+
+    /// Whether the slot is still in this turn.
+    pub(super) fn is_in_turn(&self, slot: u32, turn: u32) -> bool {
+        self.turns[slot as usize].load(Acquire) == turn
     }
 
     /// Whether the slot waits for a texture of the files that is worth waiting for ([`Self::bring`]).
@@ -2547,7 +2631,7 @@ impl Views {
             format!("; {} typed empty texture UAVs written", c.empty_uavs_kept.load(Relaxed))
         };
         format!(
-            "views: {} own slots of borrowers emptied, {} slots found with a texture they did not keep; {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many (not handed out: what wanted them was left out), {} waited for; showing nothing: {n:?}; {naming} slots name something by a short address, in {named} granules of the second ones{kept}{} ({} times since the start what came was there already, {} times the engine's own writes put something else in place of a texture of the files at once){}",
+            "views: {} own slots of borrowers emptied, {} slots found with a texture they did not keep; {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many (not handed out: what wanted them was left out), {} waited for; showing nothing: {n:?}; {naming} slots name something by a short address, in {named} granules of the second ones{kept}{} ({} times since the start what came was there already, {} times the engine's own writes put something else in place of a texture of the files at once){}{}",
             c.vacated.load(Relaxed),
             c.stale.load(Relaxed),
             c.ended.load(Relaxed),
@@ -2586,6 +2670,7 @@ impl Views {
             c.files_same.load(Relaxed),
             c.replaced.load(Relaxed),
             self.heaps.line(),
+            self.files.small_line(),
         )
     }
 }
