@@ -22,6 +22,10 @@
 //! something else in the register there, and the level is a coarse one by accident. Here it is the
 //! level this pixel's own coordinate asks for.
 //!
+//! What of this is the same number is made once (`LEONIDA_NATIVE_SHADER_CHANGES_ONCE`): a coordinate that comes from above as it is changes there by what the card
+//! says where the quad is whole, so there is nothing to choose; two reads at one place in one block choose once; and a value whose changes were taken
+//! in a block further up is not asked for again.
+//!
 //! Left as they are: a read none of whose coordinates comes from such a change, one at a coordinate
 //! that a loop of one block makes around it, one through a view whose shape is not known, a
 //! comparison, a question which level a read would take.
@@ -76,6 +80,8 @@ struct Above {
     taken: HashMap<(usize, V), [V; 2]>,
     steps: HashMap<(usize, usize, V), Change>,
     joined: HashMap<(usize, V), Change>,
+    /// Per block and coordinates of a read there: their changes behind the card's own ([`Module::card_first`]).
+    chosen: HashMap<(usize, Vec<V>), Vec<[V; 2]>>,
     /// The read being rewritten: its block, and the instructions there were before.
     read: usize,
     from: usize,
@@ -518,8 +524,17 @@ impl Module {
     /// card's compiler is free to work it out where it is used, behind the branch, where it is zero
     /// again (RTX 4070).
     fn taken_at(&mut self, a: &mut Above, at: usize, x: V) -> [V; 2] {
-        if let Some(&taken) = a.taken.get(&(at, x)) {
-            return taken;
+        // (Further up, where the quad is whole as well, it is the same value with the same changes.)
+        let mut up = at;
+        loop {
+            if let Some(&taken) = a.taken.get(&(up, x)) {
+                a.taken.insert((at, x), taken);
+                return taken;
+            }
+            if up == 0 || !crate::emit::changes_once() {
+                break;
+            }
+            up = a.tree.idom[up];
         }
         let (float, value) = (self.float(), self.as_float(at, x));
         let [first, across, down] = [0, 1, 2].map(|lane| {
@@ -782,17 +797,43 @@ impl Module {
             })
             .collect();
         let mut any = None;
+        // (Any bit but a sign's: one question for all of them.)
+        let once = crate::emit::changes_once();
+        let word = self.int(32);
         for &x in card.iter().flatten() {
-            let some = self.cmp(here, pred::UNE, x, zero);
+            let some = if once {
+                self.cast(here, Cast::Bitcast, x, word)
+            } else {
+                self.cmp(here, pred::UNE, x, zero)
+            };
             any = Some(match any {
                 Some(any) => self.bin(here, Bin::Or, any, some),
                 None => some,
             });
         }
-        let any = any.expect("a read has a coordinate");
+        let mut any = any.expect("a read has a coordinate");
+        if once {
+            let (sizes, nothing) = (self.i32(0x7fff_ffff), self.i32(0));
+            let bits = self.bin(here, Bin::And, any, sizes);
+            any = self.cmp(here, pred::NE, bits, nothing);
+        }
         for (change, card) in changes.iter_mut().zip(card) {
             change.by = [0, 1].map(|way| self.select(here, any, card[way], change.by[way]));
         }
+    }
+
+    /// Whether `changes` are those of the `coordinates` themselves, as they stand at the end of block `at` or alike in the whole quad: then the card, where it has
+    /// any, has the same.
+    fn are_from_above(&self, a: &Above, at: usize, coordinates: &[V], changes: &[Change]) -> bool {
+        coordinates.iter().zip(changes).all(|(&v, change)| {
+            let mut of = v;
+            while let V::Inst(i) = of
+                && let Op::Cast(Cast::Bitcast, x) = self.insts[i as usize].op
+            {
+                of = x;
+            }
+            !Self::differs(a, v) || a.taken.get(&(at, of)) == Some(&change.by)
+        })
     }
 
     /// The rewrite of the module's notes; how many reads changed.
@@ -844,6 +885,7 @@ impl Module {
             taken: HashMap::new(),
             steps: HashMap::new(),
             joined: HashMap::new(),
+            chosen: HashMap::new(),
             read: 0,
             from: 0,
             ends: false,
@@ -879,6 +921,7 @@ impl Module {
             a.taken.retain(|_, v| v.iter().all(before));
             a.steps.retain(|_, v| v.by.iter().all(before));
             a.joined.retain(|_, v| v.by.iter().all(before));
+            a.chosen.retain(|_, v| v.iter().flatten().all(before));
         }
         changed
     }
@@ -906,7 +949,17 @@ impl Module {
         if !changes.iter().any(|x| x.known) {
             return false;
         }
-        self.card_first(here, coordinates, &mut changes);
+        if !crate::emit::changes_once() {
+            self.card_first(here, coordinates, &mut changes);
+        } else if !self.are_from_above(a, at, coordinates, &changes) {
+            let place = (here, coordinates.to_vec());
+            if let Some(chosen) = a.chosen.get(&place) {
+                changes.iter_mut().zip(chosen).for_each(|(change, &by)| change.by = by);
+            } else {
+                self.card_first(here, coordinates, &mut changes);
+                a.chosen.insert(place, changes.iter().map(|x| x.by).collect());
+            }
+        }
         let float = self.float();
         let mut by: Vec<[V; 2]> = changes.iter().map(|x| x.by).collect();
         if read.code == SAMPLE_BIAS && args[BIAS] != self.f32(0) {

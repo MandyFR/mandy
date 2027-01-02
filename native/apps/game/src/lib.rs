@@ -32,5 +32,11 @@ extern "system" fn begin() -> usize {
         // SAFETY: an option of the version this is built with, set before anything else is asked of it.
         unsafe { mi_option_set_default(option, value) };
     }
-    leonida_native_pc::start::begin()
+    let entry = leonida_native_pc::start::begin();
+    // SAFETY (both): no requirement.
+    if leonida_native_pc::start::gives_back_aside(|| unsafe { mi_arenas_purge() }) {
+        // (Nothing is due by itself any more: whoever came along did it for all threads, one that records a frame as well as any other.)
+        unsafe { mi_option_set(mi_option_purge_delay, std::ffi::c_long::MAX) };
+    }
+    entry
 }

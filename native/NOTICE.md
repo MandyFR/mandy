@@ -2117,6 +2117,16 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
   `engine/hand_over.rs` (`6c821b9a`), which comes from MochaMishu's LarpSandwich Native (GPL-3.0-or-later). The code put into the engine's is theirs; what it is compared with before, the switches and the
   tests on the player's own program are after ours.
 
+`crates/leonida-native-pc/src/engine/instance_blocks.rs` and `engine/held_pages.rs`
+
+- After Xiaohu 4.2.1 (`ff46437`, GPL-3.0-or-later), its `engine/instance_batch.rs` and the sweep of its `engine/cpu_hotspots.rs`: that a thread takes places by the block, when it
+  may not, and that empty places are passed over many at a time. Written anew, with tests on the player's own program.
+
+`crates/leonida-native-pc/src/system/stays.rs`
+
+- After recompdev/tequila (`11402730`, GPL-3.0-or-later), its `large_pages.rs`: that our own allocator gives memory back later on a PC with more than 20 GiB. The thread that does it, and
+  the pool, are ours.
+
 `crates/leonida-native-pc/src/render/before_input.rs`, its tests in `render/pace.rs`, and `limited_elsewhere` and `held_already` in `render/reflex.rs`
 
 - From recompdev/tequila (`59c9a124`, by thefrizzynero, GPL-3.0-or-later): how ticks are moved by what pictures wait for their turn, and the simulated engine of the tests. It
@@ -2179,6 +2189,11 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 - From [EngineHook](https://git.gtahub.st/SavageCore/EngineHook) 3.5.1 (`d6218c2`, GPL-3.0-or-later), by the EngineHook authors, its `fix_part_list`, `fix_reset_order` and `fix_node_lock`: what
   goes wrong in the three places, and the bytes that put it right. Ours, `half_done.rs` and `node_step.rs` (both engines): that all places of one are changed or none, and the tests, two of
   which run the title's own function from the player's copy both ways.
+
+`pack/crates/leonida-native-shader/src/emit/bitcode/opt/sides.rs` (what two sides of a branch do alike is done once)
+
+- After [EngineHook](https://git.gtahub.st/system/EngineHook-archive) 3.2 (`9c2af4a`, `dfd0ad8`, GPL-3.0-or-later), by the EngineHook authors: the idea and its limits, from
+  `improve/arms.rs` and `improve/twins.rs` of its decompiler. That one works on a tree of statements and ours on blocks and joins: no code is taken.
 
 `../crates/leonida-gpu/src/pipeline/unanswered.rs`, `../apps/leonida/src/warm.rs` and `first_start.rs`
 

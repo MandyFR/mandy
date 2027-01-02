@@ -1,0 +1,50 @@
+# The objects of 64 batches against the view, their cones and the depth of the picture before: what is seen goes into one of four lists.
+rounds 16
+dispatch 64 1 1
+root 1 0 20               # bytes from one list's count to the next
+root 1 1 200              # the scene: transforms first, the batches behind them
+# The view: where the batches and the transforms begin, no turn and no shift, 60 degrees or so with the depth turned round, twice.
+t128 = 0.0
+t128 @0 = 120000 0
+t128 @3 = 1.0 0.0 0.0 0.0  0.0 1.0 0.0 0.0  0.0 0.0 1.0 0.0  0.1 -0.2 0.3 0.0
+t128 @19 = 1.0 0.0 0.0 0.0  0.0 1.7 0.0 0.0  0.0 0.0 0.0 1.0  0.0 0.0 0.1 0.0
+t128 @35 = 1.0 0.0 0.0 0.0  0.0 1.7 0.0 0.0  0.0 0.0 0.0 1.0  0.1 -0.34 0.1 0.3
+t128 @51 = 3.0 -2.0 1.5 0x00010000
+t128 @55 = 0.3 0.8 0.52
+t128 @58 = 0.5 1.0 -2.0
+t129 @17 = 1280.0 720.0
+kind h200 raw
+size h200 32768
+h200 f -0.06 0.06
+h200 @3+4 f -20 60
+# A batch: mesh and tests, transform, base, first object and instance, list, remap.
+h200 @30000+6*64 one 0x0700012c 0x0700012d 0x0600012c 0x0500012d 0x0300012c 0x0f00012d 0x0000012c 0x0700012e
+h200 @30001+6*64 one 0 0 0 0x4c000000
+h200 @30001+6*64 bits 0 9 u 0 400
+h200 @30002+6*64 = 0
+h200 @30003+6*64 one 0 0 64
+h200 @30003+6*64 bits 16 16 u 0 400
+h200 @30004+6*64 one 0 0x00101000 0x00202000 0x80303000
+h200 @30005+6*64 = 0
+size s0 1024 512
+mips s0 6
+one s0
+s0 log 0.0006 0.02
+# Meshes: how many objects (and the material of all), then radius and box of each.
+kind h300 raw
+h300 u 0 0xffffffff
+h300 @0 = 0x20060096 0 0
+h300 @3+4 bits 16 16 u 0x3c00 0x5400
+h300 @5+4 bits 28 4 u 0 3
+kind h301 raw
+h301 u 0 0xffffffff
+h301 @0 = 0x20000040 0 0
+h301 @3+4 bits 16 16 u 0x3c00 0x5400
+h301 @5+4 bits 28 4 u 0 1
+kind h302 raw
+h302 u 0 0xffffffff
+h302 @0 = 0x20000000 0 0
+size u1 65536
+sorted u1
+u1 = 0x77777777
+edges h200@0-29999 s0 t128@3-60 h300@3-16383 h301@3-16383

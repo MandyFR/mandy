@@ -115,6 +115,12 @@ impl Made {
             .position(|b| b.phis.contains(&i) || b.body.contains(&i))
     }
 
+    fn calls(&self, name: &str) -> usize {
+        let m = &self.s.m;
+        let is = |i: &u32| matches!(m.insts[*i as usize].op, Op::Call(f, _) if m.funcs[f as usize].name == name);
+        m.blocks.iter().flat_map(|b| &b.body).filter(|i| is(i)).count()
+    }
+
     fn op(&self, v: V) -> Op {
         let V::Inst(i) = v else { panic!("{v:?}") };
         self.s.m.insts[i as usize].op.clone()
@@ -130,26 +136,32 @@ impl Made {
         let block = self.block_of(read);
         let made = (0..width).map(|k| {
             let mut gradient = args[10 + 3 * way + k];
+            if let V::Const(_) = gradient {
+                return gradient;
+            }
             // (a bias multiplies them)
             if let Op::Bin(Bin::Mul, own, by) = self.op(gradient)
                 && self.call(by).0 == "dx.op.unary.f32"
             {
                 gradient = own;
             }
+            // (the coordinate's own, taken above: nothing to choose)
             let Op::Select(any, card, made) = self.op(gradient) else {
-                panic!("no choice")
+                assert_eq!(self.change(gradient, way).0, args[COORDINATES + k]);
+                return gradient;
             };
             let (name, of) = self.call(card);
             assert_eq!((name, of[1]), ("dx.op.unary.f32", args[COORDINATES + k]));
             let code = self.s.m.int_k(of[0]).map(|k| k.1);
             assert_eq!(code, Some(u64::from(COARSE[way])));
             let (mut asked, mut left) = (Vec::new(), vec![any]);
+            let number = |v: V| self.s.m.int_k(v).map(|k| k.1);
             while let Some(v) = left.pop() {
                 match self.op(v) {
                     Op::Bin(Bin::Or, a, b) => left.extend([a, b]),
-                    Op::Cmp(pred::UNE, a, b) if self.s.m.float_k(b) == Some(0.0) => {
-                        asked.push(a)
-                    }
+                    Op::Cmp(pred::NE, a, b) if number(b) == Some(0) => left.push(a),
+                    Op::Bin(Bin::And, a, b) if number(b) == Some(0x7fff_ffff) => left.push(a),
+                    Op::Cast(Cast::Bitcast, a) => asked.push(a),
                     other => panic!("{other:?}"),
                 }
             }
@@ -222,7 +234,10 @@ fn layers_read_with_changes_made_where_their_coordinates_join() {
     p.end(at, sum);
     assert_eq!(p.s.m.layer_gradients(), 8);
     assert_eq!(p.s.m.well_formed(), Ok(()));
-    for (arm, above, own, far) in reads {
+    // Four values of three pixels: taken where the first layer's branch is decided, and there for all layers behind it.
+    assert_eq!(p.calls("dx.op.quadReadLaneAt.f32"), 12);
+    let above = reads[0].1;
+    for (arm, _, own, far) in reads {
         assert_eq!((p.block_of(own), p.block_of(far)), (Some(arm), Some(arm)));
         for way in 0..2 {
             let changes = p.gradients(own, way, 2);
@@ -333,7 +348,8 @@ fn changes_follow_the_steps_that_made_the_coordinate() {
         assert_eq!((of(g[0]), g[1]), (x, zero));
     }
     let (_, args) = p.call(third);
-    for &v in args[10..12].iter().chain(&args[13..15]) {
+    assert_eq!([args[11], args[14]], [zero; 2]);
+    for v in [args[10], args[13]] {
         let Op::Bin(Bin::Mul, _, by) = p.op(v) else {
             panic!("no bias")
         };
@@ -601,6 +617,37 @@ fn the_changes_of_a_choice_behind_the_branch_join_as_it_does() {
         assert_eq!(of, [((y, Some(entry)), b), ((x, Some(entry)), a)]);
         assert_eq!(p.change(g[1], way).0, y);
     }
+}
+
+/// Two layers at a place from above, and two at one made behind the branch: the first two ask the card for nothing, for it would say the same; the others ask
+/// it once.
+#[test]
+fn what_the_card_would_say_the_same_of_is_not_asked() {
+    let of = |within: bool| {
+        let mut p = Made::new(2);
+        let entry = p.s.entry;
+        let [x, y, z, w] = p.input;
+        let has = p.over(entry, z, 0.5);
+        let (arm, next) = p.branch(entry, has);
+        let place = if within { [x, y].map(|v| p.s.m.bin(arm, Bin::Mul, v, w)) } else { [x, y] };
+        let zero = p.s.m.f32(0);
+        let mut sum = zero;
+        let reads = [0, 1].map(|_| p.read(arm, p.view, &place, None, &mut sum));
+        p.s.m.terminate(arm, Term::Br(next));
+        let out = p.joined(next, entry, zero, arm, sum);
+        p.end(next, out);
+        assert_eq!(p.s.m.layer_gradients(), 2);
+        assert_eq!(p.s.m.well_formed(), Ok(()));
+        let given = reads.map(|r| p.call(r).1[10..16].to_vec());
+        assert_eq!(given[0], given[1]);
+        for way in 0..2 {
+            let made = p.gradients(reads[0], way, 2);
+            assert!(within || (0..2).all(|k| p.change(made[k], way) == ([x, y][k], Some(entry))));
+        }
+        let choices = p.s.m.blocks[arm].body.iter().filter(|&&i| matches!(p.s.m.insts[i as usize].op, Op::Select(..) | Op::Cmp(..))).count();
+        (p.calls("dx.op.unary.f32"), choices)
+    };
+    assert_eq!([of(false), of(true)], [(0, 0), (4, 5)]);
 }
 
 /// A value combined over its quad, by reads at the four lanes or by exchanges, is the
