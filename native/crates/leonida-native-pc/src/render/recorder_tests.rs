@@ -1456,6 +1456,40 @@ fn a_row_that_a_dispatch_reads_ends() {
     d.quiet();
 }
 
+/// Every kind of line, slots with nothing in them and bytes that still go to the card: a table is the same whether the objects it names were asked for ahead
+/// or not, and what waits is brought once.
+#[test]
+fn a_table_is_the_same_whether_its_objects_are_asked_for_ahead() {
+    let Some(mut d) = Desk::new("tables ahead", &[], &[]) else { return };
+    let layout = d.layout(9, &[(2, 0), (3, 4), (6, 1)], &[(5, 2), (7, 7)], &[(3, 3), (4, 8), (8, 5)]);
+    d.bind(0, 2, d.record(9));
+    d.bind(0, 3, d.record(TITLE - 1));
+    d.bind(1, 5, d.record(8));
+    d.constants(3, ARENA + 0x100, 64);
+    d.bind(2, 4, d.record(20));
+    let nulls = [0x1110u64, 0x2220, 0x3330];
+    d.r.engine.nulls.iter().zip(nulls).for_each(|(&at, null)| put(at, null));
+    let mut roots = Roots::at([TABLE_A, 0xff, 0xff, 0xff]);
+    roots.tables[0] = (layout, TABLE_A);
+    let late = [at::SHADER_LAZY + 6, at::CONSTANT_LAZY + 6];
+    let made = [false, true].map(|ahead| {
+        d.rec.tables_ahead = ahead;
+        d.rec.tables[0][0] = Table::default();
+        late.iter().for_each(|&at| d.set(at, LATE_BYTES));
+        // SAFETY: the desk's context and layout, and objects that are there as long as it.
+        unsafe { d.rec.table(Pipe::Graphics, 0, 0, &roots) };
+        // SAFETY: places in the context.
+        assert_eq!(late.map(|at| unsafe { get::<u16>(d.ctx + at) }), [0; 2], "brought to the card");
+        let t = &d.rec.tables[0][0];
+        (t.run, t.cells.iter().map(|c| (c.record, c.slot, c.lasting, c.known)).collect::<Vec<_>>())
+    });
+    assert_eq!(made[0], made[1]);
+    let records: Vec<u64> = made[1].1.iter().map(|c| c.0).collect();
+    assert_eq!([1, 7, 5].map(|entry| records[entry]), nulls, "nothing is bound there");
+    assert_eq!([0, 4, 2, 8].map(|entry| records[entry]), [9, TITLE - 1, 8, 20].map(|place| d.record(place) as u64));
+    d.quiet();
+}
+
 /// Ends the list and the frame, and begins the next.
 fn next_frame(d: &mut Desk) {
     d.rec.end();
