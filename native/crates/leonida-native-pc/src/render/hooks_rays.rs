@@ -295,6 +295,7 @@ pub(super) fn hooks() -> Vec<Hook> {
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     // SAFETY: the caller's: the image's table of imports, and a call in its code.
     unsafe {
+        crate::engine::ray_rows::install(base, instance_flags);
         let was: [u8; 8] = get(base + place::SIZES);
         leonida_native_loader::patch(base + place::SIZES, &was, &(sizes as *const () as usize).to_le_bytes()).map_err(|e| format!("the import of a structure's sizes: {e}"))?;
         leonida_native_loader::call_site(base + place::INSISTED, &place::INSISTED_CALL, insisted as *const () as usize)

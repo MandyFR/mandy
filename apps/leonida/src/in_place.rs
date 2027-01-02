@@ -1,9 +1,12 @@
-//! Six small changes of the title's own code that need nothing of ours while a picture is made. Each stands in the bytes it replaces or at a call,
+//! Seven small changes of the title's own code that need nothing of ours while a picture is made. Each stands in the bytes it replaces or at a call,
 //! is compared first, and has a switch; what is not the code known here stays as it is.
 //!
 //! - **The lists of batches are filled with plain stores** (`LEONIDA_BATCH_FILL`). For each batch the card sorts out the title writes one number many times,
 //!   eight at once through a mask, also where the mask lets all through. On an AMD processor such a store is some forty steps, and the list lies in the
 //!   card's memory. Plain stores write the same numbers at the same places, in the bytes of the old loop.
+//! - **So are the lamps of each slice of the depth** (`LEONIDA_LAMP_SLICES`), on AMD's processors from Zen to Zen 4 alone, which are the ones slow at a store
+//!   through a mask. For each lamp on the screen the job that lights the picture writes its number into the first and the last lamp of every slice it reaches,
+//!   two such stores for eight slices.
 //! - **Two flags of a sound are read with an instruction every processor has** (`LEONIDA_SOUND_FLAGS`). The title copies a byte beside itself with
 //!   `insertq`, which Intel's processors lack. The loader makes such an instruction a call when it first faults, by one exchange of the sixteen bytes around
 //!   it. These two lie across two such blocks: they faulted each time, for each sound.
@@ -58,6 +61,60 @@ const PLAIN_FILL: [u8; 50] = {
     ];
     // (Behind it nothing is executed.)
     let (mut all, mut i) = ([0xcc; 50], 0);
+    while i < new.len() {
+        all[i] = new[i];
+        i += 1;
+    }
+    all
+};
+
+/// What sets the loop over the slices up, and the loop, whole. Nothing enters it but at the first instruction, its own last branch aside.
+const LAMPS: (usize, Code) = (0x16c_892e, Code::new(163, 0x12de_2362_8c11_364a));
+/// `rcx` and `rdx`: the last slice and the first, 0 to 1023 and in this order. `rbp`: 128 bytes into the table of the first lamps, on the thread's own stack, which
+/// that of the last ones follows. `r13d`: the lamp. From eight slices on the last eight are worked out before anything is stored and stored after everything else:
+/// some of them are done twice, with the same outcome, and nothing is read right after half of it was written.
+///
+/// It leaves something else in `rax`, `r8`, `r9`, `ymm1` to `ymm3` and the flags than the title's loop does. The title sets `rax` before it reads it; the call
+/// that follows sets `r8` and `r9`, and `vzeroupper` stands in front of that.
+const PLAIN_LAMPS: [u8; 163] = {
+    let new = [
+        0x45, 0x31, 0xc0, // xor r8d, r8d
+        0x48, 0x29, 0xd1, // sub rcx, rdx
+        0x49, 0x89, 0xc9, // mov r9, rcx: how many slices less one
+        0x48, 0x8d, 0x8c, 0x95, 0x80, 0x0f, 0x00, 0x00, // lea rcx, [rbp+rdx*4+0xf80]: the last lamps
+        0x48, 0x8d, 0x54, 0x95, 0x80, // lea rdx, [rbp+rdx*4-0x80]: the first lamps
+        0xc4, 0xc1, 0x79, 0x6e, 0xc5, // vmovd xmm0, r13d
+        0xc4, 0xe2, 0x7d, 0x58, 0xc0, // vpbroadcastd ymm0, xmm0
+        0x49, 0x83, 0xe9, 0x07, // sub r9, 7: where the last eight begin
+        0x72, 0x40, // jb fewer
+        0xc4, 0xa2, 0x7d, 0x39, 0x0c, 0x8a, // vpminsd ymm1, ymm0, [rdx+r9*4]
+        0xc4, 0xa2, 0x7d, 0x3d, 0x14, 0x89, // vpmaxsd ymm2, ymm0, [rcx+r9*4]
+        0x4d, 0x39, 0xc8, // cmp r8, r9
+        0x73, 0x21, // jae the last
+        0xc4, 0xa2, 0x7d, 0x39, 0x1c, 0x82, // eight: vpminsd ymm3, ymm0, [rdx+r8*4]
+        0xc4, 0xa1, 0x7e, 0x7f, 0x1c, 0x82, // vmovdqu [rdx+r8*4], ymm3
+        0xc4, 0xa2, 0x7d, 0x3d, 0x1c, 0x81, // vpmaxsd ymm3, ymm0, [rcx+r8*4]
+        0xc4, 0xa1, 0x7e, 0x7f, 0x1c, 0x81, // vmovdqu [rcx+r8*4], ymm3
+        0x49, 0x83, 0xc0, 0x08, // add r8, 8
+        0x4d, 0x39, 0xc8, // cmp r8, r9
+        0x72, 0xdf, // jb eight
+        0xc4, 0xa1, 0x7e, 0x7f, 0x0c, 0x8a, // the last: vmovdqu [rdx+r9*4], ymm1
+        0xc4, 0xa1, 0x7e, 0x7f, 0x14, 0x89, // vmovdqu [rcx+r9*4], ymm2
+        0xeb, 0x3d, // jmp the end
+        0x49, 0x83, 0xc1, 0x08, // fewer: add r9, 8: how many
+        0xc4, 0xa1, 0x79, 0x6e, 0x1c, 0x82, // one: vmovd xmm3, [rdx+r8*4]
+        0xc4, 0xe2, 0x61, 0x39, 0xd8, // vpminsd xmm3, xmm3, xmm0
+        0xc4, 0xa1, 0x79, 0x7e, 0x1c, 0x82, // vmovd [rdx+r8*4], xmm3
+        0xc4, 0xa1, 0x79, 0x6e, 0x1c, 0x81, // vmovd xmm3, [rcx+r8*4]
+        0xc4, 0xe2, 0x61, 0x3d, 0xd8, // vpmaxsd xmm3, xmm3, xmm0
+        0xc4, 0xa1, 0x79, 0x7e, 0x1c, 0x81, // vmovd [rcx+r8*4], xmm3
+        0x49, 0xff, 0xc0, // inc r8
+        0x4d, 0x39, 0xc8, // cmp r8, r9
+        0x72, 0xd6, // jb one
+        0xeb, 0x0d, // jmp the end
+    ];
+    // (Behind it nothing is executed.)
+    let (mut all, mut i) = ([0xcc; 163], 0);
     while i < new.len() {
         all[i] = new[i];
         i += 1;
@@ -184,6 +241,34 @@ unsafe fn plain_fill(base: usize) -> Result<String, String> {
     Ok("the lists of batches are filled with plain stores".into())
 }
 
+/// Whether a processor is slow at stores through a mask: AMD's families 17h (Zen to Zen 2) and 19h (Zen 3 to Zen 4). `signature`: EAX of leaf 1.
+fn slow_at_masks(maker: &[u8; 12], signature: u32) -> bool {
+    let family = match signature >> 8 & 0xf {
+        0xf => 0xf + (signature >> 20 & 0xff),
+        family => family,
+    };
+    maker == b"AuthenticAMD" && matches!(family, 0x17 | 0x19)
+}
+
+/// Whether this one is.
+fn slow_here() -> bool {
+    let said = std::arch::x86_64::__cpuid(0);
+    let mut maker = [0; 12];
+    for (to, word) in maker.chunks_mut(4).zip([said.ebx, said.edx, said.ecx]) {
+        to.copy_from_slice(&word.to_le_bytes());
+    }
+    said.eax >= 1 && slow_at_masks(&maker, std::arch::x86_64::__cpuid(1).eax)
+}
+
+unsafe fn plain_lamps(base: usize) -> Result<String, String> {
+    if !slow_here() {
+        return Ok("the lamps of each slice are stored as the title has it: this processor is fast at it".into());
+    }
+    // SAFETY: by the contract; all of the loop and what sets it up, entered at the first instruction alone.
+    unsafe { leonida_loader::patch(base + LAMPS.0, &LAMPS.1, &PLAIN_LAMPS) }.map_err(|e| e.to_string())?;
+    Ok("the lamps of each slice are stored with plain stores".into())
+}
+
 unsafe fn plain_flags(base: usize) -> Result<String, String> {
     // SAFETY: by the contract; one whole instruction each, and the next takes nothing but the two bytes that are the same.
     unsafe {
@@ -238,8 +323,9 @@ unsafe fn asset_stop(base: usize) -> Result<String, String> {
 }
 
 type Change = unsafe fn(usize) -> Result<String, String>;
-const CHANGES: [(&str, Change); 6] = [
+const CHANGES: [(&str, Change); 7] = [
     ("LEONIDA_BATCH_FILL", plain_fill),
+    ("LEONIDA_LAMP_SLICES", plain_lamps),
     ("LEONIDA_SOUND_FLAGS", plain_flags),
     ("LEONIDA_FILE_BLOCKS", own_blocks),
     ("LEONIDA_QUEUE_THREADS", more_threads),
@@ -247,7 +333,7 @@ const CHANGES: [(&str, Change); 6] = [
     ("LEONIDA_ASSET_STOP", asset_stop),
 ];
 
-/// Makes the six in the image at `base`, if it is the build they are for, but for those switched off. Call before the title runs.
+/// Makes all of them in the image at `base`, if it is the build they are for, but for those switched off. Call before the title runs.
 pub fn install(blake3_hex: &str, base: usize) {
     if blake3_hex != BUILD {
         return;
@@ -306,6 +392,117 @@ mod tests {
             // SAFETY: written behind the compiler's back.
             let list = unsafe { (&raw const list).read_volatile() };
             assert!(list.iter().enumerate().all(|(i, &n)| n == if i < many { 0x8123_4567 } else { 0 }), "{many}");
+        }
+    }
+
+    /// So many slices of the depth there are, and what lies around the two tables in the test below.
+    const SLICES: usize = 1024;
+    const AROUND: usize = 16;
+
+    /// Runs the loop over the slices at `at`, which ends with `ret`, as the title enters it: for `lamp`, over `first` to `last`, with the tables at `tables`.
+    ///
+    /// # Safety
+    /// `at` is the title's loop or ours, and the tables have room for the slices.
+    unsafe fn run_lamps(at: usize, tables: *mut u32, [first, last]: [usize; 2], lamp: u32) {
+        // What the title has in four of the registers: 0 to 3, 4 to 7, the sign bits, all bits.
+        let held: [u64; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 1 << 63, 1 << 63, 1 << 63, 1 << 63, !0, !0, !0, !0];
+        // SAFETY: by the contract; every register the code changes is named here or put back.
+        unsafe {
+            std::arch::asm!(
+                "push rbp",
+                "mov rbp, {frame}",
+                "vmovdqu ymm4, [{held}]",
+                "vmovdqu ymm5, [{held} + 32]",
+                "vmovdqu ymm12, [{held} + 64]",
+                "vmovdqu ymm13, [{held} + 96]",
+                "call {at}",
+                "vzeroupper",
+                "pop rbp",
+                frame = in(reg) tables as usize + 0x80,
+                held = in(reg) held.as_ptr(),
+                at = in(reg) at,
+                inout("rcx") last => _,
+                inout("rdx") first => _,
+                in("r13") u64::from(lamp),
+                out("rax") _, out("r8") _, out("r9") _,
+                out("xmm0") _, out("xmm1") _, out("xmm2") _, out("xmm3") _, out("xmm4") _, out("xmm5") _, out("xmm6") _, out("xmm7") _,
+                out("xmm8") _, out("xmm9") _, out("xmm10") _, out("xmm11") _, out("xmm12") _, out("xmm13") _, out("xmm14") _, out("xmm15") _,
+            );
+        }
+    }
+
+    /// Code that stays in memory, with a `ret` behind it.
+    fn kept(code: &[u8]) -> usize {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+        // SAFETY: memory of our own, for as long as the test's process is there.
+        unsafe {
+            let at = VirtualAlloc(std::ptr::null(), code.len() + 1, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE).cast::<u8>();
+            assert!(!at.is_null());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), at, code.len());
+            at.add(code.len()).write(0xc3);
+            at as usize
+        }
+    }
+
+    /// Ours leaves in both tables what is to be there, and nothing around them; so does the title's, from the player's own copy (`LEONIDA_GAME_DIR`).
+    #[test]
+    fn each_slice_has_its_first_and_its_last_lamp_without_a_mask() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let copy = leonida_core::title_code::player_copy();
+        let title = copy.and_then(|file| leonida_core::title_code::in_file(&file, LAMPS.0, LAMPS.1.length()).map(kept));
+        let codes: Vec<usize> = std::iter::once(kept(&PLAIN_LAMPS)).chain(title).collect();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 32) as u32
+        };
+        let last = SLICES - 1;
+        let mut cases: Vec<[usize; 2]> = (0..70).flat_map(|many| [[0, many], [3, 3 + many], [last - many, last]]).collect();
+        cases.extend([[0, last], [1, last], [0, last - 1], [517, 900]]);
+        cases.extend((0..500).map(|_| [random() as usize % SLICES, random() as usize % SLICES]).map(|[a, b]| [a.min(b), a.max(b)]));
+        for [first, end] in cases {
+            for lamp in [0u32, 1, 200, 511] {
+                // As the title begins them, as lamps before have left them, and any at all.
+                for kind in 0..3 {
+                    let fresh: Vec<u32> = (0..2 * (AROUND + SLICES))
+                        .map(|n| match (kind, n) {
+                            (_, n) if !(AROUND..AROUND + 2 * SLICES).contains(&n) => 0xa5a5_5a5a,
+                            (0, n) if n < AROUND + SLICES => 0x3ff,
+                            (0, _) => 0,
+                            (1, _) => random() % 512,
+                            _ => random(),
+                        })
+                        .collect();
+                    let mut wanted = fresh.clone();
+                    for n in AROUND + first..=AROUND + end {
+                        wanted[n] = (wanted[n] as i32).min(lamp as i32) as u32;
+                        wanted[SLICES + n] = (wanted[SLICES + n] as i32).max(lamp as i32) as u32;
+                    }
+                    for (which, &at) in codes.iter().enumerate() {
+                        let mut tables = fresh.clone();
+                        // SAFETY: the loops just kept, and tables with all the slices.
+                        unsafe { run_lamps(at, tables.as_mut_ptr().add(AROUND), [first, end], lamp) };
+                        assert!(tables == wanted, "{}, {first} to {end}, lamp {lamp}", ["ours", "the title's"][which]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_zen_to_zen_4_are_slow_at_masks() {
+        // 1800X, 3700X, a handheld's Zen 2, 5800X3D, 7800X3D.
+        for zen in [0x0080_0f11, 0x0087_0f10, 0x0089_0f02, 0x00a2_0f12, 0x00a6_0f12] {
+            assert!(slow_at_masks(b"AuthenticAMD", zen), "{zen:#x}");
+            assert!(!slow_at_masks(b"GenuineIntel", zen), "{zen:#x}");
+        }
+        // 9800X3D and Strix Halo (Zen 5), Excavator, and Intel's 12900K, also if it said it were an AMD.
+        for other in [0x00b4_0f40, 0x00b7_0f00, 0x0066_0f01, 0x0009_0672] {
+            assert!(!slow_at_masks(b"AuthenticAMD", other), "{other:#x}");
         }
     }
 
@@ -372,7 +569,7 @@ mod tests {
         use leonida_core::title_code::{in_file, player_copy};
         let Some(file) = player_copy() else { return };
         let bytes = |at: usize, len: usize| in_file(&file, at, len).expect("in the file");
-        for (at, code) in FILL_AROUND.iter().chain(&FLAGS_AROUND).chain(&[FILL, TAKE_AT, GIVE_AT, QUEUE, SLEEP, PUTS_AWAY]) {
+        for (at, code) in FILL_AROUND.iter().chain(&FLAGS_AROUND).chain(&[FILL, LAMPS, TAKE_AT, GIVE_AT, QUEUE, SLEEP, PUTS_AWAY]) {
             assert!(code.is(bytes(*at, code.length())), "{at:#x}");
         }
         assert_eq!(FILL.0 + 88, FILL_AROUND[2].0 + FILL_AROUND[2].1.length(), "where the new loop leaves to");

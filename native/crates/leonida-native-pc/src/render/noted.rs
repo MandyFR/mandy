@@ -2,7 +2,7 @@
 //!
 //! The frame waits for the lighting: one job, one thread. What it does falls into three parts: the engine's own code, ours, which reads the engine's
 //! state as it is at each call, and the driver's, which is told all it has to know. The last can be told by anybody. With `LEONIDA_NATIVE_LISTS_NOTED`
-//! (on where the processor has room for a thread more, [`super::tick::has_room`]; `1` and `0` say it) the lists of that job are no lists of Direct3D's but [`Noting`], which has the same methods: each writes its arguments behind those before
+//! (on where the processor has room for a thread more, [`super::tick::has_room_to_note`]; `1` and `0` say it) the lists of that job are no lists of Direct3D's but [`Noting`], which has the same methods: each writes its arguments behind those before
 //! ([`crate::classic::tape`], the usual engine's) and comes back, and one thread of ours, the carrier, makes the same calls on the list in the same order.
 //!
 //! **The same is recorded.** Every method of the list's is here. What is given by address is copied at the call. A method nobody uses for such a job, or
@@ -45,7 +45,7 @@ const AGAIN: Duration = Duration::from_millis(1);
 
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| wanted(std::env::var_os(SWITCH).is_some_and(|v| !v.to_string_lossy().trim().is_empty()), super::tick::has_room()))
+    *ON.get_or_init(|| wanted(std::env::var_os(SWITCH).is_some_and(|v| !v.to_string_lossy().trim().is_empty()), super::tick::has_room_to_note()))
 }
 
 /// As it is `said`; where nothing is, by the processor's `room`.
