@@ -109,6 +109,7 @@ instruction each that reads a number of ours. It has not been measured in the ga
 | `round` | what the render thread did in a round that took long, and for which recording job it slept longest, for a long frame's line (`LEONIDA_NATIVE_LONG_ROUNDS=0`: not) |
 | `waits` | where the main thread waits long, for a long frame's line (`LEONIDA_NATIVE_WAIT_PLACES=0`: not); a main thread that looks before it sleeps (`LEONIDA_NATIVE_WAIT_LOOK`); only when asked for, where every frame waits (`LEONIDA_NATIVE_WAITS=1`) |
 | `ray_gather` | with ray tracing, the walk over all there is for what rays may hit is ours, with the engine's results byte for byte. Where the processor has room (12 logical processors, six fast cores) a thread of ours makes blocks of it ahead, which the engine's job takes over in their order (`LEONIDA_NATIVE_RAY_GATHER=alone`: without that thread; `=0`: the engine's own walk) |
+| `detail_turns` | counts how often textures change their detail while they are over their budget, and how often that was for nothing (`LEONIDA_NATIVE_DETAIL_TURNS=0`: not counted; see "The budgets are kept to") |
 | `early_lists` | where the next job of a frame is not done yet, eight lists that are go to the card without waiting for 32 (`LEONIDA_NATIVE_EARLY_LISTS=0`: 32, as the engine has it) |
 | `shorter` | loops of the engine's jobs in fewer steps, in the bytes they stand in, with the same results: the best of many weights (`LEONIDA_NATIVE_JOB_WEIGHTS`), short lists and the boxes of children (`LEONIDA_NATIVE_JOB_LISTS`), what is seen and what is loaded (`LEONIDA_NATIVE_JOB_SEEN`); each with `=0` as the engine has it, and so without AVX2 |
 | `ray_rows` | what a structure of instances is built from is written a row at once, not word by word (`LEONIDA_NATIVE_RAY_ROWS=0`: the engine's own loop) |
@@ -287,6 +288,11 @@ pool's size would tell it that nothing is. It hears what is in use, and the room
 budgets comes off it, for they go by the same pass. When the byte is cleared the detail comes back as the budgets allow, or by half of what the card has to
 spare. Nothing is refused for any of this: a map or a phone comes out of the same pool, and is not among what the pass goes through. The log's line says how
 often the engine was pressed, for how long and for how much.
+
+**How often textures change their detail for nothing is counted** (`engine/detail_turns.rs`), where the pass weighs each texture (title+0x3E43210): how many came
+to another level than they had in the pass before, how many of them went back to one they had left less than ten seconds ago, and for how many of those the engine
+had no other use in between. The log says it every half minute, while it happens: "textures short of room changed their detail … times". It is what the engine
+decides, not what is read: a change that is taken back at once may never have been asked for from the disk. Nothing else is touched.
 
 **What makes pictures between the game's comes off the budgets** (`besides`, `Aim::beside`). It is made after the budgets, and nobody says how much of the card it
 takes, but what is neither a texture nor a buffer of the engine's can be told: on the RTX 4070 above 1450 MiB, 1800 with MVFG and 2220 with DLSS's generated
