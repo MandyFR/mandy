@@ -154,8 +154,9 @@ fn is_over([used, room]: [u64; 2]) -> bool {
     used > room + room / 10
 }
 
-/// Whether memory is why a frame takes long: far more in use than there is room for, or so much `outside` the card, put there by Windows
-/// ([`super::strayed`]), that every read of it goes over the bus.
+/// Whether memory is why a frame takes long: far more in use than there is room for, or so much `outside` the card, put there by Windows, that every read of it
+/// goes over the bus. ([`super::strayed`] takes some for that which never was on the card, most of it in the first minute: then a card that crawls is not noted
+/// until it is looked at again. It is never noted for that.)
 fn is_memory(used: Option<[u64; 2]>, outside: u64) -> bool {
     used.is_some_and(is_over) || outside >= super::strayed::WORTH_A_WORD
 }

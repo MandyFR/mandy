@@ -794,16 +794,39 @@ told apart, and on a Core Ultra 5 225H and an Arc B390 the files' textures were 
 
 When the programs of a PC want more of the card for a moment than it has, Windows puts some of it into ordinary memory, and leaves it there when there is room
 again. The card reads it there over the bus. `QueryVideoMemoryInfo` goes on counting it as the card's; the counter `GPU Process Memory\Shared Usage`, which
-Task Manager shows, grows by it (`strayed.rs`). In a player's session of two and a half hours (12 GB card, 1920x1080 with DLAA) nothing was outside for the
+Task Manager shows, grows by it (`strayed.rs`).
+
+**That counter does not grow by this alone.** The title's own memory is opened for the card when it is new and put away again until the card is shown it (`system/pieces.rs`; on
+AMD's cards only what goes past 3 GiB). It never lies on the card, DXGI does not name it, and the counter may have it all the same for a while, as the logs of an RTX 3090 show: what was
+taken for moved out became less by as much as was shown, to the MiB (960, 879, 863 while 1,252, 1,333, 1,349 were shown), on a card with 14 GiB and more free of what Windows gives the game. In six
+runs with up to 1,152 MiB of it the card itself (`nvidia-smi`) was short of nothing (to some 100 MiB). Mostly it is gone from the counter within a minute, and it
+came again in one run. Old pictures that we put away on a full card ("Pictures that sleep") are perhaps in it as well: that was not looked at. So the log no longer calls
+that figure moved out: it says "N MiB more of the PC's", with what it may be. (In logs up to 2.2.7 the same figure is called "moved
+out by Windows".) The textures still go by it, below.
+
+**What lies in the PC's memory instead of on the card, by Windows' own count,** is a line of its own, "the card's memory by Windows' own count" (`moved.rs`, `D3DKMTQueryStatistics`; the usual engine has the
+same as `LEONIDA_CARD_DEMOTED`): what of the game's is on the card, what Windows gives the game and what is free of that; what of the game's lies in the PC's memory instead and how much that counts for
+Windows (the least, low, normal as the files' textures do, high, the most), for how long 64 MiB or more have lain there without a break, and the most there was so far, with
+when that was and what was free then; what was asked for, the title's memory shown in place and put away, and the older figure beside it. It is asked every three
+seconds on the thread that reads the counter, and said at first, when one of the two figures moved by 64 MiB (not twice within 15 seconds), and once a minute. The line ends with how long the
+answer took. Nothing goes by it yet: it has not been seen on a card of each maker, nor on one that is really full. Where Windows does not answer, and under Wine, one line says so.
+Windows moved that memory there, or it lay there from its making: a heap it finds no place for is in the count too, by its whole size (measured with the usual engine on an RTX 4070
+Laptop). Microsoft names these fields and does not describe them. What is free is by what Windows gives; where the player or the start has set a limit, the game may use less than that.
+
+What that line does not show: which textures or buffers those are, and whether the card reads them; what came and went between two questions; who else has the card's memory; what it
+costs in frames, and why a card was lost. Much out and few frames in one log are two things at the same time, not yet one from the other.
+
+In a player's session of two and a half hours (12 GB card, 1920x1080 with DLAA) nothing was outside for the
 first 45 minutes. Later up to 860 MiB were, with about 2 GB free on the card, and the surfaces of the same place took 12 ms of the card instead of 3.
 
-Windows does not say what it took. So when 192 MiB or more are outside, and 384 MiB of the budget have been free for ten seconds, all textures of the
+DXGI does not say what Windows took. So when 192 MiB or more count as outside by the counter, and 384 MiB of the budget have been free for ten seconds, all textures of the
 files move into new heaps, one heap of each kind at a time (`Card::fetch_back`). What is outside after that is something else, and only more than that
 starts it again. With `LEONIDA_NATIVE_FETCH_BACK_CALM=1` only once the card was full, and not within five minutes after they last all had: all of it is copied while the game goes
 on. (Not measured, and off by itself: where Windows moves them out once more within that time, the game is slow until it is over.) When less than 16 MiB are left meanwhile (or, with `LEONIDA_NATIVE_RRB=1`, new heaps would lie beside the card), they stop, and begin again after ten
 more seconds with room; `LEONIDA_NATIVE_FETCH_BACK=whole` goes on regardless. The log says when it begins and what is left; the line of the files' textures and those
 about the card's memory say how much is outside now. Not under Wine, which has no
 such counter. `LEONIDA_NATIVE_FETCH_BACK=0` leaves it outside. On Intel's cards it stays there by itself, and `1` brings it back: of 14 lost ones whose logs players sent 4 had brought textures back, 3 were in the middle of it, and none of 9 of other makes had. That new heaps bring it back is not yet measured in the game.
+In 27 such returns in our own logs, on a card of 24 GB with 14 GiB and more free of what Windows gives the game, there was most likely nothing to bring back: those counted copied some 200 to 1,600 MiB of textures each.
 
 ### What lies beside the card, and on it
 
@@ -812,7 +835,7 @@ there are, and the rest (`ours.rs`):
 
 * the title's memory the card is shown in place; and what of it stays in the card's reach from when it is new, once with what was shown since and once with what
   was not yet. **With AMD's cards that is up to 3 GiB, by design** (`LEONIDA_NATIVE_PIECES_STAY`): a Radeon lost the device reading such memory that had been
-  put away. With the others it is none. What is put away until it is shown is in no kind, and Windows does not count it (seen on an
+  put away. With the others it is none. What is put away until it is shown is in no kind, and DXGI does not count it (seen on an
   RTX 3090).
 * what the processor writes in place where it does not reach the card's memory (the frames' data and tables); heaps of buffers and of the files' textures there was
   no room for on the card; old pictures that left a full card ("Pictures that sleep"); snapshots of textures that left it.
@@ -831,8 +854,8 @@ A second line, `on the card: …`, has the same of what is made *for* the card: 
 of the game's files, textures the engine makes, structures for rays, tables, what our own programs use, the window's pictures. The driver, the pipelines and an
 upscaler are in its rest. On an RTX 3090 such memory counts from when it is made, whether anything was in it or not; other cards were not seen. When there is more
 of it than Windows counts on the card at all, the line says how much is not there at the least. That it was moved out is not said: a driver may have put it beside
-the card in the first place. Then it is in the rest of the first line, which says up to how much of that may be ours. What Windows moved out itself it goes on
-counting as the card's: that is named by itself. An old picture that sleeps is put away (`Evict`): it is in neither number until it wakes.
+the card in the first place. Then it is in the rest of the first line, which says up to how much of that may be ours. What of the card's lies in the PC's memory
+instead Windows goes on counting as the card's: that stands in the line of its own count. An old picture that sleeps is put away (`Evict`): it is in neither number until it wakes.
 
 On a card that shares the PC's memory Windows counts all of ours on the card. There both sums are taken off in the second line, and the first has no rest.
 

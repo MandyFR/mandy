@@ -132,6 +132,7 @@ mod mirror;
 mod filled;
 mod folded;
 mod first_drawn;
+mod moved;
 mod mvfg;
 pub(crate) mod noted;
 mod objects;
