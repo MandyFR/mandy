@@ -283,6 +283,10 @@ mod tests {
 
     #[test]
     fn a_thread_stands_where_its_work_wants_it() {
+        // (Wine has no answer to the question, and ends who asks.)
+        if crate::panels::on_wine() {
+            return;
+        }
         // SAFETY: a wish for this thread of the test's, which ends with it, and a question about it.
         unsafe {
             for what in [For::AFrame, For::Nobody] {
