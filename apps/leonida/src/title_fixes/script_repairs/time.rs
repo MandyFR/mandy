@@ -67,6 +67,8 @@ enum Rule {
     Share,
     /// What each update multiplies by.
     Power,
+    /// A length of time each update divides by: a shorter update divides by a longer one. (Right while that share stays small.)
+    Span,
 }
 
 use Rule::*;
@@ -119,6 +121,7 @@ const NUMBERS: &[Number] = &[
     Number(50, 0x3f, Step, 0.08),
     Number(51, 0x9a, Step, 0.75),
     Number(52, 0x01, Step, 5.0),
+    Number(54, 0xcb, Span, 6500.0),
 ];
 
 /// The time of a frame on the console.
@@ -133,7 +136,7 @@ impl Rule {
     fn own(self, number: f32) -> u32 {
         match self {
             Count | Mark => number as u32,
-            Step | Share | Power => number.to_bits(),
+            Step | Share | Power | Span => number.to_bits(),
         }
     }
 
@@ -155,6 +158,8 @@ impl Rule {
             Step => own * frames,
             Share => 1.0 - (1.0 - own).powf(frames),
             Power => own.powf(frames),
+            // (The title's shortest frame is 1/3000 s, a hundredth of the console's: nothing shorter makes the length infinite.)
+            Span => own / frames.max(0.01),
         };
         (value as f32).to_bits()
     }
@@ -434,6 +439,15 @@ mod tests {
     }
 
     #[test]
+    fn a_span_grows_as_the_frames_get_shorter() {
+        let Number(_, _, rule, number) = NUMBERS.iter().find(|number| number.0 == 54).expect("a slot");
+        for (rate, span) in [(15.0, 3250.0), (30.0, 6500.0), (60.0, 13_000.0), (120.0, 26_000.0), (1e9, 650_000.0)] {
+            let now = f32::from_bits(rule.now(*number, 0, &after(rate, 10)));
+            assert!((now / span - 1.0).abs() < 1e-4, "{rate}: {now}");
+        }
+    }
+
+    #[test]
     fn every_instruction_of_the_rows_has_its_slot_and_every_slot_its_instruction() {
         let mut read: Vec<u8> = Vec::new();
         for row in super::super::rows::ROWS.iter().filter(|row| row.repair == super::super::Repair::Time) {
@@ -453,7 +467,7 @@ mod tests {
                 Count | Mark => (1.0..=500.0).contains(number) && number.fract() == 0.0,
                 Step => *number != 0.0,
                 Share => *number > 0.0 && *number < 1.0,
-                Power => *number > 0.0,
+                Power | Span => *number > 0.0,
             };
             assert!(sound && number.is_finite(), "slot {slot}");
         }

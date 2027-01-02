@@ -338,6 +338,9 @@ pub(super) const ROWS: &[Row] = &[
     row(Time, 0x7937ee84, 809342, (0x30351, 393), "502ed77bfc67169ba0019b8a3129a9a4064af9dde357c09b627f70389f43333a", &[
         (0x304ba, b"\xef\x4d\xf4\x94\xa7\xb6"),
     ]),
+    row(Time, 0xe991e78d, 444732, (0x18472, 878), "a3b08a822795d22319c50ffe38389fa7657a159bede458ab9a1dbb1d6f25da00", &[
+        (0x18711, b"\xef\x4d\xcb\x94\xa7\xb6"),
+    ]),
     row(Time, 0xe991e78d, 444732, (0x1fccd, 1080), "eb9bff8bd7e6cf0b62386e13720631c692220a1ebb9d8d63de357bd40ada7310", &[
         (0x1fe51, b"\xef\x4d\xf4\x94\xa7\xb6"),
     ]),
