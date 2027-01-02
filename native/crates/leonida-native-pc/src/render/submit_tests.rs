@@ -1,3 +1,4 @@
+use super::super::mapper::tests::stands;
 use super::super::rays::own_buffer;
 use super::super::testgpu::{Gpu, take_away};
 use super::*;
@@ -327,11 +328,17 @@ fn how_far_a_lost_card_was_is_known_from_the_last_look() {
     let b = Bench { gpu, s, places };
     let done = Arc::new(Word::default());
     let began = Instant::now();
+    let first = stands(&b.s.mapper, &b.gpu.device, 3);
+    // SAFETY: ours.
+    unsafe { first.Signal(1) }.unwrap();
+    b.s.mapper.settle();
     b.s.go(0, vec![b.copy(false, 0, 1)]);
     b.s.signal(0, &done, 1);
     b.until("the batch", || done.now() == 1);
     assert_eq!(b.s.before_the_loss(), "", "the card is there");
     let never = AtomicU64::new(0);
+    // (Its lists wait for memory behind addresses as well, which the card does not get to.)
+    let _gate = stands(&b.s.mapper, &b.gpu.device, 5);
     b.s.go(0, vec![Order::Wait { address: never.as_ptr() as u64, value: 4 }, b.copy(false, 0, 1)]);
     b.s.signal(0, &done, 2);
     // (That it is looked at again and again says nothing: while a word is waited for that nobody was seen to write that is every millisecond.)
@@ -342,6 +349,7 @@ fn how_far_a_lost_card_was_is_known_from_the_last_look() {
     }
     take_away(&b.gpu.device);
     b.s.land();
+    b.s.look_at_mappings();
     let seen = began.elapsed().as_millis();
     std::thread::sleep(Duration::from_millis(60));
     let said = b.s.before_the_loss();
@@ -350,12 +358,36 @@ fn how_far_a_lost_card_was_is_known_from_the_last_look() {
     let word = never.as_ptr() as u64;
     let rest = format!(
         " ms before the loss was seen no signal came: its queues had come to signal 1 of 2, and that batch has a wait: the word at {word:#x} is to say 4, memory has 0; 0 of 0; 0 \
-         of 0; 0 of 0; 0 of 0 (Windows cuts all of them off at once: a list that is begun and not finished may only have been under way)"
+         of 0; 0 of 0; 0 of 0 (Windows cuts all of them off at once: a list that is begun and not finished may only have been under way); memory behind addresses, as it was seen "
     );
-    assert!(said.ends_with(&rest), "{said}");
+    // (The last look was five milliseconds before the loss at the least, and the last signal long before that.)
+    let (_, mapped) = said.split_once(&rest).unwrap_or_else(|| panic!("{said}"));
+    let (looked, mapped) = mapped.split_once(" ms before: ").unwrap_or_else(|| panic!("{said}"));
+    assert!((5..ms).contains(&looked.parse::<u128>().unwrap()), "{said}");
+    assert_eq!(mapped, "there after 3 times, and a queue was told to wait until it is after 5 (that may have come since)");
     println!("said it all");
     // (Nothing of a device that is gone is given back in order.)
     std::process::exit(0);
+}
+
+/// Our own thread sleeps while the card stands, and that is when it counts: who watches for that looks how far the memory behind addresses is.
+#[test]
+fn how_far_memory_is_is_looked_at_while_nothing_comes() {
+    let Some(b) = Bench::new() else { return };
+    let gate = stands(&b.s.mapper, &b.gpu.device, 3);
+    // SAFETY: ours.
+    unsafe { gate.Signal(1) }.unwrap();
+    b.s.mapper.settle();
+    let before = b.s.mapper.before_the_loss();
+    let s = b.s.clone();
+    // (It ends with the process.)
+    std::thread::spawn(move || super::super::standing::work(&s));
+    let began = Instant::now();
+    while b.s.mapper.before_the_loss() == before || b.s.looked.load(Relaxed) == 0 {
+        assert!(began.elapsed() < Duration::from_secs(5), "nobody looked");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!([before, b.s.mapper.before_the_loss()], ["there after 0 times, and no queue waited for more", "there after 3 times, and no queue waited for more"]);
 }
 
 #[test]

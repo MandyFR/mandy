@@ -1917,6 +1917,9 @@ called by the file it began in (never its folder). No thread is stopped for it, 
   A lost card says of every signal that it has come. So its report has what our own thread saw before: "for the last 2013 ms before the loss was seen no signal
   came: its queues had come to signal 130 of 435". Windows cuts all queues off at once, so of a lost card a list "BEGUN AND NOT FINISHED" may only have been under
   way; of one that is still there after half a minute it is where it stands. (The word of a wait is compared with the memory then, which has what the processor wrote; what another queue was to write may be on its way.)
+  Behind that stands what no list and no word tells of: "memory behind addresses, as it was seen 3 ms before: there after 4866 times, and a queue was told to wait until it is after 4867". The queue that
+  puts memory there has no lists, and the engine's queues wait for it (`mapper.rs`). "No queue waited for more": that was not it. (It is looked at twice a second at least. Without
+  Resizable BAR a queue also waits for our copies of what the processor wrote, which this does not tell.)
 * `LEONIDA_NATIVE_CARD_MARKS=behind`: the same marks, but behind a wait the mark of a dispatch comes after it, not in front of it, so that the card has
   work while it writes it; a program that loses the card in that very dispatch is then named as the one before it. `=lists`: only where a list begins
   and ends. Both are for measuring; the marks are as always without them.
