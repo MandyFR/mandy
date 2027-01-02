@@ -1527,23 +1527,28 @@ wait goes to the card in one call (110 calls a frame before, about 5 now).
 
 * **Words.** The engine's waits compare for "at least", and its values only rise; each word is a place in the title's memory. A write behind work of ours
   becomes a signal of the queue's fence, and a wait for that word a wait for the signal, on the card. A wait for a word the processor writes
-  (one a frame) holds that queue's row back until the word is there.
+  (one a frame) holds that queue's row back until the word is there. Direct3D answers a wait for good once the fence has said enough at any time since the wait was handed in, also before the queue comes
+  to it and whatever the fence says by then (seen on the software card; the documentation fits it): a fence that is brought down does not hold who was told before that to wait for no more than it had said.
 * **Words nobody was seen to write.** A queue may wait for a word before anybody writes it: 14 to 29 times in a start with the engine's compute queue on (RTX 3090, RTX 5070 Ti, RTX 5090; on the 3090
   nearly all of them in the first half minute), and one to three times with it off. Our thread looks at such a word's memory every millisecond and lets the queue go on once it says enough. That ends when
   somebody writes the word, for its fence follows what is written from then on. What memory said until then goes to the fence first (`Signals::fence`): the queue that writes may be the one that waits, and
   its write stands behind its own wait. Until that was so that queue stood: in a test on Windows' software card for two seconds, until the test let it go; by reading until somebody else wrote the word,
-  for good if nobody did, and so did two queues that wait for each other's words. The game then ends itself after half a minute without a frame. Nobody has seen it in a game.
+  for good if nobody did. Two queues that wait for each other's words stood in such a test as well. The game then ends itself after half a minute without a frame. Nobody has seen it in a game.
   The log's line "words between the queues" says how many such waits there were; how many went on by what memory said; how many still stood as the word was first written though memory said enough; how
   many of those were on the queue that writes it; and how many waited on the queue that writes it for more than memory said. That the fourth is 0 does not say that no queue would have stood: where two
   wait for each other's words each word is written by the other queue, and such a wait is in the number before it alone. What the fifth counts goes on only once somebody else is seen to write the word.
   That is as it should be where the processor or another queue does; where nobody does it is the first of the cases below.
-  Four cases are left, by reading and without a test:
+  Five cases are left, all but the fourth seen on Windows' software card, none on a real one:
   - Memory comes to say enough only after the queue was told to write, and nobody is seen to write that. From the first write that is told on nobody looks at the word's memory any more.
   - Another queue is told to wait for what memory says only after that write was told. It waits for the write; if the queue that writes waits for it, until somebody else writes the word.
   - Where memory says more than is written, memory gets the lower value, and each later one up to what it had said, before the queue has come to those writes. It was so where our thread had looked before
     the write; where it had not, what goes to the fence first brought it.
   - Where the word fell in memory before the first write that is seen, the fence has the higher value until that write is done: a queue told meanwhile to wait for the new, lower value goes on ahead of it.
     It was so where our thread had looked; without Resizable BAR it is so since then also while copies are on their way.
+  - Where a queue writes a word lower than before (9, then 6), a later wait for a value between (7) goes on ahead of its write if the fence still said 9 at any time since the wait was handed in (see "Words"
+    above). It is so wherever a word falls. Where memory says more than the first write, and our thread had not looked before, what
+    goes to the fence first brought it. To close it the waits behind a fall need a fence of their own that never said more.
+  The last three need a word that falls. No log we know counts one; but in logs whose line does not say yet what became of these waits, the first write of a word was compared with nothing.
 * **Whoever sleeps on a word has to be woken.** On the console the engine's threads watch the memory of a word; here they sleep on it (`Word::wait`, in
   place of the engine's `+0x4FB0A90`), so `Word::reached` stores and wakes. Without the call they woke by their time-out: 40 frames a second
   instead of 47. The log says how many waits ended which way; "not woken" has to stay at nought.

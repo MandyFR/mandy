@@ -986,7 +986,7 @@ impl Signals {
                 }
                 late.retain(|l| l.by_card || l.address != address);
                 if has.max(there.unwrap_or(0)) > value {
-                    // (It falls as this is written: who waits behind that waits for what comes then.)
+                    // (It falls as this is written. A wait behind that is handed to the card and not left out, see [`Self::is_there`].)
                     self.fell.fetch_add(1, Relaxed);
                     s.fell = true;
                 }
@@ -1045,7 +1045,8 @@ impl Signals {
         }
     }
 
-    /// Whether the card has the word say `value` by now, and says no less later: a wait for it is over before it begins.
+    /// Whether the card has the word say `value` by now, and says no less later: a wait for it is over before it begins. (A wait for a word that fell is the card's. That holds the
+    /// queue only if the fall is done by then: Direct3D answers a wait for good once the fence has said as much since it was handed in. Not mended.)
     fn is_there(&self, address: u64, value: u64) -> bool {
         // SAFETY: a plain query. (All ones: the device is gone.)
         let there = self.skips
