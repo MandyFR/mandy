@@ -306,6 +306,41 @@ fn lamps(dxc: &Path, out: &Path) {
     }
 }
 
+/// The sun's ray traced shadows of the tiles whose leaves `LEONIDA_NATIVE_SUN_LEAVES` is about, and its forms of them (`render/renewed.rs`).
+const SUN: [&str; 3] = ["7ec122fc9eedf367", "693d1d787d4a22eb", "ffd9788ba9fec033"];
+const SUN_FORMS: [(&str, &str); 2] = [("checked", "SUN_LEAVES_CHECKED"), ("solid", "SUN_LEAVES_SOLID")];
+
+/// Those: the pack's sources, compiled as an AMD card's pack has them (`-Gis`, sound rays alone), with `shaders/sun_leaves.hlsli` in the place of the test
+/// they include. They are long: all at once.
+fn sun_leaves(dxc: &Path, out: &Path) {
+    const TEST: &str = "#include \"sun_uv_alpha.hlsli\"\n";
+    println!("cargo:rerun-if-changed=shaders/sun_leaves.hlsli");
+    std::thread::scope(|all| {
+        for hash in SUN {
+            let text = std::fs::read_to_string(format!("{REPLACE}/{hash}.compute.hlsl")).expect("the pack's source").replace('\r', "");
+            assert_eq!(text.matches(TEST).count(), 1, "{hash}: the test of the leaves is not where it was");
+            for (form, define) in SUN_FORMS {
+                let text = text.replace(TEST, "#include \"sun_leaves.hlsli\"\n");
+                all.spawn(move || {
+                    let name = format!("sun-{hash}-{form}");
+                    let source = out.join(format!("{name}.hlsl"));
+                    std::fs::write(&source, format!("#define {define}\n#include \"sound_rays.hlsli\"\n{text}")).expect("a source of the sun's shadows");
+                    let run = Command::new(dxc)
+                        .args(["-nologo", "-T", "cs_6_6", "-E", "main"])
+                        .args(OF_THE_GAME)
+                        .args(["-Gis", "-I", REPLACE, "-I", "shaders"])
+                        .arg(&source)
+                        .arg("-Fo")
+                        .arg(out.join(format!("{name}.dxil")))
+                        .output()
+                        .unwrap_or_else(|e| panic!("{}: {e}; name the compiler in DXC", dxc.display()));
+                    assert!(run.status.success(), "{name}: {}", String::from_utf8_lossy(&run.stderr));
+                });
+            }
+        }
+    });
+}
+
 /// The game's programs in a shorter form (`render/shorter.rs`).
 const SHORTER: &[Made] = include!("src/render/shorter/list.rs");
 const SHORTER_PACKED: &[Made] = include!("src/render/shorter/packed.rs");
@@ -410,6 +445,7 @@ fn programs(out: &Path) {
     let failed = failed.into_inner().unwrap();
     assert!(failed.is_empty(), "programs for the card:\n{}", failed.join("\n"));
     lamps(&dxc, out);
+    sun_leaves(&dxc, out);
 }
 
 /// Lists that are handed in when it is built, for they are not kept in the source: `LEONIDA_NATIVE_USUAL=<file>`, the names of what runs usually draw

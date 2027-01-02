@@ -67,10 +67,31 @@ fn err(e: windows::core::Error) -> String {
     e.message().to_string()
 }
 
+/// This PC's own card is for who asks for it (`LEONIDA_NATIVE_TEST_CARD=1`): somebody may be playing or measuring on it. Else the reason why it is not opened.
+pub fn asked_for_this_pcs_card() -> Result<(), String> {
+    is_asked_for(std::env::var("LEONIDA_NATIVE_TEST_CARD").ok().as_deref())
+}
+
+fn is_asked_for(word: Option<&str>) -> Result<(), String> {
+    match word {
+        Some("1") => Ok(()),
+        _ => Err("this PC's card is only for tests by hand (LEONIDA_NATIVE_TEST_CARD=1)".to_owned()),
+    }
+}
+
+#[test]
+fn this_pcs_card_is_for_who_asks_for_it() {
+    assert!(is_asked_for(Some("1")).is_ok());
+    assert!([None, Some(""), Some("0"), Some("software"), Some("intel")].into_iter().all(|word| is_asked_for(word).is_err()));
+}
+
 impl Host {
-    /// The default adapter, or WARP with `LEONIDA_NATIVE_WARP=1`.
+    /// The default adapter for who asks for it ([`asked_for_this_pcs_card`]), or WARP with `LEONIDA_NATIVE_WARP=1`.
     pub fn new() -> Result<Self, String> {
         let warp = std::env::var("LEONIDA_NATIVE_WARP").is_ok_and(|v| v == "1");
+        if !warp {
+            asked_for_this_pcs_card()?;
+        }
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
             // `LEONIDA_NATIVE_D3D12_DEBUG`: the debug layer, whose messages a

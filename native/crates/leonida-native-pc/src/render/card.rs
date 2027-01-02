@@ -1087,9 +1087,10 @@ mod tests {
         }
     }
 
+    /// (It asks every card of the PC, so it is for who asked for one: not for who draws on the processor.)
     #[test]
     fn the_card_the_tests_draw_with_is_enough() {
-        if crate::render::testgpu::Gpu::get().is_none() {
+        if !crate::d3d::tests::may_open_a_real_card() || crate::render::testgpu::Gpu::get().is_none() {
             return;
         }
         let all = cards().unwrap();

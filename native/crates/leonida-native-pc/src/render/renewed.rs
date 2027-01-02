@@ -19,6 +19,9 @@
 //! them as they were: so `LEONIDA_NATIVE_LAMP_SHADOWS=0` has the pack's own run, whenever it was made.
 //! (Of those, the two that trace a quarter and an eighth of the rays take a tile's figures from all its lanes, also in a pack from number 6 on.)
 //!
+//! And, where a player asks for it on an AMD card, three of the sun's ray traced shadows that do something else at a leaf ([`SunLeaves`]), to find out
+//! whether a card that is lost there is lost in the test of the leaves. They are the pack's sources, too; nobody gets them unasked.
+//!
 //! And one that a single kind of PC runs ([`ROUNDS_ON_RADV`]): the program that works out animation graphs in rounds. On AMD cards under
 //! vkd3d-proton RADV can read old values between two rounds, which deforms faces; ours keeps the first 4096 words in group memory. Nobody
 //! has seen the fault on another PC, and the pack's stays there. Its source is beside it in `shaders/programs`.
@@ -82,6 +85,97 @@ static EXACT_LAMPS: [(u64, &[&[u8]]); 7] = lamps! {
     0xc078_2359_1d4c_66c0 "c07823591d4c66c0": "-tabled", "-exact";
 };
 
+/// The sun's ray traced shadows in the tiles, an eighth, a quarter and a half of a ray a pixel.
+const SUN: [u64; 3] = [0x7ec1_22fc_9eed_f367, 0x693d_1d78_7d4a_22eb, 0xffd9_788b_a9fe_c033];
+
+macro_rules! sun {
+    ($form:literal) => {
+        [
+            (SUN[0], &[include_bytes!(concat!(env!("OUT_DIR"), "/sun-7ec122fc9eedf367-", $form, ".dxil"))]),
+            (SUN[1], &[include_bytes!(concat!(env!("OUT_DIR"), "/sun-693d1d787d4a22eb-", $form, ".dxil"))]),
+            (SUN[2], &[include_bytes!(concat!(env!("OUT_DIR"), "/sun-ffd9788ba9fec033-", $form, ".dxil"))]),
+        ]
+    };
+}
+
+/// Those as an AMD card's pack has them, but for what they do at a leaf (`shaders/sun_leaves.hlsli`).
+static SUN_CHECKED: [(u64, &[&[u8]]); 3] = sun!("checked");
+static SUN_SOLID: [(u64, &[&[u8]]); 3] = sun!("solid");
+
+/// `LEONIDA_NATIVE_SUN_LEAVES`, for an AMD card: what the sun's ray traced shadows do at a leaf, which is a card with its shape in a texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SunLeaves {
+    /// The leaf is cut out of its card, as the pack's own do: by itself.
+    Cut,
+    /// `checked`: the same, but the list of strides is asked first whether the three places the test reads show a buffer where it reads a buffer, and none
+    /// where it reads the texture. Else the leaf is solid. (It tells a buffer from everything else, and no more.)
+    Checked,
+    /// `0`: the leaf is its whole card, as the title takes it. Nothing is opened for it.
+    Solid,
+}
+
+impl SunLeaves {
+    fn from(word: Option<&str>) -> Self {
+        match word {
+            _ if is_off(word) => Self::Solid,
+            Some(word) if word.trim().eq_ignore_ascii_case("checked") => Self::Checked,
+            _ => Self::Cut,
+        }
+    }
+
+    /// A word that is none of these. (Nothing and `1` are what runs by itself.)
+    fn unknown(word: Option<&str>) -> Option<&str> {
+        word.map(str::trim).filter(|w| !matches!(*w, "" | "1") && Self::from(Some(w)) == Self::Cut)
+    }
+
+    /// What a preparation goes by of it. Nothing where nobody asked: what was prepared before is whole then.
+    fn mark(self) -> &'static [u8] {
+        match self {
+            Self::Cut => b"",
+            Self::Checked => b"the sun's leaves are asked for first",
+            Self::Solid => b"the sun's leaves are solid",
+        }
+    }
+
+    /// What `shaders/sun_leaves.hlsli` calls it.
+    #[cfg(test)]
+    fn define(self) -> &'static str {
+        match self {
+            Self::Cut => "",
+            Self::Checked => "SUN_LEAVES_CHECKED",
+            Self::Solid => "SUN_LEAVES_SOLID",
+        }
+    }
+
+    /// What the log says of it, for an AMD card with exact programs (`amds`) or any other. Nothing where nobody asked and nothing is to be had.
+    fn told(self, amds: bool) -> Option<&'static str> {
+        match (self, amds) {
+            (Self::Cut, true) => Some("the sun's ray traced shadows cut leaves out of their cards"),
+            (Self::Checked, true) => Some("the sun's ray traced shadows cut leaves out of their cards where the places they are read from show what is read (LEONIDA_NATIVE_SUN_LEAVES=checked)"),
+            (Self::Solid, true) => Some("the sun's ray traced shadows take leaves as solid (LEONIDA_NATIVE_SUN_LEAVES=0)"),
+            (Self::Cut, false) => None,
+            (_, false) => Some("LEONIDA_NATIVE_SUN_LEAVES changes nothing here: it is for AMD's cards, with the programs they have by themselves"),
+        }
+    }
+}
+
+fn sun_leaves() -> SunLeaves {
+    static IS: OnceLock<SunLeaves> = OnceLock::new();
+    *IS.get_or_init(|| {
+        let word = std::env::var("LEONIDA_NATIVE_SUN_LEAVES").ok();
+        if let Some(word) = SunLeaves::unknown(word.as_deref()) {
+            tracing::warn!("PC renderer: LEONIDA_NATIVE_SUN_LEAVES={word} is not known (checked or 0): the sun's ray traced shadows stay as they are");
+        }
+        SunLeaves::from(word.as_deref())
+    })
+}
+
+/// What a preparation goes by of the switch for the leaves, beside [`named`]: on AMD's cards it begins before [`drawn_with`] is told the maker, so that name
+/// does not have their forms yet.
+pub(super) fn leaves_asked_for() -> &'static [u8] {
+    sun_leaves().mark()
+}
+
 /// The converter's switch of that name, read as it does.
 fn exact() -> bool {
     static IS: OnceLock<bool> = OnceLock::new();
@@ -130,6 +224,9 @@ pub(super) fn drawn_with(vendor: u32, wine: bool) {
     if is_radv(vendor, wine) {
         tracing::info!("PC renderer: an AMD card under Wine: the animation graphs' program is our own");
     }
+    if let Some(told) = sun_leaves().told(vendor == AMD && exact()) {
+        tracing::info!("PC renderer: {told}");
+    }
 }
 
 fn is_radv(vendor: u32, wine: bool) -> bool {
@@ -177,13 +274,17 @@ pub(super) fn declared(code: &[u8]) -> Option<Vec<[u32; 4]>> {
 
 /// The newer code for program `hash`, of which a pack has `code`.
 pub(super) fn of(hash: u64, stage: Stage, code: &[u8]) -> Option<&'static [u8]> {
-    on(all(RADV.load(Relaxed), lamps_now()), hash, stage, code)
+    let new = on(now(), hash, stage, code);
+    if new.is_none() && stage == Stage::Compute && leaves_now().iter().any(|p| p.0 == hash) && traces(code) {
+        tracing::warn!("PC renderer: {hash:016x} binds other things than the form LEONIDA_NATIVE_SUN_LEAVES asks for: the pack's own runs");
+    }
+    new
 }
 
 /// Another name when other programs of ours run in the place of the pack's: what was compiled of those before is of no use, and the pack's file says
 /// nothing of it.
 pub(super) fn named() -> super::compiled::Name {
-    named_by(all(RADV.load(Relaxed), lamps_now()))
+    named_by(now())
 }
 
 type Program = (u64, &'static [&'static [u8]]);
@@ -205,9 +306,37 @@ fn lamps_for(amds: Option<bool>, intels: bool) -> &'static [Program] {
     }
 }
 
-/// Those that run in the place of the pack's.
+/// Those that run in the place of the pack's on this card.
+fn now() -> impl Iterator<Item = &'static Program> {
+    all(RADV.load(Relaxed), lamps_now()).chain(leaves_now())
+}
+
+/// Those of the sun's shadows that [`SunLeaves`] asks for on this card, or none.
+fn leaves_now() -> &'static [Program] {
+    leaves_for(ON_AMD.load(Relaxed).then(exact), sun_leaves())
+}
+
+/// Those for an AMD card that takes the exact programs (`amds`, as for [`lamps_for`]): they are its pack's forms.
+fn leaves_for(amds: Option<bool>, leaves: SunLeaves) -> &'static [Program] {
+    match (amds, leaves) {
+        (Some(true), SunLeaves::Checked) => &SUN_CHECKED,
+        (Some(true), SunLeaves::Solid) => &SUN_SOLID,
+        _ => &[],
+    }
+}
+
+/// Those that run in the place of the pack's, but for the sun's ([`leaves_now`]).
 fn all(radv: bool, lamps: &'static [Program]) -> impl Iterator<Item = &'static Program> {
     RENEWED.iter().chain(radv.then_some(&ROUNDS_ON_RADV)).chain(lamps)
+}
+
+/// Whether what a form declares (`new`) is served where the pack's own declares `there`: the same, but for the four lists every program shares. Those come in
+/// one table, so a program with one of them may read all.
+fn binds_as(there: &[[u32; 4]], new: &[[u32; 4]]) -> bool {
+    const RAW_TO_READ: u32 = 4;
+    let shared = |b: &&[u32; 4]| matches!(**b, [RAW_TO_READ, 1, 252..=255, 252..=255]);
+    let others = |all: &'_ [[u32; 4]]| all.iter().filter(|b| !shared(b)).copied().collect::<Vec<_>>();
+    others(there) == others(new) && (there.iter().any(|b| shared(&b)) || !new.iter().any(|b| shared(&b)))
 }
 
 fn named_by<'a>(programs: impl Iterator<Item = &'a (u64, &'a [&'a [u8]])>) -> super::compiled::Name {
@@ -221,7 +350,8 @@ fn on(mut all: impl Iterator<Item = &'static Program>, hash: u64, stage: Stage, 
     }
     let forms = all.find(|r| r.0 == hash)?.1;
     let there = declared(code)?;
-    forms.iter().copied().find(|new| declared(new).as_ref() == Some(&there) && (traces(code) || !traces(new)))
+    let binds = |new: &Vec<[u32; 4]>| if SUN.contains(&hash) { binds_as(&there, new) } else { *new == there };
+    forms.iter().copied().find(|new| declared(new).as_ref().is_some_and(binds) && (traces(code) || !traces(new)))
 }
 
 #[cfg(test)]
@@ -254,6 +384,98 @@ mod tests {
         assert_ne!(named_by(RENEWED.iter()), named_by(RENEWED.iter().chain([&ROUNDS_ON_RADV])));
         assert_ne!(one(1, b"a"), one(1, b"b"));
         assert_ne!(one(1, b"a"), one(2, b"a"));
+    }
+
+    /// The word of the leaves in the sun's ray traced shadows: as they were without one, and with one nobody knows.
+    #[test]
+    fn leaves_in_the_suns_rays_go_by_their_word() {
+        let of = |word: Option<&str>| SunLeaves::from(word);
+        assert_eq!([None, Some(""), Some("1"), Some("on"), Some("cut"), Some("chekced")].map(of), [SunLeaves::Cut; 6]);
+        assert_eq!([Some("checked"), Some(" Checked ")].map(of), [SunLeaves::Checked; 2]);
+        assert_eq!([Some("0"), Some("off"), Some("no")].map(of), [SunLeaves::Solid; 3]);
+        // Who writes another word is told, and who asks for nothing is not.
+        assert_eq!([Some(" chekced"), Some("on"), Some("2")].map(SunLeaves::unknown), [Some("chekced"), Some("on"), Some("2")]);
+        assert_eq!([None, Some(""), Some("1"), Some("checked"), Some("CHECKED "), Some("0"), Some("off")].map(SunLeaves::unknown), [None; 7]);
+        let told = |amds| [SunLeaves::Cut, SunLeaves::Checked, SunLeaves::Solid].map(|leaves| leaves.told(amds));
+        assert!(told(true).iter().zip(["cut leaves out of their cards", "LEONIDA_NATIVE_SUN_LEAVES=checked", "LEONIDA_NATIVE_SUN_LEAVES=0"]).all(|(said, what)| said.is_some_and(|said| said.contains(what))));
+        assert!(told(false)[0].is_none() && told(false)[1..].iter().all(|said| said.is_some_and(|said| said.contains("changes nothing here"))));
+    }
+
+    /// The whole way: from the word and the maker of the card to what runs, and to what a preparation goes by before anybody knows that maker. Each in a
+    /// process of its own, which asks for both once, as the game does.
+    #[test]
+    fn the_word_and_the_cards_maker_say_what_the_suns_rays_do_at_leaves() {
+        const MAKER: &str = "LEONIDA_NATIVE_TEST_MAKER";
+        if let Some(maker) = std::env::var(MAKER).ok().and_then(|maker| maker.parse().ok()) {
+            let before = blake3::hash(&super::super::prepare::goes_by(b"a card"));
+            drawn_with(maker, false);
+            let run = |forms: &[Program]| forms.iter().all(|of| now().filter(|p| p.0 == of.0).map(|p| p.1[0]).eq([of.1[0]]));
+            let runs = if run(&SUN_CHECKED) { "checked" } else if run(&SUN_SOLID) { "solid" } else if now().any(|p| SUN.contains(&p.0)) { "some" } else { "the pack's" };
+            println!("\nRUNS {runs}, {before}, {:032x}", named());
+            return;
+        }
+        let of = |word: Option<&str>, maker: u32, exact: &str| {
+            let mut other = std::process::Command::new(std::env::current_exe().unwrap());
+            other.args(["--exact", "render::renewed::tests::the_word_and_the_cards_maker_say_what_the_suns_rays_do_at_leaves", "--nocapture", "--test-threads=1"]);
+            other.env(MAKER, maker.to_string()).env("LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS", exact).env_remove("LEONIDA_NATIVE_SUN_LEAVES");
+            other.envs(word.map(|word| ("LEONIDA_NATIVE_SUN_LEAVES", word)));
+            let said = other.output().unwrap();
+            let said = String::from_utf8_lossy(&said.stdout).into_owned();
+            let line = said.lines().find_map(|l| l.strip_prefix("RUNS ")).unwrap_or_else(|| panic!("{word:?}, {maker:x}: {said}"));
+            <[String; 3]>::try_from(line.split(", ").map(str::to_owned).collect::<Vec<_>>()).unwrap()
+        };
+        let [by_itself, checked, solid, mistyped] = [None, Some("checked"), Some("0"), Some("chekced")].map(|word| of(word, AMD, "1"));
+        assert_eq!([&by_itself[0], &checked[0], &solid[0], &mistyped[0]], ["the pack's", "checked", "solid", "the pack's"]);
+        for n in [1, 2] {
+            assert!(checked[n] != by_itself[n] && solid[n] != by_itself[n] && checked[n] != solid[n], "looked at once more with another word, and kept apart");
+            assert_eq!(by_itself[n], mistyped[n]);
+        }
+        // Nobody else has other forms: no other maker's card, and no AMD card that has other programs than by itself.
+        for (maker, exact) in [(0x10de, "1"), (INTEL, "1"), (AMD, "0")] {
+            let [without, with] = [None, Some("0")].map(|word| of(word, maker, exact));
+            assert_eq!([&without[0], &with[0], &with[2]], ["the pack's", "the pack's", &without[2]], "{maker:x}, {exact}");
+        }
+    }
+
+    /// The other forms are those of an AMD card's pack. Every other card, one without exact programs among them, keeps the pack's, whatever the word.
+    #[test]
+    fn leaves_in_the_suns_rays_have_other_forms_on_amds_cards_alone() {
+        let hashes = |amds, leaves| leaves_for(amds, leaves).iter().map(|p| p.0).collect::<Vec<_>>();
+        let three = vec![0x7ec1_22fc_9eed_f367, 0x693d_1d78_7d4a_22eb, 0xffd9_788b_a9fe_c033];
+        for leaves in [SunLeaves::Checked, SunLeaves::Solid] {
+            assert_eq!([Some(true), Some(false), None].map(|amds| hashes(amds, leaves)), [three.clone(), vec![], vec![]], "{leaves:?}");
+        }
+        assert!([Some(true), Some(false), None].into_iter().all(|amds| hashes(amds, SunLeaves::Cut).is_empty()));
+        // (Solid leaves are not looked at: a form of theirs is the shorter one by far.)
+        let long = |leaves| leaves_for(Some(true), leaves).iter().map(|p| p.1[0].len()).collect::<Vec<_>>();
+        assert!(long(SunLeaves::Solid).iter().zip(long(SunLeaves::Checked)).all(|(solid, checked)| solid + 40_000 < checked));
+        let named = |leaves| named_by(all(false, &EXACT_LAMPS).chain(leaves_for(Some(true), leaves)));
+        assert!(named(SunLeaves::Cut) != named(SunLeaves::Checked) && named(SunLeaves::Checked) != named(SunLeaves::Solid) && named(SunLeaves::Cut) != named(SunLeaves::Solid));
+        assert_eq!(named(SunLeaves::Cut), named_by(RENEWED.iter().chain(&EXACT_LAMPS)), "as without the switch: nothing compiled before is lost");
+    }
+
+    /// The four lists every program shares come in one table: who has one of them may read all. Anything else has to be the same.
+    #[test]
+    fn a_form_may_read_another_of_the_shared_lists() {
+        let (raw, tree, list) = (|r: u32| [4, 1, r, r], [5, 1, 248, 248], [2, 0, 0, 0]);
+        let packs = [list, raw(252), raw(253), tree];
+        assert!(binds_as(&packs, &packs) && binds_as(&packs, &[list, raw(252), raw(253), raw(255), tree]) && binds_as(&packs, &[list, raw(252), tree]));
+        assert!(!binds_as(&packs, &[list, raw(251), raw(252), raw(253), tree]) && !binds_as(&packs, &[list, raw(252), raw(253)]) && !binds_as(&packs, &[list, [4, 2, 255, 255], raw(252), raw(253), tree]));
+        assert!(!binds_as(&[list, tree], &[list, raw(255), tree]) && !binds_as(&packs, &[list, [4, 1, 252, 300], tree]) && binds_as(&[list, tree], &[list, tree]));
+    }
+
+    /// Both forms run in the place of the pack's: they are its source, compiled as its is for an AMD card, but for the test. (Of the shortest of the three.)
+    #[test]
+    fn the_forms_with_other_leaves_bind_what_the_packs_does() {
+        let Some(packs) = leaves::packs_form("693d1d787d4a22eb") else { return };
+        let there = declared(&packs).unwrap();
+        for leaves in [SunLeaves::Checked, SunLeaves::Solid] {
+            let forms = leaves_for(Some(true), leaves);
+            let one = on(all(false, &EXACT_LAMPS).chain(forms), 0x693d_1d78_7d4a_22eb, Stage::Compute, &packs).unwrap_or_else(|| panic!("{leaves:?}: {there:?}"));
+            assert!(traces(one) && one != &packs[..] && one.len() < packs.len() + 20_000, "{leaves:?}: {} and {} bytes", one.len(), packs.len());
+        }
+        // (A pack for a card without rays keeps its own.)
+        assert!(on(all(false, &EXACT_LAMPS).chain(leaves_for(Some(true), SunLeaves::Solid)), 0x693d_1d78_7d4a_22eb, Stage::Compute, EXACT_LAMPS[0].1[1]).is_none());
     }
 
     #[test]

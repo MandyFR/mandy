@@ -423,6 +423,25 @@ The sun's ray traced shadows (`RTShadowTrace32*`, twenty programs of `shaders/re
 leaf's texture at a hit, as the lamps' pass does. They come with the pack, not from here: the lists of lighting tiles they read have another word since
 then, and a copy with the old one would undo that. `renewed/leaves.rs` runs the test itself on this PC's card.
 
+For every leaf a ray touches the test opens three views by numbers out of the material's record: the numbers of the corners and the corners as raw buffers, and
+the texture. The title takes such a leaf as solid in these programs and opens none of them. Cards of AMD's are lost in this pass, and `7ec122fc9eedf367`, one of
+its programs, is the last that had begun; why is not known. `LEONIDA_NATIVE_SUN_LEAVES` is there to find out whether the test has a part in it. It is for AMD's
+cards alone, and for three of the twenty programs, those of the tiles with an eighth, a quarter and a half of a ray a pixel (`7ec122fc9eedf367`,
+`693d1d787d4a22eb`, `ffd9788ba9fec033`; `renewed.rs`, `SunLeaves`). The other seventeen have the same test and keep it, so a card that is lost with `0`, too, is
+not lost in the test of the leaves in these three programs, and no more is said by it:
+
+* by itself the pack's own run, as they always did: the leaf is cut out of its card;
+* `checked`: the same picture, but the list of strides is asked first. It has a number for every place that shows a buffer and nothing for any other, so it tells
+  a buffer from everything else, and no more than that: not a texture from constants. Where one of the three places is not of the kind it is read as, the leaf
+  is solid. That a place ever is of another kind in play is not shown;
+* `0`: nothing is opened, and a leaf throws the shadow of its whole card. Trees and bushes have coarser, darker shadows where rays draw them.
+
+Any other word changes nothing, and the log says so. The forms are made with the engine, so no pack is made again. A preparation goes by the word
+(`leaves_asked_for`): before play all pipelines are looked at once more, and only those of these three are compiled. Whoever lets that end has the form from the
+first picture; whoever goes on at once has it later. (On other makers' cards they are looked at once more, too, and nothing is compiled.) The old ones stay on
+the disk as a rule; what only the version before this one asked for may go, as with a new version ("Pipelines before play"). The log says at the start which
+form the card gets, and warns where a pack's program binds other things than the form, which then does not run.
+
 ### 16-bit values two to a dword
 
 The console's mesh programs pass 16-bit values two to a dword. In the pack each is a component of 32 bits of its own, and NVIDIA's cards keep room for every
@@ -2055,6 +2074,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_HITS_CUT=0` | the calls made of what rays hit stay as the engine's program made them; by itself they are held to what a card does in time (`hits.rs`) |
 | `LEONIDA_NATIVE_PARTICLES_BOUND=0` | the program of the screen's particles (`186de5778eb555c8`) is dispatched with whatever count the engine has, not with 65,535 groups along an axis at the most and none past 2^20 (`runaway.rs`; dispatches whose numbers the card reads are the engine's either way) |
 | `LEONIDA_NATIVE_LAMP_SHADOWS=0` | with "Ray-traced local shadows" above Low the pack's own seven programs of the lamps' shadows run, as they did: the lighting reads the root of the visibility (`renewed.rs`, "The lamps' shadows") |
+| `LEONIDA_NATIVE_SUN_LEAVES=0`, `=checked` | on AMD's cards three of the sun's ray traced shadows take a leaf as its whole card, as the title does, or ask first whether the places they read the leaf from show what is read ("Leaves in the sun's shadows"). For a card that is lost there, to find out why; by itself the pack's own run |
 | `LEONIDA_NATIVE_RR_SCREEN_RAYS=0` | with Ray Reconstruction, mirrored rays do not look at the picture first, and what they hit is not lit as the picture is, as it was: a lit sign is missing in the puddle before it (`rr/filters.rs`) |
 | `LEONIDA_NATIVE_RR_ENDLESS=0` | with Ray Reconstruction, a mirrored sample that is endlessly bright is black, as it was, not the brightest the picture holds (`rr/energy.rs`) |
 | `LEONIDA_NATIVE_RR_RAW_GRAIN=0` | with raw reflections (`rr_raw`), each point of a dull surface shows its own ray alone, as it was, not the average of its surface's rays around it: more grain at rest (`rr/energy.rs`) |
