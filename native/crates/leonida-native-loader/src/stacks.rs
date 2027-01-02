@@ -643,6 +643,10 @@ mod tests {
                         assert!(!module.is_null());
                         FreeLibrary(module);
                     }
+                    if crate::crash::on_wine() {
+                        // (Its lock goes to whoever is quickest, and that is the thread that just gave it back: the one that looks had no turn in 10 seconds.)
+                        std::thread::sleep(std::time::Duration::from_micros(50));
+                    }
                 }
             });
             let thread = Thread::open(hears.recv().unwrap()).expect("it is there");

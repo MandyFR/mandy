@@ -962,7 +962,7 @@ pub(crate) fn before_walking() {
 }
 
 /// Whether we run under Wine (ntdll exports `wine_get_version`). Asked for once, as [`within_limits`].
-fn on_wine() -> bool {
+pub(crate) fn on_wine() -> bool {
     static IT: OnceLock<bool> = OnceLock::new();
     *IT.get_or_init(|| {
         let name: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
