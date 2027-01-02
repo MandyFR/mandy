@@ -2517,5 +2517,9 @@
   "report.pictures": "¿Una captura de pantalla? Súbela a {site} y pega aquí el enlace.",
   "report.added": "Añadido al informe n.º {number}",
   "report.blocked": "Ya no puedes enviar informes",
-  "report.blocked.why": "El equipo ya no acepta tus informes: son para bugs de verdad. Para lo demás, ven a nuestro Discord."
+  "report.blocked.why": "El equipo ya no acepta tus informes: son para bugs de verdad. Para lo demás, ven a nuestro Discord.",
+  "rebar.never.body": "El juego funciona igual en tu PC. Solo puede ir más lento que en una tarjeta que lo tiene.",
+  "rebar.never.title": "Tu tarjeta no tiene Resizable BAR",
+  "rebar.off.body": "El juego funciona sin él, pero tu tarjeta puede dar más. Se activa en la BIOS del PC: Configuración del PC explica cómo.",
+  "rebar.off.title": "Resizable BAR está desactivado"
 }

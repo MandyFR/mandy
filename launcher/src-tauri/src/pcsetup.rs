@@ -619,7 +619,7 @@ fn game_mode_check(on: Option<u32>) -> Option<Check> {
     })
 }
 
-/// Resizable BAR for this card (`rebar.rs`); no row for a card that never had it. Off is told, not counted as something to
+/// Resizable BAR for this card (`rebar.rs`); a card that never had it is told so, and that the game runs. Off is told, not counted as something to
 /// fix: only the PC's own firmware turns it on, and not every motherboard can. But an Arc card is made for it: one of a
 /// player's had 2 frames a second without, where another of its model had 20. There it is a warning.
 fn check_rebar(vendor: u32, state: Option<rebar::State>) -> Option<Check> {
@@ -638,6 +638,12 @@ fn check_rebar(vendor: u32, state: Option<rebar::State>) -> Option<Check> {
             title,
             Status::Info,
             "Off. It is turned on in the PC's BIOS, often with “Above 4G Decoding”: the game then reaches all of the card's memory at once, which is faster.",
+        ),
+        rebar::State::Never => Check::new(
+            "rebar",
+            title,
+            Status::Info,
+            "This card does not have it: GeForce cards have it from the RTX 30 on. The game runs without it, but it can be slower. There is nothing to turn on.",
         ),
         rebar::State::OldWindows => Check::new(
             "rebar",
@@ -2605,7 +2611,7 @@ mod tests {
         assert!(check_rebar(0x10de, None).is_none() && check_rebar(0x8086, None).is_none());
         let row = |state| check_rebar(0x10de, Some(state)).unwrap();
         assert_eq!(row(State::On).status, Status::Ok);
-        for (state, says) in [(State::Off, "Off. It is turned on in the PC's BIOS"), (State::OldWindows, "On, but"), (State::Unknown, "Could not")] {
+        for (state, says) in [(State::Off, "Off. It is turned on in the PC's BIOS"), (State::Never, "This card does not have it"), (State::OldWindows, "On, but"), (State::Unknown, "Could not")] {
             let row = row(state);
             assert!(row.status == Status::Info && row.fix.is_none() && row.detail.starts_with(says), "{row:?}");
         }

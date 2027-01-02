@@ -2517,5 +2517,9 @@
   "report.pictures": "Ein Screenshot? Laden Sie ihn auf {site} hoch und fügen Sie den Link hier ein.",
   "report.added": "Zu Bericht Nr. {number} hinzugefügt",
   "report.blocked": "Sie können keine Berichte mehr senden",
-  "report.blocked.why": "Das Team nimmt von Ihnen keine Berichte mehr an: Sie sind für echte Fehler da. Für alles andere kommen Sie auf unseren Discord."
+  "report.blocked.why": "Das Team nimmt von Ihnen keine Berichte mehr an: Sie sind für echte Fehler da. Für alles andere kommen Sie auf unseren Discord.",
+  "rebar.never.body": "Das Spiel läuft trotzdem auf Ihrem PC. Es kann nur langsamer sein als auf einer Karte, die es hat.",
+  "rebar.never.title": "Ihre Karte hat kein Resizable BAR",
+  "rebar.off.body": "Das Spiel läuft auch ohne, aber Ihre Karte kann mehr. Es wird im BIOS des PCs eingeschaltet: PC-Einrichtung sagt, wie.",
+  "rebar.off.title": "Resizable BAR ist aus"
 }

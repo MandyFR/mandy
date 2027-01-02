@@ -2517,5 +2517,9 @@
   "report.pictures": "Une capture d’écran ? Mets-la sur {site} et colle le lien ici.",
   "report.added": "Ajouté au rapport n° {number}",
   "report.blocked": "Tu ne peux plus envoyer de rapports",
-  "report.blocked.why": "L’équipe ne prend plus tes rapports : ils servent aux vrais bugs. Pour le reste, viens sur notre Discord."
+  "report.blocked.why": "L’équipe ne prend plus tes rapports : ils servent aux vrais bugs. Pour le reste, viens sur notre Discord.",
+  "rebar.never.body": "Le jeu marche quand même sur ton PC. Il peut juste être plus lent que sur une carte qui l’a.",
+  "rebar.never.title": "Ta carte n’a pas Resizable BAR",
+  "rebar.off.body": "Le jeu marche sans, mais ta carte peut faire mieux. Il s’active dans le BIOS du PC : Configuration PC dit comment.",
+  "rebar.off.title": "Resizable BAR est désactivé"
 }

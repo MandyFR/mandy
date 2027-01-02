@@ -2517,5 +2517,9 @@
   "report.pictures": "Uma captura de tela? Coloque em {site} e cole o link aqui.",
   "report.added": "Adicionado ao relatório nº {number}",
   "report.blocked": "Você não pode mais enviar relatórios",
-  "report.blocked.why": "A equipe não aceita mais os seus relatórios: eles são para bugs de verdade. Para o resto, venha ao nosso Discord."
+  "report.blocked.why": "A equipe não aceita mais os seus relatórios: eles são para bugs de verdade. Para o resto, venha ao nosso Discord.",
+  "rebar.never.body": "O jogo funciona mesmo assim no seu PC. Ele só pode ser mais lento do que em uma placa que tem.",
+  "rebar.never.title": "Sua placa não tem Resizable BAR",
+  "rebar.off.body": "O jogo funciona sem ele, mas sua placa pode render mais. Ele é ligado na BIOS do PC: Configuração do PC explica como.",
+  "rebar.off.title": "O Resizable BAR está desligado"
 }
