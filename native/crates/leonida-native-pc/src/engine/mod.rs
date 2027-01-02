@@ -45,6 +45,7 @@ pub mod rain;
 mod rain_range;
 mod ranges;
 mod ray_gather;
+pub(crate) mod ray_rows;
 mod ray_scene;
 mod record_guard;
 mod record_room;
