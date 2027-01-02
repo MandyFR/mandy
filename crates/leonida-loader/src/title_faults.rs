@@ -505,9 +505,9 @@ static PLACES: [Place; 48] = [
         what: "the last of the things that hang on each other had lost its object: the way up ends there",
     },
     // A job makes a new object that gets the look of an old one: it has the new one's part made by which it is drawn, and copies. The part may not be made: the
-    // model is not loaded yet, or there is no memory. Elsewhere the title asks for it then and goes on without the copy; here it does not. So this copy alone is
-    // left out, and the job goes on where it goes with nothing to copy. (The old one may have lost its part since the job was queued. That was not reported, and
-    // the log says it apart.)
+    // model is not loaded yet, or there is no memory. The job does not look whether it was. With no look to copy it does not either, and hands the object on as it
+    // is. So this copy alone is left out, and the job goes on there. (The old one may have lost its part since the job was queued. That was not reported, and the
+    // log says it apart.)
     copy(asked_by_that_job::<OF_THE_NEW>, "a new object that gets an old one's look had no part to be drawn by yet: it goes on without that look"),
     copy(asked_by_that_job::<OF_THE_OLD>, "an old object had lost the part it was drawn by: the new one that gets its look goes on without"),
     // A thread shares its work on moving bodies with others, and its own part can end the sharing and take away what is shared before one of them has
@@ -1490,6 +1490,32 @@ mod tests {
         let ask = unsafe { std::mem::transmute::<usize, extern "system" fn(u64) -> u64>(base + 0x501_ee50) };
         assert_eq!((ask(0), ask(0)), (0, 0), "nothing");
         assert!(title_fault_notice().is_some_and(|said| said.contains("(absent, title+0x501ee55, 2 times)")));
+        println!("went on");
+    }
+
+    /// `LEONIDA_FAULT_GUARD_SKIP` with the name of two places for one instruction leaves both to end the game, and with another name both are answered: asked as
+    /// the handler asks, with the title's own code.
+    #[test]
+    fn a_name_left_out_leaves_both_of_its_places_alone() {
+        let Some(file) = player_copy() else { return };
+        if !alone() {
+            return;
+        }
+        let base = image_of(&file, &[(0x389_7453, 0x4e), (0x4f5_6f90, 0xe), (0x507_05d0, 0x3c)], &[]);
+        let asked = |back: usize| {
+            let stack = [(base + back) as u64, 0];
+            let (mut fault, mut ctx) = faulting(place(0x507_05d0));
+            (ctx.Rip, ctx.Rcx, ctx.Rdx, ctx.Rsp) = ((base + 0x507_05d0) as u64, 0x18, 0x15, stack.as_ptr() as u64);
+            fault.ExceptionAddress = ctx.Rip as *mut _;
+            let goes = recover(&fault, &mut ctx);
+            (goes, ctx.Rip as usize - base, ctx.Rsp - stack.as_ptr() as u64)
+        };
+        let (on, stays) = ((true, 0x389_747d, 8), (false, 0x507_05d0, 0));
+        for (left_out, each) in [("", on), ("copy", stays), ("still, copy", stays), ("still", on)] {
+            assert_eq!(enable_title_faults(crate::hooks::BUILD_1_0_2_1, base, left_out), (true, vec![]));
+            assert_eq!([OF_THE_NEW, OF_THE_OLD].map(asked), [each; 2], "{left_out:?}");
+            assert_eq!(asked(0x390_e03a), stays, "another caller");
+        }
         println!("went on");
     }
 
