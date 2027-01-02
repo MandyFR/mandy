@@ -872,6 +872,13 @@ clock alone once, five seconds after another size of the picture: a frame that s
 Both lines stand in the log once more at each moment of a start: when the device is just made, when the first pipelines that were asked for are there, when the
 world is up, and when the card is over its budget for the first time (what Windows gives the game, or the player's limit). So it also says when the rest came.
 
+Behind the rest on the card stand how long the driver's own threads worked since the start ("D3D Background Thread N", looked at every five seconds: `driver.rs`) and
+how many of the engine's pipelines something was drawn or dispatched with. For minutes after pipelines were made the driver compiles programs again there. In 56 logs of
+one RTX 3090 the rest went up by 1 MiB a minute while those threads had next to nothing to do and by about 30 while they worked, from half a minute after the world was up, in
+steps that grow slowly, by some 5 %. More than half of the growth comes before that, as thousands of pipelines are met, with idle threads too. 10,600 pipelines more that were
+made before the world was up, and not used, came to 2 MiB. That the programs in use, and those compiled again, are what lies there is likely and not shown: nobody has looked
+with that work switched off. With both numbers in the line any log can be read for it.
+
 ## A limit for the card's memory
 
 By itself the renderer goes by what Windows gives the game of the card's memory, and keeps a part of that free (`SHORT`, `RESERVE`). `limit.rs` takes

@@ -149,6 +149,11 @@ pub(super) fn pipelines_waiting() -> u64 {
     STATE.get().map_or(0, |s| s.r.programs.waiting())
 }
 
+/// How many of the engine's pipelines something was drawn or dispatched with.
+pub(super) fn pipelines_met() -> u64 {
+    STATE.get().map_or(0, |s| s.r.programs.met())
+}
+
 pub(super) fn pictures_given_up() -> u64 {
     STATE.get().map_or(0, |s| s.r.textures.given_up())
 }
