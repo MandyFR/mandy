@@ -134,7 +134,7 @@ Our HLSL has no content of the game in it, so its compiled form may be handed ou
 ## How it is made
 
 `crates/leonida-native-pack`, called by the first start (NOTICE.md) or by itself:
-`make-pack <the game's folder> <render.pack> [--check] [--against <a pack>] [--before <a pack>]`. With `--raw` it makes `render.raw.pack` alone: the raw forms of five programs
+`make-pack <the game's folder> <render.pack> [--check] [--against <a pack>] [--before <a pack> --since <its number>]`. With `--raw` it makes `render.raw.pack` alone: the raw forms of five programs
 of the reflections and twenty-one of the light for Ray Reconstruction (PC_RENDER.md), in a file of the same kind and under the same hashes.
 
 Programs that are in none of the game's files, because a mod brings them, come one start later: the renderer writes down each it was asked for and does
@@ -147,7 +147,7 @@ them over into `render.more.bin` beside the packs and converts them within secon
    lists behind root views; a pixel program once more with the quad mask. Where `shaders/replace` has the program, our compiled code with the bindings of
    the translation.
 3. Written as `VSH5`; then the joined pairs.
-4. A program that fails is written down with its reason (`render.pack.missing.txt`) and left out; the rest goes on. Only a fault of the disk ends it.
+4. A program that fails is left out, and counted by its reason in what is printed at the end; the rest goes on. Only a fault of the disk ends it.
 
 What is made stays in the step's folder with a row for each program and a digest, so a stopped start goes on behind the last whole program.
 
