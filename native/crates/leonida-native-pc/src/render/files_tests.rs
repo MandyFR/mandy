@@ -1667,11 +1667,80 @@ fn blocks_of_memory_are_used_again() {
         unsafe { std::ptr::write_bytes(b.at as *mut u8, 7, 5000) };
         b.at
     };
-    assert_eq!((all.take(8192).at, lock(&all.0).1), (at, 0));
+    assert_eq!((all.take(8192).at, lock(&all.free).1), (at, 0));
     let other = all.take(1);
     assert_ne!(other.at, at);
     drop(other);
-    assert_eq!(lock(&all.0).1, 8192 + 4096);
+    assert_eq!(lock(&all.free).1, 8192 + 4096);
+}
+
+/// A block is counted as new where none was free, once, with its bytes and the time that took; one that is used again is not.
+#[test]
+fn a_block_that_is_used_again_is_no_new_one() {
+    static MINE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    let all = Arc::new(Blocks { free: Mutex::default(), new: &MINE });
+    let counted = || MINE.each_ref().map(|n| n.load(Relaxed));
+    let (one, _two) = (all.take(5000), all.take(8192));
+    let [new, bytes, took] = counted();
+    assert!((new, bytes) == (2, 2 * 8192) && took > 0, "{new} {bytes} {took}");
+    drop(one);
+    let _again = all.take(8192);
+    assert_eq!(counted(), [2, 2 * 8192, took]);
+    let _small = all.take(1);
+    assert_eq!(counted()[..2], [3, 2 * 8192 + 4096]);
+    assert!(std::ptr::eq(Blocks::default().new, &NEW), "the game's are in the log");
+}
+
+/// A block that is used again has the bytes of the read before in it. Nobody gets to see one of them: not where a part of the read is missing, not where one failed, and not where the texture
+/// was given up in the middle.
+#[test]
+fn nobody_sees_what_lay_in_a_block_before() {
+    let Some(b) = Bench::new() else { return };
+    let file = File::new(described(3, 256, 256, 1, 9, 98), 96);
+    let bytes = file.tiled.len();
+    // Old bytes in every block there is for such a read.
+    let plant = || {
+        let all: Vec<Block> = (0..4).map(|_| b.port.blocks.take(bytes)).collect();
+        // SAFETY: blocks for so many bytes, which nobody else has.
+        all.iter().for_each(|old| unsafe { std::ptr::write_bytes(old.at as *mut u8, 0xab, bytes) });
+        all.iter().map(|old| old.at).collect::<Vec<_>>()
+    };
+    let asks = |planted: &[usize]| {
+        let handle = b.port.hand_out(&file.range(Kind::Whole, 0, None));
+        let at = b.port.read_into(handle, 0, bytes as u64) as usize;
+        assert!(planted.contains(&at), "a block with old bytes in it");
+        b.port.issued(handle);
+        (handle, at)
+    };
+    let brings = |at: usize, from: usize, to: usize, ok: bool| {
+        let Landing::Texture(memory, begins) = b.port.landing(at + from, to - from) else { panic!("no place") };
+        // SAFETY: memory of the read.
+        unsafe { std::ptr::copy_nonoverlapping(file.tiled[from..].as_ptr(), (at + from) as *mut u8, to - from) };
+        b.port.bytes_landed(&memory, begins, to - from, ok);
+    };
+    // A part is missing: there is no texture until it comes, and then it is whole.
+    let (handle, at) = asks(&plant());
+    brings(at, 0, bytes / 2, true);
+    b.port.settle();
+    assert!(b.texture(handle).is_none() && b.port.reads_pending(handle));
+    brings(at, bytes / 2, bytes, true);
+    b.port.settle();
+    b.holds(handle, &file, 0);
+    // One that failed: none.
+    let (failed, at) = asks(&plant());
+    brings(at, 0, bytes / 2, true);
+    brings(at, bytes / 2, bytes, false);
+    b.port.settle();
+    assert!(b.texture(failed).is_none() && !b.port.reads_pending(failed));
+    // Given up in the middle: what still comes for it goes nowhere.
+    let (gone, at) = asks(&plant());
+    brings(at, 0, bytes / 2, true);
+    b.port.release(gone);
+    brings(at, bytes / 2, bytes, true);
+    b.port.settle();
+    assert!(b.texture(gone).is_none());
+    b.holds(handle, &file, 0);
+    b.quiet();
 }
 
 #[test]

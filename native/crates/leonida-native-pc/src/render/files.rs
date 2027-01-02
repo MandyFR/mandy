@@ -155,9 +155,26 @@ pub(crate) enum Seen {
     Nothing,
 }
 
-/// Blocks of memory reads go into, by size.
-#[derive(Default)]
-struct Blocks(Mutex<([Vec<usize>; CLASSES], usize)>);
+/// Blocks of memory reads go into, by size. What nobody has stays for the next reads, up to [`BLOCKS`] bytes of it.
+struct Blocks {
+    free: Mutex<([Vec<usize>; CLASSES], usize)>,
+    /// Those for which there was none free: how many, their bytes, and the nanoseconds whoever asked for them stood for that.
+    new: &'static [AtomicU64; 3],
+}
+
+/// Those of the game's textures, since the start.
+static NEW: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// How many blocks of memory for reads were new since the start, their bytes, and how long those who asked for them stood for that, in nanoseconds.
+pub(super) fn new_blocks() -> [u64; 3] {
+    NEW.each_ref().map(|n| n.load(Relaxed))
+}
+
+impl Default for Blocks {
+    fn default() -> Blocks {
+        Blocks { free: Mutex::default(), new: &NEW }
+    }
+}
 
 /// One of them.
 struct Block {
@@ -174,17 +191,20 @@ impl Blocks {
     fn take(self: &Arc<Self>, bytes: usize) -> Block {
         let class = (bytes.next_power_of_two().trailing_zeros().max(LEAST) - LEAST) as usize;
         let free = {
-            let mut b = lock(&self.0);
+            let mut b = lock(&self.free);
             let free = b.0.get_mut(class).and_then(Vec::pop);
             b.1 -= if free.is_some() { Self::layout(class).size() } else { 0 };
             free
         };
         let at = free.unwrap_or_else(|| {
-            let layout = Self::layout(class);
+            let (layout, began) = (Self::layout(class), Instant::now());
             // SAFETY: a layout of some size. (Noughts: nobody ever sees what somebody else left there.)
             let at = unsafe { std::alloc::alloc_zeroed(layout) };
             if at.is_null() {
                 std::alloc::handle_alloc_error(layout);
+            }
+            for (count, n) in self.new.iter().zip([1, layout.size() as u64, began.elapsed().as_nanos() as u64]) {
+                count.fetch_add(n, Relaxed);
             }
             at as usize
         });
@@ -196,7 +216,7 @@ impl Drop for Block {
     fn drop(&mut self) {
         let bytes = Blocks::layout(self.class).size();
         {
-            let mut b = lock(&self.blocks.0);
+            let mut b = lock(&self.blocks.free);
             if self.class < CLASSES && b.1 + bytes <= BLOCKS {
                 b.0[self.class].push(self.at);
                 b.1 += bytes;
@@ -2537,10 +2557,10 @@ impl Files {
         let host_restores = n(&c.host_restores);
         let host_errors = n(&c.host_errors);
         let odd: Vec<String> = lock(&self.odd).iter().map(|(k, n)| format!("{k} ({n})")).collect();
-        let shown = n(&c.shown).max(1);
+        let (shown, new) = (n(&c.shown).max(1), new_blocks());
         format!(
             "files: {there} handles in {slots} slots ({} whole, {} that grow, {} loaded so far; {} given up), {} times finer, {} coarser, {open} changes open, {flying} on their way; \
-             {} reads with {} MiB ({} failed), {} answered from the card, {} out of a larger one there and {} out of one in ordinary memory ({} MiB not read); {} MiB laid out in {:.0} ms; {} shown, {:.2} ms after their first bytes, {:.0} at the most; \
+             {} reads with {} MiB ({} failed), {} new blocks of memory for them with {} MiB in {:.1} ms, {} answered from the card, {} out of a larger one there and {} out of one in ordinary memory ({} MiB not read); {} MiB laid out in {:.0} ms; {} shown, {:.2} ms after their first bytes, {:.0} at the most; \
              {} came to nothing, {} patched; {kept} kept with {} MiB, {} let go, {} with {} MiB wanted again before that, {} with {} MiB not kept beside a larger one; the processor looked into {}, took {} beginnings; {} objects; {} stale; in the title's own memory {plain}: written {} times, and {} without a word; {} read, {} the same as before, {} \
              forgotten; {}{}; host {host}, restores {host_restores}, errors {host_errors}",
             n(&c.whole),
@@ -2552,6 +2572,9 @@ impl Files {
             n(&c.reads),
             n(&c.read) >> 20,
             n(&c.failed),
+            new[0],
+            new[1] >> 20,
+            new[2] as f64 / 1e6,
             n(&c.found),
             n(&c.out_of),
             n(&c.out_of_host),
