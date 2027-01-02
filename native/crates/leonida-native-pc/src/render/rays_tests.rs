@@ -5,7 +5,7 @@ use crate::render::testgpu::{Gpu, committed};
 
 fn rays() -> Option<(Gpu, Rays)> {
     let gpu = Gpu::get()?;
-    let rays = Rays::new(&gpu.device, &crate::render::mapper::Mapper::new(&gpu.device).unwrap()).expect("structures for rays");
+    let rays = Rays::new(&gpu.device, &crate::render::mapper::Mapper::new(&gpu.device).unwrap(), false).expect("structures for rays");
     Some((gpu, rays))
 }
 
@@ -21,7 +21,7 @@ fn the_switch_alone_has_the_card_keep_the_list() {
     let Some(gpu) = Gpu::get().filter(|_| nobody_asked()) else { return };
     for card in [None, Some(Intel::Other)] {
         TEST_INTEL.set(card);
-        let rays = Rays::new(&gpu.device, &crate::render::mapper::Mapper::new(&gpu.device).unwrap());
+        let rays = Rays::new(&gpu.device, &crate::render::mapper::Mapper::new(&gpu.device).unwrap(), false);
         TEST_INTEL.set(None);
         assert!(!rays.expect("structures for rays").card_keeps());
     }
@@ -266,7 +266,7 @@ fn an_address_among_the_structures_is_named() {
     assert_eq!(said(r.pool()), "0x0 bytes into what is kept beside the structures for rays, by our books memory is behind it now");
     assert!([0, r.structures.va - 1].into_iter().all(|va| r.what_is(va).is_none()));
     let all = r.addresses();
-    assert!(all.contains(&format!("{:#x} to {end:#x}", r.structures.va)) && all.contains(&format!("{:#x} to {:#x}", r.pool(), r.pool.addresses().end)), "{all}");
+    assert!(all.contains(&format!("{:#x} to {end:#x}", r.structures.va)) && all.contains(&format!("{:#x} to {:#x}", r.pool(), r.pool() + crate::d3d::tests::longest(POOL))), "{all}");
     // Somebody stopped with the books: the rest is said, and that nobody could look, not that it is nobody's.
     let unseen = ", by our books memory is behind it now, whose piece it is in is not known, for another thread has the books";
     let old = r.fading();
