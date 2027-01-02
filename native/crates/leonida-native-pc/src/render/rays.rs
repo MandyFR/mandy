@@ -445,6 +445,8 @@ struct Taken {
     file: Option<OfFile>,
     /// It lies in the stretch the engine deals out by itself.
     dealt: bool,
+    /// It lies among all others in place of a piece of the stretch that begins there ([`Rays::instead_of_piece`]), and goes with that at the latest.
+    instead: Option<u64>,
     built: Option<Built>,
     /// What is kept beside it, in the pool: where, and how much.
     beside: Option<(u64, u64)>,
@@ -686,6 +688,8 @@ pub(crate) struct Rays {
     fading: Mutex<Vec<Fading>>,
     /// The stretch the engine deals out by itself.
     dealt: Mutex<Vec<(u64, u64)>>,
+    /// See [`Self::instead_of_piece`].
+    among: bool,
     pub(super) signature: ID3D12RootSignature,
     programs: Vec<ID3D12PipelineState>,
     /// A structure with no instances, for programs whose own is not there.
@@ -1029,6 +1033,7 @@ impl Rays {
             answers: Mutex::default(),
             fading: Mutex::default(),
             dealt: Mutex::default(),
+            among: super::stays_on("LEONIDA_NATIVE_RAYS_AMONG"),
             signature,
             programs,
             frame: AtomicU64::new(0),
@@ -1249,6 +1254,24 @@ impl Rays {
         Some(self.structures.va + at)
     }
 
+    /// Memory among all other structures in place of a piece of the engine's stretch: its address. While a place loads the engine has some 100 MiB of pieces
+    /// there, soon after 20 to 70. Those are left all over the blocks that were full once, each of which keeps its memory, and nobody else may lie between
+    /// them. Among all others they fill gaps, and others fill theirs. It is given back as any other, and with the stretch at the latest. The engine's own
+    /// books of the stretch say then that all of it is free; how much it plans with is a sum over its structures, not what they say. `None`: the engine is to
+    /// deal out a piece as ever. (origin: NOTICE.md)
+    pub(crate) fn instead_of_piece(&self, bytes: u64) -> Option<u64> {
+        // (The engine has nothing for nothing.)
+        if !self.among || bytes == 0 {
+            return None;
+        }
+        let stretch = self.dealt.lock().unwrap_or_else(|e| e.into_inner()).last()?.0;
+        let at = self.structures.take(bytes).ok()?;
+        self.counts.taken.fetch_add(1, Relaxed);
+        self.notes("taken for a piece", at, bytes);
+        self.taken().insert(at, Taken { len: bytes, instead: Some(stretch), ..Default::default() });
+        Some(self.structures.va + at)
+    }
+
     /// The engine dealt out a piece of its stretch. `false`: there is no memory for it.
     pub(crate) fn piece(&self, address: u64, bytes: u64) -> bool {
         if !self.holds(address) || bytes == 0 {
@@ -1299,7 +1322,7 @@ impl Rays {
         let mut stretches = self.dealt.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = stretches.iter().position(|s| s.0 == at) {
             let (at, bytes) = stretches.swap_remove(i);
-            let left: Vec<_> = self.taken().extract_if(|a, _| (at..at + bytes).contains(a)).collect();
+            let left: Vec<_> = self.taken().extract_if(|a, t| (at..at + bytes).contains(a) || t.instead == Some(at)).collect();
             left.iter().for_each(|(at, t)| self.leaves(*at, t, now));
             self.structures.leave_bare(at, bytes, now);
             return true;
@@ -1689,17 +1712,18 @@ impl Rays {
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
         let n = |v: &AtomicU64| v.load(Relaxed);
-        let (mut alive, mut pieces, mut built) = (0u64, 0u64, 0u64);
+        let (mut alive, mut pieces, mut instead, mut built) = (0u64, 0u64, 0u64, 0u64);
         for t in self.taken().values() {
             alive += 1;
             pieces += if t.dealt { t.len } else { 0 };
+            instead += if t.instead.is_some() { t.len } else { 0 };
             built += u64::from(t.built.is_some());
         }
         let stretch: u64 = self.dealt.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|s| s.1).sum();
         let ((taken, memory), (kept, pool)) = (self.structures.bytes(), self.pool.bytes());
         format!(
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} calls for both kinds at once, {} made smaller{}; {} buffers unpacked and {} as they were, \
-             {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, the last ends at {} MiB, triangles beside them {} of {} MiB, the last end at {} MiB; \
+             {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB and {} among all others in place of such, {} MiB in all with {} MiB of memory, the last ends at {} MiB, triangles beside them {} of {} MiB, the last end at {} MiB; \
              {} sizes asked, {} taken, {} given back, {} without memory; geometries with nothing to build: {} by their records, {} for want of corners, beside full ones in {} structures; {} times one was named before it was built, {} times none was named; \
              of files {} given back that were no more, {} named that were another's; \
              {}; at most in a frame since the last line: \
@@ -1719,6 +1743,7 @@ impl Rays {
             n(&c.triangles),
             pieces >> 20,
             stretch >> 20,
+            instead >> 20,
             taken >> 20,
             memory >> 20,
             self.structures.end() >> 20,

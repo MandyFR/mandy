@@ -2213,6 +2213,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 - From recompdev's Tequila (`86bb1923`, BadmanMassive, GPL-3.0-or-later), after dekrom and lysergia25 of larpcity/larp: on NVIDIA's cards under Wine the ray structures of what moves keep
   their full size, in what the engine is told and in the copy. The count of crashes in `rays.rs` is dekrom's (RTX 4070, 620.85.02). Ours: the full size is written by the list
   itself.
+- From recompdev's Tequila (`13c014dc`, GPL-3.0-or-later), its `render/rays/bvh_mem_eh.rs`, which adapts EngineHook (`dfd0ad8`, `create/bvh-memory`, GPL-3.0-or-later): memory for the
+  engine's own ray structures is taken among all others in place of a piece of the engine's stretch (`instead_of_piece` in `rays.rs`). Not its loop over the instances.
 
 `pack/crates/leonida-native-shader/src/emit/bitcode/opt/sides.rs` (what two sides of a branch do alike is done once)
 
