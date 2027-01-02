@@ -383,7 +383,7 @@ those of them that have a view for shaders to write. One of the game's files tha
 file's: what is not copied over stays.
 
 A depth texture cannot be written by shaders on a PC. One the engine writes so has a twin for each plane (`Tex::twins`) in a plain format; it is copied
-there before and back behind. (Before the programs whose code writes every texel of a plane, whatever was there, that plane is not: `layouts.rs`, `whole`.) The engine's formats 118, 119 and 120 are depth formats that are read as 32-bit, 16-bit and packed ones.
+there before and back behind. (Before the programs whose code writes every texel of a plane, whatever was there, that plane is not: `layouts.rs`, `whole`.) The engine's formats 118, 119 and 120 are 16-bit depth with stencil and its two halves, which D3D12 has not: the 32-bit ones stand in.
 (The light classes depend on it: a program writes each block's class into a depth texture, and the lighting's draws test for "equal". Without the
 twin whole blocks of 128 pixels stayed dark.)
 
@@ -991,7 +991,7 @@ before it waited for, and depth textures that hand texels to another one stay as
 **Where targets and depth rest.** AMD's cards keep them packed, and unpack the whole of one on its way to `COMMON`, which is a layout for every queue.
 Measured elsewhere on an RX 6600, a target of 2560x1440 that is drawn into and goes home costs 47 us that way and depth 51 us; by way of
 `DIRECT_QUEUE_COMMON`, which allows the same on the graphics queue alone, 1 to 4 us each (`barriers_cost.rs` measures it on any card). So with AMD's cards, where all the
-title does runs on the graphics queue, that is home for targets and depth (`Tex::near`). It does with the added recording threads, which switch async compute off
+title does runs on the graphics queue, that is home for targets and depth (`Textures::near`). It does with the added recording threads, which switch async compute off
 (`engine::threads::one_queue`; the log's line "lists:" has how many ran on each queue); with the title's own five (`LEONIDA_NATIVE_SUBRENDER_WORKERS=5`) home is
 `COMMON` for all. What only shaders write, the twins of depth and the files' textures rest in `COMMON` always. Lists of ours that say their own
 barriers (`Recorder::aside`: the upscalers, Ray Reconstruction, the filters of fog, glass and water) get their textures in `COMMON`, the one layout the older barriers of AMD's,

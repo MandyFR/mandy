@@ -71,7 +71,7 @@ Whoever has it open just then is waited for, up to three seconds; if it cannot b
 
 Most options are fields of the engine's own settings, for which the console's version has no menu. They go into every block of settings the engine is
 about to make current, the first one included. Some are ours: `frame_rate`, the engine's own too, also sets how long a frame takes from then on (`render/frames.rs`), `display_mode` the
-window, `texture_detail`, `sharper_textures`, `first_person` (F7), the people and cars in the streets, `reflex`, `hdr` (from the next start), frame generation, and the four effects of the screen that the engine has no setting
+window, `texture_detail`, `sharper_textures`, `first_person` (F7), the people and cars in the streets, `reflex`, `hdr` (from the next start), frame generation, and the seven effects of the screen that the engine has no setting
 for. The log names those that are set and that this program has nothing for yet.
 
 **While the game runs** the player changes them in the menu (F1 or F10, `src/panels/`). Ours change by themselves. For the engine's own, the function its
@@ -191,7 +191,7 @@ would want one. **Their number must stay 0009000000000001: the saves are filed u
   to `saves-set-aside` beside `saves`. The saves of the evenings before are in `saves-before-native`.
 - A save goes on from the version the game wrote or read last in this run, not from the highest number. Where the two are not the same, where its own is
   gone or has another date, or where it read one that came behind its back, nothing is removed: all that was there goes to `saves-set-aside`.
-- **What somebody else has open** just then is waited for, up to five seconds for one thing the game asks (`system/patience.rs`). A new version does not wait
+- **What somebody else has open** just then is waited for, up to five seconds for one thing the game asks (`leonida-native-core/src/patience.rs`). A new version does not wait
   for that: a virus scanner or a backup looks into every file that is a moment old, and Windows renames no folder as long as anybody has a file of it open, so
   the files get a second name in the version's folder instead, the manifest last.
 - A version of a later release, which this one cannot read, is nobody's to write over: the game is told that it cannot save there.
@@ -222,7 +222,7 @@ same memory. Here all of it is ordinary memory from Windows, and the renderer la
 | The engine's own heaps | one range each | the same, each one piece for the card |
 | The heap both processors use | one range, mapped piece by piece | a range of our own, given a piece of 16 MiB wherever the engine's allocator hands something out for the first time |
 | The engine's pools of objects | the smaller console: 220 MiB of pages shared by all, put behind whatever part is in use | each has memory of its own, with either console's settings (as on the larger one), and the heaps they are in are as large as there |
-| Render targets | aliased pages | the engine's pool with a table of our own, 3 GiB of pages that are only numbers (the engine stops where a frame needs more: 2406 MiB at 3840x2160 with every option at its most); the pictures themselves are the renderer's |
+| Render targets | aliased pages | the engine's pool with a table of our own, 4 GiB of pages that are only numbers (the engine stops where a frame needs more: 2406 MiB at 3840x2160 with every option at its most); the pictures themselves are the renderer's |
 | The frames' data | written combined | the first 120 MiB on the card, the rest ordinary memory with a copy (PC_RENDER.md) |
 | Streamed resources | a pool of 64 KiB pages, mapped twice | `streamed.rs` |
 | `XMemAlloc` and its like | the console's library | the engine's own heap; what it wants below that, whole pages of 64 KiB, are pieces |
@@ -323,7 +323,7 @@ never asked for.
 - **Streams**: the engine puts reads into one, hands them in, and asks now and then whether they are done. Handing in is one list appended to another.
 - **Threads**: a quarter of the processor's, 2 to 6. A read has one of three degrees of urgency; the more urgent pays less of what it costs
   (1 : 4 : 16), and whoever has paid least is next. So music does not wait for scenery, and scenery is never forgotten.
-  As many helpers join in while four reads or more wait for each of those threads: most of a read's time goes by waiting for the drive, and on a
+  As many helpers again, and four at least, join in while four reads or more wait for each of those threads: most of a read's time goes by waiting for the drive, and on a
   processor with few threads all of ours did that while hundreds of reads waited.
   When more reads wait than there are threads, a thread also takes those that lie right behind its own in the file, up to 256 KB, and has all of them with
   one read of the drive: the engine asks for most things in pieces of 64 KB unpacked, one behind the other, and a drive that is behind answers so many reads
