@@ -1942,6 +1942,25 @@ fn what_moves_keeps_its_full_size_on_nvidias_cards_under_wine_alone() {
     assert_eq!(on, [7]);
 }
 
+/// With Intel's cards the engine deals its pieces out of its own stretch, as it did; with every other they lie among all others.
+#[test]
+fn the_engines_own_pieces_stay_in_its_stretch_on_intels_cards() {
+    use crate::render::card::{TEST_INTEL, TEST_RADEON};
+    for (intels, amds, among) in [(None, None, true), (None, Some(Radeon::Later), true), (Some(Intel::First), None, false), (Some(Intel::Second), None, false), (Some(Intel::Other), None, false)] {
+        TEST_INTEL.set(intels);
+        TEST_RADEON.set(amds);
+        let (asked, made) = (among_all_others(), rays());
+        TEST_INTEL.set(None);
+        TEST_RADEON.set(None);
+        assert_eq!(asked, among, "{intels:?} {amds:?}");
+        let Some((_gpu, r)) = made else { continue };
+        let stretch = r.take_stretch(1 << 20).unwrap();
+        let instead = r.instead_of_piece(80 << 10);
+        assert_eq!(instead.is_some(), among, "{intels:?} {amds:?}");
+        assert!(instead.is_some() || r.piece(stretch, 80 << 10), "the engine's own piece has memory");
+    }
+}
+
 /// What the engine would deal out of its stretch lies in the gaps of all others, goes as they do, and at the latest with the stretch.
 #[test]
 fn the_engines_own_pieces_fill_the_gaps_between_all_others() {

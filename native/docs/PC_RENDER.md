@@ -2099,9 +2099,10 @@ So while the driver's threads work, a thread of ours sets the pipelines drawn wi
 It only takes those some list has had already. Two threads that meet the same new version are nothing new, for recording threads do all the time, and the second
 waits for the first. While the driver has one in hand for that thread, a recording thread that wants the same one waits for the rest of it, as it did for another recording thread before.
 
-The very first set of a new pipeline is such a call as well (147 in that drive, 305 ms). Whoever made the pipeline does it, before anybody else has it, with every
-card (`Shared::set_once`); two threads at the same first set have brought NVIDIA's driver down, which cannot happen then. Neither is done while lists are looked into:
-written down, timed, or kept by the runtime.
+The very first set of a new pipeline is such a call as well (147 in that drive, 305 ms). Whoever made the pipeline does it, before anybody else has it
+(`Shared::set_once`); two threads at the same first set have brought NVIDIA's driver down, which cannot happen then. Neither is done while lists are looked into:
+written down, timed, or kept by the runtime. Nor with Intel's cards under Windows, as long as nobody has tried it on one: there whoever draws first sets a pipeline
+alone, and the others wait for that, as with the switch off. The log says so in one line.
 
 `LEONIDA_NATIVE_RENDER_LEARN=enough` is no way around it. In two drives with every call timed 324 calls took 902 ms with that word and 343 took 883 without, and four
 drives without the timing had the same mean (32.7 and 32.9 ms a frame) with longer longest frames (161 and 120 ms against 71 and 79). The thread does not depend on it.
@@ -2454,7 +2455,7 @@ once when something is made is none of these (a pipeline: the shorter programs),
 | `LEONIDA_NATIVE_RAY_FILES_OWN=0` | whatever lies at the address an entry of the engine's names is taken for that file's structure, and what the engine gives back for a file goes even if it is another's by then, as it was (`Rays::is_of`, `file_back`; the log's line "structures" counts both: "of files") |
 | `LEONIDA_NATIVE_RAY_BUILDS_NAMED=0` | around builds of structures for rays there is the old wait alone, which says "all" for what has to wait, without the one that names builds on both sides (`rays.rs`, `BEFORE`). For a comparison on a card that is lost with rays on |
 | `LEONIDA_NATIVE_RAYS_WHOLE=0` | on an NVIDIA card under Wine the ray structures of what moves are made smaller as the engine asks, and then brought up to date (without this they keep their full size there, for the driver can lose the card over that; nowhere else is anything different, and the log says how many were) |
-| `LEONIDA_NATIVE_RAYS_AMONG=0` | the engine deals memory for the ray structures it makes itself out of its own stretch, where the few that are left after a place has loaded keep the memory of every block that was full once (without this each lies among all other structures, in gaps between them) |
+| `LEONIDA_NATIVE_RAYS_AMONG=0`, `=1` | on by itself with every card but Intel's, where nobody has tried it yet; `1`: there too. `0`: the engine deals memory for the ray structures it makes itself out of its own stretch, where the few that are left after a place has loaded keep the memory of every block that was full once (without this each lies among all other structures, in gaps between them) |
 | `LEONIDA_NATIVE_RAYS_GAUGE=1` | on an NVIDIA card under Windows the card is asked how small the ray structures of the game's files could be: about one in eight of them and 1,024 at the most, and the line `structures:` of the log says what came of it. None is made smaller, but those asked about are built with another flag, which can make them another size |
 | `LEONIDA_NATIVE_RAY_OLD_WAIT=<0\|1>` | behind the waits around builds of structures for rays stands one of the older kind (`rays.rs`, `waits_the_old_way`): by itself on Intel's cards, where it kept an Arc B580 with rays on. `0`: on none, `1`: on all |
 | `LEONIDA_NATIVE_BUILDS_ROOM_MB=<n>` | each context that records has so many MiB for the builds of structures for rays to work in, at first; without it 32, and 8 on a card with at most 10 GiB (there are eight contexts: 64 MiB of the card and not 256). A build that needs more gets it (`structures.rs`) |
@@ -2490,7 +2491,7 @@ once when something is made is none of these (a pipeline: the shorter programs),
 | `LEONIDA_NATIVE_FOG_FILTER=1` | the pattern in fog and smoke is evened out (`smooth/fog.rs`) |
 | `LEONIDA_NATIVE_PATH_TRACING=lite` or `full` | some of the light is traced by programs of ours, with Ray Reconstruction (`path_tracing`); `LEONIDA_NATIVE_PATH_TRACING_SPLIT=0.5` leaves the left half |
 | `LEONIDA_NATIVE_WATER_FILTER=1` | what water mirrors is gathered from its rays (`smooth/water.rs`) |
-| `LEONIDA_NATIVE_TAKEN_IN=0` | whoever draws does the work the driver leaves to who sets a pipeline, of a new one and of one it compiled anew, not its maker and a thread beside the frame (`taken_in.rs`, "New versions") |
+| `LEONIDA_NATIVE_TAKEN_IN=0`, `=1` | on by itself with every card but Intel's, where nobody has tried it yet; `1`: there too. `0`: whoever draws does the work the driver leaves to who sets a pipeline, of a new one and of one it compiled anew, not its maker and a thread beside the frame (`taken_in.rs`, "New versions") |
 | `LEONIDA_NATIVE_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more, so that it compiles none again beside the game (`driver.rs`) |
 | `LEONIDA_NATIVE_RENDER_LEARN=enough`, `1` | `enough` tells it every ten seconds that it has learnt enough, which ends that work: so by itself while DLSS generates pictures, for NVIDIA's compiler can fail in it then and end the game. `1`: it is told nothing |
 | `LEONIDA_NATIVE_DRIVER_ASIDE=<0\|1>` | on by itself on Intel's cards, and with any card on a processor with four slow cores or more: what the driver compiles behind the game goes on on the slow cores, or on the last eighth of twelve or more of one kind, in Windows' efficiency mode (`driver_aside.rs`). RTX 4070 Laptop, 22 processors of two kinds, one run between two without it: 1, 0 and 6 frames over 50 ms in its three laps, against 6, 3, 13 and 13, 6, 28; as many frames a second |

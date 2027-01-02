@@ -855,6 +855,11 @@ fn waits_the_old_way() -> bool {
     said_or(SAID.get_or_init(|| std::env::var("LEONIDA_NATIVE_RAY_OLD_WAIT").ok()).as_deref(), || super::card::intel().is_some())
 }
 
+/// Whether the engine's own structures lie among all others ([`Rays::instead_of_piece`]): `LEONIDA_NATIVE_RAYS_AMONG`, by itself not with Intel's cards.
+fn among_all_others() -> bool {
+    super::card::untried_on_intels("LEONIDA_NATIVE_RAYS_AMONG", "laying the engine's own ray structures in the gaps between all others")
+}
+
 /// `0` and `1` are what somebody wants; anything else, and nothing, leaves it to `by_itself`.
 fn said_or(said: Option<&str>, by_itself: impl FnOnce() -> bool) -> bool {
     match said.map(str::trim) {
@@ -1040,7 +1045,7 @@ impl Rays {
             answers: Mutex::default(),
             fading: Mutex::default(),
             dealt: Mutex::default(),
-            among: super::stays_on("LEONIDA_NATIVE_RAYS_AMONG"),
+            among: among_all_others(),
             gauge: gauge::is_for(of_nvidia(device), crate::panels::on_wine(), std::env::var("LEONIDA_NATIVE_RAYS_GAUGE").is_ok_and(|v| v.trim() == "1")).then(|| gauge::Gauge::new(device).ok()).flatten(),
             signature,
             programs,
