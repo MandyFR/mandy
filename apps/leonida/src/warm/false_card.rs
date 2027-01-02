@@ -19,7 +19,8 @@ const CARD: &str = "LEONIDA_TEST_FALSE_CARD";
 /// `low:<n>`: once so many are made there is memory for one process alone; `spent:<n>`: and for none at all; `hangs`; `takes-long`: nothing, but the time in which one has to be finished is short.
 /// Of a whole first start (`first-start`, [`FirstStart`]) besides: `meets:<n>`: the game met so many more before it; `free:<GiB>` as it begins (8 otherwise), on `day:<n>` (0 otherwise); `card:<name>`: another card, with the same driver; `gone-before`: its compiled pipelines are not there any more; `left-by-2.2.7:<n>`: only so many are, all are marked and the list is noted as
 /// made, as that version left one begun again and stopped; `lost-by-2.2.7:<n>`: only so many are, and no more are marked, as it left one the card was lost over;
-/// `only:<n>`: somebody deleted all but so many.
+/// `only:<n>`: somebody deleted all but so many; `plays:<n>`: the game made so many itself, before; `no-room` on the drive; `no-plan`: the translation failed; `note-stuck`:
+/// the first start's note cannot be written anew.
 const GOES_WRONG: &str = "LEONIDA_TEST_FALSE_CARD_WRONG";
 const THESE: &str = "LEONIDA_TEST_FALSE_CARD_THESE";
 const STORE: &str = "LEONIDA_TEST_FALSE_CARD_STORE";
@@ -221,20 +222,30 @@ impl crate::first_start::Steps for FirstStart {
     fn blobs_folder(&mut self) -> bool {
         true
     }
+    fn room(&mut self, _: &Path, _: &Path, _: &str, _: Option<usize>) -> std::result::Result<(), crate::room::NoRoom> {
+        if wrong("no-room").is_some() { Err(crate::room::NoRoom { drive: "Q:".to_owned(), missing: 5 << 30 }) } else { Ok(()) }
+    }
     fn kept(&mut self, pipelines: &Path, identity: &str) -> bool {
         no_blobs_to_keep(pipelines, identity) || blobs_kept() == Some(true)
     }
     fn card(&mut self) -> Option<String> {
         Some(format!("card-{}", wrong("card").unwrap_or_default()))
     }
-    fn mostly_gone(&mut self, pipelines: &Path, _identity: &str) -> Option<bool> {
-        let there = std::fs::read_to_string(kept_by(&card()?, wrong("card"))).ok()?.lines().collect::<HashSet<_>>().len();
-        Some(there * 2 < known::keys(pipelines).len())
+    // (Each stands for a thousand: of a few nothing is said.)
+    fn files(&mut self, _pipelines: &Path, _identity: &str) -> Option<usize> {
+        Some(std::fs::read_to_string(kept_by(&card()?, wrong("card"))).unwrap_or_default().lines().collect::<HashSet<_>>().len() * 1_000)
+    }
+    fn files_of_all(&mut self, pipelines: &Path) -> Option<usize> {
+        Some(known::keys(pipelines).len() * 1_000)
     }
     fn gone(&mut self, pipelines: &Path, identity: &str) {
         forget_marks(pipelines, identity);
     }
     fn make(&mut self, _from: PathBuf) -> Result<()> {
+        if wrong("no-plan").is_some() {
+            self.0 = Some("the translation failed".to_owned());
+            anyhow::bail!("the translation failed");
+        }
         let ended = run(Some(4), None, false, false, None, false, &[], &preparation());
         self.0 = Some(ended_so(&ended));
         ended
@@ -269,7 +280,7 @@ fn the_precompile() {
     std::thread::spawn(move || {
         let began = Instant::now();
         let every = std::env::var(OUTSIDE).ok().and_then(|when| when.strip_prefix("every ")?.parse::<u64>().ok());
-        let when = every.map_or_else(|| list(OUTSIDE), |every| (1..=60).map(|n| n * every).collect());
+        let when = every.map_or_else(|| list(OUTSIDE), |every| (1..=600).map(|n| n * every).collect());
         for ms in when {
             std::thread::sleep(Duration::from_millis(ms).saturating_sub(began.elapsed()));
             grows(lost.clone(), "o");
@@ -343,6 +354,15 @@ fn starts(name: &str, count: usize, each: &[(&str, &str)]) -> Vec<Came> {
                 std::fs::write(&file, text.lines().take(left.parse().unwrap()).map(|line| format!("{line}\n")).collect::<String>()).unwrap();
             }
         }
+        if let Some(plays) = said_in(wrong, "plays") {
+            (0..plays.parse().unwrap()).for_each(|n: usize| grows(at.join("kept"), &format!("{n:04}\n")));
+        }
+        // (It is written beside the old one first, under this name.)
+        let stuck = at.join("pipelines/recipes-done.txt.tmp");
+        let _ = std::fs::remove_dir(&stuck);
+        if said_in(wrong, "note-stuck").is_some() {
+            std::fs::create_dir(&stuck).unwrap();
+        }
         count += said_in(wrong, "meets").map_or(0, |more| more.parse::<usize>().unwrap());
         for file in ["lost", "stores", "shortages", "low"] {
             let _ = std::fs::remove_file(at.join(file));
@@ -413,7 +433,8 @@ const SCENES: &[Scene] = &[
     ("gone-from-the-start", ALL, &[("gone:0", ""), ("gone:0", "")], |c| c.iter().all(|c| early(c) && c.done == 0) && c[0].next == "Make" && c[1].next == "GaveUp"),
     ("stopped", ALL, &[("stop:57", ""), ("", "")], |c| stopped(&c[0]) && well(&c[1], &[])),
     ("stopped-behind-a-loss", ALL, &[("lose:5,stop:57", ""), ("lose:5", "")], |c| stopped(&c[0]) && well(&c[1], &[(5, LOST)])),
-    // Every third of a second somebody brings it down, sixty times: after twenty it ends. (Else all would be made once that is over.)
+    // Every third of a second somebody brings it down, for three minutes: after twenty it ends. (Sixty times were not enough on a PC busy with builds: a process that
+    // is long in starting sees several as one.)
     ("lost-again-and-again", 2_000, &[("", "every 330")], |c| early(&c[0]) && c[0].why.contains("the graphics card was lost") && c[0].lost >= 20),
     // Left to the game: neither made nor written down.
     ("no-memory-for-one", ALL, &[("short:7", "")], |c| c[0].why == "well" && c[0].bad.is_empty() && c[0].done == ALL - 1 && c[0].next == "Done"),
@@ -523,14 +544,22 @@ const FIRST_STARTS: &[Scene] = &[
     }),
     // And where nothing goes wrong, each is made once.
     ("two-cards-and-all-well", ALL, &[("", ""), ("", ""), ("card:b", ""), ("card:b", ""), ("", ""), ("card:b", "")], |c| began(c) == "m-m---" && is_all(&c[2], ALL)),
-    // That is asked once. Where it does not help (here most are deleted again), no start behind it makes all of it anew.
-    ("most-of-it-gone-again-and-again", ALL, &[("", ""), ("left-by-2.2.7:60", ""), ("only:60", ""), ("only:60", "")], |c| began(c) == "mm--"),
+    // Most of it is deleted, at any time: it is made again, as where all is. And each time anew, as there.
+    ("most-of-it-gone", ALL, &[("", ""), ("only:60", ""), ("", ""), ("only:60", ""), ("", "")], |c| began(c) == "mm-m-" && is_all(&c[1], ALL) && is_all(&c[3], ALL)),
+    // It is gone, and there is no room for it; the game makes a few itself. Then there is room: the few are not taken for all.
+    ("gone-and-no-room-and-played", ALL, &[("", ""), ("gone-before,no-room", ""), ("plays:5", ""), ("", "")], |c| began(c) == "m-m-" && is_all(&c[2], ALL)),
+    // It is gone, and the note cannot be written: nothing is begun that could be taken for the whole by the next start, with the old note still there.
+    ("gone-and-the-note-is-stuck", ALL, &[("", ""), ("gone-before,note-stuck,stop:57", ""), ("plays:5", ""), ("", "")], |c| began(c) == "m-m-" && is_all(&c[2], ALL)),
+    // The game met a few, and two starts failed before it was known what to make. They rest, for a week at the most; they are not forgotten.
+    ("met-then-two-failures-before-the-plan", ALL, &[("", ""), ("meets:30,no-plan", ""), ("no-plan", ""), ("", ""), ("day:6", ""), ("day:7", ""), ("", "")], |c| {
+        began(c) == "mmm--m-" && is_all(&c[5], ALL + 30)
+    }),
 ];
 
 /// What a start says of the next one is what that one does, where nothing changed between them (`words`: of each start).
 fn keeps_its_word(came: &[Came], words: &[String]) -> bool {
     came.iter().zip(&came[1..]).zip(&words[1..]).all(|((one, next), words)| {
-        let changed = ["meets", "card", "gone-before", "free", "day", "left-by-2.2.7", "lost-by-2.2.7", "only"].iter().any(|what| said_in(words, what).is_some());
+        let changed = ["meets", "card", "gone-before", "free", "day", "left-by-2.2.7", "lost-by-2.2.7", "only", "plays", "note-stuck"].iter().any(|what| said_in(words, what).is_some());
         let goes_on = ["tries again.", "goes on from there.", "the next start goes on."].iter().any(|then| one.said.ends_with(then));
         let rests = ["for now", "the game starts without it", "nothing to make"].iter().any(|then| one.said.contains(then));
         changed || (!goes_on || !next.why.is_empty()) && (!rests || next.why.is_empty())

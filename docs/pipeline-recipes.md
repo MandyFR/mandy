@@ -39,8 +39,9 @@ any of them makes the first start due again:
   them first (`pipelines: the game met pipelines while playing that are not made yet: <n>`);
 - **compiled files that are gone** (their folder was deleted, or this is another card with the same driver): the list is
   compiled again. The note then no longer says that it is made, so that one cut off goes on at the next start. Versions
-  up to 2.2.7 could leave such a list unfinished for good. So it is looked once for each list and card (`looked`): where
-  less than half of the files are there, or a start behind the note did not end well, the list is gone over again.
+  up to 2.2.7 could leave such a list unfinished for good. So each start holds the files against the number noted for the
+  list and the card (`looked`), or against what is to be expected where none is noted: where less than half are there, or
+  a start behind such an older note did not end well, the list is gone over again.
 
 A first start the player closed, or one cut short (a crash, the PC turned off), is taken up again at the next start.
 One that failed twice for the same list with an error (a driver that cannot make the pipelines) is not tried a third
@@ -53,7 +54,7 @@ other programs before it. But three such starts in a row, each of which made les
 without the list and makes what it needs while playing, until half as much memory again is free as those starts had at
 the most, or a week has passed since the last of them (`no-gain <id> <MiB> <day>` in `recipes-done.txt`). It is the same
 behind a list that is made, for what the game met since and for a pipeline that crashed once (`warm-bad.txt`): want of memory never gives those up.
-Two failures of another kind there leave what is left alone until the game meets another pipeline, and the one that crashed for a week at the most. Where all is made and only the last step finds no memory, that
+Two failures of another kind there leave what is left alone until the game meets another pipeline, for a week at the most (`rests`). Where all is made and only the last step finds no memory, that
 step is given up for this translation after the second time, as when it fails: each process keeps what it made itself.
 When the driver finishes no pipeline at all for 20 minutes (one alone is taken
 for hung after three), the making ends too, and that is a failure unless a tenth was made. (The last step, which goes
