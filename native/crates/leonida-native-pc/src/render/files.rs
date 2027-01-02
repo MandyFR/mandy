@@ -2218,6 +2218,11 @@ impl Files {
         self.card.first(wanted);
     }
 
+    #[cfg(test)]
+    pub(crate) fn somebody_waits(&self) -> bool {
+        self.card.is_waited_for()
+    }
+
     /// Waits until something is so that textures which arrive make so. Whether it is. What is waited for goes first, and so do those who bring it.
     ///
     /// It keeps to `limit` whatever another thread is at with the books, the loads or the jobs: they are only tried, about once in a millisecond. (Several

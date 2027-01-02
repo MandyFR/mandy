@@ -3385,7 +3385,12 @@ mod tests {
         assert!(v.is_coming(54));
         std::thread::scope(|s| {
             let waits = s.spawn(|| v.bring(54));
-            std::thread::sleep(Duration::from_millis(2));
+            // (He counts what comes once he waits. On a full PC a thread may begin later than what was to come for it.)
+            let since = Instant::now();
+            while !files.somebody_waits() {
+                assert!(since.elapsed() < Duration::from_secs(20), "nobody waits");
+                std::thread::yield_now();
+            }
             for _ in 0..2 {
                 files.memory_written(at);
                 files.once();

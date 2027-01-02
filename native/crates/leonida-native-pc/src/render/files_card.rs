@@ -1630,6 +1630,11 @@ impl Card {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn is_waited_for(&self) -> bool {
+        self.waited.load(Relaxed) > 0
+    }
+
     /// Whether the card, or the worker, has something of ours to do.
     fn busy(&self) -> bool {
         // SAFETY: a plain query.
