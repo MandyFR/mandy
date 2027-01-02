@@ -211,7 +211,7 @@ Which kind a card is goes by its number (`leonida_native_pack::is_rdna2`, and `R
 **RX 7000 cards (`amd-64-rdna3`)** have the programs of the later ones, but for six pixel programs that ask once, as they begin, whether a lane is a helper, and
 not in each round of the loops that take their lanes apart (`emit/mod.rs`, `HELPERS`): AMD's driver hung in them. And one program of the fog is ours
 there, where the later ones have the translation (`ours.rs`, `TRANSLATED_LATER`). Under Wine they are `amd-64-later`.
-Since version 6 seven pixel programs, scenery that fades from one level of detail to the next, stand in it in a second form too (`BY_DEPTH`): it gives the pixels
+Since version 6 seven pixel programs, scenery that fades from one level of detail to the next, stand in it in a second form too (`BY_DEPTH`), and since 8.7 two more: it gives the pixels
 it leaves out a depth of 0 and does not `discard` them, over which such cards were reported to stop for good. The renderer takes that form behind a mesh program
 where the pipeline allows it (`render/by_depth.rs` of `leonida-native-pc`). No other pack has it.
 
