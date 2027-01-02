@@ -208,6 +208,11 @@ export function nativeByDefault(hardware: Hardware | null | undefined): boolean 
   return isRtxCard(hardware) || /\bRX\s*[679]\d{3}(?!\d)/i.test(cardName(hardware))
 }
 
+/** A Radeon RX 6000 by its name, under Windows: with Linux another driver runs it. */
+export function isRx6000(hardware: Hardware | null | undefined): boolean {
+  return (hardware?.platform ?? 'windows') === 'windows' && /\bRX\s*6\d{3}(?!\d)/i.test(cardName(hardware))
+}
+
 /**
  * The settings.ini key of DLSS 5 (Neural Rendering): `off` or `on`, absent (`default`) reading as the game's default,
  * off. The game's F1 menu writes it while it runs, so SETTINGS shows what F1 left at the next read of settings.ini.

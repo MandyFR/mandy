@@ -2466,6 +2466,7 @@
   "native.off": "Zurück zur stabilen Engine",
   "native.row.choice": "Die native Engine hat diese Auswahl nicht: Sie nimmt ihren Standardwert.",
   "native.row.none": "Bewirkt mit der nativen Engine noch nichts.",
+  "native.row.sun_low": "Bleibt auf einer Radeon RX 6000 bei Niedrig: Darüber stürzte die Grafikkarte ab, oft innerhalb einer Minute. Die Auswahl bleibt gespeichert.",
   "native.room": "Auf Laufwerk {drive} sind {free} frei, und der erste Start der nativen Engine verlangt {needed}. Schaffen Sie Platz und starten Sie dann erneut. Sonst spielt Mandy mit der stabilen Engine.",
   "native.room.title": "Nicht genug Platz für die native Engine",
   "native.unused.card": "Der Karte {card} fehlt, was sie braucht: {what}.",

@@ -1067,6 +1067,29 @@ mod tests {
         assert_eq!([kind_of(0x8086, 0xe20b, 32, true, true, true), kind_of(0x5143, 1, 0, true, true, false)], ["other-32", "other-32"]);
     }
 
+    /// Every word a kind can have, as it is made here: those of RDNA 2 alone keep the sun's ray-traced shadows low, whatever the card lacks besides. (A new
+    /// generation does not compile here until somebody says which it is.)
+    #[test]
+    fn of_all_kinds_those_of_rdna_2_alone_keep_the_suns_shadows_low() {
+        use leonida_native_menu::does;
+        let keeps = |kind: &str| does::keeps_the_sun_low(|name| (name == does::CARD).then(|| kind.to_owned()), false);
+        let cards = [(0x1002, 0x73bf), (0x1002, 0x73df), (0x1002, 0x7420), (0x1002, 0x1681), (0x1002, 0x13fe), (0x1002, 0x744c), (0x1002, 0x7550), (0x1002, 0x731f), (0x10de, 0x2820), (0x8086, 0xe20b), (0x5143, 1)];
+        let mut held = 0;
+        for (vendor, device) in cards {
+            let rdna2 = match Radeon::of(vendor, device) {
+                Some(Radeon::Rdna2) => true,
+                Some(Radeon::Rdna3 | Radeon::Later) | None => false,
+            };
+            for n in 0..24 {
+                let (lanes, rays, barycentrics, wine) = ([0, 32, 64][n % 3], n / 3 % 2 == 0, n / 6 % 2 == 0, n / 12 == 0);
+                let kind = kind_of(vendor, device, lanes, rays, barycentrics, wine);
+                assert_eq!(keeps(&kind), rdna2, "{kind}");
+                held += usize::from(rdna2);
+            }
+        }
+        assert_eq!(held, 5 * 24);
+    }
+
     #[test]
     fn what_is_said_of_many_objects_is_one_kind() {
         let said = |object, slot| kind(&format!("ID3D12Device::CreateView: Resource (0x{object:016X}:'window {object:#x}') in slot {slot} is no 2D texture"));

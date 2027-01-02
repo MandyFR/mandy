@@ -116,6 +116,8 @@
         "look.native.not_here.cores": "Para procesadores de dos partes con una caché cada una, como un Ryzen 9 de 12 o 16 núcleos. Aquí no hay nada que elegir.",
         "look.native.not_kept": "No se pudo escribir {0} ({1}): lo elegido vale hasta que termine el juego.",
         "look.native.not_yet": "Aún no disponible con el motor nativo",
+        "look.status.sun_low": "Con este tipo de tarjeta (Radeon RX 6000) estas sombras se quedan en «{0}»: por encima, la tarjeta gráfica fallaba, a menudo en menos de un minuto. Tu elección se guarda y volverá a contar cuando esté arreglado.",
+        "look.under.stays": "Con esta tarjeta se queda en «{0}»",
         "look.under.waits": "En el próximo inicio · ahora: {0}",
         "look.moment.remade": "El juego rehace la imagen: un tirón breve es normal.",
         "look.moment.textures": "Las texturas cambian poco a poco, también las ya cargadas.",
