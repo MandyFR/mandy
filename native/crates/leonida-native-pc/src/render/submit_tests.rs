@@ -107,6 +107,76 @@ fn lists_the_card_is_through_with_are_begun_anew_ahead() {
     b.quiet();
 }
 
+/// The book of what the sun's rays trace ([`super::super::suns_rays`]) hears which lists went with one another, and which never went.
+#[test]
+fn the_book_of_the_suns_rays_hears_which_lists_go_and_which_do_not() {
+    let Some(b) = Bench::new() else { return };
+    let suns = super::super::suns_rays::suns();
+    let list = |compute| {
+        let Order::Run(open) = b.copy(compute, 0, 1) else { unreachable!() };
+        (open.number, Order::Run(open))
+    };
+    const AT: u64 = 0x1_0000;
+    let build = |number| suns.built(AT, [256, 256], 1, number, Some(1));
+    let rays = |number| _ = suns.given(0, 1, (number, 0), 0, &[(1, 3, AT)]);
+    let says = |what: &str| assert!(suns.told(1, &[]).contains(&format!("BEHIND IT, {what}, untouched since")), "{what}: {}", suns.told(1, &[]));
+    // One behind the other in one call.
+    let ((first, one), (then, other)) = (list(false), list(false));
+    build(first);
+    rays(then);
+    b.s.go(0, vec![one, other]);
+    says("neither had gone to the card");
+    b.s.sent(0);
+    says("in the same submission");
+    // The wrong way round: in one call, and the dispatch in the call before.
+    let ((first, one), (then, other)) = (list(false), list(false));
+    build(first);
+    rays(then);
+    b.s.go(0, vec![other, one]);
+    b.s.sent(0);
+    says("in the same submission, its build BEHIND the dispatch");
+    let ((first, one), (then, other)) = (list(false), list(false));
+    build(first);
+    rays(then);
+    b.s.go(0, vec![other]);
+    b.s.sent(0);
+    b.s.go(0, vec![one]);
+    b.s.sent(0);
+    says("in a LATER submission");
+    // The dispatch on another queue.
+    let ((first, one), (then, other)) = (list(false), list(true));
+    build(first);
+    rays(then);
+    b.s.go(0, vec![one]);
+    b.s.sent(0);
+    b.s.go(1, vec![other]);
+    b.s.sent(1);
+    says("in an earlier submission on another queue");
+    // The build's list is thrown away, and the next of its number goes with the dispatch.
+    let (lost, one) = list(false);
+    build(lost);
+    b.s.forgotten(vec![one]);
+    let mut others = Vec::new();
+    let again = loop {
+        match list(false) {
+            (number, one) if number == lost => break one,
+            (_, other) => others.push(other),
+        }
+        assert!(others.len() < 100, "nobody gets its number");
+    };
+    let (then, other) = list(false);
+    rays(then);
+    b.s.go(0, vec![again, other]);
+    b.s.sent(0);
+    says("its BUILD HAD NOT GONE to the card");
+    b.s.forgotten(others);
+    let done = Arc::new(Word::default());
+    b.s.signal(0, &done, 1);
+    b.s.signal(1, &done, 2);
+    b.until("all of it", || b.s.through(Instant::now()));
+    b.quiet();
+}
+
 /// Whoever shows a frame reads its depth and movements on another queue, behind this one: not before the list that copies them is with the card.
 #[test]
 fn a_frames_inputs_are_there_once_their_list_is_with_the_card() {

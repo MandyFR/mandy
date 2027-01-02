@@ -35,6 +35,7 @@ use super::queues::Queue;
 use super::recorder::{Lists, Open};
 use super::slow::{self, On};
 use super::stood::soon;
+use super::suns_rays::suns;
 use super::unbuilt;
 use super::views::Bound;
 use crate::d3d::err;
@@ -391,6 +392,7 @@ impl Submission {
         }
         // (Those that went since the last signal are the last of `ran`.)
         let numbers = g.ran[g.ran.len().saturating_sub(g.group.len())..].iter().map(|ran| ran.pair);
+        suns().went(which, numbers.clone());
         unbuilt::went(which, numbers, || self.done(), |address, value| self.signals.says(address, value));
         // SAFETY: closed lists of the queue's kind, which nobody records into before the card is through with them.
         unsafe { queue.ExecuteCommandLists(&g.group) };
@@ -676,6 +678,7 @@ impl Submission {
     /// The list `number`, which was just begun, as its recorder gets it: itself, or what notes for it.
     fn lent(&self, number: usize, compute: bool) -> Open {
         unbuilt::begins(number);
+        suns().begins(number);
         let mut pairs = lock(&self.pairs);
         let pair = &mut pairs[number];
         pair.noted = false;
