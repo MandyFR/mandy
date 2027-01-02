@@ -151,6 +151,7 @@ mod passes;
 pub(crate) mod path_tracing;
 pub mod pictures;
 mod present;
+mod presents;
 mod list_bias;
 mod listing;
 mod looks;
@@ -296,10 +297,11 @@ pub(crate) fn pictures_given_up() -> u64 {
 }
 
 /// How far the card has come with what it was given, for a game that stands still: in which of our lists it is and at which program, what memory Windows was
-/// asked for and has not given, how many instances for rays had nothing in them, and what was cut of the calls the card makes of their hits.
+/// asked for and has not given, how many instances for rays had nothing in them, and what was cut of the calls the card makes of their hits. And where the window's last
+/// present is.
 pub(crate) fn how_far() -> String {
     let far = hooks::how_far().unwrap_or_else(|| "the card has been given nothing".into());
-    far + card::where_it_stops() + &stood::told() + &asked::told() + &rays::told() + &hits::told()
+    far + card::where_it_stops() + &stood::told() + &presents::told() + &asked::told() + &rays::told() + &hits::told()
 }
 
 /// What the game has of the card's memory and what Windows gives it, for the same. (Windows is asked, and may stand as well.)

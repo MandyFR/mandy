@@ -455,22 +455,25 @@ unsafe extern "C" fn noted(_: *const abi::ViewportHandle, options: *const abi::D
     abi::RESULT_OK
 }
 
+unsafe extern "C" fn no_reflex(_: *const abi::ReflexOptions) -> i32 {
+    -1
+}
+
+unsafe extern "C" fn no_sleep(_: *const abi::FrameToken) -> i32 {
+    -1
+}
+
+unsafe extern "C" fn no_mark(_: u32, _: *const abi::FrameToken) -> i32 {
+    -1
+}
+
 /// Switched off and rid of its memory in one call, the card was lost under pictures it was still at.
 #[test]
 fn it_goes_off_first_and_its_memory_goes_once_the_card_is_through() {
     unsafe extern "C" fn state(_: *const abi::ViewportHandle, _: *mut abi::DlssgState, _: *const abi::DlssgOptions) -> i32 {
         -1
     }
-    unsafe extern "C" fn reflex(_: *const abi::ReflexOptions) -> i32 {
-        -1
-    }
-    unsafe extern "C" fn sleep(_: *const abi::FrameToken) -> i32 {
-        -1
-    }
-    unsafe extern "C" fn mark(_: u32, _: *const abi::FrameToken) -> i32 {
-        -1
-    }
-    let f = Functions { set_options: noted, get_state: state, reflex_set_options: reflex, reflex_sleep: sleep, set_marker: mark };
+    let f = Functions { set_options: noted, get_state: state, reflex_set_options: no_reflex, reflex_sleep: no_sleep, set_marker: no_mark };
     let asked = || std::mem::take(&mut *held(&ASKED));
     let new = || State { most: Most { number: 3, wanted: 0 }, ..State::NEW };
     let (on, off, freed) = ((true, 1, true), (false, 1, true), (false, 1, false));
@@ -598,4 +601,67 @@ fn the_menu_knows_whose_the_windows_buffers_are() {
         generate::ask_generator(Some(named));
         assert!(generate::wanted().is_err(), "{named}");
     }
+}
+
+/// Streamline has the queue that presents wait until its pictures are made: that is no list of ours, and no word of the game's. The report on a card that stands says how far it is,
+/// also where the thread that presents stands in one of its calls. (In a process of its own, as the one above.)
+#[test]
+fn the_report_on_a_card_that_stands_says_how_far_streamline_is() {
+    const HERE: &str = "LEONIDA_NATIVE_TEST_ITS_SIGNAL";
+    if std::env::var_os(HERE).is_none() {
+        let test = concat!(module_path!(), "::the_report_on_a_card_that_stands_says_how_far_streamline_is").split_once("::").unwrap().1;
+        let ran = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", test, "--nocapture"]).env(HERE, "1").output().unwrap();
+        let said = String::from_utf8_lossy(&ran.stdout);
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&ran.stderr));
+        return;
+    }
+    /// The fence it names, and the number behind the last present.
+    static NAMES: Mutex<(usize, u64)> = Mutex::new((0, 0));
+    unsafe extern "C" fn state(_: *const abi::ViewportHandle, said: *mut abi::DlssgState, _: *const abi::DlssgOptions) -> i32 {
+        let (fence, n) = *held(&NAMES);
+        // SAFETY: the structure of the call.
+        unsafe { ((*said).inputs_processing_completion_fence, (*said).last_present_inputs_processing_completion_fence_value) = (fence as *mut c_void, n) };
+        abi::RESULT_OK
+    }
+    // (The report's clock begins as it is first asked: here, so that "the last" below is not the beginning.)
+    let began = presents::now();
+    let Some(gpu) = super::super::testgpu::Gpu::get() else { return };
+    // SAFETY: plain creations.
+    let [first, second]: [ID3D12Fence; 2] = [3, 0].map(|at| unsafe { gpu.device.CreateFence(at, D3D12_FENCE_FLAG_NONE) }.unwrap());
+    let f = Functions { set_options: noted, get_state: state, reflex_set_options: no_reflex, reflex_sleep: no_sleep, set_marker: no_mark };
+    assert!(FUNCTIONS.set(f).is_ok());
+    PHASE.store(READY, Release);
+    buffers_made();
+    assert_eq!(told(), "", "it was asked for nothing yet");
+    held(&STATE).on = true;
+    let presents = |fence: Option<&ID3D12Fence>, n: u64| {
+        *held(&NAMES) = (fence.map_or(0, |f| f.as_raw() as usize), n);
+        after_present();
+        told()
+    };
+    let far = |done: u64, n: u64| format!("; Streamline's own signal behind what it read of our frames: {done} of {n}");
+    assert_eq!(presents(None, 0), "", "it names no signal");
+    assert_eq!(presents(Some(&first), 5), far(3, 5));
+    assert_eq!(presents(Some(&first), 6), far(3, 6));
+    // SAFETY: a fence of the test's.
+    unsafe { first.Signal(6) }.unwrap();
+    assert_eq!(told(), far(6, 6), "asked when it is told, not when it was named");
+    assert_eq!(presents(Some(&second), 1), far(0, 1), "another signal");
+    while presents::seconds(began, presents::now()) < 1.5 {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // It said so twice, and the log may have dropped it among its other warnings.
+    for _ in 0..2 {
+        // SAFETY: a text with an end.
+        unsafe { says(abi::LOG_WARN, c"[waitCPUFence] Wait on gpu fence timed out after 500ms value 7".as_ptr()) };
+    }
+    let late = told();
+    assert!(late.starts_with(&far(0, 1)) && late.contains("; it said 2 times that it gave up waiting for the card, the last 0.") && late.ends_with(" s ago"), "{late}");
+    // The thread that presents is in one of its calls and does not come back: nobody waits for it.
+    let stands = held(&STATE);
+    let (done, ready) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(told()));
+    let said = ready.recv_timeout(Duration::from_secs(10)).expect("the report waits for the thread that stands");
+    drop(stands);
+    assert!(said.starts_with("; how far Streamline is, is not said: a thread is in one of its calls; it said 2 times that it gave up waiting"), "{said}");
 }
