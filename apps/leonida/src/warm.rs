@@ -1696,6 +1696,25 @@ pub(crate) fn forget_earlier(dir: &Path, fingerprints: &[&str], from: u64) -> io
     replace_whole(&file, &marks_left(&text, fingerprints, from))
 }
 
+/// `warm-done.txt` in `dir` without what it says of this fingerprint's pipelines (under any name of the executable) and of what is in them on this driver: their
+/// compiled files are not there any more. A precompile for them that is cut off leaves some behind, and the next one would believe the marks of all others.
+pub(crate) fn forget_marks(dir: &Path, fingerprint: &str) {
+    let file = dir.join("warm-done.txt");
+    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    let left = marks_of_others(&text, &[fingerprint, &known::made_for(dir)]);
+    if left != text
+        && let Err(e) = replace_whole(&file, &left)
+    {
+        say!("warm-done.txt was not written again ({e}): what is missing is left to the precompile's last step");
+    }
+}
+
+/// The lines of `text` that are not marks of `these`.
+fn marks_of_others(text: &str, these: &[&str]) -> String {
+    let of = |line: &str, mark: &str| line.strip_prefix(mark).is_some_and(|rest| rest.starts_with([' ', '-']));
+    text.split_inclusive('\n').filter(|line| !these.iter().any(|mark| of(line, mark))).collect()
+}
+
 /// The marks [`forget_earlier`] leaves of `text`.
 fn marks_left(text: &str, fingerprints: &[&str], from: u64) -> String {
     let mut at = 0;
@@ -1708,6 +1727,13 @@ fn marks_left(text: &str, fingerprints: &[&str], from: u64) -> String {
         at += line.len() as u64;
     }
     left
+}
+
+#[cfg(test)]
+#[test]
+fn the_marks_of_what_is_gone_are_forgotten_and_the_others_kept() {
+    let text = "aa k1\nbb k1\nbb-leonida_sm k2\nbbb k9\nname n1\nother n1\n";
+    assert_eq!(marks_of_others(text, &["bb", "name"]), "aa k1\nbbb k9\nother n1\n");
 }
 
 #[cfg(test)]

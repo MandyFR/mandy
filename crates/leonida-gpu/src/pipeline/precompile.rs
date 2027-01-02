@@ -100,6 +100,18 @@ fn holds_blobs(dir: &Path) -> bool {
     std::fs::read_dir(dir).is_ok_and(|mut entries| entries.any(|e| e.is_ok_and(|e| e.path().is_dir())))
 }
 
+/// Leonida: about how many of this device's blobs are on the drive (after the device); `None` with no blobs folder at all.
+pub fn blobs_about() -> Option<usize> {
+    blobs_dir().map(|dir| about(&dir))
+}
+
+/// By every sixteenth of the 256 folders they are kept in: a blob's name is a hash, so each folder holds as many.
+fn about(dir: &Path) -> usize {
+    const EACH: usize = 16;
+    let files = |folder: usize| std::fs::read_dir(dir.join(format!("{folder:02x}"))).map_or(0, |files| files.flatten().count());
+    (0..256).step_by(EACH).map(files).sum::<usize>() * EACH
+}
+
 /// The source files that name a pipeline's blob besides the translation (`library::name`'s parts): the root signature
 /// and the state's description (`host.rs`), the static samplers' places (`samplers.rs`), the name itself
 /// (`library.rs`).
@@ -341,6 +353,20 @@ mod tests {
         assert_eq!(mean_bytes(dir.path()), None, "too few to say");
         std::fs::write(fan.join("99.pso"), [0; 5000]).unwrap();
         assert_eq!(mean_bytes(dir.path()), Some(8192));
+    }
+
+    /// Two in each of the 256 folders, by sixteen of them; what lies beside the folders does not count.
+    #[test]
+    fn the_blobs_are_counted_by_a_few_of_their_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(about(dir.path()), 0);
+        for n in 0..512 {
+            let folder = dir.path().join(format!("{:02x}", n % 256));
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(format!("{n}.pso")), "").unwrap();
+        }
+        std::fs::write(dir.path().join("names.txt"), "").unwrap();
+        assert_eq!(about(dir.path()), 512);
     }
 
     /// The naming hash is the hash of the source files that name the blobs besides the translation, as they are on

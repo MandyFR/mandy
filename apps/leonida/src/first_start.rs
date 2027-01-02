@@ -55,6 +55,9 @@ const DRY: usize = 3;
 const ANOTHER_DAY: u64 = 7;
 /// Failed attempts for one list after which the game starts without it.
 const TRIES: usize = 2;
+/// The word of a list that is noted as made, and of which it was looked once whether it is there, with the card: the note is of a driver, and a PC may have two
+/// cards of it ([`Steps::mostly_gone`]). Where most is missing, or it is not sure, it is gone over again, once.
+const LOOKED: &str = "looked";
 
 /// What a start does with the list `id` given the note's text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +98,8 @@ struct Tally {
     dry: usize,
     had: u64,
     day: u64,
+    /// One was begun since it was made, and did not make the rest.
+    begun: bool,
 }
 
 fn tally(note: &str, id: &str) -> Tally {
@@ -107,7 +112,8 @@ fn tally(note: &str, id: &str) -> Tally {
         }
         match word {
             "done" => all = Tally { made: true, ..Tally::default() },
-            WENT_ON => all = Tally { made: all.made, ..Tally::default() },
+            WENT_ON => all = Tally { made: all.made, begun: all.begun, ..Tally::default() },
+            "started" => all.begun = true,
             "seen" => all.failed = 0,
             FAILED => (all.failed, all.dry, all.had) = (all.failed + 1, 0, 0),
             NO_MEMORY => (all.dry, all.had) = (0, 0),
@@ -284,6 +290,19 @@ pub(crate) trait Steps {
     fn today(&mut self) -> u64 {
         0
     }
+    /// After the identity: the card what is made is kept for. Not known by default (the tests' steps).
+    fn card(&mut self) -> Option<String> {
+        None
+    }
+    /// The same as [`Steps::kept`], asked once for a list noted as made and a card, and of how many there are: whether most of them are missing. `None` where nobody can tell.
+    /// Versions up to 2.2.7 left it so: a list that was made, and was begun again because all of it was gone (another card, a deleted folder), counted as made with the
+    /// first few that were there again, wherever that attempt was cut off; and one the card was lost over counted as made with what was there by then.
+    fn mostly_gone(&mut self, _pipelines: &Path, _identity: &str) -> Option<bool> {
+        None
+    }
+    /// The list noted as made for this fingerprint (`identity`) is made again, for nothing of it is there, or not the most: what says of its pipelines that they
+    /// are made goes. Nothing by default (the tests' steps).
+    fn gone(&mut self, _pipelines: &Path, _identity: &str) {}
     /// Leonida: with nothing to make, the precompile's driver-blobs step alone (`warm::driver_blobs`: the blobs given
     /// to the driver once per executable and driver), before the title. Nothing by default (the tests' steps).
     fn present(&mut self, _pipelines: &Path) {}
@@ -303,6 +322,17 @@ const SWEPT: &str = "versions-swept.txt";
 /// The lines of the note `text` ([`MARK`]) that are of the list `id`.
 fn only_of(text: &str, id: &str) -> String {
     text.lines().filter(|l| l.split(' ').nth(1) == Some(id)).map(|l| format!("{l}\n")).collect()
+}
+
+/// Those that are not.
+fn without(text: &str, id: &str) -> String {
+    text.lines().filter(|l| l.split(' ').nth(1) != Some(id)).map(|l| format!("{l}\n")).collect()
+}
+
+/// Whether so few compiled pipelines are there that most of the `known` ones are missing (five of six leave a file, [`room::compiled_of`]). Nothing is said of a
+/// short list: the count is an estimate ([`leonida_gpu::pipeline::precompile::blobs_about`]).
+fn are_most_missing(known: usize, there: usize) -> bool {
+    known >= 10_000 && there as u64 * 2 < room::compiled_of(known)
 }
 
 /// When the precompile for `id` first began, by the text of [`SWEPT`], if a version of source time `made_at` is to
@@ -425,6 +455,22 @@ impl Steps for Real {
             return Ok(());
         }
         whole
+    }
+
+    fn card(&mut self) -> Option<String> {
+        leonida_gpu::pipeline::precompile::driver_scope()
+    }
+
+    fn mostly_gone(&mut self, pipelines: &Path, identity: &str) -> Option<bool> {
+        if crate::warm::no_blobs_to_keep(pipelines, identity) {
+            return None;
+        }
+        let there = leonida_gpu::pipeline::precompile::blobs_about()?;
+        Some(are_most_missing(leonida_hle::known_pipelines::keys(pipelines).len(), there))
+    }
+
+    fn gone(&mut self, pipelines: &Path, identity: &str) {
+        crate::warm::forget_marks(pipelines, identity);
     }
 
     fn memory_left(&mut self) -> Option<u64> {
@@ -560,6 +606,22 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
         Due::Dry(had, day) if is_worth_another((had, day), free, today) => Due::Make,
         due => due,
     };
+    let (looked, own) = (format!("{LOOKED} {id} "), steps.card().map(|card| format!("{LOOKED} {id} {card}")));
+    let looked: Vec<&str> = text.lines().filter(|line| line.starts_with(&looked)).collect();
+    let is_new = due == Due::Done && blobs && own.as_deref().is_some_and(|own| !looked.contains(&own));
+    let are_missing = is_new.then(|| steps.mostly_gone(&pipelines, &identity)).flatten();
+    // Nor is it sure that all is there where one was begun behind it and did not end well (by an older version: for what was gone, maybe), or where it was another
+    // card's that was looked at. Then the last step goes over them: that takes little where they are there, and makes those that are not.
+    let is_unsure = are_missing == Some(false) && (so_far.begun || !looked.is_empty());
+    if let (Some(own), Some(false), false) = (&own, are_missing, is_unsure) {
+        note(&path, own);
+    }
+    let due = if are_missing == Some(true) || is_unsure { Due::Make } else { due };
+    let is_gone = due == Due::Make && so_far.made;
+    if is_gone && !is_unsure {
+        // (First: by these it is known how many there are to make, and what room they need.)
+        steps.gone(&pipelines, &identity);
+    }
     // Leonida (this base): the list made, pipelines the game met since that no precompile made make it due.
     // Leonida (this base): and pipelines that ended a precompile's process once ([`suspects_due`]), which the game keeps
     // out until a precompile makes them again; counted with those met, as pipelines the game met not made yet.
@@ -627,6 +689,18 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
     let from = if archive.is_file() { archive } else { folder };
     // Read by the warm-up's recipes step; set before it starts its workers.
     warm_env(list);
+    if is_gone {
+        // From here on it counts as never made: with the first few that are there again, a start behind this one would take it for made, and never make the rest.
+        let held = notes_held();
+        // (What was looked at is looked at no more: if it cannot be helped, no other start is to try it. Another card's are there as they were.)
+        let own = own.as_deref();
+        let looked = looked.iter().copied().filter(|line| Some(*line) != own).chain(own.filter(|_| are_missing.is_some()));
+        let left = without(&std::fs::read_to_string(&path).unwrap_or_default(), &id) + &looked.map(|line| format!("{line}\n")).collect::<String>();
+        if let Err(e) = crate::warm::replace_whole(&path, &left) {
+            say!("{MARK} could not be written again ({e}): if this start is cut off, the next one does not go on.");
+        }
+        drop(held);
+    }
     // Before anything: a crash or a closed window leaves this line alone, which does not count as a failed attempt
     // ([`due`]): that start is made again at the next one.
     note(&path, &format!("started {id}"));
@@ -1089,6 +1163,15 @@ mod tests {
         assert_eq!(due("started b\nstarted b\n", "a"), Due::Make, "another list's attempts");
     }
 
+    /// A list noted as made of which less than half is there is made again, once. A short one is left alone, for a few files say nothing; so is one that is whole.
+    #[test]
+    fn a_list_of_which_most_is_missing_is_told_by_its_files() {
+        // (Of the shipped list's 94,378 some 78,600 leave a file.)
+        assert_eq!([0, 30_000, 39_000, 39_400, 78_600].map(|there| are_most_missing(94_378, there)), [true, true, true, false, false]);
+        assert!(!are_most_missing(9_999, 0) && are_most_missing(10_000, 0));
+        assert_eq!(without("done a\nstarted b\nseen a 1 2\ndone ab\n", "a"), "started b\ndone ab\n");
+    }
+
     /// A precompile the player stopped (or one whose processes were interrupted) is noted neither `done` nor
     /// `not-made`: the next start makes it again, and a stop never counts towards giving up. It used to be noted
     /// `done` when the interrupt hit only the workers (the warm-up then returned well).
@@ -1142,7 +1225,8 @@ mod tests {
         assert_eq!(after("no-gain a 3000;no-gain a 2000;not-made a;no-gain a 2500"), Due::Make, "one of them failed for something else");
         // Behind a made list they count in the same way, and never as failures. That what is left is not tried again (`seen`) does not count them anew.
         let of = |note: &str| tally(&note.replace(';', "\n"), "a");
-        assert_eq!(of(&format!("done a;{NO_MEMORY} a;not-made a;{NO_MEMORY} a")), Tally { made: true, failed: 1, ..Tally::default() });
+        assert_eq!(of(&format!("done a;started a;{NO_MEMORY} a;not-made a;{NO_MEMORY} a")), Tally { made: true, failed: 1, begun: true, ..Tally::default() });
+        assert!(!of("started a;done a;looked a card").begun && of("done a;started a;went-on a").begun);
         assert_eq!(of("no-gain a 9000 1;done a;no-gain a 3000 2;seen a 1 2;no-gain a 2000 3;no-gain b 1 4"), Tally { made: true, dry: 2, had: 3000, day: 3, ..Tally::default() });
     }
 
@@ -2868,6 +2952,12 @@ mod tests {
         fn today(&mut self) -> u64 {
             self.day
         }
+        fn card(&mut self) -> Option<String> {
+            Some("card".to_owned())
+        }
+        fn mostly_gone(&mut self, _pipelines: &Path, _identity: &str) -> Option<bool> {
+            Some(false)
+        }
         fn present(&mut self, _pipelines: &Path) {
             self.presented = true;
         }
@@ -2922,6 +3012,7 @@ mod tests {
             ("met", true, true, true, false),
             ("crashed", true, true, false, true),
             ("met and crashed", true, true, true, true),
+            ("gone", true, false, false, true),
         ];
         let path = note_path(game).unwrap();
         let pipelines = path.parent().unwrap().to_path_buf();
