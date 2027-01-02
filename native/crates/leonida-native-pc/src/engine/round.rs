@@ -46,6 +46,8 @@ const VIEW_AT: usize = 0x184 - 0x20;
 /// The kinds of waits of [`slow`], and behind them what Windows was asked for.
 const ASKED: usize = slow::KINDS;
 const KINDS: usize = ASKED + 1;
+/// The waits in which a thread does nothing itself. In the others, and as it sets a program, it may be at work: the driver compiles, Windows looks for memory.
+const STANDS: [slow::On; 7] = [slow::On::Programs, slow::On::Textures, slow::On::Card, slow::On::Screen, slow::On::Stood, slow::On::TextureBooks, slow::On::SpaceBooks];
 /// A wait that took less is not noted here (nanoseconds).
 const SHORT: u64 = 50_000;
 /// A job of so many ticks is a long one: around a millisecond.
@@ -151,10 +153,17 @@ impl Noted {
         if self.sets.1 > ONE_STEP { self.sets } else { (0, 0, 0) }
     }
 
+    /// What it stood in, and the rest: in ticks.
+    fn parts(&self, per_ms: f64) -> [u64; 2] {
+        let of = |kinds: &mut dyn Iterator<Item = usize>| kinds.map(|k| self.kinds[k].0).sum::<u64>();
+        let stood = of(&mut STANDS.iter().map(|&k| k as usize));
+        let rest = self.slow_sets().0 + of(&mut (0..KINDS)) - stood;
+        [stood, rest].map(|ns| (ns as f64 / 1e6 * per_ms) as u64)
+    }
+
     /// All of it, in ticks.
     fn all(&self, per_ms: f64) -> u64 {
-        let waits: u64 = self.kinds.iter().map(|k| k.0).sum();
-        ((self.slow_sets().0 + waits) as f64 / 1e6 * per_ms) as u64
+        self.parts(per_ms).iter().sum()
     }
 
     fn say(&self, line: &mut String) {
@@ -322,9 +331,11 @@ impl Round {
     }
 
     /// How much of it has a name: what held up the job it slept for longest, or its own phases, which the line names, as far as it was at work there or noted
-    /// what it waited for. (Where it stood in them for something nobody notes, nobody knows why.)
+    /// what it waited for. (Where it stood in them for something nobody notes, nobody knows why.) What it noted and may have worked at counts once, and is the
+    /// longer of the two: rather too little is explained than too much.
     fn named(&self, per_ms: f64) -> u64 {
-        let own = self.own.min(self.own_ran + self.noted.all(per_ms));
+        let [stood, rest] = self.noted.parts(per_ms);
+        let own = self.own.min(self.own_ran.max(rest) + stood);
         self.late.map_or(0, |l| l.named(per_ms)).max(own)
     }
 

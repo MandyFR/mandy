@@ -437,6 +437,26 @@ fn what_it_does_itself_has_a_name() {
     assert_eq!(r.named(1000.0), 50_000);
 }
 
+/// 45 ms in a phase of its own, 20 of them at a program that compiles: that is work, and noted besides. 25 have no name.
+#[test]
+fn what_is_work_and_noted_counts_once() {
+    let round = Round { began: 1_000, ended: 50_000, own: 45_000, own_ran: 20_000, longest: [(45_000, 62), (0, 0), (0, 0)], ..NO_ROUND };
+    let noted = |kind: usize| {
+        let mut noted = Noted::default();
+        noted.kinds[kind] = (20 * MS, 1);
+        noted
+    };
+    for noted in [Noted { sets: (20 * MS, 20 * MS, 1), ..Noted::default() }, noted(slow::On::Compiled as usize), noted(slow::On::Making as usize), noted(ASKED)] {
+        assert_eq!(Round { noted, ..round }.named(1000.0), 20_000, "{noted:?}");
+        // The driver has threads of its own for it, and this one slept meanwhile.
+        assert_eq!(Round { noted, own_ran: 1_000, ..round }.named(1000.0), 20_000, "{noted:?}");
+    }
+    // In these it does nothing itself.
+    for kind in STANDS {
+        assert_eq!(Round { noted: noted(kind as usize), ..round }.named(1000.0), 40_000, "{}", slow::called(kind as usize));
+    }
+}
+
 /// The clock goes on in steps, and some program is always being set as it does.
 #[test]
 fn one_step_of_the_clock_is_no_slow_setting() {
