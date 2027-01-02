@@ -119,6 +119,8 @@ pub(crate) struct Open {
     pub(crate) name: u64,
     /// Its hold on the heap of views it was begun with ([`super::views`]).
     pub(super) heap: Option<super::views::Bound>,
+    /// What the builds in it work in, where it is for a compute queue ([`super::benches`]).
+    pub(super) bench: Option<super::benches::Held>,
     /// The kinds of its work, while the card's time is taken ([`clock`]).
     pub(crate) marks: Vec<u64>,
     /// What its markers stand for, while the runtime keeps its commands ([`crash`]).
@@ -1013,8 +1015,9 @@ pub(crate) struct Recorder {
     /// Our piece of the tables' buffer and our block of the ring, and what is used of them.
     piece: (u64, u64),
     ring: (u64, u32),
-    /// What builds of structures work in.
+    /// What builds of structures work in. In a compute context only while a batch is put together and recorded ([`super::benches`]), and what the last one had.
     bench: Option<structures::Bench>,
+    last_bench: std::sync::Weak<super::benches::Lent>,
     /// A draw's own buffer view decoded by [`Self::look_up`], for [`Self::slot_of`] to write without decoding the record again.
     last_view: Option<(u64, BufferView)>,
     /// Words gathered for a table before they are copied into the tables' buffer.
@@ -1248,6 +1251,7 @@ impl Recorder {
             piece: (0, PIECE),
             ring: (0, BLOCK),
             bench: None,
+            last_bench: std::sync::Weak::new(),
             last_view: None,
             word_scratch: Vec::new(),
             too_long: false,
@@ -1529,6 +1533,7 @@ impl Recorder {
             return Err("no list for the rest of long work".to_owned());
         }
         *list = self.list();
+        self.keeps_bench();
         if let (Some(open), Some(same)) = (&mut self.open, same) {
             stood::goes_on(open, same);
         }
