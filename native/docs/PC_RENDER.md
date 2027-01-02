@@ -780,6 +780,11 @@ The log's line of the files' textures ends with how many heaps were made and how
 the last line: to compare, add the two up. `LEONIDA_NATIVE_HEAPS_LATER=0`: every heap has its memory at once, though no longer with the lock held, so the whole
 change is only measured against a build without it.
 
+Those sums are written when a wait is over, and nothing but Windows ends one: there is no limit. If the memory never came, no texture of the files would be filled any more, the game would go
+on with what it has, and the log would say nothing. Nobody has seen that. So a list that has waited for two seconds says so while it still waits: which thread, what the list does, which
+request it needs and how far Windows and the card are; and once more when it is over, with a lost card told apart from memory that came (`Card::until_it_comes`). After twenty such waits only one of thirty
+seconds or more is told of, but that one always; the sums say how many took two seconds or more. The wait itself is as it was.
+
 **Nobody hands a slot what it is to show.** A slot hears "look again" and looks itself, under its own lock (`Shows::arrived`, `awaited`: they get a
 function to ask, not an answer). Two threads that each carry an answer of their own time to a slot may arrive in the wrong order: the older one stood
 there for good, and draws waited 50 ms for something that had come.

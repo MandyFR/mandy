@@ -13,12 +13,12 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use leonida_native_formats::texture::Layout;
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{HANDLE, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3, IDXGIFactory4};
-use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
-use windows::core::Interface;
+use windows::Win32::System::Threading::{CreateEventW, GetCurrentThreadId, SetEvent, WaitForMultipleObjects, WaitForSingleObject};
+use windows::core::{Interface, Owned};
 
 use super::asked;
 use super::decode::{self, family, members, pc_format, typeless};
@@ -964,6 +964,8 @@ pub(super) struct Counts {
     memory_waits: AtomicU64,
     memory_waited: AtomicU64,
     memory_waited_most: AtomicU64,
+    /// Those of them that took [`LONG`] or more; the log's line has them once there is one.
+    memory_long: AtomicU64,
 }
 
 /// See the module.
@@ -2056,14 +2058,13 @@ impl Card {
 
     /// Sends a closed list, and says which value the fence has when it is done. `ready`: what it names has its memory when [`Self::resident`] has come so
     /// far, and it is not sent before. (This thread waits for that and not the queue: a queue with a wait before it that Windows itself has to end is
-    /// one more thing to stand still for whoever ends another queue meanwhile. What is laid out goes on, by other threads.)
-    fn execute(&self, own: &ID3D12GraphicsCommandList7, ready: u64) -> Result<u64, SubmitError> {
+    /// one more thing to stand still for whoever ends another queue meanwhile. What is laid out goes on, by other threads.) `of`: what the list does, for the log.
+    fn execute(&self, own: &ID3D12GraphicsCommandList7, ready: u64, of: &dyn Fn() -> String) -> Result<u64, SubmitError> {
         let list: ID3D12CommandList = own.cast().map_err(|e| SubmitError::Before(err("a list")(e)))?;
         if ready > self.came() {
             let began = Instant::now();
             self.held_back.store(true, Relaxed);
-            // SAFETY: our fence, whose value Windows signals; without an event the call returns when it has come so far, or the card is gone.
-            let waited = unsafe { self.resident.SetEventOnCompletion(ready, HANDLE::default()) };
+            let waited = self.until_it_comes(ready, told_from(self.counts.memory_long.load(Relaxed)), of);
             self.held_back.store(false, Relaxed);
             // (Part of getting a texture its memory, wherever that is waited for.)
             slow::spent(On::Making, began);
@@ -2071,6 +2072,7 @@ impl Card {
             self.counts.memory_waits.fetch_add(1, Relaxed);
             self.counts.memory_waited.fetch_add(took, Relaxed);
             self.counts.memory_waited_most.fetch_max(took, Relaxed);
+            self.counts.memory_long.fetch_add(u64::from(began.elapsed() >= LONG), Relaxed);
             waited.map_err(|e| SubmitError::Before(err("the wait for a heap's memory")(e)))?;
         }
         let mut sent = lock(&self.sent);
@@ -2093,6 +2095,55 @@ impl Card {
         *sent += 1;
         self.counts.lists.fetch_add(1, Relaxed);
         Ok(*sent)
+    }
+
+    /// Waits until a heap has its memory. Windows alone ends that, there is no limit, and the sums of it are written once it is over. So one that is `long` says in the log what it
+    /// waits for while it still does, and once more how it ended.
+    fn until_it_comes(&self, ready: u64, long: Duration, of: &dyn Fn() -> String) -> windows::core::Result<()> {
+        let began = Instant::now();
+        // SAFETY: an event of this call's alone, which goes with it. (Without one nothing is told.)
+        let event = unsafe { CreateEventW(None, false, false, None).map(|event| Owned::new(event)) }.ok();
+        let is_long = event.as_ref().is_some_and(|event| {
+            // SAFETY: our fence and event. (A card that is gone sets it, too.)
+            unsafe { self.resident.SetEventOnCompletion(ready, **event).is_ok() && WaitForSingleObject(**event, long.as_millis() as u32) == WAIT_TIMEOUT }
+        });
+        if is_long {
+            tracing::warn!("{}", self.waits_long(ready, began.elapsed(), &of()));
+        }
+        // SAFETY: our fence, whose value Windows signals; without an event the call returns when it has come so far, or the card is gone.
+        let waited = unsafe { self.resident.SetEventOnCompletion(ready, HANDLE::default()) };
+        if is_long {
+            // (The fences of a card that is gone say that all has come, and may do so before the device says that it is gone.)
+            // SAFETY: a plain question.
+            let why = unsafe { self.device.GetDeviceRemovedReason() }.err();
+            let how = match &waited {
+                _ if why.is_some() || self.came() == u64::MAX => {
+                    format!("the card was lost{}, and whether the memory came is not known", why.map_or_else(String::new, |why| format!(" ({why})")))
+                }
+                Err(why) => format!("Windows broke it off ({why})"),
+                Ok(()) => "the memory came, and the list goes to the card".to_owned(),
+            };
+            tracing::warn!("PC renderer: the wait for a heap's memory, request {ready}, is over after {:.1} s: {how}", began.elapsed().as_secs_f64());
+        }
+        waited
+    }
+
+    /// What the log says of such a wait while it lasts. (Nobody is waited for: who stands in Windows for memory may have the lock.)
+    fn waits_long(&self, ready: u64, waited: Duration, of: &str) -> String {
+        let of_lock = |it: &Mutex<u64>| slow::free(it).map_or_else(|| "?".to_owned(), |n| n.to_string());
+        // SAFETY: a plain query.
+        let through = unsafe { self.fence.GetCompletedValue() };
+        format!(
+            "PC renderer: thread {}, {} has waited {:.1} s for a heap's memory and goes on waiting, without a limit: for a list that {of}. It needs request {ready} to Windows, which has \
+             come to {} of {}; the card is through with {through} of {} lists of the files' textures. Until then this thread sends none",
+            // SAFETY: a plain question.
+            unsafe { GetCurrentThreadId() },
+            std::thread::current().name().unwrap_or("without a name"),
+            waited.as_secs_f64(),
+            self.came(),
+            of_lock(&self.asked),
+            of_lock(&self.sent)
+        )
     }
 
     fn list(&self) -> Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList7), String> {
@@ -2130,7 +2181,7 @@ impl Card {
                 }
                 stood::aside_ends(&list);
                 list.Close().map_err(err("a list that reads"))?;
-                let value = self.execute(&list, made.place.ready).map_err(SubmitError::into_string)?;
+                let value = self.execute(&list, made.place.ready, &|| "reads a texture back".to_owned()).map_err(SubmitError::into_string)?;
                 self.fence.SetEventOnCompletion(value, HANDLE::default()).map_err(err("the wait for a read"))?;
                 let mut p = std::ptr::null_mut();
                 to.Map(0, None, Some(&mut p)).map_err(err("the mapping of a read"))?;
@@ -2164,6 +2215,8 @@ impl Card {
         let (snapshot_bytes, snapshot_used) = self.snapshot_stats();
         let gdeflate = self.gdeflate.get().map_or_else(String::new, |l| format!("; {}", l.line()));
         let cut = if self.barriers { String::new() } else { format!(", {} cut short for want of a barrier", n(&c.cut)) };
+        // (Right behind what that line has of the waits for a heap's memory.)
+        let gdeflate = if n(&c.memory_long) == 0 { gdeflate } else { format!(", {} of them {} s or more{gdeflate}", n(&c.memory_long), LONG.as_secs()) };
         format!(
             "{} textures there with {} MiB in {heaps} heaps and {small} small ones ({} MiB, {} free); {} made in {:.0} ms ({} failed, {} were one let go before; {rest} rest with {} MiB); {} lists ({} of them before finer levels{cut}) copied {} MiB in {} parts and {} \
              from older textures; {room} buffers for rows, {} waits for room; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not; {}; \
@@ -2270,6 +2323,25 @@ impl Failure {
             Failure::Submitted(why, recorded) => (why, Some(recorded)),
         }
     }
+}
+
+/// A list that waits so long for a heap's memory is told of in the log ([`Card::until_it_comes`]). Once there were so many of them only one that waits much longer is, but that one always:
+/// a full card may have many before one that never ends.
+const LONG: Duration = Duration::from_secs(2);
+const LONG_TOLD: u64 = 20;
+const ENDLESS: Duration = Duration::from_secs(30);
+
+/// From when on a wait is told of, after `before` long ones.
+fn told_from(before: u64) -> Duration {
+    if before < LONG_TOLD { LONG } else { ENDLESS }
+}
+
+/// What a list does that fills these, for the log.
+fn filling(jobs: &[Job]) -> String {
+    // (Some only wait until another has filled theirs.)
+    let fill = || jobs.iter().filter(|job| job.fills());
+    let first = fill().next().map_or_else(String::new, |job| format!(", the first {}x{} in format {}", job.into.desc.Width, job.into.desc.Height, job.into.desc.Format.0));
+    format!("fills {} textures with {} KiB of rows{first}", fill().count(), jobs.iter().map(Job::bytes).sum::<u64>() >> 10)
 }
 
 /// When all of these places have their memory ([`Card::resident`]): with the last of them.
@@ -2435,7 +2507,7 @@ impl Worker {
                     continue;
                 }
                 let mut held = Vec::new();
-                match self.record(card, |list| {
+                match self.record(card, &|| format!("copies {} textures out", ready.len()), |list| {
                     fill_captures(card, list, &ready, &mut held);
                     last_ready(held.iter().map(|m| &m.place))
                 }) {
@@ -2526,7 +2598,7 @@ impl Worker {
                 break;
             }
             let mut held = Vec::new();
-            match self.record(card, |list| {
+            match self.record(card, &|| filling(&jobs), |list| {
                 fill(card, list, &jobs, &mut held);
                 last_ready(held.iter().map(|m| &m.place))
             }) {
@@ -2632,7 +2704,7 @@ impl Worker {
             held.iter().zip(&moves).filter(|(_, m)| m.copied).for_each(|(old, m)| unsafe { list.CopyResource(&m.to.resource, &old.resource) });
             moves_ready(held.iter().zip(&moves).map(|(old, m)| (&old.place, &m.to.place)))
         };
-        match self.record(card, copies) {
+        match self.record(card, &|| format!("moves {} textures to other places", moves.len()), copies) {
             Ok((value, recorded)) => self.flights.push_back(Flight { value, jobs: Vec::new(), moves, captures: Vec::new(), recorded, _held: held }),
             Err(failure) => {
                 let (why, recorded) = failure.into_parts();
@@ -2760,15 +2832,15 @@ impl Worker {
             }
             last_ready(std::iter::once(&into.place).chain(old.iter().map(|(old, _)| &old.place)))
         };
-        let (value, recorded) = self.record(card, copies).map_err(|why| why.into_parts().0)?;
+        let (value, recorded) = self.record(card, &|| "mends a texture behind something the cache on the disk did not bring".to_owned(), copies).map_err(|why| why.into_parts().0)?;
         // SAFETY: our fence; without an event the call returns when it has come so far.
         unsafe { card.fence.SetEventOnCompletion(value, HANDLE::default()) }.map_err(err("the wait for it"))?;
         self.idle.push(recorded);
         Ok(())
     }
 
-    /// `what` records, and says for which value of [`Card::resident`] the list has to wait.
-    fn record(&mut self, card: &Card, what: impl FnOnce(&ID3D12GraphicsCommandList7) -> u64) -> Result<(u64, Recorded), Failure> {
+    /// `what` records, and says for which value of [`Card::resident`] the list has to wait. `of`: what that list does, for the log.
+    fn record(&mut self, card: &Card, of: &dyn Fn() -> String, what: impl FnOnce(&ID3D12GraphicsCommandList7) -> u64) -> Result<(u64, Recorded), Failure> {
         // SAFETY: a list of our own whose last run is over.
         unsafe {
             let (allocator, list) = match self.idle.pop() {
@@ -2783,7 +2855,7 @@ impl Worker {
             let ready = what(&list);
             stood::aside_ends(&list);
             list.Close().map_err(|e| Failure::Before(err("the files' list")(e)))?;
-            match card.execute(&list, ready) {
+            match card.execute(&list, ready, of) {
                 Ok(value) => Ok((value, (allocator, list))),
                 Err(SubmitError::Before(why)) => Err(Failure::Before(why)),
                 Err(SubmitError::Submitted(why)) => Err(Failure::Submitted(why, (allocator, list))),
@@ -4773,6 +4845,181 @@ mod tests {
             assert_eq!(card.read(t, &l, 0).expect("read"), painted[&(0, 0)]);
         }
         assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0), "{:?}", lock(&card.failures));
+    }
+
+    /// Keeps what is said on this thread.
+    #[derive(Default)]
+    struct Heard(Mutex<Vec<String>>);
+
+    impl tracing::Subscriber for Heard {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Text(String);
+            impl tracing::field::Visit for Text {
+                fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                    self.0 += &format!("{value:?}");
+                }
+            }
+            let mut text = Text(String::new());
+            event.record(&mut text);
+            lock(&self.0).push(text.0);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    impl Heard {
+        /// Of a heap's memory.
+        fn all(&self) -> Vec<String> {
+            lock(&self.0).iter().filter(|said| said.contains("a heap's memory")).cloned().collect()
+        }
+
+        /// Until something was said of it; not for ever.
+        fn once(&self) -> Vec<String> {
+            let began = Instant::now();
+            while self.all().is_empty() && began.elapsed() < 2 * LONG + Duration::from_secs(4) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.all()
+        }
+    }
+
+    /// Until a list waits for a heap's memory; not for ever. (A thread may begin late where there is much to do.)
+    fn stands(card: &Card) {
+        let began = Instant::now();
+        while !card.held_back.load(Relaxed) && began.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The thread that copies waits for a heap's memory without a limit, and its sums are written behind that. So a long wait is told of while it lasts, and once more when it is over;
+    /// of a short one nothing is said.
+    #[test]
+    fn a_long_wait_for_a_heaps_memory_is_told_of_while_it_lasts() {
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        card.keep_heaps.store(false, Relaxed);
+        let mut worker = Worker::default();
+        let k = described(3, 256, 256, 1, 9, 98);
+        let l = tiles::layout(&k).expect("a layout");
+        let (tiled, _) = painted(&l, 7);
+        let read = Read { bytes: &tiled, offset: 0, image: &l, shift: 0 };
+        let send = |n: u64| {
+            let t = Tex::new(&card, &k, &l, 0);
+            let upload = card.lay(&t, &read, &read.pieces((0, l.desc.mips)).0).expect("room").0;
+            card.send(Job { handle: n, into: t.clone(), uploads: vec![upload], kept: None, since: Instant::now() });
+            t
+        };
+        let first = send(1);
+        settle(&card, &mut worker);
+        let place = first.there().expect("a place").place;
+        let heard = Arc::new(Heard::default());
+        // What a list does that fills some, where another job only waits for one of them.
+        let job = |uploads: Vec<Upload>| Job { handle: 9, into: first.clone(), uploads, kept: None, since: Instant::now() };
+        let rows = || vec![card.lay(&first, &read, &read.pieces((0, l.desc.mips)).0).expect("room").0];
+        let (one, both) = (filling(&[job(rows())]), filling(&[job(Vec::new()), job(rows())]));
+        assert!(one == both && one.starts_with("fills 1 textures with ") && one.ends_with(" KiB of rows, the first 256x256 in format 98"), "{one} | {both}");
+        // (Each texture is kept to the end. The next one would take over the place of one that went, and that place has the number its heap had then.)
+        // A short one.
+        let waits = card.counts.memory_waits.load(Relaxed);
+        let late = held_up(&card, place);
+        let _second = send(2);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let late = late;
+                stands(&card);
+                std::thread::sleep(Duration::from_millis(100));
+                drop(late);
+            });
+            tracing::subscriber::with_default(heard.clone(), || settle(&card, &mut worker));
+        });
+        assert_eq!((heard.all(), card.counts.memory_waits.load(Relaxed) - waits, card.counts.memory_long.load(Relaxed)), (vec![], 1, 0), "it waited, and not for long");
+        // A long one: the memory comes only once something was said.
+        let late = held_up(&card, place);
+        let (ready, lists) = (late.1, card.counts.lists.load(Relaxed));
+        let _third = send(3);
+        let while_it_lasts = std::thread::scope(|s| {
+            let other = s.spawn(|| {
+                let late = late;
+                let said = heard.once();
+                assert_eq!(card.counts.lists.load(Relaxed), lists, "it was sent before its memory was there");
+                drop(late);
+                said
+            });
+            tracing::subscriber::with_default(heard.clone(), || settle(&card, &mut worker));
+            other.join().unwrap()
+        });
+        let all = heard.all();
+        assert_eq!((while_it_lasts.len(), all.len()), (1, 2), "once while it lasts, and once when it is over: {all:?}");
+        let me = std::thread::current();
+        // SAFETY: a plain question.
+        let begins = format!("PC renderer: thread {}, {} has waited ", unsafe { GetCurrentThreadId() }, me.name().unwrap_or("without a name"));
+        // (A PC with much to do may wake a thread late, never early.)
+        let seconds = |said: &str, before: &str| said.strip_prefix(before).and_then(|rest| rest.split_once(" s")?.0.parse::<f64>().ok()).unwrap_or_else(|| panic!("{said}"));
+        let told = seconds(&all[0], &begins);
+        assert!(told >= LONG.as_secs_f64() && all[0].contains(" for a list that fills 1 textures with ") && all[0].contains(" KiB of rows, the first 256x256 in format 98."), "{all:?}");
+        assert!(all[0].contains(&format!(" It needs request {ready} to Windows, which has come to {} of {ready}; the card is through with {lists} of {lists} lists", ready - 1)), "{all:?}");
+        assert!(seconds(&all[1], &format!("PC renderer: the wait for a heap's memory, request {ready}, is over after ")) >= told, "{all:?}");
+        assert!(all[1].ends_with(" s: the memory came, and the list goes to the card"), "{all:?}");
+        assert!(card.line().contains(", 1 of them 2 s or more"), "the sums have it, too: {}", card.line());
+        // After many of them nobody hears of each, but the one that does not end is told of for ever.
+        assert_eq!([0, LONG_TOLD - 1, LONG_TOLD, u64::MAX].map(told_from), [LONG, LONG, ENDLESS, ENDLESS]);
+        card.counts.memory_long.store(LONG_TOLD, Relaxed);
+        let (heard, late) = (Arc::new(Heard::default()), held_up(&card, place));
+        let _fourth = send(4);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let late = late;
+                stands(&card);
+                std::thread::sleep(LONG + Duration::from_millis(50));
+                drop(late);
+            });
+            tracing::subscriber::with_default(heard.clone(), || settle(&card, &mut worker));
+        });
+        assert_eq!((heard.all(), card.counts.memory_long.load(Relaxed)), (vec![], LONG_TOLD + 1), "one more of the many");
+        assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0), "{:?}", lock(&card.failures));
+    }
+
+    /// A card that is lost ends such a wait as well, for its fences say that all has come: that is not told of as memory that came. (In a process of its own, for the device is taken
+    /// away.)
+    #[test]
+    fn a_long_wait_that_a_lost_card_ended_says_so() {
+        const CHILD: &str = "LEONIDA_NATIVE_TEST_LOST_IN_A_WAIT";
+        if std::env::var_os(CHILD).is_none() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "render::files_card::tests::a_long_wait_that_a_lost_card_ended_says_so", "--nocapture", "--test-threads=1"]);
+            let ended = child.env(CHILD, "1").output().unwrap();
+            let said = String::from_utf8_lossy(&ended.stdout);
+            assert!(ended.status.success() && said.contains("said it all"), "{said} {}", String::from_utf8_lossy(&ended.stderr));
+            return;
+        }
+        let Some(gpu) = Gpu::to_lose() else {
+            println!("said it all");
+            return;
+        };
+        let card = Card::new(&gpu.device).expect("a card");
+        let heard = Arc::new(Heard::default());
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                heard.once();
+                crate::render::testgpu::take_away(&gpu.device);
+            });
+            // (Nobody was asked for this one.)
+            let _ = tracing::subscriber::with_default(heard.clone(), || card.until_it_comes(5, Duration::from_millis(50), &|| "is a test's".to_owned()));
+        });
+        let all = heard.all();
+        assert!(all.len() == 2 && all[0].contains(" for a list that is a test's. It needs request 5 to Windows, which has come to 0 of 0; "), "{all:?}");
+        assert!(all[1].contains("request 5, is over after ") && all[1].contains(" s: the card was lost") && all[1].ends_with(", and whether the memory came is not known"), "{all:?}");
+        println!("said it all");
+        // (Nothing of a device that is gone is given back in order.)
+        std::process::exit(0);
     }
 
     /// Heaps of the larger kind, each as `(empty since, closing)`, whose memory is there.
