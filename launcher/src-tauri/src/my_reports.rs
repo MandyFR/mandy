@@ -337,7 +337,7 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         assert_eq!(mine(base.path(), true), []);
         sent(base.path(), 16, "", " driving \n at night ", &made(false), 5);
-        assert_eq!(mine(base.path(), false), [Mine { number: 16, sent_at: 5, about: "driving at night".into(), ..Mine::default() }]);
+        assert_eq!(mine(base.path(), false), [Mine { number: 16, sent_at: 5, about: "driving at night".into(), bug: "manual".into(), ..Mine::default() }]);
         sent(base.path(), 17, "", &"é".repeat(300), &made(true), 6);
         let now = mine(base.path(), false);
         assert_eq!((now[0].number, now[0].about.chars().count(), now[0].crash), (17, MAX_WORDS + 1, true));

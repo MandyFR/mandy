@@ -55,7 +55,7 @@ const MAX_TITLE: usize = 90;
 const MAX_PC: usize = 800;
 pub(crate) const MAX_SAID: usize = 900;
 /// Kept free in the whole for what the player writes, each character of it escaped, and the names of the fields.
-const ROOM: usize = 2 * MAX_SAID + 200;
+const ROOM: usize = 2 * MAX_SAID + 500;
 
 /// The report as the window shows it, before what the player adds.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -657,7 +657,7 @@ mod tests {
             let units = report.log.encode_utf16().count();
             assert!(units <= MAX_LOG, "{units}");
             let worst = "\\".repeat(MAX_SAID);
-            let body = serde_json::to_string(&Body { report: &report, said: &worst }).unwrap();
+            let body = serde_json::to_string(&Body { report: &report, said: &worst, mine: &[1_234_567; 20] }).unwrap();
             let whole = escaped(&body);
             assert!(whole <= MAX_REPORT, "{whole}");
             // And as much as there is room for: one of the two limits is near.
