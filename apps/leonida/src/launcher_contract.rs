@@ -166,6 +166,9 @@ fn the_stopped_note_is_the_one_the_launcher_reads() {
         FIRST_START.contains("say!(\"The pipeline list's precompile was stopped: the next start goes on.\")"),
         "first_start.rs no longer writes the stopped note list_not_made reads"
     );
+    // (And where the game goes without it then, once; and that start itself, read as one that could not be set up.)
+    assert!(FIRST_START.contains("say!(\"The pipeline list's precompile was stopped: the next start of the game goes without it, "));
+    assert!(FIRST_START.contains("could not be set up (the last {CUT} starts were stopped before it was through, so this one goes without it, and the next one goes on); the game starts without it.\""));
 }
 
 /// The note when a first start could not be set up (first_start.rs `ensure`:

@@ -5822,10 +5822,9 @@ mod launcher_contract {
             unmade("The pipeline list's precompile failed (the PC ran out of memory, so close other programs before the next start: 900 planned pipelines were not made and 0 were not kept as blobs); the next start goes on from there."),
             Some(Unmade::Failed)
         );
-        assert_eq!(
-            unmade("The pipeline list's precompile was stopped: the next start goes on."),
-            Some(Unmade::Stopped)
-        );
+        for next in ["goes on", "of the game goes without it, and the one behind it goes on"] {
+            assert_eq!(unmade(&format!("The pipeline list's precompile was stopped: the next start {next}.")), Some(Unmade::Stopped));
+        }
         assert_eq!(
             unmade("The pipeline list's precompile failed twice on this PC: the game starts without it (some pipelines are made while playing)."),
             Some(Unmade::GaveUp)
@@ -5847,6 +5846,7 @@ mod launcher_contract {
             "The pipeline list's precompile could not be set up (no sample device); the game starts without it.",
             "The pipeline list's precompile could not be started (sample error); the game starts without it.",
             "The pipeline list's precompile could not be set up (the PC had no memory for it at the last 3 starts, so close other programs before the next one); the game starts without it.",
+            "The pipeline list's precompile could not be set up (the last 3 starts were stopped before it was through, so this one goes without it, and the next one goes on); the game starts without it.",
         ] {
             assert_eq!(unmade(note), Some(Unmade::NotStarted), "{note}");
             assert!(!list_not_made(note), "{note}");

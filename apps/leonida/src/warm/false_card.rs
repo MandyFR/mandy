@@ -17,7 +17,8 @@ const CARD: &str = "LEONIDA_TEST_FALSE_CARD";
 /// it is said to be made, and before its blob is on the drive), `short-kept` (no memory in the last step, as it comes to that one), `crash-kept` and `lose-kept` (only while its blob is kept, the
 /// latter twice), `lose-kept-always`; `gone:<n>`: the card is gone for good once so many are made; `dry`: no memory again and again, behind one that was made;
 /// `low:<n>`: once so many are made there is memory for one process alone; `spent:<n>`: and for none at all; `hangs`; `takes-long`: nothing, but the time in which one has to be finished is short.
-/// Of a whole first start (`first-start`, [`FirstStart`]) besides: `meets:<n>`: the game met so many more before it; `free:<GiB>` as it begins (8 otherwise), on `day:<n>` (0 otherwise).
+/// Of a whole first start (`first-start`, [`FirstStart`]) besides: `meets:<n>`: the game met so many more before it; `free:<GiB>` as it begins (8 otherwise), on `day:<n>` (0 otherwise); `alone`: no
+/// game comes behind it.
 const GOES_WRONG: &str = "LEONIDA_TEST_FALSE_CARD_WRONG";
 const THESE: &str = "LEONIDA_TEST_FALSE_CARD_THESE";
 const STORE: &str = "LEONIDA_TEST_FALSE_CARD_STORE";
@@ -216,6 +217,9 @@ impl crate::first_start::Steps for FirstStart {
         let ended = run(Some(4), None, false, false, None, false, &[], &preparation());
         self.0 = Some(ended_so(&ended));
         ended
+    }
+    fn game_follows(&self) -> bool {
+        wrong("alone").is_none()
     }
     fn memory_left(&mut self) -> Option<u64> {
         Some(wrong("free").map_or(8, |free| free.parse().unwrap()) << 30)
@@ -447,14 +451,22 @@ const FIRST_STARTS: &[Scene] = &[
     ("meets-more-and-never-memory", ALL, &[("", ""), ("meets:30,bone-dry", ""), ("meets:30,bone-dry", ""), ("meets:30,bone-dry", ""), ("meets:30,bone-dry", ""), ("meets:30,bone-dry", ""), ("free:64", "")], |c| {
         began(c) == "mmmm--m" && is_all(&c[6], ALL + 150)
     }),
+    // The player stops it three times in a row: the fourth start is the game's, and the one behind it goes on from where the third was.
+    ("stopped-again-and-again", ALL, &[("stop:20", ""), ("stop:20", ""), ("stop:20", ""), ("stop:20", ""), ("", "")], |c| {
+        began(c) == "mmm-m" && c[3].said.contains("this one goes without it") && c[2].done == c[3].done && is_all(&c[4], ALL) && c[4].now == ALL - c[3].done
+    }),
+    // Where only the pipelines were asked for, each goes on.
+    ("stopped-again-and-again-alone", ALL, &[("alone,stop:20", ""), ("alone,stop:20", ""), ("alone,stop:20", ""), ("alone", "")], |c| {
+        began(c) == "mmmm" && is_all(&c[3], ALL) && c[3].now == ALL - c[2].done
+    }),
 ];
 
 /// What a start says of the next one is what that one does, where nothing changed between them (`words`: of each start).
 fn keeps_its_word(came: &[Came], words: &[String]) -> bool {
     came.iter().zip(&came[1..]).zip(&words[1..]).all(|((one, next), words)| {
         let changed = ["meets", "free", "day"].iter().any(|what| said_in(words, what).is_some());
-        let goes_on = ["tries again.", "goes on from there.", "the next start goes on."].iter().any(|then| one.said.ends_with(then));
-        let rests = ["for now", "the game starts without it", "nothing to make"].iter().any(|then| one.said.contains(then));
+        let goes_on = ["tries again.", "goes on from there.", "the next start goes on.", "the next one goes on); the game starts without it."].iter().any(|then| one.said.ends_with(then));
+        let rests = ["for now", "could not be set up (the PC had no memory", "nothing to make", "the next start of the game goes without it"].iter().any(|then| one.said.contains(then));
         changed || (!goes_on || !next.why.is_empty()) && (!rests || next.why.is_empty())
     })
 }

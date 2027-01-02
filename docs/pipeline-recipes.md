@@ -21,7 +21,7 @@ itself before the title whenever it is due, whatever started `leonida.exe`:
    `crates/leonida-gpu/src/pipeline/blobs.rs`);
 4. notes the list as done in `recipes-done.txt`, then the title starts.
 
-It is required: nothing skips it. It can take about 30 minutes on a mid-range card. Measured on this version with an empty cache: about 22 minutes on an RTX 3090 with an
+It is required: nothing skips it, but a player who stopped it three times in a row (below). It can take about 30 minutes on a mid-range card. Measured on this version with an empty cache: about 22 minutes on an RTX 3090 with an
 i9-13900K, about 92 minutes on an RTX 4060 with a 6-core Ryzen 5 3600; the processor sets most of the time.
 
 ## When it runs again
@@ -39,6 +39,8 @@ any of them makes the first start due again:
   them first (`pipelines: the game met pipelines while playing that are not made yet: <n>`).
 
 A first start the player closed, or one cut short (a crash, the PC turned off), is taken up again at the next start.
+After three of those in a row one start goes into the game without it, and the one behind that goes on: it is no
+failure, and nobody is kept from the game. (Not where the pipelines alone were asked for, as *Compile now* does.)
 One that failed twice for the same list with an error (a driver that cannot make the pipelines) is not tried a third
 time: the game starts, says so, and compiles what is missing while playing. One that made a tenth or more of what it had
 to is no such failure, and the next start goes on from there: the graphics card can be lost while the pipelines are made

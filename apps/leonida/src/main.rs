@@ -343,6 +343,10 @@ enum Command {
     FirstStart {
         /// The title's executable (its folder holds shaders.rpf).
         game: PathBuf,
+        /// `run` says so: the title comes behind it. A player who stopped it three times in a row before then gets
+        /// into the game without it once.
+        #[arg(long)]
+        then_game: bool,
     },
     /// Show the paths the environment gives (`LEONIDA_GAME_DIR`,
     /// `LEONIDA_CACHE_DIR`, `LEONIDA_DATA_DIR`) and check them.
@@ -611,11 +615,11 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         // On this base: the pipelines folder is the one `run` takes for this executable (`first_start::ensure`).
         // (Of the engine the player chose. `run` starts this for the usual one alone.)
-        Command::FirstStart { game } => known_build::check(&game).and_then(|()| {
+        Command::FirstStart { game, then_game } => known_build::check(&game).and_then(|()| {
             leonida_gpu::refusal::require_media();
             match native::prepare(&game) {
                 Some(ended) => ended,
-                None => first_start::run(&game),
+                None => first_start::run(&game, then_game),
             }
         }),
         Command::Config => show_config(),

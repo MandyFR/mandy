@@ -1,7 +1,7 @@
 //! Leonida: the first start with the shipped pipeline list (`pipeline-recipes.bin`) makes every pipeline of it
 //! before the game, whatever started `leonida.exe` (the launcher, a play script or the exe alone): the shaders of the
 //! player's own archive are translated, the recipes go into the player's book and every pipeline is made, then the
-//! title runs. Nothing skips it. Once it has ended well for this list, `recipes-done.txt` in
+//! title runs. Nothing skips it, but a player who stopped it three times in a row ([`CUT`]). Once it has ended well for this list, `recipes-done.txt` in
 //! the cache's pipelines folder notes the list, and later starts go on as before (the play scripts' precompile makes only
 //! what is missing). One the player closed or that was cut short (a crash, the PC off) is taken up again at the next
 //! start, whatever the number of times. One that failed twice for the same list with an error (a driver that cannot
@@ -55,6 +55,13 @@ const DRY: usize = 3;
 const ANOTHER_DAY: u64 = 7;
 /// Failed attempts for one list after which the game starts without it.
 const TRIES: usize = 2;
+/// The word of an attempt the game was to come behind, noted before it begins. Where so many in a row had no end (the player stopped each, or the PC went off in it),
+/// one start goes into the game without it ([`SKIPPED`]), and the one behind that goes on. That is no failure, and nothing is given up; but nobody is kept from the game.
+const TO_PLAY: &str = "to-play";
+const CUT: usize = 3;
+const SKIPPED: &str = "skipped";
+/// The word of an attempt that ended because the drive was full: no failure either, and the game begins behind it.
+const NO_ROOM: &str = "no-room";
 
 /// What a start does with the list `id` given the note's text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +102,8 @@ struct Tally {
     dry: usize,
     had: u64,
     day: u64,
+    /// The last so many were to be followed by the game, and had no end ([`TO_PLAY`]).
+    cut: usize,
 }
 
 fn tally(note: &str, id: &str) -> Tally {
@@ -105,6 +114,11 @@ fn tally(note: &str, id: &str) -> Tally {
         if of.next() != Some(id) {
             continue;
         }
+        all.cut = match word {
+            TO_PLAY => all.cut + 1,
+            "started" => all.cut,
+            _ => 0,
+        };
         match word {
             "done" => all = Tally { made: true, ..Tally::default() },
             WENT_ON => all = Tally { made: all.made, ..Tally::default() },
@@ -242,13 +256,13 @@ fn note(path: &Path, line: &str) {
 
 /// Before the title: makes the shipped list's pipelines when this list has not been made here yet (see the module).
 /// `game` is the title's executable; its folder holds `shaders.rpf`.
-pub(crate) fn ensure(game: &Path) {
+pub(crate) fn ensure(game: &Path, game_follows: bool) {
     let Some(list) = shipped() else { return };
     // Said where the player follows the preparation, not in the log alone: it is made without them.
     if let Some(dir) = shader_replace::missing() {
         say!("Warning: {}.", shader_replace::missing_said(&dir));
     }
-    ensure_with(game, &list, &mut Real::default());
+    ensure_with(game, &list, &mut Real { game_follows, ..Real::default() });
 }
 
 /// Leonida (this base): what the first start does, step by step, apart from its notes, its lock and its settings
@@ -276,6 +290,10 @@ pub(crate) trait Steps {
     /// The shaders of `from` translated, then the pipelines made (`leonida warm`, which puts the shipped list into
     /// the book first: `LEONIDA_PIPELINE_RECIPES`, [`warm_env`]).
     fn make(&mut self, from: PathBuf) -> anyhow::Result<()>;
+    /// Whether the game comes behind it: not where the pipelines alone were asked for (the launcher's Compile now). Not by default (the tests' steps).
+    fn game_follows(&self) -> bool {
+        false
+    }
     /// How much memory the PC has left, in bytes. Not known by default (the tests' steps).
     fn memory_left(&mut self) -> Option<u64> {
         None
@@ -331,6 +349,7 @@ fn version_before<'a>(text: &'a str, id: &str, since: u64) -> Option<(&'a str, u
 /// made at most and the fingerprint they are made for.
 #[derive(Default)]
 struct Real {
+    game_follows: bool,
     since: Option<(u64, String, u64)>,
     most: Option<(String, usize)>,
 }
@@ -425,6 +444,10 @@ impl Steps for Real {
             return Ok(());
         }
         whole
+    }
+
+    fn game_follows(&self) -> bool {
+        self.game_follows
     }
 
     fn memory_left(&mut self) -> Option<u64> {
@@ -606,6 +629,15 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
         }
         _ => {}
     }
+    if so_far.cut >= CUT && steps.game_follows() {
+        if due == Due::Done {
+            steps.present(&pipelines);
+        }
+        note_unprepared(&pipelines, None);
+        note(&path, &format!("{SKIPPED} {id}"));
+        say!("The pipeline list's precompile could not be set up (the last {CUT} starts were stopped before it was through, so this one goes without it, and the next one goes on); the game starts without it.");
+        return;
+    }
     if let Err(no_room) = steps.room(&pipelines, list, &identity, met) {
         say!(
             "The pipeline list's precompile could not be set up ({no_room}): the game starts without it and makes some pipelines while playing. Free {} GB on drive {}, then start the game again: they are then made before it.",
@@ -629,6 +661,9 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
     warm_env(list);
     // Before anything: a crash or a closed window leaves this line alone, which does not count as a failed attempt
     // ([`due`]): that start is made again at the next one.
+    if steps.game_follows() {
+        note(&path, &format!("{TO_PLAY} {id}"));
+    }
     note(&path, &format!("started {id}"));
     crate::warm::note_planned(false);
     if due == Due::Make && blobs {
@@ -643,7 +678,10 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
     let no_room = made.as_ref().err().and_then(|e| room::of(e, &pipelines));
     let had_room = no_room.is_none();
     match no_room {
-        Some(no_room) if !crate::warm::was_interrupted() => end_without_room(&pipelines, no_room),
+        Some(no_room) if !crate::warm::was_interrupted() => {
+            note(&path, &format!("{NO_ROOM} {id}"));
+            end_without_room(&pipelines, no_room);
+        }
         _ => note_end(&path, &id, (free, today), made),
     }
     if whole {
@@ -811,6 +849,9 @@ fn note_end(path: &Path, id: &str, (free, today): (Option<u64>, u64), made: anyh
             let text = std::fs::read_to_string(path).unwrap_or_default();
             say!("{}", failed_said(&format!("{e:#}"), word, &text, id));
         }
+        (None, _) if tally(&std::fs::read_to_string(path).unwrap_or_default(), id).cut >= CUT => {
+            say!("The pipeline list's precompile was stopped: the next start of the game goes without it, and the one behind it goes on.");
+        }
         (None, _) => say!("The pipeline list's precompile was stopped: the next start goes on."),
     }
 }
@@ -830,7 +871,7 @@ pub(crate) fn noted(path: &Path, made: anyhow::Result<()>) -> String {
 }
 
 /// The precompile ended for want of room on the drive: said, and not a failure of it, so nothing is noted that counts
-/// ([`due`]). What was made is marked made (`warm::run`), and the next start with the room goes on from there.
+/// ([`due`], [`NO_ROOM`]). What was made is marked made (`warm::run`), and the next start with the room goes on from there.
 fn end_without_room(pipelines: &Path, no_room: NoRoom) {
     say!(
         "The pipeline list's precompile failed ({no_room}): what is made is kept. Free {} GB on drive {}, then start the game again: it goes on from there.",
@@ -979,11 +1020,11 @@ fn note_after(made: &anyhow::Result<()>, interrupted: bool) -> Option<&'static s
     }
 }
 
-/// `leonida first-start <game exe>`: the step itself, in a process of its own.
-pub(crate) fn run(game: &Path) -> anyhow::Result<()> {
+/// `leonida first-start <game exe>`: the step itself, in a process of its own. `game_follows`: `run` started it, before the title.
+pub(crate) fn run(game: &Path, game_follows: bool) -> anyhow::Result<()> {
     // Nothing is prepared for a card that cannot run the game.
     leonida_gpu::refusal::require_device();
-    ensure(game);
+    ensure(game, game_follows);
     Ok(())
 }
 
@@ -1012,13 +1053,18 @@ fn before_title_with(game: &Path, tried: bool, list: impl FnOnce() -> Option<Pat
     start_and_wait(game);
 }
 
+/// What `run` has `leonida` do before the title.
+fn before_the_game(game: &Path) -> [&std::ffi::OsStr; 3] {
+    ["first-start".as_ref(), game.as_os_str(), "--then-game".as_ref()]
+}
+
 /// `leonida first-start <game>` in a process of its own, waited for.
 fn start_and_wait(game: &Path) {
     let Ok(exe) = std::env::current_exe() else { return };
     // Its lines go where this run's go: from the launcher (through the play script, which runs this same step
     // first and shows its progress in the launcher's output) they are in the launcher, never in a window of their own.
     let mut child = std::process::Command::new(exe);
-    child.arg("first-start").arg(game);
+    child.args(before_the_game(game));
     crate::native::not_asked_of(&mut child);
     // Leonida (this base): in the job that ends it, and its processes, with this one: a launcher that ends only
     // this process (beta's Stop) ends the whole first start.
@@ -1087,6 +1133,31 @@ mod tests {
         assert_eq!(due("started a\nnot-made a\nstarted a\nnot-made a\n", "a"), Due::GaveUp, "two errors");
         assert_eq!(due("started a\ndone a\n", "a"), Due::Done);
         assert_eq!(due("started b\nstarted b\n", "a"), Due::Make, "another list's attempts");
+    }
+
+    /// Three starts in a row that were stopped, and the fourth is the game's: what each of them was is counted by the word before it, and any end, or a start that
+    /// went without, begins the count anew. What was begun for itself alone (Compile now) is none of them.
+    #[test]
+    fn three_starts_in_a_row_without_an_end_are_counted() {
+        let cut = |note: &str| tally(&note.replace(';', "\n"), "a").cut;
+        let stopped = "to-play a;started a;".repeat(3);
+        assert_eq!(cut(&stopped), CUT);
+        assert_eq!(due(&stopped.replace(';', "\n"), "a"), Due::Make, "no failure");
+        for end in ["done a", "not-made a", "went-on a", "no-memory a", "no-gain a 1 2", "no-room a", "skipped a"] {
+            assert_eq!(cut(&format!("{stopped}{end}")), 0, "{end}");
+            assert_eq!(cut(&format!("{stopped}{end};to-play a;started a")), 1, "{end}");
+        }
+        assert_eq!(cut(&stopped.replace("to-play a;", "")), 0, "Compile now");
+        assert_eq!(cut(&format!("{stopped}started a;to-play b")), CUT, "another list's");
+        // `run` says to its process that the game comes behind it; who asks for the pipelines alone does not.
+        let then_game = |args: &[&std::ffi::OsStr]| {
+            use clap::Parser;
+            let cli = crate::Cli::try_parse_from(std::iter::once("leonida".as_ref()).chain(args.iter().copied())).unwrap();
+            let crate::Command::FirstStart { game, then_game } = cli.command else { panic!("{args:?}") };
+            (game, then_game)
+        };
+        let args = before_the_game(Path::new("a game.exe"));
+        assert_eq!([&args[..], &args[..2]].map(then_game), [true, false].map(|follows| (PathBuf::from("a game.exe"), follows)));
     }
 
     /// A precompile the player stopped (or one whose processes were interrupted) is noted neither `done` nor
@@ -1880,7 +1951,7 @@ mod tests {
     }
 
     /// Whatever an attempt comes to, in whatever state the list is: three ends one behind the other, the last of them again and again. No PC waits at every start for
-    /// what never comes; what a start says of the next one is what that one does; no list counts as made that is not, and what is made is the driver's before the game; and a week later, with nothing wrong any more, no
+    /// what never comes; nobody who stops it again and again is kept from the game; what a start says of the next one is what that one does; no list counts as made that is not, and what is made is the driver's before the game; and a week later, with nothing wrong any more, no
     /// pipeline that crashed once is still kept out, but where the list itself was given up. One row of eleven, and all with `FIRST_START_TEST_WHOLE_TABLE=1`.
     #[test]
     fn every_end_in_every_state_comes_to_rest_and_keeps_nothing_out_for_good() {
@@ -1982,8 +2053,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let (starts, note) = said.split_once('#').unwrap();
         assert_eq!(starts, "Q:5.0,made Q:3.0,made here,made here,made -");
-        let begun = "started L-B1-N1;".repeat(4);
-        assert_eq!(note, format!("{begun}done L-B1-N1;seen L-B1-N1 0 0"));
+        let begun = "started L-B1-N1;no-room L-B1-N1;".repeat(3);
+        assert_eq!(note, format!("{begun}started L-B1-N1;done L-B1-N1;seen L-B1-N1 0 0"));
     }
 
     /// Leonida (this base, review B F2): the shipped list is looked for beside the exe first (a package's `bin`),
@@ -2868,6 +2939,9 @@ mod tests {
         fn today(&mut self) -> u64 {
             self.day
         }
+        fn game_follows(&self) -> bool {
+            true
+        }
         fn present(&mut self, _pipelines: &Path) {
             self.presented = true;
         }
@@ -2949,7 +3023,7 @@ mod tests {
                 ensure_with(game, list, &mut attempt);
                 (attempt.began, attempt.presented)
             };
-            let (mut began, mut is_made, mut says) = (String::new(), made && there, None::<bool>);
+            let (mut began, mut is_made, mut says, mut stopped) = (String::new(), made && there, None::<bool>, 0);
             for nth in 0..10 {
                 let end = row[began.matches('m').count().min(2)];
                 let (begins, presented) = start(end, 0);
@@ -2957,6 +3031,10 @@ mod tests {
                     return Err(format!("start {nth} does not do what was said, {began}"));
                 }
                 began.push(if begins { 'm' } else { '-' });
+                stopped = if begins && end == Stopped { stopped + 1 } else { 0 };
+                if stopped > 3 {
+                    return Err(format!("start {nth}: the player does not get into the game, {began}"));
+                }
                 if began.ends_with("--") {
                     // (Nothing changes any more.)
                     break;
@@ -2976,9 +3054,10 @@ mod tests {
                 }
                 let goes_on = |said: String| ["tries again.", "goes on from there."].iter().any(|then| said.ends_with(then));
                 says = match lines.last().and_then(|line| line.split(' ').next()).unwrap_or_default() {
+                    "skipped" | "no-room" => Some(true),
                     // (Nothing changes before the next one.)
                     _ if !begins => Some(false),
-                    "started" => Some(true),
+                    "started" => Some(tally(&note, &id).cut < CUT),
                     "done" => None,
                     word => Some(goes_on(failed_said("", word, &lines.join("
 "), &id))),
