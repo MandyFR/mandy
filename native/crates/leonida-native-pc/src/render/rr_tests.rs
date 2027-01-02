@@ -741,6 +741,33 @@ fn a_thing_is_found_again_among_many_with_nothing_in_them() {
     assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
 }
 
+/// A broken patch of the picture gets the colour around it for raw reflections, too, no more than the most a point can have there; a picture all broken is
+/// black.
+#[test]
+fn a_broken_patch_of_the_picture_gets_the_colour_around_it() {
+    let Some(gpu) = Gpu::get() else { return };
+    let all = Textures::new(&gpu.device).unwrap();
+    let whole = SIZE[0].max(SIZE[1]);
+    // (A half's most is 65,504, a point's here 65,000, which a half keeps as 64,992.)
+    let runs = [(3u32, 0x3800u16, 0.5f32), (7, 0x3800, 0.5), (3, 0x7bff, 64992.0), (whole, 0x3800, 0.0)];
+    for broken in [0x7e00u16, 0x7c00] {
+        for (wide, beside, wanted) in runs {
+            let picture = made(&all, 0x100, SIZE, 10, 5);
+            fill_wide(&gpu, &picture.resource, DXGI_FORMAT_R16G16B16A16_FLOAT, |x, y| {
+                if x < wide && y < wide { halves([0x3c00, broken, 0x3c00, 0]) } else { halves([beside; 4]) }
+            });
+            let mut out = None;
+            gpu.run(|l| out = super::light(&gpu.device, l, &picture, None, SIZE));
+            let [clean, _] = out.unwrap();
+            let clean = numbers(&gpu, &clean, light::FORMATS[0], 8);
+            for (x, y) in (0..SIZE[0]).flat_map(|x| (0..SIZE[1]).map(move |y| (x, y))) {
+                assert_eq!(clean(x, y)[..3], [wanted; 3], "{broken:#x}, {wide} wide: {x} {y}");
+            }
+        }
+    }
+    assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}
+
 #[test]
 fn the_picture_is_cleaned_and_a_lone_spark_is_not_kept() {
     let Some(gpu) = Gpu::get() else { return };
@@ -775,7 +802,8 @@ fn the_picture_is_cleaned_and_a_lone_spark_is_not_kept() {
         (clean, move |x: u32, y: u32| rows[(y * PITCH + x) as usize])
     };
     let (clean, trust) = run(None);
-    assert_eq!([4, 10, 12, 14, 25].map(|x| clean(x, 4)[0]), [32.0, 0.0, 0.0, 0.0, 32.0]);
+    // (No number and endless light: what is around them. Less than nothing: nothing.)
+    assert_eq!([4, 10, 12, 14, 25].map(|x| clean(x, 4)[0]), [32.0, 1.0, 1.0, 0.0, 32.0]);
     // (All of it, and no more than the most.)
     assert_eq!(trust(4, 4), 217);
     assert_eq!([trust(3, 4), trust(10, 4), trust(12, 4), trust(25, 4)], [0; 4]);

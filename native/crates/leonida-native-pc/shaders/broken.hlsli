@@ -1,4 +1,4 @@
-// What stands in for a broken point of a picture, one that is not a number or endless (clean.hlsl).
+// What stands in for a broken point of a picture, one that is not a number or endless (clean.hlsl, rr_light.hlsl).
 
 // (By the bits: the compiler takes a comparison of a number with itself for true.)
 bool4 sound(float4 v) {

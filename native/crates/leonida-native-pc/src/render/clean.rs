@@ -7,7 +7,7 @@
 //! `LEONIDA_NATIVE_RENDER_CLEAN=0`: the engine's own; `=show`: the picture's broken points in colours, no number magenta and endless cyan.
 //!
 //! With Ray Reconstruction and raw reflections, which are off by themselves, the picture does not come by here (`dlss.rs`, `by_rays`): `rr::light` makes
-//! one, in which what is broken is nought. Nothing of it is counted or shown then, only how things moved. With Ray Reconstruction alone it does come by.
+//! one by the same rule (`shaders/broken.hlsli`). Nothing of it is counted or shown then, only how things moved. With Ray Reconstruction alone it does come by.
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
