@@ -317,6 +317,8 @@ struct Gen {
     cur: usize,
     /// How many branches the lanes stand behind that they took one by one.
     apart: u32,
+    /// Whether the two sides of a branch are often the same code, with a line more in one.
+    twins: bool,
 }
 
 impl Gen {
@@ -618,12 +620,28 @@ impl Gen {
         let (before, known) = (self.regs.clone(), self.conds.len());
         self.apart += 1;
         (self.cur, self.last) = (then, None);
+        let same = (self.twins && self.next(4) != 0).then_some(self.rng);
         self.code(depth);
         let (then_regs, then_end) = (std::mem::replace(&mut self.regs, before), self.cur);
         self.s.m.terminate(then_end, Term::Br(join));
         self.conds.truncate(known);
         (self.cur, self.last) = (other, None);
-        if self.next(3) != 0 {
+        if let Some(same) = same {
+            // A line before, a line behind, neither or both.
+            let more = [self.next(3) == 0, self.next(3) == 0];
+            if more[0] {
+                self.statement();
+                self.last = None;
+            }
+            // (What goes on from there is another number than the first side's.)
+            let on = std::mem::replace(&mut self.rng, same);
+            self.conds.truncate(known);
+            self.code(depth);
+            self.rng = on;
+            if more[1] {
+                self.statement();
+            }
+        } else if self.next(3) != 0 {
             self.code(depth);
         }
         let other_end = self.cur;
@@ -673,9 +691,18 @@ impl Gen {
 }
 
 fn program(seed: u64) -> Module {
+    made(seed, false)
+}
+
+/// A program whose branches often do on one side what they do on the other.
+pub(in crate::emit::bitcode::opt) fn twinned(seed: u64) -> Module {
+    made(seed, true)
+}
+
+fn made(seed: u64, twins: bool) -> Module {
     let s = Shader::new(false);
     let cur = s.entry;
-    let mut g = Gen { s, rng: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, regs: Vec::new(), conds: Vec::new(), last: None, cur, apart: 0 };
+    let mut g = Gen { s, rng: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, regs: Vec::new(), conds: Vec::new(), last: None, cur, apart: 0, twins };
     for r in 0..6 {
         let r = g.k(r);
         let v = g.call("loadInput.i32", Attr::ReadNone, 4, &[r]);
@@ -701,12 +728,18 @@ fn on<R>(lanes: usize, radeon: bool, f: impl FnOnce() -> R) -> R {
 
 /// Holds `clean` against programs run on waves of `lanes`; how many it changed.
 fn holds(what: &str, lanes: usize, seeds: std::ops::RangeInclusive<u64>, clean: &dyn Fn(&mut Module)) -> usize {
+    holds_of(program, what, lanes, seeds, clean)
+}
+
+/// [`holds`] of other programs.
+pub(in crate::emit::bitcode::opt) fn holds_of(program: fn(u64) -> Module, what: &str, lanes: usize, seeds: std::ops::RangeInclusive<u64>, clean: &dyn Fn(&mut Module)) -> usize {
     on(lanes, true, || {
         let mut changed = 0;
         for seed in seeds {
             let plain = program(seed);
             let mut m = program(seed);
             clean(&mut m);
+            assert!(m.well_formed().is_ok(), "{what}, seed {seed}: {:?}", m.well_formed());
             for input in [0, 1, seed as u32 ^ 0x5bd1_e995] {
                 let (is, was) = (run(&m, lanes, input), run(&plain, lanes, input));
                 assert!(is == was, "{what}, seed {seed}, input {input:#x}, {lanes} lanes: lane {:?} stores something else", (0..lanes).find(|&l| is[l] != was[l]));
@@ -741,7 +774,7 @@ fn each_part_leaves_what_the_lanes_of_a_wave_store() {
 #[test]
 fn all_parts_behind_the_usual_passes_leave_what_the_lanes_of_a_wave_store() {
     for lanes in [64, 32] {
-        for (what, parts) in [("an AMD card's", lean_part::RADEON), ("all", u32::MAX)] {
+        for (what, parts) in [("the usual ones", lean_part::USUAL), ("all", u32::MAX)] {
             let clean = |m: &mut Module| {
                 m.optimise_for(ALL, lanes == 32, lanes == 64);
                 m.optimise_lean_parts(parts);
@@ -767,7 +800,7 @@ fn no_branch_is_on_a_negated_condition() {
         for seed in 1..=300 {
             let mut m = program(seed);
             before += negated(&m);
-            m.optimise_lean_parts(lean_part::RADEON);
+            m.optimise_lean_parts(lean_part::USUAL);
             assert_eq!(negated(&m), 0, "seed {seed}");
         }
     });
@@ -848,7 +881,7 @@ fn a_view_keeps_its_bound_behind_every_part() {
         for pixel in [true, false] {
             // (On a card that is no Radeon too: `set_lean_parts` is for any that keeps the bounds.)
             for radeon in [true, false] {
-                for parts in (0..7).map(|n| 1 << n).chain([0, lean_part::RADEON, u32::MAX]) {
+                for parts in (0..7).map(|n| 1 << n).chain([0, lean_part::USUAL, u32::MAX]) {
                     assert_eq!(way(64, radeon, pixel, parts, place, sampler), expected, "{what}, pixel {pixel}, Radeon {radeon}, parts {parts:#x}");
                 }
             }

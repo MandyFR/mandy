@@ -16,6 +16,7 @@ use leonida_native_shader::emit::{self, HostShader, packed};
 use leonida_native_shader::{Container, FourCC, HwStage, NativeProgram, RootType};
 
 pub mod bindings;
+pub mod count;
 mod ours;
 
 const TAG: &[u8; 8] = b"LNPACK02";
@@ -200,7 +201,8 @@ fn lanes_are_wanted() -> bool {
 
 /// The 32 forms of the pass that gathers the light of lamps. Some older drivers of NVIDIA's refuse all of them on RTX 30 and 40 cards, at every start
 /// (0x8007000E after a fifth of a second; Windows' word for it is memory, of which there is enough). The same drivers take them from an earlier port's classic
-/// way, whose converter does not run that clean-up.
+/// way, whose converter does not run that clean-up. So every pack has them in a plain form too, for every card's programs are cleaned up, whole or in part
+/// (`emit::set_lean`, `emit::set_lean_parts`). No Radeon and no Arc was seen to refuse one.
 const REFUSED: [u64; 32] = [
     0x0679_6b9a_23b4_a7b1, 0x0d6e_8ac9_3cce_a91b, 0x13f1_8b27_1bfd_aca6, 0x1ac5_f634_86c4_698b,
     0x20ab_5ea4_4cad_8dca, 0x2d1a_812e_23c2_b70f, 0x2dc1_a067_9103_6e46, 0x4a88_a973_2b2f_30c4,
@@ -212,10 +214,10 @@ const REFUSED: [u64; 32] = [
     0xdafa_edf3_b3cf_3c09, 0xe510_f34f_4e2a_badb, 0xe71c_92f2_a86c_8760, 0xfb25_1bdc_3c45_0bd3,
 ];
 
-/// The programs `card`'s pack has in a plain form too: [`REFUSED`] where they are cleaned up, whole or in part (`emit::set_lean`, `emit::set_lean_parts`).
-/// No Radeon was seen to refuse one; none has had them cleaned up before. (A Mac has them cleaned up, and no plain ones: Metal took all it was asked for.)
+/// The programs `card`'s pack has in a plain form too: [`REFUSED`], for all are cleaned up, whole or in part (`emit::set_lean`, `emit::set_lean_parts`), and somebody's driver may not
+/// take that. A Mac has none: Metal took all it was asked for.
 fn refused_on(card: Card) -> &'static [u64] {
-    if card.nvidia || is_a_radeon(card) { &REFUSED } else { &[] }
+    if card.mac { &[] } else { &REFUSED }
 }
 
 /// Whether AMD's compiler reads `card`'s programs, which are cleaned up in part for it.
@@ -310,10 +312,10 @@ pub fn set_card(card: Card) {
     emit::set_host_mac(card.mac);
     // (Compared with a ready pack's on this kind of card alone.)
     emit::set_lean(card.nvidia);
-    // (AMD's have the parts of it that hold for waves of 64 lanes and leave alone what `set_radeon` asks for.)
-    emit::set_lean_parts(if is_a_radeon(card) { emit::lean_part::RADEON } else { 0 });
+    // (Every other card has the parts of it that hold for a wave of any width and leave alone what `set_radeon` and `set_intel` ask for. A Mac's Metal makes its own of a program, and is
+    // handed all that ours computes for nothing: it has the whole of it.)
+    emit::set_lean_parts(if card.nvidia || card.mac { 0 } else { emit::lean_part::USUAL });
     emit::set_less_scratch(is_a_radeon(card));
-    // (A Mac's Metal makes its own of a program, and is handed all that ours computes for nothing.)
     emit::set_tidy(card.mac);
     // (Without them such a card refuses a program that has one, whatever else that does.)
     emit::set_host_ray_queries(card.rays);
@@ -513,19 +515,20 @@ fn anew(hash: u64, since: u32) -> bool {
     CHANGED.iter().any(|(number, of)| *number > since && of(hash))
 }
 
-/// Whether every program is made otherwise on `card` than for its pack of number `since`, where the packs of other cards stay as they are.
+/// Whether every program is made otherwise on `card` than for its pack of number `since`.
 ///
-/// A Radeon's are all made anew behind a pack before number 5: 691 of its 2,682 compute programs are others, `emit::joins_apart`, and of every stage
+/// On every card all are since number 8: what a program did twice it does once (`README.md`, "What is done once"), and which programs that changes their
+/// code does not tell beforehand.
+///
+/// A Radeon's were all made anew before that behind a pack before number 5: 691 of its 2,682 compute programs are others, `emit::joins_apart`, and of every stage
 /// those that ask for a buffer's size, `emit::heap_indices_apart`. And again behind one before number 7: nearly all of theirs are cleaned up in part
 /// (`emit::set_lean_parts`), which their code does not tell beforehand. What else is other for them alone since then goes along with that.
 ///
 /// With number 6 the 64 that trace keep a ray without a place, a way or sound ends from Intel's cards (`emit::ray_sound`). Nothing has to be said of those:
 /// all are ours there, and ours are put into every new pack as this version has them ([`Before::has`]). So they are on every other card (but for the 23 that
 /// are translated on NVIDIA's), and come out the same, byte for byte.
-///
-/// A Mac's are, too, behind one before number 7: all of theirs are cleaned up whole since then (`emit::set_tidy`).
-fn anew_on(card: Card, since: u32) -> bool {
-    (is_a_radeon(card) || card.mac) && since < 7
+fn anew_on(_: Card, since: u32) -> bool {
+    since < 8
 }
 
 /// [`anew`] of the programs that are another on some cards alone, on the card that [`set_card`] said. With number 6 one that counts rays adds for a whole
@@ -1327,8 +1330,7 @@ pub fn make<C: AsRef<[u8]> + Sync>(
         }
     }
     let before = before.as_ref().map(|before| (before, &anew_here));
-    let refused = refused_on(card);
-    make_of(containers, card, before, refused, work, out, threads, check, tell, &|hash, container| program(hash, container, behind.contains(&hash)))
+    make_of(containers, card, before, refused_on(card), work, out, threads, check, tell, &|hash, container| program(hash, container, behind.contains(&hash)))
 }
 
 /// [`make`] of programs that did not come with the game's own: what a pixel program of these stands behind cannot be told from them alone (a mod
@@ -1342,9 +1344,8 @@ pub fn make_others<C: AsRef<[u8]> + Sync>(
     check: Check<'_>,
     tell: Tell<'_>,
 ) -> Result<Went, String> {
-    let refused = refused_on(card);
     let pixel = |container: &[u8]| guarded(container, || native(container)).is_ok_and(|native| native.stage == HwStage::Ps);
-    make_of(containers, card, None, refused, work, out, threads, check, tell, &|hash, container| {
+    make_of(containers, card, None, &REFUSED, work, out, threads, check, tell, &|hash, container| {
         program(hash, container, card.nvidia && pixel(container))
     })
 }
@@ -1526,16 +1527,15 @@ fn make_of<C: AsRef<[u8]> + Sync>(
 mod tests {
     use super::*;
 
-    /// A whole pack of number 6 is there: a Radeon's programs are made again, and a Mac's, and nobody else's. (`6697dff15287e544` and `39f0e9aeb156a61c`
-    /// are among those that differ most.)
+    /// A whole pack of number 7 is there: on every card its programs are made again. Of one of number 8 they are taken.
     #[test]
-    fn behind_a_pack_of_number_6_a_radeon_and_a_mac_make_all_anew_and_the_others_none() {
+    fn behind_a_pack_of_number_7_every_card_makes_all_anew() {
         let hashes = [1, 0x6697_dff1_5287_e544, 0x39f0_e9ae_b156_a61c];
         let radeons = [AMDS, Card { rdna2: true, ..AMDS }, Card { rdna3: true, ..AMDS }];
         let mac = Card { lanes: 32, mac: true, ..AMDS };
         let others = [CARD, Card { nvidia: false, intel: true, ..CARD }, Card { nvidia: false, lanes: 16, ..CARD }, mac];
         for card in radeons.into_iter().chain(others) {
-            let at = Folder::new(&format!("number-6-{card}"));
+            let at = Folder::new(&format!("number-7-{card}"));
             let (work, old) = (at.0.join("work"), at.0.join("old.pack"));
             std::fs::create_dir_all(&work).unwrap();
             let mut pack = Pack::open(&work, card).unwrap();
@@ -1546,10 +1546,10 @@ mod tests {
                 let before = Before::open(&old, since).unwrap();
                 hashes.map(|hash| before.taken(card, &HashSet::new(), hash).is_some())
             };
-            assert_eq!((taken(6), taken(7)), ([!card.amd; 3], [true; 3]), "{card}");
-            assert_eq!(refused_on(card).is_empty(), !card.nvidia && (!card.amd || card.mac), "{card}: a plain form is of what is cleaned up");
+            assert_eq!([6, 7, 8].map(taken), [[false; 3], [false; 3], [true; 3]], "{card}");
+            assert_eq!(refused_on(card).is_empty(), card.mac, "{card}: a plain form is of what is cleaned up");
             // What the program itself tells is made again for whoever it is.
-            assert!(Before::open(&old, 6).unwrap().taken(card, &HashSet::from([1]), 1).is_none());
+            assert!(Before::open(&old, 8).unwrap().taken(card, &HashSet::from([1]), 1).is_none());
         }
     }
 
@@ -1839,7 +1839,7 @@ mod tests {
         std::fs::create_dir_all(&next).unwrap();
         let containers = [1, 3, 4, 5].map(|hash| (hash, b"no container"));
         let told = std::cell::RefCell::new(Vec::new());
-        let went = make(&containers, CARD, Some((&old, 3)), &next, &out, 2, &|_| Ok(()), &|far| told.borrow_mut().push(far)).unwrap();
+        let went = make(&containers, CARD, Some((&old, NOW)), &next, &out, 2, &|_| Ok(()), &|far| told.borrow_mut().push(far)).unwrap();
         assert_eq!((went.taken, went.missing.iter().map(|m| m.hash).collect::<Vec<_>>()), (4, vec![4]));
         // How long it takes goes by the one that is made (and the pairs, whatever there is), not by the three that are copied. That is known from the first.
         let (first, last) = (told.borrow()[0], *told.borrow().last().unwrap());
@@ -2034,13 +2034,12 @@ mod tests {
         }
     }
 
-    /// Behind an old pack a Radeon and a Mac make every program anew, and nobody else does. (What an Intel card has otherwise since number 6
-    /// is told from the program: `tests/counts.rs`.)
+    /// Every card makes every program anew behind a pack from before number 8, and none behind one of that number.
     #[test]
-    fn a_radeon_and_a_mac_alone_make_all_anew_behind_an_old_pack() {
+    fn every_card_makes_all_anew_behind_an_old_pack() {
         for card in [CARD, AMDS, Card { lanes: 32, mac: true, ..AMDS }, Card { rdna2: true, ..AMDS }, Card { rdna3: true, ..AMDS }, Card { nvidia: false, ..CARD }, Card { nvidia: false, intel: true, ..CARD }] {
-            assert_eq!([3, 4, 5, NOW].map(|since| anew_on(card, since)), [card.amd, card.amd, card.amd, card.amd && NOW < 7], "{card}");
-            assert!(!anew_on(card, 7), "{card}: made once, not at every start");
+            assert_eq!([3, 5, 7].map(|since| anew_on(card, since)), [true; 3], "{card}");
+            assert!(!anew_on(card, 8), "{card}: made once, not at every start");
         }
     }
 

@@ -246,7 +246,8 @@ fn an_rx_7000_asks_once_in_any_program_that_asks_in_rounds() {
 }
 
 /// The programs of NVIDIA's cards, and of every other nobody here has care for, are byte for byte what they were before there was any for Intel's
-/// and the RX 7000: their players have nothing to make again. (All 38,120 of a pack were compared, too: pack/README.md.)
+/// and the RX 7000: their players have nothing to make again. (All 38,120 of a pack were compared, too: pack/README.md.) The first two are since anew, as
+/// every program that asks whether its quad lives: `quads_in_two`.
 #[cfg(windows)]
 #[test]
 fn everybody_elses_programs_are_what_they_were() {
@@ -257,7 +258,7 @@ fn everybody_elses_programs_are_what_they_were() {
         let killed = [killing(&[], &quad_sum()), killing(&quad_sum(), &[])].map(|native| digest(&made(&native, super::HELPERS[0]).0));
         (killed, digest(&swap()), [32, 64].map(barriers_at_accesses))
     });
-    assert_eq!(all, (["57be18e9c9099862", "b52a1ece12be6deb"].map(str::to_owned), "fc6c1b948e5c8e97".to_owned(), [0, 3]));
+    assert_eq!(all, (["edfcdf89f31b3dbe", "20f62418da2b8aa1"].map(str::to_owned), "fc6c1b948e5c8e97".to_owned(), [0, 3]));
 }
 
 /// A program of `by_hash::GROUP_FENCES` has that fence on every card, and no other program there.
@@ -322,23 +323,23 @@ fn only_a_card_that_is_to_do_with_less_scratch_gets_what_spares_it() {
     }
 }
 
-/// An AMD card alone gets parts of the clean-up, none in a program that is to be as it was; a switch puts one on or takes one off.
+/// Every card that does not get all of the clean-up gets parts of it, none in a program that is to be as it was; a switch puts one on or takes one off.
 #[test]
-fn an_amd_card_alone_gets_parts_of_the_clean_up() {
+fn the_cards_without_the_whole_clean_up_get_parts_of_it() {
     use super::{TEST_LEAN_PARTS, lean_part, lean_parts, switched_parts};
     assert_eq!(on(false, None, lean_parts), 0);
-    TEST_LEAN_PARTS.set(Some(lean_part::RADEON));
-    for (card, parts) in [(Some(Radeon::Rdna2), lean_part::RADEON), (Some(Radeon::Rdna3), lean_part::RADEON), (Some(Radeon::Later), lean_part::RADEON)] {
-        assert_eq!(on(false, card, lean_parts), parts, "{card:?}");
-        assert_eq!(on(false, card, || super::without_lean(lean_parts)), 0, "{card:?}");
-        assert!(!on(false, card, super::lean) && !on(false, card, super::class_cone), "{card:?}");
+    TEST_LEAN_PARTS.set(Some(lean_part::USUAL));
+    for (intel, card) in [(false, Some(Radeon::Rdna2)), (false, Some(Radeon::Rdna3)), (false, Some(Radeon::Later)), (true, None), (false, None)] {
+        assert_eq!(on(intel, card, lean_parts), lean_part::USUAL, "{intel} {card:?}");
+        assert_eq!(on(intel, card, || super::without_lean(lean_parts)), 0, "{intel} {card:?}");
+        assert!(!on(intel, card, super::lean) && !on(intel, card, super::class_cone), "{intel} {card:?}");
         for held in super::OPT_MORE_HELD {
-            assert_eq!(on(false, card, || { let _held = super::by_hash::enter_hash(held); lean_parts() }), 0, "{card:?} {held:016x}");
+            assert_eq!(on(intel, card, || { let _held = super::by_hash::enter_hash(held); lean_parts() }), 0, "{intel} {card:?} {held:016x}");
         }
     }
     TEST_LEAN_PARTS.set(None);
     // A legacy product keeps its rule: nothing says that what a program reads from memory is finite. And two tests stay two.
-    assert_eq!(lean_part::RADEON & (lean_part::PRODUCTS | lean_part::REPEATED_TESTS), 0);
+    assert_eq!(lean_part::USUAL & (lean_part::PRODUCTS | lean_part::REPEATED_TESTS), 0);
     for (part, name) in super::LEAN_SWITCHES {
         assert!(crate::SWITCHES.contains(&name), "{name}");
         let with = |value: &'static str| move |asked: &str| (asked == name).then(|| value.to_owned());

@@ -2336,6 +2336,8 @@
   "top.bug": "Баг?",
   "top.checking": "Проверка…",
   "top.diagnostic": "Режим диагностики",
+  "top.coffee": "Поддержать Mandy на Buy Me a Coffee",
+  "top.coffee_failed": "Не удалось открыть Buy Me a Coffee",
   "top.discord": "Mandy в Discord: помощь и новости",
   "top.news": "Что нового",
   "top.page_failed": "Не удалось открыть страницу",

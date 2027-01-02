@@ -1146,6 +1146,7 @@ impl Shader {
             // (`SCAN` asks for a compute program that requires waves of 32.)
             let wave32 = self.threads.is_some() && self.mesh.is_none() && self.wave_size == Some(32);
             self.m.set_no_helper_lanes(!self.pixel);
+            self.m.set_place(self.inputs.iter().position(|e| self.pixel && e.kind == 3));
             self.m.optimise_for(passes, wave32, super::host_amd());
             self.tidy_up(passes);
             if super::lean() {

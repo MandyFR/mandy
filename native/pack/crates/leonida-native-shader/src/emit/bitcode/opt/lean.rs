@@ -65,14 +65,20 @@ use crate::emit::shader::{
     SLOT_TABLES, USER_DATA_SPACE,
 };
 
+mod fields;
+mod killed;
 mod forms;
+mod fractions;
 mod guarded;
 mod mesh;
+mod outputs;
 mod parts;
+mod rounds;
+mod tables;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod waves_tests;
+pub(super) mod waves_tests;
 
 const PROMOTED_SRV_BASE: u8 = 128;
 
@@ -2328,7 +2334,14 @@ impl Module {
     }
 
 
-
+    /// What both sides of a branch do is done once ([`super::sides`]), and what that leaves is folded.
+    fn lean_share_sides(&mut self, passes: u32, cfg: OptConfig) {
+        if self.once_on_both_sides() {
+            self.lean_drop_dead();
+            self.lean_merge(passes, cfg);
+            self.lean_simplify_cfg(None);
+        }
+    }
 
     fn lean_optimise_as(
         &mut self,
@@ -2346,6 +2359,9 @@ impl Module {
                     changed |= self.lean_fuse_cbuffer_rows(cfg.cse == CseScope::AllCrossBlock);
                 }
                 if passes & FOLD != 0 {
+                    changed |= crate::emit::fields_once() && self.lean_take_fields_once();
+                    changed |= crate::emit::kills_forgotten() && self.lean_forget_killed();
+                    changed |= crate::emit::fractions_plain() && self.lean_plain_fractions();
                     changed |= self.lean_simplify_select_trees();
                     changed |= self.lean_narrow_guarded_selects();
                     changed |= self.lean_prune();
@@ -2356,6 +2372,7 @@ impl Module {
                         None
                     };
                     changed |= self.lean_simplify_cfg(reached);
+                    changed |= crate::emit::outputs_once() && self.lean_outputs_home() > 0;
                 }
                 if passes & WIDE != 0 {
                     if cfg.wide_shifted_loads {
@@ -2391,6 +2408,10 @@ impl Module {
             }
             self.lean_coalesce_raw_loads(cfg.wide_shifted_loads);
         }
+        if passes & (LOADS | DEAD) == (LOADS | DEAD) && crate::emit::rows_once() && self.lean_read_one_row() {
+            self.lean_drop_dead();
+            self.lean_merge(passes, cfg);
+        }
         if passes & (FOLD | DEAD) == (FOLD | DEAD) && !self.blocks.is_empty() {
             if self.no_helper_lanes
                 && self.lean_fold_exec_masks()
@@ -2402,6 +2423,7 @@ impl Module {
                 self.lean_merge_linear_blocks();
                 self.lean_merge(passes, cfg);
             }
+            self.lean_share_sides(passes, cfg);
         }
         if passes & (GUARDS | DEAD) == (GUARDS | DEAD) && !self.blocks.is_empty() {
             self.lean_drop_dead();
@@ -5333,6 +5355,11 @@ impl Module {
                             _ => None,
                         };
                     }
+                }
+                if crate::emit::outputs_once()
+                    && let Some(holds) = self.lean_compare_ranges(p, a, b)
+                {
+                    return Some(self.bool(holds));
                 }
                 // A bit widened and tested again is the bit.
                 if p == pred::NE

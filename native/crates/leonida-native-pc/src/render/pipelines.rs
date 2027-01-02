@@ -271,7 +271,7 @@ impl Made {
     /// first set, and not to guard that.
     pub fn set(&self, list: &ID3D12GraphicsCommandList) -> bool {
         let Some(State { state, used, sets, .. }) = self.there() else { return false };
-        let began = slow::begins();
+        let (began, at) = (slow::begins(), super::taken_in::begins());
         // SAFETY: a live list. (It does not hold on to the state: that stays until the card is through with every list that may have it.)
         let set = || unsafe { list.SetPipelineState(state) };
         let mut first = false;
@@ -284,6 +284,7 @@ impl Made {
         if !first {
             set();
         }
+        super::taken_in::is_over(at, began.is_some());
         if began.is_some() {
             slow::is_over(began, || format!("to set {}", self.past()));
             sets.fetch_add(1, Ordering::Relaxed);
@@ -332,11 +333,17 @@ impl Made {
 
     /// For whoever began to make it.
     fn finish(&self, result: Result<ID3D12PipelineState, String>) {
+        self.finish_as(result, false);
+    }
+
+    /// The same. `set`: some list had the state set already.
+    fn finish_as(&self, result: Result<ID3D12PipelineState, String>, set: bool) {
         let mut done = lock(&self.done);
         self.since.store(0, Ordering::Release);
         match result {
             Ok(state) => {
-                let state = State { state, used: OnceLock::new(), born: Instant::now(), sets: AtomicU32::new(0) };
+                let used = if set { OnceLock::from(()) } else { OnceLock::new() };
+                let state = State { state, used, born: Instant::now(), sets: AtomicU32::new(0) };
                 // (First: whoever finds the state finds it put off no more.)
                 self.tries.store(0, Ordering::Release);
                 self.state.store(Box::into_raw(Box::new(state)), Ordering::SeqCst);
@@ -528,6 +535,8 @@ struct Shared {
     /// States taken away, and when: lists begun before that may still have them.
     going: Mutex<VecDeque<(Instant, Vec<Box<State>>)>>,
     gone: AtomicU64,
+    /// Lists in which a new state is set for the first time ([`Self::set_once`]): as many as threads ever were at it at a time.
+    lanes: Mutex<Vec<super::taken_in::Lane>>,
 }
 
 /// A thread that makes something nobody waits for yet, at a low rank. When a draw does wait for it, whoever records that draw raises it.
@@ -611,6 +620,7 @@ impl Pipelines {
             there: Mutex::default(),
             going: Mutex::default(),
             gone: AtomicU64::new(0),
+            lanes: Mutex::default(),
         });
         let start = |n| {
             let shared = shared.clone();
@@ -885,6 +895,16 @@ impl Pipelines {
         of.into_iter().map(|(_, name)| name).collect()
     }
 
+    /// The states draws wanted in this turn or the one before, without those no list has had set yet ([`super::taken_in`]).
+    pub(crate) fn in_use(&self) -> Vec<ID3D12PipelineState> {
+        let s = &*self.shared;
+        let now = s.turn.load(Ordering::Relaxed);
+        let wanted = |m: &&Arc<Made>| m.last.load(Ordering::Relaxed).saturating_add(1) >= now;
+        // (Those stay for [`STAYS`] turns.)
+        let set = |m: &Arc<Made>| m.there().filter(|t| t.used.get().is_some()).map(|t| t.state.clone());
+        lock(&s.there).iter().filter(wanted).filter_map(set).collect()
+    }
+
     /// What is kept on disk, in words.
     pub(crate) fn kept(&self) -> String {
         self.shared.compiled.as_ref().map_or("nothing is kept on disk".into(), Compiled::line)
@@ -1113,6 +1133,21 @@ impl Shared {
         }
     }
 
+    /// The driver finishes a state when a list has it set for the first time, which takes up to some milliseconds: whoever made it does that, before anybody
+    /// else has it, in a list nobody runs ([`super::taken_in`]). Whether it was done; if not, the first draw does it.
+    fn set_once(&self, state: &ID3D12PipelineState) -> bool {
+        if !super::taken_in::on() || super::taken_in::looked_into() {
+            return false;
+        }
+        let lane = lock(&self.lanes).pop();
+        let Some(lane) = lane.or_else(|| super::taken_in::Lane::new(&self.device).ok()) else { return false };
+        let done = lane.first(state).is_ok();
+        if done {
+            lock(&self.lanes).push(lane);
+        }
+        done
+    }
+
     /// The first of what draws want, else the first of what is made ahead (then `true` beside it). Waits for one; none when it is over.
     fn next(&self) -> Option<(Arc<Made>, bool)> {
         let mut q = lock(&self.queues);
@@ -1201,7 +1236,8 @@ impl Shared {
                 tracing::info!("PC renderer: {}: there after {tries} refusals (number {all} of those that came)", recipe.programs);
             }
         }
-        made.finish(result);
+        let set = result.as_ref().is_ok_and(|state| self.set_once(state));
+        made.finish_as(result, set);
         // (The draw has it by now: this may write a file.)
         work.into_iter().for_each(super::finished::loaded);
     }
@@ -2808,6 +2844,60 @@ pub(crate) mod tests {
         assert_eq!(how.recv().unwrap(), (false, true));
         let s = pipelines.stats();
         assert_eq!((s.made, s.gone, s.waiting, going()), (2, 1, 0, 1));
+    }
+
+    /// What is drawn with lately is set beside the frame, in a list nobody runs, while others set the same: never one that no list has had yet.
+    #[test]
+    fn those_in_use_are_set_beside_the_lists_that_have_them() {
+        let (Some(gpu), Some(pack)) = (crate::render::testgpu::Gpu::get(), small_pack("in-use")) else { return };
+        let pipelines = Pipelines::new(&gpu.device, pack, 2).unwrap();
+        let with_mask = |sample_mask| described(V_TRIANGLE, None, Graphics { sample_mask, ..depth_alone() });
+        let all: Vec<_> = (1..=24).map(|n| pipelines.prepare(&with_mask(n), false)).collect();
+        assert!(all.iter().all(|m| m.wait(Duration::from_secs(20)).is_some()));
+        let sets = |of: &[Arc<Made>]| {
+            gpu.run(|list| {
+                of.iter().for_each(|m| {
+                    assert!(pipelines.want(m) && m.set(list));
+                });
+            });
+        };
+        let turned = |n: u32| {
+            // SAFETY: what has them is through.
+            (0..n).for_each(|_| _ = unsafe { pipelines.turn(&|_| true) });
+        };
+        assert!(all.iter().all(|m| m.there().unwrap().used.get().is_some()), "whoever made one has set it");
+        turned(2);
+        assert!(pipelines.in_use().is_empty(), "nobody drew with one yet");
+        // (One that only draws have set, and one that nobody has.)
+        for n in [40, 41] {
+            let made = pipelines.prepare(&with_mask(n), false);
+            assert!(made.wait(Duration::from_secs(20)).is_some() && pipelines.want(&made));
+            let state = made.state().unwrap().clone();
+            // SAFETY: nobody else has it.
+            drop(unsafe { Box::from_raw(made.state.swap(std::ptr::null_mut(), Ordering::SeqCst)) });
+            made.finish(Ok(state));
+            assert!(made.there().unwrap().used.get().is_none());
+            if n == 40 {
+                gpu.run(|list| assert!(made.set(list)));
+            }
+        }
+        assert_eq!(pipelines.in_use().len(), 1);
+        turned(2);
+        sets(&all[..16]);
+        let states = pipelines.in_use();
+        assert_eq!(states.len(), 16);
+        // (By a turn each: those set again stay in use, the others do not.)
+        turned(1);
+        sets(&all[..4]);
+        turned(1);
+        let mine = |m: &Arc<Made>| m.state().unwrap().as_raw() as usize;
+        let mut now: Vec<_> = pipelines.in_use().iter().map(|s| s.as_raw() as usize).collect();
+        let mut wants: Vec<_> = all[..4].iter().map(mine).collect();
+        now.sort_unstable();
+        wants.sort_unstable();
+        assert_eq!(now, wants);
+        let rounds = super::super::taken_in::rounds(&gpu.device, &states, 200, || sets(&all[..16]));
+        println!("a pipeline set again that nothing is new of: {:.0} ns", rounds.as_nanos() as f64 / (200.0 * 16.0));
     }
 
     /// Draws on several threads want pipelines while others go: none is left out, and none has a state that is gone.

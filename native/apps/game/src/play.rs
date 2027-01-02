@@ -61,7 +61,8 @@ const PACK: &str = "render.pack";
 /// (8: on NVIDIA's cards the march through the fog is ours for two more kinds of tile, which thick mist is made of: two of the sixteen with the height ramps;
 /// on RX 6000 cards the program that cuts out the projected decals says of every one of its places that it differs between the lanes;
 /// on every card the balance of what the tiles of the sun's ray traced shadows cost goes round its twelve slices and no further;
-/// the leaves that come off plants run as a dispatch that is folded where it has too many groups on one side.)
+/// the leaves that come off plants run as a dispatch that is folded where it has too many groups on one side;
+/// and on every card what the programs did twice they do once, `pack/README.md`.)
 const PACK_IS: u32 = 8;
 /// What spares the driver of one kind of card (the word begins so), by the switch of the converter that takes it off and its name here; for every card
 /// (no word) what a player may not want in the picture. `make-pack` reads the switches itself; a pack made with one off is another pack ([`without`]).
@@ -72,6 +73,11 @@ const SPARED: &[(&str, &str, &str)] = &[
     ("intel-", "LEONIDA_NATIVE_SHADER_RAY_SOUND", "-rays"),
     ("intel-", "LEONIDA_NATIVE_SHADER_TYPED_COUNTS", "-counts"),
     ("intel-", "LEONIDA_NATIVE_SHADER_JOINED_ADDITIONS", "-adds"),
+    ("intel-", "LEONIDA_NATIVE_SHADER_LEAN_BOUNDS", "-bounds"),
+    ("intel-", "LEONIDA_NATIVE_SHADER_LEAN_VALUES", "-values"),
+    ("intel-", "LEONIDA_NATIVE_SHADER_LEAN_GUARDS", "-guards"),
+    ("intel-", "LEONIDA_NATIVE_SHADER_LEAN_READS", "-reads"),
+    ("intel-", "LEONIDA_NATIVE_SHADER_LEAN_WAVES", "-votes"),
     ("amd-64-rdna3", "LEONIDA_NATIVE_SHADER_HELPER_AT_ENTRY", "-helper"),
     ("amd-64-rdna2", "LEONIDA_NATIVE_SHADER_LIGHT_APART", "-light"),
     ("amd-", "LEONIDA_NATIVE_SHADER_DWORD_COMPARES", "-dwords"),
@@ -94,8 +100,23 @@ const SPARED: &[(&str, &str, &str)] = &[
     ("nvidia-", "LEONIDA_NATIVE_SHADER_VIEW_ENDS", "-ends"),
     ("nvidia-", "LEONIDA_NATIVE_SHADER_VIEW_ENDS_ALL", "-hits"),
     ("nvidia-", "LEONIDA_NATIVE_LAYER_GRADIENTS", "-gradients"),
+    ("nvidia-", "LEONIDA_NATIVE_SHADER_CHANGES_ONCE", "-changes"),
     ("nvidia-", "LEONIDA_NATIVE_SHADER_ENDLESS_LIGHT", "-endless"),
     ("nvidia-", "LEONIDA_NATIVE_SHADER_FOG_BURSTS", "-bursts"),
+    ("nvidia-", "LEONIDA_NATIVE_SHADER_ONCE_FOR_ROUNDS", "-rounds"),
+    ("other-", "LEONIDA_NATIVE_SHADER_LEAN_BOUNDS", "-bounds"),
+    ("other-", "LEONIDA_NATIVE_SHADER_LEAN_VALUES", "-values"),
+    ("other-", "LEONIDA_NATIVE_SHADER_LEAN_GUARDS", "-guards"),
+    ("other-", "LEONIDA_NATIVE_SHADER_LEAN_READS", "-reads"),
+    ("other-", "LEONIDA_NATIVE_SHADER_LEAN_WAVES", "-votes"),
+    ("", "LEONIDA_NATIVE_SHADER_ONCE_AHEAD", "-ahead"),
+    ("", "LEONIDA_NATIVE_SHADER_ONCE_BEHIND", "-behind"),
+    ("", "LEONIDA_NATIVE_SHADER_FIELDS_ONCE", "-fields"),
+    ("", "LEONIDA_NATIVE_SHADER_OUTPUTS_ONCE", "-outputs"),
+    ("", "LEONIDA_NATIVE_SHADER_QUADS_IN_TWO", "-pairs"),
+    ("", "LEONIDA_NATIVE_SHADER_ROWS_ONCE", "-tables"),
+    ("", "LEONIDA_NATIVE_SHADER_KILLS_FORGOTTEN", "-killed"),
+    ("", "LEONIDA_NATIVE_SHADER_FRACTIONS_PLAIN", "-fractions"),
     ("", "LEONIDA_NATIVE_SHADER_CABLES", "-cables"),
 ];
 /// The kinds of card whose packs changed when nobody else's did: with which number, and what goes behind it for them. The last ones of a number stay
@@ -108,12 +129,11 @@ const SPARED: &[(&str, &str, &str)] = &[
 /// (And once more for every card: a pack from when number 7 was in the making may be without a part of what that number changed. The same for number 8.)
 /// (RX 6000 cards: one from when number 8 was in the making, with the `.2` of every card too, may have the program of the decals as it was. So theirs is
 /// another word, in front of that one.)
-/// (Of number 8 the latest mark stands first, whatever the older ones are: since .4 the sun's tile balance is held to its twelve slices, and since .5 the
-/// leaves that come off plants put the number of their group together from two sides of their dispatch, `render/folded.rs`.)
-/// (RX 7000 cards: since .7 two pixel programs more have a form that leaves pixels out by their depth, `STOPPED` of `leonida-native-pack`. That line is
-/// theirs alone. Once another mark of 8 is laid beside it, the first line that fits these cards has to be one that no build with only a part of
-/// both has given out: whichever of the two stood first, such a build's pack would be kept without the other's change.)
+/// (Of number 8 the line of every card stands in front of all others: since .9 a pack has what .1 to .7 brought, each to its cards, and every program made by the
+/// converter that does once what it did twice. Builds that were tried gave that word out before the sun's ray traced shadows walked with one ray query: with
+/// .10 a pack has those, too. What changes the pack after it and before a release takes the next word, `.11`, in front again.)
 const AGAIN: &[(u32, &str, &str)] = &[
+    (8, "", ".10"),
     (3, "amd-64-rdna2", ".1"),
     (3, "amd-64-later", ".1"),
     (5, "amd-64-later", ".1"),
@@ -1415,8 +1435,9 @@ mod tests {
     #[test]
     fn a_switch_has_the_pack_made_again_for_its_own_cards() {
         let all = |value: &'static str| move |_: &str| Some(value.to_owned());
-        let nvidia = "-rows-ends-hits-gradients-endless-bursts-cables";
-        for (kind, off) in [("nvidia-32", nvidia), ("nvidia-32-without-rays", nvidia), ("other-32", "-cables")] {
+        let nvidia = "-rows-ends-hits-gradients-changes-endless-bursts-rounds-ahead-behind-fields-outputs-pairs-tables-killed-fractions-cables";
+        let other = "-bounds-values-guards-reads-votes-ahead-behind-fields-outputs-pairs-tables-killed-fractions-cables";
+        for (kind, off) in [("nvidia-32", nvidia), ("nvidia-32-without-rays", nvidia), ("other-32", other)] {
             assert_eq!((without(kind, all("0")).as_str(), again(6, kind), again(3, kind)), (off, ".1", ""), "{kind}");
         }
         assert_eq!(without("intel-32-without-barycentrics", all("0")), without("intel-32", all("0")), "a card without them is one of Intel's all the same");
@@ -1441,11 +1462,22 @@ mod tests {
         let listed: &[(u32, &str, &str)] = &include!("../../../pack/crates/leonida-native-pack/src/general_mends.rs");
         // (The first three go by lists of hashes; no shorter program stands for one of the second's or the third's. The end of a place in the heap of views
         // stands in the text of each shorter program since it was written: all 57 were followed as compiled, with a number far too high. Two compute
-        // programs open views without one, by numbers of the renderer's own lists.)
-        const NOT_ASKED: [&str; 5] = [
+        // programs open views without one, by numbers of the renderer's own lists. What is done once on both sides of a branch or for
+        // all rounds, how bits are taken, where a vertex is handed on, and how a quad is asked, are no mends: the program gives what it gave.)
+        const NOT_ASKED: [&str; 15] = [
             "LEONIDA_NATIVE_SHADER_CABLES",
+            "LEONIDA_NATIVE_SHADER_CHANGES_ONCE",
             "LEONIDA_NATIVE_SHADER_ENDLESS_LIGHT",
+            "LEONIDA_NATIVE_SHADER_FIELDS_ONCE",
+            "LEONIDA_NATIVE_SHADER_FRACTIONS_PLAIN",
+            "LEONIDA_NATIVE_SHADER_KILLS_FORGOTTEN",
             "LEONIDA_NATIVE_SHADER_FOG_BURSTS",
+            "LEONIDA_NATIVE_SHADER_ONCE_AHEAD",
+            "LEONIDA_NATIVE_SHADER_ONCE_BEHIND",
+            "LEONIDA_NATIVE_SHADER_ONCE_FOR_ROUNDS",
+            "LEONIDA_NATIVE_SHADER_OUTPUTS_ONCE",
+            "LEONIDA_NATIVE_SHADER_QUADS_IN_TWO",
+            "LEONIDA_NATIVE_SHADER_ROWS_ONCE",
             "LEONIDA_NATIVE_SHADER_VIEW_ENDS",
             "LEONIDA_NATIVE_SHADER_VIEW_ENDS_ALL",
         ];
@@ -1476,7 +1508,7 @@ mod tests {
     }
 
     /// A pack from when its number, 6, 7 or 8, was in the making is not gone on from, on any card. The finished ones of 6 and 7 are, and one of number 5,
-    /// on every card. One of number 8 counts with the last word alone, 8.5, and 8.7 on RX 7000 cards: any other is made again whole.
+    /// on every card. One of number 8 counts with the last word alone, 8.10: any other is made again whole.
     #[test]
     fn a_pack_from_when_its_number_was_in_the_making_is_made_again() {
         let at = Scratch::new("making");
@@ -1490,10 +1522,8 @@ mod tests {
         ] {
             assert_eq!([is(kind, "7"), is(kind, "7.1")], [(false, None), (false, Some(7))], "{kind}");
             // (Written out, not asked of [`AGAIN`]: of the marks that fit a card the first counts, and an older one in front would be taken for the latest.)
-            assert_eq!(["8", "8.1", "8.2", "8.3", "8.4"].map(|number| is(kind, number)), [(false, None); 5], "{kind}");
-            // (RX 7000 cards have two programs more in a second form since 8.7, and nobody else.)
-            let last = if kind == "amd-64-rdna3" { "8.7" } else { "8.5" };
-            assert_eq!(["8.5", "8.7"].map(|number| is(kind, number)), ["8.5", "8.7"].map(|number| (number == last, None)), "{kind}");
+            assert_eq!(["8", "8.1", "8.2", "8.3", "8.4", "8.5", "8.6", "8.7", "8.9"].map(|number| is(kind, number)), [(false, None); 9], "{kind}");
+            assert_eq!(is(kind, "8.10"), (true, None), "{kind}");
         }
         for kind in ["intel-32", "intel-32-without-rays", "intel-32-without-barycentrics"] {
             assert_eq!([is(kind, "6"), is(kind, "6.1"), is(kind, "6.2")], [(false, None), (false, None), (false, Some(6))], "{kind}");

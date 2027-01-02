@@ -2312,6 +2312,8 @@
   "top.bug": "Bug?",
   "top.checking": "Checking…",
   "top.diagnostic": "Diagnostic mode",
+  "top.coffee": "Support Mandy on Buy Me a Coffee",
+  "top.coffee_failed": "Could not open Buy Me a Coffee",
   "top.discord": "Mandy on Discord: help and news",
   "top.news": "What’s new",
   "top.page_failed": "The page could not be opened",

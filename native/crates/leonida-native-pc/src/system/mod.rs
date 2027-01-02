@@ -24,6 +24,7 @@ mod reads;
 mod saves;
 mod services;
 mod skip;
+pub(crate) mod stays;
 mod store;
 mod streamed;
 mod streams;
