@@ -825,8 +825,8 @@ fn too_many_groups_in_y_are_folded_into_z() {
             assert_eq!(ran([1, 65_536, 1], false), all(1, 32_768, 2));
             assert_eq!(ran([1, 140_559, 1], false), all(1, 46_853, 3));
             assert_eq!(ran([17, 140_950, 1], false), all(17, 46_983, 3));
-        } else {
-            // (The software card runs all of them: nothing here holds another program's.)
+        } else if !matches!(std::env::var("LEONIDA_NATIVE_TEST_CARD").as_deref(), Ok("1" | "intel")) {
+            // (Windows' software card runs all of them: nothing here holds another program's. A real one may leave out a call over the promise, so none is asked.)
             assert_eq!(ran([1, 65_537, 1], false), all(1, 65_537, 1));
         }
         d.rec.segment();
