@@ -3,7 +3,8 @@
 //
 //   dxc -T cs_6_0 -E main -Fo rr_light.dxil rr_light.hlsl
 //
-// A value no light has (not a number, endless, less than nothing) would stay in what the library keeps of earlier frames and spread there. And a
+// A value no light has (not a number, endless, less than nothing) would stay in what the library keeps of earlier frames and spread there. A point that
+// is no number or endless gets its colour from those around it (broken.hlsli), what is less than nothing is nothing. And a
 // lone bright spark among dark points is one lucky ray: the mask says not to keep it.
 cbuffer Constants : register(b0) {
     uint width;
@@ -15,6 +16,8 @@ Texture2D<float4> color_in : register(t0);
 Texture2D<float> mask_in : register(t1);
 RWTexture2D<float4> color_out : register(u0);
 RWTexture2D<unorm float> mask_out : register(u1);
+
+#include "broken.hlsli"
 
 // The light from which a point can be a spark, and how much more makes it a whole one.
 static const float SPARK = 4.0;
@@ -60,7 +63,12 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= width || id.y >= height) {
         return;
     }
-    float3 c = light(int2(id.xy));
+    float3 v = color_in.Load(int3(id.xy, 0)).rgb;
+    float3 c = float3(clean(v.r), clean(v.g), clean(v.b));
+    [branch] if (!all(sound(float4(v, 0.0)))) {
+        int away;
+        c = min(around(color_in, int2(width, height), int2(id.xy), endless_light(v), away), 65000.0);
+    }
     color_out[id.xy] = float4(c, 1.0);
     mask_out[id.xy] = has_mask != 0u ? saturate(mask_in[id.xy]) : spark(int2(id.xy), bright(c));
 }

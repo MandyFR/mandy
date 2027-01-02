@@ -824,11 +824,11 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     let record = |list: &ID3D12GraphicsCommandList7| {
         // What it gets of the engine's, without points that are no numbers.
         let given = [Some(&color).filter(|_| !by_rays), Some(&vectors)].map(|t| t.map(|t| (&t.resource, as_it_is(t))));
-        let [clean_picture, clean_vectors] = clean::record(&renderer.device, list, given, render);
+        let [clean_picture, clean_vectors] = clean::record(&renderer.device, list, given, [render, said.vectors_size]);
         let (color_given, vectors_given) = (clean_picture.as_ref().unwrap_or(&color.resource), clean_vectors.as_ref().unwrap_or(&vectors.resource));
         turn(list, &out.resource, Is::Home, Is::Written);
         if let Some(context) = &mut asked.fsr {
-            let cleaned = cleanable.as_ref().and_then(|found| asked.cleaner.record(&renderer.device, list, found, &color, &to_clean, renderer.space.frames()));
+            let cleaned = cleanable.as_ref().and_then(|found| asked.cleaner.record(&renderer.device, list, found, (&color, clean_picture.as_ref()), &to_clean, renderer.space.frames()));
             let others = [exposure.as_ref(), masks[0].as_ref(), masks[1].as_ref()].map(|t| t.map(|t| &t.resource));
             let textures = [Some(color_given), Some(&depth.resource), Some(vectors_given), others[0], others[1], others[2]];
             let mut read: Vec<_> = textures.into_iter().flatten().collect();
