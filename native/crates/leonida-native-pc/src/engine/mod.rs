@@ -21,6 +21,7 @@ pub mod crowds;
 pub mod cutscene_bars;
 pub mod finer;
 pub mod effects;
+mod detail_turns;
 mod early_lists;
 mod fade_in;
 mod fast_sim;
@@ -181,6 +182,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         if let Err(why) = waits::install(base) {
             tracing::warn!("{why}; the engine waits as it did");
         }
+        detail_turns::install(base);
         early_lists::install(base);
         order::install(base, hooks)?;
         phase_room::install(base)?;
