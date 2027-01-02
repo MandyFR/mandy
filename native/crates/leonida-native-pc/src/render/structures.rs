@@ -3,6 +3,7 @@ use super::super::field::ALIGN;
 use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, BOTTOM, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, TOP};
 use super::super::records;
 use super::super::steps::Does;
+use super::super::suns_rays::suns;
 use super::super::unbuilt;
 use super::*;
 use crate::system::pieces;
@@ -85,6 +86,8 @@ struct Build {
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
     triangles: u32,
     notes: u64,
+    /// The bytes it has, and those the driver asked for.
+    bytes: [u64; 2],
     /// Where on the bench its smaller size goes, and the engine's buffer for that.
     size: Option<(u64, usize)>,
     /// Of geometry and built from nothing: whether nothing was built there since its memory was dealt out ([`unbuilt::builds`]).
@@ -180,6 +183,7 @@ impl Recorder {
                 r.rays.made_small(from, to, &mut says);
                 if let Some(open) = &self.open {
                     unbuilt::builds(open.number, to, there.is_none_or(|b| b.top));
+                    suns().built(to, [room, 0], r.ends.all(), open.number, None);
                 }
                 r.rays.counts.made_small.fetch_add(1, Relaxed);
                 if let Err(why) = self.grows_in_builds(&mut list, BUILD) {
@@ -497,7 +501,7 @@ impl Recorder {
         // SAFETY: the caller's.
         unsafe { self.make_room(batch, needs, job.to) }?;
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
-        let mut build = Build { to: job.to, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), triangles, notes: 0, size: None, first: None };
+        let mut build = Build { to: job.to, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), triangles, notes: 0, bytes: [room, sizes[0]], size: None, first: None };
         build.first = (!top && !again).then(|| before.is_none_or(|b| b.top));
         let mut kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
         let behind = kept.next_multiple_of(ALIGN);
@@ -799,6 +803,10 @@ impl Recorder {
                 if let (Some(first), Some(open)) = (b.first, &self.open) {
                     unbuilt::builds(open.number, b.to, first);
                 }
+                // (Not of an update: it stands where what it brings up to date stood, over nobody else, and in traffic there are hundreds in a frame.)
+                if let Some(open) = self.open.as_ref().filter(|_| b.of.kind == TOP || !b.again) {
+                    suns().built(b.to, b.bytes, r.ends.all(), open.number, (b.of.kind == TOP).then_some(b.of.count));
+                }
                 if let Err(why) = self.grows_in_builds(&mut list, BUILD) {
                     return r.why(&why);
                 }
@@ -806,6 +814,7 @@ impl Recorder {
             self.waits_here(&list, rays::AFTER);
             self.say(&list, batch.says);
             for b in batch.builds.iter().filter(|b| b.of.kind == TOP) {
+                suns().waited(b.to);
                 if self.take_instances(&list, b.to, b.instances, b.of.count) {
                     self.state = 0;
                     self.sets[1] = Set::default();

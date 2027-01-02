@@ -7,8 +7,12 @@ import type {
   GameFilesProgress,
   LauncherStats,
   LogLine,
+  ModChangeKind,
   ModLook,
   ModProgress,
+  ModSetting,
+  ModSource,
+  ModStatus,
   ModsReport,
   Package,
   ProcessStatus,
@@ -18,7 +22,7 @@ import type {
   UpdateProgress,
 } from '../types'
 import type { WindowControls } from '../window'
-import { catalogueMods, lookAt, sampleMods, settle } from './mods'
+import { catalogueMods, lookAt, sampleMods, sampleOffers, sampleSheet, settle } from './mods'
 import { isScenarioName, scenarios, type ScenarioName, type StatusStep } from './scenarios'
 
 /**
@@ -170,6 +174,16 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
     free: 120 * 1024 ** 3,
   }
   let looked: ModLook | null = null
+  /** The mods folder before each change, the last one at the end: what "Undo" goes back to. */
+  const before: ModsReport[] = []
+  const noted = (what: ModChangeKind, name: string, next: ModsReport, versions = mods.history.versions): void => {
+    before.push(mods)
+    mods = { ...next, history: { ...next.history, undo: { what, name }, versions, bytes: 3_145_728 } }
+  }
+  let sheet = sampleSheet()
+  let sources: ModSource[] = []
+  const nameOf = (file: string): string =>
+    [...mods.mods, ...mods.imported].find((mod) => mod.files.includes(file))?.name ?? file
   // 14 h 32 min.
   let played = 52379
 
@@ -325,7 +339,10 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
       if (!found) return Promise.reject(new Error(`${id} is not in the mods catalogue`))
       if (found.pending) return Promise.reject(new Error(`${found.name} has no checked SHA-256 yet (sample)`))
       modBus.emit({ id, bytes: found.size / 2, total: found.size })
-      mods = {
+      const old = { id, name: found.name, version: found.installedVersion ?? '', at: Math.floor(Date.now() / 1000) }
+      const updates = found.state === 'update'
+      const versions = [...(updates ? [old] : []), ...mods.history.versions.filter((one) => one.id !== id)]
+      const next: ModsReport = {
         ...mods,
         mods: settle(
           mods.mods.map((m) =>
@@ -335,8 +352,17 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
           ),
         ),
       }
+      noted(updates ? 'update' : 'install', found.name, next, versions)
       return Promise.resolve({ report: mods, kept: [] })
     },
+    modChanges: (_exe, id) => {
+      const found = mods.mods.find((m) => m.id === id)
+      if (!found) return Promise.reject(new Error(`unknown mod ${id}`))
+      const own = found.parts.length > 0 ? found.parts : found.files
+      const changes = { added: ['new/sky.dds'], replaced: own, kept: [`${id}.ini`], removed: ['old/sky.dds'] }
+      return Promise.resolve({ ...changes, digest: id })
+    },
+    forgetModChanges: () => Promise.resolve(),
     lookAtMod: (_exe, paths) => {
       const answer = lookAt(paths[0]!, mods.folder)
       if (answer.kind === 'ready') looked = answer.look
@@ -348,26 +374,29 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
       const id = `import-${name.toLowerCase()}`
       const size = files.reduce((sum, file) => sum + file.size, 0)
       const loaded = files.map((file) => file.to).filter((to) => to.endsWith('.asi'))
-      const mod = { id, name, version, from, size, files: loaded, off: false, changed: [], needs: [], missingNeeds: [] }
-      mods = { ...mods, imported: [...mods.imported.filter((other) => other.id !== id), mod] }
+      const parts = files.map((file) => file.to)
+      const made = { id, name, version, from, size, files: loaded, off: false }
+      const mod = { ...made, changed: [], needs: [], missingNeeds: [], parts }
+      noted('import', name, { ...mods, imported: [...mods.imported.filter((other) => other.id !== id), mod] })
       return Promise.resolve({ report: mods, kept: [] })
     },
     adoptMod: (_exe, files) => {
       const name = files[0]!.replace(/\.[^.]+$/, '')
       const size = mods.others.find((file) => files.includes(file.name))?.size ?? 0
       const mod = { id: `import-${name.toLowerCase()}`, name, version: '', from: '', size, files, off: false }
-      mods = {
+      const next: ModsReport = {
         ...mods,
         mods: mods.mods.map((m) =>
           m.files.some((file) => files.includes(file)) ? { ...m, state: 'notInstalled', files: [] } : m,
         ),
-        imported: [...mods.imported, { ...mod, changed: [], needs: [], missingNeeds: [] }],
+        imported: [...mods.imported, { ...mod, changed: [], needs: [], missingNeeds: [], parts: files }],
         others: mods.others.filter((file) => !files.includes(file.name)),
       }
+      noted('adopt', name, next)
       return Promise.resolve({ report: mods, kept: [] })
     },
     removeMod: (_exe, id) => {
-      mods = {
+      const next: ModsReport = {
         ...mods,
         imported: mods.imported.filter((m) => m.id !== id),
         mods: settle(
@@ -376,15 +405,87 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
           ),
         ),
       }
+      noted('remove', [...mods.mods, ...mods.imported].find((m) => m.id === id)?.name ?? id, next)
       return Promise.resolve({ report: mods, kept: [] })
     },
     switchMods: (_exe, files, on) => {
-      mods = {
+      const next: ModsReport = {
         ...mods,
         mods: settle(mods.mods.map((m) => (m.files.some((name) => files.includes(name)) ? { ...m, off: !on } : m))),
         imported: mods.imported.map((m) => (m.files.some((name) => files.includes(name)) ? { ...m, off: !on } : m)),
         others: mods.others.map((f) => (files.includes(f.name) ? { ...f, enabled: on } : f)),
       }
+      noted(on ? 'on' : 'off', nameOf(files[0]!), next)
+      return Promise.resolve({ report: mods, kept: [] })
+    },
+    modSources: () => Promise.resolve(sources),
+    addModSource: (url) => {
+      if (/refused/.test(url)) return Promise.reject(new Error('[source-nothing] No list of mods (sample)'))
+      sources = [...sources.filter((one) => one.url !== url), { url, name: 'Sample source' }]
+      return Promise.resolve(url)
+    },
+    removeModSource: (url) => {
+      sources = sources.filter((one) => one.url !== url)
+      return Promise.resolve(sources)
+    },
+    modSourceOffers: () => Promise.resolve(sampleOffers()),
+    fetchSourceMod: (_url, id) => Promise.resolve(`C:\\Example\\${id}.zip`),
+    forgetSourceMod: () => Promise.resolve(),
+    openSourceModPage: () => Promise.resolve(),
+    saveModOrder: (_exe, names) => {
+      const place = (row: { name: string }): number => names?.indexOf(row.name) ?? 0
+      const rows = [...mods.order.rows].sort((a, b) => (names ? place(a) - place(b) : a.name < b.name ? -1 : 1))
+      mods = { ...mods, order: { ...mods.order, rows, own: names !== null } }
+      return Promise.resolve({ report: mods, kept: [] })
+    },
+    backToGoodMods: () => {
+      const { recovery } = mods
+      const good = { on: [], off: [], gone: recovery.good?.gone ?? [] }
+      noted('good', '', {
+        ...mods,
+        mods: settle(mods.mods.map((m) => (recovery.good?.on.includes(m.name) ? { ...m, off: false } : m))),
+        others: mods.others.map((f) => (recovery.good?.off.includes(f.name) ? { ...f, enabled: false } : f)),
+        recovery: { ...recovery, good },
+      })
+      return Promise.resolve({ report: mods, kept: [] })
+    },
+    modsFailureSeen: () => {
+      mods = { ...mods, recovery: { ...mods.recovery, failed: false } }
+      return Promise.resolve()
+    },
+    modSettings: () => Promise.resolve([sheet]),
+    saveModSettings: (_exe, files, seen, changes) => {
+      if (seen.sha256 !== sheet.sha256) return Promise.reject(new Error('[mod-since] The file changed (sample)'))
+      const same = (a: ModSetting, b: ModSetting): boolean =>
+        a.section === b.section && a.key === b.key && a.nth === b.nth
+      const entries = sheet.entries.map((entry) => changes.find((change) => same(change, entry)) ?? entry)
+      sheet = { ...sheet, sha256: `${sheet.sha256}+`, entries }
+      noted('settings', nameOf(files[0]!), mods)
+      return Promise.resolve({ report: mods, kept: [] })
+    },
+    undoModChange: () => {
+      const last = before.pop()
+      if (!last) return Promise.reject(new Error('There is nothing to take back'))
+      mods = last
+      return Promise.resolve({ report: mods, kept: [] })
+    },
+    modVersionBack: (_exe, id) => {
+      const old = mods.history.versions.find((one) => one.id === id)
+      const mod = mods.mods.find((m) => m.id === id)
+      if (!old || !mod) return Promise.reject(new Error('That version is no longer kept'))
+      const swap = (m: ModStatus): ModStatus =>
+        m.id === id
+          ? { ...m, installedVersion: old.version, state: old.version === m.version ? 'installed' : 'update' }
+          : m
+      const versions = mods.history.versions.map((one) =>
+        one.id === id ? { ...one, version: mod.installedVersion ?? '' } : one,
+      )
+      noted('back', old.name, { ...mods, mods: mods.mods.map(swap) }, versions)
+      return Promise.resolve({ report: mods, kept: [] })
+    },
+    clearModHistory: () => {
+      before.length = 0
+      mods = { ...mods, history: { ...mods.history, undo: null, versions: [], bytes: 0 } }
       return Promise.resolve({ report: mods, kept: [] })
     },
     modProfile: (_exe, action, active) => {
@@ -405,6 +506,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
               others: mods.others.map((f) => ({ ...f, enabled: on })),
             }),
         profiles: { active: next, saved: kept.filter((n) => n !== next), pending: false },
+        history: { ...mods.history, undo: null },
       }
       return Promise.resolve({ report: mods, kept: [] })
     },
@@ -542,6 +644,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
     sendReport: () => new Promise((resolve) => setTimeout(() => resolve(scenario.sent), 300)),
     saveReport: () => Promise.resolve('C:\\Example\\Logs\\mandy-report-1765000000.txt'),
     myReports: () => Promise.resolve(scenario.myReports.map((report) => ({ ...report }))),
+    reportsBlocked: () => Promise.resolve(scenario.reportsBlocked),
     myReportsSeen: () => Promise.resolve(),
     writeBack: () => Promise.resolve({ kind: 'sent' }),
     openLogs: () => Promise.resolve(),

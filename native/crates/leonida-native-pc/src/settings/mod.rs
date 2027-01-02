@@ -395,21 +395,45 @@ fn loss(path: &Path) -> PathBuf {
     path.with_file_name("lost-with.txt")
 }
 
+/// Whether an option is on, or raised, with this value of the player's.
+fn is_raised(value: Option<f64>) -> bool {
+    value.is_some_and(|v| v != 0.0)
+}
+
+/// Of the first of `rows` with an option that is on or raised in this run, those that are. What the player has chosen since for the next start has not run
+/// yet, and what they have chosen away for it ran all the same.
+fn raised_in_this_run(opts: &[Opt], rows: &[&str]) -> Vec<&'static str> {
+    let raised = |key: &str| opts.iter().find(|o| o.def.key == key && is_raised(o.in_this_run(o.value()))).map(|o| o.def.key);
+    rows.iter().map(|row| row.split_whitespace().filter_map(raised).collect::<Vec<_>>()).find(|row| !row.is_empty()).unwrap_or_default()
+}
+
 /// The card's device is gone, and an option that is on or raised may be why: the next start turns it off, or has it at its default where it has no
 /// "off". Each of `rows` names some that go together, and only those of the first row with one that is on or raised count. (The program ends now.)
 pub(crate) fn off_after_loss(rows: &[&str]) {
     // (Whoever has the settings now may never give them back.)
-    let Some(path) = STATE.try_lock().ok().and_then(|s| s.as_ref().map(|s| loss(&s.path))) else { return };
-    match std::fs::write(&path, rows.join("\n")) {
-        Ok(()) => tracing::warn!("settings: the card was lost at something that only {} can bring: the next start is without what is on or raised of it", rows.join(", or ")),
-        Err(e) => tracing::warn!("settings: the card was lost at something that only {} can bring, which the next start does not know: {e}", rows.join(", or ")),
+    if let Ok(guard) = STATE.try_lock()
+        && let Some(s) = guard.as_ref()
+    {
+        off_after_loss_of(s, rows);
     }
 }
 
-/// Whether there is an option of this name.
+fn off_after_loss_of(s: &State, rows: &[&str]) {
+    let (any, raised) = (rows.join(", or "), raised_in_this_run(&s.opts, rows).join(" "));
+    if raised.is_empty() {
+        tracing::warn!("settings: the card was lost at something that only {any} can bring, and none of it was on or raised by the player");
+        return;
+    }
+    match std::fs::write(loss(&s.path), &raised) {
+        Ok(()) => tracing::warn!("settings: the card was lost at something that only {any} can bring: the next start is without {raised}"),
+        Err(e) => tracing::warn!("settings: the card was lost at something that only {any} can bring, here {raised}, which the next start does not know: {e}"),
+    }
+}
+
+/// Whether there is an option of this name that can be blamed: of another one that waits for the next start nobody knows what it was in this run.
 #[cfg(test)]
-pub(crate) fn is_one(key: &str) -> bool {
-    SETTINGS.iter().any(|d| d.key == key)
+pub(crate) fn can_be_blamed(key: &str) -> bool {
+    SETTINGS.iter().any(|d| d.key == key && (d.target.in_block() || !waits_for_a_start(key)))
 }
 
 /// Beside the settings: the next start writes down what the card is at.
@@ -457,7 +481,7 @@ fn without_what_lost_the_card(path: &Path, opts: &mut [Opt], mut turns_off: impl
     if let Err(e) = std::fs::remove_file(loss(path)) {
         tracing::warn!("settings: {} stays: {e}", loss(path).display());
     }
-    let raised = |o: &Opt, row: &str| row.split_whitespace().any(|key| key == o.def.key) && o.value() != Some(0.0) && o.value().is_some();
+    let raised = |o: &Opt, row: &str| row.split_whitespace().any(|key| key == o.def.key) && is_raised(o.value());
     let row = rows.lines().find(|row| opts.iter().any(|o| raised(o, row)))?;
     let (mut keys, mut said) = (Vec::new(), Vec::new());
     for o in opts.iter_mut().filter(|o| raised(o, row)) {
@@ -730,9 +754,14 @@ pub(crate) fn choose(key: &str, pick: Option<usize>) -> Result<(), String> {
     keep_chosen(&path, def)
 }
 
-/// An option gets another value until the game ends, as the file would name it. (For scenes.)
+/// An option gets another value until the game ends, as the file would name it. (For scenes, which take none that [`waits_for_a_start`].)
 pub(crate) fn try_out(key: &str, value: &str) -> Result<(), String> {
     take(key, named(key, value)?).map(|_| ())
+}
+
+/// Whether the option of this name only counts from the next start on.
+pub(crate) fn waits_for_a_start(key: &str) -> bool {
+    SETTINGS.iter().any(|def| def.key == key && matches!(def.when, When::Start(_)))
 }
 
 /// The choice of an option that the file would name so (none: its default).
@@ -743,8 +772,12 @@ pub(crate) fn named(key: &str, value: &str) -> Result<Option<usize>, String> {
 
 /// The choice counts, as far as that is possible at once. The file, and the option it is.
 fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), String> {
-    let mut guard = state();
-    let s = guard.as_mut().ok_or("there are no settings")?;
+    take_in(state().as_mut().ok_or("there are no settings")?, key, pick, tell)
+}
+
+/// [`take`], where `tell` is for an option that counts at once. What waits for the next start is told of then, by what the file says ([`load`]): who
+/// heard of it now would go by it in the middle of the game.
+fn take_in(s: &mut State, key: &str, pick: Option<usize>, tell: impl FnOnce(&Opt)) -> Result<(PathBuf, &'static Setting), String> {
     let o = s.opts.iter_mut().find(|o| o.def.key == key).ok_or("nobody knows it")?;
     if let Some(by) = o.def.env.filter(|_| o.env.is_some()) {
         return Err(format!("{by} in the environment says it"));
@@ -755,9 +788,12 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), S
     o.pick = pick;
     let def = o.def;
     s.turned_off.take_if(|(of, _)| of.contains(&key));
-    tracing::info!("settings: {key} = {}", pick.map_or("default", |i| def.choices[i].text));
-    tell(o);
-    if def.target.in_block() && !matches!(def.when, When::Start(_)) {
+    let waits = o.waits();
+    tracing::info!("settings: {key} = {}{}", pick.map_or("default", |i| def.choices[i].text), if waits { " (from the next start on)" } else { "" });
+    if !waits {
+        tell(o);
+    }
+    if def.target.in_block() && !waits {
         s.changed.push(def.key);
         if matches!(def.when, When::Reset) {
             *PICKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
@@ -1732,6 +1768,34 @@ mod tests {
         }
     }
 
+    /// The sharpness of textures, the place of the radar, raw reflections and the rain went by a choice at once that was said to wait.
+    #[test]
+    fn what_waits_for_the_next_start_is_told_to_nobody_before() {
+        let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts(""), output: None, changed: Vec::new(), applied_lod: None };
+        let (mut waiting, mut told) = (Vec::new(), Vec::new());
+        for def in SETTINGS {
+            let mut heard = false;
+            let pick = def.choices.len().checked_sub(1);
+            take_in(&mut s, def.key, pick, |o| {
+                assert!(o.def.key == def.key && o.pick == pick);
+                heard = true;
+            })
+            .unwrap();
+            // (The file and the menu have the choice either way.)
+            assert_eq!(opt(&mut s.opts, def.key).pick, pick, "{}", def.key);
+            let waits = matches!(def.when, When::Start(_));
+            assert_eq!(heard, !waits, "{}: told at once: {heard}, waits for the next start: {waits}", def.key);
+            if waits { waiting.push(def.key) } else { told.push(def.key) }
+        }
+        for key in ["mip_bias", "hud_placement", "rr_raw", "weather", "ray_tracing"] {
+            assert!(waiting.contains(&key), "{key}");
+        }
+        for key in ["hud_scale", "rr_preset", "upscaler", "scaling_mode", "sync_interval"] {
+            assert!(told.contains(&key), "{key}");
+        }
+        assert!(!s.changed.is_empty() && !s.changed.iter().any(|key| waiting.contains(key)), "{:?}", s.changed);
+    }
+
     #[test]
     fn the_engine_keeps_counting_its_pictures_under_dlss_and_fsr() {
         let Target::Field { at, kind } = setting("taa").target else { panic!() };
@@ -1949,6 +2013,45 @@ mod tests {
         assert_eq!(off.map(|mut keys| { keys.sort(); keys }), Some(vec!["shadow_alpha_tinted_shadows", "shadow_soft_shadows"]));
         assert!(text.contains("shadow_soft_shadows = default") && text.contains("shadow_alpha_tinted_shadows = off"), "{text}");
         assert_eq!(start("vignette = on\n").0, None);
+        std::fs::remove_dir_all(&at).unwrap();
+    }
+
+    /// What was chosen for the next start was blamed for a loss it had no part in, and what ran was not, once it was chosen away.
+    #[test]
+    fn the_card_was_lost_with_what_ran_and_not_with_what_was_chosen_since() {
+        let at = std::env::temp_dir().join(format!("leonida-native-lost-with-{}", std::process::id()));
+        std::fs::create_dir_all(&at).unwrap();
+        let path = at.join("settings.ini");
+        let rows = ["rt_local_shadows rt_directional_shadows", "shadow_soft_shadows shadow_alpha_tinted_shadows"];
+        // What stood in the file as the run began, and what the player chose in it: what is blamed, and what the next start turns off.
+        let run = |began: &str, chosen: &[(&str, &str)]| {
+            let mut bytes = vec![0u8; BLOCK_SIZE];
+            let b = Block(bytes.as_mut_ptr());
+            let mut s = State { path: path.clone(), unread: None, turned_off: None, opts: opts(began), output: None, changed: Vec::new(), applied_lod: None };
+            // SAFETY: a block of this test's.
+            unsafe { applying(&mut s, b) };
+            std::fs::write(&path, began).unwrap();
+            for &(key, value) in chosen {
+                let pick = choice(setting(key), value).unwrap();
+                let o = opt(&mut s.opts, key);
+                o.pick = pick;
+                keep(&path, o.def, value).unwrap();
+            }
+            off_after_loss_of(&s, &rows);
+            let blamed = std::fs::read_to_string(loss(&path)).ok();
+            let mut next = opts(&std::fs::read_to_string(&path).unwrap());
+            let off = without_what_lost_the_card(&path, &mut next, |_| Ok(false)).map(|(keys, _)| keys);
+            (blamed.as_deref().map_or(Vec::new(), |keys| keys.split(' ').map(|key| setting(key).key).collect()), off.unwrap_or_default())
+        };
+        let (lamps, sun, soft) = ("rt_local_shadows", "rt_directional_shadows", "shadow_soft_shadows");
+        assert_eq!(run("rt_local_shadows = high\n", &[]), (vec![lamps], vec![lamps]));
+        // (The lamps' wait for the next start, the sun's do not.)
+        assert_eq!(run("", &[(lamps, "high")]), (vec![], vec![]));
+        assert_eq!(run("", &[(sun, "medium")]), (vec![sun], vec![sun]));
+        assert_eq!(run("shadow_soft_shadows = high\n", &[(lamps, "high")]), (vec![soft], vec![soft]));
+        // The player has chosen it away since: nothing is left to turn off, and least of all something else.
+        assert_eq!(run("rt_local_shadows = high\nshadow_soft_shadows = high\n", &[(lamps, "default")]), (vec![lamps], vec![]));
+        assert_eq!(run("vignette = on\n", &[]), (vec![], vec![]));
         std::fs::remove_dir_all(&at).unwrap();
     }
 

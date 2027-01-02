@@ -21,6 +21,9 @@
 //! this one program: none is kept of its near twin, whose form changes with it, for no lost card is known to have stopped there;
 //! the twin is drawn again after any loss.
 //!
+//! Nothing of this happens as long as nothing is drawn by itself ([`super::BY_ITSELF`]), as now: no file is written, and one
+//! that is there is neither read nor taken away. It is here for a form that is drawn by itself again. No release has had it.
+//!
 //! The file may also be there because the PC or the game was stopped in just those frames: then something thin is missing that
 //! could have been drawn. That is taken for the smaller harm.
 

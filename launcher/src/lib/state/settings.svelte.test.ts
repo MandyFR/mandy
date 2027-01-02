@@ -26,6 +26,7 @@ const launch: LaunchOptions = {
   advanced: '',
   linuxRunner: 'auto',
   useGamemode: false,
+  withoutMods: false,
 }
 
 const config: Config = {

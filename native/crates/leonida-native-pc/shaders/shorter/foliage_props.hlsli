@@ -42,9 +42,9 @@ struct Output {
     float4 t6 : TEXCOORD6;
 };
 
-[numthreads(128, 1, 1)]
+[numthreads(32, 1, 1)]
 [outputtopology("triangle")]
-void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID,
+void main(uint thread : SV_GroupIndex, uint3 group : SV_GroupID,
           out vertices Output verts[128], out indices uint3 tris[128])
 {
     const uint rootOffset = root[4u].y;
@@ -77,110 +77,123 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID,
     const uint bonesView = descriptors.Load(sceneTable + BONES);
 #endif
     const float4 least = vertexData.Load<float4>(96u), size = vertexData.Load<float4>(112u);
-    const Part part = partOf(tid, group.x, draw, sceneTable, meshletView);
-    const uint index = part.index;
+    const Turns turns = turnsOf(thread, group.x, draw, sceneTable, meshletView, views.list);
     uint kind;
     const bool blows = blowsOn(views.mesh, sceneTable, kind);
-    const uint2 counts = part.single ? part.counts : countsOf(part, draw, sceneTable, meshletView);
-    // The vertex is read at once by every lane, whether there is wind or not.
-    const float3 colour = colourOf(streams.y, index);
-    const float3 place = localOf(streams.x, index, least, size);
-    const uint number = uint(mad(255.0f, colour.x, 0.5f));
-    Shifts moved = (Shifts)0;
-    Swayed wind = (Swayed)0;
-    bool windy = false;
-    [branch] if (blows) {
-        wind = windsOf(tid, part, draw, sceneTable, views, recordView, constantsView, eyeView, viewBits, kind);
-        windy = part.hasVertex & ((wind.seeds.x & WINDY) != 0u);
-        if (windy)
-            moved = swayedBy(wind, place, number, recordView, sceneTable);
-    }
-
-    Output vertex = (Output)0;
-    // What the pack's program leaves in the vertices no piece has.
-    vertex.t0 = asfloat(uint4(part.primitiveSlot, part.vertexStart, part.unused, part.triangles));
-#ifdef SKINNED
-    uint leftover = part.piece.instance;
-#else
-    uint leftover = 0u;
-#endif
-    if (part.hasVertex) {
-        // What the walk does not need is read behind it: its registers would keep other groups from running.
-        const uint id = numberOf(part.piece.instance, views.list);
-        const uint directions = vertexData.Load(streamAddress(streams.z, index));
-        const uint second = vertexData.Load(streamAddress(secondStream, index));
-#ifdef SKINNED
-        const uint weights = vertexData.Load(streamAddress(boneStreams.x, index));
-#endif
-        Directions d = directionsOf(directions);
-        float3 now = place, then = place;
-#ifdef SKINNED
-        {
-            const uint2 sets = uint2(setOf(setsNow, skinView, 48u, id), setOf(setsThen, skinView, 52u, id));
-            const Pose pose = poseOf(holdOf(weights, boneStreams.z, index), sets, bonesView);
-            now = movedBy(pose.now, place);
-            then = movedBy(pose.then, place);
-            d.normal = rotatedBy(pose.now, d.normal);
-            d.normal = mul0(d.normal, rsqrt(len2(d.normal)));
-            d.tangent = rotatedBy(pose.now, d.tangent);
-            d.tangent = mul0(d.tangent, rsqrt(len2(d.tangent)));
-        }
-#endif
-        if (windy)
-            moved = flutterOf(moved, colour.y, colour.z, d.tangent, bitangentOf(d), d.normal, wind, constantsView, sceneTable);
-        now = moved.now + now;
-        then = moved.then + then;
-
-        const float2 uv = coordinateOf(streams.w, index, size.w);
-        const Standing it = standingOf(id, views);
-        ByteAddressBuffer rows = ResourceDescriptorHeap[buf(views.rowsNow).slot];
-        const uint words = rows.Load(min(((65535u & id) << 6u) + 52u + buf(views.rowsNow).base, 0x7fffffc0u));
-        const float3 world = mad(now.z, it.now.z.xyz, mad(now.y, it.now.y.xyz, now.x * it.now.x.xyz)) + it.now.at;
-        const float3 before = mad(then.z, it.then.z.xyz, mad(then.y, it.then.y.xyz, then.x * it.then.x.xyz)) + it.then.at;
-        const float3 normal = mad(d.normal.z, it.now.z.xyz, mad(d.normal.y, it.now.y.xyz, it.now.x.xyz * d.normal.x));
-        const float3 tangent = mad(d.tangent.z, it.now.z.xyz, mad(d.tangent.y, it.now.y.xyz, it.now.x.xyz * d.tangent.x));
-
-        ByteAddressBuffer masks = ResourceDescriptorHeap[buf(maskView).slot];
-        const uint bit = 1u << (id & 31u), hidden = masks.Load((((65535u & id) >> 5u) << 2u) + buf(maskView).base) & bit;
-        ByteAddressBuffer camera = ResourceDescriptorHeap[buf(views.camera).slot];
-        const uint cameraBase = cbv(views.camera).base;
-        const float3 v0 = camera.Load<float3>(cameraBase), v1 = camera.Load<float3>(cameraBase + 16u);
-        const float3 v2 = camera.Load<float3>(cameraBase + 32u), v3 = camera.Load<float3>(cameraBase + 48u);
-        const float4 c0 = camera.Load<float4>(cameraBase + 352u), c1 = camera.Load<float4>(cameraBase + 368u);
-        const float4 c2 = camera.Load<float4>(cameraBase + 384u), c3 = camera.Load<float4>(cameraBase + 400u);
-        const float4 d0 = camera.Load<float4>(cameraBase + 416u), d1 = camera.Load<float4>(cameraBase + 432u);
-        const float4 d2 = camera.Load<float4>(cameraBase + 448u), d3 = camera.Load<float4>(cameraBase + 464u);
-        ByteAddressBuffer eyes = ResourceDescriptorHeap[buf(eyeView).slot];
-        const float2 jitter = eyes.Load<float2>(68u + buf(eyeView).base);
-        precise float4 clip = c3 + mad(c2, world.z, mad(c1, world.y, c0 * world.x));
-        const float4 clipThen = d3 + mad(d2, before.z, mad(d1, before.y, d0 * before.x));
-
-        vertex.pos = select(hidden != 0u, float4(0, 0, 0, 1), clip);
-        vertex.t0 = float4(uv, 1.0f, 1.0f);
-        vertex.t1 = normal;
-        vertex.color3 = asfloat(0x3b808081u) * float((id >> 16u) & 255u);
-        vertex.t11 = v3 + mad(v2, world.z, mad(v1, world.y, v0 * world.x));
-        vertex.t2 = tangent;
-        vertex.t3 = float3(mad(tangent.y, normal.z, -(tangent.z * normal.y)),
-                           mad(tangent.z, normal.x, -(tangent.x * normal.z)),
-                           mad(tangent.x, normal.y, -(tangent.y * normal.x))) * d.hand;
-        vertex.t4 = world;
-        vertex.t5 = ((number << 16u) & 16711680u) | (65535u & id);
-        vertex.color1 = float4(asfloat(0x3b808081u) * float3(uint3(words & 255u, (words >> 8u) & 255u, (words >> 16u) & 255u)),
-                               select((words >> 31u) == 1u, asfloat(0x3c010204u) * float((words >> 24u) & 127u), 1.0f) * fromByte(second >> 24u));
-        vertex.t6 = float4(jitter.x * (clipThen.x * 0.5f), jitter.y * (-0.5f * clipThen.y), clipThen.zw);
-#ifdef SKINNED
-        leftover = bit;
-#else
-        leftover = hidden;
-#endif
-    }
-
-    const bool invalid = any(counts == 0u) | any(counts > 128u);
-    const uint vertexCount = select(invalid, 1u, counts.x), triangleCount = select(invalid, 1u, counts.y);
+    const bool invalid = any(turns.counts == 0u) | any(turns.counts > 128u);
+    const uint vertexCount = select(invalid, 1u, turns.counts.x), triangleCount = select(invalid, 1u, turns.counts.y);
     SetMeshOutputCounts(vertexCount, triangleCount);
-    if (tid < triangleCount)
-        tris[tid] = trianglesOf(part, leftover, vertexCount, invalid);
-    if (!invalid & (tid < vertexCount))
-        verts[tid] = vertex;
+    Ahead ahead = (Ahead)0;
+    [branch] if (blows)
+        ahead = windsAhead(turns, draw, sceneTable, views, recordView, constantsView, eyeView, viewBits, kind);
+    // What the draw has for all of its vertices, and a group of one thing for all of its own, is read once.
+    ByteAddressBuffer camera = ResourceDescriptorHeap[buf(views.camera).slot];
+    const uint cameraBase = cbv(views.camera).base;
+    const float3 v0 = camera.Load<float3>(cameraBase), v1 = camera.Load<float3>(cameraBase + 16u);
+    const float3 v2 = camera.Load<float3>(cameraBase + 32u), v3 = camera.Load<float3>(cameraBase + 48u);
+    const float4 c0 = camera.Load<float4>(cameraBase + 352u), c1 = camera.Load<float4>(cameraBase + 368u);
+    const float4 c2 = camera.Load<float4>(cameraBase + 384u), c3 = camera.Load<float4>(cameraBase + 400u);
+    const float4 d0 = camera.Load<float4>(cameraBase + 416u), d1 = camera.Load<float4>(cameraBase + 432u);
+    const float4 d2 = camera.Load<float4>(cameraBase + 448u), d3 = camera.Load<float4>(cameraBase + 464u);
+    ByteAddressBuffer eyes = ResourceDescriptorHeap[buf(eyeView).slot];
+    const float2 jitter = eyes.Load<float2>(68u + buf(eyeView).base);
+    ByteAddressBuffer rows = ResourceDescriptorHeap[buf(views.rowsNow).slot], masks = ResourceDescriptorHeap[buf(maskView).slot];
+    Standing it = standingOf(turns.ids.x, views);
+    uint words = rows.Load(min(((65535u & turns.ids.x) << 6u) + 52u + buf(views.rowsNow).base, 0x7fffffc0u));
+    uint shown = masks.Load((((65535u & turns.ids.x) >> 5u) << 2u) + buf(maskView).base);
+    [loop] for (uint turn = 0u; turn < 4u; ++turn) {
+        const Part part = partOf(turns, turn);
+        const uint tid = thread + 32u * turn, index = part.hasVertex ? part.index : 0u;    // (The vertices' view has no bound: vertex 0 where there is none.)
+        // The vertex is read at once by every lane, whether there is wind or not.
+        const float3 colour = colourOf(streams.y, index);
+        const float3 place = localOf(streams.x, index, least, size);
+        const uint number = uint(mad(255.0f, colour.x, 0.5f));
+        Shifts moved = (Shifts)0;
+        Swayed wind = (Swayed)0;
+        bool windy = false;
+        [branch] if (blows) {
+            wind = windsOf(ahead, part, turns, draw, sceneTable, views, recordView, constantsView, eyeView, viewBits, kind);
+            windy = part.hasVertex & ((wind.seeds.x & WINDY) != 0u);
+            if (windy)
+                moved = swayedBy(wind, place, number, recordView, sceneTable);
+        }
+
+        Output vertex = (Output)0;
+        // What the pack's program leaves in the vertices no piece has.
+        uint leftover = 0u;
+        [branch] if (!part.hasVertex && tid < max(vertexCount, triangleCount)) {
+            const Leftovers l = leftoversOf(tid, turns, draw, sceneTable, meshletView);
+            vertex.t0 = asfloat(uint4(l.primitiveSlot, l.vertexStart, l.unused, l.triangles));
+#ifdef SKINNED
+            leftover = l.instance;
+#endif
+        }
+        if (part.hasVertex) {
+            // What the walk does not need is read behind it: its registers would keep other groups from running.
+            const uint id = part.id;
+            const uint directions = vertexData.Load(streamAddress(streams.z, index));
+            const uint second = vertexData.Load(streamAddress(secondStream, index));
+#ifdef SKINNED
+            const uint weights = vertexData.Load(streamAddress(boneStreams.x, index));
+#endif
+            Directions d = directionsOf(directions);
+            float3 now = place, then = place;
+#ifdef SKINNED
+            {
+                const uint2 sets = uint2(setOf(setsNow, skinView, 48u, id), setOf(setsThen, skinView, 52u, id));
+                const Pose pose = poseOf(holdOf(weights, boneStreams.z, index), sets, bonesView);
+                now = movedBy(pose.now, place);
+                then = movedBy(pose.then, place);
+                d.normal = rotatedBy(pose.now, d.normal);
+                d.normal = mul0(d.normal, rsqrt(len2(d.normal)));
+                d.tangent = rotatedBy(pose.now, d.tangent);
+                d.tangent = mul0(d.tangent, rsqrt(len2(d.tangent)));
+            }
+#endif
+            if (windy)
+                moved = flutterOf(moved, colour.y, colour.z, d.tangent, bitangentOf(d), d.normal, wind, constantsView, sceneTable);
+            now = moved.now + now;
+            then = moved.then + then;
+
+            const float2 uv = coordinateOf(streams.w, index, size.w);
+            [branch] if (!turns.single) {
+                it = standingOf(id, views);
+                words = rows.Load(min(((65535u & id) << 6u) + 52u + buf(views.rowsNow).base, 0x7fffffc0u));
+                shown = masks.Load((((65535u & id) >> 5u) << 2u) + buf(maskView).base);
+            }
+            const float3 world = mad(now.z, it.now.z.xyz, mad(now.y, it.now.y.xyz, now.x * it.now.x.xyz)) + it.now.at;
+            const float3 before = mad(then.z, it.then.z.xyz, mad(then.y, it.then.y.xyz, then.x * it.then.x.xyz)) + it.then.at;
+            const float3 normal = mad(d.normal.z, it.now.z.xyz, mad(d.normal.y, it.now.y.xyz, it.now.x.xyz * d.normal.x));
+            const float3 tangent = mad(d.tangent.z, it.now.z.xyz, mad(d.tangent.y, it.now.y.xyz, it.now.x.xyz * d.tangent.x));
+
+            const uint bit = 1u << (id & 31u), hidden = shown & bit;
+            precise float4 clip = c3 + mad(c2, world.z, mad(c1, world.y, c0 * world.x));
+            const float4 clipThen = d3 + mad(d2, before.z, mad(d1, before.y, d0 * before.x));
+
+            vertex.pos = select(hidden != 0u, float4(0, 0, 0, 1), clip);
+            vertex.t0 = float4(uv, 1.0f, 1.0f);
+            vertex.t1 = normal;
+            vertex.color3 = asfloat(0x3b808081u) * float((id >> 16u) & 255u);
+            vertex.t11 = v3 + mad(v2, world.z, mad(v1, world.y, v0 * world.x));
+            vertex.t2 = tangent;
+            vertex.t3 = float3(mad(tangent.y, normal.z, -(tangent.z * normal.y)),
+                               mad(tangent.z, normal.x, -(tangent.x * normal.z)),
+                               mad(tangent.x, normal.y, -(tangent.y * normal.x))) * d.hand;
+            vertex.t4 = world;
+            vertex.t5 = ((number << 16u) & 16711680u) | (65535u & id);
+            vertex.color1 = float4(asfloat(0x3b808081u) * float3(uint3(words & 255u, (words >> 8u) & 255u, (words >> 16u) & 255u)),
+                                   select((words >> 31u) == 1u, asfloat(0x3c010204u) * float((words >> 24u) & 127u), 1.0f) * fromByte(second >> 24u));
+            vertex.t6 = float4(jitter.x * (clipThen.x * 0.5f), jitter.y * (-0.5f * clipThen.y), clipThen.zw);
+#ifdef SKINNED
+            leftover = bit;
+#else
+            leftover = hidden;
+#endif
+        }
+
+        if (tid < triangleCount)
+            tris[tid] = trianglesOf(part, leftover, vertexCount, invalid);
+        if (!invalid & (tid < vertexCount))
+            verts[tid] = vertex;
+    }
 }

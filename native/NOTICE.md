@@ -1507,7 +1507,9 @@ threads), `files.rs`, `files_card.rs` (what goes ahead, buffers given back, work
 - From later versions of recompdev/tequila (GPL-3.0-or-later): `10efcf59eb60cca7`, `764ca63daec9c616`, `87bf9e3f2bf2f052` and `shadow_cull.hlsli` (`ac303652`);
   `3811b0734e389cd6`, `3d002bca51069e01`, `f753697c1c03772b` and `bright_blur.hlsli` (`04ff0b4f`); `7ddd1b511732d145`, `11eeb27c2d15980d`, `d3e5b737ea7cc150` and
   `cluster_lights.hlsli` (`0ffc7737`); `51e19585b4753814`, `291822a279c07067` (`c2c7fc66`); `34d88edf583f3778` (`fa45b384`); `8cb27ccf2d50c606` (`d01013de`);
-  `be6ce5d849d51127` (`39028e69`), whose order of sums and products was put back to the title's here, and `922e1d0ee1e19a85` after it; `tiled_lighting.hlsli`,
+  `be6ce5d849d51127` (`39028e69`), whose order of sums and products was put back to the title's here, and `922e1d0ee1e19a85` after it; `people_layers.hlsli` and its five programs
+  (`9e318b27`, its `ped_layers.hlsli`), whose reads behind a branch were given their slopes here; `vehicle_paint.hlsli` and its two programs
+  (`2f2b1ff5`), with the same done to them; `c94c4c7b5775cc2b` (`77484eba`), put back to the title's order of sums here, and lit as the title's where nothing goes through; `tiled_lighting.hlsli`,
   `1cd9bc634417a981` and `a9a0b814cd938ec0` (`8307ddfb`), and `48e74d16cbfa45e3` and `1702071f810bed34` after them, whose panes of light with a front and an upward side that are not square to each other were made the title's;
   the later forms of `84cab312955c0693` and `93cbd0fbe56c13e3` (`98e82491`);
   `17e736204a05a105` (`9b730e56`, `36f9d011`), in which lanes without work of their own take on others', after EngineHook's
@@ -1519,7 +1521,7 @@ threads), `files.rs`, `files_card.rs` (what goes ahead, buffers given back, work
 - So are (`9c9d6fdf`) `rigid.hlsli`, `rigid_depth_one.hlsli`, `rigid_depth_many.hlsli` and the fifteen programs that include one of the two.
 - So are `55157e536826fe12`, `93b71ecaee341239` and `910b4be059bfb28f` (`44d64963`), for which `foliage_shadows.hlsli` takes a lamp too; `fd08d25a8c755b78` (`341218a1`); `3e6992c064c72c10`
   and, for NVIDIA's cards, `792314eae4f7da77` (`5690cba8`), written again with four vertices to a thread in `rigid_layers.hlsli`; `903776ba469c8bac` (`ba524e3b`), written again over
-  `foliage_mesh.hlsli`. Each says one count for a whole group here, and makes numbers of bytes as the pack does.
+  `foliage_mesh.hlsli`; `ca2eb17ebc82d5bf` (`258b9962`), laid out anew. Each says one count for a whole group here, and makes numbers of bytes as the pack does.
 
 Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 

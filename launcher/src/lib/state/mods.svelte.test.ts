@@ -34,6 +34,7 @@ function mod(id: string, over: Partial<ModStatus> = {}): ModStatus {
     changed: [],
     files: [],
     off: false,
+    parts: [],
     ...over,
   }
 }
@@ -44,6 +45,10 @@ const report = (mods: ModStatus[]): ModsReport => ({
   imported: [],
   others: [],
   profiles: { active: 'Default', saved: ['Photos'], pending: false },
+  history: { undo: null, versions: [], bytes: 0, most: 1 },
+  settings: [],
+  recovery: { failed: false, last: null, good: null },
+  order: { rows: [], first: [], hosted: [], own: false },
 })
 
 function setup(
@@ -84,6 +89,12 @@ function setup(
     Promise.resolve({ report: report([mod('ready', { state: 'installed', files: ['a.dll'], off: !on })]), kept: [] }),
   )
   const modProfile = vi.fn(over.modProfile ?? (() => Promise.resolve({ report: report([mod('ready')]), kept: [] })))
+  const answer = () => Promise.resolve({ report: report([mod('ready')]), kept: [] as string[] })
+  const [undoModChange, modVersionBack, clearModHistory] = [vi.fn(answer), vi.fn(answer), vi.fn(answer)]
+  const [modSettings, saveModSettings] = [vi.fn(() => Promise.resolve([])), vi.fn(answer)]
+  const changes = { added: [], replaced: ['a.dll'], kept: [], removed: [], digest: 'seen' }
+  const modChanges = vi.fn(() => Promise.resolve(changes))
+  const forgetModChanges = vi.fn(() => Promise.resolve())
   const notify = vi.fn()
   const config = testConfig()
   if (over.leonidaExe !== undefined) config.paths.leonidaExe = over.leonidaExe
@@ -98,6 +109,16 @@ function setup(
       checkModRelease,
       switchMods,
       modProfile,
+      modChanges,
+      forgetModChanges,
+      saveModOrder: vi.fn(answer),
+      backToGoodMods: vi.fn(answer),
+      modsFailureSeen: vi.fn(() => Promise.resolve()),
+      modSettings,
+      saveModSettings,
+      undoModChange,
+      modVersionBack,
+      clearModHistory,
     },
     events,
     config: () => config,
@@ -109,6 +130,8 @@ function setup(
     store,
     modsStatus,
     installMod,
+    modChanges,
+    forgetModChanges,
     removeMod,
     importMod,
     adoptMod,
@@ -150,7 +173,7 @@ describe('ModsStore', () => {
 
   test('an imported mod is removed by its id, as the others are; one put there by hand is handed over', async () => {
     const imported = { id: 'import-tool', name: 'Tool', version: '', from: 'Tool.zip', size: 1, files: ['Tool.dll'] }
-    const rest = { off: false, changed: [], needs: [], missingNeeds: [] }
+    const rest = { off: false, changed: [], needs: [], missingNeeds: [], parts: [] }
     const s = setup({
       modsStatus: () => Promise.resolve({ ...report([]), imported: [{ ...imported, ...rest }] }),
     })
@@ -168,6 +191,24 @@ describe('ModsStore', () => {
     await s.store.refresh()
     expect(s.modsStatus).not.toHaveBeenCalled()
     expect(s.store.blocked).toBe('no-exe')
+  })
+
+  test('over one that is there, nothing is installed before the player saw what changes and said yes', async () => {
+    const there = mod('ready', { state: 'update', installedVersion: 'v0' })
+    const s = setup({ modsStatus: () => Promise.resolve(report([there])) })
+    await s.store.refresh()
+    for (const yes of [false, true]) {
+      const done = s.store.install('ready')
+      await vi.waitFor(() => expect(s.store.preview?.changes.replaced).toEqual(['a.dll']))
+      expect(s.store.blocked).toBeNull()
+      expect(s.installMod).not.toHaveBeenCalled()
+      expect(await s.store.install('ready'), 'one question at a time').toBe(false)
+      s.store.answer(yes)
+      expect(await done).toBe(yes)
+      expect(s.store.preview).toBeNull()
+    }
+    expect(s.forgetModChanges).toHaveBeenCalledTimes(1)
+    expect(s.installMod).toHaveBeenCalledWith('C:/game/leonida.exe', 'ready', 'seen')
   })
 
   test('install downloads only on request, follows its own progress and takes the new state', async () => {
@@ -190,7 +231,8 @@ describe('ModsStore', () => {
     expect(s.store.progress).toEqual({ id: 'ready', bytes: 1, total: 2 })
     finish()
     await done
-    expect(s.installMod).toHaveBeenCalledWith('C:/game/leonida.exe', 'ready')
+    expect(s.installMod).toHaveBeenCalledWith('C:/game/leonida.exe', 'ready', null)
+    expect(s.modChanges, 'nothing is there that it would change').not.toHaveBeenCalled()
     expect(s.store.report?.mods[0]?.state).toBe('installed')
     expect(s.store.working).toBeNull()
     expect(s.store.progress).toBeNull()

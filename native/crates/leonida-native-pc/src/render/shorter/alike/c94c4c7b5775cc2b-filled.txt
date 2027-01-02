@@ -1,0 +1,116 @@
+# The same where the light reaches everything: what one costs that fills its volume.
+rounds 8
+again 8
+target 256 256
+front own
+rounded 0
+idle b129 s7 s19              # read for a wet surface, of which only a sign is used
+hand TEXCOORD1 f -1 1
+hand TEXCOORD1.3 f 0.5 1.5
+hand TEXCOORD2 u 0 63
+b128 f 0.1 0.9
+b128 @12 = 0.1 0.9 0.6 2.0
+b128 @18 f 0.2 1
+b128 @22 one 0.0 1.5
+b129 f 0 1
+b130 f -1 1
+b130 @55 = 0
+b131 u 0 3
+b131 @6 one 0 0 1 2
+b132 f 0 1
+b132 @124 = 0.2 0.1 0.3 0.2
+t128 f 0.1 0.9
+t128 @225 = 256 16
+t128 @397 = 0.05 0.9 0.5
+t129 u 0 3
+t129 @126 = 0x34003900
+t129 @139 = 3
+t130 f 0.1 0.9
+t130 @13 = 0.1 20.0
+t130 @17 = 256.0
+t131 f 0.5 2
+# The lights.
+size s0 1600
+s0 f -1 1
+s0 @0+23 f -2 2
+s0 @1+23 f -2 2
+s0 @2+23 f -2 2
+s0 @3+23 f 60 90
+s0 @7+23 bits 0 8 one 255 0 3 7
+s0 @7+23 bits 8 16 u 0 5
+s0 @11+23 f -3 -2
+s0 @12+23 f 0.5 2
+s0 @13+23 f 1 5
+s0 @14+23 f 0.5 4
+s0 @16+92 = 0.0 0.0 0.0
+s0 @19+23 f 30 40
+s0 @20+23 u 0 0xffffffff
+s0 @20+23 bits 24 8 one 0 0 0 1
+s0 @21+46 = 0 0
+s1 f 0 1
+s1 @2+4 one 200 201
+s1 @3+4 one 202 203
+size s2 16384
+s2 f -1 1
+whole s4 s5
+s4 u 0 255
+s4 @1+4 u 0 15
+size s5 256 16
+s5 u 0 0xffff
+s6 f 0 1
+s6 @3+4 one 0.083 0.087 0.114 0.0240 0.075 0.1064 0.0083 0.0005 0.16 0.114
+s9 f 0 1
+s11 f 0 1
+s11 @3+4 one 1.0 0.9 0.5 0.1
+s12 f 0.01 0.3
+s13 f 0 1
+s14 f 0 1
+s16 f 0 1
+s17 f 0 1
+s17 @2+4 one 0.0 0.3 0.8 1.0
+s17 @1+4 one 0.0 0.3 0.8 0.031 0.03
+s18 f 0 1
+size s20 32 32 8
+s20 f 0 1
+size s21 2048
+one s21
+exact s21
+s21 u 0 0xffffffff
+size s3 64 64
+s3 f 0 1
+size s7 256 256
+s7 f 0 1
+size s19 256 256
+s19 f 0 1
+size s8 64 64
+s8 f 0 1
+size s15 64 64
+s15 f 0 1
+size s10 64 64
+s10 f 0 1
+size s4 256 256
+size s6 256 256
+size s9 256 256
+size s11 256 256
+size s12 256 256
+size s13 256 256
+size s14 256 256
+size s16 256 256
+size s17 256 256
+size s18 256 256
+kind h200 2D
+size h200 64 64
+mips h200 7
+h200 f 0 1
+kind h201 2D
+size h201 64 64
+mips h201 7
+h201 f 0 1
+kind h202 2D
+size h202 64 64
+mips h202 7
+h202 f 0 1
+kind h203 2D
+size h203 64 64
+mips h203 7
+h203 f 0 1

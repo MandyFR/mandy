@@ -157,7 +157,7 @@
       aria-label={t(stores.report.news > 0 ? 'report.news' : 'setup.help.report')}
       onclick={() => void stores.report.show(null)}
     >
-      {t('top.bug')}{#if stores.report.news > 0}<span class="n" data-testid="report-news">
+      {t(stores.report.answered ? 'top.bug_news' : 'top.bug')}{#if stores.report.news > 0}<span class="n" data-testid="report-news">
           {stores.report.news}
         </span>{/if}
     </button>
