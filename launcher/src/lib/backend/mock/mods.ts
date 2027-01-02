@@ -277,10 +277,10 @@ export function catalogueMods(which: 'catalogue' | 'installed'): ModsReport {
           clashes: clashesOf(m.keys),
           latest: m.latest ?? null,
           tried: m.tried ?? null,
-          waits: (m.waits as ModWaits | undefined) ?? null,
+          // (No mod of the catalogue waits for now: its type knows no such field then.)
+          waits: (m as { waits?: ModWaits }).waits ?? null,
           needs: m.needs,
-          // Every one of them is brought by ViceHook.
-          needsMods: m.needs.length > 0 ? ['vicehook'] : [],
+          needsMods: m.needs.length === 0 ? [] : m.needs.some((file) => file.startsWith('vise/')) ? ['vise'] : ['vicehook'],
           size: m.assets.reduce((sum, asset) => sum + asset.size, 0),
           pending: m.assets.some((asset) => asset.sha256.length !== 64),
           ...there[m.id],
