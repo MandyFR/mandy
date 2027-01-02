@@ -2153,6 +2153,53 @@ measured yet.
   Ten seconds after the last touch the scene goes back to its place, its time of day and the title's camera (`scene: back to`), and goes on from there;
   a wait begins again.
 
+### A switch against itself in one run
+
+What a change is worth is often less than what one start of the game differs from the next. `LEONIDA_NATIVE_AB=<NAME>` turns a switch off and on within one
+run instead, every 12 frames, from when the world is drawn (`ab.rs`). Every 768 frames the log has what came of it so far; the last line counts:
+
+`LEONIDA_NATIVE_RENDER_RUNS_KEPT in turns: +0.084 ms a frame saved by it, give or take 0.061; 19.912 with it off (50.2 fps), 19.828 on (50.4); 40 times 8
+blocks of 12 frames, 3 long frames left out with it off and 2 on; the last: +0.11 -0.02 +0.19 +0.07 ...` (the numbers are made up)
+
+* **More than nought means on is faster.** The truth lies within "give or take" 95 times of 100. Where that is more than what was saved, nothing was found,
+  and that is all it says. The numbers at the end are those since the line before, for whoever wants only a part of the run.
+* **`,same` first.** `LEONIDA_NATIVE_AB=<NAME>,same` does all that and turns nothing. What it finds then is what the method makes up.
+* `<NAME>+<NAME>` turns several together; `LEONIDA_NATIVE_` in front of a name may be left out. `,block=<frames>` and `,skip=<frames>`: how long a block is,
+  and how many frames at its beginning do not count because their lists were recorded before the turn (12 and 4). What the variable of the switch itself says
+  counts until the turns begin, and while a menu stands before the world: nothing is turned or counted then.
+* It sees how far apart the engine's frames end, nothing else. A limit of the frame rate hides every gain; the card's time is only in it where the card is
+  what frames wait for, so try what the card does standing still at a high resolution. (`LEONIDA_NATIVE_RENDER_TIMES=1` has the card's own time.) A frame
+  that takes three times what is usual is left out, and counted for its side.
+
+Where this comes from it was tried on the frame times of 80 recorded flights with an RTX 4080 in which nothing was turned: "give or take" was 0.29 ms
+after 60 s through the city at 22.5 ms a frame, and 0.16 ms after 30 s of standing still at 18.2, and nought lay within it 95 and 97 times of 100. Four times as long
+halves it. It was not measured here yet.
+
+These can take turns; for any other name the log says after 2,000 frames that nobody asked, and nothing is turned:
+
+| Switch | What takes turns | Why it may |
+|---|---|---|
+| `LEONIDA_NATIVE_BARRIERS_SETTLE` | changes of a texture in front of one command are given to the card as one or step by step | both end in the same layouts |
+| `LEONIDA_NATIVE_DETILE_FAST` | whole tiles of textures that arrive are laid out past the caches or not | the same bytes; only while textures arrive |
+| `LEONIDA_NATIVE_JOB_SHORT_RAISED` | the rank of who records a short job | each job puts its own back |
+| `LEONIDA_NATIVE_LISTS_NEAR` | the lists vertex programs read come to the card first, or are read where they are | each draw has its own copy |
+| `LEONIDA_NATIVE_RAY_BUILDS_NAMED` | the waits around builds of ray structures name them as well | each wait is whole by itself |
+| `LEONIDA_NATIVE_RENDER_CONSTANTS_KEPT` | the address of a program's constants is known again or looked up | asked once for a list, which begins with nothing set |
+| `LEONIDA_NATIVE_RENDER_LOOK_ONCE` | a slot found right is not looked at again | without it the marks of the turn before are passed over |
+| `LEONIDA_NATIVE_RENDER_PLACES_KEPT` | addresses of memory are known again or looked up | once for a list; what is kept goes as memory does |
+| `LEONIDA_NATIVE_RENDER_RUNS_KEPT` | a run of views is known by its tables or gone through | once for a list; what is kept goes with its frame |
+| `LEONIDA_NATIVE_RENDER_SHORTCUTS` | formats and constants' marks by a table, or one by one | both say the same |
+| `LEONIDA_NATIVE_RENDER_VIEWS_APART` | a draw's own view is written where it is copied from at once, or when it is copied | once for a list; each view says which it is |
+| `LEONIDA_NATIVE_RENDER_VIEWS_ONCE` | a view another draw of the frame had is used again or made again | as the two above |
+| `LEONIDA_NATIVE_RENDER_WAITS_THERE` | a wait for what the card has done already is left out | each wait is decided by itself |
+| `LEONIDA_NATIVE_TABLES_STAY` | volumes of curves that would come out as they are, are not filled | who fills one has it opened first, so one filled meanwhile is filled again |
+| `LEONIDA_NATIVE_WRITTEN_PARTS` | of a buffer the written part is copied, or all of it | the card has the rest already |
+
+**To add one**, ask with `super::ab::ab_on!("LEONIDA_NATIVE_...")` where `stays_on` stood behind a `OnceLock` (it costs no more), and give it a row here and a
+name in `ab_tests.rs`. It may take turns if each use is decided by itself, both ways leave everything as either expects it, and the picture is the same. What is read
+once when something is made is none of these (a pipeline: the shorter programs), nor what has to agree in several places of a frame. The test
+`what_is_drawn_is_the_same_whatever_each_use_says` has all of them answer by chance at each use and runs the tests that draw.
+
 ## Switches
 
 | switch | |
@@ -2186,6 +2233,7 @@ measured yet.
 | `LEONIDA_NATIVE_FILES_AHEAD=0` | first views of textures and urgent reads do not go before finer levels and reads that may wait |
 | `LEONIDA_NATIVE_ROWS_GO=0` | buffers a rush of textures needed stay as long as any texture comes |
 | `LEONIDA_NATIVE_RENDER_HAND_ALL=1` | a depth texture is copied to its twins before every program that writes them, also before the two that write all of a plane (`layouts.rs`, `whole`) |
+| `LEONIDA_NATIVE_AB=<NAME>[+<NAME>][,same][,block=<frames>][,skip=<frames>]` | a switch is turned off and on every 12 frames of one run, and the log says what a frame gains ("A switch against itself in one run") |
 | `LEONIDA_NATIVE_BARRIERS_SETTLE=0` | several changes of a texture in front of one command are given to the card one by one |
 | `LEONIDA_NATIVE_SOONER_CURVES=0` | the engine's own function runs, as it did, not ours with the same outcome (`engine/sooner.rs`, `leonida-sooner`): how long the engine's curves (roads, paths) are and where on them something is or is nearest, worked out by eight pieces at once |
 | `LEONIDA_NATIVE_SOONER_HIDDEN=0` | the engine's own function runs, as it did, not ours with the same outcome (`engine/sooner.rs`, `leonida-sooner`): the triangles of what hides others are put in the tiles of the engine's small picture by eight at once (drawing them stays the engine's) |

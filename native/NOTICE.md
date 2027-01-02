@@ -2197,6 +2197,12 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
   the wheel then goes on as on ground that does not move. Theirs changes the title's code at that one caller; that the title's own question answers it for all who ask, and for a
   thread that has the lock already, is ours.
 
+`crates/leonida-native-pc/src/render/ab.rs`, `ab_tests.rs`
+
+- From recompdev's Tequila (`719cd815`, GPL-3.0-or-later), its `render/ab.rs`, which adapts EngineHook's `crates/enginehook-telemetry/src/ab.rs` (`dfd0ad8`, GPL-3.0-or-later): the
+  blocks, their order, the interval and the macro. The measurements on recorded flights in the document are theirs. That it rests while a menu is there, which switches take
+  turns, and the test in which each answers by chance are ours.
+
 - From recompdev's Tequila (`eb283cfa`, GPL-3.0-or-later), its `engine/job_room.rs`, which adapts Darner (`284e2daf`, trustno1-coder, GPL-3.0-or-later): the engine's pool of jobs
   was seen full at 448 places while much was loaded, and both it and the pool of what is waited for can have four times as many. Ours: the two are lines of the list of pools in
   `crowd_room.rs` (both engines), with their part of the heap and of the log's line.

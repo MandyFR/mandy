@@ -1351,6 +1351,11 @@ impl Views {
         }
     }
 
+    /// Whether what was found right is not looked at again ([`LOOK_ONCE`]).
+    fn looks_once(&self) -> bool {
+        if super::ab::runs() { super::ab::ab_on!("LEONIDA_NATIVE_RENDER_LOOK_ONCE", self.look_once) } else { self.look_once }
+    }
+
     /// The same, and if what the slot shows is the texture it keeps itself, that is noted beside the address ([`SEEN_KEPT`]). (What is beside a texture,
     /// its twins, comes and goes while the slot keeps the texture: that is looked at every time.)
     fn found_kept(&self, slot: u32, kept: &Map<u32, Keep>) -> bool {
@@ -1364,7 +1369,7 @@ impl Views {
         if stood == 0 || itself != stood & !SEEN_KEPT {
             return stood == 0 || self.keeps_shown(slot, kept);
         }
-        if self.look_once {
+        if self.looks_once() {
             // (Not if somebody has just written another view: that one is looked at in the next round.)
             let _ = stands.compare_exchange(stood, stood | SEEN_KEPT, Release, Relaxed);
         }
@@ -1374,10 +1379,12 @@ impl Views {
     /// Those of `slots` that show a texture they do not keep alive, by shards: each is locked once for all of its slots, not once for every slot.
     /// (Origin: `native/NOTICE.md`.)
     fn stale_of(&self, slots: std::ops::Range<u32>) -> Vec<u32> {
-        let mut stale = Vec::new();
+        let (mut stale, once) = (Vec::new(), self.looks_once());
+        // (Without a mark nothing else is asked. In a run that turns the switch there may be marks of the turn before.)
+        let looks = |stands: usize| if once { unsure(stands) } else { stands != 0 };
         for first in slots.start..slots.end.min(slots.start + SHARDS as u32) {
             let mut kept = None;
-            for slot in (first..slots.end).step_by(SHARDS).filter(|&slot| unsure(self.stands_in[slot as usize].load(Acquire))) {
+            for slot in (first..slots.end).step_by(SHARDS).filter(|&slot| looks(self.stands_in[slot as usize].load(Acquire))) {
                 let kept = kept.get_or_insert_with(|| self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner()));
                 if !self.found_kept(slot, kept) {
                     stale.push(slot);

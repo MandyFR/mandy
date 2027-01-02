@@ -731,8 +731,7 @@ fn names_builds() -> bool {
     if let Some(named) = TEST_NAMED.get() {
         return named;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| super::stays_on("LEONIDA_NATIVE_RAY_BUILDS_NAMED"))
+    super::ab::ab_on!("LEONIDA_NATIVE_RAY_BUILDS_NAMED")
 }
 
 #[cfg(test)]

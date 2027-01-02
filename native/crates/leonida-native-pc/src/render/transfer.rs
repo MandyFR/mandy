@@ -42,8 +42,7 @@ pub(crate) fn near() -> String {
 
 /// `LEONIDA_NATIVE_LISTS_NEAR=0`: all lists are read where they are.
 fn lists_go_near() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LEONIDA_NATIVE_LISTS_NEAR").map_or(true, |v| v.trim() != "0"))
+    super::super::ab::ab_on!("LEONIDA_NATIVE_LISTS_NEAR")
 }
 
 pub(crate) struct Uploads {

@@ -1080,7 +1080,8 @@ impl Signals {
     /// queue only if the fall is done by then: Direct3D answers a wait for good once the fence has said as much since it was handed in. Not mended.)
     fn is_there(&self, address: u64, value: u64) -> bool {
         // SAFETY: a plain query. (All ones: the device is gone.)
-        let there = self.skips
+        let skips = if super::ab::runs() { super::ab::ab_on!("LEONIDA_NATIVE_RENDER_WAITS_THERE") } else { self.skips };
+        let there = skips
             && lock(&self.all).get(&address).is_some_and(|s| s.followed && !s.fell && (value..u64::MAX).contains(&unsafe { s.fence.GetCompletedValue() }));
         if there {
             self.waits.fetch_add(1, Relaxed);

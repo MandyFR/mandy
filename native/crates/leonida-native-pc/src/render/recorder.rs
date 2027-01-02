@@ -25,6 +25,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
+use super::ab::ab_on;
 use super::ends::Ends;
 use super::engine::{self, Engine, Pipe, Roots, at, block};
 use super::fast::{Map, Rows};
@@ -823,8 +824,7 @@ const NEAR: usize = 32;
 
 impl Near {
     fn new() -> Near {
-        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| unless_off("LEONIDA_NATIVE_RENDER_PLACES_KEPT"));
-        Near { gone: 0, of: [(0, 0, 0); NEAR], on: *ON }
+        Near { gone: 0, of: [(0, 0, 0); NEAR], on: keeps_places() }
     }
 
     fn place(address: u64) -> usize {
@@ -1090,9 +1090,12 @@ fn counts_lists() -> bool {
 
 /// `LEONIDA_NATIVE_RENDER_CONSTANTS_KEPT=0`: the address of a program's constants is looked up for every draw, as before ([`Recorder::lasts`]).
 fn keeps_constants() -> bool {
-    const SWITCH: &str = "LEONIDA_NATIVE_RENDER_CONSTANTS_KEPT";
-    static KEPT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| unless_off(SWITCH));
-    *KEPT
+    ab_on!("LEONIDA_NATIVE_RENDER_CONSTANTS_KEPT", unless_off("LEONIDA_NATIVE_RENDER_CONSTANTS_KEPT"))
+}
+
+/// [`Near::on`].
+fn keeps_places() -> bool {
+    ab_on!("LEONIDA_NATIVE_RENDER_PLACES_KEPT", unless_off("LEONIDA_NATIVE_RENDER_PLACES_KEPT"))
 }
 
 /// Whether a view of `len` bytes that a dispatch reads has to be a view, and not a short address.
@@ -1109,13 +1112,19 @@ fn ends(len: u64) -> bool {
 }
 
 /// `LEONIDA_NATIVE_RENDER_VIEWS_APART=0`: a view made for one draw is written where runs are copied from at once, and not when it is copied.
-static APART: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| unless_off("LEONIDA_NATIVE_RENDER_VIEWS_APART"));
+fn views_apart() -> bool {
+    ab_on!("LEONIDA_NATIVE_RENDER_VIEWS_APART", unless_off("LEONIDA_NATIVE_RENDER_VIEWS_APART"))
+}
 
 /// `LEONIDA_NATIVE_RENDER_VIEWS_ONCE=0`: a view made for one draw is made for that one alone, though another of the frame had the same ([`Recorder::own`]).
-static ONCE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| unless_off("LEONIDA_NATIVE_RENDER_VIEWS_ONCE"));
+fn views_once() -> bool {
+    ab_on!("LEONIDA_NATIVE_RENDER_VIEWS_ONCE", unless_off("LEONIDA_NATIVE_RENDER_VIEWS_ONCE"))
+}
 
 /// `LEONIDA_NATIVE_RENDER_RUNS_KEPT=0`: the views of a run are gone through for every draw, whether its tables are the same or not ([`Recorder::known_run`]).
-static RUNS_KEPT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| unless_off("LEONIDA_NATIVE_RENDER_RUNS_KEPT"));
+fn keeps_runs() -> bool {
+    ab_on!("LEONIDA_NATIVE_RENDER_RUNS_KEPT", unless_off("LEONIDA_NATIVE_RENDER_RUNS_KEPT"))
+}
 
 /// `LEONIDA_NATIVE_RENDER_TABLES_AHEAD=0`: the objects a table names are not asked for before the first of them is looked at ([`Recorder::table`]).
 static TABLES_AHEAD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| unless_off("LEONIDA_NATIVE_RENDER_TABLES_AHEAD"));
@@ -1226,10 +1235,10 @@ impl Recorder {
             work_cut: work_cut(),
             counts_lists: counts_lists(),
             keeps_constants: keeps_constants(),
-            keeps_runs: *RUNS_KEPT,
+            keeps_runs: keeps_runs(),
             tables_ahead: *TABLES_AHEAD,
-            once: *ONCE,
-            apart: *APART,
+            once: views_once(),
+            apart: views_apart(),
         })
     }
 
@@ -1444,6 +1453,14 @@ impl Recorder {
             self.own_constants.clear();
             // (The cells that name some of these are of tables that are put together anew before anybody asks: see below.)
             self.decoded.clear();
+        }
+        if super::ab::runs() {
+            // (A list has one word for each: what was set in it is known by the way it was set.)
+            (self.keeps_constants, self.keeps_runs, self.once, self.apart) = (keeps_constants(), keeps_runs(), views_once(), views_apart());
+            self.near.on = keeps_places();
+            if !self.near.on {
+                self.near.of = [(0, 0, 0); NEAR];
+            }
         }
         self.forget_what_went();
         self.tables.iter_mut().flatten().for_each(|t| t.dirty = true);
@@ -2058,7 +2075,7 @@ impl Recorder {
     /// # Safety
     /// As [`Self::dispatch`], behind [`Self::arguments`].
     unsafe fn fills(&mut self, pipe: Pipe, groups: [u32; 3]) -> Option<(Arc<Tex>, Vec<u8>)> {
-        let of = self.program.as_ref()?.1.fills?;
+        let of = self.program.as_ref()?.1.fills.filter(|_| super::again::stay())?;
         let program = self.hashes()[0]?;
         // SAFETY: the caller's.
         unsafe {
