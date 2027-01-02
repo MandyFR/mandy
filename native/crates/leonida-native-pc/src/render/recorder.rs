@@ -231,6 +231,10 @@ pub(crate) trait Lists: Send + Sync {
     fn still(&self, f: &mut dyn FnMut()) -> Result<(), [usize; 2]>;
     /// Whether the card is through with every list that was begun before `when`, and none of those is still being recorded.
     fn through(&self, when: Instant) -> bool;
+    /// Runs `f` between two lists of every queue ([`super::submit::Submission::between`]). `false`: not now.
+    fn between(&self, _f: &mut dyn FnMut(&[(ID3D12Fence, u64)])) -> bool {
+        false
+    }
 }
 
 /// Everything recorders share.

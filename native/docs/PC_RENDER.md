@@ -279,7 +279,15 @@ six frames after the last one went (frames that count, see below). It is card me
 * **The holes in the heaps are not a matter of how granules are dealt.** Any granule fits any hole, so while buffers grow the holes are used up: in a run of five minutes 27 to 43 MiB
   were left when the buffers had most (2,029 of 2,056), and 330 to 490 when many had just gone (1,580 of 2,072), ten seconds later. In a simulation with that frame's buffers and as many holes,
   the fullest heap first gave 13 MiB back of 274 on average, whole heaps for large buffers 4, heaps of 2 MiB 39, and none of them anything at the peak, which is when the card is over its budget.
-  Only moving what is left would give the rest back.
+  Only moving what is left gives the rest back:
+* **Buffers close up on a card with little memory** (`space/close_up.rs`), by themselves with at most 10 GiB, and while the card's memory is short. What is left in the emptiest heaps moves into
+  the holes of the fullest, and the empty ones go; 64 MiB of holes stay for the next buffers. An address stays what it is, for what changes is the tile behind it. Only what the processor alone writes
+  moves: every view for shaders to write, copy of a list's and answer to a query is noted by its 64 KiB (`Space::card_writes`), and a heap with such a one in it stays, until its buffer went. The
+  bytes are copied first, by a queue of its own; a granule that was written or let go of meanwhile stays out of it. The place changes between two lists on every queue
+  (`Submission::between`): the queue that maps waits for all that the card was given before, graphics and compute, and what it is given later waits for the mapping. The old memory goes
+  when that is done and six frames are over. Eight MiB a turn, four turns a second. Two players' logs had 199 and 308 MiB free in such heaps (cards of 8 and 10 GB, both over their
+  budget), and the 4070 Laptop here 371 of 2076: less the 64, that is the most it can give. What it gives in the game is not measured yet, nor how many heaps something the card writes holds back: the
+  end of the log's `space:` line counts both. `LEONIDA_NATIVE_RENDER_CLOSE_UP=0`: they stay; `1`: with any card, and under Wine too.
 * **A frame counts only when the card is through with the older ones** (`ends.rs`). What lists used goes to others six frames after nobody wants it any
   more: granules, textures, views and their places, structures for rays, memory for the processor's copies. That is long enough while the engine waits
   for the card, which it lets fall two frames behind. But a loading screen goes by at four milliseconds a frame while another thread still fills a
@@ -2030,6 +2038,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_SOONER_BALLS=0` | the engine's own function runs, as it did, not ours with the same outcome (`engine/sooner.rs`, `leonida-sooner`): which of many balls a place is in |
 | `LEONIDA_NATIVE_SOONER_KEYS=0` | the engine's own function runs, as it did, not ours with the same outcome (`engine/sooner.rs`, `leonida-sooner`): the values that change with time (movements) are added up from their packed keys once at the end, not step by step |
 | `LEONIDA_NATIVE_SOONER_STAGES=0` | the engine's own functions run, as they did, not ours with the same outcome (`engine/sooner.rs`, `leonida-sooner`): what waited for a piece of work is let go with its nodes given back to their pool together, not one by one |
+| `LEONIDA_NATIVE_RENDER_CLOSE_UP=0` | what is left in heaps of buffers that are nearly empty stays there, as before, and with it those heaps; `1`: it moves with any card that is short of memory, not only with one of at most 10 GiB (`space/close_up.rs`) |
 | `LEONIDA_NATIVE_SOONER_MARKS=0` | the engine's own functions run, as they did, not ours with the same outcome (`engine/sooner.rs`, `leonida-sooner`): the marks of what is streamed and used are looked at before they are written, so that threads do not take the same memory from each other when nothing changes |
 | `LEONIDA_NATIVE_REFLEX_WITHIN=0` | the driver's Reflex sleep weighs the overlap from frame to frame alone, as before, not that of a frame's own submissions (`render/reflex.rs`) |
 | `LEONIDA_NATIVE_LOADS_SOONER=0` | the load waits for the loading screen's next picture again, as the engine has it (`leonida-sooner`, `loads.rs`) |

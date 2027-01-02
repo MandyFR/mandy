@@ -999,6 +999,9 @@ impl Views {
             return false;
         }
         let count = u64::from(v.count).min(room / element) as u32;
+        if v.unordered {
+            self.space.card_writes(v.address, u64::from(count) * element);
+        }
         self.put(slot, to, |here| {
             // SAFETY: a view inside a live window, in our own heap.
             unsafe {

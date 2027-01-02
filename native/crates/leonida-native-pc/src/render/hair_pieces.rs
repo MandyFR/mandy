@@ -115,6 +115,8 @@ impl Hair {
     fn hold(&mut self, space: &Space, pieces: u64) -> Result<(), String> {
         for (from, n) in runs(pieces & !self.held) {
             let (at, bytes) = (self.address + from * PIECE, (n * PIECE).min(self.len - from * PIECE));
+            // (Programs fill it: it stays where it lies.)
+            space.card_writes(at, bytes);
             space.hold(at, bytes)?;
             self.holds.push((at, bytes));
             self.held |= (u64::MAX >> (64 - n)) << from;

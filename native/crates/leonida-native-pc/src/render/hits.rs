@@ -436,6 +436,7 @@ impl Recorder {
                 r.why("calls made of what rays hit, and what was hit is not known");
                 Hit::default()
             });
+            r.space.card_writes(at, bytes);
             self.due.push(Due { calls: (va, at, count as u32), hit, note: works.place() });
         }
         let due = self.due[first..].to_vec();
