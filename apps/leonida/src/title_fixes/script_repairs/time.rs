@@ -110,6 +110,15 @@ const NUMBERS: &[Number] = &[
     Number(38, 0x7b, Share, 0.25),
     Number(39, 0xe6, Step, 0.05),
     Number(40, 0x4d, Power, 1.1),
+    Number(44, 0xd9, Step, 0.15),
+    Number(45, 0x44, Step, 0.25),
+    Number(46, 0xa3, Step, 0.01),
+    Number(47, 0x0e, Share, 0.0005),
+    Number(48, 0x75, Share, 0.01),
+    Number(49, 0xd0, Step, 0.015),
+    Number(50, 0x3f, Step, 0.08),
+    Number(51, 0x9a, Step, 0.75),
+    Number(52, 0x01, Step, 5.0),
 ];
 
 /// The time of a frame on the console.
@@ -410,6 +419,17 @@ mod tests {
             assert!((sum - 0.9).abs() < 1e-4, "{rate}: {sum}");
             assert!((left / 0.875f64.powi(30) - 1.0).abs() < 1e-3, "{rate}: {left}");
             assert!((speed / 0.8f64.powi(30) - 1.0).abs() < 1e-3, "{rate}: {speed}");
+        }
+    }
+
+    #[test]
+    fn a_step_of_the_later_slots_is_halved_at_twice_the_rate() {
+        let clock = after(60.0, 10);
+        for (slot, own) in [(44, 0.15f32), (45, 0.25), (46, 0.01), (49, 0.015), (50, 0.08), (51, 0.75), (52, 5.0)] {
+            let Number(_, _, rule, number) = NUMBERS.iter().find(|number| number.0 == slot).expect("a slot");
+            assert_eq!((*rule, *number), (Step, own), "slot {slot}");
+            let now = f32::from_bits(rule.now(*number, 0, &clock));
+            assert!((now / (own / 2.0) - 1.0).abs() < 1e-4, "slot {slot}: {now}");
         }
     }
 

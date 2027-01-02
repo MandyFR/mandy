@@ -55,6 +55,21 @@ impl Piece {
             let _ = unsafe { heap.SetName(&windows::core::HSTRING::from(format!("title memory piece {:#x}..{:#x} (shown)", self.from, self.to))) };
         }
     }
+
+    /// Its bytes, if it was opened for the card and put away, and the card was not shown it since.
+    fn away(&self) -> u64 {
+        let away = self.heap.is_some() && !self.stayed && !self.shown.load(Relaxed);
+        if away { (self.to - self.from) as u64 } else { 0 }
+    }
+}
+
+/// The bytes that are put away now, for the log. DXGI does not count them, Task Manager's counter may for a while, and they never were on the card.
+pub(crate) fn put_away() -> u64 {
+    away_of(PIECES.read().unwrap_or_else(PoisonError::into_inner).values())
+}
+
+fn away_of<'a>(pieces: impl Iterator<Item = &'a Piece>) -> u64 {
+    pieces.map(Piece::away).sum()
 }
 
 /// By where they begin.
@@ -337,6 +352,24 @@ mod tests {
         assert_eq!((budget_for(0x1002, None), budget_for(0x10de, None)), (3 << 30, 0));
         assert_eq!((budget_for(0x1002, Some("0")), budget_for(0x10de, Some("512")), budget_for(0, Some("1"))), (0, 512 << 20, u64::MAX));
         assert_eq!(budget_for(0x1002, Some("x")), 3 << 30);
+    }
+
+    #[test]
+    fn a_piece_is_away_from_when_it_is_new_until_the_card_is_shown_it() {
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        let card: ID3D12Device13 = gpu.device.cast().expect("a device that opens memory in place");
+        let bytes = 2 * PAGE;
+        let [new, kept, seen] = [0, u64::MAX, 0].map(|budget| {
+            let from = range(bytes, 0, false).filter(|&at| commit(at, bytes)).expect("memory");
+            let (heap, card, stayed) = opened(&card, from, bytes, budget).expect("opened");
+            Piece { from, to: from + bytes, heap: Some(heap), shown: Default::default(), card, stayed }
+        });
+        assert_eq!((new.away(), kept.away()), (bytes as u64, 0), "one that stays in reach was never put away");
+        // (The card knows nothing of one that was new before there was a card.)
+        assert_eq!(Piece { heap: None, ..new.clone() }.away(), 0);
+        seen.shown();
+        assert_eq!(seen.away(), 0);
+        assert_eq!(away_of([&new, &kept, &seen].into_iter()), bytes as u64, "of the three one is away");
     }
 
     #[test]

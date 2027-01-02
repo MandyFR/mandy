@@ -158,13 +158,17 @@ fn began_on(named: impl FnOnce() -> Option<String>, elsewhere: Option<On>) -> On
 impl Breaks {
     /// The engine begins again on the output Windows names, `output` its id; whether what it has breaks off all the time.
     fn again(&mut self, now: Instant, output: Option<&str>) -> bool {
+        let same = self.output.same(&On { id: output.map(str::to_owned), elsewhere: false });
         match self.began.take() {
-            Some(began) if now.duration_since(began) < HELD => self.in_a_row += 1,
-            Some(_) => self.in_a_row = 0,
+            Some(began) if now.duration_since(began) >= HELD => self.in_a_row = 0,
+            // (After moments and with another one named, that is why the engine begins again: what played did not break off. One found
+            // [`elsewhere`] is never the one named.)
+            Some(_) if same || self.output.elsewhere => self.in_a_row += 1,
+            Some(_) => {}
             // (It could not begin meanwhile: that is another matter, [`FAILED`].)
             None => {}
         }
-        self.in_a_row >= OFTEN && self.output.same(&On { id: output.map(str::to_owned), elsewhere: false })
+        self.in_a_row >= OFTEN && same
     }
 
     fn began(&mut self, now: Instant, output: On) {
@@ -626,6 +630,31 @@ mod tests {
         // A breaks off a fourth time, and Windows names B: B does not inherit A's count.
         assert!(!step("B", 2, true));
         assert_eq!([step("B", 2, true), step("B", 2, true), step("B", 2, true), step("B", 2, true)], [false, false, false, true]);
+    }
+
+    #[test]
+    fn a_change_to_an_output_that_does_not_begin_is_no_break_of_the_old_one() {
+        let (mut breaks, mut at) = (Breaks::default(), Instant::now());
+        breaks.began(at, named(Some("A")));
+        for _ in 0..3 {
+            at += Duration::from_secs(2);
+            assert!(!breaks.again(at, Some("A")));
+            breaks.began(at, named(Some("A")));
+        }
+        // Windows names B, which does not begin, and then A again.
+        at += Duration::from_secs(2);
+        assert!(!breaks.again(at, Some("B")));
+        at += Duration::from_secs(2);
+        assert!(!breaks.again(at, Some("A")), "A broke off three times, not four");
+        breaks.began(at, named(Some("A")));
+        // It holds for a minute before B is named: the three are forgotten, though B does not begin.
+        at += Duration::from_secs(60);
+        assert!(!breaks.again(at, Some("B")));
+        at += Duration::from_secs(2);
+        assert!(!breaks.again(at, Some("A")));
+        breaks.began(at, named(Some("A")));
+        at += Duration::from_secs(2);
+        assert!(!breaks.again(at, Some("A")), "one break since A held");
     }
 
     #[test]

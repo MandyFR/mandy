@@ -106,6 +106,7 @@ fn an_old_picture_sleeps_beside_the_card_and_comes_back_whole() {
     assert!(read(&gpu, &beside) == texels, "whoever reads it finds the same");
     assert_eq!(books.of(crate::render::ours::Kind::Asleep), [1, t.bytes, 0], "the log's line of what lies beside the card has it");
     (0..8).for_each(|_| textures.frame());
+    assert_eq!(crate::render::limit::asleep(), t.bytes, "nobody else has less room for it");
     let drawn = || books.of(crate::render::ours::Kind::Drawn)[1];
     assert_eq!(drawn(), textures.bytes_there(), "the line of what is on the card is without it");
     let [after, _] = on_the_card(&gpu);
@@ -119,6 +120,8 @@ fn an_old_picture_sleeps_beside_the_card_and_comes_back_whole() {
     assert_eq!(v.shown(300), name(t.id));
     assert!(read(&gpu, &back) == texels, "nothing of it is lost");
     assert!(textures.line().contains(" left a full card, 1 came back"));
+    textures.frame();
+    assert_eq!(crate::render::limit::asleep(), 0);
 
     // Somebody had it in hand and wrote it while it went: it is the object's again.
     goes_to_sleep(&gpu, &textures, object, &t);

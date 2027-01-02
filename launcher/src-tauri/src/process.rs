@@ -234,8 +234,17 @@ pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
+/// A single-quoted PowerShell text. U+2018 to U+201B end it as the apostrophe does: each is doubled like it.
 fn ps_single_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
+    let mut quoted = String::from('\'');
+    for c in text.chars() {
+        if matches!(c, '\'' | '\u{2018}'..='\u{201B}') {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    quoted.push('\'');
+    quoted
 }
 
 /// leonida.exe's command for NVIDIA's shader heap (Mandy's `nv-profile`): `--check` answers 0 when the heap is
@@ -1449,6 +1458,9 @@ fn read_lines(stream: impl Read, source: &'static str, output: mpsc::Sender<Line
                     .trim_end_matches(['\n', '\r'])
                     .to_owned();
                 if output.send(Line { source, text }).is_err() {
+                    // The run is over, but a game restarted from inside it writes into the same pipes: closed, its next
+                    // `println!` would end it. Read to the end, nothing kept.
+                    let _ = std::io::copy(&mut reader, &mut std::io::sink());
                     break;
                 }
             }
@@ -2923,6 +2935,14 @@ fn open_launcher_log(logs: &Path) -> std::io::Result<File> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_quote_powershell_reads_as_one_is_doubled() {
+        assert_eq!(
+            ps_single_quote("a'\u{2018}\u{2019}\u{201A}\u{201B}b"),
+            "'a''\u{2018}\u{2018}\u{2019}\u{2019}\u{201A}\u{201A}\u{201B}\u{201B}b'"
+        );
+    }
+
     /// DittoSR is where the game looks for it: the folder typed in the advanced options, else the PC's variable, else
     /// `dittosr\` beside leonida.exe; an empty name counts as none.
     #[test]
@@ -4019,6 +4039,16 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             let (_, taken) = played(Kind::Play, &[nothing]);
             assert!(taken.played_secs(end).is_some_and(|secs| secs >= 590), "{nothing}");
         }
+    }
+
+    /// A game restarted from inside the game inherits the pipes: they are read on once the run no longer listens.
+    #[test]
+    fn output_nobody_takes_any_more_is_still_read_to_its_end() {
+        let (send, receive) = mpsc::channel();
+        drop(receive);
+        let mut pipe = std::io::Cursor::new(b"a line of the game\n".repeat(10_000));
+        read_lines(&mut pipe, "stdout", send);
+        assert_eq!(pipe.position(), pipe.get_ref().len() as u64);
     }
 
     /// The lines of a first start whose precompile made part of its list, then ended on `note`.
