@@ -1626,8 +1626,14 @@ fn whoever_waits_lends_his_rank_to_those_who_bring() {
             }
         });
         until(&spins);
-        let waits = s.spawn(|| b.port.wait(Duration::from_secs(2), &For::Slot(7, None), shown));
-        std::thread::sleep(Duration::from_millis(30));
+        // (So long that a full PC does not end it before the texture is there. Without a rank lent it comes too, in the end, and `brought` says so.)
+        let waits = s.spawn(|| b.port.wait(Duration::from_secs(20), &For::Slot(7, None), shown));
+        // (Once he waits he has lent his rank. On a full PC a thread may begin later than any time that is thought of for it.)
+        let since = Instant::now();
+        while !b.port.somebody_waits() {
+            assert!(since.elapsed() < Duration::from_secs(20), "nobody waits");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let began = Instant::now();
         b.read(handle, 0, &file.tiled, true);
         b.port.issued(handle);
