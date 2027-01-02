@@ -1893,8 +1893,9 @@ was another; who else came in between is not named, nor what kept any of them so
 says who is behind both. Whoever only tries for them, as a wait for a texture does (`Files::wait`), never makes such a line, however long he goes without.
 
 If next to nothing is there, the engine itself was slow. `LEONIDA_NATIVE_RENDER_LOOKS=1` shows with what (`render/looks.rs`): a thread waits for the next picture,
-and when that is late it looks at the stacks of all threads, every eight milliseconds until the picture is there. Each is stopped for some microseconds
-then; in usual frames nobody is, but for one look every three seconds to compare with. The log has the stacks by numbers.
+and when that is late it looks at the stacks of all threads, every eight milliseconds until the picture is there. Each is stopped then while its registers
+and its stack are copied, up to 512 KiB, and goes on before the copy is followed. In usual frames nobody is, but for one look every three seconds to compare
+with. The log has the stacks by numbers.
 
 With the same switch the calls into the driver are timed (`slow::begins`): one that takes a millisecond or more has a line of its own, with the programs,
 how long ago their state was made and how often a list had it set. (The first dispatch or draw with a program costs no more than the others, a microsecond,
