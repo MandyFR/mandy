@@ -1578,7 +1578,7 @@ pub const SETTINGS: &[Setting] = &[
             c("14/15", 9.0),
             c("29/30", 10.0),
         ],
-        when: When::Start("the title's upscaler is set up once, at start"),
+        when: When::Reset,
         env: None,
     },
     Setting {

@@ -85,9 +85,9 @@ impl Opt {
         self.first.filter(|_| self.waits()).unwrap_or(chosen)
     }
 
-    /// Whether a choice waits for the next start. (The title's own scale does not, whatever its row says: [`crate::scale`] has the title take it while it runs.)
+    /// Whether a choice waits for the next start.
     fn waits(&self) -> bool {
-        matches!(self.def.when, When::Start(_)) && self.def.key != "scaling_mode"
+        matches!(self.def.when, When::Start(_))
     }
 
     /// A value as the file would have it.
@@ -994,8 +994,8 @@ unsafe fn otherwise(s: &State, block: Block) -> String {
     let upscaled = upscaled(&s.opts);
     let scale = s.opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::value);
     let mut found = Vec::new();
-    // (The size of the picture is ours to settle, and what the engine has not heard of yet is no difference. Its own scale it hears of elsewhere: [`crate::scale`].)
-    for o in s.opts.iter().filter(|o| !o.def.at_launch() && o.def.key != "scaling_mode" && !s.changed.contains(&o.def.key)) {
+    // (The size of the picture is ours to settle, and what the engine has not heard of yet is no difference.)
+    for o in s.opts.iter().filter(|o| !o.def.at_launch() && !s.changed.contains(&o.def.key)) {
         // SAFETY: by contract; the places of the fields are the table's.
         let (Some(own), Some(is)) = (o.own, unsafe { block.has(o.def.target) }) else { continue };
         let of_upscaler = || by_upscaler(o.def.key, own, ours_upscales, s.output);
@@ -1712,13 +1712,14 @@ mod tests {
                 s.opts.iter_mut().filter(|o| waits(o)).for_each(another);
                 another(opt(&mut s.opts, "shadow_soft_shadows"));
                 let soft = opt(&mut s.opts, "shadow_soft_shadows").value();
-                // (The title takes its own scale while it runs, and its field follows.)
+                // (The title takes its own scale while it runs, by the same reset.)
                 another(opt(&mut s.opts, "scaling_mode"));
                 let scale = opt(&mut s.opts, "scaling_mode").value();
-                s.changed.push("shadow_soft_shadows");
+                s.changed.extend(["shadow_soft_shadows", "scaling_mode"]);
                 // (Nobody else's doing, before the engine has it and after.)
                 assert_eq!(super::otherwise(&s, b), "");
-                assert!(changing(&mut s, b).starts_with("shadow_soft_shadows = "));
+                let said = changing(&mut s, b);
+                assert!(said.contains("shadow_soft_shadows = ") && said.contains("scaling_mode = ") && said.matches(" = ").count() == 2, "{said}");
                 assert_eq!(applying(&mut s, b), None);
                 for &(key, was) in &began {
                     assert_eq!(b.has(setting(key).target), was, "{key} came into the run, chosen at the start: {chosen}");
