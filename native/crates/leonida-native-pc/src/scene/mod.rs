@@ -279,6 +279,10 @@ fn step(words: &[&str]) -> Result<Step, String> {
             Ok(Step::Key(vk, times))
         }
         "set" => match rest {
+            // (Nobody would go by it in this run, and a picture after it would show something else than it says.)
+            [key, _, ..] if crate::settings::waits_for_a_start(key) => {
+                Err(format!("{key} only counts from the next start on: it goes into settings.ini before this one"))
+            }
             // (Some values are of several words: "2 levels down".)
             [key, value @ ..] if !value.is_empty() => Ok(Step::Set((*key).into(), value.join(" "))),
             _ => Err("`set` takes KEY VALUE, as in settings.ini".into()),
@@ -1102,6 +1106,8 @@ mod tests {
             ("key up 0", 1),
             ("key up 2 3", 1),
             ("set taa", 1),
+            ("set taa on\nset rr_raw on", 2),
+            ("set rt_local_shadows high", 1),
         ];
         for (text, line) in refused {
             let why = parse(text).expect_err(text);
