@@ -1037,7 +1037,7 @@ impl Rays {
             fading: Mutex::default(),
             dealt: Mutex::default(),
             among: super::stays_on("LEONIDA_NATIVE_RAYS_AMONG"),
-            gauge: gauge::is_for(of_nvidia(device), crate::panels::on_wine(), super::stays_on("LEONIDA_NATIVE_RAYS_GAUGE")).then(|| gauge::Gauge::new(device).ok()).flatten(),
+            gauge: gauge::is_for(of_nvidia(device), crate::panels::on_wine(), std::env::var("LEONIDA_NATIVE_RAYS_GAUGE").is_ok_and(|v| v.trim() == "1")).then(|| gauge::Gauge::new(device).ok()).flatten(),
             signature,
             programs,
             frame: AtomicU64::new(0),

@@ -1,4 +1,5 @@
-//! How small the structures of the game's files could be (`LEONIDA_NATIVE_RAYS_GAUGE`).
+//! How small the structures of the game's files could be (`LEONIDA_NATIVE_RAYS_GAUGE=1`): for who measures, as the structures that are asked about
+//! are built with another flag, which can make them another size.
 //!
 //! They are built at their full size and stay so: the engine asks for a smaller copy of what it makes itself alone. What such copies would save differs from card to
 //! card and from place to place, and only the card knows it. So one structure of a file in [`EVERY`], up to [`MOST`] of them, is built as one that could
