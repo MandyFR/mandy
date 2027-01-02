@@ -267,6 +267,8 @@ pub(crate) struct Renderer {
     nothing: Mapped,
     /// What takes a mesh pipeline's place in a list ([`mesh_rest`]); none where mesh pipelines may stay.
     mesh_rest: Option<ID3D12PipelineState>,
+    /// A mesh pipeline is set behind the barriers of its draw all the same, and stays there ([`mesh_rest`]).
+    mesh_behind: bool,
     pub(crate) kept: Kept,
     pub(crate) rays: Rays,
     pub(super) hits: super::hits::Hits,
@@ -445,6 +447,7 @@ impl Renderer {
             pieces: Blocks::new((views.tables.bytes - WORDS) / PIECE),
             nothing: nothing(device)?,
             mesh_rest: mesh_rest::pipeline(device),
+            mesh_behind: mesh_rest::behind(),
             kept: Kept::new(space.clone()),
             rays: Rays::new(device, space.mapper())?,
             hits: super::hits::Hits::new(device),

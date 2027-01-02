@@ -1,20 +1,75 @@
-//! No mesh pipeline stays in place behind its draws, on Intel's cards under Windows (`LEONIDA_MESH_REST`, the classic renderer's switch).
+//! Where a mesh pipeline stands to the barriers around its draws (`LEONIDA_MESH_REST`, the classic renderer's switch).
 //!
-//! An Arc B580 stopped (`DXGI_ERROR_DEVICE_HUNG`) where a mesh pipeline was still in place while copies, clears, dispatches, barriers or the end of
+//! **On Intel's cards under Windows** none stays in place behind its draws. An Arc B580 stopped (`DXGI_ERROR_DEVICE_HUNG`) where a mesh pipeline was still in place while copies, clears, dispatches, barriers or the end of
 //! the list were recorded behind it. So a plain pipeline, a vertex program of ours that nothing is ever drawn with, takes its place before any of
 //! those, and the mesh pipeline comes back before its next draw. Mesh draws in a row with nothing between them keep theirs. The picture is the same:
-//! what is in place between two pieces of work draws nothing. With other makers' cards there is no plain pipeline, and every list is as it was.
+//! what is in place between two pieces of work draws nothing. With other makers' cards there is no plain pipeline.
+//!
+//! **On RX 7000 cards under Windows** ([`Radeon::Rdna3`]: what is built like them, as with the pack's programs) a mesh pipeline is put in place behind the
+//! barriers in front of its draw, and stays there. That is the order the classic renderer has on every card but Intel's. Without it the pipeline stands in
+//! front of them, and where a list begins those are a wait for everything and the change of the layouts of the draw's own targets. Of the lost RX 7600s
+//! whose logs name their list five of six were at one with the same mesh draw, and it was the first work of that list in four; in the classic renderer it
+//! was one of 18, though the programs of both do the same. The cause is not shown: no such card was at hand. It is no call more than before. (With the plain
+//! pipeline as well a frame would have half as many pipeline sets again, by 17 recorded ones.)
+//!
+//! What that does not change: targets are set in front of these barriers, as before, and a mesh pipeline still stands while the barriers behind its draw
+//! are recorded, those in front of a next draw with the same pipeline among them, as in the classic renderer. On every other card each list is as it was.
+use super::super::card::Radeon;
 use super::super::desc::Stage;
 use super::*;
 
-fn on() -> bool {
+/// Where a mesh pipeline stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Order {
+    /// It is set with the arguments of its draw, in front of the barriers, and stays.
+    Before,
+    /// It is set behind the barriers, and stays.
+    Behind,
+    /// It is set behind them, and the plain one takes its place before anything else is recorded.
+    Alone,
+}
+
+/// What the switch says (`asked`: `0` or `off`, `1` or `on`), else what goes for the renderer's card.
+fn order_for(asked: Option<&str>, wine: bool) -> Order {
+    if card::for_intel(asked, Intel::any) {
+        Order::Alone
+    } else if !matches!(asked.map(str::trim), Some("0" | "off")) && card::radeon() == Some(Radeon::Rdna3) && !wine {
+        Order::Behind
+    } else {
+        Order::Before
+    }
+}
+
+fn asked() -> Option<&'static str> {
     static ASKED: OnceLock<Option<String>> = OnceLock::new();
-    card::for_intel(ASKED.get_or_init(|| std::env::var("LEONIDA_MESH_REST").ok()).as_deref(), Intel::any)
+    ASKED.get_or_init(|| std::env::var("LEONIDA_MESH_REST").ok()).as_deref()
+}
+
+/// What the log says of it at the start, where it is not what every card had before or would be another by itself. (Of [`Order::Alone`]: [`pipeline`].)
+fn line(order: Order, by_itself: Order) -> Option<&'static str> {
+    match (order, by_itself) {
+        (Order::Behind, _) => Some(
+            "PC renderer: on a card like the RX 7000 a mesh pipeline is set behind the barriers in front of its draw, as in the usual engine. RX 7600s lost here had one \
+             mesh draw among the pieces in doubt far more often than there; the cause is not shown (LEONIDA_MESH_REST=0: in front of them)",
+        ),
+        (Order::Before, Order::Behind) => Some("PC renderer: mesh pipelines are set in front of the barriers of their draws (LEONIDA_MESH_REST=0), by itself behind them on this card"),
+        _ => None,
+    }
+}
+
+/// Whether a mesh pipeline is set behind the barriers of its draw and stays there.
+pub(super) fn behind() -> bool {
+    let wine = crate::panels::on_wine();
+    let order = order_for(asked(), wine);
+    if let Some(line) = line(order, order_for(None, wine)) {
+        tracing::info!("{line}");
+    }
+    order == Order::Behind
 }
 
 /// The plain pipeline; `None` where mesh pipelines may stay, or if it cannot be made (the log says so).
 pub(super) fn pipeline(device: &ID3D12Device) -> Option<ID3D12PipelineState> {
-    if !on() {
+    if order_for(asked(), crate::panels::on_wine()) != Order::Alone {
         return None;
     }
     match super::super::screen::draws_nothing(device) {
@@ -51,7 +106,7 @@ impl Recorder {
     /// Whether the pipeline of a draw is put in place behind its barriers ([`Self::emit_for_draw`]), and not with its arguments.
     #[inline]
     pub(super) fn sets_later(&self, made: &Made) -> bool {
-        self.r.mesh_rest.is_some() && made.plan.stages.first().is_some_and(|s| s.stage == Stage::Mesh)
+        (self.r.mesh_behind || self.r.mesh_rest.is_some()) && made.plan.stages.first().is_some_and(|s| s.stage == Stage::Mesh)
     }
 
     /// Whether something comes in front of the next draw behind which no mesh pipeline may stand: barriers, or the card's note of what it is
@@ -61,7 +116,7 @@ impl Recorder {
         self.mesh && (self.tracker.waits() || self.open.as_ref().is_some_and(stood::is_due))
     }
 
-    /// Puts the barriers in front of a draw into the list, and then a mesh pipeline in place that must not stand in front of them.
+    /// Puts the barriers in front of a draw into the list, and then a mesh pipeline in place that is not to stand in front of them.
     #[inline]
     pub(super) fn emit_for_draw(&mut self, list: &ID3D12GraphicsCommandList7, made: &Made) {
         if self.rests_for_draw() {
@@ -72,7 +127,8 @@ impl Recorder {
             && let Some(state) = made.state()
             && self.state != state.as_raw() as usize
         {
-            (self.state, self.mesh) = (state.as_raw() as usize, true);
+            // (Without a plain one it may stay.)
+            (self.state, self.mesh) = (state.as_raw() as usize, self.r.mesh_rest.is_some());
             self.units += mesh_length() - mesh_again();
             made.set(list);
             self.told.forget();
@@ -96,6 +152,37 @@ mod tests {
     const COLOUR: &str = "cbuffer C : register(b5) { float4 c; }; float4 main() : SV_Target { return c; }";
     const COMPUTE: &str = "RWByteAddressBuffer o : register(u0); cbuffer W : register(b0) { uint4 w; };
         [RootSignature(\"RootConstants(num32BitConstants=4, b0), UAV(u0)\")] [numthreads(1, 1, 1)] void main() { o.Store(w.x, w.y); }";
+
+    /// By itself a mesh pipeline goes behind the barriers of its draw on an RX 7000 with AMD's own driver, and leaves the list as well on Intel's cards. What
+    /// the switch says goes for every card.
+    #[test]
+    fn where_a_mesh_pipeline_stands_goes_by_the_card_and_its_switch() {
+        use super::super::super::card::{TEST_INTEL, TEST_RADEON};
+        let said = |wine| [None, Some("?"), Some("0"), Some(" off "), Some("1"), Some("on")].map(|asked| order_for(asked, wine));
+        let by_itself = |usual| [usual, usual, Order::Before, Order::Before, Order::Alone, Order::Alone];
+        assert_eq!([said(false), said(true)], [by_itself(Order::Before); 2], "neither AMD's nor Intel's");
+        for (card, usual) in [(Radeon::Rdna2, Order::Before), (Radeon::Rdna3, Order::Behind), (Radeon::Later, Order::Before)] {
+            TEST_RADEON.set(Some(card));
+            assert_eq!([said(false), said(true)], [by_itself(usual), by_itself(Order::Before)], "{card:?}");
+        }
+        TEST_RADEON.set(None);
+        for card in [Intel::First, Intel::Second, Intel::Other] {
+            TEST_INTEL.set(Some(card));
+            assert_eq!(said(false), by_itself(Order::Alone), "{card:?}");
+        }
+        TEST_INTEL.set(None);
+    }
+
+    /// A log tells a card that was lost with the new order from one that was lost without it.
+    #[test]
+    fn the_log_says_where_a_mesh_pipeline_stands_if_it_is_not_as_it_always_was() {
+        let has = |order, by_itself, words: [&str; 2]| line(order, by_itself).is_some_and(|line| words.iter().all(|word| line.contains(word)));
+        assert!(has(Order::Behind, Order::Behind, ["set behind the barriers in front of its draw", "the cause is not shown"]));
+        assert!(has(Order::Before, Order::Behind, ["set in front of the barriers of their draws (LEONIDA_MESH_REST=0)", "by itself behind them on this card"]));
+        for (order, by_itself) in [(Order::Before, Order::Before), (Order::Alone, Order::Before), (Order::Alone, Order::Behind), (Order::Alone, Order::Alone), (Order::Before, Order::Alone)] {
+            assert_eq!(line(order, by_itself), None, "{order:?} {by_itself:?}");
+        }
+    }
 
     /// A mesh pipeline; two that differ by how they cull.
     fn mesh_pipeline(gpu: &Gpu, [code, colour]: [&[u8]; 2], root: &ID3D12RootSignature, cull: D3D12_CULL_MODE) -> ID3D12PipelineState {
