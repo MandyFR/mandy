@@ -89,8 +89,19 @@ static SPENT: [[AtomicU64; 2]; NAMES.len()] = [const { [const { AtomicU64::new(0
 
 /// The longest of each kind (nanoseconds) since the last frame.
 static LONGEST: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
-/// A frame of the world that takes longer than this has a line of its own.
+/// A frame of the world that takes longer than this has a line of its own, unless [`felt`] is told otherwise.
 const FELT: Duration = Duration::from_millis(50);
+
+/// From how long on a frame has a line of its own. `LEONIDA_NATIVE_LONG_FRAMES=<ms>`: for a card whose long frames are all shorter than 50 ms.
+fn felt() -> Duration {
+    static AT: OnceLock<Duration> = OnceLock::new();
+    *AT.get_or_init(|| felt_from(std::env::var("LEONIDA_NATIVE_LONG_FRAMES").ok().as_deref()))
+}
+
+/// What `said` asks for, in whole milliseconds. Nothing, nought and what is no number leave it as it is.
+fn felt_from(said: Option<&str>) -> Duration {
+    said.and_then(|v| v.trim().parse::<u64>().ok()).filter(|&ms| ms > 0).map_or(FELT, Duration::from_millis)
+}
 
 /// A frame may have been held up since `began`, by the calling thread's wait. How long that was.
 pub(crate) fn spent(on: On, began: Instant) -> Duration {
@@ -405,7 +416,7 @@ impl Slow {
             self.longest.insert(at, Long { number, took, over: SystemTime::now(), of });
             self.longest.truncate(TOLD);
         }
-        (took > FELT).then(|| {
+        (took > felt()).then(|| {
             let most = whose::BOOKS.threads(over).into_iter().find(|(thread, _)| !busy::beside(*thread));
             went_to(number, took, usual, &longest, &of, most.map(|(thread, waited)| (name(thread), waited)).as_ref())
         })
@@ -437,7 +448,7 @@ impl Worst {
     /// One that took so long had this line.
     pub(super) fn add(&mut self, took: Duration, line: &str) {
         self.felt += 1;
-        self.twice += u32::from(took > 2 * FELT);
+        self.twice += u32::from(took > 2 * felt());
         let at = self.longest.partition_point(|l| l.0 >= took);
         if at < Self::KEPT {
             self.longest.insert(at, (took, line.chars().take(Self::LETTERS).collect()));
@@ -452,7 +463,7 @@ impl Worst {
         }
         self.told = Some(now);
         let lines: Vec<_> = self.longest.iter().map(|(_, line)| line.as_str()).collect();
-        let (one, two) = (ms(FELT), ms(2 * FELT));
+        let (one, two) = (ms(felt()), ms(2 * felt()));
         Some(format!("so far {} frames took more than {one:.0} ms, {} of them more than {two:.0}; the longest: {}", self.felt, self.twice, lines.join(" | ")))
     }
 }
@@ -519,6 +530,16 @@ fn ms(time: Duration) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn from_when_on_a_frame_has_a_line_can_be_said() {
+        assert_eq!(felt_from(None), FELT);
+        assert_eq!(felt_from(Some("17")), Duration::from_millis(17));
+        assert_eq!(felt_from(Some(" 30 ")), Duration::from_millis(30));
+        for no in ["", "0", "-5", "soon"] {
+            assert_eq!(felt_from(Some(no)), FELT, "{no:?}");
+        }
+    }
 
     /// Whoever finds out that something is used no more does not let it go himself.
     #[test]
