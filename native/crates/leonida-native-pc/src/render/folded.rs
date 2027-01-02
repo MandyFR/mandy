@@ -99,7 +99,7 @@ mod tests {
         let recorder = include_str!("recorder.rs");
         let place = |what: &str| recorder.find(what).unwrap_or_else(|| panic!("{what}"));
         let given = place("let groups = super::folded::given(groups, indirect.is_some(), || self.program.as_ref().is_some_and(|(_, program)| program.folds));");
-        assert!(place("runaway::bounded(asked)") < given && given < place("None => list.Dispatch(groups[0], groups[1], groups[2]),"));
+        assert!(place("runaway::bounded(asked)") < given && given < place("list.Dispatch(groups[0], groups[1], groups[2]);"));
         assert!(include_str!("programs.rs").contains(" folds: super::folded::folds(of.compute), "));
     }
 
