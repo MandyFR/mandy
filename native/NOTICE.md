@@ -12,7 +12,7 @@ All are under the GPL-3.0-or-later where nothing else is said. Which commit brou
 - **Hustler** (`git.gtahub.st/skodar/CoinTosser`), by CoinTosser, and **Hustler AMD**, with pyrodonkey and cryptical1864.
 - **larp** and **LarpCity** (`github.com/larpcity/larp`), by CNF, gamingwithhomie and contributors, among them dekrom and lysergia25.
 - **VODKA** (`github.com/skuza-oss/vodka`), by skuza and contributors; **Vodka Continued**, by ClemEsBot1 and contributors; vodka-rdna, by VGLALALA.
-- **Tequila**, by recompdev, with aa-stdioh, albiiced, BadmanMassive, freshdyn0, MagdalenaBaie and Marc Mas.
+- **Tequila**, by recompdev, with aa-stdioh, albiiced, BadmanMassive, Ememas07, freshdyn0, MagdalenaBaie and Marc Mas.
 - **larp-more-better**, by cuddlyblanket and contributors, and LarpSandwich, by MochaMishu.
 - **Coroq**, by its contributors: copyright (C) 2026 the Coroq contributors.
 - **EngineHook**, by its authors.
@@ -24,8 +24,8 @@ All are under the GPL-3.0-or-later where nothing else is said. Which commit brou
 - VI-Ultrawide, by outcome (MIT, below).
 
 **Patches and findings:** Baphomet, BoogieWoogie23, challi1337, devGiancarloP, dilih, DominickDuh, dude-VIctory-lmao, ExzoTikStyle, hombx, HungrySharkNet, ilovetoscam,
-LarpCeption, LazyRedCat, LeagueRaINi, LFreitag, LooN, mynzjerko, mythical, ntsthay, OZeT, pixzl, quiet_orbit, r3d, reqlay, Sauce, sher1y, SMT, SnakeD, Stygia,
-tikD1337, UnknownSafe, vcrpj3v2, VictorGabb, YourDevil54, Zenka, Zum0DePapaya. What a Steam Controller reports is known from iczero/steam-controller-stuff (MIT) and SDL (zlib).
+KevinParnell, LarpCeption, LazyRedCat, LeagueRaINi, LFreitag, LooN, mynzjerko, mythical, ntsthay, OZeT, pixzl, quiet_orbit, r3d, reqlay, Sauce, sher1y, SMT, SnakeD, Stygia,
+thefrizzynero, tikD1337, UnknownSafe, vcrpj3v2, VictorGabb, Xiaohu, YourDevil54, Zenka, Zum0DePapaya. What a Steam Controller reports is known from iczero/steam-controller-stuff (MIT) and SDL (zlib).
 
 ## Under other licences
 
@@ -1976,11 +1976,6 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
   the airport's heist, and an RTX 5070 runs none of a direct dispatch from 65,536 in y on. No code taken. Theirs exchanges x and y; which program it is, the fold into z and the number put
   together again are ours.
 
-`crates/leonida-native-pc/src/engine/card_records.rs`
-
-- That these pools are worth a look comes from reading Ememas07's Tequila 1.2.0-rc2 (`d0396d1e`, GPL-3.0), its `engine/record32.rs`, which gives one of the 24 more places and
-  names larp-more-better v0.6.3. No code is taken over, nor the larger pool: the count, and of all 24, is ours.
-
 `crates/leonida-native-pc/src/engine/fade_in.rs`, `engine/shared_pages.rs`
 
 - After recompdev/tequila (`6c821b9a`, recompdev, GPL-3.0-or-later), which has both from LarpSandwich Native by MochaMishu (GPL-3.0-or-later): what is streamed in close by
@@ -1993,14 +1988,6 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-pc/src/render/space.rs`, `with_what_it_touches`
 
 - After hustler-amd (`eb4c78d`, grumpyOrange, GPL-3.0-or-later): what lies over the end of 64 KiB stays in one block with all it was shown with. The cause and the test are theirs.
-
-`../apps/leonida/src/gone_job.rs` and `../crates/leonida-loader/src/title_faults.rs` (`ground`, `ReadsEntry`) (both engines)
-
-- After Ememas07's Tequila (GPL-3.0-or-later), read at `bf0796d2`. Its `engine/stale_job.rs` (`c18b7bd1`, by thefrizzynero, after Xiaohu 4.0.3 and 4.1.0, GPL-3.0-or-later): that the
-  object of a job is looked at before its lock is taken, and where the worker goes on without it. Ours: an object of any program's goes on as ever, not one of the title's alone; the
-  tests, which run the title's own piece of the worker from the player's copy both ways. Its `title_faults.rs` (`da659f33`, by Marc Mas, with KevinParnell), which has the places from here: that the list
-  of what a character touches can also go while it is walked. Ours: the test, which runs the title's own search while the list goes.
-
 `../crates/leonida-loader/src/title_faults.rs` (`still`) (both engines)
 
 - From recompdev's Tequila (`39c5a145`, napfkuchen1, GPL-3.0-or-later), its `engine/wheelguard.rs`: that the last look for the ground under a wheel is the one nobody tests, and that
