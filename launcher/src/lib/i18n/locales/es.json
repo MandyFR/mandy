@@ -2467,6 +2467,7 @@
   "native.off": "Volver al motor estable",
   "native.row.choice": "El motor nativo no tiene esta opción: usa su valor predeterminado.",
   "native.row.none": "Todavía no hace nada con el motor nativo.",
+  "native.row.sun_low": "Se queda en Bajo con una Radeon RX 6000: por encima, la tarjeta gráfica fallaba, a menudo en menos de un minuto. Tu elección se guarda.",
   "native.room": "La unidad {drive} tiene {free} libres, y el primer inicio del motor nativo pide {needed}. Libera espacio y vuelve a iniciar. Si no, Mandy juega con el motor estable.",
   "native.room.title": "No hay espacio para el motor nativo",
   "native.unused.card": "La tarjeta {card} no tiene lo que necesita: {what}.",

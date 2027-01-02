@@ -25,6 +25,7 @@
   import {
     definitionOfRow,
     knownDefault,
+    nativeHold,
     nativeLack,
     rowHint,
     rowF1Choice,
@@ -112,8 +113,13 @@
 
   const ps5Pro = $derived(row.id === 'console' && current.value === PS5_PRO)
 
-  // The native engine has no use for some settings, or not for the choice made.
-  const natively = $derived(stores.engine.native ? nativeLack(row, current.value, definition) : null)
+  // The native engine has no use for some settings, or not for the choice made, or keeps it lower on this card.
+  const natively = $derived(
+    stores.engine.native
+      ? (nativeLack(row, current.value, definition) ??
+          nativeHold(row, current.value, stores.hardware.current, ctx.config.launch.advanced))
+      : null,
+  )
   const engineRow = $derived(row.source.kind === 'launch' && row.source.key === 'engine' && stores.engine.native)
 
   /** What must be seen without asking for help: why the setting cannot be used, or what stands in its way. */

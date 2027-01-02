@@ -456,6 +456,22 @@ What stays: two translated programs, for lights whose shadows come from the scre
 the frames. The lighting has their half shadows too bright, as before, and a tile that goes from them to a trace begins too bright for some frames. And if a driver
 refuses one of the seven, the pack's own of that one runs beside the six others.
 
+### The sun's shadows stay low on an RX 6000
+
+With "Ray-traced sun shadows" above Low the title traces the sun in its tiles with three other programs (`7ec122fc9eedf367`, `693d1d787d4a22eb`,
+`ffd9788ba9fec033`). All nine logs of a Radeon RX 6000 (six models at least) that ran them with 2.2.7 end with the card lost, eight of them within a minute, and
+none of 33 logs that name none of the three. That the card stood in these three is not shown: eleven programs were open in each of those logs, the three among them.
+
+So on a card of that generation under Windows the title gets low and no more, whether the preset asks for more, `settings.ini` or F1 in the middle of the game,
+and also where the title has more by itself (`settings/mod.rs`, `on_this_card`; the rule is `keeps_the_sun_low` in `leonida-native-menu`, `does.rs`). It goes by
+the kind of the card, so graphics inside AMD's processors of the same kind are held too; no log of one is known. What the player chose stays his choice: his file
+keeps it, F1 shows it and says beside it what runs. The log says what was wanted in one line ("stay low though"), and its list of settings has what runs. Who
+counts logs by this setting: where a player changes it in the middle of the game, one line has what was chosen, and the one behind it ("the engine has
+already" or "changes") that it is low. A lost card is not put down to it either, for it had not run.
+
+After 2.2.7 the three were changed to walk with one ray query each (2.2.7 had up to 36 of them). Whether that was it nobody knows: no such card has run them
+yet. `LEONIDA_NATIVE_SUN_STAYS_LOW=0` lets the choice through to find out; once it is shown to hold, all of this can go.
+
 ### Leaves in the sun's shadows
 
 The sun's ray traced shadows (`RTShadowTrace32*`, twenty programs of `shaders/replace`) cut leaves out of their cards: `sun_uv_alpha.hlsli` tests the
@@ -2349,6 +2365,7 @@ once when something is made is none of these (a pipeline: the shorter programs),
 | `LEONIDA_NATIVE_HITS_CUT=0` | the calls made of what rays hit stay as the engine's program made them; by itself they are held to what a card does in time (`hits.rs`) |
 | `LEONIDA_NATIVE_PARTICLES_BOUND=0` | the program of the screen's particles (`186de5778eb555c8`) is dispatched with whatever count the engine has, not with 65,535 groups along an axis at the most and none past 2^20 (`runaway.rs`; dispatches whose numbers the card reads are the engine's either way) |
 | `LEONIDA_NATIVE_LAMP_SHADOWS=0` | with "Ray-traced local shadows" above Low the pack's own seven programs of the lamps' shadows run, as they did: the lighting reads the root of the visibility (`renewed.rs`, "The lamps' shadows") |
+| `LEONIDA_NATIVE_SUN_STAYS_LOW=0` | on a card of the Radeon RX 6000's generation under Windows the sun's ray traced shadows are what the player chose, and not low whatever he chose ("The sun's shadows stay low on an RX 6000"). Such cards were lost with them: to find out whether a mend holds. `LEONIDA_NATIVE_SUN_LEAVES` is the other switch for that, one at a time |
 | `LEONIDA_NATIVE_SUN_LEAVES=0`, `=checked` | on AMD's cards three of the sun's ray traced shadows take a leaf as its whole card, as the title does, or ask first whether the places they read the leaf from show what is read ("Leaves in the sun's shadows"). For a card that is lost there, to find out why; by itself the pack's own run |
 | `LEONIDA_NATIVE_RR_SCREEN_RAYS=0` | with Ray Reconstruction, mirrored rays do not look at the picture first, and what they hit is not lit as the picture is, as it was: a lit sign is missing in the puddle before it (`rr/filters.rs`) |
 | `LEONIDA_NATIVE_RR_ENDLESS=0` | with Ray Reconstruction, a mirrored sample that is endlessly bright is black, as it was, not the brightest the picture holds (`rr/energy.rs`) |
