@@ -491,7 +491,10 @@ async fn send_report(state: State<'_, Launcher>, said: String) -> Reply<report::
     async_runtime::spawn_blocking(move || {
         let sent = report::send(&report, &said, &base);
         if let report::Sent::Sent { number, key } = &sent {
-            my_reports::sent(&base, *number, key, &said, report.is_crash(), stats::now());
+            my_reports::sent(&base, *number, key, &said, &report, stats::now());
+        }
+        if let report::Sent::Banned { said } = &sent {
+            my_reports::block(&base, said, stats::now());
         }
         sent
     })
@@ -506,11 +509,24 @@ async fn my_reports(state: State<'_, Launcher>, ask: bool) -> Reply<Vec<my_repor
     async_runtime::spawn_blocking(move || my_reports::mine(&base, ask)).await.map_err(|error| error.to_string())
 }
 
-/// The player pressed Send under our `answer` to their report `number`.
+/// The player pressed Send in their report `number`, with our last `answer` to it; `log`: the report the window shows goes with it.
 #[tauri::command]
-async fn write_back(state: State<'_, Launcher>, number: u64, answer: String, said: String) -> Reply<my_reports::Back> {
-    let base = state.base.clone();
-    async_runtime::spawn_blocking(move || my_reports::back(&base, number, &answer, &said)).await.map_err(|error| error.to_string())
+async fn write_back(state: State<'_, Launcher>, number: u64, answer: String, said: String, log: bool) -> Reply<my_reports::Back> {
+    let (base, more) = (state.base.clone(), if log { Some(shown_report(&state)?) } else { None });
+    async_runtime::spawn_blocking(move || {
+        let back = my_reports::back(&base, number, &answer, &said, more.as_ref());
+        if let my_reports::Back::Banned { said } = &back {
+            my_reports::block(&base, said, stats::now());
+        }
+        back
+    })
+    .await.map_err(|error| error.to_string())
+}
+
+/// The team takes no more reports from this player: its words, or none of its own. `null`: as far as is known they may send.
+#[tauri::command]
+fn reports_blocked(state: State<'_, Launcher>) -> Option<String> {
+    my_reports::blocked(&state.base, stats::now())
 }
 
 /// The player looked at them.
@@ -2112,6 +2128,7 @@ fn main() {
             save_report,
             my_reports,
             my_reports_seen,
+            reports_blocked,
             write_back,
             check_game_files,
             cancel_game_files_check,
