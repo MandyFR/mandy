@@ -2090,6 +2090,32 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 - After Darner (`9e91b443`, GPL-3.0-or-later), which keeps 8,192 pipelines on a PC with 16 GB if 12 of them are free as it starts, and measured what it saves of waits. That it
   goes by what is free from one second to the next is as in Suspect 3.3.0 (DKSus17, GPL-3.0-or-later). The code is ours.
 
+`crates/leonida-native-pc/src/engine/ray_gather/`, `engine/ray_rows.rs`, `render/recorder.rs` (`tables_ahead`), `render/written.rs` (`LIGHTS`),
+`../crates/leonida-sooner/src/filter.rs` and `../apps/leonida/src/in_place.rs` (`PLAIN_LAMPS`) (the last two: both engines)
+
+- From recompdev/tequila (GPL-3.0-or-later): `7f03634a` (`engine/rt_gather`), `13c014dc` (`render/rays/bvh_mem_eh.rs`, its `write_rows`), `7e6f26e9` (`render/recorder.rs`),
+  `10a343f5` (`engine/tick_4dcd.rs`, its filter) and `23f19537` (`engine/masked_stores.rs`, its second loop). The walk, the rows and how long the list of lights is come from
+  EngineHook 3.2.0 (`95b4ef9`, `dfd0ad8`, GPL-3.0-or-later). Where the second thread is used, and the list of lights among the buffers written in part, are ours.
+
+`crates/leonida-native-pc/src/engine/shorter/` and `engine/early_lists.rs`
+
+- From recompdev/tequila (GPL-3.0-or-later): `0e589b03` (`engine/tick_4da0.rs`), `273698aa` (`engine/tick_world.rs`), `aa3649cf` (`engine/tick_2628.rs`) and its
+  `engine/hand_over.rs` (`6c821b9a`), which comes from MochaMishu's LarpSandwich Native (GPL-3.0-or-later). The code put into the engine's is theirs; what it is compared with before, the switches and the
+  tests on the player's own program are after ours.
+
+`crates/leonida-native-pc/src/render/before_input.rs`, its tests in `render/pace.rs`, and `limited_elsewhere` and `held_already` in `render/reflex.rs`
+
+- From recompdev/tequila (`59c9a124`, by thefrizzynero, GPL-3.0-or-later): how ticks are moved by what pictures wait for their turn, and the simulated engine of the tests. It
+  names EngineHook (`SavageCore/EngineHook`, `d20f72b`) for holding a limit at a frame's start, and EngineHook-Revamped (`Volteone/EngineHook-Revamped`, `8246067`) for not
+  waiting where the card or the processor is the limit (both GPL-3.0-or-later). That it rests while the driver keeps the limit, and the clock it listens to, are ours.
+
+`crates/leonida-native-pc/src/render/tick.rs` (`has_room_to_note`), `engine/threads.rs` (`by_cores`), `system/cores.rs` (`frames`, `prefers`), `system/threads.rs` (`is_for`) and
+`engine/order.rs` (`past`)
+
+- Eight fast cores of a thread each have room for the lighting's notes, and nobody stands in a job that waits while another can begin: the rules are Coroq's (`d4864e95`; its
+  `subrender/phases/schedule.rs`, `COROQ_PHASE_FILL`, GPL-3.0-or-later). Two recording threads fewer than cores, and threads on the cores their work is for: the ideas are
+  CNF's, from what 2.0 says of its settings. No code of either is in there.
+
 `crates/leonida-native-pc/src/engine/object_room.rs` (`TASKS_POOL`), `../apps/leonida/src/crowd_room.rs` (models of 192 bytes) (both engines)
 
 - From clancy-larp v3.1.17 (`d89b16bb`, ka1qux, GPL-3.0-or-later), its `engine/object_room.rs`: the pool and the count in the log. The larger number it gives the pool
