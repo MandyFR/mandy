@@ -2185,6 +2185,7 @@
   "setup.shaders.end.gave_up_body": "Es ist auf diesem PC zweimal fehlgeschlagen und wird erst wieder versucht, wenn sich der Treiber oder die Pipeline-Liste ändert (ein Mandy-Update) oder der Shader-Cache in den Einstellungen geleert wird. Bis dahin kompiliert das Spiel die fehlenden Pipelines beim Spielen.",
   "setup.shaders.end.not_started": "Kompilieren konnte nicht starten",
   "setup.shaders.end.not_started_body": "Das Kompilieren konnte nicht vorbereitet oder gestartet werden, daher wurde keine Pipeline kompiliert. Das nächste Kompilieren oder der nächste Start versucht es erneut; das Protokoll nennt den Grund.",
+  "setup.shaders.end.rests_body": "Einige Pipelines wurden nicht kompiliert. Es wird nicht gleich wieder versucht, sondern später: Das Protokoll nennt den Zeitpunkt. Bis dahin kompiliert das Spiel beim Spielen, was es braucht.",
   "setup.shaders.end.stopped": "Kompilieren angehalten",
   "setup.shaders.end.stopped_body": "Einige Pipelines wurden nicht kompiliert. Das nächste Kompilieren oder der nächste Start macht weiter.",
   "setup.shaders.first_prep": "Die erste Vorbereitung dauerte {time}",

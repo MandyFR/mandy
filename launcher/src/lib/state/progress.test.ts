@@ -70,6 +70,16 @@ test('a shader preparation that left the pipeline list unmade is read by its who
       "Prepare Shaders ended: the pipeline list's precompile failed twice on this PC; it is not tried again until the driver or the pipeline list changes, or the shader cache is cleared",
     ),
   ).toBe('gave_up')
+  expect(
+    parseShadersEnd(
+      "Prepare Shaders ended: the pipeline list's precompile failed for the second time; it is not tried again until the driver or the pipeline list changes, or the shader cache is cleared",
+    ),
+  ).toBe('last_try')
+  expect(
+    parseShadersEnd(
+      "Prepare Shaders ended: the pipeline list's precompile failed; it is not tried again right away, but later",
+    ),
+  ).toBe('rests')
   expect(parseShadersEnd("Prepare Shaders ended: the pipeline list's precompile failed twice on this PC")).toBeNull()
   expect(parseShadersEnd("Prepare Shaders ended: the pipeline list's precompile could not start")).toBe('not_started')
   expect(parseShadersEnd('Prepare Shaders finished')).toBeNull()

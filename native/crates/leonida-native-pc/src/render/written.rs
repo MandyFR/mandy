@@ -68,7 +68,7 @@ fn way_of(value: Option<&str>) -> Way {
 /// # Safety
 /// The title's program lies at `base`, and the two are what its code had in them where it called.
 pub(super) unsafe fn bytes(base: usize, back: usize, [rbx, rsi]: [usize; 2]) -> Option<u64> {
-    if way() == Way::Whole {
+    if !super::ab::ab_on!("LEONIDA_NATIVE_WRITTEN_PARTS", way() != Way::Whole) {
         return None;
     }
     let (_, many, each) = FILLERS.iter().find(|f| f.0 == back.wrapping_sub(base))?;

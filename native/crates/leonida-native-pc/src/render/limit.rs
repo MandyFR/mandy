@@ -161,6 +161,60 @@ impl Steady {
     }
 }
 
+/// What Windows gave us of a card of 8 GB while the game's window was in front.
+///
+/// As soon as another window is, it gives some 750 MiB less, also with memory free all over the card; and it need not take anything away. The textures went
+/// by that, and by [`Steady`] for two minutes more once the game was in front again. So what there was in front counts on, unless memory of ours lies
+/// outside the card: then Windows wants it for somebody, and what it says counts until the game has been in front for a while. (origin: NOTICE.md)
+#[derive(Default)]
+struct Front {
+    room: u64,
+    /// When another window was last seen in front.
+    away: Option<Instant>,
+    /// Something was moved out since.
+    moved: bool,
+}
+
+const EIGHT: std::ops::RangeInclusive<u64> = 7680 << 20..=8704 << 20;
+/// Windows takes a moment to give all of it back.
+const BACK: Duration = Duration::from_secs(5);
+
+impl Front {
+    fn sees(&mut self, room: u64, in_front: bool, outside: u64, now: Instant) {
+        if !in_front {
+            self.away = Some(now);
+        }
+        if self.away.is_none_or(|at| now.saturating_duration_since(at) >= BACK) {
+            *self = Front { room, away: None, moved: false };
+        } else {
+            self.moved |= outside >= super::strayed::WORTH_A_WORD;
+        }
+    }
+
+    /// What counts where Windows gives `room`. (With a quarter less than in front somebody else has the card.)
+    fn gives(&self, room: u64) -> u64 {
+        let counts_on = self.away.is_some() && !self.moved && room >= self.room / 4 * 3;
+        if counts_on { room.max(self.room) } else { room }
+    }
+}
+
+static FRONT: std::sync::Mutex<Option<Front>> = std::sync::Mutex::new(None);
+
+/// Whether this is a card for that. (Nobody says under Wine what was moved out. `LEONIDA_NATIVE_CARD_BEHIND=0`: the limit as Windows says it.)
+fn counts_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let Some(card) = super::card::get() else { return false };
+    *ON.get_or_init(|| EIGHT.contains(&card.memory) && !super::card::shares_memory() && !crate::panels::on_wine() && super::stays_on("LEONIDA_NATIVE_CARD_BEHIND"))
+}
+
+fn in_front() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut whose = 0;
+    // SAFETY: plain questions.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut whose) };
+    whose == std::process::id()
+}
+
 fn seen() -> std::sync::MutexGuard<'static, Option<Steady>> {
     static SEEN: std::sync::Mutex<Option<Steady>> = std::sync::Mutex::new(None);
     SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -168,6 +222,9 @@ fn seen() -> std::sync::MutexGuard<'static, Option<Steady>> {
 
 /// The same for the game. `LEONIDA_NATIVE_CARD_STEADY=0`: the limit as it is at the moment.
 pub(super) fn steady(room: u64) -> u64 {
+    if counts_on() {
+        FRONT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_default().sees(room, in_front(), super::strayed::bytes(), Instant::now());
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var("LEONIDA_NATIVE_CARD_STEADY").map_or(true, |v| v.trim() != "0")) {
         return room;
@@ -204,6 +261,7 @@ pub(crate) fn others_hold(bytes: u64) {
 
 /// Of so many bytes that there are, those the game may have.
 pub(crate) fn of(bytes: u64) -> u64 {
+    let bytes = if counts_on() { FRONT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().map_or(bytes, |front| front.gives(bytes)) } else { bytes };
     match MOST.load(Relaxed) {
         0 => bytes,
         most => bytes.min(ours(most, HELD.load(Relaxed))),
@@ -306,6 +364,39 @@ fn sixteenth(all: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_card_behind_another_window_keeps_its_limit_while_nothing_is_moved_out() {
+        const MIB: u64 = 1 << 20;
+        assert!([7899, 8018, 8188].iter().all(|mib| EIGHT.contains(&(mib * MIB))) && [6141, 10_053, 12_282].iter().all(|mib| !EIGHT.contains(&(mib * MIB))));
+        let begun = Instant::now();
+        let at = |seconds| begun + Duration::from_secs(seconds);
+        let mut front = Front::default();
+        assert_eq!(front.gives(7041 * MIB), 7041 * MIB, "nothing was seen yet");
+        front.sees(7041 * MIB, true, 0, at(0));
+        assert_eq!([7041, 7300, 6309].map(|mib| front.gives(mib * MIB) / MIB), [7041, 7300, 6309], "in front it is what Windows says");
+        // Another window, and back: until Windows has given all of it back.
+        let mut went = at(0);
+        for second in 1..200 {
+            front.sees(front.gives(6309 * MIB), false, 0, at(second));
+            went = at(second);
+            assert_eq!([6309, 7300, 5000, 0].map(|mib| front.gives(mib * MIB) / MIB), [7041, 7300, 5000, 0]);
+        }
+        front.sees(front.gives(6309 * MIB), true, 0, went + Duration::from_secs(4));
+        assert_eq!(front.gives(6309 * MIB), 7041 * MIB);
+        front.sees(7050 * MIB, true, 0, went + BACK);
+        assert_eq!(front.gives(6309 * MIB), 6309 * MIB, "in front for good");
+        // Something was moved out: what Windows says counts, until the game was in front for a while, also where it is back before.
+        front.sees(6309 * MIB, false, 0, at(300));
+        assert_eq!(front.gives(6309 * MIB), 7050 * MIB);
+        for outside in [super::super::strayed::WORTH_A_WORD, 0] {
+            front.sees(6309 * MIB, false, outside, at(301));
+            assert_eq!(front.gives(6309 * MIB), 6309 * MIB);
+        }
+        front.sees(7045 * MIB, true, 0, at(306));
+        front.sees(7045 * MIB, false, 0, at(307));
+        assert_eq!(front.gives(6309 * MIB), 7045 * MIB);
+    }
 
     #[test]
     fn the_game_gets_what_others_leave_and_seven_eighths_at_the_least() {

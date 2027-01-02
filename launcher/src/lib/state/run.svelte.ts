@@ -72,6 +72,22 @@ function shadersEndNotice(end: ShadersEnd, why?: string | null): StoreNotice {
         body: why ? `${unmadeWhy(why)} ${t('setup.shaders.end.failed_body')}` : t('setup.shaders.end.failed_body'),
         key,
       }
+    // It ran and failed, as above, but the next start does not try it again: the words of one that is given up say what makes it.
+    case 'last_try':
+      return {
+        tone: 'warn',
+        title: t('setup.shaders.end.failed'),
+        body: why ? `${unmadeWhy(why)} ${t('setup.shaders.end.gave_up_body')}` : t('setup.shaders.end.gave_up_body'),
+        key,
+      }
+    // It is not tried again right away, but later: with more memory free or the next pipeline the game meets, or in a week.
+    case 'rests':
+      return {
+        tone: 'warn',
+        title: t('setup.shaders.end.failed'),
+        body: why ? `${unmadeWhy(why)} ${t('setup.shaders.end.rests_body')}` : t('setup.shaders.end.rests_body'),
+        key,
+      }
     case 'stopped':
       return { tone: 'info', title: t('setup.shaders.end.stopped'), body: t('setup.shaders.end.stopped_body'), key }
     case 'gave_up':

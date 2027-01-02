@@ -11,8 +11,8 @@
 //! can be moved.
 
 use std::sync::atomic::Ordering;
-use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -35,12 +35,9 @@ const MAX_THREADS: usize = 4096;
 /// How often it asks again when a thread stands in the bytes, a millisecond apart.
 const TRIES: usize = 50;
 
-/// Held by whoever stops threads of this process: two threads that stop each other never go on.
-static STOPPING: Mutex<()> = Mutex::new(());
-
-pub(crate) fn one_at_a_time() -> MutexGuard<'static, ()> {
-    STOPPING.lock().unwrap_or_else(|e| e.into_inner())
-}
+/// How long it waits for others who stop threads, in all its tries together. They are through in far less, and on a PC full of work in a second or two. Only
+/// if somebody who does not ask has stopped one of them, that one never comes back, and whoever waits for this code to be changed is not to stand with it.
+const PATIENCE: Duration = Duration::from_secs(10);
 
 /// Whether `code`, the first bytes of the function at `at`, can run from another address as they
 /// are: whole instructions that end at the last byte, none that jumps, calls or returns, none
@@ -104,7 +101,7 @@ pub unsafe fn patch_live(target: usize, old: &[u8], new: &[u8]) -> Result<(), De
         return unsafe { exchange(target, old, new) };
     }
     // SAFETY: as this function's contract.
-    unsafe { write_stopped(target, old, new) }
+    unsafe { write_stopped(target, old, new, PATIENCE) }
 }
 
 /// [`patch_live`] within one aligned 16-byte line.
@@ -262,16 +259,16 @@ impl Drop for Stopped {
     }
 }
 
-/// [`patch_live`] with the other threads stopped.
+/// [`patch_live`] with the other threads stopped. For others who stop threads it waits for `most` in all.
 ///
 /// # Safety
 /// As [`patch_live`].
-unsafe fn write_stopped(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourError> {
+unsafe fn write_stopped(target: usize, old: &[u8], new: &[u8], most: Duration) -> Result<(), DetourError> {
     let next = next_thread().ok_or(DetourError::Busy(target))?;
     let len = old.len();
-    let _alone = one_at_a_time();
-    for _ in 0..TRIES {
+    again_and_again(most, |left| {
         let mut others = Stopped::new();
+        let Some(alone) = leonida_core::stops::alone_within(left) else { return Some(Err(DetourError::Others(target))) };
         let done = match others.stop(next, target + 1..target + len) {
             Halt::Busy => None,
             Halt::Clear => {
@@ -292,13 +289,24 @@ unsafe fn write_stopped(target: usize, old: &[u8], new: &[u8]) -> Result<(), Det
                 })
             }
         };
+        // (Everybody goes on first. And nobody else has to wait while this waits for the next try.)
         drop(others);
-        if let Some(done) = done {
-            return done;
+        drop(alone);
+        done
+    })
+    .unwrap_or(Err(DetourError::Busy(target)))
+}
+
+/// Asks `one` up to [`TRIES`] times, a millisecond apart, until it has an answer. It is told how much is left of `most`, which is for all times together.
+fn again_and_again<T>(most: Duration, mut one: impl FnMut(Duration) -> Option<T>) -> Option<T> {
+    let end = Instant::now() + most;
+    for _ in 0..TRIES {
+        if let Some(done) = one(end.saturating_duration_since(Instant::now())) {
+            return Some(done);
         }
         std::thread::sleep(Duration::from_millis(1));
     }
-    Err(DetourError::Busy(target))
+    None
 }
 
 #[cfg(test)]
@@ -472,7 +480,7 @@ mod tests {
         let next = next_thread().expect("the kernel's list of threads");
         let (held, over) = {
             // Nobody else's patch meets it meanwhile.
-            let _alone = one_at_a_time();
+            let _alone = leonida_core::stops::alone();
             // SAFETY: our thread, which waits for the message; let go again as often as it was stopped.
             unsafe {
                 // Windows stops a thread 127 times at most: the next one is refused.
@@ -491,6 +499,49 @@ mod tests {
         assert!(held && !over);
         go.send(()).expect("it waits");
         assert!(alive.join().expect("goes on"));
+    }
+
+    /// Whoever looks may have no processor for a while on a PC full of work: then the write comes late, and it comes.
+    #[test]
+    fn somebody_who_is_slow_only_puts_the_write_off() {
+        let at = page(&[0x90; 32]);
+        let (has, there) = std::sync::mpsc::channel();
+        let slow = std::thread::spawn(move || {
+            let _alone = leonida_core::stops::alone();
+            has.send(()).unwrap();
+            std::thread::sleep(Duration::from_secs(2));
+        });
+        there.recv().unwrap();
+        // SAFETY: our page, which nobody runs.
+        unsafe { patch_live(at + 8, &[0x90; 14], &[0xcc; 14]) }.expect("written");
+        slow.join().unwrap();
+    }
+
+    /// What is waited for others is counted over all tries together: fifty waits that are each just short enough would be fifty times as long.
+    #[test]
+    fn there_is_one_end_for_all_tries_together() {
+        let mut left = Vec::new();
+        let never: Option<()> = again_and_again(Duration::from_millis(100), |most| {
+            left.push(most);
+            std::thread::sleep(Duration::from_millis(5));
+            None
+        });
+        assert!(never.is_none() && left.len() == TRIES);
+        assert!(left[0] <= Duration::from_millis(100) && left.is_sorted_by(|a, b| a >= b) && left[TRIES - 1].is_zero(), "{left:?}");
+        assert_eq!(again_and_again(Duration::ZERO, |most| most.is_zero().then_some(7)), Some(7), "asked once in any case");
+    }
+
+    /// Whoever looks at a stack meanwhile may never come back: the code stays as it is, and it is said why.
+    #[test]
+    fn while_somebody_else_stops_threads_nothing_is_written() {
+        let at = page(&[0x90; 32]);
+        let had = leonida_core::stops::alone();
+        // SAFETY: our page, which nobody runs.
+        let said = unsafe { write_stopped(at + 8, &[0x90; 14], &[0xcc; 14], Duration::ZERO) };
+        drop(had);
+        assert!(matches!(said, Err(DetourError::Others(where_it_is)) if where_it_is == at + 8), "{said:?}");
+        // SAFETY: the page above.
+        assert_eq!(unsafe { std::slice::from_raw_parts(at as *const u8, 32) }, [0x90; 32]);
     }
 
     /// Within one line the bytes around are untouched, and other bytes than expected are refused.
