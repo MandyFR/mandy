@@ -52,6 +52,7 @@ mod record_guard;
 mod record_room;
 mod reflection_tiles;
 mod requests;
+pub(crate) mod round;
 pub mod shapes;
 mod shared_pages;
 mod shorter;

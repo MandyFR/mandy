@@ -1,0 +1,801 @@
+//! What the engine's render thread did in a round that took long, for a long frame's line (`docs/PC_RENDER.md`, "Long frames").
+//!
+//! Once a frame the main thread waits for the render thread, and a wait of 40 ms there says nothing of what it was for. The render thread's round: it waits
+//! for the frame's list, queues the frame's recording jobs, sleeps for one after another, hands the lists of each over, runs a few phases itself (the end of
+//! the frame is in one of them) and says that it is done. Most of a round it sleeps for a job. So the line names the job it slept for longest: when that
+//! was queued, taken, begun and done, how long its thread stood before it began, until the engine's workers had the lists of what is seen in the job's view,
+//! and what was noted inside it: slow settings of programs (the driver may compile one anew there), waits of ours ([`crate::render::slow`]), memory asked of Windows.
+//!
+//! That runs in every game, so it has to cost next to nothing: the borders are read off the processor's clock, a thread writes what it has to say of a job
+//! once, as that is done, and only what the render thread waited for longest is read. Waits below [`SHORT`] are not noted here. A frame sets thousands of
+//! programs, so those go by a clock that is cheaper still and goes on in steps ([`steps`]). How much a thread worked is asked for with jobs of [`LONG`] and
+//! more. Words are put together for a long frame alone. `LEONIDA_NATIVE_LONG_ROUNDS=0`: nothing of it is measured.
+//!
+//! The places are those [`super::order`], [`super::phases`], [`super::waits`] and [`crate::render`] stand at already.
+use std::cell::RefCell;
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+use leonida_game::subrender::PhaseQueue;
+use windows_sys::Win32::Foundation::FILETIME;
+use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualQuery};
+use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+use windows_sys::Win32::System::Threading::{GetCurrentProcessorNumberEx, GetCurrentThread, GetCurrentThreadId};
+use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
+
+use crate::render::slow;
+
+const SWITCH: &str = "LEONIDA_NATIVE_LONG_ROUNDS";
+
+/// The engine has records for so many jobs.
+const JOBS: usize = 128;
+/// In a job's record: the event its thread sets when it is done.
+const DONE_AT: usize = 0x18;
+/// Behind the semaphore a job waits for before it begins: the number of the view. (`+0x4FF0330` gives each phase of a view that semaphore, 0x20 bytes into the
+/// view's record, which has its number at 0x184; `+0x317F0` releases it, the end of the workers' jobs that gather what is seen there.)
+const VIEW_AT: usize = 0x184 - 0x20;
+/// The kinds of waits of [`slow`], and behind them what Windows was asked for.
+const ASKED: usize = slow::KINDS;
+const KINDS: usize = ASKED + 1;
+/// A wait that took less is not noted here (nanoseconds).
+const SHORT: u64 = 50_000;
+/// A job of so many ticks is a long one: around a millisecond.
+const LONG: u64 = 3 << 20;
+/// A thread's last waits, of which some may lie inside the next one that is noted.
+const LAST: usize = 8;
+/// So many rounds are kept (a picture is shown a few frames after its round), and of so many when their last job was done.
+const KEPT: usize = 8;
+const ROUNDS: usize = 31;
+
+/// The processor's clock.
+#[inline]
+fn tick() -> u64 {
+    // SAFETY: every x64 processor has it.
+    unsafe { std::arch::x86_64::_rdtsc() }
+}
+
+/// Where every program of 64 bits sees Windows' clocks (`KUSER_SHARED_DATA`): since the start at 0x8, and the time of day at 0x14, both in 100 ns.
+const SHARED: usize = 0x7FFE_0000;
+
+/// Windows' clock since its start: it goes on by half a millisecond to a whole one at a time (under Wine perhaps by more), and a look at it is one read, where any
+/// other clock takes ten times as long. Who sees it go on over many short things has their time right all together as a rule, and each by a step at the most.
+#[inline]
+fn steps() -> u64 {
+    // SAFETY: nobody comes here before [`is_shared`] has looked there.
+    unsafe { ((SHARED + 0x8) as *const u64).read_volatile() }
+}
+
+/// Whether the clocks are where [`steps`] looks: the page can be read, and has the time of day that Windows says.
+fn is_shared() -> bool {
+    let (mut page, mut now) = (MEMORY_BASIC_INFORMATION::default(), FILETIME::default());
+    // SAFETY: questions with room for the answers; what is read after that can be read.
+    unsafe {
+        VirtualQuery(SHARED as *const _, &mut page, size_of_val(&page));
+        if page.State != MEM_COMMIT || page.Protect != PAGE_READONLY {
+            return false;
+        }
+        GetSystemTimeAsFileTime(&mut now);
+        let there = ((SHARED + 0x14) as *const u64).read_unaligned();
+        there.abs_diff(u64::from(now.dwHighDateTime) << 32 | u64::from(now.dwLowDateTime)) < 10_000_000
+    }
+}
+
+/// The ticks the calling thread has been on a processor for.
+fn cycles() -> u64 {
+    let mut cycles = 0;
+    // SAFETY: the calling thread's own handle, and room for the answer.
+    unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) };
+    cycles
+}
+
+/// The logical processor this thread is on (255: not one of Windows' first group).
+#[inline]
+fn core() -> u8 {
+    let mut on = Default::default();
+    // SAFETY: a plain question about this thread.
+    unsafe { GetCurrentProcessorNumberEx(&mut on) };
+    if on.Group == 0 { on.Number } else { u8::MAX }
+}
+
+/// How many ticks a millisecond has, measured since the first call.
+fn per_ms() -> f64 {
+    static FIRST: OnceLock<(Instant, u64)> = OnceLock::new();
+    let (at, ticks) = *FIRST.get_or_init(|| (Instant::now(), tick()));
+    let ms = at.elapsed().as_secs_f64() * 1000.0;
+    // (Nobody asks in the first moment but tests and the beginning itself.)
+    if ms < 1.0 { 3e6 } else { tick().wrapping_sub(ticks) as f64 / ms }
+}
+
+/// Something asked of Windows: what, for what, how many bytes, and how long that took (nanoseconds).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Asked {
+    what: &'static str,
+    of: &'static str,
+    bytes: u64,
+    took: u64,
+}
+
+/// What a thread noted inside a job, or inside a phase of the render thread's own.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Noted {
+    /// Of each kind how long (nanoseconds) and how often. A wait inside another counts as what it was itself.
+    kinds: [(u64, u32); KINDS],
+    /// Programs that were being set as the clock went on ([`steps`], nanoseconds): all together, the longest, how many.
+    sets: (u64, u64, u32),
+    asked: Option<Asked>,
+}
+
+impl Noted {
+    /// All of it, in ticks.
+    fn all(&self, per_ms: f64) -> u64 {
+        let waits: u64 = self.kinds.iter().map(|k| k.0).sum();
+        ((self.sets.0 + waits) as f64 / 1e6 * per_ms) as u64
+    }
+
+    fn say(&self, line: &mut String) {
+        /// No more kinds of waits are named.
+        const NAMED: usize = 3;
+        let (all, longest, n) = self.sets;
+        let mut parts = Vec::new();
+        if n > 0 {
+            parts.push(format!("{n} slow settings of programs {:.1} ms (the longest {:.1})", all as f64 / 1e6, longest as f64 / 1e6));
+        }
+        let mut kinds: Vec<_> = self.kinds.iter().enumerate().filter(|(_, k)| k.1 > 0).collect();
+        kinds.sort_by_key(|(_, k)| std::cmp::Reverse(k.0));
+        for (kind, (time, n)) in kinds.into_iter().take(NAMED) {
+            let name = if kind == ASKED { "asking Windows for memory" } else { slow::called(kind) };
+            parts.push(format!("{name} {:.1} ms ({n})", *time as f64 / 1e6));
+        }
+        if let Some(Asked { what, of, bytes, took }) = self.asked.filter(|a| a.took >= 1_000_000) {
+            parts.push(format!("the longest it asked Windows for was {what} for {of} ({:.1} MiB), {:.1} ms", bytes as f64 / f64::from(1 << 20), took as f64 / 1e6));
+        }
+        if !parts.is_empty() {
+            let _ = write!(line, "; in it {}", parts.join(", "));
+        }
+    }
+}
+
+/// What a thread has in hand, seen by itself alone.
+struct Mine {
+    /// It records a job or a phase: what it waits for is noted.
+    open: bool,
+    /// The job it took (from 1 on), the semaphore that waits for (nought: none), and when.
+    job: usize,
+    semaphore: usize,
+    taken: u64,
+    noted: Noted,
+    /// The last waits that lie inside no other: when each began, and how long it was. How many there were, and how many of them count.
+    last: [(u64, u64); LAST],
+    top: usize,
+    kept: usize,
+    /// The round it was asked in how long it had been on a processor, or the last long job behind that; what it was then, and how long its jobs took since.
+    round: u64,
+    ran: u64,
+    since: u64,
+}
+
+impl Mine {
+    const NEW: Mine = Mine {
+        open: false,
+        job: 0,
+        semaphore: 0,
+        taken: 0,
+        noted: Noted { kinds: [(0, 0); KINDS], sets: (0, 0, 0), asked: None },
+        last: [(0, 0); LAST],
+        top: 0,
+        kept: 0,
+        round: 0,
+        ran: 0,
+        since: 0,
+    };
+
+    fn begins(&mut self) {
+        (self.open, self.noted, self.kept) = (true, Self::NEW.noted, 0);
+    }
+
+    /// It waited from `began` until `over` (nanoseconds of one clock): what was noted inside that already is not counted again.
+    fn note(&mut self, kind: usize, began: u64, over: u64) {
+        let all = over.saturating_sub(began);
+        if !self.open || all < SHORT {
+            return;
+        }
+        let mut inside = 0;
+        while self.kept > 0 && self.last[(self.top - 1) % LAST].0 >= began {
+            self.top -= 1;
+            self.kept -= 1;
+            inside += self.last[self.top % LAST].1;
+        }
+        self.last[self.top % LAST] = (began, all);
+        self.top += 1;
+        self.kept = (self.kept + 1).min(LAST);
+        let (time, times) = &mut self.noted.kinds[kind];
+        *time += all.saturating_sub(inside);
+        *times += 1;
+    }
+
+    fn set(&mut self, took: u64) {
+        if self.open {
+            let (all, longest, n) = &mut self.noted.sets;
+            (*all, *longest, *n) = (*all + took, took.max(*longest), *n + 1);
+        }
+    }
+}
+
+/// What a thread leaves of a job as it is done (moments and times in ticks).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Done {
+    thread: u32,
+    /// The view whose lists the job waited for before it began (none: it waited for nothing, or was there for a short time alone).
+    view: Option<i32>,
+    taken: u64,
+    began: u64,
+    done: u64,
+    /// So long on a processor (none: it was no long job), and on which as it began and as it was done.
+    ran: Option<u64>,
+    cores: [u8; 2],
+    noted: Noted,
+}
+
+/// (On lines of its own: several threads write beside each other.)
+#[repr(align(128))]
+struct Place(Mutex<Done>);
+/// (The same: each job writes it, and what lies beside it is read all the time.)
+#[repr(align(128))]
+struct Alone(AtomicU64);
+
+/// A job the render thread slept for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Late {
+    kind: u32,
+    queued: u64,
+    /// From when on it slept for it, and how long.
+    from: u64,
+    slept: u64,
+    job: Done,
+}
+
+impl Late {
+    /// How much of that sleep has a name: its thread waited for the view's lists meanwhile, or noted something.
+    fn named(&self, per_ms: f64) -> u64 {
+        let stood = self.job.began.saturating_sub(self.job.taken.max(self.from));
+        (stood + self.job.noted.all(per_ms)).min(self.slept)
+    }
+}
+
+/// A round, or what there is of it so far (moments and times in ticks).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Round {
+    /// It waited so long for the frame's list, had it then (nought: no round goes on), and waited for the main thread from there on.
+    listed: u64,
+    began: u64,
+    ended: u64,
+    /// When the first job was queued, how many there were, and how long after the first the last was done.
+    first: u64,
+    jobs: u32,
+    done: u64,
+    /// The next one it waits for, when it was back from the last, how long it slept for all, and what lay between two.
+    next: usize,
+    back: u64,
+    slept: u64,
+    handing: u64,
+    late: Option<Late>,
+    /// How long it was on a processor; in phases of its own, the longest of them with their numbers, what was noted in them, and in the end of the frame.
+    ran: u64,
+    own: u64,
+    longest: [(u64, u32); 3],
+    noted: Noted,
+    end: u64,
+}
+
+impl Round {
+    fn took(&self) -> u64 {
+        self.ended.saturating_sub(self.began)
+    }
+
+    /// How much of it has a name: what held up the job it slept for longest, or its own phases, which the line names.
+    fn named(&self, per_ms: f64) -> u64 {
+        self.late.map_or(0, |l| l.named(per_ms)).max(self.own)
+    }
+
+    /// `usual`: how long after the first was queued the jobs are done as a rule. `slow`: the processor's slow cores, a bit each.
+    fn say(&self, per_ms: f64, usual: u64, slow: u64, name: impl Fn(usize) -> String) -> String {
+        let ms = |ticks: u64| ticks as f64 / per_ms;
+        let at = |moment: u64| ms(moment.saturating_sub(self.first));
+        let known = self.slept + self.handing + self.own;
+        let mut line = format!(
+            "the render thread's longest round took {:.1} ms, {:.1} of it at work ({:.1} before it for the frame's list): {:.1} asleep for {} jobs, {:.1} handing their lists over, {:.1} in phases \
+             of its own",
+            ms(self.took()),
+            ms(self.ran),
+            ms(self.listed),
+            ms(self.slept),
+            self.jobs,
+            ms(self.handing),
+            ms(self.own)
+        );
+        if self.own > 0 {
+            let longest: Vec<_> = self.longest.iter().filter(|(time, _)| *time > 0).map(|&(time, kind)| format!("{} {:.1}", name(kind as usize), ms(time))).collect();
+            let _ = write!(line, " ({}; the frame's end {:.1} of all)", longest.join(", "), ms(self.end));
+        }
+        let _ = write!(line, ", {:.1} elsewhere", ms(self.took().saturating_sub(known)));
+        self.noted.say(&mut line);
+        if let Some(Late { kind, queued, slept, job, .. }) = self.late {
+            let _ = write!(line, "; it slept longest for {}, {:.1} ms: queued at {:.1}, taken at {:.1} by thread {}", name(kind as usize), ms(slept), at(queued), at(job.taken), job.thread);
+            if let Some(view) = job.view {
+                let _ = write!(line, ", stood {:.1} ms until the lists of view {view} were there", ms(job.began.saturating_sub(job.taken)));
+            }
+            let _ = write!(line, ", begun at {:.1}, done at {:.1}", at(job.began), at(job.done));
+            if let Some(ran) = job.ran {
+                let _ = write!(line, ", {:.0} % of it at work", 100.0 * (ran as f64 / job.done.saturating_sub(job.began).max(1) as f64).min(1.0));
+            }
+            line += match job.cores.map(|core| core < 64 && slow >> core & 1 != 0) {
+                [true, true] => ", on a slow core",
+                [true, false] => ", begun on a slow core",
+                [false, true] => ", done on a slow core",
+                [false, false] => "",
+            };
+            job.noted.say(&mut line);
+        }
+        let _ = write!(line, "; all jobs were done {:.1} ms after the first was queued, {:.1} as a rule", ms(self.done), ms(usual));
+        line
+    }
+}
+
+/// The render thread's own: the round under way, and when each of its jobs was queued, and its kind.
+struct Way {
+    round: Round,
+    queued: [(u64, u32); JOBS],
+}
+
+/// The last rounds, the newest first, and how long the jobs of the last took.
+struct Rounds {
+    kept: [Option<Round>; KEPT],
+    done: [u64; ROUNDS],
+    n: usize,
+}
+
+impl Rounds {
+    fn add(&mut self, round: Round) {
+        self.kept.rotate_right(1);
+        self.kept[0] = Some(round);
+        self.done[self.n % ROUNDS] = round.done;
+        self.n += 1;
+    }
+
+    /// The longest of those that were over no earlier than `from`.
+    fn longest(&self, from: u64) -> Option<Round> {
+        self.kept.iter().flatten().filter(|r| r.ended >= from).max_by_key(|r| r.took()).copied()
+    }
+
+    /// The middle one of how long the jobs took.
+    fn usual(&self) -> u64 {
+        let mut all = self.done;
+        let n = self.n.min(ROUNDS);
+        if n == 0 { 0 } else { *all[..n].select_nth_unstable(n / 2).1 }
+    }
+}
+
+/// Where the engine has what this goes by.
+#[derive(Clone, Copy)]
+struct Engines {
+    /// Its records of jobs, and how long one is; in it the phase, and in that the semaphore it waits for.
+    first: usize,
+    size: usize,
+    phase_at: usize,
+    waits_at: usize,
+}
+
+impl Engines {
+    /// The number of a job by its record.
+    fn place(&self, job: usize) -> Option<usize> {
+        let at = job.checked_sub(self.first)?;
+        (at % self.size == 0 && at / self.size < JOBS).then_some(at / self.size)
+    }
+
+    /// The semaphore a job waits for before it begins (nought: none).
+    ///
+    /// # Safety
+    /// A job of the engine's that was queued and is not done.
+    unsafe fn semaphore(&self, job: usize) -> usize {
+        // SAFETY: by contract: a phase's record stays as long as the engine's list of them.
+        unsafe {
+            let phase = ((job + self.phase_at) as *const usize).read();
+            if phase == 0 { 0 } else { ((phase + self.waits_at) as *const usize).read() }
+        }
+    }
+}
+
+struct Books {
+    on: AtomicBool,
+    /// Programs are timed as well: there is a clock for it.
+    sets: AtomicBool,
+    engines: OnceLock<Engines>,
+    done: [Place; JOBS],
+    /// When the last job was done, and how many rounds have begun.
+    last: Alone,
+    begun: AtomicU64,
+    rounds: Mutex<Rounds>,
+}
+
+const NO_DONE: Done = Done { thread: 0, view: None, taken: 0, began: 0, done: 0, ran: None, cores: [u8::MAX; 2], noted: Mine::NEW.noted };
+const NO_ROUND: Round = Round {
+    listed: 0,
+    began: 0,
+    ended: 0,
+    first: 0,
+    jobs: 0,
+    done: 0,
+    next: 0,
+    back: 0,
+    slept: 0,
+    handing: 0,
+    late: None,
+    ran: 0,
+    own: 0,
+    longest: [(0, 0); 3],
+    noted: Mine::NEW.noted,
+    end: 0,
+};
+
+impl Books {
+    const fn new() -> Books {
+        Books {
+            on: AtomicBool::new(false),
+            sets: AtomicBool::new(false),
+            engines: OnceLock::new(),
+            done: [const { Place(Mutex::new(NO_DONE)) }; JOBS],
+            last: Alone(AtomicU64::new(0)),
+            begun: AtomicU64::new(0),
+            rounds: Mutex::new(Rounds { kept: [None; KEPT], done: [0; ROUNDS], n: 0 }),
+        }
+    }
+
+    fn rounds(&self) -> std::sync::MutexGuard<'_, Rounds> {
+        self.rounds.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    // The render thread, in the order of its round.
+
+    /// It waits for the frame's list, in `f`: with that a round begins.
+    fn list(&self, way: &RefCell<Way>, f: impl FnOnce()) {
+        let from = tick();
+        f();
+        let began = tick();
+        // (What it had worked until now is taken off when the round is over.)
+        way.borrow_mut().round = Round { listed: began.saturating_sub(from), began, ran: cycles(), ..NO_ROUND };
+        self.last.0.store(0, Relaxed);
+        self.begun.fetch_add(1, Relaxed);
+    }
+
+    /// It has queued `job`, the `index`th in a row.
+    fn queues(&self, way: &RefCell<Way>, job: usize, kind: u32, index: u32) {
+        let Some(at) = self.engines.get().and_then(|e| e.place(job)) else { return };
+        let now = tick();
+        let way = &mut *way.borrow_mut();
+        way.queued[at] = (now, kind);
+        let round = &mut way.round;
+        if index == 0 {
+            (round.next, round.back) = (0, 0);
+        }
+        if round.first == 0 {
+            round.first = now;
+        }
+        round.jobs += 1;
+    }
+
+    /// It sleeps in `f` until the next job is done, whose event this is.
+    fn sleeps<T>(&self, way: &RefCell<Way>, event: usize, f: impl FnOnce() -> T) -> T {
+        let Some(e) = self.engines.get() else { return f() };
+        let from = tick();
+        let answer = f();
+        let back = tick();
+        let way = &mut *way.borrow_mut();
+        let round = &mut way.round;
+        let at = round.next;
+        round.next += 1;
+        if round.back != 0 {
+            round.handing += from.saturating_sub(round.back);
+        }
+        round.back = back;
+        let slept = back.saturating_sub(from);
+        round.slept += slept;
+        if slept > round.late.map_or(0, |l| l.slept) && at < JOBS {
+            // SAFETY: a record of the engine's, which are there as long as it is. (They are waited for in their order.)
+            let is = unsafe { ((e.first + at * e.size + DONE_AT) as *const usize).read() } == event;
+            if is {
+                let (queued, kind) = way.queued[at];
+                let job = *self.done[at].0.lock().unwrap_or_else(PoisonError::into_inner);
+                round.late = Some(Late { kind, queued, from, slept, job });
+            }
+        }
+        answer
+    }
+
+    /// The calling thread runs phase `kind` itself, in `f`: that is the render thread in a round, or none of ours.
+    fn own<T>(&self, way: &RefCell<Way>, mine: &RefCell<Mine>, kind: u32, f: impl FnOnce() -> T) -> T {
+        // (One phase may run another: that is a part of it.)
+        if way.borrow().round.began == 0 || mine.borrow().open {
+            return f();
+        }
+        mine.borrow_mut().begins();
+        let from = tick();
+        let answer = f();
+        let took = tick().saturating_sub(from);
+        let noted = {
+            let mine = &mut *mine.borrow_mut();
+            mine.open = false;
+            mine.noted
+        };
+        let round = &mut way.borrow_mut().round;
+        // (What it did meanwhile was no handing over.)
+        round.back = 0;
+        round.own += took;
+        let mut one = (took, kind);
+        for place in &mut round.longest {
+            if one.0 > place.0 {
+                std::mem::swap(place, &mut one);
+            }
+        }
+        for (all, one) in round.noted.kinds.iter_mut().zip(noted.kinds) {
+            *all = (all.0 + one.0, all.1 + one.1);
+        }
+        let (sets, one) = (&mut round.noted.sets, noted.sets);
+        *sets = (sets.0 + one.0, sets.1.max(one.1), sets.2 + one.2);
+        if noted.asked.map_or(0, |a| a.took) > round.noted.asked.map_or(0, |a| a.took) {
+            round.noted.asked = noted.asked;
+        }
+        answer
+    }
+
+    /// The frame ends, in `f`.
+    fn ends_frame<T>(&self, way: &RefCell<Way>, f: impl FnOnce() -> T) -> T {
+        let from = tick();
+        let answer = f();
+        way.borrow_mut().round.end += tick().saturating_sub(from);
+        answer
+    }
+
+    /// It waits for the main thread next: with that a round is over.
+    fn over(&self, way: &RefCell<Way>) {
+        let round = &mut way.borrow_mut().round;
+        if round.began != 0 {
+            (round.ended, round.done) = (tick(), self.last.0.load(Relaxed).saturating_sub(round.first));
+            round.ran = cycles().saturating_sub(round.ran);
+            self.rounds().add(*round);
+            round.began = 0;
+        }
+    }
+
+    // The recording threads.
+
+    /// The calling thread has taken `job`.
+    ///
+    /// # Safety
+    /// A job of the engine's that was just taken out of its ring.
+    unsafe fn takes(&self, mine: &RefCell<Mine>, job: usize) {
+        let Some(e) = self.engines.get() else { return };
+        let mine = &mut *mine.borrow_mut();
+        let Some(at) = e.place(job) else {
+            mine.job = 0;
+            return;
+        };
+        // SAFETY: by contract.
+        (mine.job, mine.semaphore, mine.taken) = (at + 1, unsafe { e.semaphore(job) }, tick());
+    }
+
+    /// It records it, in `f`. (The engine is told that it is done behind this: until then the job's phase and its view stay.)
+    fn records<T>(&self, mine: &RefCell<Mine>, f: impl FnOnce() -> T) -> T {
+        let Some(at) = std::mem::take(&mut mine.borrow_mut().job).checked_sub(1) else { return f() };
+        {
+            let mine = &mut *mine.borrow_mut();
+            mine.begins();
+            let round = self.begun.load(Relaxed);
+            if mine.round != round {
+                (mine.round, mine.ran, mine.since) = (round, cycles(), 0);
+            }
+        }
+        let (on, began) = (core(), tick());
+        let answer = f();
+        let done = tick();
+        let mine = &mut *mine.borrow_mut();
+        mine.open = false;
+        let took = done.saturating_sub(began);
+        // (It costs half a microsecond to ask. The short ones since the last time were at work all the time, as far as that matters here.)
+        let ran = (took >= LONG).then(|| {
+            let now = cycles();
+            let ran = now.saturating_sub(mine.ran + mine.since);
+            (mine.ran, mine.since) = (now, 0);
+            ran
+        });
+        mine.since += if ran.is_none() { took } else { 0 };
+        // (Nobody has looked at that part of the view's record lately: not for each job, and not while the ring is locked.)
+        let view = (mine.semaphore != 0 && done.saturating_sub(mine.taken) >= LONG).then(|| {
+            // SAFETY: the record of the view the semaphore is in, which stays as said above.
+            unsafe { ((mine.semaphore + VIEW_AT) as *const i32).read() }
+        });
+        // SAFETY: always there.
+        let thread = unsafe { GetCurrentThreadId() };
+        *self.done[at].0.lock().unwrap_or_else(PoisonError::into_inner) = Done { thread, view, taken: mine.taken, began, done, ran, cores: [on, core()], noted: mine.noted };
+        self.last.0.fetch_max(done, Relaxed);
+        answer
+    }
+
+    // Who shows the picture.
+
+    /// The longest round that was over no longer ago than `within`.
+    fn longest(&self, within: Duration, per_ms: f64) -> Option<(Round, u64)> {
+        let from = tick().saturating_sub((within.as_secs_f64() * 1000.0 * per_ms) as u64);
+        let rounds = self.rounds();
+        Some((rounds.longest(from)?, rounds.usual()))
+    }
+}
+
+static BOOKS: Books = Books::new();
+
+thread_local! {
+    static WAY: RefCell<Way> = const { RefCell::new(Way { round: NO_ROUND, queued: [(0, 0); JOBS] }) };
+    static MINE: RefCell<Mine> = const { RefCell::new(Mine::NEW) };
+}
+
+/// Whether anything of it is measured.
+#[inline]
+pub(super) fn on() -> bool {
+    #[cfg(test)]
+    if tests::HERE.get() {
+        return true;
+    }
+    BOOKS.on.load(Relaxed)
+}
+
+/// Whether it is to be: unless somebody says otherwise. Without it nothing of the engine's is changed for it.
+pub(super) fn wanted() -> bool {
+    super::enabled(SWITCH)
+}
+
+/// The two waits a round lies between go through ours ([`list`], [`over`]).
+static HOOKED: AtomicBool = AtomicBool::new(false);
+
+/// Both do, or why not: then nothing is measured.
+pub(super) fn hooked(both: Result<(), String>) {
+    match both {
+        Ok(()) => HOOKED.store(true, Relaxed),
+        Err(why) => tracing::warn!("long frames: what the render thread did is not said: {why}"),
+    }
+}
+
+/// Begins to, unless told not to. `base`: where the program is; `queue`: where it has its jobs.
+pub(super) fn begin(base: usize, queue: &PhaseQueue) {
+    if !wanted() {
+        return tracing::info!("long frames: what the render thread did is not said ({SWITCH})");
+    }
+    if !HOOKED.load(Relaxed) {
+        return;
+    }
+    let engines = Engines { first: base + queue.tasks, size: queue.task_size, phase_at: queue.phase_at, waits_at: queue.waits_at };
+    if BOOKS.engines.set(engines).is_ok() {
+        per_ms();
+        let clock = is_shared();
+        BOOKS.sets.store(clock, Relaxed);
+        BOOKS.on.store(true, Relaxed);
+        let but = if clock { "" } else { "; not which programs were slow to set, for want of a clock" };
+        tracing::info!("long frames: their line says what the render thread did, and for which job it slept longest{but} ({SWITCH})");
+    }
+}
+
+/// The render thread waits for the frame's list, in `f`.
+pub(super) fn list(f: impl FnOnce()) {
+    if on() { WAY.with(|way| BOOKS.list(way, f)) } else { f() }
+}
+
+/// It is about to wait for the main thread.
+pub(super) fn over() {
+    if on() {
+        WAY.with(|way| BOOKS.over(way));
+    }
+}
+
+/// It has queued `job`, the `index`th in a row, of this kind.
+pub(super) fn queues(job: usize, kind: u32, index: u32) {
+    if on() {
+        WAY.with(|way| BOOKS.queues(way, job, kind, index));
+    }
+}
+
+/// It sleeps in `f` until the next job is done, whose event this is.
+pub(super) fn sleeps<T>(event: usize, f: impl FnOnce() -> T) -> T {
+    if on() { WAY.with(|way| BOOKS.sleeps(way, event, f)) } else { f() }
+}
+
+/// The calling thread runs phase `kind`, which was in no ring, in `f`.
+pub(super) fn own<T>(kind: u32, f: impl FnOnce() -> T) -> T {
+    if on() { WAY.with(|way| MINE.with(|mine| BOOKS.own(way, mine, kind, f))) } else { f() }
+}
+
+/// The frame ends, in `f`.
+pub(crate) fn ends_frame<T>(f: impl FnOnce() -> T) -> T {
+    if on() { WAY.with(|way| BOOKS.ends_frame(way, f)) } else { f() }
+}
+
+/// The calling thread has taken `job`.
+///
+/// # Safety
+/// A job of the engine's that was just taken out of its ring.
+pub(super) unsafe fn takes(job: usize) {
+    if on() {
+        // SAFETY: by contract.
+        MINE.with(|mine| unsafe { BOOKS.takes(mine, job) });
+    }
+}
+
+/// It records it, in `f`.
+pub(super) fn records<T>(f: impl FnOnce() -> T) -> T {
+    if on() { MINE.with(|mine| BOOKS.records(mine, f)) } else { f() }
+}
+
+/// The calling thread waited for `kind` of [`slow`]'s, from `began` until `over` (nanoseconds).
+#[inline]
+pub(crate) fn noted(kind: usize, began: u64, over: u64) {
+    if over.saturating_sub(began) >= SHORT && on() {
+        MINE.with(|mine| mine.borrow_mut().note(kind, began, over));
+    }
+}
+
+/// It asked Windows for `bytes` (`what`, for `of`), from `began` until `over` (nanoseconds of the same clock).
+pub(crate) fn asked(what: &'static str, of: &'static str, bytes: u64, began: u64, over: u64) {
+    if over.saturating_sub(began) >= SHORT && on() {
+        MINE.with(|mine| asks(&mut mine.borrow_mut(), what, of, bytes, began, over));
+    }
+}
+
+fn asks(mine: &mut Mine, what: &'static str, of: &'static str, bytes: u64, began: u64, over: u64) {
+    let took = over.saturating_sub(began);
+    mine.note(ASKED, began, over);
+    if mine.open && took > mine.noted.asked.map_or(0, |a| a.took) {
+        mine.noted.asked = Some(Asked { what, of, bytes, took });
+    }
+}
+
+#[inline]
+fn times_sets() -> bool {
+    #[cfg(test)]
+    if tests::HERE.get() {
+        return true;
+    }
+    BOOKS.sets.load(Relaxed)
+}
+
+/// It sets a program in a list, in `f`.
+#[inline]
+pub(crate) fn sets<T>(f: impl FnOnce() -> T) -> T {
+    if !times_sets() {
+        return f();
+    }
+    let began = steps();
+    let answer = f();
+    let took = 100 * steps().saturating_sub(began);
+    // (In tests each one counts.)
+    if took != 0 || cfg!(test) {
+        MINE.with(|mine| mine.borrow_mut().set(took));
+    }
+    answer
+}
+
+/// For a long frame's line: what the longest round was that ended no longer ago than `within`.
+pub(crate) fn longest(within: Duration) -> Option<String> {
+    let per_ms = per_ms();
+    let (round, usual) = on().then(|| BOOKS.longest(within, per_ms))??;
+    Some(round.say(per_ms, usual, crate::render::slow_cores(), super::order::name))
+}
+
+/// How much of that round has a name there: the frame's delay by it is not unexplained.
+pub(crate) fn named(within: Duration) -> Duration {
+    let per_ms = per_ms();
+    let round = on().then(|| BOOKS.longest(within, per_ms)).flatten();
+    round.map_or(Duration::ZERO, |(round, _)| Duration::from_secs_f64(round.named(per_ms) as f64 / per_ms / 1000.0))
+}
+
+#[cfg(test)]
+#[path = "round_tests.rs"]
+pub(crate) mod tests;

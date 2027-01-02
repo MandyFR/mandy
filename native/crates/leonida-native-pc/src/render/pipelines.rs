@@ -270,18 +270,24 @@ impl Made {
     pub fn set(&self, list: &ID3D12GraphicsCommandList) -> bool {
         let Some(State { state, used, sets, .. }) = self.there() else { return false };
         let began = slow::begins();
-        // SAFETY: a live list. (It does not hold on to the state: that stays until the card is through with every list that may have it.)
-        let set = || unsafe { list.SetPipelineState(state) };
+        let set = || {
+            #[cfg(test)]
+            std::thread::sleep(tests::TAKES_TO_SET.get());
+            // SAFETY: a live list. (It does not hold on to the state: that stays until the card is through with every list that may have it.)
+            unsafe { list.SetPipelineState(state) };
+        };
         let mut first = false;
-        used.get_or_init(|| {
-            first = true;
-            set();
-            // (In a list that is noted, too: the others wait here until the driver has it.)
-            super::noted::done_here();
+        crate::engine::round::sets(|| {
+            used.get_or_init(|| {
+                first = true;
+                set();
+                // (In a list that is noted, too: the others wait here until the driver has it.)
+                super::noted::done_here();
+            });
+            if !first {
+                set();
+            }
         });
-        if !first {
-            set();
-        }
         if began.is_some() {
             slow::is_over(began, || format!("to set {}", self.past()));
             sets.fetch_add(1, Ordering::Relaxed);
@@ -2707,6 +2713,8 @@ pub(crate) mod tests {
     }
 
     thread_local! {
+        /// So long the driver takes to set a program, on this thread ([`Made::set`]).
+        pub(super) static TAKES_TO_SET: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
         /// What is free of the PC's memory and of what can be promised, for this thread ([`Pipelines::most_now`]).
         pub(super) static FREE: std::cell::Cell<Option<[u64; 2]>> = const { std::cell::Cell::new(None) };
         /// For this thread no time is short enough for the driver to give up ([`TOO_LONG`]).
@@ -2947,6 +2955,25 @@ pub(crate) mod tests {
         drop(idle);
         assert_eq!(never.failed(), Some("given up: the renderer ends"));
         assert!(never.wait(Duration::from_secs(20)).is_none());
+    }
+
+    /// The driver may compile a program anew as it is set, or another thread has it do so: a long frame's line counts both. (In tests each time.)
+    #[test]
+    fn a_long_frame_hears_of_programs_that_are_slow_to_set() {
+        let (Some(device), Some(pack)) = (device(), small_pack("slow to set")) else { return };
+        let pipelines = Pipelines::new(&device, pack, 1).unwrap();
+        let (made, card) = (pipelines.get(&described(V_TRIANGLE, None, depth_alone()), false), Card::new(device));
+        assert!(made.wait(Duration::from_secs(20)).is_some());
+        // SAFETY: a list of ours that never runs.
+        unsafe { card.list.Reset(&card.allocator, None).unwrap() };
+        // (A clock that goes on by a millisecond at the most is off by as much for each.)
+        TAKES_TO_SET.set(Duration::from_millis(4));
+        let line = crate::engine::round::tests::noted_in(|| assert!([(); 3].iter().all(|()| made.set(&card.list))));
+        TAKES_TO_SET.set(Duration::ZERO);
+        let took = line.strip_prefix("; in it 3 slow settings of programs ").and_then(|rest| rest.split(" ms").next()?.parse::<f64>().ok());
+        assert!(took.is_some_and(|ms| ms >= 9.0), "{line}");
+        // SAFETY: as above.
+        unsafe { card.list.Close().unwrap() };
     }
 
     /// Pipelines with this program are refused so many times first, with this error. (Whoever sets it has [`ONE_REFUSES`].)

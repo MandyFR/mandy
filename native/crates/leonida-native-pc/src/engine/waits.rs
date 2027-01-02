@@ -361,9 +361,10 @@ unsafe fn semaphore(call: &(usize, [u8; 5], usize), of: usize) {
 
 unsafe extern "system" fn for_the_list(of: usize) {
     // SAFETY (all three): in place of the engine's call.
-    at(|s| &s.render_at, LIST.0, || unsafe { semaphore(&LIST, of) });
+    super::round::list(|| at(|s| &s.render_at, LIST.0, || unsafe { semaphore(&LIST, of) }));
 }
 unsafe extern "system" fn for_the_main_thread(of: usize) {
+    super::round::over();
     at(|s| &s.render_at, MAIN.0, || unsafe { semaphore(&MAIN, of) });
 }
 unsafe extern "system" fn for_the_render_thread(of: usize) {
@@ -419,7 +420,9 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         tracing::warn!("the engine: {LOOKS}={} says nothing: microseconds, 20000 at the most", asked.unwrap_or_default());
         Duration::ZERO
     });
-    if !counts && !places && look.is_zero() {
+    let rounds = super::round::wanted();
+    let main_threads = counts || places || !look.is_zero();
+    if !main_threads && !rounds {
         return Ok(());
     }
     let state = State {
@@ -442,7 +445,7 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     if STATE.set(state).is_err() {
         return Ok(());
     }
-    for (rva, ours, engines) in [(GRAPH, graph as *const () as usize, &WAIT_GRAPH), (ONE_OF, one_of as *const () as usize, &WAIT_ONE_OF)] {
+    for (rva, ours, engines) in [(GRAPH, graph as *const () as usize, &WAIT_GRAPH), (ONE_OF, one_of as *const () as usize, &WAIT_ONE_OF)].into_iter().filter(|_| main_threads) {
         // SAFETY: by contract; the bytes are compared, and ours take what the engine's do.
         unsafe { leonida_native_loader::detour(base + rva, &ENTRY, &[], ours, engines) }.map_err(|e| format!("the engine: a wait at +{rva:#x}: {e}"))?;
     }
@@ -455,6 +458,10 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         // SAFETY: as above.
         unsafe { leonida_native_loader::call_site(base + call.0, &call.1, ours) }.map_err(|e| format!("the engine: a wait at +{:#x}: {e}", call.0))?;
     }
+    if rounds {
+        // SAFETY: as above.
+        super::round::hooked(if counts { Ok(()) } else { unsafe { both_ends_of_a_round(base) } });
+    }
     if counts {
         std::thread::Builder::new().name("pc-waits".into()).spawn(watch).map_err(|e| format!("the engine: its waits: {e}"))?;
     }
@@ -464,6 +471,24 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         look.as_micros(),
         if places { "remembered" } else { "not remembered" }
     );
+    Ok(())
+}
+
+/// The render thread's waits for the frame's list and for the main thread go through ours ([`super::round`]): both, or none where the code is not what we know.
+///
+/// # Safety
+/// As [`install`].
+unsafe fn both_ends_of_a_round(base: usize) -> Result<(), String> {
+    for (at, known, _) in [LIST, MAIN] {
+        let mut code = [0; 5];
+        if !super::image::read(base + at, &mut code) || code != known {
+            return Err(format!("other code at +{at:#x}"));
+        }
+    }
+    for ((at, known, _), ours) in [(LIST, for_the_list as *const () as usize), (MAIN, for_the_main_thread as *const () as usize)] {
+        // SAFETY: by contract; the bytes are compared, and ours take what the engine's do.
+        unsafe { leonida_native_loader::call_site(base + at, &known, ours) }.map_err(|e| format!("+{at:#x}: {e}"))?;
+    }
     Ok(())
 }
 
@@ -568,6 +593,32 @@ mod tests {
         assert_eq!(s.main_at.0.load(Relaxed), 0);
         std::thread::scope(|t| _ = t.spawn(|| s.waits(Some(&AtomicU32::new(1)), || ())));
         assert_eq!(s.waits.load(Relaxed), 1);
+    }
+
+    /// Where one of the two calls is another neither is ours, and a player who rules the line out has neither.
+    #[test]
+    fn a_round_has_both_its_ends_or_none() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, VirtualAlloc};
+        const PAGE: usize = LIST.0 & !0xFFF;
+        const { assert!(MAIN.0 & !0xFFF == PAGE) };
+        // SAFETY (all): memory of the test's own, as far as the two calls lie into the program, which has those and nothing else in it.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), PAGE + 0x1000, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert!(base != 0 && !unsafe { VirtualAlloc((base + PAGE) as *const _, 0x1000, MEM_COMMIT, PAGE_EXECUTE_READWRITE) }.is_null());
+        for (at, known, _) in [LIST, MAIN] {
+            unsafe { ((base + at) as *mut [u8; 5]).write(known) };
+        }
+        let code = |at: usize| unsafe { ((base + at) as *const [u8; 5]).read() };
+        let flip = |at: usize| unsafe { *((base + at) as *mut u8) ^= 1 };
+        for at in [LIST.0, LIST.0 + 4, MAIN.0, MAIN.0 + 4] {
+            flip(at);
+            let was = [LIST.0, MAIN.0].map(code);
+            assert!(unsafe { both_ends_of_a_round(base) }.is_err_and(|why| why.contains("other code at +0x23cf")), "+{at:#x}");
+            assert_eq!([LIST.0, MAIN.0].map(code), was);
+            flip(at);
+        }
+        assert_eq!([LIST.0, MAIN.0].map(code), [LIST.1, MAIN.1]);
+        assert_eq!(unsafe { both_ends_of_a_round(base) }, Ok(()));
+        assert!(code(LIST.0) != LIST.1 && code(MAIN.0) != MAIN.1);
     }
 
     /// (By the clock, with a sleep: longer than asked for on a busy PC, never shorter.)

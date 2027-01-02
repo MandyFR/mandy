@@ -155,8 +155,9 @@ pub(super) fn clock(at: Instant) -> u64 {
 pub(super) fn waited(on: usize, began: Instant, over: Instant) {
     thread_local!(static MINE: Mine = const { Cell::new((0, 0)) });
     // (The later one last: whoever asks first sets the clock.)
-    let began = clock(began);
-    MINE.with(|mine| BOOKS.note(mine, on, began, clock(over)));
+    let (began, over) = (clock(began), clock(over));
+    MINE.with(|mine| BOOKS.note(mine, on, began, over));
+    crate::engine::round::noted(on, began, over);
 }
 
 #[cfg(test)]

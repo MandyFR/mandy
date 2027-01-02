@@ -1873,6 +1873,35 @@ there, the nearest first, as addresses in the program. `outside of that tick the
 another one, since about then. Only its waits for jobs and for the render thread are seen: a lock, a sleep or a file it reads have no such words, and why
 the jobs took that long the line does not say. Neither is taken off what is unexplained. `LEONIDA_NATIVE_WAIT_PLACES=0`: they are not looked at.
 
+`the render thread's longest round took 58.1 ms, 4.9 of it at work (0.1 before it for the frame's list): 52.3 asleep for 71 jobs, 1.2 handing their lists
+over, 3.9 in phases of its own (end of the frame's draws 3.5, begin of the frame's draws 0.4; the frame's end 2.1 of all), 0.7 elsewhere; it slept longest
+for lighting, 47.3 ms: queued at 0.2, taken at 0.3 by thread 4711, stood 12.0 ms until the lists of view 7 were there, begun at 12.3, done at 47.9, 6 % of
+it at work; in it 12 slow settings of programs 31.0 ms (the longest 13.1), waiting for textures 4.1 ms (1); all jobs were done 48.0 ms after the first was
+queued, 16.2 as a rule` (`engine/round.rs`): what the render thread did in the longest of its rounds since about the picture before, for a long wait of the
+main thread's for it says nothing of what it was for. It queues a frame's recording jobs, sleeps for one after another, hands the lists of each over, and
+runs a few phases itself. Most of a round it sleeps. So the one job is told of that it slept for longest: moments are in milliseconds after the first job
+was queued. `stood`: a job that draws what is seen in a view cannot begin before the engine's workers have gathered that (`+0x317F0` is the end of it), and
+its thread stands until then; a job that waits for no view has no such words. `at work`: how much of the time from its beginning until it was done its
+thread was on a processor (with a job of a millisecond or more); on one with cores of two kinds `begun on a slow core`, `done on a slow core` or both behind
+it. `slow settings of programs`: Windows' clock, which goes on by half a millisecond to a whole one at a time (under Wine perhaps by more), went on within
+`SetPipelineState`: that is the driver, which may compile a program anew there, or another thread that sets the same one for the first time. Their sum is
+right as a rule, a single one is by a step at the most off; one or two of a step each mean nothing. Then up to three kinds of waits of ours and what Windows
+was asked for, each of 50 microseconds or more; a wait inside another counts once. Of the phases of its own the three longest have their times, and behind
+them stands the same for those. `as a rule` is the middle one of the last 31 rounds.
+
+How to read it. A large `stood` is no fault of that job's: it waited for the engine's workers, and what is late is the gathering of what that view sees.
+Then look whether the same view comes again in the next long frames. (How many processors the program and others had stands behind it in the same line, but
+over one frame that is coarse: lean on it over many frames alone.) A view's number is its place in a table of the engine's. With little `stood` the job
+itself took long: with `at work` near 100 % it had much to do, or sat on a slow core; with `at work` low it slept, and what stands behind `in it` says for
+what; if that is little too, it slept for something nobody notes: a lock, the driver, or Windows. `taken` long behind `queued` means that all recording
+threads were busy. If the round has little sleep and much `in phases of its own` or `elsewhere`, no job was late: the render thread did it itself, or stood
+there, which the time `at work` behind the round's own tells apart.
+
+What has a name there is taken off what is unexplained, if it is longer than what was noted elsewhere: of the sleep for that job the time it stood for its
+view, the slow settings and the waits inside it; or the phases of its own, if those were longer. A job that simply had much to do has no such name, and
+stays unexplained; then `at work` is high. Programs of the lighting that a thread of ours sets (`noted.rs`) are not in it, but for the first time each is
+set. `LEONIDA_NATIVE_LONG_ROUNDS=0`: none of this is measured. Then no place of the engine's is changed for it either.
+
 Whoever waits for a lock can say how long, and not for whom. Two locks of the files' textures, the books and the jobs, remember where in the code they were
 locked last (`slow::Kept`; a write of eight bytes each time). A wait of 50 ms or more for one of them has a line with the next frame, for each of the two
 every 15 seconds at the most and then with the longest: `the textures' books were waited for <n> ms at files.rs:<line>, until <time of day>; when that began
@@ -2100,6 +2129,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_JOB_SHARE=0` | the engine's own numbers count again: without it every job counts for a whole worker when the engine decides how many to wake, so jobs that can run side by side do (`engine/job_share.rs`); the engine has five sixteenths for most |
 | `LEONIDA_NATIVE_WAIT_LOOK=<microseconds>` | the main thread looks on for so long whether its jobs are done before it sleeps (`engine/waits.rs`; it keeps a processor busy). Without it 50 where the lighting's lists are noted by themselves (12 logical processors, six fast cores), else 0; `0`: it sleeps at once, as the engine has it |
 | `LEONIDA_NATIVE_WAIT_PLACES=0` | a long frame's line does not say where the engine's main thread waited longest (`engine/waits.rs`, "Long frames") |
+| `LEONIDA_NATIVE_LONG_ROUNDS=0` | nor what the render thread did meanwhile, and for which job it slept longest (`engine/round.rs`, "Long frames") |
 | `LEONIDA_NATIVE_WAITS=1` | says with the log's other lines where the main and the render thread wait, for how long a frame, and what the engine's workers do meanwhile (`waits: ...`). Off without it; it is only there to measure with |
 | `LEONIDA_SPARE_JOBS=0` | a thread that finds the engine's pool of jobs empty waits for one, and the engine ends the game after 10,000 looks (the usual engine's fix, `leonida-native-usual`: without this the job is one of 16,384 of ours) |
 | `LEONIDA_JOB_ROOM=0` | the engine's own number of places for its jobs, and for what somebody waits for, where the engine ends the game at once with none left (the usual engine's: four times as many each) |

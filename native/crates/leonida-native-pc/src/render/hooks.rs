@@ -1102,6 +1102,10 @@ extern "system" fn query_ends(ctx: usize, q: usize, i: u32) {
 
 /// The frame is over: the engine has it shown.
 extern "system" fn frame_ends() -> u64 {
+    crate::engine::round::ends_frame(the_frame_ends)
+}
+
+fn the_frame_ends() -> u64 {
     super::busy::here(super::busy::Role::EndsFrames);
     listening("the frame's end", |s| {
         let ctx = s.frame_end.context();

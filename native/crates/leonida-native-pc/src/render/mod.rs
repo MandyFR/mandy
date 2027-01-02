@@ -142,7 +142,7 @@ pub(crate) mod idle;
 mod pace;
 #[allow(unused_imports, reason = "the line is for the menu")]
 pub(crate) use pace::{even_line, keep_even};
-pub(crate) use tick::has_room;
+pub(crate) use tick::{has_room, slow_cores};
 mod passes;
 pub(crate) mod path_tracing;
 pub mod pictures;

@@ -143,6 +143,8 @@ impl Tally {
 
 struct State {
     ring: &'static PhaseRing,
+    /// Where a phase's record has its number.
+    phase_id: usize,
     names: &'static [(u32, &'static str)],
     /// The engine's function that locks the ring, and its count of recording threads.
     lock: usize,
@@ -370,6 +372,7 @@ impl State {
     fn new(ring: &'static PhaseRing, names: &'static [(u32, &'static str)], lock: usize, threads: usize, on: bool, rules: Option<Rules>) -> State {
         State {
             ring,
+            phase_id: 0,
             names,
             lock,
             threads,
@@ -526,6 +529,7 @@ impl State {
                 self.count(if may == May::Longest { What::OwnPlace } else { What::Ahead }, 1);
             }
             super::phases::takes(job(0));
+            super::round::takes(job(0));
             let kind = kind(job(0));
             super::async_kept::taken(kind as u32, chosen > 0);
             let its = self.kinds.get(kind)?;
@@ -549,7 +553,7 @@ impl State {
         let own = if self.on && (long || short_too()) { raise(long) } else { None };
         let noted = crate::render::noted::job(took.kind);
         BUILDS.set(false);
-        let answer = super::phases::records(f);
+        let answer = super::round::records(|| super::phases::records(f));
         if let Some(own) = own {
             // SAFETY: the calling thread's own.
             let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(own)) };
@@ -633,9 +637,13 @@ extern "system" fn made(job: usize, record: usize, number: u32, index: u32, coun
             s.begins();
         }
         s.jobs.fetch_add(1, Relaxed);
+        // SAFETY: the job the engine has just filled in.
+        let kind = || unsafe { ((job + s.ring.task_id) as *const u32).read() };
+        if super::round::on() {
+            super::round::queues(job, kind(), index);
+        }
         if super::phases::on() {
-            // SAFETY: the job the engine has just filled in.
-            super::phases::queues(job, unsafe { ((job + s.ring.task_id) as *const u32).read() }, index);
+            super::phases::queues(job, kind(), index);
         }
     }
 }
@@ -657,6 +665,8 @@ extern "system" fn record(what: usize) -> u64 {
     // (The render thread has some of its own, which never were in the ring.)
     match (STATE.get(), TOOK.take()) {
         (Some(s), Some(took)) => s.record(took, engines),
+        // SAFETY: the phase's record, with its number in it.
+        (Some(s), None) => super::round::own(unsafe { ((what + s.phase_id) as *const u32).read() }, engines),
         _ => engines(),
     }
 }
@@ -681,8 +691,9 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
     let queue = &usual.phase_queue;
     let rules = (on && super::enabled("LEONIDA_NATIVE_JOB_RULES")).then(|| Rules::of(queue, base));
     let ruled = rules.is_some();
-    let _ = STATE.set(State::new(ring, phases.names, lock, base + ring.threads, on, rules));
+    let _ = STATE.set(State { phase_id: phases.id, ..State::new(ring, phases.names, lock, base + ring.threads, on, rules) });
     super::phases::begin(base + queue.tasks, queue.task_size);
+    super::round::begin(base, queue);
     // SAFETY (all of it): by contract; ours take and give what the engine's do.
     unsafe {
         super::before(base, &phases.invoke, record as *const () as usize, &RECORD, WHAT)?;
@@ -692,11 +703,14 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
     }
     // (Both want the call by which the render thread waits for a job: the first goes on through the second's.)
     let late = crate::classic::wakes::install(usual, base);
-    if !late && super::phases::on() {
+    if !late && (super::phases::on() || super::round::on()) {
         let wait = &queue.wakes.wait;
         // SAFETY: as above.
-        unsafe { leonida_native_loader::call_site(base + wait.rva, &wait.bytes(), super::phases::waits_through(base + wait.target)) }
-            .map_err(|e| format!("the engine: {WHAT} at +{:#x}: {e}", wait.rva))?;
+        let placed = unsafe { leonida_native_loader::call_site(base + wait.rva, &wait.bytes(), super::phases::waits_through(base + wait.target)) };
+        // (Only words in the log hang on it.)
+        if let Err(e) = placed {
+            tracing::warn!("the engine: {WHAT} at +{:#x}: {e}; nobody says for which job the render thread slept", wait.rva);
+        }
     }
     tracing::info!(
         "the engine: {}{}{}; its recording threads are woken {}",

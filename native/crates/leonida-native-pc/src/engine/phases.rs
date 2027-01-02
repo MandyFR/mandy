@@ -429,7 +429,7 @@ pub(crate) fn ours<T>(f: impl FnOnce() -> T) -> T {
 /// In place of the engine's wait for a job, whose event this is.
 extern "system" fn waits(event: usize) -> usize {
     // SAFETY: the function the call was to, with its argument.
-    let engines = || unsafe { std::mem::transmute::<usize, extern "system" fn(usize) -> usize>(WAIT.load(Acquire))(event) };
+    let engines = || super::round::sleeps(event, || unsafe { std::mem::transmute::<usize, extern "system" fn(usize) -> usize>(WAIT.load(Acquire))(event) });
     let Some(r) = RECORDS.get() else { return engines() };
     // (They are waited for in their order.)
     let at = WAITED_FOR.fetch_add(1, Relaxed);
@@ -445,7 +445,7 @@ extern "system" fn waits(event: usize) -> usize {
 
 /// What is to be called to wait for a job where the engine calls `engines`: that, or ours in front of it.
 pub(crate) fn waits_through(engines: usize) -> usize {
-    if !on() {
+    if !on() && !super::round::on() {
         return engines;
     }
     WAIT.store(engines, Release);
