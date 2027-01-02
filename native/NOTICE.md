@@ -2110,9 +2110,9 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
   program's own copies of textures.
 
 `crates/leonida-native-pc`: memory of a card that is full, and frames that stand still (`render/hair_pieces.rs`; `render/target_spares.rs`; `render/ahead.rs` `fades`; `render/dlss.rs` `asks_context`;
-`render/files_card.rs` `NewTextures::relieve`; `render/finished.rs` `missed`; `render/space.rs` `copy_from_card`; `render/textures.rs` `twins_memory`; `render/list_bias.rs`; `render/card.rs` `goes_first`)
+`render/files_card.rs` `NewTextures::relieve`; `render/finished.rs` `missed`; `render/space.rs` `copy_from_card`; `render/textures.rs` `twins_memory`; `render/list_bias.rs`; `render/ray_notes.rs`; `render/card.rs` `goes_first`)
 
-- After Tequila (github.com/recompdev/tequila, GPL-3.0-or-later). By aa-stdioh: the hair's memory in pieces, with the engine's places for it (request 157). By recompdev: textures that lie ready (`a9528118`), the forms things fade with at the
+- After Tequila (github.com/recompdev/tequila, GPL-3.0-or-later). By aa-stdioh: the hair's memory in pieces, with the engine's places for it (request 157), and no memory for the notes of the console's builder of ray structures (`c7548a7a`). By recompdev: textures that lie ready (`a9528118`), the forms things fade with at the
   start (`6c6d5a74`), one pipeline for all depth biases of a shadow (`278f5bc4`, after EngineHook's `pipeline/make/depth_bias` and `console/list/depth_bias`), questions that do not wait for the picture that is recorded (`732d7337`), and the end to what a frame's budget holds back (`a1ff7433`), whose
   larger share for a while is albiiced's (request 124). By albiiced: reads of the card's memory that stream (requests 124 and 169), and depth's second textures without noughts (request 167). By freshdyn0: lost pipelines by
   their names (request 159). The tests and what fits them to this engine are ours.

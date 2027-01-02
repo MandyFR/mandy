@@ -163,6 +163,8 @@ const TABLE_BYTES: usize = 0x4E3_1BB0;
 const ARENA_SET: usize = 0x247_AC20;
 /// The engine's variables with the three parts of the block of the frames' data; their lengths are five words on.
 const FRAMES: usize = 0x75D_F140;
+/// The engine's pointer to the buffer for the notes of its own builder of ray structures: every buffer that is made is compared with it.
+const RAY_NOTES: usize = 0x842_07B0;
 const CREATE: usize = 0x6_DC20;
 const UNLOCK: usize = 0x4E8_ABE0;
 const RELEASE: usize = 0x4FA_FDB0;
@@ -292,7 +294,7 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
     let all = [functions, vec![(MEMORY, &*there.leak(), false), (COPIES, COPIES_CODE, false), (INSISTS, INSISTS_CODE, false), (FIT, FIT_CODE, false), (HEAPS_TURN, HEAPS_TURN_CODE, true), (HEAPS_TURNED_TOO, HEAPS_TURNED_TOO_CODE, false), (HEAPS_TURNED, HEAPS_TURNED_CODE, false), (DESCRIBE_DRAW, HEAPS_TURN_CODE, true), (DESCRIBES, DESCRIBES_CODE, false)]].concat();
     let all = [all, vec![(rings::STAMPED, rings::ENTRY, true)]].concat();
     let all = [all, on256::places().into_iter().chain(rows_asked::places()).map(|(place, was)| (place, was, false)).collect()].concat();
-    let base = image(&all, &[0xA94_3AA8, 0xA94_37B0, 0x75E_7408, FRAMES, SIZES, LISTS_GONE, TRANSIENT, MATERIALS, FRAME_HEAPS, COUNTED, COUNT, VIEW_POOL, MATERIALS_USED, BYTES_MOST]);
+    let base = image(&all, &[0xA94_3AA8, 0xA94_37B0, 0x75E_7408, RAY_NOTES, FRAMES, SIZES, LISTS_GONE, TRANSIENT, MATERIALS, FRAME_HEAPS, COUNTED, COUNT, VIEW_POOL, MATERIALS_USED, BYTES_MOST]);
     BASE.store(base, Relaxed);
     put(base + 0xA94_3AA8, d.records);
     let lists = Arc::new(Submission::new(&d.gpu.device, d.gpu.queue.clone(), d.r.space.mapper().clone()).unwrap());

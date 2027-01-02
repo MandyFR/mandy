@@ -994,7 +994,7 @@ extern "system" fn created(object: usize, init: *const Init) -> u64 {
     let ours = STATE.get().and_then(|s| unsafe { constants_memory(s.base, object, init) }).map(|at| [0, 0, at]);
     let init = ours.as_ref().map_or(init, std::ptr::from_ref);
     let result = original!(O_CREATE, fn(usize, *const Init) -> u64, object, init);
-    if result & 0xff != 0 && !hair_pieces::taken(object) {
+    if result & 0xff != 0 && !hair_pieces::taken(object) && !ray_notes::taken(object) {
         // SAFETY: the buffer the engine has just made.
         listening("a buffer's creation", |s| unsafe { s.buffers.created(object) });
     }
@@ -1256,6 +1256,8 @@ macro_rules! table {
 
 #[path = "hair_pieces.rs"]
 mod hair_pieces;
+#[path = "ray_notes.rs"]
+mod ray_notes;
 #[path = "hooks_rays.rs"]
 pub(super) mod rays;
 

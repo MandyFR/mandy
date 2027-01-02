@@ -1323,6 +1323,9 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
   the card's own address, so the engine's instance descriptions and views name the right structure without any translation. Sizes come from the
   driver.
 * **The engine's arena.** Structures that change each frame lie in one stretch the engine deals out itself; it gets a stretch of the same buffer.
+* **The notes of the console's builder have no memory** (`ray_notes.rs`). The engine keeps a buffer of 64 MiB for them on every card, rays on or off, and hands its address to the two functions that build,
+  which ours stand in place of. Ours take their notes elsewhere, and nothing else asks where that buffer is. So it keeps its address and gets no memory of the card's; the log says "64 MiB of the card's memory
+  spared" when the engine makes it. It is known by where the engine keeps it, its size, its use and its memory flags. Anything else has memory as before, and the log says why. `LEONIDA_NATIVE_RAY_NOTES=0`: it has some, too.
 * **Structures of the game's files** are in the console's format. What we build comes from the geometry the file's record names, at the time the
   engine asks for the copy.
 * **Packed geometry.** Triangles packed by the console's tool and positions of 8 bytes are unpacked on the card before the build
@@ -2222,6 +2225,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_STREAM_READS=0` | what the processor reads of the card's memory (constants that are copied, instances of structures) comes by plain loads, a few bytes over the bus at a time, and not 64 at once (`space.rs`, `copy_from_card`) |
 | `LEONIDA_NATIVE_FILES_GO_FIRST=0` | the files' textures count as much as what DLSS, frame generation and the driver make for themselves when Windows puts something away for want of room; `=1`: they count less with every card, not only those of 8 GB and more |
 | `LEONIDA_NATIVE_TARGET_SPARES=0` | a small texture the engine draws into (a lamp's shadow map) is always made when it is needed; without this one or two of each kind that comes again lie ready (`target_spares.rs`) |
+| `LEONIDA_NATIVE_RAY_NOTES=0` | the engine's buffer for the notes of the console's builder of ray structures has memory, 64 MiB that nobody uses (`ray_notes.rs`) |
 | `LEONIDA_NATIVE_HAIR_PIECES=0` | the engine's buffer of hair strands has memory as a whole, and not where its parts lie (`hair_pieces.rs`) |
 | `LEONIDA_NATIVE_RENDER_VIEW_HEAPS=3` | three heaps of views from the start on a card with 10 GiB or less too, 30 MiB of it each; `=2`: two on any card, and one more when it is missed (`views/heaps.rs`) |
 | `LEONIDA_NATIVE_BIAS_IN_LISTS=0` | every depth bias of a shadow is a pipeline of its own again (`list_bias.rs`) |
