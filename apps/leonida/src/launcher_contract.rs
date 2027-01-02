@@ -138,13 +138,23 @@ fn the_other_first_start_notes_are_the_ones_the_launcher_reads() {
 
 /// The note when a first start's precompile failed: `list_not_made` reads it
 /// (`launcher/src-tauri/src/process.rs`: the first start's end, with the list
-/// not made), whole, with the error's text in its parentheses.
+/// not made), whole, with the error's text in its parentheses. (`unmade_why` finds their end by what is behind them: `); the next start`.)
 #[test]
 fn the_failed_note_is_the_one_the_launcher_reads() {
     assert!(
-        FIRST_START.contains("say!(\"The pipeline list's precompile failed ({e:#}); the next start tries again.\")"),
+        FIRST_START.contains("format!(\"The pipeline list's precompile failed ({why}); the next start {next}.\")"),
         "first_start.rs no longer writes the failed note list_not_made reads"
     );
+    // (And the one of a PC that never had the memory, which the launcher reads as one that could not be set up.)
+    assert!(FIRST_START.contains("\"The pipeline list's precompile could not be set up (the PC had no memory for it at the last {DRY} starts, so close other programs before the next one); the game starts without it.\""));
+    // (By these the launcher knows that the next start does not try it again: until the driver or the list changes, `Unmade::LastTry`, or only for now, `Unmade::Rests`.)
+    for next in [
+        "\"begins the game without it, for that was the second time\"",
+        "\"does not try it again for now, for that was the second time: ",
+        "\"begins the game without it for now, until ",
+    ] {
+        assert!(FIRST_START.contains(next), "first_start.rs no longer says {next}");
+    }
 }
 
 /// The note when a first start's precompile was stopped: `list_not_made`

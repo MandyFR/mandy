@@ -2224,3 +2224,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After [EngineHook](https://git.gtahub.st/system/EngineHook-archive) 3.2 (`9c2af4a`, `dfd0ad8`, GPL-3.0-or-later), by the EngineHook authors: the idea and its limits, from
   `improve/arms.rs` and `improve/twins.rs` of its decompiler. That one works on a tree of statements and ours on blocks and joins: no code is taken.
+
+`../crates/leonida-gpu/src/pipeline/unanswered.rs`, `../apps/leonida/src/warm.rs` and `first_start.rs`
+
+- After Coroq (v1.6.0, `e4a1d5b`, its `PrepRestarts.cs` and `pipeline/offline.rs`, GPL-3.0-or-later): a preparation goes on as long as it gets further, and
+  leaves what a lost card did not make to another process. Written here in these files' words, with the tests.
