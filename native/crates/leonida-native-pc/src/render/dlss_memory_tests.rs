@@ -64,12 +64,18 @@ fn what_the_real_library_asks_for() {
     let used = || asks.budget().map_or(0, |(_, used)| used >> 20);
     for (render, output) in [([1704, 960], [2560, 1440]), ([2560, 1440], [3840, 2160])] {
         for (model, letter) in [(11, "K"), (12, "L"), (13, "M")] {
-            let before = used();
-            let feature = dlss::tried(&gpu, model, render, output);
-            let [n, bytes, _] = BOOKS.of(Kind::Upscaler);
-            println!("{render:?} to {output:?}, model {letter}: {n} things with {} MiB through us; on the card {} MiB more", bytes >> 20, used().saturating_sub(before));
-            feature();
-            assert_eq!(BOOKS.of(Kind::Upscaler)[0], 0, "all of it goes with the feature");
+            // (The library keeps a thing or two for the next feature: as many after the second as after the first, or each one would leave more.)
+            let left = [0, 1].map(|_| {
+                let before = used();
+                let feature = dlss::tried(&gpu, model, render, output);
+                let [n, bytes, _] = BOOKS.of(Kind::Upscaler);
+                println!("{render:?} to {output:?}, model {letter}: {n} things with {} MiB through us; on the card {} MiB more", bytes >> 20, used().saturating_sub(before));
+                feature();
+                let [n, bytes, _] = BOOKS.of(Kind::Upscaler);
+                println!("    {n} with {} KiB stay when it goes", bytes >> 10);
+                n
+            });
+            assert_eq!(left[0], left[1], "what a feature had goes with it");
         }
     }
     ours::TEST_BOOKS.set(None);

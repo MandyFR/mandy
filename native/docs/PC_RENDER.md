@@ -882,7 +882,8 @@ the end of the line, with how many: that is in the rest too.
 A second line, `on the card: …`, has the same of what is made *for* the card: heaps for buffers and what of them nobody has, the frames' data, heaps for the textures
 of the game's files, textures the engine makes, structures for rays, tables, what our own programs use, what DLSS works in, the window's pictures. The driver, the pipelines and other
 upscalers are in its rest. (DLSS, Ray Reconstruction and DLSS frame generation ask us for their memory, `dlss_memory.rs`: so it has a name, and it counts as much as what is drawn into, where Windows
-took it off a full card before the engine's pictures. `LEONIDA_NATIVE_DLSS_MEMORY=0`: the library makes its own, under the rest as before. Not seen in the game yet.) On an RTX 3090 such memory counts from when it is made, whether anything was in it or not; other cards were not seen. When there is more
+took it off a full card before the engine's pictures. `LEONIDA_NATIVE_DLSS_MEMORY=0`: the library makes its own, under the rest as before. Asked by a test on an RTX 4070 Laptop, it is 149 MiB with model K, 281 with L and 288 with M from
+1704x960 to 2560x1440, and 319, 632 and 647 from 2560x1440 to 3840x2160; Windows counts as much, and all but 576 KiB goes with the feature. Not seen in the game yet.) On an RTX 3090 such memory counts from when it is made, whether anything was in it or not; other cards were not seen. When there is more
 of it than Windows counts on the card at all, the line says how much is not there at the least. That it was moved out is not said: a driver may have put it beside
 the card in the first place. Then it is in the rest of the first line, which says up to how much of that may be ours. What Windows moved out itself it goes on
 counting as the card's: that is named by itself. An old picture that sleeps is put away (`Evict`): it is in neither number until it wakes.

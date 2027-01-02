@@ -832,7 +832,8 @@ pub(in crate::render) mod tests {
             for t in 0..3u32 {
                 let (v, number, all, last, busy) = (&v, &number, &all, &last, &busy);
                 s.spawn(move || {
-                    for n in 0..20_000u32 {
+                    // (And on, until the heaps have changed often enough: making the third one takes a while, and more on a busy card.)
+                    for n in (0..5_000_000u32).take_while(|&n| n < 20_000 || v.heaps.turns.load(Relaxed) < 8) {
                         let i = n.wrapping_mul(2_654_435_761).wrapping_add(t * 77) as usize % all.len();
                         let _making = v.places.making(all[i]);
                         let of = (n + t) % 1000;

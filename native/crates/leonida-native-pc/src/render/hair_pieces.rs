@@ -314,6 +314,13 @@ pub(super) unsafe fn install(base: usize) {
     }
 }
 
+/// The places it looks at, what stands there, and whether the engine's function goes on behind ours.
+#[cfg(test)]
+pub(in crate::render) fn places() -> Vec<(usize, &'static [u8], bool)> {
+    let code = CODE.iter().map(|&(at, code)| (at, code, false));
+    [(MAKE, MAKE_BYTES, true), (DEAL, DEAL_BYTES, true)].into_iter().chain(code).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

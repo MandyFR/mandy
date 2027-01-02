@@ -1256,6 +1256,8 @@ macro_rules! table {
 
 #[path = "hair_pieces.rs"]
 mod hair_pieces;
+#[cfg(test)]
+pub(in crate::render) use hair_pieces::places as hair_places;
 #[path = "ray_notes.rs"]
 mod ray_notes;
 #[path = "hooks_rays.rs"]
