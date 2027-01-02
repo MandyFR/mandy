@@ -45,7 +45,7 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use leonida_game::subrender::PhaseQueue;
 use leonida_native_game::hooks::{Hooks, PhaseRing};
@@ -549,7 +549,7 @@ impl State {
         let own = if self.on && (long || short_too()) { raise(long) } else { None };
         let noted = crate::render::noted::job(took.kind);
         BUILDS.set(false);
-        let answer = super::phases::records(f);
+        let answer = super::longest::records(took.kind, Duration::from_micros(began.into()), || super::phases::records(f));
         if let Some(own) = own {
             // SAFETY: the calling thread's own.
             let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(own)) };
@@ -682,7 +682,7 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
     let rules = (on && super::enabled("LEONIDA_NATIVE_JOB_RULES")).then(|| Rules::of(queue, base));
     let ruled = rules.is_some();
     let _ = STATE.set(State::new(ring, phases.names, lock, base + ring.threads, on, rules));
-    super::phases::begin(base + queue.tasks, queue.task_size);
+    super::phases::begin(base + queue.tasks, queue.task_size, ring.task_id);
     // SAFETY (all of it): by contract; ours take and give what the engine's do.
     unsafe {
         super::before(base, &phases.invoke, record as *const () as usize, &RECORD, WHAT)?;
@@ -692,7 +692,7 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
     }
     // (Both want the call by which the render thread waits for a job: the first goes on through the second's.)
     let late = crate::classic::wakes::install(usual, base);
-    if !late && super::phases::on() {
+    if !late && (super::phases::on() || super::longest::on()) {
         let wait = &queue.wakes.wait;
         // SAFETY: as above.
         unsafe { leonida_native_loader::call_site(base + wait.rva, &wait.bytes(), super::phases::waits_through(base + wait.target)) }

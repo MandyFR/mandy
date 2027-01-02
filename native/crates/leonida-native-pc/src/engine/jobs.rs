@@ -347,9 +347,13 @@ pub(crate) fn lines() -> Vec<String> {
 unsafe extern "system" fn next(pool: *const Pool) -> usize {
     // SAFETY: the function this stands in for, and the pool it was called with.
     let (take, pool) = unsafe { (std::mem::transmute::<usize, Take>(TAKE.load(Relaxed)), &*pool) };
+    let state = STATE.get();
+    if let Some(state) = state {
+        super::longest::looks(1000 * state.ticks);
+    }
     // SAFETY: as above.
     let job = unsafe { take(pool) };
-    match STATE.get() {
+    let job = match state {
         // (A pool with one worker has work now and then: that one sleeps.)
         Some(state) if job == 0 && pool.count > 1 => {
             let turn = state.now.load(Relaxed);
@@ -357,7 +361,12 @@ unsafe extern "system" fn next(pool: *const Pool) -> usize {
             MINE.with(|mine| unsafe { look_on(state, state.look(turn), pool, take, |what, n| mine.add(turn, what, n)) })
         }
         _ => job,
+    };
+    if let Some(state) = state.filter(|_| job != 0) {
+        // SAFETY: a job of the engine's begins with the function it is for.
+        super::longest::takes(unsafe { (job as *const usize).read() }.wrapping_sub(state.base));
     }
+    job
 }
 
 /// There was nothing in `pool`: looks there and in its second one until there is something or the time is over (nought).
@@ -436,6 +445,7 @@ unsafe extern "system" fn sleep(event: usize) -> u32 {
     let answer = unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> u32>(SLEEP.load(Relaxed))(event) };
     let (now, called) = (ticks(), woken_once(event));
     count([(What::Slept, 1), (What::Late, if called == 0 { 0 } else { now.saturating_sub(called) })]);
+    super::longest::wakes();
     answer
 }
 

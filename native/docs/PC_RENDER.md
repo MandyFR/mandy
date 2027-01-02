@@ -1890,6 +1890,14 @@ there, the nearest first, as addresses in the program. `outside of that tick the
 another one, since about then. Only its waits for jobs and for the render thread are seen: a lock, a sleep or a file it reads have no such words, and why
 the jobs took that long the line does not say. Neither is taken off what is unexplained. `LEONIDA_NATIVE_WAIT_PLACES=0`: they are not looked at.
 
+`the render thread's longest wait was 38.0 ms for the recording of lighting`: the same of the render thread, for a job of the recording by its name, for the
+main thread or its list, or for jobs of its own with the place. Then what was at work so long (`engine/longest.rs`): the render thread's phases and what it
+did from one frame's to the next, the longest job of the recording (`45.0 ms from 0.1 on`: that long after the frame's first job was queued), and the longest
+stretch of a worker from one look for a job to the next, by the engine's function it began with. Each has how long its thread was on a processor and on which
+one it began and ended. Nearly all of the time: it worked, and the processor's number tells whether on a slow core. Little of it: it stood, at a lock, in
+a call to Windows, or because others had the processors. Each is the longest that ended since about then, for the picture that came late or for the one
+behind it. The same switch leaves it out.
+
 Whoever waits for a lock can say how long, and not for whom. Two locks of the files' textures, the books and the jobs, remember where in the code they were
 locked last (`slow::Kept`; a write of eight bytes each time). A wait of 50 ms or more for one of them has a line with the next frame, for each of the two
 every 15 seconds at the most and then with the longest: `the textures' books were waited for <n> ms at files.rs:<line>, until <time of day>; when that began
@@ -1918,6 +1926,28 @@ thread near 100 % works all the time, and what waits for it cannot be faster. Fa
 
 The engine gives most of its threads no names. So they are called by what they were seen to do: `does jobs`, `records lists`, `ends frames`. A mod's is
 called by the file it began in (never its folder). No thread is stopped for it, and one of low priority asks: no frame waits.
+
+## New versions
+
+`render/taken_in.rs`. For minutes after pipelines were made NVIDIA's driver compiles their programs again behind the game, better fitted to how they are
+used. A new version counts from the next `SetPipelineState` on, and that call does the rest of the work, on the thread that makes it. In a drive on an RTX 4070
+Laptop with every such call timed, 353 on pipelines that had been set before took more than a millisecond within forty seconds, 914 ms together, the longest 10.9;
+the log stopped counting there. One recording job had twelve of them, 37.6 ms, in a frame of 57. Where nobody times the calls such a frame is unexplained.
+
+So while the driver's threads work, a thread of ours sets the pipelines drawn with in the last second or two, every few milliseconds, in a list the card never gets.
+It only takes those some list has had already. Two threads that meet the same new version are nothing new, for recording threads do all the time, and the second
+waits for the first. While the driver has one in hand for that thread, a recording thread that wants the same one waits for the rest of it, as it did for another recording thread before.
+
+The very first set of a new pipeline is such a call as well (147 in that drive, 305 ms). Whoever made the pipeline does it, before anybody else has it, with every
+card (`Shared::set_once`); two threads at the same first set have brought NVIDIA's driver down, which cannot happen then. Neither is done while lists are looked into:
+written down, timed, or kept by the runtime.
+
+`LEONIDA_NATIVE_RENDER_LEARN=enough` is no way around it. In two drives with every call timed 324 calls took 902 ms with that word and 343 took 883 without, and four
+drives without the timing had the same mean (32.7 and 32.9 ms a frame) with longer longest frames (161 and 120 ms against 71 and 79). The thread does not depend on it.
+
+The log says with the other lines what came of it, of calls over half a millisecond: `of new versions beside the frame <n>, <ms> in all, the longest <ms>; of new pipelines
+by who made them ...; by whoever drew ...`. The last is counted with the switch off, too, and is in a long frame's line as `long calls of the driver`. What it gains in play is not
+measured yet.
 
 ## Looking at it
 
@@ -2121,7 +2151,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_JOB_SHARE=0` | the engine's own numbers count again: without it every job counts for a whole worker when the engine decides how many to wake, so jobs that can run side by side do (`engine/job_share.rs`); the engine has five sixteenths for most |
 | `LEONIDA_NATIVE_WAIT_LOOK=<microseconds>` | the main thread looks on for so long whether its jobs are done before it sleeps (`engine/waits.rs`; it keeps a processor busy). Without it 50 where the lighting's lists are noted by themselves (12 logical processors, six fast cores), else 0; `0`: it sleeps at once, as the engine has it |
 | `LEONIDA_NATIVE_LONG_FRAMES=<ms>` | from how long on a frame can have a line of its own ("Long frames"; as a rule 50). One still has to take half as long again as the usual ones, and 6 ms more |
-| `LEONIDA_NATIVE_WAIT_PLACES=0` | a long frame's line does not say where the engine's main thread waited longest (`engine/waits.rs`, "Long frames") |
+| `LEONIDA_NATIVE_WAIT_PLACES=0` | a long frame's line does not say where the engine's main and render threads waited longest, nor which work took longest (`engine/waits.rs`, `engine/longest.rs`, "Long frames") |
 | `LEONIDA_NATIVE_WAITS=1` | says with the log's other lines where the main and the render thread wait, for how long a frame, and what the engine's workers do meanwhile (`waits: ...`). Off without it; it is only there to measure with |
 | `LEONIDA_SPARE_JOBS=0` | a thread that finds the engine's pool of jobs empty waits for one, and the engine ends the game after 10,000 looks (the usual engine's fix, `leonida-native-usual`: without this the job is one of 16,384 of ours) |
 | `LEONIDA_JOB_ROOM=0` | the engine's own number of places for its jobs, and for what somebody waits for, where the engine ends the game at once with none left (the usual engine's: four times as many each) |
@@ -2228,6 +2258,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_FOG_FILTER=1` | the pattern in fog and smoke is evened out (`smooth/fog.rs`) |
 | `LEONIDA_NATIVE_PATH_TRACING=lite` or `full` | some of the light is traced by programs of ours, with Ray Reconstruction (`path_tracing`); `LEONIDA_NATIVE_PATH_TRACING_SPLIT=0.5` leaves the left half |
 | `LEONIDA_NATIVE_WATER_FILTER=1` | what water mirrors is gathered from its rays (`smooth/water.rs`) |
+| `LEONIDA_NATIVE_TAKEN_IN=0` | whoever draws does the work the driver leaves to who sets a pipeline, of a new one and of one it compiled anew, not its maker and a thread beside the frame (`taken_in.rs`, "New versions") |
 | `LEONIDA_NATIVE_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more, so that it compiles none again beside the game (`driver.rs`) |
 | `LEONIDA_NATIVE_RENDER_LEARN=enough`, `1` | `enough` tells it every ten seconds that it has learnt enough, which ends that work: so by itself while DLSS generates pictures, for NVIDIA's compiler can fail in it then and end the game. `1`: it is told nothing |
 | `LEONIDA_NATIVE_DRIVER_ASIDE=<0\|1>` | on by itself on Intel's cards, and with any card on a processor with four slow cores or more: what the driver compiles behind the game goes on on the slow cores, or on the last eighth of twelve or more of one kind, in Windows' efficiency mode (`driver_aside.rs`). RTX 4070 Laptop, 22 processors of two kinds, one run between two without it: 1, 0 and 6 frames over 50 ms in its three laps, against 6, 3, 13 and 13, 6, 28; as many frames a second |
