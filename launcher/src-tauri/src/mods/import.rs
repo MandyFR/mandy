@@ -177,6 +177,8 @@ pub struct Shown {
 /// The version that is there and leaves.
 #[derive(Clone, Debug, Serialize)]
 pub struct Earlier {
+    #[serde(skip)]
+    pub id: String,
     pub name: String,
     pub version: String,
 }
@@ -237,10 +239,10 @@ pub struct Status {
     pub needs: Vec<String>,
     /// What it runs on that is missing, or off.
     pub missing_needs: Vec<String>,
-}
-
     /// All its files: the page's search looks in them.
     pub parts: Vec<String>,
+}
+
 /// Where leonida.exe is and what is around it.
 pub struct Around<'a> {
     /// The mods folder.
@@ -310,12 +312,17 @@ fn is(path: &str, kinds: &[&str]) -> bool {
     kinds.contains(&extension(path).as_str())
 }
 
-fn is_code(path: &str) -> bool {
+pub(super) fn is_code(path: &str) -> bool {
     is(path, &CODE) || switch::loadable(path)
 }
 
+/// A file of the kind a mod keeps its settings in.
+pub(super) fn is_setting(path: &str) -> bool {
+    is(path, &SETTINGS) && !is_code(path)
+}
+
 /// A name the launcher gives a mod that is off: in what is given, it would be taken for one.
-fn is_parked(path: &str) -> bool {
+pub(super) fn is_parked(path: &str) -> bool {
     path.rsplit_once('.').is_some_and(|(name, _)| is(path, &["disabled", "off"]) && switch::loadable(name))
 }
 
@@ -1085,7 +1092,7 @@ fn plan(given: &mut Given, around: &Around) -> Result<Plan> {
     })
 }
 
-fn is_as_written(path: &Path, written: &Written) -> bool {
+pub(super) fn is_as_written(path: &Path, written: &Written) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
         && file_hash(path).is_some_and(|sha| sha.eq_ignore_ascii_case(&written.sha256))
 }
@@ -1111,15 +1118,15 @@ fn new_id(name: &str, manifest: &Manifest) -> String {
 }
 
 /// Whether one of the files the game loads the mod by is there and off.
-fn is_off(dir: &Path, installed: &Installed) -> bool {
+pub(super) fn is_off(dir: &Path, installed: &Installed) -> bool {
     let mut loaded = installed.files.iter().filter(|file| switch::loadable(&file.path));
     loaded.any(|file| !dir.join(&file.path).exists() && switch::parked(dir, &file.path).is_some())
 }
 
 // ---------------------------------------------------------------------------------------------- the look and the yes
 
-/// What was looked at last: the paths that were given, and the digest of what would be done with them.
-type LookedAt = Option<(Vec<PathBuf>, String)>;
+/// What was looked at last: the paths that were given, the digest of what would be done with them, the mod's name, and its id when a version of it is there.
+type LookedAt = Option<(Vec<PathBuf>, String, String, Option<String>)>;
 static LOOKED_AT: Mutex<LookedAt> = Mutex::new(None);
 
 fn looked_at() -> MutexGuard<'static, LookedAt> {
@@ -1131,7 +1138,8 @@ pub fn look(paths: &[PathBuf], around: &Around) -> Result<Answer> {
     *looked_at() = None;
     match see(paths, around) {
         Ok(look) => {
-            *looked_at() = Some((paths.to_vec(), look.digest.clone()));
+            let id = look.replaces.as_ref().map(|earlier| earlier.id.clone());
+            *looked_at() = Some((paths.to_vec(), look.digest.clone(), look.name.clone(), id));
             Ok(Answer::Ready { look })
         }
         Err(error) => error.downcast::<Refusal>().map(|refusal| Answer::Refused { refusal }),
@@ -1153,6 +1161,7 @@ fn see(paths: &[PathBuf], around: &Around) -> Result<Look> {
         files: plan.steps.into_iter().map(|step| Shown { to: step.to, size: step.size, change: step.change }).collect(),
         left: plan.left,
         replaces: plan.previous.map(|installed| Earlier {
+            id: plan.id,
             name: installed.imported.map(|origin| origin.name).unwrap_or_default(),
             version: installed.version,
         }),
@@ -1166,8 +1175,13 @@ const CHANGED: &str = "[mod-changed] This is no longer what was looked at: give 
 /// version that stay because they were changed.
 pub fn import(digest: &str, around: &Around) -> Result<Vec<String>> {
     let seen = looked_at().take();
-    let (paths, _) = seen.filter(|(_, seen)| seen == digest).context(CHANGED)?;
+    let (paths, ..) = seen.filter(|(_, seen, ..)| seen == digest).context(CHANGED)?;
     put(&paths, digest, around, &mut |_| Ok(()))
+}
+
+/// The name of the mod looked at last, and its id in the record when a version of it is there, which the import would replace.
+pub fn looked_at_last() -> (String, Option<String>) {
+    looked_at().as_ref().map(|(_, _, name, id)| (name.clone(), id.clone())).unwrap_or_default()
 }
 
 fn put(paths: &[PathBuf], digest: &str, around: &Around, before: &mut dyn FnMut(&Path) -> Result<()>) -> Result<Vec<String>> {
@@ -1180,10 +1194,10 @@ fn put(paths: &[PathBuf], digest: &str, around: &Around, before: &mut dyn FnMut(
 }
 
 /// A file of the mod, written beside its place and not in it yet.
-struct Staged {
-    file: NamedTempFile,
-    target: PathBuf,
-    loadable: bool,
+pub(super) struct Staged {
+    pub file: NamedTempFile,
+    pub target: PathBuf,
+    pub loadable: bool,
 }
 
 enum Done {
@@ -1239,24 +1253,45 @@ fn write(given: &mut Given, plan: Plan, dir: &Path, before: &mut dyn FnMut(&Path
         return Err(error);
     }
 
+    let replaced = plan.steps.into_iter().filter(|step| step.change == Change::Replaced).filter_map(|step| step.there);
+    let leaving: Vec<PathBuf> = replaced.chain(plan.dropped.into_iter().map(|(path, _)| path)).collect();
+    let Err(error) = exchange(dir, leaving, staged, before, || save_manifest(dir, &new)) else {
+        // Those of the earlier version that have nothing in them any more.
+        remove_empty(dir, &folders);
+        return Ok(());
+    };
+    // With a file that would not go back, the record of the change stays: every file of the mod is still known, and it can be
+    // removed or imported again.
+    if !error.is::<switch::RollbackFailed>() {
+        save_manifest(dir, &old)?;
+        clean(&made);
+    }
+    Err(error)
+}
+
+/// Takes the files `leaving` out of the mods folder `dir` and puts `staged` in, then `save`. When a step fails, what was moved goes back; the error is a
+/// [`switch::RollbackFailed`] when that fails too.
+pub(super) fn exchange(
+    dir: &Path,
+    mut leaving: Vec<PathBuf>,
+    mut staged: Vec<Staged>,
+    before: &mut dyn FnMut(&Path) -> Result<()>,
+    save: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     // What the game loads leaves first and comes last: stopped in between, no mod is there with half its files.
     let is_loaded = |path: &PathBuf| {
         let name = slashed(path.strip_prefix(dir).unwrap_or(path));
         switch::loadable(&name) || is_parked(&name)
     };
-    let replaced = plan.steps.into_iter().filter(|step| step.change == Change::Replaced).filter_map(|step| step.there);
-    let mut leaving: Vec<PathBuf> = replaced.chain(plan.dropped.into_iter().map(|(path, _)| path)).collect();
     leaving.sort_by_key(|path| !is_loaded(path));
+    staged.sort_by_key(|one| one.loadable);
     let mut done = Vec::new();
-    let moved = move_all(leaving, staged, &mut done, before).and_then(|()| save_manifest(dir, &new));
-    let Err(error) = moved else {
+    let Err(error) = move_all(leaving, staged, &mut done, before).and_then(|()| save()) else {
         for step in done {
             if let Done::Aside(_, aside) = step {
                 let _ = fs::remove_file(aside);
             }
         }
-        // Those of the earlier version that have nothing in them any more.
-        remove_empty(dir, &folders);
         return Ok(());
     };
     let mut failures = Vec::new();
@@ -1269,12 +1304,7 @@ fn write(given: &mut Given, plan: Plan, dir: &Path, before: &mut dyn FnMut(&Path
             failures.push(format!("{}: {why}", path.display()));
         }
     }
-    // With a file that would not go back, the record of the change stays: every file of the mod is still known, and it can be
-    // removed or imported again.
-    ensure!(failures.is_empty(), "{error:#}. Not put back: {}", failures.join("; "));
-    save_manifest(dir, &old)?;
-    clean(&made);
-    Err(error)
+    if failures.is_empty() { Err(error) } else { Err(error.context(switch::RollbackFailed(failures.join("; ")))) }
 }
 
 fn stage_all(
@@ -1304,7 +1334,6 @@ fn stage_all(
         ensure!(sha256 == step.sha256, CHANGED);
         staged.push(Staged { file, target, loadable });
     }
-    staged.sort_by_key(|one| one.loadable);
     Ok(staged)
 }
 
@@ -1374,6 +1403,7 @@ pub(super) fn statuses(dir: &Path, manifest: &Manifest) -> Vec<Status> {
             changed,
             needs: origin.needs.clone(),
             missing_needs: origin.needs.iter().filter(|need| !is_there(dir, Path::new(need))).cloned().collect(),
+            parts: installed.files.iter().map(|file| file.path.clone()).collect(),
         })
     };
     let mut out: Vec<Status> = manifest.mods.iter().filter_map(status).collect();
@@ -1403,7 +1433,6 @@ pub fn adopt(names: &[String], dir: &Path) -> Result<()> {
     }
     let name = stem(&files.first().context(GONE)?.path).to_owned();
     let id = new_id(&name, &manifest);
-            parts: installed.files.iter().map(|file| file.path.clone()).collect(),
     let imported = Some(Origin { name, ..Origin::default() });
     manifest.schema = 1;
     manifest.mods.insert(id, Installed { version, files, dirs: Vec::new(), imported });

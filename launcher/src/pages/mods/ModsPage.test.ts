@@ -96,7 +96,7 @@ describe('the Mods page', () => {
     expect(nav.getByRole('button', { name: 'Browse' })).toHaveAttribute('aria-pressed', 'true')
     expect(shelves()).toEqual(['To install', 'Not tried by us', 'Not installable yet'])
     await go('Updates')
-    expect(shelves()).toEqual(['Ready to update'])
+    expect(shelves()).toEqual(['Ready to update', 'Version history'])
     expect(shownMods()).toEqual(['sample-plugin'])
     await userEvent.setup().click(within(row('sample-plugin')).getByRole('button', { name: 'Update' }))
     expect(await screen.findByText('Your mods are at the version the launcher has.')).toBeInTheDocument()
@@ -525,6 +525,51 @@ describe('what can be done with the mods that are there', () => {
     expect(t.calls.modProfile!.at(-1)!.slice(1)).toEqual([{ kind: 'delete' }, 'Track'])
     // The one there is from the start cannot be renamed nor deleted.
     expect(screen.queryByRole('button', { name: 'Rename' })).toBeNull()
+  })
+
+  test('the last change is taken back, and the button says which one that is', async () => {
+    const t = await openMods()
+    const user = userEvent.setup()
+    expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull()
+    await user.click(screen.getByRole('switch', { name: 'Sample hook on' }))
+    await user.click((await choose('sample-plugin')).getByRole('button', { name: 'Remove' }))
+    const undo = () => screen.getByRole('button', { name: 'Undo' })
+    expect(undo()).toHaveAccessibleDescription('Last change: Sample plugin removed')
+    await user.click(undo())
+    expect(t.calls.undoModChange).toEqual([[stores.settings.config.paths.leonidaExe]])
+    expect(row('sample-plugin')).not.toBeNull()
+    expect(screen.getByText('Done: your mods are as they were before.')).toBeInTheDocument()
+    expect(undo()).toHaveAccessibleDescription('Last change: Sample hook turned off')
+    // The folder is no longer as that change left it: said, and nothing else.
+    t.backend.commands.undoModChange = () => Promise.reject(new Error('[mod-since] The mods folder is no longer'))
+    await user.click(undo())
+    expect(await screen.findByText(/Something else changed these files since/)).toBeInTheDocument()
+  })
+
+  test('an update keeps the version before it: the player goes back to it, and can empty what is kept', async () => {
+    const t = await openMods()
+    const user = userEvent.setup()
+    await go('Updates')
+    const versions = () => within(screen.getByRole('region', { name: 'Version history' }))
+    expect(versions().getByText('None yet.')).toBeInTheDocument()
+    await user.click(within(row('sample-plugin')).getByRole('button', { name: 'Update' }))
+    expect(await versions().findByText(/^\s*v0\.9\.0 · replaced now/)).toBeInTheDocument()
+    await user.click(versions().getByRole('button', { name: 'Go back to it', description: /^Sample plugin/ }))
+    expect(t.calls.modVersionBack!.at(-1)![1]).toBe('sample-plugin')
+    expect(stores.mods.report!.mods.find((m) => m.id === 'sample-plugin')).toMatchObject({
+      installedVersion: 'v0.9.0',
+      state: 'update',
+    })
+    expect(versions().getByText(/v1\.0\.0 · replaced/)).toBeInTheDocument()
+    expect(versions().getByText(/take 3\.0 MiB on your disk, 512 MiB at the most|take 3 MiB/)).toBeInTheDocument()
+
+    await user.click(versions().getByRole('button', { name: 'Empty' }))
+    expect(t.calls.clearModHistory).toBeUndefined()
+    expect(versions().getByText(/you can no longer undo/)).toBeInTheDocument()
+    await user.click(versions().getByRole('button', { name: 'Empty' }))
+    expect(t.calls.clearModHistory).toHaveLength(1)
+    expect(versions().getByText('None yet.')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull()
   })
 
   test('a change of profile that was cut short is put back before anything else', async () => {

@@ -110,6 +110,9 @@ export const COMMAND_NAMES: readonly string[] = [
   'playtime_seconds',
   'reset_playtime',
   'switch_mods',
+  'undo_mod_change',
+  'mod_version_back',
+  'clear_mod_history',
   'mod_profile',
   'check_update',
   'team_message',
@@ -209,6 +212,12 @@ export interface Commands {
   resetPlaytime(): Promise<void>
   /** Turns mods of the folder on or off, all of them or none. */
   switchMods(leonidaExe: string, files: string[], on: boolean): Promise<ModsOutcome>
+  /** Takes the last change of the mods folder back. */
+  undoModChange(leonidaExe: string): Promise<ModsOutcome>
+  /** Puts the version of a mod from before its last update back. */
+  modVersionBack(leonidaExe: string, id: string): Promise<ModsOutcome>
+  /** Empties what is kept for those two; the mods stay. */
+  clearModHistory(leonidaExe: string): Promise<ModsOutcome>
   /** `active`: the profile the page shows as the active one (an action on an old list does nothing). */
   modProfile(leonidaExe: string, action: ModProfileAction, active: string): Promise<ModsOutcome>
   findSaves(dataDir: string, gameDir: string | null, extra: string | null): Promise<SaveSource[]>
@@ -327,6 +336,9 @@ export function createCommands(invoke: InvokeFn): Commands {
     playtimeSeconds: () => call('playtime_seconds'),
     resetPlaytime: () => call('reset_playtime'),
     switchMods: (leonidaExe, files, on) => call('switch_mods', { leonidaExe, files, on }),
+    undoModChange: (leonidaExe) => call('undo_mod_change', { leonidaExe }),
+    modVersionBack: (leonidaExe, id) => call('mod_version_back', { leonidaExe, id }),
+    clearModHistory: (leonidaExe) => call('clear_mod_history', { leonidaExe }),
     modProfile: (leonidaExe, action, active) => call('mod_profile', { leonidaExe, action, active }),
     findSaves: (dataDir, gameDir, extra) => call('find_saves', { dataDir, gameDir, extra }),
     currentSave: (dataDir) => call('current_save', { dataDir }),

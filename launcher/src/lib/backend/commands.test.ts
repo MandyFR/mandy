@@ -205,6 +205,24 @@ const rows: Row[] = [
     args: { leonidaExe: 'exe', files: ['a.dll'], on: false },
   },
   {
+    method: 'undoModChange',
+    run: (c) => c.undoModChange('exe'),
+    command: 'undo_mod_change',
+    args: { leonidaExe: 'exe' },
+  },
+  {
+    method: 'modVersionBack',
+    run: (c) => c.modVersionBack('exe', 'a-mod'),
+    command: 'mod_version_back',
+    args: { leonidaExe: 'exe', id: 'a-mod' },
+  },
+  {
+    method: 'clearModHistory',
+    run: (c) => c.clearModHistory('exe'),
+    command: 'clear_mod_history',
+    args: { leonidaExe: 'exe' },
+  },
+  {
     method: 'modProfile',
     run: (c) => c.modProfile('exe', { kind: 'select', name: 'Photos' }, 'Default'),
     command: 'mod_profile',
@@ -357,7 +375,7 @@ describe('commands', () => {
   test('the table covers every command exactly once', () => {
     expect(rows.map((r) => r.command).sort()).toEqual([...COMMAND_NAMES].sort())
     expect(new Set(rows.map((r) => r.method)).size).toBe(rows.length)
-    expect(COMMAND_NAMES).toHaveLength(79)
+    expect(COMMAND_NAMES).toHaveLength(82)
   })
 
   test.each(rows)('$method sends $command with the exact arguments', async (row) => {

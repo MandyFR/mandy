@@ -17,7 +17,9 @@
 //!   where there is none yet, and are the player's to change afterwards.
 //! - A mod the player brings from elsewhere goes in the same record (`mods/import.rs`): it is turned off, kept in the
 //!   profiles and removed like the others.
+//! - The last changes can be taken back, and a mod's version before its update comes back (`mods/history.rs`).
 
+pub mod history;
 pub mod import;
 mod pe;
 pub mod profiles;
@@ -298,6 +300,28 @@ pub fn find(id: &str) -> Result<&'static Mod> {
         .with_context(|| format!("{id} is not in the mods catalogue"))
 }
 
+/// The name of the catalogue's mod `id`, or else the id.
+fn name_of(id: &str) -> String {
+    find(id).map_or_else(|_| id.to_owned(), |entry| entry.name.clone())
+}
+
+/// The name the page gives the mod that the game loads by `file`; the file's own for one the launcher does not know.
+pub fn title_of(dir: &Path, file: &str) -> String {
+    let manifest = load_manifest(dir).unwrap_or_default();
+    let is_it = |path: &str| path.eq_ignore_ascii_case(file);
+    if let Some((id, installed)) = manifest.mods.iter().find(|(_, installed)| installed.files.iter().any(|one| is_it(&one.path))) {
+        return installed.imported.as_ref().map_or_else(|| name_of(id), |origin| origin.name.clone());
+    }
+    let listed = catalogue().unwrap_or_default().iter().find(|entry| known_targets(entry).iter().any(|rel| is_it(&slashed(rel))));
+    listed.map_or_else(|| file.to_owned(), |entry| entry.name.clone())
+}
+
+/// The name of the mod `id` of the launcher's record.
+pub fn title_of_id(dir: &Path, id: &str) -> String {
+    let imported = load_manifest(dir).ok().and_then(|manifest| manifest.mods.get(id)?.imported.as_ref().map(|origin| origin.name.clone()));
+    imported.unwrap_or_else(|| name_of(id))
+}
+
 /// The mods folder for a leonida.exe in `exe_dir`: `<exe-dir>\mods` when it is there, else the `mods` of the folder
 /// above when that one is (both are loaded; the Lua mods use the first found from the exe up), else `<exe-dir>\mods`
 /// (made at the first install).
@@ -502,6 +526,8 @@ pub struct Status {
     pub files: Vec<String>,
     /// They are off.
     pub off: bool,
+    /// All its files in the mods folder, or those the catalogue names: the page's search looks in them.
+    pub parts: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -515,6 +541,8 @@ pub struct Report {
     pub others: Vec<switch::Item>,
     /// `None` when their file cannot be read: it is left as it is.
     pub profiles: Option<profiles::Summary>,
+    /// The change that can be taken back, and the versions from before the updates.
+    pub history: history::Summary,
 }
 
 /// What an install or a removal did besides: the files of the launcher it left because they were changed since.
@@ -526,8 +554,6 @@ pub struct Outcome {
 }
 
 fn file_hash(path: &Path) -> Option<String> {
-    /// All its files in the mods folder, or those the catalogue names: the page's search looks in them.
-    pub parts: Vec<String>,
     File::open(path).ok().and_then(|file| hash(file).ok())
 }
 
@@ -589,6 +615,7 @@ fn status_of(entry: &Mod, dir: &Path, manifest: &Manifest) -> Status {
         Some(installed) => installed.files.iter().map(|file| file.path.clone()).collect(),
         None => targets.iter().map(|rel| slashed(rel)).collect(),
     };
+    let parts = named.clone();
     let files: Vec<String> =
         named.into_iter().filter(|name| (switch::native(name) || switch::of_vise(name)) && place(dir, Path::new(name)).is_file()).collect();
     Status {
@@ -615,7 +642,6 @@ fn status_of(entry: &Mod, dir: &Path, manifest: &Manifest) -> Status {
             .cloned()
             .collect(),
         missing_mods: Vec::new(),
-    let parts = named.clone();
         size: entry.assets.iter().map(|asset| asset.size).sum(),
         pending: entry.pending(),
         withdrawn: entry.withdrawn,
@@ -625,6 +651,7 @@ fn status_of(entry: &Mod, dir: &Path, manifest: &Manifest) -> Status {
         changed,
         off: files.iter().any(|name| !dir.join(name).exists()),
         files,
+        parts,
     }
 }
 
@@ -651,7 +678,6 @@ fn bringers(entries: &[Mod], needs: &[String]) -> Vec<String> {
         .map(|entry| entry.id.clone())
         .collect()
 }
-        parts,
 
 /// The keys of `entry` that Mandy reads too, then those that a mod of `there` reads too.
 fn clashes_of(entry: &Mod, there: &[&Mod]) -> Vec<Clash> {
@@ -690,13 +716,13 @@ fn report_for(entries: &[Mod], dir: &Path) -> Result<Report> {
     let known = mods.iter().flat_map(|status| &status.files).chain(imported.iter().flat_map(|status| &status.files));
     let listed: BTreeSet<String> = known.map(|name| name.to_lowercase()).collect();
     others.retain(|item| !listed.contains(&item.name.to_lowercase()));
-    Ok(Report { folder: dir.to_owned(), mods, imported, others, profiles: None })
+    Ok(Report { folder: dir.to_owned(), mods, imported, others, profiles: None, history: history::Summary::default() })
 }
 
 /// The catalogue's mods and their state in `dir` (a withdrawn one only where its files are there), the other ones
 /// there, and the profiles kept in `base`.
 pub fn report(base: &Path, dir: &Path) -> Result<Report> {
-    Ok(Report { profiles: profiles::summary(base).ok(), ..report_for(catalogue()?, dir)? })
+    Ok(Report { profiles: profiles::summary(base).ok(), history: history::summary(base, dir), ..report_for(catalogue()?, dir)? })
 }
 
 // ------------------------------------------------------------------------------------------------------ install
@@ -1058,7 +1084,7 @@ mod tests {
         Texts { en: text(), fr: text(), de: text(), es: text(), pt: text(), ru: text() }
     }
 
-    fn entry(id: &str, assets: Vec<Asset>) -> Mod {
+    pub(super) fn entry(id: &str, assets: Vec<Asset>) -> Mod {
         Mod {
             id: id.to_owned(),
             name: id.to_owned(),
@@ -1082,7 +1108,7 @@ mod tests {
         }
     }
 
-    fn file_asset(name: &str, body: &[u8], to: &str) -> Asset {
+    pub(super) fn file_asset(name: &str, body: &[u8], to: &str) -> Asset {
         Asset {
             name: name.to_owned(),
             url: format!("https://github.com/someone/sample/releases/download/v1/{name}"),
@@ -1119,17 +1145,17 @@ mod tests {
     }
 
     /// A fetch that serves `files` by asset name from a temporary file, as the download does; counts its calls.
-    struct Served {
+    pub(super) struct Served {
         files: BTreeMap<String, Vec<u8>>,
         calls: usize,
     }
 
     impl Served {
-        fn new(files: &[(&str, &[u8])]) -> Self {
+        pub(in crate::mods) fn new(files: &[(&str, &[u8])]) -> Self {
             Self { files: files.iter().map(|(name, body)| ((*name).to_owned(), body.to_vec())).collect(), calls: 0 }
         }
 
-        fn fetch(&mut self) -> impl FnMut(&Asset) -> Result<File> + '_ {
+        pub(in crate::mods) fn fetch(&mut self) -> impl FnMut(&Asset) -> Result<File> + '_ {
             |asset| {
                 self.calls += 1;
                 let body = self.files.get(&asset.name).context("not served")?;
@@ -1141,7 +1167,7 @@ mod tests {
         }
     }
 
-    fn listing(dir: &Path) -> Vec<String> {
+    pub(super) fn listing(dir: &Path) -> Vec<String> {
         fn walk(root: &Path, at: &Path, out: &mut Vec<String>) {
             for item in fs::read_dir(at).unwrap().flatten() {
                 let path = item.path();

@@ -582,6 +582,21 @@ export interface ModsReport {
   others: ModFile[]
   /** Null when their file cannot be read. */
   profiles: ModProfiles | null
+  history: ModHistory
+}
+
+/** What a change of the mods folder did (mods/history.rs `What`). */
+export type ModChangeKind = 'install' | 'update' | 'remove' | 'on' | 'off' | 'import' | 'adopt' | 'back'
+
+/** What can be taken back (mods/history.rs). */
+export interface ModHistory {
+  /** The last change, which "Undo" takes back; null when there is none. */
+  undo: { what: ModChangeKind; name: string } | null
+  /** The version each mod had before its last update; `at` is when it was replaced (Unix, in seconds). */
+  versions: { id: string; name: string; version: string; at: number }[]
+  /** What it takes on the disk, and the most it may. */
+  bytes: number
+  most: number
 }
 
 /** An install's or a removal's answer: the new state, and the launcher's files it kept because they changed since. */

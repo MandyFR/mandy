@@ -5,6 +5,7 @@
   import { i18n, t, type MessageId } from '../../lib/i18n/index.svelte'
   import { useStores } from '../../lib/state/context'
   import {
+    CHANGE_TEXT,
     KIND_LABEL,
     SECTIONS,
     chainShare,
@@ -21,11 +22,13 @@
   } from '../../lib/state/modsView'
   import Button from '../../lib/ui/Button.svelte'
   import Switch from '../../lib/ui/Switch.svelte'
+  import Tooltip from '../../lib/ui/Tooltip.svelte'
   import PageTitle from '../PageTitle.svelte'
   import Card from '../setup/Card.svelte'
   import ModCard from './ModCard.svelte'
   import ModRow from './ModRow.svelte'
   import ProfilesCard from './ProfilesCard.svelte'
+  import VersionsCard from './VersionsCard.svelte'
 
   const { mods, modImport, motion } = useStores()
 
@@ -90,6 +93,7 @@
       null,
   )
   const blocked = $derived(mods.blocked)
+  const last = $derived(mods.report?.history.undo ?? null)
 
   /** A profile keeps which mods are on: there is nothing to keep before the first one, nor a card to read. */
   const profiles = $derived(mods.report?.profiles)
@@ -296,6 +300,13 @@
     </p>
     <!-- Two pickers: the system's own window picks files or a folder, never both. -->
     <div class="bring">
+      {#if last}
+        <Tooltip text={t(CHANGE_TEXT[last.what], { name: last.name })}>
+          <Button variant="ghost" small disabled={blocked !== null} onclick={() => void mods.undo()}>
+            {t('mods.undo.button')}
+          </Button>
+        </Tooltip>
+      {/if}
       <Button variant="ghost" small disabled={blocked !== null} onclick={() => void modImport.pickFolder()}>
         {t('mods.import.folder')}
       </Button>
@@ -422,6 +433,7 @@
     {@render shelf('mods.section.waiting', shelves.waiting, 'mods.section.waiting_body')}
     {#if section === 'profiles' && !searching && profilesUseful}<ProfilesCard />{/if}
     {#if nothing}<p class="empty" role="status">{nothing}</p>{/if}
+    {#if section === 'updates' && !searching}<VersionsCard />{/if}
   </div>
 
   <div class="side" bind:this={side}>

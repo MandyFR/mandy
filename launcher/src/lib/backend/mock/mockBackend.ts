@@ -7,8 +7,10 @@ import type {
   GameFilesProgress,
   LauncherStats,
   LogLine,
+  ModChangeKind,
   ModLook,
   ModProgress,
+  ModStatus,
   ModsReport,
   Package,
   ProcessStatus,
@@ -170,6 +172,14 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
     free: 120 * 1024 ** 3,
   }
   let looked: ModLook | null = null
+  /** The mods folder before each change, the last one at the end: what "Undo" goes back to. */
+  const before: ModsReport[] = []
+  const noted = (what: ModChangeKind, name: string, next: ModsReport, versions = mods.history.versions): void => {
+    before.push(mods)
+    mods = { ...next, history: { ...next.history, undo: { what, name }, versions, bytes: 3_145_728 } }
+  }
+  const nameOf = (file: string): string =>
+    [...mods.mods, ...mods.imported].find((mod) => mod.files.includes(file))?.name ?? file
   // 14 h 32 min.
   let played = 52379
 
@@ -325,7 +335,10 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
       if (!found) return Promise.reject(new Error(`${id} is not in the mods catalogue`))
       if (found.pending) return Promise.reject(new Error(`${found.name} has no checked SHA-256 yet (sample)`))
       modBus.emit({ id, bytes: found.size / 2, total: found.size })
-      mods = {
+      const old = { id, name: found.name, version: found.installedVersion ?? '', at: Math.floor(Date.now() / 1000) }
+      const updates = found.state === 'update'
+      const versions = [...(updates ? [old] : []), ...mods.history.versions.filter((one) => one.id !== id)]
+      const next: ModsReport = {
         ...mods,
         mods: settle(
           mods.mods.map((m) =>
@@ -335,6 +348,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
           ),
         ),
       }
+      noted(updates ? 'update' : 'install', found.name, next, versions)
       return Promise.resolve({ report: mods, kept: [] })
     },
     lookAtMod: (_exe, paths) => {
@@ -351,14 +365,14 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
       const parts = files.map((file) => file.to)
       const made = { id, name, version, from, size, files: loaded, off: false }
       const mod = { ...made, changed: [], needs: [], missingNeeds: [], parts }
-      mods = { ...mods, imported: [...mods.imported.filter((other) => other.id !== id), mod] }
+      noted('import', name, { ...mods, imported: [...mods.imported.filter((other) => other.id !== id), mod] })
       return Promise.resolve({ report: mods, kept: [] })
     },
     adoptMod: (_exe, files) => {
       const name = files[0]!.replace(/\.[^.]+$/, '')
       const size = mods.others.find((file) => files.includes(file.name))?.size ?? 0
       const mod = { id: `import-${name.toLowerCase()}`, name, version: '', from: '', size, files, off: false }
-      mods = {
+      const next: ModsReport = {
         ...mods,
         mods: mods.mods.map((m) =>
           m.files.some((file) => files.includes(file)) ? { ...m, state: 'notInstalled', files: [] } : m,
@@ -366,10 +380,11 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
         imported: [...mods.imported, { ...mod, changed: [], needs: [], missingNeeds: [], parts: files }],
         others: mods.others.filter((file) => !files.includes(file.name)),
       }
+      noted('adopt', name, next)
       return Promise.resolve({ report: mods, kept: [] })
     },
     removeMod: (_exe, id) => {
-      mods = {
+      const next: ModsReport = {
         ...mods,
         imported: mods.imported.filter((m) => m.id !== id),
         mods: settle(
@@ -378,15 +393,40 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
           ),
         ),
       }
+      noted('remove', [...mods.mods, ...mods.imported].find((m) => m.id === id)?.name ?? id, next)
       return Promise.resolve({ report: mods, kept: [] })
     },
     switchMods: (_exe, files, on) => {
-      mods = {
+      const next: ModsReport = {
         ...mods,
         mods: settle(mods.mods.map((m) => (m.files.some((name) => files.includes(name)) ? { ...m, off: !on } : m))),
         imported: mods.imported.map((m) => (m.files.some((name) => files.includes(name)) ? { ...m, off: !on } : m)),
         others: mods.others.map((f) => (files.includes(f.name) ? { ...f, enabled: on } : f)),
       }
+      noted(on ? 'on' : 'off', nameOf(files[0]!), next)
+      return Promise.resolve({ report: mods, kept: [] })
+    },
+    undoModChange: () => {
+      const last = before.pop()
+      if (!last) return Promise.reject(new Error('There is nothing to take back'))
+      mods = last
+      return Promise.resolve({ report: mods, kept: [] })
+    },
+    modVersionBack: (_exe, id) => {
+      const old = mods.history.versions.find((one) => one.id === id)
+      const mod = mods.mods.find((m) => m.id === id)
+      if (!old || !mod) return Promise.reject(new Error('That version is no longer kept'))
+      const swap = (m: ModStatus): ModStatus =>
+        m.id === id ? { ...m, installedVersion: old.version, state: old.version === m.version ? 'installed' : 'update' } : m
+      const versions = mods.history.versions.map((one) =>
+        one.id === id ? { ...one, version: mod.installedVersion ?? '' } : one,
+      )
+      noted('back', old.name, { ...mods, mods: mods.mods.map(swap) }, versions)
+      return Promise.resolve({ report: mods, kept: [] })
+    },
+    clearModHistory: () => {
+      before.length = 0
+      mods = { ...mods, history: { ...mods.history, undo: null, versions: [], bytes: 0 } }
       return Promise.resolve({ report: mods, kept: [] })
     },
     modProfile: (_exe, action, active) => {
@@ -407,6 +447,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
               others: mods.others.map((f) => ({ ...f, enabled: on })),
             }),
         profiles: { active: next, saved: kept.filter((n) => n !== next), pending: false },
+        history: { ...mods.history, undo: null },
       }
       return Promise.resolve({ report: mods, kept: [] })
     },

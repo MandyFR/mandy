@@ -26,6 +26,9 @@ export interface ModsDeps {
     | 'checkModRelease'
     | 'switchMods'
     | 'modProfile'
+    | 'undoModChange'
+    | 'modVersionBack'
+    | 'clearModHistory'
   >
   events: Pick<Events, 'onModProgress'>
   config: () => Config
@@ -181,6 +184,27 @@ export class ModsStore {
     return this.#change('', (exe) => this.#deps.commands.modProfile(exe, action, active), {
       failed: t('mods.notice.profile_failed'),
     })
+  }
+
+  /** Takes the last change back; the notice says it, as what changed may be in another section. */
+  async undo(): Promise<boolean> {
+    return this.#change('', (exe) => this.#deps.commands.undoModChange(exe), {
+      done: t('mods.undo.done'),
+      failed: t('mods.undo.failed'),
+    })
+  }
+
+  /** Puts the version of mod `id` from before its last update back. */
+  async goBack(id: string, name: string): Promise<boolean> {
+    return this.#change(id, (exe) => this.#deps.commands.modVersionBack(exe, id), {
+      done: t('mods.versions.done', { name }),
+      failed: t('mods.versions.failed', { name }),
+    })
+  }
+
+  /** Empties what is kept for those two: the mods stay as they are. */
+  async clearHistory(): Promise<boolean> {
+    return this.#change('', (exe) => this.#deps.commands.clearModHistory(exe), { failed: t('mods.kept.failed') })
   }
 
   /** What is known of the latest release of mod `id`; null when it was not asked. */

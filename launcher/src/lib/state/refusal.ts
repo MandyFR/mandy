@@ -16,6 +16,8 @@ export function refusal(error: unknown): string {
       return t('mods.import.other_mod')
     case 'mod-changed':
       return t('mods.import.changed')
+    case 'mod-since':
+      return t('mods.since')
     default:
       return tBackend(message)
   }

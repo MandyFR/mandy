@@ -121,6 +121,7 @@ export function sampleMods(): ModsReport {
     ],
     others: [{ name: 'MyOwnMod.asi', enabled: true, size: 184_320, conflict: false }],
     profiles: { active: 'Default', saved: ['Photos'], pending: false },
+    history: { undo: null, versions: [], bytes: 0, most: 512 * 1024 ** 2 },
   }
 }
 

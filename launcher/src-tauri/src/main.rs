@@ -719,18 +719,20 @@ async fn install_mod(app: AppHandle, state: State<'_, Launcher>, leonida_exe: Pa
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
         reply(mod_operation(&state, &leonida_exe, |dir| {
+            use mods::history::{What, change, of_mod};
             use tauri::Emitter;
             let entry = mods::find(&id)?;
             ensure!(!entry.withdrawn, "{} is no longer offered by the launcher", entry.name);
             ensure!(!entry.pending(), "{} has no checked SHA-256 yet: the launcher does not download it", entry.name);
             let client = runtimes::client()?;
-            install_downloaded(&state, entry, dir, &mut |asset| {
+            let mut fetch = |asset: &mods::Asset| {
                 let mut shown = |bytes, total| {
                     let _ = app.emit("mod-progress", ModProgress { id: id.clone(), bytes, total });
                 };
                 runtimes::fetch(&client, &asset.url, &asset.name, tempfile::tempfile()?, &mut shown)
                     .map_err(runtimes::told_offline)
-            })
+            };
+            change(&state.base, dir, What::Install, &entry.name, &of_mod(&id), || install_downloaded(&state, entry, dir, &mut fetch))
         }))
     })
     .await
@@ -758,8 +760,15 @@ async fn import_mod(state: State<'_, Launcher>, leonida_exe: PathBuf, digest: St
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
         reply(mod_operation(&state, &leonida_exe, |dir| {
+            use mods::{
+                history::{Touches, What, change},
+                import::{Around, import, looked_at_last},
+            };
             let exe_dir = process::runtime_dir(&leonida_exe)?;
-            mods::import::import(&digest, &mods::import::Around::new(dir, &exe_dir, mods::catalogue()?))
+            let around = Around::new(dir, &exe_dir, mods::catalogue()?);
+            let (name, replaces) = looked_at_last();
+            let touches = Touches { ids: replaces.into_iter().collect(), ..Touches::default() };
+            change(&state.base, dir, What::Import, &name, &touches, || import(&digest, &around))
         }))
     })
     .await
@@ -771,7 +780,11 @@ async fn import_mod(state: State<'_, Launcher>, leonida_exe: PathBuf, digest: St
 async fn adopt_mod(state: State<'_, Launcher>, leonida_exe: PathBuf, files: Vec<String>) -> Reply<mods::Outcome> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
-        reply(mod_operation(&state, &leonida_exe, |dir| mods::import::adopt(&files, dir).map(|()| Vec::new())))
+        reply(mod_operation(&state, &leonida_exe, |dir| {
+            use mods::history::{What, change, of_files};
+            let adopt = || mods::import::adopt(&files, dir).map(|()| Vec::new());
+            change(&state.base, dir, What::Adopt, &named(dir, &files), &of_files(&files), adopt)
+        }))
     })
     .await
     .map_err(|error| error.to_string())?
@@ -781,9 +794,53 @@ async fn adopt_mod(state: State<'_, Launcher>, leonida_exe: PathBuf, files: Vec<
 #[tauri::command]
 async fn remove_mod(state: State<'_, Launcher>, leonida_exe: PathBuf, id: String) -> Reply<mods::Outcome> {
     let state = state.inner().clone();
-    async_runtime::spawn_blocking(move || reply(mod_operation(&state, &leonida_exe, |dir| mods::remove(&id, dir))))
+    async_runtime::spawn_blocking(move || {
+        reply(mod_operation(&state, &leonida_exe, |dir| {
+            use mods::history::{What, change, of_mod};
+            change(&state.base, dir, What::Remove, &mods::title_of_id(dir, &id), &of_mod(&id), || mods::remove(&id, dir))
+        }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// The name of the mod the game loads by `files`, for the page.
+fn named(dir: &Path, files: &[String]) -> String {
+    files.first().map(|file| mods::title_of(dir, file)).unwrap_or_default()
+}
+
+/// Takes the last change of the mods folder back (`mods/history.rs`).
+#[tauri::command]
+async fn undo_mod_change(state: State<'_, Launcher>, leonida_exe: PathBuf) -> Reply<mods::Outcome> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || reply(mod_operation(&state, &leonida_exe, |dir| mods::history::undo(&state.base, dir))))
         .await
         .map_err(|error| error.to_string())?
+}
+
+/// Puts the version of a mod from before its last update back.
+#[tauri::command]
+async fn mod_version_back(state: State<'_, Launcher>, leonida_exe: PathBuf, id: String) -> Reply<mods::Outcome> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply(mod_operation(&state, &leonida_exe, |dir| {
+            use mods::history::{What, change, go_back, of_mod};
+            change(&state.base, dir, What::Back, &mods::title_of_id(dir, &id), &of_mod(&id), || go_back(&state.base, dir, &id))
+        }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Empties what is kept of the mods' last changes and earlier versions; the mods stay as they are.
+#[tauri::command]
+async fn clear_mod_history(state: State<'_, Launcher>, leonida_exe: PathBuf) -> Reply<mods::Outcome> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply(mod_operation(&state, &leonida_exe, |_| mods::history::clear(&state.base).map(|()| Vec::new())))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// The connected displays, for the choice of the one the game opens on: none on Linux until Proton is set up.
@@ -843,7 +900,12 @@ fn reset_playtime(state: State<'_, Launcher>) -> Reply<()> {
 async fn switch_mods(state: State<'_, Launcher>, leonida_exe: PathBuf, files: Vec<String>, on: bool) -> Reply<mods::Outcome> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
-        reply(mod_operation(&state, &leonida_exe, |dir| mods::switch::set(dir, &files, on).map(|()| Vec::new())))
+        reply(mod_operation(&state, &leonida_exe, |dir| {
+            use mods::history::{Touches, What, change, of_files};
+            let touches = Touches { moves_only: true, ..of_files(&files) };
+            let set = || mods::switch::set(dir, &files, on).map(|()| Vec::new());
+            change(&state.base, dir, if on { What::On } else { What::Off }, &named(dir, &files), &touches, set)
+        }))
     })
     .await
     .map_err(|error| error.to_string())?
@@ -860,7 +922,9 @@ async fn mod_profile(
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
         reply(mod_operation(&state, &leonida_exe, |dir| {
-            mods::profiles::edit(&state.base, dir, action, &active).map(|()| Vec::new())
+            mods::profiles::edit(&state.base, dir, action, &active)?;
+            mods::history::forget_changes(&state.base, dir);
+            Ok(Vec::new())
         }))
     })
     .await
@@ -1894,6 +1958,9 @@ fn main() {
             playtime_seconds,
             reset_playtime,
             switch_mods,
+            undo_mod_change,
+            mod_version_back,
+            clear_mod_history,
             mod_profile,
             check_update,
             team_message,
