@@ -862,6 +862,7 @@
   "setting.frame_pacer.choice.on": "Ligado",
   "setting.frame_pacer.hint": "Mostra os quadros em intervalos regulares abaixo do limite: menos engasgos, um pouco menos de quadros por segundo. Em pausa com a geração de quadros",
   "setting.frame_pacer.label": "Quadros em intervalos regulares",
+  "setting.frame_rate.choice.20": "20",
   "setting.frame_rate.choice.30": "30",
   "setting.frame_rate.choice.40": "40",
   "setting.frame_rate.choice.60": "60",

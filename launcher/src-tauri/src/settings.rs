@@ -87,6 +87,15 @@ fn keys() -> impl Iterator<Item = Key> {
     )
 }
 
+/// The choices of a key as the native engine's own F1 menu has them, where it offers more than the usual one's: the
+/// frame-rate caps above 60. It writes them to the same file, so they are read here too.
+fn native_menu(key: &str) -> &'static [title::Choice] {
+    match key {
+        "frame_rate" => native::SETTINGS.iter().find(|def| def.key == key).map_or(&[], |def| def.choices),
+        _ => &[],
+    }
+}
+
 pub fn definitions() -> Vec<Definition> {
     SETTINGS
         .iter()
@@ -99,7 +108,11 @@ pub fn definitions() -> Vec<Definition> {
             advanced: def.page == Page::Untested,
             launch_only: def.at_launch(),
             native: native::usual_does(def.key, DEFAULT).then(|| {
-                def.choices.iter().map(|choice| choice.text).filter(|&choice| native::usual_does(def.key, choice)).collect()
+                let choices = match native_menu(def.key) {
+                    [] => def.choices,
+                    more => more,
+                };
+                choices.iter().map(|choice| choice.text).filter(|&choice| native::usual_does(def.key, choice)).collect()
             }),
             // (No choice of its own: the row says Auto.)
             native_default: if native::USUAL_BY_ITSELF.contains(&def.key) { Some("auto") } else { native::usual_default_here(def.key) },
@@ -129,14 +142,12 @@ fn parse_value(def: &Key, value: &str) -> Option<&'static str> {
         "720p" if def.at_launch => "1280x720",
         _ => value,
     };
-    def.choices
-        .iter()
+    let choices = || def.choices.iter().chain(native_menu(def.key));
+    choices()
         .find(|choice| choice.text.eq_ignore_ascii_case(value))
         .or_else(|| {
             let number = value.parse::<f64>().ok()?;
-            def.choices
-                .iter()
-                .find(|choice| (choice.value - number).abs() < 1e-4)
+            choices().find(|choice| (choice.value - number).abs() < 1e-4)
         })
         .map(|choice| choice.text)
 }
@@ -305,7 +316,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
             .get(key.as_str())
             .with_context(|| format!("Unknown setting {key}"))?;
         ensure!(
-            value == DEFAULT || def.choices.iter().any(|choice| choice.text == value),
+            value == DEFAULT || def.choices.iter().chain(native_menu(def.key)).any(|choice| choice.text == value),
             "Invalid value for {}",
             def.label
         );
@@ -770,6 +781,23 @@ mod tests {
         assert_eq!(loaded["resolution"], "1280x720");
         assert!(!updated.contains(" = default"));
         assert_eq!(rewrite(&updated, &edits).unwrap(), updated);
+    }
+
+    #[test]
+    fn a_cap_the_native_engine_s_menu_wrote_is_read_and_can_be_chosen() {
+        let temp = tempfile::tempdir().unwrap();
+        atomic_write(&path(temp.path()), b"[picture]\nframe_rate = 144\n").unwrap();
+        assert_eq!(load(temp.path()).unwrap()["frame_rate"], "144");
+        for cap in ["20", "240", "unlimited"] {
+            let saved = save(temp.path(), &Values::from([("frame_rate".into(), cap.into())])).unwrap();
+            assert_eq!(saved["frame_rate"], cap);
+        }
+        assert!(save(temp.path(), &Values::from([("frame_rate".into(), "77".into())])).is_err());
+        let all = definitions();
+        let caps = all.iter().find(|def| def.key == "frame_rate").unwrap();
+        assert_eq!(caps.choices, ["20", "30", "40", "60", "unlimited"]);
+        let native = caps.native.as_ref().unwrap();
+        assert!(caps.choices.iter().all(|cap| native.contains(cap)) && native.contains(&"144"));
     }
 
     /// A file another program has open for a moment (an antivirus, the search index) is replaced once it is closed.

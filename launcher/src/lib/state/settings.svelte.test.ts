@@ -381,6 +381,17 @@ describe('definitions', () => {
     store.setLaunch('engine', 'usual')
     expect(defaults()).toEqual(['off', null])
   })
+  test('choices only the native engine has are offered with it, and with no other', () => {
+    const { definitions } = boot()
+    const caps = { ...definitions[0]!, choices: ['20', '60'], native: ['20', '60', '144'] }
+    const fewer = { ...definitions[1]!, choices: ['a', 'b'], native: ['a'] }
+    const { store } = setup({}, { definitions: [caps, fewer] })
+    const choices = () => store.definitions.map((d) => d.choices)
+    store.setLaunch('engine', 'usual')
+    expect(choices()).toEqual([['20', '60'], ['a', 'b']])
+    store.setLaunch('engine', 'native')
+    expect(choices()).toEqual([['20', '60', '144'], ['a', 'b']])
+  })
 })
 
 describe('loadValues', () => {
