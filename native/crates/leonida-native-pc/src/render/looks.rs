@@ -1,7 +1,7 @@
 //! What every thread did while a long frame went on (`docs/PC_RENDER.md`, "Long frames"): only with `LEONIDA_NATIVE_RENDER_LOOKS=1`.
 //!
 //! What the engine itself is slow with no sum of ours shows. So a thread waits for the next picture. If that is late, it looks at each of the process's
-//! threads, and again every few milliseconds until the picture is there: where it is, and who called. For that a thread is stopped for some microseconds;
+//! threads, and again every few milliseconds until the picture is there: where it is, and who called. For that a thread is stopped while its stack is copied;
 //! in a frame that is not late, nobody is. (Every few seconds one of those is looked at too, to compare with.) The log has every stack once, with a number,
 //! and of each look the numbers; `slow_frames.py` puts them together.
 use std::collections::{HashMap, HashSet};

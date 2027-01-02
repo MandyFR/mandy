@@ -144,12 +144,12 @@ pub const WOVEN: u8 = 5;
 /// code alone, as a plain one; the renderer takes it for pipelines whose test of the depth allows it (`render/by_depth.rs`).
 pub const BY_DEPTH: u8 = 6;
 
-/// The pixel programs RX 7000 cards were seen to stop in for good, in players' reports. All leave pixels out for the change between two levels of
-/// detail. (Origin: native/NOTICE.md.)
+/// The pixel programs RX 7000 cards were seen to stop in for good, in players' reports. Seven leave pixels out for the change between two levels of
+/// detail. (Origin: native/NOTICE.md.) The other two, 74d01663 and edd1598d, an RX 7900 XT was lost in with those seven in place.
 #[rustfmt::skip]
-const STOPPED: [u64; 7] = [
-    0x271a_87c5_4ac6_48a5, 0x6590_393e_d93f_f071, 0xa565_0efa_ef27_41c6, 0xb564_0b10_7548_3a54,
-    0xd42a_2d8a_9d2c_954a, 0xee78_da68_6236_4ddd, 0xf581_07b1_01e6_80fb,
+const STOPPED: [u64; 9] = [
+    0x271a_87c5_4ac6_48a5, 0x6590_393e_d93f_f071, 0x74d0_1663_4e50_b80e, 0xa565_0efa_ef27_41c6, 0xb564_0b10_7548_3a54,
+    0xd42a_2d8a_9d2c_954a, 0xedd1_598d_58e3_3e4f, 0xee78_da68_6236_4ddd, 0xf581_07b1_01e6_80fb,
 ];
 
 /// The mesh programs that gain by it on NVIDIA's cards, and how many lanes a thread takes (`emit::with_mesh_lanes`). Such a card runs a group 32
@@ -1567,6 +1567,8 @@ mod tests {
     #[test]
     fn a_program_that_stops_a_card_is_listed_once_and_none_of_ours() {
         assert!(STOPPED.is_sorted_by(|a, b| a < b) && !STOPPED.iter().any(|&hash| ours::has(hash)));
+        // (The two an RX 7900 XT was lost in with the seven in place.)
+        assert!([0x74d0_1663_4e50_b80e, 0xedd1_598d_58e3_3e4f].iter().all(|hash| STOPPED.contains(hash)) && STOPPED.len() == 9);
     }
 
     #[test]

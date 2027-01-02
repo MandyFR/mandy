@@ -174,6 +174,12 @@ pub(crate) mod tests {
         asked() == "software"
     }
 
+    /// How long a buffer without memory of its own is where `bytes` are wanted. Windows' software card makes none of 4 GiB, which the game's windows and the
+    /// pool beside its structures for rays have, but one that is a tile shorter. Nothing a test makes reaches into that last tile.
+    pub(crate) fn longest(bytes: u64) -> u64 {
+        if on_software() { bytes.min((4 << 30) - (64 << 10)) } else { bytes }
+    }
+
     /// Nobody can say what the debug layer thinks of a device: a test that wants no complaint of it has looked at nothing. Said once a run, for no test is
     /// red for it. (Not by `eprintln!`: the test program keeps to itself what a green test prints.)
     pub(crate) fn unwatched() {

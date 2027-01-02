@@ -109,6 +109,9 @@ const SPARED: &[(&str, &str, &str)] = &[
 /// another word, in front of that one.)
 /// (Of number 8 the latest mark stands first, whatever the older ones are: since .4 the sun's tile balance is held to its twelve slices, and since .5 the
 /// leaves that come off plants put the number of their group together from two sides of their dispatch, `render/folded.rs`.)
+/// (RX 7000 cards: since .7 two pixel programs more have a form that leaves pixels out by their depth, `STOPPED` of `leonida-native-pack`. That line is
+/// theirs alone. Once another mark of 8 is laid beside it, the first line that fits these cards has to be one that no build with only a part of
+/// both has given out: whichever of the two stood first, such a build's pack would be kept without the other's change.)
 const AGAIN: &[(u32, &str, &str)] = &[
     (3, "amd-64-rdna2", ".1"),
     (3, "amd-64-later", ".1"),
@@ -116,6 +119,7 @@ const AGAIN: &[(u32, &str, &str)] = &[
     (6, "intel-", ".2"),
     (6, "", ".1"),
     (7, "", ".1"),
+    (8, "amd-64-rdna3", ".7"),
     (8, "", ".5"),
     (8, "", ".4"),
     (8, "amd-64-rdna2", ".1"),
@@ -1439,7 +1443,7 @@ mod tests {
     }
 
     /// A pack from when its number, 6, 7 or 8, was in the making is not gone on from, on any card. The finished ones of 6 and 7 are, and one of number 5,
-    /// on every card. One of number 8 counts with the last word alone, 8.5: any other is made again whole.
+    /// on every card. One of number 8 counts with the last word alone, 8.5, and 8.7 on RX 7000 cards: any other is made again whole.
     #[test]
     fn a_pack_from_when_its_number_was_in_the_making_is_made_again() {
         let at = Scratch::new("making");
@@ -1454,7 +1458,9 @@ mod tests {
             assert_eq!([is(kind, "7"), is(kind, "7.1")], [(false, None), (false, Some(7))], "{kind}");
             // (Written out, not asked of [`AGAIN`]: of the marks that fit a card the first counts, and an older one in front would be taken for the latest.)
             assert_eq!(["8", "8.1", "8.2", "8.3", "8.4"].map(|number| is(kind, number)), [(false, None); 5], "{kind}");
-            assert_eq!(is(kind, "8.5"), (true, None), "{kind}");
+            // (RX 7000 cards have two programs more in a second form since 8.7, and nobody else.)
+            let last = if kind == "amd-64-rdna3" { "8.7" } else { "8.5" };
+            assert_eq!(["8.5", "8.7"].map(|number| is(kind, number)), ["8.5", "8.7"].map(|number| (number == last, None)), "{kind}");
         }
         for kind in ["intel-32", "intel-32-without-rays", "intel-32-without-barycentrics"] {
             assert_eq!([is(kind, "6"), is(kind, "6.1"), is(kind, "6.2")], [(false, None), (false, None), (false, Some(6))], "{kind}");

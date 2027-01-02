@@ -251,7 +251,10 @@ fn tried(device: &ID3D12Device, properties: D3D12_HEAP_PROPERTIES, bytes: u64) -
     unsafe {
         let heap = cvv::heap(device, &desc, kind_of(&properties))?;
         device.CreatePlacedResource(&heap, 0, &buffer_desc(bytes, flags), common, None, &mut whole).map_err(err("a buffer of its own"))?;
-        device.CreateReservedResource(&buffer_desc(2 * STEP, flags), common, None, &mut window).map_err(err("a window"))?;
+        let long = 2 * STEP;
+        #[cfg(test)]
+        let long = crate::d3d::tests::longest(long);
+        device.CreateReservedResource(&buffer_desc(long, flags), common, None, &mut window).map_err(err("a window"))?;
         let room = buffer_desc(2 * pages.len() as u64 * EACH, D3D12_RESOURCE_FLAG_NONE);
         device.CreateCommittedResource(&reads, D3D12_HEAP_FLAG_NONE, &room, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back).map_err(err("a buffer to read back"))?;
         let (whole, window, back) = (whole.ok_or("no buffer")?, window.ok_or("no window")?, back.ok_or("no buffer to read back")?);

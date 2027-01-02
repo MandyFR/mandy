@@ -17,7 +17,7 @@
 //! title says that it wrote one, what lies there becomes a new texture, which takes the place of the one before ([`Plain`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -75,6 +75,15 @@ const ROUND: Duration = Duration::from_millis(250);
 const ROUND_BYTES: u64 = 8 << 20;
 /// Frames after which one of them that no slot shows is forgotten.
 const ALONE: u64 = 600;
+/// So many handles the round over them looks at before it lets the books go, for whoever is blocked on them.
+const PART: usize = 64;
+
+/// `LEONIDA_NATIVE_BOOKS_ONCE=0`: a view takes the books twice, and the round over the textures in the title's memory takes them once for all of them,
+/// as it was.
+fn books_once() -> bool {
+    static ONCE: OnceLock<bool> = OnceLock::new();
+    *ONCE.get_or_init(|| std::env::var("LEONIDA_NATIVE_BOOKS_ONCE").map_or(true, |v| v.trim() != "0"))
+}
 /// How much VRAM is left free for a texture that is being copied into its RAM snapshot while new textures arrive.
 const CAPTURE_HEADROOM: u64 = 128 << 20;
 /// How many bytes of textures leaving VRAM may wait in VRAM for their snapshot copy at the same time.
@@ -1120,6 +1129,8 @@ struct Counts {
 pub(crate) struct Files {
     card: Arc<Card>,
     books: slow::Kept<Books>,
+    /// [`books_once`]. (A test sets it.)
+    books_once: AtomicBool,
     /// Reads whose bytes are not all there, by the address of their memory; how many.
     buffers: RwLock<BTreeMap<usize, Arc<Buffer>>>,
     reading: AtomicUsize,
@@ -1207,6 +1218,23 @@ fn shown(tex: &Arc<Tex>, words: Option<&[u32; 10]>) -> Option<FileTexture> {
     Some(FileTexture { words: tex.view(words)?, there: tex.there()? })
 }
 
+/// What there is to show of a handle's record with these words: its texture and whether more is coming, or else what is said with none. (Read under the
+/// books; [`seen_as`] goes without them.)
+fn to_show(r: &Record, words: Option<&[u32; 10]>) -> Result<(Arc<Tex>, bool), Seen> {
+    match &r.shown {
+        Some(t) => Ok((t.clone(), r.coming(words, t))),
+        None if r.flying > 0 => Err(Seen::Coming),
+        None => Err(Seen::Nothing),
+    }
+}
+
+fn seen_as(found: Result<(Arc<Tex>, bool), Seen>, words: Option<&[u32; 10]>) -> Seen {
+    match found {
+        Ok((tex, coming)) => Seen::Here { what: shown(&tex, words), coming },
+        Err(seen) => seen,
+    }
+}
+
 /// A view asks for finer levels than the texture has.
 fn finer(words: Option<&[u32; 10]>, tex: &Tex) -> bool {
     words.map_or(0, |w| w[4]) < tex.held
@@ -1248,6 +1276,7 @@ impl Files {
                 Some(On::TextureBooks),
                 Books { all: Vec::new(), free: VecDeque::new(), plain: BTreeMap::new(), store, leaving: Leaving { first: first_left.clone(), ..Default::default() } },
             ),
+            books_once: AtomicBool::new(books_once()),
             buffers: RwLock::default(),
             reading: AtomicUsize::new(0),
             blocks: Arc::default(),
@@ -1307,7 +1336,7 @@ impl Files {
     }
 
     #[track_caller]
-    fn books(&self) -> MutexGuard<'_, Books> {
+    fn books(&self) -> slow::Held<'_, Books> {
         self.books.lock()
     }
 
@@ -1729,6 +1758,7 @@ impl Files {
         let who = self.tell.get().and_then(Weak::upgrade);
         let now = self.frame.load(Relaxed);
         let mut looks = Vec::new();
+        let once = self.books_once.load(Relaxed);
         // (What they had may take the driver a while to let go: not while the handles are locked.)
         let mut gone = Vec::new();
         {
@@ -1737,6 +1767,13 @@ impl Files {
             let all: Vec<u64> = books.plain.values().copied().collect();
             let (mut bytes, first) = (0, round.1);
             for n in 0..all.len() {
+                // (Between two parts, whoever is blocked on the books is let in, if he comes within a millisecond: nothing but the round is held
+                // here, and nobody who has the books waits for that. A handle that is gone by then has another generation, and is passed over.)
+                if once && n > 0 && n % PART == 0 {
+                    drop(books);
+                    self.books.let_in();
+                    books = self.books();
+                }
                 let handle = all[(first + n) % all.len()];
                 let Some(r) = books.get(handle) else { continue };
                 if let Some(who) = &who {
@@ -2107,7 +2144,7 @@ impl Files {
 
     /// The view of a handle is written into a slot in this turn: what there is to show, and it is told of everything that comes.
     pub(crate) fn view(&self, handle: u64, slot: u32, turn: u32, words: Option<&[u32; 10]>) -> Seen {
-        {
+        let found = {
             let mut books = self.books();
             let Some(r) = books.get(handle) else {
                 drop(books);
@@ -2121,24 +2158,25 @@ impl Files {
                 r.look_at = (2 * r.slots.len()).max(64);
             }
             r.slots.insert(slot, (turn, words.copied()));
+            // (What there is to show is read at once: the books are not taken a second time.)
+            self.books_once.load(Relaxed).then(|| to_show(r, words))
+        };
+        match found {
+            Some(found) => seen_as(found, words),
+            None => self.seen(handle, words),
         }
-        self.seen(handle, words)
     }
 
     /// What there is to show of a handle just now with these words.
     fn seen(&self, handle: u64, words: Option<&[u32; 10]>) -> Seen {
-        let (tex, coming) = {
+        let found = {
             let mut books = self.books();
             match books.get(handle) {
-                Some(r) => match &r.shown {
-                    Some(t) => (t.clone(), r.coming(words, t)),
-                    None if r.flying > 0 => return Seen::Coming,
-                    None => return Seen::Nothing,
-                },
-                None => return Seen::Nothing,
+                Some(r) => to_show(r, words),
+                None => Err(Seen::Nothing),
             }
         };
-        Seen::Here { what: shown(&tex, words), coming }
+        seen_as(found, words)
     }
 
     /// What the books say of the textures a slot shows, for the log.
