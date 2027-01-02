@@ -317,6 +317,11 @@ pub(crate) fn card_memory_used() -> Option<[u64; 2]> {
     card::memory_used()
 }
 
+/// Whether the card's memory is short ([`card::short`]).
+pub(crate) fn card_memory_short() -> bool {
+    card::short()
+}
+
 /// What the game can still put on the card before that is near its limit; below nought: what is over. Textures that only stay for later make room, and
 /// what is free in the heaps textures lie in is there already (`LEONIDA_NATIVE_ROOM_IN_HEAPS=0`: that counts as full).
 /// And whether the PC has memory to spare besides.

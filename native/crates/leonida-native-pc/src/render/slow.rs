@@ -54,10 +54,12 @@ pub(crate) enum On {
     SpaceBooks,
     /// Windows gets memory of the card's back.
     Freeing,
+    /// A job's textures give their old levels up, are made and asked for (`tex_mip_residency_update_q`).
+    AskedFor,
 }
 
 /// How many kinds there are.
-pub(crate) const KINDS: usize = 18;
+pub(crate) const KINDS: usize = 19;
 
 const NAMES: [&str; KINDS] = [
     "waiting for graphics programs",
@@ -78,6 +80,7 @@ const NAMES: [&str; KINDS] = [
     "waiting for the textures' books",
     "waiting for the memory's books",
     "giving memory back",
+    "textures asked for",
 ];
 /// What a wait of this kind is called.
 pub(crate) fn called(kind: usize) -> &'static str {
@@ -113,8 +116,8 @@ pub(crate) fn spent(on: On, began: Instant) -> Duration {
     let over = Instant::now();
     let time = over.saturating_duration_since(began);
     noted(on, time);
-    // (Those two are work of threads beside the frame. Whoever waits for it says so himself.)
-    if !matches!(on, On::Compiled | On::Stood) {
+    // (The first two are work of threads beside the frame. Whoever waits for it says so himself. The third is work in the frame, with waits of its own in it.)
+    if !matches!(on, On::Compiled | On::Stood | On::AskedFor) {
         whose::waited(on as usize, began, over);
     }
     time
