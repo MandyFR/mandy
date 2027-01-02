@@ -1118,8 +1118,10 @@ impl Out {
             (0, true) => (0, DXGI_PRESENT_ALLOW_TEARING),
             (n, _) => (n, DXGI_PRESENT(0)),
         };
+        super::presents::begins(self.through, paced);
         // SAFETY: the window's own buffers, which nothing draws into now but what was sent.
         let answer = unsafe { self.swap.Present(interval, how) };
+        super::presents::is_back();
         // (Some answers are no failures and yet say that nothing was seen.)
         if answer.is_ok() && self.told.answered.swap(answer.0, Relaxed) != answer.0 {
             tracing::info!("PC renderer: a present answers {:#010x} now (0: shown; 0x087a0001: nobody sees the window)", answer.0);
