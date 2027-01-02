@@ -1118,7 +1118,7 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   Of the first 40 refusals each has its line, after that only every one at which their number has doubled.
   `LEONIDA_NATIVE_PIPELINES_AGAIN=0`: one refusal is for good, as up to 2.2.6.
 * **Not all stay.** The driver has 0.3 to 0.5 MB of ordinary memory for a state, and AMD's some 70 KiB of the card's besides (from players' logs). The engine's 84,000 are out of the question, and all
-  that was ever drawn with grows with every hour of play. So 4,096 stay at the most on a PC with 16 GB, 8,192 on one with 32 and 16,384 on one with more
+  that was ever drawn with grows with every hour of play. So 4,096 stay at the most on a PC with 16 GB, 8,192 on one with 24 or 32 and 16,384 on one with 48 or more
   (`LEONIDA_NATIVE_RENDER_PIPELINES=<n>`). A long trip draws with some 4,500, so a PC that keeps 4,096 keeps up to twice as many as long as 3 GiB of its memory are
   free beside them, and 4 GiB of what Windows can promise; what the cache of textures has in ordinary memory counts as free, for it makes room by itself.
   Where less is free as many go as were too many (`LEONIDA_NATIVE_PIPELINES_SPARE=0`: never more than 4,096). On an AMD card of 12 GB or less it is 4,096 whatever the PC has (`kept_on`). Once a second
