@@ -32,6 +32,7 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 use leonida_native_game::hooks::Function;
 
 use crate::render::handles::{self as layer, Kind, Range};
+use crate::render::slow;
 
 /// The table of the build and where the image is.
 struct At {
@@ -576,6 +577,8 @@ fn set_levels(handle: u64, first: u32) {
 /// drops, then its loads, then the count and the job moved to the reading
 /// list, stamped with the reader's issued sequence.
 extern "system" fn residency_update(job: u64) -> u64 {
+    let began = std::time::Instant::now();
+    let mut textures = 0;
     let t = at();
     let job = job as usize;
     let mut counter: i32 = 0;
@@ -618,6 +621,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
             let (capacity, entries) = (get::<u32>(ring + 0x10), get::<usize>(ring));
             loop {
                 let entry = Entry(entries + 16 * i as usize);
+                textures += 1;
                 let texinfo = entry.texinfo();
                 let class = t.class(texinfo);
                 let (cur, w, n) = (entry.cur(), entry.wanted(), class.n());
@@ -693,6 +697,9 @@ extern "system" fn residency_update(job: u64) -> u64 {
         put::<usize>(tail, job);
         let seq = t.call0(t.m.calls.issued_seq);
         put::<u64>(job + 0x58, seq);
+        slow::spent(slow::On::AskedFor, began);
+        // (The job is off the list: what is first there now is the next.)
+        super::asked_for::over(job, began, textures, get::<usize>(pending));
         seq
     }
 }
