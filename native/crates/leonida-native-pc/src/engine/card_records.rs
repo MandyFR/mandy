@@ -634,7 +634,9 @@ mod tests {
             ((base + POOLS + 8 * KIND) as *mut usize).write(pool as usize);
             ((base + 0x0679_4358) as *mut usize).write(copies as *const () as usize);
             // (The lock that 23 of the 24 kinds ask under, taken and given back: there is one thread here.)
-            [0x4B40, 0x04D9_DAB0].map(|at| ((base + at) as *mut u8).write(0xC3));
+            for at in [0x4B40, 0x04D9_DAB0] {
+                ((base + at) as *mut u8).write(0xC3);
+            }
         }
         let seen = all();
         let now = |second: u32| {
