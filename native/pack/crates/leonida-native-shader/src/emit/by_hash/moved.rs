@@ -287,4 +287,22 @@
             New(&[0xd54b8000, 0x03ddec10, 0x0e0000ff, 0x3c780000, 0x20080900]),
         ],
     },
+    // The maps of the simulated water near the player, 64 metres wide, have 512 texels a side at every setting, and the simulation 128, 256, 512 or 1024 cells.
+    // Three programs take the side of a cell for that of a texel, which is so at high alone: what looks a height up finds it at a quarter or half of the way
+    // or twice as far, and what makes the maps has the water rise and fall at a quarter or half of its speed or twice as fast. Now a side under a metre is an
+    // eighth of one. The coarse square around has 256 of both with a metre each, and stays as it is.
+    // (What looks up rounds the square's corner to whole cells, as the title moves it: that stays, and the corner is counted in texels behind it, v3, as the
+    // square's width is, v2. s34 is the side of both axes, which the title takes them for in places, too. Its jump past everything is six words longer.)
+    Moved { len: 1344, fnv: 0xb06d1baa0343e836, from: 0, to: 0x2a8, parts: &[
+        Own(0x6, 0x10), New(&[0xbf85011a]), Own(0x11, 0x29), New(&[0x7e005422, 0x7e040c20, 0x7e0c0c21, 0x0e0a0422, 0x0e2e0c23]), Own(0x2f, 0x30),
+        New(&[0x0e080001]), Own(0x31, 0x36), New(&[0xbf0af222, 0x852222ff, 0x3e000000, 0x7e005422, 0x7e025422, 0x0e040b00, 0x0e060107]), Own(0x36, 0x86),
+        New(&[0x06262c22]), Own(0x87, 0xa9), New(&[0x06222c22]),
+    ] }, // 92b4790e
+    // (What makes them asks behind it whether a cell has half a metre or more: so the side stays, and s[100:101], nobody's there, have the texel's.)
+    Moved { len: 1920, fnv: 0x0bcb69d0dda18705, from: 0, to: 0x4b0, parts: &[
+        New(&[0xbf800000]), Own(0x6, 0x126), New(&[0xbf0af202, 0x856402ff, 0x3e000000, 0x856503ff, 0x3e000000, 0x7e145464]), Own(0x127, 0x12b), New(&[0x7e125465]),
+    ] }, // d98ec8f2
+    Moved { len: 1920, fnv: 0x7b3e56e4bb5493c9, from: 0, to: 0x4b4, parts: &[
+        New(&[0xbf800000]), Own(0x6, 0x129), New(&[0xbf0af202, 0x856402ff, 0x3e000000, 0x856503ff, 0x3e000000, 0x7e145464]), Own(0x12a, 0x12c), New(&[0x7e125465]),
+    ] }, // ee153b91
 ]
