@@ -493,21 +493,47 @@ fn took(id: u32) -> Option<Duration> {
     }
 }
 
-/// Thousandths of a millisecond a second, by the last two looks.
-static LATELY: AtomicU64 = AtomicU64::new(0);
+/// What the looks at those threads come to.
+struct Work {
+    /// Thousandths of a millisecond a second, by the last two looks.
+    lately: AtomicU64,
+    /// Millionths of a second since the start, by all of them.
+    together: AtomicU64,
+}
+
+static WORK: Work = Work::none();
+
+impl Work {
+    const fn none() -> Work {
+        Work { lately: AtomicU64::new(0), together: AtomicU64::new(0) }
+    }
+
+    /// A look found that they worked for `now.1` in all, at `now.0`. `last`: what the look before found.
+    fn add(&self, last: &mut Option<(Instant, Duration)>, now: (Instant, Duration)) {
+        let before = last.replace(now);
+        // (One of them may have ended, and its time with it: then this look misses what the others did too, as far as that goes, and takes nothing away. What they did
+        // before the first look counts.)
+        let more = now.1.saturating_sub(before.map_or(Duration::ZERO, |(_, was)| was));
+        self.together.fetch_add(more.as_micros() as u64, Relaxed);
+        if let Some((when, _)) = before {
+            self.lately.store((more.as_secs_f64() / (now.0 - when).as_secs_f64().max(0.001) * 1e6) as u64, Relaxed);
+        }
+    }
+}
 
 /// Looks at how much those threads do. `last`: what the last look left. (It asks Windows for every thread of the process: not in a frame's way.)
 pub(super) fn look(last: &mut Option<(Instant, Duration)>) {
-    let now = (Instant::now(), behind());
-    if let Some((when, was)) = last.replace(now) {
-        // (One of them may have ended, and its time with it.)
-        LATELY.store((now.1.saturating_sub(was).as_secs_f64() / (now.0 - when).as_secs_f64().max(0.001) * 1e6) as u64, Relaxed);
-    }
+    WORK.add(last, (Instant::now(), behind()));
 }
 
 /// How many milliseconds they worked in a second.
 pub(super) fn lately() -> f64 {
-    LATELY.load(Relaxed) as f64 / 1000.0
+    WORK.lately.load(Relaxed) as f64 / 1000.0
+}
+
+/// How long they worked since the start, by the last look: at least, for a look behind the end of one of them misses some of what was done ([`Work::add`]).
+pub(super) fn together() -> Duration {
+    Duration::from_micros(WORK.together.load(Relaxed))
 }
 
 /// Waits until those threads have nothing more to do. `look` gets the time they have taken, again and again, and says whether to go on waiting.
@@ -555,6 +581,26 @@ fn forget_in(local: &Path, names: &[String]) -> u64 {
 pub(super) mod tests {
     use super::*;
     use crate::render::testgpu::Gpu;
+
+    /// What they did stands in the log's line of what is on the card.
+    #[test]
+    fn the_line_of_the_card_has_the_work_of_the_drivers_threads() {
+        WORK.together.fetch_add(7_300_000, Relaxed);
+        let [_, on] = crate::render::ours::lines();
+        let worked = on.split_once("threads worked ").and_then(|(_, rest)| rest.split_once(" s since")).and_then(|(s, _)| s.parse::<f64>().ok());
+        assert!(worked.is_some_and(|s| s >= 7.3), "{on}");
+    }
+
+    /// The work since the start only grows: what was done before the first look is in it, and a thread that ends takes nothing away.
+    #[test]
+    fn the_work_of_the_drivers_threads_adds_up() {
+        let (work, began, mut last) = (Work::none(), Instant::now(), None);
+        let found = [(0, 10_000), (5, 15_500), (10, 15_500), (15, 4_000), (20, 6_250)].map(|(at, all)| {
+            work.add(&mut last, (began + Duration::from_secs(at), Duration::from_millis(all)));
+            (Duration::from_micros(work.together.load(Relaxed)).as_millis(), work.lately.load(Relaxed) / 1000)
+        });
+        assert_eq!(found, [(10_000, 0), (15_500, 1100), (15_500, 0), (15_500, 0), (17_750, 450)]);
+    }
 
     /// How many bytes of addresses the stack of the thread that asks has.
     pub(in super::super) fn stack_here() -> usize {

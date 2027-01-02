@@ -167,6 +167,19 @@ fn the_lines_have_every_number_in_its_place() {
     );
 }
 
+/// Behind the rest stands what stays on the card first, for it says "there"; and nothing of what there is none of.
+#[test]
+fn behind_the_rest_stands_what_is_known_of_the_driver() {
+    let threads = Duration::from_millis(412_340);
+    assert_eq!(
+        behind_the_rest(Some([5, 1]), threads, 2438),
+        ". Of the driver's own, 5 pieces are to stay there, 1 were refused that. The driver's own threads worked 412.3 s since the start. 2438 of the engine's pipelines were met"
+    );
+    assert_eq!(behind_the_rest(None, threads, 0), ". The driver's own threads worked 412.3 s since the start");
+    assert_eq!(behind_the_rest(None, Duration::ZERO, 2438), ". 2438 of the engine's pipelines were met");
+    assert_eq!(behind_the_rest(None, Duration::ZERO, 0), "");
+}
+
 /// The same on it.
 fn on_the_card(device: &ID3D12Device) -> u64 {
     let mut said = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
