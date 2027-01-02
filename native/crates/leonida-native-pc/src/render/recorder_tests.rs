@@ -683,6 +683,59 @@ fn a_root_view_that_names_nothing_is_counted() {
     d.quiet();
 }
 
+/// A program that reads constants nobody bound gets what lies in the noughts' place, whatever that is: a colour, a light or a size out of nowhere. So somebody
+/// has to write them.
+#[test]
+fn constants_nobody_bound_are_what_lies_in_the_noughts_place() {
+    const READS: &str = "cbuffer A : register(b128, space1) { uint4 a; }; cbuffer B : register(b129, space1) { uint4 b; };
+        RWByteAddressBuffer o : register(u4, space1); [numthreads(1, 1, 1)] void main() { o.Store2(0, uint2(a.y, b.y)); }";
+    let Some(code) = compiled("cs_6_6", READS) else { return };
+    let data = Data {
+        stage: COMPUTE,
+        roots: [vec![128, 129], vec![], vec![ROOT_UAV]],
+        cbvs: vec![[128, u32::from(TABLE_A), 0], [129, u32::from(TABLE_A), 1]],
+        ..Data::default()
+    };
+    let object = Object { programs: vec![(5, 0xc0de)], parts: vec![] };
+    let Some(mut d) = Desk::new("constants-nobody-bound", &[(0xc0de, 3, 0, data.written(), code)], &[object]) else { return };
+    let table = d.layout(2, &[], &[], &[(1, 0), (2, 1)]);
+    let program = d.m.take(0x130);
+    [0xffu8, 0xff, TABLE_A, 0xff].iter().enumerate().for_each(|(i, s)| put(program + 0x108 + i, *s));
+    put(program + 0xe8 + 16, table);
+    put(program + 0x112, [ROOT_UAV, 1]);
+    put(program + 0x120, 1usize);
+    d.set(at::PROGRAM, program);
+    d.set(Pipe::Compute.values().3, RESULTS);
+    // (The first has some, the second none.)
+    d.arena_words(0x100, &[0, 41, 0, 0]);
+    d.constants(1, ARENA + 0x100, 16);
+    let ran = |d: &mut Desk| {
+        d.write(RESULTS, &[9, 9]);
+        // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+        unsafe { d.rec.dispatch([1, 1, 1], None) };
+        d.results(2)
+    };
+    assert_eq!(ran(&mut d), [41, 0]);
+    // SAFETY: a row of constants in the mapping; nothing runs on the card.
+    (0..64).for_each(|n| unsafe { (d.r.nothing.cpu as *mut u32).add(n).write_volatile(0x3f00_0000) });
+    assert_eq!(ran(&mut d), [41, 0x3f00_0000]);
+    assert_eq!(d.gpu.complaints(), Vec::<String>::new());
+}
+
+/// Somebody writes those noughts: new memory can hold anything. (On Intel's cards it is addresses without memory; where they are not to be had, the same.)
+#[test]
+fn what_nobody_bound_is_nought_whatever_the_memory_held() {
+    let Some(gpu) = Gpu::get() else { return };
+    super::super::views::OLD.set(Some([0x3f00_0000, 0x7fc0_0000, 7, u32::MAX]));
+    let (nothing, other) = (super::nothing(&gpu.device), Mapped::new(&gpu.device, 256));
+    super::super::views::OLD.set(None);
+    let (nothing, other) = (nothing.expect("a buffer"), other.expect("a buffer"));
+    assert!(gpu.read_buffer(&nothing.resource, 0, nothing.bytes.min(super::NOTHING)).iter().all(|b| *b == 0));
+    // (Memory nobody writes is as it was: so this test sees it.)
+    assert_eq!(gpu.read_buffer(&other.resource, 16, 8), [0, 0, 0, 0x3f, 0, 0, 0xc0, 0x7f]);
+    assert_eq!(gpu.complaints(), Vec::<String>::new());
+}
+
 /// The gathers of far light stand between barriers on a Radeon alone, and do what they did there.
 #[test]
 fn a_gather_of_far_light_runs_between_barriers_on_a_radeon() {

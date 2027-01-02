@@ -124,6 +124,12 @@ pub(crate) struct Mapped {
     pub(crate) short: u64,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What lies in memory as a test's thread is given it, over and over: nobody promises that new memory is nought.
+    pub(crate) static OLD: std::cell::Cell<Option<[u32; 4]>> = const { std::cell::Cell::new(None) };
+}
+
 impl Mapped {
     pub(crate) fn new(device: &ID3D12Device, bytes: u64) -> Result<Mapped, String> {
         let desc = D3D12_RESOURCE_DESC {
@@ -163,6 +169,10 @@ impl Mapped {
             }
             let mut cpu = std::ptr::null_mut();
             resource.Map(0, None, Some(&mut cpu)).map_err(err("its mapping"))?;
+            #[cfg(test)]
+            if let Some(old) = OLD.get() {
+                (0..bytes as usize / 4).for_each(|n| cpu.cast::<u32>().add(n).write(old[n % 4]));
+            }
             Ok(Mapped { va: resource.GetGPUVirtualAddress(), cpu: cpu as usize, resource, bytes, short: 0 })
         }
     }

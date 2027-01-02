@@ -77,13 +77,20 @@ const UNSAID: u32 = 64;
 /// converter takes an offset out of all bounds for one just below 2 GiB: behind a buffer of [`NOTHING`] that is somebody else's memory, or none at all, and
 /// the card is lost. (Every other card has real noughts, as before: Radeons are reported to have stopped with addresses alone.)
 fn nothing(device: &ID3D12Device) -> Result<Mapped, String> {
+    // (They are written: nobody promises what is in new memory.)
+    let noughts = || {
+        Mapped::new(device, NOTHING).inspect(|m| {
+            // SAFETY: the whole mapping, which is ours, and nothing on the card knows it yet.
+            unsafe { std::ptr::write_bytes(m.cpu as *mut u8, 0, m.bytes as usize) }
+        })
+    };
     if card::intel().is_none() {
-        return Mapped::new(device, NOTHING);
+        return noughts();
     }
     only_addresses(device, REACH).or_else(|| {
         tracing::warn!("PC renderer: no {} GiB of addresses for what nobody bound; it has {} KiB of noughts", REACH >> 30, NOTHING >> 10);
         None
-    }).map_or_else(|| Mapped::new(device, NOTHING), Ok)
+    }).map_or_else(noughts, Ok)
 }
 
 /// A buffer of so many bytes that has addresses and no memory.
