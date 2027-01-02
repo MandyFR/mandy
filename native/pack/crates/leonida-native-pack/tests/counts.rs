@@ -77,8 +77,8 @@ fn an_intel_card_alone_makes_otherwise_what_counts_in_a_buffer_of_a_format() {
         };
         let (old, taken) = of("old", None);
         assert_eq!(taken, 0);
-        // (Number 8 changed every program on every card.)
-        for (name, number, kept) in [("behind-5", 5, 0), ("behind-7", 7, 0), ("behind-8", 8, programs.len())] {
+        // (Behind one from before number 7 every card makes all anew.)
+        for (name, number, kept) in [("behind-6", 6, 0), ("behind-7", 7, programs.len()), ("behind-8", 8, programs.len())] {
             assert_eq!(of(name, Some((old.as_path(), number))).1, kept, "{card}: behind a pack of number {number}");
         }
         // The same code, by what its container says of the buffer: two programs on an Intel card, one on every other.
