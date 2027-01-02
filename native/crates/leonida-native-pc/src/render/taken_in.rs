@@ -272,7 +272,7 @@ fn called_long(times: f64, name: &dyn Fn() -> String) {
     // (By name from four times that on: a name is a few words to write.)
     if took >= LONG / 4 {
         let mut by = BY_NAME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (n, all, longest) = by.entry(name()).or_default();
+        let (n, all, longest) = by.entry(format!("{}{}", name(), if std::thread::current().name() == Some("pc-noted") { " (beside)" } else { "" })).or_default();
         (*n, *all, *longest) = (*n + 1, *all + took, took.max(*longest));
     }
     if let Some(began) = Instant::now().checked_sub(took) {
