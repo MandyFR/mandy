@@ -1,6 +1,7 @@
 # People's layered clothes and skin: an angle, threads that lie one way. Each strip another layer of the eight; the pictures go over them from slowly to fast.
 # (Beside the pack's own a word or so in a quarter of the rounds ends on the next of the 127 steps the threads' direction is kept in. Beside one made
-# with LEONIDA_NATIVE_FAST_FP=0 (LEONIDA_NATIVE_TEST_PACK) none does.)
+# with LEONIDA_NATIVE_FAST_FP=0 (LEONIDA_NATIVE_TEST_PACK) most normals are a step of twelve bits off, and so is what is made of them: that one cuts
+# what comes from the corners to 16 bits, and the pack's own no longer does.)
 rounds 12
 again 8
 target 256 256

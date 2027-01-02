@@ -34,9 +34,11 @@
 //! order. Beside a pack made without fast floats up to 19 of a million pixels differ by more than a thousandth of themselves (the pack's own: up to 11), none by
 //! more than 0.6 % (the pack's own: 1.4 %), and each has a number that has one there.
 //! The clothes and skin of people (1b76b94a, 5ab3a670, 06d8cea6; 94d28115; addd6405, with holes; c51614f3; 62f761fb, 87649fe3) come from one source, which reads a layer
-//! where it lies: -27 to -48 %. (Pairs with the last three ran packed, [`super::packed`], and are usual ones with these.) What is written is within a step of a 16-bit number of the
+//! where it lies: -22 to -48 %. (Pairs with the last three ran packed, [`super::packed`], and are usual ones with these.) What is written is within a step of a 16-bit number of the
 //! pack's own, in whole and in split quads (`front own` of a recipe hands them their values). Two more with holes (3847458f, ee8a4445) stay as they are: they leave at a
-//! hole, and what stands beside it depends on values of pixels that are gone.
+//! hole, and what stands beside it depends on values of pixels that are gone. They are built with -Gis: what keeps noughts from being divided by is asked as it stands. The pack's own, made
+//! with fast floats, has lost some of those questions and writes no number where a pivot is nought or one or a thread has no direction; these do not
+//! (`alike/c51614f3ef3daea4-noughts.txt`).
 //! The paint of cars (b3d05023, 345dcf88, 81f23cdc with detail maps; 3bdb7917, 687c4d95, 166fb96b, 0d28ae16, 8866d7d1, 7333603e without) asks once what
 //! kind of surface a pixel is, and not for each kind in turn: -35 %, with the same words as the pack's own in all six targets. (These pairs ran packed too.)
 //! One light without a shadow (c94c4c7b) goes by its reach before it reads the surface: -23 % where it reaches every pixel, -64 % where it reaches some. What it

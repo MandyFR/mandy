@@ -132,11 +132,26 @@ float guarded(float x, float y)
     return x == 0.0f ? 0.0f : p;
 }
 
+float3 guarded(float3 x, float y)
+{
+    precise float3 p = x * y;
+    return select(x == 0.0f, 0.0f, p);
+}
+
+// The same with something added in one step.
+float guardedMad(float x, float y, float z) { return x == 0.0f ? z : mad(x, y, z); }
+float3 guardedMad(float3 x, float y, float z) { return select(x == 0.0f, z, mad(x, y, z)); }
+
 float over(float x)
 {
     precise float r = 1.0f / x;
     return r;
 }
+
+// What is endless at a pivot of nought or one, the title covers with something else by its product. Here it is but large, which a plain product does as well;
+// a picture keeps both as nought or as the most it can.
+float bounded(float x) { return clamp(x, -1e30f, 1e30f); }
+float3 bounded(float3 x) { return clamp(x, -1e30f, 1e30f); }
 
 float finite(float x) { return asfloat(isinf(x) ? 0x7fffffffu & asuint(x) : asuint(x)); }
 float byteOf(uint w, uint at) { return float((w >> at) & 255u); }
@@ -541,8 +556,8 @@ Output main(Input input)
     s.relief = mad(raise, -LEVEL + wear.w, LEVEL);
     [branch] if (dirty.y != 0.0f) {
         float pivot = cloth.Load<float>(at + 3604u);
-        float g = pivot > s.gloss ? (wear.y * s.gloss) * over(pivot) : mad(-((1.0f - wear.y) * (1.0f - s.gloss)), over(1.0f - pivot), 1.0f);
-        s.gloss = mad(dirty.y, g - s.gloss, s.gloss);
+        float g = pivot > s.gloss ? guarded(wear.y * s.gloss, over(pivot)) : guardedMad(-((1.0f - wear.y) * (1.0f - s.gloss)), over(1.0f - pivot), 1.0f);
+        s.gloss = mad(dirty.y, bounded(g) - s.gloss, s.gloss);
     }
 
     float3 colour = firstRamp(stops, shade), second = 0.0f;
@@ -608,8 +623,8 @@ Output main(Input input)
         x = exp2(guarded(power, log2(x + x)));
         x = dark ? 0.5f * x : mad(x, -0.5f, 1.0f);
         x = 0.04045f < x ? exp2(2.4f * log2(0.94786733f * (0.055f + x))) : 0.07739938f * x;
-        float3 lit = select(pivot > colour, (x * colour) * over(pivot), mad(-((1.0f - x) * (1.0f - colour)), over(1.0f - pivot), 1.0f));
-        colour = mad(lit - colour, effects.y, colour);
+        float3 lit = select(pivot > colour, guarded(x * colour, over(pivot)), guardedMad(-((1.0f - x) * (1.0f - colour)), over(1.0f - pivot), 1.0f));
+        colour = mad(bounded(lit) - colour, effects.y, colour);
     }
     [branch] if (abs(effects.z) > 0.0f)
         colour = mad(saturate(mad(cloth.Load<float>(at + 3612u), -2.0f, mad(2.0f, masks.z, colour))) - colour, effects.z, colour);
@@ -660,8 +675,8 @@ Output main(Input input)
         float2 u = cloth.Load<float2>(row + 528u), v = cloth.Load<float2>(row + 656u);
         if (0.0f > mad(v.y, u.x, -(v.x * u.y))) u = -u;
         float2 r = rsqrt(mad(u, u, v * v));
-        fine.x = mad(guarded(v.x, r.x), t.y, guarded(t.x, r.x) * u.x);
-        fine.y = mad(guarded(v.y, r.y), t.y, guarded(t.x, r.y) * u.y);
+        fine.x = mad(guarded(v.x, r.x), t.y, guarded(u.x, guarded(t.x, r.x)));
+        fine.y = mad(guarded(v.y, r.y), t.y, guarded(u.y, guarded(t.x, r.y)));
     }
     float upper = 1.0f + plain.z;
     float tall = mad(plain.x, -(effects.x * fine.x), -(plain.y * (effects.x * fine.y))) + upper;
@@ -848,7 +863,7 @@ Output main(Input input)
     float steep = 1.0f - sqrt(abs(curve.z));
     if (curve.z > 0.0f) steep = over(steep);
     float bend = (curve.w - far) * steep;
-    far = curve.w > far ? guarded(curve.w * far, over(bend + far)) : mad((1.0f - curve.w) * (-1.0f + far), over((1.000001f - far) - bend), 1.0f);
+    far = curve.w > far ? guarded(curve.w * far, over(bend + far)) : guardedMad((1.0f - curve.w) * (-1.0f + far), over((1.000001f - far) - bend), 1.0f);
     float relief = mad(depths.y - depths.x, saturate(far), depths.x) * (-LEVEL + s.relief);
     float away2 = dotAs(input.t4, input.t4);
     float3 away = rsqrt(max(away2, 1.1754944e-38f)) * input.t4;
@@ -892,7 +907,7 @@ Output main(Input input)
     [branch] if (0.0f < soak) {
         float holds = saturate(lit + 1.0f), grey = mad(0.0721f, s.colour.b, mad(0.2125f, s.colour.r, 0.7154f * s.colour.g));
         [branch] if (!burns) {
-            float x = mad(max(-relief, 0.0f), over(depths.x * -0.5f), 1.0f);
+            float x = guardedMad(max(-relief, 0.0f), over(depths.x * -0.5f), 1.0f);
             uint2 h = stream128.Load2(440u + s128);
             float least = f16tof32(stream128.Load(376u + s128));
             float2 darkness = stream128.Load<float2>(416u + s128);
@@ -948,7 +963,8 @@ Output main(Input input)
     float2 range = stream129.Load<float2>(1728u + s129);
     float bright = saturate(guarded(max(max(s.colour.r, s.colour.g), s.colour.b) - range.x, finite(over(range.y - range.x))));
     float shine = saturate(mad(0.04f, cloth.Load<float>(row + 20u), 0.04f)), rest = mad(-bright, shine, 1.0f);
-    output.rt0.xyz = saturate(1.0f - s.metal) * s.colour;
+    float cloudy = saturate(1.0f - s.metal);
+    output.rt0.xyz = cloudy == 0.0f ? 0.0f : cloudy * s.colour;
     // The normal in two times twelve bits.
     float scale = over((abs(world.y) + abs(world.x)) + abs(world.z));
     uint fold = asuint(saturate(guarded(world.z, -scale))), other = fold ^ 0x80000000u;
@@ -983,7 +999,8 @@ Output main(Input input)
 #endif
     output.rt0.w = BYTE * float((instances.Load(body + 372u) != 0u ? 32u : 0u) | type);
 
-    output.rt2.xyz = sqrt(1.0f - sqrt(mad(s.metal, -mad(-bright, shine, s.colour), rest)));
+    // (A hair past one would be no number here.)
+    output.rt2.xyz = sqrt(saturate(1.0f - sqrt(mad(s.metal, -mad(-bright, shine, s.colour), rest))));
     output.rt2.w = extra;
     float parallax = guarded(relief, over((2.879521f * max(0.17364f, slope)) * depths.y));
     parallax = asfloat((0x80000000u & asuint(parallax)) | (0x7fffffffu & asuint(sqrt(abs(parallax)))));
