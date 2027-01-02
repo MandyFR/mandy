@@ -275,6 +275,23 @@ pub(crate) fn part(name: &'static str) {
     });
 }
 
+/// What the clock calls the work of a list of our own that `f` records, in order.
+#[cfg(test)]
+pub(super) fn names_in(gpu: &super::testgpu::Gpu, f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> Vec<String> {
+    use windows::core::Interface;
+    let clock: &'static Clock = Box::leak(Box::new(Clock::new(&gpu.device, (MARKS, 8, NAMED)).expect("a clock")));
+    let mut marks = Vec::new();
+    gpu.run(|list| {
+        let mut open = Open { list: list.cast().unwrap(), number: 1, name: 0, heap: None, marks: Vec::new(), crumbs: Vec::new(), stood: Default::default() };
+        clock.mark(&mut open, ASIDE, || "lists of our own".into());
+        parts(Some(clock), &mut open, || f(list));
+        clock.close(&mut open);
+        marks = open.marks;
+    });
+    let names = lock(&clock.names);
+    marks.iter().map(|kind| names[kind].clone()).collect()
+}
+
 fn variable() -> Option<u32> {
     static WANTED: OnceLock<Option<u32>> = OnceLock::new();
     *WANTED.get_or_init(|| std::env::var("LEONIDA_NATIVE_RENDER_TIMES").ok().and_then(|v| v.trim().parse().ok()))
