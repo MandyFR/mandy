@@ -45,9 +45,10 @@ fn every_card_ends_what_works_out_places_in_the_heap() {
             (out, went.taken)
         };
         let old = of("old", None).0;
-        // (Number 8 changed every program on every card.)
-        assert_eq!(of("behind-7", Some((old.as_path(), 7))).1, 0, "{card}: behind a pack of number 7");
-        assert_eq!(of("behind-8", Some((old.as_path(), 8))).1, programs.len(), "{card}: behind one of this number");
+        // (Behind one from before number 7 every card makes all anew.)
+        for (name, number, kept) in [("behind-6", 6, 0), ("behind-7", 7, programs.len()), ("behind-8", 8, programs.len())] {
+            assert_eq!(of(name, Some((old.as_path(), number))).1, kept, "{card}: behind a pack of number {number}");
+        }
         // The place has an end on every card: with none asked for the program is another, and one that takes nothing from the heap is not.
         set_card(card);
         let code = |n: usize| program(programs[n].0, &programs[n].1, false).into_iter().next().unwrap().map(|made| made.code).ok().unwrap();

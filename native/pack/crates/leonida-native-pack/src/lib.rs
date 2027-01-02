@@ -500,18 +500,19 @@ fn anew(hash: u64, since: u32) -> bool {
 
 /// Whether every program is made otherwise on `card` than for its pack of number `since`.
 ///
-/// On every card all are since number 8: what a program did twice it does once (`README.md`, "What is done once"), and which programs that changes their
-/// code does not tell beforehand.
+/// On every card all are behind a pack of a number before 7: who has one skipped the last release, and nobody held what comes of it against a whole pack. Behind
+/// one of number 7 only what changed is made anew, and named: `CHANGED`, [`anew_on_this_card`]. But where somebody asks for what makes nearly all of them others
+/// (`emit::done_once`, or a part of the clean-up on a card that has none by itself), all are, for no list names those.
 ///
-/// A Radeon's were all made anew before that behind a pack before number 5: 691 of its 2,682 compute programs are others, `emit::joins_apart`, and of every stage
+/// A Radeon's were all made anew behind a pack before number 5 when no other card's were: 691 of its 2,682 compute programs are others, `emit::joins_apart`, and of every stage
 /// those that ask for a buffer's size, `emit::heap_indices_apart`. And again behind one before number 7: nearly all of theirs are cleaned up in part
 /// (`emit::set_lean_parts`), which their code does not tell beforehand. What else is other for them alone since then goes along with that.
 ///
 /// With number 6 the 64 that trace keep a ray without a place, a way or sound ends from Intel's cards (`emit::ray_sound`). Nothing has to be said of those:
 /// all are ours there, and ours are put into every new pack as this version has them ([`Before::has`]). So they are on every other card (but for the 23 that
 /// are translated on NVIDIA's), and come out the same, byte for byte.
-fn anew_on(_: Card, since: u32) -> bool {
-    since < 8
+fn anew_on(card: Card, since: u32) -> bool {
+    since < 7 || since < 8 && (emit::done_once().iter().any(|&(_, is_on)| is_on) || !card.nvidia && !card.amd && emit::parts_asked_for())
 }
 
 /// [`anew`] of the programs that are another on some cards alone, on the card that [`set_card`] said. With number 6 one that counts rays adds for a whole
@@ -1510,10 +1511,10 @@ fn make_of<C: AsRef<[u8]> + Sync>(
 mod tests {
     use super::*;
 
-    /// A whole pack of number 7 is there: on every card its programs are made again. Of one of number 8 they are taken.
+    /// A whole pack of number 7 is there: on every card its programs are taken but for what changed since. Of one of number 6 none is, of one of number 8 all are.
     #[test]
-    fn behind_a_pack_of_number_7_every_card_makes_all_anew() {
-        let hashes = [1, 0x6697_dff1_5287_e544, 0x39f0_e9ae_b156_a61c];
+    fn behind_a_pack_of_number_7_every_card_makes_anew_what_is_named_and_behind_an_older_one_all() {
+        let hashes = [1, 0x6697_dff1_5287_e544, 0x39f0_e9ae_b156_a61c, TILE_BALANCE, WATER_SIDES[0]];
         let radeons = [AMDS, Card { rdna2: true, ..AMDS }, Card { rdna3: true, ..AMDS }];
         let others = [CARD, Card { nvidia: false, intel: true, ..CARD }, Card { nvidia: false, lanes: 16, ..CARD }];
         for card in radeons.into_iter().chain(others) {
@@ -1528,7 +1529,7 @@ mod tests {
                 let before = Before::open(&old, since).unwrap();
                 hashes.map(|hash| before.taken(card, &HashSet::new(), hash).is_some())
             };
-            assert_eq!([6, 7, 8].map(taken), [[false; 3], [false; 3], [true; 3]], "{card}");
+            assert_eq!([6, 7, 8].map(taken), [[false; 5], [true, true, true, false, false], [true; 5]], "{card}");
             // What the program itself tells is made again for whoever it is.
             assert!(Before::open(&old, 8).unwrap().taken(card, &HashSet::from([1]), 1).is_none());
         }
@@ -2021,12 +2022,11 @@ mod tests {
         }
     }
 
-    /// Every card makes every program anew behind a pack from before number 8, and none behind one of that number.
+    /// Every card makes every program anew behind a pack from before number 7, and not behind one of that number or of this one.
     #[test]
     fn every_card_makes_all_anew_behind_an_old_pack() {
         for card in [CARD, AMDS, Card { rdna2: true, ..AMDS }, Card { rdna3: true, ..AMDS }, Card { nvidia: false, ..CARD }, Card { nvidia: false, intel: true, ..CARD }] {
-            assert_eq!([3, 5, 7].map(|since| anew_on(card, since)), [true; 3], "{card}");
-            assert!(!anew_on(card, 8), "{card}: made once, not at every start");
+            assert_eq!([3, 5, 6, 7, 8].map(|since| anew_on(card, since)), [true, true, true, false, false], "{card}: made once, not at every start");
         }
     }
 

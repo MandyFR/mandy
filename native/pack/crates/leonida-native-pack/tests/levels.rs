@@ -90,8 +90,8 @@ fn an_nvidia_card_alone_makes_otherwise_what_asks_a_quad_for_a_level() {
         };
         let (old, _) = of("old", None);
         // Each program has two forms, without the quad mask and with it.
-        // (Number 8 changed every program on every card.)
-        for (name, number, kept) in [("behind-5", 5, 0), ("behind-7", 7, 0), ("behind-8", 8, 8)] {
+        // (Behind one from before number 7 every card makes all anew.)
+        for (name, number, kept) in [("behind-6", 6, 0), ("behind-7", 7, 8), ("behind-8", 8, 8)] {
             assert_eq!(of(name, Some((old.as_path(), number))).1, kept, "{card}: behind a pack of number {number}");
         }
         set_card(card);
