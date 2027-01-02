@@ -445,6 +445,16 @@ mod tests {
         }
     }
 
+    /// The light at the rim is a power of one less the cosine: nought where a surface is seen straight on, and the logarithm of that is endless. An exponent of
+    /// nought times it is no number, and nothing behind it ends one on the way into the picture. The pack's own asks for that exponent strictly.
+    #[test]
+    fn the_rims_power_of_nought_is_no_drivers_to_leave_out() {
+        for hash in [0x1702_071f_810b_ed34, 0x1cd9_bc63_4417_a981, 0x48e7_4d16_cbfa_45e3, 0xa9a0_b814_cd93_8ec0] {
+            let forms: Vec<[usize; 2]> = ALL.iter().filter(|s| s.hash == hash).map(|s| Listing::of(s.code).guarded_powers()).collect();
+            assert!(forms.len() >= 2 && forms.iter().all(|&powers| powers == [1, 0]), "{hash:016x}: of so many powers so many ask by a `fast` question: {forms:?}");
+        }
+    }
+
     /// The journal names what the pack leaves aside, with the reason: not what runs, what is off, nor what the pack has not.
     #[test]
     fn what_is_left_aside_is_named() {
