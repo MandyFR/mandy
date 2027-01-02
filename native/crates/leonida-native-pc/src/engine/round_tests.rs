@@ -587,8 +587,8 @@ fn what_the_renderer_waits_for_comes_here() {
 }
 
 /// What a frame costs: 90 jobs on eight threads, with nothing in them. (17 frames written down in the game set 1,787 to 5,051 programs, 4,156 in the middle one, and
-/// 907 to 1,046 in the list with the most.) (The numbers are for whoever reads them; the limits are for a busy PC and a build
-/// nobody made fast.)
+/// 907 to 1,046 in the list with the most. Three phases of the render thread's own take time, 62 and 64 on both sides of the frame's end, in each of 68 long frames of
+/// a game.) (The numbers are for whoever reads them; the limits are for a busy PC and a build nobody made fast.)
 #[test]
 fn a_round_costs_next_to_nothing() {
     const ROUNDS: u32 = 100;
@@ -610,14 +610,18 @@ fn a_round_costs_next_to_nothing() {
     ends_here();
     mine.borrow_mut().begins();
     let note = each("a wait noted", 1_000_000, &mut || mine.borrow_mut().note(1, 0, MS));
+    // (Notes of its own: the ones above are open still, and a phase inside a job is none of its own.)
+    let own = self::mine();
     let round = each("the render thread's round of 90 jobs", 2_000, &mut || {
         books.waits(&way, |round| &mut round.main, || ());
         books.waits(&way, |round| &mut round.listed, || ());
         (0..MANY).for_each(|i| books.queues(&way, game.job(i), 1, i as u32));
         (0..MANY).for_each(|i| books.sleeps(&way, game.event(i), || ()));
-        frame_ends(books, &way, &mine, || (), || ());
+        books.own(&way, &own, 62, || ());
+        frame_ends(books, &way, &own, || (), || ());
         _ = books.rounds().next();
     });
+    assert_eq!(way.borrow().round.phases, 1, "the next one has begun in the phase the last one ended in");
     let (jobs, long) = (MANY as f64, 20.0);
     println!("all threads of a frame together, with 20 long jobs, 4,200 programs set and 200 waits noted: {:.1} us", (round + job * jobs + asks * (8.0 + long) + set * 4200.0 + note * 200.0) / 1000.0);
     println!("those that follow each other, the render thread and a long job that sets 1,050: {:.1} us", (round + job + asks + set * 1050.0) / 1000.0);
@@ -660,6 +664,7 @@ fn a_round_costs_next_to_nothing() {
                     if on { books.sleeps(&way, game.event(i), waits) } else { waits() }
                 }
                 if on {
+                    books.own(&way, &own, 62, || ());
                     frame_ends(books, &way, &own, || (), || ());
                 }
                 *took.lock().unwrap() += began.elapsed();
