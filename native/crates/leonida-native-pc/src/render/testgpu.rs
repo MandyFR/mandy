@@ -132,6 +132,32 @@ pub(crate) fn take_away(device: &ID3D12Device) {
     unsafe { device.cast::<ID3D12Device5>().expect("a newer device").RemoveDevice() };
 }
 
+/// A test behind one that took the software card away is red, and not green without having looked at anything. (In a process of its own, for that card is gone there.)
+#[test]
+fn a_test_behind_a_lost_card_is_red() {
+    const CHILD: &str = "LEONIDA_NATIVE_TEST_BEHIND_A_LOST_CARD";
+    if std::env::var_os(CHILD).is_none() {
+        if !crate::d3d::tests::may_draw() || software_card().is_none() {
+            return;
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "render::testgpu::a_test_behind_a_lost_card_is_red", "--nocapture", "--test-threads=1"]);
+        let ended = child.env(CHILD, "1").env("LEONIDA_NATIVE_TEST_CARD", "software").output().unwrap();
+        let said = String::from_utf8_lossy(&ended.stdout);
+        assert!(ended.status.success() && said.contains("the next one was red"), "{said} {}", String::from_utf8_lossy(&ended.stderr));
+        return;
+    }
+    // (Somebody has the lost device still, as tests do that keep what they made.)
+    let lost = Gpu::get().expect("the software card");
+    take_away(&lost.device);
+    let why = std::panic::catch_unwind(|| Gpu::get().is_some()).expect_err("green without a card");
+    let why = why.downcast_ref::<String>().cloned().unwrap_or_default();
+    assert!(why.contains("run this one alone"), "{why}");
+    println!("the next one was red");
+    // (Nothing of a device that is gone is given back in order.)
+    std::process::exit(0);
+}
+
 #[test]
 fn only_the_software_card_is_taken_away() {
     let [software, card] = [1, 2].map(|n| LUID { LowPart: n, HighPart: 0 });
@@ -481,7 +507,8 @@ impl Gpu {
         unlocker();
         let device = crate::d3d::tests::open(D3D_FEATURE_LEVEL_12_1)?;
         super::cvv::tried(&device);
-        let queue = Queue::of_kind(&device, D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+        // (Who has a device and gets no queue of it has lost it since.)
+        let queue = Queue::of_kind(&device, D3D12_COMMAND_LIST_TYPE_DIRECT).expect("no queue: a test of this process took the card away, run this one alone");
         Some(Gpu { device, queue })
     }
 
