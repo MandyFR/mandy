@@ -13,9 +13,9 @@ fn scratch(end: &str) -> std::path::PathBuf {
 pub(super) fn dumped(code: &[u8]) -> String {
     let file = scratch("dxil");
     std::fs::write(&file, code).unwrap();
-    let said = Command::new(env!("LEONIDA_NATIVE_DXC")).arg("-dumpbin").arg(&file).output();
+    let said = Command::new(env!("LEONIDA_NATIVE_DXC_ITSELF")).arg("-dumpbin").arg(&file).output();
     std::fs::remove_file(&file).unwrap();
-    let said = said.unwrap_or_else(|e| panic!("{}: {e}; name the compiler in DXC", env!("LEONIDA_NATIVE_DXC")));
+    let said = said.unwrap_or_else(|e| panic!("{}: {e}; name the compiler in DXC", env!("LEONIDA_NATIVE_DXC_ITSELF")));
     assert!(said.status.success(), "{}", String::from_utf8_lossy(&said.stderr));
     String::from_utf8_lossy(&said.stdout).replace('\r', "")
 }
@@ -230,7 +230,7 @@ fn it_tells_what_stands_behind_a_branch() {
         );
         let (from, to) = (scratch("hlsl"), scratch("made"));
         std::fs::write(&from, source).unwrap();
-        let said = Command::new(env!("LEONIDA_NATIVE_DXC")).args(["-nologo", "-T", "ps_6_6", "-E", "main", "-HV", "2021", "-O3", "-Fo"]).arg(&to).arg(&from).output().unwrap();
+        let said = Command::new(env!("LEONIDA_NATIVE_DXC_ITSELF")).args(["-nologo", "-T", "ps_6_6", "-E", "main", "-HV", "2021", "-O3", "-Fo"]).arg(&to).arg(&from).output().unwrap();
         assert!(said.status.success(), "{}", String::from_utf8_lossy(&said.stderr));
         let code = std::fs::read(&to).unwrap();
         [from, to].iter().for_each(|f| std::fs::remove_file(f).unwrap());
