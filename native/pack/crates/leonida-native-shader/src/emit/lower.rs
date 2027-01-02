@@ -51,6 +51,9 @@ pub(super) mod store_waits;
 pub(super) mod raw_rays;
 #[path = "lower/raw_light.rs"]
 mod raw_light;
+
+#[cfg(test)]
+mod switched_tests;
 #[cfg(test)]
 #[path = "fastfp_tests.rs"]
 mod fastfp_tests;
@@ -2748,10 +2751,7 @@ thread_local! {
 /// Runs `f` with the constant views a program reads most bound as root constant buffers
 /// ([`super::HostShader::rooted`]), or with none.
 pub fn with_rooted<R>(rooted: bool, f: impl FnOnce() -> R) -> R {
-    let before = ROOTED.replace(rooted);
-    let out = f();
-    ROOTED.set(before);
-    out
+    crate::switched::with(&ROOTED, rooted, f)
 }
 
 thread_local! {
@@ -2764,10 +2764,7 @@ thread_local! {
 /// pipeline, the only kind seen to read them wrong, want the first. (Asked for by the maker of the pack. The translations that an earlier port's
 /// own renderer keeps stay as they are.)
 pub fn with_unknown_rows<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let before = UNKNOWN_ROWS.replace(on);
-    let out = f();
-    UNKNOWN_ROWS.set(before);
-    out
+    crate::switched::with(&UNKNOWN_ROWS, on, f)
 }
 
 thread_local! {
@@ -2784,10 +2781,7 @@ pub fn with_tables<R>(on: bool, f: impl FnOnce() -> R) -> R {
 
 /// [`with_tables`], with `less` words of the root signature fewer than the program's stage may take.
 pub(super) fn with_table_words<R>(less: Option<u32>, f: impl FnOnce() -> R) -> R {
-    let before = TABLES.replace(less);
-    let out = f();
-    TABLES.set(before);
-    out
+    crate::switched::with(&TABLES, less, f)
 }
 
 thread_local! {
@@ -2800,19 +2794,13 @@ thread_local! {
 /// Runs `f` with a pixel program asking whether a lane is a helper once, as it begins, and not at each first-lane read
 /// ([`Lower::helper_reads_own`]). Only inside [`with_kills_going_on`]: no lane becomes a helper behind its entry then. (Origin: NOTICE.md.)
 pub(super) fn with_helper_at_entry<R>(f: impl FnOnce() -> R) -> R {
-    let before = HELPER_AT_ENTRY.replace(true);
-    let out = f();
-    HELPER_AT_ENTRY.set(before);
-    out
+    crate::switched::with(&HELPER_AT_ENTRY, true, f)
 }
 
 /// Runs `f` with every lane of a pixel program going on past its kills ([`Lower::quad_live`] true everywhere): none asks its quad and none leaves
 /// at the kill, and the export discards the killed ones. The others keep their quad partners. (From an earlier port, SousaTrashBin's.)
 pub(super) fn with_kills_going_on<R>(f: impl FnOnce() -> R) -> R {
-    let before = KILLS_GO_ON.replace(true);
-    let out = f();
-    KILLS_GO_ON.set(before);
-    out
+    crate::switched::with(&KILLS_GO_ON, true, f)
 }
 
 /// Whether this thread's translations are asked to bind views so ([`with_tables`]).
@@ -2938,10 +2926,7 @@ thread_local! {
 /// its lanes leave one after the other. (Asked for by the maker of the pack. Without it every
 /// program comes out as it did.)
 pub fn with_own_turns<R>(f: impl FnOnce() -> R) -> R {
-    let was = OWN_TURNS.replace(true);
-    let r = f();
-    OWN_TURNS.set(was);
-    r
+    crate::switched::with(&OWN_TURNS, true, f)
 }
 
 /// Runs `f` with console wave64 programs on 32-lane hosts lowered with their first-lane
@@ -2949,10 +2934,7 @@ pub fn with_own_turns<R>(f: impl FnOnce() -> R) -> R {
 /// no wave operation and no exchange between the two host waves for those. Exact; asked for
 /// per program (`super::by_hash`), so that every other program's translation stays as it is.
 pub(super) fn with_made<R>(f: impl FnOnce() -> R) -> R {
-    let was = MADE.replace(true);
-    let r = f();
-    MADE.set(was);
-    r
+    crate::switched::with(&MADE, true, f)
 }
 
 /// Whether [`with_made`] holds on this thread.
@@ -2966,10 +2948,7 @@ pub(super) fn made_on() -> bool {
 /// depend on the other half. Those rules are only on here, so every other program is lowered
 /// as before.
 pub(super) fn with_console_branches<R>(f: impl FnOnce() -> R) -> R {
-    let was = CONSOLE_BRANCHES.replace(true);
-    let r = f();
-    CONSOLE_BRANCHES.set(was);
-    r
+    crate::switched::with(&CONSOLE_BRANCHES, true, f)
 }
 
 /// As [`with_local_waves`], with every other use of a lane mask as a number
@@ -2980,10 +2959,7 @@ pub(super) fn with_console_branches<R>(f: impl FnOnce() -> R) -> R {
 /// thread group gets per-half results. The last resort for programs that
 /// do not translate otherwise.
 pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
-    let was = LOCAL_ANY.replace(true);
-    let r = with_local_waves(f);
-    LOCAL_ANY.set(was);
-    r
+    crate::switched::with(&LOCAL_ANY, true, || with_local_waves(f))
 }
 
 /// Runs `f` with (`on`) the LDS reads of lanes outside EXEC kept inside the group's memory:
@@ -2992,11 +2968,7 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
 /// [`super::by_hash::idle_lds_reads`] names, and for those a caller further out asked it for
 /// (the maker of the pack), so that every other program is lowered as before.
 pub fn with_idle_lds_reads<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let was = IDLE_LDS_READS.get();
-    IDLE_LDS_READS.set(on || was);
-    let r = f();
-    IDLE_LDS_READS.set(was);
-    r
+    crate::switched::with(&IDLE_LDS_READS, on || IDLE_LDS_READS.get(), f)
 }
 
 /// Runs `f` with (`on`) the atomics through a table's buffer view that the program also reads
@@ -3006,42 +2978,27 @@ pub fn with_idle_lds_reads<R>(on: bool, f: impl FnOnce() -> R) -> R {
 /// atomic through a typed view is not defined. For the programs the caller names (the maker of
 /// the pack), so that every other program is lowered as before.
 pub fn with_typed_counts<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let was = TYPED_COUNTS.get();
-    TYPED_COUNTS.set(on || was);
-    let r = f();
-    TYPED_COUNTS.set(was);
-    r
+    crate::switched::with(&TYPED_COUNTS, on || TYPED_COUNTS.get(), f)
 }
 
 /// Runs `f` with (`on`) one answer for both host waves of a console wave at the branches that hang on
 /// memory and have a meeting of the two behind them ([`steered`]). For the programs the caller names
 /// (the maker of the pack), so that every other program is lowered as before.
 pub fn with_agreed_branches<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let was = AGREED_BRANCHES.get();
-    AGREED_BRANCHES.set(on || was);
-    let r = f();
-    AGREED_BRANCHES.set(was);
-    r
+    crate::switched::with(&AGREED_BRANCHES, on || AGREED_BRANCHES.get(), f)
 }
 
 /// Runs `f` with (`on`) the lowest set bit of a scalar that has none given as 0, where it is -1 otherwise,
 /// as on the console: for a program that goes that many rounds without a look at the number first. For the
 /// programs the caller names (the maker of the pack), so that every other program is lowered as before.
 pub fn with_first_bits_of_nothing<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let was = FIRST_BITS_OF_NOTHING.get();
-    FIRST_BITS_OF_NOTHING.set(on || was);
-    let r = f();
-    FIRST_BITS_OF_NOTHING.set(was);
-    r
+    crate::switched::with(&FIRST_BITS_OF_NOTHING, on || FIRST_BITS_OF_NOTHING.get(), f)
 }
 
 /// Runs `f` with the whole number made at `place` of a program (its `v_cvt_u32_f32`) taken for three times another, which a float held no more
 /// from 2^24 on: the multiple of three next to it (`thirds.rs`).
 pub(super) fn with_exact_thirds<R>(place: Option<usize>, f: impl FnOnce() -> R) -> R {
-    let was = EXACT_THIRDS.replace(place);
-    let r = f();
-    EXACT_THIRDS.set(was);
-    r
+    crate::switched::with(&EXACT_THIRDS, place, f)
 }
 
 /// Runs `f` with console wave64 programs on 32-lane hosts lowered with each
@@ -3061,10 +3018,7 @@ pub(super) fn with_exact_thirds<R>(place: Option<usize>, f: impl FnOnce() -> R) 
 /// say, with one wave per thread group) gets its half's result. It is used
 /// only for programs that do not translate otherwise.
 pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
-    let was = LOCAL_WAVES.replace(true);
-    let r = f();
-    LOCAL_WAVES.set(was);
-    r
+    crate::switched::with(&LOCAL_WAVES, true, f)
 }
 
 /// The refusal of a descriptor load that no instruction uses.
@@ -3081,10 +3035,7 @@ thread_local! {
 /// harmless where nothing needs its dwords, and those programs must keep translating as
 /// they did.
 pub(super) fn with_measured_descriptors<R>(f: impl FnOnce() -> R) -> R {
-    let was = MEASURED.replace(true);
-    let r = f();
-    MEASURED.set(was);
-    r
+    crate::switched::with(&MEASURED, true, f)
 }
 
 thread_local! {
@@ -3101,10 +3052,7 @@ thread_local! {
 /// depth-tested before it runs (a killed pixel must not write depth or
 /// stencil). Every other translation is as before.
 pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
-    let was = QUAD_MASK.replace(true);
-    let r = f();
-    QUAD_MASK.set(was);
-    r
+    crate::switched::with(&QUAD_MASK, true, f)
 }
 
 /// Runs `f` with console wave64 compute programs lowered as for a host of 64-lane waves and
@@ -4771,6 +4719,12 @@ impl<'a> Lower<'a> {
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
             Input::GroupId(c) => {
                 let id = self.compute_id("groupId.i32", 94, c);
+                if c == 1
+                    && super::folded_groups::of_this_program()
+                    && let (Val::I32(y), Val::I32(z)) = (&id, self.compute_id("groupId.i32", 94, 2))
+                {
+                    return Val::I32(super::folded_groups::joined(&mut self.s.m, self.s.entry, *y, z));
+                }
                 if !self.one_dimensional() {
                     return id;
                 }

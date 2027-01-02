@@ -819,7 +819,7 @@ pub(super) fn make() -> Result<(), String> {
         };
         tracing::info!("PC renderer: the card: {name}, {} MiB, driver {version}; {can:x?}{}", said.DedicatedVideoMemory >> 20, STOPS.get_or_init(|| stops(&device)));
         renewed::drawn_with(said.VendorId, crate::panels::on_wine());
-        super::shorter::drawn_with(said.VendorId);
+        super::shorter::drawn_with(said.VendorId, super::arch::is_geforce_rtx50(&device));
         super::packed::drawn_with(said.VendorId, crate::panels::on_wine());
         super::woven::drawn_with(said.VendorId, crate::panels::on_wine());
         RX_9000.get_or_init(|| of_rx_9000(said.VendorId, said.DeviceId) && !crate::panels::on_wine());

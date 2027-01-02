@@ -19,6 +19,7 @@
 //! list, and the picture was black. So where a program does not read, or the card refuses it, its digest is looked at, and a word beside the
 //! file ([`DAMAGED`]) has `leonida.exe` make it anew.
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fs::File;
 use std::ops::Deref;
 use std::os::windows::io::AsRawHandle;
@@ -183,6 +184,16 @@ pub struct Pack {
     file: PathBuf,
     /// It came to harm, and the word is beside it.
     damaged: AtomicBool,
+    /// See [`Self::shorter_name`].
+    twins: OnceLock<Twins>,
+}
+
+/// What [`super::shorter`] has for the card.
+struct Twins {
+    /// The programs it knows, by rising hash.
+    known: Vec<(u64, Stage)>,
+    /// The digests of those the pack has, and whose they are.
+    marks: HashMap<([u8; 24], Stage), u64>,
 }
 
 /// What program `hash` is called in its raw form. (Its own inverse.)
@@ -208,7 +219,7 @@ impl Pack {
     pub fn open(path: &Path) -> Result<Self, String> {
         let map = Map::of(path)?;
         let programs = index(map.bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(Self { map: Arc::new(map), programs, others: None, raw: None, more: None, packed: None, woven: None, is_raw: false, file: path.to_owned(), damaged: AtomicBool::new(false) })
+        Ok(Self { map: Arc::new(map), programs, others: None, raw: None, more: None, packed: None, woven: None, is_raw: false, file: path.to_owned(), damaged: AtomicBool::new(false), twins: OnceLock::new() })
     }
 
     /// With the programs of `file` as the raw forms of its own ([`raw_of`]), if it is there: [`super::rr`]'s `made` has it made for players who want raw
@@ -300,13 +311,37 @@ impl Pack {
         if runs.is(&usual) || self.is_woven(hash, stage, runs) {
             return Some(code);
         }
-        if stage != Stage::Mesh || !super::shorter::is_also_packed(hash, runs) {
+        let known = self.shorter_name(own);
+        if stage != Stage::Mesh || !super::shorter::is_also_packed(known, runs) {
             return None;
         }
-        Some(match super::shorter::packed(hash, packed.binds(entry), &code) {
+        Some(match super::shorter::packed(known, packed.binds(entry), &code) {
             Some(shorter) => Code { map: Arc::new(Map::ours(shorter)), at: 0, len: shorter.len() },
             None => code,
         })
+    }
+
+    /// The hash under which [`super::shorter`] knows the program of `entry`. The game has many of its programs, rigid meshes most of all, several times under
+    /// another hash each, and the pack has the same code with the same binding data for them, byte for byte (the digest of both is the same). What is there for
+    /// one is there for all of them, and what is off for one is off for all. But a mesh program the pack has a packed form of keeps to the pack's where ours has
+    /// none: what it hands on weighs more than what it does.
+    fn shorter_name(&self, entry: &Entry) -> u64 {
+        let twins = self.twins.get_or_init(|| self.twins_of(super::shorter::names()));
+        if entry.form != USUAL || twins.known.binary_search(&(entry.hash, entry.stage)).is_ok() {
+            return entry.hash;
+        }
+        let Some(&known) = twins.marks.get(&(entry.mark, entry.stage)) else { return entry.hash };
+        let is_packed = entry.stage == Stage::Mesh && self.packed.as_ref().is_some_and(|packed| packed.entry((entry.hash, Stage::Mesh, PACKED)).is_some());
+        if is_packed && !super::shorter::has_packed(known) { entry.hash } else { known }
+    }
+
+    fn twins_of(&self, known: impl Iterator<Item = (u64, Stage)>) -> Twins {
+        let mut known: Vec<(u64, Stage)> = known.collect();
+        known.sort_unstable();
+        // (Of several that are the same the last one stays: one with a packed form, if there is any.)
+        let (with, without): (Vec<_>, Vec<_>) = known.iter().partition(|(hash, _)| super::shorter::has_packed(*hash));
+        let marks = without.into_iter().chain(with).filter_map(|&(hash, stage)| self.entry((hash, stage, USUAL)).map(|e| ((e.mark, stage), hash))).collect();
+        Twins { known, marks }
     }
 
     fn binds(&self, entry: &Entry) -> &[u8] {
@@ -388,7 +423,7 @@ impl Pack {
     /// What of ours runs in the place of `code`, which the pack has for `entry`.
     fn newer(&self, entry: &Entry, code: &[u8]) -> Option<&'static [u8]> {
         let bindings = &self.map.bytes()[entry.at..entry.at + entry.bindings];
-        super::renewed::of(entry.hash, entry.stage, code).or_else(|| super::shorter::of(entry.hash, entry.stage, bindings, code))
+        super::renewed::of(entry.hash, entry.stage, code).or_else(|| super::shorter::of(self.shorter_name(entry), entry.stage, bindings, code))
     }
 
     /// Has the journal name the shorter programs none of its own makes room for ([`super::shorter`]).
@@ -793,6 +828,23 @@ pub(crate) mod tests {
         assert!(code(HASH) == NEWER && code(raw_of(HASH)) == other(2));
         drop(both);
         let _ = std::fs::remove_file(&file);
+    }
+
+    /// What the game has under another hash, byte for byte, is known by the hash it has in [`super::super::shorter`].
+    #[test]
+    fn a_shorter_program_is_there_under_each_of_its_hashes() {
+        let one = |hash, stage, form, binds: &[u8], code: &[u8]| (hash, stage, form, binds.to_vec(), code.to_vec());
+        let usual = [
+            one(9, 2, USUAL, b"binds", b"code"), one(1, 2, USUAL, b"binds", b"code"), one(2, 2, USUAL, b"binds", b"other code"), one(3, 2, USUAL, b"other", b"code"),
+            one(4, 2, PLAIN, b"binds", b"code"), one(5, 0, USUAL, b"binds", b"code"), one(8, 4, USUAL, b"binds", b"mesh"), one(6, 4, USUAL, b"binds", b"mesh"), one(7, 4, USUAL, b"binds", b"mesh"),
+        ];
+        // (The pack has a packed form of one of the two mesh programs that are another's twins, and ours has none.)
+        let pack = Pack { packed: Some(Box::new(pack("twins-packed", &[one(7, 4, PACKED, b"binds", b"packed")]))), ..pack("twins", &usual) };
+        assert!(pack.twins.set(pack.twins_of([(9, Stage::Pixel), (8, Stage::Mesh)].into_iter())).is_ok());
+        let name = |hash, stage, form| pack.shorter_name(pack.entry((hash, stage, form)).unwrap());
+        assert_eq!([9, 1, 2, 3].map(|hash| name(hash, Stage::Pixel, USUAL)), [9, 9, 2, 3]);
+        assert_eq!([name(4, Stage::Pixel, PLAIN), name(5, Stage::Quad, USUAL)], [4, 5]);
+        assert_eq!([8, 6, 7].map(|hash| name(hash, Stage::Mesh, USUAL)), [8, 8, 7]);
     }
 
     #[test]

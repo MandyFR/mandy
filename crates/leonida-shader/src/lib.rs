@@ -165,6 +165,7 @@ pub fn scoped_sources() -> &'static [&'static str] {
         // option-only: begin
         include_str!("emit/bounded_positions.rs"),
         include_str!("emit/class_bits.rs"),
+        include_str!("emit/folded_groups.rs"),
         include_str!("emit/halved_products.rs"),
         include_str!("emit/lifted_limits.rs"),
         include_str!("emit/postfx.rs"),

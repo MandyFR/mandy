@@ -203,6 +203,11 @@ impl Sleepers {
             self.slept += self.since.take().map_or(Duration::ZERO, |since| at.saturating_duration_since(since));
         }
     }
+
+    /// With the sleep that is not over yet: where one begins before the last has ended it may go on for many frames.
+    fn until(&self, at: Instant) -> Duration {
+        self.slept + self.since.map_or(Duration::ZERO, |since| at.saturating_duration_since(since))
+    }
 }
 
 static SLEEPERS: Mutex<Sleepers> = Mutex::new(Sleepers::NONE);
@@ -244,7 +249,8 @@ impl Known {
     fn now() -> Known {
         let spent = slow::sums();
         let missed = Duration::from_nanos(spent[On::Programs as usize] + spent[On::Textures as usize]);
-        Known { at: Instant::now(), had: super::lead::had(), slept: sleepers().slept, missed }
+        let at = Instant::now();
+        Known { at, had: super::lead::had(), slept: sleepers().until(at), missed }
     }
 }
 
@@ -348,10 +354,12 @@ mod tests {
         s.one(at(20));
         s.up(at(50));
         assert_eq!(s.slept, Duration::ZERO);
+        // (One still sleeps: whoever asks now hears of it.)
+        assert_eq!((s.until(at(50)), s.until(at(5))), (Duration::from_millis(40), Duration::ZERO));
         s.up(at(60));
         s.one(at(100));
         s.up(at(105));
-        assert_eq!((s.now, s.slept), (0, Duration::from_millis(55)));
+        assert_eq!((s.now, s.slept, s.until(at(150))), (0, Duration::from_millis(55), Duration::from_millis(55)));
         // One that began before anybody asked.
         s.up(at(200));
         assert_eq!((s.now, s.slept), (0, Duration::from_millis(55)));

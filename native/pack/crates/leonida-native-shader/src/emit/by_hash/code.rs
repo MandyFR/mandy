@@ -2726,6 +2726,15 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         every_host: true,
         words: &[0x201E08FF, 0x3CF5C28F], // v_max_f32 v15, lit(0.03), v4
     },
+    // What the tiles of the sun's ray traced shadows cost, balanced by the light there (7b2c3c1db2298f44). It puts slices 1 to 12 of a volume into twelve
+    // registers, takes a range of them from slice 0, and goes round for each from the first to the last. Nothing here holds the range to the twelve
+    // (nobody has seen one in play that goes past them): a lane with such a range went round registers that hold something else, as far as the range goes or
+    // to the loops' limit, and there either left the program without a word or went on with what it had. The last is held to the twelfth now
+    // (v29 = min(11, v29): they are counted from 0), before the question whether the range is one at all, which stands a few words on: in the place of a
+    // move whose register has that value already. A range inside the twelve is gone round as before.
+    // (origin: NOTICE.md)
+    Code { len: 11648, fnv: 0xeb7c_72a6_9ce3_49c3, every_host: true, from: 0x114c, to: 0x1150, words: &[0x263A_3A8B] },
+    Code { len: 11648, fnv: 0xeb7c_72a6_9ce3_49c3, every_host: true, from: 0x116c, to: 0x1170, words: &[0x7D88_3B1C] },
     // The four-layer ground of the bridges' concrete (d4f7cbbbf181e452): the normal map of each layer is read through
     // the twin of the title's sampler 75, 1,024 places on, which the renderer keeps without the level bias the title sets
     // for its upscaler (`render/samplers.rs`, `TWINS`). The concrete's grooves are a few texels
