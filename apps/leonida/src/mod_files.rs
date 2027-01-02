@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// The folder of `leonida.exe`. (The native engine's game is another program elsewhere, and is told.)
-fn program_folder() -> Option<PathBuf> {
+pub(crate) fn program_folder() -> Option<PathBuf> {
     let told = std::env::var_os("LEONIDA_PROGRAM_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from);
     told.or_else(|| std::env::current_exe().ok()?.parent().map(Path::to_owned))
 }
@@ -113,7 +113,8 @@ pub(crate) fn menu_hosts(dirs: &[PathBuf]) -> impl Iterator<Item = PathBuf> + '_
 }
 
 /// Starts that loader from `beside`, where its files are there, or else from its folder of the mods folders `dirs`, and tells it where the title is in
-/// memory: `size` bytes at `base`. By itself it waits for a program of the title's name. One that is loaded already goes its own way.
+/// memory: `size` bytes at `base`. By itself it looks for the title in all of the memory. One that Windows loaded with its `xinput1_4.dll` is asked the
+/// same from where it lies: it answers that it runs already, or begins, and the log has it either way.
 #[cfg(windows)]
 pub(crate) fn start_the_menu_host(beside: Option<&Path>, dirs: &[PathBuf], base: usize, size: usize) {
     use std::ffi::c_void;
@@ -121,13 +122,13 @@ pub(crate) fn start_the_menu_host(beside: Option<&Path>, dirs: &[PathBuf], base:
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
     let core = MENU_HOST[0];
-    if is_loaded(core) {
-        return;
-    }
-    let beside = beside.filter(|dir| MENU_HOST.iter().all(|file| dir.join(file).is_file())).map(Path::to_owned);
-    let Some(home) = beside.or_else(|| menu_hosts(dirs).next()) else { return };
+    let there = folder_of_loaded(core);
+    let beside = || beside.filter(|dir| MENU_HOST.iter().all(|file| dir.join(file).is_file())).map(Path::to_owned);
+    let Some(home) = there.clone().or_else(beside).or_else(|| menu_hosts(dirs).next()) else { return };
     also_look_in(&home);
-    if let Err(code) = load_library(&home.join(core)) {
+    if there.is_none()
+        && let Err(code) = load_library(&home.join(core))
+    {
         tracing::warn!(path = %home.join(core).display(), error = code, "mod failed to load");
         eprintln!("Mod {core} did not load (Windows error {code}): running without it.");
         return;
@@ -149,13 +150,40 @@ pub(crate) fn start_the_menu_host(beside: Option<&Path>, dirs: &[PathBuf], base:
         }
         let start: unsafe extern "C" fn(*const u16) -> i32 = std::mem::transmute(start);
         let answer = start(path.as_ptr());
-        tracing::info!(path = %home.display(), told = set.is_some(), answer, "mod loaded: {core}, with what is in its folder");
+        let by_itself = there.is_some();
+        if answer == 0 {
+            tracing::warn!(path = %home.display(), told = set.is_some(), by_itself, "mods: {core} does not start: its own log, vise.log, may say why");
+            eprintln!("Mod {core} did not start ({}): its own log may say why.", home.display());
+            return;
+        }
+        tracing::info!(path = %home.display(), told = set.is_some(), answer, by_itself, "mod loaded: {core}, with what is in its folder");
         eprintln!("Mod {core} started ({}).", home.display());
     }
 }
 
 #[cfg(not(windows))]
 pub(crate) fn start_the_menu_host(_beside: Option<&Path>, _dirs: &[PathBuf], _base: usize, _size: usize) {}
+
+/// The folder of a library that is loaded.
+#[cfg(windows)]
+pub(crate) fn folder_of_loaded(file: &str) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+
+    let name: Vec<u16> = file.encode_utf16().chain([0]).collect();
+    let mut path = vec![0u16; 1 << 15];
+    // SAFETY: a NUL-terminated name, and our own room for the path.
+    let n = unsafe {
+        let module = GetModuleHandleW(name.as_ptr());
+        if module.is_null() {
+            return None;
+        }
+        GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) as usize
+    };
+    // (As long as its room: it was cut short.)
+    let path = path.get(..n).filter(|path| !path.is_empty() && path.len() < 1 << 15)?;
+    PathBuf::from(std::ffi::OsString::from_wide(path)).parent().map(Path::to_owned)
+}
 
 #[cfg(windows)]
 pub(crate) fn is_loaded(file: &str) -> bool {

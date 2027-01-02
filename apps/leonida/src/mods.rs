@@ -466,8 +466,8 @@ fn load_mods(now: impl Fn(&Path) -> bool) {
 pub fn load_after_the_title(base: usize, size: usize) {
     let host = crate::host_name::apply();
     if !std::env::var("LEONIDA_NO_MODS").is_ok_and(|v| v.trim() == "1") {
-        // (Beside `leonida.exe` Windows has loaded it with the program.)
-        start_the_menu_host(None, &dirs(), base, size);
+        // (Beside `leonida.exe` Windows has loaded it with the program, as a rule. It is asked all the same: nobody else would say that it did not.)
+        start_the_menu_host(program_folder().as_deref(), &dirs(), base, size);
     }
     load_mods(|path| !stands_in(path));
     drop(host);
@@ -741,6 +741,14 @@ mod load_folders_tests {
         let found: Vec<_> = crate::mod_files::menu_hosts(&dirs).collect();
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(found, [dirs[2].join("vise"), dirs[3].join("vise")]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_library_that_is_loaded_is_found_where_it_lies() {
+        let there = crate::mod_files::folder_of_loaded("kernel32.dll").unwrap();
+        assert!(there.join("kernel32.dll").is_file());
+        assert_eq!(crate::mod_files::folder_of_loaded("leonida-no-such-library.dll"), None);
     }
 
     /// The title's menu is all a mod loader's, or a mod has rows in it beside ours: each is known by its file where it is loaded, and nowhere else.
