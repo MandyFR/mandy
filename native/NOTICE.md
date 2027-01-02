@@ -2196,6 +2196,14 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-pc/src/render/space.rs`, `with_what_it_touches`
 
 - After hustler-amd (`eb4c78d`, grumpyOrange, GPL-3.0-or-later): what lies over the end of 64 KiB stays in one block with all it was shown with. The cause and the test are theirs.
+
+`../apps/leonida/src/gone_job.rs` and `../crates/leonida-loader/src/title_faults.rs` (`ground`, `ReadsEntry`) (both engines)
+
+- After Ememas07's Tequila (GPL-3.0-or-later), read at `bf0796d2`. Its `engine/stale_job.rs` (`c18b7bd1`, by thefrizzynero, after Xiaohu 4.0.3 and 4.1.0, GPL-3.0-or-later): that the
+  object of a job is looked at before its lock is taken, and where the worker goes on without it. Ours: an object of any program's goes on as ever, not one of the title's alone; the
+  tests, which run the title's own piece of the worker from the player's copy both ways. Its `title_faults.rs` (`da659f33`, by Marc Mas, with KevinParnell), which has the places from here: that the list
+  of what a character touches can also go while it is walked. Ours: the test, which runs the title's own search while the list goes.
+
 `../crates/leonida-loader/src/title_faults.rs` (`still`) (both engines)
 
 - From recompdev's Tequila (`39c5a145`, napfkuchen1, GPL-3.0-or-later), its `engine/wheelguard.rs`: that the last look for the ground under a wheel is the one nobody tests, and that
