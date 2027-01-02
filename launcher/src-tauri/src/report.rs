@@ -27,7 +27,7 @@ use crate::{
     config::Config,
     device_removed,
     diagnostics::{self, PcFacts},
-    live_count, native_engine, pcsetup,
+    live_count, my_reports, native_engine, pcsetup,
     process::Kind,
     report_log::Run,
     scrub::Private,
@@ -41,6 +41,8 @@ const PATH: &str = "v1/report";
 const TIMEOUT: Duration = Duration::from_secs(15);
 /// `{"number":3,"key":"..."}` and some room.
 const MAX_ANSWER: u64 = 256;
+/// `{"said":"..."}`, each of its 300 characters escaped.
+const MAX_BANNED: u64 = 4 * 1024;
 
 // The relay's limits (`tools/live-count/src/reports.js`), in UTF-16 units as it counts them. It would cut what is longer:
 // cut here, the window shows what arrives.
@@ -53,7 +55,7 @@ const MAX_TITLE: usize = 90;
 const MAX_PC: usize = 800;
 pub(crate) const MAX_SAID: usize = 900;
 /// Kept free in the whole for what the player writes, each character of it escaped, and the names of the fields.
-const ROOM: usize = 2 * MAX_SAID + 200;
+const ROOM: usize = 2 * MAX_SAID + 500;
 
 /// The report as the window shows it, before what the player adds.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -71,6 +73,15 @@ impl Report {
     pub fn is_crash(&self) -> bool {
         self.bug != BY_HAND
     }
+
+    pub fn bug(&self) -> &str {
+        &self.bug
+    }
+
+    #[cfg(test)]
+    pub(crate) fn made_up(bug: &str) -> Self {
+        Self { v: "2.2.8".into(), bug: bug.into(), title: "A bug".into(), pc: String::new(), log: "its last line".into() }
+    }
 }
 
 /// What the relay is sent: a [`Report`] and the player's words.
@@ -80,6 +91,9 @@ struct Body<'a> {
     report: &'a Report,
     #[serde(skip_serializing_if = "str::is_empty")]
     said: &'a str,
+    /// The numbers of those sent before (`my_reports::numbers`).
+    #[serde(skip_serializing_if = "<[u64]>::is_empty")]
+    mine: &'a [u64],
 }
 
 /// How it went, for the window to word.
@@ -95,6 +109,8 @@ pub enum Sent {
     },
     /// This player sent several already.
     Many,
+    /// The team takes no more from this player: with its words, or none.
+    Banned { said: String },
     /// It did not leave: no network, or the relay cannot take it now.
     Failed,
     /// Nothing is sent from a development build.
@@ -411,14 +427,26 @@ pub fn send(report: &Report, said: &str, base: &Path) -> Sent {
     if !live_count::released() {
         return Sent::Development;
     }
-    let sent = address_book::relay(PATH).context("this launcher was built without a relay").and_then(|relay| post(&relay, report, said, TIMEOUT));
+    let sent = address_book::relay(PATH).context("this launcher was built without a relay").and_then(|relay| post(&relay, report, said, &my_reports::numbers(base), TIMEOUT));
     sent.unwrap_or_else(|error| {
         updater::log_line(base, &format!("The bug report did not leave: {error:#}"));
         Sent::Failed
     })
 }
 
-fn post(relay: &str, report: &Report, said: &str, timeout: Duration) -> Result<Sent> {
+/// The team's words in the relay's answer to a player who may send no more; empty: it has none.
+pub(crate) fn banned(answer: reqwest::blocking::Response) -> String {
+    #[derive(Deserialize)]
+    struct Words {
+        #[serde(default)]
+        said: String,
+    }
+    let mut bytes = Vec::new();
+    let read = answer.take(MAX_BANNED).read_to_end(&mut bytes);
+    read.ok().and_then(|_| serde_json::from_slice::<Words>(&bytes).ok()).map_or_else(String::new, |words| plain(&words.said, 300, true))
+}
+
+fn post(relay: &str, report: &Report, said: &str, mine: &[u64], timeout: Duration) -> Result<Sent> {
     // The tests have a relay of their own: none of them writes to the team.
     #[cfg(test)]
     ensure!(relay.starts_with("http://127.0.0.1:"), "a test reached for {relay}");
@@ -431,10 +459,11 @@ fn post(relay: &str, report: &Report, said: &str, timeout: Duration) -> Result<S
         .build()?
         .post(relay)
         .header("Content-Type", "application/json")
-        .body(serde_json::to_vec(&Body { report, said: &said })?)
+        .body(serde_json::to_vec(&Body { report, said: &said, mine })?)
         .send()?;
     match answer.status().as_u16() {
         200 => {}
+        403 => return Ok(Sent::Banned { said: banned(answer) }),
         429 => return Ok(Sent::Many),
         status => bail!("HTTP {status}"),
     }
@@ -628,7 +657,7 @@ mod tests {
             let units = report.log.encode_utf16().count();
             assert!(units <= MAX_LOG, "{units}");
             let worst = "\\".repeat(MAX_SAID);
-            let body = serde_json::to_string(&Body { report: &report, said: &worst }).unwrap();
+            let body = serde_json::to_string(&Body { report: &report, said: &worst, mine: &[1_234_567; 20] }).unwrap();
             let whole = escaped(&body);
             assert!(whole <= MAX_REPORT, "{whole}");
             // And as much as there is room for: one of the two limits is near.
@@ -751,7 +780,7 @@ mod tests {
 
     fn sent(report: &Report, said: &str, answer: &str) -> (Result<Sent>, serde_json::Value) {
         let (address, server) = relay("/v1/report", &[answer]);
-        let sent = post(address, report, said, TIMEOUT);
+        let sent = post(address, report, said, &[], TIMEOUT);
         let asked = server.join().unwrap().remove(0);
         let (head, body) = asked.split_once("\r\n\r\n").unwrap();
         assert!(head.starts_with("POST /v1/report HTTP/1.1\r\n"), "{head}");
@@ -788,10 +817,10 @@ mod tests {
             assert!(answer(&ok(odd)).is_err(), "{odd}");
         }
         // Nobody there, and somebody who never answers.
-        assert!(post("http://127.0.0.1:9/v1/report", &report, "", TIMEOUT).is_err());
+        assert!(post("http://127.0.0.1:9/v1/report", &report, "", &[], TIMEOUT).is_err());
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}/v1/report", silent.local_addr().unwrap());
-        assert!(post(&address, &report, "", Duration::from_millis(200)).is_err());
+        assert!(post(&address, &report, "", &[], Duration::from_millis(200)).is_err());
     }
 
     #[test]
@@ -803,7 +832,7 @@ mod tests {
         // As the window calls it.
         assert_eq!(send(&report("x"), "", base.path()), Sent::Development);
         assert!(!base.path().join("logs").exists(), "it was not even tried");
-        let error = post(RELAY, &report("x"), "", TIMEOUT).unwrap_err();
+        let error = post(RELAY, &report("x"), "", &[], TIMEOUT).unwrap_err();
         assert!(error.to_string().starts_with("a test reached for"), "{error}");
     }
 

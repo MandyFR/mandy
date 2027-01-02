@@ -1420,6 +1420,18 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
   nobody was seen to write yet (nobody can tell), those of a structure nobody built (they get the empty one above and do no harm), and those of one that was built and given back. It
   knows the order the lists were given in, not what the card did; and where another structure of geometry begins at the address of one that was given back, it
   takes a name for the new one's. A structure of instances that is left out in the end, for want of room, has its instances counted all the same.
+* **What the sun's rays trace is in the log** (`suns_rays.rs`). Several Radeon cards were lost with one of the three programs of the sun's ray-traced shadows (`7ec122fc9eedf367`, `693d1d787d4a22eb`,
+  `ffd9788ba9fec033`) as the last work begun, and no log said what it went through. The first dispatch of each has a line now ("the sun's rays for the first time"): by which place of which table, and for each
+  structure how many instances it has, in which frame it was built and how long before. So these three names stand in the log of every player with rays, lost card or not. As a card is lost the log has a line more for each of them ("what the sun's rays were given before the card was lost"), with what it
+  was given in the last four frames (eight dispatches at the most), for the card is up to three frames behind what is recorded: each with its list's number in the log, what was in a list the card had begun
+  and not finished first, then the newest. (Less than 8,000 letters: the launcher takes the middle out of a line with more than 24,000.) And of each structure: the bytes it has and those the driver asked for; whether a wait stands behind its build;
+  whether the list with the build went to the card before the one with the dispatch, with it, behind it or not at all; in which frame it was built anew, and whether that went behind the rays or in front of them; and in
+  which its own memory was built over, given back or dealt out since. "The first there": our book knew no whole structure at that address before. Every game has it where one is built for the first time, and
+  it is no finding. Only if the build had also gone behind the dispatch would the rays have had what was left in that memory. Built anew in front of the rays is no finding by itself either:
+  lists are recorded beside each other and run in the engine's order, and in two played games programs were given the structure of the frame before in every stretch of 300 frames. The rays went through the
+  newer one then, and the wait, the bytes and the instances told here are the older one's.
+  No instance is read for it, nobody waits, and nothing comes back from the card. It says what the programs were given, in the order of recording: the card may be some frames behind, and may
+  have found that there is nothing to do. Why a card was lost it does not say.
 * **Addresses as numbers.** The 13 programs that trace also read their structure's address (they compare it to tell what a hit is in). The word
   comes out of the same view (`Source::Address`).
 
@@ -1587,23 +1599,28 @@ wait goes to the card in one call (110 calls a frame before, about 5 now).
 
 * **Words.** The engine's waits compare for "at least", and its values only rise; each word is a place in the title's memory. A write behind work of ours
   becomes a signal of the queue's fence, and a wait for that word a wait for the signal, on the card. A wait for a word the processor writes
-  (one a frame) holds that queue's row back until the word is there.
+  (one a frame) holds that queue's row back until the word is there. Direct3D answers a wait for good once the fence has said enough at any time since the wait was handed in, also before the queue comes
+  to it and whatever the fence says by then (seen on the software card; the documentation fits it): a fence that is brought down does not hold who was told before that to wait for no more than it had said.
 * **Words nobody was seen to write.** A queue may wait for a word before anybody writes it: 14 to 29 times in a start with the engine's compute queue on (RTX 3090, RTX 5070 Ti, RTX 5090; on the 3090
   nearly all of them in the first half minute), and one to three times with it off. Our thread looks at such a word's memory every millisecond and lets the queue go on once it says enough. That ends when
   somebody writes the word, for its fence follows what is written from then on. What memory said until then goes to the fence first (`Signals::fence`): the queue that writes may be the one that waits, and
   its write stands behind its own wait. Until that was so that queue stood: in a test on Windows' software card for two seconds, until the test let it go; by reading until somebody else wrote the word,
-  for good if nobody did, and so did two queues that wait for each other's words. The game then ends itself after half a minute without a frame. Nobody has seen it in a game.
+  for good if nobody did. Two queues that wait for each other's words stood in such a test as well. The game then ends itself after half a minute without a frame. Nobody has seen it in a game.
   The log's line "words between the queues" says how many such waits there were; how many went on by what memory said; how many still stood as the word was first written though memory said enough; how
   many of those were on the queue that writes it; and how many waited on the queue that writes it for more than memory said. That the fourth is 0 does not say that no queue would have stood: where two
   wait for each other's words each word is written by the other queue, and such a wait is in the number before it alone. What the fifth counts goes on only once somebody else is seen to write the word.
   That is as it should be where the processor or another queue does; where nobody does it is the first of the cases below.
-  Four cases are left, by reading and without a test:
+  Five cases are left, all but the fourth seen on Windows' software card, none on a real one:
   - Memory comes to say enough only after the queue was told to write, and nobody is seen to write that. From the first write that is told on nobody looks at the word's memory any more.
   - Another queue is told to wait for what memory says only after that write was told. It waits for the write; if the queue that writes waits for it, until somebody else writes the word.
   - Where memory says more than is written, memory gets the lower value, and each later one up to what it had said, before the queue has come to those writes. It was so where our thread had looked before
     the write; where it had not, what goes to the fence first brought it.
   - Where the word fell in memory before the first write that is seen, the fence has the higher value until that write is done: a queue told meanwhile to wait for the new, lower value goes on ahead of it.
     It was so where our thread had looked; without Resizable BAR it is so since then also while copies are on their way.
+  - Where a queue writes a word lower than before (9, then 6), a later wait for a value between (7) goes on ahead of its write if the fence still said 9 at any time since the wait was handed in (see "Words"
+    above). It is so wherever a word falls. Where memory says more than the first write, and our thread had not looked before, what
+    goes to the fence first brought it. To close it the waits behind a fall need a fence of their own that never said more.
+  The last three need a word that falls. No log we know counts one; but in logs whose line does not say yet what became of these waits, the first write of a word was compared with nothing.
 * **Whoever sleeps on a word has to be woken.** On the console the engine's threads watch the memory of a word; here they sleep on it (`Word::wait`, in
   place of the engine's `+0x4FB0A90`), so `Word::reached` stores and wakes. Without the call they woke by their time-out: 40 frames a second
   instead of 47. The log says how many waits ended which way; "not woken" has to stay at nought.
@@ -1881,8 +1898,9 @@ was another; who else came in between is not named, nor what kept any of them so
 says who is behind both. Whoever only tries for them, as a wait for a texture does (`Files::wait`), never makes such a line, however long he goes without.
 
 If next to nothing is there, the engine itself was slow. `LEONIDA_NATIVE_RENDER_LOOKS=1` shows with what (`render/looks.rs`): a thread waits for the next picture,
-and when that is late it looks at the stacks of all threads, every eight milliseconds until the picture is there. Each is stopped for some microseconds
-then; in usual frames nobody is, but for one look every three seconds to compare with. The log has the stacks by numbers.
+and when that is late it looks at the stacks of all threads, every eight milliseconds until the picture is there. Each is stopped then while its registers
+and its stack are copied, up to 512 KiB, and goes on before the copy is followed. In usual frames nobody is, but for one look every three seconds to compare
+with. The log has the stacks by numbers.
 
 With the same switch the calls into the driver are timed (`slow::begins`): one that takes a millisecond or more has a line of its own, with the programs,
 how long ago their state was made and how often a list had it set. (The first dispatch or draw with a program costs no more than the others, a microsecond,
@@ -1977,6 +1995,9 @@ called by the file it began in (never its folder). No thread is stopped for it, 
   A lost card says of every signal that it has come. So its report has what our own thread saw before: "for the last 2013 ms before the loss was seen no signal
   came: its queues had come to signal 130 of 435". Windows cuts all queues off at once, so of a lost card a list "BEGUN AND NOT FINISHED" may only have been under
   way; of one that is still there after half a minute it is where it stands. (The word of a wait is compared with the memory then, which has what the processor wrote; what another queue was to write may be on its way.)
+  Behind that stands what no list and no word tells of: "memory behind addresses, as it was seen 3 ms before: there after 4866 times, and a queue was told to wait until it is after 4867". The queue that
+  puts memory there has no lists, and the engine's queues wait for it (`mapper.rs`). "No queue waited for more": that was not it. (It is looked at twice a second at least. Without
+  Resizable BAR a queue also waits for our copies of what the processor wrote, which this does not tell.)
 * `LEONIDA_NATIVE_CARD_MARKS=behind`: the same marks, but behind a wait the mark of a dispatch comes after it, not in front of it, so that the card has
   work while it writes it; a program that loses the card in that very dispatch is then named as the one before it. `=lists`: only where a list begins
   and ends. Both are for measuring; the marks are as always without them.
@@ -2099,6 +2120,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_PHASE_STATS=1` | a line every ten seconds, `phases: ...`: for how long the render thread waits for the frame's recording jobs and for which, when each of the longest is queued, taken, begun and done, how much of it is in calls of ours, and what no order of the jobs could go below (`engine/phases.rs`, which says how to read it). Off without it; it is only there to measure with |
 | `LEONIDA_NATIVE_JOB_SHARE=0` | the engine's own numbers count again: without it every job counts for a whole worker when the engine decides how many to wake, so jobs that can run side by side do (`engine/job_share.rs`); the engine has five sixteenths for most |
 | `LEONIDA_NATIVE_WAIT_LOOK=<microseconds>` | the main thread looks on for so long whether its jobs are done before it sleeps (`engine/waits.rs`; it keeps a processor busy). Without it 50 where the lighting's lists are noted by themselves (12 logical processors, six fast cores), else 0; `0`: it sleeps at once, as the engine has it |
+| `LEONIDA_NATIVE_LONG_FRAMES=<ms>` | from how long on a frame can have a line of its own ("Long frames"; as a rule 50). One still has to take half as long again as the usual ones, and 6 ms more |
 | `LEONIDA_NATIVE_WAIT_PLACES=0` | a long frame's line does not say where the engine's main thread waited longest (`engine/waits.rs`, "Long frames") |
 | `LEONIDA_NATIVE_WAITS=1` | says with the log's other lines where the main and the render thread wait, for how long a frame, and what the engine's workers do meanwhile (`waits: ...`). Off without it; it is only there to measure with |
 | `LEONIDA_SPARE_JOBS=0` | a thread that finds the engine's pool of jobs empty waits for one, and the engine ends the game after 10,000 looks (the usual engine's fix, `leonida-native-usual`: without this the job is one of 16,384 of ours) |
@@ -2124,7 +2146,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_RR_ENDLESS=0` | with Ray Reconstruction, a mirrored sample that is endlessly bright is black, as it was, not the brightest the picture holds (`rr/energy.rs`) |
 | `LEONIDA_NATIVE_RR_RAW_GRAIN=0` | with raw reflections (`rr_raw`), each point of a dull surface shows its own ray alone, as it was, not the average of its surface's rays around it: more grain at rest (`rr/energy.rs`) |
 | `LEONIDA_MESH_PLAIN_RASTER` | `0`: an RX 7000 under Windows draws mesh pipelines with the conservative rasterization the engine asks for, with which AMD's driver was seen to hang there; `1`: every card goes without. The classic renderer's switch |
-| `LEONIDA_NATIVE_KILL_BY_DEPTH=0` | on RX 7000 cards seven pixel programs behind mesh programs (scenery that fades from one level of detail to the next; `STOPPED` of `leonida-native-pack`) leave pixels out by `discard`, as on every other card. Without it they give those pixels a depth of 0, which the test against the depth throws away, for such cards were reported to stop for good in the other form (`render/by_depth.rs`; not seen here: no such card is at hand). The same pack either way |
+| `LEONIDA_NATIVE_KILL_BY_DEPTH=0` | on RX 7000 cards nine pixel programs behind mesh programs (seven for scenery that fades from one level of detail to the next, and two more an RX 7900 XT was lost in; `STOPPED` of `leonida-native-pack`) leave pixels out by `discard`, as on every other card. Without it they give those pixels a depth of 0, which the test against the depth throws away, for such cards were reported to stop for good in the other form (`render/by_depth.rs`; not seen here: no such card is at hand). The same pack either way |
 | `LEONIDA_AMD_LENS_PREPASS=1` | AMD's cards draw the pass before a car lamp's lens, too (`3f1c61d954b46f31`; `pipelines.rs`, `LAMP_LENS`), with which lamps were reported to glitter like a TV without a signal there; without this they go without it, and the lens itself stays. The classic renderer's switch. Not tried on a Radeon here |
 | `LEONIDA_NATIVE_CONSTANTS_END` | on AMD's cards 19 compute programs that work out where in their constants they read get those as a view with an end: past it lies nought, as on the console, where a root address leads on into whatever follows, and a Radeon can stop over it. `0`: root addresses for all, as before; `1`: the 19 on every card; `all`: every program that does so (`pipelines.rs`, `ANYWHERE`). Their pipelines have other names on disk |
 | `LEONIDA_RT_FAST_UPDATES` | `0`, `1`: ray structures of geometry that the engine brings up to date later are built as it asks, fast to trace, or fast to build; by itself `1` on Intel's cards under Windows but the Arc A series and the graphics of a Core Ultra 100 or 200H, `0` on every other card. The classic renderer's switch, for an Arc B580 that stopped at such an update (`rays.rs`) |
@@ -2192,6 +2214,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_BVH_LOW_CORNERS=0` | on a card of 8 GB with memory to spare, structures for rays at Low have the engine's own room for the corners of moving objects, 1,048,576 a frame, and not Medium's 3,145,728 for 40 MiB of the card (`engine/bvh_pool.rs`); then cars can leave the reflections while others are near the camera |
 | `LEONIDA_NATIVE_BVH_LOW_ROOM=0` | on a card of 8 GB with memory to spare the structures for rays the engine builds itself may take 250 MiB at Low, as it has it, and not the larger console's 500 (`engine/bvh_pool.rs`); what finds no room is left out of the frame and built anew in the next, in a crowd up to 256 a frame. It is a limit, not memory in use. The log's line about structures says how much of it was counted, how many frames left some out and how many those were |
 | `LEONIDA_NATIVE_RENDER_SHORTCUTS=0` | a format's family is looked for in a list each time, and materials' constants are marked as taken 16 bytes at a time, not by a table and by whole words (`decode.rs`, `pool.rs`; the results are the same) |
+| `LEONIDA_NATIVE_BOOKS_ONCE=0` | a view of a texture of the files takes the books twice, and the round over the textures in the title's memory takes them once for all of them, as it was; by itself once, and 64 handles at a time, between which a thread blocked on the books is let in (`files.rs`, `view`, `look_over`) |
 | `LEONIDA_NATIVE_FILES_AGAIN=0` | every texture of the files is made anew; without this one that nobody has any more is the next of its shape for three seconds (`files_spares.rs`; the log's line about the files' textures counts them) |
 | `LEONIDA_NATIVE_FETCH_BACK=whole` | textures on their way back into the card's memory do not stop when the room runs out; `0`: none come back (so by itself on Intel's cards), `1`: they do |
 | `LEONIDA_NATIVE_FETCH_BACK_CALM=1` | they begin to come back only after the card was full, and not within five minutes after they last all had (`files_card.rs`, `MayBack`) |
@@ -2275,6 +2298,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_RENDER_LATE_FILES=<ms>` | every texture of the files comes so much later (to find work that does not wait for one) |
 | `LEONIDA_NATIVE_RENDER_LATE_FRAMES=<ms>` | the data of every frame is copied so much later (to find work that does not wait for it) |
 | `LEONIDA_NATIVE_BUSY_THREADS=0` | no line of which threads are busy ("Busy threads") |
+| `LEONIDA_NATIVE_LOCKS_HELD=1` | the log says every 15 s at the most how long the books and the jobs of the files' textures were held, and from which six places in the code longest (`slow.rs`, `Kept`) |
 | `LEONIDA_NATIVE_RENDER_LOOKS=1` | while a long frame goes on, the log gets the stacks of all threads ("Long frames") |
 | `LEONIDA_NATIVE_RENDER_WATCH=<width>x<height>x<format>` | logs every call, in every frame, that writes a texture of this size and format of the card's |
 

@@ -3456,6 +3456,7 @@ impl Recorder {
     #[inline(never)]
     unsafe fn more(&mut self, list: &ID3D12GraphicsCommandList7, n: usize, roots: &Roots, stage: &StagePlan) {
         let r = self.shared();
+        let (sun, mut given) = (super::suns_rays::which(self.hashes()[0]), Vec::new());
         for v in &stage.structures {
             let at = match roots.table_at(v.slot) {
                 // SAFETY: the caller's.
@@ -3469,10 +3470,18 @@ impl Recorder {
                 }
             };
             self.set(list, n, v.param, Kind::Shader, at);
+            if sun.is_some() {
+                given.push((v.slot, v.entry, at));
+            }
             if let Some(param) = v.places {
                 let places = r.rays.beside(at).map_or(r.nothing.va, |place| r.rays.pool() + place);
                 self.set(list, n, param, Kind::Unordered, places);
             }
+        }
+        if let (Some(sun), Some(open)) = (sun, &self.open)
+            && let Some(said) = super::suns_rays::suns().given(sun, r.ends.all(), (open.number, super::stood::list_number(open)), r.rays.nothing, &given)
+        {
+            tracing::info!("PC renderer: {said}");
         }
         if let Some(param) = stage.pool {
             self.set(list, n, param, Kind::Unordered, r.rays.pool());

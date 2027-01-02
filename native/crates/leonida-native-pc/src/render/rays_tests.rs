@@ -266,7 +266,7 @@ fn an_address_among_the_structures_is_named() {
     assert_eq!(said(r.pool()), "0x0 bytes into what is kept beside the structures for rays, by our books memory is behind it now");
     assert!([0, r.structures.va - 1].into_iter().all(|va| r.what_is(va).is_none()));
     let all = r.addresses();
-    assert!(all.contains(&format!("{:#x} to {end:#x}", r.structures.va)) && all.contains(&format!("{:#x} to {:#x}", r.pool(), r.pool() + POOL)), "{all}");
+    assert!(all.contains(&format!("{:#x} to {end:#x}", r.structures.va)) && all.contains(&format!("{:#x} to {:#x}", r.pool(), r.pool.addresses().end)), "{all}");
     // Somebody stopped with the books: the rest is said, and that nobody could look, not that it is nobody's.
     let unseen = ", by our books memory is behind it now, whose piece it is in is not known, for another thread has the books";
     let old = r.fading();

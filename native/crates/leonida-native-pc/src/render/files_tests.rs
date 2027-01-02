@@ -1605,3 +1605,130 @@ fn a_frame_in_which_nothing_leaves_does_without_the_books() {
     (0..FRAMES).for_each(|_| f.frame());
     assert_eq!(f.first_left.load(Relaxed), u64::MAX, "it left in the frame it was due in");
 }
+
+/// A view is noted and read with one take of the books, and says what the two takes of before said.
+#[test]
+fn a_view_is_noted_and_read_in_one_take_of_the_books() {
+    let Some(b) = Bench::new() else { return };
+    let (p, f) = (&b.port, &b.port);
+    let file = File::new(described(3, 256, 256, 1, 9, 98), 3);
+    // What a view says, and how often the books were taken for it.
+    let view = |handle: u64, slot: u32, once: bool| {
+        f.books_once.store(once, Relaxed);
+        let before = f.books.takes();
+        let seen = match f.view(handle, slot, 1, None) {
+            Seen::Here { what, coming } => ("here", what.map(|t| (t.words[4], t.words[5])), coming),
+            Seen::Coming => ("coming", None, true),
+            Seen::Nothing => ("nothing", None, false),
+        };
+        (seen, f.books.takes() - before)
+    };
+    let both = |handle: u64, slot: u32, kind: &str, takes_of_before: usize| {
+        let ((one, takes), (two, took)) = (view(handle, slot, true), view(handle, slot + 1, false));
+        assert_eq!((one.0, takes, took), (kind, 1, takes_of_before));
+        assert_eq!(one, two);
+    };
+    let handle = p.hand_out(&file.range(Kind::Whole, 0, None));
+    both(handle, 1, "nothing", 2);
+    b.read(handle, 0, &file.tiled, true);
+    p.issued(handle);
+    both(handle, 3, "coming", 2);
+    f.settle();
+    // (All four were noted: each is told.)
+    assert_eq!(b.said().iter().map(|said| said.0).collect::<Vec<_>>(), [1, 2, 3, 4]);
+    both(handle, 5, "here", 2);
+    // A handle that names nothing any more.
+    p.release(handle);
+    both(handle, 7, "nothing", 1);
+    b.quiet();
+}
+
+/// The round over the textures in the title's memory lets the books go between two parts of them, and forgets and reads again the same as before.
+#[test]
+fn a_round_in_parts_forgets_and_reads_again_the_same() {
+    const MANY: usize = 100;
+    let mut takes = Vec::new();
+    for once in [false, true] {
+        let Some(b) = Bench::new() else { return };
+        let f = &b.port;
+        f.books_once.store(once, Relaxed);
+        let key = described(3, 64, 64, 1, 1, 98);
+        let size = tiles::layout(&key).expect("a layout").size as usize;
+        assert!(MANY > PART && (MANY * size) as u64 <= ROUND_BYTES, "all of them in one round");
+        let mut memory = vec![1u8; MANY * size];
+        let start = memory.as_mut_ptr() as u64;
+        let at = |n: usize| start + (n * size) as u64;
+        let handles: Vec<u64> = (0..MANY).map(|n| f.plain(at(n), &key).expect("a handle")).collect();
+        f.settle();
+        for (&handle, slot) in handles.iter().zip(0u32..) {
+            f.view(handle, slot, 1, None);
+        }
+        // No slot shows every third of them any more, and every fifth is written without a word.
+        lock(&b.slots.turns).extend((0..MANY as u32).step_by(3).map(|slot| (slot, 2)));
+        for n in (0..MANY).step_by(5) {
+            memory[n * size..(n + 1) * size].fill(2);
+        }
+        let before = f.books.takes();
+        f.look_over();
+        takes.push(f.books.takes() - before);
+        f.look_over();
+        let again = (0..MANY).filter(|n| n % 5 == 0 && n % 3 != 0).count();
+        assert_eq!(f.counts.unsaid.load(Relaxed), again as u64);
+        f.settle();
+        f.frame.fetch_add(ALONE, Relaxed);
+        f.look_over();
+        assert_eq!(f.counts.alone.load(Relaxed), MANY.div_ceil(3) as u64);
+        for (n, &handle) in handles.iter().enumerate() {
+            assert_eq!(f.known(at(n), &key), (n % 3 != 0).then_some(handle), "{n}");
+        }
+        b.quiet();
+    }
+    // (One more take for each part after the first.)
+    assert_eq!(takes[1], takes[0] + MANY.div_ceil(PART) - 1);
+}
+
+/// Whoever is blocked on the books while the round goes has them between two parts of it, not only after it.
+#[test]
+fn one_who_is_blocked_on_the_books_has_them_before_the_round_is_over() {
+    const MANY: usize = PART + 1;
+    let Some(b) = Bench::new() else { return };
+    let f: &Files = &b.port;
+    f.books_once.store(true, Relaxed);
+    let key = described(3, 64, 64, 1, 1, 98);
+    let size = tiles::layout(&key).expect("a layout").size as usize;
+    let mut memory = vec![1u8; MANY * size];
+    let start = memory.as_mut_ptr() as u64;
+    let handles: Vec<u64> = (0..MANY).map(|n| f.plain(start + (n * size) as u64, &key).expect("a handle")).collect();
+    f.settle();
+    for (&handle, slot) in handles.iter().zip(0u32..) {
+        f.view(handle, slot, 1, None);
+    }
+    // (However long the other thread takes to wake: this test does not go by time.)
+    f.books.be_patient();
+    let until = |is: &dyn Fn() -> bool| {
+        let began = Instant::now();
+        while !is() {
+            assert!(began.elapsed() < Duration::from_secs(10), "it never came to that");
+            std::thread::yield_now();
+        }
+    };
+    let during = std::thread::scope(|threads| {
+        // (The round asks about every slot while it has the books: it stands there until this is let go.)
+        let turns = lock(&b.slots.turns);
+        let before = f.books.takes();
+        threads.spawn(|| f.look_over());
+        until(&|| f.books.takes() > before);
+        let other = threads.spawn(|| {
+            let _books = f.books.lock();
+            // (The round's own lock is held as long as the round goes over the handles.)
+            f.round.try_lock().is_err()
+        });
+        until(&|| f.books.waiting() == 1);
+        // (So that it sleeps by now and does not merely try again: without `let_in` the round then all but surely takes the books back first.)
+        std::thread::sleep(Duration::from_millis(50));
+        drop(turns);
+        other.join().expect("the other thread")
+    });
+    assert!(during, "it had the books only when the round was over");
+    b.quiet();
+}

@@ -92,10 +92,17 @@ The relay keeps, for a bug, its title, versions and number, and nothing of the r
 - `GET /v1/now`, open to all: `{ "playing": 31, "today": 185, "everyone": 185, "since": "2026-12-25", "days": [...] }`.
 - `GET /v1/followed?n=16,21`, open to all, twenty numbers at most: `{ "reports": [{ "number": 16, "state": "fixed", "version": "2.2.2", "answer": "..." }] }`,
   with `looking`, `dev`, `fixed` or `answered`. The launcher asks it for the reports it sent, and the forum says the same.
-- `POST /v1/back` with `{ "number": 16, "key": "...", "said": "..." }`: the player's words to our last answer (900 characters at
-  most). `key` came with the report's number (`{ "number": 16, "key": "..." }` answers `/v1/report`): nobody else can write under
-  it. They go into the bug's thread and the report's post, and it is `Looking into it` again. Once to each answer; `409` with no
-  answer yet, a second time, or where it is `Fixed`.
+- `POST /v1/back` with `{ "number": 16, "key": "...", "to": "...", "said": "...", "report": {...} }`: what the player adds to a report
+  they sent. `key` came with the report's number (`{ "number": 16, "key": "..." }` answers `/v1/report`): nobody else can write
+  under it. `to` is how our last answer begins that they read, empty before there is one. `report` is a new one with the log of their
+  last game, as `/v1/report` takes it, and may be left out; with it there need be no words (900 characters at most). Both go into the
+  bug's thread and the report's post, and it is `Looking into it` again, unless it is `In dev`. `409` where there is a newer answer, or where it
+  is `Fixed` in a later version than the report's; `429` after five without a word of ours.
+- `POST /v1/reports` with `{ "ban": 16, "say": "..." }`, with the key that page needs: the player of that report sends nothing more, and their
+  launcher shows `say` (300 characters at most), or words of its own if it is empty; `{ "ban": 16, "lift": true }` takes it back. A launcher says the
+  numbers of the reports it sent before (`"mine": [16, 21]`, twenty at most) with each new one, and is answered `403` with `{ "said": "..." }`
+  where one of them is such a player's. Nothing else tells the player from others: no address is kept, and a launcher before 2.2.8, or one that
+  forgot its reports, is not stopped.
 - `GET /v1/counts` and `GET /v1/reports?since=<seconds>`, with `Authorization: Bearer <READ_KEY>`: what is behind the
   counts, with the refusals (`"refusals": { "refused": 12, "back": 3, "days": [["2026-12-26", 12, 3]] }`: in all, then
   refused and back for each of the last sixty days that had any), and the last reports read back from Discord.

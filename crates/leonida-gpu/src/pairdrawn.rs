@@ -6,8 +6,8 @@
 //! then there never is a second. A log of a card that drew it and went on tells them apart, and nothing said so: what the
 //! log and the pipeline books name was asked for or made, not drawn.
 //!
-//! On every card, once a run. A mesh draw asks its pipeline one flag, set when the title made it. On an RTX 50 that first draw is
-//! noted for the next start as well (`crate::shells`).
+//! On every card that draws it, once a run. An RTX 50 leaves [`MESH`] out by itself (`crate::shells`): neither line comes there
+//! then. A mesh draw asks its pipeline one flag, set when the title made it.
 // (Origin: written for Mandy.)
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
