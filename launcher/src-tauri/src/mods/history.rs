@@ -49,6 +49,8 @@ pub enum What {
     Adopt,
     /// Went back to the version before.
     Back,
+    /// The mod's own settings.
+    Settings,
 }
 
 /// A file a change touched: its SHA-256 before and after, none where it was not there.

@@ -911,6 +911,36 @@ async fn switch_mods(state: State<'_, Launcher>, leonida_exe: PathBuf, files: Ve
     .map_err(|error| error.to_string())?
 }
 
+/// The settings of the mod the game loads by `files`, from its own `.ini` files (`mods/options.rs`).
+#[tauri::command]
+async fn mod_settings(leonida_exe: PathBuf, files: Vec<String>) -> Reply<Vec<mods::options::Sheet>> {
+    async_runtime::spawn_blocking(move || reply(mods_folder(&leonida_exe).and_then(|dir| mods::options::read(&dir, &files))))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+/// Writes the values of `changes` into the settings file `path` of that mod, while it is still the one that was shown (`sha256`).
+#[tauri::command]
+async fn save_mod_settings(
+    state: State<'_, Launcher>,
+    leonida_exe: PathBuf,
+    files: Vec<String>,
+    path: String,
+    sha256: String,
+    changes: Vec<mods::options::Entry>,
+) -> Reply<mods::Outcome> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply(mod_operation(&state, &leonida_exe, |dir| {
+            use mods::history::{What, change, of_files};
+            let save = || mods::options::save(dir, &files, &path, &sha256, &changes).map(|()| Vec::new());
+            change(&state.base, dir, What::Settings, &named(dir, &files), &of_files(std::slice::from_ref(&path)), save)
+        }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// Makes, chooses, renames or deletes a mod profile, or puts back a change that was cut short (`mods/profiles.rs`).
 #[tauri::command]
 async fn mod_profile(
@@ -1958,6 +1988,8 @@ fn main() {
             playtime_seconds,
             reset_playtime,
             switch_mods,
+            mod_settings,
+            save_mod_settings,
             undo_mod_change,
             mod_version_back,
             clear_mod_history,

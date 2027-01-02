@@ -10,6 +10,7 @@ import type {
   ModChangeKind,
   ModLook,
   ModProgress,
+  ModSetting,
   ModStatus,
   ModsReport,
   Package,
@@ -20,7 +21,7 @@ import type {
   UpdateProgress,
 } from '../types'
 import type { WindowControls } from '../window'
-import { catalogueMods, lookAt, sampleMods, settle } from './mods'
+import { catalogueMods, lookAt, sampleMods, sampleSheet, settle } from './mods'
 import { isScenarioName, scenarios, type ScenarioName, type StatusStep } from './scenarios'
 
 /**
@@ -178,6 +179,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
     before.push(mods)
     mods = { ...next, history: { ...next.history, undo: { what, name }, versions, bytes: 3_145_728 } }
   }
+  let sheet = sampleSheet()
   const nameOf = (file: string): string =>
     [...mods.mods, ...mods.imported].find((mod) => mod.files.includes(file))?.name ?? file
   // 14 h 32 min.
@@ -404,6 +406,16 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
         others: mods.others.map((f) => (files.includes(f.name) ? { ...f, enabled: on } : f)),
       }
       noted(on ? 'on' : 'off', nameOf(files[0]!), next)
+      return Promise.resolve({ report: mods, kept: [] })
+    },
+    modSettings: () => Promise.resolve([sheet]),
+    saveModSettings: (_exe, files, seen, changes) => {
+      if (seen.sha256 !== sheet.sha256) return Promise.reject(new Error('[mod-since] The file changed (sample)'))
+      const same = (a: ModSetting, b: ModSetting): boolean =>
+        a.section === b.section && a.key === b.key && a.nth === b.nth
+      const entries = sheet.entries.map((entry) => changes.find((change) => same(change, entry)) ?? entry)
+      sheet = { ...sheet, sha256: `${sheet.sha256}+`, entries }
+      noted('settings', nameOf(files[0]!), mods)
       return Promise.resolve({ report: mods, kept: [] })
     },
     undoModChange: () => {

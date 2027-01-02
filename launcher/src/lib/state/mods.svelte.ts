@@ -5,6 +5,8 @@ import type {
   ModProfileAction,
   ModProgress,
   ModRelease,
+  ModSetting,
+  ModSheet,
   ModStatus,
   ModsOutcome,
   ModsReport,
@@ -26,6 +28,8 @@ export interface ModsDeps {
     | 'checkModRelease'
     | 'switchMods'
     | 'modProfile'
+    | 'modSettings'
+    | 'saveModSettings'
     | 'undoModChange'
     | 'modVersionBack'
     | 'clearModHistory'
@@ -183,6 +187,24 @@ export class ModsStore {
     if (active === undefined) return false
     return this.#change('', (exe) => this.#deps.commands.modProfile(exe, action, active), {
       failed: t('mods.notice.profile_failed'),
+    })
+  }
+
+  /** The settings of mod `name`, which the game loads by `files`; null when they could not be read, which is said. */
+  async settingsOf(name: string, files: string[]): Promise<ModSheet[] | null> {
+    try {
+      return await this.#deps.commands.modSettings(this.#deps.config().paths.leonidaExe, files)
+    } catch (error) {
+      this.#deps.notify({ tone: 'error', title: t('mods.settings.unread', { name }), body: refusal(error) })
+      return null
+    }
+  }
+
+  /** Writes `changes` into one of its files; `false` when that could not be done: another one by now, for one. */
+  async saveSettings(name: string, files: string[], sheet: ModSheet, changes: ModSetting[]): Promise<boolean> {
+    return this.#change('', (exe) => this.#deps.commands.saveModSettings(exe, files, sheet, changes), {
+      done: t('mods.settings.saved', { name }),
+      failed: t('mods.settings.failed', { name }),
     })
   }
 

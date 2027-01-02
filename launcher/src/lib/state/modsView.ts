@@ -45,6 +45,7 @@ export const CHANGE_TEXT: Record<ModChangeKind, MessageId> = {
   import: 'mods.undo.import',
   adopt: 'mods.undo.adopt',
   back: 'mods.undo.back',
+  settings: 'mods.undo.settings',
 }
 
 /** Without capitals and accents, as the search compares. */

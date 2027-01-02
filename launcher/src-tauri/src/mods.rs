@@ -17,10 +17,13 @@
 //!   where there is none yet, and are the player's to change afterwards.
 //! - A mod the player brings from elsewhere goes in the same record (`mods/import.rs`): it is turned off, kept in the
 //!   profiles and removed like the others.
+//! - A mod's own settings are changed from the page (`mods/options.rs`); an update leaves those the player changed.
 //! - The last changes can be taken back, and a mod's version before its update comes back (`mods/history.rs`).
 
 pub mod history;
 pub mod import;
+mod ini;
+pub mod options;
 mod pe;
 pub mod profiles;
 pub mod releases;
@@ -541,6 +544,8 @@ pub struct Report {
     pub others: Vec<switch::Item>,
     /// `None` when their file cannot be read: it is left as it is.
     pub profiles: Option<profiles::Summary>,
+    /// The mods with settings of their own (`mods/options.rs`): the first file the game loads each by.
+    pub settings: Vec<String>,
     /// The change that can be taken back, and the versions from before the updates.
     pub history: history::Summary,
 }
@@ -716,7 +721,10 @@ fn report_for(entries: &[Mod], dir: &Path) -> Result<Report> {
     let known = mods.iter().flat_map(|status| &status.files).chain(imported.iter().flat_map(|status| &status.files));
     let listed: BTreeSet<String> = known.map(|name| name.to_lowercase()).collect();
     others.retain(|item| !listed.contains(&item.name.to_lowercase()));
-    Ok(Report { folder: dir.to_owned(), mods, imported, others, profiles: None, history: history::Summary::default() })
+    let loaded = mods.iter().map(|status| status.files.clone()).chain(imported.iter().map(|status| status.files.clone()));
+    let loaded = loaded.chain(others.iter().map(|item| vec![item.name.clone()]));
+    let settings = loaded.filter(|files| options::has(dir, files)).filter_map(|files| files.into_iter().next()).collect();
+    Ok(Report { folder: dir.to_owned(), mods, imported, others, settings, profiles: None, history: history::Summary::default() })
 }
 
 /// The catalogue's mods and their state in `dir` (a withdrawn one only where its files are there), the other ones
@@ -933,6 +941,16 @@ fn write_mod(entry: &Mod, dir: &Path, fetch: &mut dyn FnMut(&Asset) -> Result<Fi
         .filter(|(id, _)| **id != entry.id)
         .flat_map(|(_, installed)| installed.files.iter().map(|file| file.path.to_lowercase()))
         .collect();
+    // Settings the player changed are theirs, whoever brought the file: they stay.
+    planned.retain(|(_, rel)| {
+        let (name, target) = (slashed(rel), dir.join(rel));
+        let known = previous.iter().flat_map(|installed| &installed.files).find(|file| file.path.eq_ignore_ascii_case(&name));
+        let Some(file) = known.filter(|file| options::stays(&name) && target.is_file() && !import::is_as_written(&target, file)) else {
+            return true;
+        };
+        settings_kept.push(Written { setting: true, ..file.clone() });
+        false
+    });
     for (_, rel) in &planned {
         let key = slashed(rel).to_lowercase();
         ensure!(

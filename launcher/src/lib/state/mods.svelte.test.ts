@@ -46,6 +46,7 @@ const report = (mods: ModStatus[]): ModsReport => ({
   others: [],
   profiles: { active: 'Default', saved: ['Photos'], pending: false },
   history: { undo: null, versions: [], bytes: 0, most: 1 },
+  settings: [],
 })
 
 function setup(
@@ -88,6 +89,7 @@ function setup(
   const modProfile = vi.fn(over.modProfile ?? (() => Promise.resolve({ report: report([mod('ready')]), kept: [] })))
   const answer = () => Promise.resolve({ report: report([mod('ready')]), kept: [] as string[] })
   const [undoModChange, modVersionBack, clearModHistory] = [vi.fn(answer), vi.fn(answer), vi.fn(answer)]
+  const [modSettings, saveModSettings] = [vi.fn(() => Promise.resolve([])), vi.fn(answer)]
   const notify = vi.fn()
   const config = testConfig()
   if (over.leonidaExe !== undefined) config.paths.leonidaExe = over.leonidaExe
@@ -102,6 +104,8 @@ function setup(
       checkModRelease,
       switchMods,
       modProfile,
+      modSettings,
+      saveModSettings,
       undoModChange,
       modVersionBack,
       clearModHistory,

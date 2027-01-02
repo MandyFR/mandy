@@ -27,7 +27,9 @@
   import Card from '../setup/Card.svelte'
   import ModCard from './ModCard.svelte'
   import ModRow from './ModRow.svelte'
+  import ModSettings from './ModSettings.svelte'
   import ProfilesCard from './ProfilesCard.svelte'
+  import SettingsToggle from './SettingsToggle.svelte'
   import VersionsCard from './VersionsCard.svelte'
 
   const { mods, modImport, motion } = useStores()
@@ -42,6 +44,8 @@
   let chosen = $state<string | null>(null)
   /** The mod that was just installed or removed: its card stays, though its row went to another section. */
   let changed = $state<string | null>(null)
+  /** The mod whose settings are shown under its row: the first file the game loads it by. */
+  let opened = $state<string | null>(null)
   /** The question a mod's card asks before the change: nobody here tried it, or others stop working without it. */
   let ask = $state<{ id: string; what: 'install' | 'remove' } | null>(null)
   /** The mod whose card's button is pointed at: its row's button opened the card, and the next press is there. */
@@ -223,6 +227,13 @@
     cardOf()?.querySelector<HTMLButtonElement>('.ask button')?.focus()
   }
 
+  /** Whether the settings of the mod the game loads by `files` are shown; null for a mod without any. */
+  const settingsOf = (files: string[]): boolean | null =>
+    files[0] !== undefined && mods.report?.settings.includes(files[0]) ? opened === files[0] : null
+  function openSettings(files: string[]): void {
+    opened = opened === files[0] ? null : (files[0] ?? null)
+  }
+
   /** Why an imported mod does nothing, or is no longer what was imported; null when all is well. */
   function troubleOf(mod: ImportedMod): string | null {
     if (mod.changed.length > 0) return t('mods.changed_files', { files: mod.changed.join(', ') })
@@ -258,6 +269,10 @@
   })
 </script>
 
+{#snippet sheet(name: string, files: string[])}
+  {#if settingsOf(files)}<li class="sheet"><ModSettings {name} {files} /></li>{/if}
+{/snippet}
+
 {#snippet shelf(title: MessageId, items: ModStatus[], body?: MessageId)}
   {#if items.length > 0}
     <section aria-label={t(title)}>
@@ -275,11 +290,14 @@
             working={mods.working === mod.id || mods.asked?.id === mod.id}
             progress={mods.asked?.id === mod.id ? chainShare(mods.progress, mods.asked.chain) : null}
             disabled={blocked !== null}
+            settings={settingsOf(mod.files)}
             onselect={(keyboard) => void choose(mod, keyboard)}
             oninstall={() => void fromRow(mod)}
             onmend={() => void mend(mod)}
             ontoggle={(on) => void mods.toggle(mod.files, on)}
+            onsettings={() => openSettings(mod.files)}
           />
+          {@render sheet(mod.name, mod.files)}
         {/each}
       </ul>
     </section>
@@ -379,6 +397,13 @@
               >
                 {t('mods.action.remove')}
               </Button>
+              {#if settingsOf(mod.files) !== null}
+                <SettingsToggle
+                  name={mod.name}
+                  open={settingsOf(mod.files) ?? false}
+                  onclick={() => openSettings(mod.files)}
+                />
+              {/if}
               {#if mod.files.length > 0}
                 <Switch
                   label={t('mods.switch', { name: mod.name })}
@@ -388,6 +413,7 @@
                 />
               {/if}
             </li>
+            {@render sheet(mod.name, mod.files)}
           {/each}
         </ul>
       </section>
@@ -417,6 +443,13 @@
                   {t('mods.import.adopt')}
                 </Button>
               {/if}
+              {#if settingsOf([file.name]) !== null}
+                <SettingsToggle
+                  name={file.name}
+                  open={settingsOf([file.name]) ?? false}
+                  onclick={() => openSettings([file.name])}
+                />
+              {/if}
               <Switch
                 label={t('mods.switch', { name: file.name })}
                 checked={file.enabled}
@@ -424,6 +457,7 @@
                 onchange={(on) => void mods.toggle([file.name], on)}
               />
             </li>
+            {@render sheet(file.name, [file.name])}
           {/each}
         </ul>
       </section>
@@ -606,6 +640,9 @@
   ul {
     margin: 0;
     padding: 0;
+  }
+  .sheet {
+    list-style: none;
   }
   .other {
     display: flex;

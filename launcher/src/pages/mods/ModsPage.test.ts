@@ -546,6 +546,51 @@ describe('what can be done with the mods that are there', () => {
     expect(await screen.findByText(/Something else changed these files since/)).toBeInTheDocument()
   })
 
+  test('a mod’s own settings open under its row, and are written only once saved', async () => {
+    const t = await openMods()
+    const user = userEvent.setup()
+    const toggle = screen.getByRole('button', { name: 'Settings of Sample hook' })
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.queryByRole('button', { name: 'Settings of Sample plugin' })).toBeNull()
+    await user.click(toggle)
+    expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    const sheet = within(await screen.findByRole('region', { name: 'Settings of Sample hook' }))
+    const save = () => sheet.getByRole('button', { name: 'Save' })
+    const speed = () => sheet.getByRole('textbox', { name: 'Main: Speed' })
+    expect(await sheet.findByText('SampleHook.ini')).toBeInTheDocument()
+    expect(save()).toBeDisabled()
+    await user.click(sheet.getByRole('switch', { name: 'Main: Enabled' }))
+    await user.clear(speed())
+    await user.type(speed(), 'fast')
+    expect(speed()).toHaveAttribute('aria-invalid', 'true')
+    expect(save()).toBeDisabled()
+    await user.clear(speed())
+    await user.type(speed(), '2.5')
+    expect(t.calls.saveModSettings).toBeUndefined()
+    await user.click(save())
+    const [, files, file, changes] = t.calls.saveModSettings!.at(-1)!
+    expect([files, (file as { path: string }).path]).toEqual([['SampleHook.dll'], 'SampleHook.ini'])
+    expect(changes).toEqual([
+      { section: 'Main', key: 'Enabled', nth: 0, value: 'False' },
+      { section: 'Main', key: 'Speed', nth: 0, value: '2.5' },
+    ])
+    expect(await screen.findByText('Settings of Sample hook saved.')).toBeInTheDocument()
+    await waitFor(() => expect(save()).toBeDisabled())
+    expect(speed()).toHaveValue('2.5')
+
+    // The file is another one by now: said, and what was typed stays.
+    t.backend.commands.saveModSettings = () => Promise.reject(new Error('[mod-since] The file changed'))
+    await user.clear(speed())
+    await user.type(speed(), '3')
+    await user.click(save())
+    expect(await screen.findByText(/Something else changed these files since/)).toBeInTheDocument()
+    expect(speed()).toHaveValue('3')
+    await user.click(sheet.getByRole('button', { name: 'Discard' }))
+    expect(speed()).toHaveValue('2.5')
+    await user.click(toggle)
+    expect(screen.queryByRole('region', { name: 'Settings of Sample hook' })).toBeNull()
+  })
+
   test('an update keeps the version before it: the player goes back to it, and can empty what is kept', async () => {
     const t = await openMods()
     const user = userEvent.setup()

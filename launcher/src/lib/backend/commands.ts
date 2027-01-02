@@ -14,6 +14,8 @@ import type {
   ModAnswer,
   ModProfileAction,
   ModRelease,
+  ModSetting,
+  ModSheet,
   ModsOutcome,
   ModsReport,
   MyReport,
@@ -110,6 +112,8 @@ export const COMMAND_NAMES: readonly string[] = [
   'playtime_seconds',
   'reset_playtime',
   'switch_mods',
+  'mod_settings',
+  'save_mod_settings',
   'undo_mod_change',
   'mod_version_back',
   'clear_mod_history',
@@ -212,6 +216,15 @@ export interface Commands {
   resetPlaytime(): Promise<void>
   /** Turns mods of the folder on or off, all of them or none. */
   switchMods(leonidaExe: string, files: string[], on: boolean): Promise<ModsOutcome>
+  /** The settings of the mod the game loads by `files`, from its own .ini files. */
+  modSettings(leonidaExe: string, files: string[]): Promise<ModSheet[]>
+  /** Writes `changes` into one of them, while it is still the one that was read. */
+  saveModSettings(
+    leonidaExe: string,
+    files: string[],
+    sheet: Pick<ModSheet, 'path' | 'sha256'>,
+    changes: ModSetting[],
+  ): Promise<ModsOutcome>
   /** Takes the last change of the mods folder back. */
   undoModChange(leonidaExe: string): Promise<ModsOutcome>
   /** Puts the version of a mod from before its last update back. */
@@ -336,6 +349,9 @@ export function createCommands(invoke: InvokeFn): Commands {
     playtimeSeconds: () => call('playtime_seconds'),
     resetPlaytime: () => call('reset_playtime'),
     switchMods: (leonidaExe, files, on) => call('switch_mods', { leonidaExe, files, on }),
+    modSettings: (leonidaExe, files) => call('mod_settings', { leonidaExe, files }),
+    saveModSettings: (leonidaExe, files, { path, sha256 }, changes) =>
+      call('save_mod_settings', { leonidaExe, files, path, sha256, changes }),
     undoModChange: (leonidaExe) => call('undo_mod_change', { leonidaExe }),
     modVersionBack: (leonidaExe, id) => call('mod_version_back', { leonidaExe, id }),
     clearModHistory: (leonidaExe) => call('clear_mod_history', { leonidaExe }),

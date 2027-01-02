@@ -1,5 +1,5 @@
 import catalogue from '../../../../src-tauri/catalogue/mods.json'
-import type { ModAnswer, ModClash, ModKind, ModStatus, ModTexts, ModWaits, ModsReport, OwnKeyUse } from '../types'
+import type { ModAnswer, ModClash, ModKind, ModSheet, ModStatus, ModTexts, ModWaits, ModsReport, OwnKeyUse } from '../types'
 
 const text = (en: string): ModTexts => ({ en, fr: en, de: en, es: en, pt: en, ru: en })
 
@@ -122,8 +122,20 @@ export function sampleMods(): ModsReport {
     others: [{ name: 'MyOwnMod.asi', enabled: true, size: 184_320, conflict: false }],
     profiles: { active: 'Default', saved: ['Photos'], pending: false },
     history: { undo: null, versions: [], bytes: 0, most: 512 * 1024 ** 2 },
+    settings: ['SampleHook.dll', 'sample_lights/mod.json', 'MyOwnMod.asi'],
   }
 }
+
+/** The settings the mock's mods have. */
+export const sampleSheet = (): ModSheet => ({
+  path: 'SampleHook.ini',
+  sha256: 'first',
+  entries: [
+    { section: '', key: 'Language', nth: 0, value: 'en' },
+    { section: 'Main', key: 'Enabled', nth: 0, value: 'True' },
+    { section: 'Main', key: 'Speed', nth: 0, value: '1.5' },
+  ],
+})
 
 /** What the mock finds in what is given: a mod, or for a name with "refused" one that runs on a mod that is missing. */
 export function lookAt(path: string, folder: string): ModAnswer {

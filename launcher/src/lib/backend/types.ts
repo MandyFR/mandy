@@ -583,10 +583,30 @@ export interface ModsReport {
   /** Null when their file cannot be read. */
   profiles: ModProfiles | null
   history: ModHistory
+  /** The mods with settings of their own: the first of each one's `files`. */
+  settings: string[]
+}
+
+/** A `key=value` of a mod's .ini file (mods/ini.rs `Entry`). */
+export interface ModSetting {
+  /** Empty before the file's first section. */
+  section: string
+  key: string
+  /** Which of the section's lines with this key. */
+  nth: number
+  value: string
+}
+
+/** A settings file of a mod (mods/options.rs `Sheet`). */
+export interface ModSheet {
+  path: string
+  /** Names the file as it was read: it is written only while it is still that one. */
+  sha256: string
+  entries: ModSetting[]
 }
 
 /** What a change of the mods folder did (mods/history.rs `What`). */
-export type ModChangeKind = 'install' | 'update' | 'remove' | 'on' | 'off' | 'import' | 'adopt' | 'back'
+export type ModChangeKind = 'install' | 'update' | 'remove' | 'on' | 'off' | 'import' | 'adopt' | 'back' | 'settings'
 
 /** What can be taken back (mods/history.rs). */
 export interface ModHistory {
