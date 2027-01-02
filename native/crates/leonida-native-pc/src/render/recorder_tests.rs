@@ -2456,6 +2456,29 @@ fn an_rx_7000_draws_the_same_with_its_mesh_pipelines_behind_the_barriers() {
     assert!(behind.stays.iter().all(|stays| !stays), "nothing has to take its place");
 }
 
+/// Direct3D says what a card does with up to 65,535 groups. A mesh draw of more is cut to that, and the log says so.
+#[test]
+fn a_mesh_draw_of_more_groups_than_a_card_may_be_given_is_cut_and_said() {
+    let (all, list) = super::super::noted::tests::told(false, Duration::ZERO);
+    let Some((mut d, _)) = before_meshes("groups", 0x61, Some(list)) else { return };
+    of_row(&mut d, 0);
+    // SAFETY: as above.
+    unsafe {
+        for count in [1, 65_534, 65_535] {
+            d.rec.draw(Work::Groups { count });
+        }
+        assert!(d.r.whys.lock().unwrap().is_empty(), "{}", d.r.line());
+        for count in [65_536, u32::MAX] {
+            d.rec.draw(Work::Groups { count });
+        }
+        d.rec.end();
+    }
+    let drawn: Vec<String> = all.lock().unwrap().iter().filter(|said| said.starts_with("mesh")).cloned().collect();
+    assert_eq!(drawn, [1, 65_534, 65_535, 65_535, 65_535].map(|count| format!("mesh {count} 1 1")));
+    let whys: Vec<(String, u64)> = d.r.whys.lock().unwrap().iter().map(|(why, n)| (why.clone(), *n)).collect();
+    assert_eq!(whys, [("a mesh draw of more than 65,535 groups is cut to that".to_owned(), 2)]);
+}
+
 /// A long list goes on in the next one, in the same order and in front of the same list of the engine's; nothing of the picture is another.
 #[test]
 fn a_long_list_is_cut_on_intels_newer_cards() {

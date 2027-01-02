@@ -1832,7 +1832,7 @@ impl Recorder {
             match work {
                 Work::Vertices { count, instances, first } => list.DrawInstanced(count, instances, first, 0),
                 Work::Indices { count, instances, first, base } => list.DrawIndexedInstanced(count, instances, first, base, 0),
-                Work::Groups { count } => list.DispatchMesh(count, 1, 1),
+                Work::Groups { count } => list.DispatchMesh(self.mesh_groups(count), 1, 1),
                 Work::Indirect { kind, address } => drawn = self.indirect(&list, kind, address),
             }
             slow::is_over(began, || format!("to draw with {} ({work:?})", made.past()));
@@ -2159,6 +2159,16 @@ impl Recorder {
         let mut said = [[0u8; 4]; 2];
         let there = bytes >= 8 && (space.in_arena(address) || space.is_shown(address)) && super::files::copied(address, said.as_flattened_mut());
         there.then(|| [0, 1].map(|n| covers[n].min(u32::from_le_bytes(said[n]))))
+    }
+
+    /// As many groups of a mesh draw as a card may be given, for a number the processor has: what it does with more Direct3D does not say. None that was
+    /// recorded came near it, so one of more is a wrong number, and a card that is lost may have been lost over it: the log says so. (As the classic renderer.)
+    fn mesh_groups(&self, count: u32) -> u32 {
+        if count > runaway::AXIS {
+            let programs = || self.program.as_ref().map(|(_, p)| p.names()).unwrap_or_default();
+            self.r.why_of("a mesh draw of more than 65,535 groups is cut to that", || format!("{count} groups, {}", programs()));
+        }
+        count.min(runaway::AXIS)
     }
 
     /// The work of a draw begins: into these targets, and by these programs if that is asked for.
