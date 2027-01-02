@@ -23,7 +23,7 @@ use super::headroom;
 /// compile, with the title loading alongside (8 workers on a 32 GiB PC still ran it out of memory elsewhere).
 const PHYS_PER_WORKER: u64 = 3 << 29;
 const CRITICAL_BYTES: u64 = 1 << 30;
-const COMMIT_LOW_BYTES: u64 = 2 << 30;
+pub(super) const COMMIT_LOW_BYTES: u64 = 2 << 30;
 const RESUME_BYTES: u64 = 3 << 30;
 const THROTTLED_WORKERS: usize = 2;
 

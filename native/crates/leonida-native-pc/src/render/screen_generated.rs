@@ -300,6 +300,15 @@ unsafe fn copy_all(list: &ID3D12GraphicsCommandList7, copies: &[(&ID3D12Resource
     }
 }
 
+/// `made`: whether the thread that shows the generated pictures is there. Without it nobody's would be shown, nor the frames that wait for their turn between
+/// them: nobody makes any then.
+pub(in super::super) fn is_paced(paced: &mut bool, made: std::io::Result<()>) {
+    *paced = made.is_ok();
+    if let Err(e) = made {
+        generate::give_all_up(&format!("no thread shows them: {e}"));
+    }
+}
+
 impl State {
     /// Whether `by`'s pictures go to a queue that computes beside the engine's, which there is then.
     fn has_beside(&mut self, by: Generator) -> bool {
@@ -362,15 +371,13 @@ impl State {
         if self.generated.each == 0 || self.generated.paced || self.front.is_none() {
             return;
         }
-        self.generated.paced = true;
         let (screen, wake) = (Arc::downgrade(of), self.generated.wake.clone());
-        if let Err(e) = std::thread::Builder::new().name("pc-generated".into()).spawn(move || {
+        let made = std::thread::Builder::new().name("pc-generated".into()).spawn(move || {
             // SAFETY: this thread's own priority.
             let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
             paces(screen, wake);
-        }) {
-            generate::give_up(generate::stands().1, format!("no thread shows them: {e}"));
-        }
+        });
+        is_paced(&mut self.generated.paced, made.map(drop));
     }
 
     /// Something is shown that is no turn's: the last frame that waits is shown now, and what was generated is left out.
@@ -477,8 +484,7 @@ impl State {
                         let swap_chain = self.chain.as_ref().map_or(std::ptr::null_mut(), |c| c.swap.as_raw());
                         feature.record(&list, &fsrg::Work { swap_chain, picture, into, inputs, view, earlier: before, milliseconds, reset, bright })
                     }
-                    // (The search for a motion both frames agree on was measured on a Mac only: elsewhere all is as it was.)
-                    Library::Mvfg(context) => mvfg::record(&list, context, (picture, of.size, of.format), into, inputs, reset, crate::panels::on_mac()),
+                    Library::Mvfg(context) => mvfg::record(&list, context, (picture, of.size, of.format), into, inputs, reset, true),
                 }
             }
         });

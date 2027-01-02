@@ -36,15 +36,35 @@ any of them makes the first start due again:
   is not there is compiled;
 - **pipelines the game met while playing** that no precompile has made yet: the game writes them in the book (or,
   for the pipelines it makes that the title never created, in `learned-pipelines.bin`), and the next start makes
-  them first (`pipelines: the game met pipelines while playing that are not made yet: <n>`).
+  them first (`pipelines: the game met pipelines while playing that are not made yet: <n>`);
+- **compiled files that are gone** (their folder was deleted, or this is another card with the same driver): the list is
+  compiled again. The note then no longer says that it is made, so that one cut off goes on at the next start. Versions
+  up to 2.2.7 could leave such a list unfinished for good. So each start holds the files against the number noted for the
+  list and the card (`looked`), or against what is to be expected where none is noted: where less than half are there, or
+  a start behind such an older note did not end well, the list is gone over again.
 
 A first start the player closed, or one cut short (a crash, the PC turned off), is taken up again at the next start.
 One that failed twice for the same list with an error (a driver that cannot make the pipelines) is not tried a third
-time: the game starts, says so, and compiles what is missing while playing. A drive without the room (about 5 GB at a
+time: the game starts, says so, and compiles what is missing while playing. One that made a tenth or more of what it had
+to is no such failure, and the next start goes on from there: the graphics card can be lost while the pipelines are made
+(Windows restarts its driver, or another program brings it down). What was in hand then is made at the
+end, one at a time, and is never counted as a pipeline this PC has none of. A PC that is short of memory twenty times
+ends the making for that start. That is no failure of the list either, and the next start goes on; it helps to close
+other programs before it. But three such starts in a row, each of which made less than a hundredth of what was left, are enough: the game then begins
+without the list and makes what it needs while playing, until half as much memory again is free as those starts had at
+the most, or a week has passed since the last of them (`no-gain <id> <MiB> <day>` in `recipes-done.txt`). It is the same
+behind a list that is made, for what the game met since and for a pipeline that crashed once (`warm-bad.txt`): want of memory never gives those up.
+Two failures of another kind there leave what is left alone until the game meets another pipeline, for a week at the most (`rests`). Where all is made and only the last step finds no memory, that
+step is given up for this translation after the second time, as when it fails: each process keeps what it made itself.
+When the driver finishes no pipeline at all for 20 minutes (one alone is taken
+for hung after three), the making ends too, and that is a failure unless a tenth was made. (The last step, which goes
+over the kept files, has limits of its own: 33 minutes at the worst where the driver hangs.) A drive without the room
+(about 5 GB at a
 first start) is no such failure: nothing is begun, or the making stops before the drive is full, the game says on its
 screen how much is missing, and the first start with the room goes on. Nor is a pipeline the graphics driver refuses
 as it is described (`the host refuses it`): it is said, and the list counts as made without it. A pipeline whose
-process ends badly is listed in `warm-bad.txt`; it is tried again once, and after a second bad end it is left out
+process ends badly is listed in `warm-bad.txt` and is not in the game until a precompile has made it (one it finds no
+memory for was not made); it is tried again once, and after a second bad end it is left out
 until the driver or the translation changes. If one of its programs has a hand-written replacement
 (`shaders/replace`), the game's own program, translated, is made in its place instead
 (`LEONIDA_SHADER_REPLACE_FALLBACK`).

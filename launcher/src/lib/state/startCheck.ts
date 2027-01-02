@@ -84,6 +84,13 @@ export function startQuestions(
       body: tn('start.files.body', check.missingCount, { names }),
     })
   }
+  if (check.short) {
+    questions.push({
+      about: `short ${check.short}`,
+      title: t('start.no_game.title'),
+      body: t('play.notice.short_file', { file: check.short }),
+    })
+  }
   if (check.memory && kind === 'play') questions.push(memoryQuestion(check.memory))
   if (check.room) {
     const { drive, free, needed } = check.room

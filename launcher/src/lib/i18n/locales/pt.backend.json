@@ -119,7 +119,7 @@
   "{modules} modules on {channels} channels": "{modules} módulos em {channels} canais",
   "Two channels": "Dois canais",
   "{version} or newer": "{version} ou mais recente",
-  "Your GTA VI folder is not set. Choose it in Settings → Game & Paths: the folder that contains game_scarlett_master.exe.": "Sua pasta do GTA VI não está definida. Escolha-a em Configurações → Jogo e pastas: a pasta que contém game_scarlett_master.exe.",
+  "Your game folder is not set. Choose it in Settings → Game & Paths: the folder that contains game_scarlett_master.exe.": "A pasta do seu jogo não está definida. Escolha-a em Configurações → Jogo e pastas: a pasta que contém game_scarlett_master.exe.",
   "leonida.exe (Mandy core) is not set. Choose it in Settings → Game & Paths.": "O leonida.exe (núcleo do Mandy) não está definido. Escolha-o em Configurações → Jogo e pastas.",
   "Proton {version} or newer, or Wine": "Proton {version} ou mais recente, ou Wine",
   "vm.overcommit_memory is set to 2 (strict): memory allocations past the commit limit may fail.": "vm.overcommit_memory está em 2 (restrito): alocações acima do limite de commit podem falhar.",
@@ -142,5 +142,6 @@
   "On, but this Windows is too old for the game to use it: it takes Windows 11 24H2 or later.": "Ligado, mas este Windows é antigo demais para o jogo usá-lo: é preciso o Windows 11 24H2 ou mais recente.",
   "{gpu} · {gb} GB · Intel Arc support is experimental: the game can start, and your logs help us": "{gpu} · {gb} GB · o suporte a Intel Arc é experimental: o jogo pode iniciar, e seus registros nos ajudam",
   "{gpu} · Intel Arc support is experimental: the game can start, and your logs help us": "{gpu} · o suporte a Intel Arc é experimental: o jogo pode iniciar, e seus registros nos ajudam",
-  "The file FSR Ray Regeneration needs on AMD Radeon RX 9000 cards (amd_fidelityfx_denoiser_dx12.dll, 9 MB download). Experimental; the option itself is in the game's F1 menu and off by default.": "O arquivo de que o FSR Ray Regeneration precisa em placas AMD Radeon RX 9000 (amd_fidelityfx_denoiser_dx12.dll, download de 9 MB). Experimental; a opção fica no menu F1 do jogo e vem desativada."
+  "The file FSR Ray Regeneration needs on AMD Radeon RX 9000 cards (amd_fidelityfx_denoiser_dx12.dll, 9 MB download). Experimental; the option itself is in the game's F1 menu and off by default.": "O arquivo de que o FSR Ray Regeneration precisa em placas AMD Radeon RX 9000 (amd_fidelityfx_denoiser_dx12.dll, download de 9 MB). Experimental; a opção fica no menu F1 do jogo e vem desativada.",
+  "This card does not have it: GeForce cards have it from the RTX 30 on. The game runs without it, but it can be slower. There is nothing to turn on.": "Esta placa não tem: as GeForce têm a partir das RTX 30. O jogo funciona sem ele, mas pode ser mais lento. Não há nada para ligar."
 }

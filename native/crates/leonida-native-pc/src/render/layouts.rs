@@ -335,8 +335,7 @@ fn parts([mips, slices]: [u32; 2], steps: &[(Layout, Layout)], mut put: impl FnM
 
 /// `LEONIDA_NATIVE_BARRIERS_SETTLE=0`: what changes a texture several times before a command is given to the card step by step ([`Tracker::settle`]).
 fn settles() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| super::stays_on("LEONIDA_NATIVE_BARRIERS_SETTLE"))
+    super::ab::ab_on!("LEONIDA_NATIVE_BARRIERS_SETTLE")
 }
 
 /// One texture barrier.
@@ -506,7 +505,11 @@ impl Tracker {
         let (of, near) = ([mips, slices], state.tex.near);
         let mut each = range.each(mips, slices);
         let Some(first) = each.next() else { return };
-        state.wrote |= range.each(mips, slices).any(|i| !matches!(to(&state.want, i), Layout::Home | Layout::Open));
+        let writes = range.each(mips, slices).any(|i| !matches!(to(&state.want, i), Layout::Home | Layout::Open));
+        state.wrote |= writes;
+        if writes && state.tex.title.volume() {
+            state.tex.again.opens();
+        }
         let (from, target) = (state.now[first], to(&state.want, first));
         let alike = each.all(|i| state.now[i] == from && to(&state.want, i) == target);
         if alike {
@@ -630,6 +633,7 @@ impl Tracker {
     /// A command of ours (a copy) takes the part at home; [`Self::after_visit`] says that it is over.
     pub(crate) fn visit(&mut self, tex: &Arc<Tex>, range: Range) {
         tex.touch();
+        tex.again.opens();
         if let Some(state) = self.states.get_mut(&tex.id) {
             Self::turn(&mut self.pending.disjoint(), &mut self.memory, state, range, |_, _| Layout::Home);
         }
@@ -642,6 +646,7 @@ impl Tracker {
             return self.visit(tex, whole);
         }
         tex.touch();
+        tex.again.opens();
         let new = self.states.get(&tex.id).is_none_or(|s| s.only_open);
         self.entry(tex).only_open = new;
         let state = self.states.get_mut(&tex.id).expect("just there");

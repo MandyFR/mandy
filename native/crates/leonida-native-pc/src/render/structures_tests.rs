@@ -65,6 +65,11 @@ impl Scene {
 
     /// `told`: a list that writes down what it is told, in place of the card's.
     fn with(told: Option<ID3D12GraphicsCommandList7>) -> Option<Scene> {
+        Self::of(TRACES, told)
+    }
+
+    /// `hash`: what the program that traces is known by.
+    fn of(hash: u64, told: Option<ID3D12GraphicsCommandList7>) -> Option<Scene> {
         let code = compiled("cs_6_6", RAYS)?;
         let data = Data {
             stage: COMPUTE,
@@ -72,8 +77,8 @@ impl Scene {
             raw_srvs: vec![[248, u32::from(TABLE_A), 1, 1]],
             ..Data::default()
         };
-        let object = Object { programs: vec![(5, TRACES)], parts: vec![] };
-        let mut d = Desk::with(super::super::super::testgpu::Gpu::get()?, "rays", &[(TRACES, 3, 0, data.written(), code)], &[object], false, told)?;
+        let object = Object { programs: vec![(5, hash)], parts: vec![] };
+        let mut d = Desk::with(super::super::super::testgpu::Gpu::get()?, "rays", &[(hash, 3, 0, data.written(), code)], &[object], false, told)?;
         let table = d.layout(2, &[(3, 1)], &[], &[]);
         let program = d.m.take(0x130);
         put(program + 0x108, [0xffu8, 0xff, TABLE_A, 0xff]);
@@ -290,6 +295,169 @@ fn a_list_that_builds_structures_and_draws_nothing_may_go_beside_others() {
     // SAFETY: the context's thread.
     unsafe { s.d.rec.clear(1, false, false) };
     assert_eq!(aside(&mut s), Some(false), "it builds, and clears what is drawn to");
+    s.d.quiet();
+}
+
+/// Keeps what is said on this thread.
+#[derive(Default)]
+struct Heard(Mutex<Vec<String>>);
+
+impl tracing::Subscriber for Heard {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Text(String);
+        impl tracing::field::Visit for Text {
+            fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0 += &format!("{value:?}");
+            }
+        }
+        let mut text = Text(String::new());
+        event.record(&mut text);
+        self.0.lock().unwrap().push(text.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// What the sun's three programs trace is told of ([`super::super::super::suns_rays`]): in the log at the first dispatch, in the report the last one. What any other traces is not.
+#[test]
+fn what_the_suns_programs_trace_is_told_and_what_others_do_is_not() {
+    for (hash, told) in [(TRACES, false), (0x7ec1_22fc_9eed_f367, true)] {
+        let Some(mut s) = Scene::of(hash, None) else { return };
+        let frames = |s: &Scene, n: u32| (0..n).for_each(|_| assert!(s.d.r.ends.frame(std::time::Instant::now(), |_| true)));
+        let place = HIGH + 0x100;
+        s.d.write(place, &corners(0.0, 5.0).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+        let one = s.geometry([0, 6], [0, 3], 0, 0, place, 12);
+        let (record, at) = s.record(ALLOW_UPDATE | 4, &[one], 0);
+        // SAFETY: a record of the test's.
+        unsafe { s.d.rec.build(&[record], &[at], &[0]) };
+        frames(&s, 2);
+        s.top(&[(0.0, 1, at), (2.0, 2, at)]);
+        frames(&s, 3);
+        let heard = Arc::new(Heard::default());
+        tracing::subscriber::with_default(heard.clone(), || {
+            assert_eq!(s.hits()[..2].iter().map(|hit| hit.far).collect::<Vec<_>>(), [15.0; 2], "it traces");
+            s.hits();
+        });
+        let said: Vec<String> = heard.0.lock().unwrap().iter().filter(|said| said.contains("sun's rays")).cloned().collect();
+        let report = super::super::super::suns_rays::suns().told(s.d.r.ends.all() + 1, &[]);
+        if !told {
+            assert_eq!((said.len(), &report[..]), (0, "nothing"));
+            continue;
+        }
+        assert_eq!(said.len(), 1, "once, at the first of two: {said:?}");
+        assert!(said[0].starts_with("PC renderer: the sun's rays for the first time, cs=7ec122fc9eedf367 in frame 5: ") && said[0].ends_with(", built in frame 2, 3 frames before"), "{said:?}");
+        let all: Vec<&str> = report.split("in a list without marks, frame 5, 1 frames before this: table 0 place 1 has one of 2 instances at 0x").collect();
+        assert!(all.len() == 3 && all[0] == "cs=7ec122fc9eedf367, given 2 times in all: ", "{report}");
+        assert!(all[1].contains(" bytes, waited for, in an earlier submission, untouched since"), "the newest first; the first of the two closed the list with the build: {report}");
+        assert!(all[2].contains(" bytes, waited for, in the same submission, untouched since"), "{report}");
+        // Named and not built, where work does not wait for that: the program gets the empty one.
+        let unbuilt = s.d.r.rays.take(0x1000).unwrap();
+        s.d.r.rays.wait(false);
+        s.show(unbuilt);
+        assert_eq!(s.hits(), [MISS; 8]);
+        let report = super::super::super::suns_rays::suns().told(9, &[]);
+        assert!(report.contains("given 3 times in all: in a list without marks, frame 5, 4 frames before this: table 0 place 1 has the empty one of ours; in a list"), "{report}");
+        s.d.quiet();
+    }
+}
+
+/// The number a list has in the log stands with what was given in it, so that the one the card stood in is found.
+#[test]
+fn the_list_the_suns_programs_are_in_is_told_by_its_number_in_the_log() {
+    use super::super::super::stood::tests::AS_IF;
+    let (_, list) = super::super::super::noted::tests::told(false, std::time::Duration::ZERO);
+    AS_IF.set(Some(0x1000));
+    let made = Scene::of(0x7ec1_22fc_9eed_f367, Some(list));
+    let Some(mut s) = made else { return AS_IF.set(None) };
+    s.top(&[]);
+    // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+    unsafe { s.d.rec.dispatch([1, 1, 1], None) };
+    AS_IF.set(None);
+    let report = |stood: &[u32]| super::super::super::suns_rays::suns().told(1, stood);
+    assert!(report(&[]).contains(" in list 7, frame 0, 1 frames before this: "), "{}", report(&[]));
+    assert!(report(&[7]).contains(" in list 7, WHICH THE CARD HAD BEGUN AND NOT FINISHED, frame 0, "), "{}", report(&[7]));
+}
+
+/// The report has what a structure was built with, and what became of its memory behind the dispatch.
+#[test]
+fn what_becomes_of_what_the_suns_programs_trace_is_told() {
+    let Some(mut s) = Scene::of(0x7ec1_22fc_9eed_f367, None) else { return };
+    let report = || super::super::super::suns_rays::suns().told(99, &[]).split("; in a list without marks, ").next().unwrap().to_owned();
+    let ends = |what: &str| {
+        let said = report();
+        assert!(said.rsplit_once(" bytes, waited for, in the same submission, ").is_some_and(|(_, since)| since.starts_with(what)), "{what}: {said}");
+    };
+    let frame = |s: &Scene| assert!(s.d.r.ends.frame(std::time::Instant::now(), |_| true));
+    let place = HIGH + 0x100;
+    s.d.write(place, &corners(0.0, 5.0).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+    let one = s.geometry([0, 6], [0, 3], 0, 0, place, 12);
+    let (record, at) = s.record(ALLOW_COMPACTION | ALLOW_UPDATE | 4, &[one], 0);
+    // SAFETY: a record of the test's.
+    unsafe { s.d.rec.build(&[record], &[at], &[0]) };
+    s.top(&[(0.0, 1, at)]);
+    // Into more memory than it takes, as the engine may have it. Of its own stretch, which it deals out by itself.
+    const HAS: u64 = 0x2_0000;
+    let (top, _) = s.record_of(Inputs::new(TOP, 8, 1, INSTANCES), 0);
+    let to = s.d.r.rays.take_stretch(HAS).expect("a stretch");
+    let traced = |s: &mut Scene| {
+        // SAFETY: a record of the test's.
+        unsafe { s.d.rec.build(&[top], &[to], &[]) };
+        s.show(to);
+        assert_eq!(s.hits()[0].far, 15.0, "it traces");
+    };
+    assert!(s.d.r.rays.piece(to, HAS));
+    traced(&mut s);
+    // SAFETY: what the test has written.
+    let takes = unsafe { s.d.r.rays.sizes_of(top + 0x28) }[0];
+    assert!(takes < HAS && report().contains(&format!("table 0 place 1 has one of 1 instances at {to:#x}, built in frame 0, 0 frames before, the first there, taking {takes:#x} of its {HAS:#x} bytes, waited for, ")), "{}", report());
+    ends("untouched since");
+    // The engine gives its piece back, and deals it out again.
+    s.d.r.rays.given_back(to, "");
+    ends("given back in frame ");
+    assert!(!report().contains("dealt out"));
+    assert!(s.d.r.rays.piece(to, 0x100));
+    ends("given back in frame ");
+    assert!(report().contains(", dealt out in frame "), "{}", report());
+    // One of geometry is built there, or a smaller copy put there.
+    for small in [false, true] {
+        assert!(s.d.r.rays.piece(to, HAS));
+        traced(&mut s);
+        ends("untouched since");
+        frame(&s);
+        // SAFETY: records of the test's.
+        unsafe { if small { s.d.rec.make_small(&[at], &[to]) } else { s.d.rec.build(&[record], &[to], &[0]) } };
+        let over = format!("built over in frame {}", s.d.r.ends.all());
+        ends(&over);
+        // Brought up to date there it builds over nobody, and the book is not asked: there are hundreds of those in a frame.
+        frame(&s);
+        let updated = |s: &Scene| s.d.r.rays.counts.updated.load(Relaxed);
+        let before = updated(&s);
+        // SAFETY: as above.
+        unsafe { s.d.rec.build(&[record], &[to], &[1]) };
+        assert_eq!(updated(&s), before + 1, "it is an update");
+        ends(&over);
+    }
+    // A piece of ours is dealt out again some frames after it was given back.
+    let to = s.d.r.rays.take(HAS).expect("memory");
+    // SAFETY: a record of the test's.
+    unsafe { s.d.rec.build(&[top], &[to], &[]) };
+    s.show(to);
+    s.hits();
+    ends("untouched since");
+    s.d.r.rays.given_back(to, "");
+    (0..super::super::super::field::FRAMES).for_each(|_| s.d.r.rays.frame());
+    assert!(!report().contains("dealt out"));
+    while !report().contains(", dealt out in frame ") {
+        assert!(s.d.r.rays.take(HAS).expect("memory") <= to, "it is dealt out by now: {}", report());
+    }
     s.d.quiet();
 }
 
@@ -1138,7 +1306,7 @@ fn rays_hit_what_was_described() {
     assert_eq!((got[0], got[1]), (MISS, hit(50000, 2.0, 3, 0.0)));
     s.d.rec.tell();
     let line = s.d.r.rays.line();
-    assert!(line.contains("2 built (0 of the game's files, 0 in place of an update), 2 brought up to date, 4 of instances (6 instances), 0 calls for both kinds at once, 1 made smaller; 2 buffers unpacked"), "{line}");
+    assert!(line.contains("2 built (0 of the game's files, 0 in place of an update), 2 brought up to date, 4 of instances (6 instances), 0 calls for both kinds at once, 1 made smaller; 2 buffers unpacked and 0 as they were"), "{line}");
 
     // Instances the card's builder must not see (it may never come back from them): of a structure that was given back, of memory nothing was
     // built in, of an address that is not ours or in the middle of ours, and one that lies nowhere. The good one behind them is hit.
@@ -1148,6 +1316,155 @@ fn rays_hit_what_was_described() {
     assert_eq!((got[0], got[1]), (MISS, hit(60000, 2.0, 3, 0.0)));
     s.d.rec.segment();
     s.d.quiet();
+}
+
+/// Packed triangles of what moves are unpacked when it is built, and its updates find them so: also those of its smaller copy. Where the record names other
+/// numbers, and where it is built anew, they are unpacked again. What rays hit is the same as with each update unpacking them.
+#[test]
+fn an_update_finds_its_triangles_as_they_were_unpacked() {
+    use super::super::super::rays::TEST_STAY;
+    let run = |stay: bool| {
+        TEST_STAY.set(Some(stay));
+        let s = Scene::new();
+        let Some(mut s) = s else { return None };
+        let (place, beside, packed, other) = (HIGH + 0x100, HIGH + 0x200, HIGH + 0xc04, HIGH + 0xd04);
+        // (As in `rays_hit_what_was_described`: triangle 0 is the second three corners, triangle 1 the first.)
+        let blocks = [2, 2, 9, 0, 1, 0, 0, 0, 4, 0, 0, 1 << 21 | 1 << 7 | 2 << 14, 1 << 7 | 2 << 14];
+        for at in [packed, other] {
+            s.d.write(at, &blocks);
+            s.d.write(at + 52, &[7, 1 | 2 << 16, 3 | 4 << 16, 5]);
+        }
+        let moved = |s: &Scene, z: f32| {
+            for (at, x) in [(place, 0.0), (beside, 4.0)] {
+                let all = [corners(x, z), corners(x + 2.0, z + 1.0)].concat();
+                s.d.write(at, &all.iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+            }
+        };
+        moved(&s, 5.0);
+        let of = |s: &Scene, numbers, at| s.geometry([53, 6], [6, 6], 0, numbers, at, 12);
+        // (One between the two that has no numbers.)
+        let all = [of(&s, packed, place), s.geometry([0, 6], [0, 3], 0, 0, place, 12), of(&s, packed, beside)];
+        let size = s.size_object(SIZES);
+        let (record, at) = s.record(ALLOW_UPDATE | ALLOW_COMPACTION | 4, &all, size);
+        let counts = |s: &Scene| [&s.d.r.rays.counts.unpacked, &s.d.r.rays.counts.stood].map(|n| n.load(Relaxed));
+        let mut seen = Vec::new();
+        let mut look = |s: &mut Scene, to: u64, again: u8, z: f32| {
+            moved(s, z);
+            // SAFETY: a record of the test's.
+            unsafe { s.d.rec.build(&[record], &[to], &[again]) };
+            s.top(&[(0.0, 1, to)]);
+            let hits = s.hits();
+            // (The first ray goes through two triangles at one place; which one it is told of is the card's.)
+            let what: Vec<_> = hits.iter().map(|h| (h.far, h.what)).collect();
+            assert!([10001, 10100].contains(&what[0].1) && what[0].0 == z + 10.0, "{what:?}");
+            assert_eq!(what[1..5], [(z + 11.0, 10000), (z + 10.0, 10201), (z + 11.0, 10200), (0.0, 0)], "{what:?}");
+            assert!(hits[..4].iter().all(|h| h.all == 5), "{hits:?}");
+            seen.push(hits[1..].to_vec());
+        };
+        look(&mut s, at, 0, 5.0);
+        assert_eq!(counts(&s), [2, 0]);
+        look(&mut s, at, 1, 7.0);
+        look(&mut s, at, 1, 3.0);
+        assert_eq!(counts(&s), if stay { [2, 4] } else { [6, 0] });
+        // Its smaller copy.
+        let bytes = s.d.memory(SIZES, 2)[0];
+        let small = s.d.r.rays.take(bytes.into()).expect("memory for a smaller one");
+        // SAFETY: as above.
+        unsafe { s.d.rec.make_small(&[at], &[small]) };
+        look(&mut s, small, 1, 9.0);
+        assert_eq!(counts(&s), if stay { [2, 6] } else { [8, 0] });
+        // Numbers that lie elsewhere.
+        becomes(record, of(&s, other, place));
+        look(&mut s, small, 1, 4.0);
+        look(&mut s, small, 1, 6.0);
+        assert_eq!(counts(&s), if stay { [4, 8] } else { [12, 0] });
+        // Built anew at the first place, and brought up to date there.
+        look(&mut s, at, 0, 2.0);
+        look(&mut s, at, 1, 8.0);
+        assert_eq!(counts(&s), if stay { [6, 10] } else { [16, 0] });
+        s.d.quiet();
+        Some(seen)
+    };
+    let both = [true, false].map(run);
+    TEST_STAY.set(None);
+    assert_eq!(both[0], both[1]);
+}
+
+/// What moves keeps its full size where that is wanted: the engine is told it, the copy is whole, and rays hit the same in it, also once it was brought up to
+/// date. One that does not move is made smaller all the same.
+#[test]
+fn what_moves_keeps_its_full_size_where_that_is_wanted() {
+    let run = |whole: bool| {
+        let mut s = Scene::new()?;
+        s.d.r.rays.whole.store(whole, Relaxed);
+        let (moves, stands) = (HIGH + 0x100, HIGH + 0x200);
+        let write = |s: &Scene, at, z| s.d.write(at, &corners(0.0, z).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+        write(&s, moves, 3.0);
+        write(&s, stands, 4.0);
+        let of = |s: &mut Scene, n: u64, flags, at| {
+            let one = s.geometry([0, 6], [0, 3], 0, 0, at, 12);
+            let size = s.size_object(SIZES + 8 * n);
+            s.record(flags, &[one], size)
+        };
+        let (a, b) = (of(&mut s, 0, ALLOW_UPDATE | ALLOW_COMPACTION | 4, moves), of(&mut s, 1, ALLOW_COMPACTION | 4, stands));
+        // SAFETY: records of the test's, all through.
+        unsafe { s.d.rec.build(&[a.0, b.0], &[a.1, b.1], &[0; 2]) };
+        let told = s.d.memory(SIZES, 4);
+        let full = s.d.r.rays.at(a.1).expect("its memory").0;
+        assert_eq!((u64::from(told[0]) == full, told[1], told[3]), (whole, 0, 0), "{told:?} of {full}");
+        assert!(told[2] > 0 && u64::from(told[2]) < s.d.r.rays.at(b.1).expect("its memory").0, "{told:?}");
+        let small = [told[0], told[2]].map(|bytes| s.d.r.rays.take(bytes.into()).expect("memory for a smaller one"));
+        unsafe { s.d.rec.make_small(&[a.1, b.1], &small) };
+        s.top(&[(0.0, 1, small[0]), (2.0, 2, small[1])]);
+        let mut seen = s.hits();
+        write(&s, moves, 7.0);
+        unsafe { s.d.rec.build(&[a.0], &[small[0]], &[1]) };
+        s.top(&[(0.0, 3, small[0]), (2.0, 4, small[1])]);
+        seen.extend(s.hits());
+        assert_eq!((seen[0], seen[1]), (hit(10000, 3.0, 1, 0.0), hit(20000, 4.0, 1, 0.0)));
+        assert_eq!(s.d.r.rays.line().contains("2 made smaller (1 of them kept their full size); "), whole);
+        s.d.quiet();
+        Some(seen)
+    };
+    assert_eq!(run(true), run(false));
+}
+
+/// One of eight structures of files is built as one that could be made smaller, and the card says how small; rays hit the same in all of them.
+#[test]
+fn the_card_says_how_small_the_structures_of_files_could_be() {
+    const MANY: usize = 16;
+    let run = |asks: bool| {
+        let mut s = Scene::new()?;
+        let corners_at = |i: usize| HIGH + 0x1000 + 36 * i as u64;
+        let (records, places): (Vec<_>, Vec<_>) = (0..MANY)
+            .map(|i| {
+                s.d.write(corners_at(i), &corners(0.0, 3.0 + i as f32).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+                let one = s.geometry([0, 6], [0, 3], 0, 0, corners_at(i), 12);
+                let (record, _) = s.record(4, &[one], 0);
+                let file = super::super::super::rays::OfFile { record, bytes: 1 };
+                let rays = &s.d.r.rays;
+                // SAFETY: a record of the test's.
+                let at = if asks { unsafe { rays.take_of_file(record + 0x28, file) } } else { rays.take_for(unsafe { rays.sizes_of(record + 0x28) }[0], Some(file)) };
+                (record, at.expect("memory for a structure"))
+            })
+            .unzip();
+        // SAFETY: as above.
+        unsafe { s.d.rec.unpack(&places, &records) };
+        s.top(&std::array::from_fn::<_, 8, _>(|n| (2.0 * n as f32, n as u32, places[n])));
+        let hits = s.hits();
+        s.d.quiet();
+        let gauge = s.d.r.rays.gauge.as_ref().map(|g| g.answered());
+        if let Some((answered, full, small)) = gauge {
+            assert_eq!(answered, if asks { 2 } else { 0 });
+            assert!(!asks || small > 0 && small < full, "{small} of {full}");
+            assert_eq!(s.d.r.rays.line().contains("the card was asked about 2, which take "), asks);
+        }
+        assert!(s.d.r.rays.line().contains("16 built (16 of the game's files"), "{}", s.d.r.rays.line());
+        Some(hits)
+    };
+    let both = [true, false].map(run);
+    assert!(both[0].as_ref().is_none_or(|hits| hits.iter().enumerate().all(|(n, hit)| hit.far == 13.0 + n as f32)), "{both:?}");
+    assert_eq!(both[0], both[1]);
 }
 
 /// The builds a list was told of since the last time, and for each of them where from, with which notes and flags.

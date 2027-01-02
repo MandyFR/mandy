@@ -381,6 +381,8 @@ dependencies = [
  "anyhow",
  "blake3",
  "iced-x86",
+ "leonida-core",
+ "leonida-loader",
  "leonida-native-core",
  "leonida-native-pe",
  "leonida-native-tracy",
@@ -430,6 +432,7 @@ dependencies = [
  "blake3",
  "leonida-native-archive",
  "leonida-native-shader",
+ "mimalloc",
  "zlib-rs",
 ]
 
@@ -456,6 +459,7 @@ dependencies = [
  "leonida-tracy",
  "leonida-wide",
  "memchr",
+ "mimalloc",
  "tracing",
  "windows",
  "windows-core",

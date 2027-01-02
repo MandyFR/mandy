@@ -236,8 +236,17 @@ pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
+/// A single-quoted PowerShell text. U+2018 to U+201B end it as the apostrophe does: each is doubled like it.
 fn ps_single_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
+    let mut quoted = String::from('\'');
+    for c in text.chars() {
+        if matches!(c, '\'' | '\u{2018}'..='\u{201B}') {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    quoted.push('\'');
+    quoted
 }
 
 /// leonida.exe's command for NVIDIA's shader heap (Mandy's `nv-profile`): `--check` answers 0 when the heap is
@@ -547,6 +556,8 @@ fn unknown_prepare_line(lower: &str) -> bool {
 
 /// In a session the game reads its own memory with nothing asked of Windows before, which held a picture back every ten
 /// seconds or so (docs/online.md). leonida.exe waits to be asked for it, so PLAY asks; "0" is the game's old way.
+/// Both engines then load nothing from the mods folders.
+const NO_MODS: &str = "LEONIDA_NO_MODS";
 const ONLINE_READS: &str = "LEONIDA_ONLINE_READS";
 
 /// What PLAY says for [`ONLINE_READS`]: the player's own word when they set the variable in Windows (`set`), else on.
@@ -686,6 +697,9 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
         // The player's "off" is said to the game: it finds an unlocker in `mfg\` by itself and would turn it on
         // for an RTX 20/30 otherwise.
         child.env("LEONIDA_MFG_UNLOCKER", "0");
+    }
+    if launch.without_mods {
+        child.env(NO_MODS, "1");
     }
     if let Some(size) = launch_resolution(config, &data, writes) {
         let resolution = SETTINGS.iter().find(|def| def.key == "resolution").unwrap();
@@ -1088,6 +1102,10 @@ fn advanced_name(name: &str) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
+        // (Mesa's own options have small letters. This one the launcher sets itself: whoever wants another value can say so.)
+        if name == crate::linux::MESA_WAITS.0 {
+            return true;
+        }
         for prefix in [
             "VKD3D_", "PROTON_", "WINE", "DXVK_", "RADV_", "MESA_", "AMD_", "DRI_PRIME", "MANGOHUD", "__GL_", "__NV_",
         ] {
@@ -1177,7 +1195,7 @@ fn summary_made(text: &str) -> Option<u64> {
 /// A first start's notes that its precompile failed or was stopped (first_start.rs `note_end`): its end, with the
 /// list not made. ("… failed twice on this PC" is not one of them: no precompile ran.)
 fn list_not_made(text: &str) -> bool {
-    matches!(unmade(text), Some(Unmade::Failed | Unmade::Stopped))
+    matches!(unmade(text), Some(Unmade::Failed | Unmade::LastTry | Unmade::Rests | Unmade::Stopped))
 }
 
 /// How a first start left its list unmade ([`unmade`]). A Prepare shaders run says it at its end ([`run_end`]): its
@@ -1186,6 +1204,12 @@ fn list_not_made(text: &str) -> bool {
 enum Unmade {
     /// Its precompile failed (first_start.rs `note_end`): the next start tries again.
     Failed,
+    /// It failed for the second time for this list (`failed_said`): this precompile ran, and none is tried again until
+    /// what [`Self::GaveUp`] waits for.
+    LastTry,
+    /// It failed, and is not tried again right away, but later, as the note says (`failed_said`): with more memory free (that may be at the next start) or the next
+    /// pipeline the game meets, or in a week.
+    Rests,
     /// Its precompile was stopped (`note_end`): the next start goes on.
     Stopped,
     /// It failed twice before for this list (first_start.rs `Due::GaveUp`): no precompile ran, and none is tried again
@@ -1200,6 +1224,8 @@ enum Unmade {
 /// The end of a Prepare shaders run whose first start left its list unmade, one per [`Unmade`]. The interface words
 /// each one (`launcher/src/lib/state/progress.ts`, `SHADERS_ENDS`).
 const SHADERS_FAILED: &str = "Prepare Shaders ended: the pipeline list's precompile failed";
+const SHADERS_LAST_TRY: &str = "Prepare Shaders ended: the pipeline list's precompile failed for the second time; it is not tried again until the driver or the pipeline list changes, or the shader cache is cleared";
+const SHADERS_RESTS: &str = "Prepare Shaders ended: the pipeline list's precompile failed; it is not tried again right away, but later";
 const SHADERS_STOPPED: &str = "Prepare Shaders ended: the pipeline list's precompile was stopped";
 const SHADERS_GAVE_UP: &str = "Prepare Shaders ended: the pipeline list's precompile failed twice on this PC; it is not tried again until the driver or the pipeline list changes, or the shader cache is cleared";
 const SHADERS_NOT_STARTED: &str = "Prepare Shaders ended: the pipeline list's precompile could not start";
@@ -1209,6 +1235,8 @@ impl Unmade {
     fn message(self) -> &'static str {
         match self {
             Self::Failed => SHADERS_FAILED,
+            Self::LastTry => SHADERS_LAST_TRY,
+            Self::Rests => SHADERS_RESTS,
             Self::Stopped => SHADERS_STOPPED,
             Self::GaveUp => SHADERS_GAVE_UP,
             Self::NotStarted => SHADERS_NOT_STARTED,
@@ -1224,7 +1252,15 @@ fn unmade(text: &str) -> Option<Unmade> {
     if rest.starts_with("failed twice on this PC") {
         Some(Unmade::GaveUp)
     } else if rest.starts_with("failed (") {
-        Some(Unmade::Failed)
+        // (What the next start does is said behind the reason, which may have words of its own.)
+        let then = rest.rsplit_once("); the next start ").map_or("", |(_, then)| then);
+        Some(if then.contains(" for now") {
+            Unmade::Rests
+        } else if then.contains("for that was the second time") {
+            Unmade::LastTry
+        } else {
+            Unmade::Failed
+        })
     } else if rest.starts_with("was stopped") {
         Some(Unmade::Stopped)
     } else if rest.starts_with("could not be set up (") || rest.starts_with("could not be started (") {
@@ -1474,6 +1510,9 @@ fn read_lines(stream: impl Read, source: &'static str, output: mpsc::Sender<Line
                     .trim_end_matches(['\n', '\r'])
                     .to_owned();
                 if output.send(Line { source, text }).is_err() {
+                    // The run is over, but a game restarted from inside it writes into the same pipes: closed, its next
+                    // `println!` would end it. Read to the end, nothing kept.
+                    let _ = std::io::copy(&mut reader, &mut std::io::sink());
                     break;
                 }
             }
@@ -2085,6 +2124,10 @@ impl Runner {
         };
         *active = Active { kind: Some(kind), ..Active::default() };
         drop(active);
+        // What the Recovery section goes by once the game ends; nothing for a game without mods.
+        let without_mods = first.get_envs().any(|(name, value)| name == NO_MODS && value.is_some_and(|value| value == "1"));
+        let mods_dir = (kind == Kind::Play && !without_mods).then(|| crate::mods::mods_dir(&root));
+        let mods_on = mods_dir.as_deref().map(crate::mods::recovery::on_now).unwrap_or_default();
         let unlocker = config::data_dir(&config.paths.data_dir).is_ok_and(|data| unlocker_on(&first, &settings::load_menu(&data)));
         let runner = self.clone();
         let base_dir = base.to_owned();
@@ -2163,6 +2206,11 @@ impl Runner {
                 &config.paths.data_dir,
             );
             output.status.played_secs = output.taken.played_secs(Instant::now());
+            // (A PC that cannot run the game at all says nothing of its mods.)
+            let of_the_pc = matches!(output.status.reason, Some(CrashReason::UnsupportedGpu | CrashReason::OldProcessor));
+            if let Some(dir) = mods_dir.filter(|_| !active.cancelled && !of_the_pc) {
+                crate::mods::recovery::ended(&base_dir, &dir, &mods_on, output.status.failed, output.status.played_secs);
+            }
             if let Some(name) = &at_fault {
                 // The general advice (the pagefile, frame generation) is not for a mod's crash.
                 message = at_fault_note(name);
@@ -2873,7 +2921,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str, vendor: O
             "Windows closed the game because it had stopped responding (0xCFFFFFFF). Most often shaders were not ready yet: Compile only prepares them before you play.".into()
         }
         78 => {
-            "Unsupported GPU (exit 78): Your GPU does not support DirectX 12 Hardware Ray Tracing (DXR), which GTA VI requires (RTX 20-series / RX 6000-series or newer). A GTX 1660 starts without it.".into()
+            "Unsupported GPU (exit 78): Your GPU does not support DirectX 12 Hardware Ray Tracing (DXR), which the game requires (RTX 20-series / RX 6000-series or newer). A GTX 1660 starts without it.".into()
         }
         ILLEGAL_INSTRUCTION if let Some(lacks) = processor_lacks() => old_processor(lacks),
         _ => format!("{} ended with exit code {raw} ({hex:#010x})", kind.label()),
@@ -2966,6 +3014,14 @@ fn open_launcher_log(logs: &Path) -> std::io::Result<File> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_quote_powershell_reads_as_one_is_doubled() {
+        assert_eq!(
+            ps_single_quote("a'\u{2018}\u{2019}\u{201A}\u{201B}b"),
+            "'a''\u{2018}\u{2018}\u{2019}\u{2019}\u{201A}\u{201A}\u{201B}\u{201B}b'"
+        );
+    }
+
     /// DittoSR is where the game looks for it: the folder typed in the advanced options, else the PC's variable, else
     /// `dittosr\` beside leonida.exe; an empty name counts as none.
     #[test]
@@ -4067,6 +4123,16 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         }
     }
 
+    /// A game restarted from inside the game inherits the pipes: they are read on once the run no longer listens.
+    #[test]
+    fn output_nobody_takes_any_more_is_still_read_to_its_end() {
+        let (send, receive) = mpsc::channel();
+        drop(receive);
+        let mut pipe = std::io::Cursor::new(b"a line of the game\n".repeat(10_000));
+        read_lines(&mut pipe, "stdout", send);
+        assert_eq!(pipe.position(), pipe.get_ref().len() as u64);
+    }
+
     /// The lines of a first start whose precompile made part of its list, then ended on `note`.
     fn cut_short(note: &str) -> [&str; 5] {
         cut_short_after(PRECOMPILE_NOTES[0], note)
@@ -5001,6 +5067,21 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         assert_eq!(bias(&config).as_deref(), Some("-0.5"));
     }
 
+    /// "Play without mods" is said to the game, by PLAY alone, and only while it is on.
+    #[test]
+    fn play_says_when_the_player_wants_no_mods() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut config, root) = play_config(temp.path());
+        let said = |config: &Config| {
+            let child = prepare_command(config, &root, Kind::Play).unwrap();
+            let said = child.get_envs().find(|(key, _)| *key == NO_MODS);
+            said.and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+        };
+        assert_eq!(said(&config), None);
+        config.launch.without_mods = true;
+        assert_eq!(said(&config).as_deref(), Some("1"));
+    }
+
     /// At their default the game is told nothing of its recording threads, and takes what the processor has room for.
     #[test]
     fn play_passes_the_recording_threads_only_when_chosen() {
@@ -5781,7 +5862,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
 #[cfg(test)]
 mod launcher_contract {
     use super::{
-        Unmade, first_start_note, list_not_made, precompile_end, precompile_progress, precompile_start, unmade,
+        Unmade, first_start_note, list_not_made, precompile_end, precompile_progress, precompile_start, unmade, unmade_why,
     };
 
     #[test]
@@ -5859,6 +5940,25 @@ mod launcher_contract {
             unmade("The pipeline list's precompile failed (3 pipelines not made); the next start tries again."),
             Some(Unmade::Failed)
         );
+        // For the second time: this one ran and has ended, and no other is begun. That is not to be told as one the
+        // next start tries again. (Where the PC was short of memory it is, however often.)
+        // And where it found no memory at three starts in a row, or failed twice behind a list that is made, it is tried again some day, but not by the next start.
+        for (next, how) in [
+            ("begins the game without it, for that was the second time.", Unmade::LastTry),
+            ("does not try it again for now, for that was the second time: it waits until the game meets another pipeline or a week has passed.", Unmade::Rests),
+            ("begins the game without it for now, until clearly more memory is free or a week has passed.", Unmade::Rests),
+        ] {
+            let note = format!("The pipeline list's precompile failed (3 pipelines not made); the next start {next}");
+            assert_eq!((unmade(&note), list_not_made(&note)), (Some(how), true), "{note}");
+            assert_eq!(unmade_why(&note), Some("3 pipelines not made"), "{note}");
+        }
+        assert_eq!(Unmade::Rests.message(), "Prepare Shaders ended: the pipeline list's precompile failed; it is not tried again right away, but later");
+        assert!(Unmade::LastTry.message().ends_with("it is not tried again until the driver or the pipeline list changes, or the shader cache is cleared"));
+        assert_ne!(Unmade::LastTry.message(), Unmade::GaveUp.message(), "that one did not run");
+        assert_eq!(
+            unmade("The pipeline list's precompile failed (the PC ran out of memory, so close other programs before the next start: 900 planned pipelines were not made and 0 were not kept as blobs); the next start goes on from there."),
+            Some(Unmade::Failed)
+        );
         assert_eq!(
             unmade("The pipeline list's precompile was stopped: the next start goes on."),
             Some(Unmade::Stopped)
@@ -5883,6 +5983,7 @@ mod launcher_contract {
         for note in [
             "The pipeline list's precompile could not be set up (no sample device); the game starts without it.",
             "The pipeline list's precompile could not be started (sample error); the game starts without it.",
+            "The pipeline list's precompile could not be set up (the PC had no memory for it at the last 3 starts, so close other programs before the next one); the game starts without it.",
         ] {
             assert_eq!(unmade(note), Some(Unmade::NotStarted), "{note}");
             assert!(!list_not_made(note), "{note}");

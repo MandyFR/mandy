@@ -12,6 +12,7 @@ mod audio_cmd_ring;
 pub(crate) mod bones;
 mod buffer_deadline;
 pub(crate) mod bvh_pool;
+pub(crate) mod card_records;
 mod image;
 mod patch_pair;
 mod phone_exposure;
@@ -21,19 +22,24 @@ pub mod crowds;
 pub mod cutscene_bars;
 pub mod finer;
 pub mod effects;
+mod early_lists;
+mod fade_in;
 mod fast_sim;
 pub mod first_person;
 pub mod full_reflections;
 mod hair_shadow;
+mod held_pages;
 pub(crate) mod hour;
+mod instance_blocks;
 mod instance_list;
 mod job_share;
 pub(crate) mod jobs;
 pub(crate) mod list_room;
+pub(crate) mod longest;
 pub mod map_cursor;
 pub(crate) mod path_tracing;
 #[cfg(test)]
-mod mapped;
+pub(crate) mod mapped;
 mod no_effects;
 pub(crate) mod object_room;
 pub(crate) mod order;
@@ -43,12 +49,17 @@ mod queue_put;
 pub mod rain;
 mod rain_range;
 mod ranges;
+mod ray_gather;
+pub(crate) mod ray_rows;
 mod ray_scene;
 mod record_guard;
 mod record_room;
 mod reflection_tiles;
 mod requests;
+pub(crate) mod round;
 pub mod shapes;
+mod shared_pages;
+mod shorter;
 mod shared_shader;
 mod small;
 mod sooner;
@@ -133,6 +144,21 @@ pub(crate) fn thread_block() -> usize {
     }
 }
 
+/// What comes last: [`ray_gather`], because it compares all the code it does the work of, and what others put in there counts; and the calls of [`waits`], one of which
+/// stands in a function that another change compares.
+///
+/// # Safety
+/// As [`install`], with all other changes in place.
+pub unsafe fn finish(base: usize) {
+    // SAFETY: by contract.
+    if let Err(why) = unsafe { waits::install_calls(base) } {
+        tracing::warn!("{why}; the two threads' waits for each other are not looked at");
+    }
+    if crate::title::BUILD == image::BUILD && crate::render::finds_with_rays() {
+        ray_gather::install(base);
+    }
+}
+
 /// Puts all of them in place.
 ///
 /// # Safety
@@ -157,6 +183,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         if let Err(why) = waits::install(base) {
             tracing::warn!("{why}; the engine waits as it did");
         }
+        early_lists::install(base);
         order::install(base, hooks)?;
         phase_room::install(base)?;
         queue_put::install(base)?;
@@ -175,6 +202,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         object_room::install(base)?;
         list_room::install(base)?;
         shared_shader::install(base)?;
+        shared_pages::install(base);
+        fade_in::install(base);
         hair_shadow::install(base)?;
         no_effects::install(base)?;
         unheld::install(base, hooks);
@@ -187,11 +216,21 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     record_guard::install(crate::title::BUILD, base);
     record_room::install(crate::title::BUILD, base);
     instance_list::install(crate::title::BUILD, base);
+    // (Only looked at.)
+    // SAFETY: by contract.
+    unsafe { card_records::install(base) };
     // (Only if it is asked for: `LEONIDA_NATIVE_FAST_SIM=1`.)
     // SAFETY: all engine sites are still idle. Abort startup on a partial installation.
     unsafe { fast_sim::install(base)? };
     // SAFETY: by contract.
     unsafe { sooner::install(base) };
+    // SAFETY: by contract. (Behind `fast_sim`, which does all of one of these functions if it is asked for.)
+    unsafe { shorter::install(base)? };
+    // SAFETY: by contract.
+    unsafe {
+        instance_blocks::install(base);
+        held_pages::install(base);
+    }
     // (These two only if they are asked for: `LEONIDA_NATIVE_WEATHER_FIX=1`, `LEONIDA_NATIVE_RAIN_FIX=1` or the setting. Else the usual engine's are there.)
     if own_weather() {
         weather::install(base);

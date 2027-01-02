@@ -16,7 +16,7 @@
 //
 // The wind is the same for all vertices of an instance. The translated programs work it out in every
 // lane, up to four times one after the other: at the height of the layers and at the tip, now and in
-// the last frame. Here a lane takes one of them each and shares what it finds (`windsOf` in
+// the last frame. Here a lane takes one of them each and shares what it finds (`windsAhead` in
 // `foliage_mesh.hlsli`). The layers of both frames are then walked together: they read the same records
 // and hash the same numbers, and only the wind, the time and the fade differ.
 #include "words.hlsli"
@@ -325,7 +325,9 @@ Wind windOf(uint job, Place place, Scene scene)
                 float squared = len2(wave);
                 float3 heading = select(MILLI < squared, scaled(wave, inverse(squared, before), before), 0.0f);
 #ifdef LAST_FRAME
+#ifndef GUSTS_THEN_BOUND
                 const uint oldView = last ? descriptors.Load(scene.table + GUSTS_THEN) : 0u;
+#endif
 #endif
                 // At most 256 records from the first on. The last dword including the view shift is below 16 KiB.
                 uint gust = 0u;
@@ -334,8 +336,12 @@ Wind windOf(uint job, Place place, Scene scene)
                     float2 r3;
 #ifdef LAST_FRAME
                     if (last) {
+#ifdef GUSTS_THEN_BOUND   // the program has them in a register, as `previousGusts`
+                        uint o = gust * 60u + ((scene.viewBits >> 24u) & 12u);
+#else
                         uint o = gust * 60u + buf(oldView).base;
                         ByteAddressBuffer previousGusts = ResourceDescriptorHeap[NonUniformResourceIndex(buf(oldView).slot)];
+#endif
                         r0 = previousGusts.Load<float4>(o);
                         r1 = previousGusts.Load<float4>(o + 16u);
                         r2 = previousGusts.Load<float4>(o + 32u);
@@ -793,14 +799,7 @@ Shifts flutterOf(Shifts s, float green, float blue, float3 tangent, float3 bitan
 
 // ---- Who works out what.
 
-// Who shares with whom. A group of few things takes lanes of its first wave for their winds and hands them
-// on through memory of the group. Of that there must be little: it takes from the room for the outputs, and
-// then fewer groups are on the card at once, those without wind as well (with 32 things they take half as long
-// again). In a group of more things each wave works for those its own lanes stand for.
-// (NVIDIA's cards have waves of 32.)
-#ifndef FEW
-#define FEW 4u
-#endif
+// Who shares with whom: a group is one wave, whose lanes each take one wind of one thing. (NVIDIA's cards have waves of 32.)
 #ifdef LAST_FRAME
 static const uint JOBS = 4u;
 #else
@@ -808,9 +807,6 @@ static const uint JOBS = 2u;
 #endif
 static const uint PLACES = 32u / JOBS;  // How many things a wave can work for at a time.
 static const uint WINDY = 0x80000000u;
-groupshared float4 sharedWinds[FEW * JOBS];
-groupshared float2 sharedWeights[FEW * JOBS];
-groupshared uint3 sharedSeeds[FEW];
 
 struct Standing {
     Place now;
@@ -851,32 +847,7 @@ Found windFor(uint job, Standing it, Scene scene)
     return f;
 }
 
-// The winds of the thing at place `slot`, out of the memory of the group.
-Swayed windsOfGroup(uint slot)
-{
-    const uint k = slot * JOBS;
-    Swayed s;
-    s.seeds = sharedSeeds[slot];
-    s.now = sharedWinds[k];
-    s.tipNow = sharedWinds[k + TIP];
-    s.shownNow = sharedWeights[k].x;
-    s.fadeNow = sharedWeights[k + TIP].x;
-#ifdef FLUTTERS
-    s.stirNow = sharedWeights[k].y;
-#endif
-#ifdef LAST_FRAME
-    s.then = sharedWinds[k + THEN];
-    s.tipThen = sharedWinds[k + (TIP | THEN)];
-    s.shownThen = sharedWeights[k + THEN].x;
-    s.fadeThen = sharedWeights[k + (TIP | THEN)].x;
-#ifdef FLUTTERS
-    s.stirThen = sharedWeights[k + THEN].y;
-#endif
-#endif
-    return s;
-}
-
-// The same out of the wave, for a place of this round.
+// The winds of the thing at place `slot` of those the wave has worked for.
 Swayed windsAt(uint slot, Found f, uint3 seeds)
 {
     const uint k = slot * JOBS;

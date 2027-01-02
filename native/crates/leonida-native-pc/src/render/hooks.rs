@@ -135,12 +135,23 @@ pub(super) fn space() -> Option<&'static super::space::Space> {
     STATE.get().map(|s| s.r.space.as_ref())
 }
 
+/// What the card has open of the title's memory although it is gone, for the log: nothing where that is not opened by portions.
+pub(super) fn not_there() -> String {
+    let gone = space().map(|space| space.not_there()).unwrap_or_default();
+    if gone.is_empty() { String::new() } else { format!("; memory it has open is not there any more: {}", gone.join(", ")) }
+}
+
 pub(super) fn textures() -> Option<&'static super::textures::Textures> {
     STATE.get().map(|s| &*s.r.textures)
 }
 
 pub(super) fn pipelines_waiting() -> u64 {
     STATE.get().map_or(0, |s| s.r.programs.waiting())
+}
+
+/// How many of the engine's pipelines something was drawn or dispatched with.
+pub(super) fn pipelines_met() -> u64 {
+    STATE.get().map_or(0, |s| s.r.programs.met())
 }
 
 pub(super) fn pictures_given_up() -> u64 {
@@ -988,22 +999,22 @@ extern "system" fn created(object: usize, init: *const Init) -> u64 {
     let ours = STATE.get().and_then(|s| unsafe { constants_memory(s.base, object, init) }).map(|at| [0, 0, at]);
     let init = ours.as_ref().map_or(init, std::ptr::from_ref);
     let result = original!(O_CREATE, fn(usize, *const Init) -> u64, object, init);
-    if result & 0xff != 0 {
+    if result & 0xff != 0 && !hair_pieces::taken(object) && !ray_notes::taken(object) {
         // SAFETY: the buffer the engine has just made.
         listening("a buffer's creation", |s| unsafe { s.buffers.created(object) });
     }
     result
 }
 
-/// The engine's unlock takes the lock alone. Ours is told as well where it was called from, and what its caller has in rbx (`written.rs`).
+/// The engine's unlock takes the lock alone. Ours is told as well where it was called from, and what its caller has in rbx and rsi (`written.rs`).
 #[unsafe(naked)]
 extern "system" fn unlocked(lock: usize) -> u64 {
-    core::arch::naked_asm!("mov rdx, [rsp]", "mov r8, rbx", "jmp {to}", to = sym unlocked_from)
+    core::arch::naked_asm!("mov rdx, [rsp]", "mov r8, rbx", "mov r9, rsi", "jmp {to}", to = sym unlocked_from)
 }
 
-extern "system" fn unlocked_from(lock: usize, back: usize, rbx: usize) -> u64 {
+extern "system" fn unlocked_from(lock: usize, back: usize, rbx: usize, rsi: usize) -> u64 {
     // SAFETY: the engine's lock, still open; the title lies where it is.
-    listening("an unlock", |s| unsafe { s.buffers.unlocked(lock, written::bytes(s.base, back, rbx)) });
+    listening("an unlock", |s| unsafe { s.buffers.unlocked(lock, written::bytes(s.base, back, [rbx, rsi])) });
     original!(O_UNLOCK, fn(usize) -> u64, lock)
 }
 
@@ -1101,6 +1112,11 @@ extern "system" fn query_ends(ctx: usize, q: usize, i: u32) {
 
 /// The frame is over: the engine has it shown.
 extern "system" fn frame_ends() -> u64 {
+    crate::engine::round::ends_frame(the_frame_ends);
+    original!(O_FRAME_END, fn() -> u64,)
+}
+
+fn the_frame_ends() {
     super::busy::here(super::busy::Role::EndsFrames);
     listening("the frame's end", |s| {
         let ctx = s.frame_end.context();
@@ -1123,6 +1139,7 @@ extern "system" fn frame_ends() -> u64 {
         super::first_drawn::frame(s.r.ends.all());
         super::path_tracing::frame(&s.r);
         super::frames::ends(s.r.counts.draws.load(Relaxed));
+        super::ab::frame();
         super::many::OURS.frame(s.r.counts.dispatches.load(Relaxed));
         super::lead::ended();
         s.r.views.settle();
@@ -1150,7 +1167,6 @@ extern "system" fn frame_ends() -> u64 {
             super::slow::spent(super::slow::On::Report, began);
         }
     });
-    original!(O_FRAME_END, fn() -> u64,)
 }
 
 impl State {
@@ -1204,6 +1220,8 @@ impl State {
             19 => other(crate::engine::order::line()),
             20 => other(crate::engine::bones::line()),
             21 => {
+                other(super::taken_in::line());
+                other(Some(crate::system::stays::line()));
                 other(crate::engine::object_room::line());
                 other(crate::engine::list_room::line());
             }
@@ -1254,6 +1272,12 @@ macro_rules! table {
     (@) => { None };
 }
 
+#[path = "hair_pieces.rs"]
+mod hair_pieces;
+#[cfg(test)]
+pub(in crate::render) use hair_pieces::places as hair_places;
+#[path = "ray_notes.rs"]
+mod ray_notes;
 #[path = "hooks_rays.rs"]
 pub(super) mod rays;
 
@@ -1446,6 +1470,7 @@ pub(super) unsafe fn install(base: usize, r: Arc<Renderer>, lists: Arc<Submissio
         on256::install(base)?;
         super::rings::install(base);
         super::rows_asked::install(base);
+        hair_pieces::install(base);
     }
     tracing::info!("PC renderer: {} functions of the engine's are replaced or watched", table.len());
     Ok(())

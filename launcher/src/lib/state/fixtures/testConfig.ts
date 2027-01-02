@@ -22,6 +22,7 @@ export const TEST_LAUNCH: LaunchOptions = {
   advanced: '',
   linuxRunner: 'auto',
   useGamemode: false,
+  withoutMods: false,
 }
 
 /** A configuration with every path set. */

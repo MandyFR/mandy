@@ -279,7 +279,7 @@ impl Target {
             Target::DepthOfField | Target::HeatHaze | Target::MemoryWarning => Some("on"),
             Target::PerfAlerts | Target::SharpAtSpeed | Target::QuietBehind => Some("off"),
             Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
-            Target::TextureSharpness => Some("soft"),
+            Target::TextureSharpness => Some("full"),
             Target::Anisotropic16 => Some("on"),
             Target::Trainer => Some("off"),
             Target::UltimateEdition => Some("off"),
@@ -702,6 +702,10 @@ const fn field(at: usize, kind: Kind) -> Target {
 /// start and at a frame reset, which none of them asks for. Tinted see-through shadows turned on in play had it read through
 /// nothing (`0xc0000005` at +0x7B5799), and long and particle shadows turned on one after the other did too.
 const MADE_AT_THE_START: &str = "the game makes the texture these shadows are drawn with only while it starts";
+
+/// Why the rays of distant lights wait too: turned on in play, the game went on without their pass (seen in the Native engine, six
+/// seconds later); in a game that began with them on it runs once a frame.
+const NOT_BEGUN_IN_PLAY: &str = "turned on in play, the game did not begin to trace them";
 
 const fn untested(
     key: &'static str,
@@ -1641,7 +1645,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "texture_sharpness",
         page: Page::Picture,
         label: "Texture sharpness",
-        about: "How fine the game's textures are drawn while DLSS or FSR scales the picture up. Soft, the default: as fine as the output calls for. Full: one level finer still, as the game asks its own upscaler, which can make lit roads sparkle at night. Off: as fine as the smaller picture.",
+        about: "How fine the game's textures are drawn while DLSS or FSR scales the picture up. Full, the default: as the game asks its own upscaler, which can make lit roads sparkle at night. Soft: one level less, as fine as the output calls for. Off: as fine as the smaller picture.",
         target: Target::TextureSharpness,
         choices: TEXTURE_SHARPNESS,
         when: When::Now,
@@ -1917,7 +1921,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
     untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Now),
     untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Now),
-    untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
+    untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Start(NOT_BEGUN_IN_PLAY)),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
     untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
     untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, When::Start(MADE_AT_THE_START)),

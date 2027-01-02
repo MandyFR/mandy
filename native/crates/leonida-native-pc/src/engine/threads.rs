@@ -1,5 +1,7 @@
-//! More recording threads than the title's build has: eight, or what
-//! `LEONIDA_NATIVE_SUBRENDER_WORKERS` asks (6 to 8; 5 leaves the title as it is).
+//! More recording threads than the title's build has: six to eight by the
+//! processor ([`default_workers`]), or what `LEONIDA_NATIVE_SUBRENDER_WORKERS`
+//! asks (6 to 8; 5 leaves the title as it is, its compute queue with it;
+//! `auto` goes by the cores, [`by_cores`]).
 //!
 //! The title records its parallel render phases on five threads, a count
 //! compiled into it: its per-thread data are static arrays of five (by the
@@ -363,14 +365,30 @@ mod tests {
         assert_eq!(default_workers(8, 32), Some(8));
         assert_eq!(default_workers(5, 16), None);
 
+        let no = || -> Option<usize> { panic!("nobody asked for the cores") };
         // Explicit LEONIDA_NATIVE_SUBRENDER_WORKERS always overrides the default scaling.
-        assert_eq!(resolve_workers(Some("8"), 8, 12), Some(8));
-        assert_eq!(resolve_workers(Some("7"), 8, 12), Some(7));
-        assert_eq!(resolve_workers(Some("5"), 8, 16), None);
-        assert_eq!(resolve_workers(Some("4"), 8, 16), None);
-        assert_eq!(resolve_workers(Some("12"), 8, 12), Some(8));
-        assert_eq!(resolve_workers(Some("bad"), 8, 12), Some(6));
-        assert_eq!(resolve_workers(None, 8, 12), Some(6));
+        assert_eq!(resolve_workers(Some("8"), 8, 12, no), Some(8));
+        assert_eq!(resolve_workers(Some("7"), 8, 12, no), Some(7));
+        assert_eq!(resolve_workers(Some("5"), 8, 16, no), None);
+        assert_eq!(resolve_workers(Some("4"), 8, 16, no), None);
+        assert_eq!(resolve_workers(Some("12"), 8, 12, no), Some(8));
+        assert_eq!(resolve_workers(Some("bad"), 8, 12, no), Some(6));
+        assert_eq!(resolve_workers(None, 8, 12, no), Some(6));
+    }
+
+    #[test]
+    fn by_the_cores_there_are_two_fewer_and_five_are_the_titles_own() {
+        for (cores, threads) in [(4, None), (6, None), (7, None), (8, Some(6)), (9, Some(7)), (10, Some(8)), (16, Some(8))] {
+            assert_eq!(by_cores(8, cores, 2 * cores, true), threads, "{cores} cores");
+        }
+        // Without the compute queue the card needs all of them.
+        for (cores, threads) in [(6, None), (7, None), (8, Some(8)), (10, Some(8))] {
+            assert_eq!(by_cores(8, cores, 2 * cores, false), threads, "{cores} cores");
+        }
+        let auto = |cores| resolve_workers(Some(" Auto "), 8, 22, || cores);
+        assert_eq!(auto(Some(6)), None, "a laptop with six fast cores and sixteen in all");
+        assert_eq!(auto(None), Some(8), "by the processors, where nothing is known of the cores");
+        assert_eq!(resolve_workers(Some("auto"), 5, 16, || Some(16)), None, "a build without room for more");
     }
 }
 
@@ -696,7 +714,7 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
     super::phases::run_begins();
-    let result = original(list, b, c, d);
+    let result = super::longest::phases(|| original(list, b, c, d));
     super::phases::run_ends();
     // (No recording thread is left waiting to be woken: `order.rs`.)
     crate::classic::wakes::run_ended();
@@ -898,11 +916,32 @@ fn default_workers(most: usize, logical_frame_threads: usize) -> Option<usize> {
     Some((logical_frame_threads / 2).clamp(BUILT + 1, most))
 }
 
-/// Parses `LEONIDA_NATIVE_SUBRENDER_WORKERS` if set, otherwise returns [`default_workers`].
-fn resolve_workers(asked: Option<&str>, most: usize, logical_frame_threads: usize) -> Option<usize> {
+/// `LEONIDA_NATIVE_SUBRENDER_WORKERS=auto`: two fewer than the `cores` a frame has, Intel's small ones not counted: the title's own five on up to
+/// seven, six on eight, eight from ten on. Each thread has a core then, and two are left for the title's update and its render thread, which an
+/// added thread costs time even while it records nothing. With five the title stays as it is: also its compute queue is on.
+///
+/// Six and seven are for a compute queue that stays on with them (`compute`, [`super::async_kept`]). Without it the card waits for what fewer
+/// threads record: others had a seventh fewer frames with fewer than eight on eight cores with two threads each. So there it is as many as with
+/// nothing said ([`default_workers`]).
+fn by_cores(most: usize, cores: usize, logical: usize, compute: bool) -> Option<usize> {
+    let threads = Some(cores.saturating_sub(2).min(most)).filter(|&n| n > BUILT)?;
+    if compute { Some(threads) } else { default_workers(most, logical) }
+}
+
+/// Parses `LEONIDA_NATIVE_SUBRENDER_WORKERS` if set, otherwise returns [`default_workers`]. `cores` says how many a frame has, if that is known.
+fn resolve_workers(asked: Option<&str>, most: usize, logical_frame_threads: usize, cores: impl FnOnce() -> Option<usize>) -> Option<usize> {
     let Some(text) = asked else {
         return default_workers(most, logical_frame_threads);
     };
+    if text.trim().eq_ignore_ascii_case("auto") {
+        let Some(cores) = cores() else {
+            tracing::warn!("recording threads: Windows does not say which cores there are; LEONIDA_NATIVE_SUBRENDER_WORKERS=auto goes by {logical_frame_threads} processors");
+            return default_workers(most, logical_frame_threads);
+        };
+        let threads = by_cores(most, cores, logical_frame_threads, super::async_kept::wanted());
+        tracing::info!("recording threads: {} for {cores} cores (LEONIDA_NATIVE_SUBRENDER_WORKERS=auto)", threads.unwrap_or(BUILT));
+        return threads;
+    }
     match text.trim().parse::<usize>() {
         Ok(n) if n <= BUILT => {
             if n < BUILT {
@@ -929,7 +968,7 @@ fn resolve_workers(asked: Option<&str>, most: usize, logical_frame_threads: usiz
 /// effective title/frame processor pool.
 fn asked(most: usize) -> Option<usize> {
     let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
-    resolve_workers(std::env::var("LEONIDA_NATIVE_SUBRENDER_WORKERS").ok().as_deref(), most, logical)
+    resolve_workers(std::env::var("LEONIDA_NATIVE_SUBRENDER_WORKERS").ok().as_deref(), most, logical, crate::system::cores::frames)
 }
 
 /// How many recording threads the title has: its own five, or what it was given.

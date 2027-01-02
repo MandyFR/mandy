@@ -76,6 +76,7 @@ pub(super) fn work(lists: &Arc<Submission>) {
         std::thread::sleep(LOOKS);
         let passed = std::mem::replace(&mut last, Instant::now()).elapsed();
         let far = lists.far();
+        lists.look_at_mappings();
         match standing.look(passed, far) {
             Some(Says::Stands(stood)) => {
                 let (stood, far) = (stood.as_secs_f64(), signals(far));

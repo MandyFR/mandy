@@ -42,13 +42,19 @@ pub fn begin() -> usize {
     system::gone(1)
 }
 
+/// From now on a thread gives back what our own allocator has free, by `back`; the library whose allocator it is calls this once the rest is set up. Whether
+/// there is one: then nothing is to go back by itself.
+pub fn gives_back_aside(back: fn()) -> bool {
+    system::stays::own(Some(back))
+}
+
 /// Says it in a window if nobody can read the log.
 fn tell(why: &str) {
     let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
     // SAFETY: plain calls, with texts that have an end.
     unsafe {
         if GetStdHandle(STD_ERROR_HANDLE).is_null() {
-            let (text, name) = (wide(&format!("The game cannot start: {why}.")), wide("Grand Theft Auto VI"));
+            let (text, name) = (wide(&format!("The game cannot start: {why}.")), wide("Mandy"));
             MessageBoxW(std::ptr::null_mut(), text.as_ptr(), name.as_ptr(), MB_OK | MB_ICONERROR);
         }
     }
@@ -205,6 +211,9 @@ fn set_up() -> Result<Option<usize>, String> {
     crashes(&at, base);
     let game = game(&at)?;
     session::begins(&game, &at.data);
+    if let Some(mod_file) = leonida_native_usual::mods::with_its_own_controls() {
+        leonida_native_input::controls_come_with(&mod_file);
+    }
     let host = leonida_native_input::Host { image: image.clone(), frame: render::frames::now, world_drawn: render::frames::world_drawn, held_out: panels::takes_all, settings_open: panels::menu_is_open, first_look: |_, _| leonida_native_input::Look::Games, ask: panels::asked, tell: panels::brief, controls_ready: || false, hold: |_| {} };
     // SAFETY: the program of this build, by the hash of the file it was made from; nothing of it has run, and this is its first thread.
     unsafe {
@@ -240,16 +249,19 @@ fn set_up() -> Result<Option<usize>, String> {
         let weather = if engine::own_weather() { leonida_native_usual::Weather::Theirs } else { leonida_native_usual::Weather::Ours };
         rows::begun();
         leonida_native_usual::install(base, leonida_native_usual::Host { end: system::end, updates: render::reflex::sees_updates(), weather, rays: render::light::rays(), without_rays: settings::without_rays, screen_peak: render::hdr::peak, peak_is_chosen: settings::peak_is_chosen });
+        engine::finish(base);
     }
     let libraries = system::libraries();
     let programs: Vec<_> = std::iter::once((title::PROGRAM, &image)).chain(libraries.iter().map(|(name, library)| (&**name, library))).collect();
     // (Only with `LEONIDA_NATIVE_CENSUS`.)
     system::census::install(&programs)?;
     // SAFETY: as above; all of ours is in place.
-    unsafe { leonida_native_usual::mods::begin(base, image.info().size_of_image, image.info().entry_rva) };
+    unsafe { leonida_native_usual::mods::begin(base, image.info().size_of_image, image.info().entry_rva, render::all_rest) };
     // (Once it is known which mods there are: what one of them may replace does not come from there.)
     render::start_gdeflate(&at.cache.cache_dir, &at.game);
     if let Some(benchmark) = &benchmark {
+        // (It stops all other threads to change the game's code.)
+        let _rest = render::all_rest();
         // SAFETY: as above.
         unsafe { benchmark.title_mapped(base, image.info().size_of_image as usize, &at.game.join(title::PROGRAM)) }?;
     }

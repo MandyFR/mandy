@@ -60,6 +60,9 @@ extern "system" fn memory(bytes: u64, of_heap: u8) -> u64 {
             0
         });
     }
+    if let Some(at) = rays.instead_of_piece(bytes) {
+        return at;
+    }
     let at = original!(O_MEMORY, fn(u64, u8) -> u64, bytes, of_heap);
     if at == 0 || rays.piece(at, bytes) {
         return at;
@@ -183,7 +186,7 @@ impl State {
             if record == 0 {
                 self.r.why("a structure of a file without its geometry");
             }
-            let at = if record == 0 || !rays.on() { None } else { rays.take_for(rays.sizes_of(record + 0x28)[0], Some(file)) };
+            let at = if record == 0 || !rays.on() { None } else { rays.take_of_file(record + 0x28, file) };
             put(entry + 0x20, at.unwrap_or(0));
             if at.is_none() {
                 put(entry + 0x18, 0u64);
@@ -295,6 +298,7 @@ pub(super) fn hooks() -> Vec<Hook> {
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     // SAFETY: the caller's: the image's table of imports, and a call in its code.
     unsafe {
+        crate::engine::ray_rows::install(base, instance_flags);
         let was: [u8; 8] = get(base + place::SIZES);
         leonida_native_loader::patch(base + place::SIZES, &was, &(sizes as *const () as usize).to_le_bytes()).map_err(|e| format!("the import of a structure's sizes: {e}"))?;
         leonida_native_loader::call_site(base + place::INSISTED, &place::INSISTED_CALL, insisted as *const () as usize)

@@ -56,10 +56,7 @@ const ALWAYS: u32 = 0xbf82_0053;
 
 /// Runs `f` with `strips` left out of what it translates.
 pub fn with_postfx_strips<R>(strips: Strips, f: impl FnOnce() -> R) -> R {
-    let before = STRIPS.replace(strips);
-    let out = f();
-    STRIPS.set(before);
-    out
+    crate::switched::with(&STRIPS, strips, f)
 }
 
 /// The effects the switches ask to leave out (`LEONIDA_NATIVE_NO_VIGNETTE`,
@@ -759,6 +756,11 @@ pub fn postfx_strips_for(container: &[u8], asked: Strips) -> Strips {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_left_out_is_as_before_behind_a_panic() {
+        crate::switched::assert_comes_back("strips", &super::STRIPS, |f| super::with_postfx_strips(super::Strips { vignette: true, ..super::Strips::default() }, f));
+    }
 
     // Hand-written programs of the shapes looked for.
     const ENDPGM: u32 = 0xbf81_0000;

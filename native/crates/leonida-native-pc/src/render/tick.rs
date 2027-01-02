@@ -75,7 +75,7 @@ static ENDED: Mutex<Option<At>> = Mutex::new(None);
 static LAST: Mutex<[Option<(Instant, u64, u64)>; 8]> = Mutex::new([None; 8]);
 
 /// The slow cores of a processor that has two kinds, by their numbers in Windows' first group; none if all are of one kind.
-pub(super) fn slow_cores() -> u64 {
+pub(crate) fn slow_cores() -> u64 {
     static CORES: OnceLock<u64> = OnceLock::new();
     *CORES.get_or_init(|| slow(&cores()))
 }
@@ -88,13 +88,27 @@ pub(crate) fn has_room() -> bool {
     leonida_core::processors().is_some_and(|n| n.get() >= LOGICAL) && (sets.is_empty() || room(&sets))
 }
 
+/// Whether it has room for the one that makes the driver's part of the lighting ([`super::noted`]), which a frame gains more from: also eight cores of the
+/// fastest kind with a thread each.
+pub(super) fn has_room_to_note() -> bool {
+    has_room() || leonida_core::processors().is_some_and(|n| n.get() >= CORES_ALONE) && cores_alone(&sets())
+}
+
 const LOGICAL: usize = 12;
 const FAST_CORES: usize = 6;
+const CORES_ALONE: usize = 8;
+
+fn fast_cores(sets: &[(u8, u8, u8)]) -> usize {
+    let fastest = sets.iter().map(|c| c.1).max().unwrap_or(0);
+    sets.iter().filter(|c| c.1 == fastest).map(|c| c.2).collect::<std::collections::BTreeSet<u8>>().len()
+}
+
+fn cores_alone(sets: &[(u8, u8, u8)]) -> bool {
+    fast_cores(sets) >= CORES_ALONE
+}
 
 fn room(sets: &[(u8, u8, u8)]) -> bool {
-    let fastest = sets.iter().map(|c| c.1).max().unwrap_or(0);
-    let fast: std::collections::BTreeSet<u8> = sets.iter().filter(|c| c.1 == fastest).map(|c| c.2).collect();
-    sets.len() >= LOGICAL && fast.len() >= FAST_CORES
+    sets.len() >= LOGICAL && fast_cores(sets) >= FAST_CORES
 }
 
 /// Number and class of each (the higher the faster).
@@ -228,6 +242,15 @@ mod tests {
         };
         assert!(room(&made(12, 0)) && room(&made(12, 10)) && room(&made(16, 0)));
         assert!(!room(&made(8, 0)) && !room(&made(8, 8)) && !room(&made(10, 4)) && !room(&[]));
+    }
+
+    #[test]
+    fn eight_fast_cores_of_a_thread_each_have_room_for_the_lightings_notes() {
+        let alone = |fast: u8, slow: u8| -> Vec<(u8, u8, u8)> { (0..fast).map(|n| (n, 1, n)).chain((0..slow).map(|n| (fast + n, 0, fast + n))).collect() };
+        assert!(cores_alone(&alone(8, 0)) && cores_alone(&alone(8, 4)) && !room(&alone(8, 0)));
+        // Six of them, four with two threads each, and eight of which only some are fast.
+        let four: Vec<_> = (0..8).map(|n| (n, 1, n / 2 * 2)).collect();
+        assert!(!cores_alone(&alone(6, 0)) && !cores_alone(&alone(6, 2)) && !cores_alone(&four) && !cores_alone(&[]));
     }
 
     #[test]

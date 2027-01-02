@@ -1247,6 +1247,14 @@ pub(crate) fn stream_budget_elastic(fifths: bool) -> bool {
     said_or("LEONIDA_STREAM_BUDGET_ELASTIC", "elastic streamed pool budget on a small card", || !fifths)
 }
 
+/// Whether the elastic budget rises past the card's target while the title waits
+/// for loads that never get room (`LEONIDA_STREAM_BUDGET_WAITS`, `crate::pager`
+/// `waits_next`; on by default, `0` turns it off).
+pub(crate) fn stream_budget_waits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_STREAM_BUDGET_WAITS", "room for loads the title waits for past the card's target")
+}
+
 /// Whether ray-tracing builds and structure copies that title calls record one
 /// after another, of one level and on different memory, run beside each other
 /// on the card (`LEONIDA_RT_PARALLEL_BLAS`; on by default, `0` turns it off):
@@ -2166,10 +2174,8 @@ mod tests {
     /// environment, as above).
     #[test]
     fn the_switches_left_out_of_the_measured_settings_are_off() {
-        let flags: [(&str, fn() -> bool); 6] = [
+        let flags: [(&str, fn() -> bool); 5] = [
             ("LEONIDA_OPT_FENCE_WAIT", super::opt_fence_wait),
-            // (Whole: it is softened by default.)
-            ("LEONIDA_SECONDARY_MIP_BIAS", || crate::sampler::upscaler_bias() == crate::sampler::UpscalerBias::Title),
             ("LEONIDA_COPY_SLAB_REUSE", super::copy_slab_reuse),
             ("LEONIDA_COPY_BATCH_BARRIERS", super::copy_batch_barriers),
             ("LEONIDA_COPY_EARLY", super::copy_early),

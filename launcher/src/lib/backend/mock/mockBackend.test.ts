@@ -186,6 +186,7 @@ describe('mock backend', () => {
         'report-many',
         'report-offline',
         'my-reports',
+        'reports-blocked',
         // The native engine.
         'native-left-out',
         'native-gone',

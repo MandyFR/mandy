@@ -179,6 +179,35 @@ pub(crate) fn stands_in(path: &Path) -> bool {
     has_ext(path, "dll") && NAMES.contains(&file_stem(path).to_ascii_lowercase().as_str())
 }
 
+/// The player's order, in a mods folder: one file name to a line, `#` before what is not one. The launcher's Mods page writes it.
+const ORDER: &str = "mods-order.txt";
+/// A longer one is no list of files.
+const ORDER_MOST: u64 = 64 * 1024;
+
+/// The file names `dir`'s list has, in small letters; none without a list.
+pub(crate) fn order_of(dir: &Path) -> Vec<String> {
+    let path = dir.join(ORDER);
+    let short = std::fs::metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() <= ORDER_MOST);
+    let text = short.then(|| std::fs::read(&path).ok()).flatten().unwrap_or_default();
+    let text = String::from_utf8_lossy(&text);
+    let names = text.trim_start_matches('\u{feff}').lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#'));
+    names.map(str::to_ascii_lowercase).collect()
+}
+
+/// Puts the files of a mods folder in the order they are loaded in: by name, or, where the player made a list (`order`), those others look for
+/// by name ([`stands_in`]), then the listed ones as they are listed, then the rest by name.
+fn in_order(files: &mut [PathBuf], order: &[String]) {
+    files.sort();
+    if order.is_empty() {
+        return;
+    }
+    let listed = |path: &Path| {
+        let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+        order.iter().position(|listed| *listed == name)
+    };
+    files.sort_by_key(|path| if stands_in(path) { (0, 0) } else { listed(path).map_or((2, 0), |place| (1, place)) });
+}
+
 /// What happened to one mod file in [`load_folders`].
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ModEvent {
@@ -201,15 +230,16 @@ pub(crate) fn file_stem(path: &Path) -> String {
     path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-/// Loads the mods of `folders` (each one's `.dll` and `.asi` files, the
-/// folders in search order) with `load`, by file name within a folder, a file
+/// Loads the mods of `folders` (each one's `.dll` and `.asi` files with the
+/// player's list for it, the folders in search order) with `load`, within a
+/// folder by file name or as the player listed them ([`in_order`]), a file
 /// name already seen in an earlier folder skipped, and tells `event` what
 /// happened to each. In a folder with a plugin host leonida loads (one that is
 /// not a duplicate of a host in an earlier folder), the `.asi` files wait for
 /// the host's result: left to the host once it has loaded, else loaded by
 /// leonida after it, as without a host.
 pub(crate) fn load_folders(
-    folders: Vec<Vec<PathBuf>>,
+    folders: Vec<(Vec<PathBuf>, Vec<String>)>,
     mut load: impl FnMut(&Path) -> Result<(), u32>,
     mut event: impl FnMut(ModEvent),
 ) {
@@ -227,8 +257,8 @@ pub(crate) fn load_folders(
             }
         }
     };
-    for mut files in folders {
-        files.sort();
+    for (mut files, order) in folders {
+        in_order(&mut files, &order);
         let host = files
             .iter()
             .find(|p| lower(p).is_some_and(|n| ASI_HOSTS.contains(&n.as_str()) && !seen.contains(&n)))
@@ -261,15 +291,16 @@ pub(crate) fn load_folders(
 
 /// Loads those of the `.dll` and `.asi` files of `dirs` that `now` says ([`load_folders`]).
 pub(crate) fn load_dirs(dirs: &[PathBuf], now: impl Fn(&Path) -> bool) {
-    let folders: Vec<Vec<PathBuf>> = dirs
+    let folders: Vec<(Vec<PathBuf>, Vec<String>)> = dirs
         .iter()
-        .filter_map(|dir| std::fs::read_dir(dir).ok())
-        .map(|entries| {
-            entries
+        .filter_map(|dir| Some((dir, std::fs::read_dir(dir).ok()?)))
+        .map(|(dir, entries)| {
+            let files = entries
                 .flatten()
                 .map(|e| e.path())
                 .filter(|p| p.is_file() && (has_ext(p, "dll") || has_ext(p, "asi")) && now(p))
-                .collect()
+                .collect();
+            (files, order_of(dir))
         })
         .collect();
 

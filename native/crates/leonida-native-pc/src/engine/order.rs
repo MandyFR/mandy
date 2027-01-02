@@ -27,6 +27,11 @@
 //!
 //! `LEONIDA_NATIVE_JOB_RULES=0` has none of these five, and learns when a job can begin ([`ready_at`]).
 //!
+//! `LEONIDA_NATIVE_JOB_FILL=1` (off: nobody has measured it in play): a thread that would stand in the oldest job, because what that waits for is not there,
+//! takes the first one behind it that can begin, however short ([`past`]). It counts as one that went ahead, so the other half of the threads still keeps
+//! the order, and one of them stands there as before. The later ones run beside a job that waits either way; here a thread more is at work meanwhile.
+//! (origin: NOTICE.md)
+//!
 //! The engine wakes its recording threads with the first job it queues, and they find only what is queued by then. With `LEONIDA_NATIVE_PHASES_WAKE_LATE`
 //! (on, `0`: as the engine has it) they are woken when all of them are: the usual engine's `wakes.rs`, as it stands there ([`crate::classic`]).
 //!
@@ -40,7 +45,7 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use leonida_game::subrender::PhaseQueue;
 use leonida_native_game::hooks::{Hooks, PhaseRing};
@@ -146,6 +151,8 @@ impl Tally {
 
 struct State {
     ring: &'static PhaseRing,
+    /// Where a phase's record has its number.
+    phase_id: usize,
     names: &'static [(u32, &'static str)],
     /// The engine's function that locks the ring, and its count of recording threads.
     lock: usize,
@@ -163,6 +170,8 @@ struct State {
     ahead: AtomicU32,
     /// The usual engine's rules, if they count, and what they need.
     rules: Option<Rules>,
+    /// See [`fills`].
+    fills: bool,
     /// How many jobs that build structures for rays are being recorded; the frames so far; the longest kind of all until it is taken ([`NO_KIND`]).
     building: AtomicU32,
     frame: AtomicU32,
@@ -285,6 +294,16 @@ fn choice(waits: &[Waits], threads: u32) -> usize {
     chosen.0
 }
 
+/// The first job that can begin where the oldest cannot; the oldest if it can, or if none can.
+fn past(waits: &[Waits]) -> usize {
+    waits.iter().position(|w| w.ready).unwrap_or(0)
+}
+
+/// Whether nobody is to stand in a job that waits while there is another ([`past`]).
+fn fills() -> bool {
+    std::env::var("LEONIDA_NATIVE_JOB_FILL").is_ok_and(|v| ["1", "on", "true", "yes"].contains(&v.trim().to_ascii_lowercase().as_str()))
+}
+
 /// From when on a job can begin, after one that was thought to at `before` was taken at `taken` and began at `began`. If its thread stood in between it could
 /// not sooner. One that began at once may have been ready for longer: a little earlier is tried the next time.
 fn ready_at(before: u32, taken: u32, began: u32) -> u32 {
@@ -341,8 +360,7 @@ pub(crate) fn above_the_rest() -> THREAD_PRIORITY {
 
 /// Whether who records a short job is raised too.
 fn short_too() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::render::stays_on("LEONIDA_NATIVE_JOB_SHORT_RAISED"))
+    crate::render::ab::ab_on!("LEONIDA_NATIVE_JOB_SHORT_RAISED")
 }
 
 /// The calling thread is raised from now on: above the engine's workers for a `long` job, for a short one to the rank they ask for. What it was before, if it
@@ -361,6 +379,7 @@ impl State {
     fn new(ring: &'static PhaseRing, names: &'static [(u32, &'static str)], lock: usize, threads: usize, on: bool, rules: Option<Rules>) -> State {
         State {
             ring,
+            phase_id: 0,
             names,
             lock,
             threads,
@@ -381,6 +400,7 @@ impl State {
             last: AtomicU32::new(0),
             ahead: AtomicU32::new(0),
             rules,
+            fills: fills(),
             building: AtomicU32::new(0),
             frame: AtomicU32::new(0),
             awaited: AtomicU32::new(NO_KIND),
@@ -501,6 +521,10 @@ impl State {
                     self.count(What::Far, far);
                 }
                 chosen = choice(&waits[..n], threads);
+                // (Whether the oldest can begin is only known by the rules; with half of the threads ahead the others stand in it.)
+                if chosen == 0 && self.fills && self.rules.is_some() && may == May::Any {
+                    chosen = past(&waits[..n]);
+                }
                 if chosen > 0 && self.rules.as_ref().is_some_and(Rules::few_pages) {
                     self.count(What::FewPages, 1);
                     chosen = 0;
@@ -512,6 +536,7 @@ impl State {
                 self.count(if may == May::Longest { What::OwnPlace } else { What::Ahead }, 1);
             }
             super::phases::takes(job(0));
+            super::round::takes(job(0));
             let kind = kind(job(0));
             super::async_kept::taken(kind as u32, chosen > 0);
             let its = self.kinds.get(kind)?;
@@ -525,6 +550,34 @@ impl State {
         }
     }
 
+    /// `job` was queued, as the frame's `index`th.
+    ///
+    /// # Safety
+    /// A job the engine has filled in.
+    unsafe fn queued(&self, job: usize, index: u32) {
+        if index == 0 {
+            self.begins();
+        }
+        self.jobs.fetch_add(1, Relaxed);
+        // SAFETY: by contract.
+        let kind = || unsafe { ((job + self.ring.task_id) as *const u32).read() };
+        if super::round::on() {
+            super::round::queues(job, kind(), index);
+        }
+        if super::phases::on() {
+            super::phases::queues(job, kind(), index);
+        }
+    }
+
+    /// A phase that was in no ring is run by `f`.
+    ///
+    /// # Safety
+    /// `phase` is one of the engine's records of them.
+    unsafe fn runs<T>(&self, phase: usize, f: impl FnOnce() -> T) -> T {
+        // SAFETY: by contract: its number is in it.
+        super::round::own(unsafe { ((phase + self.phase_id) as *const u32).read() }, f)
+    }
+
     /// The job a thread took is recorded now, by `f`.
     fn record<T>(&self, took: Took, f: impl FnOnce() -> T) -> T {
         let kind = &self.kinds[took.kind];
@@ -536,7 +589,7 @@ impl State {
         let noted = crate::render::noted::job(took.kind);
         BUILDS.set(false);
         RECORDS.set(Some((took.kind, RECORDS.get().map_or(1, |(_, n)| n.wrapping_add(1)))));
-        let answer = super::phases::records(f);
+        let answer = super::longest::records(took.kind, Duration::from_micros(began.into()), || super::round::records(|| super::phases::records(f)));
         if let Some(own) = own {
             // SAFETY: the calling thread's own.
             let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(own)) };
@@ -617,13 +670,9 @@ extern "system" fn made(job: usize, record: usize, number: u32, index: u32, coun
     if let Some(s) = STATE.get() {
         if index == 0 {
             super::object_room::look();
-            s.begins();
         }
-        s.jobs.fetch_add(1, Relaxed);
-        if super::phases::on() {
-            // SAFETY: the job the engine has just filled in.
-            super::phases::queues(job, unsafe { ((job + s.ring.task_id) as *const u32).read() }, index);
-        }
+        // SAFETY: the job the engine has just filled in.
+        unsafe { s.queued(job, index) };
     }
 }
 
@@ -644,6 +693,8 @@ extern "system" fn record(what: usize) -> u64 {
     // (The render thread has some of its own, which never were in the ring.)
     match (STATE.get(), TOOK.take()) {
         (Some(s), Some(took)) => s.record(took, engines),
+        // SAFETY: the phase's record.
+        (Some(s), None) => unsafe { s.runs(what, engines) },
         _ => engines(),
     }
 }
@@ -668,8 +719,9 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
     let queue = &usual.phase_queue;
     let rules = (on && super::enabled("LEONIDA_NATIVE_JOB_RULES")).then(|| Rules::of(queue, base));
     let ruled = rules.is_some();
-    let _ = STATE.set(State::new(ring, phases.names, lock, base + ring.threads, on, rules));
-    super::phases::begin(base + queue.tasks, queue.task_size);
+    let _ = STATE.set(State { phase_id: phases.id, ..State::new(ring, phases.names, lock, base + ring.threads, on, rules) });
+    super::phases::begin(base + queue.tasks, queue.task_size, ring.task_id);
+    super::round::begin(base, queue);
     // SAFETY (all of it): by contract; ours take and give what the engine's do.
     unsafe {
         super::before(base, &phases.invoke, record as *const () as usize, &RECORD, WHAT)?;
@@ -679,16 +731,20 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
     }
     // (Both want the call by which the render thread waits for a job: the first goes on through the second's.)
     let late = crate::classic::wakes::install(usual, base);
-    if !late && super::phases::on() {
+    if !late && (super::phases::on() || super::longest::on() || super::round::on()) {
         let wait = &queue.wakes.wait;
         // SAFETY: as above.
-        unsafe { leonida_native_loader::call_site(base + wait.rva, &wait.bytes(), super::phases::waits_through(base + wait.target)) }
-            .map_err(|e| format!("the engine: {WHAT} at +{:#x}: {e}", wait.rva))?;
+        let placed = unsafe { leonida_native_loader::call_site(base + wait.rva, &wait.bytes(), super::phases::waits_through(base + wait.target)) };
+        // (Only words in the log hang on it.)
+        if let Err(e) = placed {
+            tracing::warn!("the engine: {WHAT} at +{:#x}: {e}; nobody says for which job the render thread slept", wait.rva);
+        }
     }
     tracing::info!(
-        "the engine: {}{}; its recording threads are woken {}",
+        "the engine: {}{}{}; its recording threads are woken {}",
         if on { "the longest recording jobs go first" } else { "its recording jobs keep their order" },
         if ruled { ", by the usual engine's rules" } else { "" },
+        if ruled && fills() { ", and a thread goes past one that waits (LEONIDA_NATIVE_JOB_FILL)" } else { "" },
         if late { "when all are queued" } else { "with the first" }
     );
     Ok(())
@@ -990,6 +1046,78 @@ mod tests {
         // The oldest is taken whether it can begin or not: its thread waits for that, as the engine has it.
         ring.semaphores[0].store(0, Relaxed);
         assert_eq!([ring.take().0, ring.take().0], [Some(90), Some(90)]);
+    }
+
+    /// The oldest two wait for something: who comes goes past them, until half of the threads are ahead.
+    #[test]
+    fn nobody_stands_in_a_job_that_waits_while_another_can_begin() {
+        let taken = |fills: bool, pages: u32| {
+            let mut ring = Ring::with(100, true, true);
+            ring.state.fills = fills;
+            ring.pages[0].store(pages, Relaxed);
+            ring.takes(&[(90, 10), (91, 20), (92, 30)]);
+            ring.semaphores[..2].iter().for_each(|waits| waits.store(0, Relaxed));
+            ring.queue(&[Some(90), Some(90), Some(91), Some(92), Some(91), Some(92), Some(91), None]);
+            (0..7).map(|_| ring.take().1.unwrap()).map(|took| (took.kind, took.ahead)).collect::<Vec<_>>()
+        };
+        let (past, kept) = (|kind: usize| (kind, true), |kind: usize| (kind, false));
+        assert_eq!(taken(true, 40), [past(91), past(92), past(91), past(92), kept(90), kept(90), kept(91)]);
+        let order = [90, 90, 91, 92, 91, 92, 91].map(kept);
+        assert_eq!(taken(false, 40), order);
+        assert_eq!(taken(true, 7), order, "with few pages for commands none goes ahead");
+        // Where the oldest can begin, or none can, nothing moves.
+        assert_eq!([&ready(&[10, 20])[..], &[Waits::default(); 3], &[]].map(super::past), [0; 3]);
+    }
+
+    /// Two jobs that were queued, for the tests of the places a long frame's line hears of them at.
+    fn two_jobs() -> Ring {
+        use super::super::round;
+        let q = queue_of_the_build();
+        let mut ring = Ring::with(100, true, true);
+        ring.state.phase_id = 0x1C;
+        round::tests::begins_here(ring.jobs.as_ptr() as usize, q.task_size, q.phase_at, q.waits_at);
+        round::ends_frame(|| ());
+        ring.queue(&[Some(90), Some(91)]);
+        // (They wait for no view.)
+        ring.phases.iter_mut().for_each(|phase| phase[q.waits_at / 8] = 0);
+        for i in 0..2 {
+            // SAFETY: a job of ours, filled in.
+            unsafe { ring.state.queued(ring.jobs[i].as_ptr() as usize, i as u32) };
+        }
+        ring
+    }
+
+    #[test]
+    fn a_long_frame_hears_of_jobs_that_are_queued() {
+        let _ring = two_jobs();
+        assert_eq!(super::super::round::tests::under_way().0, 2);
+        super::super::round::tests::ends_here();
+    }
+
+    #[test]
+    fn a_long_frame_hears_of_a_job_that_is_taken_and_done() {
+        use super::super::round;
+        let naps = || std::thread::sleep(std::time::Duration::from_millis(2));
+        let mut ring = two_jobs();
+        let took = ring.take().1.unwrap();
+        assert_eq!(round::tests::job_here(0), None, "it is taken and not done");
+        naps();
+        ring.state.record(took, naps);
+        let [in_hand, worked] = round::tests::job_here(0).expect("it is done");
+        assert!(in_hand >= 3.9 && (1.9..in_hand - 1.9).contains(&worked), "{in_hand} {worked}");
+        round::tests::ends_here();
+    }
+
+    #[test]
+    fn a_long_frame_hears_of_the_render_threads_own_phases() {
+        use super::super::round;
+        let ring = two_jobs();
+        let mut phase = [0u32; 8];
+        phase[0x1C / 4] = 62;
+        // SAFETY: a record of ours.
+        assert_eq!(unsafe { ring.state.runs(phase.as_ptr() as usize, || 5) }, 5);
+        assert_eq!(round::tests::under_way().1, [62, 0, 0]);
+        round::tests::ends_here();
     }
 
     #[test]

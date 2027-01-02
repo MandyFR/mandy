@@ -125,7 +125,7 @@ impl Space {
             }
             None => return Err("no more runs of pages for the card".into()),
         };
-        match self.opened(from, to) {
+        match self.open_pages(from, to) {
             Ok(shown) => {
                 let before = self.lent.slots[usize::from(slot)].swap(Box::into_raw(Box::new(shown)), AcqRel);
                 debug_assert!(before.is_null(), "a slot that is free");
@@ -140,7 +140,7 @@ impl Space {
         }
     }
 
-    fn opened(&self, from: u64, to: u64) -> Result<Shown, String> {
+    fn open_pages(&self, from: u64, to: u64) -> Result<Shown, String> {
         let device: ID3D12Device13 = self.device.cast().map_err(err("a device that opens memory in place"))?;
         let (begin, end) = Self::committed(from, to)?;
         if (begin, end) != (from, to) {
@@ -153,7 +153,7 @@ impl Space {
         let resource = self.over(&heap, 0, to - from, flags)?;
         // SAFETY: a plain query.
         let va = unsafe { resource.GetGPUVirtualAddress() };
-        Ok(Shown { resource, va, from, to, at: 0, later: Default::default(), heap, opened: Some(Instant::now()), flags })
+        Ok(Shown { resource, va, from, to, at: 0, later: Default::default(), memory: Behind::Whole(heap), opened: Some(Instant::now()), lent: false, flags })
     }
 
     /// Once a frame. `through`: whether the card is through with so many calls. What it was waited for is shown from now on, if `holders` still says as many buffers as the
@@ -222,7 +222,7 @@ impl Space {
     /// Whoever has this may have pages that lie nowhere for a moment: they are shown no more, and the card's memory is not behind them yet ([`Self::take_back`], then
     /// [`Self::hold`]). Meanwhile nobody else opens them by their address ([`Self::show`]): that would be for good, and a buffer that begins in the page before would
     /// have its end in another memory.
-    pub(crate) fn changes(&self) -> MutexGuard<'_, ()> {
+    pub(crate) fn lent_changes(&self) -> MutexGuard<'_, ()> {
         self.lent.between.lock().unwrap_or_else(|e| e.into_inner())
     }
 

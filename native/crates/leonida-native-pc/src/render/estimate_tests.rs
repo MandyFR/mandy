@@ -2,7 +2,7 @@
 use leonida_native_game::settings::Light;
 
 use super::super::super::records;
-use super::super::estimate::{ROLES, Role, Wanted, part_measured, set};
+use super::super::estimate::{AROUND, ROLES, Role, Wanted, cells_and_points, part_measured, set};
 use super::*;
 
 /// A phone's screen by day, and lamps by night.
@@ -349,5 +349,37 @@ fn what_rays_would_find_is_estimated() {
     }
     let by_number = unpacked(room.shows(KEPT).0);
     assert!(by_number.iter().zip(light).all(|(a, b)| (a - b).abs() < 0.02), "{by_number:?} for {light:?}: {}", room.d.r.line());
+    room.d.quiet();
+    drop(room);
+
+    // The memory for what is kept held something: no numbers, and words that say they are kept. It is nought before any program asks.
+    const OLD: [u32; 4] = [0x7fc0_0000, 0x7fc0_0000, 0x7fc0_0000, 0x3f80_0000];
+    let Some(mut room) = Room::new(false) else { return };
+    super::super::super::views::OLD.set(Some(OLD));
+    let all = cells_and_points(&room.d.rec);
+    super::super::super::views::OLD.set(None);
+    for (what, buffer) in ["cells", "points"].into_iter().zip(&all) {
+        // SAFETY: a plain question.
+        let bytes = unsafe { buffer.GetDesc() }.Width;
+        assert!(room.d.gpu.read_buffer(buffer, 0, bytes).iter().all(|b| *b == 0), "{what}");
+    }
+    // And a light around that is no number, wherever it came from, is not kept for the rest of the run.
+    let frames = |room: &mut Room| {
+        for _ in 0..3 {
+            (0..5).for_each(|p| room.run(p, 0));
+            room.d.r.frame();
+        }
+        unpacked(room.shows(KEPT).0)
+    };
+    let before = frames(&mut room);
+    assert!(before.iter().zip(light).all(|(a, b)| (a - b).abs() < 0.02), "{before:?} for {light:?}");
+    for at in AROUND {
+        room.d.gpu.write_buffer(&all[0], at, &OLD.map(u32::to_le_bytes).concat());
+        let after = frames(&mut room);
+        assert!(after.iter().zip(light).all(|(a, b)| (a - b).abs() < 0.05), "{after:?} for {light:?}, at {at}");
+        // (Not every program shows it: one takes what is no number for nothing.)
+        let kept = room.d.gpu.read_buffer(&all[0], at, 16);
+        assert!(kept.chunks_exact(4).all(|b| f32::from_le_bytes(b.try_into().unwrap()).is_finite()), "{kept:x?} at {at}");
+    }
     room.d.quiet();
 }

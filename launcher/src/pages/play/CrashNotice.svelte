@@ -16,6 +16,7 @@
     onpaths,
     oncompile,
     onusual,
+    onwithout,
     ondismiss,
   }: {
     run: Extract<RunState, { kind: 'failed' }>
@@ -35,6 +36,8 @@
     oncompile: () => void
     /** Goes back to the usual engine, offered after a game of the native one. */
     onusual?: () => void
+    /** From now on PLAY starts the game without its mods, offered when it had some. */
+    onwithout?: () => void
     ondismiss: () => void
   } = $props()
 
@@ -47,6 +50,7 @@
       : null,
   )
   const actions = $derived([
+    ...(onwithout ? [{ label: t('mods.recovery.without'), onclick: onwithout }] : []),
     ...(run.native && onusual ? [{ label: t('native.off'), onclick: onusual }] : []),
     ...(run.reason === 'not_responding' && !run.native
       ? [{ label: t('play.pre.compile_only'), onclick: oncompile }]

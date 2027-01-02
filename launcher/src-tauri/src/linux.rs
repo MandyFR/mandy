@@ -599,6 +599,16 @@ fn card_variables(gpus: &[LinuxGpu], chosen: impl Fn(&str) -> bool) -> Vec<(&'st
     variables
 }
 
+/// Mesa's option that lists sent to an AMD card wait until the memory they use is mapped. The native engine lays the game's own memory before the card
+/// portion by portion there, and a list may read one before it is mapped otherwise; the engine does so only where it finds this set. Mesa reads it as
+/// the driver is loaded, and takes no other word for yes than `true`.
+pub const MESA_WAITS: (&str, &str) = ("radv_wait_for_vm_map_updates", "true");
+
+/// [`MESA_WAITS`] for the native engine on `card`, unless the player has `chosen` a value themself.
+fn mesa_waits(card: Option<&LinuxGpu>, native: bool, chosen: impl Fn(&str) -> bool) -> Option<(&'static str, &'static str)> {
+    (native && card.is_some_and(|card| card.vendor == 0x1002) && !chosen(MESA_WAITS.0)).then_some(MESA_WAITS)
+}
+
 /// Whether a card is the processor's graphics, for a PC without `vulkaninfo`: Intel's are always at this PCI place, and
 /// amdgpu's `gpu_metrics` starts with its size (two bytes) and its layout, 1 for a card of its own and 2 or 3 for a
 /// processor (the kernel's `kgd_pp_interface.h`: they hold the temperatures of its cores).
@@ -791,6 +801,7 @@ pub fn wrap_windows_command(
     }
     let chosen = |name: &str| std::env::var_os(name).is_some() || envs.iter().any(|(key, _)| key == name);
     cmd.envs(card_variables(&gpus, chosen));
+    cmd.envs(mesa_waits(gpus.first(), crate::native_engine::chosen(config), chosen));
     if let Some(driver) = gpus.first().and_then(|card| crate::bc250::driver(card, chosen)) {
         cmd.envs(crate::bc250::variables(driver, chosen));
     }
@@ -1666,7 +1677,7 @@ mod tests {
     fn a_game_is_told_from_its_wrappers_and_the_launchers_questions() {
         let told = |words: &[&str]| leonida_started_as(words.iter().flat_map(|w| [w.as_bytes(), b"\0"].concat()).collect::<Vec<_>>().as_slice());
         let exe = r"X:\Games\Mandy\leonida.exe";
-        let xex = r"X:\Games\GTA6\default.exe";
+        let xex = r"X:\Games\TheGame\default.exe";
         assert_eq!(told(&[exe, "run", xex, "--execute", "--console", "x", "--", "config", "", ""]).as_deref(), Some(exe));
         assert_eq!(told(&[exe, "first-start", xex]).as_deref(), Some(exe));
         assert_eq!(told(&[exe, "warm", "--part", "3"]).as_deref(), Some(exe));
@@ -1981,8 +1992,8 @@ Device Extensions: count = 1
     fn a_file_uri_escapes_what_means_something_in_it() {
         assert_eq!(file_uri(Path::new("/home/player/logs/a-1_2.zip")), "file:///home/player/logs/a-1_2.zip");
         assert_eq!(
-            file_uri(Path::new("/home/player/GTA, 100% & more #1?/é.zip")),
-            "file:///home/player/GTA%2C%20100%25%20%26%20more%20%231%3F/%C3%A9.zip"
+            file_uri(Path::new("/home/player/Game, 100% & more #1?/é.zip")),
+            "file:///home/player/Game%2C%20100%25%20%26%20more%20%231%3F/%C3%A9.zip"
         );
     }
 
@@ -2078,6 +2089,16 @@ Device Extensions: count = 1
         // Mesa is told nothing else for it, and the player's own word stays.
         assert!(card_variables(&[card(0x1002, 0x13fe, None, true)], |_| false).is_empty());
         assert_eq!(vkd3d_config(Some("dxr"), true, false, false).as_deref(), Some("dxr"));
+    }
+
+    /// The engine looks for this very name and word (`system/pieces.rs`).
+    #[test]
+    fn mesa_waits_for_its_mappings_with_the_native_engine_on_an_amd_card() {
+        let of = |vendor, native, set: &[&str]| mesa_waits(Some(&card(vendor, 0x7550, Some(16), false)), native, |name| set.contains(&name));
+        assert_eq!(of(0x1002, true, &[]), Some(("radv_wait_for_vm_map_updates", "true")));
+        // The player's own word stays, whatever it is.
+        assert_eq!(of(0x1002, true, &["radv_wait_for_vm_map_updates"]), None);
+        assert_eq!([of(0x1002, false, &[]), of(0x10de, true, &[]), of(0x8086, true, &[]), mesa_waits(None, true, |_| false)], [None; 4]);
     }
 
     /// A Ryzen desktop: the screen hangs off the Radeon, so `DRI_PRIME=1` ("not the default one") would be the

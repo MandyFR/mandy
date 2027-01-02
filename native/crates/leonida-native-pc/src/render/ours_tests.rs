@@ -167,6 +167,19 @@ fn the_lines_have_every_number_in_its_place() {
     );
 }
 
+/// Behind the rest stands what stays on the card first, for it says "there"; and nothing of what there is none of.
+#[test]
+fn behind_the_rest_stands_what_is_known_of_the_driver() {
+    let threads = Duration::from_millis(412_340);
+    assert_eq!(
+        behind_the_rest(Some([5, 1]), threads, 2438),
+        ". Of the driver's own, 5 pieces are to stay there, 1 were refused that. The driver's own threads worked 412.3 s since the start. 2438 of the engine's pipelines were met"
+    );
+    assert_eq!(behind_the_rest(None, threads, 0), ". The driver's own threads worked 412.3 s since the start");
+    assert_eq!(behind_the_rest(None, Duration::ZERO, 2438), ". 2438 of the engine's pipelines were met");
+    assert_eq!(behind_the_rest(None, Duration::ZERO, 0), "");
+}
+
 /// The same on it.
 fn on_the_card(device: &ID3D12Device) -> u64 {
     let mut said = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
@@ -373,9 +386,11 @@ fn the_line_of_the_card_names_every_kind_and_what_of_them_is_not_there() {
     let less = said_of_the_card(told(1585, 6030, 0), &with(&all[..3]));
     assert!(less.ends_with("(9), 0 MiB of them free; 2271 MiB in all, and at least 686 MiB of that are not on the card"), "{less}");
     assert!(said_of_the_card(Told::default(), &with(&all[..1])).starts_with("on the card: Windows does not say how much. Made for it, "));
-    // What Windows moved out itself counts as on the card: it is named by itself.
+    // What more of the PC's memory we have than has a name beside the card is named by itself. It is not said to be the card's: some never was.
     let moved = said_of_the_card(Told { moved: 860 * MIB, ..told(5000, 6030, 0) }, &with(&all));
-    assert!(moved.starts_with("on the card: 5000 MiB as Windows counts, of 6030 the game may have (860 MiB of the card's moved out by Windows). Made for it, "), "{moved}");
+    assert!(moved.starts_with("on the card: 5000 MiB as Windows counts, of 6030 the game may have (and 860 MiB more of the PC's: asked for on the card and lying there instead, or put away by us: the title's until it is shown, perhaps old pictures of a full card). Made for it, "), "{moved}");
+    let little = said_of_the_card(Told { moved: 63 * MIB, ..told(5000, 6030, 0) }, &with(&all));
+    assert!(little.starts_with("on the card: 5000 MiB as Windows counts, of 6030 the game may have. Made for it, "), "{little}");
 }
 
 /// What was made for the card and is not on it may be what Windows counts beside it: that is not blamed on the driver.

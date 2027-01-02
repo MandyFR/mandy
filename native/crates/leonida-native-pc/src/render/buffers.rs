@@ -30,6 +30,8 @@ struct Seen {
 
 /// Its bind bit for constants: the object then has a view record of its own.
 const CONSTANTS: u16 = 4;
+/// Its bind bit for what shaders write.
+const UNORDERED: u16 = 0x80;
 /// The memory flags that say it lies inside another object's bytes.
 const INSIDE: u16 = 0x2040;
 
@@ -409,6 +411,9 @@ impl Buffers {
             false
         };
         if !shown {
+            if s.bind & UNORDERED != 0 || memory::in_pool(s.address) {
+                self.space.card_writes(s.address, s.len);
+            }
             match self.space.hold(s.address, s.len) {
                 Ok(moved) => {
                     self.books().insert(object, s.address, s.len);
@@ -514,7 +519,7 @@ impl Buffers {
     /// The pages with any of these bytes are not the card's to read where they lie any more: the buffers in them get memory of the card's again. All bytes that lie
     /// elsewhere on the card now: whoever has views of them has to be told, when nobody has `pages`.
     fn take_back(&self, pages: &mut Pages, address: u64, len: u64) -> Vec<(u64, u64)> {
-        let (frame, mut went, _still) = (self.space.frames(), Vec::new(), self.space.changes());
+        let (frame, mut went, _still) = (self.space.frames(), Vec::new(), self.space.lent_changes());
         for (from, bytes, shown) in self.space.take_back(address, len) {
             pages.mark(from / GRANULE..(from + bytes) / GRANULE, false, frame);
             if !shown {
@@ -953,7 +958,7 @@ pub(super) mod tests {
         frames(&buffers, SETTLED + 2, true);
         assert!(space.is_shown(m as u64));
         // As `Buffers::take_back` does it, but slowly.
-        let still = space.changes();
+        let still = space.lent_changes();
         assert_eq!(space.take_back(m as u64, 64).len(), 1);
         let (told, hears) = std::sync::mpsc::channel();
         std::thread::scope(|s| {

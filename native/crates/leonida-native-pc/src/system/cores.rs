@@ -7,11 +7,13 @@
 //!
 //! Never by itself: players of the same processor measured both, fewer long frames and more of them. The rule of which piece is Mandy's
 //! (`leonida-native-hle` `placement.rs`), as is the variable's name.
+//!
+//! And one with cores of two kinds: [`frames`] says how many of the fast ones a frame has, and [`prefers`] has a thread stand on those its work is for.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use windows_sys::Win32::System::SystemInformation::*;
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, SetProcessDefaultCpuSets, SetThreadSelectedCpuSets};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, GetProcessAffinityMask, SetProcessDefaultCpuSets, SetThreadSelectedCpuSets};
 
 /// The fewest cores of a piece the game is kept to: the console gives it seven, and six with two threads each have carried it.
 const LEAST: usize = 6;
@@ -25,6 +27,8 @@ struct One {
     core: u8,
     /// Which last cache it stands under; counted in its group.
     cache: u8,
+    /// Of which kind it is: the higher the faster.
+    class: u8,
 }
 
 /// A cache of the third level: its group, the processors under it, and its bytes.
@@ -84,9 +88,9 @@ fn number(bytes: &[u8]) -> u64 {
 fn processors() -> Vec<One> {
     // SAFETY: Windows writes as much as it is told there is room for.
     let ask = |at: *mut u8, room, bytes: &mut u32| unsafe { GetSystemCpuSetInformation(at.cast(), room, bytes, GetCurrentProcess(), 0) };
-    // `SYSTEM_CPU_SET_INFORMATION`: size, kind (0), then its name, group, number, core and last cache.
-    let of = |e: &Vec<u8>| One { id: number(&e[8..12]) as u32, group: number(&e[12..14]) as u16, number: e[14], core: e[15], cache: e[16] };
-    entries(0, ask).iter().filter(|e| e.len() >= 17 && number(&e[4..8]) == 0).map(of).collect()
+    // `SYSTEM_CPU_SET_INFORMATION`: size, kind (0), then its name, group, number, core, last cache, memory and class.
+    let of = |e: &Vec<u8>| One { id: number(&e[8..12]) as u32, group: number(&e[12..14]) as u16, number: e[14], core: e[15], cache: e[16], class: e[18] };
+    entries(0, ask).iter().filter(|e| e.len() >= 19 && number(&e[4..8]) == 0).map(of).collect()
 }
 
 /// Its caches of the third level.
@@ -140,6 +144,74 @@ pub(crate) fn anywhere() {
     }
 }
 
+/// The processors of this process among those of its group; all where nobody held it to some.
+fn allowed() -> u64 {
+    let (mut own, mut all) = (0, 0);
+    // SAFETY: a plain question about this process, with two numbers for the answer.
+    let known = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut own, &mut all) } != 0;
+    if known && own != 0 { own as u64 } else { u64::MAX }
+}
+
+fn intels() -> bool {
+    let of = std::arch::x86_64::__cpuid(0);
+    [of.ebx, of.edx, of.ecx].map(u32::to_le_bytes).concat() == b"GenuineIntel"
+}
+
+/// How many cores the work on a frame has: all, without the small ones of a processor of Intel's. None where Windows does not say.
+pub(crate) fn frames() -> Option<usize> {
+    frames_of(&processors(), allowed(), intels())
+}
+
+fn frames_of(all: &[One], allowed: u64, intels: bool) -> Option<usize> {
+    let fastest = all.iter().map(|one| one.class).max()?;
+    let ours = |one: &&One| one.group != 0 || one.number >= 64 || allowed >> one.number & 1 != 0;
+    let of = all.iter().filter(ours).filter(|one| !intels || one.class == fastest);
+    Some(of.map(|one| (one.group, one.core)).collect::<BTreeSet<_>>().len())
+}
+
+/// The processors of both kinds, where there are two.
+struct Kinds {
+    fast: Vec<u32>,
+    slow: Vec<u32>,
+}
+
+/// So many slow processors have room for what goes there.
+const ROOM: usize = 4;
+
+/// (Of slower ones in several pieces the largest: the two that keep a laptop alive while it sleeps are far slower than the rest.)
+fn kinds(all: &[One]) -> Option<Kinds> {
+    let fastest = all.iter().map(|one| one.class).max()?;
+    let (fast, slower): (Vec<&One>, Vec<&One>) = all.iter().partition(|one| one.class == fastest);
+    let mut pieces: BTreeMap<(u16, u8), Vec<u32>> = BTreeMap::new();
+    for one in slower {
+        pieces.entry((one.group, one.cache)).or_default().push(one.id);
+    }
+    let slow = pieces.into_values().max_by_key(Vec::len).filter(|of| of.len() >= ROOM)?;
+    Some(Kinds { fast: fast.iter().map(|one| one.id).collect(), slow })
+}
+
+/// What a thread's work is for.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum For {
+    /// A frame waits for it.
+    AFrame,
+    /// Nobody does.
+    Nobody,
+}
+
+/// `thread` stands on the fast processors or on the slow ones from now on, as its work is: a wish, which Windows passes over when it has to. Whether it took it;
+/// not where all are of one kind.
+///
+/// # Safety
+/// `thread` is a thread of this process.
+pub(super) unsafe fn prefers(thread: windows_sys::Win32::Foundation::HANDLE, what: For) -> bool {
+    static KINDS: OnceLock<Option<Kinds>> = OnceLock::new();
+    let Some(kinds) = KINDS.get_or_init(|| if crate::panels::on_wine() { None } else { kinds(&processors()) }) else { return false };
+    let to = if what == For::AFrame { &kinds.fast } else { &kinds.slow };
+    // SAFETY: by contract, with names Windows gave.
+    unsafe { SetThreadSelectedCpuSets(thread, to.as_ptr(), to.len() as u32) != 0 }
+}
+
 #[cfg(test)]
 mod tests {
     use windows_sys::Win32::System::Threading::GetProcessDefaultCpuSets;
@@ -149,7 +221,7 @@ mod tests {
     /// `pieces` pieces of `cores` cores with `threads` threads each, and their caches in MiB.
     fn made(cores: usize, threads: usize, sizes: &[u32]) -> (Vec<One>, Vec<Cache>) {
         let each = cores * threads;
-        let one = |n: usize| One { id: 256 + n as u32, group: 0, number: n as u8, core: (n / threads * threads) as u8, cache: (n / each * each) as u8 };
+        let one = |n: usize| One { id: 256 + n as u32, group: 0, number: n as u8, core: (n / threads * threads) as u8, cache: (n / each * each) as u8, class: 0 };
         let under = |(i, mib): (usize, &u32)| (0, ((1u64 << each) - 1) << (i * each), mib << 20);
         ((0..each * sizes.len()).map(one).collect(), sizes.iter().enumerate().map(under).collect())
     }
@@ -178,8 +250,56 @@ mod tests {
         assert_eq!(numbers(4, 2, &[16, 16, 16, 16]), None);
         // A large piece beside a small one (cores that save power, under a cache of their own) is no choice either.
         let (mut all, caches) = made(8, 2, &[32]);
-        all.extend((16..18).map(|n| One { id: 256 + n, group: 0, number: n as u8, core: n as u8, cache: 16 }));
+        all.extend((16..18).map(|n| One { id: 256 + n, group: 0, number: n as u8, core: n as u8, cache: 16, class: 0 }));
         assert!(best(&all, &caches).is_none() && best(&[], &[]).is_none());
+    }
+
+    /// Fast cores with two threads each, slow ones beside them, and two more under a cache of their own, as a laptop has them.
+    fn mixed(fast: usize, slow: usize, far: usize) -> Vec<One> {
+        let one = |n: usize, core: usize, cache, class| One { id: 256 + n as u32, group: 0, number: n as u8, core: core as u8, cache, class };
+        let (two, all) = (2 * fast, 2 * fast + slow);
+        let fast = (0..two).map(|n| one(n, n / 2 * 2, 0, 1));
+        fast.chain((two..all).map(|n| one(n, n, 0, 0))).chain((all..all + far).map(|n| one(n, n, all as u8, 0))).collect()
+    }
+
+    #[test]
+    fn a_frame_has_the_cores_without_intels_small_ones() {
+        assert_eq!(frames_of(&mixed(6, 8, 2), u64::MAX, true), Some(6));
+        assert_eq!(frames_of(&mixed(4, 8, 0), u64::MAX, false), Some(12), "small ones of others are as good at their work");
+        assert_eq!(frames_of(&made(8, 2, &[32, 32]).0, u64::MAX, true), Some(16));
+        // Held to four cores, with both of their threads and with one.
+        assert_eq!(frames_of(&made(8, 2, &[32]).0, 0xFF, true), Some(4));
+        assert_eq!(frames_of(&made(8, 2, &[32]).0, 0x55, true), Some(4));
+        assert_eq!(frames_of(&[], u64::MAX, true), None);
+    }
+
+    #[test]
+    fn what_nobody_waits_for_has_the_slow_ones_where_there_are_enough() {
+        let Kinds { fast, slow } = kinds(&mixed(6, 8, 2)).unwrap();
+        assert_eq!(fast, (256..268).collect::<Vec<_>>());
+        assert_eq!(slow, (268..276).collect::<Vec<_>>());
+        assert!(kinds(&mixed(6, 2, 2)).is_none() && kinds(&made(8, 2, &[32]).0).is_none() && kinds(&[]).is_none());
+    }
+
+    #[test]
+    fn a_thread_stands_where_its_work_wants_it() {
+        // (Wine has no answer to the question, and ends who asks.)
+        if crate::panels::on_wine() {
+            return;
+        }
+        // SAFETY: a wish for this thread of the test's, which ends with it, and a question about it.
+        unsafe {
+            for what in [For::AFrame, For::Nobody] {
+                let took = prefers(GetCurrentThread(), what);
+                let (mut now, mut many) = ([0u32; 1024], 0u32);
+                assert!(windows_sys::Win32::System::Threading::GetThreadSelectedCpuSets(GetCurrentThread(), now.as_mut_ptr(), now.len() as u32, &mut many) != 0);
+                let wants = kinds(&processors()).filter(|_| took).map_or(Vec::new(), |of| if what == For::AFrame { of.fast } else { of.slow });
+                let (mut is, mut wants) = (now[..many as usize].to_vec(), wants);
+                is.sort_unstable();
+                wants.sort_unstable();
+                assert_eq!(is, wants);
+            }
+        }
     }
 
     #[test]

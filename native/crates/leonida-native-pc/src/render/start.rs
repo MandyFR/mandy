@@ -24,7 +24,7 @@ use super::met::Met;
 use super::objects::Objects;
 use super::pace::Pace;
 use super::pack::Pack;
-use super::pipelines::{Pipelines, kept_here};
+use super::pipelines::{Pipelines, SPARE, kept_here, kept_on};
 use super::{preload, prepare};
 use super::programs::Programs;
 use super::recorder::Renderer;
@@ -175,9 +175,12 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let pack = Arc::new(places.with_other_forms(pack.with_raw(&places.programs.with_file_name("render.raw.pack")).with_more(&places.more())));
     super::rr::raw_is_there(pack.any_raw());
     pack.say_what_is_not_shorter();
-    let most = std::env::var("LEONIDA_NATIVE_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
+    let said = std::env::var("LEONIDA_NATIVE_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok());
+    let (kept, spare) = kept_on(kept_here(), card::radeon().is_some(), card::get().map_or(0, |c| c.memory));
+    let most = said.unwrap_or(kept);
     let preload = preload::asked(most);
-    let pipelines = Pipelines::with(&device, pack.clone(), PIPELINE_THREADS, compiled)?.at_most(most).without(broken(&device, folder.as_deref(), true)).guarded(without_it);
+    let more = said.is_none() && spare && super::stays_on(SPARE);
+    let pipelines = Pipelines::with(&device, pack.clone(), PIPELINE_THREADS, compiled)?.at_most(most).and_more(more).without(broken(&device, folder.as_deref(), true)).guarded(without_it);
     let space = Arc::new(Space::new(&device)?);
     let textures = Arc::new(textures(&device, std::env::var("LEONIDA_NATIVE_RENDER_NEAR").ok().as_deref())?);
     // (Before the first frame nobody has asked how much memory there is: [`card::small`] does not know yet.)
@@ -228,6 +231,11 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         let budget = || card::memory().map(|[used, room, _]| (room, used));
         thread("pc-targets".into(), Box::new(move || super::targets_ahead::work(&textures, &folder, &budget)))?;
     }
+    // (A Mac has a stock of its own, which knows what the last run wanted: [`super::targets_in_play`].)
+    if !crate::panels::on_mac() {
+        let textures = r.textures.clone();
+        thread("pc-target-spares".into(), Box::new(move || super::target_spares::work(&textures)))?;
+    }
     {
         let f = files.clone();
         thread("pc-files".into(), Box::new(move || f.work()))?;
@@ -254,8 +262,9 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         thread("pc-stands".into(), Box::new(move || super::standing::work(&l)))?;
     }
     {
-        let (r, mapper) = (r.clone(), r.space.mapper().clone());
+        let (r, mapper, space, l) = (r.clone(), r.space.mapper().clone(), r.space.clone(), lists.clone());
         thread("pc-memory".into(), Box::new(move || r.space.work()))?;
+        thread("pc-close-up".into(), Box::new(move || space.work_close_up(&*l)))?;
         let copies = mapper.clone();
         thread("pc-mapping".into(), Box::new(move || mapper.work()))?;
         thread("pc-copies".into(), Box::new(move || copies.work_copies()))?;
@@ -285,6 +294,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         thread("pc-pipelines".into(), Box::new(turns))?;
     }
     {
+        let (r, device) = (r.clone(), device.clone());
+        thread("pc-takes-in".into(), Box::new(move || super::taken_in::work(&device, &|| r.programs.pipelines.in_use())))?;
+    }
+    {
         let r = r.clone();
         let build = blake3::Hash::from_hex(crate::title::BUILD).ok();
         // SAFETY: the engine's own time of its last frame, eight bytes at an address of eight's multiple, there as long as the program is. It is only
@@ -296,6 +309,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 std::thread::sleep(Duration::from_millis(250));
                 since = beats.and_then(|beats| alive(beats, r.programs.waiting(), since));
                 super::ours::follow(r.programs.made(), r.programs.waiting());
+                r.views.one_more_heap();
             }
         };
         thread("pc-alive".into(), Box::new(turns))?;
@@ -310,9 +324,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
             r.programs.ahead(&before);
             let began = Instant::now();
             let others = r.programs.usual(&lists, &before);
-            let usual = others.len();
+            let fades = r.programs.fades(&before, &others);
+            let (usual, fade) = (others.len(), fades.len());
             let took = began.elapsed().as_secs_f64() * 1000.0;
-            tracing::info!("PC renderer: made ahead: of {} pipelines this PC drew with, and {usual} more that runs usually draw with ({took:.0} ms)", before.len());
+            tracing::info!("PC renderer: made ahead: of {} pipelines this PC drew with, and {usual} more that runs usually draw with, and {fade} that these fade with ({took:.0} ms)", before.len());
             match driver::wake(&device) {
                 Ok(took) => tracing::info!("PC renderer: the driver's compiler is awake after {:.0} ms", took.as_secs_f64() * 1000.0),
                 Err(why) => tracing::warn!(why, "PC renderer: the driver's compiler was not woken"),
@@ -322,10 +337,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 tracing::info!("PC renderer: {new} pipelines the last runs met are compiled and kept");
             }
             // (Where the step before play did not say that nothing is missing, most of the others are not on disk, and each would be a compile.)
-            let room = if prepared { preload.saturating_sub(before.len() + usual) } else { 0 };
+            let room = if prepared { preload.saturating_sub(before.len() + usual + fade) } else { 0 };
             if room > 0 {
                 let all = lists.iter().flat_map(|list| created::pipelines(list).unwrap_or_default()).chain(prepare::elsewhere(&pack).cloned());
-                let more = preload::likely(all.collect(), [before, others].concat(), room);
+                let more = preload::likely(all.collect(), [before, others, fades].concat(), room);
                 preload::fill(&r.programs, &more);
             }
         };
@@ -338,6 +353,8 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     unsafe { super::path_tracing::install(base) }?;
     // SAFETY: as above.
     unsafe { hooks::install(base, r, lists, screen, made) }.map_err(|e| format!("PC renderer: {e}"))?;
+    // SAFETY: as above.
+    unsafe { super::ready_tables::install(base) };
     tracing::info!("PC renderer: it is in the engine's place");
     Ok(())
 }

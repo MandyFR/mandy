@@ -1,4 +1,4 @@
-//! The clean-up of [`super`] in parts, for AMD's cards (`emit::set_lean_parts`): the passes that hold for a wave of any width and that keep what
+//! The clean-up of [`super`] in parts, for every card but NVIDIA's (`emit::set_lean_parts`): the passes that hold for a wave of any width and that keep what
 //! `emit::set_radeon` asks for. Each is exact: no float is folded, joined or reassociated (`fast_fp` is off while they run), so nothing here is as
 //! `fast` lets it be.
 //!
@@ -49,12 +49,16 @@ impl Module {
                 changed |= self.lean_fuse_cbuffer_rows(true);
             }
             if has(VALUES) {
+                changed |= crate::emit::fields_once() && self.lean_take_fields_once();
+                changed |= crate::emit::kills_forgotten() && self.lean_forget_killed();
+                changed |= crate::emit::fractions_plain() && self.lean_plain_fractions();
                 changed |= self.lean_simplify_select_trees();
                 changed |= self.lean_narrow_guarded_selects();
                 changed |= self.lean_prune();
                 let effects = self.lean_effects();
                 let reached = self.lean_drop_dead_insts(&effects);
                 changed |= self.lean_simplify_cfg(Some(reached));
+                changed |= crate::emit::outputs_once() && self.lean_outputs_home() > 0;
             }
             if has(READS) {
                 changed |= self.lean_reassociate_aligned_add_or();
@@ -67,6 +71,11 @@ impl Module {
                 break;
             }
         }
+        // (Not on an AMD card, where reads at one place for all lanes are cheap beside one at a place of each lane's own. Not measured.)
+        if has(READS) && crate::emit::radeon().is_none() && crate::emit::rows_once() && self.lean_read_one_row() {
+            self.lean_drop_dead();
+            self.lean_merge(passes, CONFIG);
+        }
         if has(WAVES) && self.no_helper_lanes && self.lean_fold_exec_masks() {
             self.lean_prune();
             self.lean_merge_linear_blocks();
@@ -75,6 +84,7 @@ impl Module {
             self.lean_merge_linear_blocks();
             self.lean_merge(passes, CONFIG);
         }
+        self.lean_share_sides(passes, CONFIG);
         if has(GUARDED) {
             self.lean_drop_dead();
             let mut any = false;

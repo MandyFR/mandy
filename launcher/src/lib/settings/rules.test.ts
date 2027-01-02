@@ -60,6 +60,7 @@ const defaultLaunch: LaunchOptions = {
   advanced: '',
   linuxRunner: 'auto',
   useGamemode: false,
+  withoutMods: false,
 }
 
 const def = (key: string, extra: Partial<Definition> = {}): Definition => ({

@@ -17,7 +17,7 @@
 //! title says that it wrote one, what lies there becomes a new texture, which takes the place of the one before ([`Plain`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -26,7 +26,9 @@ use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Resource};
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Threading::GetCurrentProcess;
 
+use super::brought::{self, Reader, Stands, What, Way};
 use super::fast::Map;
+use super::files_card::small::Small;
 use super::files_card::{Capture, Captured, Card, Done, GIVE_EVERY, HostSnapshot, Job, Made, SNAPSHOT_FULL, Tex, Upload, Worker};
 use super::slow::{self, On};
 use super::files_tiles::{self as tiles, Key, Read, Rows};
@@ -75,6 +77,15 @@ const ROUND: Duration = Duration::from_millis(250);
 const ROUND_BYTES: u64 = 8 << 20;
 /// Frames after which one of them that no slot shows is forgotten.
 const ALONE: u64 = 600;
+/// So many handles the round over them looks at before it lets the books go, for whoever is blocked on them.
+const PART: usize = 64;
+
+/// `LEONIDA_NATIVE_BOOKS_ONCE=0`: a view takes the books twice, and the round over the textures in the title's memory takes them once for all of them,
+/// as it was.
+fn books_once() -> bool {
+    static ONCE: OnceLock<bool> = OnceLock::new();
+    *ONCE.get_or_init(|| std::env::var("LEONIDA_NATIVE_BOOKS_ONCE").map_or(true, |v| v.trim() != "0"))
+}
 /// How much VRAM is left free for a texture that is being copied into its RAM snapshot while new textures arrive.
 const CAPTURE_HEADROOM: u64 = 128 << 20;
 /// How many bytes of textures leaving VRAM may wait in VRAM for their snapshot copy at the same time.
@@ -861,6 +872,17 @@ struct Plain {
     left: bool,
     /// No slot has shown it since this frame.
     alone: Option<u64>,
+    /// Lists may take it along ([`Small`]).
+    small: Option<Arc<Small>>,
+}
+
+impl Plain {
+    /// The title said that it wrote it, or that was found. (Said before anybody hears that something is on its way. What only arrives is no other write.)
+    fn is_written(&self) {
+        if let Some(small) = &self.small {
+            small.written();
+        }
+    }
 }
 
 /// A slot, its turn, and the words of its view (`None`: all of the texture).
@@ -884,6 +906,8 @@ struct Record {
     /// The one the card is through with, and how many are on their way there.
     shown: Option<Arc<Tex>>,
     flying: u32,
+    /// Since when that is not none.
+    asked: Option<Instant>,
     /// Goes up with everything that came, or came to nothing.
     came: u32,
     /// The slots that show it: the slot's turn, and the view's words (`None`: all of the texture).
@@ -897,6 +921,14 @@ struct Record {
 }
 
 impl Record {
+    /// One more is on its way.
+    fn goes_out(&mut self) {
+        if self.flying == 0 {
+            self.asked = Some(Instant::now());
+        }
+        self.flying += 1;
+    }
+
     fn new(key: Key, layout: Option<Arc<Layout>>, kind: Kind) -> Record {
         Record {
             key,
@@ -913,6 +945,7 @@ impl Record {
             whole: false,
             shown: None,
             flying: 0,
+            asked: None,
             came: 0,
             slots: Map::default(),
             look_at: 64,
@@ -1028,15 +1061,30 @@ fn record(all: &mut [(u16, Option<Box<Record>>)], handle: u64) -> Option<&mut Re
     if *is == generation { r.as_deref_mut() } else { None }
 }
 
-/// Whose texture somebody stands still for: what a handle, or a slot, is to show.
+/// So many textures are asked at a time whether one is theirs ([`Books::of_slot`]): some tenths of a millisecond.
+const AT_A_TIME: usize = 4_000;
+
+/// Whose texture somebody stands still for: what a handle, or a slot, is to show. With a slot the program that is about to read it, if that is known.
 pub(crate) enum For {
     Handle(u64),
-    Slot(u32),
+    Slot(u32, Option<Reader>),
 }
 
 impl Books {
     fn get(&mut self, handle: u64) -> Option<&mut Record> {
         record(&mut self.all, handle)
+    }
+
+    /// Whose texture a slot shows, or is to show: one of the title's own, as nearly always when somebody waits, or one of the `part` from number `from` on. (`there`: whether the
+    /// slot is still in that turn. A record keeps slots that show something else by now.)
+    fn of_slot(&mut self, slot: u32, from: usize, part: usize, there: &dyn Fn(u32) -> bool) -> Option<u64> {
+        let has = |r: &Record| r.slots.get(&slot).is_some_and(|&(turn, _)| there(turn));
+        let own: Vec<u64> = self.plain.values().copied().collect();
+        if let Some(handle) = own.into_iter().find(|&h| self.get(h).is_some_and(|r| has(r))) {
+            return Some(handle);
+        }
+        let part = self.all.iter().enumerate().skip(from).take(part);
+        part.filter(|(_, (_, r))| r.as_deref().is_some_and(has)).map(|(n, (generation, _))| handles::handle_of(n as u32, *generation)).next()
     }
 
     fn insert(&mut self, r: Record) -> Option<u64> {
@@ -1144,6 +1192,8 @@ struct Counts {
 pub(crate) struct Files {
     card: Arc<Card>,
     books: slow::Kept<Books>,
+    /// [`books_once`]. (A test sets it.)
+    books_once: AtomicBool,
     /// Reads whose bytes are not all there, by the address of their memory; how many.
     buffers: RwLock<BTreeMap<usize, Arc<Buffer>>>,
     reading: AtomicUsize,
@@ -1166,7 +1216,20 @@ pub(crate) struct Files {
     fell: Mutex<Instant>,
     counts: Counts,
     odd: Mutex<BTreeMap<&'static str, u64>>,
+    /// Long waits the log was told of.
+    long: Mutex<brought::Told>,
+    /// Somebody looks which texture he waits for.
+    looks: AtomicBool,
+    #[cfg(test)]
+    looked: AtomicU64,
+    /// Lists may take along a small picture that the title keeps writing (`LEONIDA_NATIVE_OWN_AT_ONCE=0`: none does).
+    takes_along: bool,
+    /// The slots that show such a picture: the slot's turn, and the view's words. (Beside the books, which whoever records does not wait for.)
+    small_in: RwLock<Map<u32, InSlot>>,
 }
+
+/// What a slot shows of a small picture, in this turn of the slot's.
+pub(super) type InSlot = (u32, Arc<Small>, [u32; 10]);
 
 /// A sum of bytes, to see whether they changed.
 fn sum(bytes: &[u8]) -> u64 {
@@ -1209,6 +1272,11 @@ thread_local! {
 
 /// Shows a copy of the title's memory (`None`: it cannot be read), and says its [`sum`].
 fn with_copy<R>(address: u64, bytes: usize, look: impl FnOnce(Option<(u64, &[u8])>) -> R) -> R {
+    with_bytes(address, bytes, |copy| look(copy.map(|c| (sum(c), c))))
+}
+
+/// The same without the sum.
+pub(super) fn with_bytes<R>(address: u64, bytes: usize, look: impl FnOnce(Option<&[u8]>) -> R) -> R {
     /// So much is kept for the next one.
     const KEEP: usize = 8 << 20;
     COPY.with_borrow_mut(|copy| {
@@ -1218,7 +1286,7 @@ fn with_copy<R>(address: u64, bytes: usize, look: impl FnOnce(Option<(u64, &[u8]
         }
         let here = &mut copy[..bytes];
         let done = copied(address, here);
-        let r = look(done.then(|| (sum(here), &*here)));
+        let r = look(done.then_some(&*here));
         if copy.capacity() > KEEP {
             *copy = Vec::new();
         }
@@ -1229,6 +1297,23 @@ fn with_copy<R>(address: u64, bytes: usize, look: impl FnOnce(Option<(u64, &[u8]
 /// What a texture shows with a view's words.
 fn shown(of: Whose, tex: &Arc<Tex>, words: Option<&[u32; 10]>) -> Option<FileTexture> {
     Some(FileTexture { of, words: tex.view(words)?, there: tex.there()? })
+}
+
+/// What there is to show of a handle's record with these words: its texture and whether more is coming, or else what is said with none. (Read under the
+/// books; [`seen_as`] goes without them.)
+fn to_show(r: &Record, handle: u64, words: Option<&[u32; 10]>) -> Result<(Whose, Arc<Tex>, bool), Seen> {
+    match &r.shown {
+        Some(t) => Ok((r.whose(handle), t.clone(), r.coming(words, t))),
+        None if r.flying > 0 => Err(Seen::Coming),
+        None => Err(Seen::Nothing),
+    }
+}
+
+fn seen_as(found: Result<(Whose, Arc<Tex>, bool), Seen>, words: Option<&[u32; 10]>) -> Seen {
+    match found {
+        Ok((of, tex, coming)) => Seen::Here { what: shown(of, &tex, words), coming },
+        Err(seen) => seen,
+    }
 }
 
 /// A view asks for finer levels than the texture has.
@@ -1272,6 +1357,7 @@ impl Files {
                 Some(On::TextureBooks),
                 Books { all: Vec::new(), free: VecDeque::new(), plain: BTreeMap::new(), store, leaving: Leaving { first: first_left.clone(), ..Default::default() } },
             ),
+            books_once: AtomicBool::new(books_once()),
             buffers: RwLock::default(),
             reading: AtomicUsize::new(0),
             blocks: Arc::default(),
@@ -1288,6 +1374,12 @@ impl Files {
             fell: Mutex::new(Instant::now()),
             counts: Counts::default(),
             odd: Mutex::default(),
+            long: Mutex::default(),
+            takes_along: super::stays_on("LEONIDA_NATIVE_OWN_AT_ONCE"),
+            small_in: RwLock::default(),
+            looks: AtomicBool::new(false),
+            #[cfg(test)]
+            looked: AtomicU64::new(0),
         }))
     }
 
@@ -1331,7 +1423,7 @@ impl Files {
     }
 
     #[track_caller]
-    fn books(&self) -> MutexGuard<'_, Books> {
+    fn books(&self) -> slow::Held<'_, Books> {
         self.books.lock()
     }
 
@@ -1469,7 +1561,7 @@ impl Files {
                     store.host.found(n, &r.key, host_bytes);
                 }
             }
-            r.flying += 1;
+            r.goes_out();
             self.card.send(Job { handle, into: tex.clone(), uploads, kept: None, since });
             if let (Some(n), Some(old)) = (r.name.take(), r.latest.take()) {
                 store.leave(n, &old);
@@ -1531,7 +1623,7 @@ impl Files {
             }
             name = name.filter(|&n| whole && store.enter(n, r.key, &tex));
         }
-        r.flying += 1;
+        r.goes_out();
         self.card.send(Job { handle, into: tex.clone(), uploads, kept, since });
         if let (Some(n), Some(old)) = (r.name.take(), r.latest.take()) {
             store.leave(n, &old);
@@ -1650,11 +1742,17 @@ impl Files {
     }
 
     /// Lays a loaded texture out and sends it to the card.
-    fn load(&self, handle: u64, tex: &Arc<Tex>, layout: &Arc<Layout>, bytes: &[u8]) {
+    fn load(&self, handle: u64, tex: &Arc<Tex>, layout: &Arc<Layout>, bytes: &[u8], small: Option<(&Small, u64)>) {
         let began = Instant::now();
         let read = Read { bytes, offset: 0, image: layout, shift: 0 };
         let (pieces, partly) = read.pieces((0, layout.desc.mips));
-        let (mut uploads, done) = match (!pieces.is_empty()).then(|| self.card.lay(tex, &read, &pieces)).flatten() {
+        let place = small.and_then(|(small, write)| small.place_for(write));
+        let for_lists = place.is_some();
+        let laid = match place {
+            Some(place) => Some(self.card.lay_at(tex, &read, &pieces, place, 0)),
+            None => (!pieces.is_empty()).then(|| self.card.lay(tex, &read, &pieces)).flatten(),
+        };
+        let (mut uploads, done) = match laid {
             Some((upload, done)) => (vec![upload], done),
             None => (Vec::new(), Vec::new()),
         };
@@ -1664,6 +1762,8 @@ impl Files {
             self.odd("a loaded texture whose bytes are not all there", || format!("{handle:#x}: {} bytes of {:?} ({}), {} pieces missing", bytes.len(), layout.desc, layout.size, missing.len()));
             self.counts.patched.fetch_add(1, Relaxed);
             uploads.extend(self.card.blank(tex, layout, &missing));
+        } else if for_lists && let (Some((small, write)), Some(rows)) = (small, uploads.first()) {
+            small.are_laid(write, rows);
         }
         self.counts.laid.fetch_add(bytes.len() as u64, Relaxed);
         self.counts.laying.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
@@ -1674,14 +1774,20 @@ impl Files {
 
     /// The handle of the texture of this description in memory of the title's own. (Nobody asked for it before: what lies there is on its way now.)
     pub(crate) fn plain(&self, address: u64, desc: &[u32; 14]) -> Option<u64> {
+        self.plain_or_along(address, desc).map(|(handle, _)| handle)
+    }
+
+    /// The same, and the small picture it is, if that is on its way: a list may take it along.
+    pub(super) fn plain_or_along(&self, address: u64, desc: &[u32; 14]) -> Option<(u64, Option<Arc<Small>>)> {
         let key = tiles::key(desc);
         let layout = self.layout(&key).filter(|_| address != 0)?;
         self.books_lending(|books| {
             let handle = match books.plain.get(&(address, key)) {
                 Some(&handle) => handle,
                 None => {
+                    let small = if self.takes_along { Small::of(&self.card, &key, &layout, address) } else { None };
                     let mut r = Record::new(key, Some(layout), Kind::Whole);
-                    r.own = Some(Plain { address, sum: None, seen: None, begun: false, again: false, left: true, alone: None });
+                    r.own = Some(Plain { address, sum: None, seen: None, begun: false, again: false, left: true, alone: None, small });
                     let handle = books.insert(r)?;
                     books.plain.insert((address, key), handle);
                     handle
@@ -1691,9 +1797,10 @@ impl Files {
             let p = r.own.as_mut()?;
             p.alone = None;
             if std::mem::take(&mut p.left) {
+                p.is_written();
                 self.read_again(handle, r);
             }
-            Some(handle)
+            Some((handle, r.own.as_ref().filter(|_| r.flying > 0).and_then(|p| p.small.clone())))
         })
     }
 
@@ -1710,7 +1817,7 @@ impl Files {
         if r.flying > 0 {
             return;
         }
-        (r.flying, p.begun) = (1, false);
+        (r.flying, r.asked, p.begun) = (1, Some(Instant::now()), false);
         let load = Load { handle, tex: Tex::new(&self.card, &r.key, layout, 0), layout: layout.clone(), bytes: Bytes::At(p.address) };
         lock(&self.loads.0).push_back(load);
         self.loads.1.notify_one();
@@ -1720,9 +1827,11 @@ impl Files {
     fn load_plain(&self, l: &Load, address: u64) {
         self.counts.plain.fetch_add(1, Relaxed);
         // (Before a byte of it is read.)
-        if let Some(p) = self.books().get(l.handle).and_then(|r| r.own.as_mut()) {
+        let small = self.books().get(l.handle).and_then(|r| r.own.as_mut()).and_then(|p| {
             p.begun = true;
-        }
+            p.small.clone()
+        });
+        let small = small.as_ref().map(|s| (&**s, s.writes()));
         with_copy(address, l.layout.size as usize, |copy| {
             let new = {
                 let mut books = self.books();
@@ -1734,7 +1843,7 @@ impl Files {
                 }
             };
             match copy {
-                Some((_, bytes)) if new => self.load(l.handle, &l.tex, &l.layout, bytes),
+                Some((_, bytes)) if new => self.load(l.handle, &l.tex, &l.layout, bytes, small),
                 Some(_) => {
                     self.counts.same.fetch_add(1, Relaxed);
                     self.arrive(l.handle, None);
@@ -1745,6 +1854,10 @@ impl Files {
                 }
             }
         });
+        // (Behind what somebody may stand still for.)
+        if let Some((small, _)) = small {
+            small.stock_up();
+        }
     }
 
     /// Looks after the textures in the title's memory, a part of them at a time. Those no slot shows any more are forgotten. The memory of the others is
@@ -1753,6 +1866,7 @@ impl Files {
         let who = self.tell.get().and_then(Weak::upgrade);
         let now = self.frame.load(Relaxed);
         let mut looks = Vec::new();
+        let once = self.books_once.load(Relaxed);
         // (What they had may take the driver a while to let go: not while the handles are locked.)
         let mut gone = Vec::new();
         {
@@ -1761,6 +1875,13 @@ impl Files {
             let all: Vec<u64> = books.plain.values().copied().collect();
             let (mut bytes, first) = (0, round.1);
             for n in 0..all.len() {
+                // (Between two parts, whoever is blocked on the books is let in, if he comes within a millisecond: nothing but the round is held
+                // here, and nobody who has the books waits for that. A handle that is gone by then has another generation, and is passed over.)
+                if once && n > 0 && n % PART == 0 {
+                    drop(books);
+                    self.books.let_in();
+                    books = self.books();
+                }
                 let handle = all[(first + n) % all.len()];
                 let Some(r) = books.get(handle) else { continue };
                 if let Some(who) = &who {
@@ -1783,6 +1904,12 @@ impl Files {
             }
             round.0 = Instant::now();
         }
+        if !gone.is_empty()
+            && let Some(who) = &who
+        {
+            // (Nor are the textures lists had of them kept.)
+            self.small_in.write().unwrap_or_else(|e| e.into_inner()).retain(|&slot, &mut (turn, ..)| who.there(slot, turn));
+        }
         drop(gone);
         for (handle, address, bytes) in looks {
             let Some(sum) = with_copy(address, bytes, |copy| copy.map(|c| c.0)) else { continue };
@@ -1794,6 +1921,7 @@ impl Files {
             } else if p.seen.replace(sum) == Some(sum) {
                 self.counts.unsaid.fetch_add(1, Relaxed);
                 let what = format!("{address:#x}: {:?}", r.layout.as_ref().map(|l| l.desc));
+                p.is_written();
                 self.read_again(handle, r);
                 drop(books);
                 self.odd("a texture in memory the title wrote without a word", || what);
@@ -1972,7 +2100,7 @@ impl Files {
     fn lay(&self, l: &Load) {
         match &l.bytes {
             Bytes::Kept(bytes) => {
-                self.load(l.handle, &l.tex, &l.layout, bytes);
+                self.load(l.handle, &l.tex, &l.layout, bytes, None);
                 self.staged.fetch_sub(bytes.len(), Relaxed);
             }
             Bytes::At(address) => self.load_plain(l, *address),
@@ -2012,6 +2140,8 @@ impl Files {
         if let Some((room, used)) = budget {
             self.card.fetch_back(super::strayed::bytes(), used, room);
         }
+        // (What Windows moved out comes back by itself once there is room: so much less counts as ours.)
+        let budget = budget.map(|(room, used)| (room.saturating_sub(super::strayed::room_for_it()), used));
         let (_, spare) = self.card.memory();
         // (While some lie beside the card, those nobody shows go first.)
         let (beside, _) = self.card.memory_beside();
@@ -2137,7 +2267,7 @@ impl Files {
 
     /// The view of a handle is written into a slot in this turn: what there is to show, and it is told of everything that comes.
     pub(crate) fn view(&self, handle: u64, slot: u32, turn: u32, words: Option<&[u32; 10]>) -> Seen {
-        {
+        let (small, found) = {
             let mut books = self.books();
             let Some(r) = books.get(handle) else {
                 drop(books);
@@ -2151,24 +2281,36 @@ impl Files {
                 r.look_at = (2 * r.slots.len()).max(64);
             }
             r.slots.insert(slot, (turn, words.copied()));
+            // (What there is to show is read at once: the books are not taken a second time.)
+            (r.own.as_ref().and_then(|p| p.small.clone()), self.books_once.load(Relaxed).then(|| to_show(r, handle, words)))
+        };
+        if let Some(small) = small
+            && let Some(words) = small.view(words)
+        {
+            self.small_in.write().unwrap_or_else(|e| e.into_inner()).insert(slot, (turn, small, words));
         }
-        self.seen(handle, words)
+        match found {
+            Some(found) => seen_as(found, words),
+            None => self.seen(handle, words),
+        }
+    }
+
+    /// The small picture a slot shows in this turn, for a list to take along ([`Small::take`]). Nobody is waited for who has the books.
+    pub(super) fn small_in(&self, slot: u32, turn: u32) -> Option<(Arc<Small>, [u32; 10])> {
+        let all = self.small_in.read().unwrap_or_else(|e| e.into_inner());
+        all.get(&slot).filter(|s| s.0 == turn).map(|(_, small, words)| (small.clone(), *words))
     }
 
     /// What there is to show of a handle just now with these words.
     fn seen(&self, handle: u64, words: Option<&[u32; 10]>) -> Seen {
-        let (of, tex, coming) = {
+        let found = {
             let mut books = self.books();
             match books.get(handle) {
-                Some(r) => match &r.shown {
-                    Some(t) => (r.whose(handle), t.clone(), r.coming(words, t)),
-                    None if r.flying > 0 => return Seen::Coming,
-                    None => return Seen::Nothing,
-                },
-                None => return Seen::Nothing,
+                Some(r) => to_show(r, handle, words),
+                None => Err(Seen::Nothing),
             }
         };
-        Seen::Here { what: shown(of, &tex, words), coming }
+        seen_as(found, words)
     }
 
     /// What the books say of the textures a slot shows, for the log.
@@ -2236,7 +2378,7 @@ impl Files {
         let Some(mut books) = self.books.free() else { return };
         let mut wanted = |handle: u64| match who {
             For::Handle(h) => *h == handle,
-            For::Slot(slot) => books.get(handle).is_some_and(|r| r.slots.contains_key(slot)),
+            For::Slot(slot, _) => books.get(handle).is_some_and(|r| r.slots.contains_key(slot)),
         };
         {
             // (Those of a handle keep their order. Which handle's is laid out sooner is nobody's business.)
@@ -2248,17 +2390,91 @@ impl Files {
         self.card.first(wanted);
     }
 
+    /// The lines the log was told.
+    #[cfg(test)]
+    pub(crate) fn said(&self) -> Vec<String> {
+        lock(&self.long).said.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn somebody_waits(&self) -> bool {
+        self.card.is_waited_for()
+    }
+
     /// Waits until something is so that textures which arrive make so. Whether it is. What is waited for goes first, and so do those who bring it.
     ///
     /// It keeps to `limit` whatever another thread is at with the books, the loads or the jobs: they are only tried, about once in a millisecond. (Several
     /// tries may fail in a row where others wait as well: docs/PC_RENDER.md.) `so` must not wait for any of them either.
     pub(crate) fn wait(&self, limit: Duration, who: &For, mut so: impl FnMut() -> bool) -> bool {
-        /// It is looked for again so often: its rows may still be being laid out, and one the title writes itself may be wanted twice.
-        const LOOK: Duration = Duration::from_millis(1);
-        let end = Instant::now() + limit;
+        let began = Instant::now();
         if so() {
             return true;
         }
+        let mut stood = None;
+        let came = self.wait_until(began, limit, who, so, &mut stood);
+        self.long_wait(who, began.elapsed(), came, stood);
+        came
+    }
+
+    /// Whether a long wait may still have a line: only with the world there. (Before that there are many, and nobody feels them.)
+    fn tells(&self) -> bool {
+        (cfg!(test) || super::frames::world_drawn()) && slow::free(&self.long).is_some_and(|told| told.any_left())
+    }
+
+    /// How far a texture is that somebody has waited for so long, and what is before it. Nobody is waited for to learn that.
+    ///
+    /// Which texture a slot is to show is not known at once: of a game's 46,000 the title's own are asked, and `part` of all from number `from` on. The next part is asked when he who waits
+    /// looks again: to ask them all takes milliseconds, and whoever draws wants the books meanwhile.
+    fn stands(&self, who: &For, after: Duration, from: usize, part: usize) -> Stands {
+        #[cfg(test)]
+        self.looked.fetch_add(u64::from(part > 0), Relaxed);
+        let mut stands =
+            Stands { after, asked: from, lists: self.card.on_their_way(), held_back: self.card.holds_back(), engine: crate::engine::waits::who_waits(), ..Stands::default() };
+        let shows = self.tell.get().and_then(Weak::upgrade);
+        let Some(mut books) = self.books.free() else { return stands };
+        let handle = match who {
+            For::Handle(handle) => Some(*handle),
+            For::Slot(slot, _) => books.of_slot(*slot, from, part, &|turn| shows.as_ref().is_none_or(|s| s.there(*slot, turn))),
+        };
+        stands.asked += part;
+        let Some((handle, r)) = handle.and_then(|handle| Some((handle, books.get(handle)?))) else { return stands };
+        let flies = r.flying > 0;
+        stands.what = Some(What { key: r.key, own: r.own.is_some(), came: r.came, asked: r.asked.filter(|_| flies).map(|at| at.elapsed()) });
+        drop(books);
+        if !flies {
+            stands.way = Way::Over;
+            return stands;
+        }
+        stands.way = match slow::free(&self.loads.0).map(|loads| loads.iter().position(|l| l.handle == handle)) {
+            Some(Some(n)) => Way::ToLayOut(n),
+            Some(None) => self.card.way_of(handle),
+            None => Way::Unknown,
+        };
+        stands
+    }
+
+    /// A wait is over. If it was a long one the log says of what, with how it `stood` when it had become that (none: nobody looked yet, so now, but only among the title's own:
+    /// he has waited long enough).
+    fn long_wait(&self, who: &For, took: Duration, came: bool, stood: Option<Stands>) {
+        if took < brought::LONG || !self.tells() {
+            return;
+        }
+        let stands = stood.unwrap_or_else(|| self.stands(who, took, 0, 0));
+        if !lock(&self.long).worth(stands.what.as_ref()) {
+            return;
+        }
+        // SAFETY: no requirement.
+        let thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+        let line = brought::line(took, came, &stands, who, &format!("{thread} {}", super::busy::name(thread)));
+        #[cfg(test)]
+        lock(&self.long).said.push(line.clone());
+        tracing::info!("PC renderer: {line}");
+    }
+
+    fn wait_until(&self, began: Instant, limit: Duration, who: &For, mut so: impl FnMut() -> bool, stood: &mut Option<Stands>) -> bool {
+        /// It is looked for again so often: its rows may still be being laid out, and one the title writes itself may be wanted twice.
+        const LOOK: Duration = Duration::from_millis(1);
+        let end = began + limit;
         // (Before anything is looked at: whoever has it may be one of those who bring, with no processor to go on with. This gives him one.)
         let _lent = self.ranks.lend();
         let _waits = self.card.waits();
@@ -2268,6 +2484,12 @@ impl Files {
             if looked.is_none_or(|l| l.elapsed() >= LOOK) {
                 self.first(who);
                 looked = Some(Instant::now());
+            }
+            let after = began.elapsed();
+            // (Not if it has come: then he goes on. And one looks at a time, for those who bring want the books as well.)
+            if after >= brought::LONG && stood.as_ref().is_none_or(|stands| stands.what.is_none()) && !so() && self.tells() && !self.looks.swap(true, Relaxed) {
+                *stood = Some(self.stands(who, after, stood.as_ref().map_or(0, |stands| stands.asked), AT_A_TIME));
+                self.looks.store(false, Relaxed);
             }
             let done = lock(&self.done.0);
             if so() {
@@ -2302,6 +2524,29 @@ impl Files {
         }
         self.counts.released.fetch_add(1, Relaxed);
         books.remove(handle, self.frame.load(Relaxed))
+    }
+
+    #[cfg(test)]
+    pub(super) fn small_counts(&self) -> [u64; 4] {
+        self.card.small_counts()
+    }
+
+    /// The textures there are for the small picture of a slot, and how many of them no list has.
+    #[cfg(test)]
+    pub(super) fn small_textures(&self, slot: u32) -> (usize, usize) {
+        self.small_in.read().unwrap()[&slot].1.has_textures()
+    }
+
+    /// The next one that waits for it is laid out, and not sent to the card.
+    #[cfg(test)]
+    pub(super) fn lay_one(&self) {
+        let next = lock(&self.loads.0).pop_front();
+        self.lay(&next.expect("one that waits"));
+    }
+
+    /// How it holds that lists take small pictures along, for the log's regular lines.
+    pub(super) fn small_line(&self) -> String {
+        if self.takes_along { self.card.small_line() } else { String::new() }
     }
 
     pub(crate) fn line(&self) -> String {
@@ -2488,7 +2733,7 @@ impl Files {
         };
         let tex = layout.as_ref().filter(|_| !bytes.is_empty()).map(|l| Tex::new(&self.card, &key, l, 0));
         let mut r = Record::new(key, layout.clone(), Kind::Whole);
-        (r.latest, r.whole, r.flying) = (tex.clone(), true, u32::from(tex.is_some()));
+        (r.latest, r.whole, r.flying, r.asked) = (tex.clone(), true, u32::from(tex.is_some()), Some(Instant::now()));
         r.loaded = Some(Loading { named: false, told: false, objects: 0, start: bytes[..l.row_prefix_len.min(bytes.len())].into() });
         let Some(handle) = self.books().insert(r) else { return HANDLE };
         let (Some(tex), Some(layout)) = (tex, layout) else {
@@ -2501,7 +2746,7 @@ impl Files {
             self.loads.1.notify_one();
         } else {
             self.staged.fetch_sub(bytes.len(), Relaxed);
-            self.load(handle, &tex, &layout, bytes);
+            self.load(handle, &tex, &layout, bytes, None);
         }
         handle
     }
@@ -2585,6 +2830,7 @@ impl Files {
                 let Some(p) = r.own.as_mut() else { continue };
                 self.counts.written.fetch_add(1, Relaxed);
                 p.left = false;
+                p.is_written();
                 self.read_again(handle, r);
                 told.extend(r.slots.iter().map(|(&slot, &(turn, _))| (handle, slot, turn)));
             }
@@ -2603,6 +2849,9 @@ impl Files {
         for handle in all {
             if let Some(p) = books.get(handle).and_then(|r| r.own.as_mut()) {
                 p.left = true;
+                if let Some(small) = &p.small {
+                    small.is_left();
+                }
             }
         }
     }

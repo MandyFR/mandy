@@ -461,7 +461,7 @@ mod tests {
         let of = |repair: Repair| rows::ROWS.iter().filter(|row| row.repair == repair).count();
         assert_eq!(REPAIRS.map(|(repair, _)| of(repair)), [1, 18, 17, 2, 31, 2, 1, 1, 1, 1, 1, 1, 1, 16, 6, 1, 2]);
         assert_eq!(count(rows::ROWS, &ROWS_MET, chosen("").0).0, 71);
-        assert_eq!((of(Time), chosen("1").0 & Time.bit()), (42, 0));
+        assert_eq!((of(Time), chosen("1").0 & Time.bit()), (70, 0));
         let mut places: Vec<(u32, usize, usize)> = Vec::new();
         for row in rows::ROWS {
             let (at, length) = row.function;

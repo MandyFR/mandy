@@ -42,6 +42,19 @@ fn bytes<T>(at: *const T, count: u32) -> String {
     })
 }
 
+/// Where a copy goes or comes from, by its fields. (The four bytes behind its kind and the last four are nobody's, and of a part of a texture all that would say
+/// how rows lie in a buffer.)
+fn place(at: *const D3D12_TEXTURE_COPY_LOCATION) -> String {
+    // SAFETY: what the list was given: its kind says which of the two stands there.
+    unsafe {
+        let of = (*at).pResource.as_ref().map_or(std::ptr::null_mut(), |r| r.as_raw());
+        match (*at).Type {
+            D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT => format!("{of:?} {:?}", (*at).Anonymous.PlacedFootprint),
+            _ => format!("{of:?} part {}", (*at).Anonymous.SubresourceIndex),
+        }
+    }
+}
+
 /// The words of a texture's barrier.
 const TEXTURES: usize = std::mem::offset_of!(D3D12_TEXTURE_BARRIER, Flags) / 4 + 1;
 
@@ -84,7 +97,7 @@ impl ID3D12GraphicsCommandList_Impl for Told_Impl {
         self.is(format!("copy {:?} {b} {:?} {d} {e}", raw(&a), raw(&c)));
     }
     fn CopyTextureRegion(&self, to: *const D3D12_TEXTURE_COPY_LOCATION, x: u32, y: u32, z: u32, from: *const D3D12_TEXTURE_COPY_LOCATION, part: *const D3D12_BOX) {
-        self.is(format!("copy {}to {x} {y} {z} from {}part {}", bytes(to, 1), bytes(from, 1), bytes(part, 1)));
+        self.is(format!("copy {} to {x} {y} {z} from {} cut {}", place(to), place(from), bytes(part, 1)));
     }
     fn CopyResource(&self, a: Res, b: Res) {
         self.is(format!("copy {:?} {:?}", raw(&a), raw(&b)));
@@ -371,9 +384,12 @@ fn records(l: &ID3D12GraphicsCommandList7, n: u32) {
         drop(textures);
         l.CopyBufferRegion(&*buffer(1), far, &*buffer(2), 5, 6);
         l.CopyResource(&*buffer(3), &*buffer(4));
-        let location = |k: usize| ManuallyDrop::new(D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&buffer(k)), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: Default::default() } });
-        l.CopyTextureRegion(&*location(5), 1, 2, n, &*location(6), Some(&D3D12_BOX { left: 1, top: 2, front: 3, right: 4, bottom: 5, back: n }));
-        l.CopyTextureRegion(&*location(5), 1, 2, 3, &*location(6), None);
+        let location = |k: usize, kind, what| ManuallyDrop::new(D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&buffer(k)), Type: kind, Anonymous: what });
+        let laid = D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: far, Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R16_UINT, Width: 6, Height: n, Depth: 8, RowPitch: 9 } };
+        let texels = location(5, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: n });
+        let rows = location(6, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: laid });
+        l.CopyTextureRegion(&*texels, 1, 2, n, &*rows, Some(&D3D12_BOX { left: 1, top: 2, front: 3, right: 4, bottom: 5, back: n }));
+        l.CopyTextureRegion(&*rows, 1, 2, 3, &*texels, None);
         let queries = at::<ID3D12QueryHeap>(object(10));
         l.BeginQuery(&*queries, D3D12_QUERY_TYPE_OCCLUSION, n);
         l.EndQuery(&*queries, D3D12_QUERY_TYPE_OCCLUSION, n);
@@ -516,7 +532,7 @@ fn where_nothing_is_said_the_processor_decides() {
     let _alone = alone();
     assert!(wanted(false, true) && !wanted(false, false));
     if std::env::var_os(SWITCH).is_none() {
-        assert_eq!(on(), super::super::tick::has_room());
+        assert_eq!(on(), super::super::tick::has_room_to_note());
         assert!(on() || job(LIGHTING).is_none() && !begins());
     }
 }

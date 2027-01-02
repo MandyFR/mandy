@@ -448,7 +448,7 @@ fn compiled_for(head: &[u8], places: &Places, files: &[PathBuf], amd: bool) -> b
     }
     ready.no_longer();
     if lost && mark.is_some_and(|mark| mark.settle()) {
-        tracing::info!("PC renderer: some of what the driver had finished is gone: all pipelines are looked at again before play, and what is missing is made");
+        tracing::info!("PC renderer: some of what the driver had finished is gone: what is missing is made before play");
     }
     // (What earlier starts took, beside the folder of the pipelines: `apps/game/src/play.rs` goes by it, too.)
     let times = places.pipelines.with_file_name(Times::FILE);
@@ -568,14 +568,17 @@ fn compiled_for(head: &[u8], places: &Places, files: &[PathBuf], amd: bool) -> b
 
 /// What of this program a preparation goes by, besides the files ([`depends`]). A new version has other programs of its own and other lists: without those
 /// here it would take the last one's preparation for whole, and compile them in the middle of play. `finer` ([`super::samplers::programs_finer`]):
-/// pipelines with other samplers have other names. (Without it nothing is added: that preparation is whole already.)
-fn goes_by(head: &[u8]) -> Vec<u8> {
-    goes_by_with(head, super::samplers::programs_finer())
+/// pipelines with other samplers have other names. (Without it nothing is added: that preparation is whole already.) `listed` ([`super::list_bias::wanted`]): so
+/// have shadows that are kept without their depth bias. (Whether the card can, nobody knows yet here. Where it cannot they are all there, and that is seen at once.)
+/// `leaves` ([`renewed::leaves_asked_for`]): as with the samplers, and nothing where nobody asked.
+pub(super) fn goes_by(head: &[u8]) -> Vec<u8> {
+    goes_by_with(head, super::samplers::programs_finer(), super::list_bias::wanted(), renewed::leaves_asked_for())
 }
 
-fn goes_by_with(head: &[u8], finer: bool) -> Vec<u8> {
+fn goes_by_with(head: &[u8], finer: bool, listed: bool, leaves: &[u8]) -> Vec<u8> {
+    let bias: &[u8] = if listed { b"the depth bias in lists" } else { b"" };
     let aniso = if finer { [b"16 texels in programs but compute", &super::sampler_places::mark()[..]].concat() } else { Vec::new() };
-    [head, usual::NAMES, created::ELSEWHERE, &(created::elsewhere().len() as u64).to_le_bytes(), &renewed::named().to_le_bytes(), &super::shorter::named().to_le_bytes(), &super::rectangles::named().to_le_bytes(), QUAD_MASK_SHADER, &aniso].concat()
+    [head, usual::NAMES, created::ELSEWHERE, &(created::elsewhere().len() as u64).to_le_bytes(), &renewed::named().to_le_bytes(), &super::shorter::named().to_le_bytes(), &super::rectangles::named().to_le_bytes(), QUAD_MASK_SHADER, bias, &aniso, leaves].concat()
 }
 
 /// What was met on other PCs ([`created::elsewhere`]) and this pack has the programs of.
@@ -1247,6 +1250,7 @@ fn all(
         std::env::var(of).unwrap_or_default().split(',').filter_map(|name| Name::from_str_radix(name, 16).ok()).collect()
     });
     let behind = Mutex::new(HashSet::<usize>::new());
+    let shadows = Mutex::new(HashSet::<Name>::new());
     let looked = each(wanted.len(), threads, &mut looks, &|i| match pipelines.missing(&wanted[i].1.0, wanted[i].1.1) {
         Ok((Missing::Nothing, _)) => {
             // (The least of them, for whoever has to know whether the card is well.)
@@ -1258,6 +1262,8 @@ fn all(
         Ok((Missing::Never, _)) => drop(never.fetch_add(1, Relaxed)),
         Ok((_, name)) if given_up.contains(&name) => lock(&failed).push(format!("{name:032x}: it is left to the game, for the driver was at it for too long or there was no memory for it alone")),
         Ok((_, name)) if twice.iter().any(|(of, ..)| *of == name) => drop(never.fetch_add(1, Relaxed)),
+        // (Of those that differ in their depth bias alone one is enough.)
+        Ok((_, name)) if pipelines.listed(&wanted[i].1.0) && !lock(&shadows).insert(name) => {}
         Ok((what, name)) => {
             lock(&missing).push((i, what));
             if once.contains(&name) {

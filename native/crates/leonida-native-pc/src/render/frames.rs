@@ -246,7 +246,7 @@ pub(super) fn shown() {
             let within = took + 2 * usual;
             let tick = super::tick::longest(within);
             let waited = crate::engine::waits::longest(tick.as_ref().map(|t| [t.began, t.ended]), within);
-            let parts = [tick.map(|t| t.line), waited, since.map(|s| s.to_string())];
+            let parts = [tick.map(|t| t.line), waited, crate::engine::longest::line(within), since.map(|s| s.to_string())];
             (took, line, parts.into_iter().flatten().map(|p| format!("; {p}")).collect::<String>())
         });
         let past = rate.one(now, drawn);
@@ -492,6 +492,8 @@ mod tests {
 
     #[test]
     fn the_world_is_a_frame_of_many_draws() {
+        // (Another test says that the screen is another.)
+        let _alone = super::super::refresh::alone();
         for draws in [300, 900, 1899] {
             ends(draws);
             assert!(!world_drawn());

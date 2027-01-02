@@ -30,10 +30,12 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
+use super::brought::Reader;
 use super::cvv;
 use super::decode::{self, BufferView, Form, Why};
 use super::fast::Map;
 use super::files::{self, FileTexture, Files, For, Seen, Shows};
+use super::files_card::small::{Small, Taken};
 use super::fresh::{Behind, Of};
 use super::ours::{self, Kind};
 use super::places::Places;
@@ -125,6 +127,12 @@ pub(crate) struct Mapped {
     pub(crate) short: u64,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What lies in memory as a test's thread is given it, over and over: nobody promises that new memory is nought.
+    pub(crate) static OLD: std::cell::Cell<Option<[u32; 4]>> = const { std::cell::Cell::new(None) };
+}
+
 impl Mapped {
     pub(crate) fn new(device: &ID3D12Device, bytes: u64) -> Result<Mapped, String> {
         let desc = D3D12_RESOURCE_DESC {
@@ -164,6 +172,10 @@ impl Mapped {
             }
             let mut cpu = std::ptr::null_mut();
             resource.Map(0, None, Some(&mut cpu)).map_err(err("its mapping"))?;
+            #[cfg(test)]
+            if let Some(old) = OLD.get() {
+                (0..bytes as usize / 4).for_each(|n| cpu.cast::<u32>().add(n).write(old[n % 4]));
+            }
             Ok(Mapped { va: resource.GetGPUVirtualAddress(), cpu: cpu as usize, resource, bytes, short: 0 })
         }
     }
@@ -404,6 +416,22 @@ unsafe fn sum(address: u64, size: u32) -> u64 {
 enum Keep {
     Ours(Arc<Tex>),
     File(FileTexture),
+    /// What a list took along ([`Views::took_along`]): no lasting slot shows it.
+    Along(Taken),
+}
+
+/// Beside a texture's address in [`Views::stands_in`] (an interface lies on 8 bytes at least): the slot was seen to keep that very texture. Whoever writes
+/// the slot's view writes the address without it, and whoever changes what the slot keeps takes it away under the lock it is set under.
+/// (Origin: `native/NOTICE.md`.)
+const SEEN_KEPT: usize = 1;
+/// `0`: every slot that shows a texture is looked at in each round.
+const LOOK_ONCE: &str = "LEONIDA_NATIVE_RENDER_LOOK_ONCE";
+
+/// Whether a slot where this stands has to be looked at: it shows a texture, and its view or what it keeps has changed since it was found right.
+#[inline]
+fn unsure(stands: usize) -> bool {
+    // (Not two branches: slots with a texture and without lie side by side in no order.)
+    (stands != 0) & (stands & SEEN_KEPT == 0)
 }
 
 /// How long work that is done only once waits for a texture whose bytes are on their way ([`Views::bring`]).
@@ -575,8 +603,10 @@ pub(crate) struct Views {
     pub(crate) tables: Arc<Mapped>,
     /// What each slot is asked for with every view of every draw.
     slots: Arc<[Slot]>,
-    /// The texture whose view stands in a persistent slot, by its interface's address (0: none), whether the slot keeps it or not.
+    /// The texture whose view stands in a persistent slot, by its interface's address (0: none), whether the slot keeps it or not ([`SEEN_KEPT`]).
     stands_in: Box<[AtomicUsize]>,
+    /// A slot found to keep what it shows is not looked at again until one of the two changes.
+    look_once: bool,
     /// The format (upper 16 bits) and dimension (lower 16 bits) of each persistent texture UAV.
     /// Allocated only for the empty UAV experiment.
     texture_uavs: Box<[AtomicU32]>,
@@ -606,6 +636,8 @@ pub(crate) struct Views {
     any_late: AtomicUsize,
     /// Calls the card is through with, as far as that is known. All of them where it does not matter.
     known: AtomicU64,
+    /// What each slot keeps open of the title's own memory ([`Space::pin`]; 0: nothing). None where that is open as a whole ([`pieces::later`]).
+    pins: Box<[AtomicU64]>,
     keeps: Box<[Mutex<Map<u32, Keep>>]>,
     /// What was written over, until no list reads it: since which frame, and from which heap on it is not shown ([`Heaps::gone_from`]).
     old: Mutex<VecDeque<(u64, u64, Keep)>>,
@@ -677,6 +709,7 @@ impl Views {
             places: Places::new(TITLE, slots.clone()),
             slots,
             stands_in: (0..TITLE).map(|_| AtomicUsize::new(0)).collect(),
+            look_once: !std::env::var(LOOK_ONCE).is_ok_and(|v| v.trim() == "0"),
             texture_uavs: (0..tracked_uavs).map(|_| AtomicU32::new(0)).collect(),
             vacant: Mutex::default(),
             seconds: Mutex::default(),
@@ -689,6 +722,7 @@ impl Views {
             seen_in: Mutex::default(),
             empty: Mutex::default(),
             turns: (0..TITLE).map(|_| AtomicU32::new(0)).collect(),
+            pins: (0..if pieces::later() { TITLE } else { 0 }).map(|_| AtomicU64::new(0)).collect(),
             keeps: (0..SHARDS).map(|_| Mutex::new(Map::default())).collect(),
             old: Mutex::new(VecDeque::new()),
             frame: AtomicU64::new(0),
@@ -740,7 +774,7 @@ impl Views {
         }
         v.says(ARENA, 0, 0, 0, 1);
         // (Nobody has any of them yet.)
-        v.heaps.all().iter().for_each(|h| v.copy_into(&h.heap, 0, 0, SLOTS));
+        v.heaps.all().for_each(|h| v.copy_into(&h.heap, 0, 0, SLOTS));
         Ok(v)
     }
 
@@ -832,7 +866,7 @@ impl Views {
                 Some(at) => format!("behind the end of the heap of {what}, as place {} of {count}", at / step),
             })
         };
-        let views = self.heaps.all().iter().enumerate().map(|(n, h)| (&h.heap, SLOTS, format!("views {}", n + 1)));
+        let views = self.heaps.all().enumerate().map(|(n, h)| (&h.heap, SLOTS, format!("views {}", n + 1)));
         let all: Vec<_> = views.chain([(&self.samplers, SAMPLER_SLOTS, "samplers".to_owned())]).filter_map(|(heap, count, what)| of(heap, count, &what)).collect();
         (!all.is_empty()).then(|| all.join("; "))
     }
@@ -1056,6 +1090,9 @@ impl Views {
             return false;
         }
         let count = u64::from(v.count).min(room / element) as u32;
+        if v.unordered {
+            self.space.card_writes(v.address, u64::from(count) * element);
+        }
         self.put(slot, to, |here| {
             // SAFETY: a view inside a live window, in our own heap.
             unsafe {
@@ -1116,6 +1153,9 @@ impl Views {
             // A card of a PC takes constants from multiples of 256 bytes only. For those between them (in the game's files they begin on 16) the
             // recorder makes copies, where a program wants more than their short address.
             if va % 256 == 0 {
+                if va == self.space.va(address) {
+                    self.lasts(slot, address, u64::from(size));
+                }
                 desc = D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: va, SizeInBytes: size.min(65536).next_multiple_of(256) };
             } else {
                 self.counts.off.fetch_add(1, Relaxed);
@@ -1186,6 +1226,10 @@ impl Views {
             let wants = if ring { Wants::Always("a draw's view") } else { Wants::Perhaps };
             if let Err(why) = self.space.show(address, len, wants) {
                 self.why(&format!("memory that cannot be shown: {}", why.split(" at ").next().unwrap_or(&why)));
+                if !ring && pieces::later() {
+                    // (It may only be that it could not be opened just now: the view is looked at again.)
+                    self.waits_bare(slot, says);
+                }
                 return;
             }
         }
@@ -1195,9 +1239,40 @@ impl Views {
             }
         } else if !ring && !last {
             // (The engine writes a buffer's views before it says that it made it.)
-            let turn = self.turns[slot as usize].load(Relaxed);
-            self.bare.lock().unwrap_or_else(|e| e.into_inner()).push((Instant::now(), slot, turn, says.clone()));
-            self.any_bare.store(true, Relaxed);
+            self.waits_bare(slot, says);
+        }
+    }
+
+    /// Nothing stands behind what a persistent slot shows yet: [`Self::settle`] looks again.
+    fn waits_bare(&self, slot: u32, says: &Says) {
+        let turn = self.turns[slot as usize].load(Relaxed);
+        self.bare.lock().unwrap_or_else(|e| e.into_inner()).push((Instant::now(), slot, turn, says.clone()));
+        self.any_bare.store(true, Relaxed);
+    }
+
+    /// The slot shows these bytes: what of them is the title's own memory is open for as long as it does. (A draw's: for as long as its list lives.)
+    fn lasts(&self, slot: u32, address: u64, len: u64) {
+        if !pieces::later() {
+            return;
+        }
+        if Self::of_ring(slot) {
+            self.space.also(address, len);
+        } else if let Some(pin) = self.pins.get(slot as usize) {
+            let before = pin.swap(self.space.pin(address, len), AcqRel);
+            if before != 0 {
+                self.space.unpin(before);
+            }
+        }
+    }
+
+    fn unpin(&self, slot: u32) {
+        if let Some(pin) = self.pins.get(slot as usize)
+            && pin.load(Relaxed) != 0
+        {
+            let before = pin.swap(0, AcqRel);
+            if before != 0 {
+                self.space.unpin(before);
+            }
         }
     }
 
@@ -1264,9 +1339,16 @@ impl Views {
         if Self::of_ring(slot) {
             return 0;
         }
+        self.unpin(slot);
         let mut shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
         let turn = self.turns.get(slot as usize).map_or(0, |t| t.fetch_add(1, Relaxed) + 1);
         self.slots[slot as usize].waits.store(0, Release);
+        // (It is set under this lock only.)
+        if let Some(stands) = self.stands_in.get(slot as usize)
+            && stands.load(Relaxed) & SEEN_KEPT != 0
+        {
+            stands.fetch_and(!SEEN_KEPT, Release);
+        }
         let before = match keep {
             Some(k) => shard.insert(slot, k),
             None => shard.remove(&slot),
@@ -1380,23 +1462,52 @@ impl Views {
 
     /// Whether `kept`, which is the slot's shard, has what the slot shows.
     fn keeps_shown(&self, slot: u32, kept: &Map<u32, Keep>) -> bool {
-        let is = |r: &ID3D12Resource| r.as_raw() as usize == self.stands_in[slot as usize].load(Acquire);
+        let is = |r: &ID3D12Resource| r.as_raw() as usize == self.stands_in[slot as usize].load(Acquire) & !SEEN_KEPT;
         match kept.get(&slot) {
             Some(Keep::Ours(t)) => is(&t.resource) || t.twins().is_some_and(|t| t.of.iter().flatten().any(is)),
             Some(Keep::File(t)) => is(t.resource()),
+            Some(Keep::Along(t)) => is(t.resource()),
             None => false,
         }
+    }
+
+    /// Whether what was found right is not looked at again ([`LOOK_ONCE`]).
+    fn looks_once(&self) -> bool {
+        if super::ab::runs() { super::ab::ab_on!("LEONIDA_NATIVE_RENDER_LOOK_ONCE", self.look_once) } else { self.look_once }
+    }
+
+    /// The same, and if what the slot shows is the texture it keeps itself, that is noted beside the address ([`SEEN_KEPT`]). (What is beside a texture,
+    /// its twins, comes and goes while the slot keeps the texture: that is looked at every time.)
+    fn found_kept(&self, slot: u32, kept: &Map<u32, Keep>) -> bool {
+        let stands = &self.stands_in[slot as usize];
+        let stood = stands.load(Acquire);
+        let itself = match kept.get(&slot) {
+            Some(Keep::Ours(t)) => t.resource.as_raw() as usize,
+            Some(Keep::File(t)) => t.resource().as_raw() as usize,
+            Some(Keep::Along(t)) => t.resource().as_raw() as usize,
+            None => 0,
+        };
+        if stood == 0 || itself != stood & !SEEN_KEPT {
+            return stood == 0 || self.keeps_shown(slot, kept);
+        }
+        if self.looks_once() {
+            // (Not if somebody has just written another view: that one is looked at in the next round.)
+            let _ = stands.compare_exchange(stood, stood | SEEN_KEPT, Release, Relaxed);
+        }
+        true
     }
 
     /// Those of `slots` that show a texture they do not keep alive, by shards: each is locked once for all of its slots, not once for every slot.
     /// (Origin: `native/NOTICE.md`.)
     fn stale_of(&self, slots: std::ops::Range<u32>) -> Vec<u32> {
-        let mut stale = Vec::new();
+        let (mut stale, once) = (Vec::new(), self.looks_once());
+        // (Without a mark nothing else is asked. In a run that turns the switch there may be marks of the turn before.)
+        let looks = |stands: usize| if once { unsure(stands) } else { stands != 0 };
         for first in slots.start..slots.end.min(slots.start + SHARDS as u32) {
             let mut kept = None;
-            for slot in (first..slots.end).step_by(SHARDS).filter(|&slot| self.stands_in[slot as usize].load(Acquire) != 0) {
+            for slot in (first..slots.end).step_by(SHARDS).filter(|&slot| looks(self.stands_in[slot as usize].load(Acquire))) {
                 let kept = kept.get_or_insert_with(|| self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner()));
-                if !self.keeps_shown(slot, kept) {
+                if !self.found_kept(slot, kept) {
                     stale.push(slot);
                 }
             }
@@ -1479,8 +1590,11 @@ impl Views {
     /// As [`Self::read`], for every record of the heap.
     pub(crate) unsafe fn given_back(&self, place: u32, record: u64) {
         // (Most show buffers, or a file's texture that is gone already.)
+        let pinned = self.pins.get(place as usize).is_some_and(|pin| pin.load(Relaxed) != 0);
         match self.keeps[place as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner()).get(&place) {
-            None => return,
+            None if !pinned => return,
+            // (A buffer in the title's own memory, which stays open for it.)
+            None => {}
             Some(Keep::Ours(t)) if Arc::strong_count(t) == 1 => {
                 self.counts.ended.fetch_add(1, Relaxed);
                 self.counts.ended_bytes.fetch_add(t.bytes, Relaxed);
@@ -1551,6 +1665,11 @@ impl Views {
     /// `last`: as for [`Self::stands`]. `single`: the engine wrote the record of a lasting view by itself. It does so in place whenever it has more or fewer levels
     /// of a texture it streams, while lists that read the view before are on their way. So that one waits for the next heap where a texture of the files is shown.
     fn describe_with(&self, slot: u32, r: &Says, last: bool, single: bool) {
+        self.describe_or_give(slot, r, last, single, None);
+    }
+
+    /// `along`: where a small picture goes that somebody may take along ([`Self::transient_or_along`]).
+    fn describe_or_give(&self, slot: u32, r: &Says, last: bool, single: bool, along: Option<&mut Option<(Arc<Small>, [u32; 10])>>) {
         match r {
             Says::Constant { address, size } => {
                 self.counts.constants.fetch_add(1, Relaxed);
@@ -1577,7 +1696,7 @@ impl Views {
                         } else if files::is_handle(address) {
                             self.streamed(slot, address, desc.as_ref(), single);
                         } else {
-                            self.in_memory(slot, address, &shape, desc.as_ref(), single);
+                            self.in_memory(slot, address, &shape, desc.as_ref(), single, along);
                         }
                     }
                     None => {
@@ -1613,7 +1732,7 @@ impl Views {
                     match self.textures.copied_at(address).map(|o| (o, resources::what(o))) {
                         Some((object, Some(What::Texture { desc: shape, .. }))) => self.own(slot, object, &shape, Some(&words), false),
                         _ if files::is_handle(address) => self.streamed(slot, address, Some(&words), single),
-                        _ => self.in_memory(slot, address, resource, Some(&words), single),
+                        _ => self.in_memory(slot, address, resource, Some(&words), single, along),
                     }
                 }
             }
@@ -1780,6 +1899,22 @@ impl Views {
         }
     }
 
+    /// The same, but a small picture that is on its way to the card because the title wrote it is given to the caller, with the view's words: his list may take it along
+    /// ([`Self::took_along`]). Then nothing is written into the slot. `None`: what there is to see is in it.
+    ///
+    /// # Safety
+    /// As [`Self::record`].
+    pub(super) unsafe fn transient_or_along(&self, slot: u32, record: u64) -> Option<(Arc<Small>, [u32; 10])> {
+        self.counts.transient.fetch_add(1, Relaxed);
+        let mut along = None;
+        // SAFETY: the caller's.
+        match unsafe { self.read(record) } {
+            Some(r) => self.describe_or_give(slot, &r, false, false, Some(&mut along)),
+            None => self.null(slot, 4),
+        }
+        along
+    }
+
     /// The bytes a view made for one draw shows, if it is one of raw bytes for shaders to read: their address and number.
     ///
     /// # Safety
@@ -1851,6 +1986,7 @@ impl Views {
             }
             stands = self.space.backed(v.address, len);
         }
+        self.lasts(slot, v.address, v.bytes());
         self.buffer_to(slot, v, if plainly { To::Now } else { To::Seen }) && stands
     }
 
@@ -1903,6 +2039,7 @@ impl Views {
         match shard.get(&slot)? {
             Keep::Ours(t) => Some((t.view(None, false)?.0, Some(t.clone()))),
             Keep::File(t) => Some((t.words, None)),
+            Keep::Along(_) => None,
         }
     }
 
@@ -1931,6 +2068,12 @@ impl Views {
         self.ring_heap(slot).at(slot)
     }
 
+    /// Where a slot's view lies in the heap the card does not see, which has all of them.
+    #[cfg(test)]
+    pub(super) fn beside_all(&self, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        self.plain.at(slot)
+    }
+
     /// The texture a slot's view really shows, for people. (A slot of the ring does not say.)
     pub(crate) fn shown(&self, slot: u32) -> Option<String> {
         if Self::of_ring(slot) {
@@ -1940,6 +2083,7 @@ impl Views {
         shard.get(&slot).map(|k| match k {
             Keep::Ours(t) => format!("tex{}", t.id),
             Keep::File(t) => super::listing::file(t),
+            Keep::Along(_) => "a list's own".into(),
         })
     }
 
@@ -2037,6 +2181,7 @@ impl Views {
         match decode::buffer(words, unordered, memory) {
             Ok(v) => {
                 self.stands(slot, v.address, v.own_bytes(), says, last);
+                self.lasts(slot, v.address, v.bytes());
                 self.buffer(slot, &v);
             }
             Err(why) => {
@@ -2153,9 +2298,18 @@ impl Views {
     }
 
     /// A view of a texture the title fills itself, in memory of its own.
-    fn in_memory(&self, slot: u32, address: u64, shape: &[u32; 14], words: Option<&[u32; 10]>, single: bool) {
-        match self.files.plain(address, shape) {
-            Some(handle) => self.streamed(slot, handle, words, single),
+    fn in_memory(&self, slot: u32, address: u64, shape: &[u32; 14], words: Option<&[u32; 10]>, single: bool, along: Option<&mut Option<(Arc<Small>, [u32; 10])>>) {
+        match self.files.plain_or_along(address, shape) {
+            Some((handle, small)) => {
+                if let Some(along) = along {
+                    *along = small.and_then(|small| small.view(words).map(|words| (small, words)));
+                    if along.is_some() {
+                        self.counts.files.fetch_add(1, Relaxed);
+                        return;
+                    }
+                }
+                self.streamed(slot, handle, words, single);
+            }
             None => {
                 self.turn(slot, None);
                 self.why_of("a texture in the title's memory that nobody can lay out", || format!("slot {slot}: {address:#x}, {shape:x?}"));
@@ -2176,6 +2330,7 @@ impl Views {
             self.waits_for(slot, coming);
             return false;
         }
+        self.unpin(slot);
         match &what {
             // (A place that shows nothing may be read by work that is done only once, and one that shows another texture is read for this one: where new memory has to wait, both have it
             // with the next lists all the same.)
@@ -2197,6 +2352,53 @@ impl Views {
         true
     }
 
+    /// Whether a texture of the files is on its way to the slot, be it worth waiting for or not.
+    #[inline]
+    pub(super) fn is_on_its_way(&self, slot: u32) -> bool {
+        self.slots[slot as usize].waits.load(Acquire) & COMING != 0
+    }
+
+    /// A small picture of the title's that is on its way to the slot, for a list to take along ([`files_card::small`](super::files_card::small)): the slot's turn, the picture,
+    /// and the view's words.
+    pub(super) fn to_take_along(&self, slot: u32) -> Option<(u32, Arc<Small>, [u32; 10])> {
+        // (Who knows the slot's picture is asked, and not whether the title wrote it since the view was: the view may be younger.)
+        if !self.is_on_its_way(slot) {
+            return None;
+        }
+        let turn = self.turns[slot as usize].load(Acquire);
+        let (small, words) = self.files.small_in(slot, turn)?;
+        Some((turn, small, words))
+    }
+
+    /// Slot `to` of the ring shows what the open list took along. (Whoever records keeps that as long as the list is open.)
+    pub(super) fn took_along(&self, to: u32, taken: &Taken, words: &[u32; 10]) {
+        // (A draw's own view: only lists that are sent after this read it, so nobody waits for its memory on a Mac.)
+        self.texture(to, taken.resource(), Some(words), false, To::Now, (0, Of::Files, false));
+    }
+
+    /// The list that took this along has ended: it is kept until the card is through with that.
+    pub(super) fn keeps_along(&self, taken: Taken) {
+        self.past(Keep::Along(taken), To::Now);
+    }
+
+    /// How often somebody waited for a texture ([`Self::bring`]), and how often in vain.
+    #[cfg(test)]
+    pub(super) fn waited_so_far(&self) -> [u64; 2] {
+        [&self.counts.brought, &self.counts.without].map(|n| n.load(Relaxed))
+    }
+
+    /// The textures lists took along that are kept for them.
+    #[cfg(test)]
+    pub(super) fn kept_along(&self) -> Vec<usize> {
+        let old = self.old.lock().unwrap_or_else(|e| e.into_inner());
+        old.iter().filter_map(|(.., k)| if let Keep::Along(t) = k { Some(t.resource().as_raw() as usize) } else { None }).collect()
+    }
+
+    /// Whether the slot is still in this turn.
+    pub(super) fn is_in_turn(&self, slot: u32, turn: u32) -> bool {
+        self.turns[slot as usize].load(Acquire) == turn
+    }
+
     /// Whether the slot waits for a texture of the files that is worth waiting for ([`Self::bring`]).
     #[inline]
     pub(crate) fn is_coming(&self, slot: u32) -> bool {
@@ -2207,7 +2409,8 @@ impl Views {
     /// lets go of that one. (On the console the bytes are there by then; here they go to the card first.) So a texture whose bytes are on their way
     /// is waited for, up to [`BRING`] and by one alone; one that is not there at all is not. One the title keeps writing is no such work: it is waited
     /// for no longer than [`BRING_AGAIN`].
-    pub(crate) fn bring(&self, slot: u32) {
+    /// `by`: the program that reads it, for the log.
+    pub(crate) fn bring(&self, slot: u32, by: Option<Reader>) {
         let began = Instant::now();
         let waits = &self.slots[slot as usize].waits;
         let now = waits.load(Acquire);
@@ -2215,7 +2418,7 @@ impl Views {
         // (One the title writes itself may be written faster than it is brought. The next to come may have been read before the last write, the one
         // behind it was not: nobody waits for a third.)
         let there = |w: u8| w & COMING == 0 || w & WRITTEN != 0 && (w / CAME + COUNTED - first) % COUNTED >= 2;
-        let came = self.files.wait(limit, &For::Slot(slot), || there(waits.load(Acquire)));
+        let came = self.files.wait(limit, &For::Slot(slot, by), || there(waits.load(Acquire)));
         let took = began.elapsed().as_micros() as u64;
         let c = &self.counts;
         let n = if came { &c.brought } else { &c.without }.fetch_add(1, Relaxed);
@@ -2428,7 +2631,7 @@ impl Views {
             format!("; {} typed empty texture UAVs written", c.empty_uavs_kept.load(Relaxed))
         };
         format!(
-            "views: {} own slots of borrowers emptied, {} slots found with a texture they did not keep; {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many (not handed out: what wanted them was left out), {} waited for; showing nothing: {n:?}; {naming} slots name something by a short address, in {named} granules of the second ones{kept}{} ({} times since the start what came was there already, {} times the engine's own writes put something else in place of a texture of the files at once){}",
+            "views: {} own slots of borrowers emptied, {} slots found with a texture they did not keep; {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many (not handed out: what wanted them was left out), {} waited for; showing nothing: {n:?}; {naming} slots name something by a short address, in {named} granules of the second ones{kept}{} ({} times since the start what came was there already, {} times the engine's own writes put something else in place of a texture of the files at once){}{}",
             c.vacated.load(Relaxed),
             c.stale.load(Relaxed),
             c.ended.load(Relaxed),
@@ -2467,6 +2670,7 @@ impl Views {
             c.files_same.load(Relaxed),
             c.replaced.load(Relaxed),
             self.heaps.line(),
+            self.files.small_line(),
         )
     }
 }
@@ -2924,12 +3128,39 @@ mod tests {
             v.turn(slot, None);
             assert!(v.is_stale(slot));
         }
-        v.stands_in[1006].store(0xdead_beef, Release);
+        v.stands_in[1006].store(0xdead_bee0, Release);
         let mut found = v.stale_of(all.start..1399);
         found.sort_unstable();
         assert_eq!(found, all.clone().filter(|&slot| slot < 1399 && v.is_stale(slot)).collect::<Vec<_>>());
         assert_eq!(found, [1003, 1006, 1063, 1003 + 3 * SHARDS as u32]);
         assert_eq!((v.stale_of(1399..1400), v.stale_of(5..5)), (vec![1399], vec![]));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// A slot that was found right is looked at again when its view or what it keeps has changed, and not before.
+    #[test]
+    fn a_slot_is_looked_at_again_when_something_of_it_has_changed() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+        let v = Views::new(&gpu.device, space, textures, tables, Files::new(&gpu.device).expect("the books")).expect("views");
+        let shape = [3, 0, 0, 0, 64, 0, 64, 1 | 1 << 16, 28, 1, 0, 0, 1, 0];
+        let texture = v.textures.of(0x9100, &shape).expect("a texture");
+        let seen = |slot: u32| v.stands_in[slot as usize].load(Acquire) & SEEN_KEPT != 0;
+        v.own(1000, 0x9100, &shape, None, false);
+        assert!(!seen(1000) && v.stale_of(1000..1001).is_empty());
+        assert!(seen(1000) && !v.is_stale(1000) && v.shows_texture(1000) && v.texture_shown(1000).is_some());
+        // Its view is written anew, and then it is right again.
+        v.texture(1000, &texture.resource, None, false, To::Now, (0, Of::Ours, true));
+        assert!(!seen(1000) && v.stale_of(1000..1001).is_empty() && seen(1000));
+        // It keeps nothing any more.
+        v.turn(1000, None);
+        assert!(!seen(1000) && v.is_stale(1000));
+        assert_eq!((v.stale_of(1000..1001), seen(1000)), (vec![1000], false));
+        // It shows nothing.
+        v.null(1000, 4);
+        assert!(v.stale_of(1000..1001).is_empty() && !seen(1000));
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
@@ -3315,7 +3546,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
                 files.settle();
             });
-            v.bring(50);
+            v.bring(50, None);
         });
         assert_eq!((v.is_coming(50), counts(), reads(50), next(50)), (false, [1, 0], nothing(), row(3)));
         assert_eq!(v.shown_so_far(), [1, 0], "it showed nothing until then");
@@ -3373,8 +3604,13 @@ mod tests {
         files.memory_written(at);
         assert!(v.is_coming(54));
         std::thread::scope(|s| {
-            let waits = s.spawn(|| v.bring(54));
-            std::thread::sleep(Duration::from_millis(2));
+            let waits = s.spawn(|| v.bring(54, None));
+            // (He counts what comes once he waits. On a full PC a thread may begin later than what was to come for it.)
+            let since = Instant::now();
+            while !files.somebody_waits() {
+                assert!(since.elapsed() < Duration::from_secs(20), "nobody waits");
+                std::thread::yield_now();
+            }
             for _ in 0..2 {
                 files.memory_written(at);
                 files.once();
@@ -3396,7 +3632,7 @@ mod tests {
         assert!(often());
         files.memory_written(at);
         let began = Instant::now();
-        v.bring(54);
+        v.bring(54, None);
         assert!((BRING_AGAIN..BRING).contains(&began.elapsed()), "{:?}", began.elapsed());
         assert_eq!((v.is_coming(54), counts(), reads(54)), (false, [2, 1], row(0)));
         files.settle();

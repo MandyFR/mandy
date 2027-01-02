@@ -67,7 +67,7 @@ const F_MATCH: u32 = 4096;
 const NO_MATCH: u32 = 8192;
 
 /// The rules turned off for comparing, as the shader's flag bits: `LEONIDA_MVFG_OFF`, names separated by commas
-/// (nogap, noedge, noshade, nocore, noboth, nofringe, nodepth, noleft, noloose, nomatch), and `mvflip` for vectors that point the
+/// (nogap, noedge, noshade, nocore, noboth, nofringe, nodepth, noleft, noloose, nomatch, nolight), and `mvflip` for vectors that point the
 /// other way.
 fn switches() -> u32 {
     static FLAGS: OnceLock<u32> = OnceLock::new();
@@ -86,6 +86,7 @@ fn switches() -> u32 {
                 "noleft" => 1024,
                 "noloose" => 2048,
                 "nomatch" => NO_MATCH,
+                "nolight" => 16384,
                 "nofringe" => 0x8000_0000,
                 _ => 0,
             };

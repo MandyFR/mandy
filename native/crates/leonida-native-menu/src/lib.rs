@@ -95,6 +95,8 @@ pub trait Engine: Send {
     fn not_here(&self, _key: &str) -> Option<&'static str> {
         None
     }
+    /// The player picks a value only the next start takes: the variable that start is given it by, and what it says then.
+    fn next_start(&self, _variable: &str, _value: &str) {}
     fn pad(&self, what: does::Pad, value: &str) -> bool;
     /// All the keys, as `controls.ini` would have them if it said every one.
     fn controls(&self, whole: &str) -> Result<(), String>;
@@ -120,6 +122,10 @@ pub trait Engine: Send {
     fn has_dlss(&self) -> bool;
     /// The card is a Radeon RX 9000.
     fn is_rx_9000(&self) -> bool {
+        false
+    }
+    /// The sun's ray-traced shadows stay low on this card, whatever is chosen ([`does::keeps_the_sun_low`]).
+    fn keeps_the_sun_low(&self) -> bool {
         false
     }
     /// This run has the settings of the smaller console.

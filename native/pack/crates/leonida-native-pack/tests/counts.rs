@@ -1,4 +1,4 @@
-//! What an Intel card's PC makes anew for its typed counts, by whole packs of made-up programs. (One test: the card is one for the whole process.)
+//! What an Intel card's PC makes otherwise for its typed counts, by whole packs of made-up programs. (One test: the card is one for the whole process.)
 #[path = "../../leonida-native-shader/tests/page_boundaries/page_boundary_input.rs"]
 #[allow(dead_code)]
 mod page_boundary_input;
@@ -47,26 +47,25 @@ fn container(code: &[u32], buffers: &[(u32, u32)]) -> Vec<u8> {
 }
 
 #[test]
-fn an_intel_card_alone_makes_anew_what_counts_in_a_buffer_of_a_format() {
+fn an_intel_card_alone_makes_otherwise_what_counts_in_a_buffer_of_a_format() {
     if std::env::vars().any(|(name, _)| name.starts_with("LEONIDA_NATIVE_SHADER_")) {
         return;
     }
     let (typed, raw) = ((6, 10), (7, 11));
     let mut programs = vec![
         (0x11, container(&counts(ADD), &[typed])),
-        // (It counts in the other one: made anew for nothing, and comes out as it was. No list says of a program which it is.)
+        // (It counts in the other one, and comes out as on every card. No list says of a program which it is.)
         (0x12, container(&counts(ADD), &[raw, typed])),
         (0x13, container(&counts(ADD), &[raw])),
         (0x14, container(&[], &[typed])),
         (0x15, container(&[], &[])),
     ];
     programs.extend((0x21..).zip(OTHERS.map(|op| container(&counts(op), &[typed]))));
-    let changed = 2 + OTHERS.len();
     let nvidia = Card { nvidia: true, amd: false, rdna2: false, rdna3: false, intel: false, lanes: 32, mac: false, rays: true, barycentrics: true };
     let amd = Card { nvidia: false, amd: true, lanes: 64, ..nvidia };
     let intel = Card { nvidia: false, intel: true, ..nvidia };
     let at = std::env::temp_dir().join(format!("leonida-pack-counts-{}", std::process::id()));
-    for (card, anew) in [(intel, changed), (Card { rays: false, ..intel }, changed), (nvidia, 0), (Card { nvidia: false, ..nvidia }, 0), (Card { rdna3: true, ..amd }, programs.len()), (amd, programs.len())] {
+    for card in [intel, Card { rays: false, ..intel }, nvidia, Card { nvidia: false, ..nvidia }, Card { rdna3: true, ..amd }, amd] {
         let of = |name: &str, before| {
             let work = at.join(format!("work-{name}"));
             std::fs::create_dir_all(&work).unwrap();
@@ -78,10 +77,10 @@ fn an_intel_card_alone_makes_anew_what_counts_in_a_buffer_of_a_format() {
         };
         let (old, taken) = of("old", None);
         assert_eq!(taken, 0);
-        assert_eq!(of("behind-5", Some((old.as_path(), 5))).1, programs.len() - anew, "{card}: behind a pack of number 5");
-        // (A Radeon's are all made anew behind that one too.)
-        let kept = if card.amd { 0 } else { programs.len() };
-        assert_eq!(of("behind-6", Some((old.as_path(), 6))).1, kept, "{card}: behind one of number 6");
+        // (Number 8 changed every program on every card.)
+        for (name, number, kept) in [("behind-5", 5, 0), ("behind-7", 7, 0), ("behind-8", 8, programs.len())] {
+            assert_eq!(of(name, Some((old.as_path(), number))).1, kept, "{card}: behind a pack of number {number}");
+        }
         // The same code, by what its container says of the buffer: two programs on an Intel card, one on every other.
         set_card(card);
         let code = |n: usize| program(programs[n].0, &programs[n].1, false).into_iter().next().unwrap().map(|made| made.code).ok().unwrap();

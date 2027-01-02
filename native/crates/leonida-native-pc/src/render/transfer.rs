@@ -42,8 +42,7 @@ pub(crate) fn near() -> String {
 
 /// `LEONIDA_NATIVE_LISTS_NEAR=0`: all lists are read where they are.
 fn lists_go_near() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LEONIDA_NATIVE_LISTS_NEAR").map_or(true, |v| v.trim() != "0"))
+    super::super::ab::ab_on!("LEONIDA_NATIVE_LISTS_NEAR")
 }
 
 pub(crate) struct Uploads {
@@ -479,14 +478,23 @@ impl Recorder {
     pub(crate) fn copy_bytes(&mut self, to: u64, from: u64, len: u64) -> Result<(), String> {
         let r = self.shared();
         let (mut to, mut from, mut len) = (r.space.title_address(to), r.space.title_address(from), len);
-        self.reach("a copy", to, len);
-        self.reach("a copy", from, len);
+        r.space.card_writes(to, len);
+        for address in [to, from] {
+            self.reach("a copy", address, len);
+            if crate::system::pieces::later() && !r.space.each_backed(address, len) && r.space.backed(address, len) {
+                // (By its first byte all of it is there. Opened by the granule, it is not: what cannot be had is said where the run comes there.)
+                let _ = r.space.show(address, len, Wants::Always("a copy"));
+            }
+        }
         let mut list = self.list();
         self.emit(&list);
         while len != 0 {
             let place = |a: u64| r.space.place_of_any(a).ok_or_else(|| "bytes outside the title's space".to_owned());
             let ((a, a_at), (b, b_at)) = (place(to)?, place(from)?);
             let run = r.space.run(to, len).min(r.space.run(from, len));
+            // (A copy may run into another block than the one its first byte lies in.)
+            r.space.also(to, run);
+            r.space.also(from, run);
             // SAFETY: runs inside live buffers.
             unsafe { list.CopyBufferRegion(a, a_at, b, b_at, run) };
             for (other, place, more, run) in r.space.elsewhere(to, run) {
@@ -621,8 +629,8 @@ impl Recorder {
         let shown = p.show(&self.r.space);
         // A buffer of the card's lay there until now, and lists that still run may read it. (That memory goes between two frames, so what an
         // asynchronous list wrote is not looked for again before the next frame's end either.) Not every texture is written each frame: one that was
-        // written once would never get there.
-        if shown == Ok(false) && p.waits() {
+        // written once would never get there. (Nor would one whose memory could not be opened a moment ago, where that is tried again after a while.)
+        if (shown == Ok(false) || shown.is_err() && crate::system::pieces::later()) && p.waits() {
             self.r.textures.counts.rows_later.fetch_add(1, Relaxed);
             self.r.textures.wrote(vec![t.clone()]);
             return;
@@ -731,12 +739,14 @@ impl Recorder {
             let r = self.shared();
             let (m, mut at) = r.uploads.take(len, 16)?;
             std::ptr::copy_nonoverlapping(get::<*const u8>(from + end::OBJECT), (m.cpu + at as usize) as *mut u8, len as usize);
+            r.space.card_writes(address, len);
             self.reach("an update", address, len);
             let mut list = self.list();
             self.emit(&list);
             while len != 0 {
                 let (buffer, place) = r.space.place_of_any(address).ok_or("bytes outside the title's space")?;
                 let run = len.min(r.space.room(address));
+                r.space.also(address, run);
                 list.CopyBufferRegion(buffer, place, &m.resource, at, run);
                 for (other, place, more, run) in r.space.elsewhere(address, run) {
                     list.CopyBufferRegion(&other, place, &m.resource, at + more, run);
@@ -975,7 +985,10 @@ impl Recorder {
         let block = if compressed(format) { 4 } else { 1 };
         let [width, height, depth, pitch] = [half(7).max(1).next_multiple_of(block), half(8).max(1).next_multiple_of(block), half(9).max(1), half(10)];
         let at = address + said[2];
-        self.reach("rows of a texture", at, u64::from(pitch) * u64::from(height / block) * u64::from(depth));
+        let bytes = u64::from(pitch) * u64::from(height / block) * u64::from(depth);
+        // (Or reads them: which of the two is the caller's.)
+        self.r.space.card_writes(at, bytes);
+        self.reach("rows of a texture", at, bytes);
         let (buffer, offset) = self.r.space.place_of_any(at).ok_or("rows outside the title's space")?;
         Ok(Spot {
             resource: buffer.clone(),
@@ -1142,6 +1155,7 @@ impl Recorder {
                     super::super::stood::goes_on(open, super::super::stood::TITLES_CLOCK);
                 }
                 self.emit(&list);
+                r.space.card_writes(to, 8);
                 self.reach("a clock's result", to, 8);
                 match (r.queries.clock(&r.device), r.space.place_of_any(to)) {
                     (Ok((heap, n)), Some((buffer, at))) => {
@@ -1214,6 +1228,7 @@ impl Recorder {
             self.emit(&list);
             for (from, count) in runs {
                 let to = address + 8 * u64::from(from);
+                r.space.card_writes(to, 8 * u64::from(count));
                 self.reach("a query's result", to, 8 * u64::from(count));
                 match r.space.place_of_any(to) {
                     Some((buffer, at)) => list.ResolveQueryData(&heap, kind, from, count, buffer, at),

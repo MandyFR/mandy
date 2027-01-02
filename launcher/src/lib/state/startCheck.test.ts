@@ -37,6 +37,16 @@ test('missing files are named, the first ones and how many', () => {
   expect(one[0]?.about).not.toBe(startQuestions(four)[0]?.about)
 })
 
+test('a file whose copy did not finish is asked about before the start, preparation included', () => {
+  const short = 'levels.rpf (20.6 / 76.2 GB)'
+  for (const kind of ['play', 'shaders'] as const) {
+    const [question, ...more] = startQuestions({ ...CLEAR, short }, kind)
+    expect(more).toEqual([])
+    expect(question?.body).toMatch(/^A file of your game is not complete: levels\.rpf \(20\.6 \/ 76\.2 GB\)\. /)
+    expect(question?.stop).toBeUndefined()
+  }
+})
+
 test('a folder without the game in it is a refusal, and nothing else is asked', () => {
   const none = { ...CLEAR, missing: ['anim.rpf', 'appdata0.rpf', 'audio.rpf'], missingCount: 78, notTheGame: true }
   const room = { drive: 'D:', free: 0, needed: 5 }

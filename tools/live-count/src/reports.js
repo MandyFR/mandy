@@ -7,9 +7,11 @@
 const DISCORD = 'https://discord.com/api/v10/channels/'
 export const MAX_REPORT = 200_000
 const MAX_LOG = 150_000
-/** The most bytes of what a player writes back, and of its words. */
-export const MAX_BACK = 9_000
 const MAX_WORDS = 900
+/** So many reports a launcher remembers, at most. */
+const MINE = 20
+/** So often a player adds to a report before we said something more. */
+const BACKS = 5
 /** Reports one address may send in an hour, and all of them in a day. */
 const PER_ADDRESS = 4
 /** And how often it may try, sent or not: Discord away is no reason to be flooded. */
@@ -51,12 +53,18 @@ function plain(text, most, lines = false) {
 /** What the launcher sent, or null: `v`, `bug` (what tells one bug from another), `title`, `pc`, and what the player may add. */
 export function readReport(text) {
   if (text.length > MAX_REPORT) return null
-  let report
   try {
-    report = JSON.parse(text)
+    const sent = JSON.parse(text)
+    const report = reportOf(sent)
+    // The numbers of those its launcher sent before: for `banned` alone, and kept nowhere.
+    const mine = Array.isArray(sent?.mine) ? sent.mine.filter(number => Number.isSafeInteger(number) && number > 0).slice(0, MINE) : []
+    return report && { ...report, ...(mine.length && { mine }) }
   } catch {
     return null
   }
+}
+
+function reportOf(report) {
   if (typeof report !== 'object' || report === null) return null
   const { v, bug } = report
   if (typeof v !== 'string' || !VERSION.test(v) || typeof bug !== 'string' || !KEY.test(bug)) return null
@@ -77,9 +85,11 @@ export function readReport(text) {
   }
 }
 
-/** What a player writes back to our answer, or null: the report's `number`, the `key` its launcher got with it, how the
- *  answer begins that the player read (`to`), and the words. */
+/** What a player adds to a report they sent, or null: its `number`, the `key` its launcher got with it, how our last answer
+ *  begins that the player read (`to`, empty before there is one), the words, and a new `report` with the log of their last
+ *  game, if they send one: then there need be no words. */
 export function readBack(text) {
+  if (text.length > MAX_REPORT) return null
   let back
   try {
     back = JSON.parse(text)
@@ -89,11 +99,17 @@ export function readBack(text) {
   const { number, key } = back ?? {}
   if (!Number.isSafeInteger(number) || number < 1 || typeof key !== 'string' || !SECRET.test(key) || typeof back.to !== 'string') return null
   const said = plain(back.said, MAX_WORDS, true)
-  return said ? { number, key, to: begins(back.to), said } : null
+  const report = back.report === undefined ? undefined : reportOf(back.report)
+  if (report === null || (!said && !report)) return null
+  return { number, key, to: begins(back.to), said, ...(report && { report }) }
 }
 
 /** What tells one answer from the next: how it begins, as the launcher shows it. */
 const begins = answer => [...answer.replaceAll('\r\n', '\n').trim()].slice(0, 200).join('')
+
+/** A bug by its name and its reports (`<bug>#<number>`), as a stretch of the names in order (`$` comes right after `#`): only those are read. */
+const OF_BUG = 'bug = ? OR (bug >= ? AND bug < ?)'
+const ofBug = key => [key, `${key}#`, `${key}$`]
 
 /** Keeps the bugs seen and writes them to Discord, inside the object that holds the counts. */
 export class Reports {
@@ -113,11 +129,17 @@ export class Reports {
     sql.exec('CREATE TABLE IF NOT EXISTS posts (bug TEXT PRIMARY KEY, post TEXT NOT NULL) WITHOUT ROWID')
     // Where we are with each report, for the launcher it came from: it asks by the number.
     sql.exec('CREATE TABLE IF NOT EXISTS followed (bug TEXT PRIMARY KEY, number INTEGER NOT NULL, state TEXT NOT NULL, said TEXT NOT NULL, version TEXT NOT NULL DEFAULT \'\') WITHOUT ROWID')
+    // Every launcher whose player sent a report asks by its number, and a row looked at counts even if it is not the one: the Free plan
+    // has five million a day.
+    sql.exec('CREATE INDEX IF NOT EXISTS followed_number ON followed (number)')
+    sql.exec('CREATE INDEX IF NOT EXISTS bugs_at ON bugs (at)')
     // What tells the player of a report from others who know its number, and whether they wrote back to our last answer.
     sql.exec('CREATE TABLE IF NOT EXISTS talks (number INTEGER PRIMARY KEY, key TEXT NOT NULL, back INTEGER NOT NULL)')
+    // The reports whose player may send no more, with our words to them, if there are any.
+    sql.exec('CREATE TABLE IF NOT EXISTS bans (number INTEGER PRIMARY KEY, said TEXT NOT NULL)')
     // The number of the last report: kept by itself, so that it only goes up. It begins above those written by hand there are.
     sql.exec('CREATE TABLE IF NOT EXISTS numbers (name TEXT PRIMARY KEY, last INTEGER NOT NULL) WITHOUT ROWID')
-    sql.exec(
+    if (!sql.exec('SELECT last FROM numbers WHERE name = ?', BY_HAND).toArray().length) sql.exec(
       `INSERT OR IGNORE INTO numbers SELECT '${BY_HAND}', MAX(COALESCE(MAX(CASE WHEN bug = '${BY_HAND}' THEN reports END), 0), COALESCE(MAX(CASE WHEN bug GLOB '${BY_HAND}-[0-9]*' THEN CAST(SUBSTR(bug, ${BY_HAND.length + 2}) AS INTEGER) END), 0)) FROM bugs`,
     )
   }
@@ -140,9 +162,26 @@ export class Reports {
     if (this.senders.since > 0 && at - this.senders.since >= HOUR) this.senders = { since: 0, tries: 0, by: new Map() }
   }
 
+  /** Our words to a player who may send no more, where one of these numbers is such a player's; else undefined. */
+  banned(numbers) {
+    if (!numbers.length) return undefined
+    return this.sql.exec(`SELECT said FROM bans WHERE number IN (${numbers.map(() => '?').join()}) LIMIT 1`, ...numbers).toArray()[0]?.said
+  }
+
+  /** The player of report `number` may send nothing more, or may again. By the reports their launcher remembers: who they are is known
+   *  nowhere here, so a launcher before 2.2.8, which does not say them, is not stopped, nor one that forgot them. */
+  ban(number, said, lift) {
+    if (!this.sql.exec('SELECT 1 FROM talks WHERE number = ?', number).toArray().length) return { status: 404 }
+    if (lift) this.sql.exec('DELETE FROM bans WHERE number = ?', number)
+    else this.sql.exec('INSERT OR REPLACE INTO bans VALUES (?, ?)', number, said)
+    return { status: 200 }
+  }
+
   /** One at a time, so that two first reports of a bug make one message. The status for the launcher, and its number. */
-  take(report, from) {
+  take({ mine = [], ...report }, from) {
     if (!this.allowed(from, this.now())) return Promise.resolve({ status: 429 })
+    const said = this.banned(mine)
+    if (said !== undefined) return Promise.resolve({ status: 403, said })
     // Each waits with its log in memory: while Discord is slow, few enough do.
     if (this.waiting >= WAITING) return Promise.resolve({ status: 503 })
     this.waiting += 1
@@ -304,7 +343,7 @@ export class Reports {
 
   /** The posts of a bug, or the one of a report (`<bug>#<number>`). */
   postsOf(key) {
-    return this.sql.exec('SELECT bug, post FROM posts WHERE bug = ? OR SUBSTR(bug, 1, ?) = ?', key, key.length + 1, `${key}#`).toArray()
+    return this.sql.exec(`SELECT bug, post FROM posts WHERE ${OF_BUG}`, ...ofBug(key)).toArray()
   }
 
   /** A report's post in the forum; undefined where Discord refuses. */
@@ -332,11 +371,11 @@ export class Reports {
    *  title would write a line in the post each time). Of a bug, in all its reports that are not done with. */
   async moveOn(key, say, state, version = '') {
     this.sql.exec(
-      `UPDATE followed SET state = ?, version = ?, said = CASE ? WHEN '' THEN said ELSE ? END WHERE bug = ? OR (SUBSTR(bug, 1, ?) = ? AND state NOT IN (${DONE_WITH.map(() => '?').join()}))`,
-      state, version, say, say, key, key.length + 1, `${key}#`, ...DONE_WITH,
+      `UPDATE followed SET state = ?, version = ?, said = CASE ? WHEN '' THEN said ELSE ? END WHERE bug = ? OR (bug >= ? AND bug < ? AND state NOT IN (${DONE_WITH.map(() => '?').join()}))`,
+      state, version, say, say, ...ofBug(key), ...DONE_WITH,
     )
     // (A new answer can be written back to.)
-    if (say) this.sql.exec('UPDATE talks SET back = 0 WHERE number IN (SELECT number FROM followed WHERE said = ? AND (bug = ? OR SUBSTR(bug, 1, ?) = ?))', say, key, key.length + 1, `${key}#`)
+    if (say) this.sql.exec(`UPDATE talks SET back = 0 WHERE number IN (SELECT number FROM followed WHERE said = ? AND (${OF_BUG}))`, say, ...ofBug(key))
     const forum = this.env.CHANNEL_ANSWERS
     try {
       const posts = this.postsOf(key)
@@ -363,32 +402,40 @@ export class Reports {
     return key
   }
 
-  /** The player's words to our last answer: in the bug's thread and in the report's post, and we look into it again. Once to
-   *  each answer, not to one that says it is fixed: that is a new report's matter,
-   *  and not where a newer answer came meanwhile. */
-  back({ number, key, to, said }, from) {
+  /** What the player adds to a report of theirs, with the log of their last game if they send it: in the bug's thread and in
+   *  the report's post, and we look into it again. Not where a newer answer came meanwhile, nor where it is fixed in a later
+   *  version than the one they play. */
+  back({ number, key, to, said, report }, from) {
     if (!this.allowed(from, this.now())) return Promise.resolve({ status: 429 })
+    // (Each waits with its log in memory, as a new report does.)
+    if (this.waiting >= WAITING) return Promise.resolve({ status: 503 })
+    this.waiting += 1
     const done = this.queue.then(async () => {
-      const talk = this.sql.exec('SELECT followed.bug, state, said, key, back FROM talks JOIN followed USING (number) WHERE number = ?', number).toArray()[0]
+      const talk = this.sql.exec('SELECT followed.bug, state, said, version, key, back FROM talks JOIN followed USING (number) WHERE number = ?', number).toArray()[0]
       if (!talk || talk.key !== key) return { status: 404 }
-      if (!talk.said || talk.state === 'Fixed' || talk.back || begins(talk.said) !== to) return { status: 409 }
+      const ours = this.banned([number])
+      if (ours !== undefined) return { status: 403, said: ours }
+      const fixed = talk.state === 'Fixed' && !(report && talk.version && !older(report.version, talk.version))
+      if (fixed || begins(talk.said) !== to) return { status: 409 }
+      if (talk.back >= BACKS) return { status: 429 }
       const [name] = talk.bug.split('#')
       const bug = this.sql.exec('SELECT message FROM bugs WHERE bug = ?', name).toArray()[0]
       const channel = this.env.CHANNEL_REPORTS ?? ''
       if (!bug || !CHANNEL.test(channel) || !this.env.DISCORD_BOT_TOKEN) return { status: 503 }
-      const told = await this.discord(`${bug.message}/messages`, 'POST', wroteBack(number, said))
+      const told = await this.discord(`${bug.message}/messages`, 'POST', wroteBack(number, said, report))
       if (!told.ok) return { status: 503 }
-      this.sql.exec('UPDATE talks SET back = 1 WHERE number = ?', number)
+      this.sql.exec('UPDATE talks SET back = back + 1 WHERE number = ?', number)
       this.sql.exec('UPDATE bugs SET at = ? WHERE bug = ?', Math.floor(this.now() / 1000), name)
       await this.discord(`${channel}/messages/${bug.message}/${DONE}`, 'DELETE').catch(() => {})
       try {
-        for (const { post } of this.postsOf(talk.bug)) await this.discord(`${post}/messages`, 'POST', wroteBack(number, withoutNames(said)))
+        for (const { post } of this.postsOf(talk.bug)) await this.discord(`${post}/messages`, 'POST', wroteBack(number, withoutNames(said), report && unnamed(report)))
       } catch (error) {
         console.error(`written back: ${error?.name ?? 'error'}`)
       }
-      await this.moveOn(talk.bug, '', 'Looking into it')
+      // (One that is being corrected stays so.)
+      if (talk.state !== 'In dev') await this.moveOn(talk.bug, '', 'Looking into it')
       return { status: 200 }
-    })
+    }).finally(() => (this.waiting -= 1))
     this.queue = done.catch(() => {})
     return done.catch(error => {
       if (error?.name === 'TimeoutError') return { status: 503 }
@@ -537,7 +584,24 @@ const unnamed = report => ({ ...report, said: withoutNames(report.said), pc: wit
 export const ANSWER = '**From the team**'
 /** How a player's words to our answer start: no report either. */
 export const PLAYER = '**The player wrote back**'
-const wroteBack = (number, said) => ({ content: `${PLAYER} · #${number}\n\`\`\`\n${said}\n\`\`\``, allowed_mentions: nobody })
+function wroteBack(number, said, report) {
+  const crash = report && report.bug !== BY_HAND ? ` · \`${report.title}\`` : ''
+  const parts = [`${PLAYER} · #${number}${report ? ` · ${report.version}${crash}` : ''}`]
+  for (const block of [said, report?.pc]) if (block) parts.push(`\`\`\`\n${block}\n\`\`\``)
+  const message = { content: parts.join('\n'), allowed_mentions: nobody }
+  if (!report?.log) return message
+  const body = new FormData()
+  body.set('payload_json', JSON.stringify(message))
+  body.set('files[0]', new Blob([report.log], { type: 'text/plain' }), `report-${number}-more.txt`)
+  return body
+}
+
+/** `2.2.6` is older than `2.2.10`. */
+function older(version, than) {
+  const [a, b] = [version, than].map(text => text.split('.').map(Number))
+  const at = a.findIndex((part, i) => part !== b[i])
+  return at >= 0 && a[at] < b[at]
+}
 /** On a bug's message once somebody looked into it; gone when it is reported again. */
 const DONE = `reactions/${encodeURIComponent('✅')}/@me`
 

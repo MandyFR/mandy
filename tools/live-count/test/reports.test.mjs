@@ -40,6 +40,8 @@ function desk(env = ENV) {
     },
   }
   box.sql = sql
+  /** How a question is answered: SCAN reads the whole table. */
+  box.plan = (query, values) => db.prepare(`EXPLAIN QUERY PLAN ${query}`).all(...values).map(step => step.detail)
   box.wake = () => void (box.reports = new Reports(sql, env, () => box.at, box.send))
   box.wake()
   box.take = (report = REPORT, from = '192.0.2.1') => box.reports.take(readReport(JSON.stringify(report)), from)
@@ -531,23 +533,24 @@ test('a report is a post of the forum: its title, the words, the PC, the log, th
   assert.deepEqual(await box.reports.done('manual-1', 'Still here?'), { status: 200 })
 })
 
-test('a player writes back to our answer, once, and only with the key of their report', async () => {
+test('a player adds to their report, and only with the key of it', async () => {
   const { box, posts } = openDesk()
   box.reports.env = { ...ENV, CHANNEL_ANSWERS: PLAYERS }
   const { number, key } = await box.take({ ...REPORT, said: 'it stops at night' })
   let to = 'Does it do it without mods?'
   const back = (said, more = {}) => box.reports.back({ number, key, to, said, ...more }, '192.0.2.9').then(done => done.status)
-  assert.equal(await back('hello?'), 409, 'there is nothing to answer to yet')
+  assert.equal(await back('hello?'), 409, 'there is no such answer')
+  assert.equal(await back('It did it again', { to: '' }), 200, 'before our first answer too')
   await box.reports.done(`${REPORT.bug}#${number}`, 'Does it do it without mods?')
   assert.equal(await back('yes', { key: crypto.randomUUID() }), 404)
   assert.equal(await back('yes', { number: number + 1 }), 404)
   const [post] = posts()
-  assert.deepEqual([post.tags, post.posts.length], [['Answered'], 2])
+  assert.deepEqual([post.tags, post.posts.length], [['Answered'], 3])
   assert.equal(await back('Yes, without mods too.'), 200)
   assert.equal(post.posts.at(-1).content, `${PLAYER} · #${number}\n\`\`\`\nYes, without mods too.\n\`\`\``)
   assert.deepEqual(post.tags, ['Looking into it'])
   assert.deepEqual(box.reports.followed([number]), [{ number, state: 'looking', answer: 'Does it do it without mods?' }])
-  assert.equal(await back('And another thing'), 409)
+  assert.equal(await back('And another thing'), 200)
   // The next answer can be answered again, for one of many reports of a crash too; what is fixed cannot.
   await box.reports.done(REPORT.bug, 'And with frame generation off?')
   assert.equal(await back('Yes, without mods too.'), 409, 'meant for the answer before')
@@ -556,6 +559,30 @@ test('a player writes back to our answer, once, and only with the key of their r
   await box.reports.done(REPORT.bug, 'Fixed in 2.2.3.', 'Fixed', '2.2.3')
   to = 'Fixed in 2.2.3.'
   assert.equal(await back('Thanks'), 409)
+  // Of the version it is fixed in, or a later one, it is not.
+  const again = version => ({ report: { ...readReport(JSON.stringify({ ...REPORT, v: version })) } })
+  assert.equal(await back('Still there', again('2.2.2')), 409)
+  assert.equal(await back('Still there', again('2.2.10')), 200)
+  assert.equal(box.reports.followed([number])[0].state, 'looking')
+})
+
+test('a new log goes into the same report, for us and for the players, and not without end', async () => {
+  const { box, posts } = openDesk()
+  box.reports.env = { ...ENV, CHANNEL_ANSWERS: PLAYERS }
+  const { number, key } = await box.take({ ...REPORT, said: 'it stops at night' })
+  const before = box.sql.exec('SELECT COUNT(*) AS n FROM bugs').toArray()[0].n
+  const sent = JSON.stringify({ number, key, to: '', said: '', report: { ...REPORT, log: 'the newest line' } })
+  const back = () => box.reports.back(readBack(sent), '192.0.2.9').then(done => done.status)
+  assert.equal(await back(), 200)
+  const added = posts()[0].posts.at(-1)
+  assert.ok(added.content.startsWith(`${PLAYER} · #${number} · ${REPORT.v} · \`${REPORT.title}\``), added.content)
+  assert.equal(added.log, 'the newest line')
+  assert.equal(box.sql.exec('SELECT COUNT(*) AS n FROM bugs').toArray()[0].n, before, 'no bug of its own')
+  // One that is being corrected stays so.
+  await box.reports.done(`${REPORT.bug}#${number}`, '', 'In dev')
+  assert.equal(await back(), 200)
+  assert.equal(box.reports.followed([number])[0].state, 'dev')
+  assert.deepEqual([await back(), await back(), await back(), await back()], [200, 200, 200, 429])
 })
 
 test('what is written back is read with care', () => {
@@ -565,6 +592,9 @@ test('what is written back is read with care', () => {
   assert.equal(read({ number: 3, key, to: '', said: 'x'.repeat(2000) }).said.length, 900)
   for (const bad of [null, 3, {}, { number: 0, key, to: '', said: 'x' }, { number: 3, key: 'x', to: '', said: 'x' }, { number: 3, key, to: '', said: '  ' }, { number: '3', key, to: '', said: 'x' }, { number: 3, key, said: 'x' }]) assert.equal(read(bad), null)
   assert.equal(readBack('{'), null)
+  const report = { v: '2.2.8', bug: 'manual', title: 'Sent by a player', pc: 'GPU: x', log: 'line' }
+  assert.equal(read({ number: 3, key, to: '', said: '', report }).report.log, 'line')
+  assert.equal(read({ number: 3, key, to: '', said: 'x', report: { ...report, bug: 'manual-4' } }), null)
 })
 
 test('a launcher asks where we are with its reports by their numbers, twenty at most', async () => {
@@ -669,4 +699,53 @@ test('a bug looked into has its mark, which goes when it is reported again', asy
     return send(url, init)
   }
   assert.deepEqual(numbered(await box.take()), { status: 200, number: 3 }, 'a mark that stays does not lose the report')
+})
+
+test('what is asked often, and every answer of ours, looks at the rows it is about and no others', () => {
+  const box = desk()
+  const asked = []
+  const exec = box.sql.exec
+  box.sql.exec = (query, ...values) => {
+    if (/^(SELECT|UPDATE|DELETE)/.test(query)) asked.push([query, values])
+    return exec(query, ...values)
+  }
+  // Another start, now that the last number is kept.
+  box.wake()
+  box.reports.followed([1, 2, 3])
+  box.reports.postsOf('crash:x')
+  box.reports.moveOn('crash:x', 'Repaired', 'Fixed', '2.2.0')
+  box.reports.read(5)
+  assert.ok(asked.length >= 6, String(asked.length))
+  for (const [query, values] of asked) {
+    const plan = box.plan(query, values)
+    assert.ok(!plan.some(step => /^SCAN/.test(step)), `${query}: ${plan}`)
+  }
+})
+
+test('an answer to a bug is for its own reports, not for those of a bug whose name begins the same', async () => {
+  const box = desk()
+  for (const bug of ['crash:x', 'crash:x#1', 'crash:x#12', 'crash:x2#3', 'crash:x$', 'crash:x"']) box.sql.exec("INSERT INTO posts VALUES (?, 'p')", bug)
+  assert.deepEqual(box.reports.postsOf('crash:x').map(p => p.bug), ['crash:x', 'crash:x#1', 'crash:x#12'])
+  assert.deepEqual(box.reports.postsOf('crash:x#1').map(p => p.bug), ['crash:x#1'])
+})
+
+test('a player who may send no more is told so, by any report of their launcher, until it is taken back', async () => {
+  const { box } = openDesk()
+  const { number, key } = await box.take({ ...REPORT, said: 'hello' })
+  const send = mine => box.take({ ...REPORT, mine })
+  assert.deepEqual(box.reports.ban(number + 50, 'x', false), { status: 404 })
+  assert.deepEqual(box.reports.ban(number, 'Come to our Discord.', false), { status: 200 })
+  assert.deepEqual(await send([900, number]), { status: 403, said: 'Come to our Discord.' })
+  assert.deepEqual(await box.reports.back({ number, key, to: '', said: 'hey' }, '192.0.2.9'), { status: 403, said: 'Come to our Discord.' })
+  assert.equal((await send([900])).status, 200, 'nobody else')
+  assert.equal((await send()).status, 200)
+  box.reports.ban(number, '', true)
+  assert.equal((await send([number])).status, 200)
+})
+
+test('the numbers a launcher remembers are numbers, and few', () => {
+  const mine = list => readReport(JSON.stringify({ ...REPORT, mine: list })).mine
+  assert.deepEqual(mine([3, '4', -1, 2.5, null, 9]), [3, 9])
+  assert.equal(mine(Array(40).fill(7)).length, 20)
+  for (const none of [undefined, [], 'x', { a: 1 }]) assert.equal(mine(none), undefined)
 })

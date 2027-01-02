@@ -324,6 +324,16 @@ describe('the screens', () => {
     expect(within(under()).getByRole('button', { name: 'Settings for next start' })).toBeInTheDocument()
   })
 
+  test('a game that failed with mods offers to play without them, and the line under PLAY says it from then on', async () => {
+    const t = await start()
+    await toPlaying(t)
+    t.emit.status(failed({ mods: ['SampleHook'] }))
+    await userEvent.setup().click(await screen.findByRole('button', { name: 'Play without mods' }))
+    expect(stores.settings.config.launch.withoutMods).toBe(true)
+    expect(screen.queryByRole('button', { name: 'Play without mods' })).toBeNull()
+    expect(screen.getByTestId('under-line')).toHaveTextContent('Without mods')
+  })
+
   test('failed: "Ready" again, with the crash notice', async () => {
     const t = await start()
     await toPlaying(t)
@@ -332,6 +342,7 @@ describe('the screens', () => {
     expect(headline()).toHaveTextContent('Ready')
     expect(playButton()).toHaveTextContent('PLAY')
     expect(screen.getByRole('alert')).toHaveTextContent('The game closed unexpectedly')
+    expect(screen.queryByRole('button', { name: 'Play without mods' }), 'it had none').toBeNull()
   })
 
   test('stopping: "Stopping" and a disabled button', async () => {
@@ -697,7 +708,7 @@ describe('a refused start', () => {
 
   // config.rs NOT_SET, as the backend sends it.
   const notSet =
-    'Your GTA VI folder is not set. Choose it in Settings → Game & Paths: the folder that contains game_scarlett_master.exe.'
+    'Your game folder is not set. Choose it in Settings → Game & Paths: the folder that contains game_scarlett_master.exe.'
 
   test('for a path never chosen it says which one and opens Settings › Game & Paths', async () => {
     await start({ commands: { startProcess: () => Promise.reject(notSet) } })
@@ -718,7 +729,7 @@ describe('a refused start', () => {
     })
     await userEvent.setup().click(playButton())
     const notice = await screen.findByRole('alert')
-    expect(notice).toHaveTextContent('Папка GTA VI не указана. Выберите её: Настройки → Игра и папки.')
+    expect(notice).toHaveTextContent('Папка игры не указана. Выберите её: Настройки → Игра и папки.')
     expect(within(notice).getByRole('button', { name: 'Открыть настройки' })).toBeInTheDocument()
   })
 

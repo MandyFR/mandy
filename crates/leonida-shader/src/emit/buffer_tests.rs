@@ -209,6 +209,11 @@ mod gpu {
         build_cs_full(body, heap, [1, 1, 1], false, false, extra_view, check)
     }
 
+    thread_local! {
+        /// The program of [`build_cs_full`] finds its group's number in x in `s12` and in y in `s13`.
+        static GROUPS_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     fn build_cs_full(
         body: &[u32],
         heap: bool,
@@ -218,7 +223,9 @@ mod gpu {
         extra_view: Option<(u32, ResourceType)>,
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
-        let mut words = vec![s_mov_b32(5, 0x80)];
+        let groups = GROUPS_READ.get();
+        let mut words = if groups { vec![s_mov_b32(12, 5), s_mov_b32(13, 6)] } else { Vec::new() };
+        words.push(s_mov_b32(5, 0x80));
         words.extend_from_slice(&s_load_dwordx4(8, 4));
         for i in 0..4u8 {
             words.push(vop1(0x001, i + 1, sgpr(i)));
@@ -259,7 +266,7 @@ mod gpu {
                 slot: 1,
             }],
             io: StageIo::Cs(ComputeIo {
-                rsrc2: 5 << 1, // 5 user SGPRs: s0..s4
+                rsrc2: (5 << 1) | (u32::from(groups) * (3 << 7)), // 5 user SGPRs: s0..s4, then the group's x and y
                 threads,
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -4181,13 +4188,118 @@ mod gpu {
         (shader, (dropped != usize::MAX).then_some(dropped))
     }
 
+    /// The program whose dispatch is folded ([`super::super::folded_groups`]), by its hash: nothing else turns the rule on here.
+    const LEAVES: u64 = 0xe75a_b410_050a_e3e0;
+
+    /// A program of one thread that adds 1 to the dword of its group's number in y, behind one dword of its own, translated as
+    /// the one of this `hash`.
+    fn counts_its_y(hash: u64) -> HostShader {
+        counts(hash, false)
+    }
+
+    /// [`counts_its_y`]; `pairs`: to the dword of twice that number and its number in x (0 or 1).
+    fn counts(hash: u64, pairs: bool) -> HostShader {
+        let mut body = vec![vop1(0x001, 5, sgpr(13))];      // v5 = the group's number in y
+        if pairs {
+            body.extend([
+                vop1(0x001, 7, sgpr(12)),                   // v7 = its number in x
+                0x1A << 25 | 5 << 17 | 5 << 9 | (128 + 1),  // v_lshlrev_b32 v5, 1, v5
+                0x1C << 25 | 5 << 17 | 5 << 9 | (256 + 7),  // v_or_b32 v5, v7, v5
+            ]);
+        }
+        body.extend([
+            0x1A << 25 | 6 << 17 | 5 << 9 | (128 + 2),      // v_lshlrev_b32 v6, 2, v5
+            vop1(0x001, 7, 128 + 1),                        // v7 = 1
+        ]);
+        let [low, high] = mubuf(0x32, 7, 6, 8, false, 4);   // buffer_atomic_add v7, v6, s[8:11], 0 offset:4
+        body.extend([low | 1 << 12, high]);                 // (offen)
+        let was = GROUPS_READ.replace(true);
+        let _program = super::super::by_hash::enter_hash(hash);
+        let shader = build_valu_cs(&body);
+        GROUPS_READ.set(was);
+        shader
+    }
+
+    /// How often each number came up in a dispatch of so many groups on the software card, up to the last that could.
+    fn numbers_in(shader: &HostShader, groups: [u32; 3]) -> Vec<u32> {
+        let host = device(true).expect("WARP");
+        let most = groups[2].saturating_sub(1) << 16 | groups[1];
+        let found = run_dispatch(&host, shader, groups, 1, u64::from(most) + 1, 0).unwrap_or_else(|e| panic!("WARP: {e}"));
+        found[0][1..].to_vec()
+    }
+
+    /// The layer's own folds of 65,536, 65,537, 140,559 and 140,950 in y, two of them for more in x: each number once for
+    /// each x, none twice and none of a group that is not there.
+    #[test]
+    fn each_group_of_a_folded_dispatch_has_a_number_of_its_own() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let shader = counts_its_y(LEAVES);
+        for (groups, all) in [([1, 32_768, 2], 65_536), ([17, 32_768, 2], 65_536), ([1, 46_853, 3], 140_559), ([2, 46_983, 3], 140_949)] {
+            let numbers = numbers_in(&shader, groups);
+            let [x, y, z] = groups;
+            for (number, &n) in numbers.iter().enumerate() {
+                let there = number as u32 & 0xFFFF < y && number as u32 >> 16 < z;
+                assert_eq!(n, if there { x } else { 0 }, "{groups:?}: number {number:#x}");
+            }
+            assert_eq!(numbers.iter().filter(|&&n| n != 0).count(), all, "{groups:?}");
+        }
+    }
+
+    /// The number in x stays the card's while y is folded: each pair of the two comes up once. (The program takes its plants from x.)
+    #[test]
+    fn each_pair_of_x_and_a_folded_number_comes_up_once() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let [x, y, z] = [2, 46_983, 3];
+        let dwords = 2 * ((z - 1) << 16 | y) + 1;
+        let host = device(true).expect("WARP");
+        let shader = counts(LEAVES, true);
+        let found = run_dispatch(&host, &shader, [x, y, z], 1, u64::from(dwords), 0).unwrap_or_else(|e| panic!("WARP: {e}"));
+        let pairs = &found[0];
+        for (pair, &n) in pairs[1..].iter().enumerate() {
+            let number = pair as u32 >> 1;
+            let there = number & 0xFFFF < y && number >> 16 < z;
+            assert_eq!(n, u32::from(there), "x {}, number {number:#x}", pair & 1);
+        }
+        assert_eq!(pairs[1..].iter().filter(|&&n| n == 1).count(), 2 * 140_949);
+    }
+
+    /// What the rule is for: as any other program the groups of every z have the numbers of the first.
+    #[test]
+    fn without_the_rule_a_folded_dispatch_has_each_number_of_the_first_z_again() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for hash in [0, LEAVES ^ 1] {
+            let numbers = numbers_in(&counts_its_y(hash), [1, 46_853, 3]);
+            let other = numbers.iter().enumerate().find(|&(number, &n)| n != if number < 46_853 { 3 } else { 0 });
+            assert_eq!(other, None, "{hash:#x}");
+        }
+    }
+
+    /// Up to 65,535 in y nothing is folded, and the program leaves the same behind with the rule as without, to the bit.
+    #[test]
+    fn what_is_not_folded_stays_to_the_bit() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let [before, now] = [LEAVES ^ 1, LEAVES].map(counts_its_y);
+        assert!(before.dxil != now.dxil, "the rule does nothing");
+        assert_eq!(format!("{:?}", before.user_data), format!("{:?}", now.user_data), "the host gives it the same words");
+        for groups in [[1, 1, 1], [2, 52, 1], [17, 1000, 1], [1, 65_535, 1]] {
+            let [before, now] = [&before, &now].map(|shader| numbers_in(shader, groups));
+            let other = before.iter().zip(&now).enumerate().find(|(_, (before, now))| before != now);
+            assert_eq!((other, before.len()), (None, now.len()), "{groups:?}");
+        }
+    }
+
     /// `runs` dispatches of `groups` groups of [`pingpong_cs`], the buffer filled with a
     /// sentinel before each: what each stored.
     fn run_groups(host: &Host, shader: &HostShader, groups: u32, runs: u32) -> Result<Vec<Vec<u32>>, String> {
         const SENTINEL: u8 = 0xA5;
+        run_dispatch(host, shader, [groups, 1, 1], runs, u64::from(groups * PP_THREADS), SENTINEL)
+    }
+
+    /// `runs` dispatches of `groups`, a buffer of `dwords` filled with `filled` before each: what
+    /// each stored.
+    fn run_dispatch(host: &Host, shader: &HostShader, groups: [u32; 3], runs: u32, dwords: u64, filled: u8) -> Result<Vec<Vec<u32>>, String> {
         let (root, pso) = host.compute_pipeline(shader)?;
         let device = &host.device;
-        let dwords = u64::from(groups * PP_THREADS);
         let bytes = 4 * dwords;
         // SAFETY: D3D12 calls on live objects with valid descriptions; the list's resources
         // outlive its execution (waited for below).
@@ -4204,7 +4316,7 @@ mod gpu {
             let fill = buffer(device, bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
             let mut p = std::ptr::null_mut();
             fill.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
-            std::ptr::write_bytes(p.cast::<u8>(), SENTINEL, bytes as usize);
+            std::ptr::write_bytes(p.cast::<u8>(), filled, bytes as usize);
             fill.Unmap(0, None);
             let back = buffer(device, bytes * u64::from(runs), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
             let heap: ID3D12DescriptorHeap = device
@@ -4232,8 +4344,13 @@ mod gpu {
             list.SetComputeRootSignature(&root);
             list.SetPipelineState(&pso);
             // Root views after the user data, by slot then kind, bound as [`run`] binds them
-            // (the host's table of strides zeros: the program reads no typed view).
-            let zeros = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+            // (the host's table of strides zeros: the program reads no typed view). Filled by hand: WARP
+            // now and then gives a buffer the memory of one that went, with what stood there.
+            let zeros = buffer(device, 1 << 16, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut p = std::ptr::null_mut();
+            zeros.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+            std::ptr::write_bytes(p.cast::<u8>(), 0, 1 << 16);
+            zeros.Unmap(0, None);
             let mut views: Vec<(u8, u8)> = shader
                 .root_cbvs
                 .iter()
@@ -4271,11 +4388,14 @@ mod gpu {
                 list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST)]);
                 list.CopyBufferRegion(&target, 0, &fill, 0, bytes);
                 list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
-                list.Dispatch(groups, 1, 1);
+                list.Dispatch(groups[0], groups[1], groups[2]);
                 list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 list.CopyBufferRegion(&back, run * bytes, &target, 0, bytes);
                 list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
             }
+            // (Nothing of the last one is left behind, for whoever gets its memory next.)
+            list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.CopyBufferRegion(&target, 0, &fill, 0, bytes);
             list.Close().map_err(|e| e.to_string())?;
             queue.ExecuteCommandLists(&[Some(list.cast().map_err(|e| e.to_string())?)]);
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| e.to_string())?;

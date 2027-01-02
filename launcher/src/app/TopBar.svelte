@@ -38,6 +38,15 @@
       stores.notices.push({ tone: 'error', title: t('setup.help.discord_failed'), body: String(error) })
     }
   }
+
+  /** Where who wants to can give something for the work on Mandy (a link the backend knows by name). */
+  async function openCoffee(): Promise<void> {
+    try {
+      await stores.commands.openLink('coffee')
+    } catch (error) {
+      stores.notices.push({ tone: 'error', title: t('top.coffee_failed'), body: String(error) })
+    }
+  }
   const { setup, run } = stores
 
   /** The languages whose words fill the bar of a 1040 px frame: its spaces are smaller there. */
@@ -154,6 +163,12 @@
       <button type="button" class="link" onclick={onnews}>{t('top.news')}</button>
     {/if}
     <button type="button" class="link" title={t('top.discord')} onclick={() => void openDiscord()}>Discord</button>
+    <button type="button" class="link coffee" title={t('top.coffee')} aria-label={t('top.coffee')} onclick={() => void openCoffee()}>
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M4 9h13v6a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5zM17 10.5h1.5a2.75 2.75 0 0 1 0 5.5H17M8 3v2.5M12.5 3v2.5" />
+      </svg>
+      <span class="words">Buy Me a Coffee</span>
+    </button>
     <!-- The same window as PC SETUP's help card: what goes and what the player reads first are its own. -->
     <button
       type="button"
@@ -162,7 +177,7 @@
       aria-label={t(stores.report.news > 0 ? 'report.news' : 'setup.help.report')}
       onclick={() => void stores.report.show(null)}
     >
-      {t('top.bug')}{#if stores.report.news > 0}<span class="n" data-testid="report-news">
+      {t(stores.report.answered ? 'top.bug_news' : 'top.bug')}{#if stores.report.news > 0}<span class="n" data-testid="report-news">
           {stores.report.news}
         </span>{/if}
     </button>
@@ -345,6 +360,17 @@
     padding: 4px 6px;
     border-radius: var(--r-diag);
     transition: color var(--dur-button) ease;
+  }
+  .coffee {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  /* The cup alone where the bar has no room for its words (they are its title too). */
+  @media (max-width: 1399px) {
+    .coffee .words {
+      display: none;
+    }
   }
   .long .tabs button {
     padding: 0 clamp(3px, calc(3.2 * var(--hundredth) - 26px), 14px);

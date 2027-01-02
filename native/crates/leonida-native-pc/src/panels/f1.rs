@@ -461,6 +461,10 @@ impl Engine for Native {
         rows::not_here(key)
     }
 
+    fn next_start(&self, variable: &str, value: &str) {
+        crate::render::streamline::picked(variable, value);
+    }
+
     fn pad(&self, what: Pad, value: &str) -> bool {
         let number = value.trim().parse::<f32>().ok();
         match what {
@@ -549,6 +553,10 @@ impl Engine for Native {
         render::is_rx_9000()
     }
 
+    fn keeps_the_sun_low(&self) -> bool {
+        settings::keeps_the_sun_low()
+    }
+
     fn small_console(&self) -> bool {
         system::model().ends_with('S')
     }
@@ -582,6 +590,14 @@ fn pressed(n: usize) -> Action {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Streamline picked in F1 gets another try, however often it ended early.
+    #[test]
+    fn streamline_picked_here_is_tried_again() {
+        let counted = crate::render::streamline::tests::Counted::new(2, 2);
+        Native.next_start("LEONIDA_NATIVE_FG_BACKEND", "streamline");
+        assert_eq!(counted.kept(), (0, 0));
+    }
 
     /// The window is told of another layout of its keyboard, and asks for it as it gets the focus.
     #[test]

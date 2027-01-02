@@ -9,7 +9,7 @@
   <br>
 </h1>
 
-<h4 align="center">Grand Theft Auto VI (Xbox Series) running on Windows, from your own copy.
+<h4 align="center">An Xbox Series game running on Windows, from your own copy.
 </h4>
 
 <p align="center">
@@ -31,7 +31,7 @@
 > taken there and nowhere else: the repositories on GitHub and git.gtahub.st are copies. You can sign in there with your
 > GitHub account.
 
-**Mandy** runs the Xbox Series build of Grand Theft Auto VI natively on Windows, on Direct3D 12, from a copy the
+**Mandy** runs the Xbox Series build of one game natively on Windows, on Direct3D 12, from a copy the
 player supplies. The console's processor is x86-64 like a PC's, so the game's own code is loaded and run as it is;
 the console's system software is reimplemented, and its graphics programs are translated for the PC's graphics card.
 `leonida.exe` is that compatibility layer; the **Mandy launcher** (`mandy-launcher.exe` in the release archive) installs, configures, updates and
@@ -182,7 +182,11 @@ Six pages, in the order of the top bar:
   file comes from the mod's official release and is checked against the SHA-256 in Mandy's list before anything is
   written; a mod whose files have not been checked yet is listed as *not installable yet*, with the reason, and one that
   nobody of the project has tried says so before it is installed. *Remove* deletes only the files the
-  launcher wrote. Mods are other people's programs and run inside the game with your rights: install only those you
+  launcher wrote. An update shows which files it changes before it does, *Undo* takes the last changes back, and a mod's
+  version before its update can be brought back. A mod's own `.ini` settings are changed on the page. *Recovery* plays
+  without mods, or goes back to those of the last game that ended well. *Load order* says which file the game loads
+  first. You can add sources of your own by their address ([docs/mod-sources.md](docs/mod-sources.md)); the launcher
+  comes with none, and nobody of the project checks what they offer. Mods are other people's programs and run inside the game with your rights: install only those you
   trust. `leonida.exe` loads every `.dll` and `.asi` of its mods folder at start (`LEONIDA_NO_MODS=1` turns that
   off); Lua mods are described in [docs/lua-modding.md](docs/lua-modding.md).
 - **Log.** The output of the game and of the shader preparation as it comes, filtered by errors, game or
@@ -352,29 +356,19 @@ players who tested it and sent us their reports, and to the projects listed belo
 
 ## Credits
 
-- **[larpcity/larp](https://github.com/larpcity/larp)** (GPL-3.0-or-later), by gamingwithhomie and contributors: the base of Mandy's layer, used with its maintainer's written agreement.
-- **[XCL](https://github.com/xcl-dev/xcl)** (GPL-2.0-only), by ivall and the XCL team: the console CPU's instruction decoder and emulation, and its Direct3D 12 work.
-- **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GPL-3.0-or-later), many fixes and improvements.
-- **[GTA VI NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi)** (CC BY 4.0), by modpapi: names and natives of the F4 menu.
-- [ViceHook](https://github.com/0x000NULL/vicehook) (MIT), by Ethan Aldrich: places, free flight and super jump of the F4 menu.
-- **[MrEikka/jaxe](https://github.com/MrEikka/jaxe)** (GPL-3.0), by MrEikka: Intel XeSS frame generation.
-- [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors, and its forks.
-- [Darner](https://git.gtahub.st/TrustNo1/Darner) by TrustNo1 (GPL-3.0-or-later).
-- **[WinMac](https://github.com/sahib453/WinMac)** (GPL-3.0-or-later), by sahib453 and its contributors: the way to run on a Mac ([what comes from it](docs/macos.md#what-comes-from-winmac)).
-- Suspect (GPL-3.0), by DKSuspect.
-- clancy-larp (GPL-3.0-or-later), by ka1qux.
-- [EngineHook](https://git.gtahub.st/system/EngineHook-archive) (GPL-3.0-or-later), by the EngineHook authors: repairs of the title's scripts.
-- **[Vodka Continued](https://git.gtahub.st/ClemEsBot1/vodka-continued)** (GPL-3.0-or-later), by ClemEsBot1 and contributors.
-- [Tequila](https://github.com/recompdev/tequila) by recompdev, [larp-more-better](https://github.com/larp-more-better/larp-more-better), [Coroq](https://git.gtahub.st/InternalEXE/coroq), [Ravana](https://github.com/iamsandakelum/ravana), [yotikz](https://github.com/Kosko4578/yotikz), PengVIn, WingVIn, KittenSX and Hustler (GPL-3.0-or-later).
-- [Menyoo DX12](https://github.com/joeplenty/menyoo-dx12) (MIT), by joeplenty: the base of the online play.
-- [Mesa](https://gitlab.freedesktop.org/mesa/mesa) (MIT) and AMD's [D3D12 Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator) (MIT).
-- [DirectMesh](https://github.com/lonewolf0622/Mesh-Shaders-for-Rdna-1-) by lonewolf0622 (MIT): the driver the Linux launcher offers on an ASRock BC-250.
-- The files the launcher downloads (Agility SDK, DLSS, Streamline, FidelityFX, XeSS, SDL3…) come from their publishers' own releases, under their own licences.
+Mandy is based on [larpcity/larp](https://github.com/larpcity/larp) (GPL-3.0-or-later), by gamingwithhomie and contributors.
 
-The third-party notices inside the files are kept. What each project contributed, file by file: [docs/credits.md](docs/credits.md).
+It also has work of these projects:
 
-Grand Theft Auto and all related names are trademarks of their owners. This project is not affiliated with or
-endorsed by them.
+- [Coroq](https://git.gtahub.st/InternalEXE/coroq), clancy-larp by ka1qux, [Darner](https://git.gtahub.st/TrustNo1/Darner), [EngineHook](https://git.gtahub.st/system/EngineHook-archive), Hustler, KittenSX, [larp-more-better](https://github.com/larp-more-better/larp-more-better), PengVIn, [Ravana](https://github.com/iamsandakelum/ravana), [Tequila](https://github.com/recompdev/tequila), [VIctory](https://github.com/Marvisak/VIctory), [Vodka](https://github.com/skuza-oss/vodka), [Vodka Continued](https://git.gtahub.st/ClemEsBot1/vodka-continued), WingVIn, [WinMac](https://github.com/sahib453/WinMac) by sahib453, [yotikz](https://github.com/Kosko4578/yotikz) (GPL-3.0-or-later)
+- [jaxe](https://github.com/MrEikka/jaxe), Suspect by DKSuspect (GPL-3.0)
+- [XCL](https://github.com/xcl-dev/xcl) (GPL-2.0-only)
+- [D3D12 Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator), [DirectMesh](https://github.com/lonewolf0622/Mesh-Shaders-for-Rdna-1-), [Menyoo DX12](https://github.com/joeplenty/menyoo-dx12), [Mesa](https://gitlab.freedesktop.org/mesa/mesa), [ViceHook](https://github.com/0x000NULL/vicehook) (MIT)
+- [NativeDB from ScriptHook VI](https://github.com/modpapi/scripthook-vi) by modpapi ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/))
+
+Authors and licences: [docs/credits.md](docs/credits.md) and [native/NOTICE.md](native/NOTICE.md).
+
+All names and trademarks belong to their owners. This project is not affiliated with or endorsed by them.
 
 ## License
 

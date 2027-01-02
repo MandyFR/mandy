@@ -26,6 +26,7 @@ const launch: LaunchOptions = {
   advanced: '',
   linuxRunner: 'auto',
   useGamemode: false,
+  withoutMods: false,
 }
 
 const config: Config = {
@@ -580,14 +581,14 @@ describe('setPath', () => {
     expect(commands.saveConfig).not.toHaveBeenCalled()
   })
   test('the whole game near the folder chosen is taken in its place, and said', async () => {
-    const gameNear = vi.fn(async () => 'D:/Games/GTA VI' as string | null)
+    const gameNear = vi.fn(async () => 'D:/Games/The game' as string | null)
     const onGameNear = vi.fn()
     const { store, commands } = setup({ gameNear }, {}, {}, onGameNear)
     expect(await store.setPath('gameDir', 'D:/Games')).toBeNull()
     expect(gameNear).toHaveBeenCalledWith(expect.anything(), 'D:/Games')
-    expect(commands.checkPath).toHaveBeenCalledWith('gameDir', 'D:/Games/GTA VI')
-    expect(store.config.paths.gameDir).toBe('D:/Games/GTA VI')
-    expect(onGameNear).toHaveBeenCalledExactlyOnceWith('D:/Games/GTA VI')
+    expect(commands.checkPath).toHaveBeenCalledWith('gameDir', 'D:/Games/The game')
+    expect(store.config.paths.gameDir).toBe('D:/Games/The game')
+    expect(onGameNear).toHaveBeenCalledExactlyOnceWith('D:/Games/The game')
     // Only the game's folder is looked around.
     await store.setPath('cacheDir', 'D:/cache')
     expect(gameNear).toHaveBeenCalledTimes(1)
@@ -1277,7 +1278,7 @@ describe('setMfgUnlocker when settings.ini refuses its part', () => {
 
 describe('the game found on the drives after the window opened', () => {
   const unknown = { ...config, paths: { ...config.paths, gameDir: '', leonidaExe: '' } }
-  const FOUND = { ...unknown.paths, gameDir: 'D:\\Games\\GTA6', leonidaExe: 'D:\\Games\\GTA6\\bin\\leonida.exe' }
+  const FOUND = { ...unknown.paths, gameDir: 'D:\\Games\\TheGame', leonidaExe: 'D:\\Games\\TheGame\\bin\\leonida.exe' }
 
   function searching(saved = unknown) {
     const answer = deferred<typeof FOUND | null>()

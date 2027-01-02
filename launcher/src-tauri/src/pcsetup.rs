@@ -520,16 +520,33 @@ fn gpu_pref_value(exe: &Path) -> Option<String> {
     reg_value(GPU_PREFS_KEY, &exe.to_string_lossy())
 }
 
+/// What Windows is to keep for a program with more than one GPU to choose from, in the place of `now`: High performance, beside what else the player has
+/// set there (Auto HDR and the like). None where it says that already, or names one card, which the player has chosen in Windows' settings.
+fn preference_to_write(now: Option<&str>) -> Option<String> {
+    let parts: Vec<&str> = now.unwrap_or_default().split(';').map(str::trim).filter(|part| !part.is_empty()).collect();
+    if parts.contains(&"GpuPreference=2") || parts.iter().any(|part| names_a_card(part)) {
+        return None;
+    }
+    let others = parts.into_iter().filter(|part| !part.starts_with("GpuPreference="));
+    Some(others.chain(["GpuPreference=2"]).map(|part| format!("{part};")).collect())
+}
+
+/// Whether a preference is for one card by its name.
+fn names_a_card(preference: &str) -> bool {
+    preference.contains("SpecificAdapter=")
+}
+
 /// Before PLAY, as Mandy did: Windows told to run leonida.exe on the High performance GPU (the per-user
 /// preference, no administrator), so a laptop or a PC with two GPUs never starts it on the integrated one. Only
-/// written when it says something else; on a single-GPU PC Windows has nothing to choose and ignores it.
+/// written when it says something else and names no card of the player's choice; on a single-GPU PC Windows has nothing to choose and ignores it.
 /// Returns whether it was written now.
 pub(crate) fn ensure_gpu_preference(exe: &Path) -> bool {
-    if !exe.is_file() || gpu_pref_value(exe).is_some_and(|v| v.contains("GpuPreference=2")) {
+    if !exe.is_file() {
         return false;
     }
+    let Some(preference) = preference_to_write(gpu_pref_value(exe).as_deref()) else { return false };
     command("reg.exe")
-        .args(["add", GPU_PREFS_KEY, "/v", &exe.to_string_lossy(), "/t", "REG_SZ", "/d", "GpuPreference=2;", "/f"])
+        .args(["add", GPU_PREFS_KEY, "/v", &exe.to_string_lossy(), "/t", "REG_SZ", "/d", &preference, "/f"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -540,9 +557,14 @@ fn check_gpu_preference(facts: &Facts, exe: &Path) -> Option<Check> {
     if facts.adapters < 2 || !exe.is_file() {
         return None;
     }
+    let set = gpu_pref_value(exe);
+    // (A card the player has named in Windows' settings is their choice: nothing to say.)
+    if set.as_deref().is_some_and(names_a_card) {
+        return None;
+    }
     let title = "GPU used by leonida.exe";
     let expected = fact("High performance", []);
-    Some(if gpu_pref_value(exe).is_some_and(|v| v.contains("GpuPreference=2")) {
+    Some(if set.is_some_and(|v| v.contains("GpuPreference=2")) {
         Check::new("gpupref", title, Status::Ok, "Set to High performance.").facts(Some(fact("High performance", [])), expected)
     } else {
         Check::new(
@@ -594,7 +616,7 @@ fn game_mode_check(on: Option<u32>) -> Option<Check> {
     })
 }
 
-/// Resizable BAR for this card (`rebar.rs`); no row for a card that never had it. Off is told, not counted as something to
+/// Resizable BAR for this card (`rebar.rs`); a card that never had it is told so, and that the game runs. Off is told, not counted as something to
 /// fix: only the PC's own firmware turns it on, and not every motherboard can. But an Arc card is made for it: one of a
 /// player's had 2 frames a second without, where another of its model had 20. There it is a warning.
 fn check_rebar(vendor: u32, state: Option<rebar::State>) -> Option<Check> {
@@ -613,6 +635,12 @@ fn check_rebar(vendor: u32, state: Option<rebar::State>) -> Option<Check> {
             title,
             Status::Info,
             "Off. It is turned on in the PC's BIOS, often with “Above 4G Decoding”: the game then reaches all of the card's memory at once, which is faster.",
+        ),
+        rebar::State::Never => Check::new(
+            "rebar",
+            title,
+            Status::Info,
+            "This card does not have it: GeForce cards have it from the RTX 30 on. The game runs without it, but it can be slower. There is nothing to turn on.",
         ),
         rebar::State::OldWindows => Check::new(
             "rebar",
@@ -2471,6 +2499,17 @@ mod tests {
 
     /// A layout is told only where the firmware names the channels.
     #[test]
+    fn a_card_the_player_named_and_their_other_choices_stay() {
+        assert_eq!(preference_to_write(None).as_deref(), Some("GpuPreference=2;"));
+        assert_eq!(preference_to_write(Some("GpuPreference=1;")).as_deref(), Some("GpuPreference=2;"));
+        assert_eq!(preference_to_write(Some("AutoHDREnable=2097;GpuPreference=0;")).as_deref(), Some("AutoHDREnable=2097;GpuPreference=2;"));
+        assert_eq!(preference_to_write(Some("SwapEffectUpgradeEnable=1;")).as_deref(), Some("SwapEffectUpgradeEnable=1;GpuPreference=2;"));
+        for stays in ["GpuPreference=2;", "GpuPreference=2", "SpecificAdapter=10DE&2684&889D1043;GpuPreference=1073741824;"] {
+            assert_eq!(preference_to_write(Some(stays)), None, "{stays}");
+        }
+    }
+
+    #[test]
     fn memory_channels_are_told_only_when_they_are_known() {
         let module = |locator: &str, bank: &str| crate::memory::MemoryModule {
             locator: locator.into(),
@@ -2672,7 +2711,7 @@ mod tests {
         assert!(check_rebar(0x10de, None).is_none() && check_rebar(0x8086, None).is_none());
         let row = |state| check_rebar(0x10de, Some(state)).unwrap();
         assert_eq!(row(State::On).status, Status::Ok);
-        for (state, says) in [(State::Off, "Off. It is turned on in the PC's BIOS"), (State::OldWindows, "On, but"), (State::Unknown, "Could not")] {
+        for (state, says) in [(State::Off, "Off. It is turned on in the PC's BIOS"), (State::Never, "This card does not have it"), (State::OldWindows, "On, but"), (State::Unknown, "Could not")] {
             let row = row(state);
             assert!(row.status == Status::Info && row.fix.is_none() && row.detail.starts_with(says), "{row:?}");
         }

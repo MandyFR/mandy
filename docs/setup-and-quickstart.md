@@ -47,11 +47,11 @@ By default, NVIDIA's D3D12 driver limits the shader heap to **512 MiB**, which c
 
 With Mandy's `leonida.exe`, you **do not** need NVIDIA Profile Inspector. Open **Windows PowerShell as Administrator** and run **one** line (replace the path with your actual `Leonida\bin\leonida.exe` path):
 
-- **For 12 GB+ VRAM cards** (RTX 3060 12GB, 3080 12GB, 3090, 4070+, 5070+, 5080, 5090):
+- **For cards with more than 8 GB VRAM** (RTX 3060 12GB, 3080 10GB, 3080 12GB, 3090, 4070+, 5070+, 5080, 5090):
   ```powershell
   & "C:\path\to\Leonida\bin\leonida.exe" nv-profile --mb 2048
   ```
-- **For 8–10 GB VRAM cards** (RTX 3060 Ti, 3070, 3070 Ti, 3080 10GB, 4060, 4060 Ti 8GB):
+- **For 8 GB VRAM cards and smaller** (RTX 3060 Ti, 3070, 3070 Ti, 4060, 4060 Ti 8GB):
   ```powershell
   & "C:\path\to\Leonida\bin\leonida.exe" nv-profile --mb 1024
   ```

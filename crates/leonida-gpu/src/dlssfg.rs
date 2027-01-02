@@ -71,8 +71,8 @@
 //!
 //! A generator given up after failures ([`give_up`]) goes off at the next
 //! present and stays off: a count asked of it later is not taken, and
-//! [`offered`] says why; unless one is named, the other generates if it
-//! can ([`pick`]), and with one named there is no frame generation. NGX
+//! [`offered`] says why; unless another than DLSS is named, the other
+//! generates if it can ([`pick`]), else there is no frame generation. NGX
 //! refusing DLSS's feature for any size or format ([`refused_at_any_size`])
 //! gives DLSS up the same way: unless another generator is named, FSR takes over.
 //! Any other feature a generator refuses to make is not asked of it again
@@ -311,13 +311,21 @@ fn pick(
 pub fn offered() -> Result<(Generator, u32), String> {
     let generator = chosen();
     offered_by(generator).map(|most| (generator, most)).map_err(|why| {
-        if ASKED_GENERATOR.load(Relaxed) == 0 {
-            let fsr = offered_by(Generator::Fsr).err().unwrap_or_default();
-            format!("DLSS: {why}; FSR: {fsr}")
-        } else {
-            format!("{}: {why}", generator.name())
-        }
+        none_offered(ASKED_GENERATOR.load(Relaxed), generator, &why, || {
+            offered_by(Generator::Fsr).err().unwrap_or_default()
+        })
     })
+}
+
+/// Why no generator generates; `why` is `generator`'s own reason, and `named`
+/// is as [`ASKED_GENERATOR`]. With none or DLSS named FSR could have, and
+/// `fsr` says why it cannot.
+fn none_offered(named: u32, generator: Generator, why: &str, fsr: impl FnOnce() -> String) -> String {
+    if named <= 1 {
+        format!("DLSS: {why}; FSR: {}", fsr())
+    } else {
+        format!("{}: {why}", generator.name())
+    }
 }
 
 /// Asks for `count` frames generated to each of the title's (0: off), from
@@ -467,7 +475,7 @@ pub fn status() -> String {
         said.push(' ');
         said.push_str(&leonida_core::i18n::format("status.fg_most", &[&(most + 1)]));
     }
-    if let Some(note) = instead(asked_generator(), generator) {
+    if let Some(note) = instead(asked_generator(), generator, &GAVE_UP, crate::slfg::failed()) {
         said.push(' ');
         said.push_str(&note);
     }
@@ -480,16 +488,34 @@ pub fn status() -> String {
     said
 }
 
+/// Whether the generator refused what is `wanted` now; the menu hears of it
+/// ([`makes_none`]).
+fn refuses(refused: Option<Made>, wanted: Made) -> bool {
+    let is = refused == Some(wanted);
+    REFUSES.store(is, Relaxed);
+    is
+}
+
 /// For the menu: `generator` is in use, and refuses the pictures there are now.
 fn makes_none(generator: Generator, running: Option<Generator>, refuses: bool) -> bool {
     refuses && running == Some(generator)
 }
 
+/// Whether DLSS could generate here and failed in this run: not where NGX makes
+/// its feature at no size (`gave_up`: why it was given up), but also where
+/// Streamline gave up before (`streamline`).
+fn failed(gave_up: Option<&str>, streamline: bool) -> bool {
+    streamline || gave_up.is_some_and(|why| !why.starts_with(NO_FEATURE))
+}
+
 /// For the menu: DLSS is named in the settings, and `generator` generates
-/// because DLSS cannot here ([`choose`]).
-fn instead(named: u32, generator: Generator) -> Option<String> {
+/// because DLSS cannot here ([`choose`]). `slots` is as [`GAVE_UP`], and
+/// `streamline` as [`failed`] takes it.
+fn instead(named: u32, generator: Generator, slots: &[OnceLock<String>; 4], streamline: bool) -> Option<String> {
+    let failed = failed(slots[Generator::Dlss.index()].get().map(String::as_str), streamline);
+    let key = if failed { "status.fg_instead_now" } else { "status.fg_instead" };
     (named == 1 && generator != Generator::Dlss)
-        .then(|| leonida_core::i18n::format("status.fg_instead", &[&Generator::Dlss.name(), &generator.name()]))
+        .then(|| leonida_core::i18n::format(key, &[&Generator::Dlss.name(), &generator.name()]))
 }
 
 /// The version of FSR frame generation that runs: the one AMD's runtime
@@ -2978,6 +3004,9 @@ fn refused_at_any_size(result: u32) -> bool {
     result == 0xBAD0_0001
 }
 
+/// How the reason of [`give_up_refused`] begins.
+const NO_FEATURE: &str = "NGX would not make the feature";
+
 /// Gives DLSS up in `slots` (as [`GAVE_UP`]) where NGX's `result` for
 /// making its feature refuses it at any size ([`refused_at_any_size`]):
 /// unless another generator is named, FSR then takes over ([`pick`]). True where
@@ -2991,7 +3020,7 @@ fn give_up_refused(
         && give_up_in(
             slots,
             Generator::Dlss,
-            format_args!("NGX would not make the feature ({})", result_text(result)),
+            format_args!("{NO_FEATURE} ({})", result_text(result)),
             to_try,
         )
 }
@@ -3394,9 +3423,11 @@ fn to_try(
 #[cfg(test)]
 mod give_up_tests {
     use super::{
-        FAILURES_TO_GIVE_UP, Generator, choose, failures_in_a_row, give_up_line, gives_up, instead, makes_none, others_stand_in,
-        refused_at_any_size, result_text, takes_over_from_dlss, to_try,
-        give_up_refused, named_generator, pick, refusal_to_try, take_refusal,
+        Generator, Made, FAILURES_TO_GIVE_UP, REFUSES, choose,
+        failed, failures_in_a_row, give_up_line, give_up_refused, gives_up, instead,
+        makes_none, named_generator, none_offered, others_stand_in, pick, refusal_to_try,
+        refused_at_any_size, refuses, result_text, take_refusal,
+        takes_over_from_dlss, to_try,
     };
     use std::cell::Cell;
     use std::sync::OnceLock;
@@ -3430,11 +3461,42 @@ mod give_up_tests {
     }
 
     #[test]
+    fn what_a_generator_refuses_is_known_to_the_menu() {
+        let made = |width| Made { generator: Generator::Fsr, picture: (width, 1080, 0), render: [1280, 720], flags: 0 };
+        for (refused, is) in [(Some(made(1920)), true), (Some(made(2560)), false), (Some(made(1920)), true), (None, false)] {
+            assert_eq!((refuses(refused, made(1920)), REFUSES.load(Relaxed)), (is, is));
+        }
+    }
+
+    #[test]
     fn the_menu_says_who_generates_in_place_of_a_named_dlss() {
-        let said = instead(1, Generator::Fsr).unwrap();
-        assert!(said.contains("DLSS") && said.contains("FSR") && !said.contains('{'), "{said}");
-        for (named, generator) in [(1, Generator::Dlss), (0, Generator::Fsr), (2, Generator::Fsr), (3, Generator::Mvfg)] {
-            assert_eq!(instead(named, generator), None, "{named}");
+        // It cannot here, or it failed in this run: NGX's no to any size is the first.
+        let slots = [const { OnceLock::new() }; 4];
+        give_up_refused(&slots, 0xBAD0_0001, || None);
+        let refused = slots[Generator::Dlss.index()].get().map(String::as_str);
+        assert!(refused.is_some());
+        let is = [(None, false), (refused, false), (Some("8 generations failed in a row"), false), (None, true), (refused, true)];
+        assert_eq!(is.map(|(why, streamline)| failed(why, streamline)), [false, false, true, true, true]);
+        let [never, now] = [const { [const { OnceLock::new() }; 4] }; 2];
+        now[Generator::Dlss.index()].set("8 generations failed in a row".into()).unwrap();
+        let said = [(&never, false), (&slots, false), (&now, false), (&never, true)]
+            .map(|(slots, streamline)| instead(1, Generator::Fsr, slots, streamline).unwrap());
+        assert!(said[0] == said[1] && said[1] != said[2] && said[2] == said[3], "{said:?}");
+        for (slots, said) in [&never, &slots, &now].into_iter().zip(&said) {
+            assert!(said.contains("DLSS") && said.contains("FSR") && !said.contains('{'), "{said}");
+            for (named, generator) in [(1, Generator::Dlss), (0, Generator::Fsr), (2, Generator::Fsr), (3, Generator::Mvfg)] {
+                assert_eq!(instead(named, generator, slots, false), None, "{named}");
+            }
+        }
+    }
+
+    /// With DLSS named FSR would have stood in, so why it cannot is said too.
+    #[test]
+    fn why_none_generates_names_both_where_either_could() {
+        let said = |named, generator| none_offered(named, generator, "gone", || "no runtime".into());
+        assert_eq!([0, 1].map(|named| said(named, Generator::Dlss)), ["DLSS: gone; FSR: no runtime"; 2]);
+        for (named, generator) in [(2, Generator::Fsr), (3, Generator::Mvfg), (4, Generator::Ditto)] {
+            assert_eq!(said(named, generator), format!("{}: gone", generator.name()));
         }
     }
 
@@ -4175,9 +4237,7 @@ pub(crate) fn present(
             }
         },
     };
-    let refuses = p.refused == Some(wanted);
-    REFUSES.store(refuses, Relaxed);
-    if refuses {
+    if refuses(p.refused, wanted) {
         return aside(p, failed);
     }
     // (Known once its context is made: from the second frame on, and then the pictures are made once more.)
@@ -4382,7 +4442,7 @@ pub(crate) fn present(
                             planes: inputs.planes,
                             depth_inverted: inputs.depth_inverted,
                             reset,
-                            matches: false,
+                            matches: true,
                         };
                         failure = context.generate(list, &frame).err();
                     }

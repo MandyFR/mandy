@@ -33,7 +33,7 @@ async function open(answer?: ModAnswer) {
   render(App, { backend: t.backend, motionEnv: env, onready: (s: Stores) => (stores = s) })
   const user = userEvent.setup()
   await user.click(await screen.findByRole('tab', { name: 'Mods' }))
-  await screen.findByText('Sample camera')
+  await screen.findAllByText('Sample hook')
   await waitFor(() => expect(t.listeners().files).toBe(1))
   return { t, stores, user, drop: () => t.emit.files({ kind: 'drop', paths: [PATH] }) }
 }
@@ -48,6 +48,8 @@ const ready = (patch: Partial<ModLook>): ModAnswer => ({
     files: [{ to: 'Tool.dll', size: 2048, change: 'new' }],
     left: [],
     replaces: null,
+    removed: [],
+    stays: [],
     listed: null,
     digest: 'abc',
     ...patch,
@@ -71,7 +73,12 @@ describe('a mod dropped on the Mods page', () => {
       within(box)
         .getAllByRole('listitem')
         .map((li) => li.textContent),
-    ).toEqual(['Tool.asi305 KiB', 'Tool.ini1 KiB', 'Tool/textures/arrow.dds85 KiB', 'Tool/textures/dial.dds341 KiB'])
+    ).toEqual([
+      'Tool.asi 305 KiB',
+      'Tool.ini 1 KiB',
+      'Tool/textures/arrow.dds 85 KiB',
+      'Tool/textures/dial.dds 341 KiB',
+    ])
     expect(box).toHaveTextContent('C:\\Example\\Mandy\\bin\\mods')
     expect(box).toHaveTextContent('Left out: README.md, LICENSE.txt')
     expect(within(box).getByRole('button', { name: 'Cancel' })).toHaveFocus()
@@ -93,12 +100,26 @@ describe('a mod dropped on the Mods page', () => {
       { to: 'Tool.ini', size: 10, change: 'kept' },
     ]
     const listed = { id: 'tool', name: 'TOOL' }
-    const { drop } = await open(ready({ files, replaces: { name: 'Tool', version: '1.0.0' }, listed }))
+    const { drop } = await open(
+      ready({
+        files,
+        replaces: { name: 'Tool', version: '1.0.0' },
+        removed: ['old.dds'],
+        stays: ['notes.txt'],
+        listed,
+      }),
+    )
     drop()
     const box = await screen.findByRole('dialog', { name: 'Tool' })
-    expect(within(box).getAllByRole('listitem')).toHaveLength(1)
+    const under = (title: string) =>
+      within(within(box).getByRole('list', { name: title }))
+        .getAllByRole('listitem')
+        .map((li) => li.textContent?.trim())
+    expect(under('Replaced')).toEqual(['Tool.dll 2 KiB'])
+    expect(under('Removed')).toEqual(['old.dds'])
+    expect(under('Kept as you have them')).toEqual(['Tool.ini', 'notes.txt'])
+    expect(within(box).queryByRole('list', { name: 'Added' })).toBeNull()
     expect(box).toHaveTextContent('Takes the place of the one you have (1.0.0).')
-    expect(box).toHaveTextContent('Your settings stay: Tool.ini')
     expect(box).toHaveTextContent('TOOL is also in the launcher’s list')
   })
 
@@ -198,7 +219,7 @@ describe('the mods that were imported', () => {
     await user.tab()
     expect(within(box).getByRole('button', { name: 'Import anyway' })).toHaveFocus()
     await user.tab()
-    expect(within(box).getByRole('list')).toHaveFocus()
+    expect(within(box).getByRole('group')).toHaveFocus()
     await user.keyboard('{Escape}')
     expect(screen.getByRole('button', { name: 'Import a mod' })).toHaveFocus()
     await user.click(screen.getByRole('button', { name: 'Import a folder' }))

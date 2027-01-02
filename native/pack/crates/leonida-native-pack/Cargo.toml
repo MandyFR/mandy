@@ -15,6 +15,7 @@ path = "src/main.rs"
 blake3.workspace = true
 leonida-native-archive.workspace = true
 leonida-native-shader.workspace = true
+mimalloc.workspace = true
 
 [dev-dependencies]
 zlib-rs.workspace = true

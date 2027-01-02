@@ -112,6 +112,8 @@ pub(crate) struct Stood {
     programs: Vec<u32>,
     /// The last of them is not noted yet: its barriers come first.
     waits: bool,
+    /// It is noted right behind the first work of its own: in front of that the card would stand idle for the note.
+    late: bool,
     /// Its steps with structures for rays, where the card notes them.
     steps: Option<Steps>,
 }
@@ -377,6 +379,13 @@ impl Marks {
         any.then(|| ours + sent.iter().enumerate().filter(|(i, s)| s.as_ref().is_some_and(|s| is_begun(*i, s.number))).count())
     }
 
+    /// See [`unfinished`].
+    fn unfinished(&self) -> Vec<u32> {
+        let Some(sent) = soon(&self.sent) else { return Vec::new() };
+        let numbers = sent.iter().enumerate().filter_map(|(i, s)| Some((i, s.as_ref()?.number)));
+        numbers.filter(|&(i, number)| self.word(i, BEGUN) == number && self.word(i, ENDED) != number).map(|(_, number)| number).collect()
+    }
+
     /// Every program at which the card may have been in the lists it had begun and not finished, once each, in the order the list came to it: how often it did, and whether no
     /// list before had it. Not those before the last wait, for they are done. (A line for each list: the launcher takes the middle out of one with more than 24,000 letters.)
     ///
@@ -590,6 +599,7 @@ fn marks_of(list: &ID3D12GraphicsCommandList7) -> Option<&'static Marks> {
 /// `open` goes on with the program of this number ([`number`]), or with work of ours of a kind below [`FIRST`]. The card notes it at [`is_next`].
 #[inline]
 pub(super) fn goes_on(open: &mut Open, number: u32) {
+    launched(open);
     if open.stood.at != 0 && open.stood.programs.last().map(|n| n & !WAITED) != Some(number) {
         // (One whose barriers nobody has put into the list is noted late, not never.)
         is_next(open, false);
@@ -634,12 +644,59 @@ fn came(programs: &[u32], begun: u32, name: impl Fn(u32) -> String) -> (String, 
 /// The barriers in front of what `open` goes on with are in the list: the card notes it from here on. `waited`: one of them is for everything before it.
 #[inline]
 pub(super) fn is_next(open: &mut Open, waited: bool) {
+    launched(open);
     if std::mem::take(&mut open.stood.waits) {
         if waited && let Some(last) = open.stood.programs.last_mut() {
             *last |= WAITED;
         }
+        if how() != Which::Lists {
+            writes(open, PROGRAM, open.stood.programs.len() as u32, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN);
+        }
+    }
+}
+
+/// The same where a dispatch is next, and [`launched`] right behind it.
+#[inline]
+pub(super) fn is_next_to_launch(open: &mut Open, waited: bool) {
+    if !waited || how() != Which::Behind {
+        return is_next(open, waited);
+    }
+    launched(open);
+    if std::mem::take(&mut open.stood.waits) {
+        if let Some(last) = open.stood.programs.last_mut() {
+            *last |= WAITED;
+        }
+        open.stood.late = true;
+    }
+}
+
+/// The work behind the wait is in the list: the card notes it now.
+#[inline]
+pub(super) fn launched(open: &mut Open) {
+    if std::mem::take(&mut open.stood.late) {
         writes(open, PROGRAM, open.stood.programs.len() as u32, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN);
     }
+}
+
+/// Which marks the card writes, from `LEONIDA_NATIVE_CARD_MARKS`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Which {
+    /// One at every change of the program, in front of its work: as always.
+    All,
+    /// `behind`: the same ones, but behind a wait the mark comes after the first dispatch, so that the card has work while it writes it.
+    /// A program that loses the card in that very dispatch is then named as the one before it.
+    Behind,
+    /// `lists`: only where a list begins and ends.
+    Lists,
+}
+
+fn how() -> Which {
+    static WHICH: OnceLock<Which> = OnceLock::new();
+    *WHICH.get_or_init(|| match std::env::var("LEONIDA_NATIVE_CARD_MARKS").as_deref().map(str::trim) {
+        Ok("behind") => Which::Behind,
+        Ok("lists") => Which::Lists,
+        _ => Which::All,
+    })
 }
 
 /// What `open` went on with last, for the list that goes on with the same.
@@ -766,6 +823,16 @@ const NO_MARKS: &str = "; none of its lists has marks: where it stands is not kn
 /// another thread has our notes of them. (Of those without programs of the game's, [`bare`] says how many have none.)
 pub(super) fn begun() -> Option<usize> {
     MARKS.get()?.as_ref()?.begun()
+}
+
+/// The numbers in the log of the recorders' lists the card has begun and not finished. None: it has begun none, there are no marks, or another thread has our notes of them.
+pub(super) fn unfinished() -> Vec<u32> {
+    MARKS.get().and_then(Option::as_ref).map_or_else(Vec::new, Marks::unfinished)
+}
+
+/// The number `open` has in the log; 0: it has no marks.
+pub(super) fn list_number(open: &Open) -> u32 {
+    if open.stood.at == 0 { 0 } else { open.stood.number }
 }
 
 /// How many lists without programs of the game's went to a queue without marks since the start.
@@ -1069,6 +1136,7 @@ pub(crate) mod tests {
         let told = marks.told();
         assert!(told.starts_with("; of the lists it had, the card had finished 1, begun and not finished 1, and not begun 1; list "), "{told}");
         assert_eq!(marks.begun(), Some(1));
+        assert_eq!((marks.unfinished(), list_number(&all[1].1)), (vec![all[1].1.stood.number], all[1].1.stood.number));
         // The same of a card that is still there, in a game that stands still. A thread that stands with our notes in its hands keeps them: the report says
         // so, and does not stand there too.
         assert_eq!(marks.told(), told);
@@ -1077,6 +1145,7 @@ pub(crate) mod tests {
         let lists = held(&marks.sent);
         assert_eq!(elsewhere(), not_said);
         assert_eq!(std::thread::scope(|s| s.spawn(|| marks.begun()).join().unwrap()), None, "it is not known then");
+        assert_eq!(std::thread::scope(|s| s.spawn(|| marks.unfinished()).join().unwrap()), []);
         drop(lists);
         let programs = held(&KNOWN);
         assert_eq!(elsewhere(), not_said);
@@ -1097,7 +1166,7 @@ pub(crate) mod tests {
         marks.sent(l);
         // SAFETY: as above.
         unsafe { l.list.Close() }.unwrap();
-        assert_eq!(marks.begun(), Some(0), "one is finished, two were not begun");
+        assert_eq!((marks.begun(), marks.unfinished()), (Some(0), vec![]), "one is finished, two were not begun");
         // In none of them: that alone does not say that it waits in front of one.
         let in_none = "; of the lists it had, the card had finished 1, begun and not finished 0, and not begun 2: it is in none of them. Those not begun may \
                        wait behind something, or no queue was given them yet; or the card is at work of another kind, told of behind this, or at some that has no marks at all";

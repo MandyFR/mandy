@@ -42,6 +42,7 @@ cbuffer Constants : register(b0)
 #define F_NOLEFT 1024u
 #define F_NOLOOSE 2048u
 #define F_MATCH 4096u  // where A and B contradict the title's motion, one close by under which they agree
+#define F_NOLIGHT 16384u
 #define F_NOFRINGE 0x80000000u
 
 Texture2D<float4> frameA : register(t0);
@@ -359,6 +360,17 @@ float differs(float2 c, float2 mm, float back)
     }
     return sum / 6.0;
 }
+// What lies around a place, its grain aside, by three texels.
+float3 around(Texture2D<float4> s, float2 q)
+{
+    const int2 i = int2(floor(q));
+    return (fetch(s, i).rgb + fetch(s, i + int2(4, 2)).rgb + fetch(s, i + int2(-4, -2)).rgb) * (1.0 / 3.0);
+}
+float most(float3 d)
+{
+    d = abs(d);
+    return max(d.r, max(d.g, d.b));
+}
 // How far a frame at b is from what both show at c itself, as differs().
 float unlike_still_in(Texture2D<float4> s, float2 c, float2 b)
 {
@@ -392,6 +404,9 @@ float unlike_still_in(Texture2D<float4> s, float2 c, float2 b)
     const bool hole = keys[uint(r.y) * rsz.x + uint(r.x)] == 0u;
     const bool matching = (flags & F_MATCH) != 0u;
     const float4 filled = v;
+    // So far is background, in a gap whose fill is that far. (From 15 m on all of it is: where the ground meets the sky the fill is often the sky, and the
+    // ground is as good. A post at the roadside left blocks of sky on the field behind it.)
+    const float behind = min(meters(filled.z), 15.0) * 0.8 - 0.1;
     // A gap because B's part has left the frame, not because something covers it (at speed: a line and a box along the
     // bottom and right): B's own motion continued past the frame edge, followed back to the last place inside the frame.
     bool offB = false;
@@ -462,7 +477,7 @@ float unlike_still_in(Texture2D<float4> s, float2 c, float2 b)
             cm = am;
         }
         if (matching) // (no candidate that is nearer than the fill: it shows a piece of who left)
-            v = float4(best_z >= meters(filled.z) * 0.8 - 0.1 ? best : filled.xyz, 2.0 - t);
+            v = float4(best_z >= behind ? best : filled.xyz, 2.0 - t);
         else
             v = float4(best_z >= 0.0 ? best : near_, 2.0 - t);
     }
@@ -473,8 +488,7 @@ float unlike_still_in(Texture2D<float4> s, float2 c, float2 b)
     // place. The closest one A has the background of, not a piece of who stands before it.
     if (matching && hole && !offB)
     {
-        const float away = meters(filled.z) * 0.8 - 0.1;
-        if (meters(rzA(int2((c + t * m) / scA))) < away)
+        if (meters(rzA(int2((c + t * m) / scA))) < behind)
         {
             int reach = 2;
             for (int k = 0; k < 40; ++k)
@@ -483,7 +497,7 @@ float unlike_still_in(Texture2D<float4> s, float2 c, float2 b)
                     reach = reach * 3 / 2 + 1;
                 const float2 at = c + float2(AROUND[k & 7] * reach) * sc;
                 const float2 q = (at + t * m) / scA;
-                if (all(q >= float2(0.0, 0.0)) && all(q < float2(rszA)) && meters(rzA(int2(q))) >= away)
+                if (all(q >= float2(0.0, 0.0)) && all(q < float2(rszA)) && meters(rzA(int2(q))) >= behind)
                 {
                     c = at;
                     break;
@@ -549,6 +563,33 @@ float unlike_still_in(Texture2D<float4> s, float2 c, float2 b)
     const float3 apart = abs(cA.rgb - cB.rgb);
     const bool fast = length(m) > osz.y / 30.0; // (the ground under a car, not beside who walks)
     const bool covered = matching && fast && !hole && inA && inB && visB && wA <= 0.05 && length(mA_land) * sc.x < 16.0;
+    // Light that goes with the camera over ground that does not (a car's lamps on the road by night). About its middle the ground's motion leads to one edge of it in A and to the other in
+    // B, as dark as each other: the two agree, and a dark band went through it. A bit further on along that motion and a bit back they do not, where one edge has become brighter and the
+    // other darker, while the place itself has the same in both. Then the light is the place's own, and the ground's grain goes with the ground.
+    if (matching && (flags & F_NOLIGHT) == 0u && fast && !hole && visA && visB && inA && inB)
+    {
+        const float3 hereA = around(frameA, c), hereB = around(frameB, c), thereA = around(frameA, qA), thereB = around(frameB, qB);
+        const float3 off = hereA * (1.0 - t) + hereB * t - (thereA * wA + thereB * (1.0 - wA));
+        float still = most(hereA - hereB), moved = 0.0;
+        // (Beside something else, the car itself, what lies around says nothing of the ground.)
+        const float whole = saturate((20.0 - max(most(thereA - cA.rgb), most(thereB - cB.rgb))) / 10.0);
+        if (whole > 0.0 && most(off) > 3.0)
+        {
+            for (int s = -1; s <= 1; s += 2)
+            {
+                const float2 by = m * (0.25 * s);
+                const float4 w = lvl[0][clamp(r + int2(round(by / sc)), int2(0, 0), int2(rsz) - 1)];
+                const float2 its = w.xy * sc;
+                const float back = (flags & F_NODEPTH) != 0u ? 1.0 - t : w.w - 1.0;
+                if (w.w > 0.5)
+                {
+                    moved = max(moved, most(around(frameA, c + by + (1.0 - back) * its) - around(frameB, c + by - back * its)));
+                    still = max(still, most(around(frameA, c + by) - around(frameB, c + by)));
+                }
+            }
+            o.rgb = clamp(o.rgb + whole * saturate((0.7 * moved - 5.0 - still) / 10.0) * off, 0.0, 255.0);
+        }
+    }
     if (matching && !hole && inA && inB && (visA || visB) && (covered || max(apart.r, max(apart.g, apart.b)) > 14.0))
     {
         const float said = covered ? unlike_still_in(frameB, c, qB) : differs(c, m, to_B);
@@ -635,13 +676,15 @@ float unlike_still_in(Texture2D<float4> s, float2 c, float2 b)
             }
         }
     }
+    // (a near thing that has left the frame by B, a post at the side: A alone has it, and B shows what is behind it)
+    const bool left = (flags & F_NOLEFT) == 0u && !hole && !inB && meters(v.z) * 1.2 + 0.1 < meters(rzB(r));
     // B's part is past the frame edge and A, where the sample lands, shows something that stands still on screen (the
     // car): neither frame has this place, so the same place in both
     // (With F_MATCH also where B's part is off by less than a texel.)
-    if ((offB || (matching && !hole && !inB)) && inA && length(mA_land) * sc.x < 24.0 && length(mA_land - v.xy) > 0.6 * length(v.xy))
+    if ((offB || (matching && !hole && !inB && !left)) && inA && length(mA_land) * sc.x < 24.0 && length(mA_land - v.xy) > 0.6 * length(v.xy))
         o = a0 * (1.0 - t) + b0 * t;
     // (Or what A shows there, on the ground itself, stays on the screen as well: the car's shadow.)
-    else if (matching && fast && (hole || !inB) && inA)
+    else if (matching && fast && (hole || !inB) && !left && inA)
     {
         // (Darker, that is: a line on the road that is no longer in B is A's alone to tell of.)
         const float3 stays = lp5(frameA, c) * (1.0 - t) + lp5(frameB, c) * t, shown = lp5(frameA, qA);
@@ -654,7 +697,6 @@ float unlike_still_in(Texture2D<float4> s, float2 c, float2 b)
     // a thin near thing (a pole, a wire) passing between its places in A and B, or one that has left the frame by B:
     // both frames show the far background
     const float z0 = min(meters(dA0), meters(rzB(r)));
-    const bool left = (flags & F_NOLEFT) == 0u && !hole && !inB && meters(v.z) * 1.2 + 0.1 < meters(rzB(r));
     const bool thin = visA && (left || (visB && z0 > 15.0 && meters(v.z) < z0 * 0.9));
     // text that is not in the title's interface plane (subtitles): the place and at least three of its four neighbors
     // 2 px away unchanged between A and B

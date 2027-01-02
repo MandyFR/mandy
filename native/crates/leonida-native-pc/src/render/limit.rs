@@ -80,6 +80,8 @@ fn small_macs() -> u64 {
     };
     *SMALL.get_or_init(small)
 }
+/// Bytes of the PC's memory that old pictures have by now ([`super::asleep`]).
+static ASLEEP: AtomicU64 = AtomicU64::new(0);
 
 /// No more than so many MiB of the card's memory are to be in use; none: what Windows gives the game. Counts at once.
 pub(crate) fn set_most(mib: Option<u64>) {
@@ -202,6 +204,60 @@ impl Steady {
     }
 }
 
+/// What Windows gave us of a card of 8 GB while the game's window was in front.
+///
+/// As soon as another window is, it gives some 750 MiB less, also with memory free all over the card; and it need not take anything away. The textures went
+/// by that, and by [`Steady`] for two minutes more once the game was in front again. So what there was in front counts on, unless memory of ours lies
+/// outside the card: then Windows wants it for somebody, and what it says counts until the game has been in front for a while. (origin: NOTICE.md)
+#[derive(Default)]
+struct Front {
+    room: u64,
+    /// When another window was last seen in front.
+    away: Option<Instant>,
+    /// Something was moved out since.
+    moved: bool,
+}
+
+const EIGHT: std::ops::RangeInclusive<u64> = 7680 << 20..=8704 << 20;
+/// Windows takes a moment to give all of it back.
+const BACK: Duration = Duration::from_secs(5);
+
+impl Front {
+    fn sees(&mut self, room: u64, in_front: bool, outside: u64, now: Instant) {
+        if !in_front {
+            self.away = Some(now);
+        }
+        if self.away.is_none_or(|at| now.saturating_duration_since(at) >= BACK) {
+            *self = Front { room, away: None, moved: false };
+        } else {
+            self.moved |= outside >= super::strayed::WORTH_A_WORD;
+        }
+    }
+
+    /// What counts where Windows gives `room`. (With a quarter less than in front somebody else has the card.)
+    fn gives(&self, room: u64) -> u64 {
+        let counts_on = self.away.is_some() && !self.moved && room >= self.room / 4 * 3;
+        if counts_on { room.max(self.room) } else { room }
+    }
+}
+
+static FRONT: std::sync::Mutex<Option<Front>> = std::sync::Mutex::new(None);
+
+/// Whether this is a card for that. (Nobody says under Wine what was moved out. `LEONIDA_NATIVE_CARD_BEHIND=0`: the limit as Windows says it.)
+fn counts_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let Some(card) = super::card::get() else { return false };
+    *ON.get_or_init(|| EIGHT.contains(&card.memory) && !super::card::shares_memory() && !crate::panels::on_wine() && super::stays_on("LEONIDA_NATIVE_CARD_BEHIND"))
+}
+
+fn in_front() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut whose = 0;
+    // SAFETY: plain questions.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut whose) };
+    whose == std::process::id()
+}
+
 fn seen() -> std::sync::MutexGuard<'static, Option<Steady>> {
     static SEEN: std::sync::Mutex<Option<Steady>> = std::sync::Mutex::new(None);
     SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -209,6 +265,9 @@ fn seen() -> std::sync::MutexGuard<'static, Option<Steady>> {
 
 /// The same for the game. `LEONIDA_NATIVE_CARD_STEADY=0`: the limit as it is at the moment.
 pub(super) fn steady(room: u64) -> u64 {
+    if counts_on() {
+        FRONT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_default().sees(room, in_front(), super::strayed::bytes(), Instant::now());
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var("LEONIDA_NATIVE_CARD_STEADY").map_or(true, |v| v.trim() != "0")) {
         return room;
@@ -245,6 +304,7 @@ pub(crate) fn others_hold(bytes: u64) {
 
 /// Of so many bytes that there are, those the game may have.
 pub(crate) fn of(bytes: u64) -> u64 {
+    let bytes = if counts_on() { FRONT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().map_or(bytes, |front| front.gives(bytes)) } else { bytes };
     match most() {
         0 => bytes,
         most => bytes.min(ours(most, HELD.load(Relaxed))),
@@ -317,9 +377,53 @@ pub(super) fn free() -> Option<u64> {
     of_the_pc().map(|all| all.ullAvailPhys)
 }
 
+/// The PC's memory in bytes: all there is, what is free of it, and what Windows can still promise.
+fn pcs() -> Option<[u64; 3]> {
+    of_the_pc().map(|all| [all.ullTotalPhys, all.ullAvailPhys, all.ullAvailPageFile])
+}
+
+/// Old pictures have so many bytes of it now.
+pub(super) fn set_asleep(bytes: u64) {
+    ASLEEP.store(bytes, Relaxed);
+}
+
+#[cfg(test)]
+pub(super) fn asleep() -> u64 {
+    ASLEEP.load(Relaxed)
+}
+
 /// Whether the PC has so many bytes of its memory for the card, with enough left for everybody else.
 pub(super) fn ordinary_has(bytes: u64) -> bool {
-    of_the_pc().is_some_and(|all| all.ullAvailPhys.min(all.ullAvailPageFile) >= bytes + OTHERS)
+    pcs().is_some_and(|pc| fits(pc, ASLEEP.load(Relaxed), bytes))
+}
+
+/// `asleep`: what old pictures have. They may go below [`OTHERS`], and as much of it as they may take counts as free here: else nobody would have room for
+/// anything more once they are there, and the engine's textures would stay small on a card that has room again.
+fn fits([all, free, promise]: [u64; 3], asleep: u64, bytes: u64) -> bool {
+    (free + asleep.min(OTHERS - free_beside_asleep(all))).min(promise) >= bytes + OTHERS
+}
+
+/// The same for an old picture ([`super::asleep`]), which may take what the textures kept in the PC's memory leave free.
+pub(super) fn ordinary_has_for_asleep(bytes: u64) -> bool {
+    pcs().is_some_and(|pc| fits_asleep(pc, bytes))
+}
+
+fn fits_asleep([all, free, promise]: [u64; 3], bytes: u64) -> bool {
+    // (What Windows can promise is another matter: at the end of that the game stops, however much is free.)
+    free >= bytes + free_beside_asleep(all) && promise >= bytes + OTHERS
+}
+
+/// So much of a PC's memory stays free beside old pictures: a sixteenth, which is 1 GiB of 16, and [`OTHERS`] from 32 on. The textures kept for later
+/// ([`super::host_cache`]) fill the memory until [`OTHERS`] are free, so by that line there was next to never room on a PC with 16 GB, and old pictures
+/// stayed on a full card. Those textures give way to what comes here. (Windows says a little less than what is built in. origin: NOTICE.md)
+/// `LEONIDA_NATIVE_PICTURES_SLEEP_CLOSER=0`: [`OTHERS`] on every PC.
+fn free_beside_asleep(all: u64) -> u64 {
+    static CLOSER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *CLOSER.get_or_init(|| super::stays_on("LEONIDA_NATIVE_PICTURES_SLEEP_CLOSER")) { sixteenth(all) } else { OTHERS }
+}
+
+fn sixteenth(all: u64) -> u64 {
+    (all.next_multiple_of(4 << 30) / 16).clamp(1 << 30, OTHERS)
 }
 
 #[cfg(test)]
@@ -327,9 +431,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_card_behind_another_window_keeps_its_limit_while_nothing_is_moved_out() {
+        const MIB: u64 = 1 << 20;
+        assert!([7899, 8018, 8188].iter().all(|mib| EIGHT.contains(&(mib * MIB))) && [6141, 10_053, 12_282].iter().all(|mib| !EIGHT.contains(&(mib * MIB))));
+        let begun = Instant::now();
+        let at = |seconds| begun + Duration::from_secs(seconds);
+        let mut front = Front::default();
+        assert_eq!(front.gives(7041 * MIB), 7041 * MIB, "nothing was seen yet");
+        front.sees(7041 * MIB, true, 0, at(0));
+        assert_eq!([7041, 7300, 6309].map(|mib| front.gives(mib * MIB) / MIB), [7041, 7300, 6309], "in front it is what Windows says");
+        // Another window, and back: until Windows has given all of it back.
+        let mut went = at(0);
+        for second in 1..200 {
+            front.sees(front.gives(6309 * MIB), false, 0, at(second));
+            went = at(second);
+            assert_eq!([6309, 7300, 5000, 0].map(|mib| front.gives(mib * MIB) / MIB), [7041, 7300, 5000, 0]);
+        }
+        front.sees(front.gives(6309 * MIB), true, 0, went + Duration::from_secs(4));
+        assert_eq!(front.gives(6309 * MIB), 7041 * MIB);
+        front.sees(7050 * MIB, true, 0, went + BACK);
+        assert_eq!(front.gives(6309 * MIB), 6309 * MIB, "in front for good");
+        // Something was moved out: what Windows says counts, until the game was in front for a while, also where it is back before.
+        front.sees(6309 * MIB, false, 0, at(300));
+        assert_eq!(front.gives(6309 * MIB), 7050 * MIB);
+        for outside in [super::super::strayed::WORTH_A_WORD, 0] {
+            front.sees(6309 * MIB, false, outside, at(301));
+            assert_eq!(front.gives(6309 * MIB), 6309 * MIB);
+        }
+        front.sees(7045 * MIB, true, 0, at(306));
+        front.sees(7045 * MIB, false, 0, at(307));
+        assert_eq!(front.gives(6309 * MIB), 7045 * MIB);
+    }
+
+    #[test]
     fn the_game_gets_what_others_leave_and_seven_eighths_at_the_least() {
         const MIB: u64 = 1 << 20;
         assert_eq!([0, 900, 3000].map(|others| ours(8192 * MIB, others * MIB) / MIB), [8192, 7292, 7168]);
+    }
+
+    /// Old pictures may go into the memory of a PC with 16 GB as well, and never into the last of what Windows can promise.
+    #[test]
+    fn a_pc_with_less_memory_keeps_less_of_it_free_beside_old_pictures() {
+        const MIB: u64 = 1 << 20;
+        // (Windows says a little less than what is built in.)
+        for (built_in, stays) in [(8, 1024), (16, 1024), (24, 1536), (32, 2048), (64, 2048)] {
+            let all = built_in * 1024 * MIB - 150 * MIB;
+            let fits = |free: u64, promise: u64| fits_asleep([all, free * MIB, promise * MIB], 32 * MIB);
+            assert_eq!([fits(stays + 31, 8192), fits(stays + 32, 8192)], [false, true], "{built_in} GB");
+            assert_eq!([fits(6144, 2048 + 31), fits(6144, 2048 + 32)], [false, true], "{built_in} GB, by what Windows promises");
+        }
+    }
+
+    /// What they have does not count against anybody else, down to where they stop themselves and no further.
+    #[test]
+    fn old_pictures_take_no_room_from_others() {
+        const MIB: u64 = 1 << 20;
+        for (built_in, asleep, stays) in [(16, 0, 2048), (16, 512, 1536), (16, 1024, 1024), (16, 4096, 1024), (24, 4096, 1536), (32, 4096, 2048)] {
+            let has = |free: u64, promise: u64| fits([built_in * 1024 * MIB - 150 * MIB, free * MIB, promise * MIB], asleep * MIB, 32 * MIB);
+            assert_eq!([has(stays + 31, 8192), has(stays + 32, 8192)], [false, true], "{built_in} GB, {asleep} MiB of them");
+            assert_eq!([has(6144, 2048 + 31), has(6144, 2048 + 32)], [false, true], "{built_in} GB, by what Windows promises");
+        }
     }
 
     #[test]

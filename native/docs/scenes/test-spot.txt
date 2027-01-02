@@ -18,7 +18,8 @@
 #   player hide|show            hides the player, whose idle pose differs run to run
 #   key NAME [TIMES]            presses a key as the player would (up, down, left, right, enter, escape, tab, pageup, pagedown, delete, space,
 #                               f1, f3, f7): for the panels over the picture, which alone hear of it while a scene runs
-#   set KEY VALUE               one of the settings of settings.ini gets another value while the title runs; the file stays as it is
+#   set KEY VALUE               one of the settings of settings.ini gets another value while the title runs; the file stays as it is. One
+#                               that only counts from the next start on is refused: it goes into the file before
 #   without WHAT [WHAT...]      from now on these draws and dispatches are left out, and all others are done again: a program (16 digits),
 #                               into=N (draws into N targets of color; 0: into a depth alone) or into=N/F (and with a depth of DXGI's
 #                               format F: 55 has 16 bits, 20 a stencil). `without nothing`, and the scene's end, put all back

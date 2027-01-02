@@ -18,6 +18,7 @@ import { HungryStore } from './hungry.svelte'
 import { SmallMacStore } from './smallMac.svelte'
 import { MetalStore } from './metal.svelte'
 import { ModImportStore } from './modImport.svelte'
+import { ModSourcesStore } from './modSources.svelte'
 import { ModsStore } from './mods.svelte'
 import { Motion, createMotionEnv, type MotionEnv } from './motion.svelte'
 import { NoticeStore } from './notices.svelte'
@@ -65,6 +66,7 @@ export interface Stores {
   smallMac: SmallMacStore
   /** A Mac without Apple's D3DMetal before PLAY. */
   metal: MetalStore
+  modSources: ModSourcesStore
   saves: SavesStore
   /** The first start's install in Mandy's own folder (the box before anything else). */
   selfInstall: SelfInstallStore
@@ -307,6 +309,8 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     notify,
   })
 
+  const modSources = new ModSourcesStore({ commands, events: backend.events, mods, modImport, notify })
+
   const motion = new Motion(
     options.motionEnv ?? createMotionEnv(backend.window, () => commands.windowIsForeground()),
     () => run.state.kind === 'starting' || run.state.kind === 'playing',
@@ -346,6 +350,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     hungry,
     smallMac,
     metal,
+    modSources,
     saves,
     selfInstall: new SelfInstallStore(
       {

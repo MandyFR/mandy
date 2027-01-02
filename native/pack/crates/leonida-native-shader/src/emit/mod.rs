@@ -110,6 +110,7 @@ pub use by_hash::{ask_for_the_ray, code_key, draws_cables, fences_its_group, hal
 pub mod sites;
 mod container;
 mod counted;
+mod folded_groups;
 pub mod handed;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
@@ -135,6 +136,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use postfx::{Strips, postfx_asked, postfx_key, postfx_strip_flags, postfx_strips_for, with_postfx_strips};
 pub use sampler::StaticSampler;
+pub use folded_groups::folds_groups;
 pub use thirds::has_thirds;
 pub use lower::{with_agreed_branches, with_first_bits_of_nothing, with_idle_lds_reads, with_own_turns, with_rooted, with_tables, with_typed_counts, with_unknown_rows,
     host_amd, host_float_bits, host_mac, host_nvidia, host_ray_queries, host_uses_wave32, set_host_amd, set_host_mac, set_host_max_wave,
@@ -403,8 +405,8 @@ pub mod lean_part {
     pub const WAVES: u32 = 1 << 5;
     /// Two branches in a row on one condition are one.
     pub const REPEATED_TESTS: u32 = 1 << 6;
-    /// What an AMD card has.
-    pub const RADEON: u32 = BOUNDS | VALUES | GUARDS | READS | WAVES;
+    /// What every card has that does not get all of it: an AMD card, one of Intel's, one of a maker nobody knows here.
+    pub const USUAL: u32 = BOUNDS | VALUES | GUARDS | READS | WAVES;
 }
 
 #[cfg(test)]
@@ -474,6 +476,73 @@ pub(crate) fn tidy() -> bool {
     #[cfg(test)]
     let on = TEST_TIDY.get().unwrap_or(on);
     lean() || on && !PLAIN.get()
+}
+
+/// `LEONIDA_NATIVE_SHADER_ONCE_AHEAD` and `LEONIDA_NATIVE_SHADER_ONCE_BEHIND` (on; `0` off, [`on_by_default`]): with [`set_lean`], and with any part of it, a read
+/// both sides of a branch make is made once in front of it, and what two sides end with alike stands once behind them (`bitcode/opt/sides.rs`). In
+/// [`crate::SWITCHES`].
+pub(crate) fn sides_shared() -> (bool, bool) {
+    static ON: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = |name: &str| on_by_default(std::env::var(name).ok().as_deref());
+        (on("LEONIDA_NATIVE_SHADER_ONCE_AHEAD"), on("LEONIDA_NATIVE_SHADER_ONCE_BEHIND"))
+    })
+}
+
+/// `LEONIDA_NATIVE_SHADER_FIELDS_ONCE` (on; `0` off, [`on_by_default`]): with [`set_lean`], and with [`lean_part::VALUES`], bits of a word are taken of it once,
+/// whatever shifts, masks and joins lie in between (`bitcode/opt/lean/fields.rs`). In [`crate::SWITCHES`].
+pub(crate) fn fields_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_FIELDS_ONCE").ok().as_deref()))
+}
+
+/// `LEONIDA_NATIVE_SHADER_ONCE_FOR_ROUNDS` (on; `0` off, [`on_by_default`]): with [`set_lean`], what a mesh program that goes round several times in one thread
+/// would read and work out alike in each round stands once in front of them (`bitcode/opt/lean/rounds.rs`). In [`crate::SWITCHES`].
+pub(crate) fn once_for_rounds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_ONCE_FOR_ROUNDS").ok().as_deref()))
+}
+
+/// `LEONIDA_NATIVE_SHADER_OUTPUTS_ONCE` (on; `0` off, [`on_by_default`]): with [`set_lean`], and with [`lean_part::VALUES`], a mesh program that asks a second time
+/// whether its thread has a vertex, to hand it on, hands it on where it was made (`bitcode/opt/lean/outputs.rs`). In [`crate::SWITCHES`].
+pub(crate) fn outputs_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_OUTPUTS_ONCE").ok().as_deref()))
+}
+
+/// `LEONIDA_NATIVE_SHADER_QUADS_IN_TWO` (on; `0` off, [`on_by_default`]): a pixel that asks its quad whether one of the four is still alive behind a kill does
+/// so in two steps, across and then down, and not by reading all four (`lower.rs`, `Lower::quad_live`). In [`crate::SWITCHES`].
+fn quads_in_two() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_QUADS_IN_TWO").ok().as_deref()))
+}
+
+/// `LEONIDA_NATIVE_SHADER_ROWS_ONCE` (on; `0` off, [`on_by_default`]): with [`set_lean`], and with [`lean_part::READS`] but on an AMD card, a program that reads
+/// every row of a small table and then picks one by its number reads that one (`bitcode/opt/lean/tables.rs`). In [`crate::SWITCHES`].
+pub(crate) fn rows_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_ROWS_ONCE").ok().as_deref()))
+}
+
+/// `LEONIDA_NATIVE_SHADER_KILLS_FORGOTTEN` (on; `0` off, [`on_by_default`]): with [`set_lean`], and with [`lean_part::VALUES`], a pixel program does not choose, for
+/// pixels it has killed, what they would hand on (`bitcode/opt/lean/killed.rs`). In [`crate::SWITCHES`].
+pub(crate) fn kills_forgotten() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_KILLS_FORGOTTEN").ok().as_deref()))
+}
+
+/// `LEONIDA_NATIVE_SHADER_FRACTIONS_PLAIN` (on; `0` off, [`on_by_default`]): with [`set_lean`], and with [`lean_part::VALUES`], the fraction of a number that
+/// cannot be below nought is not compared with one (`bitcode/opt/lean/fractions.rs`). In [`crate::SWITCHES`].
+pub(crate) fn fractions_plain() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_FRACTIONS_PLAIN").ok().as_deref()))
+}
+
+/// `LEONIDA_NATIVE_SHADER_CHANGES_ONCE` (on; `0` off, [`on_by_default`]): with [`layer_gradients`], a read at a coordinate from above takes what that changes by there
+/// without asking the card, reads at one place ask it once, and no change is taken twice (`bitcode/opt/quad_gradients.rs`). In [`crate::SWITCHES`].
+pub(crate) fn changes_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_CHANGES_ONCE").ok().as_deref()))
 }
 
 /// An AMD card programs are made for with the care its driver wants ([`set_radeon`]).
@@ -793,6 +862,12 @@ pub fn joins_additions(hash: u64) -> bool {
 /// The program that sorts the rays of the indirect light by their ways ([`joins_additions`]).
 const BINNED_RAYS: u64 = 0xcb6a_dcc6_da26_13ff;
 
+/// On RX 6000 cards: the program that cuts out the projected decals, whose places in the heap are said to differ between the lanes and keep saying so
+/// through every clean-up (`shader.rs`, `places_differ`). The other one of which that is said opens no place there in its finished form.
+pub fn says_its_places_apart(hash: u64) -> bool {
+    radeon() == Some(Radeon::Rdna2) && hash == shader::DECALS_CUT
+}
+
 /// `LEONIDA_NATIVE_SHADER_WHOLE_WAVES` (on; `0` off, [`on_by_default`]): on AMD's cards from the RX 9000 on (and under Wine those of the kind
 /// `amd-64-later`) the compute programs [`WHOLE_WAVE_PROGRAMS`], whose lanes never meet, ask for waves of 64 lanes and do not leave the width to the
 /// driver. The same threads run the same code. In [`crate::SWITCHES`]. (Origin: NOTICE.md.)
@@ -969,10 +1044,7 @@ thread_local! {
 
 /// Runs `f` as if nobody had asked for [`set_lean`], on this thread: the other form of a program that some driver refuses as it is.
 pub fn without_lean<R>(f: impl FnOnce() -> R) -> R {
-    let before = PLAIN.replace(true);
-    let out = f();
-    PLAIN.set(before);
-    out
+    crate::switched::with(&PLAIN, true, f)
 }
 
 thread_local! {
@@ -986,10 +1058,8 @@ thread_local! {
 /// against the depth that is there throws them away. Every other pixel writes its own depth. Only for a pipeline that tests for *greater* and has no
 /// use for a pixel that fails (`render/by_depth.rs` of the native renderer). `None`: this program cannot be made so. (Origin: NOTICE.md.)
 pub fn with_kills_by_depth(f: impl FnOnce() -> Result<HostShader, ShaderError>) -> Option<Result<HostShader, ShaderError>> {
-    let before = BY_DEPTH.replace(true);
     MADE_BY_DEPTH.set(false);
-    let out = f();
-    BY_DEPTH.set(before);
+    let out = crate::switched::with(&BY_DEPTH, true, f);
     (out.is_err() || MADE_BY_DEPTH.get()).then_some(out)
 }
 
@@ -1123,10 +1193,7 @@ thread_local! {
 /// Runs `f` with each thread of this thread's mesh programs taking `lanes` of the console's lanes at once, 2 or 4, where the program can be made so
 /// and a wave of the host's then still holds whole ones of the console's (`bitcode/weave.rs`).
 pub fn with_mesh_lanes<R>(lanes: u32, f: impl FnOnce() -> R) -> R {
-    let before = MESH_LANES.replace(lanes);
-    let out = f();
-    MESH_LANES.set(before);
-    out
+    crate::switched::with(&MESH_LANES, lanes, f)
 }
 
 pub(crate) fn mesh_lanes() -> u32 {

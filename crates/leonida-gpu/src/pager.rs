@@ -1876,6 +1876,13 @@ const ELASTIC_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 /// them, what it has not shown is taken for memory that is not the card's
 /// (the CPU's chunks).
 const LANDING_FRAMES: u64 = 30;
+/// Frames in a row in which loads were refused and the pool's use stood still
+/// ([`STILL`]) before the budget rises past the card's target ([`waits_next`]).
+const WAITS_FRAMES: u64 = 240;
+/// Frames between two such rises: what the title asks for may be larger than one.
+const WAITS_EVERY: u64 = 15;
+/// The pool's use stands still while it is this close to where it was.
+const STILL: u64 = 2 << 20;
 
 /// The elastic budget's floor and ceiling in bytes ([`elastic_bounds`]);
 /// 0: not armed, the budget stays where [`lower_budget`] left it. The
@@ -2032,6 +2039,28 @@ fn elastic_next(
     budget
 }
 
+/// Frames the pool's use has stood still with loads refused in each, counted on
+/// from `frames` and the use `at` which that began.
+fn still(frames: u64, at: u64, used: u64, refused: u64) -> (u64, u64) {
+    if refused > 0 && used.abs_diff(at) < STILL { (frames + 1, at) } else { (0, used) }
+}
+
+/// The budget where the title waits for loads that never come: after
+/// [`WAITS_FRAMES`] frames of `waited` a step more every [`WAITS_EVERY`], up to
+/// `ceiling` and while Windows still has the step and one more for us on the
+/// card (`whole`, all of its budget). None: it does not wait so.
+///
+/// At its target with everything in the pool in use the budget could neither
+/// rise nor fall. The title's map asked for its pictures 260,000 times a second
+/// then, for minutes, and the player could not leave it (a card of 6 GB in a PC
+/// with 8 GB, which kept [`ceiling_now`] down as well). A little over the target
+/// is better than that; the budget falls again as the title lets go.
+fn waits_next(waited: u64, budget: u64, ceiling: u64, card: u64, whole: u64) -> Option<u64> {
+    let past = waited.checked_sub(WAITS_FRAMES)?;
+    let room = budget < ceiling && card + 2 * ELASTIC_STEP <= whole;
+    Some(if past % WAITS_EVERY == 0 && room { (budget + ELASTIC_STEP).min(ceiling) } else { budget })
+}
+
 /// How high the elastic budget, `budget` now, may go this frame: more streamed
 /// memory is more of the PC's too, so no higher while that is `short`
 /// (`crate::ram`). Its steps down go on.
@@ -2061,6 +2090,10 @@ struct Elastic {
     target: u64,
     /// Where the pool's growth was last seen on the card ([`card_ahead`]).
     landing: Landing,
+    /// [`still`]'s count, and the use it began at; the times it came to a rise.
+    waited: u64,
+    waited_at: u64,
+    past_target: u64,
 }
 
 static ELASTIC_FRAMES: Mutex<Elastic> = Mutex::new(Elastic {
@@ -2076,6 +2109,9 @@ static ELASTIC_FRAMES: Mutex<Elastic> = Mutex::new(Elastic {
     card: 0,
     target: 0,
     landing: Landing { card: 0, pool: 0, frames: 0 },
+    waited: 0,
+    waited_at: 0,
+    past_target: 0,
 });
 
 // ---------------------------------------------------------------------------
@@ -2191,9 +2227,20 @@ pub(crate) fn frame_begins() {
     (e.card, e.target) = (card.used, card.target);
     e.since_rise = e.since_rise.saturating_add(1);
     let (calm, since_rise) = (e.calm, e.since_rise);
+    (e.waited, e.waited_at) = still(e.waited, e.waited_at, used, refused);
+    let waits = waits_next(e.waited, budget, ceiling, card.used, f.budget).filter(|_| crate::perf_flags::stream_budget_waits());
     let ceiling = ceiling_now(ceiling, budget, crate::ram::short());
     let step = |used, budget| elastic_next(budget, floor, ceiling, used, refused, calm, card, since_rise);
-    let next = step(used, budget);
+    let next = waits.unwrap_or_else(|| step(used, budget));
+    if waits.is_some() && next > budget {
+        e.past_target += 1;
+        if e.past_target == 1 {
+            tracing::info!(
+                "streamed memory: the title asked {WAITS_FRAMES} frames in a row for loads that had no room, and nothing in the \
+                 pool went: its budget rises past the card's target (LEONIDA_STREAM_BUDGET_WAITS)"
+            );
+        }
+    }
     if next > budget {
         // SAFETY: the title's pool budget, eight bytes in its image (above).
         unsafe { (title().budget as *mut u64).write_volatile(next) };
@@ -2650,6 +2697,32 @@ mod tests {
     }
 
     #[test]
+    fn a_title_that_waits_for_a_full_pool_gets_room_past_the_target() {
+        const WHOLE: u64 = 5130 * MB;
+        // The map of the report: 1,853 MB, all in use, the card 94 MB over its target.
+        let (mut budget, mut waited, mut at) = (1853 * MB, 0, 0);
+        let mut frames = 0;
+        // It wants 70 MB at once: two steps do not do.
+        while budget < (1853 + 70) * MB {
+            (waited, at) = still(waited, at, 1853 * MB, 9_000);
+            let card = Card { used: 4423 * MB, ahead: 4423 * MB, target: 4329 * MB };
+            let held = elastic_next(budget, 1725 * MB, 3977 * MB, 1853 * MB, 9_000, 0, card, ELASTIC_HOLD);
+            assert!(held <= budget, "without it nothing ever rises");
+            budget = waits_next(waited, budget, 3977 * MB, 4423 * MB, WHOLE).unwrap_or(budget);
+            frames += 1;
+            assert!(frames < 2 * WAITS_FRAMES, "{budget}");
+        }
+        assert!(frames > WAITS_FRAMES);
+        // What the pool holds moved, or nothing was refused: it begins anew.
+        assert_eq!(still(waited, at, at + STILL, 9_000), (0, at + STILL));
+        assert_eq!(still(waited, at, at, 0), (0, at));
+        // No further than Windows gives the card, nor than the title's own.
+        assert_eq!(waits_next(WAITS_FRAMES, budget, 3977 * MB, WHOLE - ELASTIC_STEP, WHOLE), Some(budget));
+        assert_eq!(waits_next(WAITS_FRAMES, 3977 * MB, 3977 * MB, 0, WHOLE), Some(3977 * MB));
+        assert_eq!(waits_next(WAITS_FRAMES - 1, budget, 3977 * MB, 0, WHOLE), None);
+    }
+
+    #[test]
     fn refused_with_room_on_the_card_rises_a_step_a_frame_up_to_the_titles_own() {
         let mut budget = FLOOR;
         let mut frames = 0;
@@ -3028,6 +3101,9 @@ mod tests {
             card: 5200 * MB,
             target: TARGET,
             landing: Landing::default(),
+            waited: 0,
+            waited_at: 0,
+            past_target: 0,
         };
         let line = elastic_said(
             &e,

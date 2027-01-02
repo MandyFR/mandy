@@ -4,6 +4,7 @@ use std::sync::atomic::AtomicBool;
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
+use super::super::files_card::small::{KEEPS, LARGEST};
 use super::super::files_tiles::tests::{described, painted};
 use super::super::testgpu::Gpu;
 use super::*;
@@ -714,7 +715,7 @@ fn what_is_waited_for_comes_before_the_rest() {
     }
     let shown = |slot: u32| lock(&b.slots.said).iter().any(|said| said.0 == slot);
     std::thread::scope(|s| {
-        let one = s.spawn(|| b.port.wait(Duration::from_secs(20), &For::Slot(33), || shown(33)));
+        let one = s.spawn(|| b.port.wait(Duration::from_secs(20), &For::Slot(33, None), || shown(33)));
         let other = s.spawn(|| b.port.now(handles[37], None, Duration::from_secs(20)).is_some());
         // (On a full PC a thread may begin late, and who waits may have to try several times: nothing is brought before both are put forward.)
         let began = Instant::now();
@@ -766,7 +767,7 @@ fn a_wait_ends_in_its_time_whoever_has_what_it_looks_at() {
     let Some(b) = Bench::new() else { return };
     let handle = on_its_way(&b);
     let waits: [(&str, &dyn Fn() -> bool); 2] = [
-        ("for a slot, and says so", &|| b.port.wait(TIME, &For::Slot(7), || false) || b.port.said_of(7).is_empty()),
+        ("for a slot, and says so", &|| b.port.wait(TIME, &For::Slot(7, None), || false) || b.port.said_of(7).is_empty()),
         ("for what a handle shows", &|| b.port.now(handle, None, TIME).is_some()),
     ];
     let mut wrong = Vec::new();
@@ -888,7 +889,7 @@ fn nobody_who_waits_keeps_another_from_going_on_in_time() {
             s.spawn(move || assert!(!look(), "nobody brings it"));
             held.recv().expect("he has them");
             let began = Instant::now();
-            port.wait(TIME, &For::Slot(7), || false);
+            port.wait(TIME, &For::Slot(7, None), || false);
             let took = began.elapsed();
             if !(TIME..2 * TIME).contains(&took) {
                 wrong.push(format!("beside one who looks at {what}: {took:?}"));
@@ -1005,6 +1006,196 @@ fn the_time_that_was_lost_is_given_back_once() {
     b.quiet();
 }
 
+/// What is before a texture somebody waits for, at each step of its way: asked by its handle, or by a slot that is to show it.
+#[test]
+fn what_is_before_a_texture_is_known_at_each_step_of_its_way() {
+    let Some(b) = Bench::new() else { return };
+    let way = |handle: u64| b.port.stands(&For::Handle(handle), brought::LONG, 0, AT_A_TIME).way;
+    let [first, second] = [0; 2].map(|_| on_its_way(&b));
+    assert_eq!(way(first), Way::ToSend(0, 0));
+    assert!(matches!(way(second), Way::ToSend(1, bytes) if bytes >= 256 * 256 / 2), "{:?}", way(second));
+    // (What somebody waits for goes before the rest.)
+    b.port.first(&For::Handle(second));
+    assert!(way(second) == Way::ToSend(0, 0) && matches!(way(first), Way::ToSend(1, bytes) if bytes > 0), "{:?}", way(first));
+    // The title's own have to be laid out first.
+    let files = [91, 92].map(|seed| File::new(described(3, 128, 64, 1, 7, 28), seed));
+    let own = files.each_ref().map(|f| b.port.plain(f.tiled.as_ptr() as u64, &f.key).expect("a handle"));
+    assert_eq!(own.map(way), [Way::ToLayOut(0), Way::ToLayOut(1)]);
+    assert!(matches!(b.port.view(own[1], 4, 1, None), Seen::Coming) && matches!(b.port.view(second, 3, 1, None), Seen::Coming));
+    std::thread::sleep(Duration::from_millis(3));
+    let [of_own, of_file, of_nobody] = [4, 3, 5].map(|slot| b.port.stands(&For::Slot(slot, None), brought::LONG, 0, AT_A_TIME));
+    let what = of_own.what.expect("the slot's");
+    assert_eq!((what.key, what.own, what.came, of_own.way), (files[1].key, true, 0, Way::ToLayOut(1)));
+    assert!(what.asked.is_some_and(|asked| (Duration::from_millis(3)..Duration::from_secs(5)).contains(&asked)), "{what:?}");
+    assert!(of_file.what.is_some_and(|what| !what.own) && of_nobody.what.is_none());
+    b.port.settle();
+    let there = b.port.stands(&For::Slot(4, None), brought::LONG, 0, AT_A_TIME);
+    assert!(matches!(there, Stands { what: Some(What { came: 1, asked: None, .. }), way: Way::Over, lists: Some(0), held_back: false, .. }), "{there:?}");
+    b.quiet();
+}
+
+/// Of several on their way the first one says since when.
+#[test]
+fn a_texture_is_on_its_way_since_the_first_of_those_that_are() {
+    let mut r = Record::new(described(3, 64, 64, 1, 1, 28), None, Kind::Whole);
+    assert!(r.asked.is_none());
+    r.goes_out();
+    let first = r.asked.expect("since now");
+    std::thread::sleep(Duration::from_millis(2));
+    r.goes_out();
+    assert_eq!((r.flying, r.asked), (2, Some(first)));
+    r.flying = 0;
+    r.goes_out();
+    assert!(r.asked > Some(first), "nothing was on its way in between");
+}
+
+/// A game has some 46,000 textures. Which of them is waited for is looked for a part at a time, as the wait goes on, and nobody has the books for long.
+#[test]
+fn whose_texture_a_slot_shows_is_found_among_many_in_the_course_of_the_wait() {
+    let Some(b) = Bench::new() else { return };
+    let many = 2 * AT_A_TIME + 10;
+    let (first, gone) = {
+        let mut books = b.port.books();
+        let record = || Record::new(described(3, 64, 64, 1, 1, 28), None, Kind::Whole);
+        // (A place that another handle had before: its generation is another one.)
+        let gone = books.insert(record()).expect("a handle");
+        drop(books.remove(gone, 0));
+        let all: Vec<u64> = (0..many).map(|_| books.insert(record()).expect("a handle")).collect();
+        books.get(all[0]).expect("there").slots.insert(8, (1, None));
+        let mut of = |slot, from, part, now| books.of_slot(slot, from, part, &|turn| turn == now);
+        assert_eq!([of(8, 0, AT_A_TIME, 1), of(8, AT_A_TIME, AT_A_TIME, 1), of(8, 0, 0, 1), of(9, 0, AT_A_TIME, 1), of(8, 0, AT_A_TIME, 2)], [Some(all[0]), None, None, None, None]);
+        (all[0], gone)
+    };
+    assert_ne!(first, gone);
+    let handle = on_its_way(&b);
+    assert!(matches!(b.port.view(handle, 3, 1, None), Seen::Coming));
+    let who = For::Slot(3, None);
+    let mut stands = b.port.stands(&who, brought::LONG, 0, AT_A_TIME);
+    let mut looks = 1;
+    while stands.what.is_none() && looks < 10 {
+        stands = b.port.stands(&who, brought::LONG + Duration::from_millis(looks), stands.asked, AT_A_TIME);
+        looks += 1;
+    }
+    assert_eq!((looks, stands.after, stands.way), (3, brought::LONG + Duration::from_millis(2), Way::ToSend(0, 0)));
+    // And so in a wait.
+    assert!(!b.port.wait(Duration::from_millis(400), &who, || false));
+    let said = lock(&b.port.long).said.pop().expect("a line");
+    assert!(said.contains(", in vain: 256x256, format 98, "), "{said}");
+    b.port.settle();
+    b.quiet();
+}
+
+/// A slot that shows something else by now is still among those of the texture it showed before. The line is of the one it shows.
+#[test]
+fn a_slot_is_known_by_what_it_shows_in_its_present_turn() {
+    let Some(b) = Bench::new() else { return };
+    let files = [93, 94].map(|seed| File::new(described(3, 128, 64, 1, 7, 28), seed));
+    let own = b.port.plain(files[0].tiled.as_ptr() as u64, &files[0].key).expect("a handle");
+    let of_file = on_its_way(&b);
+    let what = || b.port.stands(&For::Slot(3, None), brought::LONG, 0, AT_A_TIME).what.map(|what| what.own);
+    lock(&b.slots.turns).insert(3, 1);
+    assert!(matches!(b.port.view(own, 3, 1, None), Seen::Coming));
+    assert_eq!(what(), Some(true));
+    lock(&b.slots.turns).insert(3, 2);
+    assert_eq!(what(), None, "another view is being written");
+    assert!(matches!(b.port.view(of_file, 3, 2, None), Seen::Coming));
+    assert_eq!(what(), Some(false));
+    b.port.settle();
+    b.quiet();
+}
+
+/// Who waited for a texture that is there goes on, and looks for nothing. Of several who wait one looks at a time, and the others' lines say what is known without that.
+#[test]
+fn nobody_looks_for_what_has_come_or_while_another_looks() {
+    let Some(b) = Bench::new() else { return };
+    let handle = on_its_way(&b);
+    let file = File::new(described(3, 128, 64, 1, 7, 28), 95);
+    let own = b.port.plain(file.tiled.as_ptr() as u64, &file.key).expect("a handle");
+    assert!(matches!(b.port.view(handle, 3, 1, None), Seen::Coming) && matches!(b.port.view(own, 4, 1, None), Seen::Coming));
+    let looked = || b.port.looked.load(Relaxed);
+    let began = Instant::now();
+    assert!(b.port.wait(Duration::from_secs(20), &For::Slot(3, None), || began.elapsed() >= brought::LONG));
+    assert_eq!(looked(), 0);
+    let wait = |slot| {
+        assert!(!b.port.wait(Duration::from_millis(30), &For::Slot(slot, None), || false));
+        b.port.said().pop().expect("a line")
+    };
+    b.port.looks.store(true, Relaxed);
+    let said = [3, 4].map(wait);
+    assert!(said[0].contains(", in vain: nobody could say which; ") && said[1].contains(", in vain: 128x64, format 28, 7 levels, the title writes it itself, "), "{said:?}");
+    assert_eq!(looked(), 0);
+    b.port.looks.store(false, Relaxed);
+    assert!(wait(3).contains(", in vain: 256x256, format 98, "));
+    assert_eq!((looked(), b.port.looks.load(Relaxed)), (1, false));
+    b.port.settle();
+    b.quiet();
+}
+
+/// Who waits has lost enough: what another thread has is not waited for as well.
+#[test]
+fn nobody_is_waited_for_to_learn_what_is_before_a_texture() {
+    let Some(b) = Bench::new() else { return };
+    let handle = on_its_way(&b);
+    let held = |what: &str, has: &dyn Fn() -> Stands| {
+        let began = Instant::now();
+        let stands = has();
+        assert!(began.elapsed() < Duration::from_millis(500), "{what}");
+        stands
+    };
+    let books = b.port.books();
+    let stands = std::thread::scope(|s| s.spawn(|| held("the books", &|| b.port.stands(&For::Handle(handle), brought::LONG, 0, AT_A_TIME))).join().expect("he goes on"));
+    assert_eq!((stands.what, stands.way), (None, Way::Unknown));
+    drop(books);
+    let jobs = b.port.card.jobs_held();
+    let stands = std::thread::scope(|s| s.spawn(|| held("the jobs", &|| b.port.stands(&For::Handle(handle), brought::LONG, 0, AT_A_TIME))).join().expect("he goes on"));
+    assert_eq!((stands.what.is_some(), stands.way), (true, Way::Unknown));
+    drop(jobs);
+    b.port.settle();
+    b.quiet();
+}
+
+/// A long wait has a line, with what was before the texture when it had become long, and not what is once it has come.
+#[test]
+fn a_long_wait_for_a_texture_has_a_line_and_a_short_one_has_none() {
+    let Some(b) = Bench::new() else { return };
+    let handle = on_its_way(&b);
+    let said = || lock(&b.port.long).said.clone();
+    // (On a full PC one of two milliseconds may take longer than that: so it is told how long it took.)
+    b.port.long_wait(&For::Handle(handle), brought::LONG - Duration::from_micros(1), false, None);
+    assert_eq!(said(), Vec::<String>::new());
+    assert!(!b.port.wait(Duration::from_millis(30), &For::Handle(handle), || false));
+    let vain = said().pop().expect("a line");
+    assert!(vain.contains(" ms, in vain: 256x256, format 98, ") && vain.contains(" of the game's files, 0 came before, on its way for ") && vain.contains(" ms it was still to be sent, behind 0 others"), "{vain}");
+    // It comes only later.
+    let came = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(60));
+            b.port.settle();
+            came.store(true, Relaxed);
+        });
+        assert!(b.port.wait(Duration::from_secs(20), &For::Handle(handle), || came.load(Relaxed)));
+    });
+    let late = said().pop().expect("a line");
+    assert!(said().len() == 2 && !late.contains("in vain") && late.contains(" ms it was still to be sent, behind 0 others"), "{late}");
+    b.quiet();
+}
+
+/// Who reads the texture is known where the view is bound, and the line says it.
+#[test]
+fn a_long_wait_for_a_slot_names_the_program_that_reads_it() {
+    let Some(b) = Bench::new() else { return };
+    let handle = on_its_way(&b);
+    assert!(matches!(b.port.view(handle, 3, 1, None), Seen::Coming));
+    for who in [For::Slot(3, Some(("pixel", 0xabc))), For::Handle(handle)] {
+        assert!(!b.port.wait(Duration::from_millis(30), &who, || false));
+    }
+    let said = lock(&b.port.long).said.clone();
+    assert!(said.len() == 2 && said[0].contains("; pixel program 0000000000000abc reads it; ") && said[1].contains("; for a view of one draw alone, a copy of it, or a picture for the processor; "), "{said:?}");
+    b.port.settle();
+    b.quiet();
+}
+
 /// What a frame waits for a texture of a handle is one of the things that hold it up.
 #[test]
 fn a_wait_for_what_a_handle_shows_counts_for_a_long_frame() {
@@ -1015,6 +1206,230 @@ fn a_wait_for_what_a_handle_shows_counts_for_a_long_frame() {
     // (Others may add to it as well.)
     assert!(slow::sums()[On::Textures as usize] - before >= 100_000_000);
     b.port.settle();
+    b.quiet();
+}
+
+/// A picture of 128x72 as the title writes one again and again in memory of its own, and the numbers in each write of it.
+struct Written {
+    key: Key,
+    memory: Vec<u8>,
+}
+
+impl Written {
+    fn new() -> Written {
+        let key = described(3, 128, 72, 1, 7, 42);
+        let size = tiles::layout(&key).expect("a layout").size as usize;
+        Written { key, memory: vec![0; size] }
+    }
+    fn address(&self) -> u64 {
+        self.memory.as_ptr() as u64
+    }
+    /// The title writes it for the `n`th time, and says so.
+    fn write(&mut self, files: &Files, n: u32) {
+        self.memory.copy_from_slice(&painted(&tiles::layout(&self.key).unwrap(), n).0);
+        files.memory_written(self.address());
+    }
+    /// It was written so often already that it is one the title keeps writing.
+    fn is_kept_written(&self, files: &Files) {
+        (0..KEEPS).for_each(|_| files.memory_written(self.address()));
+    }
+    /// The rows of each part of that write.
+    fn rows(&self, n: u32) -> Vec<Vec<u8>> {
+        painted(&tiles::layout(&self.key).unwrap(), n).1.into_values().collect()
+    }
+}
+
+/// What a list that took this along reads: the rows of every part, without gaps.
+fn taken_rows(gpu: &Gpu, t: &super::super::files_card::small::Taken) -> Vec<Vec<u8>> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    gpu.run(|l| t.copy(l));
+    (0..7u32)
+        .map(|level| {
+            let (width, height) = ((128 >> level).max(1), (72 >> level).max(1));
+            let pitch = (4 * width as usize).next_multiple_of(256);
+            let to = super::super::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, (pitch * height as usize) as u64, D3D12_RESOURCE_FLAG_NONE);
+            let (from, rows) = (std::mem::ManuallyDrop::new(Some(t.resource().clone())), std::mem::ManuallyDrop::new(Some(to.clone())));
+            let footprint = D3D12_SUBRESOURCE_FOOTPRINT { Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(42), Width: width, Height: height, Depth: 1, RowPitch: pitch as u32 };
+            let from = D3D12_TEXTURE_COPY_LOCATION { pResource: from, Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: level } };
+            let to_rows = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: rows,
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, Footprint: footprint } },
+            };
+            // SAFETY: both live until the list has run.
+            gpu.run(|l| unsafe { l.CopyTextureRegion(&to_rows, 0, 0, 0, &from, None) });
+            drop((std::mem::ManuallyDrop::into_inner(from.pResource), std::mem::ManuallyDrop::into_inner(to_rows.pResource)));
+            let all = gpu.read_buffer(&to, 0, (pitch * height as usize) as u64);
+            all.chunks(pitch).flat_map(|row| row[..4 * width as usize].to_vec()).collect()
+        })
+        .collect()
+}
+
+/// A list that reads a small picture the title has just written takes its own copy along, with that write in it, whoever has the books, the loads and the jobs just then. However
+/// many lists do, its rows are laid out once.
+#[test]
+fn a_small_picture_the_title_writes_is_to_be_had_at_once() {
+    let Some(b) = Bench::new() else { return };
+    let (files, mut picture) = (b.port.clone(), Written::new());
+    let handle = files.plain(picture.address(), &picture.key).expect("a handle");
+    assert!(files.small_in(5, 0).is_none(), "no slot shows it");
+    _ = files.view(handle, 5, 0, None);
+    picture.write(&files, 1);
+    files.settle();
+    let (small, words) = files.small_in(5, 0).expect("one to take along");
+    assert_eq!(Some(words), b.texture(handle).expect("a texture").view(None), "the same view as the slot's");
+    assert!(files.small_in(5, 1).is_none() && files.small_in(6, 0).is_none(), "another turn of the slot's, another slot");
+    // A picture that was written a few times gets no textures.
+    picture.write(&files, 2);
+    assert!(small.writes() < KEEPS && small.take().is_none());
+    files.settle();
+    assert_eq!((small.has_textures(), files.small_counts()), ((0, 0), [0, 0, 0, 0]), "none is short, for it is to have none");
+    // The first who wants one of those the title keeps writing finds none. They are made on the thread that lays out, which has something to do when the next write comes.
+    picture.is_kept_written(&files);
+    assert!(small.take().is_none());
+    assert_eq!((small.has_textures(), files.small_counts()), ((0, 0), [0, 0, 0, 1]));
+    files.settle();
+    assert_eq!(small.has_textures(), (32, 32));
+    // Somebody has all that leads to a texture of the files, and keeps it.
+    picture.write(&files, 3);
+    let taken = {
+        let (_books, _loads, _jobs) = (files.books(), lock(&files.loads.0), files.card.jobs_held());
+        [small.take(), small.take(), small.take()].map(|t| t.expect("one for each list"))
+    };
+    assert_eq!((small.has_textures(), files.small_counts()), ((32, 29), [3, 0, 1, 1]), "laid out once");
+    for t in &taken {
+        assert!(t.write() == small.writes() && taken_rows(&b.gpu, t) == picture.rows(3), "another picture");
+    }
+    // What the first lists took stays as it is when there is another write.
+    picture.write(&files, 4);
+    let later = small.take().expect("one");
+    assert!(later.write() > taken[0].write());
+    assert!(taken_rows(&b.gpu, &later) == picture.rows(4) && taken_rows(&b.gpu, &taken[0]) == picture.rows(3));
+    // The thread that lays out for all was first this time, and nobody who records has to do it.
+    picture.write(&files, 5);
+    files.lay_one();
+    let laid = files.small_counts()[2];
+    let found = small.take().expect("one");
+    assert!(files.small_counts()[2] == laid && taken_rows(&b.gpu, &found) == picture.rows(5));
+    drop((taken, later, found));
+    assert_eq!(small.has_textures(), (32, 32));
+    // And it comes to the slot as it always did.
+    files.settle();
+    assert_eq!(files.card.read(&b.texture(handle).unwrap(), &tiles::layout(&picture.key).unwrap(), 0).unwrap(), picture.rows(5)[0]);
+    b.quiet();
+}
+
+/// Who finds no texture free waits as before, and there are more for the next: up to a limit. None is taken from a list that may still read it. Nothing is read where the title
+/// gave the memory up.
+#[test]
+fn a_list_keeps_what_it_took_along_to_itself() {
+    let Some(b) = Bench::new() else { return };
+    let (files, mut picture) = (b.port.clone(), Written::new());
+    let handle = files.plain(picture.address(), &picture.key).expect("a handle");
+    _ = files.view(handle, 5, 0, None);
+    let (small, _) = files.small_in(5, 0).expect("one to take along");
+    picture.is_kept_written(&files);
+    let (mut lists, mut n) = (Vec::new(), 0);
+    for there in [32, 64, 96, 128, 128] {
+        // (No more than there are at the most: if two lists got the same one, this would never end.)
+        lists.extend(std::iter::from_fn(|| small.take()).take(129 - lists.len()));
+        n += 1;
+        picture.write(&files, n);
+        files.settle();
+        assert_eq!(small.has_textures(), (there, if there == lists.len() { 0 } else { 32 }));
+    }
+    let mut all: Vec<usize> = lists.iter().map(|t| windows::core::Interface::as_raw(t.resource()) as usize).collect();
+    all.sort_unstable();
+    all.dedup();
+    assert_eq!((all.len(), small.take().is_none()), (128, true), "two lists have the same one");
+    lists.pop();
+    assert!(small.take().is_some());
+    drop(lists);
+    files.memory_left(picture.address());
+    assert!(small.take().is_none(), "anything may lie there by now");
+    picture.write(&files, 9);
+    assert!(small.take().is_some());
+    b.quiet();
+}
+
+/// A write that comes while the one before it is on its way to the card is one write, and not another one when that arrives. Nor does that say anything of memory the title gave up
+/// meanwhile.
+#[test]
+fn a_write_counts_once_though_another_is_on_its_way() {
+    let Some(b) = Bench::new() else { return };
+    let (files, mut picture) = (b.port.clone(), Written::new());
+    let handle = files.plain(picture.address(), &picture.key).expect("a handle");
+    _ = files.view(handle, 5, 0, None);
+    let (small, _) = files.small_in(5, 0).expect("one to take along");
+    picture.is_kept_written(&files);
+    assert!(small.take().is_none());
+    files.settle();
+    picture.write(&files, 1);
+    files.lay_one();
+    picture.write(&files, 2);
+    let (writes, taken) = (small.writes(), small.take().expect("one"));
+    let laid = files.small_counts()[2];
+    files.once();
+    let later = small.take().expect("one");
+    assert_eq!((small.writes(), later.write(), files.small_counts()[2]), (writes, taken.write(), laid), "the first has arrived");
+    assert!(taken_rows(&b.gpu, &later) == picture.rows(2));
+    // The second is laid out for the slot while the title writes a third and gives the memory up.
+    files.lay_one();
+    picture.write(&files, 3);
+    files.memory_left(picture.address());
+    files.once();
+    assert!(small.take().is_none(), "anything may lie there by now");
+    b.quiet();
+}
+
+/// Where places for rows are short there are more of those, and not more textures.
+#[test]
+fn what_is_short_is_made() {
+    let Some(b) = Bench::new() else { return };
+    let (files, mut picture) = (b.port.clone(), Written::new());
+    let handle = files.plain(picture.address(), &picture.key).expect("a handle");
+    _ = files.view(handle, 5, 0, None);
+    let (small, _) = files.small_in(5, 0).expect("one to take along");
+    picture.is_kept_written(&files);
+    assert!(small.take().is_none());
+    files.settle();
+    assert_eq!((small.has_textures(), small.has_places()), ((32, 32), 12));
+    // Every write is on its way with a list of its own.
+    let mut lists = Vec::new();
+    for n in 0..13 {
+        picture.write(&files, n);
+        lists.extend(small.take());
+    }
+    assert_eq!((lists.len(), small.has_textures()), (12, (32, 20)));
+    files.settle();
+    assert_eq!((small.has_textures(), small.has_places()), ((32, 20), 24));
+    assert!(small.take().is_some());
+    b.quiet();
+}
+
+/// Only small ones are taken along, however the title lays them out, and none with `LEONIDA_NATIVE_OWN_AT_ONCE=0`.
+#[test]
+fn what_is_taken_along_is_small() {
+    let Some(mut b) = Bench::new() else { return };
+    // The picture this is for, in plain rows and in tiles of 4 and of 64 KiB.
+    let (small, mut rows, mut pages) = (described(3, 128, 72, 1, 7, 41), described(3, 128, 72, 1, 7, 41), described(3, 128, 72, 1, 7, 41));
+    (rows[11], pages[11]) = (1, 0);
+    let size = |key: &Key| tiles::layout(key).expect("a layout").size;
+    let (larger, largest) = (described(3, 256, 256, 1, 1, 28), described(3, 128, 128, 2, 1, 28));
+    assert_eq!((size(&small), size(&largest), size(&larger)), (LARGEST, LARGEST, 2 * LARGEST));
+    let memory = vec![0u8; 4 * LARGEST as usize];
+    let at = memory.as_ptr() as u64;
+    let goes_along = |files: &Files, key: &Key| {
+        let handle = files.plain(at, key).expect("a handle");
+        _ = files.view(handle, 5, 0, None);
+        files.settle();
+        files.small_in.write().unwrap().remove(&5).is_some()
+    };
+    assert_eq!([small, rows, pages, largest, larger].map(|key| goes_along(&b.port, &key)), [true, true, true, true, false]);
+    assert!(b.port.small_line().starts_with("; small pictures"));
+    b.port = Files::new(&b.gpu.device).expect("the books");
+    Arc::get_mut(&mut b.port).expect("nobody else has them").takes_along = false;
+    assert_eq!(([small, rows].map(|key| goes_along(&b.port, &key)), b.port.small_line()), ([false; 2], String::new()));
     b.quiet();
 }
 
@@ -1072,7 +1487,7 @@ fn what_is_waited_for_goes_first_once_the_jobs_are_free_again() {
         });
         held.recv().expect("he has them");
         // (Nobody brings anything until his time is over.)
-        assert!(!port.wait(Duration::from_millis(400), &For::Slot(4), || false));
+        assert!(!port.wait(Duration::from_millis(400), &For::Slot(4, None), || false));
     });
     b.port.settle();
     let came: Vec<u32> = lock(&b.slots.said).iter().map(|s| s.0).collect();
@@ -1149,7 +1564,7 @@ fn who_has_what_a_wait_looks_at_is_lent_its_rank() {
                 lent.get()
             });
             held.recv().expect("he has it");
-            b.port.wait(Duration::from_millis(500), &For::Slot(7), || false);
+            b.port.wait(Duration::from_millis(500), &For::Slot(7, None), || false);
             stood.push((what, brings.join().expect("he goes on")));
         });
     }
@@ -1211,7 +1626,7 @@ fn whoever_waits_lends_his_rank_to_those_who_bring() {
             }
         });
         until(&spins);
-        let waits = s.spawn(|| b.port.wait(Duration::from_secs(2), &For::Slot(7), shown));
+        let waits = s.spawn(|| b.port.wait(Duration::from_secs(2), &For::Slot(7, None), shown));
         std::thread::sleep(Duration::from_millis(30));
         let began = Instant::now();
         b.read(handle, 0, &file.tiled, true);
@@ -1604,4 +2019,131 @@ fn a_frame_in_which_nothing_leaves_does_without_the_books() {
     drop(books);
     (0..FRAMES).for_each(|_| f.frame());
     assert_eq!(f.first_left.load(Relaxed), u64::MAX, "it left in the frame it was due in");
+}
+
+/// A view is noted and read with one take of the books, and says what the two takes of before said.
+#[test]
+fn a_view_is_noted_and_read_in_one_take_of_the_books() {
+    let Some(b) = Bench::new() else { return };
+    let (p, f) = (&b.port, &b.port);
+    let file = File::new(described(3, 256, 256, 1, 9, 98), 3);
+    // What a view says, and how often the books were taken for it.
+    let view = |handle: u64, slot: u32, once: bool| {
+        f.books_once.store(once, Relaxed);
+        let before = f.books.takes();
+        let seen = match f.view(handle, slot, 1, None) {
+            Seen::Here { what, coming } => ("here", what.map(|t| (t.words[4], t.words[5])), coming),
+            Seen::Coming => ("coming", None, true),
+            Seen::Nothing => ("nothing", None, false),
+        };
+        (seen, f.books.takes() - before)
+    };
+    let both = |handle: u64, slot: u32, kind: &str, takes_of_before: usize| {
+        let ((one, takes), (two, took)) = (view(handle, slot, true), view(handle, slot + 1, false));
+        assert_eq!((one.0, takes, took), (kind, 1, takes_of_before));
+        assert_eq!(one, two);
+    };
+    let handle = p.hand_out(&file.range(Kind::Whole, 0, None));
+    both(handle, 1, "nothing", 2);
+    b.read(handle, 0, &file.tiled, true);
+    p.issued(handle);
+    both(handle, 3, "coming", 2);
+    f.settle();
+    // (All four were noted: each is told.)
+    assert_eq!(b.said().iter().map(|said| said.0).collect::<Vec<_>>(), [1, 2, 3, 4]);
+    both(handle, 5, "here", 2);
+    // A handle that names nothing any more.
+    p.release(handle);
+    both(handle, 7, "nothing", 1);
+    b.quiet();
+}
+
+/// The round over the textures in the title's memory lets the books go between two parts of them, and forgets and reads again the same as before.
+#[test]
+fn a_round_in_parts_forgets_and_reads_again_the_same() {
+    const MANY: usize = 100;
+    let mut takes = Vec::new();
+    for once in [false, true] {
+        let Some(b) = Bench::new() else { return };
+        let f = &b.port;
+        f.books_once.store(once, Relaxed);
+        let key = described(3, 64, 64, 1, 1, 98);
+        let size = tiles::layout(&key).expect("a layout").size as usize;
+        assert!(MANY > PART && (MANY * size) as u64 <= ROUND_BYTES, "all of them in one round");
+        let mut memory = vec![1u8; MANY * size];
+        let start = memory.as_mut_ptr() as u64;
+        let at = |n: usize| start + (n * size) as u64;
+        let handles: Vec<u64> = (0..MANY).map(|n| f.plain(at(n), &key).expect("a handle")).collect();
+        f.settle();
+        for (&handle, slot) in handles.iter().zip(0u32..) {
+            f.view(handle, slot, 1, None);
+        }
+        // No slot shows every third of them any more, and every fifth is written without a word.
+        lock(&b.slots.turns).extend((0..MANY as u32).step_by(3).map(|slot| (slot, 2)));
+        for n in (0..MANY).step_by(5) {
+            memory[n * size..(n + 1) * size].fill(2);
+        }
+        let before = f.books.takes();
+        f.look_over();
+        takes.push(f.books.takes() - before);
+        f.look_over();
+        let again = (0..MANY).filter(|n| n % 5 == 0 && n % 3 != 0).count();
+        assert_eq!(f.counts.unsaid.load(Relaxed), again as u64);
+        f.settle();
+        f.frame.fetch_add(ALONE, Relaxed);
+        f.look_over();
+        assert_eq!(f.counts.alone.load(Relaxed), MANY.div_ceil(3) as u64);
+        for (n, &handle) in handles.iter().enumerate() {
+            assert_eq!(f.known(at(n), &key), (n % 3 != 0).then_some(handle), "{n}");
+        }
+        b.quiet();
+    }
+    // (One more take for each part after the first.)
+    assert_eq!(takes[1], takes[0] + MANY.div_ceil(PART) - 1);
+}
+
+/// Whoever is blocked on the books while the round goes has them between two parts of it, not only after it.
+#[test]
+fn one_who_is_blocked_on_the_books_has_them_before_the_round_is_over() {
+    const MANY: usize = PART + 1;
+    let Some(b) = Bench::new() else { return };
+    let f: &Files = &b.port;
+    f.books_once.store(true, Relaxed);
+    let key = described(3, 64, 64, 1, 1, 98);
+    let size = tiles::layout(&key).expect("a layout").size as usize;
+    let mut memory = vec![1u8; MANY * size];
+    let start = memory.as_mut_ptr() as u64;
+    let handles: Vec<u64> = (0..MANY).map(|n| f.plain(start + (n * size) as u64, &key).expect("a handle")).collect();
+    f.settle();
+    for (&handle, slot) in handles.iter().zip(0u32..) {
+        f.view(handle, slot, 1, None);
+    }
+    // (However long the other thread takes to wake: this test does not go by time.)
+    f.books.be_patient();
+    let until = |is: &dyn Fn() -> bool| {
+        let began = Instant::now();
+        while !is() {
+            assert!(began.elapsed() < Duration::from_secs(10), "it never came to that");
+            std::thread::yield_now();
+        }
+    };
+    let during = std::thread::scope(|threads| {
+        // (The round asks about every slot while it has the books: it stands there until this is let go.)
+        let turns = lock(&b.slots.turns);
+        let before = f.books.takes();
+        threads.spawn(|| f.look_over());
+        until(&|| f.books.takes() > before);
+        let other = threads.spawn(|| {
+            let _books = f.books.lock();
+            // (The round's own lock is held as long as the round goes over the handles.)
+            f.round.try_lock().is_err()
+        });
+        until(&|| f.books.waiting() == 1);
+        // (So that it sleeps by now and does not merely try again: without `let_in` the round then all but surely takes the books back first.)
+        std::thread::sleep(Duration::from_millis(50));
+        drop(turns);
+        other.join().expect("the other thread")
+    });
+    assert!(during, "it had the books only when the round was over");
+    b.quiet();
 }

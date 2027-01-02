@@ -35,12 +35,13 @@ fn off(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| v.trim() == "1")
 }
 
-/// Loads the mods' files and begins the Lua mods.
+/// Loads the mods' files and begins the Lua mods. Where there are files, `rests` is called before them, and what it returns is let go behind them: for what must not be at work
+/// while one of them stops all threads to change the game's code.
 ///
 /// # Safety
 /// The game's program, of `size` bytes and begun at `entry` as its maker made it, is mapped at `base` for good, with all of this engine's changes, and none
 /// of its code has run.
-pub unsafe fn begin(base: usize, size: u32, entry: u32) {
+pub unsafe fn begin<R>(base: usize, size: u32, entry: u32, rests: impl FnOnce() -> R) {
     leonida_lua::set_image(base, size as usize);
     leonida_lua::set_memory_host(leonida_lua::MemoryHost { read: mem::read, write: mem::write });
     // (Said with `LEONIDA_NO_MODS`, too: with the usual engine Windows takes them all the same.)
@@ -53,9 +54,28 @@ pub unsafe fn begin(base: usize, size: u32, entry: u32) {
     if off("LEONIDA_NO_MODS") {
         tracing::info!("mods: none are loaded (LEONIDA_NO_MODS)");
     } else {
-        files(base, size, entry);
+        files(base, size, entry, rests);
     }
     leonida_lua::start();
+}
+
+/// The file of a mod that brings its own keyboard and mouse, if there is one that [`begin`] will load. To ask before this engine's own controls are put
+/// in place: the mods come after them here, and such a mod takes places in the game's code which ours have by then.
+pub fn with_its_own_controls() -> Option<PathBuf> {
+    (!off("LEONIDA_NO_MODS")).then(|| mod_files::dirs().iter().find_map(|dir| its_own_controls(dir)))?
+}
+
+/// The one that is known, by its file's name and by what it calls itself in it.
+fn its_own_controls(dir: &Path) -> Option<PathBuf> {
+    const ITSELF: &[u8] = b"JF PC Native Controls";
+    let file = dir.join("native_input.dll");
+    let is_it = std::fs::read(&file).is_ok_and(|bytes| bytes.windows(ITSELF.len()).any(|at| at == ITSELF));
+    // (With this one setting of its own it only has the phone's screen, and wants the keyboard and mouse of whoever it is loaded by.)
+    let only_the_phone = || {
+        let set = std::fs::read_to_string(dir.join("native-input").join("native-input.ini")).unwrap_or_default();
+        set.lines().filter_map(|line| line.split_once('=')).any(|(name, is)| name.trim().eq_ignore_ascii_case("PhoneOnly") && is.trim() == "1")
+    };
+    (is_it && !only_the_phone()).then_some(file)
 }
 
 /// The files of the mods that were loaded, which may change what the game shows: the name, the length and the date of each.
@@ -70,7 +90,7 @@ pub fn tick() {
     leonida_lua::tick();
 }
 
-fn files(base: usize, size: u32, entry: u32) {
+fn files<R>(base: usize, size: u32, entry: u32, rests: impl FnOnce() -> R) {
     let dirs = mod_files::dirs();
     let beside = std::env::var_os("LEONIDA_PROGRAM_DIR").map(std::path::PathBuf::from);
     let mut loaders = Vec::new();
@@ -85,6 +105,7 @@ fn files(base: usize, size: u32, entry: u32) {
     let _ = MARKS.set(loaders.iter().cloned().chain(dirs.iter().cloned().chain(menus).flat_map(|dir| files_in(&dir, WITH_CONTENT))).filter_map(|file| marked(&file)).collect());
     // (Before them: one that ends the program as it is loaded is then the last thing the log has.)
     tracing::info!("mods: loading {all}");
+    let _rest = rests();
     let before = ours(base);
     let awaited = Awaited::before_the_mods(base);
     let host = crate::host_name::apply();
@@ -415,6 +436,23 @@ mod tests {
 
     /// A folder beside the program: the tools under a name of Windows' are named, and neither `winmm.dll` nor what Mandy puts there.
     #[test]
+    fn a_mod_with_its_own_controls_is_known_by_its_file() {
+        let dir = std::env::temp_dir().join(format!("leonida-native-own-controls-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("native-input")).unwrap();
+        let (file, set) = (dir.join("native_input.dll"), dir.join("native-input").join("native-input.ini"));
+        assert_eq!(its_own_controls(&dir), None);
+        std::fs::write(&file, b"MZ another mod by the same name").unwrap();
+        assert_eq!(its_own_controls(&dir), None);
+        std::fs::write(&file, b"MZ .. JF PC Native Controls ..").unwrap();
+        assert_eq!(its_own_controls(&dir), Some(file.clone()), "it has written no settings yet");
+        std::fs::write(&set, "# PhoneOnly = 1\nPhoneOnly = 0\n").unwrap();
+        assert_eq!(its_own_controls(&dir), Some(file));
+        std::fs::write(&set, "MenuKey = F2\r\nPhoneOnly = 1\r\n").unwrap();
+        assert_eq!(its_own_controls(&dir), None, "only the phone is its own then");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn the_tools_under_windows_names_are_named() {
         let dir = std::env::temp_dir().join(format!("leonida-native-beside-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -562,7 +600,7 @@ mod tests {
                 mod_files::load_library(&mods.join(MODS[0])).unwrap();
                 ask(MODS[0], c"put", counted as *const () as usize);
             }
-            files(base, made, entry);
+            files(base, made, entry, || ());
             if how == "quiet" {
                 assert_eq!(ASKED.load(SeqCst), 0, "nobody waits, and nothing was changed: nothing is called");
             } else {

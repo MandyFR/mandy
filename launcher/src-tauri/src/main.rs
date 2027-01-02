@@ -551,7 +551,10 @@ async fn send_report(state: State<'_, Launcher>, said: String) -> Reply<report::
     async_runtime::spawn_blocking(move || {
         let sent = report::send(&report, &said, &base);
         if let report::Sent::Sent { number, key } = &sent {
-            my_reports::sent(&base, *number, key, &said, report.is_crash(), stats::now());
+            my_reports::sent(&base, *number, key, &said, &report, stats::now());
+        }
+        if let report::Sent::Banned { said } = &sent {
+            my_reports::block(&base, said, stats::now());
         }
         sent
     })
@@ -566,11 +569,24 @@ async fn my_reports(state: State<'_, Launcher>, ask: bool) -> Reply<Vec<my_repor
     async_runtime::spawn_blocking(move || my_reports::mine(&base, ask)).await.map_err(|error| error.to_string())
 }
 
-/// The player pressed Send under our `answer` to their report `number`.
+/// The player pressed Send in their report `number`, with our last `answer` to it; `log`: the report the window shows goes with it.
 #[tauri::command]
-async fn write_back(state: State<'_, Launcher>, number: u64, answer: String, said: String) -> Reply<my_reports::Back> {
-    let base = state.base.clone();
-    async_runtime::spawn_blocking(move || my_reports::back(&base, number, &answer, &said)).await.map_err(|error| error.to_string())
+async fn write_back(state: State<'_, Launcher>, number: u64, answer: String, said: String, log: bool) -> Reply<my_reports::Back> {
+    let (base, more) = (state.base.clone(), if log { Some(shown_report(&state)?) } else { None });
+    async_runtime::spawn_blocking(move || {
+        let back = my_reports::back(&base, number, &answer, &said, more.as_ref());
+        if let my_reports::Back::Banned { said } = &back {
+            my_reports::block(&base, said, stats::now());
+        }
+        back
+    })
+    .await.map_err(|error| error.to_string())
+}
+
+/// The team takes no more reports from this player: its words, or none of its own. `null`: as far as is known they may send.
+#[tauri::command]
+fn reports_blocked(state: State<'_, Launcher>) -> Option<String> {
+    my_reports::blocked(&state.base, stats::now())
 }
 
 /// The player looked at them.
@@ -783,25 +799,80 @@ fn install_downloaded(
     mods::install(entry, dir, &mut |_| files.next().context("A file of the mod was not downloaded"))
 }
 
-/// Installs, updates or repairs a mod of the catalogue: its release files downloaded on this click only, each checked
-/// against the catalogue's size and SHA-256 before anything is written (`mods::install`).
+/// A mod of the catalogue that can be downloaded.
+fn offered(id: &str) -> Result<&'static mods::Mod> {
+    let entry = mods::find(id)?;
+    ensure!(!entry.withdrawn, "{} is no longer offered by the launcher", entry.name);
+    ensure!(!entry.pending(), "{} has no checked SHA-256 yet: the launcher does not download it", entry.name);
+    Ok(entry)
+}
+
+/// Downloads a file of mod `id` to where nobody finds it; the window is told how far it is.
+fn downloads_of(app: &AppHandle, id: &str) -> Result<impl FnMut(&mods::Asset) -> Result<fs::File>> {
+    use tauri::Emitter;
+    let (client, app, id) = (runtimes::client()?, app.clone(), id.to_owned());
+    Ok(move |asset: &mods::Asset| {
+        let mut shown = |bytes, total| {
+            let _ = app.emit("mod-progress", ModProgress { id: id.clone(), bytes, total });
+        };
+        runtimes::fetch(&client, &asset.url, &asset.name, tempfile::tempfile()?, &mut shown).map_err(runtimes::told_offline)
+    })
+}
+
+/// Before an update or a repair: downloads and checks the mod, and says which files of the mods folder change. Nothing is written; the downloads
+/// wait for the answer, [`install_mod`] with this digest or [`forget_mod_changes`].
 #[tauri::command]
-async fn install_mod(app: AppHandle, state: State<'_, Launcher>, leonida_exe: PathBuf, id: String) -> Reply<mods::Outcome> {
+async fn mod_changes(app: AppHandle, state: State<'_, Launcher>, leonida_exe: PathBuf, id: String) -> Reply<mods::Changes> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            let _operation =
+                state.operations.try_lock().map_err(|_| anyhow::anyhow!("An installation is already in progress"))?;
+            ensure_mods_free(&state)?;
+            mods::hold(None);
+            let (dir, entry) = (mods_folder(&leonida_exe)?, offered(&id)?);
+            let files = entry.assets.iter().map(downloads_of(&app, &id)?).collect::<Result<Vec<_>>>()?;
+            let mut again = files.iter().map(fs::File::try_clone);
+            let changes = mods::changes(entry, &dir, &mut |_| Ok(again.next().context("A file of the mod was not downloaded")??))?;
+            mods::hold(Some((id, files)));
+            Ok(changes)
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// The player said no to what [`mod_changes`] showed.
+#[tauri::command]
+fn forget_mod_changes() {
+    mods::hold(None);
+}
+
+/// Installs, updates or repairs a mod of the catalogue: its release files downloaded on this click only, or those [`mod_changes`] showed (`digest`),
+/// each checked against the catalogue's size and SHA-256 before anything is written (`mods::install`).
+#[tauri::command]
+async fn install_mod(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    leonida_exe: PathBuf,
+    id: String,
+    digest: Option<String>,
+) -> Reply<mods::Outcome> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
         reply(mod_operation(&state, &leonida_exe, |dir| {
-            use tauri::Emitter;
-            let entry = mods::find(&id)?;
-            ensure!(!entry.withdrawn, "{} is no longer offered by the launcher", entry.name);
-            ensure!(!entry.pending(), "{} has no checked SHA-256 yet: the launcher does not download it", entry.name);
-            let client = runtimes::client()?;
-            install_downloaded(&state, entry, dir, &mut |asset| {
-                let mut shown = |bytes, total| {
-                    let _ = app.emit("mod-progress", ModProgress { id: id.clone(), bytes, total });
-                };
-                runtimes::fetch(&client, &asset.url, &asset.name, tempfile::tempfile()?, &mut shown)
-                    .map_err(runtimes::told_offline)
-            })
+            use mods::history::{What, change, of_mod};
+            let entry = offered(&id)?;
+            let mut kept = match &digest {
+                Some(digest) => mods::held_for(entry, dir, digest)?.into_iter(),
+                None => Vec::new().into_iter(),
+            };
+            let mut download = downloads_of(&app, &id)?;
+            let mut fetch = |asset: &mods::Asset| match kept.next() {
+                Some(file) => Ok(file),
+                None => download(asset),
+            };
+            change(&state.base, dir, What::Install, &entry.name, &of_mod(&id), || install_downloaded(&state, entry, dir, &mut fetch))
         }))
     })
     .await
@@ -829,8 +900,15 @@ async fn import_mod(state: State<'_, Launcher>, leonida_exe: PathBuf, digest: St
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
         reply(mod_operation(&state, &leonida_exe, |dir| {
+            use mods::{
+                history::{Touches, What, change},
+                import::{Around, import, looked_at_last},
+            };
             let exe_dir = process::runtime_dir(&leonida_exe)?;
-            mods::import::import(&digest, &mods::import::Around::new(dir, &exe_dir, mods::catalogue()?))
+            let around = Around::new(dir, &exe_dir, mods::catalogue()?);
+            let (name, replaces) = looked_at_last();
+            let touches = Touches { ids: replaces.into_iter().collect(), ..Touches::default() };
+            change(&state.base, dir, What::Import, &name, &touches, || import(&digest, &around))
         }))
     })
     .await
@@ -842,7 +920,11 @@ async fn import_mod(state: State<'_, Launcher>, leonida_exe: PathBuf, digest: St
 async fn adopt_mod(state: State<'_, Launcher>, leonida_exe: PathBuf, files: Vec<String>) -> Reply<mods::Outcome> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
-        reply(mod_operation(&state, &leonida_exe, |dir| mods::import::adopt(&files, dir).map(|()| Vec::new())))
+        reply(mod_operation(&state, &leonida_exe, |dir| {
+            use mods::history::{What, change, of_files};
+            let adopt = || mods::import::adopt(&files, dir).map(|()| Vec::new());
+            change(&state.base, dir, What::Adopt, &named(dir, &files), &of_files(&files), adopt)
+        }))
     })
     .await
     .map_err(|error| error.to_string())?
@@ -852,9 +934,53 @@ async fn adopt_mod(state: State<'_, Launcher>, leonida_exe: PathBuf, files: Vec<
 #[tauri::command]
 async fn remove_mod(state: State<'_, Launcher>, leonida_exe: PathBuf, id: String) -> Reply<mods::Outcome> {
     let state = state.inner().clone();
-    async_runtime::spawn_blocking(move || reply(mod_operation(&state, &leonida_exe, |dir| mods::remove(&id, dir))))
+    async_runtime::spawn_blocking(move || {
+        reply(mod_operation(&state, &leonida_exe, |dir| {
+            use mods::history::{What, change, of_mod};
+            change(&state.base, dir, What::Remove, &mods::title_of_id(dir, &id), &of_mod(&id), || mods::remove(&id, dir))
+        }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// The name of the mod the game loads by `files`, for the page.
+fn named(dir: &Path, files: &[String]) -> String {
+    files.first().map(|file| mods::title_of(dir, file)).unwrap_or_default()
+}
+
+/// Takes the last change of the mods folder back (`mods/history.rs`).
+#[tauri::command]
+async fn undo_mod_change(state: State<'_, Launcher>, leonida_exe: PathBuf) -> Reply<mods::Outcome> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || reply(mod_operation(&state, &leonida_exe, |dir| mods::history::undo(&state.base, dir))))
         .await
         .map_err(|error| error.to_string())?
+}
+
+/// Puts the version of a mod from before its last update back.
+#[tauri::command]
+async fn mod_version_back(state: State<'_, Launcher>, leonida_exe: PathBuf, id: String) -> Reply<mods::Outcome> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply(mod_operation(&state, &leonida_exe, |dir| {
+            use mods::history::{What, change, go_back, of_mod};
+            change(&state.base, dir, What::Back, &mods::title_of_id(dir, &id), &of_mod(&id), || go_back(&state.base, dir, &id))
+        }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Empties what is kept of the mods' last changes and earlier versions; the mods stay as they are.
+#[tauri::command]
+async fn clear_mod_history(state: State<'_, Launcher>, leonida_exe: PathBuf) -> Reply<mods::Outcome> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply(mod_operation(&state, &leonida_exe, |_| mods::history::clear(&state.base).map(|()| Vec::new())))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// The connected displays, for the choice of the one the game opens on: none on Linux until Proton is set up.
@@ -914,7 +1040,132 @@ fn reset_playtime(state: State<'_, Launcher>) -> Reply<()> {
 async fn switch_mods(state: State<'_, Launcher>, leonida_exe: PathBuf, files: Vec<String>, on: bool) -> Reply<mods::Outcome> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
-        reply(mod_operation(&state, &leonida_exe, |dir| mods::switch::set(dir, &files, on).map(|()| Vec::new())))
+        reply(mod_operation(&state, &leonida_exe, |dir| {
+            use mods::history::{Touches, What, change, of_files};
+            let touches = Touches { moves_only: true, ..of_files(&files) };
+            let set = || mods::switch::set(dir, &files, on).map(|()| Vec::new());
+            change(&state.base, dir, if on { What::On } else { What::Off }, &named(dir, &files), &touches, set)
+        }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// The sources of mods the player added (`mods/sources`): the list alone, nobody is asked.
+#[tauri::command]
+fn mod_sources(state: State<'_, Launcher>) -> Reply<Vec<mods::sources::Source>> {
+    reply(mods::sources::list(&state.base))
+}
+
+/// Adds the source at the address the player typed, once it was read: its address as it is in the list.
+#[tauri::command]
+async fn add_mod_source(state: State<'_, Launcher>, address: String) -> Reply<String> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || reply(mods::sources::add(&base, &address))).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn remove_mod_source(state: State<'_, Launcher>, url: String) -> Reply<Vec<mods::sources::Source>> {
+    reply(mods::sources::remove(&state.base, &url))
+}
+
+/// What a source of the list offers; `again`: asked anew, not as it was read last.
+#[tauri::command]
+async fn mod_source_offers(state: State<'_, Launcher>, url: String, again: bool) -> Reply<Vec<mods::sources::Offer>> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || reply(mods::sources::offers(&base, &url, again))).await.map_err(|error| error.to_string())?
+}
+
+/// Downloads the file of a mod a source offers, for [`look_at_mod`]: nothing of the mods folder changes.
+#[tauri::command]
+async fn fetch_source_mod(app: AppHandle, state: State<'_, Launcher>, url: String, id: String) -> Reply<PathBuf> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        use tauri::Emitter;
+        let mut shown = |bytes, total| {
+            let _ = app.emit("mod-progress", ModProgress { id: id.clone(), bytes, total });
+        };
+        reply((|| {
+            let _operation = state.operations.try_lock().map_err(|_| anyhow::anyhow!("An installation is already in progress"))?;
+            mods::sources::fetch(&state.base, &url, &id, &mut shown)
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Takes away the file [`fetch_source_mod`] downloaded.
+#[tauri::command]
+fn forget_source_mod(state: State<'_, Launcher>) {
+    mods::sources::tidy(&state.base);
+}
+
+/// Opens the page of a mod a source offers, as the source named it (no other address is accepted).
+#[tauri::command]
+fn open_source_mod_page(url: String, id: String) -> Reply<()> {
+    reply(mods::sources::page(&url, &id).and_then(|page| open_in_browser(&page)))
+}
+
+/// Makes `names` the order the game loads the mods folder's files in; `None`: by name again (`mods/order.rs`).
+#[tauri::command]
+async fn save_mod_order(state: State<'_, Launcher>, leonida_exe: PathBuf, names: Option<Vec<String>>) -> Reply<mods::Outcome> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply(mod_operation(&state, &leonida_exe, |dir| match &names {
+            Some(names) => mods::order::save(dir, names).map(|()| Vec::new()),
+            None => mods::order::reset(dir).map(|()| Vec::new()),
+        }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Turns on the mods of the last game that ended well, and the others off (`mods/recovery.rs`).
+#[tauri::command]
+async fn back_to_good_mods(state: State<'_, Launcher>, leonida_exe: PathBuf) -> Reply<mods::Outcome> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply(mod_operation(&state, &leonida_exe, |dir| {
+            use mods::history::{Touches, What, change, of_files};
+            let touches = Touches { moves_only: true, ..of_files(&mods::recovery::touched(&state.base, dir)?) };
+            change(&state.base, dir, What::Good, "", &touches, || mods::recovery::back_to_good(&state.base, dir).map(|()| Vec::new()))
+        }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// The player answered what is offered after a game that ended with an error while mods were on.
+#[tauri::command]
+fn mods_failure_seen(state: State<'_, Launcher>, leonida_exe: PathBuf) -> Reply<()> {
+    reply(mods_folder(&leonida_exe).and_then(|dir| mods::recovery::answered(&state.base, &dir)))
+}
+
+/// The settings of the mod the game loads by `files`, from its own `.ini` files (`mods/options.rs`).
+#[tauri::command]
+async fn mod_settings(leonida_exe: PathBuf, files: Vec<String>) -> Reply<Vec<mods::options::Sheet>> {
+    async_runtime::spawn_blocking(move || reply(mods_folder(&leonida_exe).and_then(|dir| mods::options::read(&dir, &files))))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+/// Writes the values of `changes` into the settings file `path` of that mod, while it is still the one that was shown (`sha256`).
+#[tauri::command]
+async fn save_mod_settings(
+    state: State<'_, Launcher>,
+    leonida_exe: PathBuf,
+    files: Vec<String>,
+    path: String,
+    sha256: String,
+    changes: Vec<mods::options::Entry>,
+) -> Reply<mods::Outcome> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply(mod_operation(&state, &leonida_exe, |dir| {
+            use mods::history::{What, change, of_files};
+            let save = || mods::options::save(dir, &files, &path, &sha256, &changes).map(|()| Vec::new());
+            change(&state.base, dir, What::Settings, &named(dir, &files), &of_files(std::slice::from_ref(&path)), save)
+        }))
     })
     .await
     .map_err(|error| error.to_string())?
@@ -931,7 +1182,9 @@ async fn mod_profile(
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
         reply(mod_operation(&state, &leonida_exe, |dir| {
-            mods::profiles::edit(&state.base, dir, action, &active).map(|()| Vec::new())
+            mods::profiles::edit(&state.base, dir, action, &active)?;
+            mods::history::forget_changes(&state.base, dir);
+            Ok(Vec::new())
         }))
     })
     .await
@@ -1119,6 +1372,8 @@ const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("virage", "https://github.com/VIrage-bench/VIrage"),
     // Mandy's Discord server, for help and news (the README's link).
     ("discord", "https://discord.gg/GrandTheftPC"),
+    // Where who wants to can give something for the work on Mandy.
+    ("coffee", "https://buymeacoffee.com/mandygta"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
     // The licence Intel's XeSS DLLs (the `xess` and `xess-sr` runtimes) are under.
     // The licence of Microsoft's DirectStorage DLLs (the `dstorage` runtime).
@@ -1840,6 +2095,7 @@ fn main() {
                 dirs.iter().for_each(|dir| native_engine::settle(dir, &|line| updater::log_line(&base, line)));
             }
             live_count::catch_up(&base);
+            mods::sources::tidy(&base);
             #[cfg(target_os = "macos")]
             if let Ok(config) = Config::load(&base) {
                 mac::first_options(&config);
@@ -1971,6 +2227,7 @@ fn main() {
             save_report,
             my_reports,
             my_reports_seen,
+            reports_blocked,
             write_back,
             check_game_files,
             cancel_game_files_check,
@@ -1980,6 +2237,8 @@ fn main() {
             remove_runtime,
             mods_status,
             install_mod,
+            mod_changes,
+            forget_mod_changes,
             remove_mod,
             look_at_mod,
             import_mod,
@@ -1991,6 +2250,21 @@ fn main() {
             playtime_seconds,
             reset_playtime,
             switch_mods,
+            mod_sources,
+            add_mod_source,
+            remove_mod_source,
+            mod_source_offers,
+            fetch_source_mod,
+            forget_source_mod,
+            open_source_mod_page,
+            save_mod_order,
+            back_to_good_mods,
+            mods_failure_seen,
+            mod_settings,
+            save_mod_settings,
+            undo_mod_change,
+            mod_version_back,
+            clear_mod_history,
             mod_profile,
             check_update,
             team_message,
@@ -2178,7 +2452,7 @@ mod tests {
         fn new() -> Self {
             let root = tempfile::tempdir().unwrap();
             let at = |rel: &str| root.path().join(rel);
-            for dir in ["Games/GTA6", "Mandy/bin", "Mandy/data/7952987A", "Launcher", "Profile"] {
+            for dir in ["Games/TheGame", "Mandy/bin", "Mandy/data/7952987A", "Launcher", "Profile"] {
                 fs::create_dir_all(at(dir)).unwrap();
             }
             for entry in ["shaders", "pipelines", "images", "dstorage", "keep"] {
@@ -2186,10 +2460,10 @@ mod tests {
                 fs::write(at("Mandy/cache").join(entry).join("a.bin"), b"1234").unwrap();
             }
             fs::write(at("Mandy/cache/notes.txt"), b"12").unwrap();
-            fs::write(at("Games/GTA6").join(config::GAME_EXE), b"exe").unwrap();
+            fs::write(at("Games/TheGame").join(config::GAME_EXE), b"exe").unwrap();
             fs::write(at("Mandy/bin/leonida.exe"), b"exe").unwrap();
             let mut config = Config::default();
-            config.paths.game_dir = at("Games/GTA6");
+            config.paths.game_dir = at("Games/TheGame");
             config.paths.leonida_exe = at("Mandy/bin/leonida.exe");
             config.paths.data_dir = at("Mandy/data");
             config.paths.cache_dir = at("Mandy/cache");
@@ -2225,7 +2499,7 @@ mod tests {
         let layout = Layout::new();
         let drive: PathBuf = layout.at("Mandy").components().take(2).collect();
         for up in [
-            layout.at("Games/GTA6").join("..").join(".."),
+            layout.at("Games/TheGame").join("..").join(".."),
             layout.at("x").join(".."),
             drive.join(".."),
             layout.at("Mandy/bin").join("..").join("cache"),
@@ -2244,7 +2518,7 @@ mod tests {
         let mut config = layout.config.clone();
         config.launch.advanced = format!("LEONIDA_CACHE_DIR={}", layout.at("x").join("..").display());
         assert!(clear_cache(&config, &layout.at("Launcher"), Some(&layout.at("Profile")), &CACHE_ENTRIES).is_err());
-        assert!(layout.at("Games/GTA6").join(config::GAME_EXE).is_file());
+        assert!(layout.at("Games/TheGame").join(config::GAME_EXE).is_file());
         assert!(layout.at("Mandy/data/7952987A/save.dat").is_file());
         assert!(layout.at("shaders").is_dir());
     }
@@ -2278,7 +2552,7 @@ mod tests {
         let layout = Layout::new();
         let mut asked = 0;
         for host in [r"\\localhost", r"\\127.0.0.1", r"\\?\UNC\localhost"] {
-            for rel in ["Games/GTA6", "Mandy/data/7952987A", "Mandy", "Launcher", "Mandy/cache"] {
+            for rel in ["Games/TheGame", "Mandy/data/7952987A", "Mandy", "Launcher", "Mandy/cache"] {
                 let typed = through_the_share(&layout.at(rel), host);
                 if fs::metadata(&typed).is_err() {
                     eprintln!("skipped, not reachable here: {typed}");
@@ -2344,7 +2618,7 @@ mod tests {
     #[test]
     fn clear_refuses_the_folders_it_must_not_empty_and_their_parents() {
         let layout = Layout::new();
-        for rel in ["Games/GTA6", "Games", "Mandy/data", "Mandy/data/7952987A", "Mandy", "Mandy/bin", "Launcher", "Profile"]
+        for rel in ["Games/TheGame", "Games", "Mandy/data", "Mandy/data/7952987A", "Mandy", "Mandy/bin", "Launcher", "Profile"]
         {
             assert_eq!(layout.refused(&layout.at(rel).to_string_lossy()), KEPT, "{rel}");
         }
@@ -2406,8 +2680,8 @@ mod tests {
         }
         #[cfg(not(windows))]
         let _ = cache;
-        fs::create_dir_all(layout.at("Games/GTA6/cache/shaders")).unwrap();
-        assert!(layout.clear(&layout.at("Games/GTA6/cache").to_string_lossy()).unwrap().is_some());
+        fs::create_dir_all(layout.at("Games/TheGame/cache/shaders")).unwrap();
+        assert!(layout.clear(&layout.at("Games/TheGame/cache").to_string_lossy()).unwrap().is_some());
         assert_eq!(layout.clear(&layout.at("Nowhere").to_string_lossy()).unwrap(), None);
     }
 

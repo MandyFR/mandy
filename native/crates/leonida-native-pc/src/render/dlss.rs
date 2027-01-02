@@ -242,6 +242,7 @@ pub(super) fn prepare(device: &ID3D12Device, models: &[std::path::PathBuf]) -> R
     }
     rr::offered(rr::answer(rays, models.iter().any(|m| m.join(super::nvidia_files::RAYS).is_file())));
     let _ = NGX.set(ngx);
+    super::dlss_memory::begins(device);
     super::generate::offered(super::generate::Generator::Dlss, generates);
     Ok(path)
 }
@@ -321,6 +322,8 @@ struct Asked {
 }
 
 static CONTEXTS: Mutex<Option<HashMap<usize, Asked>>> = Mutex::new(None);
+/// How many of them answer the engine's questions themselves ([`query`]): AMD's.
+static ANSWER: AtomicUsize = AtomicUsize::new(0);
 /// Features nobody records with any more, which lists on their way may still use.
 static LEFT: Left<(usize, usize)> = Left::new("DLSS");
 /// The same of AMD's contexts.
@@ -413,6 +416,7 @@ extern "system" fn create(context: *mut usize, desc: *const u8, _memory: usize) 
         asked.by_xess = who == Who::Xess;
         tracing::info!("upscaler: the engine begins with it: at most {:?}, to {:?}, marks {:#x}", asked.most, [field::<u32>(desc, 0x1C), field::<u32>(desc, 0x20)], asked.flags);
         let name = NEXT.fetch_add(1, Relaxed);
+        ANSWER.fetch_add(asked.fsr.is_some().into(), Relaxed);
         held(&CONTEXTS).get_or_insert_default().insert(name, asked);
         context.write(name);
     }
@@ -427,6 +431,7 @@ extern "system" fn destroy(context: *mut usize, _memory: usize) -> u32 {
     let name = unsafe { context.replace(0) };
     match held(&CONTEXTS).get_or_insert_default().remove(&name) {
         Some(asked) => {
+            ANSWER.fetch_sub(asked.fsr.is_some().into(), Relaxed);
             leave(asked.feature);
             leave(asked.rays);
             xess::leave(asked.xess);
@@ -461,12 +466,21 @@ fn phases(render: u32, output: u32, rays: bool) -> i32 {
     if rays { by_size.max(PHASES_WITH_RAYS) } else { by_size }
 }
 
+/// Whether a question looks at the contexts at all. Whoever records a picture has them for the whole of the library's call, some tenths of a millisecond, and
+/// the engine asks once a frame, from a job of its update, where the next picture lies within a pixel: that is a sum, but for AMD's contexts, which have
+/// an answer of their own. (Who asks has the name of his context from [`create`], so its count is there.) (Origin: NOTICE.md.)
+/// `LEONIDA_NATIVE_UPSCALER_ANSWERS_AT_ONCE=0`: every question waits for them, as before.
+fn asks_context() -> bool {
+    static AT_ONCE: OnceLock<bool> = OnceLock::new();
+    ANSWER.load(Relaxed) != 0 || !*AT_ONCE.get_or_init(|| super::stays_on("LEONIDA_NATIVE_UPSCALER_ANSWERS_AT_ONCE"))
+}
+
 extern "system" fn query(context: *mut usize, desc: *mut u8) -> u32 {
     if desc.is_null() {
         return WRONG;
     }
     let desc = desc.cast_const();
-    if !context.is_null() {
+    if !context.is_null() && asks_context() {
         // SAFETY: the engine's place for what `create` gave it.
         let name = unsafe { context.read() };
         let mut all = held(&CONTEXTS);
@@ -630,6 +644,7 @@ fn feature(ngx: &Ngx, flags: u32, list: *mut c_void, render: [u32; 2], output: [
         return Err(format!("no parameters ({said:#x})"));
     }
     let map = Map(params);
+    super::dlss_memory::give(map);
     for (name, value) in [(c"CreationNodeMask", 1), (c"VisibilityNodeMask", 1), (c"Width", render[0]), (c"Height", render[1]), (c"OutWidth", output[0]), (c"OutHeight", output[1])] {
         map.u32(name, value);
     }
@@ -672,6 +687,23 @@ fn feature(ngx: &Ngx, flags: u32, list: *mut c_void, render: [u32; 2], output: [
     let (what, by_itself) = (if rays { "Ray Reconstruction" } else { "DLSS" }, if model == OURS { " (not chosen)" } else { "" });
     tracing::info!("{what}: made for {render:?} to {output:?}, model {}{by_itself}, number {}", letter(given), MADE.fetch_add(1, Relaxed) + 1);
     Ok(Feature { handle: handle as usize, params: params as usize, render, output, auto_exposure, model })
+}
+
+/// A feature of this model for a test, recorded and run; what lets go of it.
+#[cfg(test)]
+pub(super) fn tried(gpu: &super::testgpu::Gpu, model: u32, render: [u32; 2], output: [u32; 2]) -> impl FnOnce() {
+    let ngx = NGX.get().expect("the library");
+    ask_model(Some(model));
+    let mut made = None;
+    gpu.run(|list| made = Some(feature(ngx, HDR | DEPTH_INVERTED, list.as_raw(), render, output, true, false)));
+    let made = made.expect("run").expect("a feature");
+    move || {
+        // SAFETY: made by the library for us, and the card is through with the one list that had it.
+        unsafe {
+            (ngx.release)(made.handle as *mut c_void);
+            (ngx.destroy)(made.params as *mut Params);
+        }
+    }
 }
 
 /// A model for people.
@@ -808,11 +840,11 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     let record = |list: &ID3D12GraphicsCommandList7| {
         // What it gets of the engine's, without points that are no numbers.
         let given = [Some(&color).filter(|_| !by_rays), Some(&vectors)].map(|t| t.map(|t| (&t.resource, as_it_is(t))));
-        let [clean_picture, clean_vectors] = clean::record(&renderer.device, list, given, render);
+        let [clean_picture, clean_vectors] = clean::record(&renderer.device, list, given, [render, said.vectors_size]);
         let (color_given, vectors_given) = (clean_picture.as_ref().unwrap_or(&color.resource), clean_vectors.as_ref().unwrap_or(&vectors.resource));
         turn(list, &out.resource, Is::Home, Is::Written);
         if let Some(context) = &mut asked.fsr {
-            let cleaned = cleanable.as_ref().and_then(|found| asked.cleaner.record(&renderer.device, list, found, &color, &to_clean, renderer.space.frames()));
+            let cleaned = cleanable.as_ref().and_then(|found| asked.cleaner.record(&renderer.device, list, found, (&color, clean_picture.as_ref()), &to_clean, renderer.space.frames()));
             let others = [exposure.as_ref(), masks[0].as_ref(), masks[1].as_ref()].map(|t| t.map(|t| &t.resource));
             let textures = [Some(color_given), Some(&depth.resource), Some(vectors_given), others[0], others[1], others[2]];
             let mut read: Vec<_> = textures.into_iter().flatten().collect();
@@ -1024,9 +1056,12 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             asked.last = done.is_ok().then_some(false);
             done
         })();
-        clock::part("sharpening");
         drop(one);
         if done.is_ok() {
+            // (By a name of its own: it was told of as the sharpening, which comes behind it.)
+            if neural::may_record() {
+                clock::part("DLSS 5");
+            }
             let picture = neural::Picture {
                 output: between.as_ref().unwrap_or(&out.resource),
                 depth: &depth.resource,
@@ -1040,6 +1075,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             };
             neural::record(&renderer.device, ngx, list, &picture);
         }
+        clock::part("sharpening");
         match &between {
             Some(between) if done.is_ok() => sharpen::record(&renderer.device, list, between, &out, output, hdr),
             Some(between) => turn(list, between, Is::Written, Is::Home),
@@ -1168,6 +1204,7 @@ mod tests {
             let mut table = Box::new([0; 17]);
             table[slot::SET_I32] = told_i32 as *const () as usize;
             table[slot::SET_U32] = told_u32 as *const () as usize;
+            table[slot::SET_POINTER] = told_nothing as *const () as usize;
             Box::new(Told { table, numbers: HashMap::new() })
         }
 
@@ -1188,6 +1225,8 @@ mod tests {
             self.number(name) as u32
         }
     }
+
+    unsafe extern "C" fn told_nothing(_: *mut Params, _: *const i8, _: *const c_void) {}
 
     unsafe extern "C" fn told_i32(told: *mut Params, name: *const i8, value: i32) {
         // SAFETY: a `Told` of the test's, and a text with an end.
@@ -1272,6 +1311,33 @@ mod tests {
         assert_eq!(*held(&GIVEN), [0x70, 0x71, 0x80, 0x81]);
     }
 
+    /// While somebody records a picture the engine's questions are answered all the same, and with what they are answered else.
+    #[test]
+    fn a_question_does_not_wait_for_the_picture_that_is_recorded() {
+        fn answers(context: *mut usize) -> ([f32; 2], i32) {
+            let (mut x, mut y, mut n) = (0f32, 0f32, 0i32);
+            let mut asks = [0u64; 8];
+            (asks[0], asks[2], asks[3], asks[4]) = (0x1_0005, 7 | 32 << 32, &raw mut x as u64, &raw mut y as u64);
+            assert_eq!(query(context, asks.as_mut_ptr().cast()), DONE);
+            (asks[0], asks[2], asks[3]) = (0x1_0004, 1706 | 2560 << 32, &raw mut n as u64);
+            assert_eq!(query(context, asks.as_mut_ptr().cast()), DONE);
+            ([x, y], n)
+        }
+        let mut name = NEXT.fetch_add(1, Relaxed);
+        held(&CONTEXTS).get_or_insert_default().insert(name, Asked::default());
+        let usual = answers(std::ptr::null_mut());
+        assert_eq!(usual.0, [halton(8, 2) - 0.5, halton(8, 3) - 0.5]);
+        // (Else nobody would come to an end here.)
+        let meanwhile = {
+            let _somebody_records = held(&CONTEXTS);
+            let (said, hears) = std::sync::mpsc::channel();
+            std::thread::spawn(move || _ = said.send(answers(&mut { name })));
+            hears.recv_timeout(Duration::from_secs(20))
+        };
+        assert_eq!(meanwhile, Ok(usual));
+        assert_eq!(destroy(&mut name, 0), DONE);
+    }
+
     /// A feature made with a library that takes everything: what the panel and the log say of its model is what that library was told.
     #[test]
     fn the_panel_and_the_log_name_the_model_a_feature_was_made_with() {
@@ -1307,7 +1373,7 @@ mod tests {
     fn each_library_records_under_its_own_name() {
         let source = include_str!("dlss.rs").replace("\r\n", "\n");
         let source = &source[..source.find("\nmod tests {").expect("the tests")];
-        for (call, name, sites) in [("context.record(", "\"FSR\"", 1), ("xess::record(", "\"XeSS\"", 1), ("(ngx.evaluate)(", "\"DLSS\"", 1), ("sharpen::record(", "\"sharpening\"", 2)] {
+        for (call, name, sites) in [("context.record(", "\"FSR\"", 1), ("xess::record(", "\"XeSS\"", 1), ("(ngx.evaluate)(", "\"DLSS\"", 1), ("neural::record(", "\"DLSS 5\"", 1), ("sharpen::record(", "\"sharpening\"", 2)] {
             let calls: Vec<usize> = source.match_indices(call).map(|(at, _)| at).collect();
             assert_eq!(calls.len(), sites, "{call} another place where it records");
             for at in calls {

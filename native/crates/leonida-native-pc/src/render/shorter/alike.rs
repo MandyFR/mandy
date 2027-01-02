@@ -7,7 +7,7 @@
 //! LEONIDA_NATIVE_ALIKE=<hash>[,...]     only these
 //! LEONIDA_NATIVE_ALIKE_CODE=<folder>    <hash>.<stage>.dxil from there in the place of ours, if it is there
 //! LEONIDA_NATIVE_ALIKE_RECIPES=<folder> the recipes from there
-//! LEONIDA_NATIVE_ALIKE_WORDS=<folder>   what is not the same goes there, <recipe>-<round>-<what>.a and .b, word by word as it was read
+//! LEONIDA_NATIVE_ALIKE_WORDS=<folder>   what both write goes there, <recipe>-<stage>-<round>-<what>.a and .b, word by word as it was read
 //! LEONIDA_NATIVE_ALIKE_OTHER_CARDS=1    the rows for other cards than NVIDIA's (with a pack made for one of those)
 //! ```
 //!
@@ -20,8 +20,12 @@
 //! dispatch x y z        groups; `target w h` for a pixel program; `again n`: how often in a row for the time
 //! pixel hash            a mesh program: the pixel program behind it (`alike/mesh.rs`)
 //! front surface         a pixel program is handed what the game's surfaces are (`shaders/alike.hlsl`), not only where it stands
+//! front own             the same with the very values the program takes, whichever they are (`front.rs`, which says what `hand <name><number> ...` may be)
 //! first n               the first group in x, of a dispatch the renderer has cut in two
 //! root slot word value  a word of the title's root constants
+//! registers t4=0.7...   the recipe's `t4` is entry 7 of the title's table 0, and so on. A pack for another kind of card may have that at another register, or
+//!                       at none: then the recipe's lines are for what stands there, or for what the program finds by its table (`e0.7`, a raw buffer), and what
+//!                       `e0.180` says is for the register that entry has there. The values are the same with every pack
 //! size what n | w h d   words of a buffer, or texels (and `mips what n`)
 //! kind what 1D|2D|3D|2DA|cube|buf|raw|cbv|numbers   what a view a program finds itself is, with a `u` behind for whole numbers, `w` for one to write
 //!                       (numbers: constants, whose view has no shift)
@@ -35,6 +39,7 @@
 //! each [what...]        every view it reads counts, and of those it writes the ones named: with one after the other shown a word off, ours is to
 //!                       write something else
 //! rounded n...          these targets of a pixel program may end on other last bits: what is more than a step of the 16-bit number it is kept in counts
+//! beside                a mesh program may keep back a triangle no pixel can have: all corners beyond one side of the picture, or in one point
 //! lower 6.y...          of these words (register and component) a packed mesh program hands on, the lower half alone is a value
 //! idle what...          views the game's own reads and makes nothing of: shown wrong they may go unseen, if they do with the game's too
 //! wrong what word value what is shown wrong of one that has the number of a view in it: this word alone
@@ -97,12 +102,15 @@ struct Thing {
     edges: Vec<(usize, usize)>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Recipe {
     rounds: u64,
     dispatch: [u32; 3],
     target: [u32; 3],
     surface: bool,
+    /// The first stage is made for the program, and what its values are.
+    own: bool,
+    hands: Vec<Vec<String>>,
     /// The pixel program behind a mesh program.
     pixel: Option<u64>,
     again: u32,
@@ -111,13 +119,18 @@ struct Recipe {
     each: Option<Vec<String>>,
     idle: Vec<String>,
     rounded: Vec<String>,
+    beside: bool,
     lower: Vec<String>,
     root: BTreeMap<(u8, u32), u32>,
     odd: Vec<u32>,
     lines: Vec<Vec<String>>,
+    /// Names of the recipe's, each with its table and entry.
+    registers: Vec<(String, u8, u32)>,
+    /// What things are called here that the recipe calls otherwise ([`Recipe::with_registers_of`]), and its own names for them.
+    renamed: BTreeMap<String, String>,
 }
 
-fn number(s: &str) -> u32 {
+pub(super) fn number(s: &str) -> u32 {
     let (minus, digits) = s.strip_prefix('-').map_or((false, s), |d| (true, d));
     if let Some(hex) = digits.strip_prefix("0x") {
         return u32::from_str_radix(hex, 16).unwrap_or_else(|_| panic!("{s}"));
@@ -128,7 +141,18 @@ fn number(s: &str) -> u32 {
     }
 }
 
-fn real_number(s: &str) -> f32 {
+/// `what`, which is at `at`, a table and an entry: `0.7`.
+fn entry_of(what: &str, at: &str) -> Option<(String, u8, u32)> {
+    let (slot, entry) = at.split_once('.')?;
+    Some((what.to_owned(), slot.parse().ok()?, entry.parse().ok()?))
+}
+
+/// The bindings of a vertex program that binds nothing.
+fn nothing_bound() -> Bindings {
+    Bindings { stage: Stage::Vertex, words: Vec::new(), static_samplers: Vec::new(), root_cbvs: Vec::new(), root_srvs: Vec::new(), root_uavs: Vec::new(), system: false, cbvs: Vec::new(), raw_srvs: Vec::new(), structures: Vec::new(), srvs: Vec::new(), bundle: 0, uavs: Vec::new(), samplers: Vec::new(), halves: Vec::new(), slot_entries: Vec::new() }
+}
+
+pub(super) fn real_number(s: &str) -> f32 {
     s.parse().unwrap_or_else(|_| panic!("{s} is no number"))
 }
 
@@ -147,15 +171,49 @@ impl Recipe {
                 Some("idle") => r.idle = words[1..].to_vec(),
                 Some("rounded") => r.rounded = words[1..].iter().map(|n| format!("target {n}")).collect(),
                 Some("lower") => r.lower = words[1..].to_vec(),
+                Some("beside") => r.beside = true,
                 Some("odd") => r.odd = words[1..].iter().map(|w| number(w)).collect(),
                 Some("dispatch") => r.dispatch = [n(1), n(2), n(3)],
                 Some("target") => r.target = [n(1), n(2), 1],
                 Some("pixel") => r.pixel = Some(u64::from_str_radix(&words[1], 16).unwrap()),
-                Some("front") => r.surface = words[1] == "surface",
+                Some("front") => (r.surface, r.own) = (words[1] == "surface", words[1] == "own"),
+                Some("hand") => r.hands.push(words),
                 Some("root") => drop(r.root.insert((n(1) as u8, n(2)), n(3))),
+                Some("registers") => r.registers.extend(words[1..].iter().map(|w| w.split_once('=').and_then(|(what, at)| entry_of(what, at)).unwrap_or_else(|| panic!("{w} names no entry")))),
                 Some(_) => r.lines.push(words),
             }
         }
+        r
+    }
+
+    /// It for a program that binds `b`, if it says what its registers stand for.
+    fn with_registers_of(&self, b: &Bindings) -> Self {
+        let mut r = self.clone();
+        if r.registers.is_empty() {
+            return r;
+        }
+        let mut here: BTreeMap<(u8, u32), String> = b.cbvs.iter().map(|c| ((c.slot, c.entry), format!("b{}", c.register))).collect();
+        here.extend(b.raw_srvs.iter().map(|s| ((s.slot, s.entry), format!("t{}", s.register))));
+        here.extend(b.srvs.iter().map(|(register, v)| ((v.slot, v.entry), format!("s{register}"))));
+        here.extend(b.uavs.iter().map(|(register, v)| ((v.slot, v.entry), format!("u{register}"))));
+        let found: Vec<_> = r.lines.iter().filter(|w| w[0] == "kind").filter_map(|w| entry_of(&w[1], w[1].strip_prefix('e')?)).collect();
+        let mut names = BTreeMap::new();
+        for (own, slot, entry) in r.registers.iter().chain(&found) {
+            let name = here.get(&(*slot, *entry)).cloned().unwrap_or_else(|| format!("e{slot}.{entry}"));
+            if name.starts_with('e') && !own.starts_with('e') {
+                r.lines.push(["kind", &name, "raw"].map(str::to_owned).to_vec());
+            }
+            names.insert(own.clone(), name);
+        }
+        // (What has a register there is what the pack says it is.)
+        r.lines.retain(|w| w[0] != "kind" || names.get(&w[1]).is_none_or(|name| name.starts_with('e')));
+        for word in r.lines.iter_mut().flatten().chain(&mut r.idle).chain(r.each.iter_mut().flatten()) {
+            let (what, at) = word.split_at(word.find('@').unwrap_or(word.len()));
+            if let Some(name) = names.get(what) {
+                *word = format!("{name}{at}");
+            }
+        }
+        r.renamed = names.into_iter().filter(|(own, here)| own != here).map(|(own, here)| (here, own)).collect();
         r
     }
 
@@ -202,7 +260,7 @@ impl Recipe {
 
     fn fill(&self, what: &str, t: &Thing, round: u64) -> Vec<u32> {
         let mut words = vec![0u32; t.words()];
-        let mut dice = what.bytes().fold(round.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x1234_5678, |d, b| (d ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+        let mut dice = self.renamed.get(what).map_or(what, String::as_str).bytes().fold(round.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x1234_5678, |d, b| (d ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
         let mut roll = move || {
             dice = dice.wrapping_add(0x9e37_79b9_7f4a_7c15);
             let d = (dice ^ dice >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -476,7 +534,7 @@ impl<'a> Stand<'a> {
         let device = &gpu.device;
         // (Of a pixel program: it stands behind one of ours, whose word is in a space of its own.)
         let compute = stage == Stage::Compute;
-        let front = Bindings { stage: Stage::Vertex, words: Vec::new(), static_samplers: Vec::new(), root_cbvs: Vec::new(), root_srvs: Vec::new(), root_uavs: Vec::new(), system: false, cbvs: Vec::new(), raw_srvs: Vec::new(), structures: Vec::new(), srvs: Vec::new(), bundle: 0, uavs: Vec::new(), samplers: Vec::new(), halves: Vec::new(), slot_entries: Vec::new() };
+        let front = nothing_bound();
         let stages: Vec<(Stage, &Bindings)> = match stage {
             Stage::Compute => vec![(stage, b)],
             Stage::Mesh => std::iter::once((stage, b)).chain(behind.map(|p| (Stage::Pixel, p))).collect(),
@@ -492,10 +550,11 @@ impl<'a> Stand<'a> {
         };
         let mut s = Self { gpu, recipe, stage, told: None, plan: built.plan, signature, heap, made: Vec::new(), targets: Vec::new(), target_views: unsafe { device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 8, ..Default::default() }) }.unwrap(), words: Vec::new(), addresses: Vec::new(), tables: Vec::new(), samplers: unsafe { device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, NumDescriptors: 256, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 }) }.unwrap(), sampler_tables: Vec::new() };
         let plan = s.own().clone();
-        let mut shifts = 0u32;
+        // (A place that no view has says three words: with nought there, who looks at the wrong place for a view that begins at nought would be right.)
+        let mut shifts = u32::MAX;
         let mut shift = |place: u8| {
-            let words = u32::from(place) * 7 % 4;
-            shifts |= words << (2 * u32::from(place));
+            let (words, at) = (u32::from(place) * 7 % 4, 2 * u32::from(place));
+            shifts = shifts & !(3 << at) | words << at;
             words
         };
         for (c, own) in plan.cbvs.iter().zip(&b.cbvs) {
@@ -654,6 +713,12 @@ impl<'a> Stand<'a> {
     fn pipeline(&self, code: &[u8]) -> ID3D12PipelineState {
         let bytes = |code: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() };
         let root = ManuallyDrop::new(Some(self.signature.clone()));
+        let front = match (self.recipe.own, self.recipe.surface) {
+            _ if self.targets.is_empty() => Vec::new(),
+            (true, _) => front::before(code, &self.recipe.hands),
+            (_, true) => SURFACE.to_vec(),
+            _ => CORNER.to_vec(),
+        };
         // SAFETY: descriptions that outlive the calls.
         let made = unsafe {
             if self.targets.is_empty() {
@@ -661,7 +726,7 @@ impl<'a> Stand<'a> {
             } else {
                 let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(&root),
-                    VS: bytes(if self.recipe.surface { SURFACE } else { CORNER }),
+                    VS: bytes(&front),
                     PS: bytes(code),
                     SampleMask: u32::MAX,
                     RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, ..Default::default() },
@@ -918,6 +983,7 @@ fn the_card_makes_the_same_of_both() {
             let ours = ours.or_else(|| on_a_card(nvidia, ALL).find(|s| s.hash == hash && s.stage == stage).map(|s| s.code.to_vec()));
             let (Some(ours), Ok(program)) = (ours, pack.program(hash, stage)) else { continue };
             let theirs = pack.own(hash, stage, &program.code).map_or_else(|| program.code.to_vec(), |own| own.to_vec());
+            let recipe = recipe.with_registers_of(&program.bindings);
             // (The game's own in that folder: whether it does the same twice.)
             let stand = Stand::new(&gpu, &recipe, stage, &program.bindings, None, &theirs);
             let both = [&theirs, &ours].map(|code| stand.pipeline(code));
@@ -936,9 +1002,9 @@ fn the_card_makes_the_same_of_both() {
                     let touched = a.iter().zip(&before).filter(|(a, b)| a != b).count();
                     let kinds = a.iter().collect::<std::collections::HashSet<_>>().len();
                     let said = if thing.exact { other_bits(a, b) } else { apart(a, b) };
-                    if let (Some(to), true) = (&words, said.is_some()) {
+                    if let Some(to) = &words {
                         for (end, words) in [("a", a), ("b", b)] {
-                            std::fs::write(to.join(format!("{named}-{round}-{what}.{end}")), words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+                            std::fs::write(to.join(format!("{named}-{}-{round}-{what}.{end}", name(stage).replace(' ', "-"))), words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
                         }
                     }
                     if round == 0 || said.is_some() {
@@ -964,6 +1030,14 @@ fn the_card_makes_the_same_of_both() {
                 if !unseen.is_empty() {
                     wrong.push(format!("{named} {stage:?}: {unseen:?} not seen"));
                 }
+            }
+            // (How long Windows' own card takes says nothing of any other.)
+            if crate::d3d::tests::on_software() {
+                println!("  {odd_rounds} of {} rounds not the same; not timed on the software card", recipe.rounds);
+                if odd_rounds != 0 {
+                    wrong.push(format!("{hash:016x} {stage:?}"));
+                }
+                continue;
             }
             // One after the other, [`TIMES`] of each at least, and what stands in the middle of them. A card that had nothing to do is slow at first:
             // it works for a while before, and has little rest between.
@@ -1013,6 +1087,30 @@ fn the_recipes_are_of_programs_that_are_here() {
         seen += 1;
     }
     assert!(seen > 0);
+}
+
+/// A recipe is of one card's registers. With another's its lines go where the entry is, with the values they had.
+#[test]
+fn a_recipe_follows_its_entries_to_other_registers() {
+    let text = "registers t132=0.44 s4=0.7 s5=0.42 s9=0.100\nidle s9\neach s5\nkind e0.180 numbers\nkind e1.12 numbers\nkind h600 2D\nsize s4 32\nt132 f 0 1\ns4 @2+4 f 0 1\ns5 u 0 9\ne0.180 f 0 1\ns9 f 0 1\nedges s5@1-2";
+    let own = Recipe::read(text);
+    let view = |register: u8, slot, entry, shape| (register, TableView { shift_index: 0, slot, entry, shape });
+    let constants = |register, slot, entry| super::super::bindings::Constants { register, slot, entry, anywhere: false };
+    // The rim at s5, the list of materials at s4, their kinds at no register; the water at one.
+    let there = Bindings { cbvs: vec![constants(131, 0, 180)], srvs: vec![view(4, 0, 42, 11), view(5, 0, 44, 11), view(8, 0, 100, 2)], ..nothing_bound() };
+    let r = own.with_registers_of(&there);
+    let lines: Vec<String> = r.lines.iter().map(|w| w.join(" ")).collect();
+    assert_eq!(lines, ["kind e1.12 numbers", "kind h600 2D", "size e0.7 32", "s5 f 0 1", "e0.7 @2+4 f 0 1", "s4 u 0 9", "b131 f 0 1", "s8 f 0 1", "edges s4@1-2", "kind e0.7 raw"]);
+    assert_eq!((r.idle.clone(), r.each.clone()), (vec!["s8".to_owned()], Some(vec!["s4".to_owned()])));
+    for (here, its) in [("s5", "t132"), ("s4", "s5"), ("e0.7", "s4"), ("b131", "e0.180"), ("s8", "s9")] {
+        let fill = |r: &Recipe, what: &str| r.fill(what, &r.thing(what, Kind::Raw, false, false, 0), 5);
+        assert!(fill(&r, here) == fill(&own, its) && fill(&r, here).iter().any(|&w| w != 0), "{here}");
+    }
+    // With the registers it was written for, and where it says nothing of them, it stays as it is.
+    let same = Bindings { srvs: vec![view(4, 0, 7, 11), view(5, 0, 42, 11), view(9, 0, 100, 2)], raw_srvs: vec![super::super::bindings::RawBuffer { register: 132, slot: 0, entry: 44, max_bytes: 16 }], ..nothing_bound() };
+    assert!(own.with_registers_of(&same).lines == own.lines && own.with_registers_of(&same).renamed.is_empty());
+    let silent = Recipe::read(text.split_once('\n').unwrap().1);
+    assert!(silent.with_registers_of(&there).lines == silent.lines);
 }
 
 #[test]

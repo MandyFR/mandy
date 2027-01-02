@@ -72,6 +72,9 @@ pub(crate) struct Mapper {
     calls: AtomicU64,
     asked: AtomicU64,
     waits: AtomicU64,
+    /// The last value a queue was told to wait for, and how far the card was at the last look: for the report on a lost one, whose fences say that all is done.
+    waited: AtomicU64,
+    seen: AtomicU64,
     /// Who copies what the processor writes for the card, where it cannot write there itself.
     carrier: Option<Carrier>,
     /// A tile of noughts for places nothing is at, on a Mac: D3DMetal leaves them as they were when it is told that nothing is there, so they went on
@@ -283,6 +286,8 @@ impl Mapper {
             calls: AtomicU64::new(0),
             asked: AtomicU64::new(0),
             waits: AtomicU64::new(0),
+            waited: AtomicU64::new(0),
+            seen: AtomicU64::new(0),
             carrier,
             noughts,
         });
@@ -343,6 +348,21 @@ impl Mapper {
         drop(call);
         asks::follows(asks::What::Mapped, "addresses", bytes, &self.fence, value);
         done
+    }
+
+    /// What is asked for from now on is done behind what these fences say, and behind all that was asked for before. For one who sees to it that no queue is
+    /// given anything meanwhile ([`super::recorder::Lists::between`]): a list that is given in between could wait for this queue, and this queue for that list.
+    pub(super) fn goes_behind(&self, fences: &[(ID3D12Fence, u64)]) -> Result<(), String> {
+        self.tell()?;
+        for (fence, value) in fences {
+            // SAFETY: fences of the same device; a plain query.
+            unsafe {
+                if fence.GetCompletedValue() < *value {
+                    self.queue.Wait(fence, *value).map_err(err("a wait for the lists before a mapping"))?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn call(&self, buffer: &ID3D12Resource, heap: Option<&ID3D12Heap>, rows: &[Row]) {
@@ -512,9 +532,30 @@ impl Mapper {
             return Ok(());
         }
         self.waits.fetch_add(1, Relaxed);
+        self.waited.fetch_max(n, Relaxed);
         // SAFETY: a queue of the same device; the signal for the value is on ours already, or the thread that puts it there is on its way. (A device that
         // is gone lets nobody wait.)
         unsafe { queue.Wait(&self.fence, n) }.map_err(err("a wait for mappings"))
+    }
+
+    /// Sees how far the card is now, for [`Self::before_the_loss`]. `false`: it is gone, and what was seen before counts.
+    pub(super) fn look(&self) -> bool {
+        let done = self.done();
+        // (All ones: it is gone.)
+        let there = done != u64::MAX;
+        if there {
+            self.seen.fetch_max(done, Relaxed);
+        }
+        there
+    }
+
+    /// For the report on a lost card: how far this was at the last look, and whether a queue was told to wait for more.
+    pub(super) fn before_the_loss(&self) -> String {
+        let (there, waited) = (self.seen.load(Relaxed), self.waited.load(Relaxed));
+        match waited > there {
+            true => format!("there after {there} times, and a queue was told to wait until it is after {waited} (that may have come since)"),
+            false => format!("there after {there} times, and no queue waited for more"),
+        }
     }
 
     /// Whether lists may stand for want of what is asked for here, for a game that stands still. (Nobody is waited for.)
@@ -570,14 +611,7 @@ pub(super) mod tests {
         let Some(gpu) = Gpu::get() else { return };
         let m = Mapper::new(&gpu.device).unwrap();
         assert_eq!(m.how_far(), "memory behind addresses: all it was asked for is there");
-        // SAFETY: a fence and a queue of one device; the queue waits until the processor says so.
-        let gate = unsafe {
-            let gate: ID3D12Fence = gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-            m.queue.Wait(&gate, 1).unwrap();
-            m.queue.Signal(&m.fence, 7).unwrap();
-            gate
-        };
-        m.pending().value = 8;
+        let gate = stands(&m, &gpu.device, 7);
         // A queue may wait for what our own thread has not given the card yet: it stands in the driver, say.
         m.told.store(6, Release);
         let ours = "memory behind addresses: asked for 7 times, there after 0 of them: lists given since then wait for it; our own thread has handed over 6 of them";
@@ -594,6 +628,46 @@ pub(super) mod tests {
         assert_eq!(said, [ours, card]);
         assert_eq!(not_said, "memory behind addresses: how often it was asked for is not said, another thread has the books; it is there after 0 times");
         assert_eq!(m.how_far(), "memory behind addresses: all it was asked for is there");
+    }
+
+    /// From here on `m` has asked for memory `times` times, and the card has none of it until the fence says 1.
+    pub(in super::super) fn stands(m: &Mapper, device: &ID3D12Device, times: u64) -> ID3D12Fence {
+        // SAFETY: a fence and a queue of one device; the queue waits until the processor says so.
+        let gate = unsafe {
+            let gate: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            m.queue.Wait(&gate, 1).unwrap();
+            m.queue.Signal(&m.fence, times).unwrap();
+            gate
+        };
+        m.pending().value = times + 1;
+        m.told.store(times, Release);
+        gate
+    }
+
+    /// For a card that is lost it is said as it was at the last look, with what a queue was told to wait for. One that waited for what came is no more said to wait.
+    #[test]
+    fn what_a_queue_waited_for_is_known_from_the_last_look() {
+        // (Alone: the lists of a test beside it wait for every mapper of their device, [`before`], and that would be told here.)
+        let Some(gpu) = Gpu::alone() else { return };
+        let m = Mapper::new(&gpu.device).unwrap();
+        m.look();
+        m.before(&gpu.queue).unwrap();
+        let none = m.before_the_loss();
+        let gate = stands(&m, &gpu.device, 7);
+        m.look();
+        // (Asked for, and no list went since.)
+        let asked = m.before_the_loss();
+        m.before(&gpu.queue).unwrap();
+        m.look();
+        let waits = m.before_the_loss();
+        // SAFETY: ours.
+        unsafe { gate.Signal(1) }.unwrap();
+        m.settle();
+        let not_looked = m.before_the_loss();
+        m.look();
+        assert_eq!([none, asked], ["there after 0 times, and no queue waited for more"; 2]);
+        assert_eq!([waits, not_looked], ["there after 0 times, and a queue was told to wait until it is after 7 (that may have come since)"; 2]);
+        assert_eq!(m.before_the_loss(), "there after 7 times, and no queue waited for more");
     }
 
     /// What is on its way behind addresses is among all that Windows was asked for, until the card has it.

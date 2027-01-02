@@ -75,6 +75,7 @@ impl Recorder {
             (self.state, self.mesh) = (state.as_raw() as usize, true);
             self.units += mesh_length() - mesh_again();
             made.set(list);
+            self.told.forget();
         }
     }
 }

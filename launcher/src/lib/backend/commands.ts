@@ -13,7 +13,12 @@ import type {
   GameDisplay,
   ModAnswer,
   ModProfileAction,
+  ModChanges,
+  ModOffer,
   ModRelease,
+  ModSetting,
+  ModSheet,
+  ModSource,
   ModsOutcome,
   ModsReport,
   MyReport,
@@ -94,6 +99,7 @@ export const COMMAND_NAMES: readonly string[] = [
   'save_report',
   'my_reports',
   'my_reports_seen',
+  'reports_blocked',
   'write_back',
   'check_game_files',
   'cancel_game_files_check',
@@ -103,6 +109,8 @@ export const COMMAND_NAMES: readonly string[] = [
   'remove_runtime',
   'mods_status',
   'install_mod',
+  'mod_changes',
+  'forget_mod_changes',
   'remove_mod',
   'look_at_mod',
   'import_mod',
@@ -114,6 +122,21 @@ export const COMMAND_NAMES: readonly string[] = [
   'playtime_seconds',
   'reset_playtime',
   'switch_mods',
+  'mod_sources',
+  'add_mod_source',
+  'remove_mod_source',
+  'mod_source_offers',
+  'fetch_source_mod',
+  'forget_source_mod',
+  'open_source_mod_page',
+  'save_mod_order',
+  'back_to_good_mods',
+  'mods_failure_seen',
+  'mod_settings',
+  'save_mod_settings',
+  'undo_mod_change',
+  'mod_version_back',
+  'clear_mod_history',
   'mod_profile',
   'check_update',
   'team_message',
@@ -200,7 +223,11 @@ export interface Commands {
   /** The catalogue's mods and their state in the mods folder of this leonida.exe. */
   modsStatus(leonidaExe: string): Promise<ModsReport>
   /** Installs, updates or repairs a mod: its files are downloaded now and checked against the catalogue. */
-  installMod(leonidaExe: string, id: string): Promise<ModsOutcome>
+  installMod(leonidaExe: string, id: string, digest: string | null): Promise<ModsOutcome>
+  /** Downloads and checks mod `id`, and says what installing it changes; `installMod` with its digest then does that. */
+  modChanges(leonidaExe: string, id: string): Promise<ModChanges>
+  /** The player said no to it: what was downloaded is let go of. */
+  forgetModChanges(): Promise<void>
   /** Removes the files the launcher wrote for a mod. */
   removeMod(leonidaExe: string, id: string): Promise<ModsOutcome>
   /** What a mod the player brings is (a file, a folder or a zip), or why it cannot be imported; nothing is written. */
@@ -221,6 +248,39 @@ export interface Commands {
   resetPlaytime(): Promise<void>
   /** Turns mods of the folder on or off, all of them or none. */
   switchMods(leonidaExe: string, files: string[], on: boolean): Promise<ModsOutcome>
+  /** The sources of mods the player added; nobody is asked. */
+  modSources(): Promise<ModSource[]>
+  /** Adds the source at the address the player typed, once it was read; gives its address in the list. */
+  addModSource(address: string): Promise<string>
+  removeModSource(url: string): Promise<ModSource[]>
+  /** What a source offers; `again`: asked anew, not as it was read last. */
+  modSourceOffers(url: string, again: boolean): Promise<ModOffer[]>
+  /** Downloads the file of a mod a source offers, for `lookAtMod`; gives where it is. */
+  fetchSourceMod(url: string, id: string): Promise<string>
+  /** That file is not needed any more. */
+  forgetSourceMod(): Promise<void>
+  openSourceModPage(url: string, id: string): Promise<void>
+  /** Makes `names` the order the game loads the mods folder's files in; null: by name again. */
+  saveModOrder(leonidaExe: string, names: string[] | null): Promise<ModsOutcome>
+  /** Turns on the mods of the last game that ended well, and the others off. */
+  backToGoodMods(leonidaExe: string): Promise<ModsOutcome>
+  /** The player answered what is offered after a game that ended with an error while mods were on. */
+  modsFailureSeen(leonidaExe: string): Promise<void>
+  /** The settings of the mod the game loads by `files`, from its own .ini files. */
+  modSettings(leonidaExe: string, files: string[]): Promise<ModSheet[]>
+  /** Writes `changes` into one of them, while it is still the one that was read. */
+  saveModSettings(
+    leonidaExe: string,
+    files: string[],
+    sheet: Pick<ModSheet, 'path' | 'sha256'>,
+    changes: ModSetting[],
+  ): Promise<ModsOutcome>
+  /** Takes the last change of the mods folder back. */
+  undoModChange(leonidaExe: string): Promise<ModsOutcome>
+  /** Puts the version of a mod from before its last update back. */
+  modVersionBack(leonidaExe: string, id: string): Promise<ModsOutcome>
+  /** Empties what is kept for those two; the mods stay. */
+  clearModHistory(leonidaExe: string): Promise<ModsOutcome>
   /** `active`: the profile the page shows as the active one (an action on an old list does nothing). */
   modProfile(leonidaExe: string, action: ModProfileAction, active: string): Promise<ModsOutcome>
   findSaves(dataDir: string, gameDir: string | null, extra: string | null): Promise<SaveSource[]>
@@ -252,10 +312,12 @@ export interface Commands {
   saveReport(said: string): Promise<string>
   /** The reports this player sent, the newest first; with `ask`, where the team is with them now. */
   myReports(ask: boolean): Promise<MyReport[]>
+  /** The team takes no more reports from this player: its words, empty for none of its own; null where they may send. */
+  reportsBlocked(): Promise<string | null>
   /** The player looked at them: none has news any more. */
   myReportsSeen(): Promise<void>
-  /** Sends the player's words to the team's `answer` to report `number`, as the player read it. */
-  writeBack(number: number, answer: string, said: string): Promise<WrittenBack>
+  /** Adds the player's words to report `number`, under the team's last `answer` as they read it; `log`: with the report last made. */
+  writeBack(number: number, answer: string, said: string, log: boolean): Promise<WrittenBack>
   openLogs(): Promise<void>
   openLink(name: string): Promise<void>
   /**
@@ -331,7 +393,9 @@ export function createCommands(invoke: InvokeFn): Commands {
     importRuntime: (leonidaExe, id, files) => call('import_runtime', { leonidaExe, id, files }),
     removeRuntime: (leonidaExe, id) => call('remove_runtime', { leonidaExe, id }),
     modsStatus: (leonidaExe) => call('mods_status', { leonidaExe }),
-    installMod: (leonidaExe, id) => call('install_mod', { leonidaExe, id }),
+    installMod: (leonidaExe, id, digest) => call('install_mod', { leonidaExe, id, digest }),
+    modChanges: (leonidaExe, id) => call('mod_changes', { leonidaExe, id }),
+    forgetModChanges: () => call('forget_mod_changes'),
     removeMod: (leonidaExe, id) => call('remove_mod', { leonidaExe, id }),
     lookAtMod: (leonidaExe, paths) => call('look_at_mod', { leonidaExe, paths }),
     importMod: (leonidaExe, digest) => call('import_mod', { leonidaExe, digest }),
@@ -343,6 +407,22 @@ export function createCommands(invoke: InvokeFn): Commands {
     playtimeSeconds: () => call('playtime_seconds'),
     resetPlaytime: () => call('reset_playtime'),
     switchMods: (leonidaExe, files, on) => call('switch_mods', { leonidaExe, files, on }),
+    modSources: () => call('mod_sources'),
+    addModSource: (address) => call('add_mod_source', { address }),
+    removeModSource: (url) => call('remove_mod_source', { url }),
+    modSourceOffers: (url, again) => call('mod_source_offers', { url, again }),
+    fetchSourceMod: (url, id) => call('fetch_source_mod', { url, id }),
+    forgetSourceMod: () => call('forget_source_mod'),
+    openSourceModPage: (url, id) => call('open_source_mod_page', { url, id }),
+    saveModOrder: (leonidaExe, names) => call('save_mod_order', { leonidaExe, names }),
+    backToGoodMods: (leonidaExe) => call('back_to_good_mods', { leonidaExe }),
+    modsFailureSeen: (leonidaExe) => call('mods_failure_seen', { leonidaExe }),
+    modSettings: (leonidaExe, files) => call('mod_settings', { leonidaExe, files }),
+    saveModSettings: (leonidaExe, files, { path, sha256 }, changes) =>
+      call('save_mod_settings', { leonidaExe, files, path, sha256, changes }),
+    undoModChange: (leonidaExe) => call('undo_mod_change', { leonidaExe }),
+    modVersionBack: (leonidaExe, id) => call('mod_version_back', { leonidaExe, id }),
+    clearModHistory: (leonidaExe) => call('clear_mod_history', { leonidaExe }),
     modProfile: (leonidaExe, action, active) => call('mod_profile', { leonidaExe, action, active }),
     findSaves: (dataDir, gameDir, extra) => call('find_saves', { dataDir, gameDir, extra }),
     currentSave: (dataDir) => call('current_save', { dataDir }),
@@ -362,8 +442,9 @@ export function createCommands(invoke: InvokeFn): Commands {
     sendReport: (said) => call('send_report', { said }),
     saveReport: (said) => call('save_report', { said }),
     myReports: (ask) => call('my_reports', { ask }),
+    reportsBlocked: () => call('reports_blocked'),
     myReportsSeen: () => call('my_reports_seen'),
-    writeBack: (number, answer, said) => call('write_back', { number, answer, said }),
+    writeBack: (number, answer, said, log) => call('write_back', { number, answer, said, log }),
     openLogs: () => call('open_logs'),
     openLink: (name) => call('open_link', { name }),
     createShortcuts: () => call('create_shortcuts'),

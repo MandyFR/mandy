@@ -909,7 +909,7 @@ pub(crate) fn unwind(context: CONTEXT) -> Vec<u64> {
     // SAFETY: writes the current thread's stack bounds.
     unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
     let mut frames = Vec::with_capacity(MAX_FRAMES);
-    unwind_into(context, low, high, &mut frames);
+    unwind_into(context, low, high, &mut frames, false);
     frames
 }
 
@@ -920,7 +920,7 @@ pub(crate) struct Aligned16(pub(crate) CONTEXT);
 /// `RtlVirtualUnwind2` (Windows 11; windows-sys does not have it): as
 /// `RtlVirtualUnwind`, but told where the stack ends it reads nothing beyond,
 /// and says so.
-type WithinLimits = unsafe extern "system" fn(
+pub(crate) type WithinLimits = unsafe extern "system" fn(
     handler_type: u32,
     image: u64,
     pc: u64,
@@ -962,7 +962,7 @@ pub(crate) fn before_walking() {
 }
 
 /// Whether we run under Wine (ntdll exports `wine_get_version`). Asked for once, as [`within_limits`].
-fn on_wine() -> bool {
+pub(crate) fn on_wine() -> bool {
     static IT: OnceLock<bool> = OnceLock::new();
     *IT.get_or_init(|| {
         let name: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
@@ -1061,9 +1061,21 @@ fn stays_within(image: u64, pc: u64, entry: IMAGE_RUNTIME_FUNCTION_ENTRY, contex
 
 /// [`unwind`] for any thread of the process, its stack being `low..high`;
 /// pushes no more than `MAX_FRAMES`, so it does not allocate when `frames`
-/// has that capacity (another thread may be suspended holding the heap).
-pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>) {
-    let (within, wine) = (within_limits(), on_wine());
+/// has that capacity (who has crashed may have the heap's lock). To find whose
+/// code an address is Windows takes a lock: not while another thread is stopped.
+///
+/// `hold`: each module stays in the process while it is read of, and the first
+/// place that is in none that stays is the last one told. For a thread that has
+/// gone on meanwhile: what it was in may be gone. (Not for one that has crashed:
+/// this takes locks too.) The title is a module as well. Our own pages of code
+/// are not: who is called from one is told, and nobody further out.
+pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>, hold: bool) {
+    unwind_by(within_limits(), context, low, high, frames, hold);
+}
+
+/// [`unwind_into`] by this unwinder; `None`: by the older one, which reads beyond the stack's end.
+pub(crate) fn unwind_by(within: Option<WithinLimits>, context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>, hold: bool) {
+    let wine = on_wine();
     let limits = (low as u64, high as u64);
     // `RtlVirtualUnwind` writes the context with 16-byte aligned stores, and
     // windows-sys declares `CONTEXT` without that alignment: a by-value copy on
@@ -1080,6 +1092,14 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
         if rsp < low || rsp_end > high {
             break;
         }
+        let _held = if hold {
+            // Of what nobody holds nothing is read. A module that is just leaving cannot be held any more, and Windows still finds its table of functions,
+            // which is gone the next moment. (That ended a test, and only at times.)
+            let Some(held) = Held::of(context.Rip) else { break };
+            Some(held)
+        } else {
+            None
+        };
         let mut image = 0;
         // SAFETY: looks up the function table entry covering `Rip`, if any.
         let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
@@ -1117,6 +1137,31 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
             break;
         }
         frames.push(context.Rip);
+    }
+}
+
+/// A module that is in the process for as long as this is.
+///
+/// To count it once more and once less Windows wants its list of modules for a
+/// moment. Who takes away the last count takes the module out, and waits for the
+/// loader's lock: that is us only if everybody else let go of it meanwhile.
+pub(crate) struct Held(HMODULE);
+
+impl Held {
+    /// The one `address` is in, if it is in any.
+    pub(crate) fn of(address: u64) -> Option<Held> {
+        let mut module: HMODULE = null_mut();
+        // SAFETY: looks up the module that has `address`, and counts it.
+        let found = unsafe { GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, address as *const u16, &mut module) };
+        // (Not `then_some`: one that was not counted must not be given back.)
+        (found != 0).then(|| Held(module))
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // SAFETY: counted by us, once.
+        unsafe { windows_sys::Win32::Foundation::FreeLibrary(self.0) };
     }
 }
 
@@ -1439,7 +1484,7 @@ mod report_tests {
         context.Rip = 0x1000;
         context.Rsp = rsp as u64;
         let mut frames = Vec::with_capacity(MAX_FRAMES);
-        unwind_into(context, low, high, &mut frames);
+        unwind_into(context, low, high, &mut frames, false);
         frames
     }
 
@@ -1452,6 +1497,59 @@ mod report_tests {
         assert_eq!(leaf_frames(base, base + 1, base + 16), [0x1000]);
         assert_eq!(leaf_frames(usize::MAX - 3, 0, usize::MAX), [0x1000]);
         assert_eq!(leaf_frames(base + 1, base, base + 9), [0x1000, 0x20]);
+    }
+
+    /// A module that is just leaving cannot be held, and Windows still finds its table of functions: what nobody holds is not read of.
+    #[test]
+    fn what_nobody_holds_ends_the_way() {
+        use windows_sys::Win32::System::Diagnostics::Debug::{IMAGE_RUNTIME_FUNCTION_ENTRY_0, RtlAddFunctionTable, RtlDeleteFunctionTable};
+        // One function in memory of no module. Its unwind data: 8 bytes on the stack, and behind them where it returns to.
+        #[repr(C, align(16))]
+        struct Code {
+            it: [u8; 16],
+            unwind: [u8; 8],
+            table: [IMAGE_RUNTIME_FUNCTION_ENTRY; 1],
+        }
+        let of = IMAGE_RUNTIME_FUNCTION_ENTRY_0 { UnwindInfoAddress: 16 };
+        let code = Code { it: [0xcc; 16], unwind: [1, 0, 1, 0, 0, 0x02, 0, 0], table: [IMAGE_RUNTIME_FUNCTION_ENTRY { BeginAddress: 0, EndAddress: 16, Anonymous: of }] };
+        let (at, stack) = (&raw const code as u64, [0x2000u64, 0x3000]);
+        let low = stack.as_ptr() as usize;
+        let frames = |hold| {
+            // SAFETY: zeroed is a valid context.
+            let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+            (context.Rip, context.Rsp) = (at + 8, low as u64);
+            let mut frames = Vec::with_capacity(MAX_FRAMES);
+            unwind_into(context, low, low + 16, &mut frames, hold);
+            frames
+        };
+        // SAFETY: the table stays where it is until it is taken back.
+        assert!(unsafe { RtlAddFunctionTable(code.table.as_ptr(), 1, at) });
+        let (followed, held, function) = (frames(false), frames(true), crate::stacks::Thread::function(at + 8));
+        // SAFETY: added above.
+        assert!(unsafe { RtlDeleteFunctionTable(code.table.as_ptr()) });
+        assert_eq!(followed, [at + 8, 0x3000], "the table is found, and says where it returns to");
+        assert_eq!((held, function), (vec![at + 8], at + 8));
+    }
+
+    /// What a stack is followed through stays in the process for as long.
+    #[test]
+    fn a_module_stays_while_it_is_held_and_no_longer() {
+        use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+        // (One that no other test loads.)
+        let name: Vec<u16> = "lz32.dll\0".encode_utf16().collect();
+        // SAFETY: a module of Windows' own.
+        let there = || !unsafe { GetModuleHandleW(name.as_ptr()) }.is_null();
+        assert!(!there());
+        // SAFETY: as above; given back below.
+        let module = unsafe { LoadLibraryExW(name.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        assert!(!module.is_null());
+        let held = Held::of(module as u64 + 0x1000).expect("it is in one");
+        // SAFETY: the one count of ours.
+        unsafe { windows_sys::Win32::Foundation::FreeLibrary(module) };
+        assert!(there(), "it stays while it is held");
+        drop(held);
+        assert!(!there(), "and no longer");
+        assert!(Held::of(0x1000).is_none());
     }
 
     /// A thread stopped just anywhere can have anything in its registers.
@@ -1490,7 +1588,7 @@ mod report_tests {
                     *register = 0x29;
                 }
                 frames.clear();
-                unwind_into(context, low, high, &mut frames);
+                unwind_into(context, low, high, &mut frames, false);
                 assert!(!frames.is_empty());
             }
         }

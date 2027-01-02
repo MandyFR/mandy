@@ -170,11 +170,68 @@ fn parse(text: &str) -> Values {
     values
 }
 
-pub fn read_optional(path: &Path) -> Result<String> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(text),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+/// A settings file's bytes, empty where there is none.
+pub fn read_bytes(path: &Path) -> Result<Vec<u8>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(error) => Err(error).with_context(|| format!("Reading {}", path.display())),
+    }
+}
+
+/// A settings file's text as the game reads it ([`decode`]), empty where there is none. For a reader: a byte that is
+/// not text is replaced, so [`save`] reads through [`Coding`] instead.
+pub fn read_optional(path: &Path) -> Result<String> {
+    Ok(decode(&read_bytes(path)?))
+}
+
+/// How a settings file is written down, for [`save`] to write it back the same way.
+#[derive(Clone, Copy)]
+enum Coding {
+    Utf8,
+    /// Not UTF-8: a Windows code page (ANSI; the file does not say which). One `char` for each byte, and back: ASCII
+    /// as it is, `0x80 + n` as the private-use `U+E080 + n`, never a blank that `trim` would take off a value.
+    Bytes,
+    /// UTF-16, in the byte order of its mark.
+    Utf16(fn(u16) -> [u8; 2]),
+}
+
+impl Coding {
+    /// `bytes` as a text that [`Coding::write`] turns into the same bytes, a byte order mark as `U+FEFF`. None where
+    /// there is none to trust: damaged UTF-16, or NUL characters (as in UTF-16 without a mark).
+    fn read(bytes: &[u8]) -> Option<(Self, String)> {
+        let utf16 = |word: fn([u8; 2]) -> u16| {
+            let units: Vec<u16> = bytes.chunks_exact(2).map(|c| word([c[0], c[1]])).collect();
+            bytes.chunks_exact(2).remainder().is_empty().then(|| String::from_utf16(&units).ok()).flatten()
+        };
+        let (coding, text) = match bytes {
+            [0xFF, 0xFE, ..] => (Self::Utf16(u16::to_le_bytes), utf16(u16::from_le_bytes)?),
+            [0xFE, 0xFF, ..] => (Self::Utf16(u16::to_be_bytes), utf16(u16::from_be_bytes)?),
+            _ => match std::str::from_utf8(bytes) {
+                Ok(text) => (Self::Utf8, text.to_owned()),
+                Err(_) => {
+                    let rest = without_bom(bytes);
+                    let mark = if rest.len() < bytes.len() { "\u{feff}" } else { "" };
+                    let high = |byte: u8| char::from_u32(0xE000 + u32::from(byte)).unwrap_or(char::REPLACEMENT_CHARACTER);
+                    let chars = rest.iter().map(|&byte| if byte.is_ascii() { char::from(byte) } else { high(byte) });
+                    (Self::Bytes, mark.chars().chain(chars).collect())
+                }
+            },
+        };
+        (!text.contains('\0')).then_some((coding, text))
+    }
+
+    fn write(self, text: &str) -> Vec<u8> {
+        match self {
+            Self::Utf8 => text.as_bytes().to_vec(),
+            Self::Utf16(bytes) => text.encode_utf16().flat_map(bytes).collect(),
+            Self::Bytes => {
+                let (mark, text) =
+                    text.strip_prefix('\u{feff}').map_or((&b""[..], text), |text| (&b"\xEF\xBB\xBF"[..], text));
+                // (Each char is ASCII or `U+E000 + byte`, so its low byte; what the launcher adds is ASCII.)
+                mark.iter().copied().chain(text.chars().map(|c| c as u8)).collect()
+            }
+        }
     }
 }
 
@@ -238,7 +295,9 @@ pub fn path(data_dir: &Path) -> std::path::PathBuf {
 }
 
 pub fn load(data_dir: &Path) -> Result<Values> {
-    Ok(parse(&read_optional(&path(data_dir))?))
+    let bytes = read_bytes(&path(data_dir))?;
+    // The text `save` rewrites, so that both make the same of a line.
+    Ok(parse(&Coding::read(&bytes).map_or_else(|| decode(&bytes), |(_, text)| text)))
 }
 
 fn comment_only(line: &str) -> Option<String> {
@@ -369,10 +428,18 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
 
 pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
     let path = path(data_dir);
-    let before = read_optional(&path)?;
+    let bytes = read_bytes(&path)?;
+    let Some((coding, before)) = Coding::read(&bytes) else {
+        ensure!(
+            changes.is_empty(),
+            "{} is damaged or in an unknown encoding, so the launcher leaves it as it is. Save it as UTF-8 in a text editor.",
+            path.display()
+        );
+        return Ok(parse(&decode(&bytes)));
+    };
     let after = rewrite(&before, changes)?;
     if before != after || !path.exists() {
-        atomic_write(&path, after.as_bytes())?;
+        atomic_write(&path, &coding.write(&after))?;
     }
     Ok(parse(&after))
 }
@@ -542,7 +609,7 @@ mod tests {
             assert!(native(key).is_some_and(|choices| choices.len() > 1), "{key}");
         }
         let defaults = |key: &str| all.iter().find(|def| def.key == key).map(|def| (def.default_detail, def.native_default)).unwrap();
-        assert_eq!(defaults("texture_sharpness"), (Some("soft"), Some("auto")), "by DLSS' model there");
+        assert_eq!(defaults("texture_sharpness"), (Some("full"), Some("auto")), "by DLSS' model there");
         assert_eq!(defaults("upscaler_sharpening"), (Some("off"), Some("0.2")));
         assert_eq!(defaults("upscaler_mode"), (Some("quality"), None), "the same with both");
     }
@@ -645,6 +712,62 @@ mod tests {
             assert_eq!(fs::read_to_string(menu_path(temp.path())).unwrap(), after);
         }
         assert!(save_menu(temp.path(), &Values::from([("vsync".into(), "2".into())])).is_err());
+    }
+
+    #[test]
+    fn a_file_that_is_not_utf8_is_read_and_written_back_as_it_was() {
+        let temp = tempfile::tempdir().unwrap();
+        let ini = path(temp.path());
+        fs::create_dir_all(ini.parent().unwrap()).unwrap();
+        let off = Values::from([("trainer".into(), "off".into())]);
+
+        // A code page's bytes (Windows-1252 and 1251 alike), with and without a UTF-8 mark.
+        let ansi: &[u8] = b"; r\xE9glage \x80 \xEF\xF0\xE8\x85\r\n[picture]\r\ntrainer = on ; gr\xE2ce\xA0\r\nmine = Andr\xE9\xA0\r\n";
+        let after: &[u8] = b"; r\xE9glage \x80 \xEF\xF0\xE8\x85\r\n[picture]\r\ntrainer = off ; gr\xE2ce\xA0\r\nmine = Andr\xE9\xA0\r\n";
+        // UTF-16, both byte orders.
+        let text = "\u{feff}; r\u{e9}glage \u{20ac} \u{43f} \u{1f3ae}\r\n[picture]\r\ntrainer = on\r\n";
+        let wide = |text: &str, bytes: fn(u16) -> [u8; 2]| text.encode_utf16().flat_map(bytes).collect::<Vec<u8>>();
+        let changed = text.replace("trainer = on", "trainer = off");
+        for (before, after) in [
+            (ansi.to_vec(), after.to_vec()),
+            ([b"\xEF\xBB\xBF".as_slice(), ansi].concat(), [b"\xEF\xBB\xBF".as_slice(), after].concat()),
+            (wide(text, u16::to_le_bytes), wide(&changed, u16::to_le_bytes)),
+            (wide(text, u16::to_be_bytes), wide(&changed, u16::to_be_bytes)),
+        ] {
+            fs::write(&ini, &before).unwrap();
+            assert_eq!(load(temp.path()).unwrap()["trainer"], "on");
+            assert_eq!(save(temp.path(), &off).unwrap()["trainer"], "off");
+            assert_eq!(fs::read(&ini).unwrap(), after);
+        }
+
+        // Half a UTF-16 character, a lone surrogate, NUL bytes: left alone, and said.
+        for damaged in [&b"\xFF\xFEt"[..], b"\xFF\xFE\x00\xD8", b"t\0a\0a\0"] {
+            fs::write(&ini, damaged).unwrap();
+            load(temp.path()).unwrap();
+            save(temp.path(), &Values::new()).unwrap();
+            assert!(save(temp.path(), &off).is_err());
+            assert_eq!(fs::read(&ini).unwrap(), damaged);
+        }
+    }
+
+    #[test]
+    fn a_code_page_byte_beside_a_value_is_not_a_blank() {
+        let temp = tempfile::tempdir().unwrap();
+        let ini = path(temp.path());
+        fs::create_dir_all(ini.parent().unwrap()).unwrap();
+        // 0x85 and 0xA0, which are blanks as `U+0085` and `U+00A0`: neither line says `default`.
+        for odd in [&b"default\x85"[..], b"default\xA0", b"\x85default", b"\xA0default"] {
+            let file = |trainer: &[u8]| {
+                [b"[picture]\r\nneural_rendering = on\r\nneural_rendering = ".as_slice(), odd, b"\r\ntrainer = ", trainer, b"\r\n"]
+                    .concat()
+            };
+            fs::write(&ini, file(b"on")).unwrap();
+            assert_eq!(load(temp.path()).unwrap()[NEURAL_RENDERING], "on");
+            assert_eq!(save(temp.path(), &Values::new()).unwrap()[NEURAL_RENDERING], "on");
+            assert_eq!(fs::read(&ini).unwrap(), file(b"on"));
+            save(temp.path(), &Values::from([("trainer".into(), "off".into())])).unwrap();
+            assert_eq!(fs::read(&ini).unwrap(), file(b"off"));
+        }
     }
 
     #[test]

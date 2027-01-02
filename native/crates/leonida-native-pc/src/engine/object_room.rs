@@ -17,11 +17,11 @@
 //! 1,000 can never be wanted: there is room for 700 vehicles, and 300 people have a place in the table such an entry comes with. A log with more in use
 //! than that says that entries are lost. What the engine keeps beside it grows with the number in use; its number is handed on in 16 bits.
 //!
-//! A fourth is only looked at, nothing about it is changed: 55,000 entries of 192 bytes, most of the engine's models. The engine ends itself with none left
-//! (+0x5248f91, and there as well with none left in one of two small pools of other models: `crowd_room.rs` looks at all there are). Another port tells of a
-//! player's game (16 GB of memory, a card with 8) that ended there after an hour and 24 minutes; no report of ours is known to. The log says how many are in
-//! use and the most there were, and the same of the table in which each model has a place. In 70 minutes in 25 places it was at most 45,044 here and 48,969
-//! of 60,000 there, and in 13 players' games of 2.2.7 at most 51,409 and 55,336: more places here would need as many more there. (origin: NOTICE.md)
+//! A fourth is only looked at here: 192 bytes an entry, most of the engine's models. The engine has 55,000 and ends itself with none left (+0x5248f91, and
+//! there as well with none left in one of two small pools of other models). A player's game of 2.2.7 ended so in a cutscene after three hours, and another
+//! port tells of one (16 GB of memory, a card with 8) after an hour and 24 minutes. `crowd_room.rs` in `apps/leonida/src` gives it 80,000, and the table in
+//! which each model has a place as many more. The log says how many are in use and the most there were, and the same of that table. In 70 minutes in 25
+//! places it was at most 45,044 here and 48,969 of 60,000 there, and in 13 other players' games of 2.2.7 at most 51,409 and 55,336. (origin: NOTICE.md)
 //!
 //! `LEONIDA_NATIVE_OBJECT_ROOM=0`: the engine's own numbers. (The third pool's own only with `LEONIDA_CROWD_ROOM=0` too, for `crowd_room.rs` says 1,100
 //! as well where it is asked.)

@@ -7,12 +7,12 @@
 //!
 //! That file can also stay and lose some of what it had. Then the names promise what is not there, and each such pipeline costs the driver 50 ms and more
 //! when a draw first wants it. The next step before play goes through all of them once more if the file is too short for its names, or if the game has met
-//! some ([`Watch`]): what is there loads in a millisecond or two, what is not is made from its first half. That is done once for each file ([`Mark`]).
+//! some ([`Watch`]): what is there loads in a millisecond or two, what is not is made from its first half. That is done once for each file ([`Mark`]). What a
+//! later run misses is written down by name ([`Watch::again`]), and the step before play makes those few alone. (Origin: NOTICE.md.)
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -26,6 +26,8 @@ const BEFORE: &[u8; 8] = b"HPCDONE1";
 /// So those only count if Windows' file has at least so many bytes for each. (111,000 took 12,800 each.)
 const LEAST: u64 = 4096;
 const EACH: usize = size_of::<Name>();
+/// What stands in front of the names: the tag, the card and the time.
+const BEGINS: usize = TAG.len() + HEAD + size_of::<u64>();
 
 /// See the module.
 pub(super) struct Finished {
@@ -85,7 +87,9 @@ const REPAIRS: &str = "LEONIDA_NATIVE_RENDER_REPAIR";
 /// So long the driver works on a pipeline from disk whose other half is gone. (Waiting for the lock of Windows' file is no work.)
 const SLOW: Duration = Duration::from_millis(50);
 /// With so many of them in one run it is no accident. (Players' logs had none to two, or eleven and more.)
-const MANY: u32 = 6;
+const MANY: usize = 6;
+/// A run that misses more than this of what was gone through before is on a PC where Windows keeps next to nothing: making them before each play is no help.
+const FEW: usize = 256;
 /// Of fewer names the length of the file says nothing yet: the last of it may still be in Windows' journal.
 const TELLING: u64 = 10_000;
 
@@ -99,6 +103,8 @@ pub(super) struct Mark {
     finished: PathBuf,
     stale: PathBuf,
     repaired: PathBuf,
+    /// The names of those a run missed after that.
+    missed: PathBuf,
     /// The card, its driver and the file it is about.
     says: Vec<u8>,
     nvidias: bool,
@@ -115,6 +121,7 @@ impl Mark {
             finished: file("finished"),
             stale: file("stale"),
             repaired: file("repaired"),
+            missed: file("missed"),
             says: [&b"HPCSTAL1"[..], card, &made.to_le_bytes()].concat(),
             nvidias: card.starts_with(&NVIDIA.to_le_bytes()),
         })
@@ -126,7 +133,29 @@ impl Mark {
 
     /// Whether the names are not to be believed: the game said so, or Windows' file says it. `was`: as it was when nothing was missing.
     pub(super) fn is_stale(&self, was: &Place) -> bool {
-        self.stands(&self.stale) || !self.stands(&self.repaired) && was.today().is_some_and(|now| self.lacks(was, &now))
+        self.stands(&self.stale) || !self.missed().is_empty() || !self.stands(&self.repaired) && was.today().is_some_and(|now| self.lacks(was, &now))
+    }
+
+    /// What a run missed though all was gone through before, for this card, driver and file.
+    fn missed(&self) -> Vec<Name> {
+        let have = std::fs::read(&self.missed).unwrap_or_default();
+        have.strip_prefix(&self.says[..]).map_or_else(Vec::new, |names| names.as_chunks::<EACH>().0.iter().map(|name| Name::from_le_bytes(*name)).collect())
+    }
+
+    fn misses(&self, names: &[Name]) -> std::io::Result<()> {
+        std::fs::write(&self.missed, [&self.says[..], &names.iter().flat_map(|name| name.to_le_bytes()).collect::<Vec<_>>()].concat())
+    }
+
+    /// Takes what was missed out of the names, and leaves the others.
+    fn forget(&self, missed: &[Name]) -> std::io::Result<()> {
+        // (First that it is done, as below.)
+        std::fs::remove_file(&self.missed)?;
+        let have = std::fs::read(&self.finished)?;
+        let (begins, names) = have.split_at_checked(BEGINS).ok_or(std::io::ErrorKind::InvalidData)?;
+        let left = names.as_chunks::<EACH>().0.iter().filter(|name| !missed.contains(&Name::from_le_bytes(**name))).flatten().copied();
+        let anew = self.finished.with_extension("new");
+        std::fs::write(&anew, begins.iter().copied().chain(left).collect::<Vec<u8>>())?;
+        std::fs::rename(&anew, &self.finished)
     }
 
     /// Whether the same file is shorter than it was, or too short for its names. (How much other makers' drivers put there nobody has measured.)
@@ -138,11 +167,22 @@ impl Mark {
         now.made == was.made && (now.bytes < was.bytes || self.nvidias && short())
     }
 
-    /// Takes the names back, before the process that compiles opens them. Whether that went well.
+    /// Takes the names back, before the process that compiles opens them: those a run missed, if that is all there is to it. Whether that went well.
     pub(super) fn settle(&self) -> bool {
+        let missed = self.missed();
+        if !missed.is_empty() && !self.stands(&self.stale) {
+            match self.forget(&missed) {
+                Ok(()) => {
+                    tracing::info!("PC renderer: {} pipelines whose finished half Windows lost again are made anew; the others are left as they are", missed.len());
+                    return true;
+                }
+                // (Then all of them are gone through, as below.)
+                Err(why) => tracing::warn!(%why, "PC renderer: the names of pipelines that were missed cannot be taken out of the others"),
+            }
+        }
         // (First that it is done: whatever fails behind this, no start does it again and again.)
         let done = std::fs::write(&self.repaired, &self.says).and_then(|()| {
-            [&self.stale, &self.finished].into_iter().try_for_each(|file| match std::fs::remove_file(file) {
+            [&self.stale, &self.missed, &self.finished].into_iter().try_for_each(|file| match std::fs::remove_file(file) {
                 Err(why) if why.kind() != std::io::ErrorKind::NotFound => Err(why),
                 _ => Ok(()),
             })
@@ -154,26 +194,55 @@ impl Mark {
 /// Counts, while the game runs, what was to be finished and was not.
 struct Watch {
     mark: Mark,
-    slow: AtomicU32,
+    /// Which they were.
+    slow: Mutex<Vec<Name>>,
 }
 
 impl Watch {
     fn new(mark: Mark) -> Watch {
-        Watch { mark, slow: AtomicU32::new(0) }
+        Watch { mark, slow: Mutex::default() }
     }
 
-    /// A draw waited for a pipeline from disk, and its thread was at work for so long.
-    fn loaded(&self, work: Duration) {
-        if work < SLOW || self.slow.fetch_add(1, Relaxed) + 1 != MANY {
+    /// A draw waited for pipeline `name` from disk, and its thread was at work for so long.
+    fn loaded(&self, name: Name, work: Duration) {
+        if work < SLOW {
+            return;
+        }
+        let mut slow = self.slow.lock().unwrap_or_else(PoisonError::into_inner);
+        if slow.len() > FEW || slow.contains(&name) {
+            return;
+        }
+        slow.push(name);
+        if slow.len() < MANY {
+            return;
+        }
+        if self.mark.stands(&self.mark.repaired) {
+            return self.again(&slow);
+        }
+        if slow.len() != MANY {
             return;
         }
         let what = format!("{MANY} pipelines that were finished took the driver {} ms and more: their finished half is gone", SLOW.as_millis());
-        if self.mark.stands(&self.mark.repaired) {
-            tracing::warn!("PC renderer: {what}, though all were gone through again before; that is not done twice");
-        } else if let Err(why) = std::fs::write(&self.mark.stale, &self.mark.says) {
+        if let Err(why) = std::fs::write(&self.mark.stale, &self.mark.says) {
             tracing::warn!(%why, "PC renderer: {what}, and the next start cannot be told");
         } else {
             tracing::warn!("PC renderer: {what}; the next start goes through all of them and makes what is missing ({REPAIRS}=0: it does not)");
+        }
+    }
+
+    /// Windows lost some again after all were gone through once: the next start makes those alone.
+    fn again(&self, slow: &[Name]) {
+        if slow.len() > FEW {
+            let _ = std::fs::remove_file(&self.mark.missed);
+            tracing::warn!("PC renderer: the finished half of more than {FEW} pipelines is gone again; they are not made before the next play, for Windows would not keep them");
+            return;
+        }
+        let done = self.mark.misses(slow);
+        if slow.len() == MANY {
+            match done {
+                Ok(()) => tracing::warn!("PC renderer: the finished half of some pipelines is gone again; the next start makes those this run missed ({REPAIRS}=0: it does not)"),
+                Err(why) => tracing::warn!(%why, "PC renderer: the finished half of some pipelines is gone again, and the next start cannot be told"),
+            }
         }
     }
 }
@@ -188,9 +257,9 @@ pub(super) fn watch(mark: Option<Mark>) {
 }
 
 /// See [`Watch::loaded`].
-pub(super) fn loaded(work: Duration) {
+pub(super) fn loaded(name: Name, work: Duration) {
     if let Some(watch) = WATCH.get() {
-        watch.loaded(work);
+        watch.loaded(name, work);
     }
 }
 
@@ -241,9 +310,11 @@ mod tests {
         Place { name: "5b2c".into(), made, bytes, ..Default::default() }
     }
 
-    fn drive(mark: Mark, draws: u32, work: Duration) {
+    fn drive(mark: Mark, draws: usize, work: Duration) {
         let watch = Watch::new(mark);
-        (0..draws).for_each(|_| watch.loaded(work));
+        (0..draws).for_each(|n| watch.loaded(n as Name, work));
+        // (The same one again is no other one.)
+        (0..draws).for_each(|_| watch.loaded(0, work));
     }
 
     #[test]
@@ -272,14 +343,46 @@ mod tests {
         assert!(!mark(2, &place).is_stale(&place) && !mark(1, &windows(6, 0)).is_stale(&place), "another driver or file is not meant");
         assert!(mark(1, &place).settle());
         assert!(!mark(1, &place).is_stale(&place) && !open().has(7));
-        // It did not help: that is said, and not done at every start.
+        // It lost some again: only those go, the others are not looked at a second time.
+        (0..60).for_each(|n| open().add(n));
         drive(mark(1, &place), 40, Duration::from_millis(100));
-        assert!(!mark(1, &place).is_stale(&place));
+        assert!(mark(1, &place).is_stale(&place) && !mark(2, &place).is_stale(&place) && open().has(8));
+        assert!(mark(1, &place).settle());
+        assert!((0..40).all(|n| !open().has(n)) && (40..60).all(|n| open().has(n)));
+        assert!(!mark(1, &place).is_stale(&place), "once for each run that missed some");
         // Another file, or another driver, may be gone through once, too.
         for (driver, place) in [(1, windows(6, 0)), (2, windows(6, 0))] {
             drive(mark(driver, &place), 40, Duration::from_millis(100));
             assert!(mark(driver, &place).is_stale(&place) && mark(driver, &place).settle());
         }
+        std::fs::remove_dir_all(at).unwrap();
+    }
+
+    /// A PC where Windows keeps next to nothing would have hundreds made before every play.
+    #[test]
+    fn too_many_lost_again_are_not_made_at_every_start() {
+        let at = emptied("finished-too-many");
+        let place = windows(5, 0);
+        let mark = || Mark::of(&at, &head(NVIDIA, 1), &place).unwrap();
+        std::fs::write(at.join("repaired-5b2c.bin"), &mark().says).unwrap();
+        let watch = Watch::new(mark());
+        (0..FEW as Name).for_each(|n| watch.loaded(n, SLOW));
+        assert!(mark().is_stale(&place) && mark().missed().len() == FEW);
+        watch.loaded(FEW as Name, SLOW);
+        assert!(!mark().is_stale(&place));
+        std::fs::remove_dir_all(at).unwrap();
+    }
+
+    /// What was missed is written down, and the file of the names is not as it is thought to be: then all are gone through.
+    #[test]
+    fn names_that_cannot_be_parted_are_all_taken_back() {
+        let at = emptied("finished-no-names");
+        let place = windows(5, 0);
+        let mark = Mark::of(&at, &head(NVIDIA, 1), &place).unwrap();
+        mark.misses(&[1, 2]).unwrap();
+        std::fs::write(at.join("finished-5b2c.bin"), [0; BEGINS - 1]).unwrap();
+        assert!(mark.is_stale(&place) && mark.settle());
+        assert!(!mark.is_stale(&place) && !at.join("finished-5b2c.bin").exists());
         std::fs::remove_dir_all(at).unwrap();
     }
 
@@ -291,8 +394,10 @@ mod tests {
         drive(Mark::of(&at, &head, &place(7)).unwrap(), MANY, SLOW);
         let before = Mark::of(&at, &head[8..32], &place(7)).unwrap();
         assert!(before.is_stale(&place(7)) && before.settle());
-        drive(Mark::of(&at, &head, &place(8)).unwrap(), MANY, SLOW);
+        drive(Mark::of(&at, &head, &place(8)).unwrap(), MANY - 1, SLOW);
         assert!(!Mark::of(&at, &head, &place(8)).unwrap().is_stale(&place(8)));
+        drive(Mark::of(&at, &head, &place(8)).unwrap(), MANY, SLOW);
+        assert_eq!(Mark::of(&at, &head, &place(9)).unwrap().missed().len(), MANY);
         std::fs::remove_dir_all(at).unwrap();
     }
 

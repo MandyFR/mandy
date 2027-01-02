@@ -16,6 +16,7 @@ use leonida_native_shader::emit::{self, HostShader, packed};
 use leonida_native_shader::{Container, FourCC, HwStage, NativeProgram, RootType};
 
 pub mod bindings;
+pub mod count;
 mod ours;
 
 const TAG: &[u8; 8] = b"LNPACK02";
@@ -150,12 +151,12 @@ pub const WOVEN: u8 = 5;
 /// code alone, as a plain one; the renderer takes it for pipelines whose test of the depth allows it (`render/by_depth.rs`).
 pub const BY_DEPTH: u8 = 6;
 
-/// The pixel programs RX 7000 cards were seen to stop in for good, in players' reports. All leave pixels out for the change between two levels of
-/// detail. (Origin: native/NOTICE.md.)
+/// The pixel programs RX 7000 cards were seen to stop in for good, in players' reports. Seven leave pixels out for the change between two levels of
+/// detail. (Origin: native/NOTICE.md.) The other two, 74d01663 and edd1598d, an RX 7900 XT was lost in with those seven in place.
 #[rustfmt::skip]
-const STOPPED: [u64; 7] = [
-    0x271a_87c5_4ac6_48a5, 0x6590_393e_d93f_f071, 0xa565_0efa_ef27_41c6, 0xb564_0b10_7548_3a54,
-    0xd42a_2d8a_9d2c_954a, 0xee78_da68_6236_4ddd, 0xf581_07b1_01e6_80fb,
+const STOPPED: [u64; 9] = [
+    0x271a_87c5_4ac6_48a5, 0x6590_393e_d93f_f071, 0x74d0_1663_4e50_b80e, 0xa565_0efa_ef27_41c6, 0xb564_0b10_7548_3a54,
+    0xd42a_2d8a_9d2c_954a, 0xedd1_598d_58e3_3e4f, 0xee78_da68_6236_4ddd, 0xf581_07b1_01e6_80fb,
 ];
 
 /// The mesh programs that gain by it on NVIDIA's cards, and how many lanes a thread takes (`emit::with_mesh_lanes`). Such a card runs a group 32
@@ -200,7 +201,8 @@ fn lanes_are_wanted() -> bool {
 
 /// The 32 forms of the pass that gathers the light of lamps. Some older drivers of NVIDIA's refuse all of them on RTX 30 and 40 cards, at every start
 /// (0x8007000E after a fifth of a second; Windows' word for it is memory, of which there is enough). The same drivers take them from an earlier port's classic
-/// way, whose converter does not run that clean-up.
+/// way, whose converter does not run that clean-up. So every pack has them in a plain form too, for every card's programs are cleaned up, whole or in part
+/// (`emit::set_lean`, `emit::set_lean_parts`). No Radeon and no Arc was seen to refuse one.
 const REFUSED: [u64; 32] = [
     0x0679_6b9a_23b4_a7b1, 0x0d6e_8ac9_3cce_a91b, 0x13f1_8b27_1bfd_aca6, 0x1ac5_f634_86c4_698b,
     0x20ab_5ea4_4cad_8dca, 0x2d1a_812e_23c2_b70f, 0x2dc1_a067_9103_6e46, 0x4a88_a973_2b2f_30c4,
@@ -212,10 +214,10 @@ const REFUSED: [u64; 32] = [
     0xdafa_edf3_b3cf_3c09, 0xe510_f34f_4e2a_badb, 0xe71c_92f2_a86c_8760, 0xfb25_1bdc_3c45_0bd3,
 ];
 
-/// The programs `card`'s pack has in a plain form too: [`REFUSED`] where they are cleaned up, whole or in part (`emit::set_lean`, `emit::set_lean_parts`).
-/// No Radeon was seen to refuse one; none has had them cleaned up before. (A Mac has them cleaned up, and no plain ones: Metal took all it was asked for.)
+/// The programs `card`'s pack has in a plain form too: [`REFUSED`], for all are cleaned up, whole or in part (`emit::set_lean`, `emit::set_lean_parts`), and somebody's driver may not
+/// take that. A Mac has none: Metal took all it was asked for.
 fn refused_on(card: Card) -> &'static [u64] {
-    if card.nvidia || is_a_radeon(card) { &REFUSED } else { &[] }
+    if card.mac { &[] } else { &REFUSED }
 }
 
 /// Whether AMD's compiler reads `card`'s programs, which are cleaned up in part for it.
@@ -310,10 +312,10 @@ pub fn set_card(card: Card) {
     emit::set_host_mac(card.mac);
     // (Compared with a ready pack's on this kind of card alone.)
     emit::set_lean(card.nvidia);
-    // (AMD's have the parts of it that hold for waves of 64 lanes and leave alone what `set_radeon` asks for.)
-    emit::set_lean_parts(if is_a_radeon(card) { emit::lean_part::RADEON } else { 0 });
+    // (Every other card has the parts of it that hold for a wave of any width and leave alone what `set_radeon` and `set_intel` ask for. A Mac's Metal makes its own of a program, and is
+    // handed all that ours computes for nothing: it has the whole of it.)
+    emit::set_lean_parts(if card.nvidia || card.mac { 0 } else { emit::lean_part::USUAL });
     emit::set_less_scratch(is_a_radeon(card));
-    // (A Mac's Metal makes its own of a program, and is handed all that ours computes for nothing.)
     emit::set_tidy(card.mac);
     // (Without them such a card refuses a program that has one, whatever else that does.)
     emit::set_host_ray_queries(card.rays);
@@ -326,11 +328,15 @@ fn native(container: &[u8]) -> Result<NativeProgram, String> {
     all.into_iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms)).ok_or_else(|| "no program of a stage the renderer has".to_owned())
 }
 
-/// Runs a step of the converter; a panic in it is that program's fault alone.
-fn guarded<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+/// Runs a step of the converter for the program of `container`; a panic in it is that program's fault alone. It is said here, with the program's name: not
+/// everybody hands the error on (there is another way for some, and a question may be answered with the more careful of two answers).
+fn guarded<T>(container: &[u8], f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|e| {
         let said = e.downcast_ref::<String>().map(String::as_str).or_else(|| e.downcast_ref::<&str>().copied());
-        Err(format!("the converter gave up: {}", said.unwrap_or("no reason")))
+        let why = format!("the converter gave up: {}", said.unwrap_or("no reason"));
+        // (`eprintln!` would panic itself where nobody reads it any more, and end the whole making.)
+        let _ = writeln!(std::io::stderr(), "program {:016x}: {why}", hash(container));
+        Err(why)
     })
 }
 
@@ -473,6 +479,9 @@ const FOG_TILES: [u64; 15] = [
 const FOG_RAMPS: [u64; 2] = [0xce30_cb33_0ef3_4306, 0x919b_afe0_17d5_9512];
 /// What sorts the tiles of the screen into the lists of their kinds: ours asks for its threads without a counter since number 8.
 const SCREEN_TILES: u64 = 0xb8f3_f797_9d6b_bc50;
+/// What the tiles of the sun's ray traced shadows cost, balanced by the light there: it goes round its twelve slices and no further since number 8
+/// (`by_hash/code.rs`).
+const TILE_BALANCE: u64 = 0x7b2c_3c1d_b229_8f44;
 
 /// The programs the converter makes otherwise with each number of the pack, the oldest first (`PACK_IS` of `apps/game/src/play.rs`, where each number says
 /// why). A pack of an earlier number has all others as they are now, and the next one takes them from it ([`Before`]): so a number may stand here only if
@@ -493,7 +502,7 @@ const CHANGED: &[(u32, fn(u64) -> bool)] = &[
     // (And ours that says which pixels get a ray of the reflections: ours are put into every new pack as this version has them.)
     // (And on NVIDIA's cards the pixel programs that ask a quad for a texture's level: told from the program, [`read_at_the_quads_level_now`].)
     (7, |h| h == CONCRETE || h == LAMPS || FOG_TILES.contains(&h) || GATHERED.contains(&h) || emit::loads_moved(h)),
-    (8, |h| FOG_RAMPS.contains(&h) || h == SCREEN_TILES),
+    (8, |h| FOG_RAMPS.contains(&h) || h == SCREEN_TILES || h == TILE_BALANCE || emit::folds_groups(h)),
 ];
 
 /// Whether what changed since number `since` is known: every number behind it is in [`CHANGED`], and it is none of a later version.
@@ -506,28 +515,31 @@ fn anew(hash: u64, since: u32) -> bool {
     CHANGED.iter().any(|(number, of)| *number > since && of(hash))
 }
 
-/// Whether every program is made otherwise on `card` than for its pack of number `since`, where the packs of other cards stay as they are.
+/// Whether every program is made otherwise on `card` than for its pack of number `since`.
 ///
-/// A Radeon's are all made anew behind a pack before number 5: 691 of its 2,682 compute programs are others, `emit::joins_apart`, and of every stage
+/// On every card all are since number 8: what a program did twice it does once (`README.md`, "What is done once"), and which programs that changes their
+/// code does not tell beforehand.
+///
+/// A Radeon's were all made anew before that behind a pack before number 5: 691 of its 2,682 compute programs are others, `emit::joins_apart`, and of every stage
 /// those that ask for a buffer's size, `emit::heap_indices_apart`. And again behind one before number 7: nearly all of theirs are cleaned up in part
 /// (`emit::set_lean_parts`), which their code does not tell beforehand. What else is other for them alone since then goes along with that.
 ///
 /// With number 6 the 64 that trace keep a ray without a place, a way or sound ends from Intel's cards (`emit::ray_sound`). Nothing has to be said of those:
 /// all are ours there, and ours are put into every new pack as this version has them ([`Before::has`]). So they are on every other card (but for the 23 that
 /// are translated on NVIDIA's), and come out the same, byte for byte.
-///
-/// A Mac's are, too, behind one before number 7: all of theirs are cleaned up whole since then (`emit::set_tidy`).
-fn anew_on(card: Card, since: u32) -> bool {
-    (is_a_radeon(card) || card.mac) && since < 7
+fn anew_on(_: Card, since: u32) -> bool {
+    since < 8
 }
 
 /// [`anew`] of the programs that are another on some cards alone, on the card that [`set_card`] said. With number 6 one that counts rays adds for a whole
 /// wave on Intel's cards, and 22 ask for waves of 64 lanes on those of the kind `amd-64-later`; with number 7 on NVIDIA's cards 318 that rays call end their
 /// places in the heap of views (these stand in a table; all others that do are told by [`names_views`]), and 25 behind the reflections keep the console's
-/// rule for endless light; and 337 ask for no barycentrics on a card that has none. (Asked behind every pack: [`Before::has`].)
+/// rule for endless light; and 337 ask for no barycentrics on a card that has none. With number 8 the one that cuts out the
+/// projected decals says on RX 6000 cards of every one of its places that it differs between the lanes. (Asked behind every pack: [`Before::has`].)
 fn anew_on_this_card(hash: u64, since: u32) -> bool {
     since < 6 && (emit::joins_additions(hash) || emit::whole_waves(hash))
         || since < 7 && (emit::lean() && (emit::called_by_hits(hash) || emit::leaves_endless_light_out(hash)) || emit::made_without_barycentrics(hash))
+        || since < 8 && emit::says_its_places_apart(hash)
 }
 
 /// Why who has a pack of an earlier number gets a program as it is made now ([`is_made_anew`]).
@@ -639,14 +651,14 @@ fn put_own(
 }
 
 fn form(hash: u64, container: &[u8], raw: bool, behind_mesh: bool) -> Vec<Result<Made, Missing>> {
-    let native = match guarded(|| native(container)) {
+    let native = match guarded(container, || native(container)) {
         Ok(native) => native,
         Err(why) => return vec![Err(Missing { hash, stage: None, why })],
     };
     let translated = |quad: bool, rooted: bool| {
         let made = || if quad { emit::translate_quad_masked(container) } else { emit::translate(container) };
         let bound = || by_program(hash, || emit::with_unknown_rows(unknown_rows(native.stage == HwStage::Ms, behind_mesh), || bound(rooted, made)));
-        guarded(|| if raw && emit::has_raw_rays(hash) { emit::with_raw_rays(bound) } else { bound() }.map_err(|e| e.to_string()))
+        guarded(container, || if raw && emit::has_raw_rays(hash) { emit::with_raw_rays(bound) } else { bound() }.map_err(|e| e.to_string()))
     };
     let whole = |stage| -> Result<Made, Missing> {
         let made = || -> Result<Made, String> {
@@ -689,9 +701,9 @@ fn form(hash: u64, container: &[u8], raw: bool, behind_mesh: bool) -> Vec<Result
 /// The plain form of program `hash`, whose usual form is `usual`: only where the renderer can bind the same for it.
 fn plain(hash: u64, container: &[u8], usual: &Made) -> Result<Made, Missing> {
     let made = || {
-        let native = guarded(|| native(container))?;
+        let native = guarded(container, || native(container))?;
         let translate = || by_program(hash, || emit::translate(container));
-        let host = guarded(|| emit::without_lean(|| bound(true, translate)).map_err(|e| e.to_string()))?;
+        let host = guarded(container, || emit::without_lean(|| bound(true, translate)).map_err(|e| e.to_string()))?;
         if bindings::written(&host, &native, &[])? != usual.bindings {
             return Err("its plain form binds something else".to_owned());
         }
@@ -704,10 +716,10 @@ fn plain(hash: u64, container: &[u8], usual: &Made) -> Result<Made, Missing> {
 /// aside), or cannot be made so.
 fn by_depth(hash: u64, container: &[u8], usual: &[&Made]) -> Vec<Result<Made, Missing>> {
     let made = |usual: &Made| -> Result<Option<Made>, String> {
-        let native = guarded(|| native(container))?;
+        let native = guarded(container, || native(container))?;
         let quad = usual.stage == Stage::Quad;
         let translate = || by_program(hash, || bound(true, || if quad { emit::translate_quad_masked(container) } else { emit::translate(container) }));
-        let Some(host) = guarded(|| Ok(emit::with_kills_by_depth(translate)))? else { return Ok(None) };
+        let Some(host) = guarded(container, || Ok(emit::with_kills_by_depth(translate)))? else { return Ok(None) };
         let host = host.map_err(|e| e.to_string())?;
         if bindings::written(&host, &native, &[])? != usual.bindings {
             return Err("its form by the depth binds something else".to_owned());
@@ -729,24 +741,24 @@ fn by_depth(hash: u64, container: &[u8], usual: &[&Made]) -> Vec<Result<Made, Mi
 /// The packed forms of the mesh or pixel program of `container`; none where it is no such program, or one of ours runs in its place. A mesh program
 /// that hands on too much in its usual form may have one that does not; where even that one does, there is none.
 pub fn packed_program(hash: u64, container: &[u8]) -> Vec<Result<Made, Missing>> {
-    let Ok(native) = guarded(|| native(container)) else { return Vec::new() };
+    let Ok(native) = guarded(container, || native(container)) else { return Vec::new() };
     let stages: &[Stage] = match native.stage {
         HwStage::Ms => &[Stage::Mesh],
         HwStage::Ps => &[Stage::Pixel, Stage::Quad],
         _ => return Vec::new(),
     };
-    if ours::has(hash) || !guarded(|| packed::has(container).map_err(|e| e.to_string())).unwrap_or(false) {
+    if ours::has(hash) || !guarded(container, || packed::has(container).map_err(|e| e.to_string())).unwrap_or(false) {
         return Vec::new();
     }
     let one = |&stage: &Stage| {
         let made = || -> Result<Made, String> {
-            if stage == Stage::Mesh && guarded(|| packed::with(|| handed::too_much(container)).map_err(|e| e.to_string()))? {
+            if stage == Stage::Mesh && guarded(container, || packed::with(|| handed::too_much(container)).map_err(|e| e.to_string()))? {
                 return Err("it hands on too much in its packed form too".to_owned());
             }
             let translate = || if stage == Stage::Quad { emit::translate_quad_masked(container) } else { emit::translate(container) };
             let bound = || by_program(hash, || emit::with_unknown_rows(unknown_rows(stage == Stage::Mesh, true), || bound(true, translate)));
             let lanes = if lanes_are_wanted() { lanes(hash) } else { 1 };
-            let host = guarded(|| packed::with(|| emit::with_mesh_lanes(lanes, bound)).map_err(|e| e.to_string()))?;
+            let host = guarded(container, || packed::with(|| emit::with_mesh_lanes(lanes, bound)).map_err(|e| e.to_string()))?;
             Ok(Made { hash, stage, bindings: bindings::written(&host, &native, &[])?, code: host.dxil, ours: false, form: PACKED })
         };
         made().map_err(|why| Missing { hash, stage: Some(stage), why: format!("its packed form: {why}") })
@@ -758,11 +770,11 @@ pub fn packed_program(hash: u64, container: &[u8]) -> Vec<Result<Made, Missing>>
 /// runs in its joined ones.
 fn woven_program(hash: u64, container: &[u8]) -> Result<Made, Missing> {
     let made = || {
-        let native = guarded(|| native(container))?;
+        let native = guarded(container, || native(container))?;
         if native.stage != HwStage::Ms || ours::has(hash) || too_much(container)? {
             return Err("it runs in another form".to_owned());
         }
-        let form = |lanes| guarded(|| emit::with_mesh_lanes(lanes, || by_program(hash, || emit::with_unknown_rows(unknown_rows(true, false), || bound(true, || emit::translate(container))))).map_err(|e| e.to_string()));
+        let form = |lanes| guarded(container, || emit::with_mesh_lanes(lanes, || by_program(hash, || emit::with_unknown_rows(unknown_rows(true, false), || bound(true, || emit::translate(container))))).map_err(|e| e.to_string()));
         let host = form(lanes(hash))?;
         if form(1)?.dxil == host.dxil {
             return Err("it cannot be made so".to_owned());
@@ -773,7 +785,7 @@ fn woven_program(hash: u64, container: &[u8]) -> Result<Made, Missing> {
 }
 
 fn too_much(container: &[u8]) -> Result<bool, String> {
-    guarded(|| handed::too_much(container).map_err(|e| e.to_string()))
+    guarded(container, || handed::too_much(container).map_err(|e| e.to_string()))
 }
 
 /// The key of the `n`th joined form of mesh program `hash` that a pack made here has, as `render/joined.rs` looks for it.
@@ -805,10 +817,10 @@ impl Half<'_> {
         let made = || -> Result<Made, String> {
             let container = self.of.container;
             let usual = self.of.binds.iter().find(|b| b.0 == self.stage).ok_or("its usual form is missing")?;
-            let native = guarded(|| native(container))?;
+            let native = guarded(container, || native(container))?;
             let translate = || if self.stage == Stage::Quad { emit::translate_quad_masked(container) } else { emit::translate(container) };
             let bound = || emit::with_unknown_rows(unknown_rows(self.stage == Stage::Mesh, true), || bound(true, translate));
-            let host = handed::with(self.reads.to_vec(), || guarded(|| bound().map_err(|e| e.to_string())))?;
+            let host = handed::with(self.reads.to_vec(), || guarded(container, || bound().map_err(|e| e.to_string())))?;
             if bindings::written(&host, &native, &[])? != usual.1 {
                 return Err("it binds something else than the usual form".to_owned());
             }
@@ -831,7 +843,7 @@ fn pairs<'a>(large: &'a BTreeMap<u64, Whole<'a>>, pixels: &'a BTreeMap<u64, Whol
     for (&hash, of) in large {
         let mut forms = BTreeMap::new();
         for pixel in by_values.get(&of.declares[..]).into_iter().flatten() {
-            match guarded(|| handed::columns(of.container, &pixels[pixel].reads).map_err(|e| e.to_string())) {
+            match guarded(of.container, || handed::columns(of.container, &pixels[pixel].reads).map_err(|e| e.to_string())) {
                 Ok(columns) => {
                     forms.entry(columns).or_insert(&pixels[pixel].reads[..]);
                     behind.insert(*pixel);
@@ -860,8 +872,8 @@ fn behind_meshes_that(containers: &[(u64, &[u8])], threads: usize, wanted: &(dyn
     let (handed_on, takes) = (Mutex::new(BTreeSet::new()), Mutex::new(Vec::new()));
     let look = |n: usize| {
         let (hash, container) = containers[n];
-        let values = |outputs| guarded(|| handed::declared(container, outputs).map_err(|e| e.to_string())).ok();
-        match guarded(|| native(container)).map(|native| native.stage) {
+        let values = |outputs| guarded(container, || handed::declared(container, outputs).map_err(|e| e.to_string())).ok();
+        match guarded(container, || native(container)).map(|native| native.stage) {
             Ok(HwStage::Ms) if wanted(container) => handed_on.lock().unwrap_or_else(|e| e.into_inner()).extend(values(true)),
             Ok(HwStage::Ps) => takes.lock().unwrap_or_else(|e| e.into_inner()).push((hash, values(false))),
             _ => {}
@@ -879,7 +891,7 @@ fn asked_once_now(containers: &[(u64, &[u8])], threads: usize) -> std::io::Resul
     if emit::helper_at_entry() {
         let look = |n: usize| {
             let (hash, container) = containers[n];
-            if guarded(|| Ok::<_, String>(emit::asks_once_now(container))).unwrap_or(true) {
+            if guarded(container, || Ok::<_, String>(emit::asks_once_now(container))).unwrap_or(true) {
                 found.lock().unwrap_or_else(|e| e.into_inner()).insert(hash);
             }
         };
@@ -895,7 +907,7 @@ fn counted_typed_now(containers: &[(u64, &[u8])], threads: usize) -> std::io::Re
     if emit::typed_counts::on() {
         let look = |n: usize| {
             let (hash, container) = containers[n];
-            if guarded(|| Ok::<_, String>(emit::typed_counts::may_change(container))).unwrap_or(true) {
+            if guarded(container, || Ok::<_, String>(emit::typed_counts::may_change(container))).unwrap_or(true) {
                 found.lock().unwrap_or_else(|e| e.into_inner()).insert(hash);
             }
         };
@@ -911,7 +923,7 @@ fn names_views(containers: &[(u64, &[u8])], threads: usize) -> std::io::Result<H
     let found = Mutex::new(HashSet::new());
     let look = |n: usize| {
         let (hash, container) = containers[n];
-        if guarded(|| native(container)).is_ok_and(|native| native.layout.iter().any(|p| p.root == RootType::ResourceHeap)) {
+        if guarded(container, || native(container)).is_ok_and(|native| native.layout.iter().any(|p| p.root == RootType::ResourceHeap)) {
             found.lock().unwrap_or_else(|e| e.into_inner()).insert(hash);
         }
     };
@@ -927,7 +939,7 @@ fn read_at_the_quads_level_now(containers: &[(u64, &[u8])], threads: usize) -> s
     if emit::layer_gradients() {
         let look = |n: usize| {
             let (hash, container) = containers[n];
-            if guarded(|| Ok::<_, String>(emit::layer_gradients_may_change(container))).unwrap_or(true) {
+            if guarded(container, || Ok::<_, String>(emit::layer_gradients_may_change(container))).unwrap_or(true) {
                 found.lock().unwrap_or_else(|e| e.into_inner()).insert(hash);
             }
         };
@@ -942,7 +954,7 @@ fn meshes(containers: &[(u64, &[u8])], threads: usize) -> std::io::Result<HashSe
     let found = Mutex::new(HashSet::new());
     let look = |n: usize| {
         let (hash, container) = containers[n];
-        if guarded(|| native(container)).is_ok_and(|native| native.stage == HwStage::Ms) {
+        if guarded(container, || native(container)).is_ok_and(|native| native.stage == HwStage::Ms) {
             found.lock().unwrap_or_else(|e| e.into_inner()).insert(hash);
         }
     };
@@ -1318,8 +1330,7 @@ pub fn make<C: AsRef<[u8]> + Sync>(
         }
     }
     let before = before.as_ref().map(|before| (before, &anew_here));
-    let refused = refused_on(card);
-    make_of(containers, card, before, refused, work, out, threads, check, tell, &|hash, container| program(hash, container, behind.contains(&hash)))
+    make_of(containers, card, before, refused_on(card), work, out, threads, check, tell, &|hash, container| program(hash, container, behind.contains(&hash)))
 }
 
 /// [`make`] of programs that did not come with the game's own: what a pixel program of these stands behind cannot be told from them alone (a mod
@@ -1333,9 +1344,8 @@ pub fn make_others<C: AsRef<[u8]> + Sync>(
     check: Check<'_>,
     tell: Tell<'_>,
 ) -> Result<Went, String> {
-    let refused = refused_on(card);
-    let pixel = |container: &[u8]| guarded(|| native(container)).is_ok_and(|native| native.stage == HwStage::Ps);
-    make_of(containers, card, None, refused, work, out, threads, check, tell, &|hash, container| {
+    let pixel = |container: &[u8]| guarded(container, || native(container)).is_ok_and(|native| native.stage == HwStage::Ps);
+    make_of(containers, card, None, &REFUSED, work, out, threads, check, tell, &|hash, container| {
         program(hash, container, card.nvidia && pixel(container))
     })
 }
@@ -1379,9 +1389,9 @@ pub fn make_packed<C: AsRef<[u8]> + Sync>(
         return Err(format!("no packed forms for {card}: they are for NVIDIA's cards"));
     }
     let all: Vec<(u64, &[u8])> = containers.iter().map(|c| (c.0, c.1.as_ref())).collect();
-    let has = |container: &[u8]| guarded(|| packed::has(container).map_err(|e| e.to_string())).unwrap_or(false);
+    let has = |container: &[u8]| guarded(container, || packed::has(container).map_err(|e| e.to_string())).unwrap_or(false);
     let behind = behind_meshes_that(&all, threads, &has).map_err(|e| format!("{}: {e}", out.display()))?;
-    let is_mesh = |container: &[u8]| guarded(|| native(container)).is_ok_and(|native| native.stage == HwStage::Ms);
+    let is_mesh = |container: &[u8]| guarded(container, || native(container)).is_ok_and(|native| native.stage == HwStage::Ms);
     let look = |hash: u64, container: &[u8]| behind.contains(&hash) || is_mesh(container);
     make_of(containers, card, None, &[], work, out, threads, check, tell, &|hash, container| {
         if look(hash, container) { packed_program(hash, container) } else { Vec::new() }
@@ -1472,7 +1482,7 @@ fn make_of<C: AsRef<[u8]> + Sync>(
         };
         let large = first.is_some_and(|m| m.stage == Stage::Mesh) && too_much(container).unwrap_or(false);
         let whole = (large || pixel.is_some()).then(|| {
-            let declares = guarded(|| handed::declared(container, large).map_err(|e| e.to_string()))?;
+            let declares = guarded(container, || handed::declared(container, large).map_err(|e| e.to_string()))?;
             let reads = pixel.map_or(Ok(Vec::new()), |m| handed::read(&m.code).map_err(|e| e.to_string()))?;
             Ok::<_, String>(Whole { container, binds: good().map(|m| (m.stage, m.bindings.clone())).collect(), declares, reads })
         });
@@ -1517,16 +1527,15 @@ fn make_of<C: AsRef<[u8]> + Sync>(
 mod tests {
     use super::*;
 
-    /// A whole pack of number 6 is there: a Radeon's programs are made again, and a Mac's, and nobody else's. (`6697dff15287e544` and `39f0e9aeb156a61c`
-    /// are among those that differ most.)
+    /// A whole pack of number 7 is there: on every card its programs are made again. Of one of number 8 they are taken.
     #[test]
-    fn behind_a_pack_of_number_6_a_radeon_and_a_mac_make_all_anew_and_the_others_none() {
+    fn behind_a_pack_of_number_7_every_card_makes_all_anew() {
         let hashes = [1, 0x6697_dff1_5287_e544, 0x39f0_e9ae_b156_a61c];
         let radeons = [AMDS, Card { rdna2: true, ..AMDS }, Card { rdna3: true, ..AMDS }];
         let mac = Card { lanes: 32, mac: true, ..AMDS };
         let others = [CARD, Card { nvidia: false, intel: true, ..CARD }, Card { nvidia: false, lanes: 16, ..CARD }, mac];
         for card in radeons.into_iter().chain(others) {
-            let at = Folder::new(&format!("number-6-{card}"));
+            let at = Folder::new(&format!("number-7-{card}"));
             let (work, old) = (at.0.join("work"), at.0.join("old.pack"));
             std::fs::create_dir_all(&work).unwrap();
             let mut pack = Pack::open(&work, card).unwrap();
@@ -1537,10 +1546,10 @@ mod tests {
                 let before = Before::open(&old, since).unwrap();
                 hashes.map(|hash| before.taken(card, &HashSet::new(), hash).is_some())
             };
-            assert_eq!((taken(6), taken(7)), ([!card.amd; 3], [true; 3]), "{card}");
-            assert_eq!(refused_on(card).is_empty(), !card.nvidia && (!card.amd || card.mac), "{card}: a plain form is of what is cleaned up");
+            assert_eq!([6, 7, 8].map(taken), [[false; 3], [false; 3], [true; 3]], "{card}");
+            assert_eq!(refused_on(card).is_empty(), card.mac, "{card}: a plain form is of what is cleaned up");
             // What the program itself tells is made again for whoever it is.
-            assert!(Before::open(&old, 6).unwrap().taken(card, &HashSet::from([1]), 1).is_none());
+            assert!(Before::open(&old, 8).unwrap().taken(card, &HashSet::from([1]), 1).is_none());
         }
     }
 
@@ -1585,6 +1594,8 @@ mod tests {
     #[test]
     fn a_program_that_stops_a_card_is_listed_once_and_none_of_ours() {
         assert!(STOPPED.is_sorted_by(|a, b| a < b) && !STOPPED.iter().any(|&hash| ours::has(hash)));
+        // (The two an RX 7900 XT was lost in with the seven in place.)
+        assert!([0x74d0_1663_4e50_b80e, 0xedd1_598d_58e3_3e4f].iter().all(|hash| STOPPED.contains(hash)) && STOPPED.len() == 9);
     }
 
     #[test]
@@ -1621,6 +1632,39 @@ mod tests {
 
     fn one(hash: u64, stage: Stage, code: &[u8]) -> Made {
         Made { hash, stage, bindings: vec![7; 5], code: code.to_vec(), ours: false, form: USUAL }
+    }
+
+    /// Stands for the maker in the test below: the converter gives up at a program, and the answer is not handed on.
+    #[test]
+    fn a_step_that_gives_up_for_the_test_below() {
+        if std::env::var_os("LEONIDA_TEST_GIVES_UP").is_some() {
+            std::panic::set_hook(Box::new(|_| {}));
+            assert!(!guarded(b"a program", || -> Result<bool, String> { panic!("on {}", "purpose") }).unwrap_or(false));
+            assert!(guarded(b"another", || Ok(true)).unwrap());
+        }
+    }
+
+    /// Where the converter gives up at a program, its name stands in the log, whatever is made of the answer.
+    #[test]
+    fn a_panic_that_is_caught_says_whose_it_is() {
+        let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+        run.args(["--exact", "tests::a_step_that_gives_up_for_the_test_below", "--nocapture"]).env("LEONIDA_TEST_GIVES_UP", "1");
+        let ended = run.output().unwrap();
+        let said = String::from_utf8_lossy(&ended.stderr);
+        let of_it: Vec<&str> = said.lines().filter(|line| line.starts_with("program ")).collect();
+        assert!(ended.status.success(), "{said}");
+        assert_eq!(of_it, [format!("program {:016x}: the converter gave up: on purpose", hash(b"a program"))]);
+    }
+
+    /// Nor does it end anything that the log cannot be written any more: whoever read it has gone.
+    #[test]
+    fn a_caught_panic_that_nobody_can_be_told_of_ends_nothing() {
+        let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        run.args(["--exact", "tests::a_step_that_gives_up_for_the_test_below", "--nocapture"]).env("LEONIDA_TEST_GIVES_UP", "1").stderr(writer);
+        let ended = run.output().unwrap();
+        assert!(ended.status.success(), "{}", String::from_utf8_lossy(&ended.stdout));
     }
 
     #[test]
@@ -1748,6 +1792,17 @@ mod tests {
     const FENCED: u64 = 0x208e_39fa_fbdf_639d;
     const NOW: u32 = CHANGED.last().expect("some").0;
 
+    /// The renderer folds the dispatches of the very program that puts the number of its group together again: with one side alone many groups would do
+    /// the same work.
+    #[test]
+    fn the_renderer_folds_what_the_converter_puts_together() {
+        let renderer = include_str!("../../../../crates/leonida-native-pc/src/render/folded.rs");
+        let leaves = renderer.lines().find_map(|line| line.strip_prefix("const LEAVES: u64 = 0x")?.strip_suffix(';')).expect("its number");
+        let leaves = u64::from_str_radix(&leaves.replace('_', ""), 16).expect("a number");
+        assert!(emit::folds_groups(leaves) && anew(leaves, NOW - 1) && !anew(leaves, NOW), "{leaves:#x}");
+        assert!(renderer.lines().any(|line| line == "    [x, y / k, k]") && !emit::folds_groups(leaves ^ 1));
+    }
+
     #[test]
     fn what_comes_out_the_same_is_taken_from_the_pack_before() {
         let _one = one_card();
@@ -1784,7 +1839,7 @@ mod tests {
         std::fs::create_dir_all(&next).unwrap();
         let containers = [1, 3, 4, 5].map(|hash| (hash, b"no container"));
         let told = std::cell::RefCell::new(Vec::new());
-        let went = make(&containers, CARD, Some((&old, 3)), &next, &out, 2, &|_| Ok(()), &|far| told.borrow_mut().push(far)).unwrap();
+        let went = make(&containers, CARD, Some((&old, NOW)), &next, &out, 2, &|_| Ok(()), &|far| told.borrow_mut().push(far)).unwrap();
         assert_eq!((went.taken, went.missing.iter().map(|m| m.hash).collect::<Vec<_>>()), (4, vec![4]));
         // How long it takes goes by the one that is made (and the pairs, whatever there is), not by the three that are copied. That is known from the first.
         let (first, last) = (told.borrow()[0], *told.borrow().last().unwrap());
@@ -1818,6 +1873,20 @@ mod tests {
             assert_eq!(emit::host_barycentrics(), card.barycentrics, "{card}");
             let anew = [(listed, 6), (listed, 7), (nobodys, 6)].map(|(hash, since)| anew_on_this_card(hash, since));
             assert_eq!(anew, [!card.barycentrics, false, false], "{card}");
+        }
+        set_card(CARD);
+    }
+
+    /// The program that cuts out the projected decals is made anew on RX 6000 cards behind a pack from before number 8, and on no other card.
+    #[test]
+    fn rx_6000_cards_alone_make_the_decals_program_anew() {
+        let _one = one_card();
+        let (decals, nobodys) = (0x3e28_ebd6_128b_d351, 1);
+        let rx6000 = Card { rdna2: true, ..AMDS };
+        for card in [CARD, AMDS, rx6000, Card { rdna3: true, ..AMDS }] {
+            set_card(card);
+            let anew = [(decals, 7), (decals, 8), (nobodys, 7)].map(|(hash, since)| anew_on_this_card(hash, since));
+            assert_eq!(anew, [card == rx6000, false, false], "{card}");
         }
         set_card(CARD);
     }
@@ -1867,6 +1936,7 @@ mod tests {
         assert!(GATHERED.into_iter().chain([CONCRETE]).all(|h| anew(h, 6) && !anew(h, 7)));
         assert!(FOG_TILES.into_iter().all(|h| anew(h, 6) && !anew(h, 7)) && FOG_RAMPS.into_iter().all(|h| anew(h, 7) && !anew(h, 8)));
         assert!(FOG_TILES.into_iter().chain(FOG_RAMPS).all(|h| ours::has_for(h, true, false) && !ours::has_for(h, false, false)));
+        assert!(anew(0x7b2c_3c1d_b229_8f44, 7) && !anew(0x7b2c_3c1d_b229_8f44, 8));
     }
 
     /// The converter's two lists of programs that ask whether a ray was traced, and what is said of them here: the same programs.
@@ -1964,13 +2034,12 @@ mod tests {
         }
     }
 
-    /// Behind an old pack a Radeon and a Mac make every program anew, and nobody else does. (What an Intel card has otherwise since number 6
-    /// is told from the program: `tests/counts.rs`.)
+    /// Every card makes every program anew behind a pack from before number 8, and none behind one of that number.
     #[test]
-    fn a_radeon_and_a_mac_alone_make_all_anew_behind_an_old_pack() {
+    fn every_card_makes_all_anew_behind_an_old_pack() {
         for card in [CARD, AMDS, Card { lanes: 32, mac: true, ..AMDS }, Card { rdna2: true, ..AMDS }, Card { rdna3: true, ..AMDS }, Card { nvidia: false, ..CARD }, Card { nvidia: false, intel: true, ..CARD }] {
-            assert_eq!([3, 4, 5, NOW].map(|since| anew_on(card, since)), [card.amd, card.amd, card.amd, card.amd && NOW < 7], "{card}");
-            assert!(!anew_on(card, 7), "{card}: made once, not at every start");
+            assert_eq!([3, 5, 7].map(|since| anew_on(card, since)), [true; 3], "{card}");
+            assert!(!anew_on(card, 8), "{card}: made once, not at every start");
         }
     }
 

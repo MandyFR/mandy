@@ -73,6 +73,8 @@ pub enum DetourError {
     Protect(usize),
     #[error("a thread of the title stayed in the code at {0:#x}")]
     Busy(usize),
+    #[error("somebody else who stops threads did not get through, so the code at {0:#x} stays as it is")]
+    Others(usize),
 }
 
 /// Puts `hook` in place of the function at `target`, whose first bytes are

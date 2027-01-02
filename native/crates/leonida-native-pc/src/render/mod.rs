@@ -18,16 +18,19 @@
 //! * [`hooks`]: the engine's functions that all this takes the place of, [`on256`]: numbers changed in others; [`start`]: how it gets there. [`sheet`]: what is in our textures,
 //!   [`listing`]: what was drawn, [`figures`]: what the player's panel shows of it, [`crash`]: what the card was at when it stopped, [`driver`]: what the driver does about pipelines,
 //!   [`broken`]: those its compiler crashes on.
+pub(crate) mod ab;
 /// What the card can do, in one line for the log: the usual engine's own look at it.
 #[path = "../../../../../crates/leonida-gpu/src/abilities.rs"]
 mod abilities;
 pub(crate) mod advisor;
+mod again;
 mod ahead;
 mod alike;
 mod arch;
 mod arrived;
 pub mod bindings;
 mod broken;
+mod brought;
 pub(crate) mod buffers;
 pub(crate) mod busy;
 mod by_depth;
@@ -55,11 +58,13 @@ pub mod desc;
 mod depth16;
 mod detile_fast;
 pub(crate) mod dlss;
+mod dlss_memory;
 mod dlssg;
 mod many;
 pub(crate) mod neural;
 mod asked;
 mod asleep;
+mod before_input;
 mod behind;
 pub mod beside;
 mod noughts;
@@ -110,6 +115,7 @@ pub(crate) mod gdeflate_loader;
 mod gdeflate_mod_guard;
 mod gdeflate_store;
 pub(crate) use gdeflate_bridge::{flush as flush_gdeflate, start as start_gdeflate};
+pub(crate) use rest::all_rest;
 pub(crate) mod hdr;
 mod hits;
 mod hooks;
@@ -129,7 +135,9 @@ mod meanwhile;
 mod met;
 mod mirror;
 mod filled;
+mod folded;
 mod first_drawn;
+mod moved;
 mod mvfg;
 pub(crate) mod noted;
 mod objects;
@@ -139,11 +147,13 @@ pub(crate) mod idle;
 mod pace;
 #[allow(unused_imports, reason = "the line is for the menu")]
 pub(crate) use pace::{even_line, keep_even};
-pub(crate) use tick::has_room;
+pub(crate) use tick::{has_room, slow_cores};
+pub(crate) use whose::clock as noted_at;
 mod passes;
 pub(crate) mod path_tracing;
 pub mod pictures;
 mod present;
+mod list_bias;
 mod listing;
 mod looks;
 mod screen;
@@ -152,6 +162,7 @@ mod sheet;
 pub(crate) mod sparkles;
 pub(crate) mod places;
 mod preload;
+mod rest;
 mod prepare;
 pub(crate) mod refresh;
 pub(crate) mod programs;
@@ -161,6 +172,7 @@ mod put_off;
 pub(crate) mod queues;
 pub(crate) mod rays;
 pub(crate) mod read_back;
+mod ready_tables;
 pub(crate) mod recorder;
 mod rectangles;
 mod reserve;
@@ -191,7 +203,10 @@ pub(crate) mod streamline;
 mod stretch;
 mod stuck;
 pub(crate) mod submit;
+mod suns_rays;
+mod target_spares;
 pub(crate) mod targets;
+mod taken_in;
 mod targets_ahead;
 mod targets_in_play;
 pub(crate) mod textures;
@@ -340,8 +355,7 @@ pub(crate) fn stays_on(variable: &str) -> bool {
 /// Whether formats' families come from a table and the materials' constants are marked by whole words (`LEONIDA_NATIVE_RENDER_SHORTCUTS=0`: looked for in a
 /// list, and marked one by one). Both ways say the same.
 fn shortcuts() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| stays_on("LEONIDA_NATIVE_RENDER_SHORTCUTS"))
+    ab::ab_on!("LEONIDA_NATIVE_RENDER_SHORTCUTS")
 }
 
 fn is_off(said: Option<&str>) -> bool {
@@ -403,7 +417,7 @@ pub(crate) fn memory_goes(address: usize, bytes: usize) {
 /// Where the renderer changes the game, and what is there before it does.
 #[cfg(test)]
 pub(crate) fn places_of_ours() -> Vec<(usize, &'static [u8])> {
-    hooks::places().into_iter().map(|(rva, code, _)| (rva, code)).chain(rows_asked::places()).collect()
+    hooks::places().into_iter().map(|(rva, code, _)| (rva, code)).chain(rows_asked::places()).chain([ready_tables::place()]).collect()
 }
 
 #[cfg(test)]

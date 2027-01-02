@@ -4,7 +4,7 @@
 //!
 //! The models and their keys (the title's hash of the model's name, `model_key` in the app) come
 //! from `nativedb/db/1794606036/names/vehicles.tsv` of modpapi/scripthook-vi's native database
-//! (CC BY 4.0; "GTA VI NativeDB from ScriptHook VI"), build 1.0.2.1.
+//! (CC BY 4.0; "NativeDB from ScriptHook VI"), build 1.0.2.1.
 //! Left out: the entries of that table that are not vehicles (animations, clothes, voice lines)
 //! and the damaged and broken models of the bus. So are the six ([`SOLD`]) the public pages name among what a paid edition of
 //! the title, or an order ahead of its release, brings: whether the title has one of its own beside them is not known, and

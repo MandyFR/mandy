@@ -1,7 +1,9 @@
 //! The recorder's part of [`super::super::rays`]: structures are built, brought up to date, made smaller, and bound.
+use super::super::field::ALIGN;
 use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, BOTTOM, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, TOP};
 use super::super::records;
 use super::super::steps::Does;
+use super::super::suns_rays::suns;
 use super::super::unbuilt;
 use super::*;
 use crate::system::pieces;
@@ -84,8 +86,10 @@ struct Build {
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
     triangles: u32,
     notes: u64,
-    /// Where on the bench its smaller size goes, and the engine's buffer for that.
-    size: Option<(u64, usize)>,
+    /// The bytes it has, and those the driver asked for.
+    bytes: [u64; 2],
+    /// What is said of its smaller size, and the engine's buffer for that.
+    size: Option<(Size, usize)>,
     /// Of geometry and built from nothing: whether nothing was built there since its memory was dealt out ([`unbuilt::builds`]).
     first: Option<bool>,
 }
@@ -138,8 +142,13 @@ impl Recorder {
     pub(crate) unsafe fn unpack(&mut self, to: &[u64], records: &[usize]) {
         let known = records.iter().zip(to).filter(|(record, to)| **record != 0 && **to != 0);
         // SAFETY: the caller's.
-        let jobs: Vec<Job> =
-            known.map(|(&record, &to)| Job { of: unsafe { get(record + 0x28) }, to, again: false, size_to: 0, of_file: true }).collect();
+        let of = |record: usize, to| {
+            // SAFETY: the caller's.
+            let mut of = unsafe { get::<Inputs>(record + 0x28) };
+            of.flags = self.shared().rays.flags_of_file(to, of.flags);
+            of
+        };
+        let jobs: Vec<Job> = known.map(|(&record, &to)| Job { of: of(record, to), to, again: false, size_to: 0, of_file: true }).collect();
         // SAFETY: the caller's.
         unsafe { self.structures(&jobs) };
     }
@@ -175,10 +184,15 @@ impl Recorder {
                 }
                 debug_assert!(room != 0);
                 self.step(Does::Smaller, [0; 2]);
-                list.CopyRaytracingAccelerationStructure(to, from, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
+                // (Told the full size the engine makes that much room. Were it ever less, a whole copy would write past it.)
+                let whole = r.rays.stays_whole(source.flags) && r.rays.at(from).is_some_and(|(full, _)| full <= room);
+                let mode = if whole { D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE } else { D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT };
+                list.CopyRaytracingAccelerationStructure(to, from, mode);
+                r.rays.counts.whole.fetch_add(whole.into(), Relaxed);
                 r.rays.made_small(from, to, &mut says);
                 if let Some(open) = &self.open {
                     unbuilt::builds(open.number, to, there.is_none_or(|b| b.top));
+                    suns().built(to, [room, 0], r.ends.all(), open.number, None);
                 }
                 r.rays.counts.made_small.fetch_add(1, Relaxed);
                 if let Err(why) = self.grows_in_builds(&mut list, BUILD) {
@@ -447,8 +461,10 @@ impl Recorder {
             all.counts.beside_full.fetch_add(u64::from(empty + bare.len() < geometries.len()), Relaxed);
         }
         let again = job.again && before.is_some_and(|b| b.sum == sum && b.flags & ALLOW_UPDATE != 0 && all.may_be_updated(top, b.flags, job.of.wanted()));
+        // What the build before this update left for it ([`rays::Stands`]).
+        let stands = if again && rays::numbers_stay() { all.stands(job.to) } else { None };
         // (Asked now: what the engine was told once may have been for fewer instances.)
-        let sizes = all.sizes(&job.of, &geometries);
+        let sizes = stands.map_or_else(|| all.sizes(&job.of, &geometries), |s| [0, 0, s.notes]);
         if !again && sizes[0] == 0 {
             return Err("a structure the device gives no size for".into());
         }
@@ -456,6 +472,10 @@ impl Recorder {
             return Err("a structure that takes more than its memory".into());
         }
         let notes = sizes[if again { 2 } else { 1 }].max(256).next_multiple_of(256);
+        // What may be brought up to date keeps the numbers of its corners unpacked, for that changes none of them.
+        let keeps = !top && job.of.wanted() & ALLOW_UPDATE != 0 && rays::numbers_stay();
+        let numbers_of = Geometry::numbers_of(&geometries);
+        let standing = stands.and_then(|s| s.numbers).filter(|&(_, of)| of == numbers_of).map(|(at, _)| at);
 
         // Where everything is, before anything is written down of it.
         let instances = if top { self.on_card(job.of.at, 64 * u64::from(job.of.count)) } else { 0 };
@@ -464,8 +484,12 @@ impl Recorder {
         }
         let mut places = Vec::with_capacity(geometries.len());
         for g in &geometries {
-            let [numbers, corners] = g.bytes();
-            let numbers_at = if g.counts().0 != 0 { self.on_card(g.numbers_at(), numbers) } else { 0 };
+            let [mut numbers, corners] = g.bytes();
+            if standing.is_some() && g.packed() {
+                // (They are on the card already, and nobody looks at the engine's.)
+                numbers = 0;
+            }
+            let numbers_at = if g.counts().0 != 0 && numbers != 0 { self.on_card(g.numbers_at(), numbers) } else { 0 };
             // (What says how to read small corners lies in front of them.)
             let head = if g.small() { SMALL_HEAD } else { 0 };
             let corners_at = match if corners != 0 { self.on_card(g.corners_at() - head, head + corners) } else { 0 } {
@@ -481,25 +505,49 @@ impl Recorder {
         // SAFETY: the caller's.
         let named = if top && crash::asked() { unsafe { self.look_at(job) } } else { Default::default() };
         let descriptions = if top { 64 * u64::from(job.of.count) } else { 0 };
-        let needs = notes + 512 + descriptions + geometries.iter().map(|g| g.unpacked().iter().sum::<u64>()).sum::<u64>();
+        let [of_numbers, of_corners] = geometries.iter().map(Geometry::unpacked).fold([0; 2], |all, one| [all[0] + one[0], all[1] + one[1]]);
+        let needs = notes + 512 + descriptions + if standing.is_some() { 0 } else { of_numbers } + of_corners;
         // SAFETY: the caller's.
         unsafe { self.make_room(batch, needs, job.to) }?;
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
-        let mut build = Build { to: job.to, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), triangles, notes: 0, size: None, first: None };
+        let mut build = Build { to: job.to, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), triangles, notes: 0, bytes: [room, sizes[0]], size: None, first: None };
         build.first = (!top && !again).then(|| before.is_none_or(|b| b.top));
-        let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
+        let mut kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
+        let behind = kept.next_multiple_of(ALIGN);
+        if keeps && of_numbers != 0 {
+            kept = behind + of_numbers;
+        }
         let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small), top };
         let place = all.built(job.to, is, kept, top, &mut batch.says);
+        // (The piece of the pool is the one it had, for it is as long as before. Were it another, the numbers would still be read from the old one in this frame,
+        // and unpacked by the next update.)
+        let own = (keeps && of_numbers != 0 && place != NOWHERE).then(|| all.pool() + u64::from(place) + behind);
+        if keeps {
+            let numbers = own.filter(|&own| standing.is_none_or(|at| at == own)).map(|own| (own, numbers_of));
+            all.leaves_standing(job.to, rays::Stands { notes: sizes[2], numbers });
+        }
+        // The next one's place, where they stay.
+        let mut numbers_go = standing.or(own);
 
         let mut first = 0;
         for (i, (g, &[mut numbers_at, mut corners_at])) in geometries.iter().zip(&places).enumerate() {
             let [numbers, corners] = g.unpacked();
             if numbers != 0 {
-                let to = self.bench(numbers);
-                let (from, at) = split(numbers_at);
-                let end = self.end_of(g.numbers_at(), at);
-                let words = vec![g.triangles(), at, end, g.counts().1, u32::from(g.turned())];
-                batch.unpacking.push(Run { step: Step::Triangles, words, from: [from; 2], to, beside: 0, groups: g.triangles().div_ceil(THREADS * TRIANGLES_A_THREAD) });
+                let to = match &mut numbers_go {
+                    Some(next) => {
+                        *next += numbers;
+                        *next - numbers
+                    }
+                    None => self.bench(numbers),
+                };
+                if standing.is_some() {
+                    all.counts.stood.fetch_add(1, Relaxed);
+                } else {
+                    let (from, at) = split(numbers_at);
+                    let end = self.end_of(g.numbers_at(), at);
+                    let words = vec![g.triangles(), at, end, g.counts().1, u32::from(g.turned())];
+                    batch.unpacking.push(Run { step: Step::Triangles, words, from: [from; 2], to, beside: 0, groups: g.triangles().div_ceil(THREADS * TRIANGLES_A_THREAD) });
+                }
                 numbers_at = to;
             } else if g.turned() && !g.packed() {
                 r.why("a geometry whose triangles are turned and not packed");
@@ -551,7 +599,10 @@ impl Recorder {
         }
         build.notes = self.bench(notes);
         if job.size_to != 0 {
-            build.size = Some((self.bench(8), job.size_to));
+            let size = if all.stays_whole(job.of.wanted()) { Size::Whole(room) } else { Size::Asked(self.bench(8)) };
+            build.size = Some((size, job.size_to));
+        } else if job.of_file && let Some(place) = all.gauged(job.to) {
+            build.size = Some((Size::Gauged(self.bench(8), place), 0));
         }
         batch.builds.push(build);
         if let (true, Some(open)) = (top, &self.open) {
@@ -755,15 +806,22 @@ impl Recorder {
                     SourceAccelerationStructureData: if b.again { b.to } else { 0 },
                     ScratchAccelerationStructureData: b.notes,
                 };
-                let size = b.size.map(|(at, _)| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                    DestBuffer: at,
-                    InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                let size = b.size.and_then(|(size, _)| match size {
+                    Size::Asked(at) | Size::Gauged(at, _) => Some(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                        DestBuffer: at,
+                        InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                    }),
+                    Size::Whole(_) => None,
                 });
                 let does = if b.of.kind == TOP { Does::OfInstances } else if b.again { Does::Updates } else { Does::Builds };
                 self.step(does, [count.into(), b.triangles.into()]);
                 list.BuildRaytracingAccelerationStructure(&desc, size.as_ref().map(std::slice::from_ref));
                 if let (Some(first), Some(open)) = (b.first, &self.open) {
                     unbuilt::builds(open.number, b.to, first);
+                }
+                // (Not of an update: it stands where what it brings up to date stood, over nobody else, and in traffic there are hundreds in a frame.)
+                if let Some(open) = self.open.as_ref().filter(|_| b.of.kind == TOP || !b.again) {
+                    suns().built(b.to, b.bytes, r.ends.all(), open.number, (b.of.kind == TOP).then_some(b.of.count));
                 }
                 if let Err(why) = self.grows_in_builds(&mut list, BUILD) {
                     return r.why(&why);
@@ -772,6 +830,7 @@ impl Recorder {
             self.waits_here(&list, rays::AFTER);
             self.say(&list, batch.says);
             for b in batch.builds.iter().filter(|b| b.of.kind == TOP) {
+                suns().waited(b.to);
                 if self.take_instances(&list, b.to, b.instances, b.of.count) {
                     self.state = 0;
                     self.sets[1] = Set::default();
@@ -779,9 +838,17 @@ impl Recorder {
             }
             // The engine's processor reads the sizes some frames from now. Until then they say nothing.
             let mut copied = false;
-            for (at, object) in batch.builds.iter().filter_map(|b| b.size) {
+            for (size, object) in batch.builds.iter().filter_map(|b| b.size) {
+                if let Size::Gauged(at, to) = size {
+                    if let (Some(gauge), Some(bench)) = (&r.rays.gauge, &self.bench) {
+                        list.CopyBufferRegion(&gauge.buffer, to, &bench.buffer, at - bench.va, 8);
+                        copied = true;
+                    }
+                    continue;
+                }
                 let address = r.space.title_address(self.arguments_in(object, 0));
                 self.reach("a ray structure's size", address, 8);
+                r.space.card_writes(address, 8);
                 if let Some(p) = r.space.pointer(address) {
                     p.cast::<u64>().write_unaligned(0);
                 }
@@ -792,7 +859,16 @@ impl Recorder {
                 if let Some(open) = &mut self.open {
                     stood::step(open, Does::Sizes, [0; 2]);
                 }
-                list.CopyBufferRegion(buffer, to, &bench.buffer, at - bench.va, 8);
+                match size {
+                    Size::Asked(at) | Size::Gauged(at, _) => list.CopyBufferRegion(buffer, to, &bench.buffer, at - bench.va, 8),
+                    // (By the list too: what was in the engine's buffer before comes first, as with the card's answer.)
+                    Size::Whole(bytes) => {
+                        let at = buffer.GetGPUVirtualAddress() + to;
+                        for (at, value) in [(at, bytes as u32), (at + 4, (bytes >> 32) as u32)] {
+                            list.WriteBufferImmediate(1, &D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at, Value: value }, None);
+                        }
+                    }
+                }
                 copied = true;
                 if let Err(why) = self.grows(&mut list, COPY) {
                     return r.why(&why);
@@ -805,6 +881,17 @@ impl Recorder {
         self.tracker.memory();
         self.worked = true;
     }
+}
+
+/// The size the engine is told for a smaller copy of a structure.
+#[derive(Clone, Copy)]
+enum Size {
+    /// The card's answer, at this place of the bench.
+    Asked(u64),
+    /// Its full one, so many bytes ([`rays::Rays::stays_whole`]).
+    Whole(u64),
+    /// The card's answer too, and where it goes in a buffer of ours: nobody tells the engine ([`rays::gauge`]).
+    Gauged(u64, u64),
 }
 
 impl Renderer {

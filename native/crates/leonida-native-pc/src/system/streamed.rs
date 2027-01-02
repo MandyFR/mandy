@@ -20,7 +20,8 @@ const SLOTS: u32 = (PAGE / SLOT) as u32;
 const LARGE: u64 = 61_442;
 /// The sizes of blocks: 1, 2, 4 … 2^20 pages.
 const ORDERS: usize = 21;
-/// How much of what came back keeps its memory for those who come next: Windows takes its time to give some and to take it.
+/// How much of what came back keeps its memory for those who come next: Windows takes its time to give some and to take it. (In the game it is what
+/// [`super::stays`] says.)
 const KEPT: usize = 256 << 20;
 /// So many entries of what came back and is in use again may always wait for their turn ([`Kept::order`]).
 const OVER: usize = 1024;
@@ -372,6 +373,8 @@ struct Pool {
     /// Whether something is being read into these bytes.
     awaited: fn(usize, usize) -> bool,
     refused_in_a_row: u32,
+    /// How much of what came back may stay now, in bytes.
+    stays: fn() -> usize,
     counts: Counts,
 }
 
@@ -382,6 +385,9 @@ struct Counts {
     over_budget: u64,
     no_room: u64,
     landed_late: u64,
+    /// Pages that had to come from Windows, and those that went back.
+    new: u64,
+    gone: u64,
 }
 
 impl Pool {
@@ -400,6 +406,7 @@ impl Pool {
             figures,
             awaited,
             refused_in_a_row: 0,
+            stays: || KEPT,
             counts: Counts::default(),
         }
     }
@@ -440,10 +447,13 @@ impl Pool {
             self.counts.no_room += 1;
             return None;
         };
-        if !self.kept.take(page, pages) && !memory::commit(self.address(page), pages as usize * PAGE) {
-            self.free.give(page, order);
-            self.counts.no_room += 1;
-            return None;
+        if !self.kept.take(page, pages) {
+            if !memory::commit(self.address(page), pages as usize * PAGE) {
+                self.free.give(page, order);
+                self.counts.no_room += 1;
+                return None;
+            }
+            self.counts.new += u64::from(pages);
         }
         self.charge(pages);
         Some(page)
@@ -462,8 +472,12 @@ impl Pool {
     }
 
     fn rest(&mut self, page: u32, order: usize, pages: u32) {
-        let at = self.at;
-        self.kept.give(page, pages, |page, pages| memory::empty(at + page as usize * PAGE, pages as usize * PAGE));
+        let (at, gone) = (self.at, &mut self.counts.gone);
+        self.kept.most = ((self.stays)() / PAGE) as u32;
+        self.kept.give(page, pages, |page, pages| {
+            *gone += u64::from(pages);
+            memory::empty(at + page as usize * PAGE, pages as usize * PAGE);
+        });
         self.free.give(page, order);
     }
 
@@ -736,7 +750,7 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
             }
         }
         let awaited = asked.map_or((|_, _| false) as fn(usize, usize) -> bool, |asked| asked.awaited);
-        let pool = Pool::new(at, bytes, figures, awaited);
+        let pool = Pool { stays: super::stays::pool, ..Pool::new(at, bytes, figures, awaited) };
         let _ = CARDS.set(pool.cards.clone());
         POOL.set(Mutex::new(pool)).is_ok()
     }
@@ -933,12 +947,14 @@ pub(super) fn line() -> String {
     let kinds = kinds_line(used, figures(place::SHARES), size) + &full_line(counts.over_budget, used) + &pressed;
     let mb = |bytes: &AtomicU64| bytes.load(Relaxed) >> 20;
     format!(
-        "streamed memory: {} of {} MiB in use, {} at the most, {} MiB more kept; since the last line {} lists out, {} back, {} refused for the budget and {} for want \
+        "streamed memory: {} of {} MiB in use, {} at the most, {} MiB more kept; since the last line {} MiB new from Windows and {} back to it, {} lists out, {} back, {} refused for the budget and {} for want \
          of room, {} blocks came back before their data had arrived; {kinds}",
         mb(pool.figures.used),
         mb(pool.figures.budget),
         mb(pool.figures.most),
         pool.kept.pages as usize * PAGE >> 20,
+        counts.new as usize * PAGE >> 20,
+        counts.gone as usize * PAGE >> 20,
         counts.out,
         counts.back,
         counts.over_budget,
