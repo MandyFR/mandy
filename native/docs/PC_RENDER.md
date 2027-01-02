@@ -311,7 +311,8 @@ six frames after the last one went (frames that count, see below). It is card me
   its own, under the lock all others wait at: when a street came into sight, 283 of them took 12 ms of a frame of 38. Now it is only written down, and a thread
   that does nothing else takes it to the queue a moment later, or whoever submits lists before that. Of a place that was asked for twice the last counts.
 * A buffer the processor fills is copied there when it is made and at each unlock (`buffers.rs`). At six places the engine fills large
-  buffers from the first byte on and unlocks them without a word about how far: of those only what it wrote is copied (`written.rs`).
+  buffers from the first byte on and unlocks them without a word about how far: of those only what it wrote is copied (`written.rs`). The list of
+  which lights reach each cell of the view is a seventh: room for 2.1 MiB, and the grid says how many numbers were put into it.
 * Memory both read and write at any time is shown to the card where it lies (a placed cross-adapter buffer over it). That takes whole granules of
   64 KiB that Windows gave in one piece. The title commits its heap for both processors page by page, so for this mode it is laid out larger and
   committed in granules, and those the card sees are not given back (`system/memory.rs`).
