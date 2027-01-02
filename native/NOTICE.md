@@ -2216,6 +2216,10 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 - From recompdev's Tequila (`13c014dc`, GPL-3.0-or-later), its `render/rays/bvh_mem_eh.rs`, which adapts EngineHook (`dfd0ad8`, `create/bvh-memory`, GPL-3.0-or-later): memory for the
   engine's own ray structures is taken among all others in place of a piece of the engine's stretch (`instead_of_piece` in `rays.rs`). Not its loop over the instances.
 
+- From recompdev's Tequila (`8b53a4ae`, MagdalenaBaie, GPL-3.0-or-later): that Windows gives a card of 8 GB less as soon as another window is in front (7.1 to 7.25 GiB and then some 6.3),
+  with memory free and nothing moved out, and that the limit from before can count on meanwhile. Ours (`Front` in `limit.rs`): it is the limit that was seen in front, not a
+  number of MiB, and what was moved out once counts until the game is in front again.
+
 `pack/crates/leonida-native-shader/src/emit/bitcode/opt/sides.rs` (what two sides of a branch do alike is done once)
 
 - After [EngineHook](https://git.gtahub.st/system/EngineHook-archive) 3.2 (`9c2af4a`, `dfd0ad8`, GPL-3.0-or-later), by the EngineHook authors: the idea and its limits, from

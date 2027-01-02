@@ -951,6 +951,10 @@ runs over is not measured.
 limit for two minutes after it fell, so that the card is not filled up again just before the next one comes; a limit that is lower for less than half a second or
 so has not fallen, nor has one the player sets. `LEONIDA_NATIVE_CARD_STEADY=0` goes by the limit of the moment (`limit.rs`).
 
+A card of 8 GB is given some 750 MiB less as soon as another window is in front, whether anybody wants them or not. There the limit it had in front counts
+on while nothing of ours lies outside the card, and for five seconds after the game is in front again; with memory moved out, or a quarter less than in
+front, it is what Windows says. `LEONIDA_NATIVE_CARD_BEHIND=0`: always. (Not under Wine, where nobody says what was moved out.)
+
 **The page file.** What the game asks Windows for is promised out of the PC's memory and the page file. On a PC with 16 GB Windows has to make that
 file larger while a save loads, in small steps, and the game waits for each. So 24 GiB in all are seen to while the game starts, on a thread of its own, where
 less than that is left and the page file may still grow: they are asked for in pieces nobody writes to, and given back as the game asks. 3 GiB of what Windows can promise are
