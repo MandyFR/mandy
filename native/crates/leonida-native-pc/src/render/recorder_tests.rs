@@ -2266,9 +2266,8 @@ struct Meshes {
     stays: Vec<bool>,
 }
 
-/// Mesh draws of a row each with a dispatch, copied bytes and a wait between them, eight rows in all, and then so many `more` of the last.
-/// `cut`: how long a list gets ([`list_cut`]); as it is by itself without.
-fn meshes(name: &str, hash: u64, cut: Option<u32>, more: usize) -> Option<Meshes> {
+/// A recorder in front of mesh draws into one target, and what the engine says before a program reads that. `told`: see [`AtOnce::told`].
+fn before_meshes(name: &str, hash: u64, told: Option<ID3D12GraphicsCommandList7>) -> Option<(Desk, usize)> {
     const MESHES: &str = "
         cbuffer W : register(b0) { uint4 w[1]; };
         struct O { float4 at : SV_Position; };
@@ -2289,8 +2288,7 @@ fn meshes(name: &str, hash: u64, cut: Option<u32>, more: usize) -> Option<Meshes
     let mut parts = drawing(3, 0x62, false).parts;
     parts.retain(|(kind, _)| !matches!(kind, 12 | 14 | 16 | 21));
     let objects = [Object { programs: vec![(7, hash), (1, 0x62)], parts }, Object { programs: vec![(5, 0x54)], parts: vec![] }];
-    let mut d = Desk::new(name, &programs, &objects)?;
-    (d.rec.cut, d.rec.work_cut) = cut.map_or((d.rec.cut, d.rec.work_cut), |cut| (cut, cut));
+    let mut d = Desk::with(Gpu::get()?, name, &programs, &objects, false, told)?;
     let pipeline = d.m.take(0x40);
     put(pipeline + 0x1d, 0x80u8);
     put(pipeline + 0x38, 1usize);
@@ -2321,6 +2319,20 @@ fn meshes(name: &str, hash: u64, cut: Option<u32>, more: usize) -> Option<Meshes
     put(record + 0x10, [2u32, 6]);
     put(record + 0x18, target);
     put(record + 0x20, [u32::MAX, 0, 0, 0, 0, 0]);
+    Some((d, record))
+}
+
+/// The next mesh draw is of this row.
+fn of_row(d: &mut Desk, y: i32) {
+    d.set(at::SCISSOR, [0i32, y, 8, 1]);
+    d.set(Pipe::Graphics.values().1, [10 * (y as u32 + 1), 0]);
+}
+
+/// Mesh draws of a row each with a dispatch, copied bytes and a wait between them, eight rows in all, and then so many `more` of the last.
+/// `cut`: how long a list gets ([`list_cut`]); as it is by itself without.
+fn meshes(name: &str, hash: u64, cut: Option<u32>, more: usize) -> Option<Meshes> {
+    let (mut d, record) = before_meshes(name, hash, None)?;
+    (d.rec.cut, d.rec.work_cut) = cut.map_or((d.rec.cut, d.rec.work_cut), |cut| (cut, cut));
     let reads = |d: &mut Desk| {
         let b = engine::GRAPHICS_BLOCK;
         d.set(b + block::GROUPS, [1u32, 1]);
@@ -2334,9 +2346,7 @@ fn meshes(name: &str, hash: u64, cut: Option<u32>, more: usize) -> Option<Meshes
     // SAFETY: the context is as the engine leaves it before each call, and this is its thread.
     unsafe {
         for row in 0..8 + more as i32 {
-            let y = row.min(7);
-            d.set(at::SCISSOR, [0i32, y, 8, 1]);
-            d.set(Pipe::Graphics.values().1, [10 * (y as u32 + 1), 0]);
+            of_row(&mut d, row.min(7));
             d.rec.draw(Work::Groups { count: 1 });
             stays.push(d.rec.mesh);
             match row {
@@ -2379,6 +2389,94 @@ fn a_mesh_pipeline_does_not_stay_behind_its_draws_on_intels_cards() {
         // (Behind each draw; not behind the dispatch and the copy. What only waits comes with the next draw.)
         assert_eq!(spared.stays, [true, true, true, false, true, true, false, true, true, true, true], "{card:?}");
     }
+}
+
+/// What a list is told around three mesh draws of one pipeline, the first thing in it, the second behind a wait.
+fn order_of_meshes(name: &str) -> Option<Vec<&'static str>> {
+    use super::super::stood;
+    let (all, list) = super::super::noted::tests::told(false, Duration::ZERO);
+    let (mut d, _) = before_meshes(name, 0x61, Some(list))?;
+    of_row(&mut d, 0);
+    // SAFETY: the context is as the engine leaves it before a draw, and this is its thread; the list only writes down what it is told.
+    unsafe {
+        assert!(d.rec.begin());
+        stood::tests::as_if_marked(d.rec.open.as_mut().expect("a list"), 0x1000);
+        for waits in [false, true, false] {
+            if waits {
+                d.rec.tracker.memory();
+            }
+            d.rec.draw(Work::Groups { count: 1 });
+        }
+        d.rec.end();
+    }
+    d.rec.tell();
+    assert_eq!((d.count(|c| &c.draws), d.count(|c| &c.left_out)), (3, 0), "{}", d.r.line());
+    let kinds = |said: &String| {
+        let kind = ["targets", "state", "marks", "mesh", "close"].into_iter().find(|kind| said.starts_with(kind));
+        // (A group of barriers of textures among them: layouts change.)
+        kind.or_else(|| said.starts_with("barriers").then_some(if said.contains("D3D12_BARRIER_TYPE(1)") { "wait, layouts" } else { "wait" }))
+    };
+    Some(all.lock().unwrap().iter().filter_map(kinds).collect())
+}
+
+/// Where a mesh pipeline stands to the barriers in front of its draw: on an RX 7000 behind them, also those a list begins with, the change of its targets'
+/// layouts among them, and it stays there. On Intel's cards a plain one takes its place behind the draw as well. On every other card it stands in front of them.
+#[test]
+fn a_mesh_pipeline_is_set_behind_the_barriers_of_its_draw_on_an_rx_7000() {
+    use super::super::card::{Intel, Radeon, TEST_INTEL, TEST_RADEON};
+    let Some(_alone) = Gpu::alone() else { return };
+    let end = ["wait, layouts", "marks", "close"];
+    let before = [&["targets", "state", "wait, layouts", "marks", "mesh"][..], &["wait", "mesh", "mesh"], &end].concat();
+    let behind = [&["targets", "wait, layouts", "marks", "state", "mesh"][..], &["wait", "mesh", "mesh"], &end].concat();
+    let alone = [&["targets", "wait, layouts", "marks", "state", "mesh", "state"][..], &["wait", "state", "mesh", "mesh", "state"], &end].concat();
+    let Some(usual) = order_of_meshes("order") else { return };
+    assert_eq!(usual, before, "another maker's card");
+    for (card, want) in [(Radeon::Rdna2, &before), (Radeon::Rdna3, &behind), (Radeon::Later, &before)] {
+        TEST_RADEON.set(Some(card));
+        let order = order_of_meshes("order-amd");
+        TEST_RADEON.set(None);
+        assert_eq!(order.as_ref(), Some(want), "{card:?}");
+    }
+    TEST_INTEL.set(Some(Intel::Other));
+    let order = order_of_meshes("order-intel");
+    TEST_INTEL.set(None);
+    assert_eq!(order, Some(alone), "one of Intel's");
+}
+
+/// The picture is the same with the pipeline behind the barriers, and so is their number; no plain pipeline is there to take its place.
+#[test]
+fn an_rx_7000_draws_the_same_with_its_mesh_pipelines_behind_the_barriers() {
+    use super::super::card::{Radeon, TEST_RADEON};
+    let Some(usual) = meshes("meshes", 0x61, None, 0) else { return };
+    TEST_RADEON.set(Some(Radeon::Rdna3));
+    let behind = meshes("meshes-behind", 0x61, None, 0);
+    TEST_RADEON.set(None);
+    let behind = behind.expect("as before");
+    assert_eq!((&behind.picture, behind.lists, behind.barriers), (&rows_of_meshes(), 1, usual.barriers));
+    assert!(behind.stays.iter().all(|stays| !stays), "nothing has to take its place");
+}
+
+/// Direct3D says what a card does with up to 65,535 groups. A mesh draw of more is cut to that, and the log says so.
+#[test]
+fn a_mesh_draw_of_more_groups_than_a_card_may_be_given_is_cut_and_said() {
+    let (all, list) = super::super::noted::tests::told(false, Duration::ZERO);
+    let Some((mut d, _)) = before_meshes("groups", 0x61, Some(list)) else { return };
+    of_row(&mut d, 0);
+    // SAFETY: as above.
+    unsafe {
+        for count in [1, 65_534, 65_535] {
+            d.rec.draw(Work::Groups { count });
+        }
+        assert!(d.r.whys.lock().unwrap().is_empty(), "{}", d.r.line());
+        for count in [65_536, u32::MAX] {
+            d.rec.draw(Work::Groups { count });
+        }
+        d.rec.end();
+    }
+    let drawn: Vec<String> = all.lock().unwrap().iter().filter(|said| said.starts_with("mesh")).cloned().collect();
+    assert_eq!(drawn, [1, 65_534, 65_535, 65_535, 65_535].map(|count| format!("mesh {count} 1 1")));
+    let whys: Vec<(String, u64)> = d.r.whys.lock().unwrap().iter().map(|(why, n)| (why.clone(), *n)).collect();
+    assert_eq!(whys, [("a mesh draw of more than 65,535 groups is cut to that".to_owned(), 2)]);
 }
 
 /// A long list goes on in the next one, in the same order and in front of the same list of the engine's; nothing of the picture is another.
