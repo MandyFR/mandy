@@ -137,6 +137,10 @@ fn idle(menu: &Menu, item: Item) -> Option<String> {
         let rx_9000 = menu.engine.is_rx_9000();
         return if !rx_9000 { needs("AMD Radeon RX 9000") } else if menu.value("upscaler") == Some(2.0) { None } else { needs("FSR") };
     }
+    // (With the game's own upscaler hair is the game's.)
+    if key == "+hair" {
+        return (menu.value("upscaler") == Some(0.0)).then(|| t("look.res.needs_upscaler").to_owned());
+    }
     // (It has nothing of its own against the grain.)
     if key == "+path_tracing" {
         let rr = Item::of("dlss_rr")?;

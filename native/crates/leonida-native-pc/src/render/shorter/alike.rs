@@ -587,7 +587,7 @@ impl<'a> Stand<'a> {
                     Source::QuadMask => 0b1011,
                     Source::RawShifts => shifts,
                     Source::FirstGroupX => recipe.first,
-                    Source::Zero | Source::Frames | Source::Address { .. } | Source::Other(_) => 0,
+                    Source::Zero | Source::Frames | Source::Strands | Source::Address { .. } | Source::Other(_) => 0,
                 };
             }
         }

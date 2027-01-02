@@ -325,6 +325,14 @@ that all four pixels of a quad take together, for they ask their neighbours firs
 program has the fault stand in `general_mends.rs`, and a test of the renderer's asks each of the shorter programs for a word about each of them. Where a program
 gives a reason in the place of its name for it, the reason is the word of whoever read the source: the test sees only that one is needed.
 
+## Hair with another upscaler (version 8)
+
+Two programs, on every kind of card, ask the renderer for a word of their own (`emit/strands.rs`): the vertex program that draws hair in strands (`1df91ec81a678fd0`) and
+the pixel program that blurs hair behind the upscaler (`3c0e984537499224`). It says how wide a strand is to be at least, as a part of the two drawn pixels the title gives it.
+With nought, which the renderer says with the title's own upscaler, both reckon what the title's do, but for rounding. Else a strand is so wide and as much more of it is
+there, so that hair is as dense as before, and there is no blur over hair that is drawn large. The word stands with the others of `b0`, from source 275 (`STRANDS` in
+`bindings.rs`).
+
 ## The clean-up on AMD's cards
 
 NVIDIA's programs get a clean-up of their own behind the usual one (`emit::set_lean`, `opt/lean.rs`). AMD's get parts of it (`emit::set_lean_parts`, `opt/lean/parts.rs`), each with a

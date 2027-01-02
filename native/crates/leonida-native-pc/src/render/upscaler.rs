@@ -175,6 +175,12 @@ pub(super) fn is_dlss() -> bool {
     taken.unwrap_or_else(asked).who == Who::Dlss
 }
 
+/// Whether it is one in the place of the engine's own, whichever; before the engine asks: whether it would be.
+pub(super) fn is_ours() -> bool {
+    let taken = *held(&TAKEN);
+    taken.unwrap_or_else(asked).who != Who::Own
+}
+
 /// The same of AMD's FSR.
 pub(super) fn is_fsr() -> bool {
     let taken = *held(&TAKEN);

@@ -2053,3 +2053,11 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - From clancy-larp v3.1.17 (`d89b16bb`, ka1qux, GPL-3.0-or-later), its `engine/object_room.rs`: the pool and the count in the log. The larger number it gives the pool
   is not taken over; the look into the table beside it is ours.
+
+`pack/crates/leonida-native-shader/src/emit/strands.rs`, `lower.rs` (`with_told`), `crates/leonida-native-pc/src/render/hair.rs` and F1's row "Hair"
+
+- **LarpSandwich Native** by MochaMishu, `git.gtahub.st/MochaMishu/LarpSandwich_Native` (GPL-3.0-or-later): strands of hair one drawn pixel wide, as dense as before, and
+  hair blurred only where it is drawn small. The cause, the way to mend it and its numbers are from its `strands` and `hair` changes.
+- **Darner**, by trustno1-coder (`9b25fa7a3`, `ac87f4da3`, GPL-3.0-or-later): the same reckoning written in the console's own instructions, which is the code here, its tests, and the
+  three choices of the row. Tequila (`0551f426`, by Marc Mas, GPL-3.0-or-later) has it on by itself. All three do it with DLSS alone; that it goes with every upscaler in the
+  place of the game's own is ours, and so are the words of the row.

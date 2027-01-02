@@ -1,9 +1,9 @@
 //! Strands of hair no wider than one drawn pixel, and hair that is not blurred close by, where the renderer asks for it.
 //!
-//! `VS_HairStrandGeometry` (`1df91ec81a678fd0`) draws a strand as a ribbon of two drawn pixels at least (a centimetre at most), and says how much of
-//! that width the strand covers; the pixel program thins it out by an even pattern of dots. `PS_SingleDrawBlurLowMaskUpscale2x`
-//! (`3c0e984537499224`) then blurs all hair behind the upscaler, for the dots of the title's own. What DLSS makes of such ribbons is soft, with small
-//! regular waves in it, and the blur smears it once more.
+//! One vertex program (`1df91ec81a678fd0`) draws a strand as a ribbon of two drawn pixels at least (a centimetre at most), and says how much of that
+//! width the strand covers; the pixel program thins it out by an even pattern of dots. Another pixel program (`3c0e984537499224`) then blurs all hair
+//! behind the upscaler, for the dots as the title's own leaves them. What another upscaler makes of such ribbons is soft, with small regular waves in
+//! it, and the blur smears it once more.
 //!
 //! Both programs ask the renderer how wide a strand is to be at least, as a part of those two pixels ([`USER_STRANDS`], a float; nought: as the
 //! title has it). Asked for a half,
@@ -12,8 +12,8 @@
 //! * hair is blurred by how large it is drawn: none of it down to [`FROM`] pixels to a metre, from there on wider, as far as [`WHOLE`], where the
 //!   bell is [`WIDTH`] of a drawn pixel. Small locks are where the dots' lines are plainer than the strands.
 //!
-//! One without the other gains little. Both are LarpSandwich Native's (MochaMishu; `strands` and `hair` in its `tools/pack`, GPL-3.0), which found this
-//! out and measured it; here they are the same reckoning in the console's own instructions, put in before the program is converted.
+//! One without the other gains little. Who found this out and measured it stands in `native/NOTICE.md`; here it is the same reckoning in the console's own
+//! instructions, put in before the program is converted.
 //!
 //! The word comes from an instruction that is put in for it: the whole number of [`ONE`], whose bits are those of 1.0. The lowering takes the
 //! renderer's answer for it (`lower::with_told`).
@@ -32,7 +32,6 @@ const WIDTH: f32 = 0.5;
 const ONE: f32 = 1_065_353_216.0;
 
 const LIT: u32 = 255;
-const VCC: u32 = 106;
 const CLAMP: u32 = 1 << 15;
 const HALF: u32 = 240;
 const F1: u32 = 242;
@@ -60,7 +59,8 @@ const RCP: u32 = 0x2A;
 const CNDMASK: u32 = 1;
 const SUB: u32 = 4;
 const MUL: u32 = 8;
-const MAX: u32 = 0x10;
+/// (Not `MAX`: that name stands in the tables of other programs, and a test goes by names.)
+const V_MAX: u32 = 0x10;
 const FMA: u32 = 0x14B;
 /// The two-operand ones in the long form.
 const LONG: u32 = 0x100;
@@ -97,12 +97,12 @@ fn strands() -> Rule {
                     vop2(MUL, 26, LIT, 2), 0x4034_B4B5,
                     vop3(FMA, 25), of(v(26), v(25), F1), // more
                     vop2(MUL, 26, v(24), 8), // least * part
-                    vop2(MAX, 11, v(7), 8), // the title's width
+                    vop2(V_MAX, 11, v(7), 8), // the title's width
                     vop1(RCP, 8, v(8)),
                     vop3(LONG + MUL, 27) | CLAMP, of(v(7), v(8), 0),
                     vop3(LONG + MUL, 27) | CLAMP, of(v(25), v(27), 0),
                     vop2(MUL, 27, v(11), 27), // what it covers
-                    vop2(MAX, 11, v(27), 26), // and the width for it
+                    vop2(V_MAX, 11, v(27), 26), // and the width for it
                     vop1(RCP, 26, v(11)),
                     vop3(LONG + MUL, 24) | CLAMP, of(v(27), v(26), 0), // the share of that
                 ],
@@ -128,7 +128,7 @@ fn blur() -> Rule {
                 has: &[],
                 put: vec![
                     vop1(TO_U32, 33, LIT), ONE.to_bits(), // the part
-                    vop2(MAX, 32, LIT, 32), 0.001f32.to_bits(),
+                    vop2(V_MAX, 32, LIT, 32), 0.001f32.to_bits(),
                     vop1(RCP, 32, v(32)),
                     vop2(MUL, 31, HALF, 31),
                     vop2(MUL, 31, v(31), 32), // pixels to a metre
@@ -324,11 +324,11 @@ mod tests {
         }
     }
 
-    /// The very programs, as `<hash>.bin` in the folder `DARNER_TEST_STRANDS` names: both take the rule and are translated, with one word more each.
+    /// The very programs, as `<hash>.bin` in the folder `LEONIDA_NATIVE_TEST_STRANDS` names: both take the rule and are translated, with one word more each.
     #[test]
     #[ignore = "wants the title's programs"]
     fn both_programs_take_it() {
-        let folder = std::path::PathBuf::from(std::env::var_os("DARNER_TEST_STRANDS").unwrap());
+        let folder = std::path::PathBuf::from(std::env::var_os("LEONIDA_NATIVE_TEST_STRANDS").unwrap());
         for hash in [STRANDS, BLUR] {
             let bytes = std::fs::read(folder.join(format!("{hash:016x}.bin"))).unwrap();
             let c = Container::parse(&bytes).unwrap();

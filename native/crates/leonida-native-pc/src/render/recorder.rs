@@ -3342,6 +3342,7 @@ impl Recorder {
                     Ask::QUAD_MASK => quad,
                     Ask::RAW_SHIFTS => shifts,
                     Ask::FRAMES => r.space.frames() as u32,
+                    Ask::STRANDS => super::hair::strands(),
                     Ask::ADDRESS | Ask::ADDRESS_HIGH => {
                         let at = roots.table_at(v.slot).and_then(|i| self.structure_named(n, i, v.entry)).unwrap_or(0);
                         if v.how == Ask::ADDRESS_HIGH { (at >> 32) as u32 } else { at as u32 }

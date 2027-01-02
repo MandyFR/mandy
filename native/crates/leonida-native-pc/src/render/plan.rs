@@ -176,6 +176,7 @@ impl Ask {
     pub const ADDRESS: u8 = 3;
     pub const ADDRESS_HIGH: u8 = 4;
     pub const OTHER: u8 = 5;
+    pub const STRANDS: u8 = 6;
 
     /// Where the raw view's bits of [`Source::RawShifts`] are. `None`: it has none.
     #[inline]
@@ -287,6 +288,7 @@ impl Asks {
                 Source::QuadMask => put(Part::Words, ask(0, index, 0, Ask::QUAD_MASK)),
                 Source::RawShifts => put(Part::Words, ask(0, index, 0, Ask::RAW_SHIFTS)),
                 Source::Frames => put(Part::Words, ask(0, index, 0, Ask::FRAMES)),
+                Source::Strands => put(Part::Words, ask(0, index, 0, Ask::STRANDS)),
                 Source::Address { slot, entry, high } => put(Part::Words, ask(entry, index, slot, if high { Ask::ADDRESS_HIGH } else { Ask::ADDRESS })),
                 Source::Other(what) => put(Part::Words, ask(what, index, 0, Ask::OTHER)),
             }
@@ -403,7 +405,7 @@ mod tests {
             stage: Stage::Pixel,
             words: Some(Words {
                 at: WordsAt::View { param: 9 },
-                count: 8,
+                count: 12,
                 from: vec![
                     (0, Source::Table { slot: 2, packed: true }),
                     (1, Source::Constant { slot: 1, dword: 300 }),
@@ -413,6 +415,7 @@ mod tests {
                     (5, Source::Table { slot: 0, packed: false }),
                     (6, Source::Other(0x177)),
                     (7, Source::FirstGroupX),
+                    (8, Source::Strands),
                 ],
             }),
             root_srvs: vec![RootView { slot: 4, param: 5 }],
@@ -445,8 +448,8 @@ mod tests {
         assert_eq!([1, 2, 4].map(|i| runs[i].shift()), [None, Some(0), None]);
         assert_eq!(of(Part::Samplers), [ask(7, 13, 0xff, 0)]);
         assert_eq!((of(Part::FromConstants), of(Part::Tables)), (&[ask(300, 1, 1, 0)][..], &[ask(0, 0, 2, 1), ask(0, 5, 0, 0)][..]));
-        assert_eq!(of(Part::Words), [ask(70_000, 3, 3, Ask::ADDRESS_HIGH), ask(0, 4, 0, Ask::RAW_SHIFTS), ask(0x177, 6, 0, Ask::OTHER)]);
-        assert_eq!((s.asks.words_at, s.asks.words, s.asks.behind_view, s.asks.more), (9, 8, true, false));
+        assert_eq!(of(Part::Words), [ask(70_000, 3, 3, Ask::ADDRESS_HIGH), ask(0, 4, 0, Ask::RAW_SHIFTS), ask(0x177, 6, 0, Ask::OTHER), ask(0, 8, 0, Ask::STRANDS)]);
+        assert_eq!((s.asks.words_at, s.asks.words, s.asks.behind_view, s.asks.more), (9, 12, true, false));
         s.pool = Some(3);
         s.words = None;
         s.arrange();

@@ -1,6 +1,6 @@
 //! What a program reads, written as the renderer reads it (`leonida-native-pc`, `render/bindings.rs`: tag `VSH5`).
 use leonida_native_shader::emit::sites::{RTAS_VIEWS, SLOT_RTAS, USER_RTAS};
-use leonida_native_shader::emit::{EVERY_ENTRY, HostShader, ROOTED_CBV, SLOT_FAULTS, USER_FRAMES, USER_GROUP_BASE, USER_QUAD_MASK, USER_RAW_SHIFTS, USER_VIEW_ADDRESS, WHOLE_LIST};
+use leonida_native_shader::emit::{EVERY_ENTRY, HostShader, ROOTED_CBV, SLOT_FAULTS, USER_FRAMES, USER_GROUP_BASE, USER_QUAD_MASK, USER_RAW_SHIFTS, USER_STRANDS, USER_VIEW_ADDRESS, WHOLE_LIST};
 use leonida_native_shader::{HwStage, NativeProgram, ResourceType, RootType};
 
 /// Words of a view's record in a table.
@@ -75,6 +75,7 @@ pub fn written(s: &HostShader, native: &NativeProgram, structures: &[Structure])
             }
             RootType::Other(USER_RAW_SHIFTS) => (RAW_SHIFTS, 0),
             RootType::Other(USER_FRAMES) => (FRAMES, 0),
+            RootType::Other(USER_STRANDS) => (STRANDS, 0),
             RootType::Other(n @ (USER_GROUP_BASE | USER_QUAD_MASK)) => (FROM_US + n, 0),
             RootType::Other(n) if n == USER_VIEW_ADDRESS || n == USER_VIEW_ADDRESS + 1 => (FROM_US + n, u.dword),
             // How far a root view begins early: nought, the renderer binds the very address. an earlier port's reflections, glass and screen effects:

@@ -213,7 +213,13 @@ fn the_rows_of_this_engine_alone_are_in_the_menu() {
     let (mut menu, heard) = menu(&at, "");
     i18n::set_language(Some("en"));
     let shown = every_row(&mut menu);
-    let want: [(&str, &[&str]); 4] = [("cores", &["free", "ccd"]), ("fog_filter", &["0", "1"]), ("water_filter", &["0", "1"]), ("path_tracing", &["off", "lite", "full"])];
+    let want: [(&str, &[&str]); 5] = [
+        ("cores", &["free", "ccd"]),
+        ("fog_filter", &["0", "1"]),
+        ("water_filter", &["0", "1"]),
+        ("path_tracing", &["off", "lite", "full"]),
+        ("hair", &["fine", "softer", "game"]),
+    ];
     for (key, values) in want {
         let i = STARTS.iter().position(|s| s.key == key).unwrap();
         let item = Item::Start(i);
@@ -225,6 +231,34 @@ fn the_rows_of_this_engine_alone_are_in_the_menu() {
         menu.set_raw(item, 0);
         assert_eq!(heard.take(), [format!("row {key} = {}", values[0])]);
     }
+}
+
+/// The row of the hair is beside the upscaler's, fine by itself; it says why it does nothing with the game's own upscaler, and is said again at the next start.
+#[test]
+fn the_row_of_the_hair_goes_with_the_upscaler() {
+    let _one = one();
+    let at = Folder::new("hair");
+    let (mut menu, heard) = menu(&at, "");
+    i18n::set_language(Some("en"));
+    let item = Item::Start(STARTS.iter().position(|s| s.key == "hair").unwrap());
+    let upscaler = Menu::option("upscaler").unwrap();
+    let beside = |tab: &crate::rows::Tab| tab.sections.iter().any(|s| s.items.contains(&item) && s.items.contains(&Item::Opt(upscaler)));
+    assert!(menu.tabs().iter().any(beside));
+    every_row(&mut menu);
+    go(&mut menu, item);
+    let row = entry(&menu);
+    assert_eq!((row.shown.as_str(), row.idle), ("Fine", false));
+    heard.take();
+    menu.set_raw(item, 1);
+    assert_eq!((heard.take(), entry(&menu).shown.as_str()), (vec!["row hair = softer".to_owned()], "Softer"));
+    let again = Heard::default();
+    let _menu = Menu::new(&at.0, at.0.join("controls.ini"), Box::new(again.clone()));
+    assert!(again.take().contains(&"row hair = softer".to_owned()));
+    let off = SETTINGS[upscaler].choices.iter().position(|c| c.value == 0.0).unwrap();
+    menu.change(&[(upscaler, Some(off))]);
+    go(&mut menu, item);
+    let row = entry(&menu);
+    assert_eq!((row.under, row.idle), (Some((i18n::lookup("look.res.needs_upscaler").unwrap().to_owned(), Tone::Info)), true));
 }
 
 /// The row of the speed limiter is on the page of the controls, off by itself, counts at once and is said again at the next start.
