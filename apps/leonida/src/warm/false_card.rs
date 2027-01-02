@@ -18,7 +18,8 @@ const CARD: &str = "LEONIDA_TEST_FALSE_CARD";
 /// latter twice), `lose-kept-always`; `gone:<n>`: the card is gone for good once so many are made; `dry`: no memory again and again, behind one that was made;
 /// `low:<n>`: once so many are made there is memory for one process alone; `spent:<n>`: and for none at all; `hangs`; `takes-long`: nothing, but the time in which one has to be finished is short.
 /// Of a whole first start (`first-start`, [`FirstStart`]) besides: `meets:<n>`: the game met so many more before it; `free:<GiB>` as it begins (8 otherwise), on `day:<n>` (0 otherwise); `alone`: no
-/// game comes behind it.
+/// game comes behind it; `card:<name>`: another card, with the same driver; `gone-before`: its compiled pipelines are not there any more; `left-by-2.2.7:<n>`: only so many are, all are marked and the list is noted as
+/// made, as that version left one begun again and stopped; `lost-by-2.2.7:<n>`: only so many are, and no more are marked, as it left one the card was lost over.
 const GOES_WRONG: &str = "LEONIDA_TEST_FALSE_CARD_WRONG";
 const THESE: &str = "LEONIDA_TEST_FALSE_CARD_THESE";
 const STORE: &str = "LEONIDA_TEST_FALSE_CARD_STORE";
@@ -40,7 +41,12 @@ fn said_in(all: &str, what: &str) -> Option<String> {
 
 /// Whether a compiled pipeline of the false card is on the drive (`None` without one).
 pub(super) fn blobs_kept() -> Option<bool> {
-    Some(size(card()?.join("kept")) > 0)
+    Some(size(kept_by(&card()?, wrong("card"))) > 0)
+}
+
+/// The list of those that are on the drive for this card, or for the other.
+fn kept_by(at: &Path, other: Option<String>) -> PathBuf {
+    at.join(format!("kept{}", other.unwrap_or_default()))
 }
 
 /// A hundredth of it over the false card: nobody waits there.
@@ -100,6 +106,7 @@ fn a_process() {
     // (Those that run just now have a file each.)
     let runs = at.join("runs");
     let own = runs.join(std::process::id().to_string());
+    let on_the_drive = kept_by(&at, wrong("card"));
     std::fs::create_dir_all(&runs).and_then(|()| std::fs::write(&own, "")).unwrap();
     let ends = || drop(std::fs::remove_file(&own));
     let unanswered = |why: NoAnswer| -> ! {
@@ -133,10 +140,10 @@ fn a_process() {
                 crash()
             }
             // (Those that are kept already are passed over.)
-            let kept = std::fs::read_to_string(at.join("kept")).unwrap_or_default();
+            let kept = std::fs::read_to_string(&on_the_drive).unwrap_or_default();
             for n in four {
                 if !kept.lines().any(|line| line.parse() == Ok(*n)) {
-                    grows(at.join("kept"), &format!("{n:04}\n"));
+                    grows(on_the_drive.clone(), &format!("{n:04}\n"));
                 }
                 say(format!("made {n} 0.10 1"));
             }
@@ -187,7 +194,7 @@ fn a_process() {
             ends();
             std::process::exit(0xC000_013A_u32 as i32)
         }
-        grows(at.join("kept"), &format!("{n:04}\n"));
+        grows(on_the_drive.clone(), &format!("{n:04}\n"));
         if low_from.is_some_and(|from| size(at.join("made")) >= from * 5) {
             std::fs::write(at.join("low"), "").unwrap();
         }
@@ -212,6 +219,16 @@ impl crate::first_start::Steps for FirstStart {
     }
     fn kept(&mut self, pipelines: &Path, identity: &str) -> bool {
         no_blobs_to_keep(pipelines, identity) || blobs_kept() == Some(true)
+    }
+    fn card(&mut self) -> Option<String> {
+        Some(format!("card-{}", wrong("card").unwrap_or_default()))
+    }
+    fn mostly_gone(&mut self, pipelines: &Path, _identity: &str) -> Option<bool> {
+        let there = std::fs::read_to_string(kept_by(&card()?, wrong("card"))).ok()?.lines().collect::<HashSet<_>>().len();
+        Some(there * 2 < known::keys(pipelines).len())
+    }
+    fn gone(&mut self, pipelines: &Path, identity: &str) {
+        forget_marks(pipelines, identity);
     }
     fn make(&mut self, _from: PathBuf) -> Result<()> {
         let ended = run(Some(4), None, false, false, None, false, &[], &preparation());
@@ -307,6 +324,23 @@ fn starts(name: &str, count: usize, each: &[(&str, &str)]) -> Vec<Came> {
     std::fs::create_dir_all(at.join("game")).unwrap();
     let mut count = count;
     let came = each.iter().map(|(wrong, outside)| {
+        if said_in(wrong, "gone-before").is_some() {
+            std::fs::remove_file(kept_by(&at, None)).unwrap();
+        }
+        for (what, cut_too) in [("left-by-2.2.7", &["kept"][..]), ("lost-by-2.2.7", &["kept", "pipelines/warm-done.txt"])] {
+            let Some(left) = said_in(wrong, what) else { continue };
+            if what.starts_with("left") {
+                // (It was begun again behind its `done`, and cut off.)
+                let note = at.join("pipelines/recipes-done.txt");
+                let text = std::fs::read_to_string(&note).unwrap();
+                let done = text.lines().find_map(|line| line.strip_prefix("done ")).unwrap();
+                std::fs::write(&note, format!("{text}started {done}\n")).unwrap();
+            }
+            for file in cut_too.iter().map(|file| at.join(file)) {
+                let text = std::fs::read_to_string(&file).unwrap();
+                std::fs::write(&file, text.lines().take(left.parse().unwrap()).map(|line| format!("{line}\n")).collect::<String>()).unwrap();
+            }
+        }
         count += said_in(wrong, "meets").map_or(0, |more| more.parse::<usize>().unwrap());
         for file in ["lost", "stores", "shortages", "low"] {
             let _ = std::fs::remove_file(at.join(file));
@@ -331,7 +365,7 @@ fn starts(name: &str, count: usize, each: &[(&str, &str)]) -> Vec<Came> {
         let of_it = ["The pipeline list", "pipelines: the "];
         let said = text.lines().filter(|line| of_it.iter().any(|of| line.starts_with(of))).next_back().unwrap_or_default().to_owned();
         let now = text.lines().filter_map(|line| line.split_once(" made in ")?.0.parse().ok()).next_back().unwrap_or_default();
-        let [made, kept] = ["made", "kept"].map(|file| std::fs::read_to_string(at.join(file)).unwrap_or_default().lines().collect::<HashSet<_>>().len());
+        let [made, kept] = [at.join("made"), kept_by(&at, said_in(wrong, "card"))].map(|file| std::fs::read_to_string(file).unwrap_or_default().lines().collect::<HashSet<_>>().len());
         Came { done: part[0].parse().unwrap(), bad, lost: part[2].parse().unwrap(), shortages: part[3].parse().unwrap(), stores: part[4].parse().unwrap(), next: part[5].to_owned(), why: part[6].to_owned(), said, now, made, kept }
     });
     let came = came.collect();
@@ -459,12 +493,32 @@ const FIRST_STARTS: &[Scene] = &[
     ("stopped-again-and-again-alone", ALL, &[("alone,stop:20", ""), ("alone,stop:20", ""), ("alone,stop:20", ""), ("alone", "")], |c| {
         began(c) == "mmmm" && is_all(&c[3], ALL) && c[3].now == ALL - c[2].done
     }),
+    // All of it is made, and then it is gone (another card, or the folder was deleted). What is begun for it again and ends early goes on at the next start, and
+    // makes what is left, no more.
+    ("made-and-gone", ALL, &[("", ""), ("gone-before,gone:220", ""), ("", ""), ("", "")], |c| {
+        began(c) == "mmm-" && c[1].why.contains("the graphics card was lost") && (60..ALL).contains(&c[1].kept) && c[1].done < ALL && is_all(&c[2], ALL) && c[2].now == ALL - c[1].done
+    }),
+    ("made-and-gone-and-stopped", ALL, &[("", ""), ("gone-before,stop:57", ""), ("", ""), ("", "")], |c| {
+        began(c) == "mmm-" && (1..ALL).contains(&c[1].kept) && c[1].done < ALL && is_all(&c[2], ALL) && c[2].now == ALL - c[1].done
+    }),
+    // So an older version left it, and noted it as made. The first start of this one sees that, and makes it; the next has nothing to do.
+    ("left-by-an-older-version", ALL, &[("", ""), ("left-by-2.2.7:60", ""), ("", "")], |c| began(c) == "mm-" && is_all(&c[1], ALL)),
+    // With more than half of them there nobody counts them as missing; but one was begun behind the `done`, and that is enough to have the last step make the others.
+    ("left-so-with-most-of-it-there", ALL, &[("", ""), ("left-by-2.2.7:137", ""), ("", "")], |c| began(c) == "mm-" && is_all(&c[1], ALL) && c[1].now == 0),
+    ("lost-by-an-older-version", ALL, &[("", ""), ("lost-by-2.2.7:13", ""), ("", "")], |c| began(c) == "mm-" && is_all(&c[1], ALL)),
+    // Two cards with one driver, by turns. What was begun for the second and stopped is not taken for made once the first has all of its own, and neither is
+    // gone over again each time.
+    ("two-cards", ALL, &[("", ""), ("card:b,stop:57", ""), ("", ""), ("", ""), ("card:b", ""), ("card:b", ""), ("", "")], |c| {
+        began(c) == "mmm-m--" && (ALL / 2..ALL).contains(&c[1].kept) && [2, 4].iter().all(|&n| is_all(&c[n], ALL))
+    }),
+    // That is asked once. Where it does not help (here most are deleted again), no start behind it makes all of it anew.
+    ("most-of-it-gone-again-and-again", ALL, &[("", ""), ("left-by-2.2.7:60", ""), ("left-by-2.2.7:60", ""), ("left-by-2.2.7:60", "")], |c| began(c) == "mm--"),
 ];
 
 /// What a start says of the next one is what that one does, where nothing changed between them (`words`: of each start).
 fn keeps_its_word(came: &[Came], words: &[String]) -> bool {
     came.iter().zip(&came[1..]).zip(&words[1..]).all(|((one, next), words)| {
-        let changed = ["meets", "free", "day"].iter().any(|what| said_in(words, what).is_some());
+        let changed = ["meets", "card", "gone-before", "free", "day", "left-by-2.2.7", "lost-by-2.2.7"].iter().any(|what| said_in(words, what).is_some());
         let goes_on = ["tries again.", "goes on from there.", "the next start goes on.", "the next one goes on); the game starts without it."].iter().any(|then| one.said.ends_with(then));
         let rests = ["for now", "could not be set up (the PC had no memory", "nothing to make", "the next start of the game goes without it"].iter().any(|then| one.said.contains(then));
         changed || (!goes_on || !next.why.is_empty()) && (!rests || next.why.is_empty())

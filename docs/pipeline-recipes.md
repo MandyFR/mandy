@@ -36,7 +36,11 @@ any of them makes the first start due again:
   is not there is compiled;
 - **pipelines the game met while playing** that no precompile has made yet: the game writes them in the book (or,
   for the pipelines it makes that the title never created, in `learned-pipelines.bin`), and the next start makes
-  them first (`pipelines: the game met pipelines while playing that are not made yet: <n>`).
+  them first (`pipelines: the game met pipelines while playing that are not made yet: <n>`);
+- **compiled files that are gone** (their folder was deleted, or this is another card with the same driver): the list is
+  compiled again. The note then no longer says that it is made, so that one cut off goes on at the next start. Versions
+  up to 2.2.7 could leave such a list unfinished for good. So it is looked once for each list and card (`looked`): where
+  less than half of the files are there, or a start behind the note did not end well, the list is gone over again.
 
 A first start the player closed, or one cut short (a crash, the PC turned off), is taken up again at the next start.
 After three of those in a row one start goes into the game without it, and the one behind that goes on: it is no
