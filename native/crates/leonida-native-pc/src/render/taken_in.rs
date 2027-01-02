@@ -86,10 +86,86 @@ struct Calls {
     heaps: [Option<ID3D12DescriptorHeap>; 2],
 }
 
-/// Whether each compute program is called too, not only set (`LEONIDA_NATIVE_TAKEN_IN_CALLS=1`).
+/// Whether each compute program is called too, not only set (`LEONIDA_NATIVE_TAKEN_IN_CALLS`: `1`, or `noughts`).
 fn calls_too() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LEONIDA_NATIVE_TAKEN_IN_CALLS").is_ok_and(|v| v.trim() == "1"))
+    how() != 0
+}
+
+/// Nought: no calls. 1: with nothing set but the program. 2: with what the last call of whoever draws had set ([`Said`]).
+fn how() -> u8 {
+    static HOW: OnceLock<u8> = OnceLock::new();
+    *HOW.get_or_init(|| match std::env::var("LEONIDA_NATIVE_TAKEN_IN_CALLS").as_deref().map(str::trim) {
+        Ok("noughts") => 1,
+        Ok("1") => 2,
+        _ => 0,
+    })
+}
+
+/// What a real call had set.
+pub(super) struct Said {
+    at: Instant,
+    heaps: [Option<ID3D12DescriptorHeap>; 2],
+    signature: usize,
+    /// Which parameters, of which kind (constants, a shader's, unordered, a table: the recorder's order) and where.
+    sets: (u64, [u8; 64], [u64; 64]),
+    /// The root constants: at which parameter and how many, and the words.
+    words: ([(u32, u32); 2], [[u32; 64]; 2]),
+}
+
+static SAID: std::sync::Mutex<std::collections::BTreeMap<usize, std::sync::Arc<Said>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[inline]
+pub(super) fn says_too() -> bool {
+    how() == 2
+}
+
+/// A pipeline was called with these. (Not those of the thread beside, and each twice a second at the most.)
+pub(super) fn said(state: usize, what: impl FnOnce() -> Said) {
+    if std::thread::current().name() == Some("pc-noted") {
+        return;
+    }
+    let mut all = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if all.get(&state).is_none_or(|s| s.at.elapsed() >= Duration::from_millis(500)) {
+        all.insert(state, std::sync::Arc::new(what()));
+    }
+}
+
+impl Said {
+    pub(super) fn new(heaps: [Option<ID3D12DescriptorHeap>; 2], signature: usize, sets: (u64, [u8; 64], [u64; 64]), words: ([(u32, u32); 2], [[u32; 64]; 2])) -> Said {
+        Said { at: Instant::now(), heaps, signature, sets, words }
+    }
+
+    /// The one of a pipeline with this root signature, if it is of these last two seconds: what it names is there still.
+    fn of(state: &ID3D12PipelineState, root: &ID3D12RootSignature) -> Option<std::sync::Arc<Said>> {
+        use windows::core::Interface;
+        let said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&(state.as_raw() as usize)).cloned()?;
+        (said.signature == root.as_raw() as usize && said.at.elapsed() < Duration::from_secs(2)).then_some(said)
+    }
+
+    /// # Safety
+    /// The list records, and has the root signature these were set for.
+    unsafe fn set(&self, list: &ID3D12GraphicsCommandList) {
+        let (valid, kinds, values) = &self.sets;
+        for param in (0..64u32).filter(|p| valid & 1 << p != 0) {
+            let value = values[param as usize];
+            // SAFETY: as they were set for the card.
+            unsafe {
+                match kinds[param as usize] {
+                    0 => list.SetComputeRootConstantBufferView(param, value),
+                    1 => list.SetComputeRootShaderResourceView(param, value),
+                    2 => list.SetComputeRootUnorderedAccessView(param, value),
+                    _ => list.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value }),
+                }
+            }
+        }
+        for (&(param, n), words) in self.words.0.iter().zip(&self.words.1) {
+            // (Those behind a view are among the above.)
+            if n != 0 && param < 64 && valid & 1 << param == 0 {
+                // SAFETY: as above; `n` of the words are there.
+                unsafe { list.SetComputeRoot32BitConstants(param, n, words.as_ptr().cast(), 0) };
+            }
+        }
+    }
 }
 
 impl Calls {
@@ -154,11 +230,25 @@ impl Lane {
                 self.list.SetDescriptorHeaps(&calls.heaps);
             }
             let began = Instant::now();
-            let mut last = began;
+            let (mut last, mut heaps) = (began, [None; 2]);
             for (state, root) in states {
                 self.list.SetPipelineState(state);
                 if let (Some(calls), Some(root)) = (&self.calls, root) {
+                    let said = says_too().then(|| Said::of(state, root));
+                    if matches!(said, Some(None)) {
+                        continue;
+                    }
+                    if let Some(Some(said)) = &said {
+                        // (Before the signature, which opens them.)
+                        let now = said.heaps.each_ref().map(|h| h.as_ref().map(windows::core::Interface::as_raw));
+                        if std::mem::replace(&mut heaps, now) != now {
+                            self.list.SetDescriptorHeaps(&said.heaps);
+                        }
+                    }
                     self.list.SetComputeRootSignature(root);
+                    if let Some(Some(said)) = &said {
+                        said.set(&self.list);
+                    }
                     self.list.ExecuteIndirect(&calls.signature, 1, &calls.noughts, 0, None, 0);
                 }
                 let now = Instant::now();
@@ -197,7 +287,7 @@ pub(super) fn work(device: &ID3D12Device, in_use: &dyn Fn() -> Vec<InUse>) {
     if calls_too() {
         lane.calls = Calls::new(device).inspect_err(|e| tracing::warn!("PC renderer: no calls beside the frame: {e}")).ok();
     }
-    tracing::info!("PC renderer: the driver's new versions of programs are taken in beside the frame ({SWITCH}), each compute program {}", if lane.calls.is_some() { "called too" } else { "set" });
+    tracing::info!("PC renderer: the driver's new versions of programs are taken in beside the frame ({SWITCH}), each compute program {}", if says_too() && lane.calls.is_some() { "called too, with what the last call had set" } else if lane.calls.is_some() { "called too" } else { "set" });
     let (mut states, mut asked, mut at_it) = (Vec::<InUse>::new(), None::<Instant>, None::<Instant>);
     loop {
         if super::driver::lately() >= AT_IT {

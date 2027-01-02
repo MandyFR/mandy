@@ -849,6 +849,8 @@ struct Set {
     signature: usize,
     system: bool,
     values: [u64; 64],
+    /// What kind ([`Kind`]) each is.
+    kinds: [u8; 64],
     /// Parameters of `values` that were set for this signature.
     valid: u64,
     /// The table (its stamp) and the entry a value was found by, where that would find the same again ([`Recorder::lasts`]).
@@ -860,7 +862,7 @@ struct Set {
 
 impl Default for Set {
     fn default() -> Self {
-        Set { signature: 0, system: false, values: [0; 64], valid: 0, from: [(0, 0); 64], blocks: [(NONE, 0); 2], words: [[0; 64]; 2] }
+        Set { signature: 0, system: false, values: [0; 64], kinds: [0; 64], valid: 0, from: [(0, 0); 64], blocks: [(NONE, 0); 2], words: [[0; 64]; 2] }
     }
 }
 
@@ -2156,6 +2158,10 @@ impl Recorder {
         // SAFETY: as above.
         unsafe { list.ExecuteIndirect(&r.signatures[kind], 1, buffer, at, None, 0) };
         super::taken_in::called(began, &|| self.program.as_ref().map(|(_, p)| p.names()).unwrap_or_default());
+        if kind == 2 && super::taken_in::says_too() {
+            let set = &self.sets[1];
+            super::taken_in::said(self.state, || super::taken_in::Said::new(r.views.heaps(), set.signature, (set.valid, set.kinds, set.values), (set.blocks, set.words)));
+        }
         self.tally.indirect += 1;
         true
     }
@@ -2658,6 +2664,7 @@ impl Recorder {
         }
         set.valid |= bit;
         set.values[param as usize] = value;
+        set.kinds[param as usize] = kind as u8;
         set.from[param as usize] = (0, 0);
         let handle = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value };
         // SAFETY: a parameter of the root signature in place, of this kind (the plan is made with it), and a value for it.
