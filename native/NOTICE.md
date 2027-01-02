@@ -1851,6 +1851,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `../apps/leonida/src/title_fixes/script_repairs.rs` and its folder (the repairs of the title's scripts, for both engines)
 
 - From [EngineHook](https://git.gtahub.st/system/EngineHook-archive) 3.2.0 (GPL-3.0-or-later), by the EngineHook authors: the places and the repairs.
+- From EngineHook 3.5.1 (`d6218c2`, GPL-3.0-or-later), by the EngineHook authors: 28 more places where a script counts updates, and their nine numbers.
 
 `crates/leonida-native-pc/src/render/busy.rs` (the busiest threads in the log)
 
