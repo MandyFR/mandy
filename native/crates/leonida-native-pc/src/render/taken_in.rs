@@ -88,6 +88,7 @@ impl Lane {
         unsafe {
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+            super::ours::recording(&allocator, &list);
             list.Close()?;
             Ok(Lane { allocator, list })
         }
