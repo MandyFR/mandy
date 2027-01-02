@@ -61,6 +61,7 @@ const PACK: &str = "render.pack";
 /// on RX 6000 cards the program that cuts out the projected decals says of every one of its places that it differs between the lanes;
 /// on every card the balance of what the tiles of the sun's ray traced shadows cost goes round its twelve slices and no further;
 /// the leaves that come off plants run as a dispatch that is folded where it has too many groups on one side;
+/// the simulated water near the player moves as fast at every setting of it;
 /// and what the programs do twice they can do once, where it is asked for: [`ASKED`], `pack/README.md`.)
 const PACK_IS: u32 = 8;
 /// What spares the driver of one kind of card (the word begins so), by the switch of the converter that takes it off and its name here; for every card
@@ -135,8 +136,9 @@ const ASKED: &[(&str, &str, &str)] = &[
 /// another word, in front of that one.)
 /// (Of number 8 the line of every card stands in front of all others: since .9 a pack has what .1 to .7 brought, each to its cards, and every program made by the
 /// converter that does once what it did twice. Builds that were tried gave that word out before the sun's ray traced shadows walked with one ray query: with
-/// .10 a pack has those, too. With .13 what it did twice it does twice again, as in the packs of number 7, but where it is asked for otherwise ([`ASKED`]); .11 and
-/// .12 are promised to others. What changes the pack after it and before a release takes the next word in front again.)
+/// .10 a pack has those, too. With .13 what it did twice it does twice again, as in the packs of number 7, but where it is asked for otherwise ([`ASKED`]), and
+/// the simulated water moves as fast at every setting. .11 and .12 are promised to others. What changes the pack after it and before a release takes the next word in
+/// front again.)
 const AGAIN: &[(u32, &str, &str)] = &[
     (8, "", ".13"),
     (3, "amd-64-rdna2", ".1"),
