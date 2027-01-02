@@ -48,6 +48,7 @@ const report = (mods: ModStatus[]): ModsReport => ({
   history: { undo: null, versions: [], bytes: 0, most: 1 },
   settings: [],
   recovery: { failed: false, last: null, good: null },
+  order: { rows: [], first: [], hosted: [], own: false },
 })
 
 function setup(
@@ -105,6 +106,7 @@ function setup(
       checkModRelease,
       switchMods,
       modProfile,
+      saveModOrder: vi.fn(answer),
       backToGoodMods: vi.fn(answer),
       modsFailureSeen: vi.fn(() => Promise.resolve()),
       modSettings,

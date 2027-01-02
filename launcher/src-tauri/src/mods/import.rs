@@ -933,7 +933,7 @@ fn places_of(taken: &[(usize, String)]) -> Result<BTreeSet<String>> {
     let (mut places, mut folders) = (BTreeSet::new(), BTreeSet::new());
     for (_, to) in taken {
         let lower = to.to_lowercase();
-        if lower == MANIFEST {
+        if lower == MANIFEST || lower == super::order::FILE {
             return Err(refuse(Why::MandyFile, to));
         }
         let mut above = parent(&lower);

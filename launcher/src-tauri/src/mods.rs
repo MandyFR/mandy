@@ -25,6 +25,7 @@ pub mod import;
 mod ini;
 pub mod options;
 mod pe;
+pub mod order;
 pub mod profiles;
 pub mod recovery;
 pub mod releases;
@@ -554,6 +555,8 @@ pub struct Report {
     pub profiles: Option<profiles::Summary>,
     /// The mods with settings of their own (`mods/options.rs`): the first file the game loads each by.
     pub settings: Vec<String>,
+    /// The order the game loads the files in.
+    pub order: order::Order,
     /// What to try when a mod spoils the game.
     pub recovery: recovery::Summary,
     /// The change that can be taken back, and the versions from before the updates.
@@ -734,7 +737,7 @@ fn report_for(entries: &[Mod], dir: &Path) -> Result<Report> {
     let loaded = mods.iter().map(|status| status.files.clone()).chain(imported.iter().map(|status| status.files.clone()));
     let loaded = loaded.chain(others.iter().map(|item| vec![item.name.clone()]));
     let settings = loaded.filter(|files| options::has(dir, files)).filter_map(|files| files.into_iter().next()).collect();
-    Ok(Report { folder: dir.to_owned(), mods, imported, others, settings, profiles: None, recovery: recovery::Summary::default(), history: history::Summary::default() })
+    Ok(Report { folder: dir.to_owned(), mods, imported, others, settings, order: order::summary(dir)?, profiles: None, recovery: recovery::Summary::default(), history: history::Summary::default() })
 }
 
 /// The catalogue's mods and their state in `dir` (a withdrawn one only where its files are there), the other ones
@@ -940,7 +943,7 @@ fn write_mod(entry: &Mod, dir: &Path, fetch: &mut dyn FnMut(&Asset) -> Result<Fi
     for (source, to) in plan {
         let rel = safe_relative(&to)?;
         let key = slashed(&rel).to_lowercase();
-        ensure!(key != MANIFEST.to_lowercase(), "{} would replace the launcher's record: nothing was written", entry.name);
+        ensure!(key != MANIFEST && key != order::FILE, "{} would replace a file of the launcher's: nothing was written", entry.name);
         ensure!(seen.insert(key), "{} puts two files at {to}: nothing was written", entry.name);
         planned.push((source, rel));
     }

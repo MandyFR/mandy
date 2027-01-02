@@ -122,6 +122,16 @@ export function sampleMods(): ModsReport {
     others: [{ name: 'MyOwnMod.asi', enabled: true, size: 184_320, conflict: false }],
     profiles: { active: 'Default', saved: ['Photos'], pending: false },
     history: { undo: null, versions: [], bytes: 0, most: 512 * 1024 ** 2 },
+    order: {
+      rows: [
+        { name: 'MyOwnMod.asi', title: 'MyOwnMod.asi', on: true },
+        { name: 'SampleHook.dll', title: 'Sample hook', on: true },
+        { name: 'z.dll', title: 'z.dll', on: false },
+      ],
+      first: [{ name: 'dxgi.dll', title: 'dxgi.dll', on: true }],
+      hosted: [{ title: 'Sample plugin', host: 'ViceHook.dll' }],
+      own: false,
+    },
     recovery: {
       failed: false,
       last: { name: 'Sample hook', files: ['SampleHook.dll'] },

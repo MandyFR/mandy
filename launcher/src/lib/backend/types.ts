@@ -584,6 +584,7 @@ export interface ModsReport {
   others: ModFile[]
   /** Null when their file cannot be read. */
   profiles: ModProfiles | null
+  order: ModOrder
   recovery: ModRecovery
   history: ModHistory
   /** The mods with settings of their own: the first of each one's `files`. */
@@ -606,6 +607,25 @@ export interface ModSheet {
   /** Names the file as it was read: it is written only while it is still that one. */
   sha256: string
   entries: ModSetting[]
+}
+
+/** A file of the mods folder the game loads, and the mod's name. */
+export interface ModOrderRow {
+  name: string
+  title: string
+  on: boolean
+}
+
+/** The order the game loads them in (mods/order.rs). */
+export interface ModOrder {
+  /** Those the player may order, as the game loads them. */
+  rows: ModOrderRow[]
+  /** They load before the game, whatever the order. */
+  first: ModOrderRow[]
+  /** Loaded by another mod, its `host`. */
+  hosted: { title: string; host: string }[]
+  /** The player made an order; otherwise it is by name. */
+  own: boolean
 }
 
 /** What to try when a mod spoils the game (mods/recovery.rs). */

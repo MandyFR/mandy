@@ -54,7 +54,7 @@ async function openMods(options: TestBackendOptions = {}) {
 
 const row = (id: string): HTMLElement => document.querySelector<HTMLElement>(`[data-mod="${id}"]`)!
 
-type Section = 'Installed' | 'Browse' | 'Updates' | 'Profiles' | 'Recovery'
+type Section = 'Installed' | 'Browse' | 'Updates' | 'Profiles' | 'Recovery' | 'Load order'
 
 /** Opens a section of the page. */
 async function go(section: Section): Promise<void> {
@@ -92,6 +92,7 @@ describe('the Mods page', () => {
       'Updates 1',
       'Profiles',
       'Recovery',
+      'Load order',
     ])
     await go('Browse')
     expect(nav.getByRole('button', { name: 'Browse' })).toHaveAttribute('aria-pressed', 'true')
@@ -571,6 +572,27 @@ describe('what can be done with the mods that are there', () => {
     expect(back).toBeDisabled()
     await user.click(card.getByRole('button', { name: 'Undo' }))
     expect(stores.mods.report!.others[0]!.enabled).toBe(true)
+  })
+
+  test('Load order: a mod goes up or down, the focus with it, and by name again', async () => {
+    const t = await openMods()
+    const user = userEvent.setup()
+    await go('Load order')
+    const card = within(screen.getByRole('region', { name: 'Load order' }))
+    const rows = () => within(card.getAllByRole('list')[0]!).getAllByRole('listitem')
+    expect(card.getByText('Loaded by ViceHook.dll, which decides when.')).toBeInTheDocument()
+    expect(card.queryByRole('button', { name: 'Move Sample plugin up' })).toBeNull()
+    expect(card.queryByRole('button', { name: 'By name again' })).toBeNull()
+    expect(card.getByRole('button', { name: 'Move MyOwnMod.asi up' })).toBeDisabled()
+    await user.click(card.getByRole('button', { name: 'Move Sample hook up' }))
+    expect(t.calls.saveModOrder!.at(-1)![1]).toEqual(['SampleHook.dll', 'MyOwnMod.asi', 'z.dll'])
+    await waitFor(() => expect(rows()[0]).toHaveTextContent('Sample hook'))
+    expect(card.getByRole('status')).toHaveTextContent('Sample hook: 1 of 3')
+    // It is the first now, and can only go down.
+    await waitFor(() => expect(card.getByRole('button', { name: 'Move Sample hook down' })).toHaveFocus())
+    await user.click(card.getByRole('button', { name: 'By name again' }))
+    expect(t.calls.saveModOrder!.at(-1)![1]).toBeNull()
+    await waitFor(() => expect(rows()[0]).toHaveTextContent('MyOwnMod.asi'))
   })
 
   test('after a game that ended with an error with mods on, one without them is offered, once', async () => {

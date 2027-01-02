@@ -22,6 +22,10 @@ of its catalogue there, and imports the ones you bring (a `.dll`, an `.asi`, the
 holds one): it shows what is in them first, and can turn them off and remove them afterwards. This page is about Lua mods
 only.
 
+They load by name. `mods-order.txt` in that folder changes it: one file name to a line, `#` before a remark. The listed
+files load in that order and the others after them, by name; a file under the name of a library of Windows' loads before
+them all, and the `.asi` files beside `ViceHook.dll` are still left to it. The launcher writes it (*Mods > Load order*).
+
 ## Trying it
 
 1. The Lua mods are in every build; for screenshots, build with diagnostics

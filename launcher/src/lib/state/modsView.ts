@@ -31,7 +31,7 @@ export function kindsOf(mods: readonly ModStatus[]): ModKind[] {
 }
 
 /** The sections of the page, in its order. */
-export const SECTIONS = ['installed', 'browse', 'updates', 'profiles', 'recovery'] as const
+export const SECTIONS = ['installed', 'browse', 'updates', 'profiles', 'recovery', 'order'] as const
 export type ModSection = (typeof SECTIONS)[number]
 
 /** What the last change was, in a sentence with the mod's name. */

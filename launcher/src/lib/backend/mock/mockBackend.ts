@@ -408,6 +408,12 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
       noted(on ? 'on' : 'off', nameOf(files[0]!), next)
       return Promise.resolve({ report: mods, kept: [] })
     },
+    saveModOrder: (_exe, names) => {
+      const place = (row: { name: string }): number => names?.indexOf(row.name) ?? 0
+      const rows = [...mods.order.rows].sort((a, b) => (names ? place(a) - place(b) : a.name < b.name ? -1 : 1))
+      mods = { ...mods, order: { ...mods.order, rows, own: names !== null } }
+      return Promise.resolve({ report: mods, kept: [] })
+    },
     backToGoodMods: () => {
       const { recovery } = mods
       const good = { on: [], off: [], gone: recovery.good?.gone ?? [] }

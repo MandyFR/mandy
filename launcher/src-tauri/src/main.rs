@@ -911,6 +911,20 @@ async fn switch_mods(state: State<'_, Launcher>, leonida_exe: PathBuf, files: Ve
     .map_err(|error| error.to_string())?
 }
 
+/// Makes `names` the order the game loads the mods folder's files in; `None`: by name again (`mods/order.rs`).
+#[tauri::command]
+async fn save_mod_order(state: State<'_, Launcher>, leonida_exe: PathBuf, names: Option<Vec<String>>) -> Reply<mods::Outcome> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply(mod_operation(&state, &leonida_exe, |dir| match &names {
+            Some(names) => mods::order::save(dir, names).map(|()| Vec::new()),
+            None => mods::order::reset(dir).map(|()| Vec::new()),
+        }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// Turns on the mods of the last game that ended well, and the others off (`mods/recovery.rs`).
 #[tauri::command]
 async fn back_to_good_mods(state: State<'_, Launcher>, leonida_exe: PathBuf) -> Reply<mods::Outcome> {
@@ -2009,6 +2023,7 @@ fn main() {
             playtime_seconds,
             reset_playtime,
             switch_mods,
+            save_mod_order,
             back_to_good_mods,
             mods_failure_seen,
             mod_settings,

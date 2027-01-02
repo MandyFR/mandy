@@ -28,6 +28,7 @@ export interface ModsDeps {
     | 'checkModRelease'
     | 'switchMods'
     | 'modProfile'
+    | 'saveModOrder'
     | 'backToGoodMods'
     | 'modsFailureSeen'
     | 'modSettings'
@@ -190,6 +191,11 @@ export class ModsStore {
     return this.#change('', (exe) => this.#deps.commands.modProfile(exe, action, active), {
       failed: t('mods.notice.profile_failed'),
     })
+  }
+
+  /** Makes `names` the order the game loads the files in; null: by name again. */
+  async saveOrder(names: string[] | null): Promise<boolean> {
+    return this.#change('', (exe) => this.#deps.commands.saveModOrder(exe, names), { failed: t('mods.order.failed') })
   }
 
   /** Turns on the mods of the last game that ended well, and the others off. */

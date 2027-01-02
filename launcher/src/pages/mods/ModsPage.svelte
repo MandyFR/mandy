@@ -28,6 +28,7 @@
   import ModCard from './ModCard.svelte'
   import ModRow from './ModRow.svelte'
   import ModSettings from './ModSettings.svelte'
+  import OrderCard from './OrderCard.svelte'
   import ProfilesCard from './ProfilesCard.svelte'
   import RecoveryCard from './RecoveryCard.svelte'
   import SettingsToggle from './SettingsToggle.svelte'
@@ -122,7 +123,7 @@
     if (section === 'installed') return t('mods.installed.none')
     if (section === 'updates') return t('mods.updates.none')
     if (section === 'browse') return t('mods.empty')
-    if (section === 'recovery') return null
+    if (section === 'recovery' || section === 'order') return null
     return profilesUseful ? null : t('mods.profile.none')
   })
 
@@ -133,6 +134,7 @@
     updates: 'mods.nav.updates',
     profiles: 'mods.nav.profiles',
     recovery: 'mods.nav.recovery',
+    order: 'mods.nav.order',
   }
 
   const cardOf = (): HTMLElement | null => side?.querySelector<HTMLElement>('[data-testid="mod-card"]') ?? null
@@ -487,6 +489,7 @@
     {@render shelf('mods.section.waiting', shelves.waiting, 'mods.section.waiting_body')}
     {#if section === 'profiles' && !searching && profilesUseful}<ProfilesCard />{/if}
     {#if section === 'recovery' && !searching}<RecoveryCard />{/if}
+    {#if section === 'order' && !searching}<OrderCard />{/if}
     {#if nothing}<p class="empty" role="status">{nothing}</p>{/if}
     {#if section === 'updates' && !searching}<VersionsCard />{/if}
   </div>
