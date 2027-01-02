@@ -107,6 +107,8 @@ instruction each that reads a number of ours. It has not been measured in the ga
 | `jobs` | workers look a moment longer for the next job before they sleep (below) |
 | `job_share` | every job counts for a whole worker when the engine wakes them (`LEONIDA_NATIVE_JOB_SHARE=0`: as the engine has it) |
 | `waits` | where the main thread waits long, for a long frame's line (`LEONIDA_NATIVE_WAIT_PLACES=0`: not); a main thread that looks before it sleeps (`LEONIDA_NATIVE_WAIT_LOOK`); only when asked for, where every frame waits (`LEONIDA_NATIVE_WAITS=1`) |
+| `steady_detail` | while textures are over their budget, what each was given stays as long as all that is on its way fits, a second at the most (`LEONIDA_NATIVE_STEADY_DETAIL=0`: shared out anew in every frame, as the engine has it; see "The budgets are kept to") |
+| `detail_turns` | counts how often textures change their detail while they are over their budget, and how often that was for nothing (`LEONIDA_NATIVE_DETAIL_TURNS=0`: not counted; see "The budgets are kept to") |
 | `ranges`, `tables` | two races between recording threads that a PC's speed brings out |
 | `textures` | streaming of textures names files and levels instead of memory |
 | `small` | the upscaler there is only on the console; a limit on how far the camera turns in a frame; how far reflected light reaches at the finest quality; the limit on how far apart the light's probes are, which the engine overwrote (after "ultra" every other quality was dark, dotted and slow); probes twice as far apart at "ultra" in pictures so large that a ray's 16 bits cannot name them all (above 2560x1440 the lower part had no light but that of lamps); the dark edges when aiming |
@@ -280,6 +282,22 @@ pool's size would tell it that nothing is. It hears what is in use, and the room
 budgets comes off it, for they go by the same pass. When the byte is cleared the detail comes back as the budgets allow, or by half of what the card has to
 spare. Nothing is refused for any of this: a map or a phone comes out of the same pool, and is not among what the pass goes through. The log's line says how
 often the engine was pressed, for how long and for how much.
+
+**What was given stays while it fits** (`engine/steady_detail.rs`). The pass shares the room out anew in every frame (title+0x3E44840). What a level costs it
+reckons against what the thing's textures have at that moment (title+0x3E42FF0), so what was given and has not come yet, which waits in the engine's lists
+(title+0x98D26A8), is in it: but where several things stand for one texture, once for each of them where it stays as it is, and as nothing where it goes down.
+So a pass finds room that is not there, the next finds that it gave too much, and the same textures go up and down in turn: on a card held to 7,168 MiB, along
+a drive of 14 places (4K output, DLSS Performance with preset K), 574,000 to 1,043,000 changes in six minutes, and nine in ten of them were back at what had
+been less than ten seconds before. With this it is 165,000 to 285,000, and two to three in four of them; what changes as the camera moves is counted, too.
+Now the room is reckoned with each texture that is on its way once, and while that is from nought to 24 MiB the levels stay, for a second at the most. Less than
+nought is taken away at once, and more is given at once, by the same pass. What comes of another kind of memory takes room there, and what goes of it makes none:
+the room is that of plain textures. (24, as the press ends at 64 MiB under the budget, and the engine stays 32 under it.) Where the pass does not run, nothing is
+different. On a card that is not held to a budget the engine counts what goes only once its memory is back: until then the room looks smaller than it is, and the
+levels are shared out as before. The log says now and then how often they stayed.
+**How often textures change their detail for nothing is counted** (`engine/detail_turns.rs`), where the pass weighs each texture (title+0x3E43210): how many came
+to another level than they had in the pass before, how many of them went back to one they had left less than ten seconds ago, and for how many of those the engine
+had no other use in between. The log says it every half minute, while it happens: "textures short of room changed their detail … times". It is what the engine
+decides, not what is read: a change that is taken back at once may never have been asked for from the disk. Nothing else is touched.
 
 **What makes pictures between the game's comes off the budgets** (`besides`, `Aim::beside`). It is made after the budgets, and nobody says how much of the card it
 takes, but what is neither a texture nor a buffer of the engine's can be told: on the RTX 4070 above 1450 MiB, 1800 with MVFG and 2220 with DLSS's generated

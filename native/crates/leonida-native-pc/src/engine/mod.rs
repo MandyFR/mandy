@@ -21,6 +21,7 @@ pub mod crowds;
 pub mod cutscene_bars;
 pub mod finer;
 pub mod effects;
+mod detail_turns;
 mod fast_sim;
 pub mod first_person;
 pub mod full_reflections;
@@ -52,6 +53,7 @@ pub mod shapes;
 mod shared_shader;
 mod small;
 mod sooner;
+mod steady_detail;
 mod steady_places;
 mod tables;
 mod textures;
@@ -157,6 +159,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         if let Err(why) = waits::install(base) {
             tracing::warn!("{why}; the engine waits as it did");
         }
+        detail_turns::install(base);
         order::install(base, hooks)?;
         phase_room::install(base)?;
         queue_put::install(base)?;
@@ -165,6 +168,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         view_angle::install(base)?;
         crowds::install(base, hooks)?;
         steady_places::install(crate::title::BUILD, base);
+        steady_detail::install(base);
         car_detail::install(base, hooks)?;
         rain_range::install(base, hooks)?;
         reflection_tiles::install(base, hooks)?;

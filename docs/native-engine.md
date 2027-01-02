@@ -92,6 +92,8 @@ Further changes of this engine's own to the game, each with a switch that leaves
 | `LEONIDA_NATIVE_ONE_HAND=0` | one thread at a time brings an animated object up to date |
 | `LEONIDA_NATIVE_RENDER_AMD_FIRST=0` | with one of AMD's cards what is missing is compiled before the game opens the card: AMD's driver keeps nothing of it otherwise |
 | `LEONIDA_NATIVE_OBJECT_ROOM=0` | room for 3,000 of the world's objects in full, for 60,000 things by name and for 1,100 entries of a third kind; the game has 1,500, 40,000 and 550, and ends itself when they are used up. The log says how many are in use, and how many of the 55,000 objects of the game's worker threads, which stay as they are |
+| `LEONIDA_NATIVE_STEADY_DETAIL=0` | on a card that is full, textures keep the detail they were given while it fits, for a second at the most; the game decides anew in every frame, and the same ones go up and down in turn |
+| `LEONIDA_NATIVE_DETAIL_TURNS=0` | the log no longer says how often textures changed their detail while the card is full, and how often for nothing |
 | `LEONIDA_NATIVE_LIST_ROOM=0` | room for 50,000 places in the lists of what stands in the world and in its rooms; the game has 25,000, and ends itself when a list finds no room. The log says how many were taken at the most, and what was wanted when there was no room |
 | `LEONIDA_NATIVE_HOST_CACHE=0`, `=<MiB>` | textures that leave a full card wait half a minute in the PC's memory, a quarter of it at the most |
 | `LEONIDA_NATIVE_FETCH_BACK=0` | textures Windows moved out of the card's memory are laid into it again when there is room (not on Intel's cards, unless it is `1`) |
