@@ -431,9 +431,14 @@ pub(crate) fn ours<T>(f: impl FnOnce() -> T) -> T {
 /// In place of the engine's wait for a job, whose event this is.
 extern "system" fn waits(event: usize) -> usize {
     // SAFETY: the function the call was to, with its argument.
-    let engines = || unsafe { std::mem::transmute::<usize, extern "system" fn(usize) -> usize>(WAIT.load(Acquire))(event) };
+    let engines = || super::round::sleeps(event, || unsafe { std::mem::transmute::<usize, extern "system" fn(usize) -> usize>(WAIT.load(Acquire))(event) });
     let Some(r) = RECORDS.get() else { return engines() };
+    // (A round says itself for which job the thread slept, and by the picture.)
+    let in_a_round = super::round::on();
     if !on() {
+        if in_a_round {
+            return engines();
+        }
         let began = Instant::now();
         let answer = engines();
         super::waits::for_a_recording(began, || kind_of(r, event));
@@ -448,7 +453,9 @@ extern "system" fn waits(event: usize) -> usize {
     if is {
         BATCH[at].waited.store(now() - began, Relaxed);
     }
-    super::waits::for_a_recording(when, || kind_of(r, event));
+    if !in_a_round {
+        super::waits::for_a_recording(when, || kind_of(r, event));
+    }
     answer
 }
 
@@ -460,9 +467,20 @@ fn kind_of(r: &Records, event: usize) -> Option<u32> {
     Some(unsafe { (at(n, r.kind) as *const u32).read() })
 }
 
+/// The render thread sleeps for the first of the engine's recording jobs, in `engines`: as if the engine called, whose records are memory of the test's.
+#[cfg(test)]
+pub(super) fn sleeps_for_the_first(engines: extern "system" fn(usize) -> usize) {
+    const EVENT: usize = 0x9001;
+    let r = RECORDS.get().expect("the engine's records are known");
+    // SAFETY: as above.
+    unsafe { ((r.first + DONE_AT) as *mut usize).write(EVENT) };
+    assert!(kind_of(r, EVENT).is_some() && waits_through(engines as *const () as usize) == waits as *const () as usize);
+    waits(EVENT);
+}
+
 /// What is to be called to wait for a job where the engine calls `engines`: that, or ours in front of it.
 pub(crate) fn waits_through(engines: usize) -> usize {
-    if RECORDS.get().is_none() {
+    if RECORDS.get().is_none() && !super::round::on() {
         return engines;
     }
     WAIT.store(engines, Release);
@@ -519,6 +537,25 @@ mod tests {
         assert_eq!(s.batches, 0);
         s.add(&[job(1, 0, [5, 6, 7, 27, 0]), Read { kind: 2, queued: 6 * MS, ..Read::default() }]);
         assert_eq!((s.batches, s.jobs, s.kinds[1].n, s.kinds[2].n), (1, 2, 1, 0));
+    }
+
+    /// The render thread's sleep for a job is in a long frame's line as well, whether this is on or not.
+    #[test]
+    fn a_long_frame_hears_of_the_sleep_for_a_job() {
+        extern "system" fn engines(event: usize) -> usize {
+            std::thread::sleep(Duration::from_millis(2));
+            event + 1
+        }
+        super::super::round::tests::begins_here(0, 1, 0, 0);
+        let ours = waits_through(engines as *const () as usize);
+        assert_ne!(ours, engines as *const () as usize);
+        // SAFETY: what stands for the engine's function has its signature.
+        let ours: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(ours) };
+        // (Nothing is read of a job: none of the records is the one it waits for.)
+        super::super::round::tests::no_jobs();
+        assert_eq!(ours(7), 8);
+        assert!(super::super::round::tests::under_way().2 >= 1.9);
+        super::super::round::tests::ends_here();
     }
 
     #[test]

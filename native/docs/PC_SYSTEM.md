@@ -106,6 +106,7 @@ instruction each that reads a number of ours. It has not been measured in the ga
 | `threads` | eight recording threads instead of five |
 | `jobs` | workers look a moment longer for the next job before they sleep (below) |
 | `job_share` | every job counts for a whole worker when the engine wakes them (`LEONIDA_NATIVE_JOB_SHARE=0`: as the engine has it) |
+| `round` | what the render thread did in a round that took long, and for which recording job it slept longest, for a long frame's line (`LEONIDA_NATIVE_LONG_ROUNDS=0`: not) |
 | `waits` | where the main thread waits long, for a long frame's line (`LEONIDA_NATIVE_WAIT_PLACES=0`: not); a main thread that looks before it sleeps (`LEONIDA_NATIVE_WAIT_LOOK`); only when asked for, where every frame waits (`LEONIDA_NATIVE_WAITS=1`) |
 | `ray_gather` | with ray tracing, the walk over all there is for what rays may hit is ours, with the engine's results byte for byte. Where the processor has room (12 logical processors, six fast cores) a thread of ours makes blocks of it ahead, which the engine's job takes over in their order (`LEONIDA_NATIVE_RAY_GATHER=alone`: without that thread; `=0`: the engine's own walk) |
 | `early_lists` | where the next job of a frame is not done yet, eight lists that are go to the card without waiting for 32 (`LEONIDA_NATIVE_EARLY_LISTS=0`: 32, as the engine has it) |

@@ -1977,13 +1977,50 @@ there, the nearest first, as addresses in the program. `outside of that tick the
 another one, since about then. Only its waits for jobs and for the render thread are seen: a lock, a sleep or a file it reads have no such words, and why
 the jobs took that long the line does not say. Neither is taken off what is unexplained. `LEONIDA_NATIVE_WAIT_PLACES=0`: they are not looked at.
 
-`the render thread's longest wait was 38.0 ms for the recording of lighting`: the same of the render thread, for a job of the recording by its name, for the
-main thread or its list, or for jobs of its own with the place. Then what was at work so long (`engine/longest.rs`): the render thread's phases and what it
-did from one frame's to the next, the longest job of the recording (`45.0 ms from 0.1 on`: that long after the frame's first job was queued), and the longest
-stretch of a worker from one look for a job to the next, by the engine's function it began with. Each has how long its thread was on a processor and on which
-one it began and ended. Nearly all of the time: it worked, and the processor's number tells whether on a slow core. Little of it: it stood, at a lock, in
-a call to Windows, or because others had the processors. Each is the longest that ended since about then, for the picture that came late or for the one
-behind it. The same switch leaves it out.
+`the render thread's round took 58.1 ms, 4.9 of it at work: 52.3 asleep for 71 jobs, 1.2 handing their lists over, 3.9 in 3 phases of its own, 1.2 of that
+at work (end of the frame's draws 3.5, begin of the frame's draws 0.4; the frame's end 2.1 of all), 0.2 waiting for the main thread, 0.1 for its list, 0.4
+elsewhere; it slept longest for lighting, 47.3 ms: queued at 0.2, taken at 0.3 by thread 4711, stood 12.0 ms until the lists of view 7 were there, begun at
+12.3, done at 47.9, 6 % of it at work; in it long calls of the driver 31.0 ms (12), waiting for textures 4.1 ms (1); all jobs were done 48.0 ms after the
+first was queued, 16.2 as a rule` (`engine/round.rs`): what the render thread did for this picture, for a long wait of the main thread's for it says nothing
+of what it was for. A round goes from one end of a frame to the next, cut where the renderer is through with the frame and the engine is about to have it
+shown, and each picture has the one that ended last before it: `no round of the render thread's ended for this picture` stands there if none did. As a rule
+that is its own. Where the same line has `handing the picture over` with a frame's time or more, the thread that shows pictures stood, and the round may be
+the next one's: then it explains too little. Look at the two lengths as well: a picture is counted from one that is shown to the next, and where a round is
+some milliseconds shorter the rest of the delay lies outside it. What the engine does behind the cut, it waits for the card there too, is in the round of
+the next picture. The render thread waits for the main thread and for the frame's list, queues the frame's recording jobs, sleeps for one after another,
+hands the lists of each over, and runs a few phases itself. Most of a round it sleeps. So the one job is told of that it slept for longest: moments are in
+milliseconds after the first job was queued. `stood`: a job that draws what is seen in a view cannot begin before the engine's workers have gathered that
+(`+0x317F0` is the end of it), and its thread stands until then; a job that waits for no view has no such words. `at work`: how much of the time from its
+beginning until it was done its thread was on a processor (with a job of a millisecond or more); on one with cores of two kinds `begun on a slow core`,
+`done on a slow core` or both behind it. `long calls of the driver`: a program was being set for half a millisecond or more (`taken_in.rs`); the driver may
+compile it anew there. Of those, of our waits, of what Windows was asked for and of `waiting for jobs of its own` (the render thread's, with the place
+further on in the line) the three longest are named, each from 50 microseconds on; a wait inside another counts once. Of the phases of its own the three
+longest have their times, and behind them stands the same for those. `as a rule` is the middle one of the last 31 rounds.
+
+How to read it. A large `stood` is no fault of that job's: it waited for the engine's workers, and what is late is the gathering of what that view sees.
+Then look whether the same view comes again in the next long frames. (How many processors the program and others had stands behind it in the same line, but
+over one frame that is coarse: lean on it over many frames alone.) A view's number is its place in a table of the engine's. With little `stood` the job
+itself took long: with `at work` near 100 % it had much to do, or sat on a slow core; with `at work` low it slept, and what stands behind `in it` says for
+what; if that is little too, it slept for something nobody notes: a lock, the driver, or Windows. `taken` long behind `queued` means that all recording
+threads were busy. If the round has little sleep and much `in phases of its own` or `elsewhere`, no job was late: the render thread did it itself, or stood
+there, which the time `at work` behind its phases tells apart. (`asleep until the card was so far` behind them: it waited for the card.) Much `waiting for
+the main thread` sends one on to the longest tick in the same line.
+
+What has a name there beyond what has one as a rule (the middle one of the last 31 rounds, for that much is in the usual time of a frame) is taken off what
+is unexplained, if it is longer than what was noted elsewhere: of the sleep for that job the time it stood for its view and what was noted inside it; or the
+phases of its own, if those were longer, as far as the thread was at work there or noted what it waited for. (What it noted and may have worked at, a
+program that compiles, counts once: where the two cannot be told apart too little is explained, never too much.) A job that simply had much to do has no
+such name, and stays unexplained; then `at work` is high. Programs of the lighting that a thread of ours sets (`noted.rs`) are not in it, but for the first
+time each is set. `LEONIDA_NATIVE_LONG_ROUNDS=0`: none of this is measured, and what the next paragraph has of the render thread and the recording stands in
+its place.
+
+`the render thread's longest wait was 38.0 ms for its jobs, at +0x...`: the same of the render thread, for jobs of its own with the place. Without the round
+above also for a job of the recording by its name, or for the main thread or its list. Then what was at work so long (`engine/longest.rs`): the longest
+stretch of a worker from one look for a job to the next, by the engine's function it began with; and without the round above the render thread's phases and
+what it did from one frame's to the next, and the longest job of the recording (`45.0 ms from 0.1 on`: that long after the frame's first job was queued).
+Each has how long its thread was on a processor and on which one it began and ended. Nearly all of the time: it worked, and the processor's number tells
+whether on a slow core. Little of it: it stood, at a lock, in a call to Windows, or because others had the processors. Each is the longest that ended since
+about then, for the picture that came late or for the one behind it. `LEONIDA_NATIVE_WAIT_PLACES=0` leaves it out.
 
 Whoever waits for a lock can say how long, and not for whom. Two locks of the files' textures, the books and the jobs, remember where in the code they were
 locked last (`slow::Kept`; a write of eight bytes each time). A wait of 50 ms or more for one of them has a line with the next frame, for each of the two
@@ -2291,7 +2328,8 @@ once when something is made is none of these (a pipeline: the shorter programs),
 | `LEONIDA_NATIVE_JOB_SHARE=0` | the engine's own numbers count again: without it every job counts for a whole worker when the engine decides how many to wake, so jobs that can run side by side do (`engine/job_share.rs`); the engine has five sixteenths for most |
 | `LEONIDA_NATIVE_WAIT_LOOK=<microseconds>` | the main thread looks on for so long whether its jobs are done before it sleeps (`engine/waits.rs`; it keeps a processor busy). Without it 50 where the lighting's lists are noted by themselves (12 logical processors, six fast cores), else 0; `0`: it sleeps at once, as the engine has it |
 | `LEONIDA_NATIVE_LONG_FRAMES=<ms>` | from how long on a frame can have a line of its own ("Long frames"; as a rule 50). One still has to take half as long again as the usual ones, and 6 ms more |
-| `LEONIDA_NATIVE_WAIT_PLACES=0` | a long frame's line does not say where the engine's main and render threads waited longest, nor which work took longest (`engine/waits.rs`, `engine/longest.rs`, "Long frames") |
+| `LEONIDA_NATIVE_WAIT_PLACES=0` | a long frame's line does not say where the engine's main and render threads waited longest, nor which work took longest (`engine/waits.rs`, `engine/longest.rs`, "Long frames"), and the render thread's round has no `waiting for jobs of its own` |
+| `LEONIDA_NATIVE_LONG_ROUNDS=0` | nor what the render thread did for that picture, and for which job it slept longest; the longest waits and work of the last moments stand there instead (`engine/round.rs`, "Long frames") |
 | `LEONIDA_NATIVE_WAITS=1` | says with the log's other lines where the main and the render thread wait, for how long a frame, and what the engine's workers do meanwhile (`waits: ...`). Off without it; it is only there to measure with |
 | `LEONIDA_SPARE_JOBS=0` | a thread that finds the engine's pool of jobs empty waits for one, and the engine ends the game after 10,000 looks (the usual engine's fix, `leonida-native-usual`: without this the job is one of 16,384 of ours) |
 | `LEONIDA_JOB_ROOM=0` | the engine's own number of places for its jobs, and for what somebody waits for, where the engine ends the game at once with none left (the usual engine's: four times as many each) |
