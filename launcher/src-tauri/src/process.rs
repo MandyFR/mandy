@@ -1445,6 +1445,9 @@ fn read_lines(stream: impl Read, source: &'static str, output: mpsc::Sender<Line
                     .trim_end_matches(['\n', '\r'])
                     .to_owned();
                 if output.send(Line { source, text }).is_err() {
+                    // The run is over, but a game restarted from inside it writes into the same pipes: closed, its next
+                    // `println!` would end it. Read to the end, nothing kept.
+                    let _ = std::io::copy(&mut reader, &mut std::io::sink());
                     break;
                 }
             }
@@ -4015,6 +4018,16 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             let (_, taken) = played(Kind::Play, &[nothing]);
             assert!(taken.played_secs(end).is_some_and(|secs| secs >= 590), "{nothing}");
         }
+    }
+
+    /// A game restarted from inside the game inherits the pipes: they are read on once the run no longer listens.
+    #[test]
+    fn output_nobody_takes_any_more_is_still_read_to_its_end() {
+        let (send, receive) = mpsc::channel();
+        drop(receive);
+        let mut pipe = std::io::Cursor::new(b"a line of the game\n".repeat(10_000));
+        read_lines(&mut pipe, "stdout", send);
+        assert_eq!(pipe.position(), pipe.get_ref().len() as u64);
     }
 
     /// The lines of a first start whose precompile made part of its list, then ended on `note`.
