@@ -32,6 +32,7 @@ use super::queues::Queue;
 use super::slow::{self, On};
 use super::space::buffer_desc;
 use super::stood::{self, Aside};
+use super::strayed::ByTurns;
 use crate::d3d::err;
 
 /// Steps in which memory is dealt out: to textures whose finest level is small, and to all others.
@@ -1504,18 +1505,23 @@ impl Card {
     /// does not say which. So when there is room again all textures of the files, which go first, move into new heaps, a few at a time: new memory is the
     /// card's. What stays outside after that is something else, or does not fit: only when more comes to it is it tried again. When the room runs out
     /// meanwhile they stop, and begin again once there is some for as long as the first time. (`LEONIDA_NATIVE_FETCH_BACK=0`: it stays there; `whole`: they
-    /// never stop. `LEONIDA_NATIVE_FETCH_BACK_CALM=1`: only after the card was full, and not again for [`APART`], for all of it is moved while the game goes on.)
+    /// never stop; `1,0`: by turns ([`ByTurns`]). `LEONIDA_NATIVE_FETCH_BACK_CALM=1`: only after the card was full, and not again for [`APART`], for all of it is moved while the game goes on.)
     /// On Intel's cards only if it is asked for (`1`): of 14 whose players sent the log of a lost card 4 had done it, 3 of them were in the
     /// middle of it; none of 9 of other makes had.
     pub(super) fn fetch_back(&self, outside: u64, used: u64, room: u64) {
         /// Whether they move at all, and whether they stop for want of room.
-        static ASKED: OnceLock<(bool, bool)> = OnceLock::new();
-        let (moves, stops) = *ASKED.get_or_init(|| comes_back(std::env::var("LEONIDA_NATIVE_FETCH_BACK").ok().as_deref(), super::card::intels()));
-        if self.keep_heaps.load(Relaxed) || !moves {
+        static ASKED: OnceLock<ByTurns<(bool, bool)>> = OnceLock::new();
+        let (moves, stops) = ASKED.get_or_init(|| ByTurns::read("LEONIDA_NATIVE_FETCH_BACK", |said| comes_back(said, super::card::intels()))).now();
+        if self.keep_heaps.load(Relaxed) {
             return;
         }
         let mut back = lock(&self.back);
         let (now, stayed) = *back;
+        if !moves {
+            // (Its turn is over, perhaps in the middle of a move: what has not moved yet stays where it is.)
+            back.0 = Back::No;
+            return;
+        }
         let has = ForBack::of(used, room, limit::beside(), stops);
         let mut may = lock(&self.may_back);
         let Some(next) = back_step(now, stayed, outside, has, may.look(used, room)) else { return };

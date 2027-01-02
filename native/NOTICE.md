@@ -2120,3 +2120,5 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
   upscaler's own memory, which is the idea and the measurement of the Beer fork's author, and from which size of card on.
 - After Coroq (`presentation/upscale/ngx_memory.rs`, GPL-3.0-or-later), copyright (C) 2026 the Coroq contributors: that NVIDIA's library lets another make the memory DLSS works in, by which names, and that it
   is worth the rank of what is drawn into (`render/dlss_memory.rs`). Written here, with our own books and tests.
+- After Darner (`52dcea8b2`, `439db16b4`, by trustno1-coder, GPL-3.0-or-later): room for what Windows moved out (`render/strayed.rs` `Room`, with its steps and times),
+  what its players' logs say of moving textures back (`render/files_card.rs` `fetch_back`). Switches that take turns are ours.

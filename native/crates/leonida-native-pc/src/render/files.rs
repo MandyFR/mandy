@@ -1982,6 +1982,8 @@ impl Files {
         if let Some((room, used)) = budget {
             self.card.fetch_back(super::strayed::bytes(), used, room);
         }
+        // (What Windows moved out comes back by itself once there is room: so much less counts as ours.)
+        let budget = budget.map(|(room, used)| (room.saturating_sub(super::strayed::room_for_it()), used));
         let (_, spare) = self.card.memory();
         // (While some lie beside the card, those nobody shows go first.)
         let (beside, _) = self.card.memory_beside();

@@ -809,6 +809,15 @@ more seconds with room; `LEONIDA_NATIVE_FETCH_BACK=whole` goes on regardless. Th
 about the card's memory say how much is outside now. Not under Wine, which has no
 such counter. `LEONIDA_NATIVE_FETCH_BACK=0` leaves it outside. On Intel's cards it stays there by itself, and `1` brings it back: of 14 lost ones whose logs players sent 4 had brought textures back, 3 were in the middle of it, and none of 9 of other makes had. That new heaps bring it back is not yet measured in the game.
 
+**Room for what is outside** (`strayed.rs`, `Room`). Whatever that is, Windows brings it back by itself once less of the card is in use, and what keeps the card full is often textures nobody shows, kept in case
+they are wanted again. So while 64 MiB and more are outside and three quarters of the card are in use, those leave 256 MiB more of it free every twelve seconds, 1 GiB at the most (an eighth of a card of less than 8 GiB), and
+take a step back after ten minutes without any. What is shown stays as it is. The log says so each time. `LEONIDA_NATIVE_MAKE_ROOM=0`: they stay. Another port saw in a player's log that nothing came back while such
+textures had up to 2.2 GB; nothing of it is measured in the game here.
+
+`LEONIDA_NATIVE_MAKE_ROOM` and `LEONIDA_NATIVE_FETCH_BACK` can take turns in one run (`ByTurns`): words with commas between them each hold for two minutes, or for so many seconds with `every=90` behind them, and both switches
+change in the same moment. So `LEONIDA_NATIVE_FETCH_BACK=1,0` with `LEONIDA_NATIVE_MAKE_ROOM=0,1` has one or the other. That port stopped moving textures back by itself: in 37 such moves the frames were no shorter after one,
+and two of four lost NVIDIA cards hung in the middle. Here it still does, until that is measured.
+
 ### What lies beside the card, and on it
 
 A line of the log, `beside the card: …`, has what Windows counts of the PC's memory as this process' for the card, what of it is ours, by kind and with how many
@@ -2163,6 +2172,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_RENDER_SHORTCUTS=0` | a format's family is looked for in a list each time, and materials' constants are marked as taken 16 bytes at a time, not by a table and by whole words (`decode.rs`, `pool.rs`; the results are the same) |
 | `LEONIDA_NATIVE_FILES_AGAIN=0` | every texture of the files is made anew; without this one that nobody has any more is the next of its shape for three seconds (`files_spares.rs`; the log's line about the files' textures counts them) |
 | `LEONIDA_NATIVE_FETCH_BACK=whole` | textures on their way back into the card's memory do not stop when the room runs out; `0`: none come back (so by itself on Intel's cards), `1`: they do |
+| `LEONIDA_NATIVE_MAKE_ROOM=0` | textures nobody shows leave no more of the card free while Windows has some of its memory outside (`strayed.rs`); `1,0`: by turns, as `LEONIDA_NATIVE_FETCH_BACK=1,0` does |
 | `LEONIDA_NATIVE_FETCH_BACK_CALM=1` | they begin to come back only after the card was full, and not within five minutes after they last all had (`files_card.rs`, `MayBack`) |
 | `LEONIDA_VRAM_RESERVE=0` | Without it, Windows is asked to hold the card's memory for the game when other programs want some, on any card with memory of its own (`reserve.rs`): no more than it says it can, and no more than the player allows. No byte is taken by it, and it helps where other programs want the card, not where the game alone is too large for it. What it can cost: another program loses its place on the card first. On by itself on cards of 8 GB and smaller, as in the usual engine (`leonida.exe`), which goes by the same word; `1` turns it on for larger ones |
 | `LEONIDA_NATIVE_RAYS_DROP=0` | buffers of old builds of structures are freed at the end of a frame, not on a thread beside it |
