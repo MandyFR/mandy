@@ -220,6 +220,41 @@ pub(super) fn for_intel(asked: Option<&str>, usual: fn(Intel) -> bool) -> bool {
     }
 }
 
+/// How it stands with something that is on by itself with every card but Intel's, where nobody has tried it yet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Untried {
+    On,
+    /// The switch says so.
+    Off,
+    /// It is one of Intel's cards, and the switch says nothing.
+    LeftOut,
+}
+
+/// What the switch says (`asked`), else what the renderer's card does.
+fn untried(asked: Option<&str>) -> Untried {
+    match [intel().is_some(), false].map(|spared| copy_barriers_for(asked, spared)) {
+        [true, _] => Untried::On,
+        [false, true] => Untried::LeftOut,
+        [false, false] => Untried::Off,
+    }
+}
+
+/// For the log.
+fn left_out(switch: &str, what: &str) -> String {
+    format!("PC renderer: {what} is left out: it has not been tried on one of Intel's cards yet ({switch}=1 puts it in)")
+}
+
+/// Whether something new is on that no card of Intel's has run yet: what `switch` says, else with every card but one of theirs with their own driver. There the
+/// log has it that `what` is left out. Arc cards were lost within seconds with rays on, and whatever is new would be one more thing that it could be: each of
+/// these comes back once such a card has held without it. (Ask once: it is said each time.)
+pub(super) fn untried_on_intels(switch: &str, what: &str) -> bool {
+    let how = untried(std::env::var(switch).ok().as_deref());
+    if how == Untried::LeftOut {
+        tracing::info!("{}", left_out(switch, what));
+    }
+    how == Untried::On
+}
+
 impl Can {
     fn of(device: &ID3D12Device, vendor: u32) -> Can {
         // (This one says how much of what it is asked for there is.)
@@ -1050,6 +1085,27 @@ mod tests {
         TEST_RADEON.set(Some(Radeon::Rdna3));
         assert_eq!(said(None), [false; 2], "one of AMD's");
         TEST_RADEON.set(None);
+    }
+
+    /// Left out by itself on Intel's cards with their own driver, and nowhere else; what the switch says counts on every card.
+    #[test]
+    fn what_nobody_has_tried_on_intels_cards_is_left_out_there_alone() {
+        use Untried::*;
+        let all = || [None, Some("?"), Some("1"), Some(" On "), Some("0"), Some("off")].map(untried);
+        let as_others = [On, On, On, On, Off, Off];
+        // (NVIDIA's, one nobody knows, and one of Intel's under Wine: [`intel`] has none of them.)
+        assert_eq!(all(), as_others);
+        for card in [Radeon::Rdna2, Radeon::Rdna3, Radeon::Later] {
+            TEST_RADEON.set(Some(card));
+            assert_eq!(all(), as_others, "{card:?}");
+        }
+        TEST_RADEON.set(None);
+        for card in [Intel::First, Intel::Second, Intel::Other] {
+            TEST_INTEL.set(Some(card));
+            assert_eq!(all(), [LeftOut, LeftOut, On, On, Off, Off], "{card:?}");
+        }
+        TEST_INTEL.set(None);
+        assert_eq!(left_out("LEONIDA_IT", "this"), "PC renderer: this is left out: it has not been tried on one of Intel's cards yet (LEONIDA_IT=1 puts it in)");
     }
 
     /// Windows takes a card away that neither finishes its work nor stops it for a moment. One that can stop in the middle of a program may be in it for ever.
