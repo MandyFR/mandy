@@ -201,6 +201,14 @@ pub(super) struct Kept<T> {
     by: AtomicPtr<Location<'static>>,
     /// Whether how long it is held is counted ([`times_holds`]).
     timed: bool,
+    /// How many are blocked on it just now ([`Kept::let_in`]).
+    waiting: AtomicUsize,
+    /// Tests: how often it was locked.
+    #[cfg(test)]
+    takes: AtomicUsize,
+    /// Tests: [`Kept::let_in`] does not give up soon.
+    #[cfg(test)]
+    patient: AtomicBool,
     it: Mutex<T>,
 }
 
@@ -329,6 +337,8 @@ impl Due {
     }
 }
 
+/// So long at the most [`Kept::let_in`] stands aside.
+const HAND_OVER: Duration = Duration::from_millis(1);
 /// Somebody waited for so long for one of them: that is worth a line.
 const LONG: Duration = Duration::from_millis(50);
 /// There is one line for a lock in so long at the most.
@@ -415,7 +425,18 @@ pub(super) fn kept_long() -> Vec<String> {
 impl<T> Kept<T> {
     /// `what`: its name for the log. `on`: what a wait for it counts as in a long frame.
     pub(super) fn new(what: &'static str, on: Option<On>, it: T) -> Kept<T> {
-        Kept { what, on, by: AtomicPtr::default(), timed: times_holds(), it: Mutex::new(it) }
+        Kept {
+            what,
+            on,
+            by: AtomicPtr::default(),
+            timed: times_holds(),
+            waiting: AtomicUsize::new(0),
+            #[cfg(test)]
+            takes: AtomicUsize::new(0),
+            #[cfg(test)]
+            patient: AtomicBool::new(false),
+            it: Mutex::new(it),
+        }
     }
 
     /// Locks it, however long that takes.
@@ -447,8 +468,46 @@ impl<T> Kept<T> {
         Held { it, since }
     }
 
+    /// Tests: how often it was locked.
+    #[cfg(test)]
+    pub(super) fn takes(&self) -> usize {
+        self.takes.load(Relaxed)
+    }
+
+    /// For somebody who has just let it go and means to take it again at once. A lock of the system's goes to whoever asks first, and that would be he,
+    /// not one who was blocked and has yet to wake. So while somebody is, he stands aside until there is one fewer, [`HAND_OVER`] at the most: after that
+    /// the other may still be waiting. With nobody blocked this costs nothing. (The caller holds nothing that whoever has this lock could wait for.)
+    pub(super) fn let_in(&self) {
+        let waiting = self.waiting.load(Relaxed);
+        if waiting == 0 {
+            return;
+        }
+        #[cfg(test)]
+        let most = if self.patient.load(Relaxed) { Duration::from_secs(10) } else { HAND_OVER };
+        #[cfg(not(test))]
+        let most = HAND_OVER;
+        let began = Instant::now();
+        while self.waiting.load(Relaxed) >= waiting && began.elapsed() < most {
+            std::thread::yield_now();
+        }
+    }
+
+    /// Tests: how many are blocked on it.
+    #[cfg(test)]
+    pub(super) fn waiting(&self) -> usize {
+        self.waiting.load(Relaxed)
+    }
+
+    /// Tests: from now on [`Kept::let_in`] waits as long as a busy PC may take.
+    #[cfg(test)]
+    pub(super) fn be_patient(&self) {
+        self.patient.store(true, Relaxed);
+    }
+
     #[inline]
     fn locked_at(&self, here: &'static Location<'static>) {
+        #[cfg(test)]
+        self.takes.fetch_add(1, Relaxed);
         self.by.store(std::ptr::from_ref(here).cast_mut(), Relaxed);
     }
 
@@ -457,7 +516,10 @@ impl<T> Kept<T> {
         // SAFETY: nought, or a place in the code, which is there for good.
         let locked = || unsafe { self.by.load(Relaxed).as_ref() };
         let (by, began) = (locked(), Instant::now());
-        let it = self.held(self.it.lock().unwrap_or_else(|e| e.into_inner()), here);
+        self.waiting.fetch_add(1, Relaxed);
+        let it = self.it.lock().unwrap_or_else(|e| e.into_inner());
+        self.waiting.fetch_sub(1, Relaxed);
+        let it = self.held(it, here);
         // (At once: whoever begins to wait from now on waits for this one.)
         let last = locked().filter(|&last| Some(last) != by);
         self.locked_at(here);
