@@ -447,6 +447,8 @@ struct Taken {
     dealt: bool,
     /// It lies among all others in place of a piece of the stretch that begins there ([`Rays::instead_of_piece`]), and goes with that at the latest.
     instead: Option<u64>,
+    /// The card is asked how small it could be, which takes so many bytes as it is ([`gauge`]). 0: it is not.
+    gauged: u64,
     built: Option<Built>,
     /// What is kept beside it, in the pool: where, and how much.
     beside: Option<(u64, u64)>,
@@ -690,6 +692,7 @@ pub(crate) struct Rays {
     dealt: Mutex<Vec<(u64, u64)>>,
     /// See [`Self::instead_of_piece`].
     among: bool,
+    pub(super) gauge: Option<gauge::Gauge>,
     pub(super) signature: ID3D12RootSignature,
     programs: Vec<ID3D12PipelineState>,
     /// A structure with no instances, for programs whose own is not there.
@@ -1034,6 +1037,7 @@ impl Rays {
             fading: Mutex::default(),
             dealt: Mutex::default(),
             among: super::stays_on("LEONIDA_NATIVE_RAYS_AMONG"),
+            gauge: gauge::is_for(of_nvidia(device), crate::panels::on_wine(), super::stays_on("LEONIDA_NATIVE_RAYS_GAUGE")).then(|| gauge::Gauge::new(device).ok()).flatten(),
             signature,
             programs,
             frame: AtomicU64::new(0),
@@ -1191,8 +1195,14 @@ impl Rays {
     /// It and its geometries are alive for the call.
     pub(crate) unsafe fn sizes_of(&self, description: usize) -> [u64; 3] {
         // SAFETY: the caller's.
+        unsafe { self.sizes_for(get(description)) }
+    }
+
+    /// # Safety
+    /// As [`Self::sizes_of`].
+    unsafe fn sizes_for(&self, of: Inputs) -> [u64; 3] {
+        // SAFETY: the caller's.
         unsafe {
-            let of = get::<Inputs>(description);
             if !self.on && of.kind != TOP {
                 return [0; 3];
             }
@@ -1228,6 +1238,39 @@ impl Rays {
     /// Memory for a structure: its address.
     pub(crate) fn take(&self, bytes: u64) -> Option<u64> {
         self.take_for(bytes, None)
+    }
+
+    /// Memory for the structure of a file, by the engine's description of it.
+    ///
+    /// # Safety
+    /// As [`Self::sizes_of`].
+    pub(super) unsafe fn take_of_file(&self, description: usize, file: OfFile) -> Option<u64> {
+        // SAFETY: the caller's.
+        let (of, bytes) = unsafe { (get::<Inputs>(description), self.sizes_of(description)[0]) };
+        let gauged = bytes != 0 && of.flags & ALLOW_UPDATE == 0 && self.gauge.as_ref().is_some_and(|g| g.wants());
+        if !gauged {
+            return self.take_for(bytes, Some(file));
+        }
+        // (Nobody promises that one which could be made smaller takes no more to begin with.)
+        // SAFETY: as above.
+        let room = unsafe { self.sizes_for(Inputs { flags: of.flags | ALLOW_COMPACTION, ..of }) }[0].max(bytes);
+        let at = self.take_for(room, Some(file))?;
+        if let Some(t) = self.taken().get_mut(&(at - self.structures.va)) {
+            t.gauged = bytes;
+        }
+        Some(at)
+    }
+
+    /// The flags the structure of a file is built with at `address`, which the engine wants built with `flags`.
+    pub(super) fn flags_of_file(&self, address: u64, flags: u32) -> u32 {
+        let gauged = self.taken().get(&address.wrapping_sub(self.structures.va)).is_some_and(|t| t.gauged != 0);
+        if gauged { flags | ALLOW_COMPACTION } else { flags }
+    }
+
+    /// Where the card's answer goes of how small the one at `address` could be, if it is asked about: once.
+    pub(super) fn gauged(&self, address: u64) -> Option<u64> {
+        let full = std::mem::take(&mut self.taken().get_mut(&address.wrapping_sub(self.structures.va))?.gauged);
+        if full == 0 { None } else { self.gauge.as_ref()?.place(full) }
     }
 
     /// The same for one of a file's.
@@ -1712,11 +1755,12 @@ impl Rays {
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
         let n = |v: &AtomicU64| v.load(Relaxed);
-        let (mut alive, mut pieces, mut instead, mut built) = (0u64, 0u64, 0u64, 0u64);
+        let (mut alive, mut pieces, mut instead, mut built, mut of_files) = (0u64, 0u64, 0u64, 0u64, 0u64);
         for t in self.taken().values() {
             alive += 1;
             pieces += if t.dealt { t.len } else { 0 };
             instead += if t.instead.is_some() { t.len } else { 0 };
+            of_files += if t.file.is_some() { t.len } else { 0 };
             built += u64::from(t.built.is_some());
         }
         let stretch: u64 = self.dealt.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|s| s.1).sum();
@@ -1728,7 +1772,7 @@ impl Rays {
              of files {} given back that were no more, {} named that were another's; \
              {}; at most in a frame since the last line: \
              {} materials (16384 fit), {} new of files; {} frames with as many new ones as may be; {} of the engine's {} MiB counted; {} frames left structures out for want of room there, {} in all; \
-             the builds work in {} buffers of {} MiB{}",
+             the builds work in {} buffers of {} MiB{}{}",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),
@@ -1772,6 +1816,7 @@ impl Rays {
             n(&c.benches),
             n(&c.bench_bytes) >> 20,
             crate::engine::bvh_pool::corners_line(),
+            self.gauge.as_ref().map_or_else(String::new, |g| gauge::in_words(g.answered(), of_files)),
         )
     }
 }
@@ -1985,6 +2030,8 @@ fn empty(device: &ID3D12Device, own: &ID3D12Device5, queue: &ID3D12CommandQueue,
     Ok(([at, nobody], memory))
 }
 
+#[path = "rays_gauge.rs"]
+pub(super) mod gauge;
 #[path = "rays_far.rs"]
 pub(super) mod far;
 use far::Far;

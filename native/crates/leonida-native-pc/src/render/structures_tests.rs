@@ -1400,6 +1400,44 @@ fn what_moves_keeps_its_full_size_where_that_is_wanted() {
     assert_eq!(run(true), run(false));
 }
 
+/// One of eight structures of files is built as one that could be made smaller, and the card says how small; rays hit the same in all of them.
+#[test]
+fn the_card_says_how_small_the_structures_of_files_could_be() {
+    const MANY: usize = 16;
+    let run = |asks: bool| {
+        let mut s = Scene::new()?;
+        let corners_at = |i: usize| HIGH + 0x1000 + 36 * i as u64;
+        let (records, places): (Vec<_>, Vec<_>) = (0..MANY)
+            .map(|i| {
+                s.d.write(corners_at(i), &corners(0.0, 3.0 + i as f32).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+                let one = s.geometry([0, 6], [0, 3], 0, 0, corners_at(i), 12);
+                let (record, _) = s.record(4, &[one], 0);
+                let file = super::super::super::rays::OfFile { record, bytes: 1 };
+                let rays = &s.d.r.rays;
+                // SAFETY: a record of the test's.
+                let at = if asks { unsafe { rays.take_of_file(record + 0x28, file) } } else { rays.take_for(unsafe { rays.sizes_of(record + 0x28) }[0], Some(file)) };
+                (record, at.expect("memory for a structure"))
+            })
+            .unzip();
+        // SAFETY: as above.
+        unsafe { s.d.rec.unpack(&places, &records) };
+        s.top(&std::array::from_fn::<_, 8, _>(|n| (2.0 * n as f32, n as u32, places[n])));
+        let hits = s.hits();
+        s.d.quiet();
+        let gauge = s.d.r.rays.gauge.as_ref().map(|g| g.answered());
+        if let Some((answered, full, small)) = gauge {
+            assert_eq!(answered, if asks { 2 } else { 0 });
+            assert!(!asks || small > 0 && small < full, "{small} of {full}");
+            assert_eq!(s.d.r.rays.line().contains("the card was asked about 2, which take "), asks);
+        }
+        assert!(s.d.r.rays.line().contains("16 built (16 of the game's files"), "{}", s.d.r.rays.line());
+        Some(hits)
+    };
+    let both = [true, false].map(run);
+    assert!(both[0].as_ref().is_none_or(|hits| hits.iter().enumerate().all(|(n, hit)| hit.far == 13.0 + n as f32)), "{both:?}");
+    assert_eq!(both[0], both[1]);
+}
+
 /// The builds a list was told of since the last time, and for each of them where from, with which notes and flags.
 fn builds(all: &std::sync::Mutex<Vec<String>>) -> (Vec<String>, Vec<[u64; 4]>) {
     let said = std::mem::take(&mut *all.lock().unwrap());

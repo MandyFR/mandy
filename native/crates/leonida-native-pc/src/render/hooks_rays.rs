@@ -186,7 +186,7 @@ impl State {
             if record == 0 {
                 self.r.why("a structure of a file without its geometry");
             }
-            let at = if record == 0 || !rays.on() { None } else { rays.take_for(rays.sizes_of(record + 0x28)[0], Some(file)) };
+            let at = if record == 0 || !rays.on() { None } else { rays.take_of_file(record + 0x28, file) };
             put(entry + 0x20, at.unwrap_or(0));
             if at.is_none() {
                 put(entry + 0x18, 0u64);

@@ -142,8 +142,13 @@ impl Recorder {
     pub(crate) unsafe fn unpack(&mut self, to: &[u64], records: &[usize]) {
         let known = records.iter().zip(to).filter(|(record, to)| **record != 0 && **to != 0);
         // SAFETY: the caller's.
-        let jobs: Vec<Job> =
-            known.map(|(&record, &to)| Job { of: unsafe { get(record + 0x28) }, to, again: false, size_to: 0, of_file: true }).collect();
+        let of = |record: usize, to| {
+            // SAFETY: the caller's.
+            let mut of = unsafe { get::<Inputs>(record + 0x28) };
+            of.flags = self.shared().rays.flags_of_file(to, of.flags);
+            of
+        };
+        let jobs: Vec<Job> = known.map(|(&record, &to)| Job { of: of(record, to), to, again: false, size_to: 0, of_file: true }).collect();
         // SAFETY: the caller's.
         unsafe { self.structures(&jobs) };
     }
@@ -596,6 +601,8 @@ impl Recorder {
         if job.size_to != 0 {
             let size = if all.stays_whole(job.of.wanted()) { Size::Whole(room) } else { Size::Asked(self.bench(8)) };
             build.size = Some((size, job.size_to));
+        } else if job.of_file && let Some(place) = all.gauged(job.to) {
+            build.size = Some((Size::Gauged(self.bench(8), place), 0));
         }
         batch.builds.push(build);
         if let (true, Some(open)) = (top, &self.open) {
@@ -799,7 +806,7 @@ impl Recorder {
                     ScratchAccelerationStructureData: b.notes,
                 };
                 let size = b.size.and_then(|(size, _)| match size {
-                    Size::Asked(at) => Some(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                    Size::Asked(at) | Size::Gauged(at, _) => Some(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                         DestBuffer: at,
                         InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
                     }),
@@ -831,6 +838,13 @@ impl Recorder {
             // The engine's processor reads the sizes some frames from now. Until then they say nothing.
             let mut copied = false;
             for (size, object) in batch.builds.iter().filter_map(|b| b.size) {
+                if let Size::Gauged(at, to) = size {
+                    if let (Some(gauge), Some(bench)) = (&r.rays.gauge, &self.bench) {
+                        list.CopyBufferRegion(&gauge.buffer, to, &bench.buffer, at - bench.va, 8);
+                        copied = true;
+                    }
+                    continue;
+                }
                 let address = r.space.title_address(self.arguments_in(object, 0));
                 self.reach("a ray structure's size", address, 8);
                 r.space.card_writes(address, 8);
@@ -845,7 +859,7 @@ impl Recorder {
                     stood::step(open, Does::Sizes, [0; 2]);
                 }
                 match size {
-                    Size::Asked(at) => list.CopyBufferRegion(buffer, to, &bench.buffer, at - bench.va, 8),
+                    Size::Asked(at) | Size::Gauged(at, _) => list.CopyBufferRegion(buffer, to, &bench.buffer, at - bench.va, 8),
                     // (By the list too: what was in the engine's buffer before comes first, as with the card's answer.)
                     Size::Whole(bytes) => {
                         let at = buffer.GetGPUVirtualAddress() + to;
@@ -875,6 +889,8 @@ enum Size {
     Asked(u64),
     /// Its full one, so many bytes ([`rays::Rays::stays_whole`]).
     Whole(u64),
+    /// The card's answer too, and where it goes in a buffer of ours: nobody tells the engine ([`rays::gauge`]).
+    Gauged(u64, u64),
 }
 
 impl Renderer {
