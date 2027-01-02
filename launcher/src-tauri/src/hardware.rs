@@ -15,6 +15,8 @@ pub struct Hardware {
     /// The display driver's version: NVIDIA's own numbering (572.16) on NVIDIA cards, Windows' user-mode driver
     /// version (a.b.c.d) on the others.
     driver: Option<String>,
+    /// Resizable BAR (`rebar.rs`); none for a card nothing is known of.
+    rebar: Option<crate::rebar::State>,
     /// The card's vendor and device ids and Windows' user-mode driver version, as the game names the folder of the
     /// card's pipeline blobs (stats.rs `Card`); not sent to the interface.
     #[serde(skip)]
@@ -148,6 +150,9 @@ pub fn detect() -> Hardware {
     } else {
         "Windows".into()
     };
+    let rebar = adapter.as_ref().and_then(|desc| {
+        crate::rebar::state(desc.VendorId, desc.DeviceId, desc.DedicatedVideoMemory as f64 / f64::from(1 << 30), windows_build())
+    });
     let gpu = adapter.as_ref().map(|desc| {
         String::from_utf16_lossy(&desc.Description)
             .trim_end_matches('\0')
@@ -164,6 +169,7 @@ pub fn detect() -> Hardware {
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
         os,
         driver,
+        rebar,
         ids,
     }
 }
@@ -180,6 +186,9 @@ pub fn detect() -> Hardware {
         }
         None => (None, None, None, None, None, None),
     };
+    // (No version of Windows to ask for, as in pcsetup.rs.)
+    let gb = vram_bytes.unwrap_or(0) as f64 / f64::from(1 << 30);
+    let rebar = ids.and_then(|(vendor, device, _)| crate::rebar::state(vendor, device, gb, None));
     Hardware {
         platform: std::env::consts::OS,
         gpu,
@@ -189,6 +198,7 @@ pub fn detect() -> Hardware {
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
         os: crate::linux::detect_os(),
         driver,
+        rebar,
         ids,
     }
 }
@@ -204,6 +214,7 @@ pub fn detect() -> Hardware {
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
         os: std::env::consts::OS.to_owned(),
         driver: None,
+        rebar: None,
         ids: None,
     }
 }
