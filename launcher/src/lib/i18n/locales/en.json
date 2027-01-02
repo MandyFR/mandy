@@ -2185,7 +2185,7 @@
   "setup.shaders.end.gave_up_body": "It failed twice on this PC, so it is not tried again until the driver or the pipeline list changes (a Mandy update), or the shader cache is cleared in Settings. Until then the game compiles the missing pipelines while playing.",
   "setup.shaders.end.not_started": "Compile could not start",
   "setup.shaders.end.not_started_body": "The compile could not be set up or started, so no pipeline was compiled. The next compile or start tries again; the log says why.",
-  "setup.shaders.end.rests_body": "Some pipelines were not compiled. The next start does not try it again, a later one does: the log says when. Until then the game compiles what it needs while playing.",
+  "setup.shaders.end.rests_body": "Some pipelines were not compiled. It is not tried again right away, but later: the log says when. Until then the game compiles what it needs while playing.",
   "setup.shaders.end.stopped": "Compile stopped",
   "setup.shaders.end.stopped_body": "Some pipelines were not compiled. The next compile or start goes on.",
   "setup.shaders.first_prep": "First preparation took {time}",

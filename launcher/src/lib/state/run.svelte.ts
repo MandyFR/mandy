@@ -80,7 +80,7 @@ function shadersEndNotice(end: ShadersEnd, why?: string | null): StoreNotice {
         body: why ? `${unmadeWhy(why)} ${t('setup.shaders.end.gave_up_body')}` : t('setup.shaders.end.gave_up_body'),
         key,
       }
-    // The next start does not try it again, but a later one does.
+    // It is not tried again right away, but later: with more memory free or the next pipeline the game meets, or in a week.
     case 'rests':
       return {
         tone: 'warn',

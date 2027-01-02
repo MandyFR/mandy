@@ -64,7 +64,7 @@ export const SHADERS_ENDS: Record<ShadersEnd, string> = {
   last_try:
     "Prepare Shaders ended: the pipeline list's precompile failed for the second time; it is not tried again until the driver or the pipeline list changes, or the shader cache is cleared",
   rests:
-    "Prepare Shaders ended: the pipeline list's precompile failed; the next start does not try it again, a later one does",
+    "Prepare Shaders ended: the pipeline list's precompile failed; it is not tried again right away, but later",
   stopped: "Prepare Shaders ended: the pipeline list's precompile was stopped",
   gave_up:
     "Prepare Shaders ended: the pipeline list's precompile failed twice on this PC; it is not tried again until the driver or the pipeline list changes, or the shader cache is cleared",

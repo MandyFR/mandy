@@ -751,17 +751,17 @@ describe('a shader preparation that left the pipeline list unmade', () => {
         key,
       },
     ])
-    // Left alone for a while: neither the next start, nor only with another driver.
+    // Left alone for a while. Not that the next start does not try it: with more memory free it does, and the reason may ask the player to see to that.
     expect(
       await ended(
         'shaders',
-        "Prepare Shaders ended: the pipeline list's precompile failed; the next start does not try it again, a later one does",
+        "Prepare Shaders ended: the pipeline list's precompile failed; it is not tried again right away, but later",
       ),
     ).toEqual([
       {
         tone: 'warn',
         title: 'Compile failed',
-        body: 'Some pipelines were not compiled. The next start does not try it again, a later one does: the log says when. Until then the game compiles what it needs while playing.',
+        body: 'Some pipelines were not compiled. It is not tried again right away, but later: the log says when. Until then the game compiles what it needs while playing.',
         key,
       },
     ])
@@ -1037,9 +1037,9 @@ describe('why the shaders were not prepared', () => {
     expect(end(last, 'no card')).toMatch(
       /^The game says: no card\. It failed twice on this PC, so it is not tried again until /,
     )
-    const rests = `${failed}; the next start does not try it again, a later one does`
+    const rests = `${failed}; it is not tried again right away, but later`
     expect(end(rests, 'no memory')).toMatch(
-      /^The game says: no memory\. Some pipelines were not compiled\. The next start does not try it again, a later one does/,
+      /^The game says: no memory\. Some pipelines were not compiled\. It is not tried again right away, but later/,
     )
     expect(end(notStarted, ROOM)).toBe('Drive C: is 3.2 GiB short. Free that much, then start again.')
     expect(end(notStarted)).toMatch(/the log says why\.$/)

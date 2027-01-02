@@ -77,7 +77,7 @@ test('a shader preparation that left the pipeline list unmade is read by its who
   ).toBe('last_try')
   expect(
     parseShadersEnd(
-      "Prepare Shaders ended: the pipeline list's precompile failed; the next start does not try it again, a later one does",
+      "Prepare Shaders ended: the pipeline list's precompile failed; it is not tried again right away, but later",
     ),
   ).toBe('rests')
   expect(parseShadersEnd("Prepare Shaders ended: the pipeline list's precompile failed twice on this PC")).toBeNull()

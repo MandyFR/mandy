@@ -1179,8 +1179,8 @@ enum Unmade {
     /// It failed for the second time for this list (`failed_said`): this precompile ran, and none is tried again until
     /// what [`Self::GaveUp`] waits for.
     LastTry,
-    /// It failed, and the next start does not try it again, but a later one does, as the note says (`failed_said`): with more memory free or the next pipeline
-    /// the game meets, or in a week.
+    /// It failed, and is not tried again right away, but later, as the note says (`failed_said`): with more memory free (that may be at the next start) or the next
+    /// pipeline the game meets, or in a week.
     Rests,
     /// Its precompile was stopped (`note_end`): the next start goes on.
     Stopped,
@@ -1197,7 +1197,7 @@ enum Unmade {
 /// each one (`launcher/src/lib/state/progress.ts`, `SHADERS_ENDS`).
 const SHADERS_FAILED: &str = "Prepare Shaders ended: the pipeline list's precompile failed";
 const SHADERS_LAST_TRY: &str = "Prepare Shaders ended: the pipeline list's precompile failed for the second time; it is not tried again until the driver or the pipeline list changes, or the shader cache is cleared";
-const SHADERS_RESTS: &str = "Prepare Shaders ended: the pipeline list's precompile failed; the next start does not try it again, a later one does";
+const SHADERS_RESTS: &str = "Prepare Shaders ended: the pipeline list's precompile failed; it is not tried again right away, but later";
 const SHADERS_STOPPED: &str = "Prepare Shaders ended: the pipeline list's precompile was stopped";
 const SHADERS_GAVE_UP: &str = "Prepare Shaders ended: the pipeline list's precompile failed twice on this PC; it is not tried again until the driver or the pipeline list changes, or the shader cache is cleared";
 const SHADERS_NOT_STARTED: &str = "Prepare Shaders ended: the pipeline list's precompile could not start";
@@ -5874,7 +5874,7 @@ mod launcher_contract {
             assert_eq!((unmade(&note), list_not_made(&note)), (Some(how), true), "{note}");
             assert_eq!(unmade_why(&note), Some("3 pipelines not made"), "{note}");
         }
-        assert_eq!(Unmade::Rests.message(), "Prepare Shaders ended: the pipeline list's precompile failed; the next start does not try it again, a later one does");
+        assert_eq!(Unmade::Rests.message(), "Prepare Shaders ended: the pipeline list's precompile failed; it is not tried again right away, but later");
         assert!(Unmade::LastTry.message().ends_with("it is not tried again until the driver or the pipeline list changes, or the shader cache is cleared"));
         assert_ne!(Unmade::LastTry.message(), Unmade::GaveUp.message(), "that one did not run");
         assert_eq!(
