@@ -60,6 +60,10 @@ const APART: Duration = Duration::from_secs(300);
 const LATER_BY_ITSELF: bool = false;
 /// The card is short of memory when Windows lets us have less than so much more.
 const SHORT: u64 = 768 << 20;
+/// A card with little memory is all but full with so much left. What is free in the heaps then is memory Windows takes from somebody else, so it is looked for more
+/// often ([`TIDY`]), the large heaps go first, and more of a kind may become empty at a time where a quarter of them is free.
+const FULL: u64 = 256 << 20;
+const CLOSING: [usize; 3] = [1, 3, 6];
 /// Textures beside the card come back when there is room for them and so much more.
 const COMFORT: i64 = 512 << 20;
 /// Rows are laid out in buffers of so many bytes, of which there are so many while the card is busy with some.
@@ -149,6 +153,24 @@ fn new_texture_budget() -> Option<Duration> {
 /// How long the worker sleeps when there is nothing to do, and how often it tidies up.
 const NAP: Duration = Duration::from_millis(100);
 const TIDY: Duration = Duration::from_millis(250);
+/// The same where the card is all but full ([`FULL`]). (No more heaps go at a time: [`GONE_AT_ONCE`].)
+const TIDY_FULL: Duration = Duration::from_millis(60);
+
+/// So many heaps of a kind may become empty at a time, where `free` bytes of `all` in them are nobody's.
+fn closing_at_once(short: bool, full: bool, free: u64, all: u64) -> usize {
+    CLOSING[if full && free >= all / 4 { 2 } else { usize::from(short) }]
+}
+
+/// Whether a card with `used` of `room` bytes counts as all but full for its heaps: one with little memory.
+fn all_but_full(small: bool, used: u64, room: u64) -> bool {
+    small && used + FULL > room
+}
+
+/// `LEONIDA_NATIVE_FILES_HEAPS_HURRY=0`: they go at the pace of a card that is only short of memory.
+fn heaps_hurry() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::stays_on("LEONIDA_NATIVE_FILES_HEAPS_HURRY"))
+}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -1016,6 +1038,8 @@ pub(super) struct Card {
     moves: Mutex<VecDeque<(Weak<Tex>, Moves)>>,
     /// Windows lets us have little more than we have.
     short: AtomicBool,
+    /// It is all but full ([`all_but_full`]).
+    full: AtomicBool,
     /// Wine/vkd3d-proton: keep empty texture heaps allocated for stretch reuse and skip heap compaction moves.
     keep_heaps: AtomicBool,
     /// What Windows moved out comes back, and how much of it did not the last time.
@@ -1108,6 +1132,7 @@ impl Card {
                 keeps_spares: super::stays_on("LEONIDA_NATIVE_FILES_AGAIN"),
                 moves: Mutex::default(),
                 short: AtomicBool::new(false),
+                full: AtomicBool::new(false),
                 keep_heaps: AtomicBool::new(crate::panels::on_wine()),
                 back: Mutex::default(),
                 may_back: Mutex::new(MayBack::asked()),
@@ -1407,17 +1432,19 @@ impl Card {
         if self.keep_heaps.load(Relaxed) {
             return;
         }
-        let short = self.short.load(Relaxed);
+        let (short, full) = (self.short.load(Relaxed), self.full.load(Relaxed));
         let since = self.moving();
         let (mut moves, mut busy) = (Vec::new(), false);
         for (kind, heaps) in lock(&self.heaps).iter_mut().enumerate() {
-            let (mut all, mut free, mut closing) = (0, 0, 0);
+            let (mut all, mut free, mut closing, mut spoken_for) = (0, 0, 0, 0);
             for h in heaps.iter_mut().flatten() {
                 if h.closing.is_some_and(|c| c.elapsed() >= STUBBORN) {
                     (h.closing, h.rests) = (None, Some(Instant::now()));
                     self.counts.stubborn.fetch_add(1, Relaxed);
                 }
                 closing += usize::from(h.closing.is_some());
+                // (Nobody gets what is free in it, and what lies in it needs a place.)
+                spoken_for += if h.closing.is_some() && !h.beside && h.used > 0 { h.bytes + h.used / 4 } else { 0 };
                 if !h.beside && h.used > 0 {
                     all += h.bytes;
                     free += h.bytes - h.used;
@@ -1446,13 +1473,14 @@ impl Card {
                 moves.extend(h.of.values().map(|t| (t.clone(), Moves::Away(None))));
                 continue;
             }
-            if closing >= if short { 3 } else { 1 } || free < (2 * HEAP[kind]).max(all / if short { 32 } else { 8 }) {
+            if closing >= closing_at_once(short, full, free, all) || free < (2 * HEAP[kind]).max(all / if short { 32 } else { 8 }) {
                 continue;
             }
             // (Some is lost where the others have it in short stretches.)
-            let full = if short { 7 } else { 6 };
+            let eighths = if short { 7 } else { 6 };
             // (Of one with something in it: only what those have free counts here.)
-            let fits = |h: &Heap| h.used <= h.bytes / 8 * full && h.used + h.used / 4 <= free - (h.bytes - h.used);
+            let left = if full { free.saturating_sub(spoken_for) } else { free };
+            let fits = |h: &Heap| h.used <= h.bytes / 8 * eighths && h.used + h.used / 4 + (h.bytes - h.used) <= left;
             if let Some(h) = heaps.iter_mut().flatten().filter(|h| !h.beside && rested(h) && fits(h)).min_by_key(|h| h.used) {
                 h.closing = Some(Instant::now());
                 moves.extend(h.of.values().map(|t| (t.clone(), Moves::Together)));
@@ -1568,6 +1596,7 @@ impl Card {
         // memory came after 30 ms.)
         let (room, used) = (limit::of(super::card::given(info.Budget)?), info.CurrentUsage);
         self.short.store(used + SHORT > room, Relaxed);
+        self.full.store(heaps_hurry() && all_but_full(super::card::small(), used, room), Relaxed);
         if !self.keep_heaps.load(Relaxed) {
             lock(&self.fullness).look([used, room]);
         }
@@ -2647,7 +2676,7 @@ impl Worker {
         self.land(card, reached, done);
         let graves = std::mem::take(&mut *lock(&card.graves));
         card.bury(graves);
-        let tidy = self.tidied.is_none_or(|t| t.elapsed() >= TIDY);
+        let tidy = self.tidied.is_none_or(|t| t.elapsed() >= if card.full.load(Relaxed) { TIDY_FULL } else { TIDY });
         if tidy {
             self.tidied = Some(Instant::now());
             Self::tidy(card);
@@ -2876,7 +2905,12 @@ impl Worker {
             // new ones would go into it, and be moved out again, and the card would keep all of its heaps.)
             let too_much = limit::beside() && card.left.load(Relaxed) < 0;
             let stays = card.one_stays.load(Relaxed) && card.moving().is_none() && !too_much;
-            'heaps: for (heaps, usual) in lock(&card.heaps).iter_mut().zip(HEAP) {
+            let mut books = lock(&card.heaps);
+            let mut kinds: Vec<_> = books.iter_mut().zip(HEAP).collect();
+            if card.full.load(Relaxed) {
+                kinds.reverse();
+            }
+            'heaps: for (heaps, usual) in kinds {
                 let mut spare = stays;
                 for h in heaps {
                     if gone.len() == GONE_AT_ONCE {
@@ -2893,6 +2927,7 @@ impl Worker {
                     }
                 }
             }
+            drop(books);
             card.choose();
             card.clear_closing();
         }
@@ -2929,6 +2964,8 @@ impl Worker {
         }
         let nap = if self.deferred {
             Duration::from_millis(4)
+        } else if card.full.load(Relaxed) {
+            TIDY_FULL
         } else {
             NAP
         };
@@ -4969,6 +5006,46 @@ mod tests {
         *lock(&card.back) = (Back::Moving(Instant::now(), 0), 0);
         Worker::tidy(&card);
         assert_eq!(there(&card), [None]);
+        assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0), "{:?}", lock(&card.failures));
+    }
+
+    #[test]
+    fn a_card_that_is_all_but_full_has_its_heaps_go_sooner() {
+        const GIB: u64 = 1 << 30;
+        let room = 7 * GIB;
+        assert_eq!([room - FULL, room - FULL + 1, room + GIB].map(|used| all_but_full(true, used, room)), [false, true, true]);
+        assert!(!all_but_full(false, room + GIB, room), "a large card's heaps are wanted again");
+        let of = |short, full, free: u64| closing_at_once(short, full, free * 100, 1000);
+        assert_eq!([of(false, false, 9), of(true, false, 9), of(true, true, 2), of(true, true, 3)], [1, 3, 3, 6]);
+
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        card.keep_heaps.store(false, Relaxed);
+        card.short.store(true, Relaxed);
+        // Of eight heaps with one small texture each six are to become empty at a time, and three where the card is only short.
+        for (full, most) in [(false, CLOSING[1]), (true, CLOSING[2])] {
+            card.full.store(full, Relaxed);
+            empty_heaps(&card, &[(None, false); 8]);
+            let nobody = Weak::new();
+            let places: Vec<_> = (0..8)
+                .map(|n| {
+                    // (Each in the next one: the others are closed meanwhile.)
+                    lock(&card.heaps)[1].iter_mut().enumerate().for_each(|(i, h)| h.as_mut().expect("a heap").closing = (i != n).then(Instant::now));
+                    card.take(1, 1 << 20, &nobody, None).expect("asked").expect("a place").1
+                })
+                .collect();
+            lock(&card.heaps)[1].iter_mut().flatten().for_each(|h| h.closing = None);
+            (0..10).for_each(|_| card.choose());
+            assert_eq!(there(&card).iter().filter(|h| **h == Some(true)).count(), most, "full: {full}");
+            lock(&card.moves).clear();
+            places.into_iter().for_each(|p| card.give(p));
+        }
+        // The large ones go first, two at a time as ever.
+        let now = Some(Instant::now());
+        empty_heaps(&card, &[(now, true), (now, true), (now, true)]);
+        card.one_stays.store(false, Relaxed);
+        Worker::tidy(&card);
+        assert_eq!(there(&card), [None, None, Some(true)]);
         assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0), "{:?}", lock(&card.failures));
     }
 

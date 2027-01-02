@@ -761,6 +761,10 @@ is done. (A trip into the rain went 824 MB over the card's memory before, 52 MB 
 never gets a heap made for it: as soon as one texture of a heap finds no room, the heap takes others in again, the rest of its textures stay, and it is not tried
 again for 20 seconds.
 
+On a card with at most 10 GiB that is all but full (256 MiB left, or less than none) the same goes faster (`Card::full`): the heaps are looked at every 60 ms in place of 250, the large ones go first, and six of a
+kind may become empty at a time where a quarter of them is free, if the others have room for what is in all six. No more go at once than before. Two players' logs had up to 372 and 457 MiB free in these heaps
+while Windows moved as much out of the card; in one, 5.6 heaps a second became empty so, of the eight that could go. `LEONIDA_NATIVE_FILES_HEAPS_HURRY=0`: the pace is as it was. What it gives in the game is not measured yet.
+
 An empty heap stays for five seconds. While the card is short of memory it goes at once, but for one of each kind (`Heap::goes`): given back, it had to be made again a
 moment later, and Windows had to put something away for that. Nothing moves into that one only to leave another one empty, its room is no reason to
 choose a heap, and what goes beside the card (`LEONIDA_NATIVE_RRB=1`) does not go into it. None stays while textures go there because the card is over its limit: new
@@ -2039,6 +2043,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_SOONER_KEYS=0` | the engine's own function runs, as it did, not ours with the same outcome (`engine/sooner.rs`, `leonida-sooner`): the values that change with time (movements) are added up from their packed keys once at the end, not step by step |
 | `LEONIDA_NATIVE_SOONER_STAGES=0` | the engine's own functions run, as they did, not ours with the same outcome (`engine/sooner.rs`, `leonida-sooner`): what waited for a piece of work is let go with its nodes given back to their pool together, not one by one |
 | `LEONIDA_NATIVE_RENDER_CLOSE_UP=0` | what is left in heaps of buffers that are nearly empty stays there, as before, and with it those heaps; `1`: it moves with any card that is short of memory, not only with one of at most 10 GiB (`space/close_up.rs`) |
+| `LEONIDA_NATIVE_FILES_HEAPS_HURRY=0` | on a card with at most 10 GiB that is all but full the heaps of the files' textures become empty and go at the pace of any card that is short of memory: looked for four times a second, three of a kind at a time (`files_card.rs`) |
 | `LEONIDA_NATIVE_SOONER_MARKS=0` | the engine's own functions run, as they did, not ours with the same outcome (`engine/sooner.rs`, `leonida-sooner`): the marks of what is streamed and used are looked at before they are written, so that threads do not take the same memory from each other when nothing changes |
 | `LEONIDA_NATIVE_REFLEX_WITHIN=0` | the driver's Reflex sleep weighs the overlap from frame to frame alone, as before, not that of a frame's own submissions (`render/reflex.rs`) |
 | `LEONIDA_NATIVE_LOADS_SOONER=0` | the load waits for the loading screen's next picture again, as the engine has it (`leonida-sooner`, `loads.rs`) |
