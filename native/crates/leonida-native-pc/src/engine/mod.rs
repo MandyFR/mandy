@@ -12,6 +12,7 @@ mod audio_cmd_ring;
 pub(crate) mod bones;
 mod buffer_deadline;
 pub(crate) mod bvh_pool;
+pub(crate) mod card_records;
 mod image;
 mod patch_pair;
 mod phone_exposure;
@@ -187,6 +188,9 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     record_guard::install(crate::title::BUILD, base);
     record_room::install(crate::title::BUILD, base);
     instance_list::install(crate::title::BUILD, base);
+    // (Only looked at.)
+    // SAFETY: by contract.
+    unsafe { card_records::install(base) };
     // (Only if it is asked for: `LEONIDA_NATIVE_FAST_SIM=1`.)
     // SAFETY: all engine sites are still idle. Abort startup on a partial installation.
     unsafe { fast_sim::install(base)? };

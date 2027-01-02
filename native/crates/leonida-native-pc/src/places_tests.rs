@@ -112,6 +112,8 @@ fn the_usual_engines_fixes_find_their_places_behind_this_engines() {
         // (With the calls that wake the recording threads late, as with more threads than the engine's five.)
         const LINE: &str = "the longest recording jobs go first, by the usual engine's rules; its recording threads are woken when all are queued";
         assert!(SAID.lock().unwrap().iter().any(|(_, line)| line.contains(LINE)), "{:#?}", SAID.lock().unwrap());
+        // (And the small pools of the card's records are looked at, whatever else of this engine's went in before.)
+        assert!(!SAID.lock().unwrap().iter().any(|(level, line)| *level <= Level::WARN && line.contains("small records")), "{:#?}", SAID.lock().unwrap());
         SAID.lock().unwrap().clear();
         let host = leonida_native_usual::Host { end: |_| {}, updates: render::reflex::sees_updates(), weather: leonida_native_usual::Weather::Ours, rays: false, without_rays: || {}, screen_peak: || None, peak_is_chosen: || Some(false) };
         leonida_native_usual::install(base, host);

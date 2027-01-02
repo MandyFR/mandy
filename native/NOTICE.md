@@ -2078,3 +2078,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
   and for the loader EngineHook's queue of requests (SavageCore, `crates/enginehook-d3d12/src/storage/`) and EngineHook-Revamped's way back to the files (Volteone,
   `crates/enginehook-adapter/src/dstorage/tern.rs`), all GPL-3.0-or-later. Ours: the key by the game's archives and the mods' files, one switch for all of it, and how it goes through this
   program's own copies of textures.
+
+`crates/leonida-native-pc/src/engine/card_records.rs`
+
+- That these pools are worth a look comes from reading Ememas07's Tequila 1.2.0-rc2 (`d0396d1e`, GPL-3.0), its `engine/record32.rs`, which gives one of the 24 more places and
+  names larp-more-better v0.6.3. No code is taken over, nor the larger pool: the count, and of all 24, is ours.
