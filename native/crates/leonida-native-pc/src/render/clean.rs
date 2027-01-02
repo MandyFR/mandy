@@ -15,13 +15,15 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+use super::clock;
 use super::dlss::held;
 use super::left::Left;
 use super::passes::{Is, Pass, Seen, texture, turn};
 use super::sheet::buffer;
 
 const PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/clean.dxil"));
-/// The card is through with a copy of the counts made so long ago. (If it is not, what is read are those of a copy before, and the next time has the rest.)
+/// The card is through with a copy of the counts made so long ago. (If it is not, what is read are those of a
+/// copy before, and the next time has the rest; in place of the first copy it is whatever the new buffer held, which [`Tally::take`] finds out.)
 const GONE: Duration = Duration::from_secs(5);
 /// The log is told of broken points once in so long.
 const SAYS: Duration = Duration::from_secs(60);
@@ -69,6 +71,12 @@ struct Tally {
     /// What they were as they were read last. None: not read yet. They need not begin at nought: Windows' software card gave a new buffer with an old picture
     /// in it, and the log would have told of a thousand million broken points.
     before: Option<[u32; COUNTS]>,
+    /// How often a picture was looked at in the whole run, and how things moved.
+    looked: [u64; 2],
+    /// Pictures with a broken point in the whole run.
+    with: u64,
+    /// A reading rose and was taken: the counts do begin where they were said to.
+    proved: bool,
     since: Since,
     /// When the log was told last, and whether it was of broken points.
     said: Option<(Instant, bool)>,
@@ -162,12 +170,14 @@ impl Since {
     fn line(&self, first: Option<Duration>, place: u32, drawn: [u32; 2]) -> String {
         let [picture, moves] = self.looks;
         let [none, endless, far, black, with, moved] = self.counts;
+        // (Where the card came to a copy later than [`GONE`] its looks were told before its counts. Each picture counted was looked at.)
+        let picture = u64::from(picture).max(with);
         let of_picture = match (picture, with) {
             (0, _) => "the picture is not looked at (with raw reflections it never is)".to_owned(),
             (_, 0) => format!("no broken point in {picture} pictures"),
             _ => format!(
                 "broken points in {with} of {picture} pictures, the run's first within {} s of its first picture, the last around {},{} of {}x{}: {none} no number, \
-                 {endless} endless; {far} of them more than 4 points from a sound one (2.2.6 and 2.2.7 made those black), {black} more than 16 (black still)",
+                 {endless} endless; {far} of them with no sound one where 2.2.6 and 2.2.7 looked, up to 4 points away (black there), {black} with none up to 16 (black still)",
                 first.unwrap_or_default().as_secs_f32().ceil(),
                 place & 0xffff,
                 place >> 16,
@@ -186,7 +196,7 @@ impl Since {
 
 impl Tally {
     fn new(began: Instant) -> Tally {
-        Tally { began, before: None, since: Since::default(), said: None, first: None }
+        Tally { began, before: None, looked: [0; 2], with: 0, proved: false, since: Since::default(), said: None, first: None }
     }
 
     /// Takes in what the program's words were as they were copied, and gives what the log is to be told of it now: that there are broken points at once and
@@ -194,11 +204,21 @@ impl Tally {
     /// copies takes a picture broken all over, in 4K at over 100 a second: the log then says too few.)
     fn take(&mut self, words: [u32; WORDS], copied: Copied, now: Instant) -> Option<String> {
         let counts: [u32; COUNTS] = std::array::from_fn(|n| words[n]);
+        self.looked = [0, 1].map(|n| self.looked[n] + u64::from(copied.looks[n]));
         // (The first copy, behind the first picture, says where they begin: that picture is told of in no line.)
-        let Some(before) = self.before.replace(counts) else { return None };
-        for ((sum, now), before) in self.since.counts.iter_mut().zip(counts).zip(before) {
-            *sum += u64::from(now.wrapping_sub(before));
+        let before = self.before.replace(counts)?;
+        let new: [u64; COUNTS] = std::array::from_fn(|n| u64::from(counts[n].wrapping_sub(before[n])));
+        let [none, endless, far, black, with, moved] = new;
+        // (Numbers that cannot be: more pictures with a broken point than there were pictures, broken points in none, more far from a sound one than there are,
+        // or some in how things moved where nobody looked at that. Then the beginning was read before the card had written it, after a stall, and old memory was
+        // behind it: they begin here. It is asked only until the beginning has proved itself: later it could but throw true counts away.)
+        let cannot_be = self.with + with > self.looked[0] || (with == 0) != (none + endless == 0) || far > none + endless || black > far || moved != 0 && self.looked[1] == 0;
+        if !self.proved && cannot_be {
+            return None;
         }
+        self.proved |= with != 0;
+        self.with += with;
+        self.since.counts.iter_mut().zip(new).for_each(|(sum, new)| *sum += new);
         self.since.looks = [0, 1].map(|n| self.since.looks[n] + copied.looks[n]);
         // (`PICTURES` of the program.)
         if self.since.counts[4] != 0 && self.first.is_none() {
@@ -271,6 +291,8 @@ impl Kept {
         shown: bool,
     ) -> Result<[Option<ID3D12Resource>; 2], String> {
         drop(LEFT.done());
+        // (The card's clock names it: it runs in every frame.)
+        clock::part("the cleaning");
         if self.pass.is_none() {
             self.pass = Some(Pass::with_buffers(device, PROGRAM, 6, 1, 1, [0, 1])?);
         }
@@ -309,6 +331,7 @@ impl Kept {
         {
             tracing::info!("{line}");
         }
+        clock::part("what the upscaler gets");
         Ok(made)
     }
 }
@@ -710,8 +733,8 @@ mod tests {
         assert_eq!(
             line,
             "PC renderer: what the upscaler gets: broken points in 5 of 100 pictures, the run's first within 60 s of its first picture, the last around 845,402 of \
-             1920x1080: 30 no number, 4 endless; 20 of them more than 4 points from a sound one (2.2.6 and 2.2.7 made those black), 2 more than 16 (black still); \
-             none in how things moved (LEONIDA_NATIVE_RENDER_CLEAN)"
+             1920x1080: 30 no number, 4 endless; 20 of them with no sound one where 2.2.6 and 2.2.7 looked, up to 4 points away (black there), 2 with none up to 16 \
+             (black still); none in how things moved (LEONIDA_NATIVE_RENDER_CLEAN)"
         );
         assert_eq!(take(&mut tally, [31, 4, 20, 2, 6, 0, 710, place], [100, 100], 70), None);
         // (A count goes round at 2^32.)
@@ -725,10 +748,61 @@ mod tests {
         assert_eq!(take(&mut tally, [9, 4, 20, 2, 8, 9, 730, place], [100, 100], 784), None, "nothing new");
         let line = take(&mut tally, [9, 4, 20, 2, 8, 9, 730, place], [100, 100], 785).unwrap();
         assert!(line.contains("no broken point in 200 pictures; none in how things moved"), "{line}");
+        // The card came late to a copy: 300 pictures were told as sound before the counts of 320 of them and others came.
+        let mut late = new();
+        assert!(take(&mut late, [0; 8], [300, 300], 60).unwrap().contains("no broken point in 300 pictures"));
+        let line = take(&mut late, [900, 0, 0, 0, 320, 0, 321, place], [300, 300], 65).unwrap();
+        assert!(line.contains("broken points in 320 of 320 pictures"), "{line}");
+        // The beginning was read before the card had written it, and behind it stood an old picture: nothing is told of that, and the counts begin there.
+        let mut early = Tally::new(began);
+        let mut raw = |words: [u32; WORDS], seconds: u64| early.take(words, Copied { when: after(seconds - 5), looks: [300, 300], drawn: [1920, 1080] }, after(seconds));
+        assert_eq!(raw([0; 8], 5), None);
+        assert_eq!(raw([OLD, 7, OLD, 0, OLD, 7, OLD, OLD], 65), None);
+        let line = raw([OLD + 30, 7, OLD, 0, OLD + 2, 7, 900, place], 70).unwrap();
+        assert!(line.contains("broken points in 2 of 300 pictures") && line.contains(": 30 no number, 0 endless; 0 of them"), "{line}");
+        // (Or broken points in no picture, or the old memory in one of the other words alone. What was told of sound pictures before stays.)
+        for old in [[5, 0, 0, 0, 0, 0], [0, 0, OLD, 0, 0, 0], [0, 0, 0, OLD, 0, 0], [5, 0, 5, 6, 1, 0], [0, 0, 0, 0, 0, OLD]] {
+            let mut early = Tally::new(began);
+            let looks = if old[5] == 0 { [300, 300] } else { [300, 0] };
+            let mut raw = |words: [u32; COUNTS], seconds: u64| {
+                let words = std::array::from_fn(|n| if n < COUNTS { words[n] } else { 0 });
+                early.take(words, Copied { when: after(seconds - 5), looks, drawn: [1920, 1080] }, after(seconds))
+            };
+            assert_eq!([raw([0; 6], 5), raw([0; 6], 30), raw(old, 62)], [None, None, None], "{old:?}");
+            let line = raw(old, 67).unwrap();
+            assert!(line.contains("no broken point in 600 pictures"), "{old:?}: {line}");
+        }
+        // Every picture is broken, and two of them are counted twice, as where two frames' runs lay over each other. Nothing of that is thrown away.
+        let mut all = new();
+        assert!(take(&mut all, [900, 0, 0, 0, 300, 0, 301, place], [300, 300], 65).is_some());
+        let line = take(&mut all, [1800, 0, 0, 0, 602, 0, 601, place], [300, 300], 125).unwrap();
+        assert!(line.contains("broken points in 302 of 302 pictures") && line.contains(": 900 no number"), "{line}");
         let mut moves_alone = new();
         assert_eq!(take(&mut moves_alone, [0; 8], [0, 100], 59), None);
         let line = take(&mut moves_alone, [0; 8], [0, 100], 60).unwrap();
         assert!(line.contains("the picture is not looked at (with raw reflections it never is); none in how things moved"), "{line}");
+    }
+
+    /// The card's clock names the cleaning by itself, and what comes behind it is not taken for it.
+    #[test]
+    fn the_cards_clock_has_a_name_for_it() {
+        let Some(gpu) = Gpu::get() else { return };
+        let (picture, moves) = (filled(&gpu, COLOUR, &|_, _| PLAIN.to_vec()), filled(&gpu, MOVES, &|_, _| vec![0.0; 2]));
+        let mut kept = Kept::default();
+        let names = clock::names_in(&gpu, |list| {
+            let made = kept.record(&gpu.device, list, [Some((&picture, COLOUR)), Some((&moves, MOVES))], [SIZE; 2], false).unwrap();
+            assert!(made.iter().all(Option::is_some));
+        });
+        assert_eq!(names, ["lists of our own", "our own: the cleaning", "our own: what the upscaler gets"]);
+        assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+        // (All of its work lies between the two: names alone would be the same behind it.)
+        let source = include_str!("clean.rs");
+        let source = &source[..source.find("\nmod tests {").expect("the tests")];
+        let places = ["clock::part(\"the cleaning\")", "pass.run_with(", "counted.follow(", "clock::part(\"what the upscaler gets\")"].map(|call| {
+            assert_eq!(source.matches(call).count(), 1, "{call}");
+            source.find(call)
+        });
+        assert!(places.is_sorted(), "{places:?}");
     }
 
     #[test]
