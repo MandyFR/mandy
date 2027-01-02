@@ -157,3 +157,24 @@ fn a_number_in_two_parts_is_the_number() {
     }));
     assert_eq!(works(&m), 4);
 }
+
+/// A twelfth, as the console works it out (the upper half of a product, moved down by three), times twelve of two shifts: the host's division stands for all of
+/// it, and nobody asks for the product.
+#[test]
+fn a_division_by_a_constant_stays_one() {
+    let mut m = cleaned(program(|s, b, [x, ..]| {
+        let (wide, i32t) = (s.m.int(64), s.t.i32);
+        let (long, factor, half) = (s.m.cast(b, Cast::ZExt, x, wide), s.m.int_const(wide, 0xAAAA_AAAB), s.m.int_const(wide, 32));
+        let product = s.m.bin(b, Bin::Mul, long, factor);
+        let high = s.m.bin(b, Bin::LShr, product, half);
+        let high = s.m.cast(b, Cast::Trunc, high, i32t);
+        let [two, three] = [2, 3].map(|k| s.m.i32(k));
+        let twelfth = s.m.bin(b, Bin::LShr, high, three);
+        let (four, eight) = (s.m.bin(b, Bin::Shl, twelfth, two), s.m.bin(b, Bin::Shl, twelfth, three));
+        let all = s.m.bin(b, Bin::Add, four, eight);
+        vec![s.m.bin(b, Bin::Sub, x, all)]
+    }));
+    m.lean_divide();
+    let count = |op: Bin| m.blocks.iter().flat_map(|b| &b.body).filter(|&&i| matches!(m.insts[i as usize].op, Op::Bin(o, ..) if o == op)).count();
+    assert_eq!([Bin::UDiv, Bin::Mul, Bin::And].map(count), [1, 0, 0]);
+}

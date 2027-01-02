@@ -57,6 +57,17 @@ impl Module {
         }
     }
 
+    /// Whether `v` is the upper half of a product of two words.
+    fn lean_is_upper_half(&self, v: V) -> bool {
+        if let Some(&Op::Cast(Cast::Trunc, half)) = self.lean_op_of(v)
+            && let Some(&Op::Bin(Bin::LShr, product, by)) = self.lean_op_of(half)
+        {
+            self.lean_int_k(by) == Some((64, 32)) && matches!(self.lean_op_of(product), Some(Op::Bin(Bin::Mul, ..)))
+        } else {
+            false
+        }
+    }
+
     /// The bits `want` of `v` moved down by `by`, as bits of what is furthest back, and how many instructions lie in between.
     fn lean_field(&self, v: V, by: i32, want: u32, depth: u32) -> (Field, u32) {
         let mask = want & moved(self.lean_possible_bits(v, 3), by);
@@ -69,7 +80,8 @@ impl Module {
         let (found, more) = match (op, ka, kb) {
             (Bin::And, _, Some(k)) => self.lean_field(a, by, mask & moved(k, by), depth),
             (Bin::And, Some(k), _) => self.lean_field(b, by, mask & moved(k, by), depth),
-            (Bin::LShr, _, Some(k @ 0..=31)) => self.lean_field(a, by + k as i32, mask, depth),
+            // (The upper half of a product moved down is a division by a constant, which `forms.rs` makes of it: then nobody is to ask for that half.)
+            (Bin::LShr, _, Some(k @ 0..=31)) if !self.lean_is_upper_half(a) => self.lean_field(a, by + k as i32, mask, depth),
             (Bin::Shl, _, Some(k @ 0..=31)) => self.lean_field(a, by - k as i32, mask, depth),
             // (A sum without a carry is a join.)
             (Bin::Or | Bin::Xor | Bin::Add, ..) if op != Bin::Add || self.lean_possible_bits(a, 4) & self.lean_possible_bits(b, 4) == 0 => {
