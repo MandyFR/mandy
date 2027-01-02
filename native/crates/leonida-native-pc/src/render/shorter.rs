@@ -98,8 +98,14 @@
 //! Of many more of the game's programs the pack's code is, word for word, that of one of these, and so is what they bind. 31 have rows of their own; the others are found
 //! in the pack by the digest it has of both (`Pack::shorter_name`), and with NVIDIA's cards ours runs in their place too. Left out are mesh programs the pack has a packed
 //! form of where ours has none: what is handed on weighs more.
-//! `LEONIDA_NATIVE_SHORTER=0` turns them off, `=1` on, `=<hash>[,...]` all but those named.
-use std::sync::OnceLock;
+//!
+//! The tiled lighting (1cd9bc63, 48e74d16, a9a0b814, 1702071f) has a form for the other cards too: the same source, with what the packs of AMD's and Intel's
+//! cards bind, which is one and the same for all of them (`OTHER_CARDS`), and its sums as they stand there. It asks for no number of lanes, as those packs' own
+//! does not: the pixels of a wave go through the lights of all of them together, and each takes its own. In the text it is 32 to 37 % shorter than the programs
+//! in the packs of AMD's cards, 35 to 40 % than those in Intel's. That says nothing of its time: no such card has run it, so it is on with none by itself.
+//! `LEONIDA_NATIVE_SHORTER=0` turns them off, `=1` on, `=<hash>[,...]` all but those named; `=lighting`: those that are on by themselves with the card, and the
+//! tiled lighting, `=+<hash>[,...]`: and those named. Of what these two ask for the journal names each the first time it goes into a pipeline.
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use super::desc::Stage;
@@ -156,6 +162,8 @@ const ON_INTEL: &[u64] = &[
     0x10ef_cf59_eb60_cca7, 0x2809_db6c_31de_483d, 0x2f03_a2df_1050_3cef, 0x65de_113e_23fa_4fdd, 0x804b_342c_b4b9_d1e9, 0x9d1d_228b_02e5_6a96,
     0xb22a_16a1_7897_6e1b, 0xd3e5_b737_ea7c_c150, 0xfd46_5200_3220_8bed,
 ];
+/// The tiled lighting: what `lighting` stands for.
+const LIGHTING: [u64; 4] = [0x1cd9_bc63_4417_a981, 0x48e7_4d16_cbfa_45e3, 0xa9a0_b814_cd93_8ec0, 0x1702_071f_810b_ed34];
 /// Those that are for other cards alone: the one in NVIDIA's pack ends on other last bits.
 const NOT_ON_NVIDIA: &[u64] = &[0xb22a_16a1_7897_6e1b];
 
@@ -184,6 +192,8 @@ enum Off {
     Some(Vec<u64>),
     /// All but these.
     AllBut(&'static [u64]),
+    /// All but these, which are on by themselves, and those that were asked for besides.
+    With(&'static [u64], Vec<u64>),
 }
 
 impl Off {
@@ -196,7 +206,21 @@ impl Off {
             "" if vendor == AMD => Self::AllBut(ON_AMD),
             "" if vendor == INTEL => Self::AllBut(ON_INTEL),
             "" | "0" | "off" | "false" | "no" => Self::All,
-            named => Self::Some(named.split(',').filter_map(|n| u64::from_str_radix(n.trim().trim_start_matches("0x"), 16).ok()).collect()),
+            "lighting" => Self::besides(LIGHTING.to_vec(), vendor, rtx50),
+            named => match named.strip_prefix('+') {
+                Some(named) => Self::besides(hashes(named), vendor, rtx50),
+                None => Self::Some(hashes(named)),
+            },
+        }
+    }
+
+    /// What is on by itself, and `more`.
+    fn besides(more: Vec<u64>, vendor: u32, rtx50: bool) -> Self {
+        match Self::read(None, vendor, rtx50) {
+            Self::AllBut(on) => Self::With(on, more),
+            Self::Some(out) => Self::Some(out.into_iter().filter(|hash| !more.contains(hash)).collect()),
+            Self::All => Self::With(&[], more),
+            all => all,
         }
     }
 
@@ -206,8 +230,13 @@ impl Off {
             Self::All => true,
             Self::Some(named) => named.contains(&hash),
             Self::AllBut(on) => !on.contains(&hash),
+            Self::With(on, more) => !on.contains(&hash) && !more.contains(&hash),
         }
     }
+}
+
+fn hashes(named: &str) -> Vec<u64> {
+    named.split(',').filter_map(|n| u64::from_str_radix(n.trim().trim_start_matches("0x"), 16).ok()).collect()
 }
 
 fn off() -> &'static Off {
@@ -217,6 +246,11 @@ fn off() -> &'static Off {
         match &off {
             Off::All | Off::AllBut([]) => {}
             Off::AllBut(on) => tracing::info!("PC renderer: {} programs of the game in a shorter form, those that are on with this kind of card (LEONIDA_NATIVE_SHORTER=0: none, =1: all there are)", on.len()),
+            Off::With(on, more) => {
+                let asked: Vec<String> = more.iter().map(|hash| format!("{hash:016x}")).collect();
+                let all = on.len() + more.iter().filter(|hash| !on.contains(hash)).count();
+                tracing::info!("PC renderer: {all} programs of the game in a shorter form: {} that are on with this kind of card, and {} that LEONIDA_NATIVE_SHORTER asks for ({})", on.len(), more.len(), asked.join(", "));
+            }
             _ => tracing::info!(but = ?off, "PC renderer: programs of the game in a shorter form (LEONIDA_NATIVE_SHORTER)"),
         }
         off
@@ -286,7 +320,23 @@ pub(super) fn has_packed(hash: u64) -> bool {
 
 /// The shorter code of program `hash`, of which a pack has `code` and `bindings`.
 pub(super) fn of(hash: u64, stage: Stage, bindings: &[u8], code: &[u8]) -> Option<&'static [u8]> {
-    on(ON_NVIDIA.load(Relaxed), off(), ALL, hash, stage, bindings, code)
+    let runs = on(ON_NVIDIA.load(Relaxed), off(), ALL, hash, stage, bindings, code)?;
+    if let Some(line) = told_once(off(), hash, stage) {
+        tracing::info!("{line}");
+    }
+    Some(runs)
+}
+
+/// What the journal says the first time a program that was asked for besides those that are on goes into a pipeline: who tries one is to see that it is
+/// there.
+fn told_once(off: &Off, hash: u64, stage: Stage) -> Option<String> {
+    static TOLD: Mutex<Vec<(u64, Stage)>> = Mutex::new(Vec::new());
+    let Off::With(_, more) = off else { return None };
+    let mut told = TOLD.lock().unwrap_or_else(PoisonError::into_inner);
+    (more.contains(&hash) && !told.contains(&(hash, stage))).then(|| {
+        told.push((hash, stage));
+        format!("PC renderer: {} program {hash:016x} goes into a pipeline in its shorter form (LEONIDA_NATIVE_SHORTER)", super::pack::name(stage))
+    })
 }
 
 /// The same of mesh program `hash` with its 16-bit values two to a dword, of which a pack has `code` in that form.
@@ -371,12 +421,28 @@ mod tests {
 
     /// NVIDIA's driver returns stale values for some of the constants whose row it knows as it compiles a program of a mesh pipeline. So the pack's programs
     /// that draw read every one at its row plus a nought the renderer hands in, but for that nought itself (`pack/README.md`, "Constants at rows the driver
-    /// does not know"). What runs in their place has to do the same.
+    /// does not know"). What runs in their place has to do the same. (But for what no NVIDIA card ever has: [`the_lighting_finds_its_words_on_other_cards`].)
     #[test]
     fn what_draws_reads_its_constants_as_the_packs_own_does() {
         let named = |s: &&Shorter| (s.stage != Stage::Compute).then(|| Listing::of(s.code).known_rows()).filter(|&n| n > 0).map(|n| format!("{:016x} {:?}: {n}", s.hash, s.stage));
-        let wrong: Vec<String> = ALL.iter().chain(ALL_PACKED).filter_map(|s| named(&s)).collect();
+        let wrong: Vec<String> = on_a_card(true, ALL).chain(ALL_PACKED).filter_map(|s| named(&s)).collect();
         assert!(wrong.is_empty(), "constants read at rows the driver knows: {wrong:?}");
+    }
+
+    /// The packs of other cards hand in no nought. Where NVIDIA's have it stand the shifts of the raw views, and who took them for a nought would read every
+    /// constant at another row. So the lighting for those cards reads the words that are there, and NVIDIA's row those of NVIDIA's packs. (The two tables, the
+    /// quad mask, the nought, the shifts. That each stands for what it is taken for shows `alike.rs`, with a pack of such a card.)
+    #[test]
+    fn the_lighting_finds_its_words_on_other_cards() {
+        let words = |nvidia, hash, stage| Listing::of(on_a_card(nvidia, ALL).find(|s| (s.hash, s.stage) == (hash, stage)).expect("a row").code).handed_in();
+        for hash in LIGHTING {
+            let sun = [0x1cd9_bc63_4417_a981, 0xa9a0_b814_cd93_8ec0].contains(&hash);
+            // (Without the sun and the mask everything has a register there, and it looks into no table.)
+            assert_eq!(words(false, hash, Stage::Pixel), if sun { vec![Some(8), Some(15)] } else { vec![Some(15)] }, "{hash:016x}");
+            assert_eq!(words(false, hash, Stage::Quad), if sun { vec![Some(8), Some(9), Some(15), Some(16)] } else { vec![Some(8), Some(15), Some(16)] }, "{hash:016x}, quad mask");
+            // (The nought alone at a row that is named.)
+            assert_eq!([Stage::Pixel, Stage::Quad].map(|stage| words(true, hash, stage)), [vec![None, Some(15)], vec![None, Some(16)]], "{hash:016x}, NVIDIA's");
+        }
     }
 
     /// A mend the pack makes in whatever program has the fault does not reach what runs here in the place of one. So each says what it has of those
@@ -509,7 +575,8 @@ mod tests {
         for [first, second] in twice {
             let of = |s: &Shorter| Shorter { binds, ..*s };
             let both: &'static [Shorter] = vec![of(first), of(second)].leak();
-            let has = |nvidia| on(nvidia, &Off::None, both, first.hash, first.stage, bindings, first.code);
+            // (Each beside what its own cards' pack has: the lighting binds other registers on other cards.)
+            let has = |nvidia| on(nvidia, &Off::None, both, first.hash, first.stage, bindings, if nvidia { first.code } else { second.code });
             assert!(has(true) == Some(first.code) && has(false) == Some(second.code), "{:016x}", first.hash);
             for (nvidia, alone) in [(true, &both[..1]), (false, &both[1..])] {
                 assert_eq!(named_by(nvidia, &Off::None, &[both]), named_by(nvidia, &Off::None, &[alone]));
@@ -538,6 +605,93 @@ mod tests {
         for (vendor, grid) in [(AMD, false), (INTEL, true)] {
             assert!(unsaid(vendor).iter().all(|off| off.has(0x2809_db6c_31de_483d) != grid && off.has(0x3b47_1c12_2be7_9b3e) && off.has(0xfd46_5200_3220_8bed) != grid && off.has(0xd3e5_b737_ea7c_c150) != grid), "{vendor:x}");
         }
+    }
+
+    /// The lighting is on with no card but NVIDIA's until it is asked for, and then beside what the card has by itself.
+    #[test]
+    fn the_lighting_has_a_word_of_its_own() {
+        const SOFTWARE: u32 = 0x1414;
+        let (bins, grid) = (0x10ef_cf59_eb60_cca7, 0xfd46_5200_3220_8bed);
+        for vendor in [AMD, INTEL, SOFTWARE] {
+            let [unsaid, asked, both] = [None, Some(" Lighting "), Some("+3b471c122be79b3e, 0x1cd9bc634417a981")].map(|v| Off::read(v, vendor, false));
+            assert!(LIGHTING.iter().all(|&hash| unsaid.has(hash) && !asked.has(hash)), "{vendor:x}");
+            assert!(!both.has(0x3b47_1c12_2be7_9b3e) && !both.has(LIGHTING[0]) && both.has(LIGHTING[1]), "{vendor:x}");
+            assert!([bins, grid, 0x3b47_1c12_2be7_9b3e].iter().all(|&hash| unsaid.has(hash) == asked.has(hash)), "{vendor:x}");
+            // (A preparation counts for what it was made with.)
+            let named = [&unsaid, &asked, &both].map(|off| named_by(false, off, &[ALL]));
+            assert!(named[0] != named[1] && named[1] != named[2] && named[0] != named[2], "{vendor:x}");
+        }
+        assert_eq!([Some("lighting"), Some("+3b471c122be79b3e")].map(|v| Off::read(v, NVIDIA, false)), [Off::None, Off::None]);
+        // (An RTX 50 goes without two until they are asked for.)
+        assert_eq!([Some("lighting"), Some("+be6ce5d849d51127")].map(|v| Off::read(v, NVIDIA, true)), [Off::Some(NOT_ON_RTX50.to_vec()), Off::Some(vec![NOT_ON_RTX50[1]])]);
+        // Of each there is a row for the plain form and one for the quad mask, with either kind of card.
+        for hash in LIGHTING {
+            for nvidia in [true, false] {
+                let rows: Vec<(Stage, bool)> = on_a_card(nvidia, ALL).filter(|s| s.hash == hash).map(|s| (s.stage, s.nvidia)).collect();
+                assert_eq!(rows, [(Stage::Pixel, nvidia), (Stage::Quad, nvidia)], "{hash:016x}");
+            }
+        }
+    }
+
+    /// A start on a PC with one of AMD's cards, with each `LEONIDA_NATIVE_SHORTER` in a process of its own, for what is on is settled once. `then` is told
+    /// which programs were asked for.
+    fn on_a_radeon(test: &str, then: impl Fn(&[u64])) {
+        const ASKED: &str = "LEONIDA_NATIVE_SHORTER";
+        const ALONE: &str = "LEONIDA_NATIVE_TEST_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let test = format!("{}::{test}", module_path!().split_once("::").unwrap().1);
+            for (first, asked) in ["card", "names"].into_iter().flat_map(|first| ["lighting", "+1cd9bc634417a981", ""].map(|asked| (first, asked))) {
+                let ran = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", &test, "--include-ignored", "--nocapture"]).env(ALONE, first).env(ASKED, asked).output().unwrap();
+                let said = String::from_utf8_lossy(&ran.stdout);
+                assert!(ran.status.success() && said.contains("1 passed"), "\"{asked}\", the {first} first: {said}{}", String::from_utf8_lossy(&ran.stderr));
+            }
+            return;
+        }
+        // Whose card it is is said before the preparation of the pipelines asks for the names (`prepare.rs`), and again when the card is opened. It once was said
+        // then alone. What was asked for runs either way.
+        if std::env::var(ALONE).unwrap() == "card" {
+            drawn_with(AMD, false);
+        }
+        let early = named();
+        drawn_with(AMD, false);
+        assert_eq!(named(), early, "prepared with other programs than run");
+        let asked = std::env::var(ASKED).unwrap();
+        then(&if asked == "lighting" { LIGHTING.to_vec() } else { hashes(asked.trim_start_matches('+')) });
+    }
+
+    /// From the card that says it is AMD's to the program that is taken. (As [`of`] does it, but with rows for binding data of ours: that of the packs is the
+    /// game's. What is on by itself with AMD's cards, once there is something, is not looked at here.)
+    #[test]
+    fn a_radeon_takes_the_lighting_that_was_asked_for() {
+        on_a_radeon("a_radeon_takes_the_lighting_that_was_asked_for", |asked| {
+            let bindings = b"what it was written against";
+            let binds = u64::from_be_bytes(blake3::hash(bindings).as_bytes()[..8].try_into().unwrap());
+            let all: &'static [Shorter] = ALL.iter().map(|s| Shorter { binds, ..*s }).collect::<Vec<_>>().leak();
+            let mut taken = 0;
+            for s in on_a_card(false, all).filter(|s| !ON_AMD.contains(&s.hash)) {
+                let runs = on(ON_NVIDIA.load(Relaxed), off(), all, s.hash, s.stage, bindings, s.code);
+                assert!(runs == asked.contains(&s.hash).then_some(s.code), "{:016x} {:?}", s.hash, s.stage);
+                taken += usize::from(runs.is_some());
+                // (The journal says so once.)
+                let told = [(); 2].map(|()| told_once(off(), s.hash, s.stage).is_some());
+                assert_eq!(told, [asked.contains(&s.hash), false], "{:016x} {:?}", s.hash, s.stage);
+            }
+            assert_eq!(taken, 2 * asked.len());
+        });
+    }
+
+    /// The same with the pack such a card has, which hands out the program: `LEONIDA_NATIVE_TEST_PACK=<file>`.
+    #[test]
+    #[ignore = "wants a pack of the game's programs, made for an AMD card"]
+    fn a_radeons_pack_hands_out_the_lighting_that_was_asked_for() {
+        on_a_radeon("a_radeons_pack_hands_out_the_lighting_that_was_asked_for", |asked| {
+            let pack = super::super::pack::Pack::open(&super::super::pack::tests::real()).unwrap();
+            for s in on_a_card(false, ALL).filter(|s| LIGHTING.contains(&s.hash)) {
+                let runs = pack.program(s.hash, s.stage).unwrap();
+                assert_eq!(*runs.code == *s.code, asked.contains(&s.hash), "{:016x} {:?}", s.hash, s.stage);
+                assert!(told_once(off(), s.hash, s.stage).is_none(), "{:016x} {:?}: not told", s.hash, s.stage);
+            }
+        });
     }
 
     #[test]
@@ -581,7 +735,7 @@ mod tests {
             let why = there.as_ref().map_or(Some("the pack has none"), |(bindings, code)| s.why_not(bindings, code));
             let same = there.as_ref().is_some_and(|there| *there.1 == *s.code);
             println!("{:016x} {:?}: {}{}", s.hash, s.stage, why.unwrap_or("fits"), if same { ", and is the pack's own" } else { "" });
-            if on.contains(&s.hash) && (why.is_some() || same) {
+            if (on.contains(&s.hash) || LIGHTING.contains(&s.hash)) && (why.is_some() || same) {
                 not.push(format!("{:016x}", s.hash));
             }
         }
