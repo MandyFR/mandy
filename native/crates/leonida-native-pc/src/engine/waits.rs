@@ -512,15 +512,6 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         // SAFETY: by contract; the bytes are compared, and ours take what the engine's do.
         unsafe { leonida_native_loader::detour(base + rva, &ENTRY, &[], ours, engines) }.map_err(|e| format!("the engine: a wait at +{rva:#x}: {e}"))?;
     }
-    let calls = [
-        (&RENDER, for_the_render_thread as *const () as usize, counts || places),
-        (&LIST, for_the_list as *const () as usize, counts || places),
-        (&MAIN, for_the_main_thread as *const () as usize, counts || places),
-    ];
-    for (call, ours, _) in calls.into_iter().filter(|call| call.2) {
-        // SAFETY: as above.
-        unsafe { leonida_native_loader::call_site(base + call.0, &call.1, ours) }.map_err(|e| format!("the engine: a wait at +{:#x}: {e}", call.0))?;
-    }
     if counts {
         std::thread::Builder::new().name("pc-waits".into()).spawn(watch).map_err(|e| format!("the engine: its waits: {e}"))?;
     }
@@ -530,6 +521,23 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         look.as_micros(),
         if places { "remembered" } else { "not remembered" }
     );
+    Ok(())
+}
+
+/// The calls by which the two threads wait for each other, for [`install`]'s state if it goes by them. Behind what the usual engine changes ([`leonida_native_usual::install`]):
+/// one of them stands in a function that is repaired there, and only while the whole of it is the engine's.
+///
+/// # Safety
+/// As [`install`]'s.
+pub(super) unsafe fn install_calls(base: usize) -> Result<(), String> {
+    if !STATE.get().is_some_and(|state| state.counts || state.places) {
+        return Ok(());
+    }
+    let calls = [(&RENDER, for_the_render_thread as *const () as usize), (&LIST, for_the_list as *const () as usize), (&MAIN, for_the_main_thread as *const () as usize)];
+    for (call, ours) in calls {
+        // SAFETY: by contract; the bytes are compared.
+        unsafe { leonida_native_loader::call_site(base + call.0, &call.1, ours) }.map_err(|e| format!("the engine: a wait at +{:#x}: {e}", call.0))?;
+    }
     Ok(())
 }
 
