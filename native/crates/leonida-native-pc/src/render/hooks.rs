@@ -994,7 +994,7 @@ extern "system" fn created(object: usize, init: *const Init) -> u64 {
     let ours = STATE.get().and_then(|s| unsafe { constants_memory(s.base, object, init) }).map(|at| [0, 0, at]);
     let init = ours.as_ref().map_or(init, std::ptr::from_ref);
     let result = original!(O_CREATE, fn(usize, *const Init) -> u64, object, init);
-    if result & 0xff != 0 {
+    if result & 0xff != 0 && !hair_pieces::taken(object) && !ray_notes::taken(object) {
         // SAFETY: the buffer the engine has just made.
         listening("a buffer's creation", |s| unsafe { s.buffers.created(object) });
     }
@@ -1123,6 +1123,7 @@ extern "system" fn frame_ends() -> u64 {
         super::first_drawn::frame(s.r.ends.all());
         super::path_tracing::frame(&s.r);
         super::frames::ends(s.r.counts.draws.load(Relaxed));
+        super::ab::frame();
         super::many::OURS.frame(s.r.counts.dispatches.load(Relaxed));
         super::lead::ended();
         s.r.views.settle();
@@ -1256,6 +1257,12 @@ macro_rules! table {
     (@) => { None };
 }
 
+#[path = "hair_pieces.rs"]
+mod hair_pieces;
+#[cfg(test)]
+pub(in crate::render) use hair_pieces::places as hair_places;
+#[path = "ray_notes.rs"]
+mod ray_notes;
 #[path = "hooks_rays.rs"]
 pub(super) mod rays;
 
@@ -1448,6 +1455,7 @@ pub(super) unsafe fn install(base: usize, r: Arc<Renderer>, lists: Arc<Submissio
         on256::install(base)?;
         super::rings::install(base);
         super::rows_asked::install(base);
+        hair_pieces::install(base);
     }
     tracing::info!("PC renderer: {} functions of the engine's are replaced or watched", table.len());
     Ok(())

@@ -10,9 +10,9 @@ All are under the GPL-3.0-or-later where nothing else is said. Which commit brou
 
 - **Darner** (`git.gtahub.st/TrustNo1/Darner`), by trustno1-coder and contributors: the base.
 - **Hustler** (`git.gtahub.st/skodar/CoinTosser`), by CoinTosser, and **Hustler AMD**, with pyrodonkey and cryptical1864.
-- **larp** and **LarpCity** (`github.com/larpcity/larp`), by CNF, gamingwithhomie and contributors.
+- **larp** and **LarpCity** (`github.com/larpcity/larp`), by CNF, gamingwithhomie and contributors, among them dekrom and lysergia25.
 - **VODKA** (`github.com/skuza-oss/vodka`), by skuza and contributors; **Vodka Continued**, by ClemEsBot1 and contributors; vodka-rdna, by VGLALALA.
-- **Tequila**, by recompdev, with Marc Mas.
+- **Tequila**, by recompdev, with aa-stdioh, albiiced, BadmanMassive, freshdyn0, MagdalenaBaie and Marc Mas.
 - **larp-more-better**, by cuddlyblanket and contributors, and LarpSandwich, by MochaMishu.
 - **Coroq**, by its contributors: copyright (C) 2026 the Coroq contributors.
 - **EngineHook**, by its authors.

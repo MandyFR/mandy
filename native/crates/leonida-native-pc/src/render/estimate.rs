@@ -208,6 +208,17 @@ struct Colours {
     frame: u64,
 }
 
+/// The cells and the points, made if they are not there.
+#[cfg(test)]
+pub(super) fn cells_and_points(r: &Recorder) -> [ID3D12Resource; 2] {
+    let p = r.passes().expect("the programs");
+    [p.cells.clone(), p.points.clone()]
+}
+
+/// Where the light around lies in the cells, and behind it all of it: [`CELLS`] and `WHOLE` of the programs.
+#[cfg(test)]
+pub(super) const AROUND: [u64; 2] = [CELLS * 16, (78 * CELLS + 1) * 16];
+
 /// What the renderer keeps for it.
 pub(super) struct Estimate {
     /// Nothing is built for rays in this run.
@@ -247,8 +258,10 @@ impl Passes {
             };
             (signature.clone(), CODE.iter().map(make).collect::<Result<Vec<_>, _>>()?)
         };
-        // (New memory of the card's is nought: nothing is kept yet, which the programs ask first.)
-        Ok(Passes { signature, parts, mirror: Mutex::default(), cells: own_buffer(device, CELL_BYTES)?, points: own_buffer(device, POINT_BYTES)? })
+        let (cells, points) = (own_buffer(device, CELL_BYTES)?, own_buffer(device, POINT_BYTES)?);
+        // (Nothing is kept yet, which the programs ask first.)
+        crate::render::passes::set_to_nought(device, &[&cells, &points])?;
+        Ok(Passes { signature, parts, mirror: Mutex::default(), cells, points })
     }
 
     /// The pipeline that adds light into a target of `format`.
@@ -541,6 +554,7 @@ impl Recorder {
                 return self.r.why("light estimate: no bytes where the engine measures light");
             };
             let count = ctx!(self, pipe.values().1, u32).min(u32::try_from(bytes / MEASURED).unwrap_or(u32::MAX));
+            self.r.space.card_writes(address, bytes);
             let at = self.r.space.va(address);
             let Some(p) = self.passes().filter(|_| count != 0 && at != 0) else { return };
             let words = [(share * MEASURED_TIMES).to_bits(), part_measured(crate::engine::hour::now()).to_bits(), 0, 0, count, 0];

@@ -30,6 +30,8 @@ struct Seen {
 
 /// Its bind bit for constants: the object then has a view record of its own.
 const CONSTANTS: u16 = 4;
+/// Its bind bit for what shaders write.
+const UNORDERED: u16 = 0x80;
 /// The memory flags that say it lies inside another object's bytes.
 const INSIDE: u16 = 0x2040;
 
@@ -245,6 +247,9 @@ impl Buffers {
             false
         };
         if !shown {
+            if s.bind & UNORDERED != 0 || memory::in_pool(s.address) {
+                self.space.card_writes(s.address, s.len);
+            }
             match self.space.hold(s.address, s.len) {
                 Ok(moved) => {
                     self.books().insert(object, s.address, s.len);

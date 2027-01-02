@@ -70,7 +70,7 @@ impl Sampler {
         let mut context = Aligned(unsafe { std::mem::zeroed() });
         context.0.ContextFlags = CONTEXT_FULL_AMD64;
         let mut read = 0usize;
-        let _alone = crate::live_patch::one_at_a_time();
+        let alone = leonida_core::stops::alone();
         // SAFETY: suspends, reads and resumes another thread of this process
         // (the caller's is never its own: it would not come back); nothing in
         // between allocates or takes a lock. The stack is read through the
@@ -94,6 +94,8 @@ impl Sampler {
             ResumeThread(self.thread);
             ok
         };
+        // (Not had any more while the copy is followed: for that Windows takes a lock of its own.)
+        drop(alone);
         if ok {
             self.copy[read..].fill(0);
             unwind_copy(context.0, &self.copy, read, &mut self.frames);

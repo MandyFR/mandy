@@ -11,7 +11,7 @@
 //! `LEONIDA_NATIVE_TABLES_STAY=0`: all are filled in every frame, as the engine has it.
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// So often in a row one is left out at most.
 const MOST: u32 = 240;
@@ -41,8 +41,12 @@ static ALL: [Fills; 3] = [
 
 /// What that program fills, if it is one of them.
 pub(super) fn fills(program: Option<u64>) -> Option<&'static Fills> {
-    static ON: OnceLock<bool> = OnceLock::new();
-    ALL.iter().find(|f| Some(f.program) == program).filter(|_| *ON.get_or_init(|| super::stays_on("LEONIDA_NATIVE_TABLES_STAY")))
+    ALL.iter().find(|f| Some(f.program) == program)
+}
+
+/// Whether one may stand as it is. (Asked for each dispatch: who fills a volume has it opened first, so one filled without a mark meanwhile is filled again.)
+pub(super) fn stay() -> bool {
+    super::ab::ab_on!("LEONIDA_NATIVE_TABLES_STAY")
 }
 
 /// What a texture was filled with last.
