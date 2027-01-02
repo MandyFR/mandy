@@ -254,6 +254,15 @@ pub(super) fn may_fade(of: &Pipeline) -> bool {
     kind(of).is_some_and(|k| of_the_world(&k))
 }
 
+/// The forms with the quad mask of what `named` has whole alone, as far as such a one may fade: of the world's kinds and of those one of `named` has with the
+/// mask. The first `most`, in the order of `named`. What is drawn whole fades in or out some time, and that is another pipeline.
+pub(super) fn fades(named: &[Wanted], most: usize) -> Vec<Wanted> {
+    let mut known: HashSet<Name> = named.iter().filter(|(_, quad)| *quad).map(|(p, _)| name_of(p, true)).collect();
+    let fading: HashSet<_> = named.iter().filter(|(_, quad)| *quad).filter_map(|(p, _)| kind(p)).collect();
+    let whole = named.iter().filter(|(_, quad)| !quad).map(|(p, _)| p);
+    whole.filter(|p| kind(p).is_some_and(|k| of_the_world(&k) || fading.contains(&k)) && known.insert(name_of(p, true))).take(most).map(|p| (p.clone(), true)).collect()
+}
+
 /// The pipelines of `all` and `drawn`, those that the game will most likely want first, each with a number for that: what was drawn with (0), what is
 /// made of programs something was drawn with, what has one of them, the rest; then, with the quad mask, all of a kind that something was drawn with so,
 /// and of the world's ([`WORLD`], [`FADES`]).
@@ -563,6 +572,23 @@ pub(super) mod tests {
         drop(drawn);
         assert_eq!(open().1, [&order[..], &[8]].concat());
         let _ = std::fs::remove_dir_all(&at);
+    }
+
+    /// Of what a start makes whole, what may fade is made in that form too, once and in the same order, and no more than so many.
+    #[test]
+    fn what_was_drawn_whole_has_the_form_it_fades_with() {
+        let named = |all: &[(Vec<u8>, bool)]| all.iter().map(|(w, quad)| (of(w), *quad)).collect::<Vec<_>>();
+        let drawn = named(&[(pair(1, 2), false), (compute(7), false), (pair(3, 4), false), (pair(1, 2), true), (pair(5, 6), false), (pair(5, 6), false)]);
+        assert_eq!(hashes(&fades(&drawn, 9)), [(3, 4, true), (5, 6, true)]);
+        assert_eq!(hashes(&fades(&drawn, 1)), [(3, 4, true)]);
+        // Nothing like it ever faded; the world's do all the same.
+        assert!(fades(&named(&[(pair(1, 2), false), (compute(7), false)]), 9).is_empty());
+        let mut world = of(&pair(5, 6));
+        let g = world.graphics.as_mut().unwrap();
+        g.targets.NumRenderTargets = 3;
+        g.targets.RTFormats[..3].iter_mut().zip(WORLD[2]).for_each(|(to, f)| to.0 = *f);
+        g.depth_format.0 = WORLD_DEPTH;
+        assert_eq!(hashes(&fades(&[(of(&pair(1, 2)), false), (world, false)], 9)), [(5, 6, true)]);
     }
 
     #[test]

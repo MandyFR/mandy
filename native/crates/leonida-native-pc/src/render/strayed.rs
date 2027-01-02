@@ -11,9 +11,9 @@
 //!
 //! A card inside a processor has no other memory than the PC's. There everything we make grows that counter, and nothing was ever moved: taken for moved,
 //! all of the files' textures went into new memory again and again, and on two of Intel's the card was gone seconds after. So it is not looked at there.
-use std::sync::{Arc, Condvar, Mutex, Once, PoisonError};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::LUID;
 use windows_sys::Win32::System::Performance::*;
@@ -29,10 +29,61 @@ pub(crate) const WORTH_A_WORD: u64 = 64 << 20;
 pub(super) const WHAT: &str = "asked for on the card and lying there instead, or put away by us: the title's until it is shown, perhaps old pictures of a full card";
 
 static BYTES: AtomicU64 = AtomicU64::new(0);
+/// How much more than usual is left free for what lies outside ([`Room`]).
+static LEFT: AtomicU64 = AtomicU64::new(0);
 
 /// Bytes of ours that count as the card's and lie outside, when that was looked at last.
 pub(crate) fn bytes() -> u64 {
     BYTES.load(Relaxed)
+}
+
+/// Bytes of the card's memory that textures nobody shows leave free on top of the usual, so that Windows brings back what it moved out.
+pub(super) fn room_for_it() -> u64 {
+    LEFT.load(Relaxed)
+}
+
+/// A switch whose words, with commas between them, take turns: `1,0` is on for two minutes, then off for as long, and so on, and `every=90` behind them makes that
+/// 90 seconds. So one run tells them apart, and two such switches change in the same moment (`1,0` and `0,1`: one or the other). The log says when.
+pub(super) struct ByTurns<T> {
+    name: &'static str,
+    ways: Vec<(String, T)>,
+    every: Duration,
+    last: AtomicUsize,
+}
+
+impl<T: Copy> ByTurns<T> {
+    pub(super) fn read(name: &'static str, means: impl Fn(Option<&str>) -> T) -> ByTurns<T> {
+        Self::of(name, std::env::var(name).ok().as_deref(), means)
+    }
+
+    fn of(name: &'static str, said: Option<&str>, means: impl Fn(Option<&str>) -> T) -> ByTurns<T> {
+        let mut by = ByTurns { name, ways: Vec::new(), every: Duration::from_secs(120), last: AtomicUsize::new(usize::MAX) };
+        for word in said.unwrap_or_default().split(',').map(str::trim) {
+            match word.strip_prefix("every=").and_then(|n| n.trim().parse().ok()).filter(|&n| n > 0) {
+                Some(seconds) => by.every = Duration::from_secs(seconds),
+                None => by.ways.push((word.to_owned(), means(said.map(|_| word)))),
+            }
+        }
+        if by.ways.is_empty() {
+            by.ways.push((String::new(), means(None)));
+        }
+        by
+    }
+
+    /// What it says at the moment.
+    pub(super) fn now(&self) -> T {
+        static BEGAN: OnceLock<Instant> = OnceLock::new();
+        self.at(BEGAN.get_or_init(Instant::now).elapsed())
+    }
+
+    fn at(&self, since: Duration) -> T {
+        let n = (since.as_secs() / self.every.as_secs().max(1)) as usize % self.ways.len();
+        let (word, way) = &self.ways[n];
+        if self.ways.len() > 1 && self.last.swap(n, Relaxed) != n {
+            tracing::info!("PC renderer: {} is {word:?} for the next {} s", self.name, self.every.as_secs());
+        }
+        *way
+    }
 }
 
 /// Looks at it from now on, on a thread of its own: Windows takes its time with its counters. (Wine has none of them.)
@@ -76,6 +127,7 @@ pub(crate) fn others_hold() -> Option<u64> {
 
 fn watch(luid: LUID) {
     let (mut counter, mut usual, mut all, mut told) = (None, None, None, moved::Told::NEW);
+    let (makes, mut room) = (ByTurns::read(MAKES_ROOM, makes_room), Room::default());
     loop {
         std::thread::sleep(EVERY);
         // (A limit is of the whole card: what others hold of it is not ours.)
@@ -96,8 +148,65 @@ fn watch(luid: LUID) {
         if counter.is_none() {
             counter = Counter::of(luid);
         }
-        let read = counter.as_ref().and_then(Counter::read).zip(card::memory()).map(|(shared, [_, _, beside])| (shared, beside));
-        round(read, &mut usual, &BYTES, |more| told.look(luid, more));
+        let figures = counter.as_ref().and_then(Counter::read).zip(card::memory());
+        round(figures.map(|(shared, [_, _, beside])| (shared, beside)), &mut usual, &BYTES, |more| told.look(luid, more));
+        let Some((_, [used, most, _])) = figures else { continue };
+        let out = BYTES.load(Relaxed);
+        let left = if makes.now() {
+            room.next(out, used, most)
+        } else {
+            room = Room::default();
+            0
+        };
+        if LEFT.swap(left, Relaxed) != left {
+            tracing::info!("PC renderer: {} MiB of the card's memory are outside: the textures nobody shows leave {} MiB more of it free", out >> 20, left >> 20);
+        }
+    }
+}
+
+/// `0`: no room is made for what lies outside.
+const MAKES_ROOM: &str = "LEONIDA_NATIVE_MAKE_ROOM";
+
+fn makes_room(said: Option<&str>) -> bool {
+    !matches!(said.map(str::trim), Some("0" | "off" | "false" | "no"))
+}
+
+/// How much more is left free while something lies outside.
+///
+/// The card is kept full with textures nobody shows just now, in case they are wanted again. While they fill it nothing that Windows moved out comes back, and it may
+/// be something that every frame reads; once less of the card is in use Windows brings it back by itself. So those textures give way, a step at a time for as long as
+/// something is outside, and take the room again after a long while without. What is shown stays as it is. (Origin: NOTICE.md.)
+#[derive(Default)]
+struct Room {
+    left: u64,
+    /// Looks in a row with something outside, and without.
+    out: u32,
+    calm: u32,
+}
+
+impl Room {
+    const STEP: u64 = 256 << 20;
+    /// The most, and of a card an eighth.
+    const MOST: u64 = 1 << 30;
+    /// A step after so many looks with something outside (12 seconds), and one back after so many without (10 minutes).
+    const WAITS: u32 = 4;
+    const RESTS: u32 = 200;
+
+    /// (While a quarter of the card is free it is not for want of room that something is outside.)
+    fn next(&mut self, outside: u64, used: u64, room: u64) -> u64 {
+        if outside < WORTH_A_WORD {
+            (self.out, self.calm) = (0, self.calm + 1);
+            if self.calm >= Self::RESTS {
+                (self.calm, self.left) = (0, self.left.saturating_sub(Self::STEP));
+            }
+            return self.left;
+        }
+        self.calm = 0;
+        self.out = if used >= room / 4 * 3 { self.out + 1 } else { 0 };
+        if self.out >= Self::WAITS {
+            (self.out, self.left) = (0, (self.left + Self::STEP).min(Self::MOST.min(room / 8)));
+        }
+        self.left
     }
 }
 
@@ -178,6 +287,39 @@ impl Drop for Counter {
 mod tests {
     use super::super::testgpu::Gpu;
     use super::*;
+
+    #[test]
+    fn room_is_made_a_step_at_a_time_and_taken_back_late() {
+        const MIB: u64 = 1 << 20;
+        let (used, all) = (7_000 * MIB, 7_188 * MIB);
+        let mut room = Room::default();
+        let mut looks = |n: u32, outside: u64, used: u64| (0..n).map(|_| room.next(outside * MIB, used, all)).last().unwrap() / MIB;
+        assert_eq!(looks(50, 63, used), 0, "too little to speak of");
+        assert_eq!(looks(50, 600, all / 2), 0, "half of the card is free");
+        assert_eq!(looks(3, 64, used), 0, "a moment is not enough");
+        assert_eq!(looks(1, 64, used), 256);
+        assert_eq!(looks(4, 320, used), 512);
+        assert_eq!(looks(200, 320, used), 7_188 / 8, "an eighth of the card at the most");
+        assert_eq!(looks(199, 0, used), 7_188 / 8);
+        assert_eq!(looks(1, 0, used), 7_188 / 8 - 256);
+        assert_eq!(looks(3 * Room::RESTS, 0, used), 0);
+        let mut large = Room::default();
+        assert_eq!((0..100).map(|_| large.next(1 << 30, 23 << 30, 24 << 30)).last(), Some(Room::MOST));
+    }
+
+    #[test]
+    fn words_with_commas_between_them_take_turns() {
+        let on = |said: Option<&str>| ByTurns::of(MAKES_ROOM, said, makes_room);
+        let at = |by: &ByTurns<bool>, all: [u64; 5]| all.map(|s| by.at(Duration::from_secs(s)));
+        assert_eq!(at(&on(None), [0, 119, 120, 240, 9_999]), [true; 5], "nobody said anything");
+        assert_eq!(at(&on(Some(" 0 ")), [0, 119, 120, 240, 9_999]), [false; 5]);
+        assert_eq!(at(&on(Some("1,0")), [0, 119, 120, 239, 240]), [true, true, false, false, true]);
+        assert_eq!(at(&on(Some("0, 1, every=30")), [0, 29, 30, 59, 60]), [false, false, true, true, false]);
+        assert_eq!(at(&on(Some("every=30")), [0, 29, 30, 59, 60]), [true; 5], "no word at all: as by itself");
+        // Each way is what the word alone means.
+        let words = ByTurns::of(MAKES_ROOM, Some("a,bc"), |word| word.map(str::len));
+        assert_eq!([0, 120].map(|s| words.at(Duration::from_secs(s))), [Some(1), Some(2)]);
+    }
 
     #[test]
     fn what_is_always_there_does_not_count() {

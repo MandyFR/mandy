@@ -109,6 +109,10 @@ pub trait Engine: Send {
     fn is_rx_9000(&self) -> bool {
         false
     }
+    /// The sun's ray-traced shadows stay low on this card, whatever is chosen ([`does::keeps_the_sun_low`]).
+    fn keeps_the_sun_low(&self) -> bool {
+        false
+    }
     /// This run has the settings of the smaller console.
     fn small_console(&self) -> bool;
     /// Whether the settings could be measured in the game now, but for the menu; if so, the frames a second it is held to.

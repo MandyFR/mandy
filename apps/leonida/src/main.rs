@@ -26,6 +26,7 @@ mod folders;
 mod game_actions;
 mod gi_levels;
 mod glass_under_water;
+mod gone_job;
 mod half_done;
 mod hdr_peak;
 mod header;

@@ -143,6 +143,8 @@ impl Tally {
 
 struct State {
     ring: &'static PhaseRing,
+    /// Where a phase's record has its number.
+    phase_id: usize,
     names: &'static [(u32, &'static str)],
     /// The engine's function that locks the ring, and its count of recording threads.
     lock: usize,
@@ -350,8 +352,7 @@ pub(crate) fn above_the_rest() -> THREAD_PRIORITY {
 
 /// Whether who records a short job is raised too.
 fn short_too() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::render::stays_on("LEONIDA_NATIVE_JOB_SHORT_RAISED"))
+    crate::render::ab::ab_on!("LEONIDA_NATIVE_JOB_SHORT_RAISED")
 }
 
 /// The calling thread is raised from now on: above the engine's workers for a `long` job, for a short one to the rank they ask for. What it was before, if it
@@ -370,6 +371,7 @@ impl State {
     fn new(ring: &'static PhaseRing, names: &'static [(u32, &'static str)], lock: usize, threads: usize, on: bool, rules: Option<Rules>) -> State {
         State {
             ring,
+            phase_id: 0,
             names,
             lock,
             threads,
@@ -526,6 +528,7 @@ impl State {
                 self.count(if may == May::Longest { What::OwnPlace } else { What::Ahead }, 1);
             }
             super::phases::takes(job(0));
+            super::round::takes(job(0));
             let kind = kind(job(0));
             super::async_kept::taken(kind as u32, chosen > 0);
             let its = self.kinds.get(kind)?;
@@ -539,6 +542,34 @@ impl State {
         }
     }
 
+    /// `job` was queued, as the frame's `index`th.
+    ///
+    /// # Safety
+    /// A job the engine has filled in.
+    unsafe fn queued(&self, job: usize, index: u32) {
+        if index == 0 {
+            self.begins();
+        }
+        self.jobs.fetch_add(1, Relaxed);
+        // SAFETY: by contract.
+        let kind = || unsafe { ((job + self.ring.task_id) as *const u32).read() };
+        if super::round::on() {
+            super::round::queues(job, kind(), index);
+        }
+        if super::phases::on() {
+            super::phases::queues(job, kind(), index);
+        }
+    }
+
+    /// A phase that was in no ring is run by `f`.
+    ///
+    /// # Safety
+    /// `phase` is one of the engine's records of them.
+    unsafe fn runs<T>(&self, phase: usize, f: impl FnOnce() -> T) -> T {
+        // SAFETY: by contract: its number is in it.
+        super::round::own(unsafe { ((phase + self.phase_id) as *const u32).read() }, f)
+    }
+
     /// The job a thread took is recorded now, by `f`.
     fn record<T>(&self, took: Took, f: impl FnOnce() -> T) -> T {
         let kind = &self.kinds[took.kind];
@@ -549,7 +580,7 @@ impl State {
         let own = if self.on && (long || short_too()) { raise(long) } else { None };
         let noted = crate::render::noted::job(took.kind);
         BUILDS.set(false);
-        let answer = super::longest::records(took.kind, Duration::from_micros(began.into()), || super::phases::records(f));
+        let answer = super::longest::records(took.kind, Duration::from_micros(began.into()), || super::round::records(|| super::phases::records(f)));
         if let Some(own) = own {
             // SAFETY: the calling thread's own.
             let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(own)) };
@@ -630,13 +661,9 @@ extern "system" fn made(job: usize, record: usize, number: u32, index: u32, coun
     if let Some(s) = STATE.get() {
         if index == 0 {
             super::object_room::look();
-            s.begins();
         }
-        s.jobs.fetch_add(1, Relaxed);
-        if super::phases::on() {
-            // SAFETY: the job the engine has just filled in.
-            super::phases::queues(job, unsafe { ((job + s.ring.task_id) as *const u32).read() }, index);
-        }
+        // SAFETY: the job the engine has just filled in.
+        unsafe { s.queued(job, index) };
     }
 }
 
@@ -657,6 +684,8 @@ extern "system" fn record(what: usize) -> u64 {
     // (The render thread has some of its own, which never were in the ring.)
     match (STATE.get(), TOOK.take()) {
         (Some(s), Some(took)) => s.record(took, engines),
+        // SAFETY: the phase's record.
+        (Some(s), None) => unsafe { s.runs(what, engines) },
         _ => engines(),
     }
 }
@@ -681,8 +710,9 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
     let queue = &usual.phase_queue;
     let rules = (on && super::enabled("LEONIDA_NATIVE_JOB_RULES")).then(|| Rules::of(queue, base));
     let ruled = rules.is_some();
-    let _ = STATE.set(State::new(ring, phases.names, lock, base + ring.threads, on, rules));
+    let _ = STATE.set(State { phase_id: phases.id, ..State::new(ring, phases.names, lock, base + ring.threads, on, rules) });
     super::phases::begin(base + queue.tasks, queue.task_size, ring.task_id);
+    super::round::begin(base, queue);
     // SAFETY (all of it): by contract; ours take and give what the engine's do.
     unsafe {
         super::before(base, &phases.invoke, record as *const () as usize, &RECORD, WHAT)?;
@@ -692,11 +722,14 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
     }
     // (Both want the call by which the render thread waits for a job: the first goes on through the second's.)
     let late = crate::classic::wakes::install(usual, base);
-    if !late && (super::phases::on() || super::longest::on()) {
+    if !late && (super::phases::on() || super::longest::on() || super::round::on()) {
         let wait = &queue.wakes.wait;
         // SAFETY: as above.
-        unsafe { leonida_native_loader::call_site(base + wait.rva, &wait.bytes(), super::phases::waits_through(base + wait.target)) }
-            .map_err(|e| format!("the engine: {WHAT} at +{:#x}: {e}", wait.rva))?;
+        let placed = unsafe { leonida_native_loader::call_site(base + wait.rva, &wait.bytes(), super::phases::waits_through(base + wait.target)) };
+        // (Only words in the log hang on it.)
+        if let Err(e) = placed {
+            tracing::warn!("the engine: {WHAT} at +{:#x}: {e}; nobody says for which job the render thread slept", wait.rva);
+        }
     }
     tracing::info!(
         "the engine: {}{}{}; its recording threads are woken {}",
@@ -1025,6 +1058,57 @@ mod tests {
         assert_eq!(taken(true, 7), order, "with few pages for commands none goes ahead");
         // Where the oldest can begin, or none can, nothing moves.
         assert_eq!([&ready(&[10, 20])[..], &[Waits::default(); 3], &[]].map(super::past), [0; 3]);
+    }
+
+    /// Two jobs that were queued, for the tests of the places a long frame's line hears of them at.
+    fn two_jobs() -> Ring {
+        use super::super::round;
+        let q = queue_of_the_build();
+        let mut ring = Ring::with(100, true, true);
+        ring.state.phase_id = 0x1C;
+        round::tests::begins_here(ring.jobs.as_ptr() as usize, q.task_size, q.phase_at, q.waits_at);
+        round::ends_frame(|| ());
+        ring.queue(&[Some(90), Some(91)]);
+        // (They wait for no view.)
+        ring.phases.iter_mut().for_each(|phase| phase[q.waits_at / 8] = 0);
+        for i in 0..2 {
+            // SAFETY: a job of ours, filled in.
+            unsafe { ring.state.queued(ring.jobs[i].as_ptr() as usize, i as u32) };
+        }
+        ring
+    }
+
+    #[test]
+    fn a_long_frame_hears_of_jobs_that_are_queued() {
+        let _ring = two_jobs();
+        assert_eq!(super::super::round::tests::under_way().0, 2);
+        super::super::round::tests::ends_here();
+    }
+
+    #[test]
+    fn a_long_frame_hears_of_a_job_that_is_taken_and_done() {
+        use super::super::round;
+        let naps = || std::thread::sleep(std::time::Duration::from_millis(2));
+        let mut ring = two_jobs();
+        let took = ring.take().1.unwrap();
+        assert_eq!(round::tests::job_here(0), None, "it is taken and not done");
+        naps();
+        ring.state.record(took, naps);
+        let [in_hand, worked] = round::tests::job_here(0).expect("it is done");
+        assert!(in_hand >= 3.9 && (1.9..in_hand - 1.9).contains(&worked), "{in_hand} {worked}");
+        round::tests::ends_here();
+    }
+
+    #[test]
+    fn a_long_frame_hears_of_the_render_threads_own_phases() {
+        use super::super::round;
+        let ring = two_jobs();
+        let mut phase = [0u32; 8];
+        phase[0x1C / 4] = 62;
+        // SAFETY: a record of ours.
+        assert_eq!(unsafe { ring.state.runs(phase.as_ptr() as usize, || 5) }, 5);
+        assert_eq!(round::tests::under_way().1, [62, 0, 0]);
+        round::tests::ends_here();
     }
 
     #[test]

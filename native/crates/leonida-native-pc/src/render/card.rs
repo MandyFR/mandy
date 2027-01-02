@@ -432,10 +432,37 @@ pub(super) fn is_done_with(since: Instant) -> bool {
 /// This memory of the card's is to stay there when there is not enough for everybody. Windows puts away what counts least, and what it put away lies
 /// in ordinary memory then, which the card reads fifty times slower, long after there is room again. By itself it holds textures that are drawn to
 /// above all the rest; what a frame cannot do without comes to them or above them (`above`), and the textures of the files are the first to go.
-pub(super) fn stays(device: &ID3D12Device, heap: &ID3D12Heap, above: bool) {
+pub(super) fn stays(device: &ID3D12Device, heap: &impl Interface, above: bool) {
     let how = if above { D3D12_RESIDENCY_PRIORITY_MAXIMUM } else { D3D12_RESIDENCY_PRIORITY_HIGH };
-    // SAFETY: a live heap; both lists live for the call. (If it fails the heap counts as others do.)
+    // SAFETY: a live heap, or something with memory of its own; both lists live for the call. (If it fails the heap counts as others do.)
     let _ = unsafe { device.cast::<ID3D12Device1>().and_then(|d| d.SetResidencyPriority(1, &heap.cast().ok(), &how)) };
+}
+
+/// Cards with so much memory have the files' textures go first. (One of 8 GB says a little less than that. On those of 6 Windows has been seen to find too
+/// little to put away where drawn textures count above all the rest, and this would take more of the same.)
+const GOES_FIRST_FROM: u64 = 7 << 30;
+
+fn files_go_first(asked: Option<&str>, own: u64, shares: bool, wine: bool) -> bool {
+    match asked.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => !wine && !shares && own >= GOES_FIRST_FROM,
+    }
+}
+
+/// This memory holds textures of the files: it counts a step less than what is left as Windows has it. Beside it lies what a frame needs as well and nobody
+/// here ranks: what DLSS, frame generation and the driver make for themselves, and textures that are written by shaders alone. Level with the files' textures
+/// Windows takes either. (Origin: NOTICE.md.) `LEONIDA_NATIVE_FILES_GO_FIRST=0`: they are level; `1`: not with any card.
+pub(super) fn goes_first(device: &ID3D12Device, heap: &ID3D12Heap) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let asked = std::env::var("LEONIDA_NATIVE_FILES_GO_FIRST").ok();
+        get().is_some_and(|card| files_go_first(asked.as_deref(), card.memory, card.shares, crate::panels::on_wine()))
+    });
+    if on {
+        // SAFETY: a live heap; both lists live for the call. (If it fails the heap counts as others do.)
+        let _ = unsafe { device.cast::<ID3D12Device1>().and_then(|d| d.SetResidencyPriority(1, &heap.cast().ok(), &D3D12_RESIDENCY_PRIORITY_LOW)) };
+    }
 }
 
 /// The bytes in the card's memory, how many there is room for, and how many lie beside it: ordinary memory the card reads, slowly. Some are there on
@@ -881,6 +908,17 @@ mod tests {
         assert_eq!([with_left(true, SHORT), with_left(true, NOT_SHORT - 1), with_left(true, NOT_SHORT)], [true, true, false]);
     }
 
+    #[test]
+    fn the_files_textures_count_less_than_what_nobody_ranks() {
+        const MIB: u64 = 1 << 20;
+        let usual = |own| files_go_first(None, own, false, false);
+        assert_eq!([0, 5980 * MIB, 7956 * MIB, 24 << 30].map(usual), [false, false, true, true]);
+        assert!(!files_go_first(None, 8 << 30, true, false) && !files_go_first(None, 8 << 30, false, true), "inside a processor, under Wine");
+        assert!(files_go_first(Some("1"), 0, true, true) && !files_go_first(Some(" 0"), 8 << 30, false, false));
+        let order = [D3D12_RESIDENCY_PRIORITY_MINIMUM, D3D12_RESIDENCY_PRIORITY_LOW, D3D12_RESIDENCY_PRIORITY_NORMAL, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_MAXIMUM];
+        assert!(order.map(|p| p.0 as u32).is_sorted_by(|a, b| a < b), "old pictures, the files' textures, the rest, buffers, structures");
+    }
+
     /// A card nobody says anything of is not a full one.
     #[test]
     fn no_memory_at_all_is_no_answer() {
@@ -1065,6 +1103,29 @@ mod tests {
         assert_eq!([0x13fe, 0x731f].map(|device| kind_of(0x1002, device, 64, true, true, true)), ["amd-64-rdna2", "amd-64-later"]);
         // Under Wine Intel's cards have another compiler, and what no maker's care is for is `other` anywhere.
         assert_eq!([kind_of(0x8086, 0xe20b, 32, true, true, true), kind_of(0x5143, 1, 0, true, true, false)], ["other-32", "other-32"]);
+    }
+
+    /// Every word a kind can have, as it is made here: those of RDNA 2 alone keep the sun's ray-traced shadows low, whatever the card lacks besides. (A new
+    /// generation does not compile here until somebody says which it is.)
+    #[test]
+    fn of_all_kinds_those_of_rdna_2_alone_keep_the_suns_shadows_low() {
+        use leonida_native_menu::does;
+        let keeps = |kind: &str| does::keeps_the_sun_low(|name| (name == does::CARD).then(|| kind.to_owned()), false);
+        let cards = [(0x1002, 0x73bf), (0x1002, 0x73df), (0x1002, 0x7420), (0x1002, 0x1681), (0x1002, 0x13fe), (0x1002, 0x744c), (0x1002, 0x7550), (0x1002, 0x731f), (0x10de, 0x2820), (0x8086, 0xe20b), (0x5143, 1)];
+        let mut held = 0;
+        for (vendor, device) in cards {
+            let rdna2 = match Radeon::of(vendor, device) {
+                Some(Radeon::Rdna2) => true,
+                Some(Radeon::Rdna3 | Radeon::Later) | None => false,
+            };
+            for n in 0..24 {
+                let (lanes, rays, barycentrics, wine) = ([0, 32, 64][n % 3], n / 3 % 2 == 0, n / 6 % 2 == 0, n / 12 == 0);
+                let kind = kind_of(vendor, device, lanes, rays, barycentrics, wine);
+                assert_eq!(keeps(&kind), rdna2, "{kind}");
+                held += usize::from(rdna2);
+            }
+        }
+        assert_eq!(held, 5 * 24);
     }
 
     #[test]

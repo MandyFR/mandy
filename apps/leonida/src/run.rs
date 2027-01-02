@@ -241,6 +241,7 @@ pub fn run(
     crate::spare_jobs::install(&hash, image.base());
     crate::half_done::install(&hash, image.base());
     crate::node_step::install(&hash, image.base());
+    crate::gone_job::install(&hash, image.base());
     crate::photo_flash::install(&hash, image.base());
     crate::late_mark::install(&hash, image.base());
     crate::world_clear::install(&hash, image.base());

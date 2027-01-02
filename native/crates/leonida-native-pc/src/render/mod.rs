@@ -18,6 +18,7 @@
 //! * [`hooks`]: the engine's functions that all this takes the place of, [`on256`]: numbers changed in others; [`start`]: how it gets there. [`sheet`]: what is in our textures,
 //!   [`listing`]: what was drawn, [`figures`]: what the player's panel shows of it, [`crash`]: what the card was at when it stopped, [`driver`]: what the driver does about pipelines,
 //!   [`broken`]: those its compiler crashes on.
+pub(crate) mod ab;
 /// What the card can do, in one line for the log: the usual engine's own look at it.
 #[path = "../../../../../crates/leonida-gpu/src/abilities.rs"]
 mod abilities;
@@ -28,6 +29,7 @@ mod alike;
 mod arch;
 pub mod bindings;
 mod broken;
+mod brought;
 pub(crate) mod buffers;
 pub(crate) mod busy;
 mod by_depth;
@@ -55,6 +57,7 @@ pub mod desc;
 mod depth16;
 mod detile_fast;
 pub(crate) mod dlss;
+mod dlss_memory;
 mod dlssg;
 mod many;
 pub(crate) mod neural;
@@ -142,11 +145,13 @@ pub(crate) mod idle;
 mod pace;
 #[allow(unused_imports, reason = "the line is for the menu")]
 pub(crate) use pace::{even_line, keep_even};
-pub(crate) use tick::has_room;
+pub(crate) use tick::{has_room, slow_cores};
+pub(crate) use whose::clock as noted_at;
 mod passes;
 pub(crate) mod path_tracing;
 pub mod pictures;
 mod present;
+mod list_bias;
 mod listing;
 mod looks;
 mod screen;
@@ -197,6 +202,7 @@ mod stretch;
 mod stuck;
 pub(crate) mod submit;
 mod suns_rays;
+mod target_spares;
 pub(crate) mod targets;
 mod taken_in;
 mod targets_ahead;
@@ -346,8 +352,7 @@ pub(crate) fn stays_on(variable: &str) -> bool {
 /// Whether formats' families come from a table and the materials' constants are marked by whole words (`LEONIDA_NATIVE_RENDER_SHORTCUTS=0`: looked for in a
 /// list, and marked one by one). Both ways say the same.
 fn shortcuts() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| stays_on("LEONIDA_NATIVE_RENDER_SHORTCUTS"))
+    ab::ab_on!("LEONIDA_NATIVE_RENDER_SHORTCUTS")
 }
 
 fn is_off(said: Option<&str>) -> bool {

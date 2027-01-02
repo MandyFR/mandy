@@ -6,7 +6,7 @@
       "name": "VISE",
       "author": "letilav0",
       "kind": "menu",
-      "version": "v1.2.5",
+      "version": "v1.3.0",
       "repo": "https://github.com/letilav0/VISE",
       "licence": "MIT",
       "pitch": {
@@ -40,10 +40,10 @@
       ],
       "assets": [
         {
-          "name": "VISE-Runner-Bundle-1.2.5-windows-x64.zip",
-          "url": "https://github.com/letilav0/VISE/releases/download/v1.2.5/VISE-Runner-Bundle-1.2.5-windows-x64.zip",
-          "size": 20660367,
-          "sha256": "060867d6dd20eacb64e6b5ac77b8efaa1f78482935c7a5521ff3dd65cc79ad53",
+          "name": "VISE-Runner-Bundle-1.3.0-windows-x64.zip",
+          "url": "https://github.com/letilav0/VISE/releases/download/v1.3.0/VISE-Runner-Bundle-1.3.0-windows-x64.zip",
+          "size": 21854260,
+          "sha256": "49ea7d9f6d7b7adf117540a9e1c7b546777c50f61d78fe4215be695ae043d5cf",
           "files": [
             {
               "from": "vise_core.dll",
@@ -102,7 +102,7 @@
       "name": "ViceHook",
       "author": "0x000NULL",
       "kind": "menu",
-      "version": "v0.39.0",
+      "version": "v0.40.1",
       "repo": "https://github.com/0x000NULL/vicehook",
       "licence": "MIT",
       "pitch": {
@@ -127,14 +127,14 @@
       "needs": [],
       "assets": [
         {
-          "name": "ViceHook-0.39.0-windows-x64.zip",
-          "url": "https://github.com/0x000NULL/vicehook/releases/download/v0.39.0/ViceHook-0.39.0-windows-x64.zip",
-          "size": 25368798,
-          "sha256": "1c322784289e9fc24600fcab7280ac341d2c7e4a4065412f10748af4b399379f",
+          "name": "ViceHook-0.40.1-windows-x64.zip",
+          "url": "https://github.com/0x000NULL/vicehook/releases/download/v0.40.1/ViceHook-0.40.1-windows-x64.zip",
+          "size": 26142311,
+          "sha256": "690eb4e8fd71ed62a59f0b84d08d619cd4bf6aa44e61895a7c69a0f932bc5753",
           "files": [
-            { "from": "ViceHook.dll", "to": "ViceHook.dll" },
-            { "from": "ViceMenu.asi", "to": "ViceMenu.asi" },
-            { "from": "ViceLuau.asi", "to": "ViceLuau.asi" }
+            { "from": "bin/ViceHook.dll", "to": "ViceHook.dll" },
+            { "from": "bin/ViceMenu.asi", "to": "ViceMenu.asi" },
+            { "from": "bin/ViceLuau.asi", "to": "ViceLuau.asi" }
           ]
         }
       ]
@@ -165,6 +165,7 @@
       },
       "key": "F9",
       "keys": ["F9", "F10", "Delete"],
+      "tried": "2.2.8",
       "needs": [],
       "settings": [
         { "to": "palmline/settings.txt", "text": "# Written by Mandy's launcher: F8, F6 and F5 are keys of Mandy. F9 opens it, F10 acts on a prompt, Delete is its first person.\nkey_open=78\nkey_act=79\nkey_fp=2e\n" }
@@ -220,7 +221,7 @@
       },
       "key": "F10",
       "keys": ["F10"],
-      "tried": "2.2.0",
+      "tried": "2.2.8",
       "needs": [],
       "settings": [
         { "to": "VImenu.ini", "text": "; Written by Mandy's launcher: F7 is the key of Mandy's first person. 0x79 is F10.\n[controls]\nkey_toggle_menu=0x79\n" }
@@ -305,7 +306,7 @@
       },
       "key": "F12, F11",
       "keys": ["F12", "F11"],
-      "tried": "2.2.0",
+      "tried": "2.2.8",
       "needs": [],
       "assets": [
         {
@@ -343,7 +344,7 @@
       },
       "key": "Ctrl + Shift + M",
       "keys": ["Ctrl+Shift+M", "Ctrl+Shift+B", "Ctrl+Shift+R", "Ctrl+Shift+C"],
-      "tried": "2.2.0",
+      "tried": "2.2.8",
       "needs": [],
       "assets": [
         {
@@ -398,7 +399,7 @@
       "name": "IMZ Map Editor",
       "author": "TheImZguy",
       "kind": "world",
-      "version": "v1.0.2",
+      "version": "v1.1.0",
       "repo": "https://github.com/TheImZguy/IMZMapEditor",
       "licence": "MIT",
       "pitch": {
@@ -419,16 +420,17 @@
       },
       "key": "F2",
       "keys": ["F2"],
+      "tried": "2.2.8",
       "needs": ["ViceHook.dll"],
       "settings": [
         { "to": "IMZMapEditor/settings.ini", "text": "# Written by Mandy's launcher: F1 is the key of Mandy's own menu.\neditor_key=F2\n" }
       ],
       "assets": [
         {
-          "name": "IMZMapEditor-v1.0.2.zip",
-          "url": "https://github.com/TheImZguy/IMZMapEditor/releases/download/v1.0.2/IMZMapEditor-v1.0.2.zip",
-          "size": 530461,
-          "sha256": "af7c5bb0e35dcda178db5151721158d3e5fc57b175d43af65a232249b40fffca",
+          "name": "IMZMapEditor-v1.1.0.zip",
+          "url": "https://github.com/TheImZguy/IMZMapEditor/releases/download/v1.1.0/IMZMapEditor-v1.1.0.zip",
+          "size": 817534,
+          "sha256": "34c485fd51c48b2da83613ed1d615ddaf3cdb6d5f5b8daa8439ac43d9b34339e",
           "files": [
             { "from": "IMZMapEditor.asi", "to": "IMZMapEditor.asi" },
             { "from": "IMZMapEditor/", "to": "IMZMapEditor/" }
@@ -595,7 +597,7 @@
       "author": "Kindeeer",
       "kind": "comfort",
       "version": "v1.0.0",
-      "latest": "v6.0.0",
+      "latest": "v7.0.0",
       "repo": "https://github.com/Kindeeer/local-achievements",
       "licence": "GPL-3.0",
       "pitch": {
@@ -692,7 +694,7 @@
       },
       "key": "Home",
       "keys": ["Home"],
-      "tried": "2.2.0",
+      "tried": "2.2.8",
       "needs": [],
       "assets": [
         {
@@ -709,7 +711,7 @@
       "name": "Garage",
       "author": "0x000NULL",
       "kind": "driving",
-      "version": "v0.39.0",
+      "version": "v0.40.1",
       "repo": "https://github.com/0x000NULL/vicehook",
       "licence": "MIT",
       "pitch": {
@@ -730,14 +732,13 @@
       },
       "key": "F11",
       "keys": ["F11"],
-      "tried": "2.2.8",
       "needs": ["ViceHook.dll", "ViceMenu.asi"],
       "assets": [
         {
           "name": "garage-1.2.0.zip",
-          "url": "https://github.com/0x000NULL/vicehook/releases/download/v0.39.0/garage-1.2.0.zip",
+          "url": "https://github.com/0x000NULL/vicehook/releases/download/v0.40.1/garage-1.2.0.zip",
           "size": 9315,
-          "sha256": "366f06fd9491aac60ce67fe7ded6d5d5f48ea3a24ad47eef26c19173aaced7e2",
+          "sha256": "92f62c9f97a635dd781b941fb4dffb7cf02b999dd9e07e592f8bacca3ea6215c",
           "files": [{ "from": "scripts/garage/", "to": "scripts/garage/" }]
         }
       ]
@@ -766,15 +767,14 @@
         "pt": "Deixa você correr em hotéis, lojas e outros lugares onde o jogo só deixa andar. As caminhadas que fazem parte de uma missão ficam como são. Um plugin para o ViceHook.",
         "ru": "Позволяет бегать в отелях, магазинах и других местах, где игра даёт только ходить шагом. Прогулки, которые входят в миссию, остаются как есть. Плагин для ViceHook."
       },
-      "waits": "source",
       "needs": ["ViceHook.dll"],
       "assets": [
         {
           "name": "NoMoreForcedWalk-1.1.0.zip",
           "url": "https://github.com/KRTBRT/NoMoreForcedWalk/releases/download/v1.1.0/NoMoreForcedWalk-1.1.0.zip",
           "size": 77612,
-          "sha256": "pending",
-          "files": [{ "from": "NoMoreForcedWalk.asi", "to": "NoMoreForcedWalk.asi" }]
+          "sha256": "e1534c2a1785383e37fbf5d35268dcb038852501c0d695103b4d7ed858ed0d48",
+          "files": [{ "from": "plugins/NoMoreForcedWalk.asi", "to": "NoMoreForcedWalk.asi" }]
         }
       ]
     },
@@ -783,7 +783,7 @@
       "name": "VI-CopBlips",
       "author": "IkBrian",
       "kind": "driving",
-      "version": "v1.3.0",
+      "version": "v1.4.0",
       "repo": "https://github.com/IkBrian/VI-CopBlips",
       "licence": "MIT",
       "pitch": {
@@ -802,14 +802,13 @@
         "pt": "Mostra no minimapa a polícia perto de você: um ponto vermelho vê você, um que pisca em vermelho e azul procura você, um azul não está atrás de você. Uma viatura tem um ponto maior. Um plugin para o ViceHook.",
         "ru": "Показывает на мини-карте полицию рядом с вами: красная точка вас видит, мигающая красным и синим ищет, синей вы не нужны. У патрульной машины точка крупнее. Плагин для ViceHook."
       },
-      "waits": "source",
       "needs": ["ViceHook.dll"],
       "assets": [
         {
           "name": "VI-CopBlips.asi",
-          "url": "https://github.com/IkBrian/VI-CopBlips/releases/download/v1.3.0/VI-CopBlips.asi",
-          "size": 207360,
-          "sha256": "pending",
+          "url": "https://github.com/IkBrian/VI-CopBlips/releases/download/v1.4.0/VI-CopBlips.asi",
+          "size": 208896,
+          "sha256": "7c3fc454a8886ac76e2ab6b4be314773e0be83ba0b9dc0d0b217bf306d7e8e4c",
           "to": "VI-CopBlips.asi"
         }
       ]
@@ -838,14 +837,13 @@
         "pt": "Adiciona o botão de volume do próprio jogo (baixo, médio, alto) à roda de rádios no carro e com fones, onde o jogo não o oferece. Um plugin para o ViceHook.",
         "ru": "Добавляет игровую кнопку громкости (тихо, средне, громко) в колесо радио в машине и в наушниках, где игра её не даёт. Плагин для ViceHook."
       },
-      "waits": "source",
       "needs": ["ViceHook.dll"],
       "assets": [
         {
           "name": "VolumeTiers.asi",
           "url": "https://github.com/realdegrees/VolumeTiers/releases/download/v1.0.0/VolumeTiers.asi",
           "size": 121344,
-          "sha256": "pending",
+          "sha256": "8bc811dc6a519f6e5f5131f9c4dfbddfc165152100fe4b8e09a8812ae825b1e7",
           "to": "VolumeTiers.asi"
         }
       ]
@@ -876,7 +874,7 @@
       },
       "key": "U",
       "keys": ["U"],
-      "tried": "2.2.0",
+      "tried": "2.2.8",
       "needs": ["ViceHook.dll", "ViceLuau.asi"],
       "assets": [
         {
@@ -914,7 +912,7 @@
       },
       "key": "F2",
       "keys": ["F2"],
-      "waits": "trial",
+      "tried": "2.2.8",
       "needs": [],
       "settings": [
         { "to": "x3inferno.ini", "text": "; Written by Mandy's launcher: Insert is the key that loads ViceHook's plugins again. 113 is F2.\n[x3inferno]\nopen_key = 113\n" }
@@ -924,7 +922,7 @@
           "name": "x3Inferno-v0.1.0.zip",
           "url": "https://github.com/Alexr03/x3Inferno/releases/download/v0.1.0/x3Inferno-v0.1.0.zip",
           "size": 120228,
-          "sha256": "pending",
+          "sha256": "b323a8fe255c03e7fa81f31d503b0788808c9e7b6c6936b98815258913333d0c",
           "files": [{ "from": "x3Inferno.dll", "to": "x3Inferno.dll" }]
         }
       ]
@@ -955,14 +953,14 @@
       },
       "key": "F12",
       "keys": ["F12"],
-      "waits": "trial",
+      "tried": "2.2.8",
       "needs": [],
       "assets": [
         {
           "name": "VI-Presence.dll",
           "url": "https://github.com/IkBrian/VI-Presence/releases/download/v1.6.1/VI-Presence.dll",
           "size": 1996288,
-          "sha256": "pending",
+          "sha256": "05d38629825571930d71719e25b71b2cb553eda746d1bd7dc4515067643f8d7a",
           "to": "VI-Presence.dll"
         }
       ]
@@ -972,7 +970,7 @@
       "name": "gVIro Aim",
       "author": "SixEyedVixen",
       "kind": "comfort",
-      "version": "v0.5.5",
+      "version": "v0.6.0",
       "repo": "https://github.com/SixEyedVixen/gVIro-Aim",
       "licence": "GPL-3.0",
       "pitch": {
@@ -993,17 +991,17 @@
       },
       "key": "End",
       "keys": ["End"],
-      "waits": "trial",
+      "tried": "2.2.8",
       "needs": [],
       "settings": [
         { "to": "GyroAim.ini", "text": "# Written by Mandy's launcher: F4 is the key of Mandy's own trainer, and it is the launcher that updates this mod.\nmenu_key = End\ncheck_updates = false\n" }
       ],
       "assets": [
         {
-          "name": "GyroAim-v0.5.5-win64.zip",
-          "url": "https://github.com/SixEyedVixen/gVIro-Aim/releases/download/v0.5.5/GyroAim-v0.5.5-win64.zip",
-          "size": 421654,
-          "sha256": "pending",
+          "name": "GyroAim-v0.6.0-win64.zip",
+          "url": "https://github.com/SixEyedVixen/gVIro-Aim/releases/download/v0.6.0/GyroAim-v0.6.0-win64.zip",
+          "size": 549090,
+          "sha256": "d299e962cef5cc5894ea103d9ab64d2d287fbf7d96163731ce1af801b6bde972",
           "files": [{ "from": "GyroAim.dll", "to": "GyroAim.dll" }]
         }
       ]
@@ -1034,59 +1032,17 @@
       },
       "key": "PageUp",
       "keys": ["PageUp", "PageDown"],
-      "waits": "source",
       "needs": ["ViceHook.dll"],
       "assets": [
         {
           "name": "VI-DamageReceivedModifier.1.0.0.zip",
           "url": "https://github.com/Senescento/VI-DamageReceivedModifier/releases/download/1.0.0/VI-DamageReceivedModifier.1.0.0.zip",
           "size": 92529,
-          "sha256": "pending",
+          "sha256": "aa62ac7615e177e36a3bdd5051624b0329fd590ef485cc4b9224a89d43aa3107",
           "files": [
             { "from": "DamageReceivedModifier.asi", "to": "DamageReceivedModifier.asi" },
             { "from": "DamageReceivedModifier.ini", "to": "DamageReceivedModifier.ini" }
           ]
-        }
-      ]
-    },
-    {
-      "id": "vi-sealevel",
-      "name": "VI-SeaLevel",
-      "author": "IkBrian",
-      "kind": "world",
-      "version": "v1.0.0",
-      "repo": "https://github.com/IkBrian/VI-SeaLevel",
-      "licence": "MIT",
-      "pitch": {
-        "en": "Flood the streets, or drain the sea and walk its bed",
-        "fr": "Inonde les rues, ou vide la mer pour marcher au fond",
-        "de": "Straßen fluten oder auf dem Meeresgrund gehen",
-        "es": "Inunda las calles, o vacía el mar y camina por el fondo",
-        "pt": "Inunde as ruas, ou esvazie o mar e ande pelo fundo",
-        "ru": "Затопите улицы или осушите море и пройдитесь по дну"
-      },
-      "description": {
-        "en": "Raise the sea until the streets are under water, or lower it to walk on the seabed. The water can creep up like a real flood. F9 opens its menu (set by the launcher). Nothing goes into your save: set the normal level and all is as before. Only the area around you floods.",
-        "fr": "Monte la mer jusqu’à noyer les rues, ou descends-la pour marcher sur le fond. L’eau peut grimper peu à peu, comme une vraie crue. F9 ouvre son menu (touche mise par le launcher). Rien n’entre dans ta sauvegarde : remets le niveau normal et tout redevient comme avant. Seule la zone autour de toi est inondée.",
-        "de": "Heben Sie das Meer, bis die Straßen unter Wasser stehen, oder senken Sie es und gehen Sie über den Meeresgrund. Das Wasser kann langsam steigen wie bei einer echten Flut. F9 öffnet das Menü (vom Launcher gesetzt). Nichts landet im Spielstand: Normaler Pegel, und alles ist wie vorher. Nur Ihre Umgebung wird geflutet.",
-        "es": "Sube el mar hasta cubrir las calles, o bájalo para caminar por el fondo. El agua puede subir poco a poco, como una crecida de verdad. F9 abre su menú (tecla puesta por el launcher). Nada entra en tu partida: vuelve al nivel normal y todo queda como antes. Solo se inunda la zona que te rodea.",
-        "pt": "Suba o mar até cobrir as ruas, ou baixe-o para andar pelo fundo. A água pode subir aos poucos, como uma enchente de verdade. F9 abre o menu (tecla definida pelo launcher). Nada entra no seu save: volte ao nível normal e tudo fica como antes. Só a área ao seu redor é inundada.",
-        "ru": "Поднимите море, пока улицы не уйдут под воду, или опустите и гуляйте по дну. Вода может прибывать понемногу, как при настоящем наводнении. Меню открывает F9 (её поставил лаунчер). В сохранение ничего не попадает: верните обычный уровень, и всё станет как раньше. Затапливается только местность вокруг вас."
-      },
-      "key": "F9",
-      "keys": ["F9"],
-      "waits": "source",
-      "needs": [],
-      "settings": [
-        { "to": "VI-SeaLevel.ini", "text": "; Written by Mandy's launcher: F8 is a key of Mandy.\nmenu_key = F9\n" }
-      ],
-      "assets": [
-        {
-          "name": "VI-SeaLevel.dll",
-          "url": "https://github.com/IkBrian/VI-SeaLevel/releases/download/v1.0.0/VI-SeaLevel.dll",
-          "size": 1888256,
-          "sha256": "pending",
-          "to": "VI-SeaLevel.dll"
         }
       ]
     },
@@ -1116,7 +1072,6 @@
       },
       "key": "N",
       "keys": ["N"],
-      "waits": "source",
       "needs": ["ViceHook.dll"],
       "settings": [
         { "to": "RadioWheel.ini", "text": "; Written by Mandy's launcher: Z is a control of the game, and forward on an AZERTY keyboard.\n[RadioWheel]\nKey=N\n" }
@@ -1126,9 +1081,9 @@
           "name": "RadioWheel-v0.13.0.zip",
           "url": "https://github.com/qub3d2/gta6-radio-wheel/releases/download/v0.13.0/RadioWheel-v0.13.0.zip",
           "size": 465224,
-          "sha256": "pending",
+          "sha256": "5d3ca14268d046e44a647d1e0aaa05df437f7613fe6a43f5332e8a8c6eec16f3",
           "files": [
-            { "from": "RadioWheel.asi", "to": "RadioWheel.asi" }
+            { "from": "mods/RadioWheel.asi", "to": "RadioWheel.asi" }
           ]
         }
       ]
@@ -1159,14 +1114,14 @@
       },
       "key": "M, F6",
       "keys": ["M", "T", "G", "R", "Ctrl", "F6", "F8", "Home", "Delete", "PageUp", "PageDown"],
-      "waits": "source",
+      "tried": "2.2.8",
       "needs": ["ViceHook.dll"],
       "assets": [
         {
           "name": "ShiftWorks.asi",
           "url": "https://github.com/CarbonatedSnot/Leonida-Shiftworks/releases/download/v0.9.2/ShiftWorks.asi",
           "size": 419840,
-          "sha256": "pending",
+          "sha256": "eb7324964cdd66b23e72efa32019789104000717ecd7e07006769cd8ba4323cb",
           "to": "ShiftWorks.asi"
         }
       ]
@@ -1197,7 +1152,7 @@
       },
       "key": "Delete",
       "keys": ["Delete"],
-      "waits": "source",
+      "tried": "2.2.8",
       "needs": ["ViceHook.dll"],
       "settings": [
         { "to": "SimpleCamera.ini", "text": "; Written by Mandy's launcher: F1 is the key of Mandy's own menu. 0x2E is Delete.\n[Keys]\nMenuKey=0x2E\n; The phone camera opens a port on this PC (8790) as soon as it is on.\n[Phone]\nEnabled=0\n" }
@@ -1207,7 +1162,7 @@
           "name": "SimpleCamera_0.5.1.zip",
           "url": "https://github.com/crxhvrd/simplecameraVI/releases/download/v0.5.1/SimpleCamera_0.5.1.zip",
           "size": 866412,
-          "sha256": "pending",
+          "sha256": "7c4f72c40d23cc600d6afac9d3ad64f3074632f8847c2343d8d1d4bf45b63e91",
           "files": [{ "from": "ViceHook/SimpleCamera.asi", "to": "SimpleCamera.asi" }]
         }
       ]
@@ -1238,14 +1193,17 @@
       },
       "key": "F6",
       "keys": ["F6", "Mouse4", "Mouse5"],
-      "waits": "source",
+      "tried": "2.2.8",
       "needs": [],
+      "settings": [
+        { "to": "companion-pets/pets.json", "text": "{\n  \"lang\": \"en\"\n}\n" }
+      ],
       "assets": [
         {
           "name": "companion-pets.dll",
           "url": "https://github.com/alborlin/gta6-companion-pets/releases/download/v1.3.0/companion-pets.dll",
           "size": 854528,
-          "sha256": "pending",
+          "sha256": "c7284e6bdd29ec4cc021eca4fec2b7d6c12b40485c46e31aa7d487260b178b61",
           "to": "companion-pets.dll"
         }
       ]
@@ -1279,14 +1237,14 @@
         "F9",
         "F11"
       ],
-      "waits": "trial",
+      "tried": "2.2.8",
       "needs": [],
       "assets": [
         {
           "name": "ViceX-2.2.3.zip",
           "url": "https://github.com/DracoZs/ViceX/releases/download/v2.2.3/ViceX-2.2.3.zip",
           "size": 6948348,
-          "sha256": "pending",
+          "sha256": "eb5c8678c757ab4b31d51157e17c988aa69ae78951770fc784257d4df29cc91c",
           "files": [
             {
               "from": "mods/vicex.dll",
@@ -1297,6 +1255,353 @@
               "to": "vicex/"
             }
           ]
+        }
+      ]
+    },
+    {
+      "id": "worldsmith",
+      "name": "WorldSmith",
+      "author": "WorldSmith",
+      "kind": "menu",
+      "version": "v2026.12.30",
+      "repo": "https://git.gtahub.st/WorldSmith/WorldSmithTrainerVI",
+      "licence": "GPL-3.0",
+      "pitch": {
+        "en": "A trainer that builds and changes the world around you",
+        "fr": "Un trainer pour construire et changer le monde autour de toi",
+        "de": "Ein Trainer, der die Welt um Sie herum baut und verändert",
+        "es": "Un trainer para construir y cambiar el mundo a tu alrededor",
+        "pt": "Um trainer para construir e mudar o mundo ao seu redor",
+        "ru": "Трейнер: стройте и меняйте мир вокруг себя"
+      },
+      "description": {
+        "en": "A menu on F8 for the character, the vehicles, the weapons and the world. Back up your saves first, and use it in story mode only.",
+        "fr": "Un menu sur F8 pour le personnage, les véhicules, les armes et le monde. Sauvegarde tes parties avant, et ne t’en sers qu’en mode histoire.",
+        "de": "Ein Menü auf F8 für die Figur, die Fahrzeuge, die Waffen und die Welt. Sichern Sie vorher Ihre Spielstände, und nutzen Sie es nur im Story-Modus.",
+        "es": "Un menú en F8 para el personaje, los vehículos, las armas y el mundo. Haz antes una copia de tus partidas y úsalo solo en el modo historia.",
+        "pt": "Um menu no F8 para o personagem, os veículos, as armas e o mundo. Faça antes uma cópia dos seus jogos salvos e use só no modo história.",
+        "ru": "Меню на F8: персонаж, транспорт, оружие и мир. Сначала сделайте копию сохранений; только для сюжетного режима."
+      },
+      "key": "F8",
+      "keys": [
+        "F8"
+      ],
+      "tried": "2.2.8",
+      "needs": [],
+      "assets": [
+        {
+          "name": "worldsmith-2026-12-30-39ebb6b.zip",
+          "url": "https://git.gtahub.st/WorldSmith/WorldSmithTrainerVI/releases/download/v2026.12.30/worldsmith-2026-12-30-39ebb6b.zip",
+          "size": 19574543,
+          "sha256": "4f90af350c62e0a0d1d0a95325c47e68f6469659f926f21f3560bb6c33c52b8d",
+          "files": [
+            {
+              "from": "worldsmith.asi",
+              "to": "worldsmith.asi"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "devkit",
+      "name": "DevKit",
+      "author": "sylxnce",
+      "kind": "world",
+      "version": "v0.7.1",
+      "repo": "https://git.gtahub.st/sylxnce/devkit-vise",
+      "licence": "GPL-3.0",
+      "pitch": {
+        "en": "Place, move and save objects, people and vehicles",
+        "fr": "Place, déplace et garde des objets, des gens et des véhicules",
+        "de": "Objekte, Leute und Fahrzeuge platzieren, bewegen und sichern",
+        "es": "Coloca, mueve y guarda objetos, personas y vehículos",
+        "pt": "Coloque, mova e salve objetos, pessoas e veículos",
+        "ru": "Ставьте, двигайте и сохраняйте предметы, людей и машины"
+      },
+      "description": {
+        "en": "Build in your own game: F12 opens the menu, F11 the edit mode, where you aim and place. Layouts can be saved and loaded back. It runs in VISE. For story mode.",
+        "fr": "Construis dans ta partie : F12 ouvre le menu, F11 le mode d’édition, où tu vises et tu poses. Les constructions se gardent et se rechargent. Il tourne dans VISE. Pour le mode histoire.",
+        "de": "Bauen Sie im eigenen Spiel: F12 öffnet das Menü, F11 den Bearbeitungsmodus, in dem Sie zielen und platzieren. Aufbauten lassen sich sichern und wieder laden. Läuft in VISE. Für den Story-Modus.",
+        "es": "Construye en tu partida: F12 abre el menú y F11 el modo de edición, donde apuntas y colocas. Las construcciones se guardan y se vuelven a cargar. Funciona dentro de VISE. Para el modo historia.",
+        "pt": "Construa no seu jogo: F12 abre o menu e F11 o modo de edição, em que você mira e coloca. As construções podem ser salvas e carregadas de novo. Roda no VISE. Para o modo história.",
+        "ru": "Стройте в своей игре: F12 открывает меню, F11 — режим правки, где вы целитесь и ставите. Постройки можно сохранить и загрузить снова. Работает в VISE. Для сюжетного режима."
+      },
+      "key": "F12, F11",
+      "keys": [
+        "F12",
+        "F11"
+      ],
+      "tried": "2.2.8",
+      "needs": [
+        "vise/vise_core.dll"
+      ],
+      "assets": [
+        {
+          "name": "devkit-solo-0.7.1.zip",
+          "url": "https://git.gtahub.st/sylxnce/devkit-vise/releases/download/v0.7.1/devkit-solo-0.7.1.zip",
+          "size": 298031,
+          "sha256": "ac5e5b044b6cf63a07f0809f25da49a18808c8942cbc8f3e8e2f645b4e5445dc",
+          "files": [
+            {
+              "from": "VISE/scripts/",
+              "to": "vise/scripts/"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "enhanced-gore",
+      "name": "Enhanced Gore",
+      "author": "ChuangHoward902",
+      "kind": "world",
+      "version": "v1.5.2",
+      "repo": "https://github.com/ChuangHoward902/gta6-enhanced-gore",
+      "licence": "PolyForm-Noncommercial-1.0.0",
+      "pitch": {
+        "en": "Wounds that stay and open where the shot lands",
+        "fr": "Des blessures qui restent et s’ouvrent là où le tir touche",
+        "de": "Wunden, die bleiben und sich dort öffnen, wo der Schuss trifft",
+        "es": "Heridas que se quedan y se abren donde da el disparo",
+        "pt": "Feridas que ficam e se abrem onde o tiro acerta",
+        "ru": "Раны остаются и раскрываются там, куда попал выстрел"
+      },
+      "description": {
+        "en": "Very violent: limbs come off and bodies open. Delete opens its menu, where each part can be turned off, the story characters too. It needs ViceHook.",
+        "fr": "Très violent : des membres se détachent et des corps s’ouvrent. Suppr ouvre son menu, où chaque partie s’éteint, les personnages de l’histoire aussi. Il lui faut ViceHook.",
+        "de": "Sehr brutal: Gliedmaßen lösen sich und Körper öffnen sich. Entf öffnet das Menü, in dem sich jeder Teil ausschalten lässt, auch für die Figuren der Geschichte. Braucht ViceHook.",
+        "es": "Muy violento: se desprenden miembros y se abren cuerpos. Supr abre su menú, donde se apaga cada parte, también para los personajes de la historia. Necesita ViceHook.",
+        "pt": "Muito violento: membros se soltam e corpos se abrem. Delete abre o menu, onde cada parte pode ser desligada, também para os personagens da história. Precisa do ViceHook.",
+        "ru": "Очень жестоко: отрываются конечности, раскрываются тела. Delete открывает меню, где каждую часть можно выключить, в том числе для героев сюжета. Нужен ViceHook."
+      },
+      "key": "Delete",
+      "keys": [
+        "Delete"
+      ],
+      "tried": "2.2.8",
+      "needs": [
+        "ViceHook.dll"
+      ],
+      "assets": [
+        {
+          "name": "EnhancedGore-1.5.2.zip",
+          "url": "https://github.com/ChuangHoward902/gta6-enhanced-gore/releases/download/v1.5.2/EnhancedGore-1.5.2.zip",
+          "size": 13233549,
+          "sha256": "f2af6ac0174b1122d93d5b547d63c6c23687ca44229d27750a0d12b7c2068718",
+          "files": [
+            {
+              "from": "mods/EnhancedGore.asi",
+              "to": "EnhancedGore.asi"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "phone-kit",
+      "name": "Phone Kit",
+      "author": "dazacode",
+      "kind": "comfort",
+      "version": "v0.3.0",
+      "repo": "https://github.com/dazacode/phone-kit",
+      "licence": "MIT",
+      "pitch": {
+        "en": "Lets other mods add apps to the game's phone",
+        "fr": "Permet à d’autres mods d’ajouter des applis au téléphone du jeu",
+        "de": "Lässt andere Mods dem Telefon im Spiel Apps hinzufügen",
+        "es": "Permite que otros mods añadan apps al teléfono del juego",
+        "pt": "Permite que outros mods adicionem apps ao telefone do jogo",
+        "ru": "Позволяет другим модам добавлять приложения в телефон игры"
+      },
+      "description": {
+        "en": "It brings no app by itself: install it when another mod asks for it. It runs in VISE.",
+        "fr": "Il n’apporte aucune appli tout seul : installe-le quand un autre mod le demande. Il tourne dans VISE.",
+        "de": "Es bringt selbst keine App mit: Installieren Sie es, wenn eine andere Mod es verlangt. Läuft in VISE.",
+        "es": "No trae ninguna app por sí solo: instálalo cuando otro mod lo pida. Funciona dentro de VISE.",
+        "pt": "Ele não traz nenhum app sozinho: instale quando outro mod pedir. Roda no VISE.",
+        "ru": "Сам по себе приложений не добавляет: ставьте, когда его просит другой мод. Работает в VISE."
+      },
+      "needs": [
+        "vise/vise_core.dll"
+      ],
+      "assets": [
+        {
+          "name": "dazacode.phone-kit-0.3.0.zip",
+          "url": "https://github.com/dazacode/phone-kit/releases/download/v0.3.0/dazacode.phone-kit-0.3.0.zip",
+          "size": 289747,
+          "sha256": "85332443295f42342b239212cfea98dff1822609f5476ad7ac627c6690140539",
+          "files": [
+            {
+              "from": "plugins/",
+              "to": "vise/plugins/"
+            },
+            {
+              "from": "scripts/",
+              "to": "vise/scripts/"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "wallpapers-expanded",
+      "name": "Wallpapers Expanded",
+      "author": "Nexomorph",
+      "kind": "comfort",
+      "version": "v1.1.0",
+      "repo": "https://git.gtahub.st/Nexomorph/wallpapers-expanded",
+      "licence": "MIT",
+      "pitch": {
+        "en": "Your own pictures and GIFs on the game's phone",
+        "fr": "Tes images et tes GIF sur le téléphone du jeu",
+        "de": "Eigene Bilder und GIFs auf dem Telefon im Spiel",
+        "es": "Tus imágenes y GIF en el teléfono del juego",
+        "pt": "Suas imagens e GIFs no telefone do jogo",
+        "ru": "Ваши картинки и GIF в телефоне игры"
+      },
+      "description": {
+        "en": "Put your files in mods\\vise\\scripts\\phone-wallpapers, then open the Wallpapers app on the phone and pick one. It runs in VISE.",
+        "fr": "Mets tes fichiers dans mods\\vise\\scripts\\phone-wallpapers, puis ouvre l’appli Wallpapers du téléphone et choisis. Il tourne dans VISE.",
+        "de": "Legen Sie Ihre Dateien in mods\\vise\\scripts\\phone-wallpapers, öffnen Sie dann die App „Wallpapers“ auf dem Telefon und wählen Sie. Läuft in VISE.",
+        "es": "Pon tus archivos en mods\\vise\\scripts\\phone-wallpapers, abre la app Wallpapers del teléfono y elige. Funciona dentro de VISE.",
+        "pt": "Coloque seus arquivos em mods\\vise\\scripts\\phone-wallpapers, abra o app Wallpapers no telefone e escolha. Roda no VISE.",
+        "ru": "Положите файлы в mods\\vise\\scripts\\phone-wallpapers, откройте в телефоне приложение Wallpapers и выберите. Работает в VISE."
+      },
+      "needs": [
+        "vise/vise_core.dll"
+      ],
+      "assets": [
+        {
+          "name": "WallpapersExpanded-1.1.0.zip",
+          "url": "https://git.gtahub.st/Nexomorph/wallpapers-expanded/releases/download/v1.1.0/WallpapersExpanded-1.1.0.zip",
+          "size": 1910624,
+          "sha256": "f32de6b6d22d4e17cffe90c840525b3664d9281ba5a63af5a1e9c99cdc6c3398",
+          "files": [
+            {
+              "from": "plugins/WallpapersExpanded.asi",
+              "to": "vise/plugins/WallpapersExpanded.asi"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sunburn-fm",
+      "name": "Sunburn FM",
+      "author": "UnimpressivelyRural",
+      "kind": "sound",
+      "version": "v1.2.0",
+      "repo": "https://github.com/UnimpressivelyRural/Sunburn-FM",
+      "licence": "MIT",
+      "pitch": {
+        "en": "Your Spotify playlists as stations on the car radio",
+        "fr": "Tes playlists Spotify en stations sur la radio des voitures",
+        "de": "Ihre Spotify-Playlists als Sender im Autoradio",
+        "es": "Tus listas de Spotify como emisoras en la radio del coche",
+        "pt": "Suas playlists do Spotify como estações no rádio do carro",
+        "ru": "Ваши плейлисты Spotify как станции в автомобильном радио"
+      },
+      "description": {
+        "en": "You make your stations with its setup app, which the launcher does not install: take it from the page of the mod. Spotify has to be open. Do not keep it with Spotify Radio, which does the same. It runs in VISE.",
+        "fr": "Tu crées tes stations avec son appli de réglage, que le launcher n’installe pas : prends-la sur la page du mod. Spotify doit être ouvert. Ne le garde pas avec Spotify Radio, qui fait la même chose. Il tourne dans VISE.",
+        "de": "Ihre Sender erstellen Sie mit der Einrichtungs-App, die der Launcher nicht installiert: Sie liegt auf der Seite der Mod. Spotify muss laufen. Nicht zusammen mit Spotify Radio nutzen, das dasselbe tut. Läuft in VISE.",
+        "es": "Creas tus emisoras con su app de configuración, que el launcher no instala: está en la página del mod. Spotify tiene que estar abierto. No lo uses junto con Spotify Radio, que hace lo mismo. Funciona dentro de VISE.",
+        "pt": "Você cria as estações com o app de configuração dele, que o launcher não instala: está na página do mod. O Spotify precisa estar aberto. Não use junto com o Spotify Radio, que faz o mesmo. Roda no VISE.",
+        "ru": "Станции создаются в его программе настройки, лаунчер её не ставит: она на странице мода. Spotify должен быть запущен. Не держите вместе со Spotify Radio, он делает то же самое. Работает в VISE."
+      },
+      "needs": [
+        "vise/vise_core.dll"
+      ],
+      "assets": [
+        {
+          "name": "sfm_radio.asi",
+          "url": "https://github.com/UnimpressivelyRural/Sunburn-FM/releases/download/v1.2.0/sfm_radio.asi",
+          "size": 4659712,
+          "sha256": "761ae103ca5e114e1686387150de3f00aace9ad856ca73dde47a7943327eb096",
+          "to": "vise/plugins/sfm_radio.asi"
+        }
+      ]
+    },
+    {
+      "id": "jf-native-controls",
+      "name": "JF PC Native Controls",
+      "author": "jfmmm",
+      "kind": "comfort",
+      "version": "v1.7.0-rc.4",
+      "repo": "https://git.gtahub.st/jfmmm/jf-pc-native-controls",
+      "licence": "GPL-3.0",
+      "pitch": {
+        "en": "Another way to play with keyboard and mouse, the phone too",
+        "fr": "Une autre façon de jouer au clavier et à la souris, téléphone compris",
+        "de": "Eine andere Art, mit Maus und Tastatur zu spielen, auch am Telefon",
+        "es": "Otra forma de jugar con teclado y ratón, también en el teléfono",
+        "pt": "Outro jeito de jogar com teclado e mouse, também no telefone",
+        "ru": "Другое управление с клавиатуры и мыши, в том числе телефоном"
+      },
+      "description": {
+        "en": "With the native engine, it takes the place of Mandy's own keyboard and mouse, which turn off by themselves. F2 opens its menu, where every key can be changed. Its author calls this version a trial one.",
+        "fr": "Avec le moteur natif, il prend la place du clavier et de la souris de Mandy, qui s’éteignent tout seuls. F2 ouvre son menu, où chaque touche se change. Son auteur dit que cette version est un essai.",
+        "de": "Mit der nativen Engine ersetzt sie Mandys eigene Tastatur- und Maussteuerung, die sich von selbst ausschaltet. F2 öffnet ihr Menü, in dem sich jede Taste ändern lässt. Der Autor nennt diese Version eine Testversion.",
+        "es": "Con el motor nativo, ocupa el lugar del teclado y el ratón de Mandy, que se apagan solos. F2 abre su menú, donde se cambia cada tecla. Su autor dice que esta versión es de prueba.",
+        "pt": "Com o motor nativo, ele toma o lugar do teclado e do mouse do Mandy, que se desligam sozinhos. F2 abre o menu dele, onde cada tecla pode ser trocada. O autor diz que esta versão é de teste.",
+        "ru": "С нативным движком он занимает место управления Mandy с клавиатуры и мыши, которое отключается само. F2 открывает его меню, где меняется каждая клавиша. Автор называет эту версию пробной."
+      },
+      "key": "F2",
+      "keys": [
+        "F2"
+      ],
+      "tried": "2.2.8",
+      "needs": [],
+      "assets": [
+        {
+          "name": "jf-pc-native-controls-1.7.0-rc.4.zip",
+          "url": "https://git.gtahub.st/jfmmm/jf-pc-native-controls/releases/download/v1.7.0-rc.4/jf-pc-native-controls-1.7.0-rc.4.zip",
+          "size": 3161476,
+          "sha256": "460b3bf9d82e2162f185865770296b130957b78dfca6404cd3233a3d34ec64cc",
+          "files": [
+            {
+              "from": "mods/native_input.dll",
+              "to": "native_input.dll"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "fully-unfucked",
+      "name": "Fully Unfucked",
+      "author": "vake",
+      "kind": "comfort",
+      "version": "v3.0.0",
+      "repo": "https://git.gtahub.st/vake/fully-unfucked",
+      "licence": "GPL-3.0",
+      "pitch": {
+        "en": "Repairs a save stuck on the “Fully Catered” mission",
+        "fr": "Répare une sauvegarde bloquée sur la mission « Fully Catered »",
+        "de": "Repariert einen Spielstand, der bei „Fully Catered“ festhängt",
+        "es": "Repara una partida atascada en la misión «Fully Catered»",
+        "pt": "Conserta um jogo salvo travado na missão “Fully Catered”",
+        "ru": "Чинит сохранение, застрявшее на задании «Fully Catered»"
+      },
+      "description": {
+        "en": "Only for who has this mission twice in the list and cannot go on in chapter 4. Copy your saves before: it changes the one you play. Take it off once the mission is done. It needs ViceHook.",
+        "fr": "Seulement si tu as cette mission deux fois dans la liste et que le chapitre 4 est bloqué. Copie tes sauvegardes avant : il change celle que tu joues. Enlève-le une fois la mission finie. Il lui faut ViceHook.",
+        "de": "Nur wenn diese Mission zweimal in der Liste steht und es in Kapitel 4 nicht weitergeht. Sichern Sie vorher Ihre Spielstände: Die Mod ändert den, den Sie spielen. Entfernen Sie sie nach der Mission. Braucht ViceHook.",
+        "es": "Solo si tienes esta misión dos veces en la lista y no puedes avanzar en el capítulo 4. Copia antes tus partidas: cambia la que juegas. Quítalo al acabar la misión. Necesita ViceHook.",
+        "pt": "Só para quem tem essa missão duas vezes na lista e não consegue avançar no capítulo 4. Copie antes seus jogos salvos: ele muda o que você joga. Remova depois da missão. Precisa do ViceHook.",
+        "ru": "Только если задание дважды стоит в списке и глава 4 не движется дальше. Сначала скопируйте сохранения: мод меняет то, в которое вы играете. После задания удалите его. Нужен ViceHook."
+      },
+      "needs": [
+        "ViceHook.dll"
+      ],
+      "assets": [
+        {
+          "name": "FullyUnfucked.asi",
+          "url": "https://git.gtahub.st/vake/fully-unfucked/releases/download/v3.0.0/FullyUnfucked.asi",
+          "size": 206336,
+          "sha256": "24ff72595bfa7aeff2603b7659440a5857687a36548495322c76f653cd3c8446",
+          "to": "FullyUnfucked.asi"
         }
       ]
     }

@@ -11,10 +11,11 @@ use std::time::{Duration, Instant};
 use super::ahead::{Drawn, Wanted, may_fade};
 use super::card::{self, Radeon};
 use super::created;
-use super::desc::Pipeline;
+use super::desc::{Pipeline, Stage};
 use super::fast::Map;
 use super::leave_out::LeaveOut;
 use super::light;
+use super::list_bias;
 use super::pipelines::{KEPT, Made, Pipelines};
 use super::slow::{self, On};
 use super::submit::lock;
@@ -43,6 +44,8 @@ pub(crate) struct Program {
     raw: Option<Arc<Made>>,
     pub(crate) samples: u32,
     pub(crate) sample_mask: u32,
+    /// Its depth bias, where the list is to set that ([`list_bias`]).
+    pub(super) bias: Option<list_bias::Bias>,
     /// Which of the passes a player can leave out it is of ([`light::part_of`]).
     light: u8,
     /// One of its programs is among those somebody has left out ([`leave_out`](super::leave_out)).
@@ -186,6 +189,17 @@ impl Program {
         [self.of.compute, self.of.vertex, self.of.pixel]
     }
 
+    /// The hash of its program for a stage, if it has one.
+    pub(super) fn of_stage(&self, stage: Stage) -> Option<u64> {
+        match stage {
+            Stage::Compute => self.of.compute,
+            Stage::Mesh => self.of.mesh,
+            Stage::Vertex => self.of.vertex,
+            Stage::Pixel => self.of.pixel,
+            Stage::Quad => None,
+        }
+    }
+
     /// Its programs' hashes, for people.
     pub(crate) fn names(&self) -> String {
         let of = &self.of;
@@ -232,6 +246,21 @@ impl Programs {
         // (One that is not on disk would be compiled beside the game. That is for the step before play.)
         all.retain(|(of, quad)| self.pipelines.missing(of, *quad).is_ok_and(|(what, _)| what == super::pipelines::Missing::Nothing));
         all.truncate(room);
+        all.iter().for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
+        all
+    }
+
+    /// Makes the forms that those fade with which [`Self::ahead`] and [`Self::usual`] just asked for, where no list has them ([`super::ahead::fades`]), in the room that is
+    /// left for what is new. Else the first draw that fades stands still for each. Those. (Origin: NOTICE.md.) `LEONIDA_NATIVE_FADES_FIRST=0`: none.
+    pub(crate) fn fades(&self, before: &[Wanted], usual: &[Wanted]) -> Vec<Wanted> {
+        const MOST: usize = 512;
+        // (The smallest kind of PC stays as it is: its few places are for what it draws with.)
+        if self.pipelines.most() <= KEPT || !super::stays_on("LEONIDA_NATIVE_FADES_FIRST") {
+            return Vec::new();
+        }
+        let made = before.iter().take(self.pipelines.most() * 3 / 4).chain(usual);
+        let mut all = super::ahead::fades(&made.cloned().collect::<Vec<_>>(), MOST);
+        all.retain(|(of, quad)| self.pipelines.missing(of, *quad).is_ok_and(|(what, _)| what == super::pipelines::Missing::Nothing));
         all.iter().for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
         all
     }
@@ -292,7 +321,7 @@ impl Programs {
                 let (samples, sample_mask) = of.graphics.as_ref().map_or((1, 1), |g| (g.samples.Count.max(1), g.sample_mask));
                 self.counts.objects.fetch_add(1, Relaxed);
                 let light = light::part_of(&of);
-                Some(Arc::new(Program { light, unwanted, on_purpose: of.pixel.is_some_and(super::pipelines::on_purpose), role: super::recorder::estimate::role_of(&of), adds_up: adds_up(&of), bounded: super::runaway::bounds(of.compute), folds: super::folded::folds(of.compute), makes_calls: super::hits::makes_calls(of.compute), alone: super::rays::far::gathers(of.compute), in_turn: in_turn(&of), fills: super::again::fills(of.compute), of, words: words.clone(), whole, quad: OnceLock::new(), raw, samples, sample_mask }))
+                Some(Arc::new(Program { light, bias: of.graphics.as_ref().and_then(list_bias::of), unwanted, on_purpose: of.pixel.is_some_and(super::pipelines::on_purpose), role: super::recorder::estimate::role_of(&of), adds_up: adds_up(&of), bounded: super::runaway::bounds(of.compute), folds: super::folded::folds(of.compute), makes_calls: super::hits::makes_calls(of.compute), alone: super::rays::far::gathers(of.compute), in_turn: in_turn(&of), fills: super::again::fills(of.compute), of, words: words.clone(), whole, quad: OnceLock::new(), raw, samples, sample_mask }))
             }
             Err(why) => {
                 self.counts.unknown.fetch_add(1, Relaxed);
@@ -386,6 +415,11 @@ impl Programs {
 
     pub(super) fn made(&self) -> u64 {
         self.pipelines.stats().made
+    }
+
+    /// Those of the engine's it was asked for so far.
+    pub(super) fn met(&self) -> u64 {
+        self.counts.objects.load(Relaxed)
     }
 
     pub(crate) fn line(&self) -> String {

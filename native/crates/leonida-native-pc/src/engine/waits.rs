@@ -256,7 +256,7 @@ impl State {
         }
         if !self.is_main() {
             if self.places && super::longest::is_render() && open.is_some_and(|open| open.load(Acquire) != 0) {
-                return self.timed(&self.long_render, What::Jobs, || self.callers::<24>(), engines);
+                return self.timed(&self.long_render, What::Jobs, || self.callers::<24>(), || super::round::its_jobs(engines));
             }
             return engines();
         }
@@ -412,9 +412,10 @@ unsafe extern "system" fn for_the_render_thread(of: usize) {
     });
 }
 
-/// The render thread waits in `engines` for `what`, by this call.
+/// The render thread waits in `engines` for `what`, by this call. (While its rounds are noted those have it, and by the picture.)
 fn render(what: What, call: usize, engines: impl FnOnce()) {
     match STATE.get() {
+        _ if super::round::on() => super::round::waits(what == What::List, engines),
         Some(state) => state.timed(&state.long_render, what, || [call + 5, 0, 0], engines),
         None => engines(),
     }
@@ -453,6 +454,22 @@ fn renders(kept: &[Option<Long>], from: Option<Instant>) -> Option<String> {
     Some(format!("the render thread's longest wait was {most}"))
 }
 
+/// What the engine's main and render threads wait for just now, one for the other or for a list of the frame's. None: neither does.
+pub(crate) fn who_waits() -> Option<&'static str> {
+    STATE.get().and_then(|s| waits_for(s.main_at.0.load(Relaxed), s.render_at.0.load(Relaxed)))
+}
+
+/// The same by where the two are ([`State::main_at`]).
+fn waits_for(main: usize, render: usize) -> Option<&'static str> {
+    match (main == RENDER.0 + 5, render == LIST.0 + 5, render == MAIN.0 + 5) {
+        (true, true, _) => Some("the engine's main thread waited for the render thread, and that for a frame's list"),
+        (true, ..) => Some("the engine's main thread waited for the render thread"),
+        (_, true, _) => Some("the engine's render thread waited for a frame's list"),
+        (.., true) => Some("the engine's render thread waited for the main thread"),
+        _ => None,
+    }
+}
+
 /// What happened since the last time, for the log.
 pub(crate) fn lines() -> Vec<String> {
     STATE.get().map_or(Vec::new(), State::lines)
@@ -484,7 +501,9 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         tracing::warn!("the engine: {LOOKS}={} says nothing: microseconds, 20000 at the most", asked.unwrap_or_default());
         Duration::ZERO
     });
-    if !counts && !places && look.is_zero() {
+    let rounds = super::round::wanted();
+    let main_threads = counts || places || !look.is_zero();
+    if !main_threads && !rounds {
         return Ok(());
     }
     let state = State {
@@ -508,7 +527,7 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     if STATE.set(state).is_err() {
         return Ok(());
     }
-    for (rva, ours, engines) in [(GRAPH, graph as *const () as usize, &WAIT_GRAPH), (ONE_OF, one_of as *const () as usize, &WAIT_ONE_OF)] {
+    for (rva, ours, engines) in [(GRAPH, graph as *const () as usize, &WAIT_GRAPH), (ONE_OF, one_of as *const () as usize, &WAIT_ONE_OF)].into_iter().filter(|_| main_threads) {
         // SAFETY: by contract; the bytes are compared, and ours take what the engine's do.
         unsafe { leonida_native_loader::detour(base + rva, &ENTRY, &[], ours, engines) }.map_err(|e| format!("the engine: a wait at +{rva:#x}: {e}"))?;
     }
@@ -524,21 +543,75 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// The calls by which the two threads wait for each other, for [`install`]'s state if it goes by them. Behind what the usual engine changes ([`leonida_native_usual::install`]):
-/// one of them stands in a function that is repaired there, and only while the whole of it is the engine's.
+/// The calls by which the two threads wait for each other, for [`install`]'s state if it goes by them, and for the render thread's rounds ([`super::round`]). Behind
+/// what the usual engine changes ([`leonida_native_usual::install`]): one of them stands in a function that is repaired there, and only while the whole of it is the
+/// engine's. All of them, or none where one is another.
 ///
 /// # Safety
 /// As [`install`]'s.
 pub(super) unsafe fn install_calls(base: usize) -> Result<(), String> {
-    if !STATE.get().is_some_and(|state| state.counts || state.places) {
-        return Ok(());
-    }
-    let calls = [(&RENDER, for_the_render_thread as *const () as usize), (&LIST, for_the_list as *const () as usize), (&MAIN, for_the_main_thread as *const () as usize)];
-    for (call, ours) in calls {
-        // SAFETY: by contract; the bytes are compared.
-        unsafe { leonida_native_loader::call_site(base + call.0, &call.1, ours) }.map_err(|e| format!("the engine: a wait at +{:#x}: {e}", call.0))?;
+    let Some(state) = STATE.get() else { return Ok(()) };
+    let (looked_at, rounds) = (state.counts || state.places, super::round::wanted());
+    let calls = [
+        (&RENDER, for_the_render_thread as *const () as usize, looked_at),
+        (&LIST, for_the_list as *const () as usize, looked_at || rounds),
+        (&MAIN, for_the_main_thread as *const () as usize, looked_at || rounds),
+    ];
+    // SAFETY: by contract.
+    unsafe { all_or_none(base, &calls) }?;
+    if rounds {
+        super::round::hooked();
     }
     Ok(())
+}
+
+/// Each of `calls` that is wanted goes to ours from now on.
+///
+/// # Safety
+/// As [`install`]'s; ours take what the engine's do.
+unsafe fn all_or_none(base: usize, calls: &[(&(usize, [u8; 5], usize), usize, bool)]) -> Result<(), String> {
+    let wanted = || calls.iter().filter(|call| call.2);
+    for ((at, known, _), ..) in wanted() {
+        let mut code = [0; 5];
+        if !super::image::read(base + at, &mut code) || code != *known {
+            return Err(format!("the engine: a wait at +{at:#x}: other code"));
+        }
+    }
+    for ((at, known, _), ours, _) in wanted() {
+        // SAFETY: by contract; the bytes are compared.
+        unsafe { leonida_native_loader::call_site(base + at, known, *ours) }.map_err(|e| format!("the engine: a wait at +{at:#x}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Makes the two calls in the program at `base`, with a function of the test's in place of the engine's, and sleeps for a recording job: whether all lead there, and all
+/// three times are the round's.
+#[cfg(test)]
+pub(crate) fn a_round_is_measured(base: usize) -> bool {
+    static CALLED: AtomicU32 = AtomicU32::new(0);
+    extern "system" fn engines(of: usize) {
+        CALLED.fetch_add(of as u32, Relaxed);
+        std::thread::sleep(LONG + Duration::from_millis(3));
+    }
+    // mov rax, [engines]; jmp rax
+    let mut code = [0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0];
+    code[2..10].copy_from_slice(&(engines as *const () as usize).to_le_bytes());
+    const { assert!(LIST.2 == MAIN.2) };
+    // SAFETY (all three): the program is memory of the test's that may be written and run, and both calls are of five bytes.
+    unsafe { ((base + LIST.2) as *mut [u8; 12]).write_unaligned(code) };
+    for at in [LIST.0, MAIN.0].map(|at| base + at) {
+        let call = unsafe { (at as *const [u8; 5]).read_unaligned() };
+        let to = (at + 5).wrapping_add_signed(i32::from_le_bytes(call[1..].try_into().unwrap()) as isize);
+        unsafe { std::mem::transmute::<usize, extern "system" fn(usize)>(to)(7) };
+    }
+    assert_eq!(CALLED.load(Relaxed), 14, "the engine's function, once for each");
+    extern "system" fn sleeps(_: usize) -> usize {
+        std::thread::sleep(LONG + Duration::from_millis(3));
+        0
+    }
+    super::phases::sleeps_for_the_first(sleeps);
+    // (And nobody says it a second time.)
+    super::round::tests::waited_here().iter().all(|&took| took > 5.0) && longest(None, Duration::from_secs(60)).is_none()
 }
 
 /// The thread that looks.
@@ -588,6 +661,18 @@ mod tests {
             slept: AtomicU64::new(0),
             seen: Mutex::default(),
         }
+    }
+
+    #[test]
+    fn who_waits_for_whom_is_told_by_where_they_are() {
+        let [main, list, its] = [RENDER, LIST, MAIN].map(|call| call.0 + 5);
+        let said = |main, render| waits_for(main, render).unwrap_or("").trim_start_matches("the engine's ");
+        assert_eq!(said(main, list), "main thread waited for the render thread, and that for a frame's list");
+        assert_eq!(said(main, 0), "main thread waited for the render thread");
+        assert_eq!(said(0, list), "render thread waited for a frame's list");
+        assert_eq!(said(0, its), "render thread waited for the main thread");
+        // (Where the main thread waits for its jobs is its own affair.)
+        assert_eq!([waits_for(0, 0), waits_for(WORLD, 0), waits_for(list, main)], [None; 3]);
     }
 
     #[test]
@@ -645,6 +730,34 @@ mod tests {
         assert_eq!(s.waits.load(Relaxed), 1);
     }
 
+    /// Where one of the calls is another none is ours, and none that nobody wants.
+    #[test]
+    fn a_round_has_both_its_ends_or_none() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, VirtualAlloc};
+        const PAGE: usize = LIST.0 & !0xFFF;
+        const { assert!(MAIN.0 & !0xFFF == PAGE && RENDER.0 & !0xFFF == PAGE) };
+        // SAFETY (all): memory of the test's own, as far as the calls lie into the program, which has those and nothing else in it.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), PAGE + 0x1000, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert!(base != 0 && !unsafe { VirtualAlloc((base + PAGE) as *const _, 0x1000, MEM_COMMIT, PAGE_EXECUTE_READWRITE) }.is_null());
+        for (at, known, _) in [LIST, MAIN, RENDER] {
+            unsafe { ((base + at) as *mut [u8; 5]).write(known) };
+        }
+        let code = |at: usize| unsafe { ((base + at) as *const [u8; 5]).read() };
+        let now = || [LIST.0, MAIN.0, RENDER.0].map(code);
+        let flip = |at: usize| unsafe { *((base + at) as *mut u8) ^= 1 };
+        let ours = for_the_list as *const () as usize;
+        let calls = |render| [(&RENDER, ours, render), (&LIST, ours, true), (&MAIN, ours, true)];
+        for at in [LIST.0, LIST.0 + 4, MAIN.0, MAIN.0 + 4, RENDER.0] {
+            flip(at);
+            let was = now();
+            assert!(unsafe { all_or_none(base, &calls(true)) }.is_err_and(|why| why.contains(": other code")), "+{at:#x}");
+            assert_eq!(now(), was);
+            flip(at);
+        }
+        assert_eq!(unsafe { all_or_none(base, &calls(false)) }, Ok(()));
+        assert!(code(LIST.0) != LIST.1 && code(MAIN.0) != MAIN.1 && code(RENDER.0) == RENDER.1);
+    }
+
     /// (By the clock, with a sleep: longer than asked for on a busy PC, never shorter.)
     #[test]
     fn only_a_long_wait_of_the_main_thread_is_remembered() {
@@ -672,6 +785,23 @@ mod tests {
         s.places = false;
         s.waits(Some(&open), sleeps);
         assert_eq!(kept(&s).len(), 1, "another thread's, and one with the switch off");
+    }
+
+    /// It stands in a phase of its own for them, and nothing else says why.
+    #[test]
+    fn a_round_hears_of_the_render_threads_own_jobs() {
+        let mut s = state(false, Duration::ZERO);
+        // (The whole address space is the program's, and another thread is the main one.)
+        s.end = usize::MAX;
+        s.main.store(1, Relaxed);
+        let open = AtomicU32::new(1);
+        let waits = || s.waits(Some(&open), || std::thread::sleep(LONG + Duration::from_millis(1)));
+        let _render = super::super::longest::tests::as_render();
+        let line = super::super::round::tests::noted_in(|| super::super::longest::phases(waits));
+        assert!(line.starts_with("; in it waiting for jobs of its own ") && line.ends_with(" ms (1)"), "{line}");
+        let kept = *s.long_render.lock().unwrap();
+        let [Some(one), None, ..] = kept else { panic!("one") };
+        assert!(one.what == What::Jobs && one.places.iter().any(|&at| at != 0), "where it was stands there too: {one}");
     }
 
     #[test]

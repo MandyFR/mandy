@@ -335,8 +335,7 @@ fn parts([mips, slices]: [u32; 2], steps: &[(Layout, Layout)], mut put: impl FnM
 
 /// `LEONIDA_NATIVE_BARRIERS_SETTLE=0`: what changes a texture several times before a command is given to the card step by step ([`Tracker::settle`]).
 fn settles() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| super::stays_on("LEONIDA_NATIVE_BARRIERS_SETTLE"))
+    super::ab::ab_on!("LEONIDA_NATIVE_BARRIERS_SETTLE")
 }
 
 /// One texture barrier.

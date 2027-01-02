@@ -186,6 +186,7 @@ pub unsafe fn install(base: usize, host: Host) {
         spare_jobs::install,
         half_done::install,
         node_step::install,
+        gone_job::install,
         list_search::install,
         late_mark::install,
         world_clear::install,

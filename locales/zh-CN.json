@@ -118,6 +118,8 @@
         "look.native.not_here.cores": "适用于由两部分组成、各有缓存的处理器，例如 12 或 16 核的 Ryzen 9。此处没有可选项。",
         "look.native.not_kept": "无法写入 {0}（{1}）：所选内容在游戏结束前有效。",
         "look.native.not_yet": "原生引擎暂不支持",
+        "look.status.sun_low": "这类显卡（Radeon RX 6000）的这项阴影保持“{0}”：再高时显卡曾经崩溃，往往不到一分钟。你的选择会保留，修复后重新生效。",
+        "look.under.stays": "在此显卡上保持“{0}”",
         "look.under.waits": "下次启动生效 · 当前：{0}",
         "look.moment.remade": "游戏正在重建画面：短暂卡顿属正常。",
         "look.moment.textures": "纹理会逐渐变化，已加载的也一样。",

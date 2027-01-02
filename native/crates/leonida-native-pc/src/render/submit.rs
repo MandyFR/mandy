@@ -377,6 +377,25 @@ impl Submission {
         }
     }
 
+    /// Runs `f` in a moment when none of the queues is given anything, with the fences that say when the card is through with all they were given before. What `f` has
+    /// another queue do behind those comes between two lists on every queue, if the lists that come later wait for it, as they do for [`Mapper`]'s. `false`: it was not such a
+    /// moment. That is so while a list has no signal behind it, and while a queue may stand for a word that nobody has the card say yet: whoever is to say it may do
+    /// that behind what `f` asks for.
+    pub(crate) fn between(&self, f: &mut dyn FnMut(&[(ID3D12Fence, u64)])) -> bool {
+        let mut all = Vec::with_capacity(QUEUES);
+        for card in &self.cards {
+            // (Nobody is waited for: whoever has one of these may want another thread's.)
+            let Ok(going) = card.going.try_lock() else { return false };
+            if !going.ran.is_empty() || !lock(&card.held).iter().all(|h| h.is_there() || self.signals.comes_from_a_queue(h.address, h.value)) {
+                return false;
+            }
+            all.push(going);
+        }
+        let behind: Vec<_> = self.cards.iter().zip(&all).filter(|(_, g)| g.signalled != 0).map(|(card, g)| (card.done.clone(), g.signalled)).collect();
+        f(&behind);
+        true
+    }
+
     /// That was all of a call of the engine's: it goes out.
     pub(crate) fn sent(&self, which: usize) {
         self.flush(which, &mut lock(&self.cards[which].going));
@@ -758,6 +777,10 @@ impl Lists for Submission {
         Submission::through(self, when)
     }
 
+    fn between(&self, f: &mut dyn FnMut(&[(ID3D12Fence, u64)])) -> bool {
+        Submission::between(self, f)
+    }
+
     fn open(&self, compute: bool) -> Result<Open, String> {
         let kind = usize::from(compute);
         let ready = lock(&self.ready[kind]).pop();
@@ -1012,6 +1035,11 @@ impl Signals {
         Some((s.fence.clone(), s.followed, waits))
     }
 
+    /// Whether one of the queues was told to write this, or more, as the last who did. (Whoever asks has seen to it that none is being told something.)
+    fn comes_from_a_queue(&self, address: u64, value: u64) -> bool {
+        lock(&self.all).get(&address).is_some_and(|s| s.last >= value && matches!(s.by, Some(By::Queue(..))))
+    }
+
     /// Whether the processor was seen to have the word say `value`: the card is still to hear of it. `None`: another thread has the books.
     fn is_on_its_way(&self, address: u64, value: u64) -> Option<bool> {
         Some(soon(&self.all)?.get(&address).is_some_and(|s| matches!(s.by, Some(By::Processor)) && s.last >= value))
@@ -1052,7 +1080,8 @@ impl Signals {
     /// queue only if the fall is done by then: Direct3D answers a wait for good once the fence has said as much since it was handed in. Not mended.)
     fn is_there(&self, address: u64, value: u64) -> bool {
         // SAFETY: a plain query. (All ones: the device is gone.)
-        let there = self.skips
+        let skips = if super::ab::runs() { super::ab::ab_on!("LEONIDA_NATIVE_RENDER_WAITS_THERE") } else { self.skips };
+        let there = skips
             && lock(&self.all).get(&address).is_some_and(|s| s.followed && !s.fell && (value..u64::MAX).contains(&unsafe { s.fence.GetCompletedValue() }));
         if there {
             self.waits.fetch_add(1, Relaxed);

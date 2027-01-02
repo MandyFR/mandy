@@ -6,7 +6,8 @@ use leonida_menu::hud::Limit;
 use leonida_menu::i18n::Lang;
 use leonida_menu::settings::{ButtonKind, Control, Detail, Device, Entry, Live, MenuView, ResetKeys, Setting, Tone};
 
-use crate::choices::Choices;
+use crate::choices::{Choices, name_of};
+use crate::does;
 use crate::menu::{Menu, not_yet};
 use crate::rows::{Item, Own, Section, Tab, kept_by};
 use crate::usual::{CONTROLS, FOLDS, NEEDS, OF_DLSS, STARTS, WHY_LATER, function_place};
@@ -146,6 +147,14 @@ fn idle(menu: &Menu, item: Item) -> Option<String> {
     if is_off(menu, other) { needs(&label(menu, other)) } else { None }
 }
 
+/// The name of the value an option does not go above on this card, if there is one; and whether more is chosen.
+fn held(menu: &Menu, item: Item) -> Option<(String, bool)> {
+    let Item::Opt(o) = item else { return None };
+    let most = does::most_where_the_sun_stays_low(SETTINGS[o].key).filter(|_| menu.engine.keeps_the_sun_low())?;
+    let at = SETTINGS[o].choices.iter().position(|c| c.value == most)?;
+    Some((name_of(&SETTINGS[o], at), menu.value(SETTINGS[o].key).is_some_and(|v| v > most)))
+}
+
 /// The key of when a change of a row applies; none for one without a value or that takes none.
 fn applies(menu: &Menu, item: Item) -> Option<&'static str> {
     let later = menu.waits_for_start(item).filter(|_| item.is_there() && menu.fixed(item).is_none() && menu.not_here(item).is_none())?;
@@ -166,6 +175,9 @@ fn under(menu: &Menu, item: Item, said: Option<&'static str>) -> Option<(String,
     }
     if let Some(was) = menu.waiting(item) {
         return Some((i18n::format("look.under.waits", &[&was]), Tone::Warn));
+    }
+    if let Some((most, true)) = held(menu, item) {
+        return Some((i18n::format("look.under.stays", &[&most]), Tone::Warn));
     }
     if let Some(why) = idle(menu, item) {
         return Some((why, Tone::Info));
@@ -258,6 +270,7 @@ fn detail(menu: &Menu, item: Item) -> Detail {
         if menu.waiting(item).is_some() {
             status.push((t("look.status.waits").to_owned(), Tone::Warn));
         }
+        status.extend(held(menu, item).map(|(most, _)| (i18n::format("look.status.sun_low", &[&most]), Tone::Warn)));
         status.extend(idle(menu, item).map(|why| (why, Tone::Warn)));
         if let Some((said, variable)) = menu.fixed(item) {
             status.push((i18n::format("look.status.fixed", &[&format!("{variable}={said}")]), Tone::Warn));

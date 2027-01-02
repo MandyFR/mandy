@@ -223,7 +223,7 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
     COPY.with(|copy| {
         let mut copy = copy.borrow_mut();
         let mut got = None;
-        let alone = crate::live_patch::one_at_a_time();
+        let alone = leonida_core::stops::alone();
         // SAFETY: suspends, reads and resumes a thread that is not this one;
         // nothing between suspend and resume allocates or takes a lock the
         // thread could hold.

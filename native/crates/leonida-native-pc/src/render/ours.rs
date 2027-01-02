@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, IUnknown, IUnknown_Vtbl, Interface, implement, interface};
@@ -55,6 +56,8 @@ pub(crate) enum Kind {
     Tables,
     /// What our own programs read and write, for generated pictures too.
     Programs,
+    /// What DLSS works in ([`super::dlss_memory`]).
+    Upscaler,
     /// The window's buffers.
     Window,
     /// From here on without bytes of their own.
@@ -84,7 +87,7 @@ const BESIDE: [(Kind, &str); 10] = [
 ];
 
 /// Those made for the card.
-const FOR_THE_CARD: [(Kind, &str); 8] = [
+const FOR_THE_CARD: [(Kind, &str); 9] = [
     (Kind::Heaps, "heaps for buffers"),
     (Kind::Frames, "the frames' data"),
     (Kind::Files, "heaps for the textures of the game's files"),
@@ -92,6 +95,7 @@ const FOR_THE_CARD: [(Kind, &str); 8] = [
     (Kind::Rays, "structures for rays and what their builds work in"),
     (Kind::Tables, "tables of views and constants"),
     (Kind::Programs, "what our own programs read and write"),
+    (Kind::Upscaler, "what DLSS works in"),
     (Kind::Window, "the window's pictures"),
 ];
 
@@ -452,10 +456,25 @@ pub(super) fn lines() -> [String; 2] {
         },
         books(),
     );
-    if let Some([given, refused]) = super::drivers_own::pieces() {
-        let _ = write!(lines[1], ". Of the driver's own, {given} pieces are to stay there, {refused} were refused that");
-    }
+    lines[1] += &behind_the_rest(super::drivers_own::pieces(), super::driver::together(), super::hooks::pipelines_met());
     lines
+}
+
+/// What is known of the driver, behind its share of the card: which pieces of its own are to stay there, how long its own threads worked since the start
+/// ([`super::driver::together`]), and how many of the engine's pipelines were met. (The rest was seen to grow while those threads work and where the game meets new
+/// pipelines: `docs/PC_RENDER.md`.) What there is none of is not named: no thread of theirs may be found by its name.
+fn behind_the_rest(pieces: Option<[u32; 2]>, threads: Duration, met: u64) -> String {
+    let mut line = String::new();
+    if let Some([given, refused]) = pieces {
+        let _ = write!(line, ". Of the driver's own, {given} pieces are to stay there, {refused} were refused that");
+    }
+    if !threads.is_zero() {
+        let _ = write!(line, ". The driver's own threads worked {:.1} s since the start", threads.as_secs_f64());
+    }
+    if met != 0 {
+        let _ = write!(line, ". {met} of the engine's pipelines were met");
+    }
+    line
 }
 
 /// The same with these numbers.

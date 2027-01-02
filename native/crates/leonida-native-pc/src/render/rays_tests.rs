@@ -1934,3 +1934,57 @@ fn a_structure_without_a_size_is_none() {
     assert_eq!(super::of_geometry([1, 0, 0]), [super::ALIGN; 3]);
     assert_eq!(super::of_geometry([super::ALIGN + 1, 1, 0]), [2 * super::ALIGN, super::ALIGN, super::ALIGN]);
 }
+
+/// On NVIDIA's cards under Wine, unless it is turned off; nowhere else, whatever is asked.
+#[test]
+fn what_moves_keeps_its_full_size_on_nvidias_cards_under_wine_alone() {
+    let on: Vec<_> = (0..8).filter(|n| keeps_whole(n & 1 != 0, n & 2 != 0, n & 4 != 0)).collect();
+    assert_eq!(on, [7]);
+}
+
+/// What the engine would deal out of its stretch lies in the gaps of all others, goes as they do, and at the latest with the stretch.
+#[test]
+fn the_engines_own_pieces_fill_the_gaps_between_all_others() {
+    const PIECES: u64 = 150;
+    let memory = |among: bool| {
+        let (gpu, mut r) = rays()?;
+        r.among = among;
+        assert_eq!(r.instead_of_piece(4096), None, "there is no stretch yet");
+        let stretch = r.take_stretch(64 << 20).unwrap();
+        // Others, of which every second went long ago.
+        let others: Vec<u64> = (0..2 * PIECES).map(|_| r.take(90 << 10).unwrap()).collect();
+        others.iter().step_by(2).for_each(|&at| assert!(r.given_back(at, "")));
+        (0..=super::super::field::FRAMES).for_each(|_| r.frame());
+        let before = r.structures.bytes().1;
+        let pieces: Vec<u64> = (0..PIECES)
+            .map(|n| {
+                r.instead_of_piece(80 << 10).unwrap_or_else(|| {
+                    let at = stretch + n * (80 << 10);
+                    assert!(r.piece(at, 80 << 10));
+                    at
+                })
+            })
+            .collect();
+        let (more, held) = (r.structures.bytes().1 - before, r.structures.bytes().0);
+        assert!(r.line().contains(if among { " 0 MiB in pieces of the engine's 64 MiB and 11 among all others" } else { " 11 MiB in pieces of the engine's 64 MiB and 0 among all others" }), "{}", r.line());
+        if among {
+            assert_eq!(r.instead_of_piece(0), None, "the engine has nothing for nothing");
+            assert!(pieces.iter().all(|at| !(stretch..stretch + (64 << 20)).contains(at)));
+            // One that is given back is ours to hear of alone, and nobody gets its place before no list can use it.
+            assert!(r.given_back(pieces[0], "") && r.at(pieces[0]).is_none());
+            let next = r.instead_of_piece(80 << 10).unwrap();
+            assert!(!pieces.contains(&next));
+            // The stretch takes along what was left, and none of the others.
+            assert!(r.given_back(stretch, ""));
+            assert!(pieces[1..].iter().chain([&next]).all(|&at| r.at(at).is_none()) && others.iter().skip(1).step_by(2).all(|&at| r.at(at).is_some()));
+            assert_eq!(r.instead_of_piece(4096), None);
+            (0..=super::super::field::FRAMES).for_each(|_| r.frame());
+            assert_eq!(held - r.structures.bytes().0, (64 << 20) + PIECES * (80 << 10));
+        }
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
+        Some(more)
+    };
+    let (Some(own), Some(among)) = (memory(false), memory(true)) else { return };
+    assert!(own >= 10 << 20 && among == 0, "{own} bytes more, {among} among all others");
+}

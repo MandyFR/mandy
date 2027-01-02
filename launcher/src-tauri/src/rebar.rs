@@ -2,8 +2,9 @@
 //! nothing in Windows says that it is off, and the game then writes to the card by smaller steps and copies.
 //!
 //! Read from the memory windows Windows gave the card, as the Device Manager's "Resources" lists them (on Linux, those the
-//! kernel lists): 256 MB without it, the whole card's memory with it. No driver is asked, and no device is made. A card that never had it, or whose windows
-//! are not clear, is not said to lack anything.
+//! kernel lists): 256 MB without it, the whole card's memory with it. No driver is asked, and no device is made. A card made before it is
+//! said to have none: the game runs on it, and a player who reads elsewhere that it is needed should know where they
+//! stand. A card whose windows are not clear is not said to lack anything.
 
 const MB: u64 = 1 << 20;
 /// The window of a card without it, on every maker's cards since long before it.
@@ -11,19 +12,33 @@ const PLAIN: u64 = 256 * MB;
 /// The first Windows on which the game can write in the card's memory by itself (leonida-gpu `hwinfo.rs`): 11 24H2.
 const USED_FROM: u32 = 26_100;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum State {
     On,
     /// On, and this Windows does not let the game use it.
     OldWindows,
     Off,
+    /// Made before Resizable BAR, and without it: nothing to turn on.
+    Never,
     Unknown,
 }
 
-/// The state for the card `vendor`:`device` with `vram_gb` of its own memory, on Windows `build`; `None` for a card that
-/// has no Resizable BAR to turn on.
+/// The state for the card `vendor`:`device` with `vram_gb` of its own memory, on Windows `build`; `None` for a graphics
+/// part of the processor and for a card this does not know.
 pub fn state(vendor: u32, device: u32, vram_gb: f64, build: Option<u32>) -> Option<State> {
-    offers(vendor, device, vram_gb).then(|| of(&windows(vendor, device), build))
+    if offers(vendor, device, vram_gb) {
+        return Some(of(&windows(vendor, device), build));
+    }
+    before(vendor, device).then(|| of_older(&windows(vendor, device), build))
+}
+
+/// What they say of a card made before it: a few have it all the same, by a changed firmware.
+fn of_older(windows: &[u64], build: Option<u32>) -> State {
+    match of(windows, build) {
+        on @ (State::On | State::OldWindows) => on,
+        _ => State::Never,
+    }
 }
 
 /// What the sizes of the card's memory windows say.
@@ -48,6 +63,12 @@ fn offers(vendor: u32, device: u32, vram_gb: f64) -> bool {
         _ => false,
     };
     known && vram_gb > 3.0
+}
+
+/// The cards made before it that run the game, by their PCI numbers: GeForce RTX 20 and GTX 16. Nothing is said of older
+/// ones, nor of Radeons before the RX 6000: nobody here knows that the game runs on them.
+fn before(vendor: u32, device: u32) -> bool {
+    vendor == 0x10de && matches!(device, 0x1e00..=0x21ff)
 }
 
 /// The sizes of the memory windows of the card's PCI device; none when Windows does not say. With two cards of one model,
@@ -189,7 +210,23 @@ mod tests {
             assert!(!offers(vendor, device, 8.0), "{vendor:04x}:{device:04x}");
         }
         assert!(!offers(0x1002, 0x73ff, 0.5));
-        assert_eq!(state(0x10de, 0x1e84, 8.0, Some(26_300)), None);
+    }
+
+    #[test]
+    fn a_card_made_before_it_has_none() {
+        // An RTX 2070 SUPER, an RTX 2060, a GTX 1660 Ti, a GTX 1650.
+        for device in [0x1e84, 0x1f08, 0x2182, 0x1f82] {
+            assert!(before(0x10de, device) && !offers(0x10de, device, 6.0), "{device:04x}");
+        }
+        // Cards that have it, older ones nobody knows the game to run on, graphics parts of a processor.
+        for (vendor, device) in [(0x10de, 0x2489), (0x10de, 0x1b80), (0x1002, 0x73df), (0x1002, 0x731f), (0x1002, 0x163f), (0x8086, 0x7d55)] {
+            assert!(!before(vendor, device), "{vendor:04x}:{device:04x}");
+        }
+        let new = Some(26_300);
+        for windows in [&[16 * MB, 256 * MB, 32 * MB][..], &[16 * MB], &[]] {
+            assert_eq!(of_older(windows, new), State::Never, "{windows:?}");
+        }
+        assert_eq!(of_older(&[16 * MB, 8192 * MB, 32 * MB], new), State::On, "a changed firmware gives it to some");
     }
 
     #[test]

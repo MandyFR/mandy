@@ -106,6 +106,7 @@ instruction each that reads a number of ours. It has not been measured in the ga
 | `threads` | eight recording threads instead of five |
 | `jobs` | workers look a moment longer for the next job before they sleep (below) |
 | `job_share` | every job counts for a whole worker when the engine wakes them (`LEONIDA_NATIVE_JOB_SHARE=0`: as the engine has it) |
+| `round` | what the render thread did in a round that took long, and for which recording job it slept longest, for a long frame's line (`LEONIDA_NATIVE_LONG_ROUNDS=0`: not) |
 | `waits` | where the main thread waits long, for a long frame's line (`LEONIDA_NATIVE_WAIT_PLACES=0`: not); a main thread that looks before it sleeps (`LEONIDA_NATIVE_WAIT_LOOK`); only when asked for, where every frame waits (`LEONIDA_NATIVE_WAITS=1`) |
 | `ray_gather` | with ray tracing, the walk over all there is for what rays may hit is ours, with the engine's results byte for byte. Where the processor has room (12 logical processors, six fast cores) a thread of ours makes blocks of it ahead, which the engine's job takes over in their order (`LEONIDA_NATIVE_RAY_GATHER=alone`: without that thread; `=0`: the engine's own walk) |
 | `early_lists` | where the next job of a frame is not done yet, eight lists that are go to the card without waiting for 32 (`LEONIDA_NATIVE_EARLY_LISTS=0`: 32, as the engine has it) |
@@ -505,11 +506,12 @@ disk. "All as it was in the beginning" keeps what was there as `bindings.ini.old
 
 ### External controls
 
-A mod that brings its own keyboard and mouse is found by itself while the mods are loaded. `LEONIDA_NATIVE_CONTROLS=external`, set before the start, is for
-one that is not: a mod that comes later, or a program beside the game. It wins over `LEONIDA_NATIVE_MNK` and over the choice in F1, which still shows the kept
-one. Mandy's own controls, the keys as a pad, raw mouse input, the mouse's camera and the key pictures stay off then, and Frame Warp has no
-turning of the camera to go by. The engine's keyboard, F1 and the other panels, and controllers stay as they are; if F1 keeps controllers off, choose
-Auto there first.
+A mod that brings its own keyboard and mouse is found by itself: JF PC Native Controls by its file, before Mandy's own controls are put in place (not with
+its `PhoneOnly = 1`, which leaves keyboard and mouse to Mandy), another one only if it has the camera's turning and the input's update in the game's code
+before this engine is put in. Mods are loaded after that. `LEONIDA_NATIVE_CONTROLS=external`, set before the start, is for one that is not: a mod that
+comes later, or a program beside the game. It wins over `LEONIDA_NATIVE_MNK` and over the choice in F1, which still shows the kept one. Mandy's own
+controls, the keys as a pad, raw mouse input, the mouse's camera and the key pictures stay off then, and Frame Warp has no turning of the camera to go by.
+The engine's keyboard, F1 and the other panels, and controllers stay as they are; if F1 keeps controllers off, choose Auto there first.
 
 It loads nothing. If nobody has the keyboard and the mouse then, take the variable away and start again. The log says `input: external keyboard and
 mouse`.

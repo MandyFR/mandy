@@ -332,6 +332,21 @@ impl Mapper {
         done
     }
 
+    /// What is asked for from now on is done behind what these fences say, and behind all that was asked for before. For one who sees to it that no queue is
+    /// given anything meanwhile ([`super::recorder::Lists::between`]): a list that is given in between could wait for this queue, and this queue for that list.
+    pub(super) fn goes_behind(&self, fences: &[(ID3D12Fence, u64)]) -> Result<(), String> {
+        self.tell()?;
+        for (fence, value) in fences {
+            // SAFETY: fences of the same device; a plain query.
+            unsafe {
+                if fence.GetCompletedValue() < *value {
+                    self.queue.Wait(fence, *value).map_err(err("a wait for the lists before a mapping"))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn call(&self, buffer: &ID3D12Resource, heap: Option<&ID3D12Heap>, rows: &[Row]) {
         with_mapping(rows, heap.is_some(), |starts, sizes, from, tiles| {
             let nothing = D3D12_TILE_RANGE_FLAG_NULL;
