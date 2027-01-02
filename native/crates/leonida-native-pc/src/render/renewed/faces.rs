@@ -261,15 +261,23 @@ fn a_word_answers_as_the_three_corners_do() {
         });
     }
     let got: Vec<u32> = gpu.read_buffer(&answers, 0, 16 * total as u64).chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
-    let (mut yes, mut other, mut none, mut farthest) = (0, 0, 0, 0f64);
+    let (mut yes, mut other, mut none, mut farthest, mut let_go) = (0, 0, 0, 0f64, 0);
     for (i, a) in got.chunks(4).enumerate() {
         let (found, [by_corners, by_word, apart]) = (a[0], [a[1], a[2], a[3]].map(f32::from_bits));
         let what = || format!("triangle {} of geometry {}: {found:#x}, {by_corners} and {by_word}, apart {apart}", i % EACH, i / EACH);
         assert_eq!(found & 0b1_0011, 0b11, "found either way, and by no old reader: {}", what());
         assert!(apart < 1e-4, "the same way, or both none: {}", what());
-        // (Two edges in a line have a direction or none as their last bits fall, and path tracing takes them longer than the title does.)
+        // Path tracing takes the cross of the two edges as they are. Of a triangle without an area, by the sum here, which nothing rounds twice, that is nought or
+        // what the last bits leave: of two edges in a line as they fall, of two that are the same where a card rounds a product and the difference behind it at once
+        // (a Mac's does), so that `x * y - y * x` is not nought. It has a direction then, and the word, which is made step by step, has none. No ray meets such a
+        // triangle. All others are asked as ever, and two corners in one place have to face nowhere by the word.
         let source = if all[i / EACH].number_bytes == 0 { i % EACH } else { EACH - 1 - i % EACH };
-        assert!(source % 50 == 8 || found & 128 == 0 && (found >> 5 & 1) == (found >> 6 & 1), "path tracing: {}", what());
+        let [a, b, c] = [0, 1, 2].map(|n| all[i / EACH].corners[3 * source + n].map(f64::from));
+        let edge = |to: [f64; 3]| [0, 1, 2].map(|n| to[n] - a[n]);
+        let flat = cross(edge(b), edge(c)) == [0.0; 3];
+        let_go += usize::from(flat);
+        assert!(flat || found & 128 == 0 && (found >> 5 & 1) == (found >> 6 & 1), "path tracing: {}", what());
+        assert!(!(a == b || b == c || c == a) || found >> 6 & 1 == 0, "two corners in one place, and the word has a direction: {}", what());
         yes += found >> 2 & 1;
         none += u32::from(apart == 0.0 && found >> 5 & 3 == 0);
         if (found >> 2 & 1) != (found >> 3 & 1) {
@@ -280,6 +288,8 @@ fn a_word_answers_as_the_three_corners_do() {
     println!("{total} triangles: {yes} say yes, {none} have no direction; {other} say something else by the word, the farthest {farthest:.6} from the limit");
     assert!(farthest < 2e-4, "only what lies within the word's own step of the limit: {farthest}");
     assert!(yes as usize > total / 3 && none as usize > total / 50 && other > 0, "every kind is there");
+    // (The two kinds in fifty that are made so, and no other.)
+    assert_eq!(let_go, total / 25, "without an area");
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
 }

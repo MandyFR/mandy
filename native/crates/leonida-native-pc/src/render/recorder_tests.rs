@@ -2420,7 +2420,8 @@ fn order_of_meshes(name: &str) -> Option<Vec<&'static str>> {
 }
 
 /// Where a mesh pipeline stands to the barriers in front of its draw: on an RX 7000 behind them, also those a list begins with, the change of its targets'
-/// layouts among them, and it stays there. On Intel's cards a plain one takes its place behind the draw as well. On every other card it stands in front of them.
+/// layouts among them, and it stays there. On Intel's cards a plain one takes its place behind the draw as well. On every other card it stands in front of them,
+/// and under Wine on an RX 7000 too: that is for AMD's own driver ([`mesh_rest`]).
 #[test]
 fn a_mesh_pipeline_is_set_behind_the_barriers_of_its_draw_on_an_rx_7000() {
     use super::super::card::{Intel, Radeon, TEST_INTEL, TEST_RADEON};
@@ -2431,7 +2432,8 @@ fn a_mesh_pipeline_is_set_behind_the_barriers_of_its_draw_on_an_rx_7000() {
     let alone = [&["targets", "wait, layouts", "marks", "state", "mesh", "state"][..], &["wait", "state", "mesh", "mesh", "state"], &end].concat();
     let Some(usual) = order_of_meshes("order") else { return };
     assert_eq!(usual, before, "another maker's card");
-    for (card, want) in [(Radeon::Rdna2, &before), (Radeon::Rdna3, &behind), (Radeon::Later, &before)] {
+    let rx_7000 = if crate::panels::on_wine() { &before } else { &behind };
+    for (card, want) in [(Radeon::Rdna2, &before), (Radeon::Rdna3, rx_7000), (Radeon::Later, &before)] {
         TEST_RADEON.set(Some(card));
         let order = order_of_meshes("order-amd");
         TEST_RADEON.set(None);
