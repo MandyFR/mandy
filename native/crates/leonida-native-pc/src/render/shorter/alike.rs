@@ -550,10 +550,11 @@ impl<'a> Stand<'a> {
         };
         let mut s = Self { gpu, recipe, stage, told: None, plan: built.plan, signature, heap, made: Vec::new(), targets: Vec::new(), target_views: unsafe { device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 8, ..Default::default() }) }.unwrap(), words: Vec::new(), addresses: Vec::new(), tables: Vec::new(), samplers: unsafe { device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, NumDescriptors: 256, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 }) }.unwrap(), sampler_tables: Vec::new() };
         let plan = s.own().clone();
-        let mut shifts = 0u32;
+        // (A place that no view has says three words: with nought there, who looks at the wrong place for a view that begins at nought would be right.)
+        let mut shifts = u32::MAX;
         let mut shift = |place: u8| {
-            let words = u32::from(place) * 7 % 4;
-            shifts |= words << (2 * u32::from(place));
+            let (words, at) = (u32::from(place) * 7 % 4, 2 * u32::from(place));
+            shifts = shifts & !(3 << at) | words << at;
             words
         };
         for (c, own) in plan.cbvs.iter().zip(&b.cbvs) {
