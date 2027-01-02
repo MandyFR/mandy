@@ -8,7 +8,9 @@
 //! counts, sends and tells of the group itself, as ever, and the order of the lists is the same. Fewer go together only as often as somebody would wait.
 //! Whether the next job is done is read once, as a hint: a thread that ends it just then changes the size of a group at most.
 //!
-//! `LEONIDA_NATIVE_EARLY_LISTS=0`: the engine's own size. (origin: NOTICE.md)
+//! `LEONIDA_NATIVE_EARLY_LISTS=0`: the engine's own size. (origin: NOTICE.md) On a Mac that is so by itself, and `=1` asks for this: an M4 Max drew 36.7 and 36.3 frames a second with it
+//! in the town, and 37.8 and 37.7 without. Its card is a frame behind all the time and never waits for lists, and smaller groups leave fewer of them to run beside the structures for rays
+//! (`render/submit.rs`, `along`).
 const SWITCH: &str = "LEONIDA_NATIVE_EARLY_LISTS";
 
 /// What the engine asks for, and what is enough where somebody would wait.
@@ -81,10 +83,15 @@ unsafe fn place(base: usize) -> Result<(), String> {
     unsafe { leonida_native_loader::call_stub(base + ENOUGH, &ASKS, &stub(base)) }.map_err(|e| e.to_string())
 }
 
+/// (`said`: what the switch says, if it says anything.)
+fn is_on(mac: bool, said: Option<bool>) -> bool {
+    said.unwrap_or(!mac)
+}
+
 /// # Safety
 /// As [`super::install`], before anything of the engine's sending is changed.
 pub(super) unsafe fn install(base: usize) {
-    if !super::enabled(SWITCH) {
+    if !is_on(crate::panels::on_mac(), std::env::var_os(SWITCH).map(|_| leonida_native_core::switch::on(SWITCH))) {
         return tracing::info!("lists: a group goes on with {USUAL} of them ({SWITCH})");
     }
     // SAFETY: by contract.
@@ -98,6 +105,11 @@ pub(super) unsafe fn install(base: usize) {
 mod tests {
     use super::super::mapped;
     use super::*;
+
+    #[test]
+    fn a_mac_has_it_where_somebody_asks_for_it() {
+        assert_eq!([(false, None), (true, None), (true, Some(true)), (false, Some(false))].map(|(mac, said)| is_on(mac, said)), [true, false, true, false]);
+    }
 
     /// The engine's code from the render thread's call to the question and back, without the lists: the beginning of what puts them into a group jumps to the
     /// count, and behind the question it gives its answer back. `other`: the same call from another place.

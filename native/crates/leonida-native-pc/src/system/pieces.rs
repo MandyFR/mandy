@@ -101,7 +101,8 @@ pub(crate) fn later() -> bool {
 const WAITS: &str = "radv_wait_for_vm_map_updates";
 
 fn is_later(card: &ID3D12Device13) -> bool {
-    if !crate::panels::on_wine() || maker(card) != AMD {
+    // (A Mac's says it is AMD's, and has no Mesa.)
+    if !crate::panels::on_wine() || crate::panels::on_mac() || maker(card) != AMD {
         return false;
     }
     // (Mesa takes no other word for yes.)
