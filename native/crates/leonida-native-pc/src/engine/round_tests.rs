@@ -224,6 +224,7 @@ fn a_round_has_the_job_it_slept_for_longest_and_what_held_that_up() {
     // (Which of its own phases was the longest the PC decides.)
     let [one, other, none] = round.longest;
     assert!([[62, 64], [64, 62]].contains(&[one.1, other.1]) && one.0 >= other.0 && one.0 + other.0 == round.own && none == (0, 0), "{round:?}");
+    assert_eq!(round.phases, 2, "one, and the one it ends in: {round:?}");
     assert!(round.own_ran > 0 && round.own_ran <= round.ran && of(round.own_ran) < of(round.own) - 3.0, "it slept in its own phases: {round:?}");
     assert!(round.ran > 0 && of(round.ran) < 25.0, "it slept nearly all the time, and what it worked before is not the round's: {round:?}");
     assert!(round.done >= late.job.done - round.first && usual == round.done, "{round:?}");
@@ -274,7 +275,8 @@ fn how_much_a_job_was_at_work_is_its_own() {
     assert!(ran(1).is_some_and(|ran| (9.0..14.0).contains(&ran)), "{:?}", ran(1));
     // Short ones in between are taken off, and nobody asks with them.
     (0..40).for_each(|_| game.does(&mine, 2, Duration::ZERO, || works(0.2)));
-    assert_eq!(ran(2), None);
+    // (One that loses its processor for a moment is a long one by the clock: then it is asked after, and was hardly at work.)
+    assert!(ran(2).is_none_or(|ran| ran < 1.0), "{:?}", ran(2));
     game.does(&mine, 3, Duration::ZERO, || sleep(ms(5)));
     assert!(ran(3).is_some_and(|ran| ran < 4.0), "{:?}", ran(3));
 }
@@ -423,10 +425,10 @@ fn what_has_a_name_is_no_more_than_what_it_slept() {
 /// No job was late: the thread worked itself, and the line names with what.
 #[test]
 fn what_it_does_itself_has_a_name() {
-    let mut r = Round { began: 1_000, ended: 41_000, ran: 30_000, own: 31_000, own_ran: 29_000, longest: [(30_000, 62), (1_000, 64), (0, 0)], slept: 4_000, jobs: 60, ..NO_ROUND };
+    let mut r = Round { began: 1_000, ended: 41_000, ran: 30_000, own: 31_000, own_ran: 29_000, phases: 2, longest: [(30_000, 62), (1_000, 64), (0, 0)], slept: 4_000, jobs: 60, ..NO_ROUND };
     assert_eq!(r.named(1000.0), 29_000);
     let line = r.say(1000.0, 0, 0, true, |kind| format!("phase {kind}"));
-    assert!(line.contains("took 40.0 ms, 30.0 of it at work") && line.contains("31.0 in phases of its own, 29.0 of that at work (phase 62 30.0, phase 64 1.0; the frame's end 0.0 of all), 0.0 waiting for the main thread, 0.0 for its list, 5.0 elsewhere"), "{line}");
+    assert!(line.contains("took 40.0 ms, 30.0 of it at work") && line.contains("31.0 in 2 phases of its own, 29.0 of that at work (phase 62 30.0, phase 64 1.0; the frame's end 0.0 of all), 0.0 waiting for the main thread, 0.0 for its list, 5.0 elsewhere"), "{line}");
     // What it stood in them for something nobody notes has no name; what it noted has.
     r.own_ran = 7_000;
     assert_eq!(r.named(1000.0), 7_000);
@@ -485,19 +487,19 @@ fn a_line_says_it_all() {
     let say = |r: &Round| r.say(1000.0, 16_200, 0xff << 12, true, name);
     assert_eq!(
         say(&r),
-        "the render thread's round took 58.1 ms, 4.9 of it at work: 52.3 asleep for 71 jobs, 1.2 handing their lists over, 0.0 in phases of its own, 0.0 of that at work, 0.2 waiting for the main thread, 0.1 for its list, 4.3 elsewhere; \
+        "the render thread's round took 58.1 ms, 4.9 of it at work: 52.3 asleep for 71 jobs, 1.2 handing their lists over, 0.0 in 0 phases of its own, 0.0 of that at work, 0.2 waiting for the main thread, 0.1 for its list, 4.3 elsewhere; \
          it slept longest for job 1, 47.3 ms: queued at 0.2, taken at 0.3 by thread 4711, stood 12.0 ms until the lists of view 7 were there, begun at 12.3, done at 47.9, 6 % of it at work, done on a slow core; in it 12 slow settings \
          of programs 31.0 ms (the longest 13.1), waiting for textures 4.1 ms (1), asking Windows for memory 2.5 ms (2), the longest it asked Windows for was a new texture for what the engine \
          draws into (14.0 MiB), 2.0 ms; all jobs were done 48.0 ms after the first was queued, 16.2 as a rule"
     );
-    (r.own, r.own_ran, r.longest, r.end) = (4_300, 1_700, [(3_200, 64), (900, 62), (0, 0)], 2_100);
+    (r.own, r.own_ran, r.phases, r.longest, r.end) = (4_300, 1_700, 7, [(3_200, 64), (900, 62), (0, 0)], 2_100);
     r.noted.kinds[ASKED] = (1_500_000, 1);
     r.noted.asked = Some(Asked { what: "Evict", of: "old pictures", bytes: 1 << 20, took: 1_500_000 });
     let late = r.late.as_mut().unwrap();
     (late.job.noted, late.job.ran, late.job.cores) = (Noted::default(), None, [u8::MAX, 11]);
     let line = say(&r);
     for has in [
-        "4.3 in phases of its own, 1.7 of that at work (job 64 3.2, job 62 0.9; the frame's end 2.1 of all), 0.2 waiting for the main thread, 0.1 for its list, 0.0 elsewhere; in it asking Windows for memory 1.5 ms (1), the longest it asked Windows for was Evict for old pictures (1.0 MiB), 1.5 ms; it slept",
+        "4.3 in 7 phases of its own, 1.7 of that at work (job 64 3.2, job 62 0.9; the frame's end 2.1 of all), 0.2 waiting for the main thread, 0.1 for its list, 0.0 elsewhere; in it asking Windows for memory 1.5 ms (1), the longest it asked Windows for was Evict for old pictures (1.0 MiB), 1.5 ms; it slept",
         "view 7 were there, begun at 12.3, done at 47.9; all jobs",
     ] {
         assert!(line.contains(has), "{has}\n{line}");

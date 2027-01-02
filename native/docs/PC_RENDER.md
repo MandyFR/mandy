@@ -1873,15 +1873,16 @@ there, the nearest first, as addresses in the program. `outside of that tick the
 another one, since about then. Only its waits for jobs and for the render thread are seen: a lock, a sleep or a file it reads have no such words, and why
 the jobs took that long the line does not say. Neither is taken off what is unexplained. `LEONIDA_NATIVE_WAIT_PLACES=0`: they are not looked at.
 
-`the render thread's round took 58.1 ms, 4.9 of it at work: 52.3 asleep for 71 jobs, 1.2 handing their lists over, 3.9 in phases of its own, 1.2 of that at
-work (end of the frame's draws 3.5, begin of the frame's draws 0.4; the frame's end 2.1 of all), 0.2 waiting for the main thread, 0.1 for its list, 0.4
+`the render thread's round took 58.1 ms, 4.9 of it at work: 52.3 asleep for 71 jobs, 1.2 handing their lists over, 3.9 in 7 phases of its own, 1.2 of that
+at work (end of the frame's draws 3.5, begin of the frame's draws 0.4; the frame's end 2.1 of all), 0.2 waiting for the main thread, 0.1 for its list, 0.4
 elsewhere; it slept longest for lighting, 47.3 ms: queued at 0.2, taken at 0.3 by thread 4711, stood 12.0 ms until the lists of view 7 were there, begun at
 12.3, done at 47.9, 6 % of it at work; in it 12 slow settings of programs 31.0 ms (the longest 13.1), waiting for textures 4.1 ms (1); all jobs were done
 48.0 ms after the first was queued, 16.2 as a rule` (`engine/round.rs`): what the render thread did for this picture, for a long wait of the main thread's
 for it says nothing of what it was for. A round goes from one end of a frame to the next, cut where the renderer is through with the frame and the engine is
 about to have it shown, and each picture has the one that ended last before it: `no round of the render thread's ended for this picture` stands there if
 none did. As a rule that is its own. Where the same line has `handing the picture over` with a frame's time or more, the thread that shows pictures stood,
-and the round may be the next one's: then it explains too little. What the engine does behind the cut, it waits for the card there too, is in the round of
+and the round may be the next one's: then it explains too little. Look at the two lengths as well: a picture is counted from one that is shown to the next,
+and a round that is some milliseconds shorter did not make it late. What the engine does behind the cut, it waits for the card there too, is in the round of
 the next picture. The render thread waits for the main thread and for the frame's list, queues the frame's recording jobs, sleeps for one after another,
 hands the lists of each over, and runs a few phases itself. Most of a round it sleeps. So the one job is told of that it slept for longest: moments are in
 milliseconds after the first job was queued. `stood`: a job that draws what is seen in a view cannot begin before the engine's workers have gathered that
@@ -1904,7 +1905,8 @@ the main thread` sends one on to the longest tick in the same line.
 
 What has a name there beyond what has one as a rule (the middle one of the last 31 rounds, for that much is in the usual time of a frame) is taken off what
 is unexplained, if it is longer than what was noted elsewhere: of the sleep for that job the time it stood for its view, the slow settings and the waits
-inside it; or the phases of its own, if those were longer, as far as the thread was at work there or noted what it waited for. A job that simply had much to
+inside it; or the phases of its own, if those were longer, as far as the thread was at work there or noted what it waited for. (What it noted and may have
+worked at, a program that compiles, counts once: where the two cannot be told apart too little is explained, never too much.) A job that simply had much to
 do has no such name, and stays unexplained; then `at work` is high. Programs of the lighting that a thread of ours sets (`noted.rs`) are not in it, but for
 the first time each is set. `LEONIDA_NATIVE_LONG_ROUNDS=0`: none of this is measured. Then no place of the engine's is changed for it either.
 

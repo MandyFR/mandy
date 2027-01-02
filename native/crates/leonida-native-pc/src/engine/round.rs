@@ -320,6 +320,8 @@ struct Round {
     ran: u64,
     own: u64,
     own_ran: u64,
+    /// How many those phases were.
+    phases: u32,
     longest: [(u64, u32); 3],
     noted: Noted,
     end: u64,
@@ -345,6 +347,7 @@ impl Round {
         self.back = 0;
         self.own += took;
         self.own_ran += ran;
+        self.phases += 1;
         let mut one = (took, kind);
         for place in &mut self.longest {
             if one.0 > place.0 {
@@ -368,13 +371,14 @@ impl Round {
         let at = |moment: u64| ms(moment.saturating_sub(self.first));
         let known = self.slept + self.handing + self.own + self.main + self.listed;
         let mut line = format!(
-            "the render thread's round took {:.1} ms, {:.1} of it at work: {:.1} asleep for {} jobs, {:.1} handing their lists over, {:.1} in phases of its own, {:.1} of that at work",
+            "the render thread's round took {:.1} ms, {:.1} of it at work: {:.1} asleep for {} jobs, {:.1} handing their lists over, {:.1} in {} phases of its own, {:.1} of that at work",
             ms(self.took()),
             ms(self.ran),
             ms(self.slept),
             self.jobs,
             ms(self.handing),
             ms(self.own),
+            self.phases,
             ms(self.own_ran)
         );
         if self.own > 0 {
@@ -517,6 +521,7 @@ const NO_ROUND: Round = Round {
     ran: 0,
     own: 0,
     own_ran: 0,
+    phases: 0,
     longest: [(0, 0); 3],
     noted: Mine::NEW.noted,
     end: 0,
