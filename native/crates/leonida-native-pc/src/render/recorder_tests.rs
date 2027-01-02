@@ -4346,7 +4346,8 @@ fn a_table_that_stands_is_not_filled_again() {
     put(program + 0x120, 1usize);
     d.set(at::PROGRAM, program);
     d.bind(1, 4, d.record(40));
-    let numbers = d.m.take(0xa90);
+    // (In 64 KiB that are wholly theirs, for the card is shown no less than that. Of a small block in the heap, the pages beside it may be nobody's.)
+    let numbers = d.m.take(2 << 16).next_multiple_of(1 << 16);
     d.constants(3, numbers as u64, 0xa90);
     d.set(Pipe::Compute.values().3, RESULTS);
     d.write(RESULTS, &[0]);
