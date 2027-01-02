@@ -246,13 +246,18 @@ impl Tex {
     #[inline]
     pub(super) fn touch(&self) {
         if self.used.again() {
-            stale::count(&self.memory(), false);
+            self.counts_again();
         }
     }
 
     /// A volume that one of the engine's objects has alone, with one level: whoever fills it fills all of it ([`super::again`]).
     pub(super) fn one_volume(&self) -> bool {
         self.title.volume() && self.title.mips == 1 && !self.shared.load(Relaxed)
+    }
+
+    /// It counts as much as it should when the card has not enough for everybody.
+    fn counts_again(&self) {
+        if stale::goes_last(self.bytes, self.flags) { stale::count_most(&self.memory()) } else { stale::count(&self.memory(), false) }
     }
 
     /// All that has memory of its own.
@@ -809,6 +814,9 @@ impl Textures {
         match self.make_twins(t) {
             Ok(twins) => {
                 *t.twins.there.write().unwrap_or_else(|e| e.into_inner()) = Some(twins);
+                if stale::goes_last(t.bytes, t.flags) {
+                    stale::count_most(&t.memory());
+                }
                 if let Some(tell) = self.twins_changed.get() {
                     tell(object);
                 }
@@ -1109,6 +1117,10 @@ impl Textures {
         if twinned && !twins_when_written() {
             let twins = self.make_twins(&tex)?;
             *tex.twins.there.write().unwrap_or_else(|e| e.into_inner()) = Some(twins);
+        }
+        // (Before anything is in it; as Windows ranks it by itself otherwise.)
+        if stale::goes_last(tex.bytes, tex.flags) {
+            stale::count_most(&tex.memory());
         }
         Ok(tex)
     }
