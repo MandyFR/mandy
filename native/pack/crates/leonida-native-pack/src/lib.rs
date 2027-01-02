@@ -474,7 +474,7 @@ const CHANGED: &[(u32, fn(u64) -> bool)] = &[
     // (And ours that says which pixels get a ray of the reflections: ours are put into every new pack as this version has them.)
     // (And on NVIDIA's cards the pixel programs that ask a quad for a texture's level: told from the program, [`read_at_the_quads_level_now`].)
     (7, |h| h == CONCRETE || h == LAMPS || FOG_TILES.contains(&h) || GATHERED.contains(&h) || emit::loads_moved(h)),
-    (8, |h| FOG_RAMPS.contains(&h) || h == SCREEN_TILES),
+    (8, |h| FOG_RAMPS.contains(&h) || h == SCREEN_TILES || emit::filters_reflections(h)),
 ];
 
 /// Whether what changed since number `since` is known: every number behind it is in [`CHANGED`], and it is none of a later version.

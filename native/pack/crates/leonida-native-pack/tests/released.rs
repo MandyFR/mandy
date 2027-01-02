@@ -40,7 +40,7 @@ use leonida_native_shader::{SWITCHES, emit};
 mod page_boundary_input;
 
 /// The tables whose numbers are those of a program's code. (A file that is one table goes by its name.)
-const BY_CODE: [&str; 6] = ["code.rs", "moved.rs", "lds_bytes.rs", "probes.rs", "rules.rs", "CABLES"];
+const BY_CODE: [&str; 7] = ["code.rs", "moved.rs", "lds_bytes.rs", "probes.rs", "rules.rs", "CABLES", "TAPS_TWICE"];
 /// Numbers in `emit` that are no program's: what a digest begins with and goes on by.
 const NO_PROGRAMS: [u64; 3] = [0xcbf2_9ce4_8422_2325, 0x0000_0100_0000_01b3, 0x517c_c1b7_2722_0a95];
 /// Programs whose entry is another than in a release and whose translation is the same, by the number of that release's packs: a table that got another

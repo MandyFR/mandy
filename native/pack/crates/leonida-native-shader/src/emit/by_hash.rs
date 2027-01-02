@@ -121,6 +121,30 @@ const CABLES: &[Code] = &[
     cable(2240, 0x3391_05b6_bb65_7ffe, 0x9C, &[0x7C28_0904]),
 ];
 
+/// The first filter of the opaque reflections, in its two builds, takes twice the rays.
+///
+/// A pixel's reflection is one ray for two by two pixels, and this filter makes of each what it finds at some places round it: two of them on the smoothest
+/// floor, more on rougher ones, up to what the title's setting says. How many is `2 + (most - 2) * share`; here the instruction that works it out gives
+/// twice that. They lie in the same circle as before, which another number says, so nothing gets wider or softer: there are more of them in it, and the noise
+/// of their mean is less by up to three tenths. That is what the grain on a wet road is made of while the picture moves: the frames before, which hide it on a
+/// picture that stands, do not fit then. Each place costs its reads; no ray more is traced.
+///
+/// `LEONIDA_NATIVE_SHADER_TAPS_TWICE=0` leaves the title's code.
+// (origin: NOTICE.md)
+const TAPS_TWICE: &[Code] = &[
+    // `v_fma_f32 v41, v41, v31, 2.0` and `v_fma_f32 v18, v23, v18, 2.0`, with `mul:2`. Whole numbers are made of both right behind.
+    Code { len: 5504, fnv: 0x5760_82ff_a6c8_171c, from: 0x6e8, to: 0x6f0, words: &[0xD54B_0029, 0x0BD2_3F29], every_host: true },
+    Code { len: 14336, fnv: 0x0af3_8db4_05c5_9ec3, from: 0x264c, to: 0x2654, words: &[0xD54B_0012, 0x0BD2_2517], every_host: true },
+];
+
+/// The programs of [`TAPS_TWICE`] by their containers.
+const TAPS_PROGRAMS: [u64; 2] = [0x6338_1c32_50b2_87fa, 0xff6f_df23_ce0b_9048];
+
+/// Whether program `h` filters the opaque reflections' rays first ([`TAPS_TWICE`]).
+pub fn filters_reflections(h: u64) -> bool {
+    TAPS_PROGRAMS.contains(&h)
+}
+
 const fn cable(len: usize, fnv: u64, from: usize, words: &'static [u32]) -> Code {
     Code { len, fnv, from, to: from + 4 * words.len(), words, every_host: true }
 }
@@ -142,14 +166,16 @@ pub fn draws_cables(h: u64) -> bool {
 
 const S_NOP: u32 = 0xBF80_0000;
 
-/// The rules of [`CODE`] (and [`CABLES`], [`PROBES`]) for a program's GFX10 code as stored, on this host, in the table's
+/// The rules of [`CODE`] (and [`CABLES`], [`TAPS_TWICE`], [`PROBES`]) for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
     let cables = if super::cables() { CABLES } else { &[] };
     let probes = if super::probe_loop() { PROBES } else { &[] };
+    let taps = if super::taps_twice() { TAPS_TWICE } else { &[] };
     CODE.iter()
         .chain(cables)
+        .chain(taps)
         .chain(probes)
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
@@ -1690,6 +1716,31 @@ mod tiled_shadow_tests {
     fn every_shadow_program_is_stripped_gone() {
         for h in SHADOWS {
             assert!(stripped_gone_of(h), "{h:#018x}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod taps_tests {
+    use super::{CODE, TAPS_TWICE};
+
+    fn text(words: &[u32]) -> String {
+        // (the decoder reads up to an s_endpgm)
+        let code: Vec<u8> = words.iter().chain(&[0xBF81_0000]).flat_map(|w| w.to_le_bytes()).collect();
+        crate::gfx10::decode(&code).unwrap()[0].text(true)
+    }
+
+    /// The same instruction as the title's but that it gives twice as much, and no other rule's place.
+    #[test]
+    fn the_first_filter_of_the_reflections_takes_twice_the_rays() {
+        for rule in TAPS_TWICE {
+            let [one, two] = rule.words[..] else { panic!("one instruction of two words") };
+            let title = text(&[one, two & !(3 << 27)]);
+            assert!(title.starts_with("v_fma_f32") && title.ends_with("2.0"), "{title}");
+            assert_eq!(text(rule.words), format!("{title} mul:2"));
+            assert!(rule.every_host && rule.to == rule.from + 8 && rule.to <= rule.len);
+            let beside = CODE.iter().filter(|r| (r.len, r.fnv) == (rule.len, rule.fnv));
+            assert!(beside.clone().count() > 0 && beside.clone().all(|r| r.to <= rule.from || r.from >= rule.to), "another rule's place");
         }
     }
 }

@@ -105,7 +105,7 @@ mod buffer_tests;
 #[cfg(test)]
 mod cards_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{ask_for_the_ray, code_key, draws_cables, fences_its_group, halves_meet, loads_moved, rules_for};
+pub use by_hash::{ask_for_the_ray, code_key, draws_cables, fences_its_group, filters_reflections, halves_meet, loads_moved, rules_for};
 pub mod sites;
 mod container;
 mod counted;
@@ -651,6 +651,13 @@ fn probe_loop() -> bool {
 fn cables() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_CABLES").ok().as_deref()))
+}
+
+/// `LEONIDA_NATIVE_SHADER_TAPS_TWICE` (on; `0` off, [`on_by_default`]): the first filter of the opaque reflections takes twice the rays
+/// (`by_hash::TAPS_TWICE`). In [`crate::SWITCHES`].
+fn taps_twice() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_TAPS_TWICE").ok().as_deref()))
 }
 
 /// `LEONIDA_NATIVE_SHADER_MESH_ROWS` (on; `0` off, [`on_by_default`]): on an NVIDIA card a mesh program, too, reads the constants of its tables at

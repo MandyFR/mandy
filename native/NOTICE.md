@@ -2078,3 +2078,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
   and for the loader EngineHook's queue of requests (SavageCore, `crates/enginehook-d3d12/src/storage/`) and EngineHook-Revamped's way back to the files (Volteone,
   `crates/enginehook-adapter/src/dstorage/tern.rs`), all GPL-3.0-or-later. Ours: the key by the game's archives and the mods' files, one switch for all of it, and how it goes through this
   program's own copies of textures.
+
+`crates/leonida-native-shader/src/emit/by_hash.rs` (`TAPS_TWICE`)
+
+- From yotikz (`2759c07`, Kosko4578, GPL-3.0-or-later): the first filter of the opaque reflections takes twice the rays, by the output modifier of the one
+  instruction that counts them, in both its builds.
