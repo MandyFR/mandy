@@ -1507,7 +1507,9 @@ threads), `files.rs`, `files_card.rs` (what goes ahead, buffers given back, work
 - From later versions of recompdev/tequila (GPL-3.0-or-later): `10efcf59eb60cca7`, `764ca63daec9c616`, `87bf9e3f2bf2f052` and `shadow_cull.hlsli` (`ac303652`);
   `3811b0734e389cd6`, `3d002bca51069e01`, `f753697c1c03772b` and `bright_blur.hlsli` (`04ff0b4f`); `7ddd1b511732d145`, `11eeb27c2d15980d`, `d3e5b737ea7cc150` and
   `cluster_lights.hlsli` (`0ffc7737`); `51e19585b4753814`, `291822a279c07067` (`c2c7fc66`); `34d88edf583f3778` (`fa45b384`); `8cb27ccf2d50c606` (`d01013de`);
-  `be6ce5d849d51127` (`39028e69`), whose order of sums and products was put back to the title's here, and `922e1d0ee1e19a85` after it; `tiled_lighting.hlsli`,
+  `be6ce5d849d51127` (`39028e69`), whose order of sums and products was put back to the title's here, and `922e1d0ee1e19a85` after it; `people_layers.hlsli` and its five programs
+  (`9e318b27`, its `ped_layers.hlsli`), whose reads behind a branch were given their slopes here; `vehicle_paint.hlsli` and its two programs
+  (`2f2b1ff5`), with the same done to them; `c94c4c7b5775cc2b` (`77484eba`), put back to the title's order of sums here, and lit as the title's where nothing goes through; `tiled_lighting.hlsli`,
   `1cd9bc634417a981` and `a9a0b814cd938ec0` (`8307ddfb`), and `48e74d16cbfa45e3` and `1702071f810bed34` after them, whose panes of light with a front and an upward side that are not square to each other were made the title's;
   the later forms of `84cab312955c0693` and `93cbd0fbe56c13e3` (`98e82491`);
   `17e736204a05a105` (`9b730e56`, `36f9d011`), in which lanes without work of their own take on others', after EngineHook's
@@ -1519,7 +1521,7 @@ threads), `files.rs`, `files_card.rs` (what goes ahead, buffers given back, work
 - So are (`9c9d6fdf`) `rigid.hlsli`, `rigid_depth_one.hlsli`, `rigid_depth_many.hlsli` and the fifteen programs that include one of the two.
 - So are `55157e536826fe12`, `93b71ecaee341239` and `910b4be059bfb28f` (`44d64963`), for which `foliage_shadows.hlsli` takes a lamp too; `fd08d25a8c755b78` (`341218a1`); `3e6992c064c72c10`
   and, for NVIDIA's cards, `792314eae4f7da77` (`5690cba8`), written again with four vertices to a thread in `rigid_layers.hlsli`; `903776ba469c8bac` (`ba524e3b`), written again over
-  `foliage_mesh.hlsli`. Each says one count for a whole group here, and makes numbers of bytes as the pack does.
+  `foliage_mesh.hlsli`; `ca2eb17ebc82d5bf` (`258b9962`), laid out anew. Each says one count for a whole group here, and makes numbers of bytes as the pack does.
 
 Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 
@@ -1865,6 +1867,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `../apps/leonida/src/title_fixes/script_repairs.rs` and its folder (the repairs of the title's scripts, for both engines)
 
 - From [EngineHook](https://git.gtahub.st/system/EngineHook-archive) 3.2.0 (GPL-3.0-or-later), by the EngineHook authors: the places and the repairs.
+- From EngineHook 3.5.1 (`d6218c2`, GPL-3.0-or-later), by the EngineHook authors: 28 more places where a script counts updates, and their nine numbers.
 
 `crates/leonida-native-pc/src/render/busy.rs` (the busiest threads in the log)
 
@@ -2002,6 +2005,10 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After Suspect 3.3.0 (`12b1eae`, DKSus17, GPL-3.0-or-later), its patch 221: threads that pipelines are made on have a stack of 64 MiB.
 
+`crates/leonida-native-pc/src/render/limit.rs` (`fits`, `fits_asleep`, `sixteenth`)
+
+- After Suspect 3.3.0 (`12b1eae`, DKSus17, GPL-3.0-or-later), its patch 204: old pictures leave a full card on a PC with 16 GB too, and take no room from others there.
+
 `crates/leonida-native-pc/src/render/recorder.rs` (`nothing`, `only_addresses`)
 
 - After Suspect 3.2.1 (`1076cd5`, DKSus17, GPL-3.0), which has it from Xiaohu Native 4.1.2 (larpxiaohu, GPL-3.0-or-later): what nobody bound is addresses without memory. Here on Intel's cards alone.
@@ -2097,6 +2104,32 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 - After Darner (`9e91b443`, GPL-3.0-or-later), which keeps 8,192 pipelines on a PC with 16 GB if 12 of them are free as it starts, and measured what it saves of waits. That it
   goes by what is free from one second to the next is as in Suspect 3.3.0 (DKSus17, GPL-3.0-or-later). The code is ours.
 
+`crates/leonida-native-pc/src/engine/ray_gather/`, `engine/ray_rows.rs`, `render/recorder.rs` (`tables_ahead`), `render/written.rs` (`LIGHTS`),
+`../crates/leonida-sooner/src/filter.rs` and `../apps/leonida/src/in_place.rs` (`PLAIN_LAMPS`) (the last two: both engines)
+
+- From recompdev/tequila (GPL-3.0-or-later): `7f03634a` (`engine/rt_gather`), `13c014dc` (`render/rays/bvh_mem_eh.rs`, its `write_rows`), `7e6f26e9` (`render/recorder.rs`),
+  `10a343f5` (`engine/tick_4dcd.rs`, its filter) and `23f19537` (`engine/masked_stores.rs`, its second loop). The walk, the rows and how long the list of lights is come from
+  EngineHook 3.2.0 (`95b4ef9`, `dfd0ad8`, GPL-3.0-or-later). Where the second thread is used, and the list of lights among the buffers written in part, are ours.
+
+`crates/leonida-native-pc/src/engine/shorter/` and `engine/early_lists.rs`
+
+- From recompdev/tequila (GPL-3.0-or-later): `0e589b03` (`engine/tick_4da0.rs`), `273698aa` (`engine/tick_world.rs`), `aa3649cf` (`engine/tick_2628.rs`) and its
+  `engine/hand_over.rs` (`6c821b9a`), which comes from MochaMishu's LarpSandwich Native (GPL-3.0-or-later). The code put into the engine's is theirs; what it is compared with before, the switches and the
+  tests on the player's own program are after ours.
+
+`crates/leonida-native-pc/src/render/before_input.rs`, its tests in `render/pace.rs`, and `limited_elsewhere` and `held_already` in `render/reflex.rs`
+
+- From recompdev/tequila (`59c9a124`, by thefrizzynero, GPL-3.0-or-later): how ticks are moved by what pictures wait for their turn, and the simulated engine of the tests. It
+  names EngineHook (`SavageCore/EngineHook`, `d20f72b`) for holding a limit at a frame's start, and EngineHook-Revamped (`Volteone/EngineHook-Revamped`, `8246067`) for not
+  waiting where the card or the processor is the limit (both GPL-3.0-or-later). That it rests while the driver keeps the limit, and the clock it listens to, are ours.
+
+`crates/leonida-native-pc/src/render/tick.rs` (`has_room_to_note`), `engine/threads.rs` (`by_cores`), `system/cores.rs` (`frames`, `prefers`), `system/threads.rs` (`is_for`) and
+`engine/order.rs` (`past`)
+
+- Eight fast cores of a thread each have room for the lighting's notes, and nobody stands in a job that waits while another can begin: the rules are Coroq's (`d4864e95`; its
+  `subrender/phases/schedule.rs`, `COROQ_PHASE_FILL`, GPL-3.0-or-later). Two recording threads fewer than cores, and threads on the cores their work is for: the ideas are
+  CNF's, from what 2.0 says of its settings. No code of either is in there.
+
 `crates/leonida-native-pc/src/engine/object_room.rs` (`TASKS_POOL`), `../apps/leonida/src/crowd_room.rs` (models of 192 bytes) (both engines)
 
 - From clancy-larp v3.1.17 (`d89b16bb`, ka1qux, GPL-3.0-or-later), its `engine/object_room.rs`: the pool and the count in the log. The larger number it gives the pool
@@ -2121,6 +2154,31 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 - From [EngineHook](https://git.gtahub.st/SavageCore/EngineHook) 3.5.1 (GPL-3.0-or-later), by the EngineHook authors, two facts: the engine asks for 1 x 140,559 x 1 groups at the end of
   the airport's heist, and an RTX 5070 runs none of a direct dispatch from 65,536 in y on. No code taken. Theirs exchanges x and y; which program it is, the fold into z and the number put
   together again are ours.
+
+`crates/leonida-native-pc/src/engine/fade_in.rs`, `engine/shared_pages.rs`
+
+- After recompdev/tequila (`6c821b9a`, recompdev, GPL-3.0-or-later), which has both from LarpSandwich Native by MochaMishu (GPL-3.0-or-later): what is streamed in close by
+  fades in, and which of the engine's pictures lie in the same memory is looked up in a table of bits. The places, the numbers and the way into the comparison are theirs.
+
+`crates/leonida-native-pc/src/system/streams.rs`
+
+- After vodka-continued (`8ae467a1`, Sinkleberg, GPL-3.0-or-later): a stream that has reads not handed in yet is not through, whoever asks. The test follows theirs.
+
+`crates/leonida-native-pc/src/render/space.rs`, `with_what_it_touches`
+
+- After hustler-amd (`eb4c78d`, grumpyOrange, GPL-3.0-or-later): what lies over the end of 64 KiB stays in one block with all it was shown with. The cause and the test are theirs.
+`../crates/leonida-loader/src/title_faults.rs` (`still`) (both engines)
+
+- From recompdev's Tequila (`39c5a145`, napfkuchen1, GPL-3.0-or-later), its `engine/wheelguard.rs`: that the last look for the ground under a wheel is the one nobody tests, and that
+  the wheel then goes on as on ground that does not move. Theirs changes the title's code at that one caller; that the title's own question answers it for all who ask, and for a
+  thread that has the lock already, is ours.
+
+- From recompdev's Tequila (`eb283cfa`, GPL-3.0-or-later), its `engine/job_room.rs`, which adapts Darner (`284e2daf`, trustno1-coder, GPL-3.0-or-later): the engine's pool of jobs
+  was seen full at 448 places while much was loaded, and both it and the pool of what is waited for can have four times as many. Ours: the two are lines of the list of pools in
+  `crowd_room.rs` (both engines), with their part of the heap and of the log's line.
+- From [EngineHook](https://git.gtahub.st/SavageCore/EngineHook) 3.5.1 (`d6218c2`, GPL-3.0-or-later), by the EngineHook authors, its `fix_part_list`, `fix_reset_order` and `fix_node_lock`: what
+  goes wrong in the three places, and the bytes that put it right. Ours, `half_done.rs` and `node_step.rs` (both engines): that all places of one are changed or none, and the tests, two of
+  which run the title's own function from the player's copy both ways.
 
 `../crates/leonida-gpu/src/pipeline/unanswered.rs`, `../apps/leonida/src/warm.rs` and `first_start.rs`
 

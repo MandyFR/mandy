@@ -350,7 +350,7 @@ and whoever is within 25 m of somebody who plays comes before all others. What g
 game, cars, people, boats and aircraft, however far; only while that game labours at it (1 ms a picture) or more than one
 packet in 25 does not come at a guest's, what is farther than 150 m is said less often, ten times a second at the least, and as
 often as ever three seconds after. That words take long, or longer than before, changes nothing. What stands is said when it comes to
-stand, twice again, and then now and then. The host's game is read a little at each picture (`leonida_eye.rs`),
+stand, six times again, and then now and then. The host's game is read a little at each picture (`leonida_eye.rs`),
 and all the rest is done on a thread of ours (`leonida_teller.rs`), which goes on when that game hangs or is held: after a
 quarter of a second everything stands where it was, the list goes on for ten seconds, and nobody goes or leaps. It lets the title's have the session's lock first; should
 it fail, the title's does its work from then on. To the guests who are reached through a relay alone it says no more than 600

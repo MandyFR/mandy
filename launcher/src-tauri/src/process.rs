@@ -234,8 +234,17 @@ pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
+/// A single-quoted PowerShell text. U+2018 to U+201B end it as the apostrophe does: each is doubled like it.
 fn ps_single_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
+    let mut quoted = String::from('\'');
+    for c in text.chars() {
+        if matches!(c, '\'' | '\u{2018}'..='\u{201B}') {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    quoted.push('\'');
+    quoted
 }
 
 /// leonida.exe's command for NVIDIA's shader heap (Mandy's `nv-profile`): `--check` answers 0 when the heap is
@@ -531,6 +540,8 @@ fn unknown_prepare_line(lower: &str) -> bool {
 
 /// In a session the game reads its own memory with nothing asked of Windows before, which held a picture back every ten
 /// seconds or so (docs/online.md). leonida.exe waits to be asked for it, so PLAY asks; "0" is the game's old way.
+/// Both engines then load nothing from the mods folders.
+const NO_MODS: &str = "LEONIDA_NO_MODS";
 const ONLINE_READS: &str = "LEONIDA_ONLINE_READS";
 
 /// What PLAY says for [`ONLINE_READS`]: the player's own word when they set the variable in Windows (`set`), else on.
@@ -668,6 +679,9 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
         // The player's "off" is said to the game: it finds an unlocker in `mfg\` by itself and would turn it on
         // for an RTX 20/30 otherwise.
         child.env("LEONIDA_MFG_UNLOCKER", "0");
+    }
+    if launch.without_mods {
+        child.env(NO_MODS, "1");
     }
     if let Some(size) = launch_resolution(config, &data, writes) {
         let resolution = SETTINGS.iter().find(|def| def.key == "resolution").unwrap();
@@ -1467,6 +1481,9 @@ fn read_lines(stream: impl Read, source: &'static str, output: mpsc::Sender<Line
                     .trim_end_matches(['\n', '\r'])
                     .to_owned();
                 if output.send(Line { source, text }).is_err() {
+                    // The run is over, but a game restarted from inside it writes into the same pipes: closed, its next
+                    // `println!` would end it. Read to the end, nothing kept.
+                    let _ = std::io::copy(&mut reader, &mut std::io::sink());
                     break;
                 }
             }
@@ -2074,6 +2091,10 @@ impl Runner {
         };
         *active = Active { kind: Some(kind), ..Active::default() };
         drop(active);
+        // What the Recovery section goes by once the game ends; nothing for a game without mods.
+        let without_mods = first.get_envs().any(|(name, value)| name == NO_MODS && value.is_some_and(|value| value == "1"));
+        let mods_dir = (kind == Kind::Play && !without_mods).then(|| crate::mods::mods_dir(&root));
+        let mods_on = mods_dir.as_deref().map(crate::mods::recovery::on_now).unwrap_or_default();
         let unlocker = config::data_dir(&config.paths.data_dir).is_ok_and(|data| unlocker_on(&first, &settings::load_menu(&data)));
         let runner = self.clone();
         let base_dir = base.to_owned();
@@ -2145,6 +2166,11 @@ impl Runner {
                 &config.paths.data_dir,
             );
             output.status.played_secs = output.taken.played_secs(Instant::now());
+            // (A PC that cannot run the game at all says nothing of its mods.)
+            let of_the_pc = matches!(output.status.reason, Some(CrashReason::UnsupportedGpu | CrashReason::OldProcessor));
+            if let Some(dir) = mods_dir.filter(|_| !active.cancelled && !of_the_pc) {
+                crate::mods::recovery::ended(&base_dir, &dir, &mods_on, output.status.failed, output.status.played_secs);
+            }
             if let Some(name) = &at_fault {
                 // The general advice (the pagefile, frame generation) is not for a mod's crash.
                 message = at_fault_note(name);
@@ -2941,6 +2967,14 @@ fn open_launcher_log(logs: &Path) -> std::io::Result<File> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_quote_powershell_reads_as_one_is_doubled() {
+        assert_eq!(
+            ps_single_quote("a'\u{2018}\u{2019}\u{201A}\u{201B}b"),
+            "'a''\u{2018}\u{2018}\u{2019}\u{2019}\u{201A}\u{201A}\u{201B}\u{201B}b'"
+        );
+    }
+
     /// DittoSR is where the game looks for it: the folder typed in the advanced options, else the PC's variable, else
     /// `dittosr\` beside leonida.exe; an empty name counts as none.
     #[test]
@@ -4039,6 +4073,16 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         }
     }
 
+    /// A game restarted from inside the game inherits the pipes: they are read on once the run no longer listens.
+    #[test]
+    fn output_nobody_takes_any_more_is_still_read_to_its_end() {
+        let (send, receive) = mpsc::channel();
+        drop(receive);
+        let mut pipe = std::io::Cursor::new(b"a line of the game\n".repeat(10_000));
+        read_lines(&mut pipe, "stdout", send);
+        assert_eq!(pipe.position(), pipe.get_ref().len() as u64);
+    }
+
     /// The lines of a first start whose precompile made part of its list, then ended on `note`.
     fn cut_short(note: &str) -> [&str; 5] {
         cut_short_after(PRECOMPILE_NOTES[0], note)
@@ -4962,6 +5006,21 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         assert_eq!(bias(&config), None);
         config.launch.advanced = "LEONIDA_MIP_BIAS=-0.5".into();
         assert_eq!(bias(&config).as_deref(), Some("-0.5"));
+    }
+
+    /// "Play without mods" is said to the game, by PLAY alone, and only while it is on.
+    #[test]
+    fn play_says_when_the_player_wants_no_mods() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut config, root) = play_config(temp.path());
+        let said = |config: &Config| {
+            let child = prepare_command(config, &root, Kind::Play).unwrap();
+            let said = child.get_envs().find(|(key, _)| *key == NO_MODS);
+            said.and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+        };
+        assert_eq!(said(&config), None);
+        config.launch.without_mods = true;
+        assert_eq!(said(&config).as_deref(), Some("1"));
     }
 
     /// At their default the game is told nothing of its recording threads, and takes what the processor has room for.

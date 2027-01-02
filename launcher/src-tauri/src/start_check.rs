@@ -29,6 +29,8 @@ pub struct StartCheck {
     archives: usize,
     /// So many are missing that there is no game to start (`diagnostics::not_the_game`): this is no question.
     not_the_game: bool,
+    /// The archive whose copy did not finish, and its sizes (`diagnostics::cut_short`).
+    short: Option<String>,
     /// The drive that has not the room for the preparation this start begins with.
     room: Option<Room>,
     /// What Windows lacks to give the game its memory.
@@ -48,14 +50,15 @@ pub struct Room {
 
 /// `state` says whether the start prepares the shaders first.
 pub fn check(config: &Config, state: PrepareState) -> StartCheck {
-    // Its other files are the console's own, and one of another size is another packaging's: those are only noted in the
-    // log (`diagnostics::play_gate`).
+    // Its other files are the console's own, and one of a slightly other size is another packaging's: those are only
+    // noted in the log (`diagnostics::play_gate`). One that lacks much is asked about.
     let (_, problems) = diagnostics::size_summary(&config.paths.game_dir, &config.launch.advanced);
     StartCheck {
         missing_count: diagnostics::missing_archives(&problems).count(),
         missing: diagnostics::missing_archives(&problems).take(NAMED).map(str::to_owned).collect(),
         archives: diagnostics::archives(),
         not_the_game: diagnostics::not_the_game(&problems),
+        short: diagnostics::cut_short(&config.paths.game_dir, &config.launch.advanced),
         room: if native_engine::chosen(config) {
             short_of_room(&native_engine::needs(config), native_engine::SPARE, selfinstall::free_bytes, size)
         } else {
@@ -156,8 +159,8 @@ mod tests {
         let mut config = Config::default();
         config.paths.game_dir = game_dir.to_owned();
         config.launch.advanced = advanced.to_owned();
-        // (The memory of the PC the tests run on is not theirs to say.)
-        StartCheck { memory: None, ..check(&config, PrepareState::Prepared) }
+        // (The memory of the PC the tests run on is not theirs to say; `whole_game`'s archives are all cut short.)
+        StartCheck { memory: None, short: None, ..check(&config, PrepareState::Prepared) }
     }
 
     /// A check that finds nothing to say.
@@ -225,6 +228,18 @@ mod tests {
         fs::write(dir.path().join("two"), [0; 12]).unwrap();
         assert_eq!(size(dir.path()), 42);
         assert_eq!(size(&dir.path().join("none")), 0);
+    }
+
+    /// Said before the preparation, not after the crash.
+    #[test]
+    fn an_archive_whose_copy_did_not_finish_is_told_before_the_start() {
+        let game = whole_game();
+        let mut config = Config::default();
+        config.paths.game_dir = game.path().to_owned();
+        let told = check(&config, PrepareState::NotPrepared).short.unwrap();
+        assert!(told.contains(".rpf (0.0 / "), "{told}");
+        config.launch.advanced = "LEONIDA_SKIP_FILE_CHECK=1".into();
+        assert_eq!(check(&config, PrepareState::NotPrepared).short, None);
     }
 
     /// The archives that are not there are asked about; another size, and what only the console reads, are not.

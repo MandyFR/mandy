@@ -1,4 +1,4 @@
-import type { ModKind, ModProgress, ModStatus, ModTexts, ModWaits, OwnKeyUse } from '../backend/types'
+import type { ModChangeKind, ModKind, ModProgress, ModStatus, ModTexts, ModWaits, OwnKeyUse } from '../backend/types'
 import type { Lang, MessageId } from '../i18n/index.svelte'
 
 /** The kinds in the order of the page. */
@@ -28,6 +28,36 @@ export const KIND_LABEL: Record<ModKind, MessageId> = {
 /** The kinds that have a mod, in the page's order: the filters it offers. */
 export function kindsOf(mods: readonly ModStatus[]): ModKind[] {
   return KIND_ORDER.filter((kind) => mods.some((mod) => mod.kind === kind))
+}
+
+/** The sections of the page, in its order. */
+export const SECTIONS = ['installed', 'browse', 'updates', 'profiles', 'recovery', 'order'] as const
+export type ModSection = (typeof SECTIONS)[number]
+
+/** What the last change was, in a sentence with the mod's name. */
+// Written out in full so that `pnpm i18n` sees every id.
+export const CHANGE_TEXT: Record<ModChangeKind, MessageId> = {
+  install: 'mods.undo.install',
+  update: 'mods.undo.update',
+  remove: 'mods.undo.remove',
+  on: 'mods.undo.on',
+  off: 'mods.undo.off',
+  import: 'mods.undo.import',
+  adopt: 'mods.undo.adopt',
+  back: 'mods.undo.back',
+  settings: 'mods.undo.settings',
+  good: 'mods.undo.good',
+}
+
+/** Without capitals and accents, as the search compares. */
+const plain = (text: string): string => text.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
+
+/** Whether every word of `query` is in one of `texts` (a mod's names and its files). */
+export function found(query: string, texts: readonly string[]): boolean {
+  const all = plain(texts.join('\n'))
+  return plain(query)
+    .split(/\s+/)
+    .every((word) => all.includes(word))
 }
 
 /** What a player looks for: what they have, what the maintainers tried, what they did not, what cannot be had yet. */

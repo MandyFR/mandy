@@ -586,6 +586,11 @@ mod load_folders_tests {
     /// for the file names in `failing`: the paths it was asked to load, in
     /// order, and the events.
     fn run(folders: Vec<Vec<PathBuf>>, failing: &[&str]) -> (Vec<PathBuf>, Vec<ModEvent>) {
+        run_in(folders.into_iter().map(|files| (files, Vec::new())).collect(), failing)
+    }
+
+    /// [`run`], with the player's list for each folder.
+    fn run_in(folders: Vec<(Vec<PathBuf>, Vec<String>)>, failing: &[&str]) -> (Vec<PathBuf>, Vec<ModEvent>) {
         let mut asked = Vec::new();
         let mut events = Vec::new();
         load_folders(
@@ -627,6 +632,37 @@ mod load_folders_tests {
                 left(r"C:\Leonida\mods\ViceMenu.asi", r"C:\Leonida\mods\ViceHook.dll"),
             ]
         );
+    }
+
+    #[test]
+    fn the_players_list_decides_within_a_folder_and_what_it_leaves_out_comes_after() {
+        let files = || folder("mods", &["a.dll", "b.asi", "C.dll", "d.dll", "dxgi.dll"]);
+        let list = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>();
+        let names = |order: Vec<String>| {
+            let (asked, _) = run_in(vec![(files(), order)], &[]);
+            asked.iter().map(|path| path.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(Vec::new()), ["C.dll", "a.dll", "b.asi", "d.dll", "dxgi.dll"], "by name, as ever");
+        assert_eq!(names(list(&["d.dll", "gone.dll", "c.dll"])), ["dxgi.dll", "d.dll", "C.dll", "a.dll", "b.asi"]);
+        // What a host loads still waits for it, wherever the list has it.
+        let hosted = folder("mods", &["ViceHook.dll", "a.asi", "b.dll"]);
+        let (asked, events) = run_in(vec![(hosted, list(&["a.asi", "b.dll", "vicehook.dll"]))], &[]);
+        assert_eq!(asked, folder("mods", &["b.dll", "ViceHook.dll"]));
+        assert!(matches!(events.last(), Some(ModEvent::LeftToHost { .. })));
+    }
+
+    #[test]
+    fn a_list_is_read_as_a_player_writes_it() {
+        let dir = std::env::temp_dir().join(format!("leonida-mods-order-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(order_of(&dir).is_empty());
+        std::fs::write(dir.join("mods-order.txt"), "\u{feff}# mine\r\n\r\n  B.DLL \r\na.asi").unwrap();
+        let read = order_of(&dir);
+        std::fs::write(dir.join("mods-order.txt"), "a.dll\n".repeat(20_000)).unwrap();
+        let long = order_of(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(read, ["b.dll", "a.asi"]);
+        assert!(long.is_empty());
     }
 
     #[test]

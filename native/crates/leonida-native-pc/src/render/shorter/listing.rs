@@ -4,7 +4,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 /// A file for a moment.
-fn scratch(end: &str) -> std::path::PathBuf {
+pub(super) fn scratch(end: &str) -> std::path::PathBuf {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     std::env::temp_dir().join(format!("leonida-listing-{}-{}.{end}", std::process::id(), NEXT.fetch_add(1, Relaxed)))
 }
@@ -68,6 +68,59 @@ impl Listing {
         const WHOLE: [&str; 6] = [" @dx.op.sample.", " @dx.op.sampleBias.", " @dx.op.sampleCmp.", " @dx.op.sampleCmpBias.", " @dx.op.calculateLOD.", " @dx.op.writeSamplerFeedback"];
         let asks = |line: &str| WHOLE.iter().any(|call| line.contains(call)) || is_a_change(line) || program.is_given_a_change(line, &behind);
         behind.iter().map(|&b| program.lines[b].iter().filter(|line| asks(line)).count()).sum()
+    }
+
+    /// How many powers keep an exponent of nought away from their logarithm, which may be endless (`exp2(x == 0 ? 0 : x * log2(y))`), and how many of them by a
+    /// `fast` question of numbers: a driver may leave that out. One of whole numbers, of the exponent's bits, it may not.
+    pub(super) fn guarded_powers(&self) -> [usize; 2] {
+        let program = Blocks::of(&self.0);
+        let made = |value: &str| program.made.get(value).and_then(|line| line.split_once(" = ")).map_or("", |(_, what)| what);
+        let of_a_logarithm = |product: &str| made(product).starts_with("fmul ") && values(made(product)).any(|value| made(value).contains(" @dx.op.unary.f32(i32 23, "));
+        let asks = program.made.values().filter(|line| line.contains(" @dx.op.unary.f32(i32 21, ")).filter_map(|line| {
+            let exponent = made(values(line).nth(1)?);
+            let (asks, product) = exponent.strip_prefix("select i1 ")?.split_once(", float 0.000000e+00, float ")?;
+            of_a_logarithm(product).then(|| made(asks))
+        });
+        asks.fold([0, 0], |[all, free], asks| [all + 1, free + usize::from(asks.starts_with("fcmp fast "))])
+    }
+
+    /// How many guards `x == 0 ? 0 : x * r` stand in front of what the program writes with nothing behind them that makes a number of what is none, and how many of
+    /// those are free: a driver may take a `fast` question or product for one that never meets a no-number, and leave the guard out. Followed from each value that is
+    /// written back through guards, products and powers; a clamp, a least or a greatest ends the way, for a no-number ends there too.
+    /// It ends at sums and where branches join as well, though a no-number goes through: what lies behind is not seen.
+    pub(super) fn guards_of_outputs(&self) -> [usize; 2] {
+        let program = Blocks::of(&self.0);
+        let made = |value: &str| program.made.get(value).and_then(|line| line.split_once(" = ")).map_or("", |(_, what)| what);
+        let (mut met, mut free, mut seen) = (0, 0, HashSet::new());
+        let mut follows: Vec<&str> = program.lines.iter().flatten().filter(|line| line.contains(" @dx.op.storeOutput.f32(")).flat_map(|line| values(line)).collect();
+        while let Some(value) = follows.pop() {
+            if !seen.insert(value) {
+                continue;
+            }
+            let what = made(value);
+            let of_it: Vec<&str> = values(what).collect();
+            let is_product = |what: &str| what.starts_with("fmul ") && values(what).count() == 2;
+            match of_it[..] {
+                [asks, product] if what.starts_with("select i1 ") && what.contains(", float 0.000000e+00, float %") => {
+                    let (asks, product) = (made(asks), made(product));
+                    let asked = values(asks).next().filter(|_| asks.starts_with("fcmp ") && asks.contains("oeq float ") && asks.ends_with(", 0.000000e+00"));
+                    if is_product(product) && asked.is_some_and(|asked| values(product).any(|value| value == asked)) {
+                        met += 1;
+                        free += usize::from([asks, product].iter().any(|what| what.contains(" fast ")));
+                        follows.extend(values(product));
+                    }
+                }
+                _ if is_product(what) || what.contains(" @dx.op.unary.f32(i32 21, ") => follows.extend(of_it),
+                _ => {}
+            }
+        }
+        [met, free]
+    }
+
+    /// How many `mad`s the program has, and how many of them are marked, which NVIDIA's cards then take in two steps.
+    pub(super) fn mads(&self) -> [usize; 2] {
+        let all = || self.0.lines().filter(|line| line.contains(" @dx.op.tertiary.f32(i32 46,"));
+        [all().count(), all().filter(|line| line.contains("!dx.precise")).count()]
     }
 }
 
@@ -254,4 +307,9 @@ fn it_tells_what_stands_behind_a_branch() {
     assert_eq!(listing("uint z = c[4].y; o = asfloat(c[z + 2].x + c[4].z);").rows(), [2, 1]);
     let known = ["o = uv.x;", "o = asfloat(c[2].x);", "uint z = c[4].y; o = asfloat(c[z + 2].x + c[z + 3].y);", "uint z = c[4].y; o = asfloat(c[z + 2].x + c[4].z);"];
     assert_eq!(known.map(|body| listing(body).known_rows()), [0, 1, 0, 1]);
+    // Powers whose exponent may be nought: asked as a number, strictly so, and by its bits. And one that nobody keeps from anything.
+    let asked = |how: &str| listing(&format!("float x = asfloat(c[1].x); o = exp2(select({how}, 0.0, x * log2(uv.y)));")).guarded_powers();
+    assert_eq!([asked("x == 0.0"), asked("(asuint(x) & 0x7f800000u) == 0u")], [[1, 1], [1, 0]]);
+    assert_eq!(listing("float x = asfloat(c[1].x); precise float y = exp2(select(x == 0.0, 0.0, x * log2(uv.y))); o = y;").guarded_powers(), [1, 0]);
+    assert_eq!(listing("o = exp2(asfloat(c[1].x) * log2(uv.y));").guarded_powers(), [0, 0]);
 }

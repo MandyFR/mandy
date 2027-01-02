@@ -53,6 +53,8 @@ struct Opt {
     env: Option<f64>,
     /// The engine's own value, as its first settings have it.
     own: Option<f64>,
+    /// What went into the engine's first settings for it (`Some(None)`: nothing did).
+    first: Option<Option<f64>>,
 }
 
 /// Whether the engine makes work for its compute queue. That queue is off with the recording threads we add (`engine/threads.rs`: its contexts are theirs).
@@ -75,6 +77,17 @@ impl Opt {
             return Some(0.0);
         }
         self.value().filter(|&v| !(upscaled && self.def.key == TAA && v == 0.0))
+    }
+
+    /// The value the engine has in this run, where `chosen` is what it would have by what is chosen now. What only counts from the next start on stays as
+    /// this one began: the engine gets all of its settings again with every change of one, and would take it in the middle of the game.
+    fn in_this_run(&self, chosen: Option<f64>) -> Option<f64> {
+        self.first.filter(|_| self.waits()).unwrap_or(chosen)
+    }
+
+    /// Whether a choice waits for the next start.
+    fn waits(&self) -> bool {
+        matches!(self.def.when, When::Start(_))
     }
 
     /// A value as the file would have it.
@@ -221,7 +234,7 @@ fn environment(of: &Setting) -> Option<f64> {
 
 /// The options as `file` has them. Of a key that stands there twice the last value counts that is one.
 fn options(path: &Path, file: &file::File) -> Vec<Opt> {
-    let mut opts: Vec<_> = SETTINGS.iter().map(|def| Opt { def, pick: None, env: environment(def), own: None }).collect();
+    let mut opts: Vec<_> = SETTINGS.iter().map(|def| Opt { def, pick: None, env: environment(def), own: None, first: None }).collect();
     for line in file.strays() {
         tracing::warn!("settings: {} line {line}: no `key = value`", path.display());
     }
@@ -382,21 +395,45 @@ fn loss(path: &Path) -> PathBuf {
     path.with_file_name("lost-with.txt")
 }
 
+/// Whether an option is on, or raised, with this value of the player's.
+fn is_raised(value: Option<f64>) -> bool {
+    value.is_some_and(|v| v != 0.0)
+}
+
+/// Of the first of `rows` with an option that is on or raised in this run, those that are. What the player has chosen since for the next start has not run
+/// yet, and what they have chosen away for it ran all the same.
+fn raised_in_this_run(opts: &[Opt], rows: &[&str]) -> Vec<&'static str> {
+    let raised = |key: &str| opts.iter().find(|o| o.def.key == key && is_raised(o.in_this_run(o.value()))).map(|o| o.def.key);
+    rows.iter().map(|row| row.split_whitespace().filter_map(raised).collect::<Vec<_>>()).find(|row| !row.is_empty()).unwrap_or_default()
+}
+
 /// The card's device is gone, and an option that is on or raised may be why: the next start turns it off, or has it at its default where it has no
 /// "off". Each of `rows` names some that go together, and only those of the first row with one that is on or raised count. (The program ends now.)
 pub(crate) fn off_after_loss(rows: &[&str]) {
     // (Whoever has the settings now may never give them back.)
-    let Some(path) = STATE.try_lock().ok().and_then(|s| s.as_ref().map(|s| loss(&s.path))) else { return };
-    match std::fs::write(&path, rows.join("\n")) {
-        Ok(()) => tracing::warn!("settings: the card was lost at something that only {} can bring: the next start is without what is on or raised of it", rows.join(", or ")),
-        Err(e) => tracing::warn!("settings: the card was lost at something that only {} can bring, which the next start does not know: {e}", rows.join(", or ")),
+    if let Ok(guard) = STATE.try_lock()
+        && let Some(s) = guard.as_ref()
+    {
+        off_after_loss_of(s, rows);
     }
 }
 
-/// Whether there is an option of this name.
+fn off_after_loss_of(s: &State, rows: &[&str]) {
+    let (any, raised) = (rows.join(", or "), raised_in_this_run(&s.opts, rows).join(" "));
+    if raised.is_empty() {
+        tracing::warn!("settings: the card was lost at something that only {any} can bring, and none of it was on or raised by the player");
+        return;
+    }
+    match std::fs::write(loss(&s.path), &raised) {
+        Ok(()) => tracing::warn!("settings: the card was lost at something that only {any} can bring: the next start is without {raised}"),
+        Err(e) => tracing::warn!("settings: the card was lost at something that only {any} can bring, here {raised}, which the next start does not know: {e}"),
+    }
+}
+
+/// Whether there is an option of this name that can be blamed: of another one that waits for the next start nobody knows what it was in this run.
 #[cfg(test)]
-pub(crate) fn is_one(key: &str) -> bool {
-    SETTINGS.iter().any(|d| d.key == key)
+pub(crate) fn can_be_blamed(key: &str) -> bool {
+    SETTINGS.iter().any(|d| d.key == key && (d.target.in_block() || !waits_for_a_start(key)))
 }
 
 /// Beside the settings: the next start writes down what the card is at.
@@ -444,7 +481,7 @@ fn without_what_lost_the_card(path: &Path, opts: &mut [Opt], mut turns_off: impl
     if let Err(e) = std::fs::remove_file(loss(path)) {
         tracing::warn!("settings: {} stays: {e}", loss(path).display());
     }
-    let raised = |o: &Opt, row: &str| row.split_whitespace().any(|key| key == o.def.key) && o.value() != Some(0.0) && o.value().is_some();
+    let raised = |o: &Opt, row: &str| row.split_whitespace().any(|key| key == o.def.key) && is_raised(o.value());
     let row = rows.lines().find(|row| opts.iter().any(|o| raised(o, row)))?;
     let (mut keys, mut said) = (Vec::new(), Vec::new());
     for o in opts.iter_mut().filter(|o| raised(o, row)) {
@@ -584,9 +621,14 @@ pub fn screen_effect_kept(effect: ScreenEffect) -> bool {
     wanted(Target::ScreenEffect(effect)) != Some(0.0)
 }
 
-/// The size of the picture the engine is to make, if the player chose one.
+/// The size of the picture the engine makes; before it has its first settings: the one the player chose, if they did.
 pub fn output() -> Option<(u32, u32)> {
-    Some(chosen(&state().as_ref()?.opts)?.0.output)
+    made(state().as_ref()?)
+}
+
+/// (One chosen while the game runs is for the next start.)
+fn made(s: &State) -> Option<(u32, u32)> {
+    s.output.or_else(|| Some(chosen(&s.opts)?.0.output))
 }
 
 /// What `resolution` comes to with `aspect_ratio` and `supersampling`, and what of it cannot be.
@@ -712,9 +754,14 @@ pub(crate) fn choose(key: &str, pick: Option<usize>) -> Result<(), String> {
     keep_chosen(&path, def)
 }
 
-/// An option gets another value until the game ends, as the file would name it. (For scenes.)
+/// An option gets another value until the game ends, as the file would name it. (For scenes, which take none that [`waits_for_a_start`].)
 pub(crate) fn try_out(key: &str, value: &str) -> Result<(), String> {
     take(key, named(key, value)?).map(|_| ())
+}
+
+/// Whether the option of this name only counts from the next start on.
+pub(crate) fn waits_for_a_start(key: &str) -> bool {
+    SETTINGS.iter().any(|def| def.key == key && matches!(def.when, When::Start(_)))
 }
 
 /// The choice of an option that the file would name so (none: its default).
@@ -725,8 +772,12 @@ pub(crate) fn named(key: &str, value: &str) -> Result<Option<usize>, String> {
 
 /// The choice counts, as far as that is possible at once. The file, and the option it is.
 fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), String> {
-    let mut guard = state();
-    let s = guard.as_mut().ok_or("there are no settings")?;
+    take_in(state().as_mut().ok_or("there are no settings")?, key, pick, tell)
+}
+
+/// [`take`], where `tell` is for an option that counts at once. What waits for the next start is told of then, by what the file says ([`load`]): who
+/// heard of it now would go by it in the middle of the game.
+fn take_in(s: &mut State, key: &str, pick: Option<usize>, tell: impl FnOnce(&Opt)) -> Result<(PathBuf, &'static Setting), String> {
     let o = s.opts.iter_mut().find(|o| o.def.key == key).ok_or("nobody knows it")?;
     if let Some(by) = o.def.env.filter(|_| o.env.is_some()) {
         return Err(format!("{by} in the environment says it"));
@@ -737,9 +788,12 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), S
     o.pick = pick;
     let def = o.def;
     s.turned_off.take_if(|(of, _)| of.contains(&key));
-    tracing::info!("settings: {key} = {}", pick.map_or("default", |i| def.choices[i].text));
-    tell(o);
-    if def.target.in_block() && !matches!(def.when, When::Start(_)) {
+    let waits = o.waits();
+    tracing::info!("settings: {key} = {}{}", pick.map_or("default", |i| def.choices[i].text), if waits { " (from the next start on)" } else { "" });
+    if !waits {
+        tell(o);
+    }
+    if def.target.in_block() && !waits {
         s.changed.push(def.key);
         if matches!(def.when, When::Reset) {
             *PICKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
@@ -940,6 +994,8 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
             let Some(was) = block.has(o.def.target) else { continue };
             let own = *o.own.get_or_insert(was);
             let now = o.for_engine(upscaled).or_else(|| at_distance(o.def.key, own, scale?)).or_else(|| by_upscaler(o.def.key, own, ours_upscales, output));
+            let now = o.in_this_run(now);
+            o.first.get_or_insert(now);
             if now.is_none() && o.value().is_some() {
                 ours.push(format!("{} stays {} ({} is only for the engine's own upscaler)", o.def.key, o.text(was), o.text(o.value().unwrap_or_default())));
             }
@@ -979,9 +1035,10 @@ unsafe fn otherwise(s: &State, block: Block) -> String {
         // SAFETY: by contract; the places of the fields are the table's.
         let (Some(own), Some(is)) = (o.own, unsafe { block.has(o.def.target) }) else { continue };
         let of_upscaler = || by_upscaler(o.def.key, own, ours_upscales, s.output);
-        let meant = o.for_engine(upscaled).or_else(|| at_distance(o.def.key, own, scale?)).or_else(of_upscaler).unwrap_or(own);
+        let meant = o.for_engine(upscaled).or_else(|| at_distance(o.def.key, own, scale?)).or_else(of_upscaler);
+        let meant = o.in_this_run(meant).unwrap_or(own);
         if (is - meant).abs() > 1e-3 {
-            found.push(format!("{} = {} (F1 has {})", o.def.key, o.text(is), o.text(meant)));
+            found.push(format!("{} = {} (meant to be {})", o.def.key, o.text(is), o.text(meant)));
         }
     }
     found.join(", ")
@@ -1156,7 +1213,8 @@ unsafe fn changing(s: &mut State, block: Block) -> String {
     for o in &s.opts {
         let key = o.def.key;
         let Some(own) = o.own.filter(|_| changed.contains(&key) || (farther && BY_DISTANCE.contains(&key))) else { continue };
-        let v = o.for_engine(upscaled).or_else(|| at_distance(key, own, scale?)).or_else(|| by_upscaler(key, own, ours_upscales, s.output)).unwrap_or(own);
+        let v = o.for_engine(upscaled).or_else(|| at_distance(key, own, scale?)).or_else(|| by_upscaler(key, own, ours_upscales, s.output));
+        let v = o.in_this_run(v).unwrap_or(own);
         // SAFETY: by contract.
         unsafe { block.takes(o.def.target, v) };
         if key == "object_detail_distance" {
@@ -1663,6 +1721,81 @@ mod tests {
         }
     }
 
+    /// The engine gets all of its settings again with every change of one.
+    #[test]
+    fn what_counts_from_the_next_start_on_stays_out_of_this_run() {
+        let waits = |o: &Opt| o.waits() && o.def.target.in_block() && o.def.env.is_none_or(|_| o.env.is_none());
+        let another = |o: &mut Opt| {
+            let now = o.value().or(o.own);
+            o.pick = o.def.choices.iter().position(|c| Some(c.value) != now);
+        };
+        // Nothing chosen at the start, and everything.
+        for chosen in [false, true] {
+            let mut bytes = vec![0u8; BLOCK_SIZE];
+            let b = Block(bytes.as_mut_ptr());
+            let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts(""), output: None, changed: Vec::new(), applied_lod: None };
+            if chosen {
+                s.opts.iter_mut().filter(|o| waits(o)).for_each(|o| o.pick = Some(o.def.choices.len() - 1));
+            }
+            // SAFETY: a block of this test's.
+            unsafe {
+                applying(&mut s, b).unwrap();
+                let began: Vec<_> = s.opts.iter().filter(|o| waits(o)).map(|o| (o.def.key, b.has(o.def.target))).collect();
+                assert!(began.iter().any(|(key, _)| *key == "shadow_long_shadows") && began.len() > 5, "{began:?}");
+                let size = made(&s);
+                assert!(size.is_some());
+                // The player chooses something else for all of them, and then one that counts at once.
+                s.opts.iter_mut().filter(|o| waits(o)).for_each(another);
+                another(opt(&mut s.opts, "shadow_soft_shadows"));
+                let soft = opt(&mut s.opts, "shadow_soft_shadows").value();
+                // (The title takes its own scale while it runs, by the same reset.)
+                another(opt(&mut s.opts, "scaling_mode"));
+                let scale = opt(&mut s.opts, "scaling_mode").value();
+                s.changed.extend(["shadow_soft_shadows", "scaling_mode"]);
+                // (Nobody else's doing, before the engine has it and after.)
+                assert_eq!(super::otherwise(&s, b), "");
+                let said = changing(&mut s, b);
+                assert!(said.contains("shadow_soft_shadows = ") && said.contains("scaling_mode = ") && said.matches(" = ").count() == 2, "{said}");
+                assert_eq!(applying(&mut s, b), None);
+                for &(key, was) in &began {
+                    assert_eq!(b.has(setting(key).target), was, "{key} came into the run, chosen at the start: {chosen}");
+                }
+                assert_eq!(b.has(setting("shadow_soft_shadows").target), soft);
+                assert_eq!(b.has(setting("scaling_mode").target), scale);
+                assert_eq!(made(&s), size, "the picture's size came into the run, chosen at the start: {chosen}");
+                assert_eq!(super::otherwise(&s, b), "");
+            }
+        }
+    }
+
+    /// The sharpness of textures, the place of the radar, raw reflections and the rain went by a choice at once that was said to wait.
+    #[test]
+    fn what_waits_for_the_next_start_is_told_to_nobody_before() {
+        let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts(""), output: None, changed: Vec::new(), applied_lod: None };
+        let (mut waiting, mut told) = (Vec::new(), Vec::new());
+        for def in SETTINGS {
+            let mut heard = false;
+            let pick = def.choices.len().checked_sub(1);
+            take_in(&mut s, def.key, pick, |o| {
+                assert!(o.def.key == def.key && o.pick == pick);
+                heard = true;
+            })
+            .unwrap();
+            // (The file and the menu have the choice either way.)
+            assert_eq!(opt(&mut s.opts, def.key).pick, pick, "{}", def.key);
+            let waits = matches!(def.when, When::Start(_));
+            assert_eq!(heard, !waits, "{}: told at once: {heard}, waits for the next start: {waits}", def.key);
+            if waits { waiting.push(def.key) } else { told.push(def.key) }
+        }
+        for key in ["mip_bias", "hud_placement", "rr_raw", "weather", "ray_tracing"] {
+            assert!(waiting.contains(&key), "{key}");
+        }
+        for key in ["hud_scale", "rr_preset", "upscaler", "scaling_mode", "sync_interval"] {
+            assert!(told.contains(&key), "{key}");
+        }
+        assert!(!s.changed.is_empty() && !s.changed.iter().any(|key| waiting.contains(key)), "{:?}", s.changed);
+    }
+
     #[test]
     fn the_engine_keeps_counting_its_pictures_under_dlss_and_fsr() {
         let Target::Field { at, kind } = setting("taa").target else { panic!() };
@@ -1880,6 +2013,45 @@ mod tests {
         assert_eq!(off.map(|mut keys| { keys.sort(); keys }), Some(vec!["shadow_alpha_tinted_shadows", "shadow_soft_shadows"]));
         assert!(text.contains("shadow_soft_shadows = default") && text.contains("shadow_alpha_tinted_shadows = off"), "{text}");
         assert_eq!(start("vignette = on\n").0, None);
+        std::fs::remove_dir_all(&at).unwrap();
+    }
+
+    /// What was chosen for the next start was blamed for a loss it had no part in, and what ran was not, once it was chosen away.
+    #[test]
+    fn the_card_was_lost_with_what_ran_and_not_with_what_was_chosen_since() {
+        let at = std::env::temp_dir().join(format!("leonida-native-lost-with-{}", std::process::id()));
+        std::fs::create_dir_all(&at).unwrap();
+        let path = at.join("settings.ini");
+        let rows = ["rt_local_shadows rt_directional_shadows", "shadow_soft_shadows shadow_alpha_tinted_shadows"];
+        // What stood in the file as the run began, and what the player chose in it: what is blamed, and what the next start turns off.
+        let run = |began: &str, chosen: &[(&str, &str)]| {
+            let mut bytes = vec![0u8; BLOCK_SIZE];
+            let b = Block(bytes.as_mut_ptr());
+            let mut s = State { path: path.clone(), unread: None, turned_off: None, opts: opts(began), output: None, changed: Vec::new(), applied_lod: None };
+            // SAFETY: a block of this test's.
+            unsafe { applying(&mut s, b) };
+            std::fs::write(&path, began).unwrap();
+            for &(key, value) in chosen {
+                let pick = choice(setting(key), value).unwrap();
+                let o = opt(&mut s.opts, key);
+                o.pick = pick;
+                keep(&path, o.def, value).unwrap();
+            }
+            off_after_loss_of(&s, &rows);
+            let blamed = std::fs::read_to_string(loss(&path)).ok();
+            let mut next = opts(&std::fs::read_to_string(&path).unwrap());
+            let off = without_what_lost_the_card(&path, &mut next, |_| Ok(false)).map(|(keys, _)| keys);
+            (blamed.as_deref().map_or(Vec::new(), |keys| keys.split(' ').map(|key| setting(key).key).collect()), off.unwrap_or_default())
+        };
+        let (lamps, sun, soft) = ("rt_local_shadows", "rt_directional_shadows", "shadow_soft_shadows");
+        assert_eq!(run("rt_local_shadows = high\n", &[]), (vec![lamps], vec![lamps]));
+        // (The lamps' wait for the next start, the sun's do not.)
+        assert_eq!(run("", &[(lamps, "high")]), (vec![], vec![]));
+        assert_eq!(run("", &[(sun, "medium")]), (vec![sun], vec![sun]));
+        assert_eq!(run("shadow_soft_shadows = high\n", &[(lamps, "high")]), (vec![soft], vec![soft]));
+        // The player has chosen it away since: nothing is left to turn off, and least of all something else.
+        assert_eq!(run("rt_local_shadows = high\nshadow_soft_shadows = high\n", &[(lamps, "default")]), (vec![lamps], vec![]));
+        assert_eq!(run("vignette = on\n", &[]), (vec![], vec![]));
         std::fs::remove_dir_all(&at).unwrap();
     }
 

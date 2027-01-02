@@ -1,5 +1,16 @@
 import catalogue from '../../../../src-tauri/catalogue/mods.json'
-import type { ModAnswer, ModClash, ModKind, ModStatus, ModTexts, ModWaits, ModsReport, OwnKeyUse } from '../types'
+import type {
+  ModAnswer,
+  ModClash,
+  ModKind,
+  ModOffer,
+  ModSheet,
+  ModStatus,
+  ModTexts,
+  ModWaits,
+  ModsReport,
+  OwnKeyUse,
+} from '../types'
 
 const text = (en: string): ModTexts => ({ en, fr: en, de: en, es: en, pt: en, ru: en })
 
@@ -25,6 +36,7 @@ const base: Omit<ModStatus, 'id' | 'name' | 'kind' | 'pitch' | 'description'> = 
   changed: [],
   files: [],
   off: false,
+  parts: [],
 }
 
 /** The mock's mods folder: a few sample mods in every state the page shows (none is a real mod). */
@@ -44,6 +56,7 @@ export function sampleMods(): ModsReport {
         state: 'installed',
         installedVersion: 'v1.0.0',
         files: ['SampleHook.dll'],
+        parts: ['SampleHook.dll', 'SampleHook/pages.dat'],
       },
       {
         ...base,
@@ -114,12 +127,65 @@ export function sampleMods(): ModsReport {
         changed: [],
         needs: [],
         missingNeeds: [],
+        parts: ['sample_lights/mod.json', 'sample_lights/main.lua'],
       },
     ],
     others: [{ name: 'MyOwnMod.asi', enabled: true, size: 184_320, conflict: false }],
     profiles: { active: 'Default', saved: ['Photos'], pending: false },
+    history: { undo: null, versions: [], bytes: 0, most: 512 * 1024 ** 2 },
+    order: {
+      rows: [
+        { name: 'MyOwnMod.asi', title: 'MyOwnMod.asi', on: true },
+        { name: 'SampleHook.dll', title: 'Sample hook', on: true },
+        { name: 'z.dll', title: 'z.dll', on: false },
+      ],
+      first: [{ name: 'dxgi.dll', title: 'dxgi.dll', on: true }],
+      hosted: [{ title: 'Sample plugin', host: 'ViceHook.dll' }],
+      own: false,
+    },
+    recovery: {
+      failed: false,
+      last: { name: 'Sample hook', files: ['SampleHook.dll'] },
+      good: { on: ['Sample plugin'], off: ['MyOwnMod.asi'], gone: ['gone.dll'] },
+    },
+    settings: ['SampleHook.dll', 'sample_lights/mod.json', 'MyOwnMod.asi'],
   }
 }
+
+/** What a source the player added offers in the mock. */
+export const sampleOffers = (): ModOffer[] => [
+  {
+    id: 'camp',
+    title: 'Beach camp',
+    author: 'Someone',
+    version: '1.1.0',
+    date: '2026-12-20',
+    summary: 'Put up a tent anywhere on the coast.',
+    page: 'example.com/camp',
+    file: { name: 'camp.zip', size: 18_685, sha256: 'a'.repeat(64) },
+  },
+  {
+    id: 'drive',
+    title: 'Night drive',
+    author: '',
+    version: '',
+    date: '',
+    summary: '',
+    page: 'example.com/drive',
+    file: null,
+  },
+]
+
+/** The settings the mock's mods have. */
+export const sampleSheet = (): ModSheet => ({
+  path: 'SampleHook.ini',
+  sha256: 'first',
+  entries: [
+    { section: '', key: 'Language', nth: 0, value: 'en' },
+    { section: 'Main', key: 'Enabled', nth: 0, value: 'True' },
+    { section: 'Main', key: 'Speed', nth: 0, value: '1.5' },
+  ],
+})
 
 /** What the mock finds in what is given: a mod, or for a name with "refused" one that runs on a mod that is missing. */
 export function lookAt(path: string, folder: string): ModAnswer {
@@ -142,6 +208,8 @@ export function lookAt(path: string, folder: string): ModAnswer {
     ],
     left: ['README.md', 'LICENSE.txt'],
     replaces: null,
+    removed: [],
+    stays: [],
     listed: null,
     digest: name,
   }

@@ -2,34 +2,53 @@
   import { onMount, tick } from 'svelte'
   import type { ImportedMod, ModKind, ModStatus } from '../../lib/backend/types'
   import { formatBytes } from '../../lib/i18n/format'
-  import { t, type MessageId } from '../../lib/i18n/index.svelte'
+  import { i18n, t, type MessageId } from '../../lib/i18n/index.svelte'
   import { useStores } from '../../lib/state/context'
   import {
+    CHANGE_TEXT,
     KIND_LABEL,
+    SECTIONS,
     chainShare,
     comesWith,
     dependantsOf,
+    describe,
+    found,
     kindsOf,
     lackOf,
     modsSummary,
     namesOf,
     shelve,
-    type ModShelf,
+    type ModSection,
   } from '../../lib/state/modsView'
   import Button from '../../lib/ui/Button.svelte'
   import Switch from '../../lib/ui/Switch.svelte'
+  import Tooltip from '../../lib/ui/Tooltip.svelte'
   import PageTitle from '../PageTitle.svelte'
   import Card from '../setup/Card.svelte'
   import ModCard from './ModCard.svelte'
   import ModRow from './ModRow.svelte'
+  import ModSettings from './ModSettings.svelte'
+  import OrderCard from './OrderCard.svelte'
   import ProfilesCard from './ProfilesCard.svelte'
+  import RecoveryCard from './RecoveryCard.svelte'
+  import SettingsToggle from './SettingsToggle.svelte'
+  import SourcesCard from './SourcesCard.svelte'
+  import VersionsCard from './VersionsCard.svelte'
 
-  const { mods, modImport, motion } = useStores()
+  const { mods, modImport, motion, settings } = useStores()
 
+  /** The section the player chose; until then, what they have, or the list when they have none. */
+  let picked = $state<ModSection | null>(null)
+  /** What is typed in the search: the page then shows all that matches, wherever it is. */
+  let query = $state('')
   /** The kind the player looks for; null shows every one. */
   let kind = $state<ModKind | null>(null)
   /** The mod whose card is shown, once the player chose one. */
   let chosen = $state<string | null>(null)
+  /** The mod that was just installed or removed: its card stays, though its row went to another section. */
+  let changed = $state<string | null>(null)
+  /** The mod whose settings are shown under its row: the first file the game loads it by. */
+  let opened = $state<string | null>(null)
   /** The question a mod's card asks before the change: nobody here tried it, or others stop working without it. */
   let ask = $state<{ id: string; what: 'install' | 'remove' } | null>(null)
   /** The mod whose card's button is pointed at: its row's button opened the card, and the next press is there. */
@@ -38,48 +57,104 @@
   let side = $state<HTMLElement>()
 
   const all = $derived(mods.report?.mods ?? [])
-  const kinds = $derived(kindsOf(all))
-  const shelves = $derived(shelve(all, kind))
-  const shown = $derived([...shelves.here, ...shelves.ready, ...shelves.untried, ...shelves.waiting])
-  /** The first one stands in until one is chosen, and when a filter hides the one that was. */
-  const current = $derived(shown.find((mod) => mod.id === chosen) ?? shown[0] ?? null)
-  const imported = $derived(kind === null ? (mods.report?.imported ?? []) : [])
-  const others = $derived(kind === null ? (mods.report?.others ?? []) : [])
+  const imported = $derived(mods.report?.imported ?? [])
+  const others = $derived(mods.report?.others ?? [])
+  const kinds = $derived(kindsOf(all.filter((mod) => mod.state === 'notInstalled')))
   const summary = $derived(modsSummary(all))
+  const here = $derived(summary.installed + imported.length + others.length)
+  const updates = $derived(all.filter((mod) => mod.state === 'update' && !mod.withdrawn))
+  const section = $derived<ModSection>(picked ?? (mods.report !== null && here === 0 ? 'browse' : 'installed'))
+  const searching = $derived(query.trim() !== '')
+  const count = $derived<Partial<Record<ModSection, number>>>({ installed: here, updates: updates.length })
+
+  const shelves = $derived.by(() => {
+    if (searching) {
+      return shelve(
+        all.filter((mod) => found(query, [mod.name, mod.author, describe(mod.pitch, i18n.lang), ...mod.parts])),
+        null,
+      )
+    }
+    if (section === 'browse') return { ...shelve(all, kind), here: [] }
+    return { ...shelve([], null), here: section === 'installed' ? shelve(all, null).here : [] }
+  })
+  const shown = $derived(
+    !searching && section === 'updates'
+      ? updates
+      : [...shelves.here, ...shelves.ready, ...shelves.untried, ...shelves.waiting],
+  )
+  const shownImported = $derived(
+    searching
+      ? imported.filter((mod) => found(query, [mod.name, mod.from, ...mod.parts]))
+      : section === 'installed'
+        ? imported
+        : [],
+  )
+  const shownOthers = $derived(
+    searching ? others.filter((file) => found(query, [file.name])) : section === 'installed' ? others : [],
+  )
+  /** The first one stands in until one is chosen, and when the page no longer shows the one that was. */
+  const current = $derived(
+    shown.find((mod) => mod.id === chosen) ??
+      (changed !== null && changed === chosen ? all.find((mod) => mod.id === chosen) : undefined) ??
+      shown[0] ??
+      null,
+  )
   const blocked = $derived(mods.blocked)
+  const without = $derived(settings.config.launch.withoutMods)
+  /** The last game ended with an error while mods were on: what to try is offered once, whatever the section. */
+  const offers = $derived(mods.report?.recovery.failed === true && !without)
+  const last = $derived(mods.report?.history.undo ?? null)
 
   /** A profile keeps which mods are on: there is nothing to keep before the first one, nor a card to read. */
   const profiles = $derived(mods.report?.profiles)
   const profilesUseful = $derived(
     mods.report !== null &&
-      (!profiles ||
-        profiles.pending ||
-        profiles.active !== 'Default' ||
-        profiles.saved.length > 0 ||
-        summary.installed > 0 ||
-        (mods.report?.imported.length ?? 0) > 0 ||
-        (mods.report?.others.length ?? 0) > 0),
+      (!profiles || profiles.pending || profiles.active !== 'Default' || profiles.saved.length > 0 || here > 0),
   )
 
+  /** What is said where there is nothing to show. */
+  const nothing = $derived.by((): string | null => {
+    if (!mods.report) return mods.loading ? t('mods.loading') : t('mods.empty')
+    if (shown.length + shownImported.length + shownOthers.length > 0) return null
+    if (searching) return t('mods.search.none', { query: query.trim() })
+    if (section === 'installed') return t('mods.installed.none')
+    if (section === 'updates') return t('mods.updates.none')
+    if (section === 'browse') return t('mods.empty')
+    if (section === 'recovery' || section === 'order') return null
+    return profilesUseful ? null : t('mods.profile.none')
+  })
+
   // Written out in full so that `pnpm i18n` sees every id.
-  const SHELF: Record<ModShelf, MessageId> = {
-    here: 'mods.section.here',
-    ready: 'mods.section.ready',
-    untried: 'mods.section.untried',
-    waiting: 'mods.section.waiting',
-  }
-  const SHELF_BODY: Partial<Record<ModShelf, MessageId>> = {
-    untried: 'mods.section.untried_body',
-    waiting: 'mods.section.waiting_body',
+  const SECTION: Record<ModSection, MessageId> = {
+    installed: 'mods.nav.installed',
+    browse: 'mods.nav.browse',
+    updates: 'mods.nav.updates',
+    profiles: 'mods.nav.profiles',
+    recovery: 'mods.nav.recovery',
+    order: 'mods.nav.order',
   }
 
   const cardOf = (): HTMLElement | null => side?.querySelector<HTMLElement>('[data-testid="mod-card"]') ?? null
   const rowOf = (id: string): HTMLButtonElement | null =>
     list?.querySelector<HTMLButtonElement>(`[data-mod="${id}"] button`) ?? null
 
+  function open(next: ModSection): void {
+    picked = next
+    query = ''
+    changed = null
+    ask = null
+    pointed = null
+  }
+
+  function playWithout(): void {
+    settings.setLaunch('withoutMods', true)
+    void mods.failureSeen()
+  }
+
   /** Shows the card of `mod`. Chosen from the keyboard, the card takes the focus: its buttons are the next ones. */
   async function choose(mod: ModStatus, keyboard: boolean): Promise<void> {
     chosen = mod.id
+    changed = null
     ask = null
     pointed = null
     if (!keyboard) return
@@ -102,18 +177,20 @@
     cardOf()?.focus()
   }
 
-  /** The button that was pressed left with the change (its mod went to another shelf): the keyboard stays on the mod. */
+  /** The button that was pressed left with the change (its mod went to another section): the keyboard stays on the mod. */
   async function keepFocus(id: string, onCard: boolean): Promise<void> {
     await tick()
     if (document.activeElement && document.activeElement !== document.body) return
-    if (onCard) cardOf()?.focus()
-    else rowOf(id)?.focus()
+    const row = onCard ? null : rowOf(id)
+    if (row) row.focus()
+    else cardOf()?.focus()
   }
 
   /** Runs a change of `mod`, its card shown, and keeps the keyboard where it was. */
   async function during(mod: ModStatus, change: () => Promise<unknown>): Promise<void> {
     const onCard = side?.contains(document.activeElement) ?? false
     chosen = mod.id
+    changed = mod.id
     ask = null
     pointed = null
     await change()
@@ -160,6 +237,13 @@
     cardOf()?.querySelector<HTMLButtonElement>('.ask button')?.focus()
   }
 
+  /** Whether the settings of the mod the game loads by `files` are shown; null for a mod without any. */
+  const settingsOf = (files: string[]): boolean | null =>
+    files[0] !== undefined && mods.report?.settings.includes(files[0]) ? opened === files[0] : null
+  function openSettings(files: string[]): void {
+    opened = opened === files[0] ? null : (files[0] ?? null)
+  }
+
   /** Why an imported mod does nothing, or is no longer what was imported; null when all is well. */
   function troubleOf(mod: ImportedMod): string | null {
     if (mod.changed.length > 0) return t('mods.changed_files', { files: mod.changed.join(', ') })
@@ -180,8 +264,14 @@
     modImport.seen()
     const mod = all.find((other) => other.id === wanted)
     if (!mod) return
+    open(mod.state === 'notInstalled' ? 'browse' : 'installed')
     kind = null
     void choose(mod, true).then(() => rowOf(mod.id)?.scrollIntoView?.({ block: 'nearest' }))
+  })
+
+  // What was imported is shown where it went.
+  $effect(() => {
+    if (modImport.state.kind === 'importing') open('installed')
   })
 
   onMount(() => {
@@ -189,11 +279,15 @@
   })
 </script>
 
-{#snippet shelf(id: ModShelf, items: ModStatus[])}
+{#snippet sheet(name: string, files: string[])}
+  {#if settingsOf(files)}<li class="sheet"><ModSettings {name} {files} /></li>{/if}
+{/snippet}
+
+{#snippet shelf(title: MessageId, items: ModStatus[], body?: MessageId)}
   {#if items.length > 0}
-    <section aria-label={t(SHELF[id])}>
-      <h3>{t(SHELF[id])}</h3>
-      {#if SHELF_BODY[id]}<p class="why">{t(SHELF_BODY[id])}</p>{/if}
+    <section aria-label={t(title)}>
+      <h3>{t(title)}</h3>
+      {#if body}<p class="why">{t(body)}</p>{/if}
       <ul>
         {#each items as mod (mod.id)}
           <ModRow
@@ -206,11 +300,14 @@
             working={mods.working === mod.id || mods.asked?.id === mod.id}
             progress={mods.asked?.id === mod.id ? chainShare(mods.progress, mods.asked.chain) : null}
             disabled={blocked !== null}
+            settings={settingsOf(mod.files)}
             onselect={(keyboard) => void choose(mod, keyboard)}
             oninstall={() => void fromRow(mod)}
             onmend={() => void mend(mod)}
             ontoggle={(on) => void mods.toggle(mod.files, on)}
+            onsettings={() => openSettings(mod.files)}
           />
+          {@render sheet(mod.name, mod.files)}
         {/each}
       </ul>
     </section>
@@ -220,17 +317,31 @@
 <div class="mods">
   <div class="head">
     <PageTitle text={t('mods.title')} animate={motion.animate} />
-    <p class="sum" class:warn={blocked === 'running'} data-testid="mods-summary" aria-live="polite">
+    <p
+      class="sum"
+      class:warn={blocked === 'running' || (without && blocked !== 'no-exe')}
+      data-testid="mods-summary"
+      aria-live="polite"
+    >
       {#if blocked === 'no-exe'}
         {t('mods.summary.no_exe')}
       {:else if blocked === 'running'}
         {t('mods.blocked.running')}
+      {:else if without}
+        {t('mods.recovery.off_now')}
       {:else if mods.report}
-        {t('mods.summary.counts', summary)}
+        {t('mods.summary.counts', { ...summary, installed: here })}
       {/if}
     </p>
     <!-- Two pickers: the system's own window picks files or a folder, never both. -->
     <div class="bring">
+      {#if last}
+        <Tooltip text={t(CHANGE_TEXT[last.what], { name: last.name })}>
+          <Button variant="ghost" small disabled={blocked !== null} onclick={() => void mods.undo()}>
+            {t('mods.undo.button')}
+          </Button>
+        </Tooltip>
+      {/if}
       <Button variant="ghost" small disabled={blocked !== null} onclick={() => void modImport.pickFolder()}>
         {t('mods.import.folder')}
       </Button>
@@ -240,23 +351,51 @@
     </div>
   </div>
 
-  {#if kinds.length > 1}
-    <div class="kinds" role="group" aria-label={t('mods.filter.label')}>
-      <button type="button" aria-pressed={kind === null} onclick={() => (kind = null)}>{t('mods.filter.all')}</button>
-      {#each kinds as id (id)}
-        <button type="button" aria-pressed={kind === id} onclick={() => (kind = id)}>{t(KIND_LABEL[id])}</button>
+  <div class="bar">
+    <nav class="pills" aria-label={t('mods.nav.label')}>
+      {#each SECTIONS as id (id)}
+        <button type="button" aria-pressed={!searching && section === id} onclick={() => open(id)}>
+          {t(SECTION[id])}{#if count[id]}&nbsp;<span class="count">{count[id]}</span>{/if}
+        </button>
       {/each}
-    </div>
-  {/if}
+    </nav>
+    <input
+      type="search"
+      aria-label={t('mods.search.label')}
+      placeholder={t('mods.search.label')}
+      bind:value={query}
+      onkeydown={(event) => {
+        if (event.key === 'Escape') query = ''
+      }}
+    />
+  </div>
 
   <div class="list" aria-busy={mods.loading} bind:this={list}>
-    {@render shelf('here', shelves.here)}
-    {#if imported.length > 0}
+    {#if offers}
+      <div class="offer" role="group" aria-labelledby="mods-offer">
+        <p id="mods-offer">{t('mods.recovery.offer')}</p>
+        <Button variant="ghost" small onclick={() => void mods.failureSeen()}>{t('mods.recovery.offer_no')}</Button>
+        <Button variant="primary" small onclick={playWithout}>{t('mods.recovery.without')}</Button>
+      </div>
+    {/if}
+    {#if section === 'browse' && !searching && kinds.length > 1}
+      <div class="pills kinds" role="group" aria-label={t('mods.filter.label')}>
+        <button type="button" aria-pressed={kind === null} onclick={() => (kind = null)}>{t('mods.filter.all')}</button>
+        {#each kinds as id (id)}
+          <button type="button" aria-pressed={kind === id} onclick={() => (kind = id)}>{t(KIND_LABEL[id])}</button>
+        {/each}
+      </div>
+    {/if}
+    {#if section === 'updates' && !searching}
+      {@render shelf('mods.updates.title', updates)}
+    {/if}
+    {@render shelf('mods.section.here', shelves.here)}
+    {#if shownImported.length > 0}
       <section aria-label={t('mods.import.title')}>
         <h3>{t('mods.import.title')}</h3>
         <p class="why">{t('mods.import.body')}</p>
         <ul>
-          {#each imported as mod (mod.id)}
+          {#each shownImported as mod (mod.id)}
             {@const trouble = troubleOf(mod)}
             <li class="other" class:off={mod.off} data-mod={mod.id}>
               <span class="fname">
@@ -282,6 +421,13 @@
               >
                 {t('mods.action.remove')}
               </Button>
+              {#if settingsOf(mod.files) !== null}
+                <SettingsToggle
+                  name={mod.name}
+                  open={settingsOf(mod.files) ?? false}
+                  onclick={() => openSettings(mod.files)}
+                />
+              {/if}
               {#if mod.files.length > 0}
                 <Switch
                   label={t('mods.switch', { name: mod.name })}
@@ -291,15 +437,16 @@
                 />
               {/if}
             </li>
+            {@render sheet(mod.name, mod.files)}
           {/each}
         </ul>
       </section>
     {/if}
-    {#if others.length > 0}
+    {#if shownOthers.length > 0}
       <section aria-label={t('mods.others.title')}>
         <h3>{t('mods.others.title')}</h3>
         <ul>
-          {#each others as file, i (file.name + String(file.enabled))}
+          {#each shownOthers as file, i (file.name + String(file.enabled))}
             <li class="other" class:off={!file.enabled}>
               <span class="fname" id="other-{i}">{file.name}</span>
               <span class="fsize">
@@ -320,6 +467,13 @@
                   {t('mods.import.adopt')}
                 </Button>
               {/if}
+              {#if settingsOf([file.name]) !== null}
+                <SettingsToggle
+                  name={file.name}
+                  open={settingsOf([file.name]) ?? false}
+                  onclick={() => openSettings([file.name])}
+                />
+              {/if}
               <Switch
                 label={t('mods.switch', { name: file.name })}
                 checked={file.enabled}
@@ -327,16 +481,20 @@
                 onchange={(on) => void mods.toggle([file.name], on)}
               />
             </li>
+            {@render sheet(file.name, [file.name])}
           {/each}
         </ul>
       </section>
     {/if}
-    {@render shelf('ready', shelves.ready)}
-    {@render shelf('untried', shelves.untried)}
-    {@render shelf('waiting', shelves.waiting)}
-    {#if all.length === 0}
-      <p class="empty">{mods.loading ? t('mods.loading') : t('mods.empty')}</p>
-    {/if}
+    {@render shelf('mods.section.ready', shelves.ready)}
+    {@render shelf('mods.section.untried', shelves.untried, 'mods.section.untried_body')}
+    {@render shelf('mods.section.waiting', shelves.waiting, 'mods.section.waiting_body')}
+    {#if section === 'profiles' && !searching && profilesUseful}<ProfilesCard />{/if}
+    {#if section === 'recovery' && !searching}<RecoveryCard />{/if}
+    {#if section === 'order' && !searching}<OrderCard />{/if}
+    {#if nothing}<p class="empty" role="status">{nothing}</p>{/if}
+    {#if section === 'browse' && !searching}<SourcesCard />{/if}
+    {#if section === 'updates' && !searching}<VersionsCard />{/if}
   </div>
 
   <div class="side" bind:this={side}>
@@ -362,7 +520,6 @@
         />
       </div>
     {/if}
-    {#if profilesUseful}<ProfilesCard />{/if}
     <Card title={t('mods.about.title')}>
       <p class="note">{t('mods.about.body')}</p>
       {#if mods.report}
@@ -408,15 +565,41 @@
     display: flex;
     gap: 8px;
   }
-  .kinds {
+  .bar {
     position: absolute;
     left: var(--page-margin);
     right: var(--page-margin);
     top: var(--page-content-top);
     display: flex;
+    justify-content: space-between;
+    gap: var(--page-gap);
+  }
+  .pills {
+    display: flex;
     gap: 6px;
   }
-  .kinds button {
+  .kinds {
+    flex-wrap: wrap;
+  }
+  .bar input {
+    width: var(--side-w);
+    height: var(--mods-kinds-h);
+    padding: 0 12px;
+    font: inherit;
+    font-size: var(--fs-control);
+    color: var(--fg);
+    background: var(--ui-field);
+    border: 1px solid var(--line);
+    border-radius: var(--r-nav);
+  }
+  .bar input::placeholder {
+    color: var(--mute);
+  }
+  .count {
+    font-variant-numeric: tabular-nums;
+    opacity: 0.7;
+  }
+  .pills button {
     height: var(--mods-kinds-h);
     padding: 0 12px;
     white-space: nowrap;
@@ -430,10 +613,10 @@
       background-color var(--dur-button) ease,
       color var(--dur-button) ease;
   }
-  .kinds button:hover {
+  .pills button:hover {
     color: var(--fg);
   }
-  .kinds button[aria-pressed='true'] {
+  .pills button[aria-pressed='true'] {
     background: var(--cream);
     color: var(--ink);
   }
@@ -484,6 +667,27 @@
   ul {
     margin: 0;
     padding: 0;
+  }
+  .offer {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 14px 10px 16px;
+    border-radius: var(--r-panel);
+    background: var(--panel);
+    backdrop-filter: var(--blur-panel);
+    box-shadow:
+      inset 2px 0 0 var(--warn),
+      var(--shadow-panel);
+  }
+  .offer p {
+    flex: 1;
+    min-width: 0;
+    font-size: var(--fs-control);
+    line-height: 1.4;
+  }
+  .sheet {
+    list-style: none;
   }
   .other {
     display: flex;

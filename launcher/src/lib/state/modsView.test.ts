@@ -11,6 +11,7 @@ import {
   comesWith,
   dependantsOf,
   describe as describeMod,
+  found,
   keyText,
   kindsOf,
   lackOf,
@@ -54,6 +55,7 @@ function mod(over: Partial<ModStatus> = {}): ModStatus {
     changed: [],
     files: [],
     off: false,
+    parts: [],
     ...over,
   }
 }
@@ -99,6 +101,14 @@ describe('shelve', () => {
     expect([...KIND_ORDER].sort()).toEqual(kinds.sort())
     for (const kind of KIND_ORDER) expect(en).toHaveProperty([KIND_LABEL[kind]])
   })
+})
+
+test('the search takes every word, in any order, without capitals or accents, in the names and in the files', () => {
+  const texts = ['Café radio', 'Zoé', 'plugins/RadioVice.asi']
+  for (const query of ['radio', 'RADIO cafe', 'zoe', 'vice.asi', ' plugins/ ', '']) {
+    expect(found(query, texts), query).toBe(true)
+  }
+  for (const query of ['radio boat', 'x']) expect(found(query, texts), query).toBe(false)
 })
 
 describe('comesWith', () => {

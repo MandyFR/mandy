@@ -246,7 +246,7 @@ pub fn step(dir: &Path, item: &Item, on: bool) -> Result<Option<(PathBuf, PathBu
 }
 
 #[derive(Debug)]
-pub struct RollbackFailed(String);
+pub struct RollbackFailed(pub String);
 
 impl std::fmt::Display for RollbackFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

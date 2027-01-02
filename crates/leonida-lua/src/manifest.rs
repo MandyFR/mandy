@@ -139,8 +139,12 @@ pub fn safe_relative(path: &str) -> Result<PathBuf, String> {
 
 /// The mods folder: `LEONIDA_MODS`, else `mods` beside the executable or in a
 /// folder above it (so a run from `d3d12\target\...` finds the repository's
-/// own), else `mods` in the current folder.
+/// own), else `mods` in the current folder. None when the player wants none of its
+/// mods (`LEONIDA_NO_MODS=1`), as for the mods that are files.
 pub fn mods_dir() -> Option<PathBuf> {
+    if std::env::var("LEONIDA_NO_MODS").is_ok_and(|v| v.trim() == "1") {
+        return None;
+    }
     if let Some(dir) = std::env::var_os("LEONIDA_MODS") {
         let dir = PathBuf::from(dir);
         return dir.is_dir().then_some(dir);
@@ -177,6 +181,27 @@ pub fn folders(dir: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (Asked in a process of its own: the variables are the whole process's.)
+    #[test]
+    fn a_player_who_wants_no_mods_has_no_mods_folder() {
+        const ASKED: &str = "LEONIDA_TEST_MODS_DIR";
+        if std::env::var_os(ASKED).is_some() {
+            println!("folder: {}", mods_dir().is_some());
+            return;
+        }
+        for (none, there) in [("0", true), ("1", false)] {
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["a_player_who_wants_no_mods_has_no_mods_folder", "--nocapture"])
+                .env(ASKED, "1")
+                .env("LEONIDA_MODS", std::env::temp_dir())
+                .env("LEONIDA_NO_MODS", none)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&run.stdout).into_owned();
+            assert!(said.contains(&format!("folder: {there}")), "{none}: {said}");
+        }
+    }
 
     #[test]
     fn a_lua_manifest_is_read_with_its_defaults() {
