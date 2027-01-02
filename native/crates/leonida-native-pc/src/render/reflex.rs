@@ -12,6 +12,8 @@
 //! A program that measures latency from outside gets the same marks while it listens ([`pcl`]), with the mode off and on any card too; no thread sleeps for
 //! that and no driver is told ([`Way::Listener`]).
 //!
+//! Where the driver does not hold the ticks for the limit of frames a second, they wait for it here before all that ([`super::before_input`]), on any card.
+//!
 //! A frame no tick built (the loading screen) gets a number of its own. The driver is not loaded before the mode is on, and on a card that is not
 //! NVIDIA's nothing happens but one line in the log. From an earlier port's `reflex.rs` (GPL-3.0-or-later).
 use std::collections::VecDeque;
@@ -210,6 +212,18 @@ fn follows_limit() {
 pub(super) fn keeps_limit() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| leonida_core::switch::on_by_default("LEONIDA_NATIVE_REFLEX_LIMIT_DRAINS"));
     LEAST_US.load(Relaxed) != 0 && ACTIVE.load(Relaxed) && !BY_STREAMLINE.load(Relaxed) && GIVEN.load(Relaxed) & OURS == 0 && *ON
+}
+
+/// Whether somebody else holds the ticks for the limit already: the driver, our own reckoning for the card (`OURS`), or Intel's latency library.
+/// `driver`: the mode is on and goes to the driver itself.
+const fn limited_elsewhere(given: u8, driver: bool, least_us: u32, intel: bool) -> bool {
+    driver && (given & OURS != 0 || least_us != 0) || intel
+}
+
+/// Whether Streamline's sleep is left out at this tick: the limit held it already (`capped`), so the card was ready before that. Where it makes pictures
+/// (`makes`) its sleep paces them, and stays.
+const fn held_already(capped: bool, makes: bool) -> bool {
+    capped && !makes
 }
 
 /// Never shorter than what our clock waits for (`every`), so that it does not wait on top. None while pictures are made between the engine's, which the driver
@@ -454,13 +468,16 @@ fn mark(way: Way, frame: u64, kind: Kind) {
 
 fn tick_begins() {
     follows_limit();
-    let Some(api) = api() else { return };
     let began = Instant::now();
+    let driver = ACTIVE.load(Relaxed) && !BY_STREAMLINE.load(Relaxed);
+    let capped = !super::before_input::waits(limited_elsewhere(GIVEN.load(Relaxed), driver, LEAST_US.load(Relaxed), crate::classic::xefg::presents())).is_zero();
+    // (After the wait: the mode may be another one by then.)
+    let Some(api) = api() else { return };
     let (answer, frame) = match api {
         // (Its sleep is told which frame it is for.)
         Way::Streamline => {
             let frame = number();
-            (streamline::reflex_sleep(frame), frame)
+            (if held_already(capped, streamline::needs_reflex()) { 0 } else { streamline::reflex_sleep(frame) }, frame)
         }
         Way::Listener => (0, number()),
         Way::Driver(_) if ours() => {
@@ -712,6 +729,15 @@ mod tests {
         let us = Duration::from_micros;
         assert_eq!([Duration::from_secs(1) / 60, us(25_000), us(200_000)].map(|every| least_us(every, false)), [16_667, 25_000, 0]);
         assert_eq!(least_us(us(16_667), true), 0, "the driver counts the pictures between, too");
+    }
+
+    #[test]
+    fn a_tick_is_held_for_the_limit_by_one_alone() {
+        // The driver keeps the limit, our own wait has the ticks, or Intel's library has.
+        assert!(limited_elsewhere(ON, true, 16_667, false) && limited_elsewhere(BOOST | OURS, true, 0, false) && limited_elsewhere(OFF, false, 0, true));
+        // The driver was given no limit, and the mode is off, goes through Streamline or is not there: what was given before does not count.
+        assert!(!limited_elsewhere(ON, true, 0, false) && !limited_elsewhere(ON | OURS, false, 16_667, false));
+        assert_eq!([(true, false), (true, true), (false, false)].map(|(capped, makes)| held_already(capped, makes)), [true, false, false]);
     }
 
     #[test]

@@ -92,6 +92,14 @@ its start, so being late once does not add up; an event happens once a tick; and
 length is what the limit in the engine's settings says (`frame_rate`, `LEONIDA_NATIVE_FRAME_RATE`), from the moment they become current, and not what the engine
 asks for: that is whole refreshes of a screen of 60, and for the limit before the last change, because it asks before it takes over new settings.
 
+A picture that waits for its turn was made of input read before that wait. So where the limit holds the pictures, the next ticks begin later by what they
+wait, before the game reads its input (`before_input.rs`), and an eighth of a frame is left for the turn itself (2 to 4 ms), for a tick or a drawing that
+takes longer. The pictures come at the same times as before. Six turns are looked at before the ticks are moved, and where more than half of them waited
+for nothing, the card or the processor is the limit and no tick waits. With Reflex on an NVIDIA card the driver's sleep does the same
+(`LEONIDA_NATIVE_REFLEX_LIMIT`), and this rests, as it does while the wait is ours (`lead.rs`) or Intel's library has the ticks; so it is for other cards,
+for Reflex off and for Streamline, which is not told of the limit. The line `pace:` in the log says how many ticks were held. Worked out with a simulated
+engine; not measured in play yet.
+
 Frames that take longer than a tick would be shown as they come, one after 15 ms and the next after 25. With `frame_pacer` (`LEONIDA_FRAME_PACER`, on unless
 the player turns it off) one that is ready early is held until the usual time between frames has passed; a late one is never held. That is the usual
 engine's own pacer (`classic/steady.rs`). It stands aside while pictures are generated, while `refresh.rs` counts by the screen and while the game rests
@@ -1965,6 +1973,7 @@ called by the file it began in (never its folder). No thread is stopped for it, 
 | `LEONIDA_NATIVE_RENDER_READ_FINISHED=0` | the finished programs are not read into memory at the start; draws want them from the drive one by one |
 | `LEONIDA_NATIVE_LATENCY_MARKS=0` | programs that measure latency are not told of the frames, as it was, and their pings go to the engine |
 | `LEONIDA_NATIVE_LATENCY_REPORT=0` | no line in the log of how old frames are, as it was |
+| `LEONIDA_NATIVE_LIMIT_BEFORE_INPUT=0` | where nobody else holds the ticks for a limit of frames a second, all of it is waited for at the picture's turn again, behind the input (`before_input.rs`) |
 | `LEONIDA_NATIVE_REFLEX_LIMIT=0` | not: the limit of frames a second is also kept by the driver's sleep before a tick, not only by our clock before a present, where finished frames wait and grow old; while no pictures are generated. On by itself: at a limit of 24 on an RTX 4070 Laptop a frame was 69 ms old when the card was through with it, and 121 without |
 | `LEONIDA_NATIVE_REFLEX_LIMIT_DRAINS=0` | not: while the driver's sleep keeps the limit, our clock takes a finished frame off the line that waits before the screen. The clock and the sleep have the same period, so such a line never got shorter: at a limit of 60 with the camera still, 46 ms from a tick to the card's end, and 22 with this on (RTX 5090). After 32 presents in a row that all waited the clock goes ahead by 1/32 of a frame each, until 1/8 of a frame is left; one that comes late ends it. On by itself |
 | `LEONIDA_NATIVE_RENDER_KEEP=0` | compiled pipelines are neither kept nor used from disk |
